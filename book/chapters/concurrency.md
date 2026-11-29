@@ -214,7 +214,7 @@ which is how a program can check that its work really spread.
 
 What is guaranteed is that a task runs until it yields or blocks and that a yield re-queues it. The
 *order* is not: with one worker per CPU two tasks can be running at the same time, so two tasks that
-print see whatever interleaving the host produced. A task's stack is a 1 MiB reservation that commits
+print see whatever interleaving the host produced. A task's stack is an 8 MiB reservation that commits
 only the pages it touches, and recursing past the bottom of it is a named runtime error,
 `error: stack overflow`, with exit status 134 rather than a write into the neighbouring mapping.
 
@@ -266,7 +266,7 @@ latency is the operating system's and yours, not the scheduler's. It reaches the
 - **`Config`** asks the OS for a stack size, a set of processors and a priority, and those are
   contracts: when the OS refuses one, `spawn` returns a `thread::Error` saying which and why, and
   the closure does not run. The name is a label: the OS shows what it can (15 bytes on Linux) and
-  the rest is cut. The closure always runs on a guard-paged stack of the size asked for (1 MiB by
+  the rest is cut. The closure always runs on a guard-paged stack of the size asked for (8 MiB by
   default), and running off its end is the same named `stack overflow` a task reports.
 - **`thread::Ctx`** is lent to the thread's closure, and `thread::with_current` lends the calling
   thread's (the main thread has one; a task or a pool job gets `None`). It can be neither sent nor

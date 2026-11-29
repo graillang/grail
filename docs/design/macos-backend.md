@@ -85,7 +85,7 @@ symbol. It decodes the runtime's stable operation numbers into libSystem calls a
 | Operation | libSystem | Notes |
 | --- | --- | --- |
 | read, write, open, close | `read`, `write`, `open`, `close` | `O_CLOEXEC`/`O_DIRECTORY`/`O_NONBLOCK`/`O_EXCL`/`O_TRUNC`/`O_APPEND` bits are translated |
-| mprotect, munmap, mmap | `mprotect`, `munmap`, `mmap` | anonymous maps use `MAP_ANON|MAP_PRIVATE` (0x1002) |
+| mprotect, munmap, mmap, madvise | `mprotect`, `munmap`, `mmap`, `madvise` | anonymous maps use `MAP_ANON|MAP_PRIVATE` (0x1002) |
 | mremap | `mmap` + copy + `munmap` | macOS has no `mremap`; the arena chain is updated with the new address |
 | sched_yield, nanosleep, clock_gettime | same names | `CLOCK_MONOTONIC` is 6 on Darwin, 1 on Linux |
 | exit / exit_group | `_exit` | no atexit chain or stdio flush |

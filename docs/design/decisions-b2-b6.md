@@ -443,7 +443,7 @@ what to do. (c) A sentinel result (`join` yields `0` and a flag elsewhere): reje
 type has a zero value, and nothing forces the flag to be read. (d) A generic `Result<R, E>`: ideal but
 generic enums are not implemented, so the structural union the language already has for `T |? E` is
 reused, which is why no new type kind exists for this. (e) Reset the discarded stack: rejected as a
-1 MiB write that buys nothing. (f) Thread-per-task containment: not implemented - a task owns its OS
+8 MiB write that buys nothing. (f) Thread-per-task containment: not implemented - a task owns its OS
 thread there, so there is no scheduler frame to return to; that mode keeps the process abort.
 
 **Consequence if wrong.** If the failure record is not enough to diagnose a failure (no usable site,

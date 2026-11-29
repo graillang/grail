@@ -170,7 +170,7 @@ they leak - the same accepted cost as B5's abort, now bounded by one task instea
 Two consequences are stated rather than hidden:
 
 - **The stack mapping itself is recycled.** Stack memory is scratch, not ownership: once the task's
-  context is released, the 1 MiB reservation returns to the worker's free list
+  context is released, the 8 MiB reservation returns to the worker's free list
   (`rt_os_stack_give`) with no destructor and no poisoning, and the next task on that worker starts
   at the same address. Only the *heap* owners of the dead frames leak. Neither leaking the mapping
   nor scrubbing it would make the owned values reachable again, so recycling is the cheaper choice
@@ -204,7 +204,7 @@ Two consequences are stated rather than hidden:
   composes with member-type matching - `make_union` already synthesizes `.result::Result2_1` for
   `T |? E`, and `.outcome::Outcome2_1` is the same object under another name.
 - **Reset the stack instead of discarding it** (memset on release). Rejected: it buys nothing (the
-  bytes are dead by construction, and the next task writes its own frame) and costs a 1 MiB write
+  bytes are dead by construction, and the next task writes its own frame) and costs an 8 MiB write
   per contained failure.
 
 ## Verification

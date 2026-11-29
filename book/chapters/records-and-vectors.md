@@ -143,7 +143,7 @@ numbers.
   vector element like any array.
 - **Large arrays** live in the frame, as in C. A frame larger than a page is touched a page at a
   time from the top as the function starts, so running out of stack is always reported as
-  `stack overflow` and never steps over the guard page; a frame larger than the 1 MiB stack a task
+  `stack overflow` and never steps over the guard page; a frame larger than the 8 MiB stack a task
   runs on is refused at the array that makes it so - keep such data in a vector or a static.
 
 A fixed array can be named and collected like any element type: `type V3 = [f32; 3];` gives it a

@@ -276,7 +276,7 @@ now one instruction. The Mutex round trip gains through `rt_mutex_unlock`'s `fet
   warning [V runtime.grl `rt_blocking_enter`].
 - The runtime's own blocking operations (`host::read_file`, `write_file`, `command`, sleep without
   a timer) go through `rt_blocking_call`/`rt_io`, then `rt_offload` [V runtime.grl:5023, :5040,
-  :5055]. That **creates an OS thread for each call** (map 1 MiB, clone, join, unmap) and parks the
+  :5055]. That **creates an OS thread for each call** (map 8 MiB, clone, join, unmap) and parks the
   task until the thread is done.
 - What makes a handoff possible already: a task's context switch saves to and restores from the
   *thread record* (word 8, the scheduler stack pointer, [V os-linux.grl `rt_os_ctx_enter`/`leave`]),

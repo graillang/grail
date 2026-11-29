@@ -339,6 +339,9 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 24 {
         return rt_os_result(raw_import("sched_yield", 0, 0, 0));
     }
+    if n == 28 {
+        return rt_os_result(raw_import("madvise", a, b, c));
+    }
     if n == 35 {
         return rt_os_result(raw_import("nanosleep", a, b, 0));
     }
@@ -604,10 +607,11 @@ fn rt_os_sched_prepare() -> u64 {
     return 0;
 }
 // ---- task stacks -------------------------------------------------------------------------------
-// 1 MiB reserved, lowest 16 KiB PROT_NONE as the guard, pages committed by the kernel on first touch,
-// and finished stacks recycled through the finishing worker's free list (link in the top word).
+// 8 MiB reserved, lowest 16 KiB PROT_NONE as the guard, pages committed by the kernel on first touch,
+// and finished stacks recycled through the finishing worker's free list (link in the top word) after
+// releasing lower pages with MADV_FREE while keeping the top 64 KiB hot.
 fn rt_os_stack_size() -> u64 {
-    return 1048576;
+    return 8388608;
 }
 // The guard is one 16 KiB page: Apple silicon's page size (and four of Intel's), so the mprotect of
 // the writable part starts on a page boundary on both. 4096 made it EINVAL on arm64, and every task
@@ -645,14 +649,19 @@ fn rt_os_stack_take() -> u64 {
     return rt_os_stack_reserve();
 }
 fn rt_os_stack_give(stack: u64) -> u64 {
+    size := rt_os_stack_size();
     w := rt_worker_self();
     if (w != 0) && (raw_load(w + 64) < 32) {
-        raw_store(stack + rt_os_stack_size() - 8, raw_load(w + 56));
+        // Return lower stack pages to the kernel (Darwin MADV_FREE = 5) while leaving the guard
+        // page untouched and the top 64 KiB hot so shallow tasks incur no extra page faults.
+        guard := rt_os_stack_guard();
+        rt_syscall(28, stack + guard, size - guard - 65536, 5);
+        raw_store(stack + size - 8, raw_load(w + 56));
         raw_store(w + 56, stack);
         raw_store(w + 64, raw_load(w + 64) + 1);
         return 0;
     }
-    if rt_error(rt_syscall(11, stack, rt_os_stack_size(), 0)) {
+    if rt_error(rt_syscall(11, stack, size, 0)) {
         rt_abort();
     }
     return 0;

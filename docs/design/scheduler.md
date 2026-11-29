@@ -200,7 +200,7 @@ the first worker to run the task creates the stack (`rt_worker_run` calls `rt_os
 0 is still zero). A 100k-task spawn burst therefore costs records and queue slots, not 100k stack
 mappings, and only the tasks that actually run hold a stack.
 
-On Linux and macOS a stack is a 1 MiB anonymous mapping whose lowest page is `mprotect`ed
+On Linux and macOS a stack is an 8 MiB anonymous mapping whose lowest page is `mprotect`ed
 `PROT_NONE`:
 
 - `mmap` (through `raw_map`) is lazy, so the kernel commits pages as the task touches them and a
@@ -211,7 +211,7 @@ On Linux and macOS a stack is a 1 MiB anonymous mapping whose lowest page is `mp
   guard page) and is reused up to 32 per worker, so a spawn/wake storm does not pay an `mmap` and an
   `mprotect` per task.
 
-On Windows the stack is the fiber's: `CreateFiberEx(64 KiB committed, 1 MiB reserved)` has the OS
+On Windows the stack is the fiber's: `CreateFiberEx(64 KiB committed, 8 MiB reserved)` has the OS
 commit on demand and grow through its own guard pages, which is exactly the "commit with a
 `PAGE_GUARD` page" behaviour a thread stack has. A fiber cannot be reinitialised, so `DeleteFiber`
 releases it rather than recycling it.

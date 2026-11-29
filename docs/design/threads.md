@@ -8,7 +8,7 @@ note records how it is built, what it guarantees, and what it does not do yet.
 
 `thread::spawn` starts an OS thread through `rt_thread_start`, the primitive every runtime thread
 uses. The thread's entry (`rt_uthread_main`, `compiler/runtime.grl`) does not call the closure on
-the OS stack. It maps a stack of the size the program asked for (1 MiB by default, lowest page
+the OS stack. It maps a stack of the size the program asked for (8 MiB by default, lowest page
 `PROT_NONE`; a fiber on Windows) and switches onto it, exactly as a scheduler worker enters a task.
 The thread has a record with a task record's layout for the words that matter - saved stack pointer,
 stack base and size, failure words - kept in thread-record word 80, **not** word 16, so

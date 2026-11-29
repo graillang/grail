@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **Uniform 8 MiB stacks & stack-recycle RSS trim (`compiler/os-linux.grl`, `compiler/darwin.grl`, `compiler/os-windows.grl`, `compiler/runtime.grl`, `compiler/native.grl`, `lib/thread.grl`)**:
+  - Upgraded default task stacks (`rt_os_stack_size`, Windows `CreateFiberEx` reserve), static runtime thread stacks (`rt_thread_start`), dedicated `thread::spawn` default stacks (`rt_uthread_main`), and the compile-time `frame_limit` threshold uniformly from 1 MiB to 8 MiB (`8388608` bytes).
+  - Added `madvise` stack trimming on free-list recycle in `rt_os_stack_give` (`MADV_DONTNEED` on Linux with x86-64 syscall `28` / generic aarch64+riscv64 syscall `233`; `MADV_FREE` on macOS via `libSystem`), leaving the guard page untouched and keeping the top 64 KiB hot so shallow tasks incur no extra page faults while deep tasks return physical pages to the OS.
 - **Grail Compiler CLI (`compiler/cli.grl`)**: Upgraded live build progress UI with richer ANSI colours (bold bright green `Compiling`/`Finished`, bright cyan `Building`/`Checking`, bright magenta `Linking`, teal `Compiled`/`Checked`, green progress fill with amber arrowhead), live ticking per-module elapsed timers (`mod (1.4s)`) updated every 100 ms, and per-module compile durations printed on completion.
 - **Justfile (`justfile`)**: Added `ab-engine-build` (compile without launching) and `ab-engine-silent` (`AB_MUTE=1 SDL_AUDIODRIVER=dummy`) recipes.
 

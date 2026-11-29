@@ -103,9 +103,10 @@ platform, Windows included. What a program may rely on is the same everywhere:
 Mechanically the platform module supplies the readiness source and the switch: Linux switches stacks
 with `raw_switch` under an epoll reactor with one worker per CPU, Windows switches Win32 fibers
 (`CreateFiberEx`/`SwitchToFiber`) with an I/O completion port as the reactor, and macOS switches with
-`raw_switch` under kqueue. A task stack is a 1 MiB reservation with a guard page at its low end on
-Linux and macOS (committed lazily, recycled through a per-worker free list), and a 64 KiB-committed
-in 1 MiB-reserved fiber stack on Windows (grown by the OS through guard pages). Running past the
+`raw_switch` under kqueue. A task stack is an 8 MiB reservation with a guard page at its low end on
+Linux and macOS (committed lazily, recycled through a per-worker free list with lower pages
+released via `madvise`), and a 64 KiB-committed in 8 MiB-reserved fiber stack on Windows (grown by
+the OS through guard pages). Running past the
 bottom is a named runtime error, `error: stack overflow`, and exit status 134 - not a silent write
 into a neighbouring mapping.
 

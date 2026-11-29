@@ -91,7 +91,7 @@ A non-worker that waits only sleeps; it does not help [V runtime.grl:2841-2863].
 
 `spawn` allocates a 240-byte record and pushes it on the spawner's Chase-Lev deque (131 072
 entries, overflow to a locked 8192-entry injection ring) [V runtime.grl:3655-3677, 3235, 3206].
-The stack is made by the first worker to run it: a 1 MiB lazy mapping with a `PROT_NONE` low page,
+The stack is made by the first worker to run it: an 8 MiB lazy mapping with a `PROT_NONE` low page,
 recycled through a per-worker free list of at most 32 [V runtime.grl:3463-3465,
 os-linux.grl:505-547]. Measured: 7.7 us per sequential spawn+join, 2.0 us per task in a 200k burst
 [P2]. Take order is own deque (LIFO), injection ring, one steal pass from a random victim
@@ -102,18 +102,18 @@ os-linux.grl:505-547]. Measured: 7.7 us per sequential spawn+join, 2.0 us per ta
 | Runs on | Stack | Overflow |
 |---|---|---|
 | main thread | the process stack (`ulimit -s`) | `error: stack overflow`, exit 134 [P6] |
-| green task | 1 MiB, guard page, lazy commit [V os-linux.grl:505-522] | same report, exit 134 [P6] |
-| pool job | the pool thread's: 1 MiB cloned region with a guard page in a static program; glibc's own thread stack when libc is loaded [V runtime.grl:2337-2370] | **raw SIGSEGV, exit 139, no report** [P6] - only scheduler workers and main install the fault handler [V os-linux.grl:355-358, 738] |
-| offload helper | a fresh 1 MiB region per call | [A] as pool job |
+| green task | 8 MiB, guard page, lazy commit [V os-linux.grl:505-522] | same report, exit 134 [P6] |
+| pool job | the pool thread's: 8 MiB cloned region with a guard page in a static program; glibc's own thread stack when libc is loaded [V runtime.grl:2337-2370] | **raw SIGSEGV, exit 139, no report** [P6] - only scheduler workers and main install the fault handler [V os-linux.grl:355-358, 738] |
+| offload helper | a fresh 8 MiB region per call | [A] as pool job |
 
-Windows uses fibers (64 KiB committed in 1 MiB reserved); macOS matches Linux
+Windows uses fibers (64 KiB committed in 8 MiB reserved); macOS matches Linux
 [V docs/design/scheduler.md, not re-verified here].
 
 ### 1.5 Foreign calls, blocking calls, locks
 
 - **Foreign call.** Emitted as a direct C-ABI call; the only runtime step is switching the thread
   pointer to the thread's libc TCB [V native.grl:2922-2936]. No stack switch: C called from a task
-  runs on that task's 1 MiB stack and occupies its worker until it returns
+  runs on that task's 8 MiB stack and occupies its worker until it returns
   [V docs/design/decisions-b2-b6.md:148-155]. `rt_blocking_enter` only prints a one-time warning
   [V runtime.grl:4060-4071].
 - **Callback from C.** On a runtime thread it finds the thread's record. On a thread C created it
@@ -121,7 +121,7 @@ Windows uses fibers (64 KiB committed in 1 MiB reserved); macOS matches Linux
   native.grl:2944]. (`concurrency-v1.md` still says such a callback aborts; the code is newer.
   Not probed.)
 - **Runtime blocking call** (`host::read_file`, `write_file`, `command`): from a task,
-  `rt_offload` **spawns a new OS thread for that one call** (map 1 MiB, clone, join, unmap) and
+  `rt_offload` **spawns a new OS thread for that one call** (map 8 MiB, clone, join, unmap) and
   parks the task [V runtime.grl:4083-4133]. [P5: 100 reads take 3 ms in a task, 1 ms on main.]
 - **Descriptor I/O and sleep**: non-blocking syscall, then the task parks on epoll or a `timerfd`
   [V runtime.grl:3875-3912, 3921-3945]. On a plain thread (including a pool job) they block it.
@@ -347,7 +347,7 @@ three things:
 
 ### 2.2 Tasks
 
-Unchanged in shape: `task_scope`, `spawn`, `join`/`try_join`, a 1 MiB guarded lazy stack,
+Unchanged in shape: `task_scope`, `spawn`, `join`/`try_join`, an 8 MiB guarded lazy stack,
 cooperative, migrating between workers at parks. Changes:
 
 - A task that forks jobs **is on a worker**, so it helps instead of sleeping its thread (fixes P4).
@@ -416,7 +416,7 @@ seed })` must run before anything starts the scheduler; later it is an error val
 | Caller | Stack C runs on | If C blocks | C calls back into Grail |
 |---|---|---|---|
 | thread | the thread's (`Config.stack_bytes`) | only that thread | fine; the callback is on the thread, `Ctx` is reachable |
-| task | the task's (1 MiB, or `TaskConfig.stack_bytes`); overflow is the guarded report | undeclared: occupies the worker (B3, with today's warning). `blocking`: worker handoff, below | fine; runs as part of the task, may wait |
+| task | the task's (8 MiB, or `TaskConfig.stack_bytes`); overflow is the guarded report | undeclared: occupies the worker (B3, with today's warning). `blocking`: worker handoff, below | fine; runs as part of the task, may wait |
 | job | whatever stack the job borrowed (a worker stack or its forker's) - same size rule as a task | as task | fine, but a callback that waits promotes the job (2.1) |
 | C-created thread (audio callback) | C's | n/a | adopted as a foreign thread: atomics, `try_` channel operations and `Executor.post` only; any parking call blocks C's thread; scopes are refused at run time |
 
@@ -644,7 +644,7 @@ or yields a handle whose drop waits. The only detach is `thread::detach`, and it
 | `MutexGuard` values (Rust style) | A guard held across a park migrates between workers; the callback form already prevents it and is what `lib/` uses. |
 | Ambient task-locals inherited at spawn | Hidden data flow and a per-spawn copy; the scope context is explicit and already there. |
 | Preempting compute tasks with signals | Unsafe points everywhere in a runtime with no stack maps; breaks foreign code; jobs are meant to be short. |
-| Growable or segmented stacks | Need relocation of frames or hot-split checks; 1 MiB lazy reservations cost only address space. |
+| Growable or segmented stacks | Need relocation of frames or hot-split checks; 8 MiB lazy reservations cost only address space. |
 
 ## 5. Staged plan
 

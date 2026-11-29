@@ -115,7 +115,7 @@ a separator). One spelling for both Grail and C arrays.
   on LLVM `"probe-stack"="inline-asm"`), so a large frame can never step over the guard page that
   task stacks and the main thread have (docs/design/main-stack-overflow.md): an overflow is always
   reported, never silent corruption. (2) A function whose frame exceeds the default task stack
-  (1 MiB) is a compile error naming the array, suggesting a vector or a static. (3) Plain array
+  (8 MiB) is a compile error naming the array, suggesting a vector or a static. (3) Plain array
   storage is not covered by the prologue's zero fill (`rep stosq` N:17290, small-frame stores
   O:2679), since construction fills it; a 4 KiB scratch buffer costs nothing per call.
 
@@ -253,7 +253,7 @@ frame-limit and 64 KiB-task cases; every case on three targets and LLVM.
   checked while compiling.
 - *Ownership.* `affine_nodrop` (an exclusive reference, or an array over 32 bytes) gives an owned
   place with no drop flag; smaller arrays are copyable roots in `bind`.
-- *Stack.* `frame_limit` sets `probes` for a frame over a page and refuses one over 1 MiB;
+- *Stack.* `frame_limit` sets `probes` for a frame over a page and refuses one over 8 MiB;
   `optimize::probe_frames` writes the page walk before the frame's `subq` from the final `.set`
   sizes, on the optimised, debug and LLVM-remainder outputs; lifted functions carry
   `"probe-stack"="inline-asm"`. Windows (targets 3, 4) describes its prologue to the unwinder,
