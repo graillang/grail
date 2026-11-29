@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Cargo-style live per-module build progress on `stderr` in `compiler/cli.grl`: `per_module_build` now polls
+  running module workers with `host::ready` to stream aligned `Checking`, `Cached`, `Compiling`, `Finished`,
+  `Failed`, and `Linking` status lines with `[done/total]` counters, remaining counts, and per-module durations
+  immediately as workers start and finish without serializing compilation; `cache_up_to_date` reports `Fresh`,
+  standalone `grail llvm-compile` reports `Codegen` part progress, and `--quiet` / `GRAIL_QUIET=1` and
+  `--verbose` / `GRAIL_VERBOSE=1` control progress verbosity.
 - LLVM runtime performance & debug line tables:
   - Emitted LLVM `noalias` on exclusive `&mut` pointer parameters (`ptr noalias`) for safe Grail functions (encoded in
     `FACT_SIGNATURE` / `.iface` signatures, never on raw `CPtr` or FFI wrappers).
