@@ -1,5 +1,16 @@
-## Unreleased
+## [0.2.0] (2026-11-29)
 
+- **First-class function contracts (`requires` / `ensures`) and property declarations (`invariant` / `witness` / `action` / `@action` / `@pure`):**
+  - Added function-signature `requires <bool_expr>` preconditions (alongside `p: T where P` and `ensures <bool_expr>` with `result`), checked at call sites / function entry under `--contracts=check` (default) and omitted under `--contracts=assume` / `--contracts=off`.
+  - Fed `requires` / `where` contracts directly into both Grail's front-end prover (`--range-facts`, eliminating array/slice bounds checks) and a new `FACT_ASSUME` LLVM fact that emits `call void @llvm.assume(i1 ...)` in `--release` / `--backend=llvm` builds so LLVM `-O2` eliminates overflow, division-by-zero, and bounds checks with zero compile-time SMT overhead.
+  - Propagated callee `ensures` postconditions into callers' live range facts (`pv_ir_call_ensures`), discharging downstream bounds checks and contracts across function boundaries.
+  - Added first-class `invariant <name>(...) -> bool`, `witness <name>(...) -> bool`, `action <name>(...)`, `@action fn`, and `@pure fn` declarations in `compiler/native.grl`, preserved idempotently by `compiler/fmt.grl`.
+- **Native executable state-machine simulator (`grail sim <file.grl> [--steps N] [--traces M] [--seed S]`):**
+  - Compiles Grail state-machine models (`init()`, `action` / `@action`, `invariant`, `witness`) directly to native machine code (zero separate DSL, zero spec-to-code gap) and runs deterministic randomized + guided traces.
+  - Checks every `invariant` after every transition; on violation, automatically shrinks both trace length and action arguments to report the exact minimal counterexample trace.
+  - Checks every `witness` across the run, reporting `PASS (reached in K steps)` or failing on unreachable witnesses (`FAIL` — potential vacuous spec), alongside `traces/sec` throughput and step/check summaries.
+- **Opt-in Lean 4 / Veil verification exporter (`grail verify --lean [--veil] <file.grl> [-o out.lean]`):**
+  - Strictly opt-in (`0 ms` impact on `grail build`). Emits self-contained Lean 4 modules with `structure` / `inductive` definitions, pure transition functions (`Option State` / `State`), contract theorems (`by omega`), `Prop` invariants with `init` (`by decide`) and per-action preservation theorems (`by unfold ...; split at h_step <;> simp_all <;> omega`), `witness` predicates, and optional `--veil` relational `Step` / `Reachable` inductive safety proofs.
 - Cargo-style live per-module build progress on `stderr` in `compiler/cli.grl`: `per_module_build` now polls
   running module workers with `host::ready` to stream aligned `Checking`, `Cached`, `Compiling`, `Finished`,
   `Failed`, and `Linking` status lines with `[done/total]` counters, remaining counts, and per-module durations

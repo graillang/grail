@@ -310,6 +310,45 @@ ok('noalias + lifted rt_push* run produces exact output',
   run([noaliasPush.exe]).stdout === '17 34\n567\n',
   JSON.stringify(run([noaliasPush.exe]).stdout));
 
+// ---- 0.2.0 contracts: requires/ensures -> FACT_ASSUME -> @llvm.assume(i1) & bounds elimination ----
+const contractsVerify = build('contracts-verify', 'contracts_assume.grl', { backend: 'llvm', verifyFacts: true, rangeFacts: true });
+const cvIr = readFileSync(contractsVerify.ll, 'utf8');
+ok('contracts: declares @llvm.assume(i1) and records FACT_ASSUME entries',
+  cvIr.includes('declare void @llvm.assume(i1)')
+  && /; fact f_main_midpoint\.proved assume /.test(cvIr)
+  && /; fact f_main_safe_idx\.proved assume /.test(cvIr)
+  && /; fact f_main_read_checked\.proved assume /.test(cvIr)
+  && /; fact f_main_read_wrapped\.proved assume /.test(cvIr));
+ok('contracts: emits call void @llvm.assume(i1 ...) in proved bodies',
+  /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(cvIr, 'f_main_midpoint.proved'))
+  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(cvIr, 'f_main_safe_idx.proved'))
+  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(cvIr, 'f_main_read_checked.proved')));
+ok('contracts: verified run prints exact output',
+  run([contractsVerify.exe]).stdout === '15\n33\n44\n',
+  JSON.stringify(run([contractsVerify.exe]).stdout));
+
+const contractsRel = build('contracts-rel', 'contracts_assume.grl', { backend: 'llvm', rangeFacts: true });
+const crIr = readFileSync(contractsRel.ll, 'utf8');
+const crReadChecked = defined(crIr, 'f_main_read_checked.proved');
+const crReadWrapped = defined(crIr, 'f_main_read_wrapped.proved');
+ok('contracts: requires i < v.len() eliminates bounds check in read_checked',
+  !crReadChecked.includes('@"rt_fail"') && !crReadChecked.includes('@"rt_slot"'));
+ok('contracts: callee ensures result < n propagates to eliminate bounds check in read_wrapped',
+  !crReadWrapped.includes('@"rt_fail"') && !crReadWrapped.includes('@"rt_slot"')
+  && crReadWrapped.includes('@"f_main_safe_idx.proved"'));
+ok('contracts: release run prints exact output',
+  run([contractsRel.exe]).stdout === '15\n33\n44\n',
+  JSON.stringify(run([contractsRel.exe]).stdout));
+
+const contractsAssume = build('contracts-assume', 'contracts_assume.grl', { backend: 'llvm', rangeFacts: true, extra: ['--contracts=assume'] });
+const caIr = readFileSync(contractsAssume.ll, 'utf8');
+ok('contracts: --contracts=assume skips rt_refine checks while emitting @llvm.assume',
+  !/call [^\n]*@"rt_refine"/.test(caIr)
+  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(caIr, 'f_main_safe_idx')));
+ok('contracts: --contracts=assume run prints exact output',
+  run([contractsAssume.exe]).stdout === '15\n33\n44\n',
+  JSON.stringify(run([contractsAssume.exe]).stdout));
+
 if (failed) {
   console.log(`facts: ${failed} check(s) failed`);
   process.exit(1);

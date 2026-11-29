@@ -595,4 +595,160 @@ if (process.platform === 'linux' && process.arch === 'x64') {
     checks++;
   }
 }
+// ---- Grail 0.2.0: version, contracts/decls fmt idempotency, `grail sim`, and `grail verify --lean [--veil]` ----
+{
+  // 1. Version reports 0.2.0
+  const ver = spawnSync(grail, ['--version'], { cwd: root, encoding: 'utf8' });
+  assert.equal(ver.status, 0);
+  assert.equal(ver.stdout.trim(), 'grail 0.2.0', `expected grail 0.2.0, got ${JSON.stringify(ver.stdout)}`);
+  checks++;
+
+  const dir = join(work, 'verify-020');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
+
+  const escrowSource = `struct Escrow {
+    alice: u64,
+    bob: u64,
+    escrow: u64,
+    total_supply: u64,
+    settled: bool,
+}
+
+@pure
+fn total_credits(s: &Escrow) -> u64 {
+    return s.alice + s.bob + s.escrow;
+}
+
+fn midpoint(lo: u32, hi: u32) -> u32
+    requires lo <= hi
+    ensures lo <= result && result <= hi
+{
+    return lo + (hi - lo) / 2;
+}
+
+fn init() -> Escrow {
+    return Escrow {
+        alice: 100,
+        bob: 50,
+        escrow: 0,
+        total_supply: 150,
+        settled: false,
+    };
+}
+
+action deposit(s: &mut Escrow, amount: u64) -> bool
+    requires amount <= 50
+{
+    if s.alice < amount || amount == 0 {
+        return false;
+    }
+    s.alice = s.alice - amount;
+    s.escrow = s.escrow + amount;
+    return true;
+}
+
+action release(s: &mut Escrow) -> bool {
+    if s.escrow == 0 {
+        return false;
+    }
+    s.bob = s.bob + s.escrow;
+    s.escrow = 0;
+    s.settled = true;
+    return true;
+}
+
+action refund(s: &mut Escrow) -> bool {
+    if s.escrow == 0 {
+        return false;
+    }
+    s.alice = s.alice + s.escrow;
+    s.escrow = 0;
+    return true;
+}
+
+invariant credit_conserved(s: &Escrow) -> bool {
+    return s.alice + s.bob + s.escrow == s.total_supply;
+}
+
+witness settlement_reachable(s: &Escrow) -> bool {
+    return s.settled && s.bob >= 60;
+}
+`;
+  const escrowFile = join(dir, 'escrow.grl');
+  writeFileSync(escrowFile, escrowSource);
+
+  // 2. Formatter idempotency on contracts + invariant + witness + action + @pure
+  const fmt1 = spawnSync(grail, ['fmt', escrowFile], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(fmt1.status, 0, `grail fmt escrow.grl failed\n${fmt1.stdout}${fmt1.stderr}`);
+  const fmt2 = spawnSync(grail, ['fmt', '--check', escrowFile], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(fmt2.status, 0, `grail fmt not idempotent on contracts/invariant/witness\n${fmt2.stdout}${fmt2.stderr}`);
+  const formattedText = readFileSync(escrowFile, 'utf8');
+  assert.ok(formattedText.includes('requires lo <= hi'), 'fmt preserved requires');
+  assert.ok(formattedText.includes('ensures lo <= result && result <= hi'), 'fmt preserved ensures');
+  assert.ok(formattedText.includes('invariant credit_conserved'), 'fmt preserved invariant');
+  assert.ok(formattedText.includes('witness settlement_reachable'), 'fmt preserved witness');
+  checks++;
+
+  // 3. `grail sim` passing model (invariant passes + witness reached + stats printed)
+  const simOk = spawnSync(grail, ['sim', escrowFile, '--steps', '30', '--traces', '500', '--seed', '42'], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(simOk.status, 0, `grail sim passing escrow failed\n${simOk.stdout}${simOk.stderr}`);
+  assert.ok(simOk.stdout.includes('PASS invariant credit_conserved'), `missing PASS invariant\n${simOk.stdout}`);
+  assert.match(simOk.stdout, /PASS witness settlement_reachable \(reached in \d+ steps\)/, `missing PASS witness\n${simOk.stdout}`);
+  assert.match(simOk.stdout, /traces\/sec\)/, `missing traces/sec stats\n${simOk.stdout}`);
+  checks++;
+
+  // 4. `grail sim` buggy model -> invariant violation + minimal shrunk counterexample
+  const buggyFile = join(dir, 'escrow_buggy.grl');
+  writeFileSync(buggyFile, escrowSource.replace('s.bob = s.bob + s.escrow;', 's.bob = s.bob + s.escrow - 1;'));
+  const simBug = spawnSync(grail, ['sim', buggyFile, '--steps', '30', '--traces', '200', '--seed', '7'], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(simBug.status, 1, `grail sim buggy escrow should exit 1\n${simBug.stdout}${simBug.stderr}`);
+  assert.ok(simBug.stdout.includes('FAIL invariant credit_conserved violated!'), `missing FAIL invariant\n${simBug.stdout}`);
+  assert.match(simBug.stdout, /Counterexample shrunk from \d+ steps to 2 steps:/, `expected minimal 2-step shrunk counterexample\n${simBug.stdout}`);
+  assert.ok(simBug.stdout.includes('deposit(amount=1)'), `expected shrunk argument amount=1\n${simBug.stdout}`);
+  assert.ok(simBug.stdout.includes('release()'), `expected release() in shrunk trace\n${simBug.stdout}`);
+  checks++;
+
+  // 5. `grail sim` unreachable witness -> FAIL vacuous spec detection
+  const vacFile = join(dir, 'escrow_vacuous.grl');
+  writeFileSync(vacFile, escrowSource.replace('return s.settled && s.bob >= 60;', 'return s.settled && s.bob >= 1000;'));
+  const simVac = spawnSync(grail, ['sim', vacFile, '--steps', '20', '--traces', '100', '--seed', '3'], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(simVac.status, 1, `grail sim unreachable witness should exit 1\n${simVac.stdout}${simVac.stderr}`);
+  assert.ok(simVac.stdout.includes('PASS invariant credit_conserved'), `invariant should still pass\n${simVac.stdout}`);
+  assert.ok(simVac.stdout.includes('FAIL witness settlement_reachable (unreachable'), `missing unreachable witness failure\n${simVac.stdout}`);
+  checks++;
+
+  // 6. `grail verify --lean` and `--veil` on escrow kernel
+  const leanOut = join(dir, 'escrow.lean');
+  const vLean = spawnSync(grail, ['verify', '--lean', '--veil', escrowFile, '-o', leanOut], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(vLean.status, 0, `grail verify --lean --veil failed\n${vLean.stdout}${vLean.stderr}`);
+  const leanText = readFileSync(leanOut, 'utf8');
+  for (const snippet of [
+    'namespace Escrow',
+    'structure Escrow where',
+    'deriving Repr, DecidableEq',
+    'def midpoint (lo : Nat) (hi : Nat) : Nat :=',
+    'theorem midpoint_contract',
+    'def deposit (s : Escrow) (amount : Nat) : Option Escrow :=',
+    'def release (s : Escrow) : Option Escrow :=',
+    'def refund (s : Escrow) : Option Escrow :=',
+    'def credit_conserved (s : Escrow) : Prop :=',
+    'theorem init_credit_conserved : credit_conserved init := by',
+    'theorem deposit_preserves_credit_conserved',
+    'split at h_step <;> simp_all <;> omega',
+    'def settlement_reachable (s : Escrow) : Prop :=',
+    'inductive Step : Escrow → Escrow → Prop where',
+    'inductive Reachable : Escrow → Prop where',
+    'theorem reachable_credit_conserved',
+    'end Escrow',
+  ]) {
+    assert.ok(leanText.includes(snippet), `Lean output missing ${JSON.stringify(snippet)}\n${leanText}`);
+  }
+  // Also test stdout mode without -o
+  const vStdout = spawnSync(grail, ['verify', '--lean', escrowFile], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(vStdout.status, 0, `grail verify --lean stdout failed\n${vStdout.stderr}`);
+  assert.ok(vStdout.stdout.includes('structure Escrow where') && !vStdout.stdout.includes('inductive Reachable'));
+  checks++;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

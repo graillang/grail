@@ -932,6 +932,9 @@ struct C {
     strict_refinements: u64,
     strict_modules: u8[][],
     strict_next: u64,
+    contracts_mode: u64,
+    pending_action: u64,
+    pending_pure: u64,
     // The mode this body is compiled in: the declaration's `@strict`, or its template's when the
     // body is a specialisation or a replay.
     strict_here: u64,
@@ -5665,6 +5668,188 @@ fn signature_fact<a>(c: (&a mut C), declared: u64) -> unit {
     llvm::fact_signature(&mut c.facts, copy_bytes(view(c.facts_fn)), words, refs);
     return ();
 }
+fn assume_param_index<a, b>(c: (&a mut C), count: u64, name: &b [u8]) -> u64 {
+    mut lim = count;
+    if 6 < lim {
+        lim = 6;
+    }
+    if c.locals.len() < lim {
+        lim = c.locals.len();
+    }
+    for i in lim {
+        if same(view(c.locals[i].name), view(name)) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+fn assume_resolve_side<a>(c: (&a mut C), count: u64, at: u64, hi: u64, mode_out: (&a mut u64), val_out: (&a mut u64), signed_out: (&a mut u64), width_out: (&a mut u64), used_out: (&a mut u64)) -> bool {
+    if at >= hi {
+        return false;
+    }
+    k := kind_at(&mut c, at);
+    if k == 2 {
+        t := tok_text(&mut c, at);
+        if pv_digits(view(t)) {
+            exchange(mode_out, 1);
+            exchange(val_out, literal_value(&mut c, view(t)));
+            exchange(signed_out, 0);
+            exchange(width_out, 0);
+            exchange(used_out, 1);
+            return true;
+        }
+        return false;
+    }
+    if k != 1 {
+        return false;
+    }
+    t := tok_text(&mut c, at);
+    pidx := assume_param_index(&mut c, count, view(t));
+    if pidx == 0 {
+        return false;
+    }
+    idx := pidx - 1;
+    pty := c.locals[idx].ty;
+    // `p.len()` -> vector / slice / &Vec length
+    if (at + 4 <= hi) && (kind_at(&mut c, at + 1) == 46) && is_at(&mut c, at + 2, view("len")) && (kind_at(&mut c, at + 3) == 40) && (kind_at(&mut c, at + 4) == 41) {
+        pk := ty_kind(&mut c, pty);
+        if (pk == 6) || (pk == 5) || (pk == 27) {
+            exchange(mode_out, 2);
+            exchange(val_out, idx);
+            exchange(signed_out, 0);
+            exchange(width_out, 64);
+            exchange(used_out, 5);
+            return true;
+        }
+        if pk == 7 {
+            inner := ty_arg(&mut c, pty);
+            if ty_kind(&mut c, inner) == 6 {
+                exchange(mode_out, 3);
+                exchange(val_out, idx);
+                exchange(signed_out, 0);
+                exchange(width_out, 64);
+                exchange(used_out, 5);
+                return true;
+            }
+        }
+        return false;
+    }
+    // Integer parameter `p`
+    if pty == 0 {
+        exchange(mode_out, 0);
+        exchange(val_out, idx);
+        exchange(signed_out, 0);
+        exchange(width_out, 64);
+        exchange(used_out, 1);
+        return true;
+    }
+    if ty_kind(&mut c, pty) == 18 {
+        exchange(mode_out, 0);
+        exchange(val_out, idx);
+        exchange(signed_out, u64(ty_mode(&mut c, pty) != 0));
+        exchange(width_out, ty_arg(&mut c, pty));
+        exchange(used_out, 1);
+        return true;
+    }
+    return false;
+}
+fn emit_assume_facts<a>(c: (&a mut C), count: u64) -> unit {
+    if (c.backend == 0) || (c.raw != 0) || (c.validating != 0) || (c.contracts_mode == 2) || (c.facts_fn.len() == 0) {
+        return ();
+    }
+    for pi in c.cur_ppreds.len() {
+        mut pf = 0;
+        mut plo = 0;
+        mut phi = 0;
+        if pi < c.cur_ppreds.len() {
+            pr := &c.cur_ppreds[pi];
+            pf = pr.file;
+            plo = pr.lo;
+            phi = pr.hi;
+        }
+        if (phi == 0) || (pf == 0) {
+            continue;
+        }
+        saved_file := c.file;
+        saved_pos := c.pos;
+        if saved_file != pf {
+            load_file(&mut c, pf);
+            exchange(&mut c.file, pf);
+        }
+        // Only emit assumptions for pure conjunctions (no `||` or `!`).
+        mut safe = true;
+        mut scan = plo;
+        while scan < phi {
+            sk := kind_at(&mut c, scan);
+            if (sk == 274) || (sk == 33) || (sk == 124) {
+                safe = false;
+                break;
+            }
+            scan += 1;
+        }
+        if safe {
+            mut i = plo;
+            while i < phi {
+                k := kind_at(&mut c, i);
+                if (k == 273) || (k == 40) || (k == 41) {
+                    i += 1;
+                    continue;
+                }
+                mut lmode: u64 = 0;
+                mut lval: u64 = 0;
+                mut lsigned: u64 = 0;
+                mut lwidth: u64 = 0;
+                mut lused: u64 = 0;
+                if assume_resolve_side(&mut c, count, i, phi, &mut lmode, &mut lval, &mut lsigned, &mut lwidth, &mut lused) && (i + lused < phi) {
+                    op := kind_at(&mut c, i + lused);
+                    mut rel: u64 = 99;
+                    if op == 60 { rel = 0; }
+                    if op == 269 { rel = 1; }
+                    if op == 258 { rel = 2; }
+                    if op == 259 { rel = 3; }
+                    if op == 62 { rel = 4; }
+                    if op == 270 { rel = 5; }
+                    if rel != 99 {
+                        mut rmode: u64 = 0;
+                        mut rval: u64 = 0;
+                        mut rsigned: u64 = 0;
+                        mut rwidth: u64 = 0;
+                        mut rused: u64 = 0;
+                        if assume_resolve_side(&mut c, count, i + lused + 1, phi, &mut rmode, &mut rval, &mut rsigned, &mut rwidth, &mut rused) {
+                            // Require matching signedness when both sides are parameters.
+                            mut ok_sign = true;
+                            if (lmode != 1) && (rmode != 1) && (lsigned != rsigned) {
+                                ok_sign = false;
+                            }
+                            if ok_sign {
+                                mut sgn = lsigned;
+                                mut wd = lwidth;
+                                if lmode == 1 {
+                                    sgn = rsigned;
+                                    wd = rwidth;
+                                }
+                                what := rel | (sgn << 3) | (rmode << 4) | (lmode << 7);
+                                llvm::fact_assume(&mut c.facts, copy_bytes(view(c.facts_fn)), lval, rval, what, wd);
+                            }
+                            i = i + lused + 1 + rused;
+                            continue;
+                        }
+                    }
+                }
+                // Skip to next `&&`
+                while (i < phi) && (kind_at(&mut c, i) != 273) {
+                    i += 1;
+                }
+            }
+        }
+        if saved_file != pf {
+            load_file(&mut c, saved_file);
+            exchange(&mut c.file, saved_file);
+            exchange(&mut c.pos, saved_pos);
+        }
+    }
+    return ();
+}
 // The argument words a function takes: its declared parameters and, for a plain record result of
 // more than two words, the address the caller wants it written to (result_dest) after them.
 fn arg_words<a>(c: (&a C), declared: u64) -> u64 {
@@ -9399,6 +9584,36 @@ fn pred_scan<a, b>(c: (&a mut C), stop_a: &a [u8], stop_b: &b [u8]) -> Pred {
     exchange(&mut c.pos, i);
     return Pred { file: c.file, lo: lo, hi: i };
 }
+// Read a function-level contract predicate (`requires P` / `ensures Q`) up to `{`, `;`,
+// `requires`, or `ensures` at bracket depth 0.
+fn contract_pred_scan<a>(c: (&a mut C)) -> Pred {
+    lo := c.pos;
+    mut depth = 0;
+    mut i = c.pos;
+    while i < c.toks.len() {
+        t := tok_text(&mut c, i);
+        k := kind_at(&mut c, i);
+        if depth == 0 && (same(view(t), view("{")) || same(view(t), view(";")) || same(view(t), view("requires")) || same(view(t), view("ensures"))) {
+            break;
+        }
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        }
+        if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        }
+        i += 1;
+    }
+    if i == c.toks.len() {
+        fail(&mut c, view("a contract predicate is not closed before `{`"));
+    }
+    pred_check(&mut c, lo, i, view("a contract predicate cannot be empty"), view(";"));
+    exchange(&mut c.pos, i);
+    return Pred { file: c.file, lo: lo, hi: i };
+}
 // The default value of a parameter, as a token range up to (not including) the `,` or `)` that ends
 // it at bracket depth 0. `c.pos` is left on that separator, so the caller reads its own comma or
 // paren. A closure's parameter list (`|a, b| x`) holds commas of its own at depth 0, so the bars are
@@ -9626,7 +9841,7 @@ fn ref_check<a, b, d, e>(c: (&a mut C), pred: Pred, names: (&b u8[][]), slots: (
 // parameter is (so the values are the arguments'), with the call site as the location a failure
 // reports - the frame above this one.
 fn ref_params<a>(c: (&a mut C)) -> unit {
-    if c.cur_ppreds.len() == 0 {
+    if (c.cur_ppreds.len() == 0) || (c.contracts_mode != 0) {
         return ();
     }
     mut emitted = 0;
@@ -9641,16 +9856,12 @@ fn ref_params<a>(c: (&a mut C)) -> unit {
             plo = p.lo;
             phi = p.hi;
         }
-        if (phi == 0) || (i >= c.locals.len()) {
+        if phi == 0 {
             continue;
         }
         mut none = u8[][];
         mut slots = u64[];
         mut tys = u64[];
-        slot := local_id(&mut c, i);
-        ty := local_ty(&mut c, i);
-        slots.push(slot);
-        tys.push(ty);
         name := c.cur_name.copy();
         at_file := c.cur_file;
         at_pos := c.cur_pos;
@@ -10082,6 +10293,9 @@ fn ref_field_named<a, b, d>(c: (&a mut C), ty: u64, fname: &b [u8], slot: u64, t
 }
 // `-> T ensures P` at every `return`: `result` is the value on its way out.
 fn ref_result<a, b>(c: (&a mut C), slot: u64, ty: u64, term: &b [u8], pos: u64) -> unit {
+    if c.contracts_mode != 0 {
+        return ();
+    }
     mut pf = 0;
     mut plo = 0;
     mut phi = 0;
@@ -11402,6 +11616,9 @@ fn pv_span_mutates<a>(c: (&a mut C), lo: u64, hi: u64) -> bool {
 // The facts the function being compiled assumes at its body's start: each refined parameter's
 // predicate holds here, because the entry checked it or the caller proved it.
 fn pv_seed_params<a>(c: (&a mut C), facts: (&a mut Atom[])) -> unit {
+    if c.contracts_mode == 2 {
+        return ();
+    }
     for i in c.cur_ppreds.len() {
         mut pf = 0;
         mut plo = 0;
@@ -12177,11 +12394,140 @@ fn pv_ir_value<a, b>(c: (&a mut C), name: &b [u8], lo: u64, hi: u64) -> unit {
         pv_add(&mut c.pv_facts, 2, view(len), view("0"), 0);
         return ();
     }
+    pv_ir_call_ensures(&mut c, view(name), lo, hi);
     t := pv_span_term(&mut c, lo, hi);
     if t.len() == 0 {
         return ();
     }
     pv_add(&mut c.pv_facts, 2, view(name), view(t), 0);
+    return ();
+}
+// Propagate a direct callee's `ensures` postcondition into the caller's live facts for `name`.
+fn pv_ir_call_ensures<a, b>(c: (&a mut C), name: &b [u8], lo: u64, hi: u64) -> unit {
+    if (c.contracts_mode == 2) || (hi < lo + 3) || (kind_at(&mut c, hi - 1) != 41) {
+        return ();
+    }
+    mut mod_name = module_copy(&mut c);
+    mut fn_name = u8[];
+    mut open = 0;
+    if (kind_at(&mut c, lo) == 1) && (kind_at(&mut c, lo + 1) == 40) {
+        fn_name = tok_text(&mut c, lo);
+        open = lo + 1;
+    } else if (hi >= lo + 5) && (kind_at(&mut c, lo) == 1) && (kind_at(&mut c, lo + 1) == 260) && (kind_at(&mut c, lo + 2) == 1) && (kind_at(&mut c, lo + 3) == 40) {
+        mod_name = tok_text(&mut c, lo);
+        fn_name = tok_text(&mut c, lo + 2);
+        open = lo + 3;
+    } else {
+        return ();
+    }
+    // Verify the opening `(` matches the closing `)` at `hi - 1`.
+    mut depth = 0;
+    mut arg_spans = u64[];
+    mut arg_start = open + 1;
+    mut i = open;
+    while i < hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            depth -= 1;
+            if depth == 0 {
+                if i != hi - 1 {
+                    return ();
+                }
+                if arg_start < i {
+                    arg_spans.push(arg_start);
+                    arg_spans.push(i);
+                }
+            }
+        } else if (k == 44) && (depth == 1) {
+            arg_spans.push(arg_start);
+            arg_spans.push(i);
+            arg_start = i + 1;
+        }
+        i += 1;
+    }
+    f := find_func(&mut c, view(mod_name), view(fn_name));
+    if (f == 0) || (f > c.funcs.len()) {
+        return ();
+    }
+    rpf := c.funcs[f - 1].rpred.file;
+    rplo := c.funcs[f - 1].rpred.lo;
+    rphi := c.funcs[f - 1].rpred.hi;
+    if rphi == 0 {
+        return ();
+    }
+    count := arg_spans.len() / 2;
+    if count != c.funcs[f - 1].count {
+        return ();
+    }
+    mut facts = Atom[];
+    pv_ir_read(&mut c, &mut facts);
+    mut names = u8[][copy_bytes(view("result"))];
+    mut terms = u8[][copy_bytes(view(name))];
+    mut offs = i64[0];
+    for a in count {
+        if a >= c.funcs[f - 1].pnames.len() {
+            continue;
+        }
+        nm := c.funcs[f - 1].pnames[a].copy();
+        if nm.len() == 0 {
+            continue;
+        }
+        if pv_span_mutates(&mut c, arg_spans[2 * a], arg_spans[2 * a + 1]) {
+            continue;
+        }
+        mut off: i64 = 0;
+        base := pv_span_term_off(&mut c, arg_spans[2 * a], arg_spans[2 * a + 1], &mut off);
+        if base.len() == 0 {
+            continue;
+        }
+        mut settled: i64 = 0;
+        tm := pv_side(&mut c, &facts, view(base), off, &mut settled);
+        if tm.len() == 0 {
+            continue;
+        }
+        names.push(nm);
+        terms.push(tm);
+        offs.push(settled);
+    }
+    mut atoms = Atom[];
+    if !pv_read_pred(&mut c, Pred { file: rpf, lo: rplo, hi: rphi }, &mut atoms) {
+        return ();
+    }
+    for j in atoms.len() {
+        rel := atoms[j].rel;
+        x := pv_rename_known(&mut c, view(atoms[j].a), &names, &terms);
+        if x.len() == 0 {
+            continue;
+        }
+        mut y = u8[];
+        if atoms[j].b.len() != 0 {
+            y = pv_rename_known(&mut c, view(atoms[j].b), &names, &terms);
+            if y.len() == 0 {
+                continue;
+            }
+        }
+        oa := pv_rename_off(view(atoms[j].a), &names, &offs);
+        ob := pv_rename_off(view(atoms[j].b), &names, &offs);
+        mut k = atoms[j].k;
+        if rel > 2 {
+            if (oa != 0) || (ob != 0) {
+                continue;
+            }
+            pv_add(&mut c.pv_facts, rel, view(x), view(y), k);
+        } else {
+            mut ka: i64 = 0;
+            mut kb: i64 = 0;
+            sx := pv_oblige_side(&mut c, &facts, view(x), oa, atoms[j].ao, &mut ka);
+            sy := pv_oblige_side(&mut c, &facts, view(y), ob, atoms[j].bo, &mut kb);
+            mut bad = 0;
+            k = pv_k_sum(pv_k_sum(k, kb, &mut bad), 0 - ka, &mut bad);
+            if (sx.len() != 0) && (sy.len() != 0) && (bad == 0) {
+                pv_add(&mut c.pv_facts, rel, view(sx), view(sy), k);
+            }
+        }
+    }
     return ();
 }
 // The upper bound of an operand spelled by tokens `lo..hi`: a term's (pv_upper), or `L` for
@@ -21071,6 +21417,10 @@ fn fn_key<a, b, d>(c: (&a mut C), unit: &b [u8], symbol: &d [u8], from: u64, to:
     push_bytes(&mut key, view(symbol));
     push_bytes(&mut key, view("\nflags "));
     push_bytes(&mut key, view(c.fn_flags));
+    if c.contracts_mode != 0 {
+        push_bytes(&mut key, view(" contracts="));
+        decimal(&mut key, c.contracts_mode);
+    }
     push_bytes(&mut key, view("\ncompiler "));
     push_bytes(&mut key, view(c.fn_id));
     push_bytes(&mut key, view("\nsurface "));
@@ -22150,7 +22500,22 @@ fn func<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
     spec_closure_mark := c.spec_closures;
     mut dstart = 0;
     mut dend = 0;
-    expect(&mut c, view("fn"));
+    mut decl_kind: u64 = 0;
+    if eat(&mut c, view("action")) {
+        decl_kind = 1;
+    } else if eat(&mut c, view("invariant")) {
+        decl_kind = 2;
+    } else if eat(&mut c, view("witness")) {
+        decl_kind = 3;
+    } else {
+        expect(&mut c, view("fn"));
+    }
+    // Consume `@action` and `@pure` attributes on this declaration.
+    attr_action := exchange(&mut c.pending_action, 0);
+    exchange(&mut c.pending_pure, 0);
+    if (decl_kind == 0) && (attr_action != 0) {
+        decl_kind = 1;
+    }
     // `unsafe fn`: consumed here, whatever pass this is, so the next item does not inherit it.
     unsafe_fn := exchange(&mut c.pending_unsafe, 0);
     // `@no_alloc`/`@no_panic`: the claims this body has to prove (docs/design/effects.md).
@@ -22419,16 +22784,37 @@ fn func<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
         }
     }
     mut ret = 1;
+    if (decl_kind == 2) || (decl_kind == 3) {
+        ret = bool_type(&mut c);
+    }
     mut rpred = no_pred();
     if eat(&mut c, view("->")) {
         ret = parse_type(&mut c);
         if is_array(&mut c, ret) && (export != 0) {
             fail(&mut c, view("C cannot return an array by value: return a record that holds it, or fill a `&mut [T; N]`"));
         }
-        // `-> T ensures P`: the result's refinement, with `result` naming the value.
-        if is(&mut c, view("ensures")) {
+        if ((decl_kind == 2) || (decl_kind == 3)) && !is_bool(&mut c, ret) {
+            fail(&mut c, view("`invariant` and `witness` declarations must return `bool`"));
+        }
+    }
+    // Function-signature contracts: zero or more `requires <bool_expr>` / `ensures <bool_expr>` clauses.
+    while is(&mut c, view("requires")) || is(&mut c, view("ensures")) {
+        if eat(&mut c, view("requires")) {
+            rp := contract_pred_scan(&mut c);
+            ppreds.push(rp);
+        } else {
             advance(&mut c);
-            rpred = pred_scan(&mut c, view("{"), view(";"));
+            ep := contract_pred_scan(&mut c);
+            if !has_pred(&rpred) {
+                rpred = ep;
+            } else {
+                mut combined = copy_bytes(view("("));
+                push_bytes(&mut combined, view(pred_text(&mut c, rpred)));
+                push_bytes(&mut combined, view(") && ("));
+                push_bytes(&mut combined, view(pred_text(&mut c, ep)));
+                push_bytes(&mut combined, view(")"));
+                rpred = pred_of_text(&mut c, view("ensures"), view(combined));
+            }
         }
     }
     c.cur_ppreds = copy_preds(&ppreds);
@@ -22822,7 +23208,7 @@ fn func<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
     // A function with refined parameters is two: the body, `<name>.proved`, which a proved call
     // enters and which checks nothing, and `<name>`, a wrapper emitted after it that checks the
     // parameters and calls the body (ref_wrapper). Both are ordinary functions to every later pass.
-    wrapped := (export == 0) & (c.raw == 0) & (ref_pred_count(&mut c) != 0);
+    wrapped := (export == 0) & (c.raw == 0) & (c.contracts_mode == 0) & (ref_pred_count(&mut c) != 0);
     exchange(&mut c.proved_label, u64(wrapped));
     exchange(&mut c.dyn_result_seen, 0);
     // The body's facts are keyed by the symbol it is labelled with: a fact about `<name>` would not
@@ -22908,6 +23294,9 @@ fn func<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
         begin_result_dest(&mut c, ret, count);
         store_params(&mut c, count);
         signature_fact(&mut c, count);
+        if (export == 0) && (ref_pred_count(&mut c) != 0) {
+            emit_assume_facts(&mut c, count);
+        }
     }
     // The parameter refinements hold here, where the parameters are the arguments they were given.
     // Before the frame zeroing on purpose: the check's own return address must stay inside the
@@ -30675,6 +31064,18 @@ fn fx_attr_form<a>(c: (&a mut C)) -> u64 {
         exchange(&mut c.fx_any, 1);
         return 1;
     }
+    if same(view(word), view("action")) {
+        advance(&mut c);
+        advance(&mut c);
+        exchange(&mut c.pending_action, 1);
+        return 1;
+    }
+    if same(view(word), view("pure")) {
+        advance(&mut c);
+        advance(&mut c);
+        exchange(&mut c.pending_pure, 1);
+        return 1;
+    }
     return 0;
 }
 // The record of one function symbol: index + 1, appending a fresh one when this is its first mention.
@@ -32350,6 +32751,12 @@ fn toplevel_item<a>(c: (&a mut C), pass: u64) -> unit {
         }
         if c.fx_pending_block != 0 {
             fail(&mut c, view("`@no_block` applies to a function"));
+        }
+        if c.pending_action != 0 {
+            fail(&mut c, view("`@action` applies to a function"));
+        }
+        if c.pending_pure != 0 {
+            fail(&mut c, view("`@pure` applies to a function"));
         }
         if c.derive_pending != 0 {
             exchange(&mut c.pos, c.dr_pos);
@@ -38220,7 +38627,7 @@ fn call<a, b, d>(c: (&a mut C), m: &b [u8], name: &d [u8]) -> Val {
     mut proved = 0;
     // Every backend lifts the body and its checking wrapper as two ordinary functions (ref_wrapper),
     // so a proof is used wherever it is found.
-    if (c.raw == 0) & (c.validating == 0) & (method == 0) & (c.funcs[f - 1].ext == 0) & (c.funcs[f - 1].contract == 0) {
+    if (c.raw == 0) & (c.validating == 0) & (method == 0) & (c.funcs[f - 1].ext == 0) & (c.funcs[f - 1].contract == 0) & (c.contracts_mode == 0) {
         strict := u64(ref_strict(&c));
         proved = pv_call_proved(&mut c, f, count, &spans, call_at, strict);
     }
@@ -65678,6 +66085,9 @@ pub fn main() -> u64 {
         ref_assign_base: 0,
         ref_assign_rty: 0,
         strict_refinements: 0,
+        contracts_mode: 0,
+        pending_action: 0,
+        pending_pure: 0,
         strict_modules: u8[][],
         strict_next: 0,
         strict_here: 0,
@@ -66411,6 +66821,15 @@ pub fn main() -> u64 {
                                         } else {
                                             if same(view(option), view("--range-facts")) {
                                                 exchange(&mut c.range_facts, 1);
+                                                offset += 1;
+                                            } else if same(view(option), view("--contracts=check")) {
+                                                exchange(&mut c.contracts_mode, 0);
+                                                offset += 1;
+                                            } else if same(view(option), view("--contracts=assume")) {
+                                                exchange(&mut c.contracts_mode, 1);
+                                                offset += 1;
+                                            } else if same(view(option), view("--contracts=off")) {
+                                                exchange(&mut c.contracts_mode, 2);
                                                 offset += 1;
                                             } else if same(view(option), view("--no-error-sites")) {
                                                 // No call-site table: runtime errors print their

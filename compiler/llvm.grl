@@ -47,6 +47,7 @@ pub const FACT_FFI: u64 = 6; // a foreign function's signature
 pub const FACT_INDIRECT: u64 = 7; // an indirect call's argument words
 pub const FACT_LOOP_STABLE: u64 = 8; // a sequence header stable across a loop
 pub const FACT_IMPORTED_SIGNATURE: u64 = 9; // another module's body's signature, sig_code in `a`
+pub const FACT_ASSUME: u64 = 10; // a requires/where contract assumption emitted as llvm.assume
 pub struct Fact {
     // 0 frame slot, 1 call argument, 3 `DynPair` slot, 4 two-word dyn result.
     kind: u64,
@@ -213,6 +214,15 @@ pub fn fact_shared_param<a>(facts: (&a mut Facts), name: u8[], index: u64) -> un
     facts.items.push(Fact { kind: FACT_INDEXED, fn: name, a: index, b: 0, callee: u8[], what: 8, width: 0 });
     return ();
 }
+// A contract assumption (`requires` / `where`) on a function's entry parameters: lifted to
+// `call void @llvm.assume(i1 ...)` so LLVM -O2 eliminates bounds, overflow and division checks.
+// Encoding: `what` bits 0..2 = rel (0 <, 1 <=, 2 ==, 3 !=, 4 >, 5 >=), bit 3 = signed,
+// bits 4..6 = rhs mode (0 param, 1 immediate, 2 direct seq len, 3 &Vec len),
+// bits 7..9 = lhs mode (same); `width` = narrow signed bit width (0/64 for full i64).
+pub fn fact_assume<a>(facts: (&a mut Facts), name: u8[], a: u64, b: u64, what: u64, width: u64) -> unit {
+    facts.items.push(Fact { kind: FACT_ASSUME, fn: name, a: a, b: b, callee: u8[], what: what, width: width });
+    return ();
+}
 pub fn facts_len<a>(facts: (&a Facts)) -> u64 {
     return facts.items.len();
 }
@@ -345,6 +355,18 @@ fn dump_facts<a>(out: (&a mut u8[]), facts: (&a Facts)) -> unit {
             num(&mut out, f.a);
             put(&mut out, view(" floats "));
             num(&mut out, f.b);
+            out.push(10);
+            continue;
+        }
+        if f.kind == FACT_ASSUME {
+            put(&mut out, view(" assume "));
+            num(&mut out, f.a);
+            put(&mut out, view(" "));
+            num(&mut out, f.b);
+            put(&mut out, view(" what "));
+            num(&mut out, f.what);
+            put(&mut out, view(" width "));
+            num(&mut out, f.width);
             out.push(10);
             continue;
         }
@@ -7184,6 +7206,7 @@ fn lower_function<a, b, c>(l: (&a mut L), lines: (&b u8[][]), f: (&b Func), fact
     emit(&mut l, view("br label %body"), &u8[][]);
     begin_block(&mut l, view("body"));
     l.body_blk = l.blk;
+    emit_assumes(&mut l, &facts, view(f.name), inregs);
     if l.verify != 0 {
         // The range facts this function used, as comments, so a test can read them off the module.
         for i in l.proof.len() {
@@ -7240,6 +7263,97 @@ fn lower_function<a, b, c>(l: (&a mut L), lines: (&b u8[][]), f: (&b Func), fact
     return ();
 }
 
+fn assume_operand<a>(l: (&a mut L), val: u64, mode: u64, signed: u64, width: u64, inregs: u64) -> u8[] {
+    if mode == 1 {
+        mut lit = u8[];
+        num(&mut lit, val);
+        return lit;
+    }
+    if (val >= inregs) || (val >= 6) {
+        return u8[];
+    }
+    args := u8[][copy(view("rdi")), copy(view("rsi")), copy(view("rdx")), copy(view("rcx")), copy(view("r8")), copy(view("r9"))];
+    if mode == 0 {
+        mut v = def(l, view("load i64, ptr {}"), &u8[][slot_of(view("%r."), view(args[val]))]);
+        if (signed != 0) && ((width == 8) || (width == 16) || (width == 32)) {
+            mut iw = copy(view("i"));
+            num(&mut iw, width);
+            tr := def(l, view("trunc i64 {} to {}"), &u8[][copy(view(v)), copy(view(iw))]);
+            v = def(l, view("sext {} {} to i64"), &u8[][iw, tr]);
+        }
+        return v;
+    }
+    mut p = u8[];
+    if ((l.ownrefs >> val) & 1) != 0 {
+        mut an = copy(view("%a"));
+        num(&mut an, val);
+        p = an;
+    } else {
+        raw := def(l, view("load i64, ptr {}"), &u8[][slot_of(view("%r."), view(args[val]))]);
+        p = def(l, view("inttoptr i64 {} to ptr"), &u8[][raw]);
+    }
+    if mode == 3 {
+        p = def(l, view("load ptr, ptr {}"), &u8[][p]);
+    }
+    if (mode == 2) || (mode == 3) {
+        lp := def(l, view("getelementptr i8, ptr {}, i64 8"), &u8[][p]);
+        return def(l, view("load i64, ptr {}, !tbaa !1"), &u8[][lp]);
+    }
+    return u8[];
+}
+fn emit_assumes<a, b, d>(l: (&a mut L), facts: (&b Facts), fname: &d [u8], inregs: u64) -> unit {
+    for i in facts.items.len() {
+        f := &facts.items[i];
+        if (f.kind != FACT_ASSUME) || !eq(view(f.fn), fname) {
+            continue;
+        }
+        rel := f.what & 7;
+        signed := (f.what >> 3) & 1;
+        rmode := (f.what >> 4) & 7;
+        lmode := (f.what >> 7) & 7;
+        lhs := assume_operand(l, f.a, lmode, signed, f.width, inregs);
+        if lhs.len() == 0 {
+            continue;
+        }
+        rhs := assume_operand(l, f.b, rmode, signed, f.width, inregs);
+        if rhs.len() == 0 {
+            continue;
+        }
+        mut pred = copy(view("eq"));
+        if rel == 0 {
+            if signed != 0 {
+                pred = copy(view("slt"));
+            } else {
+                pred = copy(view("ult"));
+            }
+        } else if rel == 1 {
+            if signed != 0 {
+                pred = copy(view("sle"));
+            } else {
+                pred = copy(view("ule"));
+            }
+        } else if rel == 2 {
+            pred = copy(view("eq"));
+        } else if rel == 3 {
+            pred = copy(view("ne"));
+        } else if rel == 4 {
+            if signed != 0 {
+                pred = copy(view("sgt"));
+            } else {
+                pred = copy(view("ugt"));
+            }
+        } else if rel == 5 {
+            if signed != 0 {
+                pred = copy(view("sge"));
+            } else {
+                pred = copy(view("uge"));
+            }
+        }
+        cond := def(l, view("icmp {} i64 {}, {}"), &u8[][pred, lhs, rhs]);
+        emit(l, view("call void @llvm.assume(i1 {})"), &u8[][cond]);
+    }
+    return ();
+}
 // The loop-stability facts of `name` (FACT_LOOP_STABLE) as pairs: the header's frame slot and the
 // number of the loop head's label (`.L<unit>_<f>_<head>`).
 fn loop_stable_heads<a, b>(facts: (&a Facts), name: &b [u8]) -> u64[] {
@@ -9827,6 +9941,7 @@ fn header<a>(out: (&a mut u8[])) -> unit {
     put(&mut out, view("attributes #1 = { nounwind \"no-builtins\" }\n"));
     put(&mut out, view("attributes #2 = { \"target-features\"=\"-outline-atomics\" }\n"));
     put(&mut out, view("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"));
+    put(&mut out, view("declare void @llvm.assume(i1)\n"));
     put(&mut out, view("declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)\n"));
     put(&mut out, view("declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)\n"));
     put(&mut out, view("declare {i64, i1} @llvm.smul.with.overflow.i64(i64, i64)\n"));

@@ -2,6 +2,7 @@ module cli;
 use host;
 use lexer;
 use docgen;
+use verify;
 use fmt;
 use explain;
 use bindgen;
@@ -1065,6 +1066,12 @@ fn build_argv<a, b, d, e, g, k>(
     }
     if strict != 0 {
         command.push(copy(view("--strict-refinements")));
+    }
+    contracts := (flags / 262144) % 4;
+    if contracts == 1 {
+        command.push(copy(view("--contracts=assume")));
+    } else if contracts == 2 {
+        command.push(copy(view("--contracts=off")));
     }
     if emit_ir != 0 {
         command.push(copy(view("--emit-ir")));
@@ -5427,7 +5434,8 @@ struct Options {
     inputs: u8[],
     // `--quiet` / `--verbose`: suppress or expand live Cargo-style build progress on stderr.
     quiet: u64,
-    verbose: u64
+    verbose: u64,
+    contracts: u64
 }
 // The code-generation flag vector, in one place: it is what the compiler is told, and what the build
 // cache keys on. Bit 0 check only, 1 debug, 2 deny ambient host, 3 split, 4/5 overflow, 6 cache,
@@ -5468,6 +5476,8 @@ fn flag_bits<a>(o: (&a Options), check_only: bool = false) -> u64 {
         * 32768
         + o.no_debug
         * 131072
+        + o.contracts
+        * 262144
         + o.quiet
         * 262144
         + o.verbose
@@ -5588,6 +5598,9 @@ const F_CPU: u64 = 43;
 const F_NO_DEBUG: u64 = 44;
 const F_QUIET: u64 = 45;
 const F_VERBOSE: u64 = 46;
+const F_CONTRACTS_CHECK: u64 = 47;
+const F_CONTRACTS_ASSUME: u64 = 48;
+const F_CONTRACTS_OFF: u64 = 49;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -5628,7 +5641,10 @@ fn flag_table() -> Flag[] {
         Flag { word: copy(view("--interval")), kind: FLAG_NUMBER, field: F_INTERVAL },
         Flag { word: copy(view("--debounce")), kind: FLAG_NUMBER, field: F_DEBOUNCE },
         Flag { word: copy(view("--quiet")), kind: FLAG_SWITCH, field: F_QUIET },
-        Flag { word: copy(view("--verbose")), kind: FLAG_SWITCH, field: F_VERBOSE }
+        Flag { word: copy(view("--verbose")), kind: FLAG_SWITCH, field: F_VERBOSE },
+        Flag { word: copy(view("--contracts=check")), kind: FLAG_SWITCH, field: F_CONTRACTS_CHECK },
+        Flag { word: copy(view("--contracts=assume")), kind: FLAG_SWITCH, field: F_CONTRACTS_ASSUME },
+        Flag { word: copy(view("--contracts=off")), kind: FLAG_SWITCH, field: F_CONTRACTS_OFF }
     ];
 }
 // The row for `word`, or `table.len()` when no row has it: a sentinel rather than an optional, so the
@@ -5745,6 +5761,12 @@ fn switch_on<a>(o: (&a mut Options), field: u64) {
         o.quiet = 1;
     } else if field == F_VERBOSE {
         o.verbose = 1;
+    } else if field == F_CONTRACTS_CHECK {
+        o.contracts = 0;
+    } else if field == F_CONTRACTS_ASSUME {
+        o.contracts = 1;
+    } else if field == F_CONTRACTS_OFF {
+        o.contracts = 2;
     }
 }
 // The word a flag takes, stored in the slot its row names. The kind decides which setter it is.
@@ -5832,6 +5854,7 @@ fn options<a>(args: (&a u8[][])) -> Options {
         inputs: u8[],
         quiet: 0,
         verbose: 0,
+        contracts: 0,
     };
     table := flag_table();
     mut i = 0;
@@ -8206,6 +8229,149 @@ fn doc_command<a>(args: (&a u8[][])) -> u64 {
     }
     return docgen::write(&files, view(dir), view(label));
 }
+// ---- `grail sim` and `grail verify` -------------------------------------------------------------
+fn sim_command<a>(args: (&a u8[][])) -> u64 {
+    mut file = u8[];
+    mut steps: u64 = 50;
+    mut traces: u64 = 500;
+    mut seed: u64 = 1;
+    mut release: u64 = 0;
+    mut i: u64 = 0;
+    while i < args.len() {
+        w := item(args, i);
+        if eq(view(w), view("--steps")) && (i + 1 < args.len()) {
+            steps = number_of(view(item(args, i + 1)));
+            i += 2;
+            continue;
+        }
+        if eq(view(w), view("--traces")) && (i + 1 < args.len()) {
+            traces = number_of(view(item(args, i + 1)));
+            i += 2;
+            continue;
+        }
+        if eq(view(w), view("--seed")) && (i + 1 < args.len()) {
+            seed = number_of(view(item(args, i + 1)));
+            i += 2;
+            continue;
+        }
+        if eq(view(w), view("--release")) {
+            release = 1;
+            i += 1;
+            continue;
+        }
+        if starts(view(w), view("-")) {
+            say(view(cat(view("grail sim: unknown option `"), view(cat(view(w), view("`"))))));
+            return 2;
+        }
+        file = w;
+        i += 1;
+    }
+    if file.len() == 0 {
+        say(view("usage: grail sim <file.grl> [--steps N] [--traces M] [--seed S] [--release]"));
+        return 1;
+    }
+    if host::exists(view(file)) == 0 {
+        say(view(cat(view("grail sim: file not found: "), view(file))));
+        return 1;
+    }
+    src := host::read_file(view(file));
+    res := verify::generate_sim(view(src), view(file), steps, traces, seed);
+    if res.ok == 0 {
+        say(view(res.err));
+        return 1;
+    }
+    // Build the generated simulator in a unique temporary directory beside /tmp (or target/sim).
+    mut tmp_base = copy(view("/tmp"));
+    if host::exists(view("/tmp")) == 0 {
+        host::mkdir(view("target"));
+        tmp_base = copy(view("target"));
+    }
+    mut tag = copy(view("grail-sim-"));
+    pid := own_pid();
+    if pid.len() != 0 {
+        tag = cat(view(tag), view(pid));
+    }
+    tag = cat(view(tag), view("-"));
+    tag = cat(view(tag), view(decimal(host::now_us())));
+    dir := path_join(view(tmp_base), view(tag));
+    host::mkdir(view(dir));
+    sim_src := path_join(view(dir), view("sim_harness.grl"));
+    sim_bin := path_join(view(dir), view("sim_runner"));
+    host::write_file(view(sim_src), view(res.code));
+    mut bargs = u8[][copy(view(sim_src)), copy(view("-o")), copy(view(sim_bin)), copy(view("--quiet")), copy(view("--no-cache"))];
+    fdir := dirname(view(file));
+    if fdir.len() != 0 {
+        bargs.push(copy(view("--module-root")));
+        bargs.push(fdir);
+    }
+    if release != 0 {
+        bargs.push(copy(view("--release")));
+    }
+    mut o = options(&bargs);
+    bstatus := build(&bargs, &mut o);
+    if bstatus != 0 {
+        host::remove(view(dir), 1);
+        return bstatus;
+    }
+    mut run_cmd = u8[][copy(view(sim_bin))];
+    rstatus := host::command(run_cmd);
+    host::remove(view(dir), 1);
+    return rstatus;
+}
+
+fn verify_command<a>(args: (&a u8[][])) -> u64 {
+    mut file = u8[];
+    mut out_path = u8[];
+    mut lean: u64 = 0;
+    mut veil: u64 = 0;
+    mut i: u64 = 0;
+    while i < args.len() {
+        w := item(args, i);
+        if eq(view(w), view("--lean")) {
+            lean = 1;
+            i += 1;
+            continue;
+        }
+        if eq(view(w), view("--veil")) {
+            veil = 1;
+            lean = 1;
+            i += 1;
+            continue;
+        }
+        if eq(view(w), view("-o")) && (i + 1 < args.len()) {
+            out_path = item(args, i + 1);
+            i += 2;
+            continue;
+        }
+        if starts(view(w), view("-")) {
+            say(view(cat(view("grail verify: unknown option `"), view(cat(view(w), view("`"))))));
+            return 2;
+        }
+        file = w;
+        i += 1;
+    }
+    if (file.len() == 0) || (lean == 0) {
+        say(view("usage: grail verify --lean [--veil] <file.grl> [-o out.lean]"));
+        return 1;
+    }
+    if host::exists(view(file)) == 0 {
+        say(view(cat(view("grail verify: file not found: "), view(file))));
+        return 1;
+    }
+    src := host::read_file(view(file));
+    res := verify::generate_lean(view(src), view(file), veil);
+    if res.ok == 0 {
+        say(view(res.err));
+        return 1;
+    }
+    if out_path.len() != 0 {
+        host::write_file(view(out_path), view(res.code));
+        return 0;
+    }
+    host::print(view(res.code));
+    return 0;
+}
+
 fn help() {
     say(view("grail - the Grail compiler and project tool\n"));
     say(view("usage:"));
@@ -8240,6 +8406,8 @@ fn help() {
     say(view("  grail test [FILES or DIRS] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]"));
     say(view("                                    compile and run tests/ (in the Grail tree: the regression corpus)"));
     say(view("  grail fmt [--check] [FILES or DIRS]"));
+    say(view("  grail sim FILE.grl [--steps N] [--traces M] [--seed S]   native state-machine simulator"));
+    say(view("  grail verify --lean [--veil] FILE.grl [-o OUT.lean]      export Lean 4 / Veil verification module"));
     say(view("  grail new NAME                    create a project (grail.toml, src/, tests/)"));
     say(
         view(
@@ -8294,6 +8462,8 @@ pub fn is_command<a>(name: &a [u8]) -> bool {
         || eq(view(name), view("run"))
         || eq(view(name), view("test"))
         || eq(view(name), view("fmt"))
+        || eq(view(name), view("sim"))
+        || eq(view(name), view("verify"))
         || eq(view(name), view("new"))
         || eq(view(name), view("add"))
         || eq(view(name), view("fetch"))
@@ -8341,6 +8511,12 @@ pub fn run() -> u64 {
     }
     if eq(view(name), view("fmt")) {
         return fmt_command(&args);
+    }
+    if eq(view(name), view("sim")) {
+        return sim_command(&args);
+    }
+    if eq(view(name), view("verify")) {
+        return verify_command(&args);
     }
     if eq(view(name), view("new")) {
         return new_command(&args);

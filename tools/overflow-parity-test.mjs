@@ -18,7 +18,7 @@ const runtime = join(root, 'compiler/runtime.grl');
 const osRuntime = join(root, 'compiler/os-linux.grl');
 const cases = JSON.parse(readFileSync(join(root, 'tests/native-cases.json'), 'utf8'));
 const filter = process.argv[2] ? new RegExp(process.argv[2]) : null;
-const claims = /\b(where|ensures)\b|@(strict|no_panic|no_alloc|bounded)\b/;
+const claims = /\b(where|requires|ensures)\b|@(strict|no_panic|no_alloc|bounded)\b/;
 const roots = ['--module-root', join(root, 'lib')];
 
 let compared = 0;
