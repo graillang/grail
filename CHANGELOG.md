@@ -11,12 +11,11 @@
   - Checks every `witness` across the run, reporting `PASS (reached in K steps)` or failing on unreachable witnesses (`FAIL` — potential vacuous spec), alongside `traces/sec` throughput and step/check summaries.
 - **Opt-in Lean 4 / Veil verification exporter (`grail verify --lean [--veil] <file.grl> [-o out.lean]`):**
   - Strictly opt-in (`0 ms` impact on `grail build`). Emits self-contained Lean 4 modules with `structure` / `inductive` definitions, pure transition functions (`Option State` / `State`), contract theorems (`by omega`), `Prop` invariants with `init` (`by decide`) and per-action preservation theorems (`by unfold ...; split at h_step <;> simp_all <;> omega`), `witness` predicates, and optional `--veil` relational `Step` / `Reachable` inductive safety proofs.
-- Cargo-style live per-module build progress on `stderr` in `compiler/cli.grl`: `per_module_build` now polls
-  running module workers with `host::ready` to stream aligned `Checking`, `Cached`, `Compiling`, `Finished`,
-  `Failed`, and `Linking` status lines with `[done/total]` counters, remaining counts, and per-module durations
-  immediately as workers start and finish without serializing compilation; `cache_up_to_date` reports `Fresh`,
-  standalone `grail llvm-compile` reports `Codegen` part progress, and `--quiet` / `GRAIL_QUIET=1` and
-  `--verbose` / `GRAIL_VERBOSE=1` control progress verbosity.
+- Cargo-style ANSI build progress and live TTY progress bar on `stderr` in `compiler/cli.grl` (plus `pkg.grl` diagnostic polish):
+  - Added automatic TTY detection on `stderr` (`isatty(2)` via `host::stat`, honoring `NO_COLOR`, `TERM=dumb`, and `GRAIL_COLOR=always|never`) with bold green (`Compiling`, `Finished`, `Fresh`, `Checked`), bold cyan (`Checking`, `Building`, `Linking`, `Codegen`, `Cached`), bold red (`Failed`), and dim secondary timings/counts.
+  - Added a live single-line in-place TTY progress bar (`\r\x1b[2K`, 26-char `[=====>   ] done/total: active_mods` clamped to 79 cols so it never wraps) while printing only clean permanent `Compiling <mod>`, `Linking <output>`, and final `Finished <output> in <time> (<hit> cached, <miss> compiled)` lines above it (and clean non-ANSI `Compiling [done/total] <mod>` lines without `\r` escapes on non-TTY pipes/CI).
+  - Suppressed the redundant `grail: cache:` stdout line on interactive TTYs by default (still emitted on non-TTY pipes/CI, under `--verbose`, or with `GRAIL_CACHE_LOG=1`).
+  - Fixed `compiler/pkg.grl` `load_manifest_at` to report `no grail.toml in .` instead of an empty directory when `dir` is `""`.
 - LLVM runtime performance & debug line tables:
   - Emitted LLVM `noalias` on exclusive `&mut` pointer parameters (`ptr noalias`) for safe Grail functions (encoded in
     `FACT_SIGNATURE` / `.iface` signatures, never on raw `CPtr` or FFI wrappers).

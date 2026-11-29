@@ -751,4 +751,50 @@ witness settlement_reachable(s: &Escrow) -> bool {
   assert.ok(vStdout.stdout.includes('structure Escrow where') && !vStdout.stdout.includes('inductive Reachable'));
   checks++;
 }
+// Cargo-style ANSI progress, GRAIL_COLOR / NO_COLOR controls, and pkg.grl missing-manifest diagnostic.
+{
+  const dir = join(work, 'progress-colors'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'dep.grl'), 'module dep;\npub fn inc(x: u64) -> u64 { return x + 1; }\n');
+  writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(dep::inc(41)); }\n');
+  const baseEnv = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
+  delete baseEnv.GRAIL_COLOR;
+  delete baseEnv.NO_COLOR;
+  delete baseEnv.GRAIL_CACHE_LOG;
+
+  // Non-TTY default: clean line-by-line progress with no ANSI or carriage returns.
+  const plain = spawnSync(grail, ['build', 'main.grl', '--cache', '--module-root', '.', '-o', 'target/app'], { cwd: dir, encoding: 'utf8', env: baseEnv });
+  assert.equal(plain.status, 0, plain.stdout + plain.stderr);
+  assert.ok(!plain.stderr.includes('\x1b['), `non-TTY default must not emit ANSI: ${JSON.stringify(plain.stderr)}`);
+  assert.ok(!plain.stderr.includes('\r'), `non-TTY default must not emit CR: ${JSON.stringify(plain.stderr)}`);
+  assert.match(plain.stderr, /   Compiling \[\s*\d+\/\d+\] dep/, plain.stderr);
+  assert.match(plain.stderr, /     Linking app \(\d+ modules\)/, plain.stderr);
+  assert.match(plain.stderr, /    Finished app in \d+\.\d+s \(\d+ cached, \d+ compiled\)/, plain.stderr);
+  assert.ok(!plain.stderr.includes('   Cached '), `non-verbose build must not spam Cached lines: ${plain.stderr}`);
+  checks++;
+
+  // GRAIL_COLOR=always forces Cargo bold green/cyan/dim ANSI codes even on a pipe, still without CR.
+  writeFileSync(join(dir, 'dep.grl'), 'module dep;\npub fn inc(x: u64) -> u64 { return x + 2; }\n');
+  const colored = spawnSync(grail, ['build', 'main.grl', '--cache', '--module-root', '.', '-o', 'target/app'], { cwd: dir, encoding: 'utf8', env: { ...baseEnv, GRAIL_COLOR: 'always' } });
+  assert.equal(colored.status, 0, colored.stdout + colored.stderr);
+  assert.ok(colored.stderr.includes('\x1b[1;32mCompiling\x1b[0m'), colored.stderr);
+  assert.ok(colored.stderr.includes('\x1b[1;36mLinking\x1b[0m'), colored.stderr);
+  assert.ok(colored.stderr.includes('\x1b[1;32mFinished\x1b[0m'), colored.stderr);
+  assert.ok(colored.stderr.includes('\x1b[2m'), colored.stderr);
+  assert.ok(!colored.stderr.includes('\r'), colored.stderr);
+  checks++;
+
+  // GRAIL_COLOR=never and NO_COLOR=1 suppress ANSI escapes on Fresh rebuild too.
+  const noColor = spawnSync(grail, ['build', 'main.grl', '--cache', '--module-root', '.', '-o', 'target/app'], { cwd: dir, encoding: 'utf8', env: { ...baseEnv, GRAIL_COLOR: 'never' } });
+  assert.equal(noColor.status, 0, noColor.stdout + noColor.stderr);
+  assert.match(noColor.stderr, /       Fresh app \(\d+ modules cached, /, noColor.stderr);
+  assert.ok(!noColor.stderr.includes('\x1b['), noColor.stderr);
+  checks++;
+
+  // Missing grail.toml in empty directory reports "." instead of empty string.
+  const emptyDir = join(dir, 'empty-pkg'); mkdirSync(emptyDir, { recursive: true });
+  const missingManifest = spawnSync(grail, ['build'], { cwd: emptyDir, encoding: 'utf8', env: baseEnv });
+  assert.equal(missingManifest.status, 1, missingManifest.stdout + missingManifest.stderr);
+  assert.ok((missingManifest.stdout + missingManifest.stderr).includes('no grail.toml in .'), missingManifest.stdout + missingManifest.stderr);
+  checks++;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

@@ -202,29 +202,277 @@ fn say2<a, b>(s: &a [u8], t: &b [u8]) {
     host::print(t);
     host::print(view("\n"));
 }
+struct Progress {
+    enabled: bool,
+    verbose: bool,
+    tty: bool,
+    color: bool,
+    bar_shown: bool,
+}
 fn progress_quiet() -> bool {
     return eq(view(host::env(view("GRAIL_QUIET"))), view("1"));
 }
 fn progress_verbose() -> bool {
     return eq(view(host::env(view("GRAIL_VERBOSE"))), view("1"));
 }
-// Print one Cargo-style status line directly to stderr (fd 2, unbuffered / immediate):
-//   "   Compiling [ 14/267] abundance_engine_sky (253 left)\n"
-// `verb` is right-aligned in 12 columns (matching Cargo and tools/native.mjs).
-fn progress_line<a, b>(verb: &a [u8], message: &b [u8]) -> unit {
-    mut line = u8[];
-    mut pad = 0;
+// Detect whether stderr (fd 2) is attached to an interactive terminal (S_IFCHR and not /dev/null).
+fn stderr_is_tty() -> bool {
+    if eq(view(host::env(view("TERM"))), view("dumb")) {
+        return false;
+    }
+    mut st = host::stat(view("/proc/self/fd/2"), 1);
+    if (st.len() < 12) || (st[0] != 0) {
+        st = host::stat(view("/dev/fd/2"), 1);
+    }
+    if (st.len() < 12) || (st[0] != 0) {
+        return false;
+    }
+    // S_IFMT = 0o170000 (61440), S_IFCHR = 0o020000 (8192).
+    if (st[3] & 61440) != 8192 {
+        return false;
+    }
+    null_st := host::stat(view("/dev/null"), 1);
+    if (null_st.len() >= 12) && (null_st[0] == 0) {
+        if (st[10] == null_st[10]) && (st[11] == null_st[11]) {
+            return false;
+        }
+    }
+    return true;
+}
+fn progress_color(tty: bool) -> bool {
+    mode := host::env(view("GRAIL_COLOR"));
+    if eq(view(mode), view("always")) || eq(view(mode), view("1")) {
+        return true;
+    }
+    if eq(view(mode), view("never")) || eq(view(mode), view("0")) {
+        return false;
+    }
+    if host::env(view("NO_COLOR")).len() != 0 {
+        return false;
+    }
+    return tty;
+}
+// Keep the machine-readable `grail: cache:` stdout line on non-TTY pipes/tests, with --verbose,
+// or under GRAIL_CACHE_LOG=1; suppress it on interactive TTYs where `Finished` / `Fresh` reports it.
+fn show_cache_log(verbose: bool) -> bool {
+    mode := host::env(view("GRAIL_CACHE_LOG"));
+    if eq(view(mode), view("1")) {
+        return true;
+    }
+    if eq(view(mode), view("0")) {
+        return false;
+    }
+    if verbose {
+        return true;
+    }
+    return !stderr_is_tty();
+}
+fn progress_init(enabled: bool, verbose: bool) -> Progress {
+    tty := stderr_is_tty();
+    return Progress {
+        enabled: enabled,
+        verbose: verbose,
+        tty: tty,
+        color: progress_color(tty),
+        bar_shown: false,
+    };
+}
+fn push_ansi<a, b>(out: (&a mut u8[]), code: &b [u8]) -> unit {
+    out.push(27);
+    out.push(91);
+    push_bytes(out, code);
+    return ();
+}
+fn push_clear_line<a>(out: (&a mut u8[])) -> unit {
+    out.push(13);
+    push_ansi(out, view("2K"));
+    return ();
+}
+// Right-aligned 12-column Cargo-style verb with optional ANSI styling:
+//   style 0 = bold green (1;32m), style 1 = bold cyan (1;36m), style 2 = bold red (1;31m).
+fn push_verb<a, b>(out: (&a mut u8[]), verb: &b [u8], style: u64, color: bool) -> unit {
+    mut pad: u64 = 0;
     if verb.len() < 12 {
         pad = 12 - verb.len();
     }
     for i in pad {
-        line.push(32);
+        out.push(32);
     }
-    push_bytes(&mut line, verb);
-    line.push(32);
-    push_bytes(&mut line, message);
-    line.push(10);
-    host::write_fd(2, view(line));
+    if color {
+        if style == 1 {
+            push_ansi(out, view("1;36m"));
+        } else if style == 2 {
+            push_ansi(out, view("1;31m"));
+        } else {
+            push_ansi(out, view("1;32m"));
+        }
+    }
+    push_bytes(out, verb);
+    if color {
+        push_ansi(out, view("0m"));
+    }
+    return ();
+}
+fn push_dim<a, b>(out: (&a mut u8[]), text: &b [u8], color: bool) -> unit {
+    if text.len() == 0 {
+        return ();
+    }
+    if color {
+        push_ansi(out, view("2m"));
+    }
+    push_bytes(out, text);
+    if color {
+        push_ansi(out, view("0m"));
+    }
+    return ();
+}
+// Append the live Cargo-style single-line progress bar (no trailing newline):
+//   "    Building [===============>          ] 248/277: mod_a, mod_b"
+// Kept <= 79 visible columns so it never wraps on standard 80-column terminals.
+fn push_progress_bar<a, b, c>(
+    out: (&a mut u8[]),
+    verb: &b [u8],
+    done: u64,
+    total: u64,
+    active: &c [u8],
+    color: bool
+) -> unit {
+    push_clear_line(out);
+    push_verb(out, verb, 1, color);
+    out.push(32);
+    out.push(91); // '['
+    bar_width: u64 = 26;
+    if (total == 0) || (done >= total) {
+        for i in bar_width {
+            out.push(61); // '='
+        }
+    } else {
+        mut filled: u64 = (done * bar_width) / total;
+        if filled >= bar_width {
+            filled = bar_width - 1;
+        }
+        for i in filled {
+            out.push(61); // '='
+        }
+        out.push(62); // '>'
+        rem := bar_width - 1 - filled;
+        for i in rem {
+            out.push(32); // ' '
+        }
+    }
+    out.push(93); // ']'
+    out.push(32);
+    d_str := decimal(done);
+    t_str := decimal(total);
+    push_bytes(out, view(d_str));
+    out.push(47); // '/'
+    push_bytes(out, view(t_str));
+    visible := 43 + d_str.len() + t_str.len();
+    max_cols: u64 = 79;
+    if (active.len() != 0) && (visible + 2 < max_cols) {
+        push_bytes(out, view(": "));
+        avail := max_cols - visible - 2;
+        if active.len() <= avail {
+            push_bytes(out, active);
+        } else if avail > 3 {
+            for i in (avail - 3) {
+                out.push(active[i]);
+            }
+            push_bytes(out, view("..."));
+        } else {
+            for i in avail {
+                out.push(active[i]);
+            }
+        }
+    }
+    return ();
+}
+fn progress_bar_clear<a>(p: (&a mut Progress)) -> unit {
+    if p.bar_shown {
+        mut buf = u8[];
+        push_clear_line(&mut buf);
+        host::write_fd(2, view(buf));
+        p.bar_shown = false;
+    }
+    return ();
+}
+fn progress_bar_draw<a, b, c>(p: (&a mut Progress), verb: &b [u8], done: u64, total: u64, active: &c [u8]) -> unit {
+    if !p.enabled || !p.tty {
+        return ();
+    }
+    mut buf = u8[];
+    push_progress_bar(&mut buf, verb, done, total, active, p.color);
+    host::write_fd(2, view(buf));
+    p.bar_shown = true;
+    return ();
+}
+// Clear any live bar, write one permanent Cargo-style line, and leave no bar drawn.
+fn progress_emit_line<a, b, c, d>(
+    p: (&a mut Progress),
+    verb: &b [u8],
+    style: u64,
+    primary: &c [u8],
+    secondary: &d [u8]
+) -> unit {
+    if !p.enabled {
+        return ();
+    }
+    mut buf = u8[];
+    if p.bar_shown {
+        push_clear_line(&mut buf);
+    }
+    push_verb(&mut buf, verb, style, p.color);
+    buf.push(32);
+    push_bytes(&mut buf, primary);
+    if secondary.len() != 0 {
+        buf.push(32);
+        push_dim(&mut buf, secondary, p.color);
+    }
+    buf.push(10);
+    host::write_fd(2, view(buf));
+    p.bar_shown = false;
+    return ();
+}
+// Clear any live bar, write a permanent line (`[prefix] primary [secondary]`), and atomically
+// redraw the live progress bar underneath when on a TTY.
+fn progress_emit_step<a, b, c, d, e, f, g>(
+    p: (&a mut Progress),
+    verb: &b [u8],
+    style: u64,
+    dim_prefix: &c [u8],
+    primary: &d [u8],
+    dim_suffix: &e [u8],
+    bar_verb: &f [u8],
+    done: u64,
+    total: u64,
+    active: &g [u8]
+) -> unit {
+    if !p.enabled {
+        return ();
+    }
+    mut buf = u8[];
+    if p.bar_shown {
+        push_clear_line(&mut buf);
+    }
+    push_verb(&mut buf, verb, style, p.color);
+    buf.push(32);
+    if dim_prefix.len() != 0 {
+        push_dim(&mut buf, dim_prefix, p.color);
+        buf.push(32);
+    }
+    push_bytes(&mut buf, primary);
+    if dim_suffix.len() != 0 {
+        buf.push(32);
+        push_dim(&mut buf, dim_suffix, p.color);
+    }
+    buf.push(10);
+    if p.tty {
+        push_progress_bar(&mut buf, bar_verb, done, total, active, p.color);
+        p.bar_shown = true;
+    } else {
+        p.bar_shown = false;
+    }
+    host::write_fd(2, view(buf));
     return ();
 }
 fn format_duration(ms: u64) -> u8[] {
@@ -268,141 +516,182 @@ fn format_fraction(done: u64, total: u64) -> u8[] {
     out.push(93);
     return out;
 }
-fn progress_checking_modules(total: u64) -> unit {
+fn progress_checking_modules<a>(p: (&a mut Progress), total: u64) -> unit {
     mut msg = decimal(total);
     if total == 1 {
         push_bytes(&mut msg, view(" module..."));
     } else {
         push_bytes(&mut msg, view(" modules..."));
     }
-    progress_line(view("Checking"), view(msg));
+    progress_emit_line(p, view("Checking"), 1, view(msg), view(""));
     return ();
 }
-fn progress_cached_summary(cached: u64, total: u64, remaining: u64) -> unit {
-    mut msg = decimal(cached);
-    msg.push(47);
-    push_bytes(&mut msg, view(decimal(total)));
-    push_bytes(&mut msg, view(" modules"));
-    if remaining != 0 {
-        push_bytes(&mut msg, view(" ("));
-        push_bytes(&mut msg, view(decimal(remaining)));
-        push_bytes(&mut msg, view(" remaining)"));
-    }
-    progress_line(view("Cached"), view(msg));
-    return ();
-}
-fn progress_module_cached<a>(done: u64, total: u64, name: &a [u8]) -> unit {
-    mut msg = format_fraction(done, total);
-    msg.push(32);
-    push_bytes(&mut msg, name);
-    progress_line(view("Cached"), view(msg));
-    return ();
-}
-fn progress_module_start<a>(checking: bool, idx: u64, total: u64, name: &a [u8], left: u64) -> unit {
-    mut msg = format_fraction(idx, total);
-    msg.push(32);
-    push_bytes(&mut msg, name);
-    push_bytes(&mut msg, view(" ("));
-    push_bytes(&mut msg, view(decimal(left)));
-    push_bytes(&mut msg, view(" left)"));
+fn progress_module_cached<a, b, c>(
+    p: (&a mut Progress),
+    checking: bool,
+    done: u64,
+    total: u64,
+    name: &b [u8],
+    active: &c [u8]
+) -> unit {
+    frac := format_fraction(done, total);
     if checking {
-        progress_line(view("Checking"), view(msg));
+        progress_emit_step(p, view("Cached"), 1, view(frac), name, view(""), view("Checking"), done, total, active);
     } else {
-        progress_line(view("Compiling"), view(msg));
+        progress_emit_step(p, view("Cached"), 1, view(frac), name, view(""), view("Building"), done, total, active);
     }
     return ();
 }
-fn progress_module_done<a>(checking: bool, done: u64, total: u64, name: &a [u8], ms: u64, left: u64) -> unit {
-    mut msg = format_fraction(done, total);
-    msg.push(32);
-    push_bytes(&mut msg, name);
-    push_bytes(&mut msg, view(" in "));
-    push_bytes(&mut msg, view(format_duration(ms)));
-    push_bytes(&mut msg, view(" ("));
-    push_bytes(&mut msg, view(decimal(left)));
-    push_bytes(&mut msg, view(" left)"));
-    if checking {
-        progress_line(view("Checked"), view(msg));
-    } else {
-        progress_line(view("Finished"), view(msg));
-    }
-    return ();
-}
-fn progress_module_failed<a>(done: u64, total: u64, name: &a [u8], ms: u64) -> unit {
-    mut msg = format_fraction(done, total);
-    msg.push(32);
-    push_bytes(&mut msg, name);
-    push_bytes(&mut msg, view(" in "));
-    push_bytes(&mut msg, view(format_duration(ms)));
-    progress_line(view("Failed"), view(msg));
-    return ();
-}
-fn progress_codegen_start<a>(idx: u64, total: u64, name: &a [u8], left: u64) -> unit {
-    mut msg = format_fraction(idx, total);
-    msg.push(32);
-    push_bytes(&mut msg, name);
-    if total > 1 {
-        push_bytes(&mut msg, view(" ("));
-        push_bytes(&mut msg, view(decimal(left)));
-        push_bytes(&mut msg, view(" left)"));
-    }
-    progress_line(view("Codegen"), view(msg));
-    return ();
-}
-fn progress_codegen_done<a>(done: u64, total: u64, name: &a [u8], ms: u64, left: u64) -> unit {
-    mut msg = format_fraction(done, total);
-    msg.push(32);
-    push_bytes(&mut msg, name);
-    push_bytes(&mut msg, view(" in "));
-    push_bytes(&mut msg, view(format_duration(ms)));
-    if total > 1 {
-        push_bytes(&mut msg, view(" ("));
-        push_bytes(&mut msg, view(decimal(left)));
-        push_bytes(&mut msg, view(" left)"));
-    }
-    progress_line(view("Finished"), view(msg));
-    return ();
-}
-fn progress_linking<a>(output: &a [u8], modules: u64) -> unit {
-    mut msg = basename(output);
-    if modules != 0 {
-        push_bytes(&mut msg, view(" ("));
-        push_bytes(&mut msg, view(decimal(modules)));
-        if modules == 1 {
-            push_bytes(&mut msg, view(" module)"));
+fn progress_module_start<a, b, c>(
+    p: (&a mut Progress),
+    checking: bool,
+    idx: u64,
+    total: u64,
+    name: &b [u8],
+    done: u64,
+    active: &c [u8]
+) -> unit {
+    if p.tty {
+        if checking {
+            progress_emit_step(p, view("Checking"), 1, view(""), name, view(""), view("Checking"), done, total, active);
         } else {
-            push_bytes(&mut msg, view(" modules)"));
+            progress_emit_step(p, view("Compiling"), 0, view(""), name, view(""), view("Building"), done, total, active);
+        }
+        return ();
+    }
+    frac := format_fraction(idx, total);
+    if checking {
+        progress_emit_step(p, view("Checking"), 1, view(frac), name, view(""), view("Checking"), done, total, active);
+    } else {
+        progress_emit_step(p, view("Compiling"), 0, view(frac), name, view(""), view("Building"), done, total, active);
+    }
+    return ();
+}
+fn progress_module_done<a, b, c>(
+    p: (&a mut Progress),
+    checking: bool,
+    done: u64,
+    total: u64,
+    name: &b [u8],
+    ms: u64,
+    active: &c [u8]
+) -> unit {
+    mut dur = copy(view("in "));
+    push_bytes(&mut dur, view(format_duration(ms)));
+    if p.tty {
+        if checking {
+            progress_emit_step(p, view("Checked"), 0, view(""), name, view(dur), view("Checking"), done, total, active);
+        } else {
+            progress_emit_step(p, view("Finished"), 0, view(""), name, view(dur), view("Building"), done, total, active);
+        }
+        return ();
+    }
+    frac := format_fraction(done, total);
+    if checking {
+        progress_emit_step(p, view("Checked"), 0, view(frac), name, view(dur), view("Checking"), done, total, active);
+    } else {
+        progress_emit_step(p, view("Finished"), 0, view(frac), name, view(dur), view("Building"), done, total, active);
+    }
+    return ();
+}
+fn progress_module_failed<a, b>(p: (&a mut Progress), name: &b [u8], ms: u64) -> unit {
+    mut dur = copy(view("in "));
+    push_bytes(&mut dur, view(format_duration(ms)));
+    progress_emit_line(p, view("Failed"), 2, name, view(dur));
+    return ();
+}
+fn progress_codegen_start<a, b>(p: (&a mut Progress), idx: u64, total: u64, name: &b [u8], done: u64) -> unit {
+    if p.tty {
+        if total > 1 {
+            progress_bar_draw(p, view("Codegen"), done, total, name);
+        } else {
+            progress_emit_line(p, view("Codegen"), 1, name, view(""));
+        }
+        return ();
+    }
+    if total > 1 {
+        frac := format_fraction(idx, total);
+        progress_emit_step(p, view("Codegen"), 1, view(frac), name, view(""), view("Codegen"), done, total, name);
+    } else {
+        progress_emit_line(p, view("Codegen"), 1, name, view(""));
+    }
+    return ();
+}
+fn progress_codegen_done<a, b>(p: (&a mut Progress), done: u64, total: u64, name: &b [u8], ms: u64) -> unit {
+    if p.tty && (total > 1) && !p.verbose {
+        progress_bar_draw(p, view("Codegen"), done, total, name);
+        return ();
+    }
+    if (total > 1) && !p.verbose {
+        return ();
+    }
+    mut dur = copy(view("in "));
+    push_bytes(&mut dur, view(format_duration(ms)));
+    if (total > 1) && !p.tty {
+        frac := format_fraction(done, total);
+        progress_emit_step(p, view("Finished"), 0, view(frac), name, view(dur), view("Codegen"), done, total, name);
+    } else if total > 1 {
+        progress_emit_step(p, view("Finished"), 0, view(""), name, view(dur), view("Codegen"), done, total, name);
+    } else {
+        progress_emit_line(p, view("Finished"), 0, name, view(dur));
+    }
+    return ();
+}
+fn progress_linking<a, b>(p: (&a mut Progress), output: &b [u8], modules: u64) -> unit {
+    base := basename(output);
+    mut extra = u8[];
+    if modules != 0 {
+        push_bytes(&mut extra, view("("));
+        push_bytes(&mut extra, view(decimal(modules)));
+        if modules == 1 {
+            push_bytes(&mut extra, view(" module)"));
+        } else {
+            push_bytes(&mut extra, view(" modules)"));
         }
     }
-    progress_line(view("Linking"), view(msg));
+    progress_emit_line(p, view("Linking"), 1, view(base), view(extra));
     return ();
 }
-fn progress_build_finished<a>(output: &a [u8], ms: u64, cached: u64, compiled: u64, has_cache: bool) -> unit {
-    mut msg = basename(output);
-    push_bytes(&mut msg, view(" in "));
-    push_bytes(&mut msg, view(format_duration(ms)));
-    push_bytes(&mut msg, view(" ("));
+fn progress_build_finished<a, b>(p: (&a mut Progress), output: &b [u8], ms: u64, cached: u64, compiled: u64, has_cache: bool) -> unit {
+    base := basename(output);
+    mut extra = copy(view("in "));
+    push_bytes(&mut extra, view(format_duration(ms)));
+    push_bytes(&mut extra, view(" ("));
     if has_cache {
-        push_bytes(&mut msg, view(decimal(cached)));
-        push_bytes(&mut msg, view(" cached, "));
+        push_bytes(&mut extra, view(decimal(cached)));
+        push_bytes(&mut extra, view(" cached, "));
     }
-    push_bytes(&mut msg, view(decimal(compiled)));
-    push_bytes(&mut msg, view(" compiled)"));
-    progress_line(view("Finished"), view(msg));
+    push_bytes(&mut extra, view(decimal(compiled)));
+    push_bytes(&mut extra, view(" compiled)"));
+    progress_emit_line(p, view("Finished"), 0, view(base), view(extra));
+    return ();
+}
+fn progress_check_finished<a>(p: (&a mut Progress), ms: u64, cached: u64, checked: u64, has_cache: bool) -> unit {
+    mut extra = copy(view("in "));
+    push_bytes(&mut extra, view(format_duration(ms)));
+    push_bytes(&mut extra, view(" ("));
+    if has_cache {
+        push_bytes(&mut extra, view(decimal(cached)));
+        push_bytes(&mut extra, view(" cached, "));
+    }
+    push_bytes(&mut extra, view(decimal(checked)));
+    push_bytes(&mut extra, view(" checked)"));
+    progress_emit_line(p, view("Finished"), 0, view("check"), view(extra));
     return ();
 }
 fn progress_fresh<a, b>(output: &a [u8], count: &b [u8], ms: u64) -> unit {
-    mut msg = basename(output);
-    push_bytes(&mut msg, view(" ("));
-    push_bytes(&mut msg, count);
+    mut p = progress_init(true, false);
+    base := basename(output);
+    mut extra = copy(view("("));
+    push_bytes(&mut extra, count);
     if eq(count, view("1")) {
-        push_bytes(&mut msg, view(" module cached, "));
+        push_bytes(&mut extra, view(" module cached, "));
     } else {
-        push_bytes(&mut msg, view(" modules cached, "));
+        push_bytes(&mut extra, view(" modules cached, "));
     }
-    push_bytes(&mut msg, view(format_duration(ms)));
-    push_bytes(&mut msg, view(")"));
-    progress_line(view("Fresh"), view(msg));
+    push_bytes(&mut extra, view(format_duration(ms)));
+    push_bytes(&mut extra, view(")"));
+    progress_emit_line(&mut p, view("Fresh"), 0, view(base), view(extra));
     return ();
 }
 fn item<a>(v: (&a u8[][]), i: u64) -> u8[] {
@@ -1439,7 +1728,7 @@ fn compile_mode<a, b, d, e, g, k>(
         // shortcut instead.
         if (verify == 0) & (check_only == 0) {
             fresh_progress := !quiet_flag && (diag.len() == 0) && ((store.quiet == 0) || verbose_flag);
-            if cache_up_to_date(&mut store, view(program), view(output), fresh_progress, build_start) == 1 {
+            if cache_up_to_date(&mut store, view(program), view(output), fresh_progress, build_start, verbose_flag) == 1 {
                 return 0;
             }
         }
@@ -1641,12 +1930,21 @@ fn compile_mode<a, b, d, e, g, k>(
     }
     link.push(copy(view("-o")));
     link.push(copy(view(output)));
-    if !quiet_flag && (diag.len() == 0) && ((store.quiet == 0) || verbose_flag) {
-        progress_linking(view(output), 0);
+    mut link_prog = progress_init(!quiet_flag && (diag.len() == 0) && ((store.quiet == 0) || verbose_flag), verbose_flag);
+    if link_prog.enabled {
+        progress_linking(&mut link_prog, view(output), 0);
     }
     if host::command(link) != 0 {
         say(view("grail: linking failed (needs ld.lld)"));
         return 1;
+    }
+    if link_prog.enabled {
+        mut total_ms: u64 = 0;
+        now := host::now_ms();
+        if build_start < now {
+            total_ms = now - build_start;
+        }
+        progress_build_finished(&mut link_prog, view(output), total_ms, 0, 1, false);
     }
     return 0;
 }
@@ -2540,7 +2838,9 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
         running = 1;
     }
     show_codegen := !progress_quiet() && !eq(view(host::env(view("GRAIL_PROGRESS_CHILD"))), view("1"));
+    mut cg_prog = progress_init(show_codegen, progress_verbose());
     input_base := basename(view(input));
+    cg_start := host::now_ms();
     if (wanted < 2) && !thin {
         jobs::give_all(&mut js);
         mut run = u8[][];
@@ -2551,19 +2851,19 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
         run.push(copy(view(input)));
         run.push(copy(view("-o")));
         single_start := host::now_ms();
-        if show_codegen {
-            progress_codegen_start(1, 1, view(input_base), 0);
+        if cg_prog.enabled {
+            progress_codegen_start(&mut cg_prog, 1, 1, view(input_base), 0);
         }
         if !thin {
             run.push(copy(view(output)));
             rc := host::command(run);
-            if (rc == 0) && show_codegen {
+            if (rc == 0) && cg_prog.enabled {
                 mut ms: u64 = 0;
                 now := host::now_ms();
                 if single_start < now {
                     ms = now - single_start;
                 }
-                progress_codegen_done(1, 1, view(input_base), ms, 0);
+                progress_codegen_done(&mut cg_prog, 1, 1, view(input_base), ms);
             }
             return rc;
         }
@@ -2572,13 +2872,13 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
         if host::command(run) != 0 {
             return 1;
         }
-        if show_codegen {
+        if cg_prog.enabled {
             mut ms: u64 = 0;
             now := host::now_ms();
             if single_start < now {
                 ms = now - single_start;
             }
-            progress_codegen_done(1, 1, view(input_base), ms, 0);
+            progress_codegen_done(&mut cg_prog, 1, 1, view(input_base), ms);
         }
         return thin_archive(view(output), &u8[][bitcode]);
     }
@@ -2644,30 +2944,23 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
                 bad = 1;
             }
             part_done += 1;
-            if show_codegen {
+            if cg_prog.enabled {
                 mut ms: u64 = 0;
                 now := host::now_ms();
                 if part_starts[waited] < now {
                     ms = now - part_starts[waited];
                 }
                 done_now := part_cached + part_done;
-                mut left_now: u64 = 0;
-                if done_now < plan.count {
-                    left_now = plan.count - done_now;
-                }
-                progress_codegen_done(done_now, plan.count, view(input_base), ms, left_now);
+                progress_codegen_done(&mut cg_prog, done_now, plan.count, view(input_base), ms);
             }
             held -= needs[waited];
             waited += 1;
         }
         part_started += 1;
-        if show_codegen {
+        if cg_prog.enabled {
             started_now := part_cached + part_started;
-            mut left_now: u64 = 0;
-            if started_now < plan.count {
-                left_now = plan.count - started_now;
-            }
-            progress_codegen_start(started_now, plan.count, view(input_base), left_now);
+            done_now := part_cached + part_done;
+            progress_codegen_start(&mut cg_prog, started_now, plan.count, view(input_base), done_now);
         }
         held += need;
         needs.push(need);
@@ -2680,25 +2973,30 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
             bad = 1;
         }
         part_done += 1;
-        if show_codegen {
+        if cg_prog.enabled {
             mut ms: u64 = 0;
             now := host::now_ms();
             if part_starts[waited] < now {
                 ms = now - part_starts[waited];
             }
             done_now := part_cached + part_done;
-            mut left_now: u64 = 0;
-            if done_now < plan.count {
-                left_now = plan.count - done_now;
-            }
-            progress_codegen_done(done_now, plan.count, view(input_base), ms, left_now);
+            progress_codegen_done(&mut cg_prog, done_now, plan.count, view(input_base), ms);
         }
         waited += 1;
     }
+    progress_bar_clear(&mut cg_prog);
     jobs::give_all(&mut js);
     if bad != 0 {
         say(view("grail: clang -O2 failed on a part of the LLVM module"));
         return 1;
+    }
+    if cg_prog.enabled && (plan.count > 1) {
+        mut cg_ms: u64 = 0;
+        now := host::now_ms();
+        if cg_start < now {
+            cg_ms = now - cg_start;
+        }
+        progress_build_finished(&mut cg_prog, view(input_base), cg_ms, part_cached, part_done, part_cached != 0);
     }
     // Into the store: copied under a name of this process's, then renamed, so a reader never sees a
     // half-written object.
@@ -2814,6 +3112,20 @@ fn own_pid() -> u8[] {
     }
     return out;
 }
+fn active_module_names<a, b>(groups: (&a ModuleGroup[]), state: (&b u64[])) -> u8[] {
+    mut out = u8[];
+    mut first = true;
+    for g in groups.len() {
+        if state[g] == 1 {
+            if !first {
+                push_bytes(&mut out, view(", "));
+            }
+            push_bytes(&mut out, view(groups[g].name));
+            first = false;
+        }
+    }
+    return out;
+}
 fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     command: (&a u8[][]),
     at: u64,
@@ -2909,16 +3221,23 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     }
     mut running = 0;
     total := groups.len();
-    show_progress := progress_mode != 0;
-    verbose := progress_mode == 2;
+    mut prog = progress_init(progress_mode != 0, progress_mode == 2);
     build_start := host::now_ms();
     mut cached_count: u64 = 0;
-    mut reported_cached: u64 = 0;
     mut started_compiles: u64 = 0;
     mut finished_compiles: u64 = 0;
     mut skipped_count: u64 = 0;
-    if show_progress {
-        progress_checking_modules(total);
+    if prog.enabled {
+        if prog.verbose {
+            progress_checking_modules(&mut prog, total);
+        }
+        if prog.tty {
+            if checking {
+                progress_bar_draw(&mut prog, view("Checking"), 0, total, view(""));
+            } else {
+                progress_bar_draw(&mut prog, view("Building"), 0, total, view(""));
+            }
+        }
     }
     // A module run is started on this process's own token when nothing is running, and on a token
     // from the jobserver otherwise; each is given back when a run is waited for (`running -= 1`
@@ -2971,16 +3290,30 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     if unit_restore_check(&mut store, view(keys[g]), view(ifaces), view(name), read_by) {
                         state[g] = 2;
                         cached_count += 1;
-                        if show_progress && verbose {
-                            progress_module_cached(cached_count + finished_compiles + skipped_count, total, view(name));
+                        if prog.enabled {
+                            done_now := cached_count + finished_compiles + skipped_count;
+                            if prog.verbose {
+                                active := active_module_names(&groups, &state);
+                                progress_module_cached(&mut prog, checking, done_now, total, view(name), view(active));
+                            } else if prog.tty && ((done_now % 16 == 0) || (done_now == total)) {
+                                active := active_module_names(&groups, &state);
+                                progress_bar_draw(&mut prog, view("Checking"), done_now, total, view(active));
+                            }
                         }
                         continue;
                     }
                 } else if unit_restore(&mut store, view(keys[g]), view(stem), view(ifaces), view(name)) {
                     state[g] = 2;
                     cached_count += 1;
-                    if show_progress && verbose {
-                        progress_module_cached(cached_count + finished_compiles + skipped_count, total, view(name));
+                    if prog.enabled {
+                        done_now := cached_count + finished_compiles + skipped_count;
+                        if prog.verbose {
+                            active := active_module_names(&groups, &state);
+                            progress_module_cached(&mut prog, checking, done_now, total, view(name), view(active));
+                        } else if prog.tty && ((done_now % 16 == 0) || (done_now == total)) {
+                            active := active_module_names(&groups, &state);
+                            progress_bar_draw(&mut prog, view("Building"), done_now, total, view(active));
+                        }
                     }
                     continue;
                 }
@@ -3042,7 +3375,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 }
                 compile.push(copy(view("--fn-pack")));
                 compile.push(cat(view("pk-"), view(store_hash(view(pack_id))[0..32])));
-                if store.quiet != 0 {
+                if (store.quiet != 0) || !show_cache_log(prog.verbose) {
                     compile.push(copy(view("--fn-cache-quiet")));
                 }
             }
@@ -3120,30 +3453,12 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 child_env.push(cat(view("GRAIL_PARENT="), view(self_pid)));
             }
             child_env.push(copy(view("GRAIL_PROGRESS_CHILD=1")));
-            if show_progress {
-                if !verbose && (cached_count > reported_cached) {
-                    mut rem: u64 = 0;
-                    if cached_count + finished_compiles + skipped_count < total {
-                        rem = total - (cached_count + finished_compiles + skipped_count);
-                    }
-                    progress_cached_summary(cached_count, total, rem);
-                    reported_cached = cached_count;
-                }
-                started_compiles += 1;
-                started_now := cached_count + started_compiles + skipped_count;
-                mut left_start: u64 = 0;
-                if started_now < total {
-                    left_start = total - started_now;
-                }
-                progress_module_start(checking, started_now, total, view(name), left_start);
-            } else {
-                started_compiles += 1;
-            }
             starts[g] = host::now_ms();
             pid := host::spawn(run, child_env, pair[1], pair[1]);
             host::close(pair[1]);
             if 9223372036854775807 < pid {
                 host::close(pair[0]);
+                progress_bar_clear(&mut prog);
                 say(view("grail: could not start a compiler run for a module"));
                 return 1;
             }
@@ -3151,6 +3466,16 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             pids[g] = pid;
             pipes[g] = pair[0];
             running += 1;
+            started_compiles += 1;
+            if prog.enabled {
+                started_now := cached_count + started_compiles + skipped_count;
+                done_now := cached_count + finished_compiles + skipped_count;
+                mut active = u8[];
+                if prog.tty {
+                    active = active_module_names(&groups, &state);
+                }
+                progress_module_start(&mut prog, checking, started_now, total, view(name), done_now, view(active));
+            }
         }
         // The next module to record: the first unfinished one whose dependencies are finished,
         // which is the one a build of one module at a time would be on.
@@ -3161,6 +3486,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             }
         }
         if pick == groups.len() {
+            progress_bar_clear(&mut prog);
             say(
                 view(
                     "grail: --per-module found a cycle of `use` between modules; build without --per-module"
@@ -3171,6 +3497,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
         if state[pick] == 4 {
             // Not checked: it reads a module with errors, whose interface it would be checked
             // against. One line, in the order the modules are recorded, and its readers in turn.
+            progress_bar_clear(&mut prog);
             pick_reads := unit_reads(&groups, &base, pick);
             mut line = cat(view("grail: not checked: `"), view(groups[pick].name));
             line = cat(view(line), view("` depends on `"));
@@ -3183,7 +3510,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             continue;
         }
         if (state[pick] == 0) || (state[pick] == 1) {
-            // Poll every running worker so progress prints the instant any worker finishes and freed
+            // Poll every running worker so progress updates the instant any worker finishes and freed
             // jobserver tokens launch the next ready module immediately, while recording still runs
             // in deterministic `pick` order below.
             mut focus = pick;
@@ -3195,6 +3522,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     }
                 }
                 if focus == groups.len() {
+                    progress_bar_clear(&mut prog);
                     say(view("grail: a module is ready and nothing is running to wait for"));
                     return 1;
                 }
@@ -3222,29 +3550,32 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                         running -= 1;
                         jobs::give(&mut js);
                         finished_compiles += 1;
-                        if show_progress {
-                            if !verbose && (cached_count > reported_cached) {
-                                mut rem: u64 = 0;
-                                if cached_count + finished_compiles + skipped_count < total {
-                                    rem = total - (cached_count + finished_compiles + skipped_count);
-                                }
-                                progress_cached_summary(cached_count, total, rem);
-                                reported_cached = cached_count;
-                            }
+                        if prog.enabled {
                             mut ms: u64 = 0;
                             now := host::now_ms();
                             if starts[g] < now {
                                 ms = now - starts[g];
                             }
                             done_now := cached_count + finished_compiles + skipped_count;
-                            mut left_now: u64 = 0;
-                            if done_now < total {
-                                left_now = total - done_now;
-                            }
-                            if statuses[g] == 0 {
-                                progress_module_done(checking, done_now, total, view(groups[g].name), ms, left_now);
-                            } else {
-                                progress_module_failed(done_now, total, view(groups[g].name), ms);
+                            if statuses[g] != 0 {
+                                progress_module_failed(&mut prog, view(groups[g].name), ms);
+                                if checking && prog.tty && (running > 0) {
+                                    active := active_module_names(&groups, &state);
+                                    progress_bar_draw(&mut prog, view("Checking"), done_now, total, view(active));
+                                }
+                            } else if prog.verbose {
+                                mut active = u8[];
+                                if prog.tty {
+                                    active = active_module_names(&groups, &state);
+                                }
+                                progress_module_done(&mut prog, checking, done_now, total, view(groups[g].name), ms, view(active));
+                            } else if prog.tty {
+                                active := active_module_names(&groups, &state);
+                                if checking {
+                                    progress_bar_draw(&mut prog, view("Checking"), done_now, total, view(active));
+                                } else {
+                                    progress_bar_draw(&mut prog, view("Building"), done_now, total, view(active));
+                                }
                             }
                         }
                         reaped = true;
@@ -3280,7 +3611,17 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             said := exchange(&mut outputs[pick], u8[]);
             status := statuses[pick];
             if said.len() != 0 {
+                progress_bar_clear(&mut prog);
                 host::print(view(said));
+                if prog.enabled && prog.tty && (running > 0) && ((status == 0) || checking) {
+                    done_now := cached_count + finished_compiles + skipped_count;
+                    active := active_module_names(&groups, &state);
+                    if checking {
+                        progress_bar_draw(&mut prog, view("Checking"), done_now, total, view(active));
+                    } else {
+                        progress_bar_draw(&mut prog, view("Building"), done_now, total, view(active));
+                    }
+                }
             }
             if checking && (status != 0) {
                 // A check goes on: this module's errors are given, the modules that read it are not
@@ -3301,6 +3642,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 continue;
             }
             if status != 0 {
+                progress_bar_clear(&mut prog);
                 // The modules still running are left to finish; nothing of theirs is recorded.
                 for g in groups.len() {
                     if state[g] == 1 {
@@ -3315,6 +3657,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 store.names.push(name.copy());
             }
             if write_unit_links(view(stem), view(unit_asm), &groups[pick].files) != 0 {
+                progress_bar_clear(&mut prog);
                 say(view("grail: could not write a module's link inputs"));
                 return 1;
             }
@@ -3329,13 +3672,18 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
         groups[pick].done = 1;
         built += 1;
     }
-    if show_progress && !verbose && (cached_count > reported_cached) {
-        progress_cached_summary(cached_count, total, 0);
-        reported_cached = cached_count;
-    }
+    progress_bar_clear(&mut prog);
     if checking {
+        if prog.enabled && (failed == 0) {
+            mut total_ms: u64 = 0;
+            now := host::now_ms();
+            if build_start < now {
+                total_ms = now - build_start;
+            }
+            progress_check_finished(&mut prog, total_ms, cached_count, finished_compiles, cache != 0);
+        }
         if cache != 0 {
-            cache_report(&mut store, 2);
+            cache_report(&mut store, 2, prog.verbose);
             cache_auto_gc(&mut store);
         }
         return u64(failed != 0);
@@ -3344,22 +3692,22 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     if cache != 0 {
         thin_cache = path_join(view(cache_base()), view("thinlto"));
     }
-    if show_progress {
-        progress_linking(view(output), total);
+    if prog.enabled {
+        progress_linking(&mut prog, view(output), total);
     }
     if link_objects(view(output), view(target), view(emulation), &objects, &link, view(thin_cache)) != 0 {
         return 1;
     }
-    if show_progress {
+    if prog.enabled {
         mut total_ms: u64 = 0;
         now := host::now_ms();
         if build_start < now {
             total_ms = now - build_start;
         }
-        progress_build_finished(view(output), total_ms, cached_count, finished_compiles, cache != 0);
+        progress_build_finished(&mut prog, view(output), total_ms, cached_count, finished_compiles, cache != 0);
     }
     if cache != 0 {
-        cache_report(&mut store, 1);
+        cache_report(&mut store, 1, prog.verbose);
         // The image is this build's answer for as long as every input and every file the link named
         // is the one it was linked from, so a rebuild of unchanged sources runs nothing at all.
         image := cache_blob_put(&mut store, view(output));
@@ -5108,8 +5456,8 @@ fn cache_module_key<a, b, d, e, g>(
     return store_hash(view(buf));
 }
 // The one line a cached build prints: what was reused, what was not, and what ran.
-fn cache_report<a>(c: (&a mut Cache), relinked: u64) -> unit {
-    if c.quiet != 0 {
+fn cache_report<a>(c: (&a mut Cache), relinked: u64, verbose: bool = false) -> unit {
+    if (c.quiet != 0) || !show_cache_log(verbose) {
         return ();
     }
     host::print(view("grail: cache: "));
@@ -5140,7 +5488,7 @@ fn cache_report<a>(c: (&a mut Cache), relinked: u64) -> unit {
 }
 // The whole-program key is over every input the build reads, so a hit means nothing has to run: the
 // image in the store is the image this build would produce.
-fn cache_up_to_date<a, b, d>(c: (&a mut Cache), key: &b [u8], output: &d [u8], show_progress: bool = false, started_ms: u64 = 0) -> u64 {
+fn cache_up_to_date<a, b, d>(c: (&a mut Cache), key: &b [u8], output: &d [u8], show_progress: bool = false, started_ms: u64 = 0, verbose: bool = false) -> u64 {
     blob := cache_field(view(c.root), view("prog"), view(key), view("blob"));
     if !cache_blob_ok(&mut c, view(blob)) {
         return 0;
@@ -5196,7 +5544,7 @@ fn cache_up_to_date<a, b, d>(c: (&a mut Cache), key: &b [u8], output: &d [u8], s
         progress_fresh(output, view(count), ms);
     }
     // The same shape as a rebuild reports, so one line always says what hit, what missed and what ran.
-    if c.quiet == 0 {
+    if (c.quiet == 0) && show_cache_log(verbose) {
         host::print(view("grail: cache: "));
         host::print(view(count));
         host::print(view(" hit, 0 miss; program up to date\n"));
