@@ -288,8 +288,9 @@ fn push_clear_line<a>(out: (&a mut u8[])) -> unit {
     push_ansi(out, view("2K"));
     return ();
 }
-// Right-aligned 12-column Cargo-style verb with optional ANSI styling:
-//   style 0 = bold green (1;32m), style 1 = bold cyan (1;36m), style 2 = bold red (1;31m).
+// Right-aligned 12-column Cargo-style verb with rich ANSI palette:
+//   0 = bold bright green (Compiling/Finished), 1 = bold bright cyan (Building/Checking),
+//   2 = bold bright red (Failed), 3 = bold bright magenta (Linking), 4 = bold blue/cyan (Compiled/Cached).
 fn push_verb<a, b>(out: (&a mut u8[]), verb: &b [u8], style: u64, color: bool) -> unit {
     mut pad: u64 = 0;
     if verb.len() < 12 {
@@ -300,11 +301,15 @@ fn push_verb<a, b>(out: (&a mut u8[]), verb: &b [u8], style: u64, color: bool) -
     }
     if color {
         if style == 1 {
-            push_ansi(out, view("1;36m"));
+            push_ansi(out, view("1;96m"));
         } else if style == 2 {
-            push_ansi(out, view("1;31m"));
+            push_ansi(out, view("1;91m"));
+        } else if style == 3 {
+            push_ansi(out, view("1;95m"));
+        } else if style == 4 {
+            push_ansi(out, view("1;36m"));
         } else {
-            push_ansi(out, view("1;32m"));
+            push_ansi(out, view("1;92m"));
         }
     }
     push_bytes(out, verb);
@@ -312,6 +317,28 @@ fn push_verb<a, b>(out: (&a mut u8[]), verb: &b [u8], style: u64, color: bool) -
         push_ansi(out, view("0m"));
     }
     return ();
+}
+fn push_colored<a, b, c>(out: (&a mut u8[]), code: &b [u8], text: &c [u8], color: bool) -> unit {
+    if text.len() == 0 {
+        return ();
+    }
+    if color {
+        push_ansi(out, code);
+    }
+    push_bytes(out, text);
+    if color {
+        push_ansi(out, view("0m"));
+    }
+    return ();
+}
+fn format_timer_tenths(ms: u64) -> u8[] {
+    secs := ms / 1000;
+    tenths := (ms % 1000) / 100;
+    mut out = decimal(secs);
+    out.push(46); // '.'
+    out.push(u8(48 + tenths));
+    out.push(115); // 's'
+    return out;
 }
 fn push_dim<a, b>(out: (&a mut u8[]), text: &b [u8], color: bool) -> unit {
     if text.len() == 0 {
@@ -340,38 +367,46 @@ fn push_progress_bar<a, b, c>(
     push_clear_line(out);
     push_verb(out, verb, 1, color);
     out.push(32);
-    out.push(91); // '['
+    push_dim(out, view("["), color);
     bar_width: u64 = 26;
     if (total == 0) || (done >= total) {
+        if color { push_ansi(out, view("1;92m")); }
         for i in bar_width {
             out.push(61); // '='
         }
+        if color { push_ansi(out, view("0m")); }
     } else {
         mut filled: u64 = (done * bar_width) / total;
         if filled >= bar_width {
             filled = bar_width - 1;
         }
+        if color { push_ansi(out, view("1;92m")); }
         for i in filled {
             out.push(61); // '='
         }
+        if color { push_ansi(out, view("1;93m")); }
         out.push(62); // '>'
+        if color { push_ansi(out, view("0m")); }
         rem := bar_width - 1 - filled;
         for i in rem {
             out.push(32); // ' '
         }
     }
-    out.push(93); // ']'
+    push_dim(out, view("]"), color);
     out.push(32);
     d_str := decimal(done);
     t_str := decimal(total);
+    if color { push_ansi(out, view("1;97m")); }
     push_bytes(out, view(d_str));
-    out.push(47); // '/'
-    push_bytes(out, view(t_str));
+    if color { push_ansi(out, view("0m")); }
+    push_dim(out, view("/"), color);
+    push_dim(out, view(t_str), color);
     visible := 43 + d_str.len() + t_str.len();
-    max_cols: u64 = 79;
+    max_cols: u64 = 96;
     if (active.len() != 0) && (visible + 2 < max_cols) {
-        push_bytes(out, view(": "));
+        push_dim(out, view(": "), color);
         avail := max_cols - visible - 2;
+        if color { push_ansi(out, view("33m")); }
         if active.len() <= avail {
             push_bytes(out, active);
         } else if avail > 3 {
@@ -384,6 +419,7 @@ fn push_progress_bar<a, b, c>(
                 out.push(active[i]);
             }
         }
+        if color { push_ansi(out, view("0m")); }
     }
     return ();
 }
@@ -649,7 +685,7 @@ fn progress_linking<a, b>(p: (&a mut Progress), output: &b [u8], modules: u64) -
             push_bytes(&mut extra, view(" modules)"));
         }
     }
-    progress_emit_line(p, view("Linking"), 1, view(base), view(extra));
+    progress_emit_line(p, view("Linking"), 3, view(base), view(extra));
     return ();
 }
 fn progress_build_finished<a, b>(p: (&a mut Progress), output: &b [u8], ms: u64, cached: u64, compiled: u64, has_cache: bool) -> unit {
@@ -3126,6 +3162,27 @@ fn active_module_names<a, b>(groups: (&a ModuleGroup[]), state: (&b u64[])) -> u
     }
     return out;
 }
+fn active_module_names_timed<a, b, c>(groups: (&a ModuleGroup[]), state: (&b u64[]), starts: (&c u64[]), now_ms: u64) -> u8[] {
+    mut out = u8[];
+    mut first = true;
+    for g in groups.len() {
+        if state[g] == 1 {
+            if !first {
+                push_bytes(&mut out, view(", "));
+            }
+            push_bytes(&mut out, view(groups[g].name));
+            mut el: u64 = 0;
+            if starts[g] < now_ms {
+                el = now_ms - starts[g];
+            }
+            push_bytes(&mut out, view(" ("));
+            push_bytes(&mut out, view(format_timer_tenths(el)));
+            out.push(41); // ')'
+            first = false;
+        }
+    }
+    return out;
+}
 fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     command: (&a u8[][]),
     at: u64,
@@ -3566,15 +3623,17 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                             } else if prog.verbose {
                                 mut active = u8[];
                                 if prog.tty {
-                                    active = active_module_names(&groups, &state);
+                                    active = active_module_names_timed(&groups, &state, &starts, now);
                                 }
                                 progress_module_done(&mut prog, checking, done_now, total, view(groups[g].name), ms, view(active));
                             } else if prog.tty {
-                                active := active_module_names(&groups, &state);
+                                active := active_module_names_timed(&groups, &state, &starts, now);
+                                mut dur = copy(view("in "));
+                                push_bytes(&mut dur, view(format_duration(ms)));
                                 if checking {
-                                    progress_bar_draw(&mut prog, view("Checking"), done_now, total, view(active));
+                                    progress_emit_step(&mut prog, view("Checked"), 4, view(""), view(groups[g].name), view(dur), view("Checking"), done_now, total, view(active));
                                 } else {
-                                    progress_bar_draw(&mut prog, view("Building"), done_now, total, view(active));
+                                    progress_emit_step(&mut prog, view("Compiled"), 4, view(""), view(groups[g].name), view(dur), view("Building"), done_now, total, view(active));
                                 }
                             }
                         }
@@ -3585,9 +3644,19 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 if !reaped && !activity {
                     mut wait_ms: u64 = 20;
                     if running == 1 {
-                        wait_ms = 200;
+                        wait_ms = 100;
                     }
                     host::ready(pipes[focus], wait_ms);
+                    if prog.enabled && prog.tty && (running > 0) {
+                        tick_now := host::now_ms();
+                        done_now := cached_count + finished_compiles + skipped_count;
+                        active := active_module_names_timed(&groups, &state, &starts, tick_now);
+                        if checking {
+                            progress_bar_draw(&mut prog, view("Checking"), done_now, total, view(active));
+                        } else {
+                            progress_bar_draw(&mut prog, view("Building"), done_now, total, view(active));
+                        }
+                    }
                 }
             }
             if state[pick] != 3 {

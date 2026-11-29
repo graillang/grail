@@ -1,3 +1,8 @@
+## Unreleased
+
+- **Grail Compiler CLI (`compiler/cli.grl`)**: Upgraded live build progress UI with richer ANSI colours (bold bright green `Compiling`/`Finished`, bright cyan `Building`/`Checking`, bright magenta `Linking`, teal `Compiled`/`Checked`, green progress fill with amber arrowhead), live ticking per-module elapsed timers (`mod (1.4s)`) updated every 100 ms, and per-module compile durations printed on completion.
+- **Justfile (`justfile`)**: Added `ab-engine-build` (compile without launching) and `ab-engine-silent` (`AB_MUTE=1 SDL_AUDIODRIVER=dummy`) recipes.
+
 ## [0.2.0] (2026-11-29)
 
 - **First-class function contracts (`requires` / `ensures`) and property declarations (`invariant` / `witness` / `action` / `@action` / `@pure`):**

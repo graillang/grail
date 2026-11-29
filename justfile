@@ -42,6 +42,20 @@ gate *args:
 build:
     bun tools/native.mjs build
 
+# Build the Grail Abundance engine without launching it.
+ab-engine-build:
+    bun abundance/tools/build-ab-engine.mjs
+
+# Build and run the Grail Abundance engine; optional arguments are forwarded literally.
+ab-engine *args:
+    bun abundance/tools/build-ab-engine.mjs
+    .work/ab-engine-grail/ab-engine-grail "$@"
+
+# Build and run the Grail Abundance engine silently (SDL_AUDIODRIVER=dummy) for headless/private-display testing.
+ab-engine-silent *args:
+    bun abundance/tools/build-ab-engine.mjs
+    SDL_AUDIODRIVER=dummy .work/ab-engine-grail/ab-engine-grail "$@"
+
 # Cross-build the Windows x86-64 PE/COFF target and inspect objects and images.
 windows-check:
     bun tools/windows.mjs check
