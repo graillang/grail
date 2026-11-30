@@ -267,22 +267,99 @@ pub fn note_used<a, b>(dir: &a [u8], names: (&b u8[][])) -> unit {
         host::mkdir(view(used));
     }
     name := hash(view(text));
-    staged := path(path(view(dir), view("stage")), view(cat_used(view(name))));
-    if host::write_file(view(staged), view(text)) != 0 {
-        host::remove(view(staged), 0);
-        return ();
-    }
-    if host::rename(view(staged), view(path(view(used), view(name)))) != 0 {
-        host::remove(view(staged), 0);
-    }
+    atomic_write(view(used), view(name), view(text));
     return ();
 }
 
-fn cat_used<a>(name: &a [u8]) -> u8[] {
+// Decimal digits of a non-negative integer.
+fn decimal_bytes(n: u64) -> u8[] {
+    mut rev = u8[];
+    mut v = n;
+    if v == 0 {
+        rev.push(48);
+        return rev;
+    }
+    while v != 0 {
+        rev.push(u8(48 + v % 10));
+        v = v / 10;
+    }
     mut out = u8[];
-    out.append(view("used."));
-    out.append(name);
+    mut i = rev.len();
+    while 0 < i {
+        i -= 1;
+        out.push(rev[i]);
+    }
     return out;
+}
+
+// Write `bytes` to `dir/name` atomically: exclusive temp file in `dir`, write all bytes, close,
+// fsync(2), then rename(2) into place. Removes the temp file on any error.
+fn atomic_write<a, b, d>(dir: &a [u8], name: &b [u8], bytes: &d [u8]) -> bool {
+    base := host::now_us();
+    mut tmp = u8[];
+    mut fd: u64 = wrapping_sub(0, 1);
+    for attempt in 10000 {
+        mut tname = u8[];
+        tname.append(view(".tmp."));
+        tname.append(name);
+        tname.push(46);
+        tname.append(view(decimal_bytes(base + attempt)));
+        cand := path(dir, view(tname));
+        got := host::open(view(cand), 3);
+        if got <= 9223372036854775807 {
+            tmp = cand;
+            fd = got;
+            break;
+        }
+    }
+    if tmp.len() == 0 {
+        return false;
+    }
+    mut ok = host::write_fd(fd, bytes) == bytes.len();
+    if host::close(fd) != 0 {
+        ok = false;
+    }
+    if ok {
+        if 9223372036854775807 < host::open(view(tmp), 4) {
+            ok = false;
+        }
+    }
+    if ok {
+        ok = host::rename(view(tmp), view(path(dir, name))) == 0;
+    }
+    if !ok {
+        host::remove(view(tmp), 0);
+    }
+    return ok;
+}
+
+// Move a corrupt per-function cache file out of `dir` into `dir/quarantine/` (or remove it if the
+// move fails) so a bad entry is rebuilt instead of failing or poisoning future runs.
+fn quarantine<a, b>(dir: &a [u8], name: &b [u8]) -> unit {
+    bad := path(dir, name);
+    qdir := path(dir, view("quarantine"));
+    if host::exists(view(qdir)) == 0 {
+        host::mkdir(view(qdir));
+    }
+    base := host::now_us();
+    mut moved = false;
+    for attempt in 1000 {
+        mut qname = u8[];
+        qname.append(name);
+        qname.push(46);
+        qname.append(view(decimal_bytes(base + attempt)));
+        dst := path(view(qdir), view(qname));
+        if host::exists(view(dst)) == 0 {
+            if host::rename(view(bad), view(dst)) == 0 {
+                moved = true;
+            }
+            break;
+        }
+    }
+    if !moved {
+        host::remove(view(bad), 0);
+    }
+    return ();
 }
 
 pub fn ensure<a>(dir: &a [u8]) -> unit {
@@ -304,7 +381,15 @@ pub fn load<a, b>(dir: &a [u8], name: &b [u8]) -> Unit {
         return none();
     }
     text := host::read_file(view(file));
-    return decode(text);
+    got := decode(text);
+    if got.key.len() == 0 {
+        // Distinguish a valid check-only unit (no asm) from a corrupt/truncated file: only
+        // quarantine files that fail structural/checksum decoding altogether.
+        if decode_piped(host::read_file(view(file))).key.len() == 0 {
+            quarantine(dir, name);
+        }
+    }
+    return got;
 }
 
 // A check's load: a full unit or a check unit - one with no text, which a check files (a check
@@ -314,24 +399,18 @@ pub fn load_checked<a, b>(dir: &a [u8], name: &b [u8]) -> Unit {
     if host::exists(view(file)) == 0 {
         return none();
     }
-    return decode_piped(host::read_file(view(file)));
+    got := decode_piped(host::read_file(view(file)));
+    if got.key.len() == 0 {
+        quarantine(dir, name);
+    }
+    return got;
 }
 
-// File a unit under `name`: written into `stage/`, then renamed into place, so no reader can see a
-// half entry.
-// The directory and its `stage/` are made once per run (`ensure`, from the run's set-up), not here:
-// a cold compile saves a unit per function, and two existence checks each were a third of the
-// store's system calls.
+// File a unit under `name`: written to an exclusive temp file in `dir`, fsynced, then renamed into
+// place, so no reader can see a half entry.
 pub fn save<a, b, d>(dir: &a [u8], name: &b [u8], u: (&d Unit)) -> unit {
     bytes := encode(u);
-    stage := path(path(view(dir), view("stage")), view(name));
-    if host::write_file(view(stage), view(bytes)) != 0 {
-        host::remove(view(stage), 0);
-        return ();
-    }
-    if host::rename(view(stage), view(path(view(dir), view(name)))) != 0 {
-        host::remove(view(stage), 0);
-    }
+    atomic_write(dir, name, view(bytes));
     return ();
 }
 
@@ -447,6 +526,7 @@ pub fn pack_read<a, b>(dir: &a [u8], name: &b [u8]) -> Pack {
     }
     mut r = Read { data: host::read_file(view(file)), at: 0, ok: 1 };
     if (r.data.len() < 4) || (r.data[0] != 71) || (r.data[1] != 80) || (r.data[2] != 75) || (r.data[3] != 49) {
+        quarantine(dir, name);
         return pack_none();
     }
     r.at = 4;
@@ -457,6 +537,7 @@ pub fn pack_read<a, b>(dir: &a [u8], name: &b [u8]) -> Pack {
         off := rv(&mut r);
         len := rv(&mut r);
         if (r.ok == 0) || (r.data.len() < off) || ((r.data.len() - off) < len) {
+            quarantine(dir, name);
             return pack_none();
         }
         p.names.push(n);
@@ -507,15 +588,7 @@ pub fn pack_write<a, b, d, e, f, g>(dir: &a [u8], name: &b [u8], names: (&d u8[]
         wv10(&mut head, lens[i]);
     }
     head.append(data);
-    file := path(view(dir), view(name));
-    stage := path(path(view(dir), view("stage")), view(name));
-    if host::write_file(view(stage), view(head)) != 0 {
-        host::remove(view(stage), 0);
-        return ();
-    }
-    if host::rename(view(stage), view(file)) != 0 {
-        host::remove(view(stage), 0);
-    }
+    atomic_write(dir, name, view(head));
     return ();
 }
 

@@ -19,6 +19,10 @@
 //  (q) staging     - a build never stages into a directory another build holds: staging names come
 //                    from the shared monotonic clock, so two builds on one store meet on the same name,
 //                    and a shared directory once filed one build's record text as another's object.
+//  (r) llvm parts  - LLVM parts, blobs and records are written via same-dir exclusive temp + fsync +
+//                    rename; empty parts, truncated parts (even with valid magic), poisoned archive
+//                    blobs containing zero-byte members, and corrupt records/sidecars are rejected,
+//                    quarantined, and rebuilt cleanly.
 //
 // (c) is also where the *independence* of a module's emitted text is pinned, by measurement rather
 // than by argument: every label is minted in its module's own namespace from a counter that restarts
@@ -490,6 +494,127 @@ function proveCorruption() {
   assert.deepEqual(bytes(output), bytes(reference), 'a rebuilt image is not the uncached build');
   assert.equal(storeDigest(readFileSync(join(store, 'blob', image))), image, 'the corrupted image must be repaired');
   return { rebuilt: rebuilt.line, healed: healed.line, afterImage: afterImage.line };
+}
+
+function makePoisonedArchiveWithEmptyMember() {
+  // Valid `!<arch>\n` archive whose sole member (`bad.o/`) has size 0 bytes: simulates the failure
+  // mode where an empty part was packed into a blob whose own bytes still hash to its blob name.
+  const magic = Buffer.from('!<arch>\n', 'ascii');
+  const hdr = Buffer.alloc(60, 0x20);
+  hdr.write('bad.o/', 0, 'ascii');
+  hdr.write('0', 16, 'ascii');
+  hdr.write('0', 28, 'ascii');
+  hdr.write('0', 34, 'ascii');
+  hdr.write('100644', 40, 'ascii');
+  hdr.write('0', 48, 'ascii');
+  hdr[58] = 0x60;
+  hdr[59] = 0x0a;
+  return Buffer.concat([magic, hdr]);
+}
+
+function listFilesRecursive(dir) {
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const name of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, name.name);
+    if (name.isDirectory()) out.push(...listFilesRecursive(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+function proveLlvmParts() {
+  // Dedicated cache root so llvm-parts/ and quarantine/ stay isolated to this proof.
+  const llvmRoot = join(work, 'store-llvm-parts');
+  rmSync(llvmRoot, { recursive: true, force: true });
+  write(6);
+  const output = join(project, 'target/llvm-parts-bin');
+  const runRelease = () => {
+    const env = { ...process.env, GRAIL_CACHE_DIR: llvmRoot };
+    const r = spawnSync(compiler, ['build', '--release', '--cache', '-o', output], { cwd: project, encoding: 'utf8', env, timeout: 900_000 });
+    return { status: r.status, output: (r.stdout ?? '') + (r.stderr ?? '') };
+  };
+
+  // Cold release build: populates llvm-parts/*.o + *.sha and x86_64/blob/*.
+  const cold = runRelease();
+  assert.equal(cold.status, 0, `cold --release --cache build failed\n${cold.output}`);
+  assert.equal(run(output), '25', 'cold --release build prints wrong answer');
+
+  const partsDir = join(llvmRoot, 'llvm-parts');
+  const partObjects = readdirSync(partsDir).filter(f => f.endsWith('.o')).sort();
+  assert.ok(partObjects.length > 0, 'expected cached LLVM parts in llvm-parts/');
+  for (const f of partObjects) {
+    const oPath = join(partsDir, f);
+    const shaPath = join(partsDir, f.slice(0, -2) + '.sha');
+    assert.ok(existsSync(shaPath), `missing .sha sidecar for ${f}`);
+    const data = readFileSync(oPath);
+    assert.ok(data.length > 0, `empty part ${f} after cold build`);
+    assert.equal(readFileSync(shaPath, 'utf8'), storeDigest(data), `.sha digest mismatch for ${f}`);
+  }
+  const leftovers0 = listFilesRecursive(llvmRoot).filter(f => f.split('/').pop().startsWith('.tmp.'));
+  assert.equal(leftovers0.length, 0, `leftover .tmp.* files after cold build: ${leftovers0.join(', ')}`);
+
+  // (1) Simulate host restart killing clang mid-write: zero-byte part in llvm-parts/.
+  const victim = partObjects[0];
+  const victimPath = join(partsDir, victim);
+  const victimSha = join(partsDir, victim.slice(0, -2) + '.sha');
+  const origSize = readFileSync(victimPath).length;
+  writeFileSync(victimPath, Buffer.alloc(0));
+  rmSync(join(llvmRoot, target, 'map', 'prog'), { recursive: true, force: true });
+  rmSync(join(llvmRoot, target, 'map', 'unit'), { recursive: true, force: true });
+  const afterEmpty = runRelease();
+  assert.equal(afterEmpty.status, 0, `build after zero-byte LLVM part failed\n${afterEmpty.output}`);
+  assert.equal(run(output), '25', 'build after zero-byte LLVM part prints wrong answer');
+  assert.equal(readFileSync(victimPath).length, origSize, 'zero-byte LLVM part must be rebuilt');
+  assert.equal(readFileSync(victimSha, 'utf8'), storeDigest(readFileSync(victimPath)), 'rebuilt part digest must match .sha');
+  const qDir = join(llvmRoot, 'quarantine');
+  assert.ok(existsSync(qDir) && readdirSync(qDir).some(f => f.startsWith(victim + '.')), 'zero-byte part must be quarantined');
+
+  // (2) Truncated part that STILL keeps valid 16-byte bitcode/ELF magic: only digest catches it.
+  const truncated = readFileSync(victimPath).subarray(0, 16);
+  writeFileSync(victimPath, truncated);
+  const qBefore2 = readdirSync(qDir).length;
+  rmSync(join(llvmRoot, target, 'map', 'prog'), { recursive: true, force: true });
+  rmSync(join(llvmRoot, target, 'map', 'unit'), { recursive: true, force: true });
+  const afterTrunc = runRelease();
+  assert.equal(afterTrunc.status, 0, `build after truncated LLVM part failed\n${afterTrunc.output}`);
+  assert.equal(run(output), '25', 'build after truncated LLVM part prints wrong answer');
+  assert.equal(readFileSync(victimPath).length, origSize, 'truncated LLVM part must be rebuilt');
+  assert.ok(readdirSync(qDir).length > qBefore2, 'truncated LLVM part must be quarantined');
+
+  // (3) Poisoned archive blob containing a 0-byte member, filed under its OWN real digest so only
+  // structural/member validation on blob read catches it.
+  const poisonBytes = makePoisonedArchiveWithEmptyMember();
+  const poisonDigest = storeDigest(poisonBytes);
+  const blobDir = join(llvmRoot, target, 'blob');
+  writeFileSync(join(blobDir, poisonDigest), poisonBytes);
+  const unitDir = join(llvmRoot, target, 'map', 'unit');
+  const unitFiles = readdirSync(unitDir).filter(f => !f.endsWith('.used'));
+  assert.ok(unitFiles.length > 0, 'expected unit records after release build');
+  const poisonedUnit = join(unitDir, unitFiles[0]);
+  const unitBody = readFileSync(poisonedUnit, 'utf8');
+  assert.match(unitBody, /^obj [0-9a-f]{64}$/m, 'unit record must name an obj blob');
+  writeFileSync(poisonedUnit, unitBody.replace(/^obj [0-9a-f]{64}$/m, `obj ${poisonDigest}`));
+  rmSync(join(llvmRoot, target, 'map', 'prog'), { recursive: true, force: true });
+  const qBefore3 = readdirSync(qDir).length;
+  const afterPoison = runRelease();
+  assert.equal(afterPoison.status, 0, `build after poisoned archive blob failed\n${afterPoison.output}`);
+  assert.equal(run(output), '25', 'build after poisoned archive blob prints wrong answer');
+  assert.ok(!existsSync(join(blobDir, poisonDigest)), 'poisoned archive blob must be removed from blob/');
+  assert.ok(readdirSync(qDir).length > qBefore3, 'poisoned archive blob must be quarantined');
+  assert.ok(!readFileSync(poisonedUnit, 'utf8').includes(poisonDigest), 'unit record must be repaired with a valid object blob');
+
+  // (4) Corrupt .sha sidecar + corrupt unit record recover cleanly with zero .tmp.* leftovers.
+  writeFileSync(victimSha, '0'.repeat(64));
+  writeFileSync(poisonedUnit, 'not a grail cache record');
+  rmSync(join(llvmRoot, target, 'map', 'prog'), { recursive: true, force: true });
+  const afterRecordCorrupt = runRelease();
+  assert.equal(afterRecordCorrupt.status, 0, `build after corrupt .sha/record failed\n${afterRecordCorrupt.output}`);
+  assert.equal(run(output), '25', 'build after corrupt .sha/record prints wrong answer');
+  const leftovers1 = listFilesRecursive(llvmRoot).filter(f => f.split('/').pop().startsWith('.tmp.'));
+  assert.equal(leftovers1.length, 0, `leftover .tmp.* files after recovery: ${leftovers1.join(', ')}`);
+
+  return { parts: partObjects.length, quarantined: readdirSync(qDir).length };
 }
 
 // ---- (f) pruning ------------------------------------------------------------------------------
@@ -1196,6 +1321,7 @@ const flagProof = proveFlags();
 const interfaceProof = proveInterfaces();
 const staging = proveStaging();
 const corruption = proveCorruption();
+const llvmParts = proveLlvmParts();
 const pruning = provePruning();
 const modules = proveModules();
 const editCost = proveEditCost(flags.includes('--big') ? 2000 : 400);
@@ -1330,6 +1456,7 @@ console.log(`(l) memo keys  a warm rebuild of the compiler: ${memoKeys.hits} bod
 console.log(`(f) pruning    --keep 0 after an edit dropped ${pruning.pruned.records} records and ${pruning.pruned.blobs} blobs; next build ${pruning.again.hits} hit, ${pruning.again.misses} miss`);
 console.log(`(o) comptime   probes: cold ${comptimeValues.cold.probes}, unchanged ${comptimeValues.warm.probes}, an edit elsewhere ${comptimeValues.elsewhere.probes}, an edit to a reached body ${comptimeValues.reached.probes}, then elsewhere again ${comptimeValues.again.probes}`);
 console.log(`(q) staging    a cold build beside ${staging.held} staging directories held by another build left every one alone`);
+console.log(`(r) llvm parts ${llvmParts.parts} validated parts (.o + .sha); empty, truncated, poisoned-archive and corrupt-record cases quarantined (${llvmParts.quarantined} files) and rebuilt cleanly`);
 console.log(`(n) check      a check with a failing cc passed, and check and build agree on a failing value (${checkNoCc} errors)`);
 console.log('');
 console.log('build cache verified');

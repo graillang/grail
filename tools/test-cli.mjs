@@ -834,4 +834,30 @@ witness settlement_reachable(s: &Escrow) -> bool {
   assert.equal(ran.stdout, '29 117 39\n');
   checks++;
 }
+// Build-cache LLVM part atomicity & recovery: empty and truncated parts are quarantined and rebuilt.
+if (process.platform === 'linux') {
+  const dir = join(work, 'cache-llvm-part-recovery'); mkdirSync(dir, { recursive: true });
+  const storeDir = join(dir, 'store');
+  writeFileSync(join(dir, 'main.grl'), 'fn sum(n: u64) -> u64 { mut s: u64 = 0; for i in n { s += i + 1; } return s; }\nfn main() { println(sum(10)); }\n');
+  const env = { ...process.env, GRAIL_CACHE_DIR: storeDir };
+  const cold = spawnSync(grail, ['build', '--release', '--cache', 'main.grl', '-o', 'target/main'], { cwd: dir, env, encoding: 'utf8', timeout: 120_000 });
+  assert.equal(cold.status, 0, cold.stdout + cold.stderr);
+  const partsDir = join(storeDir, 'llvm-parts');
+  const part = readdirSync(partsDir).filter(f => f.endsWith('.o')).sort()[0];
+  assert.ok(part, 'expected llvm-parts/*.o');
+  const partPath = join(partsDir, part);
+  const origLen = readFileSync(partPath).length;
+  // Truncate to 0 bytes, clear unit/prog maps so llvm-parts is consulted, and verify automatic rebuild.
+  writeFileSync(partPath, Buffer.alloc(0));
+  rmSync(join(storeDir, 'x86_64', 'map', 'prog'), { recursive: true, force: true });
+  rmSync(join(storeDir, 'x86_64', 'map', 'unit'), { recursive: true, force: true });
+  const recovered = spawnSync(grail, ['build', '--release', '--cache', 'main.grl', '-o', 'target/main'], { cwd: dir, env, encoding: 'utf8', timeout: 120_000 });
+  assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr);
+  assert.equal(readFileSync(partPath).length, origLen, 'repaired part length mismatch');
+  assert.ok(existsSync(join(storeDir, 'quarantine')) && readdirSync(join(storeDir, 'quarantine')).some(f => f.startsWith(part + '.')), 'empty part must be quarantined');
+  const ran = spawnSync(join(dir, 'target/main'), [], { cwd: dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout, '55\n');
+  checks++;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

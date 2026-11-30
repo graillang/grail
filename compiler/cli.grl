@@ -2519,8 +2519,11 @@ fn unit_restore<a, b, d, e, g>(
     if host::exists(view(path)) == 0 {
         return false;
     }
-    cache_touch(view(store.root), view("unit"), view(key));
-    text := host::read_file(view(path));
+    text := read_if_present(view(path));
+    if !starts(view(text), view("// grail-cache-unit ")) {
+        cache_quarantine_record(view(path));
+        return false;
+    }
     rows := lines(view(text));
     mut links_blob = u8[];
     mut obj_blob = u8[];
@@ -2541,12 +2544,14 @@ fn unit_restore<a, b, d, e, g>(
             facts_blob = item(&w, 1);
         }
     }
-    if (links_blob.len() == 0) || (obj_blob.len() == 0) {
+    if (links_blob.len() != 64) || (obj_blob.len() != 64) {
+        cache_quarantine_record(view(path));
         return false;
     }
-    if !cache_blob_ok(&mut store, view(links_blob)) || !cache_blob_ok(&mut store, view(obj_blob)) {
+    if !cache_blob_ok(&mut store, view(links_blob)) || !cache_blob_ok_object(&mut store, view(obj_blob)) {
         return false;
     }
+    cache_touch(view(store.root), view("unit"), view(key));
     if (iface_blob.len() != 0) && !cache_blob_ok(&mut store, view(iface_blob)) {
         return false;
     }
@@ -2608,7 +2613,7 @@ fn unit_file<a, b, d, e, g>(
     if links_blob.len() != 64 {
         return ();
     }
-    obj_blob := cache_blob_put(&mut store, view(cat(view(stem), view(".o"))));
+    obj_blob := cache_blob_put_object(&mut store, view(cat(view(stem), view(".o"))));
     if obj_blob.len() != 64 {
         return ();
     }
@@ -2692,8 +2697,13 @@ fn unit_restore_check<a, b, e, g>(store: (&a mut Cache), key: &b [u8], ifaces: &
         if host::exists(view(path)) == 0 {
             continue;
         }
+        text := read_if_present(view(path));
+        if !starts(view(text), view("// grail-cache-")) {
+            cache_quarantine_record(view(path));
+            continue;
+        }
         cache_touch(view(store.root), view(what), view(key));
-        rows := lines(view(host::read_file(view(path))));
+        rows := lines(view(text));
         mut ok = true;
         mut blobs = u8[][];
         mut dests = u8[][];
@@ -2893,7 +2903,14 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
         if !thin {
             run.push(copy(view(output)));
             rc := host::command(run);
-            if (rc == 0) && cg_prog.enabled {
+            if rc != 0 {
+                return rc;
+            }
+            if !valid_part_object(view(read_if_present(view(output)))) {
+                say(view("grail: clang -O2 produced an empty or invalid object file"));
+                return 1;
+            }
+            if cg_prog.enabled {
                 mut ms: u64 = 0;
                 now := host::now_ms();
                 if single_start < now {
@@ -2901,11 +2918,15 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
                 }
                 progress_codegen_done(&mut cg_prog, 1, 1, view(input_base), ms);
             }
-            return rc;
+            return 0;
         }
         bitcode := cat(view(input), view(".bc"));
         run.push(bitcode.copy());
         if host::command(run) != 0 {
+            return 1;
+        }
+        if !valid_part_object(view(read_if_present(view(bitcode)))) {
+            say(view("grail: clang -O2 produced an empty or invalid bitcode object"));
             return 1;
         }
         if cg_prog.enabled {
@@ -2954,11 +2975,22 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
             keyed.push(0);
         }
         push_bytes(&mut keyed, view(part_text));
-        stored := path_join(view(parts_store), view(cat(view(decimal(xxhash::hash64(view(keyed), 0))), view(".o"))));
+        key_stem := decimal(xxhash::hash64(view(keyed), 0));
+        stored := path_join(view(parts_store), view(cat(view(key_stem), view(".o"))));
+        stored_sha := path_join(view(parts_store), view(cat(view(key_stem), view(".sha"))));
         if host::exists(view(stored)) != 0 {
-            objects.push(stored);
-            part_cached += 1;
-            continue;
+            pbytes := read_if_present(view(stored));
+            psha := read_if_present(view(stored_sha));
+            if valid_part_object(view(pbytes)) && (psha.len() == 64) && eq(view(store_hash(view(pbytes))), view(psha)) {
+                objects.push(stored);
+                part_cached += 1;
+                continue;
+            }
+            // Empty, truncated, invalid magic, or digest mismatch: quarantine and rebuild.
+            cache_quarantine_file(view(stored));
+            cache_quarantine_file(view(stored_sha));
+        } else if host::exists(view(stored_sha)) != 0 {
+            cache_quarantine_file(view(stored_sha));
         }
         host::write_file(view(part), view(part_text));
         compiled.push(object.copy());
@@ -3034,16 +3066,34 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
         }
         progress_build_finished(&mut cg_prog, view(input_base), cg_ms, part_cached, part_done, part_cached != 0);
     }
-    // Into the store: copied under a name of this process's, then renamed, so a reader never sees a
-    // half-written object.
+    // Validate every freshly compiled part before caching or packing it, then publish both `.o`
+    // and its `.sha` digest atomically (exclusive same-dir temp, fsync, rename).
     for q in compiled.len() {
-        bytes := host::read_file(view(item(&compiled, q)));
-        pending := cat(view(item(&destinations, q)), view(cat(view(".tmp"), view(decimal(host::now_ms())))));
-        host::write_file(view(pending), view(bytes));
-        host::rename(view(pending), view(item(&destinations, q)));
+        bytes := read_if_present(view(item(&compiled, q)));
+        if !valid_part_object(view(bytes)) {
+            say(view("grail: clang -O2 produced an empty or invalid LLVM part object"));
+            return 1;
+        }
+        dest := item(&destinations, q);
+        digest := store_hash(view(bytes));
+        if cache_atomic_write(view(dest), view(bytes)) {
+            // Strip trailing `.o` and append `.sha`.
+            mut sha_dest = u8[];
+            if dest.len() >= 2 {
+                push_bytes(&mut sha_dest, view(dest[0..dest.len() - 2]));
+            }
+            push_bytes(&mut sha_dest, view(".sha"));
+            cache_atomic_write(view(sha_dest), view(digest));
+        }
     }
     if thin {
         return thin_archive(view(output), &objects);
+    }
+    for k in objects.len() {
+        if !valid_part_object(view(read_if_present(view(item(&objects, k))))) {
+            say(view("grail: refusing to merge an empty or invalid LLVM part object"));
+            return 1;
+        }
     }
     mut link = u8[][tool(view("GRAIL_LINKER"), view("ld.lld")), copy(view("-m")), copy(view(emulation)), copy(view("-r"))];
     for k in objects.len() {
@@ -3051,7 +3101,12 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
     }
     link.push(copy(view("-o")));
     link.push(copy(view(output)));
-    return host::command(link);
+    rc := host::command(link);
+    if (rc == 0) && !valid_part_object(view(read_if_present(view(output)))) {
+        say(view("grail: relocatable link produced an empty or invalid object"));
+        return 1;
+    }
+    return rc;
 }
 // Bytes of peak memory a clang -O2 run takes per byte of LLVM text it is given (measured: 18.6x on
 // the compiler's largest part, rounded up).
@@ -3084,12 +3139,60 @@ fn memory_budget() -> u64 {
 // No symbol table (`S`): the link takes every member (--whole-archive), and building one would
 // make llvm-ar read every bitcode member.
 fn thin_archive<a, b>(output: &a [u8], members: (&b u8[][])) -> u64 {
-    host::remove(output, 0);
-    mut ar = u8[][tool(view("GRAIL_AR"), view("llvm-ar")), copy(view("rcSD")), copy(output)];
+    if members.len() == 0 {
+        say(view("grail: refusing to archive zero object members"));
+        return 1;
+    }
+    for k in members.len() {
+        if !valid_part_object(view(read_if_present(view(item(&members, k))))) {
+            say(view("grail: refusing to archive an empty or invalid object member"));
+            return 1;
+        }
+    }
+    dir := dirname(output);
+    name := file_name_only(output);
+    base := host::now_us();
+    mut tmp = u8[];
+    for attempt in 10000 {
+        mut tname = copy(view(".tmp."));
+        push_bytes(&mut tname, view(name));
+        tname.push(46);
+        push_bytes(&mut tname, view(decimal(base + attempt)));
+        cand := path_join(view(dir), view(tname));
+        got := host::open(view(cand), 3);
+        if got <= 9223372036854775807 {
+            host::close(got);
+            host::remove(view(cand), 0);
+            tmp = cand;
+            break;
+        }
+    }
+    if tmp.len() == 0 {
+        return 1;
+    }
+    mut ar = u8[][tool(view("GRAIL_AR"), view("llvm-ar")), copy(view("rcSD")), tmp.copy()];
     for k in members.len() {
         ar.push(item(&members, k));
     }
-    return host::command(ar);
+    if host::command(ar) != 0 {
+        host::remove(view(tmp), 0);
+        return 1;
+    }
+    ar_bytes := read_if_present(view(tmp));
+    if !valid_archive_bytes(view(ar_bytes)) {
+        host::remove(view(tmp), 0);
+        say(view("grail: archive validation failed (empty or invalid member)"));
+        return 1;
+    }
+    if 9223372036854775807 < host::open(view(tmp), 4) {
+        host::remove(view(tmp), 0);
+        return 1;
+    }
+    if host::rename(view(tmp), output) != 0 {
+        host::remove(view(tmp), 0);
+        return 1;
+    }
+    return 0;
 }
 fn unit_build_command<a>(args: (&a u8[][])) -> u64 {
     if args.len() == 0 {
@@ -3779,7 +3882,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
         cache_report(&mut store, 1, prog.verbose);
         // The image is this build's answer for as long as every input and every file the link named
         // is the one it was linked from, so a rebuild of unchanged sources runs nothing at all.
-        image := cache_blob_put(&mut store, view(output));
+        image := cache_blob_put_image(&mut store, view(output));
         if image.len() == 64 {
             mut record = u8[];
             push_bytes(&mut record, view("// grail-cache-program 1\nblob "));
@@ -4091,7 +4194,7 @@ fn cache_ensure<a>(c: (&a mut Cache)) -> unit {
     host::mkdir(view(path_join(view(c.root), view("inputs"))));
     // One generation per build that opens the store: what `grail cache prune` measures age in.
     generation := cache_generation(view(c.root)) + 1;
-    host::write_file(view(path_join(view(c.root), view("generation"))), view(decimal(generation)));
+    cache_atomic_write(view(path_join(view(c.root), view("generation"))), view(decimal(generation)));
     return ();
 }
 // The store's build counter (0 for a store no build has opened yet).
@@ -4100,13 +4203,282 @@ fn cache_generation<a>(root: &a [u8]) -> u64 {
     if host::exists(view(path)) == 0 {
         return 0;
     }
-    return number_of(view(host::read_file(view(path))));
+    return number_of(view(read_if_present(view(path))));
 }
 // Record that the current build used a record: `map/<kind>/<key>.used` holds its generation.
 fn cache_touch<a, b, d>(root: &a [u8], kind: &b [u8], key: &d [u8]) -> unit {
     used := cat(view(cache_record_path(view(root), view(kind), view(key))), view(".used"));
-    host::write_file(view(used), view(decimal(cache_generation(view(root)))));
+    cache_atomic_write(view(used), view(decimal(cache_generation(view(root)))));
     return ();
+}
+// Final path component without stripping `.grl`, for constructing sibling temp/quarantine names.
+fn file_name_only<a>(p: &a [u8]) -> u8[] {
+    mut start = 0;
+    for i in p.len() {
+        if is_sep(p[i]) {
+            start = i + 1;
+        }
+    }
+    mut out = u8[];
+    mut i = start;
+    while i < p.len() {
+        out.push(p[i]);
+        i += 1;
+    }
+    return out;
+}
+// Claim a unique temporary path in `dest`'s own directory with O_CREAT|O_EXCL, write all `bytes`,
+// close, optionally chmod (`mode != 0`), fsync(2), and rename(2) over `dest`. On any failure the
+// temporary file is removed and `dest` is untouched.
+fn cache_atomic_write_mode<a, b>(dest: &a [u8], bytes: &b [u8], mode: u64) -> bool {
+    dir := dirname(dest);
+    name := file_name_only(dest);
+    base := host::now_us();
+    mut tmp = u8[];
+    mut fd: u64 = wrapping_sub(0, 1);
+    for attempt in 10000 {
+        mut tname = copy(view(".tmp."));
+        push_bytes(&mut tname, view(name));
+        tname.push(46);
+        push_bytes(&mut tname, view(decimal(base + attempt)));
+        cand := path_join(view(dir), view(tname));
+        got := host::open(view(cand), 3);
+        if got <= 9223372036854775807 {
+            tmp = cand;
+            fd = got;
+            break;
+        }
+    }
+    if tmp.len() == 0 {
+        return false;
+    }
+    mut ok = host::write_fd(fd, bytes) == bytes.len();
+    if host::close(fd) != 0 {
+        ok = false;
+    }
+    if ok && (mode != 0) {
+        if host::chmod(view(tmp), mode) != 0 {
+            ok = false;
+        }
+    }
+    if ok {
+        if 9223372036854775807 < host::open(view(tmp), 4) {
+            ok = false;
+        }
+    }
+    if ok {
+        ok = host::rename(view(tmp), dest) == 0;
+    }
+    if !ok {
+        host::remove(view(tmp), 0);
+    }
+    return ok;
+}
+fn cache_atomic_write<a, b>(dest: &a [u8], bytes: &b [u8]) -> bool {
+    return cache_atomic_write_mode(dest, bytes, 0);
+}
+// Move a corrupt cache entry out of the live tree into `<cache_base>/quarantine/` (falling back to
+// unlink if rename fails) so a bad part, blob, or record is rebuilt instead of poisoning builds.
+fn cache_quarantine_file<a>(path: &a [u8]) -> unit {
+    if host::exists(path) == 0 {
+        return ();
+    }
+    qdir := path_join(view(cache_base()), view("quarantine"));
+    cache_mkdirs(view(qdir));
+    name := file_name_only(path);
+    base := host::now_us();
+    mut moved = false;
+    for attempt in 1000 {
+        mut qname = copy(view(name));
+        qname.push(46);
+        push_bytes(&mut qname, view(decimal(base + attempt)));
+        dst := path_join(view(qdir), view(qname));
+        if host::exists(view(dst)) == 0 {
+            if host::rename(path, view(dst)) == 0 {
+                moved = true;
+            }
+            break;
+        }
+    }
+    if !moved {
+        host::remove(path, 0);
+    }
+    return ();
+}
+fn cache_quarantine_blob<a, b>(c: (&a mut Cache), blob: &b [u8]) -> unit {
+    cache_quarantine_file(blob);
+    if c.root.len() != 0 {
+        host::remove(view(fp_path(&mut c, blob)), 0);
+    }
+    return ();
+}
+fn cache_quarantine_record<a>(path: &a [u8]) -> unit {
+    cache_quarantine_file(path);
+    host::remove(view(cat(path, view(".used"))), 0);
+    return ();
+}
+fn obj_le16<a>(b: &a [u8], off: u64) -> u64 {
+    return u64(b[off]) | (u64(b[off + 1]) << 8);
+}
+fn obj_le32<a>(b: &a [u8], off: u64) -> u64 {
+    return u64(b[off]) | (u64(b[off + 1]) << 8) | (u64(b[off + 2]) << 16) | (u64(b[off + 3]) << 24);
+}
+fn obj_le64<a>(b: &a [u8], off: u64) -> u64 {
+    return obj_le32(b, off) | (obj_le32(b, off + 4) << 32);
+}
+// Validate a single compiled object or LLVM bitcode part: non-empty with recognised magic (ELF,
+// LLVM IR bitcode or bitcode wrapper, Mach-O 32/64, or COFF) and intact top-level header bounds.
+fn valid_part_object<a>(b: &a [u8]) -> bool {
+    n := b.len();
+    if n < 8 {
+        return false;
+    }
+    // ELF: 0x7f 'E' 'L' 'F', minimum 64-bit header (64 B) or 32-bit header (52 B).
+    if (b[0] == 127) && (b[1] == 69) && (b[2] == 76) && (b[3] == 70) {
+        if n < 52 {
+            return false;
+        }
+        if (b[4] == 2) && (b[5] == 1) {
+            if n < 64 {
+                return false;
+            }
+            shoff := obj_le64(b, 40);
+            shentsize := obj_le16(b, 58);
+            shnum := obj_le16(b, 60);
+            if (shoff != 0) && (shnum != 0) {
+                if (shoff > n) || (shentsize == 0) || (shnum > (n - shoff) / shentsize) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    // Raw LLVM IR bitcode: 'B' 'C' 0xc0 0xde.
+    if (b[0] == 66) && (b[1] == 67) && (b[2] == 192) && (b[3] == 222) {
+        return true;
+    }
+    // LLVM bitcode wrapper: 0xde 0xc0 0x17 0x0b, 20-byte header with offset & size.
+    if (b[0] == 222) && (b[1] == 192) && (b[2] == 23) && (b[3] == 11) {
+        if n < 20 {
+            return false;
+        }
+        off := obj_le32(b, 8);
+        sz := obj_le32(b, 12);
+        return (sz >= 4) && (off <= n) && (sz <= n - off);
+    }
+    // Mach-O 32/64 (LE and BE).
+    if n >= 32 {
+        is_macho := ((b[0] == 207) && (b[1] == 250) && (b[2] == 237) && (b[3] == 254))
+            || ((b[0] == 254) && (b[1] == 237) && (b[2] == 250) && (b[3] == 207))
+            || ((b[0] == 206) && (b[1] == 250) && (b[2] == 237) && (b[3] == 254))
+            || ((b[0] == 254) && (b[1] == 237) && (b[2] == 250) && (b[3] == 206));
+        if is_macho {
+            return true;
+        }
+    }
+    // Windows COFF object: AMD64 (0x8664), ARM64 (0xaa64), or I386 (0x014c); 20-byte header.
+    if n >= 20 {
+        is_coff := ((b[0] == 100) && (b[1] == 134))
+            || ((b[0] == 100) && (b[1] == 170))
+            || ((b[0] == 76) && (b[1] == 1));
+        if is_coff {
+            return true;
+        }
+    }
+    return false;
+}
+// Validate an `ar` archive (`!<arch>\n`): intact headers, non-truncated member ranges, at least
+// one real object member, and every object member passes `valid_part_object` (so a poisoned archive
+// that packed a zero-byte or truncated part is rejected).
+fn valid_archive_bytes<a>(b: &a [u8]) -> bool {
+    n := b.len();
+    if (n < 8) || !eq(view(b[0..8]), view("!<arch>\n")) {
+        return false;
+    }
+    mut pos: u64 = 8;
+    mut members: u64 = 0;
+    while pos < n {
+        if pos + 60 > n {
+            return false;
+        }
+        if (b[pos + 58] != 96) || (b[pos + 59] != 10) {
+            return false;
+        }
+        mut sz: u64 = 0;
+        mut digits: u64 = 0;
+        for k in 10 {
+            ch := b[pos + 48 + k];
+            if (48 <= ch) && (ch <= 57) {
+                sz = sz * 10 + u64(ch - 48);
+                digits += 1;
+            } else if ch == 32 {
+                if digits != 0 {
+                    break;
+                }
+            } else {
+                return false;
+            }
+        }
+        if (digits == 0) || (sz > n - (pos + 60)) {
+            return false;
+        }
+        data_start := pos + 60;
+        data_end := data_start + sz;
+        // Skip archive symbol tables and GNU long-filename string table, but NOT GNU `/<digits>`
+        // long-name object members.
+        is_sym := (b[pos] == 47) && ((b[pos + 1] == 32) || (b[pos + 1] == 47) || (b[pos + 1] == 83));
+        is_bsd_sym := eq(view(b[pos..pos + 9]), view("__.SYMDEF"));
+        if !is_sym && !is_bsd_sym {
+            mut payload_start = data_start;
+            // BSD extended filename `#1/<len>`: skip `<len>` filename bytes at start of member.
+            if (b[pos] == 35) && (b[pos + 1] == 49) && (b[pos + 2] == 47) {
+                mut namelen: u64 = 0;
+                for k in 13 {
+                    ch := b[pos + 3 + k];
+                    if (48 <= ch) && (ch <= 57) {
+                        namelen = namelen * 10 + u64(ch - 48);
+                    } else {
+                        break;
+                    }
+                }
+                if namelen > sz {
+                    return false;
+                }
+                payload_start = data_start + namelen;
+            }
+            if !valid_part_object(view(b[payload_start..data_end])) {
+                return false;
+            }
+            members += 1;
+        }
+        pos = data_end + (sz & 1);
+    }
+    return members != 0;
+}
+fn valid_object_or_archive<a>(b: &a [u8]) -> bool {
+    return valid_part_object(b) || valid_archive_bytes(b);
+}
+fn valid_executable_image<a>(b: &a [u8]) -> bool {
+    n := b.len();
+    if n < 32 {
+        return false;
+    }
+    // ELF executable
+    if (b[0] == 127) && (b[1] == 69) && (b[2] == 76) && (b[3] == 70) {
+        return n >= 64;
+    }
+    // PE/COFF executable ('M' 'Z')
+    if (b[0] == 77) && (b[1] == 90) {
+        return n >= 64;
+    }
+    // Mach-O or Mach-O fat binary
+    is_macho := ((b[0] == 207) && (b[1] == 250) && (b[2] == 237) && (b[3] == 254))
+        || ((b[0] == 254) && (b[1] == 237) && (b[2] == 250) && (b[3] == 207))
+        || ((b[0] == 206) && (b[1] == 250) && (b[2] == 237) && (b[3] == 254))
+        || ((b[0] == 254) && (b[1] == 237) && (b[2] == 250) && (b[3] == 206))
+        || ((b[0] == 202) && (b[1] == 254) && (b[2] == 186) && (b[3] == 190))
+        || ((b[0] == 190) && (b[1] == 186) && (b[2] == 254) && (b[3] == 202));
+    return is_macho;
 }
 // ---- the store's own I/O: hashing, file facts and writes, all in this process ----
 //
@@ -4457,20 +4829,10 @@ fn cache_seen_flush<a>(c: (&a mut Cache)) -> unit {
 fn cache_digest_file<a, b>(c: (&a mut Cache), path: &b [u8]) -> u8[] {
     return cache_file_info(&mut c, path, false).digest;
 }
-// Write `bytes` to `dest` whole or not at all: into a staging directory this call claimed, then
-// rename(2) over the destination.
+// Write `bytes` to `dest` whole or not at all: into an exclusive temporary file in `dest`'s own
+// directory, fsynced, then renamed over `dest`.
 fn cache_put_file<a, b, d>(c: (&a mut Cache), dest: &b [u8], bytes: &d [u8]) -> bool {
-    tmp := cache_claim_tmp(&mut c);
-    if tmp.len() == 0 {
-        return false;
-    }
-    pending := path_join(view(tmp), view("out"));
-    mut ok = host::write_file(view(pending), view(bytes)) == 0;
-    if ok {
-        ok = host::rename(view(pending), view(dest)) == 0;
-    }
-    cache_release_tmp(view(tmp));
-    return ok;
+    return cache_atomic_write(dest, bytes);
 }
 // A toolchain's identity: the words it is invoked with plus the version it reports. The internal
 // assembler is the compiler's own binary, so its identity is the compiler's digest; any other tool
@@ -4565,8 +4927,12 @@ fn cache_field<a, b, d, e>(root: &a [u8], kind: &b [u8], key: &d [u8], field: &e
     if host::exists(view(path)) == 0 {
         return u8[];
     }
+    text := read_if_present(view(path));
+    if !starts(view(text), view("// grail-cache-")) {
+        cache_quarantine_record(view(path));
+        return u8[];
+    }
     cache_touch(view(root), view(kind), view(key));
-    text := host::read_file(view(path));
     rows := lines(view(text));
     for i in rows.len() {
         row := item(&rows, i);
@@ -4737,7 +5103,7 @@ fn cache_gc<a>(root: &a [u8], cap: u64) -> u64[] {
         records := host::list_dir(view(dir));
         for e in records.len() {
             name := item(&records, e);
-            if ends(view(name), view(".used")) {
+            if ends(view(name), view(".used")) || starts(view(name), view(".tmp.")) {
                 continue;
             }
             path := path_join(view(dir), view(name));
@@ -4847,14 +5213,13 @@ fn cache_gc<a>(root: &a [u8], cap: u64) -> u64[] {
         old := host::list_dir(view(used_dir));
         if 1 < old.len() {
             dest := path_join(view(used_dir), view("folded"));
-            staged := path_join(view(cache_stage_dir(view(root))), view("used.folded"));
-            if host::write_file(view(staged), view(folded)) == 0 {
+            if cache_atomic_write(view(dest), view(folded)) {
                 for l in old.len() {
-                    if !eq(view(item(&old, l)), view("folded")) {
-                        host::remove(view(path_join(view(used_dir), view(item(&old, l)))), 0);
+                    name := item(&old, l);
+                    if !eq(view(name), view("folded")) && !starts(view(name), view(".tmp.")) {
+                        host::remove(view(path_join(view(used_dir), view(name))), 0);
                     }
                 }
-                host::rename(view(staged), view(dest));
             }
         }
     }
@@ -4999,6 +5364,10 @@ fn cache_command<a>(args: (&a u8[][])) -> u64 {
             entries := host::list_dir(view(dir));
             for e in entries.len() {
                 name := item(&entries, e);
+                if starts(view(name), view(".tmp.")) {
+                    host::remove(view(path_join(view(dir), view(name))), 0);
+                    continue;
+                }
                 if ends(view(name), view(".used")) {
                     continue;
                 }
@@ -5038,11 +5407,25 @@ fn cache_command<a>(args: (&a u8[][])) -> u64 {
             names := host::list_dir(view(blobs));
             for b in names.len() {
                 name := item(&names, b);
+                if starts(view(name), view(".tmp.")) {
+                    host::remove(view(path_join(view(blobs), view(name))), 0);
+                    continue;
+                }
                 if cache_contains(view(live), view(name)) {
                     blobs_kept += 1;
                 } else {
                     host::remove(view(path_join(view(blobs), view(name))), 0);
                     blobs_dropped += 1;
+                }
+            }
+        }
+        parts := path_join(view(base), view("llvm-parts"));
+        if host::exists(view(parts)) != 0 {
+            pnames := host::list_dir(view(parts));
+            for p in pnames.len() {
+                pname := item(&pnames, p);
+                if starts(view(pname), view(".tmp.")) {
+                    host::remove(view(path_join(view(parts), view(pname))), 0);
                 }
             }
         }
@@ -5162,28 +5545,55 @@ fn cache_warm<a>(args: (&a u8[][])) -> u64 {
     say(view(line));
     return failed;
 }
-// File an artifact under the digest of its bytes: one read, then a staging copy renamed into place.
+// File an artifact under the digest of its bytes: one read, then an exclusive same-dir temp
+// fsynced and renamed into place.
 fn cache_blob_put<a, b>(c: (&a mut Cache), path: &b [u8]) -> u8[] {
     if host::exists(view(path)) == 0 {
         return u8[];
     }
-    bytes := host::read_file(view(path));
-    digest := store_hash(view(bytes));
+    bytes := read_if_present(view(path));
+    return cache_blob_put_bytes(&mut c, path, view(bytes));
+}
+fn cache_blob_put_bytes<a, b, d>(c: (&a mut Cache), path: &b [u8], bytes: &d [u8]) -> u8[] {
+    digest := store_hash(bytes);
     fp_note(&mut c, view(path), view(digest));
     // A blob that is already filed under this name is only reused if its bytes still hash to it: a
-    // corrupted entry is replaced, so corruption costs one rebuild and not every build after it.
+    // corrupted entry is quarantined and replaced, so corruption costs one rebuild.
     if cache_blob_ok(&mut c, view(digest)) {
         return digest;
     }
     blob := path_join(view(path_join(view(c.root), view("blob"))), view(digest));
-    if !cache_put_file(&mut c, view(blob), view(bytes)) {
+    if !cache_put_file(&mut c, view(blob), bytes) {
         return u8[];
     }
     fp_note(&mut c, view(blob), view(digest));
     return digest;
 }
-// A blob is usable only when its bytes still hash to the name it is filed under - which its `fp/`
-// record answers without a read while the blob's stamp is the one it was filed with.
+// File a compiled object or ThinLTO archive only after validating it is non-empty and carries
+// valid ELF/Mach-O/COFF/LLVM-bitcode magic (and, for archives, every member is a valid object).
+fn cache_blob_put_object<a, b>(c: (&a mut Cache), path: &b [u8]) -> u8[] {
+    if host::exists(view(path)) == 0 {
+        return u8[];
+    }
+    bytes := read_if_present(view(path));
+    if !valid_object_or_archive(view(bytes)) {
+        return u8[];
+    }
+    return cache_blob_put_bytes(&mut c, path, view(bytes));
+}
+// File a linked executable image only after validating it is non-empty with valid image magic.
+fn cache_blob_put_image<a, b>(c: (&a mut Cache), path: &b [u8]) -> u8[] {
+    if host::exists(view(path)) == 0 {
+        return u8[];
+    }
+    bytes := read_if_present(view(path));
+    if !valid_executable_image(view(bytes)) {
+        return u8[];
+    }
+    return cache_blob_put_bytes(&mut c, path, view(bytes));
+}
+// A blob is usable only when its bytes still hash to the name it is filed under. A corrupt file on
+// disk is quarantined so the caller misses and rebuilds it cleanly.
 fn cache_blob_ok<a, b>(c: (&a mut Cache), digest: &b [u8]) -> bool {
     if digest.len() != 64 {
         return false;
@@ -5193,11 +5603,38 @@ fn cache_blob_ok<a, b>(c: (&a mut Cache), digest: &b [u8]) -> bool {
         return false;
     }
     actual := cache_digest_file(&mut c, view(blob));
-    return eq(view(actual), view(digest));
+    if eq(view(actual), view(digest)) {
+        return true;
+    }
+    cache_quarantine_blob(&mut c, view(blob));
+    return false;
 }
-// Put a filed artifact back at `dest`, through a staging name so `dest` is only ever the whole file.
-// An executable image needs its mode bits, which only `chmod` gives a new file here: that one case
-// is a shell step.
+fn cache_blob_ok_object<a, b>(c: (&a mut Cache), digest: &b [u8]) -> bool {
+    if !cache_blob_ok(&mut c, digest) {
+        return false;
+    }
+    blob := path_join(view(path_join(view(c.root), view("blob"))), view(digest));
+    bytes := read_if_present(view(blob));
+    if valid_object_or_archive(view(bytes)) {
+        return true;
+    }
+    cache_quarantine_blob(&mut c, view(blob));
+    return false;
+}
+fn cache_blob_ok_image<a, b>(c: (&a mut Cache), digest: &b [u8]) -> bool {
+    if !cache_blob_ok(&mut c, digest) {
+        return false;
+    }
+    blob := path_join(view(path_join(view(c.root), view("blob"))), view(digest));
+    bytes := read_if_present(view(blob));
+    if valid_executable_image(view(bytes)) {
+        return true;
+    }
+    cache_quarantine_blob(&mut c, view(blob));
+    return false;
+}
+// Put a filed artifact back at `dest`, through an exclusive same-dir temp file, fsynced, then
+// renamed over `dest`. Re-checks the blob digest on the read bytes and quarantines on mismatch.
 fn cache_blob_restore<a, b, d>(
     c: (&a mut Cache),
     digest: &b [u8],
@@ -5208,30 +5645,16 @@ fn cache_blob_restore<a, b, d>(
     if host::exists(view(blob)) == 0 {
         return 1;
     }
-    pending := cat(view(dest), view(".cache-pending"));
-    if executable == 0 {
-        if host::write_file(view(pending), view(host::read_file(view(blob)))) != 0 {
-            return 1;
-        }
-        if host::rename(view(pending), view(dest)) != 0 {
-            return 1;
-        }
-        fp_note(&mut c, view(dest), view(digest));
-        return 0;
+    bytes := read_if_present(view(blob));
+    if !eq(view(store_hash(view(bytes))), digest) {
+        cache_quarantine_blob(&mut c, view(blob));
+        return 1;
     }
-    mut script = u8[];
-    push_bytes(&mut script, view("set -e\ncp "));
-    sh_word(&mut script, view(blob));
-    script.push(32);
-    sh_word(&mut script, view(pending));
-    push_bytes(&mut script, view("\nchmod 755 "));
-    sh_word(&mut script, view(pending));
-    push_bytes(&mut script, view("\nmv -f "));
-    sh_word(&mut script, view(pending));
-    script.push(32);
-    sh_word(&mut script, view(dest));
-    mut run = u8[][copy(view("sh")), copy(view("-c")), script];
-    if host::command(run) != 0 {
+    mut mode: u64 = 0;
+    if executable != 0 {
+        mode = 493; // 0o755
+    }
+    if !cache_atomic_write_mode(dest, view(bytes), mode) {
         return 1;
     }
     fp_note(&mut c, view(dest), view(digest));
@@ -5563,7 +5986,7 @@ fn cache_report<a>(c: (&a mut Cache), relinked: u64, verbose: bool = false) -> u
 // image in the store is the image this build would produce.
 fn cache_up_to_date<a, b, d>(c: (&a mut Cache), key: &b [u8], output: &d [u8], show_progress: bool = false, started_ms: u64 = 0, verbose: bool = false) -> u64 {
     blob := cache_field(view(c.root), view("prog"), view(key), view("blob"));
-    if !cache_blob_ok(&mut c, view(blob)) {
+    if !cache_blob_ok_image(&mut c, view(blob)) {
         return 0;
     }
     count := cache_field(view(c.root), view("prog"), view(key), view("parts"));
@@ -5665,7 +6088,7 @@ fn cache_split<a, b, d, e, g, k, m>(
         mut reused = 0;
         if (recorded.len() == 64)
             & eq(view(recorded), view(asm_digest))
-            & cache_blob_ok(&mut c, view(blob)) {
+            & cache_blob_ok_object(&mut c, view(blob)) {
             if cache_blob_restore(&mut c, view(blob), view(object), 0) == 0 {
                 reused = 1;
             }
@@ -5693,7 +6116,7 @@ fn cache_split<a, b, d, e, g, k, m>(
             object := item(&miss_objects, i);
             key := cache_module_key(&mut c, id, view(target), view(part), &parts.asm);
             asm_digest := cache_digest_file(&mut c, view(part));
-            blob := cache_blob_put(&mut c, view(object));
+            blob := cache_blob_put_object(&mut c, view(object));
             mut filed = copy(view(blob));
             if filed.len() != 64 {
                 filed = cache_digest_file(&mut c, view(object));
@@ -5740,7 +6163,7 @@ fn cache_split<a, b, d, e, g, k, m>(
     image := cache_field(view(c.root), view("lnk"), view(link_key), view("blob"));
     mut linked: u64 = 0;
     mut final = copy(view(image));
-    if cache_blob_ok(&mut c, view(image)) {
+    if cache_blob_ok_image(&mut c, view(image)) {
         if cache_blob_restore(&mut c, view(image), view(output), 1) != 0 {
             linked = 1;
         }
@@ -5752,7 +6175,7 @@ fn cache_split<a, b, d, e, g, k, m>(
             != 0 {
             return 1;
         }
-        final = cache_blob_put(&mut c, view(output));
+        final = cache_blob_put_image(&mut c, view(output));
         if final.len() == 64 {
             mut record = u8[];
             push_bytes(&mut record, view("// grail-cache-link 1\nblob "));
