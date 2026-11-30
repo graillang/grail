@@ -693,6 +693,7 @@ struct C {
     borrow_stamp: u64[],
     // What `resource` remembers: the latest record of each slot, and how much of the list it read.
     res_last: u64[],
+    res_prev: u64[],
     res_synced: u64,
     bond_head: u64[],
     bond_next: u64[],
@@ -6112,6 +6113,7 @@ fn resource<a>(c: (&a mut C), slot: u64) -> u64 {
         while c.res_last.len() <= at {
             c.res_last.push(0);
         }
+        c.res_prev.push(c.res_last[at]);
         exchange(&mut c.res_synced, c.res_synced + 1);
         c.res_last[at] = c.res_synced;
     }
@@ -6399,6 +6401,7 @@ fn bond_under<a>(c: (&a mut C), place: u64) -> bool {
 // The record list was replaced by another one: what `resource` remembers is about the old list.
 fn resources_swapped<a>(c: (&a mut C)) -> unit {
     exchange(&mut c.res_last, u64[]);
+    exchange(&mut c.res_prev, u64[]);
     exchange(&mut c.res_synced, 0);
     return ();
 }
@@ -8492,6 +8495,26 @@ fn cleanup<a>(c: (&a mut C), mark: u64) -> unit {
     while mark < i {
         i = i - 1;
         release(&mut c, i);
+    }
+    return ();
+}
+// Drop ownership records belonging to a lexical scope that has closed, restoring `res_last` in O(1)
+// per popped entry so later exits (early `return`, `break`, `continue`, enclosing blocks) do not
+// re-emit labels or drop checks for locals of already-closed scopes.
+fn pop_resources<a>(c: (&a mut C), mark: u64) -> unit {
+    if c.raw != 0 {
+        return ();
+    }
+    while mark < c.resources.len() {
+        idx := c.resources.len() - 1;
+        at := c.resources[idx].slot;
+        c.resources.pop()!;
+        if idx < c.res_synced {
+            prev := c.res_prev[idx];
+            c.res_prev.pop()!;
+            c.res_last[at] = prev;
+            exchange(&mut c.res_synced, idx);
+        }
     }
     return ();
 }
@@ -23411,7 +23434,9 @@ fn func<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
             fall_through(&mut c, view("function"), ret);
         }
     }
-    cleanup(&mut c, 0);
+    if c.terminated == 0 {
+        cleanup(&mut c, 0);
+    }
     if tls_slot != 0 {
         tls_leave_callback(&mut c, tls_slot, adopt_slot, pin_slot);
     }
@@ -47130,7 +47155,9 @@ fn emit_closures<a>(c: (&a mut C), from: u64) -> u64 {
             o(&mut c, view("leave\nret\n"));
             exchange(&mut c.terminated, 1);
         }
-        cleanup(&mut c, 0);
+        if c.terminated == 0 {
+            cleanup(&mut c, 0);
+        }
         frame_limit(&mut c);
         exchange(&mut c.array_fresh, outer_fresh);
         exchange(&mut c.array_big, outer_big);
@@ -48384,6 +48411,7 @@ fn iterator_loop<a, b>(c: (&a mut C), name: u8[], vt: u64, vty: u64, loopbase: u
     // Everything the iterable expression made ends with the loop: the hidden iterator is dropped,
     // and the `&mut it` reborrow of a lent iterator releases its loan.
     cleanup(&mut c, loopbase);
+    pop_resources(&mut c, loopbase);
     pop_locals(&mut c, mark);
     return true;
 }
@@ -48423,7 +48451,8 @@ fn pattern_loop<a, b>(
     loopend := block_end(&mut c, open);
     exchange(&mut c.loop_start, loopstart);
     exchange(&mut c.loop_end, loopend);
-    exchange(&mut c.loopmark, c.resources.len());
+    loopmark := c.resources.len();
+    exchange(&mut c.loopmark, loopmark);
     oldloop := exchange(&mut c.loopcheck, ownership::snapshot(&c.check));
     oldbreak := exchange(&mut c.breaks, ownership::new());
     oldhas := c.hasbreak;
@@ -48444,6 +48473,7 @@ fn pattern_loop<a, b>(
     mut scrutty = 0;
     mut payloads = 0;
     mut patmark = 0;
+    mut nomatch_entry = ownership::new();
     if pattern != 0 {
         mut s = val(0, 0);
         if iter_owner.len() != 0 {
@@ -48480,6 +48510,7 @@ fn pattern_loop<a, b>(
         on(&mut c, k);
         o(&mut c, view(",%rax\n"));
         jump(&mut c, view("jne"), nomatch);
+        nomatch_entry = ownership::snapshot(&c.check);
         patmark = c.locals.len();
         payloads = c.resources.len();
         payload := payload_load(&mut c, xt, xty, pty);
@@ -48508,6 +48539,7 @@ fn pattern_loop<a, b>(
             strict_condition(&mut c, v.ty);
         }
         cleanup(&mut c, tests);
+        pop_resources(&mut c, tests);
         expire_locals(&mut c);
         // The guard holds on the body's paths, and only there: an iteration that exits did not
         // establish it for what follows the loop.
@@ -48537,7 +48569,10 @@ fn pattern_loop<a, b>(
     // and a second loop after it then saw that stale storage "consumed" on its own backedge).
     terminated := c.terminated;
     if pattern != 0 {
-        cleanup(&mut c, payloads);
+        if terminated == 0 {
+            cleanup(&mut c, loopmark);
+        }
+        pop_resources(&mut c, payloads);
         pop_locals(&mut c, patmark);
     }
     if terminated == 0 {
@@ -48545,24 +48580,32 @@ fn pattern_loop<a, b>(
             fail_backedge(&mut c, view("loop backedge consumes entry storage"));
         }
     }
-    // A body that always returns or continues reaches the exit only through the entry state
-    // (and any breaks): its dead end state, where `return` dropped every local, must not be
-    // merged in.
-    if terminated != 0 {
-        ownership::restore(&mut c.check, &entry);
+    jump(&mut c, view("jmp"), head);
+    if pattern != 0 {
+        body_exit := ownership::snapshot(&c.check);
+        mark(&mut c, nomatch);
+        ownership::restore(&mut c.check, &nomatch_entry);
+        get(&mut c, scrutinee, view("%rdi"));
+        drop_call(&mut c, scrutty);
+        cleanup(&mut c, loopmark);
+        pop_resources(&mut c, loopmark);
+        if terminated == 0 {
+            ownership::merge(&mut c.check, &body_exit);
+        }
     } else {
-        ownership::merge(&mut c.check, &entry);
+        // A body that always returns or continues reaches the exit only through the entry state
+        // (and any breaks): its dead end state, where `return` dropped every local, must not be
+        // merged in.
+        if terminated != 0 {
+            ownership::restore(&mut c.check, &entry);
+        } else {
+            ownership::merge(&mut c.check, &entry);
+        }
     }
     if c.hasbreak != 0 {
         ownership::merge(&mut c.check, &ownership::snapshot(&c.breaks));
     }
     exchange(&mut c.terminated, 0);
-    jump(&mut c, view("jmp"), head);
-    if pattern != 0 {
-        mark(&mut c, nomatch);
-        get(&mut c, scrutinee, view("%rdi"));
-        drop_call(&mut c, scrutty);
-    }
     mark(&mut c, end);
     broke := c.hasbreak;
     exchange(&mut c.brk, oldb);
@@ -54787,7 +54830,10 @@ fn block<a>(c: (&a mut C)) -> unit {
         pv_spec_check(&mut c, brace);
     }
     advance(&mut c);
-    cleanup(&mut c, owners);
+    if c.terminated == 0 {
+        cleanup(&mut c, owners);
+    }
+    pop_resources(&mut c, owners);
     pop_locals(&mut c, mark);
     pv_ir_close(&mut c);
     exchange(&mut c.scope_end, oldend);
@@ -55872,6 +55918,7 @@ fn write_statement<a>(c: (&a mut C)) -> unit {
     require_write(&mut c, first);
     invoke(&mut c, view("rt_write"), args);
     cleanup(&mut c, temps);
+    pop_resources(&mut c, temps);
     return ();
 }
 // The test optional_narrow takes: `name != None` or `name == None` and then the block, where `name`
@@ -56116,7 +56163,10 @@ fn if_let<a>(c: (&a mut C), mode: u64, at: u64) -> unit {
     exchange(&mut c.terminated, 0);
     exchange(&mut c.tail_mode, mode);
     block(&mut c);
-    cleanup(&mut c, payloads);
+    if c.terminated == 0 {
+        cleanup(&mut c, payloads);
+    }
+    pop_resources(&mut c, payloads);
     pop_locals(&mut c, mark);
     yes := ownership::snapshot(&c.check);
     yt := c.terminated;
@@ -56478,7 +56528,10 @@ fn if_arm<a>(c: (&a mut C), hint: u64, hint_at: u64, slot: u64) -> u64 {
     expect(&mut c, view("}"));
     ty := v.ty;
     if_arm_store(&mut c, v, value_at, hint, hint_at, slot);
-    cleanup(&mut c, owners);
+    if c.terminated == 0 {
+        cleanup(&mut c, owners);
+    }
+    pop_resources(&mut c, owners);
     pop_locals(&mut c, mark);
     pv_ir_close(&mut c);
     return ty;
@@ -56540,6 +56593,7 @@ fn if_value<a>(c: (&a mut C), hint: u64, hint_at: u64, into: u64) -> Val {
         strict_condition(&mut c, v.ty);
     }
     cleanup(&mut c, tests);
+    pop_resources(&mut c, tests);
     expire_locals(&mut c);
     mut conds = pv_ir_atoms(&mut c, cond_at, cond_end);
     mut gains = Atom[];
@@ -56828,6 +56882,7 @@ fn scalar_match<a>(c: (&a mut C), s: Val, term: u8[], scrut_at: u64) -> unit {
         }
         mark(&mut c, body);
         mark := c.locals.len();
+        arm_owners := c.resources.len();
         if binding.len() != 0 {
             bind(&mut c, binding, ty, xt, 0);
         }
@@ -56840,6 +56895,7 @@ fn scalar_match<a>(c: (&a mut C), s: Val, term: u8[], scrut_at: u64) -> unit {
                 fail(&mut c, view("match guard must be a bool"));
             }
             cleanup(&mut c, tests);
+            pop_resources(&mut c, tests);
             get(&mut c, g.t, view("%rax"));
             o(&mut c, view("testq %rax,%rax\n"));
             jump(&mut c, view("jz"), next);
@@ -56859,6 +56915,10 @@ fn scalar_match<a>(c: (&a mut C), s: Val, term: u8[], scrut_at: u64) -> unit {
         expect(&mut c, view("=>"));
         pv_ir_pending(&mut c, &arm_atoms);
         arm_body(&mut c);
+        if c.terminated == 0 {
+            cleanup(&mut c, arm_owners);
+        }
+        pop_resources(&mut c, arm_owners);
         pop_locals(&mut c, mark);
         if c.terminated == 0 {
             edge := ownership::snapshot(&c.check);
@@ -57088,7 +57148,10 @@ fn record_match<a>(c: (&a mut C), sslot: u64, sty: u64, x: Val, byref: u64, refm
         arm_scrutinee(&mut c, sslot, sty);
     }
     arm_body(&mut c);
-    cleanup(&mut c, payloads);
+    if c.terminated == 0 {
+        cleanup(&mut c, payloads);
+    }
+    pop_resources(&mut c, payloads);
     pop_locals(&mut c, mark);
     eaten := eat(&mut c, view(","));
     if eaten & !is(&mut c, view("_")) & !is(&mut c, view("}")) {
@@ -57240,6 +57303,7 @@ fn map_loop<a, b, d>(c: (&a mut C), name: &b [u8], value_name: &d [u8]) -> unit 
     if c.terminated == 0 {
         cleanup(&mut c, loopmark);
     }
+    pop_resources(&mut c, loopmark);
     if c.terminated == 0 {
         if !backedge_ok(&mut c, &ownership::snapshot(&c.loopcheck)) {
             fail_backedge(&mut c, view("loop backedge consumes entry storage"));
@@ -57263,6 +57327,7 @@ fn map_loop<a, b, d>(c: (&a mut C), name: &b [u8], value_name: &d [u8]) -> unit 
     jump(&mut c, view("jmp"), head);
     mark(&mut c, end);
     cleanup(&mut c, loopbase);
+    pop_resources(&mut c, loopbase);
     pop_locals(&mut c, locals_base);
     exchange(&mut c.brk, oldb);
     exchange(&mut c.cont, oldc);
@@ -58151,6 +58216,7 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
                 cleanup(&mut c, loopmark);
             }
         }
+        pop_resources(&mut c, loopmark);
         if c.terminated == 0 {
             if !backedge_ok(&mut c, &ownership::snapshot(&c.loopcheck)) {
                 fail_backedge(&mut c, view("loop backedge consumes entry storage"));
@@ -58176,6 +58242,7 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         jump(&mut c, view("jmp"), head);
         mark(&mut c, end);
         cleanup(&mut c, loopbase);
+        pop_resources(&mut c, loopbase);
         exchange(&mut c.brk, oldb);
         exchange(&mut c.cont, oldc);
         exchange(&mut c.loopmark, oldmark);
@@ -58227,6 +58294,7 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
             strict_condition(&mut c, v.ty);
         }
         cleanup(&mut c, tests);
+        pop_resources(&mut c, tests);
         expire_locals(&mut c);
         // The condition is a fact in the block it guards, and the negation of a single comparison is
         // one in the `else`. Both blocks own them: the `}` that closes one drops them.
@@ -59300,7 +59368,10 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
                 arm_scrutinee(&mut c, sslot, sty);
             }
             arm_body(&mut c);
-            cleanup(&mut c, payloads);
+            if c.terminated == 0 {
+                cleanup(&mut c, payloads);
+            }
+            pop_resources(&mut c, payloads);
             pop_locals(&mut c, mark);
             if c.terminated == 0 {
                 edge := ownership::snapshot(&c.check);
@@ -59419,7 +59490,10 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
             arm_scrutinee(&mut c, sslot, sty);
         }
         arm_body(&mut c);
-        cleanup(&mut c, payloads);
+        if c.terminated == 0 {
+            cleanup(&mut c, payloads);
+        }
+        pop_resources(&mut c, payloads);
         pop_locals(&mut c, mark);
         if c.terminated == 0 {
             edge := ownership::snapshot(&c.check);
@@ -65958,6 +66032,7 @@ pub fn main() -> u64 {
         caps_memo: u64[][],
         borrow_stamp: u64[],
         res_last: u64[],
+        res_prev: u64[],
         res_synced: 0,
         bond_head: u64[],
         bond_next: u64[],

@@ -4877,9 +4877,26 @@ fn live_out<a>(o: (&a mut ir::Body)) -> u64[] {
 // `pre` collects the register (bits 0..7) and width (bit 8 for binary32), `pre_line` the loop head,
 // `pre_val` the bits.
 fn loop_consts<a, b>(o: (&a mut ir::Body), s: &b [u8], last: u64, pre: (&mut u64[]), pre_line: (&mut u64[]), pre_val: (&mut u64[]), fl: (&mut XFlow)) {
+    // Precompute the earliest and latest live non-call jump targeting each line so label and
+    // loop-entry checks are O(1) per line instead of scanning all instructions per label.
+    mut min_jmp = u64[];
+    mut max_jmp = u64[];
+    for _ in last {
+        min_jmp.push(last);
+        max_jmp.push(0);
+    }
     for i in last {
-        if (o.del[i] == 0) && ir::is_jump(o.op[i]) && (o.op[i] != 15) && (jump_target(&o, i) >= last) {
-            return ();
+        if (o.del[i] == 0) && ir::is_jump(o.op[i]) && (o.op[i] != 15) {
+            g := jump_target(&o, i);
+            if g >= last {
+                return ();
+            }
+            if i < min_jmp[g] {
+                min_jmp[g] = i;
+            }
+            if i > max_jmp[g] {
+                max_jmp[g] = i;
+            }
         }
     }
     mut lo = u64[];
@@ -4888,21 +4905,10 @@ fn loop_consts<a, b>(o: (&a mut ir::Body), s: &b [u8], last: u64, pre: (&mut u64
             continue;
         }
         // The loop: back edges to t; every jump to t from inside; something falls into t.
-        mut end = t;
-        mut entered = true;
-        for j in last {
-            if (o.del[j] == 0) && ir::is_jump(o.op[j]) && (o.op[j] != 15) && (jump_target(&o, j) == t) {
-                if j < t {
-                    entered = false;
-                }
-                if j > end {
-                    end = j;
-                }
-            }
-        }
-        if !entered || (end == t) {
+        if (min_jmp[t] < t) || (max_jmp[t] <= t) {
             continue;
         }
+        end := max_jmp[t];
         mut p = t;
         mut falls = false;
         while 0 < p {
@@ -4921,6 +4927,9 @@ fn loop_consts<a, b>(o: (&a mut ir::Body), s: &b [u8], last: u64, pre: (&mut u64
         mut named = 0;
         for x in end - t + 1 {
             y := t + x;
+            if (y > t) && (min_jmp[y] < last) && ((min_jmp[y] < t) || (max_jmp[y] > end)) {
+                ok = false;
+            }
             if o.del[y] != 0 {
                 continue;
             }
@@ -4949,14 +4958,6 @@ fn loop_consts<a, b>(o: (&a mut ir::Body), s: &b [u8], last: u64, pre: (&mut u64
                     if names_xmm(view(s), o.ls[y], o.le[y], r) {
                         named = named | (1 << r);
                     }
-                }
-            }
-        }
-        for j in last {
-            if (o.del[j] == 0) && ir::is_jump(o.op[j]) && (o.op[j] != 15) && ((j < t) || (j > end)) {
-                g := jump_target(&o, j);
-                if (t < g) && (g <= end) {
-                    ok = false;
                 }
             }
         }

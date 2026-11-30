@@ -810,4 +810,28 @@ witness settlement_reachable(s: &Escrow) -> bool {
   assert.ok((missingManifest.stdout + missingManifest.stderr).includes('no grail.toml in .'), missingManifest.stdout + missingManifest.stderr);
   checks++;
 }
+// Compile-time regression test for closed-scope dead label explosion + optimize::loop_consts O(L*N)
+// scan (previously >55 s on 45 branches x 30 struct literals; must compile well under 10 s).
+{
+  const dir = join(work, 'scope-exit-compile-time'); mkdirSync(dir, { recursive: true });
+  const lines = ['struct A { x: u64 }', 'fn pick(i: u64) -> u64 {'];
+  for (let k = 0; k < 45; k++) {
+    const decls = Array.from({ length: 30 }, (_, m) => `v${k}_${m} := A{x: ${k + m}};`).join(' ');
+    lines.push(`    if i == ${k} { ${decls} return v${k}_0.x + v${k}_29.x; }`);
+  }
+  lines.push('    mut acc: f64 = 0.0;');
+  lines.push('    for n in 8 { acc = acc + f64(n) * 1.25 + 0.5; }');
+  lines.push('    return u64(acc);');
+  lines.push('}', 'fn main() { println("{} {} {}", pick(0), pick(44), pick(99)); }', '');
+  writeFileSync(join(dir, 'repro.grl'), lines.join('\n'));
+  const t0 = Date.now();
+  const built = spawnSync(grail, ['build', 'repro.grl', '-o', 'target/repro'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+  const ms = Date.now() - t0;
+  assert.equal(built.status, 0, built.stdout + built.stderr);
+  assert.ok(ms < 10_000, `45-branch x 30-struct compile took ${ms} ms (expected < 10000 ms)`);
+  const ran = spawnSync(join(dir, 'target/repro'), [], { cwd: dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout, '29 117 39\n');
+  checks++;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);
