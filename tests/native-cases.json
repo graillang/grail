@@ -15399,6 +15399,22 @@
     "note": "a detached thread drops its own result when it ends; one still running when main returns does not hold the process, and the leak check is not made against its live blocks"
   },
   {
+    "name": "thread-detached-all-finished-before-exit-leak-check-passes",
+    "source": "use thread;\nuse rc;\nuse host;\nstruct Count { n: Atomic<u64>, go: Atomic<u64> }\nfn detach_some(c: &rc::Arc<Count>, k: u64) {\n    for i in k {\n        mine := c.clone();\n        t := thread::spawn<u64>(thread::config(), |ctx: (&thread::Ctx)| -> u64 {\n            // Still running when it is detached (one that has already ended is joined by its handle).\n            while mine.get().go.load() < k { host::sleep_ms(1); }\n            mine.get().n.fetch_add(1);\n            return i;\n        })!;\n        t.detach();\n    }\n    c.get().go.store(k);\n}\nfn wait_for(c: &rc::Arc<Count>, n: u64) {\n    while c.get().n.load() < n { host::sleep_ms(2); }\n    // Past the count each thread still drops its closure and record; give them time to end.\n    host::sleep_ms(100);\n}\nfn main() {\n    c := rc::arc_new(Count { n: Atomic::new(0), go: Atomic::new(0) });\n    detach_some(&c, 8);\n    wait_for(&c, 8);\n    // The next spawn releases the OS-thread handles the finished detached threads left behind.\n    j := thread::spawn<u64>(thread::config(), |ctx: (&thread::Ctx)| -> u64 { return 7; })!;\n    println(j.join());\n    c.get().go.store(0);\n    // These finish before main returns: the end-of-main leak check releases their handles and passes.\n    detach_some(&c, 4);\n    wait_for(&c, 12);\n    println(\"all {} finished\", c.get().n.load());\n}\n",
+    "modules": [
+      "lib/thread.grl",
+      "lib/time.grl",
+      "lib/rc.grl"
+    ],
+    "stdout": "7\nall 12 finished\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "note": "detached threads that end before main returns leave their OS-thread handle (and its region) on the reap list; the next spawn and the end-of-main leak check release it, so the check passes instead of aborting on one 24-byte handle per detached thread"
+  },
+  {
     "name": "thread-ctx-not-sendable",
     "source": "use thread;\nfn peek(ctx: (&thread::Ctx), i: u64) -> u64 { return i; }\nfn main() {\n    r := thread::with_current<u64>(|ctx: (&thread::Ctx)| -> u64 {\n        out := parallel_map(u64[1, 2], 0, |i: u64, unused: u64| -> u64 peek(ctx, i));\n        return out.len();\n    });\n    println(1);\n}\n",
     "modules": [

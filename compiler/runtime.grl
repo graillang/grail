@@ -1917,6 +1917,9 @@ fn rt_leak_exit() -> u64 {
     if raw_atomic_load(rt_detached_word()) != 0 {
         return 0;
     }
+    // Detached threads that have all finished leave their OS-thread handles behind: released here,
+    // so they are not counted as leaks.
+    rt_reap_detached(1);
     live := rt_live();
     if live == 0 {
         return 0;
@@ -4528,9 +4531,14 @@ fn rt_cpus() -> u64 {
     }
     return n;
 }
-// Thread handle words: 0 kernel TID (cleared + futex-woken on exit), 1 region base, 2 region size.
+// Thread handle words: 0 kernel TID (cleared + futex-woken on exit), 1 region base, 2 region size,
+// 3 the reap-list link while a detached thread's handle waits to be released (rt_reap_detached).
 fn rt_thread_spawn(entry: u64, arg: u64) -> u64 {
-    handle := rt_alloc(24);
+    // Handles detached threads left behind: the threads that have ended are released now.
+    rt_reap_detached(0);
+    // {0 TID word (the kernel clears it when the thread ends), 8 region, 16 region bytes, 24 the next
+    // handle on the reap list (rt_reap_word)}.
+    handle := rt_alloc(32);
     rt_thread_start(entry, arg, handle);
     return handle;
 }
@@ -4758,6 +4766,11 @@ fn rt_uthread_main(rec: u64) -> u64 {
         if (raw_load(rec + 184) & 1) == 1 {
             rt_drop_seq(raw_load(rec + 184) & 18446744073709551614);
         }
+        // The OS-thread handle and its region cannot be released by this thread, which is still
+        // running in them: they go on the reap list, which the next spawn or the end of main empties
+        // once the kernel says the thread has gone. Pushed before the detached count drops, so the
+        // leak check finds it there.
+        rt_reap_push(raw_load(rec + 24));
         rt_free(rec);
         // Its cache is retired by rt_thread_main after this returns, so the count the leak check
         // reads is whole whether or not this thread has gone.
@@ -4827,6 +4840,53 @@ fn f_host_thread_detach(rec: u64) -> u64 {
         return 1;
     }
     raw_atomic_fetch_sub(rt_detached_word(), 1);
+    return 0;
+}
+// The reap list's head (process-state word 2688): OS-thread handles of detached threads that have
+// finished their closure, linked through handle word 24. Pushed with a compare-and-swap by the ending
+// thread; emptied whole with one by rt_reap_detached, so no node is ever popped singly (no ABA).
+fn rt_reap_word() -> u64 {
+    return raw_state() + 2688;
+}
+fn rt_reap_push(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0;
+    }
+    head := rt_reap_word();
+    while true {
+        old := raw_atomic_load(head);
+        raw_store(handle + 24, old);
+        if raw_atomic_cas(head, old, handle) == old {
+            return 0;
+        }
+    }
+    return 0;
+}
+// Release the handles on the reap list: each one whose thread the kernel reports gone (TID word 0),
+// or every one when `wait` is set, waiting for those threads to finish ending (they are past their
+// closure, so it is brief). rt_thread_join unmaps the region and frees the handle, as for a join.
+// Handles still in use go back on the list.
+fn rt_reap_detached(wait: u64) -> u64 {
+    head := rt_reap_word();
+    if raw_atomic_load(head) == 0 {
+        return 0;
+    }
+    mut list = 0;
+    while true {
+        list = raw_atomic_load(head);
+        if raw_atomic_cas(head, list, 0) == list {
+            break;
+        }
+    }
+    while list != 0 {
+        h := list;
+        list = raw_load(h + 24);
+        if (wait != 0) | (raw_atomic_load(h) == 0) {
+            rt_thread_join(h);
+        } else {
+            rt_reap_push(h);
+        }
+    }
     return 0;
 }
 // How many detached threads are still running (process-state word 56). While there is one, the end
@@ -5022,6 +5082,7 @@ fn rt_thread_join(handle: u64) -> u64 {
 //   1792..1896   thread-cache chains, per bin rt_chain_give              thread-alloc
 //   1920..1984   main thread's waiter block   rt_main_waiter             parking
 //   2048..2672   sampling profiler block      rt_prof_words              --
+//   2688         detached thread handles      rt_reap_word               threads
 //   3200         jobs block (ring, records)   rt_state_jobs              one-scheduler
 //   3216         glibc thread bridge          rt_state_host_thread       ffi-threads
 //   3224         compile-time probe mode      os-linux: rt_comptime_on   comptime-c3
