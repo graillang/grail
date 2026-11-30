@@ -109,7 +109,19 @@ const listed = run(['test', '--list'], demo).stdout;
 for (const name of ['tests/smoke.grl', 'tests/bad.grl', 'tests/second.grl']) assert.ok(listed.includes(name), `--list names ${name}: ${listed}`);
 assert.match(listed, /3 tests selected/);
 assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0 skipped 0/);
-assert.match(run(['test', '--shard', '1/2'], demo).stdout, /passed [0-9]+ failed [0-9]+ skipped 0/);
+// The shards partition the three tests between them, in the filesystem's order, so which shard holds
+// the failing tests/bad.grl is not fixed: each shard's exit status follows its own failures.
+{
+  let passed = 0, failed = 0;
+  for (const shard of ['1/2', '2/2']) {
+    const r = run(['test', '--shard', shard], demo, false);
+    const m = /passed ([0-9]+) failed ([0-9]+) skipped 0/.exec(r.stdout);
+    assert.ok(m, `--shard ${shard} summary: ${r.stdout}`);
+    assert.equal(r.status, Number(m[2]) > 0 ? 1 : 0, `--shard ${shard} exits 1 exactly when a test in it fails`);
+    passed += Number(m[1]); failed += Number(m[2]);
+  }
+  assert.equal(passed + failed, 3, 'the two shards run every test once'); assert.equal(failed, 1, 'and only tests/bad.grl fails');
+}
 assert.match(run(['test', '--jobs', '2'], demo, false).stdout, /passed 2 failed 1 skipped 0/);
 // --fail-fast stops the project run at the first failure: the tests after it never start, and they
 // are reported as skipped rather than silently missing.
@@ -776,9 +788,10 @@ witness settlement_reachable(s: &Escrow) -> bool {
   writeFileSync(join(dir, 'dep.grl'), 'module dep;\npub fn inc(x: u64) -> u64 { return x + 2; }\n');
   const colored = spawnSync(grail, ['build', 'main.grl', '--cache', '--module-root', '.', '-o', 'target/app'], { cwd: dir, encoding: 'utf8', env: { ...baseEnv, GRAIL_COLOR: 'always' } });
   assert.equal(colored.status, 0, colored.stdout + colored.stderr);
-  assert.ok(colored.stderr.includes('\x1b[1;32mCompiling\x1b[0m'), colored.stderr);
-  assert.ok(colored.stderr.includes('\x1b[1;36mLinking\x1b[0m'), colored.stderr);
-  assert.ok(colored.stderr.includes('\x1b[1;32mFinished\x1b[0m'), colored.stderr);
+  // compiler/cli.grl status_line: bold bright green Compiling/Finished, bright magenta Linking (139cf0e6).
+  assert.ok(colored.stderr.includes('\x1b[1;92mCompiling\x1b[0m'), colored.stderr);
+  assert.ok(colored.stderr.includes('\x1b[1;95mLinking\x1b[0m'), colored.stderr);
+  assert.ok(colored.stderr.includes('\x1b[1;92mFinished\x1b[0m'), colored.stderr);
   assert.ok(colored.stderr.includes('\x1b[2m'), colored.stderr);
   assert.ok(!colored.stderr.includes('\r'), colored.stderr);
   checks++;

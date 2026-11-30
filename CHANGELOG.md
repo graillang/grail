@@ -2,6 +2,8 @@
 
 ## [0.2.0] (2026-11-30)
 
+- **Native optimiser: a stack-passed slice kept in registers lost its descriptor (`compiler/optimize.grl`)**: a slice promoted to two registers loaded where its slot is stored had the store taken by `late_slots` (no line read the slot any more) and the load feeding it by `dead_defs`, so for a slice passed on the stack (the 7th argument word or later) the descriptor's fields were loaded through the previous parameter's value: a segfault in native builds of Abundance's mesh packer. The store is now kept; regression case `slice-registers-loaded-at-a-stack-parameter-store`.
+- **CI**: the macOS AArch64 self-compile lists `compiler/verify.grl`; `test-cli` checks `grail test --shard` without assuming which shard holds the failing test (filesystem order), and expects the CLI's bright status colours.
 - **Uniform 8 MiB stacks & stack-recycle RSS trim (`compiler/os-linux.grl`, `compiler/darwin.grl`, `compiler/os-windows.grl`, `compiler/runtime.grl`, `compiler/native.grl`, `lib/thread.grl`)**:
   - Upgraded default task stacks (`rt_os_stack_size`, Windows `CreateFiberEx` reserve), static runtime thread stacks (`rt_thread_start`), dedicated `thread::spawn` default stacks (`rt_uthread_main`), and the compile-time `frame_limit` threshold uniformly from 1 MiB to 8 MiB (`8388608` bytes).
   - Added `madvise` stack trimming on free-list recycle in `rt_os_stack_give` (`MADV_DONTNEED` on Linux with x86-64 syscall `28` / generic aarch64+riscv64 syscall `233`; `MADV_FREE` on macOS via `libSystem`), leaving the guard page untouched and keeping the top 64 KiB hot so shallow tasks incur no extra page faults while deep tasks return physical pages to the OS.
