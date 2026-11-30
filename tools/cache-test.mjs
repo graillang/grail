@@ -15,7 +15,10 @@
 //  (f) corruption  - a corrupted store entry is a miss and a rebuild, never a wrong binary, and the
 //                    entry is repaired instead of missing forever;
 //  (o) comptime    - a compile-time value reruns its probe when a body it reached changes, and only
-//                    then.
+//                    then;
+//  (q) staging     - a build never stages into a directory another build holds: staging names come
+//                    from the shared monotonic clock, so two builds on one store meet on the same name,
+//                    and a shared directory once filed one build's record text as another's object.
 //
 // (c) is also where the *independence* of a module's emitted text is pinned, by measurement rather
 // than by argument: every label is minted in its module's own namespace from a counter that restarts
@@ -411,6 +414,36 @@ function imageBlob(output) {
     if (body.includes(`output ${output}\n`) && body.includes(`blob ${image}\n`)) return image;
   }
   return null;
+}
+
+function proveStaging() {
+  // Stand in for a concurrent build: hold every staging name this build can pick for the next 15 s
+  // (the clock and the naming are the compiler's: `stage/tmp.<monotonic ms>`), each with a pending file
+  // of our own. A cold cached build must leave every one of them alone and still be right.
+  rmSync(store, { recursive: true, force: true });
+  write(3);
+  const stage = join(store, 'stage');
+  mkdirSync(stage, { recursive: true });
+  // CLOCK_MONOTONIC in milliseconds, the clock the compiler names staging directories by (bun's hrtime
+  // is not that clock).
+  const clock = spawnSync('python3', ['-c', 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000))'], { encoding: 'utf8' });
+  assert.equal(clock.status, 0, 'python3 reads CLOCK_MONOTONIC for the staging test');
+  const base = Number(clock.stdout.trim());
+  const held = [];
+  for (let t = base; t < base + 15000; t += 1) {
+    const dir = join(stage, `tmp.${t}`);
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'out'), 'held');
+    held.push(dir);
+  }
+  const output = join(project, 'target/staging');
+  const built = build(['--cache', '-o', output]);
+  assert.equal(built.status, 0, `the build beside held staging directories failed\n${built.output}`);
+  const touched = held.filter(dir => !existsSync(join(dir, 'out')) || readFileSync(join(dir, 'out'), 'utf8') !== 'held');
+  assert.equal(touched.length, 0, `a build staged into ${touched.length} directories another build held: ${touched.slice(0, 3).join(', ')}`);
+  assert.equal(run(output), '16', 'the build beside held staging directories prints the wrong answer');
+  rmSync(stage, { recursive: true, force: true });
+  return { held: held.length };
 }
 
 function proveCorruption() {
@@ -1161,6 +1194,7 @@ proveStore();
 const precision = provePrecision();
 const flagProof = proveFlags();
 const interfaceProof = proveInterfaces();
+const staging = proveStaging();
 const corruption = proveCorruption();
 const pruning = provePruning();
 const modules = proveModules();
@@ -1295,6 +1329,7 @@ console.log(`(p) gc         cold store ${gcStore.coldBytes} bytes, cap ${gcStore
 console.log(`(l) memo keys  a warm rebuild of the compiler: ${memoKeys.hits} bodies replayed, every remembered optimisation checked against a fresh one`);
 console.log(`(f) pruning    --keep 0 after an edit dropped ${pruning.pruned.records} records and ${pruning.pruned.blobs} blobs; next build ${pruning.again.hits} hit, ${pruning.again.misses} miss`);
 console.log(`(o) comptime   probes: cold ${comptimeValues.cold.probes}, unchanged ${comptimeValues.warm.probes}, an edit elsewhere ${comptimeValues.elsewhere.probes}, an edit to a reached body ${comptimeValues.reached.probes}, then elsewhere again ${comptimeValues.again.probes}`);
+console.log(`(q) staging    a cold build beside ${staging.held} staging directories held by another build left every one alone`);
 console.log(`(n) check      a check with a failing cc passed, and check and build agree on a failing value (${checkNoCc} errors)`);
 console.log('');
 console.log('build cache verified');
