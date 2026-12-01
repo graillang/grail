@@ -74,6 +74,8 @@ struct Decl {
     // 0 when declared without `pub`: private to `module` (separate-compilation.md, "Visibility").
     public: u64,
     is_enum: u64,
+    // 1 for `error Name { ... }`: nominal Owned error type (struct- or enum-shaped).
+    is_error: u64,
     // 1 for `handle Name;`: a one-word opaque foreign handle, not a layout.
     opaque: u64,
     // The audited foreign-resource contract of a `handle` (docs/ffi.md): may a value cross to
@@ -468,6 +470,20 @@ struct Atom {
     // addition cannot wrap, or into the term's own spelling where it might.
     ao: i64,
     bo: i64
+}
+struct ErrSource {
+    from_src: u64,
+    direct: u64[],
+    excluded: u64[],
+    open: u64
+}
+struct ErrObligation {
+    kind: u64,
+    file: u64,
+    pos: u64,
+    src: u64,
+    handled: u64[],
+    ok_ty: u64
 }
 struct C {
     src: u8[],
@@ -1270,6 +1286,15 @@ struct C {
     par_fail: u64,
     par_jobs: jobs::Jobs,
     par_hits: u64,
+    // Inferred error unions (`error` + `!T` + `anyerror`, docs/design/inferred-errors.md).
+    err_descs: u64[],
+    err_cur_fn: u64,
+    err_slot_src: u64[],
+    err_sources: ErrSource[],
+    err_fn_direct: u64[][],
+    err_fn_edges: u64[][],
+    err_fn_open: u64[],
+    err_obligations: ErrObligation[],
     // Where the lines the optimiser's cut planning reads were written (optimize::plan_from).
     plan_at: u64[],
     // The types registrations spelled, already read in this run, by their bytes (fn_reg_type).
@@ -6099,7 +6124,8 @@ fn needs_drop<a>(c: (&a mut C), ty: u64) -> bool {
         || (k == 20)
         || (k == 29)
         || (k == 30)
-        || (k == 33);
+        || (k == 33)
+        || (k == 37);
 }
 // The record of the value in `slot`: the latest one made for it. `res_last[slot]` remembers that
 // record (index + 1) and is brought up to date here, so the dozen places that push a record did not
@@ -8200,6 +8226,8 @@ fn type_key<a>(c: (&a mut C), out: (&a mut u8[]), ty: u64, depth: u64) -> unit {
         // A type parameter's slot number is what the declaration counts, not what this run chose.
         out.push(32);
         decimal(&mut out, arg);
+    } else if k == 37 {
+        push_bytes(&mut out, view(" anyerror"));
     } else if k == 33 {
         // An interface object: the interface by name, not by this run's index.
         out.push(32);
@@ -8680,6 +8708,9 @@ fn move_value<a>(c: (&a mut C), v: Val) -> Val {
     }
     if ty_kind(&mut c, v.ty) == 7 {
         set_target(&mut c, slot, target, slot + 1);
+    }
+    if is_inferred_result(&mut c, v.ty) || is_anyerror(&mut c, v.ty) {
+        err_slot_set(&mut c, slot, err_slot_get(&c, v.t));
     }
     return val(slot, v.ty);
 }
@@ -14650,6 +14681,10 @@ fn type_name<a>(c: (&a mut C), ty: u64) -> u8[] {
         push_bytes(&mut out, view(simd_shape(&mut c, ty)));
         return out;
     }
+    if k == 37 {
+        push_bytes(&mut out, view("anyerror"));
+        return out;
+    }
     if k == 11 {
         push_bytes(&mut out, view("Atomic<"));
         push_bytes(&mut out, view(type_name(&mut c, arg)));
@@ -14658,6 +14693,14 @@ fn type_name<a>(c: (&a mut C), ty: u64) -> u8[] {
     }
     if k == 8 {
         d := ty_arg(&mut c, ty);
+        if same(view(c.decls[d].module), view(".infer")) {
+            args := type_args(&mut c, ty);
+            if args.len() >= 1 {
+                out.push(33);
+                push_bytes(&mut out, view(type_name(&mut c, args[0])));
+                return out;
+            }
+        }
         if same(view(c.decls[d].module), view(".outcome")) {
             if same(view(c.decls[d].name), view("Failure")) {
                 push_bytes(&mut out, view("TaskFailure"));
@@ -16600,6 +16643,9 @@ fn same_type<a>(c: (&a mut C), x: u64, y: u64) -> u64 {
     if (a == 9) || (a == 21) {
         return aa == bb;
     }
+    if a == 37 {
+        return 1;
+    }
     if a == 33 {
         if aa != bb {
             return 0;
@@ -16764,6 +16810,10 @@ fn source_type_name<a>(c: (&a mut C), ty: u64) -> u8[] {
         push_bytes(&mut out, view(simd_shape(&mut c, ty)));
         return out;
     }
+    if k == 37 {
+        push_bytes(&mut out, view("anyerror"));
+        return out;
+    }
     if k == 11 {
         push_bytes(&mut out, view("Atomic<"));
         push_bytes(&mut out, view(source_type_name(&mut c, arg)));
@@ -16924,6 +16974,11 @@ fn source_type_name<a>(c: (&a mut C), ty: u64) -> u8[] {
     if k == 8 {
         owner := c.decls[arg].module.copy();
         args := type_args(&mut c, ty);
+        if same(view(owner), view(".infer")) & (args.len() >= 1) {
+            out.push(33);
+            push_bytes(&mut out, view(source_type_name(&mut c, args[0])));
+            return out;
+        }
         if same(view(owner), view(".union")) & (args.len() == 1) {
             inner := source_type_name(&mut c, args[0]);
             push_bytes(&mut out, view(inner));
@@ -17124,7 +17179,7 @@ fn tuple_decl<a>(c: (&a mut C), count: u64) -> u64 {
                 public: 1,
                 module: copy_bytes(view(".tuple")),
                 name: name, declared_at: u8[],
-                is_enum: 0,
+                is_enum: 0, is_error: 0,
                 opaque: 0,
                 transfer: 0,
                 share: 0,
@@ -17642,6 +17697,533 @@ fn is_result_union<a>(c: (&a mut C), ty: u64) -> bool {
 fn is_union<a>(c: (&a mut C), ty: u64) -> bool {
     return is_ordinary_union(&mut c, ty) || is_result_union(&mut c, ty);
 }
+fn anyerror_ty<a>(c: (&a mut C)) -> u64 {
+    return intern(&mut c, 37, 0);
+}
+fn is_anyerror<a>(c: (&a mut C), ty: u64) -> bool {
+    if !is_type_id(ty) {
+        return false;
+    }
+    return ty_kind(&mut c, base_type(&mut c, ty)) == 37;
+}
+fn is_error_decl<a>(c: (&a C), d: u64) -> bool {
+    return (d < c.decls.len()) && (c.decls[d].is_error != 0);
+}
+fn is_error_type<a>(c: (&a mut C), ty: u64) -> bool {
+    if !is_type_id(ty) {
+        return false;
+    }
+    b := base_type(&mut c, ty);
+    if ty_kind(&mut c, b) != 8 {
+        return false;
+    }
+    d := ty_arg(&mut c, b);
+    return is_error_decl(&c, d);
+}
+fn is_inferred_result<a>(c: (&a mut C), ty: u64) -> bool {
+    if !is_type_id(ty) {
+        return false;
+    }
+    b := base_type(&mut c, ty);
+    if ty_kind(&mut c, b) != 8 {
+        return false;
+    }
+    return same(view(c.decls[ty_arg(&mut c, b)].module), view(".infer"));
+}
+fn inferred_ok_type<a>(c: (&a mut C), ty: u64) -> u64 {
+    return type_args(&mut c, base_type(&mut c, ty))[0];
+}
+fn make_inferred_result<a>(c: (&a mut C), ok_ty: u64) -> u64 {
+    if is_anyerror(&mut c, ok_ty) {
+        fail(&mut c, view("`!anyerror` is redundant: `anyerror` is already an error type"));
+    }
+    if is_inferred_result(&mut c, ok_ty) {
+        fail(&mut c, view("nested `!!T` is not allowed"));
+    }
+    mut d = find_decl_internal(&mut c, view(".infer"), view("Infer"));
+    if d == 0 {
+        first := c.fields.len();
+        p0 := intern_args(&mut c, 9, 0, 0, u64[], u64[]);
+        p1 := intern_args(&mut c, 9, 1, 0, u64[], u64[]);
+        c.fields.push(Field { name: copy_bytes(view("0")), ty: p0, pred: no_pred() });
+        c.fields.push(Field { name: copy_bytes(view("1")), ty: p1, pred: no_pred() });
+        mut bounds = u64[0, 0];
+        mut constraints = u64[][];
+        constraints.push(u64[]);
+        constraints.push(u64[]);
+        c.decls.push(Decl {
+            public: 1,
+            module: copy_bytes(view(".infer")),
+            name: copy_bytes(view("Infer")),
+            declared_at: u8[],
+            is_enum: 1,
+            is_error: 0,
+            opaque: 0,
+            transfer: 0,
+            share: 0,
+            c_layout: 0,
+            first: first,
+            count: 2,
+            drop: 0,
+            regions: 0,
+            types: 2,
+            success: 1,
+            bounds: bounds,
+            constraints: constraints,
+        });
+        d = c.decls.len();
+    }
+    mut args = u64[];
+    args.push(ok_ty);
+    args.push(anyerror_ty(&mut c));
+    return intern_args(&mut c, 8, d - 1, 0, u64[], args);
+}
+fn err_desc_hash<a>(c: (&a C), d: u64) -> u64 {
+    mut h: u64 = 14695981039346656037;
+    m := &c.decls[d].module;
+    for i in m.len() {
+        h = wrapping_mul(h ^ u64(m[i]), 1099511628211);
+    }
+    h = wrapping_mul(h ^ 58, 1099511628211);
+    h = wrapping_mul(h ^ 58, 1099511628211);
+    n := &c.decls[d].name;
+    for i in n.len() {
+        h = wrapping_mul(h ^ u64(n[i]), 1099511628211);
+    }
+    if h == 0 {
+        return 1;
+    }
+    return h;
+}
+fn err_desc_symbol<a>(c: (&a C), d: u64) -> u8[] {
+    h := err_desc_hash(&c, d);
+    mut out = copy_bytes(view(".E"));
+    digits := view("0123456789abcdef");
+    mut shift = 60;
+    for i in 16 {
+        nib := (h >> shift) & 15;
+        out.push(digits[nib]);
+        if shift >= 4 {
+            shift = shift - 4;
+        }
+    }
+    return out;
+}
+fn register_error_desc<a>(c: (&a mut C), d: u64) -> unit {
+    for i in c.err_descs.len() {
+        if c.err_descs[i] == d {
+            return ();
+        }
+    }
+    c.err_descs.push(d);
+    return ();
+}
+fn emit_error_descs<a>(c: (&a mut C)) -> unit {
+    if c.err_descs.len() == 0 {
+        return ();
+    }
+    part(&mut c, view(".helpers"));
+    o(&mut c, view(".data\n.p2align 3\n"));
+    for i in c.err_descs.len() {
+        d := c.err_descs[i];
+        sym := err_desc_symbol(&c, d);
+        ty := intern_args(&mut c, 8, d, 0, u64[], u64[]);
+        weak_def(&mut c);
+        push_bytes(&mut c.out, view(sym));
+        c.out.push(10);
+        push_bytes(&mut c.out, view(sym));
+        o(&mut c, view(":\n.quad "));
+        if needs_drop(&mut c, ty) {
+            if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
+                o(&mut c, view("0"));
+            } else if framed(&mut c, ty) {
+                dropper := drop_in_place_ref(&mut c, ty);
+                push_bytes(&mut c.out, view(dropper));
+            } else {
+                dropper := drop_ref_name(&mut c, ty);
+                push_bytes(&mut c.out, view(dropper));
+            }
+        } else {
+            o(&mut c, view("0"));
+        }
+        o(&mut c, view("\n.quad "));
+        on(&mut c, err_desc_hash(&c, d));
+        c.out.push(10);
+    }
+    o(&mut c, view(".text\n"));
+    return ();
+}
+fn box_error<a>(c: (&a mut C), v: Val) -> Val {
+    concrete := base_type(&mut c, v.ty);
+    d := ty_arg(&mut c, concrete);
+    register_error_desc(&mut c, d);
+    observe(&mut c, v.t);
+    mut value = v.t;
+    mut cell = 0;
+    if framed(&mut c, concrete) {
+        words := (value_bytes(&mut c, concrete) + 7) / 8;
+        sz := imm(&mut c, 2 + words);
+        cell = invoke(&mut c, view("rt_rec"), one(sz));
+        get(&mut c, cell, view("%rax"));
+        o(&mut c, view("leaq 16(%rax),%rax\n"));
+        value = save(&mut c);
+        bytes := imm(&mut c, value_bytes(&mut c, concrete));
+        invoke(&mut c, view("rt_copy_bytes"), three(value, v.t, bytes));
+    } else {
+        sz := imm(&mut c, 2);
+        cell = invoke(&mut c, view("rt_rec"), one(sz));
+    }
+    rec_store(&mut c, cell, 0, value);
+    o(&mut c, view("leaq "));
+    sym := err_desc_symbol(&c, d);
+    push_bytes(&mut c.out, view(sym));
+    o(&mut c, view("(%rip),%rax\n"));
+    desc := save(&mut c);
+    rec_store(&mut c, cell, 1, desc);
+    move_out(&mut c, val(v.t, v.ty));
+    aety := anyerror_ty(&mut c);
+    own(&mut c, cell, aety);
+    return val(cell, aety);
+}
+fn unbox_error<a>(c: (&a mut C), err_cell: u64, err_ty: u64) -> Val {
+    concrete := base_type(&mut c, err_ty);
+    mut out = 0;
+    if framed(&mut c, concrete) {
+        out = frame_alloc_fresh(&mut c, record_words(&mut c, concrete), concrete);
+        src := rec_load(&mut c, err_cell, 0, 0);
+        bytes := imm(&mut c, value_bytes(&mut c, concrete));
+        invoke(&mut c, view("rt_copy_bytes"), three(out, src, bytes));
+        invoke(&mut c, view("rt_free"), one(err_cell));
+    } else {
+        out = rec_load(&mut c, err_cell, 0, 0);
+        invoke(&mut c, view("rt_free"), one(err_cell));
+    }
+    own(&mut c, out, err_ty);
+    return val(out, err_ty);
+}
+fn wrap_infer_ok<a>(c: (&a mut C), v: Val, expected: u64) -> Val {
+    source := place_of(&mut c, v.t);
+    tag := imm(&mut c, 0);
+    mut payload = v.t;
+    if framed(&mut c, v.ty) && !framed(&mut c, expected) {
+        payload = frame_box(&mut c, v.t, v.ty);
+    }
+    mut slot = 0;
+    if framed(&mut c, expected) {
+        slot = enum_frame(&mut c, tag, payload, expected, v.ty);
+    } else {
+        slot = invoke(&mut c, view("rt_enum"), two(tag, payload));
+    }
+    own(&mut c, slot, expected);
+    dest := place_of(&mut c, slot);
+    if contains_borrow(&mut c, v.ty, 0) {
+        transfer_bonds(&mut c, source, dest);
+    }
+    move_out(&mut c, v);
+    return val(slot, expected);
+}
+fn wrap_infer_err<a>(c: (&a mut C), aev: Val, expected: u64) -> Val {
+    tag := imm(&mut c, 1);
+    mut slot = 0;
+    if framed(&mut c, expected) {
+        slot = enum_frame(&mut c, tag, aev.t, expected, aev.ty);
+    } else {
+        slot = invoke(&mut c, view("rt_enum"), two(tag, aev.t));
+    }
+    own(&mut c, slot, expected);
+    move_out(&mut c, aev);
+    return val(slot, expected);
+}
+// ---- Error-set tracking and post-Pass-3 fixpoint solver ----
+fn err_slot_set<a>(c: (&a mut C), slot: u64, src: u64) -> unit {
+    while c.err_slot_src.len() <= slot {
+        c.err_slot_src.push(0);
+    }
+    c.err_slot_src[slot] = src;
+    return ();
+}
+fn err_slot_get<a>(c: (&a C), slot: u64) -> u64 {
+    if slot < c.err_slot_src.len() {
+        return c.err_slot_src[slot];
+    }
+    return 0;
+}
+fn err_fn_ensure<a>(c: (&a mut C), f: u64) -> unit {
+    while c.err_fn_direct.len() < f {
+        c.err_fn_direct.push(u64[]);
+        c.err_fn_edges.push(u64[]);
+        c.err_fn_open.push(0);
+    }
+    return ();
+}
+fn err_u64_push_unique<a>(list: (&a mut u64[]), v: u64) -> bool {
+    for i in list.len() {
+        if list[i] == v {
+            return false;
+        }
+    }
+    list.push(v);
+    return true;
+}
+fn err_record_direct<a>(c: (&a mut C), d: u64) -> unit {
+    if c.err_cur_fn == 0 {
+        return ();
+    }
+    err_fn_ensure(&mut c, c.err_cur_fn);
+    err_u64_push_unique(&mut c.err_fn_direct[c.err_cur_fn - 1], d);
+    return ();
+}
+fn err_record_open<a>(c: (&a mut C)) -> unit {
+    if c.err_cur_fn == 0 {
+        return ();
+    }
+    err_fn_ensure(&mut c, c.err_cur_fn);
+    c.err_fn_open[c.err_cur_fn - 1] = 1;
+    return ();
+}
+fn err_record_edge<a>(c: (&a mut C), src: u64) -> unit {
+    if c.err_cur_fn == 0 {
+        return ();
+    }
+    err_fn_ensure(&mut c, c.err_cur_fn);
+    if src == 0 {
+        c.err_fn_open[c.err_cur_fn - 1] = 1;
+        return ();
+    }
+    err_u64_push_unique(&mut c.err_fn_edges[c.err_cur_fn - 1], src);
+    return ();
+}
+fn err_new_residual<a>(c: (&a mut C), from_src: u64, excluded: u64[]) -> u64 {
+    id := c.err_sources.len();
+    c.err_sources.push(ErrSource {
+        from_src: from_src,
+        direct: u64[],
+        excluded: excluded,
+        open: u64(from_src == 0),
+    });
+    return 1000001 + id;
+}
+fn err_in_list<a>(list: (&a u64[]), v: u64) -> bool {
+    for i in list.len() {
+        if list[i] == v {
+            return true;
+        }
+    }
+    return false;
+}
+fn err_solve<a>(c: (&a mut C)) -> unit {
+    nfn := c.funcs.len();
+    err_fn_ensure(&mut c, nfn);
+    nsrc := c.err_sources.len();
+    mut f_decls = u64[][];
+    mut f_open = u64[];
+    for i in nfn {
+        f_decls.push(copy_numbers(&c.err_fn_direct[i]));
+        f_open.push(c.err_fn_open[i]);
+    }
+    mut s_decls = u64[][];
+    mut s_open = u64[];
+    for i in nsrc {
+        s_decls.push(copy_numbers(&c.err_sources[i].direct));
+        s_open.push(c.err_sources[i].open);
+    }
+    mut changed = true;
+    while changed {
+        changed = false;
+        for i in nsrc {
+            from := c.err_sources[i].from_src;
+            if from == 0 {
+                if s_open[i] == 0 {
+                    s_open[i] = 1;
+                    changed = true;
+                }
+            } else if from <= 1000000 {
+                fi := from - 1;
+                if (fi < nfn) && (f_open[fi] != 0) && (s_open[i] == 0) {
+                    s_open[i] = 1;
+                    changed = true;
+                }
+                if fi < nfn {
+                    for k in f_decls[fi].len() {
+                        d := f_decls[fi][k];
+                        if !err_in_list(&c.err_sources[i].excluded, d) {
+                            if err_u64_push_unique(&mut s_decls[i], d) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                si := from - 1000001;
+                if (si < nsrc) && (s_open[si] != 0) && (s_open[i] == 0) {
+                    s_open[i] = 1;
+                    changed = true;
+                }
+                if si < nsrc {
+                    for k in s_decls[si].len() {
+                        d := s_decls[si][k];
+                        if !err_in_list(&c.err_sources[i].excluded, d) {
+                            if err_u64_push_unique(&mut s_decls[i], d) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in nfn {
+            for e in c.err_fn_edges[i].len() {
+                src := c.err_fn_edges[i][e];
+                if src == 0 {
+                    if f_open[i] == 0 {
+                        f_open[i] = 1;
+                        changed = true;
+                    }
+                } else if src <= 1000000 {
+                    fi := src - 1;
+                    if (fi < nfn) && (f_open[fi] != 0) && (f_open[i] == 0) {
+                        f_open[i] = 1;
+                        changed = true;
+                    }
+                    if fi < nfn {
+                        for k in f_decls[fi].len() {
+                            dv := f_decls[fi][k];
+                            if err_u64_push_unique(&mut f_decls[i], dv) {
+                                changed = true;
+                            }
+                        }
+                    }
+                } else {
+                    si := src - 1000001;
+                    if (si < nsrc) && (s_open[si] != 0) && (f_open[i] == 0) {
+                        f_open[i] = 1;
+                        changed = true;
+                    }
+                    if si < nsrc {
+                        for k in s_decls[si].len() {
+                            if err_u64_push_unique(&mut f_decls[i], s_decls[si][k]) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 1. Visibility check: a `pub fn -> !T` cannot expose a private `error` from its own module.
+    for i in nfn {
+        mut f_pub = c.funcs[i].public;
+        if c.funcs[i].contract != 0 {
+            f_pub = c.interfaces[c.funcs[i].contract - 1].public;
+        } else if (c.funcs[i].module.len() > 6) && (c.funcs[i].module[0] == 46) {
+            fmod := c.funcs[i].module.copy();
+            for j in c.implementations.len() {
+                if same(view(fmod), view(private_module(view(".impl_"), j + 1))) {
+                    cid := c.implementations[j].contract;
+                    if (cid != 0) && (cid <= c.interfaces.len()) {
+                        f_pub = c.interfaces[cid - 1].public;
+                    }
+                    break;
+                }
+            }
+        }
+        f_ret := c.funcs[i].ret;
+        if (f_pub != 0) && is_inferred_result(&mut c, f_ret) {
+            home := c.funcs[i].home.copy();
+            fname := c.funcs[i].name.copy();
+            ffile := c.funcs[i].file;
+            fpos := c.funcs[i].pos;
+            for k in f_decls[i].len() {
+                d := f_decls[i][k];
+                if (c.decls[d].public == 0) && same(view(c.decls[d].module), view(home)) {
+                    mut msg = copy_bytes(view("public function `"));
+                    push_bytes(&mut msg, view(fname));
+                    push_bytes(&mut msg, view("` leaks private error type `"));
+                    push_bytes(&mut msg, view(c.decls[d].name));
+                    push_bytes(&mut msg, view("` (make it `pub` or catch it before returning)"));
+                    fx_fail(&mut c, ffile, fpos, msg);
+                }
+            }
+        }
+    }
+    // 2. Check all recorded match and closed-propagation obligations.
+    for oi in c.err_obligations.len() {
+        okind := c.err_obligations[oi].kind;
+        ofile := c.err_obligations[oi].file;
+        opos := c.err_obligations[oi].pos;
+        osrc := c.err_obligations[oi].src;
+        mut resolved_open: u64 = 0;
+        mut resolved = u64[];
+        if osrc == 0 {
+            resolved_open = 1;
+        } else if osrc <= 1000000 {
+            fi := osrc - 1;
+            if fi < nfn {
+                resolved_open = f_open[fi];
+                resolved = copy_numbers(&f_decls[fi]);
+            } else {
+                resolved_open = 1;
+            }
+        } else {
+            si := osrc - 1000001;
+            if si < nsrc {
+                resolved_open = s_open[si];
+                resolved = copy_numbers(&s_decls[si]);
+            } else {
+                resolved_open = 1;
+            }
+        }
+        if okind == 0 {
+            if resolved_open != 0 {
+                fx_fail(&mut c, ofile, opos, copy_bytes(view("non-exhaustive match on open error result (add an `anyerror` or `_` arm)")));
+            } else {
+                mut missing = u8[][];
+                for k in resolved.len() {
+                    d := resolved[k];
+                    if !err_in_list(&c.err_obligations[oi].handled, d) {
+                        missing.push(c.decls[d].name.copy());
+                    }
+                }
+                if missing.len() != 0 {
+                    mut msg = copy_bytes(view("non-exhaustive match: "));
+                    for m in missing.len() {
+                        if m != 0 {
+                            if m + 1 == missing.len() {
+                                push_bytes(&mut msg, view(" and "));
+                            } else {
+                                push_bytes(&mut msg, view(", "));
+                            }
+                        }
+                        push_bytes(&mut msg, view("`"));
+                        push_bytes(&mut msg, view(missing[m]));
+                        push_bytes(&mut msg, view("`"));
+                    }
+                    if missing.len() == 1 {
+                        push_bytes(&mut msg, view(" is not covered (add an arm for it, or an `anyerror` / `_` arm)"));
+                    } else {
+                        push_bytes(&mut msg, view(" are not covered (add an arm for each, or an `anyerror` / `_` arm)"));
+                    }
+                    fx_fail(&mut c, ofile, opos, msg);
+                }
+            }
+        } else {
+            if resolved_open != 0 {
+                fx_fail(&mut c, ofile, opos, copy_bytes(view("cannot propagate open error result into closed result type")));
+            } else {
+                for k in resolved.len() {
+                    d := resolved[k];
+                    if !err_in_list(&c.err_obligations[oi].handled, d) {
+                        mut msg = copy_bytes(view("error type `"));
+                        push_bytes(&mut msg, view(c.decls[d].name));
+                        push_bytes(&mut msg, view("` is not in the enclosing result failure set"));
+                        fx_fail(&mut c, ofile, opos, msg);
+                    }
+                }
+            }
+        }
+    }
+    return ();
+}
 fn result_success_count<a>(c: (&a mut C), ty: u64) -> u64 {
     d := ty_arg(&mut c, ty);
     decl := &c.decls[d];
@@ -17715,7 +18297,7 @@ fn make_union<a>(c: (&a mut C), args: u64[], success: u64, module: u8[], prefix:
                     public: item_public_1,
                     module: module,
                     name: name, declared_at: u8[],
-                    is_enum: 1,
+                    is_enum: 1, is_error: 0,
                     opaque: 0,
                     transfer: 0,
                     share: 0,
@@ -17749,6 +18331,10 @@ fn result_union_type<a>(c: (&a mut C), successes: u64[], failures: u64[]) -> u64
 fn parse_type<a>(c: (&a mut C)) -> u64 {
     // Only this level stops at `?`; types nested inside (generic arguments, parentheses) take theirs.
     stop_at_option := exchange(&mut c.no_option, 0);
+    if eat(&mut c, view("!")) {
+        inner := parse_type(&mut c);
+        return make_inferred_result(&mut c, inner);
+    }
     mut t = 0;
     // Maps participate in postfix and union composition like other types.
     if is(&mut c, view("[")) {
@@ -17854,10 +18440,10 @@ fn token_starts_type<a>(c: (&a mut C), p: u64) -> bool {
     if k == 1 {
         return true;
     }
-    return (k == 40) || (k == 91) || (k == 38);
+    return (k == 40) || (k == 91) || (k == 38) || (k == 33);
 }
 fn type_keyword<a>(c: (&a mut C), n: &a [u8]) -> bool {
-    if same(view(n), view("bool")) || same(view(n), view("char")) || same(view(n), view("string")) || same(view(n), view("u64")) {
+    if same(view(n), view("bool")) || same(view(n), view("char")) || same(view(n), view("string")) || same(view(n), view("u64")) || same(view(n), view("anyerror")) {
         return true;
     }
     if same(view(n), view("u8")) || same(view(n), view("u16")) || same(view(n), view("u32")) || same(view(n), view("u64")) {
@@ -18379,6 +18965,9 @@ fn base_named<a>(c: (&a mut C), first: u8[]) -> u64 {
     if named != 0 {
         return int_type_named(&mut c, named);
     }
+    if same(view(first), view("anyerror")) {
+        return anyerror_ty(&mut c);
+    }
     if same(view(first), view("bool")) {
         return bool_type(&mut c);
     }
@@ -18716,7 +19305,7 @@ fn handle_declaration<a>(c: (&a mut C), pass: u64) -> unit {
                 public: item_public_2,
                 module: m,
                 name: name, declared_at: declared,
-                is_enum: 0,
+                is_enum: 0, is_error: 0,
                 opaque: 1,
                 transfer: transfer,
                 share: share,
@@ -18787,12 +19376,25 @@ fn needs_record<a, b>(c: (&a mut C), target: u64, decl: u64, seen: (&b u64[]), d
     return any;
 }
 fn decl<a>(c: (&a mut C), pass: u64) -> unit {
-    is_enum := u64(is(&mut c, view("enum")));
+    is_error := u64(is(&mut c, view("error")));
+    mut is_enum = u64(is(&mut c, view("enum")));
     advance(&mut c);
     mut at_name = c.pos;
     name := ident(&mut c);
     declared := position_text(&mut c, at_name);
     lifetime_parameters(&mut c);
+    if is_error != 0 {
+        // Peek inside `{` to distinguish struct-shaped (`field: T`) from enum-shaped (`Variant`).
+        mut brace = c.pos;
+        if is_at(&mut c, brace, view("{")) {
+            first_tok := brace + 1;
+            if is_at(&mut c, first_tok, view("}")) || ((kind_at(&mut c, first_tok) == 1) && is_at(&mut c, first_tok + 1, view(":"))) {
+                is_enum = 0;
+            } else {
+                is_enum = 1;
+            }
+        }
+    }
     // `unsafe struct C<T>: transferable, shareable`: an audited capability contract for a record
     // that holds raw pointers or foreign state on purpose. The hook is the `unsafe` keyword, so a
     // plain `struct` cannot claim a classification by accident.
@@ -18857,8 +19459,18 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
         }
         if pass == 1 {
             m := module_copy(&mut c);
+            if is_error != 0 {
+                if regions != 0 {
+                    fail_at(&mut c, at_name, view("error type cannot declare lifetime parameters (errors must be Owned)"));
+                }
+                if types != 0 {
+                    fail_at(&mut c, at_name, view("error type cannot declare type parameters"));
+                }
+            }
             mut kind = copy_bytes(view("struct"));
-            if is_enum != 0 {
+            if is_error != 0 {
+                kind = copy_bytes(view("error"));
+            } else if is_enum != 0 {
                 kind = copy_bytes(view("enum"));
             }
             refuse_duplicate_type(&mut c, view(kind), view(m), view(name), at_name);
@@ -18871,6 +19483,7 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
                         module: m,
                         name: name, declared_at: declared,
                         is_enum: is_enum,
+                        is_error: is_error,
                         opaque: 0,
                         transfer: transfer,
                         share: share,
@@ -18931,6 +19544,9 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
             }
             if (is_enum != 0) && is_array(&mut c, ty) {
                 array_stage_fail(&mut c, view("a variant's payload"));
+            }
+            if (is_error != 0) && contains_borrow(&mut c, ty, 0) {
+                fail_at(&mut c, at_field, view("error type cannot hold borrowed references"));
             }
             spots.push(at_field);
             pending.push(Field { name: f, ty: ty, pred: fp });
@@ -19018,7 +19634,7 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
             public: c.decl_public,
             module: m,
             name: name, declared_at: carried,
-            is_enum: is_enum,
+            is_enum: is_enum, is_error: is_error,
             opaque: 0,
             transfer: transfer,
             share: share,
@@ -20491,7 +21107,7 @@ fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
                         public: item_public_5,
                         module: m,
                         name: name, declared_at: declared,
-                        is_enum: 0,
+                        is_enum: 0, is_error: 0,
                         opaque: 0,
                         transfer: 0,
                         share: 0,
@@ -20558,7 +21174,7 @@ fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
             public: c.decl_public,
             module: m,
             name: name, declared_at: carried,
-            is_enum: 0,
+            is_enum: 0, is_error: 0,
             opaque: 0,
             transfer: 0,
             share: 0,
@@ -23270,6 +23886,8 @@ fn func<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
     o(&mut c, view(":\n"));
     fx_edge_at := c.fx_edge_from.len();
     fx_begin(&mut c, view(fx_label), view(name), c.file, position, claimed_alloc, claimed_panic, claimed_block);
+    exchange(&mut c.err_slot_src, u64[]);
+    exchange(&mut c.err_cur_fn, find_func(&mut c, view(m), view(name)));
     o(&mut c, view("pushq %rbp\nmovq %rsp,%rbp\n"));
     frame := label(&mut c);
     exchange(&mut c.array_big, 0);
@@ -23433,6 +24051,15 @@ fn func<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
         callback_copy_back(&mut c);
     }
     exchange(&mut c.export_copyback, u64[]);
+    if (c.raw == 0) && (c.terminated == 0) && is_inferred_result(&mut c, ret) && (inferred_ok_type(&mut c, ret) == 1) {
+        ok_u := wrap_infer_ok(&mut c, val(imm(&mut c, 0), 1), ret);
+        ok_t := ok_u.t;
+        move_out(&mut c, val(ok_t, ret));
+        cleanup(&mut c, 0);
+        return_value(&mut c, ok_t, ret);
+        o(&mut c, view("leave\nret\n"));
+        exchange(&mut c.terminated, 1);
+    }
     if c.raw == 0 {
         if (c.terminated == 0) & (ret != 1) {
             fall_through(&mut c, view("function"), ret);
@@ -32823,7 +33450,7 @@ fn declaration_item<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
                     if is(&mut c, view("impl")) {
                         implementation(&mut c, pass);
                     } else {
-                        if is(&mut c, view("struct")) || is(&mut c, view("enum")) {
+                        if is(&mut c, view("struct")) || is(&mut c, view("enum")) || is(&mut c, view("error")) {
                             decl(&mut c, pass);
                         } else {
                             func(&mut c, pass, public);
@@ -33188,7 +33815,7 @@ fn owned_enum<a>(c: (&a mut C), ty: u64) -> bool {
         if (k == 1) || (k == 2) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 25) || (k == 26) {
             continue;
         }
-        if (k == 3) || (k == 4) || (k == 6) {
+        if (k == 3) || (k == 4) || (k == 6) || (k == 37) {
             continue;
         }
         // A record payload that holds this enum again (`Node { next: Node? }`) would make it infinitely
@@ -38705,6 +39332,7 @@ fn emit_resolved_call<a>(
     mut first = template_first;
     mut signature_ret = template_ret;
     mut symbol = name.copy();
+    mut err_callee = f;
     mut destination = m.copy();
     if types != 0 {
         ret = bind_types(&mut c, template_ret, &map);
@@ -38749,6 +39377,7 @@ fn emit_resolved_call<a>(
                 }
             } else {
                 actual := resolve_interface_method(&mut c, contract, self, view(name));
+                err_callee = actual + 1;
                 destination = c.funcs[actual].module.copy();
                 mut own = u64[];
                 for k in 1..map.len() {
@@ -38867,6 +39496,13 @@ fn emit_resolved_call<a>(
     }
     captured_bonds(&mut c, val(slot, ret), &map, &sources, &argtypes, &lent);
     call_bonds(&mut c, val(slot, ret), first, &sources, signature_ret);
+    if is_inferred_result(&mut c, ret) {
+        if dyn_entry != 0 {
+            err_slot_set(&mut c, slot, 0);
+        } else {
+            err_slot_set(&mut c, slot, err_callee);
+        }
+    }
     return val(slot, ret);
 }
 // A generic function's result may carry the lifetimes of its type arguments (Rust's rule for a
@@ -39209,7 +39845,7 @@ fn fn_value_decl<a>(c: (&a mut C)) -> u64 {
                 public: item_public_11,
                 module: copy_bytes(view(".closure")),
                 name: copy_bytes(view("FnValue")), declared_at: u8[],
-                is_enum: 0,
+                is_enum: 0, is_error: 0,
                 opaque: 0,
                 transfer: 0,
                 share: 0,
@@ -44042,7 +44678,7 @@ fn task_failure_type<a>(c: (&a mut C)) -> u64 {
                     public: item_public_1,
                     module: copy_bytes(view(".outcome")),
                     name: copy_bytes(view("Failure")), declared_at: u8[],
-                    is_enum: 0,
+                    is_enum: 0, is_error: 0,
                     opaque: 0,
                     transfer: 0,
                     share: 0,
@@ -45084,6 +45720,33 @@ fn adopt_value<a>(c: (&a mut C), v: Val, start: u64, end: u64, expected: u64) ->
             move_out(&mut c, v);
             return val(slot, expected);
         }
+    }
+    if (c.raw == 0) && is_inferred_result(&mut c, expected) && is_type_id(v.ty) {
+        if same_type(&mut c, v.ty, expected) != 0 {
+            if c.in_return != 0 {
+                err_record_edge(&mut c, err_slot_get(&c, v.t));
+            }
+            return v;
+        }
+        if is_anyerror(&mut c, v.ty) {
+            if c.in_return != 0 {
+                err_record_edge(&mut c, err_slot_get(&c, v.t));
+            }
+            return wrap_infer_err(&mut c, v, expected);
+        }
+        if is_error_type(&mut c, v.ty) {
+            if c.in_return != 0 {
+                err_record_direct(&mut c, ty_arg(&mut c, base_type(&mut c, v.ty)));
+            }
+            boxed := box_error(&mut c, v);
+            return wrap_infer_err(&mut c, boxed, expected);
+        }
+        ok_ty := inferred_ok_type(&mut c, expected);
+        adopted := adopt_value(&mut c, v, start, end, ok_ty);
+        if same_type(&mut c, adopted.ty, ok_ty) != 0 {
+            return wrap_infer_ok(&mut c, adopted, expected);
+        }
+        return adopted;
     }
     if is_union(&mut c, expected) & (same_type(&mut c, v.ty, expected) == 0) {
         args := type_args(&mut c, expected);
@@ -46527,7 +47190,7 @@ fn closure_literal<a>(c: (&a mut C)) -> Val {
                 public: item_public_12,
                 module: copy_bytes(view(".closure")),
                 name: decl_name, declared_at: u8[],
-                is_enum: 0,
+                is_enum: 0, is_error: 0,
                 opaque: 0,
                 transfer: 0,
                 share: 0,
@@ -47143,6 +47806,15 @@ fn emit_closures<a>(c: (&a mut C), from: u64) -> u64 {
             exchange(&mut c.pv_pending, saved_pending);
             exchange(&mut c.pv_trown, saved_trown);
             exchange(&mut c.pv_caps, saved_caps);
+            if (c.terminated == 0) && is_inferred_result(&mut c, ret) && (inferred_ok_type(&mut c, ret) == 1) {
+                ok_u := wrap_infer_ok(&mut c, val(imm(&mut c, 0), 1), ret);
+                ok_t := ok_u.t;
+                move_out(&mut c, val(ok_t, ret));
+                cleanup(&mut c, 0);
+                return_value(&mut c, ok_t, ret);
+                o(&mut c, view("leave\nret\n"));
+                exchange(&mut c.terminated, 1);
+            }
             if (c.terminated == 0) & (ret != 1) {
                 fall_through(&mut c, view("closure"), ret);
             }
@@ -52402,6 +53074,186 @@ fn success_members<a>(c: (&a mut C), ty: u64) -> u64 {
     }
     return make_union(&mut c, members, 0, copy_bytes(view(".union")), view("Union"));
 }
+fn propagate_inferred_result<a>(c: (&a mut C), x: Val, unwrap: u64) -> Val {
+    xt := x.t;
+    ty := x.ty;
+    ok_ty := inferred_ok_type(&mut c, ty);
+    result := c.result;
+    src := err_slot_get(&c, xt);
+    at_pos := c.pos;
+    if unwrap == 0 {
+        if !is_inferred_result(&mut c, result) && !is_result_union(&mut c, result) {
+            fail(&mut c, view("result propagation requires a `!T` or result return type"));
+        }
+    }
+    success := label(&mut c);
+    failure := label(&mut c);
+    get(&mut c, xt, view("%rax"));
+    o(&mut c, view("cmpq $0,(%rax)\n"));
+    jump(&mut c, view("je"), success);
+    jump(&mut c, view("jmp"), failure);
+    before := ownership::snapshot(&c.check);
+    mark(&mut c, failure);
+    if unwrap != 0 {
+        site_kind(&mut c, 6);
+        call_out(&mut c, view("rt_abort"));
+    } else if is_inferred_result(&mut c, result) {
+        err_record_edge(&mut c, src);
+        ae := rec_load(&mut c, xt, 1, 0);
+        move_out(&mut c, val(xt, ty));
+        free_enum_shell(&mut c, xt, ty);
+        aety := anyerror_ty(&mut c);
+        own(&mut c, ae, aety);
+        wrapped := wrap_infer_err(&mut c, val(ae, aety), result);
+        wt := wrapped.t;
+        validate_return(&mut c, val(wt, result));
+        move_out(&mut c, val(wt, result));
+        cleanup(&mut c, 0);
+        return_value(&mut c, wt, result);
+        o(&mut c, view("leave\nret\n"));
+    } else {
+        // Propagating `!U` into a closed `T |? F1 | F2 | ...`: switch on err_desc->type_id
+        // and verify statically in err_solve that every possible error is in `{F1, F2, ...}`.
+        returned := type_args(&mut c, result);
+        rs := result_success_count(&mut c, result);
+        mut allowed = u64[];
+        for j in rs..returned.len() {
+            if !is_error_type(&mut c, returned[j]) {
+                fail(&mut c, view("propagating `!T` into a closed result requires `error` failure members"));
+            }
+            d := ty_arg(&mut c, base_type(&mut c, returned[j]));
+            register_error_desc(&mut c, d);
+            allowed.push(d);
+        }
+        c.err_obligations.push(ErrObligation {
+            kind: 1,
+            file: c.file,
+            pos: at_pos,
+            src: src,
+            handled: allowed,
+            ok_ty: ok_ty,
+        });
+        ae := rec_load(&mut c, xt, 1, 0);
+        move_out(&mut c, val(xt, ty));
+        free_enum_shell(&mut c, xt, ty);
+        for j in rs..returned.len() {
+            next := label(&mut c);
+            fj := returned[j];
+            d := ty_arg(&mut c, base_type(&mut c, fj));
+            h := err_desc_hash(&c, d);
+            get(&mut c, ae, view("%rax"));
+            o(&mut c, view("movq 8(%rax),%rax\nmovq 8(%rax),%rax\nmovabsq $"));
+            on(&mut c, h);
+            o(&mut c, view(",%rcx\ncmpq %rcx,%rax\n"));
+            jump(&mut c, view("jne"), next);
+            unpacked := unbox_error(&mut c, ae, fj);
+            tag := imm(&mut c, j);
+            mut payload = unpacked.t;
+            if framed(&mut c, fj) && !framed(&mut c, result) {
+                payload = frame_box(&mut c, unpacked.t, fj);
+            }
+            mut out = 0;
+            if framed(&mut c, result) {
+                out = enum_frame(&mut c, tag, payload, result, fj);
+            } else {
+                out = invoke(&mut c, view("rt_enum"), two(tag, payload));
+            }
+            move_out(&mut c, unpacked);
+            own(&mut c, out, result);
+            validate_return(&mut c, val(out, result));
+            move_out(&mut c, val(out, result));
+            cleanup(&mut c, 0);
+            return_value(&mut c, out, result);
+            o(&mut c, view("leave\nret\n"));
+            mark(&mut c, next);
+        }
+        call_out(&mut c, view("rt_abort"));
+    }
+    ownership::restore(&mut c.check, &before);
+    mark(&mut c, success);
+    payload := payload_load(&mut c, xt, ty, ok_ty);
+    move_out(&mut c, val(xt, ty));
+    free_enum_shell(&mut c, xt, ty);
+    source := place_of(&mut c, xt);
+    own(&mut c, payload, ok_ty);
+    dest := place_of(&mut c, payload);
+    if contains_borrow(&mut c, ok_ty, 0) {
+        transfer_bonds(&mut c, source, dest);
+    }
+    stored_source(&mut c, payload, ok_ty);
+    return val(payload, ok_ty);
+}
+fn propagate_closed_to_inferred<a>(c: (&a mut C), x: Val) -> Val {
+    xt := x.t;
+    ty := x.ty;
+    args := type_args(&mut c, ty);
+    s := result_success_count(&mut c, ty);
+    result := c.result;
+    for i in s..args.len() {
+        if !is_error_type(&mut c, args[i]) {
+            fail(&mut c, view("propagating a closed result into `!T` requires `error` failure types"));
+        }
+        err_record_direct(&mut c, ty_arg(&mut c, base_type(&mut c, args[i])));
+    }
+    success := label(&mut c);
+    failure := label(&mut c);
+    get(&mut c, xt, view("%rax"));
+    o(&mut c, view("cmpq $"));
+    on(&mut c, s);
+    o(&mut c, view(",(%rax)\n"));
+    jump(&mut c, view("jb"), success);
+    jump(&mut c, view("jmp"), failure);
+    before := ownership::snapshot(&c.check);
+    mark(&mut c, failure);
+    for i in s..args.len() {
+        next := label(&mut c);
+        get(&mut c, xt, view("%rax"));
+        o(&mut c, view("cmpq $"));
+        on(&mut c, i);
+        o(&mut c, view(",(%rax)\n"));
+        jump(&mut c, view("jne"), next);
+        fi := args[i];
+        ep := payload_load(&mut c, xt, ty, fi);
+        move_out(&mut c, val(xt, ty));
+        free_enum_shell(&mut c, xt, ty);
+        own(&mut c, ep, fi);
+        boxed := box_error(&mut c, val(ep, fi));
+        wrapped := wrap_infer_err(&mut c, boxed, result);
+        wt := wrapped.t;
+        validate_return(&mut c, val(wt, result));
+        move_out(&mut c, val(wt, result));
+        cleanup(&mut c, 0);
+        return_value(&mut c, wt, result);
+        o(&mut c, view("leave\nret\n"));
+        mark(&mut c, next);
+    }
+    call_out(&mut c, view("rt_abort"));
+    ownership::restore(&mut c.check, &before);
+    mark(&mut c, success);
+    sty := success_members(&mut c, ty);
+    if s == 1 {
+        payload := payload_load(&mut c, xt, ty, sty);
+        move_out(&mut c, val(xt, ty));
+        free_enum_shell(&mut c, xt, ty);
+        source := place_of(&mut c, xt);
+        own(&mut c, payload, sty);
+        dest := place_of(&mut c, payload);
+        if contains_borrow(&mut c, sty, 0) {
+            transfer_bonds(&mut c, source, dest);
+        }
+        stored_source(&mut c, payload, sty);
+        return val(payload, sty);
+    }
+    tag := rec_load(&mut c, xt, 0, 0);
+    move_out(&mut c, val(xt, ty));
+    source := place_of(&mut c, xt);
+    ns := retag_enum(&mut c, xt, tag, sty, ty);
+    own(&mut c, ns, sty);
+    dest := place_of(&mut c, ns);
+    transfer_bonds(&mut c, source, dest);
+    stored_source(&mut c, ns, sty);
+    return val(ns, sty);
+}
 fn propagate_result_union<a>(c: (&a mut C), x: Val, unwrap: u64) -> Val {
     xt := x.t;
     ty := x.ty;
@@ -52591,8 +53443,14 @@ fn propagate<a>(c: (&a mut C), v: Val, unwrap: u64) -> Val {
         push_bytes(&mut said, view(" needs a shape with one success member and one failure member; this value is not an enum or a union"));
         fail(&mut c, view(said));
     }
+    if is_inferred_result(&mut c, x.ty) {
+        return propagate_inferred_result(&mut c, x, unwrap);
+    }
     if is_union(&mut c, x.ty) {
         if is_result_union(&mut c, x.ty) {
+            if (unwrap == 0) && is_inferred_result(&mut c, c.result) {
+                return propagate_closed_to_inferred(&mut c, x);
+            }
             return propagate_result_union(&mut c, x, unwrap);
         }
         if unwrap == 0 {
@@ -56042,7 +56900,7 @@ fn narrowed_as_optional<a>(c: (&a mut C), expected: u64) -> bool {
 // A body's final `if` without `else` in a function that returns a value: with the condition false
 // the body ends without one.
 fn tail_if_needs_else<a>(c: (&a mut C), mode: u64, at: u64) -> unit {
-    if (mode == 1) & (c.result != 1) & (c.raw == 0) {
+    if (mode == 1) & (c.result != 1) & (c.raw == 0) && !(is_inferred_result(&mut c, c.result) && (inferred_ok_type(&mut c, c.result) == 1)) {
         diag_help(&mut c, view("add `else { ... }` with a value, or end the body with one after the `if`"));
         fail_at(
             &mut c,
@@ -57403,14 +58261,18 @@ fn return_exit<a>(c: (&a mut C), how: u64) -> unit {
     mut v = val(0, 1);
     if (how == 0) && is(&mut c, view(";")) {
         v = val(imm(&mut c, 0), 1);
-        if expected_result != 1 {
+        if (expected_result != 1) && !(is_inferred_result(&mut c, expected_result) && (inferred_ok_type(&mut c, expected_result) == 1)) {
             mut said = copy_bytes(view("`return` needs a value: this function returns `"));
             push_bytes(&mut said, view(source_type_name(&mut c, expected_result)));
             push_bytes(&mut said, view("`"));
             fail(&mut c, view(said));
         }
     } else {
-        v = expr_expected(&mut c, 0, expected_result);
+        mut hint = expected_result;
+        if is_inferred_result(&mut c, expected_result) {
+            hint = inferred_ok_type(&mut c, expected_result);
+        }
+        v = expr_expected(&mut c, 0, hint);
     }
     if (how != 0) & (expected_result == 1) & (c.raw == 0) & (c.tolerant == 0) & (v.ty != 1) & (v.ty != NO_TYPE) {
         // `fn f() { a + 1 }`: the tail of a unit body has a value nothing returns.
@@ -57424,7 +58286,6 @@ fn return_exit<a>(c: (&a mut C), how: u64) -> unit {
         push_bytes(&mut said, view("` value"));
         fail_at(&mut c, rstart, view(said));
     }
-    exchange(&mut c.in_return, 0);
     rend := c.pos;
     if how == 0 {
         expect(&mut c, view(";"));
@@ -57435,6 +58296,7 @@ fn return_exit<a>(c: (&a mut C), how: u64) -> unit {
     // check: an `unsafe module` needs the value built the same way everywhere, or a `!` on a
     // None that was left as a raw 0 dereferences a null payload instead of aborting.
     v = adopt_value(&mut c, v, rstart, rend, expected_result);
+    exchange(&mut c.in_return, 0);
     if (borrowed_object(&mut c, expected_result) != 0) & (borrowed_object(&mut c, v.ty) == 0) {
         v = borrow_dyn(&mut c, v, expected_result);
     }
@@ -59191,6 +60053,196 @@ fn uncovered_msg<a>(c: (&a mut C), d: u64, ty: u64, seen: &a u64[], count: u64) 
     }
     return msg;
 }
+fn match_inferred_result<a>(c: (&a mut C), x: Val, scrut_at: u64) -> unit {
+    xt := x.t;
+    ok_ty := inferred_ok_type(&mut c, x.ty);
+    src := err_slot_get(&c, xt);
+    tag := rec_load(&mut c, xt, 0, 0);
+    move_out(&mut c, val(xt, x.ty));
+    before := ownership::snapshot(&c.check);
+    mut exits = ownership::new();
+    mut have = 0;
+    mut matched_ok = 0;
+    mut matched_err_decls = u64[];
+    mut has_anyerror = 0;
+    mut default = 0;
+    end := label(&mut c);
+    expect(&mut c, view("{"));
+    while !eat(&mut c, view("}")) {
+        ownership::restore(&mut c.check, &before);
+        exchange(&mut c.terminated, 0);
+        if is(&mut c, view("_")) && !is_at(&mut c, c.pos + 1, view(":")) {
+            advance(&mut c);
+            if default != 0 {
+                fail(&mut c, view("duplicate _ arm"));
+            }
+            default = 1;
+            mark := c.locals.len();
+            payloads := c.resources.len();
+            get(&mut c, xt, view("%rdi"));
+            drop_call(&mut c, x.ty);
+            expect(&mut c, view("=>"));
+            arm_body(&mut c);
+            if c.terminated == 0 {
+                cleanup(&mut c, payloads);
+            }
+            pop_resources(&mut c, payloads);
+            pop_locals(&mut c, mark);
+            if c.terminated == 0 {
+                edge := ownership::snapshot(&c.check);
+                if have != 0 {
+                    ownership::merge(&mut exits, &edge);
+                } else {
+                    exits = edge;
+                    have = 1;
+                }
+            }
+            jump(&mut c, view("jmp"), end);
+            if !eat(&mut c, view(",")) && !(block_arm_ended(&mut c) && !is(&mut c, view("}"))) {
+                expect(&mut c, view("}"));
+                break;
+            }
+            continue;
+        }
+        if default != 0 {
+            fail(&mut c, view("_ arm must be last"));
+        }
+        mut binder = u8[];
+        p := c.pos;
+        if (kind_at(&mut c, p) == 1) & is_at(&mut c, p + 1, view(":")) {
+            if eat(&mut c, view("_")) {
+                // `_: Type =>`: match the type without binding a variable.
+            } else {
+                binder = ident(&mut c);
+            }
+            expect(&mut c, view(":"));
+        }
+        pattern := parse_type(&mut c);
+        if eat(&mut c, view("(")) {
+            if !eat(&mut c, view("_")) {
+                binder = ident(&mut c);
+            }
+            expect(&mut c, view(")"));
+        }
+        next := label(&mut c);
+        mark := c.locals.len();
+        payloads := c.resources.len();
+        if same_type(&mut c, pattern, ok_ty) != 0 {
+            if matched_ok != 0 {
+                fail(&mut c, view("duplicate match arm"));
+            }
+            matched_ok = 1;
+            get(&mut c, tag, view("%rax"));
+            o(&mut c, view("cmpq $0,%rax\n"));
+            jump(&mut c, view("jne"), next);
+            payload := payload_load(&mut c, xt, x.ty, ok_ty);
+            own(&mut c, payload, ok_ty);
+            source := place_of(&mut c, xt);
+            dest := place_of(&mut c, payload);
+            if contains_borrow(&mut c, ok_ty, 0) {
+                transfer_bonds(&mut c, source, dest);
+            }
+            stored_source(&mut c, payload, ok_ty);
+            free_enum_shell(&mut c, xt, x.ty);
+            if binder.len() != 0 {
+                bind(&mut c, binder, ok_ty, payload, 0);
+            }
+        } else if is_anyerror(&mut c, pattern) {
+            if has_anyerror != 0 {
+                fail(&mut c, view("duplicate `anyerror` arm"));
+            }
+            has_anyerror = 1;
+            get(&mut c, tag, view("%rax"));
+            o(&mut c, view("cmpq $1,%rax\n"));
+            jump(&mut c, view("jne"), next);
+            ae := rec_load(&mut c, xt, 1, 0);
+            aety := anyerror_ty(&mut c);
+            own(&mut c, ae, aety);
+            free_enum_shell(&mut c, xt, x.ty);
+            res_src := err_new_residual(&mut c, src, copy_numbers(&matched_err_decls));
+            err_slot_set(&mut c, ae, res_src);
+            if binder.len() != 0 {
+                bind(&mut c, binder, aety, ae, 0);
+            }
+        } else if is_error_type(&mut c, pattern) {
+            if has_anyerror != 0 {
+                fail(&mut c, view("specific error arm after `anyerror` is unreachable"));
+            }
+            ed := ty_arg(&mut c, base_type(&mut c, pattern));
+            if err_in_list(&matched_err_decls, ed) {
+                fail(&mut c, view("duplicate match arm"));
+            }
+            matched_err_decls.push(ed);
+            register_error_desc(&mut c, ed);
+            get(&mut c, tag, view("%rax"));
+            o(&mut c, view("cmpq $1,%rax\n"));
+            jump(&mut c, view("jne"), next);
+            ae := rec_load(&mut c, xt, 1, 0);
+            h := err_desc_hash(&c, ed);
+            get(&mut c, ae, view("%rax"));
+            o(&mut c, view("movq 8(%rax),%rax\nmovq 8(%rax),%rax\nmovabsq $"));
+            on(&mut c, h);
+            o(&mut c, view(",%rcx\ncmpq %rcx,%rax\n"));
+            jump(&mut c, view("jne"), next);
+            unpacked := unbox_error(&mut c, ae, pattern);
+            free_enum_shell(&mut c, xt, x.ty);
+            if binder.len() != 0 {
+                bind(&mut c, binder, pattern, unpacked.t, 0);
+            }
+        } else {
+            fail(&mut c, view("match arm type is neither the success type nor an `error` type"));
+        }
+        expect(&mut c, view("=>"));
+        arm_body(&mut c);
+        if c.terminated == 0 {
+            cleanup(&mut c, payloads);
+        }
+        pop_resources(&mut c, payloads);
+        pop_locals(&mut c, mark);
+        if c.terminated == 0 {
+            edge := ownership::snapshot(&c.check);
+            if have != 0 {
+                ownership::merge(&mut exits, &edge);
+            } else {
+                exits = edge;
+                have = 1;
+            }
+        }
+        jump(&mut c, view("jmp"), end);
+        mark(&mut c, next);
+        if !eat(&mut c, view(",")) && !(block_arm_ended(&mut c) && !is(&mut c, view("}"))) {
+            expect(&mut c, view("}"));
+            break;
+        }
+    }
+    if default == 0 {
+        if matched_ok == 0 {
+            mut msg = copy_bytes(view("non-exhaustive match: `"));
+            push_bytes(&mut msg, view(source_type_name(&mut c, ok_ty)));
+            push_bytes(&mut msg, view("` is not covered (add an arm for it, or a `_` arm)"));
+            fail_at(&mut c, scrut_at, view(msg));
+        }
+        if has_anyerror == 0 {
+            c.err_obligations.push(ErrObligation {
+                kind: 0,
+                file: c.file,
+                pos: scrut_at,
+                src: src,
+                handled: matched_err_decls,
+                ok_ty: ok_ty,
+            });
+        }
+        call_out(&mut c, view("rt_abort"));
+    }
+    mark(&mut c, end);
+    if have != 0 {
+        ownership::restore(&mut c.check, &exits);
+        exchange(&mut c.terminated, 0);
+    } else {
+        exchange(&mut c.terminated, 1);
+    }
+    return ();
+}
 fn match_statement<a>(c: (&a mut C)) -> unit {
     // Matching through a reference (`match self`) inspects the value in place: payloads are bound
     // as references of the same mode instead of being moved out.
@@ -59231,6 +60283,13 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
     count := c.decls[d].count;
     if c.decls[d].is_enum == 0 {
         record_match(&mut c, sslot, sty, x, byref, refmode);
+        return ();
+    }
+    if is_inferred_result(&mut c, x.ty) {
+        if byref != 0 {
+            fail(&mut c, view("matching `!T` by reference is not supported yet; match by value"));
+        }
+        match_inferred_result(&mut c, x, scrut_at);
         return ();
     }
     tag := rec_load(&mut c, xt, 0, 0);
@@ -59855,6 +60914,18 @@ fn emit_drops<a>(c: (&a mut C)) -> unit {
                     jump(&mut c, view("jz"), skip);
                     o(&mut c, view("movq (%r12),%rdi\n"));
                     fx_vtable_drop(&mut c, arg);
+                    o(&mut c, view("call *%rax\n"));
+                    mark(&mut c, skip);
+                    o(&mut c, view("movq %r12,%rdi\n"));
+                    call_out(&mut c, view("rt_free"));
+                }
+                if kind == 37 {
+                    // anyerror cell {value_ptr, err_desc, [inline_words...]}:
+                    // err_desc word 0 is the drop helper (0 when nothing needs dropping).
+                    skip := label(&mut c);
+                    o(&mut c, view("movq 8(%r12),%rax\nmovq (%rax),%rax\ntestq %rax,%rax\n"));
+                    jump(&mut c, view("jz"), skip);
+                    o(&mut c, view("movq (%r12),%rdi\n"));
                     o(&mut c, view("call *%rax\n"));
                     mark(&mut c, skip);
                     o(&mut c, view("movq %r12,%rdi\n"));
@@ -60948,7 +62019,7 @@ fn iface_w_type_now<a>(c: (&a mut C), out: (&a mut u8[]), deps: (&a mut u64[]), 
     iface_wv(&mut body, written_mode);
     iface_w_num_list(&mut body, &rs);
     if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 17) || (k == 19)
-        || (k == 22) || (k == 24) {
+        || (k == 22) || (k == 24) || (k == 37) {
         // A plain kind: its mode, its slots and nothing else.
     } else if k == 21 {
         // The width lives in the argument: 32 bits is f32, 0 is f64.
@@ -60981,16 +62052,17 @@ fn iface_w_type_now<a>(c: (&a mut C), out: (&a mut u8[]), deps: (&a mut u64[]), 
             // The synthesised failure record: rebuilt by the reader from its own rule.
             body.push(0);
         } else if same(view(owner), view(".union")) || same(view(owner), view(".result"))
-            || same(view(owner), view(".outcome")) {
-            // `T?` / `T | E` are structural: the members are the type, and the reader rebuilds the
-            // declaration the compiler synthesises for that member count.
+            || same(view(owner), view(".outcome")) || same(view(owner), view(".infer")) {
+            // `T?` / `T | E` / `!T` are structural: the reader rebuilds the synthetic declaration.
             body.push(1);
             if same(view(owner), view(".union")) {
                 body.push(0);
             } else if same(view(owner), view(".result")) {
                 body.push(1);
-            } else {
+            } else if same(view(owner), view(".outcome")) {
                 body.push(2);
+            } else {
+                body.push(3);
             }
             iface_wv(&mut body, c.decls[arg].success);
             iface_wv(&mut body, args.len());
@@ -61212,7 +62284,7 @@ fn iface_r_type<a>(p: (&a mut IR), c: (&a mut C)) -> u64 {
     rs := iface_r_num_list(&mut p);
     mut id = 0;
     if tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 17 || tag == 19
-        || tag == 22 || tag == 24 {
+        || tag == 22 || tag == 24 || tag == 37 {
         if p.phase == 0 {
             push_bytes(&mut p.rtext, view(iface_plain_word(tag)));
         } else {
@@ -61342,7 +62414,11 @@ fn iface_r_type<a>(p: (&a mut IR), c: (&a mut C)) -> u64 {
                     module = copy_bytes(view(".outcome"));
                     prefix = copy_bytes(view("Outcome"));
                 }
-                id = make_union(&mut c, members, success, module, view(prefix));
+                if family == 3 {
+                    id = make_inferred_result(&mut c, members[0]);
+                } else {
+                    id = make_union(&mut c, members, success, module, view(prefix));
+                }
             }
         } else {
             if p.phase == 0 {
@@ -61645,6 +62721,12 @@ fn iface_enc_decl<a>(c: (&a mut C), index: u64, module: &a [u8], deps: (&a mut u
     iface_w1(&mut body, public);
     if opaque != 0 {
         iface_w1(&mut body, 3);
+    } else if c.decls[index].is_error != 0 {
+        if is_enum != 0 {
+            iface_w1(&mut body, 5);
+        } else {
+            iface_w1(&mut body, 4);
+        }
     } else if is_enum != 0 {
         iface_w1(&mut body, 2);
     } else if c_layout != 0 {
@@ -63113,7 +64195,8 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
             module: copy_bytes(view(module)),
             name: copy_bytes(view(name)),
             declared_at: u8[],
-            is_enum: u64(kind == 2),
+            is_enum: u64((kind == 2) || (kind == 5)),
+            is_error: u64((kind == 4) || (kind == 5)),
             opaque: u64(kind == 3),
             transfer: transfer,
             share: share,
@@ -63994,7 +65077,7 @@ fn iface_rec_env<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8]) -> unit {
                     module: copy_bytes(view(".closure")),
                     name: name,
                     declared_at: u8[],
-                    is_enum: 0,
+                    is_enum: 0, is_error: 0,
                     opaque: 0,
                     transfer: 0,
                     share: 0,
@@ -64764,7 +65847,7 @@ fn iface_type_raw<a, b>(out: (&a mut u8[]), c: (&b mut C), ty: u64) -> unit {
         push_bytes(&mut out, view(")"));
         return ();
     }
-    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 17) || (k == 19) || (k == 22) || (k == 24) {
+    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 17) || (k == 19) || (k == 22) || (k == 24) || (k == 37) {
         push_bytes(&mut out, view(iface_plain_word(k)));
         return ();
     }
@@ -64813,11 +65896,13 @@ fn iface_type_raw<a, b>(out: (&a mut u8[]), c: (&b mut C), ty: u64) -> unit {
             return ();
         }
         if same(view(owner), view(".union")) || same(view(owner), view(".result"))
-            || same(view(owner), view(".outcome")) {
+            || same(view(owner), view(".outcome")) || same(view(owner), view(".infer")) {
             if same(view(owner), view(".union")) {
                 push_bytes(&mut out, view("(union "));
             } else if same(view(owner), view(".outcome")) {
                 push_bytes(&mut out, view("(outcome "));
+            } else if same(view(owner), view(".infer")) {
+                push_bytes(&mut out, view("(infer "));
             } else {
                 push_bytes(&mut out, view("(result "));
             }
@@ -64978,6 +66063,9 @@ fn iface_plain_word(k: u64) -> string {
     }
     if k == 24 {
         return "cstr";
+    }
+    if k == 37 {
+        return "anyerror";
     }
     if k == 7 {
         return "ref";
@@ -66130,6 +67218,14 @@ pub fn main() -> u64 {
         assoc_eqs: u64[],
         func_eqs: u64[],
         vtables: u64[],
+        err_descs: u64[],
+        err_cur_fn: 0,
+        err_slot_src: u64[],
+        err_sources: ErrSource[],
+        err_fn_direct: u64[][],
+        err_fn_edges: u64[][],
+        err_fn_open: u64[],
+        err_obligations: ErrObligation[],
         dyn_ifaces: u64[],
         headers_complete: 0,
         resources: Resource[],
@@ -67124,6 +68220,7 @@ pub fn main() -> u64 {
     }
     jobs::phase(view("helper-specialisations"));
     emit_vtables(&mut c);
+    emit_error_descs(&mut c);
     jobs::phase(view("vtables"));
     // A vtable's drop slot is a helper too, and the bodies emitted above were the first to name
     // some types: one more sweep emits what they named and leaves no symbol undefined.
@@ -67136,6 +68233,7 @@ pub fn main() -> u64 {
     // value through a lazy initialiser the program itself never calls. Claims are the program's.
     if c.probe_mode == 0 {
         fx_report(&mut c);
+        err_solve(&mut c);
     }
     ct_write_deps(&mut c);
     iface_emit_facts(&mut c);
