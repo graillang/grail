@@ -17541,8 +17541,7 @@ fn find_decl<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
     if same(view(m), view("hashmap")) & same(view(n), view("Map")) & !same(view(here), view("hashmap")) {
         return 0;
     }
-    if same(view(m), view("result")) & same(view(n), view("Option"))
-        & !same(view(here), view("result")) & !same(view(here), view("core")) {
+    if same(view(m), view("result")) & same(view(n), view("Option")) & !same(view(here), view("result")) {
         return 0;
     }
     found := find_decl_internal(&mut c, m, n);
@@ -17734,6 +17733,79 @@ fn is_inferred_result<a>(c: (&a mut C), ty: u64) -> bool {
 }
 fn inferred_ok_type<a>(c: (&a mut C), ty: u64) -> u64 {
     return type_args(&mut c, base_type(&mut c, ty))[0];
+}
+fn make_option_type<a>(c: (&a mut C), inner: u64) -> u64 {
+    mut d = find_decl_internal(&mut c, view(".option"), view("Option"));
+    if d == 0 {
+        first := c.fields.len();
+        p0 := intern_args(&mut c, 9, 0, 0, u64[], u64[]);
+        c.fields.push(Field { name: copy_bytes(view("Some")), ty: p0, pred: no_pred() });
+        c.fields.push(Field { name: copy_bytes(view("None")), ty: 1, pred: no_pred() });
+        mut bounds = u64[0];
+        mut constraints = u64[][];
+        constraints.push(u64[]);
+        c.decls.push(Decl {
+            public: 1,
+            module: copy_bytes(view(".option")),
+            name: copy_bytes(view("Option")),
+            declared_at: u8[],
+            is_enum: 1,
+            is_error: 0,
+            opaque: 0,
+            transfer: 0,
+            share: 0,
+            c_layout: 0,
+            first: first,
+            count: 2,
+            drop: 0,
+            regions: 0,
+            types: 1,
+            success: 1,
+            bounds: bounds,
+            constraints: constraints,
+        });
+        d = c.decls.len();
+    }
+    mut args = u64[];
+    args.push(inner);
+    return intern_args(&mut c, 8, d - 1, 0, u64[], args);
+}
+fn some_expr<a>(c: (&a mut C), expected: u64) -> Val {
+    expect(&mut c, view("("));
+    mut inner_hint = NO_TYPE;
+    if (expected != NO_TYPE) && is_type_id(expected) && is_option_storage(&mut c, expected) {
+        ia := type_args(&mut c, expected);
+        if ia.len() == 1 {
+            inner_hint = ia[0];
+        }
+    }
+    vstart := c.pos;
+    mut v = expr_expected(&mut c, 0, inner_hint);
+    vend := c.pos;
+    if inner_hint != NO_TYPE {
+        v = adopt_value(&mut c, v, vstart, vend, inner_hint);
+    }
+    expect(&mut c, view(")"));
+    opt := make_option_type(&mut c, v.ty);
+    source := place_of(&mut c, v.t);
+    tag := imm(&mut c, 0);
+    mut payload = v.t;
+    if framed(&mut c, v.ty) && !framed(&mut c, opt) {
+        payload = frame_box(&mut c, v.t, v.ty);
+    }
+    mut slot = 0;
+    if framed(&mut c, opt) {
+        slot = enum_frame(&mut c, tag, payload, opt, v.ty);
+    } else {
+        slot = invoke(&mut c, view("rt_enum"), two(tag, payload));
+    }
+    own(&mut c, slot, opt);
+    dest := place_of(&mut c, slot);
+    if contains_borrow(&mut c, v.ty, 0) {
+        transfer_bonds(&mut c, source, dest);
+    }
+    move_out(&mut c, v);
+    return val(slot, opt);
 }
 fn make_inferred_result<a>(c: (&a mut C), ok_ty: u64) -> u64 {
     if is_anyerror(&mut c, ok_ty) {
@@ -18387,10 +18459,8 @@ fn parse_type<a>(c: (&a mut C)) -> u64 {
         if (stop_at_option != 0) || !eat(&mut c, view("?")) {
             break;
         }
-        mut oa = u64[];
-        oa.push(t);
-        // `T?` is the concise spelling of `result::Option<T>`, the one option type the language has.
-        t = named_type(&mut c, copy_bytes(view("result")), copy_bytes(view("Option")), oa);
+        // `T?` is a compiler-synthesized optional type (`.option::Option<T>`).
+        t = make_option_type(&mut c, t);
     }
     if c.no_union == 0 {
         mut members = u64[];
@@ -39424,26 +39494,6 @@ fn emit_resolved_call<a>(
         ty := argtypes[i];
         move_out(&mut c, val(slot, ty));
     }
-    // `Some(x)` and `None` of an inline option are written in place, not called: the tag and the
-    // payload words into frame words of this site (core::some / core::none, stage 5).
-    if (c.raw == 0) & same(view(m), view("core")) & (same(view(name), view("some")) || same(view(name), view("none"))) && framed(&mut c, ret) {
-        od := ty_arg(&mut c, base_type(&mut c, ret));
-        some := success_variant(&mut c, od);
-        mut slot = 0;
-        if same(view(name), view("some")) {
-            tag := imm(&mut c, some);
-            slot = enum_frame(&mut c, tag, args[0], ret, argtypes[0]);
-        } else {
-            tag := imm(&mut c, 1 - some);
-            zero := imm(&mut c, 0);
-            slot = enum_frame(&mut c, tag, zero, ret, 1);
-        }
-        own(&mut c, slot, ret);
-        mut none_lent = u64[];
-        captured_bonds(&mut c, val(slot, ret), &map, &sources, &argtypes, &none_lent);
-        call_bonds(&mut c, val(slot, ret), first, &sources, signature_ret);
-        return val(slot, ret);
-    }
     mut sent = args.copy();
     dest := call_dest(&mut c, ret);
     if dest != 0 {
@@ -45603,7 +45653,7 @@ fn is_option_storage<a>(c: (&a mut C), ty: u64) -> bool {
     }
     d := ty_arg(&mut c, ty);
     decl := &c.decls[d];
-    return same(view(decl.module), view("result")) & same(view(decl.name), view("Option"));
+    return same(view(decl.module), view(".option")) & same(view(decl.name), view("Option"));
 }
 // A bare literal (including a negated one) takes a sized integer type from its context.
 // S6(A): a closure held as its environment record's frame words, used where an erased closure type
@@ -45699,8 +45749,7 @@ fn adopt_value<a>(c: (&a mut C), v: Val, start: u64, end: u64, expected: u64) ->
     // A value of the payload's type where its optional is expected is `Some(value)`, as in Swift
     // and Kotlin: `return P { .. };` from a `-> P?` function, `show(&a)` for a `(&P)?` parameter.
     // Not in `core` and `result` themselves, which build their optionals by hand.
-    here_module := module_copy(&mut c);
-    if (c.raw == 0) && !same(view(here_module), view("core")) && !same(view(here_module), view("result"))
+    if (c.raw == 0)
         && is_option_storage(&mut c, expected) && is_type_id(v.ty)
         && (same_type(&mut c, v.ty, expected) == 0) && !is_option_storage(&mut c, v.ty) {
         od := ty_arg(&mut c, expected);
@@ -51608,9 +51657,7 @@ fn pop_in_place<a>(c: (&a mut C), ty: u64) -> bool {
     return framed(&mut c, ty) && !is_array(&mut c, ty);
 }
 fn option_of<a>(c: (&a mut C), ty: u64) -> u64 {
-    mut oa = u64[];
-    oa.push(ty);
-    return named_type(&mut c, copy_bytes(view("result")), copy_bytes(view("Option")), oa);
+    return make_option_type(&mut c, ty);
 }
 fn inline_option<a>(c: (&a mut C), ty: u64) -> bool {
     opt := option_of(&mut c, ty);
@@ -51636,9 +51683,7 @@ fn option_pop_in_place<a>(c: (&a mut C), xt: u64, width: u64, ty: u64) -> Val {
     return val(slot, opt);
 }
 fn pop_option<a>(c: (&a mut C), had: u64, element: u64, ty: u64) -> Val {
-    mut oa = u64[];
-    oa.push(ty);
-    opt := named_type(&mut c, copy_bytes(view("result")), copy_bytes(view("Option")), oa);
+    opt := make_option_type(&mut c, ty);
     d := ty_arg(&mut c, opt);
     some := success_variant(&mut c, d);
     if framed(&mut c, opt) {
@@ -52454,7 +52499,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     // through a comparison with each of them before.
     fsp := primary_word(view(first));
     if (fsp == 5) & is(&mut c, view("(")) {
-        return call(&mut c, view("core"), view("some"));
+        return some_expr(&mut c, expected);
     }
     if (fsp == 3) {
         exchange(&mut c.none_start, c.pos - 1);
@@ -62061,7 +62106,8 @@ fn iface_w_type_now<a>(c: (&a mut C), out: (&a mut u8[]), deps: (&a mut u64[]), 
             // The synthesised failure record: rebuilt by the reader from its own rule.
             body.push(0);
         } else if same(view(owner), view(".union")) || same(view(owner), view(".result"))
-            || same(view(owner), view(".outcome")) || same(view(owner), view(".infer")) {
+            || same(view(owner), view(".outcome")) || same(view(owner), view(".infer"))
+            || same(view(owner), view(".option")) {
             // `T?` / `T | E` / `!T` are structural: the reader rebuilds the synthetic declaration.
             body.push(1);
             if same(view(owner), view(".union")) {
@@ -62070,8 +62116,10 @@ fn iface_w_type_now<a>(c: (&a mut C), out: (&a mut u8[]), deps: (&a mut u64[]), 
                 body.push(1);
             } else if same(view(owner), view(".outcome")) {
                 body.push(2);
-            } else {
+            } else if same(view(owner), view(".infer")) {
                 body.push(3);
+            } else {
+                body.push(4);
             }
             iface_wv(&mut body, c.decls[arg].success);
             iface_wv(&mut body, args.len());
@@ -62425,6 +62473,8 @@ fn iface_r_type<a>(p: (&a mut IR), c: (&a mut C)) -> u64 {
                 }
                 if family == 3 {
                     id = make_inferred_result(&mut c, members[0]);
+                } else if family == 4 {
+                    id = make_option_type(&mut c, members[0]);
                 } else {
                     id = make_union(&mut c, members, success, module, view(prefix));
                 }
@@ -65989,13 +66039,16 @@ fn iface_type_raw<a, b>(out: (&a mut u8[]), c: (&b mut C), ty: u64) -> unit {
             return ();
         }
         if same(view(owner), view(".union")) || same(view(owner), view(".result"))
-            || same(view(owner), view(".outcome")) || same(view(owner), view(".infer")) {
+            || same(view(owner), view(".outcome")) || same(view(owner), view(".infer"))
+            || same(view(owner), view(".option")) {
             if same(view(owner), view(".union")) {
                 push_bytes(&mut out, view("(union "));
             } else if same(view(owner), view(".outcome")) {
                 push_bytes(&mut out, view("(outcome "));
             } else if same(view(owner), view(".infer")) {
                 push_bytes(&mut out, view("(infer "));
+            } else if same(view(owner), view(".option")) {
+                push_bytes(&mut out, view("(option "));
             } else {
                 push_bytes(&mut out, view("(result "));
             }
