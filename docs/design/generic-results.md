@@ -1,24 +1,8 @@
-# Generic `Result`/`Option`, and `?` over any two-member shape
+# Generic `Result` and `Option`
 
-This closes the largest remaining gap in the error story: the language now has generic
-`Result<T, E>` and `Option<T>` in the standard library, and postfix `?` works on **any** shape with
-one success member and one failure member instead of on two specific variant-name spellings.
-
-Three things were already true in the compiler and are reused unchanged, not re-implemented:
-
-- Generic **enums** specialise exactly like generic structs. `enum Res<T, E> { Ok(T), Err(E) }`
-  parsed, type-checked, laid out, matched, dropped and emitted into an interface before this
-  change; `lib/core.grl`'s `OptionStorage<T>` (the type `T?` names) is a generic enum the whole
-  standard library already depends on.
-- A **result union** `S |? F` and an ordinary union `S | F` are structural two-member shapes with a
-  fixed layout and their own propagation path.
-- `?` already returned through ordinary checked return cleanup, generating checked
-  `Match`/`Variant`/`Return` operations: no unwinding, no new ABI, no exception runtime.
-
-What was missing was the *general* rule. `?` accepted a two-variant enum only when its variants were
-literally named `Ok`/`Err` or `Some`/`None`, there was no `Result`/`Option` a program could name, and
-a refused shape produced a diagnostic that named neither the type nor its members. This note records
-the decisions behind fixing those.
+Grail's standard `Result<T, E>` and `Option<T>` are ordinary generic enums, recognised by postfix
+`?` alongside structural result unions (`S |? F`). Propagation uses checked return cleanup, not
+unwinding or a separate exception runtime.
 
 ## How a generic enum specialises
 
@@ -72,79 +56,23 @@ Limits are the existing generic ones: type-expression depth 64, expanded layout 
 parameters/variants/fields 64, declarations 4096, plus the specialisation expansion limit. There is
 no new cap and no new invalidation rule.
 
-## `?` over any two-member shape
+## Explicit failure propagation
 
-The operand must be a **shape with exactly one success member and one failure member**:
+`?` recognizes the standard `Result` (`Ok` succeeds, `Err` fails), the standard `Option`
+(`Some` succeeds, `None` fails), and result unions, whose `|?` separator declares their failure
+alternatives. A custom enum or an ordinary union `S | F` can be matched but cannot propagate. No
+member is treated as a failure just because of its position or because a custom enum happens to
+name it `Err`.
 
-| operand | members | success member |
-| --- | --- | --- |
-| enum, two variants | its first and second variant | `Ok`/`Some` by name; otherwise the first declared variant |
-| ordinary union `S \| F` | exactly two | the first member |
-| result union `S \|? F` | its declared success and failure partition | its success member(s) |
-
-The three rows differ in exactly one thing: whether the type *states* which member is the failure.
-A result union states it (`|?` separates the failure alternatives), so `?` reads that partition
-whatever its arity - `u64 | bool |? string` still propagates its two success members, and a union
-with several failure members still maps each to a matching alternative in the caller. An ordinary
-union does not state it: position says "the first member is the success", and with a third member
-nothing says whether it is a success or a failure, so it is refused rather than guessed at.
-
-The variant-name knowledge is kept **only** for the two conventional families: `Ok`/`Err` and
-`Some`/`None` mean what they have always meant, in either declaration order (`enum E { Err(F),
-Ok(T) }` still propagates `Ok` as the success). Any other two-variant enum is ordered by
-declaration, so `enum Out<V, F> { Good(V), Bad(F) }` propagates `Good`. That rule is total, needs no
-inference, and never guesses from payload types - a payload type appearing on both sides would
-otherwise make the meaning of `?` depend on instantiation.
-
-Union members are positional already (a union is unordered and `?` takes the first member as the
-success), so nothing changes there except the member count.
-
-The **enclosing result** must be able to receive the failure unchanged:
-
-- same enum declaration, with a failure payload type identical to the operand's, or
-- a union containing the operand's failure member type (the union path retags the value:
-  `rt_enum_retag` keeps the payload and rewrites the tag).
-
-The success payload is extracted, the cell released, and the payload's bonds transferred to the new
-binding; the failure path returns the value as it is, dropping the other owners by the ordinary
-reverse-binding rules. `!` (`unwrap`) uses the same membership rule but aborts on failure and
-therefore needs no enclosing result.
-
-### Conversion: there is none, implicitly
-
-The existing rule stands: **no implicit `From`**. `?` never converts a failure payload, changes its
-mode, or borrows it into the caller's error type. A success payload may differ from the enclosing
-result's success member - the payload is extracted, so its own type is what it is - but the failure
-must match exactly. A layer that wants a different error type writes the conversion
-(`errs::from_os(e, view("while opening /x"))`), which is where the ownership of the new error is
-decided and visible. The one looseness that predates this note is kept and made explicit: when the
-declaration is the same and only the success argument differs, the failure object is returned
-untouched, which is sound because a two-variant cell is a tag plus one payload word and the payload
-on that path has the same type either way.
-
-### Three members: refused, naming the shape
-
-A shape that leaves the failure ambiguous is refused: an enum with three or more variants, an
-ordinary union with three or more members, and a record (which is not a shape for `?` at all):
-
-```
-error: `?` needs a shape with one success member and one failure member; `u64 | string | bool` has 3 members
-error: `?` needs a shape with one success member and one failure member; `e4::Three` has 3 variants (Ok, Err, Also)
-```
-
-The diagnostic names the type, every member (or variant) name, and the count. It replaces the old
-"unwrap requires two-variant Option/Result" / "unwrap requires Ok/Err or Some/None variants" pair,
-which named neither the type nor its members; and it is what makes `?` a rule about shape rather
-than about the spelling of two variant names.
-
-Multi-failure result unions (`S |? F1 |? F2`) are therefore no longer propagatable; a layer that can
-fail two ways names one error type (`errs::Report`, or a module's own error enum) and matches the
-member types at the point it converts. This is the trade the "exactly two members" rule buys: the
-meaning of `?` no longer depends on how many failure alternatives a type happens to list.
+The enclosing result must accept the failure unchanged. For a result union, each failure type
+must be found in the enclosing failure set. For `Result`, the failure payload type must match;
+`None` can propagate into an `Option` with a different success type. There is no implicit `From`.
+The success payload keeps its ownership and borrows; an early return drops remaining owners by
+normal return rules. See [postfix error propagation](error-propagation.md).
 
 ## The standard library
 
-`lib/result.grl` (new) declares the two shapes and the combinator set that is honest today:
+`lib/result.grl` declares the two shapes and the combinator set that is honest today:
 
 ```grl
 pub enum Result<T, E> { Ok(T), Err(E) }
@@ -155,7 +83,7 @@ pub enum Option<T> { Some(T), None }
 declaration moved here, was renamed `Option`, and made public. Two option types - `T?` and
 `Option<T>` - would be a trap: `Option::Some(x)` would not be assignable to `u64?` and `!`/`?` would
 apply to one and not the other. `lib/core.grl` now says `use result;`, so every program and module
-that could write `T?` before still can, and `Option::Some(5)` and `5?` are the same value of the
+that could write `T?` before still can, and `Option::Some(5)` and `Some(5)` are the same value of the
 same type. The old name is gone rather than aliased: `core::OptionStorage` is an internal spelling
 that no source could use anyway (the compiler hid it), and it appears in no user program.
 
@@ -164,17 +92,14 @@ Combinators, all in ordinary Grail and all instantiated per use:
 | type | method |
 | --- | --- |
 | `Result<T, E>` | `is_ok`, `is_err`, `ok`, `err`, `unwrap_or`, `map`, `map_err` |
-| `Option<T>` | `is_some`, `is_none`, `unwrap_or`, `map`, `ok_or` (→ `T \| E`), `to_result` (→ `Result<T, E>`) |
+| `Option<T>` | `is_some`, `is_none`, `unwrap_or`, `map`, `ok_or` (→ `T \|? E`), `to_result` (→ `Result<T, E>`) |
 
 `map` takes `FnMut(T) -> U` and returns a new value, so it composes with closures; `ok`/`err`
 consume the value and return an `Option` holding the chosen payload. No combinator panics: the ones
 that cannot fail return a value or a shape, and `!` stays the explicit abort.
 
-`ok_or` answers the union `T | E` rather than a `Result`, and that is deliberate: it is what the
-method has always answered (it lived in `core` before), a caller that matches it by member type
-(`u64(n) => ...`) keeps compiling, and a union needs no type argument at the call site. `to_result`
-is the same conversion into the generic enum for a pipeline that is `Result`-shaped throughout, so
-both shapes are one method away from an optional value and neither is privileged.
+`ok_or` returns the explicit result union `T |? E`, which supports both type-based matching
+and propagation. `to_result` performs the same conversion into the generic enum.
 
 ### One option type, and where its tag comes from
 

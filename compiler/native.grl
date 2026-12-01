@@ -52478,81 +52478,23 @@ fn propagate_result_union<a>(c: (&a mut C), x: Val, unwrap: u64) -> Val {
         return val(ns, sty);
     }
 }
-// A union's first member is success; other members propagate by type.
-fn propagate_union<a>(c: (&a mut C), x: Val, unwrap: u64) -> Val {
+// Preserve postfix `!` on an ordinary union; `?` requires an explicit failure partition.
+fn unwrap_union<a>(c: (&a mut C), x: Val) -> Val {
     xt := x.t;
     args := type_args(&mut c, x.ty);
-    result := c.result;
-    mut targets = u64[];
-    if unwrap == 0 {
-        if !is_union(&mut c, result) {
-            fail(&mut c, view("union propagation requires a union return type"));
-        }
-        returned := type_args(&mut c, result);
-        for i in args.len() {
-            mut target = 0;
-            mut found = 0;
-            if i != 0 {
-                for j in returned.len() {
-                    if same_type(&mut c, args[i], returned[j]) != 0 {
-                        found += 1;
-                        target = j;
-                    }
-                }
-            }
-            if (i != 0) && ((found != 1) || (target == 0)) {
-                fail(&mut c, view("union failure type is not a failure in return type"));
-            }
-            targets.push(target);
-        }
-    }
     get(&mut c, xt, view("%rax"));
     o(&mut c, view("cmpq $0,(%rax)\n"));
     ok := label(&mut c);
     jump(&mut c, view("je"), ok);
     before := ownership::snapshot(&c.check);
-    if unwrap != 0 {
-        site_kind(&mut c, 6);
-        call_out(&mut c, view("rt_abort"));
-    } else {
-        endmap := label(&mut c);
-        for i in args.len() {
-            if i != 0 {
-                next := label(&mut c);
-                get(&mut c, xt, view("%rax"));
-                o(&mut c, view("cmpq $"));
-                on(&mut c, i);
-                o(&mut c, view(",(%rax)\n"));
-                jump(&mut c, view("jne"), next);
-                o(&mut c, view("movq $"));
-                on(&mut c, targets[i]);
-                o(&mut c, view(",(%rax)\n"));
-                jump(&mut c, view("jmp"), endmap);
-                mark(&mut c, next);
-            }
-        }
-        call_out(&mut c, view("rt_abort"));
-        mark(&mut c, endmap);
-        validate_return(&mut c, val(xt, x.ty));
-        move_out(&mut c, val(xt, x.ty));
-        // The object now carries the result's tag; when the two unions are laid out differently (an
-        // inline `u64 | E` propagated into a boxed `string | E`, or inline ones of different sizes)
-        // it is rebuilt in the result's layout.
-        mut out = xt;
-        if (framed(&mut c, x.ty) || framed(&mut c, result)) && (same_type(&mut c, x.ty, result) == 0) {
-            tag := word_load(&mut c, xt, 0, 0);
-            out = retag_enum(&mut c, xt, tag, result, x.ty);
-        }
-        cleanup(&mut c, 0);
-        return_value(&mut c, out, result);
-        o(&mut c, view("leave\nret\n"));
-    }
+    site_kind(&mut c, 6);
+    call_out(&mut c, view("rt_abort"));
     mark(&mut c, ok);
     ownership::restore(&mut c.check, &before);
-    n := payload_load(&mut c, xt, x.ty, args[0]);
+    ty := args[0];
+    n := payload_load(&mut c, xt, x.ty, ty);
     move_out(&mut c, val(xt, x.ty));
     free_enum_shell(&mut c, xt, x.ty);
-    ty := args[0];
     own(&mut c, n, ty);
     source := place_of(&mut c, xt);
     dest := place_of(&mut c, n);
@@ -52562,10 +52504,8 @@ fn propagate_union<a>(c: (&a mut C), x: Val, unwrap: u64) -> Val {
     stored_source(&mut c, n, ty);
     return val(n, ty);
 }
-// The success variant of a two-variant enum: the conventional names decide (`Ok`, `Some`),
-// otherwise the first declared variant. So `enum Out<V, F> { Good(V), Bad(F) }` propagates `Good`,
-// and `enum E { Err(F), Ok(T) }` still propagates `Ok` - the name-based rule is kept exactly where
-// the names carry meaning, and declaration order answers everywhere else.
+// The standard variants have semantic names, independent of their placement. The fallback
+// is only for postfix `!` on other two-variant enums.
 fn success_variant<a>(c: (&a mut C), d: u64) -> u64 {
     dd := &c.decls[d];
     fi := dd.first;
@@ -52595,23 +52535,12 @@ fn propagate_operator(unwrap: u64) -> u8[] {
     }
     return copy_bytes(view("`?`"));
 }
-// A shape with more than two members cannot answer which member is the failure, so `?`/`!` refuse
-// it - naming the shape and every member, because "needs two members" without saying which shape
-// was the unhelpful half of the old refusal.
-fn refuse_shape_union<a>(c: (&a mut C), ty: u64, unwrap: u64) -> unit {
-    members := type_args(&mut c, ty);
-    mut said = propagate_operator(unwrap);
-    push_bytes(&mut said, view(" needs a shape with one success member and one failure member; `"));
-    for i in members.len() {
-        if i != 0 {
-            push_bytes(&mut said, view(" | "));
-        }
-        name := source_type_name(&mut c, members[i]);
-        push_bytes(&mut said, view(name));
-    }
-    push_bytes(&mut said, view("` has "));
-    decimal(&mut said, members.len());
-    push_bytes(&mut said, view(" members"));
+fn refuse_unmarked_propagation<a>(c: (&a mut C), ty: u64) -> unit {
+    name := source_type_name(&mut c, ty);
+    mut said = copy_bytes(view("`?` requires Option, Result, or an explicit result union (`S |? F`); `"));
+    push_bytes(&mut said, view(name));
+    push_bytes(&mut said, view("` does not declare failure alternatives for `?`"));
+    diag_help(&mut c, view("use `match` to handle this type, or return an explicit result"));
     fail(&mut c, view(said));
     return ();
 }
@@ -52636,10 +52565,8 @@ fn refuse_shape_enum<a>(c: (&a mut C), ty: u64, d: u64, unwrap: u64) -> unit {
     fail(&mut c, view(said));
     return ();
 }
-// `?` returns the failure member unchanged (payload layout is shared); `!` aborts on it. Any shape
-// with exactly one success member and one failure member qualifies: a two-member enum, an ordinary
-// two-member union, or a result union (`S |? F`). Which member is the success is decided once, by
-// `success_variant` for an enum and by position for a union.
+// `?` returns a declared failure and `!` aborts on it. Only the standard Option and
+// Result enums, and result unions with an explicit partition, may propagate with `?`.
 fn propagate<a>(c: (&a mut C), v: Val, unwrap: u64) -> Val {
     x := deref(&mut c, v);
     xt := x.t;
@@ -52649,20 +52576,13 @@ fn propagate<a>(c: (&a mut C), v: Val, unwrap: u64) -> Val {
         fail(&mut c, view(said));
     }
     if is_union(&mut c, x.ty) {
-        // A result union (`S |? F`) states which members are failures, so `?` reads that partition
-        // whatever its arity. An ordinary union does not: its only signal is position, which says
-        // one success and one failure and nothing more, so a third member is refused rather than
-        // guessed at.
         if is_result_union(&mut c, x.ty) {
             return propagate_result_union(&mut c, x, unwrap);
         }
         if unwrap == 0 {
-            members := type_args(&mut c, x.ty);
-            if members.len() != 2 {
-                refuse_shape_union(&mut c, x.ty, unwrap);
-            }
+            refuse_unmarked_propagation(&mut c, x.ty);
         }
-        return propagate_union(&mut c, x, unwrap);
+        return unwrap_union(&mut c, x);
     }
     d := ty_arg(&mut c, x.ty);
     is_enum := c.decls[d].is_enum;
@@ -52677,6 +52597,13 @@ fn propagate<a>(c: (&a mut C), v: Val, unwrap: u64) -> Val {
     }
     if variant_count != 2 {
         refuse_shape_enum(&mut c, x.ty, d, unwrap);
+    }
+    if unwrap == 0 {
+        decl := &c.decls[d];
+        if !(same(view(decl.module), view("result")) &&
+            (same(view(decl.name), view("Result")) || same(view(decl.name), view("Option")))) {
+            refuse_unmarked_propagation(&mut c, x.ty);
+        }
     }
     k := success_variant(&mut c, d);
     failure := 1 - k;

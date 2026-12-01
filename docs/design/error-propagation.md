@@ -1,18 +1,17 @@
 # Postfix error propagation
 
-`let value = parse(input)?;` consumes a Result/Option-shaped enum. On Ok/Some, execution continues
+`value := parse(input)?;` consumes a Result/Option-shaped enum. On Ok/Some, execution continues
 with its payload. On Err/None, the enclosing function returns its matching failure alternative,
 dropping remaining owners by the usual reverse-binding / recursive-field rules. `!` still aborts
 instead. Both operators have higher precedence than arithmetic and may chain.
 
-The operand is any shape with one success member and one failure member, and the enclosing return
-type must be able to receive its failure: a two-member enum (`Ok`/`Some` by name, otherwise the
-first declared variant is the success), a two-member ordinary union (the first member), or a result
-union `S |? F` (its declared partition). It may have a different success payload. Error payload
-types/modes must match; there is no implicit From conversion. Captured error origins must satisfy
-the enclosing written lifetime contract. Generic `Result<T, E>` and `Option<T>` are standard-library
-types now - `T?` is `result::Option<T>` - and `?` reads them through the same shape rule; see
-[generic results](generic-results.md) for the rule, its refusals and the specialisation keys.
+Postfix `?` accepts `result::Result<T, E>`, `result::Option<T>` (also spelled `T?`), and
+result unions such as `S |? F`, including unions with several success or failure types. Plain
+unions and user-defined enums have no failure contract; handle them with `match` or change the API
+to return an explicit result. The enclosing result must accept the failure unchanged: its success
+payload may differ, but the error type and mode must match. There is no implicit `From` conversion.
+Captured error origins must satisfy the enclosing written lifetime contract. See
+[generic results](generic-results.md) for enum specialisation and interface details.
 
 The parser emits existing checked Match/Variant/Return operations directly, not an unlowered
 operator stub or special exception runtime. It allocates the success binding and failure return

@@ -42,21 +42,17 @@ failure member to a compatible result return, while postfix `!` extracts success
 failure. `?` yields `S`; every `F` must map to a distinct failure alternative in the caller's result,
 and a failure cannot silently become the caller's success.
 
-`?` is a rule about *shape*, not about names. Any type with exactly one success member and one
-failure member propagates:
+`?` requires an explicit success/failure shape:
 
 | operand | success member |
 | --- | --- |
 | `result::Result<T, E>` | `Ok(T)` |
 | `T?` (`result::Option<T>`) | `Some(T)` |
-| an ordinary union `S \| F` | the first member |
-| a result union `S \|? F` | its success members |
+| a result union `S \|? F` | its declared success members |
 
-An enum whose variants are not named `Ok`/`Err` or `Some`/`None` still propagates by declaration
-order: the first variant is the success, the second the failure. A shape that cannot say which
-member fails - an enum with three variants, or an ordinary union with three members - is refused
-with a diagnostic that names the type and its members, because guessing there would make the meaning
-of `?` depend on instantiation.
+Use `match` for a plain union or a custom enum; `?` never assigns meaning based on the order
+of its members or variants. If a plain union is intended as a result, write `S |? F` at the
+producer and in the caller's result type. This restriction is on `?`; postfix `!` was not changed.
 
 A union may contain records, vectors, maps and optional values. Type arguments compose:
 `u8[] |? io::Error`, `[K: V]?`, and `(u64 | string)[]` are all ordinary types. Parentheses are
@@ -123,7 +119,7 @@ context does not.
 The combinators are methods, and none of them panics: `is_ok`, `is_err`, `unwrap_or`, `map`,
 `map_err`, `ok` and `err` on `Result`; `is_some`, `is_none`, `unwrap_or`, `map`, `ok_or` and
 `to_result` on `Option`. `ok_or` and `to_result` turn absence into a failure you write -
-`to_result` answers a `Result<T, E>`, `ok_or` answers the union `T | E` - and `!` remains the
+`to_result` answers a `Result<T, E>`, `ok_or` answers the result union `T |? E` - and `!` remains the
 explicit abort for the case that is a bug.
 
 ## A standard error value
