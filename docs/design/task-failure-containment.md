@@ -185,6 +185,24 @@ Two consequences are stated rather than hidden:
   accepted, and the note does not claim the count is exactly the discarded frames' owners - it is
   everything still live. Programs that contain nothing are unaffected byte for byte.
 
+## Cleanup from the surviving scope
+
+Containment is not cleanup or rollback. Use typed returns (`T |? E`) for expected failures;
+normal returns, including `?`, run the usual cleanup. If a background task can fail a check and
+its caller can safely continue, acquire external resources in the joining scope and pass the
+worker only the access it needs. Do not move the only owner into a task you intend to recover
+from, and do not assume `try_join` releases a mutex held by a discarded frame.
+
+[The file cleanup example](../../examples/task_cleanup.grl) gives a worker a descriptor while the
+joining scope keeps the `fs::File`. The worker writes to it and fails. The joiner waits until the
+task is finished, closes the file before handling the outcome, and verifies the descriptor is
+closed. If several tasks share the resource, wait for **all** its users before closing it. A task
+need not unwind for this cleanup to run: the responsible code never ran on the abandoned stack.
+
+For a deadline-sensitive caller, do the join and any potentially blocking cleanup off the frame
+or audio thread. Existing side effects are not rolled back; the example can still read the bytes
+written before the failure. An internal/process abort has no surviving joiner and is not covered.
+
 ## Alternatives considered
 
 - **Unwinding with destructors.** Rejected for the same reasons as B5: it needs CFI on ELF and
@@ -213,6 +231,8 @@ Two consequences are stated rather than hidden:
 module interfaces:
 
 - `tfail-explicit-failure-at-join` - an explicit failure, its kind and its message at the join;
+- `tfail-surviving-file-owner-cleans-up` - an external resource is released by its surviving
+  owner after `try_join` returns a failure, with the worker’s prior write still visible;
 - `tfail-trap-contained-at-join` - an out-of-bounds index: the process survives, the join reports
   the message, the kind and a non-empty site;
 - `tfail-scope-one-fails-one-succeeds` - a failure is one task's outcome: the siblings finish and
