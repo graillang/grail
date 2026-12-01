@@ -37,7 +37,7 @@ to a binding that is not `mut` and holds an optional of a value that owns nothin
 `if let Some(s) = s`, which moves the value out. A structural union such as `T | U` holds a value of either member type: return a member
 directly and match it by type. Matches must cover every member, or use a final `_` arm.
 
-A result `S |? F` separates success alternatives from failure alternatives. Postfix `?` returns a
+A result `F!S` separates success alternatives from failure alternatives. Postfix `?` returns a
 failure member to a compatible result return, while postfix `!` extracts success and aborts on
 failure. `?` yields `S`; every `F` must map to a distinct failure alternative in the caller's result,
 and a failure cannot silently become the caller's success.
@@ -47,14 +47,14 @@ and a failure cannot silently become the caller's success.
 | operand | success member |
 | --- | --- |
 | `T?` | `Some(T)` |
-| a result union `S \|? F` | its declared success members |
+| a result union `F!S` | its declared success members |
 
 Use `match` for a plain union or a custom enum; `?` never assigns meaning based on the order
-of its members or variants. If a plain union is intended as a result, write `S |? F` at the
+of its members or variants. If a plain union is intended as a result, write `F!S` at the
 producer and in the caller's result type. This restriction is on `?`; postfix `!` was not changed.
 
 A union may contain records, vectors, maps and optional values. Type arguments compose:
-`u8[] |? io::Error`, `[K: V]?`, and `(u64 | string)[]` are all ordinary types. Parentheses are
+`io::Error!u8[]`, `[K: V]?`, and `(u64 | string)[]` are all ordinary types. Parentheses are
 needed when a union is an element type or the referent of a reference: `&T`, `&a T`, or
 `&a mut T`. An enum payload may itself be a union.
 
@@ -62,13 +62,13 @@ needed when a union is an element type or the referent of a reference: `&T`, `&a
 struct ParseError {
     message: string
 }
-fn parse(flag: u64) -> u64 |? ParseError {
+fn parse(flag: u64) -> ParseError!u64 {
     if flag == 0 {
         return ParseError { message: "missing" };
     }
     42
 }
-fn forward(flag: u64) -> bool | u64 |? ParseError {
+fn forward(flag: u64) -> ParseError!bool | u64 {
     value := parse(flag)?; // Returns ParseError early; success continues as u64.
     value
 }
@@ -129,7 +129,7 @@ fn load_count(mode: u64) -> !u64 {
 ## Optional combinators
 
 `T?` provides methods that transform or unwrap without panicking: `is_some`, `is_none`,
-`unwrap_or`, `map`, and `ok_or` (which turns `None` into the explicit result union `T |? E`).
+`unwrap_or`, `map`, and `ok_or` (which turns `None` into the explicit result union `E!T`).
 `unwrap()` and postfix `!` remain explicit aborts for invariant bugs.
 
 ## A standard error value
@@ -141,7 +141,7 @@ stack where it was created.
 
 {{example:errs}}
 
-A fallible function returns that one payload, `fn load(path: &[u8]) -> u8[] |? errs::Report`. `?`
+A fallible function returns that one payload, `fn load(path: &[u8]) -> errs::Report!u8[]`. `?`
 carries the same type up through any number of layers - the failure type must match, as everywhere
 else - so a layer that wants to add framing writes
 it on the failure path,

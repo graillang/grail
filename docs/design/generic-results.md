@@ -1,4 +1,4 @@
-# Built-in `T?`, `S |? F`, and `!T`
+# Built-in `T?`, `F!S`, and `!T`
 
 Grail originally backed `T?` with a stdlib `result::Option<T>` enum in `lib/result.grl` alongside
 `result::Result<T, E>`:
@@ -11,5 +11,5 @@ Grail originally backed `T?` with a stdlib `result::Option<T>` enum in `lib/resu
   `lib/core.grl` keeps `use result;` + `some`/`none`) solely so the checked-in bootstrap seed can
   compile `compilerSources`; the new compiler never uses them and rejects `result::Option` in user
   code. They can be deleted immediately after the next 3-target bootstrap reseed.
-- **Explicit results:** `S |? F` (closed) and `!T` (inferred open error unions, see
+- **Explicit results:** `F!S` (closed) and `!T` (inferred open error unions, see
   [inferred-errors.md](inferred-errors.md)).

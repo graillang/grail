@@ -306,7 +306,7 @@ struct PlatformState {
     // -----------------------------------------------------------------------------------------
     // Context: the trust store, the ALPN list, the version floor, an optional client certificate.
 
-    fn context_new(cfg: (&TlsConfig)) -> u64 |? Error {
+    fn context_new(cfg: (&TlsConfig)) -> Error!u64 {
         mut ctx: u64 = 0;
         unsafe {
             ctx = SSL_CTX_new(TLS_client_method());
@@ -451,7 +451,7 @@ struct PlatformState {
         return ();
     }
 
-    fn session_new(ctx: u64, server_name: (&[u8]), fd: u64) -> PlatformState |? Error {
+    fn session_new(ctx: u64, server_name: (&[u8]), fd: u64) -> Error!PlatformState {
         mut ssl: u64 = 0;
         unsafe {
             ssl = SSL_new(ctx);
@@ -524,7 +524,7 @@ struct PlatformState {
         return ();
     }
 
-    fn handshake<a>(state: (&a PlatformState), fd: u64) -> unit |? Error {
+    fn handshake<a>(state: (&a PlatformState), fd: u64) -> Error!unit {
         ssl := state.p0;
         rbio := state.p1;
         wbio := state.p2;
@@ -543,7 +543,7 @@ struct PlatformState {
     // One step of the state machine: flush what the library produced, and when it wants more
     // input, wait for the socket (the runtime suspends the task there). Returns 0 when the caller
     // should go again and 1 when the operation completed.
-    fn step<a>(state: (&a PlatformState), fd: u64, ret: i32) -> u64 |? Error {
+    fn step<a>(state: (&a PlatformState), fd: u64, ret: i32) -> Error!u64 {
         ssl := state.p0;
         rbio := state.p1;
         wbio := state.p2;
@@ -592,7 +592,7 @@ struct PlatformState {
         return Error::Protocol(u64(code));
     }
 
-    fn read_some<a>(state: (&a PlatformState), fd: u64, buffer: (&mut u8[])) -> u64 |? Error {
+    fn read_some<a>(state: (&a PlatformState), fd: u64, buffer: (&mut u8[])) -> Error!u64 {
         ssl := state.p0;
         loop {
             mut ret: i32 = 0;
@@ -606,7 +606,7 @@ struct PlatformState {
         }
     }
 
-    fn write_some<a>(state: (&a PlatformState), fd: u64, data: (&[u8])) -> u64 |? Error {
+    fn write_some<a>(state: (&a PlatformState), fd: u64, data: (&[u8])) -> Error!u64 {
         ssl := state.p0;
         loop {
             mut ret: i32 = 0;
@@ -620,7 +620,7 @@ struct PlatformState {
         }
     }
 
-    fn close_notify<a>(state: (&a PlatformState), fd: u64) -> unit |? Error {
+    fn close_notify<a>(state: (&a PlatformState), fd: u64) -> Error!unit {
         ssl := state.p0;
         wbio := state.p2;
         mut ret: i32 = 0;
@@ -645,7 +645,7 @@ struct PlatformState {
     }
 
     // Push everything the output BIO holds onto the socket.
-    fn flush(wbio: u64, fd: u64) -> unit |? Error {
+    fn flush(wbio: u64, fd: u64) -> Error!unit {
         loop {
             mut pending: i64 = 0;
             unsafe {
@@ -672,7 +672,7 @@ struct PlatformState {
 
     // Read from the socket into the input BIO, waiting (suspending this task) while the peer is not
     // ready.
-    fn fill(rbio: u64, fd: u64) -> unit |? Error {
+    fn fill(rbio: u64, fd: u64) -> Error!unit {
         chunk := host::read_fd(fd, 16384);
         if chunk.len() == 0 {
             return Error::Closed;
@@ -787,7 +787,7 @@ pub struct TlsClient {
 
 // Builds the context: loads the trust store (refusing when it is empty), the ALPN list, the version
 // floor and a client certificate if the policy names one.
-pub fn client(config: (&TlsConfig)) -> TlsClient |? Error {
+pub fn client(config: (&TlsConfig)) -> Error!TlsClient {
     ctx := context_new(config)?;
     return TlsClient { ctx: ctx };
 }
@@ -807,7 +807,7 @@ impl TlsClient {
     // `server_name`, which is what the certificate must name and what SNI carries. A DNS
     // `server_name` is compared against the certificate's names; a dotted quad against its IP
     // entries.
-    pub fn connect(self: (&TlsClient), address: string, port: u64, server_name: string) -> TlsStream |? Error {
+    pub fn connect(self: (&TlsClient), address: string, port: u64, server_name: string) -> Error!TlsStream {
         match net::connect(address, port) {
             stream: net::TcpStream => { return self.connect_over(stream, server_name); },
             error: io::Error => { return transport_error(error); }
@@ -816,7 +816,7 @@ impl TlsClient {
 
     // The same handshake over a socket the caller already has. The stream takes ownership of it:
     // the `TcpStream` value is consumed here, so it cannot be closed twice.
-    pub fn connect_over(self: (&TlsClient), stream: net::TcpStream, server_name: string) -> TlsStream |? Error {
+    pub fn connect_over(self: (&TlsClient), stream: net::TcpStream, server_name: string) -> Error!TlsStream {
         fd := stream.fd();
         mut state = session_new(self.ctx, view(server_name), fd)?;
         match handshake(&state, fd) {
@@ -864,7 +864,7 @@ impl TlsStream {
 
     // Up to `buffer.len()` bytes of application data, waiting for the peer when there is none yet.
     // 0 means the peer sent a close_notify; a connection that ends without one is `Error::Closed`.
-    pub fn read(self: (&mut TlsStream), buffer: (&mut u8[])) -> u64 |? Error {
+    pub fn read(self: (&mut TlsStream), buffer: (&mut u8[])) -> Error!u64 {
         if self.closed != 0 {
             return Error::Closed;
         }
@@ -877,7 +877,7 @@ impl TlsStream {
 
     // Every byte until the peer's close_notify; `Error::Closed` for a connection that ended without
     // one.
-    pub fn read_all(self: (&mut TlsStream)) -> u8[] |? Error {
+    pub fn read_all(self: (&mut TlsStream)) -> Error!u8[] {
         if self.closed != 0 {
             return Error::Closed;
         }
@@ -897,7 +897,7 @@ impl TlsStream {
     }
 
     // One write to the record layer: the count may be short, as a socket write may be.
-    pub fn write(self: (&mut TlsStream), data: (&[u8])) -> u64 |? Error {
+    pub fn write(self: (&mut TlsStream), data: (&[u8])) -> Error!u64 {
         if self.closed != 0 {
             return Error::Closed;
         }
@@ -909,7 +909,7 @@ impl TlsStream {
     }
 
     // Every byte, looping while the record layer takes a prefix; returns the count.
-    pub fn write_all(self: (&mut TlsStream), data: (&[u8])) -> u64 |? Error {
+    pub fn write_all(self: (&mut TlsStream), data: (&[u8])) -> Error!u64 {
         if self.closed != 0 {
             return Error::Closed;
         }
@@ -927,7 +927,7 @@ impl TlsStream {
 
     // Sends a close_notify and flushes it: the connection is half-closed for writing and the peer's
     // data may still be read. The socket stays open; `close` releases it.
-    pub fn shutdown(self: (&mut TlsStream)) -> unit |? Error {
+    pub fn shutdown(self: (&mut TlsStream)) -> Error!unit {
         if self.closed != 0 {
             return Error::Closed;
         }

@@ -431,9 +431,9 @@ const fixtures = [
   },
   {
     where: 'lib/json.grl:57 (a result type)',
-    line: 'pub fn parse<a>(text: &a [u8]) -> Value |? Error {',
+    line: 'pub fn parse<a>(text: &a [u8]) -> Error!Value {',
     expect: [
-      ['|?', 'keyword.operator.grail'],
+      ['!', 'keyword.operator.grail'],
       ['Value', 'entity.name.type.grail'],
       ['Error', 'entity.name.type.grail'],
       ['a>(', 'storage.modifier.lifetime.grail'],

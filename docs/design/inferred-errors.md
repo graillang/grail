@@ -79,10 +79,10 @@ Inside `fn f(...) -> !T`:
 - `v := g()?;`:
   - When `g` returns `!U` (direct call): forwards `anyerror` on tag `1`, records edge `f -> g`.
   - When `g` returns `!U` via `dyn`/closure/fn-ptr: forwards `anyerror` and marks `f` open.
-  - When `g` returns closed `U |? E1 | ...` where every failure member is an `error` type: packs
+  - When `g` returns closed `(E1 | ...)!U` where every failure member is an `error` type: packs
     the failing member into `anyerror` on the cold path and records `E1, ...` in `f`'s
     `direct_errors`.
-  - When `f` returns closed `T |? E1 | ...` and calls `g()?` on `g -> !U`: allowed when `g`'s
+  - When `f` returns closed `(E1 | ...)!T` and calls `g()?` on `g -> !U`: allowed when `g`'s
     resolved error set is closed and a subset of `{E1, ...}`; on the cold path, switches on
     `err_desc->type_id` into `f`'s closed tag.
 
@@ -109,7 +109,7 @@ function:
    own module in `resolved_errors[f]`.
 2. **Exhaustiveness check:** every `match` on `!T` without `_` or `anyerror` must cover `T` and
    every `E` in the scrutinee's resolved error set (and fails if the scrutinee is open).
-3. **Closed propagation check:** `?` from `!U` into closed `T |? F1 | ...` must have a closed
+3. **Closed propagation check:** `?` from `!U` into closed `(F1 | ...)!T` must have a closed
    resolved error set contained in `{F1, ...}`.
 
 ## 5. Planned follow-up
@@ -117,4 +117,4 @@ function:
 - Cross-module `.iface` error-graph serialization (`errfn`) and `fncache` identity test proving
   intermediate `?` propagators emit byte-identical assembly when a leaf adds an error.
 - `fmt`, `docgen`, and `lsp` support for `error` declarations, `!T`, and `anyerror`.
-- Evaluating syntax unification of closed `T |? E` → `E!T`.
+- Evaluating syntax unification of closed `E!T` → `E!T`.

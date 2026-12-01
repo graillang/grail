@@ -6,7 +6,7 @@ dropping remaining owners by the usual reverse-binding / recursive-field rules. 
 instead. Both operators have higher precedence than arithmetic and may chain.
 
 Postfix `?` accepts `T?` (optional) and
-result unions such as `S |? F`, including unions with several success or failure types. Plain
+result unions such as `F!S`, including unions with several success or failure types. Plain
 unions and user-defined enums have no failure contract; handle them with `match` or change the API
 to return an explicit result. The enclosing result must accept the failure unchanged: its success
 payload may differ, but the error type and mode must match. There is no implicit `From` conversion.

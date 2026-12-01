@@ -36,18 +36,18 @@ pub struct Authority{
 
 // ---- constructors: each one is an explicit grant ----
 
-fn with_root<a>(root:&a [u8],r:u64,w:u64)->Authority |? Error{
+fn with_root<a>(root:&a [u8],r:u64,w:u64)->Error!Authority{
     if root.len()==0{return Error::EmptyRoot;}
     p:=normalize(root)?;
     return Authority{root:p,may_read:r,may_write:w,may_spawn:0,may_socket:0};
 }
 // Read files under `root`. The root is normalised when the grant is created, and `resolve`
 // normalises it again idempotently so `contains` also works on a raw root.
-pub fn open_read<a>(root:&a [u8])->Authority |? Error{return with_root(root,1,0);}
+pub fn open_read<a>(root:&a [u8])->Error!Authority{return with_root(root,1,0);}
 // Write files under `root`. This grants no read access.
-pub fn open_write<a>(root:&a [u8])->Authority |? Error{return with_root(root,0,1);}
+pub fn open_write<a>(root:&a [u8])->Error!Authority{return with_root(root,0,1);}
 // Read and write files under `root`.
-pub fn open<a>(root:&a [u8])->Authority |? Error{return with_root(root,1,1);}
+pub fn open<a>(root:&a [u8])->Error!Authority{return with_root(root,1,1);}
 // Spawn processes. It grants no file access and no sockets.
 pub fn process()->Authority{
     return Authority{root:u8[],may_read:0,may_write:0,may_spawn:1,may_socket:0};
@@ -106,7 +106,7 @@ fn dotdot_at<a>(path:&a [u8],start:u64,end:u64)->bool{
 // A drive letter is kept as the first component and cannot be removed by `..`. Drive-relative
 // Windows paths ("C:name") are treated as absolute ("C:/name"); Grail never changes the
 // process working directory, so the difference is not observable here.
-pub fn normalize<a>(path:&a [u8])->u8[] |? Error{
+pub fn normalize<a>(path:&a [u8])->Error!u8[]{
     mut absolute = 0;
     mut floor = 0;
     mut start = 0;
@@ -197,7 +197,7 @@ fn join<a,b>(root:&a [u8],rel:&b [u8])->u8[]{
 
 // The path a gated operation will actually use, or `Denied`. An absolute path must be inside an
 // absolute root; a relative path is relative to the root and may not climb out of it.
-pub fn resolve<a,b>(root:&a [u8],path:&b [u8])->u8[] |? Error{
+pub fn resolve<a,b>(root:&a [u8],path:&b [u8])->Error!u8[]{
     r:=normalize(root)?;
     p:=normalize(path)?;
     if absolute_path(path){
@@ -221,7 +221,7 @@ pub fn contains<a,b>(root:&a [u8],path:&b [u8])->bool{
 
 // Read the whole file at `path`. Fails with `Denied` when the grant does not cover it, and with
 // `Io` when the operating system refuses the read.
-pub fn read_file<a,b>(a:&a Authority,path:&b [u8])->u8[] |? Error{
+pub fn read_file<a,b>(a:&a Authority,path:&b [u8])->Error!u8[]{
     if a.may_read==0{return Error::Denied;}
     p:=resolve(&a.root,path)?;
     match fs::read(&p){
@@ -230,7 +230,7 @@ pub fn read_file<a,b>(a:&a Authority,path:&b [u8])->u8[] |? Error{
     }
 }
 // Write `data` to `path`, replacing any existing file.
-pub fn write_file<a,b,c>(a:&a Authority,path:&b [u8],data:&c [u8])->unit |? Error{
+pub fn write_file<a,b,c>(a:&a Authority,path:&b [u8],data:&c [u8])->Error!unit{
     if a.may_write==0{return Error::Denied;}
     p:=resolve(&a.root,path)?;
     match fs::write(&p,data){
@@ -240,7 +240,7 @@ pub fn write_file<a,b,c>(a:&a Authority,path:&b [u8],data:&c [u8])->unit |? Erro
 }
 // Run `argv` without a shell and return its exit status. The argument vector is copied, so the
 // caller keeps ownership of its own vector.
-pub fn spawn<a,b>(a:&a Authority,argv:&b u8[][])->u64 |? Error{
+pub fn spawn<a,b>(a:&a Authority,argv:&b u8[][])->Error!u64{
     if a.may_spawn==0{return Error::Denied;}
     mut args=u8[][];
     for i in argv.len(){
@@ -256,7 +256,7 @@ pub fn spawn<a,b>(a:&a Authority,argv:&b u8[][])->u64 |? Error{
 // starts with, not whether this process may start a child, so the `may_spawn` grant covers both and
 // neither becomes a way around the other. Compose from what is inherited with
 // `environment()` when the child should keep this process's variables.
-pub fn spawn_with<a,b,c>(a:&a Authority,argv:&b u8[][],env:&c u8[][])->u64 |? Error{
+pub fn spawn_with<a,b,c>(a:&a Authority,argv:&b u8[][],env:&c u8[][])->Error!u64{
     if a.may_spawn==0{return Error::Denied;}
     mut args=u8[][];
     for i in argv.len(){
@@ -276,28 +276,28 @@ pub fn environment()->u8[][]{
     return host::environment();
 }
 // Connect to `address:port` and return the socket descriptor.
-pub fn connect<a,b>(a:&a Authority,address:&b [u8],port:u64)->u64 |? Error{
+pub fn connect<a,b>(a:&a Authority,address:&b [u8],port:u64)->Error!u64{
     if a.may_socket==0{return Error::Denied;}
     fd:=host::tcp_connect(address,port);
     if 9223372036854775807<fd{return Error::Io(io::from_errno(wrapping_sub(0,fd)));}
     return fd;
 }
 // Listen on `port` (0 picks a free port) and return the listener descriptor.
-pub fn listen<a>(a:&a Authority,port:u64)->u64 |? Error{
+pub fn listen<a>(a:&a Authority,port:u64)->Error!u64{
     if a.may_socket==0{return Error::Denied;}
     fd:=host::tcp_listen(port);
     if 9223372036854775807<fd{return Error::Io(io::from_errno(wrapping_sub(0,fd)));}
     return fd;
 }
 // The port a listener actually bound, for `listen(&a, 0)`.
-pub fn port<a>(a:&a Authority,listener:u64)->u64 |? Error{
+pub fn port<a>(a:&a Authority,listener:u64)->Error!u64{
     if a.may_socket==0{return Error::Denied;}
     p:=host::tcp_port(listener);
     if 9223372036854775807<p{return Error::Io(io::from_errno(wrapping_sub(0,p)));}
     return p;
 }
 // Close a socket descriptor.
-pub fn close<a>(a:&a Authority,fd:u64)->unit |? Error{
+pub fn close<a>(a:&a Authority,fd:u64)->Error!unit{
     if a.may_socket==0{return Error::Denied;}
     error:=host::close(fd);
     if error!=0{return Error::Io(io::from_errno(error));}

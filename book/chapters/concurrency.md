@@ -228,7 +228,7 @@ language's own result shape rather than a special error type.
 
 {{example:task-failure}}
 
-`R |? TaskFailure` is the same structural union as `string |? Error`, so `?` and `match` work on it
+`TaskFailure!R` is the same structural union as `Error!string`, so `?` and `match` work on it
 unchanged, and `TaskFailure` carries the check's `kind`, its `message` and the `site` of the
 statement that failed. The failure never unwinds a frame - the task's stack is discarded whole, the
 same rule as an abort, bounded to one task - so what the dead frames owned is not released: that
@@ -316,7 +316,7 @@ Three things, and one of them removed work rather than adding it.
 
 - **A task's failure became a value.** A green task that fails a check, or calls `task_fail(text)`,
   is contained at its own top frame: the stack is discarded whole, no frame is unwound, and
-  `try_join` returns `R |? TaskFailure` with the failure's kind, message and site. `join` keeps
+  `try_join` returns `TaskFailure!R` with the failure's kind, message and site. `join` keeps
   "must have succeeded", `ignore_failure` is the explicit opt-out from handling, and the compiler
   refuses to drop an outcome that was never looked at. `docs/design/task-failure-containment.md`,
   decision B5a.
