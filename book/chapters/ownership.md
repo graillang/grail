@@ -36,6 +36,11 @@ Last-use analysis respects shadows and loop backedges, but remains conservative.
 opaque returned references may keep whole possible input frames borrowed rather than identifying
 one exact field.
 
+If a helper only needs one field, pass that field instead of the whole record. For example,
+`head(&pair.left)` with `head` taking `&Left` lets the caller keep using `pair.right` even while a
+reference returned by `head` is live. A function that accepts `&Pair` can return a reference into
+either field; callers cannot assume which one its body chooses.
+
 ### Arguments that read what another argument borrows
 
 A call's `&mut x` argument is borrowed after the call's other arguments are evaluated (Rust's
@@ -63,7 +68,9 @@ rather than a copy.
 ### Borrowing a temporary
 
 `&expression` keeps a temporary alive until the end of the enclosing block, like a hidden
-binding, so the reference can outlive its statement but never its block:
+binding, so the reference can outlive its statement but never its block. For a place followed by
+postfix `!` or `?`, extraction comes first: `take(&value!)` borrows the extracted temporary, like
+`take(&(value!))`. `take(&value?)` returns early on failure before it makes the borrow.
 
 {{example:borrow-temporary}}
 

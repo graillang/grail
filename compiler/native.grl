@@ -35398,6 +35398,9 @@ fn borrow_place_ahead<a>(c: (&a mut C)) -> bool {
 // block (like `t := f(x); &t`), so the reference may be used after the statement.
 fn borrow_temporary<a>(c: (&a mut C), write: u64) -> Val {
     v := expr(&mut c, 0);
+    return hold_borrowed_temporary(&mut c, v, write);
+}
+fn hold_borrowed_temporary<a>(c: (&a mut C), v: Val, write: u64) -> Val {
     if ty_kind(&mut c, v.ty) == 7 {
         if write != 0 {
             if ty_mode(&mut c, v.ty) == 0 {
@@ -50257,6 +50260,16 @@ fn release_temporaries<a>(c: (&a mut C), mark: u64, keep: u64) -> unit {
 }
 fn reference_borrow<a>(c: (&a mut C), write: u64) -> Val {
     if c.raw == 0 {
+        // `&x!` and `&x?` borrow the extracted value, not the container. Use the same
+        // hidden owner as `&(x!)`, and leave any infix operator to the enclosing expression.
+        if kind(&mut c) == 1 {
+            end := borrow_chain_end(&mut c, c.pos + 1);
+            postfix := kind_at(&mut c, end);
+            if (postfix == 33) || (postfix == 63) {
+                v := expr(&mut c, 10);
+                return hold_borrowed_temporary(&mut c, v, write);
+            }
+        }
         // `&s` / `&mut s` on a slice binding reborrows the slice (Rust's implicit reborrow): a slice
         // of the same elements, shared or exclusive, borrowing from `s`; the binding itself is not
         // written, so it needs no `mut`.
@@ -50311,7 +50324,7 @@ fn reference_borrow<a>(c: (&a mut C), write: u64) -> Val {
         v = place(&mut c, write, 1);
     }
     // `&mut cs[i].data`, `&grid[y][x]`: the rest of the accessor chain is borrowed too.
-    stop := borrow_chain_end(&mut c);
+    stop := borrow_chain_end(&mut c, c.pos);
     if stop != c.pos {
         v = chain_walk_mode(&mut c, v, stop, write);
     }
@@ -50548,10 +50561,9 @@ fn ref_store<a>(c: (&a mut C), r: u64, ty: u64, value: u64) -> unit {
     mark(&mut c, done);
     return ();
 }
-// From c.pos: the end of a run of `[...]` groups and `.field` accessors (stopping before a
-// method call `.m(`).
-fn borrow_chain_end<a>(c: (&a mut C)) -> u64 {
-    mut e = c.pos;
+// The end of a run of `[...]` groups and `.field` accessors (stopping before a method call).
+fn borrow_chain_end<a>(c: (&a mut C), start: u64) -> u64 {
+    mut e = start;
     while true {
         k := kind_at(&mut c, e);
         if (k == 46) & (kind_at(&mut c, e + 1) == 1) & (kind_at(&mut c, e + 2) != 40) {
