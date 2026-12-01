@@ -609,10 +609,11 @@ if (process.platform === 'linux' && process.arch === 'x64') {
 }
 // ---- Grail 0.2.0: version, contracts/decls fmt idempotency, `grail sim`, and `grail verify --lean [--veil]` ----
 {
-  // 1. Version reports 0.2.0
+  // 1. Version matches VERSION
+  const expectedVersion = readFileSync(join(root, 'VERSION'), 'utf8').trim();
   const ver = spawnSync(grail, ['--version'], { cwd: root, encoding: 'utf8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), 'grail 0.2.0', `expected grail 0.2.0, got ${JSON.stringify(ver.stdout)}`);
+  assert.equal(ver.stdout.trim(), `grail ${expectedVersion}`, `expected grail ${expectedVersion}, got ${JSON.stringify(ver.stdout)}`);
   checks++;
 
   const dir = join(work, 'verify-020');
