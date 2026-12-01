@@ -8,7 +8,7 @@ enum and hands the active payload to its arm. Cover every variant.
 An arm names its variant bare (`Circle(r) =>`) or qualified by its enum (`Shape::Circle(r) =>`),
 as a constructor is written. A block arm needs no comma before the next one.
 
-`T?` is the concise spelling of `result::Option<T>`: `Some(value)` holds a value and `None` holds
+`T?` is the optional type: `Some(value)` holds a value and `None` holds
 nothing. There is no null: a value that may be absent is a `T?`, and the type says so.
 Where a `T?` is expected, a plain `T` is `Some` of it: a `-> P?` function may `return p;`,
 `x: u64? = 5` holds `Some(5)`, and `&a` passes for a `&P?` parameter.
@@ -46,8 +46,7 @@ and a failure cannot silently become the caller's success.
 
 | operand | success member |
 | --- | --- |
-| `result::Result<T, E>` | `Ok(T)` |
-| `T?` (`result::Option<T>`) | `Some(T)` |
+| `T?` | `Some(T)` |
 | a result union `S \|? F` | its declared success members |
 
 Use `match` for a plain union or a custom enum; `?` never assigns meaning based on the order
@@ -87,40 +86,11 @@ Propagation is an early return with cleanup, not an exception or a garbage-colle
 `!` is appropriate for an invariant, not routine failure handling. For expected failures, match
 all member types or propagate failures to a caller.
 
-## The standard `Result` and `Option`
+## Optional combinators
 
-`lib/result.grl` declares the two shapes by name, so a function can say what it answers without
-inventing an enum per module:
-
-```grl
-use result;
-
-pub fn halve(n: u64) -> result::Result<u64, string> {
-    if n % 2 != 0 {
-        return result::Result::Err("odd".text());
-    }
-    result::Result::Ok(n / 2)
-}
-
-pub fn maybe(n: u64) -> u64? { // The same as result::Option<u64>.
-    if n > 3 {
-        return None;
-    }
-    Some(n)
-}
-```
-
-Both are ordinary generic enums, so a payload may itself be another instance
-(`result::Result<u64?, string>`), a reference, or a record, and `?` walks a chain of layers with
-the same rule it applies to a union. `Ok(v)`, `Err(e)`, `Some(v)` and `None` are the constructor
-spellings; `result::Result::Ok(v)` and `result::Option::Some(v)` name the type explicitly where the
-context does not.
-
-The combinators are methods, and none of them panics: `is_ok`, `is_err`, `unwrap_or`, `map`,
-`map_err`, `ok` and `err` on `Result`; `is_some`, `is_none`, `unwrap_or`, `map`, `ok_or` and
-`to_result` on `Option`. `ok_or` and `to_result` turn absence into a failure you write -
-`to_result` answers a `Result<T, E>`, `ok_or` answers the result union `T |? E` - and `!` remains the
-explicit abort for the case that is a bug.
+`T?` provides methods that transform or unwrap without panicking: `is_some`, `is_none`,
+`unwrap_or`, `map`, and `ok_or` (which turns `None` into the explicit result union `T |? E`).
+`unwrap()` and postfix `!` remain explicit aborts for invariant bugs.
 
 ## A standard error value
 
@@ -133,7 +103,7 @@ stack where it was created.
 
 A fallible function returns that one payload, `fn load(path: &[u8]) -> u8[] |? errs::Report`. `?`
 carries the same type up through any number of layers - the failure type must match, as everywhere
-else, whether the shape is a union or a `Result<T, E>` - so a layer that wants to add framing writes
+else - so a layer that wants to add framing writes
 it on the failure path,
 `return err.context(view("while opening /x"))`. There is no implicit `From`: `errs::from_os` is the
 conversion a boundary writes, and `origin()` hands the `io::Error` back.

@@ -5,7 +5,7 @@ with its payload. On Err/None, the enclosing function returns its matching failu
 dropping remaining owners by the usual reverse-binding / recursive-field rules. `!` still aborts
 instead. Both operators have higher precedence than arithmetic and may chain.
 
-Postfix `?` accepts `result::Result<T, E>`, `result::Option<T>` (also spelled `T?`), and
+Postfix `?` accepts `T?` (optional) and
 result unions such as `S |? F`, including unions with several success or failure types. Plain
 unions and user-defined enums have no failure contract; handle them with `match` or change the API
 to return an explicit result. The enclosing result must accept the failure unchanged: its success

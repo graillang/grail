@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Single optional and result forms (`T?` and `S |? F`):** retired public `result::Result<T, E>` (and `Option::to_result`) and hid `result::Option<T>` behind `T?` outside `result`/`core` (matching `hashmap::Map` behind `[K: V]`). Postfix `?` now accepts `T?` and explicit result unions only.
 - **Borrowing after extraction:** `&value!` and `&value?` now borrow the extracted temporary, just like the parenthesized form. The temporary stays scoped to its block. Unknown borrowed return origins still retain whole input loans; the ownership guide shows how a field-only parameter preserves disjoint access.
 - **Cleanup after a contained task failure:** added a runnable, regression-tested case showing how the joining scope retains and closes a file that a failed task used. The concurrency guide distinguishes typed returns, task containment and process aborts; no unwinding is introduced.
 - **Postfix `?` requires an explicit failure contract.** It accepts the standard `Option` and `Result` types and result unions (`S |? F`), not ordinary unions or custom enums. Use `match` for those, or write the failure partition in the producer and caller types. Filesystem results and `Option.ok_or` now use `|?`; postfix `!` is unchanged.
