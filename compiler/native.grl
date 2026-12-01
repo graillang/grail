@@ -62445,8 +62445,12 @@ fn iface_r_type<a>(p: (&a mut IR), c: (&a mut C)) -> u64 {
                     push_bytes(&mut p.rtext, view("(union "));
                 } else if family == 1 {
                     push_bytes(&mut p.rtext, view("(result "));
-                } else {
+                } else if family == 2 {
                     push_bytes(&mut p.rtext, view("(outcome "));
+                } else if family == 3 {
+                    push_bytes(&mut p.rtext, view("(infer "));
+                } else {
+                    push_bytes(&mut p.rtext, view("(option "));
                 }
                 decimal(&mut p.rtext, success);
                 p.rtext.push(32);
@@ -64278,9 +64282,6 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
     }
     if p.phase == 2 {
         index = iface_find_decl(&mut c, &mut p, view(module), view(name));
-        first = c.fields.len();
-        exchange(&mut c.decls[index].first, first);
-        exchange(&mut c.decls[index].count, 0);
         // The bounds and the interface requirements of the declaration itself. They are read in the
         // name phase too, but a requirement names another interface and only the definition phase
         // can resolve one, so they are installed here - `Map<K, V>`'s `Hash`/`Equal` are the case
@@ -64288,8 +64289,7 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
         exchange(&mut c.decls[index].bounds, bounds);
         exchange(&mut c.decls[index].constraints, reqs);
     }
-    if p.phase == 0 {
-    }
+    mut pending_fields = Field[];
     for i in count {
         field := iface_rs(&mut p);
         if p.phase == 0 {
@@ -64300,13 +64300,13 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
         ty := iface_r_type(&mut p, &mut c);
         pred := iface_rs(&mut p);
         if p.phase == 0 {
-                if pred.len() != 0 {
+            if pred.len() != 0 {
                 iface_rt_indent(&mut p, view("  fwhere "));
                 push_bytes(&mut p.rtext, view(field));
                 push_bytes(&mut p.rtext, view(" \""));
                 push_bytes(&mut p.rtext, view(pred));
                 push_bytes(&mut p.rtext, view("\""));
-                    }
+            }
         }
         if p.phase == 2 {
             mut pr = no_pred();
@@ -64319,9 +64319,21 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
                 push_bytes(&mut label, view(field));
                 pr = pred_of_text(&mut c, view(label), view(pred));
             }
-            c.fields.push(Field { name: copy_bytes(view(field)), ty: ty, pred: pr });
-            exchange(&mut c.decls[index].count, c.fields.len() - first);
+            pending_fields.push(Field { name: copy_bytes(view(field)), ty: ty, pred: pr });
         }
+    }
+    if p.phase == 2 {
+        first = c.fields.len();
+        for i in pending_fields.len() {
+            fitem := &pending_fields[i];
+            c.fields.push(Field {
+                name: fitem.name.copy(),
+                ty: fitem.ty,
+                pred: Pred { file: fitem.pred.file, lo: fitem.pred.lo, hi: fitem.pred.hi },
+            });
+        }
+        exchange(&mut c.decls[index].first, first);
+        exchange(&mut c.decls[index].count, count);
     }
     return ();
 }
@@ -65164,13 +65176,9 @@ fn iface_rec_env<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8]) -> unit {
             iface_bad(&mut p, view("carries an environment record this program does not declare"));
         }
         decl = found - 1;
-        first = c.fields.len();
-        exchange(&mut c.decls[decl].first, first);
-        exchange(&mut c.decls[decl].count, 0);
-    }
-    if p.phase == 0 {
     }
     count := iface_rv(&mut p);
+    mut pending_env = Field[];
     for i in count {
         field := iface_rs(&mut p);
         if p.phase == 0 {
@@ -65179,12 +65187,18 @@ fn iface_rec_env<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8]) -> unit {
             p.rtext.push(32);
         }
         ty := iface_r_type(&mut p, &mut c);
-        if p.phase == 0 {
-            }
         if p.phase == 2 {
-            c.fields.push(Field { name: copy_bytes(view(field)), ty: ty, pred: no_pred() });
-            exchange(&mut c.decls[decl].count, c.fields.len() - first);
+            pending_env.push(Field { name: copy_bytes(view(field)), ty: ty, pred: no_pred() });
         }
+    }
+    if p.phase == 2 {
+        first = c.fields.len();
+        for i in pending_env.len() {
+            fitem := &pending_env[i];
+            c.fields.push(Field { name: fitem.name.copy(), ty: fitem.ty, pred: no_pred() });
+        }
+        exchange(&mut c.decls[decl].first, first);
+        exchange(&mut c.decls[decl].count, count);
     }
     return ();
 }
