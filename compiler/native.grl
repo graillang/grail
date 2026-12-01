@@ -1295,6 +1295,8 @@ struct C {
     err_fn_edges: u64[][],
     err_fn_open: u64[],
     err_obligations: ErrObligation[],
+    err_solved_decls: u64[][],
+    err_solved_open: u64[],
     // Where the lines the optimiser's cut planning reads were written (optimize::plan_from).
     plan_at: u64[],
     // The types registrations spelled, already read in this run, by their bytes (fn_reg_type).
@@ -18222,6 +18224,8 @@ fn err_solve<a>(c: (&a mut C)) -> unit {
             }
         }
     }
+    exchange(&mut c.err_solved_decls, f_decls);
+    exchange(&mut c.err_solved_open, f_open);
     return ();
 }
 fn result_success_count<a>(c: (&a mut C), ty: u64) -> u64 {
@@ -61589,6 +61593,8 @@ const IFACE_TAG_INLINE: u64 = 21;
 // (llvm::fact_imported_signature), so the declaration agrees with the definition and a release
 // build inlines across modules. Like the facts, it is not surface: it changes with bodies.
 const IFACE_TAG_SIGS: u64 = 22;
+// Resolved error sets of public `!T` functions for cross-module exhaustive matching.
+const IFACE_TAG_ERRS: u64 = 23;
 
 // The ABI this compiler builds objects for, as the one line every interface carries: the `dyn`
 // layout (docs/design/fat-dyn.md) - a `&dyn I` is an 8-byte pointer to a 16-byte, 8-aligned
@@ -61793,6 +61799,9 @@ fn iface_tag_name(tag: u64) -> string {
     if tag == IFACE_TAG_SIGS {
         return "signatures";
     }
+    if tag == IFACE_TAG_ERRS {
+        return "errors";
+    }
     return "unknown";
 }
 fn iface_known_tag(tag: u64) -> bool {
@@ -61800,7 +61809,7 @@ fn iface_known_tag(tag: u64) -> bool {
         || (tag == IFACE_TAG_TYPE) || (tag == IFACE_TAG_ALIAS) || (tag == IFACE_TAG_CONST)
         || (tag == IFACE_TAG_FN) || (tag == IFACE_TAG_INHERENT) || (tag == IFACE_TAG_IFACE)
         || (tag == IFACE_TAG_IMPL) || (tag == IFACE_TAG_ENV) || (tag == IFACE_TAG_INHERENT_TYPE)
-        || (tag == IFACE_TAG_STATIC) || (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_INLINE) || (tag == IFACE_TAG_SIGS);
+        || (tag == IFACE_TAG_STATIC) || (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_INLINE) || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_ERRS);
 }
 // Where a refusal happened, so no diagnostic says only "malformed".
 fn iface_where<a>(p: (&a IR)) -> u8[] {
@@ -63855,7 +63864,7 @@ fn iface_without_facts<a>(bytes: &a [u8]) -> u8[] {
         if tag == IFACE_TAG_TRAILER {
             break;
         }
-        if (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_SIGS) {
+        if (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_ERRS) {
             found = 1;
         } else {
             for i in tag_at..at + len {
@@ -63882,7 +63891,8 @@ fn iface_with_facts<a, b>(c: (&a mut C), text: &a [u8], m: &b [u8]) -> u8[] {
     listed := iface_listed_fns(&items, &keep);
     facts := iface_facts_bytes(&mut c, view(m), &listed);
     sigs := lifted_sigs_bytes(&c);
-    if (facts.len() == 0) && (sigs.len() == 0) {
+    errs := iface_errs_bytes(&mut c, view(m));
+    if (facts.len() == 0) && (sigs.len() == 0) && (errs.len() == 0) {
         return copy_bytes(view(text));
     }
     mut out = iface_surface(view(text));
@@ -63891,6 +63901,9 @@ fn iface_with_facts<a, b>(c: (&a mut C), text: &a [u8], m: &b [u8]) -> u8[] {
     }
     if sigs.len() != 0 {
         iface_wrec(&mut out, IFACE_TAG_SIGS, view(sigs));
+    }
+    if errs.len() != 0 {
+        iface_wrec(&mut out, IFACE_TAG_ERRS, view(errs));
     }
     head := iface_r_head(view(""), view(text));
     iface_seal_out(&mut out, view(head.digest));
@@ -65192,6 +65205,8 @@ fn iface_walk<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8], source_index: u64
             iface_rec_facts(&mut c, &mut p);
         } else if tag == IFACE_TAG_SIGS {
             iface_rec_sigs(&mut c, &mut p);
+        } else if tag == IFACE_TAG_ERRS {
+            iface_rec_errs(&mut c, &mut p);
         }
         iface_rend(&mut p, start);
         p.stop = saved;
@@ -65201,6 +65216,84 @@ fn iface_walk<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8], source_index: u64
 
 // The summary record: rendered in phase 0, installed in phase 2 as the facts of callees whose
 // bodies are not in this run. A body this run emits wins over a row for the same symbol.
+fn iface_errs_bytes<a, b>(c: (&a mut C), m: &b [u8]) -> u8[] {
+    mut rows = u64[];
+    for i in c.funcs.len() {
+        if i >= c.err_solved_open.len() {
+            break;
+        }
+        fret := c.funcs[i].ret;
+        fpub := c.funcs[i].public;
+        in_mod := same(view(c.funcs[i].home), view(m));
+        if (fpub != 0) && in_mod && is_inferred_result(&mut c, fret) {
+            rows.push(i);
+        }
+    }
+    if rows.len() == 0 {
+        return u8[];
+    }
+    mut body = u8[];
+    iface_wv(&mut body, rows.len());
+    for ri in rows.len() {
+        fi := rows[ri];
+        iface_ws(&mut body, view(c.funcs[fi].module));
+        iface_ws(&mut body, view(c.funcs[fi].name));
+        iface_w1(&mut body, c.err_solved_open[fi]);
+        iface_wv(&mut body, c.err_solved_decls[fi].len());
+        for k in c.err_solved_decls[fi].len() {
+            d := c.err_solved_decls[fi][k];
+            iface_ws(&mut body, view(c.decls[d].module));
+            iface_ws(&mut body, view(c.decls[d].name));
+        }
+    }
+    return body;
+}
+fn iface_rec_errs<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
+    n := iface_rv(&mut p);
+    for i in n {
+        fmod := iface_rs(&mut p);
+        fname := iface_rs(&mut p);
+        is_open := iface_r1(&mut p);
+        ecount := iface_rv(&mut p);
+        mut emods = u8[][];
+        mut enames = u8[][];
+        for k in ecount {
+            emods.push(iface_rs(&mut p));
+            enames.push(iface_rs(&mut p));
+        }
+        if p.phase == 0 {
+            push_bytes(&mut p.rtext, view("errs "));
+            push_bytes(&mut p.rtext, view(fmod));
+            push_bytes(&mut p.rtext, view("::"));
+            push_bytes(&mut p.rtext, view(fname));
+            if is_open != 0 {
+                push_bytes(&mut p.rtext, view(" open"));
+            }
+            for k in ecount {
+                p.rtext.push(32);
+                push_bytes(&mut p.rtext, view(emods[k]));
+                push_bytes(&mut p.rtext, view("::"));
+                push_bytes(&mut p.rtext, view(enames[k]));
+            }
+            p.rtext.push(10);
+        } else if p.phase == 2 {
+            f := find_func(&mut c, view(fmod), view(fname));
+            if f != 0 {
+                err_fn_ensure(&mut c, f);
+                if is_open != 0 {
+                    c.err_fn_open[f - 1] = 1;
+                }
+                for k in ecount {
+                    d := find_decl_internal(&mut c, view(emods[k]), view(enames[k]));
+                    if d != 0 {
+                        err_u64_push_unique(&mut c.err_fn_direct[f - 1], d - 1);
+                    }
+                }
+            }
+        }
+    }
+    return ();
+}
 fn iface_rec_facts<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
     n := iface_rv(&mut p);
     for i in n {
@@ -67226,6 +67319,8 @@ pub fn main() -> u64 {
         err_fn_edges: u64[][],
         err_fn_open: u64[],
         err_obligations: ErrObligation[],
+        err_solved_decls: u64[][],
+        err_solved_open: u64[],
         dyn_ifaces: u64[],
         headers_complete: 0,
         resources: Resource[],

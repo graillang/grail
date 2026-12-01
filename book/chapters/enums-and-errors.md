@@ -86,6 +86,46 @@ Propagation is an early return with cleanup, not an exception or a garbage-colle
 `!` is appropriate for an invariant, not routine failure handling. For expected failures, match
 all member types or propagate failures to a caller.
 
+## Inferred error unions (`error` and `!T`)
+
+When several layers propagate different error types, writing out every error in every signature
+becomes noisy. Declare nominal error types with `error` (struct-shaped or enum-shaped; errors must
+own their data) and write `-> !T` on fallible functions:
+
+```grl
+pub error ParseError {
+    line: u64,
+    message: string
+}
+
+pub error IoError {
+    NotFound,
+    Denied(u64)
+}
+
+fn load_count(mode: u64) -> !u64 {
+    if mode == 1 {
+        return ParseError { line: 4, message: "bad digit".text() };
+    }
+    if mode == 2 {
+        return IoError::NotFound;
+    }
+    return 42;
+}
+```
+
+- **Zero typo traps:** only `T` or an `error` type may be returned from `-> !T`; returning an
+  ordinary `struct` is a type error on that line.
+- **Exhaustive `match`:** the compiler tracks every error returned or propagated by `?` (including
+  across module `.iface` boundaries) and checks that `match` covers `T` and every reachable error
+  type. Calls through `dyn` interfaces degrade to an open error set, which requires an `anyerror`
+  or `_` catch-all arm.
+- **Partial catching:** matching a specific error and forwarding `other: anyerror => { return other; }`
+  subtracts the caught error from the enclosing function's inferred error set.
+- **Uniform ABI:** `!T` has a fixed framed layout on the stack (zero heap allocation on success,
+  zero retagging on `?`), so adding a new error to a leaf does not change intermediate `?` callers'
+  emitted assembly.
+
 ## Optional combinators
 
 `T?` provides methods that transform or unwrap without panicking: `is_some`, `is_none`,
