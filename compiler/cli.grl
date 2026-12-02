@@ -3375,6 +3375,23 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
         statuses.push(0);
         starts.push(0);
     }
+    // What each module's run reads, and whether another module of the program reads it (the module
+    // graph does not change while the build runs). Computed once here: asking for every pair as each
+    // module started was quadratic in the program's size and took most of a cached build.
+    mut all_reads = u8[][][];
+    mut read_bys = u64[];
+    for g in groups.len() {
+        all_reads.push(unit_reads(&groups, &base, g));
+        read_bys.push(0);
+    }
+    for o in groups.len() {
+        for r in all_reads[o].len() {
+            rg := group_of(&groups, view(all_reads[o][r]));
+            if (rg != 0) && (rg - 1 != o) {
+                read_bys[rg - 1] = 1;
+            }
+        }
+    }
     mut running = 0;
     total := groups.len();
     mut prog = progress_init(progress_mode != 0, progress_mode == 2);
@@ -3412,7 +3429,10 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             // The modules this run reads: what it uses, and theirs. They are finished (that is what
             // made this one ready), so their interfaces are whole; the run is told to read those
             // and no others, whatever else is in the directory by now.
-            reads := unit_reads(&groups, &base, g);
+            mut reads = u8[][];
+            for r in all_reads[g].len() {
+                reads.push(all_reads[g][r].copy());
+            }
             // A module that reads one with errors is not checked: its turn records that.
             if checking && reads_failed(&groups, &reads) {
                 state[g] = 4;
@@ -3423,17 +3443,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             // the program's root - writes no interface: no run of this build reads it, the interface
             // directory is cleared by the next build, and the user's `grail check --interface DIR`
             // takes its own path. Its run then records effects only for claims it checks (fx_begin).
-            mut read_by = false;
-            for o in groups.len() {
-                if (o != g) && !read_by {
-                    other := unit_reads(&groups, &base, o);
-                    for r in other.len() {
-                        if eq(view(other[r]), view(name)) {
-                            read_by = true;
-                        }
-                    }
-                }
-            }
+            mut read_by = read_bys[g] != 0;
             // The runtime is read by no group but writes `runtime.facts`, which every other run's
             // effect summaries and cache key are computed from.
             if eq(view(name), view("runtime")) {
@@ -4202,7 +4212,11 @@ fn cache_generation<a>(root: &a [u8]) -> u64 {
 // Record that the current build used a record: `map/<kind>/<key>.used` holds its generation.
 fn cache_touch<a, b, d>(root: &a [u8], kind: &b [u8], key: &d [u8]) -> unit {
     used := cat(view(cache_record_path(view(root), view(kind), view(key))), view(".used"));
-    cache_atomic_write(view(used), view(decimal(cache_generation(view(root)))));
+    mark := decimal(cache_generation(view(root)));
+    if eq(view(read_if_present(view(used))), view(mark)) {
+        return ();
+    }
+    cache_checked_write(view(used), view(mark));
     return ();
 }
 // Final path component without stripping `.grl`, for constructing sibling temp/quarantine names.
@@ -4222,9 +4236,14 @@ fn file_name_only<a>(p: &a [u8]) -> u8[] {
     return out;
 }
 // Claim a unique temporary path in `dest`'s own directory with O_CREAT|O_EXCL, write all `bytes`,
-// close, optionally chmod (`mode != 0`), fsync(2), and rename(2) over `dest`. On any failure the
-// temporary file is removed and `dest` is untouched.
-fn cache_atomic_write_mode<a, b>(dest: &a [u8], bytes: &b [u8], mode: u64) -> bool {
+// close, optionally chmod (`mode != 0`), fsync(2) when `durable`, and rename(2) over `dest`. On any
+// failure the temporary file is removed and `dest` is untouched.
+//
+// The store's own contents (blobs, records, the generation) are durable: a build that trusts them
+// after a crash finds whole files. A file the store can always check before it trusts it - an output
+// put back into a build directory or an `fp/` note, both checked by stamp and digest, or a `.used`
+// mark - is not fsynced: each fsync costs milliseconds, and a cached build makes several per module.
+fn cache_atomic_write_mode<a, b>(dest: &a [u8], bytes: &b [u8], mode: u64, durable: bool) -> bool {
     dir := dirname(dest);
     name := file_name_only(dest);
     base := host::now_us();
@@ -4255,7 +4274,7 @@ fn cache_atomic_write_mode<a, b>(dest: &a [u8], bytes: &b [u8], mode: u64) -> bo
             ok = false;
         }
     }
-    if ok {
+    if ok && durable {
         if 9223372036854775807 < host::open(view(tmp), 4) {
             ok = false;
         }
@@ -4269,7 +4288,11 @@ fn cache_atomic_write_mode<a, b>(dest: &a [u8], bytes: &b [u8], mode: u64) -> bo
     return ok;
 }
 fn cache_atomic_write<a, b>(dest: &a [u8], bytes: &b [u8]) -> bool {
-    return cache_atomic_write_mode(dest, bytes, 0);
+    return cache_atomic_write_mode(dest, bytes, 0, true);
+}
+// Whole or not at all, but not fsynced: for a file checked before it is trusted (cache_atomic_write_mode).
+fn cache_checked_write<a, b>(dest: &a [u8], bytes: &b [u8]) -> bool {
+    return cache_atomic_write_mode(dest, bytes, 0, false);
 }
 // Move a corrupt cache entry out of the live tree into `<cache_base>/quarantine/` (falling back to
 // unlink if rename fails) so a bad part, blob, or record is rebuilt instead of poisoning builds.
@@ -4692,7 +4715,7 @@ fn fp_write<a, b, d, e>(c: (&a mut Cache), path: &b [u8], stamp: &d [u8], info: 
         body.push(45);
     }
     body.push(10);
-    cache_put_file(&mut c, view(fp_path(&mut c, path)), view(body));
+    cache_checked_write(view(fp_path(&mut c, path)), view(body));
     return ();
 }
 // Note a digest the driver already knows - a file it has just read whole, or written - so the next
@@ -5627,14 +5650,20 @@ fn cache_blob_ok_image<a, b>(c: (&a mut Cache), digest: &b [u8]) -> bool {
     cache_quarantine_blob(&mut c, view(blob));
     return false;
 }
-// Put a filed artifact back at `dest`, through an exclusive same-dir temp file, fsynced, then
-// renamed over `dest`. Re-checks the blob digest on the read bytes and quarantines on mismatch.
+// Put a filed artifact back at `dest`, through an exclusive same-dir temp file renamed over `dest`
+// (not fsynced: what is put back is checked by stamp and digest before it is trusted again). Re-checks
+// the blob digest on the read bytes and quarantines on mismatch. A `dest` that already holds the
+// artifact is left as it is.
 fn cache_blob_restore<a, b, d>(
     c: (&a mut Cache),
     digest: &b [u8],
     dest: &d [u8],
     executable: u64
 ) -> u64 {
+    // Already there (by its stamp, or read whole when the store has no note of it): nothing to write.
+    if (executable == 0) && (host::exists(view(dest)) != 0) && eq(view(cache_digest_file(&mut c, dest)), digest) {
+        return 0;
+    }
     blob := path_join(view(path_join(view(c.root), view("blob"))), view(digest));
     if host::exists(view(blob)) == 0 {
         return 1;
@@ -5648,7 +5677,7 @@ fn cache_blob_restore<a, b, d>(
     if executable != 0 {
         mode = 493; // 0o755
     }
-    if !cache_atomic_write_mode(dest, view(bytes), mode) {
+    if !cache_atomic_write_mode(dest, view(bytes), mode, false) {
         return 1;
     }
     fp_note(&mut c, view(dest), view(digest));
