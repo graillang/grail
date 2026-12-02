@@ -782,7 +782,15 @@ witness settlement_reachable(s: &Escrow) -> bool {
   assert.match(plain.stderr, /   Compiling \[\s*\d+\/\d+\] dep/, plain.stderr);
   assert.match(plain.stderr, /     Linking app \(\d+ modules\)/, plain.stderr);
   assert.match(plain.stderr, /    Finished app in \d+\.\d+s \(\d+ cached, \d+ compiled\)/, plain.stderr);
-  assert.ok(!plain.stderr.includes('   Cached '), `non-verbose build must not spam Cached lines: ${plain.stderr}`);
+  checks++;
+
+  // Like Cargo, every module is named as it goes by, cached ones too: a rebuild after only main.grl changed
+  // names the cached dep (not only with GRAIL_VERBOSE).
+  writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(dep::inc(40)); }\n');
+  const named = spawnSync(grail, ['build', 'main.grl', '--cache', '--module-root', '.', '-o', 'target/app'], { cwd: dir, encoding: 'utf8', env: baseEnv });
+  assert.equal(named.status, 0, named.stdout + named.stderr);
+  assert.match(named.stderr, /      Cached \[\s*\d+\/\d+\] dep/, named.stderr);
+  assert.match(named.stderr, /   Compiling \[\s*\d+\/\d+\] main/, named.stderr);
   checks++;
 
   // GRAIL_COLOR=always forces Cargo bold green/cyan/dim ANSI codes even on a pipe, still without CR.

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Every module named as it builds, like Cargo (`compiler/cli.grl`)**: a build now prints a `Cached [i/n] name` line for every module restored from the cache, not only with `GRAIL_VERBOSE=1`, next to the `Compiling` and `Compiled`/`Finished` lines it already printed for compiled ones; the live progress bar moves with every module instead of every 16th. `tools/test-cli.mjs` checks that a rebuild names the cached module.
+
 ## [0.3.0] (2026-12-01)
 
 - **Unified result syntax (`E!T` alongside `!T`):** added `E!T` (and unparenthesized `E1 | E2!T`, since `!` binds looser than `|`) as the explicit closed result syntax symmetric with inferred `!T`; migrated Grail stdlib, compiler (`compiler/pkg.grl`), Borg port, book examples, tests, docs, `grail fmt`, and Abundance from `T |? E` to `E!T`, reseeded all 3 bootstrap targets (`x86_64`, `aarch64`, `riscv64`), and removed legacy `|?` syntax, `lib/result.grl`, and the `core::some`/`core::none` bootstrap bridge completely.
