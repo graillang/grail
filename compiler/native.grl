@@ -7426,7 +7426,7 @@ fn region_of<a>(c: (&a mut C), place: u64) -> u64 {
     return 0;
 }
 fn external_place<a>(c: (&a mut C), region: u64, copy: u64) -> u64 {
-    p := ownership::root(&mut c.check, copy, 1);
+    p := ownership::external_root(&mut c.check, copy);
     c.origins.push(Origin { place: p, region: region });
     return p;
 }
@@ -8349,16 +8349,16 @@ fn drop_symbol_known<a>(c: (&a mut C), ty: u64) -> unit {
 // record's words, flat in a vector - is dropped by this alone. For an array the helper already is
 // in place, so its name is the array's drop symbol.
 fn drop_in_place_symbol<a>(c: (&a mut C), ty: u64) -> u8[] {
-    if is_array(&mut c, ty) {
-        return drop_symbol(&mut c, ty);
-    }
     mut name = drop_symbol(&mut c, ty);
     name[1] = 80;
     return name;
 }
-// Whether `ty` has a separate in-place drop: a Grail struct or tuple (not an enum, whose payload
-// is a word, nor a C record, whose bytes own nothing).
+// Whether `ty` has a separate in-place drop: a Grail struct, tuple, owned inline enum or array
+// (not a boxed enum, whose payload is a word, nor a C record, whose bytes own nothing).
 fn in_place_record<a>(c: (&a mut C), ty: u64) -> bool {
+    if ty_kind(&mut c, base_type(&mut c, ty)) == 32 {
+        return true;
+    }
     if ty_kind(&mut c, ty) != 8 {
         return false;
     }
@@ -8422,10 +8422,6 @@ fn drop_name<a>(c: (&a mut C), ty: u64) -> unit {
     if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
         push_bytes(&mut c.out, view("rt_free"));
         return ();
-    }
-    if array_owned(&mut c, ty) {
-        // Its helper drops in place and frees no box, so it cannot be a box's dropper.
-        array_stage_fail(&mut c, view("a value a runtime holder drops (a dyn value, a task's result, a vector's truncation), when its elements own data,"));
     }
     name := drop_ref_name(&mut c, ty);
     push_bytes(&mut c.out, view(name));
@@ -13563,21 +13559,7 @@ fn intern_env<a>(
     args: u64[],
     env: u64
 ) -> u64 {
-    if (k == 8) & (c.raw == 0) {
-        for i in args.len() {
-            if array_owned(&mut c, args[i]) {
-                array_stage_fail(&mut c, view("a type argument, when its elements own data,"));
-            }
-        }
-        // An enum's payload is one word until enums are inline (unboxed-values.md, stage 5).
-        if c.decls[arg].is_enum != 0 {
-            for i in args.len() {
-                if is_array(&mut c, args[i]) {
-                    array_stage_fail(&mut c, view("a type argument of an enum or an option"));
-                }
-            }
-        }
-    }
+
     // Types are interned, so this is asked for every type the checker builds: a hashed lookup in
     // an index kept beside the table, not a walk of every type the program has (see name_key).
     while c.ty_keys.len() < c.types.len() {
@@ -15969,6 +15951,7 @@ fn emit_vtables<a>(c: (&a mut C)) -> unit {
     if c.vtables.len() == 0 {
         return ();
     }
+    saved_raw := exchange(&mut c.raw, 0);
     mut thunks = u8[];
     o(&mut c, view(".data\n.p2align 3\n"));
     for i in c.vtables.len() / 2 {
@@ -16067,6 +16050,7 @@ fn emit_vtables<a>(c: (&a mut C)) -> unit {
     }
     o(&mut c, view(".text\n"));
     push_bytes(&mut c.out, view(thunks));
+    exchange(&mut c.raw, saved_raw);
     return ();
 }
 // Rust's object safety: every method takes the object by reference as its first parameter, and
@@ -17893,6 +17877,7 @@ fn emit_error_descs<a>(c: (&a mut C)) -> unit {
     if c.err_descs.len() == 0 {
         return ();
     }
+    saved_raw := exchange(&mut c.raw, 0);
     part(&mut c, view(".helpers"));
     o(&mut c, view(".data\n.p2align 3\n"));
     for i in c.err_descs.len() {
@@ -17922,6 +17907,7 @@ fn emit_error_descs<a>(c: (&a mut C)) -> unit {
         c.out.push(10);
     }
     o(&mut c, view(".text\n"));
+    exchange(&mut c.raw, saved_raw);
     return ();
 }
 fn box_error<a>(c: (&a mut C), v: Val) -> Val {
@@ -19606,9 +19592,6 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
             if spot != 0 {
                 diag_label(&mut c, spots[spot - 1], view("the first one is here"));
                 duplicate_field_fail(&mut c, view(name), view(f), is_enum, at_field);
-            }
-            if (is_enum != 0) && is_array(&mut c, ty) {
-                array_stage_fail(&mut c, view("a variant's payload"));
             }
             if (is_error != 0) && contains_borrow(&mut c, ty, 0) {
                 fail_at(&mut c, at_field, view("error type cannot hold borrowed references"));
@@ -33673,6 +33656,9 @@ fn member_align<a>(c: (&a mut C), ft: u64) -> u64 {
     if closure_env_record(&mut c, t) {
         return 8;
     }
+    if is_simd(&mut c, t) {
+        return simd_words(&mut c, t) * 8;
+    }
     if is_array(&mut c, t) {
         return member_align(&mut c, ty_arg(&mut c, t));
     }
@@ -33716,6 +33702,9 @@ fn value_bytes<a>(c: (&a mut C), ty: u64) -> u64 {
     ty := closure_record(&mut c, ty);
     if closure_env_record(&mut c, ty) {
         return c.decls[ty_arg(&mut c, ty)].count * 8;
+    }
+    if is_simd(&mut c, ty) {
+        return simd_words(&mut c, ty) * 8;
     }
     if is_array(&mut c, ty) {
         return array_bytes(&mut c, ty);
@@ -33847,11 +33836,15 @@ fn small_enum<a>(c: (&a mut C), ty: u64) -> bool {
             // `&dyn I` is a handle to a pair in the frame that built it.
             return false;
         }
-        if (k == 1) || (k == 2) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 25) || (k == 26) {
+        if (k == 1) || (k == 2) || (k == 5) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 27) || (k == 34) {
             continue;
         }
-        // A payload that is itself plain (a plain record, a small enum) is stored inline (stage 5b).
-        if (k == 8) && (ft != ty) && plain(&mut c, ft) {
+        // A payload that is itself plain (a plain record, a small enum, or a plain fixed-size array)
+        // is stored inline (stage 5b).
+        if (k == 8) && (ft != ty) && !reaches(&mut c, ft, ty, 0) && plain(&mut c, ft) {
+            continue;
+        }
+        if (k == 32) && !array_parametric(&mut c, ft) && (array_elem_bytes(&mut c, array_elem(&mut c, ft)) != 0) && !reaches(&mut c, ft, ty, 0) && plain(&mut c, ft) {
             continue;
         }
         return false;
@@ -33860,8 +33853,8 @@ fn small_enum<a>(c: (&a mut C), ty: u64) -> bool {
 }
 // An owning inline enum (unboxed-values.md, owned-payload enums): no Drop of its own, and every
 // payload either what a small enum allows, a one-word owner (a string, a vector), or an owning record
-// held as its words. Like a small enum it is {tag, payload words} in the frame, in records and in
-// vectors; unlike one it is not plain, and its in-place drop drops the active variant's payload.
+// or array held as its words. Like a small enum it is {tag, payload words} in the frame, in records
+// and in vectors; unlike one it is not plain, and its in-place drop drops the active variant's payload.
 fn owned_enum<a>(c: (&a mut C), ty: u64) -> bool {
     if ty_kind(&mut c, ty) != 8 {
         return false;
@@ -33877,30 +33870,40 @@ fn owned_enum<a>(c: (&a mut C), ty: u64) -> bool {
         if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, ft)) == 35) {
             return false;
         }
-        if (k == 1) || (k == 2) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 25) || (k == 26) {
+        if (k == 1) || (k == 2) || (k == 5) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 27) || (k == 34) {
             continue;
         }
         if (k == 3) || (k == 4) || (k == 6) || (k == 37) {
             continue;
         }
-        // A record payload that holds this enum again (`Node { next: Node? }`) would make it infinitely
-        // large: such an enum stays boxed, whichever of the two is laid out first.
+        // A record or array payload that holds this enum again (`Node { next: Node? }`,
+        // `Tree { kids: [Tree; 2] }`) would make it infinitely large: such an enum stays boxed,
+        // whichever of the two is laid out first.
         if (k == 8) && (ft != ty) && !reaches(&mut c, ft, ty, 0) && framable(&mut c, ft) {
+            continue;
+        }
+        if (k == 32) && !array_parametric(&mut c, ft) && (array_elem_bytes(&mut c, array_elem(&mut c, ft)) != 0) && !reaches(&mut c, ft, ty, 0) {
             continue;
         }
         return false;
     }
     return true;
 }
-// Whether the record or enum `from` holds `target` by value, directly or through records and enums it
-// holds by value (a vector, a string or a reference is a pointer and ends the walk).
+// Whether the record, enum or array `from` holds `target` by value, directly or through records,
+// enums and arrays it holds by value (a vector, a string or a reference is a pointer and ends the walk).
 fn reaches<a>(c: (&a mut C), from: u64, target: u64, depth: u64) -> bool {
     t := base_type(&mut c, from);
     if t == target {
         return true;
     }
-    if (depth > 12) || (ty_kind(&mut c, t) != 8) {
-        return depth > 12;
+    if depth > 12 {
+        return true;
+    }
+    if ty_kind(&mut c, t) == 32 {
+        return reaches(&mut c, ty_arg(&mut c, t), target, depth + 1);
+    }
+    if ty_kind(&mut c, t) != 8 {
+        return false;
     }
     index := ty_arg(&mut c, t);
     if c.decls[index].c_layout != 0 {
@@ -33909,7 +33912,8 @@ fn reaches<a>(c: (&a mut C), from: u64, target: u64, depth: u64) -> bool {
     count := c.decls[index].count;
     for i in count {
         ft := base_type(&mut c, field_type(&mut c, t, i));
-        if (ty_kind(&mut c, ft) == 8) && reaches(&mut c, ft, target, depth + 1) {
+        fk := ty_kind(&mut c, ft);
+        if ((fk == 8) || (fk == 32)) && reaches(&mut c, ft, target, depth + 1) {
             return true;
         }
     }
@@ -33967,7 +33971,7 @@ fn enum_words<a>(c: (&a mut C), ty: u64) -> u64 {
     mut most = 1;
     for i in count {
         ft := base_type(&mut c, field_type(&mut c, ty, i));
-        if (ty_kind(&mut c, ft) == 8) && framed(&mut c, ft) {
+        if framed(&mut c, ft) {
             n := record_words(&mut c, ft);
             if most < n {
                 most = n;
@@ -34006,7 +34010,7 @@ fn inline_payload<a>(c: (&a mut C), ety: u64, pty: u64) -> bool {
         return false;
     }
     p := base_type(&mut c, pty);
-    return (ty_kind(&mut c, p) == 8) && framed(&mut c, p);
+    return framed(&mut c, p);
 }
 // S6(A): a closure value whose type is a closure expression's own (it names its environment record)
 // is that record, held like any framed record - words in the frame, copied on a move, dropped in
@@ -34057,7 +34061,7 @@ fn layout_bits_now<a>(c: (&a mut C), alias: u64) -> u64 {
     // An array of plain data is plain: its bytes are stored inline wherever it is held. One that
     // owns its elements is not (until records with drops are inline, unboxed-values.md stage 4).
     if is_array(&mut c, ty) {
-        if needs_drop(&mut c, ty_arg(&mut c, ty)) {
+        if needs_drop(&mut c, ty) {
             return 0;
         }
         return 1;
@@ -34255,14 +34259,19 @@ fn retag_enum<a>(c: (&a mut C), xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
             words = enum_words(&mut c, base_type(&mut c, ty));
         }
         n := frame_alloc_fresh(&mut c, enum_words(&mut c, base_type(&mut c, ty)), ty);
-        get(&mut c, xt, view("%rdx"));
-        get(&mut c, n, view("%rcx"));
-        for k in words {
-            o(&mut c, view("movq "));
-            on(&mut c, k * 8);
-            o(&mut c, view("(%rdx),%rax\nmovq %rax,"));
-            on(&mut c, k * 8);
-            o(&mut c, view("(%rcx)\n"));
+        if 8 < words {
+            invoke(&mut c, view("rt_copy_bytes"), three(n, xt, imm(&mut c, words * 8)));
+            get(&mut c, n, view("%rcx"));
+        } else {
+            get(&mut c, xt, view("%rdx"));
+            get(&mut c, n, view("%rcx"));
+            for k in words {
+                o(&mut c, view("movq "));
+                on(&mut c, k * 8);
+                o(&mut c, view("(%rdx),%rax\nmovq %rax,"));
+                on(&mut c, k * 8);
+                o(&mut c, view("(%rcx)\n"));
+            }
         }
         get(&mut c, tag, view("%rax"));
         o(&mut c, view("movq %rax,(%rcx)\n"));
@@ -34285,7 +34294,22 @@ fn enum_frame<a>(c: (&a mut C), tag: u64, payload: u64, ety: u64, pty: u64) -> u
     get(&mut c, tag, view("%rax"));
     o(&mut c, view("movq %rax,(%rcx)\n"));
     if inline_payload(&mut c, ety, pty) {
+        if is_array(&mut c, pty) {
+            get(&mut c, n, view("%rax"));
+            o(&mut c, view("leaq 8(%rax),%rax\n"));
+            at := save(&mut c);
+            array_copy(&mut c, at, payload, array_bytes(&mut c, pty));
+            return n;
+        }
         words := record_words(&mut c, base_type(&mut c, pty));
+        if 8 < words {
+            get(&mut c, n, view("%rax"));
+            o(&mut c, view("leaq 8(%rax),%rax\n"));
+            at := save(&mut c);
+            bytes := imm(&mut c, value_bytes(&mut c, base_type(&mut c, pty)));
+            invoke(&mut c, view("rt_copy_bytes"), three(at, payload, bytes));
+            return n;
+        }
         get(&mut c, payload, view("%rdx"));
         for k in words {
             o(&mut c, view("movq "));
@@ -34389,6 +34413,11 @@ fn frame_result<a>(c: (&a mut C), slot: u64, ty: u64) -> unit {
             fail(&mut c, view("internal: a result of more than two words without a destination"));
         }
         // Into the caller's words, whose address is also the returned value.
+        if 8 < words {
+            invoke(&mut c, view("rt_copy_bytes"), three(c.result_dest - 1, slot, imm(&mut c, words * 8)));
+            get(&mut c, c.result_dest - 1, view("%rax"));
+            return ();
+        }
         get(&mut c, slot, view("%rcx"));
         get(&mut c, c.result_dest - 1, view("%rdx"));
         for k in words {
@@ -34430,8 +34459,15 @@ fn frame_copy<a>(c: (&a mut C), src: u64, ty: u64) -> u64 {
     if is_simd(&mut c, ty) {
         return simd_emit(&mut c, view("copy"), base_type(&mut c, ty), base_type(&mut c, ty), src, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false);
     }
+    if is_array(&mut c, ty) {
+        return array_fresh_copy(&mut c, src, ty);
+    }
     words := record_words(&mut c, base_type(&mut c, ty));
     dst := frame_alloc_fresh(&mut c, words, ty);
+    if 8 < words {
+        invoke(&mut c, view("rt_copy_bytes"), three(dst, src, imm(&mut c, words * 8)));
+        return dst;
+    }
     get(&mut c, src, view("%rcx"));
     get(&mut c, dst, view("%rdx"));
     for k in words {
@@ -34454,7 +34490,7 @@ fn frame_copy<a>(c: (&a mut C), src: u64, ty: u64) -> u64 {
 // A box holding a copy of the framed record at `src`: what a holder that outlives the statement
 // stores (an enum payload, a closure capture, a Mutex payload, a dyn cell, a returned value).
 fn frame_box<a>(c: (&a mut C), src: u64, ty: u64) -> u64 {
-    bytes := imm(&mut c, record_words(&mut c, base_type(&mut c, ty)) * 8);
+    bytes := imm(&mut c, value_bytes(&mut c, base_type(&mut c, ty)));
     return invoke(&mut c, view("rt_flat_box"), two(src, bytes));
 }
 // Rewrites `slot`, which holds a framed record's box, to hold a frame copy, and frees the box.
@@ -34470,14 +34506,6 @@ fn unbox_into_frame<a>(c: (&a mut C), slot: u64, ty: u64) -> unit {
 // The drop of a holder's word that holds `ty`: for a framed record it is the holder's box, freed;
 // for anything else the type's drop.
 fn holder_drop<a>(c: (&a mut C), ty: u64) -> unit {
-    if array_owned(&mut c, ty) {
-        // An array has no boxed helper: its elements dropped in place, then the holder's box freed.
-        o(&mut c, view("pushq %rdi\npushq %rdi\n"));
-        call_out(&mut c, view(drop_in_place_ref(&mut c, ty)));
-        o(&mut c, view("popq %rdi\npopq %rdi\n"));
-        call_out(&mut c, view("rt_free"));
-        return ();
-    }
     if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
         call_out(&mut c, view("rt_free"));
         return ();
@@ -34493,8 +34521,17 @@ fn holder_drop<a>(c: (&a mut C), ty: u64) -> unit {
 // A value that is about to be owned or moved and is still an interior address gets a box of its
 // own holding a copy of the words, and the slot holds the box from here on.
 fn materialise<a>(c: (&a mut C), slot: u64, ty: u64) -> unit {
+    if framed(&mut c, ty) {
+        for i in c.boxed.len() {
+            if c.boxed[i] == slot {
+                c.boxed[i] = 18446744073709551615;
+                unbox_into_frame(&mut c, slot, ty);
+                return ();
+            }
+        }
+    }
     // An array is copied into storage of its own when it is bound or moved (move_value). One held
-    // inline in a record (an interior address) is copied here first, before anything swaps or
+    // inline in a record or enum (an interior address) is copied here first, before anything swaps or
     // stores through it: `exchange(&mut m.a, n.a)` swapped the words inside `n`, and `m.a = n.a`
     // stored them after `move_out` had left them in place. The field's words are then left zero
     // when its elements own something, as a record's are below, so the holder's in-place drop
@@ -34524,15 +34561,6 @@ fn materialise<a>(c: (&a mut C), slot: u64, ty: u64) -> unit {
         stack_slot(&mut c, slot);
         c.out.push(10);
         return ();
-    }
-    if framed(&mut c, ty) {
-        for i in c.boxed.len() {
-            if c.boxed[i] == slot {
-                c.boxed[i] = 18446744073709551615;
-                unbox_into_frame(&mut c, slot, ty);
-                return ();
-            }
-        }
     }
     if c.interior.len() == 0 {
         return ();
@@ -36382,7 +36410,7 @@ fn infer_type<a, b>(c: (&a mut C), formal: u64, actual: u64, map: (&b mut u64[])
     // the element type is inferred from the vector's.
     if (k == 27) && (ak == 7) {
         inner := ty_arg(&mut c, actual);
-        if ty_kind(&mut c, inner) == 6 {
+        if (ty_kind(&mut c, inner) == 6) || (ty_kind(&mut c, inner) == 32) {
             infer_type(&mut c, arg, ty_arg(&mut c, inner), &mut map);
             return ();
         }
@@ -36886,7 +36914,7 @@ fn array_elem_bytes<a>(c: (&a mut C), alias: u64) -> u64 {
 // Whether the array's elements own something: such an array moves, drops its elements, and holds
 // them as one word each.
 fn array_owned<a>(c: (&a mut C), ty: u64) -> bool {
-    return is_array(&mut c, ty) && needs_drop(&mut c, array_elem(&mut c, ty));
+    return is_array(&mut c, ty) && needs_drop(&mut c, ty);
 }
 // An element `a[i]` reads as a value: a number, a bool, a char or a C word. Anything else -
 // an owner, a record, an array - is reached through its place.
@@ -36918,7 +36946,7 @@ fn array_moves<a>(c: (&a mut C), ty: u64) -> bool {
     if !is_array(&mut c, ty) {
         return false;
     }
-    return (32 < array_bytes(&mut c, ty)) || needs_drop(&mut c, array_elem(&mut c, ty));
+    return (32 < array_bytes(&mut c, ty)) || needs_drop(&mut c, ty);
 }
 // A value that is moved rather than copied but owns nothing to drop: an exclusive reference, or an
 // array larger than the copy rule's four words.
@@ -37406,7 +37434,23 @@ fn array_index<a>(c: (&a mut C), value: Val, x: Val, access: u64, base_name: u8[
         slot = word_reference(&mut c, slot, elem);
     }
     ty := reference_type(&mut c, elem, access == 2);
-    root := place_of(&mut c, xt);
+    mut root = place_of(&mut c, xt);
+    if (root == 0) && (c.raw == 0) {
+        // A temporary plain array (`o![2]`, `make()[2]`) has no drop flag and therefore no
+        // Resource yet; track its place for the duration of the element borrow.
+        root = ownership::root(&mut c.check, 0, 1);
+        c.resources.push(Resource {
+            slot: xt,
+            ty: xty,
+            flag: 0,
+            base: 0,
+            field: 0,
+            via: 0,
+            place: root,
+            target: 0,
+            authority: 0,
+        });
+    }
     target := member_place(&mut c, root, 0, elem);
     own(&mut c, slot, ty);
     bind_loan(&mut c, slot, xt, root, access == 2);
@@ -37650,7 +37694,7 @@ fn array_method<a, b>(c: (&a mut C), xt: u64, xty: u64, input: u64, inty: u64, n
     }
     if same(view(name), view("copy")) {
         expect(&mut c, view(")"));
-        if needs_drop(&mut c, array_elem(&mut c, xty)) {
+        if needs_drop(&mut c, xty) {
             fail(&mut c, view("copy requires an array of plain values; copying owners would duplicate ownership"));
         }
         copy := array_fresh_copy(&mut c, xt, xty);
@@ -37959,10 +38003,20 @@ fn variant<a, b>(c: (&a mut C), d: u64, name: &b [u8], explicit: u64) -> Val {
     mut has = 0;
     if eat(&mut c, view("(")) {
         has = 1;
-        start := c.pos;
-        mut v = expr(&mut c, 0);
-        end := c.pos;
         expected := field_ty(&mut c, d, k);
+        mut context = NO_TYPE;
+        mut known = 1;
+        for i in map.len() {
+            if map[i] == NO_TYPE {
+                known = 0;
+            }
+        }
+        if known != 0 {
+            context = bind_types(&mut c, expected, &map);
+        }
+        start := c.pos;
+        mut v = expr_expected(&mut c, 0, context);
+        end := c.pos;
         infer_union_member(&mut c, expected, v.ty, &mut map);
         mut resolved = 1;
         for i in map.len() {
@@ -37975,6 +38029,18 @@ fn variant<a, b>(c: (&a mut C), d: u64, name: &b [u8], explicit: u64) -> Val {
             v = adopt_value(&mut c, v, start, end, target);
         }
         infer_type(&mut c, expected, v.ty, &mut map);
+        if resolved == 0 {
+            resolved = 1;
+            for i in map.len() {
+                if map[i] == NO_TYPE {
+                    resolved = 0;
+                }
+            }
+            if resolved != 0 {
+                target := bind_types(&mut c, expected, &map);
+                v = adopt_value(&mut c, v, start, end, target);
+            }
+        }
         payload = v.t;
         source = place_of(&mut c, v.t);
         move_out(&mut c, v);
@@ -45663,7 +45729,8 @@ fn closure_erase<a>(c: (&a mut C), v: Val, expected: u64) -> Val {
     }
     return move_as(&mut c, v, expected);
 }
-fn adopt_value<a>(c: (&a mut C), v: Val, start: u64, end: u64, expected: u64) -> Val {
+fn adopt_value<a>(c: (&a mut C), initial: Val, start: u64, end: u64, expected: u64) -> Val {
+    mut v = initial;
     if (c.raw == 0) & (expected != 0) & (expected != NO_TYPE) {
         if borrowed_object(&mut c, expected) != 0 {
             if borrowed_object(&mut c, v.ty) == 0 {
@@ -45686,6 +45753,15 @@ fn adopt_value<a>(c: (&a mut C), v: Val, start: u64, end: u64, expected: u64) ->
             }
             if fn_as_fnmut(&mut c, v.ty, expected) != 0 {
                 return move_as(&mut c, v, expected);
+            }
+        }
+        if (ty_kind(&mut c, expected) == 5) || (ty_kind(&mut c, expected) == 27) {
+            if (ty_kind(&mut c, v.ty) != 5) && (ty_kind(&mut c, v.ty) != 27) {
+                old_ty := v.ty;
+                v = coerce_view(&mut c, v, expected);
+                if v.ty != old_ty {
+                    return v;
+                }
             }
         }
         if (ty_kind(&mut c, v.ty) == 7) & (ty_kind(&mut c, expected) == 7) && (ty_mode(&mut c, v.ty) != 0)
@@ -45721,7 +45797,7 @@ fn adopt_value<a>(c: (&a mut C), v: Val, start: u64, end: u64, expected: u64) ->
             }
         }
     }
-    mut v = hint_use(&mut c, v, start, end, expected);
+    v = hint_use(&mut c, v, start, end, expected);
     if (expected == 0) & is_default_i64(&mut c, v.ty) {
         return widen_to_u64(&mut c, v);
     }
@@ -45745,6 +45821,10 @@ fn adopt_value<a>(c: (&a mut C), v: Val, start: u64, end: u64, expected: u64) ->
         && (same_type(&mut c, v.ty, expected) == 0) && !is_option_storage(&mut c, v.ty) {
         od := ty_arg(&mut c, expected);
         pty := field_type(&mut c, expected, find_field(&mut c, od, view("Some")));
+        if is_type_id(pty) && ((ty_kind(&mut c, pty) == 5) || (ty_kind(&mut c, pty) == 27))
+            && (ty_kind(&mut c, v.ty) != 5) && (ty_kind(&mut c, v.ty) != 27) {
+            v = coerce_view(&mut c, v, pty);
+        }
         if is_type_id(pty) && (same_type(&mut c, v.ty, pty) != 0) {
             source := place_of(&mut c, v.t);
             tag := imm(&mut c, success_variant(&mut c, od));
@@ -50498,9 +50578,6 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
             return pop_option(&mut c, had, element, ty);
         }
         width := flat_bytes(&mut c, ty);
-        if is_array(&mut c, ty) & !insist {
-            array_stage_fail(&mut c, view("pop's option (`v.pop()!` takes the last element)"));
-        }
         if (insist) & (width != 0) {
             mut slot = 0;
             if pop_in_place(&mut c, ty) {
@@ -50521,7 +50598,7 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
             stored_source(&mut c, slot, ty);
             return val(slot, ty);
         }
-        if (width != 0) && pop_in_place(&mut c, ty) && inline_option(&mut c, ty) {
+        if (width != 0) && inline_option(&mut c, ty) {
             // The option's payload words are the destination; the tag says whether there was one.
             out := option_pop_in_place(&mut c, xt, width, ty);
             result := place_of(&mut c, out.t);
@@ -50691,11 +50768,7 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
         require_type(&mut c, i.ty, 0);
         expect(&mut c, view(","));
         vstart := c.pos;
-        mut inserted = NO_TYPE;
-        if is_array(&mut c, elem) {
-            inserted = elem;
-        }
-        mut b = expr_expected(&mut c, 0, inserted);
+        mut b = expr_expected(&mut c, 0, elem);
         vend := c.pos;
         expect(&mut c, view(")"));
         b = adopt_value(&mut c, b, vstart, vend, elem);
@@ -50726,9 +50799,9 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
         return val(imm(&mut c, 0), 1);
     }
     pstart := c.pos;
-    // `v.push([0.0; 4])` onto a vector of arrays: the literal is the element type's.
+    // `v.push(...)` onto a vector: the argument reads the element type as expected type.
     mut pushed = NO_TYPE;
-    if (k == 6) && (c.raw == 0) && same(view(name), view("push")) && is_array(&mut c, ty_arg(&mut c, xty)) {
+    if (k == 6) && (c.raw == 0) && same(view(name), view("push")) {
         pushed = ty_arg(&mut c, xty);
     }
     mut b = expr_expected(&mut c, 0, pushed);
@@ -50854,9 +50927,9 @@ fn collection_body<a>(
                 estart = gstart;
                 pending = false;
             } else {
-                if (c.raw == 0) & (bytes == 0) & is(&mut c, view("[")) {
-                    // A nested untyped literal reads its type from this one's element type, so
-                    // `rows: u64[][] = [[1], []]` needs no type on the inner literals.
+                if (c.raw == 0) & (bytes == 0) {
+                    // Elements read the vector's element type as expected type, so nested
+                    // literals (`[[1], []]`, `[Some([1.0, 2.0]), None]`) infer from context.
                     v = expr_expected(&mut c, 0, ty_arg(&mut c, ty));
                 } else {
                     v = expr(&mut c, 0);
@@ -51700,14 +51773,22 @@ fn pop_option<a>(c: (&a mut C), had: u64, element: u64, ty: u64) -> Val {
             o(&mut c, view("testq %rax,%rax\n"));
             jump(&mut c, view("jz"), skip);
             words := record_words(&mut c, base_type(&mut c, ty));
-            get(&mut c, element, view("%rdx"));
-            get(&mut c, slot, view("%rcx"));
-            for k in words {
-                o(&mut c, view("movq "));
-                on(&mut c, k * 8);
-                o(&mut c, view("(%rdx),%rax\nmovq %rax,"));
-                on(&mut c, 8 + k * 8);
-                o(&mut c, view("(%rcx)\n"));
+            if is_array(&mut c, ty) || (8 < words) {
+                get(&mut c, slot, view("%rax"));
+                o(&mut c, view("leaq 8(%rax),%rax\n"));
+                at := save(&mut c);
+                bytes := imm(&mut c, value_bytes(&mut c, base_type(&mut c, ty)));
+                invoke(&mut c, view("rt_copy_bytes"), three(at, element, bytes));
+            } else {
+                get(&mut c, element, view("%rdx"));
+                get(&mut c, slot, view("%rcx"));
+                for k in words {
+                    o(&mut c, view("movq "));
+                    on(&mut c, k * 8);
+                    o(&mut c, view("(%rdx),%rax\nmovq %rax,"));
+                    on(&mut c, 8 + k * 8);
+                    o(&mut c, view("(%rcx)\n"));
+                }
             }
             invoke(&mut c, view("rt_free"), one(element));
             mark(&mut c, skip);
@@ -51850,16 +51931,32 @@ fn map_expression<a>(c: (&a mut C), expected: u64) -> Val {
     // An untyped literal: the colon decides. `[1, 2, 3]` is a vector, `["a": 1]` a map, and the two
     // empty forms `[]` and `[:]` name no element, so they need the type the context expects. A type
     // the context fixes is honoured first: a vector type reads the literal as `T[...]` would.
-    if is_vector_type(&mut c, expected) {
-        return collection_literal(&mut c, expected, u64(expected == 2));
+    mut lit_expected = expected;
+    if (c.raw == 0) && (lit_expected != NO_TYPE) && is_type_id(lit_expected) {
+        if is_option_storage(&mut c, lit_expected) {
+            oa := type_args(&mut c, lit_expected);
+            if oa.len() == 1 {
+                lit_expected = oa[0];
+            }
+        } else if is_inferred_result(&mut c, lit_expected) {
+            lit_expected = inferred_ok_type(&mut c, lit_expected);
+        } else if is_result_union(&mut c, lit_expected) && (result_success_count(&mut c, lit_expected) == 1) {
+            ra := type_args(&mut c, lit_expected);
+            if ra.len() >= 1 {
+                lit_expected = ra[0];
+            }
+        }
+    }
+    if is_vector_type(&mut c, lit_expected) {
+        return collection_literal(&mut c, lit_expected, u64(lit_expected == 2));
     }
     // An array is expected: the literal is that array (an untyped literal with nothing expected
     // stays a vector).
-    if is_array(&mut c, expected) {
-        return array_literal(&mut c, expected);
+    if is_array(&mut c, lit_expected) {
+        return array_literal(&mut c, lit_expected);
     }
     expect(&mut c, view("["));
-    mut ty = expected;
+    mut ty = lit_expected;
     mut keyty = NO_TYPE;
     mut valuety = NO_TYPE;
     if is_map_type(&mut c, ty) {
@@ -52228,8 +52325,28 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
                 q += 1;
             }
             d := tuple_decl(&mut c, count);
+            mut texplicit = NO_TYPE;
+            mut te = expected;
+            if (c.raw == 0) && (te != NO_TYPE) && is_type_id(te) {
+                if is_option_storage(&mut c, te) {
+                    oa := type_args(&mut c, te);
+                    if oa.len() == 1 {
+                        te = oa[0];
+                    }
+                } else if is_inferred_result(&mut c, te) {
+                    te = inferred_ok_type(&mut c, te);
+                } else if is_result_union(&mut c, te) && (result_success_count(&mut c, te) == 1) {
+                    ra := type_args(&mut c, te);
+                    if ra.len() >= 1 {
+                        te = ra[0];
+                    }
+                }
+            }
+            if (te != NO_TYPE) && is_type_id(te) && (ty_kind(&mut c, te) == 8) && (ty_arg(&mut c, te) == d) {
+                texplicit = te;
+            }
             exchange(&mut c.positional, 1);
-            return record(&mut c, d, NO_TYPE);
+            return record(&mut c, d, texplicit);
         }
         advance(&mut c);
         if eat(&mut c, view(")")) {
@@ -53246,6 +53363,7 @@ fn propagate_closed_to_inferred<a>(c: (&a mut C), x: Val) -> Val {
     before := ownership::snapshot(&c.check);
     mark(&mut c, failure);
     for i in s..args.len() {
+        ownership::restore(&mut c.check, &before);
         next := label(&mut c);
         get(&mut c, xt, view("%rax"));
         o(&mut c, view("cmpq $"));
@@ -53338,6 +53456,7 @@ fn propagate_result_union<a>(c: (&a mut C), x: Val, unwrap: u64) -> Val {
         call_out(&mut c, view("rt_abort"));
     } else {
         for i in s..args.len() {
+            ownership::restore(&mut c.check, &before);
             next := label(&mut c);
             get(&mut c, xt, view("%rax"));
             o(&mut c, view("cmpq $"));
@@ -54864,6 +54983,10 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                             // so `1.0 + 2.0 * 3.0` in an f32 binding is f32 throughout.
                             mut rexpected = NO_TYPE;
                             if (c.raw == 0) && is_f32(&mut c, ty) && ((k == 43) || (k == 45) || (k == 42) || (k == 47)) {
+                                rexpected = ty;
+                            }
+                            if (c.raw == 0) && ((k == 258) || (k == 259)) && (ty != 0) && is_type_id(ty)
+                                && (is_option_storage(&mut c, ty) || is_array(&mut c, ty) || is_f32(&mut c, ty)) {
                                 rexpected = ty;
                             }
                             // `x == None` / `x != None` on an optional reads its tag, as a `match` does: no
@@ -56791,7 +56914,7 @@ fn narrowable<a>(c: (&a mut C)) -> bool {
     }
     d := ty_arg(&mut c, ty);
     pty := field_type(&mut c, ty, find_field(&mut c, d, view("Some")));
-    return !needs_drop(&mut c, pty);
+    return !needs_drop(&mut c, pty) && !array_moves(&mut c, pty);
 }
 // Narrowing an optional by testing it against `None`, without taking it apart: where the test proved
 // it present, its name is its value - a copy, since the value owns nothing (narrowable), carrying the
@@ -56881,7 +57004,11 @@ fn optional_narrow<a>(c: (&a mut C), mode: u64, at: u64) -> unit {
 // Binds `name` to the payload of the optional `xt`, known to be Some: a copy that carries the
 // optional's borrows (transfer_bonds adds them to the copy and leaves them on the optional).
 fn narrow_bind<a, b>(c: (&a mut C), name: &b [u8], xt: u64, xty: u64, pty: u64, optional: u64) -> unit {
-    payload := payload_load(&mut c, xt, xty, pty);
+    mut payload = payload_load(&mut c, xt, xty, pty);
+    if framed(&mut c, pty) && !framed(&mut c, xty) {
+        // The option owns the payload box; narrowing copies the words without freeing it.
+        payload = frame_copy(&mut c, payload, pty);
+    }
     own(&mut c, payload, pty);
     if contains_borrow(&mut c, pty, 0) {
         transfer_bonds(&mut c, place_of(&mut c, xt), place_of(&mut c, payload));
@@ -60824,6 +60951,7 @@ fn with_link_notes<a, b>(libs: (&a u8[][]), body: &b [u8]) -> u8[] {
     return out;
 }
 fn emit_drops<a>(c: (&a mut C)) -> unit {
+    saved_raw := exchange(&mut c.raw, 0);
     // Drop helpers are not module code: they are this object's own helpers, so they get a part of
     // their own. A build made of several objects takes each module's code from exactly one object
     // and merges the helper parts, which is what the weak binding below allows.
@@ -60971,33 +61099,7 @@ fn emit_drops<a>(c: (&a mut C)) -> unit {
                     o(&mut c, view("movq %r12,%rdi\n"));
                     call_out(&mut c, view("rt_free"));
                 }
-                if kind == 32 {
-                    // An array drops each element in place; its storage is a frame's (or a box its
-                    // holder frees), never its own to free.
-                    mode := ty_mode(&mut c, ty);
-                    w := array_elem_bytes(&mut c, arg);
-                    head := label(&mut c);
-                    end := label(&mut c);
-                    o(&mut c, view("xorq %r13,%r13\n"));
-                    mark(&mut c, head);
-                    o(&mut c, view("cmpq $"));
-                    on(&mut c, mode);
-                    o(&mut c, view(",%r13\n"));
-                    jump(&mut c, view("jae"), end);
-                    o(&mut c, view("movq %r13,%rax\nimulq $"));
-                    on(&mut c, w);
-                    o(&mut c, view(",%rax\naddq %r12,%rax\n"));
-                    if is_array(&mut c, arg) || array_record_elem(&mut c, arg) {
-                        // An inline element is dropped in place, at its address.
-                        o(&mut c, view("movq %rax,%rdi\n"));
-                    } else {
-                        o(&mut c, view("movq (%rax),%rdi\n"));
-                    }
-                    drop_call(&mut c, arg);
-                    o(&mut c, view("incq %r13\n"));
-                    jump(&mut c, view("jmp"), head);
-                    mark(&mut c, end);
-                }
+
                 if kind == 6 {
                     // Inline elements that own something are dropped in place, each at its address;
                     // plain or C records own nothing. Then the buffer is freed.
@@ -61044,7 +61146,7 @@ fn emit_drops<a>(c: (&a mut C)) -> unit {
                     is_enum := d.is_enum;
                     for i in count {
                         t := field_type(&mut c, ty, i);
-                        if needs_drop(&mut c, t) {
+                        if needs_drop(&mut c, t) || ((is_enum != 0) && framed(&mut c, t)) {
                             if is_enum != 0 {
                                 skip := label(&mut c);
                                 o(&mut c, view("cmpq $"));
@@ -61071,6 +61173,7 @@ fn emit_drops<a>(c: (&a mut C)) -> unit {
             }
         }
     }
+    exchange(&mut c.raw, saved_raw);
     return ();
 }
 // The in-place drop of the struct or tuple `ty` (drop_in_place_symbol): with its address in %rdi,
@@ -61086,6 +61189,35 @@ fn emit_drop_in_place<a, b>(c: (&a mut C), ty: u64, hook: &b [u8]) -> unit {
     c.out.push(10);
     push_bytes(&mut c.out, view(sym));
     o(&mut c, view(":\npushq %rbp\nmovq %rsp,%rbp\npushq %r12\npushq %r13\nmovq %rdi,%r12\n"));
+    if ty_kind(&mut c, ty) == 32 {
+        // An array drops each element in place; its boxed helper calls this then frees the box.
+        mode := ty_mode(&mut c, ty);
+        arg := ty_arg(&mut c, ty);
+        w := array_elem_bytes(&mut c, arg);
+        head := label(&mut c);
+        end := label(&mut c);
+        o(&mut c, view("xorq %r13,%r13\n"));
+        mark(&mut c, head);
+        o(&mut c, view("cmpq $"));
+        on(&mut c, mode);
+        o(&mut c, view(",%r13\n"));
+        jump(&mut c, view("jae"), end);
+        o(&mut c, view("movq %r13,%rax\nimulq $"));
+        on(&mut c, w);
+        o(&mut c, view(",%rax\naddq %r12,%rax\n"));
+        if is_array(&mut c, arg) || array_record_elem(&mut c, arg) {
+            // An inline element is dropped in place, at its address.
+            o(&mut c, view("movq %rax,%rdi\n"));
+        } else {
+            o(&mut c, view("movq (%rax),%rdi\n"));
+        }
+        drop_call(&mut c, arg);
+        o(&mut c, view("incq %r13\n"));
+        jump(&mut c, view("jmp"), head);
+        mark(&mut c, end);
+        o(&mut c, view("popq %r13\npopq %r12\nleave\nret\n"));
+        return ();
+    }
     done := label(&mut c);
     if live_word(&mut c, ty) {
         // Moved out of the place that held it: nothing is here to drop.

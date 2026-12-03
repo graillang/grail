@@ -1,0 +1,275 @@
+struct V3 {
+    x: f32,
+    y: f32,
+    z: f32
+}
+
+struct Item {
+    name: string,
+    tags: u64[]
+}
+
+struct Gun {
+    iron: [f32; 6]?,
+    name: string
+}
+
+struct Wrap<T> {
+    val: T
+}
+
+enum Holder {
+    Empty,
+    Floats([f32; 4]),
+    Names([string; 2]),
+    Nested([[string; 2]; 2]),
+    Items([Item; 2]),
+    Opts([string?; 2])
+}
+
+enum Tree {
+    Leaf(u64),
+    Pair([Tree; 2])
+}
+
+enum BoxedArr {
+    Empty,
+    Vals([f32; 4]),
+    Owned([string; 2])
+}
+
+impl Drop for BoxedArr {
+    fn drop(self: &mut BoxedArr) {
+        println("drop-boxed");
+    }
+}
+
+error Bad { code: u64 }
+error Worse { msg: string }
+
+fn firearm_rear_iron_box_m(enabled: bool) -> [f32; 6]? {
+    if !enabled {
+        return None;
+    }
+    return Some([0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+}
+
+fn big_opt(ok: bool) -> [f64; 5]? {
+    if ok {
+        return Some([1.0, 2.0, 3.0, 4.0, 5.0]);
+    }
+    return None;
+}
+
+fn owned_opt(flag: bool) -> [string; 2]? {
+    if flag {
+        return Some(["hello".text(), "world".text()]);
+    }
+    return None;
+}
+
+fn opt_try(x: [f32; 4]?) -> [f32; 4]? {
+    a := x?;
+    return Some([a[0] + 1.0, a[1] + 1.0, a[2] + 1.0, a[3] + 1.0]);
+}
+
+fn tree_sum(t: &Tree) -> u64 {
+    match t {
+        Tree::Leaf(n) => { return n; },
+        Tree::Pair(kids) => { return tree_sum(&kids[0]) + tree_sum(&kids[1]); },
+    }
+}
+
+fn tree_take_sum(t: Tree) -> u64 {
+    match t {
+        Tree::Leaf(n) => { return n; },
+        Tree::Pair(kids) => {
+            mut acc = 0;
+            for k in &kids {
+                acc += tree_sum(k);
+            }
+            return acc;
+        }
+    }
+}
+
+fn make_res_arr(k: u64) -> Bad | Worse![f32; 4] {
+    if k == 1 { return Bad { code: 7 }; }
+    if k == 2 { return Worse { msg: "oops".text() }; }
+    return [1.0, 2.0, 3.0, 4.0];
+}
+
+fn forward_res(k: u64) -> Bad | Worse!f32 {
+    a := make_res_arr(k)?;
+    return a[0] + a[3];
+}
+
+fn inferred_res(k: u64) -> ![f32; 4] {
+    a := make_res_arr(k)?;
+    return [a[3], a[2], a[1], a[0]];
+}
+
+fn main() {
+    // 1. Plain small array option ([f32; 6]?): is_some/is_none, narrowing, ==, unwrap, if-let, unwrap_or, map, ?
+    a := firearm_rear_iron_box_m(true);
+    b := firearm_rear_iron_box_m(false);
+    println("{} {}", a.is_some(), b.is_none());
+    if a != None {
+        println(a[2]);
+    }
+    println("{} {} {}", a == Some([0.1, 0.2, 0.3, 0.4, 0.5, 0.6]), a == Some([0.1, 0.2, 0.3, 0.4, 0.5, 0.7]), b == None);
+    println(a!);
+    if let Some(v) = firearm_rear_iron_box_m(true) {
+        println("{} {}", v[0], v[5]);
+    }
+    d := firearm_rear_iron_box_m(false).unwrap_or([9.0; 6]);
+    println("{} {}", d[0], d[5]);
+    mapped := Some([2.0f32, 4.0, 6.0]).map(|x| x[0] + x[2]);
+    println(mapped!);
+    println("{} {}", opt_try(Some([1.0, 2.0, 3.0, 4.0]))![3], opt_try(None).is_none());
+
+    // 2. Temporary unwrap indexing (`o![i]`), narrow/byte/32B/nested/struct arrays, generic Wrap<[V3; 2]>
+    ou32: [u32; 4]? = Some([10, 20, 30, 40]);
+    ou8: [u8; 32]? = Some([7; 32]);
+    onest: [[f32; 3]; 2]? = Some([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+    arr_v3: [V3; 2] = [V3 { x: 1.0, y: 2.0, z: 3.0 }, V3 { x: 4.0, y: 5.0, z: 6.0 }];
+    w: Wrap<[V3; 2]> = Wrap { val: arr_v3 };
+    wv: [V3; 2]? = Some(w.val);
+    println("{} {} {} {}", ou32![2], ou8![31], onest![1][2], wv![1].z);
+
+    // 3. Large moving array option (> 32 bytes)
+    bo := big_opt(true);
+    match bo {
+        Some(xs) => println("{} {}", xs[0], xs[4]),
+        None => println("none"),
+    }
+    println("{} {}", big_opt(true)![3], big_opt(false).is_none());
+
+    // 4. Non-8-byte-multiple array sizes in vector pop() + Option equality
+    mut v3u8: [u8; 3][] = [[1, 2, 3], [4, 5, 6]];
+    println("{} {} {}", v3u8.pop() == Some([4u8, 5, 6]), v3u8.pop() == Some([1u8, 2, 3]), v3u8.pop() == None);
+    mut v3f32: [f32; 3][] = [[1.5, 2.5, 3.5]];
+    println("{} {}", v3f32.pop() == Some([1.5f32, 2.5, 3.5]), v3f32.pop() == None);
+
+    // 5. while let Some(a) = v.pop() on plain and owned arrays + match &mut
+    mut vf: [f32; 4][] = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]];
+    mut fsum: f32 = 0.0;
+    while let Some(arr) = vf.pop() {
+        fsum += arr[0] + arr[3];
+    }
+    mut vs: [string; 2][] = [["a".text(), "bb".text()], ["ccc".text(), "dddd".text()]];
+    mut slen = 0;
+    while let Some(pair) = vs.pop() {
+        slen += pair[0].len() + pair[1].len();
+    }
+    mut mo: [f32; 4]? = Some([1.0, 2.0, 3.0, 4.0]);
+    match &mut mo {
+        Some(xs) => { xs[2] = 99.0; },
+        None => {},
+    }
+    mut mos: [string; 2]? = Some(["old".text(), "keep".text()]);
+    match &mut mos {
+        Some(xs) => { xs[0] = "new".text(); },
+        None => {},
+    }
+    println("{} {} {}", fsum, slen, mo![2]);
+    match mos {
+        Some(xs) => println("{} {}", xs[0], xs[1]),
+        None => {},
+    }
+
+    // 6. Owned arrays in Option and enum variants (by ref, by value, and direct drop)
+    oa := owned_opt(true);
+    match oa {
+        Some(xs) => println("{} {}", xs[0], xs[1]),
+        None => println("none"),
+    }
+    ob := owned_opt(false);
+    oc := owned_opt(true);
+    println("{} {}", ob.is_none(), oc.is_some());
+
+    hf := Holder::Floats([1.0, 2.0, 3.0, 4.0]);
+    match hf {
+        Holder::Floats(xs) => println(xs[3]),
+        _ => {},
+    }
+    h1 := Holder::Names(["alpha".text(), "beta".text()]);
+    match &h1 {
+        Holder::Names(ns) => println("{} {}", ns[0], ns[1]),
+        _ => {},
+    }
+    match h1 {
+        Holder::Names(ns) => println("moved {}", ns[0]),
+        _ => {},
+    }
+    h2 := Holder::Nested([["a".text(), "b".text()], ["c".text(), "d".text()]]);
+    match h2 {
+        Holder::Nested(g) => println("{} {}", g[0][1], g[1][0]),
+        _ => {},
+    }
+    h3 := Holder::Items([Item { name: "x".text(), tags: u64[1, 2] }, Item { name: "y".text(), tags: u64[3] }]);
+    match h3 {
+        Holder::Items(its) => println("{} {}", its[0].tags.len(), its[1].name),
+        _ => {},
+    }
+    h4 := Holder::Opts([Some("ok".text()), None]);
+    match &h4 {
+        Holder::Opts(os) => println("{} {}", os[0].is_some(), os[1].is_none()),
+        _ => {},
+    }
+    // Dropped without matching (allocator leak check proves full drop)
+    h5 := Holder::Nested([["p".text(), "q".text()], ["r".text(), "s".text()]]);
+    h6 := Holder::Opts([Some("z".text()), Some("w".text())]);
+
+    // 7. Nested options, vectors of option arrays (literal, push, insert, pop), struct field
+    na: [f32; 3]?? = Some(Some([1.0, 2.0, 3.0]));
+    nb: [f32; 3]?? = Some(None);
+    nc: [f32; 3]?? = None;
+    println("{} {} {} {}", na == Some(Some([1.0f32, 2.0, 3.0])), nb == Some(None), nc == None, na!![1]);
+    mut vo: [f32; 4]?[] = [Some([1.0, 2.0, 3.0, 4.0]), None];
+    vo.push(Some([5.0, 6.0, 7.0, 8.0]));
+    vo.insert(0, Some([9.0, 8.0, 7.0, 6.0]));
+    popped := vo.pop();
+    println(popped!![2]);
+    match &vo[0] {
+        Some(xs) => println(xs[0]),
+        None => println(0),
+    }
+    g := Gun { iron: Some([0.1, 0.2, 0.3, 0.4, 0.5, 0.6]), name: "rifle".text() };
+    println("{} {}", g.name, g.iron![5]);
+
+    // 8. Closed E!T and inferred !T results with array payloads and multi-error ? propagation
+    println(forward_res(0)!);
+    match forward_res(1) {
+        Bad(e) => println("bad {}", e.code),
+        Worse(e) => println("worse {}", e.msg),
+        f32(v) => println("v {}", v),
+    }
+    match forward_res(2) {
+        Bad(e) => println("bad {}", e.code),
+        Worse(e) => println("worse {}", e.msg),
+        f32(v) => println("v {}", v),
+    }
+    println(inferred_res(0)!);
+    match inferred_res(2) {
+        Worse(e) => println("inf {}", e.msg),
+        anyerror(e) => println("any"),
+        [f32; 4](v) => println("ok {}", v[0]),
+    }
+
+    // 9. Recursive enum and Drop enum carrying arrays (boxed enum payload box drop check)
+    t := Tree::Pair([Tree::Leaf(10), Tree::Pair([Tree::Leaf(20), Tree::Leaf(30)])]);
+    println("{} {}", tree_sum(&t), tree_take_sum(t));
+    {
+        ba := BoxedArr::Vals([1.0, 2.0, 3.0, 4.0]);
+        match &ba {
+            BoxedArr::Vals(xs) => println("{} {}", xs[0], xs[3]),
+            _ => {},
+        }
+        bb := BoxedArr::Owned(["hi".text(), "there".text()]);
+        match &bb {
+            BoxedArr::Owned(xs) => println("{} {}", xs[0], xs[1]),
+            _ => {},
+        }
+    }
+}

@@ -21,7 +21,8 @@ pub struct Place {
     // it" walks these instead of testing every place the function has made, which made each read
     // cost the length of the function so far.
     child: u64,
-    next: u64
+    next: u64,
+    external: u64
 }
 pub struct Loan {
     source: u64,
@@ -52,14 +53,20 @@ pub fn new() -> State {
     return State { places: Place[], loans: Loan[], live_list: u64[], live_ok: 1, group_now: 0, groups: 0 };
 }
 pub fn root<a>(s: (&a mut State), copy: u64, initialized: u64) -> u64 {
-    s.places.push(Place { parent: 0, status: initialized, copy: copy, filled: initialized, child: 0, next: 0 });
+    s.places.push(Place { parent: 0, status: initialized, copy: copy, filled: initialized, child: 0, next: 0, external: 0 });
+    return s.places.len();
+}
+// Borrowed storage outside the current function (an abstract origin behind a lifetime or guard
+// bond): lazily created on first access, so it remains live across branch restore and merge.
+pub fn external_root<a>(s: (&a mut State), copy: u64) -> u64 {
+    s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 1, child: 0, next: 0, external: 1 });
     return s.places.len();
 }
 // Storage that exists and may be borrowed but holds no value yet: the place a foreign
 // out-parameter is handed, and what `mut r: R;` gives an extern record. `read`/`take` refuse it
 // until `filled` says a write happened.
 pub fn unfilled_slot<a>(s: (&a mut State), copy: u64) -> u64 {
-    s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 0, child: 0, next: 0 });
+    s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 0, child: 0, next: 0, external: 0 });
     return s.places.len();
 }
 pub fn field<a>(s: (&a mut State), parent: u64, copy: u64) -> u64 {
@@ -70,7 +77,8 @@ pub fn field<a>(s: (&a mut State), parent: u64, copy: u64) -> u64 {
     status := p.status;
     filled := p.filled;
     sibling := p.child;
-    s.places.push(Place { parent: parent, status: status, copy: copy, filled: filled, child: 0, next: sibling });
+    ext := p.external;
+    s.places.push(Place { parent: parent, status: status, copy: copy, filled: filled, child: 0, next: sibling, external: ext });
     made := s.places.len();
     exchange(&mut s.places[parent - 1].child, made);
     return made;
@@ -564,7 +572,7 @@ pub fn snapshot<a>(s: (&a State)) -> State {
     mut loans = Loan[];
     for i in s.places.len() {
         mut p = &s.places[i];
-        places.push(Place { parent: p.parent, status: p.status, copy: p.copy, filled: p.filled, child: p.child, next: p.next });
+        places.push(Place { parent: p.parent, status: p.status, copy: p.copy, filled: p.filled, child: p.child, next: p.next, external: p.external });
     }
     for i in s.loans.len() {
         mut l = &s.loans[i];
@@ -625,9 +633,10 @@ pub fn restore<a, b>(s: (&a mut State), saved: (&b State)) -> unit {
             state = p.status;
         } else {
             mut p = &s.places[i];
-            parent := p.parent;
-            if parent != 0 {
-                state = status(&s, parent);
+            if p.external != 0 {
+                state = 1;
+            } else if p.parent != 0 {
+                state = status(&s, p.parent);
             }
         }
         mut p = &mut s.places[i];
@@ -652,6 +661,9 @@ fn inherited_status<a, b>(s: (&a State), saved: (&b State), id: u64) -> u64 {
             v := &saved.places[p - 1];
             return v.status;
         }
+        if s.places[p - 1].external != 0 {
+            return 1;
+        }
         p = parent_of(&s, p);
     }
     return 2;
@@ -662,8 +674,11 @@ pub fn merge<a, b>(s: (&a mut State), saved: (&b State)) -> unit {
         mut p = &saved.places[i];
         parent := p.parent;
         copy := p.copy;
+        ext := p.external;
         mut state = 2;
-        if parent != 0 {
+        if ext != 0 {
+            state = 1;
+        } else if parent != 0 {
             state = status(&s, parent);
         }
         filled := p.filled;
@@ -673,7 +688,7 @@ pub fn merge<a, b>(s: (&a mut State), saved: (&b State)) -> unit {
         if parent != 0 {
             sibling = s.places[parent - 1].child;
         }
-        s.places.push(Place { parent: parent, status: state, copy: copy, filled: filled, child: 0, next: sibling });
+        s.places.push(Place { parent: parent, status: state, copy: copy, filled: filled, child: 0, next: sibling, external: ext });
         if parent != 0 {
             made := s.places.len();
             exchange(&mut s.places[parent - 1].child, made);
@@ -684,8 +699,12 @@ pub fn merge<a, b>(s: (&a mut State), saved: (&b State)) -> unit {
         old := status(&s, i + 1);
         incoming := inherited_status(&s, &saved, i + 1);
         if old != incoming {
+            mut next_status = 3;
+            if (s.places[i].external != 0) && ((old == 1) || (incoming == 1)) {
+                next_status = 1;
+            }
             mut p = &mut s.places[i];
-            exchange(&mut p.status, 3);
+            exchange(&mut p.status, next_status);
         }
     }
     mut j = s.loans.len();
