@@ -3119,6 +3119,20 @@ fn generic_element(l: (&mut L), target: (&[u8])) -> bool {
         clear_args(&mut l);
         return true;
     }
+    if eq(target, view("rt_copy_bytes")) && (l.verify == 0) {
+        dst := get_reg(&mut l, view("rdi"));
+        src := get_reg(&mut l, view("rsi"));
+        cnt := get_reg(&mut l, view("rdx"));
+        dp := def(&mut l, view("inttoptr i64 {} to ptr"), &u8[][dst]);
+        sp := def(&mut l, view("inttoptr i64 {} to ptr"), &u8[][src]);
+        emit(&mut l, view("call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)"), &u8[][dp, sp, cnt]);
+        set_reg(&mut l, view("rax"), view("0"));
+        set_reg(&mut l, view("rdx"), view("0"));
+        set_chain(&mut l, reg_index(view("rax")) + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index(view("rdx")) + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
     if eq(target, view("rt_xchg")) && (l.verify == 0) {
         pv := get_reg(&mut l, view("rdi"));
         nv := get_reg(&mut l, view("rsi"));
@@ -9941,6 +9955,7 @@ fn header<a>(out: (&a mut u8[])) -> unit {
     put(&mut out, view("attributes #1 = { nounwind \"no-builtins\" }\n"));
     put(&mut out, view("attributes #2 = { \"target-features\"=\"-outline-atomics\" }\n"));
     put(&mut out, view("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"));
+    put(&mut out, view("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n"));
     put(&mut out, view("declare void @llvm.assume(i1)\n"));
     put(&mut out, view("declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)\n"));
     put(&mut out, view("declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)\n"));
@@ -9958,7 +9973,7 @@ fn header<a>(out: (&a mut u8[])) -> unit {
     put(&mut out, view("define internal void @\"rt_abort.cold\"() noreturn cold noinline nounwind \"frame-pointer\"=\"non-leaf\" {\n  call {i64, i64} @\"rt_abort\"(i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)\n  unreachable\n}\n"));
     // LLVM may turn copy and fill loops into these calls; Grail programs have no libc.
     put(&mut out, view("define weak ptr @\"memset\"(ptr %d, i32 %c, i64 %n) #1 {\nentry:\n  %b = trunc i32 %c to i8\n  br label %loop\nloop:\n  %i = phi i64 [0, %entry], [%i1, %body]\n  %done = icmp eq i64 %i, %n\n  br i1 %done, label %exit, label %body\nbody:\n  %p = getelementptr i8, ptr %d, i64 %i\n  store i8 %b, ptr %p\n  %i1 = add i64 %i, 1\n  br label %loop\nexit:\n  ret ptr %d\n}\n"));
-    put(&mut out, view("define weak ptr @\"memcpy\"(ptr %d, ptr %s, i64 %n) #1 {\nentry:\n  br label %loop\nloop:\n  %i = phi i64 [0, %entry], [%i1, %body]\n  %done = icmp eq i64 %i, %n\n  br i1 %done, label %exit, label %body\nbody:\n  %q = getelementptr i8, ptr %s, i64 %i\n  %v = load i8, ptr %q\n  %p = getelementptr i8, ptr %d, i64 %i\n  store i8 %v, ptr %p\n  %i1 = add i64 %i, 1\n  br label %loop\nexit:\n  ret ptr %d\n}\n"));
+    put(&mut out, view("define weak ptr @\"memcpy\"(ptr noalias %d, ptr noalias %s, i64 %n) #1 {\nentry:\n  br label %loop\nloop:\n  %i = phi i64 [0, %entry], [%i1, %body]\n  %done = icmp eq i64 %i, %n\n  br i1 %done, label %exit, label %body\nbody:\n  %q = getelementptr i8, ptr %s, i64 %i\n  %v = load i8, ptr %q\n  %p = getelementptr i8, ptr %d, i64 %i\n  store i8 %v, ptr %p\n  %i1 = add i64 %i, 1\n  br label %loop\nexit:\n  ret ptr %d\n}\n"));
     put(&mut out, view("define weak ptr @\"memmove\"(ptr %d, ptr %s, i64 %n) #1 {\nentry:\n  %fwd = icmp ult ptr %d, %s\n  br i1 %fwd, label %f, label %b\nf:\n  %i = phi i64 [0, %entry], [%i1, %fb]\n  %fdone = icmp eq i64 %i, %n\n  br i1 %fdone, label %exit, label %fb\nfb:\n  %fq = getelementptr i8, ptr %s, i64 %i\n  %fv = load i8, ptr %fq\n  %fp = getelementptr i8, ptr %d, i64 %i\n  store i8 %fv, ptr %fp\n  %i1 = add i64 %i, 1\n  br label %f\nb:\n  %j = phi i64 [%n, %entry], [%j1, %bb]\n  %bdone = icmp eq i64 %j, 0\n  br i1 %bdone, label %exit, label %bb\nbb:\n  %j1 = sub i64 %j, 1\n  %bq = getelementptr i8, ptr %s, i64 %j1\n  %bv = load i8, ptr %bq\n  %bp = getelementptr i8, ptr %d, i64 %j1\n  store i8 %bv, ptr %bp\n  br label %b\nexit:\n  ret ptr %d\n}\n"));
     return ();
 }
@@ -10739,10 +10754,10 @@ fn lower_range<a, b, c, d, e, g, h>(l: (&a mut L), lines: (&b u8[][]), funcs: (&
             // never inlined into the one-thread wrappers (rt_alloc, rt_free), whose frame would
             // otherwise save every callee-saved register on every allocation. (The threaded paths'
             // own fast paths are small too; their refills are `_slow`.)
-            if starts(view(f.name), view("rt_")) && ends(view(f.name), view("_slow")) {
-                put(&mut p.functions, view(" noinline cold"));
-            } else if eq(view(f.name), view("rt_alloc_shared")) || eq(view(f.name), view("rt_free_shared")) {
+            if eq(view(f.name), view("rt_alloc_shared")) || eq(view(f.name), view("rt_free_shared")) || eq(view(f.name), view("rt_alloc_shared_from")) || eq(view(f.name), view("rt_alloc_shared_slow")) || eq(view(f.name), view("rt_free_shared_slow")) {
                 put(&mut p.functions, view(" noinline"));
+            } else if starts(view(f.name), view("rt_")) && ends(view(f.name), view("_slow")) {
+                put(&mut p.functions, view(" noinline cold"));
             } else if eq(view(f.name), view("rt_alloc")) || eq(view(f.name), view("rt_alloc_unlocked")) || eq(view(f.name), view("rt_free")) {
                 // With their fall-backs out of line, the one-thread fast paths are a dozen
                 // instructions: inlined where a program allocates and frees, they spare a call and

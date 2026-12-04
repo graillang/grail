@@ -1110,7 +1110,9 @@ fn rt_allocator_lock() -> u64 {
         return 0;
     }
     lock := raw_state() + 64;
-    while raw_atomic_cas(lock, 0, 1) != 0 {}
+    while raw_atomic_cas(lock, 0, 1) != 0 {
+        while raw_atomic_load(lock) != 0 {}
+    }
     return 0;
 }
 fn rt_allocator_unlock() -> u64 {
@@ -1168,12 +1170,14 @@ fn rt_alloc_shared(n: u64) -> u64 {
 // is all zero anyway. Clearing less is for a record whose tail is set up on first use
 // (rt_task_record_new).
 fn rt_alloc_shared_slow(n: u64, clear: u64) -> u64 {
+    return rt_alloc_shared_from(n, 0, clear);
+}
+// Thread-local allocation clearing only bytes [from & ~7 .. clear) on reused blocks (mirroring
+// rt_alloc_take for multithreaded rt_grow and rt_reserveb so copied head bytes are never zeroed first).
+fn rt_alloc_shared_from(n: u64, from: u64, clear: u64) -> u64 {
     if n < 262129 {
         tp := raw_tp_get();
         if tp != 0 {
-            // The thread's own cache (docs/design/allocator.md): no lock and no atomic from here
-            // to the return unless the bin is empty. Addresses inside the cache page and the
-            // thread's arenas: the arithmetic wraps rather than checks, as on the one-thread path.
             mut c = raw_load(wrapping_add(tp, 64));
             if c == 0 {
                 c = rt_cache_make(tp);
@@ -1184,26 +1188,27 @@ fn rt_alloc_shared_slow(n: u64, clear: u64) -> u64 {
             while true {
                 block := raw_load(slot);
                 if block != 0 {
-                    // A freed block: its state word is the list link. Clear what was asked for.
                     raw_store(slot, raw_load(wrapping_add(block, 8)));
                     raw_store(wrapping_add(slot, 8), wrapping_sub(raw_load(wrapping_add(slot, 8)), 1));
                     raw_store(wrapping_add(block, 8), 1);
                     ptr := wrapping_add(block, 16);
-                    if bin == 0 {
-                        raw_store(ptr, 0);
-                        raw_store(wrapping_add(ptr, 8), 0);
-                    } else if bin == 1 {
-                        raw_store(ptr, 0);
-                        raw_store(wrapping_add(ptr, 8), 0);
-                        raw_store(wrapping_add(ptr, 16), 0);
-                        raw_store(wrapping_add(ptr, 24), 0);
-                        raw_store(wrapping_add(ptr, 32), 0);
-                        raw_store(wrapping_add(ptr, 40), 0);
-                    } else {
-                        mut i = 0;
-                        while i < clear {
-                            raw_store(wrapping_add(ptr, i), 0);
-                            i = wrapping_add(i, 8);
+                    if from < clear {
+                        if (from == 0) & (bin == 0) {
+                            raw_store(ptr, 0);
+                            raw_store(wrapping_add(ptr, 8), 0);
+                        } else if (from == 0) & (bin == 1) {
+                            raw_store(ptr, 0);
+                            raw_store(wrapping_add(ptr, 8), 0);
+                            raw_store(wrapping_add(ptr, 16), 0);
+                            raw_store(wrapping_add(ptr, 24), 0);
+                            raw_store(wrapping_add(ptr, 32), 0);
+                            raw_store(wrapping_add(ptr, 40), 0);
+                        } else {
+                            mut i = from & 18446744073709551608;
+                            while i < clear {
+                                raw_store(wrapping_add(ptr, i), 0);
+                                i = wrapping_add(i, 8);
+                            }
                         }
                     }
                     raw_store(wrapping_add(c, 8), wrapping_add(raw_load(wrapping_add(c, 8)), 1));
@@ -1211,7 +1216,6 @@ fn rt_alloc_shared_slow(n: u64, clear: u64) -> u64 {
                 }
                 left := raw_load(wrapping_add(slot, 24));
                 if left != 0 {
-                    // A block of the thread's reserved run: never used, so already zero.
                     fresh := raw_load(wrapping_add(slot, 16));
                     raw_store(wrapping_add(slot, 16), wrapping_add(fresh, size));
                     raw_store(wrapping_add(slot, 24), wrapping_sub(left, 1));
@@ -1225,7 +1229,7 @@ fn rt_alloc_shared_slow(n: u64, clear: u64) -> u64 {
         }
     }
     rt_allocator_lock();
-    p := rt_alloc_unlocked(n);
+    p := rt_alloc_take(n, from);
     rt_allocator_unlock();
     return p;
 }
@@ -1619,13 +1623,49 @@ fn rt_alloc_bin(n: u64) -> u64 {
     if n < 241 {
         return 3;
     }
-    mut size = 512;
-    mut bin = 4;
+    if n < 8177 {
+        if n < 2033 {
+            if n < 497 { return 4; }
+            if n < 1009 { return 5; }
+            return 6;
+        }
+        if n < 4081 { return 7; }
+        return 8;
+    }
+    if n < 262129 {
+        if n < 65521 {
+            if n < 16369 { return 9; }
+            if n < 32753 { return 10; }
+            return 11;
+        }
+        if n < 131057 { return 12; }
+        return 13;
+    }
+    mut size = 524288;
+    mut bin = 14;
     while size < wrapping_add(n, 16) {
         size = wrapping_add(size, size);
         bin = wrapping_add(bin, 1);
     }
     return bin;
+}
+// Exact usable payload bytes (`block_size - 16`) of the slab class holding `need` bytes, so growing
+// vectors and strings use the full allocated bin instead of spilling power-of-two requests into the
+// next bin and wasting ~48% of every allocation.
+fn rt_usable_bytes(need: u64) -> u64 {
+    if need < 17 { return 16; }
+    if need < 49 { return 48; }
+    if need < 113 { return 112; }
+    if need < 241 { return 240; }
+    if need < 524273 {
+        return wrapping_sub(32 << rt_alloc_bin(need), 16);
+    }
+    mut size: u64 = 524288;
+    want := wrapping_add(need, 16);
+    while size < want {
+        size = wrapping_add(size, size);
+    }
+    return wrapping_sub(size, 16);
 }
 // The class of a block that has one: its size word is a power of two from 32.
 fn rt_block_bin(size: u64) -> u64 {
@@ -1642,8 +1682,26 @@ fn rt_block_bin(size: u64) -> u64 {
     if size == 256 {
         return 3;
     }
-    mut n = 512;
-    mut bin = 4;
+    if size < 8193 {
+        if size < 2049 {
+            if size == 512 { return 4; }
+            if size == 1024 { return 5; }
+            return 6;
+        }
+        if size == 4096 { return 7; }
+        return 8;
+    }
+    if size < 262145 {
+        if size < 65537 {
+            if size == 16384 { return 9; }
+            if size == 32768 { return 10; }
+            return 11;
+        }
+        if size == 131072 { return 12; }
+        return 13;
+    }
+    mut n = 524288;
+    mut bin = 14;
     while n < size {
         n = wrapping_add(n, n);
         bin = wrapping_add(bin, 1);
@@ -1731,25 +1789,25 @@ fn rt_alloc_take(n: u64, from: u64) -> u64 {
         raw_store(head, raw_load(wrapping_add(block, 8)));
         raw_store(wrapping_add(block, 8), 1);
         ptr := wrapping_add(block, 16);
-        // Reuse is cleared as far as was asked for: no caller reads past its request (a vector's
-        // capacity is the request, never the class). Fresh blocks come from zeroed mappings. The two
-        // smallest classes - most allocations - clear their whole payload with fixed stores (16 and
-        // 48 bytes: cheaper than a loop's setup); the others clear the request's words.
-        if bin == 0 {
-            raw_store(ptr, 0);
-            raw_store(wrapping_add(ptr, 8), 0);
-        } else if bin == 1 {
-            raw_store(ptr, 0);
-            raw_store(wrapping_add(ptr, 8), 0);
-            raw_store(wrapping_add(ptr, 16), 0);
-            raw_store(wrapping_add(ptr, 24), 0);
-            raw_store(wrapping_add(ptr, 32), 0);
-            raw_store(wrapping_add(ptr, 40), 0);
-        } else {
-            mut i = from & 18446744073709551608;
-            while i < n {
-                raw_store(wrapping_add(ptr, i), 0);
-                i = wrapping_add(i, 8);
+        // Reuse is cleared from `from` through `n`; callers that immediately overwrite every byte
+        // pass `from = n` (rt_alloc_unzeroed) to skip clearing completely.
+        if from < n {
+            if (from == 0) & (bin == 0) {
+                raw_store(ptr, 0);
+                raw_store(wrapping_add(ptr, 8), 0);
+            } else if (from == 0) & (bin == 1) {
+                raw_store(ptr, 0);
+                raw_store(wrapping_add(ptr, 8), 0);
+                raw_store(wrapping_add(ptr, 16), 0);
+                raw_store(wrapping_add(ptr, 24), 0);
+                raw_store(wrapping_add(ptr, 32), 0);
+                raw_store(wrapping_add(ptr, 40), 0);
+            } else {
+                mut i = from & 18446744073709551608;
+                while i < n {
+                    raw_store(wrapping_add(ptr, i), 0);
+                    i = wrapping_add(i, 8);
+                }
             }
         }
         raw_store(wrapping_add(state, 24), wrapping_add(raw_load(wrapping_add(state, 24)), 1));
@@ -1875,13 +1933,74 @@ fn rt_grow(ptr: u64, used: u64, need: u64) -> u64 {
         rt_allocator_unlock();
         return moved + first + 16;
     }
-    mut fresh = 0;
-    if (raw_load(wrapping_add(raw_state(), 3416)) == 0) & (240 < need) {
-        // One thread, a block past the small classes: cleared only beyond what is copied in.
-        fresh = rt_alloc_take(need, used);
-    } else {
-        fresh = rt_alloc(need);
+    if need <= wrapping_sub(size, 16) {
+        mut i = used;
+        while (i < need) & ((i & 7) != 0) {
+            raw_putbyte(wrapping_add(ptr, i), 0);
+            i = wrapping_add(i, 1);
+        }
+        while i < need {
+            raw_store(wrapping_add(ptr, i), 0);
+            i = wrapping_add(i, 8);
+        }
+        return ptr;
     }
+    mut fresh = 0;
+    if raw_load(wrapping_add(raw_state(), 3416)) == 0 {
+        if 48 < need {
+            fresh = rt_alloc_take(need, used);
+        } else {
+            fresh = rt_alloc_unlocked(need);
+        }
+    } else {
+        fresh = rt_alloc_shared_from(need, used, need);
+    }
+    rt_copy_bytes(fresh, ptr, used);
+    rt_free(ptr);
+    return fresh;
+}
+// Unzeroed variant of rt_grow for vector/byte-buffer capacity reservation (rt_push*, rt_reserveb):
+// elements in [used..need) are beyond `len` and are always written before `len` advances, so
+// clearing spare capacity wastes memory bandwidth and instructions.
+fn rt_grow_raw(ptr: u64, used: u64, need: u64) -> u64 {
+    if ptr == 0 {
+        return rt_alloc_unzeroed(need);
+    }
+    size := raw_load(ptr - 16);
+    if (size < 524288) == 0 {
+        mut newsize = size;
+        while newsize < need + 16 {
+            newsize = newsize * 2;
+        }
+        if newsize == size {
+            return ptr;
+        }
+        rt_allocator_lock();
+        state := raw_state();
+        first := rt_arena_first(size);
+        arena := rt_own_arena(ptr);
+        mut link = state + 32;
+        while raw_load(link) != arena {
+            next := raw_load(link);
+            if next == 0 {
+                rt_abort();
+            }
+            link = next;
+        }
+        moved := rt_syscall4(25, arena, raw_load(arena + 8), newsize + first, 1);
+        if rt_error(moved) {
+            rt_abort();
+        }
+        raw_store(link, moved);
+        raw_store(moved + 8, newsize + first);
+        raw_store(moved + first, newsize);
+        rt_allocator_unlock();
+        return moved + first + 16;
+    }
+    if need <= wrapping_sub(size, 16) {
+        return ptr;
+    }
+    fresh := rt_alloc_unzeroed(need);
     rt_copy_bytes(fresh, ptr, used);
     rt_free(ptr);
     return fresh;
@@ -1985,14 +2104,15 @@ fn rt_push_slow(s: u64, v: u64) -> u64 {
     n := raw_load(wrapping_add(s, 8));
     cap := raw_load(wrapping_add(s, 16));
     if n == cap {
-        mut capacity = cap * 2;
-        if capacity == 0 {
-            capacity = 8;
+        mut want = cap * 2;
+        if want == 0 {
+            want = 6;
         }
-        if 144115188075855872 < capacity {
+        if 144115188075855872 < want {
             rt_abort();
         }
-        ptr := rt_grow(raw_load(s), n * 8, capacity * 8);
+        capacity := rt_usable_bytes(wrapping_mul(want, 8)) >> 3;
+        ptr := rt_grow_raw(raw_load(s), wrapping_mul(n, 8), wrapping_mul(capacity, 8));
         raw_store(s, ptr);
         raw_store(wrapping_add(s, 16), capacity);
     }
@@ -2032,11 +2152,23 @@ fn rt_fillb(s: u64, v: u64, n: u64) -> u64 {
     if 255 < v {
         rt_abort();
     }
+    if n == 0 {
+        raw_store(wrapping_add(s, 8), 0);
+        return 0;
+    }
+    if (raw_load(s) == 0) & (v == 0) {
+        cap := rt_usable_bytes(n);
+        ptr := rt_alloc(cap);
+        raw_store(s, ptr);
+        raw_store(wrapping_add(s, 16), cap);
+        raw_store(wrapping_add(s, 8), n);
+        return 0;
+    }
     rt_reserveb(s, n);
     mut i: u64 = 0;
     while i < n {
         raw_putbyte(wrapping_add(raw_load(s), i), v);
-        i = i + 1;
+        i = wrapping_add(i, 1);
     }
     raw_store(wrapping_add(s, 8), n);
     return 0;
@@ -2073,25 +2205,26 @@ fn rt_reserveb(s: u64, need: u64) -> u64 {
     if need < cap + 1 {
         return 0;
     }
-    mut capacity = cap * 2;
-    if capacity < 16 {
-        capacity = 16;
+    mut want = cap * 2;
+    if want < 16 {
+        want = 16;
     }
-    while capacity < need {
-        capacity = capacity * 2;
+    if want < need {
+        want = need;
     }
-    if 1152921504606846976 < capacity {
+    if 1152921504606846976 < want {
         rt_abort();
     }
+    capacity := rt_usable_bytes(want);
     n := raw_load(wrapping_add(s, 8));
     old := raw_load(s);
     mut ptr = 0;
     if old == wrapping_add(s, 24) {
-        // The bytes share the header's block (rt_copy): they move to a buffer of their own.
-        ptr = rt_alloc(capacity);
+        // The bytes share the header's block (rt_copy/rt_lit): move to a buffer of their own without clearing.
+        ptr = rt_alloc_unzeroed(capacity);
         rt_copy_bytes(ptr, old, n);
     } else {
-        ptr = rt_grow(old, n, capacity);
+        ptr = rt_grow_raw(old, n, capacity);
     }
     raw_store(s, ptr);
     raw_store(wrapping_add(s, 16), capacity);
@@ -2454,49 +2587,71 @@ fn rt_cstr_view(s: u64) -> u64 {
     }
     return p;
 }
+// Unzeroed allocation for runtime helpers that immediately overwrite every byte [0..n).
+fn rt_alloc_unzeroed(n: u64) -> u64 {
+    if raw_load(wrapping_add(raw_state(), 3416)) == 0 {
+        return rt_alloc_take(n, n);
+    }
+    return rt_alloc_shared_from(n, n, 0);
+}
 fn rt_append(dst: u64, src: u64) -> u64 {
     n := raw_load(src + 8);
+    if n == 0 {
+        return 0;
+    }
     have := raw_load(dst + 8);
-    rt_reserveb(dst, have + n);
+    need := have + n;
+    if raw_load(dst + 16) < need {
+        rt_reserveb(dst, need);
+    }
     rt_copy_bytes(raw_load(dst) + have, raw_load(src), n);
-    raw_store(dst + 8, have + n);
+    raw_store(dst + 8, need);
     return 0;
 }
 // A copy of a byte sequence: header and bytes in one block, the bytes right after the header
-// ({pointer = self + 24, length, capacity = length}). One allocation and one free per string instead
-// of two; a later append moves the bytes to a buffer of their own (rt_reserveb), and the drop frees
-// only the block (rt_drop_seq).
+// ({pointer = self + 24, length, capacity = usable - 24}). One allocation and one free per string
+// instead of two; spare slab bytes serve small subsequent pushes/appends in place, and a larger
+// append moves the bytes to a buffer of their own (rt_reserveb).
 fn rt_copy(src: u64) -> u64 {
     n := raw_load(src + 8);
     if n == 0 {
         return rt_new();
     }
-    dst := rt_alloc(24 + n);
+    need := 24 + n;
+    dst := rt_alloc_unzeroed(need);
+    cap := rt_usable_bytes(need) - 24;
     raw_store(dst, dst + 24);
     raw_store(dst + 8, n);
-    raw_store(dst + 16, n);
+    raw_store(dst + 16, cap);
     rt_copy_bytes(dst + 24, raw_load(src), n);
     return dst;
 }
-// A copy of a vector of plain words (elements that need no drop): one buffer of exactly its length,
-// copied in one call.
+// A copy of a vector of plain words (elements that need no drop): one buffer copied in one call
+// without pre-zeroing bytes that rt_copy_bytes immediately overwrites.
 fn rt_vec_copy(src: u64) -> u64 {
     dst := rt_new();
     n := raw_load(src + 8);
     if n != 0 {
-        ptr := rt_grow(raw_load(dst), 0, n * 8);
-        rt_copy_bytes(ptr, raw_load(src), n * 8);
+        bytes := wrapping_mul(n, 8);
+        ptr := rt_alloc_unzeroed(bytes);
+        rt_copy_bytes(ptr, raw_load(src), bytes);
         raw_store(dst, ptr);
         raw_store(wrapping_add(dst, 8), n);
-        raw_store(wrapping_add(dst, 16), n);
+        raw_store(wrapping_add(dst, 16), rt_usable_bytes(bytes) >> 3);
     }
     return dst;
 }
 fn rt_lit(ptr: u64, n: u64) -> u64 {
-    s := rt_new();
-    rt_reserveb(s, n);
-    rt_copy_bytes(raw_load(s), ptr, n);
+    if n == 0 {
+        return rt_new();
+    }
+    need := 24 + n;
+    s := rt_alloc_unzeroed(need);
+    cap := rt_usable_bytes(need) - 24;
+    raw_store(s, s + 24);
     raw_store(wrapping_add(s, 8), n);
+    raw_store(wrapping_add(s, 16), cap);
+    rt_copy_bytes(s + 24, ptr, n);
     return s;
 }
 fn rt_rec(n: u64) -> u64 {
@@ -11046,14 +11201,15 @@ fn rt_push4(s: u64, v: u64) -> u64 {
 fn rt_push4_slow(s: u64, v: u64) -> u64 {
     n := raw_load(wrapping_add(s, 8));
     cap := raw_load(wrapping_add(s, 16));
-    mut capacity = cap * 2;
-    if capacity == 0 {
-        capacity = 8;
+    mut want = cap * 2;
+    if want == 0 {
+        want = 12;
     }
-    if 288230376151711744 < capacity {
+    if 288230376151711744 < want {
         rt_abort();
     }
-    ptr := rt_grow(raw_load(s), n * 4, capacity * 4);
+    capacity := rt_usable_bytes(wrapping_mul(want, 4)) >> 2;
+    ptr := rt_grow_raw(raw_load(s), wrapping_mul(n, 4), wrapping_mul(capacity, 4));
     raw_store(s, ptr);
     raw_store(wrapping_add(s, 16), capacity);
     raw_store32(wrapping_add(ptr, wrapping_mul(n, 4)), v);
@@ -11240,15 +11396,16 @@ fn rt_pushwk(s: u64, src: u64, w: u64) -> u64 {
     n := raw_load(wrapping_add(s, 8));
     cap := raw_load(wrapping_add(s, 16));
     if n == cap {
-        mut capacity = cap * 2;
-        if capacity == 0 {
-            capacity = 8;
+        mut want = cap * 2;
+        if want == 0 {
+            want = 8;
         }
         // No product here can overflow: 2^40 elements of at most 2^20 bytes.
-        if (1099511627776 < capacity) + (1048576 < w) {
+        if (1099511627776 < want) + (1048576 < w) {
             rt_abort();
         }
-        ptr := rt_grow(raw_load(s), wrapping_mul(n, w), wrapping_mul(capacity, w));
+        capacity := rt_usable_bytes(wrapping_mul(want, w)) / w;
+        ptr := rt_grow_raw(raw_load(s), wrapping_mul(n, w), wrapping_mul(capacity, w));
         raw_store(s, ptr);
         raw_store(wrapping_add(s, 16), capacity);
     }

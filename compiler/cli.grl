@@ -1525,6 +1525,11 @@ fn release_optimise<a, b>(assemble: (&a u8[][]), asm: &b [u8], object: &b [u8], 
         clang.push(copy(view("-mabi=lp64d")));
     } else {
         clang.push(copy(view("--target=x86_64-linux-gnu")));
+        for i in assemble.len() {
+            if starts(view(item(&assemble, i)), view("-march=")) {
+                clang.push(item(&assemble, i));
+            }
+        }
     }
     clang.push(copy(view("-c")));
     // ThinLTO across units (docs/design/separate-compilation.md, "Release builds: ThinLTO across
@@ -2939,14 +2944,16 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
     // Unique to this unit's module: internal functions keep their own names in every part of it.
     suffix := cat(view("u"), view(decimal(xxhash::hash64(view(input), 0))));
     mut pids = u64[];
+    mut pipes = u64[];
+    mut alive = u64[];
     mut needs = u64[];
     mut part_starts = u64[];
     mut part_cached: u64 = 0;
     mut part_started: u64 = 0;
     mut part_done: u64 = 0;
+    mut live_count: u64 = 0;
     mut held: u64 = 0;
     budget := memory_budget();
-    mut waited = 0;
     mut bad = 0;
     mut objects = u8[][];
     if native.len() != 0 {
@@ -3003,22 +3010,62 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
         // memory available holds: a part's clang peaks at about PART_MEMORY times its text
         // (measured on the compiler's own module: up to 2.5 GB for a 134 MB part).
         need := part_text.len() * PART_MEMORY;
-        while (pids.len() - waited >= running) || ((waited < pids.len()) && (held + need > budget)) {
-            if (9223372036854775807 < pids[waited]) || (host::wait(pids[waited]) != 0) {
-                bad = 1;
-            }
-            part_done += 1;
-            if cg_prog.enabled {
-                mut ms: u64 = 0;
-                now := host::now_ms();
-                if part_starts[waited] < now {
-                    ms = now - part_starts[waited];
+        while (live_count >= running) || ((live_count > 0) && (held + need > budget)) {
+            mut reaped = false;
+            mut first_live = pids.len();
+            for j in pids.len() {
+                if alive[j] == 0 {
+                    continue;
                 }
-                done_now := part_cached + part_done;
-                progress_codegen_done(&mut cg_prog, done_now, plan.count, view(input_base), ms);
+                if first_live == pids.len() {
+                    first_live = j;
+                }
+                if (9223372036854775807 < pids[j]) || (pipes[j] == 0) {
+                    if pipes[j] != 0 {
+                        host::close(pipes[j]);
+                    }
+                    if (9223372036854775807 < pids[j]) || (host::wait(pids[j]) != 0) {
+                        bad = 1;
+                    }
+                    alive[j] = 0;
+                    live_count -= 1;
+                    held -= needs[j];
+                    part_done += 1;
+                    if cg_prog.enabled {
+                        mut ms: u64 = 0;
+                        now := host::now_ms();
+                        if part_starts[j] < now {
+                            ms = now - part_starts[j];
+                        }
+                        progress_codegen_done(&mut cg_prog, part_cached + part_done, plan.count, view(input_base), ms);
+                    }
+                    reaped = true;
+                } else if host::ready(pipes[j], 0) == 1 {
+                    chunk := host::read_fd(pipes[j], 65536);
+                    if chunk.len() == 0 {
+                        host::close(pipes[j]);
+                        if host::wait(pids[j]) != 0 {
+                            bad = 1;
+                        }
+                        alive[j] = 0;
+                        live_count -= 1;
+                        held -= needs[j];
+                        part_done += 1;
+                        if cg_prog.enabled {
+                            mut ms: u64 = 0;
+                            now := host::now_ms();
+                            if part_starts[j] < now {
+                                ms = now - part_starts[j];
+                            }
+                            progress_codegen_done(&mut cg_prog, part_cached + part_done, plan.count, view(input_base), ms);
+                        }
+                        reaped = true;
+                    }
+                }
             }
-            held -= needs[waited];
-            waited += 1;
+            if !reaped && (first_live < pids.len()) {
+                host::ready(pipes[first_live], 10);
+            }
         }
         part_started += 1;
         if cg_prog.enabled {
@@ -3029,24 +3076,79 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
         held += need;
         needs.push(need);
         part_starts.push(host::now_ms());
-        pids.push(host::spawn(run, host::environment(), 2, 2));
+        pair := host::pipe();
+        if pair.len() < 2 {
+            pids.push(host::spawn(run, host::environment(), 2, 2));
+            pipes.push(0);
+        } else {
+            pid := host::spawn(run, host::environment(), pair[1], 2);
+            host::close(pair[1]);
+            pids.push(pid);
+            if 9223372036854775807 < pid {
+                host::close(pair[0]);
+                pipes.push(0);
+            } else {
+                pipes.push(pair[0]);
+            }
+        }
+        alive.push(1);
+        live_count += 1;
         objects.push(object);
     }
-    while waited < pids.len() {
-        if (9223372036854775807 < pids[waited]) || (host::wait(pids[waited]) != 0) {
-            bad = 1;
-        }
-        part_done += 1;
-        if cg_prog.enabled {
-            mut ms: u64 = 0;
-            now := host::now_ms();
-            if part_starts[waited] < now {
-                ms = now - part_starts[waited];
+    while live_count > 0 {
+        mut reaped = false;
+        mut first_live = pids.len();
+        for j in pids.len() {
+            if alive[j] == 0 {
+                continue;
             }
-            done_now := part_cached + part_done;
-            progress_codegen_done(&mut cg_prog, done_now, plan.count, view(input_base), ms);
+            if first_live == pids.len() {
+                first_live = j;
+            }
+            if (9223372036854775807 < pids[j]) || (pipes[j] == 0) {
+                if pipes[j] != 0 {
+                    host::close(pipes[j]);
+                }
+                if (9223372036854775807 < pids[j]) || (host::wait(pids[j]) != 0) {
+                    bad = 1;
+                }
+                alive[j] = 0;
+                live_count -= 1;
+                part_done += 1;
+                if cg_prog.enabled {
+                    mut ms: u64 = 0;
+                    now := host::now_ms();
+                    if part_starts[j] < now {
+                        ms = now - part_starts[j];
+                    }
+                    progress_codegen_done(&mut cg_prog, part_cached + part_done, plan.count, view(input_base), ms);
+                }
+                reaped = true;
+            } else if host::ready(pipes[j], 0) == 1 {
+                chunk := host::read_fd(pipes[j], 65536);
+                if chunk.len() == 0 {
+                    host::close(pipes[j]);
+                    if host::wait(pids[j]) != 0 {
+                        bad = 1;
+                    }
+                    alive[j] = 0;
+                    live_count -= 1;
+                    part_done += 1;
+                    if cg_prog.enabled {
+                        mut ms: u64 = 0;
+                        now := host::now_ms();
+                        if part_starts[j] < now {
+                            ms = now - part_starts[j];
+                        }
+                        progress_codegen_done(&mut cg_prog, part_cached + part_done, plan.count, view(input_base), ms);
+                    }
+                    reaped = true;
+                }
+            }
         }
-        waited += 1;
+        if !reaped && (first_live < pids.len()) {
+            host::ready(pipes[first_live], 10);
+        }
     }
     progress_bar_clear(&mut cg_prog);
     jobs::give_all(&mut js);
@@ -3072,14 +3174,16 @@ fn llvm_compile_command<a>(args: (&a u8[][])) -> u64 {
         }
         dest := item(&destinations, q);
         digest := store_hash(view(bytes));
-        if cache_atomic_write(view(dest), view(bytes)) {
+        // Part objects are validated by magic + SHA-256 on every read, so atomic temp+rename
+        // without per-part fsync(2) is crash-safe and avoids dozens of flushes per module.
+        if cache_checked_write(view(dest), view(bytes)) {
             // Strip trailing `.o` and append `.sha`.
             mut sha_dest = u8[];
             if dest.len() >= 2 {
                 push_bytes(&mut sha_dest, view(dest[0..dest.len() - 2]));
             }
             push_bytes(&mut sha_dest, view(".sha"));
-            cache_atomic_write(view(sha_dest), view(digest));
+            cache_checked_write(view(sha_dest), view(digest));
         }
     }
     if thin {
@@ -3134,58 +3238,54 @@ fn memory_budget() -> u64 {
 // by an earlier build in place, so it is removed first.
 // No symbol table (`S`): the link takes every member (--whole-archive), and building one would
 // make llvm-ar read every bitcode member.
+fn ar_push_padded<a, b>(out: (&a mut u8[]), text: &b [u8], width: u64) -> unit {
+    mut n = text.len();
+    if width < n {
+        n = width;
+    }
+    for i in n {
+        out.push(text[i]);
+    }
+    mut pad = n;
+    while pad < width {
+        out.push(32);
+        pad += 1;
+    }
+    return ();
+}
+// Write a deterministic GNU `ar` archive (no symbol table, equivalent to `llvm-ar rcSD`) directly
+// in-process so every release module skips an `llvm-ar` subprocess spawn, double-reading every
+// member, and an extra staging fsync.
 fn thin_archive<a, b>(output: &a [u8], members: (&b u8[][])) -> u64 {
     if members.len() == 0 {
         say(view("grail: refusing to archive zero object members"));
         return 1;
     }
+    mut archive = copy(view("!<arch>\n"));
     for k in members.len() {
-        if !valid_part_object(view(read_if_present(view(item(&members, k))))) {
+        bytes := read_if_present(view(item(&members, k)));
+        if !valid_part_object(view(bytes)) {
             say(view("grail: refusing to archive an empty or invalid object member"));
             return 1;
         }
-    }
-    dir := dirname(output);
-    name := file_name_only(output);
-    base := host::now_us();
-    mut tmp = u8[];
-    for attempt in 10000 {
-        mut tname = copy(view(".tmp."));
-        push_bytes(&mut tname, view(name));
-        tname.push(46);
-        push_bytes(&mut tname, view(decimal(base + attempt)));
-        cand := path_join(view(dir), view(tname));
-        got := host::open(view(cand), 3);
-        if got <= 9223372036854775807 {
-            host::close(got);
-            host::remove(view(cand), 0);
-            tmp = cand;
-            break;
+        mut mname = copy(view("m"));
+        push_bytes(&mut mname, view(decimal(k)));
+        push_bytes(&mut mname, view(".o/"));
+        ar_push_padded(&mut archive, view(mname), 16);
+        ar_push_padded(&mut archive, view("0"), 12);
+        ar_push_padded(&mut archive, view("0"), 6);
+        ar_push_padded(&mut archive, view("0"), 6);
+        ar_push_padded(&mut archive, view("100644"), 8);
+        ar_push_padded(&mut archive, view(decimal(bytes.len())), 10);
+        archive.push(96);
+        archive.push(10);
+        push_bytes(&mut archive, view(bytes));
+        if (bytes.len() & 1) != 0 {
+            archive.push(10);
         }
     }
-    if tmp.len() == 0 {
-        return 1;
-    }
-    mut ar = u8[][tool(view("GRAIL_AR"), view("llvm-ar")), copy(view("rcSD")), tmp.copy()];
-    for k in members.len() {
-        ar.push(item(&members, k));
-    }
-    if host::command(ar) != 0 {
-        host::remove(view(tmp), 0);
-        return 1;
-    }
-    ar_bytes := read_if_present(view(tmp));
-    if !valid_archive_bytes(view(ar_bytes)) {
-        host::remove(view(tmp), 0);
-        say(view("grail: archive validation failed (empty or invalid member)"));
-        return 1;
-    }
-    if 9223372036854775807 < host::open(view(tmp), 4) {
-        host::remove(view(tmp), 0);
-        return 1;
-    }
-    if host::rename(view(tmp), output) != 0 {
-        host::remove(view(tmp), 0);
+    if !cache_checked_write(output, view(archive)) {
+        say(view("grail: failed to write archive"));
         return 1;
     }
     return 0;
@@ -3946,10 +4046,15 @@ fn unit_links<a>(stem: &a [u8]) -> u8[][] {
 }
 // Whether `path` is an archive (`!<arch>`), which is what a release unit is.
 fn is_archive<a>(path: &a [u8]) -> bool {
-    head := host::read_file(path);
+    fd := host::open(path, 0);
+    if 9223372036854775807 < fd {
+        return false;
+    }
+    head := host::read_fd(fd, 8);
+    host::close(fd);
     return (head.len() >= 8) && eq(view(head[0..8]), view("!<arch>\n"));
 }
-// How many ThinLTO backends the link runs: GRAIL_JOBS when it is set, else the processors, at most 8.
+// How many ThinLTO backends the link runs: GRAIL_JOBS when it is set, else host CPUs (up to 32).
 fn thin_jobs() -> u64 {
     asked := host::env(view("GRAIL_JOBS"));
     mut n: u64 = 0;
@@ -3960,8 +4065,8 @@ fn thin_jobs() -> u64 {
     }
     if n == 0 {
         n = host::cpus();
-        if 8 < n {
-            n = 8;
+        if 32 < n {
+            n = 32;
         }
     }
     if n == 0 {
@@ -4002,6 +4107,7 @@ fn link_objects<a, b, d, e, g, k>(
     for i in objects.len() {
         if is_archive(view(item(&objects, i))) {
             thin = true;
+            break;
         }
     }
     if thin {
@@ -5255,13 +5361,14 @@ fn gc_place<a>(order: (&a u64[]), g: u64) -> u64 {
     }
     return at;
 }
-// The cap a build keeps the store under: GRAIL_CACHE_MAX bytes, 2 GiB by default.
+// The cap a build keeps the store under: GRAIL_CACHE_MAX bytes, 8 GiB by default
+// (large multi-hundred-module projects like ab-engine exceed 2 GiB across dev + release caches).
 fn cache_cap() -> u64 {
     asked := host::env(view("GRAIL_CACHE_MAX"));
     if asked.len() != 0 {
         return number_of(view(asked));
     }
-    return 2147483648;
+    return 8589934592;
 }
 // After a build: every GRAIL_CACHE_GC_EVERY-th generation (8 by default) the store is measured and,
 // over the cap, collected - measuring is a walk of the store, so not every build pays it.
