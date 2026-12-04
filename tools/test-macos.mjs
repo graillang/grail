@@ -43,6 +43,7 @@ const libSystem = new Set([
   '_poll', '_read', '_readlink', '_rmdir', '_sched_yield', '_sysconf', '_unlink', '_wait4', '_write',
   // Called by the runtime now that files, processes and the reactor exist (stdutil, reactor).
   '_dup2',
+  '_fsync',
   '_getcwd',
   '_kevent',
   '_kqueue',
