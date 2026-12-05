@@ -7,7 +7,9 @@ statement, and `--no-debug-info` leaves the tables out. `grail build --debug` tu
 off and describes parameters and locals with their types too, so an ordinary debugger can also walk
 a record, read a string and print an enum tag by name. There is no Debug Adapter Protocol server yet
 ([lsp-debugger-profiler.md](lsp-debugger-profiler.md) says what is missing); this page is the tested
-way to debug a binary today.
+way to debug a binary today. For non-interactive, structured-JSON CPU and GPU/SPIR-V debugging
+(crashes, decoded Grail locals, watchpoints, live hang snapshots, BDA shader audits, and AMDGPU
+fault triage), see [agent-debugging.md](agent-debugging.md).
 
 ## The shape of a Grail value in a debugger
 

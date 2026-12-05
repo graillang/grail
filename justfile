@@ -64,6 +64,10 @@ windows-check:
 test *args:
     bun tools/test-native.mjs "$@"
 
+# Agent-first CPU & GPU debugging toolkit (`tools/grail_dbg/` and `tools/grail-dbg`).
+test-dbg:
+    bun tools/test-dbg.mjs
+
 # Authority/capability model: path containment, gated OS access and --deny-ambient-host.
 test-authority:
     bun tools/test-authority.mjs
