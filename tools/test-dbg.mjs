@@ -694,13 +694,15 @@ tr = grail_dbg.triage_gpu_fault(
 print(json.dumps(tr))
 `);
     assert.equal(tr.verdict, 'near_null_bda_fault');
-    assert.equal(tr.fault_count, 2);
+    assert.equal(tr.fault_count, 3);
     assert.equal(tr.faults[0].hub, 'gfxhub');
     assert.equal(tr.faults[0].address, '0x13000');
     assert.equal(tr.faults[0].address_class, 'near_null_bda');
     assert.equal(tr.faults[0].status.client_name, 'TCP');
     assert.equal(tr.faults[0].status.rw, 'read');
     assert.deepEqual(tr.faults[0].status.permission_fault_names, ['page_not_valid', 'read_fault']);
+    assert.equal(tr.faults[2].hub, 'radv');
+    assert.equal(tr.faults[2].address, '0x18000');
     assert.deepEqual(tr.near_null_addresses, ['0x13000', '0x18000', '0x1f000']);
     assert.equal(tr.ring_timeouts.length, 1);
     assert.equal(tr.ring_timeouts[0].ring, 'gfx_0.0.0');
@@ -712,11 +714,43 @@ print(json.dumps(tr))
     assert.ok(idx128 !== -1 && (idx20 === -1 || idx128 < idx20));
   });
 
+  test('7b. triage_gpu_fault decodes standalone RADV stderr fault block', () => {
+    const radvLog = `
+radv: GPUVM fault detected at address 0x00016000.
+GCVM_L2_PROTECTION_FAULT_STATUS: 0x601031
+         CLIENT_ID: (TCP) 0x8
+         MORE_FAULTS: 1
+         WALKER_ERROR: 0
+         PERMISSION_FAULTS: 3
+         MAPPING_ERROR: 0
+         RW: 0
+terrain pool: batch submit failed: status -4
+`;
+    const tr = runPyJson(`
+tr = grail_dbg.triage_gpu_fault(
+    log_text=${JSON.stringify(radvLog)},
+    layout_json=${JSON.stringify(layoutFixture)},
+    spv_files=[${JSON.stringify(spvFixture)}],
+)
+print(json.dumps(tr))
+`);
+    assert.equal(tr.verdict, 'near_null_bda_fault');
+    assert.equal(tr.fault_count, 1);
+    assert.equal(tr.faults[0].hub, 'radv');
+    assert.equal(tr.faults[0].address, '0x16000');
+    assert.equal(tr.faults[0].status.client_name, 'TCP');
+    assert.equal(tr.faults[0].status.client_id, 8);
+    assert.equal(tr.faults[0].status.rw, 'read');
+    assert.equal(tr.faults[0].status.more_faults, true);
+    assert.deepEqual(tr.faults[0].status.permission_fault_names, ['page_not_valid', 'read_fault']);
+    assert.equal(tr.device_lost_events.length, 1);
+  });
+
   // -------------------------------------------------------------------------
   // 8. CLI `--json` round-trip tests via `tools/grail-dbg` & `python3 -m grail_dbg`
   // -------------------------------------------------------------------------
   test('8. CLI --json round-trips via tools/grail-dbg and python3 -m grail_dbg', () => {
-    const syms = JSON.parse(ok([grailDbgCli, 'symbols', debugMembersBin, 'main::show', '--resolve', '--json']).stdout);
+    const syms = JSON.parse(ok([grailDbgCli, '--json', 'symbols', debugMembersBin, 'main::show', '--resolve']).stdout);
     assert.equal(syms.exact, true);
     assert.equal(syms.matches[0].symbol, 'f_main_show');
 

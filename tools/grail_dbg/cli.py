@@ -415,6 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="grail-dbg",
         description="Agent-first CPU & GPU debugging toolkit for Grail binaries and SPIR-V shaders.",
     )
+    p.add_argument("--json", dest="top_json", action="store_true", help="Emit structured JSON output")
     sub = p.add_subparsers(dest="command", required=True)
 
     def _add_json(sp: argparse.ArgumentParser) -> None:
@@ -577,6 +578,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prog_args = []
     parser = build_parser()
     ns = parser.parse_args(cli_args)
+    ns.json = bool(getattr(ns, "json", False) or getattr(ns, "top_json", False))
     ns.prog_args = prog_args
     try:
         return int(ns.func(ns))

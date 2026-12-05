@@ -2171,6 +2171,7 @@ def _match_near_null_candidates(
     near_null_addrs: List[int],
     layout_idx: Dict[str, Dict[str, Any]],
     bda_reports: List[Dict[str, Any]],
+    fault_rws: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Rank struct sizes / BDA strides that plausibly explain near-null page-aligned GPUVM fault addresses."""
     if not near_null_addrs:
@@ -2178,59 +2179,112 @@ def _match_near_null_candidates(
     uniq_addrs = sorted(set(near_null_addrs))
     page_aligned = all((a & 0xFFF) == 0 for a in uniq_addrs)
 
+    def _new_meta(name: str, sz: int, stride: int) -> Dict[str, Any]:
+        return {
+            "struct": name,
+            "size": sz,
+            "stride": stride,
+            "matching_shaders": set(),
+            "unguarded_hits": 0,
+            "unguarded_rw_hits": 0,
+            "unguarded_ops": set(),
+            "origins": set(),
+        }
+
     struct_meta: Dict[str, Dict[str, Any]] = {}
     for name, entry in layout_idx.items():
         sz = entry.get("size")
         if isinstance(sz, int) and sz >= 4:
-            struct_meta[name] = {
-                "struct": name,
-                "size": sz,
-                "stride": sz,
-                "matching_shaders": set(),
-                "unguarded_hits": 0,
-                "origins": set(),
-            }
+            struct_meta[name] = _new_meta(name, sz, sz)
+
+    def _access_reaches_faults(stride_val: Optional[int], const_off: int, acc_size: int) -> bool:
+        if isinstance(stride_val, int) and stride_val >= 4:
+            return True
+        lo = max(0, const_off)
+        hi = lo + max(1, acc_size) - 1
+        for a in uniq_addrs:
+            if page_aligned:
+                if hi >= a and lo <= a + 0xFFF:
+                    return True
+            else:
+                if lo <= a <= hi:
+                    return True
+        return False
+
+    def _op_matches_rw(op_name: str) -> bool:
+        if not fault_rws:
+            return True
+        is_read = op_name == "load" or op_name.startswith("atomic_")
+        is_write = op_name == "store" or op_name.startswith("atomic_")
+        return ("read" in fault_rws and is_read) or ("write" in fault_rws and is_write)
 
     for rep in bda_reports:
         shader_name = os.path.basename(rep.get("path", ""))
+        accesses = rep.get("accesses")
+        if accesses is not None:
+            for acc in accesses:
+                st_val = acc.get("stride")
+                const_off = int(acc.get("const_offset") or 0)
+                acc_size = int(acc.get("access_size") or 4)
+                if not _access_reaches_faults(st_val, const_off, acc_size):
+                    continue
+                pt = acc.get("pointee_type")
+                orig = acc.get("origin") or ""
+                op_name = acc.get("op") or ""
+                is_unguarded = not bool(acc.get("guarded", False))
+                key: Optional[str] = None
+                if pt:
+                    if pt in struct_meta:
+                        key = pt
+                    elif isinstance(st_val, int) and st_val >= 4:
+                        struct_meta[pt] = _new_meta(pt, st_val, st_val)
+                        key = pt
+                elif isinstance(st_val, int) and st_val >= 4:
+                    key = f"stride_{st_val}B"
+                    if key not in struct_meta:
+                        struct_meta[key] = _new_meta(key, st_val, st_val)
+                if key is not None:
+                    rec = struct_meta[key]
+                    rec["matching_shaders"].add(shader_name)
+                    if orig:
+                        rec["origins"].add(orig)
+                    if is_unguarded:
+                        rec["unguarded_hits"] += 1
+                        if op_name:
+                            rec["unguarded_ops"].add(op_name)
+                        if _op_matches_rw(op_name):
+                            rec["unguarded_rw_hits"] += 1
+            continue
+
+        # Fallback for synthetic summary-only reports without per-access records.
         for item in rep.get("summary_by_origin", []):
             unguarded = int(item.get("unguarded", 0))
             orig = item.get("origin") or ""
             ptypes = item.get("pointee_types") or []
-            strides = item.get("strides") or []
+            strides = [s for s in (item.get("strides") or []) if isinstance(s, int) and s >= 4]
+            ops = item.get("ops") or []
+            if not strides and uniq_addrs[0] >= 0x1000:
+                continue
             for pt in ptypes:
-                if pt not in struct_meta:
-                    st_val = strides[0] if strides else None
-                    if st_val and st_val >= 4:
-                        struct_meta[pt] = {
-                            "struct": pt,
-                            "size": st_val,
-                            "stride": st_val,
-                            "matching_shaders": set(),
-                            "unguarded_hits": 0,
-                            "origins": set(),
-                        }
+                if pt not in struct_meta and strides:
+                    struct_meta[pt] = _new_meta(pt, strides[0], strides[0])
                 if pt in struct_meta:
                     struct_meta[pt]["matching_shaders"].add(shader_name)
                     struct_meta[pt]["unguarded_hits"] += unguarded
+                    struct_meta[pt]["unguarded_ops"].update(ops)
+                    if not ops or any(_op_matches_rw(o) for o in ops):
+                        struct_meta[pt]["unguarded_rw_hits"] += unguarded
                     if orig:
                         struct_meta[pt]["origins"].add(orig)
             for st_val in strides:
-                if st_val and st_val >= 4 and not ptypes:
+                if not ptypes:
                     key = f"stride_{st_val}B"
-                    rec = struct_meta.setdefault(
-                        key,
-                        {
-                            "struct": key,
-                            "size": st_val,
-                            "stride": st_val,
-                            "matching_shaders": set(),
-                            "unguarded_hits": 0,
-                            "origins": set(),
-                        },
-                    )
+                    rec = struct_meta.setdefault(key, _new_meta(key, st_val, st_val))
                     rec["matching_shaders"].add(shader_name)
                     rec["unguarded_hits"] += unguarded
+                    rec["unguarded_ops"].update(ops)
+                    if not ops or any(_op_matches_rw(o) for o in ops):
+                        rec["unguarded_rw_hits"] += unguarded
                     if orig:
                         rec["origins"].add(orig)
 
@@ -2252,8 +2306,12 @@ def _match_near_null_candidates(
                 implied.append({"addr": hex(a), "index": a // stride, "rem": a % stride})
 
         score = 0.0
-        if meta["unguarded_hits"] > 0:
-            score += 50.0 + min(30.0, meta["unguarded_hits"] * 5.0)
+        rw_hits = meta["unguarded_rw_hits"]
+        if rw_hits > 0:
+            score += 55.0 + min(30.0, rw_hits * 5.0)
+        elif meta["unguarded_hits"] > 0:
+            # Unguarded indexed access exists, but only in opposite RW direction (e.g. store-only on read fault).
+            score += 20.0 + min(15.0, meta["unguarded_hits"] * 3.0)
         if meta["matching_shaders"]:
             score += 15.0 + min(15.0, len(meta["matching_shaders"]) * 3.0)
         if exact_div == len(uniq_addrs):
@@ -2282,6 +2340,7 @@ def _match_near_null_candidates(
                     "matching_shaders": sorted(meta["matching_shaders"]),
                     "origins": sorted(meta["origins"]),
                     "unguarded_hits": meta["unguarded_hits"],
+                    "unguarded_ops": sorted(meta["unguarded_ops"]),
                 },
             )
         )
@@ -2353,8 +2412,12 @@ def triage_gpu_fault(
     )
     re_status = re.compile(r"GCVM_L2_PROTECTION_FAULT_STATUS\s*:\s*(0x[0-9a-fA-F]+)")
     re_client_line = re.compile(r"Faulty UTCL2 client ID:\s*([A-Za-z0-9_/ ()-]+?)\s*\((0x[0-9a-fA-F]+)\)")
+    re_radv_client_line = re.compile(r"\bCLIENT_ID\s*:\s*\(([^)]+)\)\s*(0x[0-9a-fA-F]+|\d+)")
     re_rw_line = re.compile(r"\bRW\s*:\s*(0x[0-9a-fA-F]+|\d+)")
     re_perm_line = re.compile(r"\bPERMISSION_FAULTS\s*:\s*(0x[0-9a-fA-F]+|\d+)")
+    re_more_line = re.compile(r"\bMORE_FAULTS\s*:\s*(0x[0-9a-fA-F]+|\d+)")
+    re_walker_line = re.compile(r"\bWALKER_ERROR\s*:\s*(0x[0-9a-fA-F]+|\d+)")
+    re_mapping_line = re.compile(r"\bMAPPING_ERROR\s*:\s*(0x[0-9a-fA-F]+|\d+)")
     re_radv_vm = re.compile(r"radv:\s*GPUVM fault detected at address\s+(0x[0-9a-fA-F]+)", re.IGNORECASE)
     re_ring_to = re.compile(
         r"ring\s+(\S+)\s+timeout(?:,\s*signaled seq=(\d+),\s*emitted seq=(\d+))?", re.IGNORECASE
@@ -2430,6 +2493,11 @@ def triage_gpu_fault(
                 cur_fault["status"]["client_name"] = m_cl.group(1).strip()
                 cur_fault["status"]["client_id"] = int(m_cl.group(2), 16)
                 continue
+            m_rcl = re_radv_client_line.search(line)
+            if m_rcl and cur_fault.get("status"):
+                cur_fault["status"]["client_name"] = m_rcl.group(1).strip()
+                cur_fault["status"]["client_id"] = int(m_rcl.group(2), 0)
+                continue
             m_rw = re_rw_line.search(line)
             if m_rw and cur_fault.get("status"):
                 rw_v = int(m_rw.group(1), 0)
@@ -2444,11 +2512,38 @@ def triage_gpu_fault(
                     name for bit, name in _PERM_FAULT_BITS if pm_v & bit
                 ]
                 continue
+            m_mf = re_more_line.search(line)
+            if m_mf and cur_fault.get("status"):
+                cur_fault["status"]["more_faults"] = bool(int(m_mf.group(1), 0))
+                continue
+            m_we = re_walker_line.search(line)
+            if m_we and cur_fault.get("status"):
+                cur_fault["status"]["walker_error"] = int(m_we.group(1), 0)
+                continue
+            m_me = re_mapping_line.search(line)
+            if m_me and cur_fault.get("status"):
+                cur_fault["status"]["mapping_error"] = bool(int(m_me.group(1), 0))
+                continue
 
         m_rv = re_radv_vm.search(line)
         if m_rv:
+            _flush_fault()
             av = int(m_rv.group(1), 16)
             radv_fault_addrs.append(hex(av))
+            cur_fault = {
+                "hub": "radv",
+                "meta": "radv_stderr",
+                "process": None,
+                "pid": None,
+                "thread": None,
+                "tid": None,
+                "address": hex(av),
+                "address_int": av,
+                "address_class": _classify_fault_address(av),
+                "client_raw": None,
+                "status": None,
+            }
+            continue
 
         m_rt = re_ring_to.search(line)
         if m_rt:
@@ -2515,7 +2610,14 @@ def triage_gpu_fault(
                     except Exception:
                         pass
 
-    candidates = _match_near_null_candidates(near_null_addrs, layout_idx, bda_reports)
+    fault_rws = {
+        f["status"]["rw"]
+        for f in faults
+        if isinstance(f.get("status"), dict) and f["status"].get("rw") in ("read", "write")
+    }
+    candidates = _match_near_null_candidates(
+        near_null_addrs, layout_idx, bda_reports, fault_rws=fault_rws or None
+    )
 
     pid_snapshot = None
     if pid is not None:
