@@ -5123,8 +5123,8 @@ fn gc_size<a>(path: &a [u8]) -> u64 {
     }
     return 0;
 }
-// A small table from an entry's name to its newest generation.
-fn gc_slot<a, b>(slots: (&a u64[]), names: (&b u8[][]), name: &b [u8]) -> u64 {
+// A small table from an entry's name to its newest generation (or index + 1).
+fn gc_slot<a, b, c>(slots: (&a u64[]), names: (&b u8[][]), name: &c [u8]) -> u64 {
     mut h: u64 = 14695981039346656037;
     for i in name.len() {
         h = wrapping_mul(h ^ u64(name[i]), 1099511628211);
@@ -5138,6 +5138,21 @@ fn gc_slot<a, b>(slots: (&a u64[]), names: (&b u8[][]), name: &b [u8]) -> u64 {
         at = (at + 1) & mask;
     }
     return at;
+}
+fn gc_zero_slots(cap: u64) -> u64[] {
+    mut slots = u64[];
+    for i in cap {
+        slots.push(0);
+    }
+    return slots;
+}
+fn gc_rehash<a>(cap: u64, names: (&a u8[][])) -> u64[] {
+    mut slots = gc_zero_slots(cap);
+    for i in names.len() {
+        at := gc_slot(&slots, names, view(names[i]));
+        slots[at] = i + 1;
+    }
+    return slots;
 }
 // A file's bytes, or nothing when it has gone. Every build on the machine shares the store, and
 // another build's collection folds the use lists - removing each list it read - and evicts records
@@ -5165,10 +5180,7 @@ fn cache_gc<a>(root: &a [u8], cap: u64) -> u64[] {
     fn_dir := fn_store(view(root));
     used_dir := path_join(view(fn_dir), view("used"));
     // The newest use of every per-function entry.
-    mut slots = u64[];
-    for i in 65536 {
-        slots.push(0);
-    }
+    mut slots = gc_zero_slots(4096);
     mut names = u8[][];
     mut gens = u64[];
     if host::exists(view(used_dir)) != 0 {
@@ -5183,8 +5195,8 @@ fn cache_gc<a>(root: &a [u8], cap: u64) -> u64[] {
                 }
                 g := number_of(view(item(&w, 0)));
                 name := item(&w, 1);
-                if slots.len() < names.len() * 2 {
-                    break;
+                if slots.len() <= names.len() * 2 {
+                    slots = gc_rehash(slots.len() * 2, &names);
                 }
                 at := gc_slot(&slots, &names, view(name));
                 if slots[at] == 0 {
@@ -5270,6 +5282,52 @@ fn cache_gc<a>(root: &a [u8], cap: u64) -> u64[] {
                 order.insert(gc_place(&order, g), g);
             }
         }
+        // Index every blob once and count how many surviving map records name it.
+        mut blob_cap: u64 = 1024;
+        while blob_cap <= blob_names.len() * 2 {
+            blob_cap = blob_cap * 2;
+        }
+        blob_slots := gc_rehash(blob_cap, &blob_names);
+        mut blob_refs = u64[];
+        for b in blob_names.len() {
+            blob_refs.push(0);
+        }
+        mut entry_ref_start = u64[];
+        mut entry_ref_len = u64[];
+        mut entry_refs = u64[];
+        for i in entries.len() {
+            start := entry_refs.len();
+            if entries[i].used.len() != 0 {
+                text := read_if_present(view(entries[i].path));
+                mut run = 0;
+                for x in text.len() {
+                    if hex_byte(text[x]) {
+                        run += 1;
+                    } else {
+                        run = 0;
+                    }
+                    if run == 64 {
+                        at := gc_slot(&blob_slots, &blob_names, view(text[x + 1 - 64..x + 1]));
+                        if blob_slots[at] != 0 {
+                            b := blob_slots[at] - 1;
+                            entry_refs.push(b);
+                            blob_refs[b] += 1;
+                        }
+                    }
+                }
+            }
+            entry_ref_start.push(start);
+            entry_ref_len.push(entry_refs.len() - start);
+        }
+        // Drop any blobs already orphaned before evicting live entries.
+        for b in blob_names.len() {
+            if (blob_sizes[b] != 0) && (blob_refs[b] == 0) {
+                host::remove(view(path_join(view(blobs), view(blob_names[b]))), 0);
+                total -= blob_sizes[b];
+                blob_sizes[b] = 0;
+                evicted += 1;
+            }
+        }
         mut live = entries.len();
         mut gone = u64[];
         for i in entries.len() {
@@ -5289,52 +5347,35 @@ fn cache_gc<a>(root: &a [u8], cap: u64) -> u64[] {
                     total -= entries[i].size;
                     evicted += 1;
                     live -= 1;
-                }
-            }
-            // The blobs no remaining record names go too.
-            mut referenced = u8[];
-            for i in entries.len() {
-                if (gone[i] == 0) && (entries[i].used.len() != 0) {
-                    text := read_if_present(view(entries[i].path));
-                    mut run = 0;
-                    for x in text.len() {
-                        if hex_byte(text[x]) {
-                            run += 1;
-                        } else {
-                            run = 0;
-                        }
-                        if run == 64 {
-                            for y in 64 {
-                                referenced.push(text[x + 1 - 64 + y]);
-                            }
-                            referenced.push(10);
+                    // The blobs no remaining record names go too.
+                    ref_start := entry_ref_start[i];
+                    for r in entry_ref_len[i] {
+                        b := entry_refs[ref_start + r];
+                        blob_refs[b] -= 1;
+                        if (blob_refs[b] == 0) && (blob_sizes[b] != 0) {
+                            host::remove(view(path_join(view(blobs), view(blob_names[b]))), 0);
+                            total -= blob_sizes[b];
+                            blob_sizes[b] = 0;
+                            evicted += 1;
                         }
                     }
-                }
-            }
-            for b in blob_names.len() {
-                if (blob_sizes[b] != 0) && !cache_contains(view(referenced), view(blob_names[b])) {
-                    host::remove(view(path_join(view(blobs), view(blob_names[b]))), 0);
-                    total -= blob_sizes[b];
-                    blob_sizes[b] = 0;
-                    evicted += 1;
                 }
             }
         }
     }
     // One use list in place of many: the newest generation of every entry still in the store.
     if host::exists(view(used_dir)) != 0 {
-        mut folded = u8[];
-        for i in names.len() {
-            if host::exists(view(path_join(view(fn_dir), view(names[i])))) != 0 {
-                folded = cat(view(folded), view(decimal(gens[i])));
-                folded.push(32);
-                folded = cat(view(folded), view(names[i]));
-                folded.push(10);
-            }
-        }
         old := host::list_dir(view(used_dir));
-        if 1 < old.len() {
+        if (1 < old.len()) || ((evicted != 0) && (old.len() != 0)) {
+            mut folded = u8[];
+            for i in names.len() {
+                if host::exists(view(path_join(view(fn_dir), view(names[i])))) != 0 {
+                    cache_decimal(&mut folded, gens[i]);
+                    folded.push(32);
+                    push_bytes(&mut folded, view(names[i]));
+                    folded.push(10);
+                }
+            }
             dest := path_join(view(used_dir), view("folded"));
             if cache_atomic_write(view(dest), view(folded)) {
                 for l in old.len() {
@@ -5478,7 +5519,8 @@ fn cache_command<a>(args: (&a u8[][])) -> u64 {
     for t in targets.len() {
         root := path_join(view(base), view(item(&targets, t)));
         now := cache_generation(view(root));
-        mut live = u8[];
+        mut live_slots = gc_zero_slots(4096);
+        mut live_names = u8[][];
         kinds := u8[][copy(view("prog")), copy(view("lnk")), copy(view("mod")), copy(view("unit")), copy(view("check"))];
         for k in kinds.len() {
             dir := path_join(view(path_join(view(root), view("map"))), view(item(&kinds, k)));
@@ -5518,10 +5560,14 @@ fn cache_command<a>(args: (&a u8[][])) -> u64 {
                         run = 0;
                     }
                     if run == 64 {
-                        for j in 64 {
-                            live.push(text[i + 1 - 64 + j]);
+                        if live_slots.len() <= live_names.len() * 2 {
+                            live_slots = gc_rehash(live_slots.len() * 2, &live_names);
                         }
-                        live.push(10);
+                        at := gc_slot(&live_slots, &live_names, view(text[i + 1 - 64..i + 1]));
+                        if live_slots[at] == 0 {
+                            live_names.push(text[i + 1 - 64..i + 1].copy());
+                            live_slots[at] = live_names.len();
+                        }
                     }
                 }
             }
@@ -5535,7 +5581,8 @@ fn cache_command<a>(args: (&a u8[][])) -> u64 {
                     host::remove(view(path_join(view(blobs), view(name))), 0);
                     continue;
                 }
-                if cache_contains(view(live), view(name)) {
+                at := gc_slot(&live_slots, &live_names, view(name));
+                if live_slots[at] != 0 {
                     blobs_kept += 1;
                 } else {
                     host::remove(view(path_join(view(blobs), view(name))), 0);

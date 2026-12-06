@@ -1276,6 +1276,40 @@ function proveGc() {
   assert.ok(readFileSync(join(dir, 'target/gc')).equals(image), 'the warm build after GC is not the image a build from an empty store writes');
   // f7(500) with the last edit: 525 / 3 / 3 = 58; f3(9) = 12.
   assert.equal(spawnSync(join(dir, 'target/gc'), [], { encoding: 'utf8' }).stdout, '70\n', 'the warm build after GC prints the wrong answer');
+
+  // Regression: folding >32,768 fn/used entries must dynamically grow the recency hash table and
+  // build `folded` in linear time rather than O(N^2) byte copying or silently truncating at 32,768.
+  {
+    const scaleStore = join(dir, 'scale-store');
+    const targetDir = readdirSync(store).find(name => existsSync(join(store, name, 'generation')));
+    assert.ok(targetDir, 'expected a target directory in the GC store');
+    const fnDir = join(scaleStore, targetDir, 'fn');
+    const usedDir = join(fnDir, 'used');
+    mkdirSync(usedDir, { recursive: true });
+    writeFileSync(join(scaleStore, targetDir, 'generation'), '40000\n');
+    const baseLines = [];
+    const extraLines = [];
+    const count = 36000;
+    for (let i = 0; i < count; i += 1) {
+      const name = 'f' + String(i).padStart(63, '0');
+      writeFileSync(join(fnDir, name), '');
+      baseLines.push(`${10 + (i % 100)} ${name}`);
+      if (i >= count - 100) extraLines.push(`${2000 + i} ${name}`);
+    }
+    writeFileSync(join(usedDir, 'folded'), `${baseLines.join('\n')}\n`);
+    writeFileSync(join(usedDir, 'extra'), `${extraLines.join('\n')}\n`);
+    const started = Date.now();
+    const scaleGc = spawnSync(compiler, ['cache', 'gc'], { cwd: dir, encoding: 'utf8', env: { ...process.env, GRAIL_CACHE_DIR: scaleStore }, timeout: 30_000 });
+    const elapsedMs = Date.now() - started;
+    assert.equal(scaleGc.status, 0, `large-store grail cache gc failed\n${scaleGc.stdout}${scaleGc.stderr}`);
+    assert.ok(elapsedMs < 10_000, `folding ${count} fn/used entries took ${elapsedMs}ms (expected linear time)`);
+    assert.equal(existsSync(join(usedDir, 'extra')), false, 'extra fn/used file must be removed after folding');
+    const foldedLines = readFileSync(join(usedDir, 'folded'), 'utf8').trim().split('\n');
+    assert.equal(foldedLines.length, count, `folded fn/used must retain all ${count} entries, got ${foldedLines.length}`);
+    const lastName = 'f' + String(count - 1).padStart(63, '0');
+    assert.ok(foldedLines.includes(`${2000 + count - 1} ${lastName}`), 'entries past the old 32,768 table ceiling must retain their newest generation');
+    rmSync(scaleStore, { recursive: true, force: true });
+  }
   return { coldBytes, cap, largest, evictions };
 }
 
