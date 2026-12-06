@@ -44,6 +44,7 @@ use asm_x86;
 // it. Every `== 0` on a type id means u64 and only u64; every "is there a type?" is
 // `== NO_TYPE`, and an accessor refuses a sentinel rather than indexing the table with it.
 const NO_TYPE: u64 = 18446744073709551615;
+const STATIC_REGION: u64 = 18446744073709551614;
 // Two more values above the id space are pseudo-types, not ids: a compile-time target tag such as
 // `.windows` (ct_tag_ty), and a constant whose value a compile-time call has not produced yet
 // (ct_pending). Neither is ever an index into `c.types`.
@@ -6765,15 +6766,20 @@ fn call_bonds<a>(
             }
         }
     }
-    if ty_kind(&mut c, result.ty) == 7 {
-        stored_source(&mut c, result.t, result.ty);
-        if target_of(&mut c, result.t) == 0 {
-            fail(&mut c, view("reference result has no declared frame source"));
-        }
-    }
     k := ty_kind(&mut c, result.ty);
     if (k == 5) || (k == 7) || (k == 27) {
         stored_source(&mut c, result.t, result.ty);
+        if !has_bonds(&mut c, holder) && (ty_mode(&mut c, result.ty) == 0) {
+            // Callee returns a shared borrow without borrowing any input (validated by
+            // validate_return to be static data).
+            static_src := add_external_capture(&mut c, holder, STATIC_REGION, 0);
+            if (k == 7) && (target_of(&mut c, result.t) == 0) {
+                set_target(&mut c, result.t, static_src, result.t + 1);
+            }
+        }
+        if (k == 7) && (target_of(&mut c, result.t) == 0) {
+            fail(&mut c, view("reference result has no declared frame source"));
+        }
         if !has_bonds(&mut c, holder) {
             fail(&mut c, view("borrowed result has no declared input source"));
         }
@@ -6810,7 +6816,7 @@ fn check_writeback<a>(c: (&a mut C), destination: u64, ty: u64, source: u64) -> 
                     mut l = &c.check.loans[loan - 1];
                     source := l.source;
                     mut r = region_of(&mut c, source);
-                    if r != 18446744073709551615 {
+                    if (r != 18446744073709551615) && (r != STATIC_REGION) {
                         if r != 0 {
                             fail(
                                 &mut c,
@@ -6837,7 +6843,7 @@ fn check_writeback<a>(c: (&a mut C), destination: u64, ty: u64, source: u64) -> 
                 mut l = &c.check.loans[loan - 1];
                 origin := l.source;
                 mut r = region_of(&mut c, origin);
-                if r != 18446744073709551615 {
+                if (r != 18446744073709551615) && (r != STATIC_REGION) {
                     mut found = 0;
                     for j in allowed.len() {
                         if allowed[j] == r {
@@ -6861,7 +6867,7 @@ fn check_writeback<a>(c: (&a mut C), destination: u64, ty: u64, source: u64) -> 
 }
 fn seed_storage<a>(c: (&a mut C), storage: u64, ty: u64) -> unit {
     region := region_of(&mut c, storage);
-    if (region == 0) || (region == 18446744073709551615) {
+    if (region == 0) || (region == 18446744073709551615) || (region == STATIC_REGION) {
         return ();
     }
     for i in c.bonds.len() {
@@ -7825,7 +7831,7 @@ fn validate_return<a>(c: (&a mut C), v: Val) -> unit {
                         allowed = 1;
                     }
                 }
-                if region != 18446744073709551615 {
+                if (region != 18446744073709551615) && (region != STATIC_REGION) {
                     if (region == 0) || (allowed == 0) {
                         pointer_escape(&mut c, loan);
                         fail(&mut c, view("returned borrow escapes its declared input lifetime"));
@@ -36154,7 +36160,6 @@ fn static_literal_view<a>(c: (&a mut C)) -> Val {
     bytes := decode_literal(&mut c, c.pos);
     advance(&mut c);
     data := label(&mut c);
-    text := label(&mut c);
     desc := label(&mut c);
     if c.plat == 1 {
         o(&mut c, view(".pushsection __DATA,__const\n"));
@@ -36171,6 +36176,47 @@ fn static_literal_view<a>(c: (&a mut C)) -> Val {
         c.out.push(10);
     }
     o(&mut c, view(".byte 0\n.p2align 4\n.quad 0\n.quad 2\n"));
+    mark(&mut c, desc);
+    o(&mut c, view(".quad "));
+    lname(&mut c, data);
+    o(&mut c, view("\n.quad "));
+    on(&mut c, bytes.len());
+    o(&mut c, view("\n.popsection\nleaq "));
+    lname(&mut c, desc);
+    o(&mut c, view("(%rip),%rax\n"));
+    slot := save(&mut c);
+    ty := intern_full(&mut c, 5, 0, 0, u64[]);
+    own(&mut c, slot, ty);
+    if c.raw == 0 {
+        holder := place_of(&mut c, slot);
+        add_external_capture(&mut c, holder, STATIC_REGION, 0);
+    }
+    return val(slot, ty);
+}
+// `&"literal"` without heap allocation: emits the bytes, static `string` object, and an 8-byte
+// cell pointing to it in read-only static storage, returning a `&string` with static lifetime.
+fn static_literal_string_ref<a>(c: (&a mut C)) -> Val {
+    bytes := decode_literal(&mut c, c.pos);
+    if !utf8_well_formed(&bytes) {
+        return borrow_temporary(&mut c, 0);
+    }
+    advance(&mut c);
+    data := label(&mut c);
+    text := label(&mut c);
+    cell := label(&mut c);
+    if c.plat == 1 {
+        o(&mut c, view(".pushsection __DATA,__const\n"));
+    } else {
+        o(&mut c, view(".pushsection .rodata\n"));
+    }
+    o(&mut c, view(".p2align 4\n.quad 0\n.quad 2\n"));
+    mark(&mut c, data);
+    for i in bytes.len() {
+        o(&mut c, view(".byte "));
+        on(&mut c, bytes[i]);
+        c.out.push(10);
+    }
+    o(&mut c, view(".byte 0\n.p2align 4\n.quad 0\n.quad 2\n"));
     mark(&mut c, text);
     o(&mut c, view(".quad "));
     lname(&mut c, data);
@@ -36178,33 +36224,22 @@ fn static_literal_view<a>(c: (&a mut C)) -> Val {
     on(&mut c, bytes.len());
     o(&mut c, view("\n.quad "));
     on(&mut c, bytes.len());
-    o(&mut c, view("\n.p2align 4\n.quad 0\n.quad 2\n"));
-    mark(&mut c, desc);
+    o(&mut c, view("\n.p2align 3\n"));
+    mark(&mut c, cell);
     o(&mut c, view(".quad "));
-    lname(&mut c, data);
-    o(&mut c, view("\n.quad "));
-    on(&mut c, bytes.len());
-    o(&mut c, view("\n.popsection\nleaq "));
     lname(&mut c, text);
-    o(&mut c, view("(%rip),%rax\n"));
-    source := save(&mut c);
-    own(&mut c, source, 3);
-    // The string is a read-only static object: it is still a checked place the view is bonded to,
-    // but it carries no drop flag, so releasing it below ends the place and emits no drop call (on a
-    // static block that call did nothing, and every `view("...")` made one: millions in a check).
-    k := resource(&mut c, source);
-    if k != 0 {
-        exchange(&mut c.resources[k - 1].flag, 0);
-    }
-    o(&mut c, view("leaq "));
-    lname(&mut c, desc);
+    o(&mut c, view("\n.popsection\nleaq "));
+    lname(&mut c, cell);
     o(&mut c, view("(%rip),%rax\n"));
     slot := save(&mut c);
-    ty := intern_full(&mut c, 5, 0, 0, u64[]);
-    own(&mut c, slot, ty);
-    view_bonds(&mut c, slot, source, 0, false);
-    release_temporary(&mut c, source);
-    return val(slot, ty);
+    rty := reference_type(&mut c, 3, 0);
+    own(&mut c, slot, rty);
+    if c.raw == 0 {
+        holder := place_of(&mut c, slot);
+        source := add_external_capture(&mut c, holder, STATIC_REGION, 0);
+        set_target(&mut c, slot, source, slot + 1);
+    }
+    return val(slot, rty);
 }
 // `cstr("literal")`: a pointer to NUL-terminated bytes in read-only static storage. The
 // literal must end in NUL itself (`"name\0"`), which is checked now rather than at run time.
@@ -38967,8 +39002,11 @@ fn call<a, b, d>(c: (&a mut C), m: &b [u8], name: &d [u8]) -> Val {
             } else if reborrow != 0 {
                 v = place(&mut c, reborrow - 1, 0);
             } else if (argi < count) && (c.raw == 0) && string_literal_for_ref(&mut c, c.params[template_first + argi]) {
-                // `greet("hi")` for `fn greet(s: &string)`: the literal is borrowed, as `&"hi"` is.
-                v = borrow_temporary(&mut c, 0);
+                // `greet("hi")` for `fn greet(s: &string)`: static zero-alloc `&string`.
+                v = static_literal_string_ref(&mut c);
+            } else if (argi < count) && (c.raw == 0) && string_literal_for_view(&mut c, c.params[template_first + argi]) {
+                // `f("hi")` for `fn f(s: &[u8])`: static zero-alloc `&[u8]`.
+                v = static_literal_view(&mut c);
             } else {
                 v = expr_expected(&mut c, 0, context);
             }
@@ -42412,10 +42450,14 @@ fn is_hex_digit(d: u64) -> bool {
 // escape is a compile error rather than being kept as literal text.
 fn decode_literal<a>(c: (&a mut C), p: u64) -> u8[] {
     t := &c.toks[p];
+    is_bytes := t.kind == 7;
     st := t.start;
     en := t.end;
     mut out = u8[];
     mut i = st + 1;
+    if is_bytes {
+        i = st + 2;
+    }
     while i < en - 1 {
         b := c.src[i];
         if b != 92 {
@@ -42451,7 +42493,7 @@ fn decode_literal<a>(c: (&a mut C), p: u64) -> u8[] {
                 fail(&mut c, view("\\x escape needs two hex digits"));
             }
             v := hex(c.src[i + 1]) * 16 + hex(c.src[i + 2]);
-            if 127 < v {
+            if !is_bytes && (127 < v) {
                 fail(&mut c, view("\\x escape above \\x7F would make invalid UTF-8; use \\u{...}"));
             }
             out.push(v);
@@ -42459,6 +42501,9 @@ fn decode_literal<a>(c: (&a mut C), p: u64) -> u8[] {
             done = 1;
         }
         if e == 117 {
+            if is_bytes {
+                fail(&mut c, view("\\u{...} escape is not allowed in byte string literal; use \\xNN"));
+            }
             if c.src[i + 1] != 123 {
                 fail(&mut c, view("\\u escape needs braces: \\u{...}"));
             }
@@ -51096,6 +51141,12 @@ fn reference_borrow<a>(c: (&a mut C), write: u64) -> Val {
             }
         }
     }
+    if (c.raw == 0) && (write == 0) && (kind(&mut c) == 3) {
+        after := kind_at(&mut c, c.pos + 1);
+        if (after != 46) && (after != 91) && (after != 33) && (after != 63) && (after != 40) {
+            return static_literal_string_ref(&mut c);
+        }
+    }
     if !borrow_place_ahead(&mut c) {
         return borrow_temporary(&mut c, write);
     }
@@ -52368,7 +52419,23 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         expect(&mut c, view(")"));
         return v;
     }
-    if k == 3 {
+    if (k == 3) || (k == 7) {
+        if (c.raw == 0) && (kind_at(&mut c, c.pos + 1) == 46) && is_at(&mut c, c.pos + 2, view("copy"))
+            && (kind_at(&mut c, c.pos + 3) == 40) && (kind_at(&mut c, c.pos + 4) == 41) {
+            bytes := decode_literal(&mut c, c.pos);
+            advance(&mut c);
+            advance(&mut c);
+            advance(&mut c);
+            advance(&mut c);
+            advance(&mut c);
+            ptr := rodata_bytes(&mut c, &bytes);
+            n := imm(&mut c, bytes.len());
+            t := invoke(&mut c, view("rt_bytes_from"), two(ptr, n));
+            return own(&mut c, t, 2);
+        }
+        if k == 7 {
+            return static_literal_view(&mut c);
+        }
         return string_lit(&mut c);
     }
     if k == 5 {
@@ -54657,16 +54724,25 @@ fn expr<a>(c: (&a mut C), min: u64) -> Val {
 }
 // A lone string literal (`"hi"` then `,`, `)` or `;`) where a shared `&string` is expected: it is
 // borrowed as `&"hi"` would be, its temporary held to the end of the block.
-fn string_literal_for_ref<a>(c: (&a mut C), expected: u64) -> bool {
+fn standalone_string_literal<a>(c: (&a mut C)) -> bool {
     if kind(&mut c) != 3 {
         return false;
     }
     after := kind_at(&mut c, c.pos + 1);
-    if (after != 44) && (after != 41) && (after != 59) {
+    return (after != 46) && (after != 91) && (after != 43) && (after != 33) && (after != 63) && (after != 40);
+}
+fn string_literal_for_ref<a>(c: (&a mut C), expected: u64) -> bool {
+    if !standalone_string_literal(&mut c) || !is_type_id(expected) {
         return false;
     }
     return (ty_kind(&mut c, expected) == 7) && (ty_mode(&mut c, expected) == 0)
-        && ((ty_kind(&mut c, ty_arg(&mut c, expected)) == 3) || (ty_kind(&mut c, ty_arg(&mut c, expected)) == 4));
+        && (ty_kind(&mut c, ty_arg(&mut c, expected)) == 4);
+}
+fn string_literal_for_view<a>(c: (&a mut C), expected: u64) -> bool {
+    if !standalone_string_literal(&mut c) || !is_type_id(expected) {
+        return false;
+    }
+    return (ty_kind(&mut c, expected) == 5) && (ty_mode(&mut c, expected) == 0);
 }
 // `[T; N]` followed by `[`, where `T` names a type (a built-in one, a record, an alias) and not a
 // value: a vector literal headed by an array type. `[x; 3][1]` with `x` a binding or a constant is a
@@ -54719,7 +54795,14 @@ fn call_result_before<a>(c: (&a mut C), close: u64) -> bool {
 fn expr_expected<a>(c: (&a mut C), min: u64, expected: u64) -> Val {
     lstart := c.pos;
     if (c.raw == 0) && (expected != NO_TYPE) && (expected != 0) && string_literal_for_ref(&mut c, expected) {
-        return borrow_temporary(&mut c, 0);
+        return static_literal_string_ref(&mut c);
+    }
+    if (c.raw == 0) && (expected != NO_TYPE) && (expected != 0) && string_literal_for_view(&mut c, expected) {
+        return static_literal_view(&mut c);
+    }
+    if (c.raw == 0) && (min <= 5) && (kind(&mut c) == 3) && is_comparison(kind_at(&mut c, c.pos + 1)) {
+        first := static_literal_view(&mut c);
+        return expr_rest(&mut c, min, expected, lstart, first);
     }
     if closure_at(&mut c, c.pos) {
         if expected != NO_TYPE {
@@ -54995,6 +55078,9 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                             if (c.raw == 0) && ((k == 258) || (k == 259)) && (ty != 0) && is_type_id(ty)
                                 && (is_option_storage(&mut c, ty) || is_array(&mut c, ty) || is_f32(&mut c, ty)) {
                                 rexpected = ty;
+                            }
+                            if (c.raw == 0) && is_comparison(k) && is_text(&mut c, ty) {
+                                rexpected = view_type_of(&mut c);
                             }
                             // `x == None` / `x != None` on an optional reads its tag, as a `match` does: no
                             // None is built, so an optional reference (`&T?`) needs no source for one.
@@ -55754,7 +55840,11 @@ fn value_block<a>(c: (&a mut C), sink: u64, hint: u64, hint_at: u64, slot: u64) 
 fn block_value<a>(c: (&a mut C), expected: u64) -> Val {
     at := c.pos;
     slot := fresh(&mut c);
-    ty := value_block(&mut c, 3, expected, 0, slot);
+    mut block_hint = expected;
+    if (block_hint != NO_TYPE) && contains_borrow(&mut c, block_hint, 0) {
+        block_hint = NO_TYPE;
+    }
+    ty := value_block(&mut c, 3, block_hint, 0, slot);
     if ty == NO_TYPE {
         diag_help(&mut c, view("end the block with its value: an expression written without `;`"));
         fail_at(&mut c, at, view("this block has no value"));
@@ -57360,7 +57450,11 @@ fn match_value<a>(c: (&a mut C), expected: u64) -> Val {
     exchange(&mut c.arm_value, 1);
     exchange(&mut c.arm_slot, slot);
     exchange(&mut c.arm_ty, NO_TYPE);
-    exchange(&mut c.arm_hint, expected);
+    mut match_hint = expected;
+    if (match_hint != NO_TYPE) && contains_borrow(&mut c, match_hint, 0) {
+        match_hint = NO_TYPE;
+    }
+    exchange(&mut c.arm_hint, match_hint);
     exchange(&mut c.arm_at, 0);
     old_tail := exchange(&mut c.arm_tail, 0);
     match_statement(&mut c);
@@ -57610,7 +57704,11 @@ fn if_value<a>(c: (&a mut C), hint: u64, hint_at: u64, into: u64) -> Val {
     before := ownership::snapshot(&c.check);
     pv_ir_pending(&mut c, &conds);
     then_at := c.pos;
-    mut ty = if_arm(&mut c, hint, hint_at, slot);
+    mut arm_hint = hint;
+    if (arm_hint != NO_TYPE) && contains_borrow(&mut c, arm_hint, 0) {
+        arm_hint = NO_TYPE;
+    }
+    mut ty = if_arm(&mut c, arm_hint, hint_at, slot);
     yt := c.terminated;
     yes := ownership::snapshot(&c.check);
     jump(&mut c, view("jmp"), end);
