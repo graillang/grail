@@ -2008,11 +2008,8 @@
     "files": [
       "tests/std/inherent_shared_slice_mut_receiver.grl"
     ],
-    "reject": true,
-    "diagnostic": [
-      "method takes a shared receiver but got a mutable reference"
-    ],
-    "note": "a `&self` method is refused on a `&mut [T]`: the two slice types differ in mode"
+    "note": "a `&mut [T]` receiver downgrades cleanly to `&[T]` for a shared `&self` inherent method",
+    "stdout": "2\n"
   },
   {
     "name": "receiver-outside-impl",
@@ -10341,7 +10338,7 @@
     "reject": true,
     "diagnostic": [
       "`s` is moved out of it, so a second iteration would use a moved value",
-      "help: copy it (`s.copy()`), borrow it (`view(s)`), or move it before the loop"
+      "help: copy it (`s.copy()`), borrow it (`&s`), or move it before the loop"
     ],
     "note": "the loop-backedge refusal names the value the second iteration would use, and the three ways out"
   },
@@ -20124,9 +20121,8 @@
   {
     "name": "vec-iter-mut-slice-receiver",
     "source": "fn bump(xs: &mut [u64]) -> u64 {\n    return xs.iter().count();\n}\nfn main() {\n    mut v = u64[1, 2, 3];\n    println(bump(&mut v[0.. 3]));\n}\n",
-    "reject": true,
-    "diagnostic": "method takes a shared receiver but got a mutable reference",
-    "note": "a `&mut [T]` does not pass as the `&[T]` receiver `iter` takes (the slice receiver rule); `xs[:].iter()` reads it"
+    "note": "a `&mut [T]` receiver downgrades cleanly to `&[T]` for `.iter()`",
+    "stdout": "3\n"
   },
   {
     "name": "iter-filter-over-reference-items",
@@ -21701,5 +21697,23 @@
     "source": "fn main() { _ := b\"\\u{41}\"; }\n",
     "reject": true,
     "stderr": "\\u{...} escape is not allowed in byte string literal"
+  },
+  {
+    "name": "ref-slice-reborrow-downgrade-ergonomics",
+    "source": "module ref_slice_1b;\nuse strings;\n\nfn read_u8s(s: &[u8]) -> u64 { return s.len(); }\nfn write_u8s(m: &mut [u8]) { if m.len() > 0 { m[0] = 90; } }\nfn read_two(a: &[u8], b: &[u8]) -> u64 { return a.len() + b.len(); }\n\nfn gen_slice<T>(s: &[T]) -> u64 { return s.len(); }\nfn gen_ref<T>(r: &T) -> u64 { return 1; }\nfn gen_id<T>(x: T) -> T { return x; }\n\nfn read_f32s(s: &[f32]) -> f32 { return s[0] + s[1]; }\nfn read_arr(p: &[f32; 3]) -> f32 { return p[0] + p[1] + p[2]; }\nfn sum_u64s(s: &[u64]) -> u64 { mut t = 0; for x in s { t += *x; } return t; }\nfn inc_u64s(m: &mut [u64]) { if m.len() > 0 { m[0] += 1; } }\n\ninterface Measurable {\n    fn measure(&self) -> u64;\n    fn bump(&mut self);\n}\nstruct Counter { n: u64 }\nimpl Measurable for Counter {\n    fn measure(&self) -> u64 { return self.n; }\n    fn bump(&mut self) { self.n += 1; }\n}\nfn read_dyn(d: &dyn Measurable) -> u64 { return d.measure(); }\nfn use_mut_dyn(d: &mut dyn Measurable) -> u64 {\n    a := d.measure();\n    b := read_dyn(d);\n    d.bump();\n    c := read_dyn(d);\n    return a + b + c;\n}\n\nstruct Pair<a> {\n    a: &a [u8],\n    b: &a [u8]\n}\n\nfn pass_mut_view_nonmut(m: &mut [u8]) -> u64 {\n    // non-mut m: &mut [u8] passed to &mut [u8], &[u8], &m, &mut m, and shared methods\n    write_u8s(m);\n    write_u8s(&mut m);\n    n1 := read_u8s(m);\n    n2 := read_two(m, m);\n    r := &m;\n    n3 := read_u8s(r);\n    t := m.trim();\n    return n1 + n2 + n3 + t.len();\n}\n\nfn pass_mut_slice_nonmut(m: &mut [u64]) -> u64 {\n    inc_u64s(m);\n    inc_u64s(m);\n    s1 := sum_u64s(m);\n    s2 := sum_u64s(m);\n    return s1 + s2;\n}\n\nfn main() {\n    // 1. Local typed ref/slice bindings (no function lifetimes!)\n    mut buf = b\"hello\".copy();\n    s: &[u8] = &buf;\n    assert(read_u8s(s) == 5);\n    assert(read_u8s(s) == 5);\n\n    // 2. Shared &[u8] copyable in non-call positions (:=, struct fields, s.field)\n    s2 := s;\n    p := Pair { a: s, b: s2 };\n    p1 := p.a;\n    p2 := p.b;\n    assert(p1 == b\"hello\" && p2 == b\"hello\");\n\n    // 3. Mutable byte slicing &mut b[..] and &mut b[lo..hi]\n    m: &mut [u8] = &mut buf[..];\n    m[1] = 69;\n    sub := &mut buf[2..4];\n    sub[0] = 76;\n    assert(buf == b\"hELlo\");\n\n    // 4. Non-mut &mut [u8] reborrow, downgrade, &m, &mut m, method downgrade\n    mut buf2 = b\" abc \".copy();\n    mv := &mut buf2[..];\n    res := pass_mut_view_nonmut(mv);\n    assert(buf2[0] == 90);\n    assert(res > 0);\n\n    // 5. &mut [T] auto-reborrow & downgrade to &[T]\n    mut nums = u64[10, 20];\n    ms := &mut nums[..];\n    assert(pass_mut_slice_nonmut(ms) == 64);\n\n    // 6. Generics: &mut T -> &T, &[u8]/&u8[] -> &[T], gen_id(v)\n    mut x: u64 = 7;\n    rx := &mut x;\n    assert(gen_ref(rx) == 1);\n    assert(gen_slice(&buf) == 5);\n    assert(gen_slice(b\"1234\") == 4);\n    assert(gen_slice(&nums) == 2);\n    id_v := gen_id(b\"xy\");\n    assert(id_v == b\"xy\");\n\n    // 7. &mut dyn I -> &dyn I (both method call and function call!)\n    mut ctr = Counter { n: 5 };\n    assert(use_mut_dyn(&mut ctr) == 16);\n\n    // 8. Expected-type propagation across & (&[1.0, 2.0, 3.0] for &[f32; 3] and &[f32])\n    assert(read_arr(&[1.0, 2.0, 3.0]) == 6.0);\n    assert(read_f32s(&[1.5, 2.5]) == 4.0);\n\n    println(\"TEST_1B_OK\");\n}\n",
+    "stdout": "TEST_1B_OK\n",
+    "status": 0
+  },
+  {
+    "name": "local-typed-ref-and-mut-byte-slice",
+    "note": "local bindings accept elided ref/slice annotations (`&[u8]`, `&mut [u8]`, `&T`), `&mut b[..]` produces `&mut [u8]`, and shared slices/refs copy across bindings and struct fields",
+    "source": "struct Pair<a> { a: &a [u8], b: &a [u8] }\nfn sum_bytes(s: &[u8]) -> u64 {\n    mut t = 0;\n    for i in s.len() { t += s[i]; }\n    return t;\n}\nfn bump_first(m: &mut [u8]) {\n    m[0] = m[0] + 1;\n}\nfn read_two(a: &[u8], b: &[u8]) -> u64 { return sum_bytes(a) + sum_bytes(b); }\nfn main() {\n    mut buf = u8[10, 20, 30];\n    m: &mut [u8] = &mut buf[..];\n    bump_first(m);\n    bump_first(&mut m);\n    a := read_two(m, m);\n    s: &[u8] = m;\n    p := Pair { a: s, b: s };\n    x := p.a;\n    y := p.b;\n    println(a);\n    println(sum_bytes(x) + sum_bytes(y));\n    println(buf[0]);\n}\n",
+    "stdout": "124\n124\n12\n"
+  },
+  {
+    "name": "generic-slice-and-ref-downgrade-and-expected-array-ref",
+    "note": "`&mut T` downgrades to `&T` in generics, `u8[]`/`&[u8]`/`&mut [u8]` unify with `&[T]`, `&mut dyn I` calls `&self` methods, and `&[1.0, 2.0, 3.0]` adopts expected `&[f32; 3]`",
+    "source": "interface Val { fn get(&self) -> u64; fn set(&mut self, v: u64); }\nstruct Boxed { v: u64 }\nimpl Val for Boxed {\n    fn get(&self) -> u64 { return self.v; }\n    fn set(&mut self, v: u64) { self.v = v; }\n}\nfn id_ref<T>(x: &T) -> &T { return x; }\nfn slice_len<T>(s: &[T]) -> u64 { return s.len(); }\nfn use_dyn(d: &mut dyn Val) -> u64 {\n    cur := d.get();\n    d.set(cur + 5);\n    return d.get();\n}\nfn sum3(p: &[f32; 3]) -> i64 {\n    return i64(p[0] + p[1] + p[2]);\n}\nfn main() {\n    mut n: u64 = 7;\n    r := &mut n;\n    println(*id_ref(r));\n    mut b = u8[1, 2, 3, 4];\n    println(slice_len(&b));\n    println(slice_len(&mut b));\n    println(slice_len(b\"hello\"));\n    mut bx = Boxed { v: 10 };\n    mut d: &mut dyn Val = &mut bx;\n    println(use_dyn(d));\n    println(sum3(&[1.0, 2.0, 3.0]));\n}\n",
+    "stdout": "7\n4\n4\n5\n15\n6\n"
   }
 ]

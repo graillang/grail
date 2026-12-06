@@ -1048,6 +1048,7 @@ struct C {
     // there and nowhere else (docs/design/task-failure-containment.md).
     ignored_failure: u64,
     parsing_input: u64,
+    local_type: u64,
     // Parsing a closure type's parameter list: an elided reference there is an input of each call
     // and belongs to no enclosing item, so it gets no lifetime parameter of the struct that holds it.
     closure_input: u64,
@@ -7891,9 +7892,9 @@ fn fail_unusable<a>(c: (&a mut C), place: u64) -> unit {
             push_bytes(&mut msg, view("` was moved, so it cannot be read here"));
             mut help = copy_bytes(view("copy it (`"));
             push_bytes(&mut help, view(name));
-            push_bytes(&mut help, view(".copy()`), borrow it (`view("));
+            push_bytes(&mut help, view(".copy()`), borrow it (`&"));
             push_bytes(&mut help, view(name));
-            push_bytes(&mut help, view(")`), or keep the value the move produced"));
+            push_bytes(&mut help, view("`), or keep the value the move produced"));
             diag_help(&mut c, view(help));
         }
     }
@@ -7926,9 +7927,9 @@ fn fail_readonly<a, b>(c: (&a mut C), place: u64, kind: &b [u8]) -> unit {
         push_bytes(&mut hint, view(name));
         push_bytes(&mut hint, view("` as `&mut T`, passed as `&mut value` at the call"));
         if same(view(kind), view("view")) {
-            hint = copy_bytes(view("make the view exclusive: `view_mut("));
+            hint = copy_bytes(view("make the slice exclusive: `&mut "));
             push_bytes(&mut hint, view(name));
-            push_bytes(&mut hint, view(")`"));
+            push_bytes(&mut hint, view("`"));
         }
         diag_help(&mut c, view(hint));
     }
@@ -8676,6 +8677,35 @@ fn holds_live_loan<a>(c: (&a mut C), place: u64) -> bool {
 }
 fn move_value<a>(c: (&a mut C), v: Val) -> Val {
     materialise(&mut c, v.t, v.ty);
+    // Shared references, byte views, and slices (`&T`, `&[u8]`, `&[T]`) are Copy (reborrowed
+    // with sibling shared loans), so bindings, struct fields, and field reads stay usable.
+    if c.raw == 0 {
+        sk := ty_kind(&mut c, v.ty);
+        if ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, v.ty) == 0) {
+            sres := resource(&mut c, v.t);
+            non_temp := is_local_slot(&mut c, v.t) || ((sres != 0) && (c.resources[sres - 1].base != 0));
+            sold := place_of(&mut c, v.t);
+            if non_temp && (sold != 0) && has_bonds(&mut c, sold) {
+                observe(&mut c, v.t);
+                mut cslot = 0;
+                if sk == 7 {
+                    get(&mut c, v.t, view("%rax"));
+                    cslot = save(&mut c);
+                } else {
+                    cslot = view_of(&mut c, v.t);
+                }
+                own(&mut c, cslot, v.ty);
+                view_bonds(&mut c, cslot, v.t, 0, sk == 7);
+                if sk == 7 {
+                    starget := target_of(&mut c, v.t);
+                    if starget != 0 {
+                        set_target(&mut c, cslot, starget, cslot + 1);
+                    }
+                }
+                return val(cslot, v.ty);
+            }
+        }
+    }
     mut slot = 0;
     if is_array(&mut c, v.ty) {
         // The bytes go into storage of the new holder's own (see array_storage).
@@ -18612,7 +18642,9 @@ fn parse_slice_reference<a>(c: (&a mut C), mode: u64, r: u64) -> u64 {
     elem := parse_type(&mut c);
     expect(&mut c, view("]"));
     mut rs = u64[];
-    rs.push(r);
+    if r != 0 {
+        rs.push(r);
+    }
     if elem != int_type(&mut c, 8, 0) {
         // `&[T]` / `&mut [T]`: a typed slice of any other element type (docs/design/typed-slices.md).
         return intern_full(&mut c, 27, elem, mode, rs);
@@ -18657,7 +18689,10 @@ fn parse_reference<a>(c: (&a mut C)) -> u64 {
         }
     }
     if r == 0 {
-        if c.parsing_input != 0 {
+        if c.local_type != 0 {
+            // Local binding annotation (`s: &[u8] = &x`, `r: &T = &x`): carries no named
+            // region; the borrow checker tracks the loan directly.
+        } else if c.parsing_input != 0 {
             r = fresh_lifetime(&mut c);
         } else if c.closure_input != 0 {
             // A closure type's parameter: its lifetime is per call, so it names no region the type
@@ -36126,8 +36161,19 @@ fn borrow_place_ahead<a>(c: (&a mut C)) -> bool {
 }
 // `&f(x)`: the temporary is held by a hidden binding until the end of the enclosing
 // block (like `t := f(x); &t`), so the reference may be used after the statement.
-fn borrow_temporary<a>(c: (&a mut C), write: u64) -> Val {
-    v := expr(&mut c, 0);
+fn borrow_temporary<a>(c: (&a mut C), write: u64, expected: u64) -> Val {
+    mut inner = NO_TYPE;
+    if (c.raw == 0) && (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) {
+        ek := ty_kind(&mut c, expected);
+        if ek == 7 {
+            inner = ty_arg(&mut c, expected);
+        } else if ek == 27 {
+            inner = intern(&mut c, 6, ty_arg(&mut c, expected));
+        } else if ek == 5 {
+            inner = 2;
+        }
+    }
+    v := expr_expected(&mut c, 0, inner);
     return hold_borrowed_temporary(&mut c, v, write);
 }
 fn hold_borrowed_temporary<a>(c: (&a mut C), v: Val, write: u64) -> Val {
@@ -36198,7 +36244,7 @@ fn static_literal_view<a>(c: (&a mut C)) -> Val {
 fn static_literal_string_ref<a>(c: (&a mut C)) -> Val {
     bytes := decode_literal(&mut c, c.pos);
     if !utf8_well_formed(&bytes) {
-        return borrow_temporary(&mut c, 0);
+        return borrow_temporary(&mut c, 0, NO_TYPE);
     }
     advance(&mut c);
     data := label(&mut c);
@@ -36443,20 +36489,46 @@ fn infer_type<a, b>(c: (&a mut C), formal: u64, actual: u64, map: (&b mut u64[])
     }
     // A vector reference passed for a typed slice is the slice over the whole vector (coerce_view):
     // the element type is inferred from the vector's.
+    if (k == 27) && (ak == 5) {
+        fm := ty_mode(&mut c, formal);
+        am := ty_mode(&mut c, actual);
+        if (fm != 0) && (am == 0) {
+            fail(&mut c, view("generic slice mode mismatch"));
+        }
+        infer_type(&mut c, arg, int_type(&mut c, 8, 0), &mut map);
+        return ();
+    }
+    if (k == 27) && (ty_mode(&mut c, formal) == 0) && ((ak == 3) || (ak == 4)) {
+        infer_type(&mut c, arg, int_type(&mut c, 8, 0), &mut map);
+        return ();
+    }
     if (k == 27) && (ak == 7) {
         inner := ty_arg(&mut c, actual);
-        if (ty_kind(&mut c, inner) == 6) || (ty_kind(&mut c, inner) == 32) {
+        ik := ty_kind(&mut c, inner);
+        fm := ty_mode(&mut c, formal);
+        am := ty_mode(&mut c, actual);
+        if (ik == 6) || (ik == 32) {
+            if (fm != 0) && (am == 0) {
+                fail(&mut c, view("generic slice mode mismatch"));
+            }
             infer_type(&mut c, arg, ty_arg(&mut c, inner), &mut map);
+            return ();
+        }
+        if (ik == 3) || ((ik == 4) && (fm == 0)) || (ik == 5) {
+            if (fm != 0) && (am == 0) {
+                fail(&mut c, view("generic slice mode mismatch"));
+            }
+            infer_type(&mut c, arg, int_type(&mut c, 8, 0), &mut map);
             return ();
         }
     }
     if k != ak {
         fail(&mut c, view("generic argument shape mismatch"));
     }
-    if k == 7 {
+    if (k == 7) || (k == 27) {
         fm := ty_mode(&mut c, formal);
         am := ty_mode(&mut c, actual);
-        if fm != am {
+        if (fm != 0) && (am == 0) {
             fail(&mut c, view("generic reference mode mismatch"));
         }
     }
@@ -36796,15 +36868,45 @@ fn coerce_view<a>(c: (&a mut C), v: Val, formal: u64) -> Val {
     }
     // `&v` / `&mut v` of a vector passed for a typed slice `&[T]` / `&mut [T]`: the slice over the
     // whole vector, borrowing it as `&v[:]` would (docs/design/typed-slices.md).
-    if (ty_kind(&mut c, formal) == 27) && (ty_kind(&mut c, v.ty) == 7) {
-        inner := ty_arg(&mut c, v.ty);
-        if ty_kind(&mut c, inner) == 6 {
-            write := ty_mode(&mut c, formal) != 0;
+    if ty_kind(&mut c, formal) == 27 {
+        write := ty_mode(&mut c, formal) != 0;
+        felem := ty_arg(&mut c, formal);
+        is_u8_slice := felem == int_type(&mut c, 8, 0);
+        if is_u8_slice && (ty_kind(&mut c, v.ty) == 5) {
             if write && (ty_mode(&mut c, v.ty) == 0) {
                 fail(&mut c, view("a mutable slice needs a mutable reference: write `&mut v`"));
             }
-            x := deref(&mut c, v);
-            return whole_slice(&mut c, x, write);
+            return val(v.t, formal);
+        }
+        if is_u8_slice && !write && ((ty_kind(&mut c, v.ty) == 3) || (ty_kind(&mut c, v.ty) == 4)) {
+            slot := view_of(&mut c, v.t);
+            own(&mut c, slot, formal);
+            view_bonds(&mut c, slot, v.t, 0, false);
+            return val(slot, formal);
+        }
+        if ty_kind(&mut c, v.ty) == 7 {
+            inner := ty_arg(&mut c, v.ty);
+            ik := ty_kind(&mut c, inner);
+            if ik == 6 {
+                if write && (ty_mode(&mut c, v.ty) == 0) {
+                    fail(&mut c, view("a mutable slice needs a mutable reference: write `&mut v`"));
+                }
+                x := deref(&mut c, v);
+                return whole_slice(&mut c, x, write);
+            }
+            if is_u8_slice && ((ik == 3) || (ik == 4) || (ik == 5)) {
+                if write && (ty_mode(&mut c, v.ty) == 0) {
+                    fail(&mut c, view("a mutable slice needs a mutable reference: write `&mut v`"));
+                }
+                if write && (ik == 4) {
+                    fail(&mut c, view("string bytes cannot be mutably viewed"));
+                }
+                x := deref(&mut c, v);
+                slot := view_of(&mut c, x.t);
+                own(&mut c, slot, formal);
+                view_bonds(&mut c, slot, x.t, u64(write), false);
+                return val(slot, formal);
+            }
         }
     }
     if ty_kind(&mut c, formal) != 5 {
@@ -38998,7 +39100,15 @@ fn call<a, b, d>(c: (&a mut C), m: &b [u8], name: &d [u8]) -> Val {
             }
             shared_slice := shared_slice_argument(&mut c);
             if shared_slice != 0 {
-                v = reslice_argument(&mut c, shared_slice);
+                mut want_shared = false;
+                if (argi < count) && (c.raw == 0) {
+                    formal := c.params[template_first + argi];
+                    fk := ty_kind(&mut c, formal);
+                    if ((fk == 5) || (fk == 27)) && (ty_mode(&mut c, formal) == 0) {
+                        want_shared = true;
+                    }
+                }
+                v = reslice_argument(&mut c, shared_slice, want_shared);
             } else if reborrow != 0 {
                 v = place(&mut c, reborrow - 1, 0);
             } else if (argi < count) && (c.raw == 0) && string_literal_for_ref(&mut c, c.params[template_first + argi]) {
@@ -39424,6 +39534,24 @@ fn call<a, b, d>(c: (&a mut C), m: &b [u8], name: &d [u8]) -> Val {
                 exchange(&mut args[i], pair.t);
                 exchange(&mut argtypes[i], pair.ty);
                 exchange(&mut sources[i], pair.t);
+            }
+            if (types != 0) && (c.raw == 0) {
+                if (ty_kind(&mut c, expected) == 27) || (ty_kind(&mut c, expected) == 5) {
+                    cv := coerce_view(&mut c, val(args[i], argtypes[i]), expected);
+                    if cv.ty != argtypes[i] {
+                        exchange(&mut args[i], cv.t);
+                        exchange(&mut argtypes[i], cv.ty);
+                        exchange(&mut sources[i], cv.t);
+                    }
+                }
+                ak := ty_kind(&mut c, argtypes[i]);
+                ek := ty_kind(&mut c, expected);
+                if ((ak == 7) || (ak == 5) || (ak == 27)) && (ak == ek)
+                    && (ty_mode(&mut c, argtypes[i]) != 0) && (ty_mode(&mut c, expected) == 0) {
+                    if (ak == 5) || (same_type(&mut c, ty_arg(&mut c, argtypes[i]), ty_arg(&mut c, expected)) != 0) {
+                        exchange(&mut argtypes[i], expected);
+                    }
+                }
             }
         }
     }
@@ -41154,12 +41282,13 @@ fn view_into<a, b>(c: (&a mut C), f: &b [u8], args: u64[]) -> u64 {
 // length} pair at the value's address, so the view is that address - no allocation.
 fn view_of<a>(c: (&a mut C), source: u64) -> u64 {
     // A pair of its own, copied from the header: a view is a value, and swapping or assigning one
-    // (exchange, `*r = v`) must not write into the vector's header.
+    // (exchange, `*r = v`) must not write into the vector's header. Save the descriptor's address
+    // after both words are written so SEQ-STABLE reads populated data/len at the slot definition.
     dst := frame_alloc_as(&mut c, 2, 1);
     get(&mut c, source, view("%rcx"));
     get(&mut c, dst, view("%rdx"));
-    o(&mut c, view("movq (%rcx),%rax\nmovq %rax,(%rdx)\nmovq 8(%rcx),%rax\nmovq %rax,8(%rdx)\n"));
-    return dst;
+    o(&mut c, view("movq (%rcx),%rax\nmovq %rax,(%rdx)\nmovq 8(%rcx),%rax\nmovq %rax,8(%rdx)\nmovq %rdx,%rax\n"));
+    return save(&mut c);
 }
 fn apply<a, b>(c: (&a mut C), f: &b [u8], args: u64[]) -> u64 {
     return invoke(&mut c, f, args);
@@ -43182,16 +43311,16 @@ fn fail_backedge<a, b>(c: (&a mut C), what: &b [u8]) -> unit {
     mut help = u8[];
     if name.len() == 0 {
         push_bytes(&mut msg, view(": a value the loop enters with is moved in the body, so a second iteration would use a moved value"));
-        help = copy_bytes(view("copy it (`x.copy()`), borrow it (`view(x)`), or move it before the loop"));
+        help = copy_bytes(view("copy it (`x.copy()`), borrow it (`&x`), or move it before the loop"));
     } else {
         push_bytes(&mut msg, view(": `"));
         push_bytes(&mut msg, view(name));
         push_bytes(&mut msg, view("` is moved out of it, so a second iteration would use a moved value"));
         help = copy_bytes(view("copy it (`"));
         push_bytes(&mut help, view(name));
-        push_bytes(&mut help, view(".copy()`), borrow it (`view("));
+        push_bytes(&mut help, view(".copy()`), borrow it (`&"));
         push_bytes(&mut help, view(name));
-        push_bytes(&mut help, view(")`), or move it before the loop"));
+        push_bytes(&mut help, view("`), or move it before the loop"));
     }
     diag_help(&mut c, view(help));
     // The check runs once the body has been parsed, so the position is one token past the loop's
@@ -43530,7 +43659,7 @@ fn builtin<a>(c: (&a mut C), id: u64) -> Val {
     }
     if (id == 13) || (id == 14) {
         if !borrow_place_ahead(&mut c) {
-            v := borrow_temporary(&mut c, id == 14);
+            v := borrow_temporary(&mut c, id == 14, NO_TYPE);
             expect(&mut c, view(")"));
             return v;
         }
@@ -45817,6 +45946,14 @@ fn adopt_value<a>(c: (&a mut C), initial: Val, start: u64, end: u64, expected: u
             // A `&mut T` where `&T` is wanted is a shared reborrow of it, as in Rust: `count(book)` with
             // `book: &mut Book` and `fn count(b: &Book)`. The value keeps the mutable borrow's loans,
             // which is the stricter of the two.
+            return val(v.t, expected);
+        }
+        if (ty_kind(&mut c, v.ty) == 5) && (ty_kind(&mut c, expected) == 5) && (ty_mode(&mut c, v.ty) != 0)
+            && (ty_mode(&mut c, expected) == 0) {
+            return val(v.t, expected);
+        }
+        if (ty_kind(&mut c, v.ty) == 27) && (ty_kind(&mut c, expected) == 27) && (ty_mode(&mut c, v.ty) != 0)
+            && (ty_mode(&mut c, expected) == 0) && same_type(&mut c, ty_arg(&mut c, v.ty), ty_arg(&mut c, expected)) {
             return val(v.t, expected);
         }
         if (ty_kind(&mut c, v.ty) == 7) & (ty_kind(&mut c, expected) == 7) {
@@ -49180,7 +49317,13 @@ fn method_receiver<a>(c: (&a mut C), input: u64, inty: u64, xty: u64, formal: u6
                 fail(&mut c, view("method needs a mutable receiver but got a shared reference"));
             }
             if (fm == 0) & (im != 0) {
-                fail(&mut c, view("method takes a shared receiver but got a mutable reference"));
+                observe(&mut c, input);
+                slot := view_of(&mut c, input);
+                sty := intern_full(&mut c, fk, ty_arg(&mut c, inty), 0, u64[]);
+                own(&mut c, slot, sty);
+                view_bonds(&mut c, slot, input, 0, false);
+                rv = slot;
+                rty = sty;
             }
         }
     }
@@ -49888,8 +50031,17 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
         get(&mut c, xt, view("%rax"));
         held := save(&mut c);
         target := target_of(&mut c, input);
-        mode := ty_mode(&mut c, want);
-        prepared := borrow_reference(&mut c, held, want, input, target, mode);
+        mut mode = ty_mode(&mut c, want);
+        mut recv_ty = want;
+        mfirst := c.funcs[method - 1].first;
+        if c.funcs[method - 1].count != 0 {
+            mformal := c.params[mfirst];
+            if (ty_kind(&mut c, mformal) == 7) && (ty_mode(&mut c, mformal) == 0) && (mode != 0) {
+                mode = 0;
+                recv_ty = reference_type(&mut c, marker, 0);
+            }
+        }
+        prepared := borrow_reference(&mut c, held, recv_ty, input, target, mode);
         exchange(&mut c.receiver, prepared.t);
         exchange(&mut c.receiver_ty, prepared.ty);
         exchange(&mut c.has_receiver, 1);
@@ -50139,6 +50291,20 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
                 rinput = sliced.t;
                 rinty = sliced.ty;
                 rxty = sliced.ty;
+            }
+            if (ty_kind(&mut c, formal) == 27) && (ty_kind(&mut c, inty) == 27) {
+                fm := ty_mode(&mut c, formal);
+                if (fm != 0) && (ty_mode(&mut c, inty) == 0) {
+                    fail(&mut c, view("method needs a mutable receiver but got a shared reference"));
+                }
+                observe(&mut c, input);
+                slot := view_of(&mut c, input);
+                sty := intern_full(&mut c, 27, ty_arg(&mut c, inty), fm, u64[]);
+                own(&mut c, slot, sty);
+                view_bonds(&mut c, slot, input, fm, false);
+                rinput = slot;
+                rinty = sty;
+                rxty = sty;
             }
             if ty_kind(&mut c, formal) == 5 {
                 mut viewed = val(input, inty);
@@ -51103,7 +51269,7 @@ fn release_temporaries<a>(c: (&a mut C), mark: u64, keep: u64) -> unit {
     }
     return ();
 }
-fn reference_borrow<a>(c: (&a mut C), write: u64) -> Val {
+fn reference_borrow<a>(c: (&a mut C), write: u64, expected: u64) -> Val {
     if c.raw == 0 {
         // `&x!` and `&x?` borrow the extracted value, not the container. Use the same
         // hidden owner as `&(x!)`, and leave any infix operator to the enclosing expression.
@@ -51124,20 +51290,39 @@ fn reference_borrow<a>(c: (&a mut C), write: u64) -> Val {
         after := kind_at(&mut c, here + 1);
         if (l != 0) & (after != 91) & (after != 46) & (after != 40) {
             lt := local_ty(&mut c, l - 1);
-            if ty_kind(&mut c, lt) == 27 {
-                if write != 0 && ty_mode(&mut c, lt) == 0 {
-                    fail(&mut c, view("&mut of a readonly slice"));
+            lk := ty_kind(&mut c, lt);
+            if (lk == 27) || (lk == 5) {
+                mut ek = 0;
+                mut einner = 0;
+                if expected != NO_TYPE {
+                    ek = ty_kind(&mut c, expected);
+                    if ek == 7 {
+                        einner = ty_kind(&mut c, ty_arg(&mut c, expected));
+                    }
                 }
-                advance(&mut c);
-                info := &c.locals[l - 1];
-                source := info.id;
-                observe(&mut c, source);
-                result := view_of(&mut c, source);
-                elem := ty_arg(&mut c, lt);
-                sty := intern_full(&mut c, 27, elem, write, u64[]);
-                own(&mut c, result, sty);
-                view_bonds(&mut c, result, source, write, false);
-                return val(result, sty);
+                lmut := c.locals[l - 1].mutable;
+                lmode := ty_mode(&mut c, lt);
+                want_ref_to_slice := (ek == 7) && ((einner == 5) || (einner == 27));
+                mut_binding_readonly_slice := (write != 0) && (lmode == 0) && (lmut != 0) && ((expected == NO_TYPE) || ((ek != 5) && (ek != 27)));
+                if !want_ref_to_slice && !mut_binding_readonly_slice {
+                    if write != 0 && ty_mode(&mut c, lt) == 0 {
+                        fail(&mut c, view("&mut of a readonly slice"));
+                    }
+                    advance(&mut c);
+                    info := &c.locals[l - 1];
+                    source := info.id;
+                    observe(&mut c, source);
+                    result := view_of(&mut c, source);
+                    mut sty = 0;
+                    if lk == 5 {
+                        sty = intern_full(&mut c, 5, 0, write, u64[]);
+                    } else {
+                        sty = intern_full(&mut c, 27, ty_arg(&mut c, lt), write, u64[]);
+                    }
+                    own(&mut c, result, sty);
+                    view_bonds(&mut c, result, source, write, false);
+                    return val(result, sty);
+                }
             }
         }
     }
@@ -51148,7 +51333,7 @@ fn reference_borrow<a>(c: (&a mut C), write: u64) -> Val {
         }
     }
     if !borrow_place_ahead(&mut c) {
-        return borrow_temporary(&mut c, write);
+        return borrow_temporary(&mut c, write, expected);
     }
     // `&mut s[i]` through a binding holding a slice or byte view borrows through the view's own
     // capability (as `s[i] = x` does): the binding is read, not written, so it needs no `mut`.
@@ -52327,7 +52512,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     if k == 38 {
         advance(&mut c);
         write := u64(eat(&mut c, view("mut")));
-        return reference_borrow(&mut c, write);
+        return reference_borrow(&mut c, write, expected);
     }
     if k == 40 {
         // `(TYPE)[...]` / `(TYPE)[]`: a literal whose element type needs parentheses.
@@ -54141,19 +54326,32 @@ fn shared_slice_argument<a>(c: (&a mut C)) -> u64 {
         return 0;
     }
     ty := local_ty(&mut c, l - 1);
-    if (ty_kind(&mut c, ty) != 27) || (ty_mode(&mut c, ty) != 0) {
+    k := ty_kind(&mut c, ty);
+    if (k != 27) && (k != 5) {
         return 0;
     }
     return l;
 }
-fn reslice_argument<a>(c: (&a mut C), l: u64) -> Val {
+fn reslice_argument<a>(c: (&a mut C), l: u64, want_shared: bool) -> Val {
     advance(&mut c);
     xt := local_id(&mut c, l - 1);
     ty := local_ty(&mut c, l - 1);
+    k := ty_kind(&mut c, ty);
+    mut write = ty_mode(&mut c, ty);
+    if want_shared {
+        write = 0;
+    }
     observe(&mut c, xt);
-    start := imm(&mut c, 0);
-    end := apply(&mut c, view("rt_len"), one(xt));
-    return slice_between(&mut c, xt, ty_arg(&mut c, ty), start, end, false);
+    result := view_of(&mut c, xt);
+    mut sty = 0;
+    if k == 5 {
+        sty = intern_full(&mut c, 5, 0, write, u64[]);
+    } else {
+        sty = intern_full(&mut c, 27, ty_arg(&mut c, ty), write, u64[]);
+    }
+    own(&mut c, result, sty);
+    view_bonds(&mut c, result, xt, write, false);
+    return val(result, sty);
 }
 // From just after `[`: whether the brackets hold a single index (no `:` at their own depth).
 fn element_index_ahead<a>(c: (&a mut C)) -> bool {
@@ -54551,10 +54749,23 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
         exchange(&mut c.byte_end, c.pos);
         return val(result, 0);
     }
-    vty := intern_full(&mut c, 5, 0, 0, u64[]);
+    write := u64(access == 2);
+    if (write != 0) && (c.raw == 0) {
+        bk := ty_kind(&mut c, x.ty);
+        if bk == 4 {
+            refuse_string_bytes(&mut c);
+        }
+        if (bk == 5) & (ty_mode(&mut c, x.ty) == 0) {
+            fail(&mut c, view("writing a byte needs a mutable byte view (&mut [u8])"));
+        }
+        if bk == 3 {
+            require_mutable_binding(&mut c, x.t, 0);
+        }
+    }
+    vty := intern_full(&mut c, 5, 0, write, u64[]);
     slot := view_of(&mut c, x.t);
     own(&mut c, slot, vty);
-    view_bonds(&mut c, slot, x.t, 0, false);
+    view_bonds(&mut c, slot, x.t, write, false);
     release_temporary(&mut c, input);
     mut start = 0;
     mut view_lo = 0;
@@ -54595,7 +54806,7 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
         args.push(end);
         result := view_into(&mut c, view("rt_slice_into"), args);
         own(&mut c, result, vty);
-        view_bonds(&mut c, result, slot, 0, false);
+        view_bonds(&mut c, result, slot, write, false);
         release_temporary(&mut c, slot);
         return val(result, vty);
     }
@@ -56351,7 +56562,7 @@ fn reborrow_argument<a>(c: (&a mut C)) -> u64 {
     }
     ty := local_ty(&mut c, l - 1);
     k := ty_kind(&mut c, ty);
-    if (k != 5) & (k != 7) {
+    if k != 7 {
         return 0;
     }
     if ty_mode(&mut c, ty) != 0 {
@@ -58719,7 +58930,9 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         if is(&mut c, view(":")) {
             if typed_binding_ahead_at(&mut c, name_at) {
                 advance(&mut c);
+                old_lt := exchange(&mut c.local_type, 1);
                 ty := parse_type(&mut c);
+                exchange(&mut c.local_type, old_lt);
                 // `x: T = v` and `x: T := v` are the same immutable typed binding; the mutable form
                 // is `mut x: T = v`, the same `=`.
                 if mutable != 0 {
@@ -67655,6 +67868,7 @@ pub fn main() -> u64 {
         no_option: 0,
         ignored_failure: 0,
         parsing_input: 0,
+        local_type: 0,
         closure_input: 0,
         output_region: 0,
         receiver_region: 0,
