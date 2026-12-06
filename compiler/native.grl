@@ -100,6 +100,31 @@ struct Decl {
     constraints: u64[][]
 }
 struct Import {
+    file: u64,
+    owner: u8[],
+    local: u8[],
+    module: u8[],
+    name: u8[]
+}
+struct ModAlias {
+    file: u64,
+    owner: u8[],
+    alias: u8[],
+    module: u8[]
+}
+struct Reexport {
+    module: u8[],
+    name: u8[],
+    target_mod: u8[],
+    target_name: u8[],
+    public: u64
+}
+struct ModCrate {
+    module: u8[],
+    root: u8[]
+}
+struct ResolvedImport {
+    found: u64,
     module: u8[],
     name: u8[]
 }
@@ -674,6 +699,9 @@ struct C {
     decls: Decl[],
     aliases: Alias[],
     imports: Import[],
+    mod_aliases: ModAlias[],
+    reexports: Reexport[],
+    mod_crates: ModCrate[],
     fields: Field[],
     // The file whose tokens and text are in `toks`/`src` (index + 1; 0 for none), and the files
     // loaded before it (see load_file).
@@ -8959,12 +8987,23 @@ fn position_text<a>(c: (&a mut C), at: u64) -> u8[] {
     push_bytes(&mut out, view(decimal_bytes(col)));
     return out;
 }
-fn find_constant<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
+fn find_constant_direct<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
     for i in c.constants.len() {
         k := &c.constants[i];
         if same(view(k.module), view(m)) & same(view(k.name), view(n)) {
             return i + 1;
         }
+    }
+    return 0;
+}
+fn find_constant<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
+    direct := find_constant_direct(&mut c, m, n);
+    if direct != 0 {
+        return direct;
+    }
+    re := resolve_reexport(&mut c, m, n);
+    if re.found != 0 {
+        return find_constant_direct(&mut c, view(re.module), view(re.name));
     }
     return 0;
 }
@@ -9007,26 +9046,37 @@ fn duplicate_declared<a, b, d, e>(c: (&a mut C), kind: &b [u8], name: &d [u8], m
 }
 // A second type, handle, alias or constant under a name this module already uses for a type.
 fn refuse_duplicate_type<a, b, d, e>(c: (&a mut C), kind: &b [u8], m: &e [u8], name: &d [u8], at: u64) -> unit {
-    if (find_decl(&mut c, view(m), view(name)) != 0) || (find_alias(&mut c, view(m), view(name)) != 0) {
+    if (find_decl_internal(&mut c, view(m), view(name)) != 0) || (find_alias_direct(&mut c, view(m), view(name)) != 0) {
         duplicate_declared(&mut c, view(kind), view(name), view(m), at);
     }
     return ();
 }
 fn refuse_duplicate_constant<a, b, d>(c: (&a mut C), m: &b [u8], name: &d [u8], at: u64) -> unit {
-    if find_constant(&mut c, view(m), view(name)) != 0 {
+    if find_constant_direct(&mut c, view(m), view(name)) != 0 {
         duplicate_declared(&mut c, view("constant"), view(name), view(m), at);
     }
-    if find_static(&mut c, view(m), view(name)) != 0 {
+    if find_static_direct(&mut c, view(m), view(name)) != 0 {
         duplicate_declared(&mut c, view("static"), view(name), view(m), at);
     }
     return ();
 }
-fn find_static<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
+fn find_static_direct<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
     for i in c.statics.len() {
         k := &c.statics[i];
         if same(view(k.module), view(m)) & same(view(k.name), view(n)) {
             return i + 1;
         }
+    }
+    return 0;
+}
+fn find_static<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
+    direct := find_static_direct(&mut c, m, n);
+    if direct != 0 {
+        return direct;
+    }
+    re := resolve_reexport(&mut c, m, n);
+    if re.found != 0 {
+        return find_static_direct(&mut c, view(re.module), view(re.name));
     }
     return 0;
 }
@@ -13526,7 +13576,7 @@ fn load_file<a>(c: (&a mut C), index: u64) -> unit {
         }
     }
     mut src_text = src;
-    toks := lexer::apply_use_aliases(lexer::tokenize(view(src_text)), &mut src_text);
+    toks := lexer::tokenize(view(src_text));
     exchange(&mut c.toks, toks);
     exchange(&mut c.src, src_text);
     exchange(&mut c.pos, 0);
@@ -14880,7 +14930,7 @@ fn declaration_constraints<a>(c: (&a C), index: u64) -> u64[][] {
     d := &c.decls[index];
     return copy_constraints(&d.constraints);
 }
-fn find_interface<a, b, d>(c: (&a C), module: &b [u8], name: &d [u8]) -> u64 {
+fn find_interface_direct<a, b, d>(c: (&a C), module: &b [u8], name: &d [u8]) -> u64 {
     for i in c.interfaces.len() {
         item := &c.interfaces[i];
         if same(view(item.module), view(module)) & same(view(item.name), view(name)) {
@@ -14889,32 +14939,148 @@ fn find_interface<a, b, d>(c: (&a C), module: &b [u8], name: &d [u8]) -> u64 {
     }
     return 0;
 }
-fn resolve_import<a, b>(c: (&a mut C), n: &b [u8]) -> u8[] {
-    mut found = 0;
+fn find_interface<a, b, d>(c: (&a C), module: &b [u8], name: &d [u8]) -> u64 {
+    direct := find_interface_direct(&c, module, name);
+    if direct != 0 {
+        return direct;
+    }
+    mut cur_m = copy_bytes(module);
+    mut cur_n = copy_bytes(name);
+    for step in 16 {
+        mut hit = false;
+        for i in c.reexports.len() {
+            r := &c.reexports[i];
+            if same(view(r.module), view(cur_m)) & same(view(r.name), view(cur_n)) {
+                cur_m = r.target_mod.copy();
+                cur_n = r.target_name.copy();
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            break;
+        }
+        id := find_interface_direct(&c, view(cur_m), view(cur_n));
+        if id != 0 {
+            return id;
+        }
+    }
+    return 0;
+}
+fn resolve_mod_alias<a, b>(c: (&a mut C), alias: &b [u8]) -> u8[] {
+    here := module_copy(&mut c);
+    mut found = u8[];
+    for i in c.mod_aliases.len() {
+        matched := if c.file >= 1000000 {
+            same(view(c.mod_aliases[i].owner), view(here))
+        } else {
+            c.mod_aliases[i].file == c.file
+        };
+        if matched && same(view(c.mod_aliases[i].alias), view(alias)) {
+            found = c.mod_aliases[i].module.copy();
+        }
+    }
+    return found;
+}
+fn resolve_mod_name<a, b>(c: (&a mut C), name: &b [u8]) -> u8[] {
+    mapped := resolve_mod_alias(&mut c, name);
+    if mapped.len() != 0 {
+        return mapped;
+    }
+    return copy_bytes(name);
+}
+fn resolve_reexport<a, b, d>(c: (&a mut C), module: &b [u8], name: &d [u8]) -> ResolvedImport {
+    mut cur_m = copy_bytes(module);
+    mut cur_n = copy_bytes(name);
+    mut hops: u64 = 0;
+    while true {
+        mut hit = false;
+        mut next_m = u8[];
+        mut next_n = u8[];
+        mut rpub: u64 = 0;
+        for i in c.reexports.len() {
+            if same(view(c.reexports[i].module), view(cur_m)) & same(view(c.reexports[i].name), view(cur_n)) {
+                next_m = c.reexports[i].target_mod.copy();
+                next_n = c.reexports[i].target_name.copy();
+                rpub = c.reexports[i].public;
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            break;
+        }
+        if rpub != 1 {
+            require_visible_level(&mut c, view(cur_m), view(cur_n), rpub);
+        }
+        hops += 1;
+        if hops > 16 {
+            fail(&mut c, view("cyclic re-export"));
+        }
+        cur_m = next_m;
+        cur_n = next_n;
+    }
+    if hops == 0 {
+        return ResolvedImport { found: 0, module: u8[], name: u8[] };
+    }
+    return ResolvedImport { found: 1, module: cur_m, name: cur_n };
+}
+fn resolve_import_full<a, b>(c: (&a mut C), n: &b [u8]) -> ResolvedImport {
+    here := module_copy(&mut c);
+    mut found: u64 = 0;
     mut module = u8[];
+    mut orig = u8[];
     for i in c.imports.len() {
-        im_name := c.imports[i].name.copy();
-        im_module := c.imports[i].module.copy();
-        if same(view(im_name), view(n)) {
-            found += 1;
-            module = im_module;
+        matched := if c.file >= 1000000 {
+            same(view(c.imports[i].owner), view(here))
+        } else {
+            c.imports[i].file == c.file
+        };
+        if matched && same(view(c.imports[i].local), view(n)) {
+            im_mod := c.imports[i].module.copy();
+            im_name := c.imports[i].name.copy();
+            if found == 0 {
+                found = 1;
+                module = im_mod;
+                orig = im_name;
+            } else if !(same(view(module), view(im_mod)) && same(view(orig), view(im_name))) {
+                found += 1;
+            }
         }
     }
     if found > 1 {
         fail(&mut c, view("ambiguous imported name"));
     }
-    return module;
+    return ResolvedImport { found: found, module: module, name: orig };
+}
+fn resolve_import<a, b>(c: (&a mut C), n: &b [u8]) -> u8[] {
+    r := resolve_import_full(&mut c, n);
+    if r.found == 0 {
+        return u8[];
+    }
+    return r.module;
+}
+fn resolve_interface_checked<a, b, d>(c: (&a mut C), module: &b [u8], name: &d [u8]) -> u64 {
+    direct := find_interface_direct(&c, module, name);
+    if direct != 0 {
+        return direct;
+    }
+    re := resolve_reexport(&mut c, module, name);
+    if re.found != 0 {
+        return find_interface_direct(&c, view(re.module), view(re.name));
+    }
+    return 0;
 }
 // An interface (a set of methods a type implements) is private to its module unless declared
-// `pub`, like any other item: naming it in a bound, an `impl` or a call from elsewhere is refused.
+// `pub` (or `pub(crate)` within the same crate), like any other item.
 fn interface_visible<a>(c: (&a mut C), id: u64) -> unit {
-    if (id == 0) || (c.interfaces[id - 1].public != 0) || (c.interfaces[id - 1].defined == 0) {
+    if (id == 0) || (c.interfaces[id - 1].public == 1) || (c.interfaces[id - 1].defined == 0) {
         return ();
     }
     home := c.interfaces[id - 1].module.copy();
-    // stays: `c.interfaces[id - 1]` is a borrowed element (see drop_hook_symbol).
     name := c.interfaces[id - 1].name.copy();
-    require_visible(&mut c, view(home), view(name));
+    level := c.interfaces[id - 1].public;
+    require_visible_level(&mut c, view(home), view(name), level);
     return ();
 }
 fn ensure_interface<a>(c: (&a mut C), module: u8[], name: u8[]) -> u64 {
@@ -15479,14 +15645,20 @@ fn lifetime_parameters<a>(c: (&a mut C)) -> unit {
                             mut qualified = 0;
                             if eat(&mut c, view("::")) {
                                 qualified = 1;
-                                m = constraint.copy();
+                                m = resolve_mod_name(&mut c, view(constraint));
                                 n = ident(&mut c);
                             }
                             if qualified == 0 {
-                                imported := resolve_import(&mut c, view(n));
-                                if imported.len() != 0 {
-                                    m = imported;
+                                imp := resolve_import_full(&mut c, view(n));
+                                if imp.found != 0 {
+                                    m = imp.module;
+                                    n = imp.name;
                                 }
+                            }
+                            re_iface := resolve_reexport(&mut c, view(m), view(n));
+                            if re_iface.found != 0 {
+                                m = re_iface.module;
+                                n = re_iface.name;
                             }
                             id := ensure_interface(&mut c, m, n);
                             interface_visible(&mut c, id);
@@ -17121,20 +17293,31 @@ fn require_type<a>(c: (&a mut C), actual: u64, expected: u64) -> unit {
     }
     return ();
 }
-// Type alias index + 1, or 0.
-fn find_alias<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
-    mut found = 0;
+// Type alias index + 1, or 0 (direct in `m` only, no visibility check).
+fn find_alias_direct<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
     for i in c.aliases.len() {
         a := &c.aliases[i];
         if same(view(a.module), view(m)) & same(view(a.name), view(n)) {
-            found = i + 1;
-            break;
+            return i + 1;
         }
     }
-    if (found != 0) && (c.aliases[found - 1].public == 0) {
-        // stays: `c.aliases[found - 1]` is a borrowed element (see drop_hook_symbol).
+    return 0;
+}
+// Type alias index + 1, or 0.
+fn find_alias<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
+    mut found = find_alias_direct(&mut c, m, n);
+    mut check_n = copy_bytes(n);
+    if found == 0 {
+        re := resolve_reexport(&mut c, m, n);
+        if re.found != 0 {
+            found = find_alias_direct(&mut c, view(re.module), view(re.name));
+            check_n = re.name;
+        }
+    }
+    if (found != 0) && (c.aliases[found - 1].public != 1) {
         home := c.aliases[found - 1].module.copy();
-        require_visible(&mut c, view(home), view(n));
+        level := c.aliases[found - 1].public;
+        require_visible_level(&mut c, view(home), view(check_n), level);
     }
     return found;
 }
@@ -17561,15 +17744,26 @@ fn find_decl<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
     if same(view(m), view("hashmap")) & same(view(n), view("Map")) & !same(view(here), view("hashmap")) {
         return 0;
     }
-    found := find_decl_internal(&mut c, m, n);
-    if (found != 0) && (c.decls[found - 1].public == 0) {
-        // stays: `c.decls[found - 1]` is a borrowed element (see drop_hook_symbol).
+    mut found = find_decl_internal(&mut c, m, n);
+    mut check_n = copy_bytes(n);
+    if found == 0 {
+        re := resolve_reexport(&mut c, m, n);
+        if re.found != 0 {
+            if same(view(re.module), view("hashmap")) & same(view(re.name), view("Map")) & !same(view(here), view("hashmap")) {
+                return 0;
+            }
+            found = find_decl_internal(&mut c, view(re.module), view(re.name));
+            check_n = re.name;
+        }
+    }
+    if (found != 0) && (c.decls[found - 1].public != 1) {
         home := c.decls[found - 1].module.copy();
-        require_visible(&mut c, view(home), view(n));
+        level := c.decls[found - 1].public;
+        require_visible_level(&mut c, view(home), view(check_n), level);
     }
     return found;
 }
-fn find_func<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
+fn find_func_direct<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
     mut found = 0;
     func_index_sync(&mut c);
     if c.func_slots.len() != 0 {
@@ -17588,33 +17782,165 @@ fn find_func<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
             h = (h + 1) & mask;
         }
     }
-    if (found != 0) && (c.funcs[found - 1].public == 0) {
-        // stays: a vector element read is a loan, so it conflicts with the call's &mut.
+    return found;
+}
+fn find_func<a, b, d>(c: (&a mut C), m: &b [u8], n: &d [u8]) -> u64 {
+    mut found = find_func_direct(&mut c, m, n);
+    mut check_n = copy_bytes(n);
+    if found == 0 {
+        re := resolve_reexport(&mut c, m, n);
+        if re.found != 0 {
+            found = find_func_direct(&mut c, view(re.module), view(re.name));
+            check_n = re.name;
+        }
+    }
+    if (found != 0) && (c.funcs[found - 1].public != 1) {
         home := c.funcs[found - 1].home.copy();
-        require_visible(&mut c, view(home), view(n));
+        level := c.funcs[found - 1].public;
+        require_visible_level(&mut c, view(home), view(check_n), level);
     }
     return found;
 }
+fn norm_dir_prefix<a>(dir: &a [u8]) -> u8[] {
+    mut out = copy_bytes(dir);
+    while (out.len() > 1) && ((out[out.len() - 1] == 47) || (out[out.len() - 1] == 92)) {
+        out.pop();
+    }
+    return out;
+}
+fn path_starts_with_dir<a, b>(path: &a [u8], dir: &b [u8]) -> bool {
+    if (dir.len() == 0) || (path.len() < dir.len()) {
+        return false;
+    }
+    for i in dir.len() {
+        if path[i] != dir[i] {
+            return false;
+        }
+    }
+    if path.len() == dir.len() {
+        return true;
+    }
+    sep := path[dir.len()];
+    return (sep == 47) || (sep == 92);
+}
+fn compute_crate_root<a, b>(c: (&a C), path: &b [u8], in_std: u64) -> u8[] {
+    if (in_std != 0) || (in_std_dir(path) != 0) {
+        return copy_bytes(view(".std"));
+    }
+    // 1. Walk up parent directories looking for grail.toml (package root).
+    mut cur = norm_dir_prefix(view(mod_dirname(path)));
+    if cur.len() != 0 {
+        mut probe_dir = cur.copy();
+        for step in 32 {
+            mut manifest = probe_dir.copy();
+            if (manifest.len() != 0) && (manifest[manifest.len() - 1] != 47) && (manifest[manifest.len() - 1] != 92) {
+                manifest.push(47);
+            }
+            push_bytes(&mut manifest, view("grail.toml"));
+            if host::exists(view(manifest)) != 0 {
+                return probe_dir;
+            }
+            // Trim last component.
+            mut cut: u64 = 0;
+            mut has_sep = false;
+            for i in probe_dir.len() {
+                if (probe_dir[i] == 47) || (probe_dir[i] == 92) {
+                    cut = i;
+                    has_sep = true;
+                }
+            }
+            if !has_sep || (cut == 0) {
+                break;
+            }
+            mut parent = u8[];
+            for i in cut {
+                parent.push(probe_dir[i]);
+            }
+            probe_dir = parent;
+        }
+    }
+    // 2. Longest matching non-std --module-root directory.
+    mut best = u8[];
+    for i in c.mod_roots.len() {
+        rd := norm_dir_prefix(view(c.mod_roots[i]));
+        if (rd.len() > best.len()) && path_starts_with_dir(path, view(rd)) {
+            best = rd;
+        }
+    }
+    if best.len() != 0 {
+        return best;
+    }
+    if cur.len() != 0 {
+        return cur;
+    }
+    return copy_bytes(view("."));
+}
+fn register_mod_crate<a, b, d>(c: (&a mut C), module: &b [u8], path: &d [u8], in_std: u64) -> unit {
+    for i in c.mod_crates.len() {
+        if same(view(c.mod_crates[i].module), module) {
+            return ();
+        }
+    }
+    root := compute_crate_root(&c, path, in_std);
+    c.mod_crates.push(ModCrate { module: copy_bytes(module), root: root });
+    return ();
+}
+fn find_mod_crate<a, b>(c: (&a C), module: &b [u8]) -> u8[] {
+    for i in c.mod_crates.len() {
+        if same(view(c.mod_crates[i].module), module) {
+            return c.mod_crates[i].root.copy();
+        }
+    }
+    return u8[];
+}
+fn same_crate<a, b, d>(c: (&a C), here: &b [u8], home: &d [u8]) -> bool {
+    if same(here, home) {
+        return true;
+    }
+    r1 := find_mod_crate(&c, here);
+    r2 := find_mod_crate(&c, home);
+    if (r1.len() == 0) || (r2.len() == 0) {
+        return false;
+    }
+    return same(view(r1), view(r2));
+}
+fn parse_visibility<a>(c: (&a mut C)) -> u64 {
+    if !eat(&mut c, view("pub")) {
+        return 0;
+    }
+    if eat(&mut c, view("(")) {
+        scope := ident(&mut c);
+        if !same(view(scope), view("crate")) {
+            fail(&mut c, view("only `pub(crate)` visibility restriction is supported"));
+        }
+        expect(&mut c, view(")"));
+        return 2;
+    }
+    return 1;
+}
 // Visibility (docs/design/separate-compilation.md, "Visibility"): an item declared without `pub` is
-// private to the module that declares it. Naming it from any other module is refused; the trusted
-// runtime and the compiler's own lookups (`vis_off`: interfaces being read) are not checked.
-fn require_visible<a, b, d>(c: (&a mut C), home: &b [u8], name: &d [u8]) -> unit {
-    if c.vis_off != 0 {
+// private to the module that declares it; `pub(crate)` is visible within the same crate.
+fn require_visible_level<a, b, d>(c: (&a mut C), home: &b [u8], name: &d [u8], level: u64) -> unit {
+    if (c.vis_off != 0) || (level == 1) {
         return ();
     }
     here := module_copy(&mut c);
-    // The runtime is the trusted base on both sides: it reaches every module's items, and the unsafe
-    // modules that call into it reach its own, which never take `pub`.
     if same(view(here), view(home)) || same(view(here), view("runtime")) || same(view(home), view("runtime")) {
         return ();
     }
-    // A compile-time call is the module's own code run early: its probe may name private items.
     if (c.probe_mode != 0) & same(view(here), view("grail_probe")) {
+        return ();
+    }
+    if (level == 2) && same_crate(&c, view(here), home) {
         return ();
     }
     mut text = copy_bytes(view("`"));
     push_bytes(&mut text, view(name));
-    push_bytes(&mut text, view("` is private to module `"));
+    if level == 2 {
+        push_bytes(&mut text, view("` is `pub(crate)` in module `"));
+    } else {
+        push_bytes(&mut text, view("` is private to module `"));
+    }
     push_bytes(&mut text, view(home));
     push_bytes(&mut text, view("`"));
     mut help = copy_bytes(view("declare it `pub` in `"));
@@ -17624,6 +17950,10 @@ fn require_visible<a, b, d>(c: (&a mut C), home: &b [u8], name: &d [u8]) -> unit
     push_bytes(&mut help, view("`"));
     diag_help(&mut c, view(help));
     fail(&mut c, view(text));
+    return ();
+}
+fn require_visible<a, b, d>(c: (&a mut C), home: &b [u8], name: &d [u8]) -> unit {
+    require_visible_level(&mut c, home, name, 0);
     return ();
 }
 // "`f` is declared twice": "duplicate function" named neither the name nor what a reader should do
@@ -18228,7 +18558,7 @@ fn err_solve<a>(c: (&a mut C)) -> unit {
             fpos := c.funcs[i].pos;
             for k in f_decls[i].len() {
                 d := f_decls[i][k];
-                if (c.decls[d].public == 0) && same(view(c.decls[d].module), view(home)) {
+                if ((c.decls[d].public == 0) || ((f_pub == 1) && (c.decls[d].public == 2))) && same(view(c.decls[d].module), view(home)) {
                     mut msg = copy_bytes(view("public function `"));
                     push_bytes(&mut msg, view(fname));
                     push_bytes(&mut msg, view("` leaks private error type `"));
@@ -18784,13 +19114,19 @@ fn parse_type_base<a>(c: (&a mut C)) -> u64 {
         mut m = module_copy(&mut c);
         mut n = first.copy();
         if eat(&mut c, view("::")) {
-            m = first.copy();
+            m = resolve_mod_name(&mut c, view(first));
             n = ident(&mut c);
         } else {
-            imported := resolve_import(&mut c, view(n));
-            if imported.len() != 0 {
-                m = imported;
+            imp := resolve_import_full(&mut c, view(n));
+            if imp.found != 0 {
+                m = imp.module;
+                n = imp.name;
             }
+        }
+        re_dyn := resolve_reexport(&mut c, view(m), view(n));
+        if re_dyn.found != 0 {
+            m = re_dyn.module;
+            n = re_dyn.name;
         }
         id := ensure_interface(&mut c, m, n);
         interface_visible(&mut c, id);
@@ -18935,8 +19271,9 @@ fn base_named<a>(c: (&a mut C), first: u8[]) -> u64 {
         return st;
     }
     if eat(&mut c, view("::")) {
+        qmod := resolve_mod_name(&mut c, view(first));
         n := ident(&mut c);
-        a := find_alias(&mut c, view(first), view(n));
+        a := find_alias(&mut c, view(qmod), view(n));
         if a != 0 {
             aty := c.aliases[a - 1].ty;
             // An alias that names u64 has type id 0, so only NO_TYPE is unresolved here. Reading 0
@@ -18946,7 +19283,7 @@ fn base_named<a>(c: (&a mut C), first: u8[]) -> u64 {
             }
             return aty;
         }
-        d := find_decl(&mut c, view(first), view(n));
+        d := find_decl(&mut c, view(qmod), view(n));
         if d == 0 {
             mut msg = copy_bytes(view("unknown type `"));
             push_bytes(&mut msg, view(first));
@@ -19144,6 +19481,7 @@ fn base_named<a>(c: (&a mut C), first: u8[]) -> u64 {
     }
 
     mut m = module_copy(&mut c);
+    mut target = first.copy();
     a := find_alias(&mut c, view(m), view(first));
     if a != 0 {
         aty := c.aliases[a - 1].ty;
@@ -19152,11 +19490,23 @@ fn base_named<a>(c: (&a mut C), first: u8[]) -> u64 {
         }
         return aty;
     }
-    imported := resolve_import(&mut c, view(first));
-    if imported.len() != 0 {
-        m = imported;
+    mut d = find_decl(&mut c, view(m), view(first));
+    if d == 0 {
+        imp := resolve_import_full(&mut c, view(first));
+        if imp.found != 0 {
+            m = imp.module;
+            target = imp.name;
+            ia := find_alias(&mut c, view(m), view(target));
+            if ia != 0 {
+                aty := c.aliases[ia - 1].ty;
+                if aty == NO_TYPE {
+                    fail(&mut c, view("recursive or unresolved type alias"));
+                }
+                return aty;
+            }
+            d = find_decl(&mut c, view(m), view(target));
+        }
     }
-    d := find_decl(&mut c, view(m), view(first));
     if d == 0 {
         mut msg = copy_bytes(view("unknown type `"));
         push_bytes(&mut msg, view(first));
@@ -22299,10 +22649,34 @@ fn fn_surface_now<a>(c: (&a mut C)) -> u8[] {
         iface_wv(&mut out, fact);
     }
     for i in c.imports.len() {
+        o := c.imports[i].owner.copy();
+        l := c.imports[i].local.copy();
         m := c.imports[i].module.copy();
         n := c.imports[i].name.copy();
+        iface_ws(&mut out, view(o));
+        iface_ws(&mut out, view(l));
         iface_ws(&mut out, view(m));
         iface_ws(&mut out, view(n));
+    }
+    for i in c.mod_aliases.len() {
+        o := c.mod_aliases[i].owner.copy();
+        a := c.mod_aliases[i].alias.copy();
+        m := c.mod_aliases[i].module.copy();
+        iface_ws(&mut out, view(o));
+        iface_ws(&mut out, view(a));
+        iface_ws(&mut out, view(m));
+    }
+    for i in c.reexports.len() {
+        m := c.reexports[i].module.copy();
+        n := c.reexports[i].name.copy();
+        tm := c.reexports[i].target_mod.copy();
+        tn := c.reexports[i].target_name.copy();
+        rp := c.reexports[i].public;
+        iface_ws(&mut out, view(m));
+        iface_ws(&mut out, view(n));
+        iface_ws(&mut out, view(tm));
+        iface_ws(&mut out, view(tn));
+        iface_wv(&mut out, rp);
     }
     for i in c.interfaces.len() {
         m := c.interfaces[i].module.copy();
@@ -24363,13 +24737,19 @@ fn interface_declaration<a>(c: (&a mut C), pass: u64) -> unit {
             mut sm = module_copy(&mut c);
             mut sn = first.copy();
             if eat(&mut c, view("::")) {
-                sm = first.copy();
+                sm = resolve_mod_name(&mut c, view(first));
                 sn = ident(&mut c);
             } else {
-                imported := resolve_import(&mut c, view(sn));
-                if imported.len() != 0 {
-                    sm = imported;
+                imp := resolve_import_full(&mut c, view(sn));
+                if imp.found != 0 {
+                    sm = imp.module;
+                    sn = imp.name;
                 }
+            }
+            re_sup := resolve_reexport(&mut c, view(sm), view(sn));
+            if re_sup.found != 0 {
+                sm = re_sup.module;
+                sn = re_sup.name;
             }
             sup := ensure_interface(&mut c, sm, sn);
             if sup == id {
@@ -24447,13 +24827,19 @@ fn interface_declaration<a>(c: (&a mut C), pass: u64) -> unit {
                     mut bm = module_copy(&mut c);
                     mut bn = first.copy();
                     if eat(&mut c, view("::")) {
-                        bm = first.copy();
+                        bm = resolve_mod_name(&mut c, view(first));
                         bn = ident(&mut c);
                     } else {
-                        imported := resolve_import(&mut c, view(bn));
-                        if imported.len() != 0 {
-                            bm = imported;
+                        imp := resolve_import_full(&mut c, view(bn));
+                        if imp.found != 0 {
+                            bm = imp.module;
+                            bn = imp.name;
                         }
+                    }
+                    re_ab := resolve_reexport(&mut c, view(bm), view(bn));
+                    if re_ab.found != 0 {
+                        bm = re_ab.module;
+                        bn = re_ab.name;
                     }
                     bound := ensure_interface(&mut c, bm, bn);
                     bounds.push(bound);
@@ -25422,7 +25808,7 @@ fn implementation<a>(c: (&a mut C), pass: u64) -> unit {
                     fail(&mut c, view("a method in an impl block takes `@no_alloc`, `@no_panic` and `@no_block` only"));
                 }
             }
-            public := u64(eat(&mut c, view("pub")));
+            public := parse_visibility(&mut c);
             func(&mut c, pass, public);
         }
         exchange(&mut c.inherent, 0);
@@ -25458,16 +25844,17 @@ fn implementation<a>(c: (&a mut C), pass: u64) -> unit {
     mut qualified = 0;
     if eat(&mut c, view("::")) {
         qualified = 1;
-        module = name;
+        module = resolve_mod_name(&mut c, view(name));
         name = ident(&mut c);
     }
     if qualified == 0 {
-        imported := resolve_import(&mut c, view(name));
-        if imported.len() != 0 {
-            module = imported;
+        imp := resolve_import_full(&mut c, view(name));
+        if imp.found != 0 {
+            module = imp.module;
+            name = imp.name;
         }
     }
-    mut contract = find_interface(&c, view(module), view(name));
+    mut contract = resolve_interface_checked(&mut c, view(module), view(name));
     // `Drop` belongs to no module, so a bare `impl Drop for T` names it directly.
     if (contract == 0) & (qualified == 0) & same(view(name), view("Drop")) {
         contract = c.drop_iface;
@@ -26349,15 +26736,30 @@ fn ct_primary<a>(c: (&a mut C)) -> CVal {
         mut module = module_copy(&mut c);
         mut name = ident(&mut c);
         if eat(&mut c, view("::")) {
-            module = name;
+            module = resolve_mod_name(&mut c, view(name));
             name = ident(&mut c);
+        } else if find_constant_direct(&mut c, view(module), view(name)) == 0 {
+            imp := resolve_import_full(&mut c, view(name));
+            if imp.found != 0 {
+                module = imp.module;
+                name = imp.name;
+            }
+        }
+        re_ct := resolve_reexport(&mut c, view(module), view(name));
+        if re_ct.found != 0 {
+            module = re_ct.module;
+            name = re_ct.name;
         }
         resolve_pending_named(&mut c, view(module), view(name));
         for i in c.constants.len() {
-            q := &c.constants[i];
-            if same(view(q.module), view(module)) & same(view(q.name), view(name)) {
-                ty := q.ty;
-                value := q.value;
+            if same(view(c.constants[i].module), view(module)) & same(view(c.constants[i].name), view(name)) {
+                qpub := c.constants[i].public;
+                qhome := c.constants[i].module.copy();
+                ty := c.constants[i].ty;
+                value := c.constants[i].value;
+                if qpub != 1 {
+                    require_visible_level(&mut c, view(qhome), view(name), qpub);
+                }
                 if ty == 3 {
                     exchange(&mut c.pos, here);
                     fail(&mut c, view("only integer, bool and float constants can be used in a compile-time expression"));
@@ -28690,10 +29092,50 @@ fn const_uses_layout<a>(c: (&a mut C)) -> bool {
     }
     return false;
 }
+fn const_needs_iface_pass2<a>(c: (&a mut C)) -> bool {
+    if c.iface_loaded.len() == 0 {
+        return false;
+    }
+    mut i = c.pos;
+    while (kind_at(&mut c, i) != 61) && (kind_at(&mut c, i) != 59) && (kind_at(&mut c, i) != 0) {
+        i += 1;
+    }
+    if kind_at(&mut c, i) != 61 {
+        return false;
+    }
+    module := module_copy(&mut c);
+    i += 1;
+    while (kind_at(&mut c, i) != 59) && (kind_at(&mut c, i) != 0) {
+        if kind_at(&mut c, i) == 1 {
+            prev := kind_at(&mut c, i - 1);
+            next := kind_at(&mut c, i + 1);
+            if next == 260 {
+                // `mod::NAME` or `alias::NAME`
+                if kind_at(&mut c, i + 2) == 1 {
+                    qm := resolve_mod_name(&mut c, view(tok_text(&mut c, i)));
+                    qn := tok_text(&mut c, i + 2);
+                    if find_constant(&mut c, view(qm), view(qn)) == 0 {
+                        return true;
+                    }
+                }
+            } else if (prev != 46) && (prev != 260) && (next != 40) {
+                n := tok_text(&mut c, i);
+                if find_constant_direct(&mut c, view(module), view(n)) == 0 {
+                    imp := resolve_import_full(&mut c, view(n));
+                    if (imp.found != 0) && (find_constant(&mut c, view(imp.module), view(imp.name)) == 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
 fn constant_declaration<a>(c: (&a mut C), pass: u64) -> unit {
     uses_layout := const_uses_layout(&mut c);
     if (pass == 1) && (c.const_replay == 0) {
-        if uses_layout {
+        if uses_layout || const_needs_iface_pass2(&mut c) {
             skip_const_stmt(&mut c);
             return ();
         }
@@ -28704,21 +29146,35 @@ fn constant_declaration<a>(c: (&a mut C), pass: u64) -> unit {
             return ();
         }
     }
+    mut eval_pass2 = false;
     if (pass == 2) && (c.const_replay == 0) {
         if uses_layout {
             c.const_later.push(c.pos);
             c.const_later_public.push(c.decl_public);
+            skip_const_stmt(&mut c);
+            return ();
         }
-        skip_const_stmt(&mut c);
-        return ();
+        mod_now := module_copy(&mut c);
+        cname_now := tok_text(&mut c, c.pos + 1);
+        if find_constant_direct(&mut c, view(mod_now), view(cname_now)) != 0 {
+            skip_const_stmt(&mut c);
+            return ();
+        }
+        if const_names_later(&mut c) {
+            c.const_later.push(c.pos);
+            c.const_later_public.push(c.decl_public);
+            skip_const_stmt(&mut c);
+            return ();
+        }
+        eval_pass2 = true;
     }
     expect(&mut c, view("const"));
     mut at_name = c.pos;
     name := ident(&mut c);
     declared := position_text(&mut c, at_name);
     expect(&mut c, view(":"));
-    // Registered in the first pass (or end of pass 2 for layout intrinsics once record fields exist).
-    if (pass != 1) && (c.const_replay == 0) {
+    // Registered in pass 1 (or pass 2 for imported .iface constants / layout intrinsics).
+    if (pass != 1) && (c.const_replay == 0) && !eval_pass2 {
         skip_const_stmt(&mut c);
         return ();
     }
@@ -28838,18 +29294,28 @@ fn constant_declaration<a>(c: (&a mut C), pass: u64) -> unit {
     return ();
 }
 fn constant_value<a, b, d>(c: (&a mut C), module: &b [u8], name: &d [u8]) -> Val {
+    mut mod_buf = copy_bytes(module);
+    mut name_buf = copy_bytes(name);
+    if find_constant_direct(&mut c, view(mod_buf), view(name_buf)) == 0 {
+        re := resolve_reexport(&mut c, view(mod_buf), view(name_buf));
+        if re.found != 0 {
+            mod_buf = re.module;
+            name_buf = re.name;
+        }
+    }
     if c.probe_mode != 0 {
         // In a probe a module binding the probe has not been told is computed where it is read,
         // by the value function the probe defines - never by another probe.
         for i in c.constants.len() {
-            if same(view(c.constants[i].module), module) && same(view(c.constants[i].name), name) && (c.constants[i].ty == CT_PENDING) {
+            if same(view(c.constants[i].module), view(mod_buf)) && same(view(c.constants[i].name), view(name_buf)) && (c.constants[i].ty == CT_PENDING) {
                 pty := ct_pending_type(&mut c, i);
                 if is_type_id(pty) {
-                    if c.constants[i].public == 0 {
+                    if c.constants[i].public != 1 {
                         home := c.constants[i].module.copy();
-                        require_visible(&mut c, view(home), name);
+                        kpub := c.constants[i].public;
+                        require_visible_level(&mut c, view(home), view(name_buf), kpub);
                     }
-                    t := static_probe_init(&mut c, module, name, view(""), 0, pty);
+                    t := static_probe_init(&mut c, view(mod_buf), view(name_buf), view(""), 0, pty);
                     if (pty == 3) || (pty == 2) || ((pty != 0) && (ct_seq_elem(&mut c, pty) != NO_TYPE)) || static_structured(&mut c, pty) {
                         return own(&mut c, t, pty);
                     }
@@ -28859,18 +29325,18 @@ fn constant_value<a, b, d>(c: (&a mut C), module: &b [u8], name: &d [u8]) -> Val
         }
     }
     if c.probe_mode == 0 {
-        resolve_pending_named(&mut c, module, name);
+        resolve_pending_named(&mut c, view(mod_buf), view(name_buf));
     }
     for i in c.constants.len() {
         k := &c.constants[i];
-        if same(view(k.module), view(module)) & same(view(k.name), view(name)) {
+        if same(view(k.module), view(mod_buf)) & same(view(k.name), view(name_buf)) {
             ty := k.ty;
             value := k.value;
             text := k.text.copy();
             kpublic := k.public;
             khome := k.module.copy();
-            if kpublic == 0 {
-                require_visible(&mut c, view(khome), view(name));
+            if kpublic != 1 {
+                require_visible_level(&mut c, view(khome), view(name_buf), kpublic);
             }
             if (ty != 3) && (ty != 0) && (ct_seq_elem(&mut c, ty) != NO_TYPE) {
                 // A compile-time table: its elements in read-only data, copied into a fresh vector
@@ -29041,18 +29507,20 @@ fn static_value<a, b, d>(c: (&a mut C), module: &b [u8], name: &d [u8]) -> Val {
         return val(0, NO_TYPE);
     }
     ty := c.statics[k - 1].ty;
-    if c.statics[k - 1].public == 0 {
-        home := c.statics[k - 1].module.copy();
-        require_visible(&mut c, view(home), name);
+    real_mod := c.statics[k - 1].module.copy();
+    real_name := c.statics[k - 1].name.copy();
+    if c.statics[k - 1].public != 1 {
+        level := c.statics[k - 1].public;
+        require_visible_level(&mut c, view(real_mod), view(real_name), level);
     }
     if !is_type_id(ty) {
         fail(&mut c, view("internal: a static is read before its type is known"));
     }
-    sym := static_symbol(&mut c, module, name);
+    sym := static_symbol(&mut c, view(real_mod), view(real_name));
     if c.probe_mode != 0 {
         static_resolve(&mut c, k - 1);
         if (c.statics[k - 1].state == 2) && (c.statics[k - 1].ready == 0) {
-            static_probe_init(&mut c, module, name, view(sym), 1, ty);
+            static_probe_init(&mut c, view(real_mod), view(real_name), view(sym), 1, ty);
         }
     }
     o(&mut c, view("leaq "));
@@ -30035,14 +30503,15 @@ fn hdr_word<a>(text: &a [u8], from: u64, end: u64) -> u8[] {
     }
     return out;
 }
-// The header of one source: the module it declares (empty when it declares none, which only the
-// entry file may do) and the module names its `use` lines name. A `use NAME::item;` line names
-// module `NAME`: the scan stops at the first character that is not in an identifier, which is `:`.
+// The header and top-level `use` / `pub use` imports of one source: the module it declares
+// (empty when it declares none, which only the entry file may do) and every module named in a
+// top-level `use` / `pub use` / `pub(crate) use` line (tracked at brace depth 0).
 fn header_of<a>(text: &a [u8]) -> Header {
     mut h = Header { module: u8[], uses: u8[][] };
     mut pos: u64 = 0;
-    mut stop = false;
-    while (pos < text.len()) & !stop {
+    mut depth: u64 = 0;
+    mut in_header = true;
+    while pos < text.len() {
         mut end = pos;
         while end < text.len() {
             if text[end] == 10 {
@@ -30051,40 +30520,85 @@ fn header_of<a>(text: &a [u8]) -> Header {
             end += 1;
         }
         a := hdr_skip_space(text, pos, end);
-        if a < end {
-            if text[a] == 47 {
-                // `//` comment: not a header item, and nothing else in a header starts with `/`.
-            } else {
-                w := hdr_word(text, a, end);
-                if same(view(w), view("use")) {
-                    b := hdr_skip_space(text, a + w.len(), end);
-                    name := hdr_word(text, b, end);
+        if (depth == 0) && (a < end) && (text[a] != 47) {
+            w := hdr_word(text, a, end);
+            if same(view(w), view("use")) {
+                b := hdr_skip_space(text, a + w.len(), end);
+                name := hdr_word(text, b, end);
+                if name.len() != 0 {
+                    h.uses.push(name);
+                }
+            } else if same(view(w), view("pub")) {
+                mut b = hdr_skip_space(text, a + w.len(), end);
+                if (b < end) && (text[b] == 40) {
+                    b += 1;
+                    while (b < end) && (text[b] != 41) {
+                        b += 1;
+                    }
+                    if b < end {
+                        b += 1;
+                    }
+                    b = hdr_skip_space(text, b, end);
+                }
+                w2 := hdr_word(text, b, end);
+                if same(view(w2), view("use")) {
+                    s := hdr_skip_space(text, b + w2.len(), end);
+                    name := hdr_word(text, s, end);
                     if name.len() != 0 {
                         h.uses.push(name);
                     }
-                } else if same(view(w), view("module")) {
-                    b := hdr_skip_space(text, a + w.len(), end);
-                    name := hdr_word(text, b, end);
+                } else {
+                    in_header = false;
+                }
+            } else if in_header && same(view(w), view("module")) {
+                b := hdr_skip_space(text, a + w.len(), end);
+                name := hdr_word(text, b, end);
+                if name.len() != 0 {
+                    h.module = name;
+                }
+            } else if in_header && same(view(w), view("unsafe")) {
+                b := hdr_skip_space(text, a + w.len(), end);
+                w2 := hdr_word(text, b, end);
+                if !same(view(w2), view("module")) {
+                    in_header = false;
+                } else {
+                    s := hdr_skip_space(text, b + w2.len(), end);
+                    name := hdr_word(text, s, end);
                     if name.len() != 0 {
                         h.module = name;
                     }
-                } else if same(view(w), view("unsafe")) {
-                    b := hdr_skip_space(text, a + w.len(), end);
-                    w2 := hdr_word(text, b, end);
-                    if !same(view(w2), view("module")) {
-                        stop = true;
-                    } else {
-                        s := hdr_skip_space(text, b + w2.len(), end);
-                        name := hdr_word(text, s, end);
-                        if name.len() != 0 {
-                            h.module = name;
-                        }
-                    }
-                } else {
-                    // The first item: the header is over.
-                    stop = true;
                 }
+            } else {
+                in_header = false;
             }
+        }
+        // Update brace depth across this line (skipping `//` comments and string/char literals).
+        mut k = pos;
+        while k < end {
+            ch := text[k];
+            if (ch == 47) && (k + 1 < end) && (text[k + 1] == 47) {
+                break;
+            }
+            if (ch == 34) || (ch == 39) {
+                q := ch;
+                k += 1;
+                while (k < end) && (text[k] != q) {
+                    if text[k] == 92 {
+                        k += 1;
+                    }
+                    k += 1;
+                }
+                if k < end {
+                    k += 1;
+                }
+                continue;
+            }
+            if ch == 123 {
+                depth += 1;
+            } else if (ch == 125) && (depth > 0) {
+                depth -= 1;
+            }
+            k += 1;
         }
         pos = end + 1;
     }
@@ -30566,17 +31080,41 @@ fn file_visit_order<a>(c: (&a mut C), files: u64) -> u64[] {
             p += 3;
         }
         mut deps = u8[][];
-        while same(view(tok_text(&mut c, p)), view("use")) && (p + 1 < c.toks.len()) {
-            deps.push(tok_text(&mut c, p + 1));
-            p += 2;
+        while p < c.toks.len() {
+            mut q = p;
+            if same(view(tok_text(&mut c, q)), view("pub")) {
+                q += 1;
+                if (q + 2 < c.toks.len()) && same(view(tok_text(&mut c, q)), view("(")) {
+                    q += 1;
+                    while (q < c.toks.len()) && !same(view(tok_text(&mut c, q)), view(")")) {
+                        q += 1;
+                    }
+                    if q < c.toks.len() {
+                        q += 1;
+                    }
+                }
+            }
+            if !same(view(tok_text(&mut c, q)), view("use")) || !(q + 1 < c.toks.len()) {
+                break;
+            }
+            deps.push(tok_text(&mut c, q + 1));
+            p = q + 2;
             while (p < c.toks.len()) && !same(view(tok_text(&mut c, p)), view(";")) {
                 p += 1;
             }
             p += 1;
         }
-        // A qualified path names a module too, with or without a `use` line: `a::x` reads `a`.
+        // Also scan any top-level `use` / `pub use` after declarations and any qualified `a::x`.
+        mut depth: u64 = 0;
         while p + 1 < c.toks.len() {
-            if (kind_at(&mut c, p) == 1) && same(view(tok_text(&mut c, p + 1)), view("::")) {
+            k := kind_at(&mut c, p);
+            if k == 123 {
+                depth += 1;
+            } else if (k == 125) && (depth > 0) {
+                depth -= 1;
+            } else if (depth == 0) && (k == 1) && same(view(tok_text(&mut c, p)), view("use")) && (kind_at(&mut c, p + 1) == 1) {
+                deps.push(tok_text(&mut c, p + 1));
+            } else if (k == 1) && same(view(tok_text(&mut c, p + 1)), view("::")) {
                 deps.push(tok_text(&mut c, p));
             }
             p += 1;
@@ -30673,13 +31211,147 @@ fn uses_module<a, b, d>(c: (&a C), from: &b [u8], to: &d [u8]) -> bool {
 fn interface_in_scope<a>(c: (&a mut C), iface: u64) -> bool {
     here := module_copy(&mut c);
     home := c.interfaces[iface - 1].module.copy();
+    iname := c.interfaces[iface - 1].name.copy();
     if same(view(here), view(home)) {
         return true;
     }
     if !uses_module(&c, view(here), view(here)) {
         return true;
     }
-    return uses_module(&c, view(here), view(home));
+    if uses_module(&c, view(here), view(home)) {
+        return true;
+    }
+    // Check if an imported module re-exports this interface.
+    for i in c.reexports.len() {
+        rmod := c.reexports[i].module.copy();
+        rname := c.reexports[i].name.copy();
+        if uses_module(&c, view(here), view(rmod)) {
+            if find_interface(&c, view(rmod), view(rname)) == iface {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+fn add_import<a, b, d, e, f>(c: (&a mut C), owner: &b [u8], local: &d [u8], m: &e [u8], n: &f [u8]) -> unit {
+    for i in c.imports.len() {
+        if (c.imports[i].file == c.file) && same(view(c.imports[i].local), local)
+            && same(view(c.imports[i].module), m) && same(view(c.imports[i].name), n) {
+            return ();
+        }
+    }
+    c.imports.push(Import {
+        file: c.file,
+        owner: copy_bytes(owner),
+        local: copy_bytes(local),
+        module: copy_bytes(m),
+        name: copy_bytes(n)
+    });
+    return ();
+}
+fn add_mod_alias<a, b, d, e>(c: (&a mut C), owner: &b [u8], alias: &d [u8], m: &e [u8]) -> unit {
+    for i in c.mod_aliases.len() {
+        if (c.mod_aliases[i].file == c.file) && same(view(c.mod_aliases[i].alias), alias)
+            && same(view(c.mod_aliases[i].module), m) {
+            return ();
+        }
+    }
+    c.mod_aliases.push(ModAlias {
+        file: c.file,
+        owner: copy_bytes(owner),
+        alias: copy_bytes(alias),
+        module: copy_bytes(m)
+    });
+    return ();
+}
+fn add_reexport<a, b, d, e, f>(c: (&a mut C), m: &b [u8], name: &d [u8], tm: &e [u8], tn: &f [u8], public: u64) -> unit {
+    for i in c.reexports.len() {
+        if same(view(c.reexports[i].module), m) && same(view(c.reexports[i].name), name) {
+            return ();
+        }
+    }
+    c.reexports.push(Reexport {
+        module: copy_bytes(m),
+        name: copy_bytes(name),
+        target_mod: copy_bytes(tm),
+        target_name: copy_bytes(tn),
+        public: public
+    });
+    return ();
+}
+fn parse_use_item<a>(c: (&a mut C), pass: u64, vis: u64) -> unit {
+    here := module_copy(&mut c);
+    m := ident(&mut c);
+    note_use(&mut c, view(here), view(m));
+    if same(view(m), view("host")) {
+        exchange(&mut c.host_optin, 1);
+        if !host_opted(&c, view(c.module)) {
+            c.host_modules.push(module_copy(&mut c));
+        }
+    }
+    if eat(&mut c, view("as")) {
+        alias := ident(&mut c);
+        if vis != 0 {
+            fail(&mut c, view("`pub use module as alias;` is not supported; re-export items with `pub use module::{Item, ...};`"));
+        }
+        add_mod_alias(&mut c, view(here), view(alias), view(m));
+        expect(&mut c, view(";"));
+        return ();
+    }
+    if eat(&mut c, view("::")) {
+        if eat(&mut c, view("{")) {
+            mut count: u64 = 0;
+            while !eat(&mut c, view("}")) {
+                item := ident(&mut c);
+                count += 1;
+                if same(view(item), view("self")) {
+                    if eat(&mut c, view("as")) {
+                        alias := ident(&mut c);
+                        if vis != 0 {
+                            fail(&mut c, view("`pub use module::{self as alias};` is not supported"));
+                        }
+                        add_mod_alias(&mut c, view(here), view(alias), view(m));
+                    } else if vis != 0 {
+                        fail(&mut c, view("`pub use module::{self};` cannot re-export a module"));
+                    }
+                } else {
+                    mut local = item.copy();
+                    if eat(&mut c, view("as")) {
+                        local = ident(&mut c);
+                    }
+                    add_import(&mut c, view(here), view(local), view(m), view(item));
+                    if (vis != 0) && (pass == 1) {
+                        add_reexport(&mut c, view(here), view(local), view(m), view(item), vis);
+                    }
+                }
+                if !eat(&mut c, view(",")) {
+                    expect(&mut c, view("}"));
+                    break;
+                }
+            }
+            if count == 0 {
+                fail(&mut c, view("empty `use` group"));
+            }
+            expect(&mut c, view(";"));
+            return ();
+        }
+        n := ident(&mut c);
+        mut local = n.copy();
+        if eat(&mut c, view("as")) {
+            local = ident(&mut c);
+        }
+        add_import(&mut c, view(here), view(local), view(m), view(n));
+        if (vis != 0) && (pass == 1) {
+            add_reexport(&mut c, view(here), view(local), view(m), view(n), vis);
+        }
+        expect(&mut c, view(";"));
+        return ();
+    }
+    if vis != 0 {
+        fail(&mut c, view("bare `pub use module;` cannot re-export an entire module; write `pub use module::{Item, ...};`"));
+    }
+    expect(&mut c, view(";"));
+    return ();
 }
 fn host_opted<a, b>(c: (&a C), m: &b [u8]) -> bool {
     for i in c.host_modules.len() {
@@ -30726,26 +31398,26 @@ fn toplevel<a>(c: (&a mut C), pass: u64) -> unit {
         }
     }
     exchange(&mut c.module, m);
-    exchange(&mut c.imports, Import[]);
     exchange(&mut c.host_optin, 0);
     here := module_copy(&mut c);
+    here_path := input_path(&c, c.file);
+    register_mod_crate(&mut c, view(here), view(here_path), 0);
     note_use(&mut c, view(here), view(here));
-    while eat(&mut c, view("use")) {
-        m = ident(&mut c);
-        note_use(&mut c, view(here), view(m));
-        // `use host;` (or `use host::name;`) is this module's explicit opt-in to the ambient
-        // `host::` interface; --deny-ambient-host refuses host:: references without it.
-        if same(view(m), view("host")) {
-            exchange(&mut c.host_optin, 1);
-            if !host_opted(&c, view(c.module)) {
-                c.host_modules.push(module_copy(&mut c));
+    while true {
+        saved_pos := c.pos;
+        if eat(&mut c, view("use")) {
+            parse_use_item(&mut c, pass, 0);
+            continue;
+        }
+        if is(&mut c, view("pub")) {
+            vis := parse_visibility(&mut c);
+            if eat(&mut c, view("use")) {
+                parse_use_item(&mut c, pass, vis);
+                continue;
             }
+            exchange(&mut c.pos, saved_pos);
         }
-        if eat(&mut c, view("::")) {
-            n := ident(&mut c);
-            c.imports.push(Import { module: m, name: n });
-        }
-        expect(&mut c, view(";"));
+        break;
     }
     while kind(&mut c) != 0 {
         toplevel_item(&mut c, pass);
@@ -33475,8 +34147,12 @@ fn toplevel_item<a>(c: (&a mut C), pass: u64) -> unit {
             module_binding(&mut c, pass);
             return ();
         }
-        public := u64(eat(&mut c, view("pub")));
-        // Every item takes `pub`; without it the item is private to this module.
+        public := parse_visibility(&mut c);
+        if eat(&mut c, view("use")) {
+            parse_use_item(&mut c, pass, public);
+            return ();
+        }
+        // Every item takes `pub` or `pub(crate)`; without it the item is private to this module.
         exchange(&mut c.decl_public, public);
         // `unsafe fn` and `unsafe struct C<T>: transferable, shareable`: the hatch for one item. The
         // declaration that owns it consumes the flag; anything else that leaves it set is refused.
@@ -38875,7 +39551,13 @@ fn call<a, b, d>(c: (&a mut C), m: &b [u8], name: &d [u8]) -> Val {
     mut f = find_func(&mut c, view(m), view(name));
     if f == 0 {
         here := module_copy(&mut c);
-        d := find_decl(&mut c, view(here), view(m));
+        mut d = find_decl(&mut c, view(here), view(m));
+        if d == 0 {
+            imp := resolve_import_full(&mut c, view(m));
+            if imp.found != 0 {
+                d = find_decl(&mut c, view(imp.module), view(imp.name));
+            }
+        }
         if d != 0 {
             owner := private_module(view(".inherent_"), d - 1);
             f = find_func(&mut c, view(owner), view(name));
@@ -51749,7 +52431,15 @@ fn type_literal_ahead<a, b>(c: (&a mut C), name: &b [u8]) -> bool {
     }
     m := module_copy(&mut c);
     // A type alias heads one too: `V3[[1.0, 0.0, 0.0]]` for `type V3 = [f32; 3]`.
-    return (find_decl(&mut c, view(m), view(n)) != 0) || (find_alias(&mut c, view(m), view(n)) != 0);
+    if (find_decl(&mut c, view(m), view(n)) != 0) || (find_alias(&mut c, view(m), view(n)) != 0) {
+        return true;
+    }
+    imp := resolve_import_full(&mut c, view(n));
+    if imp.found != 0 {
+        return (find_decl(&mut c, view(imp.module), view(imp.name)) != 0)
+            || (find_alias(&mut c, view(imp.module), view(imp.name)) != 0);
+    }
+    return false;
 }
 // ---- constant promotion of literal vectors -------------------------------------------------------
 //
@@ -52903,14 +53593,22 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     m := module_copy(&mut c);
     if is(&mut c, view("<")) {
         local := find_local(&mut c, view(first));
-        d := find_decl(&mut c, view(m), view(first));
-        if (local == 0) & (d != 0) {
-            ty := nominal_type(&mut c, d - 1);
-            if eat(&mut c, view("::")) {
-                name := ident(&mut c);
-                return variant(&mut c, d - 1, view(name), ty);
+        if local == 0 {
+            mut d = find_decl(&mut c, view(m), view(first));
+            if d == 0 {
+                imp := resolve_import_full(&mut c, view(first));
+                if imp.found != 0 {
+                    d = find_decl(&mut c, view(imp.module), view(imp.name));
+                }
             }
-            return record(&mut c, d - 1, ty);
+            if d != 0 {
+                ty := nominal_type(&mut c, d - 1);
+                if eat(&mut c, view("::")) {
+                    name := ident(&mut c);
+                    return variant(&mut c, d - 1, view(name), ty);
+                }
+                return record(&mut c, d - 1, ty);
+            }
         }
     }
     if is_simd_name(view(first)) & is(&mut c, view("::")) {
@@ -52937,8 +53635,9 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     // `module::Type[...]` / `module::Type[]`: a type-first collection literal of another
     // module's type (the head re-read as a type, as for an unqualified `Type[`).
     if is(&mut c, view("::")) & (kind_at(&mut c, c.pos + 2) == 91) {
+        qmod_lit := resolve_mod_name(&mut c, view(first));
         qname := tok_text(&mut c, c.pos + 1);
-        if find_decl(&mut c, view(first), view(qname)) != 0 {
+        if (find_decl(&mut c, view(qmod_lit), view(qname)) != 0) || (find_alias(&mut c, view(qmod_lit), view(qname)) != 0) {
             exchange(&mut c.pos, c.pos - 1);
             mut qty = parse_type_base(&mut c);
             return finish_type_literal(&mut c, qty);
@@ -52946,10 +53645,11 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     }
     if eat(&mut c, view("::")) {
         second := ident(&mut c);
+        qmod := resolve_mod_name(&mut c, view(first));
         // --deny-ambient-host: OS access must be an explicit grant. A module opts in to the
         // ambient `host::` interface by declaring `use host;`; the gated stdlib module
         // (lib/authority.grl) is the recommended route and opts in exactly once.
-        if (fsp == 18) & (c.deny_ambient != 0) & (c.host_optin == 0) {
+        if (same(view(qmod), view("host"))) & (c.deny_ambient != 0) & (c.host_optin == 0) {
             fail(
                 &mut c,
                 view(
@@ -52959,11 +53659,11 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         }
         // `Some(value)` and `None` are the only spellings; the core constructors they lower to
         // cannot be named directly.
-        if (fsp == 10) & (same(view(second), view("some")) || same(view(second), view("none"))) {
+        if (same(view(qmod), view("core"))) & (same(view(second), view("some")) || same(view(second), view("none"))) {
             fail(&mut c, view("use Some(value)/None, not core::some/core::none"));
         }
         if is(&mut c, view("<")) {
-            d := find_decl(&mut c, view(first), view(second));
+            d := find_decl(&mut c, view(qmod), view(second));
             if d != 0 {
                 ty := nominal_type(&mut c, d - 1);
                 if eat(&mut c, view("::")) {
@@ -52976,12 +53676,12 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
 
         if eat(&mut c, view("::")) {
             third := ident(&mut c);
-            interface := find_interface(&c, view(first), view(second));
+            interface := resolve_interface_checked(&mut c, view(qmod), view(second));
             if interface != 0 {
                 interface_visible(&mut c, interface);
                 return interface_call(&mut c, interface, view(third));
             }
-            d := find_decl(&mut c, view(first), view(second));
+            d := find_decl(&mut c, view(qmod), view(second));
             if d == 0 {
                 fail(&mut c, view("unknown enum"));
             }
@@ -52993,11 +53693,44 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
             }
             return variant(&mut c, d - 1, view(third), NO_TYPE);
         }
-        interface := find_interface(&c, view(m), view(first));
+        mut interface = resolve_interface_checked(&mut c, view(m), view(first));
+        if interface == 0 {
+            imp_i := resolve_import_full(&mut c, view(first));
+            if imp_i.found != 0 {
+                interface = resolve_interface_checked(&mut c, view(imp_i.module), view(imp_i.name));
+            }
+        }
         if interface != 0 {
+            interface_visible(&mut c, interface);
             return interface_call(&mut c, interface, view(second));
         }
-        d := find_decl(&mut c, view(m), view(first));
+        mut d = find_decl(&mut c, view(m), view(first));
+        if d == 0 {
+            // Imported struct/enum (e.g. `use mod::Thing; Thing::make()` or `Color::Red`),
+            // or a local/imported type alias pointing to a nominal struct/enum.
+            imp_d := resolve_import_full(&mut c, view(first));
+            if imp_d.found != 0 {
+                d = find_decl(&mut c, view(imp_d.module), view(imp_d.name));
+                if d == 0 {
+                    ia := find_alias(&mut c, view(imp_d.module), view(imp_d.name));
+                    if ia != 0 {
+                        iaty := c.aliases[ia - 1].ty;
+                        if (iaty != NO_TYPE) && (ty_kind(&mut c, iaty) == 8) {
+                            d = ty_arg(&mut c, iaty) + 1;
+                        }
+                    }
+                }
+            }
+            if d == 0 {
+                la := find_alias(&mut c, view(m), view(first));
+                if la != 0 {
+                    laty := c.aliases[la - 1].ty;
+                    if (laty != NO_TYPE) && (ty_kind(&mut c, laty) == 8) {
+                        d = ty_arg(&mut c, laty) + 1;
+                    }
+                }
+            }
+        }
         if d != 0 {
             owner := private_module(view(".inherent_"), d - 1);
             if find_func(&mut c, view(owner), view(second)) != 0 {
@@ -53007,31 +53740,46 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         if d != 0 {
             return variant(&mut c, d - 1, view(second), NO_TYPE);
         }
-        mut r = find_decl(&mut c, view(first), view(second));
+        mut r = find_decl(&mut c, view(qmod), view(second));
+        if (r == 0) && is(&mut c, view("{")) {
+            qa := find_alias(&mut c, view(qmod), view(second));
+            if qa != 0 {
+                qaty := c.aliases[qa - 1].ty;
+                if (qaty != NO_TYPE) && (ty_kind(&mut c, qaty) == 8) {
+                    r = ty_arg(&mut c, qaty) + 1;
+                }
+            }
+        }
         if (r != 0) & is(&mut c, view("{")) {
             return record(&mut c, r - 1, NO_TYPE);
         }
         if !(is(&mut c, view("(")) || is(&mut c, view("<"))) {
-            function := find_func(&mut c, view(first), view(second));
+            function := find_func(&mut c, view(qmod), view(second));
             if function != 0 {
                 return function_value(&mut c, function - 1);
             }
-            constant := constant_value(&mut c, view(first), view(second));
+            constant := constant_value(&mut c, view(qmod), view(second));
             if constant.ty != NO_TYPE {
                 return constant;
             }
-            st := static_value(&mut c, view(first), view(second));
+            st := static_value(&mut c, view(qmod), view(second));
             if st.ty != NO_TYPE {
                 return st;
             }
         }
-        return call(&mut c, view(first), view(second));
+        return call(&mut c, view(qmod), view(second));
     }
     if is(&mut c, view("<")) {
         local := find_local(&mut c, view(first));
-        f := find_func(&mut c, view(m), view(first));
-        if (local == 0) & (f != 0) {
-            return call(&mut c, view(m), view(first));
+        if local == 0 {
+            f := find_func(&mut c, view(m), view(first));
+            if f != 0 {
+                return call(&mut c, view(m), view(first));
+            }
+            imp_gf := resolve_import_full(&mut c, view(first));
+            if (imp_gf.found != 0) && (find_func(&mut c, view(imp_gf.module), view(imp_gf.name)) != 0) {
+                return call(&mut c, view(imp_gf.module), view(imp_gf.name));
+            }
         }
     }
     if is(&mut c, view("(")) {
@@ -53328,6 +54076,12 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
                 }
             }
         }
+        if find_func(&mut c, view(m), view(first)) == 0 {
+            imp_fn := resolve_import_full(&mut c, view(first));
+            if (imp_fn.found != 0) && (find_func(&mut c, view(imp_fn.module), view(imp_fn.name)) != 0) {
+                return call(&mut c, view(imp_fn.module), view(imp_fn.name));
+            }
+        }
         return call(&mut c, view(m), view(first));
     }
     mut l = find_local(&mut c, view(first));
@@ -53414,6 +54168,43 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     mut r = find_decl(&mut c, view(m), view(first));
     if r != 0 {
         return record(&mut c, r - 1, NO_TYPE);
+    }
+    imp_val := resolve_import_full(&mut c, view(first));
+    if imp_val.found != 0 {
+        ic := constant_value(&mut c, view(imp_val.module), view(imp_val.name));
+        if ic.ty != NO_TYPE {
+            return ic;
+        }
+        ist := static_value(&mut c, view(imp_val.module), view(imp_val.name));
+        if ist.ty != NO_TYPE {
+            return ist;
+        }
+        ifn := find_func(&mut c, view(imp_val.module), view(imp_val.name));
+        if ifn != 0 {
+            return function_value(&mut c, ifn - 1);
+        }
+        mut ir = find_decl(&mut c, view(imp_val.module), view(imp_val.name));
+        if (ir == 0) && is(&mut c, view("{")) {
+            ia := find_alias(&mut c, view(imp_val.module), view(imp_val.name));
+            if ia != 0 {
+                iaty := c.aliases[ia - 1].ty;
+                if (iaty != NO_TYPE) && (ty_kind(&mut c, iaty) == 8) {
+                    ir = ty_arg(&mut c, iaty) + 1;
+                }
+            }
+        }
+        if ir != 0 {
+            return record(&mut c, ir - 1, NO_TYPE);
+        }
+    }
+    if is(&mut c, view("{")) {
+        la := find_alias(&mut c, view(m), view(first));
+        if la != 0 {
+            laty := c.aliases[la - 1].ty;
+            if (laty != NO_TYPE) && (ty_kind(&mut c, laty) == 8) {
+                return record(&mut c, ty_arg(&mut c, laty), NO_TYPE);
+            }
+        }
     }
     // A statement word here is a statement written where a value is required: say that, rather than
     // reporting a name that no binding has (an `if`/`match` reaches its own expression form above).
@@ -57385,8 +58176,46 @@ fn tail_if_needs_else<a>(c: (&a mut C), mode: u64, at: u64) -> unit {
     }
     return ();
 }
+fn check_pattern_qualifier<a, b>(c: (&a mut C), d: u64, qualifier: &b [u8], name: &b [u8]) -> unit {
+    enum_name := c.decls[d].name.copy();
+    enum_mod := c.decls[d].module.copy();
+    if same(qualifier, view(enum_name)) || same(qualifier, view(enum_mod)) {
+        return ();
+    }
+    qmod := resolve_mod_alias(&mut c, qualifier);
+    if (qmod.len() != 0) && same(view(qmod), view(enum_mod)) {
+        return ();
+    }
+    imp := resolve_import_full(&mut c, qualifier);
+    if imp.found != 0 {
+        mut im = imp.module;
+        mut iname = imp.name;
+        re := resolve_reexport(&mut c, view(im), view(iname));
+        if re.found != 0 {
+            im = re.module;
+            iname = re.name;
+        }
+        if same(view(im), view(enum_mod)) && same(view(iname), view(enum_name)) {
+            return ();
+        }
+    }
+    mut msg = copy_bytes(view("this arm matches `"));
+    push_bytes(&mut msg, qualifier);
+    push_bytes(&mut msg, view("::"));
+    push_bytes(&mut msg, name);
+    push_bytes(&mut msg, view("`, but the value is a `"));
+    push_bytes(&mut msg, view(enum_name));
+    push_bytes(&mut msg, view("`"));
+    fail(&mut c, view(msg));
+    return ();
+}
 fn if_let<a>(c: (&a mut C), mode: u64, at: u64) -> unit {
-    name := ident(&mut c);
+    mut name = ident(&mut c);
+    mut qual = u8[];
+    while eat(&mut c, view("::")) {
+        qual = name.copy();
+        name = ident(&mut c);
+    }
     mut binding = u8[];
     mut has_binding = 0;
     if eat(&mut c, view("(")) {
@@ -57409,6 +58238,9 @@ fn if_let<a>(c: (&a mut C), mode: u64, at: u64) -> unit {
     decl := &c.decls[d];
     if decl.is_enum == 0 {
         fail(&mut c, view("if let requires an enum value"));
+    }
+    if qual.len() != 0 {
+        check_pattern_qualifier(&mut c, d, view(qual), view(name));
     }
     k := find_field(&mut c, d, view(name));
     pty := field_type(&mut c, xty, k);
@@ -59105,6 +59937,9 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
             advance(&mut c);
             pattern = 1;
             variant = ident(&mut c);
+            while eat(&mut c, view("::")) {
+                variant = ident(&mut c);
+            }
             if eat(&mut c, view("(")) {
                 if !eat(&mut c, view("_")) {
                     binding = ident(&mut c);
@@ -60821,17 +61656,7 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
                     if is(&mut c, view("::")) {
                         continue;
                     }
-                    enum_name := c.decls[d].name.copy();
-                    if !same(view(qualifier), view(enum_name)) && !same(view(qualifier), view(c.decls[d].module)) {
-                        mut msg = copy_bytes(view("this arm matches `"));
-                        push_bytes(&mut msg, view(qualifier));
-                        push_bytes(&mut msg, view("::"));
-                        push_bytes(&mut msg, view(name));
-                        push_bytes(&mut msg, view("`, but the value is a `"));
-                        push_bytes(&mut msg, view(enum_name));
-                        push_bytes(&mut msg, view("`"));
-                        fail(&mut c, view(msg));
-                    }
+                    check_pattern_qualifier(&mut c, d, view(qualifier), view(name));
                 }
                 if is(&mut c, view("{")) {
                     fail(&mut c, view("a record pattern needs a record value"));
@@ -62081,6 +62906,7 @@ const IFACE_TAG_INLINE: u64 = 21;
 const IFACE_TAG_SIGS: u64 = 22;
 // Resolved error sets of public `!T` functions for cross-module exhaustive matching.
 const IFACE_TAG_ERRS: u64 = 23;
+const IFACE_TAG_REEXPORT: u64 = 24;
 
 // The ABI this compiler builds objects for, as the one line every interface carries: the `dyn`
 // layout (docs/design/fat-dyn.md) - a `&dyn I` is an 8-byte pointer to a 16-byte, 8-aligned
@@ -62288,6 +63114,9 @@ fn iface_tag_name(tag: u64) -> string {
     if tag == IFACE_TAG_ERRS {
         return "errors";
     }
+    if tag == IFACE_TAG_REEXPORT {
+        return "reexport";
+    }
     return "unknown";
 }
 fn iface_known_tag(tag: u64) -> bool {
@@ -62295,7 +63124,8 @@ fn iface_known_tag(tag: u64) -> bool {
         || (tag == IFACE_TAG_TYPE) || (tag == IFACE_TAG_ALIAS) || (tag == IFACE_TAG_CONST)
         || (tag == IFACE_TAG_FN) || (tag == IFACE_TAG_INHERENT) || (tag == IFACE_TAG_IFACE)
         || (tag == IFACE_TAG_IMPL) || (tag == IFACE_TAG_ENV) || (tag == IFACE_TAG_INHERENT_TYPE)
-        || (tag == IFACE_TAG_STATIC) || (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_INLINE) || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_ERRS);
+        || (tag == IFACE_TAG_STATIC) || (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_INLINE)
+        || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_ERRS) || (tag == IFACE_TAG_REEXPORT);
 }
 // Where a refusal happened, so no diagnostic says only "malformed".
 fn iface_where<a>(p: (&a IR)) -> u8[] {
@@ -63884,6 +64714,36 @@ fn iface_items<a>(c: (&a mut C), m: &a [u8]) -> IItem[] {
                 }
             );
         }
+    }
+    mut re_ids = u64[];
+    mut re_names = u8[][];
+    for i in c.reexports.len() {
+        if same(view(c.reexports[i].module), view(m)) {
+            re_ids.push(i);
+            re_names.push(c.reexports[i].name.copy());
+        }
+    }
+    re_order := iface_sorted(&re_names);
+    for i in re_order.len() {
+        idx := re_ids[re_order[i]];
+        mut body = u8[];
+        iface_ws(&mut body, view(c.reexports[idx].name));
+        iface_ws(&mut body, view(c.reexports[idx].target_mod));
+        iface_ws(&mut body, view(c.reexports[idx].target_name));
+        iface_w1(&mut body, c.reexports[idx].public);
+        items.push(
+            IItem {
+                tag: IFACE_TAG_REEXPORT,
+                index: idx,
+                name: c.reexports[idx].name.copy(),
+                public: c.reexports[idx].public,
+                owner: 0,
+                parent: 0,
+                payload: body,
+                deps: u64[],
+                text: u8[]
+            }
+        );
     }
     return items;
 }
@@ -65712,6 +66572,24 @@ fn iface_walk<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8], source_index: u64
             iface_rec_sigs(&mut c, &mut p);
         } else if tag == IFACE_TAG_ERRS {
             iface_rec_errs(&mut c, &mut p);
+        } else if tag == IFACE_TAG_REEXPORT {
+            rname := iface_rs(&mut p);
+            tmod := iface_rs(&mut p);
+            tname := iface_rs(&mut p);
+            rpub := iface_r1(&mut p);
+            if p.phase == 0 {
+                iface_rt_indent(&mut p, view(""));
+                push_bytes(&mut p.rtext, view("reexport "));
+                push_bytes(&mut p.rtext, view(rname));
+                push_bytes(&mut p.rtext, view(" -> "));
+                push_bytes(&mut p.rtext, view(tmod));
+                push_bytes(&mut p.rtext, view("::"));
+                push_bytes(&mut p.rtext, view(tname));
+                iface_rt_num(&mut p, view(" public="), rpub);
+            }
+            if p.phase == 1 {
+                add_reexport(&mut c, view(home), view(rname), view(tmod), view(tname), rpub);
+            }
         }
         iface_rend(&mut p, start);
         p.stop = saved;
@@ -65993,6 +66871,7 @@ fn iface_decode<a, b>(c: (&a mut C), path: &a [u8], bytes: &a [u8], source_path:
     if p.phase == 1 {
         iface_walk(&mut c, &mut p, view(module), source_index, head.unsafe);
         push_bytes(&mut rtext, view(p.rtext));
+        register_mod_crate(&mut c, view(module), view(head.source), head.std);
         c.iface_loaded.push(module.copy());
         c.iface_loaded_path.push(path.copy());
         c
@@ -67638,6 +68517,9 @@ pub fn main() -> u64 {
         decls: Decl[],
         aliases: Alias[],
         imports: Import[],
+        mod_aliases: ModAlias[],
+        reexports: Reexport[],
+        mod_crates: ModCrate[],
         fields: Field[],
         file_loaded: 0,
         file_cache_index: u64[],
