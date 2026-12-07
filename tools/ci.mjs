@@ -603,7 +603,7 @@ function lint() {
     if (built.status === 0 && compiler && existsSync(compiler)) {
       const dir = join(root, '.work/ci-closure-error');
       mkdirSync(dir, { recursive: true });
-      const body = tail => `fn main() {\n    mut count = 0;\n    mut next = || -> u64 {\n        count += 1;\n        ${tail}\n    };\n    println(next());\n}\n`;
+      const body = tail => `fn main() {\n    mut count := 0;\n    mut next := || -> u64 {\n        count += 1;\n        ${tail}\n    };\n    println(next());\n}\n`;
       writeFileSync(join(dir, 'ok.grl'), body('return count;'));
       writeFileSync(join(dir, 'bad.grl'), body('retur;'));
       const time = file => { const t = Date.now(); const r = spawnSync(compiler, ['check', file], { cwd: dir, encoding: 'utf8', timeout: 600_000 }); return { ms: Date.now() - t, r }; };
