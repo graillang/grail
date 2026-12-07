@@ -23,7 +23,7 @@ pub struct Field {
     pub ty: u8[],
     pub doc: u8[]
 }
-// kind: 0 function, 1 struct, 2 enum, 3 interface, 4 impl, 5 alias.
+// kind: 0 function, 1 struct, 2 enum, 3 interface, 4 impl, 5 alias, 7 error, 8 distinct.
 pub struct Item {
     pub kind: u64,
     pub name: u8[],
@@ -401,6 +401,20 @@ fn ident_at<a>(text: &a [u8], from: u64) -> u8[] {
     }
     return copy_span(text, i, end);
 }
+// Past the claims and layout attributes (`@c`, `@align(8)`, `@no_alloc`) starting at `i`.
+fn skip_claims<a>(text: &a [u8], from: u64) -> u64 {
+    mut i := from;
+    while (i < text.len()) && (text[i] == 64) {
+        i += 1;
+        while (i < text.len()) && (ident_char(text[i].u64()) || (text[i] == 40) || (text[i] == 41) || (text[i] == 44) || digit(text[i].u64())) {
+            i += 1;
+        }
+        while (i < text.len()) && blank(text[i].u64()) {
+            i += 1;
+        }
+    }
+    return i;
+}
 // `fn`, `struct`, `enum`, `interface`, `impl`, `alias` at the start of a line (after attributes and
 // `pub`), as a kind code; 6 when the line starts no declaration this generator documents.
 fn kind_of<a>(row: &a [u8]) -> u64 {
@@ -426,9 +440,14 @@ fn kind_of<a>(row: &a [u8]) -> u64 {
         while (i < row.len()) && blank(row[i].u64()) {
             i += 1;
         }
+        // `pub @c struct`: the layout attributes may follow the visibility too.
+        i = skip_claims(row, i);
     }
     if begins(row, i, "fn") {
         return 0;
+    }
+    if begins(row, i, "distinct") {
+        return 8;
     }
     if begins(row, i, "struct") {
         return 1;
@@ -476,6 +495,7 @@ fn decl_name<a>(text: &a [u8], start: u64, kind: u64) -> u8[] {
         while (i < text.len()) && blank(text[i].u64()) {
             i += 1;
         }
+        i = skip_claims(text, i);
     }
     word := keyword(kind);
     i += word.len();
@@ -499,6 +519,9 @@ fn keyword(kind: u64) -> u8[] {
     }
     if kind == 4 {
         return copy_span("impl", 0, 4);
+    }
+    if kind == 8 {
+        return copy_span("distinct", 0, 8);
     }
     return copy_span("alias", 0, 5);
 }
@@ -711,7 +734,7 @@ fn impl_methods<a, b>(text: &a [u8], from: u64, to: u64, head: &b [u8], starts: 
     }
     return out;
 }
-// The members of a struct, enum or interface block: one entry per top-level `,` (records and enums)
+// The members of a struct, enum or interface block: one entry per top-level `,` (structs and enums)
 // or `;` (interface methods).
 fn member_fields<a>(text: &a [u8], from: u64, to: u64, kind: u64, decl_line: u64, starts: &a u64[], rows: &a u8[][]) -> Field[] {
     mut out := Field[];
@@ -743,7 +766,10 @@ fn member_fields<a>(text: &a [u8], from: u64, to: u64, kind: u64, decl_line: u64
                 depth -= 1;
             }
         } else if (depth == 0) && (((ch == 44) && (kind != 3)) || ((ch == 59) && (kind == 3))) {
-            out.push(make_field(text, start, i, kind, decl_line, starts, rows));
+            field := make_field(text, start, i, kind, decl_line, starts, rows);
+            if (kind != 1) || (field.name.len() != 0) {
+                out.push(field);
+            }
             start = i + 1;
         }
         i += 1;
@@ -757,15 +783,25 @@ fn member_fields<a>(text: &a [u8], from: u64, to: u64, kind: u64, decl_line: u64
     return out;
 }
 fn make_field<a>(text: &a [u8], from: u64, to: u64, kind: u64, decl_line: u64, starts: &a u64[], rows: &a u8[][]) -> Field {
-    body := collapsed(text, from, to);
+    // A member starts at its first token: the line breaks and the comment block above it (its
+    // documentation) are not part of its text.
+    mut first := from;
+    while first < to {
+        if blank(text[first].u64()) || (text[first] == 10) {
+            first += 1;
+        } else if (text[first] == 47) && (first + 1 < to) && (text[first + 1] == 47) {
+            while (first < to) && (text[first] != 10) {
+                first += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    body := collapsed(text, first, to);
     if body.len() == 0 {
         return Field { name: u8[], ty: u8[], doc: u8[] };
     }
     // A member's documentation is the comment block above the line it starts on.
-    mut first := from;
-    while (first < to) && blank(text[first].u64()) {
-        first += 1;
-    }
     mut doc := u8[];
     member_line := line_of(&starts, first) + 1;
     // A member on the declaration's own line has no documentation of its own: the block above that
@@ -793,7 +829,18 @@ fn make_field<a>(text: &a [u8], from: u64, to: u64, kind: u64, decl_line: u64, s
         }
         return Field { name: copy_span(body, 0, end), ty: ty, doc: doc };
     }
-    // A record field: `name: type`, with any refinement clause kept as part of the type.
+    // A struct field: `pub name: type`, with any refinement clause kept as part of the type. Only a
+    // `pub` field is part of the documented surface; a private (or `pub(crate)`) one is skipped.
+    if kind == 1 {
+        if !begins(body, 0, "pub ") {
+            return Field { name: u8[], ty: u8[], doc: u8[] };
+        }
+        rest := span(body, 4, body.len());
+        return struct_field(rest, doc);
+    }
+    return struct_field(body, doc);
+}
+fn struct_field(body: u8[], doc: u8[]) -> Field {
     mut colon: u64 = 0;
     mut depth: u64 = 0;
     while colon < body.len() {
@@ -1024,6 +1071,9 @@ fn anchor_prefix(kind: u64) -> u8[] {
     if kind == 4 {
         return copy_span("impl", 0, 4);
     }
+    if kind == 8 {
+        return copy_span("distinct", 0, 8);
+    }
     return copy_span("alias", 0, 5);
 }
 fn kind_word(kind: u64) -> u8[] {
@@ -1044,6 +1094,9 @@ fn kind_word(kind: u64) -> u8[] {
     }
     if kind == 4 {
         return copy_span("impl", 0, 4);
+    }
+    if kind == 8 {
+        return copy_span("distinct", 0, 8);
     }
     return copy_span("alias", 0, 5);
 }
@@ -1242,8 +1295,10 @@ fn render_module_page<a>(out: &a mut u8[], module: &a Module, refs: &a Ref[], pa
     }
     // Functions, then types, then interfaces, then implementations: a reviewer reads the same order
     // every run, and so does a diff.
-    mut pass: u64 = 0;
-    while pass < 6 {
+    // Types are structs, distinct types, enums and error sets, in that order.
+    order := u64[0, 1, 8, 2, 7, 3, 4, 5];
+    for o in order.len() {
+        pass := order[o];
         for i in module.items.len() {
             item_ref := &module.items[i];
             if item_ref.kind != pass {
@@ -1254,7 +1309,6 @@ fn render_module_page<a>(out: &a mut u8[], module: &a Module, refs: &a Ref[], pa
             }
             render_item(&mut out, &item_ref, &refs, &pages, &pages_of);
         }
-        pass += 1;
     }
     html_tail(&mut out);
     return;
