@@ -13,7 +13,7 @@ error[E0005]: assignment requires mut
 3 |     x = 2;
   |     ^
   |
-  = help: declare it mutable: `mut x = ...`
+  = help: declare it mutable: `mut x := ...`
 ```
 
 ## Several errors per compile
