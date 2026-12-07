@@ -7912,6 +7912,186 @@
     "stdout": "len 2\ngot 1\ntook 1\ndrop 1\nlen 1\nstale\nstale after reuse\nreused 3\nend\ndrop 3\ndrop 2\n"
   },
   {
+    "name": "bump-alloc-mark-rewind-drops",
+    "source": "use bump;\nstruct Tag {\n    n: u64\n}\nimpl Drop for Tag {\n    fn drop(self: &mut Tag) {\n        println(\"drop {}\", self.n);\n    }\n}\nfn main() {\n    mut b = bump::Bump::new(256);\n    x := b.alloc(7);\n    y := b.alloc(Tag { n: 1 });\n    *x = *x + 1;\n    y.n = 5;\n    println(\"{} {} used {}\", *x, y.n, b.used());\n    m := b.mark();\n    z := b.alloc(u64[1, 2, 3]);\n    z.push(4);\n    t := b.alloc(Tag { n: 2 });\n    println(\"{} {} used {}\", z.len(), t.n, b.used());\n    b.rewind(m);\n    println(\"rewound used {}\", b.used());\n    mut s = b.alloc_slice_with(4, |i: u64| -> u64 i * 10);\n    *s.get_mut(2) = 99;\n    println(\"{} {} {} {}\", s.len(), *s.get(1), *s.get(2), s.is_empty());\n    mut r = b.alloc_slice(3, 5);\n    old := r.replace(0, 6);\n    println(\"{} {} {} was {}\", *r.get(0), *r.get(1), *r.get(2), old);\n    mut names = b.alloc_slice(2, u8[104, 105]);\n    names.get_mut(1).push(33);\n    println(\"{} {}\", names.get(0).len(), names.get(1).len());\n    tags := b.alloc_slice_with(2, |i: u64| -> Tag Tag { n: 20 + i });\n    println(\"tags {} {}\", tags.get(0).n, tags.get(1).n);\n    println(\"end\");\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "stdout": "8 5 used 16\n4 2 used 32\ndrop 2\nrewound used 16\n4 10 99 false\n6 5 5 was 5\n2 3\ntags 20 21\nend\ndrop 20\ndrop 21\ndrop 5\n",
+    "note": "lib/bump.grl: allocations live side by side through a shared borrow; rewind drops what it takes back (a vector and a Tag), the bump's end drops the rest, and the end-of-main leak check passes"
+  },
+  {
+    "name": "bump-nested-init-capacity-align",
+    "source": "use bump;\nstruct Tag { n: u64 }\nimpl Drop for Tag { fn drop(self: &mut Tag) { println(\"drop {}\", self.n); } }\nfn main() {\n    mut b = bump::Bump::new(60);\n    println(\"cap {} used {} left {}\", b.capacity(), b.used(), b.remaining());\n    a := b.alloc(Tag { n: 1 });\n    m := b.mark();\n    {\n        c := b.alloc(Tag { n: 2 });\n        // `init` allocates from the same bump: those values are dropped in order too.\n        shared := &b;\n        s := shared.alloc_slice_with(2, |i: u64| -> Tag {\n            shared.alloc(Tag { n: 100 + i });\n            return Tag { n: 10 + i };\n        });\n        println(\"used {} left {}\", b.used(), b.remaining());\n        match b.try_alloc(Tag { n: 3 }) {\n            Some(r) => { println(\"fit {}\", r.n); },\n            None => { println(\"full\"); },\n        }\n        println(\"too big {}\", b.try_alloc_slice(2, 0).is_none());\n        println(\"a {} c {} s {} {}\", a.n, c.n, s.get(0).n, s.get(1).n);\n    }\n    b.rewind(m);\n    println(\"rewound used {}\", b.used());\n    println(\"align {}\", b.align_to(64));\n    println(\"used {}\", b.used());\n    println(\"align again {}\", b.align_to(64));\n    b.reset();\n    println(\"reset used {}\", b.used());\n    x := b.alloc(Tag { n: 4 });\n    println(\"end {}\", x.n);\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "stdout": "cap 64 used 0 left 64\nused 48 left 16\nfit 3\ntoo big true\na 1 c 2 s 10 11\ndrop 3\ndrop 101\ndrop 100\ndrop 10\ndrop 11\ndrop 2\nrewound used 8\nalign true\nused 64\nalign again true\ndrop 1\nreset used 0\nend 4\ndrop 4\n",
+    "note": "an alloc_slice_with initialiser that allocates from the same bump keeps the drop entries in address order, so rewind drops newest first; try_ forms answer None when full; align_to pads to a cache line"
+  },
+  {
+    "name": "bump-zero-capacity-and-rounding",
+    "source": "use bump;\nfn main() {\n    b := bump::Bump::new(0);\n    println(\"cap {} left {}\", b.capacity(), b.remaining());\n    println(\"none {}\", b.try_alloc(1).is_none());\n    e := b.alloc_slice(0, 1);\n    println(\"empty {} {}\", e.len(), e.is_empty());\n    println(\"slice none {}\", b.try_alloc_slice(1, 1).is_none());\n    c := bump::Bump::new(13);\n    println(\"rounded {}\", c.capacity());\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "stdout": "cap 0 left 0\nnone true\nempty 0 true\nslice none true\nrounded 16\n"
+  },
+  {
+    "name": "bump-alloc-out-of-capacity-stops",
+    "source": "use bump;\nfn main() {\n    b := bump::Bump::new(16);\n    b.alloc(1);\n    b.alloc(2);\n    println(\"two\");\n    b.alloc(3);\n    println(\"unreachable\");\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "stdout": "two\n",
+    "signal": "SIGABRT",
+    "stderr": "error: bump: out of capacity"
+  },
+  {
+    "name": "bump-rewind-past-position-stops",
+    "source": "use bump;\nfn main() {\n    mut b = bump::Bump::new(16);\n    b.alloc(1);\n    m := b.mark();\n    b.reset();\n    b.rewind(m);\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "stdout": "",
+    "signal": "SIGABRT",
+    "stderr": "error: bump: rewind to a mark past the current position"
+  },
+  {
+    "name": "bump-slice-index-out-of-range-stops",
+    "source": "use bump;\nfn main() {\n    b := bump::Bump::new(64);\n    s := b.alloc_slice(2, 1);\n    println(\"{}\", *s.get(1));\n    println(\"{}\", *s.get(2));\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "stdout": "1\n",
+    "signal": "SIGABRT",
+    "stderr": "error: bump: slice index out of range"
+  },
+  {
+    "name": "bump-align-not-power-of-two-stops",
+    "source": "use bump;\nfn main() {\n    b := bump::Bump::new(64);\n    b.align_to(3);\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "stdout": "",
+    "signal": "SIGABRT",
+    "stderr": "error: bump: alignment must be a power of two no larger than 64"
+  },
+  {
+    "name": "bump-reject-ref-used-after-rewind",
+    "source": "use bump;\nfn main() {\n    mut b = bump::Bump::new(64);\n    m := b.mark();\n    x := b.alloc(1);\n    b.rewind(m);\n    println(\"{}\", *x);\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "reject": true,
+    "diagnostic": "borrow conflicts with active access"
+  },
+  {
+    "name": "bump-reject-ref-used-after-reset",
+    "source": "use bump;\nfn main() {\n    mut b = bump::Bump::new(64);\n    x := b.alloc(1);\n    b.reset();\n    *x = 2;\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "reject": true,
+    "diagnostic": "borrow conflicts with active access"
+  },
+  {
+    "name": "bump-reject-ref-outlives-bump",
+    "source": "use bump;\nfn leak<a>() -> &a mut u64 {\n    b := bump::Bump::new(64);\n    return b.alloc(1);\n}\nfn main() { println(\"{}\", *leak()); }\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "reject": true,
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
+    "name": "bump-reject-storing-a-borrow",
+    "source": "use bump;\nfn main() {\n    b := bump::Bump::new(64);\n    v := u64[1];\n    r := b.alloc(&v);\n    println(\"{}\", r.len());\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "reject": true,
+    "diagnostic": "type does not satisfy Owned"
+  },
+  {
+    "name": "bump-reject-slice-used-after-reset",
+    "source": "use bump;\nfn main() {\n    mut b = bump::Bump::new(64);\n    s := b.alloc_slice_with(2, |i: u64| -> u64 i);\n    b.reset();\n    println(\"{}\", *s.get(0));\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "reject": true,
+    "diagnostic": "borrow conflicts with active access"
+  },
+  {
+    "name": "bump-reject-two-live-get-mut",
+    "source": "use bump;\nfn main() {\n    b := bump::Bump::new(64);\n    mut s = b.alloc_slice_with(2, |i: u64| -> u64 i);\n    p := s.get_mut(0);\n    q := s.get_mut(1);\n    *p = 1;\n    *q = 2;\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "reject": true,
+    "diagnostic": "use of moved, borrowed or partially initialized value"
+  },
+  {
+    "name": "bump-reject-move-while-borrowed",
+    "source": "use bump;\nfn main() {\n    b := bump::Bump::new(64);\n    x := b.alloc(1);\n    c := b;\n    println(\"{}\", *x);\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "reject": true,
+    "diagnostic": "move of unavailable or borrowed value"
+  },
+  {
+    "name": "bump-reject-drop-while-borrowed",
+    "source": "use bump;\nfn main() {\n    b := bump::Bump::new(64);\n    x := b.alloc(1);\n    drop(b);\n    println(\"{}\", *x);\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl"
+    ],
+    "reject": true,
+    "diagnostic": "drop of moved or unavailable value"
+  },
+  {
+    "name": "bump-reject-capture-by-thread",
+    "source": "use bump;\nuse thread;\nfn main() {\n    b := bump::Bump::new(64);\n    t := thread::spawn<u64>(thread::config(), |ctx: (&thread::Ctx)| -> u64 { return b.used(); })!;\n    println(t.join());\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/core.grl",
+      "lib/clone.grl",
+      "lib/thread.grl"
+    ],
+    "reject": true,
+    "diagnostic": "unclassified foreign authority"
+  },
+  {
     "name": "refinement-param-violated",
     "source": "fn take(align: u64 where align % 16 == 0) -> u64 {\n    return align;\n}\n\nfn main() -> u64 {\n    println(take(16));\n    println(take(seventeen()));\n    return 0;\n}\nfn seventeen() -> u64 {\n    return 17;\n}\n",
     "signal": "SIGABRT",
