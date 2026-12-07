@@ -8272,7 +8272,7 @@ fn fail_unusable<a>(c: &a mut C, place: u64) {
             push_bytes(&mut help, name);
             push_bytes(&mut help, " = ...`), or give the declaration a value (`mut ");
             push_bytes(&mut help, name);
-            push_bytes(&mut help, " = ...`)");
+            push_bytes(&mut help, " := ...`)");
             diag_help(&mut c, help);
         } else if state == 3 {
             push_bytes(&mut msg, "` may have been moved on another path");
@@ -67752,6 +67752,24 @@ fn statement_body<a>(c: &a mut C) {
             pv_ir_add_all(&mut c, &gains);
         }
         return;
+    }
+    // `x.drop();` is `drop(x);`: the binding ends without being read, so a value a field was
+    // moved out of (`views := box.views; box.drop();`) drops what it still owns.
+    if (c.raw == 0) && (kind(&mut c) == 1) && is_at(&mut c, c.pos + 1, ".") && is_at(&mut c, c.pos + 2, "drop")
+        && is_at(&mut c, c.pos + 3, "(") && is_at(&mut c, c.pos + 4, ")") && is_at(&mut c, c.pos + 5, ";") {
+        name := tok_text(&mut c, c.pos);
+        l := find_local(&mut c, name);
+        if (l != 0) && !user_postfix_method(&mut c, local_ty(&mut c, l - 1), "drop") {
+            slot := local_id(&mut c, l - 1);
+            // Only a binding that still holds its value (some fields may have moved out): one that
+            // was moved whole is read below, which names the move.
+            place := place_of(&mut c, slot);
+            if (place != 0) && (ownership::status(&c.check, place) == 1) {
+                c.pos += 6;
+                drop_slot(&mut c, slot);
+                return;
+            }
+        }
     }
     if statement_builtin(&mut c, "drop") {
         expect(&mut c, "(");
