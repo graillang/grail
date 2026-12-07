@@ -1,0 +1,100 @@
+// The Windows twin of net_full_duplex.grl: 32 loopback connections, each with a reader task and a
+// writer task on both ends - 128 tasks, 64 sockets each read and written at once. On Windows a
+// socket's receive and send are overlapped operations; when they shared one operation record, a
+// pending WSARecv held up the WSASend of the same socket (and two issues could claim the record
+// together). Every byte is checked; a reader that gets nothing for 20 s reports it instead of hanging.
+use host;
+use net;
+
+const PAIRS: u64 = 32;
+const BYTES: u64 = 262144;
+const CHUNK: u64 = 65536;
+const GIVE_UP_MS: u64 = 20000;
+
+fn byte_at(seed: u64, i: u64) -> u8 {
+    return ((i * 7 + seed) % 251).u8();
+}
+
+// A task's argument: the descriptor and the stream's seed in one word.
+fn pack(fd: u64, seed: u64) -> u64 {
+    return fd * 1048576 + seed;
+}
+
+fn writer(job: u64, unused: u64) -> u64 {
+    fd := job / 1048576;
+    seed := job % 1048576;
+    mut sent := 0;
+    mut chunk := u8[0; CHUNK];
+    while sent < BYTES {
+        for i in CHUNK {
+            chunk[i] = byte_at(seed, sent + i);
+        }
+        if host::write_fd(fd, &chunk) != CHUNK {
+            println(f"writer {seed}: short write after {sent}");
+            return 0;
+        }
+        sent += CHUNK;
+    }
+    return 1;
+}
+
+fn reader(job: u64, unused: u64) -> u64 {
+    fd := job / 1048576;
+    seed := job % 1048576;
+    deadline := host::now_ns() + GIVE_UP_MS * 1000000;
+    mut got := 0;
+    while got < BYTES {
+        if host::wait_fd_until(fd, 1, deadline) != 0 {
+            println(f"reader {seed}: stalled after {got} bytes");
+            return 0;
+        }
+        data := host::read_fd(fd, CHUNK);
+        if data.len() == 0 {
+            println(f"reader {seed}: closed after {got} bytes");
+            return 0;
+        }
+        for i in data.len() {
+            if data[i] != byte_at(seed, got + i) {
+                println(f"reader {seed}: wrong byte at {got + i}");
+                return 0;
+            }
+        }
+        got += data.len();
+    }
+    return 1;
+}
+
+// Every task answers 1 when its stream arrived whole; the scope answers how many did.
+fn body<s>(sc: &s Scope<u64>, unused: u64) -> u64 {
+    listener := net::bind("127.0.0.1", 0)!;
+    port := listener.port();
+    mut tasks := Task<u64>[];
+    mut streams := net::TcpStream[];
+    for k in PAIRS {
+        client := net::connect("127.0.0.1", port)!;
+        server := listener.accept()!;
+        // Four streams per pair, four seeds: client->server and server->client each have a writer
+        // on one end and a reader on the other, and each descriptor has one task per direction.
+        tasks.push(sc.spawn(pack(client.fd(), 4 * k), writer));
+        tasks.push(sc.spawn(pack(server.fd(), 4 * k), reader));
+        tasks.push(sc.spawn(pack(server.fd(), 4 * k + 1), writer));
+        tasks.push(sc.spawn(pack(client.fd(), 4 * k + 1), reader));
+        streams.push(client);
+        streams.push(server);
+    }
+    mut whole := 0;
+    while let Some(t) = tasks.pop() {
+        whole += t.join();
+    }
+    // Closed only once every task that uses them is done.
+    while let Some(s) = streams.pop() {
+        s.close();
+    }
+    listener.close();
+    return whole;
+}
+
+fn main() {
+    println(PAIRS);
+    println(task_scope(0, body));
+}

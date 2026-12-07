@@ -1,0 +1,125 @@
+// Channel deadlines and selection: recv_until times out at (not before) its deadline and returns a
+// value that is there; send_until hands the value back from a full channel; try_* never wait;
+// select2/select_any see values, report closure, and miss nothing when eight producers race them;
+// framed values (an array, a ^struct) round-trip through the one-word slots.
+module chan_deadlines;
+use chan;
+use time;
+use thread;
+use rc;
+
+struct Quad {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64
+}
+
+fn main() {
+    // 1. recv_until on an empty channel: TimedOut, at the deadline.
+    empty: chan::Channel<u64> = chan::Channel::bounded(1);
+    start := time::now();
+    match empty.recv_until(start.after_ms(50)) {
+        e: time::WaitError => {
+            match e {
+                .TimedOut => { println("timed out"); },
+                .Cancelled => { println("cancelled"); }
+            }
+        },
+        _ => { println("value"); }
+    }
+    println(start.elapsed_ms() >= 50);
+
+    // 2. A value that is there is returned at once.
+    empty.send(7);
+    println((empty.recv_until(time::now().after_ms(1000))!)!);
+
+    // 3. send_until on a full channel hands the value back.
+    full: chan::Channel<u64> = chan::Channel::bounded(1);
+    full.send(1);
+    match full.send_until(8, time::now().after_ms(30)) {
+        refused: chan::Refused<u64> => {
+            match refused {
+                .TimedOut(v) => { println(f"refused {v}"); },
+                _ => { println("other"); }
+            }
+        },
+        _ => { println("sent"); }
+    }
+
+    // 4. try_send / try_recv never wait.
+    match full.try_send(9) {
+        refused: chan::Refused<u64> => {
+            match refused {
+                .Full(v) => { println(f"full {v}"); },
+                _ => { println("other"); }
+            }
+        },
+        _ => { println("sent"); }
+    }
+    println(full.try_recv()!);
+    println(full.try_recv().is_none());
+
+    // 5. Closed and empty: None, not a timeout.
+    full.close();
+    println(full.recv_until(time::now().after_ms(1000))!.is_none());
+
+    // 6. select2 over two element types.
+    a: chan::Channel<u64> = chan::Channel::bounded(4);
+    b: chan::Channel<string> = chan::Channel::bounded(4);
+    b.send("late".to_string());
+    match chan::select2(&a, &b, None)! {
+        .First(v) => { println(f"first {v}"); },
+        .Second(s) => { println(f"second {s}"); },
+        .Closed => { println("closed"); }
+    }
+    match chan::select2(&a, &b, Some(time::now().after_ms(30))) {
+        e: time::WaitError => { println("select timed out"); },
+        _ => { println("select value"); }
+    }
+    a.close();
+    b.close();
+    match chan::select2(&a, &b, None)! {
+        .Closed => { println("both closed"); },
+        _ => { println("value"); }
+    }
+
+    // 7. Framed values: boxed into the one-word slot and back, neighbours intact.
+    arrays: chan::Channel<[4]u64> = chan::Channel::bounded(2);
+    arrays.send([1, 2, 3, 4]);
+    arrays.send([5, 6, 7, 8]);
+    first := arrays.recv()!;
+    second := arrays.recv()!;
+    println(first[0] + first[3] + second[0] + second[3]);
+    quads: chan::Channel<^Quad> = chan::Channel::bounded(1);
+    quads.send(^Quad { a: 1, b: 2, c: 3, d: 4 });
+    q := quads.recv()!;
+    println(q.a + q.b + q.c + q.d);
+
+    // 8. Eight producers race one select_any: every value arrives once, and closure ends it.
+    mut eight: chan::Channel<u64>[] = [];
+    for p in 8 {
+        eight.push(chan::bounded<u64>(4));
+    }
+    shared := rc::Arc::new(eight);
+    mut producers: thread::Thread<u64>[] = [];
+    for p in 8 {
+        mine := shared.clone();
+        producers.push(thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {
+            ch := &mine.get()[p];
+            for i in 1000 {
+                ch.send(i + 1);
+            }
+            ch.close();
+            return 0;
+        })!);
+    }
+    mut sum := 0;
+    while let Some(picked) = chan::select_any(shared.get(), None)! {
+        sum += picked.value;
+    }
+    while let Some(t) = producers.pop() {
+        t.join();
+    }
+    println(sum);
+}

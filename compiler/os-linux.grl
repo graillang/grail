@@ -140,6 +140,10 @@ fn rt_syscall(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 74 {
         return raw_syscall(82, a, b, c);
     }
+    // fdatasync(2): 75 on x86-64, 83 on the generic table (aarch64 and riscv64).
+    if n == 75 {
+        return raw_syscall(83, a, b, c);
+    }
     // A dedicated thread's attributes: prctl, sched_setaffinity, sched_setscheduler, setpriority.
     if n == 157 {
         return raw_syscall(167, a, b, c);
@@ -515,9 +519,12 @@ fn rt_os_sched_prepare() -> u64 {
 }
 
 // ---- reactor: epoll, eventfd and timerfd --------------------------------------------------------
-// The portable scheduler owns the task states; this module owns the file descriptors. Readiness and
-// timers are one-shot epoll registrations whose data word is the task to wake, and the eventfd is
-// the fence that makes the reactor complete a batch.
+// The portable scheduler owns the task states; this module owns the file descriptors. A descriptor
+// a task waits on is registered once, for both directions and edge-triggered, for as long as it is
+// open (rt_os_fd_register; removed by rt_fd_forget on close); its data word is the descriptor's
+// FdWait entry with bit 0 set, and an event fires only its own direction's waiters. A timer is a
+// one-shot timerfd registration whose data word is the task itself (even), and data 0 is the
+// eventfd: the fence that makes the reactor complete a batch.
 fn rt_os_ready() -> u64 {
     return 1;
 }
@@ -569,15 +576,24 @@ fn rt_os_reactor_loop(s: u64) -> u64 {
         if rt_error(n) == 0 {
             mut i := 0;
             while i < n {
-                mut at := events + i * width + 8;
+                base := events + i * width;
+                mut at := base + 8;
                 if width == 12 {
-                    at = events + i * 12 + 4;
+                    at = base + 4;
                 }
-                task := raw_load(at);
-                if task == 0 {
-                    rt_syscall(0, raw_load(s + 48), scratch, 8);
+                word := raw_load(at);
+                if word == 0 {
+                    rt_syscall(0, raw_load(s + 48), scratch, 8); // the fence
+                } else if (word & 1) != 0 {
+                    mask := raw_load(base) & 4294967295;
+                    if (mask & 8217) != 0 {
+                        rt_fd_fire(word - 1, 0, 1); // EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP
+                    }
+                    if (mask & 28) != 0 {
+                        rt_fd_fire(word - 1, 1, 1); // EPOLLOUT | EPOLLERR | EPOLLHUP
+                    }
                 } else {
-                    rt_wake(task);
+                    rt_wake(word); // a timer's task
                 }
                 i += 1;
             }
@@ -586,33 +602,94 @@ fn rt_os_reactor_loop(s: u64) -> u64 {
     }
     return 0;
 }
-// One-shot readiness registration for `task`. Returns 0 when armed, non-zero when the descriptor
-// cannot be watched (the caller then retries the operation instead of parking).
-fn rt_os_wait_fd(s: u64, fd: u64, events: u64, task: u64) -> u64 {
+// The registration every descriptor gets the first time a task waits on it: both directions,
+// edge-triggered, for as long as the descriptor lives; the data word is its FdWait entry with bit 0
+// set. EEXIST means a registration survived a close this runtime did not see (a close through
+// libc): it is replaced. Answers the interest, or 0 when epoll will not watch the descriptor (EPERM:
+// a regular file, which is always ready).
+fn rt_os_fd_register(s: u64, fd: u64, e: u64) -> u64 {
+    interest := 2147491845; // EPOLLET (1 << 31) | EPOLLRDHUP (8192) | EPOLLOUT (4) | EPOLLIN (1)
+    epoll := raw_load(s + 40);
+    if epoll == 0 {
+        return 0;
+    }
+    ev := rt_alloc(16);
+    raw_store(ev, interest);
+    rt_os_epoll_data(ev, e + 1);
+    mut r := rt_syscall4(233, epoll, 1, fd, ev);
+    if r == ERR_EEXIST {
+        r = rt_syscall4(233, epoll, 3, fd, ev);
+    }
+    rt_free(ev);
+    if rt_error(r) != 0 {
+        return 0;
+    }
+    return interest;
+}
+fn rt_os_fd_unregister(s: u64, fd: u64) -> u64 {
+    rt_syscall4(233, raw_load(s + 40), 2, fd, 0);
+    return 0;
+}
+// epoll_event's data word: packed after the 32-bit mask on x86-64, at +8 on the other targets.
+fn rt_os_epoll_data(ev: u64, word: u64) -> u64 {
+    if raw_target() == 0 {
+        raw_store(ev + 4, word);
+    } else {
+        raw_store(ev + 8, word);
+    }
+    return 0;
+}
+// A timer's timerfd: one-shot, its data word the task itself (even, so the reactor wakes it).
+fn rt_os_arm_task(s: u64, fd: u64, task: u64) -> u64 {
     epoll := raw_load(s + 40);
     if epoll == 0 {
         return 1;
     }
     ev := rt_alloc(16);
-    raw_store(ev, events + 1073741824); // EPOLLONESHOT
-    if raw_target() == 0 {
-        raw_store(ev + 4, task);
-    } else {
-        raw_store(ev + 8, task);
-    }
-    mut r := rt_syscall4(233, epoll, 1, fd, ev);
-    if r == 0.wrap_sub(17) {
-        r = rt_syscall4(233, epoll, 3, fd, ev);
-    }
+    raw_store(ev, 1073741825); // EPOLLONESHOT | EPOLLIN
+    rt_os_epoll_data(ev, task);
+    r := rt_syscall4(233, epoll, 1, fd, ev);
     rt_free(ev);
-    if rt_error(r) {
+    if rt_error(r) != 0 {
         return 1;
     }
     return 0;
 }
-fn rt_os_wait_done(s: u64, fd: u64) -> u64 {
-    rt_syscall4(233, raw_load(s + 40), 2, fd, 0);
-    return 0;
+// A thread's wait (or an offloaded one): ppoll for what is left of the deadline. 0 ready (or an
+// error the operation will report), 3 the deadline passed.
+fn rt_os_poll_fd(fd: u64, events: u64, deadline_ns: u64) -> u64 {
+    fds := rt_alloc(8);
+    spec := rt_alloc(16);
+    mut code := 3;
+    loop {
+        raw_store(fds, (fd & 4294967295) + events * 4294967296);
+        mut timeout := 0;
+        if deadline_ns != 0 {
+            now := f_host_now_ns();
+            if deadline_ns <= now {
+                break;
+            }
+            left := deadline_ns - now;
+            raw_store(spec, rt_div(left, 1000000000));
+            raw_store(spec + 8, left % 1000000000);
+            timeout = spec;
+        }
+        r := rt_syscall4(271, fds, 1, timeout, 0);
+        if r == ERR_EINTR {
+            continue;
+        }
+        if r != 0 {
+            code = 0;
+            break;
+        }
+    }
+    rt_free(spec);
+    rt_free(fds);
+    return code;
+}
+// Directories can be opened and fsync'd here: what makes a rename durable (f_host_sync_dir).
+fn rt_os_dir_sync() -> u64 {
+    return 1;
 }
 // A relative timer over the reactor: one timerfd per sleep, registered like any other readiness
 // source, with its descriptor remembered in the task's wait key so the caller can close it.
@@ -630,7 +707,7 @@ fn rt_os_timer(s: u64, task: u64, ms: u64) -> u64 {
         return 1;
     }
     rt_free(spec);
-    if rt_os_wait_fd(s, fd, 1, task) != 0 {
+    if rt_os_arm_task(s, fd, task) != 0 {
         rt_syscall(3, fd, 0, 0);
         return 1;
     }
@@ -640,7 +717,7 @@ fn rt_os_timer(s: u64, task: u64, ms: u64) -> u64 {
 fn rt_os_timer_done(s: u64, task: u64) -> u64 {
     fd := raw_load(task + 32);
     if fd != 0 {
-        rt_os_wait_done(s, fd);
+        rt_os_fd_unregister(s, fd);
         rt_syscall(3, fd, 0, 0);
         raw_store(task + 32, 0);
     }
@@ -1252,6 +1329,26 @@ fn rt_cwd(buf: u64, size: u64) -> u64 {
     return n;
 }
 
+// Fills `n` bytes at `buf` from the kernel's CSPRNG (getrandom(2): 318 on x86-64, 278 on the
+// generic table). A failure aborts; there is no weaker fallback.
+fn rt_os_random(buf: u64, n: u64) -> u64 {
+    mut number := 318;
+    if raw_target() != 0 {
+        number = 278;
+    }
+    mut used := 0;
+    while used < n {
+        r := raw_syscall(number, buf + used, n - used, 0);
+        if r == ERR_EINTR {
+            continue;
+        }
+        if (rt_error(r) != 0) || (r == 0) || (n - used < r) {
+            rt_abort();
+        }
+        used += r;
+    }
+    return 0;
+}
 // Whether `fd` has data (or has reached its end) within `timeout_ms` milliseconds: 1 when it does,
 // 0 when the time passed first, or a wrapped negative errno. ppoll with one pollfd and a timespec,
 // on both ABIs: the generic table has no poll(2).

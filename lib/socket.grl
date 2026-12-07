@@ -13,10 +13,12 @@ use order;
 // linked against libc. A build that cannot find `-lc` (a static cross build without a sysroot)
 // cannot link it; build and test it where the host's libc is available.
 //
-// Every socket is created non-blocking, and every wait is a `poll` in one-millisecond slices with a
-// deadline, so a waiting task suspends through `host::sleep_ms` and the other tasks on the worker keep
-// running. Reads and writes go through `host::read_fd`/`host::write_fd`, which suspend the task on a
-// descriptor the runtime did not create just as they do on one it did.
+// Every socket is created non-blocking. An operation is tried first, and only when it would block
+// does the task wait: `host::wait_fd_until` parks it on the runtime's reactor until the descriptor
+// is ready or the deadline passes, so nothing polls and the other tasks on the worker keep running.
+// Writes go through `host::write_fd`, which suspends the task on a descriptor the runtime did not
+// create just as it does on one it did. A descriptor is closed through `host::close`, never libc's
+// `close`: the runtime keeps one reactor registration per descriptor and drops it there.
 //
 // A stream, a listener and a datagram socket each own one descriptor: `close` releases it, and a
 // value that is simply dropped leaks it until the process exits (Grail has no destructor).
@@ -32,10 +34,8 @@ extern "C" lib "c" as "setsockopt" fn c_setsockopt(fd: i32, level: i32, name: i3
 extern "C" lib "c" as "getsockopt" fn c_getsockopt(fd: i32, level: i32, name: i32, value: CMutPtr, len: CMutPtr) -> i32;
 extern "C" lib "c" as "sendto" fn c_sendto(fd: i32, data: &[u8], flags: i32, addr: CPtr, addrlen: u32) -> i64;
 extern "C" lib "c" as "recvfrom" fn c_recvfrom(fd: i32, buffer: &mut [u8], flags: i32, addr: CMutPtr, addrlen: CMutPtr) -> i64;
-extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "memcpy" fn c_memcpy(dst: CMutPtr, src: CPtr, count: u64) -> CMutPtr;
 extern "C" lib "c" as "__errno_location" fn c_errno_location() -> CPtr;
-extern "C" lib "c" as "close" fn c_close(fd: i32) -> i32;
 
 const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
@@ -49,14 +49,17 @@ const SO_REUSEADDR: u64 = 2;
 // IPPROTO_IPV6, the level IPV6_V6ONLY is set at (which is not AF_INET6).
 const IPPROTO_IPV6: u64 = 41;
 const IPV6_V6ONLY: u64 = 26;
-const POLLIN: u64 = 1;
-const POLLOUT: u64 = 4;
+// host::wait_fd_until's directions.
+const READABLE: u64 = 1;
+const WRITABLE: u64 = 4;
 const EINPROGRESS: u64 = 115;
 const EALREADY: u64 = 114;
 const EAGAIN: u64 = 11;
 const EINTR: u64 = 4;
 const ETIMEDOUT: u64 = 110;
 const ENOTCONN: u64 = 107;
+const ECANCELED: u64 = 125;
+const ECONNABORTED: u64 = 103;
 
 // One open TCP connection.
 pub struct Stream {
@@ -200,29 +203,25 @@ fn decode_port(bytes: &u8[]) -> u64 {
     return bytes[2].u64() * 256 + bytes[3].u64();
 }
 
-// Waits until `fd` is ready for `events` (POLLIN or POLLOUT), for at most `timeout_ms`. Each slice
-// suspends the task, so a waiting read does not stop the other tasks on the worker.
-fn ready(fd: u64, events: u64, timeout_ms: u64) -> bool {
-    mut buf := u8[0; 8];
-    buf[0] = fd % 256;
-    buf[1] = fd / 256 % 256;
-    buf[2] = fd / 65536 % 256;
-    buf[3] = fd / 16777216 % 256;
-    buf[4] = events % 256;
-    deadline := host::now_ms() + timeout_ms;
-    loop {
-        mut ready_now: i32 = 0;
-        unsafe {
-            ready_now = c_poll(buf.cptr_mut(), 1, 0);
-        }
-        if ready_now > 0 {
-            return true;
-        }
-        if host::now_ms() >= deadline {
-            return false;
-        }
-        host::sleep_ms(1);
+// The monotonic deadline `timeout_ms` from now, in nanoseconds; 0 - no deadline - for 0.
+fn deadline_after(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 {
+        return 0;
     }
+    return host::now_ns() + timeout_ms * 1000000;
+}
+
+// Parks this task until `fd` is ready for `events` (READABLE or WRITABLE) or `deadline_ns` passes.
+// The runtime's reactor wakes it: no slice, no sleep, no CPU while it waits.
+fn ready(fd: u64, events: u64, deadline_ns: u64) -> io::Error!() {
+    code := host::wait_fd_until(fd, events, deadline_ns);
+    if code == 0 {
+        return ();
+    }
+    if code == 3 {
+        return failure(ETIMEDOUT);
+    }
+    return failure(ECANCELED);
 }
 
 // The pending error on a socket (SO_ERROR), which a completed non-blocking connect reports here.
@@ -314,30 +313,25 @@ pub fn connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream {
     if rc != 0 {
         errno := errno_now();
         if errno == EINPROGRESS || errno == EALREADY || errno == EINTR {
-            // A non-blocking connect reports its result through poll and SO_ERROR.
-            if !ready(fd, POLLOUT, timeout_ms) {
-                unsafe {
-                    c_close(fd.i32());
-                }
-                return failure(ETIMEDOUT);
+            // A non-blocking connect reports its result through writability and SO_ERROR.
+            match ready(fd.u64(), WRITABLE, deadline_after(timeout_ms)) {
+                e: io::Error => {
+                    host::close(fd.u64());
+                    return e;
+                },
+                _ => {}
             }
-            pending := pending_error(fd);
+            pending := pending_error(fd.u64());
             if pending != 0 {
-                unsafe {
-                    c_close(fd.i32());
-                }
+                host::close(fd.u64());
                 return failure(pending.u64());
             }
-            if !connected(fd) {
-                unsafe {
-                    c_close(fd.i32());
-                }
+            if !connected(fd.u64()) {
+                host::close(fd.u64());
                 return failure(ENOTCONN);
             }
         } else {
-            unsafe {
-                c_close(fd.i32());
-            }
+            host::close(fd.u64());
             return failure(errno);
         }
     }
@@ -365,9 +359,7 @@ pub fn bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener {
     if family == 6 {
         if !set_int_option(fd.u64(), IPPROTO_IPV6, IPV6_V6ONLY, only) {
             errno := errno_now();
-            unsafe {
-                c_close(fd.i32());
-            }
+            host::close(fd.u64());
             return failure(errno);
         }
     } else {
@@ -381,9 +373,7 @@ pub fn bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener {
     }
     if rc != 0 {
         errno := errno_now();
-        unsafe {
-            c_close(fd.i32());
-        }
+        host::close(fd.u64());
         return failure(errno);
     }
     mut listening: i32 = 0;
@@ -392,9 +382,7 @@ pub fn bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener {
     }
     if listening != 0 {
         errno := errno_now();
-        unsafe {
-            c_close(fd.i32());
-        }
+        host::close(fd.u64());
         return failure(errno);
     }
     return Listener { fd: fd.u64(), family: family, v6_only: only.u64() };
@@ -439,39 +427,42 @@ impl Stream {
         return self.fd;
     }
 
-    // Reads up to `buffer.len()` bytes; 0 means the peer closed the connection (or the wait timed
-    // out first, which `timeout_ms` decides).
+    // Reads up to `buffer.len()` bytes; 0 means the peer closed the connection, or nothing arrived
+    // within `timeout_ms` (0 waits for good).
     pub fn read(&mut self, buffer: &mut u8[], timeout_ms: u64) -> u64 {
-        if !ready(self.fd, POLLIN, timeout_ms) {
-            return 0;
+        deadline := deadline_after(timeout_ms);
+        loop {
+            mut got: i64 = 0;
+            unsafe {
+                got = c_recvfrom(self.fd.i32(), buffer, 0, CMutPtr::null(), CMutPtr::null());
+            }
+            if got >= 0 {
+                return got.u64();
+            }
+            errno := errno_now();
+            if errno == EINTR {
+                continue;
+            }
+            if errno != EAGAIN {
+                return 0;
+            }
+            ready(self.fd, READABLE, deadline) ?? return 0;
         }
-        data := host::read_fd(self.fd, buffer.len());
-        count := data.len();
-        mut i := 0;
-        while i < count {
-            buffer[i] = data[i];
-            i += 1;
-        }
-        return count;
     }
 
-    // Every byte until the peer closes the connection (or the wait times out).
+    // Every byte until the peer closes the connection or `timeout_ms` passes with nothing arriving.
     pub fn read_all(&mut self, timeout_ms: u64) -> u8[] {
         mut out := u8[];
+        mut chunk := u8[0; 4096];
         loop {
-            if !ready(self.fd, POLLIN, timeout_ms) {
-                break;
-            }
-            data := host::read_fd(self.fd, 4096);
-            count := data.len();
+            count := self.read(&mut chunk, timeout_ms);
             if count == 0 {
-                break;
+                return out;
             }
-            for b in data {
-                out.push(b);
+            for i in count {
+                out.push(chunk[i]);
             }
         }
-        return out;
     }
 
     // Writes every byte; false means the connection failed partway and only a prefix was written.
@@ -524,12 +515,10 @@ impl Listener {
         return self.v6_only;
     }
 
-    // Waits for the next connection, for at most `timeout_ms`.
+    // Waits for the next connection, for at most `timeout_ms` (0 waits for good).
     pub fn accept(&self, timeout_ms: u64) -> io::Error!Stream {
+        deadline := deadline_after(timeout_ms);
         loop {
-            if !ready(self.fd, POLLIN, timeout_ms) {
-                return failure(ETIMEDOUT);
-            }
             mut peer := u8[0; 28];
             mut length := u8[0; 4];
             length[0] = 28;
@@ -541,11 +530,13 @@ impl Listener {
                 return Stream { fd: fd.u64() };
             }
             errno := errno_now();
-            if errno != EAGAIN {
-                if errno != EINTR {
-                    return failure(errno);
-                }
+            if errno == EINTR || errno == ECONNABORTED {
+                continue;
             }
+            if errno != EAGAIN {
+                return failure(errno);
+            }
+            ready(self.fd, READABLE, deadline)?;
         }
     }
 
@@ -585,26 +576,31 @@ impl Datagram {
         return sent == data.len().i64();
     }
 
-    // One datagram and its sender, or none when the wait timed out.
+    // One datagram and its sender, or none when nothing arrived within `timeout_ms` (0 waits for
+    // good).
     pub fn recv_packet(&self, buffer: &mut u8[], timeout_ms: u64) -> Packet? {
-        if !ready(self.fd, POLLIN, timeout_ms) {
-            return None;
+        deadline := deadline_after(timeout_ms);
+        loop {
+            mut source := u8[0; 28];
+            mut length := u8[0; 4];
+            length[0] = 28;
+            mut got: i64 = 0;
+            unsafe {
+                got = c_recvfrom(self.fd.i32(), buffer, 0, source.cptr_mut(), length.cptr_mut());
+            }
+            if got >= 0 {
+                from := decode(&source) ?? return None;
+                return Some(Packet { count: got.u64(), from: from, port: decode_port(&source) });
+            }
+            errno := errno_now();
+            if errno == EINTR {
+                continue;
+            }
+            if errno != EAGAIN {
+                return None;
+            }
+            ready(self.fd, READABLE, deadline) ?? return None;
         }
-        mut source := u8[0; 28];
-        mut length := u8[0; 4];
-        length[0] = 28;
-        mut got: i64 = 0;
-        unsafe {
-            got = c_recvfrom(self.fd.i32(), buffer, 0, source.cptr_mut(), length.cptr_mut());
-        }
-        if got < 0 {
-            return None;
-        }
-        from := decode(&source);
-        if from.is_none() {
-            return None;
-        }
-        return Some(Packet { count: got.u64(), from: from!, port: decode_port(&source) });
     }
 
     // One datagram, or 0 when the wait timed out (or the datagram was empty).

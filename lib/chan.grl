@@ -1,6 +1,7 @@
 module chan;
 use sync;
 use host;
+use time;
 
 // A bounded multi-producer multi-consumer channel (docs/design/concurrency-model.md, D7: bounded MPMC,
 // no unbounded channel). It is crossbeam-channel's array flavour: a ring of `capacity` slots, each
@@ -30,6 +31,12 @@ use host;
 // It is shared by reference between the threads or tasks that use it - wrap it in an `rc::Arc` to
 // hand it to `thread::spawn`. A task that waits spins on its worker for at most a few microseconds,
 // then parks and gives the worker away.
+//
+// Beside the waiting `send`/`recv`: `try_send`/`try_recv` never wait, `send_until`/`recv_until` wait
+// until a deadline (and answer a cancellation of the task's scope), and `select2`/`select_any` wait
+// for whichever of several channels has a value first. A send that cannot complete hands its value
+// back (`Refused`). A slot holds one word whatever `T` is (`value_at`): a large value sent often is
+// better sent as `^T`, one box the receiver keeps.
 pub unsafe struct Channel<T>: transferable, shareable {
     // One block: `head`, `tail` and the two waiting counts each on a cache line of their own (as
     // crossbeam pads them), then the slots, a stamp word and a value word each. `block` is what
@@ -44,8 +51,26 @@ pub unsafe struct Channel<T>: transferable, shareable {
     lap: u64,
     gate: Mutex<u64>,
     receivers: sync::Condition,
-    senders: sync::Condition
+    senders: sync::Condition,
+    // The addresses of the selects parked on this channel (`select2`, `select_any`): each hand-off
+    // and the close fire them.
+    selectors: Mutex<u64[]>
 }
+
+// Why a send handed its value back.
+pub enum Refused<T> { Full(T), Closed(T), TimedOut(T), Cancelled(T) }
+
+// What `select2` received.
+pub enum Selected2<A, B> { First(A), Second(B), Closed }
+
+// What `select_any` received: the value and the index of the channel it came from.
+pub struct Picked<T> {
+    pub index: u64,
+    pub value: T
+}
+
+// How long one receive or send may wait.
+enum Patience { Never, Forever, Until(time::Instant) }
 
 // The cells, by their place in the table.
 const HEAD: u64 = 0;
@@ -84,7 +109,7 @@ impl<T> Channel<T> {
                 (base + SLOTS + 16 * i).mut_ptr<u64>().write(i);
                 cells.add(STAMPS + i).write(base + SLOTS + 16 * i);
             }
-            return Channel { block: block, base: base, cells: cells, cap: n, mark: mark, lap: mark * 2, gate: Mutex::new(0), receivers: sync::Condition::new(), senders: sync::Condition::new() };
+            return Channel { block: block, base: base, cells: cells, cap: n, mark: mark, lap: mark * 2, gate: Mutex::new(0), receivers: sync::Condition::new(), senders: sync::Condition::new(), selectors: Mutex::new(u64[]) };
         }
     }
 }
@@ -141,6 +166,48 @@ fn bump(g: &mut u64, unused: u64) -> u64 {
     return 0;
 }
 
+// A select's parking place. A channel it watches fires it on every hand-off and on close.
+struct Selector {
+    gate: Mutex<u64>,
+    wake: sync::Condition
+}
+impl Selector {
+    fn fire(&self) {
+        self.gate.lock_with(0, bump);
+        self.wake.notify_all();
+    }
+}
+// Lock order is a channel's `selectors`, then a selector's `gate`, never the reverse: a select
+// registers and unregisters without holding its gate. A channel holds the address of the select's
+// local `^Selector` (one word, so a raw pointer to it reads back as the same box); the select
+// unregisters it (under each channel's `selectors` lock) before its frame returns, and `fire` runs
+// only under that lock, so no channel ever touches a selector that is gone.
+fn selector_at<a>(at: u64) -> &a ^Selector {
+    unsafe {
+        return at.mut_ptr<^Selector>().as_ref();
+    }
+}
+fn add_selector(list: &mut u64[], at: u64) -> u64 {
+    list.push(at);
+    return 0;
+}
+fn remove_selector(list: &mut u64[], at: u64) -> u64 {
+    for i in list.len() {
+        if list[i] == at {
+            list[i] = list[list.len() - 1];
+            list.pop();
+            return 0;
+        }
+    }
+    return 0;
+}
+fn fire_selectors(list: &mut u64[], unused: u64) -> u64 {
+    for i in list.len() {
+        selector_at(list[i]).fire();
+    }
+    return 0;
+}
+
 impl<T> Channel<T> {
     // The atomic word the table names at `k`, for as long as the channel is borrowed.
     fn cell<a>(&a self, k: u64) -> &a Atomic<u64> {
@@ -184,10 +251,22 @@ impl<T> Channel<T> {
     // Wake one parked thread of a side, if one may be parked. The caller's compare-exchange came
     // first, so a thread not yet counted will see its change when it looks before sleeping; the
     // gate orders this notify after any counted thread's look.
+    // Slot `index`'s value word. One word per slot whatever `T` is: a raw pointer's element is one
+    // word, and a framed value - an array, a plain struct - is boxed into it on write and unboxed on
+    // read. A large value sent often is better sent as `^T`: one explicit box the receiver keeps,
+    // instead of a box made and freed per hand-off.
+    fn value_at(&self, index: u64) -> *mut T {
+        unsafe {
+            return (self.base + SLOTS + 16 * index + 8).mut_ptr<T>();
+        }
+    }
+    // A parked select counts itself among the waiting receivers, so this check covers it too and an
+    // uncontended hand-off still locks nothing.
     fn wake_receiver(&self) {
         if self.cell(WAITING_RECEIVERS).load() != 0 {
             self.gate.lock_with(0, bump);
             self.receivers.notify_one();
+            self.selectors.lock_with(0, fire_selectors);
         }
     }
     fn wake_sender(&self) {
@@ -212,70 +291,64 @@ impl<T> Channel<T> {
         }
         self.cell(WAITING_SENDERS).fetch_sub(1);
     }
-    // No more values will be sent: waiting senders and receivers wake.
+    fn park_receiver_until(&self, deadline: time::Instant) -> time::WaitError!() {
+        self.cell(WAITING_RECEIVERS).fetch_add(1);
+        defer self.cell(WAITING_RECEIVERS).fetch_sub(1);
+        seen := self.gate.lock_with(0, peek);
+        if !self.can_recv() {
+            self.receivers.wait_until(&self.gate, deadline, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
+        }
+        return ();
+    }
+    fn park_sender_until(&self, deadline: time::Instant) -> time::WaitError!() {
+        self.cell(WAITING_SENDERS).fetch_add(1);
+        defer self.cell(WAITING_SENDERS).fetch_sub(1);
+        seen := self.gate.lock_with(0, peek);
+        if !self.can_send() {
+            self.senders.wait_until(&self.gate, deadline, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
+        }
+        return ();
+    }
+    // No more values will be sent: waiting senders, receivers and selects wake.
     pub fn close(&self) {
         was := self.cell(TAIL).fetch_or(self.mark);
         if (was & self.mark) == 0 {
             self.gate.lock_with(0, bump);
             self.receivers.notify_all();
             self.senders.notify_all();
+            self.selectors.lock_with(0, fire_selectors);
         }
+    }
+    // Whether `close` has been called (values may still be waiting in the ring).
+    pub fn is_closed(&self) -> bool {
+        return (self.cell(TAIL).load() & self.mark) != 0;
+    }
+    fn watch_recv(&self, at: u64) {
+        self.cell(WAITING_RECEIVERS).fetch_add(1);
+        self.selectors.lock_with(at, add_selector);
+    }
+    fn unwatch_recv(&self, at: u64) {
+        self.selectors.lock_with(at, remove_selector);
+        self.cell(WAITING_RECEIVERS).fetch_sub(1);
     }
 }
 
-// A value received crosses between threads, so it may hold no borrow.
+// A value received crosses between threads, so it may hold no borrow. `recv_with` and `send_with` are
+// the one receive and the one send, parameterised by how long they may wait: they spin, snooze and
+// park exactly as described at the top, and only the park step differs - `Never` answers instead.
 impl<T: Owned> Channel<T> {
-    // Wait for room and send `value`; false when the channel is closed (the value is dropped).
-    pub fn send(&self, value: T) -> bool {
-        mut step := 0;
-        mut tail := self.cell(TAIL).load_relaxed();
-        while true {
-            if (tail & self.mark) != 0 {
-                return false;
-            }
-            index := tail & (self.mark - 1);
-            stamp := self.cell(STAMPS + index).load_acquire();
-            if stamp == tail {
-                seen := self.cell(TAIL).compare_exchange(tail, self.next(tail, index));
-                if seen == tail {
-                    unsafe {
-                        (self.base + SLOTS + 16 * index + 8).mut_ptr<T>().write(value);
-                    }
-                    self.cell(STAMPS + index).store_release(tail.wrap_add(1));
-                    self.wake_receiver();
-                    return true;
-                }
-                tail = seen;
-                step = spin(step);
-            } else {
-                if stamp.wrap_add(self.lap) == tail.wrap_add(1) {
-                    // The slot still holds last lap's value: full, unless a receiver is taking it.
-                    if step <= SPIN_LIMIT {
-                        step = self.watch(STAMPS + index, stamp, step);
-                    } else {
-                        fence();
-                        if (self.cell(HEAD).load_relaxed().wrap_add(self.lap) == tail) && (step > PATIENCE) {
-                            self.park_sender();
-                            step = 0;
-                        } else {
-                            // Still full, or a receiver that took the slot is not done with it.
-                            step = snooze(step);
-                        }
-                    }
-                } else {
-                    // Another sender claimed the slot and has not published it yet.
-                    step = snooze(step);
-                }
-                tail = self.cell(TAIL).load_relaxed();
-            }
+    fn recv_with(&self, patience: Patience) -> time::WaitError!T? {
+        nothing: T? = None;
+        mut waits := true;
+        match patience {
+            .Never => {
+                waits = false;
+            },
+            _ => {}
         }
-        return false;
-    }
-    // Wait for a value; None once the channel is closed and empty.
-    pub fn recv(&self) -> T? {
         mut step := 0;
         mut head := self.cell(HEAD).load_relaxed();
-        while true {
+        loop {
             index := head & (self.mark - 1);
             stamp := self.cell(STAMPS + index).load_acquire();
             if stamp == head.wrap_add(1) {
@@ -283,7 +356,7 @@ impl<T: Owned> Channel<T> {
                 if seen == head {
                     mut v: T? = None;
                     unsafe {
-                        v = Some((self.base + SLOTS + 16 * index + 8).mut_ptr<T>().read());
+                        v = Some(self.value_at(index).read());
                     }
                     self.cell(STAMPS + index).store_release(head.wrap_add(self.lap));
                     self.wake_sender();
@@ -291,37 +364,272 @@ impl<T: Owned> Channel<T> {
                 }
                 head = seen;
                 step = spin(step);
-            } else {
-                if stamp == head {
-                    // The slot is free this lap: empty, unless a sender has claimed it.
-                    if step <= SPIN_LIMIT {
-                        step = self.watch(STAMPS + index, stamp, step);
-                    } else {
-                        fence();
-                        tail := self.cell(TAIL).load_relaxed();
-                        if tail.wrap_sub(tail & self.mark) == head {
-                            if (tail & self.mark) != 0 {
-                                return None;
-                            }
-                            if step > PATIENCE {
-                                self.park_receiver();
-                                step = 0;
-                            } else {
-                                step = snooze(step);
-                            }
-                        } else {
-                            // A sender has claimed the slot and not published it yet.
-                            step = snooze(step);
-                        }
-                    }
+                continue;
+            }
+            if stamp == head {
+                // The slot is free this lap: empty, unless a sender has claimed it.
+                if waits && step <= SPIN_LIMIT {
+                    step = self.watch(STAMPS + index, stamp, step);
                 } else {
-                    // Another receiver claimed the slot and has not freed it yet.
-                    step = snooze(step);
+                    fence();
+                    tail := self.cell(TAIL).load_relaxed();
+                    if tail.wrap_sub(tail & self.mark) == head {
+                        if (tail & self.mark) != 0 {
+                            return nothing;
+                        }
+                        match patience {
+                            .Never => {
+                                return nothing;
+                            },
+                            .Forever => {
+                                if step > PATIENCE {
+                                    self.park_receiver();
+                                    step = 0;
+                                } else {
+                                    step = snooze(step);
+                                }
+                            },
+                            .Until(deadline) => {
+                                if step > PATIENCE {
+                                    self.park_receiver_until(deadline)?;
+                                    step = 0;
+                                } else {
+                                    step = snooze(step);
+                                }
+                            }
+                        }
+                    } else {
+                        step = snooze(step); // a sender has claimed the slot and not published it
+                    }
                 }
-                head = self.cell(HEAD).load_relaxed();
+            } else {
+                step = snooze(step); // another receiver claimed the slot and has not freed it
+            }
+            head = self.cell(HEAD).load_relaxed();
+        }
+    }
+
+    fn send_with(&self, value: T, patience: Patience) -> Refused<T>!() {
+        mut waits := true;
+        match patience {
+            .Never => {
+                waits = false;
+            },
+            _ => {}
+        }
+        mut step := 0;
+        mut tail := self.cell(TAIL).load_relaxed();
+        loop {
+            if (tail & self.mark) != 0 {
+                return Refused::Closed(value);
+            }
+            index := tail & (self.mark - 1);
+            stamp := self.cell(STAMPS + index).load_acquire();
+            if stamp == tail {
+                seen := self.cell(TAIL).compare_exchange(tail, self.next(tail, index));
+                if seen == tail {
+                    unsafe {
+                        self.value_at(index).write(value);
+                    }
+                    self.cell(STAMPS + index).store_release(tail.wrap_add(1));
+                    self.wake_receiver();
+                    return ();
+                }
+                tail = seen;
+                step = spin(step);
+                continue;
+            }
+            if stamp.wrap_add(self.lap) == tail.wrap_add(1) {
+                // The slot still holds last lap's value: full, unless a receiver is taking it.
+                if waits && step <= SPIN_LIMIT {
+                    step = self.watch(STAMPS + index, stamp, step);
+                } else {
+                    fence();
+                    if self.cell(HEAD).load_relaxed().wrap_add(self.lap) == tail {
+                        match patience {
+                            .Never => {
+                                return Refused::Full(value);
+                            },
+                            .Forever => {
+                                if step > PATIENCE {
+                                    self.park_sender();
+                                    step = 0;
+                                } else {
+                                    step = snooze(step);
+                                }
+                            },
+                            .Until(deadline) => {
+                                if step > PATIENCE {
+                                    match self.park_sender_until(deadline) {
+                                        e: time::WaitError => {
+                                            match e {
+                                                .TimedOut => {
+                                                    return Refused::TimedOut(value);
+                                                },
+                                                .Cancelled => {
+                                                    return Refused::Cancelled(value);
+                                                }
+                                            }
+                                        },
+                                        _ => {
+                                            step = 0;
+                                        }
+                                    }
+                                } else {
+                                    step = snooze(step);
+                                }
+                            }
+                        }
+                    } else {
+                        step = snooze(step); // a receiver that took the slot is not done with it
+                    }
+                }
+            } else {
+                step = snooze(step); // another sender claimed the slot and has not published it
+            }
+            tail = self.cell(TAIL).load_relaxed();
+        }
+    }
+
+    // Wait for room and send `value`; false when the channel is closed (the value is dropped).
+    pub fn send(&self, value: T) -> bool {
+        match self.send_with(value, .Forever) {
+            refused: Refused<T> => {
+                refused.drop();
+                return false;
+            },
+            _ => {
+                return true;
             }
         }
-        return None;
+    }
+    // Send only if there is room now: `Full` or `Closed` hands the value back.
+    pub fn try_send(&self, value: T) -> Refused<T>!() {
+        return self.send_with(value, .Never);
+    }
+    // Send, waiting for room until `deadline`: `TimedOut`, `Cancelled` (the task's scope) or
+    // `Closed` hands the value back.
+    pub fn send_until(&self, value: T, deadline: time::Instant) -> Refused<T>!() {
+        return self.send_with(value, .Until(deadline));
+    }
+    // Wait for a value; None once the channel is closed and empty. (Never cancelled, never timed
+    // out, so the error side cannot happen.)
+    pub fn recv(&self) -> T? {
+        return self.recv_with(.Forever) ?? None;
+    }
+    // A value if one is there now; None when the ring is empty or closed (`is_closed` tells which).
+    pub fn try_recv(&self) -> T? {
+        return self.recv_with(.Never) ?? None;
+    }
+    // Wait for a value until `deadline`: `Some(value)`, `None` once closed and empty, or
+    // `TimedOut` / `Cancelled`. A deadline in nanoseconds is `time::at_ns(deadline_ns)`.
+    pub fn recv_until(&self, deadline: time::Instant) -> time::WaitError!T? {
+        return self.recv_with(.Until(deadline));
+    }
+}
+
+// Waits for a value on `a` or `b`, whichever has one first; `Closed` once both are closed and
+// empty; `TimedOut`/`Cancelled` with a deadline. The first channel tried alternates per pass, so a
+// busy channel does not starve the other.
+pub fn select2<A: Owned, B: Owned>(a: &Channel<A>, b: &Channel<B>, deadline: time::Instant?) -> time::WaitError!Selected2<A, B> {
+    sel := ^Selector { gate: Mutex::new(0), wake: sync::Condition::new() };
+    mut at := 0;
+    unsafe {
+        at = (&sel).ptr().addr();
+    }
+    a.watch_recv(at);
+    b.watch_recv(at);
+    defer {
+        a.unwatch_recv(at);
+        b.unwatch_recv(at);
+    }
+    // The deadline as a word, so each pass of the loop can hand it on.
+    mut timed := false;
+    mut until := 0;
+    if let Some(d) = deadline {
+        timed = true;
+        until = d.nanos;
+    }
+    mut turn := 0;
+    loop {
+        // Counted (watch_recv) before this read, and tried after it: a hand-off that lands after
+        // the tries moves the gate, so the wait below sees it - the park_receiver argument.
+        seen := sel.gate.lock_with(0, peek);
+        a_closed := a.is_closed();
+        b_closed := b.is_closed();
+        for k in 2 {
+            if (k + turn) % 2 == 0 {
+                if let Some(v) = a.try_recv() {
+                    return Selected2<A, B>::First(v);
+                }
+            } else {
+                if let Some(v) = b.try_recv() {
+                    return Selected2<A, B>::Second(v);
+                }
+            }
+        }
+        // Closed before an empty try: nothing more will ever arrive on it.
+        if a_closed && b_closed {
+            return Selected2<A, B>::Closed;
+        }
+        turn += 1;
+        if timed {
+            sel.wake.wait_until(&sel.gate, time::at_ns(until), seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
+        } else {
+            sel.wake.wait_with(&sel.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle);
+        }
+    }
+}
+
+// The same over any number of channels of one type, kept together in one vector (share it as an
+// `rc::Arc<Channel<T>[]>`): the value and its channel's index, or None once every channel is closed
+// and empty.
+pub fn select_any<T: Owned>(chans: &[Channel<T>], deadline: time::Instant?) -> time::WaitError!Picked<T>? {
+    nothing: Picked<T>? = None;
+    sel := ^Selector { gate: Mutex::new(0), wake: sync::Condition::new() };
+    mut at := 0;
+    unsafe {
+        at = (&sel).ptr().addr();
+    }
+    n := chans.len();
+    for i in n {
+        chans[i].watch_recv(at);
+    }
+    defer {
+        for i in n {
+            chans[i].unwatch_recv(at);
+        }
+    }
+    // The deadline as a word, so each pass of the loop can hand it on.
+    mut timed := false;
+    mut until := 0;
+    if let Some(d) = deadline {
+        timed = true;
+        until = d.nanos;
+    }
+    mut turn := 0;
+    loop {
+        seen := sel.gate.lock_with(0, peek);
+        mut closed := 0;
+        for k in n {
+            i := (k + turn) % n;
+            was_closed := chans[i].is_closed();
+            if let Some(v) = chans[i].try_recv() {
+                return Some(Picked { index: i, value: v });
+            }
+            if was_closed {
+                closed += 1;
+            }
+        }
+        if closed == n {
+            return nothing;
+        }
+        turn += 1;
+        if timed {
+            sel.wake.wait_until(&sel.gate, time::at_ns(until), seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
+        } else {
+            sel.wake.wait_with(&sel.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle);
+        }
     }
 }
 
@@ -346,7 +654,7 @@ impl<T> Drop for Channel<T> {
                 at -= self.cap;
             }
             unsafe {
-                v := (self.base + SLOTS + 16 * at + 8).mut_ptr<T>().read();
+                v := self.value_at(at).read();
                 v.drop();
             }
         }

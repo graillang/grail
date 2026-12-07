@@ -175,8 +175,8 @@ the `facts` record, and the own fact in a function unit.
 The roots are where a thread or task waits for something outside it (`fx_is_block_root`): the one
 park every lock, channel, condition and join funnels into (`rt_park_until`), the waits on another
 thread or job (`rt_thread_join`, `rt_task_wait`, `rt_job_park`, `rt_suspend`), the sleeps, and the
-calls that do file, pipe or socket I/O (`rt_read_now`, `rt_write_now`, `rt_write_all`, `rt_wait_fd`,
-the host open, close, directory, connect and listen calls). A C function that is not declared
+calls that do file, pipe or socket I/O (`rt_read_now`, `rt_write_now`, `rt_write_all`, `rt_wait_fd_until`,
+`rt_os_poll_fd`, the host open, close, sync, directory, connect and listen calls). A C function that is not declared
 `extern "C" nonblocking` blocks; `blocking` and unmarked count alike. A non-parking operation -
 `try_lock`, `try_acquire`, an atomic - is not a root, and neither is anything reached only through
 an indirect call, which is unknown and so assumed to block, as it is assumed to allocate and fail.

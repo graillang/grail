@@ -57,6 +57,7 @@ export const imports = {
     'Sleep',
     'SwitchToThread',
     'FlushProcessWriteBuffers',
+    'FlushFileBuffers',
     'TerminateProcess',
     'VirtualAlloc',
     'VirtualFree',
@@ -84,6 +85,7 @@ export const imports = {
     'WSASend',
     'WSAGetOverlappedResult',
     'WSAIoctl',
+    'WSAPoll',
     'bind',
     'connect',
     'accept',
@@ -91,6 +93,10 @@ export const imports = {
     'getsockname',
     'listen',
     'setsockopt',
+  ],
+  // RtlGenRandom, exported as SystemFunction036: host::random_u64's CSPRNG.
+  'advapi32.dll': [
+    'SystemFunction036',
   ],
 };
 // Win32 entry points the *runtime* declares for itself, in compiler/os-windows.grl, with

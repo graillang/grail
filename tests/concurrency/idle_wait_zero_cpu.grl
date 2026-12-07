@@ -1,0 +1,50 @@
+// An idle wait costs no wakeups: a task reading a silent socket for one second, and one waiting on
+// an empty pipe with a deadline, may cost the reactor only a handful of batches (arming, the
+// deadline timer, a re-arm when the clock reads a millisecond short) - not one per millisecond, as
+// the poll-and-sleep loop in lib/socket.grl did. Scheduler word 56 counts the reactor's batches, so
+// this program is part of the runtime module; the sockets and the pipe are idle_wait_sockets.grl's.
+// Both waits run in a task (a scope's body runs on the calling thread, which never parks on the
+// reactor).
+unsafe module runtime;
+use host;
+use idle_wait_sockets;
+
+fn batches() -> u64 {
+    return raw_atomic_load(rt_sched() + 56);
+}
+
+fn silent_socket(pair: u64, unused: u64) -> u64 {
+    before := batches();
+    start := host::now_ms();
+    got := idle_wait_sockets::read_silent(pair, 1000);
+    waited := host::now_ms() - start;
+    used := batches() - before;
+    println(got);
+    println(waited >= 1000);
+    println(used <= 8);
+    return 1;
+}
+
+fn empty_pipe(pipe: u64, unused: u64) -> u64 {
+    before := batches();
+    code := host::wait_fd_until(pipe % 1048576, 1, host::now_ns() + 500000000);
+    used := batches() - before;
+    println(code);
+    println(used <= 8);
+    return 1;
+}
+
+fn idle<s>(sc: &s Scope<u64>, unused: u64) -> u64 {
+    pair := idle_wait_sockets::open_pair();
+    first := sc.spawn(pair, silent_socket).join();
+    idle_wait_sockets::close_pair(pair);
+    pipe := idle_wait_sockets::open_pipe();
+    second := sc.spawn(pipe, empty_pipe).join();
+    host::close(pipe % 1048576);
+    host::close(pipe / 1048576);
+    return first + second;
+}
+
+fn main() {
+    println(task_scope(0, idle));
+}

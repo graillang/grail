@@ -123,8 +123,8 @@ it is a *different* semantic rather than a faster one:
   finished word and then reap the thread, so its stack is unmapped only after it exited.
 - Suspension (`rt_suspend`/`rt_wake`, used by `rt_offload`) parks the task's own thread on its park
   word with `WaitOnAddress`.
-- `rt_wait_fd` returns immediately and `host::sleep_ms` sleeps the task's thread: readiness is the
-  blocking call on the thread that owns the task. `rt_reactor_fence` is a no-op, `rt_yield` is
+- `rt_wait_fd_until` blocks the task's thread in `poll` and `host::sleep_ms` sleeps it: readiness is
+  waited for on the thread that owns the task. `rt_reactor_fence` is a no-op, `rt_yield` is
   `SwitchToThread`, and a mutex blocks the task's thread.
 - A task that never yields still makes progress beside another one, because both own a thread. That
   is the point of the mode (CPU-bound fan-out) and the reason it is not the default: there is no

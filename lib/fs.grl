@@ -576,36 +576,60 @@ pub fn write<a, b>(path: &a [u8], data: &b [u8]) -> Error!() {
     return ();
 }
 
-// The name a temporary file beside `path` takes: the destination's own name with a suffix that is
-// unique enough to keep two writers apart, in the same directory so the rename stays on one file
-// system.
+// The name a temporary file beside `path` takes: the destination's own name and a random suffix, in
+// the same directory so the rename stays on one file system. It is created O_EXCL (`create_new`),
+// so two writers can never share one.
 fn temporary_name<a>(path: &a [u8]) -> u8[] {
     mut out := path.copy();
-    text := format(".tmp{}.{}", host::now_ms(), host::wall_ms());
-    for b in &text {
+    suffix := format(".tmp.{}", host::random_u64());
+    for b in &suffix {
         out.push(b);
     }
     return out;
 }
 
-// `data` into `path` in one step: the bytes go to a temporary file beside the destination, which is
-// then renamed over it. A reader therefore sees either the old contents or the new ones, never a
-// partly written file, and a failure removes the temporary file instead of leaving it behind.
+// `path` created for writing; `AlreadyExists` when anything is there (O_EXCL).
+fn create_new<a>(path: &a [u8]) -> Error!File {
+    fd := host::open(path, 3);
+    if fd > 9223372036854775807 {
+        return failed(path, 0.wrap_sub(fd));
+    }
+    return File { fd: fd, path: path.copy(), open: true };
+}
+
+// Syncs the directory holding `target`, which is what makes a rename into it durable. A file system
+// that cannot sync a directory (EINVAL) has nothing more to offer, and that is not an error.
+fn sync_dir_of<a>(target: &a [u8]) -> Error!() {
+    mut dir := path(b".");
+    if let Some(parent) = path(target).parent() {
+        if !parent.is_empty() {
+            dir = parent;
+        }
+    }
+    code := host::sync_dir(dir.bytes());
+    if code != 0 && code != 22 {
+        return failed(dir.bytes(), code);
+    }
+    return ();
+}
+
+// `data` into `path` durably and in one step: the bytes go to a fresh temporary file beside the
+// destination and reach the disk (fdatasync), the file is renamed over the destination, and the
+// directory is synced so the new name survives a crash too. A reader sees the old contents or the
+// new ones, never a partial file; a failure removes the temporary file.
 pub fn write_atomic<a, b>(path: &a [u8], data: &b [u8]) -> Error!() {
     temp := temporary_name(path);
-    match write(temp, data) {
-        e: Error => { return e; },
-        _ => {}
+    mut file := create_new(temp)?;
+    errdefer {
+        file.close() ?? ();
+        remove_file(temp) ?? ();
     }
-    match rename(temp, path) {
-        e: Error => {
-            match remove_file(temp) {
-                e: Error => { return e; },
-                _ => { return e; }
-            }
-        },
-        _ => { return (); }
-    }
+    file.write(data)?;
+    file.sync_data()?;
+    file.close()?;
+    rename(temp, path)?;
+    sync_dir_of(path)?;
+    return ();
 }
 
 // ---- open files --------------------------------------------------------------------------------
@@ -705,6 +729,29 @@ impl File {
         written := host::write_fd(self.fd, data);
         if written != data.len() {
             return Error { path: self.path.copy(), kind: io::Error::ShortWrite(written) };
+        }
+        return ();
+    }
+    // The file's bytes, and the metadata needed to read them back, on stable storage: fdatasync
+    // (F_FULLFSYNC on macOS, FlushFileBuffers on Windows).
+    pub fn sync_data(&mut self) -> Error!() {
+        if !self.open {
+            return failed(self.path, 9);
+        }
+        code := host::sync_fd(self.fd, 1);
+        if code != 0 {
+            return failed(self.path, code);
+        }
+        return ();
+    }
+    // The same plus every other piece of metadata (fsync).
+    pub fn sync_all(&mut self) -> Error!() {
+        if !self.open {
+            return failed(self.path, 9);
+        }
+        code := host::sync_fd(self.fd, 0);
+        if code != 0 {
+            return failed(self.path, code);
         }
         return ();
     }

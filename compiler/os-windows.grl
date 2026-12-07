@@ -614,34 +614,40 @@ fn rt_faccessat(path: u64) -> u64 {
 //
 // A socket descriptor is one entry of the same list the directory enumerations use (kind 1), so the
 // portable layer keeps passing one word around and `rt_win_read`, `rt_win_write`, `rt_win_close` and
-// the operation table are the only places that know a descriptor is not a Win32 handle. The entry
-// holds the socket's only OVERLAPPED at +32, which is what a completion's lpOverlapped maps back
-// through: the reactor subtracts 32 and finds the record.
+// the operation table are the only places that know a descriptor is not a Win32 handle.
 //
-// Per-descriptor state, inside the area the directory case uses for its find data:
-//   +32  OVERLAPPED (Internal, InternalHigh, Offset/Pointer, hEvent)     32 bytes
-//   +72  bytes transferred, from the completion
-//   +80  error code, from the completion (0 = success)
-//   +88  operation: 1 receive, 2 send, 3 connect
-//   +96  buffer handed to WSARecv/WSASend
-//   +104 its length
-//   +112 the socket's manual-reset event: how the waiter learns the operation finished
-//   +120 pending flag: one operation at a time per descriptor
-//   +128 WSABUF {len, buf}
-//   +144 the DWORD of flags WSARecv/WSASend take
-//   +152 the DWORD ConnectEx reports through
-//   +160 the sockaddr bind uses, and the address getsockname reports into
-const rt_win_ov: u64 = 32;
-const rt_win_bytes: u64 = 72;
-const rt_win_error: u64 = 80;
-const rt_win_op: u64 = 88;
-const rt_win_buf: u64 = 96;
-const rt_win_len: u64 = 104;
-const rt_win_event: u64 = 112;
-const rt_win_pending: u64 = 120;
-const rt_win_wsabuf: u64 = 128;
-const rt_win_flags: u64 = 144;
-const rt_win_out: u64 = 152;
+// A socket has one operation record per direction, so a reader and a writer on one socket (full
+// duplex) never share an OVERLAPPED, an event or a result: the read record at +32 carries receive and
+// connect, the write record at +384 carries send. Per record, at the offsets below:
+//   +0   OVERLAPPED (Internal, InternalHigh, Offset/Pointer, hEvent)     32 bytes
+//   +40  bytes transferred, from the completion
+//   +48  error code, from the completion (0 = success)
+//   +56  operation: 1 receive, 2 send, 3 connect
+//   +64  buffer handed to WSARecv/WSASend
+//   +72  its length
+//   +80  the record's manual-reset event: how the waiter learns the operation finished
+//   +88  pending flag: one operation at a time per record, claimed with a compare-and-swap
+//   +96  WSABUF {len, buf}
+//   +112 the DWORD of flags WSARecv/WSASend take
+//   +120 the DWORD ConnectEx reports through
+// and per socket: +160 the sockaddr bind uses (and getsockname reports into), and at +520 the
+// socket's FdWait entry (runtime.grl): +520 read waiters, +528 write waiters, +536 interest (always 3
+// here: nothing is registered with a kernel), +544 its lock. A second operation in one direction
+// parks on that direction's list until the record is released.
+const rt_win_rd: u64 = 32;
+const rt_win_wr: u64 = 384;
+const rt_win_waits: u64 = 520;
+const rt_win_ov: u64 = 0;
+const rt_win_bytes: u64 = 40;
+const rt_win_error: u64 = 48;
+const rt_win_op: u64 = 56;
+const rt_win_buf: u64 = 64;
+const rt_win_len: u64 = 72;
+const rt_win_event: u64 = 80;
+const rt_win_pending: u64 = 88;
+const rt_win_wsabuf: u64 = 96;
+const rt_win_flags: u64 = 112;
+const rt_win_out: u64 = 120;
 const rt_win_addrs: u64 = 160;
 const rt_win_op_recv: u64 = 1;
 const rt_win_op_send: u64 = 2;
@@ -785,19 +791,31 @@ fn rt_win_port() -> u64 {
     }
     return raw_load(s + 40);
 }
-// Creates the operation record's event and joins the socket to the completion port. The event is
-// what a thread that is not a task waits on; a task parks on the reactor instead. The association
-// key is unused: a completion is mapped back through its OVERLAPPED, not through the key.
+// Creates each operation record's event and marks the socket's waiter entry as needing no kernel
+// registration. The event is what the waiter (an offload thread, or a thread that is not a task)
+// waits on; the association key of a completion port is unused.
 fn rt_win_sock_setup(entry: u64) -> u64 {
-    event := raw_win32(CreateEventW, 0, 1, 0, 0);
-    if event == 0 {
-        return rt_win_errno();
+    raw_store(entry + rt_win_waits + 16, 3);
+    mut dir := 0;
+    while dir < 2 {
+        rec := rt_win_record(entry, dir);
+        event := raw_win32(CreateEventW, 0, 1, 0, 0);
+        if event == 0 {
+            return rt_win_errno();
+        }
+        raw_store(rec + rt_win_event, event);
+        // The OVERLAPPED's hEvent field (+24 of the 32-byte structure), so a wait on this record is a
+        // wait on a signalling the kernel does, whether or not the socket is on a completion port.
+        raw_store(rec + rt_win_ov + 24, event);
+        dir += 1;
     }
-    raw_store(entry + rt_win_event, event);
-    // The OVERLAPPED's hEvent field (+24 of the 32-byte structure), so a wait on this record is a
-    // wait on a signalling the kernel does, whether or not the socket is on a completion port.
-    raw_store(entry + rt_win_ov + 24, event);
     return 0;
+}
+fn rt_win_record(entry: u64, dir: u64) -> u64 {
+    if dir == 0 {
+        return entry + rt_win_rd;
+    }
+    return entry + rt_win_wr;
 }
 // Joins the socket to the scheduler's completion port, once. A socket belongs to no port when a
 // program creates it before it makes a task - the reactor does not exist yet - so the association is
@@ -837,6 +855,7 @@ fn rt_win_socket(domain: u64, kind: u64, protocol: u64) -> u64 {
     }
     entry := rt_win_enrol(rt_win_kind_socket, handle);
     if rt_error(rt_win_sock_setup(entry)) {
+        rt_win_sock_events_close(entry);
         raw_win32(closesocket, handle);
         rt_win_unenrol(entry);
         rt_free(entry);
@@ -844,17 +863,29 @@ fn rt_win_socket(domain: u64, kind: u64, protocol: u64) -> u64 {
     }
     return entry;
 }
+fn rt_win_sock_events_close(entry: u64) -> u64 {
+    mut dir := 0;
+    while dir < 2 {
+        rec := rt_win_record(entry, dir);
+        event := raw_load(rec + rt_win_event);
+        if event != 0 {
+            raw_win32(CloseHandle, event);
+            raw_store(rec + rt_win_event, 0);
+        }
+        dir += 1;
+    }
+    return 0;
+}
 // Releasing a socket. A pending operation cannot outlive its waiter - the waiter itself reaps it
 // before returning - so the record is free to release here, and a completion that arrives for it
 // afterwards finds a descriptor that is no longer enrolled.
 fn rt_win_sock_close(entry: u64) -> u64 {
     handle := raw_load(entry + 16);
-    event := raw_load(entry + rt_win_event);
-    raw_atomic_store_release(entry + rt_win_pending, 0);
-    if event != 0 {
-        raw_win32(CloseHandle, event);
-        raw_store(entry + rt_win_event, 0);
-    }
+    raw_atomic_store_release(entry + rt_win_rd + rt_win_pending, 0);
+    raw_atomic_store_release(entry + rt_win_wr + rt_win_pending, 0);
+    rt_fd_fire(entry + rt_win_waits, 0, 0);
+    rt_fd_fire(entry + rt_win_waits, 1, 0);
+    rt_win_sock_events_close(entry);
     if handle != 0 {
         raw_win32(closesocket, handle);
         raw_store(entry + 16, 0);
@@ -874,60 +905,103 @@ fn rt_win_sock_close(entry: u64) -> u64 {
 // cooperative accept never posts to the port at all and an AcceptEx does not either, so a port-based
 // waiter would be untestable and wrong on the host the suite runs on. docs/design/windows-backend.md
 // states that as remaining work rather than a claim.
-fn rt_win_sock_wait(entry: u64) -> u64 {
+fn rt_win_sock_wait(rec: u64) -> u64 {
+    handle := raw_load(rt_win_rec_entry(rec) + 16);
     if rt_current() != 0 {
-        return rt_blocking_call(rt_win_sock_await, raw_load(entry + 16), entry);
+        return rt_blocking_call(rt_win_sock_await, handle, rec);
     }
-    return rt_win_sock_await(raw_load(entry + 16), entry);
+    return rt_win_sock_await(handle, rec);
 }
-fn rt_win_sock_await(handle: u64, entry: u64) -> u64 {
-    flags := entry + rt_win_flags;
+fn rt_win_sock_await(handle: u64, rec: u64) -> u64 {
+    flags := rec + rt_win_flags;
     raw_store(flags, 0);
-    raw_store(entry + rt_win_out, 0);
-    ok := raw_win32(WSAGetOverlappedResult, handle, entry + rt_win_ov, entry + rt_win_out, 1, flags);
-    raw_store(entry + rt_win_bytes, 0);
-    raw_store(entry + rt_win_error, 0);
+    raw_store(rec + rt_win_out, 0);
+    ok := raw_win32(WSAGetOverlappedResult, handle, rec + rt_win_ov, rec + rt_win_out, 1, flags);
+    raw_store(rec + rt_win_bytes, 0);
+    raw_store(rec + rt_win_error, 0);
     if ok == 0 {
-        raw_store(entry + rt_win_error, raw_win32(WSAGetLastError) & 65535);
+        raw_store(rec + rt_win_error, raw_win32(WSAGetLastError) & 65535);
     } else {
-        raw_store(entry + rt_win_bytes, raw_load(entry + rt_win_out) & 4294967295);
+        raw_store(rec + rt_win_bytes, raw_load(rec + rt_win_out) & 4294967295);
     }
-    raw_atomic_store_release(entry + rt_win_pending, 0);
+    rt_win_sock_release(rec);
+    return 0;
+}
+// The record's direction (0 read, 1 write) and its socket's entry.
+fn rt_win_rec_dir(rec: u64) -> u64 {
+    if raw_load(rec + rt_win_op) == rt_win_op_send {
+        return 1;
+    }
+    return 0;
+}
+fn rt_win_rec_entry(rec: u64) -> u64 {
+    if rt_win_rec_dir(rec) == 1 {
+        return rec - rt_win_wr;
+    }
+    return rec - rt_win_rd;
+}
+// The operation on `rec` is over: the record is free, and a task parked for it (a second operation
+// in the same direction) is woken. The READY mark covers a release that lands between a waiter's
+// failed claim and its arm: the arm consumes it and the waiter claims again.
+fn rt_win_sock_release(rec: u64) -> u64 {
+    dir := rt_win_rec_dir(rec);
+    entry := rt_win_rec_entry(rec);
+    raw_atomic_store_release(rec + rt_win_pending, 0);
+    rt_fd_fire(entry + rt_win_waits, dir, 1);
     return 0;
 }
 // The result of a completed operation: bytes transferred, or a negative errno. A receive that ends
 // with the connection gone is 0 bytes (end of stream), not an error - that is what a portable read
 // loop tests for, and mapping it to an error would make an ordinary peer close look like a fault.
-fn rt_win_sock_result(entry: u64) -> u64 {
-    err := raw_load(entry + rt_win_error);
+fn rt_win_sock_result(rec: u64) -> u64 {
+    err := raw_load(rec + rt_win_error);
     if err == 0 {
-        return raw_load(entry + rt_win_bytes);
+        return raw_load(rec + rt_win_bytes);
     }
-    if (raw_load(entry + rt_win_op) == rt_win_op_recv) & ((err == 10054) + (err == 10053) + (err == 64)) {
+    if (raw_load(rec + rt_win_op) == rt_win_op_recv) & ((err == 10054) + (err == 10053) + (err == 64)) {
         return 0;
     }
     return rt_win_wsa_errno(err);
 }
-// Fills in the record for one operation and arms it. One operation per descriptor at a time: the
-// descriptor holds a single OVERLAPPED, and the portable layer never has two tasks reading the same
-// socket, so a second operation waits for the first rather than corrupting it.
-fn rt_win_sock_issue(entry: u64, op: u64, buf: u64, len: u64) -> u64 {
-    while raw_atomic_load(entry + rt_win_pending) != 0 {
-        rt_syscall(24, 0, 0, 0);
+// Claims direction `dir`'s record (0 read, 1 write) and fills it for one operation. A reader and a
+// writer use different records and never wait for each other; a second operation in the same
+// direction (two tasks reading one socket) parks on the descriptor's waiter list until the first
+// completes (rt_win_sock_release fires it), instead of spinning its worker.
+fn rt_win_sock_issue(entry: u64, dir: u64, op: u64, buf: u64, len: u64) -> u64 {
+    rec := rt_win_record(entry, dir);
+    waits := entry + rt_win_waits;
+    while raw_atomic_cas(rec + rt_win_pending, 0, 1) != 0 {
+        t := rt_current();
+        if t == 0 {
+            rt_syscall(24, 0, 0, 0); // a plain thread: no task to park
+            continue;
+        }
+        node := rt_alloc(24);
+        raw_store(node, t);
+        if rt_fd_arm(0, waits, 0, dir, node) == 0 {
+            rt_suspend(t);
+            if raw_atomic_load(node + 16) == 0 {
+                // A wake that was not the release (a cancellation): take the node back.
+                rt_fd_unlink(waits, dir, node);
+            }
+        }
+        while raw_atomic_load(node + 16) == 1 {
+            rt_syscall(24, 0, 0, 0);
+        }
+        rt_free(node);
     }
-    raw_store(entry + rt_win_op, op);
-    raw_store(entry + rt_win_buf, buf);
-    raw_store(entry + rt_win_len, len);
-    raw_store(entry + rt_win_bytes, 0);
-    raw_store(entry + rt_win_error, 0);
-    raw_store(entry + rt_win_flags, 0);
-    raw_atomic_store_release(entry + rt_win_pending, 1);
-    return 0;
+    raw_store(rec + rt_win_op, op);
+    raw_store(rec + rt_win_buf, buf);
+    raw_store(rec + rt_win_len, len);
+    raw_store(rec + rt_win_bytes, 0);
+    raw_store(rec + rt_win_error, 0);
+    raw_store(rec + rt_win_flags, 0);
+    return rec;
 }
 // WSA_IO_PENDING (997) is the ordinary answer for an overlapped call that completes later; any other
 // error means the operation was never issued, so the record is released at once and the errno goes
 // back to the caller.
-fn rt_win_sock_submitted(entry: u64, r: u64) -> u64 {
+fn rt_win_sock_submitted(rec: u64, r: u64) -> u64 {
     if r == 0 {
         return 0;
     }
@@ -935,39 +1009,39 @@ fn rt_win_sock_submitted(entry: u64, r: u64) -> u64 {
     if code == 997 {
         return 0;
     }
-    raw_store(entry + rt_win_error, code);
-    raw_atomic_store_release(entry + rt_win_pending, 0);
+    raw_store(rec + rt_win_error, code);
+    rt_win_sock_release(rec);
     return rt_win_wsa_errno(code);
 }
 fn rt_win_sock_recv(entry: u64, buf: u64, len: u64) -> u64 {
-    rt_win_sock_issue(entry, rt_win_op_recv, buf, len);
-    raw_store(entry + rt_win_wsabuf, len);
-    raw_store(entry + rt_win_wsabuf + 8, buf);
-    r := raw_win32(WSARecv, raw_load(entry + 16), entry + rt_win_wsabuf, 1, entry + rt_win_bytes,
-        entry + rt_win_flags, entry + rt_win_ov, 0);
-    submitted := rt_win_sock_submitted(entry, r);
+    rec := rt_win_sock_issue(entry, 0, rt_win_op_recv, buf, len);
+    raw_store(rec + rt_win_wsabuf, len);
+    raw_store(rec + rt_win_wsabuf + 8, buf);
+    r := raw_win32(WSARecv, raw_load(entry + 16), rec + rt_win_wsabuf, 1, rec + rt_win_bytes,
+        rec + rt_win_flags, rec + rt_win_ov, 0);
+    submitted := rt_win_sock_submitted(rec, r);
     if rt_error(submitted) {
         return submitted;
     }
-    if rt_error(rt_win_sock_wait(entry)) {
+    if rt_error(rt_win_sock_wait(rec)) {
         return 0.wrap_sub(125);
     }
-    return rt_win_sock_result(entry);
+    return rt_win_sock_result(rec);
 }
 fn rt_win_sock_send(entry: u64, buf: u64, len: u64) -> u64 {
-    rt_win_sock_issue(entry, rt_win_op_send, buf, len);
-    raw_store(entry + rt_win_wsabuf, len);
-    raw_store(entry + rt_win_wsabuf + 8, buf);
-    r := raw_win32(WSASend, raw_load(entry + 16), entry + rt_win_wsabuf, 1, entry + rt_win_bytes,
-        0, entry + rt_win_ov, 0);
-    submitted := rt_win_sock_submitted(entry, r);
+    rec := rt_win_sock_issue(entry, 1, rt_win_op_send, buf, len);
+    raw_store(rec + rt_win_wsabuf, len);
+    raw_store(rec + rt_win_wsabuf + 8, buf);
+    r := raw_win32(WSASend, raw_load(entry + 16), rec + rt_win_wsabuf, 1, rec + rt_win_bytes,
+        0, rec + rt_win_ov, 0);
+    submitted := rt_win_sock_submitted(rec, r);
     if rt_error(submitted) {
         return submitted;
     }
-    if rt_error(rt_win_sock_wait(entry)) {
+    if rt_error(rt_win_sock_wait(rec)) {
         return 0.wrap_sub(125);
     }
-    return rt_win_sock_result(entry);
+    return rt_win_sock_result(rec);
 }
 // A blocking connect on the socket itself, used when Winsock does not offer ConnectEx. It runs on an
 // offload thread, so the task that asked for it still parks instead of holding a worker.
@@ -1070,17 +1144,17 @@ fn rt_win_sock_connect(fd: u64, addr: u64, len: u64) -> u64 {
             return rt_win_wsa_errno(code);
         }
     }
-    rt_win_sock_issue(entry, rt_win_op_connect, 0, 0);
-    r := raw_win_call(extension, raw_load(entry + 16), addr, len, 0, 0, entry + rt_win_out,
-        entry + rt_win_ov);
-    submitted := rt_win_sock_submitted(entry, r);
+    rec := rt_win_sock_issue(entry, 0, rt_win_op_connect, 0, 0);
+    r := raw_win_call(extension, raw_load(entry + 16), addr, len, 0, 0, rec + rt_win_out,
+        rec + rt_win_ov);
+    submitted := rt_win_sock_submitted(rec, r);
     if rt_error(submitted) {
         return submitted;
     }
-    if rt_error(rt_win_sock_wait(entry)) {
+    if rt_error(rt_win_sock_wait(rec)) {
         return 0.wrap_sub(125);
     }
-    mut result := rt_win_sock_result(entry);
+    mut result := rt_win_sock_result(rec);
     if result == 0 {
         raw_win32(setsockopt, raw_load(entry + 16), 65535, 28688, 0, 0); // SO_UPDATE_CONNECT_CONTEXT
     }
@@ -1141,6 +1215,7 @@ fn rt_win_sock_accept_blocking(fd: u64, unused: u64) -> u64 {
     }
     entry := rt_win_enrol(rt_win_kind_socket, handle);
     if rt_error(rt_win_sock_setup(entry)) {
+        rt_win_sock_events_close(entry);
         raw_win32(closesocket, handle);
         rt_win_unenrol(entry);
         rt_free(entry);
@@ -1258,7 +1333,10 @@ fn rt_syscall(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 3 {
         return rt_win_close(a);
     }
-    if n == 74 {
+    if (n == 74) || (n == 75) {
+        if raw_win32(FlushFileBuffers, rt_win_handle(a)) == 0 {
+            return rt_win_errno();
+        }
         return 0;
     }
     if n == 10 {
@@ -1440,8 +1518,9 @@ fn rt_symlink(target: u64, link: u64) -> u64 {
 fn rt_chmod(path: u64, mode: u64) -> u64 {
     return 0;
 }
-// MoveFileExW with MOVEFILE_REPLACE_EXISTING: the destination file is replaced, a directory is only
-// renamed when it is absent, and 0 or a positive errno comes back.
+// MoveFileExW with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH (9): the destination file is
+// replaced, a directory is only renamed when it is absent, and the call returns only once the move
+// is on disk - Windows' durable rename, which has no directory handle to fsync. 0 or an errno.
 fn rt_rename(from: u64, to: u64) -> u64 {
     a := rt_win_wide(0, from);
     if rt_error(a) {
@@ -1451,7 +1530,7 @@ fn rt_rename(from: u64, to: u64) -> u64 {
     if rt_error(b) {
         return 0.wrap_sub(b);
     }
-    if raw_win32(MoveFileExW, rt_win_wslot(0), rt_win_wslot(2), 1) == 0 {
+    if raw_win32(MoveFileExW, rt_win_wslot(0), rt_win_wslot(2), 9) == 0 {
         return rt_win_errno();
     }
     return 0;
@@ -2652,10 +2731,69 @@ fn rt_os_reactor_loop(s: u64) -> u64 {
     }
     return 0;
 }
-fn rt_os_wait_fd(s: u64, fd: u64, events: u64, task: u64) -> u64 {
-    return 1; // readiness is not offered; rt_wait_fd reports ready and the caller retries
+// Windows' rt_fd_arm never registers anything with a kernel: a socket's interest is set at enrol
+// (rt_win_sock_setup), and rt_wait_fd_until never reaches the waiter table here (rt_os_ready is 0).
+fn rt_os_fd_register(s: u64, fd: u64, e: u64) -> u64 {
+    return 3;
 }
-fn rt_os_wait_done(s: u64, fd: u64) -> u64 {
+fn rt_os_fd_unregister(s: u64, fd: u64) -> u64 {
+    return 0;
+}
+// WSAPoll on the task's own thread (rt_wait_fd_until offloads this). A slice of at most 50 ms
+// bounds how late a cancellation is noticed; the thread sleeps in the kernel between slices, so an
+// idle wait costs no CPU. A file or pipe has no readiness here: its operation is itself offloaded.
+// WSAPoll does not report a failed non-blocking connect before Windows 10 2004, and nothing here
+// waits for one: `net` connects with ConnectEx (overlapped).
+fn rt_os_poll_fd(fd: u64, events: u64, deadline_ns: u64) -> u64 {
+    entry := rt_win_entry(fd);
+    if (entry == 0) || (raw_load(entry + 8) != rt_win_kind_socket) {
+        return 0;
+    }
+    // WSAPOLLFD {SOCKET fd; SHORT events; SHORT revents}; POLLRDNORM 256, POLLWRNORM 16.
+    p := rt_alloc(16);
+    mut want := 256;
+    if (events & 4) != 0 {
+        want = 16;
+    }
+    t := rt_current();
+    mut code := 3;
+    loop {
+        raw_store(p, raw_load(entry + 16));
+        raw_store(p + 8, want);
+        mut slice := 50;
+        if deadline_ns != 0 {
+            now := f_host_now_ns();
+            if deadline_ns <= now {
+                break;
+            }
+            left := rt_div(deadline_ns - now + 999999, 1000000);
+            if left < slice {
+                slice = left;
+            }
+        }
+        r := raw_win32(WSAPoll, p, 1, slice) & 4294967295;
+        if r != 0 {
+            code = 0; // ready, or SOCKET_ERROR: the operation reports the error
+            break;
+        }
+        if (t != 0) && (raw_atomic_load(raw_load(t + 72)) != 0) {
+            code = 4;
+            break;
+        }
+    }
+    rt_free(p);
+    return code;
+}
+// No directory handle to fsync: a rename is made durable by MOVEFILE_WRITE_THROUGH (rt_rename).
+fn rt_os_dir_sync() -> u64 {
+    return 0;
+}
+// SystemFunction036 is RtlGenRandom (advapi32), present on every Windows and on Wine. Its BOOLEAN
+// answer is the low byte; a failure aborts.
+fn rt_os_random(buf: u64, n: u64) -> u64 {
+    if (raw_win32(SystemFunction036, buf, n) & 255) == 0 {
+        rt_abort();
+    }
     return 0;
 }
 

@@ -43,7 +43,10 @@ const libSystem = new Set([
   '_poll', '_read', '_readlink', '_rmdir', '_sched_yield', '_sysconf', '_unlink', '_wait4', '_write',
   // Called by the runtime now that files, processes and the reactor exist (stdutil, reactor).
   '_dup2',
+  // fdatasync's F_FULLFSYNC (fcntl 51) and the CSPRNG behind host::random_u64.
+  '_fcntl',
   '_fsync',
+  '_getentropy',
   '_getcwd',
   '_kevent',
   '_kqueue',

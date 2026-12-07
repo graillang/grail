@@ -50,8 +50,10 @@ without inodes can reach. A tree's `remove_dir_all` never follows a link out of 
 
 Two policies are documented where they matter rather than left to the reader: `rename` replaces a
 destination file atomically and refuses a non-empty destination directory, and `copy` creates or
-truncates its destination and copies regular files only. `write_atomic` is `write` to a temporary
-name beside the destination followed by `rename`.
+truncates its destination and copies regular files only. `write_atomic` creates a temporary file
+beside the destination (`O_EXCL`, a random suffix), writes it, syncs its data (`File::sync_data`:
+fdatasync, `F_FULLFSYNC` on macOS, `FlushFileBuffers` on Windows), renames it over the destination
+and syncs the directory (`host::sync_dir`; Windows renames with `MOVEFILE_WRITE_THROUGH` instead).
 
 ## Time zones
 

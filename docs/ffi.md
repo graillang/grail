@@ -700,12 +700,12 @@ What differs is only the mechanism, and it lives in the platform module:
 | Scheduler threads | one per CPU, clamped to 4-64 | one |
 | Readiness | epoll + eventfd/timerfd reactor | none: the blocking host operation runs on a helper thread and the task parks (`rt_offload`) |
 | `host::sleep_ms` | timerfd arm + park | `Sleep` on a helper thread + park |
-| `rt_wait_fd` | parks on the epoll registration | reports ready; the parked task is inside the offloaded operation instead |
+| `rt_wait_fd_until` | parks on the descriptor's waiter entry (one edge-triggered epoll registration per descriptor, both directions) | `WSAPoll` on an offloaded call; a socket's reads and writes are overlapped operations, one record per direction |
 
 `GRAIL_TASKS=thread` selects the opt-in **thread-per-task** scheduler instead, on any platform. It
 is a different semantic, not a faster one: each task is its own OS thread, a task that never yields
-still makes progress beside another, suspension blocks that task's thread, `rt_wait_fd` returns
-immediately because the ready task performs the blocking call on its own thread, and
+still makes progress beside another, suspension blocks that task's thread, `rt_wait_fd_until` blocks
+that thread in `poll` (which is what makes a deadline hold in this mode), and
 `rt_reactor_fence` is a no-op. It is the right choice for CPU-bound fan-out once there is a
 `Send`/`Sync` check to keep shared memory out of it; there is none yet, so two tasks can mutate the
 same memory at once and the compiler says nothing. Under the default green scheduler that race is

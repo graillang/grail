@@ -333,6 +333,15 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 74 {
         return rt_os_result(raw_import("fsync", a, 0, 0));
     }
+    if n == 75 {
+        // fdatasync: macOS fsync does not flush the drive's cache; F_FULLFSYNC (51) does. A file
+        // system without it (ENOTSUP) gets fsync, which is all it can give.
+        r := rt_os_result(raw_import("fcntl", a, 51, 0));
+        if negative(r) == 0 {
+            return r;
+        }
+        return rt_os_result(raw_import("fsync", a, 0, 0));
+    }
     if n == 10 {
         return rt_os_result(raw_import("mprotect", a, b, c));
     }
@@ -436,9 +445,11 @@ fn rt_os_reactor() -> u64 {
     return 1;
 }
 // ---- reactor: kqueue ---------------------------------------------------------------------------
-// kqueue is the readiness source: EVFILT_READ/EVFILT_WRITE one-shots carry the task to wake in
-// udata, EVFILT_TIMER one-shots are the sleeps, and an EVFILT_USER event with ident 1 is the fence
-// that makes the reactor complete a batch. A struct kevent is {ident, filter, flags, fflags, data,
+// kqueue is the readiness source. EVFILT_READ and EVFILT_WRITE are registered once per descriptor
+// with EV_CLEAR (edge-triggered), the first time a task waits on it, and kept until close
+// (rt_fd_forget); their udata is the descriptor's FdWait entry with bit 0 set, and each filter fires
+// only its own direction's waiters. EVFILT_TIMER one-shots are the sleeps (udata the task, even),
+// and an EVFILT_USER event with ident 1 is the fence that makes the reactor complete a batch. A struct kevent is {ident, filter, flags, fflags, data,
 // udata}: 32 bytes on both Mach-O targets, little-endian, with filter and flags adjacent at offset
 // 8, which is why they are written together as one 32-bit word.
 fn rt_os_ready() -> u64 {
@@ -503,9 +514,16 @@ fn rt_os_reactor_loop(s: u64) -> u64 {
             mut i := 0;
             while i < n {
                 at := events + i * 32;
-                task := raw_load(at + 24);
-                if task != 0 {
-                    rt_wake(task);
+                word := raw_load(at + 24);
+                if (word & 1) != 0 {
+                    filter := raw_load(at + 8) & 65535;
+                    if filter == 65535 {
+                        rt_fd_fire(word - 1, 0, 1); // EVFILT_READ, EV_EOF included
+                    } else if filter == 65534 {
+                        rt_fd_fire(word - 1, 1, 1); // EVFILT_WRITE
+                    }
+                } else if word != 0 {
+                    rt_wake(word); // EVFILT_TIMER's task
                 }
                 i += 1;
             }
@@ -514,25 +532,38 @@ fn rt_os_reactor_loop(s: u64) -> u64 {
     }
     return 0;
 }
-fn rt_os_wait_fd(s: u64, fd: u64, events: u64, task: u64) -> u64 {
+// Both filters at once, EV_ADD|EV_CLEAR|EV_RECEIPT (1 | 32 | 64): edge-triggered, kept until close,
+// udata the FdWait entry with bit 0 set. EV_RECEIPT answers one record per change (EV_ERROR with
+// `data` the errno, 0 on success), so a descriptor that takes only one filter still registers it.
+fn rt_os_fd_register(s: u64, fd: u64, e: u64) -> u64 {
     kq := raw_load(s + 40);
     if kq == 0 {
-        return 1;
+        return 0;
     }
-    mut filter := rt_os_evfilt_read();
-    if (events & 4) != 0 {
-        filter = rt_os_evfilt_write();
+    ev := rt_alloc(128);
+    rt_os_kevent_set(ev, fd, rt_os_evfilt_read(), 97, 0, 0, e + 1);
+    rt_os_kevent_set(ev + 32, fd, rt_os_evfilt_write(), 97, 0, 0, e + 1);
+    n := rt_os_kevent(kq, ev, 2, ev + 64, 2, 0);
+    mut interest := 0;
+    if negative(n) == 0 {
+        mut i := 0;
+        while i < n {
+            at := ev + 64 + i * 32;
+            if raw_load(at + 16) == 0 {
+                if (raw_load(at + 8) & 65535) == 65535 {
+                    interest = interest | 1; // EVFILT_READ (-1)
+                } else {
+                    interest = interest | 2; // EVFILT_WRITE (-2)
+                }
+            }
+            i += 1;
+        }
     }
-    ev := rt_alloc(64);
-    rt_os_kevent_set(ev, fd, filter, 17, 0, 0, task); // EV_ADD|EV_ONESHOT
-    r := rt_os_kevent(kq, ev, 1, 0, 0, 0);
     rt_free(ev);
-    if negative(r) {
-        return 1;
-    }
-    return 0;
+    return interest;
 }
-fn rt_os_wait_done(s: u64, fd: u64) -> u64 {
+// Both filters go: correct only on close (rt_fd_forget), never per waiter.
+fn rt_os_fd_unregister(s: u64, fd: u64) -> u64 {
     kq := raw_load(s + 40);
     if kq == 0 {
         return 0;
@@ -543,6 +574,44 @@ fn rt_os_wait_done(s: u64, fd: u64) -> u64 {
     rt_os_kevent_set(ev, fd, rt_os_evfilt_write(), 2, 0, 0, 0);
     rt_os_kevent(kq, ev, 1, 0, 0, 0);
     rt_free(ev);
+    return 0;
+}
+// A thread's wait (or an offloaded one): poll(2) for what is left of the deadline, rounded up to
+// poll's millisecond. 0 ready (or an error the operation will report), 3 the deadline passed.
+fn rt_os_poll_fd(fd: u64, events: u64, deadline_ns: u64) -> u64 {
+    fds := rt_alloc(8);
+    mut code := 3;
+    loop {
+        raw_store(fds, (fd & 4294967295) + events * 4294967296);
+        mut ms := 4294967295; // -1 as an int: no timeout
+        if deadline_ns != 0 {
+            now := f_host_now_ns();
+            if deadline_ns <= now {
+                break;
+            }
+            ms = rt_div(deadline_ns - now + 999999, 1000000);
+        }
+        r := rt_os_result(raw_import("poll", fds, 1, ms));
+        if r == ERR_EINTR {
+            continue;
+        }
+        if r != 0 {
+            code = 0;
+            break;
+        }
+    }
+    rt_free(fds);
+    return code;
+}
+// Directories can be opened and fsync'd here (open maps O_DIRECTORY): f_host_sync_dir.
+fn rt_os_dir_sync() -> u64 {
+    return 1;
+}
+// getentropy(3) takes at most 256 bytes per call, which every caller is under. A failure aborts.
+fn rt_os_random(buf: u64, n: u64) -> u64 {
+    if (raw_import("getentropy", buf, n, 0) & 4294967295) != 0 {
+        rt_abort();
+    }
     return 0;
 }
 // A relative timer as an EVFILT_TIMER one-shot keyed by the task pointer; milliseconds are the

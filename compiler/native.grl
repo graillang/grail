@@ -4832,6 +4832,9 @@ fn win32_dll<a>(name: &a [u8]) -> u8[] {
     if win32_is_winsock(name) {
         return copy_bytes("ws2_32");
     }
+    if same(name, "SystemFunction036") {
+        return copy_bytes("advapi32");
+    }
     return copy_bytes("kernel32");
 }
 fn ends_with<a, b>(s: &a [u8], suffix: &b [u8]) -> bool {
@@ -4871,6 +4874,9 @@ fn win32_is_winsock<a>(name: &a [u8]) -> bool {
         return true;
     }
     if same(name, "WSAGetOverlappedResult") || same(name, "WSAIoctl") {
+        return true;
+    }
+    if same(name, "WSAPoll") {
         return true;
     }
     if same(name, "bind") || same(name, "listen") {
@@ -5046,6 +5052,15 @@ fn win32_arity<a>(name: &a [u8]) -> u64 {
     }
     if same(name, "WSAIoctl") {
         return 9;
+    }
+    if same(name, "WSAPoll") {
+        return 3;
+    }
+    if same(name, "FlushFileBuffers") {
+        return 1;
+    }
+    if same(name, "SystemFunction036") {
+        return 2;
     }
     if same(name, "bind") {
         return 3;
@@ -35392,7 +35407,8 @@ fn fx_is_block_root<a>(name: &a [u8]) -> bool {
     roots := u8[][
         copy_bytes("rt_park_until"), copy_bytes("rt_thread_join"), copy_bytes("rt_task_wait"),
         copy_bytes("rt_job_park"), copy_bytes("rt_suspend"), copy_bytes("rt_sleep_for"),
-        copy_bytes("rt_sleep_now"), copy_bytes("rt_sleep_plain"), copy_bytes("rt_wait_fd"),
+        copy_bytes("rt_sleep_now"), copy_bytes("rt_sleep_plain"), copy_bytes("rt_wait_fd_until"),
+        copy_bytes("rt_os_poll_fd"), copy_bytes("f_host_sync_fd"), copy_bytes("f_host_sync_dir"),
         copy_bytes("rt_read_now"), copy_bytes("rt_write_now"), copy_bytes("rt_write_all"),
         copy_bytes("rt_read_file_blocking"), copy_bytes("rt_write_file_blocking"),
         copy_bytes("f_host_open"), copy_bytes("f_host_close"), copy_bytes("f_host_list_dir"),
@@ -69513,6 +69529,21 @@ fn host_fn<a, b>(c: &a mut C, name: &b [u8], ret: u64) {
         c.params.push(0);
         c.params.push(4);
     }
+    // wait_fd_until(fd, events, deadline_ns): 0 ready, 3 the deadline passed, 4 cancelled.
+    if same(name, "wait_fd_until") {
+        for i in 3 {
+            c.params.push(0);
+        }
+    }
+    // sync_fd(fd, data_only): fsync or fdatasync, 0 or a positive errno.
+    if same(name, "sync_fd") {
+        c.params.push(0);
+        c.params.push(0);
+    }
+    // sync_dir(path): fsync of a directory, what makes a rename into it durable.
+    if same(name, "sync_dir") {
+        c.params.push(4);
+    }
     count := c.params.len() - first;
     item_public_13 := c.decl_public;
     item_home_13 := "host".copy();
@@ -76759,6 +76790,8 @@ pub fn main() -> u64 {
     host_fn(&mut c, "sleep_ms", 1);
     host_fn(&mut c, "now_ms", 0);
     host_fn(&mut c, "now_us", 0);
+    // The monotonic clock in nanoseconds: the deadline scale of `wait_fd_until`.
+    host_fn(&mut c, "now_ns", 0);
     host_fn(&mut c, "background_wait_us", 0);
     host_fn(&mut c, "stack_left", 0);
     host_fn(&mut c, "sched_start", 0);
@@ -76855,6 +76888,14 @@ pub fn main() -> u64 {
     // `host::workers()` does, and a process with threads cannot fork).
     host_fn(&mut c, "cpus", 0);
     host_fn(&mut c, "ready", 0);
+    // `host::wait_fd_until(fd, events, deadline_ns)`: park until a descriptor is readable (1) or
+    // writable (4), or the monotonic deadline passes (runtime.grl, "per-descriptor waiters").
+    host_fn(&mut c, "wait_fd_until", 0);
+    // Eight bytes from the operating system's CSPRNG.
+    host_fn(&mut c, "random_u64", 0);
+    // fsync/fdatasync of a descriptor and fsync of a directory: fs::write_atomic's durability.
+    host_fn(&mut c, "sync_fd", 0);
+    host_fn(&mut c, "sync_dir", 0);
     host_fn(&mut c, "cwd", 2);
     argc := host::argc();
     mut offset := 0;

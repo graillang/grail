@@ -2,6 +2,7 @@ module dns;
 
 use core;
 use fs;
+use host;
 use io;
 use ip;
 use socket;
@@ -477,7 +478,8 @@ impl Resolver {
 }
 
 // One UDP exchange with `server`:`port`: the reply's bytes, or `Error::Timeout` when nothing arrives
-// before `timeout_ms`.
+// from that address and port before `timeout_ms`. A datagram from anywhere else is not a reply and
+// is dropped while the wait goes on, so a spoofed answer has to match the source as well as the id.
 fn exchange_udp(query: &u8[], server: &ip::Ip, port: u64, timeout_ms: u64) -> Error!u8[] {
     mut dgram: socket::Datagram? = None;
     match socket::datagram(server.family()) {
@@ -493,19 +495,50 @@ fn exchange_udp(query: &u8[], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
         socket.close();
         return Error::Transport;
     }
+    deadline := host::now_ms() + timeout_ms;
     mut buffer := u8[0; 4096];
-    got := socket.recv_from(&mut buffer, timeout_ms);
-    socket.close();
-    if got == 0 {
-        return Error::Timeout;
+    loop {
+        now := host::now_ms();
+        if now >= deadline {
+            socket.close();
+            return Error::Timeout;
+        }
+        match socket.recv_packet(&mut buffer, deadline - now) {
+            Some(packet) => {
+                if packet.port == port && same_address(&packet.from, server) {
+                    socket.close();
+                    mut out := u8[];
+                    for i in packet.count {
+                        out.push(buffer[i]);
+                    }
+                    return out;
+                }
+            },
+            None => {
+                socket.close();
+                return Error::Timeout;
+            }
+        }
     }
-    mut out := u8[];
-    mut i := 0;
-    while i < got {
-        out.push(buffer[i]);
-        i += 1;
+}
+
+// Whether a datagram's source is `server`: the same family and the same address bits (an IPv6
+// scope is not compared - the kernel reports the interface it arrived on).
+fn same_address(from: &ip::Ip, server: &ip::Ip) -> bool {
+    match from {
+        V4(a) => {
+            match server {
+                V4(b) => { return a.bits == b.bits; },
+                V6(b) => { return false; }
+            }
+        },
+        V6(a) => {
+            match server {
+                V4(b) => { return false; },
+                V6(b) => { return a.hi == b.hi && a.lo == b.lo; }
+            }
+        }
     }
-    return out;
 }
 
 // One TCP exchange: the two-byte length prefix RFC 1035 section 4.2.2 puts in front of the message,
@@ -587,6 +620,12 @@ fn ask(server: &ip::Ip, port: u64, query: &u8[], our_id: u64, timeout_ms: u64) -
     return parsed;
 }
 
+// A fresh query id from the OS CSPRNG (RFC 5452 section 9.2), so an off-path attacker cannot know
+// the id a reply must repeat.
+fn query_id() -> u64 {
+    return host::random_u64() & 0xFFFF;
+}
+
 // The addresses `name` has in one family (1 for A, 28 for AAAA), asked of each configured nameserver
 // in turn until one answers. A name that is already a numeric address answers itself, as
 // `getaddrinfo` does.
@@ -600,20 +639,15 @@ fn lookup(resolver: &Resolver, name: &[u8], rtype: u64) -> Error!ip::Ip[] {
         }
         return Error::NoAddress;
     }
-    mut query := u8[];
-    match encode_query(0x5A17, name, rtype) {
-        Some(encoded) => {
-            query = encoded;
-        },
-        None => {
-            return Error::Malformed;
-        }
-    }
     mut tried := 0;
     while tried < resolver.servers.len() {
         server := &resolver.servers[tried];
         tried += 1;
-        match ask(server, resolver.port, &query, 0x5A17, resolver.timeout_ms) {
+        // One id per question and per server (RFC 5452 section 9.2): a reply is accepted only by the
+        // exchange that asked it.
+        id := query_id();
+        query := encode_query(id, name, rtype) ?? return Error::Malformed;
+        match ask(server, resolver.port, &query, id, resolver.timeout_ms) {
             response: Response => {
                 if response.rcode == 3 {
                     return Error::NxDomain;

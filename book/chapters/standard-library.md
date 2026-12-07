@@ -291,8 +291,9 @@ fn main() {
 }
 ```
 
-`write_atomic` writes beside the destination and renames over it, so a reader sees the old file or
-the new one and never a half-written one. `walk` is depth first with each directory's entries in byte
+`write_atomic` writes beside the destination, syncs the data to disk, renames over the destination
+and syncs the directory, so a reader sees the old file or the new one and never a half-written one -
+even after a crash. `walk` is depth first with each directory's entries in byte
 order; a symbolic link is an entry of its own and is not followed unless
 `fs::walk_options().follow_links(true)` says so, and a directory that repeats one already on the
 path is not entered, so a link back to its own directory cannot run away. `metadata` reports the type,

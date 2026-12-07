@@ -241,11 +241,21 @@ same one-reporter claim a failed runtime check uses (below).
 
 The portable scheduler owns task states; the platform module owns the descriptors. The hooks are
 `rt_os_reactor_open`, `rt_os_reactor_loop`, `rt_os_reactor_fence`, `rt_os_ready`,
-`rt_os_wait_fd`/`rt_os_wait_done`, `rt_os_timer`/`rt_os_timer_done` and `rt_os_complete`.
+`rt_os_fd_register`/`rt_os_fd_unregister`, `rt_os_poll_fd`, `rt_os_timer`/`rt_os_timer_done` and
+`rt_os_complete`.
+
+A descriptor a task waits on has one `FdWait` entry in the runtime (`rt_fd_entry`: a read list, a
+write list, the kernel interest and a lock, in a directory at scheduler block word 160). The first
+wait registers the descriptor with the kernel once, for both directions and edge-triggered
+(`EPOLLIN|EPOLLOUT|EPOLLRDHUP|EPOLLET`; kqueue `EVFILT_READ` and `EVFILT_WRITE` with `EV_CLEAR`), with
+the entry's address (bit 0 set) as the event's data; the registration lives until `host::close`
+(`rt_fd_forget`). An event fires only its own direction's waiters, and an edge nobody was waiting for
+is kept as READY, so the next wait retries its operation instead of parking. Nothing a single waiter
+does touches the registration: a reader and a writer on one socket never see each other's.
 
 `rt_os_ready` is separate from "has a reactor" on purpose: Windows has a reactor (a completion port)
-but no descriptor readiness, so `rt_wait_fd` reports ready there and `rt_io` keeps handing blocking
-operations to an offload thread. A reactor that cannot be created is **not fatal** - the scheduler
+but no descriptor readiness, so `rt_wait_fd_until` offloads a `WSAPoll` there and `rt_io` keeps
+handing blocking operations to an offload thread. A reactor that cannot be created is **not fatal** - the scheduler
 runs without it and the operations that wanted it fall back to offload. That is the fix for the
 original Windows bug, where the portable scheduler asked for epoll, got a syscall error, and aborted
 the process (status 134 with no output).

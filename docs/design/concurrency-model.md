@@ -135,7 +135,7 @@ Windows uses fibers (64 KiB committed in 8 MiB reserved); macOS matches Linux
 ### 1.6 Cancellation
 
 Cooperative, per scope: `rt_cancel` sets the scope's flag and wakes tasks whose record says they are
-in a cancellable wait [V runtime.grl:3631-3641]. Only `rt_wait_fd` marks itself cancellable
+in a cancellable wait [V runtime.grl:3631-3641]. Only `rt_wait_fd_until` marks itself cancellable
 [V runtime.grl:3898-3909]; a sleeping task is not woken and a task blocked in `join` or a mutex is
 not either. Jobs have no cancellation at all.
 
