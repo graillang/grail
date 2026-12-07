@@ -8633,8 +8633,11 @@ fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
     } else if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 5) || (k == 17) || (k == 19)
         || (k == 22) || (k == 24) {
         // No payload of its own: the kind, the mode and the regions are the whole type. A view is
-        // here rather than with the payload kinds because the interface format spells it without an
-        // element and its drop does not depend on one either.
+        // here rather than with the payload kinds because its drop does not depend on an element;
+        // `&str` is the one view whose argument is part of its identity.
+        if (k == 5) && (arg != 0) {
+            push_bytes(&mut out, " str");
+        }
     } else if (k == 8) || (k == 23) || (k == 28) {
         // The nominal payload is already in the key.
     } else if (k == 18) || (k == 21) || (k == 31) {
@@ -17661,9 +17664,12 @@ fn same_type<a>(c: &a mut C, x: u64, y: u64) -> u64 {
     if a == 36 {
         return ((aa == bb) && (ty_mode(&mut c, x) == ty_mode(&mut c, y))).u64();
     }
-    // A view's argument is not compared: `&str` (argument u8) and `&[u8]` (argument 0) are one type
-    // while both spellings are accepted (dual mode). Phase 4: distinguish &str vs &[u8] here
-    // (`if (a == 5) && (aa != bb) { return 0; }`) and refuse `&[u8]` for `&str` in coerce_view.
+    // `&str` (argument u8) and `&[u8]` (argument 0) are two types (grail-0.4.0-spec.md, 1.4): text
+    // is bytes known to be UTF-8, so bytes become text only through `.to_str()?`, and text is read as
+    // bytes through `.bytes()`.
+    if (a == 5) && (aa != bb) {
+        return 0;
+    }
     if (a == 5) || (a == 7) || (a == 27) || (a == 34) {
         am := ty_mode(&mut c, x);
         bm := ty_mode(&mut c, y);
@@ -26746,6 +26752,14 @@ fn inherent_protocol_refused<a, b>(c: &a mut C, owner: u64, name: &b [u8], at: u
 // The owner type of an inherent impl header: a type as written, or `[T]`, the slice spelling the
 // type grammar has no other place for (`&[T]` is the reference to it, `T[]` the vector).
 fn parse_inherent_owner<a>(c: &a mut C) -> u64 {
+    // `impl str { .. }`: methods of `&str`, apart from the `impl [u8]` ones bytes have.
+    if is(&mut c, "str") && (kind_at(&mut c, c.pos + 1) != 260) {
+        module := module_copy(&mut c);
+        if find_decl_internal(&mut c, module, "str") == 0 {
+            advance(&mut c);
+            return str_type(&mut c, 0, u64[]);
+        }
+    }
     if is(&mut c, "[") && slice_ahead(&mut c, c.pos) {
         advance(&mut c);
         elem := parse_type(&mut c);
@@ -40589,6 +40603,10 @@ fn coerce_view<a>(c: &a mut C, v: Val, formal: u64) -> Val {
         return v;
     }
     mode := ty_mode(&mut c, formal);
+    text_formal := is_str(&mut c, formal);
+    if (ty_kind(&mut c, v.ty) == 5) && (is_str(&mut c, v.ty) != text_formal) {
+        refuse_text_bytes(&mut c, text_formal);
+    }
     if ty_kind(&mut c, v.ty) == 7 {
         if mode != 0 && ty_mode(&mut c, v.ty) == 0 {
             fail(&mut c, "mutable view requires a mutable reference");
@@ -40601,9 +40619,15 @@ fn coerce_view<a>(c: &a mut C, v: Val, formal: u64) -> Val {
         if mode != 0 && ik == 4 {
             fail(&mut c, "string bytes cannot be mutably viewed");
         }
+        // `&string` for a `&str` stays text (`ty_arg(formal)`); bytes - `&u8[]`, `&&[u8]` - are not
+        // text until they are checked.
+        if text_formal && ((ik == 2) || (ik == 3) || ((ik == 5) && !is_str(&mut c, inner))) {
+            refuse_text_bytes(&mut c, true);
+        }
+        if !text_formal && (ik == 5) && is_str(&mut c, inner) {
+            refuse_text_bytes(&mut c, false);
+        }
         x := deref(&mut c, v);
-        // `&string` for a `&str` stays text (`ty_arg(formal)`); `&u8[]` for a `&str` still passes in
-        // dual mode. Phase 4: refuse a byte source for `&str`.
         mut vty := view_like(&mut c, formal, mode);
         if ik != 4 {
             vty = intern_full(&mut c, 5, 0, mode, u64[]);
@@ -40616,6 +40640,9 @@ fn coerce_view<a>(c: &a mut C, v: Val, formal: u64) -> Val {
     // Direct owned byte/text arguments may be viewed for an immutable view parameter.
     if mode == 0 {
         k := ty_kind(&mut c, v.ty);
+        if text_formal && ((k == 2) || (k == 3)) {
+            refuse_text_bytes(&mut c, true);
+        }
         if (k == 2) || (k == 3) || (k == 4) {
             mut vty := view_like(&mut c, formal, 0);
             if k != 4 {
@@ -40628,6 +40655,17 @@ fn coerce_view<a>(c: &a mut C, v: Val, formal: u64) -> Val {
         }
     }
     return v;
+}
+// `&str` and `&[u8]` are two types: bytes become text only through the UTF-8 check, and text is
+// read as bytes through `.bytes()`. `to_text` says which way the refused conversion went.
+fn refuse_text_bytes<a>(c: &a mut C, to_text: bool) {
+    if to_text {
+        diag_help(&mut c, "check the bytes with `.to_str()?` (an `Error!&str`, no copy)");
+        fail(&mut c, "bytes are not `&str`: a `&str` is valid UTF-8, and these bytes have not been checked");
+    }
+    diag_help(&mut c, "view the text as bytes with `.bytes()` (no copy)");
+    fail(&mut c, "a `&str` is not `&[u8]`: text is read as bytes explicitly");
+    return;
 }
 // Whether a value is byte text: a byte vector, a string, a borrowed byte sequence or a view. These
 // are the receivers an `impl [u8]` serves, since a view of them is what such a method reads.
@@ -40671,6 +40709,16 @@ fn slice_type_of<a>(c: &a mut C, vector: u64) -> u64 {
 // usable afterwards. `rt_vslice` over the whole view is that reborrow.
 fn reborrow_view<a>(c: &a mut C, v: Val, formal: u64) -> Val {
     mode := ty_mode(&mut c, formal);
+    // A `&str` reborrowed for a `&str` stays text; a `&str` handed to `&[u8]` becomes bytes.
+    mut vty := intern_full(&mut c, 5, 0, mode, u64[]);
+    if is_str(&mut c, v.ty) && is_str(&mut c, formal) {
+        vty = str_type(&mut c, mode, u64[]);
+    }
+    return reborrow_view_as(&mut c, v, vty);
+}
+// A new view of the same bytes as `v`, typed `vty`, holding a reborrow of `v`'s loan.
+fn reborrow_view_as<a>(c: &a mut C, v: Val, vty: u64) -> Val {
+    mode := ty_mode(&mut c, vty);
     length := apply(&mut c, "rt_len", one(v.t));
     mut args := u64[];
     args.push(v.t);
@@ -40678,11 +40726,6 @@ fn reborrow_view<a>(c: &a mut C, v: Val, formal: u64) -> Val {
     args.push(length);
     args.push(imm(&mut c, 1));
     slot := view_into(&mut c, "rt_vslice_into", args);
-    // A `&str` reborrowed for a `&str` stays text; a `&str` handed to `&[u8]` becomes bytes.
-    mut vty := intern_full(&mut c, 5, 0, mode, u64[]);
-    if is_str(&mut c, v.ty) && is_str(&mut c, formal) {
-        vty = str_type(&mut c, mode, u64[]);
-    }
     own(&mut c, slot, vty);
     view_bonds(&mut c, slot, v.t, mode, false);
     return val(slot, vty);
@@ -55988,6 +56031,15 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     // The text methods of `&str` and `string` (grail-0.4.0-spec.md, 1.4), answered before any `impl
     // [u8]` method of the same name: `.bytes()` is the `&[u8]` over the same storage (no copy), and
     // `.to_string()` an owned copy that needs no UTF-8 check, since the bytes already are text.
+    // `unsafe { bytes.to_str_unchecked() }`: the same view read as `&str`, no check and no copy. The
+    // caller promises the bytes are UTF-8 - `strings::to_str` after its own check is the use.
+    if (c.raw == 0) && (k == 5) && !is_str(&mut c, xty) && same(name, "to_str_unchecked") {
+        expect(&mut c, ")");
+        if c.unsafe_depth == 0 {
+            fail(&mut c, "`to_str_unchecked()` requires an unsafe block: the caller vouches that the bytes are UTF-8; `.to_str()?` checks them");
+        }
+        return reborrow_view_as(&mut c, val(xt, xty), str_type(&mut c, ty_mode(&mut c, xty), u64[]));
+    }
     if (c.raw == 0) && (is_str(&mut c, xty) || (k == 4)) && (same(name, "bytes") || same(name, "to_string")) {
         expect(&mut c, ")");
         if same(name, "bytes") {
@@ -56013,7 +56065,13 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         // A byte vector or a string is byte text: concrete `impl [u8]` methods (like `strings::find`)
         // take priority over generic `impl<T> T[]` methods, and generic `impl<T> [T]` methods serve as
         // the final fallback when neither defines the name.
-        // A `&str` is byte text too: until `impl str` exists (Phase 3), the `impl [u8]` methods serve it.
+        // A `string` is text: the `impl str` methods serve it first (its view is a `&str`, so
+        // `owned.trim()` stays text). A `&str`'s own `impl str` methods were found above; for both,
+        // the `impl [u8]` methods are the fallback, since text is also bytes.
+        if (method == 0) && (k == 4) {
+            spair := inherent_method_split(&mut c, str_type(&mut c, 0, u64[]), name);
+            method = spair.0;
+        }
         if (method == 0) && (byte_sequence_value(&mut c, inty) || is_str(&mut c, xty)) {
             bpair := inherent_method_split(&mut c, view_type_of(&mut c), name);
             if bpair.0 != 0 {
