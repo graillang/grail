@@ -23,7 +23,7 @@ import { basename } from 'node:path';
 const headers = new Set([
   'rt_new', 'rt_slot', 'rt_slotu', 'rt_slot4', 'rt_slot4u', 'rt_slotb',
   'rt_at', 'rt_at4', 'rt_atb', 'rt_atbu', 'rt_len', 'rt_push', 'rt_push4', 'rt_pushb',
-  'rt_fill', 'rt_fill4', 'rt_fillb', 'rt_write', 'rt_view', 'rt_slice', 'rt_vslice',
+  'rt_fill', 'rt_fill4', 'rt_fillb', 'rt_write', 'rt_slice', 'rt_vslice',
   'rt_reserve', 'rt_reserveb',
 ]);
 const floats = new Set(['rt_f64_op', 'rt_f64_cmp']);
