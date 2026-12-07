@@ -186,7 +186,7 @@ checks += 10;
   // The standard library is written as methods, so a module's functions are an impl block's members.
   const bytes = item('strings', 'impl', '[u8]');
   assert.ok(bytes?.members.find(member => member.name === 'find')?.doc.includes('first occurrence'), 'a method carries the block above it');
-  assert.match(bytes?.members.find(member => member.name === 'find')?.type ?? '', /^pub fn find\(&self, needle: \(&\[u8\]\)\) -> u64\?$/, 'a method\'s signature is the text up to its body');
+  assert.match(bytes?.members.find(member => member.name === 'find')?.type ?? '', /^pub fn find\(&self, needle: &\[u8\]\) -> u64\?$/, 'a method\'s signature is the text up to its body');
   assert.equal(bytes?.doc, '', 'the module block is not also the first declaration\'s doc');
   const fields = item('hashmap', 'struct', 'Map')?.members ?? [];
   assert.ok(fields.some(field => field.name === 'keys' && field.type === 'K[]'), `a record lists its fields: ${JSON.stringify(fields)}`);
