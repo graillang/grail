@@ -52,7 +52,7 @@ function rng(seed) {
 const helpers = `struct Hold { f: Fn<Owned>() -> u64 }
 struct Keep<F> { f: F }
 fn erased(f: Fn() -> u64) -> u64 { return f(); }
-fn erased_mut(f: FnMut() -> u64) -> u64 { mut g = f; return g(); }
+fn erased_mut(f: FnMut() -> u64) -> u64 { mut g := f; return g(); }
 fn generic<F: Fn() -> u64>(f: F) -> u64 { return f(); }
 fn by_ref(f: &Fn() -> u64) -> u64 { return f(); }
 fn keep<F: Fn() -> u64>(f: F) -> Keep<F> { return Keep { f: f }; }
@@ -65,7 +65,7 @@ fn call_keep<F: Fn() -> u64>(f: F) -> u64 { k := keep(f); g := &k.f; return g();
 const transforms = [
   // name, needs the value to be a local, produces lines and the new variable's name
   { name: 'field', make: (v, n) => [`h${n} := Hold { f: ${v} };`, `c${n} := h${n}.f;`] },
-  { name: 'vector', make: (v, n) => [`mut vs${n} = (Fn<Owned>() -> u64)[];`, `vs${n}.push(${v});`, `c${n} := vs${n}.pop()!;`] },
+  { name: 'vector', make: (v, n) => [`mut vs${n} := (Fn<Owned>() -> u64)[];`, `vs${n}.push(${v});`, `c${n} := vs${n}.pop()!;`] },
   { name: 'returned', make: (v, n) => [`c${n} := give(${v});`] },
   { name: 'nested', make: (v, n) => [`inner${n} := ${v};`, `c${n} := || -> u64 inner${n}();`] },
   { name: 'alias', make: (v, n) => [`c${n} := ${v};`] },
@@ -78,7 +78,7 @@ const terminals = [
   { name: 'by_ref', make: v => `by_ref(&${v})` },
   { name: 'keep', make: v => `call_keep(${v})` },
   { name: 'twice_generic', make: v => `twice_generic(${v})` },
-  { name: 'job', make: v => `parallel_join(parallel_spawn(${v}))` },
+  { name: 'job', make: v => `parallel_spawn(${v}).join()` },
 ];
 
 function generate(random, index) {
@@ -88,7 +88,7 @@ function generate(random, index) {
   const expected = values.reduce((a, b) => a + b, 0) + k;
   const lines = [`    data := u64[${values.join(', ')}];`, `    k := ${k};`];
   // The closure owns its data (moved in), so every path - including the Owned ones - accepts it.
-  lines.push(`    c0 := || -> u64 { mut t = k; for i in data.len() { t += data[i]; } return t; };`);
+  lines.push(`    c0 := || -> u64 { mut t := k; for i in data.len() { t += data[i]; } return t; };`);
   let current = 'c0';
   const steps = random.next(4);
   const path = [];

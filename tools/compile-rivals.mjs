@@ -64,13 +64,13 @@ function grailScaling(n, seed) {
   for (let p = 0; p < chunks.length; p++) {
     const parts = [`module m${p};\n\n`];
     for (const i of chunks[p]) {
-      parts.push(`struct Rec${i} {\n    a: u64,\n    b: u64,\n    name: string,\n}\n\nfn mk${i}(a: u64, b: u64) -> Rec${i} {\n    Rec${i} { a: a, b: b, name: "r${i}" }\n}\n\npub fn work${i}(v: &u64[], k: u64) -> u64 {\n    mut total = 0;\n    for i in v.len() {\n        x := v[i];\n        if x % 2 == 0 {\n            total = total + x * k % 1000;\n        } else {\n            total = total + x % 7;\n        }\n    }\n    r := mk${i}(total, k);\n    mut out = r.a % 100000;\n    while out > 1000 {\n        out = out / 3;\n    }\n    out + r.b + r.name.len()\n}\n\n`);
+      parts.push(`struct Rec${i} {\n    a: u64,\n    b: u64,\n    name: string,\n}\n\nfn mk${i}(a: u64, b: u64) -> Rec${i} {\n    Rec${i} { a: a, b: b, name: "r${i}" }\n}\n\npub fn work${i}(v: &u64[], k: u64) -> u64 {\n    mut total := 0;\n    for i in v.len() {\n        x := v[i];\n        if x % 2 == 0 {\n            total = total + x * k % 1000;\n        } else {\n            total = total + x % 7;\n        }\n    }\n    r := mk${i}(total, k);\n    mut out := r.a % 100000;\n    while out > 1000 {\n        out = out / 3;\n    }\n    out + r.b + r.name.len()\n}\n\n`);
     }
     files[`src/m${p}.grl`] = parts.join('');
   }
   const main = [];
   for (let p = 0; p < chunks.length; p++) main.push(`use m${p};\n`);
-  main.push(`\nfn main() {\n    v := u64[1, 2, 3, 4];\n    mut t = ${seed};\n`);
+  main.push(`\nfn main() {\n    v := u64[1, 2, 3, 4];\n    mut t := ${seed};\n`);
   for (let p = 0; p < chunks.length; p++) {
     for (const i of chunks[p]) main.push(`    t = t + m${p}::work${i}(&v, ${i});\n`);
   }

@@ -81,7 +81,7 @@ const number = (head, key) => {
 const fixture = `module irtest;
 
 fn sum_of(input: u64[]) -> u64 {
-    mut total = 0;
+    mut total := 0;
     for i in input.len() {
         total = total + input[i];
     }
@@ -89,14 +89,14 @@ fn sum_of(input: u64[]) -> u64 {
 }
 
 fn main() -> u64 {
-    mut values = u64[];
-    mut i = 0;
+    mut values := u64[];
+    mut i := 0;
     while i < 5 {
         values.push(i * 3);
         i += 1;
     }
-    ratio: f32 := 2.5;
-    return sum_of(values) + u64(ratio);
+    ratio: f32 = 2.5;
+    return sum_of(values) + ratio.u64();
 }
 `;
 

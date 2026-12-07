@@ -200,7 +200,7 @@ const fixtures = [
       'c_out_ptr', 'c_out_ptr_sum', 'c_out_ptr_mut', 'c_out_ptr_list', 'c_out_info'],
   },
   {
-    // Records reached by pointer: `cptr(&r)` is the address of r's own C-layout fields, so a
+    // Records reached by pointer: `r.cptr()` is the address of r's own C-layout fields, so a
     // create-info struct can point at another struct (13); `&mut R` is the C `R *` the callee fills
     // in place (0), including the fields it leaves alone (0) after C wrote api_version (4194304);
     // an array of handles is a record of handle fields C writes (0 for the call) and Grail passes
