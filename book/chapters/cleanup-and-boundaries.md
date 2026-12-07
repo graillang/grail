@@ -12,12 +12,12 @@ operation on it needs an `unsafe` block, and each one is refused by name outside
 fn main() {
     mut x: u64 = 41;
     unsafe {
-        p := ptr_of(&mut x); // *mut u64: the address a reference already carries
-        *p += 1;
+        p := (&mut x).mut_ptr(); // *mut u64: the address a reference already carries
+        p.* += 1;
         q := alloc(u64, 4); // *mut u64 over four zeroed elements
-        *q.add(1) = 9; // steps by the element width
-        println(*q.add(1));
-        free(q);
+        q.add(1).* = 9; // steps by the element width
+        println(q.add(1).*);
+        q.free();
     }
     println(x); // 42
 }
@@ -25,21 +25,21 @@ fn main() {
 
 | operation | what it is |
 | --- | --- |
-| `ptr_of(&x)` / `ptr_of(&mut x)` | `*T` / `*mut T`: the address of the slot holding the value |
-| `alloc(T, n)` | `*mut T` over `n` zeroed elements; `free(p)` releases it |
-| `p.addr()` / `ptr_from_addr(T, a)` | the address as a `u64`, and a `*mut T` at one |
+| `(&x).ptr()` / `(&mut x).mut_ptr()` | `*T` / `*mut T`: the address of the slot holding the value |
+| `alloc(T, n)` | `*mut T` over `n` zeroed elements; `p.free()` releases it |
+| `p.addr()` / `a.mut_ptr<T>()` | the address as a `u64`, and a `*mut T` at one |
 | `p.add(n)` / `p.sub(n)` | step by the element width: the natural width of a sized integer, f32 and f64, one word for everything else |
-| `*p` / `*p = v` | load and store at that width; storing needs `*mut T`, and `*p += v` (any `op=`) is both |
+| `p.*` / `p.* = v` | load and store at that width; storing needs `*mut T`, and `p.* += v` (any `op=`) is both |
 | `p.read()` / `p.write(v)` | the same load and store, spelled as methods |
 | `p.is_null()` / `p.cast(U)` | the null pointer, and the same address as `*U` |
 
-`*p` is `p.read()` and `*p = v` is `p.write(v)`; `*p.add(1)` is `*(p.add(1))`, as for references, and
-`**pp` reads through a pointer to a pointer. Reading an owned value duplicates ownership and writing
+`p.*` is `p.read()` and `p.* = v` is `p.write(v)`; `p.add(1).*` is `(p.add(1)).*`, as for references, and
+`pp.*.*` reads through a pointer to a pointer. Reading an owned value duplicates ownership and writing
 moves `v` in without dropping what was there - the same contract as Rust's `ptr::read` and
-`ptr::write`, and unlike `*r = v` through a reference, which drops the old value. The compiler
-enforces that contract in both directions: the value `*p` hands out is an owner (so it can be
-dropped or moved on with the ordinary rules), and the operand of `*p = v` is consumed (so an owned
-local written into a block is not also dropped where it came from). `*p += v` reads, combines and
+`ptr::write`, and unlike `r.* = v` through a reference, which drops the old value. The compiler
+enforces that contract in both directions: the value `p.*` hands out is an owner (so it can be
+dropped or moved on with the ordinary rules), and the operand of `p.* = v` is consumed (so an owned
+local written into a block is not also dropped where it came from). `p.* += v` reads, combines and
 writes, so it is for plain values. A pointer also pins what
 it names: a pointer made from a reference keeps that reference's loan for the rest of the function,
 so the storage cannot be moved or freed underneath it. A record holding a raw pointer is
@@ -69,15 +69,15 @@ down, so it needs no inner `unsafe` block, and every call from safe code must be
 
 ```grl
 unsafe fn bump(p: *mut u64) -> u64 {
-    q := *p + 1; // no inner `unsafe` needed
-    *p = q;
+    q := p.* + 1; // no inner `unsafe` needed
+    p.* = q;
     q
 }
 
 fn main() {
     mut x: u64 = 41;
     unsafe {
-        println(bump(ptr_of(&mut x)));
+        println(bump((&mut x).mut_ptr()));
     } // 42
 }
 ```
@@ -142,7 +142,7 @@ fixed:
 fn main() {
     s := Session { id: 7, tags: "beta" };
     println("work");
-    drop(s); // ends the storage now, not at the end of the scope
+    s.drop(); // ends the storage now, not at the end of the scope
     println("done");
 }
 ```
@@ -152,8 +152,9 @@ fn main() {
 - vector elements front to back; an interface object's `drop` goes through its vtable to the same
   helper, so a `dyn` carrying the value runs it too.
 
-`drop` is the compiler's to call, so `x.drop()` is refused by name: the call belongs to the glue, and
-`drop(x)` is how a program ends a value's storage early. A value that implements `Drop` is also
+The method is the compiler's to call: a program never calls `Drop::drop` itself. `x.drop()` is how a
+program ends a value's storage early - it consumes `x`, and the glue runs the method once, as it would
+have at the end of the scope. A value that implements `Drop` is also
 opaque to partial moves, as in Rust: a field cannot be taken out of an owned value of that type, and
 `match p { Session { .. } => ... }` cannot take it apart, because the fields the glue would walk
 afterwards are no longer there. `match &p { Session { .. } => ... }` binds them as references and is
@@ -162,6 +163,16 @@ fine.
 Generic code inherits the hook: `impl<T> Drop for Holder<T>` runs for every `Holder<U>` that is
 dropped, because each instantiation's glue calls that instantiation's `drop`.
 
+## Cleanup at scope exit: `defer` and `errdefer`
+
+Cleanup that belongs to a scope rather than to a type is `defer`: `defer stmt;` or `defer { ... }`
+runs when the enclosing block ends - normally, through `return`, `break`, `continue` or `?` - and
+several run last-registered first. `errdefer` is the same, but only on the way out through an error,
+which is how a function that acquires several things in turn undoes the ones it already has when a
+later step fails, and keeps them all when it succeeds.
+
+{{example:defer}}
+
 ## Shared ownership: `rc` and `arena`
 
 Two standard-library modules put owned values behind handles, so a structure can name its members
@@ -169,11 +180,11 @@ without a tree of references.
 
 ### `Rc<T>` and `Weak<T>`
 
-`rc::new(v)` puts one read-only value in a shared block, and every handle on it is one word:
+`rc::Rc::new(v)` puts one read-only value in a shared block, and every handle on it is one word:
 
 ```grl
 use rc;
-a := rc::new(load_config());
+a := rc::Rc::new(load_config());
 b := a.clone(); // strong count 2
 println("{}", a.strong_count()); // 2
 println("{}", b.get().retries); // the value, borrowed from the handle
@@ -200,10 +211,10 @@ interface Shape {
     fn area(&self) -> u64;
 }
 o: dyn Shape = Rect { w: 3, h: 4 };
-r: rc::Rc<dyn Shape> = rc::new(o);
+r: rc::Rc<dyn Shape> = rc::Rc::new(o);
 b := r.clone(); // strong count 2
 println("{}", b.get().area()); // the method through the object
-drop(r); // the value stays alive in b
+r.drop(); // the value stays alive in b
 ```
 
 A `dyn` object's concrete type is not known where it would cross a thread, so it is neither
@@ -213,11 +224,11 @@ is refused by name. `Arc` gives shared *ownership*, not shared *mutation* - that
 
 ### `Arena<T>`
 
-`arena::new()` collects values and hands out a generational `Key` for each one:
+`arena::Arena::new()` collects values and hands out a generational `Key` for each one:
 
 ```grl
 use arena;
-mut a = arena::new<Node>();
+mut a := arena::new<Node>();
 root := a.insert(Node { weight: 1 });
 child := a.insert(Node { weight: 2 });
 println("{}", a.get(&root)!.weight);
@@ -238,7 +249,7 @@ block:
 ```grl
 handle Instance;
 
-extern "C" record Vec2 { x: f64, y: f64 } extern "C" fn c_length(vector: byval Vec2) -> f64;
+@c struct Vec2 { x: f64, y: f64 } extern "C" fn c_length(vector: byval Vec2) -> f64;
 extern "C" fn c_create(slot: &mut Instance) -> i32;
 
 fn main() -> u64 {

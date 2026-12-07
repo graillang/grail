@@ -4,11 +4,11 @@ A closure is a function written inline that can use values from where it was cre
 written the way a named function is, without the name:
 
 ```grl
-add_offset := fn(x: u64) -> u64 { x + offset };
+add_offset := |x: u64| -> u64 { x + offset };
 ```
 
 takes a `u64`, returns a `u64`, and captures `offset`. `|params| body` is the abbreviation of the
-same thing: `|x: u64| -> u64 x + offset` is exactly `fn(x: u64) -> u64 { x + offset }`, with the same
+same thing: `|x: u64| -> u64 x + offset` is exactly `|x: u64| -> u64 { x + offset }`, with the same
 type and the same captures. The bar form also takes an expression for its body, where the `fn` form
 always takes a block. In both, the `-> u64` may be left out when the body's value fixes it -
 `|x: u64| x + offset` has the type of `x + offset` as its result - and must be written when a block
@@ -18,7 +18,7 @@ returns a value with `return`.
 
 Whatever one form does the other does: either is an argument, a binding or a returned value, and
 both infer parameter types where the call fixes them (see *Inferred parameter types* below), so
-`v.map(fn(x) { x * 2 })` and `v.map(|x| x * 2)` are the same call. Use whichever reads better; the
+`v.map(|x| { x * 2 })` and `v.map(|x| x * 2)` are the same call. Use whichever reads better; the
 formatter keeps the one you wrote.
 
 ## Local functions
@@ -45,7 +45,7 @@ starts as a literal at the one call that needs it:
 
 ```grl
 fn report(prices: &u64[]) -> u64 {
-    sum_by(prices, fn(p: u64) -> u64 { p + p / 5 })
+    sum_by(prices, |p: u64| -> u64 { p + p / 5 })
 }
 ```
 
@@ -86,7 +86,7 @@ fn twice(f: fn(u64) -> u64, x: u64) -> u64 {
     f(f(x))
 }
 twice(|x|x + 1, 5); // 7
-table := (fn(u64) -> u64)[fn(x: u64) -> u64 { x * 2 }, |x.. u64|x + 1];
+table := (fn(u64) -> u64)[|x: u64| -> u64 { x * 2 }, |x.. u64|x + 1];
 ```
 
 A closure that captures cannot: the pointer has nowhere to keep what it captured. The refusal names
@@ -114,7 +114,7 @@ callable through a shared reference and stays usable where a shared call is prom
 
 A closure that writes what it captured is `FnMut(...)` instead of `Fn(...)`. Writing means the body
 stores to the capture or to a place rooted at it (`count += 1`, `s.field = 2`, `v[0] = 7`,
-`*r = 5`), borrows it mutably (`&mut count`), or calls a method that may change its receiver. The
+`r.* = 5`), borrows it mutably (`&mut count`), or calls a method that may change its receiver. The
 binding that holds the closure must then be mutable, and calling it borrows the closure
 exclusively: a call cannot overlap another call of the same closure, and it cannot overlap a
 shared reference to the closure that is still live.
@@ -135,7 +135,7 @@ closure exclusively is a stricter promise than the shared call an `Fn` makes.
 caller's closure exclusively takes `&mut FnMut(...)` and calls it through that reference:
 
 ```grl
-fn apply_once<a>(step: (&a mut FnMut(u64) -> u64), start: u64) -> u64 {
+fn apply_once<a>(step: &a mut FnMut(u64) -> u64, start: u64) -> u64 {
     step(start)
 }
 ```
@@ -151,8 +151,8 @@ reach, is rejected.
 ```grl
 groups := &b.groups;
 order.sort_by(|x, y| {
-    gx := &groups[*x];
-    gy := &groups[*y];
+    gx := &groups[x.*];
+    gy := &groups[y.*];
     gx.depth > gy.depth
 });
 ```
@@ -179,10 +179,10 @@ it captured. To see the result in the caller, capture a `&mut` and write through
 number is the closure's own copy:
 
 ```grl
-mut compares = 0;
+mut compares := 0;
 counter := &mut compares;
 items.sort_by(|a, b| {
-    *counter += 1;
+    counter.* += 1;
     a < b
 });
 println(compares);
@@ -205,7 +205,7 @@ or `FnMut`:
 
 `Owned` precisely: every lifetime of every borrow the closure captured appears among the lifetimes
 of its own type - its parameters or its result. A closure that captures `&a Map` and returns
-`&a K?` is `Owned`, and an `Iter<(&a K)>` built from it keeps the map borrowed for as long as it
+`&a K?` is `Owned`, and an `Iter<&a K>` built from it keeps the map borrowed for as long as it
 lives (this is how `map.keys()` works); one that also captured `&b Other`, or any borrow of a local,
 is not. A closure that captures no borrow at all is always `Owned`.
 
@@ -240,7 +240,7 @@ a bound on a type parameter (`R: Send + Owned`): the type holds no borrow.
 These are refusals with a diagnostic, not silent behaviour:
 
 - A function parameter is not mutable storage, so a `FnMut` value taken *by value* cannot be called
-  in the callee directly. Move it into a mutable binding first (`mut call = f;`, as the stdlib does)
+  in the callee directly. Move it into a mutable binding first (`mut call := f;`, as the stdlib does)
   or take `&mut FnMut(...)` (shown above).
 - Handing a captured `&mut` to another function, or iterating a captured view mutably, is only
   accepted inside a `FnMut` closure; the forms the compiler recognises as writes are the ones
@@ -250,7 +250,7 @@ These are refusals with a diagnostic, not silent behaviour:
 ## Inferred parameter types
 
 A closure passed to a function, or bound with a function type, takes its parameter types from that
-type, and its result from that type or its body, as in Rust: `iter::of(v).map(|x| x * 2)` and
+type, and its result from that type or its body, as in Rust: `v.into_iter().map(|x| x * 2)` and
 `f: Fn(u64, u64) -> u64 = |a, b| a * b`.
 
 A closure called immediately takes them from the call's arguments:
@@ -266,7 +266,7 @@ An argument that is itself a closure, and an argument borrowed (`&buf`) whose pa
 be a reference, do not fix the parameter: write it out, `|v: &[u8]|`. Where nothing fixes a
 parameter's type at all (`f := |x| x + 1`), the error names the parameter and suggests its
 annotation: ``write |x: T|`` (``write fn(x: T)`` for the `fn` form). The `fn` form infers exactly
-where the bar form does: `fn(x) { x + 1 }` passed to a typed parameter, or called at once.
+where the bar form does: `|x| { x + 1 }` passed to a typed parameter, or called at once.
 
 ## Callable bounds
 
@@ -281,7 +281,7 @@ fn apply<F: Fn(u64) -> u64>(f: F, x: u64) -> u64 {
 `F` is the type of the closure given at each call, so every call site gets its own copy of `apply`
 and the call `f(x)` is direct - the optimiser can inline it. The closure's parameter and result
 types are inferred from the bound, and a closure that does not fit is refused at the call. The
-`vecs` callback methods and the typed iterator adapters (`iter::over(v).map(..).filter(..)`) take
+`vecs` callback methods and the typed iterator adapters (`v.into_iter().map(..).filter(..)`) take
 their callbacks this way.
 
 A reference in the bound's parameters whose lifetime the bound names nowhere else is new on every
@@ -290,7 +290,7 @@ closure or function given for `F` must not tie that parameter's lifetime to anyt
 reach - another parameter, its result, or something it captured:
 
 ```grl
-fn leak<a, b>(v: (&a mut u64[]), out: (&b mut Out<a>)) -> u64 {
+fn leak<a, b>(v: &a mut u64[], out: &b mut Out<a>) -> u64 {
     out.slot.push(v);
     0
 }

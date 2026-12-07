@@ -7,32 +7,47 @@ length. Read an individual byte with `data[index]`.
 
 {{example:bytes}}
 
-`&data` is a readonly byte view and `&mut data` is an exclusive one. A quoted literal is already an
-owned UTF-8 `string`; no `.text()` call is needed. A `string` is read-only text: `mut s = "x"` makes
-the binding reassignable (`s = "y"`), not the bytes writable (`s[0] = 65` is refused, as in Rust's
-`let mut s = "x"`). Copy it to edit bytes — `mut b: u8[] = s.copy()` — and write through the vector. `.text()` converts borrowed bytes into owned text.
+`&data` is a readonly byte view and `&mut data` is an exclusive one. A quoted literal `"hello"` is a
+`&str`: valid UTF-8 stored in the program, borrowed for the whole run (`&'static str`), and never an
+allocation. `b"hello"` is the same bytes as a `&[u8]`. An owned, growable `string` is made on purpose:
+`"hello".to_string()`, `string::new()`, or a format string `f"id={id}"`, which interpolates the
+expressions in braces (`{{` and `}}` are literal braces). Borrowing a `string` gives a `&str`, and
+`.bytes()` views either as `&[u8]`. A `string` is text, not a byte buffer: `mut s := "x".to_string()`
+makes the binding reassignable and appendable, not the bytes writable (`s[0] = 65` is refused, as in
+Rust). Copy it to edit bytes — `mut b: u8[] = s.copy()` — and write through the vector. `.text()` converts borrowed bytes into owned text.
 Text length is measured in **bytes**, not Unicode characters or grapheme clusters.
 `greeting.append(text)` appends validated text; arbitrary byte sequences and text are deliberately
 different concepts.
 
 {{example:text}}
 
-`.append(...)` mutates owned storage, so `greeting` is declared with `mut`.
+`.append(...)` mutates owned storage, so `greeting` is an owned `string` declared with `mut`.
 `print` writes exactly the supplied byte buffer; `println` adds a newline. Both borrow their input
 for the call, so `greeting` remains usable afterward.
 
-A function that only reads bytes or text takes a `&[u8]` view. An owned `string` or `u8[]` argument
-is adjusted to that parameter automatically, and a literal can also be passed as `&"text"`:
+A function that only reads text takes a `&str`, and one that reads raw bytes takes a `&[u8]`. A
+literal is already a `&str`, `&name` lends an owned `string` as one, and `b"..."` or `.bytes()` gives
+the byte view:
 
 ```grl
-fn length(label: &[u8]) -> u64 {
+fn length(label: &str) -> u64 {
     label.len()
 }
-println(length("hello")); // owned string adjusted to the view
-println(length(&"hello")); // explicit view
+fn count(data: &[u8]) -> u64 {
+    data.len()
+}
+fn main() {
+    println(length("hello")); // a literal is already a `&str`
+    name := "grail".to_string();
+    println(length(&name)); // borrowing a `string` gives a `&str`
+    println(count(b"raw")); // a byte literal is a `&[u8]`
+    println(count(name.bytes())); // and `.bytes()` views text as bytes
+}
 ```
 
 A function that changes bytes takes `&mut [u8]`, and its caller writes `&mut data`.
+
+{{example:text-format}}
 
 ## Working with text
 
@@ -42,7 +57,7 @@ Text values (`string`, `u8[]` and string literals) compare by content with `==` 
 strings;`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines`, `split_whitespace`,
 `find`, `parse_u64`, `parse_i64`, `parse_f64`, `is_utf8`, `utf8_error`, `char_count`,
 `is_char_boundary`, `slice_chars`, `char_indices`, `to_text_lossy`, with `chunks`, `windows` and
-`push_char` on a byte vector and `join_with` on a vector of parts. A byte vector, a `string` and a
+`push_char` on a byte vector and `join(sep)` on a vector of parts. A byte vector, a `string` and a
 view are all byte text, so `bytes.find(x)`, `text.find(x)` and `bytes[..].find(x)` are one method.
 
 {{example:text-methods}}

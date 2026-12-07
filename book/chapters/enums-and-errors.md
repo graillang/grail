@@ -8,6 +8,21 @@ enum and hands the active payload to its arm. Cover every variant.
 An arm names its variant bare (`Circle(r) =>`) or qualified by its enum (`Shape::Circle(r) =>`),
 as a constructor is written. A block arm needs no comma before the next one.
 
+## `.Variant`, typed enums and `??`
+
+Wherever the enum type is already known - a typed binding, a parameter, a return value, the arms of
+a `match` on it - a variant can be written with a leading dot: `.Square(4)`, `.Empty`. An enum can
+also fix its representation and discriminants, as C and Rust's `#[repr(u8)]` do:
+`enum Blend: u8 { Opaque = 0, Alpha = 1, Additive = 4 }`, and `mode.u8()` reads the discriminant
+back. Arms may join alternatives with `|` (`.Alpha | .Additive => ...`), and `match` works on text
+too (`match cmd { "quit" | "exit" => ..., _ => ... }`).
+
+`opt ?? fallback` is the value inside an optional (or a result's success value), or `fallback` when
+there is none. The fallback is evaluated only when it is needed, and it may leave instead of
+producing a value: `?? continue`, `?? break`, `?? return 0`, `?? panic("missing")`.
+
+{{example:enum-shorthand}}
+
 `T?` is the optional type: `Some(value)` holds a value and `None` holds
 nothing. There is no null: a value that may be absent is a `T?`, and the type says so.
 Where a `T?` is expected, a plain `T` is `Some` of it: a `-> P?` function may `return p;`,
@@ -129,7 +144,7 @@ fn load_count(mode: u64) -> !u64 {
 ## Optional combinators
 
 `T?` provides methods that transform or unwrap without panicking: `is_some`, `is_none`,
-`unwrap_or`, `map`, and `ok_or` (which turns `None` into the explicit result union `E!T`).
+`unwrap_or` (or `??`), `map`, and `ok_or` (which turns `None` into the explicit result union `E!T`).
 `unwrap()` and postfix `!` remain explicit aborts for invariant bugs.
 
 ## A standard error value

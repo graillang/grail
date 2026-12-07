@@ -36,7 +36,7 @@ have to name both loans in one result, so the reference stays inside its arm. An
 function is not such a value: it returns from each arm, so `if c { &p.x } else { &q.y }` is a fine
 last expression for a function that returns `&a u64`.
 
-A block whose value nobody takes - a loop's body, an `if` used as a statement - may end in a unit
+A block whose value nobody takes - a loop's body, an `if` used as a statement - may end in a `()`
 expression without `;` (`while i < n { step(i) }`), but not in a value: `{ ...; i }` there is refused
 with the help to end it with `;`.
 
@@ -64,5 +64,11 @@ Numbers, bytes and other plain values are copied, so a numeric vector stays usab
 
 The first loop consumes `words` through the callee's parameter; the second borrows `kept`, so its
 `len` is still available afterwards.
+
+When the loop needs the position as well as the element, name both: `for i, x in &xs` (or
+`&mut xs`, or `xs` by value) works on vectors, slices and fixed arrays, and inside the body the
+compiler knows `i < xs.len()`, so `xs[i]` needs no bounds check.
+
+{{example:indexed-for}}
 
 **Try it:** remove the `continue` and predict the new total.

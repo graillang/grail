@@ -18,8 +18,8 @@ takes `Fn(u64) -> u64` instead, which accepts closures as well as named function
 A function without its name is a function literal, a value like any other:
 
 ```grl
-double := fn(a: u64) -> u64 { a * 2 };
-println(apply(fn(a: u64) -> u64 { a + 1 }, 41));
+double := |a: u64| -> u64 { a * 2 };
+println(apply(|a: u64| -> u64 { a + 1 }, 41));
 ```
 
 It is a closure: it copies or moves the values it uses into itself and reads them in its body, and
@@ -33,8 +33,9 @@ as a scalar; moving that result transfers responsibility for cleanup to its call
 
 Grail functions have fixed arity and any number of parameters; `extern "C"` declarations are
 the only variadic form (see [Cleanup and current boundaries](cleanup-and-boundaries.html)).
-`unit` is the no-value type,
-written `()` as a value; a function with no result annotation returns unit. Its closing brace supplies the normal
+`()` is the no-value type,
+and also its one value; a function with no result annotation returns `()` - write no `-> ()` - and a
+bare `return;` leaves it early. Its closing brace supplies the normal
 return.
 
 The last expression of a block, written without a `;`, is the block's value - Rust's rule. A
@@ -59,9 +60,9 @@ fn sign(n: i64) -> i64 {
 
 A function that returns a value and can reach its closing brace without one is refused, and the
 diagnostic names the type it owes; when the body ends in `expr;` of that type, it points at the `;`
-to remove. A tail in a block whose value nobody takes - a unit function's body, a loop's body - must
-itself be unit: `fn f() { a + 1 }` is refused with the help to end it with `;` or declare `-> u64`.
-`grail fmt` writes a body's final `return x;` as the tail `x`. Early returns, `return;`, `return ();`
+to remove. A tail in a block whose value nobody takes - a `()` function's body, a loop's body - must
+itself be `()`: `fn f() { a + 1 }` is refused with the help to end it with `;` or declare `-> u64`.
+`grail fmt` writes a body's final `return x;` as the tail `x`. Early returns, a bare `return;`
 and a returned `if`/`match`/block (whose tail form returns from each arm instead) stay as written.
 
 ## Naming arguments, and letting the declaration fill them in

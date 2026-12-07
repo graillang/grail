@@ -7,15 +7,17 @@ Comparisons produce `bool` values, which combine with `&&`, `||` and `!`.
 
 {{example:numbers}}
 
-When you want arithmetic modulo 2⁶⁴, such as a rolling hash, say so: `a.wrapping_add(b)`,
-`wrapping_sub` and `wrapping_mul` (also written `wrapping_add(a, b)`, with `wrapping_pow`, on `u64`).
+When you want arithmetic modulo 2⁶⁴, such as a rolling hash, say so: `a.wrap_add(b)`,
+`a.wrap_sub(b)`, `a.wrap_mul(b)` and `a.wrap_pow(b)`, on every integer width. Conversions are
+postfix too: `x.u32()`, `n.f64()` and `c.char()` are checked casts that stop the program when the
+value does not fit, and `x.wrap_u8()` .. `x.wrap_isize()` truncate on purpose.
 
 ## Integer methods
 
 Every integer type has Rust's everyday methods, with no `use` line: `min`, `max`, `clamp`, `pow`,
 `abs` and `signum` (signed types), `checked_add`, `checked_sub`, `checked_mul` and `checked_div`
-(`None` on overflow or a zero divisor), `saturating_add` and `saturating_sub`, `wrapping_add`,
-`wrapping_sub` and `wrapping_mul` (modulo the type's own width), `count_ones`, `leading_zeros` and
+(`None` on overflow or a zero divisor), `saturating_add` and `saturating_sub`, `wrap_add`,
+`wrap_sub`, `wrap_mul` and `wrap_pow` (modulo the type's own width), `count_ones`, `leading_zeros` and
 `trailing_zeros` (a `u32`, counted in the type's width) and `to_string`.
 
 ```grl
@@ -23,7 +25,7 @@ fn main() {
     small: u8 = 250;
     println(small.checked_add(10).is_none()); // true: 260 does not fit
     println(small.saturating_add(10)); // 255
-    println(small.wrapping_add(10)); // 4
+    println(small.wrap_add(10)); // 4
     delta: i32 = -7;
     println(delta.abs().pow(2)); // 49
     flags: u64 = 40;
@@ -49,16 +51,16 @@ For a particular width or for negative numbers, use `u8`, `u16`, `u32`, `i8`, `i
 {{example:integers}}
 
 A suffix such as `200u8` or `-12i32` fixes a literal's type, and an unsuffixed literal next to a sized
-value takes that value's type, checked to fit. Nothing converts implicitly: `u16(small)` converts and
-stops the program if the value does not fit, `wrapping_u8(300)` deliberately keeps the low bits, and
-`bits(x)` gives the raw 64-bit pattern (`x.to_bits()` on a float, and `f64::from_bits(b)` back). `&`, `|`, `^`, `<<` and `>>` work on integers; `>>` keeps a
+value takes that value's type, checked to fit. Nothing converts implicitly: `small.u16()` converts and
+stops the program if the value does not fit, `300.wrap_u8()` deliberately keeps the low bits, and
+`x.bits()` gives the raw 64-bit pattern (`x.to_bits()` on a float, and `f64::from_bits(b)` back). `&`, `|`, `^`, `<<` and `>>` work on integers; `>>` keeps a
 signed value's sign. A shift's amount is a bit count of any unsigned type (`x << n` with `x: u32`
 and `n: u64`); shifting by the width or more stops the program.
 
 ## Floating point
 
 `f64` literals need a decimal point or an exponent (`2.0`, `1e9`), and mixing `f64` with integers takes
-a conversion such as `f64(values.len())`. Results print with the fewest digits that read back as the
+a conversion such as `values.len().f64()`. Results print with the fewest digits that read back as the
 same value, which is why `0.1 + 0.2` shows its rounding error.
 
 {{example:floats}}
@@ -71,7 +73,7 @@ for the way back). `use math;` adds the elementary functions as methods of `f64`
 `cos`, `tan`, `asin`, `acos`, `atan`, `y.atan2(x)`, `exp`, `exp2`, `ln`, `log2`, `log10`, `pow`,
 `powi`, `hypot`, `fmod`, `tanh`, and `exp_m1` and `ln_1p` (e^x - 1 and ln(1 + x) without the
 cancellation near zero), with the constants `math::PI`, `math::TAU` and `math::E`. The f32 routines
-are also functions: `math::logf(x)`, `math::expf(x)`, `math::powf(x, y)`.
+are also functions: `x.ln()`, `x.exp()`, `x.pow(y)`.
 
 ```grl
 use math;
@@ -88,10 +90,10 @@ fn main() {
 ## f32 and characters
 
 `f32` is the single-precision float: write `0.5f32`, or let an `f32` context adopt a plain literal
-(`ratio: f32 := 0.1`). Every result is rounded to `f32`, and an `f32[]` stores 4 bytes per element.
+(`ratio: f32 = 0.1`). Every result is rounded to `f32`, and an `f32[]` stores 4 bytes per element.
 `char` is a Unicode scalar value: `'ï'` is a `char`, while an ASCII literal such as `'g'` is a byte
-unless a `char` context adopts it. Characters compare with `<` and `==`, convert with `u32(c)` and the
-checked `char(n)`, and offer `is_alphabetic`, `is_whitespace`, `to_uppercase`, `to_digit(radix)`,
+unless a `char` context adopts it. Characters compare with `<` and `==`, convert with `c.u32()` and the
+checked `n.char()`, and offer `is_alphabetic`, `is_whitespace`, `to_upper`, `to_lower`, `to_digit(radix)`,
 `is_digit(radix)`, `is_ascii_punctuation`, `to_ascii_lowercase`, `eq_ignore_ascii_case`, `to_string`
 and Rust's other everyday character methods.
 
@@ -108,13 +110,13 @@ the same), `new` (each lane given), or `load` from a slice or array at an index,
 `store`:
 
 ```grail
-fn dot<a>(x: (&a [f32]), y: (&a [f32])) -> f32 {
-    mut n = x.len();
+fn dot<a>(x: &a [f32], y: &a [f32]) -> f32 {
+    mut n := x.len();
     if y.len() < n {
         n = y.len();
     }
-    mut acc = f32x4::splat(0.0);
-    mut i = 0;
+    mut acc := f32x4::splat(0.0);
+    mut i := 0;
     while i + 4 <= n {
         acc = acc + f32x4::load(x, i) * f32x4::load(y, i);
         i += 4;
@@ -136,8 +138,8 @@ where the mask is set, else from `b`), and `m.any()`, `m.all()` and `m.not()` re
 `u8x16`, `u8x32`, `u32x4` and `i64x2` hold bytes, unsigned words and 64-bit integers; unsigned lanes
 compare and order as unsigned. `v.shuffle(3, 2, 1, 0)` rearranges lanes, and `v.shuffle2(w, 0, 4, 1,
 5)` picks from `v` followed by `w` (which is how a 4x4 transpose is written); the indices are
-literals. `to_f32()` and `to_i32()` convert lanes (`to_i32` truncates, saturates and turns NaN into
-0), and `bits()`/`T::from_bits` reinterpret them. `load_aligned` and `store_aligned` promise an
+literals. `.f32()` and `.i32()` convert lanes (`.i32()` truncates, saturates and turns NaN into
+0), and `.bits()`/`T::from_bits` reinterpret them. `load_aligned` and `store_aligned` promise an
 address aligned to the vector's size, and a program that breaks the promise stops with the address
 rather than reading the wrong bytes.
 

@@ -38,8 +38,8 @@ record Grail owns is passed as the *address of its own fields*, which is exactly
 - A record **parameter** is that address for the duration of the call:
   `fn book_create(info: CreateInfo)` passes `app`'s bytes, C may read them, and Grail still owns the
   allocation afterwards.
-- `unsafe cptr(&r)` is that same address as a *value*: a `CPtr` (or `CMutPtr` from
-  `cptr_mut(&mut r)`) for a field, a binding or a parameter typed `const void *`/`void *`. That is
+- `unsafe r.cptr()` is that same address as a *value*: a `CPtr` (or `CMutPtr` from
+  `r.cptr_mut()`) for a field, a binding or a parameter typed `const void *`/`void *`. That is
   how a create-info struct points at another struct — `VkInstanceCreateInfo::pApplicationInfo`,
   `VkRenderPassCreateInfo::pAttachments` — without laying the bytes out by hand.
 - `p: &mut R` in a declaration is the C `struct R *` the callee **writes**: the caller passes
@@ -61,23 +61,23 @@ other. The record it points at must be a name, not a temporary, and it cannot mo
 handed to C a second time in one call. The compiler says so by name:
 
 ```grl
-info.p_app = cptr(&AppInfo { api_version: 1, flags: 0 });
+info.p_app = AppInfo { api_version: 1, flags: 0 }.cptr();
 // cptr needs a named record: the address of a temporary would not outlive the pointer
-c_two(cptr(&app), cptr_mut(&mut app));
+c_two(app.cptr(), app.cptr_mut());
 // the value handed to C as a writable pointer is already borrowed in this expression
 c_fill(&mut Slots { h0: h1, h1: h1 });
 // an extern C out-parameter needs a binding to write into; a temporary record would be discarded
 ```
 
 An array of structs needs no array type: a record of embedded records is laid out contiguously, so
-the record's address *is* the array, and `cptr(&pairs.first)` is the address of one element. An
+the record's address *is* the array, and `pairs.first.cptr()` is the address of one element. An
 array of *handles* is a record of `handle` fields for the same reason, which is how a submit or
 present call gets its `pCommandBuffers`/`pSwapchains`: C fills the record through `&mut`, or Grail
 seeds it from handles it already holds.
 
 {{example:ffi-record-pointers}}
 
-The example is the whole contract in twelve lines: `cptr(&app)` is the pointer `book_create` follows
+The example is the whole contract in twelve lines: `app.cptr()` is the pointer `book_create` follows
 to read `api_version`, and `book_fill` writes `api_version` through `&mut filled` while `flags` stays
 the zero the binding started with. Both languages run the same C file — Grail's pointer field is
 Rust's `*const AppInfo`, Grail's `&mut AppInfo` is Rust's `*mut AppInfo` — so the numbers are the
@@ -146,13 +146,13 @@ data.
 The FFI grew the two shapes every C API with create-info structs needs, and one fix that was a
 soundness bug.
 
-- **A pointer to a record Grail owns.** `unsafe cptr(&r)` is that address as a `CPtr` and
-  `cptr_mut(&mut r)` the same as a `CMutPtr`, so a struct that points at another struct -
+- **A pointer to a record Grail owns.** `unsafe r.cptr()` is that address as a `CPtr` and
+  `r.cptr_mut()` the same as a `CMutPtr`, so a struct that points at another struct -
   `VkInstanceCreateInfo::pApplicationInfo`, `VkRenderPassCreateInfo::pAttachments` - is expressible
   without laying bytes out by hand. The address is the one a record *parameter* already was, so the
   two forms reach the same bytes; `cptr` is how a program *names* it, in a field, a binding or a
   parameter typed `const void *`/`void *`. An embedded record's field is interior storage, so
-  `cptr(&pairs.first)` is an element address and an array of structs needs no array type.
+  `pairs.first.cptr()` is an element address and an array of structs needs no array type.
 - **Records C fills.** `p: &mut R` in a declaration is the C `R *`: the callee writes the struct in
   place and the caller reads the typed fields afterwards. The slots start zeroed, so a field the
   callee leaves alone reads 0 - but the binding has no value until something wrote it, which is what
@@ -185,8 +185,8 @@ C-layout records and the constants `sizeof`/`offsetof` would have given you.
 
 ```console
 $ grail bindgen /usr/include/zlib.h -o src/zlib.grl
-$ rg 'fn crc32|record z_stream|Z_STREAM_SIZE' src/zlib.grl
-pub extern "C" record z_stream { next_in: CMutPtr, avail_in: u32, ... }
+$ rg 'fn crc32|struct z_stream|Z_STREAM_SIZE' src/zlib.grl
+pub @c struct z_stream { next_in: CMutPtr, avail_in: u32, ... }
 pub const Z_STREAM_SIZE: u64 = 112;
 pub extern "C" fn crc32(a0: u64, a1: CPtr, a2: u32) -> u64;
 ```
@@ -199,12 +199,12 @@ use zlib;
 
 fn crc_of(data: &[u8]) -> u64 {
     unsafe {
-        return zlib::crc32(0, cptr(data), u32(data.len()));
+        return zlib::crc32(0, data.cptr(), data.len().u32());
     }
 }
 ```
 
-`cptr(data)` is the `const Bytef *` the header declares, and the length is the `uInt`. Every field
+`data.cptr()` is the `const Bytef *` the header declares, and the length is the `uInt`. Every field
 of `z_stream` is at the offset C puts it at, which is what `Z_STREAM_SIZE`/`Z_STREAM_OFFSET_*`
 record, and `grail bindgen` compares them with the C compiler's own `sizeof`/`offsetof` in
 `tools/bindgen-test.mjs`.

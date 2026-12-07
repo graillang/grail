@@ -69,14 +69,14 @@ Vectors of numbers print directly, like Rust's `{:?}`.
 
 `btree::BTreeMap<K, V>` is the map whose order is its keys': a B-tree keyed by the `order::Ord`
 interface, so any key with an implementation (the numbers, `string`, `u8[]`, or a record of yours)
-works, and nothing needs a hash. `btree::new()` makes an empty one.
+works, and nothing needs a hash. `btree::BTreeMap::new()` makes an empty one.
 
 ```grl
 use btree;
 use order;
 
 fn main() {
-    mut pages = btree::new<string, u64>();
+    mut pages := btree::new<string, u64>();
     pages.insert("beta".text(), 2);
     pages.insert("alpha".text(), 1);
     pages.insert("gamma".text(), 3);
@@ -115,6 +115,20 @@ nothing.
 
 **Try it:** insert the pages in the opposite order and check that the walk prints the same lines.
 
+## Flag sets and scratch memory
+
+`bitset::BitSet<E>` is a set of the variants of a fieldless typed enum, held in one machine word:
+`.set(.Flag)`, `.clear(.Flag)` and `.has(.Flag)` work on one flag, and `|`, `&` and `~` combine
+whole sets. `BitSet::empty()` starts with none.
+
+`bump::Bump` is a scratch allocator: `Bump::new(capacity)` reserves one contiguous block,
+`.alloc(v)` places a value in it and returns a reference, `.alloc_slice(n, init)` places `n` copies,
+and nothing is freed one at a time - `.mark()` remembers how far the block is used, `.rewind(m)`
+gives back everything allocated since, and `.reset()` empties it. That suits per-frame or
+per-request data; `arena::Arena<T>` is the choice when values come and go individually.
+
+{{example:bitsets-and-bump}}
+
 ## Slices
 
 `v[a..b]` borrows elements `a` up to (not including) `b` of a vector as a slice, `&[T]`; `&mut v[a..b]`
@@ -123,7 +137,7 @@ both are checked. A slice has `len()`, indexing (`s[i]`, and `s[i] = x` through 
 loops, sub-slicing, `copy()` into a new vector and `{}`
 formatting; it cannot change length. `for x in s` borrows each element, as `for x in &v`
 does over a vector: `x` is a `&T` from a `&[T]` and a `&mut T` from a `&mut [T]`, so arithmetic
-reads `*x` and `*x += 1` writes the element. While a slice lives, its vector cannot grow or be written
+reads `x.*` and `x.* += 1` writes the element. While a slice lives, its vector cannot grow or be written
 elsewhere, and a slice cannot outlive its vector. Functions take slices to work on any part of a
 vector: `fn total(s: &[f32]) -> f32` sums all of `v` with `total(&v[:])` or part of it with
 `total(&v[1:4])`. `&[u8]` is the byte view (see Views).

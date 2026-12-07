@@ -28,7 +28,7 @@ same status encoding `host::command` returns. `host::environment()` reports this
 environment as entries, so the additive spelling is explicit rather than assumed:
 
 ```grl
-mut env = host::environment();
+mut env := host::environment();
 env.push("APP_MODE=batch".copy());
 status := host::command_with(argv, env); // inherited entries plus APP_MODE
 host::command_with(argv, u8[][]); // no environment at all
@@ -51,7 +51,7 @@ enforce it:
 
 {{example:authority}}
 
-`authority::open_read(root)`, `open_write(root)`, `open(root)`, `process()` and `sockets()`
+`authority::Authority::open_read(root)`, `open_write(root)`, `open(root)`, `process()` and `sockets()`
 create grants; `authority::read_file`, `write_file`, `spawn`, `connect`, `listen`, `port` and
 `close` use them. Containment is decided component by component after normalising `.`, `..` and
 duplicate separators, so `/database` is not under `/data` and `/data/../etc/passwd` is refused

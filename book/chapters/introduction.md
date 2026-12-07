@@ -65,7 +65,7 @@ naming the call chain that broke it.
 
 ### What else is different
 
-- **One way to bind.** `x := v` binds, `mut x = v` binds for reassignment, and `x: T = v` gives a
+- **One way to bind.** `x := v` binds, `mut x := v` binds for reassignment, and `x: T = v` gives a
   type. Literals pick their type from where they flow.
 - **Borrowing without lifetime noise in the common case.** References carry lifetimes, but most
   signatures need none written. Two-phase borrows let `v.push(v.len())` compile.
@@ -116,7 +116,7 @@ visibility modifier, return annotation, or manual byte view is needed.
 {{example:hello}}
 
 `main` is the program's entry point. `println` borrows its argument for the call and adds a newline.
-The omitted result type is `unit`, and reaching the closing brace returns normally with status 0.
+The omitted result type is `()`, and reaching the closing brace returns normally with status 0.
 There is no automatic numeric output.
 
 Comments are `// ...` to the end of the line, or `/* ... */`, which may span lines or sit inside one

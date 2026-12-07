@@ -78,11 +78,11 @@ vtable, so an interface with one cannot be used as `dyn`.
 
 ## Generic implementations
 
-An implementation can be generic itself: `impl<T: Show> Show for Box<T>` makes every `Box<T>` a
+An implementation can be generic itself: `impl<T: Show> Show for ^T` makes every `^T` a
 `Show` whose `T` is one, and its methods are compiled for each `T` used:
 
 ```grl
-impl<T: Show> Show for Box<T> {
+impl<T: Show> Show for ^T {
     fn show(&self) -> u64 {
         self.v.show() + 100
     }
@@ -92,7 +92,7 @@ impl<T: Show> Show for Box<T> {
 ## Where an implementation may live
 
 An `impl I for T` must be written in the module that declares `I` or in the module that declares
-`T`; a generic type such as `Box<T>` counts as declared where `Box` is. A type no module declares -
+`T`; a generic type such as `Stack<T>` counts as declared where `Stack` is. A type no module declares -
 `u64`, `u8[]`, a type parameter in `impl<T> I for T` - leaves only the interface's module. This is
 the orphan rule: two modules can never both implement one interface for one type, so which
 implementation a call uses never depends on which modules a program happens to `use`.
@@ -108,7 +108,7 @@ struct ValuedPoint {
     p: orphan_point::Point
 }
 impl interface_contracts::Value for ValuedPoint {
-    fn value<a>(self: (&a Self)) -> u64 {
+    fn value<a>(&a self) -> u64 {
         self.p.x
     }
 }
@@ -122,18 +122,15 @@ to one of those modules, or wrap the type ...``.
 ## Operators
 
 Implement an interface from `ops` and the operator works on your type (Rust's `std::ops`):
-`ops::Add`, `Sub`, `Mul`, `Div` and `Rem` give `+ - * / %` (taking both operands), `ops::Eq` gives
-`==` and `!=` (borrowing them), and `order::Ord`'s `less` gives `<`, `<=`, `>` and `>=`. A generic
-function bounded by one, `fn sum3<T: ops::Add>(a: T, b: T, c: T) -> T { return a + b + c; }`, takes
-records and the built-in numbers alike.
+`ops::Add<Rhs>`, `Sub`, `Mul`, `Div` and `Rem` give `+ - * / %`, `BitAnd`, `BitOr`, `BitXor`, `Shl`
+and `Shr` give `& | ^ << >>` (each naming its result with `type Output`), `Neg` and `Not` give unary
+`-` and `!`, and `Index<Idx>`/`IndexMut<Idx>` give `v[i]`. A compound assignment such as `p += q`
+is `p = p + q` on a type that implements `Add`, so it needs no interface of its own. `ops::Eq` gives
+`==` and `!=` (borrowing the operands), and `order::Ord`'s `less` gives `<`, `<=`, `>` and `>=`. A
+generic function bounded by one, `fn sum3<T: ops::Add>(a: T, b: T, c: T) -> T { return a + b + c; }`,
+takes records and the built-in numbers alike.
 
-```grl
-impl ops::Add for V {
-    fn add(self: Self, other: Self) -> Self {
-        V { x: self.x + other.x, y: self.y + other.y }
-    }
-}
-```
+{{example:operator-overloading}}
 
 ## Associated types
 
@@ -153,7 +150,7 @@ impl Source for Counter {
 }
 
 fn drain<T: Source>(src: &mut T) -> T::Item[] {
-    mut out = T::Item[];
+    mut out := T::Item[];
     while let Some(x) = src.pull() {
         out.push(x);
     }
@@ -173,10 +170,10 @@ with another item type is refused. An interface object names its associated type
 A generic function is compiled once per type it is used with. When the type is only known at run
 time - a list of shapes of different kinds, a plugin - use an interface object instead: `dyn Shape`
 holds a value of any type that implements `Shape`, and a method called on it runs that type's
-implementation (Rust's `Box<dyn Trait>`; here the box is implicit).
+implementation (Rust's `^dyn Trait`; here the box is implicit).
 
 ```grl
-mut shapes = (dyn Shape)[];
+mut shapes := (dyn Shape)[];
 shapes.push(Square { side: 2 });
 shapes.push(Circle { r: 1, label: "c" });
 for s in &shapes {
@@ -187,7 +184,7 @@ for s in &shapes {
 A value becomes a `dyn Shape` wherever one is expected - a typed binding, an argument, a pushed
 element - and is moved into it. `&dyn Shape` and `&mut dyn Shape` borrow one like any value, and
 dropping a `dyn Shape` drops what it holds. An interface can be used this way when every method
-takes `&self` or `&mut self` (`self: &Self` or `self: &mut Self`) first and mentions `Self` nowhere else, and it has no
+takes `&self` or `&mut self` first and mentions `Self` nowhere else, and it has no
 associated types unless the `dyn` type fixes them (`dyn I<Item = u64>`) (Rust's object safety); a `dyn` value cannot hold borrowed data.
 
 ### Borrowing an object
@@ -207,12 +204,12 @@ fn grow_twice(s: &mut dyn Shape) {
     s.grow(1);
 }
 
-mut q = Square { side: 3 };
+mut q := Square { side: 3 };
 println("{}", area_of(&q)); // 9
 grow_twice(&mut q); // the mutation reaches q
 println("{}", q.side); // 5
 
-mut shapes = (&dyn Shape)[];
+mut shapes := (&dyn Shape)[];
 shapes.push(&q); // a vector of borrowed objects
 for i in shapes.len() {
     println("{}", shapes[i].area());

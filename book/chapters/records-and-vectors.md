@@ -1,6 +1,9 @@
 # Records, fields and vectors
 
-Records have named, explicitly typed fields. A record literal can use field punning: when a variable
+Records are declared with `struct` and have named, explicitly typed fields. A field is private to
+its module unless it is marked `pub` (`pub struct Point { pub x: f32, secret: u64 }`). A record whose
+fields are all plain data - numbers, `bool`s, arrays and records of them - with no `Drop` and no
+borrows is `Copy` without asking; `@move struct Handle { ... }` opts out. A record literal can use field punning: when a variable
 already has the field's name, write `Message { body, label }` instead of repeating
 `body: body, label: label`. Moving one owned field does not move its siblings; the remaining fields
 are still released when the record ends.
@@ -36,7 +39,7 @@ smaller one starts on a 16-byte boundary.
 
 `values[i]` copies a numeric element. `&values[i]` borrows any element readonly and `&mut values[i]`
 exclusively, whatever its size (a byte of `u8[]` or a 4-byte `f32` included). Non-numeric indexed
-values stay borrowed rather than moving owned elements out of the vector. `*slot` copies a numeric
+values stay borrowed rather than moving owned elements out of the vector. `slot.*` copies a numeric
 referent. After the reference's last use, growth may reallocate the vector.
 
 `values[i] = value` replaces an element (the old one is dropped) and `values[i] += 1` updates a
@@ -70,6 +73,27 @@ Any vector can be sliced (see [Views and slices](views.html)).
 
 **Try it:** use `u8[][]`, push `u8[]`, and inspect the popped buffer's length.
 
+## Filling the rest of a record
+
+`Foo { x: 1, .. }` writes the fields it names and fills every other field with its declared
+default, or zero (`0`, `0.0`, `false`, `None`, an empty vector) where there is none. The `..` is
+explicit, so a literal that forgets a field is still an error; outside the defining module every
+omitted field must be one you could have written.
+
+```grl
+struct Config { width: u32, height: u32, scale: f32, label: string }
+cfg := Config { width: 1920, .. }; // height 0, scale 0.0, label ""
+```
+
+## New types over old ones: `distinct`
+
+`distinct EntityId = u32;` declares a new type with `u32`'s size, layout and ABI but its own
+identity, so an `EntityId` cannot be passed where a `u32` - or another id type - is expected.
+`EntityId(raw)` makes one, `.u32()` gets the number back, and `impl EntityId { ... }` gives it
+methods. It is `Copy` when the type underneath is.
+
+{{example:newtypes}}
+
 ## A copy with some fields changed
 
 `base with { field: value, .. }` is a new record of `base`'s type: the fields written take the new
@@ -86,17 +110,17 @@ A field that owns storage (a `string`, a vector) is written in the braces instea
 
 ## Fixed-size arrays
 
-`[T; N]` is `N` values of `T` back to back, with no heap allocation and no length word: the
+`[N]T` is `N` values of `T` back to back, with no heap allocation and no length word: the
 length is part of the type. A local array lives in the function's frame, which is what a vector
 in an engine's hot loop - a position, a matrix row, a small scratch buffer - wants. The layout is
-C's: `[f32; 4]` is 16 bytes, `[[f32; 4]; 4]` is 64, and `size_of`/`align_of` answer for arrays of
+C's: `[4]f32` is 16 bytes, `[4][4]f32` is 64, and `size_of`/`align_of` answer for arrays of
 numbers.
 
 {{example:arrays}}
 
 - **Literals.** Where an array type is expected, a bracket literal is that array: `[1.0, 2.0, 3.0]`
   gives every element, `[0.0; 16]` repeats one. The count is checked while compiling. With no
-  expected type, `[1, 2, 3]` is still a vector. An array starts full, so `mut a: [f32; 4];` without
+  expected type, `[1, 2, 3]` is still a vector. An array starts full, so `mut a: [4]f32;` without
   a value is refused, and `N` is a positive constant.
 - **Indexing.** `a[i]`, `a[i] = x`, `a[i] += x`, `&a[i]`, `&mut a[i]` and `m[i][j]` work as on a
   vector. An index the compiler can prove is below `N` - a `for i in N` loop, `for i in a.len()`, a
@@ -107,36 +131,36 @@ numbers.
   vector, and compile to a counted loop with no iterator.
 - **Copying.** An array of plain data of at most four words (32 bytes) copies on binding, as a
   number does; a larger one moves, and `a.copy()` copies it. Assigning an array, `a = b` or
-  `*r = b`, copies the elements into `a`'s own storage.
+  `r.* = b`, copies the elements into `a`'s own storage.
 - **`==`** compares element by element (floats as IEEE, so `-0.0 == 0.0`), and an array prints as
   a vector does: `[1, 2, 3]`.
-- **References and slices.** A function takes an array as `&[T; N]` to read it and `&mut [T; N]`
+- **References and slices.** A function takes an array as `&[N]T` to read it and `&mut [N]T`
   to change it; that is one word, the address of the elements, and the fastest way in. Where a
-  slice is expected, `&a` is one: `&[T]`, `&mut [T]` (for `&mut a`), or `&[u8]` for a `[u8; N]`, and
+  slice is expected, `&a` is one: `&[T]`, `&mut [T]` (for `&mut a`), or `&[u8]` for a `[N]u8`, and
   `a[lo..hi]` is a sub-slice. Every slice method works on an array, and `a.copy_from(&v)` copies a
   vector or slice of exactly `N` elements in (the length is checked as it runs). Until views are
   pairs in the frame, making a slice from an array allocates its `{pointer, length}` record, so a
-  hot path takes `&[T; N]`.
+  hot path takes `&[N]T`.
 - **Where arrays live.** In locals, as fields of structs, tuples and generic records (inline, as a
   plain record's fields are), as `T?` options and `enum` / `E!T` variant payloads, and as the
-  elements of a vector: `[f32; 4][]` stores its elements back to back, a C `float[n][4]`, with
+  elements of a vector: `([4]f32)[]` stores its elements back to back, a C `float[n][4]`, with
   `push`, `insert`, `remove`, `pop`, `pop()!`, indexing and iteration. Elements are numbers, C
   handles and pointers, records, owners or arrays.
-- **C structs.** An `extern "C" record` field `[T; N]` is an array: `d.ids[3]` and `d.ids[3] = 7`
+- **C structs.** An `@c struct` field `[N]T` is an array: `d.ids[3]` and `d.ids[3] = 7`
   work in place, `&d.name` is a `&[u8]`, `d.ids = [1, 2, 3, 4]` assigns it whole, and reading the
   whole field (`ids := d.ids`) copies it, as reading an embedded C struct does.
-- **By value.** A function can take and return arrays: `fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3]`.
+- **By value.** A function can take and return arrays: `fn add(a: [3]f32, b: [3]f32) -> [3]f32`.
   An argument is a copy the callee owns (or the array itself, moved, when it is large or owns
   data). Until results travel in registers, a returned array comes back through one short-lived
-  heap block, so a hot inner function fills a `&mut [T; N]` instead. `extern "C"` functions take
+  heap block, so a hot inner function fills a `&mut [N]T` instead. `extern "C"` functions take
   and return arrays only as pointers, as C does.
-- **Owned elements.** `[string; 3]`, `[u64[]; 4]`, `[T?; 2]` and arrays of records that own data
+- **Owned elements.** `[3]string`, `[4](u64[])`, `[2]T?` and arrays of records that own data
   hold one owner per element. Such an array always moves, drops its elements when it ends,
   replaces an element by dropping the old one, and reading `a[i]` borrows the element. A literal
   gives every element; a repeat `[x; N]` of an owner is refused, as for vectors.
-- **Generic length.** A value parameter can be the length: `fn sum<@n: u64>(a: &[f32; n]) -> f32`
-  is inferred from the argument (`sum(&v)` with `v: [f32; 3]` is `sum<3>`), given explicitly
-  (`zeros<4>()`), or a record's own (`struct Mat<@R: u64, @C: u64> { m: [[f32; C]; R] }`). Each
+- **Generic length.** A value parameter can be the length: `fn sum<@n: u64>(a: &[n]f32) -> f32`
+  is inferred from the argument (`sum(&v)` with `v: [3]f32` is `sum<3>`), given explicitly
+  (`zeros<4>()`), or a record's own (`struct Mat<@R: u64, @C: u64> { m: [R][C]f32 }`). Each
   length is a specialisation of its own, so `n` is a constant inside the body.
 - **Not yet.** An array cannot be a closure's capture or a spawned task's transfer value yet
   (docs/design/fixed-arrays.md).
@@ -145,8 +169,8 @@ numbers.
   `stack overflow` and never steps over the guard page; a frame larger than the 8 MiB stack a task
   runs on is refused at the array that makes it so - keep such data in a vector or a static.
 
-A fixed array can be named and collected like any element type: `type V3 = [f32; 3];` gives it a
-name, and `[u32; 3][]` (or `V3[]`) is a vector of them - `tris.push([0, 1, 2])`, `tris[i][0]`.
+A fixed array can be named and collected like any element type: `type V3 = [3]f32;` gives it a
+name, and `([3]u32)[]` (or `V3[]`) is a vector of them - `tris.push([0, 1, 2])`, `tris[i][0]`.
 
 ## Returning several values
 

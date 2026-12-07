@@ -32,7 +32,7 @@ interface Percent {
 
 impl Percent for u64 {
     fn percent_of(&self, whole: u64) -> u64 {
-        *self * 100 / whole
+        self.* * 100 / whole
     }
 }
 
@@ -96,7 +96,7 @@ $ grail build --show-derives program.grl
 // @derive on Point (program.grl)
 impl ops::Eq for Point {
     fn eq(&self, other: &Self) -> bool {
-        mut equal = true;
+        mut equal := true;
         @for f in fields(Self) {
             if !(self.@f == other.@f) { equal = false; }
         }

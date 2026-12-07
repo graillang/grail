@@ -39,7 +39,7 @@ term. A fact dies when it could stop being true: assigning to a name, a method c
 vector (its length), and a call, which may write through any name it is given. A loop is where that
 rule has to look ahead: the body's first statement runs again after its last one, so every name the
 body assigns, lends out with `&mut` or calls a method on loses its facts *before* the body starts.
-`mut i = 0; while i < 3 { take0(i); i += 1; }` does not prove `i == 0` at the call - the loop's own
+`mut i := 0; while i < 3 { take0(i); i += 1; }` does not prove `i == 0` at the call - the loop's own
 guard `i < 3` is the only fact about `i` in the body - while a name the body never writes keeps
 what was known about it.
 
@@ -65,7 +65,7 @@ fn second(v: &u64[], j: u64 where j < v.len()) -> u64 {
 }
 
 fn total(v: &u64[]) -> u64 {
-    mut sum = 0;
+    mut sum := 0;
     for i in v.len() { // the loop states i < v.len()
         sum += get(v, i); // so this call is proved too
     }
@@ -135,13 +135,13 @@ same way in both builds:
 
 ```grl
 fn walk(v: &u64[]) -> u64 {
-    mut sum = 0;
+    mut sum := 0;
     for i in v.len() {
         if i > 0 {
             sum += get(v, i - 1); // 0 < i: `i - 1` cannot wrap, and i - 1 < v.len() follows
         }
     }
-    mut j = 0;
+    mut j := 0;
     while j + 1 < v.len() {
         sum += get(v, j + 1); // the guard and the argument name the same value, `j + 1`
         j += 1;
@@ -256,8 +256,8 @@ because the call goes through the check. Overflow is a failure too, and in every
 build wraps where a development build traps, but the claim is about the program, so `@no_panic` is
 judged as if the arithmetic could trap and both builds accept exactly the same functions.
 `@no_panic` arithmetic either cannot overflow from the facts the prover has - `hi - lo` with
-`lo <= hi`, `i + 1` with `i < n` - or is written with the wrapping operations (`wrapping_add`,
-`wrapping_sub`, `wrapping_mul`), which never fail.
+`lo <= hi`, `i + 1` with `i < n` - or is written with the wrapping operations (`a.wrap_add(b)`,
+`a.wrap_sub(b)`, `a.wrap_mul(b)`), which never fail.
 
 An effect claim crosses a module boundary through the interface file: each claimed function has an
 `effects` row, so a caller is checked against the row and not against the body. The facts are

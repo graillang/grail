@@ -43,7 +43,7 @@ fn main() {
 ```
 
 `find` returns the byte index of the first occurrence, `contains` is its boolean form, and
-`starts_with`, `ends_with`, `replace`, `split`, `trim`, `join_with`, `to_upper`, `to_lower`, `repeat`
+`starts_with`, `ends_with`, `replace`, `split`, `trim`, `join`, `to_upper`, `to_lower`, `repeat`
 and `chars` cover the everyday cases - `chars`, `replace`, `repeat`, `starts_with`, `ends_with` and
 `to_upper`/`to_lower` are the compiler's own methods on text, the rest are `strings`. `split`, `trim`
 (with `trim_start` and `trim_end`), `lines` and `split_whitespace` return views of the text rather
@@ -72,7 +72,7 @@ carries where it came from instead of stopping the program.
 
 ## Addresses, IPv6 and DNS
 
-`ip` is the address module. `ip::parse_ipv6("::ffff:192.168.0.1")` answers an `Ipv6?` from the
+`ip` is the address module. `ip::Ipv6::parse("::ffff:192.168.0.1")` answers an `Ipv6?` from the
 text `inet_pton` accepts - `::` compression, an embedded dotted quad, a `%N` zone - and
 `ip::format_ipv6` writes RFC 5952's canonical text: lowercase hex, no leading zeros, the longest run
 of two or more zero groups as `::`, and an IPv4-mapped address as `::ffff:a.b.c.d`. `Ipv4` is the
@@ -93,16 +93,16 @@ use ip;
 use socket;
 
 fn main() {
-    everything := ip::parse("::")!;
+    everything := ip::Ip::parse("::")!;
     listener := socket::bind(&everything, 0, false)!; // dual-stack: :: plus mapped IPv4
     println(listener.family()); // 6
     println(listener.port() > 0); // the kernel picked a port
     listener.close();
-    match ip::parse_ipv6("fe80::1%2") {
+    match ip::Ipv6::parse("fe80::1%2") {
         Some(link) => {
             kind := link.scope();
             println(kind.name()); // link-local
-            println(ip::format_ipv6(&link)); // fe80::1%2
+            println(link.format()); // fe80::1%2
         },
         None => {
             println("not an address");
@@ -113,7 +113,7 @@ fn main() {
 
 `dns` resolves a name the way the system does: it reads the `nameserver` lines of
 `/etc/resolv.conf`, asks for the A records over UDP and then the AAAA ones, moves on to the next
-nameserver when one times out, and repeats a truncated answer over TCP. `dns::configured()` is that
+nameserver when one times out, and repeats a truncated answer over TCP. `dns::Resolver::configured()` is that
 resolver with a one-second timeout; `dns::with_servers` takes explicit ones, which is how a program
 points at a local stub. `resolve_all` answers the addresses in the order a default `getaddrinfo`
 returns them - A first, then AAAA - and `resolve4`/`resolve6` answer one family; a name that does not
@@ -125,11 +125,11 @@ use dns;
 use ip;
 
 fn main() {
-    resolver := dns::configured();
-    match dns::resolve_all(&resolver, "example.com") {
+    resolver := dns::Resolver::configured();
+    match resolver.resolve_all("example.com") {
         found: ip::Ip[] => {
             for addr in found {
-                println(ip::format(&addr));
+                println(addr.format());
             }
         },
         error: dns::Error => {
@@ -179,20 +179,20 @@ use net;
 use io;
 
 fn client(port: u64, unused: u64) -> u64 {
-    mut stream = net::connect("127.0.0.1", port)!;
+    mut stream := net::connect("127.0.0.1", port)!;
     stream.write_all("hello");
     stream.close();
     1
 }
 
-fn serve<s>(scope: (&s Scope<u64>), unused: u64) -> u64 {
+fn serve<s>(scope: &s Scope<u64>, unused: u64) -> u64 {
     listener := net::bind("127.0.0.1", 0)!;
-    peer := spawn(scope, listener.port(), client);
-    mut stream = listener.accept()!;
+    peer := scope.spawn(listener.port(), client);
+    mut stream := listener.accept()!;
     data := stream.read_all();
     stream.close();
     listener.close();
-    assert(join(peer) == 1);
+    assert(peer.join() == 1);
     println(data.text());
     0
 }
@@ -221,15 +221,15 @@ C type and never writes `unsafe` to use TLS.
 use tls;
 
 fn main() -> u64 {
-    mut cfg = tls::config();
+    mut cfg := tls::config();
     cfg.add_alpn("h2,http/1.1");
     cfg.set_min_version(tls::VERSION_TLS12);
     match tls::client(&cfg) {
         ready: tls::TlsClient => {
-            mut client = ready;
+            mut client := ready;
             // The address is a dotted quad: the runtime has no name lookup. The third argument is
             // the name the certificate must carry, and it is what SNI sends.
-            mut s = client.connect("93.184.216.34", 443, "example.com")!;
+            mut s := client.connect("93.184.216.34", 443, "example.com")!;
             println(s.version()); // TLSv1.3
             println(s.alpn()); // h2
             mut request: string = "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n";
@@ -294,7 +294,7 @@ fn main() {
 `write_atomic` writes beside the destination and renames over it, so a reader sees the old file or
 the new one and never a half-written one. `walk` is depth first with each directory's entries in byte
 order; a symbolic link is an entry of its own and is not followed unless
-`fs::follow_links(fs::walk_options(), true)` says so, and a directory that repeats one already on the
+`fs::walk_options().follow_links(true)` says so, and a directory that repeats one already on the
 path is not entered, so a link back to its own directory cannot run away. `metadata` reports the type,
 the size, the permission bits, the owner and the times as `time::Timestamp` values; `symlink_metadata`
 reports the link itself instead of what it points at.
@@ -315,7 +315,7 @@ A child is started from an argument vector, never from a shell, and how it ended
 use process;
 
 fn main() {
-    mut argv = u8[][];
+    mut argv := u8[][];
     argv.push("/bin/sh".copy());
     argv.push("-c".copy());
     argv.push("echo out; echo err 1>&2; exit 3".copy());
@@ -323,7 +323,7 @@ fn main() {
     println(captured.code()); // 3
     println(captured.out()); // out
     println(captured.err()); // err
-    mut victim = u8[][];
+    mut victim := u8[][];
     victim.push("/bin/sh".copy());
     victim.push("-c".copy());
     victim.push("kill -9 $$".copy());
@@ -395,7 +395,7 @@ those bytes back as a view with no copy in between.
 use utf8;
 
 fn main() {
-    text := utf8::from_bytes("caf\\u{e9} \\u{4e16}\\u{754c}")!; // or the offset that refused
+    text := utf8::Utf8String::from_bytes("caf\\u{e9} \\u{4e16}\\u{754c}")!; // or the offset that refused
     println(text.char_count());
     left := text.slice_chars(0, 4)!; // character boundaries, checked
     println(left.concat(&text).show());

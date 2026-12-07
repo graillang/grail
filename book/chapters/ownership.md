@@ -56,10 +56,10 @@ The value read is copied before the borrow starts. Any plain path works there, i
 computes (`bump(&mut c, c.pos + 1)`) or a call that only reads (`bump(&mut c, peek(&mut c))`). A
 borrow that lives through the call is still a conflict: `take(&mut c, &c.pos)` is refused.
 
-`exchange(&mut place, value)` is two-phase the same way, so its value argument may read the place:
-`x := exchange(&mut p, p + 1)` stores the old `p` plus one, returns the old `p`, and needs no
+`place.replace(value)` is two-phase the same way, so its value argument may read the place:
+`x := p.replace(p + 1)` stores the old `p` plus one, returns the old `p`, and needs no
 temporary. The place itself as the value is refused, because the write would discard what the
-argument named: `exchange(&mut a, a)` and `exchange(&mut a, &mut a)` are errors.
+argument named: `a.replace(a)` and `a.replace(&mut a)` are errors.
 
 One shape is not covered, and there the value must reach the call in a local: a read through a
 borrowed vector element (`c.rows[i].field`, where `Row` is a record) is a loan of that element
@@ -78,7 +78,7 @@ References work uniformly for records, vectors, scalars and byte buffers.
 
 **Try it:** reorder the last two operations in the rejected example without changing the owner.
 
-## Typed references and exchange
+## Typed references and replace
 
 `&value` refers to storage and `&mut value` grants mutable access. Mutable access is always written
 explicitly: a read-only borrow never silently becomes writable. The other direction is free: a
@@ -89,27 +89,27 @@ Numeric references do not require a heap allocation for the referent.
 
 {{example:references}}
 
-`*r` reads through a reference and `*r = v` (or `*r += v`) writes through a `&mut` one. Reading
+`r.*` reads through a reference and `r.* = v` (or `r.* += v`) writes through a `&mut` one. Reading
 copies, so it works for numbers, bools, floats and other plain values; copying an owner out of a
-reference is rejected ("use exchange"), and an exclusive view cannot be copied either. Read-only
-view descriptor copying retains checked provenance. `*r = v` drops the old value.
+reference is rejected (swap it out with `.replace` instead), and an exclusive view cannot be copied either. Read-only
+view descriptor copying retains checked provenance. `r.* = v` drops the old value.
 
 A comparison reads through a reference to a plain value by itself: with `n: &u64`, `n > 4`,
 `4 < n` and `n == m` (where `m` is a `u64`, a `&u64` or a `&&u64`) compare the numbers, so a
 predicate such as `filter(|n| n > 4)` needs no `*`. Arithmetic does the same, as in Rust: `n + 1`,
 `map(|x| x * 2)` and `i + x` in `for (i, x) in xs.iter().enumerate()` read the number, and the result
 is a plain value. This holds for integers, floats, bools and chars. Assignment through a reference
-still names it: `*n += 1`. Text compares through a reference as well; records and vectors compare as
+still names it: `n.* += 1`. Text compares through a reference as well; records and vectors compare as
 values only.
 
-`exchange(reference, new_value)` replaces the stored value and returns the old one instead of
+`reference.replace(new_value)` replaces the stored value and returns the old one instead of
 dropping it: use it to move an owned value out of a reference. Its value argument is read before
-the swap, so `x := exchange(&mut p, p + 1)` leaves the old `p` in `x`; naming the place itself as
-the value, `exchange(&mut a, a)`, is refused.
+the swap, so `x := p.replace(p + 1)` leaves the old `p` in `x`; naming the place itself as
+the value, `a.replace(a)`, is refused.
 
 Any element or field can be borrowed, whatever its size: `&mut v[i]` for an `f32[]`, `u32[]`,
 `i32[]` or byte vector, `for x in &mut v`, and `&mut rec.x` for a narrow field of an
-`extern "C" record`. A reference to an 8-, 16- or 32-bit value works the same whether it points at a
+`@c struct`. A reference to an 8-, 16- or 32-bit value works the same whether it points at a
 local, a record field or packed vector storage.
 
 Use a reference when the caller should keep the storage while a function reads or changes it. Use a
@@ -118,7 +118,7 @@ by-value parameter when ownership should move to the callee.
 `&value` and `&mut value` work the same way for scalars, records, collections and individual
 elements, including a single byte of a `u8[]` or one `f32` inside an `f32[]`.
 
-**Try it:** print `before` and observe that exchange returns the old value, not the replacement.
+**Try it:** print `before` and observe that `replace` returns the old value, not the replacement.
 
 ## Lifetimes describe relationships
 
@@ -164,7 +164,7 @@ restrictive than guessing which projection an opaque function returned.
 ## Replacing values that contain borrows
 
 References and views can live inside other values. Replacing such a value must update its
-storage's retained origins, not just exchange a machine word.
+storage's retained origins, not just swap a machine word.
 
 {{example:writeback}}
 
@@ -174,7 +174,7 @@ through the old reference. The caller retains both underlying byte owners for as
 corresponding values require them.
 Incoming borrows cannot be shorter-lived than the contract of external storage.
 
-Assignments, exchange, and captured vector updates propagate guards across calls. Weak updates
+Assignments, `replace`, and captured vector updates propagate guards across calls. Weak updates
 can retain old guards longer than strictly necessary, and opaque local-frame writes require a
 retained owner witness. Opaque external writes without a recoverable invariant contract are
 rejected rather than accepted on the strength of an erased lifetime label.

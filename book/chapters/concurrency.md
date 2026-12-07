@@ -39,7 +39,7 @@ pieces on any machine - and hands each worker exclusive slices of its own piece,
 borrow rules do the rest: nothing else in the program can reach the data while the loop runs, and
 an index past a piece is a bounds check, never a write into a neighbour's.
 
-`parallel_split(&mut data[a:b], grain, f)` is the in-place form of the owned one: the compiler
+`(&mut data[a:b]).par_split(grain, f)` is the in-place form of the owned one: the compiler
 splits an exclusive slice into disjoint exclusive pieces of at most `grain` elements and hands each
 job `&mut [T]` over its own elements, so nothing is moved or copied - the same 3M-element pass that
 costs ~100 ms through `into_par_chunks` costs ~44 ms here, as one job. Piece `k` is
@@ -59,25 +59,25 @@ as the call runs: `parallel_for_zip: slice argument 2 has length 4, which is not
 slice's`); the exclusive ones are written, the shared ones read by every worker, and as with
 `split_mut` the pieces depend only on the length and the grain. Each argument takes its loan at the
 call, so the same vector cannot be passed twice with one `&mut`, and the callback cannot capture any
-of them. The builtin underneath, `parallel_for_zip(grain, f, s1, .., sn)`, takes one to six slices (five when the callback is a closure).
+of them. The builtin underneath, `s1.par_for_zip(.., sn, grain, f)`, takes one to six slices (five when the callback is a closure).
 
 ```grl
 pool::zip3(&mut pos[
     0.. n
 ], &vel[
     0.. n
-], &mut life[0..n], 4096, |p: &mut [f32], v: &[f32], l: &mut [u32]| -> unit { for i in p.len() {
+], &mut life[0..n], 4096, |p: &mut [f32], v: &[f32], l: &mut [u32]| { for i in p.len() {
     p[i] = p[i] + v[i] * dt;
     l[i] = l[i] - 1;
 }
 });
 ```
 
-`xs.par_chunks_mut_at(grain, |base: u64, s: &mut [T]| -> unit { .. })` is `par_chunks_mut`
+`xs.par_chunks_mut_at(grain, |base: u64, s: &mut [T]| { .. })` is `par_chunks_mut`
 with each piece's first index, so `s[i]` is `xs[base + i]`. `xs.par_chunks_reduce(grain, zero, leaf, merge)` is the read-only reduction: `leaf` per piece, the results folded in index order,
 so a floating-point sum has the same bits on one worker and on sixteen.
 
-`left, right := split_at_mut(s, mid)` cuts one exclusive slice into its two halves, `s[0..mid]` and
+`(left, right) := s.split_at_mut(mid)` cuts one exclusive slice into its two halves, `s[0..mid]` and
 `s[mid..len]`, and checks `mid <= s.len()` as it runs. Both halves can be used, written and passed on
 at once - each is a disjoint piece of the same loan, which is how divide-and-conquer code (a parallel
 sort, a tree build, a hand-written chunker) gets two exclusive pieces without the compiler reasoning
@@ -92,13 +92,13 @@ fn bump(s: &mut [u64], depth: u64) {
         }
         return;
     }
-    left, right := split_at_mut(s, s.len() / 2);
+    (left, right) := s.split_at_mut(s.len() / 2);
     bump(left, depth - 1);
     bump(right, depth - 1);
 }
 ```
 
-`parallel_spawn(f)` returns a `Job<R>` you can wait on later with `parallel_join(job)`, or
+`parallel_spawn(f)` returns a `Job<R>` you can wait on later with `job.join()`, or
 `pool::spawn`/`pool::wait`. A handle may outlive the statement that made it, and even the frame: its
 captures were moved into the job and its result comes back owned, so nothing it holds is frame
 memory. The compiler refuses a callback that captured a *borrow* (the handle's type records no such
@@ -119,7 +119,7 @@ Waiting threads sleep in the kernel (futex) instead of spinning.
 
 `Atomic<T>` holds a `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64` or `bool`. Its type comes
 from the value it starts with: `Atomic::new(0)` is an `Atomic<u64>`, as it always was, and a narrow
-cell starts from a value of its type, `Atomic::new(u8(0))`. Every operation is a method, and its
+cell starts from a value of its type, `Atomic::new(0.u8())`. Every operation is a method, and its
 memory ordering is part of the name. The bare name is sequentially consistent, so the short
 spelling is always the safe one:
 
@@ -139,7 +139,7 @@ compare-exchange's failure ordering is derived as C++ derives it: acquire for `_
 (`pause`, `yield`, or RISC-V's `pause`, which is a no-op on cores without it).
 
 ```grail
-mut seen = counter.load_relaxed();
+mut seen := counter.load_relaxed();
 while !counter.compare_exchange_weak_acqrel(seen, seen + 1) {
     seen = counter.load_relaxed();
 }
@@ -200,8 +200,8 @@ Grail scopes the guard to a callback instead.
 The library also provides `[K: V]` maps (keyed SipHash, user key types via the `Hash` and
 `Equal` interfaces, imported with `use hash::Hash;` and `use hash::Equal;`) and a sharded `concurrent_map::Map` usable from many threads at once.
 
-`task_scope(context, body)` starts structured tasks. Inside the body, `spawn(scope, context, f)`
-returns a `Task<R>` handle and `join(handle)` waits for its result; every task is joined or
+`task_scope(context, body)` starts structured tasks. Inside the body, `scope.spawn(context, f)`
+returns a `Task<R>` handle and `handle.join()` waits for its result; every task is joined or
 cancelled before the scope ends. `scope.cancel()` cancels the scope, and an optional
 `CancelToken` parameter lets a task observe cancellation. `host::read_file`, `host::write_file`
 and `host::command` inside a green task hand the blocking work to a dedicated OS thread and suspend
@@ -220,10 +220,10 @@ only the pages it touches, and recursing past the bottom of it is a named runtim
 
 ### A failed task is a value
 
-`join(handle)` is "this task must have succeeded": a task that fails a check - a bounds index, a
+`handle.join()` is "this task must have succeeded": a task that fails a check - a bounds index, a
 checked overflow, a division by zero, `!` on a failed `Option`/`Result`, `assert` - or that calls
 `task_fail(text)` explicitly reports that failure at the join, and the process ends there as it
-always has. `try_join(handle)` is the containing form: it never aborts, and it returns the
+always has. `handle.try_join()` is the containing form: it never aborts, and it returns the
 language's own result shape rather than a special error type.
 
 {{example:task-failure}}
@@ -234,7 +234,7 @@ statement that failed. The failure never unwinds a frame - the task's stack is d
 same rule as an abort, bounded to one task - so what the dead frames owned is not released: that
 leak is the accepted cost, and the exit-time allocation check reports it instead of aborting. Because
 an outcome you never looked at is the failure path no one chose, the compiler refuses to drop one:
-`ignore_failure(try_join(t))` is the explicit opt-out. A failure belongs to the task, not to the
+`t.try_join().ignore_failure()` is the explicit opt-out. A failure belongs to the task, not to the
 scope - the siblings keep running and their joins return their values, and cancellation is still
 something a program asks for with `scope.cancel()` rather than a side effect of a failure.
 
@@ -292,13 +292,13 @@ there.
 
 Three things, and one of them removed work rather than adding it.
 
-- **In-place chunks.** `parallel_split(&mut [T], grain, f)` (then a chunk count, now a grain) splits the caller's own slice and
+- **In-place chunks.** `(&mut [T]).par_split(grain, f)` (then a chunk count, now a grain) splits the caller's own slice and
   gives each job an exclusive `&mut [T]` over its own elements, so the job that used to move every
   element into a chunk now writes the elements where they are. Measured on 3M `u64` with one job:
   about 100 ms through the owned split (`into_par_chunks`), about 44 ms in place; with eight chunks on eight workers,
   about 67 ms against 11 ms. The pass has no copy to pay for, which is where the difference comes
   from - it is not a scheduling improvement.
-- **A job handle.** `parallel_spawn(f) -> Job<R>` and `parallel_join(h) -> R` are spawn-then-wait as
+- **A job handle.** `parallel_spawn(f) -> Job<R>` and `h.join() -> R` are spawn-then-wait as
   two statements, with the pool's submit and wait underneath. The handle is move-only, its captures
   move into the job, its result is owned, and its drop waits - so dropping a handle is a
   wait-and-discard, not a leak and not a double free.

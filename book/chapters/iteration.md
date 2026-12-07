@@ -34,7 +34,7 @@ The `iter` module chains work lazily over an `Iter<T>` - a closure that yields t
 `Iter<T>` is itself an iterator by the protocol above, so any adapter chain can sit in a `for`. `iter::Iterator` is the interface behind them (`type Item; fn next(&mut self) -> Self::Item?`):
 implement it for your own type and generic code takes `I: iter::Iterator` and names `I::Item`.
 Each adapter is also a method, so a chain reads left to right:
-`iter::of(v).filter(|x| x > 1).map(|x| x * 2).collect()`; `count()` and
+`v.into_iter().filter(|x| x > 1).map(|x| x * 2).collect()`; `count()` and
 `fold(init, f)` consume one.
 The closures passed to adapters are `FnMut`, so they may update their own captures.
 
@@ -46,21 +46,21 @@ item from it is in use (pushing to `v` meanwhile is refused). Its chain is the t
 type of its own, so `v.iter().filter(..).map(..).fold(..)` is one loop over the vector with every
 callback a direct call. `filter` over reference items hands its predicate a reference to each item,
 as Rust does, so it takes `&&T`: a comparison reads through both by itself (`filter(|x| x > 4)`),
-arithmetic needs `**x` (or the inner reference copied out, `r := *x`). `collect` after it is a vector
+arithmetic needs `x.*.*` (or the inner reference copied out, `r := x.*`). `collect` after it is a vector
 of references, and after a `map` to values a vector of values:
 
 ```grl
-for x in v.iter().filter(|x| **x % 2 == 1) {
-    total = total + *x;
+for x in v.iter().filter(|x| x.*.* % 2 == 1) {
+    total = total + x.*;
 }
-doubled := v.iter().filter(|x|x > 4).map(|x| *x * 2).collect();
+doubled := v.iter().filter(|x|x > 4).map(|x| x.* * 2).collect();
 ```
 
-`iter::of(v)` (also `v.into_iter()`) is the consuming form: it moves the elements out, and `v` is
+`v.into_iter()` (also `v.into_iter()`) is the consuming form: it moves the elements out, and `v` is
 gone. `refs(&v)` is the same borrowing walk as an erased `Iter<&T>`, for code that keeps an iterator
 in a field or needs `zip`, `skip` or `chain`.
 
-`map` from reference items to owned ones works too: `v.iter().map(|x| *x * 2)`
+`map` from reference items to owned ones works too: `v.iter().map(|x| x.* * 2)`
 is an `Iter<u64>` that still reads `v`, so `v` stays borrowed until it is done - as in Rust, a
 generic function's result keeps the borrows of its arguments' type parameters. The same
 holds for any closure whose type returns a reference: `Fn() -> &a T` keeps what it captured
