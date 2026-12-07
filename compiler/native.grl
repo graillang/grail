@@ -22754,7 +22754,7 @@ fn is_c_record<a>(c: &a mut C, ty: u64) -> u64 {
     return c.decls[d].c_layout;
 }
 fn ffi_field_align<a>(c: &a mut C, ty0: u64) -> u64 {
-    ty := repr_ty(&mut c, ty0);
+    ty := repr_ty(&mut c, base_type(&mut c, ty0));
     if ty == 0 {
         return 8;
     }
@@ -22793,7 +22793,7 @@ fn ffi_field_align<a>(c: &a mut C, ty0: u64) -> u64 {
     return 0;
 }
 fn ffi_field_size<a>(c: &a mut C, ty0: u64) -> u64 {
-    ty := repr_ty(&mut c, ty0);
+    ty := repr_ty(&mut c, base_type(&mut c, ty0));
     if ty == 0 {
         return 8;
     }
@@ -38528,9 +38528,14 @@ fn embedded_place<a>(c: &a mut C, slot: u64) -> bool {
 }
 // Loads a narrow C field through its address slot as a Grail word (sign- or zero-extended,
 // f32 widened to the binary64 word Grail holds).
-fn caddr_load<a>(c: &a mut C, slot: u64, ty: u64) -> u64 {
+fn caddr_load<a>(c: &a mut C, slot: u64, ty0: u64) -> u64 {
+    mut ty := repr_ty(&mut c, base_type(&mut c, ty0));
     if is_array(&mut c, ty) {
         return slot;
+    }
+    te := typed_enum(&mut c, ty);
+    if te != NO_TYPE {
+        ty = repr_ty(&mut c, base_type(&mut c, te));
     }
     mut signed := 0;
     if ty_kind(&mut c, ty) == 18 {
@@ -38540,7 +38545,8 @@ fn caddr_load<a>(c: &a mut C, slot: u64, ty: u64) -> u64 {
     return sized_load(&mut c, slot, size, signed, is_f32(&mut c, ty).u64());
 }
 // Stores a Grail word into a narrow C field through its address slot.
-fn caddr_store<a>(c: &a mut C, slot: u64, ty: u64, value: u64) {
+fn caddr_store<a>(c: &a mut C, slot: u64, ty0: u64, value: u64) {
+    mut ty := repr_ty(&mut c, base_type(&mut c, ty0));
     if is_array(&mut c, ty) {
         array_copy(&mut c, slot, value, array_bytes(&mut c, ty));
         return;
@@ -38553,6 +38559,10 @@ fn caddr_store<a>(c: &a mut C, slot: u64, ty: u64, value: u64) {
         invoke(&mut c, "rt_copy_bytes", three(slot, value, bytes));
         // An extern record's value is frame words (or a holder's), never a box to release here.
         return;
+    }
+    te := typed_enum(&mut c, ty);
+    if te != NO_TYPE {
+        ty = repr_ty(&mut c, base_type(&mut c, te));
     }
     size := ffi_field_size(&mut c, ty);
     sized_store(&mut c, slot, value, size, is_f32(&mut c, ty).u64());
@@ -51106,46 +51116,208 @@ fn capture_written_at<a>(c: &a mut C, i: u64, end: u64, ty: u64) -> bool {
         }
     }
     if (kind_at(&mut c, i + 1) == 46) && (kind_at(&mut c, i + 3) == 40) {
-        k := ty_kind(&mut c, ty);
-        if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, ty) == 0) {
+        bt := base_type(&mut c, ty);
+        k0 := ty_kind(&mut c, bt);
+        if ((k0 == 5) || (k0 == 7) || (k0 == 27)) && (ty_mode(&mut c, bt) == 0) {
             return false;
         }
-        if (ty_kind(&mut c, ty) != 8) && (ty_kind(&mut c, ty) != 20) {
-            m := tok_text(&mut c, i + 2);
-            if read_only_method(m) {
+        m := tok_text(&mut c, i + 2);
+        // Place-mutating universal methods always require exclusive access to the capture.
+        if same(m, "replace") || same(m, "cptr_mut") || same(m, "mut_ptr") {
+            return true;
+        }
+        // Auto-deref through a captured `&mut T` or `^T` to inspect the method on `T`.
+        mut recv := bt;
+        if k0 == 7 {
+            recv = base_type(&mut c, ty_arg(&mut c, bt));
+        } else if k0 == 38 {
+            if same(m, "as_ref") {
                 return false;
+            }
+            if same(m, "into_inner") || same(m, "as_mut") {
+                return true;
+            }
+            recv = base_type(&mut c, ty_arg(&mut c, bt));
+        }
+        k := ty_kind(&mut c, recv);
+        // Declared inherent methods (`impl Struct`/`impl Enum`/`impl Distinct` and written-type
+        // `impl u64`/`impl f64`/`impl [T]`/`impl str`): a `&self` receiver, or a by-value `self`
+        // receiver on a `Copy` type, only reads the capture.
+        if (k == 8) || (k == 39) {
+            sr := struct_method_access(&mut c, m, recv);
+            if sr == 1 {
+                return false;
+            }
+            if sr == 2 {
+                return true;
             }
         }
-        if ty_kind(&mut c, ty) == 8 {
-            // A struct's own method reads its receiver when it takes `self: &T`; one taking
-            // `&mut` (or the receiver by value, or a name the struct does not define) stays a write.
-            m := tok_text(&mut c, i + 2);
-            if struct_method_reads(&mut c, m, ty) {
-                return false;
-            }
+        ir := inherent_type_access(&mut c, m, recv);
+        if ir == 1 {
+            return false;
+        }
+        if ir == 2 {
+            return true;
+        }
+        // Built-in pure/read-only postfix methods (casts `.u32()`/`.f64()`, `.bits()`,
+        // `.wrap_add()`, float/char/SIMD builtins, universal `.dbg()`/`.cptr()`/`.ptr()`).
+        if builtin_readonly_method(&mut c, m, recv) {
+            return false;
+        }
+        if (k != 8) && (k != 20) && read_only_method(m) {
+            return false;
         }
         return true;
     }
     return false;
 }
-// Whether `name` is a method of struct type `recv` (written in its `impl`) whose receiver is a
-// shared reference, so calling it on a captured value reads the capture.
-fn struct_method_reads<a, b>(c: &a mut C, name: &b [u8], recv: u64) -> bool {
+fn method_param_reads<a>(c: &a mut C, fi: u64, recv: u64) -> bool {
+    if c.funcs[fi].count == 0 {
+        return false;
+    }
+    pty := c.params[c.funcs[fi].first];
+    pk := ty_kind(&mut c, pty);
+    if (pk == 5) || (pk == 7) || (pk == 27) {
+        return ty_mode(&mut c, pty) == 0;
+    }
+    // By-value `self` on a Copy type copies the capture without mutating the environment.
+    return !affine(&mut c, recv);
+}
+// 0 = no inherent method on `recv`, 1 = reads `recv`, 2 = writes or moves `recv`.
+fn struct_method_access<a, b>(c: &a mut C, name: &b [u8], recv: u64) -> u64 {
     mut found := false;
-    owner_id := ty_arg(&mut c, recv);
+    k := ty_kind(&mut c, recv);
+    mut owner_id := ty_arg(&mut c, recv);
+    if k == 39 {
+        owner_id = ty_mode(&mut c, recv);
+    }
     for i in c.funcs.len() {
         f := &c.funcs[i];
         if (f.owner != 0) && !inherent_is_type_key(f.owner) && (f.owner < generic_impl_key(0)) && (f.count != 0) && same(f.name, name) {
             if owner_id == f.owner - 1 {
-                pty := c.params[f.first];
-                if (ty_kind(&mut c, pty) != 7) || (ty_mode(&mut c, pty) != 0) {
-                    return false;
+                if !method_param_reads(&mut c, i, recv) {
+                    return 2;
                 }
                 found = true;
             }
         }
     }
-    return found;
+    if found {
+        return 1;
+    }
+    return 0;
+}
+fn inherent_type_access_one<a, b>(c: &a mut C, name: &b [u8], ty: u64, recv: u64) -> u64 {
+    mut exact := 0;
+    mut generic := 0;
+    for i in c.inherent_types.len() {
+        key := inherent_type_base() + i + 1;
+        found := inherent_bindings(&mut c, key, ty);
+        if found.0 == 0 {
+            continue;
+        }
+        owner := inherent_type_module(key);
+        m := find_func(&mut c, owner, name);
+        if m == 0 {
+            continue;
+        }
+        record := impl_record(&mut c, key);
+        mut params := 0;
+        if record != 0 {
+            params = c.impl_params[record - 1].tnames.len();
+        }
+        if params == 0 {
+            if exact == 0 {
+                exact = m;
+            }
+        } else if generic == 0 {
+            generic = m;
+        }
+    }
+    mut m := exact;
+    if m == 0 {
+        m = generic;
+    }
+    if m == 0 {
+        return 0;
+    }
+    if method_param_reads(&mut c, m - 1, recv) {
+        return 1;
+    }
+    return 2;
+}
+fn inherent_type_access<a, b>(c: &a mut C, name: &b [u8], ty: u64) -> u64 {
+    k := ty_kind(&mut c, ty);
+    if k == 9 {
+        return 0;
+    }
+    r := inherent_type_access_one(&mut c, name, ty, ty);
+    if r != 0 {
+        return r;
+    }
+    if k == 4 {
+        sr := inherent_type_access_one(&mut c, name, str_type(&mut c, 0, u64[]), ty);
+        if sr != 0 {
+            return sr;
+        }
+    }
+    if (k == 3) || (k == 4) || is_str(&mut c, ty) {
+        br := inherent_type_access_one(&mut c, name, view_type_of(&mut c), ty);
+        if br != 0 {
+            return br;
+        }
+    }
+    if k == 6 {
+        vr := inherent_type_access_one(&mut c, name, slice_type_of(&mut c, ty), ty);
+        if vr != 0 {
+            return vr;
+        }
+    }
+    return 0;
+}
+fn builtin_readonly_method<a, b>(c: &a mut C, m: &b [u8], recv: u64) -> bool {
+    k := ty_kind(&mut c, recv);
+    if same(m, "dbg") || same(m, "cptr") || same(m, "ptr") {
+        return true;
+    }
+    if same(m, "ordinal") && ordinal_plain_enum(&mut c, recv) {
+        return true;
+    }
+    if (k == 39) && !affine(&mut c, recv) && distinct_unwrap_name(&mut c, recv, m) {
+        return true;
+    }
+    if ((recv == 0) || (k == 18) || (k == 19) || (k == 21) || (k == 22)) && scalar_postfix_name(m) {
+        return true;
+    }
+    if k == 21 {
+        if same(m, "min") || same(m, "max") || same(m, "sqrt") || same(m, "abs")
+            || same(m, "floor") || same(m, "ceil") || same(m, "trunc") || same(m, "round")
+            || same(m, "is_nan") || same(m, "is_finite") || same(m, "is_infinite")
+            || same(m, "next_up") || same(m, "next_down") {
+            return true;
+        }
+    }
+    if k == 22 {
+        if same(m, "is_alphabetic") || same(m, "is_alphanumeric") || same(m, "is_ascii_digit")
+            || same(m, "is_whitespace") || same(m, "is_uppercase") || same(m, "is_lowercase")
+            || same(m, "is_ascii") || same(m, "to_uppercase") || same(m, "to_upper")
+            || same(m, "to_lowercase") || same(m, "to_lower") || same(m, "len_utf8") {
+            return true;
+        }
+    }
+    if ((k == 3) || (k == 4) || (k == 5)) && (same(m, "cstr") || same(m, "bytes") || same(m, "to_string") || same(m, "to_str_unchecked") || same(m, "text")) {
+        return true;
+    }
+    if ((k == 3) || (k == 4) || (k == 5) || (k == 6) || (k == 27) || (k == 32)) && same(m, "copy") {
+        return true;
+    }
+    if ((k == 24) || (k == 26)) && (same(m, "to_bytes") || same(m, "to_vec")) {
+        return true;
+    }
+    if k == 36 {
+        return true;
+    }
+    return false;
 }
 // Index + 1 of `name` in `names`, or 0.
 fn capture_index<a, b>(names: &a u8[][], name: &b [u8]) -> u64 {
@@ -55804,8 +55976,6 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             release_temporary(&mut c, input);
             return val(slot, xty);
         }
-        expect(&mut c, ")");
-        observe(&mut c, xt);
         mut f := "";
         mut boolean := 0;
         if same(name, "sqrt") {
@@ -55838,7 +56008,14 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             f = "rt_f64_is_infinite";
             boolean = 1;
         }
-        if same(name, "next_up") || same(name, "next_down") {
+        is_step := same(name, "next_up") || same(name, "next_down");
+        if (f.len() == 0) && !is_step {
+            hint_unlinked_method(&mut c, name);
+            fail(&mut c, "unknown float method (sqrt, abs, floor, ceil, trunc, round, min, max, is_nan, is_finite, is_infinite, next_up, next_down)");
+        }
+        expect(&mut c, ")");
+        observe(&mut c, xt);
+        if is_step {
             up := imm(&mut c, same(name, "next_up").u64());
             precision := imm(&mut c, single.u64());
             mut args := two(xt, up);
@@ -55846,9 +56023,6 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             slot := invoke(&mut c, "rt_float_step", args);
             release_temporary(&mut c, input);
             return val(slot, xty);
-        }
-        if f.len() == 0 {
-            fail(&mut c, "unknown float method (sqrt, abs, floor, ceil, trunc, round, min, max, is_nan, is_finite, is_infinite, next_up, next_down)");
         }
         mut slot := 0;
         if float_inline(&c) && same(name, "sqrt") {
@@ -55869,8 +56043,6 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         return val(slot, xty);
     }
     if k == 22 {
-        expect(&mut c, ")");
-        observe(&mut c, xt);
         mut f := "";
         mut result := bool_type(&mut c);
         if same(name, "is_alphabetic") {
@@ -55907,11 +56079,14 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             result = 0;
         }
         if f.len() == 0 {
+            hint_unlinked_method(&mut c, name);
             fail(
                 &mut c,
                 "unknown char method (is_alphabetic, is_alphanumeric, is_ascii_digit, is_whitespace, is_uppercase, is_lowercase, is_ascii, to_upper, to_lower, len_utf8)"
             );
         }
+        expect(&mut c, ")");
+        observe(&mut c, xt);
         slot := invoke(&mut c, f, one(xt));
         release_temporary(&mut c, input);
         return val(slot, result);
@@ -56795,7 +56970,7 @@ fn subword<a>(c: &a mut C, alias: u64) -> bool {
     if (c.raw != 0) || (alias == 0) {
         return false;
     }
-    ty := base_type(&mut c, alias);
+    ty := repr_ty(&mut c, base_type(&mut c, alias));
     if is_f32(&mut c, ty) {
         return true;
     }
@@ -60869,7 +61044,7 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
             // The element's address is 4-byte storage: reads and writes through it are sized, and
             // borrowing it yields a tagged reference (tag_narrow_borrow).
             c.caddr.push(slot);
-            c.caddr.push(elem);
+            c.caddr.push(base_type(&mut c, elem));
         }
         mut root := place_of(&mut c, xt);
         // A typed slice is a borrowed view: its element lives in what the slice borrows, so the
@@ -67641,7 +67816,7 @@ fn statement_body<a>(c: &a mut C) {
                 diag_label(&mut c, at, text);
                 mut help := copy_bytes("declare it mutable: `mut ");
                 push_bytes(&mut help, name);
-                push_bytes(&mut help, " = ...`");
+                push_bytes(&mut help, " := ...`");
                 diag_help(&mut c, help);
                 c.pos = c.pos - 1;
                 fail(&mut c, "assignment requires mut");
