@@ -490,10 +490,7 @@ function buildTreeCompiler(progress = false) {
   const started = Date.now();
   if (progress) status('Compiling', `grail compiler (${compilerSources.length} sources: the compiler changed)`);
   const output = join(directory, `compiler.${process.pid}.s`);
-  // A seed from before typed references and the u64 default became the only modes still needs the
-  // switches to read today's sources; a newer bootstrap accepts them too, so they are passed
-  // unconditionally until the reseed drops them.
-  command([base, '--default-u64', '--typed-refs', output, ...compilerSources], { env: compilerEnvironment() });
+  command([base, output, ...compilerSources], { env: compilerEnvironment() });
   const pending = assemble(output, join(directory, `grail.pending.${process.pid}`));
   claimExecutable(pending, executable);
   if (progress) status('Finished', `grail compiler in ${elapsed(started)}`);
@@ -559,7 +556,7 @@ export async function trainProfile({ log = () => {} } = {}) {
   rmSync(work, { recursive: true, force: true });
   mkdirSync(join(work, 'raw'), { recursive: true });
   const stem = join(work, 'grail');
-  const flags = ['--default-u64', '--typed-refs', '--overflow=wrap'];
+  const flags = ['--overflow=wrap'];
   log(`lowering with ${native}`);
   command([native, ...flags, '--backend=llvm', `${stem}.s`, ...compilerSources], { env: compilerEnvironment() });
   log('clang -O2 -fprofile-generate');
@@ -595,7 +592,7 @@ export function buildReleaseCompiler({ log = () => {} } = {}) {
   if (existsSync(executable)) return executable;
   const stem = join(directory, `release.${process.pid}`);
   // A release build wraps on overflow, as every `grail build --release` does.
-  const flags = ['--default-u64', '--typed-refs', '--overflow=wrap'];
+  const flags = ['--overflow=wrap'];
   // The lowering is always the current native compiler's: an older release binary would carry
   // an older LLVM backend, and a miscompile in it into the new compiler.
   log(`lowering with ${native}`);

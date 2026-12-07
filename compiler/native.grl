@@ -93,8 +93,6 @@ struct Decl {
     // user's `drop` runs at the head of the type's compiler-generated drop helper. Asked about every
     // type `emit_drops` walks, so it is a per-declaration bit rather than a scan of the impl table.
     drop: u64,
-    // 1 when `@derive(Copy)` was written on this struct or enum (plain value copy semantics).
-    is_copy: u64,
     // 1 for `@move struct` / `@move enum`: never implicitly Copy, however plain its fields are
     // (grail-0.4.0-spec.md, 1.5).
     is_move: u64,
@@ -707,8 +705,6 @@ struct C {
     debug_types: DebugType[],
     arg_offset: u64,
     overflow: u64,
-    // The bool/integer rule is always enforced; 1 is the survey mode (`--strict-bool-report`).
-    strict_bool_report: u64,
     exports: u8[][],
     export_hits: u64[],
     specs: Spec[],
@@ -6229,7 +6225,7 @@ fn invoke<a, b>(c: &a mut C, name: &b [u8], args: u64[]) -> u64 {
     return save(&mut c);
 }
 
-// Whether `ty` is a plain copyable value (scalars, C words, SIMD, copy arrays, and `@derive(Copy)`
+// Whether `ty` is a plain copyable value (scalars, C words, SIMD, copy arrays, and implicitly Copy
 // structs/enums without borrows or Drop).
 fn type_is_copy<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
     if depth > 16 {
@@ -6290,14 +6286,14 @@ fn type_is_copy<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
     }
     return false;
 }
-// Whether declaration `d` may be Copy at all: a tuple, an extern record, `@derive(Copy)`, and - the
+// Whether declaration `d` may be Copy at all: a tuple, a `@c struct`, and - the
 // implicit POD rule (grail-0.4.0-spec.md, 1.5) - any program struct or enum that is not `@move`, not
 // an `error` and has no `impl Drop`. type_is_copy then asks that every field is Copy.
 fn copy_eligible_decl<a>(c: &a mut C, d: u64) -> bool {
     if c.decls[d].drop != 0 {
         return false;
     }
-    if (c.decls[d].is_copy != 0) || (c.decls[d].c_layout != 0) || same(c.decls[d].module, ".tuple") {
+    if (c.decls[d].c_layout != 0) || same(c.decls[d].module, ".tuple") {
         return true;
     }
     // A struct with lifetime parameters stands for a borrow whether or not a field shows one (a
@@ -6338,9 +6334,9 @@ fn is_copy_record<a>(c: &a mut C, ty: u64) -> bool {
     if !copy_eligible_decl(&mut c, d) {
         return false;
     }
-    // An `extern "C" record` / `@c struct` keeps moving as a whole value: its C pointers and its
-    // unfilled out-slots are followed through moves (docs/ffi.md).
-    if (c.decls[d].c_layout != 0) && (c.decls[d].is_copy == 0) {
+    // A `@c struct` keeps moving as a whole value: its C pointers and its unfilled out-slots are
+    // followed through moves (docs/ffi.md).
+    if c.decls[d].c_layout != 0 {
         return false;
     }
     return type_is_copy(&mut c, t, 0);
@@ -18299,7 +18295,6 @@ fn tuple_decl<a>(c: &a mut C, count: u64) -> u64 {
                 first: first,
                 count: count,
                 drop: 0,
-                is_copy: 0,
                 is_move: 0,
                 repr: NO_TYPE,
                 discs: u64[],
@@ -18473,15 +18468,23 @@ fn tuple_element_bind<a, b>(c: &a mut C, names: &b u8[][], ty: u64, slot: u64) {
     }
     return;
 }
-// `left, right := split_at_mut(s, mid);` (docs/design/simd-layout-parallel-loops.md 4.3): one
+// Whether the statement at the cursor is `a, b, ... :=` - names and commas up to a `:=`.
+fn unparenthesized_tuple_ahead<a>(c: &a mut C) -> bool {
+    mut i := c.pos;
+    while (kind_at(&mut c, i) == 1) && (kind_at(&mut c, i + 1) == 44) {
+        i += 2;
+    }
+    return (kind_at(&mut c, i) == 1) && (kind_at(&mut c, i + 1) == 261);
+}
+// `(left, right) := split_at_mut(s, mid);` (docs/design/simd-layout-parallel-loops.md 4.3): one
 // exclusive slice in, two out - `s[0: mid]` and `s[mid: len]`, with `mid <= len` checked as it runs.
 // The halves are reborrows of `s`'s loans in one sibling group (ownership::open_group), so the
 // checker lets both be used at once without knowing any index: they are disjoint by construction.
 // `s` itself, and its vector, are unusable while either half lives, as for any reborrow.
 fn split_at_mut_statement<a>(c: &a mut C) {
-    left := tok_text(&mut c, c.pos);
-    right := tok_text(&mut c, c.pos + 2);
-    c.pos = c.pos + 5;
+    left := tok_text(&mut c, c.pos + 1);
+    right := tok_text(&mut c, c.pos + 3);
+    c.pos = c.pos + 7;
     expect(&mut c, "(");
     sstart := c.pos;
     v := expr(&mut c, 0);
@@ -19049,7 +19052,6 @@ fn make_option_type<a>(c: &a mut C, inner: u64) -> u64 {
             first: first,
             count: 2,
             drop: 0,
-            is_copy: 0,
             is_move: 0,
             repr: NO_TYPE,
             discs: u64[],
@@ -19136,7 +19138,6 @@ fn make_inferred_result<a>(c: &a mut C, ok_ty: u64) -> u64 {
             first: first,
             count: 2,
             drop: 0,
-            is_copy: 0,
             is_move: 0,
             repr: NO_TYPE,
             discs: u64[],
@@ -19686,7 +19687,6 @@ fn make_union<a>(c: &a mut C, args: u64[], success: u64, module: u8[], prefix: &
                     first: first,
                     count: args.len(),
                     drop: 0,
-                    is_copy: 0,
                     is_move: 0,
                     repr: NO_TYPE,
                     discs: u64[],
@@ -19729,41 +19729,16 @@ fn parse_type<a>(c: &a mut C) -> u64 {
     } else if is(&mut c, "[") {
         advance(&mut c);
         k := parse_type(&mut c);
-        if eat(&mut c, ";") {
-            // `[T; N]`: N elements of T back to back, in C layout (docs/design/fixed-arrays.md).
-            // `N` may be a value parameter (`fn f<@n: u64>(a: &[f32; n])`): bound, it is the constant;
-            // in a template it is the parameter itself, carried as the array's one type argument
-            // until a specialisation binds it (bind_types, infer_type).
-            if (kind(&mut c) == 1) && (value_param(&mut c, tok_text(&mut c, c.pos)) != 0) && (kind_at(&mut c, c.pos + 1) == 93) {
-                mut lenty := type_level_value(&mut c);
-                // A binding may arrive behind an indirection (kind 10), as value_param_value says.
-                while (lenty != NO_TYPE) && is_type_id(lenty) && (ty_kind(&mut c, lenty) == 10) {
-                    lenty = ty_arg(&mut c, lenty);
-                }
-                expect(&mut c, "]");
-                if ty_kind(&mut c, lenty) == 31 {
-                    if ty_arg(&mut c, lenty) == 0 {
-                        fail(&mut c, "an array length is a positive integer constant");
-                    }
-                    return type_suffixes(&mut c, intern_args(&mut c, 32, k, ty_arg(&mut c, lenty), u64[], u64[]));
-                }
-                return type_suffixes(&mut c, intern_args(&mut c, 32, k, 0, u64[], u64[lenty]));
-            }
-            n := ct_expr(&mut c, 0);
-            if (n.ty != 0) || (n.value == 0) {
-                fail(&mut c, "an array length is a positive integer constant");
-            }
-            expect(&mut c, "]");
-            t = intern_args(&mut c, 32, k, n.value, u64[], u64[]);
-        } else {
-            expect(&mut c, ":");
-            v := parse_type(&mut c);
-            expect(&mut c, "]");
-            mut ma := u64[];
-            ma.push(k);
-            ma.push(v);
-            t = named_type(&mut c, copy_bytes("hashmap"), copy_bytes("Map"), ma);
+        if is(&mut c, ";") {
+            fail(&mut c, "the `[T; N]` array type was removed in 0.4.0: write `[N]T`");
         }
+        expect(&mut c, ":");
+        v := parse_type(&mut c);
+        expect(&mut c, "]");
+        mut ma := u64[];
+        ma.push(k);
+        ma.push(v);
+        t = named_type(&mut c, copy_bytes("hashmap"), copy_bytes("Map"), ma);
     } else {
         t = parse_type_base(&mut c);
     }
@@ -19808,8 +19783,8 @@ fn parse_type<a>(c: &a mut C) -> u64 {
     }
     return t;
 }
-// What separates the two halves of the bracket type at `p`: 58 for `[K: V]`, 59 for the legacy
-// `[T; N]`, 0 for neither - the `[N]T` array, whose brackets hold only the length.
+// What separates the two halves of the bracket type at `p`: 58 for `[K: V]`, 59 for the removed
+// `[T; N]` (refused), 0 for neither - the `[N]T` array, whose brackets hold only the length.
 fn bracket_separator<a>(c: &a mut C, p: u64) -> u64 {
     mut i := p + 1;
     mut depth := 0;
@@ -19917,7 +19892,7 @@ fn type_keyword<a>(c: &a mut C, n: &a [u8]) -> bool {
         || same(n, "isize") {
         return true;
     }
-    if same(n, "f32") || same(n, "f64") || same(n, "unit") || same(n, "read") {
+    if same(n, "f32") || same(n, "f64") || same(n, "read") {
         return true;
     }
     if same(n, "mut") || same(n, "Atomic") || same(n, "Mutex") || same(n, "Scope") || is_simd_name(n) {
@@ -20498,9 +20473,6 @@ fn base_named<a>(c: &a mut C, first: u8[]) -> u64 {
     if same(first, "u64") {
         return 0;
     }
-    if same(first, "unit") {
-        return 1;
-    }
     if same(first, "string") {
         return 3;
     }
@@ -20565,12 +20537,6 @@ fn base_named<a>(c: &a mut C, first: u8[]) -> u64 {
         expect(&mut c, ">");
         return mutex_type(&mut c, e);
     }
-    if (shadowed == false) && same(first, "Box") {
-        expect(&mut c, "<");
-        e := parse_type(&mut c);
-        expect(&mut c, ">");
-        return box_type(&mut c, e);
-    }
 
     mut m := module_copy(&mut c);
     mut target := first.copy();
@@ -20600,6 +20566,12 @@ fn base_named<a>(c: &a mut C, first: u8[]) -> u64 {
         }
     }
     if d == 0 {
+        if same(first, "unit") {
+            fail(&mut c, "the `unit` type was removed in 0.4.0: write `()`");
+        }
+        if same(first, "Box") {
+            fail(&mut c, "`Box<T>` was removed in 0.4.0: write `^T` (and `^value` to allocate)");
+        }
         mut msg := copy_bytes("unknown type `");
         push_bytes(&mut msg, first);
         push_bytes(&mut msg, "`");
@@ -20828,7 +20800,6 @@ fn distinct_declaration<a>(c: &a mut C, pass: u64) {
                     first: first,
                     count: count,
                     drop: 0,
-                    is_copy: 0,
                     is_move: is_move,
                     repr: NO_TYPE,
                     discs: u64[],
@@ -21019,7 +20990,6 @@ fn handle_declaration<a>(c: &a mut C, pass: u64) {
                 first: 0,
                 count: 0,
                 drop: 0,
-                is_copy: 0,
                 is_move: 0,
                 repr: NO_TYPE,
                 discs: u64[],
@@ -21223,7 +21193,6 @@ fn decl<a>(c: &a mut C, pass: u64) {
                         first: 0,
                         count: 0,
                         drop: 0,
-                        is_copy: ((derive_bits & dr_copy()) != 0).u64(),
                         is_move: is_move,
                         repr: repr,
                         discs: u64[],
@@ -21388,7 +21357,6 @@ fn decl<a>(c: &a mut C, pass: u64) {
         c.fields.push(reverse.pop()!);
     }
     carried := c.decls[d - 1].declared_at.copy();
-    carried_copy := ((c.decls[d - 1].is_copy != 0) || ((derive_bits & dr_copy()) != 0)).u64();
     c.decls[d - 1] = Decl {
             public: c.decl_public,
             module: m,
@@ -21401,7 +21369,6 @@ fn decl<a>(c: &a mut C, pass: u64) {
             first: first,
             count: count,
             drop: 0,
-            is_copy: carried_copy,
             is_move: is_move,
             repr: repr,
             discs: discs,
@@ -22913,9 +22880,7 @@ fn ffi_field<a>(c: &a mut C, ty0: u64) {
     return;
 }
 fn ffi_record<a>(c: &a mut C, pass: u64) {
-    if !eat(&mut c, "struct") {
-        expect(&mut c, "record");
-    }
+    expect(&mut c, "struct");
     mut at_name := c.pos;
     name := ident(&mut c);
     declared := position_text(&mut c, at_name);
@@ -22941,7 +22906,6 @@ fn ffi_record<a>(c: &a mut C, pass: u64) {
                         first: 0,
                         count: 0,
                         drop: 0,
-                        is_copy: 0,
                         is_move: 0,
                         repr: NO_TYPE,
                         discs: u64[],
@@ -23013,7 +22977,6 @@ fn ffi_record<a>(c: &a mut C, pass: u64) {
             first: first,
             count: count,
             drop: 0,
-            is_copy: 0,
             is_move: 0,
             repr: NO_TYPE,
             discs: u64[],
@@ -23211,12 +23174,8 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
         }
         return;
     }
-    if is(&mut c, "record") {
-        if 0 < input.len() + symbol.len() {
-            fail(&mut c, "extern record takes no lib or as clause");
-        }
-        ffi_record(&mut c, pass);
-        return;
+    if is(&mut c, "record") || is(&mut c, "struct") {
+        fail(&mut c, "`extern \"C\" record` was removed in 0.4.0: declare a C-layout struct as `@c struct Name { ... }`");
     }
     fn_position := c.pos;
     body := extern_has_body(&mut c, fn_position);
@@ -33874,9 +33833,6 @@ fn dr_clone() -> u64 {
 fn dr_debug() -> u64 {
     return 16;
 }
-fn dr_copy() -> u64 {
-    return 32;
-}
 fn dr_default() -> u64 {
     return 64;
 }
@@ -33897,9 +33853,6 @@ fn dr_bit<a>(name: &a [u8]) -> u64 {
     if same(name, "Debug") {
         return dr_debug();
     }
-    if same(name, "Copy") {
-        return dr_copy();
-    }
     if same(name, "Default") {
         return dr_default();
     }
@@ -33918,9 +33871,6 @@ fn dr_name(bit: u64) -> string {
     }
     if bit == dr_clone() {
         return "Clone";
-    }
-    if bit == dr_copy() {
-        return "Copy";
     }
     if bit == dr_default() {
         return "Default";
@@ -33975,14 +33925,18 @@ fn dr_attr_form<a>(c: &a mut C) -> u64 {
     while true {
         here := c.pos;
         if kind(&mut c) != 1 {
-            fail(&mut c, "`@derive` names derives: Eq, Ord, Hash, Clone, Debug, Copy or Default");
+            fail(&mut c, "`@derive` names derives: Eq, Ord, Hash, Clone, Debug or Default");
         }
         name := tok_text(&mut c, here);
+        if same(name, "Copy") {
+            c.pos = here;
+            fail(&mut c, "`@derive(Copy)` was removed in 0.4.0: a plain struct or enum (Copy fields, no `impl Drop`, no borrows) is implicitly Copy; write `@move` to opt out");
+        }
         bit := dr_bit(name);
         if bit == 0 {
             mut msg := copy_bytes("unknown derive `");
             push_bytes(&mut msg, name);
-            push_bytes(&mut msg, "`: the derives are Eq, Ord, Hash, Clone, Debug, Copy and Default");
+            push_bytes(&mut msg, "`: the derives are Eq, Ord, Hash, Clone, Debug and Default");
             c.pos = here;
             fail(&mut c, msg);
         }
@@ -34642,54 +34596,6 @@ fn dr_default_ok<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
     }
     return false;
 }
-fn dr_copy_field_ok<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    if ty == 0 {
-        return true;
-    }
-    t := base_type(&mut c, ty);
-    k := ty_kind(&mut c, t);
-    if (k == 9) || (k == 10) {
-        return true;
-    }
-    if k == 39 {
-        return type_is_copy(&mut c, t, depth + 1);
-    }
-    if (k == 1) || (k == 2) || (k == 12) || (k == 17) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
-        || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 34) || (k == 36) {
-        return true;
-    }
-    if k == 32 {
-        return dr_copy_field_ok(&mut c, ty_arg(&mut c, t), depth + 1);
-    }
-    if k == 8 {
-        fd := ty_arg(&mut c, t);
-        if c.decls[fd].drop != 0 {
-            return false;
-        }
-        if !copy_eligible_decl(&mut c, fd) {
-            return false;
-        }
-        if contains_borrow(&mut c, t, 0) {
-            return false;
-        }
-        count := c.decls[fd].count;
-        is_enum := c.decls[fd].is_enum;
-        for i in count {
-            ft := field_type(&mut c, t, i);
-            if (is_enum != 0) && (ft == 1) {
-                continue;
-            }
-            if !dr_copy_field_ok(&mut c, ft, depth + 1) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
 // `@derive(Default)`: emits an inherent `pub fn default() -> Self` (using struct field defaults where
 // given, and type defaults otherwise), plus `impl default::Default` when `default::Default` is loaded.
 fn dr_default_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], is_enum: u64, count: u64) {
@@ -34852,11 +34758,6 @@ fn dr_check<a>(c: &a mut C, d: u64, bits: u64) {
         dr_fail(&mut c, name, which, "", "", "", "the type has no fields or variants to derive from");
         return;
     }
-    if (bits & dr_copy()) != 0 {
-        if c.decls[d].drop != 0 {
-            dr_fail(&mut c, name, dr_copy(), "", "", "", "a type that implements `Drop` cannot derive `Copy`");
-        }
-    }
     if (bits & dr_eq()) != 0 {
         if dr_interface(&mut c, "ops", "Eq") == 0 {
             dr_need_module(&mut c, name, "Eq", "ops");
@@ -34923,15 +34824,6 @@ fn dr_check<a>(c: &a mut C, d: u64, bits: u64) {
         if (bits & dr_debug()) != 0 {
             if !dr_debug_ok(&mut c, fty) {
                 dr_fail(&mut c, name, dr_debug(), where_, fname, ftype, "it has no `debug::Debug` implementation: add `@derive(Debug)` to its type");
-            }
-        }
-        if (bits & dr_copy()) != 0 {
-            if !dr_copy_field_ok(&mut c, fty, 0) {
-                if dr_borrowed(&mut c, fty) || contains_borrow(&mut c, fty, 0) {
-                    dr_fail(&mut c, name, dr_copy(), where_, fname, ftype, "it holds a borrowed reference or slice: `@derive(Copy)` is for plain value types without borrows");
-                } else {
-                    dr_fail(&mut c, name, dr_copy(), where_, fname, ftype, "it is not Copy: `@derive(Copy)` needs plain scalars, arrays or `@derive(Copy)` fields");
-                }
             }
         }
         if (bits & dr_default()) != 0 {
@@ -37060,6 +36952,9 @@ fn declaration_item<a>(c: &a mut C, pass: u64, public: u64) {
                         } else if is(&mut c, "struct") || is(&mut c, "enum") || is(&mut c, "error") {
                             decl(&mut c, pass);
                         } else {
+                            if is(&mut c, "record") && (kind_at(&mut c, c.pos + 1) == 1) {
+                                fail(&mut c, "the `record` keyword was removed in 0.4.0: write `struct` (`@c struct` for C layout)");
+                            }
                             func(&mut c, pass, public);
                         }
                     }
@@ -42916,7 +42811,7 @@ fn argument_ranges<a>(c: &a mut C) -> u64[] {
         if k == 0 {
             return u64[];
         }
-        if (k == 124) || (k == 274) || fn_literal_at(&mut c, at) {
+        if (k == 124) || (k == 274) {
             return u64[];
         }
         if (k == 40) || (k == 91) || (k == 123) {
@@ -44543,7 +44438,6 @@ fn fn_value_decl<a>(c: &a mut C) -> u64 {
                 first: first,
                 count: 3,
                 drop: 0,
-                is_copy: 0,
                 is_move: 0,
                 repr: NO_TYPE,
                 discs: u64[],
@@ -48710,33 +48604,6 @@ fn builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
     fail(&mut c, "unknown builtin");
     return val(0, 0);
 }
-// `*r` (and the `load` builtin): copies the referent of a typed reference. Only values that need no
-// drop can be copied; a shared view referent is reborrowed.
-// Whether the statement at the cursor assigns (`=`, `+=` ... `%=` outside any bracket before its `;`).
-fn deref_assignment_ahead<a>(c: &a mut C) -> bool {
-    mut depth := 0;
-    mut i := c.pos;
-    while i < c.toks.len() {
-        k := kind_at(&mut c, i);
-        if (k == 40) || (k == 91) || (k == 123) {
-            depth += 1;
-        } else if (k == 41) || (k == 93) || (k == 125) {
-            if depth == 0 {
-                return false;
-            }
-            depth -= 1;
-        } else if depth == 0 {
-            if k == 59 {
-                return false;
-            }
-            if (k == 61) || ((261 < k) && (k < 267)) {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    return false;
-}
 // `*p = v` and `*p op= v` through a raw `*mut T`: `p.write(v)`, and `p.write(p.read() op v)` - the
 // old value is not dropped, as `ptr::write` does not drop it. `op` is the token after `*p`.
 fn pointer_assignment<a>(c: &a mut C, p: Val, op: u64) {
@@ -49792,7 +49659,6 @@ fn task_failure_type<a>(c: &a mut C) -> u64 {
                     first: first,
                     count: 3,
                     drop: 0,
-                    is_copy: 0,
                     is_move: 0,
                     repr: NO_TYPE,
                     discs: u64[],
@@ -52182,16 +52048,12 @@ fn closure_params_close<a>(c: &a mut C, fn_form: bool) -> bool {
     }
     return eat(&mut c, "|");
 }
-// Whether a closure literal starts at token `i`: `|..|`, `||`, or the function literal `fn(..)`,
-// which is the same closure spelled as a function without its name. (Where a type is read,
-// `fn(T) -> R` is the function pointer type; this asks only where an expression starts.)
+// Whether a closure literal starts at token `i`: `|..|` or `||`.
 fn closure_at<a>(c: &a mut C, i: u64) -> bool {
     k := kind_at(&mut c, i);
-    if (k == 124) || (k == 274) {
-        return true;
-    }
-    return fn_literal_at(&mut c, i);
+    return (k == 124) || (k == 274);
 }
+// `fn(` in an expression: the removed anonymous `fn(..) { .. }` closure, refused where it is read.
 fn fn_literal_at<a>(c: &a mut C, i: u64) -> bool {
     return (kind_at(&mut c, i) == 1) && (kind_at(&mut c, i + 1) == 40) && is_at(&mut c, i, "fn");
 }
@@ -52208,10 +52070,10 @@ fn closure_literal<a>(c: &a mut C) -> Val {
     mut names := u8[][];
     mut params := u64[];
     mut param_regions := 0;
-    // `fn(a: u64) -> u64 { a * 2 }` is the same closure as `|a: u64| -> u64 { a * 2 }`: only the
-    // parameter list is spelled differently, and the body is a block, as a named function's is. A
-    // local `fn name(..)` (local_function) comes here at its `fn` with the name still to read.
-    fn_form := fn_literal_at(&mut c, c.pos) || (c.local_fn != 0);
+    // A local `fn name(..) { .. }` (local_function) comes here at its `fn` with the name still to
+    // read: only its parameter list is spelled differently from `|a: u64| -> u64 { .. }`, and its
+    // body is a block, as a named function's is.
+    fn_form := c.local_fn != 0;
     mut self_name := u8[];
     if fn_form {
         expect(&mut c, "fn");
@@ -52313,7 +52175,7 @@ fn closure_literal<a>(c: &a mut C) -> Val {
                     break;
                 }
             }
-            if (k == 124) || (k == 274) || fn_literal_at(&mut c, q) || (is_at(&mut c, q, "fn") && (kind_at(&mut c, q + 1) == 1)) {
+            if (k == 124) || (k == 274) || (is_at(&mut c, q, "fn") && (kind_at(&mut c, q + 1) == 1)) {
                 nested = true;
             }
             if (k == 1) && (valued == 0) {
@@ -52591,7 +52453,6 @@ fn closure_literal<a>(c: &a mut C) -> Val {
                 first: first,
                 count: count,
                 drop: 0,
-                is_copy: 0,
                 is_move: 0,
                 repr: NO_TYPE,
                 discs: u64[],
@@ -53311,30 +53172,16 @@ fn box_borrow<a>(c: &a mut C, value: Val, write: u64) -> Val {
     target := member_place(&mut c, root, 0, inner);
     return borrow_reference(&mut c, slot, rty, source, target, write);
 }
-// `Box::new(v)` / `Box<T>::new(v)`: heap-allocates a single `T` (inline words for framed `T`,
-// one 8-byte word cell otherwise) and moves `v` into it.
-fn box_new_expr<a>(c: &a mut C, expected: u64) -> Val {
-    expect(&mut c, "(");
-    return box_new_value(&mut c, expected, 1);
-}
-// `^expr` (grail-0.4.0-spec.md, 1.3): `Box::new(expr)` without the call, its operand a unary
-// expression. `paren` 1 is the call form, whose `(` is already read.
-fn box_new_value<a>(c: &a mut C, expected: u64, paren: u64) -> Val {
+// `^expr` (grail-0.4.0-spec.md, 1.3): heap-allocates a single `T` (inline words for framed `T`,
+// one 8-byte word cell otherwise) and moves the operand, a unary expression, into it.
+fn box_new_value<a>(c: &a mut C, expected: u64) -> Val {
     mut inner_exp := NO_TYPE;
     if (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) && (ty_kind(&mut c, expected) == 38) {
         inner_exp = ty_arg(&mut c, expected);
     }
     start := c.pos;
-    mut a := val(0, 0);
-    if paren != 0 {
-        a = expr_expected(&mut c, 0, inner_exp);
-    } else {
-        a = expr_expected(&mut c, 11, inner_exp);
-    }
+    mut a := expr_expected(&mut c, 11, inner_exp);
     end := c.pos;
-    if paren != 0 {
-        expect(&mut c, ")");
-    }
     if inner_exp != NO_TYPE {
         a = adopt_value(&mut c, a, start, end, inner_exp);
         if c.raw == 0 {
@@ -57676,10 +57523,7 @@ fn simple_type_head<a, b>(c: &a mut C, name: &b [u8]) -> bool {
     if same(n, "string") {
         return true;
     }
-    if same(n, "unit") {
-        return true;
-    }
-    if same(n, "Mutex") || same(n, "Box") {
+    if same(n, "Mutex") {
         return true;
     }
     if is_simd_name(n) {
@@ -58718,51 +58562,16 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         n := ct_offset_of(&mut c);
         return val(imm(&mut c, n), 0);
     }
-    if k == 267 {
-        // `**r` for `r: &&T` (what `filter` hands its predicate over reference items): the inner
-        // reference is only passed through, never kept, so it needs no loan of its own.
-        advance(&mut c);
-        r := expr(&mut c, 11);
-        // A raw pointer at either level is read through (`**pp` for `pp: *mut *mut T`, or `**r` for
-        // `r: &*T`): each `*` is the one it would be alone.
-        if ty_kind(&mut c, r.ty) == 34 {
-            inner := pointer_deref(&mut c, r);
-            if ty_kind(&mut c, inner.ty) == 34 {
-                return pointer_deref(&mut c, inner);
-            }
-            return deref_value(&mut c, inner);
-        }
-        if (ty_kind(&mut c, r.ty) == 7) && (ty_kind(&mut c, ty_arg(&mut c, r.ty)) == 34) {
-            return pointer_deref(&mut c, deref_value(&mut c, r));
-        }
-        observe(&mut c, r.t);
-        if ty_kind(&mut c, r.ty) != 7 {
-            fail(&mut c, "* requires a typed reference");
-        }
-        inner := ty_arg(&mut c, r.ty);
-        if (ty_kind(&mut c, inner) != 7) || (ty_mode(&mut c, inner) != 0) {
-            fail(&mut c, "** needs a reference to a shared reference");
-        }
-        n := ref_load(&mut c, r.t, inner);
-        release_temporary(&mut c, r.t);
-        target := ty_arg(&mut c, inner);
-        if needs_drop(&mut c, target) {
-            fail(&mut c, "cannot copy an owned value out of a reference; use exchange");
-        }
-        k2 := ty_kind(&mut c, target);
-        if (k2 == 5) || (k2 == 27) || (k2 == 7) {
-            fail(&mut c, "** copies a plain value; borrow views and references through one level");
-        }
-        m := ref_load(&mut c, n, target);
-        return val(m, target);
+    if (k == 42) || (k == 267) {
+        fail(&mut c, "prefix dereference `*r` was removed in 0.4.0: write `r.*`");
     }
     if k == 94 {
         // `^expr`: a new box holding the value; postfix accessors bind tighter (`^n.f` boxes `n.f`).
         advance(&mut c);
-        return box_new_value(&mut c, expected, 0);
+        return box_new_value(&mut c, expected);
     }
-    if k == 42 {
-        // `*r`: dereference; postfix accessors bind tighter (`*r.f` is `*(r.f)`).
+    if k == 281 {
+        // `r.*` (the lexer's postfix_deref puts this token in front of the chain it ends).
         advance(&mut c);
         r := expr(&mut c, 11);
         if ty_kind(&mut c, r.ty) == 34 {
@@ -59026,7 +58835,10 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         c.lit_negative = 0;
         return val(slot, 0);
     }
-    if ((k == 124) || (k == 274) || fn_literal_at(&mut c, c.pos)) && (c.raw == 0) {
+    if fn_literal_at(&mut c, c.pos) {
+        fail(&mut c, "anonymous `fn(..) { .. }` closures were removed in 0.4.0: write `|x: T| -> R { .. }`");
+    }
+    if ((k == 124) || (k == 274)) && (c.raw == 0) {
         return closure_literal(&mut c);
     }
     if k == 33 {
@@ -59302,26 +59114,9 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
     if same(first, "Box") && (find_local(&mut c, first) == 0)
         && (find_decl(&mut c, m, "Box") == 0)
         && (find_alias(&mut c, m, "Box") == 0)
-        && (resolve_import_full(&mut c, "Box").found == 0) {
-        if is(&mut c, "::") {
-            advance(&mut c);
-            n := ident(&mut c);
-            if same(n, "new") {
-                return box_new_expr(&mut c, expected);
-            }
-            fail(&mut c, "unknown Box constructor (expected Box::new)");
-        }
-        if is(&mut c, "<") {
-            advance(&mut c);
-            elem := parse_type(&mut c);
-            expect(&mut c, ">");
-            expect(&mut c, "::");
-            n := ident(&mut c);
-            if same(n, "new") {
-                return box_new_expr(&mut c, box_type(&mut c, elem));
-            }
-            fail(&mut c, "unknown Box constructor (expected Box<T>::new)");
-        }
+        && (resolve_import_full(&mut c, "Box").found == 0)
+        && (is(&mut c, "::") || is(&mut c, "<")) {
+        fail(&mut c, "`Box::new(v)` was removed in 0.4.0: write `^v` (an owned box of type `^T`)");
     }
     // `module::Type[...]` / `module::Type[]`: a type-first collection literal of another
     // module's type (the head re-read as a type, as for an unqualified `Type[`).
@@ -61908,31 +61703,6 @@ fn string_literal_for_view<a>(c: &a mut C, expected: u64) -> bool {
     }
     return (ty_kind(&mut c, expected) == 5) && (ty_mode(&mut c, expected) == 0);
 }
-// `[T; N]` followed by `[`, where `T` names a type (a built-in one, a record, an alias) and not a
-// value: a vector literal headed by an array type. `[x; 3][1]` with `x` a binding or a constant is a
-// repeated array, indexed.
-fn array_type_head<a>(c: &a mut C) -> bool {
-    p := c.pos;
-    if (kind_at(&mut c, p + 1) != 1) || (kind_at(&mut c, p + 2) != 59) {
-        return false;
-    }
-    mut q := p + 3;
-    while (q < c.toks.len()) && (kind_at(&mut c, q) != 93) && (kind_at(&mut c, q) != 0) {
-        q += 1;
-    }
-    if kind_at(&mut c, q + 1) != 91 {
-        return false;
-    }
-    name := tok_text(&mut c, p + 1);
-    if find_local(&mut c, name) != 0 {
-        return false;
-    }
-    if type_keyword(&mut c, name) {
-        return true;
-    }
-    module := module_copy(&mut c);
-    return (find_alias(&mut c, module, name) != 0) || (find_decl_internal(&mut c, module, name) != 0);
-}
 // Whether the operand ending at token `close` is a call's result (`f(..)`, `x.m(..)`): its `)`
 // matches a `(` written right after a name. A field or a binding (`w.workshop == None`) is a place,
 // not a temporary, and is left alone.
@@ -61979,12 +61749,7 @@ fn expr_expected<a>(c: &a mut C, min: u64, expected: u64) -> Val {
         }
     }
     mut first := val(0, 0);
-    if is(&mut c, "[") && array_type_head(&mut c) {
-        // `[u32; 3][]` / `[f32; 3][a, b]`: a vector of fixed arrays, headed by the array's type as
-        // `u64[]` is by its element's.
-        ty := parse_type(&mut c);
-        first = finish_type_literal(&mut c, ty);
-    } else if is(&mut c, "[") {
+    if is(&mut c, "[") {
         first = map_expression(&mut c, expected);
     } else {
         after_open := c.pos + 1;
@@ -62723,12 +62488,14 @@ fn strict_bool_check<a>(c: &a mut C, k: u64, left: u64, right: u64, op: u64) {
     if !lb && !rb {
         return;
     }
-    if lb && rb && (k == 38 || k == 124 || k == 94) {
-        // Still accepted; the survey lists each bitwise operator on two bools so the sources can
-        // move to `&&` / `||` before the legacy form is removed.
-        if c.strict_bool_report != 0 {
-            strict_bool_note(&mut c, op, "bitwise operator on bools; use && / || for logic");
+    if lb && rb && (k == 38 || k == 124) {
+        c.pos = op;
+        if k == 38 {
+            fail(&mut c, "`&` on bools was removed in 0.4.0: `&` is bitwise on integers; write `&&` for logic");
         }
+        fail(&mut c, "`|` on bools was removed in 0.4.0: `|` is bitwise on integers; write `||` for logic");
+    }
+    if lb && rb && (k == 94) {
         return;
     }
     if lb && rb && is_comparison(k) {
@@ -62762,31 +62529,8 @@ fn comparable_sequences<a>(c: &a mut C, left: u64, right: u64) -> u64 {
     }
     return 0;
 }
-// Enforced by default; `--strict-bool-report` prints file:line:column and keeps compiling.
 fn strict_bool_fail<a, b>(c: &a mut C, msg: &b [u8]) {
-    if c.strict_bool_report == 0 {
-        fail(&mut c, msg);
-        return;
-    }
-    strict_bool_note(&mut c, c.pos, msg);
-    return;
-}
-// One survey line, file:line:column of token `p`.
-fn strict_bool_note<a, b>(c: &a mut C, p: u64, msg: &b [u8]) {
-    t := &c.toks[p];
-    st := t.start;
-    mut line := 1;
-    mut column := 1;
-    for i in st {
-        if c.src[i] == 10 {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    path := file_path(&mut c, c.file);
-    println("{}:{}:{}: {}", path, line, column, msg);
+    fail(&mut c, msg);
     return;
 }
 // ---- statements ----
@@ -63671,7 +63415,7 @@ const PRE_VALUE_TOKEN: u64 = 980;
 fn static_place_type<a>(c: &a mut C, at: u64, end: u64, calls: &a mut u64) -> u64 {
     mut p := at;
     mut deref_once := false;
-    if kind_at(&mut c, p) == 42 {
+    if kind_at(&mut c, p) == 281 {
         deref_once = true;
         p += 1;
     }
@@ -67199,12 +66943,16 @@ fn statement_body<a>(c: &a mut C) {
         block(&mut c);
         return;
     }
+    if is(&mut c, "(") && (kind_at(&mut c, c.pos + 1) == 1) && (kind_at(&mut c, c.pos + 2) == 44) && (kind_at(&mut c, c.pos + 3) == 1)
+        && (kind_at(&mut c, c.pos + 4) == 41) && is_at(&mut c, c.pos + 5, ":=") && is_at(&mut c, c.pos + 6, "split_at_mut")
+        && (kind_at(&mut c, c.pos + 7) == 40) && (find_local(&mut c, "split_at_mut") == 0) {
+        return split_at_mut_statement(&mut c);
+    }
     if is(&mut c, "(") && tuple_pattern_ahead(&mut c) {
         return tuple_destructure(&mut c);
     }
-    if (kind(&mut c) == 1) && (kind_at(&mut c, c.pos + 1) == 44) && (kind_at(&mut c, c.pos + 2) == 1)
-        && is_at(&mut c, c.pos + 3, ":=") && is_at(&mut c, c.pos + 4, "split_at_mut") {
-        return split_at_mut_statement(&mut c);
+    if (kind(&mut c) == 1) && (kind_at(&mut c, c.pos + 1) == 44) && (kind_at(&mut c, c.pos + 2) == 1) && unparenthesized_tuple_ahead(&mut c) {
+        fail(&mut c, "an unparenthesized `a, b := ...` was removed in 0.4.0: write `(a, b) := ...`");
     }
     if is(&mut c, "mut")
         || next_kind(&mut c) == 261
@@ -67213,8 +66961,8 @@ fn statement_body<a>(c: &a mut C) {
                 && typed_binding_ahead(&mut c)) {
         mutable := eat(&mut c, "mut").u64();
         name := ident(&mut c);
-        // `mut x: T = expr;`, `x: T = expr;` and `x: T := expr;` declare the type; the initializer
-        // is checked against it.
+        // `mut x: T = expr;` and `x: T = expr;` declare the type; the initializer is checked against
+        // it.
         name_at := c.pos - 1;
         if is(&mut c, ":") {
             if typed_binding_ahead_at(&mut c, name_at) {
@@ -67222,12 +66970,11 @@ fn statement_body<a>(c: &a mut C) {
                 old_lt := c.local_type.replace(1);
                 ty := parse_type(&mut c);
                 c.local_type = old_lt;
-                // `x: T = v`, `x: T := v`, `mut x: T = v`, and `mut x: T := v` all declare a typed binding.
+                // `x: T = v` and `mut x: T = v` declare a typed binding.
                 if is(&mut c, ":=") {
-                    advance(&mut c);
-                } else {
-                    expect(&mut c, "=");
+                    fail(&mut c, "`x: T := v` was removed in 0.4.0: a typed binding is `x: T = v` (`:=` is for an inferred type)");
                 }
+                expect(&mut c, "=");
                 vstart := c.pos;
                 mut v := expr_expected(&mut c, 0, ty);
                 vend := c.pos;
@@ -67305,15 +67052,10 @@ fn statement_body<a>(c: &a mut C) {
             return;
         }
         name_at := c.pos - 1;
-        if mutable != 0 {
-            if is(&mut c, ":=") {
-                advance(&mut c);
-            } else {
-                expect(&mut c, "=");
-            }
-        } else {
-            expect(&mut c, ":=");
+        if (mutable != 0) && is(&mut c, "=") {
+            fail(&mut c, "`mut x = v` was removed in 0.4.0: write `mut x := v` (or `mut x: T = v`)");
         }
+        expect(&mut c, ":=");
         vstart := c.pos;
         mut v := expr(&mut c, 0);
         vend := c.pos;
@@ -68170,28 +67912,11 @@ fn statement_body<a>(c: &a mut C) {
         chained_field_assignment(&mut c);
         return;
     }
-    if (kind(&mut c) == 267) && deref_assignment_ahead(&mut c) {
-        // `**pp = v`: `*(*pp) = v` - the outer level is read (a raw pointer, or a reference to one)
-        // and the pointer it holds is written through.
-        advance(&mut c);
-        r := expr(&mut c, 11);
-        op := kind(&mut c);
-        if ty_kind(&mut c, r.ty) == 34 {
-            inner := pointer_deref(&mut c, r);
-            if ty_kind(&mut c, inner.ty) != 34 {
-                fail(&mut c, "**p = v writes through a pointer to a raw pointer");
-            }
-            pointer_assignment(&mut c, inner, op);
-            return;
-        }
-        if (ty_kind(&mut c, r.ty) == 7) && (ty_kind(&mut c, ty_arg(&mut c, r.ty)) == 34) {
-            pointer_assignment(&mut c, deref_value(&mut c, r), op);
-            return;
-        }
-        fail(&mut c, "**p = v writes through a pointer to a raw pointer");
+    if (kind(&mut c) == 42) || (kind(&mut c) == 267) {
+        fail(&mut c, "prefix dereference `*r = v` was removed in 0.4.0: write `r.* = v`");
     }
-    if kind(&mut c) == 42 {
-        // `*r = v`: store through a mutable reference; the old value is dropped. `*r op= v`
+    if kind(&mut c) == 281 {
+        // `r.* = v`: store through a mutable reference; the old value is dropped. `r.* op= v`
         // combines with the current (copyable) value first.
         advance(&mut c);
         r := expr(&mut c, 11);
@@ -68204,7 +67929,7 @@ fn statement_body<a>(c: &a mut C) {
         }
         is_box_deref := ty_kind(&mut c, rty) == 38;
         if !is_box_deref && (ty_kind(&mut c, rty) != 7) {
-            fail(&mut c, "* requires a typed reference or ^T");
+            fail(&mut c, "`.*` requires a typed reference or ^T");
         }
         mut expected := ty_arg(&mut c, rty);
         mut v := val(0, 0);
@@ -68232,7 +67957,7 @@ fn statement_body<a>(c: &a mut C) {
                 rhs = adopt_value(&mut c, rhs, rstart, c.pos, current.ty);
                 v = compound_value(&mut c, compound_operator(op), current.t, rhs, current.ty);
             } else {
-                fail(&mut c, "expected = after *reference");
+                fail(&mut c, "expected = after `r.*`");
             }
         }
         vend := c.pos;
@@ -72095,9 +71820,6 @@ fn iface_enc_decl<a>(c: &a mut C, index: u64, module: &a [u8], deps: &a mut u64[
         // `distinct Name = T;` (v16): one field, `0`, of the underlying type.
         dkind = 6;
     }
-    if c.decls[index].is_copy != 0 {
-        dkind = dkind | 64;
-    }
     if c.decls[index].is_move != 0 {
         dkind = dkind | 128;
     }
@@ -73604,7 +73326,6 @@ fn iface_rec_type<a>(c: &a mut C, p: &a mut IR) {
     public := iface_r1(&mut p);
     raw_kind := iface_r1(&mut p);
     kind := raw_kind & 63;
-    is_copy := ((raw_kind & 64) != 0).u64();
     is_move := ((raw_kind & 128) != 0).u64();
     params := iface_rv(&mut p);
     lifetimes := iface_rv(&mut p);
@@ -73641,9 +73362,6 @@ fn iface_rec_type<a>(c: &a mut C, p: &a mut IR) {
             iface_rt_num(&mut p, " share=", share);
         }
         iface_rt_num(&mut p, " public=", public);
-        if is_copy != 0 {
-            push_bytes(&mut p.rtext, " copy=1");
-        }
         if is_move != 0 {
             push_bytes(&mut p.rtext, " move=1");
         }
@@ -73668,7 +73386,6 @@ fn iface_rec_type<a>(c: &a mut C, p: &a mut IR) {
             first: 0,
             count: 0,
             drop: 0,
-            is_copy: is_copy,
             is_move: is_move,
             repr: repr,
             discs: u64[],
@@ -74692,7 +74409,6 @@ fn iface_rec_env<a>(c: &a mut C, p: &a mut IR, home: &a [u8]) {
                     first: 0,
                     count: 0,
                     drop: 0,
-                    is_copy: 0,
                     is_move: 0,
                     repr: NO_TYPE,
                     discs: u64[],
@@ -75772,7 +75488,7 @@ fn iface_plain_word(k: u64) -> string {
         return "u64";
     }
     if k == 2 {
-        return "unit";
+        return "()";
     }
     if k == 3 {
         return "bytes";
@@ -76748,7 +76464,6 @@ pub fn main() -> u64 {
         dr_tail: u8[],
         dr_trace: 0,
         overflow: 1,
-        strict_bool_report: 0,
         exports: u8[][],
         export_hits: u64[],
         specs: Spec[],
@@ -77603,126 +77318,113 @@ pub fn main() -> u64 {
                         c.export_hits.push(0);
                         offset += 2;
                     } else {
-                    if same(option, "--typed-refs") || same(option, "--default-u64") {
-                        // No-ops, kept for one release. Typed references and the u64 default are the
-                        // language's only modes now, so a build script that still passes the old
-                        // flags gets exactly the compiler it used to; the next release can drop them.
+                    if same(option, "--debug") {
+                        c.debug = 1;
+                        offset += 1;
+                    } else if same(option, "--no-debug-info") {
+                        c.no_debug_info = 1;
                         offset += 1;
                     } else {
-                        if same(option, "--strict-bool-report") {
-                            // Survey: report every bool/integer violation and keep compiling.
-                            c.strict_bool_report = 1;
+                        if same(option, "--backend=llvm") {
+                            c.backend = 1;
+                            offset += 1;
+                        } else if same(option, "--cpu=x86-64-v2") || same(option, "--cpu=x86-64-v3") || same(option, "--cpu=x86-64-v4") {
+                            // `--cpu=x86-64-v2|v3|v4` (the driver's `--cpu`, docs/design/simd.md S4b).
+                            level := (option[14] - 49).u64();
+                            c.cpu = level;
                             offset += 1;
                         } else {
-                            if same(option, "--debug") {
-                                c.debug = 1;
+                            if same(option, "--report-checks") {
+                                c.report_checks = 1;
                                 offset += 1;
-                            } else if same(option, "--no-debug-info") {
-                                c.no_debug_info = 1;
+                            } else if same(option, "--forge-index-facts") {
+                                c.forge_index = 1;
                                 offset += 1;
-                            } else {
-                                if same(option, "--backend=llvm") {
-                                    c.backend = 1;
-                                    offset += 1;
-                                } else if same(option, "--cpu=x86-64-v2") || same(option, "--cpu=x86-64-v3") || same(option, "--cpu=x86-64-v4") {
-                                    // `--cpu=x86-64-v2|v3|v4` (the driver's `--cpu`, docs/design/simd.md S4b).
-                                    level := (option[14] - 49).u64();
-                                    c.cpu = level;
-                                    offset += 1;
-                                } else {
-                                    if same(option, "--report-checks") {
-                                        c.report_checks = 1;
-                                        offset += 1;
-                                    } else if same(option, "--forge-index-facts") {
-                                        c.forge_index = 1;
-                                        offset += 1;
-                                    } else if starts_with(option, "--forge-indirect=") {
-                                        // A test aid: SYMBOL's indirect-call facts say one word
-                                        // fewer than the call passes (indirect_fact).
-                                        mut sym := u8[];
-                                        for d in option.len() - 17 {
-                                            sym.push(option[17 + d]);
-                                        }
-                                        c.forge_indirect = sym;
-                                        offset += 1;
-                                    } else if starts_with(option, "--forge-signature=") {
-                                        // A test aid: record SYMBOL's signature fact with WORDS
-                                        // argument words instead of its real count, so the lifter's
-                                        // checks of a wrong signature can be shown to fire.
-                                        // `:1` after WORDS also records a one-word result for a
-                                        // body that returns two (no `dyn_result` fact).
-                                        mut colon := 0;
-                                        mut second := 0;
-                                        for d in option.len() - 18 {
-                                            if option[18 + d] == 58 {
-                                                if colon == 0 {
-                                                    colon = 18 + d;
-                                                } else {
-                                                    second = 18 + d;
-                                                }
-                                            }
-                                        }
-                                        mut end := option.len();
-                                        if second != 0 {
-                                            end = second;
-                                            c.forge_result = 1;
-                                        }
-                                        mut n := 0;
-                                        for d in end - colon - 1 {
-                                            n = n * 10 + option[colon + 1 + d].u64() - 48;
-                                        }
-                                        mut sym := u8[];
-                                        for d in colon - 18 {
-                                            sym.push(option[18 + d]);
-                                        }
-                                        c.forge_sig = sym;
-                                        c.forge_words = n;
-                                        offset += 1;
-                                    } else if starts_with(option, "--f1-what=") {
-                                        // A test aid: record a deliberately wrong F1 kind so the
-                                        // --verify-facts checks can be shown to fire.
-                                        mut n := 0;
-                                        for d in option.len() - 10 {
-                                            n = n * 10 + option[10 + d].u64() - 48;
-                                        }
-                                        c.f1_what = n;
-                                        offset += 1;
-                                    } else {
-                                        if same(option, "--strict-refinements") {
-                                            c.strict_refinements = 1;
-                                            offset += 1;
+                            } else if starts_with(option, "--forge-indirect=") {
+                                // A test aid: SYMBOL's indirect-call facts say one word
+                                // fewer than the call passes (indirect_fact).
+                                mut sym := u8[];
+                                for d in option.len() - 17 {
+                                    sym.push(option[17 + d]);
+                                }
+                                c.forge_indirect = sym;
+                                offset += 1;
+                            } else if starts_with(option, "--forge-signature=") {
+                                // A test aid: record SYMBOL's signature fact with WORDS
+                                // argument words instead of its real count, so the lifter's
+                                // checks of a wrong signature can be shown to fire.
+                                // `:1` after WORDS also records a one-word result for a
+                                // body that returns two (no `dyn_result` fact).
+                                mut colon := 0;
+                                mut second := 0;
+                                for d in option.len() - 18 {
+                                    if option[18 + d] == 58 {
+                                        if colon == 0 {
+                                            colon = 18 + d;
                                         } else {
-                                        if same(option, "--verify-facts") {
-                                            c.verify_facts = 1;
-                                            offset += 1;
-                                        } else if same(option, "--emit-ir") {
-                                            c.emit_ir = 1;
-                                            offset += 1;
-                                        } else {
-                                            if same(option, "--range-facts") {
-                                                c.range_facts = 1;
-                                                offset += 1;
-                                            } else if same(option, "--contracts=check") {
-                                                c.contracts_mode = 0;
-                                                offset += 1;
-                                            } else if same(option, "--contracts=assume") {
-                                                c.contracts_mode = 1;
-                                                offset += 1;
-                                            } else if same(option, "--contracts=off") {
-                                                c.contracts_mode = 2;
-                                                offset += 1;
-                                            } else if same(option, "--no-error-sites") {
-                                                // No call-site table: runtime errors print their
-                                                // message without a location (tools comparing a
-                                                // build with a --split one byte for byte).
-                                                c.no_sites = 1;
-                                                offset += 1;
-                                            } else {
-                                                break;
-                                            }
-                                        }
+                                            second = 18 + d;
                                         }
                                     }
+                                }
+                                mut end := option.len();
+                                if second != 0 {
+                                    end = second;
+                                    c.forge_result = 1;
+                                }
+                                mut n := 0;
+                                for d in end - colon - 1 {
+                                    n = n * 10 + option[colon + 1 + d].u64() - 48;
+                                }
+                                mut sym := u8[];
+                                for d in colon - 18 {
+                                    sym.push(option[18 + d]);
+                                }
+                                c.forge_sig = sym;
+                                c.forge_words = n;
+                                offset += 1;
+                            } else if starts_with(option, "--f1-what=") {
+                                // A test aid: record a deliberately wrong F1 kind so the
+                                // --verify-facts checks can be shown to fire.
+                                mut n := 0;
+                                for d in option.len() - 10 {
+                                    n = n * 10 + option[10 + d].u64() - 48;
+                                }
+                                c.f1_what = n;
+                                offset += 1;
+                            } else {
+                                if same(option, "--strict-refinements") {
+                                    c.strict_refinements = 1;
+                                    offset += 1;
+                                } else {
+                                if same(option, "--verify-facts") {
+                                    c.verify_facts = 1;
+                                    offset += 1;
+                                } else if same(option, "--emit-ir") {
+                                    c.emit_ir = 1;
+                                    offset += 1;
+                                } else {
+                                    if same(option, "--range-facts") {
+                                        c.range_facts = 1;
+                                        offset += 1;
+                                    } else if same(option, "--contracts=check") {
+                                        c.contracts_mode = 0;
+                                        offset += 1;
+                                    } else if same(option, "--contracts=assume") {
+                                        c.contracts_mode = 1;
+                                        offset += 1;
+                                    } else if same(option, "--contracts=off") {
+                                        c.contracts_mode = 2;
+                                        offset += 1;
+                                    } else if same(option, "--no-error-sites") {
+                                        // No call-site table: runtime errors print their
+                                        // message without a location (tools comparing a
+                                        // build with a --split one byte for byte).
+                                        c.no_sites = 1;
+                                        offset += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
                                 }
                             }
                         }

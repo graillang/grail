@@ -52,11 +52,10 @@ byte-identical assembly. It is a token-level pretty-printer, not yet an expressi
 
 Compiler and standard-library source use typed `&value` / `&mut value` references and
 `&[u8]` / `&mut [u8]` byte views (named lifetimes precede `mut`), and an unsuffixed integer
-literal is a `u64` unless its context types it otherwise. Both are the language's only modes: the
-`--default-u64` and `--typed-refs` switches that used to select them are accepted as no-ops for one
-release. The removed dialect (`borrow(x)`, `borrow_mut(x)`, `read<a>`, `mut<a>`, `&mut a T`) is
-rejected by name everywhere, including the deliberate removed-syntax rejection inputs of the native
-corpus.
+literal is a `u64` unless its context types it otherwise. Both are the language's only modes (the
+`--default-u64` and `--typed-refs` switches that once selected them are gone). The removed dialect
+(`borrow(x)`, `borrow_mut(x)`, `read<a>`, `mut<a>`, `&mut a T`) is rejected by name everywhere,
+including the deliberate removed-syntax rejection inputs of the native corpus.
 
 ### Two-phase borrows
 

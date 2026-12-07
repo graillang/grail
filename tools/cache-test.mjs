@@ -1077,7 +1077,7 @@ function proveMemoKeys() {
   mkdirSync(dir, { recursive: true });
   const sources = compilerSources;
   const run = (out, extra, env = {}) => {
-    const r = spawnSync(compiler, ['--default-u64', '--typed-refs', ...extra, join(dir, out), ...sources], { cwd: root, encoding: 'utf8', env: { ...process.env, ...env }, maxBuffer: 1 << 26, timeout: 900_000 });
+    const r = spawnSync(compiler, [...extra, join(dir, out), ...sources], { cwd: root, encoding: 'utf8', env: { ...process.env, ...env }, maxBuffer: 1 << 26, timeout: 900_000 });
     assert.equal(r.status, 0, `the compile ${out} failed\n${r.stdout}${r.stderr}`);
     return `${r.stdout}${r.stderr}`;
   };
