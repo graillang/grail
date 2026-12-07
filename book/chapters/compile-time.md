@@ -19,7 +19,7 @@ is `@`.
   and comparisons order it below zero. A value outside the constant's type is a build error.
 - `@assert(condition, "message")` is a compile error carrying the message when the condition is
   false. `size_of` and `align_of` describe the *target*: scalars, handles and C pointers, and
-  `extern "C"` records, whose C layout is fixed.
+  `@c struct` types, whose C layout is fixed.
 - `@if target.os == .windows { ... } else { ... }` compiles only the branch that holds. The other
   branch is skipped without being type-checked, so it may name functions that exist only on another
   platform. At module level it chooses declarations; inside a function, statements.

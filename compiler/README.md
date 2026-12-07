@@ -52,8 +52,8 @@ byte-identical assembly. It is a token-level pretty-printer, not yet an expressi
 
 Compiler and standard-library source use typed `&value` / `&mut value` references and
 `&[u8]` / `&mut [u8]` byte views (named lifetimes precede `mut`), and an unsuffixed integer
-literal is a `u64` unless its context types it otherwise. Both are the language's only modes (the
-`--default-u64` and `--typed-refs` switches that once selected them are gone). The removed dialect
+literal is a `u64` unless its context types it otherwise. Both are the language's only modes. The
+removed dialect
 (`borrow(x)`, `borrow_mut(x)`, `read<a>`, `mut<a>`, `&mut a T`) is rejected by name everywhere,
 including the deliberate removed-syntax rejection inputs of the native corpus.
 
@@ -62,21 +62,11 @@ including the deliberate removed-syntax rejection inputs of the native corpus.
 A call's `&mut place` argument and a `&mut self` receiver are borrowed after the other arguments are
 evaluated, so an argument may still read that place: `bump(&mut c, c.pos)`,
 `ty_kind(&mut c, ty_arg(&mut c, t))`, `c.push(c.len())`. Keep such a read in the argument list -
-hoisting it into a temporary reads as if the order mattered, and it does not. `exchange` is
-two-phase the same way: `exchange(&mut c.pos, c.pos + 1)` reads the position from before the swap,
-and only the place itself as the value, `exchange(&mut a, a)`, is refused. Only a plain path is
+hoisting it into a temporary reads as if the order mattered, and it does not. `replace` is
+two-phase the same way: `c.pos.replace(c.pos + 1)` reads the position from before the swap,
+and only the place itself as the value, `a.replace(a)`, is refused. Only a plain path is
 deferred (`&mut x`, `&mut x.f`); one shape is not, and there the temporary stays: a read through a
 borrowed vector element (`c.rows[i].field` of a record element) is a loan rather than a copy.
-
-The checked-in bootstrap seed predates this, so it still needs both switches to read today's
-sources; `tools/native.mjs` passes them to that one invocation and to nothing else. Until the seed
-is refreshed from a compiler that has neither, use a tree-built compiler for development suites:
-
-```sh
-GRAIL_COMPILER=/path/to/tree-built/grail bun tools/test-native.mjs
-GRAIL_COMPILER=/path/to/tree-built/grail bun tools/test-cli.mjs
-GRAIL_COMPILER=/path/to/tree-built/grail bun tools/book.mjs check
-```
 
 The native runner also checks that `compiler/*.grl` and `lib/*.grl` contain no legacy
 borrow calls or byte-view type spellings.
@@ -143,8 +133,9 @@ is rejected for every target except Linux x86-64.
 Ordinary `+`, `-`, `*`, `**` and their compound assignments check overflow by default, independently
 of target. `--overflow=wrap` explicitly requests wrapping **user arithmetic**; bounds, ownership,
 UTF-8 and runtime allocation/arithmetic guards remain enabled. `--overflow=checked` is explicit
-default mode. Target and overflow options precede the output path. Explicit `wrapping_*` functions
-remain available for local modular arithmetic without changing the entire application.
+default mode. Target and overflow options precede the output path. The `.wrap_add(b)`,
+`.wrap_sub(b)`, `.wrap_mul(b)` and `.wrap_pow(b)` methods remain available for local modular
+arithmetic without changing the entire application.
 
 ## Verification
 

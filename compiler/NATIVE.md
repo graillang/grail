@@ -16,7 +16,7 @@ Invocation: `native [--target x86_64|aarch64|riscv64|macos-x86_64|macos-aarch64|
 One platform module is compiled per target — `compiler/os-linux.grl`, `compiler/os-windows.grl` or
 `compiler/darwin.grl` — each in `unsafe module runtime`, and they define the same ported operations.
 A named `main` in the entry file takes priority and needs no `pub`. Its result defaults to
-`unit`, with an implicit return at the end. The entry file may omit its `module` declaration;
+`()`, with an implicit return at the end. The entry file may omit its `module` declaration;
 dependency files still declare their modules explicitly.
 
 ```grl
@@ -29,12 +29,12 @@ fn main() {
 `char`, floats, text, byte owners and views, vectors of those, any type with a `show` method, and
 any record whose fields print (its default text is `Name { field: value }`). The first argument may
 be a format string: `{}` takes the next argument, `{:>8.2}` pads and rounds, `{{`/`}}` are braces,
-and `format(...)` builds a `string` the same way. A name in braces (`{n}`) is refused - the
-placeholder takes its value from the argument list. `println()` emits an empty line. Output takes a
+and `format(...)` builds a `string` the same way. A name or field path in braces (`{n}`,
+`{p.x}`) reads that binding in scope; `f"..."` holes take any expression. `println()` emits an empty line. Output takes a
 checked readonly borrow for the call and does not consume the owner. The names `print`/`println`
-are reserved. Ordinary unit-returning functions may omit the result annotation and final return.
+are reserved. Ordinary `()`-returning functions may omit the result annotation and final return.
 
-Named `main` never prints its return value. Unit main exits with status 0; explicit `->u64`
+Named `main` never prints its return value. A `()` main exits with status 0; explicit `->u64`
 sets the OS exit status (low eight bits on Linux). A main may accept one readonly argv view;
 an incorrect argument count exits with status 2. All cleanup and zero-live-allocation checks still
 run before normal process exit.
@@ -110,16 +110,17 @@ backedges. Lifetime guards retain captured origins separately from access capabi
 reference returns conservatively retain whole input frames, so interior projections cannot free or
 replace a still-borrowed object. Unsafe programs fail before replacing an existing output file.
 
-Declarations use `name := value` for immutable bindings and `mut name = value` for mutable
-bindings; `=` only assigns an existing mutable binding. Owned mutation or mutable borrowing
+Declarations use `name := value` for immutable bindings and `mut name := value` for mutable
+bindings (`name: T = value` / `mut name: T = value` when typed); `=` only assigns an existing
+mutable binding. Owned mutation or mutable borrowing
 requires `mut`, while a fixed explicit mutable reference/view may use its referent capability.
 Parameters are fixed bindings; a by-value owner can be moved into a mutable local. `let` and `var` are not declaration keywords.
 
 Unsigned arithmetic includes `/`, `%`, right-associative `**`, and numeric compound assignments
 `+=`, `-=`, `*=`, `/=`, `%=` and `**=`. Addition, subtraction, multiplication and powers abort on
-overflow/underflow by default on every target; `0 ** 0` is 1. Explicit `wrapping_add(a,b)`,
-`wrapping_sub(a,b)`, `wrapping_mul(a,b)` and `wrapping_pow(a,b)` compute modulo 2⁶⁴. Their numeric
-arguments run once, left to right.
+overflow/underflow by default on every target; `0 ** 0` is 1. Explicit `a.wrap_add(b)`,
+`a.wrap_sub(b)`, `a.wrap_mul(b)` and `a.wrap_pow(b)` compute modulo the operand width. Their
+operands run once, left to right.
 Division/remainder by zero abort. `^` remains XOR. Compound targets must be initialized numeric
 storage; the target stays valid while the right-hand side runs once, and conflicting mutation
 is rejected. Power policy is implemented in the Grail runtime, not handwritten assembly.
@@ -131,7 +132,7 @@ calls and regular recursion. Expanding polymorphic recursion is bounded. Generic
 support nested/borrowed type arguments, constructor inference and specialized recursive drops.
 Lifetimes precede `T` parameters in declarations.
 
-Captured storage supports assignment, `exchange`, generic `replace<T>`, vector push/pop and
+Captured storage supports assignment, `.replace(v)`, vector push/pop and
 caller-side writeback. External writes are checked against declared data-lifetime bounds; weak
 updates retain historical guards across control-flow joins. Opaque writes with retained local
 frame witnesses propagate incoming guards into every possible frame owner, not just the temporary
@@ -233,7 +234,7 @@ bootstraps, run `bun tools/bootstrap.mjs update all`; failed checks do not repla
 
 ## Borrowing and byte indexing syntax
 
-Use `mut name = value` for mutable declarations and `name := value` for fixed bindings.
+Use `mut name := value` for mutable declarations and `name := value` for fixed bindings.
 `&value` creates a readonly byte view; `&mut value` creates an exclusive writable byte view.
 The latter requires mutable owned storage or an existing writable capability. Prefix borrowing
 binds tighter than binary operators, including bitwise `&`; postfix indexing binds tighter still.
@@ -241,22 +242,22 @@ A call's `&mut place` argument, and a `&mut self` receiver, is borrowed after th
 are evaluated (Rust's two-phase borrows), so those arguments may still read the place:
 `bump(&mut c, c.pos)`, `ty_kind(&mut c, ty_arg(&mut c, t))` and `c.bump(c.pos)` compile, and the
 read sees the state from before the call. There is no need for a temporary: write the read where
-it is used. `exchange` follows the same rule, so `exchange(&mut c.pos, c.pos + 1)` stores the old
+it is used. `replace` follows the same rule, so `c.pos.replace(c.pos + 1)` stores the old
 position plus one and returns the old position, while the place itself as the value
-(`exchange(&mut a, a)`) is refused. One shape keeps a temporary: a read through a borrowed vector
+(`a.replace(a)`) is refused. One shape keeps a temporary: a read through a borrowed vector
 element (`c.rows[i].field` of a record element) is a loan, not a copy.
-Typed storage references remain `borrow(value)` / `borrow_mut(value)`.
+`borrow(value)` / `borrow_mut(value)` are removed; `&value` / `&mut value` are the only references.
 
-Byte buffers, strings and views support `value[index]` and readonly `value[start:end]` slices.
+Byte buffers, strings and views support `value[index]` and readonly `value[start..end]` slices.
 Either slice bound may be omitted. Indexing implicitly borrows its source readonly and retains
 normal lifetime, conflict and bounds checks; a slice is not an owning copy. Bounds run once,
 left to right. String u8[] cannot be mutably borrowed. Vectors use the same `v[i]` syntax: numeric elements copy, while non-numeric elements remain
-borrowed. `&v[i]` and `&mut v[i]` explicitly borrow element slots. Byte writes use `write` through
-a writable view.
+borrowed. `&v[i]` and `&mut v[i]` explicitly borrow element slots. Byte writes are `v[i] = x`
+through mutable storage or a writable view.
 
-The old `var` declaration and `read(...)`, `mut(...)`, `at(...)`, `slice(...)` builtins are removed.
-Lifetime-bearing byte-view types remain `read<a>` and `mut<a>`; this change replaces expression
-syntax, not the type system.
+The old `var` declaration and `read(...)`, `mut(...)`, `at(...)`, `slice(...)` and `write(...)`
+builtins are removed, as are the `read<a>` / `mut<a>` byte-view types: write `&a [u8]` or
+`&a mut [u8]`.
 
 ## Collection expressions and generic parameters
 
@@ -269,7 +270,8 @@ strings append with `.append(source)`. `.pop()` answers `T?` - `None` from an em
 and `.pop()!` insists. Generic user functions and types are checked and specialized
 by the Grail-written compiler.
 
-`true` and `false` are reserved numeric truth literals (one and zero). Generic type parameters
+`true` and `false` are the `bool` literals; `bool` does not mix with integers (`&&`, `||` and `!`
+are the logical operators, `&`, `|`, `^` and `~` are bitwise on integers). Generic type parameters
 are uppercase names without a `type` keyword, e.g. `fn identity<T>` and `fn replace<a,T>`;
 lowercase names are lifetimes, which precede type parameters. Existing universal checking remains.
 

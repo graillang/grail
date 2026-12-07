@@ -263,7 +263,7 @@ fn main() -> u64 {
 ```
 
 A bare record parameter is the C `R *`; passing the whole record by value is written `v: byval R`,
-and `byval` is only accepted on an `extern "C"` record, on x86-64, AArch64 and RISC-V 64:
+and `byval` is only accepted on an `@c struct`, on x86-64, AArch64 and RISC-V 64:
 
 {{example:byval-record}}
 
@@ -276,7 +276,7 @@ The rest of the surface is implemented and executed, and `docs/ffi.md` is the co
 - A handle can appear in another module's signature (`use sys_grail::File;`), and two handles of the
   same type compare with `==`/`!=` by identity; a handle has no arithmetic, ordering or size, and
   only a foreign call produces one.
-- Out-parameters: a handle, bare pointer or `extern "C"` record binding passed as `&mut` is the C
+- Out-parameters: a handle, bare pointer or `@c struct` binding passed as `&mut` is the C
   `H *`/`void **`/`R *`, so a create function can write a handle into a slot the caller owns or fill
   a struct in place. A record declared without an initializer is zeroed storage with no value, which
   is how an array of handles exists before C fills it.

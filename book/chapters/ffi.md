@@ -43,7 +43,7 @@ record Grail owns is passed as the *address of its own fields*, which is exactly
   how a create-info struct points at another struct — `VkInstanceCreateInfo::pApplicationInfo`,
   `VkRenderPassCreateInfo::pAttachments` — without laying the bytes out by hand.
 - `p: &mut R` in a declaration is the C `struct R *` the callee **writes**: the caller passes
-  `&mut` of a binding and reads the typed fields afterwards. An `extern "C"` record binding declared
+  `&mut` of a binding and reads the typed fields afterwards. An `@c struct` binding declared
   without an initializer gets zeroed storage, so a field the callee leaves alone has a defined value
   and a handle slot it fills starts as the null handle — but the binding has no *value* until the
   call (or an assignment) gives it one, so reading a field before that is refused with

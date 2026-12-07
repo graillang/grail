@@ -132,7 +132,7 @@ C++, Rust and Zig all measure 0.99 to 1.00 ns per call.
   descriptor once per loop, but not yet a vector's.
 - **Bounds checks that stay in the loop stop it being unrolled.** `matmul` is 1.05x C (1.07x Zig):
   its inner product no longer reloads anything, but index checks remain in the loop.
-- **`nbody` uses fixed-size arrays** (`[f64; 15]`) and matches C and C++ (0.092 s against 0.093 s);
+- **`nbody` uses fixed-size arrays** (`[15]f64`) and matches C and C++ (0.092 s against 0.093 s);
   the 1.65x distance is to Zig (0.056 s), which unrolls the pair loop over its arrays.
 - **`xform_f32` (2,000 passes, 0.129 s) and `xform_f64` (1,000 passes, 0.135 s)** are at parity
   with C (1.00x and 0.99x). Where CPU time is at parity (`fnv`, `dot`), Grail still executes ~1.1x
