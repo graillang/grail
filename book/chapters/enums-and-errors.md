@@ -145,7 +145,7 @@ A fallible function returns that one payload, `fn load(path: &[u8]) -> errs::Rep
 carries the same type up through any number of layers - the failure type must match, as everywhere
 else - so a layer that wants to add framing writes
 it on the failure path,
-`return err.context(view("while opening /x"))`. There is no implicit `From`: `errs::from_os` is the
+`return err.context("while opening /x")`. There is no implicit `From`: `errs::from_os` is the
 conversion a boundary writes, and `origin()` hands the `io::Error` back.
 
 `context` consumes the report and returns it, so a chain is built by reassignment and every frame it

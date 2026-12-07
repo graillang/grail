@@ -43,7 +43,7 @@ strings;`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines`, `
 `find`, `parse_u64`, `parse_i64`, `parse_f64`, `is_utf8`, `utf8_error`, `char_count`,
 `is_char_boundary`, `slice_chars`, `char_indices`, `to_text_lossy`, with `chunks`, `windows` and
 `push_char` on a byte vector and `join_with` on a vector of parts. A byte vector, a `string` and a
-view are all byte text, so `bytes.find(x)`, `text.find(x)` and `view(bytes).find(x)` are one method.
+view are all byte text, so `bytes.find(x)`, `text.find(x)` and `bytes[..].find(x)` are one method.
 
 {{example:text-methods}}
 

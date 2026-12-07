@@ -24,7 +24,7 @@ pub struct Error {
 impl Error {
     // The path the operation was given, as the caller handed it over.
     pub fn path<a>(self: (&a Error)) -> (&a [u8]) {
-        return view(self.path);
+        return self.path[..];
     }
     pub fn is_not_found(self: (&Error)) -> bool {
         return self.kind.is_not_found();
@@ -37,7 +37,7 @@ impl Error {
     }
     // `path: reason`, with the path rendered as text even when its bytes are not UTF-8.
     pub fn show<a>(self: (&a Error)) -> string {
-        return format("{}: {}", view(self.path).to_text_lossy(), self.kind.show());
+        return format("{}: {}", self.path.to_text_lossy(), self.kind.show());
     }
 }
 
@@ -200,13 +200,13 @@ pub fn path<a>(bytes: &a [u8]) -> Path {
 }
 // A path from owned string text.
 pub fn path_of(text: string) -> Path {
-    return Path { bytes: view(text).copy() };
+    return Path { bytes: text.copy() };
 }
 
 impl Path {
     // The path's bytes, without copying them.
     pub fn bytes<a>(self: (&a Path)) -> (&a [u8]) {
-        return view(self.bytes);
+        return self.bytes[..];
     }
     // The path as owned bytes, for a call that keeps or modifies them.
     pub fn to_bytes(self: (&Path)) -> u8[] {
@@ -214,7 +214,7 @@ impl Path {
     }
     // The path as text, with U+FFFD where its bytes are not UTF-8.
     pub fn show(self: (&Path)) -> string {
-        return view(self.bytes).to_text_lossy();
+        return self.bytes.to_text_lossy();
     }
     pub fn len(self: (&Path)) -> u64 {
         return self.bytes.len();
@@ -269,20 +269,20 @@ impl Path {
     // collapsed and a trailing separator dropped. A `..` that would climb above the root of a
     // relative path is kept, because nothing here knows what the parent of the working directory is.
     pub fn normalize(self: (&Path)) -> Path {
-        return Path { bytes: normalize_bytes(view(self.bytes)) };
+        return Path { bytes: normalize_bytes(self.bytes) };
     }
     // The path made absolute against the working directory, then normalized. The lexical part needs
     // the path to exist nowhere; resolving symbolic links would, and `metadata` is what follows one.
     pub fn canonicalize(self: (&Path)) -> Error!Path {
         if self.is_absolute() {
-            return Path { bytes: normalize_bytes(view(self.bytes)) };
+            return Path { bytes: normalize_bytes(self.bytes) };
         }
         here := current_dir()?;
-        return Path { bytes: normalize_bytes(view(here.join(view(self.bytes)).bytes())) };
+        return Path { bytes: normalize_bytes(here.join(self.bytes).bytes()) };
     }
     // The directory holding this path, or None for a bare name (`notes.txt`) and for a root.
     pub fn parent(self: (&Path)) -> Path? {
-        p := normalize_bytes(view(self.bytes));
+        p := normalize_bytes(self.bytes);
         n := p.len();
         if n == 0 {
             return None;
@@ -321,7 +321,7 @@ impl Path {
     }
     // The last component, or None when the path names a root or is empty.
     pub fn file_name(self: (&Path)) -> u8[]? {
-        p := normalize_bytes(view(self.bytes));
+        p := normalize_bytes(self.bytes);
         n := p.len();
         if n == 0 {
             return None;
@@ -401,7 +401,7 @@ fn is_windows() -> bool {
 pub fn current_dir() -> Error!Path {
     here := host::cwd();
     if here.len() == 0 {
-        return failed(view("."), 2);
+        return failed(".", 2);
     }
     return Path { bytes: here };
 }
@@ -450,12 +450,12 @@ fn normalize_bytes<a>(source: &a [u8]) -> u8[] {
         for i in start..at {
             part.push(source[i]);
         }
-        if is_dot(view(part)) {
+        if is_dot(part) {
             continue;
         }
-        if is_dot_dot(view(part)) {
+        if is_dot_dot(part) {
             if parts.len() != 0 {
-                if !is_dot_dot(view(parts[parts.len() - 1])) {
+                if !is_dot_dot(parts[parts.len() - 1]) {
                     parts.pop()!;
                     continue;
                 }
@@ -561,7 +561,7 @@ pub fn read(path: (&[u8])) -> Error!u8[] {
 // The file at `path` as text, or `InvalidUtf8` holding the offset of the first ill-formed sequence.
 pub fn read_text(path: (&[u8])) -> Error!string {
     data := read(path)?;
-    match view(data).utf8_error() {
+    match data.utf8_error() {
         Some(at) => { return invalid_utf8(path, at); },
         None => { return data.text(); }
     }
@@ -582,7 +582,7 @@ pub fn write<a, b>(path: &a [u8], data: &b [u8]) -> Error!unit {
 fn temporary_name<a>(path: &a [u8]) -> u8[] {
     mut out = path.copy();
     text := format(".tmp{}.{}", host::now_ms(), host::wall_ms());
-    for b in view(text) {
+    for b in &text {
         out.push(b);
     }
     return out;
@@ -593,13 +593,13 @@ fn temporary_name<a>(path: &a [u8]) -> u8[] {
 // partly written file, and a failure removes the temporary file instead of leaving it behind.
 pub fn write_atomic<a, b>(path: &a [u8], data: &b [u8]) -> Error!unit {
     temp := temporary_name(path);
-    match write(view(temp), data) {
+    match write(temp, data) {
         e: Error => { return e; },
         _ => {}
     }
-    match rename(view(temp), path) {
+    match rename(temp, path) {
         e: Error => {
-            match remove_file(view(temp)) {
+            match remove_file(temp) {
                 e: Error => { return e; },
                 _ => { return e; }
             }
@@ -637,7 +637,7 @@ pub fn create<a>(path: &a [u8]) -> Error!File {
 
 impl File {
     pub fn path<a>(self: (&a File)) -> (&a [u8]) {
-        return view(self.path);
+        return self.path[..];
     }
     // The descriptor, for a `host::` call this module does not wrap.
     pub fn fd(self: (&File)) -> u64 {
@@ -650,13 +650,13 @@ impl File {
     // separate answer at this layer, which is why `read_all` is what a whole-file read uses.
     pub fn read(self: (&mut File), max: u64) -> Error!u8[] {
         if !self.open {
-            return failed(view(self.path), 9); // EBADF
+            return failed(self.path, 9); // EBADF
         }
         return host::read_fd(self.fd, max);
     }
     pub fn read_all(self: (&mut File)) -> Error!u8[] {
         if !self.open {
-            return failed(view(self.path), 9);
+            return failed(self.path, 9);
         }
         mut out = u8[];
         loop {
@@ -700,7 +700,7 @@ impl File {
     // Every byte of `data`, or `ShortWrite` naming how many the platform accepted.
     pub fn write<a>(self: (&mut File), data: (&a [u8])) -> Error!unit {
         if !self.open {
-            return failed(view(self.path), 9);
+            return failed(self.path, 9);
         }
         written := host::write_fd(self.fd, data);
         if written != data.len() {
@@ -711,12 +711,12 @@ impl File {
     // Releases the descriptor. Closing twice is `EBADF`, not a silent no-op.
     pub fn close(self: (&mut File)) -> Error!unit {
         if !self.open {
-            return failed(view(self.path), 9);
+            return failed(self.path, 9);
         }
         self.open = false;
         code := host::close(self.fd);
         if code > 9223372036854775807 {
-            return failed(view(self.path), wrapping_sub(0, code));
+            return failed(self.path, wrapping_sub(0, code));
         }
         return ();
     }
@@ -787,7 +787,7 @@ fn names_of<a>(path: &a [u8]) -> Error!u8[][] {
     mut trimmed = u8[][];
     mut i = 0;
     while i < raw.len() {
-        trimmed.push(without_separator(view(raw[i])));
+        trimmed.push(without_separator(raw[i]));
         i = i + 1;
     }
     return sorted_names(&trimmed);
@@ -807,7 +807,7 @@ pub struct WalkEntry {
 
 impl WalkEntry {
     pub fn path<a>(self: (&a WalkEntry)) -> (&a [u8]) {
-        return view(self.path);
+        return self.path[..];
     }
     pub fn to_path(self: (&WalkEntry)) -> u8[] {
         return self.path.copy();
@@ -836,8 +836,8 @@ pub fn read_dir<a>(path: &a [u8]) -> Error!WalkEntry[] {
     mut out = WalkEntry[];
     mut i = 0;
     while i < names.len() {
-        child := joined(path, view(names[i]));
-        md := symlink_metadata(view(child))?;
+        child := joined(path, names[i]);
+        md := symlink_metadata(child)?;
         out.push(WalkEntry { path: child, code: md.code, depth: 1 });
         i = i + 1;
     }
@@ -890,19 +890,19 @@ fn walk_into<a>(out: (&mut WalkEntry[]), dir: (&a [u8]), depth: u64, options: (&
     names := names_of(dir)?;
     mut i = 0;
     while i < names.len() {
-        child := joined(dir, view(names[i]));
-        md := symlink_metadata(view(child))?;
+        child := joined(dir, names[i]);
+        md := symlink_metadata(child)?;
         is_dir := md.is_dir();
         is_link := md.is_symlink();
         out.push(WalkEntry { path: child.copy(), code: md.code, depth: depth });
         if is_dir {
-            descent(out, view(child), &md, depth, options, ancestors)?;
+            descent(out, child, &md, depth, options, ancestors)?;
         }
         if is_link & options.follow_links {
-            match metadata(view(child)) {
+            match metadata(child) {
                 target: Metadata => {
                     if target.is_dir() {
-                        descent(out, view(child), &target, depth, options, ancestors)?;
+                        descent(out, child, &target, depth, options, ancestors)?;
                     }
                 },
                 e: Error => {
@@ -1022,8 +1022,8 @@ pub fn remove_dir_all<a>(path: &a [u8]) -> Error!unit {
     names := names_of(path)?;
     mut i = 0;
     while i < names.len() {
-        child := joined(path, view(names[i]));
-        remove_dir_all(view(child))?;
+        child := joined(path, names[i]);
+        remove_dir_all(child)?;
         i = i + 1;
     }
     return remove_dir(path);
@@ -1060,5 +1060,5 @@ pub fn copy<a, b>(from: &a [u8], to: &b [u8]) -> Error!unit {
         return failed(from, 21);
     }
     data := read(from)?;
-    return write(to, view(data));
+    return write(to, data);
 }

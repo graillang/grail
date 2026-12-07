@@ -23,15 +23,15 @@ use strings;
 
 fn main() {
     text := "Grail by example".text();
-    assert(text.starts_with(view("Grail")));
-    assert(text.ends_with(view("example")));
-    start := text.find(view(" by "))!; // Some(index); ! aborts on None
-    replaced := text.replace(view("example"), view("code"));
+    assert(text.starts_with("Grail"));
+    assert(text.ends_with("example"));
+    start := text.find(" by ")!; // Some(index); ! aborts on None
+    replaced := text.replace("example", "code");
     println(replaced);
     println(start.to_string()); // an integer method
     minus: i64 = -42;
     println(minus.to_string());
-    match view("18446744073709551615").parse_u64() {
+    match b"18446744073709551615".parse_u64() {
         Some(value) => {
             println(value);
         },
@@ -72,7 +72,7 @@ carries where it came from instead of stopping the program.
 
 ## Addresses, IPv6 and DNS
 
-`ip` is the address module. `ip::parse_ipv6(view("::ffff:192.168.0.1"))` answers an `Ipv6?` from the
+`ip` is the address module. `ip::parse_ipv6("::ffff:192.168.0.1")` answers an `Ipv6?` from the
 text `inet_pton` accepts - `::` compression, an embedded dotted quad, a `%N` zone - and
 `ip::format_ipv6` writes RFC 5952's canonical text: lowercase hex, no leading zeros, the longest run
 of two or more zero groups as `::`, and an IPv4-mapped address as `::ffff:a.b.c.d`. `Ipv4` is the
@@ -93,12 +93,12 @@ use ip;
 use socket;
 
 fn main() {
-    everything := ip::parse(view("::"))!;
+    everything := ip::parse("::")!;
     listener := socket::bind(&everything, 0, false)!; // dual-stack: :: plus mapped IPv4
     println(listener.family()); // 6
     println(listener.port() > 0); // the kernel picked a port
     listener.close();
-    match ip::parse_ipv6(view("fe80::1%2")) {
+    match ip::parse_ipv6("fe80::1%2") {
         Some(link) => {
             kind := link.scope();
             println(kind.name()); // link-local
@@ -126,7 +126,7 @@ use ip;
 
 fn main() {
     resolver := dns::configured();
-    match dns::resolve_all(&resolver, view("example.com")) {
+    match dns::resolve_all(&resolver, "example.com") {
         found: ip::Ip[] => {
             for addr in found {
                 println(ip::format(&addr));
@@ -180,7 +180,7 @@ use io;
 
 fn client(port: u64, unused: u64) -> u64 {
     mut stream = net::connect("127.0.0.1", port)!;
-    stream.write_all(view("hello"));
+    stream.write_all("hello");
     stream.close();
     1
 }
@@ -233,7 +233,7 @@ fn main() -> u64 {
             println(s.version()); // TLSv1.3
             println(s.alpn()); // h2
             mut request: string = "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n";
-            s.write_all(view(request))!;
+            s.write_all(request)!;
             body := s.read_all()!;
             println(body.len() > 0);
             s.close();
@@ -277,17 +277,17 @@ stops the program; `!` is still there when a caller decides a failure cannot be 
 use fs;
 
 fn main() {
-    fs::create_dir_all(view("out/reports"))!;
-    fs::write_atomic(view("out/reports/today.txt"), view("42 sales"))!;
-    text := fs::read_text(view("out/reports/today.txt"))!; // UTF-8 is checked
-    md := fs::metadata(view("out/reports/today.txt"))!;
+    fs::create_dir_all("out/reports")!;
+    fs::write_atomic("out/reports/today.txt", "42 sales")!;
+    text := fs::read_text("out/reports/today.txt")!; // UTF-8 is checked
+    md := fs::metadata("out/reports/today.txt")!;
     println(text);
     println(md.size());
     println(md.modified.unix_seconds() > 0);
-    for entry in fs::walk(view("out"), fs::walk_options())! {
+    for entry in fs::walk("out", fs::walk_options())! {
         println(entry.path());
     }
-    fs::remove_dir_all(view("out"))!;
+    fs::remove_dir_all("out")!;
 }
 ```
 
@@ -356,7 +356,7 @@ use tz;
 use time;
 
 fn main() {
-    zone := tz::available(view("Europe/Berlin"))!; // ! aborts when the machine has no tzdata
+    zone := tz::available("Europe/Berlin")!; // ! aborts when the machine has no tzdata
     println(zone.offset_at(1767222000)); // 3600, CET
     println(zone.abbreviation_at(1780000000)); // CEST
     println(zone.to_local(1780000000).show()); // the wall clock there
@@ -395,7 +395,7 @@ those bytes back as a view with no copy in between.
 use utf8;
 
 fn main() {
-    text := utf8::from_bytes(view("caf\\u{e9} \\u{4e16}\\u{754c}"))!; // or the offset that refused
+    text := utf8::from_bytes("caf\\u{e9} \\u{4e16}\\u{754c}")!; // or the offset that refused
     println(text.char_count());
     left := text.slice_chars(0, 4)!; // character boundaries, checked
     println(left.concat(&text).show());

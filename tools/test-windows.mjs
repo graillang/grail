@@ -62,7 +62,7 @@ function runtimeDeclarations() {
 function compilerImports() {
   const source = readFileSync(join(root, 'compiler/native.grl'), 'utf8');
   const table = source.slice(source.indexOf('fn win32_arity'), source.indexOf('fn raw_arguments'));
-  return [...table.matchAll(/view\("([A-Za-z0-9_]+)"\)/g)].map(m => m[1]).sort();
+  return [...table.matchAll(/same\(name,\s*"([A-Za-z0-9_]+)"\)/g)].map(m => m[1]).sort();
 }
 
 export async function check(compiler) {

@@ -88,7 +88,7 @@ try {
     '    return t;',
     '}',
     'fn main() {',
-    '    println(host::env(view("GRAIL_PROFILE_ENV_PROBE")));',
+    '    println(host::env("GRAIL_PROFILE_ENV_PROBE"));',
     '    deadline := host::now_ms() + 600;',
     '    mut total: u64 = 0;',
     '    mut k: u64 = 0;',
