@@ -65,9 +65,9 @@ checks += sources.length;
   const reparsed = run(['check', wide], undefined, false);
   assert.equal(reparsed.status, 0, `formatted tests/fmt/wide.grl does not check:\n${reparsed.stdout ?? ''}${reparsed.stderr ?? ''}`); checks++;
 }
-// The 0.4.0 forms (`r.*`, `^T`, `[N]T`, `pub @c struct`, `defer`, `??`, `&=`, `for i, x`) come out
-// of the formatter as written.
-for (const name of ['v04_syntax.grl', 'v04_exits.grl']) {
+// The 0.4.0 forms (`r.*`, `^T`, `[N]T`, `pub @c struct`, `defer`, `??`, `&=`, `for i, x`, `&str`,
+// `&'static str`, `f"..."`) come out of the formatter as written.
+for (const name of ['v04_syntax.grl', 'v04_exits.grl', 'v04_strings.grl']) {
   const v04 = join(root, 'tests/fmt', name);
   assert.equal(readFileSync(formatted.get(v04), 'utf8'), readFileSync(v04, 'utf8'), `tests/fmt/${name} is already formatted`); checks++;
   const checked = run(['check', formatted.get(v04)], undefined, false);

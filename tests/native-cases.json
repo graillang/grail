@@ -4476,9 +4476,9 @@
   },
   {
     "name": "reject-unknown-collection-method",
-    "source": "fn main() {\n    s := \"abc\";\n    b := s.bytes();\n}\n",
+    "source": "fn main() {\n    s := \"abc\";\n    b := s.bytez();\n}\n",
     "reject": true,
-    "diagnostic": "has no method `bytes`",
+    "diagnostic": "has no method `bytez`",
     "note": "an unknown method on text or a vector is reported as such, not as a mutation of an immutable binding"
   },
   {
@@ -22454,6 +22454,185 @@
     "source": "fn total(xs: &u64[]) -> usize {\n    mut n: usize = 0;\n    for i in xs.len() {\n        n += xs[i];\n    }\n    return n;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    s: usize = total(&v);\n    println(s);\n    i: isize = -2;\n    println(i.wrap_usize() == 18446744073709551614);\n    u: u32 = 9;\n    println(u.usize() + s);\n}\n",
     "stdout": "6\ntrue\n15\n",
     "note": "`usize` is back as the name of u64 (and `isize` of i64), so `.usize()` / `.isize()` name the types the casts produce"
+  },
+  {
+    "name": "v04-str-type-and-static-literals",
+    "source": "struct Named<a> {\n    name: &a str,\n    n: u64\n}\nfn count(s: &str) -> u64 {\n    return s.len();\n}\nfn label() -> &'static str {\n    return \"grail\";\n}\nfn first<a>(s: &a str, other: &'static [u8]) -> &a str {\n    return s;\n}\nfn pass() -> u64 {\n    s: &str = \"hello\";\n    return count(s) + count(\"abc\");\n}\nfn main() {\n    s: &str = \"h\u00e9llo\";\n    println(s);\n    println(count(s));\n    println(label());\n    println(first(s, b\"raw\"));\n    n := Named { name: \"nm\", n: 2 };\n    println(n.name);\n    words: (&str)[] = [\"a\", \"bb\"];\n    println(words[1]);\n    println(pass());\n    println(s == \"h\u00e9llo\");\n    println(s.starts_with(\"h\u00e9\"));\n}\n",
+    "stdout": "h\u00e9llo\n6\ngrail\nh\u00e9llo\nnm\nbb\n8\ntrue\ntrue\n",
+    "asmAbsent": [
+      {
+        "in": "f_main_pass",
+        "text": "rt_string_lit"
+      },
+      {
+        "in": "f_main_pass",
+        "text": "rt_lit"
+      }
+    ],
+    "targets": [
+      "x86_64"
+    ],
+    "note": "`&str`, `&a str` and `&'static str` / `&'static [u8]` parse; a `\"lit\"` where `&str` is expected is a static read-only view (no allocation), and the kind-5 view paths (`len`, `==`, `starts_with`) serve it"
+  },
+  {
+    "name": "v04-str-from-string-borrow",
+    "source": "fn count(s: &str) -> u64 {\n    return s.len();\n}\nfn shout(s: &str) -> string {\n    return s.to_upper();\n}\nfn via(r: &string) -> u64 {\n    return count(r);\n}\nfn main() {\n    t: string = \"owned\".to_string();\n    println(count(&t));\n    println(via(&t));\n    println(shout(&t));\n    b: u8[] = u8[104, 105];\n    println(count(&b));\n}\n",
+    "stdout": "5\n5\nOWNED\n2\n",
+    "note": "`&string` passed for `&str` is a text view of the same storage (coerce_view keeps the `str` argument); a byte vector still passes in Phase 1 dual mode"
+  },
+  {
+    "name": "v04-str-bytes-and-to-string",
+    "source": "fn main() {\n    s: &str = \"h\u00e9llo\";\n    b := s.bytes();\n    println(b.len());\n    println(b[1]);\n    o: string = s.to_string();\n    println(o);\n    t: string = \"text\".to_string();\n    tb := t.bytes();\n    println(tb.len());\n    c: string = t.to_string();\n    println(c);\n    up: string = s.to_upper();\n    low: string = \"\u00c0B\".to_lower();\n    println(up);\n    println(low);\n}\n",
+    "stdout": "6\n195\nh\u00e9llo\n4\ntext\nH\u00c9LLO\n\u00e0b\n",
+    "note": "`.bytes()` is the O(1) `&[u8]` over a `&str` or a `string`; `.to_string()` copies text into an owned `string` with no UTF-8 re-check; `.to_upper()` / `.to_lower()` on `&str` give a `string`"
+  },
+  {
+    "name": "v04-str-char-boundary-slice",
+    "source": "fn main() {\n    s: &str = \"h\u00e9llo\";\n    h := s[0..1];\n    println(h);\n    e := s[1..3];\n    println(e.to_string());\n    println(s[3..]);\n}\n",
+    "stdout": "h\n\u00e9\nllo\n",
+    "note": "slicing a `&str` on character boundaries keeps it a `&str` (`.to_string()` answers on the slice)"
+  },
+  {
+    "name": "v04-str-mid-codepoint-slice-traps",
+    "source": "fn main() {\n    s: &str = \"h\u00e9llo\";\n    println(1);\n    t := s[1..2];\n    println(t);\n}\n",
+    "signal": "SIGABRT",
+    "stdout": "1\n",
+    "stderr": "is not a char boundary",
+    "note": "a `&str` slice that splits a UTF-8 character traps at run time (rt_str_slice_into)"
+  },
+  {
+    "name": "v04-str-mut-refused",
+    "source": "fn f(s: &mut str) -> u64 {\n    return s.len();\n}\nfn main() {\n    println(1);\n}\n",
+    "reject": true,
+    "diagnostic": "`&mut str` is not a type",
+    "note": "text is borrowed shared: `&mut str` is not a type"
+  },
+  {
+    "name": "v04-str-static-mut-refused",
+    "source": "fn f(s: &'static mut u64) -> u64 {\n    return 0;\n}\nfn main() {\n    println(1);\n}\n",
+    "reject": true,
+    "diagnostic": "`&'static mut T` is not a type",
+    "note": "`&'static` names read-only static storage"
+  },
+  {
+    "name": "v04-str-ffi-param-refused",
+    "source": "extern \"C\" lib \"c\" fn puts(s: &str) -> i32;\nfn main() {\n    println(1);\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "`&str` cannot cross an extern \"C\" boundary",
+      "pass `s.bytes()`"
+    ],
+    "note": "`&str` never crosses the C boundary; the help names `s.bytes()` and `s.cstr()`"
+  },
+  {
+    "name": "v04-str-ffi-result-refused",
+    "source": "extern \"C\" lib \"c\" fn getenv(name: CStr) -> &'static str;\nfn main() {\n    println(1);\n}\n",
+    "reject": true,
+    "diagnostic": "`&str` cannot cross an extern \"C\" boundary",
+    "note": "an extern C result cannot be `&str` either"
+  },
+  {
+    "name": "v04-str-bytes-to-str",
+    "source": "fn main() {\n    good := b\"h\\xc3\\xa9\";\n    s := good.to_str()!;\n    println(s);\n    println(s.to_upper());\n    bad := b\"ab\\xffcd\";\n    match bad.to_str() {\n        e: strings::Error => {\n            match e {\n                strings::Error::InvalidUtf8(at) => { println(at); },\n            }\n        },\n        _ => { println(0); },\n    }\n    v := u8[104, 105];\n    o: string = v.to_string()!;\n    println(o);\n    w := u8[195];\n    println(w.to_string() ?? \"fallback\".to_string());\n}\n",
+    "stdout": "h\u00e9\nH\u00c9\n2\nhi\nfallback\n",
+    "note": "`bytes.to_str()` (zero-copy UTF-8 check, `strings::Error!&str`) and `bytes.to_string()` (`Error!string`); `to_str` links `strings` by itself"
+  },
+  {
+    "name": "v04-str-interface-round-trip",
+    "files": [
+      "tests/interfaces/v04_str_user.grl"
+    ],
+    "modules": [
+      "tests/interfaces/v04_str.grl"
+    ],
+    "interfaces": true,
+    "stdout": "h\u00e9llo\nH\u00c9LLO\nh\u00e9\nab/2\n[4:008]\n",
+    "note": "`&str` / `&'static str` parameters, results and struct fields, `.to_string()` on what comes back, and a generic building an f-string cross a module boundary through an interface (format 16) exactly as through source"
+  },
+  {
+    "name": "v04-fstring-expressions",
+    "source": "struct P {\n    x: u64,\n    y: u64\n}\nfn main() {\n    a := 3;\n    b := 4;\n    xs := u64[1, 2, 3];\n    name: &str = \"grail\";\n    p := P { x: 1, y: 2 };\n    s: string = f\"a={a}, sum={a + b}, len={xs.len()}, first={xs[0]}, name={name}\";\n    println(s);\n    println(f\"p=({p.x}, {p.y}) pick={if a > 2 { \"big\" } else { \"small\" }} all={xs}\");\n    println(f\"{name}\");\n    println(f\"{name}!\");\n    empty := f\"\";\n    println(empty.len());\n}\n",
+    "stdout": "a=3, sum=7, len=3, first=1, name=grail\np=(1, 2) pick=big all=[1, 2, 3]\ngrail\ngrail!\n0\n",
+    "note": "`f\"...\"` holes are any expression (arithmetic, calls, indexing, fields, `if`), each compiled in scope; the result is an owned `string`, and a binding read in one f-string stays readable in the next"
+  },
+  {
+    "name": "v04-fstring-specs",
+    "source": "fn main() {\n    x: u64 = 255;\n    b := 5;\n    pi := 3.14159;\n    name: &str = \"ab\";\n    neg: i8 = -1;\n    println(f\"hex={x:04x} HEX={x:X} bin={b:b} oct={x:o}\");\n    println(f\"pi={pi:.2} right=[{b:>4}] left=[{name:<4}] center=[{name:^6}] fill=[{b:*>3}] zero={b:03}\");\n    println(f\"{neg:x} {neg}\");\n}\n",
+    "stdout": "hex=00ff HEX=FF bin=101 oct=377\npi=3.14 right=[   5] left=[ab  ] center=[  ab  ] fill=[**5] zero=005\nff -1\n",
+    "note": "a hole's spec follows its first top-level `:`: width, fill, alignment, zero padding, precision and the integer radixes `x`, `X`, `b`, `o` (a negative value prints its two's-complement bits at its width)"
+  },
+  {
+    "name": "v04-fstring-nesting-and-escapes",
+    "source": "fn main() {\n    a := 1;\n    c: char = '}';\n    println(f\"nested {f\"inner {a + 1}\"} quoted {\"q}\"} brace {c == '}'}\");\n    println(f\"braces {{literal}} and {{{a}}}\");\n    println(f\"esc \\\"q\\\" \\u{e9} tab[\\t]\");\n    println(f\"path {std_len(\"abc\")}\");\n}\nfn std_len(s: &str) -> u64 {\n    return s.len();\n}\n",
+    "stdout": "nested inner 2 quoted q} brace true\nbraces {literal} and {1}\nesc \"q\" \u00e9 tab[\t]\npath 3\n",
+    "note": "a hole may hold strings, character literals and another f-string whose quotes and braces do not end it; `{{` / `}}` are literal braces and escapes decode as in any string"
+  },
+  {
+    "name": "v04-fstring-autolinks-hole-methods",
+    "source": "fn main() {\n    t: &str = \"  padded  \";\n    xs := u64[3, 1, 2];\n    println(f\"[{t.trim()}] {xs.iter().count()}\");\n}\n",
+    "stdout": "[padded] 3\n",
+    "note": "a method called only inside a hole still links its module (`trim` -> strings, `iter` -> iter): the pre-scanners read f-string holes as code"
+  },
+  {
+    "name": "v04-fstring-closure-captures-holes",
+    "source": "fn apply(f: Fn(u64) -> string, v: u64) -> string {\n    return f(v);\n}\nfn main() {\n    tag := 7;\n    f := |v: u64| f\"{tag}:{v}\";\n    println(apply(f, 3));\n}\n",
+    "stdout": "7:3\n",
+    "note": "a closure captures the names its f-string holes read"
+  },
+  {
+    "name": "v04-fstring-legacy-format-kept",
+    "source": "fn main() {\n    x := 4;\n    name := \"n\";\n    println(format(\"{x}-{}\", 5));\n    println(format(\"{name}\"));\n    println(format(\"{name}\"));\n    println(\"{x}\");\n}\n",
+    "stdout": "4-5\nn\nn\n4\n",
+    "note": "the legacy `format(\"{x}\")` captures keep working until Phase 4 (and a capture is a use of its binding too)"
+  },
+  {
+    "name": "v04-fstring-empty-hole-refused",
+    "source": "fn main() {\n    println(f\"x={}\");\n}\n",
+    "reject": true,
+    "diagnostic": "an f-string hole needs an expression",
+    "note": "an empty hole has nothing to show"
+  },
+  {
+    "name": "v04-fstring-blank-hole-refused",
+    "source": "fn main() {\n    println(f\"x={  }\");\n}\n",
+    "reject": true,
+    "diagnostic": "an f-string hole needs an expression",
+    "note": "a hole holding only spaces is empty too"
+  },
+  {
+    "name": "v04-fstring-lone-brace-refused",
+    "source": "fn main() {\n    println(f\"x=}\");\n}\n",
+    "reject": true,
+    "diagnostic": "unmatched brace",
+    "note": "a lone `}` is refused; `}}` is the literal brace"
+  },
+  {
+    "name": "v04-fstring-unclosed-refused",
+    "source": "fn main() {\n    a := 1;\n    println(f\"x={a\");\n}\n",
+    "reject": true,
+    "diagnostic": "unclosed f-string",
+    "note": "a hole that never closes leaves the f-string unclosed"
+  },
+  {
+    "name": "v04-fstring-raw-string-in-hole-refused",
+    "source": "fn main() {\n    println(f\"x={r\"a\"}\");\n}\n",
+    "reject": true,
+    "diagnostic": "an f-string hole cannot hold a raw string or a comment",
+    "note": "a raw string inside a hole is refused (the lexer cannot scan it there)"
+  },
+  {
+    "name": "v04-fstring-two-expressions-refused",
+    "source": "fn main() {\n    a := 1;\n    println(f\"x={a a}\");\n}\n",
+    "reject": true,
+    "diagnostic": "an f-string hole holds one expression",
+    "note": "a hole holds exactly one expression"
+  },
+  {
+    "name": "v04-fstring-radix-needs-integer",
+    "source": "fn main() {\n    a := 1.5;\n    println(f\"x={a:x}\");\n}\n",
+    "reject": true,
+    "diagnostic": "need an integer argument",
+    "note": "the radix specs need an integer"
   },
   {
     "name": "v04-1d1-defer-lifo-interleaves-drops",

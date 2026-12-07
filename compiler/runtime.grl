@@ -520,6 +520,11 @@ fn rt_fail_body(kind: u64, a: u64, b: u64, buf: u64, n: u64) -> u64 {
         at = rt_fail_put(buf, at, b" is not ");
         at = rt_fail_num(buf, at, b);
         at = rt_fail_put(buf, at, b"-byte aligned (load_aligned/store_aligned)");
+    } else if kind == 21 {
+        // rt_str_slice_into: `a` is the offending end of a `&str` slice.
+        at = rt_fail_put(buf, at, b"byte index ");
+        at = rt_fail_num(buf, at, a);
+        at = rt_fail_put(buf, at, b" is not a char boundary of the string slice");
     } else {
         at = rt_fail_put(buf, at, b"the program aborted");
     }
@@ -2477,6 +2482,28 @@ fn rt_slice_into(s: u64, a: u64, b: u64, dst: u64) -> u64 {
         rt_fail(7, a, b);
     }
     raw_store(dst, wrapping_add(raw_load(s), a));
+    raw_store(dst + 8, b - a);
+    return dst;
+}
+// `text[a..b]` on a `&str`: the byte range of rt_slice_into, which must also start and end on
+// character boundaries, so the slice is text as well (a continuation byte is 10xxxxxx).
+fn rt_str_slice_into(s: u64, a: u64, b: u64, dst: u64) -> u64 {
+    n := raw_load(wrapping_add(s, 8));
+    if (b < a) + (n < b) {
+        rt_fail(7, a, b);
+    }
+    data := raw_load(s);
+    if a < n {
+        if (raw_byte(wrapping_add(data, a)) & 192) == 128 {
+            rt_fail(21, a, b);
+        }
+    }
+    if b < n {
+        if (raw_byte(wrapping_add(data, b)) & 192) == 128 {
+            rt_fail(21, b, a);
+        }
+    }
+    raw_store(dst, wrapping_add(data, a));
     raw_store(dst + 8, b - a);
     return dst;
 }
@@ -9476,6 +9503,42 @@ fn rt_fmt_num(acc: u64, v: u64) -> u64 {
     }
     if k == 1 {
         raw_putbyte(base, 48 + r);
+    }
+    raw_store(acc + 8, have + n);
+    return 0;
+}
+// `{:x}` / `{:X}` / `{:b}` / `{:o}`: v in `base` (16, 2 or 8). The low byte of `flags` is the value's
+// width in bits - a negative value prints its two's-complement bits at that width, as Rust does -
+// and 256 asks for uppercase hex digits.
+fn rt_fmt_radix(acc: u64, v: u64, base: u64, flags: u64) -> u64 {
+    bits := flags & 255;
+    mut r = v;
+    if (bits != 0) & (bits < 64) {
+        r = r & ((1 << bits) - 1);
+    }
+    mut n = 1;
+    mut t = r / base;
+    while t != 0 {
+        n += 1;
+        t = t / base;
+    }
+    have := raw_load(acc + 8);
+    rt_reserveb(acc, have + n);
+    out := raw_load(acc) + have;
+    mut k = n;
+    while k != 0 {
+        q := r / base;
+        d := r - q * base;
+        mut ch = 48 + d;
+        if 9 < d {
+            ch = 87 + d;
+            if (flags & 256) != 0 {
+                ch = 55 + d;
+            }
+        }
+        raw_putbyte(out + k - 1, ch);
+        r = q;
+        k -= 1;
     }
     raw_store(acc + 8, have + n);
     return 0;

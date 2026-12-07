@@ -2,8 +2,9 @@ module lexer;
 
 // Stable token kinds: 0 EOF, 1 identifier (keywords included), 2 decimal
 // number, 3 string literal (including both quotes), 4 byte character literal, 5 float literal,
-// 6 byte char literal (b'a'), 7 byte string literal (b"..."). Single-byte punctuation
-// uses its ASCII byte value: (){}[]<>,:;=+-*%&^.!?
+// 6 byte char literal (b'a'), 7 byte string literal (b"..."), 8 f-string (f"...", the `f` and both
+// quotes included; fstring_end). Single-byte punctuation uses its ASCII byte value:
+// (){}[]<>,:;=+-*%&^.!?
 // Multibyte punctuation: 256 ->, 257 =>, 258 ==, 259 !=, 260 ::, 261 :=, 262 +=, 263 -=,
 // 264 *=, 265 /=, 266 %=, 267 **, 268 **=, 269 <=, 270 >=, 273 &&, 274 ||, 275 ^=, 276 ??,
 // 277 &=, 278 |=. (271/272, `<<` and `>>`, are read from two adjacent `<`/`>` tokens.)
@@ -151,7 +152,7 @@ pub fn vecs_methods() -> string[] {
     return string["all", "any", "binary_search", "contains", "count", "dedup", "filter", "filter_map", "find", "first", "flat_map", "fold", "for_each", "get", "insert_sorted", "into_iter", "is_sorted", "last", "map", "max", "max_by_key", "max_index", "min", "min_by_key", "min_index", "position", "reduce", "sort", "sort_by", "sort_by_key", "sum"];
 }
 pub fn strings_methods() -> string[] {
-    return string["char_count", "char_indices", "chars", "chunks", "find", "is_char_boundary", "is_utf8", "join", "join_with", "lines", "parse_f64", "parse_i64", "parse_u64", "slice_chars", "split", "split_owned", "split_whitespace", "to_text_lossy", "trim", "trim_end", "trim_start", "utf8_error", "windows"];
+    return string["char_count", "char_indices", "chars", "chunks", "find", "is_char_boundary", "is_utf8", "join", "join_with", "lines", "parse_f64", "parse_i64", "parse_u64", "slice_chars", "split", "split_owned", "split_whitespace", "to_str", "to_text_lossy", "trim", "trim_end", "trim_start", "utf8_error", "windows"];
 }
 // The parallel methods `pool` defines (`xs.par_map(f)`): a source that calls one links `pool`.
 pub fn pool_methods() -> string[] {
@@ -173,6 +174,26 @@ pub fn qualified_names<a>(text: &a [u8]) -> u8[][] {
             while (i < n) && (text[i] != 10) {
                 i += 1;
             }
+            continue;
+        }
+        if (ch == 34) && fstring_quote(text, i) {
+            // An f-string's holes are code: scan them (fstring_code), not the text around them.
+            mut bad = 0;
+            fend := fstring_end(text, i - 1, &mut bad);
+            holes := fstring_code(text, i - 1, fend);
+            inner := qualified_names(&holes);
+            for q in inner.len() {
+                mut seen = false;
+                for k in out.len() {
+                    if out[k] == inner[q] {
+                        seen = true;
+                    }
+                }
+                if !seen {
+                    out.push(inner[q].copy());
+                }
+            }
+            i = fend;
             continue;
         }
         if ch == 34 {
@@ -279,6 +300,17 @@ pub fn writes_map<a>(text: &a [u8]) -> bool {
             }
             continue;
         }
+        if (ch == 34) && fstring_quote(text, i) {
+            // An f-string's holes are code: scan them (fstring_code), not the text around them.
+            mut bad = 0;
+            fend := fstring_end(text, i - 1, &mut bad);
+            holes := fstring_code(text, i - 1, fend);
+            if writes_map(&holes) {
+                return true;
+            }
+            i = fend;
+            continue;
+        }
         if ch == 34 {
             i += 1;
             while (i < n) && (text[i] != 34) {
@@ -317,6 +349,17 @@ pub fn calls_any<a, b>(text: &a [u8], names: &b [string]) -> bool {
             while (i < n) && (text[i] != 10) {
                 i += 1;
             }
+            continue;
+        }
+        if (text[i] == 34) && fstring_quote(text, i) {
+            // An f-string's holes are code: scan them (fstring_code), not the text around them.
+            mut bad = 0;
+            fend := fstring_end(text, i - 1, &mut bad);
+            holes := fstring_code(text, i - 1, fend);
+            if calls_any(&holes, names) {
+                return true;
+            }
+            i = fend;
             continue;
         }
         if text[i] == 34 {
@@ -402,6 +445,17 @@ pub fn uses_range_expr<a>(text: &a [u8]) -> bool {
             }
             continue;
         }
+        if (ch == 34) && fstring_quote(text, i) {
+            // An f-string's holes are code: scan them (fstring_code), not the text around them.
+            mut bad = 0;
+            fend := fstring_end(text, i - 1, &mut bad);
+            holes := fstring_code(text, i - 1, fend);
+            if uses_range_expr(&holes) {
+                return true;
+            }
+            i = fend;
+            continue;
+        }
         if ch == 34 {
             i += 1;
             while (i < n) && (text[i] != 34) {
@@ -429,6 +483,181 @@ pub fn uses_range_expr<a>(text: &a [u8]) -> bool {
     return false;
 }
 
+// ---- f-strings ----------------------------------------------------------------------------------
+// `f"id={id}, x={x:04x}"` (grail-0.4.0-spec.md, 1.4) is one token of kind 8: the `f`, both quotes
+// and everything between. The parser splits it into literal runs and holes (native.grl
+// fstring_lit); this scanner only finds where it ends. In the literal text a backslash protects the
+// next byte and `{{` / `}}` are escaped braces; `{` opens a hole, which is code: braces nest, and a
+// string, a character literal or another f-string inside it is skipped whole, so `{s == "}"}` and
+// `{c == '}'}` close where a reader expects. A raw string or a comment (`//`, `/*`) inside a hole is
+// refused (`bad` 993): neither can be scanned without the parser. `bad` is 995 for a raw control byte in the
+// literal text and 996 when the f-string never closes; it is left alone otherwise.
+pub fn fstring_end<a>(source: &a [u8], open: u64, bad: (&mut u64)) -> u64 {
+    size := source.len();
+    mut i = open + 2;
+    while i < size {
+        b := source[i];
+        if b == 34 {
+            return i + 1;
+        }
+        if b == 92 {
+            i = i + 2;
+            continue;
+        }
+        if (b == 123) && (i + 1 < size) && (source[i + 1] == 123) {
+            i = i + 2;
+            continue;
+        }
+        if b == 123 {
+            i = fstring_hole_end(source, i, bad);
+            if *bad != 0 {
+                return i;
+            }
+            continue;
+        }
+        if (b < 32) && (b != 10) && (b != 13) {
+            *bad = 995;
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    *bad = 996;
+    return size;
+}
+// From the `{` that opens a hole at `open`: the offset just past its matching `}`.
+pub fn fstring_hole_end<a>(source: &a [u8], open: u64, bad: (&mut u64)) -> u64 {
+    size := source.len();
+    mut depth = 0;
+    mut i = open;
+    while i < size {
+        b := source[i];
+        if b == 123 {
+            depth = depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if b == 125 {
+            depth = depth - 1;
+            i = i + 1;
+            if depth == 0 {
+                return i;
+            }
+            continue;
+        }
+        if (b == 47) && (i + 1 < size) && ((source[i + 1] == 47) || (source[i + 1] == 42)) {
+            *bad = 993;
+            return i;
+        }
+        // An identifier is read whole, so `f"`, `b"` and `r"` are prefixes only at its start.
+        if letter(u64(b)) || digit(u64(b)) {
+            start := i;
+            while (i < size) && (letter(u64(source[i])) || digit(u64(source[i]))) {
+                i = i + 1;
+            }
+            if (i < size) && (i == start + 1) && (source[i] == 34) && (b == 102) {
+                i = fstring_end(source, start, bad);
+                if *bad != 0 {
+                    return i;
+                }
+                continue;
+            }
+            raw_prefix := ((i == start + 1) && (b == 114)) || ((i == start + 2) && (b == 98) && (source[start + 1] == 114));
+            if raw_prefix && (i < size) && ((source[i] == 34) || (source[i] == 35)) {
+                *bad = 993;
+                return start;
+            }
+            continue;
+        }
+        if b == 34 {
+            i = i + 1;
+            mut closed = false;
+            while i < size {
+                if source[i] == 92 {
+                    i = i + 2;
+                    continue;
+                }
+                if source[i] == 34 {
+                    i = i + 1;
+                    closed = true;
+                    break;
+                }
+                i = i + 1;
+            }
+            if !closed {
+                *bad = 996;
+                return size;
+            }
+            continue;
+        }
+        if b == 39 {
+            // A character literal: `'x'`, `'\n'`, `'\u{e9}'` or one multi-byte character.
+            mut j = i + 1;
+            if (j < size) && (source[j] == 92) {
+                j = j + 2;
+                while (j < size) && (source[j] != 39) && (source[j] != 10) && (j < i + 12) {
+                    j = j + 1;
+                }
+            } else if j < size {
+                j = j + 1;
+                while (j < size) && ((source[j] & 192) == 128) {
+                    j = j + 1;
+                }
+            }
+            if (j < size) && (source[j] == 39) {
+                i = j + 1;
+                continue;
+            }
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    *bad = 996;
+    return size;
+}
+// A copy of an f-string token's holes as code, for the source pre-scanners below: the literal text
+// and the quotes become spaces (`{{` / `}}` too), so a method called inside a hole still links its
+// module (`f"{xs.iter().count()}"` links `iter`) while the text around it says nothing.
+pub fn fstring_code<a>(source: &a [u8], open: u64, end: u64) -> u8[] {
+    mut out = u8[];
+    mut i = open;
+    while i < end {
+        out.push(32);
+        i = i + 1;
+    }
+    mut bad = 0;
+    i = open + 2;
+    while (i + 1 < end) && (bad == 0) {
+        b := source[i];
+        if b == 92 {
+            i = i + 2;
+            continue;
+        }
+        if (b == 123) && (source[i + 1] == 123) {
+            i = i + 2;
+            continue;
+        }
+        if b == 123 {
+            stop := fstring_hole_end(source, i, &mut bad);
+            mut k = i + 1;
+            while (k + 1 < stop) && (k < end) {
+                out[k - open] = source[k];
+                k = k + 1;
+            }
+            i = stop;
+            continue;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Whether the `"` at `i` opens an f-string: an `f` written right before it that is a word of its own.
+pub fn fstring_quote<a>(text: &a [u8], i: u64) -> bool {
+    if (i == 0) || (text[i - 1] != 102) {
+        return false;
+    }
+    return (i == 1) || !(letter(u64(text[i - 2])) || digit(u64(text[i - 2])));
+}
 // This is the seed's lexical boundary scanner, not string decoding: a
 // backslash protects the following byte, including a quote or backslash.
 // Escape validity and decoded UTF-8 validity belong to the literal parser.
@@ -641,6 +870,17 @@ pub fn tokenize<a>(source: &a [u8]) -> Token[] {
             if form != 1 {
                 kind = 998;
                 if form == 0 {
+                    i = size;
+                }
+            }
+        // f"...": an interpolated string (token kind 8), scanned whole by fstring_end.
+        } else if (c == 102) && (i + 1 < size) && (source[i + 1] == 34) {
+            mut bad = 0;
+            i = fstring_end(source, start, &mut bad);
+            kind = 8;
+            if bad != 0 {
+                kind = bad;
+                if bad == 996 {
                     i = size;
                 }
             }
