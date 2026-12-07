@@ -106,6 +106,9 @@ struct Decl {
     discs: u64[],
     // 1 when a typed enum's discriminants are exactly 0..count-1.
     dense: u64,
+    // 1 for `distinct Name = T;`: a nominal newtype with one field `0` of the underlying type T
+    // (grail-0.4.0-spec.md, 3.8). Its values are type kind 39, laid out and passed as T.
+    is_distinct: u64,
     regions: u64,
     types: u64,
     success: u64,
@@ -271,7 +274,11 @@ struct Interface {
     assoc: u8[][],
     assoc_bounds: u64[][],
     // `interface B: A + C`: interfaces every implementation of this one also implements.
-    supers: u64[]
+    supers: u64[],
+    // `interface Add<Rhs = Self>`: the interface's own type parameters, type parameters 1.. of
+    // every method (after Self), and each one's default (a type that may name Self), or NO_TYPE.
+    params: u8[][],
+    param_defaults: u64[]
 }
 struct Implementation {
     contract: u64,
@@ -283,7 +290,9 @@ struct Implementation {
     pos: u64,
     // `type Item = u64;`: the associated types it gives, by name.
     assoc_names: u8[][],
-    assoc_types: u64[]
+    assoc_types: u64[],
+    // `impl ops::Mul<f32> for Vec3`: the interface's type arguments, defaults filled in.
+    args: u64[]
 }
 struct Closure {
     decl: u64,
@@ -1076,6 +1085,10 @@ struct C {
     vtables: u64[],
     dyn_ifaces: u64[],
     headers_complete: u64,
+    // The value a synthetic PRE_VALUE_TOKEN stands for (compound_user_assignment): `x += y` on a
+    // user type compiles `x = <x + y>;` with the sum already computed.
+    pre_t: u64,
+    pre_ty: u64,
     resources: Resource[],
     loopmark: u64,
     // The result type of the function whose body is being compiled, or NO_TYPE before any signature
@@ -1205,6 +1218,8 @@ struct C {
     // The built-in `Drop` interface (`builtin_drop_interface`) and how many `impl Drop`s are generic
     // (an implementation no declaration's `drop` bit can answer for).
     drop_iface: u64,
+    // `.builtin::Ordinal` (lib/bitset.grl): every payload-free enum of at most 64 variants has it.
+    ordinal_iface: u64,
     drop_generic: u64,
     // Every type a drop call names. emit_drops emits a helper for each of these as well as for every
     // interned type, so a reference can never outrun its definition.
@@ -6225,6 +6240,13 @@ fn type_is_copy<a>(c: (&a mut C), ty: u64, depth: u64) -> bool {
     }
     t := base_type(&mut c, ty);
     k := ty_kind(&mut c, t);
+    // A `distinct` type copies as its underlying type does, unless it was declared `@move`.
+    if k == 39 {
+        if c.decls[ty_mode(&mut c, t)].is_move != 0 {
+            return false;
+        }
+        return type_is_copy(&mut c, ty_arg(&mut c, t), depth + 1);
+    }
     if (k == 1) || (k == 2) || (k == 12) || (k == 17) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
         || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 34) || (k == 36) {
         return true;
@@ -8523,6 +8545,18 @@ fn iface_spellable<a>(c: (&a mut C), ty: u64) -> bool {
 fn type_key<a>(c: (&a mut C), out: (&a mut u8[]), ty: u64, depth: u64) -> unit {
     k := ty_kind(&mut c, ty);
     mode := ty_mode(&mut c, ty);
+    // A distinct type's mode is its declaration's position in this run's table: the key spells the
+    // declaration by name instead, then the underlying type.
+    if k == 39 {
+        push_bytes(&mut out, "(39:0 ");
+        push_bytes(&mut out, c.decls[mode].module);
+        push_bytes(&mut out, "::");
+        push_bytes(&mut out, c.decls[mode].name);
+        out.push(32);
+        type_key(&mut c, &mut out, ty_arg(&mut c, ty), depth + 1);
+        out.push(41);
+        return ();
+    }
     out.push(40);
     decimal(&mut out, k);
     out.push(58);
@@ -13914,6 +13948,38 @@ fn fail_literal<a>(c: (&a mut C), at: u64, kind: u64) -> unit {
     fail(&mut c, msg);
     return ();
 }
+// `<<=` and `>>=` reach the parser as one token each (279, 280): the lexer reads `<` then `<=`
+// (`>` then `>=`), and the two are joined here when nothing stands between them.
+fn merge_shift_assign(toks: lexer::Token[]) -> lexer::Token[] {
+    mut found = false;
+    for i in toks.len() {
+        if (i + 1 < toks.len()) && (((toks[i].kind == 60) && (toks[i + 1].kind == 269)) || ((toks[i].kind == 62) && (toks[i + 1].kind == 270)))
+            && (toks[i].end == toks[i + 1].start) {
+            found = true;
+        }
+    }
+    if !found {
+        return toks;
+    }
+    mut out = lexer::Token[];
+    mut i = 0;
+    while i < toks.len() {
+        k := toks[i].kind;
+        if (i + 1 < toks.len()) && (((k == 60) && (toks[i + 1].kind == 269)) || ((k == 62) && (toks[i + 1].kind == 270)))
+            && (toks[i].end == toks[i + 1].start) {
+            mut merged = 279;
+            if k == 62 {
+                merged = 280;
+            }
+            out.push(lexer::Token { kind: merged, start: toks[i].start, end: toks[i + 1].end, line: toks[i].line, col: toks[i].col });
+            i += 2;
+            continue;
+        }
+        out.push(lexer::Token { kind: k, start: toks[i].start, end: toks[i].end, line: toks[i].line, col: toks[i].col });
+        i += 1;
+    }
+    return out;
+}
 fn load_file<a>(c: (&a mut C), index: u64) -> unit {
     // A generic body an interface carried is a file like any other from here on: it has its own
     // token stream and its own diagnostics, it just did not come from the command line.
@@ -13993,7 +14059,7 @@ fn load_file<a>(c: (&a mut C), index: u64) -> unit {
         }
     }
     mut src_text = src;
-    toks := lexer::tokenize(src_text);
+    toks := merge_shift_assign(lexer::tokenize(src_text));
     exchange(&mut c.toks, toks);
     exchange(&mut c.src, src_text);
     exchange(&mut c.pos, 0);
@@ -15536,6 +15602,8 @@ fn ensure_interface<a>(c: (&a mut C), module: u8[], name: u8[]) -> u64 {
                 assoc: u8[][],
                 assoc_bounds: u64[][],
                 supers: u64[],
+                params: u8[][],
+                param_defaults: u64[],
             }
         );
     return c.interfaces.len();
@@ -15613,6 +15681,113 @@ fn builtin_drop_interface<a>(c: (&a mut C)) -> unit {
     item.default_files.push(0);
     return ();
 }
+// `.builtin::Ordinal { fn ordinal(self: Self) -> u64; }`: written `E: Ordinal` in a bound. No
+// program implements it: every enum whose variants carry nothing, 64 of them at most, satisfies it
+// (satisfies_interface), and `e.ordinal()` is the variant's index, read in line (emit_resolved_call).
+fn builtin_ordinal_interface<a>(c: (&a mut C)) -> unit {
+    id := ensure_interface(&mut c, copy_bytes(".builtin"), copy_bytes("Ordinal"));
+    proof := intern(&mut c, 15, id);
+    mut proofs = u64[];
+    proofs.push(proof);
+    self := intern_args(&mut c, 9, 0, 0, u64[], proofs);
+    first := c.params.len();
+    c.params.push(self);
+    method_module := private_module(".interface_", id);
+    mut bounds = u64[0];
+    mut requirements = u64[][];
+    requirements.push(u64[id]);
+    exchange(&mut c.ordinal_iface, id);
+    c
+        .funcs
+        .push(
+            Func {
+                module: method_module,
+                name: copy_bytes("ordinal"),
+                public: 1,
+                home: copy_bytes(".builtin"),
+                first: first,
+                count: 1,
+                ret: 0,
+                types: 1,
+                regions: 0,
+                file: 0,
+                pos: 0,
+                raw: 0,
+                unsafe_fn: 0,
+                bounds: bounds,
+                constraints: requirements,
+                contract: id,
+                owner: 0,
+                ext: 0,
+                symbol: u8[],
+                body: u8[],
+                ppreds: Pred[],
+                rpred: no_pred(),
+                pnames: u8[][],
+                pdefaults: Pred[],
+                strict: 0,
+                no_alloc: 0,
+                no_panic: 0,
+                no_block: 0,
+            }
+        );
+    index := c.funcs.len() - 1;
+    item := &mut c.interfaces[id - 1];
+    exchange(&mut item.defined, 1);
+    exchange(&mut item.public, 1);
+    item.methods.push(index);
+    item.defaults.push(0);
+    item.default_files.push(0);
+    return ();
+}
+// The question ordinal_ok answers, asked without refusing anything.
+fn ordinal_plain_enum<a>(c: (&a mut C), ty: u64) -> bool {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) {
+        return false;
+    }
+    d := ty_arg(&mut c, ty);
+    if (c.decls[d].is_enum == 0) || (c.decls[d].is_error != 0) || (c.decls[d].count > 64) {
+        return false;
+    }
+    for i in c.decls[d].count {
+        if field_type(&mut c, ty, i) != 1 {
+            return false;
+        }
+    }
+    return true;
+}
+// Whether `ty` satisfies `.builtin::Ordinal`: an enum whose variants carry nothing, at most 64 of
+// them. An enum that is neither is refused here with the reason, since no implementation can fix it.
+fn ordinal_ok<a>(c: (&a mut C), ty: u64) -> bool {
+    if (ty == 0) || !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) {
+        return false;
+    }
+    d := ty_arg(&mut c, ty);
+    if (c.decls[d].is_enum == 0) || (c.decls[d].is_error != 0) {
+        return false;
+    }
+    name := c.decls[d].name.copy();
+    count := c.decls[d].count;
+    if count > 64 {
+        mut msg = copy_bytes("enum `");
+        push_bytes(&mut msg, name);
+        push_bytes(&mut msg, "` has ");
+        decimal(&mut msg, count);
+        push_bytes(&mut msg, " variants: `Ordinal` (and so `BitSet`) takes an enum of at most 64");
+        fail(&mut c, msg);
+    }
+    for i in count {
+        if field_type(&mut c, ty, i) != 1 {
+            mut msg = copy_bytes("enum `");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, "` is not `Ordinal`: its variant `");
+            push_bytes(&mut msg, c.fields[c.decls[d].first + i].name);
+            push_bytes(&mut msg, "` carries a payload, and `Ordinal` takes an enum whose variants carry nothing");
+            fail(&mut c, msg);
+        }
+    }
+    return true;
+}
 fn base_type<a>(c: (&a mut C), ty: u64) -> u64 {
     mut out = ty;
     while ty_kind(&mut c, out) == 10 {
@@ -15621,21 +15796,54 @@ fn base_type<a>(c: (&a mut C), ty: u64) -> u64 {
     return out;
 }
 fn find_implementation<a>(c: (&a mut C), contract: u64, ty: u64) -> u64 {
+    return find_implementation_args(&mut c, contract, ty, u64[]);
+}
+// The implementation of `contract` for `ty` with the interface arguments `args` (`impl Mul<f32>
+// for Vec3` is `(Vec3, [f32])`); empty `args` stands for the interface's defaults bound to `ty`.
+fn find_implementation_args<a>(c: (&a mut C), contract: u64, ty: u64, args: u64[]) -> u64 {
     actual := base_type(&mut c, ty);
+    nparams := c.interfaces[contract - 1].params.len();
+    mut wanted = u64[];
+    if nparams != 0 {
+        if args.len() == nparams {
+            for k in args.len() {
+                wanted.push(base_type(&mut c, args[k]));
+            }
+        } else {
+            wanted = iface_default_args(&mut c, contract, actual);
+        }
+    }
     for i in c.implementations.len() {
         item := &c.implementations[i];
         id := item.contract;
         other := item.ty;
         if id == contract {
-            if same_type(&mut c, actual, other) != 0 {
-                return i + 1;
-            }
+            mut bindings = u64[];
+            mut fits = same_type(&mut c, actual, other) != 0;
             // `impl<T: B> I for X<T>` answers for every X<U> with U satisfying B.
-            if impl_record(&mut c, generic_impl_key(i + 1)) != 0 {
-                bindings := impl_bindings(&mut c, i + 1, actual);
-                if bindings.len() != 0 {
-                    return i + 1;
+            if !fits && (impl_record(&mut c, generic_impl_key(i + 1)) != 0) {
+                bindings = impl_bindings(&mut c, i + 1, actual);
+                fits = bindings.len() != 0;
+            }
+            if fits && (nparams != 0) {
+                given := copy_numbers(&c.implementations[i].args);
+                if given.len() != nparams {
+                    fits = false;
                 }
+                mut k = 0;
+                while fits && (k < nparams) {
+                    mut g = given[k];
+                    if bindings.len() != 0 {
+                        g = bind_types(&mut c, g, &bindings);
+                    }
+                    if same_type(&mut c, g, wanted[k]) == 0 {
+                        fits = false;
+                    }
+                    k += 1;
+                }
+            }
+            if fits {
+                return i + 1;
             }
         }
     }
@@ -15891,7 +16099,65 @@ fn satisfies_interface<a>(c: (&a mut C), ty: u64, contract: u64) -> bool {
     if c.headers_complete == 0 {
         return true;
     }
+    if (contract == c.ordinal_iface) && (contract != 0) {
+        return ordinal_ok(&mut c, actual);
+    }
     return find_implementation(&mut c, contract, actual) != 0;
+}
+// A function's interface constraints for a call with type arguments `map`. A method of an interface
+// with parameters (`Mul<Rhs>`) needs Self to implement the interface *with the call's arguments*
+// (`impl Mul<f32> for Vec3`), which the plain per-argument check cannot say: that one is checked
+// here and left out of the sets.
+fn iface_method_constraints<a, b>(c: (&a mut C), index: u64, map: (&b u64[])) -> u64[][] {
+    mut sets = function_constraints(&c, index);
+    contract := c.funcs[index].contract;
+    if (contract == 0) || (sets.len() == 0) {
+        return sets;
+    }
+    np := c.interfaces[contract - 1].params.len();
+    if (np == 0) || (map.len() < np + 1) {
+        return sets;
+    }
+    mut kept = u64[];
+    for j in sets[0].len() {
+        if sets[0][j] != contract {
+            kept.push(sets[0][j]);
+        }
+    }
+    sets[0] = kept;
+    if (c.validating != 0) || (c.headers_complete == 0) || (map[0] == NO_TYPE) {
+        return sets;
+    }
+    self_ty := base_type(&mut c, map[0]);
+    sk := ty_kind(&mut c, self_ty);
+    if (sk == 9) || (sk == 30) || (sk == 33) || (sk == 35) {
+        if !satisfies_interface(&mut c, self_ty, contract) {
+            fail(&mut c, "type does not satisfy the interface bound of this method");
+        }
+        return sets;
+    }
+    mut args = u64[];
+    for k in np {
+        args.push(map[k + 1]);
+    }
+    if find_implementation_args(&mut c, contract, self_ty, copy_numbers(&args)) == 0 {
+        mut msg = copy_bytes("no implementation of `");
+        push_bytes(&mut msg, c.interfaces[contract - 1].module);
+        push_bytes(&mut msg, "::");
+        push_bytes(&mut msg, c.interfaces[contract - 1].name);
+        push_bytes(&mut msg, "<");
+        for k in np {
+            if k != 0 {
+                push_bytes(&mut msg, ", ");
+            }
+            push_bytes(&mut msg, source_type_name(&mut c, args[k]));
+        }
+        push_bytes(&mut msg, ">` for `");
+        push_bytes(&mut msg, source_type_name(&mut c, self_ty));
+        push_bytes(&mut msg, "`");
+        fail(&mut c, msg);
+    }
+    return sets;
 }
 fn require_interfaces<a, b, d>(c: (&a mut C), arguments: (&b u64[]), sets: (&d u64[][])) -> unit {
     if arguments.len() != sets.len() {
@@ -16044,6 +16310,12 @@ fn lifetime_parameters<a>(c: (&a mut C)) -> unit {
                 }
                 mut bounds = 0;
                 mut requirements = u64[];
+                // The parameter is in scope in its own bounds (`T: Add<Output = T>`): a placeholder
+                // entry, replaced once its bounds are read.
+                own_index := c.tnames.len();
+                c.tnames.push(n.copy());
+                c.type_bounds.push(0);
+                c.type_interfaces.push(u64[]);
                 if eat(&mut c, ":") {
                     while true {
                         // `F: FnMut(T) -> U`: a callable bound, the closure type it names.
@@ -16072,6 +16344,16 @@ fn lifetime_parameters<a>(c: (&a mut C)) -> unit {
                         }
                         if same(constraint, "Owned") & !is(&mut c, "::") {
                             bit = 8;
+                        }
+                        if same(constraint, "Ordinal") && !is(&mut c, "::") && (c.ordinal_iface != 0) {
+                            here := module_copy(&mut c);
+                            if (find_interface(&c, here, "Ordinal") == 0) && (resolve_import_full(&mut c, constraint).found == 0) {
+                                requirements.push(c.ordinal_iface);
+                                if !eat(&mut c, "+") {
+                                    break;
+                                }
+                                continue;
+                            }
                         }
                         if bit == 0 {
                             mut m = module_copy(&mut c);
@@ -16106,6 +16388,9 @@ fn lifetime_parameters<a>(c: (&a mut C)) -> unit {
                             if eat(&mut c, "<") {
                                 while true {
                                     assoc_name := ident(&mut c);
+                                    if !is(&mut c, "=") {
+                                        fail(&mut c, "a bound fixes an interface's associated types (`ops::Add<Output = T>`); its type parameters take their defaults");
+                                    }
                                     expect(&mut c, "=");
                                     fixed := parse_type(&mut c);
                                     assoc := copy_names(&c.interfaces[id - 1].assoc);
@@ -16122,7 +16407,7 @@ fn lifetime_parameters<a>(c: (&a mut C)) -> unit {
                                         fail(&mut c, "the interface has no associated type of that name");
                                     }
                                     if index != 18446744073709551615 {
-                                        param := c.tnames.len();
+                                        param := own_index;
                                         c.assoc_eqs.push(param);
                                         c.assoc_eqs.push(id * 1024 + index);
                                         c.assoc_eqs.push(fixed);
@@ -16144,9 +16429,27 @@ fn lifetime_parameters<a>(c: (&a mut C)) -> unit {
                         }
                     }
                 }
+                c.tnames.pop()!;
+                c.type_bounds.pop()!;
+                c.type_interfaces.pop()!;
                 c.tnames.push(n);
                 c.type_bounds.push(bounds);
-                c.type_interfaces.push(requirements);
+                c.type_interfaces.push(copy_numbers(&requirements));
+                // `T: Add<Output = T>` read `T` before its bounds were known: the fixed type is the
+                // parameter itself, with the proofs it now carries.
+                placeholder := intern_args(&mut c, 9, own_index, 0, u64[], u64[]);
+                for e in c.assoc_eqs.len() / 3 {
+                    if (c.assoc_eqs[3 * e] == own_index) && (c.assoc_eqs[3 * e + 2] == placeholder) {
+                        mut proofs = u64[];
+                        for q in requirements.len() {
+                            if requirements[q] < CALLABLE_PENDING {
+                                proofs.push(intern(&mut c, 15, requirements[q]));
+                            }
+                        }
+                        whole := intern_args(&mut c, 9, own_index, bounds, u64[], proofs);
+                        c.assoc_eqs[3 * e + 2] = whole;
+                    }
+                }
             } else {
                 if c.tnames.len() != 0 {
                     fail(&mut c, "lifetimes must precede type parameters");
@@ -16193,6 +16496,13 @@ fn nominal_type<a>(c: (&a mut C), d: u64) -> u64 {
     // inspected or dropped, only produced by C and handed back to C.
     if c.decls[d].opaque != 0 {
         return intern(&mut c, 23, d);
+    }
+    if c.decls[d].is_distinct != 0 {
+        if c.decls[d].count == 0 {
+            fail(&mut c, "this distinct type's underlying type is not read yet: declare it before the code that uses it");
+        }
+        under := c.fields[c.decls[d].first].ty;
+        return intern_full(&mut c, 39, under, d, u64[]);
     }
     decl := &c.decls[d];
     count := decl.regions;
@@ -16795,7 +17105,7 @@ fn assoc_type<a, b>(c: (&a mut C), base: u64, name: &b [u8]) -> u64 {
                         if found != NO_TYPE {
                             fail(&mut c, "ambiguous associated type: several bounds declare it");
                         }
-                        found = intern_full(&mut c, 30, b, id * 1024 + j, u64[]);
+                        found = intern_args(&mut c, 30, b, id * 1024 + j, u64[], projection_args(&mut c, id, b));
                     }
                 }
             }
@@ -16804,6 +17114,20 @@ fn assoc_type<a, b>(c: (&a mut C), base: u64, name: &b [u8]) -> u64 {
             fail(&mut c, "no associated type of that name in this parameter's bounds");
         }
         return found;
+    }
+    // Inside an implementation, `Self::Output` is the one this implementation gives, even when
+    // another implementation for the type (`Mul<f32>` beside `Mul<Vec3>`) gives another.
+    if c.current_impl != 0 {
+        here := c.current_impl - 1;
+        here_ty := c.implementations[here].ty;
+        if same_type(&mut c, here_ty, b) != 0 {
+            names := copy_names(&c.implementations[here].assoc_names);
+            for j in names.len() {
+                if same(names[j], name) {
+                    return c.implementations[here].assoc_types[j];
+                }
+            }
+        }
     }
     // A concrete base: the answer is the one type the implementation gives, or NO_TYPE. The id
     // carries "found" itself, so there is no second flag to forget.
@@ -16869,7 +17193,49 @@ fn require_assoc_eqs<a, b>(c: (&a mut C), index: u64, map: (&b u64[])) -> unit {
 }
 // The projection `base::(interface, index)` once `base` is bound: still a projection over a type
 // parameter, otherwise what `base`'s implementation of the interface gives.
+// The interface arguments a projection `T::Output` names when none are written: inside the
+// interface's own declaration its parameters (`Rhs`), elsewhere their defaults with Self bound to
+// `base` (a bound `T: Add` is `T: Add<T>`). Empty for an interface without parameters.
+fn projection_args<a>(c: (&a mut C), contract: u64, base: u64) -> u64[] {
+    n := c.interfaces[contract - 1].params.len();
+    mut out = u64[];
+    if n == 0 {
+        return out;
+    }
+    if (c.self_type != NO_TYPE) && (c.self_type == base) && (c.current_impl == 0) && (c.inherent == 0) {
+        for k in n {
+            out.push(intern_args(&mut c, 9, k + 1, 0, u64[], u64[]));
+        }
+        return out;
+    }
+    return iface_default_args(&mut c, contract, base);
+}
+// An interface's parameter defaults with Self bound to `ty`: the arguments an `impl I for T` or a
+// bound `T: I` that writes none stands for.
+fn iface_default_args<a>(c: (&a mut C), contract: u64, ty: u64) -> u64[] {
+    defaults := copy_numbers(&c.interfaces[contract - 1].param_defaults);
+    mut out = u64[];
+    mut map = u64[];
+    map.push(ty);
+    for k in defaults.len() {
+        if defaults[k] == NO_TYPE {
+            mut msg = copy_bytes("interface `");
+            push_bytes(&mut msg, c.interfaces[contract - 1].name);
+            push_bytes(&mut msg, "` needs its type arguments written: its parameter `");
+            push_bytes(&mut msg, c.interfaces[contract - 1].params[k]);
+            push_bytes(&mut msg, "` has no default");
+            fail(&mut c, msg);
+        }
+        out.push(bind_types(&mut c, defaults[k], &map));
+    }
+    return out;
+}
 fn project<a>(c: (&a mut C), base: u64, mode: u64) -> u64 {
+    return project_args(&mut c, base, mode, u64[], 0);
+}
+// `base::(interface, index)` for the implementation of the interface with arguments `args`
+// (`<Vec3 as Mul<f32>>::Output`); `given` 0 means the defaults.
+fn project_args<a>(c: (&a mut C), base: u64, mode: u64, args: u64[], given: u64) -> u64 {
     mut b = base_type(&mut c, base);
     // A borrowed interface object names the same `dyn` type its marker carries, so `Self::Item`
     // through a `&dyn I` resolves exactly as it does through an owned one.
@@ -16893,12 +17259,19 @@ fn project<a>(c: (&a mut C), base: u64, mode: u64) -> u64 {
             }
         }
     }
-    if (k == 9) || (k == 30) {
-        return intern_full(&mut c, 30, b, mode, u64[]);
-    }
     contract := mode / 1024;
     index := mode % 1024;
-    implementation := find_implementation(&mut c, contract, b);
+    mut iargs = copy_numbers(&args);
+    if (given == 0) && (c.interfaces[contract - 1].params.len() != 0) && (k != 9) && (k != 30) {
+        iargs = iface_default_args(&mut c, contract, b);
+    }
+    if (k == 9) || (k == 30) {
+        if (given == 0) && (c.interfaces[contract - 1].params.len() != 0) {
+            iargs = iface_default_args(&mut c, contract, b);
+        }
+        return intern_args(&mut c, 30, b, mode, u64[], iargs);
+    }
+    implementation := find_implementation_args(&mut c, contract, b, iargs);
     if implementation == 0 {
         fail(&mut c, "missing interface implementation for an associated type");
     }
@@ -16909,10 +17282,16 @@ fn project<a>(c: (&a mut C), base: u64, mode: u64) -> u64 {
     bindings := impl_bindings(&mut c, implementation, b);
     for j in names.len() {
         if same(names[j], name) {
+            mut out = types[j];
             if bindings.len() != 0 {
-                return bind_types(&mut c, types[j], &bindings);
+                out = bind_types(&mut c, types[j], &bindings);
             }
-            return types[j];
+            // `T: Add<Output = T>` in a specialisation: `a + b` is the bound parameter's own type
+            // (kind 10), as `T` is everywhere else in the body, not the type it stands for.
+            if (ty_kind(&mut c, base) == 10) && (same_type(&mut c, out, b) != 0) {
+                return base;
+            }
+            return out;
         }
     }
     fail(&mut c, "missing associated type in an interface implementation");
@@ -16974,7 +17353,12 @@ fn bind_types<a, b>(c: (&a mut C), ty: u64, map: (&b u64[])) -> u64 {
     }
     if k == 30 {
         base := bind_types(&mut c, arg, &map);
-        return project(&mut c, base, mode);
+        pargs := type_args(&mut c, ty);
+        mut bound_args = u64[];
+        for i in pargs.len() {
+            bound_args.push(bind_types(&mut c, pargs[i], &map));
+        }
+        return project_args(&mut c, base, mode, bound_args, 1);
     }
     if (k == 6) || (k == 27) || (k == 28) || (k == 7) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 29)
         || (k == 32) || (k == 34) || (k == 35) || (k == 36) || (k == 38) {
@@ -17316,6 +17700,10 @@ fn same_type<a>(c: (&a mut C), x: u64, y: u64) -> u64 {
         bm := ty_mode(&mut c, y);
         return (aa == bb) & (am == bm);
     }
+    // Two `distinct` types are one only when they are one declaration.
+    if a == 39 {
+        return u64(ty_mode(&mut c, x) == ty_mode(&mut c, y));
+    }
     return 1;
 }
 fn contains_borrow<a>(c: (&a mut C), ty: u64, depth: u64) -> bool {
@@ -17443,6 +17831,10 @@ fn source_type_name<a>(c: (&a mut C), ty: u64) -> u8[] {
     }
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
+    if k == 39 {
+        push_bytes(&mut out, c.decls[ty_mode(&mut c, ty)].name);
+        return out;
+    }
     if k == 36 {
         push_bytes(&mut out, simd_shape(&mut c, ty));
         return out;
@@ -17853,6 +18245,7 @@ fn tuple_decl<a>(c: (&a mut C), count: u64) -> u64 {
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
+                is_distinct: 0,
                 regions: 0,
                 types: count,
                 success: 0,
@@ -18599,6 +18992,7 @@ fn make_option_type<a>(c: (&a mut C), inner: u64) -> u64 {
             repr: NO_TYPE,
             discs: u64[],
             dense: 0,
+            is_distinct: 0,
             regions: 0,
             types: 1,
             success: 1,
@@ -18685,6 +19079,7 @@ fn make_inferred_result<a>(c: (&a mut C), ok_ty: u64) -> u64 {
             repr: NO_TYPE,
             discs: u64[],
             dense: 0,
+            is_distinct: 0,
             regions: 0,
             types: 2,
             success: 1,
@@ -19234,6 +19629,7 @@ fn make_union<a>(c: (&a mut C), args: u64[], success: u64, module: u8[], prefix:
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
+                    is_distinct: 0,
                     regions: 0,
                     types: args.len(),
                     success: success,
@@ -20326,6 +20722,180 @@ fn alias_declaration<a>(c: (&a mut C), pass: u64) -> unit {
     exchange(&mut entry.ty, ty);
     return ();
 }
+// `[pub] [@move] distinct Name = T;` (grail-0.4.0-spec.md, 3.8): a nominal type with the
+// representation of the number, bool or char T and none of its operators. `Name(x)` makes one from a
+// T, `.inner()` (or the cast named after T, `.u32()`) gives the T back, and `impl Name { .. }` and
+// `impl I for Name` give it methods and interfaces. The declaration is a one-field record whose
+// field `0` is T; its values are type kind 39 (argument T, mode the declaration), which the layout,
+// ABI and Copy helpers read as T (repr_ty) and the arithmetic and casts do not.
+fn distinct_declaration<a>(c: (&a mut C), pass: u64) -> unit {
+    expect(&mut c, "distinct");
+    at_name := c.pos;
+    name := ident(&mut c);
+    declared := position_text(&mut c, at_name);
+    module := module_copy(&mut c);
+    is_move := exchange(&mut c.move_pending, 0);
+    expect(&mut c, "=");
+    if pass == 1 {
+        refuse_duplicate_type(&mut c, "distinct type", module, name, at_name);
+        mut first = 0;
+        mut count = 0;
+        // A built-in underlying type is read now, so the type can be named in any order.
+        if distinct_scalar_ahead(&mut c) {
+            ty := parse_type(&mut c);
+            expect(&mut c, ";");
+            first = c.fields.len();
+            c.fields.push(Field { name: copy_bytes("0"), ty: ty, vis: 1, pred: no_pred(), dflt: no_pred() });
+            count = 1;
+        } else {
+            skip_alias_type(&mut c);
+        }
+        item_public := c.decl_public;
+        c
+            .decls
+            .push(
+                Decl {
+                    public: item_public,
+                    module: module,
+                    name: name,
+                    declared_at: declared,
+                    is_enum: 0,
+                    is_error: 0,
+                    opaque: 0,
+                    transfer: 0,
+                    share: 0,
+                    c_layout: 0,
+                    first: first,
+                    count: count,
+                    drop: 0,
+                    is_copy: 0,
+                    is_move: is_move,
+                    repr: NO_TYPE,
+                    discs: u64[],
+                    dense: 0,
+                    is_distinct: 1,
+                    regions: 0,
+                    types: 0,
+                    success: 0,
+                    bounds: u64[],
+                    constraints: u64[][],
+                }
+            );
+        return ();
+    }
+    found := find_decl_internal(&mut c, module, name);
+    if (pass == 3) || (found == 0) {
+        skip_alias_type(&mut c);
+        return ();
+    }
+    if c.decls[found - 1].count != 0 {
+        skip_alias_type(&mut c);
+        return ();
+    }
+    ty := parse_type(&mut c);
+    expect(&mut c, ";");
+    if !distinct_repr_ok(&mut c, ty) {
+        fail_at(&mut c, at_name, "a distinct type wraps a number, `bool`, `char` or another distinct type");
+    }
+    first := c.fields.len();
+    c.fields.push(Field { name: copy_bytes("0"), ty: ty, vis: 1, pred: no_pred(), dflt: no_pred() });
+    exchange(&mut c.decls[found - 1].first, first);
+    exchange(&mut c.decls[found - 1].count, 1);
+    return ();
+}
+// The underlying type is a built-in scalar spelled by one name (`u32`, `f64`, `bool`, `char`).
+fn distinct_scalar_ahead<a>(c: (&a mut C)) -> bool {
+    if (kind(&mut c) != 1) || (next_kind(&mut c) != 59) {
+        return false;
+    }
+    t := tok_text(&mut c, c.pos);
+    return (int_name(t) != 0) || same(t, "f32") || same(t, "f64") || same(t, "bool") || same(t, "char");
+}
+fn distinct_repr_ok<a>(c: (&a mut C), ty: u64) -> bool {
+    if ty == 0 {
+        return true;
+    }
+    k := ty_kind(&mut c, ty);
+    return (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 39);
+}
+// The representation of a `distinct` type (kind 39): its underlying type, through any number of
+// distinct layers. Everything else is its own representation. Only layout, ABI and Copy ask this:
+// arithmetic and casts see the nominal type, so `EntityId + EntityId` needs an implementation.
+fn repr_ty<a>(c: (&a mut C), ty: u64) -> u64 {
+    mut t = ty;
+    while (t != 0) && (t != NO_TYPE) && is_type_id(t) && (ty_kind(&mut c, t) == 39) {
+        t = ty_arg(&mut c, t);
+    }
+    return t;
+}
+// The declaration a `distinct` constructor call `Name(x)` (or `module::Name(x)`) at `at` names, + 1,
+// or 0 when the name there is not one.
+fn distinct_call_ahead<a>(c: (&a mut C), at: u64) -> u64 {
+    if kind_at(&mut c, at) != 1 {
+        return 0;
+    }
+    mut m = module_copy(&mut c);
+    mut n = tok_text(&mut c, at);
+    if (kind_at(&mut c, at + 1) == 260) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) == 40) {
+        if find_local(&mut c, n) != 0 {
+            return 0;
+        }
+        m = resolve_mod_name(&mut c, n);
+        n = tok_text(&mut c, at + 2);
+    } else if kind_at(&mut c, at + 1) != 40 {
+        return 0;
+    } else if find_local(&mut c, n) != 0 {
+        return 0;
+    }
+    mut d = find_decl_internal(&mut c, m, n);
+    if d == 0 {
+        imp := resolve_import_full(&mut c, n);
+        if imp.found != 0 {
+            d = find_decl_internal(&mut c, imp.module, imp.name);
+        }
+    }
+    if (d == 0) || (c.decls[d - 1].is_distinct == 0) {
+        return 0;
+    }
+    return d;
+}
+// `EntityId(x)`: `x` checked against the underlying type and retagged; no code.
+fn distinct_construct<a>(c: (&a mut C), d: u64) -> Val {
+    if kind_at(&mut c, c.pos + 1) == 260 {
+        advance(&mut c);
+        advance(&mut c);
+    }
+    at := c.pos;
+    advance(&mut c);
+    if c.decls[d].count == 0 {
+        fail_at(&mut c, at, "this distinct type's underlying type is not read yet: declare it before the code that uses it");
+    }
+    under0 := c.fields[c.decls[d].first].ty;
+    ty := intern_full(&mut c, 39, under0, d, u64[]);
+    under := ty_arg(&mut c, ty);
+    expect(&mut c, "(");
+    start := c.pos;
+    mut v = expr_expected(&mut c, 0, under);
+    end := c.pos;
+    v = adopt_value(&mut c, v, start, end, under);
+    expect(&mut c, ")");
+    require_type(&mut c, v.ty, under);
+    if affine(&mut c, ty) {
+        // `@move distinct`: the new value is owned, so moving it is tracked.
+        get(&mut c, v.t, "%rax");
+        slot := save(&mut c);
+        own(&mut c, slot, ty);
+        return val(slot, ty);
+    }
+    return val(v.t, ty);
+}
+// `.inner()` and the cast named after the underlying type (`.u32()` for `distinct Id = u32`).
+fn distinct_unwrap_name<a, b>(c: (&a mut C), ty: u64, name: &b [u8]) -> bool {
+    if same(name, "inner") {
+        return true;
+    }
+    return same(source_type_name(&mut c, ty_arg(&mut c, ty)), name);
+}
 // `handle Name;` declares an opaque C handle type. Safe code can bind, compare and
 // pass it, but cannot construct, size, inspect or drop one: it is a foreign token.
 fn handle_declaration<a>(c: (&a mut C), pass: u64) -> unit {
@@ -20394,6 +20964,7 @@ fn handle_declaration<a>(c: (&a mut C), pass: u64) -> unit {
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
+                is_distinct: 0,
                 regions: 0,
                 types: 0,
                 success: 0,
@@ -20597,6 +21168,7 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
                         repr: repr,
                         discs: u64[],
                         dense: 0,
+                        is_distinct: 0,
                         regions: regions,
                         types: types,
                         success: 0,
@@ -20776,6 +21348,7 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
             repr: repr,
             discs: discs,
             dense: dense,
+            is_distinct: 0,
             regions: c.rnames.len(),
             types: types,
             success: 0,
@@ -20827,7 +21400,8 @@ fn bind<a>(c: (&a mut C), name: u8[], ty: u64, id: u64, mutable: u64) -> unit {
             kind := ty_kind(&mut c, ty);
             if (kind == 1) || (kind == 2) || (kind == 12) || (kind == 17) || (kind == 18) || (kind == 19) || (kind == 21) || (kind == 22) || (kind == 26)
                 || ((kind == 32) && !array_moves(&mut c, ty))
-                || ((kind == 8) && is_copy_record(&mut c, ty)) {
+                || ((kind == 8) && is_copy_record(&mut c, ty))
+                || ((kind == 39) && !affine(&mut c, ty)) {
                 place := ownership::root(&mut c.check, 1, 1);
                 c
                     .resources
@@ -21246,7 +21820,8 @@ fn float_op_call<a>(c: (&a mut C), op: u64, lhs: u64, rhs: u64, single: u64) -> 
 // no implicit fallback to another convention.
 // Number of C argument words a Grail parameter occupies. A byte view is the C
 // pair (pointer, length); everything else in the accepted slice is one word.
-fn ffi_words<a>(c: (&a mut C), ty: u64) -> u64 {
+fn ffi_words<a>(c: (&a mut C), ty0: u64) -> u64 {
+    ty := repr_ty(&mut c, ty0);
     if ty_kind(&mut c, ty) == 5 {
         return 2;
     }
@@ -21308,7 +21883,8 @@ fn ffi_int_reg(abi: u64, i: u64) -> string {
     return argreg(i);
 }
 // The suffix of a narrow integer: "s8".."u32", or "" for a 64-bit or non-integer type.
-fn ffi_narrow<a>(c: (&a mut C), ty: u64) -> string {
+fn ffi_narrow<a>(c: (&a mut C), ty0: u64) -> string {
+    ty := repr_ty(&mut c, ty0);
     // A typed enum crosses as its repr's width, zero-extended: the word Grail holds is its bits.
     te := typed_enum(&mut c, ty);
     if te != NO_TYPE {
@@ -21377,7 +21953,8 @@ fn ffi_x86_extend<a, b>(c: (&a mut C), suffix: &b [u8]) -> unit {
 // a bare `R` stays the C `R *`. The marker is its own parameter type - kind 28, wrapping the record
 // type - so one declaration can use both spellings and every call site is checked against the one
 // it names, while the value itself is checked as the record it wraps (see require_type).
-fn ffi_byval<a>(c: (&a mut C), ty: u64) -> bool {
+fn ffi_byval<a>(c: (&a mut C), ty0: u64) -> bool {
+    ty := repr_ty(&mut c, ty0);
     return ty_kind(&mut c, ty) == 28;
 }
 // 1 when a `byval R` parameter follows: `byval` and then the start of a type, so a type that
@@ -21396,7 +21973,8 @@ fn ffi_byval_parameter<a>(c: (&a mut C)) -> u64 {
     }
     return intern(&mut c, 28, ty);
 }
-fn ffi_direct_type<a>(c: (&a mut C), ty: u64) -> bool {
+fn ffi_direct_type<a>(c: (&a mut C), ty0: u64) -> bool {
+    ty := repr_ty(&mut c, ty0);
     if is_float(&mut c, ty) {
         return true;
     }
@@ -21409,7 +21987,8 @@ fn ffi_direct_type<a>(c: (&a mut C), ty: u64) -> bool {
     }
     return false;
 }
-fn ffi_direct_param<a, b>(c: (&a mut C), ty: u64, what: &b [u8]) -> unit {
+fn ffi_direct_param<a, b>(c: (&a mut C), ty0: u64, what: &b [u8]) -> unit {
+    ty := repr_ty(&mut c, ty0);
     if ffi_byval(&mut c, ty) || is_simd(&mut c, ty) {
         return ();
     }
@@ -21419,7 +21998,8 @@ fn ffi_direct_param<a, b>(c: (&a mut C), ty: u64, what: &b [u8]) -> unit {
     ffi_param(&mut c, ty, what);
     return ();
 }
-fn ffi_direct_result<a, b>(c: (&a mut C), ty: u64, what: &b [u8]) -> unit {
+fn ffi_direct_result<a, b>(c: (&a mut C), ty0: u64, what: &b [u8]) -> unit {
+    ty := repr_ty(&mut c, ty0);
     if ty != 1 {
         if ffi_direct_type(&mut c, ty) || is_simd(&mut c, ty) {
             return ();
@@ -22054,7 +22634,8 @@ fn ffi_refuse_str<a>(c: (&a mut C), ty: u64) -> unit {
     }
     return ();
 }
-fn ffi_param<a, b>(c: (&a mut C), ty: u64, what: &b [u8]) -> unit {
+fn ffi_param<a, b>(c: (&a mut C), ty0: u64, what: &b [u8]) -> unit {
+    ty := repr_ty(&mut c, ty0);
     // u64 is the portable one-word type at index 0; i64/isize is the 64-bit signed
     // integer. Handles (kind 23) and CStr (kind 24) are one-word C pointers, and a
     // byte view (kind 5) is passed as pointer plus length.
@@ -22099,7 +22680,8 @@ fn ffi_param<a, b>(c: (&a mut C), ty: u64, what: &b [u8]) -> unit {
     fail(&mut c, what);
     return ();
 }
-fn ffi_result<a, b>(c: (&a mut C), ty: u64, what: &b [u8]) -> unit {
+fn ffi_result<a, b>(c: (&a mut C), ty0: u64, what: &b [u8]) -> unit {
+    ty := repr_ty(&mut c, ty0);
     // A result is one word: scalars, a C handle or a C string pointer. A byte view
     // result is rejected because C cannot produce a Grail view record.
     if (ty == 0) || (ty == 1) {
@@ -22148,7 +22730,8 @@ fn is_c_record<a>(c: (&a mut C), ty: u64) -> u64 {
     }
     return c.decls[d].c_layout;
 }
-fn ffi_field_align<a>(c: (&a mut C), ty: u64) -> u64 {
+fn ffi_field_align<a>(c: (&a mut C), ty0: u64) -> u64 {
+    ty := repr_ty(&mut c, ty0);
     if ty == 0 {
         return 8;
     }
@@ -22186,7 +22769,8 @@ fn ffi_field_align<a>(c: (&a mut C), ty: u64) -> u64 {
     ffi_layout_fail(&mut c);
     return 0;
 }
-fn ffi_field_size<a>(c: (&a mut C), ty: u64) -> u64 {
+fn ffi_field_size<a>(c: (&a mut C), ty0: u64) -> u64 {
+    ty := repr_ty(&mut c, ty0);
     if ty == 0 {
         return 8;
     }
@@ -22266,7 +22850,8 @@ fn ffi_offset<a>(c: (&a mut C), d: u64, k: u64) -> u64 {
     ty := field_ty(&mut c, d, k);
     return ffi_align_up(off, ffi_field_align(&mut c, ty));
 }
-fn ffi_field<a>(c: (&a mut C), ty: u64) -> unit {
+fn ffi_field<a>(c: (&a mut C), ty0: u64) -> unit {
+    ty := repr_ty(&mut c, ty0);
     ffi_field_size(&mut c, ty);
     return ();
 }
@@ -22304,6 +22889,7 @@ fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
                         repr: NO_TYPE,
                         discs: u64[],
                         dense: 0,
+                        is_distinct: 0,
                         regions: 0,
                         types: 0,
                         success: 0,
@@ -22377,6 +22963,7 @@ fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
             repr: NO_TYPE,
             discs: u64[],
             dense: 0,
+            is_distinct: 0,
             regions: 0,
             types: 0,
             success: 0,
@@ -25501,6 +26088,52 @@ fn interface_declaration<a>(c: (&a mut C), pass: u64) -> unit {
     module := module_copy(&mut c);
     id := ensure_interface(&mut c, module, name);
     interface_public := c.decl_public;
+    // `interface Add<Rhs = Self>`: the interface's own type parameters, read on every pass and
+    // recorded on the first, so an implementation anywhere knows how many arguments it takes and
+    // what the left-out ones default to. A default is `Self` or a type the first pass can read.
+    mut iparams = u8[][];
+    mut idefaults = u64[];
+    if eat(&mut c, "<") {
+        proof := intern(&mut c, 15, id);
+        mut proofs = u64[];
+        proofs.push(proof);
+        self_ty := intern_args(&mut c, 9, 0, 0, u64[], proofs);
+        while true {
+            pname := ident(&mut c);
+            if same(pname, "Self") {
+                fail(&mut c, "`Self` is not an interface type parameter name");
+            }
+            for k in iparams.len() {
+                if same(iparams[k], pname) {
+                    fail(&mut c, "duplicate type parameter");
+                }
+            }
+            mut dflt = NO_TYPE;
+            if eat(&mut c, "=") {
+                if is(&mut c, "Self") {
+                    advance(&mut c);
+                    dflt = self_ty;
+                } else {
+                    dflt = parse_type(&mut c);
+                }
+            } else if idefaults.len() != 0 {
+                if idefaults[idefaults.len() - 1] != NO_TYPE {
+                    fail(&mut c, "an interface type parameter without a default follows one with a default");
+                }
+            }
+            iparams.push(pname);
+            idefaults.push(dflt);
+            if eat(&mut c, ">") {
+                break;
+            }
+            expect(&mut c, ",");
+        }
+    }
+    if pass == 1 {
+        item := &mut c.interfaces[id - 1];
+        exchange(&mut item.params, copy_names(&iparams));
+        exchange(&mut item.param_defaults, copy_numbers(&idefaults));
+    }
     // `interface B: A + C`.
     mut supers = u64[];
     if eat(&mut c, ":") {
@@ -25641,10 +26274,16 @@ fn interface_declaration<a>(c: (&a mut C), pass: u64) -> unit {
         own_names := exchange(&mut c.tnames, u8[][]);
         own_bounds := exchange(&mut c.type_bounds, u64[]);
         own_sets := exchange(&mut c.type_interfaces, u64[][]);
-        if own_names.len() != 0 {
+        if (own_names.len() != 0) || (iparams.len() != 0) {
             c.tnames.push(copy_bytes("Self"));
             c.type_bounds.push(0);
             c.type_interfaces.push(u64[id]);
+            // The interface's own parameters (`Rhs`) are 1.., before the method's own.
+            for k in iparams.len() {
+                c.tnames.push(iparams[k].copy());
+                c.type_bounds.push(0);
+                c.type_interfaces.push(u64[]);
+            }
             for k in own_names.len() {
                 c.tnames.push(own_names[k].copy());
                 c.type_bounds.push(own_bounds[k]);
@@ -26440,6 +27079,7 @@ fn inherent_type_key<a>(c: (&a mut C), ty: u64, pass: u64) -> u64 {
             || (k == 22)
             || (k == 27)
             || (k == 34)
+            || (k == 39)
     ) {
         fail(
             &mut c,
@@ -26452,6 +27092,13 @@ fn inherent_type_key<a>(c: (&a mut C), ty: u64, pass: u64) -> u64 {
     if (k == 8) && !written_named(&mut c, ty) {
         module := module_copy(&mut c);
         home := c.decls[ty_arg(&mut c, ty)].module.copy();
+        if !same(home, module) {
+            fail(&mut c, "inherent impl needs a type of the same module");
+        }
+    } else if k == 39 {
+        // `impl EntityId { .. }`: a distinct type is declared like a record, by its module.
+        module := module_copy(&mut c);
+        home := c.decls[ty_mode(&mut c, ty)].module.copy();
         if !same(home, module) {
             fail(&mut c, "inherent impl needs a type of the same module");
         }
@@ -26759,9 +27406,36 @@ fn implementation<a>(c: (&a mut C), pass: u64) -> unit {
     if contract == 0 {
         fail(&mut c, "unknown implemented interface");
     }
+    // `impl ops::Mul<f32> for Vec3`: the interface's type arguments; left-out trailing ones take
+    // their defaults once the implementing type is known.
+    mut impl_args = u64[];
+    if eat(&mut c, "<") {
+        while true {
+            impl_args.push(parse_type(&mut c));
+            if eat(&mut c, ">") {
+                break;
+            }
+            expect(&mut c, ",");
+        }
+    }
     expect(&mut c, "for");
     ty := parse_type(&mut c);
-    mut id = find_implementation(&mut c, contract, ty);
+    iparam_count := c.interfaces[contract - 1].params.len();
+    if impl_args.len() > iparam_count {
+        fail(&mut c, "too many interface type arguments");
+    }
+    if impl_args.len() < iparam_count {
+        defaults := copy_numbers(&c.interfaces[contract - 1].param_defaults);
+        mut self_map = u64[];
+        self_map.push(ty);
+        for k in impl_args.len()..iparam_count {
+            if defaults[k] == NO_TYPE {
+                fail(&mut c, "missing interface type argument (the parameter has no default)");
+            }
+            impl_args.push(bind_types(&mut c, defaults[k], &self_map));
+        }
+    }
+    mut id = find_implementation_args(&mut c, contract, ty, copy_numbers(&impl_args));
     if pass == 2 {
         if id != 0 {
             fail(&mut c, "overlapping interface implementation");
@@ -26774,6 +27448,25 @@ fn implementation<a>(c: (&a mut C), pass: u64) -> unit {
             d := &c.decls[decl];
             if same(d.module, owner) {
                 permitted = 1;
+            }
+        }
+        if ty_kind(&mut c, ty) == 39 {
+            if same(c.decls[ty_mode(&mut c, ty)].module, owner) {
+                permitted = 1;
+            }
+        }
+        // `impl ops::Mul<Vec3> for f32` lives with Vec3: a type argument this module declares
+        // owns the implementation as the implementing type would.
+        for k in impl_args.len() {
+            ak := ty_kind(&mut c, impl_args[k]);
+            if (ak == 8) || (ak == 39) {
+                mut adecl = ty_arg(&mut c, impl_args[k]);
+                if ak == 39 {
+                    adecl = ty_mode(&mut c, impl_args[k]);
+                }
+                if same(c.decls[adecl].module, owner) {
+                    permitted = 1;
+                }
             }
         }
         if permitted == 0 {
@@ -26819,6 +27512,7 @@ fn implementation<a>(c: (&a mut C), pass: u64) -> unit {
                     pos: impl_pos + 1,
                     assoc_names: u8[][],
                     assoc_types: u64[],
+                    args: copy_numbers(&impl_args),
                 }
             );
         id = c.implementations.len();
@@ -26892,7 +27586,10 @@ fn bound_signature<a, b>(c: (&a mut C), index: u64, arguments: (&b u64[])) -> u6
     return intern_args(&mut c, 12, result, 0, u64[], params);
 }
 fn resolve_interface_method<a, b>(c: (&a mut C), contract: u64, ty: u64, name: &b [u8]) -> u64 {
-    implementation := find_implementation(&mut c, contract, ty);
+    return resolve_interface_method_args(&mut c, contract, ty, u64[], name);
+}
+fn resolve_interface_method_args<a, b>(c: (&a mut C), contract: u64, ty: u64, args: u64[], name: &b [u8]) -> u64 {
+    implementation := find_implementation_args(&mut c, contract, ty, args);
     if implementation == 0 {
         fail(&mut c, "missing interface implementation");
     }
@@ -27080,11 +27777,18 @@ fn check_interfaces<a>(c: (&a mut C)) -> unit {
             abstract := expected[j];
             f := &c.funcs[abstract];
             name := f.name.copy();
-            actual := resolve_interface_method(&mut c, contract, ty, name);
+            impl_args := copy_numbers(&c.implementations[i].args);
+            actual := resolve_interface_method_args(&mut c, contract, ty, copy_numbers(&impl_args), name);
             mut arguments = u64[ty];
+            for k in impl_args.len() {
+                arguments.push(impl_args[k]);
+            }
             mut own = impl_param_types(&mut c, i + 1);
             // The method's own type parameters, matched by position on both sides.
-            abstract_own := c.funcs[abstract].types - 1;
+            mut abstract_own = c.funcs[abstract].types - 1;
+            if abstract_own >= impl_args.len() {
+                abstract_own -= impl_args.len();
+            }
             actual_own := c.funcs[actual].types - own.len();
             if abstract_own != actual_own {
                 g := &c.funcs[actual];
@@ -33709,6 +34413,9 @@ fn dr_copy_field_ok<a>(c: (&a mut C), ty: u64, depth: u64) -> bool {
     if (k == 9) || (k == 10) {
         return true;
     }
+    if k == 39 {
+        return type_is_copy(&mut c, t, depth + 1);
+    }
     if (k == 1) || (k == 2) || (k == 12) || (k == 17) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
         || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 34) || (k == 36) {
         return true;
@@ -36086,6 +36793,10 @@ fn declaration_item<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
             static_declaration(&mut c, pass);
             return ();
         }
+        if is(&mut c, "distinct") && (kind_at(&mut c, c.pos + 1) == 1) && (kind_at(&mut c, c.pos + 2) == 61) {
+            distinct_declaration(&mut c, pass);
+            return ();
+        }
         if is(&mut c, "type") {
             alias_declaration(&mut c, pass);
         } else {
@@ -36283,7 +36994,8 @@ fn member_align<a>(c: (&a mut C), ft: u64) -> u64 {
     return narrow_width(&mut c, t);
 }
 // 1, 2 or 4 for a sized integer of that width or an f32, 8 for every other scalar or handle.
-fn narrow_width<a>(c: (&a mut C), t: u64) -> u64 {
+fn narrow_width<a>(c: (&a mut C), t0: u64) -> u64 {
+    t := repr_ty(&mut c, t0);
     k := ty_kind(&mut c, t);
     if (k == 8) && (c.decls[ty_arg(&mut c, t)].repr != NO_TYPE) {
         nrepr := c.decls[ty_arg(&mut c, t)].repr;
@@ -36305,7 +37017,8 @@ fn round_up(n: u64, align: u64) -> u64 {
 }
 // The bytes a value held as its words takes: a record's fields laid out and rounded up to its
 // alignment, then its live word (stage 4) if it has one.
-fn value_bytes<a>(c: (&a mut C), ty: u64) -> u64 {
+fn value_bytes<a>(c: (&a mut C), ty0: u64) -> u64 {
+    ty := repr_ty(&mut c, ty0);
     if (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) {
         return 16;
     }
@@ -36441,7 +37154,7 @@ fn small_enum<a>(c: (&a mut C), ty: u64) -> bool {
     }
     count := d.count;
     for i in count {
-        ft := base_type(&mut c, field_type(&mut c, ty, i));
+        ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, ty, i)));
         k := ty_kind(&mut c, ft);
         if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, ft)) == 35) {
             // `&dyn I` is a handle to a pair in the frame that built it.
@@ -36476,7 +37189,7 @@ fn owned_enum<a>(c: (&a mut C), ty: u64) -> bool {
     }
     count := c.decls[index].count;
     for i in count {
-        ft := base_type(&mut c, field_type(&mut c, ty, i));
+        ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, ty, i)));
         k := ty_kind(&mut c, ft);
         if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, ft)) == 35) {
             return false;
@@ -36522,7 +37235,7 @@ fn reaches<a>(c: (&a mut C), from: u64, target: u64, depth: u64) -> bool {
     }
     count := c.decls[index].count;
     for i in count {
-        ft := base_type(&mut c, field_type(&mut c, t, i));
+        ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, t, i)));
         fk := ty_kind(&mut c, ft);
         if ((fk == 8) || (fk == 32)) && reaches(&mut c, ft, target, depth + 1) {
             return true;
@@ -36581,7 +37294,7 @@ fn enum_words<a>(c: (&a mut C), ty: u64) -> u64 {
     count := c.decls[d].count;
     mut most = 1;
     for i in count {
-        ft := base_type(&mut c, field_type(&mut c, ty, i));
+        ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, ty, i)));
         if framed(&mut c, ft) {
             n := record_words(&mut c, ft);
             if most < n {
@@ -36711,7 +37424,7 @@ fn layout_bits_now<a>(c: (&a mut C), alias: u64) -> u64 {
         d := ty_arg(&mut c, ty);
         mut all = c.decls[d].drop == 0;
         for i in c.decls[d].count {
-            ft := base_type(&mut c, field_type(&mut c, ty, i));
+            ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, ty, i)));
             k := ty_kind(&mut c, ft);
             if typed_enum(&mut c, ft) != NO_TYPE {
                 continue;
@@ -36732,7 +37445,7 @@ fn layout_bits_now<a>(c: (&a mut C), alias: u64) -> u64 {
         mut all = c.decls[d].drop == 0;
         mut holds = false;
         for i in c.decls[d].count {
-            ft := base_type(&mut c, field_type(&mut c, ty, i));
+            ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, ty, i)));
             k := ty_kind(&mut c, ft);
             if typed_enum(&mut c, ft) != NO_TYPE {
                 continue;
@@ -36759,7 +37472,7 @@ fn layout_bits_now<a>(c: (&a mut C), alias: u64) -> u64 {
         // infinite), so such a field stays a boxed word.
         bits = bits | 4;
         for i in c.decls[d].count {
-            ft := base_type(&mut c, field_type(&mut c, ty, i));
+            ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, ty, i)));
             if framable(&mut c, ft) {
                 bits = bits | 2;
             }
@@ -37733,7 +38446,7 @@ fn narrow_code<a>(c: (&a mut C), alias: u64) -> u64 {
         return 0;
     }
     // A specialization's type parameter is an alias of the concrete type.
-    elem := base_type(&mut c, alias);
+    elem := repr_ty(&mut c, base_type(&mut c, alias));
     if is_f32(&mut c, elem) {
         return 1;
     }
@@ -38726,7 +39439,8 @@ fn place<a>(c: (&a mut C), write: u64, slot: u64) -> Val {
 }
 // Borrow of a whole binding: references reborrow their referent, other values borrow the slot.
 fn place_slot<a>(c: (&a mut C), id: u64, ty: u64, write: u64) -> Val {
-    if (c.raw == 0) && (ty_kind(&mut c, ty) == 8) && (resource(&mut c, id) == 0) && is_copy_record(&mut c, ty) {
+    if (c.raw == 0) && (resource(&mut c, id) == 0)
+        && (((ty_kind(&mut c, ty) == 8) && is_copy_record(&mut c, ty)) || ((ty_kind(&mut c, ty) == 39) && !affine(&mut c, ty))) {
         // A Copy record an expression made (`a.clone() == a` borrows it for `eq`): no owner tracks
         // it, so the borrow gets a place of its own.
         copy_place(&mut c, id, ty);
@@ -39783,7 +40497,7 @@ fn array_elem_bytes<a>(c: (&a mut C), alias: u64) -> u64 {
     if alias == 0 {
         return 8;
     }
-    ty := base_type(&mut c, alias);
+    ty := repr_ty(&mut c, base_type(&mut c, alias));
     if ty == 0 {
         return 8;
     }
@@ -39887,6 +40601,10 @@ fn affine<a>(c: (&a mut C), ty: u64) -> bool {
 fn affine_nodrop<a>(c: (&a mut C), ty: u64) -> bool {
     if c.raw != 0 {
         return false;
+    }
+    // `@move distinct Token = u64`: moved, never copied, though it owns nothing to drop.
+    if (ty != 0) && (ty != NO_TYPE) && is_type_id(ty) && (ty_kind(&mut c, ty) == 39) {
+        return c.decls[ty_mode(&mut c, ty)].is_move != 0;
     }
     return (ty_kind(&mut c, ty) == 7) || (array_moves(&mut c, ty) && !needs_drop(&mut c, ty));
 }
@@ -42925,8 +43643,19 @@ fn emit_resolved_call<a>(
     name := info.name.copy();
     ext := info.ext;
     ffi_symbol := info.symbol.copy();
+    // `e.ordinal()` on a concrete enum: its variant index, read in line.
+    if (contract != 0) && (contract == c.ordinal_iface) && (c.validating == 0) && (map.len() != 0) && (args.len() == 1) {
+        oty := base_type(&mut c, map[0]);
+        if ty_kind(&mut c, oty) == 8 {
+            if !ordinal_ok(&mut c, oty) {
+                fail(&mut c, "`ordinal()` needs an enum whose variants carry nothing");
+            }
+            tag := rec_load(&mut c, args[0], 0, 0);
+            return val(tag, 0);
+        }
+    }
     require_constraints(&mut c, &map, &function_bounds(&c, f - 1));
-    require_interfaces(&mut c, &map, &function_constraints(&c, f - 1));
+    require_interfaces(&mut c, &map, &iface_method_constraints(&mut c, f - 1, &map));
     require_assoc_eqs(&mut c, f - 1, &map);
     // Inference binds types; it does not authorize erasing callable lifetime contracts.
     if c.raw == 0 {
@@ -42988,13 +43717,19 @@ fn emit_resolved_call<a>(
                     }
                 }
             } else {
-                actual := resolve_interface_method(&mut c, contract, self, name);
-                err_callee = actual + 1;
-                destination = c.funcs[actual].module.copy();
+                np := c.interfaces[contract - 1].params.len();
+                mut iargs = u64[];
                 mut own = u64[];
                 for k in 1..map.len() {
-                    own.push(map[k]);
+                    if k <= np {
+                        iargs.push(map[k]);
+                    } else {
+                        own.push(map[k]);
+                    }
                 }
+                actual := resolve_interface_method_args(&mut c, contract, self, iargs, name);
+                err_callee = actual + 1;
+                destination = c.funcs[actual].module.copy();
                 symbol = interface_symbol(&mut c, contract, self, actual, &own);
             }
         }
@@ -43205,12 +43940,18 @@ fn specialized_function_value<a>(c: (&a mut C), index: u64, map: u64[]) -> Val {
     }
     if contract != 0 {
         self := map[0];
-        actual := resolve_interface_method(&mut c, contract, self, name);
-        module := c.funcs[actual].module.copy();
+        np := c.interfaces[contract - 1].params.len();
+        mut iargs = u64[];
         mut own = u64[];
         for k in 1..map.len() {
-            own.push(map[k]);
+            if k <= np {
+                iargs.push(map[k]);
+            } else {
+                own.push(map[k]);
+            }
         }
+        actual := resolve_interface_method_args(&mut c, contract, self, iargs, name);
+        module := c.funcs[actual].module.copy();
         symbol := interface_symbol(&mut c, contract, self, actual, &own);
         o(&mut c, "leaq ");
         mangle(&mut c, module, symbol);
@@ -43450,6 +44191,7 @@ fn fn_value_decl<a>(c: (&a mut C)) -> u64 {
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
+                is_distinct: 0,
                 regions: 0,
                 types: 0,
                 success: 0,
@@ -48698,6 +49440,7 @@ fn task_failure_type<a>(c: (&a mut C)) -> u64 {
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
+                    is_distinct: 0,
                     regions: 0,
                     types: 3,
                     success: 0,
@@ -49177,6 +49920,9 @@ fn is_bool<a>(c: (&a mut C), ty: u64) -> bool {
 }
 // Copy scalars: u64, sized integers and bool are loaded by value from collections.
 fn scalar<a>(c: (&a mut C), ty: u64) -> bool {
+    if (ty != 0) && (ty_kind(&mut c, ty) == 39) {
+        return scalar(&mut c, repr_ty(&mut c, ty));
+    }
     k := ty_kind(&mut c, ty);
     if (k == 8) && (c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE) {
         return true;
@@ -50522,7 +51268,7 @@ fn capture_field_type<a>(c: (&a mut C), ty: u64) -> u64 {
 }
 // `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `^=`, `&=` or `|=`.
 fn is_assign_kind(k: u64) -> bool {
-    return (k == 61) || ((261 < k) && (k < 267)) || (k == 268) || (k == 275) || (k == 277) || (k == 278);
+    return (k == 61) || ((261 < k) && (k < 267)) || (k == 268) || (k == 275) || (k == 277) || (k == 278) || (k == 279) || (k == 280);
 }
 // Whether a place rooted just past `j` (`.field` and `[index]` steps) is assigned to: the body
 // stores into the capture itself, a field of it, or an element of it.
@@ -51493,6 +52239,7 @@ fn closure_literal<a>(c: (&a mut C)) -> Val {
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
+                is_distinct: 0,
                 regions: 0,
                 types: 0,
                 success: 0,
@@ -53383,7 +54130,9 @@ fn method_receiver<a>(c: (&a mut C), input: u64, inty: u64, xty: u64, formal: u6
             mut temporary = 0;
             if !is_local_slot(&mut c, input) {
                 mut index = resource(&mut c, input);
-                if (index == 0) && (c.raw == 0) && (ty_kind(&mut c, inty) == 8) && is_copy_record(&mut c, inty) {
+                if (index == 0) && (c.raw == 0)
+                    && (((ty_kind(&mut c, inty) == 8) && is_copy_record(&mut c, inty))
+                        || ((ty_kind(&mut c, base_type(&mut c, inty)) == 39) && !affine(&mut c, base_type(&mut c, inty)))) {
                     // A Copy record made by an expression (`Point::new(1, 2).sum()`) has no owner to
                     // track: it gets a place of its own for the borrow the call takes.
                     index = copy_place(&mut c, input, inty);
@@ -54683,6 +55432,28 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
         if ty_kind(&mut c, concrete) == 8 {
             xty = concrete;
         }
+    }
+    // `e.ordinal()` on a payload-free enum (`.builtin::Ordinal`, which a specialisation of
+    // `BitSet<E: Ordinal>` reaches with E bound to the enum): the variant's index, read in line.
+    if same(name, "ordinal") && is(&mut c, ")") && ordinal_plain_enum(&mut c, xty) && (inherent_method_for(&mut c, xty, name) == 0) {
+        advance(&mut c);
+        tag := rec_load(&mut c, xt, 0, 0);
+        return val(tag, 0);
+    }
+    // `id.inner()` / `id.u32()` on a `distinct` value: the underlying value, unless the type's
+    // own impl defines a method of that name.
+    if (ty_kind(&mut c, xty) == 39) && is(&mut c, ")") && distinct_unwrap_name(&mut c, xty, name)
+        && (inherent_method_for(&mut c, xty, name) == 0) {
+        advance(&mut c);
+        if affine(&mut c, xty) {
+            if ty_kind(&mut c, value.ty) == 7 {
+                fail(&mut c, "`.inner()` takes a `@move` distinct value: it cannot be moved out of a reference");
+            }
+            move_out(&mut c, val(xt, xty));
+            get(&mut c, xt, "%rax");
+            return val(save(&mut c), ty_arg(&mut c, xty));
+        }
+        return val(xt, ty_arg(&mut c, xty));
     }
     mut k = ty_kind(&mut c, xty);
     // A receiver that is a `&dyn I` - a parameter, a binding, or the `&(&dyn I)` an index of a
@@ -57422,6 +58193,21 @@ fn enum_equality<a>(c: (&a mut C), k: u64, left: Val, right: Val) -> Val {
 }
 fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     k := kind(&mut c);
+    if (k == 1) && (c.raw == 0) && ((next_kind(&mut c) == 40) || (next_kind(&mut c) == 260)) {
+        dd := distinct_call_ahead(&mut c, c.pos);
+        if dd != 0 {
+            return distinct_construct(&mut c, dd - 1);
+        }
+    }
+    if k == PRE_VALUE_TOKEN {
+        advance(&mut c);
+        t := c.pre_t;
+        ty := exchange(&mut c.pre_ty, NO_TYPE);
+        if ty == NO_TYPE {
+            fail(&mut c, "a precomputed value was read twice");
+        }
+        return val(t, ty);
+    }
     // An `if` written where a value is required. The statement form is what `statement_body` parses,
     // and it sees an `if` that begins a statement first, so this one path covers an initializer, an
     // argument, a `return`, a record field and a match arm.
@@ -57870,6 +58656,13 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         if (c.raw == 0) && (inner != NO_TYPE) && (operand.ty == 0) && (c.lit_start == op_start) && (c.lit_end == c.pos) {
             operand = adopt_value(&mut c, operand, op_start, c.pos, inner);
         }
+        // `~set` on a type with `impl ops::Not`: the method call.
+        if c.raw == 0 {
+            over := unary_operator_call(&mut c, 126, val(operand.t, operand.ty));
+            if over.ty != NO_TYPE {
+                return over;
+            }
+        }
         ot := operand.ty;
         if (c.raw == 0) && !((ot == 0) || (ty_kind(&mut c, ot) == 18)) {
             fail(&mut c, "~ needs an integer");
@@ -57955,6 +58748,11 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
             neg_exp = expected;
         }
         operand := expr_expected(&mut c, 11, neg_exp);
+        // `-v` on a type with `impl ops::Neg`: the method call.
+        over := unary_operator_call(&mut c, 45, val(operand.t, operand.ty));
+        if over.ty != NO_TYPE {
+            return over;
+        }
         if (c.lit_start == start + 1) & (c.lit_end == c.pos) & (operand.ty == 0) {
             value := c.lit_value;
             exchange(&mut c.lit_start, start);
@@ -58190,6 +58988,10 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
             // before the variant constructor of the same name (a type may have both).
             owner := private_module(".inherent_", d - 1);
             if find_func(&mut c, owner, third) != 0 {
+                if (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) && (ty_kind(&mut c, expected) == 8)
+                    && (ty_arg(&mut c, expected) == d - 1) {
+                    exchange(&mut c.call_self_hint, expected);
+                }
                 return call(&mut c, owner, third);
             }
             return variant(&mut c, d - 1, third, NO_TYPE);
@@ -58300,6 +59102,12 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         if d != 0 {
             owner := private_module(".inherent_", d - 1);
             if find_func(&mut c, owner, second) != 0 {
+                // `s: BitSet<Flag> = BitSet::empty()`: the expected type fixes the type's own
+                // parameters, which no argument names.
+                if (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) && (ty_kind(&mut c, expected) == 8)
+                    && (ty_arg(&mut c, expected) == d - 1) {
+                    exchange(&mut c.call_self_hint, expected);
+                }
                 return call(&mut c, owner, second);
             }
         }
@@ -59931,6 +60739,110 @@ fn index_view<a>(c: (&a mut C), value: Val, access: u64) -> Val {
     exchange(&mut c.pv_element, old);
     return r;
 }
+// Whether `ty` is indexed through `ops::Index` (a record, enum or `distinct` type that implements it).
+fn user_index_type<a>(c: (&a mut C), ty: u64) -> bool {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    b := base_type(&mut c, ty);
+    k := ty_kind(&mut c, b);
+    if ((k != 8) && (k != 39) && (k != 9)) || is_array(&mut c, b) {
+        return false;
+    }
+    id := find_interface(&c, "ops", "Index");
+    mid := find_interface(&c, "ops", "IndexMut");
+    if k == 9 {
+        return ((id != 0) && satisfies_interface(&mut c, b, id)) || ((mid != 0) && satisfies_interface(&mut c, b, mid));
+    }
+    for i in c.implementations.len() {
+        icon := c.implementations[i].contract;
+        ity := c.implementations[i].ty;
+        if ((icon == id) || (icon == mid)) && (icon != 0) && (same_type(&mut c, ity, b) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+// The index type `x[...]` on a user type expects: the argument of its only Index (or IndexMut)
+// implementation, or NO_TYPE.
+fn user_index_hint<a>(c: (&a mut C), contract: u64, ty: u64) -> u64 {
+    mut found = NO_TYPE;
+    for i in c.implementations.len() {
+        icon := c.implementations[i].contract;
+        ity := c.implementations[i].ty;
+        if (icon == contract) && (same_type(&mut c, ity, ty) != 0) {
+            if (found != NO_TYPE) || (c.implementations[i].args.len() != 1) {
+                return NO_TYPE;
+            }
+            found = c.implementations[i].args[0];
+        }
+    }
+    return found;
+}
+// `x[i]` through `ops::Index::index` (access 0 reads the element, 1 borrows it) or
+// `ops::IndexMut::index_mut` (access 2): the method returns a reference into `x`.
+fn user_index<a>(c: (&a mut C), container: Val, ty: u64, access: u64) -> Val {
+    b := base_type(&mut c, ty);
+    mut iname = "Index";
+    mut mname = "index";
+    if access == 2 {
+        iname = "IndexMut";
+        mname = "index_mut";
+    }
+    id := find_interface(&c, "ops", iname);
+    if id == 0 {
+        fail(&mut c, "indexing a user type needs the `ops` module");
+    }
+    hint := user_index_hint(&mut c, id, b);
+    istart := c.pos;
+    mut index = expr_expected(&mut c, 0, hint);
+    iend := c.pos;
+    if (hint != NO_TYPE) && (index.ty != hint) {
+        index = adopt_value(&mut c, index, istart, iend, hint);
+    }
+    expect(&mut c, "]");
+    bk := ty_kind(&mut c, b);
+    if (bk == 9) || (bk == 30) {
+        if !satisfies_interface(&mut c, b, id) {
+            fail(&mut c, "this type parameter's bounds do not say it can be indexed so");
+        }
+    } else if find_implementation_args(&mut c, id, b, u64[index.ty]) == 0 {
+        mut msg = copy_bytes("no `ops::");
+        push_bytes(&mut msg, iname);
+        push_bytes(&mut msg, "<");
+        push_bytes(&mut msg, source_type_name(&mut c, index.ty));
+        push_bytes(&mut msg, ">` implementation for `");
+        push_bytes(&mut msg, source_type_name(&mut c, b));
+        push_bytes(&mut msg, "`");
+        if access == 2 {
+            push_bytes(&mut msg, " (writing an element calls `index_mut`)");
+        }
+        fail(&mut c, msg);
+    }
+    owner := private_module(".interface_", id);
+    method := find_func(&mut c, owner, mname);
+    if method == 0 {
+        fail(&mut c, "missing index method");
+    }
+    receiver := place_slot(&mut c, container.t, container.ty, u64(access == 2));
+    mut args = u64[];
+    mut types = u64[];
+    mut sources = u64[];
+    args.push(receiver.t);
+    types.push(receiver.ty);
+    sources.push(receiver.t);
+    args.push(index.t);
+    types.push(index.ty);
+    sources.push(index.t);
+    mut map = u64[];
+    map.push(ty);
+    map.push(index.ty);
+    r := emit_resolved_call(&mut c, method, map, args, types, sources, 0);
+    if access == 0 {
+        return deref_value(&mut c, r);
+    }
+    return r;
+}
 fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
     bracket := c.pos;
     advance(&mut c);
@@ -59947,6 +60859,11 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
     inty := cur_ty;
     if is_map_type(&mut c, x.ty) {
         return map_index(&mut c, val(input, inty), x.ty, access);
+    }
+    // `grid[i]` on a type with `impl ops::Index<Idx>`: `index(&grid, i)`, and `index_mut` where
+    // the element is written.
+    if (c.raw == 0) && user_index_type(&mut c, x.ty) {
+        return user_index(&mut c, val(input, inty), x.ty, access);
     }
     vk := ty_kind(&mut c, x.ty);
     if is_array(&mut c, x.ty) {
@@ -60268,6 +61185,94 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
 // `a + b` on a type with `impl ops::Add` is `ops::Add::add(a, b)`; `==`/`!=` use `ops::Eq::eq` and
 // the orderings `order::Ord::less`. Returns ty NO_TYPE when the operator is the
 // built-in one (no such interface in the program, or a type without an implementation).
+// The `ops` (or `order`) interface and method a binary operator token calls on a user type, or
+// ("", "") when it has none: `+` Add, `-` Sub, `*` Mul, `/` Div, `%` Rem, `&` BitAnd, `|` BitOr,
+// `^` BitXor, `<<` Shl, `>>` Shr, `==`/`!=` Eq, and the orderings Ord.
+fn operator_names(k: u64) -> (u8[], u8[], u8[]) {
+    if k == 43 {
+        return (copy_bytes("ops"), copy_bytes("Add"), copy_bytes("add"));
+    }
+    if k == 45 {
+        return (copy_bytes("ops"), copy_bytes("Sub"), copy_bytes("sub"));
+    }
+    if k == 42 {
+        return (copy_bytes("ops"), copy_bytes("Mul"), copy_bytes("mul"));
+    }
+    if k == 47 {
+        return (copy_bytes("ops"), copy_bytes("Div"), copy_bytes("div"));
+    }
+    if k == 37 {
+        return (copy_bytes("ops"), copy_bytes("Rem"), copy_bytes("rem"));
+    }
+    if k == 38 {
+        return (copy_bytes("ops"), copy_bytes("BitAnd"), copy_bytes("bitand"));
+    }
+    if k == 124 {
+        return (copy_bytes("ops"), copy_bytes("BitOr"), copy_bytes("bitor"));
+    }
+    if k == 94 {
+        return (copy_bytes("ops"), copy_bytes("BitXor"), copy_bytes("bitxor"));
+    }
+    if k == 271 {
+        return (copy_bytes("ops"), copy_bytes("Shl"), copy_bytes("shl"));
+    }
+    if k == 272 {
+        return (copy_bytes("ops"), copy_bytes("Shr"), copy_bytes("shr"));
+    }
+    if (k == 258) || (k == 259) {
+        return (copy_bytes("ops"), copy_bytes("Eq"), copy_bytes("eq"));
+    }
+    if (k == 60) || (k == 62) || (k == 269) || (k == 270) {
+        return (copy_bytes("order"), copy_bytes("Ord"), copy_bytes("less"));
+    }
+    return (u8[], u8[], u8[]);
+}
+// Whether an operand of type `ty` goes through an operator interface rather than the built-in
+// operator: a record or enum, a `distinct` type, a type parameter or an associated type, and a
+// specialised parameter (kind 10) whatever it is bound to.
+fn operator_user_type<a>(c: (&a mut C), ty: u64) -> bool {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    k := ty_kind(&mut c, ty);
+    return (k == 8) || (k == 9) || (k == 30) || (k == 39) || (k == 10);
+}
+// The right operand type an operator on a `lty` left operand expects, when its type has exactly
+// one implementation of the operator's interface and it names one argument (`impl Mul<f32> for
+// Vec3`): `v * 2.0` then reads its literal as f32. NO_TYPE when there is no single answer.
+fn operator_rhs_hint<a>(c: (&a mut C), k: u64, lty: u64) -> u64 {
+    if !operator_user_type(&mut c, lty) {
+        return NO_TYPE;
+    }
+    names := operator_names(k);
+    if names.1.len() == 0 {
+        return NO_TYPE;
+    }
+    id := find_interface(&c, names.0, names.1);
+    if (id == 0) || (c.interfaces[id - 1].params.len() != 1) {
+        return NO_TYPE;
+    }
+    actual := base_type(&mut c, lty);
+    k2 := ty_kind(&mut c, actual);
+    if (k2 != 8) && (k2 != 39) {
+        return NO_TYPE;
+    }
+    mut found = NO_TYPE;
+    for i in c.implementations.len() {
+        ity := c.implementations[i].ty;
+        icon := c.implementations[i].contract;
+        if (icon == id) && (same_type(&mut c, ity, actual) != 0) {
+            if c.implementations[i].args.len() != 1 {
+                return NO_TYPE;
+            }
+            if found != NO_TYPE {
+                return NO_TYPE;
+            }
+            found = c.implementations[i].args[0];
+        }
+    }
+    return found;
+}
 fn operator_call<a>(c: (&a mut C), k: u64, left: Val, right: Val) -> Val {
     none := val(0, NO_TYPE);
     mut lty = left.ty;
@@ -60277,53 +61282,100 @@ fn operator_call<a>(c: (&a mut C), k: u64, left: Val, right: Val) -> Val {
     }
     k2 := ty_kind(&mut c, lty);
     // A specialised parameter (kind 10) wraps whatever its argument is, a number included: its
-    // operators go through the bound's implementation too.
-    if (k2 != 8) && (k2 != 9) && (k2 != 30) && (lk != 10) {
+    // operators go through the bound's implementation too. A built-in left operand with a user
+    // type on the right (`2.0 * v`) looks for `impl Mul<Vec3> for f32`.
+    left_user := operator_user_type(&mut c, left.ty);
+    right_user := operator_user_type(&mut c, right.ty);
+    if !left_user && !right_user {
         return none;
     }
-    mut module = "ops";
-    mut iname = "";
-    mut mname = "";
-    mut swap = false;
-    mut negate = false;
-    if k == 43 {
-        iname = "Add";
-        mname = "add";
-    } else if k == 45 {
-        iname = "Sub";
-        mname = "sub";
-    } else if k == 42 {
-        iname = "Mul";
-        mname = "mul";
-    } else if k == 47 {
-        iname = "Div";
-        mname = "div";
-    } else if k == 37 {
-        iname = "Rem";
-        mname = "rem";
-    } else if (k == 258) || (k == 259) {
-        iname = "Eq";
-        mname = "eq";
-        negate = k == 259;
-    } else if (k == 60) || (k == 62) || (k == 269) || (k == 270) {
-        module = "order";
-        iname = "Ord";
-        mname = "less";
-        // a > b is less(b, a); a <= b is !less(b, a); a >= b is !less(a, b).
-        swap = (k == 62) || (k == 269);
-        negate = (k == 269) || (k == 270);
-    } else {
+    names := operator_names(k);
+    if names.1.len() == 0 {
         return none;
     }
+    module := names.0.copy();
+    iname := names.1.copy();
+    mname := names.2.copy();
+    swap := (k == 62) || (k == 269);
+    // a > b is less(b, a); a <= b is !less(b, a); a >= b is !less(a, b); a != b is !eq(a, b).
+    negate := (k == 269) || (k == 270) || (k == 259);
     id := find_interface(&c, module, iname);
+    if (id == 0) && (k2 == 39) && (lk != 10) {
+        rbase := base_type(&mut c, right.ty);
+        if ((k == 258) || (k == 259)) && (same_type(&mut c, lty, rbase) != 0) && !is_float(&mut c, repr_ty(&mut c, lty)) {
+            slot := binary(&mut c, k, left.t, right.t);
+            return val(slot, bool_type(&mut c));
+        }
+        mut msg = copy_bytes("`");
+        push_bytes(&mut msg, source_type_name(&mut c, lty));
+        push_bytes(&mut msg, "` is a distinct type: it has only the operators its `");
+        push_bytes(&mut msg, module);
+        push_bytes(&mut msg, "::");
+        push_bytes(&mut msg, iname);
+        push_bytes(&mut msg, "` implementations give, and `== / !=` with its own type");
+        fail(&mut c, msg);
+    }
     if id == 0 {
         return none;
+    }
+    np := c.interfaces[id - 1].params.len();
+    mut rarg = right.ty;
+    if is_type_id(rarg) && (ty_kind(&mut c, rarg) == 10) {
+        rarg = base_type(&mut c, rarg);
+    }
+    mut iargs = u64[];
+    if np == 1 {
+        iargs.push(rarg);
     }
     if (k2 == 9) || (k2 == 30) {
         if !satisfies_interface(&mut c, lty, id) {
             return none;
         }
-    } else if find_implementation(&mut c, id, lty) == 0 {
+    } else if !left_user {
+        // Only an implementation written for the built-in type answers: the built-in operator
+        // stays the built-in operator otherwise.
+        if (np == 0) || (lty == 0) || (lty == NO_TYPE) || !is_type_id(lty) {
+            return none;
+        }
+        rk := ty_kind(&mut c, rarg);
+        if ((rk != 8) && (rk != 39)) || (find_implementation_args(&mut c, id, lty, iargs) == 0) {
+            return none;
+        }
+    } else if find_implementation_args(&mut c, id, lty, iargs) == 0 {
+        // `a == b` on two values of one `distinct` type compares their representations: a
+        // nominal type keeps its identity, not its arithmetic.
+        if ((k == 258) || (k == 259)) && (k2 == 39) && (same_type(&mut c, lty, rarg) != 0)
+            && !is_float(&mut c, repr_ty(&mut c, lty)) {
+            slot := binary(&mut c, k, left.t, right.t);
+            return val(slot, bool_type(&mut c));
+        }
+        // A `distinct` value - or a record implementing the operator for other right operands -
+        // with no implementation for this one has no such operator: say so here, instead of the
+        // built-in operator's complaint.
+        mut refuse = k2 == 39;
+        if k2 == 8 {
+            for i in c.implementations.len() {
+                ity := c.implementations[i].ty;
+                icon := c.implementations[i].contract;
+                if (icon == id) && (same_type(&mut c, ity, lty) != 0) {
+                    refuse = true;
+                }
+            }
+        }
+        if refuse && (lk != 10) {
+            if (c.headers_complete != 0) && ((k2 == 39) || ((iname[0] != 69) && (iname[0] != 79))) {
+                mut msg = copy_bytes("no `");
+                push_bytes(&mut msg, module);
+                push_bytes(&mut msg, "::");
+                push_bytes(&mut msg, iname);
+                push_bytes(&mut msg, "` implementation for `");
+                push_bytes(&mut msg, source_type_name(&mut c, lty));
+                push_bytes(&mut msg, "` with a `");
+                push_bytes(&mut msg, source_type_name(&mut c, rarg));
+                push_bytes(&mut msg, "` right operand");
+                fail(&mut c, msg);
+            }
+        }
         return none;
     }
     owner := private_module(".interface_", id);
@@ -60363,6 +61415,9 @@ fn operator_call<a>(c: (&a mut C), k: u64, left: Val, right: Val) -> Val {
     sources.push(bt);
     mut map = u64[];
     map.push(left.ty);
+    if np == 1 {
+        map.push(right.ty);
+    }
     mut result = emit_resolved_call(&mut c, method, map, args, types, sources, 0);
     if negate {
         get(&mut c, result.t, "%rax");
@@ -60372,6 +61427,55 @@ fn operator_call<a>(c: (&a mut C), k: u64, left: Val, right: Val) -> Val {
         result = val(slot, rty);
     }
     return result;
+}
+// `-v` (ops::Neg::neg) and `~v` (ops::Not::not) on a user type; NO_TYPE when it is not one, so
+// numbers keep their built-in operators.
+fn unary_operator_call<a>(c: (&a mut C), k: u64, operand: Val) -> Val {
+    none := val(0, NO_TYPE);
+    if !operator_user_type(&mut c, operand.ty) {
+        return none;
+    }
+    mut iname = "Neg";
+    mut mname = "neg";
+    if k == 126 {
+        iname = "Not";
+        mname = "not";
+    }
+    id := find_interface(&c, "ops", iname);
+    if id == 0 {
+        return none;
+    }
+    lty := base_type(&mut c, operand.ty);
+    lk := ty_kind(&mut c, lty);
+    if (lk == 9) || (lk == 30) {
+        if !satisfies_interface(&mut c, lty, id) {
+            return none;
+        }
+    } else if find_implementation(&mut c, id, lty) == 0 {
+        if ((lk == 8) || (lk == 39)) && (c.headers_complete != 0) {
+            mut msg = copy_bytes("no `ops::");
+            push_bytes(&mut msg, iname);
+            push_bytes(&mut msg, "` implementation for `");
+            push_bytes(&mut msg, source_type_name(&mut c, lty));
+            push_bytes(&mut msg, "`");
+            fail(&mut c, msg);
+        }
+        return none;
+    }
+    owner := private_module(".interface_", id);
+    method := find_func(&mut c, owner, mname);
+    if method == 0 {
+        return none;
+    }
+    mut args = u64[];
+    mut types = u64[];
+    mut sources = u64[];
+    args.push(operand.t);
+    types.push(operand.ty);
+    sources.push(operand.t);
+    mut map = u64[];
+    map.push(operand.ty);
+    return emit_resolved_call(&mut c, method, map, args, types, sources, 0);
 }
 fn expr<a>(c: (&a mut C), min: u64) -> Val {
     return expr_expected(&mut c, min, NO_TYPE);
@@ -60764,6 +61868,13 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                                 && (ty_kind(&mut c, base_type(&mut c, ty)) == 8) {
                                 rexpected = base_type(&mut c, ty);
                             }
+                            // `v * 2.0` with only `impl Mul<f32> for Vec3`: the right operand is
+                            // read as that implementation's argument type.
+                            mut ohint = NO_TYPE;
+                            if (c.raw == 0) && (rexpected == NO_TYPE) {
+                                ohint = operator_rhs_hint(&mut c, k, ty);
+                                rexpected = ohint;
+                            }
                             // `x == None` / `x != None` on an optional reads its tag, as a `match` does: no
                             // None is built, so an optional reference (`&T?`) needs no source for one.
                             if (c.raw == 0) && ((k == 258) || (k == 259)) && (ty != 0) && is_option_storage(&mut c, ty)
@@ -60799,6 +61910,16 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                             if (c.none_start == rstart) & (c.none_end == rend) & (ty != 0) & is_option_storage(&mut c, ty) {
                                 right = adopt_value(&mut c, right, rstart, rend, ty);
                             }
+                            // The hinted right operand of a user operator: a bare literal takes the
+                            // implementation's argument type (`v * 2.0` is `v * 2.0f32`).
+                            if (ohint != NO_TYPE) && (right.ty != ohint) {
+                                if (right.ty == 0) && (c.lit_start == rstart) && (c.lit_end == rend) && literal_target(&mut c, ohint) {
+                                    right = adopt_value(&mut c, right, rstart, rend, ohint);
+                                } else if is_f32(&mut c, ohint) && is_float(&mut c, right.ty) && !is_f32(&mut c, right.ty)
+                                    && (c.flit_start == rstart) && (c.flit_end == rend) {
+                                    right = val(float_literal_slot(&mut c, c.flit_tok, c.flit_neg), ohint);
+                                }
+                            }
                             mut rty = right.ty;
                             // A typed enum is its discriminant: `==` and `!=` compare the words.
                             if (c.raw == 0) && ((k == 258) || (k == 259)) && (typed_enum(&mut c, ty) != NO_TYPE)
@@ -60820,6 +61941,23 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                             }
                             if c.raw == 0 {
                                 rt0 := right.t;
+                                // `2.0 * v` with `impl Mul<Vec3> for f32`: the bare literal on the left
+                                // is read as the f32 the implementation takes.
+                                if left_flit && is_float(&mut c, ty) && !is_f32(&mut c, ty) && operator_user_type(&mut c, rty) {
+                                    names := operator_names(k);
+                                    fid := find_interface(&c, names.0, names.1);
+                                    f32t := f32_type(&mut c);
+                                    rbase := base_type(&mut c, rty);
+                                    mut fparams = 0;
+                                    if fid != 0 {
+                                        fparams = c.interfaces[fid - 1].params.len();
+                                    }
+                                    if (fparams == 1) && (find_implementation_args(&mut c, fid, f32t, u64[rbase]) != 0) {
+                                        t = float_literal_slot(&mut c, lftok, lfneg);
+                                        ty = f32t;
+                                        left_flit = false;
+                                    }
+                                }
                                 over := operator_call(&mut c, k, val(t, ty), val(rt0, rty));
                                 if over.ty != NO_TYPE {
                                     t = over.t;
@@ -62102,6 +63240,339 @@ fn reserve_compound<a>(c: (&a mut C), slot: u64, through: u64) -> u64 {
     bond(&mut c, holder, loan);
     return resource(&mut c, pin);
 }
+// The token kind of a precomputed value (primary): never produced by the lexer, only appended to
+// the token stream by compound_user_assignment for the store it compiles.
+const PRE_VALUE_TOKEN: u64 = 980;
+// The type of the place `*? name (.field | [index])*` starting at `at` and ending at `end`, read
+// from the declarations alone (no code is emitted), or NO_TYPE when it is not such a place or a step
+// cannot be typed. `calls` is set when an index expression calls something.
+fn static_place_type<a>(c: (&a mut C), at: u64, end: u64, calls: (&a mut u64)) -> u64 {
+    mut p = at;
+    mut deref_once = false;
+    if kind_at(&mut c, p) == 42 {
+        deref_once = true;
+        p += 1;
+    }
+    if kind_at(&mut c, p) != 1 {
+        return NO_TYPE;
+    }
+    name := tok_text(&mut c, p);
+    l := find_local(&mut c, name);
+    if l == 0 {
+        return NO_TYPE;
+    }
+    mut ty = local_ty(&mut c, l - 1);
+    p += 1;
+    while p < end {
+        k := kind_at(&mut c, p);
+        while is_type_id(ty) && ((ty_kind(&mut c, ty) == 7) || (ty_kind(&mut c, ty) == 38) || (ty_kind(&mut c, ty) == 10)) {
+            ty = ty_arg(&mut c, ty);
+        }
+        if (k == 46) && (kind_at(&mut c, p + 1) == 1) && (kind_at(&mut c, p + 2) != 40) {
+            if ty_kind(&mut c, ty) != 8 {
+                return NO_TYPE;
+            }
+            decl := ty_arg(&mut c, ty);
+            if (c.decls[decl].is_enum != 0) || (c.decls[decl].is_distinct != 0) {
+                return NO_TYPE;
+            }
+            field := find_field(&mut c, decl, tok_text(&mut c, p + 1));
+            if field == NO_TYPE {
+                return NO_TYPE;
+            }
+            ty = field_type(&mut c, ty, field);
+            p += 2;
+        } else if k == 91 {
+            mut depth = 0;
+            mut q = p;
+            while q < end {
+                kq := kind_at(&mut c, q);
+                if (kq == 40) || (kq == 91) || (kq == 123) {
+                    if (kq == 40) && (q > p) {
+                        exchange(calls, 1);
+                    }
+                    depth += 1;
+                } else if (kq == 41) || (kq == 93) || (kq == 125) {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                q += 1;
+            }
+            if q >= end {
+                return NO_TYPE;
+            }
+            if is_array(&mut c, ty) {
+                ty = array_elem(&mut c, ty);
+            } else if (ty_kind(&mut c, ty) == 6) || (ty_kind(&mut c, ty) == 27) {
+                ty = ty_arg(&mut c, ty);
+            } else if user_index_type(&mut c, ty) {
+                ty = user_index_output(&mut c, ty);
+                if ty == NO_TYPE {
+                    return NO_TYPE;
+                }
+            } else {
+                return NO_TYPE;
+            }
+            p = q + 1;
+        } else {
+            return NO_TYPE;
+        }
+    }
+    if deref_once {
+        if !is_type_id(ty) || ((ty_kind(&mut c, ty) != 7) && (ty_kind(&mut c, ty) != 38)) {
+            return NO_TYPE;
+        }
+        ty = ty_arg(&mut c, ty);
+    }
+    return ty;
+}
+// The element type of a user type's IndexMut (or else Index) implementation, when it has exactly one.
+fn user_index_output<a>(c: (&a mut C), ty: u64) -> u64 {
+    b := base_type(&mut c, ty);
+    mid := find_interface(&c, "ops", "IndexMut");
+    mut found = NO_TYPE;
+    for i in c.implementations.len() {
+        icon := c.implementations[i].contract;
+        ity := c.implementations[i].ty;
+        if (mid != 0) && (icon == mid) && (same_type(&mut c, ity, b) != 0) {
+            names := copy_names(&c.implementations[i].assoc_names);
+            for j in names.len() {
+                if same(names[j], "Output") {
+                    if found != NO_TYPE {
+                        return NO_TYPE;
+                    }
+                    found = c.implementations[i].assoc_types[j];
+                }
+            }
+        }
+    }
+    return found;
+}
+// `place op= value;` where the place is of a user type (a record, enum, `distinct` type or type
+// parameter): the operator token's position, or 0. Numbers keep the built-in compound assignment.
+fn compound_user_ahead<a>(c: (&a mut C)) -> u64 {
+    start := c.pos;
+    mut p = start;
+    mut depth = 0;
+    while true {
+        k := kind_at(&mut c, p);
+        if (k == 0) || (k == 59) || (k == 123) || (k == 125) || (k == 61) || (k == 261) {
+            if (k != 123) && (k != 125) {
+                return 0;
+            }
+            if depth == 0 {
+                return 0;
+            }
+        }
+        if (k == 40) || (k == 91) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) {
+            if depth == 0 {
+                return 0;
+            }
+            depth -= 1;
+        } else if (depth == 0) && (((261 < k) && (k < 267)) || (k == 275) || (k == 277) || (k == 278) || (k == 279) || (k == 280)) {
+            break;
+        }
+        p += 1;
+    }
+    opk := kind_at(&mut c, p);
+    mut calls = 0;
+    ty := static_place_type(&mut c, start, p, &mut calls);
+    mut user = false;
+    if (ty != NO_TYPE) && (ty != 0) && is_type_id(ty) {
+        k := ty_kind(&mut c, ty);
+        user = (k == 8) || (k == 39) || (k == 9) || (k == 30);
+    }
+    // `x <<= n` on a number has no assignment form of its own: it is compiled as `x = x << n`.
+    if user || (opk == 279) || (opk == 280) {
+        return p;
+    }
+    return 0;
+}
+// `place op= value;` on a user type: `place = place op value;` with the operator's implementation
+// (ops::AddAssign is not separate: `a += b` is `a = a + b`). The place is read as a value - a copy,
+// or a move out of a local that the store then re-initialises - the operator is called, and the
+// result is stored by compiling `place = <result>;` over the place's own tokens. A place whose
+// index calls something would run that call twice, so it is refused.
+fn compound_user_assignment<a>(c: (&a mut C), op_pos: u64) -> unit {
+    start := c.pos;
+    for q in start..op_pos {
+        if kind_at(&mut c, q) == 40 {
+            exchange(&mut c.pos, q);
+            fail(&mut c, "compound assignment on a user type reads its target and then stores to it, so a call in the target would run twice: bind its result to a name first");
+        }
+    }
+    opk0 := kind_at(&mut c, op_pos);
+    if (opk0 == 279) || (opk0 == 280) {
+        mut calls = 0;
+        pty := static_place_type(&mut c, start, op_pos, &mut calls);
+        mut user = false;
+        if (pty != NO_TYPE) && (pty != 0) && is_type_id(pty) {
+            pk := ty_kind(&mut c, pty);
+            user = (pk == 8) || (pk == 39) || (pk == 9) || (pk == 30);
+        }
+        if !user {
+            shift_assign_builtin(&mut c, start, op_pos);
+            return ();
+        }
+    }
+    old := expr_expected(&mut c, 1, NO_TYPE);
+    if c.pos != op_pos {
+        fail(&mut c, "expected a compound assignment operator after the target");
+    }
+    opk := kind(&mut c);
+    advance(&mut c);
+    k := compound_operator(opk);
+    hint := operator_rhs_hint(&mut c, k, old.ty);
+    rstart := c.pos;
+    mut right = expr_expected(&mut c, 0, hint);
+    rend := c.pos;
+    if (hint != NO_TYPE) && (right.ty != hint) {
+        if (right.ty == 0) && (c.lit_start == rstart) && (c.lit_end == rend) && literal_target(&mut c, hint) {
+            right = adopt_value(&mut c, right, rstart, rend, hint);
+        } else if is_f32(&mut c, hint) && is_float(&mut c, right.ty) && !is_f32(&mut c, right.ty)
+            && (c.flit_start == rstart) && (c.flit_end == rend) {
+            right = val(float_literal_slot(&mut c, c.flit_tok, c.flit_neg), hint);
+        }
+    }
+    expect(&mut c, ";");
+    after := c.pos;
+    result := operator_call(&mut c, k, old, right);
+    if result.ty == NO_TYPE {
+        exchange(&mut c.pos, op_pos);
+        names := operator_names(k);
+        mut msg = copy_bytes("compound assignment needs `impl ");
+        push_bytes(&mut msg, names.0);
+        push_bytes(&mut msg, "::");
+        push_bytes(&mut msg, names.1);
+        push_bytes(&mut msg, "` for this type");
+        fail(&mut c, msg);
+    }
+    // `place = PRE;` over the place's own tokens, then the end of the stream again.
+    first := c.toks.len();
+    mut eof_at = first;
+    if (first != 0) && (c.toks[first - 1].kind == 0) {
+        eof_at = first - 1;
+    }
+    for q in start..op_pos {
+        t := &c.toks[q];
+        tk := t.kind;
+        ts := t.start;
+        te := t.end;
+        tl := t.line;
+        tc := t.col;
+        c.toks.push(lexer::Token { kind: tk, start: ts, end: te, line: tl, col: tc });
+    }
+    op_tok := &c.toks[op_pos];
+    ostart := op_tok.start;
+    oend := op_tok.end;
+    oline := op_tok.line;
+    ocol := op_tok.col;
+    c.toks.push(lexer::Token { kind: 61, start: oend - 1, end: oend, line: oline, col: ocol + 1 });
+    c.toks.push(lexer::Token { kind: PRE_VALUE_TOKEN, start: ostart, end: oend, line: oline, col: ocol });
+    semi := &c.toks[after - 1];
+    ss := semi.start;
+    se := semi.end;
+    sl := semi.line;
+    scol := semi.col;
+    c.toks.push(lexer::Token { kind: 59, start: ss, end: se, line: sl, col: scol });
+    eof := &c.toks[eof_at];
+    es := eof.start;
+    ee := eof.end;
+    el := eof.line;
+    ecol := eof.col;
+    c.toks.push(lexer::Token { kind: 0, start: es, end: ee, line: el, col: ecol });
+    exchange(&mut c.pre_t, result.t);
+    exchange(&mut c.pre_ty, result.ty);
+    exchange(&mut c.lit_start, 0);
+    exchange(&mut c.lit_end, 0);
+    exchange(&mut c.flit_start, 0);
+    exchange(&mut c.flit_end, 0);
+    exchange(&mut c.pos, first);
+    stmt(&mut c);
+    if (c.pos != c.toks.len() - 1) || (c.pre_ty != NO_TYPE) {
+        fail(&mut c, "a compound assignment's store did not compile as one statement");
+    }
+    while c.toks.len() > first {
+        c.toks.pop()!;
+    }
+    exchange(&mut c.pos, after);
+    return ();
+}
+// `place <<= n;` / `place >>= n;` on a number: `place = place << PRE;` with the count already
+// computed, over the place's own tokens, so the shift is the expression operator's own (its count
+// check and its width).
+fn shift_assign_builtin<a>(c: (&a mut C), start: u64, op_pos: u64) -> unit {
+    exchange(&mut c.pos, op_pos + 1);
+    count := expr_expected(&mut c, 0, NO_TYPE);
+    expect(&mut c, ";");
+    after := c.pos;
+    first := c.toks.len();
+    mut eof_at = first;
+    if (first != 0) && (c.toks[first - 1].kind == 0) {
+        eof_at = first - 1;
+    }
+    op_tok := &c.toks[op_pos];
+    ostart := op_tok.start;
+    oend := op_tok.end;
+    oline := op_tok.line;
+    ocol := op_tok.col;
+    mut half = 60;
+    if c.toks[op_pos].kind == 280 {
+        half = 62;
+    }
+    for q in start..op_pos {
+        t := &c.toks[q];
+        tk := t.kind;
+        ts := t.start;
+        te := t.end;
+        tl := t.line;
+        tc := t.col;
+        c.toks.push(lexer::Token { kind: tk, start: ts, end: te, line: tl, col: tc });
+    }
+    c.toks.push(lexer::Token { kind: 61, start: oend - 1, end: oend, line: oline, col: ocol + 2 });
+    for q in start..op_pos {
+        t := &c.toks[q];
+        tk := t.kind;
+        ts := t.start;
+        te := t.end;
+        tl := t.line;
+        tc := t.col;
+        c.toks.push(lexer::Token { kind: tk, start: ts, end: te, line: tl, col: tc });
+    }
+    c.toks.push(lexer::Token { kind: half, start: ostart, end: ostart + 1, line: oline, col: ocol });
+    c.toks.push(lexer::Token { kind: half, start: ostart + 1, end: ostart + 2, line: oline, col: ocol + 1 });
+    c.toks.push(lexer::Token { kind: PRE_VALUE_TOKEN, start: ostart, end: oend, line: oline, col: ocol });
+    semi := &c.toks[after - 1];
+    ss := semi.start;
+    se := semi.end;
+    sl := semi.line;
+    scol := semi.col;
+    c.toks.push(lexer::Token { kind: 59, start: ss, end: se, line: sl, col: scol });
+    eof := &c.toks[eof_at];
+    es := eof.start;
+    ee := eof.end;
+    el := eof.line;
+    ecol := eof.col;
+    c.toks.push(lexer::Token { kind: 0, start: es, end: ee, line: el, col: ecol });
+    exchange(&mut c.pre_t, count.t);
+    exchange(&mut c.pre_ty, count.ty);
+    exchange(&mut c.lit_start, 0);
+    exchange(&mut c.lit_end, 0);
+    exchange(&mut c.pos, first);
+    stmt(&mut c);
+    if (c.pos != c.toks.len() - 1) || (c.pre_ty != NO_TYPE) {
+        fail(&mut c, "a shift assignment's store did not compile as one statement");
+    }
+    while c.toks.len() > first {
+        c.toks.pop()!;
+    }
+    exchange(&mut c.pos, after);
+    return ();
+}
 fn compound_operator(k: u64) -> u64 {
     if k == 262 {
         return 43;
@@ -62126,6 +63597,12 @@ fn compound_operator(k: u64) -> u64 {
     }
     if k == 278 {
         return 124;
+    }
+    if k == 279 {
+        return 271;
+    }
+    if k == 280 {
+        return 272;
     }
     return 267;
 }
@@ -62904,6 +64381,36 @@ fn index_assignment<a>(c: (&a mut C)) -> unit {
     mut op = 0;
     if operator != 61 {
         op = compound_operator(operator);
+    }
+    if (c.raw == 0) && user_index_type(&mut c, x.ty) {
+        // `grid[i] = v` (or `grid[i] op= v` on a numeric element) on a type with `impl
+        // ops::IndexMut`: the store goes through the reference `index_mut` returns.
+        r := index_view(&mut c, base, 2);
+        elem := ty_arg(&mut c, r.ty);
+        exchange(&mut c.lit_start, ls);
+        exchange(&mut c.lit_end, le);
+        exchange(&mut c.lit_value, lv);
+        exchange(&mut c.lit_negative, ln);
+        exchange(&mut c.flit_start, fs);
+        exchange(&mut c.flit_end, fe);
+        exchange(&mut c.flit_tok, ft);
+        exchange(&mut c.flit_neg, fneg);
+        v = adopt_value(&mut c, v, vstart, vend, elem);
+        if operator != 61 {
+            if !(integer(&mut c, elem) || is_float(&mut c, elem)) {
+                fail(&mut c, "compound assignment needs numeric elements");
+            }
+            old := ref_load(&mut c, r.t, elem);
+            v = compound_value(&mut c, op, old, v, elem);
+        }
+        require_type(&mut c, v.ty, elem);
+        rt := r.t;
+        old_val := exchange_into(&mut c, r, v);
+        discard_value(&mut c, old_val);
+        release_temporary(&mut c, rt);
+        exchange(&mut c.pos, after);
+        exchange(&mut c.pv_element, old_element);
+        return ();
     }
     if is_array(&mut c, x.ty) {
         elem := array_elem(&mut c, x.ty);
@@ -66201,6 +67708,13 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         pv_ir_add_all(&mut c, &claimed);
         return ();
     }
+    if c.raw == 0 {
+        cop := compound_user_ahead(&mut c);
+        if cop != 0 {
+            compound_user_assignment(&mut c, cop);
+            return ();
+        }
+    }
     if index_assignment_ahead(&mut c) != 0 {
         groups := assign_chain(&mut c)[2];
         if (groups == 1) & map_assignment_ahead(&mut c) {
@@ -68891,8 +70405,9 @@ pub fn source_digest<a>(data: &a [u8]) -> u8[] {
 // Format 7 added the effect summary rows of every listed function; format 8 gives an `Atomic<T>`
 // its element type; format 9 carries a `dyn` type's bounds; format 10 adds the SIMD vector types
 // (kind 36: the element, and the lane count in the mode). Format 15 gives every struct field its
-// visibility byte and a declaration its `@move` bit (128 of the kind byte); format 16 marks a view that
-// is `&str` (one flag after a view's slots) and encodes typed C-compatible enums (dkind 7).
+// visibility byte and a declaration its `@move` bit (128 of the kind byte); format 16 marks `&str`
+// views, encodes typed C-compatible enums (dkind 7) and distinct newtypes (dkind 6, kind 39), and
+// carries interface type parameters/defaults, implementation type arguments and projection arguments.
 const IFACE_VERSION: u64 = 16;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
@@ -69356,7 +70871,7 @@ fn iface_w_type_now<a>(c: (&a mut C), out: (&a mut u8[]), deps: (&a mut u64[]), 
     // same declaration re-encode differently in a run that registered its interfaces in another
     // order - which is what `grail iface roundtrip` caught on an `assoc` type bound.
     mut written_mode = mode;
-    if k == 30 {
+    if (k == 30) || (k == 39) {
         written_mode = 0;
     }
     iface_wv(&mut body, written_mode);
@@ -69388,6 +70903,10 @@ fn iface_w_type_now<a>(c: (&a mut C), out: (&a mut u8[]), deps: (&a mut u64[]), 
         || (k == 27) || (k == 29) || (k == 34) || (k == 35) || (k == 36) || (k == 38) {
         // One nested type in the payload (an `Atomic<T>` carries its element since format 8, a SIMD
         // vector its element and lane count, in the mode, since format 9).
+        iface_w_type(&mut c, &mut body, &mut deps, arg);
+    } else if k == 39 {
+        // A distinct type (v16): its declaration by name, then its underlying type.
+        iface_w_ref(&mut c, &mut body, mode);
         iface_w_type(&mut c, &mut body, &mut deps, arg);
     } else if k == 8 {
         owner := c.decls[arg].module.copy();
@@ -69460,6 +70979,11 @@ fn iface_w_type_now<a>(c: (&a mut C), out: (&a mut u8[]), deps: (&a mut u64[]), 
         deps.push(2);
         deps.push(id);
         iface_wv(&mut body, mode % 1024);
+        // The interface's arguments (`<Vec3 as Mul<f32>>::Output`, v16).
+        iface_wv(&mut body, args.len());
+        for i in args.len() {
+            iface_w_type(&mut c, &mut body, &mut deps, args[i]);
+        }
     } else if k == 15 {
         iface_w_iface_ref(&mut c, &mut body, arg);
         deps.push(2);
@@ -69813,6 +71337,23 @@ fn iface_r_type<a>(p: (&a mut IR), c: (&a mut C)) -> u64 {
                 }
             }
         }
+    } else if tag == 39 {
+        module := iface_rs(&mut p);
+        name := iface_rs(&mut p);
+        if p.phase == 0 {
+            push_bytes(&mut p.rtext, "(distinct ");
+            push_bytes(&mut p.rtext, module);
+            push_bytes(&mut p.rtext, "::");
+            push_bytes(&mut p.rtext, name);
+            p.rtext.push(32);
+        }
+        inner := iface_r_type(&mut p, &mut c);
+        if p.phase == 0 {
+            p.rtext.push(41);
+        } else if p.phase == 2 {
+            decl := iface_find_decl(&mut c, &mut p, module, name);
+            id = iface_intern_args(&mut p, &mut c, tag, inner, decl, rs, u64[]);
+        }
     } else if (tag == 23) || (tag == 28) {
         module := iface_rs(&mut p);
         name := iface_rs(&mut p);
@@ -69906,10 +71447,20 @@ fn iface_r_type<a>(p: (&a mut IR), c: (&a mut C)) -> u64 {
             push_bytes(&mut p.rtext, name);
             p.rtext.push(32);
             decimal(&mut p.rtext, index);
+        }
+        nargs := iface_rv(&mut p);
+        mut pargs = u64[];
+        for i in nargs {
+            if p.phase == 0 {
+                p.rtext.push(32);
+            }
+            pargs.push(iface_r_type(&mut p, &mut c));
+        }
+        if p.phase == 0 {
             p.rtext.push(41);
         } else if p.phase == 2 {
             fixed_id := iface_find_iface(&mut c, &mut p, module, name);
-            id = iface_intern_full(&mut p, &mut c, tag, param, fixed_id * 1024 + index, u64[]);
+            id = iface_intern_args(&mut p, &mut c, tag, param, fixed_id * 1024 + index, u64[], pargs);
         }
     } else if tag == 15 {
         module := iface_rs(&mut p);
@@ -70098,6 +71649,9 @@ fn iface_enc_decl<a>(c: (&a mut C), index: u64, module: &a [u8], deps: (&a mut u
         dkind = 2;
     } else if c_layout != 0 {
         dkind = 1;
+    } else if c.decls[index].is_distinct != 0 {
+        // `distinct Name = T;` (v16): one field, `0`, of the underlying type.
+        dkind = 6;
     }
     if c.decls[index].is_copy != 0 {
         dkind = dkind | 64;
@@ -70667,6 +72221,23 @@ fn iface_items<a>(c: (&a mut C), m: &a [u8]) -> IItem[] {
         }
         assoc := copy_names(&c.interfaces[index].assoc);
         iface_w_str_list(&mut body, &assoc);
+        // `interface Add<Rhs = Self>` (v16): each parameter's name and default - 0 none, 1 `Self`,
+        // 2 a type that follows.
+        iparams := copy_names(&c.interfaces[index].params);
+        idefaults := copy_numbers(&c.interfaces[index].param_defaults);
+        iface_wv(&mut body, iparams.len());
+        for j in iparams.len() {
+            iface_ws(&mut body, iparams[j]);
+            d := idefaults[j];
+            if d == NO_TYPE {
+                iface_wv(&mut body, 0);
+            } else if (ty_kind(&mut c, d) == 9) && (ty_arg(&mut c, d) == 0) {
+                iface_wv(&mut body, 1);
+            } else {
+                iface_wv(&mut body, 2);
+                iface_type(&mut c, &mut body, &mut deps, d);
+            }
+        }
         n := items.len();
         items.push(
             IItem {
@@ -70736,6 +72307,12 @@ fn iface_items<a>(c: (&a mut C), m: &a [u8]) -> IItem[] {
         for j in names.len() {
             iface_ws(&mut body, names[j]);
             iface_type(&mut c, &mut body, &mut deps, types[j]);
+        }
+        // `impl ops::Mul<f32> for Vec3` (v16): the interface's type arguments, defaults filled in.
+        impl_args := copy_numbers(&c.implementations[index].args);
+        iface_wv(&mut body, impl_args.len());
+        for j in impl_args.len() {
+            iface_type(&mut c, &mut body, &mut deps, impl_args[j]);
         }
         n := items.len();
         items.push(
@@ -71610,6 +73187,8 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
             push_bytes(&mut p.rtext, " typed-enum");
         } else if kind == 1 {
             push_bytes(&mut p.rtext, " record");
+        } else if kind == 6 {
+            push_bytes(&mut p.rtext, " distinct");
         } else {
             push_bytes(&mut p.rtext, " struct");
         }
@@ -71652,6 +73231,7 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
             repr: repr,
             discs: u64[],
             dense: 0,
+            is_distinct: u64(kind == 6),
             regions: lifetimes,
             types: params,
             success: 0,
@@ -72420,11 +74000,67 @@ fn iface_rec_iface<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8], source_index
             push_bytes(&mut p.rtext, assoc[assoc.len() - 1]);
         }
     }
+    nparams := iface_rv(&mut p);
+    mut pnames = u8[][];
+    mut pkinds = u64[];
+    mut ptypes = u64[];
+    for i in nparams {
+        pnames.push(iface_rs(&mut p));
+        pk := iface_rv(&mut p);
+        pkinds.push(pk);
+        if p.phase == 0 {
+            iface_rt_indent(&mut p, "  param ");
+            push_bytes(&mut p.rtext, pnames[pnames.len() - 1]);
+            if pk == 1 {
+                push_bytes(&mut p.rtext, " = Self");
+            } else if pk == 2 {
+                push_bytes(&mut p.rtext, " = ");
+            }
+        }
+        if pk == 2 {
+            ptypes.push(iface_r_type(&mut p, &mut c));
+        } else {
+            ptypes.push(NO_TYPE);
+        }
+    }
     mut id = 0;
     if p.phase == 1 {
         id = ensure_interface(&mut c, copy_bytes(module), copy_bytes(name));
         exchange(&mut c.interfaces[id - 1].defined, 1);
         exchange(&mut c.interfaces[id - 1].public, public);
+        exchange(&mut c.interfaces[id - 1].params, copy_names(&pnames));
+        // The associated types too: a bound read before the definition phase
+        // (`T: ops::Add<Output = T>`) names them.
+        for i in assoc.len() {
+            known := copy_names(&c.interfaces[id - 1].assoc);
+            mut have = false;
+            for j in known.len() {
+                if same(known[j], assoc[i]) {
+                    have = true;
+                }
+            }
+            if !have {
+                mut item = &mut c.interfaces[id - 1];
+                item.assoc.push(assoc[i].copy());
+            }
+        }
+    }
+    if (p.phase == 2) && (nparams != 0) {
+        pid := iface_find_iface(&mut c, &mut p, module, name);
+        proof := intern(&mut c, 15, pid);
+        mut proofs = u64[];
+        proofs.push(proof);
+        self_ty := intern_args(&mut c, 9, 0, 0, u64[], proofs);
+        mut defaults = u64[];
+        for i in nparams {
+            if pkinds[i] == 1 {
+                defaults.push(self_ty);
+            } else {
+                defaults.push(ptypes[i]);
+            }
+        }
+        exchange(&mut c.interfaces[pid - 1].params, copy_names(&pnames));
+        exchange(&mut c.interfaces[pid - 1].param_defaults, defaults);
     }
     if p.phase == 2 {
         id = iface_find_iface(&mut c, &mut p, module, name);
@@ -72509,6 +74145,14 @@ fn iface_rec_impl<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8], source_index:
         }
         types.push(iface_r_type(&mut p, &mut c));
     }
+    nargs := iface_rv(&mut p);
+    mut impl_args = u64[];
+    for i in nargs {
+        if p.phase == 0 {
+            iface_rt_indent(&mut p, "  arg ");
+        }
+        impl_args.push(iface_r_type(&mut p, &mut c));
+    }
     if p.phase == 2 {
         id := iface_find_iface(&mut c, &mut p, contract_module, contract_name);
         c
@@ -72522,7 +74166,8 @@ fn iface_rec_impl<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8], source_index:
                     file: source_index,
                     pos: 0,
                     assoc_names: names,
-                    assoc_types: types
+                    assoc_types: types,
+                    args: impl_args
                 }
             );
         implementation = c.implementations.len();
@@ -72610,6 +74255,7 @@ fn iface_rec_env<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8]) -> unit {
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
+                    is_distinct: 0,
                     regions: 0,
                     types: 0,
                     success: 0,
@@ -73514,6 +75160,14 @@ fn iface_type_raw<a, b>(out: (&a mut u8[]), c: (&b mut C), ty: u64) -> unit {
         push_bytes(&mut out, ")");
         return ();
     }
+    if k == 39 {
+        push_bytes(&mut out, "(distinct ");
+        iface_decl_ref(&mut out, &mut c, mode);
+        out.push(32);
+        iface_type_raw(&mut out, &mut c, arg);
+        push_bytes(&mut out, ")");
+        return ();
+    }
     if k == 8 {
         // `T?` / `T | E` are structural: the compiler synthesises one declaration per member
         // count (`.union::Union2`, `.result::Result2_1`), so an interface states the members and
@@ -73611,6 +75265,11 @@ fn iface_type_raw<a, b>(out: (&a mut u8[]), c: (&b mut C), ty: u64) -> unit {
         iface_interface_ref(&mut out, &mut c, mode / 1024);
         out.push(32);
         decimal(&mut out, mode % 1024);
+        pargs := type_args(&mut c, ty);
+        for i in pargs.len() {
+            out.push(32);
+            iface_type_raw(&mut out, &mut c, pargs[i]);
+        }
         push_bytes(&mut out, ")");
         return ();
     }
@@ -74876,6 +76535,8 @@ pub fn main() -> u64 {
         err_solved_open: u64[],
         dyn_ifaces: u64[],
         headers_complete: 0,
+        pre_t: 0,
+        pre_ty: NO_TYPE,
         resources: Resource[],
         loopmark: 0,
         result: NO_TYPE,
@@ -74952,6 +76613,7 @@ pub fn main() -> u64 {
         iface_used: u8[][],
         body_module: u8[],
         drop_iface: 0,
+        ordinal_iface: 0,
         drop_generic: 0,
         drop_refs: u64[],
         drop_names: u8[][],
@@ -75115,6 +76777,7 @@ pub fn main() -> u64 {
     }
     // `Drop` exists in every program, before any source is parsed (builtin_drop_interface).
     builtin_drop_interface(&mut c);
+    builtin_ordinal_interface(&mut c);
     host_fn(&mut c, "target", 0);
     host_fn(&mut c, "argc", 0);
     host_fn(&mut c, "arg", 2);
