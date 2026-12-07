@@ -139,10 +139,10 @@ The FFI is implemented and executed (`docs/ffi.md` is the contract): `extern "C"
 `unsafe` calls, symbol renaming and link notes; scalar, float (by call and by callback) and
 narrow-integer parameters and results, extended and re-extended per target;
 `f32`/`f64` and narrow C-layout record fields written at their own width; byte/string views, `CStr`
-and bare `cptr`/`cptr_mut`/`cnull`; the address of a Grail-owned `extern "C"` record as a value
-(`cptr(&r)`/`cptr_mut(&mut r)`), so a struct can point at another struct and a record of embedded
+and bare `.cptr()`/`.cptr_mut()`/`CPtr::null()`; the address of a Grail-owned `@c struct` as a value
+(`r.cptr()`/`r.cptr_mut()`), so a struct can point at another struct and a record of embedded
 records is an array of structs; opaque handles, nameable across modules and comparable by identity,
-including a record of handle fields as an array of handles; C-layout `extern "C" record` values by
+including a record of handle fields as an array of handles; C-layout `@c struct` values by
 pointer and as by-value *results* (SysV eightbyte classes, AAPCS64 HFAs, RV64 flattening, nested
 records and float fields included); records passed by value as *arguments* spelled `v: byval R` on
 SysV x86-64, AAPCS64 and RV64; out-parameter slots (`slot: &mut H`) for handles, bare pointers and
@@ -241,7 +241,7 @@ bun tools/windows.mjs selfhost   # grail.exe under Wine: hello end to end, self-
 bun tools/windows.mjs compiler   # the compiler as grail.exe (PE), cross-built
 bun tools/native.mjs compiler --target macos-aarch64   # the compiler as Mach-O
 bun tools/test-macos.mjs        # Mach-O objects/images, frameworks, signatures, driver links
-bun tools/test-ffi.mjs          # extern "C" records/handles/callbacks/byval/out-params
+bun tools/test-ffi.mjs          # @c structs/handles/callbacks/byval/out-params
 bun tools/test-ffi-runtime.mjs  # Grail File/Error wrapper over the C ABI
 bun test tools/platforms.test.mjs tools/archive.test.mjs tools/sign.test.mjs
 bun tools/test-debug-lines.mjs  # Linux x86-64 DWARF line rows and `grail debug lines`
