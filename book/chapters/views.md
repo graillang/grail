@@ -40,7 +40,7 @@ fn main() {
     r := span::span_of(&stored, 1, 3); // the range, and the slice it was made from
     assert(r.len() == 2);
     assert(r.same_as(&name));
-    assert(opens_with(&r, &name));
+    assert(opens_with(r, &name));
     over := span::span_of(&stored, 2, 9); // refused here: `stored` has no index 9
     assert(over.len() == 0);
 }

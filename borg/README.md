@@ -387,12 +387,12 @@ and an absent file, naming each reason.
 - **No tuples**, so the recursive-descent parser returns `Parsed { value, at }`. Positions travel by
   value; a `&mut` cursor cannot be threaded because a `&mut` parameter is consumed by the call that
   receives it and cannot be used again, and cannot cross a loop back edge.
-- **Methods reborrow, free functions do not.** `impl` methods taking `self: (&a mut Reader)` can call
+- **Methods reborrow, free functions do not.** `impl` methods taking `&a mut self` can call
   one another and mutate through `self` in a loop; the equivalent free functions had to be rewritten
   into methods (`Reader`, `Builder`, `Flattener`). Passing a reference-typed argument twice requires
   an explicit reborrow (`&wanted`), which is what `lib/hashmap.grl` already does.
-- **Byte helpers take `u64`.** Indexing a `u8[]` yields a word, not a `u8`, so `is_space`, `hex_value`
-  and friends are `u64`-valued; `u64(...)` is needed to widen a `u8` payload explicitly.
+- **Byte helpers take `u64`.** `is_space`, `hex_value` and friends are `u64`-valued, and indexing a
+  `u8[]` yields a `u8`, so `.u64()` widens a byte explicitly (`self.text[self.pos].u64()`).
 - **A foreign nominal type cannot be used as a reference parameter or constructed literally.** The
   walk that turns a parsed value into shape lines lives in `borg_toml` (`flatten`) rather than in
   the test, and `empty_table()` exists so `borg_config` can stand in for an absent section. Reading
@@ -409,9 +409,10 @@ and an absent file, naming each reason.
   exceeds six parameters"); the supervision test hit this building a log line.
 - **Matching an `Option`/enum *field* of a borrow moves it**, so the supervisor's policy and state are
   read through one-line copy helpers.
-- **Smaller findings**: `const` is not accepted (use a function); `mut x := v` is invalid (`mut x = v`);
-  match patterns use bare variant names (`Num(t)`, not `Json::Num(t)`); a statement after a diverging
-  `loop` is rejected as unreachable; the four `cfg`-free test programs need no compiler flags.
+- **Smaller findings**: when the port was written `const` was not accepted (it uses functions); a
+  mutable local is `mut x := v`, and bare `x = v` is always assignment; match patterns use bare
+  variant names (`Num(t)`, not `Json::Num(t)`); a statement after a diverging `loop` is rejected as
+  unreachable; the four `cfg`-free test programs need no compiler flags.
 
 ## Not in scope yet
 

@@ -228,7 +228,7 @@ is refused by name. `Arc` gives shared *ownership*, not shared *mutation* - that
 
 ```grl
 use arena;
-mut a := arena::new<Node>();
+mut a := arena::Arena<Node>::new();
 root := a.insert(Node { weight: 1 });
 child := a.insert(Node { weight: 2 });
 println("{}", a.get(&root)!.weight);

@@ -76,7 +76,7 @@ use btree;
 use order;
 
 fn main() {
-    mut pages := btree::new<string, u64>();
+    mut pages := btree::BTreeMap<string, u64>::new();
     pages.insert("beta".text(), 2);
     pages.insert("alpha".text(), 1);
     pages.insert("gamma".text(), 3);
