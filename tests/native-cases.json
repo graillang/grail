@@ -10214,11 +10214,8 @@
   {
     "name": "exprif-borrows",
     "source": "fn main() {\n    a := 1;\n    b := 2;\n    c := 1 == 1;\n    r := if c { &a } else { &b };\n    println(\"{}\", *r);\n}\n",
-    "reject": true,
-    "diagnostic": [
-      "an `if` expression cannot produce a value that borrows",
-      "use the reference inside each arm"
-    ]
+    "status": 0,
+    "stdout": "1\n"
   },
   {
     "name": "exprif-statement-word",
@@ -10282,10 +10279,8 @@
   {
     "name": "exprif-match-borrows",
     "source": "fn main() {\n    a := 1;\n    b := 2;\n    r := match 1 { 0 => &a, _ => &b };\n    println(\"{}\", *r);\n}\n",
-    "reject": true,
-    "diagnostic": [
-      "an expression `match` cannot produce a value that borrows"
-    ]
+    "status": 0,
+    "stdout": "2\n"
   },
   {
     "name": "exprif-match-no-value",
@@ -20801,10 +20796,8 @@
   {
     "name": "tail-block-expression-borrows",
     "source": "fn main() {\n    a := 5;\n    r := { &a };\n    println(*r);\n}\n",
-    "reject": true,
-    "diagnostic": [
-      "a block expression cannot produce a value that borrows"
-    ]
+    "status": 0,
+    "stdout": "5\n"
   },
   {
     "name": "tail-binding-keeps-semicolon",
@@ -21411,8 +21404,8 @@
   {
     "name": "const-record-points-to-static",
     "source": "struct P {\n    x: u64,\n    y: u64\n}\nconst ORIGIN: P = P { x: 1, y: 2 };\nfn main() {\n    println(ORIGIN.x);\n}\n",
-    "reject": true,
-    "diagnostic": "a record value computed while compiling is a static: write `static ORIGIN: P = P { .. };`"
+    "status": 0,
+    "stdout": "1\n"
   },
   {
     "name": "const-order-within-module",
@@ -21769,5 +21762,62 @@
     "source": "struct S { s: string, n: u64 }\nfn main() -> u64 { a := S { s: \"hi\", n: 1 }; b := a with { n: 2 }; return a.n + b.n; }\n",
     "reject": true,
     "diagnostic": "moved"
+  },
+  {
+    "name": "p2b-borrowed-if-match-block-and-mut",
+    "source": "fn pick<a>(c: bool, x: &a u64, y: &a u64) -> &a u64 { return if c { x } else { y }; }\nfn main() -> u64 {\n    mut a = 10;\n    mut b = 20;\n    ra := &a;\n    r1 := if true { ra } else { &b };\n    if (*r1 != 10) || (*ra != 10) { return 1; }\n    rm := if true { &mut a } else { &mut b };\n    *rm = 77;\n    rmix := if false { &mut a } else { &b };\n    if *rmix != 20 { return 2; }\n    rb := { k := 1; &b };\n    s := \"hi\";\n    sl: &[u8] = if false { &s } else { \"ok\" };\n    if (*pick(true, &a, &b) == 77) && (*rb == 20) && (sl == b\"ok\") {\n        println(1);\n    }\n    return 0;\n}\n",
+    "status": 0,
+    "stdout": "1\n"
+  },
+  {
+    "name": "p2b-borrowed-if-dangling-rejected",
+    "source": "fn main() { a := 1; r := if true { local := 2; &local } else { &a }; println(*r); }\n",
+    "reject": true,
+    "diagnostic": "borrowed"
+  },
+  {
+    "name": "p2b-borrowed-if-mutate-conflict-rejected",
+    "source": "fn main() { mut a = 1; mut b = 2; r := if true { &a } else { &b }; b = 9; println(*r); }\n",
+    "reject": true,
+    "diagnostic": "borrow"
+  },
+  {
+    "name": "p2b-let-else-owned-ref-and-mut",
+    "source": "enum E { A(string), B(u64) }\nfn f_own(e: E) -> u64 { let E::A(s) = e else { return 9; }; return s.len(); }\nfn f_ref(e: &E) -> u64 { let E::A(s) = e else { return 8; }; return s.len(); }\nfn f_mut(o: u64?) -> u64 { let Some(mut x) = o else { return 0; }; x += 3; return x; }\nfn main() -> u64 {\n    e := E::A(\"hey\");\n    if (f_own(E::A(\"hello\")) == 5) && (f_own(E::B(1)) == 9) && (f_ref(&e) == 3) && (f_mut(Some(39)) == 42) && (f_mut(None) == 0) {\n        println(1);\n    }\n    return 0;\n}\n",
+    "status": 0,
+    "stdout": "1\n"
+  },
+  {
+    "name": "p2b-let-else-non-diverging-rejected",
+    "source": "fn main() { o: u64? = Some(1); mut x = 0; let Some(v) = o else { x = 1; }; println(v + x); }\n",
+    "reject": true,
+    "diagnostic": "diverge"
+  },
+  {
+    "name": "p2b-labeled-loops-and-break-value",
+    "source": "fn tail_loop() -> u64 { mut i = 0; loop { i += 1; if i == 6 { break i * 7; } } }\nfn main() -> u64 {\n    mut hit = 0;\n    'outer: for i in 0..5 {\n        for j in 0..5 {\n            s := \"abc\";\n            if (i == 2) && (j == 3) { hit = s.len() + i * 10 + j; break 'outer; }\n        }\n    }\n    mut csum = 0;\n    'row: for i in 0..4 { for j in 0..4 { if j == 2 { continue 'row; } csum += 1; } }\n    lv := 'find: loop { for i in 0..10 { if i == 4 { break 'find i * 10; } } break 'find 0; };\n    a := 11; b := 22;\n    rb := loop { if hit == 26 { break &a; } break &b; };\n    if (hit == 26) && (csum == 8) && (lv == 40) && (tail_loop() == 42) && (*rb == 11) {\n        println(1);\n    }\n    return 0;\n}\n",
+    "status": 0,
+    "stdout": "1\n"
+  },
+  {
+    "name": "p2b-inclusive-range-and-iter-range",
+    "modules": [
+      "lib/iter.grl"
+    ],
+    "source": "fn main() -> u64 {\n    mut s = 0; for i in 0..=10 { s += i; }\n    mut bc = 0; for b in 0u8..=255u8 { bc += 1; }\n    mut ss: i32 = 0; for x in -3i32..=3i32 { ss += x; }\n    mut em = 0; for i in 5..=3 { em += 1; }\n    mc := match 'z' { 'a'..='z' => 1, _ => 0 };\n    v := u64[10, 20, 30, 40, 50];\n    arr := [1, 2, 3, 4];\n    m1 := (1..6).map(|n: u64| -> u64 n * 2).collect();\n    m2 := (1..=5).filter(|n: &u64| -> bool (*n % 2) == 1).collect();\n    if (s == 55) && (bc == 256) && (ss == 0) && (em == 0) && (mc == 1)\n        && (v[1..=3].len() == 3) && (b\"abcdef\"[1..=4] == b\"bcde\") && (arr[1..=2].len() == 2)\n        && (m1.len() == 5) && (m1[4] == 10) && (m2.len() == 3) && (m2[2] == 5) {\n        println(1);\n    }\n    return 0;\n}\n",
+    "status": 0,
+    "stdout": "1\n"
+  },
+  {
+    "name": "p2b-raw-strings-and-multiline",
+    "source": "fn main() -> u64 {\n    r1 := r\"a\\nb\\t\\\";\n    r2 := r#\"quote \"here\" and \\x\"#;\n    r3 := r##\"nested \"# ok\"##;\n    rb := br#\"raw\\n\"bytes\"\"#;\n    ml := \"line1\nline2\";\n    if (r1.len() == 7) && (r1[1] == b'\\\\') && (r2.len() == 19) && (r3.len() == 12) && (rb.len() == 12) && (ml.len() == 11) && (ml[5] == 10) {\n        println(1);\n    }\n    return 0;\n}\n",
+    "status": 0,
+    "stdout": "1\n"
+  },
+  {
+    "name": "p2b-const-records-and-arrays",
+    "source": "@derive(Copy)\nstruct V3 { x: f32, y: f32, z: f32 }\n@derive(Copy)\nstruct Cfg { a: u32, b: u32 = 99 }\nconst ORIG: V3 = V3 { x: 1.5, y: -2.25, z: 3.0 };\nconst CFG: Cfg = Cfg { a: 7 };\nconst TAB: [u32; 4] = [10, 20, 30, 40];\nconst REP: [i16; 3] = [-5; 3];\nconst VS: [V3; 2] = [ORIG, V3 { x: 4.0, y: 5.0, z: 6.0 }];\nconst X2: f32 = ORIG.x + 0.5;\nconst S01: u32 = TAB[0] + TAB[1];\nfn main() -> u64 {\n    mut i = 2;\n    if (ORIG.y == -2.25) && (CFG.b == 99) && (TAB[i] == 30) && (REP[1] == -5) && (VS[1].x == 4.0) && (X2 == 2.0) && (S01 == 30) {\n        println(1);\n    }\n    return 0;\n}\n",
+    "status": 0,
+    "stdout": "1\n"
   }
 ]

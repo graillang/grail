@@ -29,7 +29,7 @@ fn whitespace(c: u64) -> bool {
 // What may follow a tick-prefixed name and still make it a lifetime rather than a character literal
 // that never closed: `>` `,` `)` ` ` `&` `[` `|` `;` and a line break.
 fn lifetime_stop(c: u64) -> bool {
-    return (c == 62) || (c == 44) || (c == 41) || (c == 32) || (c == 38) || (c == 91) || (c == 124) || (c == 59) || (c == 10);
+    return (c == 62) || (c == 44) || (c == 41) || (c == 32) || (c == 38) || (c == 91) || (c == 124) || (c == 59) || (c == 10) || (c == 13) || (c == 58) || (c == 125);
 }
 fn punctuation(c: u64) -> bool {
     return (c == 40)
@@ -417,6 +417,48 @@ pub fn calls_iter<a>(text: &a [u8]) -> bool {
     return false;
 }
 
+// Whether a source writes a parenthesised range expression `(a..b)` / `(a..=b)` (e.g. `(1..6).map(...)`),
+// which lowers to `iter::upto` / `iter::upto_inclusive` without requiring an explicit `use iter;`.
+pub fn uses_range_expr<a>(text: &a [u8]) -> bool {
+    n := text.len();
+    mut i = 0;
+    mut pdepth = 0;
+    mut bdepth = 0;
+    while i + 1 < n {
+        ch := text[i];
+        if (ch == 47) && (text[i + 1] == 47) {
+            while (i < n) && (text[i] != 10) {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == 34 {
+            i += 1;
+            while (i < n) && (text[i] != 34) {
+                if text[i] == 92 {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == 40 {
+            pdepth += 1;
+        } else if (ch == 41) && (pdepth != 0) {
+            pdepth -= 1;
+        } else if ch == 91 {
+            bdepth += 1;
+        } else if (ch == 93) && (bdepth != 0) {
+            bdepth -= 1;
+        } else if (ch == 46) && (text[i + 1] == 46) && (pdepth != 0) && (bdepth == 0) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
 // This is the seed's lexical boundary scanner, not string decoding: a
 // backslash protects the following byte, including a quote or backslash.
 // Escape validity and decoded UTF-8 validity belong to the literal parser.
@@ -496,8 +538,55 @@ pub fn tokenize<a>(source: &a [u8]) -> Token[] {
         }
         start := i;
         mut kind = 0;
+        // Raw byte string `br"..."` / `br#"..."#` (token kind 7) and raw string `r"..."` / `r#"..."#` (token kind 3).
+        mut raw_kind = 0;
+        mut raw_hashes = 0;
+        mut raw_open = 0;
+        if (c == 98) && (i + 2 < size) && (source[i + 1] == 114) {
+            mut j = i + 2;
+            while (j < size) && (source[j] == 35) {
+                j = j + 1;
+            }
+            if (j < size) && (source[j] == 34) {
+                raw_kind = 7;
+                raw_hashes = j - (i + 2);
+                raw_open = j + 1;
+            }
+        } else if (c == 114) && (i + 1 < size) {
+            mut j = i + 1;
+            while (j < size) && (source[j] == 35) {
+                j = j + 1;
+            }
+            if (j < size) && (source[j] == 34) {
+                raw_kind = 3;
+                raw_hashes = j - (i + 1);
+                raw_open = j + 1;
+            }
+        }
+        if raw_kind != 0 {
+            kind = raw_kind;
+            i = raw_open;
+            mut closed = 0;
+            while i < size {
+                if source[i] == 34 {
+                    mut h = 0;
+                    while (h < raw_hashes) && (i + 1 + h < size) && (source[i + 1 + h] == 35) {
+                        h = h + 1;
+                    }
+                    if h == raw_hashes {
+                        i = i + 1 + raw_hashes;
+                        closed = 1;
+                        break;
+                    }
+                }
+                i = i + 1;
+            }
+            if closed == 0 {
+                kind = 996;
+                i = size;
+            }
         // b"...": a static byte-slice literal (token kind 7, typed &[u8], zero heap alloc).
-        if (c == 98) && (i + 1 < size) && (source[i + 1] == 34) {
+        } else if (c == 98) && (i + 1 < size) && (source[i + 1] == 34) {
             kind = 7;
             i = i + 2;
             mut closed = 0;
@@ -508,13 +597,9 @@ pub fn tokenize<a>(source: &a [u8]) -> Token[] {
                     closed = 1;
                     break;
                 }
-                if b < 32 {
-                    if b == 10 {
-                        kind = 996;
-                    } else {
-                        kind = 995;
-                        i = i + 1;
-                    }
+                if (b < 32) && (b != 10) && (b != 13) {
+                    kind = 995;
+                    i = i + 1;
                     closed = 1;
                     break;
                 }
@@ -693,16 +778,9 @@ pub fn tokenize<a>(source: &a [u8]) -> Token[] {
                         closed = 1;
                         break;
                     }
-                    if b < 32 {
-                        // A literal newline is the mistake a string with no closing quote makes,
-                        // so it is reported as unclosed; any other control byte is reported as the
-                        // byte it is. Either way it is a token the compiler reports, not an abort.
-                        if b == 10 {
-                            kind = 996;
-                        } else {
-                            kind = 995;
-                            i = i + 1;
-                        }
+                    if (b < 32) && (b != 10) && (b != 13) {
+                        kind = 995;
+                        i = i + 1;
                         closed = 1;
                         break;
                     }

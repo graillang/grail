@@ -426,6 +426,23 @@ struct Member {
     field: u64,
     place: u64
 }
+struct LoopFrame {
+    name: u8[],
+    brk: u64,
+    cont: u64,
+    mark: u64,
+    loopcheck: ownership::State,
+    breaks: ownership::State,
+    hasbreak: u64,
+    is_expr: u64,
+    val_slot: u64,
+    val_place: u64,
+    val_hint: u64,
+    val_ty: u64,
+    val_at: u64,
+    val_target: u64,
+    val_target_set: u64
+}
 struct DebugVar {
     name: u8[],
     slot: u64,
@@ -1047,6 +1064,16 @@ struct C {
     arm_ty: u64,
     arm_hint: u64,
     arm_at: u64,
+    arm_place: u64,
+    arm_target: u64,
+    arm_target_set: u64,
+    if_place: u64,
+    if_target: u64,
+    if_target_set: u64,
+    loop_frames: LoopFrame[],
+    pending_label: u8[],
+    pending_loop_expr: u64,
+    no_range: u64,
     // Tail expressions (a block's last item without `;` is its value; docs/design/tail-expressions.md).
     // `tail_mode` is how the next block() ends - 0 a statement block (a tail must be unit), 1 a
     // function or closure body (the tail is returned), 2 a value block (the tail goes to the sink) -
@@ -1070,6 +1097,9 @@ struct C {
     sink_hint_at: u64,
     sink_slot: u64,
     sink_ty: u64,
+    sink_place: u64,
+    sink_target: u64,
+    sink_target_set: u64,
     // The last expression statement's `;` and the value it discarded: a function that falls through
     // right after it is told to drop the `;`.
     last_semi_at: u64,
@@ -6340,6 +6370,82 @@ fn own<a>(c: (&a mut C), slot: u64, ty: u64) -> Val {
         }
     }
     return val(slot, ty);
+}
+// Like `own`, but attaches the resource to an already-allocated ownership place `existing`
+// (used when joining borrowed arms of `if`, `match`, `block`, or `loop` expressions).
+fn own_at<a>(c: (&a mut C), slot: u64, ty: u64, existing: u64) -> Val {
+    if (c.raw != 0) || (existing == 0) {
+        return own(&mut c, slot, ty);
+    }
+    materialise(&mut c, slot, ty);
+    drops := needs_drop(&mut c, ty);
+    if affine(&mut c, ty) {
+        mut flag = 0;
+        if drops {
+            flag = imm(&mut c, 1) + 1;
+        }
+        c.resources.push(
+            Resource {
+                slot: slot,
+                ty: ty,
+                flag: flag,
+                base: 0,
+                field: 0,
+                via: 0,
+                place: existing,
+                target: 0,
+                authority: 0,
+            }
+        );
+    }
+    return val(slot, ty);
+}
+// Downgrade `&mut T` + `&T` (or `&mut [T]` + `&[T]`, `&mut [u8]` + `&[u8]`) to the shared form when
+// two arms of an `if`, `match`, or `loop` expression agree on the inner type with mixed mutability.
+fn unify_borrow_types<a>(c: (&a mut C), a: u64, b: u64) -> u64 {
+    if (a == NO_TYPE) || (b == NO_TYPE) || (a == 0) || (b == 0) {
+        return NO_TYPE;
+    }
+    ka := ty_kind(&mut c, a);
+    kb := ty_kind(&mut c, b);
+    if ka != kb {
+        return NO_TYPE;
+    }
+    if (ka == 5) && (ty_mode(&mut c, a) != ty_mode(&mut c, b)) {
+        return 4;
+    }
+    if (ka == 7) && (ty_mode(&mut c, a) != ty_mode(&mut c, b)) {
+        ia := ty_arg(&mut c, a);
+        ib := ty_arg(&mut c, b);
+        if same_type(&mut c, ia, ib) != 0 {
+            return reference_type(&mut c, ia, 0);
+        }
+    }
+    if (ka == 27) && (ty_mode(&mut c, a) != ty_mode(&mut c, b)) {
+        ia := ty_arg(&mut c, a);
+        ib := ty_arg(&mut c, b);
+        if same_type(&mut c, ia, ib) != 0 {
+            return intern_full(&mut c, 27, ia, 0, u64[]);
+        }
+    }
+    return NO_TYPE;
+}
+fn finalize_join_value<a>(c: (&a mut C), slot: u64, ty: u64, dst_place: u64, target: u64, target_set: u64) -> Val {
+    res := own_at(&mut c, slot, ty, dst_place);
+    if (c.raw == 0) && (ty_kind(&mut c, ty) == 7) {
+        if (target_set == 1) && (target != 0) {
+            set_target(&mut c, slot, target, slot + 1);
+        } else if target_set == 2 {
+            mode := ty_mode(&mut c, ty);
+            synth := external_place(&mut c, 18446744073709551615, 0);
+            loan := lend(&mut c, synth, mode);
+            if (loan != 0) && (dst_place != 0) {
+                bond(&mut c, dst_place, loan);
+            }
+            set_target(&mut c, slot, synth, slot + 1);
+        }
+    }
+    return res;
 }
 // A bond says that a live value retains a loan. Moves append bonds to the new holder;
 // historical bonds remain for flow restoration, but dead holders do not keep loans alive.
@@ -13717,6 +13823,15 @@ fn load_file<a>(c: (&a mut C), index: u64) -> unit {
     exchange(&mut c.pos, 0);
     for i in c.toks.len() {
         k := c.toks[i].kind;
+        if k == 997 {
+            next_colon := (i + 2 < c.toks.len()) && (c.toks[i + 1].kind == 58);
+            is_def := next_colon
+                && (is_at(&mut c, i + 2, view("loop")) || is_at(&mut c, i + 2, view("while")) || is_at(&mut c, i + 2, view("for")));
+            is_use := (i > 0) && (is_at(&mut c, i - 1, view("break")) || is_at(&mut c, i - 1, view("continue")));
+            if is_def || is_use {
+                continue;
+            }
+        }
         if (k == 999) || (k == 994) || (k == 995) || (k == 996) || (k == 997) || (k == 998) {
             exchange(&mut c.pos, i);
             exchange(&mut c.file, index);
@@ -23939,6 +24054,10 @@ fn func<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
     bonds_swapped(&mut c);
     exchange(&mut c.pointers, Pointer[]);
     exchange(&mut c.origins, Origin[]);
+    exchange(&mut c.loop_frames, LoopFrame[]);
+    exchange(&mut c.pending_label, u8[]);
+    exchange(&mut c.pending_loop_expr, 0);
+    exchange(&mut c.no_range, 0);
     first := c.params.len();
     mut count = 0;
     mut ppreds = Pred[];
@@ -26971,6 +27090,72 @@ fn ct_primary<a>(c: (&a mut C)) -> CVal {
                 if qpub != 1 {
                     require_visible_level(&mut c, view(qhome), view(name), qpub);
                 }
+                if ct_is_const_aggregate(&mut c, ty) {
+                    mut cur_ty = base_type(&mut c, ty);
+                    mut cur_off = 0;
+                    mut in_arr = false;
+                    ct_bytes := c.constants[i].text.copy();
+                    while is(&mut c, view(".")) || is(&mut c, view("[")) {
+                        if eat(&mut c, view(".")) {
+                            if ty_kind(&mut c, cur_ty) != 8 {
+                                fail(&mut c, view("field access on non-record constant"));
+                            }
+                            fnm := ident(&mut c);
+                            fidx := field_index(&mut c, ty_arg(&mut c, cur_ty), view(fnm));
+                            if fidx == 0 {
+                                fail_unknown_field(&mut c, view(fnm));
+                            }
+                            cur_off = cur_off + field_offset(&mut c, cur_ty, fidx - 1);
+                            cur_ty = base_type(&mut c, field_type(&mut c, cur_ty, fidx - 1));
+                            in_arr = false;
+                        } else {
+                            advance(&mut c);
+                            if !is_array(&mut c, cur_ty) {
+                                fail(&mut c, view("index on non-array constant"));
+                            }
+                            idx_v := ct_expr(&mut c, 0);
+                            expect(&mut c, view("]"));
+                            alen := array_len(&mut c, cur_ty);
+                            if idx_v.value >= alen {
+                                fail(&mut c, view("constant array index out of bounds"));
+                            }
+                            elem := array_elem(&mut c, cur_ty);
+                            cur_off = cur_off + idx_v.value * array_elem_bytes(&mut c, elem);
+                            cur_ty = base_type(&mut c, elem);
+                            in_arr = true;
+                        }
+                    }
+                    if ct_is_const_aggregate(&mut c, cur_ty) {
+                        exchange(&mut c.pos, here);
+                        fail(&mut c, view("expected a scalar constant value here (access a field or index the array)"));
+                    }
+                    if is_float(&mut c, cur_ty) {
+                        if is_f32(&mut c, cur_ty) {
+                            u := ct_read_le(view(ct_bytes), cur_off, 4);
+                            return ct_val(f32_bits_to_f64_bits(u), cur_ty);
+                        }
+                        return ct_val(ct_read_le(view(ct_bytes), cur_off, 8), cur_ty);
+                    }
+                    mut w = narrow_width(&mut c, cur_ty);
+                    if in_arr {
+                        w = array_elem_bytes(&mut c, cur_ty);
+                    }
+                    mut raw_v = ct_read_le(view(ct_bytes), cur_off, w);
+                    if ct_is_bool(&mut c, cur_ty) {
+                        return ct_val(raw_v, bt);
+                    }
+                    if (ty_kind(&mut c, cur_ty) == 18) && (ty_mode(&mut c, cur_ty) != 0) && (w < 8) {
+                        sign_bit := 1 << (w * 8 - 1);
+                        if (raw_v & sign_bit) != 0 {
+                            mask := (1 << (w * 8)) - 1;
+                            raw_v = raw_v | (18446744073709551615 ^ mask);
+                        }
+                    }
+                    if (ty_kind(&mut c, cur_ty) == 18) && (ty_mode(&mut c, cur_ty) != 0) && ((raw_v >> 63) != 0) {
+                        return ct_val(raw_v, int_type(&mut c, 64, 1));
+                    }
+                    return ct_val(raw_v, 0);
+                }
                 if ty == 3 {
                     exchange(&mut c.pos, here);
                     fail(&mut c, view("only integer, bool and float constants can be used in a compile-time expression"));
@@ -29195,7 +29380,14 @@ fn module_binding<a>(c: (&a mut C), pass: u64) -> unit {
 // declared further down this file: then it waits for the file's other names (constants_deferred).
 fn const_names_later<a>(c: (&a mut C)) -> bool {
     mut i = c.pos;
-    while (kind_at(&mut c, i) != 61) && (kind_at(&mut c, i) != 59) && (kind_at(&mut c, i) != 0) {
+    mut tdepth = 0;
+    while (kind_at(&mut c, i) != 0) && ((tdepth != 0) || ((kind_at(&mut c, i) != 61) && (kind_at(&mut c, i) != 59))) {
+        tk := kind_at(&mut c, i);
+        if (tk == 40) || (tk == 91) || (tk == 123) {
+            tdepth += 1;
+        } else if ((tk == 41) || (tk == 93) || (tk == 125)) && (tdepth != 0) {
+            tdepth -= 1;
+        }
         i += 1;
     }
     if kind_at(&mut c, i) != 61 {
@@ -29203,11 +29395,17 @@ fn const_names_later<a>(c: (&a mut C)) -> bool {
     }
     module := module_copy(&mut c);
     i += 1;
-    while (kind_at(&mut c, i) != 59) && (kind_at(&mut c, i) != 0) {
-        if kind_at(&mut c, i) == 1 {
+    mut vdepth = 0;
+    while (kind_at(&mut c, i) != 0) && ((vdepth != 0) || (kind_at(&mut c, i) != 59)) {
+        tk := kind_at(&mut c, i);
+        if (tk == 40) || (tk == 91) || (tk == 123) {
+            vdepth += 1;
+        } else if ((tk == 41) || (tk == 93) || (tk == 125)) && (vdepth != 0) {
+            vdepth -= 1;
+        } else if tk == 1 {
             prev := kind_at(&mut c, i - 1);
             next := kind_at(&mut c, i + 1);
-            if (prev != 46) && (prev != 260) && (next != 40) && (next != 260) {
+            if (prev != 46) && (prev != 260) && (next != 40) && (next != 260) && (next != 58) && (next != 123) {
                 name := tok_text(&mut c, i);
                 if find_constant(&mut c, view(module), view(name)) == 0 {
                     // One still waiting itself (declared above, deferred) is not known yet either.
@@ -29272,9 +29470,9 @@ fn skip_const_stmt<a>(c: (&a mut C)) -> unit {
     mut depth = 0;
     while (kind(&mut c) != 0) && ((depth != 0) || !is(&mut c, view(";"))) {
         tk := kind(&mut c);
-        if (tk == 40) || (tk == 91) {
+        if (tk == 40) || (tk == 91) || (tk == 123) {
             depth += 1;
-        } else if ((tk == 41) || (tk == 93)) && (depth != 0) {
+        } else if ((tk == 41) || (tk == 93) || (tk == 125)) && (depth != 0) {
             depth -= 1;
         }
         advance(&mut c);
@@ -29284,14 +29482,91 @@ fn skip_const_stmt<a>(c: (&a mut C)) -> unit {
     }
     return ();
 }
+// Whether a `const` initializer in pass 1 references another `const` declared earlier in the same
+// file that was deferred to pass 2 (e.g., an aggregate record/array const or size_of const).
+fn const_names_unresolved_in_file<a>(c: (&a mut C)) -> bool {
+    mut i = c.pos;
+    mut tdepth = 0;
+    while (kind_at(&mut c, i) != 0) && ((tdepth != 0) || ((kind_at(&mut c, i) != 61) && (kind_at(&mut c, i) != 59))) {
+        tk := kind_at(&mut c, i);
+        if (tk == 40) || (tk == 91) || (tk == 123) {
+            tdepth += 1;
+        } else if ((tk == 41) || (tk == 93) || (tk == 125)) && (tdepth != 0) {
+            tdepth -= 1;
+        }
+        i += 1;
+    }
+    if kind_at(&mut c, i) != 61 {
+        return false;
+    }
+    module := module_copy(&mut c);
+    i += 1;
+    mut vdepth = 0;
+    while (kind_at(&mut c, i) != 0) && ((vdepth != 0) || (kind_at(&mut c, i) != 59)) {
+        tk := kind_at(&mut c, i);
+        if (tk == 40) || (tk == 91) || (tk == 123) {
+            vdepth += 1;
+        } else if ((tk == 41) || (tk == 93) || (tk == 125)) && (vdepth != 0) {
+            vdepth -= 1;
+        } else if tk == 1 {
+            prev := kind_at(&mut c, i - 1);
+            next := kind_at(&mut c, i + 1);
+            if (prev != 46) && (prev != 260) && (next != 40) && (next != 260) && (next != 58) && (next != 123) {
+                name := tok_text(&mut c, i);
+                if find_constant(&mut c, view(module), view(name)) == 0 {
+                    mut j = 0;
+                    while j < c.pos {
+                        if is_at(&mut c, j, view("const")) && (kind_at(&mut c, j + 1) == 1) && same(view(tok_text(&mut c, j + 1)), view(name)) {
+                            return true;
+                        }
+                        j += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+fn const_is_aggregate<a>(c: (&a mut C)) -> bool {
+    mut i = c.pos;
+    if is_at(&mut c, i, view("const")) {
+        i += 1;
+    }
+    if kind_at(&mut c, i) == 1 {
+        i += 1;
+    }
+    if kind_at(&mut c, i) != 58 {
+        return false;
+    }
+    i += 1;
+    k := kind_at(&mut c, i);
+    if k == 91 {
+        return true;
+    }
+    if k == 1 {
+        w := tok_text(&mut c, i);
+        if same(view(w), view("u64")) || same(view(w), view("i64"))
+            || same(view(w), view("u32")) || same(view(w), view("i32"))
+            || same(view(w), view("u16")) || same(view(w), view("i16"))
+            || same(view(w), view("u8")) || same(view(w), view("i8"))
+            || same(view(w), view("f64")) || same(view(w), view("f32"))
+            || same(view(w), view("bool")) || same(view(w), view("string"))
+            || same(view(w), view("char")) || same(view(w), view("usize")) || same(view(w), view("isize")) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
 fn const_uses_layout<a>(c: (&a mut C)) -> bool {
     mut i = c.pos;
     mut depth = 0;
     while (kind_at(&mut c, i) != 0) && ((depth != 0) || !is_at(&mut c, i, view(";"))) {
         tk := kind_at(&mut c, i);
-        if (tk == 40) || (tk == 91) {
+        if (tk == 40) || (tk == 91) || (tk == 123) {
             depth += 1;
-        } else if ((tk == 41) || (tk == 93)) && (depth != 0) {
+        } else if ((tk == 41) || (tk == 93) || (tk == 125)) && (depth != 0) {
             depth -= 1;
         } else if tk == 1 {
             w := tok_text(&mut c, i);
@@ -29308,7 +29583,14 @@ fn const_needs_iface_pass2<a>(c: (&a mut C)) -> bool {
         return false;
     }
     mut i = c.pos;
-    while (kind_at(&mut c, i) != 61) && (kind_at(&mut c, i) != 59) && (kind_at(&mut c, i) != 0) {
+    mut tdepth = 0;
+    while (kind_at(&mut c, i) != 0) && ((tdepth != 0) || ((kind_at(&mut c, i) != 61) && (kind_at(&mut c, i) != 59))) {
+        tk := kind_at(&mut c, i);
+        if (tk == 40) || (tk == 91) || (tk == 123) {
+            tdepth += 1;
+        } else if ((tk == 41) || (tk == 93) || (tk == 125)) && (tdepth != 0) {
+            tdepth -= 1;
+        }
         i += 1;
     }
     if kind_at(&mut c, i) != 61 {
@@ -29316,7 +29598,14 @@ fn const_needs_iface_pass2<a>(c: (&a mut C)) -> bool {
     }
     module := module_copy(&mut c);
     i += 1;
-    while (kind_at(&mut c, i) != 59) && (kind_at(&mut c, i) != 0) {
+    mut vdepth = 0;
+    while (kind_at(&mut c, i) != 0) && ((vdepth != 0) || (kind_at(&mut c, i) != 59)) {
+        tk := kind_at(&mut c, i);
+        if (tk == 40) || (tk == 91) || (tk == 123) {
+            vdepth += 1;
+        } else if ((tk == 41) || (tk == 93) || (tk == 125)) && (vdepth != 0) {
+            vdepth -= 1;
+        }
         if kind_at(&mut c, i) == 1 {
             prev := kind_at(&mut c, i - 1);
             next := kind_at(&mut c, i + 1);
@@ -29343,10 +29632,347 @@ fn const_needs_iface_pass2<a>(c: (&a mut C)) -> bool {
     }
     return false;
 }
+fn f64_bits_to_f32_bits(w: u64) -> u64 {
+    sign := (w >> 63) & 1;
+    exp := (w >> 52) & 2047;
+    frac := w & 4503599627370495;
+    if exp == 2047 {
+        if frac == 0 {
+            return (sign << 31) | 2139095040;
+        }
+        return (sign << 31) | 2143289344 | ((frac >> 29) & 8388607);
+    }
+    if exp >= 1151 {
+        return (sign << 31) | 2139095040;
+    }
+    if exp > 896 {
+        mut e32 = exp - 896;
+        mut m = frac >> 29;
+        rem := frac & 536870911;
+        if (rem > 268435456) || ((rem == 268435456) && ((m & 1) != 0)) {
+            m += 1;
+            if m == 8388608 {
+                m = 0;
+                e32 += 1;
+            }
+        }
+        if e32 >= 255 {
+            return (sign << 31) | 2139095040;
+        }
+        return (sign << 31) | (e32 << 23) | m;
+    }
+    if exp < 872 {
+        return sign << 31;
+    }
+    sig := 4503599627370496 | frac;
+    sh := 926 - exp;
+    mut m = sig >> sh;
+    half := 1 << (sh - 1);
+    mask := (1 << sh) - 1;
+    rem := sig & mask;
+    if (rem > half) || ((rem == half) && ((m & 1) != 0)) {
+        m += 1;
+    }
+    if m == 8388608 {
+        return (sign << 31) | 8388608;
+    }
+    return (sign << 31) | m;
+}
+fn f32_bits_to_f64_bits(u: u64) -> u64 {
+    sign := (u >> 31) & 1;
+    exp := (u >> 23) & 255;
+    frac := u & 8388607;
+    if exp == 0 {
+        if frac == 0 {
+            return sign << 63;
+        }
+        return (sign << 63) | small_f32_bits(frac);
+    }
+    if exp == 255 {
+        return (sign << 63) | (2047 << 52) | (frac << 29);
+    }
+    return (sign << 63) | ((exp + 896) << 52) | (frac << 29);
+}
+fn ct_aggregate_allowed<a>(c: (&a mut C), ty: u64, depth: u64) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    t := base_type(&mut c, ty);
+    if (t == 0) || is_bool(&mut c, t) || is_float(&mut c, t) || (ty_kind(&mut c, t) == 18) || (ty_kind(&mut c, t) == 22) {
+        return true;
+    }
+    if is_array(&mut c, t) {
+        return ct_aggregate_allowed(&mut c, array_elem(&mut c, t), depth + 1);
+    }
+    if ty_kind(&mut c, t) == 8 {
+        d := ty_arg(&mut c, t);
+        is_en := c.decls[d].is_enum;
+        if (is_en != 0) || (drop_type(&mut c, t) != 0) || contains_borrow(&mut c, t, 0) {
+            return false;
+        }
+        count := c.decls[d].count;
+        for f in count {
+            if !ct_aggregate_allowed(&mut c, field_type(&mut c, t, f), depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+fn ct_is_const_aggregate<a>(c: (&a mut C), ty: u64) -> bool {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    t := base_type(&mut c, ty);
+    return is_array(&mut c, t) || ((ty_kind(&mut c, t) == 8) && (c.decls[ty_arg(&mut c, t)].is_enum == 0));
+}
+fn ct_write_le<a>(buf: (&a mut u8[]), off: u64, value: u64, width: u64) -> unit {
+    for b in width {
+        buf[off + b] = u8((value >> (b * 8)) & 255);
+    }
+    return ();
+}
+fn ct_read_le<a>(buf: &a [u8], off: u64, width: u64) -> u64 {
+    mut v = 0;
+    for b in width {
+        v = v | (u64(buf[off + b]) << (b * 8));
+    }
+    return v;
+}
+fn ct_lookup_aggregate_const<a, b, d>(c: (&a mut C), module: &b [u8], name: &d [u8]) -> u64 {
+    mut mod_buf = copy_bytes(module);
+    mut name_buf = copy_bytes(name);
+    if find_constant_direct(&mut c, view(mod_buf), view(name_buf)) == 0 {
+        re := resolve_reexport(&mut c, view(mod_buf), view(name_buf));
+        if re.found != 0 {
+            mod_buf = re.module;
+            name_buf = re.name;
+        }
+    }
+    for i in c.constants.len() {
+        if same(view(c.constants[i].module), view(mod_buf)) && same(view(c.constants[i].name), view(name_buf)) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+fn ct_pack_into<a>(c: (&a mut C), ty: u64, buf: (&a mut u8[]), off: u64, in_array: bool) -> unit {
+    t := base_type(&mut c, ty);
+    // Allow naming an existing aggregate constant of the same type (`const V2: [Vec3; 2] = [ORIGIN, ...];`).
+    if (kind(&mut c) == 1) && (next_kind(&mut c) != 123) && ct_is_const_aggregate(&mut c, t) {
+        save_pos := c.pos;
+        mut qm = module_copy(&mut c);
+        mut qn = ident(&mut c);
+        if eat(&mut c, view("::")) {
+            qm = resolve_mod_name(&mut c, view(qn));
+            qn = ident(&mut c);
+        } else {
+            imp := resolve_import_full(&mut c, view(qn));
+            if imp.found != 0 {
+                qm = imp.module;
+                qn = imp.name;
+            }
+        }
+        kc := ct_lookup_aggregate_const(&mut c, view(qm), view(qn));
+        mut kc_ty = NO_TYPE;
+        if kc != 0 {
+            kc_ty = c.constants[kc - 1].ty;
+        }
+        if (kc != 0) && (same_type(&mut c, kc_ty, t) != 0) {
+            if c.constants[kc - 1].public != 1 {
+                home := c.constants[kc - 1].module.copy();
+                kpub := c.constants[kc - 1].public;
+                require_visible_level(&mut c, view(home), view(qn), kpub);
+            }
+            if !is(&mut c, view(".")) && !is(&mut c, view("[")) {
+                src_bytes := c.constants[kc - 1].text.copy();
+                mut nbytes = src_bytes.len();
+                if off + nbytes > buf.len() {
+                    nbytes = buf.len() - off;
+                }
+                for j in nbytes {
+                    buf[off + j] = src_bytes[j];
+                }
+                return ();
+            }
+        }
+        exchange(&mut c.pos, save_pos);
+    }
+    if is_array(&mut c, t) {
+        elem := array_elem(&mut c, t);
+        alen := array_len(&mut c, t);
+        stride := array_elem_bytes(&mut c, elem);
+        expect(&mut c, view("["));
+        if alen == 0 {
+            expect(&mut c, view("]"));
+            return ();
+        }
+        ct_pack_into(&mut c, elem, buf, off, true);
+        if eat(&mut c, view(";")) {
+            cnt := ct_expr(&mut c, 0);
+            if cnt.value != alen {
+                fail(&mut c, view("constant array repeat count does not match declared length"));
+            }
+            expect(&mut c, view("]"));
+            for idx in 1..alen {
+                for j in stride {
+                    buf[off + idx * stride + j] = buf[off + j];
+                }
+            }
+            return ();
+        }
+        mut idx = 1;
+        while eat(&mut c, view(",")) {
+            if is(&mut c, view("]")) {
+                break;
+            }
+            if idx >= alen {
+                fail(&mut c, view("too many elements in constant array literal"));
+            }
+            ct_pack_into(&mut c, elem, buf, off + idx * stride, true);
+            idx += 1;
+        }
+        expect(&mut c, view("]"));
+        if idx != alen {
+            fail(&mut c, view("constant array literal length does not match declared length"));
+        }
+        return ();
+    }
+    if ty_kind(&mut c, t) == 8 {
+        d := ty_arg(&mut c, t);
+        if c.decls[d].is_enum != 0 {
+            fail(&mut c, view("const enum values are not supported; use static"));
+        }
+        mut rmod = module_copy(&mut c);
+        mut rname = ident(&mut c);
+        if eat(&mut c, view("::")) {
+            rmod = resolve_mod_name(&mut c, view(rname));
+            rname = ident(&mut c);
+        } else {
+            imp := resolve_import_full(&mut c, view(rname));
+            if imp.found != 0 {
+                rmod = imp.module;
+                rname = imp.name;
+            }
+        }
+        rd := find_decl_internal(&mut c, view(rmod), view(rname));
+        if (rd == 0) || (rd - 1 != d) {
+            fail(&mut c, view("constant record literal type does not match declared type"));
+        }
+        expect(&mut c, view("{"));
+        count := c.decls[d].count;
+        mut seen = u64[];
+        for k in count {
+            seen.push(0);
+        }
+        while !is(&mut c, view("}")) {
+            fname := ident(&mut c);
+            fidx := field_index(&mut c, d, view(fname));
+            if fidx == 0 {
+                fail_unknown_field(&mut c, view(fname));
+            }
+            fk := fidx - 1;
+            if seen[fk] != 0 {
+                fail(&mut c, view("duplicate field in constant record literal"));
+            }
+            seen[fk] = 1;
+            expect(&mut c, view(":"));
+            ft := field_type(&mut c, t, fk);
+            foff := field_offset(&mut c, t, fk);
+            ct_pack_into(&mut c, ft, buf, off + foff, false);
+            if !eat(&mut c, view(",")) {
+                break;
+            }
+        }
+        expect(&mut c, view("}"));
+        first_f := c.decls[d].first;
+        for fk in count {
+            if seen[fk] == 0 {
+                dflt_lo := c.fields[first_f + fk].dflt.lo;
+                dflt_hi := c.fields[first_f + fk].dflt.hi;
+                dflt_file := c.fields[first_f + fk].dflt.file;
+                if dflt_hi == 0 {
+                    fail(&mut c, view("missing field in constant record literal"));
+                }
+                ft := field_type(&mut c, t, fk);
+                foff := field_offset(&mut c, t, fk);
+                saved_file := c.file;
+                saved_pos := c.pos;
+                saved_mod := c.module.copy();
+                if dflt_file != saved_file {
+                    load_file(&mut c, dflt_file);
+                    exchange(&mut c.file, dflt_file);
+                }
+                exchange(&mut c.module, c.decls[d].module.copy());
+                exchange(&mut c.pos, dflt_lo);
+                ct_pack_into(&mut c, ft, buf, off + foff, false);
+                if dflt_file != saved_file {
+                    load_file(&mut c, saved_file);
+                    exchange(&mut c.file, saved_file);
+                }
+                exchange(&mut c.module, saved_mod);
+                exchange(&mut c.pos, saved_pos);
+            }
+        }
+        return ();
+    }
+    here := c.pos;
+    if is_float(&mut c, t) {
+        old_fp := exchange(&mut c.ct_fp, float_precision(&mut c, t));
+        v := ct_expr(&mut c, 0);
+        exchange(&mut c.ct_fp, old_fp);
+        if !ct_float_ty(&mut c, v.ty) {
+            exchange(&mut c.pos, here);
+            fail(&mut c, view("float constant field/element needs a float value"));
+        }
+        if is_f32(&mut c, t) {
+            b32 := f64_bits_to_f32_bits(v.value);
+            ct_write_le(buf, off, b32, 4);
+        } else {
+            ct_write_le(buf, off, v.value, 8);
+        }
+        return ();
+    }
+    v := ct_expr(&mut c, 0);
+    if is_bool(&mut c, t) {
+        if !is_bool(&mut c, v.ty) {
+            exchange(&mut c.pos, here);
+            fail(&mut c, view("bool constant field/element needs a bool value"));
+        }
+        mut w = 8;
+        if in_array {
+            w = array_elem_bytes(&mut c, t);
+        }
+        ct_write_le(buf, off, v.value, w);
+        return ();
+    }
+    if (v.ty != 0) && (ty_kind(&mut c, v.ty) != 18) && (ty_kind(&mut c, v.ty) != 22) {
+        exchange(&mut c.pos, here);
+        fail(&mut c, view("integer constant field/element needs an integer value"));
+    }
+    mut mag = v.value;
+    mut neg = 0;
+    if ct_signed(&mut c, v.ty) && ((v.value >> 63) != 0) {
+        mag = wrapping_sub(0, v.value);
+        neg = 1;
+    }
+    if literal_fits(&mut c, t, mag, neg) == 0 {
+        exchange(&mut c.pos, here);
+        fail(&mut c, view("constant value out of range for its type"));
+    }
+    mut w = narrow_width(&mut c, t);
+    if in_array {
+        w = array_elem_bytes(&mut c, t);
+    }
+    ct_write_le(buf, off, v.value, w);
+    return ();
+}
 fn constant_declaration<a>(c: (&a mut C), pass: u64) -> unit {
     uses_layout := const_uses_layout(&mut c);
+    is_agg := const_is_aggregate(&mut c);
     if (pass == 1) && (c.const_replay == 0) {
-        if uses_layout || const_needs_iface_pass2(&mut c) {
+        if uses_layout || is_agg || const_needs_iface_pass2(&mut c) || const_names_unresolved_in_file(&mut c) {
             skip_const_stmt(&mut c);
             return ();
         }
@@ -29359,7 +29985,7 @@ fn constant_declaration<a>(c: (&a mut C), pass: u64) -> unit {
     }
     mut eval_pass2 = false;
     if (pass == 2) && (c.const_replay == 0) {
-        if uses_layout {
+        if uses_layout || is_agg {
             c.const_later.push(c.pos);
             c.const_later_public.push(c.decl_public);
             skip_const_stmt(&mut c);
@@ -29390,20 +30016,29 @@ fn constant_declaration<a>(c: (&a mut C), pass: u64) -> unit {
         return ();
     }
     ty := parse_type(&mut c);
-    if (ty != 0) && (ty != NO_TYPE) && (ty_kind(&mut c, ty) == 8) {
-        // A constant is pasted into each use; a record value is one object computed while compiling.
-        mut msg = copy_bytes(view("a record value computed while compiling is a static: write `static "));
-        push_bytes(&mut msg, view(name));
-        push_bytes(&mut msg, view(": "));
-        push_bytes(&mut msg, view(source_type_name(&mut c, ty)));
-        push_bytes(&mut msg, view(" = "));
-        push_bytes(&mut msg, view(source_type_name(&mut c, ty)));
-        push_bytes(&mut msg, view(" { .. };`"));
-        fail_at(&mut c, at_name, view(msg));
-    }
     expect(&mut c, view("="));
     module := module_copy(&mut c);
     refuse_duplicate_constant(&mut c, view(module), view(name), at_name);
+    if ct_is_const_aggregate(&mut c, ty) {
+        if !ct_aggregate_allowed(&mut c, ty, 0) {
+            mut msg = copy_bytes(view("this aggregate type cannot be a `const` (use `static "));
+            push_bytes(&mut msg, view(name));
+            push_bytes(&mut msg, view(": "));
+            push_bytes(&mut msg, view(source_type_name(&mut c, ty)));
+            push_bytes(&mut msg, view(" = ...;`)"));
+            fail_at(&mut c, at_name, view(msg));
+        }
+        words := record_words(&mut c, base_type(&mut c, ty));
+        mut packed = u8[];
+        for j in words * 8 {
+            packed.push(0);
+        }
+        ct_pack_into(&mut c, ty, &mut packed, 0, false);
+        expect(&mut c, view(";"));
+        constant_public := c.decl_public;
+        c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name, public: constant_public, ty: ty, value: words, text: packed });
+        return ();
+    }
     negative := u64(eat(&mut c, view("-")));
     here := c.pos;
     k := kind(&mut c);
@@ -29574,6 +30209,38 @@ fn constant_value<a, b, d>(c: (&a mut C), module: &b [u8], name: &d [u8]) -> Val
                 }
                 t := invoke(&mut c, view("rt_carray_load"), args);
                 return own(&mut c, t, ty);
+            }
+            if ct_is_const_aggregate(&mut c, ty) {
+                l := label(&mut c);
+                rodata(&mut c);
+                o(&mut c, view(".balign 8\n"));
+                mark(&mut c, l);
+                for j in text.len() {
+                    o(&mut c, view(".byte "));
+                    on(&mut c, u64(text[j]));
+                    c.out.push(10);
+                }
+                o(&mut c, view(".popsection\nleaq "));
+                lname(&mut c, l);
+                o(&mut c, view("(%rip),%rax\n"));
+                ptr := save(&mut c);
+                words := record_words(&mut c, base_type(&mut c, ty));
+                dst := frame_alloc_fresh(&mut c, words, ty);
+                if 8 < words {
+                    invoke(&mut c, view("rt_copy_bytes"), three(dst, ptr, imm(&mut c, words * 8)));
+                } else {
+                    get(&mut c, ptr, view("%rcx"));
+                    get(&mut c, dst, view("%rdx"));
+                    for w in words {
+                        o(&mut c, view("movq "));
+                        on(&mut c, w * 8);
+                        o(&mut c, view("(%rcx),%rax\nmovq %rax,"));
+                        on(&mut c, w * 8);
+                        o(&mut c, view("(%rdx)\n"));
+                    }
+                }
+                c.temps.push(dst);
+                return own(&mut c, dst, ty);
             }
             if ty == 3 {
                 l := label(&mut c);
@@ -31175,7 +31842,7 @@ fn resolve_modules<a>(c: (&a mut C), offset: u64) -> unit {
         // `iter()` on a vector is a vector's, a view's and a slice's own method, written with no `use` line:
         // its iterator type and the impls that give it live in `iter`, so a source that calls it
         // brings that module in, as every program brings in `core`. Other programs do not pay for it.
-        if !mod_known(&c, view("iter")) && lexer::calls_iter(view(text)) {
+        if !mod_known(&c, view("iter")) && (lexer::calls_iter(view(text)) || lexer::uses_range_expr(view(text))) {
             found := mod_find(&c, view("iter"));
             if found.len() != 0 {
                 c.mod_names.push(copy_bytes(view("iter")));
@@ -39098,14 +39765,52 @@ fn array_same_width<a>(c: (&a mut C), elem: u64) -> bool {
     }
     return w == 8;
 }
-// `a[lo: hi]`, after the `[`: a slice of elements lo..hi, checked against the constant N.
+fn inclusive_slice_end<a>(c: (&a mut C), bound: u64) -> u64 {
+    ok := label(&mut c);
+    get(&mut c, bound, view("%rax"));
+    o(&mut c, view("cmpq $-1,%rax\n"));
+    jump(&mut c, view("jne"), ok);
+    call_out(&mut c, view("rt_abort"));
+    mark(&mut c, ok);
+    o(&mut c, view("addq $1,%rax\n"));
+    return save(&mut c);
+}
+// `a[lo..hi]` / `a[lo..=hi]` (either bound optional), after the `[`: a slice of elements checked against N.
 fn array_subslice<a>(c: (&a mut C), value: Val, x: Val, access: u64) -> Val {
-    lo := expr(&mut c, 0);
-    require_type(&mut c, lo.ty, 0);
+    mut lo_slot = 0;
+    refuse_slice_colon(&mut c);
+    if dotdot_at(&mut c) {
+        lo_slot = imm(&mut c, 0);
+    } else {
+        old_nr := exchange(&mut c.no_range, 1);
+        bstart := c.pos;
+        mut lo = expr(&mut c, 0);
+        exchange(&mut c.no_range, old_nr);
+        lo = adopt_value(&mut c, lo, bstart, c.pos, 0);
+        require_type(&mut c, lo.ty, 0);
+        lo_slot = lo.t;
+    }
     range_sep(&mut c);
-    hi := expr(&mut c, 0);
-    require_type(&mut c, hi.ty, 0);
+    inclusive := eat(&mut c, view("="));
+    mut hi_slot = 0;
+    if is(&mut c, view("]")) {
+        if inclusive {
+            fail(&mut c, view("inclusive slice range `..=` needs an upper bound"));
+        }
+        hi_slot = imm(&mut c, array_len(&mut c, x.ty));
+    } else {
+        bstart := c.pos;
+        mut hi = expr(&mut c, 0);
+        hi = adopt_value(&mut c, hi, bstart, c.pos, 0);
+        require_type(&mut c, hi.ty, 0);
+        hi_slot = hi.t;
+        if inclusive {
+            hi_slot = inclusive_slice_end(&mut c, hi_slot);
+        }
+    }
     expect(&mut c, view("]"));
+    lo := val(lo_slot, 0);
+    hi := val(hi_slot, 0);
     mut mode = 0;
     if ty_kind(&mut c, value.ty) == 7 {
         mode = ty_mode(&mut c, value.ty);
@@ -44183,6 +44888,36 @@ fn decode_literal<a>(c: (&a mut C), p: u64) -> u8[] {
     st := t.start;
     en := t.end;
     mut out = u8[];
+    // Raw string `r"..."`, `r#"..."#` or raw byte string `br"..."`, `br#"..."#`: verbatim bytes, no escapes.
+    mut raw_start = 0;
+    mut raw_hashes = 0;
+    if !is_bytes && (st < en) && (u64(c.src[st]) == 114) {
+        mut j = st + 1;
+        while (j < en) && (u64(c.src[j]) == 35) {
+            j += 1;
+        }
+        raw_hashes = j - (st + 1);
+        raw_start = j + 1;
+    } else if is_bytes && (st + 1 < en) && (u64(c.src[st + 1]) == 114) {
+        mut j = st + 2;
+        while (j < en) && (u64(c.src[j]) == 35) {
+            j += 1;
+        }
+        raw_hashes = j - (st + 2);
+        raw_start = j + 1;
+    }
+    if raw_start != 0 {
+        raw_end := en - 1 - raw_hashes;
+        mut ri = raw_start;
+        while ri < raw_end {
+            out.push(c.src[ri]);
+            ri += 1;
+        }
+        if !is_bytes && !utf8_well_formed(&out) {
+            fail(&mut c, view("raw string literal is not valid UTF-8"));
+        }
+        return out;
+    }
     mut i = st + 1;
     if is_bytes {
         i = st + 2;
@@ -48579,6 +49314,10 @@ fn isolated_body_type<a, b, d>(c: (&a mut C), start: u64, names: (&b u8[][]), pa
     saved_scope := exchange(&mut c.scope_end, end);
     saved_loop_start := exchange(&mut c.loop_start, 0);
     saved_loop_end := exchange(&mut c.loop_end, 0);
+    saved_loop_frames := exchange(&mut c.loop_frames, LoopFrame[]);
+    saved_pending_label := exchange(&mut c.pending_label, u8[]);
+    saved_pending_loop_expr := exchange(&mut c.pending_loop_expr, 0);
+    saved_no_range := exchange(&mut c.no_range, 0);
     saved_terminated := exchange(&mut c.terminated, 0);
     saved_result := exchange(&mut c.result, NO_TYPE);
     saved_dest := exchange(&mut c.result_dest, 0);
@@ -48643,6 +49382,10 @@ fn isolated_body_type<a, b, d>(c: (&a mut C), start: u64, names: (&b u8[][]), pa
     exchange(&mut c.scope_end, saved_scope);
     exchange(&mut c.loop_start, saved_loop_start);
     exchange(&mut c.loop_end, saved_loop_end);
+    exchange(&mut c.loop_frames, saved_loop_frames);
+    exchange(&mut c.pending_label, saved_pending_label);
+    exchange(&mut c.pending_loop_expr, saved_pending_loop_expr);
+    exchange(&mut c.no_range, saved_no_range);
     exchange(&mut c.terminated, saved_terminated);
     exchange(&mut c.result, saved_result);
     exchange(&mut c.result_dest, saved_dest);
@@ -49599,6 +50342,10 @@ fn emit_closures<a>(c: (&a mut C), from: u64) -> u64 {
     bonds_swapped(&mut c);
         exchange(&mut c.pointers, Pointer[]);
         exchange(&mut c.origins, Origin[]);
+        exchange(&mut c.loop_frames, LoopFrame[]);
+        exchange(&mut c.pending_label, u8[]);
+        exchange(&mut c.pending_loop_expr, 0);
+        exchange(&mut c.no_range, 0);
         mut regions = u8[][];
         regions.push(copy_bytes(view("env")));
         closure := &c.closures[i];
@@ -51277,6 +52024,33 @@ fn pattern_loop<a, b>(
     exchange(&mut c.hasbreak, 0);
     exchange(&mut c.brk, end);
     exchange(&mut c.cont, head);
+    frame_label := exchange(&mut c.pending_label, u8[]);
+    frame_is_expr := exchange(&mut c.pending_loop_expr, 0);
+    mut frame_slot = 0;
+    mut frame_place = 0;
+    mut frame_hint = NO_TYPE;
+    if frame_is_expr != 0 {
+        frame_slot = c.if_target;
+        frame_place = c.if_place;
+        frame_hint = c.if_target_set;
+    }
+    c.loop_frames.push(LoopFrame {
+        name: frame_label,
+        brk: end,
+        cont: head,
+        mark: loopmark,
+        loopcheck: ownership::snapshot(&c.check),
+        breaks: ownership::new(),
+        hasbreak: 0,
+        is_expr: frame_is_expr,
+        val_slot: frame_slot,
+        val_place: frame_place,
+        val_hint: frame_hint,
+        val_ty: NO_TYPE,
+        val_at: 0,
+        val_target: 0,
+        val_target_set: 0
+    });
     // The guard is evaluated again after every iteration, so what the body writes is forgotten
     // before the guard is compiled: a call in it is proved, and a constant in it is settled, only
     // from facts that hold at every evaluation.
@@ -51420,12 +52194,22 @@ fn pattern_loop<a, b>(
             ownership::merge(&mut c.check, &entry);
         }
     }
-    if c.hasbreak != 0 {
-        ownership::merge(&mut c.check, &ownership::snapshot(&c.breaks));
+    popped := c.loop_frames.pop()!;
+    if popped.hasbreak != 0 {
+        if endless {
+            ownership::restore(&mut c.check, &popped.breaks);
+        } else {
+            ownership::merge(&mut c.check, &popped.breaks);
+        }
+    }
+    if popped.is_expr != 0 {
+        exchange(&mut c.if_place, popped.val_ty);
+        exchange(&mut c.if_target, popped.val_target);
+        exchange(&mut c.if_target_set, popped.val_target_set);
     }
     exchange(&mut c.terminated, 0);
     mark(&mut c, end);
-    broke := c.hasbreak;
+    broke := popped.hasbreak;
     exchange(&mut c.brk, oldb);
     exchange(&mut c.cont, oldc);
     exchange(&mut c.loopmark, oldmark);
@@ -54293,6 +55077,11 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     if (k == 1) & is(&mut c, view("match")) {
         return match_value(&mut c, expected);
     }
+    // `loop { ... break val; }` or `'label: loop { ... break 'label val; }` in expression position.
+    if ((k == 1) && is(&mut c, view("loop")))
+        || ((k == 997) && (next_kind(&mut c) == 58) && is_at(&mut c, c.pos + 2, view("loop"))) {
+        return loop_value(&mut c, expected);
+    }
     // And for `unsafe`: `count := unsafe { c_alloc_buffers(&mut buffers) };`. The statement form is a
     // block; this is the value form, and it takes the same lexical boundary - the depth is raised for
     // the expression and restored after it, so move, drop and borrow rules still apply inside.
@@ -54517,12 +55306,15 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         if eat(&mut c, view(")")) {
             return val(imm(&mut c, 0), 1);
         }
-        // A grouping passes an f32 context in (`(1.0 + 2.0) / 3.0` in an f32 binding).
+        // A grouping passes an f32 context in (`(1.0 + 2.0) / 3.0` in an f32 binding),
+        // and re-enables range expressions inside parens (e.g. `for x in (1..6).map(...)`).
+        old_nr := exchange(&mut c.no_range, 0);
         mut inner = NO_TYPE;
         if (c.raw == 0) && (expected != NO_TYPE) && is_f32(&mut c, expected) {
             inner = expected;
         }
         mut v = expr_expected(&mut c, 0, inner);
+        exchange(&mut c.no_range, old_nr);
         expect(&mut c, view(")"));
         return v;
     }
@@ -56401,15 +57193,21 @@ fn vector_slice<a>(c: (&a mut C), x: Val, input: u64, access: u64) -> Val {
     if dotdot_at(&mut c) {
         start = imm(&mut c, 0);
     } else {
+        old_nr := exchange(&mut c.no_range, 1);
         bstart := c.pos;
         mut bound = expr(&mut c, 0);
+        exchange(&mut c.no_range, old_nr);
         bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
         require_type(&mut c, bound.ty, 0);
         start = bound.t;
     }
     range_sep(&mut c);
+    inclusive := eat(&mut c, view("="));
     mut end = 0;
     if is(&mut c, view("]")) {
+        if inclusive {
+            fail(&mut c, view("inclusive slice range `..=` needs an upper bound"));
+        }
         end = apply(&mut c, view("rt_len"), one(xt));
     } else {
         bstart := c.pos;
@@ -56417,6 +57215,9 @@ fn vector_slice<a>(c: (&a mut C), x: Val, input: u64, access: u64) -> Val {
         bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
         require_type(&mut c, bound.ty, 0);
         end = bound.t;
+        if inclusive {
+            end = inclusive_slice_end(&mut c, end);
+        }
     }
     expect(&mut c, view("]"));
     return slice_between(&mut c, xt, elem, start, end, write);
@@ -56961,8 +57762,10 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
     if dotdot_at(&mut c) {
         start = imm(&mut c, 0);
     } else {
+        old_nr := exchange(&mut c.no_range, 1);
         bstart := c.pos;
         mut bound = expr(&mut c, 0);
+        exchange(&mut c.no_range, old_nr);
         bend := c.pos;
         view_lo = bstart;
         view_hi = bend;
@@ -56975,8 +57778,12 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
     }
     refuse_slice_colon(&mut c);
     if eat_dotdot(&mut c) {
+        inclusive := eat(&mut c, view("="));
         mut end = 0;
         if is(&mut c, view("]")) {
+            if inclusive {
+                fail(&mut c, view("inclusive slice range `..=` needs an upper bound"));
+            }
             end = apply(&mut c, view("rt_len"), one(slot));
         } else {
             bstart := c.pos;
@@ -56987,6 +57794,9 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
                 require_type(&mut c, bound.ty, 0);
             }
             end = bound.t;
+            if inclusive {
+                end = inclusive_slice_end(&mut c, end);
+            }
         }
         expect(&mut c, view("]"));
         mut args = two(slot, start);
@@ -57254,7 +58064,8 @@ fn expr_expected<a>(c: (&a mut C), min: u64, expected: u64) -> Val {
         }
         p0 := prec(kp);
         with_next := is(&mut c, view("with")) && is_at(&mut c, c.pos + 1, view("{"));
-        if !with_next && ((k0 == 46) || (p0 == 0) || (p0 < min)) {
+        range_next := (c.raw == 0) && (min == 0) && (c.no_range == 0) && (k0 == 46) && (next_kind(&mut c) == 46);
+        if !with_next && !range_next && ((k0 == 46) || (p0 == 0) || (p0 < min)) {
             return first;
         }
     }
@@ -57831,6 +58642,38 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
             }
         }
     }
+    if (c.raw == 0) && (min == 0) && (c.no_range == 0) && (kind(&mut c) == 46) && (next_kind(&mut c) == 46) {
+        at_range := c.pos;
+        advance(&mut c);
+        advance(&mut c);
+        inclusive := eat(&mut c, view("="));
+        rstart := c.pos;
+        mut hi = expr(&mut c, 1);
+        lo_v := adopt_value(&mut c, val(t, ty), lstart, at_range, 0);
+        hi = adopt_value(&mut c, hi, rstart, c.pos, 0);
+        require_type(&mut c, lo_v.ty, 0);
+        require_type(&mut c, hi.ty, 0);
+        mut fname = "upto";
+        if inclusive {
+            fname = "upto_inclusive";
+        }
+        rf := find_func(&mut c, view("iter"), view(fname));
+        if rf == 0 {
+            fail_at(&mut c, at_range, view("range expressions require the `iter` module (add `use iter;`)"));
+        }
+        mut rargs = u64[];
+        mut ractuals = u64[];
+        mut rsources = u64[];
+        hlo := move_value(&mut c, lo_v);
+        rargs.push(hlo.t);
+        ractuals.push(hlo.ty);
+        rsources.push(hlo.t);
+        hhi := move_value(&mut c, hi);
+        rargs.push(hhi.t);
+        ractuals.push(hhi.ty);
+        rsources.push(hhi.t);
+        return emit_resolved_call(&mut c, rf, u64[], rargs, ractuals, rsources, 0);
+    }
     return val(t, ty);
 }
 
@@ -57949,6 +58792,10 @@ fn tail_construct<a>(c: (&a mut C), p: u64) -> u64 {
             return 6;
         }
         return 0;
+    }
+    if (k == 997) && (kind_at(&mut c, p + 1) == 58)
+        && (is_at(&mut c, p + 2, view("while")) || is_at(&mut c, p + 2, view("for")) || is_at(&mut c, p + 2, view("loop"))) {
+        return 5;
     }
     if k != 1 {
         return 0;
@@ -58074,7 +58921,34 @@ fn block_has_value<a>(c: (&a mut C), open: u64, close: u64) -> bool {
 }
 // Whether the construct `what` at `p` produces a value: a block of it ends in one, or an arm of a
 // `match` is an expression. A loop or an `@` form never does.
+fn loop_breaks_value<a>(c: (&a mut C), open: u64, close: u64) -> bool {
+    mut i = open + 1;
+    while i < close {
+        if (kind_at(&mut c, i) == 1) && is_at(&mut c, i, view("break")) {
+            mut j = i + 1;
+            if kind_at(&mut c, j) == 997 {
+                j += 1;
+            }
+            if (j < close) && (kind_at(&mut c, j) != 59) && (kind_at(&mut c, j) != 125) && (kind_at(&mut c, j) != 44) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
 fn construct_has_value<a>(c: (&a mut C), p: u64, what: u64) -> bool {
+    if what == 5 {
+        is_loop := is_at(&mut c, p, view("loop"))
+            || ((kind_at(&mut c, p) == 997) && (kind_at(&mut c, p + 1) == 58) && is_at(&mut c, p + 2, view("loop")));
+        if is_loop {
+            open := tail_open_brace(&mut c, p + 1);
+            if open != 0 {
+                return loop_breaks_value(&mut c, open, block_end(&mut c, open));
+            }
+        }
+        return false;
+    }
     if what == 3 {
         return block_has_value(&mut c, p, block_end(&mut c, p));
     }
@@ -58137,7 +59011,14 @@ fn block_item<a>(c: (&a mut C), mode: u64, end: u64) -> unit {
     }
     what := tail_construct(&mut c, p);
     if what != 0 {
-        if (what == 5) || (what == 6) || (what == 7) {
+        if (what == 6) || (what == 7) {
+            stmt(&mut c);
+            return ();
+        }
+        if what == 5 {
+            if (mode != 0) && construct_has_value(&mut c, p, what) {
+                exchange(&mut c.tail_now, mode + 1);
+            }
             stmt(&mut c);
             return ();
         }
@@ -58205,17 +59086,19 @@ fn tail_close<a>(c: (&a mut C)) -> unit {
 // A value block's tail goes where its sink says: the word an `if` expression's arms share, the word a
 // `match` expression's arms share, or a block expression's own word.
 fn sink_store<a>(c: (&a mut C), v: Val, at: u64) -> unit {
-    exchange(&mut c.sink_ty, v.ty);
     if c.sink == 1 {
-        if_arm_store(&mut c, v, at, c.sink_hint, c.sink_hint_at, c.sink_slot);
+        out_ty := if_arm_store(&mut c, v, at, c.sink_hint, c.sink_hint_at, c.sink_slot);
+        exchange(&mut c.sink_ty, out_ty);
     } else if c.sink == 2 {
         match_arm_value(&mut c, v, at);
+        exchange(&mut c.sink_ty, c.arm_ty);
     } else {
-        if contains_borrow(&mut c, v.ty, 0) {
-            diag_help(&mut c, view("bind the reference before the block, or use it inside the block"));
-            fail_at(&mut c, at, view("a block expression cannot produce a value that borrows"));
-        }
-        store_arm_word(&mut c, v, c.sink_slot);
+        exchange(&mut c.sink_ty, v.ty);
+        mut tgt = c.sink_target;
+        mut tset = c.sink_target_set;
+        store_join_word(&mut c, v, c.sink_slot, c.sink_place, &mut tgt, &mut tset);
+        exchange(&mut c.sink_target, tgt);
+        exchange(&mut c.sink_target_set, tset);
     }
     return ();
 }
@@ -58242,16 +59125,22 @@ fn value_block<a>(c: (&a mut C), sink: u64, hint: u64, hint_at: u64, slot: u64) 
 fn block_value<a>(c: (&a mut C), expected: u64) -> Val {
     at := c.pos;
     slot := fresh(&mut c);
-    mut block_hint = expected;
-    if (block_hint != NO_TYPE) && contains_borrow(&mut c, block_hint, 0) {
-        block_hint = NO_TYPE;
+    mut dst_place = 0;
+    if c.raw == 0 {
+        dst_place = ownership::root(&mut c.check, 0, 1);
     }
-    ty := value_block(&mut c, 3, block_hint, 0, slot);
+    old_sp := exchange(&mut c.sink_place, dst_place);
+    old_st := exchange(&mut c.sink_target, 0);
+    old_ss := exchange(&mut c.sink_target_set, 0);
+    ty := value_block(&mut c, 3, expected, 0, slot);
+    tgt := exchange(&mut c.sink_target, old_st);
+    tset := exchange(&mut c.sink_target_set, old_ss);
+    exchange(&mut c.sink_place, old_sp);
     if ty == NO_TYPE {
         diag_help(&mut c, view("end the block with its value: an expression written without `;`"));
         fail_at(&mut c, at, view("this block has no value"));
     }
-    return own(&mut c, slot, ty);
+    return finalize_join_value(&mut c, slot, ty, dst_place, tgt, tset);
 }
 // A body that can reach its end without a value: named with the type it owes, and, when its last
 // statement is an expression of that type ended by `;` (the `;` right before the body's `}`), with
@@ -59738,7 +60627,7 @@ fn arm_statement_word<a>(c: (&a mut C)) -> bool {
     // An expression `match` takes a value from each arm, and `if`/`match` are expressions: their own
     // forms refuse the statement shapes (an `if` without `else`, an arm with no value).
     if c.arm_value != 0 {
-        if is(&mut c, view("if")) || is(&mut c, view("match")) {
+        if is(&mut c, view("if")) || is(&mut c, view("match")) || is(&mut c, view("loop")) {
             return false;
         }
     }
@@ -59855,43 +60744,84 @@ fn arm_end<a>(c: (&a mut C)) -> unit {
 // value goes into the match's frame word and its temporary is moved out, so the arm's own cleanup
 // does not drop what the join now owns (`own` in match_value, after every arm has run).
 fn match_arm_value<a>(c: (&a mut C), v: Val, at: u64) -> unit {
-    if contains_borrow(&mut c, v.ty, 0) {
-        diag_help(
-            &mut c,
-            view("the result is one word, so it cannot name the arms' different loans: use the reference inside each arm")
-        );
-        fail_at(&mut c, at, view("an expression `match` cannot produce a value that borrows"));
-    }
     if c.arm_ty == NO_TYPE {
         exchange(&mut c.arm_ty, v.ty);
         exchange(&mut c.arm_at, at);
     } else {
         if (c.tolerant == 0) & (same_type(&mut c, v.ty, c.arm_ty) == 0) {
-            first := source_type_name(&mut c, c.arm_ty);
-            this := source_type_name(&mut c, v.ty);
-            mut said = copy_bytes(view("the other arm is `"));
-            push_bytes(&mut said, view(first));
-            push_bytes(&mut said, view("`, this one is `"));
-            push_bytes(&mut said, view(this));
-            push_bytes(&mut said, view("`"));
-            exchange(&mut c.diag_primary, said);
-            if c.arm_at != 0 {
-                diag_label(&mut c, c.arm_at, view("the other arm's type"));
+            unified := unify_borrow_types(&mut c, c.arm_ty, v.ty);
+            if unified != NO_TYPE {
+                exchange(&mut c.arm_ty, unified);
+            } else {
+                first := source_type_name(&mut c, c.arm_ty);
+                this := source_type_name(&mut c, v.ty);
+                mut said = copy_bytes(view("the other arm is `"));
+                push_bytes(&mut said, view(first));
+                push_bytes(&mut said, view("`, this one is `"));
+                push_bytes(&mut said, view(this));
+                push_bytes(&mut said, view("`"));
+                exchange(&mut c.diag_primary, said);
+                if c.arm_at != 0 {
+                    diag_label(&mut c, c.arm_at, view("the other arm's type"));
+                }
+                fail_at(
+                    &mut c,
+                    at,
+                    view("every arm of an expression `match` must have the same type")
+                );
             }
-            fail_at(
-                &mut c,
-                at,
-                view("every arm of an expression `match` must have the same type")
-            );
         }
     }
-    store_arm_word(&mut c, v, c.arm_slot);
+    mut tgt = c.arm_target;
+    mut tset = c.arm_target_set;
+    store_join_word(&mut c, v, c.arm_slot, c.arm_place, &mut tgt, &mut tset);
+    exchange(&mut c.arm_target, tgt);
+    exchange(&mut c.arm_target_set, tset);
     return ();
 }
 // An arm's value goes into the frame word the arms share. Ownership is established once, after the
-// arms join (`own` in if_value/match_value), so this is the word move plus ending the arm's own
-// ownership record - the arm's cleanup must not drop what the join owns.
-fn store_arm_word<a>(c: (&a mut C), v: Val, slot: u64) -> unit {
+// arms join (`finalize_join_value`). Borrow bonds transfer onto `dst_place` before arm cleanup so
+// arm-local dangling borrows are rejected while outer loans join cleanly.
+fn store_join_word<a>(c: (&a mut C), v_in: Val, slot: u64, dst_place: u64, out_target: (&a mut u64), out_target_set: (&a mut u64)) -> unit {
+    mut v = v_in;
+    if c.raw == 0 {
+        sk := ty_kind(&mut c, v.ty);
+        if ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, v.ty) == 0) {
+            sres := resource(&mut c, v.t);
+            non_temp := is_local_slot(&mut c, v.t) || ((sres != 0) && (c.resources[sres - 1].base != 0));
+            sold := place_of(&mut c, v.t);
+            if non_temp && (sold != 0) && has_bonds(&mut c, sold) {
+                v = move_value(&mut c, v);
+            }
+        } else if (is_array(&mut c, v.ty) || framed(&mut c, v.ty)) && !affine(&mut c, v.ty) && !take_temp(&mut c, v.t) {
+            mut cslot = 0;
+            if is_array(&mut c, v.ty) {
+                cslot = array_fresh_copy(&mut c, v.t, v.ty);
+            } else {
+                cslot = frame_copy(&mut c, v.t, v.ty);
+            }
+            v = val(cslot, v.ty);
+        }
+    }
+    old := place_of(&mut c, v.t);
+    vtarget := target_of(&mut c, v.t);
+    vk := ty_kind(&mut c, v.ty);
+    if (c.raw == 0) && (dst_place != 0) {
+        if contains_borrow(&mut c, v.ty, 0) || !concrete_type(&mut c, v.ty) || (may_hide_borrow(&mut c, v.ty) && holds_live_loan(&mut c, old)) {
+            return_bonds(&mut c, old, dst_place, u64(vk == 6 || vk == 8));
+        } else {
+            pointer_copy(&mut c, old, dst_place, v.ty);
+        }
+        if vk == 7 {
+            if *out_target_set == 0 {
+                *out_target = vtarget;
+                *out_target_set = 1;
+            } else if *out_target != vtarget {
+                *out_target = 0;
+                *out_target_set = 2;
+            }
+        }
+    }
     get(&mut c, v.t, view("%rax"));
     o(&mut c, view("movq %rax,"));
     stack_slot(&mut c, slot);
@@ -59899,37 +60829,51 @@ fn store_arm_word<a>(c: (&a mut C), v: Val, slot: u64) -> unit {
     move_out(&mut c, v);
     return ();
 }
-// `match n { 0 => 1, _ => 2 }` where a value is required. The match itself is the statement form's
-// code (`match_statement`): the arms, their patterns, the ownership snapshots and the exhausted-match
-// arm are unchanged, and an arm body writes its value into the word this allocates. That word is
-// owned once, here, after the arms have joined.
+fn store_arm_word<a>(c: (&a mut C), v: Val, slot: u64) -> unit {
+    mut tgt = 0;
+    mut tset = 0;
+    store_join_word(&mut c, v, slot, 0, &mut tgt, &mut tset);
+    return ();
+}
+// `match n { 0 => 1, _ => 2 }` where a value is required.
 fn match_value<a>(c: (&a mut C), expected: u64) -> Val {
     at := c.pos;
     advance(&mut c);
     slot := fresh(&mut c);
+    mut dst_place = 0;
+    if c.raw == 0 {
+        dst_place = ownership::root(&mut c.check, 0, 1);
+    }
     old_value := c.arm_value;
     old_slot := c.arm_slot;
     old_ty := c.arm_ty;
     old_hint := c.arm_hint;
     old_at := c.arm_at;
+    old_place := c.arm_place;
+    old_target := c.arm_target;
+    old_tset := c.arm_target_set;
     exchange(&mut c.arm_value, 1);
     exchange(&mut c.arm_slot, slot);
     exchange(&mut c.arm_ty, NO_TYPE);
-    mut match_hint = expected;
-    if (match_hint != NO_TYPE) && contains_borrow(&mut c, match_hint, 0) {
-        match_hint = NO_TYPE;
-    }
-    exchange(&mut c.arm_hint, match_hint);
+    exchange(&mut c.arm_hint, expected);
     exchange(&mut c.arm_at, 0);
+    exchange(&mut c.arm_place, dst_place);
+    exchange(&mut c.arm_target, 0);
+    exchange(&mut c.arm_target_set, 0);
     old_tail := exchange(&mut c.arm_tail, 0);
     match_statement(&mut c);
     exchange(&mut c.arm_tail, old_tail);
     ty := c.arm_ty;
+    tgt := c.arm_target;
+    tset := c.arm_target_set;
     exchange(&mut c.arm_value, old_value);
     exchange(&mut c.arm_slot, old_slot);
     exchange(&mut c.arm_ty, old_ty);
     exchange(&mut c.arm_hint, old_hint);
     exchange(&mut c.arm_at, old_at);
+    exchange(&mut c.arm_place, old_place);
+    exchange(&mut c.arm_target, old_target);
+    exchange(&mut c.arm_target_set, old_tset);
     if ty == NO_TYPE {
         diag_help(&mut c, view("write it as a statement, with each arm's statements ending in `;`"));
         fail_at(
@@ -59938,7 +60882,7 @@ fn match_value<a>(c: (&a mut C), expected: u64) -> Val {
             view("no arm of this `match` produces a value, so it is not an expression")
         );
     }
-    return own(&mut c, slot, ty);
+    return finalize_join_value(&mut c, slot, ty, dst_place, tgt, tset);
 }
 // ---- `if` in expression position ----------------------------------------------------------------
 // `x := if c { 1 } else { 2 };`, `f(if c { a } else { b })`, `return if c { a } else { b };`.
@@ -60060,8 +61004,7 @@ fn if_arm<a>(c: (&a mut C), hint: u64, hint_at: u64, slot: u64) -> u64 {
         v = adopt_value(&mut c, v, value_at, arm_end, hint);
     }
     expect(&mut c, view("}"));
-    ty := v.ty;
-    if_arm_store(&mut c, v, value_at, hint, hint_at, slot);
+    ty := if_arm_store(&mut c, v, value_at, hint, hint_at, slot);
     if c.terminated == 0 {
         cleanup(&mut c, owners);
     }
@@ -60070,38 +61013,37 @@ fn if_arm<a>(c: (&a mut C), hint: u64, hint_at: u64, slot: u64) -> u64 {
     pv_ir_close(&mut c);
     return ty;
 }
-// The arm's value goes into the frame word all arms share. Ownership is established once, after the
-// arms merge (`own` in if_value), so this is the word move plus ending the arm's own record.
-fn if_arm_store<a>(c: (&a mut C), v: Val, at: u64, hint: u64, hint_at: u64, slot: u64) -> unit {
-    if contains_borrow(&mut c, v.ty, 0) {
-        diag_help(
-            &mut c,
-            view(
-                "the result is one word, so it cannot name both arms' loans: use the reference inside each arm"
-            )
-        );
-        fail_at(&mut c, at, view("an `if` expression cannot produce a value that borrows"));
-    }
+fn if_arm_store<a>(c: (&a mut C), v: Val, at: u64, hint: u64, hint_at: u64, slot: u64) -> u64 {
+    mut out_ty = v.ty;
     if (hint_at != 0) & (hint != NO_TYPE) & (c.tolerant == 0) {
         if same_type(&mut c, v.ty, hint) == 0 {
-            first := source_type_name(&mut c, hint);
-            this := source_type_name(&mut c, v.ty);
-            mut said = copy_bytes(view("the other arm is `"));
-            push_bytes(&mut said, view(first));
-            push_bytes(&mut said, view("`, this one is `"));
-            push_bytes(&mut said, view(this));
-            push_bytes(&mut said, view("`"));
-            exchange(&mut c.diag_primary, said);
-            diag_label(&mut c, hint_at, view("the other arm's type"));
-            fail_at(
-                &mut c,
-                at,
-                view("the two arms of an `if` expression must have the same type")
-            );
+            unified := unify_borrow_types(&mut c, hint, v.ty);
+            if unified != NO_TYPE {
+                out_ty = unified;
+            } else {
+                first := source_type_name(&mut c, hint);
+                this := source_type_name(&mut c, v.ty);
+                mut said = copy_bytes(view("the other arm is `"));
+                push_bytes(&mut said, view(first));
+                push_bytes(&mut said, view("`, this one is `"));
+                push_bytes(&mut said, view(this));
+                push_bytes(&mut said, view("`"));
+                exchange(&mut c.diag_primary, said);
+                diag_label(&mut c, hint_at, view("the other arm's type"));
+                fail_at(
+                    &mut c,
+                    at,
+                    view("the two arms of an `if` expression must have the same type")
+                );
+            }
         }
     }
-    store_arm_word(&mut c, v, slot);
-    return ();
+    mut tgt = c.if_target;
+    mut tset = c.if_target_set;
+    store_join_word(&mut c, v, slot, c.if_place, &mut tgt, &mut tset);
+    exchange(&mut c.if_target, tgt);
+    exchange(&mut c.if_target_set, tset);
+    return out_ty;
 }
 // `if c { value } else { value }` where a value is required. `hint` is the type the place this value
 // goes into has; `hint_at` the token of the arm that fixed it, or 0 when the type came from the
@@ -60158,8 +61100,19 @@ fn if_value<a>(c: (&a mut C), hint: u64, hint_at: u64, into: u64) -> Val {
     // The word every arm writes into. It has no type of its own: the value is owned once, after the
     // merge, at the type the arms agreed on.
     mut slot = fresh(&mut c);
+    mut own_place = 0;
+    mut old_if_place = c.if_place;
+    mut old_if_target = c.if_target;
+    mut old_if_tset = c.if_target_set;
     if into != NO_TYPE {
         exchange(&mut slot, into);
+    } else {
+        if c.raw == 0 {
+            own_place = ownership::root(&mut c.check, 0, 1);
+        }
+        exchange(&mut c.if_place, own_place);
+        exchange(&mut c.if_target, 0);
+        exchange(&mut c.if_target_set, 0);
     }
     get(&mut c, v.t, view("%rax"));
     no := label(&mut c);
@@ -60169,11 +61122,7 @@ fn if_value<a>(c: (&a mut C), hint: u64, hint_at: u64, into: u64) -> Val {
     before := ownership::snapshot(&c.check);
     pv_ir_pending(&mut c, &conds);
     then_at := c.pos;
-    mut arm_hint = hint;
-    if (arm_hint != NO_TYPE) && contains_borrow(&mut c, arm_hint, 0) {
-        arm_hint = NO_TYPE;
-    }
-    mut ty = if_arm(&mut c, arm_hint, hint_at, slot);
+    mut ty = if_arm(&mut c, hint, hint_at, slot);
     yt := c.terminated;
     yes := ownership::snapshot(&c.check);
     jump(&mut c, view("jmp"), end);
@@ -60221,11 +61170,19 @@ fn if_value<a>(c: (&a mut C), hint: u64, hint_at: u64, into: u64) -> Val {
     mut out_ty = ty;
     if out_ty == NO_TYPE {
         exchange(&mut out_ty, et);
+    } else if (et != NO_TYPE) && (same_type(&mut c, out_ty, et) == 0) {
+        u := unify_borrow_types(&mut c, out_ty, et);
+        if u != NO_TYPE {
+            out_ty = u;
+        }
     }
     if into != NO_TYPE {
         return val(slot, out_ty);
     }
-    return own(&mut c, slot, out_ty);
+    tgt := exchange(&mut c.if_target, old_if_target);
+    tset := exchange(&mut c.if_target_set, old_if_tset);
+    exchange(&mut c.if_place, old_if_place);
+    return finalize_join_value(&mut c, slot, out_ty, own_place, tgt, tset);
 }
 fn scalar_match<a>(c: (&a mut C), s: Val, term: u8[], scrut_at: u64) -> unit {
     xt := s.t;
@@ -60332,9 +61289,10 @@ fn scalar_match<a>(c: (&a mut C), s: Val, term: u8[], scrut_at: u64) -> unit {
                     only_ranged = 0;
                 }
                 if !boolean & (kind(&mut c) == 46) & (next_kind(&mut c) == 46) {
-                    // lo..hi (hi excluded): (x - lo) < (hi - lo) as unsigned words, correct for signed types too.
+                    // lo..hi (hi excluded) or lo..=hi (hi included): (x - lo) < / <= (hi - lo) as unsigned words.
                     advance(&mut c);
                     advance(&mut c);
+                    inclusive := eat(&mut c, view("="));
                     hneg := u64(eat(&mut c, view("-")));
                     there := c.pos;
                     hk := kind(&mut c);
@@ -60361,19 +61319,26 @@ fn scalar_match<a>(c: (&a mut C), s: Val, term: u8[], scrut_at: u64) -> unit {
                         high = wrapping_sub(0, high);
                     }
                     if alternatives == 0 {
-                        only_hi = high;
-                        only_ranged = 1;
+                        if inclusive {
+                            if high < 18446744073709551615 {
+                                only_hi = high + 1;
+                                only_ranged = 1;
+                            }
+                        } else {
+                            only_hi = high;
+                            only_ranged = 1;
+                        }
                     }
                     mut empty = false;
                     if ty_kind(&mut c, ty) == 18 {
                         if ty_mode(&mut c, ty) != 0 {
                             empty = ((high ^ 9223372036854775808) < (value ^ 9223372036854775808))
-                                || high == value;
+                                || (!inclusive && (high == value));
                         } else {
-                            empty = high < value || high == value;
+                            empty = (high < value) || (!inclusive && (high == value));
                         }
                     } else {
-                        empty = high < value || high == value;
+                        empty = (high < value) || (!inclusive && (high == value));
                     }
                     if empty {
                         fail(&mut c, view("empty range pattern"));
@@ -60387,7 +61352,11 @@ fn scalar_match<a>(c: (&a mut C), s: Val, term: u8[], scrut_at: u64) -> unit {
                     o(&mut c, view("movabsq $"));
                     on(&mut c, width);
                     o(&mut c, view(",%rcx\ncmpq %rcx,%rax\n"));
-                    jump(&mut c, view("jb"), body);
+                    if inclusive {
+                        jump(&mut c, view("jbe"), body);
+                    } else {
+                        jump(&mut c, view("jb"), body);
+                    }
                 } else {
                     for i in seen.len() {
                         if seen[i] == value {
@@ -60805,6 +61774,25 @@ fn map_loop<a, b, d>(c: (&a mut C), name: &b [u8], value_name: &d [u8]) -> unit 
     exchange(&mut c.hasbreak, 0);
     exchange(&mut c.brk, end);
     exchange(&mut c.cont, step);
+    mlabel := exchange(&mut c.pending_label, u8[]);
+    exchange(&mut c.pending_loop_expr, 0);
+    c.loop_frames.push(LoopFrame {
+        name: mlabel,
+        brk: end,
+        cont: step,
+        mark: loopmark,
+        loopcheck: ownership::snapshot(&c.check),
+        breaks: ownership::new(),
+        hasbreak: 0,
+        is_expr: 0,
+        val_slot: 0,
+        val_place: 0,
+        val_hint: NO_TYPE,
+        val_ty: NO_TYPE,
+        val_at: 0,
+        val_target: 0,
+        val_target_set: 0
+    });
     mark(&mut c, head);
     get(&mut c, e, view("%rcx"));
     get(&mut c, i, view("%rax"));
@@ -60853,8 +61841,9 @@ fn map_loop<a, b, d>(c: (&a mut C), name: &b [u8], value_name: &d [u8]) -> unit 
     } else {
         ownership::merge(&mut c.check, &entry);
     }
-    if c.hasbreak != 0 {
-        ownership::merge(&mut c.check, &ownership::snapshot(&c.breaks));
+    mpopped := c.loop_frames.pop()!;
+    if mpopped.hasbreak != 0 {
+        ownership::merge(&mut c.check, &mpopped.breaks);
     }
     exchange(&mut c.terminated, 0);
     pop_locals(&mut c, iteration);
@@ -61082,6 +62071,266 @@ fn return_exit<a>(c: (&a mut C), how: u64) -> unit {
     exchange(&mut c.terminated, 1);
     return ();
 }
+fn strip_label_tick(raw: u8[]) -> u8[] {
+    mut out = u8[];
+    mut i = 0;
+    if (raw.len() != 0) && (u64(raw[0]) == 39) {
+        i = 1;
+    }
+    while i < raw.len() {
+        out.push(raw[i]);
+        i += 1;
+    }
+    return out;
+}
+fn find_loop_frame<a, b>(c: (&a mut C), lbl: &b [u8], at: u64) -> u64 {
+    if c.loop_frames.len() == 0 {
+        fail_at(&mut c, at, view("jump outside loop"));
+    }
+    if lbl.len() == 0 {
+        return c.loop_frames.len() - 1;
+    }
+    mut i = c.loop_frames.len();
+    while i != 0 {
+        i -= 1;
+        if same(view(c.loop_frames[i].name), lbl) {
+            return i;
+        }
+    }
+    mut msg = copy_bytes(view("unknown loop label `'"));
+    push_bytes(&mut msg, lbl);
+    push_bytes(&mut msg, view("`"));
+    fail_at(&mut c, at, view(msg));
+    return 0;
+}
+fn break_or_continue<a>(c: (&a mut C), need_semi: bool) -> unit {
+    at := c.pos;
+    b := eat(&mut c, view("break"));
+    if !b {
+        expect(&mut c, view("continue"));
+    }
+    mut lbl = u8[];
+    if kind(&mut c) == 997 {
+        lbl = strip_label_tick(tok_text(&mut c, c.pos));
+        advance(&mut c);
+    }
+    idx := find_loop_frame(&mut c, view(lbl), at);
+    mut dst = c.loop_frames[idx].cont;
+    if b {
+        dst = c.loop_frames[idx].brk;
+    }
+    mark := c.loop_frames[idx].mark;
+    if b {
+        is_expr := c.loop_frames[idx].is_expr;
+        has_val := !is(&mut c, view(";")) && !is(&mut c, view("}")) && !is(&mut c, view(","));
+        if has_val {
+            if is_expr == 0 {
+                fail_at(&mut c, at, view("only a `loop` expression can `break` with a value"));
+            }
+            val_at := c.pos;
+            mut hint = c.loop_frames[idx].val_hint;
+            if c.loop_frames[idx].val_ty != NO_TYPE {
+                hint = c.loop_frames[idx].val_ty;
+            }
+            mut v = expr_expected(&mut c, 0, hint);
+            if hint != NO_TYPE {
+                v = adopt_value(&mut c, v, val_at, c.pos, hint);
+            }
+            cur_vty := c.loop_frames[idx].val_ty;
+            if cur_vty == NO_TYPE {
+                c.loop_frames[idx].val_ty = v.ty;
+                c.loop_frames[idx].val_at = val_at;
+            } else if (c.tolerant == 0) && (same_type(&mut c, v.ty, cur_vty) == 0) {
+                u := unify_borrow_types(&mut c, cur_vty, v.ty);
+                if u != NO_TYPE {
+                    c.loop_frames[idx].val_ty = u;
+                } else {
+                    fail_at(&mut c, val_at, view("every `break` in a `loop` expression must have the same type"));
+                }
+            }
+            vslot := c.loop_frames[idx].val_slot;
+            vplace := c.loop_frames[idx].val_place;
+            mut tgt = c.loop_frames[idx].val_target;
+            mut tset = c.loop_frames[idx].val_target_set;
+            store_join_word(&mut c, v, vslot, vplace, &mut tgt, &mut tset);
+            c.loop_frames[idx].val_target = tgt;
+            c.loop_frames[idx].val_target_set = tset;
+        } else if is_expr != 0 {
+            if c.loop_frames[idx].val_ty == NO_TYPE {
+                c.loop_frames[idx].val_ty = 1;
+                c.loop_frames[idx].val_at = at;
+            } else if (c.tolerant == 0) && (c.loop_frames[idx].val_ty != 1) {
+                fail_at(&mut c, at, view("`break` without a value in a `loop` expression that produces a value"));
+            }
+        }
+    }
+    if need_semi {
+        expect(&mut c, view(";"));
+    }
+    cleanup(&mut c, mark);
+    if b {
+        edge := ownership::snapshot(&c.check);
+        if c.loop_frames[idx].hasbreak != 0 {
+            ownership::merge(&mut c.loop_frames[idx].breaks, &edge);
+        } else {
+            exchange(&mut c.loop_frames[idx].breaks, edge);
+            c.loop_frames[idx].hasbreak = 1;
+        }
+    } else {
+        target_entry := ownership::snapshot(&c.loop_frames[idx].loopcheck);
+        if !backedge_ok(&mut c, &target_entry) {
+            saved_lc := exchange(&mut c.loopcheck, target_entry);
+            fail_backedge(&mut c, view("continue consumes loop-entry storage"));
+            exchange(&mut c.loopcheck, saved_lc);
+        }
+    }
+    jump(&mut c, view("jmp"), dst);
+    exchange(&mut c.terminated, 1);
+    return ();
+}
+fn loop_value<a>(c: (&a mut C), expected: u64) -> Val {
+    mut lbl = u8[];
+    if (kind(&mut c) == 997) && (next_kind(&mut c) == 58) {
+        lbl = strip_label_tick(tok_text(&mut c, c.pos));
+        advance(&mut c);
+        advance(&mut c);
+    }
+    expect(&mut c, view("loop"));
+    slot := fresh(&mut c);
+    mut dst_place = 0;
+    if c.raw == 0 {
+        dst_place = ownership::root(&mut c.check, 0, 1);
+    }
+    old_if_place := exchange(&mut c.if_place, dst_place);
+    old_if_target := exchange(&mut c.if_target, slot);
+    old_if_tset := exchange(&mut c.if_target_set, expected);
+    exchange(&mut c.pending_label, lbl);
+    exchange(&mut c.pending_loop_expr, 1);
+    mut none = u8[][];
+    pattern_loop(&mut c, true, 0, u8[], u8[], 0, u8[], 0, 0, 0, 0, &none);
+    ty := exchange(&mut c.if_place, old_if_place);
+    tgt := exchange(&mut c.if_target, old_if_target);
+    tset := exchange(&mut c.if_target_set, old_if_tset);
+    if ty == NO_TYPE {
+        return val(imm(&mut c, 0), 1);
+    }
+    return finalize_join_value(&mut c, slot, ty, dst_place, tgt, tset);
+}
+fn let_else_stmt<a>(c: (&a mut C)) -> unit {
+    expect(&mut c, view("let"));
+    mut name = ident(&mut c);
+    mut qual = u8[];
+    while eat(&mut c, view("::")) {
+        qual = name.copy();
+        name = ident(&mut c);
+    }
+    mut binding = u8[];
+    mut has_binding = 0;
+    mut bind_mut = 0;
+    if eat(&mut c, view("(")) {
+        if !eat(&mut c, view("_")) {
+            if eat(&mut c, view("mut")) {
+                bind_mut = 1;
+            }
+            binding = ident(&mut c);
+            has_binding = 1;
+        }
+        expect(&mut c, view(")"));
+    }
+    expect(&mut c, view("="));
+    s := expr(&mut c, 0);
+    mut byref = 0;
+    mut refmode = 0;
+    if (c.raw == 0) && (ty_kind(&mut c, s.ty) == 7) {
+        byref = 1;
+        refmode = ty_mode(&mut c, s.ty);
+    }
+    x := deref(&mut c, s);
+    xt := x.t;
+    xty := x.ty;
+    if ty_kind(&mut c, xty) != 8 {
+        fail(&mut c, view("`let ... else` requires an enum value"));
+    }
+    d := ty_arg(&mut c, xty);
+    if c.decls[d].is_enum == 0 {
+        fail(&mut c, view("`let ... else` requires an enum value"));
+    }
+    if qual.len() != 0 {
+        check_pattern_qualifier(&mut c, d, view(qual), view(name));
+    }
+    k := find_field(&mut c, d, view(name));
+    pty := field_type(&mut c, xty, k);
+    tag := rec_load(&mut c, xt, 0, 0);
+    if byref == 0 {
+        move_out(&mut c, val(xt, xty));
+    }
+    after_check := ownership::snapshot(&c.check);
+    ok_lbl := label(&mut c);
+    get(&mut c, tag, view("%rax"));
+    o(&mut c, view("cmpq $"));
+    on(&mut c, k);
+    o(&mut c, view(",%rax\n"));
+    jump(&mut c, view("je"), ok_lbl);
+    if byref == 0 {
+        get(&mut c, xt, view("%rdi"));
+        drop_call(&mut c, xty);
+    }
+    else_at := c.pos;
+    expect(&mut c, view("else"));
+    exchange(&mut c.terminated, 0);
+    block(&mut c);
+    if c.terminated == 0 {
+        fail_at(&mut c, else_at, view("`else` branch of `let ... else` must diverge (`return`, `break`, `continue`, or `panic`)"));
+    }
+    expect(&mut c, view(";"));
+    mark(&mut c, ok_lbl);
+    ownership::restore(&mut c.check, &after_check);
+    exchange(&mut c.terminated, 0);
+    if byref != 0 {
+        if has_binding != 0 {
+            if scalar(&mut c, pty) {
+                value := rec_load(&mut c, xt, 1, 0);
+                bind(&mut c, binding, pty, value, bind_mut);
+            } else {
+                at_w := payload_ref_word(&mut c, xt, xty, pty);
+                n := payload_reference(&mut c, at_w, xty, pty);
+                refty := reference_type(&mut c, pty, refmode);
+                root := place_of(&mut c, xt);
+                target := member_place(&mut c, root, 1, pty);
+                authority := authority_of(&mut c, xt);
+                c.resources.push(Resource {
+                    slot: n,
+                    ty: refty,
+                    flag: 0,
+                    base: xt + 1,
+                    field: 1,
+                    via: 1,
+                    place: 0,
+                    target: target,
+                    authority: authority,
+                });
+                r := borrow_reference(&mut c, n, refty, xt, target, refmode);
+                bind(&mut c, binding, r.ty, r.t, bind_mut);
+            }
+        }
+    } else {
+        payload := payload_load(&mut c, xt, xty, pty);
+        own(&mut c, payload, pty);
+        source := place_of(&mut c, xt);
+        dest := place_of(&mut c, payload);
+        if contains_borrow(&mut c, pty, 0) {
+            transfer_bonds(&mut c, source, dest);
+        }
+        stored_source(&mut c, payload, pty);
+        free_enum_shell(&mut c, xt, xty);
+        if has_binding != 0 {
+            bind(&mut c, binding, pty, payload, bind_mut);
+        } else {
+            release_temporary(&mut c, payload);
+        }
+    }
+    return ();
+}
 fn statement_body<a>(c: (&a mut C)) -> unit {
     emit_loc(&mut c);
     if c.tail_now != 0 {
@@ -61122,35 +62371,21 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
             return ();
         }
     }
+    if (kind(&mut c) == 997) && (next_kind(&mut c) == 58)
+        && (is_at(&mut c, c.pos + 2, view("while")) || is_at(&mut c, c.pos + 2, view("for")) || is_at(&mut c, c.pos + 2, view("loop"))) {
+        lbl := strip_label_tick(tok_text(&mut c, c.pos));
+        advance(&mut c);
+        advance(&mut c);
+        exchange(&mut c.pending_label, lbl);
+        statement_body(&mut c);
+        return ();
+    }
+    if is(&mut c, view("let")) {
+        let_else_stmt(&mut c);
+        return ();
+    }
     if is(&mut c, view("break")) || is(&mut c, view("continue")) {
-        mut b = eat(&mut c, view("break"));
-        if !b {
-            expect(&mut c, view("continue"));
-        }
-        expect(&mut c, view(";"));
-        mut dst = c.cont;
-        if b {
-            dst = c.brk;
-        }
-        if dst == 0 {
-            fail(&mut c, view("jump outside loop"));
-        }
-        cleanup(&mut c, c.loopmark);
-        if b {
-            edge := ownership::snapshot(&c.check);
-            if c.hasbreak != 0 {
-                ownership::merge(&mut c.breaks, &edge);
-            } else {
-                exchange(&mut c.breaks, edge);
-                exchange(&mut c.hasbreak, 1);
-            }
-        } else {
-            if !backedge_ok(&mut c, &ownership::snapshot(&c.loopcheck)) {
-                fail_backedge(&mut c, view("continue consumes loop-entry storage"));
-            }
-        }
-        jump(&mut c, view("jmp"), dst);
-        exchange(&mut c.terminated, 1);
+        break_or_continue(&mut c, true);
         return ();
     }
     if eat(&mut c, view("return")) {
@@ -61403,7 +62638,9 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         }
         loopbase := c.resources.len();
         iter_at := c.pos;
+        old_for_nr := exchange(&mut c.no_range, 1);
         mut v = expr(&mut c, 0);
+        exchange(&mut c.no_range, old_for_nr);
         iter_end := c.pos;
         if (c.raw == 0) & (v.ty != 0) {
             if iterator_loop(&mut c, name.copy(), v.t, v.ty, loopbase, &names) {
@@ -61506,12 +62743,12 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
                         seq = x.t;
                     }
                     iterable = 1;
-                } else {
+                } else if !((kind(&mut c) == 46) && (next_kind(&mut c) == 46) && (ty_kind(&mut c, v.ty) == 18)) {
                     require_type(&mut c, v.ty, 0);
                 }
             }
         }
-        if (c.raw == 0) & (iterable == 0) {
+        if (c.raw == 0) & (iterable == 0) & !((kind(&mut c) == 46) && (next_kind(&mut c) == 46) && (ty_kind(&mut c, v.ty) == 18)) {
             require_type(&mut c, v.ty, 0);
         }
         if (c.raw == 0) & (iterable == 0) & (names.len() != 0) {
@@ -61528,12 +62765,22 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
             // temporaries are released; they emit no code.
             end_temporaries(&mut c, loopbase, v.t);
         }
-        // `for i in a..b` counts from a up to (not including) b.
+        // `for i in a..b` (exclusive) or `for i in a..=b` (inclusive, overflow-safe even at MAX).
         mut range = 0;
+        mut inclusive = 0;
+        mut range_ty = 0;
+        mut range_signed = 0;
         if (iterable == 0) & (kind(&mut c) == 46) & (next_kind(&mut c) == 46) {
             advance(&mut c);
             advance(&mut c);
             range = 1;
+            if eat(&mut c, view("=")) {
+                inclusive = 1;
+            }
+            range_ty = v.ty;
+            if (range_ty != 0) && (ty_kind(&mut c, range_ty) == 18) && (ty_mode(&mut c, range_ty) != 0) {
+                range_signed = 1;
+            }
         }
         mut e = 0;
         mut i = 0;
@@ -61543,10 +62790,11 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
             get(&mut c, v.t, view("%rax"));
             i = save(&mut c);
             exchange(&mut range_at, c.pos);
-            limit := expr(&mut c, 0);
+            mut limit = expr_expected(&mut c, 0, range_ty);
             exchange(&mut range_end, c.pos);
             if c.raw == 0 {
-                require_type(&mut c, limit.ty, 0);
+                limit = adopt_value(&mut c, limit, range_at, range_end, range_ty);
+                require_type(&mut c, limit.ty, range_ty);
             }
             get(&mut c, limit.t, view("%rax"));
             e = save(&mut c);
@@ -61589,11 +62837,46 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         exchange(&mut c.hasbreak, 0);
         exchange(&mut c.brk, end);
         exchange(&mut c.cont, step);
-        mark(&mut c, head);
-        get(&mut c, e, view("%rcx"));
-        get(&mut c, i, view("%rax"));
-        o(&mut c, view("cmpq %rcx,%rax\n"));
-        jump(&mut c, view("jae"), end);
+        flabel := exchange(&mut c.pending_label, u8[]);
+        exchange(&mut c.pending_loop_expr, 0);
+        c.loop_frames.push(LoopFrame {
+            name: flabel,
+            brk: end,
+            cont: step,
+            mark: loopmark,
+            loopcheck: ownership::snapshot(&c.check),
+            breaks: ownership::new(),
+            hasbreak: 0,
+            is_expr: 0,
+            val_slot: 0,
+            val_place: 0,
+            val_hint: NO_TYPE,
+            val_ty: NO_TYPE,
+            val_at: 0,
+            val_target: 0,
+            val_target_set: 0
+        });
+        if inclusive != 0 {
+            get(&mut c, e, view("%rcx"));
+            get(&mut c, i, view("%rax"));
+            o(&mut c, view("cmpq %rcx,%rax\n"));
+            if range_signed != 0 {
+                jump(&mut c, view("jg"), end);
+            } else {
+                jump(&mut c, view("ja"), end);
+            }
+            mark(&mut c, head);
+        } else {
+            mark(&mut c, head);
+            get(&mut c, e, view("%rcx"));
+            get(&mut c, i, view("%rax"));
+            o(&mut c, view("cmpq %rcx,%rax\n"));
+            if range_signed != 0 {
+                jump(&mut c, view("jge"), end);
+            } else {
+                jump(&mut c, view("jae"), end);
+            }
+        }
         mark := c.locals.len();
         mut entry = ownership::snapshot(&c.check);
         if arrty != 0 {
@@ -61698,7 +62981,7 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
                 }
             }
         } else {
-            bind(&mut c, name, 0, i, 0);
+            bind(&mut c, name, range_ty, i, 0);
         }
         if names.len() != 0 {
             last := c.locals.len() - 1;
@@ -61722,12 +63005,16 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         // `i < n` / `i < v.len()`: the loop variable counts up to a bound it never reaches. The
         // body's block owns the fact, and its `}` is what ends it.
         mut guard = Atom[];
-        if range != 0 {
+        if (range != 0) & (range_signed == 0) {
             first := pv_span_term(&mut c, iter_at, iter_end);
             last := pv_span_term(&mut c, range_at, range_end);
             if (first.len() != 0) & (last.len() != 0) & (loop_name.len() != 0) {
                 pv_add(&mut guard, 1, view(first), view(loop_name), 0);
-                pv_add(&mut guard, 0, view(loop_name), view(last), 0);
+                if inclusive != 0 {
+                    pv_add(&mut guard, 1, view(loop_name), view(last), 0);
+                } else {
+                    pv_add(&mut guard, 0, view(loop_name), view(last), 0);
+                }
             }
         } else {
             mut last = pv_span_term(&mut c, iter_at, iter_end);
@@ -61783,12 +63070,19 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         } else {
             ownership::merge(&mut c.check, &entry);
         }
-        if c.hasbreak != 0 {
-            ownership::merge(&mut c.check, &ownership::snapshot(&c.breaks));
+        fpopped := c.loop_frames.pop()!;
+        if fpopped.hasbreak != 0 {
+            ownership::merge(&mut c.check, &fpopped.breaks);
         }
         exchange(&mut c.terminated, 0);
         pop_locals(&mut c, mark);
         mark(&mut c, step);
+        if inclusive != 0 {
+            get(&mut c, e, view("%rcx"));
+            get(&mut c, i, view("%rax"));
+            o(&mut c, view("cmpq %rcx,%rax\n"));
+            jump(&mut c, view("je"), end);
+        }
         o(&mut c, view("incq "));
         stack_slot(&mut c, i);
         c.out.push(10);
@@ -65740,7 +67034,7 @@ fn iface_enc_const<a>(c: (&a mut C), index: u64, deps: (&a mut u64[])) -> u8[] {
     iface_ws(&mut body, view(name));
     iface_w1(&mut body, public);
     iface_type(&mut c, &mut body, &mut deps, ty);
-    if (ty != 3) && (ty != 0) && (ct_seq_elem(&mut c, ty) != NO_TYPE) {
+    if ((ty != 3) && (ty != 0) && (ct_seq_elem(&mut c, ty) != NO_TYPE)) || ct_is_const_aggregate(&mut c, ty) {
         iface_w1(&mut body, 2);
         iface_wv(&mut body, value);
         iface_ws(&mut body, view(text));
@@ -67190,8 +68484,8 @@ fn iface_rec_const<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
     }
     if p.phase == 2 {
         if kind == 2 {
-            if ct_seq_elem(&mut c, ty) == NO_TYPE {
-                iface_bad(&mut p, view("carries a table constant whose type is not a vector of integers or bytes"));
+            if (ct_seq_elem(&mut c, ty) == NO_TYPE) && !ct_is_const_aggregate(&mut c, ty) {
+                iface_bad(&mut p, view("carries a table constant whose type is not a vector of integers, bytes, record or array"));
             }
         } else if kind == 1 {
             if ty != 3 {
@@ -70228,6 +71522,16 @@ pub fn main() -> u64 {
         arm_ty: NO_TYPE,
         arm_hint: NO_TYPE,
         arm_at: 0,
+        arm_place: 0,
+        arm_target: 0,
+        arm_target_set: 0,
+        if_place: 0,
+        if_target: 0,
+        if_target_set: 0,
+        loop_frames: LoopFrame[],
+        pending_label: u8[],
+        pending_loop_expr: 0,
+        no_range: 0,
         tail_mode: 0,
         arm_tail: 0,
         tail_now: 0,
@@ -70239,6 +71543,9 @@ pub fn main() -> u64 {
         sink_hint_at: 0,
         sink_slot: 0,
         sink_ty: NO_TYPE,
+        sink_place: 0,
+        sink_target: 0,
+        sink_target_set: 0,
         last_semi_at: 0,
         last_semi_ty: NO_TYPE,
         no_union: 0,
