@@ -71,8 +71,8 @@ When `Type` is omitted, `:` and `=` fuse into `:=`:
 
 ### 2.2 Place, Lifecycle, Debug, FFI & Concurrency Postfix Methods
 - Place & lifecycle: `x.replace(v)` (returns previous value; discarded `exchange` becomes `x = v;`), `x.dbg()` (prints and returns `x`), `x.drop()` (explicit early drop). Removed: `exchange`, `drop(x)`, `dbg(x)`, `write(v, i, x);`, `Atomic(x)`, `Mutex(x)`.
-- FFI & raw pointers: `x.cptr()`, `x.cptr_mut()`, `x.cstr()` (zero-alloc on NUL-terminated literals), `p.to_bytes()`, `p.as_slice(n)`, `(&x).ptr()`, `(&mut x).mut_ptr()`, `addr.ptr<T>()`, `addr.mut_ptr<T>()`, `CPtr::null()`, `CMutPtr::null()`, `p.free()`.
-- Concurrency & parallel: `scope.spawn(f)`, `task.join()`, `task.try_join()`, `job.join()`, `outcome.ignore_failure()`, `xs.par_map(f)`, `xs.par_split(n, f)`, `a.par_for_zip(b, f)`.
+- FFI & raw pointers: `x.cptr()`, `x.cptr_mut()`, `x.cstr()` (zero-alloc on NUL-terminated literals), `p.to_bytes()`, `p.to_vec<T>(n)` (on `CPtr`/`CMutPtr`) / `p.to_vec(n)` (on `*T`/`*mut T`, copying foreign memory into `T[]`), `(&x).ptr()`, `(&mut x).mut_ptr()`, `addr.ptr<T>()`, `addr.mut_ptr<T>()`, `CPtr::null()`, `CMutPtr::null()`, `p.free()`.
+- Concurrency & parallel: `scope.spawn(item, f)` (builtin `Scope`; `ScopedThread` keeps `scope.spawn(f)`), `task.join()`, `task.try_join()`, `job.join()`, `outcome.ignore_failure()`, `xs.par_map(f)`, `xs.par_split(n, f)`, `a.par_for_zip(b, ..., grain, f)` (2–6 slices).
 - Casing unified across `char`, `&str`, `string`, `&[u8]`: `.to_upper()`, `.to_lower()`.
 
 ### 2.3 Stdlib Method & Constructor Standardization (`lib/`)
