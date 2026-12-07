@@ -117,11 +117,11 @@ console.log(`jobs: (c) under make -j3: at most ${underMake.peak} compiler proces
 // diagnostics, their order and the exit status are the same - a worker that hits an error stops,
 // and the module goes back to one process, which reports what one process reports.
 let broken = scalingProgram(1000);
-for (const k of [120, 510, 930]) broken = broken.replace(`fn work${k}(v: &u64[], k: u64) -> u64 {\n    mut total = 0;`, `fn work${k}(v: &u64[], k: u64) -> u64 {\n    mut total = "text" + 1;`);
+for (const k of [120, 510, 930]) broken = broken.replace(`fn work${k}(v: &u64[], k: u64) -> u64 {\n    mut total := 0;`, `fn work${k}(v: &u64[], k: u64) -> u64 {\n    mut total = "text" + 1;`);
 const brokenFile = join(work, 'broken.grl');
 writeFileSync(brokenFile, broken);
 const refuse = (args, env) => {
-  const r = spawnSync(compiler, args, { cwd: work, encoding: 'utf8', env: { ...process.env, ...env }, maxBuffer: 1 << 26 });
+  const r = spawnSync(compiler, args, { cwd: work, encoding: 'utf8', env: { ...process.env, GRAIL_QUIET: '1', ...env }, maxBuffer: 1 << 26 });
   return { status: r.status, said: `${r.stdout}${r.stderr}` };
 };
 for (const [what, args] of [['grail check', ['check', brokenFile]], ['a compile', ['--target', 'x86_64', join(work, 'broken.s'), brokenFile, join(root, 'compiler/runtime.grl'), join(root, 'compiler/os-linux.grl')]]]) {

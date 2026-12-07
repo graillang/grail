@@ -27,17 +27,17 @@ fn mk${i}(a: u64, b: u64) -> Rec${i} {
     return Rec${i} { a: a, b: b, name: "r${i}" };
 }
 fn work${i}(v: &u64[], k: u64) -> u64 {
-    mut total = 0;
+    mut total := 0;
     for i in v.len() {
         x := v[i];
         if x % 2 == 0 {
-            total = wrapping_add(total, x * k % 1000);
+            total = total.wrap_add(x * k % 1000);
         } else {
-            total = wrapping_add(total, x % 7);
+            total = total.wrap_add(x % 7);
         }
     }
     r := mk${i}(total, k);
-    mut out = r.a % 100000;
+    mut out := r.a % 100000;
     while out > 1000 {
         out = out / 3;
     }
@@ -45,8 +45,8 @@ fn work${i}(v: &u64[], k: u64) -> u64 {
 }
 `);
   }
-  parts.push('fn main() {\n    v := u64[1, 2, 3, 4];\n    mut t = 0;\n');
-  for (let i = 0; i < n; i++) parts.push(`    t = wrapping_add(t, work${i}(&v, ${i}));\n`);
+  parts.push('fn main() {\n    v := u64[1, 2, 3, 4];\n    mut t := 0;\n');
+  for (let i = 0; i < n; i++) parts.push(`    t = t.wrap_add(work${i}(&v, ${i}));\n`);
   parts.push('    println(t);\n}\n');
   return parts.join('');
 }
@@ -57,10 +57,10 @@ export function genericProgram(functions = 100, types = 20) {
   for (let k = 0; k < types; k++) parts.push(`struct P${k} {\n    v: u64\n}\n`);
   for (let j = 0; j < functions; j++) {
     parts.push(`fn g${j}<T>(x: T, n: u64) -> T {
-    mut i = 0;
-    mut acc = 0;
+    mut i := 0;
+    mut acc := 0;
     while i < n {
-        acc = wrapping_add(acc, i * ${j + 1});
+        acc = acc.wrap_add(i * ${j + 1});
         i += 1;
     }
     if acc == 7 {
@@ -70,9 +70,9 @@ export function genericProgram(functions = 100, types = 20) {
 }
 `);
   }
-  parts.push('fn main() {\n    mut t = 0;\n');
+  parts.push('fn main() {\n    mut t := 0;\n');
   for (let j = 0; j < functions; j++) {
-    for (let k = 0; k < types; k++) parts.push(`    t = wrapping_add(t, g${j}(P${k} { v: ${k} }, 3).v);\n`);
+    for (let k = 0; k < types; k++) parts.push(`    t = t.wrap_add(g${j}(P${k} { v: ${k} }, 3).v);\n`);
   }
   parts.push('    println(t);\n}\n');
   return parts.join('');
