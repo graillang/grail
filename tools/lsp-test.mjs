@@ -441,7 +441,7 @@ const URI = 'file:///virtual/session.grl';
   // A string literal on a line with non-ASCII text: the range must be in UTF-16 units.
   {
     const answer = await hover(pointIn(HOVER, '"héllo 😀"', 3));
-    equal(answer.result.contents.value, '```grail\nstring\n```', 'a string literal is string');
+    equal(answer.result.contents.value, '```grail\n&str\n```', 'a string literal is a static &str');
     equal(answer.result.range, rangeIn(HOVER, '"héllo 😀"', '"héllo 😀"'.length), 'the range is UTF-16, not bytes');
   }
   // A binding after a non-ASCII string on the same line: characters, not bytes.
@@ -484,7 +484,7 @@ const URI = 'file:///virtual/session.grl';
     '    Second(u64)',
     '}',
     'impl Point {',
-    '    fn sum(self: &Point) -> u64 {',
+    '    fn sum(&self) -> u64 {',
     '        return self.x + self.y;',
     '    }',
     '}',
@@ -590,7 +590,7 @@ const URI = 'file:///virtual/session.grl';
   // Shadowing: the inner binding of a name is the one the editor is offered.
   {
     const inner = await complete(pointIn(COMPLETE, '\n        val\n', '\n        val'.length));
-    equal(itemFor(inner, 'value').detail, 'string', 'the innermost binding wins');
+    equal(itemFor(inner, 'value').detail, '&str', 'the innermost binding wins');
     const outer = await complete(pointIn(COMPLETE, '\n    va\n}', '\n    va'.length));
     equal(itemFor(outer, 'value').detail, 'u64', 'outside the block the outer binding is offered');
   }
@@ -599,7 +599,7 @@ const URI = 'file:///virtual/session.grl';
     const answer = await client.request(nextId(), 'textDocument/hover', {
       textDocument: { uri }, position: pointIn(COMPLETE, 'point.sum()', 7),
     });
-    ok(answer.result.contents.value.includes('fn sum(self: &Point) -> u64'), 'a method call shows its signature');
+    ok(answer.result.contents.value.includes('fn sum(&self) -> u64'), 'a method call shows its signature, receiver as written');
   }
   equal((await complete({ line: 90, character: 0 })).error.code, -32602, 'a bad completion position is an error');
   equal(await client.stop(), 0, 'clean exit');
@@ -746,7 +746,7 @@ const URI = 'file:///virtual/session.grl';
   const client = new Client();
   await client.initialize();
   const LIB = [
-    'module mathlib;', '', 'pub struct Bundle {', '    item: u64,', '    other: u64', '}', '',
+    'module mathlib;', '', 'pub struct Bundle {', '    pub item: u64,', '    pub other: u64', '}', '',
     'pub fn helper(a: u64) -> u64 {', '    return a;', '}', '',
   ].join('\n');
   const APP = [
@@ -812,6 +812,86 @@ const URI = 'file:///virtual/session.grl';
     });
     equal(hovered.result, null, 'and nothing is guessed about it on hover');
   }
+  equal(await client.stop(), 0, 'clean exit');
+  equal(client.stderr, '', 'no stderr noise');
+}
+
+// --- 10b. The 0.4.0 surface: receivers, pub fields, distinct, typed enums, postfix deref ---
+{
+  const client = new Client();
+  await client.initialize();
+  const MODERN = [
+    'module modern;',
+    '',
+    '/// A nominal id.',
+    'pub distinct EntityId = u32;',
+    'enum Mode: u8 {',
+    '    Opaque = 0,',
+    '    Alpha = 1',
+    '}',
+    'pub struct Cell {',
+    '    pub value: u64,',
+    '    pub(crate) next: u64,',
+    '    secret: u64 = 0',
+    '}',
+    'impl Cell {',
+    '    pub fn get(&self) -> u64 {',
+    '        return self.value;',
+    '    }',
+    '    pub fn bump(&mut self) {',
+    '        self.value += 1;',
+    '    }',
+    '}',
+    'fn deref(r: &Cell) -> u64 {',
+    '    return r.*.value;',
+    '}',
+    'fn pick(m: Mode) -> u64 {',
+    '    return match m {',
+    '        .Opaque => 0,',
+    '        .Alpha => 1',
+    '    };',
+    '}',
+    'pub fn main() {',
+    '    mut cell := Cell { value: 1, next: 2, .. };',
+    '    cell.bump();',
+    '    id := EntityId(7);',
+    '    xs := u64[1, 2, 3];',
+    '    for i, x in &xs {',
+    '        println(i + x.*);',
+    '    }',
+    '    label := f"cell {cell.get()}";',
+    '    raw := b"raw";',
+    '    defer println(raw.len());',
+    '    println(label);',
+    '    println(deref(&cell) + id.u32().u64() + pick(.Alpha));',
+    '}',
+    '',
+  ].join('\n');
+  const uri = 'file:///virtual/modern.grl';
+  const published = await client.open(uri, 1, MODERN);
+  equal(published.params.diagnostics, [], `the 0.4.0 fixture checks cleanly: ${JSON.stringify(published.params.diagnostics)}`);
+  const hoverText = async (needle, inside) => {
+    const answer = await client.request(nextId(), 'textDocument/hover', { textDocument: { uri }, position: pointIn(MODERN, needle, inside) });
+    return answer.result?.contents.value ?? null;
+  };
+  ok((await hoverText('fn get(', 3)).includes('fn get(&self) -> u64'), 'a `&self` method signature is shown as written');
+  ok((await hoverText('cell.bump()', 5)).includes('fn bump(&mut self)'), 'a `&mut self` method signature is shown as written');
+  ok((await hoverText('self.value;', 6)).includes('value: u64'), 'a field reached through `&self`');
+  const record = await hoverText('Cell {\n', 0);
+  ok(record.includes('struct Cell { value: u64, next: u64, secret: u64 }'), `pub and pub(crate) are not field names: ${record}`);
+  ok((await hoverText('EntityId = u32', 0)).includes('distinct EntityId = u32'), 'a distinct type shows its representation');
+  ok((await hoverText('id := EntityId', 0)).includes('id: EntityId'), 'a distinct constructor call has the distinct type');
+  ok((await hoverText('Mode: u8', 0)).includes('enum Mode'), 'a typed enum is an enum');
+  ok((await hoverText('cell := Cell', 0)).includes('cell: Cell'), '`mut x := e` binds x');
+  ok((await hoverText('i, x in', 0)).includes('i: u64'), 'the index of `for i, x in` is a u64');
+  ok((await hoverText('x in &xs', 0)).includes('x: u64'), 'the element of `for i, x in` has the element type');
+  ok((await hoverText('value;\n}\nfn pick', 0)).includes('value: u64'), 'a field after a postfix `.*` dereference');
+  ok((await hoverText('label := f', 0)).includes('label: string'), 'an f-string is an owned string');
+  ok((await hoverText('raw := b', 0)).includes('raw: &[u8]'), 'a byte string is a byte slice');
+  const keywords = await client.request(nextId(), 'textDocument/completion', { textDocument: { uri }, position: pointIn(MODERN, '    defer', 4) });
+  const offered = keywords.result.items.map(item => item.label);
+  for (const word of ['defer', 'errdefer', 'distinct']) ok(offered.includes(word), `the keyword ${word} is offered`);
+  ok(!offered.includes('unit'), 'the removed `unit` keyword is not offered');
   equal(await client.stop(), 0, 'clean exit');
   equal(client.stderr, '', 'no stderr noise');
 }
