@@ -14937,8 +14937,9 @@ fn transfer_capability<a, b>(
     if k == 25 {
         return deny(&mut c, 9);
     }
-    // `byval(R)` states an ABI, not a second type: it classifies as R.
-    if k == 28 {
+    // `byval(R)` states an ABI, not a second type: it classifies as R; a `distinct` type classifies
+    // as the number, bool or char it wraps.
+    if (k == 28) || (k == 39) {
         return transfer_capability(&mut c, arg, shared, &mut trail, depth + 1);
     }
     // A type already on the walk is its own cycle: assume it satisfies the property and let the
@@ -28022,6 +28023,9 @@ fn ct_int<a>(c: &a mut C, v: CVal) -> u64 {
     if (v.ty == ct_tag_ty()) || ct_is_bool(&mut c, v.ty) || is_float(&mut c, v.ty) {
         fail(&mut c, "this compile-time operator needs integers");
     }
+    if (v.ty != 0) && (ty_kind(&mut c, v.ty) == 39) {
+        fail(&mut c, "a distinct value has no arithmetic at compile time: unwrap it with `.inner()`");
+    }
     return v.value;
 }
 // A folded float: its type is the float type and its `value` the binary64 word the language holds
@@ -28370,6 +28374,10 @@ fn ct_primary<a>(c: &a mut C) -> CVal {
             }
             return ct_val(v, int_type(&mut c, bits, signed));
         }
+        dd := distinct_call_ahead(&mut c, c.pos);
+        if dd != 0 {
+            return ct_distinct_construct(&mut c, dd - 1);
+        }
         if ct_call_ahead(&mut c) {
             text := ct_take_call_text(&mut c);
             here_module := module_copy(&mut c);
@@ -28476,6 +28484,31 @@ fn ct_primary<a>(c: &a mut C) -> CVal {
                     c.pos = here;
                     fail(&mut c, "only integer, bool and float constants can be used in a compile-time expression");
                 }
+                if (ty != 0) && is_type_id(ty) && (ty_kind(&mut c, ty) == 39) {
+                    // A distinct constant keeps its type; `.inner()` or the cast named after the
+                    // underlying type (`A.u16()`) gives the underlying value.
+                    if is(&mut c, ".") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, "(") && is_at(&mut c, c.pos + 3, ")") {
+                        unwrap := tok_text(&mut c, c.pos + 1);
+                        if distinct_unwrap_name(&mut c, ty, unwrap) {
+                            advance(&mut c);
+                            advance(&mut c);
+                            advance(&mut c);
+                            advance(&mut c);
+                            under := ty_arg(&mut c, ty);
+                            if is_float(&mut c, under) || (ty_kind(&mut c, under) == 39) {
+                                return ct_val(value, under);
+                            }
+                            if ct_is_bool(&mut c, under) {
+                                return ct_val(value, bt);
+                            }
+                            if (under != 0) && (ty_kind(&mut c, under) == 18) && (ty_mode(&mut c, under) != 0) && ((value >> 63) != 0) {
+                                return ct_val(value, int_type(&mut c, 64, 1));
+                            }
+                            return ct_val(value, 0);
+                        }
+                    }
+                    return ct_val(value, ty);
+                }
                 if is_float(&mut c, ty) {
                     return ct_val(value, ty);
                 }
@@ -28493,6 +28526,92 @@ fn ct_primary<a>(c: &a mut C) -> CVal {
     }
     fail(&mut c, "expected a compile-time constant expression");
     return ct_val(0, 0);
+}
+// `Name(x)` / `module::Name(x)` in a compile-time expression: `x` folds and is checked against the
+// distinct type's underlying type - an integer must fit it, a bool, float or char must be one - and
+// the value keeps the nominal type, so it can only initialise a constant of that type or compare
+// with another value of it.
+fn ct_distinct_construct<a>(c: &a mut C, d: u64) -> CVal {
+    if kind_at(&mut c, c.pos + 1) == 260 {
+        advance(&mut c);
+        advance(&mut c);
+    }
+    at := c.pos;
+    advance(&mut c);
+    if c.decls[d].count == 0 {
+        fail_at(&mut c, at, "this distinct type's underlying type is not read yet: declare it before the code that uses it");
+    }
+    under0 := c.fields[c.decls[d].first].ty;
+    ty := intern_full(&mut c, 39, under0, d, u64[]);
+    under := ty_arg(&mut c, ty);
+    expect(&mut c, "(");
+    start := c.pos;
+    mut old_fp := c.ct_fp;
+    if is_float(&mut c, under) {
+        old_fp = c.ct_fp.replace(float_precision(&mut c, under));
+    }
+    v := ct_expr(&mut c, 0);
+    c.ct_fp = old_fp;
+    ct_value_fits(&mut c, v, under, start);
+    expect(&mut c, ")");
+    return ct_val(v.value, ty);
+}
+// Whether a folded value can be a value of type `ty` (a constant's or a distinct type's underlying
+// type): an integer must fit it, a bool, float, char or distinct value must be of it. `at` is the
+// token a refusal points at.
+fn ct_value_fits<a>(c: &a mut C, v: CVal, ty: u64, at: u64) {
+    if v.ty == ct_tag_ty() {
+        c.pos = at;
+        fail(&mut c, "a target tag is not a value of a type");
+    }
+    if (ty != 0) && (ty_kind(&mut c, ty) == 39) {
+        if (v.ty == 0) || (ty_kind(&mut c, v.ty) != 39) || (same_type(&mut c, v.ty, ty) == 0) {
+            c.pos = at;
+            mut msg := copy_bytes("expected a value of the distinct type `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "`: make one with `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "(value)`");
+            fail(&mut c, msg);
+        }
+        return;
+    }
+    if (v.ty != 0) && (ty_kind(&mut c, v.ty) == 39) {
+        c.pos = at;
+        fail(&mut c, "a distinct value is not its underlying type: unwrap it with `.inner()`");
+    }
+    if is_bool(&mut c, ty) {
+        if !ct_is_bool(&mut c, v.ty) {
+            c.pos = at;
+            fail(&mut c, "expected a bool value");
+        }
+        return;
+    }
+    if is_float(&mut c, ty) {
+        if !ct_float_ty(&mut c, v.ty) || (same_type(&mut c, v.ty, ty) == 0) {
+            c.pos = at;
+            fail(&mut c, "expected a float value of the same precision: write its operands as floats (`1.0`, not `1`)");
+        }
+        return;
+    }
+    if ct_is_bool(&mut c, v.ty) || ct_float_ty(&mut c, v.ty) {
+        c.pos = at;
+        fail(&mut c, "expected an integer value");
+    }
+    mut magnitude := v.value;
+    mut below_zero := 0;
+    if ct_signed(&mut c, v.ty) && ((v.value >> 63) != 0) {
+        magnitude = 0.wrap_sub(v.value);
+        below_zero = 1;
+    }
+    if literal_fits(&mut c, ty, magnitude, below_zero) == 0 {
+        c.pos = at;
+        mut msg := copy_bytes("compile-time value does not fit in `");
+        push_bytes(&mut msg, source_type_name(&mut c, ty));
+        msg.push(96);
+        fail(&mut c, msg);
+    }
+    return;
 }
 fn ct_expr<a>(c: &a mut C, min: u64) -> CVal {
     mut left := ct_primary(&mut c);
@@ -28522,6 +28641,17 @@ fn ct_expr<a>(c: &a mut C, min: u64) -> CVal {
             advance(&mut c);
         }
         right := ct_expr(&mut c, p);
+        ld := (left.ty != 0) && (left.ty != ct_tag_ty()) && (ty_kind(&mut c, left.ty) == 39);
+        rd := (right.ty != 0) && (right.ty != ct_tag_ty()) && (ty_kind(&mut c, right.ty) == 39);
+        if ld || rd {
+            // A distinct type has none of its representation's operators; two values of one
+            // distinct type compare for equality, as they do in a body.
+            if ((k == 258) || (k == 259)) && ld && rd && (same_type(&mut c, left.ty, right.ty) != 0) {
+                left = ct_val(((left.value == right.value) == (k == 258)).u64(), bt);
+                continue;
+            }
+            fail(&mut c, "a distinct value has no arithmetic or ordering at compile time: unwrap it with `.inner()`");
+        }
         if (k == 274) || (k == 273) {
             a := ct_bool(&mut c, left, "|| and && need bools");
             b := ct_bool(&mut c, right, "|| and && need bools");
@@ -30871,6 +31001,24 @@ fn const_is_aggregate<a>(c: &a mut C) -> bool {
             || same(w, "char") || same(w, "usize") || same(w, "isize") {
             return false;
         }
+        // A `distinct` type already declared is a scalar: its constant folds with the others
+        // instead of waiting for record layouts (`const A: Id = Id(0);`, `const B: ids::Id = ..`).
+        mut m := module_copy(&mut c);
+        mut n := w.copy();
+        if (kind_at(&mut c, i + 1) == 260) && (kind_at(&mut c, i + 2) == 1) {
+            m = resolve_mod_name(&mut c, w);
+            n = tok_text(&mut c, i + 2).copy();
+        }
+        mut d := find_decl_internal(&mut c, m, n);
+        if d == 0 {
+            imp := resolve_import_full(&mut c, n);
+            if imp.found != 0 {
+                d = find_decl_internal(&mut c, imp.module, imp.name);
+            }
+        }
+        if (d != 0) && (c.decls[d - 1].is_distinct != 0) && (c.decls[d - 1].count != 0) {
+            return false;
+        }
         return true;
     }
     return false;
@@ -31360,7 +31508,16 @@ fn constant_declaration<a>(c: &a mut C, pass: u64) {
     k := kind(&mut c);
     mut value := 0;
     mut text := u8[];
-    if is_float(&mut c, ty) {
+    if (ty != 0) && (ty != 3) && is_type_id(ty) && (ty_kind(&mut c, ty) == 39) {
+        // `const A: Id = Id(3);`: the value is made by the constructor, which range-checks it
+        // against the underlying type (ct_distinct_construct).
+        if negative != 0 {
+            c.pos = here - 1;
+        }
+        v := ct_expr(&mut c, 0);
+        ct_value_fits(&mut c, v, ty, here);
+        value = v.value;
+    } else if is_float(&mut c, ty) {
         // A float constant folds like an integer one: float literals, other float constants and
         // + - * / (see ct_expr). Every step rounds to the declared type's precision, so an f32
         // constant is f32 arithmetic rather than a binary64 result narrowed once at the end.
@@ -31720,7 +31877,7 @@ fn static_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
     o(&mut c, "leaq ");
     o(&mut c, sym);
     o(&mut c, "(%rip),%rax\n");
-    if integer(&mut c, ty) || is_bool(&mut c, ty) {
+    if integer(&mut c, ty) || is_bool(&mut c, ty) || static_distinct_word(&mut c, ty) {
         o(&mut c, "movq (%rax),%rax\n");
         word := save(&mut c);
         return val(word, ty);
@@ -31736,6 +31893,15 @@ fn static_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
         set_target(&mut c, slot, source, slot + 1);
     }
     return val(slot, rty);
+}
+// A `distinct` type over an integer or bool: a static of it is one word, folded while compiling
+// from `Name(constant expression)` like an integer static.
+fn static_distinct_word<a>(c: &a mut C, ty: u64) -> bool {
+    if !is_type_id(ty) || (ty_kind(&mut c, ty) != 39) {
+        return false;
+    }
+    r := repr_ty(&mut c, ty);
+    return !is_float(&mut c, r) && (integer(&mut c, r) || is_bool(&mut c, r));
 }
 // The baked tier's types: integers, bool, string, and vectors of integers or bytes - exactly the
 // values the run tier can bring back as data.
@@ -31753,6 +31919,9 @@ fn static_baked_type<a>(c: &a mut C, ty: u64) -> bool {
 fn static_baked_type_at<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
     if (16 < depth) || !is_type_id(ty) {
         return false;
+    }
+    if ty_kind(&mut c, ty) == 39 {
+        return (depth == 0) && static_distinct_word(&mut c, ty);
     }
     if is_float(&mut c, ty) {
         return false;
@@ -31783,7 +31952,7 @@ fn static_baked_type_at<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
 // A baked type the run tier's flat number and text forms do not cover: a record, or a vector whose
 // elements are not integers.
 fn static_structured<a>(c: &a mut C, ty: u64) -> bool {
-    if !is_type_id(ty) || integer(&mut c, ty) || is_bool(&mut c, ty) || (ty == 3) || (ct_seq_elem(&mut c, ty) != NO_TYPE) {
+    if !is_type_id(ty) || integer(&mut c, ty) || is_bool(&mut c, ty) || (ty == 3) || (ct_seq_elem(&mut c, ty) != NO_TYPE) || static_distinct_word(&mut c, ty) {
         return false;
     }
     return static_baked_type_at(&mut c, ty, 0);
@@ -32148,7 +32317,7 @@ fn static_emit<a, b>(c: &a mut C, i: u64, ready: u64, value: u64, text: &b [u8])
     } else {
         o(&mut c, ".pushsection .rodata\n");
     }
-    if integer(&mut c, ty) || is_bool(&mut c, ty) {
+    if integer(&mut c, ty) || is_bool(&mut c, ty) || static_distinct_word(&mut c, ty) {
         o(&mut c, ".p2align 3\n.globl ");
         o(&mut c, sym);
         o(&mut c, "\n");
@@ -32523,6 +32692,11 @@ fn static_resolve<a>(c: &a mut C, i: u64) {
         advance(&mut c);
     } else if k == 5 {
         fail(&mut c, "a float static is not built yet; use `const NAME: f64 = ...;`");
+    } else if static_distinct_word(&mut c, ty) {
+        // `static ID: Id = Id(3);`: folded like an integer static, through the constructor.
+        v := ct_expr(&mut c, 0);
+        ct_value_fits(&mut c, v, ty, init);
+        value = v.value;
     } else if ct_call_ahead(&mut c) {
         fail(&mut c, "this call would run when the program runs: a static with a run-time initialiser is the lazy tier, which is not built yet; write `@f(...)` to compute it while compiling");
     } else if (ct_seq_elem(&mut c, ty) != NO_TYPE) && static_vector_literal_ahead(&mut c) {
