@@ -65,6 +65,13 @@ checks += sources.length;
   const reparsed = run(['check', wide], undefined, false);
   assert.equal(reparsed.status, 0, `formatted tests/fmt/wide.grl does not check:\n${reparsed.stdout ?? ''}${reparsed.stderr ?? ''}`); checks++;
 }
+// The 0.4.0 forms (`r.*`, `^T`, `[N]T`, `pub @c struct`) come out of the formatter as written.
+{
+  const v04 = join(root, 'tests/fmt/v04_syntax.grl');
+  assert.equal(readFileSync(formatted.get(v04), 'utf8'), readFileSync(v04, 'utf8'), 'tests/fmt/v04_syntax.grl is already formatted'); checks++;
+  const checked = run(['check', formatted.get(v04)], undefined, false);
+  assert.equal(checked.status, 0, `formatted tests/fmt/v04_syntax.grl does not check:\n${checked.stdout ?? ''}${checked.stderr ?? ''}`); checks++;
+}
 const original = join(work, 'original.s'), reformatted = join(work, 'reformatted.s');
 // Both builds are given the same module root: `lib/xxhash.grl` is one of the compiler's own sources,
 // which makes `lib/` a module root by location, and the formatted copies live somewhere else - so

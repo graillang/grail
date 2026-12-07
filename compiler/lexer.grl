@@ -955,5 +955,131 @@ pub fn tokenize<a>(source: &a [u8]) -> Token[] {
         at += 1;
     }
     tokens.push(Token { kind: 0, start: size, end: size, line: line, col: col });
-    return tokens;
+    return postfix_deref(tokens, source);
+}
+
+// Postfix dereference `r.*` (grail-0.4.0-spec.md, 1.2), rewritten on the tokens so every later
+// stage reads a form it already has. In the middle of an accessor chain (`r.*.f`, `r.*[i]`,
+// `f.*(x)`) and right after `&` / `&mut` (`&r.*`, `&mut r.*`) the `.*` is dropped: field access,
+// indexing, calls and borrows already see through a reference or a box. At the end of a chain
+// (`x := r.*`, `r.* = v`, `r.* += 1`, `p.next.* = v`) it becomes the prefix `*` in front of the
+// chain, which binds exactly that chain (`*p.next` is `*(p.next)`). Only a `.` written right
+// against the `*` and right after an operand counts, so `a..*p` stays a range.
+fn deref_keyword<a>(src: &a [u8], t: &Token) -> bool {
+    words := string["return", "if", "else", "while", "for", "in", "match", "mut", "let", "break", "continue", "unsafe", "move", "defer", "errdefer", "yield", "where", "requires", "ensures", "const", "static", "and", "or", "not"];
+    for i in words.len() {
+        if token_is(src, t, words[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+fn deref_operand_end<a>(src: &a [u8], t: &Token) -> bool {
+    k := t.kind;
+    if k == 1 {
+        return !deref_keyword(src, t);
+    }
+    return (k == 2) || (k == 3) || (k == 41) || (k == 93) || (k == 63);
+}
+// The first token of the accessor chain that ends at `last`, or `none` when it is not one.
+fn deref_chain_start<a>(toks: &a Token[], src: &a [u8], last: u64, none: u64) -> u64 {
+    mut p = last;
+    while true {
+        k := toks[p].kind;
+        if (k == 41) || (k == 93) {
+            mut depth = 0;
+            mut q = p;
+            while true {
+                kq := toks[q].kind;
+                if (kq == 41) || (kq == 93) || (kq == 125) {
+                    depth += 1;
+                } else if (kq == 40) || (kq == 91) || (kq == 123) {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                if q == 0 {
+                    return none;
+                }
+                q -= 1;
+            }
+            if (q != 0) && deref_operand_end(src, &toks[q - 1]) {
+                p = q - 1;
+                continue;
+            }
+            return q;
+        }
+        if (k == 63) || (k == 33) {
+            if p == 0 {
+                return none;
+            }
+            p -= 1;
+            continue;
+        }
+        if (k == 1) || (k == 2) || (k == 3) {
+            if (k == 1) && deref_keyword(src, &toks[p]) {
+                return none;
+            }
+            if (p >= 2) && ((toks[p - 1].kind == 46) || (toks[p - 1].kind == 260)) {
+                if (toks[p - 1].kind == 46) && (toks[p - 2].kind == 46) {
+                    return p;
+                }
+                p -= 2;
+                continue;
+            }
+            return p;
+        }
+        return none;
+    }
+    return none;
+}
+fn postfix_deref<a>(tokens: Token[], src: &a [u8]) -> Token[] {
+    mut out = tokens;
+    mut i = 1;
+    while i + 1 < out.len() {
+        star := out[i + 1].kind;
+        if (out[i].kind != 46) || ((star != 42) && (star != 264)) || (out[i].end != out[i + 1].start) {
+            i += 1;
+            continue;
+        }
+        if (out[i - 1].kind == 46) || !deref_operand_end(src, &out[i - 1]) {
+            i += 1;
+            continue;
+        }
+        after := out[i + 2].kind;
+        if (star == 42) && ((after == 46) || (after == 91) || (after == 40)) {
+            out.remove(i);
+            out.remove(i);
+            continue;
+        }
+        none := out.len();
+        s := deref_chain_start(&out, src, i - 1, none);
+        if s == none {
+            i += 1;
+            continue;
+        }
+        borrowed := (s >= 1) && ((out[s - 1].kind == 38) || ((s >= 2) && (out[s - 2].kind == 38) && token_is(src, &out[s - 1], "mut")));
+        if borrowed && (star == 42) {
+            out.remove(i);
+            out.remove(i);
+            continue;
+        }
+        st := out[i + 1].start;
+        line := out[i + 1].line;
+        col := out[i + 1].col;
+        if star == 264 {
+            // `r.*=v`: the `*=` the lexer joined is the dereference and an `=`.
+            out[i + 1].kind = 61;
+            out[i + 1].start = st + 1;
+            out[i + 1].col = col + 1;
+            out.remove(i);
+        } else {
+            out.remove(i);
+            out.remove(i);
+        }
+        out.insert(s, Token { kind: 42, start: st, end: st + 1, line: line, col: col });
+        i += 1;
+    }
+    return out;
 }

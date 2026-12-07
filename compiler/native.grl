@@ -95,6 +95,9 @@ struct Decl {
     drop: u64,
     // 1 when `@derive(Copy)` was written on this struct or enum (plain value copy semantics).
     is_copy: u64,
+    // 1 for `@move struct` / `@move enum`: never implicitly Copy, however plain its fields are
+    // (grail-0.4.0-spec.md, 1.5).
+    is_move: u64,
     regions: u64,
     types: u64,
     success: u64,
@@ -143,6 +146,9 @@ struct Alias {
 struct Field {
     name: u8[],
     ty: u64,
+    // `pub field:` 1, `pub(crate) field:` 2, 0 when written without either (grail-0.4.0-spec.md,
+    // 1.5). Recorded and carried through interfaces; access is not refused on it yet.
+    vis: u64,
     // `field: T where P`: the field's predicate, or no_pred() when it has none.
     pred: Pred,
     // `field: T = expr`: the field's default value expression, or no_pred() when it has none.
@@ -1440,6 +1446,12 @@ struct C {
     // The derives `@derive(...)` asked of the declaration that follows, as a bit per derive, and
     // where the attribute was written (a diagnostic about the declaration points at it).
     derive_pending: u64,
+    // `@c` / `@move` before the next declaration (grail-0.4.0-spec.md, 1.5): 1 each while pending.
+    layout_c_pending: u64,
+    move_pending: u64,
+    // 1 once every declaration and implementation is registered (the bodies pass): from then on a
+    // plain struct or enum is implicitly Copy (copy_eligible_decl).
+    impls_known: u64,
     dr_pos: u64,
     // The generic parameters of the declaration a pending derive applies to - captured where the
     // declaration reads them, because a generated implementation repeats them - and which of them
@@ -6175,8 +6187,7 @@ fn type_is_copy<a>(c: (&a mut C), ty: u64, depth: u64) -> bool {
         if c.decls[d].drop != 0 {
             return false;
         }
-        is_tuple := same(c.decls[d].module, ".tuple");
-        if (c.decls[d].is_copy == 0) && (c.decls[d].c_layout == 0) && !is_tuple {
+        if !copy_eligible_decl(&mut c, d) {
             return false;
         }
         if !concrete_type(&mut c, t) {
@@ -6203,7 +6214,39 @@ fn type_is_copy<a>(c: (&a mut C), ty: u64, depth: u64) -> bool {
     }
     return false;
 }
-// Whether `ty` is a nominal struct or enum with `@derive(Copy)` whose instantiated fields are all Copy.
+// Whether declaration `d` may be Copy at all: a tuple, an extern record, `@derive(Copy)`, and - the
+// implicit POD rule (grail-0.4.0-spec.md, 1.5) - any program struct or enum that is not `@move`, not
+// an `error` and has no `impl Drop`. type_is_copy then asks that every field is Copy.
+fn copy_eligible_decl<a>(c: (&a mut C), d: u64) -> bool {
+    if c.decls[d].drop != 0 {
+        return false;
+    }
+    if (c.decls[d].is_copy != 0) || (c.decls[d].c_layout != 0) || same(c.decls[d].module, ".tuple") {
+        return true;
+    }
+    // A struct with lifetime parameters stands for a borrow whether or not a field shows one (a
+    // scope's handle `ScopedThread<s>`): it stays affine, so its region is followed where it moves.
+    if (c.decls[d].is_move != 0) || (c.decls[d].is_error != 0) || (c.decls[d].opaque != 0) || (c.decls[d].regions != 0) {
+        return false;
+    }
+    // Whether a type has an `impl Drop` is known once every module's declarations are read: asked
+    // earlier, a record holding an `Rc<T>` would be taken for plain data and its answer remembered.
+    if c.impls_known == 0 {
+        return false;
+    }
+    m := &c.decls[d].module;
+    return (m.len() != 0) && (m[0] != 46);
+}
+// A place of its own for the Copy value in `slot`, which no owner tracks: what a binding of it gets
+// (bind), and a temporary that is borrowed or reached into (a method call on it, a field read of a
+// copied element). Returns the resource's index + 1.
+fn copy_place<a>(c: (&a mut C), slot: u64, ty: u64) -> u64 {
+    place := ownership::root(&mut c.check, 1, 1);
+    c.resources.push(Resource { slot: slot, ty: ty, flag: 0, base: 0, field: 0, via: 0, place: place, target: 0, authority: 0 });
+    return c.resources.len();
+}
+// Whether `ty` is a nominal struct or enum that is Copy: eligible (copy_eligible_decl) and with every
+// instantiated field Copy.
 fn is_copy_record<a>(c: (&a mut C), ty: u64) -> bool {
     if (c.raw != 0) || (ty == 0) || !is_type_id(ty) {
         return false;
@@ -6213,7 +6256,12 @@ fn is_copy_record<a>(c: (&a mut C), ty: u64) -> bool {
         return false;
     }
     d := ty_arg(&mut c, t);
-    if (c.decls[d].is_copy == 0) || (c.decls[d].drop != 0) {
+    if !copy_eligible_decl(&mut c, d) {
+        return false;
+    }
+    // An `extern "C" record` / `@c struct` keeps moving as a whole value: its C pointers and its
+    // unfilled out-slots are followed through moves (docs/ffi.md).
+    if (c.decls[d].c_layout != 0) && (c.decls[d].is_copy == 0) {
         return false;
     }
     return type_is_copy(&mut c, t, 0);
@@ -17640,7 +17688,7 @@ fn tuple_decl<a>(c: (&a mut C), count: u64) -> u64 {
         mut field = u8[];
         decimal(&mut field, i);
         ty := intern_args(&mut c, 9, i, 0, u64[], u64[]);
-        c.fields.push(Field { name: field, ty: ty, pred: no_pred(), dflt: no_pred() });
+        c.fields.push(Field { name: field, ty: ty, pred: no_pred(), dflt: no_pred(), vis: 0 });
         bounds.push(0);
         constraints.push(u64[]);
     }
@@ -17660,6 +17708,7 @@ fn tuple_decl<a>(c: (&a mut C), count: u64) -> u64 {
                 count: count,
                 drop: 0,
                 is_copy: 0,
+                is_move: 0,
                 regions: 0,
                 types: count,
                 success: 0,
@@ -17704,6 +17753,10 @@ fn tuple_ahead<a>(c: (&a mut C)) -> bool {
 fn tuple_pattern_ahead<a>(c: (&a mut C)) -> bool {
     mut q = c.pos + 1;
     while true {
+        // `(mut a, b) := t`: each name may be a mutable binding (grail-0.4.0-spec.md, 1.1).
+        if is_at(&mut c, q, "mut") && (kind_at(&mut c, q + 1) == 1) {
+            q += 1;
+        }
         if kind_at(&mut c, q) != 1 {
             return false;
         }
@@ -17892,7 +17945,17 @@ fn split_at_mut_statement<a>(c: (&a mut C)) -> unit {
 }
 // `(a, b, c) := expr;` - a tuple's elements bound to new names; `_` skips one (it is dropped).
 fn tuple_destructure<a>(c: (&a mut C)) -> unit {
-    names := pattern_names(&mut c);
+    expect(&mut c, "(");
+    mut names = u8[][];
+    mut muts = u64[];
+    while true {
+        muts.push(u64(eat(&mut c, "mut")));
+        names.push(ident(&mut c));
+        if eat(&mut c, ")") {
+            break;
+        }
+        expect(&mut c, ",");
+    }
     expect(&mut c, ":=");
     v := expr(&mut c, 0);
     expect(&mut c, ";");
@@ -17919,7 +17982,7 @@ fn tuple_destructure<a>(c: (&a mut C)) -> unit {
             transfer_bonds(&mut c, source, dest);
         }
         stored_source(&mut c, part, fty);
-        bind(&mut c, names[i].copy(), fty, part, 0);
+        bind(&mut c, names[i].copy(), fty, part, muts[i]);
     }
     move_out(&mut c, val(held.t, held.ty));
     if !framed(&mut c, held.ty) {
@@ -18174,6 +18237,18 @@ fn same_crate<a, b, d>(c: (&a C), here: &b [u8], home: &d [u8]) -> bool {
     }
     return same(r1, r2);
 }
+// `pub` / `pub(crate)` before a struct field's name: 1 / 2, or 0 when neither is written. A field
+// named `pub` is still a field: the visibility is only `pub` with a name after it.
+fn field_visibility<a>(c: (&a mut C)) -> u64 {
+    if !is(&mut c, "pub") {
+        return 0;
+    }
+    next := kind_at(&mut c, c.pos + 1);
+    if (next != 1) && (next != 40) {
+        return 0;
+    }
+    return parse_visibility(&mut c);
+}
 fn parse_visibility<a>(c: (&a mut C)) -> u64 {
     if !eat(&mut c, "pub") {
         return 0;
@@ -18356,8 +18431,8 @@ fn make_option_type<a>(c: (&a mut C), inner: u64) -> u64 {
     if d == 0 {
         first := c.fields.len();
         p0 := intern_args(&mut c, 9, 0, 0, u64[], u64[]);
-        c.fields.push(Field { name: copy_bytes("Some"), ty: p0, pred: no_pred(), dflt: no_pred() });
-        c.fields.push(Field { name: copy_bytes("None"), ty: 1, pred: no_pred(), dflt: no_pred() });
+        c.fields.push(Field { name: copy_bytes("Some"), ty: p0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+        c.fields.push(Field { name: copy_bytes("None"), ty: 1, pred: no_pred(), dflt: no_pred(), vis: 0 });
         mut bounds = u64[0];
         mut constraints = u64[][];
         constraints.push(u64[]);
@@ -18376,6 +18451,7 @@ fn make_option_type<a>(c: (&a mut C), inner: u64) -> u64 {
             count: 2,
             drop: 0,
             is_copy: 0,
+            is_move: 0,
             regions: 0,
             types: 1,
             success: 1,
@@ -18437,8 +18513,8 @@ fn make_inferred_result<a>(c: (&a mut C), ok_ty: u64) -> u64 {
         first := c.fields.len();
         p0 := intern_args(&mut c, 9, 0, 0, u64[], u64[]);
         p1 := intern_args(&mut c, 9, 1, 0, u64[], u64[]);
-        c.fields.push(Field { name: copy_bytes("0"), ty: p0, pred: no_pred(), dflt: no_pred() });
-        c.fields.push(Field { name: copy_bytes("1"), ty: p1, pred: no_pred(), dflt: no_pred() });
+        c.fields.push(Field { name: copy_bytes("0"), ty: p0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+        c.fields.push(Field { name: copy_bytes("1"), ty: p1, pred: no_pred(), dflt: no_pred(), vis: 0 });
         mut bounds = u64[0, 0];
         mut constraints = u64[][];
         constraints.push(u64[]);
@@ -18458,6 +18534,7 @@ fn make_inferred_result<a>(c: (&a mut C), ok_ty: u64) -> u64 {
             count: 2,
             drop: 0,
             is_copy: 0,
+            is_move: 0,
             regions: 0,
             types: 2,
             success: 1,
@@ -18978,7 +19055,7 @@ fn make_union<a>(c: (&a mut C), args: u64[], success: u64, module: u8[], prefix:
             mut field = u8[];
             decimal(&mut field, i);
             param := intern_args(&mut c, 9, i, 0, u64[], u64[]);
-            c.fields.push(Field { name: field, ty: param, pred: no_pred(), dflt: no_pred() });
+            c.fields.push(Field { name: field, ty: param, pred: no_pred(), dflt: no_pred(), vis: 0 });
         }
         mut bounds = u64[];
         mut constraints = u64[][];
@@ -19003,6 +19080,7 @@ fn make_union<a>(c: (&a mut C), args: u64[], success: u64, module: u8[], prefix:
                     count: args.len(),
                     drop: 0,
                     is_copy: 0,
+                    is_move: 0,
                     regions: 0,
                     types: args.len(),
                     success: success,
@@ -19035,7 +19113,9 @@ fn parse_type<a>(c: (&a mut C)) -> u64 {
     }
     mut t = 0;
     // Maps participate in postfix and union composition like other types.
-    if is(&mut c, "[") {
+    if is(&mut c, "[") && (bracket_separator(&mut c, c.pos) == 0) {
+        t = fixed_array_type(&mut c);
+    } else if is(&mut c, "[") {
         advance(&mut c);
         k := parse_type(&mut c);
         if eat(&mut c, ";") {
@@ -19110,6 +19190,79 @@ fn parse_type<a>(c: (&a mut C)) -> u64 {
     }
     return t;
 }
+// What separates the two halves of the bracket type at `p`: 58 for `[K: V]`, 59 for the legacy
+// `[T; N]`, 0 for neither - the `[N]T` array, whose brackets hold only the length.
+fn bracket_separator<a>(c: (&a mut C), p: u64) -> u64 {
+    mut i = p + 1;
+    mut depth = 0;
+    while i < c.toks.len() {
+        k := kind_at(&mut c, i);
+        if k == 0 {
+            return 0;
+        }
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                return 0;
+            }
+            depth -= 1;
+        } else if (depth == 0) && ((k == 58) || (k == 59)) {
+            return k;
+        }
+        i += 1;
+    }
+    return 0;
+}
+// `[N]T`: N elements of T back to back, in C layout (grail-0.4.0-spec.md, 1.3) - the array the
+// legacy `[T; N]` spells. `N` is a positive integer constant or a value parameter (`fn f<@n: u64>(a:
+// &[n]f32)`). The element is one type without a `[]` suffix: `[4]f32[]` is refused rather than read
+// one way, and `([4]f32)[]` / `[4](f32[])` say which is meant.
+fn fixed_array_type<a>(c: (&a mut C)) -> u64 {
+    expect(&mut c, "[");
+    mut lenty = NO_TYPE;
+    mut n = 0;
+    if (kind(&mut c) == 1) && (value_param(&mut c, tok_text(&mut c, c.pos)) != 0) && (kind_at(&mut c, c.pos + 1) == 93) {
+        lenty = type_level_value(&mut c);
+        // A binding may arrive behind an indirection (kind 10), as value_param_value says.
+        while (lenty != NO_TYPE) && is_type_id(lenty) && (ty_kind(&mut c, lenty) == 10) {
+            lenty = ty_arg(&mut c, lenty);
+        }
+        if ty_kind(&mut c, lenty) == 31 {
+            n = ty_arg(&mut c, lenty);
+            if n == 0 {
+                fail(&mut c, "an array length is a positive integer constant");
+            }
+            lenty = NO_TYPE;
+        }
+    } else {
+        v := ct_expr(&mut c, 0);
+        if (v.ty != 0) || (v.value == 0) {
+            fail(&mut c, "an array length is a positive integer constant");
+        }
+        n = v.value;
+    }
+    expect(&mut c, "]");
+    mut elem = 0;
+    if is(&mut c, "[") && (bracket_separator(&mut c, c.pos) == 0) {
+        elem = fixed_array_type(&mut c);
+    } else if is(&mut c, "[") {
+        old_option := exchange(&mut c.no_option, 1);
+        old_union := exchange(&mut c.no_union, 1);
+        elem = parse_type(&mut c);
+        exchange(&mut c.no_union, old_union);
+        exchange(&mut c.no_option, old_option);
+    } else {
+        elem = parse_type_base(&mut c);
+    }
+    if is(&mut c, "[") && (kind_at(&mut c, c.pos + 1) == 93) {
+        fail(&mut c, "`[N]T[]` is ambiguous: write `([N]T)[]` for a vector of arrays or `[N](T[])` for an array of vectors");
+    }
+    if lenty != NO_TYPE {
+        return intern_args(&mut c, 32, elem, 0, u64[], u64[lenty]);
+    }
+    return intern_args(&mut c, 32, elem, n, u64[], u64[]);
+}
 fn parse_union_member<a>(c: (&a mut C)) -> u64 {
     old := exchange(&mut c.no_union, 1);
     t := parse_type(&mut c);
@@ -19130,7 +19283,7 @@ fn token_starts_type<a>(c: (&a mut C), p: u64) -> bool {
     if k == 1 {
         return true;
     }
-    return (k == 40) || (k == 91) || (k == 38) || (k == 33);
+    return (k == 40) || (k == 91) || (k == 38) || (k == 33) || (k == 94);
 }
 fn type_keyword<a>(c: (&a mut C), n: &a [u8]) -> bool {
     if same(n, "bool") || same(n, "char") || same(n, "string") || same(n, "u64") || same(n, "anyerror") {
@@ -19228,7 +19381,8 @@ fn slice_ahead<a>(c: (&a mut C), p: u64) -> bool {
         }
         if (k == 41) || (k == 93) || (k == 125) {
             if depth == 0 {
-                return k == 93;
+                // `&[N]T`: a reference to an array, whose element type follows the brackets.
+                return (k == 93) && !array_element_after(&mut c, i + 1);
             }
             depth -= 1;
         }
@@ -19239,6 +19393,16 @@ fn slice_ahead<a>(c: (&a mut C), p: u64) -> bool {
         i += 1;
     }
     return false;
+}
+// Whether the token at `p`, right after a `]` in a type, starts the element type of `[N]T` - the
+// slice `&[T]` is followed by punctuation or a clause keyword instead.
+fn array_element_after<a>(c: (&a mut C), p: u64) -> bool {
+    k := kind_at(&mut c, p);
+    if k == 1 {
+        n := tok_text(&mut c, p);
+        return !(same(n, "where") || same(n, "requires") || same(n, "ensures") || same(n, "else") || same(n, "in") || same(n, "for") || same(n, "uses"));
+    }
+    return (k == 91) || (k == 38) || (k == 42) || (k == 94) || (k == 267) || (k == 273);
 }
 fn parse_slice_reference<a>(c: (&a mut C), mode: u64, r: u64) -> u64 {
     expect(&mut c, "[");
@@ -19364,6 +19528,15 @@ fn parse_raw_pointer<a>(c: (&a mut C)) -> u64 {
 fn parse_type_base<a>(c: (&a mut C)) -> u64 {
     if eat(&mut c, "&") {
         return parse_reference(&mut c);
+    }
+    if eat(&mut c, "^") {
+        // `^T`: the owned heap box `Box<T>` is (grail-0.4.0-spec.md, 1.3). Like `&T`, `^T?` is an
+        // optional box and `^T[]` a box holding a vector.
+        old_union := exchange(&mut c.no_union, 1);
+        exchange(&mut c.no_option, 1);
+        inner := parse_type(&mut c);
+        exchange(&mut c.no_union, old_union);
+        return box_type(&mut c, inner);
     }
     if (kind(&mut c) == 42) || (kind(&mut c) == 267) {
         return parse_raw_pointer(&mut c);
@@ -20035,6 +20208,7 @@ fn handle_declaration<a>(c: (&a mut C), pass: u64) -> unit {
                 count: 0,
                 drop: 0,
                 is_copy: 0,
+                is_move: 0,
                 regions: 0,
                 types: 0,
                 success: 0,
@@ -20163,6 +20337,10 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
     // `@derive(...)` before this declaration: the derives belong to it, and the parameters a
     // generated implementation repeats are the ones it just read.
     derive_bits := exchange(&mut c.derive_pending, 0);
+    is_move := exchange(&mut c.move_pending, 0);
+    if (is_move != 0) && (is_error != 0) {
+        fail(&mut c, "`@move` applies to a struct or an enum");
+    }
     if derive_bits != 0 {
         exchange(&mut c.dr_rnames, copy_names(&c.rnames));
         exchange(&mut c.dr_tnames, copy_names(&c.tnames));
@@ -20214,6 +20392,7 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
                         count: 0,
                         drop: 0,
                         is_copy: u64((derive_bits & dr_copy()) != 0),
+                        is_move: is_move,
                         regions: regions,
                         types: types,
                         success: 0,
@@ -20236,6 +20415,10 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
     expect(&mut c, "{");
     if !eat(&mut c, "}") {
         while true {
+            mut fvis = 0;
+            if is_enum == 0 {
+                fvis = field_visibility(&mut c);
+            }
             mut at_field = c.pos;
             f := ident(&mut c);
             mut ty = 1;
@@ -20273,7 +20456,7 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
                 fail_at(&mut c, at_field, "error type cannot hold borrowed references");
             }
             spots.push(at_field);
-            pending.push(Field { name: f, ty: ty, pred: fp, dflt: fd });
+            pending.push(Field { name: f, ty: ty, pred: fp, dflt: fd, vis: fvis });
             count = count + 1;
             if eat(&mut c, "}") {
                 break;
@@ -20368,6 +20551,7 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
             count: count,
             drop: 0,
             is_copy: carried_copy,
+            is_move: is_move,
             regions: c.rnames.len(),
             types: types,
             success: 0,
@@ -21822,7 +22006,9 @@ fn ffi_field<a>(c: (&a mut C), ty: u64) -> unit {
     return ();
 }
 fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
-    expect(&mut c, "record");
+    if !eat(&mut c, "struct") {
+        expect(&mut c, "record");
+    }
     mut at_name = c.pos;
     name := ident(&mut c);
     declared := position_text(&mut c, at_name);
@@ -21849,6 +22035,7 @@ fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
                         count: 0,
                         drop: 0,
                         is_copy: 0,
+                        is_move: 0,
                         regions: 0,
                         types: 0,
                         success: 0,
@@ -21877,11 +22064,12 @@ fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
     expect(&mut c, "{");
     if !eat(&mut c, "}") {
         while true {
+            fvis := field_visibility(&mut c);
             f := ident(&mut c);
             expect(&mut c, ":");
             ty := parse_type(&mut c);
             ffi_field(&mut c, ty);
-            pending.push(Field { name: f, ty: ty, pred: no_pred(), dflt: no_pred() });
+            pending.push(Field { name: f, ty: ty, pred: no_pred(), dflt: no_pred(), vis: fvis });
             count = count + 1;
             if eat(&mut c, "}") {
                 break;
@@ -21917,6 +22105,7 @@ fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
             count: count,
             drop: 0,
             is_copy: 0,
+            is_move: 0,
             regions: 0,
             types: 0,
             success: 0,
@@ -22046,15 +22235,26 @@ fn receiver_shorthand<a>(c: (&a mut C)) -> (u64, u64) {
         return (1, st);
     }
     advance(&mut c);
+    // `&a self` / `&a mut self`: the receiver borrows for the method's named lifetime `a`.
+    mut named = 0;
+    if (kind(&mut c) == 1) & !is(&mut c, "mut") & !is(&mut c, "self")
+        & (is_at(&mut c, c.pos + 1, "self") || (is_at(&mut c, c.pos + 1, "mut") & is_at(&mut c, c.pos + 2, "self"))) {
+        lt := tok_text(&mut c, c.pos);
+        named = lifetime_region(&mut c, lt);
+        advance(&mut c);
+    }
     mut mode = 0;
     if eat(&mut c, "mut") {
         mode = 1;
     }
     word := ident(&mut c);
     if !same(word, "self") {
-        fail(&mut c, "`&` at the start of a parameter list is a receiver: write `&self` or `&mut self`");
+        fail(&mut c, "`&` at the start of a parameter list is a receiver: write `&self`, `&mut self`, `&a self` or `&a mut self`");
     }
-    r := fresh_lifetime(&mut c);
+    mut r = named;
+    if r == 0 {
+        r = fresh_lifetime(&mut c);
+    }
     note_input_region(&mut c, r);
     return (1, receiver_reference(&mut c, st, mode, r));
 }
@@ -32493,6 +32693,31 @@ fn dr_name(bit: u64) -> string {
     }
     return "Debug";
 }
+// `@c` (C layout: what `extern "C" record` declares) and `@move` (never implicitly Copy) before a
+// `struct` or `enum` (grail-0.4.0-spec.md, 1.5). 1 when one was consumed.
+fn layout_attr_form<a>(c: (&a mut C)) -> u64 {
+    next := c.pos + 1;
+    if (kind_at(&mut c, next) != 1) || (kind_at(&mut c, next + 1) == 40) {
+        return 0;
+    }
+    word := tok_text(&mut c, next);
+    if same(word, "c") {
+        if c.layout_c_pending != 0 {
+            fail(&mut c, "`@c` is written once");
+        }
+        exchange(&mut c.layout_c_pending, 1);
+    } else if same(word, "move") {
+        if c.move_pending != 0 {
+            fail(&mut c, "`@move` is written once");
+        }
+        exchange(&mut c.move_pending, 1);
+    } else {
+        return 0;
+    }
+    advance(&mut c);
+    advance(&mut c);
+    return 1;
+}
 // `@derive(Eq, Ord, Hash, Clone, Debug)`: the derives the next declaration asks for. The shape is
 // `@strict`'s - no `;` form, further attributes may follow, the next declaration consumes them. 1
 // when one was consumed.
@@ -33207,8 +33432,7 @@ fn dr_copy_field_ok<a>(c: (&a mut C), ty: u64, depth: u64) -> bool {
         if c.decls[fd].drop != 0 {
             return false;
         }
-        is_tuple := same(c.decls[fd].module, ".tuple");
-        if (c.decls[fd].is_copy == 0) && (c.decls[fd].c_layout == 0) && !is_tuple {
+        if !copy_eligible_decl(&mut c, fd) {
             return false;
         }
         if contains_borrow(&mut c, t, 0) {
@@ -35487,7 +35711,7 @@ fn toplevel_item<a>(c: (&a mut C), pass: u64) -> unit {
                     if fx_attr_form(&mut c) != 0 {
                         attrs = 1;
                     } else {
-                        if dr_attr_form(&mut c) != 0 {
+                        if (dr_attr_form(&mut c) != 0) || (layout_attr_form(&mut c) != 0) {
                             attrs = 1;
                         } else {
                             ct_form(&mut c, pass, 1);
@@ -35509,6 +35733,9 @@ fn toplevel_item<a>(c: (&a mut C), pass: u64) -> unit {
             return ();
         }
         public := parse_visibility(&mut c);
+        // `pub @c struct` / `pub @move enum`: the layout attributes may follow the visibility too.
+        while (public != 0) && (kind(&mut c) == 64) && (layout_attr_form(&mut c) != 0) {
+        }
         if eat(&mut c, "use") {
             parse_use_item(&mut c, pass, public);
             return ();
@@ -35544,6 +35771,12 @@ fn toplevel_item<a>(c: (&a mut C), pass: u64) -> unit {
             exchange(&mut c.pos, c.dr_pos);
             fail(&mut c, "`@derive(...)` applies to a struct or an enum");
         }
+        if c.layout_c_pending != 0 {
+            fail(&mut c, "`@c` applies to a struct");
+        }
+        if c.move_pending != 0 {
+            fail(&mut c, "`@move` applies to a struct or an enum");
+        }
         exchange(&mut c.strict_next, 0);
         return ();
     }
@@ -35576,7 +35809,14 @@ fn declaration_item<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
                     if is(&mut c, "impl") {
                         implementation(&mut c, pass);
                     } else {
-                        if is(&mut c, "struct") || is(&mut c, "enum") || is(&mut c, "error") {
+                        if (c.layout_c_pending != 0) && is(&mut c, "struct") {
+                            // `@c struct Name { ... }`: the C-layout record `extern "C" record` declares.
+                            exchange(&mut c.layout_c_pending, 0);
+                            if c.move_pending != 0 {
+                                fail(&mut c, "a `@c struct` is plain C data: it takes no `@move`");
+                            }
+                            ffi_record(&mut c, pass);
+                        } else if is(&mut c, "struct") || is(&mut c, "enum") || is(&mut c, "error") {
                             decl(&mut c, pass);
                         } else {
                             func(&mut c, pass, public);
@@ -38187,6 +38427,11 @@ fn place<a>(c: (&a mut C), write: u64, slot: u64) -> Val {
 }
 // Borrow of a whole binding: references reborrow their referent, other values borrow the slot.
 fn place_slot<a>(c: (&a mut C), id: u64, ty: u64, write: u64) -> Val {
+    if (c.raw == 0) && (ty_kind(&mut c, ty) == 8) && (resource(&mut c, id) == 0) && is_copy_record(&mut c, ty) {
+        // A Copy record an expression made (`a.clone() == a` borrows it for `eq`): no owner tracks
+        // it, so the borrow gets a place of its own.
+        copy_place(&mut c, id, ty);
+    }
     target := place_of(&mut c, id);
     mut referent = ty;
     mut source = target;
@@ -42542,9 +42787,9 @@ fn fn_value_decl<a>(c: (&a mut C)) -> u64 {
         }
     }
     first := c.fields.len();
-    c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred() });
-    c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred() });
-    c.fields.push(Field { name: copy_bytes("target"), ty: 0, pred: no_pred(), dflt: no_pred() });
+    c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+    c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+    c.fields.push(Field { name: copy_bytes("target"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
     item_public_11 := c.decl_public;
     c
         .decls
@@ -42562,6 +42807,7 @@ fn fn_value_decl<a>(c: (&a mut C)) -> u64 {
                 count: 3,
                 drop: 0,
                 is_copy: 0,
+                is_move: 0,
                 regions: 0,
                 types: 0,
                 success: 0,
@@ -47526,6 +47772,7 @@ fn task_failure_type<a>(c: (&a mut C)) -> u64 {
                     count: 3,
                     drop: 0,
                     is_copy: 0,
+                    is_move: 0,
                     regions: 0,
                     types: 3,
                     success: 0,
@@ -47539,7 +47786,7 @@ fn task_failure_type<a>(c: (&a mut C)) -> u64 {
 }
 fn push_failure_field<a, b>(c: (&a mut C), index: u64, name: &b [u8]) -> unit {
     param := intern_args(&mut c, 9, index, 0, u64[], u64[]);
-    c.fields.push(Field { name: copy_bytes(name), ty: param, pred: no_pred(), dflt: no_pred() });
+    c.fields.push(Field { name: copy_bytes(name), ty: param, pred: no_pred(), dflt: no_pred(), vis: 0 });
     return ();
 }
 // A join outcome may not be dropped where it is still owned: the program must look at it, or say
@@ -50076,8 +50323,8 @@ fn closure_literal<a>(c: (&a mut C)) -> Val {
     mut decl_name = copy_bytes("Closure");
     decimal(&mut decl_name, index);
     first := c.fields.len();
-    c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred() });
-    c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred() });
+    c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+    c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
     mut slots = u64[];
     mut types = u64[];
     mut borrowed = u64[];
@@ -50102,7 +50349,7 @@ fn closure_literal<a>(c: (&a mut C)) -> Val {
         } else if contains_borrow(&mut c, ty, 0) || capture_hides_loan(&mut c, id, ty) {
             capture_aggregate_regions(&mut c, id, &mut caps);
         }
-        c.fields.push(Field { name: name.copy(), ty: field, pred: no_pred(), dflt: no_pred() });
+        c.fields.push(Field { name: name.copy(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
         slots.push(id);
         types.push(field);
         borrowed.push(borrow);
@@ -50125,6 +50372,7 @@ fn closure_literal<a>(c: (&a mut C)) -> Val {
                 count: count,
                 drop: 0,
                 is_copy: 0,
+                is_move: 0,
                 regions: 0,
                 types: 0,
                 success: 0,
@@ -50840,14 +51088,26 @@ fn box_borrow<a>(c: (&a mut C), value: Val, write: u64) -> Val {
 // one 8-byte word cell otherwise) and moves `v` into it.
 fn box_new_expr<a>(c: (&a mut C), expected: u64) -> Val {
     expect(&mut c, "(");
+    return box_new_value(&mut c, expected, 1);
+}
+// `^expr` (grail-0.4.0-spec.md, 1.3): `Box::new(expr)` without the call, its operand a unary
+// expression. `paren` 1 is the call form, whose `(` is already read.
+fn box_new_value<a>(c: (&a mut C), expected: u64, paren: u64) -> Val {
     mut inner_exp = NO_TYPE;
-    if (expected != NO_TYPE) && (expected != 0) && (ty_kind(&mut c, expected) == 38) {
+    if (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) && (ty_kind(&mut c, expected) == 38) {
         inner_exp = ty_arg(&mut c, expected);
     }
     start := c.pos;
-    mut a = expr_expected(&mut c, 0, inner_exp);
+    mut a = val(0, 0);
+    if paren != 0 {
+        a = expr_expected(&mut c, 0, inner_exp);
+    } else {
+        a = expr_expected(&mut c, 11, inner_exp);
+    }
     end := c.pos;
-    expect(&mut c, ")");
+    if paren != 0 {
+        expect(&mut c, ")");
+    }
     if inner_exp != NO_TYPE {
         a = adopt_value(&mut c, a, start, end, inner_exp);
         if c.raw == 0 {
@@ -50890,31 +51150,36 @@ fn box_method<a, b>(c: (&a mut C), value: Val, name: &b [u8]) -> Val {
         if ty_kind(&mut c, value.ty) == 7 {
             fail(&mut c, "into_inner consumes Box<T> and cannot be called through a reference");
         }
-        inner := ty_arg(&mut c, value.ty);
-        old_place := place_of(&mut c, value.t);
-        mut out = 0;
-        if framed(&mut c, inner) {
-            out = frame_copy(&mut c, value.t, inner);
-            c.temps.push(out);
-        } else {
-            get(&mut c, value.t, "%rax");
-            o(&mut c, "movq (%rax),%rax\n");
-            out = save(&mut c);
-        }
-        invoke(&mut c, "rt_free", one(value.t));
-        if c.raw == 0 {
-            move_out(&mut c, value);
-        }
-        own(&mut c, out, inner);
-        if (c.raw == 0) && (contains_borrow(&mut c, inner, 0) || !concrete_type(&mut c, inner) || (may_hide_borrow(&mut c, inner) && holds_live_loan(&mut c, old_place))) {
-            ik := ty_kind(&mut c, inner);
-            out_place := place_of(&mut c, out);
-            return_bonds(&mut c, old_place, out_place, u64((ik == 6) || (ik == 8) || (ik == 38)));
-        }
-        return val(out, inner);
+        return box_into_inner(&mut c, value);
     }
     fail(&mut c, "unknown Box method");
     return val(0, 0);
+}
+// Moves the value out of the box `value` and frees the box: `b.into_inner()`, and `b.*` (`*b`) when
+// what the box holds is not Copy.
+fn box_into_inner<a>(c: (&a mut C), value: Val) -> Val {
+    inner := ty_arg(&mut c, value.ty);
+    old_place := place_of(&mut c, value.t);
+    mut out = 0;
+    if framed(&mut c, inner) {
+        out = frame_copy(&mut c, value.t, inner);
+        c.temps.push(out);
+    } else {
+        get(&mut c, value.t, "%rax");
+        o(&mut c, "movq (%rax),%rax\n");
+        out = save(&mut c);
+    }
+    invoke(&mut c, "rt_free", one(value.t));
+    if c.raw == 0 {
+        move_out(&mut c, value);
+    }
+    own(&mut c, out, inner);
+    if (c.raw == 0) && (contains_borrow(&mut c, inner, 0) || !concrete_type(&mut c, inner) || (may_hide_borrow(&mut c, inner) && holds_live_loan(&mut c, old_place))) {
+        ik := ty_kind(&mut c, inner);
+        out_place := place_of(&mut c, out);
+        return_bonds(&mut c, old_place, out_place, u64((ik == 6) || (ik == 8) || (ik == 38)));
+    }
+    return val(out, inner);
 }
 // Whether calling `.name(...)` on a `Box<T>` through auto-Deref needs `&mut T` (write = 1) or `&T` (write = 0).
 fn box_method_needs_write<a, b>(c: (&a mut C), box_ty: u64, name: &b [u8]) -> u64 {
@@ -51994,7 +52259,12 @@ fn method_receiver<a>(c: (&a mut C), input: u64, inty: u64, xty: u64, formal: u6
             refty := reference_type(&mut c, xty, mode);
             mut temporary = 0;
             if !is_local_slot(&mut c, input) {
-                index := resource(&mut c, input);
+                mut index = resource(&mut c, input);
+                if (index == 0) && (c.raw == 0) && (ty_kind(&mut c, inty) == 8) && is_copy_record(&mut c, inty) {
+                    // A Copy record made by an expression (`Point::new(1, 2).sum()`) has no owner to
+                    // track: it gets a place of its own for the borrow the call takes.
+                    index = copy_place(&mut c, input, inty);
+                }
                 if index != 0 {
                     info := &c.resources[index - 1];
                     if (info.base == 0) & (info.place != 0) {
@@ -52100,6 +52370,11 @@ fn method_receiver<a>(c: (&a mut C), input: u64, inty: u64, xty: u64, formal: u6
         }
     } else {
         if ty_kind(&mut c, inty) == 7 {
+            // Auto-deref (grail-0.4.0-spec.md, 1.2): `state.wrap_add(1)` on `state: &u64` or
+            // `&mut u64` reads the Copy value through the reference, as `state.*.wrap_add(1)` would.
+            if (c.raw == 0) && type_is_copy(&mut c, ty_arg(&mut c, inty), 0) && (ty_kind(&mut c, ty_arg(&mut c, inty)) != 7) {
+                return deref_value(&mut c, val(input, inty));
+            }
             fail(&mut c, "method takes self by value but the receiver is a reference");
         }
         // A slice receiver carries its writability in its type: a `&mut [T]` self cannot be
@@ -55459,6 +55734,11 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         m := ref_load(&mut c, n, target);
         return val(m, target);
     }
+    if k == 94 {
+        // `^expr`: a new box holding the value; postfix accessors bind tighter (`^n.f` boxes `n.f`).
+        advance(&mut c);
+        return box_new_value(&mut c, expected, 0);
+    }
     if k == 42 {
         // `*r`: dereference; postfix accessors bind tighter (`*r.f` is `*(r.f)`).
         advance(&mut c);
@@ -55467,6 +55747,10 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
             return pointer_deref(&mut c, r);
         }
         if ty_kind(&mut c, r.ty) == 38 {
+            // `b.*` of a box whose value is not Copy moves the value out (grail-0.4.0-spec.md, 1.3).
+            if (c.raw == 0) && affine(&mut c, ty_arg(&mut c, r.ty)) && !type_is_copy(&mut c, ty_arg(&mut c, r.ty), 0) {
+                return box_into_inner(&mut c, r);
+            }
             return deref_value(&mut c, box_borrow(&mut c, r, 0));
         }
         return deref_value(&mut c, r);
@@ -57380,7 +57664,17 @@ fn map_index<a>(c: (&a mut C), value: Val, mapty: u64, access: u64) -> Val {
     if access != 0 {
         return result;
     }
-    return map_read_place(&mut c, result);
+    read := map_read_place(&mut c, result);
+    if (c.raw == 0) && scalar(&mut c, read.ty) {
+        // A scalar read out of a map is a plain value, as a vector element's is: `return m[k];`
+        // returns the number, not a borrow of the map's storage.
+        observe(&mut c, read.t);
+        get(&mut c, read.t, "%rax");
+        copy := save(&mut c);
+        release_temporary(&mut c, read.t);
+        return val(copy, read.ty);
+    }
+    return read;
 }
 
 // From c.pos: whether the tokens up to the closing `]` form a side-effect-free index (names, integer
@@ -57928,6 +58222,7 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
             copied := frame_copy(&mut c, slot, elem);
             release_temporary(&mut c, slot);
             c.temps.push(copied);
+            copy_place(&mut c, copied, elem);
             return val(copied, elem);
         }
         return val(slot, ty);
@@ -65361,7 +65656,9 @@ fn emit_drops<a>(c: (&a mut C)) -> unit {
                     is_enum := d.is_enum;
                     for i in count {
                         t := field_type(&mut c, ty, i);
-                        if needs_drop(&mut c, t) || ((is_enum != 0) && framed(&mut c, t)) {
+                        // A framed Copy record owns nothing but, held in a word of its own (an enum's
+                        // payload, a closure's capture), is a box that is freed with its holder.
+                        if needs_drop(&mut c, t) || (framed(&mut c, t) && ((is_enum != 0) || !inline_field(&mut c, ty, i))) {
                             if is_enum != 0 {
                                 skip := label(&mut c);
                                 o(&mut c, "cmpq $");
@@ -65451,7 +65748,7 @@ fn emit_drop_in_place<a, b>(c: (&a mut C), ty: u64, hook: &b [u8]) -> unit {
         // An inline enum: only the active variant's payload, at word 1.
         for i in count {
             t := field_type(&mut c, ty, i);
-            if !needs_drop(&mut c, t) {
+            if !needs_drop(&mut c, t) && !(framed(&mut c, t) && !inline_payload(&mut c, ty, t)) {
                 continue;
             }
             next := label(&mut c);
@@ -65476,7 +65773,7 @@ fn emit_drop_in_place<a, b>(c: (&a mut C), ty: u64, hook: &b [u8]) -> unit {
     }
     for i in count {
         t := field_type(&mut c, ty, i);
-        if needs_drop(&mut c, t) {
+        if needs_drop(&mut c, t) || (framed(&mut c, t) && !inline_field(&mut c, ty, i)) {
             if inline_field(&mut c, ty, i) {
                 // A plain record or array held inline owns nothing; one that owns has its own
                 // in-place drop.
@@ -65946,8 +66243,9 @@ pub fn source_digest<a>(data: &a [u8]) -> u8[] {
 // tree the reader read, so the format stays inspectable without a second parser.
 // Format 7 added the effect summary rows of every listed function; format 8 gives an `Atomic<T>`
 // its element type; format 9 carries a `dyn` type's bounds; format 10 adds the SIMD vector types
-// (kind 36: the element, and the lane count in the mode).
-const IFACE_VERSION: u64 = 14;
+// (kind 36: the element, and the lane count in the mode). Format 15 gives every struct field its
+// visibility byte and a declaration its `@move` bit (128 of the kind byte).
+const IFACE_VERSION: u64 = 15;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -67142,6 +67440,9 @@ fn iface_enc_decl<a>(c: (&a mut C), index: u64, module: &a [u8], deps: (&a mut u
     if c.decls[index].is_copy != 0 {
         dkind = dkind | 64;
     }
+    if c.decls[index].is_move != 0 {
+        dkind = dkind | 128;
+    }
     iface_w1(&mut body, dkind);
     iface_wv(&mut body, c.decls[index].types);
     iface_wv(&mut body, c.decls[index].regions);
@@ -67178,6 +67479,7 @@ fn iface_enc_decl<a>(c: (&a mut C), index: u64, module: &a [u8], deps: (&a mut u
             push_bytes(&mut text, dtxt);
             text.push(32);
         }
+        iface_w1(&mut body, c.fields[first + i].vis);
     }
     return body;
 }
@@ -68612,6 +68914,7 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
     raw_kind := iface_r1(&mut p);
     kind := raw_kind & 63;
     is_copy := u64((raw_kind & 64) != 0);
+    is_move := u64((raw_kind & 128) != 0);
     params := iface_rv(&mut p);
     lifetimes := iface_rv(&mut p);
     transfer := iface_rv(&mut p);
@@ -68642,6 +68945,9 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
         if is_copy != 0 {
             push_bytes(&mut p.rtext, " copy=1");
         }
+        if is_move != 0 {
+            push_bytes(&mut p.rtext, " move=1");
+        }
     }
     reqs := iface_r_reqs(&mut p, &mut c, params);
     mut count = 0;
@@ -68664,6 +68970,7 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
             count: 0,
             drop: 0,
             is_copy: is_copy,
+            is_move: is_move,
             regions: lifetimes,
             types: params,
             success: 0,
@@ -68693,7 +69000,13 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
         ty := iface_r_type(&mut p, &mut c);
         pred := iface_rs(&mut p);
         dflt := iface_rs(&mut p);
+        fvis := iface_r1(&mut p);
         if p.phase == 0 {
+            if fvis != 0 {
+                iface_rt_indent(&mut p, "  fvis ");
+                push_bytes(&mut p.rtext, field);
+                iface_rt_num(&mut p, " ", fvis);
+            }
             if pred.len() != 0 {
                 iface_rt_indent(&mut p, "  fwhere ");
                 push_bytes(&mut p.rtext, field);
@@ -68731,7 +69044,7 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
                 push_bytes(&mut label, "=default");
                 df = pred_of_text(&mut c, label, dflt);
             }
-            pending_fields.push(Field { name: copy_bytes(field), ty: ty, pred: pr, dflt: df });
+            pending_fields.push(Field { name: copy_bytes(field), ty: ty, pred: pr, dflt: df, vis: fvis });
         }
     }
     if p.phase == 2 {
@@ -68743,6 +69056,7 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
                 ty: fitem.ty,
                 pred: Pred { file: fitem.pred.file, lo: fitem.pred.lo, hi: fitem.pred.hi },
                 dflt: Pred { file: fitem.dflt.file, lo: fitem.dflt.lo, hi: fitem.dflt.hi },
+                vis: fitem.vis,
             });
         }
         exchange(&mut c.decls[index].first, first);
@@ -69574,6 +69888,7 @@ fn iface_rec_env<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8]) -> unit {
                     count: 0,
                     drop: 0,
                     is_copy: 0,
+                    is_move: 0,
                     regions: 0,
                     types: 0,
                     success: 0,
@@ -69602,14 +69917,14 @@ fn iface_rec_env<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8]) -> unit {
         }
         ty := iface_r_type(&mut p, &mut c);
         if p.phase == 2 {
-            pending_env.push(Field { name: copy_bytes(field), ty: ty, pred: no_pred(), dflt: no_pred() });
+            pending_env.push(Field { name: copy_bytes(field), ty: ty, pred: no_pred(), dflt: no_pred(), vis: 0 });
         }
     }
     if p.phase == 2 {
         first = c.fields.len();
         for i in pending_env.len() {
             fitem := &pending_env[i];
-            c.fields.push(Field { name: fitem.name.copy(), ty: fitem.ty, pred: no_pred(), dflt: no_pred() });
+            c.fields.push(Field { name: fitem.name.copy(), ty: fitem.ty, pred: no_pred(), dflt: no_pred(), vis: 0 });
         }
         exchange(&mut c.decls[decl].first, first);
         exchange(&mut c.decls[decl].count, count);
@@ -71593,6 +71908,9 @@ pub fn main() -> u64 {
         arg_offset: 0,
         file_text: u8[][],
         derive_pending: 0,
+        layout_c_pending: 0,
+        move_pending: 0,
+        impls_known: 0,
         dr_pos: 0,
         dr_rnames: u8[][],
         dr_tnames: u8[][],
@@ -72683,6 +73001,7 @@ pub fn main() -> u64 {
         }
         if pass == 2 {
             jobs::phase("declarations");
+            exchange(&mut c.impls_known, 1);
             r4_compute(&mut c);
             par_start(&mut c, n);
             dr_load(&mut c, n);
