@@ -389,15 +389,21 @@ fn record_address(record: (&Answer)) -> ip::Ip? {
 
 // Every address in the answer section, in the order the server sent them.
 pub fn addresses(response: (&Response)) -> ip::Ip[] {
-    mut out = ip::Ip[];
-    mut i = 0;
-    while i < response.answers.len() {
-        if let Some(addr) = record_address(&response.answers[i]) {
-            out.push(addr);
+    return response.addresses();
+}
+
+impl Response {
+    pub fn addresses(self: (&Response)) -> ip::Ip[] {
+        mut out = ip::Ip[];
+        mut i = 0;
+        while i < self.answers.len() {
+            if let Some(addr) = record_address(&self.answers[i]) {
+                out.push(addr);
+            }
+            i += 1;
         }
-        i += 1;
+        return out;
     }
-    return out;
 }
 
 // ---- the resolver ----------------------------------------------------------------------------
@@ -412,31 +418,37 @@ pub struct Resolver {
 // The resolver `/etc/resolv.conf` describes: its `nameserver` lines in order, port 53, one second.
 // A file that names no usable server answers `Error::NoNameServer` at the first lookup.
 pub fn configured() -> Resolver {
-    mut servers = ip::Ip[];
-    data := read_conf();
-    mut i = 0;
-    while i < data.len() {
-        // One line at a time.
-        start := i;
+    return Resolver::configured();
+}
+
+impl Resolver {
+    pub fn configured() -> Resolver {
+        mut servers = ip::Ip[];
+        data := read_conf();
+        mut i = 0;
         while i < data.len() {
-            if data[i] == 10 {
-                break;
+            // One line at a time.
+            start := i;
+            while i < data.len() {
+                if data[i] == 10 {
+                    break;
+                }
+                i += 1;
             }
+            line := data[start..i];
             i += 1;
-        }
-        line := data[start..i];
-        i += 1;
-        trimmed := line.trim();
-        if trimmed.len() > 10 {
-            if trimmed.starts_with("nameserver") {
-                text := trimmed[10..].trim();
-                if let Some(addr) = ip::parse(&text) {
-                    servers.push(addr);
+            trimmed := line.trim();
+            if trimmed.len() > 10 {
+                if trimmed.starts_with("nameserver") {
+                    text := trimmed[10..].trim();
+                    if let Some(addr) = ip::parse(&text) {
+                        servers.push(addr);
+                    }
                 }
             }
         }
+        return Resolver { servers: servers, port: 53, timeout_ms: 1000 };
     }
-    return Resolver { servers: servers, port: 53, timeout_ms: 1000 };
 }
 
 fn read_conf() -> u8[] {
@@ -455,7 +467,13 @@ fn read_conf() -> u8[] {
 // A resolver with explicit servers, for a program that reads its own configuration or points at a
 // local stub server.
 pub fn with_servers(servers: ip::Ip[], port: u64, timeout_ms: u64) -> Resolver {
-    return Resolver { servers: servers, port: port, timeout_ms: timeout_ms };
+    return Resolver::with_servers(servers, port, timeout_ms);
+}
+
+impl Resolver {
+    pub fn with_servers(servers: ip::Ip[], port: u64, timeout_ms: u64) -> Resolver {
+        return Resolver { servers: servers, port: port, timeout_ms: timeout_ms };
+    }
 }
 
 // One UDP exchange with `server`:`port`: the reply's bytes, or `Error::Timeout` when nothing arrives
@@ -627,74 +645,92 @@ fn lookup(resolver: (&Resolver), name: (&[u8]), rtype: u64) -> Error!ip::Ip[] {
 // `getaddrinfo` returns them in. A name with no address of either family is `Error::NoAddress`;
 // a name that does not exist is `Error::NxDomain`.
 pub fn resolve_all(resolver: (&Resolver), host: (&[u8])) -> Error!ip::Ip[] {
-    if let Some(literal) = ip::parse(host) {
-        mut one = ip::Ip[];
-        one.push(literal);
-        return one;
-    }
-    mut out = ip::Ip[];
-    mut first_error: Error? = None;
-    match lookup(resolver, host, TYPE_A) {
-        found: ip::Ip[] => {
-            for addr in found {
-                out.push(addr);
-            }
-        },
-        error: Error => {
-            if nxdomain(&error) {
-                return error;
-            }
-            first_error = Some(error);
+    return resolver.resolve_all(host);
+}
+
+impl Resolver {
+    pub fn resolve_all(self: (&Resolver), host: (&[u8])) -> Error!ip::Ip[] {
+        if let Some(literal) = ip::parse(host) {
+            mut one = ip::Ip[];
+            one.push(literal);
+            return one;
         }
-    }
-    match lookup(resolver, host, TYPE_AAAA) {
-        found: ip::Ip[] => {
-            for addr in found {
-                out.push(addr);
-            }
-        },
-        error: Error => {
-            if first_error.is_none() {
+        mut out = ip::Ip[];
+        mut first_error: Error? = None;
+        match lookup(self, host, TYPE_A) {
+            found: ip::Ip[] => {
+                for addr in found {
+                    out.push(addr);
+                }
+            },
+            error: Error => {
+                if nxdomain(&error) {
+                    return error;
+                }
                 first_error = Some(error);
             }
         }
+        match lookup(self, host, TYPE_AAAA) {
+            found: ip::Ip[] => {
+                for addr in found {
+                    out.push(addr);
+                }
+            },
+            error: Error => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if out.len() == 0 {
+            return first_error!;
+        }
+        return out;
     }
-    if out.len() == 0 {
-        return first_error!;
-    }
-    return out;
 }
 
 // The IPv4 addresses of `name`, in the order the server answered.
 pub fn resolve4(resolver: (&Resolver), host: (&[u8])) -> Error!ip::Ipv4[] {
-    found := lookup(resolver, host, TYPE_A)?;
-    mut out = ip::Ipv4[];
-    for addr in found {
-        match addr {
-            V4(v4) => {
-                out.push(v4);
-            },
-            V6(v6) => {
-                return Error::NoAddress;
+    return resolver.resolve4(host);
+}
+
+impl Resolver {
+    pub fn resolve4(self: (&Resolver), host: (&[u8])) -> Error!ip::Ipv4[] {
+        found := lookup(self, host, TYPE_A)?;
+        mut out = ip::Ipv4[];
+        for addr in found {
+            match addr {
+                V4(v4) => {
+                    out.push(v4);
+                },
+                V6(v6) => {
+                    return Error::NoAddress;
+                }
             }
         }
+        return out;
     }
-    return out;
 }
 
 // The IPv6 addresses of `name`, in the order the server answered.
 pub fn resolve6(resolver: (&Resolver), host: (&[u8])) -> Error!ip::Ipv6[] {
-    found := lookup(resolver, host, TYPE_AAAA)?;
-    mut out = ip::Ipv6[];
-    for addr in found {
-        match addr {
-            V4(v4) => {
-                return Error::NoAddress;
-            },
-            V6(v6) => {
-                out.push(v6);
+    return resolver.resolve6(host);
+}
+
+impl Resolver {
+    pub fn resolve6(self: (&Resolver), host: (&[u8])) -> Error!ip::Ipv6[] {
+        found := lookup(self, host, TYPE_AAAA)?;
+        mut out = ip::Ipv6[];
+        for addr in found {
+            match addr {
+                V4(v4) => {
+                    return Error::NoAddress;
+                },
+                V6(v6) => {
+                    out.push(v6);
+                }
             }
         }
+        return out;
     }
-    return out;
 }

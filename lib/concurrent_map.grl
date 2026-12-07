@@ -18,27 +18,50 @@ pub struct Map<K:hash::Hash+hash::Equal+Send+Share,V:Send+Share+Owned>{shards:sy
 struct Insert<K,V>{key:K,value:V}
 
 pub fn with_seed<K:hash::Hash+hash::Equal+Send+Share,V:Send+Share+Owned>(seed0:u64,seed1:u64)->Map<K,V>{
-    mut shards: sync::RwLock<[K: V]>[] = [];
-    for i in 16{shards.push(sync::rwlock<[K: V]>(hashmap::with_seed<K,V>(seed0,seed1)));}
-    return Map{shards:shards,seed0:seed0,seed1:seed1};
+    return Map<K,V>::with_seed(seed0,seed1);
 }
 // Shard selection uses an independent key so it does not correlate with in-shard buckets.
 fn shard<a,b,K:hash::Hash+hash::Equal+Send+Share,V:Send+Share+Owned>(map:(&a Map<K,V>),key:(&b K))->u64{
     return hash::hash(key,map.seed0^6148914691236517205,map.seed1^3074457345618258602)%map.shards.len();
 }
 pub fn insert<a,K:hash::Hash+hash::Equal+Send+Share,V:Send+Share+Owned>(map:(&a Map<K,V>),key:K,value:V)->V?{
-    index:=shard(&map,&key);target:=&map.shards[index];
-    return target.write_with(Insert{key:key,value:value},|m:(&mut [K: V]),job:Insert<K,V>|->V? m.insert(job.key, job.value));
+    return map.insert(key,value);
 }
 pub fn remove<a,b,K:hash::Hash+hash::Equal+Send+Share,V:Send+Share+Owned>(map:(&a Map<K,V>),key:(&b K))->V?{
-    index:=shard(&map,key);target:=&map.shards[index];
-    return target.write_with(0,|m:(&mut [K: V]),unused:u64|->V? m.remove(key));
+    return map.remove(key);
 }
 pub fn contains<a,b,K:hash::Hash+hash::Equal+Send+Share,V:Send+Share+Owned>(map:(&a Map<K,V>),key:(&b K))->bool{
-    index:=shard(&map,key);target:=&map.shards[index];
-    return target.read_with(0,|m:(&[K: V]),unused:u64|->bool m.contains(key));
+    return map.contains(key);
 }
 // Not a linearizable snapshot while other threads mutate: shards are counted one at a time.
 pub fn len<a,K:hash::Hash+hash::Equal+Send+Share,V:Send+Share+Owned>(map:(&a Map<K,V>))->u64{
-    mut total=0;for i in map.shards.len(){target:=&map.shards[i];total+=target.read_with(0,|m:(&[K: V]),unused:u64|->u64 m.len());}return total;
+    return map.len();
+}
+
+// The same map through its type: `Map::new()` (randomly seeded, as a `[K: V]` literal is),
+// `Map::with_seed(s0, s1)`, and `m.insert(k, v)`, `m.remove(&k)`, `m.contains(&k)`, `m.len()`.
+impl<K:hash::Hash+hash::Equal+Send+Share,V:Send+Share+Owned> Map<K,V> {
+    pub fn new()->Map<K,V>{
+        return Map<K,V>::with_seed(hashmap::random_seed(),hashmap::random_seed());
+    }
+    pub fn with_seed(seed0:u64,seed1:u64)->Map<K,V>{
+        mut shards: sync::RwLock<[K: V]>[] = [];
+        for i in 16{shards.push(sync::RwLock<[K: V]>::new(hashmap::with_seed<K,V>(seed0,seed1)));}
+        return Map{shards:shards,seed0:seed0,seed1:seed1};
+    }
+    pub fn insert<a>(self:(&a Map<K,V>),key:K,value:V)->V?{
+        index:=shard(self,&key);target:=&self.shards[index];
+        return target.write_with(Insert{key:key,value:value},|m:(&mut [K: V]),job:Insert<K,V>|->V? m.insert(job.key, job.value));
+    }
+    pub fn remove<a,b>(self:(&a Map<K,V>),key:(&b K))->V?{
+        index:=shard(self,key);target:=&self.shards[index];
+        return target.write_with(0,|m:(&mut [K: V]),unused:u64|->V? m.remove(key));
+    }
+    pub fn contains<a,b>(self:(&a Map<K,V>),key:(&b K))->bool{
+        index:=shard(self,key);target:=&self.shards[index];
+        return target.read_with(0,|m:(&[K: V]),unused:u64|->bool m.contains(key));
+    }
+    pub fn len<a>(self:(&a Map<K,V>))->u64{
+        mut total=0;for i in self.shards.len(){target:=&self.shards[i];total+=target.read_with(0,|m:(&[K: V]),unused:u64|->u64 m.len());}return total;
+    }
 }

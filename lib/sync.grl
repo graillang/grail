@@ -50,38 +50,15 @@ fn payload<a, T>(m: (&a Mutex<T>), at: u64) -> (&a mut T) {
 }
 
 pub fn try_lock_with<a, T, C, R: Owned>(m: (&a Mutex<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
-    mut call = f;
-    at := block<T>(m);
-    unsafe {
-        if host::mutex_try_lock(at) == 0 {
-            return None;
-        }
-    }
-    r := call(payload<T>(m, at), ctx);
-    unsafe {
-        host::mutex_unlock(at);
-    }
-    return Some(r);
+    return m.try_lock_with(ctx, f);
 }
 
 pub fn recover_with<a, T, C, R: Owned>(m: (&a Mutex<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R {
-    mut call = f;
-    at := block<T>(m);
-    unsafe {
-        host::mutex_lock_recover(at);
-    }
-    r := call(payload<T>(m, at), ctx);
-    unsafe {
-        host::mutex_unlock_recover(at);
-    }
-    return r;
+    return m.recover_with(ctx, f);
 }
 
 pub fn is_poisoned<a, T>(m: (&a Mutex<T>)) -> bool {
-    at := block<T>(m);
-    unsafe {
-        return host::mutex_poisoned(at) != 0;
-    }
+    return m.is_poisoned();
 }
 
 // ---- the waits with a deadline -------------------------------------------------------------------
@@ -100,23 +77,66 @@ fn plain() -> u64 {
 }
 
 pub fn lock_until<a, T, C, R: Owned>(m: (&a Mutex<T>), deadline: time::Instant, ctx: C, f: FnMut((&mut T), C) -> R) -> time::WaitError!R {
-    mut call = f;
-    at := block<T>(m);
-    mut code = 0;
-    unsafe {
-        code = host::mutex_lock_until(at, deadline.millis());
+    return m.lock_until(deadline, ctx, f);
+}
+
+// The same operations as methods: `m.try_lock_with(ctx, f)`, `m.recover_with(ctx, f)`,
+// `m.is_poisoned()` and `m.lock_until(deadline, ctx, f)`, beside the builtin `m.lock_with(ctx, f)`.
+impl<T> Mutex<T> {
+    pub fn try_lock_with<a, C, R: Owned>(self: (&a Mutex<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
+        mut call = f;
+        at := block<T>(self);
+        unsafe {
+            if host::mutex_try_lock(at) == 0 {
+                return None;
+            }
+        }
+        r := call(payload<T>(self, at), ctx);
+        unsafe {
+            host::mutex_unlock(at);
+        }
+        return Some(r);
     }
-    if code == 3 {
-        return time::WaitError::TimedOut;
+
+    pub fn recover_with<a, C, R: Owned>(self: (&a Mutex<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R {
+        mut call = f;
+        at := block<T>(self);
+        unsafe {
+            host::mutex_lock_recover(at);
+        }
+        r := call(payload<T>(self, at), ctx);
+        unsafe {
+            host::mutex_unlock_recover(at);
+        }
+        return r;
     }
-    if code == 4 {
-        return time::WaitError::Cancelled;
+
+    pub fn is_poisoned<a>(self: (&a Mutex<T>)) -> bool {
+        at := block<T>(self);
+        unsafe {
+            return host::mutex_poisoned(at) != 0;
+        }
     }
-    r := call(payload<T>(m, at), ctx);
-    unsafe {
-        host::mutex_unlock(at);
+
+    pub fn lock_until<a, C, R: Owned>(self: (&a Mutex<T>), deadline: time::Instant, ctx: C, f: FnMut((&mut T), C) -> R) -> time::WaitError!R {
+        mut call = f;
+        at := block<T>(self);
+        mut code = 0;
+        unsafe {
+            code = host::mutex_lock_until(at, deadline.millis());
+        }
+        if code == 3 {
+            return time::WaitError::TimedOut;
+        }
+        if code == 4 {
+            return time::WaitError::Cancelled;
+        }
+        r := call(payload<T>(self, at), ctx);
+        unsafe {
+            host::mutex_unlock(at);
+        }
+        return r;
     }
-    return r;
 }
 
 // ---- RwLock<T> ------------------------------------------------------------------------------------
@@ -138,13 +158,18 @@ impl<T> Drop for RwLock<T> {
     }
 }
 pub fn rwlock<T>(value: T) -> RwLock<T> {
-    unsafe {
-        cell := alloc(u64, 5);
-        ptr_from_addr(T, cell.addr() + 32).write(value);
-        return RwLock { cell: cell };
-    }
+    return RwLock::new(value);
 }
+
 impl<T> RwLock<T> {
+    pub fn new(value: T) -> RwLock<T> {
+        unsafe {
+            cell := alloc(u64, 5);
+            ptr_from_addr(T, cell.addr() + 32).write(value);
+            return RwLock { cell: cell };
+        }
+    }
+
     fn shared<a>(self: (&a RwLock<T>)) -> (&a T) {
         unsafe {
             return ptr_from_addr(T, address(self.cell) + 32).as_ref();
@@ -287,11 +312,16 @@ impl Drop for Condition {
     }
 }
 pub fn condition() -> Condition {
-    unsafe {
-        return Condition { queue: alloc(u64, 1) };
-    }
+    return Condition::new();
 }
+
 impl Condition {
+    pub fn new() -> Condition {
+        unsafe {
+            return Condition { queue: alloc(u64, 1) };
+        }
+    }
+
     pub fn wait_with<a, T, C, R: Owned>(self: (&Condition), m: (&a Mutex<T>), ctx: C, ready: Fn((&T), (&C)) -> bool, then: FnMut((&mut T), C) -> R) -> R {
         mut call = then;
         at := block<T>(m);
@@ -372,13 +402,18 @@ impl Drop for Latch {
 }
 // A latch that opens after `count` count_downs and stays open.
 pub fn latch(count: u64) -> Latch {
-    unsafe {
-        cell := alloc(u64, 2);
-        cell.add(1).write(count);
-        return Latch { cell: cell };
-    }
+    return Latch::new(count);
 }
+
 impl Latch {
+    pub fn new(count: u64) -> Latch {
+        unsafe {
+            cell := alloc(u64, 2);
+            cell.add(1).write(count);
+            return Latch { cell: cell };
+        }
+    }
+
     pub fn count_down(self: (&Latch)) -> unit {
         unsafe {
             host::latch_down(address(self.cell));
@@ -409,14 +444,19 @@ impl Drop for Barrier {
 }
 // A barrier for `parties` arrivals per round, reusable round after round.
 pub fn barrier(parties: u64) -> Barrier {
-    unsafe {
-        cell := alloc(u64, 4);
-        cell.add(1).write(parties);
-        cell.add(2).write(parties);
-        return Barrier { cell: cell };
-    }
+    return Barrier::new(parties);
 }
+
 impl Barrier {
+    pub fn new(parties: u64) -> Barrier {
+        unsafe {
+            cell := alloc(u64, 4);
+            cell.add(1).write(parties);
+            cell.add(2).write(parties);
+            return Barrier { cell: cell };
+        }
+    }
+
     // True for exactly one arrival per round: the one that completed it.
     pub fn wait(self: (&Barrier)) -> bool {
         unsafe {
@@ -451,10 +491,16 @@ impl Drop for Semaphore {
     }
 }
 pub fn semaphore(permits: u64) -> Semaphore {
-    unsafe {
-        cell := alloc(u64, 2);
-        cell.add(1).write(permits);
-        return Semaphore { cell: cell };
+    return Semaphore::new(permits);
+}
+
+impl Semaphore {
+    pub fn new(permits: u64) -> Semaphore {
+        unsafe {
+            cell := alloc(u64, 2);
+            cell.add(1).write(permits);
+            return Semaphore { cell: cell };
+        }
     }
 }
 // Permits held until this value is dropped. It holds an unclassified handle, so it is neither
@@ -538,11 +584,16 @@ impl<T> Drop for Once<T> {
     }
 }
 pub fn once<T>() -> Once<T> {
-    unsafe {
-        return Once { cell: alloc(u64, 3) };
-    }
+    return Once<T>::new();
 }
+
 impl<T> Once<T> {
+    pub fn new() -> Once<T> {
+        unsafe {
+            return Once { cell: alloc(u64, 3) };
+        }
+    }
+
     pub fn get_or_init<a>(self: (&a Once<T>), make: Fn() -> T) -> (&a T) {
         at := address(self.cell);
         unsafe {

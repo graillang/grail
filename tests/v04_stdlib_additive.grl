@@ -1,0 +1,399 @@
+// 0.4.0 stdlib, additive step: every `Type::new`-style constructor and receiver method added beside
+// the free functions (which stay, forwarding here, until the Phase 3 migration). Each assertion pins
+// the method against the free form it replaces, so the two cannot drift apart.
+use core;
+use strings;
+use bytes;
+use authority;
+use concurrent_map;
+use dns;
+use fs;
+use ip;
+use sync;
+use time;
+use rc;
+use sha256;
+use xxhash;
+use btree;
+use arena;
+use chan;
+use utf8;
+
+fn add(x: (&mut u64), d: u64) -> u64 {
+    *x = *x + d;
+    *x
+}
+
+fn unhex<a>(text: (&a [u8])) -> u8[] {
+    mut out = u8[];
+    mut i = 0;
+    while i + 1 < text.len() {
+        out.push(nibble(u64(text[i])) * 16 + nibble(u64(text[i + 1])));
+        i += 2;
+    }
+    out
+}
+fn nibble(c: u64) -> u64 {
+    if c <= 57 {
+        return c - 48;
+    }
+    c - 87
+}
+
+fn push_num(out: (&mut u8[]), n: u64) {
+    if n >= 10 {
+        push_num(out, n / 10);
+    }
+    out.push(48 + n % 10);
+}
+
+fn check_bytes() {
+    text := "hello, world: a line\nand another";
+    assert(text.find_byte(0, 10) == 20);
+    assert(text.find_byte(0, 10) == bytes::find_byte(text, 0, 10));
+    assert(text.find_byte(21, 10) == text.len());
+    assert(text.find_byte(3, 111) == 4);
+    short := "abc";
+    assert(short.find_byte(0, 99) == 2);
+    assert(short.find_byte(0, 122) == 3);
+    words := u8[1, 2, 3, 4, 5, 6, 7, 8, 9];
+    assert(words.load_u64(0) == 578437695752307201);
+    assert(words.load_u64(1) == bytes::load_u64(&words, 1));
+    assert(words.data_addr() != 0);
+    assert(words.data_addr() == bytes::data_addr(&words));
+    empty := u8[];
+    assert(empty.data_addr() == 0);
+    mut v = u8[97, 98, 99];
+    assert(v.copy_back(3, 6));
+    assert(v.text() == "abcabcabc");
+    assert(v.copy_back(1, 2));
+    assert(v.text() == "abcabcabccc");
+    assert(!v.copy_back(0, 1));
+    assert(!v.copy_back(100, 1));
+    mut w = u8[120, 121];
+    assert(bytes::copy_back(&mut w, 2, 2));
+    assert(w.text() == "xyxy");
+    mut long = u8[];
+    for i in 20 {
+        long.push(65 + i);
+    }
+    assert(long.copy_back(16, 16));
+    assert(long.len() == 36);
+    assert(long[20] == 69);
+}
+
+fn check_strings() {
+    parts := u8[][u8[97], u8[98], u8[99]];
+    assert(parts.join(", ").text() == "a, b, c");
+    assert(parts.join("-") == parts.join_with("-"));
+    line := "x y z";
+    views := line.split(" ");
+    assert(views.join("+").text() == "x+y+z");
+    assert(views.join("+") == views.join_with("+"));
+}
+
+fn check_authority() {
+    mut dir = u8[];
+    dir.append("/tmp/grail-v04-stdlib-");
+    push_num(&mut dir, time::now_timestamp().nanos());
+    fs::create_dir_all(&dir)!;
+    rw := authority::Authority::open(&dir)!;
+    assert(rw.can_read() && rw.can_write());
+    rw.write_file("a.txt", "payload")!;
+    assert(rw.read_file("a.txt")!.text() == "payload");
+    assert(authority::read_file(&rw, "a.txt")!.text() == "payload");
+    reader := authority::Authority::open_read(&dir)!;
+    assert(reader.can_read() && !reader.can_write());
+    assert(reader.read_file("a.txt")!.text() == "payload");
+    match reader.write_file("b.txt", "no") {
+        e: authority::Error => {
+            assert(e.show() == "denied by authority");
+        },
+        _ => {
+            assert(false);
+        }
+    }
+    match reader.read_file("../escape") {
+        e: authority::Error => {
+            assert(e.show() == "denied by authority");
+        },
+        _ => {
+            assert(false);
+        }
+    }
+    writer := authority::Authority::open_write(&dir)!;
+    assert(writer.can_write() && !writer.can_read());
+    writer.write_file("c.txt", "w")!;
+    match writer.read_file("c.txt") {
+        e: authority::Error => {
+            assert(e.show() == "denied by authority");
+        },
+        _ => {
+            assert(false);
+        }
+    }
+    match authority::Authority::open("") {
+        e: authority::Error => {
+            assert(e.show() == "authority root is empty");
+        },
+        _ => {
+            assert(false);
+        }
+    }
+    procs := authority::Authority::process();
+    assert(procs.can_spawn() && !procs.can_read());
+    assert(procs.spawn(&u8[][u8[116, 114, 117, 101]])! == 0);
+    assert(procs.spawn_with(&u8[][u8[116, 114, 117, 101]], &u8[][])! == 0);
+    match rw.spawn(&u8[][u8[116, 114, 117, 101]]) {
+        e: authority::Error => {
+            assert(e.show() == "denied by authority");
+        },
+        _ => {
+            assert(false);
+        }
+    }
+    net := authority::Authority::sockets();
+    assert(net.can_connect());
+    listener := net.listen(0)!;
+    port := net.port(listener)!;
+    assert(port != 0);
+    assert(authority::port(&net, listener)! == port);
+    client := net.connect("127.0.0.1", port)!;
+    net.close(client)!;
+    net.close(listener)!;
+    match rw.listen(0) {
+        e: authority::Error => {
+            assert(e.show() == "denied by authority");
+        },
+        _ => {
+            assert(false);
+        }
+    }
+    fs::remove_dir_all(&dir)!;
+}
+
+fn check_concurrent_map() {
+    m := concurrent_map::Map<u64, u64>::new();
+    assert(m.len() == 0);
+    assert(m.insert(1, 10).is_none());
+    assert(m.insert(2, 20).is_none());
+    assert(m.insert(1, 11)! == 10);
+    assert(m.contains(&1) && m.contains(&2) && !m.contains(&3));
+    assert(m.len() == 2);
+    assert(m.remove(&2)! == 20);
+    assert(m.remove(&2).is_none());
+    assert(m.len() == 1);
+    assert(concurrent_map::len(&m) == 1);
+    seeded := concurrent_map::Map<u64, u64>::with_seed(1, 2);
+    for i in 100 {
+        seeded.insert(i, i * 2);
+    }
+    assert(seeded.len() == 100);
+    assert(concurrent_map::contains(&seeded, &99));
+    old := concurrent_map::with_seed<u64, u64>(1, 2);
+    concurrent_map::insert(&old, 5, 6);
+    assert(old.contains(&5));
+}
+
+fn check_dns() {
+    reply := unhex(
+        "5a1781800001000200000000076578616d706c6503636f6d0000010001c00c000100010000007100046814179ac00c00010001000000710004ac4293f3"
+    );
+    parsed := dns::parse_response(&reply)!;
+    found := parsed.addresses();
+    assert(found.len() == 2);
+    assert(found[0].format() == "104.20.23.154");
+    assert(found[1].format() == "172.66.147.243");
+    assert(dns::addresses(&parsed).len() == 2);
+    configured := dns::Resolver::configured();
+    // A literal never reaches a server, whatever /etc/resolv.conf says.
+    assert(configured.resolve_all("127.0.0.1")!.len() == 1);
+    r := dns::Resolver::with_servers(ip::Ip[ip::Ip::parse("127.0.0.1")!], 1, 50);
+    lit := r.resolve_all("::1")!;
+    assert(lit.len() == 1);
+    assert(lit[0].format() == "::1");
+    assert(dns::resolve_all(&r, "10.1.2.3")![0].format() == "10.1.2.3");
+    // A real lookup against a port nobody answers on fails instead of hanging.
+    match r.resolve4("example.invalid") {
+        e: dns::Error => {},
+        _ => {
+            assert(false);
+        }
+    }
+    match r.resolve6("example.invalid") {
+        e: dns::Error => {},
+        _ => {
+            assert(false);
+        }
+    }
+}
+
+fn check_fs() {
+    mut root = u8[];
+    root.append("/tmp/grail-v04-walk-");
+    push_num(&mut root, time::now_timestamp().nanos());
+    mut deep = root.copy();
+    deep.append("/a/b/c");
+    fs::create_dir_all(&deep)!;
+    all := fs::walk(&root, fs::WalkOptions::new())!;
+    assert(all.len() == 3);
+    one := fs::walk(&root, fs::WalkOptions::new().max_depth(1))!;
+    assert(one.len() == 1);
+    two := fs::walk(&root, fs::WalkOptions::new().follow_links(true).max_depth(2))!;
+    assert(two.len() == 2);
+    free := fs::walk(&root, fs::max_depth(fs::follow_links(fs::walk_options(), false), 2))!;
+    assert(free.len() == 2);
+    fs::remove_dir_all(&root)!;
+}
+
+fn check_ip() {
+    v4 := ip::Ipv4::parse("192.168.1.20")!;
+    assert(v4.format() == "192.168.1.20");
+    assert(ip::format_ipv4(&v4) == v4.format());
+    assert(ip::Ipv4::parse("256.1.1.1").is_none());
+    assert(ip::parse_ipv4("1.2.3.4")!.format() == "1.2.3.4");
+    v6 := ip::Ipv6::parse("2001:db8::1")!;
+    assert(v6.format() == "2001:db8::1");
+    assert(ip::format_ipv6(&v6) == v6.format());
+    assert(ip::Ipv6::parse("::g").is_none());
+    a := ip::Ip::parse("fe80::1")!;
+    assert(a.family() == 6);
+    assert(a.format() == "fe80::1");
+    b := ip::Ip::parse("10.0.0.1")!;
+    assert(b.family() == 4);
+    assert(b.format() == ip::format(&b));
+    assert(ip::Ip::parse("nope").is_none());
+}
+
+fn check_sync() {
+    m := Mutex::new(1);
+    assert(m.try_lock_with(2, add)! == 3);
+    assert(sync::try_lock_with(&m, 3, add)! == 6);
+    assert(!m.is_poisoned());
+    assert(!sync::is_poisoned(&m));
+    assert(m.recover_with(4, add) == 10);
+    assert(m.lock_until(time::now().after_ms(1000), 5, add)! == 15);
+    assert(m.lock_with(0, add) == 15);
+    rw := sync::RwLock::new(7);
+    assert(rw.read_with(0, |x: (&u64), unused: u64| -> u64 * x) == 7);
+    rw.write_with(1, |x: (&mut u64), d: u64| -> u64 add(x, d));
+    assert(rw.read_with(0, |x: (&u64), unused: u64| -> u64 * x) == 8);
+    c := sync::Condition::new();
+    c.notify_one();
+    c.notify_all();
+    l := sync::Latch::new(2);
+    l.count_down();
+    l.count_down();
+    l.wait();
+    b := sync::Barrier::new(1);
+    assert(b.wait());
+    s := sync::Semaphore::new(2);
+    p := s.try_acquire(2);
+    assert(p.is_some());
+    assert(s.try_acquire(1).is_none());
+    o := sync::Once<u64>::new();
+    assert(o.get().is_none());
+    assert(*o.get_or_init(|| -> u64 42) == 42);
+    assert(*o.get()! == 42);
+    old := sync::once<u64>();
+    assert(old.get().is_none());
+}
+
+fn check_rc() {
+    r := rc::Rc::new(u8[1, 2, 3]);
+    r2 := r.clone();
+    assert(r.strong_count() == 2);
+    assert(r2.get().len() == 3);
+    a := rc::Arc::new(9);
+    a2 := a.clone();
+    assert(*a2.get() == 9);
+    assert(a.strong_count() == 2);
+    assert(*rc::new(5).get() == 5);
+    assert(*rc::arc_new(6).get() == 6);
+}
+
+fn check_hashes() {
+    mut h = sha256::Sha256::new();
+    h.update("abc");
+    digest := h.finish();
+    assert(
+        sha256::hex(&digest) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert(digest == sha256::digest("abc"));
+    mut old = sha256::new();
+    old.update("abc");
+    assert(old.finish() == digest);
+    mut x = xxhash::Xxh3::new(0);
+    x.update("abc");
+    one := xxhash::canonical128(x.digest());
+    mut y = xxhash::xxh3_new(0);
+    y.update("abc");
+    assert(one == xxhash::canonical128(y.digest()));
+    assert(one == xxhash::canonical128(xxhash::xxh3_128("abc", 0)));
+    mut z = xxhash::Xxh3::new(7);
+    z.update("abc");
+    assert(xxhash::canonical128(z.digest()) == xxhash::canonical128(xxhash::xxh3_128("abc", 7)));
+}
+
+fn check_collections() {
+    mut t = btree::BTreeMap<u64, u64>::new();
+    for i in 50 {
+        t.insert(49 - i, i);
+    }
+    assert(t.len() == 50);
+    old := btree::new<u64, u64>();
+    assert(old.len() == 0);
+    mut ar = arena::Arena<u8[]>::new();
+    k := ar.insert(u8[1]);
+    assert(ar.get(&k)!.len() == 1);
+    assert(ar.len() == 1);
+    assert(ar.remove(&k)!.len() == 1);
+    assert(ar.is_empty());
+    oa := arena::new<u64>();
+    assert(oa.is_empty());
+    ch := chan::Channel<u64>::bounded(2);
+    assert(ch.send(1));
+    assert(ch.send(2));
+    assert(ch.recv()! == 1);
+    assert(ch.recv()! == 2);
+    ch.close();
+    assert(ch.recv().is_none());
+    oc := chan::bounded<u64>(1);
+    assert(oc.send(3));
+    assert(oc.recv()! == 3);
+}
+
+fn check_utf8() {
+    good := utf8::Utf8String::from_bytes("g\u{e4}ns")!;
+    assert(good.char_count() == 4);
+    assert(good.len() == 5);
+    match utf8::Utf8String::from_bytes(u8[97, 197, 44]) {
+        e: utf8::Error => {
+            assert(e.is_invalid());
+        },
+        v: utf8::Utf8String => {
+            assert(false);
+        }
+    }
+    assert(utf8::Utf8String::empty().is_empty());
+    assert(utf8::empty().is_empty());
+    t := utf8::Utf8String::from_text("hi".text());
+    assert(t.same(&utf8::from_text("hi".text())));
+    assert(utf8::from_bytes("x")!.len() == 1);
+}
+
+fn main() {
+    check_bytes();
+    check_strings();
+    check_authority();
+    check_concurrent_map();
+    check_dns();
+    check_fs();
+    check_ip();
+    check_sync();
+    check_rc();
+    check_hashes();
+    check_collections();
+    check_utf8();
+    println("v04 stdlib additive: ok");
+}

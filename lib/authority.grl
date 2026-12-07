@@ -43,18 +43,18 @@ fn with_root<a>(root:&a [u8],r:u64,w:u64)->Error!Authority{
 }
 // Read files under `root`. The root is normalised when the grant is created, and `resolve`
 // normalises it again idempotently so `contains` also works on a raw root.
-pub fn open_read<a>(root:&a [u8])->Error!Authority{return with_root(root,1,0);}
+pub fn open_read<a>(root:&a [u8])->Error!Authority{return Authority::open_read(root);}
 // Write files under `root`. This grants no read access.
-pub fn open_write<a>(root:&a [u8])->Error!Authority{return with_root(root,0,1);}
+pub fn open_write<a>(root:&a [u8])->Error!Authority{return Authority::open_write(root);}
 // Read and write files under `root`.
-pub fn open<a>(root:&a [u8])->Error!Authority{return with_root(root,1,1);}
+pub fn open<a>(root:&a [u8])->Error!Authority{return Authority::open(root);}
 // Spawn processes. It grants no file access and no sockets.
 pub fn process()->Authority{
-    return Authority{root:u8[],may_read:0,may_write:0,may_spawn:1,may_socket:0};
+    return Authority::process();
 }
 // Open sockets: connect, listen, report a listener's port, and close a descriptor.
 pub fn sockets()->Authority{
-    return Authority{root:u8[],may_read:0,may_write:0,may_spawn:0,may_socket:1};
+    return Authority::sockets();
 }
 
 impl Authority{
@@ -64,6 +64,87 @@ impl Authority{
     pub fn can_connect<a>(self:(&a Authority))->bool{return self.may_socket!=0;}
     // The normalised root as bytes; empty means the process working directory (a "." grant).
     pub fn root<a>(self:(&a Authority))->u8[]{return self.root.copy();}
+
+    // The grants, as constructors: `Authority::open_read(root)`, `Authority::open_write(root)`,
+    // `Authority::open(root)` (read and write), `Authority::process()` and `Authority::sockets()`.
+    pub fn open_read<a>(root:&a [u8])->Error!Authority{return with_root(root,1,0);}
+    pub fn open_write<a>(root:&a [u8])->Error!Authority{return with_root(root,0,1);}
+    pub fn open<a>(root:&a [u8])->Error!Authority{return with_root(root,1,1);}
+    pub fn process()->Authority{
+        return Authority{root:u8[],may_read:0,may_write:0,may_spawn:1,may_socket:0};
+    }
+    pub fn sockets()->Authority{
+        return Authority{root:u8[],may_read:0,may_write:0,may_spawn:0,may_socket:1};
+    }
+
+    // The gated operations, as methods: `a.read_file(path)`, `a.spawn(&argv)`, `a.connect(host, port)`...
+    pub fn read_file<a,b>(self:(&a Authority),path:&b [u8])->Error!u8[]{
+        if self.may_read==0{return Error::Denied;}
+        p:=resolve(&self.root,path)?;
+        match fs::read(&p){
+            data:u8[]=>{return data;},
+            e:fs::Error=>{return Error::Io(e.kind);}
+        }
+    }
+
+    pub fn write_file<a,b,c>(self:(&a Authority),path:&b [u8],data:&c [u8])->Error!unit{
+        if self.may_write==0{return Error::Denied;}
+        p:=resolve(&self.root,path)?;
+        match fs::write(&p,data){
+            e:fs::Error=>{return Error::Io(e.kind);},
+            _=>{return ();}
+        }
+    }
+
+    pub fn spawn<a,b>(self:(&a Authority),argv:&b u8[][])->Error!u64{
+        if self.may_spawn==0{return Error::Denied;}
+        mut args=u8[][];
+        for i in argv.len(){
+            args.push(copy_bytes(argv[i]));
+        }
+        return host::command(args);
+    }
+
+    pub fn spawn_with<a,b,c>(self:(&a Authority),argv:&b u8[][],env:&c u8[][])->Error!u64{
+        if self.may_spawn==0{return Error::Denied;}
+        mut args=u8[][];
+        for i in argv.len(){
+            args.push(copy_bytes(argv[i]));
+        }
+        mut entries=u8[][];
+        for i in env.len(){
+            entries.push(copy_bytes(env[i]));
+        }
+        return host::command_with(args,entries);
+    }
+
+    pub fn connect<a,b>(self:(&a Authority),address:&b [u8],port:u64)->Error!u64{
+        if self.may_socket==0{return Error::Denied;}
+        fd:=host::tcp_connect(address,port);
+        if 9223372036854775807<fd{return Error::Io(io::from_errno(wrapping_sub(0,fd)));}
+        return fd;
+    }
+
+    pub fn listen<a>(self:(&a Authority),port:u64)->Error!u64{
+        if self.may_socket==0{return Error::Denied;}
+        fd:=host::tcp_listen(port);
+        if 9223372036854775807<fd{return Error::Io(io::from_errno(wrapping_sub(0,fd)));}
+        return fd;
+    }
+
+    pub fn port<a>(self:(&a Authority),listener:u64)->Error!u64{
+        if self.may_socket==0{return Error::Denied;}
+        p:=host::tcp_port(listener);
+        if 9223372036854775807<p{return Error::Io(io::from_errno(wrapping_sub(0,p)));}
+        return p;
+    }
+
+    pub fn close<a>(self:(&a Authority),fd:u64)->Error!unit{
+        if self.may_socket==0{return Error::Denied;}
+        error:=host::close(fd);
+        if error!=0{return Error::Io(io::from_errno(error));}
+        return ();
+    }
 }
 
 // ---- path normalisation and containment ----
@@ -222,31 +303,16 @@ pub fn contains<a,b>(root:&a [u8],path:&b [u8])->bool{
 // Read the whole file at `path`. Fails with `Denied` when the grant does not cover it, and with
 // `Io` when the operating system refuses the read.
 pub fn read_file<a,b>(a:&a Authority,path:&b [u8])->Error!u8[]{
-    if a.may_read==0{return Error::Denied;}
-    p:=resolve(&a.root,path)?;
-    match fs::read(&p){
-        data:u8[]=>{return data;},
-        e:fs::Error=>{return Error::Io(e.kind);}
-    }
+    return a.read_file(path);
 }
 // Write `data` to `path`, replacing any existing file.
 pub fn write_file<a,b,c>(a:&a Authority,path:&b [u8],data:&c [u8])->Error!unit{
-    if a.may_write==0{return Error::Denied;}
-    p:=resolve(&a.root,path)?;
-    match fs::write(&p,data){
-        e:fs::Error=>{return Error::Io(e.kind);},
-        _=>{return ();}
-    }
+    return a.write_file(path,data);
 }
 // Run `argv` without a shell and return its exit status. The argument vector is copied, so the
 // caller keeps ownership of its own vector.
 pub fn spawn<a,b>(a:&a Authority,argv:&b u8[][])->Error!u64{
-    if a.may_spawn==0{return Error::Denied;}
-    mut args=u8[][];
-    for i in argv.len(){
-        args.push(copy_bytes(argv[i]));
-    }
-    return host::command(args);
+    return a.spawn(argv);
 }
 // Run `argv` with `env` as the child's whole environment instead of the inherited one. Every entry
 // is "NAME=VALUE"; an empty vector means the child starts with no environment from us (the
@@ -257,16 +323,7 @@ pub fn spawn<a,b>(a:&a Authority,argv:&b u8[][])->Error!u64{
 // neither becomes a way around the other. Compose from what is inherited with
 // `environment()` when the child should keep this process's variables.
 pub fn spawn_with<a,b,c>(a:&a Authority,argv:&b u8[][],env:&c u8[][])->Error!u64{
-    if a.may_spawn==0{return Error::Denied;}
-    mut args=u8[][];
-    for i in argv.len(){
-        args.push(copy_bytes(argv[i]));
-    }
-    mut entries=u8[][];
-    for i in env.len(){
-        entries.push(copy_bytes(env[i]));
-    }
-    return host::command_with(args,entries);
+    return a.spawn_with(argv,env);
 }
 // This process's environment as "NAME=VALUE" entries, for `spawn_with` callers that want the
 // inherited variables plus a few. Reading your own environment is not gated: every grant already
@@ -277,31 +334,19 @@ pub fn environment()->u8[][]{
 }
 // Connect to `address:port` and return the socket descriptor.
 pub fn connect<a,b>(a:&a Authority,address:&b [u8],port:u64)->Error!u64{
-    if a.may_socket==0{return Error::Denied;}
-    fd:=host::tcp_connect(address,port);
-    if 9223372036854775807<fd{return Error::Io(io::from_errno(wrapping_sub(0,fd)));}
-    return fd;
+    return a.connect(address,port);
 }
 // Listen on `port` (0 picks a free port) and return the listener descriptor.
 pub fn listen<a>(a:&a Authority,port:u64)->Error!u64{
-    if a.may_socket==0{return Error::Denied;}
-    fd:=host::tcp_listen(port);
-    if 9223372036854775807<fd{return Error::Io(io::from_errno(wrapping_sub(0,fd)));}
-    return fd;
+    return a.listen(port);
 }
 // The port a listener actually bound, for `listen(&a, 0)`.
 pub fn port<a>(a:&a Authority,listener:u64)->Error!u64{
-    if a.may_socket==0{return Error::Denied;}
-    p:=host::tcp_port(listener);
-    if 9223372036854775807<p{return Error::Io(io::from_errno(wrapping_sub(0,p)));}
-    return p;
+    return a.port(listener);
 }
 // Close a socket descriptor.
 pub fn close<a>(a:&a Authority,fd:u64)->Error!unit{
-    if a.may_socket==0{return Error::Denied;}
-    error:=host::close(fd);
-    if error!=0{return Error::Io(io::from_errno(error));}
-    return ();
+    return a.close(fd);
 }
 
 fn copy_bytes<a>(x:&a [u8])->u8[]{
