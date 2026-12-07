@@ -264,6 +264,10 @@ const narrow = refused('signature-narrow', 'f_main_as_shape:1:1');
 ok('signature: a one-word result fact for a two-word result fails under --verify-facts', /the signature fact of f_main_as_shape is wrong: it gives a one-word result and \S+ reads %rdx/.test(narrow), narrow.slice(0, 400));
 const quiet = build('signature-quiet', 'signature.grl', { backend: 'llvm', extra: ['--forge-signature=f_main_two:1'] });
 ok('signature: without --verify-facts a forged fact is dropped (six words again) and the program is right', run([quiet.exe]).stdout === '44 7\n' && /^define internal \{i64, i64\} @"f_main_two"\(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5\)/m.test(readFileSync(quiet.ll, 'utf8')));
+const wide = build('signature-wide', 'signature_wide.grl', { backend: 'llvm', verifyFacts: true });
+const wideIr = readFileSync(wide.ll, 'utf8');
+ok('signature: >64 argument words lift cleanly under --verify-facts', /^; fact f_main_sum65 signature 65$/m.test(wideIr) && /^define internal i64 @"f_main_sum65"\(i64 %a0,.*i64 %a64\)/m.test(wideIr), wideIr.match(/^define.*f_main_sum65.*$/m)?.[0]);
+ok('signature: >64 argument words compute exact result', run([wide.exe]).stdout === '2081\n', JSON.stringify(run([wide.exe]).stdout));
 
 // ---- the FFI fact: a C call with floats is lifted, typed as C types it ----
 const ffi = build('ffi-floats', 'ffi_float_calls.grl', { backend: 'llvm', verifyFacts: true });
