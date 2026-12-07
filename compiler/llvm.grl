@@ -10211,7 +10211,7 @@ pub fn split_module<a>(text: &a [u8], parts: u64) -> u8[][] {
     plan := split_plan(text, parts);
     mut out := u8[][];
     for k in plan.count {
-        out.push(split_part(text, &plan, k, "part"));
+        out.push(split_part(text, &plan, k, "part", true));
     }
     return out;
 }
@@ -10279,7 +10279,7 @@ pub fn split_plan<a>(text: &a [u8], parts: u64) -> SplitPlan {
 }
 // Part k: every line outside a function, part k's functions (an internal one made hidden), and a
 // declaration of each function another part defines.
-pub fn split_part<a, b, c>(text: &a [u8], plan: &b SplitPlan, k: u64, suffix: &c [u8]) -> u8[] {
+pub fn split_part<a, b, c>(text: &a [u8], plan: &b SplitPlan, k: u64, suffix: &c [u8], inline_small: bool) -> u8[] {
     // Part k's own functions first, then only the outside names they reach: a part's text is then
     // a function of its functions and their callees' signatures, not of the whole module.
     mut bodies := u8[];
@@ -10304,6 +10304,56 @@ pub fn split_part<a, b, c>(text: &a [u8], plan: &b SplitPlan, k: u64, suffix: &c
     }
     mut used := set_new(bodies.len() / 16 + 64);
     note_names(&mut used, bodies);
+    // Non-LTO parallel compilation (`clang -O2 -c` + `ld.lld -r`) cannot inline across parts unless
+    // small cross-part callees are visible in the caller's part. Emit referenced cross-part helpers
+    // up to 64 KB of lifted IR as `available_externally` (no emitted object symbol, zero duplicate
+    // definitions at link time); two passes let a small helper inline a small callee of its own.
+    mut avail := u64[];
+    for _ in plan.starts.len() {
+        avail.push(0);
+    }
+    mut avail_bodies := u8[];
+    if inline_small {
+        for _ in 2 {
+            mut added := false;
+            for g in plan.starts.len() {
+                if (plan.part_of[g] == k) || (avail[g] != 0) {
+                    continue;
+                }
+                if (plan.ends[g] - plan.starts[g]) > 65536 {
+                    continue;
+                }
+                mut name := define_name_of(text, plan.starts[g]);
+                if set_has(&plan.internal, name) {
+                    name.push(46);
+                    name.append(suffix);
+                }
+                if !set_has(&used, name) {
+                    continue;
+                }
+                mut he := plan.starts[g];
+                while (he < text.len()) && (text[he] != 10) {
+                    he += 1;
+                }
+                raw_head := text[plan.starts[g]..he];
+                if !can_available_externally(raw_head) {
+                    continue;
+                }
+                avail[g] = 1;
+                added = true;
+                head := renamed(raw_head, &plan, suffix);
+                mut fn_text := available_externally_define(head);
+                if he < plan.ends[g] {
+                    renamed_into(&mut fn_text, text[he..plan.ends[g]], &plan, suffix);
+                }
+                note_names(&mut used, fn_text);
+                avail_bodies.append(fn_text);
+            }
+            if !added {
+                break;
+            }
+        }
+    }
     // A global kept because `bodies` names it (such as a vtable `@".V..."`) can itself reference
     // other symbols (slot functions, drop helpers), so close `used` over kept global initializers.
     mut p_at: u64 = 0;
@@ -10380,7 +10430,7 @@ pub fn split_part<a, b, c>(text: &a [u8], plan: &b SplitPlan, k: u64, suffix: &c
         at = e + 1;
     }
     for g in plan.starts.len() {
-        if plan.part_of[g] == k {
+        if (plan.part_of[g] == k) || (avail[g] != 0) {
             continue;
         }
         mut name := define_name_of(text, plan.starts[g]);
@@ -10400,6 +10450,7 @@ pub fn split_part<a, b, c>(text: &a [u8], plan: &b SplitPlan, k: u64, suffix: &c
         m.push(10);
     }
     m.append(bodies);
+    m.append(avail_bodies);
     if fn_used.len() != 0 {
         put(&mut m, "@llvm.used = appending global [");
         num(&mut m, fn_used.len());
@@ -10538,6 +10589,23 @@ fn hidden_define(head: &[u8]) -> u8[] {
         return cat_text("define hidden ", sub(head, 16, head.len()));
     }
     return copy(head);
+}
+fn can_available_externally(head: &[u8]) -> bool {
+    if starts(head, "define weak ") || starts(head, "define weak_odr ") || starts(head, "define linkonce ")
+        || starts(head, "define linkonce_odr ") || starts(head, "define private ")
+        || starts(head, "define available_externally ") {
+        return false;
+    }
+    if has(head, "noinline") {
+        return false;
+    }
+    return starts(head, "define ");
+}
+fn available_externally_define(head: &[u8]) -> u8[] {
+    if starts(head, "define internal ") {
+        return cat_text("define available_externally hidden ", sub(head, 16, head.len()));
+    }
+    return cat_text("define available_externally ", sub(head, 7, head.len()));
 }
 // `define [linkage] RESULT @NAME(PARAMS) ATTRS {` as `declare RESULT @NAME(PARAMS)`: the linkage
 // word dropped, the parameter list kept to its closing parenthesis.

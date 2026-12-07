@@ -28,7 +28,7 @@ function check(program, name, stdout, wanted, longest) {
   ok(`${program} prints ${JSON.stringify(stdout)}`, ran.status === 0 && ran.stdout === stdout, `${ran.status} ${ran.stdout}${ran.stderr}`);
   // The lifted functions are internal, so LLVM may inline the SIMD function into its caller and its
   // symbol may be gone: the loop is found in the object clang wrote for the lifted code.
-  const dump = spawnSync('objdump', ['-d', '--no-show-raw-insn', join(work, `${name}.ll.o`)], { encoding: 'utf8' }).stdout;
+  const dump = spawnSync('objdump', ['-d', '--no-show-raw-insn', join(work, `${name}.ll.o`)], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout;
   // Each function may sit in a section of its own, all starting at address 0, so loops are found
 // within one function's instructions at a time.
 const functions = [];
