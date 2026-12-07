@@ -31,33 +31,33 @@ fn address(p: *mut u64) -> u64 {
     }
 }
 // The mutex block behind a `&Mutex<T>`: the reference is the address of the word that holds it.
-fn block<a, T>(m: (&a Mutex<T>)) -> u64 {
+fn block<a, T>(m: &a Mutex<T>) -> u64 {
     unsafe {
-        return ptr_of(m).cast(u64).read();
+        return (m).ptr().cast(u64).read();
     }
 }
 // The payload read-only, for a Condition's predicate (the lock is held).
-fn payload_ref<a, T>(m: (&a Mutex<T>), at: u64) -> (&a T) {
+fn payload_ref<a, T>(m: &a Mutex<T>, at: u64) -> &a T {
     unsafe {
-        return ptr_from_addr(T, at + 8).as_ref();
+        return (at + 8).mut_ptr<T>().as_ref();
     }
 }
 // The payload, borrowed for as long as the mutex reference; every caller holds the lock.
-fn payload<a, T>(m: (&a Mutex<T>), at: u64) -> (&a mut T) {
+fn payload<a, T>(m: &a Mutex<T>, at: u64) -> &a mut T {
     unsafe {
-        return ptr_from_addr(T, at + 8).as_mut();
+        return (at + 8).mut_ptr<T>().as_mut();
     }
 }
 
-pub fn try_lock_with<a, T, C, R: Owned>(m: (&a Mutex<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
+pub fn try_lock_with<a, T, C, R: Owned>(m: &a Mutex<T>, ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
     return m.try_lock_with(ctx, f);
 }
 
-pub fn recover_with<a, T, C, R: Owned>(m: (&a Mutex<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R {
+pub fn recover_with<a, T, C, R: Owned>(m: &a Mutex<T>, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
     return m.recover_with(ctx, f);
 }
 
-pub fn is_poisoned<a, T>(m: (&a Mutex<T>)) -> bool {
+pub fn is_poisoned<a, T>(m: &a Mutex<T>) -> bool {
     return m.is_poisoned();
 }
 
@@ -76,15 +76,15 @@ fn plain() -> u64 {
     return 3;
 }
 
-pub fn lock_until<a, T, C, R: Owned>(m: (&a Mutex<T>), deadline: time::Instant, ctx: C, f: FnMut((&mut T), C) -> R) -> time::WaitError!R {
+pub fn lock_until<a, T, C, R: Owned>(m: &a Mutex<T>, deadline: time::Instant, ctx: C, f: FnMut((&mut T), C) -> R) -> time::WaitError!R {
     return m.lock_until(deadline, ctx, f);
 }
 
 // The same operations as methods: `m.try_lock_with(ctx, f)`, `m.recover_with(ctx, f)`,
 // `m.is_poisoned()` and `m.lock_until(deadline, ctx, f)`, beside the builtin `m.lock_with(ctx, f)`.
 impl<T> Mutex<T> {
-    pub fn try_lock_with<a, C, R: Owned>(self: (&a Mutex<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
-        mut call = f;
+    pub fn try_lock_with<a, C, R: Owned>(&a self, ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
+        mut call := f;
         at := block<T>(self);
         unsafe {
             if host::mutex_try_lock(at) == 0 {
@@ -98,8 +98,8 @@ impl<T> Mutex<T> {
         return Some(r);
     }
 
-    pub fn recover_with<a, C, R: Owned>(self: (&a Mutex<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R {
-        mut call = f;
+    pub fn recover_with<a, C, R: Owned>(&a self, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
+        mut call := f;
         at := block<T>(self);
         unsafe {
             host::mutex_lock_recover(at);
@@ -111,17 +111,17 @@ impl<T> Mutex<T> {
         return r;
     }
 
-    pub fn is_poisoned<a>(self: (&a Mutex<T>)) -> bool {
+    pub fn is_poisoned<a>(&a self) -> bool {
         at := block<T>(self);
         unsafe {
             return host::mutex_poisoned(at) != 0;
         }
     }
 
-    pub fn lock_until<a, C, R: Owned>(self: (&a Mutex<T>), deadline: time::Instant, ctx: C, f: FnMut((&mut T), C) -> R) -> time::WaitError!R {
-        mut call = f;
+    pub fn lock_until<a, C, R: Owned>(&a self, deadline: time::Instant, ctx: C, f: FnMut((&mut T), C) -> R) -> time::WaitError!R {
+        mut call := f;
         at := block<T>(self);
-        mut code = 0;
+        mut code := 0;
         unsafe {
             code = host::mutex_lock_until(at, deadline.millis());
         }
@@ -149,11 +149,11 @@ pub unsafe struct RwLock<T>: transferable, shareable {
     cell: *mut u64
 }
 impl<T> Drop for RwLock<T> {
-    fn drop(self: &mut RwLock<T>) {
+    fn drop(&mut self) {
         unsafe {
-            v := ptr_from_addr(T, address(self.cell) + 32).read();
+            v := (address(self.cell) + 32).mut_ptr<T>().read();
             drop(v);
-            free(self.cell);
+            self.cell.free();
         }
     }
 }
@@ -165,24 +165,24 @@ impl<T> RwLock<T> {
     pub fn new(value: T) -> RwLock<T> {
         unsafe {
             cell := alloc(u64, 5);
-            ptr_from_addr(T, cell.addr() + 32).write(value);
+            (cell.addr() + 32).mut_ptr<T>().write(value);
             return RwLock { cell: cell };
         }
     }
 
-    fn shared<a>(self: (&a RwLock<T>)) -> (&a T) {
+    fn shared<a>(&a self) -> &a T {
         unsafe {
-            return ptr_from_addr(T, address(self.cell) + 32).as_ref();
+            return (address(self.cell) + 32).mut_ptr<T>().as_ref();
         }
     }
-    fn exclusive<a>(self: (&a RwLock<T>)) -> (&a mut T) {
+    fn exclusive<a>(&a self) -> &a mut T {
         unsafe {
-            return ptr_from_addr(T, address(self.cell) + 32).as_mut();
+            return (address(self.cell) + 32).mut_ptr<T>().as_mut();
         }
     }
-    pub fn read_with<C, R: Owned>(self: (&RwLock<T>), ctx: C, f: Fn((&T), C) -> R) -> R {
+    pub fn read_with<C, R: Owned>(&self, ctx: C, f: Fn((&T), C) -> R) -> R {
         at := address(self.cell);
-        mut node = 0;
+        mut node := 0;
         unsafe {
             node = host::rw_lock(at, 1, 0, 0);
         }
@@ -192,10 +192,10 @@ impl<T> RwLock<T> {
         }
         return r;
     }
-    pub fn write_with<C, R: Owned>(self: (&RwLock<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R {
-        mut call = f;
+    pub fn write_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
+        mut call := f;
         at := address(self.cell);
-        mut node = 0;
+        mut node := 0;
         unsafe {
             node = host::rw_lock(at, 2, 0, 0);
         }
@@ -205,9 +205,9 @@ impl<T> RwLock<T> {
         }
         return r;
     }
-    pub fn try_read_with<C, R: Owned>(self: (&RwLock<T>), ctx: C, f: Fn((&T), C) -> R) -> R? {
+    pub fn try_read_with<C, R: Owned>(&self, ctx: C, f: Fn((&T), C) -> R) -> R? {
         at := address(self.cell);
-        mut node = 0;
+        mut node := 0;
         unsafe {
             node = host::rw_try(at, 1);
             if node == 0 {
@@ -220,10 +220,10 @@ impl<T> RwLock<T> {
         }
         return Some(r);
     }
-    pub fn try_write_with<C, R: Owned>(self: (&RwLock<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
-        mut call = f;
+    pub fn try_write_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
+        mut call := f;
         at := address(self.cell);
-        mut node = 0;
+        mut node := 0;
         unsafe {
             node = host::rw_try(at, 2);
             if node == 0 {
@@ -236,9 +236,9 @@ impl<T> RwLock<T> {
         }
         return Some(r);
     }
-    pub fn read_until<C, R: Owned>(self: (&RwLock<T>), deadline: time::Instant, ctx: C, f: Fn((&T), C) -> R) -> time::WaitError!R {
+    pub fn read_until<C, R: Owned>(&self, deadline: time::Instant, ctx: C, f: Fn((&T), C) -> R) -> time::WaitError!R {
         at := address(self.cell);
-        mut code = 0;
+        mut code := 0;
         unsafe {
             code = host::rw_lock(at, 1, deadline.millis(), 1);
         }
@@ -255,10 +255,10 @@ impl<T> RwLock<T> {
         }
         return r;
     }
-    pub fn write_until<C, R: Owned>(self: (&RwLock<T>), deadline: time::Instant, ctx: C, f: FnMut((&mut T), C) -> R) -> time::WaitError!R {
-        mut call = f;
+    pub fn write_until<C, R: Owned>(&self, deadline: time::Instant, ctx: C, f: FnMut((&mut T), C) -> R) -> time::WaitError!R {
+        mut call := f;
         at := address(self.cell);
-        mut code = 0;
+        mut code := 0;
         unsafe {
             code = host::rw_lock(at, 2, deadline.millis(), 1);
         }
@@ -276,10 +276,10 @@ impl<T> RwLock<T> {
         return r;
     }
     // Write access whether or not a failed writer poisoned it; clean again when `f` returns.
-    pub fn recover_with<C, R: Owned>(self: (&RwLock<T>), ctx: C, f: FnMut((&mut T), C) -> R) -> R {
-        mut call = f;
+    pub fn recover_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
+        mut call := f;
         at := address(self.cell);
-        mut node = 0;
+        mut node := 0;
         unsafe {
             node = host::rw_lock(at, 2, 0, 4);
         }
@@ -289,7 +289,7 @@ impl<T> RwLock<T> {
         }
         return r;
     }
-    pub fn is_poisoned(self: (&RwLock<T>)) -> bool {
+    pub fn is_poisoned(&self) -> bool {
         unsafe {
             return host::rw_poisoned(address(self.cell)) != 0;
         }
@@ -305,9 +305,9 @@ pub unsafe struct Condition: transferable, shareable {
     queue: *mut u64
 }
 impl Drop for Condition {
-    fn drop(self: &mut Condition) {
+    fn drop(&mut self) {
         unsafe {
-            free(self.queue);
+            self.queue.free();
         }
     }
 }
@@ -322,8 +322,8 @@ impl Condition {
         }
     }
 
-    pub fn wait_with<a, T, C, R: Owned>(self: (&Condition), m: (&a Mutex<T>), ctx: C, ready: Fn((&T), (&C)) -> bool, then: FnMut((&mut T), C) -> R) -> R {
-        mut call = then;
+    pub fn wait_with<a, T, C, R: Owned>(&self, m: &a Mutex<T>, ctx: C, ready: Fn((&T), &C) -> bool, then: FnMut((&mut T), C) -> R) -> R {
+        mut call := then;
         at := block<T>(m);
         unsafe {
             host::mutex_lock_recover(at);
@@ -344,8 +344,8 @@ impl Condition {
         }
         return r;
     }
-    pub fn wait_until<a, T, C, R: Owned>(self: (&Condition), m: (&a Mutex<T>), deadline: time::Instant, ctx: C, ready: Fn((&T), (&C)) -> bool, then: FnMut((&mut T), C) -> R) -> time::WaitError!R {
-        mut call = then;
+    pub fn wait_until<a, T, C, R: Owned>(&self, m: &a Mutex<T>, deadline: time::Instant, ctx: C, ready: Fn((&T), &C) -> bool, then: FnMut((&mut T), C) -> R) -> time::WaitError!R {
+        mut call := then;
         at := block<T>(m);
         unsafe {
             code := host::mutex_lock_until(at, deadline.millis());
@@ -357,7 +357,7 @@ impl Condition {
             }
         }
         while !ready(payload_ref<T>(m, at), &ctx) {
-            mut code = 0;
+            mut code := 0;
             unsafe {
                 code = host::cond_wait(address(self.queue), at, deadline.millis(), 1);
             }
@@ -377,12 +377,12 @@ impl Condition {
         }
         return r;
     }
-    pub fn notify_one(self: (&Condition)) -> unit {
+    pub fn notify_one(&self) {
         unsafe {
             host::cond_notify(address(self.queue), 0);
         }
     }
-    pub fn notify_all(self: (&Condition)) -> unit {
+    pub fn notify_all(&self) {
         unsafe {
             host::cond_notify(address(self.queue), 1);
         }
@@ -394,9 +394,9 @@ pub unsafe struct Latch: transferable, shareable {
     cell: *mut u64
 }
 impl Drop for Latch {
-    fn drop(self: &mut Latch) {
+    fn drop(&mut self) {
         unsafe {
-            free(self.cell);
+            self.cell.free();
         }
     }
 }
@@ -414,18 +414,18 @@ impl Latch {
         }
     }
 
-    pub fn count_down(self: (&Latch)) -> unit {
+    pub fn count_down(&self) {
         unsafe {
             host::latch_down(address(self.cell));
         }
     }
-    pub fn wait(self: (&Latch)) -> unit {
+    pub fn wait(&self) {
         unsafe {
             host::latch_wait(address(self.cell), 0, plain());
         }
     }
-    pub fn wait_until(self: (&Latch), deadline: time::Instant) -> time::WaitError!unit {
-        mut code = 0;
+    pub fn wait_until(&self, deadline: time::Instant) -> time::WaitError!() {
+        mut code := 0;
         unsafe {
             code = host::latch_wait(address(self.cell), deadline.millis(), 1);
         }
@@ -436,9 +436,9 @@ pub unsafe struct Barrier: transferable, shareable {
     cell: *mut u64
 }
 impl Drop for Barrier {
-    fn drop(self: &mut Barrier) {
+    fn drop(&mut self) {
         unsafe {
-            free(self.cell);
+            self.cell.free();
         }
     }
 }
@@ -458,13 +458,13 @@ impl Barrier {
     }
 
     // True for exactly one arrival per round: the one that completed it.
-    pub fn wait(self: (&Barrier)) -> bool {
+    pub fn wait(&self) -> bool {
         unsafe {
             return host::barrier_wait(address(self.cell), 0, plain()) == 1;
         }
     }
-    pub fn wait_until(self: (&Barrier), deadline: time::Instant) -> time::WaitError!bool {
-        mut code = 0;
+    pub fn wait_until(&self, deadline: time::Instant) -> time::WaitError!bool {
+        mut code := 0;
         unsafe {
             code = host::barrier_wait(address(self.cell), deadline.millis(), 1);
         }
@@ -484,9 +484,9 @@ pub unsafe struct Semaphore: transferable, shareable {
     cell: *mut u64
 }
 impl Drop for Semaphore {
-    fn drop(self: &mut Semaphore) {
+    fn drop(&mut self) {
         unsafe {
-            free(self.cell);
+            self.cell.free();
         }
     }
 }
@@ -508,21 +508,21 @@ impl Semaphore {
 // failure gives them back.
 handle PermitToken;
 pub struct Permit {
-    token: PermitToken,
-    node: u64
+    pub token: PermitToken,
+    pub node: u64
 }
 impl Drop for Permit {
-    fn drop(self: &mut Permit) {
+    fn drop(&mut self) {
         unsafe {
             host::sem_give(self.node);
         }
     }
 }
 impl Semaphore {
-    pub fn acquire_with<C, R: Owned>(self: (&Semaphore), permits: u64, ctx: C, f: FnMut(C) -> R) -> R {
-        mut call = f;
+    pub fn acquire_with<C, R: Owned>(&self, permits: u64, ctx: C, f: FnMut(C) -> R) -> R {
+        mut call := f;
         at := address(self.cell);
-        mut node = 0;
+        mut node := 0;
         unsafe {
             node = host::sem_acquire(at, permits, 0, plain());
         }
@@ -532,10 +532,10 @@ impl Semaphore {
         }
         return r;
     }
-    pub fn acquire_until<C, R: Owned>(self: (&Semaphore), permits: u64, deadline: time::Instant, ctx: C, f: FnMut(C) -> R) -> time::WaitError!R {
-        mut call = f;
+    pub fn acquire_until<C, R: Owned>(&self, permits: u64, deadline: time::Instant, ctx: C, f: FnMut(C) -> R) -> time::WaitError!R {
+        mut call := f;
         at := address(self.cell);
-        mut node = 0;
+        mut node := 0;
         unsafe {
             code := host::sem_acquire(at, permits, deadline.millis(), 1);
             if code == 3 {
@@ -552,8 +552,8 @@ impl Semaphore {
         }
         return r;
     }
-    pub fn try_acquire(self: (&Semaphore), permits: u64) -> Permit? {
-        mut node = 0;
+    pub fn try_acquire(&self, permits: u64) -> Permit? {
+        mut node := 0;
         unsafe {
             node = host::sem_try(address(self.cell), permits);
         }
@@ -573,13 +573,13 @@ pub unsafe struct Once<T>: transferable, shareable {
     cell: *mut u64
 }
 impl<T> Drop for Once<T> {
-    fn drop(self: &mut Once<T>) {
+    fn drop(&mut self) {
         unsafe {
             if self.cell.add(1).read() == 2 {
-                v := ptr_from_addr(T, address(self.cell) + 16).read();
+                v := (address(self.cell) + 16).mut_ptr<T>().read();
                 drop(v);
             }
-            free(self.cell);
+            self.cell.free();
         }
     }
 }
@@ -594,19 +594,19 @@ impl<T> Once<T> {
         }
     }
 
-    pub fn get_or_init<a>(self: (&a Once<T>), make: Fn() -> T) -> (&a T) {
+    pub fn get_or_init<a>(&a self, make: Fn() -> T) -> &a T {
         at := address(self.cell);
         unsafe {
             if host::once_begin(at) == 1 {
                 v := make();
-                ptr_from_addr(T, at + 16).write(v);
+                (at + 16).mut_ptr<T>().write(v);
                 host::once_done(at);
             }
         }
         return self.value();
     }
-    pub fn get<a>(self: (&a Once<T>)) -> (&a T)? {
-        mut done = 0;
+    pub fn get<a>(&a self) -> (&a T)? {
+        mut done := 0;
         unsafe {
             done = self.cell.add(1).read();
         }
@@ -615,9 +615,9 @@ impl<T> Once<T> {
         }
         return None;
     }
-    fn value<a>(self: (&a Once<T>)) -> (&a T) {
+    fn value<a>(&a self) -> &a T {
         unsafe {
-            return ptr_from_addr(T, address(self.cell) + 16).as_ref();
+            return (address(self.cell) + 16).mut_ptr<T>().as_ref();
         }
     }
 }

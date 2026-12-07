@@ -46,7 +46,7 @@ use clone;
 struct Entry {
     at: u64,
     count: u64,
-    run: fn(u64, u64) -> unit
+    run: fn(u64, u64) -> ()
 }
 
 // What allocation changes, kept behind a pointer so a shared `&Bump` can allocate.
@@ -57,11 +57,11 @@ struct State {
 
 pub struct Bump {
     // The block from `alloc`, freed by the drop; the buffer is `base .. base + cap`.
-    block: *mut u64,
+    pub block: *mut u64,
     // The cell holding the `State` word.
-    cell: *mut u64,
-    base: u64,
-    cap: u64
+    pub cell: *mut u64,
+    pub base: u64,
+    pub cap: u64
 }
 
 // The bytes a slot takes, and the largest alignment `align_to` accepts (a cache line).
@@ -77,21 +77,21 @@ impl Bump {
             block := alloc(u64, cap / SLOT + MAX_ALIGN / SLOT);
             base := (block.addr() + MAX_ALIGN - 1) / MAX_ALIGN * MAX_ALIGN;
             cell := alloc(u64, 1);
-            ptr_from_addr(State, cell.addr()).write(State { used: 0, entries: Entry[] });
+            cell.addr().mut_ptr<State>().write(State { used: 0, entries: Entry[] });
             return Bump { block: block, cell: cell, base: base, cap: cap };
         }
     }
 
     // The allocation state. Private: every caller uses it for one statement, so two of these are
     // never live at once, and no caller runs foreign code (a drop) while holding it.
-    fn state<a>(self: &a Bump) -> &a mut State {
+    fn state<a>(&a self) -> &a mut State {
         unsafe {
-            return ptr_from_addr(State, self.cell.addr()).as_mut();
+            return self.cell.addr().mut_ptr<State>().as_mut();
         }
     }
 
     // Takes `count` slots; their address, or 0 when the buffer has no room for them.
-    fn take(self: &Bump, count: u64) -> u64 {
+    fn take(&self, count: u64) -> u64 {
         used := self.state().used;
         if (self.cap - used) / SLOT < count {
             return 0;
@@ -102,26 +102,26 @@ impl Bump {
     }
 
     // `v` moved into a slot of its own, or `None` (and `v` dropped) when the buffer is full.
-    pub fn try_alloc<a, T: Owned>(self: &a Bump, v: T) -> (&a mut T)? {
+    pub fn try_alloc<a, T: Owned>(&a self, v: T) -> (&a mut T)? {
         at := self.take(1);
         if at == 0 {
             return None;
         }
         unsafe {
-            ptr_from_addr(T, at).write(v);
+            at.mut_ptr<T>().write(v);
         }
         self.state().entries.push(Entry { at: at, count: 1, run: drop_slots<T> });
         return Some(slot_at<T>(self, at));
     }
 
     // `v` moved into a slot of its own; the program stops when the buffer is full.
-    pub fn alloc<a, T: Owned>(self: &a Bump, v: T) -> &a mut T {
+    pub fn alloc<a, T: Owned>(&a self, v: T) -> &a mut T {
         at := self.take(1);
         if at == 0 {
             task_fail("bump: out of capacity");
         }
         unsafe {
-            ptr_from_addr(T, at).write(v);
+            at.mut_ptr<T>().write(v);
         }
         self.state().entries.push(Entry { at: at, count: 1, run: drop_slots<T> });
         return slot_at<T>(self, at);
@@ -130,17 +130,17 @@ impl Bump {
     // `count` consecutive slots, slot `i` holding `init(i)`, or `None` when the buffer has no
     // room (and `init` is not called).
     pub fn try_alloc_slice_with<a, T: Owned>(
-        self: &a Bump,
+        &a self,
         count: u64,
         init: FnMut(u64) -> T
     ) -> (BumpSlice<a, T>)? {
-        mut make = init;
+        mut make := init;
         at := self.take(count);
         if (at == 0) && (count != 0) {
             return None;
         }
         unsafe {
-            first := ptr_from_addr(T, at);
+            first := at.mut_ptr<T>();
             if count != 0 {
                 // The entry goes in before `init` runs: `init` may allocate from this bump too, and
                 // the entries must stay in address order for `rewind`. Its count is the slots
@@ -160,7 +160,7 @@ impl Bump {
     // `count` consecutive slots, slot `i` holding `init(i)`; the program stops when the buffer is
     // full.
     pub fn alloc_slice_with<a, T: Owned>(
-        self: &a Bump,
+        &a self,
         count: u64,
         init: FnMut(u64) -> T
     ) -> BumpSlice<a, T> {
@@ -169,13 +169,13 @@ impl Bump {
             None => { task_fail("bump: out of capacity"); }
         }
         unsafe {
-            return BumpSlice { owner: self, first: ptr_from_addr(T, self.base), count: 0 };
+            return BumpSlice { owner: self, first: self.base.mut_ptr<T>(), count: 0 };
         }
     }
 
     // `count` consecutive slots, each a clone of `init`, or `None` when the buffer has no room.
     pub fn try_alloc_slice<a, T: Owned + clone::Clone>(
-        self: &a Bump,
+        &a self,
         count: u64,
         init: T
     ) -> (BumpSlice<a, T>)? {
@@ -183,19 +183,19 @@ impl Bump {
     }
 
     // `count` consecutive slots, each a clone of `init`; the program stops when the buffer is full.
-    pub fn alloc_slice<a, T: Owned + clone::Clone>(self: &a Bump, count: u64, init: T) -> BumpSlice<a, T> {
+    pub fn alloc_slice<a, T: Owned + clone::Clone>(&a self, count: u64, init: T) -> BumpSlice<a, T> {
         return self.alloc_slice_with(count, |i: u64| -> T init.clone());
     }
 
     // The bump's position, for `rewind`.
-    pub fn mark(self: &Bump) -> u64 {
+    pub fn mark(&self) -> u64 {
         return self.state().used;
     }
 
     // Takes back everything allocated since `mark` (a value `mark()` returned), dropping what it
     // held, newest first. A mark past the current position names storage that is not allocated
     // and stops the program. Exclusive: no reference into the bump may be live across it.
-    pub fn rewind(self: &mut Bump, mark: u64) {
+    pub fn rewind(&mut self, mark: u64) {
         if self.state().used < mark {
             task_fail("bump: rewind to a mark past the current position");
         }
@@ -214,13 +214,13 @@ impl Bump {
     }
 
     // Takes back everything: `rewind(0)`.
-    pub fn reset(self: &mut Bump) {
+    pub fn reset(&mut self) {
         self.rewind(0);
     }
 
     // Moves the position up to a multiple of `align` bytes (a power of two up to 64), so the next
     // allocation starts there. False, moving nothing, when the padding does not fit.
-    pub fn align_to(self: &Bump, align: u64) -> bool {
+    pub fn align_to(&self, align: u64) -> bool {
         if (align == 0) || ((align & (align - 1)) != 0) || (MAX_ALIGN < align) {
             task_fail("bump: alignment must be a power of two no larger than 64");
         }
@@ -235,25 +235,25 @@ impl Bump {
     }
 
     // Bytes in use (slots and alignment padding), out of `capacity()`.
-    pub fn used(self: &Bump) -> u64 {
+    pub fn used(&self) -> u64 {
         return self.state().used;
     }
-    pub fn capacity(self: &Bump) -> u64 {
+    pub fn capacity(&self) -> u64 {
         return self.cap;
     }
-    pub fn remaining(self: &Bump) -> u64 {
+    pub fn remaining(&self) -> u64 {
         return self.cap - self.state().used;
     }
 }
 
 impl Drop for Bump {
-    fn drop(self: &mut Bump) {
+    fn drop(&mut self) {
         self.reset();
         unsafe {
-            st := ptr_from_addr(State, self.cell.addr()).read();
+            st := self.cell.addr().mut_ptr<State>().read();
             drop(st);
-            free(self.cell);
-            free(self.block);
+            self.cell.free();
+            self.block.free();
         }
     }
 }
@@ -262,7 +262,7 @@ impl Drop for Bump {
 // as the bump is.
 fn slot_at<a, T>(owner: &a Bump, at: u64) -> &a mut T {
     unsafe {
-        return ptr_from_addr(T, at).as_mut();
+        return at.mut_ptr<T>().as_mut();
     }
 }
 
@@ -270,7 +270,7 @@ fn slot_at<a, T>(owner: &a Bump, at: u64) -> &a mut T {
 fn drop_slots<T>(at: u64, count: u64) {
     for i in count {
         unsafe {
-            v := ptr_from_addr(T, at + i * SLOT).read();
+            v := (at + i * SLOT).mut_ptr<T>().read();
             drop(v);
         }
     }
@@ -279,20 +279,20 @@ fn drop_slots<T>(at: u64, count: u64) {
 // `count` consecutive slots of a `Bump`, each holding a `T`. It borrows the bump, so it cannot
 // outlive the storage; its elements are reached through it, exclusively for writing.
 pub struct BumpSlice<a, T> {
-    owner: &a Bump,
-    first: *mut T,
-    count: u64
+    pub owner: &a Bump,
+    pub first: *mut T,
+    pub count: u64
 }
 
 impl<a, T: Owned> BumpSlice<a, T> {
-    pub fn len(self: &BumpSlice<a, T>) -> u64 {
+    pub fn len(&self) -> u64 {
         return self.count;
     }
-    pub fn is_empty(self: &BumpSlice<a, T>) -> bool {
+    pub fn is_empty(&self) -> bool {
         return self.count == 0;
     }
     // Element `i`, read-only; the program stops when `i` is out of range.
-    pub fn get<b>(self: &b BumpSlice<a, T>, i: u64) -> &b T {
+    pub fn get<b>(&b self, i: u64) -> &b T {
         if self.count <= i {
             task_fail("bump: slice index out of range");
         }
@@ -301,7 +301,7 @@ impl<a, T: Owned> BumpSlice<a, T> {
         }
     }
     // Element `i`, for writing; the program stops when `i` is out of range.
-    pub fn get_mut<b>(self: &b mut BumpSlice<a, T>, i: u64) -> &b mut T {
+    pub fn get_mut<b>(&b mut self, i: u64) -> &b mut T {
         if self.count <= i {
             task_fail("bump: slice index out of range");
         }
@@ -310,7 +310,7 @@ impl<a, T: Owned> BumpSlice<a, T> {
         }
     }
     // Puts `v` in element `i` and returns what was there.
-    pub fn replace(self: &mut BumpSlice<a, T>, i: u64, v: T) -> T {
+    pub fn replace(&mut self, i: u64, v: T) -> T {
         if self.count <= i {
             task_fail("bump: slice index out of range");
         }

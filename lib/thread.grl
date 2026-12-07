@@ -37,16 +37,16 @@ use time;
 // thread's closure and `with_current` lends it for a callback.
 handle CtxToken;
 pub struct Ctx {
-    token: CtxToken,
-    record: u64
+    pub token: CtxToken,
+    pub record: u64
 }
 
 // A set of processors, by number.
 pub struct CpuSet {
-    bits: u64[]
+    pub bits: u64[]
 }
 pub fn cpus(list: u64[]) -> CpuSet {
-    mut bits = u64[];
+    mut bits := u64[];
     for i in list.len() {
         n := list[i];
         while bits.len() <= n / 64 {
@@ -63,10 +63,10 @@ pub fn cpus(list: u64[]) -> CpuSet {
 pub enum Priority { Background, Normal, High, Realtime(u8) }
 
 pub struct Config {
-    name: string,        // a label for the OS to show; cut to what it can show
-    stack_bytes: u64,    // 0: 8 MiB. Always guard-paged
-    affinity: CpuSet?,   // None: unpinned
-    priority: Priority
+    pub name: string,        // a label for the OS to show; cut to what it can show
+    pub stack_bytes: u64,    // 0: 8 MiB. Always guard-paged
+    pub affinity: CpuSet?,   // None: unpinned
+    pub priority: Priority
 }
 // An unnamed, unpinned thread of normal priority with the default stack.
 pub fn config() -> Config {
@@ -76,8 +76,8 @@ pub fn config() -> Config {
 // Why a thread did not start. `code` is the OS's own error number.
 pub enum Refused { Stack, Affinity, Priority, Unsupported }
 pub struct Error {
-    what: Refused,
-    code: u64
+    pub what: Refused,
+    pub code: u64
 }
 
 // A running thread. The handle may be moved to another thread, which may join it.
@@ -86,7 +86,7 @@ pub unsafe struct Thread<R>: transferable {
 }
 
 impl<R> Drop for Thread<R> {
-    fn drop(self: &mut Thread<R>) {
+    fn drop(&mut self) {
         unsafe {
             // A handle that was joined or detached holds no thread.
             if !self.result.is_null() {
@@ -107,14 +107,14 @@ impl<R> Drop for Thread<R> {
 // Start a thread running `f`. The closure and what it captured move to the thread; it is lent the
 // thread's `Ctx`.
 pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Send, Owned>((&Ctx)) -> R) -> Error!Thread<R> {
-    mut body = f;
+    mut body := f;
     stack_bytes := cfg.stack_bytes;
     label := cfg.name;
     pinned := cfg.affinity;
     wanted := cfg.priority;
-    mut rec = 0;
+    mut rec := 0;
     unsafe {
-    rec = thread_spawn_raw(|| -> unit {
+    rec = thread_spawn_raw(|| {
         me := host::thread_self();
         mut token: CtxToken;
         ctx := Ctx { token: token, record: me };
@@ -122,20 +122,20 @@ pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Send, Owned>((&Ctx)) -> R) -
         unsafe {
             // A detached thread has nobody to hand its result to: it is dropped here.
             if host::thread_keep(me) != 0 {
-                ptr_from_addr(R, me + 80).write(r);
+                (me + 80).mut_ptr<R>().write(r);
             }
         }
     });
     }
-    mut priority = 0;
+    mut priority := 0;
     match wanted {
         Background => { priority = 1; },
         Normal => { priority = 0; },
         High => { priority = 2; },
-        Realtime(p) => { priority = 3 + u64(p); }
+        Realtime(p) => { priority = 3 + p.u64(); }
     }
     unsafe {
-        words := ptr_from_addr(u64, rec);
+        words := rec.mut_ptr<u64>();
         words.add(2).write(stack_bytes);
         words.add(19).write(priority);
         put_name(rec, label);
@@ -155,20 +155,20 @@ pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Send, Owned>((&Ctx)) -> R) -
             }
             return Error { what: Refused::Unsupported, code: code };
         }
-        return Thread { result: ptr_from_addr(R, rec + 80) };
+        return Thread { result: (rec + 80).mut_ptr<R>() };
     }
 }
 
 // A captured `FnMut` is called through an exclusive borrow of the capture: that borrow is the form
 // the compiler reads as "this closure writes what it captured".
-fn run_body<a, b, R>(body: (&a mut FnMut<Send, Owned>((&Ctx)) -> R), ctx: (&b Ctx)) -> R {
+fn run_body<a, b, R>(body: (&a mut FnMut<Send, Owned>((&Ctx)) -> R), ctx: &b Ctx) -> R {
     return body(ctx);
 }
 // The label, cut to the 15 bytes the record (and Linux) holds.
-fn put_name(rec: u64, label: string) -> unit {
+fn put_name(rec: u64, label: string) {
     unsafe {
-        name := ptr_from_addr(u8, rec + 384);
-        mut shown = label.len();
+        name := (rec + 384).mut_ptr<u8>();
+        mut shown := label.len();
         if 15 < shown {
             shown = 15;
         }
@@ -178,12 +178,12 @@ fn put_name(rec: u64, label: string) -> unit {
         }
     }
 }
-fn put_affinity(rec: u64, pinned: CpuSet?) -> unit {
+fn put_affinity(rec: u64, pinned: CpuSet?) {
     unsafe {
-        words := ptr_from_addr(u64, rec);
+        words := rec.mut_ptr<u64>();
         match pinned {
             Some(set) => {
-                mut n = set.bits.len();
+                mut n := set.bits.len();
                 if 16 < n {
                     n = 16;
                 }
@@ -206,10 +206,10 @@ impl<R: Send + Owned> Thread<R> {
     // a task or another spawned thread that failure is contained in turn, on the main thread it ends
     // the process.
     pub fn join(self: Thread<R>) -> R {
-        mut handle = self;
+        mut handle := self;
         unsafe {
             result := handle.result;
-            handle.result = ptr_from_addr(R, 0);
+            handle.result = 0.mut_ptr<R>();
             rec := result.addr() - 80;
             if host::thread_wait(rec) != 0 {
                 host::thread_refail(rec);
@@ -222,10 +222,10 @@ impl<R: Send + Owned> Thread<R> {
 
     // Wait for the thread; its failure, if it failed, is the value.
     pub fn try_join(self: Thread<R>) -> TaskFailure!R {
-        mut handle = self;
+        mut handle := self;
         unsafe {
             result := handle.result;
-            handle.result = ptr_from_addr(R, 0);
+            handle.result = 0.mut_ptr<R>();
             rec := result.addr() - 80;
             if host::thread_wait(rec) != 0 {
                 failure := host::thread_failure(rec);
@@ -242,12 +242,12 @@ impl<R: Send + Owned> Thread<R> {
     // failure on it is contained and forgotten. A thread still running when `main` returns does not
     // keep the process alive: the process exits without waiting, and the end-of-main leak check is not
     // made, because that thread's allocations are still its own.
-    pub fn detach(self: Thread<R>) -> unit {
-        mut handle = self;
+    pub fn detach(self: Thread<R>) {
+        mut handle := self;
         unsafe {
             rec := handle.result.addr() - 80;
             if host::thread_detach(rec) != 0 {
-                handle.result = ptr_from_addr(R, 0);
+                handle.result = 0.mut_ptr<R>();
             }
             // Otherwise it had already finished: the handle's drop joins it, which no longer waits.
         }
@@ -260,7 +260,7 @@ pub fn with_current<R>(f: FnMut((&Ctx)) -> R) -> R? {
     if host::thread_plain() == 0 {
         return None;
     }
-    mut call = f;
+    mut call := f;
     mut token: CtxToken;
     ctx := Ctx { token: token, record: host::thread_self() };
     return Some(call(&ctx));
@@ -268,7 +268,7 @@ pub fn with_current<R>(f: FnMut((&Ctx)) -> R) -> R? {
 
 // Sleep until the monotonic clock reaches `deadline`: an absolute sleep, so a loop that sleeps to
 // the next frame does not drift by the time the frame took.
-pub fn sleep_until(deadline: time::Instant) -> unit {
+pub fn sleep_until(deadline: time::Instant) {
     host::sleep_until_ms(deadline.millis());
 }
 
@@ -285,43 +285,43 @@ pub fn sleep_until(deadline: time::Instant) -> unit {
 // carry nothing with it. Grail has no module-level value to declare one in yet (see
 // docs/design/threads.md), so the handle is passed, or captured by copy.
 pub struct Local<T> {
-    key: u64,
-    make: fn() -> T
+    pub key: u64,
+    pub make: fn() -> T
 }
 pub fn local<T>(make: fn() -> T) -> Local<T> {
     return Local { key: host::thread_local_key(), make: make };
 }
 fn drop_local<T>(cell: u64, unused: u64) -> u64 {
     unsafe {
-        p := ptr_from_addr(T, cell);
+        p := cell.mut_ptr<T>();
         v := p.read();
         drop(v);
-        free(p);
+        p.free();
     }
     return 0;
 }
 impl<T> Local<T> {
     // Another handle on the same local, for another thread's closure to own.
-    pub fn same(self: (&Local<T>)) -> Local<T> {
+    pub fn same(&self) -> Local<T> {
         return Local { key: self.key, make: self.make };
     }
-    pub fn with<a, R>(self: (&Local<T>), ctx: (&a Ctx), f: FnMut((&mut T)) -> R) -> R {
-        mut call = f;
+    pub fn with<a, R>(&self, ctx: &a Ctx, f: FnMut((&mut T)) -> R) -> R {
+        mut call := f;
         unsafe {
-            pair := ptr_from_addr(u64, host::thread_local(self.key));
+            pair := host::thread_local(self.key).mut_ptr<u64>();
             if pair.read() == 0 {
                 cell := alloc(u64, 1).cast(T);
                 cell.write((self.make)());
                 dropper := drop_local<T>;
-                pair.add(1).write(ptr_of(&dropper).cast(u64).read());
+                pair.add(1).write((&dropper).ptr().cast(u64).read());
                 pair.write(cell.addr());
             }
-            return call(local_value<T>(ctx, ptr_from_addr(T, pair.read())));
+            return call(local_value<T>(ctx, pair.read().mut_ptr<T>()));
         }
     }
 }
 // The thread's value, borrowed for as long as the `Ctx` that proves which thread this is.
-fn local_value<a, T>(ctx: (&a Ctx), cell: *mut T) -> (&a mut T) {
+fn local_value<a, T>(ctx: &a Ctx, cell: *mut T) -> &a mut T {
     unsafe {
         return cell.as_mut();
     }
@@ -347,32 +347,32 @@ fn local_value<a, T>(ctx: (&a Ctx), cell: *mut T) -> (&a mut T) {
 // record as taken, so a handle that is never dropped (an Rc cycle) still leaves nothing running.
 // Neither type is transferable or shareable: both stay on the thread that runs the scope.
 pub struct Threads<s> {
-    records: u64[],
-    tie: (FnMut<s>() -> u64)[]
+    pub records: u64[],
+    pub tie: (FnMut<s>() -> u64)[]
 }
 pub struct ScopedThread<s, U> {
-    record: u64,
-    tie: (FnMut<s>() -> U)[]
+    pub record: u64,
+    pub tie: (FnMut<s>() -> U)[]
 }
 // Record word 120 (the refusal word, unused once a thread runs): 1 when a handle took the outcome.
-fn mark_taken(rec: u64) -> unit {
+fn mark_taken(rec: u64) {
     unsafe {
-        ptr_from_addr(u64, rec + 120).write(1);
+        (rec + 120).mut_ptr<u64>().write(1);
     }
 }
 fn taken(rec: u64) -> bool {
     unsafe {
-        return ptr_from_addr(u64, rec + 120).read() == 1;
+        return (rec + 120).mut_ptr<u64>().read() == 1;
     }
 }
 impl<s, U> Drop for ScopedThread<s, U> {
-    fn drop(self: &mut ScopedThread<s, U>) {
+    fn drop(&mut self) {
         rec := self.record;
         if (rec != 0) && !taken(rec) {
             unsafe {
                 if host::thread_wait(rec) == 0 {
                     // Joined by its drop: the result goes; a failure stays for the scope to raise.
-                    v := ptr_from_addr(U, rec + 80).read();
+                    v := (rec + 80).mut_ptr<U>().read();
                     drop(v);
                     mark_taken(rec);
                 }
@@ -381,17 +381,17 @@ impl<s, U> Drop for ScopedThread<s, U> {
     }
 }
 impl<s> Threads<s> {
-    pub fn spawn<U: Send + Owned>(self: (&mut Self), f: FnMut<Send, s>() -> U) -> ScopedThread<s, U> {
-        mut body = f;
-        mut rec = 0;
+    pub fn spawn<U: Send + Owned>(&mut self, f: FnMut<Send, s>() -> U) -> ScopedThread<s, U> {
+        mut body := f;
+        mut rec := 0;
         unsafe {
-            rec = thread_spawn_raw(|| -> unit {
+            rec = thread_spawn_raw(|| {
                 me := host::thread_self();
                 r := run_scoped<U>(&mut body);
                 unsafe {
                     // A scoped thread is never detached: the result always waits for its handle.
                     host::thread_keep(me);
-                    ptr_from_addr(U, me + 80).write(r);
+                    (me + 80).mut_ptr<U>().write(r);
                 }
             });
             why := host::thread_start(rec);
@@ -408,11 +408,11 @@ fn run_scoped<a, s, U>(body: (&a mut FnMut<Send, s>() -> U)) -> U {
     return body();
 }
 pub fn scope<s, R: Owned>(body: FnMut<s>((&mut Threads<s>)) -> R) -> R {
-    mut t = Threads { records: u64[], tie: [] };
-    mut run = body;
+    mut t := Threads { records: u64[], tie: [] };
+    mut run := body;
     r := run(&mut t);
     // Every thread ends before this returns; the first untaken failure is raised after the last.
-    mut first = 0;
+    mut first := 0;
     for i in t.records.len() {
         rec := t.records[i];
         unsafe {
@@ -451,6 +451,6 @@ fn join_scoped<s, U>(h: ScopedThread<s, U>) -> U {
         if host::thread_wait(rec) != 0 {
             host::thread_reraise(rec);
         }
-        return ptr_from_addr(U, rec + 80).read();
+        return (rec + 80).mut_ptr<U>().read();
     }
 }

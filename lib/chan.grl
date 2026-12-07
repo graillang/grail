@@ -63,11 +63,11 @@ pub fn bounded<T>(capacity: u64) -> Channel<T> {
 
 impl<T> Channel<T> {
     pub fn bounded(capacity: u64) -> Channel<T> {
-        mut n = capacity;
+        mut n := capacity;
         if n == 0 {
             n = 1;
         }
-        mut mark = 1;
+        mut mark := 1;
         while mark <= n {
             mark = mark * 2;
         }
@@ -75,13 +75,13 @@ impl<T> Channel<T> {
             // Zeroed: every counter starts at 0; slot i's stamp is i.
             block := alloc(u64, SLOTS / 8 + 2 * n + 8);
             at := block.addr();
-            base := wrapping_add(at, 63) - (wrapping_add(at, 63) % 64);
+            base := at.wrap_add(63) - (at.wrap_add(63) % 64);
             cells := alloc(u64, STAMPS + n);
             for k in STAMPS {
                 cells.add(k).write(base + 64 * k);
             }
             for i in n {
-                ptr_from_addr(u64, base + SLOTS + 16 * i).write(i);
+                (base + SLOTS + 16 * i).mut_ptr<u64>().write(i);
                 cells.add(STAMPS + i).write(base + SLOTS + 16 * i);
             }
             return Channel { block: block, base: base, cells: cells, cap: n, mark: mark, lap: mark * 2, gate: Mutex::new(0), receivers: sync::condition(), senders: sync::condition() };
@@ -97,15 +97,15 @@ const PATIENCE: u64 = 10;
 
 // How many hints a step waits: 2^step, at most 64.
 fn hint_count(step: u64) -> u64 {
-    mut n = 1;
-    mut s = step;
+    mut n := 1;
+    mut s := step;
     while (s > 0) && (n < 64) {
         n = n * 2;
         s -= 1;
     }
     return n;
 }
-fn hints(step: u64) -> unit {
+fn hints(step: u64) {
     for i in hint_count(step) {
         spin_hint();
     }
@@ -127,42 +127,42 @@ fn snooze(step: u64) -> u64 {
     return step + 1;
 }
 
-fn idle(g: (&mut u64), unused: u64) -> u64 {
+fn idle(g: &mut u64, unused: u64) -> u64 {
     return 0;
 }
 // The gate's payload counts wake-ups. A thread about to park reads it, looks at the ring once more,
 // and sleeps only until it changes; a waker bumps it under the gate before notifying. So a wake-up
 // that lands between the look and the sleep is seen either by the look or by the count.
-fn peek(g: (&mut u64), unused: u64) -> u64 {
-    return load(g);
+fn peek(g: &mut u64, unused: u64) -> u64 {
+    return g.*;
 }
-fn bump(g: (&mut u64), unused: u64) -> u64 {
-    exchange(g, wrapping_add(load(g), 1));
+fn bump(g: &mut u64, unused: u64) -> u64 {
+    g.* = g.*.wrap_add(1);
     return 0;
 }
 
 impl<T> Channel<T> {
     // The atomic word the table names at `k`, for as long as the channel is borrowed.
-    fn cell<a>(self: (&a Channel<T>), k: u64) -> (&a Atomic<u64>) {
+    fn cell<a>(&a self, k: u64) -> &a Atomic<u64> {
         unsafe {
             return self.cells.add(k).cast(Atomic<u64>).as_ref();
         }
     }
     // The counter after `at`, whose slot index is `index`: the next index, or index 0 a lap on.
-    fn next(self: (&Channel<T>), at: u64, index: u64) -> u64 {
+    fn next(&self, at: u64, index: u64) -> u64 {
         if index + 1 < self.cap {
-            return wrapping_add(at, 1);
+            return at.wrap_add(1);
         }
-        return wrapping_add(wrapping_sub(at, index), self.lap);
+        return at.wrap_sub(index).wrap_add(self.lap);
     }
     // Wait at most 2^step CPU wait hints (64 at most) for the stamp at `k` to move off `stamp`,
     // looking at it after every hint: a hand-off is seen the moment it lands, not at the end of a run
     // of hints, and only the slot's line is read, so the other side's counter is not pulled away
     // from it. Answers the next step.
-    fn watch(self: (&Channel<T>), k: u64, stamp: u64, step: u64) -> u64 {
+    fn watch(&self, k: u64, stamp: u64, step: u64) -> u64 {
         n := hint_count(step);
         cell := self.cell(k);
-        mut i = 0;
+        mut i := 0;
         while (i < n) && (cell.load_relaxed() == stamp) {
             spin_hint();
             i += 1;
@@ -170,50 +170,50 @@ impl<T> Channel<T> {
         return step + 1;
     }
     // A receiver could go on: a value is claimed or there, or the channel is closed.
-    fn can_recv(self: (&Channel<T>)) -> bool {
+    fn can_recv(&self) -> bool {
         tail := self.cell(TAIL).load();
         head := self.cell(HEAD).load();
-        return ((tail & self.mark) != 0) || (wrapping_sub(tail, tail & self.mark) != head);
+        return ((tail & self.mark) != 0) || (tail.wrap_sub(tail & self.mark) != head);
     }
     // A sender could go on: the ring has room, or the channel is closed.
-    fn can_send(self: (&Channel<T>)) -> bool {
+    fn can_send(&self) -> bool {
         tail := self.cell(TAIL).load();
         head := self.cell(HEAD).load();
-        return ((tail & self.mark) != 0) || (wrapping_add(head, self.lap) != tail);
+        return ((tail & self.mark) != 0) || (head.wrap_add(self.lap) != tail);
     }
     // Wake one parked thread of a side, if one may be parked. The caller's compare-exchange came
     // first, so a thread not yet counted will see its change when it looks before sleeping; the
     // gate orders this notify after any counted thread's look.
-    fn wake_receiver(self: (&Channel<T>)) -> unit {
+    fn wake_receiver(&self) {
         if self.cell(WAITING_RECEIVERS).load() != 0 {
             self.gate.lock_with(0, bump);
             self.receivers.notify_one();
         }
     }
-    fn wake_sender(self: (&Channel<T>)) -> unit {
+    fn wake_sender(&self) {
         if self.cell(WAITING_SENDERS).load() != 0 {
             self.gate.lock_with(0, bump);
             self.senders.notify_one();
         }
     }
-    fn park_receiver(self: (&Channel<T>)) -> unit {
+    fn park_receiver(&self) {
         self.cell(WAITING_RECEIVERS).fetch_add(1);
         seen := self.gate.lock_with(0, peek);
         if !self.can_recv() {
-            self.receivers.wait_with(&self.gate, seen, |g: (&u64), was: (&u64)| -> bool load(g) != load(was), idle);
+            self.receivers.wait_with(&self.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle);
         }
         self.cell(WAITING_RECEIVERS).fetch_sub(1);
     }
-    fn park_sender(self: (&Channel<T>)) -> unit {
+    fn park_sender(&self) {
         self.cell(WAITING_SENDERS).fetch_add(1);
         seen := self.gate.lock_with(0, peek);
         if !self.can_send() {
-            self.senders.wait_with(&self.gate, seen, |g: (&u64), was: (&u64)| -> bool load(g) != load(was), idle);
+            self.senders.wait_with(&self.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle);
         }
         self.cell(WAITING_SENDERS).fetch_sub(1);
     }
     // No more values will be sent: waiting senders and receivers wake.
-    pub fn close(self: (&Channel<T>)) -> unit {
+    pub fn close(&self) {
         was := self.cell(TAIL).fetch_or(self.mark);
         if (was & self.mark) == 0 {
             self.gate.lock_with(0, bump);
@@ -226,9 +226,9 @@ impl<T> Channel<T> {
 // A value received crosses between threads, so it may hold no borrow.
 impl<T: Owned> Channel<T> {
     // Wait for room and send `value`; false when the channel is closed (the value is dropped).
-    pub fn send(self: (&Channel<T>), value: T) -> bool {
-        mut step = 0;
-        mut tail = self.cell(TAIL).load_relaxed();
+    pub fn send(&self, value: T) -> bool {
+        mut step := 0;
+        mut tail := self.cell(TAIL).load_relaxed();
         while true {
             if (tail & self.mark) != 0 {
                 return false;
@@ -239,22 +239,22 @@ impl<T: Owned> Channel<T> {
                 seen := self.cell(TAIL).compare_exchange(tail, self.next(tail, index));
                 if seen == tail {
                     unsafe {
-                        ptr_from_addr(T, self.base + SLOTS + 16 * index + 8).write(value);
+                        (self.base + SLOTS + 16 * index + 8).mut_ptr<T>().write(value);
                     }
-                    self.cell(STAMPS + index).store_release(wrapping_add(tail, 1));
+                    self.cell(STAMPS + index).store_release(tail.wrap_add(1));
                     self.wake_receiver();
                     return true;
                 }
                 tail = seen;
                 step = spin(step);
             } else {
-                if wrapping_add(stamp, self.lap) == wrapping_add(tail, 1) {
+                if stamp.wrap_add(self.lap) == tail.wrap_add(1) {
                     // The slot still holds last lap's value: full, unless a receiver is taking it.
                     if step <= SPIN_LIMIT {
                         step = self.watch(STAMPS + index, stamp, step);
                     } else {
                         fence();
-                        if (wrapping_add(self.cell(HEAD).load_relaxed(), self.lap) == tail) && (step > PATIENCE) {
+                        if (self.cell(HEAD).load_relaxed().wrap_add(self.lap) == tail) && (step > PATIENCE) {
                             self.park_sender();
                             step = 0;
                         } else {
@@ -272,20 +272,20 @@ impl<T: Owned> Channel<T> {
         return false;
     }
     // Wait for a value; None once the channel is closed and empty.
-    pub fn recv(self: (&Channel<T>)) -> T? {
-        mut step = 0;
-        mut head = self.cell(HEAD).load_relaxed();
+    pub fn recv(&self) -> T? {
+        mut step := 0;
+        mut head := self.cell(HEAD).load_relaxed();
         while true {
             index := head & (self.mark - 1);
             stamp := self.cell(STAMPS + index).load_acquire();
-            if stamp == wrapping_add(head, 1) {
+            if stamp == head.wrap_add(1) {
                 seen := self.cell(HEAD).compare_exchange(head, self.next(head, index));
                 if seen == head {
                     mut v: T? = None;
                     unsafe {
-                        v = Some(ptr_from_addr(T, self.base + SLOTS + 16 * index + 8).read());
+                        v = Some((self.base + SLOTS + 16 * index + 8).mut_ptr<T>().read());
                     }
-                    self.cell(STAMPS + index).store_release(wrapping_add(head, self.lap));
+                    self.cell(STAMPS + index).store_release(head.wrap_add(self.lap));
                     self.wake_sender();
                     return v;
                 }
@@ -299,7 +299,7 @@ impl<T: Owned> Channel<T> {
                     } else {
                         fence();
                         tail := self.cell(TAIL).load_relaxed();
-                        if wrapping_sub(tail, tail & self.mark) == head {
+                        if tail.wrap_sub(tail & self.mark) == head {
                             if (tail & self.mark) != 0 {
                                 return None;
                             }
@@ -327,32 +327,32 @@ impl<T: Owned> Channel<T> {
 
 // The values still in the ring are dropped with the channel, then its slots are freed.
 impl<T> Drop for Channel<T> {
-    fn drop(self: &mut Channel<T>) {
+    fn drop(&mut self) {
         head := self.cell(HEAD).load();
         tail := self.cell(TAIL).load();
         hix := head & (self.mark - 1);
         tix := tail & (self.mark - 1);
-        mut len = 0;
+        mut len := 0;
         if hix < tix {
             len = tix - hix;
         } else if hix > tix {
             len = self.cap - hix + tix;
-        } else if wrapping_sub(tail, tail & self.mark) != head {
+        } else if tail.wrap_sub(tail & self.mark) != head {
             len = self.cap;
         }
         for i in len {
-            mut at = hix + i;
+            mut at := hix + i;
             if at >= self.cap {
                 at -= self.cap;
             }
             unsafe {
-                v := ptr_from_addr(T, self.base + SLOTS + 16 * at + 8).read();
+                v := (self.base + SLOTS + 16 * at + 8).mut_ptr<T>().read();
                 drop(v);
             }
         }
         unsafe {
-            free(self.cells);
-            free(self.block);
+            self.cells.free();
+            self.block.free();
         }
     }
 }

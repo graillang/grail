@@ -15,15 +15,15 @@ fn rotl(x: u64, r: u64) -> u64 {
 
 fn read32<a>(data: &a [u8], at: u64) -> u64 {
     // Written out: a loop with a `u64(...)` per byte was a runtime cast call per byte.
-    return u64(data[at]) | (u64(data[at + 1]) << 8) | (u64(data[at + 2]) << 16) | (u64(data[at + 3]) << 24);
+    return data[at].u64() | (data[at + 1].u64() << 8) | (data[at + 2].u64() << 16) | (data[at + 3].u64() << 24);
 }
 
 fn round(acc: u64, lane: u64) -> u64 {
-    return wrapping_mul(rotl(wrapping_add(acc, wrapping_mul(lane, P2)), 31), P1);
+    return rotl(acc.wrap_add(lane.wrap_mul(P2)), 31).wrap_mul(P1);
 }
 
 fn merge(acc: u64, lane: u64) -> u64 {
-    return wrapping_add(wrapping_mul(acc ^ round(0, lane), P1), P4);
+    return (acc ^ round(0, lane)).wrap_mul(P1).wrap_add(P4);
 }
 
 // The address of the first byte of `data` (which is not empty): the bulk of a hash reads it a whole
@@ -31,14 +31,14 @@ fn merge(acc: u64, lane: u64) -> u64 {
 fn base<a>(data: &a [u8]) -> u64 {
     mut v: u64 = 0;
     unsafe {
-        v = ptr_of(&data[0]).addr() & 9223372036854775807;
+        v = (&data[0]).ptr().addr() & 9223372036854775807;
     }
     return v;
 }
 fn word(p: u64) -> u64 {
     mut v: u64 = 0;
     unsafe {
-        v = ptr_from_addr(u64, p).read();
+        v = p.mut_ptr<u64>().read();
     }
     return v;
 }
@@ -53,10 +53,10 @@ pub fn hash64<a>(data: &a [u8], seed: u64) -> u64 {
         p = base(data);
     }
     if n >= 32 {
-        mut v1 = wrapping_add(wrapping_add(seed, P1), P2);
-        mut v2 = wrapping_add(seed, P2);
-        mut v3 = seed;
-        mut v4 = wrapping_sub(seed, P1);
+        mut v1 := seed.wrap_add(P1).wrap_add(P2);
+        mut v2 := seed.wrap_add(P2);
+        mut v3 := seed;
+        mut v4 := seed.wrap_sub(P1);
         while at + 32 <= n {
             v1 = round(v1, word(p + at));
             v2 = round(v2, word(p + at + 8));
@@ -64,29 +64,29 @@ pub fn hash64<a>(data: &a [u8], seed: u64) -> u64 {
             v4 = round(v4, word(p + at + 24));
             at += 32;
         }
-        h = wrapping_add(wrapping_add(rotl(v1, 1), rotl(v2, 7)), wrapping_add(rotl(v3, 12), rotl(v4, 18)));
+        h = rotl(v1, 1).wrap_add(rotl(v2, 7)).wrap_add(rotl(v3, 12).wrap_add(rotl(v4, 18)));
         h = merge(h, v1);
         h = merge(h, v2);
         h = merge(h, v3);
         h = merge(h, v4);
     } else {
-        h = wrapping_add(seed, P5);
+        h = seed.wrap_add(P5);
     }
-    h = wrapping_add(h, n);
+    h = h.wrap_add(n);
     while at + 8 <= n {
-        h = wrapping_add(wrapping_mul(rotl(h ^ round(0, word(p + at)), 27), P1), P4);
+        h = rotl(h ^ round(0, word(p + at)), 27).wrap_mul(P1).wrap_add(P4);
         at += 8;
     }
     if at + 4 <= n {
-        h = wrapping_add(wrapping_mul(rotl(h ^ wrapping_mul(read32(data, at), P1), 23), P2), P3);
+        h = rotl(h ^ read32(data, at).wrap_mul(P1), 23).wrap_mul(P2).wrap_add(P3);
         at += 4;
     }
     while at < n {
-        h = wrapping_mul(rotl(h ^ wrapping_mul(u64(data[at]), P5), 11), P1);
+        h = rotl(h ^ data[at].u64().wrap_mul(P5), 11).wrap_mul(P1);
         at += 1;
     }
-    h = wrapping_mul(h ^ (h >> 33), P2);
-    h = wrapping_mul(h ^ (h >> 29), P3);
+    h = (h ^ (h >> 33)).wrap_mul(P2);
+    h = (h ^ (h >> 29)).wrap_mul(P3);
     return h ^ (h >> 32);
 }
 
@@ -151,10 +151,10 @@ fn init_acc() -> u64[] {
 // and loses it on its high word.
 fn custom_secret(seed: u64) -> u8[] {
     base := default_secret();
-    mut out = u8[];
+    mut out := u8[];
     for i in 12 {
-        lo := wrapping_add(read64(&base, 16 * i), seed);
-        hi := wrapping_sub(read64(&base, 16 * i + 8), seed);
+        lo := read64(&base, 16 * i).wrap_add(seed);
+        hi := read64(&base, 16 * i + 8).wrap_sub(seed);
         for b in 8 {
             out.push((lo >> (b * 8)) & 255);
         }
@@ -167,21 +167,21 @@ fn custom_secret(seed: u64) -> u8[] {
 
 // The 128-bit digest: XXH128_hash_t { low64, high64 }.
 pub struct Hash128 {
-    low: u64,
-    high: u64
+    pub low: u64,
+    pub high: u64
 }
 
 // The streaming state: XXH3_state_t's fields for the default-secret engine use,
 // with the 192-byte secret resolved (kSecret, or the seed-adjusted custom secret).
 pub struct Xxh3 {
-    acc: u64[],
-    secret: u8[],
-    buffer: u8[],
-    buffered: u64,
-    stripes_so_far: u64,
-    total: u64,
-    seed: u64,
-    use_seed: u64
+    pub acc: u64[],
+    pub secret: u8[],
+    pub buffer: u8[],
+    pub buffered: u64,
+    pub stripes_so_far: u64,
+    pub total: u64,
+    pub seed: u64,
+    pub use_seed: u64
 }
 
 fn xorshift64(x: u64, shift: u64) -> u64 {
@@ -189,24 +189,24 @@ fn xorshift64(x: u64, shift: u64) -> u64 {
 }
 // XXH64_avalanche.
 fn avalanche64(h: u64) -> u64 {
-    mut x = h ^ (h >> 33);
-    x = wrapping_mul(x, P2);
+    mut x := h ^ (h >> 33);
+    x = x.wrap_mul(P2);
     x = x ^ (x >> 29);
-    x = wrapping_mul(x, P3);
+    x = x.wrap_mul(P3);
     return x ^ (x >> 32);
 }
 // XXH3_avalanche.
 fn avalanche3(h: u64) -> u64 {
-    mut x = xorshift64(h, 37);
-    x = wrapping_mul(x, PRIME_MX1);
+    mut x := xorshift64(h, 37);
+    x = x.wrap_mul(PRIME_MX1);
     return xorshift64(x, 32);
 }
 // XXH3_rrmxmx.
 fn rrmxmx(h: u64, n: u64) -> u64 {
-    mut x = h ^ (rotl(h, 49) ^ rotl(h, 24));
-    x = wrapping_mul(x, PRIME_MX2);
-    x = x ^ wrapping_add(x >> 35, n);
-    x = wrapping_mul(x, PRIME_MX2);
+    mut x := h ^ (rotl(h, 49) ^ rotl(h, 24));
+    x = x.wrap_mul(PRIME_MX2);
+    x = x ^ (x >> 35).wrap_add(n);
+    x = x.wrap_mul(PRIME_MX2);
     return xorshift64(x, 28);
 }
 fn rotl32v(x: u64, r: u64) -> u64 {
@@ -216,21 +216,21 @@ fn swap32v(x: u64) -> u64 {
     return ((x & 255) << 24) | ((x & 65280) << 8) | ((x >> 8) & 65280) | ((x >> 24) & 255);
 }
 fn swap64v(x: u64) -> u64 {
-    mut v = x;
+    mut v := x;
     v = ((v & 0x00FF00FF00FF00FF) << 8) | ((v >> 8) & 0x00FF00FF00FF00FF);
     v = ((v & 0x0000FFFF0000FFFF) << 16) | ((v >> 16) & 0x0000FFFF0000FFFF);
     return (v << 32) | (v >> 32);
 }
 // XXH_mult64to128.
 fn mult64to128(lhs: u64, rhs: u64) -> Hash128 {
-    ll := wrapping_mul(lhs & MASK32, rhs & MASK32);
-    lh := wrapping_mul(lhs & MASK32, rhs >> 32);
-    hl := wrapping_mul(lhs >> 32, rhs & MASK32);
-    hh := wrapping_mul(lhs >> 32, rhs >> 32);
+    ll := (lhs & MASK32).wrap_mul(rhs & MASK32);
+    lh := (lhs & MASK32).wrap_mul(rhs >> 32);
+    hl := (lhs >> 32).wrap_mul(rhs & MASK32);
+    hh := (lhs >> 32).wrap_mul(rhs >> 32);
     mid := (ll >> 32) + (lh & MASK32) + (hl & MASK32);
     return Hash128 {
         low: (mid << 32) | (ll & MASK32),
-        high: wrapping_add(wrapping_add(wrapping_add(hh, lh >> 32), hl >> 32), mid >> 32)
+        high: hh.wrap_add(lh >> 32).wrap_add(hl >> 32).wrap_add(mid >> 32)
     };
 }
 // XXH3_mul128_fold64.
@@ -245,51 +245,51 @@ fn read64<a>(data: &a [u8], at: u64) -> u64 {
 fn mix16b<a, c>(input: &a [u8], at: u64, secret: &c [u8], sec: u64, seed: u64) -> u64 {
     lo := read64(input, at);
     hi := read64(input, at + 8);
-    return fold64(lo ^ wrapping_add(read64(secret, sec), seed),
-                  hi ^ wrapping_sub(read64(secret, sec + 8), seed));
+    return fold64(lo ^ read64(secret, sec).wrap_add(seed),
+                  hi ^ read64(secret, sec + 8).wrap_sub(seed));
 }
 
 // XXH3_len_1to3_128b.
 fn len_1to3_128b<a, c>(data: &a [u8], n: u64, secret: &c [u8], seed: u64) -> Hash128 {
-    c1 := u64(data[0]);
-    c2 := u64(data[n >> 1]);
-    c3 := u64(data[n - 1]);
+    c1 := data[0].u64();
+    c2 := data[n >> 1].u64();
+    c3 := data[n - 1].u64();
     combinedl := (c1 << 16) | (c2 << 24) | c3 | (n << 8);
     combinedh := rotl32v(swap32v(combinedl), 13);
-    bitflipl := wrapping_add(read32(secret, 0) ^ read32(secret, 4), seed);
-    bitfliph := wrapping_sub(read32(secret, 8) ^ read32(secret, 12), seed);
+    bitflipl := (read32(secret, 0) ^ read32(secret, 4)).wrap_add(seed);
+    bitfliph := (read32(secret, 8) ^ read32(secret, 12)).wrap_sub(seed);
     return Hash128 { low: avalanche64(combinedl ^ bitflipl), high: avalanche64(combinedh ^ bitfliph) };
 }
 // XXH3_len_4to8_128b.
 fn len_4to8_128b<a, c>(data: &a [u8], n: u64, secret: &c [u8], seed: u64) -> Hash128 {
-    mut s = seed ^ (swap32v(seed & MASK32) << 32);
+    mut s := seed ^ (swap32v(seed & MASK32) << 32);
     lo := read32(data, 0);
     hi := read32(data, n - 4);
-    input_64 := wrapping_add(lo, hi << 32);
-    bitflip := wrapping_add(read64(secret, 16) ^ read64(secret, 24), s);
+    input_64 := lo.wrap_add(hi << 32);
+    bitflip := (read64(secret, 16) ^ read64(secret, 24)).wrap_add(s);
     keyed := input_64 ^ bitflip;
-    m := mult64to128(keyed, wrapping_add(P1, n << 2));
-    mut high = wrapping_add(m.high, m.low << 1);
-    mut low = m.low ^ (high >> 3);
+    m := mult64to128(keyed, P1.wrap_add(n << 2));
+    mut high := m.high.wrap_add(m.low << 1);
+    mut low := m.low ^ (high >> 3);
     low = xorshift64(low, 35);
-    low = wrapping_mul(low, PRIME_MX2);
+    low = low.wrap_mul(PRIME_MX2);
     low = xorshift64(low, 28);
     high = avalanche3(high);
     return Hash128 { low: low, high: high };
 }
 // XXH3_len_9to16_128b (the 64-bit codegen branch).
 fn len_9to16_128b<a, c>(data: &a [u8], n: u64, secret: &c [u8], seed: u64) -> Hash128 {
-    bitflipl := wrapping_sub(read64(secret, 32) ^ read64(secret, 40), seed);
-    bitfliph := wrapping_add(read64(secret, 48) ^ read64(secret, 56), seed);
+    bitflipl := (read64(secret, 32) ^ read64(secret, 40)).wrap_sub(seed);
+    bitfliph := (read64(secret, 48) ^ read64(secret, 56)).wrap_add(seed);
     input_lo := read64(data, 0);
-    mut input_hi = read64(data, n - 8);
+    mut input_hi := read64(data, n - 8);
     m := mult64to128(input_lo ^ input_hi ^ bitflipl, P1);
-    mut low = wrapping_add(m.low, (n - 1) << 54);
+    mut low := m.low.wrap_add((n - 1) << 54);
     input_hi = input_hi ^ bitfliph;
-    mut high = wrapping_add(wrapping_add(m.high, input_hi), wrapping_mul(input_hi & MASK32, PRIME32_2 - 1));
+    mut high := m.high.wrap_add(input_hi).wrap_add((input_hi & MASK32).wrap_mul(PRIME32_2 - 1));
     low = low ^ swap64v(high);
     h := mult64to128(low, P2);
-    mut hhigh = wrapping_add(h.high, wrapping_mul(high, P2));
+    mut hhigh := h.high.wrap_add(high.wrap_mul(P2));
     return Hash128 { low: avalanche3(h.low), high: avalanche3(hhigh) };
 }
 // XXH3_len_0to16_128b.
@@ -309,22 +309,22 @@ fn len_0to16_128b<a, c>(data: &a [u8], n: u64, secret: &c [u8], seed: u64) -> Ha
 }
 // XXH128_mix32B.
 fn mix32b<a, c>(acc: Hash128, input: &a [u8], at1: u64, at2: u64, secret: &c [u8], sec: u64, seed: u64) -> Hash128 {
-    mut low = wrapping_add(acc.low, mix16b(input, at1, secret, sec, seed));
-    low = low ^ wrapping_add(read64(input, at2), read64(input, at2 + 8));
-    mut high = wrapping_add(acc.high, mix16b(input, at2, secret, sec + 16, seed));
-    high = high ^ wrapping_add(read64(input, at1), read64(input, at1 + 8));
+    mut low := acc.low.wrap_add(mix16b(input, at1, secret, sec, seed));
+    low = low ^ read64(input, at2).wrap_add(read64(input, at2 + 8));
+    mut high := acc.high.wrap_add(mix16b(input, at2, secret, sec + 16, seed));
+    high = high ^ read64(input, at1).wrap_add(read64(input, at1 + 8));
     return Hash128 { low: low, high: high };
 }
 // The common 128-bit tail of the two midsize paths.
 fn midsize_tail(acc: Hash128, n: u64, seed: u64) -> Hash128 {
-    low := avalanche3(wrapping_add(acc.low, acc.high));
-    mut high = wrapping_add(wrapping_mul(acc.low, P1), wrapping_mul(acc.high, P4));
-    high = wrapping_add(high, wrapping_mul(wrapping_sub(n, seed), P2));
-    return Hash128 { low: low, high: wrapping_sub(0, avalanche3(high)) };
+    low := avalanche3(acc.low.wrap_add(acc.high));
+    mut high := acc.low.wrap_mul(P1).wrap_add(acc.high.wrap_mul(P4));
+    high = high.wrap_add(n.wrap_sub(seed).wrap_mul(P2));
+    return Hash128 { low: low, high: 0.wrap_sub(avalanche3(high)) };
 }
 // XXH3_len_17to128_128b.
 fn len_17to128_128b<a, c>(data: &a [u8], n: u64, secret: &c [u8], seed: u64) -> Hash128 {
-    mut acc = Hash128 { low: wrapping_mul(n, P1), high: 0 };
+    mut acc := Hash128 { low: n.wrap_mul(P1), high: 0 };
     if n > 32 {
         if n > 64 {
             if n > 96 {
@@ -339,7 +339,7 @@ fn len_17to128_128b<a, c>(data: &a [u8], n: u64, secret: &c [u8], seed: u64) -> 
 }
 // XXH3_len_129to240_128b.
 fn len_129to240_128b<a, c>(data: &a [u8], n: u64, secret: &c [u8], seed: u64) -> Hash128 {
-    mut acc = Hash128 { low: wrapping_mul(n, P1), high: 0 };
+    mut acc := Hash128 { low: n.wrap_mul(P1), high: 0 };
     mut i: u64 = 32;
     while i < 160 {
         acc = mix32b(acc, data, i - 32, i - 16, secret, i - 32, seed);
@@ -354,45 +354,45 @@ fn len_129to240_128b<a, c>(data: &a [u8], n: u64, secret: &c [u8], seed: u64) ->
         acc = mix32b(acc, data, j - 32, j - 16, secret, MIDSIZE_STARTOFFSET + j - 160, seed);
         j += 32;
     }
-    acc = mix32b(acc, data, n - 16, n - 32, secret, SECRET_SIZE_MIN - MIDSIZE_LASTOFFSET - 16, wrapping_sub(0, seed));
+    acc = mix32b(acc, data, n - 16, n - 32, secret, SECRET_SIZE_MIN - MIDSIZE_LASTOFFSET - 16, 0.wrap_sub(seed));
     return midsize_tail(acc, n, seed);
 }
 
 // XXH3_accumulate_512_scalar: one stripe into the 8 lanes.
-fn accumulate_512<a, b, c>(acc: (&a mut u64[]), input: &b [u8], at: u64, secret: &c [u8], sec: u64) {
+fn accumulate_512<a, b, c>(acc: &a mut u64[], input: &b [u8], at: u64, secret: &c [u8], sec: u64) {
     for lane in 8 {
         data_val := read64(input, at + lane * 8);
         data_key := data_val ^ read64(secret, sec + lane * 8);
-        acc[lane ^ 1] = wrapping_add(acc[lane ^ 1], data_val);
-        acc[lane] = wrapping_add(wrapping_mul(data_key & MASK32, (data_key >> 32) & MASK32), acc[lane]);
+        acc[lane ^ 1] = acc[lane ^ 1].wrap_add(data_val);
+        acc[lane] = (data_key & MASK32).wrap_mul((data_key >> 32) & MASK32).wrap_add(acc[lane]);
     }
 }
 // XXH3_scrambleAcc over secret[SECRET_LIMIT .. SECRET_LIMIT + 64].
-fn scramble_acc<a, c>(acc: (&a mut u64[]), secret: &c [u8]) {
+fn scramble_acc<a, c>(acc: &a mut u64[], secret: &c [u8]) {
     for lane in 8 {
-        mut x = acc[lane];
+        mut x := acc[lane];
         x = xorshift64(x, 47);
         x = x ^ read64(secret, SECRET_LIMIT + lane * 8);
-        x = wrapping_mul(x, PRIME32_1);
+        x = x.wrap_mul(PRIME32_1);
         acc[lane] = x;
     }
 }
 // XXH3_accumulate: `stripes` stripes from input offset `at`, consuming the secret from `sec`.
-fn accumulate<a, b, c>(acc: (&a mut u64[]), input: &b [u8], at: u64, stripes: u64, secret: &c [u8], sec: u64) {
+fn accumulate<a, b, c>(acc: &a mut u64[], input: &b [u8], at: u64, stripes: u64, secret: &c [u8], sec: u64) {
     for n in stripes {
         accumulate_512(acc, input, at + n * STRIPE, secret, sec + n * CONSUME_RATE);
     }
 }
 // XXH3_consumeStripes: exactly the reference block/secret pacing; returns the updated
 // number of stripes consumed inside the current block.
-fn consume_stripes<a, b, c>(acc: (&a mut u64[]), input: &b [u8], at: u64, stripes: u64, so_far: u64, secret: &c [u8]) -> u64 {
-    mut sec = so_far * CONSUME_RATE;
-    mut nb = stripes;
-    mut consumed = at;
-    mut in_block = so_far;
+fn consume_stripes<a, b, c>(acc: &a mut u64[], input: &b [u8], at: u64, stripes: u64, so_far: u64, secret: &c [u8]) -> u64 {
+    mut sec := so_far * CONSUME_RATE;
+    mut nb := stripes;
+    mut consumed := at;
+    mut in_block := so_far;
     if nb >= STRIPES_PER_BLOCK - in_block {
-        mut this = STRIPES_PER_BLOCK - in_block;
-        mut running = true;
+        mut this := STRIPES_PER_BLOCK - in_block;
+        mut running := true;
         while running {
             accumulate(acc, input, consumed, this, secret, sec);
             scramble_acc(acc, secret);
@@ -412,9 +412,9 @@ fn consume_stripes<a, b, c>(acc: (&a mut u64[]), input: &b [u8], at: u64, stripe
 }
 // XXH3_mergeAccs: four folded lane pairs from secret offset `sec`, avalanched.
 fn merge_accs<a, c>(acc: &a [u64], secret: &c [u8], sec: u64, start: u64) -> u64 {
-    mut result = start;
+    mut result := start;
     for i in 4 {
-        result = wrapping_add(result, fold64(acc[2 * i] ^ read64(secret, sec + 16 * i),
+        result = result.wrap_add(fold64(acc[2 * i] ^ read64(secret, sec + 16 * i),
                                              acc[2 * i + 1] ^ read64(secret, sec + 16 * i + 8)));
     }
     return avalanche3(result);
@@ -422,7 +422,7 @@ fn merge_accs<a, c>(acc: &a [u64], secret: &c [u8], sec: u64, start: u64) -> u64
 // XXH3_hashLong_128b_internal over a 192-byte secret.
 fn hash_long_128<a, c>(data: &a [u8], secret: &c [u8]) -> Hash128 {
     n := data.len();
-    mut acc = init_acc();
+    mut acc := init_acc();
     block_len := STRIPE * STRIPES_PER_BLOCK;
     nb_blocks := (n - 1) / block_len;
     for b in nb_blocks {
@@ -432,8 +432,8 @@ fn hash_long_128<a, c>(data: &a [u8], secret: &c [u8]) -> Hash128 {
     nb_stripes := ((n - 1) - block_len * nb_blocks) / STRIPE;
     accumulate(&mut acc, data, nb_blocks * block_len, nb_stripes, secret, 0);
     accumulate_512(&mut acc, data, n - STRIPE, secret, SECRET_LIMIT - LASTACC_START);
-    low := merge_accs(&acc, secret, MERGEACCS_START, wrapping_mul(n, P1));
-    high := merge_accs(&acc, secret, SECRET_SIZE - STRIPE - MERGEACCS_START, wrapping_mul(n, P2) ^ MASK64);
+    low := merge_accs(&acc, secret, MERGEACCS_START, n.wrap_mul(P1));
+    high := merge_accs(&acc, secret, SECRET_SIZE - STRIPE - MERGEACCS_START, n.wrap_mul(P2) ^ MASK64);
     return Hash128 { low: low, high: high };
 }
 
@@ -460,7 +460,7 @@ pub fn xxh3_128<a>(data: &a [u8], seed: u64) -> Hash128 {
 // XXH128_canonicalFromHash: the 16 big-endian bytes StampDigest::finish() returns
 // (high64 first, then low64, each byte-swapped).
 pub fn canonical128(h: Hash128) -> u8[] {
-    mut out = u8[];
+    mut out := u8[];
     for i in 8 {
         out.push((h.high >> (56 - i * 8)) & 255);
     }
@@ -478,13 +478,13 @@ pub fn xxh3_new(seed: u64) -> Xxh3 {
 
 impl Xxh3 {
     pub fn new(seed: u64) -> Xxh3 {
-        mut secret = default_secret();
+        mut secret := default_secret();
         mut use_seed: u64 = 0;
         if seed != 0 {
             secret = custom_secret(seed);
             use_seed = 1;
         }
-        mut buffer = u8[];
+        mut buffer := u8[];
         for i in BUFFER_SIZE {
             buffer.push(0);
         }
@@ -501,7 +501,7 @@ impl Xxh3 {
     }
 
     // XXH3_128bits_reset / _withSeed.
-    pub fn reset(self: (&a mut Xxh3), seed: u64) {
+    pub fn reset(&a mut self, seed: u64) {
         fresh := xxh3_new(seed);
         self.acc = fresh.acc;
         self.secret = fresh.secret;
@@ -514,23 +514,23 @@ impl Xxh3 {
     }
     // XXH3_128bits_update: buffers, then consumes stripes block by block. Any split of
     // the input gives the same digest as the one-shot over the concatenation.
-    pub fn update<a, b>(self: (&a mut Xxh3), data: &b [u8]) {
+    pub fn update<a, b>(&a mut self, data: &b [u8]) {
         len := data.len();
-        self.total = wrapping_add(self.total, len);
+        self.total = self.total.wrap_add(len);
         if len <= BUFFER_SIZE - self.buffered {
             for i in len {
                 self.buffer[self.buffered + i] = data[i];
             }
-            self.buffered = wrapping_add(self.buffered, len);
+            self.buffered = self.buffered.wrap_add(len);
             return;
         }
         // Large path: run the lanes on local copies, so the stripe helpers below only ever
         // see plain arrays and views (the state fields are read back at the end).
-        mut acc = u64[];
+        mut acc := u64[];
         for i in 8 {
             acc.push(self.acc[i]);
         }
-        mut secret = u8[];
+        mut secret := u8[];
         for i in SECRET_SIZE {
             secret.push(self.secret[i]);
         }
@@ -542,7 +542,7 @@ impl Xxh3 {
                 self.buffer[self.buffered + i] = data[i];
             }
             at = load;
-            mut window = u8[];
+            mut window := u8[];
             for i in BUFFER_SIZE {
                 window.push(self.buffer[i]);
             }
@@ -569,21 +569,21 @@ impl Xxh3 {
     }
     // XXH3_128bits_digest: on a copy of the state, so ingestion can continue afterwards.
     pub fn digest(self: Xxh3) -> Hash128 {
-        mut state = self;
+        mut state := self;
         if state.total > MIDSIZE_MAX {
-            mut acc = u64[];
+            mut acc := u64[];
             for i in 8 {
                 acc.push(state.acc[i]);
             }
-            mut secret = u8[];
+            mut secret := u8[];
             for i in SECRET_SIZE {
                 secret.push(state.secret[i]);
             }
-            mut window = u8[];
+            mut window := u8[];
             for i in BUFFER_SIZE {
                 window.push(state.buffer[i]);
             }
-            mut last = u8[];
+            mut last := u8[];
             if state.buffered >= STRIPE {
                 // Consume the complete stripes still in the window, then the last stripe.
                 nb := (state.buffered - 1) / STRIPE;
@@ -603,8 +603,8 @@ impl Xxh3 {
                 }
             }
             accumulate_512(&mut acc, &last, 0, &secret, SECRET_LIMIT - LASTACC_START);
-            low := merge_accs(&acc, &secret, MERGEACCS_START, wrapping_mul(state.total, P1));
-            high := merge_accs(&acc, &secret, SECRET_SIZE - STRIPE - MERGEACCS_START, wrapping_mul(state.total, P2) ^ MASK64);
+            low := merge_accs(&acc, &secret, MERGEACCS_START, state.total.wrap_mul(P1));
+            high := merge_accs(&acc, &secret, SECRET_SIZE - STRIPE - MERGEACCS_START, state.total.wrap_mul(P2) ^ MASK64);
             return Hash128 { low: low, high: high };
         }
         // total <= 240: the engine digests exactly what is buffered, seeded or not.
