@@ -50,19 +50,19 @@ use host;
 
 // Opening the listener is the grant. There is no path to a listening descriptor in this module that
 // does not go through `authority`.
-pub fn listen<a>(grants: (&a authority::Authority), port: u64) -> authority::Error!u64 {
-    return authority::listen(grants, port)?;
+pub fn listen<a>(grants: &a authority::Authority, port: u64) -> authority::Error!u64 {
+    return grants.listen(port)?;
 }
 
 // The port a listener actually bound, for `listen(&grants, 0)`. Gated like `listen`, because a
 // caller that could not open a socket has nothing to ask about.
-pub fn port<a>(grants: (&a authority::Authority), listener: u64) -> authority::Error!u64 {
-    return authority::port(grants, listener)?;
+pub fn port<a>(grants: &a authority::Authority, listener: u64) -> authority::Error!u64 {
+    return grants.port(listener)?;
 }
 
 // The byte count is dropped on purpose: a reply that cannot be written has no reader left to tell,
 // and the client's own read is what turns a lost answer into a refusal it can see.
-fn write_reply(fd: u64, reply: (&borg_frames::Reply)) {
+fn write_reply(fd: u64, reply: &borg_frames::Reply) {
     framed := borg_frames::reply_frame(reply);
     host::write_fd(fd, framed);
 }
@@ -70,13 +70,13 @@ fn write_reply(fd: u64, reply: (&borg_frames::Reply)) {
 // A refusal is answered, not withheld: the client learns the code, the index and the reason. The
 // reply is returned as well so a caller that also runs the client half can check what crossed the
 // socket.
-fn answered(fd: u64, value: (&borg_frames::Refusal)) -> borg_frames::Reply {
+fn answered(fd: u64, value: &borg_frames::Refusal) -> borg_frames::Reply {
     reply := borg_frames::reply_of_refusal(value);
     write_reply(fd, &reply);
     return reply;
 }
 
-fn finished(fd: u64, state: (&borg_replay::State)) -> borg_frames::Reply {
+fn finished(fd: u64, state: &borg_replay::State) -> borg_frames::Reply {
     reply := borg_frames::reply_of_state(state);
     write_reply(fd, &reply);
     return reply;
@@ -87,9 +87,9 @@ fn finished(fd: u64, state: (&borg_replay::State)) -> borg_frames::Reply {
 // carries the fold or the refusal that stopped it — so a client is never left with two answers or
 // none.
 fn session(fd: u64) -> borg_frames::Reply {
-    mut state = borg_frames::transport();
-    mut folded = borg_replay::empty();
-    mut index = u64(0);
+    mut state := borg_frames::transport();
+    mut folded := borg_replay::empty();
+    mut index := 0.u64();
     while true {
         match borg_frames::next(&mut state) {
             Frame(frame) => {
@@ -197,21 +197,21 @@ pub fn serve_one(listener: u64) -> borg_frames::Reply {
 // What a stateful conversation produced: the reply for the batch and the session as the daemon now
 // holds it, which is what the state frame carried.
 pub struct Served {
-    reply: borg_frames::Reply,
-    state: borg_replay::State
+    pub reply: borg_frames::Reply,
+    pub state: borg_replay::State
 }
 
-pub fn served_reply<a>(value: (&a Served)) -> borg_frames::Reply {
+pub fn served_reply<a>(value: &a Served) -> borg_frames::Reply {
     return borg_frames::copy_reply(&value.reply);
 }
 
-pub fn served_state<a>(value: (&a Served)) -> borg_replay::State {
+pub fn served_state<a>(value: &a Served) -> borg_replay::State {
     return borg_replay::copy_of(&value.state);
 }
 
 // The reply, then the state: two frames, in that order, so a client that only wants the batch outcome
 // can stop reading after the first and a client that wants the session keeps reading.
-fn finished_stateful(fd: u64, folded: (&borg_replay::State)) -> Served {
+fn finished_stateful(fd: u64, folded: &borg_replay::State) -> Served {
     reply := borg_frames::reply_of_state(folded);
     host::write_fd(fd, borg_frames::reply_frame(&reply));
     held := borg_replay::aggregates_of(folded);
@@ -219,7 +219,7 @@ fn finished_stateful(fd: u64, folded: (&borg_replay::State)) -> Served {
     return Served { reply: reply, state: borg_replay::copy_of(folded) };
 }
 
-fn answered_stateful(fd: u64, value: (&borg_frames::Refusal), folded: (&borg_replay::State)) -> Served {
+fn answered_stateful(fd: u64, value: &borg_frames::Refusal, folded: &borg_replay::State) -> Served {
     reply := borg_frames::reply_of_refusal(value);
     host::write_fd(fd, borg_frames::reply_frame(&reply));
     held := borg_replay::aggregates_of(folded);
@@ -227,13 +227,13 @@ fn answered_stateful(fd: u64, value: (&borg_frames::Refusal), folded: (&borg_rep
     return Served { reply: reply, state: borg_replay::copy_of(folded) };
 }
 
-fn stateful_session(fd: u64, held: (&borg_replay::State)) -> Served {
-    mut state = borg_frames::transport();
-    mut folded = borg_replay::copy_of(held);
+fn stateful_session(fd: u64, held: &borg_replay::State) -> Served {
+    mut state := borg_frames::transport();
+    mut folded := borg_replay::copy_of(held);
     // The cursor this batch starts from. Taking it once is what makes `batch + index` the sequence:
     // reading it per event would count the events this same batch already applied twice.
     cursor := borg_replay::sequence_of(&folded);
-    mut index = u64(0);
+    mut index := 0.u64();
     while true {
         match borg_frames::next(&mut state) {
             Frame(frame) => {
@@ -331,7 +331,7 @@ fn stateful_session(fd: u64, held: (&borg_replay::State)) -> Served {
 
 // Serve one command against a session the caller keeps: accept, fold what arrived into `held`, answer
 // with the reply and the state, close. The session as it now stands is returned as well as written.
-pub fn serve_stateful(listener: u64, held: (&borg_replay::State)) -> Served {
+pub fn serve_stateful(listener: u64, held: &borg_replay::State) -> Served {
     connection := host::tcp_accept(listener);
     answer := stateful_session(connection, held);
     host::close(connection);
