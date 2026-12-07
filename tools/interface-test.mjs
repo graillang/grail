@@ -587,8 +587,8 @@ pub handle Stream: transferable;
 pub extern "C" lib "c" fn fopen(path: CStr, mode: CStr) -> Stream;
 
 pub struct Point {
-    x: u64,
-    y: u64
+    pub x: u64,
+    pub y: u64
 }
 
 pub fn twice(x: u64) -> u64 {
@@ -773,12 +773,12 @@ fn zzprivatehelper(value: u64) -> u64 {
 }
 
 pub struct Point {
-    x: u64,
-    y: u64
+    pub x: u64,
+    pub y: u64
 }
 
 impl Point {
-    pub fn sum<a>(self: (&a Point)) -> u64 {
+    pub fn sum<a>(&a self) -> u64 {
         return self.x + self.y;
     }
 }

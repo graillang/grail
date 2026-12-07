@@ -738,7 +738,7 @@ function proveModules() {
 const bigFunctions = count => {
   const lines = ['module big;', ''];
   for (let i = 0; i < count; i += 1) {
-    lines.push(`pub fn f${i}(x: u64) -> u64 {\n    mut y = x + ${i};\n    if (y % 2) == 0 {\n        y = y * 3;\n    }\n    return y + ${i};\n}\n`);
+    lines.push(`pub fn f${i}(x: u64) -> u64 {\n    mut y := x + ${i};\n    if (y % 2) == 0 {\n        y = y * 3;\n    }\n    return y + ${i};\n}\n`);
   }
   return lines.join('\n');
 };
@@ -799,7 +799,7 @@ function proveEditCost(count) {
   cases.push({ name: 'an interface edit', line: surface.line, ms: surface.ms });
   // (iv) one function of a large module: `big` is one module, so its run is redone - and nothing else.
   const bigPath = join(project, 'src/big.grl');
-  writeFileSync(bigPath, readFileSync(bigPath, 'utf8').replace('pub fn f7(x: u64) -> u64 {\n    mut y = x + 7;', 'pub fn f7(x: u64) -> u64 {\n    mut y = x + 70;'));
+  writeFileSync(bigPath, readFileSync(bigPath, 'utf8').replace('pub fn f7(x: u64) -> u64 {\n    mut y := x + 7;', 'pub fn f7(x: u64) -> u64 {\n    mut y := x + 70;'));
   const oneFunction = build(['--cache', '-o', output], { measure: true });
   assert.equal(oneFunction.status, 0, `the one-function edit failed\n${oneFunction.output}`);
   assert.deepEqual(oneFunction.line.names, ['big'], `a one-function edit in one module must stay in that module: ${oneFunction.output}`);
@@ -883,7 +883,7 @@ function proveUnits(count) {
   // of the module replays - the label numbers of the bodies after it did not move, which is what
   // `at <line>` in the key buys over a byte offset.
   const bigPath = join(project, 'src/big.grl');
-  writeFileSync(bigPath, readFileSync(bigPath, 'utf8').replace('pub fn f7(x: u64) -> u64 {\n    mut y = x + 7;', 'pub fn f7(x: u64) -> u64 {\n    mut y = x + 70;'));
+  writeFileSync(bigPath, readFileSync(bigPath, 'utf8').replace('pub fn f7(x: u64) -> u64 {\n    mut y := x + 7;', 'pub fn f7(x: u64) -> u64 {\n    mut y := x + 70;'));
   const one = build(['--cache', '-o', output], { measure: true });
   assert.equal(one.status, 0, `the one-function edit failed\n${one.output}`);
   const big = forModule(unitLines(one.output), 'big');
@@ -897,7 +897,7 @@ function proveUnits(count) {
   // nothing else (its interface surface does not move), and inside the run one body is emitted.
   const bigIfaces = join(project, 'target/units.modules/interfaces/big.iface');
   const bigSurface = surfaceOf(bigIfaces);
-  writeFileSync(bigPath, readFileSync(bigPath, 'utf8').replace('pub fn f3(x: u64) -> u64 {\n    mut y = x + 3;', 'pub fn f3(x: u64) -> u64 {\n    mut y = x + 30;'));
+  writeFileSync(bigPath, readFileSync(bigPath, 'utf8').replace('pub fn f3(x: u64) -> u64 {\n    mut y := x + 3;', 'pub fn f3(x: u64) -> u64 {\n    mut y := x + 30;'));
   const bodyOnly = build(['--cache', '-o', output], { measure: true });
   assert.equal(bodyOnly.status, 0, `the body-only edit failed\n${bodyOnly.output}`);
   assert.deepEqual(bodyOnly.line.names, ['big'], `a body-only edit must rerun one module:\n${bodyOnly.output}`);
@@ -948,17 +948,17 @@ fn mk${i}(a: u64, b: u64) -> Rec${i} {
     return Rec${i} { a: a, b: b, name: "r${i}" };
 }
 pub fn work${i}(v: &u64[], k: u64) -> u64 {
-    mut total = 0;
+    mut total := 0;
     for i in v.len() {
         x := v[i];
         if x % 2 == 0 {
-            total = wrapping_add(total, x * k % 1000);
+            total = total.wrap_add(x * k % 1000);
         } else {
-            total = wrapping_add(total, x % 7);
+            total = total.wrap_add(x % 7);
         }
     }
     r := same(mk${i}(same(total, 1), k), 2);
-    mut out = r.a % 100000;
+    mut out := r.a % 100000;
     while out > 1000 {
         out = out / 3;
     }
@@ -1011,11 +1011,11 @@ function proveIndependentUnits(count) {
   };
   const cases = [];
   // The line count stays, the label count does not: one more branch in an early body.
-  cases.push(edited('an edit that keeps the line count', 'pub fn work5(v: &u64[], k: u64) -> u64 {\n    mut total = 0;', 'pub fn work5(v: &u64[], k: u64) -> u64 {\n    mut total = 0; if k > 100 { total = 1; }'));
+  cases.push(edited('an edit that keeps the line count', 'pub fn work5(v: &u64[], k: u64) -> u64 {\n    mut total := 0;', 'pub fn work5(v: &u64[], k: u64) -> u64 {\n    mut total := 0; if k > 100 { total = 1; }'));
   // Three more lines and a loop: every later body starts three lines further down.
-  cases.push(edited('an edit that adds lines', 'pub fn work9(v: &u64[], k: u64) -> u64 {\n    mut total = 0;', 'pub fn work9(v: &u64[], k: u64) -> u64 {\n    mut total = 0;\n    mut extra = k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = wrapping_add(total, extra);'));
+  cases.push(edited('an edit that adds lines', 'pub fn work9(v: &u64[], k: u64) -> u64 {\n    mut total := 0;', 'pub fn work9(v: &u64[], k: u64) -> u64 {\n    mut total := 0;\n    mut extra := k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = total.wrap_add(extra);'));
   // And the lines go away again: the bodies after it move back up.
-  cases.push(edited('an edit that removes lines', '    mut extra = k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = wrapping_add(total, extra);', '    total = wrapping_add(total, k);'));
+  cases.push(edited('an edit that removes lines', '    mut extra := k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = total.wrap_add(extra);', '    total = total.wrap_add(k);'));
   write(3);
   return { cold, cases, bodies };
 }
@@ -1204,7 +1204,7 @@ function proveAdapter() {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, 'src'), { recursive: true });
   writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "adapt"\nversion = "0.1.0"\n');
-  const lib = other => `module adapt;\n\nstruct Pair {\n    a: u64,\n    b: u64\n}\nfn body(p: Pair, unused: u64) -> u64 {\n    return p.a + p.b;\n}\n// A task whose item is a record: the runtime runs it through an adapter that unboxes the item.\nfn work<s>(scope: (&s Scope<u64>), unused: u64) -> u64 {\n    handle := spawn(scope, Pair { a: 15, b: 25 }, body);\n    return join(handle);\n}\npub fn run() -> u64 {\n    return task_scope(2, work);\n}\npub fn other() -> u64 {\n    return ${other};\n}\n`;
+  const lib = other => `module adapt;\n\nstruct Pair {\n    a: u64,\n    b: u64\n}\nfn body(p: Pair, unused: u64) -> u64 {\n    return p.a + p.b;\n}\n// A task whose item is a record: the runtime runs it through an adapter that unboxes the item.\nfn work<s>(scope: &s Scope<u64>, unused: u64) -> u64 {\n    handle := scope.spawn(Pair { a: 15, b: 25 }, body);\n    return handle.join();\n}\npub fn run() -> u64 {\n    return task_scope(2, work);\n}\npub fn other() -> u64 {\n    return ${other};\n}\n`;
   writeFileSync(join(dir, 'src/adapt.grl'), lib('1'));
   writeFileSync(join(dir, 'src/main.grl'), 'use adapt;\n\nfn main() {\n    println(adapt::run() + adapt::other());\n}\n');
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
@@ -1242,7 +1242,7 @@ function proveGc() {
   writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "gc"\nversion = "0.1.0"\n');
   const lib = k => {
     const fns = [];
-    for (let i = 0; i < 40; i += 1) fns.push(`pub fn f${i}(x: u64) -> u64 {\n    mut y = x + ${i === 7 ? k : i};\n    while y > 100 {\n        y = y / 3;\n    }\n    return y;\n}\n`);
+    for (let i = 0; i < 40; i += 1) fns.push(`pub fn f${i}(x: u64) -> u64 {\n    mut y := x + ${i === 7 ? k : i};\n    while y > 100 {\n        y = y / 3;\n    }\n    return y;\n}\n`);
     return `module work;\n\n${fns.join('\n')}`;
   };
   writeFileSync(join(dir, 'src/work.grl'), lib(0));
@@ -1374,7 +1374,7 @@ function proveComptimeValues() {
   const source = (step, extra) => `static A: u64 = @fa();
 static B: u64 = @fb();
 fn fa() -> u64 {
-    mut t = 0;
+    mut t := 0;
     for i in 10 {
         t += i * ${step};
     }
@@ -1428,7 +1428,7 @@ function proveCheckNeedsNoCc() {
   assert.equal(checked.status, 0, `grail check with no working cc: ${checked.stdout}${checked.stderr}`);
   assert.ok(!`${checked.stdout}${checked.stderr}`.includes('cc was called'), 'grail check called cc');
   const bad = join(dir, 'bad.grl');
-  writeFileSync(bad, 'LIMIT := boom();\nfn boom() -> u64 {\n    mut x: u8 = 250;\n    x += 10;\n    return u64(x);\n}\nfn main() -> u64 {\n    return LIMIT;\n}\n');
+  writeFileSync(bad, 'LIMIT := boom();\nfn boom() -> u64 {\n    mut x: u8 = 250;\n    x += 10;\n    return x.u64();\n}\nfn main() -> u64 {\n    return LIMIT;\n}\n');
   const verdicts = ['check', 'build'].map(command => {
     rmSync(join(dir, '.work'), { recursive: true, force: true });
     const run = spawnSync(compiler, [command, bad], { cwd: dir, encoding: 'utf8', env, timeout: 600_000 });

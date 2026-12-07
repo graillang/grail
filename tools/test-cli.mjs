@@ -248,7 +248,7 @@ writeFileSync(join(clink, 'src/main.grl'), [
   'extern "C" lib "add.o" fn c_add3(a: i64, b: i64, c: i64) -> i64;',
   'fn main() {',
   '    unsafe {',
-  '        println(strlen(cstr("seven!!\\0")) + c_add3(1, 2, 3));',
+  '        println(strlen("seven!!\\0".cstr()) + c_add3(1, 2, 3));',
   '    }',
   '}',
   '',
@@ -514,8 +514,8 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.match(words.stdout + words.stderr, /grail: cache: /, 'a mention in a comment or a string leaves the build per module'); checks++;
   // Three modules and a claim in the last: util <- mid <- main. The claim reaches util through mid,
   // and the runtime through util (an overflow check), and is proved without one whole-program run.
-  writeFileSync(join(dir, 'util.grl'), 'module util;\npub fn add(a: u64, b: u64) -> u64 {\n    return a + b;\n}\npub fn grow(v: &mut u64[]) {\n    v.push(1);\n    return ();\n}\n');
-  writeFileSync(join(dir, 'mid.grl'), 'module mid;\nuse util;\npub fn sum3(a: u64, b: u64, c: u64) -> u64 {\n    return util::add(util::add(a, b), c);\n}\npub fn push_one(v: &mut u64[]) {\n    util::grow(v);\n    return ();\n}\n');
+  writeFileSync(join(dir, 'util.grl'), 'module util;\npub fn add(a: u64, b: u64) -> u64 {\n    return a + b;\n}\npub fn grow(v: &mut u64[]) {\n    v.push(1);\n    return;\n}\n');
+  writeFileSync(join(dir, 'mid.grl'), 'module mid;\nuse util;\npub fn sum3(a: u64, b: u64, c: u64) -> u64 {\n    return util::add(util::add(a, b), c);\n}\npub fn push_one(v: &mut u64[]) {\n    util::grow(v);\n    return;\n}\n');
   writeFileSync(join(dir, 'claim.grl'), 'use mid;\n@no_alloc\nfn quiet(x: u64) -> u64 {\n    return mid::sum3(x, 1, 2);\n}\nfn main() {\n    println(quiet(4));\n}\n');
   const claim = build('claim.grl');
   assert.equal(claim.status, 0, claim.stdout + claim.stderr);
@@ -530,7 +530,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.match(again.stdout + again.stderr, /grail: cache: \d+ hit, 0 miss/, 'the claiming program is up to date from the store'); checks++;
   // The same claim over a callee that allocates two modules away: refused per module with the chain
   // the whole-program build names.
-  writeFileSync(join(dir, 'loud.grl'), 'use mid;\n@no_alloc\nfn loud(v: &mut u64[]) {\n    mid::push_one(v);\n    return ();\n}\nfn main() {\n    mut v = u64[];\n    loud(&mut v);\n    println(v.len());\n}\n');
+  writeFileSync(join(dir, 'loud.grl'), 'use mid;\n@no_alloc\nfn loud(v: &mut u64[]) {\n    mid::push_one(v);\n    return;\n}\nfn main() {\n    mut v := u64[];\n    loud(&mut v);\n    println(v.len());\n}\n');
   const per = build('loud.grl');
   const whole = build('loud.grl', ['--whole-program']);
   assert.equal(per.status, 1, 'an allocating callee in another module refuses the claim');
@@ -540,7 +540,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.equal(first(per), first(whole), 'the per-module refusal names the chain the whole-program one does'); checks++;
   // A `dyn` value of an interface another module declares public: its implementations are not this
   // run's to see, so a claim over its drop is refused with that reason, per module and whole-program.
-  writeFileSync(join(dir, 'speak.grl'), 'module speak;\npub interface Speak {\n    fn speak(self: &Self) -> u64;\n}\npub struct Quiet { tag: u64 }\nimpl Speak for Quiet {\n    fn speak(self: &Quiet) -> u64 {\n        return self.tag;\n    }\n}\npub fn quiet(t: u64) -> dyn Speak {\n    return Quiet { tag: t };\n}\n');
+  writeFileSync(join(dir, 'speak.grl'), 'module speak;\npub interface Speak {\n    fn speak(&self) -> u64;\n}\npub struct Quiet { pub tag: u64 }\nimpl Speak for Quiet {\n    fn speak(&self) -> u64 {\n        return self.tag;\n    }\n}\npub fn quiet(t: u64) -> dyn Speak {\n    return Quiet { tag: t };\n}\n');
   writeFileSync(join(dir, 'sink.grl'), 'use speak;\n@no_alloc\nfn sink(s: dyn speak::Speak) -> u64 {\n    return 0;\n}\nfn main() {\n    println(sink(speak::quiet(3)));\n}\n');
   for (const extra of [[], ['--whole-program']]) {
     const dyn = build('sink.grl', extra);
@@ -563,7 +563,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
     assert.equal(r.status, 0, `grail check of a program using \`${name}\` failed\n${r.stdout}${r.stderr}`);
   }
   checks++;
-  writeFileSync(join(dir, 'claim_loop.grl'), '@no_alloc\nfn total(v: &u64[]) -> u64 {\n    mut t = 0;\n    for x in v {\n        t = wrapping_add(t, *x);\n    }\n    return t;\n}\nfn main() {\n    v := u64[1, 2];\n    println(total(&v));\n}\n');
+  writeFileSync(join(dir, 'claim_loop.grl'), '@no_alloc\nfn total(v: &u64[]) -> u64 {\n    mut t := 0;\n    for x in v {\n        t = t.wrap_add(x.*);\n    }\n    return t;\n}\nfn main() {\n    v := u64[1, 2];\n    println(total(&v));\n}\n');
   const loop = check('claim_loop.grl');
   assert.equal(loop.status, 0, `grail check of a claimed loop over a borrowed vector failed\n${loop.stdout}${loop.stderr}`); checks++;
 }
@@ -576,7 +576,7 @@ if (process.platform === 'linux') {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   let big = 'module big;\n';
-  for (let i = 0; i < 3000; i++) big += `pub fn f${i}(x: u64) -> u64 {\n    mut t = x;\n    for k in 10 {\n        t = wrapping_add(t, k * ${i});\n    }\n    return t;\n}\n`;
+  for (let i = 0; i < 3000; i++) big += `pub fn f${i}(x: u64) -> u64 {\n    mut t := x;\n    for k in 10 {\n        t = t.wrap_add(k * ${i});\n    }\n    return t;\n}\n`;
   mkdirSync(join(dir, 'src'));
   writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "orphans"\nversion = "0.1.0"\n');
   writeFileSync(join(dir, 'src/big.grl'), big);
@@ -860,8 +860,8 @@ witness settlement_reachable(s: &Escrow) -> bool {
     lines.push(`    if i == ${k} { ${decls} return v${k}_0.x + v${k}_29.x; }`);
   }
   lines.push('    mut acc: f64 = 0.0;');
-  lines.push('    for n in 8 { acc = acc + f64(n) * 1.25 + 0.5; }');
-  lines.push('    return u64(acc);');
+  lines.push('    for n in 8 { acc = acc + n.f64() * 1.25 + 0.5; }');
+  lines.push('    return acc.u64();');
   lines.push('}', 'fn main() { println("{} {} {}", pick(0), pick(44), pick(99)); }', '');
   writeFileSync(join(dir, 'repro.grl'), lines.join('\n'));
   const t0 = Date.now();

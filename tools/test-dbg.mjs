@@ -336,7 +336,7 @@ fn bump(c: &mut Counter, delta: u64) -> u64 {
     return c.val;
 }
 fn main() -> u64 {
-    mut c = Counter { val: 10 };
+    mut c := Counter { val: 10 };
     a := bump(&mut c, 5);
     b := bump(&mut c, 20);
     println(a + b);

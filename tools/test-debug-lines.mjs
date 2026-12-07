@@ -111,7 +111,7 @@ try {
   const source = join(work, 'main.grl');
   writeFileSync(
     source,
-    'fn add(left: i64, right: i64) -> i64 {\n    return left + right;\n}\nfn main() {\n    mut total = add(2, 3);\n    println(total);\n}\n',
+    'fn add(left: i64, right: i64) -> i64 {\n    return left + right;\n}\nfn main() {\n    mut total := add(2, 3);\n    println(total);\n}\n',
   );
   const runtime = join(root, 'compiler/runtime.grl');
   const osLinux = join(root, 'compiler/os-linux.grl');
@@ -302,7 +302,7 @@ try {
   // CodeView symbols: each function an S_GPROC32 with an S_FRAMEPROC and its typed locals as
   // S_REGREL32 records at negative rbp offsets (llvm-pdbutil prints the int32 offset unsigned).
   const typed = join(work, 'typed.grl');
-  writeFileSync(typed, 'fn add(left: i64, right: i64) -> i64 {\n    return left + right;\n}\nfn main() {\n    mut total = add(2, 3);\n    mut ratio: f64 = 1.5;\n    mut done = true;\n    mut small: u8 = 7;\n    println(total);\n}\n');
+  writeFileSync(typed, 'fn add(left: i64, right: i64) -> i64 {\n    return left + right;\n}\nfn main() {\n    mut total := add(2, 3);\n    mut ratio: f64 = 1.5;\n    mut done := true;\n    mut small: u8 = 7;\n    println(total);\n}\n');
   const typedWin = compileProgram(compiler, [typed], join(work, 'windows-typed'), { debug: true });
   const symbols = ok(['llvm-pdbutil', 'dump', '--symbols', typedWin.pdb]).stdout;
   const procedure = name => {

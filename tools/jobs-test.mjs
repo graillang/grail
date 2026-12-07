@@ -66,7 +66,7 @@ writeFileSync(join(project, 'grail.toml'), '[package]\nname = "jobs"\nversion = 
 const uses = [];
 for (let m = 0; m < 16; m++) {
   const fns = [];
-  for (let f = 0; f < 40; f++) fns.push(`pub fn f${f}(x: u64) -> u64 {\n    mut y = x + ${f};\n    while y > 100 {\n        y = y / 3;\n    }\n    return y + ${m};\n}\n`);
+  for (let f = 0; f < 40; f++) fns.push(`pub fn f${f}(x: u64) -> u64 {\n    mut y := x + ${f};\n    while y > 100 {\n        y = y / 3;\n    }\n    return y + ${m};\n}\n`);
   writeFileSync(join(project, `src/m${m}.grl`), `module m${m};\n\n${fns.join('\n')}`);
   uses.push(`m${m}`);
 }

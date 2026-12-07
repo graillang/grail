@@ -28,16 +28,16 @@ const ok = (name, condition, detail = '') => {
 
 const source = join(work, 'loop.grl');
 writeFileSync(source, `fn collatz(seed: u64, rounds: u64) -> u64 {
-    mut x = seed;
-    mut steps = 0;
-    mut i = 0;
+    mut x := seed;
+    mut steps := 0;
+    mut i := 0;
     while i < rounds {
         if x % 2 == 0 {
             x = x / 2;
         } else {
-            x = wrapping_add(wrapping_mul(x, 3), 1);
+            x = x.wrap_mul(3).wrap_add(1);
         }
-        steps = wrapping_add(steps, x % 7);
+        steps = steps.wrap_add(x % 7);
         i += 1;
     }
     return steps;
@@ -74,19 +74,19 @@ ok('no comparison is materialised as a byte and tested again', !loop.some(line =
 // Float temporaries live in SSE registers (optimize.grl `xmm_choose`): an `f64` scale-and-add loop
 // keeps every float in xmm8..xmm14 and touches the frame for none of them.
 const floatSource = join(work, 'xform.grl');
-writeFileSync(floatSource, `fn scale_add(x: (&mut [f64]), y: (&[f64]), a: f64) -> unit {
+writeFileSync(floatSource, `fn scale_add(x: &mut [f64], y: &[f64], a: f64) {
     n := x.len();
-    mut i = 0;
+    mut i := 0;
     while i < n {
         x[i] = x[i] * a + y[i];
         i += 1;
     }
 }
 fn main() {
-    mut x = f64[];
-    mut y = f64[];
+    mut x := f64[];
+    mut y := f64[];
     for i in 1000 {
-        x.push(f64(i));
+        x.push(i.f64());
         y.push(0.5);
     }
     for pass in 3 {
@@ -118,7 +118,7 @@ ok('no float goes through the frame inside the float loop', floop.length !== 0 &
 const frameSource = join(work, 'frame.grl');
 writeFileSync(frameSource, `unsafe module runtime;
 fn frame() -> u64 {
-    mut here = 0;
+    mut here := 0;
     p := &mut here;
     return p;
 }

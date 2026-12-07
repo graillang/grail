@@ -57,7 +57,7 @@ const libSystem = new Set([
 ]);
 const programs = [
   { name: 'hello', source: 'fn main() {\n    println("Hello, macOS!");\n}\n', literal: true },
-  { name: 'numbers', source: 'fn main() {\n    mut total = 0;\n    for i in 5 {\n        total += i * i;\n    }\n    println(total);\n}\n', literal: false },
+  { name: 'numbers', source: 'fn main() {\n    mut total := 0;\n    for i in 5 {\n        total += i * i;\n    }\n    println(total);\n}\n', literal: false },
 ];
 const cputypes = { 'macos-x86_64': 'X86_64', 'macos-aarch64': 'ARM64' };
 const files = { 'macos-x86_64': 'x86_64', 'macos-aarch64': 'arm64' };

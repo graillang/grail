@@ -35,23 +35,23 @@ writeFileSync(source, `struct Shared {
     data: Atomic<u64>,
     count: Atomic<u64>
 }
-fn reader<a>(s: (&a Shared)) -> u64 {
+fn reader<a>(s: &a Shared) -> u64 {
     while s.flag.load_acquire() == 0 {}
     return s.data.load_relaxed();
 }
-fn reread<a, b>(s: (&a Shared), cell: (&b u64)) -> u64 {
-    before := load(cell);
+fn reread<a, b>(s: &a Shared, cell: &b u64) -> u64 {
+    before := cell.*;
     while s.flag.load_acquire() == 0 {}
-    return before + load(cell);
+    return before + cell.*;
 }
-fn twice<a>(s: (&a Shared)) -> u64 {
+fn twice<a>(s: &a Shared) -> u64 {
     return s.count.load_relaxed() + s.count.load_relaxed();
 }
-fn store_twice<a>(s: (&a Shared)) -> unit {
+fn store_twice<a>(s: &a Shared) {
     s.count.store_relaxed(1);
     s.count.store_relaxed(2);
 }
-fn store_then_load<a>(s: (&a Shared)) -> u64 {
+fn store_then_load<a>(s: &a Shared) -> u64 {
     s.count.store_relaxed(5);
     return s.count.load_relaxed();
 }
