@@ -28139,7 +28139,19 @@ fn ct_int_conversion<a>(name: &a [u8]) -> u64 {
     }
     return 0;
 }
+// An operand and its postfix integer casts (`200.u8()`, `(x + 1).i32()`), which bind tighter than a
+// prefix operator: `~0x0F.u8()` is `~(0x0F.u8())`.
 fn ct_primary<a>(c: &a mut C) -> CVal {
+    mut left := ct_operand(&mut c);
+    while is(&mut c, ".") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, "(") && is_at(&mut c, c.pos + 3, ")")
+        && (ct_int_conversion(tok_text(&mut c, c.pos + 1)) != 0) && (left.ty != ct_tag_ty())
+        && ((left.ty == 0) || (ty_kind(&mut c, left.ty) != 39)) {
+        conv_name := tok_text(&mut c, c.pos + 1);
+        left = ct_int_convert(&mut c, left, conv_name);
+    }
+    return left;
+}
+fn ct_operand<a>(c: &a mut C) -> CVal {
     here := c.pos;
     k := kind(&mut c);
     bt := bool_type(&mut c);
@@ -28599,12 +28611,6 @@ fn ct_int_convert<a, b>(c: &a mut C, inner: CVal, conv_name: &b [u8]) -> CVal {
 }
 fn ct_expr<a>(c: &a mut C, min: u64) -> CVal {
     mut left := ct_primary(&mut c);
-    while is(&mut c, ".") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, "(") && is_at(&mut c, c.pos + 3, ")")
-        && (ct_int_conversion(tok_text(&mut c, c.pos + 1)) != 0) && (left.ty != ct_tag_ty())
-        && ((left.ty == 0) || (ty_kind(&mut c, left.ty) != 39)) {
-        conv_name := tok_text(&mut c, c.pos + 1);
-        left = ct_int_convert(&mut c, left, conv_name);
-    }
     bt := bool_type(&mut c);
     while true {
         mut k := kind(&mut c);
@@ -40557,7 +40563,8 @@ fn coerce_view<a>(c: &a mut C, v: Val, formal: u64) -> Val {
         }
         x := deref(&mut c, v);
         mut vty := view_like(&mut c, formal, mode);
-        if ik != 4 {
+        // `&&str` for a `&str` stays text; other bytes views are plain `&[u8]`.
+        if (ik != 4) && !is_str(&mut c, inner) {
             vty = intern_full(&mut c, 5, 0, mode, u64[]);
         }
         slot := view_of(&mut c, x.t);
@@ -51560,6 +51567,44 @@ fn closure_params_close<a>(c: &a mut C, fn_form: bool) -> bool {
     }
     return eat(&mut c, "|");
 }
+// At `(`: whether `([N]T)[` follows - a fixed-array type in parentheses heading a sequence literal,
+// rather than a parenthesised array expression (`([a, b])`).
+fn paren_array_literal_ahead<a>(c: &a mut C) -> bool {
+    mut i := c.pos + 2;
+    mut depth := 0;
+    while (kind_at(&mut c, i) != 0) && ((depth != 0) || (kind_at(&mut c, i) != 93)) {
+        k := kind_at(&mut c, i);
+        if (k == 91) || (k == 40) {
+            depth += 1;
+        } else if (k == 93) || (k == 41) {
+            depth -= 1;
+        } else if (depth == 0) && ((k == 44) || (k == 59) || (k == 58)) {
+            return false;
+        }
+        i += 1;
+    }
+    if kind_at(&mut c, i) != 93 {
+        return false;
+    }
+    if !array_element_after(&mut c, i + 1) || (kind_at(&mut c, i + 1) == 2) {
+        return false;
+    }
+    mut q := c.pos;
+    depth = 0;
+    while kind_at(&mut c, q) != 0 {
+        k := kind_at(&mut c, q);
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            depth -= 1;
+            if depth == 0 {
+                return (k == 41) && (kind_at(&mut c, q + 1) == 91);
+            }
+        }
+        q += 1;
+    }
+    return false;
+}
 // Whether a closure literal starts at token `i`: `|..|` or `||`.
 fn closure_at<a>(c: &a mut C, i: u64) -> bool {
     k := kind_at(&mut c, i);
@@ -55065,6 +55110,11 @@ fn place_replace<a>(c: &a mut C, input: u64, inty: u64, xty: u64) -> Val {
             }
         }
     }
+    // A narrow element's address (`v[i]` of an `i32[]`, read as a `&mut` for this call) is 4-byte
+    // storage: it is tagged, as `&mut v[i]` is, so the exchange reads and writes it at its width.
+    if ty_kind(&mut c, inty) == 7 {
+        tag_narrow_borrow(&mut c, input);
+    }
     a := method_receiver(&mut c, input, inty, xty, reference_type(&mut c, xty, 1));
     if c.raw == 0 {
         // The write would discard the value the argument named, so the place itself is refused.
@@ -58131,6 +58181,45 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
     }
     if (k == 42) || (k == 267) {
         fail(&mut c, "prefix dereference `*r` was removed in 0.4.0: write `r.*`");
+    }
+    if (k == 281) && (kind_at(&mut c, c.pos + 1) == 281) {
+        // `r.*.*` for `r: &&T` (what `filter` hands its predicate over reference items): the inner
+        // reference is only passed through, never kept, so it needs no loan of its own.
+        advance(&mut c);
+        advance(&mut c);
+        r := expr(&mut c, 11);
+        // A raw pointer at either level is read through (`pp.*.*` for `pp: *mut *mut T`, or `r.*.*` for
+        // `r: &*T`): each `*` is the one it would be alone.
+        if ty_kind(&mut c, r.ty) == 34 {
+            inner := pointer_deref(&mut c, r);
+            if ty_kind(&mut c, inner.ty) == 34 {
+                return pointer_deref(&mut c, inner);
+            }
+            return deref_value(&mut c, inner);
+        }
+        if (ty_kind(&mut c, r.ty) == 7) && (ty_kind(&mut c, ty_arg(&mut c, r.ty)) == 34) {
+            return pointer_deref(&mut c, deref_value(&mut c, r));
+        }
+        observe(&mut c, r.t);
+        if ty_kind(&mut c, r.ty) != 7 {
+            fail(&mut c, "`.*` requires a typed reference");
+        }
+        inner := ty_arg(&mut c, r.ty);
+        if (ty_kind(&mut c, inner) != 7) || (ty_mode(&mut c, inner) != 0) {
+            fail(&mut c, "`.*.*` needs a reference to a shared reference");
+        }
+        n := ref_load(&mut c, r.t, inner);
+        release_temporary(&mut c, r.t);
+        target := ty_arg(&mut c, inner);
+        if needs_drop(&mut c, target) {
+            fail(&mut c, "cannot copy an owned value out of a reference; use `.replace(v)`");
+        }
+        k2 := ty_kind(&mut c, target);
+        if (k2 == 5) || (k2 == 27) || (k2 == 7) {
+            fail(&mut c, "`.*.*` copies a plain value; borrow views and references through one level");
+        }
+        m := ref_load(&mut c, n, target);
+        return val(m, target);
     }
     if k == 94 {
         // `^expr`: a new box holding the value; postfix accessors bind tighter (`^n.f` boxes `n.f`).
@@ -61262,6 +61351,10 @@ fn expr_expected<a>(c: &a mut C, min: u64, expected: u64) -> Val {
         after_open := c.pos + 1;
         if is(&mut c, "(") && is_at(&mut c, after_open, "dyn") && ((kind_at(&mut c, after_open + 1) == 1) || (kind_at(&mut c, after_open + 1) == 60)) {
             // `(dyn I)[...]`: the parenthesised spelling of the same literal.
+            ty := parse_type_base(&mut c);
+            first = finish_type_literal(&mut c, ty);
+        } else if is(&mut c, "(") && is_at(&mut c, after_open, "[") && paren_array_literal_ahead(&mut c) {
+            // `([4]f32)[]` / `([3]u32)[a, b]`: a vector of fixed arrays, its element type in parentheses.
             ty := parse_type_base(&mut c);
             first = finish_type_literal(&mut c, ty);
         } else if is(&mut c, "(") && is_at(&mut c, after_open, "[") {

@@ -169,7 +169,15 @@ writeFileSync(join(work, 'bad.grl'), 'fn main() {\n    x := 1;\n    x = 2;\n}\n'
 const badCheck = run(['check', 'bad.grl'], work, false);
 assert.equal(badCheck.status, 1, 'grail check must fail on an error'); assert.match(badCheck.stdout, /assignment requires mut/); assert.match(badCheck.stdout, /\|\s+\^/);
 assert.match(run(['check', 'args.grl']).stdout, /^ok/m);
-checks += 10;
+// `grail check` reads `--module-root` as `grail build` does, every one of them.
+mkdirSync(join(work, 'roots/a'), { recursive: true }); mkdirSync(join(work, 'roots/b'), { recursive: true });
+writeFileSync(join(work, 'roots/a/alpha.grl'), 'module alpha;\npub fn one() -> u64 {\n    return 1;\n}\n');
+writeFileSync(join(work, 'roots/b/beta.grl'), 'module beta;\npub fn two() -> u64 {\n    return 2;\n}\n');
+mkdirSync(join(work, 'roots/app'), { recursive: true });
+writeFileSync(join(work, 'roots/app/main.grl'), 'use alpha;\nuse beta;\nfn main() -> u64 {\n    return alpha::one() + beta::two();\n}\n');
+assert.match(run(['check', '--module-root', join(work, 'roots/a'), '--module-root', join(work, 'roots/b'), 'main.grl'], join(work, 'roots/app')).stdout, /^ok/m, 'grail check finds modules under every --module-root');
+assert.notEqual(run(['check', 'main.grl'], join(work, 'roots/app'), false).status, 0, 'without the roots the modules are not found');
+checks += 12;
 
 // 3b. `grail doc`: the standard library documents itself, the same sources produce byte-identical
 // pages, and a doc body links the declarations it names.
