@@ -11,6 +11,9 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { root, buildCompiler, compileProgram } from './native.mjs';
 
+// The loop is read from the `.ll.o` a real compile writes; a build-cache hit copies only the
+// executable and its `.ll`, which would leave that object stale or missing.
+process.env.GRAIL_NO_BUILD_CACHE = '1';
 const at = process.argv.indexOf('--compiler');
 const compiler = at === -1 ? buildCompiler() : process.argv[at + 1];
 const work = join(root, '.work/test-simd');
