@@ -18610,7 +18610,9 @@ fn record_pattern_ahead<a>(c: &a mut C) -> bool {
 fn record_destructure<a>(c: &a mut C) {
     expect(&mut c, "{");
     mut names := u8[][];
+    mut name_at := u64[];
     while true {
+        name_at.push(c.pos);
         names.push(ident(&mut c));
         if eat(&mut c, "}") {
             break;
@@ -18634,6 +18636,7 @@ fn record_destructure<a>(c: &a mut C) {
         if idx == 0 {
             fail_unknown_field(&mut c, names[i]);
         }
+        check_field_access(&mut c, d, idx - 1, name_at[i], "match");
         for j in i {
             if same(names[j], names[i]) {
                 mut msg := u8[];
@@ -39468,6 +39471,7 @@ fn field_path<a>(c: &a mut C, id: u64, lty: u64, address: u64) -> Val {
             break;
         }
         advance(&mut c);
+        field_at := c.pos;
         f := member_name(&mut c);
         if ty_kind(&mut c, ty) == 7 {
             via = 1;
@@ -39524,6 +39528,11 @@ fn field_path<a>(c: &a mut C, id: u64, lty: u64, address: u64) -> Val {
             fail(&mut c, "enum payload requires match or unwrap");
         }
         k := find_field(&mut c, d, f);
+        if address >= 2 {
+            check_field_access(&mut c, d, k, field_at, "write");
+        } else {
+            check_field_access(&mut c, d, k, field_at, "read");
+        }
         fty := field_type(&mut c, base.ty, k);
         last := (kind(&mut c) != 46) && (address != 0);
         // `address` 1 and 2 ask for a reference to the field, 3 for the place an assignment
@@ -41658,6 +41667,55 @@ fn record<a>(c: &a mut C, d: u64, explicit: u64) -> Val {
 // value (an integer, float, bool or plain record); a field that owns storage is written out.
 // `..` omits field `k` of record `d`: it must be one the literal could have written - a private field
 // of another module's struct cannot be filled from outside it (grail-0.4.0-spec.md, 1.5).
+// Whether field `k` of record `d` may be named from the module being compiled (grail-0.4.0-spec.md,
+// 1.5): always in its own module, `pub` everywhere, `pub(crate)` within its crate (as an item's
+// `pub(crate)` is, require_visible_level), and a private field nowhere else. `what` says what the
+// refused use was: read, write, build, match. Enum variants, tuples, closures and the compiler's
+// own records (a module starting with `.`) are not structs with field privacy.
+fn check_field_access<a, b>(c: &a mut C, d: u64, k: u64, at: u64, what: &b [u8]) {
+    if (c.vis_off != 0) || (c.raw != 0) || (c.decls[d].is_enum != 0) || (c.decls[d].is_distinct != 0) {
+        return;
+    }
+    dmod := c.decls[d].module.copy();
+    if (dmod.len() == 0) || (dmod[0] == 46) {
+        return;
+    }
+    level := c.fields[c.decls[d].first + k].vis;
+    if level == 1 {
+        return;
+    }
+    here := module_copy(&mut c);
+    if same(here, dmod) || same(here, "runtime") || same(dmod, "runtime") {
+        return;
+    }
+    if (c.probe_mode != 0) && same(here, "grail_probe") {
+        return;
+    }
+    if (level == 2) && same_crate(&c, here, dmod) {
+        return;
+    }
+    mut msg := copy_bytes("cannot ");
+    push_bytes(&mut msg, what);
+    if level == 2 {
+        push_bytes(&mut msg, " the `pub(crate)` field `");
+    } else {
+        push_bytes(&mut msg, " the private field `");
+    }
+    push_bytes(&mut msg, c.fields[c.decls[d].first + k].name);
+    push_bytes(&mut msg, "` of `");
+    push_bytes(&mut msg, dmod);
+    push_bytes(&mut msg, "::");
+    push_bytes(&mut msg, c.decls[d].name);
+    push_bytes(&mut msg, "` from module `");
+    push_bytes(&mut msg, here);
+    msg.push(96);
+    mut help := copy_bytes("declare the field `pub` in `");
+    push_bytes(&mut help, dmod);
+    push_bytes(&mut help, "` to use it from another module, or give that module a method that does");
+    diag_help(&mut c, help);
+    fail_at(&mut c, at, msg);
+    return;
+}
 fn init_fill_access<a>(c: &a mut C, d: u64, k: u64, at: u64) {
     dmod := c.decls[d].module.copy();
     here := module_copy(&mut c);
@@ -41928,6 +41986,7 @@ fn record_with<a>(c: &a mut C, d: u64, explicit: u64, update_base: Val, update_a
             }
             mut f := u8[];
             mut has_colon := true;
+            field_at := c.pos;
             if positional {
                 decimal(&mut f, index);
                 index += 1;
@@ -41937,6 +41996,7 @@ fn record_with<a>(c: &a mut C, d: u64, explicit: u64, update_base: Val, update_a
             }
             astart := c.pos;
             k := find_field(&mut c, d, f);
+            check_field_access(&mut c, d, k, field_at, "set");
             field := field_ty(&mut c, d, k);
             mut context := NO_TYPE;
             mut known := 1;
@@ -55904,6 +55964,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             // `rec.replace(v)`, `rec.cptr()`: a universal method, answered below.
         } else {
             field := find_field(&mut c, d, name);
+            check_field_access(&mut c, d, field, dot_at + 1, "read");
             ft := field_type(&mut c, xty, field);
             if ty_kind(&mut c, ft) != 12 {
                 fail(&mut c, "record field is not callable");
@@ -66251,12 +66312,14 @@ fn record_match<a>(c: &a mut C, sslot: u64, sty: u64, x: Val, byref: u64, refmod
             expect(&mut c, "}");
             break;
         }
+        field_at := c.pos;
         field := ident(&mut c);
         found := field_index(&mut c, d, field);
         if found == 0 {
             fail_unknown_field(&mut c, field);
         }
         k := found - 1;
+        check_field_access(&mut c, d, k, field_at, "match");
         for i in seen.len() {
             if seen[i] == k {
                 fail(&mut c, "duplicate field in a record pattern");
