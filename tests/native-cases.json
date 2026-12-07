@@ -22454,5 +22454,241 @@
     "source": "fn total(xs: &u64[]) -> usize {\n    mut n: usize = 0;\n    for i in xs.len() {\n        n += xs[i];\n    }\n    return n;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    s: usize = total(&v);\n    println(s);\n    i: isize = -2;\n    println(i.wrap_usize() == 18446744073709551614);\n    u: u32 = 9;\n    println(u.usize() + s);\n}\n",
     "stdout": "6\ntrue\n15\n",
     "note": "`usize` is back as the name of u64 (and `isize` of i64), so `.usize()` / `.isize()` name the types the casts produce"
+  },
+  {
+    "name": "v04-1d1-defer-lifo-interleaves-drops",
+    "source": "struct T { n: u64 }\nimpl Drop for T {\n    fn drop(self: &mut T) { println(self.n); }\n}\nfn f(x: u64) -> u64 {\n    a := T { n: 1 };\n    defer println(100);\n    b := T { n: 2 };\n    defer { println(200); }\n    c := T { n: 3 };\n    if x > 5 {\n        return x;\n    }\n    println(9);\n    0\n}\nfn main() {\n    println(f(1));\n    println(f(10));\n    {\n        d := T { n: 4 };\n        defer println(400);\n        e := T { n: 5 };\n    }\n    println(6);\n}\n",
+    "stdout": "9\n3\n200\n2\n100\n1\n0\n3\n200\n2\n100\n1\n10\n5\n400\n4\n6\n",
+    "note": "`defer` bodies run last-written first at the block's exit, each after the locals declared below it are dropped and before the ones above it (grail-0.4.0-spec.md, 3.1); an early `return` runs them too, after its value is made"
+  },
+  {
+    "name": "v04-1d1-defer-every-exit",
+    "source": "fn loops() {\n    'outer: for i in 3 {\n        defer println(i * 10);\n        for j in 3 {\n            defer println(1000 + j);\n            if j == 1 {\n                continue 'outer;\n            }\n            if i == 2 {\n                break 'outer;\n            }\n        }\n    }\n    mut k = 0;\n    while k < 3 {\n        k += 1;\n        defer println(500 + k);\n        if k == 2 {\n            continue;\n        }\n        println(k);\n    }\n    n := loop {\n        defer println(800);\n        break 5;\n    };\n    println(n);\n}\nfn find(xs: &u64[], k: u64) -> u64? {\n    for i, x in xs {\n        defer println(i);\n        if x.* == k {\n            return Some(i);\n        }\n    }\n    None\n}\nfn main() {\n    loops();\n    v := u64[4, 5, 6];\n    println(find(&v, 5) ?? 99);\n    f := |x: u64| -> u64 {\n        defer println(700);\n        x + 1\n    };\n    println(f(1));\n    s := {\n        defer println(600);\n        \"x\".text()\n    };\n    println(s);\n}\n",
+    "stdout": "1000\n1001\n0\n1000\n1001\n10\n1000\n20\n1\n501\n502\n3\n503\n800\n5\n0\n1\n1\n700\n2\n600\nx\n",
+    "note": "`continue 'outer`, `break 'outer`, `continue`, `break` with a value, an early `return` from a loop, a closure body and a block expression each run the defers of every scope they leave, innermost first; a block's value is made before its defers run"
+  },
+  {
+    "name": "v04-1d1-errdefer-on-error-exits",
+    "source": "error Bad { Nope }\nfn get(x: u64) -> Bad!u64 {\n    if x == 0 {\n        return Bad::Nope;\n    }\n    return x;\n}\nfn work(x: u64) -> Bad!u64 {\n    defer println(1);\n    errdefer println(2);\n    v := get(x)?;\n    errdefer { println(3); }\n    if v == 7 {\n        return Bad::Nope;\n    }\n    return v + 1;\n}\nfn pass(x: u64) -> Bad!u64 {\n    errdefer println(77);\n    defer println(78);\n    return get(x);\n}\nfn inferred(x: u64) -> !u64 {\n    errdefer println(66);\n    v := get(x)?;\n    return v;\n}\nfn optional(o: u64?) -> u64? {\n    errdefer println(55);\n    v := o?;\n    return Some(v + 1);\n}\nfn main() {\n    println(work(0) ?? 99);\n    println(work(5) ?? 99);\n    println(work(7) ?? 99);\n    println(pass(0) ?? 1);\n    println(pass(3) ?? 1);\n    println(inferred(0) ?? 2);\n    println(inferred(4) ?? 2);\n    println(optional(None) ?? 3);\n    println(optional(Some(8)) ?? 3);\n}\n",
+    "stdout": "2\n1\n99\n1\n6\n3\n2\n1\n99\n78\n77\n1\n78\n3\n66\n2\n4\n55\n3\n9\n",
+    "note": "`errdefer` runs on a `?` failure and on a returned error, never on a success: a `return` of a success value skips it, one of an error runs it, and `return get(x)` tests the returned result's tag (grail-0.4.0-spec.md, 3.1); `!T`, `E!T` and `T?` functions all have one"
+  },
+  {
+    "name": "v04-1d1-defer-sees-its-own-names",
+    "source": "fn main() {\n    x := 1;\n    defer println(x);\n    x := 2;\n    println(x);\n    v := u64[1, 2, 3];\n    r := &v;\n    {\n        defer println(r[0]);\n        println(r[1]);\n    }\n    {\n        y := 5;\n        defer {\n            z := y * 2;\n            println(z);\n        }\n        y := 7;\n        println(y);\n    }\n}\n",
+    "stdout": "2\n2\n1\n7\n10\n1\n",
+    "note": "a defer body reads the bindings visible where it was written: a later `x := 2` shadowing `x` is hidden from it, and a borrow it reads stays live until it runs"
+  },
+  {
+    "name": "v04-1d1-defer-keeps-borrow-alive",
+    "source": "fn main() {\n    mut v = u64[1, 2];\n    r := &v;\n    defer println(r[0]);\n    v.push(3);\n}\n",
+    "reject": true,
+    "diagnostic": "mutation conflicts with live borrow",
+    "note": "a borrow a defer body reads is in use until the scope exits, so `v.push` after the `defer` conflicts with it"
+  },
+  {
+    "name": "v04-1d1-defer-dead-scope-checked",
+    "source": "fn main() {\n    defer println(undefined_name);\n    panic(\"x\");\n}\n",
+    "reject": true,
+    "diagnostic": "undefined name",
+    "note": "a defer no exit reaches (its scope always diverges) is still compiled once, where nothing runs it, so its errors are reported"
+  },
+  {
+    "name": "v04-1d1-defer-return-refused",
+    "source": "fn f() -> u64 {\n    defer { return 1; }\n    return 2;\n}\nfn main() { println(f()); }\n",
+    "reject": true,
+    "diagnostic": "`return` cannot leave a `defer` body",
+    "note": "a defer body runs while its scope is exiting: it cannot `return`"
+  },
+  {
+    "name": "v04-1d1-defer-propagate-refused",
+    "source": "fn g() -> u64? { return None; }\nfn f() -> u64? {\n    defer { x := g()?; }\n    return Some(1);\n}\nfn main() { f(); }\n",
+    "reject": true,
+    "diagnostic": "`?` cannot leave a `defer` body",
+    "note": "`?` would leave a defer body early: refused"
+  },
+  {
+    "name": "v04-1d1-defer-break-refused",
+    "source": "fn main() {\n    for i in 3 {\n        defer { break; }\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "cannot leave a `defer` body",
+    "note": "a `break` out of a defer body to a loop outside it is refused; a loop inside the body may `break` (v04-1d1-defer-loop-inside)"
+  },
+  {
+    "name": "v04-1d1-defer-loop-inside",
+    "source": "fn main() {\n    defer {\n        for i in 3 {\n            if i == 1 {\n                break;\n            }\n            println(i);\n        }\n    }\n    println(9);\n}\n",
+    "stdout": "9\n0\n",
+    "note": "a loop written inside a defer body may `break` and `continue` within the body"
+  },
+  {
+    "name": "v04-1d1-errdefer-needs-error-result",
+    "source": "fn main() {\n    errdefer println(1);\n}\n",
+    "reject": true,
+    "diagnostic": "`errdefer` runs only when the function leaves with an error",
+    "note": "an `errdefer` in a function that cannot fail could never run: refused"
+  },
+  {
+    "name": "v04-1d1-errdefer-may-not-move-on-maybe-success",
+    "source": "error Bad { Nope }\nfn take(s: string) {}\nfn get(x: u64) -> Bad!u64 { if x == 0 { return Bad::Nope; } return x; }\nfn f(x: u64) -> Bad!u64 {\n    s := \"a\".text();\n    errdefer take(s);\n    return get(x);\n}\nfn main() { println(f(1) ?? 0); }\n",
+    "reject": true,
+    "diagnostic": "an `errdefer` body may not move a value",
+    "note": "at a `return` whose result may succeed the errdefer runs on one path only, so moving an owned value there is refused"
+  },
+  {
+    "name": "v04-1d1-errdefer-moves-on-propagation",
+    "source": "error Bad { Nope }\nfn take(s: string) { println(s); }\nfn get(x: u64) -> Bad!u64 { if x == 0 { return Bad::Nope; } return x; }\nfn f(x: u64) -> Bad!u64 {\n    s := \"a\".text();\n    errdefer take(s);\n    v := get(x)?;\n    take(s);\n    return v;\n}\nfn main() {\n    println(f(1) ?? 0);\n    println(f(0) ?? 0);\n}\n",
+    "stdout": "a\n1\na\n0\n",
+    "note": "an `errdefer` may move what the failure path owns: at `?` it takes `s`, and the success path, which skips it, moves `s` itself"
+  },
+  {
+    "name": "v04-1d1-defer-use-after-move",
+    "source": "fn take(s: string) {}\nfn main() {\n    s := \"a\".text();\n    defer println(s);\n    take(s);\n}\n",
+    "reject": true,
+    "diagnostic": "use of moved",
+    "note": "a defer body that reads a value moved before the scope exits is a use after move, reported at the exit"
+  },
+  {
+    "name": "v04-1d1-defer-keyword-reserved",
+    "source": "fn main() {\n    mut errdefer = 1;\n}\n",
+    "reject": true,
+    "diagnostic": "a keyword cannot name a binding",
+    "note": "`defer` and `errdefer` are keywords"
+  },
+  {
+    "name": "v04-1d1-coalesce-shapes",
+    "source": "error Bad { Nope }\nfn get(x: u64) -> Bad!u64 { if x == 0 { return Bad::Nope; } return x; }\nfn inferred(x: u64) -> !u64 { v := get(x)?; return v; }\nfn name(x: u64) -> string? { if x == 0 { return None; } return Some(\"n\".text()); }\nfn some(x: u64) -> u64? { if x == 0 { return None; } return Some(x); }\nfn main() {\n    println(some(0) ?? 1);\n    println(some(5) ?? 1);\n    println(get(0) ?? 7);\n    println(get(9) ?? 7);\n    println(inferred(0) ?? 8);\n    println(inferred(4) ?? 8);\n    s := name(0) ?? \"fallback\".text();\n    t := name(1) ?? \"fallback\".text();\n    println(s);\n    println(t);\n    o := some(3);\n    r := &o;\n    println(r ?? 9);\n    w := (some(0) ?? 2) + (some(5) ?? 2);\n    println(w);\n}\n",
+    "stdout": "1\n5\n7\n9\n8\n4\nfallback\nn\n3\n7\n",
+    "note": "`x ?? y` on `T?`, `E!T` and `!T` (grail-0.4.0-spec.md, 3.2): the payload of a success, else `y`; an owned payload and fallback are each dropped once (the leak check passes), and a borrowed `&T?` with a Copy payload reads it in place"
+  },
+  {
+    "name": "v04-1d1-coalesce-diverging-right-side",
+    "source": "error Bad { Nope }\nfn get(x: u64) -> Bad!u64 { if x == 0 { return Bad::Nope; } return x; }\nfn name(x: u64) -> string? { if x == 0 { return None; } return Some(\"n\".text()); }\nfn some(x: u64) -> u64? { if x == 0 { return None; } return Some(x); }\nfn early(o: u64?) -> u64 {\n    v := o ?? return 42;\n    return v + 1;\n}\nfn early_unit(o: u64?) {\n    v := o ?? return;\n    println(v);\n}\nfn res_early(x: u64) -> Bad!u64 {\n    v := get(x) ?? return Bad::Nope;\n    return v * 2;\n}\nfn with_defer(x: u64) -> u64 {\n    keep := \"k\".text();\n    defer println(1);\n    s := name(x) ?? return 5;\n    println(s);\n    return 6;\n}\nfn main() {\n    println(early(None));\n    println(early(Some(1)));\n    early_unit(None);\n    early_unit(Some(3));\n    println(res_early(0) ?? 100);\n    println(res_early(5) ?? 100);\n    println(with_defer(0));\n    println(with_defer(1));\n    mut sum = 0;\n    for i in 5 {\n        v := some(i) ?? continue;\n        sum += v;\n    }\n    println(sum);\n    mut n = 0;\n    loop {\n        v := some(4 - n) ?? break;\n        n += v - v + 1;\n    }\n    println(n);\n    'outer: for i in 3 {\n        for j in 3 {\n            v := some(1 - j) ?? break 'outer;\n            println(i * 10 + v);\n        }\n    }\n}\n",
+    "stdout": "42\n2\n3\n100\n10\n1\n5\nn\n1\n6\n10\n4\n1\n",
+    "note": "the right side of `??` may leave instead of giving a value: `return e`, a bare `return`, `continue`, `break` and `break 'label`, each running the defers of the scopes it leaves"
+  },
+  {
+    "name": "v04-1d1-coalesce-panic",
+    "source": "fn some(x: u64) -> u64? { if x == 0 { return None; } return Some(x); }\nfn main() {\n    a := some(4) ?? panic(\"never\");\n    println(a);\n    b := some(0) ?? panic(\"empty\");\n    println(b);\n}\n",
+    "stdout": "4\n",
+    "signal": "SIGABRT",
+    "note": "`?? panic(..)` aborts only when the left side has no value"
+  },
+  {
+    "name": "v04-1d1-coalesce-associativity-and-precedence",
+    "source": "fn some(x: u64) -> u64? { if x == 0 { return None; } return Some(x); }\nfn loud(x: u64) -> u64? {\n    println(x);\n    return some(x);\n}\nfn main() {\n    println(some(0) ?? some(0) ?? 3);\n    println(some(0) ?? some(4) ?? 3);\n    println(some(6) ?? loud(4) ?? 3);\n    println(some(0) ?? 0 == 0);\n    println(some(0) ?? 2 + 3);\n    println(some(1) ?? 2 + 3);\n    println(some(0) ?? 1 < 2 && true);\n}\n",
+    "stdout": "3\n4\n6\ntrue\n5\n1\ntrue\n",
+    "note": "`??` is right-associative and short-circuits (`a ?? b ?? c` is `a ?? (b ?? c)`, and `loud(4)` never runs when `some(6)` succeeds); it binds looser than arithmetic and like a comparison, so `a ?? 0 == 1` is `(a ?? 0) == 1`"
+  },
+  {
+    "name": "v04-1d1-coalesce-refusals",
+    "source": "fn main() {\n    x := 5 ?? 1;\n}\n",
+    "reject": true,
+    "diagnostic": "`??` needs `T?`, `!T` or `E!T` on its left",
+    "note": "`??` on a value that cannot fail is refused"
+  },
+  {
+    "name": "v04-1d1-coalesce-borrowed-owner-refused",
+    "source": "fn name(x: u64) -> string? { if x == 0 { return None; } return Some(\"n\".text()); }\nfn main() {\n    o := name(1);\n    r := &o;\n    s := r ?? \"x\".text();\n}\n",
+    "reject": true,
+    "diagnostic": "`??` on a borrowed value would move its payload",
+    "note": "`??` on `&T?` would move an owned payload out of the borrow: refused, pointing at `match &x`"
+  },
+  {
+    "name": "v04-1d1-coalesce-fallback-type",
+    "source": "fn some(x: u64) -> u64? { if x == 0 { return None; } return Some(x); }\nfn main() {\n    x := some(1) ?? \"a\";\n}\n",
+    "reject": true,
+    "diagnostic": "type mismatch",
+    "note": "the fallback must have the payload's type"
+  },
+  {
+    "name": "v04-1d1-option-of-option-type",
+    "source": "fn main() {\n    n1: u64?? = Some(Some(11));\n    n2: u64?? = Some(None);\n    n3: u64?? = None;\n    println((n1 ?? Some(4)) ?? 5);\n    println((n2 ?? Some(4)) ?? 5);\n    println((n3 ?? Some(4)) ?? 5);\n}\n",
+    "stdout": "11\n5\n4\n",
+    "note": "`u64??` still reads as an optional of an optional: in a type the `??` token is two `?`"
+  },
+  {
+    "name": "v04-1d1-compound-and-or-assign",
+    "source": "struct P { f: u64 }\nfn main() {\n    mut x: u64 = 12;\n    x &= 10;\n    println(x);\n    x |= 5;\n    println(x);\n    x ^= 3;\n    println(x);\n    mut v = u64[1, 2];\n    v[1] |= 8;\n    v[0] &= 0;\n    println(v[0] + v[1]);\n    mut p = P { f: 6 };\n    p.f &= 3;\n    println(p.f);\n}\n",
+    "stdout": "8\n13\n14\n10\n2\n",
+    "note": "`&=` and `|=` are compound assignments like `^=` (lexer tokens 277 and 278), on locals, elements and fields"
+  },
+  {
+    "name": "v04-1d1-for-index-element",
+    "source": "fn sum_idx(xs: &u64[]) -> u64 {\n    mut s = 0;\n    for i, x in xs {\n        s += i * x.* + xs[i];\n    }\n    return s;\n}\nfn bump(xs: &mut u64[]) {\n    for i, x in xs {\n        x.* += i;\n    }\n}\nfn arr() -> u64 {\n    a: [4]u64 = [1, 2, 3, 4];\n    mut s = 0;\n    for i, x in a {\n        s += i * x + a[i];\n    }\n    return s;\n}\nfn main() {\n    mut v = u64[10, 20, 30];\n    println(sum_idx(&v));\n    for i, x in &mut v {\n        x.* += i;\n    }\n    bump(&mut v);\n    for i, x in &v {\n        println(i * 100 + x.*);\n    }\n    for i, x in v {\n        println(i + x);\n    }\n    println(arr());\n    pairs := (u64, u64)[(1, 2), (3, 4)];\n    for i, (a, b) in pairs {\n        println(i * 100 + a * 10 + b);\n    }\n    names := string[\"a\".text(), \"b\".text()];\n    for i, s in names {\n        println(i);\n        println(s);\n    }\n    w := u64[5, 22, 34];\n    sl := &w[1..3];\n    for i, x in sl {\n        println(i * 1000 + x.*);\n    }\n    mut m = [u64: u64]();\n    m[1] = 2;\n    for k, val in &m {\n        println(k + val.*);\n    }\n}\n",
+    "stdout": "140\n10\n122\n234\n10\n23\n36\n30\n12\n134\n0\na\n1\nb\n22\n1034\n3\n",
+    "modules": [
+      "lib/core.grl",
+      "lib/hash.grl",
+      "lib/hashmap.grl"
+    ],
+    "note": "`for i, x in xs` binds the index and the element (grail-0.4.0-spec.md, 3.5) over `&xs`, `&mut xs`, a slice, a fixed array, a vector of Copy elements, a consumed vector of owners and a tuple element pattern; `for k, v in &m` over a map is unchanged"
+  },
+  {
+    "name": "v04-1d1-for-index-bounds-fact",
+    "source": "fn sum(v: u64[]) -> u64 {\n    mut s: u64 = 0;\n    for i, x in v {\n        s = wrapping_add(s, wrapping_add(x, v[i]));\n    }\n    return s;\n}\nfn other(v: u64[], w: u64[]) -> u64 {\n    mut s: u64 = 0;\n    for i, x in v {\n        s = wrapping_add(s, wrapping_add(x, w[i]));\n    }\n    return s;\n}\nfn arr(a: &[4]u64) -> u64 {\n    mut s: u64 = 0;\n    for i, x in a {\n        s = wrapping_add(s, a[i]);\n    }\n    return s;\n}\nfn main() {\n    println(sum(u64[1, 2, 3]));\n    println(other(u64[1, 2, 3], u64[4, 5, 6]));\n    a: [4]u64 = [1, 2, 3, 4];\n    println(arr(&a));\n}\n",
+    "stdout": "12\n21\n10\n",
+    "targets": [
+      "x86_64"
+    ],
+    "backends": [
+      "native"
+    ],
+    "asmAbsent": [
+      {
+        "in": "f_main_sum",
+        "text": "call rt_fail"
+      },
+      {
+        "in": "f_main_sum",
+        "text": "call rt_trap"
+      },
+      {
+        "in": "f_main_arr",
+        "text": "call rt_fail"
+      },
+      {
+        "in": "f_main_arr",
+        "text": "call rt_trap"
+      }
+    ],
+    "asm": [
+      {
+        "in": "f_main_other",
+        "text": "call rt_fail"
+      }
+    ],
+    "note": "`for i, x in v` states `i < v.len` (an array's `i < N`) for the body, so `v[i]` needs no bounds check; `w[i]` on another vector keeps its check"
+  },
+  {
+    "name": "v04-1d1-for-index-needs-sequence",
+    "source": "fn main() {\n    for i, x in 5 {\n        println(i);\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "`for i, x` needs a slice, vector or array",
+    "note": "a count has no elements to name: `for i, x` over one is refused"
+  },
+  {
+    "name": "v04-1d1-for-index-owned-map-refused",
+    "source": "fn main() {\n    mut m = [u64: u64]();\n    m[1] = 2;\n    for k, v in m {\n        println(k);\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "for k, v iterates a map by reference",
+    "modules": [
+      "lib/core.grl",
+      "lib/hash.grl",
+      "lib/hashmap.grl"
+    ],
+    "note": "an owned map keeps its refusal: `for k, v` over a map still borrows it"
+  },
+  {
+    "name": "v04-1d1-coalesce-consumes-left",
+    "source": "fn name(x: u64) -> string? { if x == 0 { return None; } return Some(\"n\".text()); }\nstruct P { o: string? }\nfn main() {\n    o := name(1);\n    s := o ?? \"x\".text();\n    println(s);\n    o2 := name(0);\n    s2 := o2 ?? \"y\".text();\n    println(s2);\n    p := P { o: name(1) };\n    t := p.o ?? \"z\".text();\n    println(t);\n    mut q = P { o: name(0) };\n    u := q.o ?? \"w\".text();\n    println(u);\n    q.o = name(1);\n    println(q.o ?? \"v\".text());\n}\n",
+    "stdout": "n\ny\nn\nw\nn\n",
+    "note": "`??` consumes its left side, as `?` does: an owned local or field is moved out on success and dropped on failure, and a field may be assigned again afterwards"
+  },
+  {
+    "name": "v04-1d1-coalesce-consumed-left-reuse",
+    "source": "fn name(x: u64) -> string? { if x == 0 { return None; } return Some(\"n\".text()); }\nfn main() {\n    o := name(1);\n    s := o ?? \"x\".text();\n    println(o ?? \"again\".text());\n}\n",
+    "reject": true,
+    "diagnostic": "use of moved",
+    "note": "a left side `??` consumed cannot be read again"
   }
 ]

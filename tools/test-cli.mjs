@@ -65,12 +65,21 @@ checks += sources.length;
   const reparsed = run(['check', wide], undefined, false);
   assert.equal(reparsed.status, 0, `formatted tests/fmt/wide.grl does not check:\n${reparsed.stdout ?? ''}${reparsed.stderr ?? ''}`); checks++;
 }
-// The 0.4.0 forms (`r.*`, `^T`, `[N]T`, `pub @c struct`) come out of the formatter as written.
-{
-  const v04 = join(root, 'tests/fmt/v04_syntax.grl');
-  assert.equal(readFileSync(formatted.get(v04), 'utf8'), readFileSync(v04, 'utf8'), 'tests/fmt/v04_syntax.grl is already formatted'); checks++;
+// The 0.4.0 forms (`r.*`, `^T`, `[N]T`, `pub @c struct`, `defer`, `??`, `&=`, `for i, x`) come out
+// of the formatter as written.
+for (const name of ['v04_syntax.grl', 'v04_exits.grl']) {
+  const v04 = join(root, 'tests/fmt', name);
+  assert.equal(readFileSync(formatted.get(v04), 'utf8'), readFileSync(v04, 'utf8'), `tests/fmt/${name} is already formatted`); checks++;
   const checked = run(['check', formatted.get(v04)], undefined, false);
-  assert.equal(checked.status, 0, `formatted tests/fmt/v04_syntax.grl does not check:\n${checked.stdout ?? ''}${checked.stderr ?? ''}`); checks++;
+  assert.equal(checked.status, 0, `formatted tests/fmt/${name} does not check:\n${checked.stdout ?? ''}${checked.stderr ?? ''}`); checks++;
+}
+// `??`, `&=`, `|=` and `^=` written tight are spaced as operators, and `u64??` stays a type.
+{
+  const exits = readFileSync(join(root, 'tests/fmt/v04_exits.grl'), 'utf8');
+  const tight = join(work, 'v04_exits_tight.grl');
+  writeFileSync(tight, exits.replaceAll(' ?? ', '??').replaceAll(' &= ', '&=').replaceAll(' |= ', '|=').replaceAll(' ^= ', '^='));
+  run(['fmt', tight]);
+  assert.equal(readFileSync(tight, 'utf8'), exits, 'tight `??` / `&=` / `|=` / `^=` are spaced as operators'); checks++;
 }
 const original = join(work, 'original.s'), reformatted = join(work, 'reformatted.s');
 // Both builds are given the same module root: `lib/xxhash.grl` is one of the compiler's own sources,
@@ -171,7 +180,7 @@ checks += 10;
   assert.ok(fs.readdirSync(outA).filter(name => name.endsWith('.html')).length >= 25, 'one page per module');
   for (const name of fs.readdirSync(outA)) if (name.endsWith('.html') || name === 'index.json')
     assert.equal(fs.readFileSync(join(outA, name), 'utf8'), fs.readFileSync(join(outB, name), 'utf8'), `documentation is deterministic: ${name}`);
-  assert.match(fs.readFileSync(join(outA, 'hashmap.html'), 'utf8'), /href="hashmap\.html#struct-Entry"/, 'a doc body links a uniquely named declaration');
+  assert.match(fs.readFileSync(join(outA, 'hashmap.html'), 'utf8'), /href="hashmap\.html#fn-key_at"/, 'a doc body links a uniquely named declaration');
   assert.match(fs.readFileSync(join(outA, 'index.html'), 'utf8'), /data-name="hashmap Map"/, 'the index carries the search data');
   checks += 7;
 }

@@ -166,6 +166,23 @@ struct Pred {
 fn no_pred() -> Pred {
     return Pred { file: 0, lo: 0, hi: 0 };
 }
+// A `defer` or `errdefer` body (grail-0.4.0-spec.md, 3.1): kept as the token range `[lo, hi)` of
+// the file it was written in - a `{ ... }` block or one statement with its `;` - and compiled again
+// at every exit of the block that holds it, after the locals declared below it are dropped
+// (exit_cleanup). `res_mark` and `local_mark` are the resources and locals in scope where it was
+// written: the replay drops what came after it first and names only what it could see. `is_err`
+// marks an `errdefer`, replayed only on an error exit; `replays` counts the exits that compiled
+// it, so a body no exit reached (its scope always diverged) is still checked once.
+struct Defer {
+    file: u64,
+    lo: u64,
+    hi: u64,
+    res_mark: u64,
+    local_mark: u64,
+    unsafe_depth: u64,
+    is_err: u64,
+    replays: u64
+}
 fn copy_preds<a>(p: (&a Pred[])) -> Pred[] {
     mut out = Pred[];
     for i in p.len() {
@@ -437,6 +454,8 @@ struct LoopFrame {
     brk: u64,
     cont: u64,
     mark: u64,
+    // `c.defers.len()` when the loop was entered: a `break`/`continue` runs the defers above it.
+    defers: u64,
     loopcheck: ownership::State,
     breaks: ownership::State,
     hasbreak: u64,
@@ -1082,6 +1101,12 @@ struct C {
     if_target: u64,
     if_target_set: u64,
     loop_frames: LoopFrame[],
+    // The `defer`/`errdefer` bodies of the blocks open in the body being compiled, innermost last.
+    // `in_defer` counts the defer bodies being replayed, and `defer_loops` is how many loop frames
+    // were open when the innermost replay began: a jump may not leave a defer body.
+    defers: Defer[],
+    in_defer: u64,
+    defer_loops: u64,
     pending_label: u8[],
     pending_loop_expr: u64,
     no_range: u64,
@@ -7505,13 +7530,13 @@ fn expire_locals<a>(c: (&a mut C)) -> unit {
         }
         if carrier {
             if last < c.pos {
-                mut defer = 0;
+                mut postpone = 0;
                 if c.loop_end != 0 {
                     if (born < c.loop_start) & (last < c.loop_end) {
-                        defer = 1;
+                        postpone = 1;
                     }
                 }
-                if defer == 0 {
+                if postpone == 0 {
                     mut r = resource(&mut c, slot);
                     if r != 0 {
                         info := &c.resources[r - 1];
@@ -19179,6 +19204,13 @@ fn parse_type<a>(c: (&a mut C)) -> u64 {
     }
     while true {
         t = type_suffixes(&mut c, t);
+        // `T??` is lexed as one `??` token (the coalesce operator): in a type it is two `?`.
+        if (stop_at_option == 0) && (kind(&mut c) == 276) {
+            advance(&mut c);
+            t = make_option_type(&mut c, t);
+            t = make_option_type(&mut c, t);
+            continue;
+        }
         if (stop_at_option != 0) || !eat(&mut c, "?") {
             break;
         }
@@ -20599,13 +20631,13 @@ fn is_keyword<a>(name: &a [u8]) -> bool {
         return same(name, "else") || same(name, "loop") || same(name, "true");
     }
     if n == 5 {
-        return same(name, "while") || same(name, "match") || same(name, "break") || same(name, "false");
+        return same(name, "while") || same(name, "match") || same(name, "break") || same(name, "false") || same(name, "defer");
     }
     if n == 6 {
         return same(name, "return") || same(name, "unsafe");
     }
     if n == 8 {
-        return same(name, "continue");
+        return same(name, "continue") || same(name, "errdefer");
     }
     return false;
 }
@@ -24273,6 +24305,9 @@ fn func<a>(c: (&a mut C), pass: u64, public: u64) -> unit {
     exchange(&mut c.pointers, Pointer[]);
     exchange(&mut c.origins, Origin[]);
     exchange(&mut c.loop_frames, LoopFrame[]);
+    exchange(&mut c.defers, Defer[]);
+    exchange(&mut c.in_defer, 0);
+    exchange(&mut c.defer_loops, 0);
     exchange(&mut c.pending_label, u8[]);
     exchange(&mut c.pending_loop_expr, 0);
     exchange(&mut c.no_range, 0);
@@ -45713,12 +45748,12 @@ fn abort_msg_builtin<a>(c: (&a mut C), id: u64, expected: u64) -> Val {
 // place that is written is still refused - `exchange(&mut a, a)` names the same storage twice.
 fn exchange_builtin<a>(c: (&a mut C)) -> Val {
     ranges := argument_ranges(&mut c);
-    mut defer = false;
+    mut value_first = false;
     if ranges.len() == 5 {
         path := mut_path(&mut c, &ranges, 0);
         if path.len() != 0 {
             if path_mentioned(&mut c, &ranges, 1, &path) {
-                defer = true;
+                value_first = true;
             }
         }
     }
@@ -45726,7 +45761,7 @@ fn exchange_builtin<a>(c: (&a mut C)) -> Val {
     mut b = val(0, 0);
     mut start = 0;
     mut end = 0;
-    if defer {
+    if value_first {
         // The value argument first: its reads and loans end before the `&mut` starts.
         exchange(&mut c.pos, ranges[2]);
         start = c.pos;
@@ -49539,9 +49574,9 @@ fn capture_field_type<a>(c: (&a mut C), ty: u64) -> u64 {
     mode := ty_mode(&mut c, ty);
     return intern_args(&mut c, k, arg, mode, rs, u64[]);
 }
-// `=`, `+=`, `-=`, `*=`, `/=`, `%=` or `**=`.
+// `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `^=`, `&=` or `|=`.
 fn is_assign_kind(k: u64) -> bool {
-    return (k == 61) || ((261 < k) && (k < 267)) || (k == 268) || (k == 275);
+    return (k == 61) || ((261 < k) && (k < 267)) || (k == 268) || (k == 275) || (k == 277) || (k == 278);
 }
 // Whether a place rooted just past `j` (`.field` and `[index]` steps) is assigned to: the body
 // stores into the capture itself, a field of it, or an element of it.
@@ -49890,6 +49925,9 @@ fn isolated_body_type<a, b, d>(c: (&a mut C), start: u64, names: (&b u8[][]), pa
     saved_loop_start := exchange(&mut c.loop_start, 0);
     saved_loop_end := exchange(&mut c.loop_end, 0);
     saved_loop_frames := exchange(&mut c.loop_frames, LoopFrame[]);
+    saved_defers := exchange(&mut c.defers, Defer[]);
+    saved_in_defer := exchange(&mut c.in_defer, 0);
+    saved_defer_loops := exchange(&mut c.defer_loops, 0);
     saved_pending_label := exchange(&mut c.pending_label, u8[]);
     saved_pending_loop_expr := exchange(&mut c.pending_loop_expr, 0);
     saved_no_range := exchange(&mut c.no_range, 0);
@@ -49960,6 +49998,9 @@ fn isolated_body_type<a, b, d>(c: (&a mut C), start: u64, names: (&b u8[][]), pa
     exchange(&mut c.loop_start, saved_loop_start);
     exchange(&mut c.loop_end, saved_loop_end);
     exchange(&mut c.loop_frames, saved_loop_frames);
+    exchange(&mut c.defers, saved_defers);
+    exchange(&mut c.in_defer, saved_in_defer);
+    exchange(&mut c.defer_loops, saved_defer_loops);
     exchange(&mut c.pending_label, saved_pending_label);
     exchange(&mut c.pending_loop_expr, saved_pending_loop_expr);
     exchange(&mut c.no_range, saved_no_range);
@@ -50921,6 +50962,9 @@ fn emit_closures<a>(c: (&a mut C), from: u64) -> u64 {
         exchange(&mut c.pointers, Pointer[]);
         exchange(&mut c.origins, Origin[]);
         exchange(&mut c.loop_frames, LoopFrame[]);
+        exchange(&mut c.defers, Defer[]);
+        exchange(&mut c.in_defer, 0);
+        exchange(&mut c.defer_loops, 0);
         exchange(&mut c.pending_label, u8[]);
         exchange(&mut c.pending_loop_expr, 0);
         exchange(&mut c.no_range, 0);
@@ -52642,6 +52686,7 @@ fn pattern_loop<a, b>(
         brk: end,
         cont: head,
         mark: loopmark,
+        defers: c.defers.len(),
         loopcheck: ownership::snapshot(&c.check),
         breaks: ownership::new(),
         hasbreak: 0,
@@ -57534,7 +57579,9 @@ fn prec(k: u64) -> u64 {
     if k == 273 {
         return 2;
     }
-    if is_comparison(k) {
+    // `??` binds like a comparison; its right side is read one level tighter (coalesce), so
+    // `a ?? 0 == 1` is `(a ?? 0) == 1`.
+    if is_comparison(k) || (k == 276) {
         return 3;
     }
     if k == 124 {
@@ -57607,7 +57654,7 @@ fn propagate_inferred_result<a>(c: (&a mut C), x: Val, unwrap: u64) -> Val {
         wt := wrapped.t;
         validate_return(&mut c, val(wt, result));
         move_out(&mut c, val(wt, result));
-        cleanup(&mut c, 0);
+        exit_cleanup(&mut c, 0, 0, 1, 0, 0);
         return_value(&mut c, wt, result);
         o(&mut c, "leave\nret\n");
     } else {
@@ -57661,7 +57708,7 @@ fn propagate_inferred_result<a>(c: (&a mut C), x: Val, unwrap: u64) -> Val {
             own(&mut c, out, result);
             validate_return(&mut c, val(out, result));
             move_out(&mut c, val(out, result));
-            cleanup(&mut c, 0);
+            exit_cleanup(&mut c, 0, 0, 1, 0, 0);
             return_value(&mut c, out, result);
             o(&mut c, "leave\nret\n");
             mark(&mut c, next);
@@ -57722,7 +57769,7 @@ fn propagate_closed_to_inferred<a>(c: (&a mut C), x: Val) -> Val {
         wt := wrapped.t;
         validate_return(&mut c, val(wt, result));
         move_out(&mut c, val(wt, result));
-        cleanup(&mut c, 0);
+        exit_cleanup(&mut c, 0, 0, 1, 0, 0);
         return_value(&mut c, wt, result);
         o(&mut c, "leave\nret\n");
         mark(&mut c, next);
@@ -57814,7 +57861,7 @@ fn propagate_result_union<a>(c: (&a mut C), x: Val, unwrap: u64) -> Val {
             transfer_bonds(&mut c, source, dest);
             validate_return(&mut c, val(ns, result));
             move_out(&mut c, val(ns, result));
-            cleanup(&mut c, 0);
+            exit_cleanup(&mut c, 0, 0, 1, 0, 0);
             return_value(&mut c, ns, result);
             o(&mut c, "leave\nret\n");
             mark(&mut c, next);
@@ -57937,6 +57984,9 @@ fn refuse_shape_enum<a>(c: (&a mut C), ty: u64, d: u64, unwrap: u64) -> unit {
 // `?` returns a declared failure and `!` aborts on it. Only `T?` and explicit result
 // unions may propagate with `?`.
 fn propagate<a>(c: (&a mut C), v: Val, unwrap: u64) -> Val {
+    if (unwrap == 0) && (c.in_defer != 0) {
+        fail(&mut c, "`?` cannot leave a `defer` body: it runs while the scope is already exiting");
+    }
     x := deref(&mut c, v);
     xt := x.t;
     if ty_kind(&mut c, x.ty) != 8 {
@@ -58006,7 +58056,7 @@ fn propagate<a>(c: (&a mut C), v: Val, unwrap: u64) -> Val {
             }
             own(&mut c, returned, result);
             move_out(&mut c, val(returned, result));
-            cleanup(&mut c, 0);
+            exit_cleanup(&mut c, 0, 0, 1, 0, 0);
             return_value(&mut c, returned, result);
             o(&mut c, "leave\nret\n");
         } else {
@@ -58028,7 +58078,7 @@ fn propagate<a>(c: (&a mut C), v: Val, unwrap: u64) -> Val {
             }
             validate_return(&mut c, val(xt, x.ty));
             move_out(&mut c, val(xt, x.ty));
-            cleanup(&mut c, 0);
+            exit_cleanup(&mut c, 0, 0, 1, 0, 0);
             return_value(&mut c, xt, x.ty);
             o(&mut c, "leave\nret\n");
         }
@@ -58047,6 +58097,124 @@ fn propagate<a>(c: (&a mut C), v: Val, unwrap: u64) -> Val {
     }
     stored_source(&mut c, n, ty);
     return val(n, ty);
+}
+// `left ?? right` (grail-0.4.0-spec.md, 3.2): the payload of `Some(v)` / a success when `left` holds
+// one; otherwise `left` is dropped and `right` runs - a value of the payload's type, or an exit
+// (`return`, `break`, `continue`, `panic(..)`). Right-associative: `a ?? b ?? c` is `a ?? (b ?? c)`,
+// the inner one compiled in the outer one's failure branch, so `b` runs only when `a` failed.
+fn coalesce<a>(c: (&a mut C), left: Val, at: u64) -> Val {
+    borrowed := ty_kind(&mut c, left.ty) == 7;
+    x := deref(&mut c, left);
+    xt := x.t;
+    ty := x.ty;
+    if ty_kind(&mut c, ty) != 8 {
+        fail_at(&mut c, at, "`??` needs `T?`, `!T` or `E!T` on its left");
+    }
+    // shape 1: `!T` (tag 0 is the success); 2: `E!T` (a tag below the success count); 3: `T?`.
+    mut shape = 0;
+    mut ok_ty = 0;
+    mut k = 0;
+    mut s = 0;
+    if is_inferred_result(&mut c, ty) {
+        shape = 1;
+        ok_ty = inferred_ok_type(&mut c, ty);
+    } else if is_union(&mut c, ty) {
+        if !is_result_union(&mut c, ty) {
+            fail_at(&mut c, at, "`??` needs `T?`, `!T` or `E!T` on its left");
+        }
+        s = result_success_count(&mut c, ty);
+        if s != 1 {
+            fail_at(&mut c, at, "`??` needs a result with one success member: `match` on this one");
+        }
+        shape = 2;
+        ok_ty = type_args(&mut c, ty)[0];
+    } else {
+        if !is_option_storage(&mut c, ty) {
+            fail_at(&mut c, at, "`??` needs `T?`, `!T` or `E!T` on its left");
+        }
+        shape = 3;
+        k = success_variant(&mut c, ty_arg(&mut c, ty));
+        ok_ty = field_type(&mut c, ty, k);
+    }
+    if borrowed && (c.raw == 0) && affine(&mut c, ok_ty) {
+        diag_help(&mut c, "use `match &x { Some(v) => .., None => .. }` to borrow the payload");
+        fail_at(&mut c, at, "`??` on a borrowed value would move its payload out of the borrow");
+    }
+    slot := fresh(&mut c);
+    mut dst_place = 0;
+    if c.raw == 0 {
+        dst_place = ownership::root(&mut c.check, 0, 1);
+    }
+    mut tgt = 0;
+    mut tset = 0;
+    failure := label(&mut c);
+    end := label(&mut c);
+    get(&mut c, xt, "%rax");
+    if shape == 1 {
+        o(&mut c, "cmpq $0,(%rax)\n");
+        jump(&mut c, "jne", failure);
+    } else if shape == 2 {
+        o(&mut c, "cmpq $");
+        on(&mut c, s);
+        o(&mut c, ",(%rax)\n");
+        jump(&mut c, "jae", failure);
+    } else {
+        o(&mut c, "cmpq $");
+        on(&mut c, k);
+        o(&mut c, ",(%rax)\n");
+        jump(&mut c, "jne", failure);
+    }
+    before := ownership::snapshot(&c.check);
+    // Success: the payload, out of the left value, into the join word.
+    payload := payload_load(&mut c, xt, ty, ok_ty);
+    if !borrowed {
+        move_out(&mut c, val(xt, ty));
+        free_enum_shell(&mut c, xt, ty);
+    }
+    source := place_of(&mut c, xt);
+    own(&mut c, payload, ok_ty);
+    dest := place_of(&mut c, payload);
+    if contains_borrow(&mut c, ok_ty, 0) {
+        transfer_bonds(&mut c, source, dest);
+    }
+    stored_source(&mut c, payload, ok_ty);
+    store_join_word(&mut c, val(payload, ok_ty), slot, dst_place, &mut tgt, &mut tset);
+    yes := ownership::snapshot(&c.check);
+    jump(&mut c, "jmp", end);
+    // Failure: the None or the error is dropped before the right side runs.
+    mark(&mut c, failure);
+    ownership::restore(&mut c.check, &before);
+    if !borrowed {
+        discard_value(&mut c, val(xt, ty));
+    }
+    rstart := c.pos;
+    if eat(&mut c, "return") {
+        return_exit(&mut c, 3);
+    } else if is(&mut c, "break") || is(&mut c, "continue") {
+        break_or_continue(&mut c, false);
+    } else {
+        mut v = expr_expected(&mut c, 4, ok_ty);
+        if kind(&mut c) == 276 {
+            nat := c.pos;
+            advance(&mut c);
+            v = coalesce(&mut c, v, nat);
+        }
+        if c.terminated == 0 {
+            v = adopt_value(&mut c, v, rstart, c.pos, ok_ty);
+            if c.raw == 0 {
+                require_type(&mut c, v.ty, ok_ty);
+            }
+            store_join_word(&mut c, v, slot, dst_place, &mut tgt, &mut tset);
+        }
+    }
+    if c.terminated != 0 {
+        ownership::restore(&mut c.check, &yes);
+    } else {
+        ownership::merge(&mut c.check, &yes);
+    }
+    exchange(&mut c.terminated, 0);
+    mark(&mut c, end);
+    return finalize_join_value(&mut c, slot, ok_ty, dst_place, tgt, tset);
 }
 fn binary<a>(c: (&a mut C), k: u64, left: u64, right: u64) -> u64 {
     if k == 267 {
@@ -59350,6 +59518,18 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                             if p < min {
                                 break;
                             }
+                            if k == 276 {
+                                op_at := c.pos;
+                                advance(&mut c);
+                                joined := coalesce(&mut c, val(t, ty), op_at);
+                                t = joined.t;
+                                ty = joined.ty;
+                                left_lit = false;
+                                left_flit = false;
+                                left_fexpr = false;
+                                left_cf = false;
+                                continue;
+                            }
                             advance(&mut c);
                             if (k == 271) || (k == 272) {
                                 advance(&mut c);
@@ -60009,6 +60189,10 @@ fn tail_construct<a>(c: (&a mut C), p: u64) -> u64 {
     if is_at(&mut c, p, "fn") && (kind_at(&mut c, p + 1) == 1) {
         return 7;
     }
+    // `defer { .. }` / `errdefer { .. }`: an item that ends at its block's `}`, with no value.
+    if (is_at(&mut c, p, "defer") || is_at(&mut c, p, "errdefer")) && (kind_at(&mut c, p + 1) == 123) {
+        return 7;
+    }
     return 0;
 }
 // The last `}` of the construct `what` at `p` (an `if` with its `else` chain), or 0.
@@ -60354,6 +60538,348 @@ fn fall_through<a, b>(c: (&a mut C), what: &b [u8], ret: u64) -> unit {
     fail(&mut c, said);
     return ();
 }
+// ---- `defer` / `errdefer` (grail-0.4.0-spec.md, 3.1) ----------------------------------------------
+// The compiler emits code as it parses, so a defer body is not compiled where it is written: its
+// tokens are kept (Defer) and compiled again at every exit of the block that holds it - the block's
+// end, `return`, `?`, `break` and `continue` - by exit_cleanup, which interleaves the bodies with the
+// drops of the locals declared between them, last written first.
+fn defer_names<a, b>(c: (&a mut C), name: &b [u8], lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        if kind_at(&mut c, i) == 1 {
+            t := &c.toks[i];
+            st := t.start;
+            en := t.end;
+            if en - st == name.len() {
+                mut same_name = true;
+                mut j = 0;
+                while same_name && (j < name.len()) {
+                    if c.src[st + j] != name[j] {
+                        same_name = false;
+                    }
+                    j += 1;
+                }
+                if same_name {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+fn defer_statement<a>(c: (&a mut C)) -> unit {
+    at := c.pos;
+    is_err := u64(is(&mut c, "errdefer"));
+    advance(&mut c);
+    if is_err != 0 {
+        result := c.result;
+        if (result == NO_TYPE) || !(is_inferred_result(&mut c, result) || is_result_union(&mut c, result) || is_option_storage(&mut c, result)) {
+            mut said = copy_bytes("`errdefer` runs only when the function leaves with an error, and this one returns `");
+            if result != NO_TYPE {
+                push_bytes(&mut said, source_type_name(&mut c, result));
+            }
+            push_bytes(&mut said, "`, which has none");
+            diag_help(&mut c, "use `defer`, or return `E!T`, `!T` or `T?`");
+            fail_at(&mut c, at, said);
+        }
+    }
+    lo := c.pos;
+    mut hi = lo;
+    if is(&mut c, "{") {
+        hi = block_end(&mut c, lo) + 1;
+    } else {
+        if is(&mut c, ";") || is(&mut c, "}") {
+            fail_at(&mut c, at, "`defer` needs a statement or a block: `defer f(x);` or `defer { ... }`");
+        }
+        hi = item_end(&mut c, lo, c.scope_end);
+        if (tail_construct(&mut c, lo) == 0) && (kind_at(&mut c, hi - 1) != 59) {
+            fail_at(&mut c, at, "a `defer` statement ends with `;`");
+        }
+    }
+    // The body runs at the scope's exit, so what it names stays in use until then: a borrow it
+    // reads is not ended by last-use analysis at the textual position of the defer.
+    end := c.scope_end;
+    for i in c.locals.len() {
+        last := c.locals[i].last;
+        if last < end {
+            name := c.locals[i].name.copy();
+            if defer_names(&mut c, name, lo, hi) {
+                c.locals[i].last = end;
+            }
+        }
+    }
+    c
+        .defers
+        .push(
+            Defer {
+                file: c.file,
+                lo: lo,
+                hi: hi,
+                res_mark: c.resources.len(),
+                local_mark: c.locals.len(),
+                unsafe_depth: c.unsafe_depth,
+                is_err: is_err,
+                replays: 0,
+            }
+        );
+    exchange(&mut c.pos, hi);
+    return ();
+}
+// Compile the defer body `index` here. It sees the locals that were in scope where it was written
+// (a later shadowing binding is hidden), and none of the expression state of the exit it runs at.
+fn replay_defer<a>(c: (&a mut C), index: u64) -> unit {
+    file := c.defers[index].file;
+    lo := c.defers[index].lo;
+    hi := c.defers[index].hi;
+    local_mark := c.defers[index].local_mark;
+    saved_file := c.file;
+    saved_pos := c.pos;
+    if (saved_file != file) & (file != 0) {
+        load_file(&mut c, file);
+        exchange(&mut c.file, file);
+    }
+    saved_terminated := exchange(&mut c.terminated, 0);
+    saved_tail_mode := exchange(&mut c.tail_mode, 0);
+    saved_tail_now := exchange(&mut c.tail_now, 0);
+    saved_arm_tail := exchange(&mut c.arm_tail, 0);
+    saved_arm_value := exchange(&mut c.arm_value, 0);
+    saved_in_return := exchange(&mut c.in_return, 0);
+    saved_sink := exchange(&mut c.sink, 0);
+    saved_lit_start := exchange(&mut c.lit_start, 0);
+    saved_lit_end := exchange(&mut c.lit_end, 0);
+    saved_lit_value := exchange(&mut c.lit_value, 0);
+    saved_lit_negative := exchange(&mut c.lit_negative, 0);
+    saved_flit_start := exchange(&mut c.flit_start, 0);
+    saved_flit_end := exchange(&mut c.flit_end, 0);
+    saved_flit_tok := exchange(&mut c.flit_tok, 0);
+    saved_flit_neg := exchange(&mut c.flit_neg, 0);
+    saved_fexpr_start := exchange(&mut c.fexpr_start, 0);
+    saved_fexpr_end := exchange(&mut c.fexpr_end, 0);
+    saved_byte_start := exchange(&mut c.byte_start, 0);
+    saved_byte_end := exchange(&mut c.byte_end, 0);
+    saved_cf_start := exchange(&mut c.cf_start, 0);
+    saved_cf_end := exchange(&mut c.cf_end, 0);
+    saved_cf_local := exchange(&mut c.cf_local, 0);
+    saved_none_start := exchange(&mut c.none_start, 0);
+    saved_none_end := exchange(&mut c.none_end, 0);
+    saved_last_semi_at := exchange(&mut c.last_semi_at, 0);
+    saved_last_semi_ty := exchange(&mut c.last_semi_ty, 0);
+    saved_pending_label := exchange(&mut c.pending_label, u8[]);
+    saved_pending_loop_expr := exchange(&mut c.pending_loop_expr, 0);
+    saved_no_range := exchange(&mut c.no_range, 0);
+    saved_scope := exchange(&mut c.scope_end, hi);
+    // An `unsafe` block is lexical: the body is as unsafe as where it was written.
+    saved_unsafe := exchange(&mut c.unsafe_depth, c.defers[index].unsafe_depth);
+    // The locals declared after the defer are out of its sight: set aside, with their narrowings.
+    mut hidden = Local[];
+    while local_mark < c.locals.len() {
+        hidden.push(c.locals.pop()!);
+    }
+    mut hidden_narrowed = u64[];
+    mut kept_narrowed = u64[];
+    mut n = 0;
+    while n + 1 < c.narrowed.len() {
+        a := c.narrowed[n];
+        b := c.narrowed[n + 1];
+        if (a > local_mark) || (b > local_mark) {
+            hidden_narrowed.push(a);
+            hidden_narrowed.push(b);
+        } else {
+            kept_narrowed.push(a);
+            kept_narrowed.push(b);
+        }
+        n += 2;
+    }
+    exchange(&mut c.narrowed, kept_narrowed);
+    exchange(&mut c.in_defer, c.in_defer + 1);
+    saved_defer_loops := exchange(&mut c.defer_loops, c.loop_frames.len());
+    exchange(&mut c.pos, lo);
+    if kind(&mut c) == 123 {
+        block(&mut c);
+    } else {
+        // One statement is a scope of its own, as a block is: its bindings and their facts end with it.
+        pv_ir_open(&mut c);
+        rmark := c.resources.len();
+        lmark := c.locals.len();
+        stmt(&mut c);
+        if c.terminated == 0 {
+            cleanup(&mut c, rmark);
+        }
+        pop_resources(&mut c, rmark);
+        pop_locals(&mut c, lmark);
+        pv_ir_close(&mut c);
+    }
+    if c.pos != hi {
+        fail_at(&mut c, lo, "a `defer` body did not end where it was read");
+    }
+    exchange(&mut c.defer_loops, saved_defer_loops);
+    exchange(&mut c.in_defer, c.in_defer - 1);
+    pop_locals(&mut c, local_mark);
+    while hidden.len() != 0 {
+        c.locals.push(hidden.pop()!);
+    }
+    for k in hidden_narrowed.len() {
+        c.narrowed.push(hidden_narrowed[k]);
+    }
+    exchange(&mut c.unsafe_depth, saved_unsafe);
+    exchange(&mut c.scope_end, saved_scope);
+    exchange(&mut c.no_range, saved_no_range);
+    exchange(&mut c.pending_loop_expr, saved_pending_loop_expr);
+    exchange(&mut c.pending_label, saved_pending_label);
+    exchange(&mut c.last_semi_ty, saved_last_semi_ty);
+    exchange(&mut c.last_semi_at, saved_last_semi_at);
+    exchange(&mut c.none_end, saved_none_end);
+    exchange(&mut c.none_start, saved_none_start);
+    exchange(&mut c.cf_local, saved_cf_local);
+    exchange(&mut c.cf_end, saved_cf_end);
+    exchange(&mut c.cf_start, saved_cf_start);
+    exchange(&mut c.byte_end, saved_byte_end);
+    exchange(&mut c.byte_start, saved_byte_start);
+    exchange(&mut c.fexpr_end, saved_fexpr_end);
+    exchange(&mut c.fexpr_start, saved_fexpr_start);
+    exchange(&mut c.flit_neg, saved_flit_neg);
+    exchange(&mut c.flit_tok, saved_flit_tok);
+    exchange(&mut c.flit_end, saved_flit_end);
+    exchange(&mut c.flit_start, saved_flit_start);
+    exchange(&mut c.lit_negative, saved_lit_negative);
+    exchange(&mut c.lit_value, saved_lit_value);
+    exchange(&mut c.lit_end, saved_lit_end);
+    exchange(&mut c.lit_start, saved_lit_start);
+    exchange(&mut c.sink, saved_sink);
+    exchange(&mut c.in_return, saved_in_return);
+    exchange(&mut c.arm_value, saved_arm_value);
+    exchange(&mut c.arm_tail, saved_arm_tail);
+    exchange(&mut c.tail_now, saved_tail_now);
+    exchange(&mut c.tail_mode, saved_tail_mode);
+    exchange(&mut c.terminated, saved_terminated);
+    if (saved_file != file) & (file != 0) {
+        load_file(&mut c, saved_file);
+        exchange(&mut c.file, saved_file);
+    }
+    exchange(&mut c.pos, saved_pos);
+    // What runs after the body (the rest of an expression a `?` left) is the exit's again, for
+    // runtime-error sites and the line table alike.
+    emit_loc(&mut c);
+    c.defers[index].replays += 1;
+    return ();
+}
+// An `errdefer` at a `return` whose value may be either: it runs when the returned result in `slot`
+// is a failure. It runs on one path only, so it may not change what the exit drops.
+fn replay_errdefer_tested<a>(c: (&a mut C), index: u64, slot: u64, ty: u64) -> unit {
+    skip := label(&mut c);
+    get(&mut c, slot, "%rax");
+    if is_inferred_result(&mut c, ty) {
+        o(&mut c, "cmpq $0,(%rax)\n");
+        jump(&mut c, "je", skip);
+    } else {
+        o(&mut c, "cmpq $");
+        on(&mut c, result_success_count(&mut c, ty));
+        o(&mut c, ",(%rax)\n");
+        jump(&mut c, "jb", skip);
+    }
+    mut places = u64[];
+    mut states = u64[];
+    if c.raw == 0 {
+        for r in c.defers[index].res_mark {
+            place := c.resources[r].place;
+            places.push(place);
+            if place != 0 {
+                states.push(ownership::status(&c.check, place));
+            } else {
+                states.push(0);
+            }
+        }
+    }
+    before := ownership::snapshot(&c.check);
+    replay_defer(&mut c, index);
+    if c.raw == 0 {
+        for r in places.len() {
+            place := places[r];
+            if (place != 0) && (ownership::status(&c.check, place) != states[r]) {
+                diag_help(&mut c, "move it in a `defer` or after the `return`, or `return` the failure where the value is known to be one");
+                lo := c.defers[index].lo;
+                fail_at(&mut c, lo, "an `errdefer` body may not move a value at a `return` that may succeed: the success path would still own it");
+            }
+        }
+    }
+    ownership::restore(&mut c.check, &before);
+    mark(&mut c, skip);
+    return ();
+}
+// The cleanup of an exit: the defers above `defer_mark`, last first, each after the resources
+// declared below it are dropped, then the rest of the resources above `res_mark`. `err` says which
+// `errdefer`s run: 0 none (a normal exit), 1 all (a `?` failure, a returned error), 2 those whose
+// returned result in `slot` (of type `ty`) is a failure when the code runs.
+fn exit_cleanup<a>(c: (&a mut C), res_mark: u64, defer_mark: u64, err: u64, slot: u64, ty: u64) -> unit {
+    mut top = c.resources.len();
+    mut i = c.defers.len();
+    while defer_mark < i {
+        i -= 1;
+        dres := c.defers[i].res_mark;
+        if c.raw == 0 {
+            while dres < top {
+                top -= 1;
+                release(&mut c, top);
+            }
+        }
+        if c.defers[i].is_err == 0 {
+            replay_defer(&mut c, i);
+        } else if err == 1 {
+            replay_defer(&mut c, i);
+        } else if err == 2 {
+            replay_errdefer_tested(&mut c, i, slot, ty);
+        }
+    }
+    if c.raw == 0 {
+        while res_mark < top {
+            top -= 1;
+            release(&mut c, top);
+        }
+    }
+    return ();
+}
+// The defers of a closing block that no exit compiled - its every path diverged through `panic`
+// or a loop with no way out - are compiled once where nothing runs them, so they are still checked.
+fn check_dead_defers<a>(c: (&a mut C), defer_mark: u64) -> unit {
+    for i in defer_mark..c.defers.len() {
+        if c.defers[i].replays == 0 {
+            skip := label(&mut c);
+            jump(&mut c, "jmp", skip);
+            before := ownership::snapshot(&c.check);
+            replay_defer(&mut c, i);
+            ownership::restore(&mut c.check, &before);
+            mark(&mut c, skip);
+        }
+    }
+    c.defers.truncate(defer_mark);
+    return ();
+}
+// Whether the returned value (written with type `written`) is a failure of the result type
+// `result`: 0 it is a success, 1 it is a failure, 2 only the value can say.
+fn returned_failure<a>(c: (&a mut C), written: u64, result: u64) -> u64 {
+    if (written == NO_TYPE) || (same_type(&mut c, written, result) != 0) {
+        return 2;
+    }
+    if is_inferred_result(&mut c, result) {
+        if same_type(&mut c, written, inferred_ok_type(&mut c, result)) != 0 {
+            return 0;
+        }
+        if is_error_type(&mut c, written) {
+            return 1;
+        }
+        return 2;
+    }
+    args := type_args(&mut c, result);
+    s := result_success_count(&mut c, result);
+    for j in args.len() {
+        if same_type(&mut c, written, args[j]) != 0 {
+            if j < s {
+                return 0;
+            }
+            return 1;
+        }
+    }
+    return 2;
+}
 fn block<a>(c: (&a mut C)) -> unit {
     // How this block ends (`tail_mode`): taken here, so a block nested in it starts as a statement
     // block unless the construct that opens it hands the mode on.
@@ -60368,6 +60894,7 @@ fn block<a>(c: (&a mut C)) -> unit {
     pv_ir_open(&mut c);
     mark := c.locals.len();
     mut owners = c.resources.len();
+    dmark := c.defers.len();
     while !is(&mut c, "}") {
         block_item(&mut c, mode, end);
     }
@@ -60376,8 +60903,9 @@ fn block<a>(c: (&a mut C)) -> unit {
     }
     advance(&mut c);
     if c.terminated == 0 {
-        cleanup(&mut c, owners);
+        exit_cleanup(&mut c, owners, dmark, 0, 0, 0);
     }
+    check_dead_defers(&mut c, dmark);
     pop_resources(&mut c, owners);
     pop_locals(&mut c, mark);
     pv_ir_close(&mut c);
@@ -60477,6 +61005,12 @@ fn compound_operator(k: u64) -> u64 {
     if k == 275 {
         return 94;
     }
+    if k == 277 {
+        return 38;
+    }
+    if k == 278 {
+        return 124;
+    }
     return 267;
 }
 // `xs[i] = v;`, `s.items[i] += v;`, `buf[i] = b;`: the operator token position, or 0.
@@ -60531,7 +61065,7 @@ fn assign_chain<a>(c: (&a mut C)) -> u64[] {
         break;
     }
     k := kind_at(&mut c, e);
-    if (groups != 0) && ((k == 61) || ((261 < k) && (k < 267)) || (k == 268) || (k == 275)) {
+    if (groups != 0) && ((k == 61) || ((261 < k) && (k < 267)) || (k == 268) || (k == 275) || (k == 277) || (k == 278)) {
         return u64[e, last, groups, field];
     }
     return none;
@@ -61429,7 +61963,7 @@ fn assignment_ahead<a>(c: (&a mut C)) -> bool {
         e = e + 2;
     }
     k := kind_at(&mut c, e);
-    return k == 61 || (261 < k && k < 267) || k == 268 || k == 275;
+    return k == 61 || (261 < k && k < 267) || k == 268 || k == 275 || k == 277 || k == 278;
 }
 // Evaluates one argument to its dereferenced value.
 fn operand<a>(c: (&a mut C)) -> Val {
@@ -61647,7 +62181,7 @@ fn narrowed_as_optional<a>(c: (&a mut C), expected: u64) -> bool {
         return true;
     }
     p := c.pos;
-    if is(&mut c, "!") || is(&mut c, "?") {
+    if is(&mut c, "!") || is(&mut c, "?") || (kind(&mut c) == 276) {
         return true;
     }
     if (is(&mut c, "==") || is(&mut c, "!=")) && is_at(&mut c, p + 1, "None") {
@@ -61902,7 +62436,7 @@ fn arm_body<a>(c: (&a mut C)) -> unit {
             "an arm body is one expression, not a statement: write `Pat => { x = 1; }`"
         );
     }
-    if ((261 < kind(&mut c)) & (kind(&mut c) < 267)) | (kind(&mut c) == 275) {
+    if ((261 < kind(&mut c)) & (kind(&mut c) < 267)) | (kind(&mut c) == 275) | (kind(&mut c) == 277) | (kind(&mut c) == 278) {
         fail(
             &mut c,
             "an arm body is one expression, not a statement: write `Pat => { x += 1; }`"
@@ -62133,6 +62667,8 @@ fn statement_head<a, b>(t: &b [u8]) -> bool {
         || same(t, "return")
         || same(t, "break")
         || same(t, "continue")
+        || same(t, "defer")
+        || same(t, "errdefer")
         || same(t, "unsafe")
         || same(t, "drop")
         || same(t, "write")
@@ -62186,7 +62722,7 @@ fn if_arm<a>(c: (&a mut C), hint: u64, hint_at: u64, slot: u64) -> u64 {
     owners := c.resources.len();
     value_at := c.pos;
     mut v = expr_expected(&mut c, 0, hint);
-    if (kind(&mut c) == 61) || ((261 < kind(&mut c)) & (kind(&mut c) < 267)) || (kind(&mut c) == 275) {
+    if (kind(&mut c) == 61) || ((261 < kind(&mut c)) & (kind(&mut c) < 267)) || (kind(&mut c) == 275) || (kind(&mut c) == 277) || (kind(&mut c) == 278) {
         diag_help(&mut c, "write `{ value }` for the arm and the write outside the `if`");
         fail_at(
             &mut c,
@@ -62915,10 +63451,8 @@ fn record_member<a, b>(c: (&a mut C), base: Val, name: &b [u8]) -> Val {
 // position instead: its shared key and exclusive value are the two bindings, the same split as
 // `Entry`. A single reference is held for the whole loop (in a hidden binding), so the body cannot
 // grow the map, and only the exclusive form can write to a value.
-fn map_loop<a, b, d>(c: (&a mut C), name: &b [u8], value_name: &d [u8]) -> unit {
-    loopbase := c.resources.len();
+fn map_loop<a, b, d>(c: (&a mut C), name: &b [u8], value_name: &d [u8], map: Val, loopbase: u64) -> unit {
     locals_base := c.locals.len();
-    map := expr(&mut c, 0);
     // `&m`, `&mut m` and an already-borrowed map all iterate; an owned map would be moved, so it
     // is refused with the fix written out.
     mut mapty = 0;
@@ -62977,6 +63511,7 @@ fn map_loop<a, b, d>(c: (&a mut C), name: &b [u8], value_name: &d [u8]) -> unit 
         brk: end,
         cont: step,
         mark: loopmark,
+        defers: c.defers.len(),
         loopcheck: ownership::snapshot(&c.check),
         breaks: ownership::new(),
         hasbreak: 0,
@@ -63161,6 +63696,12 @@ fn local_function<a>(c: (&a mut C)) -> unit {
 }
 fn statement<a>(c: (&a mut C)) -> unit {
     lo := c.pos;
+    if (c.tail_now == 0) && (is(&mut c, "defer") || is(&mut c, "errdefer")) {
+        // Registered, not run: its facts are stated where it is compiled, at the exits.
+        emit_loc(&mut c);
+        defer_statement(&mut c);
+        return ();
+    }
     statement_body(&mut c);
     pv_ir_statement(&mut c, lo, c.pos);
     return ();
@@ -63168,9 +63709,13 @@ fn statement<a>(c: (&a mut C)) -> unit {
 // `return x;` (how 0), and the two places a value is returned without the word: a body's tail
 // expression `x }` (how 1) and an arm `P => x,` of a `match` that is a body's tail (how 2). All three
 // are one exit, so `fn f() -> u64 { x }` is the same program as `fn f() -> u64 { return x; }`.
+// `opt ?? return x` (how 3) is `return x` without the `;`, which belongs to the enclosing statement.
 fn return_exit<a>(c: (&a mut C), how: u64) -> unit {
     rstart := c.pos;
     expected_result := c.result;
+    if c.in_defer != 0 {
+        fail_at(&mut c, rstart, "`return` cannot leave a `defer` body: it runs while the scope is already exiting");
+    }
     exchange(&mut c.in_return, 1);
     // A bare `return;` is legal exactly when the enclosing function's result is unit: unit is the
     // absent-value type, so `return ()` would name a value the function does not have, falling
@@ -63181,7 +63726,9 @@ fn return_exit<a>(c: (&a mut C), how: u64) -> unit {
     // The unit value of a bare `return;` is a slot of its own: slot 0 is the first parameter's,
     // and checking that as the returned value made a borrowed parameter "escape".
     mut v = val(0, 1);
-    if (how == 0) && is(&mut c, ";") {
+    // `opt ?? return` (how 3) ends where the enclosing expression goes on.
+    bare := is(&mut c, ";") || ((how == 3) && (is(&mut c, ")") || is(&mut c, ",") || is(&mut c, "}")));
+    if ((how == 0) || (how == 3)) && bare {
         v = val(imm(&mut c, 0), 1);
         if (expected_result != 1) && !(is_inferred_result(&mut c, expected_result) && (inferred_ok_type(&mut c, expected_result) == 1)) {
             mut said = copy_bytes("`return` needs a value: this function returns `");
@@ -63196,7 +63743,8 @@ fn return_exit<a>(c: (&a mut C), how: u64) -> unit {
         }
         v = expr_expected(&mut c, 0, hint);
     }
-    if (how != 0) & (expected_result == 1) & (c.raw == 0) & (c.tolerant == 0) & (v.ty != 1) & (v.ty != NO_TYPE) {
+    written := v.ty;
+    if (how != 0) & (how != 3) & (expected_result == 1) & (c.raw == 0) & (c.tolerant == 0) & (v.ty != 1) & (v.ty != NO_TYPE) {
         // `fn f() { a + 1 }`: the tail of a unit body has a value nothing returns.
         this := source_type_name(&mut c, v.ty);
         mut help = copy_bytes("end it with `;` to discard the value, or declare the result: `-> ");
@@ -63230,7 +63778,12 @@ fn return_exit<a>(c: (&a mut C), how: u64) -> unit {
     ref_result(&mut c, v.t, v.ty, rterm, rstart);
     move_out(&mut c, val(v.t, v.ty));
     callback_copy_back(&mut c);
-    cleanup(&mut c, 0);
+    // The value is made before the defers run, so a defer cannot change what is returned.
+    mut err = 0;
+    if (c.defers.len() != 0) && (is_inferred_result(&mut c, expected_result) || is_result_union(&mut c, expected_result)) {
+        err = returned_failure(&mut c, written, expected_result);
+    }
+    exit_cleanup(&mut c, 0, 0, err, v.t, v.ty);
     restore := c.export_tls;
     if restore != 0 {
         tls_leave_callback(&mut c, restore, c.export_adopt, c.export_pin);
@@ -63311,6 +63864,9 @@ fn break_or_continue<a>(c: (&a mut C), need_semi: bool) -> unit {
         advance(&mut c);
     }
     idx := find_loop_frame(&mut c, lbl, at);
+    if (c.in_defer != 0) && (idx < c.defer_loops) {
+        fail_at(&mut c, at, "a `break` or `continue` cannot leave a `defer` body: it runs while the scope is already exiting");
+    }
     mut dst = c.loop_frames[idx].cont;
     if b {
         dst = c.loop_frames[idx].brk;
@@ -63318,7 +63874,7 @@ fn break_or_continue<a>(c: (&a mut C), need_semi: bool) -> unit {
     mark := c.loop_frames[idx].mark;
     if b {
         is_expr := c.loop_frames[idx].is_expr;
-        has_val := !is(&mut c, ";") && !is(&mut c, "}") && !is(&mut c, ",");
+        has_val := !is(&mut c, ";") && !is(&mut c, "}") && !is(&mut c, ",") && !is(&mut c, ")");
         if has_val {
             if is_expr == 0 {
                 fail_at(&mut c, at, "only a `loop` expression can `break` with a value");
@@ -63363,7 +63919,8 @@ fn break_or_continue<a>(c: (&a mut C), need_semi: bool) -> unit {
     if need_semi {
         expect(&mut c, ";");
     }
-    cleanup(&mut c, mark);
+    frame_defers := c.loop_frames[idx].defers;
+    exit_cleanup(&mut c, mark, frame_defers, 0, 0, 0);
     if b {
         edge := ownership::snapshot(&c.check);
         if c.loop_frames[idx].hasbreak != 0 {
@@ -63823,23 +64380,55 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         if (c.pv_on != 0) & (names.len() == 0) {
             loop_name = name.copy();
         }
-        // `for k, v in &m` names both halves of a map pair; `map_loop` lowers that form.
+        // `for k, v in &m` names both halves of a map pair; `map_loop` lowers that form. Over a
+        // slice, a vector or an array, `for i, x in xs` names the index and the element
+        // (grail-0.4.0-spec.md, 3.5), and `for i, (a, b) in &pairs` takes a tuple element apart.
         mut second = u8[];
+        mut index_name = u8[];
         if eat(&mut c, ",") {
-            second = ident(&mut c);
+            if names.len() != 0 {
+                fail(&mut c, "`for (a, b), x` is not a loop form: the index comes first, `for i, (a, b) in xs`");
+            }
+            if is(&mut c, "(") {
+                index_name = exchange(&mut name, copy_bytes("__element"));
+                names = pattern_names(&mut c);
+                loop_name = u8[];
+            } else {
+                second = ident(&mut c);
+            }
         }
         expect(&mut c, "in");
-        if second.len() != 0 {
-            map_loop(&mut c, name, second);
-            return ();
-        }
         loopbase := c.resources.len();
         iter_at := c.pos;
         old_for_nr := exchange(&mut c.no_range, 1);
         mut v = expr(&mut c, 0);
         exchange(&mut c.no_range, old_for_nr);
         iter_end := c.pos;
-        if (c.raw == 0) & (v.ty != 0) {
+        if second.len() != 0 {
+            mut maybe_map = v.ty;
+            if (c.raw == 0) && (ty_kind(&mut c, maybe_map) == 7) {
+                maybe_map = ty_arg(&mut c, maybe_map);
+            }
+            if (c.raw != 0) || is_map_type(&mut c, maybe_map) {
+                map_loop(&mut c, name, second, v, loopbase);
+                return ();
+            }
+            index_name = exchange(&mut name, second);
+            loop_name = u8[];
+        }
+        if (index_name.len() != 0) && (c.raw == 0) {
+            mut ity = v.ty;
+            while ty_kind(&mut c, ity) == 7 {
+                ity = ty_arg(&mut c, ity);
+            }
+            ik := ty_kind(&mut c, ity);
+            sequence := is_array(&mut c, ity) || (ik == 3) || (ik == 4) || (ik == 5) || (ik == 6) || (ik == 27);
+            if !sequence || ((kind(&mut c) == 46) && (next_kind(&mut c) == 46)) {
+                diag_help(&mut c, "count with `for i in n` or `for i in a..b`; an iterator has no index");
+                fail_at(&mut c, iter_at, "`for i, x` needs a slice, vector or array (or `&m` of a map, for its keys and values)");
+            }
+        }
+        if (c.raw == 0) & (v.ty != 0) & (index_name.len() == 0) {
             if iterator_loop(&mut c, name.copy(), v.t, v.ty, loopbase, &names) {
                 return ();
             }
@@ -64041,6 +64630,7 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
             brk: end,
             cont: step,
             mark: loopmark,
+            defers: c.defers.len(),
             loopcheck: ownership::snapshot(&c.check),
             breaks: ownership::new(),
             hasbreak: 0,
@@ -64218,6 +64808,12 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
             }
             tuple_element_bind(&mut c, &names, ety, slot);
         }
+        if index_name.len() != 0 {
+            // The index is a copy of the counter: the body cannot reach the word `incq` steps.
+            get(&mut c, i, "%rax");
+            index := save(&mut c);
+            bind(&mut c, index_name.copy(), 0, index, 0);
+        }
         if (byref == 0) & (consume == 0) {
             entry = ownership::snapshot(&c.check);
         }
@@ -64236,6 +64832,28 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
                 } else {
                     pv_add(&mut guard, 0, loop_name, last, 0);
                 }
+            }
+        } else if index_name.len() != 0 {
+            // `for i, x in xs` states `i < xs.len` (an array's `i < N`): the loop pins the sequence,
+            // so a body that cannot change its length keeps the fact (pv_loop_kill drops it otherwise).
+            mut len_term = u8[];
+            if arrty != 0 {
+                decimal(&mut len_term, array_len(&mut c, arrty));
+            } else {
+                mut from = iter_at;
+                if kind_at(&mut c, from) == 38 {
+                    from += 1;
+                    if is_at(&mut c, from, "mut") {
+                        from += 1;
+                    }
+                }
+                len_term = pv_span_term(&mut c, from, iter_end);
+                if len_term.len() != 0 {
+                    push_bytes(&mut len_term, ".len");
+                }
+            }
+            if (len_term.len() != 0) & (c.pv_on != 0) {
+                pv_add(&mut guard, 0, index_name, len_term, 0);
             }
         } else {
             mut last = pv_span_term(&mut c, iter_at, iter_end);
@@ -72775,6 +73393,9 @@ pub fn main() -> u64 {
         if_target: 0,
         if_target_set: 0,
         loop_frames: LoopFrame[],
+        defers: Defer[],
+        in_defer: 0,
+        defer_loops: 0,
         pending_label: u8[],
         pending_loop_expr: 0,
         no_range: 0,
