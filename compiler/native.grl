@@ -1716,7 +1716,7 @@ fn module_index<a>(name: &a [u8], from: u64) -> u64 {
         if (d < 48) || (57 < d) {
             return 0;
         }
-        n = n * 10 + (d - 48);
+        n = n * 10 + u64(d - 48);
         i += 1;
     }
     return n + 1;
@@ -2086,7 +2086,7 @@ fn dlocation<a>(out: (&a mut u8[]), slot: u64) -> unit {
     duleb(&mut out, expr.len());
     for i in expr.len() {
         dput(&mut out, view(".byte "));
-        dnum(&mut out, expr[i]);
+        dnum(&mut out, u64(expr[i]));
         dput(&mut out, view("\n"));
     }
     return ();
@@ -4360,7 +4360,7 @@ fn ffi_hooks_leave<a, b>(c: (&a mut C), slot: u64, block_here: bool, symbol: &b 
     mark(&mut c, name);
     for i in symbol.len() {
         o(&mut c, view(".byte "));
-        on(&mut c, symbol[i]);
+        on(&mut c, u64(symbol[i]));
         c.out.push(10);
     }
     o(&mut c, view(".byte 0\n.popsection\nleaq "));
@@ -5075,7 +5075,7 @@ fn win_number<a>(s: &a [u8], a: u64, e: u64) -> u64 {
     mut n = 0;
     mut i = a;
     while i < e {
-        n = n * 10 + (s[i] - 48);
+        n = n * 10 + u64(s[i] - 48);
         i = i + 1;
     }
     return n;
@@ -5217,7 +5217,7 @@ fn arm_saved_reg<a>(text: &a [u8], a: u64, e: u64) -> u64 {
                 scanning = 0;
             } else {
                 if (48 <= text[i]) & (text[i] <= 57) {
-                    n = n * 10 + (text[i] - 48);
+                    n = n * 10 + u64(text[i] - 48);
                 }
                 i = i + 1;
             }
@@ -7619,7 +7619,7 @@ fn bind_loan<a>(c: (&a mut C), value: u64, source: u64, target: u64, mode: u64) 
         }
         // A slice holds its loan the way a reference does: a borrow inside what it borrows is a
         // re-borrow through it.
-        if ty_kind(&mut c, ty) == 27 {
+        if (ty_kind(&mut c, ty) == 27) || (ty_kind(&mut c, ty) == 5) {
             borrowed := slice_source(&mut c, source);
             if (borrowed != 0) && ownership::ancestor(&c.check, borrowed, target) {
                 authority = source + 1;
@@ -16580,6 +16580,12 @@ fn bind_types<a, b>(c: (&a mut C), ty: u64, map: (&b u64[])) -> u64 {
         }
     }
     mut rs = type_regions(&mut c, ty);
+    if (k == 6) && (arg == int_type(&mut c, 8, 0)) {
+        return 2;
+    }
+    if (k == 27) && (arg == int_type(&mut c, 8, 0)) {
+        return intern_full(&mut c, 5, 0, mode, rs);
+    }
     env := ty_env(&mut c, ty);
     return intern_env(&mut c, k, arg, mode, rs, args, env);
 }
@@ -17222,6 +17228,9 @@ fn require_type<a>(c: (&a mut C), actual: u64, expected: u64) -> unit {
             return ();
         }
     }
+    if alias_byte_seq_match(&mut c, actual, want) {
+        return ();
+    }
     if (want == 0) & is_bool(&mut c, actual) {
         return ();
     }
@@ -17584,6 +17593,8 @@ fn split_at_mut_statement<a>(c: (&a mut C)) -> unit {
         width = 1;
     } else if flat_bytes(&mut c, elem) != 0 {
         width = flat_bytes(&mut c, elem);
+    } else if byte_elem(&mut c, elem) {
+        width = 1;
     } else if narrow_code(&mut c, elem) != 0 {
         width = 4;
     }
@@ -20217,6 +20228,9 @@ fn header_what<a>(c: (&a mut C), ty: u64) -> u64 {
         return 0;
     }
     e := ty_arg(&mut c, t);
+    if byte_elem(&mut c, e) {
+        return 4;
+    }
     if narrow_code(&mut c, e) != 0 {
         return 3;
     }
@@ -20230,6 +20244,9 @@ fn header_width<a>(c: (&a mut C), ty: u64) -> u64 {
         return 1;
     }
     e := ty_arg(&mut c, t);
+    if byte_elem(&mut c, e) {
+        return 1;
+    }
     if narrow_code(&mut c, e) != 0 {
         return 4;
     }
@@ -25185,6 +25202,9 @@ fn protocol_method_name<a, b>(c: (&a mut C), k: u64, name: &b [u8]) -> bool {
 // which it compares as words.
 fn builtin_contains<a>(c: (&a mut C), ty: u64) -> bool {
     k := ty_kind(&mut c, ty);
+    if (k == 3) || (k == 4) || (k == 5) {
+        return true;
+    }
     if (k != 6) & (k != 27) {
         return false;
     }
@@ -25294,6 +25314,9 @@ fn inherent_pattern_fits<a, b>(c: (&a mut C), pattern: u64, actual: u64, map: (&
     if (pk == ak) & ((pk == 27) || (pk == 5)) {
         return inherent_match(&mut c, ty_arg(&mut c, pattern), ty_arg(&mut c, actual), &mut map);
     }
+    if (pk == 27) & (ak == 5) {
+        return inherent_match(&mut c, ty_arg(&mut c, pattern), int_type(&mut c, 8, 0), &mut map);
+    }
     return inherent_match(&mut c, pattern, actual, &mut map);
 }
 // `type_matches` that binds every parameter the pattern names, even where the two types are already
@@ -25314,9 +25337,27 @@ fn inherent_match<a, b>(c: (&a mut C), pattern: u64, actual: u64, map: (&b mut u
     }
     mut a = actual;
     mut unwrapped = 0;
+    if (pk == 6) && (ty_kind(&mut c, a) == 3) {
+        return inherent_match(&mut c, ty_arg(&mut c, pattern), int_type(&mut c, 8, 0), &mut map);
+    }
+    if (pk == 27) && (ty_kind(&mut c, a) == 5) {
+        if ty_mode(&mut c, pattern) != ty_mode(&mut c, a) {
+            return false;
+        }
+        return inherent_match(&mut c, ty_arg(&mut c, pattern), int_type(&mut c, 8, 0), &mut map);
+    }
     if pk != ty_kind(&mut c, a) {
         // A specialisation binds a parameter to the concrete type it stands for.
         candidate := base_type(&mut c, a);
+        if (pk == 6) && (ty_kind(&mut c, candidate) == 3) {
+            return inherent_match(&mut c, ty_arg(&mut c, pattern), int_type(&mut c, 8, 0), &mut map);
+        }
+        if (pk == 27) && (ty_kind(&mut c, candidate) == 5) {
+            if ty_mode(&mut c, pattern) != ty_mode(&mut c, candidate) {
+                return false;
+            }
+            return inherent_match(&mut c, ty_arg(&mut c, pattern), int_type(&mut c, 8, 0), &mut map);
+        }
         if ty_kind(&mut c, candidate) == ty_kind(&mut c, a) {
             return false;
         }
@@ -25402,7 +25443,7 @@ fn inherent_bindings<a>(c: (&a mut C), key: u64, actual: u64) -> (u64, u64[]) {
 // The inherent method `name` that a written-type impl gives a receiver of type `ty`, or 0. An impl
 // whose owner is written concretely (`impl u64[]`) wins over a generic one (`impl<T> T[]`); two
 // impls that both define the name for the receiver are ambiguous, as two interfaces would be.
-fn inherent_method_for<a, b>(c: (&a mut C), ty: u64, name: &b [u8]) -> u64 {
+fn inherent_method_split<a, b>(c: (&a mut C), ty: u64, name: &b [u8]) -> (u64, u64) {
     mut exact = 0;
     mut generic = 0;
     for i in c.inherent_types.len() {
@@ -25433,10 +25474,14 @@ fn inherent_method_for<a, b>(c: (&a mut C), ty: u64, name: &b [u8]) -> u64 {
             generic = m;
         }
     }
-    if exact != 0 {
-        return exact;
+    return (exact, generic);
+}
+fn inherent_method_for<a, b>(c: (&a mut C), ty: u64, name: &b [u8]) -> u64 {
+    pair := inherent_method_split(&mut c, ty, name);
+    if pair.0 != 0 {
+        return pair.0;
     }
-    return generic;
+    return pair.1;
 }
 // Why a written-type impl that defines `name` does not apply to a receiver of type `ty`: the first
 // bound its parameters state that the receiver's type does not meet, as (message, help); both empty
@@ -29348,7 +29393,7 @@ fn constant_value<a, b, d>(c: (&a mut C), module: &b [u8], name: &d [u8]) -> Val
                 mark(&mut c, l);
                 for j in text.len() {
                     o(&mut c, view(".byte "));
-                    on(&mut c, text[j]);
+                    on(&mut c, u64(text[j]));
                     c.out.push(10);
                 }
                 o(&mut c, view(".byte 0\n.popsection\nleaq "));
@@ -29370,7 +29415,7 @@ fn constant_value<a, b, d>(c: (&a mut C), module: &b [u8], name: &d [u8]) -> Val
                 mark(&mut c, l);
                 for j in text.len() {
                     o(&mut c, view(".byte "));
-                    on(&mut c, text[j]);
+                    on(&mut c, u64(text[j]));
                     c.out.push(10);
                 }
                 o(&mut c, view(".byte 0\n.popsection\nleaq "));
@@ -29692,7 +29737,7 @@ fn static_seq_object<a>(c: (&a mut C), bytes: (&a u8[]), n: u64) -> u64 {
     mark(&mut c, data);
     for j in bytes.len() {
         o(&mut c, view(".byte "));
-        on(&mut c, bytes[j]);
+        on(&mut c, u64(bytes[j]));
         c.out.push(10);
     }
     o(&mut c, view(".byte 0\n.p2align 4\n.quad 0\n.quad 2\n"));
@@ -30024,7 +30069,7 @@ fn static_emit<a, b>(c: (&a mut C), i: u64, ready: u64, value: u64, text: &b [u8
     mark(&mut c, data);
     for j in bytes.len() {
         o(&mut c, view(".byte "));
-        on(&mut c, bytes[j]);
+        on(&mut c, u64(bytes[j]));
         c.out.push(10);
     }
     o(&mut c, view(".byte 0\n.p2align 4\n.quad 0\n.quad 2\n"));
@@ -35791,6 +35836,43 @@ fn caddr_store<a>(c: (&a mut C), slot: u64, ty: u64, value: u64) -> unit {
 }
 // Narrow vectors (`f32[]`, `u32[]`, `i32[]`) store 4-byte elements: 1 for f32, 2 for u32, 3 for
 // i32, 0 for any other element type.
+fn byte_elem<a>(c: (&a mut C), alias: u64) -> bool {
+    if c.raw != 0 {
+        return false;
+    }
+    elem := base_type(&mut c, alias);
+    return (elem != 0) & (ty_kind(&mut c, elem) == 18) & (ty_arg(&mut c, elem) == 8) & (ty_mode(&mut c, elem) == 0);
+}
+fn byte_vector<a>(c: (&a mut C), ty: u64) -> bool {
+    if c.raw != 0 {
+        return false;
+    }
+    vty := base_type(&mut c, ty);
+    if ty_kind(&mut c, vty) != 6 {
+        return false;
+    }
+    return byte_elem(&mut c, ty_arg(&mut c, vty));
+}
+fn alias_byte_seq_match<a>(c: (&a mut C), actual: u64, want: u64) -> bool {
+    ak := ty_kind(&mut c, actual);
+    wk := ty_kind(&mut c, want);
+    if (ak == 6) && (wk == 3) && (ty_kind(&mut c, ty_arg(&mut c, actual)) == 10) && byte_elem(&mut c, ty_arg(&mut c, actual)) {
+        return true;
+    }
+    if (ak == 3) && (wk == 6) && (ty_kind(&mut c, ty_arg(&mut c, want)) == 10) && byte_elem(&mut c, ty_arg(&mut c, want)) {
+        return true;
+    }
+    if (ak == 27) && (wk == 5) && (ty_mode(&mut c, actual) == ty_mode(&mut c, want)) && (ty_kind(&mut c, ty_arg(&mut c, actual)) == 10) && byte_elem(&mut c, ty_arg(&mut c, actual)) {
+        return true;
+    }
+    if (ak == 5) && (wk == 27) && (ty_mode(&mut c, actual) == ty_mode(&mut c, want)) && (ty_kind(&mut c, ty_arg(&mut c, want)) == 10) && byte_elem(&mut c, ty_arg(&mut c, want)) {
+        return true;
+    }
+    if (ak == 7) && (wk == 7) && (ty_mode(&mut c, actual) == ty_mode(&mut c, want)) {
+        return alias_byte_seq_match(&mut c, ty_arg(&mut c, actual), ty_arg(&mut c, want));
+    }
+    return false;
+}
 fn narrow_code<a>(c: (&a mut C), alias: u64) -> u64 {
     if c.raw != 0 {
         return 0;
@@ -36894,7 +36976,7 @@ fn static_literal_view<a>(c: (&a mut C)) -> Val {
     mark(&mut c, data);
     for i in bytes.len() {
         o(&mut c, view(".byte "));
-        on(&mut c, bytes[i]);
+        on(&mut c, u64(bytes[i]));
         c.out.push(10);
     }
     o(&mut c, view(".byte 0\n.p2align 4\n.quad 0\n.quad 2\n"));
@@ -36935,7 +37017,7 @@ fn static_literal_string_ref<a>(c: (&a mut C)) -> Val {
     mark(&mut c, data);
     for i in bytes.len() {
         o(&mut c, view(".byte "));
-        on(&mut c, bytes[i]);
+        on(&mut c, u64(bytes[i]));
         c.out.push(10);
     }
     o(&mut c, view(".byte 0\n.p2align 4\n.quad 0\n.quad 2\n"));
@@ -36981,7 +37063,7 @@ fn static_literal_cstr<a>(c: (&a mut C)) -> Val {
     mark(&mut c, data);
     for i in bytes.len() {
         o(&mut c, view(".byte "));
-        on(&mut c, bytes[i]);
+        on(&mut c, u64(bytes[i]));
         c.out.push(10);
     }
     o(&mut c, view(".popsection\nleaq "));
@@ -37046,7 +37128,7 @@ fn rodata_bytes<a, b>(c: (&a mut C), bytes: (&b u8[])) -> u64 {
     mark(&mut c, l);
     for i in bytes.len() {
         o(&mut c, view(".byte "));
-        on(&mut c, bytes[i]);
+        on(&mut c, u64(bytes[i]));
         c.out.push(10);
     }
     o(&mut c, view(".byte 0\n.popsection\nleaq "));
@@ -37165,6 +37247,10 @@ fn infer_type<a, b>(c: (&a mut C), formal: u64, actual: u64, map: (&b mut u64[])
     }
     // A vector reference passed for a typed slice is the slice over the whole vector (coerce_view):
     // the element type is inferred from the vector's.
+    if (k == 6) && (ak == 3) {
+        infer_type(&mut c, arg, int_type(&mut c, 8, 0), &mut map);
+        return ();
+    }
     if (k == 27) && (ak == 5) {
         fm := ty_mode(&mut c, formal);
         am := ty_mode(&mut c, actual);
@@ -37440,6 +37526,9 @@ fn structural_eq<a>(c: (&a mut C), x: u64, y: u64, ty: u64, depth: u64) -> u64 {
     }
     if (k == 6) || (k == 27) {
         e := ty_arg(&mut c, ty);
+        if byte_elem(&mut c, e) {
+            return invoke(&mut c, view("rt_seq_cmp"), three(op, x, y));
+        }
         ek := ty_kind(&mut c, e);
         if (e == 0) || (ek == 18) || (ek == 19) || (ek == 22) {
             if narrow_code(&mut c, e) != 0 {
@@ -38398,7 +38487,7 @@ fn array_same_width<a>(c: (&a mut C), elem: u64) -> bool {
     if is_array(&mut c, elem) {
         return true;
     }
-    if elem == int_type(&mut c, 8, 0) {
+    if byte_elem(&mut c, elem) {
         return true;
     }
     if narrow_code(&mut c, elem) != 0 {
@@ -38940,6 +39029,12 @@ fn canonical_type<a, b>(c: (&a mut C), ty: u64, next: (&b mut u64)) -> u64 {
         n := load(next) + 1;
         exchange(&mut next, n);
         rs.push(n);
+    }
+    if (k == 6) && (arg == int_type(&mut c, 8, 0)) {
+        return 2;
+    }
+    if (k == 27) && (arg == int_type(&mut c, 8, 0)) {
+        return intern_full(&mut c, 5, 0, mode, rs);
     }
     env := ty_env(&mut c, ty);
     return intern_env(&mut c, k, arg, mode, rs, args, env);
@@ -40967,6 +41062,8 @@ fn parallel_zip_builtin<a>(c: (&a mut C)) -> Val {
             }
             if flat_bytes(&mut c, elem) != 0 {
                 w = flat_bytes(&mut c, elem);
+            } else if byte_elem(&mut c, elem) {
+                w = 1;
             } else if narrow_code(&mut c, elem) != 0 {
                 w = 4;
             }
@@ -42898,7 +42995,7 @@ fn format_raw<a, b>(c: (&a mut C), acc: u64, piece: &b [u8]) -> unit {
     mark(&mut c, l);
     for i in piece.len() {
         o(&mut c, view(".byte "));
-        on(&mut c, piece[i]);
+        on(&mut c, u64(piece[i]));
         c.out.push(10);
     }
     o(&mut c, view(".popsection\nleaq "));
@@ -43039,6 +43136,9 @@ fn element_code<a>(c: (&a mut C), ty: u64) -> u64 {
     }
     if (k == 6) || (k == 27) {
         inner := ty_arg(&mut c, ty);
+        if byte_elem(&mut c, inner) {
+            return 4;
+        }
         sub := element_code(&mut c, inner);
         if sub == 0 {
             return 0;
@@ -43142,7 +43242,7 @@ fn parse_spec<a, b>(c: (&a mut C), text: &b [u8], start: u64) -> FormatSpec {
         x := text[i + 1];
         if (x == 60) || (x == 62) || (x == 94) {
             if text[i] != 125 {
-                sp.fill = text[i];
+                sp.fill = u64(text[i]);
                 i += 1;
             }
         }
@@ -43175,7 +43275,7 @@ fn parse_spec<a, b>(c: (&a mut C), text: &b [u8], start: u64) -> FormatSpec {
         if (d < 48) || (57 < d) {
             break;
         }
-        sp.width = sp.width * 10 + d - 48;
+        sp.width = sp.width * 10 + u64(d) - 48;
         if 1000 < sp.width {
             fail(&mut c, view("format width too large"));
         }
@@ -43191,7 +43291,7 @@ fn parse_spec<a, b>(c: (&a mut C), text: &b [u8], start: u64) -> FormatSpec {
                 if (d < 48) || (57 < d) {
                     break;
                 }
-                n = n * 10 + d - 48;
+                n = n * 10 + u64(d) - 48;
                 any = 1;
                 if 300 < n {
                     fail(&mut c, view("format precision too large"));
@@ -43300,10 +43400,10 @@ fn decode_literal<a>(c: (&a mut C), p: u64) -> u8[] {
             done = 1;
         }
         if e == 120 {
-            if i + 2 >= en - 1 || !is_hex_digit(c.src[i + 1]) || !is_hex_digit(c.src[i + 2]) {
+            if i + 2 >= en - 1 || !is_hex_digit(u64(c.src[i + 1])) || !is_hex_digit(u64(c.src[i + 2])) {
                 fail(&mut c, view("\\x escape needs two hex digits"));
             }
-            v := hex(c.src[i + 1]) * 16 + hex(c.src[i + 2]);
+            v := hex(u64(c.src[i + 1])) * 16 + hex(u64(c.src[i + 2]));
             if !is_bytes && (127 < v) {
                 fail(&mut c, view("\\x escape above \\x7F would make invalid UTF-8; use \\u{...}"));
             }
@@ -43322,7 +43422,7 @@ fn decode_literal<a>(c: (&a mut C), p: u64) -> u8[] {
             mut v = 0;
             mut digits = 0;
             while (j < en - 1) & (c.src[j] != 125) {
-                d := c.src[j];
+                d := u64(c.src[j]);
                 if d != 95 {
                     if !is_hex_digit(d) {
                         fail(&mut c, view("invalid hex digit in \\u{...} escape"));
@@ -43379,7 +43479,7 @@ fn print_raw<a, b>(c: (&a mut C), piece: &b [u8]) -> unit {
     mark(&mut c, l);
     for i in piece.len() {
         o(&mut c, view(".byte "));
-        on(&mut c, piece[i]);
+        on(&mut c, u64(piece[i]));
         c.out.push(10);
     }
     o(&mut c, view(".popsection\nleaq "));
@@ -44934,7 +45034,9 @@ fn parallel_split_builtin<a>(c: (&a mut C), data: Val) -> Val {
         if contains_task(&mut c, elem, 0) {
             fail(&mut c, view("parallel_split cannot hand Task or job handles to workers"));
         }
-        if narrow_code(&mut c, elem) != 0 {
+        if byte_elem(&mut c, elem) {
+            width = imm(&mut c, 1);
+        } else if narrow_code(&mut c, elem) != 0 {
             width = imm(&mut c, 4);
         }
     } else {
@@ -45866,7 +45968,7 @@ fn float_bits_p<a, b>(c: (&a mut C), text: &b [u8], p: u64) -> u64 {
         if d == 46 {
             seen_dot = 1;
         } else {
-            big_mul_add(&mut mantissa, 10, d - 48);
+            big_mul_add(&mut mantissa, 10, u64(d - 48));
             if seen_dot != 0 {
                 fraction_digits += 1;
             }
@@ -45884,7 +45986,7 @@ fn float_bits_p<a, b>(c: (&a mut C), text: &b [u8], p: u64) -> u64 {
             }
         }
         while i < text.len() {
-            exponent = exponent * 10 + text[i] - 48;
+            exponent = exponent * 10 + u64(text[i]) - 48;
             if 100000 < exponent {
                 fail(&mut c, view("float literal exponent too large"));
             }
@@ -46209,7 +46311,7 @@ fn char_literal<a>(c: (&a mut C), tok: u64) -> u64 {
             mut v = 0;
             mut i = 4;
             while i + 2 < t.len() {
-                d := t[i];
+                d := u64(t[i]);
                 if d != 95 {
                     v = v * 16 + hex(d);
                     if 1114111 < v {
@@ -46223,23 +46325,23 @@ fn char_literal<a>(c: (&a mut C), tok: u64) -> u64 {
             }
             return v;
         }
-        return e;
+        return u64(e);
     }
     if b < 128 {
-        return b;
+        return u64(b);
     }
     mut need = 1;
-    mut v = b & 31;
+    mut v = u64(b & 31);
     if 223 < b {
         need = 2;
-        v = b & 15;
+        v = u64(b & 15);
     }
     if 239 < b {
         need = 3;
-        v = b & 7;
+        v = u64(b & 7);
     }
     for i in need {
-        v = v * 64 + (t[2 + i] & 63);
+        v = v * 64 + u64(t[2 + i] & 63);
     }
     return v;
 }
@@ -46249,12 +46351,12 @@ fn byte_literal<a>(c: (&a mut C), tok: u64) -> u64 {
     if t.len() < 4 {
         fail(&mut c, view("invalid byte literal"));
     }
-    b := t[2];
+    b := u64(t[2]);
     if b == 92 {
         if t.len() < 5 {
             fail(&mut c, view("invalid escape in byte literal"));
         }
-        e := t[3];
+        e := u64(t[3]);
         if e == 110 {
             return 10;
         }
@@ -46271,10 +46373,10 @@ fn byte_literal<a>(c: (&a mut C), tok: u64) -> u64 {
             return e;
         }
         if e == 120 {
-            if (t.len() != 7) || !is_hex_digit(t[4]) || !is_hex_digit(t[5]) {
+            if (t.len() != 7) || !is_hex_digit(u64(t[4])) || !is_hex_digit(u64(t[5])) {
                 fail(&mut c, view("byte literal \\x escape requires two hex digits"));
             }
-            return hex(t[4]) * 16 + hex(t[5]);
+            return hex(u64(t[4])) * 16 + hex(u64(t[5]));
         }
         fail(&mut c, view("invalid escape in byte literal"));
     }
@@ -46306,7 +46408,7 @@ fn literal_value<a, b>(c: (&a mut C), t: &b [u8]) -> u64 {
     mut v = 0;
     mut any = 0;
     while i < t.len() {
-        d := t[i];
+        d := u64(t[i]);
         i += 1;
         if d == 95 {
             continue;
@@ -46882,13 +46984,7 @@ fn adopt_value<a>(c: (&a mut C), initial: Val, start: u64, end: u64, expected: u
     if !literal_target(&mut c, expected) {
         return v;
     }
-    // A byte read (`bytes[i]`) is an untyped word in 0..255: it adopts any integer type that
-    // holds 0..255 without a check, like a literal that fits.
-    if (v.ty == 0) & (c.byte_start == start) & (c.byte_end == end) & (c.raw == 0) {
-        if literal_fits(&mut c, expected, 255, 0) != 0 {
-            return val(v.t, expected);
-        }
-    }
+    // A byte read (`bytes[i]`) has fixed type `u8` (like Rust/Zig and `[u8; N][i]`).
     if (c.lit_start != start) || (c.lit_end != end) {
         return v;
     }
@@ -48417,7 +48513,9 @@ fn whole_slice<a>(c: (&a mut C), x: Val, write: bool) -> Val {
     start := imm(&mut c, 0);
     end := apply(&mut c, view("rt_len"), one(xt));
     mut width = 8;
-    if narrow_code(&mut c, elem) != 0 {
+    if byte_elem(&mut c, elem) {
+        width = 1;
+    } else if narrow_code(&mut c, elem) != 0 {
         width = 4;
     }
     mut args = two(xt, start);
@@ -48992,11 +49090,11 @@ fn simd_named<a, b>(c: (&a mut C), n: &b [u8]) -> u64 {
     head := n[0];
     mut b = 0;
     for i in x - 1 {
-        b = b * 10 + n[1 + i] - 48;
+        b = b * 10 + u64(n[1 + i]) - 48;
     }
     mut l = 0;
     for i in n.len() - x - 1 {
-        l = l * 10 + n[x + 1 + i] - 48;
+        l = l * 10 + u64(n[x + 1 + i]) - 48;
     }
     if head == 102 {
         if b == 32 {
@@ -49181,7 +49279,7 @@ fn simd_index_literal<a>(c: (&a mut C), limit: u64) -> u64 {
         if (text[i] < 48) || (57 < text[i]) {
             fail(&mut c, view("a lane index is an integer literal"));
         }
-        k = k * 10 + text[i] - 48;
+        k = k * 10 + u64(text[i]) - 48;
     }
     if limit <= k {
         fail(&mut c, view("the lane index is past the last lane it can name"));
@@ -49430,7 +49528,7 @@ fn simd_method<a, b>(c: (&a mut C), value: Val, name: &b [u8]) -> Val {
             if (text[i] < 48) || (57 < text[i]) {
                 fail(&mut c, view("a lane index is an integer literal"));
             }
-            k = k * 10 + text[i] - 48;
+            k = k * 10 + u64(text[i]) - 48;
         }
         if simd_lanes(&mut c, ty) <= k {
             fail(&mut c, view("the lane index is past the vector's last lane"));
@@ -50927,11 +51025,22 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
     // or bools stays the compiler's own (builtin_contains). A declared type's own methods were looked
     // up above (k == 8).
     if ((k != 8) || written) & !(same(view(name), view("contains")) & builtin_contains(&mut c, xty)) {
-        mut method = inherent_method_for(&mut c, xty, view(name));
-        // A byte vector or a string is byte text: when no impl names it as it stands, the impls of
-        // `[u8]` are the ones it is asking for, and the receiver is viewed for the call below.
+        direct := inherent_method_split(&mut c, xty, view(name));
+        mut method = direct.0;
+        // A byte vector or a string is byte text: concrete `impl [u8]` methods (like `strings::find`)
+        // take priority over generic `impl<T> T[]` methods, and generic `impl<T> [T]` methods serve as
+        // the final fallback when neither defines the name.
         if (method == 0) & byte_sequence_value(&mut c, inty) {
-            method = inherent_method_for(&mut c, view_type_of(&mut c), view(name));
+            bpair := inherent_method_split(&mut c, view_type_of(&mut c), view(name));
+            if bpair.0 != 0 {
+                method = bpair.0;
+            } else if direct.1 != 0 {
+                method = direct.1;
+            } else {
+                method = bpair.1;
+            }
+        } else if method == 0 {
+            method = direct.1;
         }
         // A vector is a slice of itself: when no impl names the method for `T[]`, the impls of
         // `[T]` are the ones it is asking for (Rust's `Vec<T>` deref to `[T]`), and the receiver is
@@ -50987,6 +51096,30 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
                 rinput = slot;
                 rinty = sty;
                 rxty = sty;
+            } else if (ty_kind(&mut c, formal) == 27) && (ty_kind(&mut c, inty) == 5) {
+                fm := ty_mode(&mut c, formal);
+                if (fm != 0) && (ty_mode(&mut c, inty) == 0) {
+                    fail(&mut c, view("method needs a mutable receiver but got a shared reference"));
+                }
+                viewed := reborrow_view(&mut c, val(input, inty), intern_full(&mut c, 5, 0, fm, u64[]));
+                rinput = viewed.t;
+                rinty = viewed.ty;
+                rxty = viewed.ty;
+            } else if (ty_kind(&mut c, formal) == 27) && byte_sequence_value(&mut c, inty) {
+                fm := ty_mode(&mut c, formal);
+                vformal := intern_full(&mut c, 5, 0, fm, u64[]);
+                mut viewed = val(input, inty);
+                if fm != 0 {
+                    borrowed := method_receiver(&mut c, input, inty, xty, reference_type(&mut c, xty, fm));
+                    viewed = coerce_view(&mut c, borrowed, vformal);
+                } else {
+                    viewed = coerce_view(&mut c, viewed, vformal);
+                }
+                if ty_kind(&mut c, viewed.ty) == 5 {
+                    rinput = viewed.t;
+                    rinty = viewed.ty;
+                    rxty = viewed.ty;
+                }
             }
             if ty_kind(&mut c, formal) == 5 {
                 mut viewed = val(input, inty);
@@ -51308,7 +51441,9 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
                 fail(&mut c, view("copy requires a byte collection or a vector of plain values"));
             }
             mut f = "rt_vec_copy";
-            if narrow_code(&mut c, elem) != 0 {
+            if byte_elem(&mut c, elem) {
+                f = "rt_copy";
+            } else if narrow_code(&mut c, elem) != 0 {
                 f = "rt_vec_copy4";
             }
             slot := apply(&mut c, view(f), one(xt));
@@ -51386,7 +51521,9 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
         v = adopt_value(&mut c, v, vstart, vend, elem);
         require_type(&mut c, v.ty, elem);
         mut f = "rt_vec_contains";
-        if narrow_code(&mut c, elem) != 0 {
+        if byte_elem(&mut c, elem) {
+            f = "rt_bytes_contains";
+        } else if narrow_code(&mut c, elem) != 0 {
             f = "rt_vec_contains4";
         }
         r := invoke(&mut c, view(f), two(xt, v.t));
@@ -51451,12 +51588,16 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
         insist := (c.raw != 0) || eat(&mut c, view("!"));
         if k == 3 {
             require_write(&mut c, xt);
+            mut rty = 0;
+            if c.raw == 0 {
+                rty = int_type(&mut c, 8, 0);
+            }
             if insist {
-                return val(apply(&mut c, view("rt_popb"), one(xt)), 0);
+                return val(apply(&mut c, view("rt_popb"), one(xt)), rty);
             }
             had := apply(&mut c, view("rt_len"), one(xt));
             byte := apply(&mut c, view("rt_popb_quiet"), one(xt));
-            return pop_option(&mut c, had, byte, 0);
+            return pop_option(&mut c, had, byte, rty);
         }
         root := place_of(&mut c, xt);
         if c.raw == 0 {
@@ -51464,6 +51605,16 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
         }
         capture_authority(&mut c, root);
         require_write(&mut c, xt);
+        if byte_elem(&mut c, ty) {
+            if insist {
+                element := apply(&mut c, view("rt_popb"), one(xt));
+                own(&mut c, element, ty);
+                return val(element, ty);
+            }
+            had := apply(&mut c, view("rt_len"), one(xt));
+            byte := apply(&mut c, view("rt_popb_quiet"), one(xt));
+            return pop_option(&mut c, had, byte, ty);
+        }
         code := narrow_code(&mut c, ty);
         if code != 0 {
             if insist {
@@ -51528,21 +51679,7 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
         return_bonds(&mut c, root, result, 1);
         return out;
     }
-    if (k == 3) & (same(view(name), view("clear")) || same(view(name), view("truncate"))) {
-        mut keep = 0;
-        if same(view(name), view("truncate")) {
-            n := expr(&mut c, 0);
-            require_type(&mut c, n.ty, 0);
-            keep = n.t;
-        } else {
-            keep = imm(&mut c, 0);
-        }
-        expect(&mut c, view(")"));
-        require_write(&mut c, xt);
-        invoke(&mut c, view("rt_bytes_truncate"), two(xt, keep));
-        return val(imm(&mut c, 0), 1);
-    }
-    if (k == 6)
+    if ((k == 3) || (k == 6))
         & (
             same(view(name), view("reverse"))
                 || same(view(name), view("swap"))
@@ -51551,12 +51688,20 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
                 || same(view(name), view("truncate"))
                 || same(view(name), view("insert"))
         ) {
-        elem := ty_arg(&mut c, xty);
+        mut elem = int_type(&mut c, 8, 0);
+        if k == 6 {
+            elem = ty_arg(&mut c, xty);
+        }
+        is_byte := (k == 3) || byte_elem(&mut c, elem);
         code := narrow_code(&mut c, elem);
         width := flat_bytes(&mut c, elem);
         if same(view(name), view("reverse")) {
             expect(&mut c, view(")"));
             require_write(&mut c, xt);
+            if is_byte {
+                invoke(&mut c, view("rt_bytes_reverse"), one(xt));
+                return val(imm(&mut c, 0), 1);
+            }
             if width != 0 {
                 invoke(&mut c, view("rt_vec_reversew"), two(xt, imm(&mut c, width)));
                 return val(imm(&mut c, 0), 1);
@@ -51576,6 +51721,10 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
             require_type(&mut c, j.ty, 0);
             expect(&mut c, view(")"));
             require_write(&mut c, xt);
+            if is_byte {
+                invoke(&mut c, view("rt_bytes_swap"), three(xt, i.t, j.t));
+                return val(imm(&mut c, 0), 1);
+            }
             if width != 0 {
                 mut args = three(xt, i.t, j.t);
                 args.push(imm(&mut c, width));
@@ -51599,6 +51748,11 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
                 keep = imm(&mut c, 0);
             }
             expect(&mut c, view(")"));
+            require_write(&mut c, xt);
+            if is_byte {
+                invoke(&mut c, view("rt_bytes_truncate"), two(xt, keep));
+                return val(imm(&mut c, 0), 1);
+            }
             mut dropper = imm(&mut c, 0);
             // A word element's dropper (an inline element is dropped in place below).
             if needs_drop(&mut c, elem) && (width == 0) {
@@ -51607,7 +51761,6 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
                 o(&mut c, view("(%rip),%rax\n"));
                 dropper = save(&mut c);
             }
-            require_write(&mut c, xt);
             if (width != 0) && frame_drops(&mut c, elem) {
                 // Inline elements that own something are dropped in place as they go.
                 o(&mut c, view("leaq "));
@@ -51635,6 +51788,11 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
             seed_storage(&mut c, root, xty);
             capture_authority(&mut c, root);
             require_write(&mut c, xt);
+            if is_byte {
+                bval := apply(&mut c, view("rt_bytes_remove"), two(xt, i.t));
+                own(&mut c, bval, elem);
+                return val(bval, elem);
+            }
             if code != 0 {
                 unit := apply(&mut c, view("rt_vec_remove4"), two(xt, i.t));
                 element := narrow_decode(&mut c, code, unit);
@@ -51679,6 +51837,10 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
         check_writeback(&mut c, target, elem, source);
         require_write(&mut c, xt);
         move_out(&mut c, val(bt, b.ty));
+        if is_byte {
+            invoke(&mut c, view("rt_bytes_insert"), three(xt, i.t, bt));
+            return val(imm(&mut c, 0), 1);
+        }
         if code != 0 {
             unit := narrow_encode(&mut c, code, bt);
             invoke(&mut c, view("rt_vec_insert4"), three(xt, i.t, unit));
@@ -51781,6 +51943,9 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
             f = "rt_pushb";
         }
     }
+    if byte_vector(&mut c, xty) {
+        f = "rt_pushb";
+    }
     code := narrow_vector(&mut c, xty);
     if code != 0 {
         f = "rt_push4";
@@ -51872,7 +52037,7 @@ fn collection_body<a>(
                 }
                 expect(&mut c, view("]"));
                 mut fill = "rt_fill";
-                if bytes != 0 {
+                if (bytes != 0) || byte_vector(&mut c, ty) {
                     fill = "rt_fillb";
                 }
                 code := narrow_vector(&mut c, ty);
@@ -51895,6 +52060,8 @@ fn collection_body<a>(
                 if v.ty == int_type(&mut c, 8, 0) {
                     f = "rt_pushb";
                 }
+            } else if byte_vector(&mut c, ty) {
+                f = "rt_pushb";
             }
             code := narrow_vector(&mut c, ty);
             if code != 0 {
@@ -55086,7 +55253,9 @@ fn vector_slice<a>(c: (&a mut C), x: Val, input: u64, access: u64) -> Val {
 // The typed slice of `xt`'s elements `start..end`, borrowing them (exclusively when `write`).
 fn slice_between<a>(c: (&a mut C), xt: u64, elem: u64, start: u64, end: u64, write: bool) -> Val {
     mut width = 8;
-    if narrow_code(&mut c, elem) != 0 {
+    if byte_elem(&mut c, elem) {
+        width = 1;
+    } else if narrow_code(&mut c, elem) != 0 {
         width = 4;
     }
     if flat_bytes(&mut c, elem) != 0 {
@@ -55405,6 +55574,38 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
             }
             require_mutable_binding(&mut c, xt, 0);
         }
+        if byte_elem(&mut c, elem) {
+            proved := pv_index_ok(&mut c, bracket, bstart, bend, input);
+            if access == 0 {
+                mut bf = "rt_atb";
+                if proved {
+                    bf = "rt_atbu";
+                }
+                result := apply(&mut c, view(bf), two(xt, index));
+                fact_seq_arg(&mut c, view(bf), xt, xty);
+                release_temporary(&mut c, input);
+                return val(result, elem);
+            }
+            ty := reference_type(&mut c, elem, access == 2);
+            slot := apply(&mut c, view("rt_slotb"), two(xt, index));
+            fact_seq_arg(&mut c, view("rt_slotb"), xt, xty);
+            get(&mut c, slot, view("%rax"));
+            o(&mut c, view("movq $1,%rcx\nshlq $63,%rcx\norq %rcx,%rax\nmovq %rax,"));
+            stack_slot(&mut c, slot);
+            c.out.push(10);
+            mut root = place_of(&mut c, xt);
+            if (vk == 27) && (c.raw == 0) {
+                borrowed := slice_source(&mut c, xt);
+                if borrowed != 0 {
+                    root = borrowed;
+                }
+            }
+            target := member_place(&mut c, root, 0, elem);
+            own(&mut c, slot, ty);
+            bind_loan(&mut c, slot, xt, root, access == 2);
+            set_target(&mut c, slot, target, slot + 1);
+            return val(slot, ty);
+        }
         code := narrow_code(&mut c, elem);
         proved := pv_index_ok(&mut c, bracket, bstart, bend, input);
         mut f = "rt_slot";
@@ -55508,7 +55709,13 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
         o(&mut c, view("movq $1,%rcx\nshlq $63,%rcx\norq %rcx,%rax\nmovq %rax,"));
         stack_slot(&mut c, slot);
         c.out.push(10);
-        root := place_of(&mut c, x.t);
+        mut root = place_of(&mut c, x.t);
+        if (k == 5) && (c.raw == 0) {
+            borrowed := slice_source(&mut c, x.t);
+            if borrowed != 0 {
+                root = borrowed;
+            }
+        }
         target := member_place(&mut c, root, 0, elem);
         own(&mut c, slot, ty);
         bind_loan(&mut c, slot, x.t, root, access == 2);
@@ -55538,7 +55745,11 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
         fact_seq_arg(&mut c, view(f), x.t, x.ty);
         release_temporary(&mut c, input);
         exchange(&mut c.byte_end, c.pos);
-        return val(result, 0);
+        mut rty = 0;
+        if c.raw == 0 {
+            rty = int_type(&mut c, 8, 0);
+        }
+        return val(result, rty);
     }
     write := u64(access == 2);
     if (write != 0) && (c.raw == 0) {
@@ -55610,7 +55821,11 @@ fn index_view_inner<a>(c: (&a mut C), value: Val, access: u64) -> Val {
     result := apply(&mut c, view(f), two(slot, start));
     release_temporary(&mut c, slot);
     exchange(&mut c.byte_end, c.pos);
-    return val(result, 0);
+    mut rty = 0;
+    if c.raw == 0 {
+        rty = int_type(&mut c, 8, 0);
+    }
+    return val(result, rty);
 }
 // ---- operator interfaces (lib/ops.grl) ------------------------------------------------------------
 // `a + b` on a type with `impl ops::Add` is `ops::Add::add(a, b)`; `==`/`!=` use `ops::Eq::eq` and
@@ -57804,6 +58019,7 @@ fn index_assignment<a>(c: (&a mut C)) -> unit {
         if c.raw == 0 {
             v = adopt_value(&mut c, v, vstart, vend, elem);
         }
+        is_be := byte_elem(&mut c, elem);
         code := narrow_code(&mut c, elem);
         if operator != 61 {
             if c.raw == 0 {
@@ -57811,19 +58027,30 @@ fn index_assignment<a>(c: (&a mut C)) -> unit {
                     fail(&mut c, view("compound assignment needs numeric elements"));
                 }
             }
-            get(&mut c, r.t, view("%rax"));
-            if code != 0 {
-                o(&mut c, view("movl (%rax),%eax\n"));
-                unit := save(&mut c);
-                old := narrow_decode(&mut c, code, unit);
+            if is_be {
+                old := ref_load(&mut c, r.t, elem);
                 v = compound_value(&mut c, op, old, v, elem);
             } else {
-                o(&mut c, view("movq (%rax),%rax\n"));
-                old := save(&mut c);
-                v = compound_value(&mut c, op, old, v, elem);
+                get(&mut c, r.t, view("%rax"));
+                if code != 0 {
+                    o(&mut c, view("movl (%rax),%eax\n"));
+                    unit := save(&mut c);
+                    old := narrow_decode(&mut c, code, unit);
+                    v = compound_value(&mut c, op, old, v, elem);
+                } else {
+                    o(&mut c, view("movq (%rax),%rax\n"));
+                    old := save(&mut c);
+                    v = compound_value(&mut c, op, old, v, elem);
+                }
             }
         }
-        if code != 0 {
+        if is_be {
+            if c.raw == 0 {
+                require_type(&mut c, v.ty, elem);
+            }
+            require_write(&mut c, r.t);
+            ref_store(&mut c, r.t, elem, v.t);
+        } else if code != 0 {
             if c.raw == 0 {
                 require_type(&mut c, v.ty, elem);
             }
@@ -60022,6 +60249,9 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
                 iterable = 1;
                 seq = x.t;
                 bytewise = 1;
+                if c.raw == 0 {
+                    elemty = int_type(&mut c, 8, 0);
+                }
                 if (ty_kind(&mut c, v.ty) == 7) & (ty_mode(&mut c, v.ty) != 0) {
                     // `for b in &mut buf`: each byte is borrowed (a tagged reference, see ref_load);
                     // `for b in &buf` copies the bytes, as it always has.
@@ -60036,6 +60266,9 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
                 if (k == 6) || (k == 27) {
                     a := ty_arg(&mut c, x.ty);
                     elemty = a;
+                    if byte_elem(&mut c, a) {
+                        bytewise = 1;
+                    }
                     // Owners are moved out one at a time; plain scalar loops copy. Shared views
                     // and references (`text.split(10)` gives `(&[u8])[]`) are borrowed in place, as
                     // `for x in &v` does: moving one out would drop the loan it carries.
@@ -62558,7 +62791,7 @@ fn s256_k() -> u64[] {
 fn s256_block(h: (&mut u64[]), text: &[u8], at: u64, w: (&mut u64[]), k: (&u64[])) {
     for t in 16 {
         o := at + t * 4;
-        exchange(&mut w[t], (text[o] << 24) | (text[o + 1] << 16) | (text[o + 2] << 8) | text[o + 3]);
+        exchange(&mut w[t], (u64(text[o]) << 24) | (u64(text[o + 1]) << 16) | (u64(text[o + 2]) << 8) | u64(text[o + 3]));
     }
     for t in 16..64 {
         x := w[t - 15];
@@ -62833,7 +63066,7 @@ fn iface_hex<a>(bytes: &a [u8]) -> u8[] {
     digits := "0123456789abcdef";
     mut out = u8[];
     for i in bytes.len() {
-        b := bytes[i];
+        b := u64(bytes[i]);
         out.push(digits[b >> 4]);
         out.push(digits[b & 15]);
     }
@@ -63162,7 +63395,7 @@ fn iface_need<a>(p: (&a mut IR), n: u64) -> unit {
 }
 fn iface_r1<a>(p: (&a mut IR)) -> u64 {
     iface_need(&mut p, 1);
-    b := p.data[p.at];
+    b := u64(p.data[p.at]);
     p.at = p.at + 1;
     return b;
 }
@@ -65162,7 +65395,7 @@ fn fx_sym_of_part<a>(part: (&a u8[])) -> u8[] {
     mut scale = 1;
     mut more = 1;
     while (more != 0) & (at < part.len()) {
-        b := part[at];
+        b := u64(part[at]);
         at += 1;
         len = len + (b & 127) * scale;
         if (b & 128) == 0 {
@@ -65201,13 +65434,13 @@ fn iface_without_facts<a>(bytes: &a [u8]) -> u8[] {
     mut found = 0;
     while at < bytes.len() {
         tag_at := at;
-        tag := bytes[at];
+        tag := u64(bytes[at]);
         at += 1;
         mut len = 0;
         mut scale = 1;
         mut more = 1;
         while (more != 0) & (at < bytes.len()) {
-            b := bytes[at];
+            b := u64(bytes[at]);
             at += 1;
             len = len + (b & 127) * scale;
             if (b & 128) == 0 {
@@ -65281,7 +65514,7 @@ fn iface_seal<a>(path: &a [u8], data: &a [u8], vouched: bool) -> u8[] {
         }
         iface_refuse(view(path), view("is not an interface file: it has no `GRIF` header"));
     }
-    version := data[4];
+    version := u64(data[4]);
     if version != IFACE_VERSION {
         mut msg = u8[];
         if IFACE_VERSION < version {
@@ -66941,13 +67174,13 @@ pub fn iface_surface<a>(bytes: &a [u8]) -> u8[] {
     mut cut = bytes.len();
     while at < bytes.len() {
         tag_at := at;
-        tag := bytes[at];
+        tag := u64(bytes[at]);
         at += 1;
         mut len = 0;
         mut scale = 1;
         mut more = 1;
         while (more != 0) & (at < bytes.len()) {
-            b := bytes[at];
+            b := u64(bytes[at]);
             at += 1;
             len = len + (b & 127) * scale;
             if (b & 128) == 0 {
@@ -68100,7 +68333,7 @@ fn iface_scan<a>(path: &a [u8]) -> u8[] {
             }
         } else {
             mut word = u8[];
-            while (i < text.len()) && iface_ident_byte(text[i]) {
+            while (i < text.len()) && iface_ident_byte(u64(text[i])) {
                 word.push(text[i]);
                 i += 1;
             }
@@ -68108,7 +68341,7 @@ fn iface_scan<a>(path: &a [u8]) -> u8[] {
                 while (i < text.len()) && ((text[i] == 32) || (text[i] == 9)) {
                     i += 1;
                 }
-                while (i < text.len()) && iface_ident_byte(text[i]) {
+                while (i < text.len()) && iface_ident_byte(u64(text[i])) {
                     name.push(text[i]);
                     i += 1;
                 }
@@ -68256,10 +68489,10 @@ fn fx_read_runtime_facts<a>(c: (&a mut C)) -> unit {
         return ();
     }
     data := host::read_file(view(file));
-    if (data.len() < 6) || (data[0] != 71) || (data[1] != 82) || (data[2] != 73) || (data[3] != 70) || (data[4] != IFACE_VERSION) {
+    if (data.len() < 6) || (data[0] != 71) || (data[1] != 82) || (data[2] != 73) || (data[3] != 70) || (u64(data[4]) != IFACE_VERSION) {
         return ();
     }
-    if data[5] != IFACE_TAG_FACTS {
+    if u64(data[5]) != IFACE_TAG_FACTS {
         return ();
     }
     mut p = IR { data: data.copy(), at: 6, stop: data.len(), path: file.copy(), phase: 2, rtext: u8[], what: u8[] };
@@ -68269,7 +68502,7 @@ fn fx_read_runtime_facts<a>(c: (&a mut C)) -> unit {
     // The inlinable bodies, when the run that wrote it exported any.
     p.at = p.stop;
     p.stop = data.len();
-    if (p.at < p.stop) && (data[p.at] == IFACE_TAG_INLINE) {
+    if (p.at < p.stop) && (u64(data[p.at]) == IFACE_TAG_INLINE) {
         start := iface_rec(&mut p, IFACE_TAG_INLINE);
         n := iface_rv(&mut p);
         for i in n {
@@ -68280,7 +68513,7 @@ fn fx_read_runtime_facts<a>(c: (&a mut C)) -> unit {
         }
         iface_rend(&mut p, start);
     }
-    if (p.at < p.stop) && (data[p.at] == IFACE_TAG_SIGS) {
+    if (p.at < p.stop) && (u64(data[p.at]) == IFACE_TAG_SIGS) {
         start := iface_rec(&mut p, IFACE_TAG_SIGS);
         iface_rec_sigs(&mut c, &mut p);
         iface_rend(&mut p, start);
@@ -69346,7 +69579,7 @@ pub fn main() -> u64 {
                                     offset += 1;
                                 } else if same(view(option), view("--cpu=x86-64-v2")) || same(view(option), view("--cpu=x86-64-v3")) || same(view(option), view("--cpu=x86-64-v4")) {
                                     // `--cpu=x86-64-v2|v3|v4` (the driver's `--cpu`, docs/design/simd.md S4b).
-                                    level := option[14] - 49;
+                                    level := u64(option[14] - 49);
                                     exchange(&mut c.cpu, level);
                                     offset += 1;
                                 } else {
@@ -69874,7 +70107,7 @@ pub fn main() -> u64 {
             if i != 0 {
                 o(&mut c, view(","));
             }
-            on(&mut c, tail[i]);
+            on(&mut c, u64(tail[i]));
         }
         o(&mut c, view("\n.popsection\n"));
         o(&mut c, view("movl $2,%edi\nleaq rt_entry_usage_head(%rip),%rsi\nmovl $7,%edx\ncall rt_write_all\n"));

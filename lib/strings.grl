@@ -49,10 +49,11 @@ impl [u8] {
                 return None;
             }
             next := value * 10;
-            if next > 18446744073709551615 - (b - 48) {
+            d := u64(b - 48);
+            if next > 18446744073709551615 - d {
                 return None;
             }
-            value = next + (b - 48);
+            value = next + d;
         }
         return Some(value);
     }
@@ -154,10 +155,11 @@ impl [u8] {
                 return None;
             }
             next := magnitude * 10;
-            if next > 18446744073709551615 - (b - 48) {
+            d := u64(b - 48);
+            if next > 18446744073709551615 - d {
                 return None;
             }
-            magnitude = next + (b - 48);
+            magnitude = next + d;
         }
         if negative {
             if magnitude > 9223372036854775808 {
@@ -287,15 +289,16 @@ impl [u8] {
     // `str`. Each piece is a view into the receiver (a `string`, a byte vector or a view), so the
     // text must outlive the pieces and cannot change while they are live. `split_owned` copies
     // the pieces, for one that has to outlive the text (`piece.copy()` copies one).
-    // The pieces between occurrences of the byte `sep`, in order: n separators give n + 1 pieces,
-    // empty ones included ("a,,b" gives "a", "", "b"; "" gives one empty piece).
-    pub fn split<a>(self: &a [u8], sep: u64) -> (&a [u8])[] {
+    // The pieces between occurrences of the single byte `sep`, in order: n separators give n + 1
+    // pieces, empty ones included ("a,,b" gives "a", "", "b"; "" gives one empty piece).
+    pub fn split_byte<a>(self: &a [u8], sep: u8) -> (&a [u8])[] {
         mut out = (&a [u8])[];
         n := self.len();
         mut start: u64 = 0;
         // Eight bytes per step to each separator (bytes::find_byte).
+        b := u64(sep);
         while true {
-            at := bytes::find_byte(self, start, sep);
+            at := bytes::find_byte(self, start, b);
             out.push(self[start..at]);
             if at == n {
                 return out;
@@ -304,18 +307,94 @@ impl [u8] {
         }
         return out;
     }
-    // `split` with each piece copied out.
-    pub fn split_owned(&self, sep: u64) -> u8[][] {
-        mut out = u8[][];
-        n := self.len();
-        mut start: u64 = 0;
-        for i in n {
-            if self[i] == sep {
-                out.push(self[start..i].copy());
-                start = i + 1;
-            }
+    // The pieces between occurrences of the pattern `sep`, in order: n separators give n + 1
+    // pieces, empty ones included ("a::b::::c".split("::") gives ["a", "b", "", "c"]).
+    pub fn split<a>(self: &a [u8], sep: &[u8]) -> (&a [u8])[] {
+        if sep.len() == 1 {
+            return self.split_byte(sep[0]);
         }
-        out.push(self[start..n].copy());
+        mut out = (&a [u8])[];
+        n := self.len();
+        if sep.len() == 0 {
+            out.push(self[0..0]);
+            for i in n {
+                out.push(self[i..i + 1]);
+            }
+            out.push(self[n..n]);
+            return out;
+        }
+        mut start: u64 = 0;
+        m := sep.len();
+        while start <= n {
+            if n - start < m {
+                out.push(self[start..n]);
+                return out;
+            }
+            mut found = n + 1;
+            mut i = start;
+            while i + m <= n {
+                hit := bytes::find_byte(self, i, u64(sep[0]));
+                if hit + m > n {
+                    break;
+                }
+                mut same = true;
+                for j in 1..m {
+                    if self[hit + j] != sep[j] {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    found = hit;
+                    break;
+                }
+                i = hit + 1;
+            }
+            if found > n {
+                out.push(self[start..n]);
+                return out;
+            }
+            out.push(self[start..found]);
+            start = found + m;
+        }
+        out.push(self[n..n]);
+        return out;
+    }
+    // `split` with each piece copied out.
+    pub fn split_owned(&self, sep: &[u8]) -> u8[][] {
+        parts := self.split(sep);
+        mut out = u8[][];
+        for i in parts.len() {
+            out.push(parts[i].copy());
+        }
+        return out;
+    }
+    // Zero-copy `n`-byte runs of the slice, in order; the last one may be shorter.
+    pub fn chunks<a>(self: &a [u8], n: u64) -> (&a [u8])[] {
+        mut out = (&a [u8])[];
+        if n == 0 {
+            return out;
+        }
+        mut at: u64 = 0;
+        while at < self.len() {
+            mut end = at + n;
+            if end > self.len() {
+                end = self.len();
+            }
+            out.push(self[at..end]);
+            at = end;
+        }
+        return out;
+    }
+    // Zero-copy `n`-byte sliding windows of the slice, in order.
+    pub fn windows<a>(self: &a [u8], n: u64) -> (&a [u8])[] {
+        mut out = (&a [u8])[];
+        if (n == 0) || (self.len() < n) {
+            return out;
+        }
+        for at in self.len() - n + 1 {
+            out.push(self[at..at + n]);
+        }
         return out;
     }
     // Without leading and trailing spaces, tabs, newlines and carriage returns.
@@ -381,47 +460,7 @@ impl [u8] {
     }
 }
 
-// The runs of a byte vector.
-impl u8[] {
-    // `up_to`-sized runs of the bytes, in order; the last one may be shorter. No empty run is
-    // produced, and `n == 0` gives an empty vector.
-    pub fn chunks(&self, n: u64) -> u8[][] {
-        mut out = u8[][];
-        if n == 0 {
-            return out;
-        }
-        mut at = 0;
-        while at < self.len() {
-            mut end = at + n;
-            if end > self.len() {
-                end = self.len();
-            }
-            mut part = u8[];
-            for i in at..end {
-                part.push(self[i]);
-            }
-            out.push(part);
-            at = end;
-        }
-        return out;
-    }
-    // Every `n`-byte window of the bytes, in order: `len - n + 1` of them, or none when the vector
-    // is shorter than the window.
-    pub fn windows(&self, n: u64) -> u8[][] {
-        mut out = u8[][];
-        if (n == 0) || (self.len() < n) {
-            return out;
-        }
-        for at in self.len() - n + 1 {
-            mut part = u8[];
-            for i in at..at + n {
-                part.push(self[i]);
-            }
-            out.push(part);
-        }
-        return out;
-    }
-}
+
 
 // Joining a vector of strings, with a separator between them: `words.join(", ")`.
 impl string[] {
@@ -610,6 +649,6 @@ fn ascii_lower_is<a, b>(text: &a [u8], word: &b [u8]) -> bool {
     return true;
 }
 // The bytes `trim` removes: space, tab, newline, carriage return.
-fn blank(b: u64) -> bool {
+fn blank(b: u8) -> bool {
     return (b == 32) || (b == 9) || (b == 10) || (b == 13);
 }
