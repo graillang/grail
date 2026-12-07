@@ -3,6 +3,7 @@ module hashmap;
 use iter;
 use hash;
 use core;
+use default;
 
 // Compact, insertion-ordered hash map (like Python's dict / indexmap). The pairs live densely, in
 // insertion order, in three flat vectors: each key's full hash in `codes`, the keys, the values.
@@ -19,6 +20,133 @@ use core;
 pub struct Entry<a, K, V> {
     key: (&a K),
     value: (&a mut V)
+}
+pub struct OccupiedEntry<a, K: hash::Hash + hash::Equal, V> {
+    map: (&a mut Map<K, V>),
+    index: u64
+}
+pub struct VacantEntry<a, K: hash::Hash + hash::Equal, V> {
+    map: (&a mut Map<K, V>),
+    key: K,
+    code: u64
+}
+pub enum MapEntry<a, K: hash::Hash + hash::Equal, V> {
+    Occupied(OccupiedEntry<a, K, V>),
+    Vacant(VacantEntry<a, K, V>)
+}
+impl<a, K: hash::Hash + hash::Equal, V> OccupiedEntry<a, K, V> {
+    pub fn key(self: (&a Self)) -> (&a K) {
+        return &self.map.keys[self.index];
+    }
+    pub fn get(self: (&a Self)) -> (&a V) {
+        return &self.map.values[self.index];
+    }
+    pub fn get_mut(self: (&a mut Self)) -> (&a mut V) {
+        return &mut self.map.values[self.index];
+    }
+    pub fn into_mut(self: Self) -> (&a mut V) {
+        idx := self.index;
+        mut m = self.map;
+        return &mut m.values[idx];
+    }
+    pub fn insert<b>(self: (&b mut Self), value: V) -> V {
+        return exchange(&mut self.map.values[self.index], value);
+    }
+}
+impl<a, K: hash::Hash + hash::Equal, V> VacantEntry<a, K, V> {
+    pub fn key<b>(self: (&b Self)) -> (&b K) {
+        return &self.key;
+    }
+    pub fn into_key(self: Self) -> K {
+        return self.key;
+    }
+    pub fn insert(self: Self, value: V) -> (&a mut V) {
+        mut m = self.map;
+        k := self.key;
+        code := self.code;
+        next := m.codes.len();
+        capacity := m.slots.len();
+        if (next + 1) * 2 > capacity {
+            if capacity == 0 {
+                hashmap::rebuild(m, 8);
+            } else {
+                hashmap::rebuild(m, capacity * 2);
+            }
+        }
+        m.codes.push(code);
+        m.keys.push(k);
+        m.values.push(value);
+        hashmap::place(&mut m.slots, ((code & hashmap::LOW) << 32) | (next + 1));
+        return &mut m.values[next];
+    }
+}
+impl<a, K: hash::Hash + hash::Equal, V> MapEntry<a, K, V> {
+    pub fn or_insert(self: Self, fallback: V) -> (&a mut V) {
+        match self {
+            MapEntry::Occupied(o) => { return o.into_mut(); },
+            MapEntry::Vacant(v) => { return v.insert(fallback); }
+        }
+    }
+    pub fn or_insert_with<F: FnMut() -> V>(self: Self, f: F) -> (&a mut V) {
+        mut call = f;
+        match self {
+            MapEntry::Occupied(o) => { return o.into_mut(); },
+            MapEntry::Vacant(v) => { return v.insert(call()); }
+        }
+    }
+    pub fn and_modify<F: FnMut(&mut V) -> unit>(self: Self, f: F) -> Self {
+        mut call = f;
+        match self {
+            MapEntry::Occupied(o) => {
+                mut occ = o;
+                idx := occ.index;
+                call(&mut occ.map.values[idx]);
+                return MapEntry::Occupied(occ);
+            },
+            MapEntry::Vacant(v) => { return MapEntry::Vacant(v); }
+        }
+    }
+    pub fn key(self: (&a Self)) -> (&a K) {
+        match self {
+            MapEntry::Occupied(o) => { return o.key(); },
+            MapEntry::Vacant(v) => { return &v.key; }
+        }
+    }
+    pub fn is_occupied<b>(self: (&b Self)) -> bool {
+        match self {
+            MapEntry::Occupied(_) => { return true; },
+            MapEntry::Vacant(_) => { return false; }
+        }
+    }
+    pub fn is_vacant<b>(self: (&b Self)) -> bool {
+        return !self.is_occupied();
+    }
+    pub fn get(self: (&a Self)) -> (&a V)? {
+        match self {
+            MapEntry::Occupied(o) => { return Some(o.get()); },
+            MapEntry::Vacant(_) => { return None; }
+        }
+    }
+    pub fn get_mut(self: (&a mut Self)) -> (&a mut V)? {
+        match self {
+            MapEntry::Occupied(o) => { return Some(o.get_mut()); },
+            MapEntry::Vacant(_) => { return None; }
+        }
+    }
+    pub fn into_mut(self: Self) -> (&a mut V)? {
+        match self {
+            MapEntry::Occupied(o) => { return Some(o.into_mut()); },
+            MapEntry::Vacant(_) => { return None; }
+        }
+    }
+}
+impl<a, K: hash::Hash + hash::Equal, V: default::Default> MapEntry<a, K, V> {
+    pub fn or_default(self: Self) -> (&a mut V) {
+        match self {
+            MapEntry::Occupied(o) => { return o.into_mut(); },
+            MapEntry::Vacant(v) => { return v.insert(default::Default::default()); }
+        }
+    }
 }
 pub struct Map<K: hash::Hash + hash::Equal, V> {
     codes: u64[],
@@ -202,14 +330,15 @@ impl<K: hash::Hash + hash::Equal, V> Map<K, V> {
         self.keys[index] = moved_key;
         return Some(exchange(&mut self.values[index], moved_value));
     }
-    // The Entry view of an existing pair, or none. Holding it keeps the exclusive map borrow alive.
-    pub fn entry<a, b>(self: (&a mut Map<K, V>), key: (&b K)) -> Entry<a, K, V>? {
-        pos := hashmap::locate(&self, key, hash::hash_from(key, &self.base));
-        if pos >= self.slots.len() {
-            return None;
+    // Single-lookup entry handle for in-place update or insertion (`or_insert`, `or_insert_with`, `or_default`, `and_modify`).
+    pub fn entry<a>(self: (&a mut Map<K, V>), key: K) -> MapEntry<a, K, V> {
+        code := hash::hash_from(&key, &self.base);
+        pos := hashmap::locate(&self, &key, code);
+        if pos < self.slots.len() {
+            index := (self.slots[pos] & hashmap::LOW) - 1;
+            return MapEntry::Occupied(OccupiedEntry { map: self, index: index });
         }
-        index := (self.slots[pos] & hashmap::LOW) - 1;
-        return Some(Entry { key: &self.keys[index], value: &mut self.values[index] });
+        return MapEntry::Vacant(VacantEntry { map: self, key: key, code: code });
     }
     pub fn key_at<a>(self: (&a Map<K, V>), index: u64) -> (&a K) {
         return hashmap::key_at(self, index);

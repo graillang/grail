@@ -1018,6 +1018,8 @@ struct C {
     flit_end: u64,
     flit_tok: u64,
     flit_neg: u64,
+    fexpr_start: u64,
+    fexpr_end: u64,
     type_bounds: u64[],
     type_interfaces: u64[][],
     interfaces: Interface[],
@@ -25616,6 +25618,8 @@ fn inherent_match<a, b>(c: (&a mut C), pattern: u64, actual: u64, map: (&b mut u
         }
         if map[i] == NO_TYPE {
             exchange(&mut map[i], actual);
+        } else if same_type(&mut c, map[i], actual) == 0 {
+            return false;
         }
         return true;
     }
@@ -25901,6 +25905,39 @@ fn written_named<a>(c: (&a mut C), ty: u64) -> bool {
     }
     return same(view(c.decls[ty_arg(&mut c, ty)].module), view(".tuple"));
 }
+fn type_has_param<a>(c: (&a mut C), ty: u64, idx: u64) -> bool {
+    k := ty_kind(&mut c, ty);
+    if k == 9 {
+        return ty_arg(&mut c, ty) == idx;
+    }
+    if (k == 6) || (k == 7) || (k == 13) || (k == 14) || (k == 16) || (k == 27) || (k == 29) || (k == 34) || (k == 38) {
+        return type_has_param(&mut c, ty_arg(&mut c, ty), idx);
+    }
+    if k == 32 {
+        if type_has_param(&mut c, ty_arg(&mut c, ty), idx) {
+            return true;
+        }
+        largs := type_args(&mut c, ty);
+        for i in largs.len() {
+            if type_has_param(&mut c, largs[i], idx) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (k == 8) || (k == 12) || (k == 20) {
+        if ((k == 12) || (k == 20)) && type_has_param(&mut c, ty_arg(&mut c, ty), idx) {
+            return true;
+        }
+        args := type_args(&mut c, ty);
+        for i in args.len() {
+            if type_has_param(&mut c, args[i], idx) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 fn inherent_type_key<a>(c: (&a mut C), ty: u64, pass: u64) -> u64 {
     k := ty_kind(&mut c, ty);
     // Every built-in type a value can have: an integer, `bool`, `char`, a float, a string, a byte
@@ -25913,6 +25950,7 @@ fn inherent_type_key<a>(c: (&a mut C), ty: u64, pass: u64) -> u64 {
             || (k == 4)
             || (k == 5)
             || (k == 6)
+            || (k == 8)
             || (k == 13)
             || (k == 38)
             || (k == 18)
@@ -25921,7 +25959,6 @@ fn inherent_type_key<a>(c: (&a mut C), ty: u64, pass: u64) -> u64 {
             || (k == 22)
             || (k == 27)
             || (k == 34)
-            || written_named(&mut c, ty)
     ) {
         fail(
             &mut c,
@@ -25933,7 +25970,13 @@ fn inherent_type_key<a>(c: (&a mut C), ty: u64, pass: u64) -> u64 {
     // Rust's coherence rule: the methods a built-in type has are the language's and its standard
     // library's, so a program cannot change what `x.abs()` means for everyone else. A program
     // extends a built-in type through an interface, whose methods resolve only where it is in scope.
-    if !ct_std_file(&mut c, c.file) {
+    if (k == 8) && !written_named(&mut c, ty) {
+        module := module_copy(&mut c);
+        home := c.decls[ty_arg(&mut c, ty)].module.copy();
+        if !same(view(home), view(module)) {
+            fail(&mut c, view("inherent impl needs a type of the same module"));
+        }
+    } else if !ct_std_file(&mut c, c.file) {
         mut msg = copy_bytes(view("an inherent impl on the built-in type `"));
         push_bytes(&mut msg, view(source_type_name(&mut c, ty)));
         push_bytes(&mut msg, view("` belongs to the standard library"));
@@ -26093,37 +26136,83 @@ fn implementation<a>(c: (&a mut C), pass: u64) -> unit {
         ty := parse_inherent_owner(&mut c);
         mut owner = 0;
         if (ty_kind(&mut c, ty) == 8) && !written_named(&mut c, ty) {
-            // A declared type: the owner is the declaration, and its arguments must be this impl's
-            // own parameters, in order.
-            owner = ty_arg(&mut c, ty) + 1;
-            home := c.decls[owner - 1].module.copy();
+            decl_owner := ty_arg(&mut c, ty) + 1;
+            home := c.decls[decl_owner - 1].module.copy();
             if !same(view(home), view(module)) {
                 fail(&mut c, view("inherent impl needs a type of the same module"));
             }
             args := type_args(&mut c, ty);
-            if args.len() != c.tnames.len() {
-                fail(&mut c, view("impl type arguments must be its own parameters, in order"));
-            }
-            for i in args.len() {
-                a := args[i];
-                if (ty_kind(&mut c, a) != 9) || (ty_arg(&mut c, a) != i) {
-                    fail(&mut c, view("impl type arguments must be its own parameters, in order"));
+            mut plain_args = args.len() == c.tnames.len();
+            if plain_args {
+                for i in args.len() {
+                    a := args[i];
+                    if (ty_kind(&mut c, a) != 9) || (ty_arg(&mut c, a) != i) {
+                        plain_args = false;
+                    }
                 }
             }
-            if pass == 2 {
-                resolve_callable_bounds(&mut c);
-                c
-                    .impl_params
-                    .push(
-                        ImplParams {
-                            decl: owner,
-                            rnames: copy_names(&c.rnames),
-                            tnames: copy_names(&c.tnames),
-                            bounds: copy_numbers(&c.type_bounds),
-                            interfaces: copy_constraints(&c.type_interfaces),
-                            self_ty: ty,
+            if plain_args {
+                existing := impl_record(&mut c, decl_owner);
+                mut same_rec = existing == 0;
+                if existing != 0 {
+                    p := &c.impl_params[existing - 1];
+                    same_rec = (p.rnames.len() == c.rnames.len())
+                        && (p.tnames.len() == c.tnames.len())
+                        && (p.bounds.len() == c.type_bounds.len())
+                        && (p.interfaces.len() == c.type_interfaces.len());
+                    if same_rec {
+                        for j in p.bounds.len() {
+                            if p.bounds[j] != c.type_bounds[j] {
+                                same_rec = false;
+                            }
                         }
-                    );
+                    }
+                    if same_rec {
+                        for j in p.interfaces.len() {
+                            want := copy_numbers(&c.type_interfaces[j]);
+                            have := copy_numbers(&p.interfaces[j]);
+                            if want.len() != have.len() {
+                                same_rec = false;
+                            } else {
+                                for kk in want.len() {
+                                    if want[kk] != have[kk] {
+                                        same_rec = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !same_rec {
+                    plain_args = false;
+                }
+            }
+            if plain_args {
+                owner = decl_owner;
+                if (pass == 2) && (impl_record(&mut c, owner) == 0) {
+                    resolve_callable_bounds(&mut c);
+                    c
+                        .impl_params
+                        .push(
+                            ImplParams {
+                                decl: owner,
+                                rnames: copy_names(&c.rnames),
+                                tnames: copy_names(&c.tnames),
+                                bounds: copy_numbers(&c.type_bounds),
+                                interfaces: copy_constraints(&c.type_interfaces),
+                                self_ty: ty,
+                            }
+                        );
+                }
+            } else {
+                // Concrete or bounded generic specialization (`impl Iter<u64>`, `impl<T> Pair<T, u64>`,
+                // `impl<T: Ord> Iter<T>`): every declared impl parameter must appear in the type.
+                for pi in c.tnames.len() {
+                    if !type_has_param(&mut c, ty, pi) {
+                        fail(&mut c, view("impl type parameter does not appear in the implemented type"));
+                    }
+                }
+                owner = inherent_type_key(&mut c, ty, pass);
             }
         } else {
             owner = inherent_type_key(&mut c, ty, pass);
@@ -38459,6 +38548,49 @@ fn string_from_bytes<a, b>(c: (&a mut C), bytes: (&b u8[])) -> Val {
 }
 // A callable bound's parameters and result against the signature of the closure given for it: only
 // the unbound type parameters are fixed, and nothing is checked here (require_interfaces does).
+fn infer_callable_type<a, b>(c: (&a mut C), formal: u64, actual: u64, map: (&b mut u64[])) -> unit {
+    k := ty_kind(&mut c, formal);
+    arg := ty_arg(&mut c, formal);
+    if k == 9 {
+        if (arg < map.len()) && (map[arg] == NO_TYPE) {
+            exchange(&mut map[arg], actual);
+        }
+        return ();
+    }
+    ak := ty_kind(&mut c, actual);
+    if (ak == 10) && (k != 10) {
+        infer_callable_type(&mut c, formal, base_type(&mut c, actual), &mut map);
+        return ();
+    }
+    if k != ak {
+        return ();
+    }
+    if (k == 6) || (k == 27) || (k == 7) || (k == 13) || (k == 14) || (k == 16) || (k == 29) || (k == 32) || (k == 34) || (k == 38) {
+        infer_callable_type(&mut c, arg, ty_arg(&mut c, actual), &mut map);
+        return ();
+    }
+    if (k == 12) || (k == 20) {
+        infer_callable_type(&mut c, arg, ty_arg(&mut c, actual), &mut map);
+        fs := type_args(&mut c, formal);
+        ax := type_args(&mut c, actual);
+        if fs.len() == ax.len() {
+            for i in fs.len() {
+                infer_callable_type(&mut c, fs[i], ax[i], &mut map);
+            }
+        }
+        return ();
+    }
+    if (k == 8) && (arg == ty_arg(&mut c, actual)) {
+        fa := type_args(&mut c, formal);
+        ax := type_args(&mut c, actual);
+        if fa.len() == ax.len() {
+            for i in fa.len() {
+                infer_callable_type(&mut c, fa[i], ax[i], &mut map);
+            }
+        }
+    }
+    return ();
+}
 fn infer_callable<a, b>(c: (&a mut C), bound: u64, actual: u64, map: (&b mut u64[])) -> unit {
     bp := type_args(&mut c, bound);
     ap := type_args(&mut c, actual);
@@ -38466,14 +38598,10 @@ fn infer_callable<a, b>(c: (&a mut C), bound: u64, actual: u64, map: (&b mut u64
         return ();
     }
     for i in bp.len() {
-        if (ty_kind(&mut c, bp[i]) == 9) && (ty_arg(&mut c, bp[i]) < map.len()) && (map[ty_arg(&mut c, bp[i])] == NO_TYPE) {
-            exchange(&mut map[ty_arg(&mut c, bp[i])], ap[i]);
-        }
+        infer_callable_type(&mut c, bp[i], ap[i], &mut map);
     }
     br := ty_arg(&mut c, bound);
-    if (ty_kind(&mut c, br) == 9) && (ty_arg(&mut c, br) < map.len()) && (map[ty_arg(&mut c, br)] == NO_TYPE) {
-        exchange(&mut map[ty_arg(&mut c, br)], ty_arg(&mut c, actual));
-    }
+    infer_callable_type(&mut c, br, ty_arg(&mut c, actual), &mut map);
     return ();
 }
 fn infer_type<a, b>(c: (&a mut C), formal: u64, actual: u64, map: (&b mut u64[])) -> unit {
@@ -40713,6 +40841,7 @@ fn emit_specializations<a>(c: (&a mut C)) -> unit {
         }
         if (types != 0) & (contract == 0) & check {
             saved := c.out.len();
+            facts_mark := llvm::facts_len(&c.facts);
             part_mark := c.part.copy();
             part_lpart := c.lpart.copy();
             part_lunit := c.lunit;
@@ -40720,6 +40849,7 @@ fn emit_specializations<a>(c: (&a mut C)) -> unit {
             part_ref := c.ref_next;
             replay_function(&mut c, i);
             c.out.truncate(saved);
+            llvm::facts_truncate(&mut c.facts, facts_mark);
             exchange(&mut c.part, part_mark);
             exchange(&mut c.lpart, part_lpart);
             exchange(&mut c.label, part_label);
@@ -43121,6 +43251,12 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     f := n[0];
+    if k == 3 {
+        if (f == 100) && same(view(n), view("dbg")) {
+            return 68;
+        }
+        return 0;
+    }
     if k == 4 {
         if f == 99 {
             if same(view(n), view("cstr")) {
@@ -43146,6 +43282,12 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         if f == 108 {
             if same(view(n), view("load")) {
                 return 15;
+            }
+            return 0;
+        }
+        if f == 116 {
+            if same(view(n), view("todo")) {
+                return 69;
             }
             return 0;
         }
@@ -43185,6 +43327,9 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         if f == 112 {
             if same(view(n), view("print")) {
                 return 17;
+            }
+            if same(view(n), view("panic")) {
+                return 71;
             }
             return 0;
         }
@@ -43380,6 +43525,12 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     if k == 11 {
+        if f == 117 {
+            if same(view(n), view("unreachable")) {
+                return 70;
+            }
+            return 0;
+        }
         if f == 114 {
             if same(view(n), view("raw_putbyte")) {
                 return 104;
@@ -45044,6 +45195,9 @@ fn print_raw<a, b>(c: (&a mut C), piece: &b [u8]) -> unit {
     return ();
 }
 fn print_value<a>(c: (&a mut C), input: Val, newline: u64) -> unit {
+    return print_value_inner(&mut c, input, newline, 0);
+}
+fn print_value_inner<a>(c: (&a mut C), input: Val, newline: u64, keep: u64) -> unit {
     original := input.t;
     inty := input.ty;
     value := deref(&mut c, input);
@@ -45051,7 +45205,10 @@ fn print_value<a>(c: (&a mut C), input: Val, newline: u64) -> unit {
     observe(&mut c, value.t);
     shown := show_value(&mut c, original, inty, value.ty);
     if shown.ty != NO_TYPE {
-        print_value(&mut c, shown, newline);
+        print_value_inner(&mut c, shown, newline, 0);
+        if keep == 0 {
+            release_temporary(&mut c, original);
+        }
         return ();
     }
     if k == 21 {
@@ -45061,13 +45218,17 @@ fn print_value<a>(c: (&a mut C), input: Val, newline: u64) -> unit {
             f = "rt_print_f32";
         }
         invoke(&mut c, view(f), two(value.t, line));
-        release_temporary(&mut c, original);
+        if keep == 0 {
+            release_temporary(&mut c, original);
+        }
         return ();
     }
     if k == 22 {
         line := imm(&mut c, newline);
         invoke(&mut c, view("rt_print_char"), two(value.t, line));
-        release_temporary(&mut c, original);
+        if keep == 0 {
+            release_temporary(&mut c, original);
+        }
         return ();
     }
     if (k == 6) || (k == 27) {
@@ -45080,7 +45241,9 @@ fn print_value<a>(c: (&a mut C), input: Val, newline: u64) -> unit {
         invoke(&mut c, view("rt_fmt_value"), three(acc, value.t, cv));
         line := imm(&mut c, newline);
         invoke(&mut c, view("rt_print_acc"), two(acc, line));
-        release_temporary(&mut c, original);
+        if keep == 0 {
+            release_temporary(&mut c, original);
+        }
         return ();
     }
     if k == 1 {
@@ -45103,7 +45266,9 @@ fn print_value<a>(c: (&a mut C), input: Val, newline: u64) -> unit {
                         record_text(&mut c, acc, value.t, value.ty, 0);
                         line := imm(&mut c, newline);
                         invoke(&mut c, view("rt_print_acc"), two(acc, line));
-                        release_temporary(&mut c, original);
+                        if keep == 0 {
+                            release_temporary(&mut c, original);
+                        }
                         return ();
                     }
                     print_refuse(&mut c, value.ty);
@@ -45115,7 +45280,9 @@ fn print_value<a>(c: (&a mut C), input: Val, newline: u64) -> unit {
                 move_out(&mut c, val(slot, ty));
                 invoke(&mut c, view("f_host_print"), one(slot));
                 close_loans(&mut c);
-                release_temporary(&mut c, original);
+                if keep == 0 {
+                    release_temporary(&mut c, original);
+                }
                 if newline != 0 {
                     invoke(&mut c, view("rt_print_newline"), u64[]);
                 }
@@ -45123,6 +45290,92 @@ fn print_value<a>(c: (&a mut C), input: Val, newline: u64) -> unit {
         }
     }
     return ();
+}
+fn dbg_builtin<a>(c: (&a mut C), expected: u64) -> Val {
+    at := c.pos;
+    expect(&mut c, view("("));
+    expr_start := c.pos;
+    v := expr_expected(&mut c, 0, expected);
+    expr_end := c.pos;
+    expect(&mut c, view(")"));
+    mut prefix = copy_bytes(view("["));
+    path := file_path(&mut c, c.file);
+    mut base = 0;
+    for pi in path.len() {
+        if (path[pi] == 47) || (path[pi] == 92) {
+            base = pi + 1;
+        }
+    }
+    push_bytes(&mut prefix, view(path[base..path.len()]));
+    prefix.push(58);
+    st := c.toks[at].start;
+    mut line = 1;
+    for i in st {
+        if c.src[i] == 10 {
+            line += 1;
+        }
+    }
+    decimal(&mut prefix, line);
+    push_bytes(&mut prefix, view("] "));
+    if expr_end > expr_start {
+        s0 := c.toks[expr_start].start;
+        s1 := c.toks[expr_end - 1].end;
+        if (s0 < s1) && (s1 <= c.src.len()) {
+            push_bytes(&mut prefix, view(c.src[s0..s1]));
+        }
+    }
+    push_bytes(&mut prefix, view(" = "));
+    print_raw(&mut c, view(prefix));
+    vt := v.t;
+    vty := v.ty;
+    print_value_inner(&mut c, val(vt, vty), 1, 1);
+    return val(vt, vty);
+}
+fn abort_msg_builtin<a>(c: (&a mut C), id: u64, expected: u64) -> Val {
+    expect(&mut c, view("("));
+    mut msg_slot = 0;
+    mut msg_temp = 0;
+    if eat(&mut c, view(")")) {
+        mut def = copy_bytes(view("explicit panic"));
+        if id == 69 {
+            def = copy_bytes(view("not yet implemented"));
+        } else if id == 70 {
+            def = copy_bytes(view("entered unreachable code"));
+        }
+        ptr := rodata_bytes(&mut c, &def);
+        n := imm(&mut c, def.len());
+        msg_slot = invoke(&mut c, view("rt_lit"), two(ptr, n));
+    } else if (kind(&mut c) == 3)
+        && ((next_kind(&mut c) == 44)
+            || ((next_kind(&mut c) == 41) && names_binding(&mut c, view(decode_literal(&mut c, c.pos))))) {
+        acc := invoke(&mut c, view("rt_new"), u64[]);
+        raw := format_pieces(&mut c, acc);
+        if raw {
+            invoke(&mut c, view("rt_utf8"), one(acc));
+        }
+        msg_slot = acc;
+        msg_temp = acc;
+    } else {
+        v := expr_expected(&mut c, 0, view_type_of(&mut c));
+        expect(&mut c, view(")"));
+        vk := ty_kind(&mut c, v.ty);
+        if (vk != 3) && (vk != 4) && (vk != 5) {
+            fail(&mut c, view("panic/todo/unreachable message must be text (string, &[u8], or u8[])"));
+        }
+        msg_slot = v.t;
+        msg_temp = v.t;
+    }
+    site_kind(&mut c, 13);
+    invoke(&mut c, view("rt_task_fail"), one(msg_slot));
+    if msg_temp != 0 {
+        release_temporary(&mut c, msg_temp);
+    }
+    exchange(&mut c.terminated, 1);
+    mut ret_ty = 1;
+    if (expected != NO_TYPE) && is_type_id(expected) {
+        ret_ty = expected;
+    }
+    return val(imm(&mut c, 0), ret_ty);
 }
 // `exchange(&mut place, value)` is two-phase like an ordinary call: when the value argument names a
 // place the written one overlaps, it is evaluated before the `&mut` is taken, so that read sees the
@@ -45838,12 +46091,18 @@ fn pointer_conflict<a, b>(c: (&a mut C), place: u64, action: &b [u8], reading: u
     }
     return ();
 }
-fn builtin<a>(c: (&a mut C), id: u64) -> Val {
+fn builtin<a>(c: (&a mut C), id: u64, expected: u64) -> Val {
     if (id == 17) || (id == 18) {
         return print_builtin(&mut c, id == 18);
     }
     if id == 36 {
         return format_builtin(&mut c);
+    }
+    if id == 68 {
+        return dbg_builtin(&mut c, expected);
+    }
+    if (id == 69) || (id == 70) || (id == 71) {
+        return abort_msg_builtin(&mut c, id, expected);
     }
     if 100 < id {
         return raw_builtin(&mut c, id);
@@ -47519,6 +47778,10 @@ fn float_bits_p<a, b>(c: (&a mut C), text: &b [u8], p: u64) -> u64 {
         if (d == 101) || (d == 69) {
             break;
         }
+        if d == 95 {
+            i += 1;
+            continue;
+        }
         if d == 46 {
             seen_dot = 1;
         } else {
@@ -47540,6 +47803,10 @@ fn float_bits_p<a, b>(c: (&a mut C), text: &b [u8], p: u64) -> u64 {
             }
         }
         while i < text.len() {
+            if text[i] == 95 {
+                i += 1;
+                continue;
+            }
             exponent = exponent * 10 + u64(text[i]) - 48;
             if 100000 < exponent {
                 fail(&mut c, view("float literal exponent too large"));
@@ -48603,9 +48870,6 @@ fn adopt_value<a>(c: (&a mut C), initial: Val, start: u64, end: u64, expected: u
 }
 // A bare float literal (possibly negated) in an f32 context is rounded from its decimal text.
 fn adopt_float<a>(c: (&a mut C), v: Val, start: u64, end: u64, expected: u64) -> Val {
-    if (c.flit_start != start) || (c.flit_end != end) {
-        return v;
-    }
     // Only an f32 context rounds the text: an f64 context takes the literal's own bits, and a
     // binary32 word widened back to binary64 would drop the tail (`y *= 2.03` on an f64 `y`).
     if !is_f32(&mut c, expected) {
@@ -48617,8 +48881,15 @@ fn adopt_float<a>(c: (&a mut C), v: Val, start: u64, end: u64, expected: u64) ->
     if is_f32(&mut c, v.ty) {
         return v;
     }
-    slot := float_literal_slot(&mut c, c.flit_tok, c.flit_neg);
-    return val(slot, expected);
+    if (c.flit_start == start) && (c.flit_end == end) {
+        slot := float_literal_slot(&mut c, c.flit_tok, c.flit_neg);
+        return val(slot, expected);
+    }
+    if (c.fexpr_start == start) && (c.fexpr_end == end) {
+        slot := f32_round(&mut c, v.t);
+        return val(slot, expected);
+    }
+    return v;
 }
 fn float_literal_slot<a>(c: (&a mut C), tok: u64, negative: u64) -> u64 {
     t := tok_text(&mut c, tok);
@@ -49289,6 +49560,8 @@ fn isolated_body_type<a, b, d>(c: (&a mut C), start: u64, names: (&b u8[][]), pa
         }
     }
     out_mark := c.out.len();
+    facts_mark := llvm::facts_len(&c.facts);
+    saved_facts_fn := exchange(&mut c.facts_fn, u8[]);
     // The trial emission records calls like any other; they are discarded with its bytes.
     fx_edge_trial := c.fx_edge_from.len();
     fx_calls_trial := c.fx_calls;
@@ -49356,6 +49629,8 @@ fn isolated_body_type<a, b, d>(c: (&a mut C), start: u64, names: (&b u8[][]), pa
     result := v.ty;
     exchange(&mut c.pos, enter);
     c.out.truncate(out_mark);
+    llvm::facts_truncate(&mut c.facts, facts_mark);
+    exchange(&mut c.facts_fn, saved_facts_fn);
     fx_edges_truncate(&mut c, fx_edge_trial);
     exchange(&mut c.fx_calls, fx_calls_trial);
     while closures_mark < c.closures.len() {
@@ -52670,10 +52945,19 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
     mut written = false;
     if k == 8 {
         d := ty_arg(&mut c, xty);
+        spec_pair := inherent_method_split(&mut c, xty, view(name));
         mut owner = private_module(view(".inherent_"), d);
-        mut method = find_func(&mut c, view(owner), view(name));
+        mut method = 0;
+        if spec_pair.0 != 0 {
+            written = true;
+        } else {
+            method = find_func(&mut c, view(owner), view(name));
+            if (method == 0) && (spec_pair.1 != 0) {
+                written = true;
+            }
+        }
         // Otherwise an interface method implemented for this type: value.less(other).
-        if method == 0 {
+        if (method == 0) && !written {
             mut found = 0;
             mut found_impl = 0;
             for i in c.implementations.len() {
@@ -52734,7 +53018,9 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
             exchange(&mut c.has_receiver, 1);
             return call(&mut c, view(owner), view(name));
         }
-        if written_named(&mut c, xty) && (inherent_method_for(&mut c, xty, view(name)) != 0) {
+        if written {
+            // Dispatched below via the specialized/written-type inherent impl path.
+        } else if written_named(&mut c, xty) && (inherent_method_for(&mut c, xty, view(name)) != 0) {
             written = true;
         } else {
             field := find_field(&mut c, d, view(name));
@@ -53972,7 +54258,7 @@ fn reference_borrow<a>(c: (&a mut C), write: u64, expected: u64) -> Val {
             end := borrow_chain_end(&mut c, c.pos + 1);
             postfix := kind_at(&mut c, end);
             if (postfix == 33) || (postfix == 63) {
-                v := expr(&mut c, 10);
+                v := expr(&mut c, 11);
                 return hold_borrowed_temporary(&mut c, v, write);
             }
         }
@@ -55174,7 +55460,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         // `**r` for `r: &&T` (what `filter` hands its predicate over reference items): the inner
         // reference is only passed through, never kept, so it needs no loan of its own.
         advance(&mut c);
-        r := expr(&mut c, 10);
+        r := expr(&mut c, 11);
         // A raw pointer at either level is read through (`**pp` for `pp: *mut *mut T`, or `**r` for
         // `r: &*T`): each `*` is the one it would be alone.
         if ty_kind(&mut c, r.ty) == 34 {
@@ -55211,7 +55497,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     if k == 42 {
         // `*r`: dereference; postfix accessors bind tighter (`*r.f` is `*(r.f)`).
         advance(&mut c);
-        r := expr(&mut c, 10);
+        r := expr(&mut c, 11);
         if ty_kind(&mut c, r.ty) == 34 {
             return pointer_deref(&mut c, r);
         }
@@ -55302,6 +55588,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
             exchange(&mut c.positional, 1);
             return record(&mut c, d, texplicit);
         }
+        pstart := c.pos;
         advance(&mut c);
         if eat(&mut c, view(")")) {
             return val(imm(&mut c, 0), 1);
@@ -55313,9 +55600,19 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         if (c.raw == 0) && (expected != NO_TYPE) && is_f32(&mut c, expected) {
             inner = expected;
         }
+        istart := c.pos;
         mut v = expr_expected(&mut c, 0, inner);
+        iend := c.pos;
         exchange(&mut c.no_range, old_nr);
         expect(&mut c, view(")"));
+        if (c.flit_start == istart) && (c.flit_end == iend) {
+            exchange(&mut c.flit_start, pstart);
+            exchange(&mut c.flit_end, c.pos);
+        }
+        if (c.fexpr_start == istart) && (c.fexpr_end == iend) {
+            exchange(&mut c.fexpr_start, pstart);
+            exchange(&mut c.fexpr_end, c.pos);
+        }
         return v;
     }
     if (k == 3) || (k == 7) {
@@ -55372,6 +55669,8 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
             exchange(&mut c.flit_end, c.pos);
             exchange(&mut c.flit_tok, p);
             exchange(&mut c.flit_neg, 0);
+            exchange(&mut c.fexpr_start, p);
+            exchange(&mut c.fexpr_end, c.pos);
         }
         rodata(&mut c);
         o(&mut c, view(".balign 8\n"));
@@ -55452,7 +55751,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     }
     if k == 33 {
         advance(&mut c);
-        operand := expr(&mut c, 10);
+        operand := expr(&mut c, 11);
         ot := operand.ty;
         // `!` is logical NOT on a bool. On an integer it once meant "is zero" (from the num era), which silently
         // misread a bitwise complement (`!u64(x)`) as a zero test; the constant evaluator already refused it.
@@ -55475,7 +55774,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         if (c.raw == 0) && (expected != NO_TYPE) && ((expected == 0) || (ty_kind(&mut c, expected) == 18)) {
             inner = expected;
         }
-        mut operand = expr_expected(&mut c, 10, inner);
+        mut operand = expr_expected(&mut c, 11, inner);
         if (c.raw == 0) && (inner != NO_TYPE) && (operand.ty == 0) && (c.lit_start == op_start) && (c.lit_end == c.pos) {
             operand = adopt_value(&mut c, operand, op_start, c.pos, inner);
         }
@@ -55530,7 +55829,11 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
             }
         }
         advance(&mut c);
-        operand := expr(&mut c, 10);
+        mut neg_exp = NO_TYPE;
+        if (c.raw == 0) && (expected != NO_TYPE) && is_f32(&mut c, expected) {
+            neg_exp = expected;
+        }
+        operand := expr_expected(&mut c, 11, neg_exp);
         if (c.lit_start == start + 1) & (c.lit_end == c.pos) & (operand.ty == 0) {
             value := c.lit_value;
             exchange(&mut c.lit_start, start);
@@ -55548,6 +55851,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         ot := operand.ty;
         if is_float(&mut c, ot) {
             fl := (c.flit_start == start + 1) & (c.flit_end == c.pos);
+            fe := (c.fexpr_start == start + 1) & (c.fexpr_end == c.pos);
             mut slot = 0;
             if float_inline(&c) {
                 slot = float_sign(&mut c, operand.t, 1);
@@ -55557,6 +55861,10 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
             if fl {
                 exchange(&mut c.flit_start, start);
                 exchange(&mut c.flit_neg, 1);
+            }
+            if fe {
+                exchange(&mut c.fexpr_start, start);
+                exchange(&mut c.fexpr_end, c.pos);
             }
             return val(slot, ot);
         }
@@ -55649,7 +55957,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         advance(&mut c);
         n := ident(&mut c);
         if same(view(n), view("new")) {
-            return builtin(&mut c, 30);
+            return builtin(&mut c, 30, expected);
         }
         fail(&mut c, view("unknown Atomic constructor"));
     }
@@ -55657,7 +55965,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
         advance(&mut c);
         n := ident(&mut c);
         if same(view(n), view("new")) {
-            return builtin(&mut c, 31);
+            return builtin(&mut c, 31, expected);
         }
         fail(&mut c, view("unknown Mutex constructor"));
     }
@@ -56150,7 +56458,7 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
             }
         }
         if b != 0 {
-            return builtin(&mut c, b);
+            return builtin(&mut c, b, expected);
         }
         local := find_local(&mut c, view(first));
         if local != 0 {
@@ -56375,26 +56683,29 @@ fn prec(k: u64) -> u64 {
     if k == 273 {
         return 2;
     }
-    if (k == 38) || (k == 124) {
+    if is_comparison(k) {
         return 3;
     }
-    if k == 94 {
+    if k == 124 {
         return 4;
     }
-    if is_comparison(k) {
+    if k == 94 {
         return 5;
     }
-    if (k == 271) || (k == 272) {
+    if k == 38 {
         return 6;
     }
-    if (k == 43) || (k == 45) {
+    if (k == 271) || (k == 272) {
         return 7;
     }
-    if (k == 42) || (k == 37) || (k == 47) {
+    if (k == 43) || (k == 45) {
         return 8;
     }
-    if k == 267 {
+    if (k == 42) || (k == 37) || (k == 47) {
         return 9;
+    }
+    if k == 267 {
+        return 10;
     }
     return 0;
 }
@@ -58012,7 +58323,7 @@ fn expr_expected<a>(c: (&a mut C), min: u64, expected: u64) -> Val {
     if (c.raw == 0) && (expected != NO_TYPE) && (expected != 0) && string_literal_for_view(&mut c, expected) {
         return static_literal_view(&mut c);
     }
-    if (c.raw == 0) && (min <= 5) && (kind(&mut c) == 3) && is_comparison(kind_at(&mut c, c.pos + 1)) {
+    if (c.raw == 0) && (min <= 3) && (kind(&mut c) == 3) && is_comparison(kind_at(&mut c, c.pos + 1)) {
         first := static_literal_view(&mut c);
         return expr_rest(&mut c, min, expected, lstart, first);
     }
@@ -58079,6 +58390,7 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
     mut lvalue = c.lit_value;
     lneg := c.lit_negative;
     mut left_flit = (c.flit_start == lstart) & (c.flit_end == lend);
+    mut left_fexpr = (c.fexpr_start == lstart) & (c.fexpr_end == lend);
     lftok := c.flit_tok;
     lfneg := c.flit_neg;
     mut left_cf = (c.cf_start == lstart) & (c.cf_end == lend);
@@ -58274,18 +58586,25 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                             // an f32 context is rounded from its text to f32, as it would be alone;
                             // the right operand then adopts f32 from it. Without this both
                             // literals stayed f64 and the binding was refused.
-                            if (c.raw == 0) && left_flit && (expected != NO_TYPE) && is_f32(&mut c, expected)
+                            if (c.raw == 0) && (expected != NO_TYPE) && is_f32(&mut c, expected)
                                 && is_float(&mut c, ty) && !is_f32(&mut c, ty)
                                 && ((k == 43) || (k == 45) || (k == 42) || (k == 47)) {
-                                snap = float_literal_slot(&mut c, lftok, lfneg);
-                                ty = expected;
-                                left_flit = false;
+                                if left_flit {
+                                    snap = float_literal_slot(&mut c, lftok, lfneg);
+                                    ty = expected;
+                                    left_flit = false;
+                                    left_fexpr = false;
+                                } else if left_fexpr {
+                                    snap = f32_round(&mut c, snap);
+                                    ty = expected;
+                                    left_fexpr = false;
+                                }
                             }
                             rstart := c.pos;
                             // An f32 left operand of arithmetic hands the f32 context to the right,
                             // so `1.0 + 2.0 * 3.0` in an f32 binding is f32 throughout.
                             mut rexpected = NO_TYPE;
-                            if (c.raw == 0) && is_f32(&mut c, ty) && ((k == 43) || (k == 45) || (k == 42) || (k == 47)) {
+                            if (c.raw == 0) && is_f32(&mut c, ty) && ((k == 43) || (k == 45) || (k == 42) || (k == 47) || is_comparison(k)) {
                                 rexpected = ty;
                             }
                             if (c.raw == 0) && ((k == 258) || (k == 259)) && (ty != 0) && is_type_id(ty)
@@ -58409,7 +58728,10 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                                     ty = rty;
                                 }
                                 lflit := left_flit;
+                                lfexpr := left_fexpr;
+                                rfexpr := (c.fexpr_start == rstart) && (c.fexpr_end == rend);
                                 left_flit = false;
+                                left_fexpr = false;
                                 // A committed literal binding beside a sized operand learns that operand's type.
                                 if (ty != rty)
                                     && (literal_target(&mut c, ty) || is_f32(&mut c, ty)) {
@@ -58449,11 +58771,21 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                                     rty = right.ty;
                                 }
                                 if is_f32(&mut c, rty)
-                                    && lflit
                                     && !is_f32(&mut c, ty)
                                     && is_float(&mut c, ty) {
-                                    snap = float_literal_slot(&mut c, lftok, lfneg);
-                                    ty = rty;
+                                    if lflit {
+                                        snap = float_literal_slot(&mut c, lftok, lfneg);
+                                        ty = rty;
+                                    } else if lfexpr {
+                                        snap = f32_round(&mut c, snap);
+                                        ty = rty;
+                                    }
+                                }
+                                if lfexpr && rfexpr && is_float(&mut c, ty) && !is_f32(&mut c, ty)
+                                    && ((k == 43) || (k == 45) || (k == 42) || (k == 47)) {
+                                    left_fexpr = true;
+                                    exchange(&mut c.fexpr_start, lstart);
+                                    exchange(&mut c.fexpr_end, rend);
                                 }
                             }
                             // References to text compare and concatenate like the text itself.
@@ -62422,11 +62754,8 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
                 old_lt := exchange(&mut c.local_type, 1);
                 ty := parse_type(&mut c);
                 exchange(&mut c.local_type, old_lt);
-                // `x: T = v` and `x: T := v` are the same immutable typed binding; the mutable form
-                // is `mut x: T = v`, the same `=`.
-                if mutable != 0 {
-                    expect(&mut c, view("="));
-                } else if is(&mut c, view(":=")) {
+                // `x: T = v`, `x: T := v`, `mut x: T = v`, and `mut x: T := v` all declare a typed binding.
+                if is(&mut c, view(":=")) {
                     advance(&mut c);
                 } else {
                     expect(&mut c, view("="));
@@ -62509,7 +62838,11 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         }
         name_at := c.pos - 1;
         if mutable != 0 {
-            expect(&mut c, view("="));
+            if is(&mut c, view(":=")) {
+                advance(&mut c);
+            } else {
+                expect(&mut c, view("="));
+            }
         } else {
             expect(&mut c, view(":="));
         }
@@ -63275,7 +63608,7 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         // `**pp = v`: `*(*pp) = v` - the outer level is read (a raw pointer, or a reference to one)
         // and the pointer it holds is written through.
         advance(&mut c);
-        r := expr(&mut c, 10);
+        r := expr(&mut c, 11);
         op := kind(&mut c);
         if ty_kind(&mut c, r.ty) == 34 {
             inner := pointer_deref(&mut c, r);
@@ -63295,7 +63628,7 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         // `*r = v`: store through a mutable reference; the old value is dropped. `*r op= v`
         // combines with the current (copyable) value first.
         advance(&mut c);
-        r := expr(&mut c, 10);
+        r := expr(&mut c, 11);
         mut rt = r.t;
         mut rty = r.ty;
         op := kind(&mut c);
@@ -63316,11 +63649,18 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         } else {
             if (261 < op) & (op < 267) {
                 advance(&mut c);
-                mut rd = val(rt, rty);
+                mut current = val(0, 0);
                 if is_box_deref {
-                    rd = box_borrow(&mut c, val(rt, rty), 0);
+                    rd := box_borrow(&mut c, val(rt, rty), 0);
+                    current = deref_value(&mut c, rd);
+                } else {
+                    observe(&mut c, rt);
+                    if (c.raw == 0) && affine(&mut c, expected) && (ty_kind(&mut c, expected) != 7) {
+                        fail(&mut c, view("cannot copy an owned value out of a reference; use exchange"));
+                    }
+                    cur_slot := ref_load(&mut c, rt, expected);
+                    current = val(cur_slot, expected);
                 }
-                current := deref_value(&mut c, rd);
                 rstart := c.pos;
                 mut rhs = expr(&mut c, 0);
                 rhs = adopt_value(&mut c, rhs, rstart, c.pos, current.ty);
@@ -63336,7 +63676,13 @@ fn statement_body<a>(c: (&a mut C)) -> unit {
         if is_box_deref {
             wr = box_borrow(&mut c, val(rt, rty), 1);
         }
-        exchange_into(&mut c, wr, v);
+        wrt := wr.t;
+        old_val := exchange_into(&mut c, wr, v);
+        discard_value(&mut c, old_val);
+        release_temporary(&mut c, wrt);
+        if is_box_deref {
+            release_temporary(&mut c, rt);
+        }
         return ();
     }
     if assignment_ahead(&mut c) {
@@ -71480,6 +71826,8 @@ pub fn main() -> u64 {
         flit_end: 0,
         flit_tok: 0,
         flit_neg: 0,
+        fexpr_start: 0,
+        fexpr_end: 0,
         type_bounds: u64[],
         type_interfaces: u64[][],
         interfaces: Interface[],
