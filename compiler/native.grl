@@ -9985,8 +9985,7 @@ fn pred_check<a, b, d>(c: &a mut C, lo: u64, hi: u64, what: &b [u8], stop_a: &d 
                 || same(t, "for")
                 || same(t, "loop")
                 || same(t, "break")
-                || same(t, "continue")
-                || same(t, "drop") {
+                || same(t, "continue") {
                 mut msg := "a refinement predicate cannot run a statement: ";
                 msg.append(t);
                 fail(&mut c, msg);
@@ -21993,7 +21992,7 @@ fn ffi_byval_ahead<a>(c: &a mut C) -> bool {
 fn ffi_byval_parameter<a>(c: &a mut C) -> u64 {
     ty := parse_type(&mut c);
     if is_c_record(&mut c, ty) == 0 {
-        fail(&mut c, "byval must name an extern \"C\" record type; a bare record parameter is a pointer");
+        fail(&mut c, "byval must name an `@c struct` type; a bare record parameter is a pointer");
     }
     return intern(&mut c, 28, ty);
 }
@@ -22698,7 +22697,7 @@ fn ffi_param<a, b>(c: &a mut C, ty0: u64, what: &b [u8]) {
         }
         fail(
             &mut c,
-            "an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or extern \"C\" record"
+            "an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `@c struct`"
         );
     }
     fail(&mut c, what);
@@ -25336,7 +25335,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                     push_bytes(&mut text, pnames[i]);
                     push_bytes(&mut text, "` is a byte view, which C passes in two argument words (pointer then length); a C callback entry reads one argument word per parameter - take `");
                     push_bytes(&mut text, pnames[i]);
-                    push_bytes(&mut text, ": CPtr` and a `u64` length, and copy the bytes with `cslice(u8, p, n)` inside an unsafe block");
+                    push_bytes(&mut text, ": CPtr` and a `u64` length, and copy the bytes with `p.to_vec<u8>(n)` inside an unsafe block");
                     fail(&mut c, text);
                 }
                 if !(is_float(&mut c, formal) || ffi_narrow(&mut c, formal).len() != 0) {
@@ -28035,21 +28034,22 @@ fn ct_round_bits<a>(c: &a mut C, x: f64) -> u64 {
     }
     return x.bits();
 }
-// size_of / align_of: defined where the size is a fact of the target - scalars, bool, handles and
+// size_of<T>() / align_of<T>(): defined where the size is a fact of the target - scalars, bool, handles and
 // C pointers, and extern "C" records (their C layout). A Grail record or vector is a managed
 // object whose layout the language does not promise, so it is refused rather than given a number.
 fn ct_layout<a>(c: &a mut C, align: u64) -> u64 {
-    mut ty := 0;
-    if eat(&mut c, "<") {
-        ty = parse_type(&mut c);
-        expect(&mut c, ">");
-        expect(&mut c, "(");
-        expect(&mut c, ")");
-    } else {
-        expect(&mut c, "(");
-        ty = parse_type(&mut c);
-        expect(&mut c, ")");
+    if is(&mut c, "(") {
+        c.pos = c.pos - 1;
+        if align != 0 {
+            fail(&mut c, "`align_of(T)` was removed in 0.4.0: write `align_of<T>()`");
+        }
+        fail(&mut c, "`size_of(T)` was removed in 0.4.0: write `size_of<T>()`");
     }
+    expect(&mut c, "<");
+    ty := parse_type(&mut c);
+    expect(&mut c, ">");
+    expect(&mut c, "(");
+    expect(&mut c, ")");
     base := base_type(&mut c, ty);
     if ct_is_bool(&mut c, base) {
         return 1;
@@ -28088,22 +28088,20 @@ fn ct_layout<a>(c: &a mut C, align: u64) -> u64 {
         }
         return c.decls[ty_arg(&mut c, base)].count * 8;
     }
-    fail(&mut c, "size_of and align_of take a scalar, fixed array, pointer, handle, extern \"C\" record, or struct");
+    fail(&mut c, "size_of and align_of take a scalar, fixed array, pointer, handle, `@c struct`, or struct");
     return 0;
 }
-// offset_of(T, field) / offset_of(T, a.b): compile-time byte offset of a field in an extern "C"
+// offset_of<T>(field) / offset_of<T>(a.b): compile-time byte offset of a field in an extern "C"
 // record or Grail struct.
 fn ct_offset_of<a>(c: &a mut C) -> u64 {
-    mut ty := 0;
-    if eat(&mut c, "<") {
-        ty = parse_type(&mut c);
-        expect(&mut c, ">");
-        expect(&mut c, "(");
-    } else {
-        expect(&mut c, "(");
-        ty = parse_type(&mut c);
-        expect(&mut c, ",");
+    if is(&mut c, "(") {
+        c.pos = c.pos - 1;
+        fail(&mut c, "`offset_of(T, field)` was removed in 0.4.0: write `offset_of<T>(field)`");
     }
+    expect(&mut c, "<");
+    ty := parse_type(&mut c);
+    expect(&mut c, ">");
+    expect(&mut c, "(");
     mut base := base_type(&mut c, ty);
     if (c.ct_pass != 0) && (c.ct_pass < 3) && c.ct_in_if {
         fail(&mut c, "a module-level @if cannot depend on the layout of a record; test it with @assert, or inside a function");
@@ -28111,7 +28109,7 @@ fn ct_offset_of<a>(c: &a mut C) -> u64 {
     mut off: u64 = 0;
     while true {
         if (ty_kind(&mut c, base) != 8) || (c.decls[ty_arg(&mut c, base)].is_enum != 0) {
-            fail(&mut c, "offset_of requires a struct or extern \"C\" record type");
+            fail(&mut c, "offset_of requires a struct or `@c struct` type");
         }
         field := ident(&mut c);
         d := ty_arg(&mut c, base);
@@ -28305,50 +28303,13 @@ fn ct_primary<a>(c: &a mut C) -> CVal {
                 return ct_val(c.ct_loop_index[b - 1], 0);
             }
         }
-        // `u8(x)`, `i32(x)`, `u64(x)`: an integer conversion folds as at run time, and a value that
-        // does not fit is a build error rather than a program that stops (`const SMALL: u8 = u8(200);`).
-        conv_name := tok_text(&mut c, c.pos);
-        conv_code := ct_int_conversion(conv_name);
-        if (conv_code != 0) && is_at(&mut c, c.pos + 1, "(") {
-            advance(&mut c);
-            advance(&mut c);
-            inner := ct_expr(&mut c, 0);
-            expect(&mut c, ")");
-            if !integer(&mut c, inner.ty) {
-                fail(&mut c, "a compile-time integer conversion takes an integer");
-            }
-            bits := conv_code % 256;
-            signed := conv_code / 256;
-            mut from_signed := 0;
-            if inner.ty != 0 {
-                from_signed = ty_mode(&mut c, inner.ty);
-            }
-            v := inner.value;
-            negative := (from_signed != 0) && ((v >> 63) != 0);
-            mut fits := true;
-            if signed == 0 {
-                if negative {
-                    fits = false;
-                } else if (bits < 64) && ((v >> bits) != 0) {
-                    fits = false;
-                }
-            } else if bits < 64 {
-                limit := 1.u64() << (bits - 1);
-                if negative {
-                    fits = 0.wrap_sub(v) <= limit;
-                } else {
-                    fits = v < limit;
-                }
-            } else if (from_signed == 0) && ((v >> 63) != 0) {
-                fits = false;
-            }
-            if !fits {
-                mut msg := copy_bytes("compile-time value does not fit in `");
-                push_bytes(&mut msg, conv_name);
-                msg.push(96);
-                fail(&mut c, msg);
-            }
-            return ct_val(v, int_type(&mut c, bits, signed));
+        if (ct_int_conversion(tok_text(&mut c, c.pos)) != 0) && is_at(&mut c, c.pos + 1, "(") {
+            mut msg := copy_bytes("`");
+            push_bytes(&mut msg, tok_text(&mut c, c.pos));
+            push_bytes(&mut msg, "(x)` was removed in 0.4.0: write `x.");
+            push_bytes(&mut msg, tok_text(&mut c, c.pos));
+            push_bytes(&mut msg, "()`");
+            fail(&mut c, msg);
         }
         dd := distinct_call_ahead(&mut c, c.pos);
         if dd != 0 {
@@ -28591,8 +28552,59 @@ fn ct_value_fits<a>(c: &a mut C, v: CVal, ty: u64, at: u64) {
     }
     return;
 }
+// `x.u8()`, `x.i32()`, `x.u64()` in a constant: an integer conversion folds as at run time, and a
+// value that does not fit is a build error rather than a program that stops
+// (`const SMALL: u8 = 200.u8();`). The cursor is at the `.`; `conv_name` is the method's name.
+fn ct_int_convert<a, b>(c: &a mut C, inner: CVal, conv_name: &b [u8]) -> CVal {
+    conv_code := ct_int_conversion(conv_name);
+    advance(&mut c);
+    advance(&mut c);
+    expect(&mut c, "(");
+    expect(&mut c, ")");
+    if !integer(&mut c, inner.ty) {
+        fail(&mut c, "a compile-time integer conversion takes an integer");
+    }
+    bits := conv_code % 256;
+    signed := conv_code / 256;
+    mut from_signed := 0;
+    if inner.ty != 0 {
+        from_signed = ty_mode(&mut c, inner.ty);
+    }
+    v := inner.value;
+    negative := (from_signed != 0) && ((v >> 63) != 0);
+    mut fits := true;
+    if signed == 0 {
+        if negative {
+            fits = false;
+        } else if (bits < 64) && ((v >> bits) != 0) {
+            fits = false;
+        }
+    } else if bits < 64 {
+        limit := 1.u64() << (bits - 1);
+        if negative {
+            fits = 0.wrap_sub(v) <= limit;
+        } else {
+            fits = v < limit;
+        }
+    } else if (from_signed == 0) && ((v >> 63) != 0) {
+        fits = false;
+    }
+    if !fits {
+        mut msg := copy_bytes("compile-time value does not fit in `");
+        push_bytes(&mut msg, conv_name);
+        msg.push(96);
+        fail(&mut c, msg);
+    }
+    return ct_val(v, int_type(&mut c, bits, signed));
+}
 fn ct_expr<a>(c: &a mut C, min: u64) -> CVal {
     mut left := ct_primary(&mut c);
+    while is(&mut c, ".") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, "(") && is_at(&mut c, c.pos + 3, ")")
+        && (ct_int_conversion(tok_text(&mut c, c.pos + 1)) != 0) && (left.ty != ct_tag_ty())
+        && ((left.ty == 0) || (ty_kind(&mut c, left.ty) != 39)) {
+        conv_name := tok_text(&mut c, c.pos + 1);
+        left = ct_int_convert(&mut c, left, conv_name);
+    }
     bt := bool_type(&mut c);
     while true {
         mut k := kind(&mut c);
@@ -30568,10 +30580,10 @@ fn run_tier_typed<a, b, d, e>(c: &a mut C, module: &b [u8], text: &d [u8], key: 
         push_bytes(&mut probe, "    return 0;\n}\n");
     } else if elem_signed {
         // One element per line, as a signed word.
-        push_bytes(&mut probe, ";\n    for i in v.len() {\n        println(i64(v[i]));\n    }\n    return 0;\n}\n");
+        push_bytes(&mut probe, ";\n    for i in v.len() {\n        println(v[i].i64());\n    }\n    return 0;\n}\n");
     } else if (rty != 0) && !is_bool(&mut c, rty) && (ct_seq_elem(&mut c, rty) != NO_TYPE) {
         // One element per line, as an unsigned word.
-        push_bytes(&mut probe, ";\n    for i in v.len() {\n        println(u64(v[i]));\n    }\n    return 0;\n}\n");
+        push_bytes(&mut probe, ";\n    for i in v.len() {\n        println(v[i].u64());\n    }\n    return 0;\n}\n");
     } else {
         push_bytes(&mut probe, ";\n    println(v);\n    return 0;\n}\n");
     }
@@ -31947,12 +31959,14 @@ fn static_dump_src<a, b>(c: &a mut C, ty: u64, expr: &b [u8], depth: u64, out: &
     }
     if integer(&mut c, ty) {
         if (ty != 0) && (ty_mode(&mut c, ty) != 0) {
-            push_bytes(&mut out, "    println(i64(");
+            push_bytes(&mut out, "    println((");
+            push_bytes(&mut out, expr);
+            push_bytes(&mut out, ").i64());\n");
         } else {
-            push_bytes(&mut out, "    println(u64(");
+            push_bytes(&mut out, "    println((");
+            push_bytes(&mut out, expr);
+            push_bytes(&mut out, ").u64());\n");
         }
-        push_bytes(&mut out, expr);
-        push_bytes(&mut out, "));\n");
         return;
     }
     if ty == 3 {
@@ -34454,7 +34468,7 @@ fn dr_default_expr<a, b>(c: &a mut C, out: &b mut u8[], ty: u64, depth: u64) {
         return;
     }
     if k == 22 {
-        push_bytes(&mut out, "char(0)");
+        push_bytes(&mut out, "0.char()");
         return;
     }
     if k == 3 {
@@ -37998,7 +38012,7 @@ fn materialise<a>(c: &a mut C, slot: u64, ty: u64) {
     }
     // An array is copied into storage of its own when it is bound or moved (move_value). One held
     // inline in a record or enum (an interior address) is copied here first, before anything swaps or
-    // stores through it: `exchange(&mut m.a, n.a)` swapped the words inside `n`, and `m.a = n.a`
+    // stores through it: `m.a.replace(n.a)` swapped the words inside `n`, and `m.a = n.a`
     // stored them after `move_out` had left them in place. The field's words are then left zero
     // when its elements own something, as a record's are below, so the holder's in-place drop
     // finds nothing there (`a := n.a` with `a: [string; 2]` freed both strings twice).
@@ -39605,7 +39619,7 @@ fn place_slot<a>(c: &a mut C, id: u64, ty: u64, write: u64) -> Val {
 // `&mut r` where `r` holds a reference borrows the binding's own slot, not its referent: the
 // result is `&mut &T`, which lets a callee replace which referent `r` holds without gaining write
 // access to the old referent. The old referent stays reachable read-only through the reference
-// that `exchange` hands back.
+// that `.replace(v)` hands back.
 fn reference_slot<a>(c: &a mut C, id: u64, ty: u64) -> Val {
     if binding_mode(&c, id) != 2 {
         fail(&mut c, "owned storage mutation requires mut");
@@ -42988,41 +43002,6 @@ fn argument_mentions<a, b, d>(c: &a mut C, ranges: &b u64[], i: u64, root: &d [u
     }
     return false;
 }
-// 1 when argument `i` names a place that overlaps `path`: a dotted path in it that `path` is a
-// prefix of, or that is a prefix of `path`, since a loan of one then covers the other. `c.r[i]`
-// counts as `c.r`, and a sibling field (`c.g` against `c.f`) does not overlap.
-fn path_mentioned<a, b, d>(c: &a mut C, ranges: &b u64[], i: u64, path: &d u8[][]) -> bool {
-    start := ranges[2 * i];
-    end := ranges[2 * i + 1];
-    root := path[0].copy();
-    mut q := start;
-    while q < end {
-        if (kind_at(&mut c, q) == 1) && same(tok_text(&mut c, q), root) {
-            mut j := 1;
-            mut r := q + 1;
-            mut mismatch := false;
-            while (j < path.len()) && !mismatch {
-                if (kind_at(&mut c, r) == 46) && (kind_at(&mut c, r + 1) == 1) {
-                    if same(tok_text(&mut c, r + 1), path[j]) {
-                        j += 1;
-                        r += 2;
-                    } else {
-                        mismatch = true;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if !mismatch {
-                return true;
-            }
-            q = r;
-        } else {
-            q += 1;
-        }
-    }
-    return false;
-}
 fn two_phase_order<a, b>(c: &a mut C, ranges: &b u64[]) -> u64[] {
     if ranges.len() < 5 {
         return u64[];
@@ -44546,33 +44525,14 @@ fn emit_zip_adapters<a>(c: &a mut C) {
     }
     return;
 }
-// parallel_for_zip(grain, f, s1, .., sn) (docs/design/simd-layout-parallel-loops.md 4.2): one split
+// `s1.par_for_zip(s2, .., sn, grain, f)` (docs/design/simd-layout-parallel-loops.md 4.2): one split
 // of n slices - each `&mut [T]` or `&[T]`, element types independent - into pieces of `grain`
 // elements, piece k being the same index range of every slice, and f(piece of s1, .., piece of sn)
-// per piece on the pool's workers. Disjointness is constructed, as for parallel_split: each argument
+// per piece on the pool's workers. Disjointness is constructed, as for par_split: each argument
 // takes its loan at the call, so naming one vector twice with one `&mut` is the ordinary borrow
 // error, and nothing the callback captures can reach them. The lengths are checked equal once.
-fn parallel_zip_builtin<a>(c: &a mut C) -> Val {
-    grain := expr(&mut c, 0);
-    expect(&mut c, ",");
-    // A closure literal written here is called by this builtin alone, so its body may start knowing
-    // what the split guarantees: every slice piece is as long as the first (closure_literal records
-    // it as the next closure).
-    literal := is(&mut c, "|");
-    closure_at := c.closures.len();
-    callee := expr(&mut c, 0);
-    mut slices := Val[];
-    while eat(&mut c, ",") {
-        if is(&mut c, ")") {
-            break;
-        }
-        slices.push(expr(&mut c, 0));
-    }
-    expect(&mut c, ")");
-    return parallel_zip_core(&mut c, grain, callee, slices, literal, closure_at);
-}
-// `a.par_for_zip(b, .., grain, f)`: the receiver is the first slice, then the other slices, the grain
-// and the callback, with the cursor after `(`.
+// The receiver is the first slice, then the other slices, the grain and the callback, with the
+// cursor after `(`.
 fn parallel_zip_method<a>(c: &a mut C, first: Val) -> Val {
     mut items := Val[];
     mut literal := false;
@@ -44603,14 +44563,14 @@ fn parallel_zip_core<a>(c: &a mut C, grain: Val, callee: Val, slices: Val[], lit
     input := callee.t;
     require_type(&mut c, grain.ty, 0);
     if (slices.len() == 0) || (6 < slices.len()) {
-        fail(&mut c, "parallel_for_zip takes one to six slices after the grain and the callback");
+        fail(&mut c, "par_for_zip takes one to six slices after the grain and the callback");
     }
     mut widths := u64[];
     for i in slices.len() {
         sty := slices[i].ty;
         k := ty_kind(&mut c, sty);
         if (c.raw == 0) && (k != 27) && (k != 5) {
-            fail(&mut c, "parallel_for_zip takes slices: write &mut data[a..b] or &data[a..b]");
+            fail(&mut c, "par_for_zip takes slices: write &mut data[a..b] or &data[a..b]");
         }
         mut w := 8;
         if k == 5 {
@@ -44620,12 +44580,12 @@ fn parallel_zip_core<a>(c: &a mut C, grain: Val, callee: Val, slices: Val[], lit
             // An exclusive piece is written on a worker (transferable); a shared one is read from
             // several at once (shareable).
             if ty_mode(&mut c, sty) != 0 {
-                require_capability_named(&mut c, elem, 0, "parallel_for_zip element");
+                require_capability_named(&mut c, elem, 0, "par_for_zip element");
             } else {
-                require_capability_named(&mut c, elem, 1, "parallel_for_zip element");
+                require_capability_named(&mut c, elem, 1, "par_for_zip element");
             }
             if contains_task(&mut c, elem, 0) {
-                fail(&mut c, "parallel_for_zip cannot hand Task or job handles to workers");
+                fail(&mut c, "par_for_zip cannot hand Task or job handles to workers");
             }
             if flat_bytes(&mut c, elem) != 0 {
                 w = flat_bytes(&mut c, elem);
@@ -44649,14 +44609,14 @@ fn parallel_zip_core<a>(c: &a mut C, grain: Val, callee: Val, slices: Val[], lit
     }
     closure := ty_kind(&mut c, fty) == 20;
     if closure && (5 < slices.len()) {
-        fail(&mut c, "parallel_for_zip takes at most five slices with a closure callback (use a named function for six)");
+        fail(&mut c, "par_for_zip takes at most five slices with a closure callback (use a named function for six)");
     }
     if (ty_kind(&mut c, fty) != 12) && !closure {
-        fail(&mut c, "parallel_for_zip requires a callable");
+        fail(&mut c, "par_for_zip requires a callable");
     }
     signature := type_args(&mut c, fty);
     if signature.len() != slices.len() {
-        mut msg := copy_bytes("parallel_for_zip callback takes one slice per argument (");
+        mut msg := copy_bytes("par_for_zip callback takes one slice per argument (");
         decimal(&mut msg, slices.len());
         push_bytes(&mut msg, " here), each the argument's own type");
         fail(&mut c, msg);
@@ -44676,7 +44636,7 @@ fn parallel_zip_core<a>(c: &a mut C, grain: Val, callee: Val, slices: Val[], lit
         }
     }
     if ty_kind(&mut c, ty_arg(&mut c, fty)) != 2 {
-        fail(&mut c, "parallel_for_zip callback returns (): write the elements");
+        fail(&mut c, "par_for_zip callback returns (): write the elements");
     }
     if literal && (closure_at < c.closures.len()) && (c.closures[closure_at].names.len() == slices.len()) {
         c.closures[closure_at].entry_eq = slices.len();
@@ -45165,40 +45125,7 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     f := n[0];
-    if k == 3 {
-        if (f == 100) && same(n, "dbg") {
-            return 68;
-        }
-        return 0;
-    }
     if k == 4 {
-        if f == 99 {
-            if same(n, "cstr") {
-                return 39;
-            }
-            if same(n, "cptr") {
-                return 40;
-            }
-            return 0;
-        }
-        if f == 102 {
-            if same(n, "free") {
-                return 50;
-            }
-            return 0;
-        }
-        if f == 106 {
-            if same(n, "join") {
-                return 35;
-            }
-            return 0;
-        }
-        if f == 108 {
-            if same(n, "load") {
-                return 15;
-            }
-            return 0;
-        }
         if f == 116 {
             if same(n, "todo") {
                 return 69;
@@ -45208,21 +45135,9 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     if k == 5 {
-        if f == 77 {
-            if same(n, "Mutex") {
-                return 31;
-            }
-            return 0;
-        }
         if f == 97 {
             if same(n, "alloc") {
                 return 49;
-            }
-            return 0;
-        }
-        if f == 99 {
-            if same(n, "cnull") {
-                return 42;
             }
             return 0;
         }
@@ -45241,42 +45156,12 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
             }
             return 0;
         }
-        if f == 115 {
-            if same(n, "spawn") {
-                return 34;
-            }
-            return 0;
-        }
         return 0;
     }
     if k == 6 {
-        if f == 65 {
-            if same(n, "Atomic") {
-                return 30;
-            }
-            return 0;
-        }
-        if f == 98 {
-            if same(n, "borrow") {
-                return 13;
-            }
-            return 0;
-        }
-        if f == 99 {
-            if same(n, "cslice") {
-                return 47;
-            }
-            return 0;
-        }
         if f == 102 {
             if same(n, "format") {
                 return 36;
-            }
-            return 0;
-        }
-        if f == 112 {
-            if same(n, "ptr_of") {
-                return 48;
             }
             return 0;
         }
@@ -45304,18 +45189,6 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     if k == 8 {
-        if f == 99 {
-            if same(n, "cptr_mut") {
-                return 41;
-            }
-            return 0;
-        }
-        if f == 101 {
-            if same(n, "exchange") {
-                return 16;
-            }
-            return 0;
-        }
         if f == 114 {
             if same(n, "raw_load") {
                 return 101;
@@ -45334,12 +45207,6 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
             }
             if same(n, "raw_fdiv") {
                 return 126;
-            }
-            return 0;
-        }
-        if f == 116 {
-            if same(n, "try_join") {
-                return 55;
             }
             return 0;
         }
@@ -45385,18 +45252,6 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     if k == 10 {
-        if f == 98 {
-            if same(n, "borrow_mut") {
-                return 14;
-            }
-            return 0;
-        }
-        if f == 99 {
-            if same(n, "cstr_bytes") {
-                return 46;
-            }
-            return 0;
-        }
         if f == 114 {
             if same(n, "raw_load32") {
                 return 136;
@@ -45463,21 +45318,6 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
             }
             return 0;
         }
-        if f == 119 {
-            if same(n, "wrapping_add") {
-                return 19;
-            }
-            if same(n, "wrapping_sub") {
-                return 20;
-            }
-            if same(n, "wrapping_mul") {
-                return 21;
-            }
-            if same(n, "wrapping_pow") {
-                return 22;
-            }
-            return 0;
-        }
         return 0;
     }
     if k == 13 {
@@ -45491,14 +45331,8 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
             return 0;
         }
         if f == 112 {
-            if same(n, "parallel_join") {
-                return 45;
-            }
             if same(n, "parallel_with") {
                 return 58;
-            }
-            if same(n, "ptr_from_addr") {
-                return 51;
             }
             return 0;
         }
@@ -45514,16 +45348,7 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     if k == 14 {
-        if f == 105 {
-            if same(n, "ignore_failure") {
-                return 57;
-            }
-            return 0;
-        }
         if f == 112 {
-            if same(n, "parallel_split") {
-                return 43;
-            }
             if same(n, "parallel_spawn") {
                 return 44;
             }
@@ -45553,12 +45378,6 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     if k == 16 {
-        if f == 112 {
-            if same(n, "parallel_for_zip") {
-                return 67;
-            }
-            return 0;
-        }
         if f == 114 {
             if same(n, "raw_atomic_store") {
                 return 111;
@@ -45637,7 +45456,7 @@ fn view_into<a, b>(c: &a mut C, f: &b [u8], args: u64[]) -> u64 {
 // length} pair at the value's address, so the view is that address - no allocation.
 fn view_of<a>(c: &a mut C, source: u64) -> u64 {
     // A pair of its own, copied from the header: a view is a value, and swapping or assigning one
-    // (exchange, `*r = v`) must not write into the vector's header. Save the descriptor's address
+    // (`.replace(v)`, `r.* = v`) must not write into the vector's header. Save the descriptor's address
     // after both words are written so SEQ-STABLE reads populated data/len at the slot definition.
     dst := frame_alloc_as(&mut c, 2, 1);
     get(&mut c, source, "%rcx");
@@ -47428,15 +47247,6 @@ fn print_value_inner<a>(c: &a mut C, input: Val, newline: u64, keep: u64) {
     }
     return;
 }
-fn dbg_builtin<a>(c: &a mut C, expected: u64) -> Val {
-    at := c.pos;
-    expect(&mut c, "(");
-    expr_start := c.pos;
-    v := expr_expected(&mut c, 0, expected);
-    expr_end := c.pos;
-    expect(&mut c, ")");
-    return dbg_emit(&mut c, at, expr_start, expr_end, v);
-}
 // `dbg(x)` and `x.dbg()`: print `[file:line] source = value` for the value of the tokens
 // [expr_start, expr_end), the line being that of token `at`, and give the value back unchanged.
 fn dbg_emit<a>(c: &a mut C, at: u64, expr_start: u64, expr_end: u64, v: Val) -> Val {
@@ -47519,71 +47329,6 @@ fn abort_msg_builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
     }
     return val(imm(&mut c, 0), ret_ty);
 }
-// `exchange(&mut place, value)` is two-phase like an ordinary call: when the value argument names a
-// place the written one overlaps, it is evaluated before the `&mut` is taken, so that read sees the
-// value from before the swap (`exchange(&mut p, p + 1)` stores the old `p` plus one and returns the
-// old `p`). Only a plain `&mut path` is deferred, exactly as for call arguments: the address of
-// anything else was already computed where that reference was made. A sibling field does not make
-// the value a reader of the place (`exchange(&mut c.f, c.g)` keeps the order it is written in), so
-// every exchange that needs no temporary compiles as it did before. A value taken from the very
-// place that is written is still refused - `exchange(&mut a, a)` names the same storage twice.
-fn exchange_builtin<a>(c: &a mut C) -> Val {
-    ranges := argument_ranges(&mut c);
-    mut value_first := false;
-    if ranges.len() == 5 {
-        path := mut_path(&mut c, &ranges, 0);
-        if path.len() != 0 {
-            if path_mentioned(&mut c, &ranges, 1, &path) {
-                value_first = true;
-            }
-        }
-    }
-    mut a := val(0, 0);
-    mut b := val(0, 0);
-    mut start := 0;
-    mut end := 0;
-    if value_first {
-        // The value argument first: its reads and loans end before the `&mut` starts.
-        c.pos = ranges[2];
-        start = c.pos;
-        b = expr(&mut c, 0);
-        end = c.pos;
-        after := c.pos;
-        c.pos = ranges[0];
-        a = expr(&mut c, 0);
-        observe(&mut c, a.t);
-        c.pos = after;
-    } else {
-        a = expr(&mut c, 0);
-        observe(&mut c, a.t);
-        expect(&mut c, ",");
-        start = c.pos;
-        // The referent's type is the value's expected type: `exchange(&mut a, [0.0; 4])`.
-        mut want := NO_TYPE;
-        if (c.raw == 0) && (ty_kind(&mut c, a.ty) == 7) {
-            want = ty_arg(&mut c, a.ty);
-        }
-        b = expr_expected(&mut c, 0, want);
-        end = c.pos;
-    }
-    expect(&mut c, ")");
-    if c.raw == 0 {
-        if ty_kind(&mut c, a.ty) != 7 {
-            fail(&mut c, "exchange requires typed reference");
-        }
-        expected := ty_arg(&mut c, a.ty);
-        b = adopt_value(&mut c, b, start, end, expected);
-        // The write would discard the value the argument named, so the place itself is refused.
-        // (`exchange(&mut a, &mut a)` already fails while the second `&mut` is taken.)
-        destination := target_of(&mut c, a.t);
-        source := place_of(&mut c, b.t);
-        if (source != 0) && (source == destination) {
-            c.pos = start;
-            fail(&mut c, "exchange cannot take its new value from the place it replaces");
-        }
-    }
-    return exchange_into(&mut c, a, b);
-}
 // Stores b through the mutable reference a and returns the previous (owned) value.
 fn exchange_into<a>(c: &a mut C, a: Val, b: Val) -> Val {
     ty := ty_arg(&mut c, a.ty);
@@ -47597,7 +47342,7 @@ fn exchange_into<a>(c: &a mut C, a: Val, b: Val) -> Val {
     require_write(&mut c, a.t);
     destination := target_of(&mut c, a.t);
     seed_storage(&mut c, destination, ty);
-    // A source still at an interior address (a record field held inline, `exchange(&mut m.v, n.v)`)
+    // A source still at an interior address (a record field held inline, `m.v.replace(n.v)`)
     // gets storage of its own before its words are swapped or read: `move_out` below would do it
     // after the swap, copying the old value out from under the returned slot and zeroing the field
     // it still points at.
@@ -47693,7 +47438,7 @@ fn cptr_record<a>(c: &a mut C, reference: u64, x: Val, writable: u64) -> Val {
     if is_c_record(&mut c, x.ty) == 0 {
         fail(
             &mut c,
-            "cptr takes the address of an extern \"C\" record; a Grail record has no C layout"
+            "cptr takes the address of an `@c struct`; a Grail record has no C layout"
         );
     }
     if c.raw == 0 {
@@ -48285,9 +48030,6 @@ fn builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
     if id == 36 {
         return format_builtin(&mut c);
     }
-    if id == 68 {
-        return dbg_builtin(&mut c, expected);
-    }
     if (id == 69) || (id == 70) || (id == 71) {
         return abort_msg_builtin(&mut c, id, expected);
     }
@@ -48313,30 +48055,6 @@ fn builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
         }
         return val(imm(&mut c, 0), intern(&mut c, 2, 0));
     }
-    if id == 67 {
-        return parallel_zip_builtin(&mut c);
-    }
-    if id == 42 {
-        // `cnull()`: the null data pointer, for optional C pointer parameters.
-        expect(&mut c, ")");
-        return val(imm(&mut c, 0), intern_full(&mut c, 26, 0, 0, u64[]));
-    }
-    if id == 48 {
-        // `ptr_of(&x)` is `*T` and `ptr_of(&mut x)` is `*mut T`: the address a reference already
-        // carries, since a Grail reference holds the address of the slot holding the value. The
-        // pointer keeps the reference's loan for the rest of the function: the storage it names is
-        // pinned, which is the conservative answer a raw pointer deserves.
-        raw_pointer_gate(&mut c, "ptr_of");
-        a := expr(&mut c, 0);
-        expect(&mut c, ")");
-        // The value the operand *is*: a reference already holds the address, so no deref.
-        if ty_kind(&mut c, a.ty) != 7 {
-            fail(&mut c, "ptr_of takes a reference: ptr_of(&x) is *T, ptr_of(&mut x) is *mut T");
-        }
-        target := ty_arg(&mut c, a.ty);
-        mode := ty_mode(&mut c, a.ty);
-        return val(a.t, intern_full(&mut c, 34, target, mode, u64[]));
-    }
     if id == 49 {
         // `alloc(T, n)`: `*mut T` over n zeroed elements. The element size is the one `add`/`sub`
         // step by: the natural width of a sized integer, f32 and f64, one word for everything else.
@@ -48359,147 +48077,12 @@ fn builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
         zslot := invoke(&mut c, "rt_zero", two(pslot, total));
         return val(pslot, intern_full(&mut c, 34, elem, 1, u64[]));
     }
-    if id == 50 {
-        // `free(p)`: release an `alloc`ed block. Nothing in the types tracks whether the block is
-        // still reachable from another pointer: that is the caller's contract, as in C.
-        raw_pointer_gate(&mut c, "free");
-        a := expr(&mut c, 0);
-        expect(&mut c, ")");
-        x := deref(&mut c, a);
-        if ty_kind(&mut c, x.ty) != 34 {
-            fail(&mut c, "free takes a raw pointer");
-        }
-        pslot := invoke(&mut c, "rt_free", one(x.t));
-        return val(imm(&mut c, 0), intern(&mut c, 2, 0));
-    }
-    if id == 51 {
-        // `ptr_from_addr(T, a)`: a `*mut T` at the address `a`. An address carries no provenance, so
-        // the pointer it makes is the writable kind and the caller vouches for it.
-        raw_pointer_gate(&mut c, "ptr_from_addr");
-        elem := parse_type(&mut c);
-        expect(&mut c, ",");
-        av := expr(&mut c, 0);
-        expect(&mut c, ")");
-        ax := deref(&mut c, av);
-        if !integer(&mut c, ax.ty) {
-            fail(&mut c, "ptr_from_addr takes a u64 address");
-        }
-        return val(ax.t, intern_full(&mut c, 34, elem, 1, u64[]));
-    }
-    if id == 47 {
-        // `cslice(T, p, n)`: copy the `n` elements of C type `T` at `p` (a C array C handed out by
-        // pointer and length) into a Grail vector, which is then bounds-checked like any other.
-        // Unsafe: C must have handed out at least n elements, alive for the copy.
-        if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "cslice requires an unsafe block");
-        }
-        elem := parse_type(&mut c);
-        ek := ty_kind(&mut c, elem);
-        if !integer(&mut c, elem) && !is_f32(&mut c, elem) && (is_c_record(&mut c, elem) == 0) && (ek != 24) && (ek != 26) {
-            fail(&mut c, "cslice copies integers, f32, CStr, CPtr or extern records");
-        }
-        expect(&mut c, ",");
-        pv := expr(&mut c, 0);
-        px := deref(&mut c, pv);
-        pk := ty_kind(&mut c, px.ty);
-        if (pk != 24) && (pk != 26) {
-            fail(&mut c, "cslice reads through a CPtr");
-        }
-        expect(&mut c, ",");
-        nv := expr(&mut c, 0);
-        nx := deref(&mut c, nv);
-        if !integer(&mut c, nx.ty) {
-            fail(&mut c, "cslice takes an element count");
-        }
-        expect(&mut c, ")");
-        e := carray_elem_of(&mut c, elem);
-        mut args := u64[px.t, nx.t];
-        for j in 4 {
-            args.push(imm(&mut c, e[j]));
-        }
-        slot := invoke(&mut c, "rt_carray_load", args);
-        vty := vec_of(&mut c, elem);
-        own(&mut c, slot, vty);
-        return val(slot, vty);
-    }
-    if id == 46 {
-        // `cstr_bytes(s)`: copy a C string (a CStr C returned, or one Grail made) into Grail bytes,
-        // up to its NUL. Reading C memory is unsafe: C must have handed out a terminated string.
-        if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "cstr_bytes requires an unsafe block");
-        }
-        a := expr(&mut c, 0);
-        expect(&mut c, ")");
-        x := deref(&mut c, a);
-        if ty_kind(&mut c, x.ty) != 24 {
-            fail(&mut c, "cstr_bytes takes a CStr");
-        }
-        slot := apply(&mut c, "rt_cstr_bytes", one(x.t));
-        own(&mut c, slot, 2);
-        return val(slot, 2);
-    }
-    if (id == 13) || (id == 14) {
-        if !borrow_place_ahead(&mut c) {
-            v := borrow_temporary(&mut c, id == 14, NO_TYPE);
-            expect(&mut c, ")");
-            return v;
-        }
-        mut v := place(&mut c, id == 14, 1);
-        // &v.items[i] / &mut xs[i]: an element of a borrowed vector.
-        if is(&mut c, "[") {
-            mut access := 1;
-            if id == 14 {
-                access = 2;
-            }
-            v = index_view(&mut c, v, access);
-        }
-        tag_narrow_borrow(&mut c, v.t);
-        expect(&mut c, ")");
-        return v;
-    }
-    here := c.pos;
-    if (id == 39) && (kind(&mut c) == 3) && (kind_at(&mut c, here + 1) == 41) {
-        // cstr("literal"): the bytes live in read-only static storage for the whole program, so
-        // the pointer carries no borrow and may be kept in a binding or a record field. The NUL
-        // is checked here rather than at run time.
-        if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "cstr requires an unsafe block");
-        }
-        return static_literal_cstr(&mut c);
-    }
-    if (id == 40) || (id == 41) {
-        c.cptr_address = id - 39;
-    }
-    if id == 16 {
-        return exchange_builtin(&mut c);
-    }
     a := expr(&mut c, 0);
-    c.cptr_address = 0;
-    if (id == 40) || (id == 41) {
-        expect(&mut c, ")");
-        if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "cptr and cptr_mut require an unsafe block");
-        }
-        return cptr_value(&mut c, a, id == 41);
-    }
-    if id == 39 {
-        expect(&mut c, ")");
-        if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "cstr requires an unsafe block");
-        }
-        return cstr_value(&mut c, a);
-    }
     if id == 32 {
         return parallel_map_builtin(&mut c, a);
     }
-    if id == 43 {
-        return parallel_split_builtin(&mut c, a, true);
-    }
     if id == 44 {
         return parallel_spawn_builtin(&mut c, a);
-    }
-    if id == 45 {
-        return parallel_join_builtin(&mut c, a);
     }
     if id == 58 {
         return parallel_with_builtin(&mut c, a);
@@ -48513,20 +48096,8 @@ fn builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
     if id == 33 {
         return task_scope_builtin(&mut c, a);
     }
-    if id == 34 {
-        return spawn_builtin(&mut c, a, true);
-    }
-    if id == 35 {
-        return join_builtin(&mut c, a);
-    }
-    if id == 55 {
-        return try_join_builtin(&mut c, a);
-    }
     if id == 56 {
         return task_fail_builtin(&mut c, a);
-    }
-    if id == 57 {
-        return ignore_failure_builtin(&mut c, a);
     }
     if id == 31 {
         expect(&mut c, ")");
@@ -48546,7 +48117,7 @@ fn builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
     if id == 30 {
         expect(&mut c, ")");
         // The element is the argument's type: `Atomic::new(0)` is an `Atomic<u64>` as it always
-        // was, and a narrow cell is made from a value of its type (`Atomic::new(u8(0))`).
+        // was, and a narrow cell is made from a value of its type (`Atomic::new(0.u8())`).
         mut elem := 0;
         if c.raw == 0 {
             elem = a.ty;
@@ -48557,49 +48128,6 @@ fn builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
         ty := intern(&mut c, 11, elem);
         slot := invoke(&mut c, "rt_atomic_new", one(a.t));
         return own(&mut c, slot, ty);
-    }
-    if (18 < id) && (id < 23) {
-        left := deref(&mut c, a);
-        if c.raw == 0 {
-            require_type(&mut c, left.ty, 0);
-        }
-        observe(&mut c, left.t);
-        get(&mut c, left.t, "%rax");
-        snapshot := save(&mut c);
-        expect(&mut c, ",");
-        b := expr(&mut c, 0);
-        right := deref(&mut c, b);
-        expect(&mut c, ")");
-        if c.raw == 0 {
-            require_type(&mut c, right.ty, 0);
-        }
-        observe(&mut c, right.t);
-        mut k := 43;
-        if id == 20 {
-            k = 45;
-        }
-        if id == 21 {
-            k = 42;
-        }
-        if id == 22 {
-            return val(invoke(&mut c, "rt_wrapping_pow", two(snapshot, right.t)), 0);
-        }
-        get(&mut c, right.t, "%rcx");
-        get(&mut c, snapshot, "%rax");
-        if k == 43 {
-            o(&mut c, "addq %rcx,%rax\n");
-        }
-        if k == 45 {
-            o(&mut c, "subq %rcx,%rax\n");
-        }
-        if k == 42 {
-            o(&mut c, "imulq %rcx,%rax\n");
-        }
-        return val(save(&mut c), 0);
-    }
-    if id == 15 {
-        expect(&mut c, ")");
-        return deref_value(&mut c, a);
     }
     fail(&mut c, "unknown builtin");
     return val(0, 0);
@@ -48699,7 +48227,7 @@ fn deref_value<a>(c: &a mut C, a: Val) -> Val {
             return val(slot, ty);
         }
         if affine(&mut c, ty) && (ty_kind(&mut c, ty) != 7) {
-            fail(&mut c, "cannot copy an owned value out of a reference; use exchange");
+            fail(&mut c, "cannot copy an owned value out of a reference; use `.replace(v)`");
         }
     }
     release_temporary(&mut c, a.t);
@@ -48891,7 +48419,7 @@ fn parallel_map_builtin<a>(c: &a mut C, items: Val) -> Val {
     close_loans(&mut c);
     return own(&mut c, slot, ty);
 }
-// parallel_split(&mut [T], chunks, f): the exclusive-slice shape of the pool, and the one
+// `xs.par_split(chunks, f)` over `&mut [T]`: the exclusive-slice shape of the pool, and the one
 // Abundance's geometry work wants. The caller's slice is split by the runtime into `chunks`
 // contiguous, disjoint regions and each job receives `&mut [T]` over its own; the descriptors address
 // the caller's elements, so no element is copied. Distinct from the owned-chunk split in lib/pool.grl,
@@ -48907,10 +48435,7 @@ fn parallel_map_builtin<a>(c: &a mut C, items: Val) -> Val {
 // read methods callable through it, so the element must be a type that may be used, and destroyed,
 // on another thread. Default-deny means a `handle` element is refused by name, exactly as `&[File]`
 // is refused as a shared parallel_map item.
-fn parallel_split_builtin<a>(c: &a mut C, data: Val, lead_comma: bool) -> Val {
-    if lead_comma {
-        expect(&mut c, ",");
-    }
+fn parallel_split_builtin<a>(c: &a mut C, data: Val) -> Val {
     chunks := expr(&mut c, 0);
     expect(&mut c, ",");
     callee := expr(&mut c, 0);
@@ -48920,21 +48445,21 @@ fn parallel_split_builtin<a>(c: &a mut C, data: Val, lead_comma: bool) -> Val {
     k := ty_kind(&mut c, slice);
     if c.raw == 0 {
         if (k != 27) && (k != 5) {
-            fail(&mut c, "parallel_split requires an exclusive slice: write &mut data[a..b]");
+            fail(&mut c, "par_split requires an exclusive slice: write &mut data[a..b]");
         }
         if ty_mode(&mut c, slice) == 0 {
             fail(
                 &mut c,
-                "parallel_split writes through its chunks, so the slice must be exclusive (&mut [T]); a shared &[T] cannot be handed out as &mut [T]"
+                "par_split writes through its chunks, so the slice must be exclusive (&mut [T]); a shared &[T] cannot be handed out as &mut [T]"
             );
         }
     }
     mut width := imm(&mut c, 8);
     if k == 27 {
         elem := ty_arg(&mut c, slice);
-        require_capability_named(&mut c, elem, 0, "parallel_split element");
+        require_capability_named(&mut c, elem, 0, "par_split element");
         if contains_task(&mut c, elem, 0) {
-            fail(&mut c, "parallel_split cannot hand Task or job handles to workers");
+            fail(&mut c, "par_split cannot hand Task or job handles to workers");
         }
         if byte_elem(&mut c, elem) {
             width = imm(&mut c, 1);
@@ -48950,13 +48475,13 @@ fn parallel_split_builtin<a>(c: &a mut C, data: Val, lead_comma: bool) -> Val {
     fty := callable_or_self(&mut c, function.ty);
     closure := ty_kind(&mut c, fty) == 20;
     if (ty_kind(&mut c, fty) != 12) && !closure {
-        fail(&mut c, "parallel_split requires a callable");
+        fail(&mut c, "par_split requires a callable");
     }
     signature := type_args(&mut c, fty);
     // (&mut [T]), or (u64, &mut [T]) for each piece's first index too (`par_chunks_mut_at` in lib/pool.grl).
     with_at := signature.len() == 2;
     if (signature.len() != 1) && !with_at {
-        fail(&mut c, "parallel_split callback takes (&mut [T]) or (u64, &mut [T])");
+        fail(&mut c, "par_split callback takes (&mut [T]) or (u64, &mut [T])");
     }
     if with_at {
         require_type(&mut c, signature[0], 0);
@@ -48964,7 +48489,7 @@ fn parallel_split_builtin<a>(c: &a mut C, data: Val, lead_comma: bool) -> Val {
     require_type(&mut c, slice, signature[signature.len() - 1]);
     result := ty_arg(&mut c, fty);
     if ty_kind(&mut c, result) != 2 {
-        fail(&mut c, "parallel_split callback returns (): write the elements");
+        fail(&mut c, "par_split callback returns (): write the elements");
     }
     // Every worker calls the same closure object, so its captures are shared, not moved.
     require_parallel_closure(&mut c, fty, 1, "closure capture");
@@ -49455,11 +48980,8 @@ fn task_scope_builtin<a>(c: &a mut C, context: Val) -> Val {
     close_loans(&mut c);
     return own(&mut c, slot, result);
 }
-// spawn(scope, item, f): f(item, context) or f(item, context, CancelToken) on its own thread.
-fn spawn_builtin<a>(c: &a mut C, scope: Val, lead_comma: bool) -> Val {
-    if lead_comma {
-        expect(&mut c, ",");
-    }
+// `scope.spawn(item, f)`: f(item, context) or f(item, context, CancelToken) on its own thread.
+fn spawn_builtin<a>(c: &a mut C, scope: Val) -> Val {
     item := expr(&mut c, 0);
     expect(&mut c, ",");
     callee := expr(&mut c, 0);
@@ -49601,16 +49123,6 @@ fn task_fail_builtin<a>(c: &a mut C, text: Val) -> Val {
     }
     invoke(&mut c, "rt_task_fail", one(text.t));
     release_temporary(&mut c, text.t);
-    return val(imm(&mut c, 0), 1);
-}
-// `ignore_failure(e)`: the explicit opt-out. The value is dropped by the ordinary rules - its
-// failure record and text are released, nothing leaks - and the "must handle" diagnostic that
-// `release_temporary`/`expire_locals` would otherwise report for a join outcome is suppressed.
-fn ignore_failure_builtin<a>(c: &a mut C, value: Val) -> Val {
-    expect(&mut c, ")");
-    old := c.ignored_failure.replace(1);
-    release_temporary(&mut c, value.t);
-    c.ignored_failure = old;
     return val(imm(&mut c, 0), 1);
 }
 // The join outcome of a task whose result is `result`: the structural result union the language
@@ -53027,7 +52539,7 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
         if is(&mut c, "{") {
             end := block_end(&mut c, start);
             c.scope_end = end;
-            // A zip callback's pieces are all as long as the first (parallel_zip_builtin): the body's
+            // A zip callback's pieces are all as long as the first (parallel_zip_core): the body's
             // block starts with `pk.len == p0.len`, so `v[i]` under `i < p.len` needs no check.
             // The prover runs on a closure's body as on a function's (docs/design/refinements.md):
             // its loop bounds and conditions prove its indices. A closure has no refined
@@ -53947,13 +53459,13 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
         o(&mut c, line);
         return val(dst, ty);
     }
-    if (same(name, "to_f32") || same(name, "f32")) && !mask && !float && (simd_bits(&mut c, ty) == 32) && (ty_mode(&mut c, elem) != 0) {
+    if same(name, "f32") && !mask && !float && (simd_bits(&mut c, ty) == 32) && (ty_mode(&mut c, elem) != 0) {
         // Each i32 lane to the nearest f32.
         expect(&mut c, ")");
         rty := simd_with_elem(&mut c, ty, f32_type(&mut c));
         return val(simd_emit(&mut c, "tof32", ty, rty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), rty);
     }
-    if (same(name, "to_i32") || same(name, "i32")) && float && (simd_bits(&mut c, ty) == 32) {
+    if same(name, "i32") && float && (simd_bits(&mut c, ty) == 32) {
         // Each f32 lane truncated toward zero and saturated to the i32 range; a NaN lane is 0.
         expect(&mut c, ")");
         rty := simd_with_elem(&mut c, ty, int_type(&mut c, 32, 1));
@@ -54062,7 +53574,7 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
     if mask {
         push_bytes(&mut msg, "`; a mask's methods are select, any, all and not");
     } else {
-        push_bytes(&mut msg, "`; its methods are sum, lane, store, store_aligned, shuffle, shuffle2, min, max, eq, ne, lt, le, gt and ge, with bits, mul_add and i32 (or to_i32) on a float vector and f32 (or to_f32) on i32 lanes");
+        push_bytes(&mut msg, "`; its methods are sum, lane, store, store_aligned, shuffle, shuffle2, min, max, eq, ne, lt, le, gt and ge, with bits, mul_add and i32 on a float vector and f32 on i32 lanes");
     }
     fail(&mut c, msg);
     return val(0, 0);
@@ -55504,7 +55016,7 @@ fn universal_late<a, b>(c: &a mut C, input: u64, inty: u64, xt: u64, xty: u64, n
         if ty_kind(&mut c, inty) != 7 {
             scope = method_receiver(&mut c, input, inty, xty, reference_type(&mut c, xty, 0));
         }
-        return spawn_builtin(&mut c, scope, false);
+        return spawn_builtin(&mut c, scope);
     }
     if same(name, "par_split") && ((k == 5) || (k == 6) || (k == 27)) {
         mut data := val(xt, xty);
@@ -55512,7 +55024,7 @@ fn universal_late<a, b>(c: &a mut C, input: u64, inty: u64, xt: u64, xty: u64, n
             borrowed := method_receiver(&mut c, input, inty, xty, reference_type(&mut c, xty, 1));
             data = coerce_view(&mut c, borrowed, intern_full(&mut c, 27, ty_arg(&mut c, xty), 1, u64[]));
         }
-        return parallel_split_builtin(&mut c, data, false);
+        return parallel_split_builtin(&mut c, data);
     }
     if same(name, "par_for_zip") && ((k == 5) || (k == 27)) {
         return parallel_zip_method(&mut c, val(xt, xty));
@@ -58250,6 +57762,97 @@ fn scalar_convert<a, b>(c: &a mut C, value: Val, vstart: u64, vend: u64, target:
     slot := int_cast(&mut c, value.t, from, to);
     return val(slot, ty);
 }
+// The replacement of a free builtin 0.4.0 removed (grail-0.4.0-spec.md, 2), or "" for any other name.
+fn removed_builtin<a>(n: &a [u8]) -> string {
+    if (int_name(n) != 0) || same(n, "f32") || same(n, "f64") || same(n, "char") {
+        mut text := "`x.";
+        text.append(n);
+        text.append("()`");
+        return text;
+    }
+    if starts_with(n, "wrapping_") && (int_name(n[9..]) != 0) {
+        mut text := "`x.wrap_";
+        text.append(n[9..]);
+        text.append("()`");
+        return text;
+    }
+    if same(n, "wrapping_add") || same(n, "wrapping_sub") || same(n, "wrapping_mul") || same(n, "wrapping_pow") {
+        return "`a.wrap_add(b)`, `a.wrap_sub(b)`, `a.wrap_mul(b)` or `a.wrap_pow(b)`";
+    }
+    if same(n, "bits") || same(n, "f32_bits") {
+        return "`x.bits()`";
+    }
+    if same(n, "f64_bits") {
+        return "`x.exact_bits()`";
+    }
+    if same(n, "f32_from_bits") {
+        return "`f32::from_bits(w)`";
+    }
+    if same(n, "f64_from_bits") {
+        return "`f64::from_bits(w)`";
+    }
+    if same(n, "load") {
+        return "`r.*`";
+    }
+    if same(n, "exchange") {
+        return "`x.replace(v)` (or `x = v;` when the old value is not used)";
+    }
+    if same(n, "drop") || same(n, "dbg") || same(n, "cstr") || same(n, "cptr") || same(n, "cptr_mut") || same(n, "free") {
+        mut text := "`x.";
+        if same(n, "free") {
+            text = "`p.";
+        }
+        text.append(n);
+        text.append("()`");
+        return text;
+    }
+    if same(n, "write") {
+        return "`v[i] = x`";
+    }
+    if same(n, "Atomic") || same(n, "Mutex") {
+        mut text := "`";
+        text.append(n);
+        text.append("::new(x)`");
+        return text;
+    }
+    if same(n, "cnull") {
+        return "`CPtr::null()` or `CMutPtr::null()`";
+    }
+    if same(n, "cstr_bytes") {
+        return "`p.to_bytes()`";
+    }
+    if same(n, "cslice") {
+        return "`p.to_vec<T>(n)`";
+    }
+    if same(n, "ptr_of") {
+        return "`(&x).ptr()` or `(&mut x).mut_ptr()`";
+    }
+    if same(n, "ptr_from_addr") {
+        return "`addr.ptr<T>()` or `addr.mut_ptr<T>()`";
+    }
+    if same(n, "spawn") {
+        return "`scope.spawn(item, f)`";
+    }
+    if same(n, "join") || same(n, "try_join") {
+        mut text := "`task.";
+        text.append(n);
+        text.append("()`");
+        return text;
+    }
+    if same(n, "parallel_join") {
+        return "`job.join()`";
+    }
+    if same(n, "ignore_failure") {
+        return "`outcome.ignore_failure()`";
+    }
+    if same(n, "parallel_split") {
+        return "`xs.par_split(n, f)`";
+    }
+    if same(n, "parallel_for_zip") {
+        return "`a.par_for_zip(b, .., grain, f)`";
+    }
+    return "";
+}
 fn primary_word<a>(n: &a [u8]) -> u64 {
     k := n.len();
     if k == 0 {
@@ -58259,15 +57862,6 @@ fn primary_word<a>(n: &a [u8]) -> u64 {
     if (k == 3) && (f == 100) {
         if same(n, "dyn") {
             return 11;
-        }
-        return 0;
-    }
-    if (k == 3) && (f == 102) {
-        if same(n, "f32") {
-            return 13;
-        }
-        if same(n, "f64") {
-            return 16;
         }
         return 0;
     }
@@ -58286,16 +57880,7 @@ fn primary_word<a>(n: &a [u8]) -> u64 {
         }
         return 0;
     }
-    if (k == 4) && (f == 98) {
-        if same(n, "bits") {
-            return 6;
-        }
-        return 0;
-    }
     if (k == 4) && (f == 99) {
-        if same(n, "char") {
-            return 9;
-        }
         if same(n, "core") {
             return 10;
         }
@@ -58331,27 +57916,9 @@ fn primary_word<a>(n: &a [u8]) -> u64 {
         }
         return 0;
     }
-    if (k == 8) && (f == 102) {
-        if same(n, "f32_bits") {
-            return 14;
-        }
-        if same(n, "f64_bits") {
-            return 19;
-        }
-        return 0;
-    }
     if (k == 10) && (f == 98) {
         if same(n, "borrow_mut") {
             return 8;
-        }
-        return 0;
-    }
-    if (k == 13) && (f == 102) {
-        if same(n, "f32_from_bits") {
-            return 15;
-        }
-        if same(n, "f64_from_bits") {
-            return 17;
         }
         return 0;
     }
@@ -59354,77 +58921,17 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         }
     }
     if is(&mut c, "(") {
-        // `f64(x)`, `f32(x)`, `char(x)`, `u8(x)` .. `isize(x)`, `wrapping_u8(x)` .. and `bits(x)`:
-        // the prefix forms of `x.f64()` .. `x.wrap_u8()` .. (scalar_convert).
-        mut conversion := u8[];
-        mut wrapping := false;
-        if (fsp == 16) || (fsp == 13) || (fsp == 9) || (fsp == 6) || (int_name(first) != 0) {
-            conversion = first.copy();
-        } else if starts_with(first, "wrapping_") {
-            rest := first[9..].copy();
-            if int_name(rest) != 0 {
-                conversion = rest;
-                wrapping = true;
-            }
-        }
-        if conversion.len() != 0 {
-            if (find_local(&mut c, first) == 0)
-                && (find_func(&mut c, m, first) == 0) {
-                advance(&mut c);
-                vstart := c.pos;
-                value := expr(&mut c, 0);
-                vend := c.pos;
-                expect(&mut c, ")");
-                return scalar_convert(&mut c, value, vstart, vend, conversion, wrapping);
-            }
-        }
-        if (fsp == 15) || (fsp == 14) {
-            if (find_local(&mut c, first) == 0)
-                && (find_func(&mut c, m, first) == 0) {
-                from := (fsp == 15);
-                advance(&mut c);
-                value := expr(&mut c, 0);
-                expect(&mut c, ")");
-                if from {
-                    // binary32 bits (u64) -> f32
-                    require_type(&mut c, value.ty, 0);
-                    t := invoke(&mut c, "rt_f32_from_bits", one(value.t));
-                    return val(t, f32_type(&mut c));
-                }
-                // f32 -> its binary32 bits
-                if !is_f32(&mut c, value.ty) {
-                    fail(&mut c, "f32_bits needs an f32");
-                }
-                t := invoke(&mut c, "rt_f32_bits", one(value.t));
-                return val(t, 0);
-            }
-        }
-        if (fsp == 17) {
-            if (find_local(&mut c, first) == 0)
-                && (find_func(&mut c, m, first) == 0) {
-                advance(&mut c);
-                value := expr(&mut c, 0);
-                expect(&mut c, ")");
-                require_type(&mut c, value.ty, 0);
-                ty := float_type(&mut c);
-                return val(value.t, ty);
-            }
-        }
-        if (fsp == 19) {
-            // An f64's exact pattern, sign and NaN payload included (a signaling NaN stays
-            // signaling): the f64 twin of `f32_bits`. `bits(x)` reads every NaN as the one
-            // canonical quiet NaN instead, so results agree across targets; this is for code that
-            // must see the operand it was given, such as a libm port's signaling-NaN test.
-            if (find_local(&mut c, first) == 0)
-                && (find_func(&mut c, m, first) == 0) {
-                advance(&mut c);
-                value := expr(&mut c, 0);
-                expect(&mut c, ")");
-                if !is_float(&mut c, value.ty) || is_f32(&mut c, value.ty) {
-                    fail(&mut c, "f64_bits needs an f64 (an f32's pattern is f32_bits)");
-                }
-                return val(value.t, 0);
-            }
+        // A free function the language replaced by a postfix method or a constructor (0.4.0): named
+        // by what replaces it, unless this program defines or imports a function of the name.
+        hint := removed_builtin(first);
+        if (hint.len() != 0) && (find_local(&mut c, first) == 0) && (find_func(&mut c, m, first) == 0)
+            && (resolve_import_full(&mut c, first).found == 0) {
+            mut msg := copy_bytes("`");
+            push_bytes(&mut msg, first);
+            push_bytes(&mut msg, "(..)` was removed in 0.4.0: write ");
+            push_bytes(&mut msg, hint);
+            c.pos = c.pos - 1;
+            fail(&mut c, msg);
         }
         if (fsp == 7) {
             fail(&mut c, "borrow was removed; write &value");
@@ -62356,7 +61863,7 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
                                             if !is_comparison(k) {
                                                 fail(
                                                     &mut c,
-                                                    "operator not defined for char (compare, or convert with u32(c))"
+                                                    "operator not defined for char (compare, or convert with c.u32())"
                                                 );
                                             }
                                             t = binary(&mut c, k, snap, right.t);
@@ -64759,62 +64266,6 @@ fn operand<a>(c: &a mut C) -> Val {
     mut v := expr(&mut c, 0);
     return deref(&mut c, v);
 }
-fn write_statement<a>(c: &a mut C) {
-    temps := c.resources.len();
-    expect(&mut c, "(");
-    mut args := u64[];
-    for i in 3 {
-        if i != 0 {
-            expect(&mut c, ",");
-        }
-        value := operand(&mut c);
-        v := value.t;
-        ty := value.ty;
-        if c.raw == 0 {
-            if i == 0 {
-                k := ty_kind(&mut c, ty);
-                if (k != 5) || (ty_mode(&mut c, ty) == 0) {
-                    fail(&mut c, "write requires mutable byte view");
-                }
-            } else {
-                require_type(&mut c, ty, 0);
-            }
-        }
-        get(&mut c, v, "%rax");
-        snap := save(&mut c);
-        r := resource(&mut c, v);
-        if r != 0 {
-            old := &c.resources[r - 1];
-            ty := old.ty;
-            place := old.place;
-            authority := old.authority;
-            c
-                .resources
-                .push(
-                    Resource {
-                        slot: snap,
-                        ty: ty,
-                        flag: 0,
-                        base: v + 1,
-                        field: 0,
-                        via: 1,
-                        place: place,
-                        target: 0,
-                        authority: authority,
-                    }
-                );
-        }
-        args.push(snap);
-    }
-    expect(&mut c, ")");
-    expect(&mut c, ";");
-    first := args[0];
-    require_write(&mut c, first);
-    invoke(&mut c, "rt_write", args);
-    cleanup(&mut c, temps);
-    pop_resources(&mut c, temps);
-    return;
-}
 // The test optional_narrow takes: `name != None` or `name == None` and then the block, where `name`
 // is a binding that is not `mut` and holds an optional of a value that owns nothing - a number, a
 // bool, a reference. Anything else is an ordinary comparison.
@@ -65162,8 +64613,6 @@ fn arm_statement_word<a>(c: &a mut C) -> bool {
         || is(&mut c, "continue")
         || is(&mut c, "mut")
         || is(&mut c, "unsafe")
-        || is(&mut c, "drop")
-        || is(&mut c, "write")
         || is(&mut c, "assert");
 }
 // A match arm's body: a block, or one expression (`Pat => f(x),`), which reaches the same code as
@@ -65459,8 +64908,6 @@ fn statement_head<a, b>(t: &b [u8]) -> bool {
         || same(t, "defer")
         || same(t, "errdefer")
         || same(t, "unsafe")
-        || same(t, "drop")
-        || same(t, "write")
         || same(t, "assert");
 }
 // Whether an `if` arm's braces hold statements rather than one expression: a `;` at their own depth,
@@ -67833,8 +67280,8 @@ fn statement_body<a>(c: &a mut C) {
         }
         return;
     }
-    // `x.drop();` is `drop(x);`: the binding ends without being read, so a value a field was
-    // moved out of (`views := box.views; box.drop();`) drops what it still owns.
+    // `x.drop();` ends the binding without reading it, so a value a field was moved out of
+    // (`views := box.views; box.drop();`) drops what it still owns.
     if (c.raw == 0) && (kind(&mut c) == 1) && is_at(&mut c, c.pos + 1, ".") && is_at(&mut c, c.pos + 2, "drop")
         && is_at(&mut c, c.pos + 3, "(") && is_at(&mut c, c.pos + 4, ")") && is_at(&mut c, c.pos + 5, ";") {
         name := tok_text(&mut c, c.pos);
@@ -67850,23 +67297,6 @@ fn statement_body<a>(c: &a mut C) {
                 return;
             }
         }
-    }
-    if statement_builtin(&mut c, "drop") {
-        expect(&mut c, "(");
-        name := ident(&mut c);
-        mut l := find_local(&mut c, name);
-        if l == 0 {
-            fail(&mut c, "unknown drop variable");
-        }
-        slot := local_id(&mut c, l - 1);
-        expect(&mut c, ")");
-        expect(&mut c, ";");
-        drop_slot(&mut c, slot);
-        return;
-    }
-    if statement_builtin(&mut c, "write") {
-        write_statement(&mut c);
-        return;
     }
     if statement_builtin(&mut c, "assert") {
         expect(&mut c, "(");
@@ -67947,7 +67377,7 @@ fn statement_body<a>(c: &a mut C) {
                 } else {
                     observe(&mut c, rt);
                     if (c.raw == 0) && affine(&mut c, expected) && (ty_kind(&mut c, expected) != 7) {
-                        fail(&mut c, "cannot copy an owned value out of a reference; use exchange");
+                        fail(&mut c, "cannot copy an owned value out of a reference; use `.replace(v)`");
                     }
                     cur_slot := ref_load(&mut c, rt, expected);
                     current = val(cur_slot, expected);
