@@ -15242,8 +15242,11 @@ fn type_name<a>(c: &a mut C, ty: u64) -> u8[] {
         push_bytes(&mut out, name);
         return out;
     }
-    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 17) || (k == 19) || (k == 21) || (k == 22)
-        || (k == 24) {
+    if k == 2 {
+        push_bytes(&mut out, "()");
+        return out;
+    }
+    if (k == 1) || (k == 3) || (k == 4) || (k == 17) || (k == 19) || (k == 21) || (k == 22) || (k == 24) {
         push_bytes(&mut out, iface_plain_word(k));
         return out;
     }
@@ -15609,7 +15612,7 @@ fn ensure_interface<a>(c: &a mut C, module: u8[], name: u8[]) -> u64 {
     return c.interfaces.len();
 }
 // ---- the built-in `Drop` interface --------------------------------------------------------------
-// `impl Drop for T { fn drop(self: &mut T) { ... } }` states what a value's storage holds that its
+// `impl Drop for T { fn drop(&mut self) { ... } }` states what a value's storage holds that its
 // fields do not describe, and the compiler calls it from the drop helper it already generates for T,
 // before the fields are released. The interface is built here instead of being declared in a source
 // module, so every program has it without an import; it is registered before any source is parsed,
@@ -17922,16 +17925,23 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
         return out;
     }
     if k == 32 {
+        // `[N]T`; an element that ends in `[]` is parenthesised, since `[N]T[]` is a vector.
         out.push(91);
-        inner := source_type_name(&mut c, arg);
-        push_bytes(&mut out, inner);
-        push_bytes(&mut out, "; ");
         if type_args(&mut c, ty).len() != 0 {
             out.push(78);
         } else {
             decimal(&mut out, ty_mode(&mut c, ty));
         }
         out.push(93);
+        inner := source_type_name(&mut c, arg);
+        wrap := ty_kind(&mut c, arg) == 6;
+        if wrap {
+            out.push(40);
+        }
+        push_bytes(&mut out, inner);
+        if wrap {
+            out.push(41);
+        }
         return out;
     }
     if (k == 5) && (arg != 0) {
@@ -17963,9 +17973,12 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
         return out;
     }
     if k == 38 {
-        push_bytes(&mut out, "Box<");
+        out.push(94);
         push_bytes(&mut out, source_type_name(&mut c, arg));
-        out.push(62);
+        return out;
+    }
+    if k == 2 {
+        push_bytes(&mut out, "()");
         return out;
     }
     if (k == 8) && same(c.decls[arg].module, ".tuple") {
@@ -23284,7 +23297,7 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
     mut ret := 1;
     if eat(&mut c, "->") {
         ret = parse_type(&mut c);
-        ffi_direct_result(&mut c, ret, "extern C results must be an integer, f32, f64, unit, CStr, handle or cfn");
+        ffi_direct_result(&mut c, ret, "extern C results must be an integer, f32, f64, (), CStr, handle or cfn");
     }
     expect(&mut c, ";");
     m := module_copy(&mut c);
@@ -25192,7 +25205,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                 ty = parse_type(&mut c);
             }
             if is_array(&mut c, ty) && (export != 0) {
-                diag_help(&mut c, "C takes an array parameter as a pointer: declare it `&[T; N]` or `&mut [T; N]`");
+                diag_help(&mut c, "C takes an array parameter as a pointer: declare it `&[N]T` or `&mut [N]T`");
                 fail(&mut c, "C cannot pass an array by value");
             }
             // `p: T where P`: the parameter's refinement (docs/design/refinements.md).
@@ -25279,7 +25292,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     if eat(&mut c, "->") {
         ret = parse_type(&mut c);
         if is_array(&mut c, ret) && (export != 0) {
-            fail(&mut c, "C cannot return an array by value: return a record that holds it, or fill a `&mut [T; N]`");
+            fail(&mut c, "C cannot return an array by value: return a record that holds it, or fill a `&mut [N]T`");
         }
         if ((decl_kind == 2) || (decl_kind == 3)) && !is_bool(&mut c, ret) {
             fail(&mut c, "`invariant` and `witness` declarations must return `bool`");
@@ -25359,7 +25372,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
             }
             if ret != 1 {
                 if !(is_float(&mut c, ret) || ffi_narrow(&mut c, ret).len() != 0) {
-                    ffi_result(&mut c, ret, "extern C callback results must be an integer, f32, f64, unit, CStr or handle");
+                    ffi_result(&mut c, ret, "extern C callback results must be an integer, f32, f64, (), CStr or handle");
                 }
             }
             if export_symbol.len() == 0 {
@@ -26108,7 +26121,7 @@ fn interface_declaration<a>(c: &a mut C, pass: u64) {
         fail(&mut c, "structural capability names are reserved");
     }
     if same(name, "Drop") {
-        fail(&mut c, "`Drop` is built in: write `impl Drop for T { fn drop(self: &mut T) { ... } }`");
+        fail(&mut c, "`Drop` is built in: write `impl Drop for T { fn drop(&mut self) { ... } }`");
     }
     module := module_copy(&mut c);
     id := ensure_interface(&mut c, module, name);
@@ -33974,9 +33987,9 @@ fn dr_bind_ref<a, b>(c: &a mut C, out: &b mut u8[], pty: u64, name: &b [u8]) {
 // variant with the payloads compared per variant.
 fn dr_eq_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], is_enum: u64, count: u64) {
     dr_head(&mut c, &mut out, name, "ops::Eq", dr_eq());
-    push_bytes(&mut out, "    fn eq(self: &Self, other: &Self) -> bool {\n");
+    push_bytes(&mut out, "    fn eq(&self, other: &Self) -> bool {\n");
     if is_enum == 0 {
-        push_bytes(&mut out, "        mut equal = true;\n");
+        push_bytes(&mut out, "        mut equal := true;\n");
         push_bytes(&mut out, "        @for f in fields(Self) {\n");
         push_bytes(&mut out, "            if !(self.@f == other.@f) { equal = false; }\n");
         push_bytes(&mut out, "        }\n");
@@ -34092,7 +34105,7 @@ fn dr_ord_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], i
 // stream - so two values that `Eq` reports equal always produce the same stream.
 fn dr_hash_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], is_enum: u64, count: u64) {
     dr_head(&mut c, &mut out, name, "hash::Hash", dr_hash());
-    push_bytes(&mut out, "    fn hash<a, b>(self: (&a Self), state: (&b mut hash::Hasher)) {\n");
+    push_bytes(&mut out, "    fn hash<a, b>(&a self, state: &b mut hash::Hasher) {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        @for f in fields(Self) {\n");
         push_bytes(&mut out, "            hash::Hash::hash(&self.@f, state);\n");
@@ -34133,7 +34146,7 @@ fn dr_hash_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], 
 // nothing to copy into, so it is refused rather than shared.
 fn dr_clone_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], is_enum: u64, count: u64) {
     dr_head(&mut c, &mut out, name, "clone::Clone", dr_clone());
-    push_bytes(&mut out, "    fn clone(self: &Self) -> Self {\n");
+    push_bytes(&mut out, "    fn clone(&self) -> Self {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        return ");
         push_bytes(&mut out, name);
@@ -34192,7 +34205,7 @@ fn dr_clone_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8],
 // to be text once the type is instantiated.
 fn dr_debug_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], is_enum: u64, count: u64) {
     dr_head(&mut c, &mut out, name, "debug::Debug", dr_debug());
-    push_bytes(&mut out, "    fn debug(self: &Self) -> string {\n");
+    push_bytes(&mut out, "    fn debug(&self) -> string {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        return format(\"");
         push_bytes(&mut out, name);
@@ -34250,7 +34263,7 @@ fn dr_debug_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8],
     push_bytes(&mut out, "    }\n}\n");
     // The formatter's own hook: `{}` meets a value of this type, and `show` is what it calls.
     dr_head(&mut c, &mut out, name, "", 0);
-    push_bytes(&mut out, "    fn show(self: &Self) -> string {\n");
+    push_bytes(&mut out, "    fn show(&self) -> string {\n");
     push_bytes(&mut out, "        return debug::Debug::debug(self);\n");
     push_bytes(&mut out, "    }\n}\n");
     return;
@@ -34317,7 +34330,7 @@ fn dr_default_expr<a, b>(c: &a mut C, out: &b mut u8[], ty: u64, depth: u64) {
         return;
     }
     if k == 38 {
-        push_bytes(&mut out, "Box::new(");
+        push_bytes(&mut out, "^(");
         dr_default_expr(&mut c, &mut out, ty_arg(&mut c, t), depth + 1);
         push_bytes(&mut out, ")");
         return;
@@ -34726,7 +34739,7 @@ fn dr_check<a>(c: &a mut C, d: u64, bits: u64) {
                 }
             } else if i == 0 {
                 if !dr_default_ok(&mut c, fty, 0) {
-                    dr_fail(&mut c, name, dr_default(), where_, fname, ftype, "the first variant's payload has no default value: add `@derive(Default)` to its type or make a unit variant first");
+                    dr_fail(&mut c, name, dr_default(), where_, fname, ftype, "the first variant's payload has no default value: add `@derive(Default)` to its type or make a payload-free variant first");
                 }
             }
         }
@@ -39267,7 +39280,7 @@ fn field_path<a>(c: &a mut C, id: u64, lty: u64, address: u64) -> Val {
         while ty_kind(&mut c, base.ty) == 38 {
             if address >= 2 {
                 if (via != 0) && (ty_kind(&mut c, ty) == 7) && (ty_mode(&mut c, ty) == 0) {
-                    fail(&mut c, "cannot mutate field through &Box<T>");
+                    fail(&mut c, "cannot mutate field through &^T");
                 }
                 if via == 0 {
                     require_mutable_binding(&mut c, base.t, 0);
@@ -40659,7 +40672,7 @@ fn frame_limit<a>(c: &a mut C) {
 fn array_stage_fail<a, b>(c: &a mut C, what: &b [u8]) {
     mut msg := copy_bytes("an array as ");
     push_bytes(&mut msg, what);
-    push_bytes(&mut msg, " is not supported yet: arrays live in locals and are passed as `&[T; N]` / `&mut [T; N]`");
+    push_bytes(&mut msg, " is not supported yet: arrays live in locals and are passed as `&[N]T` / `&mut [N]T`");
     fail(&mut c, msg);
     return;
 }
@@ -41046,7 +41059,7 @@ fn array_index_proved<a, b>(c: &a mut C, lo: u64, hi: u64, n: u64, base: &b [u8]
     }
     return false;
 }
-// `a[i]` on an array (or through `&[T; N]`), after its `[`: the element's place, borrowed from the
+// `a[i]` on an array (or through `&[N]T`), after its `[`: the element's place, borrowed from the
 // array as an element of a vector is. A scalar read is its value.
 fn array_index<a>(c: &a mut C, value: Val, x: Val, access: u64, base_name: u8[]) -> Val {
     xt := x.t;
@@ -41078,7 +41091,7 @@ fn array_index<a>(c: &a mut C, value: Val, x: Val, access: u64, base_name: u8[])
     require_type(&mut c, bound.ty, 0);
     if access == 2 {
         if (ty_kind(&mut c, value.ty) == 7) && (ty_mode(&mut c, value.ty) == 0) {
-            fail(&mut c, "writing an element needs a mutable array reference (&mut [T; N])");
+            fail(&mut c, "writing an element needs a mutable array reference (&mut [N]T)");
         }
         require_mutable_binding(&mut c, xt, 0);
     }
@@ -41218,7 +41231,7 @@ fn array_unbox<a>(c: &a mut C, boxed: u64, ty: u64) -> u64 {
 // The slice of all N elements of the array at `xt`: `&[T]` (`&[u8]` for bytes), exclusive when
 // `mode` is 1, borrowing the array for as long as the slice lives. Until views are pairs in the frame
 // (unboxed-values.md, stage 2) the slice is a view record on the heap, made here: one allocation, so
-// a hot path takes `&[T; N]` instead.
+// a hot path takes `&[N]T` instead.
 fn array_view<a>(c: &a mut C, xt: u64, xty: u64, mode: u64) -> Val {
     elem := array_elem(&mut c, xty);
     mut args := two(xt, imm(&mut c, 0));
@@ -41553,7 +41566,7 @@ fn init_fill_expr<a, b, d>(c: &a mut C, out: &b mut u8[], ty: u64, home: &d [u8]
         return;
     }
     if k == 38 {
-        push_bytes(&mut out, "Box::new(");
+        push_bytes(&mut out, "^(");
         init_fill_expr(&mut c, &mut out, ty_arg(&mut c, t), home, depth + 1);
         push_bytes(&mut out, ")");
         return;
@@ -44474,7 +44487,7 @@ fn parallel_zip_core<a>(c: &a mut C, grain: Val, callee: Val, slices: Val[], lit
         }
     }
     if ty_kind(&mut c, ty_arg(&mut c, fty)) != 2 {
-        fail(&mut c, "parallel_for_zip callback returns unit: write the elements");
+        fail(&mut c, "parallel_for_zip callback returns (): write the elements");
     }
     if literal && (closure_at < c.closures.len()) && (c.closures[closure_at].names.len() == slices.len()) {
         c.closures[closure_at].entry_eq = slices.len();
@@ -44665,7 +44678,7 @@ fn require_exclusive_call<a>(c: &a mut C, slot: u64) {
     if binding_mode(&c, slot) == 1 {
         fail(
             &mut c,
-            "calling a FnMut closure needs a mutable binding (write: mut f = |...| { ... })"
+            "calling a FnMut closure needs a mutable binding (write: mut f := |...| { ... })"
         );
     }
     require_mutable_binding(&mut c, slot, 0);
@@ -46572,7 +46585,7 @@ fn print_refuse<a>(c: &a mut C, ty: u64) {
     push_bytes(&mut msg, source_type_name(&mut c, ty));
     push_bytes(&mut msg, "` has no text form");
     if ty_kind(&mut c, ty) == 8 {
-        diag_help(&mut c, "give the type a `show` method (`fn show(self: &T) -> string`); a record whose fields all print gets one by default");
+        diag_help(&mut c, "give the type a `show` method (`fn show(&self) -> string`); a record whose fields all print gets one by default");
     } else {
         diag_help(&mut c, "numbers, bool, char, text, byte views, vectors of those and records of those print as they are");
     }
@@ -48789,7 +48802,7 @@ fn parallel_split_builtin<a>(c: &a mut C, data: Val, lead_comma: bool) -> Val {
     require_type(&mut c, slice, signature[signature.len() - 1]);
     result := ty_arg(&mut c, fty);
     if ty_kind(&mut c, result) != 2 {
-        fail(&mut c, "parallel_split callback returns unit: write the elements");
+        fail(&mut c, "parallel_split callback returns (): write the elements");
     }
     // Every worker calls the same closure object, so its captures are shared, not moved.
     require_parallel_closure(&mut c, fty, 1, "closure capture");
@@ -50522,13 +50535,13 @@ fn literal_range_msg_v<a>(c: &a mut C, ty: u64, value: u64, negative: u64) -> u8
     push_bytes(&mut msg, " (");
     push_bytes(&mut msg, int_range_msg(&mut c, ty));
     push_bytes(&mut msg, ")");
-    // `u8(x)` does not truncate: it checks the value when the program runs. The truncating spelling
-    // is `wrapping_u8(x)`, and naming the wrong one sent readers to a trap.
-    mut help := copy_bytes("write a value that fits, or truncate on purpose: `wrapping_");
+    // `x.u8()` does not truncate: it checks the value when the program runs. The truncating spelling
+    // is `x.wrap_u8()`, and naming the wrong one sent readers to a trap.
+    mut help := copy_bytes("write a value that fits, or truncate on purpose: `x.wrap_");
     push_bytes(&mut help, name);
-    push_bytes(&mut help, "(x)` says the narrowing is intended, where `");
+    push_bytes(&mut help, "()` says the narrowing is intended, where `x.");
     push_bytes(&mut help, name);
-    push_bytes(&mut help, "(x)` checks the value at run time");
+    push_bytes(&mut help, "()` checks the value at run time");
     diag_help(&mut c, help);
     return msg;
 }
@@ -50613,7 +50626,7 @@ fn adopt_value<a>(c: &a mut C, initial: Val, start: u64, end: u64, expected: u64
             }
         }
         if (ty_kind(&mut c, expected) == 5) || (ty_kind(&mut c, expected) == 27) {
-            // Only coerce existing references (&T[], &[T; N], &string, &u8[]) to views/slices here.
+            // Only coerce existing references (&T[], &[N]T, &string, &u8[]) to views/slices here.
             // Owned byte/text values stay owned until a call site coerces them, so if/match/block
             // arms passed to a &[u8] parameter do not turn into borrowed arm values.
             if ty_kind(&mut c, v.ty) == 7 {
@@ -53067,7 +53080,7 @@ fn box_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
     }
     if same(name, "into_inner") {
         if ty_kind(&mut c, value.ty) == 7 {
-            fail(&mut c, "into_inner consumes Box<T> and cannot be called through a reference");
+            fail(&mut c, "into_inner consumes ^T and cannot be called through a reference");
         }
         return box_into_inner(&mut c, value);
     }
@@ -53577,7 +53590,7 @@ fn simd_vector_arg<a>(c: &a mut C, ty: u64) -> u64 {
     return v.t;
 }
 // The address of elements `i .. i + lanes` of `src` - a slice (`&[T]`, `&mut [T]`) or a fixed array
-// behind a reference (`&[T; N]`, `&mut [T; N]`) of the vector's element type - checked once: the last
+// behind a reference (`&[N]T`, `&mut [N]T`) of the vector's element type - checked once: the last
 // index is bounds-checked as `src[i + lanes - 1]` would be (an `i` so large that the sum wraps fails the
 // same check), then the first element's address is computed without a second check.
 fn simd_elements<a>(c: &a mut C, src: Val, index: u64, ty: u64, write: bool) -> u64 {
@@ -53596,7 +53609,7 @@ fn simd_elements<a>(c: &a mut C, src: Val, index: u64, ty: u64, write: bool) -> 
     mut st := src.ty;
     if ty_kind(&mut c, st) == 7 {
         if write && (ty_mode(&mut c, st) == 0) {
-            fail(&mut c, "a SIMD store needs a mutable place: `&mut [T]` or `&mut [T; N]`");
+            fail(&mut c, "a SIMD store needs a mutable place: `&mut [T]` or `&mut [N]T`");
         }
         inner := base_type(&mut c, ty_arg(&mut c, st));
         if is_array(&mut c, inner) {
@@ -53613,7 +53626,7 @@ fn simd_elements<a>(c: &a mut C, src: Val, index: u64, ty: u64, write: bool) -> 
             fail(&mut c, "the slice's element type is not the vector's");
         }
         if write && (ty_mode(&mut c, st) == 0) {
-            fail(&mut c, "a SIMD store needs a mutable place: `&mut [T]` or `&mut [T; N]`");
+            fail(&mut c, "a SIMD store needs a mutable place: `&mut [T]` or `&mut [N]T`");
         }
         // The typed accessors, with the header fact the LLVM lifter reads `data` and `len` from
         // once (F1): one check of the last lane against `len`, and the first lane's address.
@@ -53629,7 +53642,7 @@ fn simd_elements<a>(c: &a mut C, src: Val, index: u64, ty: u64, write: bool) -> 
         fact_seq_arg(&mut c, unchecked, src.t, st);
         return at;
     }
-    fail(&mut c, "a SIMD load or store reads a slice (`&[T]`) or an array reference (`&[T; N]`); for a vector `v` write `&v[..]`");
+    fail(&mut c, "a SIMD load or store reads a slice (`&[T]`) or an array reference (`&[N]T`); for a vector `v` write `&v[..]`");
     return 0;
 }
 // `f32x4::splat(x)`, `f32x4::new(a, b, c, d)`, `f32x4::load(src, i)`; a mask has `splat(bool)`.
@@ -54376,7 +54389,7 @@ fn iterator_loop<a, b>(c: &a mut C, name: u8[], vt: u64, vty: u64, loopbase: u64
     count := info.count;
     formal := c.params[first];
     if (count != 1) || (ty_kind(&mut c, formal) != 7) || (ty_mode(&mut c, formal) == 0) {
-        fail(&mut c, "for x in it needs fn next(self: &mut Self) -> T? on the iterator");
+        fail(&mut c, "for x in it needs fn next(&mut self) -> T? on the iterator");
     }
     if (ty_kind(&mut c, vty) == 7) && (ty_mode(&mut c, vty) == 0) {
         fail(&mut c, "for x in &it needs &mut it: next advances the iterator");
@@ -66435,7 +66448,7 @@ fn return_exit<a>(c: &a mut C, how: u64) {
         push_bytes(&mut help, this);
         push_bytes(&mut help, "`");
         diag_help(&mut c, help);
-        mut said := copy_bytes("this body returns `unit`, but it ends in a `");
+        mut said := copy_bytes("this body returns `()`, but it ends in a `");
         push_bytes(&mut said, this);
         push_bytes(&mut said, "` value");
         fail_at(&mut c, rstart, said);
@@ -67823,7 +67836,7 @@ fn statement_body<a>(c: &a mut C) {
         }
         is_box_deref := ty_kind(&mut c, rty) == 38;
         if !is_box_deref && (ty_kind(&mut c, rty) != 7) {
-            fail(&mut c, "* requires a typed reference or Box<T>");
+            fail(&mut c, "* requires a typed reference or ^T");
         }
         mut expected := ty_arg(&mut c, rty);
         mut v := val(0, 0);
@@ -77666,7 +77679,7 @@ pub fn main() -> u64 {
     named_main := same(name, "main");
     if named_main {
         if (result != 0) && (result != 1) {
-            mut said := copy_bytes("`main` must return unit or u64; this one returns `");
+            mut said := copy_bytes("`main` must return () or u64; this one returns `");
             push_bytes(&mut said, source_type_name(&mut c, result));
             push_bytes(&mut said, "`");
             fail_in_file(&mut c, entry_file, entry_pos, said);

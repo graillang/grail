@@ -172,7 +172,7 @@ fn bg_dirname<a>(path: &a [u8]) -> u8[] {
     return out;
 }
 // A C identifier made safe for Grail: a keyword or a type name is suffixed with `_`, because a
-// generated `record unit { x: i64 }` or `fn f(mut: i64)` would not parse.
+// generated `struct distinct { x: i64 }` or `fn f(mut: i64)` would not parse.
 fn bg_keyword<a>(name: &a [u8]) -> bool {
     return bg_eq(name, "as")
         || bg_eq(name, "break")
@@ -180,9 +180,11 @@ fn bg_keyword<a>(name: &a [u8]) -> bool {
         || bg_eq(name, "const")
         || bg_eq(name, "continue")
         || bg_eq(name, "defer")
+        || bg_eq(name, "distinct")
         || bg_eq(name, "drop")
         || bg_eq(name, "else")
         || bg_eq(name, "enum")
+        || bg_eq(name, "errdefer")
         || bg_eq(name, "extern")
         || bg_eq(name, "false")
         || bg_eq(name, "fn")
@@ -199,7 +201,9 @@ fn bg_keyword<a>(name: &a [u8]) -> bool {
         || bg_eq(name, "pub")
         || bg_eq(name, "record")
         || bg_eq(name, "return")
+        || bg_eq(name, "static")
         || bg_eq(name, "self")
+        || bg_eq(name, "Self")
         || bg_eq(name, "struct")
         || bg_eq(name, "trait")
         || bg_eq(name, "true")
@@ -1024,7 +1028,7 @@ fn pp_directive<a, b>(c: &a mut Ctx, text: &b [u8], from: u64, file: u64, line: 
             j += 1;
         }
         if bg_starts(bg_lower(bg_slice(text, j, text.len())), "pack") {
-            bg_refuse(&mut c, file, line, "#pragma pack changes member alignment and a Grail extern record cannot express a packed layout");
+            bg_refuse(&mut c, file, line, "#pragma pack changes member alignment and a Grail @c struct cannot express a packed layout");
         }
         return;
     }
@@ -2471,7 +2475,7 @@ fn bg_skip_attrs<a>(c: &a mut Ctx) {
                     }
                     piece := p_text(&mut c);
                     if bg_attr_word(piece, "packed") || bg_attr_word(piece, "aligned") || bg_attr_word(piece, "pack") {
-                        bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "__attribute__((packed/aligned)) changes the layout and a Grail extern record cannot express unaligned fields; remove the attribute or bind the struct by pointer only");
+                        bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "__attribute__((packed/aligned)) changes the layout and a Grail @c struct cannot express unaligned fields; remove the attribute or bind the struct by pointer only");
                     }
                     c.pos += 1;
                 }
@@ -3071,7 +3075,7 @@ fn bg_members<a>(c: &a mut Ctx, rec: u64) {
         while go != 0 {
             node := bg_declarator(&mut c, 0);
             if p_is(&mut c, ":") {
-                bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "bit-field: a Grail extern record has no bit-packed fields, so the layout cannot be expressed");
+                bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "bit-field: a Grail @c struct has no bit-packed fields, so the layout cannot be expressed");
                 while (c.pos < c.toks.len()) && !p_is(&mut c, ",") && !p_is(&mut c, ";") {
                     c.pos += 1;
                 }
@@ -3087,7 +3091,7 @@ fn bg_members<a>(c: &a mut Ctx, rec: u64) {
                         count = c.types[ty].count;
                         elem = c.types[ty].elem;
                         if expected_bad(&mut c, elem) != 0 {
-                            bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "multi-dimensional array member: a Grail record field is a single inline array");
+                            bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "multi-dimensional array member: a Grail struct field is a single inline array");
                         }
                     }
                     c.recs[rec].fields.push(Field { name: name, ty: elem, count: count, offset: 0 });
@@ -3280,7 +3284,7 @@ fn bg_typename<a>(c: &a mut Ctx) -> u64 {
 fn bg_spell<a>(c: &a mut Ctx, ty: u64) -> u8[] {
     kind := c.types[ty].kind;
     if kind == 0 {
-        return "unit".copy();
+        return "()".copy();
     }
     if kind == 1 {
         bits := c.types[ty].bits;
@@ -3366,10 +3370,9 @@ fn bg_spell_field<a>(c: &a mut Ctx, ty: u64, count: u64) -> u8[] {
     }
     inner := bg_spell(&mut c, elem);
     if count > 1 {
-        mut out := bg_cat("[", inner);
-        out = bg_cat(out, "; ");
-        out = bg_cat(out, bg_dec(count));
-        return bg_cat(out, "]");
+        mut out := bg_cat("[", bg_dec(count));
+        out = bg_cat(out, "]");
+        return bg_cat(out, inner);
     }
     return inner;
 }
@@ -3444,26 +3447,26 @@ fn bg_emit_records<a>(c: &a mut Ctx) {
             bg_put(&mut c.out, "// union ");
             bg_put(&mut c.out, name);
             bg_put(&mut c.out, ": overlapping members, so only its size and alignment are exported\n");
-            bg_put(&mut c.out, "pub extern \"C\" record ");
+            bg_put(&mut c.out, "pub @c struct ");
             bg_put(&mut c.out, name);
-            bg_put(&mut c.out, " { bytes: [");
-            bg_put(&mut c.out, elem);
-            bg_put(&mut c.out, "; ");
+            bg_put(&mut c.out, " { pub bytes: [");
             bg_put(&mut c.out, bg_dec(count));
-            bg_put(&mut c.out, "] }\n");
+            bg_put(&mut c.out, "]");
+            bg_put(&mut c.out, elem);
+            bg_put(&mut c.out, " }\n");
         } else {
-            bg_put(&mut c.out, "pub extern \"C\" record ");
+            bg_put(&mut c.out, "pub @c struct ");
             bg_put(&mut c.out, name);
             bg_put(&mut c.out, " {");
             if c.recs[r].fields.len() == 0 {
-                bg_put(&mut c.out, "\n    pad: [u8; 1]");
+                bg_put(&mut c.out, "\n    pub pad: [1]u8");
             }
             for f in c.recs[r].fields.len() {
                 fname := bg_safe(c.recs[r].fields[f].name);
                 fty0 := c.recs[r].fields[f].ty;
                 fcount := c.recs[r].fields[f].count;
                 fty := bg_spell_field(&mut c, fty0, fcount);
-                bg_put(&mut c.out, "\n    ");
+                bg_put(&mut c.out, "\n    pub ");
                 bg_put(&mut c.out, fname);
                 bg_put(&mut c.out, ": ");
                 bg_put(&mut c.out, fty);
@@ -3520,9 +3523,13 @@ fn bg_emit_fn<a>(c: &a mut Ctx, index: u64) {
         }
         bg_put(&mut c.out, "...");
     }
-    bg_put(&mut c.out, ") -> ");
-    rty := bg_spell(&mut c, ret);
-    bg_put(&mut c.out, rty);
+    bg_put(&mut c.out, ")");
+    // A C `void` result is Grail's `()`, which a declaration leaves unwritten.
+    if c.types[ret].kind != 0 {
+        bg_put(&mut c.out, " -> ");
+        rty := bg_spell(&mut c, ret);
+        bg_put(&mut c.out, rty);
+    }
     bg_put(&mut c.out, ";\n");
     return;
 }
@@ -3707,7 +3714,7 @@ fn bg_emit_all<a, b>(c: &a mut Ctx, header: &b [u8]) {
     bg_put(&mut c.out, "// C and Grail types cross as: `char` is u8, `int` is i32, `long` is i64 on a\n");
     bg_put(&mut c.out, "// 64-bit LP64 host (-M llp64 for Win64), pointers are CPtr (const pointee) or\n");
     bg_put(&mut c.out, "// CMutPtr, `const char *` is CStr, a struct pointer is CPtr, and a function\n");
-    bg_put(&mut c.out, "// pointer is cfn. A struct passed by pointer is a CPtr or the record itself; a\n");
+    bg_put(&mut c.out, "// pointer is cfn. A struct passed by pointer is a CPtr or the @c struct itself; a\n");
     bg_put(&mut c.out, "// struct passed by value needs `byval` at the call site.\n");
     bg_put(&mut c.out, "// Function-like macros and file-scope variables are not bindings (Grail has no\n");
     bg_put(&mut c.out, "// macros and no extern globals); run with --strict to refuse them instead.\n\n");
@@ -3792,7 +3799,7 @@ fn bg_push_paths<a, b>(list: &a mut u8[][], text: &b [u8]) {
 }
 fn bg_usage() -> u64 {
     host::print("usage: grail bindgen HEADER.h -o OUT.grl [-I DIR]... [-isystem DIR]... [-l LIB]... [-M lp64|llp64] [--strict] [--print]\n");
-    host::print("  writes Grail extern \"C\" declarations, C-layout records and constants for a C header\n");
+    host::print("  writes Grail extern \"C\" declarations, C-layout structs and constants for a C header\n");
     host::print("  -I DIR          search DIRECTORY for #include \"...\" and <...>\n");
     host::print("  -isystem DIR    search DIRECTORY after the -I directories\n");
     host::print("  -l LIB          emit `extern \"C\" lib \"LIB\";` (e.g. -l z for libz)\n");
