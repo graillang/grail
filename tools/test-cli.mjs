@@ -1,7 +1,7 @@
 // Formatter and `grail` command-line tool regressions (host + cross-target formatter/builds).
 import * as fs from 'node:fs';
 import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, copyFileSync, existsSync } from 'node:fs';
-import { join, basename } from 'node:path';
+import { join, dirname, relative } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { root, compilerSources, hostTarget, buildCompiler, bootstrapCompiler, assemble, command, execute } from './native.mjs';
@@ -49,8 +49,8 @@ for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/
   for (const f of readdirSync(join(root, dir))) if (f.endsWith('.grl')) sources.push(join(root, dir, f));
 const formattedDir = join(work, 'formatted'); mkdirSync(formattedDir);
 const formatted = new Map();
-for (const [i, file] of sources.entries()) {
-  const copy = join(formattedDir, `${i}-${basename(file)}`); copyFileSync(file, copy);
+for (const file of sources) {
+  const copy = join(formattedDir, relative(root, file)); mkdirSync(dirname(copy), { recursive: true }); copyFileSync(file, copy);
   run(['fmt', copy]); const once = readFileSync(copy, 'utf8');
   run(['fmt', copy]); assert.equal(readFileSync(copy, 'utf8'), once, `formatting is not idempotent: ${file}`);
   formatted.set(file, copy);
