@@ -227,7 +227,7 @@ describe('release packaging', () => {
     expect(existsSync(join(destination, 'opt/grail/bin/grail'))).toBe(true);
     expect(statSync(join(destination, 'opt/grail/bin/grail')).mode & 0o777).toBe(0o755);
     expect(existsSync(join(destination, 'opt/grail/lib/grail/runtime.grl'))).toBe(true);
-    expect(existsSync(join(destination, 'opt/grail/lib/grail/std/collections.grl'))).toBe(true);
+    expect(existsSync(join(destination, 'opt/grail/lib/grail/std/core.grl'))).toBe(true);
     rmSync(directory, { recursive: true, force: true });
   });
 

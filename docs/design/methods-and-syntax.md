@@ -113,7 +113,7 @@ for bad input or overflow), `lines`, `split_whitespace`, and UTF-8 (Rust's `str`
 `utf8_error` (→ `u64?`, the offset of the first ill-formed sequence, strict validation),
 `char_indices` (a lazy `iter::Iter<(u64, char)>`; invalid input decodes to one U+FFFD per maximal
 subpart), `char_count`, `is_char_boundary`, `slice_chars(lo, hi)` (a view; both offsets must be char
-boundaries) and `to_text_lossy`; `parts.join_with(sep)` on `u8[][]`; and the free functions
+boundaries) and `to_text_lossy`; `parts.join(sep)` on `u8[][]`; and the free functions
 `strings::chars(text)` (a lazy `iter::Iter<char>`), `encode_utf8`, `from_u64` and `from_i64`. The
 iterators own a copy of the bytes: an `iter::Iter<T>` carries no lifetime, so a borrow of the
 receiver cannot live inside it.

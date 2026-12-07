@@ -40,7 +40,7 @@ impl<T> Iter<T> {
         return (self.step)();
     }
     // The adapters as methods, so a chain reads left to right:
-    // `iter::refs(&v).filter(|x: &&u64| -> bool **x > 1).map(|x: &u64| -> u64 *x * 2).collect()`.
+    // `v.into_iter().filter(|x: &u64| -> bool *x > 1).map(|x: u64| -> u64 x * 2).collect()`.
     pub fn map<U>(self, f: FnMut<Owned>(T) -> U) -> Iter<U> {
         mut src := self;
         mut g := f;
@@ -351,56 +351,15 @@ pub fn upto_inclusive(lo: u64, hi: u64) -> Iter<u64> {
     } };
 }
 
-// Every element of a vector you keep, in order, as references into it: the vector stays borrowed
-// (and unchangeable) for as long as the iterator or any item it handed out is in use.
-pub fn refs<a, T>(v: &a T[]) -> Iter<&a T> {
-    mut i := 0;
-    return Iter { step: || -> (&a T)? {
-        if i < v.len() {
-            p := i;
-            i = i + 1;
-            return Some(&v[p]);
-        }
-        return None;
-    } };
-}
-
-// Every element of a vector, in order, moved out one at a time. (To iterate a vector you keep, use
-// `refs(&v)` or `for x in &v`.)
-pub fn of<T>(v: T[]) -> Iter<T> {
-    mut src := v;
-    mut rev := src;
-    rev.reverse();
-    return Iter { step: || -> T? {
-        return rev.pop();
-    } };
-}
-
 // ---- Typed adapters (docs/design/dyn-and-callable-bounds.md, 2c) --------------------------------
 // The same chain as `Iter`'s methods, but each adapter is its own type holding its callback by its
 // own closure type (`F: FnMut(..)`), so a chain is one nested type, fully specialised: every `next`
 // and every callback is a direct call, and nothing is allocated per element. `Iter<T>` stays the
 // erased form - for `from_fn`, `dyn Iterator`, or an iterator kept in a field.
 //
-//     total := iter::over(v).map(|x: u64| -> u64 x * 2).filter(|x: &u64| -> bool *x % 3 == 0)
+//     total := v.iter().map(|x: &u64| -> u64 x.* * 2).filter(|x: &u64| -> bool *x % 3 == 0)
 //         .fold(0, |s: u64, x: u64| -> u64 s + x);
 
-// The elements of a vector, moved out in order (the vector is reversed once, in place).
-pub struct VecIter<T> { pub rev: T[] }
-pub fn over<T>(v: T[]) -> VecIter<T> {
-    mut r := v;
-    r.reverse();
-    return VecIter { rev: r };
-}
-impl<T> Iterator for VecIter<T> {
-    type Item = T;
-    fn next(&mut self) -> T? {
-        if self.rev.len() == 0 {
-            return None;
-        }
-        return Some(self.rev.pop()!);
-    }
-}
 // The elements of a vector, a view or a slice by reference, in order: `v.iter()`, a method of every
 // `T[]`, `&T[]` and `&[T]` that needs no `use` line. The vector stays borrowed, and usable, while
 // the iterator or any item it handed out is in use. Its `fold` is a counted index loop, so a chain of
@@ -561,73 +520,6 @@ fn filter_step<b, d, T, A, K: FnMut((&T)) -> bool, H: FnMut(A, T) -> A>(keep: &b
 // dyn-and-callable-bounds.md 5.1).
 // The adapters chain as methods on each other, ending in `fold` (the Iterator interface's, which
 // each adapter overrides) or a `while let` loop.
-impl<T> VecIter<T> {
-    pub fn next(&mut self) -> T? {
-        if self.rev.len() == 0 {
-            return None;
-        }
-        return Some(self.rev.pop()!);
-    }
-    pub fn map<V, G: FnMut(T) -> V>(self, g: G) -> Map<VecIter<T>, V, G> {
-        return Map { it: self, f: g };
-    }
-    pub fn filter<G: FnMut((&T)) -> bool>(self, keep: G) -> Filter<VecIter<T>, G> {
-        return Filter { it: self, keep: keep };
-    }
-    pub fn take(self, n: u64) -> Take<VecIter<T>> {
-        return Take { it: self, left: n };
-    }
-    pub fn enumerate(self) -> Enumerate<VecIter<T>> {
-        return Enumerate { it: self, at: 0 };
-    }
-    pub fn collect(self) -> T[] {
-        mut src := self;
-        mut out: T[] = [];
-        while let Some(x) = src.next() {
-            out.push(x);
-        }
-        return out;
-    }
-    pub fn count(self) -> u64 {
-        mut src := self;
-        mut n := 0;
-        while let Some(x) = src.next() {
-            n += 1;
-        }
-        return n;
-    }
-    pub fn any<G: FnMut(T) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if t(x) {
-                return true;
-            }
-        }
-        return false;
-    }
-    pub fn all<G: FnMut(T) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if !t(x) {
-                return false;
-            }
-        }
-        return true;
-    }
-    pub fn find<G: FnMut((&T)) -> bool>(self, test: G) -> T? {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            (hit, item) := tested(&mut t, x);
-            if hit {
-                return Some(item);
-            }
-        }
-        return None;
-    }
-}
 // (An inherent block over an adapter states the same parameters and bounds as its Iterator impl.)
 impl<I: Iterator, U, F: FnMut(I::Item) -> U> Map<I, U, F> {
     pub fn next(&mut self) -> U? {
