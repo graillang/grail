@@ -5,19 +5,19 @@ use host;
 use pool;
 
 fn one(n: u64, c: u64) -> u64 { return n + 1; }
-fn seq<s>(sc: (&s Scope<u64>), count: u64) -> u64 {
-    mut total = 0;
+fn seq<s>(sc: &s Scope<u64>, count: u64) -> u64 {
+    mut total := 0;
     for i in count {
-        t := spawn(sc, i, one);
-        total += join(t);
+        t := sc.spawn(i, one);
+        total += t.join();
     }
     return total;
 }
-fn burst<s>(sc: (&s Scope<u64>), count: u64) -> u64 {
-    mut hs = Task<u64>[];
-    for i in count { hs.push(spawn(sc, i, one)); }
-    mut total = 0;
-    while let Some(h) = hs.pop() { total += join(h); }
+fn burst<s>(sc: &s Scope<u64>, count: u64) -> u64 {
+    mut hs := Task<u64>[];
+    for i in count { hs.push(sc.spawn(i, one)); }
+    mut total := 0;
+    while let Some(h) = hs.pop() { total += h.join(); }
     return total;
 }
 fn fib(n: u64) -> u64 {
@@ -32,13 +32,13 @@ fn pfib(n: u64) -> u64 {
 }
 // The same recursion started from inside a task, which is where an engine's systems fork.
 fn pfib_task(n: u64, c: u64) -> u64 { return pfib(n); }
-fn in_task<s>(sc: (&s Scope<u64>), n: u64) -> u64 {
-    t := spawn(sc, n, pfib_task);
-    return join(t);
+fn in_task<s>(sc: &s Scope<u64>, n: u64) -> u64 {
+    t := sc.spawn(n, pfib_task);
+    return t.join();
 }
 // Joins made by a stack that is itself a worker's: the number nested parallelism pays per level.
 fn joins_here(n: u64, c: u64) -> u64 {
-    mut acc = 0;
+    mut acc := 0;
     t0 := host::now_us();
     for i in n {
         p := pool::join<u64,u64>(|| -> u64 1, || -> u64 2);
@@ -46,17 +46,17 @@ fn joins_here(n: u64, c: u64) -> u64 {
     }
     return (host::now_us() - t0) * 1000 / n + acc - n;
 }
-fn join_on_worker<s>(sc: (&s Scope<u64>), n: u64) -> u64 {
-    t := spawn(sc, n, joins_here);
-    return join(t);
+fn join_on_worker<s>(sc: &s Scope<u64>, n: u64) -> u64 {
+    t := sc.spawn(n, joins_here);
+    return t.join();
 }
 fn blocker(n: u64, c: u64) -> u64 {
     r := pool::run<u64>(1, |i: u64| -> u64 { host::sleep_ms(300); return i; });
     return r[0];
 }
 fn ticker(n: u64, c: u64) -> u64 {
-    mut worst = 0;
-    mut last = host::now_us();
+    mut worst := 0;
+    mut last := host::now_us();
     for i in 40 {
         host::sleep_ms(10);
         now := host::now_us();
@@ -65,19 +65,19 @@ fn ticker(n: u64, c: u64) -> u64 {
     }
     return worst;
 }
-fn stall<s>(sc: (&s Scope<u64>), c: u64) -> u64 {
-    t := spawn(sc, 0, ticker);
+fn stall<s>(sc: &s Scope<u64>, c: u64) -> u64 {
+    t := sc.spawn(0, ticker);
     host::sleep_ms(30);
-    mut hs = Task<u64>[];
-    for i in host::workers() { hs.push(spawn(sc, i, blocker)); }
-    while let Some(h) = hs.pop() { join(h); }
-    return join(t);
+    mut hs := Task<u64>[];
+    for i in host::workers() { hs.push(sc.spawn(i, blocker)); }
+    while let Some(h) = hs.pop() { h.join(); }
+    return t.join();
 }
 fn main() {
     n := 100000;
     pool::run<u64>(4, |i: u64| -> u64 i);
     task_scope(1, seq);
-    mut acc = 0;
+    mut acc := 0;
     t0 := host::now_us();
     for i in n { acc += pool::wait(pool::spawn<u64>(|| -> u64 1)); }
     t1 := host::now_us();

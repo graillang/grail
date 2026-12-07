@@ -23,13 +23,13 @@ struct Shared {
 }
 fn threads() -> u64 {
     s := host::read_file("/proc/self/status");
-    mut i = 0;
+    mut i := 0;
     while i + 8 < s.len() {
         if s[i] == 84 && s[i + 1] == 104 && s[i + 2] == 114 && s[i + 3] == 101 && s[i + 4] == 97 && s[i + 5] == 100 && s[i + 6] == 115 && s[i + 7] == 58 {
-            mut j = i + 8;
-            mut n = 0;
+            mut j := i + 8;
+            mut n := 0;
             while s[j] < 48 || s[j] > 57 { j += 1; }
-            while s[j] >= 48 && s[j] <= 57 { n = n * 10 + (s[j] - 48); j += 1; }
+            while s[j] >= 48 && s[j] <= 57 { n = n * 10 + (s[j] - 48).u64(); j += 1; }
             return n;
         }
         i += 1;
@@ -37,12 +37,12 @@ fn threads() -> u64 {
     return 0;
 }
 fn mix(x: u64) -> u64 {
-    mut v = x ^ 88172645463325252;
+    mut v := x ^ 88172645463325252;
     v = v ^ (v << 13); v = v ^ (v >> 7); v = v ^ (v << 17);
     return v;
 }
 fn work(seed: u64, rounds: u64) -> u64 {
-    mut v = seed;
+    mut v := seed;
     for i in rounds { v = mix(v + i); }
     return v;
 }
@@ -61,13 +61,13 @@ fn leaf(s: &mut [u64]) {
     for i in s.len() { s[i] = mix(s[i]); }
 }
 fn io_task(n: u64, sh: &Shared) -> u64 {
-    mut rounds = 0;
+    mut rounds := 0;
     while sh.stop.load() == 0 {
         t0 := host::now_us();
         bytes := host::read_file("/proc/self/stat");
         host::sleep_ms(5);
         took := host::now_us() - t0;
-        mut late = 0;
+        mut late := 0;
         if took > 5000 { late = took - 5000; }
         if late > sh.io_worst_us.load() { sh.io_worst_us.store(late); }
         rounds += 1;
@@ -79,9 +79,9 @@ fn io_task(n: u64, sh: &Shared) -> u64 {
 // The asset importer: a Background fork tree of compute and allocation that never waits. With an
 // argument the benchmark runs without it, which is the baseline the importer's cost is read from.
 fn bg_piece(i: u64, rounds: u64) -> u64 {
-    mut v = u64[];
+    mut v := u64[];
     for k in 2000 { v.push(mix(k + rounds + i)); }
-    mut acc = 0;
+    mut acc := 0;
     for k in v.len() { acc = acc ^ v[k]; }
     return acc;
 }
@@ -90,10 +90,10 @@ fn bg_task(n: u64, sh: &Shared) -> u64 {
         return 0;
     }
     return pool::with_class<u64>(pool::Class::Background, || -> u64 {
-        mut rounds = 0;
-        mut acc = 0;
+        mut rounds := 0;
+        mut acc := 0;
         while sh.stop.load() == 0 {
-            mut items = u64[];
+            mut items := u64[];
             for i in 16 { items.push(i); }
             parts := parallel_map(items, rounds, bg_piece);
             for i in parts.len() { acc = acc ^ parts[i]; }
@@ -104,7 +104,7 @@ fn bg_task(n: u64, sh: &Shared) -> u64 {
     });
 }
 fn blocker(n: u64, sh: &Shared) -> u64 {
-    mut calls = 0;
+    mut calls := 0;
     while sh.stop.load() == 0 {
         unsafe {
             if host::argc() > 3 {
@@ -117,24 +117,24 @@ fn blocker(n: u64, sh: &Shared) -> u64 {
     }
     return calls;
 }
-fn body<s>(sc: (&s Scope<&Shared>), sh: &Shared) -> u64 {
-    io := spawn(sc, 0, io_task);
-    mut blockers = Task<u64>[];
+fn body<s>(sc: &s Scope<&Shared>, sh: &Shared) -> u64 {
+    io := sc.spawn(0, io_task);
+    mut blockers := Task<u64>[];
     if host::argc() > 2 {
-        for i in 4 { blockers.push(spawn(sc, i, blocker)); }
+        for i in 4 { blockers.push(sc.spawn(i, blocker)); }
     }
-    bg := spawn(sc, 0, bg_task);
+    bg := sc.spawn(0, bg_task);
     frames := 600;
     n := 1000000;
-    mut data = u64[];
+    mut data := u64[];
     for i in n { data.push(i * 2654435761); }
-    mut times = u64[];
-    mut check = 0;
+    mut times := u64[];
+    mut check := 0;
     start := host::now_us();
     for f in frames {
         t0 := host::now_us();
         sys := pool::with_class<u64[]>(pool::Class::Frame, || -> u64[] {
-            mut index = u64[];
+            mut index := u64[];
             for i in 32 { index.push(i); }
             return parallel_map(index, f, system);
         });
@@ -145,14 +145,14 @@ fn body<s>(sc: (&s Scope<&Shared>), sh: &Shared) -> u64 {
     }
     total := host::now_us() - start;
     sh.stop.store(1);
-    join(io);
-    while blockers.len() != 0 { join(blockers.pop()!); }
-    join(bg);
+    io.join();
+    while blockers.len() != 0 { blockers.pop()!.join(); }
+    bg.join();
     for i in 16 { check = check ^ data[i * 1000]; }
     // Insertion sort: 600 values, once, after the measurement.
-    mut a = 1;
+    mut a := 1;
     while a < frames {
-        mut b = a;
+        mut b := a;
         while b > 0 && times[b - 1] > times[b] {
             t := times[b]; times[b] = times[b - 1]; times[b - 1] = t;
             b -= 1;
