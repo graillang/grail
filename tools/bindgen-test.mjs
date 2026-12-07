@@ -61,7 +61,7 @@ const fixtureText = readFileSync(generated, 'utf8');
 ok(/pub const FIX_RECORD_SIZE: u64 = 48;/.test(fixtureText), 'fix_record must be 48 bytes');
 ok(/pub const FIX_RECORD_OFFSET_WEIGHT: u64 = 32;/.test(fixtureText), 'weight must be at offset 32');
 ok(/pub const FIX_RECORD_OFFSET_ID: u64 = 40;/.test(fixtureText), 'id must be at offset 40');
-ok(/name: \[u8; 16\]/.test(fixtureText), 'a char array field is a u8 array');
+ok(/name: \[16\]u8/.test(fixtureText), 'a char array field is a u8 array');
 ok(/label: CStr/.test(fixtureText), 'a const char * field is CStr');
 ok(/on_event: CMutPtr/.test(fixtureText), 'a function-pointer field is CMutPtr (a record cannot hold a cfn)');
 ok(/pub const FIX_MODE_NEGATIVE: i32 = -3;/.test(fixtureText), 'a negative enumerator keeps its sign');
@@ -95,7 +95,7 @@ if (existsSync(zlibHeader)) {
   ok(zlib.status === 0, `zlib.h did not import: ${zlib.stderr}${zlib.stdout}`);
   const text = readFileSync(zlibBinding, 'utf8');
   ok(/module zlib;/.test(text), 'the binding declares the module named by the output file');
-  ok(/pub extern "C" record z_stream \{/.test(text), 'z_stream is a C-layout record');
+  ok(/pub @c struct z_stream \{/.test(text), 'z_stream is a C-layout record');
   ok(/pub extern "C" fn crc32\(a0: u64, a1: CPtr, a2: u32\) -> u64;/.test(text), 'crc32 is typed as zlib declares it');
   ok(/pub extern "C" fn inflateInit_\(a0: CMutPtr, a1: CStr, a2: i32\) -> i32;/.test(text), 'a `const char *` parameter is CStr');
   ok((text.match(/^pub extern "C" fn /gm) ?? []).length > 100, 'a real header yields its whole function surface');
