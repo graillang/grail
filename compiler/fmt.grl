@@ -633,6 +633,42 @@ fn unary<a, b>(f: (&a F), s: &b [u8], i: u64) -> bool {
     }
     return prefix_position(&f, s, i);
 }
+// A `.` written against the name after it.
+fn dot_name_follows<a>(f: (&a F), i: u64) -> bool {
+    return (i + 1 < f.kind.len()) && (f.kind[i + 1] == 1) && (f.end[i] == f.start[i + 1]);
+}
+// `.Variant` (grail-0.4.0-spec.md, 3): a `.` against a name, where an operand starts - after an
+// operator, `,`, `(`, `{`, `=`, `=>` or `|` - rather than after a value (`x.f`, `f().g`, `r.*.f`).
+fn dot_shorthand<a>(f: (&a F), i: u64) -> bool {
+    if (i == 0) || (f.kind[i] != 4) || (f.code[i] != 46) || !dot_name_follows(&f, i) {
+        return false;
+    }
+    p := i - 1;
+    if f.kind[p] != 4 {
+        return false;
+    }
+    pc := f.code[p];
+    if (pc == 41) || (pc == 93) || (pc == 125) || (pc == 46) || (pc == 63) || (pc == 33) || (pc == 260) {
+        return false;
+    }
+    return !postfix_deref(&f, p);
+}
+// The `..` that ends a struct literal (`Foo { x: 1, .. }`): two dots after `,` or `{`, then `}`.
+fn fill_dots<a>(f: (&a F), i: u64) -> bool {
+    if (i == 0) || (i + 2 >= f.kind.len()) {
+        return false;
+    }
+    if (f.kind[i] != 4) || (f.code[i] != 46) || (f.kind[i + 1] != 4) || (f.code[i + 1] != 46) {
+        return false;
+    }
+    if f.end[i] != f.start[i + 1] {
+        return false;
+    }
+    if (f.kind[i + 2] != 4) || (f.code[i + 2] != 125) {
+        return false;
+    }
+    return (f.kind[i - 1] == 4) && ((f.code[i - 1] == 44) || (f.code[i - 1] == 123));
+}
 // The `*` of a postfix dereference `r.*`: written against a `.` that is not half of a range `..`.
 fn postfix_deref<a>(f: (&a F), i: u64) -> bool {
     if (i < 2) || (f.kind[i] != 4) || (f.code[i] != 42) {
@@ -683,6 +719,24 @@ fn space<a, b>(f: (&a F), s: &b [u8], p: u64, i: u64, inline: u64) -> bool {
     c := f.code[i];
     if k == 5 || k == 6 || pk == 6 {
         return true;
+    }
+    // `x == .Alpha`, `return .None`, `.A | .B =>`: a `.Variant` is an operand, spaced like one.
+    if (k == 4) & (c == 46) {
+        if dot_shorthand(&f, i) {
+            return !((pc == 40) || (pc == 91));
+        }
+        if (pk == 1) & (keyword(&f, s, p) || is(&f, s, p, "break")) & dot_name_follows(&f, i) {
+            return true;
+        }
+        // `Foo { x: 1, .. }`: the fill is spaced from the field before it and from the brace.
+        if fill_dots(&f, i) {
+            return true;
+        }
+    }
+    if (k == 4) & (c == 125) & (pk == 4) & (pc == 46) & (p > 0) {
+        if fill_dots(&f, p - 1) {
+            return true;
+        }
     }
     // `r.*[i]`, `f.*(x)`: what follows a postfix dereference sits against it, as after `)`.
     if postfix_deref(&f, p) & (k == 4) & ((c == 91) || (c == 40)) {
@@ -1392,6 +1446,10 @@ fn breakable<a, b>(f: (&a F), s: &b [u8], j: u64) -> bool {
 }
 // A `{ ... }` body that accepts a trailing comma: comma-separated items, no statements or arms.
 fn trailing_ok<a>(f: (&a F), lo: u64, hi: u64) -> bool {
+    // `Foo { x: 1, .. }`: nothing follows the fill, not even a comma.
+    if (lo + 1 < hi) && (code_at(&f, hi - 1) == 46) && (code_at(&f, hi - 2) == 46) {
+        return false;
+    }
     mut d = 0;
     mut j = lo;
     mut commas = 0;
@@ -1462,6 +1520,9 @@ fn arm_break<a, b>(f: (&a mut F), s: &b [u8], lo: u64, hi: u64, indent: u64) -> 
 // A single `.` used as a postfix separator, never one half of a `..` range.
 fn chain_dot<a>(f: (&a F), j: u64, lo: u64, hi: u64) -> bool {
     if code_at(&f, j) != 46 {
+        return false;
+    }
+    if dot_shorthand(&f, j) {
         return false;
     }
     if lo < j {

@@ -98,6 +98,14 @@ struct Decl {
     // 1 for `@move struct` / `@move enum`: never implicitly Copy, however plain its fields are
     // (grail-0.4.0-spec.md, 1.5).
     is_move: u64,
+    // `enum Mode: u8 { ... }`: the integer type a C-compatible typed enum is held as (a scalar
+    // holding its discriminant), or NO_TYPE for every other declaration (grail-0.4.0-spec.md, 3).
+    repr: u64,
+    // A typed enum's discriminants, one per variant in declaration order, as words of the repr
+    // (a negative one of a signed repr is its two's complement); empty for every other declaration.
+    discs: u64[],
+    // 1 when a typed enum's discriminants are exactly 0..count-1.
+    dense: u64,
     regions: u64,
     types: u64,
     success: u64,
@@ -147,7 +155,8 @@ struct Field {
     name: u8[],
     ty: u64,
     // `pub field:` 1, `pub(crate) field:` 2, 0 when written without either (grail-0.4.0-spec.md,
-    // 1.5). Recorded and carried through interfaces; access is not refused on it yet.
+    // 1.5). Recorded and carried through interfaces; `Foo { x: 1, .. }` refuses to fill a private field
+    // from another module (init_fill_access), and other access is not refused on it yet.
     vis: u64,
     // `field: T where P`: the field's predicate, or no_pred() when it has none.
     pred: Pred,
@@ -2284,9 +2293,18 @@ fn debug_enum_tag<a>(c: (&a mut C), ty: u64) -> u64 {
     count := c.decls[d].count;
     for i in count {
         vname := c.fields[c.decls[d].first + i].name.copy();
-        members.push(DebugMember { name: vname, ty: 0, offset: i });
+        mut value = i;
+        if c.decls[d].repr != NO_TYPE {
+            value = typed_enum_word(&mut c, d, i);
+        }
+        members.push(DebugMember { name: vname, ty: 0, offset: value });
     }
-    return debug_type_add(&mut c, DebugType { name: name, kind: 3, enc: 0, size: 8, pointee: 0, members: members });
+    mut size = 8;
+    if c.decls[d].repr != NO_TYPE {
+        drepr := c.decls[d].repr;
+        size = narrow_width(&mut c, drepr);
+    }
+    return debug_type_add(&mut c, DebugType { name: name, kind: 3, enc: 0, size: size, pointee: 0, members: members });
 }
 fn debug_pointer<a>(c: (&a mut C), to: u64) -> u64 {
     mut name = copy_bytes("*");
@@ -2407,6 +2425,10 @@ fn debug_type_of<a>(c: (&a mut C), ty: u64, c_layout: u64) -> u64 {
     if k == 8 {
         ed := ty_arg(&mut c, ty);
         enum_value = c.decls[ed].is_enum != 0;
+    }
+    if enum_value && (c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE) {
+        // A typed enum is its discriminant: the enumeration type itself, at the repr's width.
+        return debug_enum_tag(&mut c, ty);
     }
     if enum_value {
         ed := ty_arg(&mut c, ty);
@@ -6212,6 +6234,10 @@ fn type_is_copy<a>(c: (&a mut C), ty: u64, depth: u64) -> bool {
     }
     if k == 8 {
         d := ty_arg(&mut c, t);
+        // A typed enum is a scalar: Copy unless `@move`.
+        if c.decls[d].repr != NO_TYPE {
+            return (c.decls[d].is_move == 0) && (c.decls[d].drop == 0);
+        }
         if c.decls[d].drop != 0 {
             return false;
         }
@@ -6284,6 +6310,9 @@ fn is_copy_record<a>(c: (&a mut C), ty: u64) -> bool {
         return false;
     }
     d := ty_arg(&mut c, t);
+    if c.decls[d].repr != NO_TYPE {
+        return (c.decls[d].is_move == 0) && (c.decls[d].drop == 0);
+    }
     if !copy_eligible_decl(&mut c, d) {
         return false;
     }
@@ -6317,6 +6346,10 @@ fn needs_drop<a>(c: (&a mut C), ty: u64) -> bool {
     // The declaration is indexed only for a record: `&` evaluates both sides, and another kind's
     // argument is not a declaration index.
     if k == 8 {
+        // A typed enum owns nothing: it is its discriminant.
+        if c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE {
+            return false;
+        }
         if c.decls[ty_arg(&mut c, ty)].drop != 0 {
             return true;
         }
@@ -17817,6 +17850,9 @@ fn tuple_decl<a>(c: (&a mut C), count: u64) -> u64 {
                 drop: 0,
                 is_copy: 0,
                 is_move: 0,
+                repr: NO_TYPE,
+                discs: u64[],
+                dense: 0,
                 regions: 0,
                 types: count,
                 success: 0,
@@ -18560,6 +18596,9 @@ fn make_option_type<a>(c: (&a mut C), inner: u64) -> u64 {
             drop: 0,
             is_copy: 0,
             is_move: 0,
+            repr: NO_TYPE,
+            discs: u64[],
+            dense: 0,
             regions: 0,
             types: 1,
             success: 1,
@@ -18643,6 +18682,9 @@ fn make_inferred_result<a>(c: (&a mut C), ok_ty: u64) -> u64 {
             drop: 0,
             is_copy: 0,
             is_move: 0,
+            repr: NO_TYPE,
+            discs: u64[],
+            dense: 0,
             regions: 0,
             types: 2,
             success: 1,
@@ -19189,6 +19231,9 @@ fn make_union<a>(c: (&a mut C), args: u64[], success: u64, module: u8[], prefix:
                     drop: 0,
                     is_copy: 0,
                     is_move: 0,
+                    repr: NO_TYPE,
+                    discs: u64[],
+                    dense: 0,
                     regions: 0,
                     types: args.len(),
                     success: success,
@@ -20346,6 +20391,9 @@ fn handle_declaration<a>(c: (&a mut C), pass: u64) -> unit {
                 drop: 0,
                 is_copy: 0,
                 is_move: 0,
+                repr: NO_TYPE,
+                discs: u64[],
+                dense: 0,
                 regions: 0,
                 types: 0,
                 success: 0,
@@ -20434,6 +20482,19 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
     unsafe_decl := exchange(&mut c.pending_unsafe, 0);
     mut transfer = 0;
     mut share = 0;
+    // `enum Mode: u8 { Opaque = 0, Alpha = 1 }`: a C-compatible typed enum, held as a scalar of the
+    // named integer type that is its discriminant (grail-0.4.0-spec.md, 3).
+    mut repr = NO_TYPE;
+    if (is_enum != 0) && (is_error == 0) && (unsafe_decl == 0) && is(&mut c, ":") {
+        advance(&mut c);
+        at_repr := c.pos;
+        rname := ident(&mut c);
+        named := int_name(rname);
+        if named == 0 {
+            fail_at(&mut c, at_repr, "a typed enum's representation is an integer type: `enum Mode: u8 { A = 0, B = 1 }`");
+        }
+        repr = int_type_named(&mut c, named);
+    }
     if eat(&mut c, ":") {
         if unsafe_decl == 0 {
             fail(&mut c, "a capability classification needs `unsafe struct`: `unsafe struct C<T>: transferable, shareable`");
@@ -20469,6 +20530,9 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
     exchange(&mut c.output_region, 0);
     regions := c.rnames.len();
     types := c.tnames.len();
+    if (repr != NO_TYPE) && ((types != 0) || (regions != 0)) {
+        fail_at(&mut c, at_name, "a typed enum takes no type or lifetime parameters: it is a plain integer");
+    }
     bounds := copy_numbers(&c.type_bounds);
     constraints := copy_constraints(&c.type_interfaces);
     // `@derive(...)` before this declaration: the derives belong to it, and the parameters a
@@ -20530,6 +20594,9 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
                         drop: 0,
                         is_copy: u64((derive_bits & dr_copy()) != 0),
                         is_move: is_move,
+                        repr: repr,
+                        discs: u64[],
+                        dense: 0,
                         regions: regions,
                         types: types,
                         success: 0,
@@ -20562,9 +20629,21 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
             mut fp = no_pred();
             mut fd = no_pred();
             if is_enum != 0 {
-                if eat(&mut c, "(") {
+                if is(&mut c, "(") {
+                    if repr != NO_TYPE {
+                        fail(&mut c, "a typed enum's variants carry no payload: each is one discriminant of its integer type");
+                    }
+                    advance(&mut c);
                     ty = parse_type(&mut c);
                     expect(&mut c, ")");
+                }
+                // `Opaque = 0`: the variant's discriminant, kept as its token range and folded below.
+                if is(&mut c, "=") {
+                    if repr == NO_TYPE {
+                        fail(&mut c, "`= N` sets a discriminant, which needs an integer representation: `enum Mode: u8 { A = 0, B = 1 }`");
+                    }
+                    advance(&mut c);
+                    fd = field_default_scan(&mut c);
                 }
             } else {
                 expect(&mut c, ":");
@@ -20663,6 +20742,11 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
         }
         fail(&mut c, said);
     }
+    mut discs = u64[];
+    mut dense = 0;
+    if repr != NO_TYPE {
+        dense = typed_enum_discriminants(&mut c, repr, &pending, &spots, &mut discs);
+    }
     mut reverse = Field[];
     while pending.len() != 0 {
         reverse.push(pending.pop()!);
@@ -20689,6 +20773,9 @@ fn decl<a>(c: (&a mut C), pass: u64) -> unit {
             drop: 0,
             is_copy: carried_copy,
             is_move: is_move,
+            repr: repr,
+            discs: discs,
+            dense: dense,
             regions: c.rnames.len(),
             types: types,
             success: 0,
@@ -21222,6 +21309,24 @@ fn ffi_int_reg(abi: u64, i: u64) -> string {
 }
 // The suffix of a narrow integer: "s8".."u32", or "" for a 64-bit or non-integer type.
 fn ffi_narrow<a>(c: (&a mut C), ty: u64) -> string {
+    // A typed enum crosses as its repr's width, zero-extended: the word Grail holds is its bits.
+    te := typed_enum(&mut c, ty);
+    if te != NO_TYPE {
+        if te == 0 {
+            return "";
+        }
+        tbits := ty_arg(&mut c, te);
+        if tbits == 8 {
+            return "u8";
+        }
+        if tbits == 16 {
+            return "u16";
+        }
+        if tbits == 32 {
+            return "u32";
+        }
+        return "";
+    }
     if ty_kind(&mut c, ty) != 18 {
         return "";
     }
@@ -21293,6 +21398,10 @@ fn ffi_byval_parameter<a>(c: (&a mut C)) -> u64 {
 }
 fn ffi_direct_type<a>(c: (&a mut C), ty: u64) -> bool {
     if is_float(&mut c, ty) {
+        return true;
+    }
+    // A typed enum crosses as its repr: the C enum's integer.
+    if typed_enum(&mut c, ty) != NO_TYPE {
         return true;
     }
     if (ty_kind(&mut c, ty) == 18) & (ffi_narrow(&mut c, ty).len() != 0) {
@@ -21428,7 +21537,7 @@ fn ffi_emit_call<a, b, d, e, f>(
     mut rdecl = 0;
     mut fplan = 0;
     if ret != 1 {
-        if ty_kind(&mut c, ret) == 8 {
+        if (ty_kind(&mut c, ret) == 8) && (typed_enum(&mut c, ret) == NO_TYPE) {
             rd := ty_arg(&mut c, ret);
             rsize = ffi_record_size(&mut c, rd);
             nwords := ffi_record_words(&mut c, rd);
@@ -22043,6 +22152,10 @@ fn ffi_field_align<a>(c: (&a mut C), ty: u64) -> u64 {
     if ty == 0 {
         return 8;
     }
+    te := typed_enum(&mut c, ty);
+    if te != NO_TYPE {
+        return ffi_field_align(&mut c, te);
+    }
     k := ty_kind(&mut c, ty);
     if k == 32 {
         // An inline C array is aligned like its element.
@@ -22076,6 +22189,10 @@ fn ffi_field_align<a>(c: (&a mut C), ty: u64) -> u64 {
 fn ffi_field_size<a>(c: (&a mut C), ty: u64) -> u64 {
     if ty == 0 {
         return 8;
+    }
+    te := typed_enum(&mut c, ty);
+    if te != NO_TYPE {
+        return ffi_field_size(&mut c, te);
     }
     k := ty_kind(&mut c, ty);
     if k == 32 {
@@ -22184,6 +22301,9 @@ fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
                         drop: 0,
                         is_copy: 0,
                         is_move: 0,
+                        repr: NO_TYPE,
+                        discs: u64[],
+                        dense: 0,
                         regions: 0,
                         types: 0,
                         success: 0,
@@ -22254,6 +22374,9 @@ fn ffi_record<a>(c: (&a mut C), pass: u64) -> unit {
             drop: 0,
             is_copy: 0,
             is_move: 0,
+            repr: NO_TYPE,
+            discs: u64[],
+            dense: 0,
             regions: 0,
             types: 0,
             success: 0,
@@ -36162,6 +36285,10 @@ fn member_align<a>(c: (&a mut C), ft: u64) -> u64 {
 // 1, 2 or 4 for a sized integer of that width or an f32, 8 for every other scalar or handle.
 fn narrow_width<a>(c: (&a mut C), t: u64) -> u64 {
     k := ty_kind(&mut c, t);
+    if (k == 8) && (c.decls[ty_arg(&mut c, t)].repr != NO_TYPE) {
+        nrepr := c.decls[ty_arg(&mut c, t)].repr;
+        return narrow_width(&mut c, nrepr);
+    }
     if k == 18 {
         bits := ty_arg(&mut c, t);
         if (bits == 8) || (bits == 16) || (bits == 32) {
@@ -36309,7 +36436,7 @@ fn small_enum<a>(c: (&a mut C), ty: u64) -> bool {
     }
     index := ty_arg(&mut c, ty);
     d := &c.decls[index];
-    if (d.is_enum == 0) || (d.drop != 0) {
+    if (d.is_enum == 0) || (d.drop != 0) || (d.repr != NO_TYPE) {
         return false;
     }
     count := d.count;
@@ -36344,7 +36471,7 @@ fn owned_enum<a>(c: (&a mut C), ty: u64) -> bool {
         return false;
     }
     index := ty_arg(&mut c, ty);
-    if (c.decls[index].is_enum == 0) || (c.decls[index].drop != 0) {
+    if (c.decls[index].is_enum == 0) || (c.decls[index].drop != 0) || (c.decls[index].repr != NO_TYPE) {
         return false;
     }
     count := c.decls[index].count;
@@ -36586,6 +36713,9 @@ fn layout_bits_now<a>(c: (&a mut C), alias: u64) -> u64 {
         for i in c.decls[d].count {
             ft := base_type(&mut c, field_type(&mut c, ty, i));
             k := ty_kind(&mut c, ft);
+            if typed_enum(&mut c, ft) != NO_TYPE {
+                continue;
+            }
             if (k == 8) || (k == 32) || (k == 20) {
                 all = false;
             } else if !((k == 0) || (k == 1) || (k == 2) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 25) || (k == 26)) {
@@ -36604,6 +36734,9 @@ fn layout_bits_now<a>(c: (&a mut C), alias: u64) -> u64 {
         for i in c.decls[d].count {
             ft := base_type(&mut c, field_type(&mut c, ty, i));
             k := ty_kind(&mut c, ft);
+            if typed_enum(&mut c, ft) != NO_TYPE {
+                continue;
+            }
             if (k == 8) || (k == 32) {
                 if (layout_bits(&mut c, ft) & 1) != 0 {
                     holds = true;
@@ -39658,6 +39791,10 @@ fn array_elem_bytes<a>(c: (&a mut C), alias: u64) -> u64 {
     if k == 32 {
         return array_elem_bytes(&mut c, ty_arg(&mut c, ty)) * ty_mode(&mut c, ty);
     }
+    if (k == 8) && (c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE) {
+        arepr := c.decls[ty_arg(&mut c, ty)].repr;
+        return array_elem_bytes(&mut c, arepr);
+    }
     if k == 1 {
         return 8;
     }
@@ -39740,6 +39877,10 @@ fn affine<a>(c: (&a mut C), ty: u64) -> bool {
     // the base type, which only decides the drop flag.
     if (c.raw == 0) && (ty_kind(&mut c, ty) == 10) {
         return true;
+    }
+    // A `@move` typed enum owns nothing but is still moved, never copied.
+    if (c.raw == 0) && (ty_kind(&mut c, ty) == 8) && (c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE) {
+        return c.decls[ty_arg(&mut c, ty)].is_move != 0;
     }
     return needs_drop(&mut c, ty) || affine_nodrop(&mut c, ty);
 }
@@ -40534,6 +40675,231 @@ fn record<a>(c: (&a mut C), d: u64, explicit: u64) -> Val {
 // `base with { f: v, .. }` (expr_rest): a record of base's type, each field not written copied
 // from `base`. `base` is read, not moved, so each field it supplies must be one whose copy is the
 // value (an integer, float, bool or plain record); a field that owns storage is written out.
+// `..` omits field `k` of record `d`: it must be one the literal could have written - a private field
+// of another module's struct cannot be filled from outside it (grail-0.4.0-spec.md, 1.5).
+fn init_fill_access<a>(c: (&a mut C), d: u64, k: u64, at: u64) -> unit {
+    dmod := c.decls[d].module.copy();
+    here := module_copy(&mut c);
+    if (dmod.len() == 0) || same(dmod, here) {
+        return ();
+    }
+    if c.fields[c.decls[d].first + k].vis != 0 {
+        return ();
+    }
+    mut msg = copy_bytes("`..` cannot fill the private field `");
+    push_bytes(&mut msg, c.fields[c.decls[d].first + k].name);
+    push_bytes(&mut msg, "` of `");
+    push_bytes(&mut msg, c.decls[d].name);
+    push_bytes(&mut msg, "` from another module: only its own module may build it");
+    fail_at(&mut c, at, msg);
+    return ();
+}
+// Why a field of type `ty` has no value `..` can fill, or empty when it has one: Default, or the
+// zero value of plain data (a number, a bool, an empty vector or string, None, a struct whose
+// fields all have one). References, handles, pointers, `dyn` values and functions have none.
+fn init_fill_refusal<a>(c: (&a mut C), ty: u64, depth: u64) -> u8[] {
+    if depth > 12 {
+        return copy_bytes("it nests too deeply");
+    }
+    if ty == 0 {
+        return u8[];
+    }
+    t := base_type(&mut c, ty);
+    k := ty_kind(&mut c, t);
+    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 6) || (k == 18) || (k == 19) || (k == 21) || (k == 22) {
+        return u8[];
+    }
+    if (k == 32) || (k == 38) {
+        return init_fill_refusal(&mut c, ty_arg(&mut c, t), depth + 1);
+    }
+    if k == 7 {
+        return copy_bytes("a reference has no default value");
+    }
+    if (k == 23) || (k == 24) {
+        return copy_bytes("a handle has no default value");
+    }
+    if (k == 26) || (k == 34) || (k == 25) {
+        return copy_bytes("a pointer has no default value");
+    }
+    if (k == 33) || (k == 35) {
+        return copy_bytes("a `dyn` value has no default value");
+    }
+    if (k == 12) || (k == 20) {
+        return copy_bytes("a function or closure has no default value");
+    }
+    if (k == 9) || (k == 10) {
+        return copy_bytes("a type parameter's value is not known here");
+    }
+    if k == 8 {
+        fd := ty_arg(&mut c, t);
+        fmod := c.decls[fd].module.copy();
+        fname := c.decls[fd].name.copy();
+        if same(fmod, ".closure") {
+            return copy_bytes("a function or closure has no default value");
+        }
+        if same(fmod, ".option") || (same(fmod, "hashmap") && same(fname, "Map")) {
+            return u8[];
+        }
+        if same(fmod, ".tuple") {
+            elems := type_args(&mut c, t);
+            for i in elems.len() {
+                why := init_fill_refusal(&mut c, elems[i], depth + 1);
+                if why.len() != 0 {
+                    return why;
+                }
+            }
+            return u8[];
+        }
+        if init_fill_has_default(&mut c, t) {
+            return u8[];
+        }
+        if c.decls[fd].opaque != 0 {
+            return copy_bytes("a handle has no default value");
+        }
+        if c.decls[fd].repr != NO_TYPE {
+            for i in c.decls[fd].count {
+                if typed_enum_word(&mut c, fd, i) == 0 {
+                    return u8[];
+                }
+            }
+            return copy_bytes("a typed enum with no variant of discriminant 0 has no zero value");
+        }
+        if c.decls[fd].is_enum != 0 {
+            return copy_bytes("an enum has no default value unless it implements `Default`");
+        }
+        for i in c.decls[fd].count {
+            if c.fields[c.decls[fd].first + i].dflt.hi != 0 {
+                continue;
+            }
+            why := init_fill_refusal(&mut c, field_type(&mut c, t, i), depth + 1);
+            if why.len() != 0 {
+                return why;
+            }
+        }
+        return u8[];
+    }
+    return copy_bytes("its type has no default value");
+}
+fn init_fill_has_default<a>(c: (&a mut C), t: u64) -> bool {
+    fd := ty_arg(&mut c, t);
+    owner := private_module(".inherent_", fd);
+    if find_func(&mut c, owner, "default") != 0 {
+        return true;
+    }
+    id := dr_interface(&mut c, "default", "Default");
+    return (id != 0) && (find_implementation(&mut c, id, t) != 0);
+}
+// The source text of the value `..` fills a field of type `ty` with, compiled in module `home`.
+fn init_fill_expr<a, b, d>(c: (&a mut C), out: (&b mut u8[]), ty: u64, home: &d [u8], depth: u64) -> unit {
+    if ty == 0 {
+        push_bytes(&mut out, "0");
+        return ();
+    }
+    t := base_type(&mut c, ty);
+    k := ty_kind(&mut c, t);
+    if k == 22 {
+        push_bytes(&mut out, "0.char()");
+        return ();
+    }
+    if k == 32 {
+        push_bytes(&mut out, "[");
+        init_fill_expr(&mut c, &mut out, ty_arg(&mut c, t), home, depth + 1);
+        push_bytes(&mut out, "; ");
+        decimal(&mut out, ty_mode(&mut c, t));
+        push_bytes(&mut out, "]");
+        return ();
+    }
+    if k == 38 {
+        push_bytes(&mut out, "Box::new(");
+        init_fill_expr(&mut c, &mut out, ty_arg(&mut c, t), home, depth + 1);
+        push_bytes(&mut out, ")");
+        return ();
+    }
+    if k != 8 {
+        dr_default_expr(&mut c, &mut out, t, depth);
+        return ();
+    }
+    fd := ty_arg(&mut c, t);
+    fmod := c.decls[fd].module.copy();
+    fname := c.decls[fd].name.copy();
+    if same(fmod, ".option") {
+        push_bytes(&mut out, "None");
+        return ();
+    }
+    if same(fmod, "hashmap") && same(fname, "Map") {
+        push_bytes(&mut out, "[:]");
+        return ();
+    }
+    if same(fmod, ".tuple") {
+        elems := type_args(&mut c, t);
+        push_bytes(&mut out, "(");
+        for i in elems.len() {
+            if i != 0 {
+                push_bytes(&mut out, ", ");
+            }
+            init_fill_expr(&mut c, &mut out, elems[i], home, depth + 1);
+        }
+        if elems.len() == 1 {
+            push_bytes(&mut out, ",");
+        }
+        push_bytes(&mut out, ")");
+        return ();
+    }
+    if (fmod.len() != 0) && !same(fmod, home) {
+        push_bytes(&mut out, fmod);
+        push_bytes(&mut out, "::");
+    }
+    push_bytes(&mut out, fname);
+    targs := type_args(&mut c, t);
+    if targs.len() != 0 {
+        push_bytes(&mut out, "<");
+        for i in targs.len() {
+            if i != 0 {
+                push_bytes(&mut out, ", ");
+            }
+            push_bytes(&mut out, source_type_name(&mut c, targs[i]));
+        }
+        push_bytes(&mut out, ">");
+    }
+    if init_fill_has_default(&mut c, t) {
+        push_bytes(&mut out, "::default()");
+        return ();
+    }
+    if c.decls[fd].repr != NO_TYPE {
+        for i in c.decls[fd].count {
+            if typed_enum_word(&mut c, fd, i) == 0 {
+                push_bytes(&mut out, "::");
+                push_bytes(&mut out, c.fields[c.decls[fd].first + i].name);
+                return ();
+            }
+        }
+    }
+    push_bytes(&mut out, " { .. }");
+    return ();
+}
+// The value `..` fills field `k` of record `d` with when it declares none, as a Pred over virtual
+// source text; refused, naming the field and why, when its type has no such value.
+fn init_fill_pred<a>(c: (&a mut C), d: u64, k: u64, fty: u64, at: u64) -> Pred {
+    why := init_fill_refusal(&mut c, fty, 0);
+    if why.len() != 0 {
+        mut msg = copy_bytes("`..` cannot fill the field `");
+        push_bytes(&mut msg, c.fields[c.decls[d].first + k].name);
+        push_bytes(&mut msg, "` of `");
+        push_bytes(&mut msg, c.decls[d].name);
+        push_bytes(&mut msg, "`: ");
+        push_bytes(&mut msg, why);
+        push_bytes(&mut msg, "; give it a value in the literal, or a default in the struct (`field: T = value`)");
+        fail_at(&mut c, at, msg);
+    }
+    home := c.decls[d].module.copy();
+    mut text = u8[];
+    init_fill_expr(&mut c, &mut text, fty, home, 0);
+    mut label = copy_bytes("<..>:");
+    push_bytes(&mut label, c.decls[d].name);
+    label.push(46);
+    push_bytes(&mut label, c.fields[c.decls[d].first + k].name);
+    return pred_of_text(&mut c, label, text);
+}
 fn record_with<a>(c: (&a mut C), d: u64, explicit: u64, update_base: Val, update_at: u64) -> Val {
     // A tuple literal `(a, b)` is a record built positionally (tuple_decl).
     positional := exchange(&mut c.positional, 0) != 0;
@@ -40562,8 +40928,23 @@ fn record_with<a>(c: (&a mut C), d: u64, explicit: u64, update_base: Val, update
     lit_at := c.pos;
     mut deferred = u64[];
     mut index = 0;
+    // `Foo { x: 1, .. }`: the omitted fields take their declared defaults, or Default / zero values
+    // (grail-0.4.0-spec.md, 3). `..` is last; `..base` is spelled `base with { ... }`.
+    mut fill = 0;
+    mut fill_at = 0;
     if !eat_kind(&mut c, close) {
         while true {
+            if !positional && (kind(&mut c) == 46) && (next_kind(&mut c) == 46) {
+                fill_at = c.pos;
+                advance(&mut c);
+                advance(&mut c);
+                if kind(&mut c) != close {
+                    fail(&mut c, "`..` fills the omitted fields and ends the literal; to copy them from a value, write `base with { field: value }`");
+                }
+                advance(&mut c);
+                fill = 1;
+                break;
+            }
             mut f = u8[];
             mut has_colon = true;
             if positional {
@@ -40816,7 +41197,7 @@ fn record_with<a>(c: (&a mut C), d: u64, explicit: u64, update_base: Val, update
                 lit_terms.push(u8[]);
             }
         }
-    } else if seen.len() != count {
+    } else if (seen.len() != count) || (fill != 0) {
         for k in count {
             mut given = false;
             for i in seen.len() {
@@ -40828,9 +41209,30 @@ fn record_with<a>(c: (&a mut C), d: u64, explicit: u64, update_base: Val, update
                 continue;
             }
             fd := &c.fields[c.decls[d].first + k].dflt;
-            df := fd.file;
-            dlo := fd.lo;
-            dhi := fd.hi;
+            mut df = fd.file;
+            mut dlo = fd.lo;
+            mut dhi = fd.hi;
+            if fill != 0 {
+                init_fill_access(&mut c, d, k, fill_at);
+            }
+            if (dhi == 0) && (fill != 0) {
+                // No declared default: Default, or the zero value of plain data, as source text
+                // compiled in the declaration's module like a written default.
+                mut fill_ty = field_ty(&mut c, d, k);
+                mut fill_known = 1;
+                for i in map.len() {
+                    if map[i] == NO_TYPE {
+                        fill_known = 0;
+                    }
+                }
+                if fill_known != 0 {
+                    fill_ty = bind_types(&mut c, fill_ty, &map);
+                }
+                synthesized := init_fill_pred(&mut c, d, k, fill_ty, fill_at);
+                df = synthesized.file;
+                dlo = synthesized.lo;
+                dhi = synthesized.hi;
+            }
             if dhi == 0 {
                 continue;
             }
@@ -41065,6 +41467,13 @@ fn variant<a, b>(c: (&a mut C), d: u64, name: &b [u8], explicit: u64) -> Val {
         if payloadtype != 1 {
             fail(&mut c, "variant requires payload");
         }
+    }
+    if c.decls[d].repr != NO_TYPE {
+        // A typed enum is the scalar holding its discriminant.
+        tty := nominal_type(&mut c, d);
+        tslot := imm(&mut c, typed_enum_word(&mut c, d, k));
+        own(&mut c, tslot, tty);
+        return val(tslot, tty);
     }
     tag := imm(&mut c, k);
     ty := constructed_type(&mut c, d, hint, map);
@@ -43038,6 +43447,9 @@ fn fn_value_decl<a>(c: (&a mut C)) -> u64 {
                 drop: 0,
                 is_copy: 0,
                 is_move: 0,
+                repr: NO_TYPE,
+                discs: u64[],
+                dense: 0,
                 regions: 0,
                 types: 0,
                 success: 0,
@@ -48283,6 +48695,9 @@ fn task_failure_type<a>(c: (&a mut C)) -> u64 {
                     drop: 0,
                     is_copy: 0,
                     is_move: 0,
+                    repr: NO_TYPE,
+                    discs: u64[],
+                    dense: 0,
                     regions: 0,
                     types: 3,
                     success: 0,
@@ -48763,6 +49178,9 @@ fn is_bool<a>(c: (&a mut C), ty: u64) -> bool {
 // Copy scalars: u64, sized integers and bool are loaded by value from collections.
 fn scalar<a>(c: (&a mut C), ty: u64) -> bool {
     k := ty_kind(&mut c, ty);
+    if (k == 8) && (c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE) {
+        return true;
+    }
     return (ty == 0) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 34);
 }
 fn int_type<a>(c: (&a mut C), bits: u64, signed: u64) -> u64 {
@@ -48804,6 +49222,158 @@ fn int_name<a>(n: &a [u8]) -> u64 {
 }
 fn int_type_named<a>(c: (&a mut C), code: u64) -> u64 {
     return int_type(&mut c, code % 256, code / 256);
+}
+// The representation of a typed enum (`enum Mode: u8 { ... }`, grail-0.4.0-spec.md, 3), or NO_TYPE
+// when `ty` is anything else. A typed enum is a scalar holding its discriminant: one word in a
+// register, its repr's width in a record, a vector or a C struct, and Copy unless `@move`.
+fn typed_enum<a>(c: (&a mut C), ty: u64) -> u64 {
+    if (ty == NO_TYPE) || !is_type_id(ty) {
+        return NO_TYPE;
+    }
+    if ty_kind(&mut c, ty) != 8 {
+        if ty_kind(&mut c, ty) != 10 {
+            return NO_TYPE;
+        }
+        return typed_enum(&mut c, base_type(&mut c, ty));
+    }
+    d := ty_arg(&mut c, ty);
+    if d >= c.decls.len() {
+        return NO_TYPE;
+    }
+    return c.decls[d].repr;
+}
+// The bits of a typed enum's repr that a value holds: a narrower repr's word is zero-extended
+// (a negative discriminant of a signed repr is its two's complement cut to the repr's width), so
+// a value loaded from a narrow field, element or C struct compares equal to the one built here.
+fn typed_enum_mask<a>(c: (&a mut C), repr: u64) -> u64 {
+    if repr == 0 {
+        return 18446744073709551615;
+    }
+    bits := ty_arg(&mut c, repr);
+    if bits >= 64 {
+        return 18446744073709551615;
+    }
+    return (1 << bits) - 1;
+}
+// A typed enum's value as its repr: the word it holds is the discriminant's bits zero-extended,
+// so a signed repr narrower than a word is sign-extended to the integer it is.
+fn typed_enum_value<a>(c: (&a mut C), xt: u64, xty: u64) -> Val {
+    repr := typed_enum(&mut c, xty);
+    if (repr != 0) && (ty_mode(&mut c, repr) != 0) && (ty_arg(&mut c, repr) < 64) {
+        bits := ty_arg(&mut c, repr);
+        return val(int_cast(&mut c, xt, bits, bits + 256 + 512), repr);
+    }
+    return val(xt, repr);
+}
+// The word variant `k` of the typed enum declaration `d` is held as.
+fn typed_enum_word<a>(c: (&a mut C), d: u64, k: u64) -> u64 {
+    repr := c.decls[d].repr;
+    if k >= c.decls[d].discs.len() {
+        return k & typed_enum_mask(&mut c, repr);
+    }
+    value := c.decls[d].discs[k];
+    return value & typed_enum_mask(&mut c, repr);
+}
+// A discriminant as source text: signed when the repr is and the value is negative.
+fn typed_enum_disc_text<a>(c: (&a mut C), repr: u64, value: u64) -> u8[] {
+    mut out = u8[];
+    if (repr != 0) && (ty_mode(&mut c, repr) != 0) && ((value >> 63) != 0) {
+        out.push(45);
+        decimal(&mut out, wrapping_sub(0, value));
+        return out;
+    }
+    decimal(&mut out, value);
+    return out;
+}
+// Folds a typed enum's discriminants (pass 2): `= expr` is a compile-time integer, an omitted one
+// is the previous one plus 1 (the first 0). Each must fit the repr and differ from every other.
+// Fills `discs` and returns 1 when they are exactly 0..n-1 (dense).
+fn typed_enum_discriminants<a, b>(c: (&a mut C), repr: u64, fields: (&a Field[]), spots: (&b u64[]), discs: (&a mut u64[])) -> u64 {
+    mut dense = 1;
+    mut next = 0;
+    mut next_negative = 0;
+    mut wrapped = 0;
+    signed := (repr != 0) && (ty_mode(&mut c, repr) != 0);
+    for i in fields.len() {
+        mut value = next;
+        mut negative = next_negative;
+        dlo := fields[i].dflt.lo;
+        dhi := fields[i].dflt.hi;
+        if dhi != 0 {
+            saved := c.pos;
+            exchange(&mut c.pos, dlo);
+            v := ct_expr(&mut c, 0);
+            if c.pos != dhi {
+                fail(&mut c, "a discriminant is one compile-time integer expression: `A = 3`");
+            }
+            if (v.ty == ct_tag_ty()) || ct_is_bool(&mut c, v.ty) || is_float(&mut c, v.ty) || is_char(&mut c, v.ty) {
+                fail_at(&mut c, dlo, "a discriminant is a compile-time integer");
+            }
+            exchange(&mut c.pos, saved);
+            value = v.value;
+            negative = u64(ct_signed(&mut c, v.ty) && ((value >> 63) != 0));
+        } else if wrapped != 0 {
+            mut msg = copy_bytes("the discriminant after the previous one does not fit `");
+            push_bytes(&mut msg, source_type_name(&mut c, repr));
+            push_bytes(&mut msg, "`: give this variant one with `= N`");
+            fail_at(&mut c, spots[i], msg);
+        }
+        mut magnitude = value;
+        if negative != 0 {
+            magnitude = wrapping_sub(0, value);
+        }
+        if (negative != 0) && !signed {
+            mut msg = copy_bytes("discriminant -");
+            decimal(&mut msg, magnitude);
+            push_bytes(&mut msg, " of `");
+            push_bytes(&mut msg, fields[i].name);
+            push_bytes(&mut msg, "` is out of range for `");
+            push_bytes(&mut msg, source_type_name(&mut c, repr));
+            push_bytes(&mut msg, "`");
+            fail_at(&mut c, spots[i], msg);
+        }
+        if literal_fits(&mut c, repr, magnitude, negative) == 0 {
+            mut msg = copy_bytes("discriminant ");
+            if negative != 0 {
+                msg.push(45);
+            }
+            decimal(&mut msg, magnitude);
+            push_bytes(&mut msg, " of `");
+            push_bytes(&mut msg, fields[i].name);
+            push_bytes(&mut msg, "` is out of range for `");
+            push_bytes(&mut msg, source_type_name(&mut c, repr));
+            push_bytes(&mut msg, "`");
+            fail_at(&mut c, spots[i], msg);
+        }
+        for j in discs.len() {
+            if discs[j] == value {
+                mut msg = copy_bytes("duplicate discriminant: `");
+                push_bytes(&mut msg, fields[i].name);
+                push_bytes(&mut msg, "` and `");
+                push_bytes(&mut msg, fields[j].name);
+                push_bytes(&mut msg, "` are both ");
+                push_bytes(&mut msg, typed_enum_disc_text(&mut c, repr, value));
+                diag_label(&mut c, spots[j], "the first one is here");
+                fail_at(&mut c, spots[i], msg);
+            }
+        }
+        discs.push(value);
+        if value != i {
+            dense = 0;
+        }
+        // The next implicit discriminant; past the repr's largest value there is none.
+        wrapped = 0;
+        if signed {
+            if value == 9223372036854775807 {
+                wrapped = 1;
+            }
+        } else if value == 18446744073709551615 {
+            wrapped = 1;
+        }
+        next = wrapping_add(value, 1);
+        next_negative = u64(signed && ((next >> 63) != 0));
+    }
+    return dense;
 }
 fn integer<a>(c: (&a mut C), ty: u64) -> bool {
     return (ty == 0) || (ty_kind(&mut c, ty) == 18);
@@ -50920,6 +51490,9 @@ fn closure_literal<a>(c: (&a mut C)) -> Val {
                 drop: 0,
                 is_copy: 0,
                 is_move: 0,
+                repr: NO_TYPE,
+                discs: u64[],
+                dense: 0,
                 regions: 0,
                 types: 0,
                 success: 0,
@@ -54229,6 +54802,13 @@ fn collection_method<a>(c: (&a mut C), value: Val) -> Val {
             exchange(&mut c.has_receiver, 1);
             return call(&mut c, owner, name);
         }
+        // `mode.u8()`, `mode.i32()`, `mode.wrap_u8()`: a typed enum converts as its repr does.
+        if !written && (typed_enum(&mut c, xty) != NO_TYPE) && scalar_postfix_name(name)
+            && !same(name, "ptr") && !same(name, "mut_ptr") && !starts_with(name, "wrap_a") && !starts_with(name, "wrap_s")
+            && !starts_with(name, "wrap_m") && !starts_with(name, "wrap_p") {
+            raw := typed_enum_value(&mut c, xt, xty);
+            return scalar_method(&mut c, raw.t, raw.ty, name, lstart, dot_at, targ);
+        }
         if written {
             // Dispatched below via the specialized/written-type inherent impl path.
         } else if written_named(&mut c, xty) && (inherent_method_for(&mut c, xty, name) != 0) {
@@ -56760,6 +57340,86 @@ fn primary_word<a>(n: &a [u8]) -> u64 {
     }
     return 0;
 }
+// `.Variant` where an enum is expected: the expected type names the enum. Where `T?` is expected,
+// `.Some(x)` and `.None` are the optional's own variants and any other name is a variant of `T`,
+// wrapped in `Some`. `.Variant == x` with nothing expected compares against the right operand's enum.
+fn dot_variant<a>(c: (&a mut C), expected: u64) -> Val {
+    dot_at := c.pos;
+    advance(&mut c);
+    name_at := c.pos;
+    name := ident(&mut c);
+    mut target = NO_TYPE;
+    if (expected != NO_TYPE) && is_type_id(expected) {
+        et := base_type(&mut c, expected);
+        if (ty_kind(&mut c, et) == 8) && (c.decls[ty_arg(&mut c, et)].is_enum != 0) {
+            if is_option_storage(&mut c, et) && !same(name, "Some") && !same(name, "None") {
+                inner := base_type(&mut c, field_type(&mut c, et, success_variant(&mut c, ty_arg(&mut c, et))));
+                if (ty_kind(&mut c, inner) == 8) && (c.decls[ty_arg(&mut c, inner)].is_enum != 0) {
+                    v := variant(&mut c, ty_arg(&mut c, inner), name, inner);
+                    return adopt_value(&mut c, v, dot_at, c.pos, expected);
+                }
+            } else {
+                target = et;
+            }
+        }
+    }
+    if target != NO_TYPE {
+        return variant(&mut c, ty_arg(&mut c, target), name, target);
+    }
+    // `.A == x` / `.A != x`: the right operand names the enum. A variant without a payload is a
+    // constant, so building it after the right operand changes nothing.
+    k := kind(&mut c);
+    if (k == 258) || (k == 259) {
+        advance(&mut c);
+        right := expr(&mut c, prec(k));
+        rty := base_type(&mut c, right.ty);
+        if (ty_kind(&mut c, rty) == 8) && (c.decls[ty_arg(&mut c, rty)].is_enum != 0) {
+            after := c.pos;
+            exchange(&mut c.pos, name_at);
+            left := variant(&mut c, ty_arg(&mut c, rty), name, rty);
+            exchange(&mut c.pos, after);
+            return enum_equality(&mut c, k, left, right);
+        }
+    }
+    mut msg = copy_bytes("cannot infer the enum for `.");
+    push_bytes(&mut msg, name);
+    push_bytes(&mut msg, "`: write `Enum::");
+    push_bytes(&mut msg, name);
+    push_bytes(&mut msg, "`, or use it where an enum value is expected");
+    fail_at(&mut c, dot_at, msg);
+    return val(0, 0);
+}
+// `a == b` / `a != b` (token 258 / 259) between two values of one enum type: a typed enum's words
+// compare directly; any other enum compares structurally (structural_eq).
+fn enum_equality<a>(c: (&a mut C), k: u64, left: Val, right: Val) -> Val {
+    lty := base_type(&mut c, left.ty);
+    rty := base_type(&mut c, right.ty);
+    if same_type(&mut c, lty, rty) == 0 {
+        fail(&mut c, "type mismatch: both sides of `==` must be the same enum");
+    }
+    mut t = 0;
+    if typed_enum(&mut c, lty) != NO_TYPE {
+        get(&mut c, right.t, "%rcx");
+        get(&mut c, left.t, "%rax");
+        if k == 258 {
+            o(&mut c, "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n");
+        } else {
+            o(&mut c, "cmpq %rcx,%rax\nsetne %al\nmovzbq %al,%rax\n");
+        }
+        t = save(&mut c);
+    } else {
+        eqv := structural_eq(&mut c, left.t, right.t, lty, 0);
+        t = eqv;
+        if k == 259 {
+            zero := imm(&mut c, 0);
+            get(&mut c, zero, "%rcx");
+            get(&mut c, eqv, "%rax");
+            o(&mut c, "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n");
+            t = save(&mut c);
+        }
+    }
+    return val(t, bool_type(&mut c));
+}
 fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     k := kind(&mut c);
     // An `if` written where a value is required. The statement form is what `statement_body` parses,
@@ -56800,6 +57460,11 @@ fn primary<a>(c: (&a mut C), expected: u64) -> Val {
     // statement is the statement block, parsed before any expression.)
     if k == 123 {
         return block_value(&mut c, expected);
+    }
+    // `.Variant` / `.Variant(payload)`: a variant of the enum the context expects
+    // (grail-0.4.0-spec.md, 3).
+    if (k == 46) && (next_kind(&mut c) == 1) && (c.raw == 0) {
+        return dot_variant(&mut c, expected);
     }
     // `@expr`: the next operand, folded at compile time (stage C1: literals, constants, size_of,
     // align_of and target; a call in it is the run tier, C3).
@@ -60093,6 +60758,12 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                             if (c.raw == 0) && is_comparison(k) && is_text(&mut c, ty) {
                                 rexpected = view_type_of(&mut c);
                             }
+                            // `x == .Alpha`: the left operand's enum is the right one's context.
+                            if (c.raw == 0) && ((k == 258) || (k == 259)) && (ty != 0) && is_type_id(ty)
+                                && (kind(&mut c) == 46) && (next_kind(&mut c) == 1)
+                                && (ty_kind(&mut c, base_type(&mut c, ty)) == 8) {
+                                rexpected = base_type(&mut c, ty);
+                            }
                             // `x == None` / `x != None` on an optional reads its tag, as a `match` does: no
                             // None is built, so an optional reference (`&T?`) needs no source for one.
                             if (c.raw == 0) && ((k == 258) || (k == 259)) && (ty != 0) && is_option_storage(&mut c, ty)
@@ -60129,6 +60800,15 @@ fn expr_rest<a>(c: (&a mut C), min: u64, expected: u64, lstart: u64, first: Val)
                                 right = adopt_value(&mut c, right, rstart, rend, ty);
                             }
                             mut rty = right.ty;
+                            // A typed enum is its discriminant: `==` and `!=` compare the words.
+                            if (c.raw == 0) && ((k == 258) || (k == 259)) && (typed_enum(&mut c, ty) != NO_TYPE)
+                                && (typed_enum(&mut c, rty) != NO_TYPE) {
+                                eqv := enum_equality(&mut c, k, val(snap, ty), right);
+                                t = eqv.t;
+                                ty = eqv.ty;
+                                left_lit = false;
+                                continue;
+                            }
                             // An operator on a record or enum type with an operator interface
                             // implementation (or a parameter bounded by one): the method call.
                             if (c.raw == 0) & is_simd(&mut c, ty) {
@@ -66568,6 +67248,282 @@ fn match_inferred_result<a>(c: (&a mut C), x: Val, scrut_at: u64) -> unit {
     }
     return ();
 }
+// `match` on text (`string`, `&str`) or bytes (`u8[]`, `&[u8]`): each arm is one or more literals
+// joined by `|` - string literals for text, byte-string literals (`b"..."`) for bytes - or a
+// catch-all (`_`, or a name bound to the scrutinee), with an optional `if` guard. Each literal is
+// compared with the bytes (rt_seq_cmp), in arm order; a catch-all arm is required, since no set of
+// literals covers every text. The scrutinee is read, never consumed.
+fn text_match<a>(c: (&a mut C), s: Val, scrut_at: u64) -> unit {
+    st := s.t;
+    sty := s.ty;
+    x := deref(&mut c, val(st, sty));
+    xt := x.t;
+    observe(&mut c, xt);
+    // A `string` or `&str` takes string literals and a byte vector or slice byte-string literals; a
+    // byte view (`&[u8]`) takes either during dual mode, but one match does not mix them.
+    xk := ty_kind(&mut c, base_type(&mut c, x.ty));
+    mut bytes = (xk == 3) || (xk == 6) || (xk == 27);
+    mut either = (xk == 5) && !is_str(&mut c, x.ty);
+    mut before = ownership::snapshot(&c.check);
+    mut exits = ownership::new();
+    mut have = 0;
+    mut seen = u8[][];
+    mut default = 0;
+    end := label(&mut c);
+    expect(&mut c, "{");
+    while !eat(&mut c, "}") {
+        ownership::restore(&mut c.check, &before);
+        exchange(&mut c.terminated, 0);
+        next := label(&mut c);
+        body := label(&mut c);
+        mut binding = u8[];
+        mut wildcard = 0;
+        if eat(&mut c, "_") {
+            wildcard = 1;
+        } else if kind(&mut c) == 1 {
+            binding = ident(&mut c);
+            wildcard = 1;
+        }
+        if wildcard != 0 {
+            if !is(&mut c, "if") {
+                if default != 0 {
+                    fail(&mut c, "duplicate catch-all arm");
+                }
+                default = 1;
+            }
+        } else {
+            if default != 0 {
+                fail(&mut c, "unreachable arm: it follows the catch-all arm");
+            }
+            while true {
+                k := kind(&mut c);
+                if either {
+                    if (k == 3) || (k == 7) {
+                        either = false;
+                        bytes = k == 7;
+                    }
+                }
+                if either {
+                    fail(&mut c, "a text match's patterns are string literals (or byte-string literals) or a catch-all");
+                }
+                if bytes {
+                    if k == 3 {
+                        fail(&mut c, "a byte match's patterns are byte-string literals: write `b\"...\"` (one match does not mix them)");
+                    }
+                    if k != 7 {
+                        fail(&mut c, "a byte match's patterns are byte-string literals (`b\"...\"`) or a catch-all");
+                    }
+                } else {
+                    if k == 7 {
+                        fail(&mut c, "a text match's patterns are string literals: write `\"...\"`, not `b\"...\"` (one match does not mix them)");
+                    }
+                    if k != 3 {
+                        fail(&mut c, "a text match's patterns are string literals or a catch-all");
+                    }
+                }
+                text := decode_literal(&mut c, c.pos);
+                for i in seen.len() {
+                    if same(seen[i], text) {
+                        fail(&mut c, "duplicate match pattern");
+                    }
+                }
+                seen.push(text);
+                mut lit_want = 0;
+                if !bytes {
+                    lit_want = x.ty;
+                }
+                lit := static_literal_view(&mut c, lit_want);
+                op := imm(&mut c, 258);
+                eq := invoke(&mut c, "rt_seq_cmp", three(op, xt, lit.t));
+                get(&mut c, eq, "%rax");
+                o(&mut c, "testq %rax,%rax\n");
+                jump(&mut c, "jnz", body);
+                if !eat(&mut c, "|") {
+                    break;
+                }
+            }
+            jump(&mut c, "jmp", next);
+        }
+        mark(&mut c, body);
+        mark := c.locals.len();
+        arm_owners := c.resources.len();
+        if binding.len() != 0 {
+            // The name is the scrutinee itself when that borrows (a view, a slice, a reference); an
+            // owned string or vector would get a second owner, so it is matched through a borrow.
+            sk := ty_kind(&mut c, sty);
+            if sk == 7 {
+                if ty_mode(&mut c, sty) != 0 {
+                    fail(&mut c, "a catch-all name binds the scrutinee; match through a shared reference (`match &x`), not `&mut`");
+                }
+                bind(&mut c, binding, sty, st, 0);
+            } else if (sk == 5) || (sk == 27) {
+                bind(&mut c, binding, sty, st, 0);
+            } else {
+                fail(&mut c, "a catch-all name would own the matched value a second time: match through a reference (`match &s`) or a view, or write `_`");
+            }
+        }
+        if eat(&mut c, "if") {
+            tests := c.resources.len();
+            g := expr(&mut c, 0);
+            if !(is_bool(&mut c, g.ty) || g.ty == 0) {
+                fail(&mut c, "match guard must be a bool");
+            }
+            cleanup(&mut c, tests);
+            pop_resources(&mut c, tests);
+            get(&mut c, g.t, "%rax");
+            o(&mut c, "testq %rax,%rax\n");
+            jump(&mut c, "jz", next);
+            after := ownership::snapshot(&c.check);
+            mut merged = ownership::snapshot(&before);
+            ownership::merge(&mut merged, &after);
+            before = merged;
+        }
+        expect(&mut c, "=>");
+        arm_body(&mut c);
+        if c.terminated == 0 {
+            cleanup(&mut c, arm_owners);
+        }
+        pop_resources(&mut c, arm_owners);
+        pop_locals(&mut c, mark);
+        if c.terminated == 0 {
+            edge := ownership::snapshot(&c.check);
+            if have != 0 {
+                ownership::merge(&mut exits, &edge);
+            } else {
+                exits = edge;
+                have = 1;
+            }
+        }
+        jump(&mut c, "jmp", end);
+        mark(&mut c, next);
+        if !eat(&mut c, ",") && !(block_arm_ended(&mut c) && !is(&mut c, "}")) {
+            expect(&mut c, "}");
+            break;
+        }
+    }
+    if default == 0 {
+        if bytes {
+            fail_at(&mut c, scrut_at, "non-exhaustive match: bytes need a `_` arm (or a name) for the values no literal names");
+        }
+        fail_at(&mut c, scrut_at, "non-exhaustive match: text needs a `_` arm (or a name) for the values no literal names");
+    }
+    call_out(&mut c, "rt_abort");
+    mark(&mut c, end);
+    if have != 0 {
+        ownership::restore(&mut c.check, &exits);
+        exchange(&mut c.terminated, 0);
+    } else {
+        exchange(&mut c.terminated, 1);
+    }
+    return ();
+}
+// Whether a `match` scrutinee is text or bytes (text_match): a string, a `&str` view, a byte vector
+// or slice, through any number of references.
+fn text_scrutinee<a>(c: (&a mut C), ty: u64) -> bool {
+    mut t = base_type(&mut c, ty);
+    while ty_kind(&mut c, t) == 7 {
+        t = base_type(&mut c, ty_arg(&mut c, t));
+    }
+    if is_text(&mut c, t) {
+        return true;
+    }
+    k := ty_kind(&mut c, t);
+    if (k == 6) || (k == 27) {
+        return byte_elem(&mut c, ty_arg(&mut c, t));
+    }
+    return false;
+}
+// A variant named in a match arm: `A`, `.A` (the enum is the scrutinee's), `E::A` or
+// `module::E::A`. The qualifier must name the enum being matched.
+fn enum_pattern_name<a>(c: (&a mut C), d: u64) -> u8[] {
+    eat(&mut c, ".");
+    mut name = ident(&mut c);
+    while eat(&mut c, "::") {
+        qualifier := name.copy();
+        name = ident(&mut c);
+        if is(&mut c, "::") {
+            continue;
+        }
+        check_pattern_qualifier(&mut c, d, qualifier, name);
+    }
+    return name;
+}
+// `(_)` after one alternative of an or-pattern: the arm covers several variants, so it can bind no
+// payload (each variant's payload has its own type).
+fn enum_alternative_payload<a>(c: (&a mut C)) -> unit {
+    expect(&mut c, "(");
+    if !eat(&mut c, "_") {
+        fail(&mut c, "an arm with several variants (`A(_) | B(_) =>`) binds no payload: write `_`, or give each variant its own arm");
+    }
+    expect(&mut c, ")");
+    return ();
+}
+// Compares the scrutinee's tag with variant `k`'s, leaving the flags for a `je`/`jne`: the index
+// for an enum, the discriminant word for a typed enum (any width, so it goes through %rcx).
+fn enum_tag_compare<a>(c: (&a mut C), tag: u64, typed: bool, d: u64, k: u64) -> unit {
+    if typed {
+        o(&mut c, "movabsq $");
+        on(&mut c, typed_enum_word(&mut c, d, k));
+        o(&mut c, ",%rcx\n");
+        get(&mut c, tag, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        return ();
+    }
+    get(&mut c, tag, "%rax");
+    o(&mut c, "cmpq $");
+    on(&mut c, k);
+    o(&mut c, ",%rax\n");
+    return ();
+}
+// An arm for several variants (`A | B =>`): taken when the tag is any of them. Like a `_` arm it
+// binds no payload, and a by-value scrutinee is dropped as it enters.
+fn enum_or_arm<a, b>(
+    c: (&a mut C),
+    alts: (&b u64[]),
+    seen: (&b mut u64[]),
+    tag: u64,
+    typed: bool,
+    d: u64,
+    xt: u64,
+    xty: u64,
+    byref: u64,
+    borrowed: bool,
+    sslot: u64,
+    sty: u64
+) -> u64 {
+    body := label(&mut c);
+    next := label(&mut c);
+    for i in alts.len() {
+        k := alts[i];
+        for j in seen.len() {
+            if seen[j] == k {
+                fail(&mut c, "duplicate match arm");
+            }
+        }
+        seen.push(k);
+        enum_tag_compare(&mut c, tag, typed, d, k);
+        jump(&mut c, "je", body);
+    }
+    jump(&mut c, "jmp", next);
+    mark(&mut c, body);
+    mark := c.locals.len();
+    payloads := c.resources.len();
+    if (byref == 0) && !typed {
+        get(&mut c, xt, "%rdi");
+        drop_call(&mut c, xty);
+    }
+    expect(&mut c, "=>");
+    if (byref != 0) || borrowed {
+        arm_scrutinee(&mut c, sslot, sty);
+    }
+    arm_body(&mut c);
+    if c.terminated == 0 {
+        cleanup(&mut c, payloads);
+    }
+    pop_resources(&mut c, payloads);
+    pop_locals(&mut c, mark);
+    return next;
+}
 fn match_statement<a>(c: (&a mut C)) -> unit {
     // Matching through a reference (`match self`) inspects the value in place: payloads are bound
     // as references of the same mode instead of being moved out.
@@ -66590,6 +67546,10 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
             || is_bool(&mut c, sty)
             || is_char(&mut c, sty) {
             scalar_match(&mut c, s, scrut_term, scrut_at);
+            return ();
+        }
+        if text_scrutinee(&mut c, sty) {
+            text_match(&mut c, s, scrut_at);
             return ();
         }
     }
@@ -66617,7 +67577,13 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
         match_inferred_result(&mut c, x, scrut_at);
         return ();
     }
-    tag := rec_load(&mut c, xt, 0, 0);
+    // A typed enum is its discriminant: the value is the tag, and each arm compares the variant's
+    // discriminant word. A value C wrote that is no variant's falls through to the abort below.
+    typed := c.decls[d].repr != NO_TYPE;
+    mut tag = xt;
+    if !typed {
+        tag = rec_load(&mut c, xt, 0, 0);
+    }
     if byref == 0 {
         move_out(&mut c, val(xt, x.ty));
     }
@@ -66639,6 +67605,7 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
         mut binder = u8[];
         mut pattern = 0;
         mut union_arm = 0;
+        mut alts = u64[];
         if is(&mut c, "_") {
             advance(&mut c);
             name = copy_bytes("_");
@@ -66652,16 +67619,25 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
                 }
                 pattern = parse_type(&mut c);
             } else {
-                name = ident(&mut c);
-                // `Shape::Circle(r)` (or `module::Shape::Circle`): the variant qualified by its enum,
-                // as Rust and Swift write it. The qualifier must name the enum being matched.
-                while eat(&mut c, "::") {
-                    qualifier := name.copy();
-                    name = ident(&mut c);
-                    if is(&mut c, "::") {
-                        continue;
+                name = enum_pattern_name(&mut c, d);
+                // `A | B =>` (or `.A | .B`, `E::A | E::B`, `A(_) | B(_)`): one arm for several
+                // variants. Each alternative's index is collected here; the arm binds no payload.
+                mut after = c.pos;
+                if is(&mut c, "(") {
+                    after = matching_paren(&mut c, c.pos) + 1;
+                }
+                if is_at(&mut c, after, "|") {
+                    alts.push(find_field(&mut c, d, name));
+                    while true {
+                        if is(&mut c, "(") {
+                            enum_alternative_payload(&mut c);
+                        }
+                        if !eat(&mut c, "|") {
+                            break;
+                        }
+                        alt_name := enum_pattern_name(&mut c, d);
+                        alts.push(find_field(&mut c, d, alt_name));
                     }
-                    check_pattern_qualifier(&mut c, d, qualifier, name);
                 }
                 if is(&mut c, "{") {
                     fail(&mut c, "a record pattern needs a record value");
@@ -66709,6 +67685,25 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
         if default != 0 {
             fail(&mut c, "_ arm must be last");
         }
+        if alts.len() != 0 {
+            alt_next := enum_or_arm(&mut c, &alts, &mut seen, tag, typed, d, xt, x.ty, byref, borrowed, sslot, sty);
+            if c.terminated == 0 {
+                edge := ownership::snapshot(&c.check);
+                if have != 0 {
+                    ownership::merge(&mut exits, &edge);
+                } else {
+                    exits = edge;
+                    have = 1;
+                }
+            }
+            jump(&mut c, "jmp", end);
+            mark(&mut c, alt_next);
+            if !eat(&mut c, ",") && !(block_arm_ended(&mut c) && !is(&mut c, "}")) {
+                expect(&mut c, "}");
+                break;
+            }
+            continue;
+        }
         mut k = 0;
         if union_arm != 0 {
             args := type_args(&mut c, x.ty);
@@ -66736,14 +67731,15 @@ fn match_statement<a>(c: (&a mut C)) -> unit {
         seen.push(k);
         pty := field_type(&mut c, x.ty, k);
         mut next = label(&mut c);
-        get(&mut c, tag, "%rax");
-        o(&mut c, "cmpq $");
-        on(&mut c, k);
-        o(&mut c, ",%rax\n");
+        enum_tag_compare(&mut c, tag, typed, d, k);
         jump(&mut c, "jne", next);
         mark := c.locals.len();
         payloads := c.resources.len();
-        if byref != 0 {
+        if typed {
+            if is(&mut c, "(") {
+                fail(&mut c, "a typed enum's variants carry no payload");
+            }
+        } else if byref != 0 {
             mut b = binder;
             if eat(&mut c, "(") {
                 if !eat(&mut c, "_") {
@@ -67896,7 +68892,7 @@ pub fn source_digest<a>(data: &a [u8]) -> u8[] {
 // its element type; format 9 carries a `dyn` type's bounds; format 10 adds the SIMD vector types
 // (kind 36: the element, and the lane count in the mode). Format 15 gives every struct field its
 // visibility byte and a declaration its `@move` bit (128 of the kind byte); format 16 marks a view that
-// is `&str` (one flag after a view's slots).
+// is `&str` (one flag after a view's slots) and encodes typed C-compatible enums (dkind 7).
 const IFACE_VERSION: u64 = 16;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
@@ -69094,6 +70090,10 @@ fn iface_enc_decl<a>(c: (&a mut C), index: u64, module: &a [u8], deps: (&a mut u
         } else {
             dkind = 4;
         }
+    } else if c.decls[index].repr != NO_TYPE {
+        // A typed enum (`enum Mode: u8 { ... }`): its repr follows `share`, and each variant's
+        // discriminant travels, folded, as the variant's default text.
+        dkind = 7;
     } else if is_enum != 0 {
         dkind = 2;
     } else if c_layout != 0 {
@@ -69110,6 +70110,10 @@ fn iface_enc_decl<a>(c: (&a mut C), index: u64, module: &a [u8], deps: (&a mut u
     iface_wv(&mut body, c.decls[index].regions);
     iface_wv(&mut body, c.decls[index].transfer);
     iface_wv(&mut body, c.decls[index].share);
+    repr := c.decls[index].repr;
+    if repr != NO_TYPE {
+        iface_type(&mut c, &mut body, &mut deps, repr);
+    }
     iface_w_bounds(&mut body, &bounds);
     iface_w_reqs(&mut c, &mut body, &reqs);
     iface_wv(&mut body, count);
@@ -69133,7 +70137,13 @@ fn iface_enc_decl<a>(c: (&a mut C), index: u64, module: &a [u8], deps: (&a mut u
         df := c.fields[first + i].dflt.file;
         dlo := c.fields[first + i].dflt.lo;
         dhi := c.fields[first + i].dflt.hi;
-        if dhi == 0 {
+        if repr != NO_TYPE {
+            disc := c.decls[index].discs[i];
+            dtxt := typed_enum_disc_text(&mut c, repr, disc);
+            iface_ws(&mut body, dtxt);
+            push_bytes(&mut text, dtxt);
+            text.push(32);
+        } else if dhi == 0 {
             iface_ws(&mut body, "");
         } else {
             dtxt := pred_text(&mut c, Pred { file: df, lo: dlo, hi: dhi });
@@ -70581,6 +71591,10 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
     lifetimes := iface_rv(&mut p);
     transfer := iface_rv(&mut p);
     share := iface_rv(&mut p);
+    mut repr = NO_TYPE;
+    if kind == 7 {
+        repr = iface_r_type(&mut p, &mut c);
+    }
     bounds := iface_r_bounds(&mut p, params);
     if p.phase == 0 {
         iface_rt_indent(&mut p, "");
@@ -70592,6 +71606,8 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
             push_bytes(&mut p.rtext, " handle");
         } else if kind == 2 {
             push_bytes(&mut p.rtext, " enum");
+        } else if kind == 7 {
+            push_bytes(&mut p.rtext, " typed-enum");
         } else if kind == 1 {
             push_bytes(&mut p.rtext, " record");
         } else {
@@ -70622,7 +71638,7 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
             module: copy_bytes(module),
             name: copy_bytes(name),
             declared_at: u8[],
-            is_enum: u64((kind == 2) || (kind == 5)),
+            is_enum: u64((kind == 2) || (kind == 5) || (kind == 7)),
             is_error: u64((kind == 4) || (kind == 5)),
             opaque: u64(kind == 3),
             transfer: transfer,
@@ -70633,6 +71649,9 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
             drop: 0,
             is_copy: is_copy,
             is_move: is_move,
+            repr: repr,
+            discs: u64[],
+            dense: 0,
             regions: lifetimes,
             types: params,
             success: 0,
@@ -70652,6 +71671,8 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
         exchange(&mut c.decls[index].constraints, reqs);
     }
     mut pending_fields = Field[];
+    mut tdiscs = u64[];
+    mut tdense_count = 0;
     for i in count {
         field := iface_rs(&mut p);
         if p.phase == 0 {
@@ -70661,8 +71682,33 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
         }
         ty := iface_r_type(&mut p, &mut c);
         pred := iface_rs(&mut p);
-        dflt := iface_rs(&mut p);
+        mut dflt = iface_rs(&mut p);
         fvis := iface_r1(&mut p);
+        if kind == 7 {
+            // A typed enum's discriminant, folded by the writer: a decimal, `-` first when negative.
+            mut value = 0;
+            mut negative = false;
+            for j in dflt.len() {
+                ch := u64(dflt[j]);
+                if (j == 0) && (ch == 45) {
+                    negative = true;
+                } else if (ch < 48) || (57 < ch) {
+                    iface_bad(&mut p, "carries a typed enum discriminant that is not a number");
+                } else {
+                    value = wrapping_add(wrapping_mul(value, 10), ch - 48);
+                }
+            }
+            if negative {
+                value = wrapping_sub(0, value);
+            }
+            if value == i {
+                tdense_count += 1;
+            }
+            tdiscs.push(value);
+            if p.phase != 0 {
+                dflt = u8[];
+            }
+        }
         if p.phase == 0 {
             if fvis != 0 {
                 iface_rt_indent(&mut p, "  fvis ");
@@ -70723,6 +71769,16 @@ fn iface_rec_type<a>(c: (&a mut C), p: (&a mut IR)) -> unit {
         }
         exchange(&mut c.decls[index].first, first);
         exchange(&mut c.decls[index].count, count);
+    }
+    if (kind == 7) && (p.phase != 0) {
+        mut at = index;
+        if p.phase == 1 {
+            at = c.decls.len() - 1;
+        }
+        // The repr is a type read again in the definition phase, where every type resolves.
+        exchange(&mut c.decls[at].repr, repr);
+        exchange(&mut c.decls[at].discs, tdiscs);
+        exchange(&mut c.decls[at].dense, u64(tdense_count == count));
     }
     return ();
 }
@@ -71551,6 +72607,9 @@ fn iface_rec_env<a>(c: (&a mut C), p: (&a mut IR), home: &a [u8]) -> unit {
                     drop: 0,
                     is_copy: 0,
                     is_move: 0,
+                    repr: NO_TYPE,
+                    discs: u64[],
+                    dense: 0,
                     regions: 0,
                     types: 0,
                     success: 0,

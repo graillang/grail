@@ -22869,5 +22869,229 @@
     "reject": true,
     "diagnostic": "use of moved",
     "note": "a left side `??` consumed cannot be read again"
+  },
+  {
+    "name": "v04-enum-typed-basics",
+    "source": "enum Mode: u8 { Opaque = 0, Alpha = 1, Blend = 7, Last }\nenum Sig: i8 { Neg = -2, Zero = 0, Pos }\nenum Color { Red, Green, Blue }\nstruct P { m: Mode, x: u32, s: Sig }\nfn name(m: Mode) -> u64 {\n    match m {\n        .Opaque => { return 10; },\n        Mode::Alpha => { return 11; },\n        Blend | .Last => { return 12; }\n    }\n}\nfn pick(c: Color) -> Color {\n    match c {\n        .Red | Color::Green => { return .Blue; },\n        .Blue => { return Color::Red; }\n    }\n}\nfn main() {\n    m := Mode::Blend;\n    println(name(m));\n    println(name(.Opaque));\n    k: Mode = .Last;\n    println(name(k));\n    println(k == .Last);\n    println(.Alpha == k);\n    println(m != Mode::Blend);\n    p := P { m: .Alpha, x: 5, s: .Neg };\n    println(name(p.m));\n    println(p.s == Sig::Neg);\n    q := p;\n    println(q.x + p.x);\n    println(size_of<P>());\n    c := pick(.Green);\n    match c {\n        .Blue => println(1),\n        _ => println(2),\n    }\n    mut v = Mode[];\n    v.push(.Blend);\n    v.push(Mode::Opaque);\n    println(name(v[0]) + name(v[1]));\n    o: Mode? = .Alpha;\n    match o {\n        .Some(x) => println(name(x)),\n        .None => println(0),\n    }\n}\n",
+    "stdout": "12\n10\n12\ntrue\nfalse\nfalse\n11\ntrue\n10\n12\n1\n22\n11\n",
+    "note": "`enum Mode: u8 { Opaque = 0, ... }` (grail-0.4.0-spec.md, 3): a scalar holding its discriminant - implicit discriminants count on from the previous one, a record lays it out at its repr's width, it is Copy, `==` compares the words and `match` compares each arm's discriminant"
+  },
+  {
+    "name": "v04-enum-typed-casts",
+    "source": "enum Mode: u8 { Opaque = 0, Alpha = 1, Blend = 200 }\nenum Sig: i16 { Neg = -300, Zero = 0, Pos }\nenum Big: u64 { Top = 18446744073709551615, Small = 3 }\nimpl Mode {\n    fn code(self) -> u64 { return self.u64() * 2; }\n}\nfn main() {\n    m := Mode::Blend;\n    println(m.u8());\n    println(m.u32() + 1);\n    println(m.i32());\n    println(m.wrap_i8());\n    s := Sig::Neg;\n    println(s.i16());\n    println(s.i64());\n    println(s.wrap_u16());\n    println(Sig::Pos.u8());\n    println(m.code());\n    r := &m;\n    println(r.u16());\n    println(Big::Top.u64());\n    println(Big::Small == .Small);\n}\n",
+    "stdout": "200\n201\n200\n-56\n-300\n-300\n65236\n1\n400\n200\n18446744073709551615\ntrue\n",
+    "note": "`.u8()`, `.i32()`, `.wrap_i8()` and the other postfix scalar casts convert a typed enum as its repr: a signed repr's negative discriminant is negative"
+  },
+  {
+    "name": "v04-enum-typed-c-struct-ffi",
+    "source": "enum Mode: u8 { Opaque = 0, Alpha = 1, Blend = 200 }\nenum Sig: i16 { Neg = -300, Zero = 0, Pos }\n@c struct Px { tag: u8, mode: Mode, w: u16, sig: Sig, big: u64 }\nextern \"C\" fn echo_raw(raw: u8) -> u8 { return raw; }\nextern \"C\" as \"echo_raw\" fn to_mode(raw: u8) -> Mode;\nextern \"C\" fn mode_code(m: Mode) -> u32 { return m.u32() + 1; }\nextern \"C\" fn sig_code(s: Sig) -> i64 { return s.i64(); }\nextern \"C\" fn px_mode(p: Px) -> Mode { return p.mode; }\nfn name(m: Mode) -> u64 {\n    match m {\n        .Opaque => { return 10; },\n        .Alpha => { return 11; },\n        .Blend => { return 12; }\n    }\n}\nfn main() {\n    println(size_of<Px>());\n    println(offset_of<Px>(w));\n    println(offset_of<Px>(sig));\n    p := Px { tag: 1, mode: .Blend, w: 7, sig: .Neg, big: 9 };\n    println(name(p.mode));\n    println(p.sig.i16());\n    unsafe {\n        println(name(px_mode(p)));\n        println(mode_code(.Blend));\n        println(sig_code(Sig::Neg));\n        println(name(to_mode(1)));\n    }\n}\n",
+    "stdout": "16\n2\n4\n12\n-300\n12\n201\n-300\n11\n",
+    "note": "a typed enum is a C enum of its repr: a `@c struct` field at the repr's width and alignment, and an `extern \"C\"` parameter or result that crosses as the integer"
+  },
+  {
+    "name": "v04-enum-typed-invalid-value-aborts",
+    "source": "enum Mode: u8 { Opaque = 0, Alpha = 1, Blend = 200 }\nextern \"C\" fn echo_raw(raw: u8) -> u8 { return raw; }\nextern \"C\" as \"echo_raw\" fn to_mode(raw: u8) -> Mode;\nfn name(m: Mode) -> u64 {\n    match m {\n        .Opaque => { return 10; },\n        .Alpha => { return 11; },\n        .Blend => { return 12; }\n    }\n}\nfn main() {\n    unsafe {\n        println(name(to_mode(200)));\n        println(name(to_mode(5)));\n    }\n}\n",
+    "stdout": "12\n",
+    "signal": "SIGABRT",
+    "note": "a value C hands back that is no variant's discriminant reaches no arm of an exhaustive `match`: it aborts"
+  },
+  {
+    "name": "v04-enum-typed-repr-not-integer",
+    "source": "enum E: f64 { A }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a typed enum's representation is an integer type"
+  },
+  {
+    "name": "v04-enum-typed-payload-refused",
+    "source": "enum E: u8 { A(u64), B }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a typed enum's variants carry no payload"
+  },
+  {
+    "name": "v04-enum-discriminant-needs-repr",
+    "source": "enum E { A = 1, B }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "`= N` sets a discriminant, which needs an integer representation"
+  },
+  {
+    "name": "v04-enum-discriminant-out-of-range",
+    "source": "enum E: u8 { A = 256 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "discriminant 256 of `A` is out of range for `u8`"
+  },
+  {
+    "name": "v04-enum-discriminant-negative-unsigned",
+    "source": "enum E: u8 { A = -1 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "discriminant -1 of `A` is out of range for `u8`"
+  },
+  {
+    "name": "v04-enum-discriminant-signed-range",
+    "source": "enum E: i8 { A = -129 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "discriminant -129 of `A` is out of range for `i8`"
+  },
+  {
+    "name": "v04-enum-discriminant-duplicate",
+    "source": "enum E: u8 { A = 1, B = 1 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "duplicate discriminant: `B` and `A` are both 1"
+  },
+  {
+    "name": "v04-enum-discriminant-implicit-overflow",
+    "source": "enum E: u8 { A = 255, B }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "discriminant 256 of `B` is out of range for `u8`"
+  },
+  {
+    "name": "v04-enum-typed-no-type-parameters",
+    "source": "enum M<T>: u8 { A }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a typed enum takes no type or lifetime parameters"
+  },
+  {
+    "name": "v04-enum-typed-pattern-payload-refused",
+    "source": "enum M: u8 { A, B }\nfn f(m: M) -> u64 {\n    match m {\n        A(x) => { return 1; },\n        _ => { return 0; }\n    }\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a typed enum's variants carry no payload"
+  },
+  {
+    "name": "v04-enum-typed-move-rejects-reuse",
+    "source": "@move enum M: u8 { A, B }\nfn take(m: M) -> u64 { return 0; }\nfn main() {\n    m := M::A;\n    take(m);\n    take(m);\n}\n",
+    "reject": true,
+    "diagnostic": "use of moved"
+  },
+  {
+    "name": "v04-enum-dot-shorthand-uninferable",
+    "source": "enum C { Red }\nfn main() {\n    x := .Red;\n}\n",
+    "reject": true,
+    "diagnostic": "cannot infer the enum for `.Red`"
+  },
+  {
+    "name": "v04-enum-dot-shorthand-unknown-variant",
+    "source": "enum M: u8 { A }\nfn main() {\n    m: M = .B;\n}\n",
+    "reject": true,
+    "diagnostic": "`M` has no variant `B`"
+  },
+  {
+    "name": "v04-enum-dot-shorthand",
+    "source": "enum Color { Red, Green, Blue }\nenum Shape { Circle(u64), Square(u64), Dot }\nenum Wrap { W(Color) }\nstruct Holder { c: Color, s: Shape }\nfn code(c: Color) -> u64 {\n    match c {\n        .Red => { return 1; },\n        .Green => { return 2; },\n        .Blue => { return 3; }\n    }\n}\nfn area(s: &Shape) -> u64 {\n    match s {\n        .Circle(r) => { return r * 3; },\n        .Square(_) | .Dot => { return 0; }\n    }\n}\nfn pick(n: u64) -> Color {\n    if n == 0 {\n        return .Red;\n    }\n    return .Blue;\n}\nfn opt(n: u64) -> Color? {\n    if n == 0 {\n        return .None;\n    }\n    if n == 1 {\n        return .Green;\n    }\n    return .Some(.Blue);\n}\nfn main() {\n    mut c: Color = .Red;\n    c = .Green;\n    println(code(c));\n    w := Wrap::W(.Blue);\n    match w {\n        .W(x) => println(code(x)),\n    }\n    h := Holder { c: .Blue, s: .Circle(4) };\n    println(code(h.c) + area(&h.s));\n    s: Shape = .Square(2);\n    println(area(&s));\n    v: Color = loop {\n        break .Green;\n    };\n    println(code(v));\n    k: Color = if c == .Green { .Red } else { .Blue };\n    println(code(k));\n    m: Color = match code(k) {\n        1 => .Green,\n        _ => .Red,\n    };\n    println(code(m));\n    println(code(pick(0)) + code(pick(1)));\n    match opt(0) {\n        .Some(x) => println(code(x)),\n        .None => println(0),\n    }\n    println(code(opt(1)!) + code(opt(2)!));\n    mut cs = Color[];\n    cs.push(.Green);\n    println(code(cs[0]));\n    println(c != .Red && .Green == c);\n}\n",
+    "stdout": "2\n3\n15\n0\n2\n1\n2\n4\n0\n5\n2\ntrue\n",
+    "note": "`.Variant` / `.Variant(x)` where the enum is expected: an assignment, a binding's type, a record field, a variant payload, a call argument, `return`, `break` and `if`/`match` values, `T?` (wrapped in Some, or `.Some(x)` / `.None`), match arms, and both sides of `==` / `!=`"
+  },
+  {
+    "name": "v04-enum-typed-interface-round-trip",
+    "files": [
+      "tests/interfaces/v04_enums_user.grl"
+    ],
+    "modules": [
+      "tests/interfaces/v04_enums.grl"
+    ],
+    "interfaces": true,
+    "stdout": "5\n4\n-300\ntrue\n1\n4\n5\n5\n8\n",
+    "note": "a typed enum's repr and folded discriminants cross the interface (format 16, dkind 7): the importer matches, compares, casts and lays it out in a `@c struct` exactly as from source"
+  },
+  {
+    "name": "v04-match-or-patterns",
+    "source": "struct D { n: u64 }\nimpl Drop for D {\n    fn drop(self: &mut D) { println(self.n); }\n}\nenum E { A(D), B(string), C, X(u64) }\nfn f(e: E) -> u64 {\n    match e {\n        E::A(_) | .B(_) => { return 1; },\n        C | X(_) => { return 2; }\n    }\n}\nfn g(e: &E) -> u64 {\n    match e {\n        .A(_) | .C => { return 10; },\n        _ => { return 20; }\n    }\n}\nfn main() {\n    println(f(E::A(D { n: 7 })));\n    println(f(E::B(\"s\".text())));\n    println(f(E::C));\n    e := E::A(D { n: 8 });\n    println(g(&e));\n    println(g(&E::X(1)));\n    println(9);\n}\n",
+    "stdout": "7\n1\n1\n2\n10\n20\n9\n8\n",
+    "note": "`A | B =>`, `E::A | .B(_) =>`: one arm for several variants; a by-value scrutinee is dropped entering the arm, as for `_`, and through a reference nothing moves"
+  },
+  {
+    "name": "v04-match-or-pattern-duplicate",
+    "source": "enum E { A, B }\nfn f(e: E) -> u64 {\n    match e {\n        A | A => { return 1; },\n        B => { return 2; }\n    }\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "duplicate match arm"
+  },
+  {
+    "name": "v04-match-or-pattern-exhaustiveness",
+    "source": "enum E { A, B, C }\nfn f(e: E) -> u64 {\n    match e {\n        A | B => { return 1; }\n    }\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "non-exhaustive match: `C` is not covered"
+  },
+  {
+    "name": "v04-match-or-pattern-binding-refused",
+    "source": "enum S { A(u64), B(u64) }\nfn f(s: S) -> u64 {\n    match s {\n        A(x) | B(x) => { return x; }\n    }\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "an arm with several variants (`A(_) | B(_) =>`) binds no payload"
+  },
+  {
+    "name": "v04-match-text-and-bytes",
+    "source": "fn cmd(s: &string) -> u64 {\n    match s {\n        \"quit\" | \"exit\" => { return 1; },\n        \"help\" => { return 2; },\n        other if other.len() > 5 => { return 3; },\n        _ => { return 0; }\n    }\n}\nfn owned(s: string) -> u64 {\n    match s {\n        \"a\" => { return 1; },\n        _ => { return 9; }\n    }\n}\nfn bytes(b: &[u8]) -> u64 {\n    match b {\n        b\"GET\" => { return 1; },\n        b\"PUT\" | b\"POST\" => { return 2; },\n        _ => { return 0; }\n    }\n}\nfn vecb(v: u8[]) -> u64 {\n    match v {\n        b\"xy\" => { return 7; },\n        _ => { return 8; }\n    }\n}\nfn main() {\n    println(cmd(&\"quit\"));\n    println(cmd(&\"exit\".text()));\n    println(cmd(&\"help\"));\n    println(cmd(&\"longer word\"));\n    println(cmd(&\"x\"));\n    t := \"a\".text();\n    println(owned(t));\n    println(owned(\"b\".text()));\n    s := \"hello\".text();\n    match s {\n        \"hello\" => println(5),\n        _ => println(6),\n    }\n    println(s);\n    x := b\"PUT\";\n    println(bytes(x));\n    println(bytes(b\"GET\"));\n    println(bytes(b\"no\"));\n    mut v = u8[];\n    v.push(120);\n    v.push(121);\n    println(vecb(v));\n    mut w = u8[];\n    println(vecb(w));\n}\n",
+    "stdout": "1\n1\n2\n3\n0\n1\n9\n5\nhello\n2\n1\n0\n7\n8\n",
+    "note": "`match` on a `string` takes string literals, on bytes (`u8[]`, `[u8]`) byte-string literals: `|` alternatives, `if` guards and a catch-all name; the scrutinee is read, not consumed"
+  },
+  {
+    "name": "v04-match-text-needs-catch-all",
+    "source": "fn f(s: string) -> u64 {\n    match s {\n        \"a\" => { return 1; }\n    }\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "non-exhaustive match: text needs a `_` arm"
+  },
+  {
+    "name": "v04-match-text-duplicate-pattern",
+    "source": "fn f(s: string) -> u64 {\n    match s {\n        \"a\" | \"b\" => { return 1; },\n        \"a\" => { return 2; },\n        _ => { return 0; }\n    }\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "duplicate match pattern"
+  },
+  {
+    "name": "v04-match-bytes-refuse-text-literal",
+    "source": "fn f(s: u8[]) -> u64 {\n    match s {\n        \"a\" => { return 1; },\n        _ => { return 0; }\n    }\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a byte match's patterns are byte-string literals"
+  },
+  {
+    "name": "v04-match-text-refuse-mixing",
+    "source": "fn f(s: &[u8]) -> u64 {\n    match s {\n        \"a\" => { return 1; },\n        b\"b\" => { return 2; },\n        _ => { return 0; }\n    }\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "one match does not mix them"
+  },
+  {
+    "name": "v04-init-fill",
+    "source": "enum Mode: u8 { Opaque = 0, Alpha = 1 }\nstruct In { a: u32, b: bool }\nstruct Cfg {\n    x: u64,\n    y: u64 = 7,\n    name: string,\n    tags: u64[],\n    inner: In,\n    m: Mode,\n    o: u64?,\n    f: f64,\n    arr: [3]u8,\n    pair: (u64, bool)\n}\nstruct Gen<T> { v: T, n: u64 }\nstruct Legacy { a: u64, b: u64 = 5 }\nfn main() {\n    c := Cfg { x: 1, .. };\n    println(c.x + c.y);\n    println(c.name.len());\n    println(c.tags.len());\n    println(c.inner.a);\n    println(c.inner.b);\n    println(c.m == .Opaque);\n    println(c.o.is_none());\n    println(c.f);\n    println(c.arr[2]);\n    println(c.pair.0);\n    d := Cfg { name: \"hi\".text(), m: .Alpha, .. };\n    println(d.name);\n    println(d.m.u8());\n    e := In { .. };\n    println(e.a);\n    g := Gen<u64> { n: 3, .. };\n    println(g.v + g.n);\n    l := Legacy { a: 1 };\n    println(l.a + l.b);\n}\n",
+    "stdout": "8\n0\n0\n0\nfalse\ntrue\ntrue\n0\n0\n0\nhi\n1\n0\n3\n6\n",
+    "note": "`Foo { x: 1, .. }` fills each omitted field with its declared default, else Default or the zero value of plain data - recursively for a nested struct, the discriminant-0 variant of a typed enum, None, an empty string or vector; a declared default still fills a field without `..`"
+  },
+  {
+    "name": "v04-init-fill-not-a-base",
+    "source": "struct P { x: u64, y: u64 }\nfn main() {\n    p := P { x: 1, y: 2 };\n    q := P { x: 3, ..p };\n}\n",
+    "reject": true,
+    "diagnostic": "write `base with { field: value }`"
+  },
+  {
+    "name": "v04-init-fill-reference-refused",
+    "source": "struct P<a> { x: u64, r: &a u64 }\nfn main() {\n    p := P { x: 1, .. };\n}\n",
+    "reject": true,
+    "diagnostic": "`..` cannot fill the field `r` of `P`: a reference has no default value"
+  },
+  {
+    "name": "v04-init-fill-handle-refused",
+    "source": "handle H;\nstruct P { x: u64, h: H }\nfn main() {\n    p := P { x: 1, .. };\n}\n",
+    "reject": true,
+    "diagnostic": "`..` cannot fill the field `h` of `P`: a handle has no default value"
+  },
+  {
+    "name": "v04-init-fill-closure-refused",
+    "source": "struct P { x: u64, f: Fn(u64) -> u64 }\nfn main() {\n    p := P { x: 1, .. };\n}\n",
+    "reject": true,
+    "diagnostic": "a function or closure has no default value"
+  },
+  {
+    "name": "v04-init-without-fill-omits",
+    "source": "struct P { x: u64, y: u64 }\nfn main() {\n    p := P { x: 1 };\n}\n",
+    "reject": true,
+    "diagnostic": "record construction omits fields",
+    "note": "without `..` a field with no declared default must be written"
+  },
+  {
+    "name": "v04-init-fill-private-field-refused",
+    "files": [
+      "tests/interfaces/v04_init_private_user.grl"
+    ],
+    "modules": [
+      "tests/interfaces/v04_init_private.grl"
+    ],
+    "reject": true,
+    "diagnostic": "`..` cannot fill the private field `secret` of `Cfg` from another module",
+    "note": "`..` fills only fields the literal could have written: another module's private field is refused, even with a declared default (grail-0.4.0-spec.md, 1.5)"
   }
 ]
