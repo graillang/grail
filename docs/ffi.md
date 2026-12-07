@@ -47,19 +47,19 @@ a module that binds a C++ shim states the C runtime the shim expects this way
 | `&mut [u8]` (parameter) | `uint8_t *, size_t` | two: pointer then length |
 | `CStr` | `const char *` (NUL-terminated) | one 64-bit pointer |
 | `CPtr` / `CMutPtr` | `const void *` / `void *` | one 64-bit pointer |
-| `&r` / `&mut r` with `cptr`/`cptr_mut` (`r` an extern record) | `const R *` / `R *` | one 64-bit pointer |
+| `r.cptr()` / `r.cptr_mut()` (`r` an `@c struct`) | `const R *` / `R *` | one 64-bit pointer |
 | `handle H` | an opaque C token (`uint64_t` by convention) | one 64-bit word |
 | `cfn(P...) -> R` | `R (*)(P...)` | one 64-bit code address |
-| `&mut H` (parameter, `H` a `handle`, `CPtr`, `CMutPtr` or an extern record) | `H *` / `void **` / `R *`: storage the callee writes | one 64-bit pointer |
-| `extern "C" record R` (parameter) | `R *`, the address of the struct's fields | one 64-bit pointer |
-| `extern "C" record R` (result) | `R`, returned by value per the target ABI | registers or a hidden result pointer |
-| `unit` (result only) | `void` | result register ignored |
+| `&mut H` (parameter, `H` a `handle`, `CPtr`, `CMutPtr` or an `@c struct`) | `H *` / `void **` / `R *`: storage the callee writes | one 64-bit pointer |
+| `@c struct R` (parameter) | `R *`, the address of the struct's fields | one 64-bit pointer |
+| `@c struct R` (result) | `R`, returned by value per the target ABI | registers or a hidden result pointer |
+| `()` (result only) | `void` | result register ignored |
 
 Results may be any of the scalar types above, `CStr`, `CPtr`/`CMutPtr`, a `handle`, a `cfn`, or an
-extern record by value. A view is never a result, because C cannot produce a Grail view record; a
+`@c struct` by value. A view is never a result, because C cannot produce a Grail view record; a
 C function that fills a buffer returns a length or status instead, and the Grail side re-slices.
 
-Anything else — `string`, any other reference shape, plain (non-`extern "C"`) records, closures —
+Anything else — `string`, any other reference shape, plain (non-`@c`) structs, closures —
 is rejected with a diagnostic. The remaining gaps are listed under Limits.
 
 ### Bare data pointers
@@ -67,50 +67,50 @@ is rejected with a diagnostic. The remaining gaps are listed under Limits.
 Many C APIs take a buffer as a lone pointer, with its size implied or passed elsewhere (keys,
 nonces and output buffers in libsodium, `pData` in Vulkan create-info structs). `CPtr` is a
 `const void *` and `CMutPtr` a `void *`; both are one word and may be parameters, results and
-extern-record fields:
+`@c struct` fields:
 
 ```grail
 extern "C" lib "sodium" fn crypto_hash_sha256(out: CMutPtr, input: &[u8]) -> i32;
 
 fn digest<a>(input: &a [u8]) -> u8[] {
-    mut out = u8[];
+    mut out := u8[];
     for i in 32 {
         out.push(0);
     }
     unsafe {
-        crypto_hash_sha256(cptr_mut(&mut out), input);
+        crypto_hash_sha256(out.cptr_mut(), input);
     }
     return out;
 }
 ```
 
-- `unsafe cptr(bytes)` takes the data pointer of a byte sequence or view; `unsafe cptr_mut(&mut
-  bytes)` requires write access (a mutable sequence or `&mut [u8]`), and C's writes are visible
-  in the Grail bytes afterwards. `cnull()` is the null pointer, for optional parameters.
-- Both are `unsafe` for the same reason as `cstr`: the pointer carries no length, so C may read or
+- `unsafe bytes.cptr()` takes the data pointer of a byte sequence or view; `unsafe
+  bytes.cptr_mut()` requires write access (a mutable sequence or `&mut [u8]`), and C's writes are visible
+  in the Grail bytes afterwards. `CPtr::null()` / `CMutPtr::null()` is the null pointer, for optional parameters.
+- Both are `unsafe` for the same reason as `.cstr()`: the pointer carries no length, so C may read or
   write past the bytes, and nothing stops C from keeping it after the call. The Grail side stays
   responsible for passing a buffer of the size C expects.
 - The bytes stay owned by Grail, and the pointer is a borrow of them for as long as it is live. That
-  is the same rule as for a record address (see "Pointer lifetimes" below), so `cptr(&b)` kept in a
+  is the same rule as for a record address (see "Pointer lifetimes" below), so `b.cptr()` kept in a
   binding forbids `b.push(...)` until the pointer's last use.
 
 ### Records by pointer
 
 A C struct that *points at* another struct — `VkInstanceCreateInfo::pApplicationInfo`,
 `VkRenderPassCreateInfo::pAttachments`, `VkPresentInfoKHR::pSwapchains` — needs the address of an
-`extern "C"` record Grail owns. `cptr(&r)` is that address as a `CPtr`, and `cptr_mut(&mut r)` the
+`@c struct` Grail owns. `r.cptr()` is that address as a `CPtr`, and `r.cptr_mut()` the
 same address as a `CMutPtr`:
 
 ```grail
-extern "C" record AppInfo { api_version: u32, flags: u32 }
-extern "C" record CreateInfo { s_type: u32, pad: u32, p_app: CPtr, p_names: CPtr, count: u32 }
+@c struct AppInfo { api_version: u32, flags: u32 }
+@c struct CreateInfo { s_type: u32, pad: u32, p_app: CPtr, p_names: CPtr, count: u32 }
 extern "C" lib "shim.o" fn c_create_info(info: CreateInfo) -> i64;
 
 fn main() -> u64 {
-    mut app = AppInfo { api_version: 5, flags: 0 };
-    mut info = CreateInfo { s_type: 1, pad: 0, p_app: cnull(), p_names: cnull(), count: 7 };
+    mut app := AppInfo { api_version: 5, flags: 0 };
+    mut info := CreateInfo { s_type: 1, pad: 0, p_app: CPtr::null(), p_names: CPtr::null(), count: 7 };
     unsafe {
-        info.p_app = cptr(&app);
+        info.p_app = app.cptr();
     }
     mut created: i64 = 0;
     unsafe {
@@ -122,16 +122,16 @@ fn main() -> u64 {
 ```
 
 - The pointer is the address of the record's *own fields* — the pointer a record *parameter* already
-  is — so `cptr(&r)` and passing `r` itself reach the same bytes. One pointer type does not replace
+  is — so `r.cptr()` and passing `r` itself reach the same bytes. One pointer type does not replace
   the other: a record parameter stays the way to pass a struct to a call, and `cptr` is the way to
   *name* its address when it has to be stored in a field, kept in a binding or compared.
-- Only an `extern "C"` record has a C layout to point at. `cptr(&plain_record)` is refused with
-  `cptr takes the address of an extern "C" record; a Grail record has no C layout`.
-- The record must be a name: `cptr(&AppInfo { ... })` is refused with `cptr needs a named record:
-  the address of a temporary would not outlive the pointer`, because a temporary's storage is a
+- Only an `@c struct` has a C layout to point at. `plain_record.cptr()` is refused with
+  ``cptr takes the address of an `@c struct`; a Grail record has no C layout``.
+- The record must be named storage: `AppInfo { ... }.cptr()` is refused with `x.cptr() needs named
+  storage: the address of a temporary would not outlive the pointer`, because a temporary's storage is a
   binding nobody can see and its lifetime would be a guess the caller cannot check.
 - The pointer is a borrow of the record, held for as long as the pointer is live (see "Pointer
-  lifetimes" below). Within one call, `c_two(cptr(&r), cptr_mut(&mut r))` fails with `the value
+  lifetimes" below). Within one call, `c_two(r.cptr(), r.cptr_mut())` fails with `the value
   handed to C as a writable pointer is already borrowed in this expression`, and the
   read-only-then-writable order with `the value handed to C as a read-only pointer is already
   mutably borrowed in this expression`. `cptr_mut` also requires a mutable place, as `cptr_mut` of a
@@ -140,19 +140,19 @@ fn main() -> u64 {
   does with it is unchecked. Grail keeps ownership of the record and frees it at the end of the
   Grail scope, so C must not free it or keep it past the call.
 - A field of an embedded record is interior storage, and its address is the `R *` a nested struct
-  member has in C: `cptr(&pairs.first)` where `pairs` is a record of `RefPair` fields points into
+  member has in C: `pairs.first.cptr()` where `pairs` is a record of `RefPair` fields points into
   `pairs` at that element's offset. An array of structs is therefore a record of embedded records
   and needs no separate array type — the record's address *is* the array.
 
 ### Pointer lifetimes
 
-A `CPtr`/`CMutPtr` made by `cptr`/`cptr_mut` from Grail storage (a named `extern "C"` record, a
+A `CPtr`/`CMutPtr` made by `cptr`/`cptr_mut` from Grail storage (a named `@c struct`, a
 field of one, a byte sequence or a view) holds the same loan a reference to that storage would. It
 is checked with the ordinary ownership machinery and not with a separate one: the pointer value is a
 holder of the loan, and the loan follows the pointer wherever the pointer goes.
 
-- **Where the pointer lives.** It may live in a binding (`p := cptr(&r)`), in a copy of one
-  (`q := p`), in a record field (`info.p_app = cptr(&app)`, or a field of a record literal), in a
+- **Where the pointer lives.** It may live in a binding (`p := r.cptr()`), in a copy of one
+  (`q := p`), in a record field (`info.p_app = app.cptr()`, or a field of a record literal), in a
   value read back out of that field, in a record the field's record was moved into, and in a
   closure that captured it. The borrow lasts until the last use of whichever of these is used last.
   Last use is what a reference has too: a pointer nobody reads again does not hold anything.
@@ -180,7 +180,7 @@ holder of the loan, and the loan follows the pointer wherever the pointer goes.
   cannot return a C pointer to `app`: the pointer would outlive it (made by cptr at line 3)
   ```
 
-  A pointer into a borrowed parameter (`cptr(app)` for `app: &AppInfo`, `cptr(bytes)` for a view)
+  A pointer into a borrowed parameter (`app.cptr()` for `app: &AppInfo`, `bytes.cptr()` for a view)
   carries the parameter's lifetime. It may live in locals for the whole call but may not be
   returned, because `CPtr` has no lifetime parameter to carry it out.
 - **Grail calls are assumed to pass pointers on.** A Grail function's `CPtr` parameter is a plain
@@ -211,13 +211,13 @@ mutably borrowed elsewhere in the same expression.
 
 ### C strings
 
-`CStr` is a one-word `const char *`. It is produced by `unsafe cstr(value)` where `value`
+`CStr` is a one-word `const char *`. It is produced by `unsafe value.cstr()` where `value`
 is a byte sequence or view whose last byte is NUL: the cast is zero-copy and checks the
-terminator at runtime (a non-terminated sequence aborts). It is `unsafe` because the
-pointer has no lifetime tracking across the call: C may keep it, and the bytes stay owned
-by Grail.
+terminator at runtime (a non-terminated sequence aborts); on a literal the terminator is checked
+at compile time (`"name\0".cstr()`). It is `unsafe` because the pointer has no lifetime tracking
+across the call: C may keep it, and the bytes stay owned by Grail.
 
-`unsafe cstr_bytes(s)` goes the other way: it copies the bytes of a C string - one C returned
+`unsafe s.to_bytes()` goes the other way: it copies the bytes of a C string - one C returned
 (`SDL_GetError()`), or one Grail made - into a fresh `u8[]`, up to the NUL. A null `CStr` reads as
 empty. It is `unsafe` because only C knows the string is terminated and alive for the copy; the
 result is ordinary Grail bytes with no tie to C memory.
@@ -225,32 +225,31 @@ result is ordinary Grail bytes with no tie to C memory.
 ### C arrays
 
 A C array is reached in one of two ways, and neither is pointer arithmetic: Grail code only ever
-holds a vector with its own length and bounds checks.
+holds an array or vector with its own length and bounds checks.
 
-**Inline in a record**: a field `f: [T; N]` is N elements of `T` laid out in place, exactly as the C
-member `T f[N]` (size N * size of T, alignment of T). Grail code reads the field whole, as a fresh
-vector of N elements (`T[]`; `[u8; N]` reads as the byte sequence `u8[]`), and assigns it whole
-from a vector of exactly N elements - any other length aborts, since C reads all N:
+**Inline in a record**: a field `f: [N]T` is N elements of `T` laid out in place, exactly as the C
+member `T f[N]` (size N * size of T, alignment of T). It is a fixed-size array: indexed in place
+(`r.f[i]`, bounds-checked against N), borrowed as a slice (`&r.f` is a `&[T]` of N elements),
+copied out whole (`v := r.f`) and assigned whole from another `[N]T` (`r.f = v`, or a literal
+`[0; N]`):
 
 ```grl
-extern "C" record PhysicalDeviceProperties { api_version: u32, device_type: u32, device_name: [u8; 256] }
+@c struct PhysicalDeviceProperties { api_version: u32, device_type: u32, device_name: [256]u8 }
 
 name := props.device_name;        // 256 bytes, copied out
-props.device_name = renamed;      // renamed.len() must be 256
-println(props.device_name[0]);    // a chained read indexes the copy
+props.device_name = renamed;      // renamed is a [256]u8
+println(props.device_name[0]);    // indexed in place
 ```
 
-An element may be an integer, `f32`/`f64`, a `handle`, `CStr`, `CPtr` or an `extern "C"` record. There
-is no reference into the inline array (`&r.f` is rejected): a reference would let code reach past
-its N elements, which is exactly what C arrays get wrong.
+An element may be an integer, `f32`/`f64`, a `handle`, `CStr`, `CPtr` or an `@c struct`.
 
-**Handed out by pointer and length**: `unsafe cslice(T, p, n)` copies the `n` elements of `T` at the
+**Handed out by pointer and length**: `unsafe p.to_vec<T>(n)` copies the `n` elements of `T` at the
 `CPtr` `p` - an array C returned along with its count - into a `T[]`:
 
 ```grl
-names := cslice(CStr, SDL_Vulkan_GetInstanceExtensions(count), u64(count.value));
+names := SDL_Vulkan_GetInstanceExtensions(count).to_vec<CStr>(count.value.u64());
 for i in names.len() {
-    println(cstr_bytes(names[i]).text());
+    println(names[i].to_bytes().text());
 }
 ```
 
@@ -259,7 +258,7 @@ vector is Grail's.
 
 Verified by `tests/ffi/c_arrays.grl` on every target: C fills a record of byte, `u32`, `f32`,
 `i8` and record arrays, Grail reads each back and assigns one, and C sums what it then sees; and
-the string, integer and record arrays C hands out are copied with `cslice`.
+the string, integer and record arrays C hands out are copied with `.to_vec<T>(n)`.
 
 ### Callbacks and function pointers
 
@@ -309,18 +308,18 @@ extern "C" fn c_apply(callback: cfn(i64) -> i64, value: i64) -> i64;
 ### C-layout records
 
 ```grl
-extern "C" record Mixed { a: i32, b: i16, c: i8, d: i64 }
+@c struct Mixed { a: i32, b: i16, c: i8, d: i64 }
 
 extern "C" fn c_mixed_fill(m: Mixed, d: i64) -> i64;
 ```
 
-`extern "C" record` matches a C `struct` exactly:
+`@c struct` matches a C `struct` exactly:
 
 - fields are laid out with C rules — natural alignment, padding between fields, and tail
   padding up to the record alignment — so `offsetof` agrees with the C compiler
   (`a: i32, b: i16, c: i8, d: i64` is `0, 4, 6, 8`, size 16, alignment 8);
 - a field may be an 8/16/32/64-bit integer, an `f32`/`f64`, a `handle`, a `CStr`, an inline C
-  array `[T; N]` (see C arrays above) or another `extern "C" record`, which is embedded by value: its bytes sit at the field's C offset with
+  array `[N]T` (see C arrays above) or another `@c struct`, which is embedded by value: its bytes sit at the field's C offset with
   its own alignment and size, exactly like a C struct member. Anything else (an ordinary Grail
   record, a `string`, a view) is rejected, because those values are pointers and embedding one
   would store the pointer, not the bytes;
@@ -343,12 +342,12 @@ fields Grail reads back, and checks its own `offsetof`/`sizeof` values.
 
 ### Records by value as arguments
 
-An `extern "C" record` parameter is the C `R *`, which is what Win32, Vulkan and D3D12 declare. A C
+An `@c struct` parameter is the C `R *`, which is what Win32, Vulkan and D3D12 declare. A C
 function that instead takes the whole record by value (`ImVec2`, some SDL calls) is declared with the
 `byval` marker:
 
 ```grail
-extern "C" record Vec2 { x: f32, y: f32 }
+@c struct Vec2 { x: f32, y: f32 }
 
 extern "C" fn c_length(v: byval Vec2) -> f32;
 
@@ -382,8 +381,8 @@ length := unsafe { c_length(vec) };
   same 25 checksum values the ELF targets print. Windows ARM64 is built as a COFF-ARM64 image and
   its AAPCS64 lowering is the one Linux AArch64 executes, but it is not run (no ARM64 Windows
   runner here).
-- Refused with a diagnostic rather than approximated: anything that is not an `extern "C"` record
-  (`byval must name an extern "C" record type; a bare record parameter is a pointer`), and an
+- Refused with a diagnostic rather than approximated: anything that is not an `@c struct`
+  (``byval must name an `@c struct` type; a bare record parameter is a pointer``), and an
   `extern "C" fn` definition, because a C callback cannot take a record by value yet.
 - `tests/ffi/byval_records.grl` executes 4-, 8-, 12-, 16-, 24- and 40-byte records, mixed int/float
   fields, an ImVec2-shaped float pair, a three-float aggregate, an embedded array, a `byval`
@@ -476,7 +475,7 @@ extern "C" lib "shim.o" fn c_create(info: CMutPtr, slot: &mut Instance) -> i32;
 fn main() -> u64 {
     mut instance: Instance;
     unsafe {
-        c_create(cnull(), &mut instance);
+        c_create(CMutPtr::null(), &mut instance);
     }
     return 0;
 }
@@ -486,16 +485,16 @@ fn main() -> u64 {
   callee writes the word; Grail reads the binding afterwards, and no cast or accessor is needed.
 - `&mut` is required. `&H` would be the C `const H *`, which C cannot store through, and is refused
   with `an extern C out-parameter needs &mut; a shared &H is the C const pointer`.
-- A `handle`, a `CPtr`/`CMutPtr`, or an `extern "C"` record is an out-parameter slot. Every other
+- A `handle`, a `CPtr`/`CMutPtr`, or an `@c struct` is an out-parameter slot. Every other
   reference shape — `&mut i64`, `&mut some_grail_record`, `&mut string` — is refused with
-  `an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or extern "C" record`.
-- `p: &mut R` for an extern record is the C `R *`: the address of the record's own fields, so the
+  ``an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `@c struct` ``.
+- `p: &mut R` for an `@c struct` is the C `R *`: the address of the record's own fields, so the
   callee fills the struct in place and Grail reads the typed fields afterwards
   (`vkGetPhysicalDeviceSurfaceCapabilitiesKHR`, `vkGetSurfaceFormats`). It needs a binding to write
   into: `c_fill(&mut Slots { ... })` is refused with `an extern C out-parameter needs a binding to
   write into; a temporary record would be discarded`, because the values C wrote would be dropped
   with the statement.
-- **A record slot starts zeroed, not initialised.** An `extern "C"` record binding declared without
+- **A record slot starts zeroed, not initialised.** An `@c struct` binding declared without
   an initializer (`mut caps: Caps;`) is an allocation of `sizeof(struct)` zero bytes: the storage
   exists so `&mut caps` is a valid pointer and a callee that reads a field before writing it reads 0
   (a handle slot C fills starts as `VK_NULL_HANDLE`). The *value* does not exist yet — reading a
@@ -505,7 +504,7 @@ fn main() -> u64 {
   an array of handles is created without constructing a handle: `mut buffers: CommandBuffers;` then
   `c_alloc_command_buffers(&mut buffers)`. A handle-typed field may also be seeded from a handle the
   program already holds (`Slots { h0: swapchain }`), which is how `pSwapchains`/`pCommandBuffers`
-  are built for `vkQueuePresentKHR` and `vkQueueSubmit`. A *non*-extern record or an integer
+  are built for `vkQueuePresentKHR` and `vkQueueSubmit`. A non-`@c` record or an integer
   declared without an initializer is still uninitialized and still rejected where it is used, and a
   handle itself still cannot be constructed (`File {}` is an error).
 - **The initial value is defined.** A handle or bare pointer binding declared without an
@@ -524,12 +523,12 @@ fn main() -> u64 {
 - A record out-parameter is the exception: a callback may take `p: &mut R` for the `R *` C passes,
   and a `cfn` type may declare it. The callback's body works on a Grail-owned copy of C's struct,
   and every exit - falling off the end or any `return` - copies the bytes back into C's storage
-  before the copy is freed, so `p.field = v`, passing `p` on, and even `exchange(p, other)` are all
+  before the copy is freed, so `p.field = v`, passing `p` on, and even `p.replace(other)` are all
   sound (one record-sized copy each way). A call *through* such a `cfn` passes the record's own
   address, as a direct extern call does (`tests/ffi/callback_record_write.grl`,
   `ffi-cfn-record-mut-param`).
-- A handle cannot be constructed at all, not even as null from Grail (`cnull()` is a `CPtr`, and
-  `Slot { instance: cnull() }` is refused with `generic argument shape mismatch`), so a
+- A handle cannot be constructed at all, not even as null from Grail (`CPtr::null()` is a `CPtr`, and
+  `Slot { instance: CPtr::null() }` is refused with `generic argument shape mismatch`), so a
   declaration's out-parameter is the way to
   obtain one — or a record field a call filled, whose untouched slots are the null handle.
   `tests/ffi/out_params.grl` executes it on x86-64, AArch64 and RISC-V 64, and on Windows
@@ -562,14 +561,14 @@ C ABI put it: the argument registers first, then the caller's stack. It reads **
 per parameter**, which is why a byte view parameter is refused on a definition: C passes a view as
 two words (pointer, then length), there is no second word for the entry to read, and where such a
 pair would land differs by target (Win64 splits registers from the fifth argument). Declare the pair
-instead — `p: CPtr, n: u64` — and copy the bytes with `cslice(u8, p, n)` inside an `unsafe` block;
+instead — `p: CPtr, n: u64` — and copy the bytes with `p.to_vec<u8>(n)` inside an `unsafe` block;
 `ffin-c-definition-pointer-length` executes that shape on all three targets, with the pair in the
 middle of the argument list. The refusal names the parameter and that fix:
 
 ```
 error: parameter `v` is a byte view, which C passes in two argument words (pointer then length); a
 C callback entry reads one argument word per parameter - take `v: CPtr` and a `u64` length, and copy
-the bytes with `cslice(u8, p, n)` inside an unsafe block
+the bytes with `p.to_vec<u8>(n)` inside an unsafe block
 ```
 
 A `cfn` *type* may still declare a byte view: a `cfn` describes a callee Grail calls, and a call
@@ -792,7 +791,7 @@ monitor pays with `membarrier` instead; docs/design/concurrency-model.md, 2.4.1)
 small: user cycles per call on LLVM, before -> after, against C: three `i64` 8.6 -> 8.7 (C 6.5),
 `f64` 14.5 -> 8.8 (C 6.4), `f32` 8.2 -> 6.8 (C 6.6). What is left is the marker's entry, which finds
 the thread's record and its worker block (a libc-mode branch, a kind test and two loads). Records passed by value and returned cost 25x C because an
-`extern "C"` record is still a heap box in Grail (unboxed-values.md has C records outside the frame
+`@c struct` is still a heap box in Grail (unboxed-values.md has C records outside the frame
 layout): the call is cheap, building the argument is not. The view row's cost is its temporary's
 drop. The callback rows are the entry thunk. These three are the open items; the table is
 re-measured with the sources in `bench/ffi/` (README there).
@@ -840,11 +839,11 @@ The mapping is the one in "Supported types":
 | `float`, `double` | `f32`, `f64` | |
 | `T *` (not `char`) | `CPtr` / `CMutPtr` | const pointee → `CPtr`; the type is a one-word C pointer |
 | `const char *` | `CStr` | `char *` (non-const) is `CMutPtr`: it may be an output buffer |
-| `R *`, `struct R *` | `CPtr` | `cptr(&r)` supplies a record's address, `cnull()` a null |
+| `R *`, `struct R *` | `CPtr` | `r.cptr()` supplies a record's address, `CPtr::null()` a null |
 | `R f(...)` | `-> R` | a record result by value, classified per ABI |
 | `R (*)(...)` | `cfn(...) -> ...` | in a parameter or result; a record *field* of that type is `CMutPtr` (a field cannot hold a `cfn`) |
-| `struct { ... }` | `extern "C" record` | C size, alignment, offsets and padding |
-| a union | `extern "C" record { bytes: [E; n] }` | overlapping members have no Grail spelling, so only the exact size and alignment are exported |
+| `struct { ... }` | `@c struct` | C size, alignment, offsets and padding |
+| a union | `@c struct { bytes: [n]E }` | overlapping members have no Grail spelling, so only the exact size and alignment are exported |
 | an incomplete `struct` | `pub handle` | the type can be named and passed by pointer |
 | `enum` | `i32` (or `i64` when a value needs it) plus `pub const` per enumerator | |
 | `#define FOO (1u << 3)` | `pub const FOO: i64 = 8;` | any object-like macro whose expansion is a pure number expression |
@@ -887,7 +886,7 @@ Not implemented yet, and each rejected rather than approximated:
 - an out-parameter on a C callback or a `cfn` type: only a declaration Grail calls can write a slot
   (see Out-parameters above);
 - a byte view parameter on a C callback (refused by name, with the `CPtr` + `u64` spelling and
-  `cslice`), because a definition's entry reads one argument word per parameter and C passes a view
+  `.to_vec<u8>(n)`), because a definition's entry reads one argument word per parameter and C passes a view
   in two; and any buffer-shaped callback result, for the same reason. A `cfn` type may declare a
   view, because only Grail calls through one;
 - a `byval` record parameter on a C callback. Record results are
@@ -895,9 +894,9 @@ Not implemented yet, and each rejected rather than approximated:
   classification runs over the flattened field list, so a float inside an embedded record is
   classified like one at the top level (`tests/ffi/call_records.grl`, `float_record_results.grl`,
   `nested_float_results.grl`);
-- pointer arithmetic, an index of a `CPtr`, a view built from an address, and a reference into an
-  inline C array: C arrays are copied into vectors (`[T; N]` fields, `cslice`), see C arrays above;
-- a pointer that C keeps after the call returns. A `CPtr` made by `cptr`/`cptr_mut` is a checked borrow
+- pointer arithmetic, an index of a `CPtr` and a view built from an address: C arrays are `[N]T`
+  fields or are copied into vectors (`.to_vec<T>(n)`), see C arrays above;
+- a pointer that C keeps after the call returns. A `CPtr` made by `.cptr()`/`.cptr_mut()` is a checked borrow
   inside Grail (see "Pointer lifetimes"), but an `extern "C"` declaration cannot state that C retains
   it. A library that does (callback user data) needs storage whose lifetime the program controls,
   and that is the programmer's responsibility. Inside Grail a `CStr` is checked like a `CPtr`: one
@@ -996,7 +995,7 @@ compiles `tests/ffi/call_scalars.grl` with the FFI build, links the two through 
   `extern_records` C layout in both directions (`1606`, `23`, `16`, `-2`, `7`), `out_params` the
   out-parameter slots including a seventh-argument slot and two slots in one call, `record_pointers`
   the record-by-pointer and record-out-parameter shapes (`13`, `5`, `0`, `4194304`, `0`, `0`, `110`,
-  `77`, `1`, `433`, `8` — a create-info reading a struct through `cptr(&app)`, `flags` as the zero
+  `77`, `1`, `433`, `8` — a create-info reading a struct through `app.cptr()`, `flags` as the zero
   the storage started as, an array of handles C fills and Grail passes back with the handle Grail
   reads equal to the one C hands back, an array of structs addressed at two interior elements, and
   one count record across two declarations of one symbol), `record_field_refs` `&mut` of an extern
