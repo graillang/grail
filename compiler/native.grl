@@ -55559,6 +55559,20 @@ fn universal_late<a, b>(c: &a mut C, input: u64, inty: u64, xt: u64, xty: u64, n
     }
     return val(0, NO_TYPE);
 }
+// Whether an interface implemented for `concrete` has a method `name`.
+fn interface_defines_for<a, b>(c: &a mut C, concrete: u64, name: &b [u8]) -> bool {
+    for i in c.implementations.len() {
+        ity := c.implementations[i].ty;
+        mut fits := same_type(&mut c, ity, concrete) != 0;
+        if !fits {
+            fits = impl_bindings(&mut c, i + 1, concrete).len() != 0;
+        }
+        if fits && (find_func(&mut c, private_module(".impl_", i + 1), name) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
 // `x.replace(v)`: store `v` in the place `x` names and give back the value it held. The value is read
 // before the place is borrowed (`x.replace(x + 1)`), as a call's arguments are.
 fn place_replace<a>(c: &a mut C, input: u64, inty: u64, xty: u64) -> Val {
@@ -55669,6 +55683,14 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     inty := cur_ty;
     mut xt := x.t;
     mut xty := x.ty;
+    // In a specialised generic body the receiver is a parameter bound to its concrete type (kind
+    // 10). The template was checked against the parameter, where `slot.replace(v)` is the place's
+    // own replace unless a bound's interface defines `replace`; the specialisation must make the same
+    // call, not a `replace` the concrete type happens to define (`hashmap<K, V>::insert` on a `V`
+    // with its own `replace` method).
+    if (ty_kind(&mut c, xty) == 10) && same(name, "replace") && (c.raw == 0) && !interface_defines_for(&mut c, base_type(&mut c, xty), name) {
+        return place_replace(&mut c, input, inty, xty);
+    }
     // A specialisation binds a bounded parameter to its concrete record (kind 10 wraps it): its
     // methods are the record's.
     if ty_kind(&mut c, xty) == 10 {
@@ -55751,6 +55773,13 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     // `T?` and a tuple are declarations underneath, but the impls that give them methods are written
     // for the type (`impl<T> T?`), so their methods are looked up below, after the declaration's own.
     mut written := false;
+    // `o.replace(v)` on a `T?` is the place's own `replace`: the argument is read against `T?`, so a
+    // `T` becomes `Some(v)` as it does anywhere a `T?` is expected, and `None`, `Some(x)` or another
+    // option is stored as it is. Either way the old option comes back - what `Option::replace`
+    // promises - with no call, so `Option::take` and `Option::replace` themselves are written with it.
+    if (k == 8) && same(name, "replace") && is_option_storage(&mut c, xty) && (c.raw == 0) {
+        return place_replace(&mut c, input, inty, xty);
+    }
     if k == 8 {
         d := ty_arg(&mut c, xty);
         spec_pair := inherent_method_split(&mut c, xty, name);
