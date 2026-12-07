@@ -12,93 +12,93 @@ module ownership;
 //         8 storage holds no value yet.
 // This is the checker core, not yet frontend enforcement or a language soundness proof.
 pub struct Place {
-    parent: u64,
-    status: u64,
-    copy: u64,
-    filled: u64,
+    pub parent: u64,
+    pub status: u64,
+    pub copy: u64,
+    pub filled: u64,
     // The storage tree downward: the first field made of this place and the next field of its
     // parent (both one-based, zero for none). A question about "this place and everything inside
     // it" walks these instead of testing every place the function has made, which made each read
     // cost the length of the function so far.
-    child: u64,
-    next: u64,
-    external: u64
+    pub child: u64,
+    pub next: u64,
+    pub external: u64
 }
 pub struct Loan {
-    source: u64,
-    parent: u64,
-    mode: u64,
-    live: u64,
+    pub source: u64,
+    pub parent: u64,
+    pub mode: u64,
+    pub live: u64,
     // A sibling group (split_at_mut, docs/design/simd-layout-parallel-loops.md 4.3): loans of one
     // group are disjoint halves of their parent's storage, so they - and loans reborrowed from them -
     // never conflict with each other. Zero for every other loan.
-    group: u64
+    pub group: u64
 }
 pub struct State {
-    places: Place[],
-    loans: Loan[],
+    pub places: Place[],
+    pub loans: Loan[],
     // The loans that are live, by id, in the order they were made - when `live_ok` says the list is
     // current. A function makes a loan for nearly every statement and almost all of them are over
     // within it, so the questions asked of "every live loan" walk this and not the whole history.
     // A join or a restore rewrites the flags wholesale and clears `live_ok`; the list is rebuilt
     // the next time it is asked for (live_ids).
-    live_list: u64[],
-    live_ok: u64,
+    pub live_list: u64[],
+    pub live_ok: u64,
     // The group a reborrow joins while a split makes its halves (open_group), and the last one made.
-    group_now: u64,
-    groups: u64
+    pub group_now: u64,
+    pub groups: u64
 }
 
 pub fn new() -> State {
     return State { places: Place[], loans: Loan[], live_list: u64[], live_ok: 1, group_now: 0, groups: 0 };
 }
-pub fn root<a>(s: (&a mut State), copy: u64, initialized: u64) -> u64 {
+pub fn root<a>(s: &a mut State, copy: u64, initialized: u64) -> u64 {
     s.places.push(Place { parent: 0, status: initialized, copy: copy, filled: initialized, child: 0, next: 0, external: 0 });
     return s.places.len();
 }
 // Borrowed storage outside the current function (an abstract origin behind a lifetime or guard
 // bond): lazily created on first access, so it remains live across branch restore and merge.
-pub fn external_root<a>(s: (&a mut State), copy: u64) -> u64 {
+pub fn external_root<a>(s: &a mut State, copy: u64) -> u64 {
     s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 1, child: 0, next: 0, external: 1 });
     return s.places.len();
 }
 // Storage that exists and may be borrowed but holds no value yet: the place a foreign
 // out-parameter is handed, and what `mut r: R;` gives an extern record. `read`/`take` refuse it
 // until `filled` says a write happened.
-pub fn unfilled_slot<a>(s: (&a mut State), copy: u64) -> u64 {
+pub fn unfilled_slot<a>(s: &a mut State, copy: u64) -> u64 {
     s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 0, child: 0, next: 0, external: 0 });
     return s.places.len();
 }
-pub fn field<a>(s: (&a mut State), parent: u64, copy: u64) -> u64 {
+pub fn field<a>(s: &a mut State, parent: u64, copy: u64) -> u64 {
     if parent == 0 || s.places.len() < parent {
         return 0;
     }
-    mut p = &s.places[parent - 1];
+    mut p := &s.places[parent - 1];
     status := p.status;
     filled := p.filled;
     sibling := p.child;
     ext := p.external;
     s.places.push(Place { parent: parent, status: status, copy: copy, filled: filled, child: 0, next: sibling, external: ext });
     made := s.places.len();
-    exchange(&mut s.places[parent - 1].child, made);
+    s.places[parent - 1].child = made;
     return made;
 }
-fn parent_of<a>(s: (&a State), id: u64) -> u64 {
-    mut p = &s.places[id - 1];
+fn parent_of<a>(s: &a State, id: u64) -> u64 {
+    mut p := &s.places[id - 1];
     return p.parent;
 }
-pub fn status<a>(s: (&a State), id: u64) -> u64 {
+pub fn status<a>(s: &a State, id: u64) -> u64 {
     if id == 0 || s.places.len() < id {
         return 0;
     }
-    mut p = &s.places[id - 1];
+    mut p := &s.places[id - 1];
     return p.status;
 }
-pub fn ancestor<a>(s: (&a State), outer: u64, inner: u64) -> bool {
+pub fn ancestor<a>(s: &a State, outer: u64, inner: u64) -> bool {
     if outer == 0 || inner == 0 || s.places.len() < inner || s.places.len() < outer {
         return false;
     }
-    mut p = inner;
+    mut p := inner;
     while p != 0 {
         if p == outer {
             return true;
@@ -107,14 +107,14 @@ pub fn ancestor<a>(s: (&a State), outer: u64, inner: u64) -> bool {
     }
     return false;
 }
-fn overlaps<a>(s: (&a State), a: u64, b: u64) -> bool {
+fn overlaps<a>(s: &a State, a: u64, b: u64) -> bool {
     return ancestor(&s, a, b) || ancestor(&s, b, a);
 }
-fn present<a>(s: (&a State), id: u64) -> u64 {
+fn present<a>(s: &a State, id: u64) -> u64 {
     if id == 0 || s.places.len() < id {
         return 1;
     }
-    mut p = id;
+    mut p := id;
     while p != 0 {
         if status(&s, p) != 1 {
             return 2;
@@ -123,7 +123,7 @@ fn present<a>(s: (&a State), id: u64) -> u64 {
     }
     return 0;
 }
-fn complete<a>(s: (&a State), id: u64) -> u64 {
+fn complete<a>(s: &a State, id: u64) -> u64 {
     e := present(&s, id);
     if e != 0 {
         return e;
@@ -134,11 +134,11 @@ fn complete<a>(s: (&a State), id: u64) -> u64 {
     return 0;
 }
 // Whether `id` and every place inside it is definitely live.
-fn tree_live<a>(s: (&a State), id: u64) -> bool {
+fn tree_live<a>(s: &a State, id: u64) -> bool {
     if s.places[id - 1].status != 1 {
         return false;
     }
-    mut k = s.places[id - 1].child;
+    mut k := s.places[id - 1].child;
     while k != 0 {
         if !tree_live(&s, k) {
             return false;
@@ -148,11 +148,11 @@ fn tree_live<a>(s: (&a State), id: u64) -> bool {
     return true;
 }
 // Whether `id` and every place inside it holds a value.
-fn tree_filled<a>(s: (&a State), id: u64) -> bool {
+fn tree_filled<a>(s: &a State, id: u64) -> bool {
     if s.places[id - 1].filled == 0 {
         return false;
     }
-    mut k = s.places[id - 1].child;
+    mut k := s.places[id - 1].child;
     while k != 0 {
         if !tree_filled(&s, k) {
             return false;
@@ -163,12 +163,12 @@ fn tree_filled<a>(s: (&a State), id: u64) -> bool {
 }
 // 8 when the storage reachable from `id` still holds no value: a record declared without an
 // initializer has zeroed bytes C may fill, but Grail may not read them until it did.
-fn unfilled<a>(s: (&a State), id: u64) -> u64 {
+fn unfilled<a>(s: &a State, id: u64) -> u64 {
     if id == 0 || s.places.len() < id {
         return 0;
     }
     // What overlaps `id` is what it is inside and what is inside it.
-    mut up = parent_of(&s, id);
+    mut up := parent_of(&s, id);
     while up != 0 {
         if s.places[up - 1].filled == 0 {
             return 8;
@@ -181,47 +181,47 @@ fn unfilled<a>(s: (&a State), id: u64) -> u64 {
     return 0;
 }
 // A loan was just made live: it joins the list, if the list is current.
-fn live_made<a>(s: (&a mut State)) -> unit {
+fn live_made<a>(s: &a mut State) {
     if s.live_ok != 0 {
         s.live_list.push(s.loans.len());
     }
-    return ();
+    return;
 }
 // The ids of the live loans, oldest first. Brings the list up to date if a join or a restore left
 // it behind.
 // The number of live loans, with the list of them made current (live_ids without the copy): read
 // it with live_at. end_loan removes only the loan it ends from the list, so a walk from the end
 // that ends the loan it is at sees every other entry where it was.
-pub fn live_count<a>(s: (&a mut State)) -> u64 {
+pub fn live_count<a>(s: &a mut State) -> u64 {
     if s.live_ok == 0 {
-        mut fresh = u64[];
+        mut fresh := u64[];
         for i in s.loans.len() {
             if s.loans[i].live != 0 {
                 fresh.push(i + 1);
             }
         }
-        exchange(&mut s.live_list, fresh);
-        exchange(&mut s.live_ok, 1);
+        s.live_list = fresh;
+        s.live_ok = 1;
     }
     return s.live_list.len();
 }
-pub fn live_at<a>(s: (&a State), i: u64) -> u64 {
+pub fn live_at<a>(s: &a State, i: u64) -> u64 {
     return s.live_list[i];
 }
-pub fn live_ids<a>(s: (&a mut State)) -> u64[] {
+pub fn live_ids<a>(s: &a mut State) -> u64[] {
     if s.live_ok == 0 {
-        mut fresh = u64[];
+        mut fresh := u64[];
         for i in s.loans.len() {
             if s.loans[i].live != 0 {
                 fresh.push(i + 1);
             }
         }
-        exchange(&mut s.live_list, fresh);
-        exchange(&mut s.live_ok, 1);
+        s.live_list = fresh;
+        s.live_ok = 1;
     }
     return s.live_list.copy();
 }
-fn conflict<a>(s: (&a State), id: u64, exclusive: u64) -> u64 {
+fn conflict<a>(s: &a State, id: u64, exclusive: u64) -> u64 {
     if s.live_ok != 0 {
         for k in s.live_list.len() {
             l := &s.loans[s.live_list[k] - 1];
@@ -234,7 +234,7 @@ fn conflict<a>(s: (&a State), id: u64, exclusive: u64) -> u64 {
         return 0;
     }
     for i in s.loans.len() {
-        mut l = &s.loans[i];
+        mut l := &s.loans[i];
         source := l.source;
         live := l.live;
         mode := l.mode;
@@ -248,7 +248,7 @@ fn conflict<a>(s: (&a State), id: u64, exclusive: u64) -> u64 {
     }
     return 0;
 }
-pub fn read(s: (&a State), id: u64) -> u64 {
+pub fn read(s: &a State, id: u64) -> u64 {
     e := complete(&s, id);
     if e != 0 {
         return e;
@@ -259,31 +259,31 @@ pub fn read(s: (&a State), id: u64) -> u64 {
     }
     return conflict(&s, id, 0);
 }
-fn fill_tree<a>(s: (&a mut State), id: u64) -> unit {
+fn fill_tree<a>(s: &a mut State, id: u64) {
     if id == 0 || s.places.len() < id {
-        return ();
+        return;
     }
-    exchange(&mut s.places[id - 1].filled, 1);
-    mut k = s.places[id - 1].child;
+    s.places[id - 1].filled = 1;
+    mut k := s.places[id - 1].child;
     while k != 0 {
         fill_tree(&mut s, k);
         k = s.places[k - 1].next;
     }
-    return ();
+    return;
 }
-fn set_tree<a>(s: (&a mut State), id: u64, status: u64) -> unit {
+fn set_tree<a>(s: &a mut State, id: u64, status: u64) {
     if id == 0 || s.places.len() < id {
-        return ();
+        return;
     }
-    exchange(&mut s.places[id - 1].status, status);
-    mut k = s.places[id - 1].child;
+    s.places[id - 1].status = status;
+    mut k := s.places[id - 1].child;
     while k != 0 {
         set_tree(&mut s, k, status);
         k = s.places[k - 1].next;
     }
-    return ();
+    return;
 }
-pub fn take<a>(s: (&a mut State), id: u64) -> u64 {
+pub fn take<a>(s: &a mut State, id: u64) -> u64 {
     e := complete(&s, id);
     if e != 0 {
         return e;
@@ -292,7 +292,7 @@ pub fn take<a>(s: (&a mut State), id: u64) -> u64 {
     if f != 0 {
         return f;
     }
-    mut p = &s.places[id - 1];
+    mut p := &s.places[id - 1];
     copy := p.copy;
     c := conflict(&s, id, copy == 0);
     if c != 0 {
@@ -304,7 +304,7 @@ pub fn take<a>(s: (&a mut State), id: u64) -> u64 {
     return 0;
 }
 // Compiler-generated cleanup may close possibly initialized storage; emitted flags guard frees.
-pub fn cleanup<a>(s: (&a mut State), id: u64) -> u64 {
+pub fn cleanup<a>(s: &a mut State, id: u64) -> u64 {
     if id == 0 || s.places.len() < id {
         return 1;
     }
@@ -318,7 +318,7 @@ pub fn cleanup<a>(s: (&a mut State), id: u64) -> u64 {
     set_tree(&mut s, id, 2);
     return 0;
 }
-pub fn drop_value<a>(s: (&a mut State), id: u64) -> u64 {
+pub fn drop_value<a>(s: &a mut State, id: u64) -> u64 {
     e := present(&s, id);
     if e != 0 {
         return e;
@@ -330,15 +330,15 @@ pub fn drop_value<a>(s: (&a mut State), id: u64) -> u64 {
 // refuses a place with a live loan. The write is exactly what makes the place hold a value, so the
 // status is set directly. Reads afterwards are ordinary reads of an initialised place, and the
 // drop glue was registered when the binding was created.
-pub fn filled<a>(s: (&a mut State), id: u64) -> unit {
+pub fn filled<a>(s: &a mut State, id: u64) {
     if id == 0 || s.places.len() < id {
-        return ();
+        return;
     }
     set_tree(&mut s, id, 1);
     fill_tree(&mut s, id);
-    return ();
+    return;
 }
-pub fn initialize<a>(s: (&a mut State), id: u64) -> u64 {
+pub fn initialize<a>(s: &a mut State, id: u64) -> u64 {
     if id == 0 || s.places.len() < id {
         return 1;
     }
@@ -358,7 +358,7 @@ pub fn initialize<a>(s: (&a mut State), id: u64) -> u64 {
     return 0;
 }
 // Negative errors are not represented by loan IDs: zero means borrow denied, with no mutation.
-pub fn borrow_place<a>(s: (&a mut State), id: u64, mode: u64) -> u64 {
+pub fn borrow_place<a>(s: &a mut State, id: u64, mode: u64) -> u64 {
     if 1 < mode {
         return 0;
     }
@@ -373,21 +373,21 @@ pub fn borrow_place<a>(s: (&a mut State), id: u64, mode: u64) -> u64 {
     return s.loans.len();
 }
 // Opens a sibling group: the reborrows made until close_group are disjoint halves of one parent.
-pub fn open_group<a>(s: (&a mut State)) -> unit {
+pub fn open_group<a>(s: &a mut State) {
     s.groups = s.groups + 1;
     s.group_now = s.groups;
-    return ();
+    return;
 }
-pub fn close_group<a>(s: (&a mut State)) -> unit {
+pub fn close_group<a>(s: &a mut State) {
     s.group_now = 0;
-    return ();
+    return;
 }
 // Whether loan `other` lies in a different half of a split than the access through loan `through`
 // (or than a new loan of group `extra` made from `through`): some ancestor-or-self of `other` and some
 // ancestor-or-self of `through` are distinct loans of one sibling group. A loan below `through` is
 // never disjoint from it - its conflict stands.
-fn split_apart<a>(s: (&a State), other: u64, through: u64, extra: u64) -> bool {
-    mut q = other;
+fn split_apart<a>(s: &a State, other: u64, through: u64, extra: u64) -> bool {
+    mut q := other;
     while q != 0 {
         if loan_ancestor(&s, q, through) {
             return false;
@@ -397,7 +397,7 @@ fn split_apart<a>(s: (&a State), other: u64, through: u64, extra: u64) -> bool {
             if g == extra {
                 return true;
             }
-            mut p = through;
+            mut p := through;
             while p != 0 {
                 if (s.loans[p - 1].group == g) && (p != q) {
                     return true;
@@ -409,12 +409,12 @@ fn split_apart<a>(s: (&a State), other: u64, through: u64, extra: u64) -> bool {
     }
     return false;
 }
-fn loan_parent<a>(s: (&a State), id: u64) -> u64 {
-    mut l = &s.loans[id - 1];
+fn loan_parent<a>(s: &a State, id: u64) -> u64 {
+    mut l := &s.loans[id - 1];
     return l.parent;
 }
-fn loan_ancestor<a>(s: (&a State), outer: u64, inner: u64) -> bool {
-    mut p = inner;
+fn loan_ancestor<a>(s: &a State, outer: u64, inner: u64) -> bool {
+    mut p := inner;
     while p != 0 {
         if p == outer {
             return true;
@@ -423,25 +423,25 @@ fn loan_ancestor<a>(s: (&a State), outer: u64, inner: u64) -> bool {
     }
     return false;
 }
-pub fn use_loan<a>(s: (&a State), id: u64, write: u64) -> u64 {
+pub fn use_loan<a>(s: &a State, id: u64, write: u64) -> u64 {
     return use_loan_beside(&s, id, write, 0);
 }
 // A read through a loan - an element or field read through a `&mut`, not a move or a reborrow of
 // it: live shared reborrows of it are not in the way (Rust's rule), `a := v[i]; b := v[j];` on
 // `v: &mut T[]`. A live exclusive reborrow still is.
-pub fn use_loan_read<a>(s: (&a State), id: u64) -> u64 {
+pub fn use_loan_read<a>(s: &a State, id: u64) -> u64 {
     return use_loan_checked(&s, id, 0, 0, true);
 }
 // use_loan, where the live reborrows of group `group` (the halves a split is making) are not in
 // the way of making another half.
-fn use_loan_beside<a>(s: (&a State), id: u64, write: u64, group: u64) -> u64 {
+fn use_loan_beside<a>(s: &a State, id: u64, write: u64, group: u64) -> u64 {
     return use_loan_checked(&s, id, write, group, false);
 }
-fn use_loan_checked<a>(s: (&a State), id: u64, write: u64, group: u64, read: bool) -> u64 {
+fn use_loan_checked<a>(s: &a State, id: u64, write: u64, group: u64, read: bool) -> u64 {
     if id == 0 || s.loans.len() < id {
         return 1;
     }
-    mut l = &s.loans[id - 1];
+    mut l := &s.loans[id - 1];
     live := l.live;
     mode := l.mode;
     if live == 0 {
@@ -465,24 +465,24 @@ fn use_loan_checked<a>(s: (&a State), id: u64, write: u64, group: u64, read: boo
     return 0;
 }
 // The place a loan lends (0 for no loan): what a mutable reborrow of it can reach.
-pub fn loan_source<a>(s: (&a State), id: u64) -> u64 {
+pub fn loan_source<a>(s: &a State, id: u64) -> u64 {
     if (id == 0) || (s.loans.len() < id) {
         return 0;
     }
     return s.loans[id - 1].source;
 }
-pub fn reborrow<a>(s: (&a mut State), parent: u64, mode: u64) -> u64 {
+pub fn reborrow<a>(s: &a mut State, parent: u64, mode: u64) -> u64 {
     if 1 < mode {
         return 0;
     }
     if use_loan_checked(&s, parent, mode, s.group_now, mode == 0) != 0 {
         return 0;
     }
-    mut l = &s.loans[parent - 1];
+    mut l := &s.loans[parent - 1];
     source := l.source;
     pmode := l.mode;
     gp := l.parent;
-    mut authority = parent;
+    mut authority := parent;
     if pmode == 0 {
         authority = gp;
     }
@@ -505,11 +505,11 @@ pub fn reborrow<a>(s: (&a mut State), parent: u64, mode: u64) -> u64 {
     live_made(&mut s);
     return s.loans.len();
 }
-pub fn end_loan<a>(s: (&a mut State), id: u64) -> u64 {
+pub fn end_loan<a>(s: &a mut State, id: u64) -> u64 {
     if id == 0 || s.loans.len() < id {
         return 1;
     }
-    mut l = &s.loans[id - 1];
+    mut l := &s.loans[id - 1];
     if l.live == 0 {
         return 2;
     }
@@ -533,10 +533,10 @@ pub fn end_loan<a>(s: (&a mut State), id: u64) -> u64 {
             }
         }
     }
-    mut p = &mut s.loans[id - 1];
-    exchange(&mut p.live, 0);
+    mut p := &mut s.loans[id - 1];
+    p.live = 0;
     if s.live_ok != 0 {
-        mut at = s.live_list.len();
+        mut at := s.live_list.len();
         for i in s.live_list.len() {
             if s.live_list[i] == id {
                 at = i;
@@ -550,7 +550,7 @@ pub fn end_loan<a>(s: (&a mut State), id: u64) -> u64 {
 }
 // An exclusive loan with no live reborrows becomes a shared one: what it still permits is a subset
 // of what it permitted. `cptr(&mut v)` uses it, because the pointer it makes is read-only.
-pub fn share<a>(s: (&a mut State), id: u64) -> u64 {
+pub fn share<a>(s: &a mut State, id: u64) -> u64 {
     if id == 0 || s.loans.len() < id {
         return 1;
     }
@@ -563,99 +563,99 @@ pub fn share<a>(s: (&a mut State), id: u64) -> u64 {
             }
         }
     }
-    mut l = &mut s.loans[id - 1];
-    exchange(&mut l.mode, 0);
+    mut l := &mut s.loans[id - 1];
+    l.mode = 0;
     return 0;
 }
-pub fn snapshot<a>(s: (&a State)) -> State {
-    mut places = Place[];
-    mut loans = Loan[];
+pub fn snapshot<a>(s: &a State) -> State {
+    mut places := Place[];
+    mut loans := Loan[];
     for i in s.places.len() {
-        mut p = &s.places[i];
+        mut p := &s.places[i];
         places.push(Place { parent: p.parent, status: p.status, copy: p.copy, filled: p.filled, child: p.child, next: p.next, external: p.external });
     }
     for i in s.loans.len() {
-        mut l = &s.loans[i];
+        mut l := &s.loans[i];
         loans.push(Loan { source: l.source, parent: l.parent, mode: l.mode, live: l.live, group: l.group });
     }
     return State { places: places, loans: loans, live_list: u64[], live_ok: 0, group_now: s.group_now, groups: s.groups };
 }
 // Conservative join: definitely initialized places intersect, possible live loans union.
 // Different storage/authority shapes are rejected instead of pretending they are interchangeable.
-pub fn join<a, b>(s: (&a mut State), other: (&b State)) -> u64 {
+pub fn join<a, b>(s: &a mut State, other: &b State) -> u64 {
     if s.places.len() != other.places.len() || s.loans.len() != other.loans.len() {
         return 7;
     }
     for i in s.places.len() {
-        mut a = &s.places[i];
+        mut a := &s.places[i];
         b := &other.places[i];
         if a.parent != b.parent || a.copy != b.copy {
             return 7;
         }
     }
     for i in s.loans.len() {
-        mut a = &s.loans[i];
+        mut a := &s.loans[i];
         b := &other.loans[i];
         if a.source != b.source || a.parent != b.parent || a.mode != b.mode {
             return 7;
         }
     }
     for i in s.places.len() {
-        mut a = &s.places[i];
+        mut a := &s.places[i];
         old := a.status;
         b := &other.places[i];
         incoming := b.status;
         if old != incoming {
-            mut a = &mut s.places[i];
-            exchange(&mut a.status, 3);
+            mut a := &mut s.places[i];
+            a.status = 3;
         }
     }
     for i in s.loans.len() {
-        mut a = &s.loans[i];
+        mut a := &s.loans[i];
         live := a.live;
         b := &other.loans[i];
         incoming := b.live;
         if live == 0 && incoming != 0 {
-            mut a = &mut s.loans[i];
-            exchange(&mut a.live, 1);
+            mut a := &mut s.loans[i];
+            a.live = 1;
         }
     }
-    exchange(&mut s.live_ok, 0);
+    s.live_ok = 0;
     return 0;
 }
 // Restore an earlier control-flow point without reusing place IDs allocated in another arm.
 // Newly seen fields of old storage inherit the parent's state; arm-local roots are dead.
-pub fn restore<a, b>(s: (&a mut State), saved: (&b State)) -> unit {
+pub fn restore<a, b>(s: &a mut State, saved: &b State) {
     for i in s.places.len() {
-        mut state = 2;
+        mut state := 2;
         if i < saved.places.len() {
-            mut p = &saved.places[i];
+            mut p := &saved.places[i];
             state = p.status;
         } else {
-            mut p = &s.places[i];
+            mut p := &s.places[i];
             if p.external != 0 {
                 state = 1;
             } else if p.parent != 0 {
                 state = status(&s, p.parent);
             }
         }
-        mut p = &mut s.places[i];
-        exchange(&mut p.status, state);
+        mut p := &mut s.places[i];
+        p.status = state;
     }
     for i in s.loans.len() {
-        mut live = 0;
+        mut live := 0;
         if i < saved.loans.len() {
-            mut l = &saved.loans[i];
+            mut l := &saved.loans[i];
             live = l.live;
         }
-        mut l = &mut s.loans[i];
-        exchange(&mut l.live, live);
+        mut l := &mut s.loans[i];
+        l.live = live;
     }
-    exchange(&mut s.live_ok, 0);
-    return ();
+    s.live_ok = 0;
+    return;
 }
-fn inherited_status<a, b>(s: (&a State), saved: (&b State), id: u64) -> u64 {
-    mut p = id;
+fn inherited_status<a, b>(s: &a State, saved: &b State, id: u64) -> u64 {
+    mut p := id;
     while p != 0 {
         if p < saved.places.len() + 1 {
             v := &saved.places[p - 1];
@@ -668,14 +668,14 @@ fn inherited_status<a, b>(s: (&a State), saved: (&b State), id: u64) -> u64 {
     }
     return 2;
 }
-pub fn merge<a, b>(s: (&a mut State), saved: (&b State)) -> unit {
-    mut i = s.places.len();
+pub fn merge<a, b>(s: &a mut State, saved: &b State) {
+    mut i := s.places.len();
     while i < saved.places.len() {
-        mut p = &saved.places[i];
+        mut p := &saved.places[i];
         parent := p.parent;
         copy := p.copy;
         ext := p.external;
-        mut state = 2;
+        mut state := 2;
         if ext != 0 {
             state = 1;
         } else if parent != 0 {
@@ -684,14 +684,14 @@ pub fn merge<a, b>(s: (&a mut State), saved: (&b State)) -> unit {
         filled := p.filled;
         // Linked into this state's own tree, as `field` links one (the saved state's links are
         // its own).
-        mut sibling = 0;
+        mut sibling := 0;
         if parent != 0 {
             sibling = s.places[parent - 1].child;
         }
         s.places.push(Place { parent: parent, status: state, copy: copy, filled: filled, child: 0, next: sibling, external: ext });
         if parent != 0 {
             made := s.places.len();
-            exchange(&mut s.places[parent - 1].child, made);
+            s.places[parent - 1].child = made;
         }
         i = i + 1;
     }
@@ -699,37 +699,37 @@ pub fn merge<a, b>(s: (&a mut State), saved: (&b State)) -> unit {
         old := status(&s, i + 1);
         incoming := inherited_status(&s, &saved, i + 1);
         if old != incoming {
-            mut next_status = 3;
+            mut next_status := 3;
             if (s.places[i].external != 0) && ((old == 1) || (incoming == 1)) {
                 next_status = 1;
             }
-            mut p = &mut s.places[i];
-            exchange(&mut p.status, next_status);
+            mut p := &mut s.places[i];
+            p.status = next_status;
         }
     }
-    mut j = s.loans.len();
+    mut j := s.loans.len();
     while j < saved.loans.len() {
-        mut l = &saved.loans[j];
+        mut l := &saved.loans[j];
         s.loans.push(Loan { source: l.source, parent: l.parent, mode: l.mode, live: 0, group: l.group });
         j = j + 1;
     }
     for i in saved.loans.len() {
         if i < s.loans.len() {
-            mut l = &saved.loans[i];
+            mut l := &saved.loans[i];
             live := l.live;
             if live != 0 {
-                mut l = &mut s.loans[i];
-                exchange(&mut l.live, 1);
+                mut l := &mut s.loans[i];
+                l.live = 1;
             }
         }
     }
-    exchange(&mut s.live_ok, 0);
-    return ();
+    s.live_ok = 0;
+    return;
 }
 // Whether place `id` is `root` or lies inside it (follows the parent chain; parents precede children).
-fn place_within<a>(s: (&a State), id: u64, root: u64) -> bool {
-    mut k = id;
-    mut steps = 0;
+fn place_within<a>(s: &a State, id: u64, root: u64) -> bool {
+    mut k := id;
+    mut steps := 0;
     while (k != 0) && (steps < 4096) {
         if k == root {
             return true;
@@ -741,9 +741,9 @@ fn place_within<a>(s: (&a State), id: u64, root: u64) -> bool {
 }
 // The entry place a repeating backedge consumed: the first one `backedge` refuses for, or 0. It is
 // what lets the diagnostic name the value the second iteration would use twice (native.grl).
-pub fn consumed_entry<a, b>(s: (&a State), entry: (&b State)) -> u64 {
+pub fn consumed_entry<a, b>(s: &a State, entry: &b State) -> u64 {
     for i in entry.places.len() {
-        mut p = &entry.places[i];
+        mut p := &entry.places[i];
         if p.status == 1 {
             // Consumed in the body: the place itself died, or it was whole at entry and is not
             // now. A place already partly moved before the loop (`f := r.inner;`) is not; each of
@@ -755,7 +755,7 @@ pub fn consumed_entry<a, b>(s: (&a State), entry: (&b State)) -> u64 {
             // the body moves (`eat(r.other)` after `f := r.inner;`) is a place made in the loop:
             // dead now and inside this place, it was consumed here.
             if complete(&entry, i + 1) != 0 {
-                mut j = entry.places.len();
+                mut j := entry.places.len();
                 while j < s.places.len() {
                     if (s.places[j].status != 1) && place_within(&s, j + 1, i + 1) {
                         return i + 1;
@@ -768,7 +768,7 @@ pub fn consumed_entry<a, b>(s: (&a State), entry: (&b State)) -> u64 {
     return 0;
 }
 // Entry storage cannot be consumed on a repeating backedge. Dead loop-local roots are irrelevant.
-pub fn backedge<a, b>(s: (&a State), entry: (&b State)) -> u64 {
+pub fn backedge<a, b>(s: &a State, entry: &b State) -> u64 {
     if consumed_entry(&s, &entry) != 0 {
         return 2;
     }
@@ -782,7 +782,7 @@ pub fn backedge<a, b>(s: (&a State), entry: (&b State)) -> u64 {
             }
         }
     }
-    mut i = entry.loans.len();
+    mut i := entry.loans.len();
     while i < s.loans.len() {
         current := &s.loans[i];
         live := current.live;
@@ -790,7 +790,7 @@ pub fn backedge<a, b>(s: (&a State), entry: (&b State)) -> u64 {
         source := current.source;
         parent := current.parent;
         if live != 0 {
-            mut stable = 0;
+            mut stable := 0;
             if mode == 0 {
                 for j in entry.loans.len() {
                     old := &entry.loans[j];
@@ -813,11 +813,11 @@ pub fn backedge<a, b>(s: (&a State), entry: (&b State)) -> u64 {
 }
 // Access through an existing loan may project disjoint fields even when a sibling is reborrowed.
 // The parent authority and its ancestors are ignored; every other overlapping loan still counts.
-pub fn access_loan<a>(s: (&a State), parent: u64, target: u64, write: u64) -> u64 {
+pub fn access_loan<a>(s: &a State, parent: u64, target: u64, write: u64) -> u64 {
     if parent == 0 || s.loans.len() < parent {
         return 1;
     }
-    mut p = &s.loans[parent - 1];
+    mut p := &s.loans[parent - 1];
     live := p.live;
     mode := p.mode;
     source := p.source;
@@ -835,10 +835,10 @@ pub fn access_loan<a>(s: (&a State), parent: u64, target: u64, write: u64) -> u6
         return e;
     }
     for i in s.loans.len() {
-        mut l = &s.loans[i];
+        mut l := &s.loans[i];
         active := l.live;
         m := l.mode;
-        mut p = l.source;
+        mut p := l.source;
         if active != 0 {
             if !loan_ancestor(&s, i + 1, parent) && !split_apart(&s, i + 1, parent, 0) {
                 if write != 0 || m != 0 {
@@ -851,17 +851,17 @@ pub fn access_loan<a>(s: (&a State), parent: u64, target: u64, write: u64) -> u6
     }
     return 0;
 }
-pub fn reborrow_place<a>(s: (&a mut State), parent: u64, target: u64, mode: u64) -> u64 {
+pub fn reborrow_place<a>(s: &a mut State, parent: u64, target: u64, mode: u64) -> u64 {
     if 1 < mode {
         return 0;
     }
     if access_loan(&s, parent, target, mode) != 0 {
         return 0;
     }
-    mut p = &s.loans[parent - 1];
+    mut p := &s.loans[parent - 1];
     pmode := p.mode;
     gp := p.parent;
-    mut authority = parent;
+    mut authority := parent;
     if pmode == 0 {
         authority = gp;
     }
@@ -869,7 +869,7 @@ pub fn reborrow_place<a>(s: (&a mut State), parent: u64, target: u64, mode: u64)
     live_made(&mut s);
     return s.loans.len();
 }
-pub fn can_cleanup<a>(s: (&a State), id: u64) -> bool {
+pub fn can_cleanup<a>(s: &a State, id: u64) -> bool {
     if id == 0 || s.places.len() < id {
         return false;
     }
