@@ -12,7 +12,9 @@
 //     text compiles in both and an editor that uses the JS engine highlights what VS Code does.
 //  3. fixture lines - nearly all of them verbatim lines from this tree - tokenize to the scopes
 //     the grammar claims: keywords, types, a function name, a numeric literal with a suffix, a
-//     string and the escape inside it, a line comment, `@`-forms, lifetimes, closures, operators.
+//     string and the escape inside it, a line comment, `@`-forms, lifetimes, closures, operators,
+//     and the 0.4.0 forms of docs/design/grail-0.4.0-spec.md (raw/byte/`f"..."` strings, labels,
+//     `defer`, `distinct`, `pub(crate)`, `.*`, `??`, `..=`, `.Variant`).
 //
 // The tokenizer is the real TextMate engine (`vscode-textmate` + `vscode-oniguruma`) when those
 // packages are installed, and otherwise a small self-contained matcher over the grammar's own
@@ -449,6 +451,151 @@ const fixtures = [
     ],
     absent: [['parse(flag)', 'comment.line.double-slash.grail']],
   },
+  {
+    where: 'spec 1.4: byte, raw and raw byte strings (synthetic)',
+    line: 'a := b"GET\\n"; p := r"C:\\dir"; q := r#"say "hi""#; z := br#"\\x00"#;',
+    expect: [
+      ['b"', 'storage.type.string.grail'],
+      ['GET', 'string.quoted.double.byte.grail'],
+      ['\\n', 'constant.character.escape.grail'],
+      ['C:', 'string.quoted.raw.grail'],
+      ['say "hi"', 'string.quoted.raw.grail'],
+      ['"#;', 'string.quoted.raw.grail'],
+      ['br', 'storage.type.string.grail'],
+      ['\\x00', 'string.quoted.raw.grail'],
+    ],
+    absent: [
+      ['\\dir', 'constant.character.escape.grail'],
+      ['hi', 'string.quoted.double.grail'],
+    ],
+  },
+  {
+    where: 'spec 1.4: an interpolated string (synthetic)',
+    line: 's := f"id={id}, n={xs.len()} {{lit}}";',
+    expect: [
+      ['f"', 'storage.type.string.grail'],
+      ['id=', 'string.interpolated.grail'],
+      ['{id}', 'punctuation.section.interpolation.begin.grail'],
+      ['id}', 'meta.embedded.expression.grail'],
+      ['len', 'entity.name.function.grail'],
+      ['{{', 'constant.character.escape.grail'],
+      ['}}', 'constant.character.escape.grail'],
+    ],
+    absent: [['lit', 'meta.embedded.expression.grail']],
+  },
+  {
+    where: 'spec 1.1-1.3: bindings, postfix deref, inclusive ranges, coalesce (synthetic)',
+    line: '    mut n := p.*.len ?? 0; r.* += 1; for i in 0..=n { b := ^x; c := !ok && y || z ^ w; }',
+    expect: [
+      [':=', 'keyword.operator.grail'],
+      ['.*', 'keyword.operator.grail'],
+      ['??', 'keyword.operator.grail'],
+      ['..=', 'keyword.operator.grail'],
+      ['+=', 'keyword.operator.grail'],
+      ['^x', 'keyword.operator.grail'],
+      ['!ok', 'keyword.operator.grail'],
+      ['&&', 'keyword.operator.grail'],
+      ['||', 'keyword.operator.grail'],
+      ['^ w', 'keyword.operator.grail'],
+      ['len', 'variable.other.property.grail'],
+    ],
+  },
+  {
+    where: 'spec 3.1-3.2: defer, errdefer and an early exit (synthetic)',
+    line: '    defer f.close(); errdefer buf.drop(); v := it.next() ?? return;',
+    expect: [
+      ['defer', 'keyword.control.grail'],
+      ['errdefer', 'keyword.control.grail'],
+      ['??', 'keyword.operator.grail'],
+      ['return', 'keyword.control.grail'],
+    ],
+  },
+  {
+    where: 'spec 3.8 and 1.5: distinct newtypes and crate visibility (synthetic)',
+    line: 'pub(crate) distinct EntityId = u32;',
+    expect: [
+      ['pub', 'storage.modifier.grail'],
+      ['crate', 'storage.modifier.visibility.grail'],
+      ['distinct', 'storage.type.grail'],
+      ['EntityId', 'entity.name.type.grail'],
+      ['u32', 'support.type.grail'],
+    ],
+  },
+  {
+    where: 'spec 1.5: attributes on a declaration (synthetic)',
+    line: '@c @packed @align(16) @move struct Header { pub len: usize, tag: u8 }',
+    expect: [
+      ['@c', 'meta.attribute.grail'],
+      ['c @', 'entity.other.attribute-name.grail'],
+      ['packed', 'entity.other.attribute-name.grail'],
+      ['align', 'entity.other.attribute-name.grail'],
+      ['16', 'constant.numeric.grail'],
+      ['move', 'entity.other.attribute-name.grail'],
+      ['Header', 'entity.name.type.grail'],
+      ['usize', 'support.type.grail'],
+    ],
+  },
+  {
+    where: 'attributes on functions (synthetic)',
+    line: '@inline @cold @test fn check() requires n > 0 ensures n < 9 where T: Hash {',
+    expect: [
+      ['inline', 'entity.other.attribute-name.grail'],
+      ['cold', 'entity.other.attribute-name.grail'],
+      ['test', 'entity.other.attribute-name.grail'],
+      ['requires', 'keyword.other.contract.grail'],
+      ['ensures', 'keyword.other.contract.grail'],
+      ['where', 'keyword.other.contract.grail'],
+    ],
+  },
+  {
+    where: 'compiler/fmt.grl: loop labels, a lifetime and a character literal (synthetic)',
+    line: "    'outer: loop { if c == 'a' { break 'outer; } } s: &'static str = \"x\";",
+    expect: [
+      ['outer', 'entity.name.label.grail'],
+      ['outer;', 'entity.name.label.grail'],
+      ['break', 'keyword.control.grail'],
+      ["'a'", 'string.quoted.single.grail'],
+      ['static', 'storage.modifier.lifetime.grail'],
+      ['str', 'support.type.grail'],
+    ],
+    absent: [['loop', 'string.quoted.single.grail']],
+  },
+  {
+    where: 'spec 3.3 and 3.6: enum dot-shorthand, typed enums and or-patterns (synthetic)',
+    line: 'enum Mode: u8 { Opaque = 0 } m := .Alpha; match m { .A | .B => x.field, _ => 0 }',
+    expect: [
+      ['Mode', 'entity.name.type.grail'],
+      ['u8', 'support.type.grail'],
+      ['Alpha', 'variable.other.enummember.grail'],
+      ['A |', 'variable.other.enummember.grail'],
+      ['B =>', 'variable.other.enummember.grail'],
+      ['field', 'variable.other.property.grail'],
+      ['=>', 'keyword.operator.grail'],
+    ],
+  },
+  {
+    where: 'spec 1.1 and 1.5: use-as, Self, self and literals (synthetic)',
+    line: 'use std::io as io; impl Point { fn get(&self) -> Self { if true { self } else { Self { x: 0, .. } } } }',
+    expect: [
+      ['use', 'keyword.control.import.grail'],
+      ['as', 'keyword.other.as.grail'],
+      ['impl', 'storage.type.grail'],
+      ['self)', 'variable.language.self.grail'],
+      ['Self', 'support.type.grail'],
+      ['true', 'constant.language.boolean.grail'],
+      ['else', 'keyword.control.grail'],
+      ['..', 'keyword.operator.grail'],
+    ],
+  },
+  {
+    where: 'removed 0.3.0 keywords are no longer highlighted (synthetic)',
+    line: 'record Old { u: unit }',
+    expect: [['Old', 'entity.name.type.grail']],
+    absent: [
+      ['record', 'storage.type.grail'],
+      ['unit', 'support.type.grail'],
+    ],
+  },
 ];
 
 for (const engine of engines) {
@@ -471,7 +618,7 @@ for (const engine of engines) {
   }
 }
 
-console.log(`\ngrammar: ${relative(root, grammarPath)} (${grammar.patterns.length} top-level patterns, ${Object.keys(grammar.repository).length} repository group)`);
+console.log(`\ngrammar: ${relative(root, grammarPath)} (${grammar.patterns.length} top-level patterns, ${Object.keys(grammar.repository).length} repository groups)`);
 console.log(`regexes: ${regexes.length} compile in JavaScript; ${scopes.size} scopes, all TextMate conventions`);
 console.log(`engines: ${engines.map(engine => engine.name).join('; ')}`);
 console.log(`fixtures: ${fixtures.length} lines x ${engines.length} engine(s), ${checks} checks passed`);

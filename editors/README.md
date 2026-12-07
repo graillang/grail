@@ -13,21 +13,30 @@ editor that reads TextMate grammars):
 
 ## What is highlighted
 
-Declarations and their names (`fn`, `struct`, `enum`, `interface`, `impl`, `handle`, `record`,
-`type`, `module`, `use`, `const`, `extern`), `pub` and `mut`, the control keywords (`if`, `else`,
-`while`, `loop`, `for`, `in`, `match`, `return`, `break`, `continue`, `unsafe`, `let`), `self` and
-`Self`, the built-in types (`u8`..`u64`, `i8`..`i64`, `f32`, `f64`, `bool`, `char`, `string`,
-`unit`, `CStr`, `CPtr`, `CMutPtr`, `Fn`, `FnMut`, …), string and character literals with their
-escapes, numeric literals in every form the lexer accepts (`0x3FF`, `0b1010`, `1_000`, `65533u32`,
-`0u64`, `3.0e38`, `5f32`), `//` comments, and the operators — `->`, `=>`, `::`, `|?`, `:=`, `..`,
-`**`, `&&`, `||`, the compound assignments and the single-character ones.
+Declarations and their names (`fn`, `struct`, `enum`, `error`, `interface`, `impl`, `handle`,
+`distinct`, `type`, `module`, `use … as …`, `const`, `static`, `extern`), `pub`, `pub(crate)` and
+`mut`, the control keywords (`if`, `else`, `while`, `loop`, `for`, `in`, `match`, `return`,
+`break`, `continue`, `unsafe`, `let`, `defer`, `errdefer`), the contract keywords (`requires`,
+`ensures`, `where`), `self` and `Self`, `true` and `false`, the built-in types (`u8`..`u64`,
+`usize`, `i8`..`i64`, `isize`, `f32`, `f64`, `bool`, `char`, `str`, `string`, `anyerror`, `CStr`,
+`CPtr`, `CMutPtr`, `Fn`, `FnMut`, …), string and character literals with their escapes — byte
+strings `b"…"`, raw strings `r"…"`, `r#"…"#`, `br"…"`, `br#"…"#`, and interpolated strings
+`f"id={id}"` with each `{…}` and the `{{`/`}}` escapes marked — numeric literals in every form the
+lexer accepts (`0x3FF`, `0b1010`, `1_000`, `65533u32`, `0u64`, `3.0e38`, `5f32`), `//` comments,
+and the operators — `->`, `=>`, `::`, `:=`, `..`, `..=`, `??`, `.*`, `**`, `&&`, `||`, `!`, `?`,
+`^`, the compound assignments and the single-character ones. The 0.3.0 keywords that 0.4.0
+removes (`record`, `unit`) are no longer highlighted.
 
 Grail-specific forms have their own scopes:
 
 | Form | Scope |
 | --- | --- |
 | `@if`, `@for`, `@assert`, `@embed`, `@name(...)`, `@expr` and any other `@` form (`<@k: u64>`, `x.@f`) | `meta.attribute.grail` |
-| lifetime parameters and names (`<a>`, `<a, b>`, `&a T`, `&a mut T`, `&a [u8]`) | `storage.modifier.lifetime.grail` |
+| attribute names (`@c`, `@move`, `@packed`, `@align(16)`, `@derive`, `@inline`, `@cold`, `@test`) | `entity.other.attribute-name.grail` inside `meta.attribute.grail` |
+| lifetime parameters and names (`<a>`, `<a, b>`, `&a T`, `&a mut T`, `&a [u8]`, `&'static str`) | `storage.modifier.lifetime.grail` |
+| loop labels (`'outer: loop`, `break 'outer;`) | `entity.name.label.grail` |
+| enum dot-shorthand (`.Alpha`, `.A \| .B =>`) | `variable.other.enummember.grail` |
+| `f"…"` interpolations | `meta.interpolation.grail`, the expression `meta.embedded.expression.grail` |
 | `extern "C" lib "vulkan" fn …` | `meta.extern.grail`, with `lib` as `keyword.other.lib.grail` |
 | closure heads (`\|x: u64\| -> u64 {`, `\|\|`, `\|x\|`) | `meta.function.closure.grail`, parameters `variable.parameter.grail` |
 | a function name after `fn`, and a name called as a function | `entity.name.function.grail` |
