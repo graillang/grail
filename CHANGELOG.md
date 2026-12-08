@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [0.4.1] (2026-12-08)
+
 - **Diagnostics spell where `?` binds (`compiler/native.grl`)**: a reference to or box of an optional prints as `&(T?)` / `&mut (T?)` / `^(T?)`, and an optional raw pointer as `(*T)?`. Before, `&(T?)` printed as `&T?`, the optional reference, so a mismatch between the two read "expected `&T?`, found `&T?`". A mismatch that differs only in where the `?` binds also gets a help line naming both spellings. Parsing is unchanged.
 
 ## [0.4.0] (2026-12-07)
