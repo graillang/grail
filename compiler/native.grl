@@ -17865,17 +17865,56 @@ fn borrowed_object_type<a>(c: &a mut C, ty: u64) -> u64 {
     }
     return 0;
 }
+// Whether `r` is a reference to an optional `&(T?)` and `o` the optional reference `&T?` to the same
+// `T` (either mutability): the one mismatch whose two sides differ only in where the `?` binds.
+fn reference_option_swapped<a>(c: &a mut C, r: u64, o: u64) -> bool {
+    if (ty_kind(&mut c, r) != 7) || !is_option_storage(&mut c, o) {
+        return false;
+    }
+    held := ty_arg(&mut c, r);
+    if !is_option_storage(&mut c, held) {
+        return false;
+    }
+    held_args := type_args(&mut c, held);
+    o_args := type_args(&mut c, o);
+    if (held_args.len() != 1) || (o_args.len() != 1) || (ty_kind(&mut c, o_args[0]) != 7) {
+        return false;
+    }
+    return same_type(&mut c, held_args[0], ty_arg(&mut c, o_args[0])) != 0;
+}
+// The referent of `&T` / `&mut T` / `^T`, as written: `&T?` and `^T?` are optional references and
+// boxes (the `?` applies after the `&` or `^`), so a reference to or box of an optional is spelled
+// `&(T?)` / `^(T?)`. Without the parentheses the two types read the same in a diagnostic.
+fn push_source_pointee<a, b>(out: &a mut u8[], c: &b mut C, ty: u64) {
+    wrap := is_option_storage(&mut c, ty);
+    if wrap {
+        out.push(40);
+    }
+    push_bytes(&mut out, source_type_name(&mut c, ty));
+    if wrap {
+        out.push(41);
+    }
+}
 fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
     mut out := u8[];
     if ty == 0 {
         push_bytes(&mut out, "u64");
         return out;
     }
-    // `T?` is spelled the way it is written, not as the `result::Option<T>` it names.
+    // `T?` is spelled the way it is written, not as the `result::Option<T>` it names. A raw pointer
+    // takes the `?` into its pointee (`*T?` is `*(T?)`), so an optional raw pointer is `(*T)?`.
     if is_option_storage(&mut c, ty) {
         inner := type_args(&mut c, ty);
         if inner.len() == 1 {
-            mut text := source_type_name(&mut c, inner[0]);
+            mut text := u8[];
+            wrap := ty_kind(&mut c, inner[0]) == 34;
+            if wrap {
+                text.push(40);
+            }
+            push_bytes(&mut text, source_type_name(&mut c, inner[0]));
+            if wrap {
+                text.push(41);
+            }
             text.push(63);
             return text;
         }
@@ -17991,7 +18030,7 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
     }
     if k == 38 {
         out.push(94);
-        push_bytes(&mut out, source_type_name(&mut c, arg));
+        push_source_pointee(&mut out, &mut c, arg);
         return out;
     }
     if k == 2 {
@@ -18015,8 +18054,7 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
         if ty_mode(&mut c, ty) != 0 {
             push_bytes(&mut out, "mut ");
         }
-        inner := source_type_name(&mut c, arg);
-        push_bytes(&mut out, inner);
+        push_source_pointee(&mut out, &mut c, arg);
         return out;
     }
     if (k == 9) && (arg < c.tnames.len()) {
@@ -18197,6 +18235,9 @@ fn require_type<a>(c: &a mut C, actual: u64, expected: u64) {
                     );
                 }
             }
+        }
+        if reference_option_swapped(&mut c, want, actual) || reference_option_swapped(&mut c, actual, want) {
+            diag_help(&mut c, "`&T?` is an optional reference, `(&T)?`; a reference to an optional is written `&(T?)`");
         }
         mut said := copy_bytes("expected `");
         wanted := source_type_name(&mut c, want);
