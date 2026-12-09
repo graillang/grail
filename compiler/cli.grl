@@ -920,6 +920,47 @@ fn link_inputs<a, b>(asm: &a [u8], base: &b [u8]) -> u8[][] {
     }
     return out;
 }
+// Exported C-ABI symbols (`// grail-export: NAME` lines emitted by the compiler).
+fn export_symbols<a>(asm: &a [u8]) -> u8[][] {
+    text := host::read_file(asm);
+    prefix := "// grail-export: ";
+    mut out := u8[][];
+    mut start: u64 = 0;
+    mut i: u64 = 0;
+    while i <= text.len() {
+        if (i == text.len()) || (text[i] == 10) {
+            mut line := u8[];
+            for j in i - start {
+                line.push(text[start + j]);
+            }
+            if starts(line, prefix) {
+                mut sym := u8[];
+                mut k := prefix.len();
+                while k < line.len() {
+                    sym.push(line[k]);
+                    k += 1;
+                }
+                while (sym.len() > 0) && ((sym[sym.len() - 1] == 32) || (sym[sym.len() - 1] == 13)) {
+                    sym.pop()!;
+                }
+                if sym.len() != 0 {
+                    mut seen := false;
+                    for e in out.len() {
+                        if eq(item(&out, e), sym) {
+                            seen = true;
+                        }
+                    }
+                    if !seen {
+                        out.push(sym);
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return out;
+}
 // A shared-library input (-lNAME) makes the ELF executable dynamically linked: ld.lld then needs
 // the platform loader, the system library directories, which it has no defaults for, and libc.
 fn dynamic_link_flags<a, b>(target: &a [u8], inputs: &b u8[][]) -> u8[][] {
@@ -1428,7 +1469,16 @@ fn build_argv<a, b, d, e, g, k>(
     }
     // B1 stage 2: `grail check --interface DIR` writes the interfaces, `grail build --interface DIR`
     // reads them instead of the modules' sources, and `--verify` compares the two.
-    if no_entry {
+    lib_shared := (flags / 1048576) % 2;
+    lib_static := (flags / 2097152) % 2;
+    if (lib_shared != 0) || (lib_static != 0) {
+        if no_entry {
+            command.push(copy("--pic"));
+            command.push(copy("--no-entry"));
+        } else {
+            command.push(copy("--lib"));
+        }
+    } else if no_entry {
         command.push(copy("--no-entry"));
     }
     if (check_only != 0) && (split == 0) && (emit_ir == 0) {
@@ -1507,7 +1557,7 @@ fn sources_embed<a, b, d>(store: &d mut Cache, entry: &a [u8], modules: &b u8[][
 fn release_part<a>(object: &a [u8]) -> u8[] {
     return cat(object, ".s.o");
 }
-fn release_optimise<a, b>(assemble: &a u8[][], asm: &b [u8], object: &b [u8], emulation: &b [u8]) -> u8[][][] {
+fn release_optimise<a, b>(assemble: &a u8[][], asm: &b [u8], object: &b [u8], emulation: &b [u8], pic: bool = false) -> u8[][][] {
     lifted := cat(asm, ".ll");
     optimised := cat(object, ".ll.o");
     native_part := release_part(object);
@@ -1528,6 +1578,9 @@ fn release_optimise<a, b>(assemble: &a u8[][], asm: &b [u8], object: &b [u8], em
                 clang.push(item(&assemble, i));
             }
         }
+    }
+    if pic {
+        clang.push(copy("-fPIC"));
     }
     clang.push(copy("-c"));
     // ThinLTO across units (docs/design/separate-compilation.md, "Release builds: ThinLTO across
@@ -1562,6 +1615,21 @@ fn compile_mode<a, b, d, e, g, k>(
     report_checks := (flags / 16384) % 2;
     quiet_flag := ((flags / 262144) % 2 != 0) || progress_quiet();
     verbose_flag := ((flags / 524288) % 2 != 0) || progress_verbose();
+    lib_shared := (flags / 1048576) % 2;
+    lib_static := (flags / 2097152) % 2;
+    lib_kind: u64 = if lib_shared != 0 { 1 } else if lib_static != 0 { 2 } else { 0 };
+    if (lib_shared != 0) && (lib_static != 0) {
+        say("grail: --shared and --staticlib cannot be combined");
+        return 1;
+    }
+    if (lib_kind != 0) && !eq(target, "x86_64") {
+        say("grail: --shared and --staticlib are currently implemented for Linux x86_64");
+        return 1;
+    }
+    if (lib_kind != 0) && (split != 0) {
+        say("grail: --shared/--staticlib and --split cannot be combined");
+        return 1;
+    }
     build_start := host::now_ms();
     if release != 0 {
         // The LLVM backend lifts the Linux streams; a release build of another platform, or one
@@ -1759,7 +1827,7 @@ fn compile_mode<a, b, d, e, g, k>(
     mut program := u8[];
     if cache != 0 {
         id = cache_build_id(&mut store, &command, asm, emulation, &assemble);
-        program = cache_program_key(&mut store, &id, target, asm);
+        program = cache_program_key(&mut store, &id, target, asm, lib_kind);
         // `--verify` asks for the interfaces to be checked against the sources, and `--check` asks for
         // the program to be checked at all: a build that skips the compiler run has to skip the
         // shortcut instead.
@@ -1811,7 +1879,8 @@ fn compile_mode<a, b, d, e, g, k>(
             cache,
             &mut js,
             &env,
-            progress_mode
+            progress_mode,
+            lib_kind
         );
         jobs::give_all(&mut js);
         if made.len() != 0 {
@@ -1870,7 +1939,7 @@ fn compile_mode<a, b, d, e, g, k>(
             &assemble
         );
     }
-    optimise := release_optimise(&assemble, asm, object, emulation);
+    optimise := release_optimise(&assemble, asm, object, emulation, lib_kind != 0);
     assemble.push(copy(asm));
     assemble.push(copy("-o"));
     if release != 0 {
@@ -1949,28 +2018,14 @@ fn compile_mode<a, b, d, e, g, k>(
         }
         return 0;
     }
-    mut link := u8[][
-        tool("GRAIL_LINKER", "ld.lld"),
-        copy("-m"),
-        emulation,
-        copy(object)
-    ];
     inputs := link_inputs(asm, dirname(entry));
-    for i in inputs.len() {
-        link.push(item(&inputs, i));
-    }
-    dynamic := dynamic_link_flags(target, &inputs);
-    for i in dynamic.len() {
-        link.push(item(&dynamic, i));
-    }
-    link.push(copy("-o"));
-    link.push(copy(output));
+    exports := export_symbols(asm);
     mut link_prog := progress_init(!quiet_flag && (diag.len() == 0) && ((store.quiet == 0) || verbose_flag), verbose_flag);
     if link_prog.enabled {
         progress_linking(&mut link_prog, output, 0);
     }
-    if host::command(link) != 0 {
-        say("grail: linking failed (needs ld.lld)");
+    single_objs := u8[][copy(object)];
+    if link_objects(output, target, emulation, &single_objs, &inputs, "", lib_kind, &exports) != 0 {
         return 1;
     }
     if link_prog.enabled {
@@ -2588,9 +2643,15 @@ fn write_unit_links<a>(stem: &a [u8], asm: &a [u8], files: &a u8[][]) -> u64 {
         return 1;
     }
     inputs := link_inputs(asm, base);
+    exps := export_symbols(asm);
     mut text := u8[];
     for i in inputs.len() {
         push_bytes(&mut text, item(&inputs, i));
+        text.push(10);
+    }
+    for i in exps.len() {
+        push_bytes(&mut text, "export:");
+        push_bytes(&mut text, item(&exps, i));
         text.push(10);
     }
     return host::write_file(unit_links_path(stem), text);
@@ -3390,7 +3451,8 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     cache: u64,
     js: &jb mut jobs::Jobs,
     env: &ev u8[][],
-    progress_mode: u64 = 0
+    progress_mode: u64 = 0,
+    lib_kind: u64 = 0
 ) -> u64 {
     compiler := item(&command, 0);
     mut flags := u8[][];
@@ -3446,6 +3508,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     }
     mut objects := u8[][];
     mut link := u8[][];
+    mut exports := u8[][];
     mut built := 0;
     // What each module's run is doing. A module is started as soon as the modules it reads are
     // finished, so independent modules compile at the same time, one process each; what the build
@@ -3584,7 +3647,12 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             mut run := u8[][compiler.copy(), copy("unit-build")];
             mut compile := u8[][compiler.copy()];
             for f in flags.len() {
-                compile.push(item(&flags, f));
+                fl := item(&flags, f);
+                if eq(fl, "--lib") && !eq(name, entry_name) {
+                    compile.push(copy("--pic"));
+                } else {
+                    compile.push(fl);
+                }
             }
             if !eq(name, base[0]) {
                 compile.push(copy("--use"));
@@ -3625,6 +3693,9 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 // (target and name, and the files it is built from), not by its contents, so an
                 // edit refiles the module's own pack and no other (fncache "Packs").
                 mut pack_id := copy(target);
+                if lib_kind != 0 {
+                    push_bytes(&mut pack_id, "-pic");
+                }
                 pack_id.push(10);
                 push_bytes(&mut pack_id, name);
                 for f in groups[g].files.len() {
@@ -3671,7 +3742,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 // (`--object`); a release unit still has its LLVM module to compile and archive.
                 unit_object := cat(stem, ".o");
                 if inproc && (release != 0) {
-                    steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation);
+                    steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0);
                     for q in steps.len() {
                         run.push(decimal(steps[q].len()));
                         for w in steps[q].len() {
@@ -3688,7 +3759,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     run.push(copy("-o"));
                     if release != 0 {
                         run.push(release_part(unit_object));
-                        steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation);
+                        steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0);
                         for q in steps.len() {
                             run.push(decimal(steps[q].len()));
                             for w in steps[q].len() {
@@ -3935,7 +4006,11 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
         }
         objects.push(unit_obj);
         for l in unit_links(stem) {
-            add_link(&mut link, l);
+            if starts(l, "export:") {
+                add_link(&mut exports, tail_from(l, 7));
+            } else {
+                add_link(&mut link, l);
+            }
         }
         groups[pick].done = 1;
         built += 1;
@@ -3963,7 +4038,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     if prog.enabled {
         progress_linking(&mut prog, output, total);
     }
-    if link_objects(output, target, emulation, &objects, &link, thin_cache) != 0 {
+    if link_objects(output, target, emulation, &objects, &link, thin_cache, lib_kind, &exports) != 0 {
         return 1;
     }
     if prog.enabled {
@@ -4080,27 +4155,135 @@ fn add_link<a, b>(link: &a mut u8[][], input: &b [u8]) {
 }
 // One link, from objects already on disk: the cache reuses exactly this, so a cached image and an
 // uncached one are the same link of the same objects.
-fn link_objects<a, b, d, e, g, k>(
+fn link_objects<a, b, d, e, g, k, x>(
     output: &a [u8],
     target: &b [u8],
     emulation: &d [u8],
     objects: &e u8[][],
     inputs: &g u8[][],
-    thin_cache: &k [u8] = ""
+    thin_cache: &k [u8] = "",
+    lib_kind: u64 = 0,
+    exports: &x u8[][] = &u8[][]
 ) -> u64 {
-    mut link := u8[][
-        tool("GRAIL_LINKER", "ld.lld"),
-        copy("-m"),
-        copy(emulation)
-    ];
-    // Release units are archives of a native part and ThinLTO bitcode (release_optimise): every
-    // member is part of the program, and the bitcode is optimised across units here.
     mut thin := false;
     for i in objects.len() {
         if is_archive(item(&objects, i)) {
             thin = true;
             break;
         }
+    }
+    if lib_kind == 2 {
+        // Static C-ABI archive: relocatable merge of Grail objects (and ThinLTO bitcode),
+        // localize every internal Grail symbol via objcopy so callers (including Grail executables)
+        // never collide on rt_state/rt_tls_record/f_*, then archive with ar.
+        merged := cat(output, ".grail-merged.o");
+        mut merge := u8[][
+            tool("GRAIL_LINKER", "ld.lld"),
+            copy("-m"),
+            copy(emulation),
+            copy("-r")
+        ];
+        if thin {
+            merge.push(copy("--whole-archive"));
+        }
+        for i in objects.len() {
+            merge.push(item(&objects, i));
+        }
+        if thin {
+            merge.push(copy("--no-whole-archive"));
+            merge.push(cat("--thinlto-jobs=", decimal(thin_jobs())));
+            if thin_cache.len() != 0 {
+                merge.push(cat("--thinlto-cache-dir=", thin_cache));
+            }
+        }
+        merge.push(copy("-o"));
+        merge.push(merged.copy());
+        if host::command(merge) != 0 {
+            say("grail: relocatable link for --staticlib failed (needs ld.lld)");
+            return 1;
+        }
+        exp_path := cat(output, ".grail-exports.txt");
+        mut exp_text := u8[];
+        for i in exports.len() {
+            push_bytes(&mut exp_text, item(&exports, i));
+            exp_text.push(10);
+        }
+        if host::write_file(exp_path, exp_text) != 0 {
+            host::remove(merged, 0);
+            say("grail: could not write --staticlib export list");
+            return 1;
+        }
+        mut oc := u8[][
+            tool("GRAIL_OBJCOPY", "llvm-objcopy"),
+            cat("--keep-global-symbols=", exp_path),
+            merged.copy()
+        ];
+        mut oc_rc := host::command(oc);
+        if oc_rc != 0 {
+            mut oc2 := u8[][
+                copy("objcopy"),
+                cat("--keep-global-symbols=", exp_path),
+                merged.copy()
+            ];
+            oc_rc = host::command(oc2);
+        }
+        host::remove(exp_path, 0);
+        if oc_rc != 0 {
+            host::remove(merged, 0);
+            say("grail: symbol localization for --staticlib failed (needs llvm-objcopy or objcopy)");
+            return 1;
+        }
+        host::remove(output, 0);
+        mut ar := u8[][
+            tool("GRAIL_AR", "llvm-ar"),
+            copy("rcs"),
+            copy(output),
+            merged.copy()
+        ];
+        mut ar_rc := host::command(ar);
+        if ar_rc != 0 {
+            mut ar2 := u8[][
+                copy("ar"),
+                copy("rcs"),
+                copy(output),
+                merged.copy()
+            ];
+            ar_rc = host::command(ar2);
+        }
+        host::remove(merged, 0);
+        if ar_rc != 0 {
+            say("grail: archiving --staticlib failed (needs llvm-ar or ar)");
+            return 1;
+        }
+        return 0;
+    }
+    mut link := u8[][
+        tool("GRAIL_LINKER", "ld.lld"),
+        copy("-m"),
+        copy(emulation)
+    ];
+    mut ver_path := u8[];
+    if lib_kind == 1 {
+        link.push(copy("-shared"));
+        link.push(copy("-Bsymbolic"));
+        link.push(copy("-soname"));
+        link.push(basename(output));
+        ver_path = cat(output, ".grail-exports.ver");
+        mut ver := copy("{\n");
+        if exports.len() != 0 {
+            push_bytes(&mut ver, "  global:\n");
+            for i in exports.len() {
+                push_bytes(&mut ver, "    ");
+                push_bytes(&mut ver, item(&exports, i));
+                push_bytes(&mut ver, ";\n");
+            }
+        }
+        push_bytes(&mut ver, "  local:\n    *;\n};\n");
+        if host::write_file(ver_path, ver) != 0 {
+            say("grail: could not write --shared version script");
+            return 1;
+        }
+        link.push(cat("--version-script=", ver_path));
     }
     if thin {
         link.push(copy("--whole-archive"));
@@ -4118,13 +4301,25 @@ fn link_objects<a, b, d, e, g, k>(
     for i in inputs.len() {
         link.push(item(&inputs, i));
     }
-    dynamic := dynamic_link_flags(target, inputs);
-    for i in dynamic.len() {
-        link.push(item(&dynamic, i));
+    if lib_kind == 1 {
+        link.push(copy("-L/usr/lib"));
+        link.push(copy("-L/usr/lib64"));
+        link.push(cat(cat("-L/usr/lib/", target), "-linux-gnu"));
+        link.push(cat(cat("-L/lib/", target), "-linux-gnu"));
+        link.push(copy("-lc"));
+    } else {
+        dynamic := dynamic_link_flags(target, inputs);
+        for i in dynamic.len() {
+            link.push(item(&dynamic, i));
+        }
     }
     link.push(copy("-o"));
     link.push(copy(output));
-    if host::command(link) != 0 {
+    rc := host::command(link);
+    if ver_path.len() != 0 {
+        host::remove(ver_path, 0);
+    }
+    if rc != 0 {
         say("grail: linking failed (needs ld.lld)");
         return 1;
     }
@@ -6088,10 +6283,13 @@ fn cache_program_key<a, b, d, e>(
     c: &a mut Cache,
     id: &b BuildId,
     target: &d [u8],
-    asm: &e [u8]
+    asm: &e [u8],
+    lib_kind: u64 = 0
 ) -> u8[] {
     mut buf := u8[];
-    push_bytes(&mut buf, "grail-cache-program 1\ntarget ");
+    push_bytes(&mut buf, "grail-cache-program 1\nkind ");
+    cache_decimal(&mut buf, lib_kind);
+    push_bytes(&mut buf, "\ntarget ");
     push_bytes(&mut buf, target);
     push_bytes(&mut buf, "\nflags ");
     push_bytes(&mut buf, id.flags);
@@ -6502,7 +6700,9 @@ struct Options {
     // `--quiet` / `--verbose`: suppress or expand live Cargo-style build progress on stderr.
     quiet: u64,
     verbose: u64,
-    contracts: u64
+    contracts: u64,
+    shared: u64,
+    staticlib: u64
 }
 // The code-generation flag vector, in one place: it is what the compiler is told, and what the build
 // cache keys on. Bit 0 check only, 1 debug, 2 deny ambient host, 3 split, 4/5 overflow, 6 cache,
@@ -6549,6 +6749,10 @@ fn flag_bits<a>(o: &a Options, check_only: bool = false) -> u64 {
         * 262144
         + o.verbose
         * 524288
+        + o.shared
+        * 1048576
+        + o.staticlib
+        * 2097152
         // A release build wraps by default; `--overflow=` on the command line still decides.
         + ((o.release != 0) && (o.overflow == 0)).u64()
         * 16;
@@ -6668,6 +6872,8 @@ const F_VERBOSE: u64 = 46;
 const F_CONTRACTS_CHECK: u64 = 47;
 const F_CONTRACTS_ASSUME: u64 = 48;
 const F_CONTRACTS_OFF: u64 = 49;
+const F_SHARED: u64 = 50;
+const F_STATICLIB: u64 = 51;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -6677,6 +6883,8 @@ fn flag_table() -> Flag[] {
         Flag { word: copy("--module-root"), kind: FLAG_LIST, field: F_ROOTS },
         Flag { word: copy("--emit-interface"), kind: FLAG_TEXT, field: F_IFACE_EMIT },
         Flag { word: copy("--no-entry"), kind: FLAG_SWITCH, field: F_NO_ENTRY },
+        Flag { word: copy("--shared"), kind: FLAG_SWITCH, field: F_SHARED },
+        Flag { word: copy("--staticlib"), kind: FLAG_SWITCH, field: F_STATICLIB },
         Flag { word: copy("--print-inputs"), kind: FLAG_TEXT, field: F_INPUTS },
         Flag { word: copy("--check"), kind: FLAG_SWITCH, field: F_CHECK },
         Flag { word: copy("--debug"), kind: FLAG_SWITCH, field: F_DEBUG },
@@ -6834,6 +7042,10 @@ fn switch_on<a>(o: &a mut Options, field: u64) {
         o.contracts = 1;
     } else if field == F_CONTRACTS_OFF {
         o.contracts = 2;
+    } else if field == F_SHARED {
+        o.shared = 1;
+    } else if field == F_STATICLIB {
+        o.staticlib = 1;
     }
 }
 // The word a flag takes, stored in the slot its row names. The kind decides which setter it is.
@@ -6922,6 +7134,8 @@ fn options<a>(args: &a u8[][]) -> Options {
         quiet: 0,
         verbose: 0,
         contracts: 0,
+        shared: 0,
+        staticlib: 0,
     };
     table := flag_table();
     mut i := 0;

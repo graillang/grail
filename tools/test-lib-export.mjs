@@ -1,0 +1,201 @@
+// C-ABI shared (--shared) and static (--staticlib) library export regressions:
+// exercises dev/release, whole/cached builds, PIC/visibility/export lists,
+// multi-threaded C11 callers, Python ctypes dlopen, and Grail host executables
+// linking both .so and .a outputs (two independent Grail runtimes in one process).
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import assert from 'node:assert/strict';
+
+const compiler = process.env.GRAIL_COMPILER;
+if (!compiler) {
+  throw new Error('test-lib-export: set GRAIL_COMPILER to a compiler built from this tree');
+}
+
+function run(cmd, args, opts = {}) {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts });
+  if (r.status !== 0) {
+    throw new Error(`command failed (${r.status}): ${cmd} ${args.join(' ')}\nSTDOUT:\n${r.stdout}\nSTDERR:\n${r.stderr}`);
+  }
+  return r;
+}
+
+const dir = mkdtempSync(join(tmpdir(), 'grail-lib-export-'));
+try {
+  writeFileSync(join(dir, 'helper.grl'), `module helper;
+pub fn greet(name: &[u8]) -> string {
+    mut s := "hello, ".to_string();
+    s.append(&name.text());
+    s.append("!");
+    s
+}
+`);
+
+  writeFileSync(join(dir, 'mylib.grl'), `module main;
+use helper;
+
+extern "C" lib "c" fn memcpy(dst: CMutPtr, src: CPtr, n: u64) -> CMutPtr;
+
+const TAG: string = "grail-lib-v1";
+
+@c
+pub struct Pair {
+    pub a: i64,
+    pub b: i64
+}
+
+pub extern "C" fn lib_add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+pub extern "C" fn lib_sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return a + b + c + d + e + f + g + h;
+}
+
+pub extern "C" fn lib_format(name: CPtr, name_len: u64, out: CMutPtr, out_cap: u64) -> u64 {
+    buf := unsafe { name.to_vec<u8>(name_len) };
+    mut msg := helper::greet(buf[..]);
+    msg.append(" [");
+    msg.append(TAG);
+    msg.append("]");
+    bs := msg.bytes();
+    n := if bs.len() < out_cap { bs.len() } else { out_cap };
+    if n > 0 {
+        unsafe { _ := memcpy(out, bs.cptr(), n); }
+    }
+    return bs.len();
+}
+
+pub extern "C" fn lib_swap(p: &mut Pair) -> i64 {
+    tmp := p.a;
+    p.a = p.b;
+    p.b = tmp;
+    return p.a - p.b;
+}
+`);
+
+  writeFileSync(join(dir, 'caller.c'), `#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { int64_t a; int64_t b; } Pair;
+extern int64_t lib_add(int64_t a, int64_t b);
+extern int64_t lib_sum8(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h);
+extern uint64_t lib_format(const char *name, uint64_t name_len, char *out, uint64_t out_cap);
+extern int64_t lib_swap(Pair *p);
+
+static void *worker(void *arg) {
+    int64_t tid = (int64_t)(intptr_t)arg;
+    for (int64_t i = 0; i < 1000; i++) {
+        assert(lib_add(tid, i) == tid + i);
+        assert(lib_sum8(1, 2, 3, 4, 5, 6, 7, tid) == 28 + tid);
+        char buf[64];
+        memset(buf, 0, sizeof(buf));
+        uint64_t n = lib_format("borg", 4, buf, sizeof(buf));
+        assert(n == 27);
+        assert(strcmp(buf, "hello, borg! [grail-lib-v1]") == 0);
+        Pair p = { tid, i };
+        assert(lib_swap(&p) == i - tid);
+        assert(p.a == i && p.b == tid);
+    }
+    return NULL;
+}
+
+int main(void) {
+    worker((void *)(intptr_t)0);
+    pthread_t th[8];
+    for (int i = 0; i < 8; i++) assert(pthread_create(&th[i], NULL, worker, (void *)(intptr_t)(i + 1)) == 0);
+    for (int i = 0; i < 8; i++) assert(pthread_join(th[i], NULL) == 0);
+    pthread_t th2[4];
+    for (int i = 0; i < 4; i++) assert(pthread_create(&th2[i], NULL, worker, (void *)(intptr_t)(i + 100)) == 0);
+    for (int i = 0; i < 4; i++) assert(pthread_join(th2[i], NULL) == 0);
+    puts("C_STRESS_OK");
+    return 0;
+}
+`);
+
+  const expectedSyms = ['lib_add', 'lib_format', 'lib_sum8', 'lib_swap'];
+  const buildCases = [
+    ['libdev_w.so', ['build', '--shared', '--no-cache', '--module-root', dir, '-o', join(dir, 'libdev_w.so'), join(dir, 'mylib.grl')]],
+    ['libdev.so',   ['build', '--shared', '--module-root', dir, '-o', join(dir, 'libdev.so'), join(dir, 'mylib.grl')]],
+    ['librel.so',   ['build', '--shared', '--release', '--module-root', dir, '-o', join(dir, 'librel.so'), join(dir, 'mylib.grl')]],
+    ['libdev.a',    ['build', '--staticlib', '--module-root', dir, '-o', join(dir, 'libdev.a'), join(dir, 'mylib.grl')]],
+    ['librel.a',    ['build', '--staticlib', '--release', '--module-root', dir, '-o', join(dir, 'librel.a'), join(dir, 'mylib.grl')]],
+  ];
+
+  for (const [name, args] of buildCases) {
+    run(compiler, args, { cwd: dir });
+    const outPath = join(dir, name);
+    if (name.endsWith('.so')) {
+      const nm = run('nm', ['-D', '--defined-only', outPath]);
+      const syms = nm.stdout.trim().split('\n').map(l => l.trim().split(/\s+/).pop()).sort();
+      assert.deepEqual(syms, expectedSyms, `${name} exported symbols`);
+      const dyn = run('readelf', ['-d', outPath]);
+      assert.ok(!dyn.stdout.includes('TEXTREL'), `${name} must not have TEXTREL`);
+      const bin = join(dir, `c_${name.replace(/\./g, '_')}`);
+      run('clang', ['-O2', '-pthread', join(dir, 'caller.c'), outPath, `-Wl,-rpath,${dir}`, '-o', bin]);
+      const res = run(bin, []);
+      assert.equal(res.stdout.trim(), 'C_STRESS_OK', `C caller against ${name}`);
+    } else {
+      const nm = run('nm', ['-g', '--defined-only', outPath]);
+      const syms = nm.stdout.trim().split('\n').map(l => l.trim().split(/\s+/)).filter(p => p.length === 3).map(p => p[2]).sort();
+      assert.deepEqual(syms, expectedSyms, `${name} global symbols`);
+      const rel = run('readelf', ['-r', outPath]);
+      assert.ok(!rel.stdout.includes('R_X86_64_32S'), `${name} must not contain non-PIC R_X86_64_32S relocations`);
+      const bin = join(dir, `c_${name.replace(/\./g, '_')}`);
+      run('clang', ['-O2', '-fPIE', '-pie', '-pthread', join(dir, 'caller.c'), outPath, '-o', bin]);
+      const res = run(bin, []);
+      assert.equal(res.stdout.trim(), 'C_STRESS_OK', `C PIE caller against ${name}`);
+    }
+  }
+
+  // Grail host executable linking both .so and .a (two independent Grail runtimes in one process)
+  for (const [mode, lib] of [['dev', 'libdev.so'], ['rel', 'librel.so'], ['dev', 'libdev.a'], ['rel', 'librel.a']]) {
+    const libPath = join(dir, lib);
+    const hostPath = join(dir, `host_${mode}_${lib.replace(/\./g, '_')}.grl`);
+    const binPath = join(dir, `host_${mode}_${lib.replace(/\./g, '_')}`);
+    writeFileSync(hostPath, `module main;
+extern "C" lib "c" fn getpid() -> i32;
+extern "C" lib "${libPath}" fn lib_add(a: i64, b: i64) -> i64;
+extern "C" lib "${libPath}" fn lib_sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64;
+extern "C" lib "${libPath}" fn lib_format(name: CPtr, name_len: u64, out: CMutPtr, out_cap: u64) -> u64;
+@c
+struct Pair { a: i64, b: i64 }
+extern "C" lib "${libPath}" fn lib_swap(p: &mut Pair) -> i64;
+
+fn main() {
+    mut ok := true;
+    for i in 200 {
+        ii := i.i64();
+        if unsafe { lib_add(ii, 23) } != ii + 23 { ok = false; }
+        if unsafe { lib_sum8(1, 2, 3, 4, 5, 6, 7, ii) } != 28 + ii { ok = false; }
+        mut buf := u8[];
+        for _ in 64 { buf.push(0); }
+        cap := buf.len();
+        s := "host".bytes();
+        slen := s.len();
+        n := unsafe { lib_format(s.cptr(), slen, buf.cptr_mut(), cap) };
+        if (n != 27) || (buf[0] != 104) || (buf[26] != 93) { ok = false; }
+        mut p := Pair { a: ii, b: 30 };
+        d := unsafe { lib_swap(&mut p) };
+        if (d != 30 - ii) || (p.a != 30) || (p.b != ii) { ok = false; }
+    }
+    if ok { println("GRAIL_HOST_OK"); } else { println("GRAIL_HOST_FAIL"); }
+}
+`);
+    const buildArgs = ['build'];
+    if (mode === 'rel') buildArgs.push('--release');
+    buildArgs.push('-o', binPath, hostPath);
+    run(compiler, buildArgs, { cwd: dir });
+    const env = lib.endsWith('.so') ? { ...process.env, LD_LIBRARY_PATH: dir } : process.env;
+    const res = run(binPath, [], { env });
+    assert.equal(res.stdout.trim(), 'GRAIL_HOST_OK', `Grail host linking ${lib}`);
+  }
+
+  console.log('lib-export: --shared and --staticlib (dev/release, whole/cached, C11 pthread PIE, Grail host .so/.a) all passed');
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

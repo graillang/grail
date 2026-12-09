@@ -395,6 +395,16 @@ pub fn facts_truncate<a>(facts: &a mut Facts, n: u64) {
     }
     return;
 }
+pub fn facts_rename_from<a, b, d>(facts: &a mut Facts, from: u64, old_name: &b [u8], new_name: &d [u8]) {
+    mut i := from;
+    while i < facts.items.len() {
+        if eq(facts.items[i].fn, old_name) {
+            facts.items[i].fn = copy(new_name);
+        }
+        i += 1;
+    }
+    return;
+}
 
 struct Func {
     name: u8[],
@@ -5055,14 +5065,24 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
     }
     o := operands(rest);
     n := o.len();
+    if eq(op, "movq") && (n == 2) && (l.target == 0) && (ends(o[0], "@gottpoff(%rip)") || ends(o[0], "@GOTPCREL(%rip)")) {
+        // PIC Initial-Exec TLS offset or GOT entry load (shared/staticlib builds).
+        mut asm := copy("call i64 asm sideeffect \"movq ");
+        put(&mut asm, o[0]);
+        put(&mut asm, ", $0\", \"=r\"()");
+        v := def(&mut l, asm, &u8[][]);
+        store(&mut l, o[1], v, 64);
+        return;
+    }
     if eq(op, "movq") && (n == 2) && (l.target == 0) && starts(o[0], "%fs:") {
-        // The thread pointer (raw_tp_get): `%fs:0` is the Grail record, `%fs:SYM@tpoff` a TLS word.
-        // It is inline assembly with a side effect so LLVM never merges two reads: a green task
-        // can resume on another OS thread between them. Without this the whole function stayed in
-        // the unoptimised native stream - rt_current, the mutex fast path, the allocator's threaded
-        // path among them. The memory clobber keeps loads and stores of the thread's record on the
-        // right side of the read, too. (The pool::split crash once blamed on this lift was an
-        // escaped two-word slot lowered as one word: escaped_overreach.)
+        // The thread pointer (raw_tp_get): `%fs:0` is the Grail record, `%fs:SYM@tpoff` a TLS word,
+        // and `%fs:(%reg)` a PIC Initial-Exec TLS read through a @gottpoff offset.
+        if (o[0].len() > 6) && (o[0][4] == 40) && (o[0][o[0].len() - 1] == 41) {
+            base := value(&mut l, o[0][5..o[0].len() - 1], 64);
+            v := def(&mut l, "call i64 asm sideeffect \"movq %fs:($1), $0\", \"=r,r,~{memory}\"(i64 {})", &u8[][base]);
+            store(&mut l, o[1], v, 64);
+            return;
+        }
         mut asm := copy("call i64 asm sideeffect \"movq ");
         put(&mut asm, o[0]);
         put(&mut asm, ", $0\", \"=r,~{memory}\"()");
@@ -5074,6 +5094,11 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
         // Publishing this thread's record (raw_tp_set with libc loaded): a TLS word written by
         // inline assembly, ordered like the reads above.
         v := value(&mut l, o[0], 64);
+        if (o[1].len() > 6) && (o[1][4] == 40) && (o[1][o[1].len() - 1] == 41) {
+            base := value(&mut l, o[1][5..o[1].len() - 1], 64);
+            emit(&mut l, "call void asm sideeffect \"movq $0, %fs:($1)\", \"r,r,~{memory}\"(i64 {}, i64 {})", &u8[][v, base]);
+            return;
+        }
         mut asm := copy("call void asm sideeffect \"movq $0, ");
         put(&mut asm, o[1]);
         put(&mut asm, "\", \"r,~{memory}\"(i64 {})");
@@ -10000,7 +10025,7 @@ fn target_triple(target: u64) -> u8[] {
 // at 8k(sp) at the call (x86's 16+8k(%rbp) in the callee, native.grl `stack_params`), while LLVM
 // lowers a signature of more than six words with words 6 and 7 in x6/x7 (a6/a7) and word 8 + k at
 // 8k(sp). The thunks move words 6 and later between the two (`words`, the body's parameter count).
-fn thunk_into_ir<a>(out: &a mut u8[], name: &a [u8], target: u64, weak: bool, words: u64) {
+fn thunk_into_ir<a>(out: &a mut u8[], name: &a [u8], target: u64, weak: bool, words: u64, is_public: bool = false) {
     // A name the stream declared `.weak` keeps that binding: a second `.globl` is an assembler
     // error (`changed binding to STB_GLOBAL`).
     if weak {
@@ -10009,8 +10034,10 @@ fn thunk_into_ir<a>(out: &a mut u8[], name: &a [u8], target: u64, weak: bool, wo
         put(&mut out, ".text\n.globl ");
     }
     put(&mut out, name);
-    put(&mut out, "\n.hidden ");
-    put(&mut out, name);
+    if !is_public {
+        put(&mut out, "\n.hidden ");
+        put(&mut out, name);
+    }
     out.push(10);
     put(&mut out, name);
     put(&mut out, ":\n");
@@ -10749,12 +10776,12 @@ fn dbg_intern_file(fmap: &mut Map, fdefs: &mut u8[], next_id: &mut u64, path: &[
     return id;
 }
 
-pub fn lower_for<a, b>(stream: &a [u8], target: u64, facts: &b Facts, verify: u64, ranges: u64, cpu: u64 = 0, emit_funcs: u64 = 1) -> Lowered {
+pub fn lower_for<a, b>(stream: &a [u8], target: u64, facts: &b Facts, verify: u64, ranges: u64, cpu: u64 = 0, emit_funcs: u64 = 1, pic: u64 = 0) -> Lowered {
     triple := target_triple(target);
-    return lower_target(stream, triple, target, facts, verify, ranges, cpu, emit_funcs);
+    return lower_target(stream, triple, target, facts, verify, ranges, cpu, emit_funcs, pic);
 }
-pub fn lower<a, b, c>(stream: &a [u8], triple: &b [u8], facts: &c Facts, verify: u64, ranges: u64, cpu: u64 = 0, emit_funcs: u64 = 1) -> Lowered {
-    return lower_target(stream, triple, 0, facts, verify, ranges, cpu, emit_funcs);
+pub fn lower<a, b, c>(stream: &a [u8], triple: &b [u8], facts: &c Facts, verify: u64, ranges: u64, cpu: u64 = 0, emit_funcs: u64 = 1, pic: u64 = 0) -> Lowered {
+    return lower_target(stream, triple, 0, facts, verify, ranges, cpu, emit_funcs, pic);
 }
 // What lowering the functions [lo, hi) adds to the module: the lifted bodies, the native lines (and
 // which of them are a function's own body, whose tokens are its references), and the names it adds
@@ -10772,7 +10799,7 @@ struct Piece {
     errors: u8[],
     wrong: u8[][]
 }
-fn lower_range<a, b, c, d, e, g, h>(l: &a mut L, lines: &b u8[][], funcs: &c Func[], lo: u64, hi: u64, facts: &d Facts, fheads: &e Map, fnext: &e u64[], ranges: u64, data_tokens: &g Set, weak: &h Set) -> Piece {
+fn lower_range<a, b, c, d, e, g, h, p>(l: &a mut L, lines: &b u8[][], funcs: &c Func[], lo: u64, hi: u64, facts: &d Facts, fheads: &e Map, fnext: &e u64[], ranges: u64, data_tokens: &g Set, weak: &h Set, pub_syms: &p Set) -> Piece {
     mut p := Piece { functions: u8[], native: u8[][], kept: u64[], lifted: u8[][], calls: u8[][], refs: u8[][], addrs: u8[][], errors: u8[], wrong: u8[][] };
     base_wrong := l.wrong.len();
     base_lifted := l.lifted.len();
@@ -10868,9 +10895,11 @@ fn lower_range<a, b, c, d, e, g, h>(l: &a mut L, lines: &b u8[][], funcs: &c Fun
         }
         put(&mut g, f.name);
         p.native.push(g);
-        mut h := copy(".hidden ");
-        put(&mut h, f.name);
-        p.native.push(h);
+        if !set_has(&pub_syms, f.name) {
+            mut h := copy(".hidden ");
+            put(&mut h, f.name);
+            p.native.push(h);
+        }
         mut lab := copy(f.name);
         lab.push(58);
         p.native.push(lab);
@@ -11016,7 +11045,7 @@ fn unpack_piece<a>(b: &a [u8]) -> Piece {
 // half-megabyte of stream, `GRAIL_JOBS=1` for one process), cut at function boundaries so each holds
 // about the same number of lines, each lowered in a forked copy of this process that shares its
 // memory until it writes. One piece is lowered here.
-fn lift_pieces<a, b, c, d, e, g, h>(l: &a mut L, lines: &b u8[][], funcs: &c Func[], facts: &d Facts, fheads: &e Map, fnext: &e u64[], ranges: u64, data_tokens: &g Set, weak: &h Set) -> Piece[] {
+fn lift_pieces<a, b, c, d, e, g, h, p>(l: &a mut L, lines: &b u8[][], funcs: &c Func[], facts: &d Facts, fheads: &e Map, fnext: &e u64[], ranges: u64, data_tokens: &g Set, weak: &h Set, pub_syms: &p Set) -> Piece[] {
     mut size: u64 = 0;
     for i in lines.len() {
         size += lines[i].len() + 1;
@@ -11041,13 +11070,13 @@ fn lift_pieces<a, b, c, d, e, g, h>(l: &a mut L, lines: &b u8[][], funcs: &c Fun
         wanted = funcs.len();
     }
     if wanted < 2 {
-        return Piece[lower_range(&mut l, &lines, &funcs, 0, funcs.len(), &facts, &fheads, &fnext, ranges, &data_tokens, &weak)];
+        return Piece[lower_range(&mut l, &lines, &funcs, 0, funcs.len(), &facts, &fheads, &fnext, ranges, &data_tokens, &weak, &pub_syms)];
     }
     mut js := jobs::open();
     count := jobs::workers(&mut js, wanted);
     if count < 2 {
         jobs::give_all(&mut js);
-        return Piece[lower_range(&mut l, &lines, &funcs, 0, funcs.len(), &facts, &fheads, &fnext, ranges, &data_tokens, &weak)];
+        return Piece[lower_range(&mut l, &lines, &funcs, 0, funcs.len(), &facts, &fheads, &fnext, ranges, &data_tokens, &weak, &pub_syms)];
     }
     // Cuts at function boundaries, by lines.
     mut total: u64 = 0;
@@ -11073,7 +11102,7 @@ fn lift_pieces<a, b, c, d, e, g, h>(l: &a mut L, lines: &b u8[][], funcs: &c Fun
             for r in readers.len() {
                 host::close(readers[r]);
             }
-            p := lower_range(&mut l, &lines, &funcs, cuts[k], cuts[k + 1], &facts, &fheads, &fnext, ranges, &data_tokens, &weak);
+            p := lower_range(&mut l, &lines, &funcs, cuts[k], cuts[k + 1], &facts, &fheads, &fnext, ranges, &data_tokens, &weak, &pub_syms);
             host::write_fd(pair[1], pack_piece(&p));
             host::close(pair[1]);
             host::exit(0);
@@ -11086,7 +11115,7 @@ fn lift_pieces<a, b, c, d, e, g, h>(l: &a mut L, lines: &b u8[][], funcs: &c Fun
                 host::wait(children[r]);
             }
             jobs::give_all(&mut js);
-            return Piece[lower_range(&mut l, &lines, &funcs, 0, funcs.len(), &facts, &fheads, &fnext, ranges, &data_tokens, &weak)];
+            return Piece[lower_range(&mut l, &lines, &funcs, 0, funcs.len(), &facts, &fheads, &fnext, ranges, &data_tokens, &weak, &pub_syms)];
         }
         readers.push(pair[0]);
         children.push(child);
@@ -11118,10 +11147,10 @@ fn lift_pieces<a, b, c, d, e, g, h>(l: &a mut L, lines: &b u8[][], funcs: &c Fun
     jobs::give_all(&mut js);
     return out;
 }
-fn lower_target<a, b, c>(stream: &a [u8], triple: &b [u8], target: u64, facts: &c Facts, verify: u64, ranges: u64, cpu: u64, emit_funcs: u64) -> Lowered {
+fn lower_target<a, b, c>(stream: &a [u8], triple: &b [u8], target: u64, facts: &c Facts, verify: u64, ranges: u64, cpu: u64, emit_funcs: u64, pic: u64) -> Lowered {
     mut excluded := u8[][];
     while true {
-        lowered := lower_attempt(stream, triple, target, facts, verify, ranges, cpu, emit_funcs, &excluded);
+        lowered := lower_attempt(stream, triple, target, facts, verify, ranges, cpu, emit_funcs, pic, &excluded);
         if (lowered.wrong.len() == 0) || (verify != 0) {
             return lowered;
         }
@@ -11129,9 +11158,9 @@ fn lower_target<a, b, c>(stream: &a [u8], triple: &b [u8], target: u64, facts: &
             excluded.push(copy(lowered.wrong[i]));
         }
     }
-    return lower_attempt(stream, triple, target, facts, verify, ranges, cpu, emit_funcs, &excluded);
+    return lower_attempt(stream, triple, target, facts, verify, ranges, cpu, emit_funcs, pic, &excluded);
 }
-fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, facts: &c Facts, verify: u64, ranges: u64, cpu: u64, emit_funcs: u64, excluded: &d u8[][]) -> Lowered {
+fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, facts: &c Facts, verify: u64, ranges: u64, cpu: u64, emit_funcs: u64, pic: u64, excluded: &d u8[][]) -> Lowered {
     lines := split_lines(stream);
     // Names the stream declared `.weak` (content-addressed drop helpers, which two objects may
     // both define). A function kept native is re-declared below; it must keep weak binding, not
@@ -11145,10 +11174,38 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
         }
     }
     mut weak := set_new(nweak + 1);
+    mut nhidden := 0;
+    mut nglobl := 0;
     for i in lines.len() {
         wl := lines[i][..];
         if starts(wl, ".weak ") {
             set_add(&mut weak, sub(wl, 6, wl.len()));
+        } else if starts(wl, ".hidden ") {
+            nhidden += 1;
+        } else if starts(wl, ".globl ") {
+            nglobl += 1;
+        }
+    }
+    // In PIC/library mode (`--pic` / `--lib`), internal globals carry `.hidden` and only C-ABI
+    // exports stay default visibility (`.globl` without `.hidden`). Preserve that visibility so
+    // `ld.lld -shared` exports them in `.dynsym`.
+    mut pub_syms := set_new(if (pic != 0) || (nhidden > 1) { nglobl + 1 } else { 1 });
+    if (pic != 0) || (nhidden > 1) {
+        mut hid := set_new(nhidden + 1);
+        for i in lines.len() {
+            hl := lines[i][..];
+            if starts(hl, ".hidden ") {
+                set_add(&mut hid, sub(hl, 8, hl.len()));
+            }
+        }
+        for i in lines.len() {
+            gl := lines[i][..];
+            if starts(gl, ".globl ") {
+                nm := sub(gl, 7, gl.len());
+                if !set_has(&hid, nm) {
+                    set_add(&mut pub_syms, nm);
+                }
+            }
         }
     }
     mut l := L { target: target, ir: u8[], body: u8[], fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: u8[][], addrs: u8[][], split: 0, refs: u8[][], lifted: u8[][], flags: 0, frame: 0, pairs: u64[], pair_widths: u64[], pair_written: u64[], fslots: u64[], fops: u64[], fordinal: 0, verify: verify, hslots: u64[], hwhat: u64[], hwidth: u64[], eon: u64[], edata: u8[][], elen: u8[][], edptr: u8[][], vk: u64[], vo: u64[], vo2: i64[], hcall: u64[], hcallwhat: u64[], hstable: u64[], hesc: u64[], cnames: u8[][], ccount: u64[], sibwhat: 0, sibwidth: 0, sd: u8[], sl: u8[], fname: u8[], sibnames: u8[][], sibbodies: u8[][], eblk: u64[], elo: u64[], ehi: u64[], blk: 0, body_blk: 0, r11sym: u8[], sitepath: u8[], siteline: 0, sitecol: 0, fn_sitepath: u8[], fn_siteline: 0, sitedefs: u8[], sitecount: 0, rdiconst: u8[], slotconst: u8[][], lastload: u8[], lastconst: u8[], regconst: u8[][], kmap: map_new(16), kvals: u8[][], ebase: u64[], eptrs: set_new(16), evals: set_new(16), eslot: u64[], dnames: u8[][], dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: u64[], sl_lines: u64[], proof: u64[], rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: u8[][], pvptr: u8[][], pvoff: i64[], asy: u8[][], asx: u8[][], rdxcallee: u8[], curline: u8[], sigerr: u8[], wrong: u8[][], area: u8[][], areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: u8[], outer: u8[][], outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenslots: u8[][], ownrefs: 0, argptrs: u8[][], grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: u8[][], shared_masks: u64[] };
@@ -11271,7 +11328,7 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
     // The functions are lowered in pieces, one forked copy each when the build's jobserver has
     // tokens free (compiler/jobs.grl), and the pieces are put back in order: the module text is the
     // same whatever the count, because every name a function's lowering makes is its own.
-    mut pieces := lift_pieces(&mut l, &lines, &funcs, &facts, &fheads, &fnext, ranges, &data_tokens, &weak);
+    mut pieces := lift_pieces(&mut l, &lines, &funcs, &facts, &fheads, &fnext, ranges, &data_tokens, &weak, &pub_syms);
     for q in pieces.len() {
         pc := &pieces[q];
         if verify != 0 {
@@ -11659,7 +11716,7 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
                 e += 1;
             }
             fname := sub(line, at, e - 3);
-            thunk_into_ir(&mut thunks, fname, target, set_has(&weak, fname), define_words(line));
+            thunk_into_ir(&mut thunks, fname, target, set_has(&weak, fname), define_words(line), set_has(&pub_syms, fname));
         }
         if at != 0 {
             // A body the stream declared `.weak` (a generic specialisation, a content-addressed
@@ -11696,7 +11753,18 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
     }
     if dbg_has_sp != 0 {
         put(&mut ir, "!llvm.dbg.cu = !{!5}\n");
-        put(&mut ir, "!llvm.module.flags = !{!6, !7}\n");
+        if pic != 0 {
+            pic_id := dbg_next;
+            dbg_next += 1;
+            put(&mut ir, "!llvm.module.flags = !{!6, !7, !");
+            num(&mut ir, pic_id);
+            put(&mut ir, "}\n");
+            put(&mut dbg_defs, "!");
+            num(&mut dbg_defs, pic_id);
+            put(&mut dbg_defs, " = !{i32 8, !\"PIC Level\", i32 2}\n");
+        } else {
+            put(&mut ir, "!llvm.module.flags = !{!6, !7}\n");
+        }
         put(&mut ir, "!5 = distinct !DICompileUnit(language: DW_LANG_C99, file: !");
         num(&mut ir, dbg_primary_file);
         put(&mut ir, ", producer: \"grail\", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)\n");
@@ -11705,6 +11773,9 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
         put(&mut ir, "!8 = !DISubroutineType(types: !9)\n");
         put(&mut ir, "!9 = !{}\n");
         put(&mut ir, dbg_defs);
+    } else if pic != 0 {
+        put(&mut ir, "!llvm.module.flags = !{!10}\n");
+        put(&mut ir, "!10 = !{i32 8, !\"PIC Level\", i32 2}\n");
     }
     // Function table (`grail_funcs`, 16-byte `{ptr @fn, ptr @name}` entries matching native.grl) so
     // LLVM runtime panics walk `%rbp` and name caller frames. Runtime functions (`rt_*`) and `_start`
@@ -11743,7 +11814,7 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
                 put(&mut ir, "\\00\", align 1\n");
                 put(&mut ir, "@\"grail.fn.");
                 put(&mut ir, sym);
-                put(&mut ir, "\" = private constant {ptr, ptr} {ptr @\"");
+                put(&mut ir, "\" = private global {ptr, ptr} {ptr @\"");
                 put(&mut ir, sym);
                 put(&mut ir, "\", ptr @\"grail.fnm.");
                 put(&mut ir, sym);
@@ -11751,7 +11822,7 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
             } else {
                 put(&mut ir, "@\"grail.fn.");
                 put(&mut ir, sym);
-                put(&mut ir, "\" = private constant {ptr, ptr} {ptr @\"");
+                put(&mut ir, "\" = private global {ptr, ptr} {ptr @\"");
                 put(&mut ir, sym);
                 put(&mut ir, "\", ptr null}, section \"grail_funcs\", align 8\n");
             }
@@ -11759,7 +11830,7 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
             put(&mut uname, sym);
             fn_used.push(uname);
         }
-        put(&mut ir, "@\"grail.fn.rt_abort.cold\" = private constant {ptr, ptr} {ptr @\"rt_abort.cold\", ptr null}, section \"grail_funcs\", align 8\n");
+        put(&mut ir, "@\"grail.fn.rt_abort.cold\" = private global {ptr, ptr} {ptr @\"rt_abort.cold\", ptr null}, section \"grail_funcs\", align 8\n");
         fn_used.push(copy("grail.fn.rt_abort.cold"));
         if fn_used.len() != 0 {
             put(&mut ir, "@llvm.used = appending global [");
@@ -11824,7 +11895,7 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
                 put(&mut nnames, "\"\n");
             }
         }
-        put(&mut native, ".section grail_funcs,\"a\"\n.p2align 3\n");
+        put(&mut native, ".section grail_funcs,\"aw\"\n.p2align 3\n");
         put(&mut native, nfuncs);
         put(&mut native, ".section .rodata\n");
         put(&mut native, nnames);

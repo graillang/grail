@@ -1207,6 +1207,9 @@ struct C {
     iface_only: u8[][],
     iface_only_on: u64,
     no_entry: u64,
+    pic: u64,
+    lib_mode: u64,
+    c_exports: u8[][],
     iface_used: u8[][],
     // The module whose body is being compiled right now, and the modules whose requested
     // specialisations this run emits (B1 stage 3).
@@ -1931,6 +1934,11 @@ fn write_parts<a, b, d>(c: &a mut C, path: &b [u8], text: &d [u8]) -> u64 {
         push_bytes(&mut manifest, c.libs[i]);
         manifest.push(10);
     }
+    for i in c.c_exports.len() {
+        push_bytes(&mut manifest, "// grail-export: ");
+        push_bytes(&mut manifest, c.c_exports[i]);
+        manifest.push(10);
+    }
     mut manifest_path := u8[];
     push_bytes(&mut manifest_path, stem);
     push_bytes(&mut manifest_path, ".parts");
@@ -2048,9 +2056,9 @@ fn write_assembled<a, b, d>(c: &a mut C, path: &b [u8], image: &d [u8]) -> u64 {
         if host::write_file(c.object, r.object) != 0 {
             return 1;
         }
-        return host::write_file(path, with_link_notes(&c.libs, ""));
+        return host::write_file(path, with_link_notes(&c.libs, &c.c_exports, ""));
     }
-    return host::write_file(path, with_link_notes(&c.libs, image));
+    return host::write_file(path, with_link_notes(&c.libs, &c.c_exports, image));
 }
 fn contains_text<a, b>(text: &a [u8], needle: &b [u8]) -> bool {
     if needle.len() > text.len() {
@@ -3745,6 +3753,9 @@ fn site_table<a, b>(c: &a mut C, text: &b [u8]) -> u8[] {
         // An ELF or Mach-O linker gives the section its start and stop symbols; the helper is weak
         // because every object of a separately compiled program carries one and the linker keeps one.
         push_bytes(&mut out, ".weak __start_grail_sites\n.weak __stop_grail_sites\n.weak __start_grail_funcs\n.weak __stop_grail_funcs\n.weak rt_sites\n");
+        if (c.pic != 0) && (c.plat == 0) {
+            push_bytes(&mut out, ".hidden __start_grail_sites\n.hidden __stop_grail_sites\n.hidden __start_grail_funcs\n.hidden __stop_grail_funcs\n.hidden rt_sites\n");
+        }
     }
     // Word 0 __start_grail_sites, 8 __stop_grail_sites and 16 the caller's rbp are the statement
     // table and the frame every runtime since the table existed reads; 24 __start_grail_funcs and
@@ -3760,7 +3771,11 @@ fn site_table<a, b>(c: &a mut C, text: &b [u8]) -> u8[] {
     // A runtime older than this compiler - a checked-in seed's - calls with 0 and a 24-byte
     // scratch: answering five words there is the overrun that corrupted an allocator header
     // (docs/design/task-failure-containment.md), and answering three is what keeps it impossible.
-    push_bytes(&mut out, "rt_sites:\ncmpq $3,%rsi\njb .Lrt_sites_none\nleaq __start_grail_sites(%rip),%rax\nmovq %rax,(%rdi)\nleaq __stop_grail_sites(%rip),%rax\nmovq %rax,8(%rdi)\nmovq %rbp,16(%rdi)\ncmpq $5,%rsi\njb .Lrt_sites_three\nleaq __start_grail_funcs(%rip),%rax\nmovq %rax,24(%rdi)\nleaq __stop_grail_funcs(%rip),%rax\nmovq %rax,32(%rdi)\nmovq $5,%rax\nret\n.Lrt_sites_three:\nmovq $3,%rax\nret\n.Lrt_sites_none:\nxorq %rax,%rax\nret\n");
+    if (c.pic != 0) && (c.target == 0) {
+        push_bytes(&mut out, "rt_sites:\ncmpq $3,%rsi\njb .Lrt_sites_none\nmovq __start_grail_sites@GOTPCREL(%rip),%rax\nmovq %rax,(%rdi)\nmovq __stop_grail_sites@GOTPCREL(%rip),%rax\nmovq %rax,8(%rdi)\nmovq %rbp,16(%rdi)\ncmpq $5,%rsi\njb .Lrt_sites_three\nmovq __start_grail_funcs@GOTPCREL(%rip),%rax\nmovq %rax,24(%rdi)\nmovq __stop_grail_funcs@GOTPCREL(%rip),%rax\nmovq %rax,32(%rdi)\nmovq $5,%rax\nret\n.Lrt_sites_three:\nmovq $3,%rax\nret\n.Lrt_sites_none:\nxorq %rax,%rax\nret\n");
+    } else {
+        push_bytes(&mut out, "rt_sites:\ncmpq $3,%rsi\njb .Lrt_sites_none\nleaq __start_grail_sites(%rip),%rax\nmovq %rax,(%rdi)\nleaq __stop_grail_sites(%rip),%rax\nmovq %rax,8(%rdi)\nmovq %rbp,16(%rdi)\ncmpq $5,%rsi\njb .Lrt_sites_three\nleaq __start_grail_funcs(%rip),%rax\nmovq %rax,24(%rdi)\nleaq __stop_grail_funcs(%rip),%rax\nmovq %rax,32(%rdi)\nmovq $5,%rax\nret\n.Lrt_sites_three:\nmovq $3,%rax\nret\n.Lrt_sites_none:\nxorq %rax,%rax\nret\n");
+    }
     // Past the end of the text the table says nothing: a frame whose return address is out there (in
     // libc above the image, say) is not one of the program's own.
     site_label(&mut out, count);
@@ -3777,7 +3792,11 @@ fn site_table<a, b>(c: &a mut C, text: &b [u8]) -> u8[] {
         push_bytes(&mut out, entries);
         push_bytes(&mut out, ".section grail_sites$z,\"dr\"\n__stop_grail_sites:\n.section .rdata,\"dr\"\n");
     } else {
-        push_bytes(&mut out, "\n.section grail_sites,\"a\"\n.p2align 3\n");
+        if c.pic != 0 {
+            push_bytes(&mut out, "\n.section grail_sites,\"aw\"\n.p2align 3\n");
+        } else {
+            push_bytes(&mut out, "\n.section grail_sites,\"a\"\n.p2align 3\n");
+        }
         push_bytes(&mut out, entries);
         push_bytes(&mut out, ".section .rodata\n");
     }
@@ -3786,7 +3805,11 @@ fn site_table<a, b>(c: &a mut C, text: &b [u8]) -> u8[] {
         push_bytes(&mut out, funcs);
         push_bytes(&mut out, ".section grail_funcs$z,\"dr\"\n__stop_grail_funcs:\n.section .rdata,\"dr\"\n");
     } else {
-        push_bytes(&mut out, "\n.section grail_funcs,\"a\"\n.p2align 3\n");
+        if c.pic != 0 {
+            push_bytes(&mut out, "\n.section grail_funcs,\"aw\"\n.p2align 3\n");
+        } else {
+            push_bytes(&mut out, "\n.section grail_funcs,\"a\"\n.p2align 3\n");
+        }
         push_bytes(&mut out, funcs);
         push_bytes(&mut out, ".section .rodata\n");
     }
@@ -4152,11 +4175,30 @@ fn tp_write<a>(c: &a mut C) {
 // %rax = this thread's `rt_tls_record` word. Valid only while the thread pointer is a libc TCB.
 fn tls_record_address<a>(c: &a mut C) {
     if c.target == 0 {
-        o(&mut c, "movq %fs:0,%rax\nleaq rt_tls_record@tpoff(%rax),%rax\n");
+        if c.pic != 0 {
+            o(&mut c, "movq %fs:0,%rax\nmovq rt_tls_record@gottpoff(%rip),%rcx\naddq %rcx,%rax\n");
+        } else {
+            o(&mut c, "movq %fs:0,%rax\nleaq rt_tls_record@tpoff(%rax),%rax\n");
+        }
     } else {
         o(&mut c, "tlsaddr\n");
     }
     return;
+}
+fn tls_load_record<a, b>(c: &a mut C, reg: &b [u8]) {
+    if c.pic != 0 {
+        o(&mut c, "movq rt_tls_record@gottpoff(%rip),");
+        o(&mut c, reg);
+        o(&mut c, "\nmovq %fs:(");
+        o(&mut c, reg);
+        o(&mut c, "),");
+        o(&mut c, reg);
+        c.out.push(10);
+    } else {
+        o(&mut c, "movq %fs:rt_tls_record@tpoff,");
+        o(&mut c, reg);
+        c.out.push(10);
+    }
 }
 // The run's code goes into an object of its own, either as one `--split` part or as the one file
 // `--separate` writes: a definition another object calls has to be visible to the linker, so every
@@ -4167,13 +4209,18 @@ fn own_object<a>(c: &a C) -> bool {
 fn tls_bss<a>(c: &a mut C) {
     if own_object(&c) {
         o(&mut c, ".globl rt_state\n");
+        if (c.pic != 0) && (c.plat == 0) {
+            o(&mut c, ".hidden rt_state\n");
+        }
         if tls_bridge(&mut c) {
             o(&mut c, ".globl rt_tls_record\n");
+            if (c.pic != 0) && (c.plat == 0) {
+                o(&mut c, ".hidden rt_tls_record\n");
+            }
         }
     }
-    if (own_object(&c) == false) && (c.backend != 0) && tls_bridge(&mut c) {
-        // The LLVM half reads the TLS word by name in inline assembly (llvm.grl, the
-        // thread-pointer read), from another object: it must be visible to the link.
+    if (own_object(&c) == false) && ((c.backend != 0) || (c.pic != 0)) && tls_bridge(&mut c) {
+        // The LLVM half or PIC @gottpoff reads the TLS word by name; keep it hidden inside the DSO.
         o(&mut c, ".globl rt_tls_record\n.hidden rt_tls_record\n");
     }
     o(&mut c, "ud2\n");
@@ -4200,6 +4247,10 @@ fn tls_bss<a>(c: &a mut C) {
 // returns to glibc on glibc's TCB so its own thread exit runs normally.
 fn tls_thread_stubs<a>(c: &a mut C) {
     o(&mut c, ".weak pthread_create\n.weak pthread_detach\n");
+    if (c.pic != 0) && (c.target == 0) {
+        o(&mut c, ".weak pthread_key_create\n.weak pthread_setspecific\n.weak pthread_key_delete\n");
+        o(&mut c, ".hidden rt_host_thread\n");
+    }
     o(&mut c, ".globl rt_host_thread\nrt_host_thread:\npushq %rbp\nmovq %rsp,%rbp\nsubq $48,%rsp\n");
     o(&mut c, "movq %rdi,-8(%rbp)\nmovq %rsi,-16(%rbp)\nmovq %rsi,-8(%rdi)\nmovl $1,%eax\nmovq %rax,(%rsi)\n");
     // AArch64 and RV64 run Grail on the record and switch to the TCB around pthread_create; x86-64
@@ -4237,6 +4288,22 @@ fn tls_thread_stubs<a>(c: &a mut C) {
         o(&mut c, "movl $98,%eax\n");
     }
     o(&mut c, "movq -16(%rbp),%rdi\nmovl $1,%esi\nmovl $1,%edx\nsyscall\nxorl %eax,%eax\nleave\nret\n");
+    if (c.pic != 0) && (c.target == 0) {
+        uncached := label(&mut c);
+        o(&mut c, ".hidden rt_pthread_key_dtor\nrt_pthread_key_dtor:\npushq %rbp\nmovq %rsp,%rbp\nmovq rt_tls_record@gottpoff(%rip),%rax\nxorl %ecx,%ecx\nmovq %rcx,%fs:(%rax)\ncall rt_release_record\npopq %rbp\nret\n");
+        if own_object(&c) {
+            o(&mut c, ".globl rt_adopt_cached\n");
+        }
+        o(&mut c, ".hidden rt_adopt_cached\nrt_adopt_cached:\npushq %rbp\nmovq %rsp,%rbp\nsubq $16,%rsp\ncall rt_adopt_record\nmovq %rax,-8(%rbp)\nmovq rt_tls_record@gottpoff(%rip),%rcx\nmovq %rax,%fs:(%rcx)\nmovq rt_state+3208(%rip),%rdi\ntestq %rdi,%rdi\n");
+        jump(&mut c, "je", uncached);
+        o(&mut c, "subq $1,%rdi\nmovq -8(%rbp),%rsi\nmovq pthread_setspecific@GOTPCREL(%rip),%rax\ntestq %rax,%rax\n");
+        jump(&mut c, "je", uncached);
+        o(&mut c, "call *%rax\nmovl %eax,%eax\ntestq %rax,%rax\n");
+        jump(&mut c, "jne", uncached);
+        o(&mut c, "movq -8(%rbp),%rax\nxorl %edx,%edx\nleave\nret\n");
+        mark(&mut c, uncached);
+        o(&mut c, "movq -8(%rbp),%rax\nmovq %rax,%rdx\nleave\nret\n");
+    }
     return;
 }
 // In _start, before rt_thread_init installs the main record: record the loader's TLS base (0 in a
@@ -4252,7 +4319,11 @@ fn tls_capture<a>(c: &a mut C) {
     o(&mut c, "movq rt_state+184(%rip),%rax\ntestq %rax,%rax\n");
     jump(&mut c, "je", done);
     tls_record_address(&mut c);
-    o(&mut c, "leaq rt_state+128(%rip),%rcx\nmovq %rcx,(%rax)\nleaq pthread_create(%rip),%rax\ntestq %rax,%rax\n");
+    if (c.pic != 0) && (c.target == 0) {
+        o(&mut c, "leaq rt_state+128(%rip),%rcx\nmovq %rcx,(%rax)\nmovq pthread_create@GOTPCREL(%rip),%rax\ntestq %rax,%rax\n");
+    } else {
+        o(&mut c, "leaq rt_state+128(%rip),%rcx\nmovq %rcx,(%rax)\nleaq pthread_create(%rip),%rax\ntestq %rax,%rax\n");
+    }
     jump(&mut c, "je", done);
     o(&mut c, "leaq rt_host_thread(%rip),%rax\nmovq %rax,rt_state+3216(%rip)\n");
     mark(&mut c, done);
@@ -4303,14 +4374,22 @@ fn tls_enter_callback<a>(c: &a mut C, slot: u64, adopt: u64, pin: u64) {
         pinned := label(&mut c);
         o(&mut c, "cmpq $0,rt_state+184(%rip)\n");
         jump(&mut c, "je", other);
-        o(&mut c, "movq %fs:rt_tls_record@tpoff,%rsi\ntestq %rsi,%rsi\n");
+        tls_load_record(&mut c, "%rsi");
+        o(&mut c, "testq %rsi,%rsi\n");
         jump(&mut c, "jne", have);
-        call_out(&mut c, "rt_adopt_record");
-        o(&mut c, "movq %rax,");
-        stack_slot(&mut c, adopt);
-        o(&mut c, "\nmovq %rax,%rsi\n");
-        tls_record_address(&mut c);
-        o(&mut c, "movq %rsi,(%rax)\n");
+        if c.pic != 0 {
+            call_out(&mut c, "rt_adopt_cached");
+            o(&mut c, "movq %rdx,");
+            stack_slot(&mut c, adopt);
+            o(&mut c, "\nmovq %rax,%rsi\n");
+        } else {
+            call_out(&mut c, "rt_adopt_record");
+            o(&mut c, "movq %rax,");
+            stack_slot(&mut c, adopt);
+            o(&mut c, "\nmovq %rax,%rsi\n");
+            tls_record_address(&mut c);
+            o(&mut c, "movq %rsi,(%rax)\n");
+        }
         mark(&mut c, have);
         o(&mut c, "movq %rsi,");
         stack_slot(&mut c, pin);
@@ -4396,7 +4475,7 @@ fn ffi_marker_enter<a>(c: &a mut C, slot: u64) {
             have := label(&mut c);
             o(&mut c, "cmpq $0,rt_state+184(%rip)\n");
             jump(&mut c, "je", other);
-            o(&mut c, "movq %fs:rt_tls_record@tpoff,%r11\n");
+            tls_load_record(&mut c, "%r11");
             jump(&mut c, "jmp", have);
             mark(&mut c, other);
             o(&mut c, "movq %fs:0,%r11\n");
@@ -4490,7 +4569,7 @@ fn callback_pin<a, b>(c: &a mut C, op: &b [u8]) {
         done := label(&mut c);
         o(&mut c, "cmpq $0,rt_state+184(%rip)\n");
         jump(&mut c, "je", other);
-        o(&mut c, "movq %fs:rt_tls_record@tpoff,%rax\n");
+        tls_load_record(&mut c, "%rax");
         jump(&mut c, "jmp", done);
         mark(&mut c, other);
         o(&mut c, "movq %fs:0,%rax\n");
@@ -4547,7 +4626,8 @@ fn callback_thunk<a, b, d>(c: &a mut C, symbol: &b [u8], body: &d [u8]) {
     o(&mut c, symbol);
     o(&mut c, ":\ncmpq $0,rt_state+184(%rip)\n");
     jump(&mut c, "je", stat);
-    o(&mut c, "movq %fs:rt_tls_record@tpoff,%rax\ntestq %rax,%rax\n");
+    tls_load_record(&mut c, "%rax");
+    o(&mut c, "testq %rax,%rax\n");
     jump(&mut c, "je", slow);
     jump(&mut c, "jmp", pin);
     mark(&mut c, stat);
@@ -4565,9 +4645,13 @@ fn callback_thunk<a, b, d>(c: &a mut C, symbol: &b [u8], body: &d [u8]) {
         on(&mut c, 56 + x * 8);
         o(&mut c, "(%rsp)\n");
     }
-    o(&mut c, "call rt_adopt_record\nmovq %rax,48(%rsp)\nmovq %rax,%rsi\n");
-    tls_record_address(&mut c);
-    o(&mut c, "movq %rsi,(%rax)\naddq $1,120(%rsi)\nmovq (%rsp),%rdi\nmovq 8(%rsp),%rsi\nmovq 16(%rsp),%rdx\nmovq 24(%rsp),%rcx\nmovq 32(%rsp),%r8\nmovq 40(%rsp),%r9\n");
+    if c.pic != 0 {
+        o(&mut c, "call rt_adopt_cached\nmovq %rax,48(%rsp)\nmovq %rdx,120(%rsp)\nmovq %rax,%rsi\naddq $1,120(%rsi)\nmovq (%rsp),%rdi\nmovq 8(%rsp),%rsi\nmovq 16(%rsp),%rdx\nmovq 24(%rsp),%rcx\nmovq 32(%rsp),%r8\nmovq 40(%rsp),%r9\n");
+    } else {
+        o(&mut c, "call rt_adopt_record\nmovq %rax,48(%rsp)\nmovq %rax,%rsi\n");
+        tls_record_address(&mut c);
+        o(&mut c, "movq %rsi,(%rax)\naddq $1,120(%rsi)\nmovq (%rsp),%rdi\nmovq 8(%rsp),%rsi\nmovq 16(%rsp),%rdx\nmovq 24(%rsp),%rcx\nmovq 32(%rsp),%r8\nmovq 40(%rsp),%r9\n");
+    }
     for x in 8 {
         o(&mut c, "movq ");
         on(&mut c, 56 + x * 8);
@@ -4579,8 +4663,18 @@ fn callback_thunk<a, b, d>(c: &a mut C, symbol: &b [u8], body: &d [u8]) {
     o(&mut c, body);
     // The result (rax, rdx, xmm0) survives the unpin and the release.
     o(&mut c, "\nmovq %rax,(%rsp)\nmovq %rdx,8(%rsp)\nmovq %xmm0,16(%rsp)\nmovq 48(%rsp),%rdi\nsubq $1,120(%rdi)\n");
-    tls_record_address(&mut c);
-    o(&mut c, "xorl %ecx,%ecx\nmovq %rcx,(%rax)\nmovq 48(%rsp),%rdi\ncall rt_release_record\nmovq (%rsp),%rax\nmovq 8(%rsp),%rdx\nmovq 16(%rsp),%xmm0\nleave\nret\n");
+    if c.pic != 0 {
+        kept := label(&mut c);
+        o(&mut c, "movq 120(%rsp),%rdi\ntestq %rdi,%rdi\n");
+        jump(&mut c, "je", kept);
+        tls_record_address(&mut c);
+        o(&mut c, "xorl %ecx,%ecx\nmovq %rcx,(%rax)\nmovq 120(%rsp),%rdi\ncall rt_release_record\n");
+        mark(&mut c, kept);
+        o(&mut c, "movq (%rsp),%rax\nmovq 8(%rsp),%rdx\nmovq 16(%rsp),%xmm0\nleave\nret\n");
+    } else {
+        tls_record_address(&mut c);
+        o(&mut c, "xorl %ecx,%ecx\nmovq %rcx,(%rax)\nmovq 48(%rsp),%rdi\ncall rt_release_record\nmovq (%rsp),%rax\nmovq 8(%rsp),%rdx\nmovq 16(%rsp),%xmm0\nleave\nret\n");
+    }
     return;
 }
 fn tls_leave_callback<a>(c: &a mut C, slot: u64, adopt: u64, pin: u64) {
@@ -5626,10 +5720,20 @@ fn func_directive<a, b, d>(c: &a mut C, m: &b [u8], name: &b [u8], symbol: &d [u
         o(&mut c, ".weak ");
         export_name(&mut c, m, name, symbol, export);
         o(&mut c, "\n");
+        if (c.pic != 0) && (c.plat == 0) && (export != 2) {
+            o(&mut c, ".hidden ");
+            export_name(&mut c, m, name, symbol, export);
+            o(&mut c, "\n");
+        }
     } else if own_object(&c) {
         o(&mut c, ".globl ");
         export_name(&mut c, m, name, symbol, export);
         o(&mut c, "\n");
+        if (c.pic != 0) && (c.plat == 0) && ((export != 2) || (c.cb_thunked != 0)) {
+            o(&mut c, ".hidden ");
+            export_name(&mut c, m, name, symbol, export);
+            o(&mut c, "\n");
+        }
     }
     if (c.target == 3) || (c.target == 4) {
         o(&mut c, ".def ");
@@ -16961,6 +17065,11 @@ fn emit_vtables<a>(c: &a mut C) {
         weak_def(&mut c);
         push_bytes(&mut c.out, vt);
         c.out.push(10);
+        if (c.pic != 0) && (c.plat == 0) {
+            o(&mut c, ".hidden ");
+            push_bytes(&mut c.out, vt);
+            c.out.push(10);
+        }
         push_bytes(&mut c.out, vt);
         o(&mut c, ":\n.quad ");
         // A record also gets the table its owned `dyn` cell carries (cell_vtable_symbol): the same
@@ -19265,6 +19374,11 @@ fn emit_error_descs<a>(c: &a mut C) {
         weak_def(&mut c);
         push_bytes(&mut c.out, sym);
         c.out.push(10);
+        if (c.pic != 0) && (c.plat == 0) {
+            o(&mut c, ".hidden ");
+            push_bytes(&mut c.out, sym);
+            c.out.push(10);
+        }
         push_bytes(&mut c.out, sym);
         o(&mut c, ":\n.quad ");
         if needs_drop(&mut c, ty) {
@@ -25718,7 +25832,8 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         // `<symbol>_grail_body`, entered with C's registers untouched - and unpins. Only a thread
         // C created (no record yet) takes the framed path that adopts one around the call.
         push_bytes(&mut body_symbol, "_grail_body");
-        if exported(&mut c, name) != 0 {
+        record_c_export(&mut c, export_symbol);
+        if (exported(&mut c, name) != 0) || (c.pic != 0) || (c.lib_mode != 0) || own_object(&c) {
             o(&mut c, ".globl ");
             o(&mut c, export_symbol);
             c.out.push(10);
@@ -25726,7 +25841,10 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         callback_thunk(&mut c, export_symbol, body_symbol);
         c.cb_thunked = 1;
     } else {
-        if exported(&mut c, name) != 0 {
+        if export == 2 {
+            record_c_export(&mut c, export_symbol);
+        }
+        if (exported(&mut c, name) != 0) || ((export == 2) && ((c.pic != 0) || (c.lib_mode != 0))) {
             o(&mut c, ".globl ");
             export_name(&mut c, m, name, export_symbol, export);
             c.out.push(10);
@@ -25745,9 +25863,16 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     c.proved_label = wrapped.u64();
     c.dyn_result_seen = 0;
     // The body's facts are keyed by the symbol it is labelled with: a fact about `<name>` would not
-    // reach `<name>.proved`, and the optimiser would read its two-word result as one word.
+    // reach `<name>_grail_body` or `<name>.proved`, and the optimiser would lose its pair/signature facts.
+    if (c.cb_thunked != 0) && (c.facts_fn.len() != 0) {
+        old_fn := c.facts_fn.copy();
+        push_bytes(&mut c.facts_fn, "_grail_body");
+        llvm::facts_rename_from(&mut c.facts, fact_mark, old_fn, c.facts_fn);
+    }
     if wrapped && (c.facts_fn.len() != 0) {
+        old_fn := c.facts_fn.copy();
         push_bytes(&mut c.facts_fn, ".proved");
+        llvm::facts_rename_from(&mut c.facts, fact_mark, old_fn, c.facts_fn);
     }
     func_directive(&mut c, m, name, body_symbol, export);
     if (c.debug != 0) && (c.validating == 0) {
@@ -32358,18 +32483,30 @@ fn static_emit<a, b>(c: &a mut C, i: u64, ready: u64, value: u64, text: &b [u8])
         o(&mut c, ".pushsection .data\n.p2align 3\n.globl ");
         o(&mut c, sym);
         o(&mut c, "\n");
+        if (c.pic != 0) && (c.plat == 0) {
+            o(&mut c, ".hidden ");
+            o(&mut c, sym);
+            o(&mut c, "\n");
+        }
         o(&mut c, sym);
         o(&mut c, ":\n.quad 0\n");
         guard := static_guard_symbol(module, name);
         o(&mut c, ".globl ");
         o(&mut c, guard);
         o(&mut c, "\n");
+        if (c.pic != 0) && (c.plat == 0) {
+            o(&mut c, ".hidden ");
+            o(&mut c, guard);
+            o(&mut c, "\n");
+        }
         o(&mut c, guard);
         o(&mut c, ":\n.quad 0\n.popsection\n");
         return;
     }
     if c.plat == 1 {
         o(&mut c, ".pushsection __DATA,__const\n");
+    } else if c.pic != 0 {
+        o(&mut c, ".pushsection .data.rel.ro,\"aw\",@progbits\n");
     } else {
         o(&mut c, ".pushsection .rodata\n");
     }
@@ -32377,6 +32514,11 @@ fn static_emit<a, b>(c: &a mut C, i: u64, ready: u64, value: u64, text: &b [u8])
         o(&mut c, ".p2align 3\n.globl ");
         o(&mut c, sym);
         o(&mut c, "\n");
+        if (c.pic != 0) && (c.plat == 0) {
+            o(&mut c, ".hidden ");
+            o(&mut c, sym);
+            o(&mut c, "\n");
+        }
         o(&mut c, sym);
         o(&mut c, ":\n.quad ");
         static_quad(&mut c, value * ready);
@@ -32394,6 +32536,11 @@ fn static_emit<a, b>(c: &a mut C, i: u64, ready: u64, value: u64, text: &b [u8])
         o(&mut c, ".p2align 3\n.globl ");
         o(&mut c, sym);
         o(&mut c, "\n");
+        if (c.pic != 0) && (c.plat == 0) {
+            o(&mut c, ".hidden ");
+            o(&mut c, sym);
+            o(&mut c, "\n");
+        }
         o(&mut c, sym);
         o(&mut c, ":\n");
         static_quad_label(&mut c, word, flag);
@@ -32457,6 +32604,11 @@ fn static_emit<a, b>(c: &a mut C, i: u64, ready: u64, value: u64, text: &b [u8])
     o(&mut c, "\n.p2align 3\n.globl ");
     o(&mut c, sym);
     o(&mut c, "\n");
+    if (c.pic != 0) && (c.plat == 0) {
+        o(&mut c, ".hidden ");
+        o(&mut c, sym);
+        o(&mut c, "\n");
+    }
     o(&mut c, sym);
     o(&mut c, ":\n.quad ");
     lname(&mut c, obj);
@@ -39812,6 +39964,8 @@ fn static_literal_view<a>(c: &a mut C, want: u64) -> Val {
     desc := label(&mut c);
     if c.plat == 1 {
         o(&mut c, ".pushsection __DATA,__const\n");
+    } else if c.pic != 0 {
+        o(&mut c, ".pushsection .data.rel.ro,\"aw\",@progbits\n");
     } else {
         o(&mut c, ".pushsection .rodata\n");
     }
@@ -39858,6 +40012,8 @@ fn static_literal_string_ref<a>(c: &a mut C) -> Val {
     cell := label(&mut c);
     if c.plat == 1 {
         o(&mut c, ".pushsection __DATA,__const\n");
+    } else if c.pic != 0 {
+        o(&mut c, ".pushsection .data.rel.ro,\"aw\",@progbits\n");
     } else {
         o(&mut c, ".pushsection .rodata\n");
     }
@@ -44844,6 +45000,9 @@ fn emit_fn_thunk<a>(c: &a mut C) {
         o(&mut c, ".globl grail_fn_thunk\n");
         weak_def(&mut c);
         o(&mut c, "grail_fn_thunk\n");
+        if (c.pic != 0) && (c.plat == 0) {
+            o(&mut c, ".hidden grail_fn_thunk\n");
+        }
     }
     o(&mut c, "grail_fn_thunk:\npushq %rbp\nmovq %rsp,%rbp\nmovq (%rdi),%rax\nmovq 16(%rax),%rax\n");
     o(&mut c, "movq %rsi,%rdi\nmovq %rdx,%rsi\nmovq %rcx,%rdx\nmovq %r8,%rcx\nmovq %r9,%r8\ncall *%rax\nleave\nret\n");
@@ -46089,7 +46248,7 @@ fn raw_builtin<a>(c: &a mut C, id: u64) -> Val {
                     done := label(&mut c);
                     o(&mut c, "cmpq $0,rt_state+184(%rip)\n");
                     jump(&mut c, "je", other);
-                    o(&mut c, "movq %fs:rt_tls_record@tpoff,%rax\n");
+                    tls_load_record(&mut c, "%rax");
                     jump(&mut c, "jmp", done);
                     mark(&mut c, other);
                     o(&mut c, "movq %fs:0,%rax\n");
@@ -46121,7 +46280,11 @@ fn raw_builtin<a>(c: &a mut C, id: u64) -> Val {
                 done := label(&mut c);
                 o(&mut c, "cmpq $0,rt_state+184(%rip)\n");
                 jump(&mut c, "je", other);
-                o(&mut c, "movq %rsi,%fs:rt_tls_record@tpoff\nxorl %eax,%eax\n");
+                if c.pic != 0 {
+                    o(&mut c, "movq rt_tls_record@gottpoff(%rip),%rax\nmovq %rsi,%fs:(%rax)\nxorl %eax,%eax\n");
+                } else {
+                    o(&mut c, "movq %rsi,%fs:rt_tls_record@tpoff\nxorl %eax,%eax\n");
+                }
                 jump(&mut c, "jmp", done);
                 mark(&mut c, other);
                 o(&mut c, "movl $4098,%edi\nmovl $158,%eax\nsyscall\n");
@@ -57583,6 +57746,8 @@ fn promoted_literal<a>(c: &a mut C, cty: u64) -> Val {
     expect(&mut c, "]");
     if c.plat == 1 {
         o(&mut c, ".pushsection __DATA,__const\n");
+    } else if c.pic != 0 {
+        o(&mut c, ".pushsection .data.rel.ro,\"aw\",@progbits\n");
     } else {
         o(&mut c, ".pushsection .rodata\n");
     }
@@ -69648,11 +69813,24 @@ fn push_bytes<a, b>(out: &a mut u8[], s: &b [u8]) {
     out.append(s);
     return;
 }
-fn with_link_notes<a, b>(libs: &a u8[][], body: &b [u8]) -> u8[] {
+fn record_c_export<a, b>(c: &a mut C, sym: &b [u8]) {
+    for i in c.c_exports.len() {
+        if same(c.c_exports[i], sym) {
+            return;
+        }
+    }
+    c.c_exports.push(copy_bytes(sym));
+}
+fn with_link_notes<a, b, d>(libs: &a u8[][], c_exports: &b u8[][], body: &d [u8]) -> u8[] {
     mut out := u8[];
     for i in libs.len() {
         push_bytes(&mut out, "// grail-link: ");
         push_bytes(&mut out, libs[i]);
+        out.push(10);
+    }
+    for i in c_exports.len() {
+        push_bytes(&mut out, "// grail-export: ");
+        push_bytes(&mut out, c_exports[i]);
         out.push(10);
     }
     push_bytes(&mut out, body);
@@ -76650,6 +76828,9 @@ pub fn main() -> u64 {
         iface_only: u8[][],
         iface_only_on: 0,
         no_entry: 0,
+        pic: 0,
+        lib_mode: 0,
+        c_exports: u8[][],
         iface_used: u8[][],
         body_module: u8[],
         drop_iface: 0,
@@ -77120,6 +77301,13 @@ pub fn main() -> u64 {
             // A run that emits one module's code for a link, not a program: no entry stub, so the
             // process state is defined once, by the run that holds the entry.
             c.no_entry = 1;
+            offset += 1;
+        } else if same(option, "--pic") {
+            c.pic = 1;
+            offset += 1;
+        } else if same(option, "--lib") {
+            c.lib_mode = 1;
+            c.pic = 1;
             offset += 1;
         } else if same(option, "--object") {
             if argc < offset + 3 {
@@ -77609,6 +77797,68 @@ pub fn main() -> u64 {
         // `_start` and one `rt_state` however many objects a build has. The stack note still has to
         // be here, or the linker is entitled to warn about an executable stack.
         o(&mut c, ".section .note.GNU-stack,\"\",@progbits\n");
+    } else if c.lib_mode != 0 {
+        // C-ABI shared/static library root: no `_start` or `main`, instead emit `.init_array`
+        // constructor and `.fini_array` destructor that enable multi-thread allocator locking,
+        // capture the host TLS base, arm pthread thread creation & per-thread record caching,
+        // and define the library's private `rt_state` + `rt_tls_record`.
+        part(&mut c, ".entry");
+        o(&mut c, ".text\n");
+        init_key := label(&mut c);
+        init_fallback := label(&mut c);
+        init_done := label(&mut c);
+        fini_tls := label(&mut c);
+        fini_done := label(&mut c);
+        o(&mut c, ".hidden grail_lib_init\ngrail_lib_init:\npushq %rbp\nmovq %rsp,%rbp\nsubq $16,%rsp\nmovl $1,%eax\nmovq %rax,rt_state+3416(%rip)\n");
+        if sites_on(&c) {
+            o(&mut c, "leaq rt_sites(%rip),%rax\nmovq %rax,rt_state+3400(%rip)\n");
+        }
+        if c.target == 0 {
+            o(&mut c, "movl $4099,%edi\nleaq rt_state+184(%rip),%rsi\nmovl $158,%eax\nsyscall\n");
+        } else {
+            o(&mut c, "tpget\nmovq %rax,rt_state+184(%rip)\n");
+        }
+        o(&mut c, "cmpq $0,rt_state+184(%rip)\n");
+        jump(&mut c, "je", init_done);
+        if c.target == 0 {
+            o(&mut c, "movq pthread_create@GOTPCREL(%rip),%rax\ntestq %rax,%rax\n");
+            jump(&mut c, "je", init_key);
+            o(&mut c, "leaq rt_host_thread(%rip),%rax\nmovq %rax,rt_state+3216(%rip)\n");
+            mark(&mut c, init_key);
+            o(&mut c, "movq pthread_key_create@GOTPCREL(%rip),%rax\ntestq %rax,%rax\n");
+            jump(&mut c, "je", init_fallback);
+            o(&mut c, "leaq -8(%rbp),%rdi\nleaq rt_pthread_key_dtor(%rip),%rsi\ncall *%rax\nmovl %eax,%eax\ntestq %rax,%rax\n");
+            jump(&mut c, "jne", init_fallback);
+            o(&mut c, "movl -8(%rbp),%eax\naddq $1,%rax\nmovq %rax,rt_state+3208(%rip)\n");
+            jump(&mut c, "jmp", init_done);
+            mark(&mut c, init_fallback);
+            o(&mut c, "leaq rt_state+128(%rip),%rcx\nmovq %rcx,(%rcx)\nmovq rt_tls_record@gottpoff(%rip),%rax\nmovq %rcx,%fs:(%rax)\n");
+            mark(&mut c, init_done);
+            o(&mut c, "leave\nret\n");
+            o(&mut c, ".hidden grail_lib_fini\ngrail_lib_fini:\npushq %rbp\nmovq %rsp,%rbp\nmovq rt_state+3208(%rip),%rdi\ntestq %rdi,%rdi\n");
+            jump(&mut c, "je", fini_done);
+            o(&mut c, "xorl %ecx,%ecx\nmovq %rcx,rt_state+3208(%rip)\nsubq $1,%rdi\nmovq pthread_key_delete@GOTPCREL(%rip),%rax\ntestq %rax,%rax\n");
+            jump(&mut c, "je", fini_tls);
+            o(&mut c, "call *%rax\n");
+            mark(&mut c, fini_tls);
+            o(&mut c, "movq rt_tls_record@gottpoff(%rip),%rax\nmovq %fs:(%rax),%rdi\ntestq %rdi,%rdi\n");
+            jump(&mut c, "je", fini_done);
+            o(&mut c, "leaq rt_state+128(%rip),%rcx\ncmpq %rcx,%rdi\n");
+            jump(&mut c, "je", fini_done);
+            o(&mut c, "xorl %ecx,%ecx\nmovq %rcx,%fs:(%rax)\ncall rt_release_record\n");
+            mark(&mut c, fini_done);
+            o(&mut c, "popq %rbp\nret\n");
+            o(&mut c, ".section .init_array,\"aw\",@init_array\n.p2align 3\n.quad grail_lib_init\n");
+            o(&mut c, ".section .fini_array,\"aw\",@fini_array\n.p2align 3\n.quad grail_lib_fini\n.text\n");
+        } else {
+            mark(&mut c, init_key);
+            mark(&mut c, init_fallback);
+            mark(&mut c, init_done);
+            mark(&mut c, fini_tls);
+            mark(&mut c, fini_done);
+            o(&mut c, "leave\nret\n.section .init_array,\"aw\",@init_array\n.p2align 3\n.quad grail_lib_init\n.text\n");
+        }
+        tls_bss(&mut c);
     } else {
     e := c.entry;
     if e == 0 {
@@ -77980,7 +78230,7 @@ pub fn main() -> u64 {
                 out = site_resolve(&c, out);
             }
             emit_funcs := release_sites(&c).u64();
-            lowered := llvm::lower(out, "x86_64-unknown-linux-gnu", &c.facts, c.verify_facts, c.range_facts, c.cpu, emit_funcs);
+            lowered := llvm::lower(out, "x86_64-unknown-linux-gnu", &c.facts, c.verify_facts, c.range_facts, c.cpu, emit_funcs, c.pic);
             if lowered.error.len() != 0 {
                 host::print(lowered.error);
                 return 1;
@@ -77994,7 +78244,15 @@ pub fn main() -> u64 {
             }
             mut native := strip_gsite(lowered.native);
             if emit_funcs != 0 {
-                push_bytes(&mut native, "\n.text\n.weak __start_grail_sites\n.weak __stop_grail_sites\n.weak __start_grail_funcs\n.weak __stop_grail_funcs\n.weak rt_sites\nrt_sites:\ncmpq $3,%rsi\njb .Lrt_sites_none\nleaq __start_grail_sites(%rip),%rax\nmovq %rax,(%rdi)\nleaq __stop_grail_sites(%rip),%rax\nmovq %rax,8(%rdi)\nmovq %rbp,16(%rdi)\ncmpq $5,%rsi\njb .Lrt_sites_three\nleaq __start_grail_funcs(%rip),%rax\nmovq %rax,24(%rdi)\nleaq __stop_grail_funcs(%rip),%rax\nmovq %rax,32(%rdi)\nmovq $5,%rax\nret\n.Lrt_sites_three:\nmovq $3,%rax\nret\n.Lrt_sites_none:\nxorq %rax,%rax\nret\n");
+                push_bytes(&mut native, "\n.text\n.weak __start_grail_sites\n.weak __stop_grail_sites\n.weak __start_grail_funcs\n.weak __stop_grail_funcs\n.weak rt_sites\n");
+                if (c.pic != 0) && (c.plat == 0) {
+                    push_bytes(&mut native, ".hidden __start_grail_sites\n.hidden __stop_grail_sites\n.hidden __start_grail_funcs\n.hidden __stop_grail_funcs\n.hidden rt_sites\n");
+                }
+                if (c.pic != 0) && (c.target == 0) {
+                    push_bytes(&mut native, "rt_sites:\ncmpq $3,%rsi\njb .Lrt_sites_none\nmovq __start_grail_sites@GOTPCREL(%rip),%rax\nmovq %rax,(%rdi)\nmovq __stop_grail_sites@GOTPCREL(%rip),%rax\nmovq %rax,8(%rdi)\nmovq %rbp,16(%rdi)\ncmpq $5,%rsi\njb .Lrt_sites_three\nmovq __start_grail_funcs@GOTPCREL(%rip),%rax\nmovq %rax,24(%rdi)\nmovq __stop_grail_funcs@GOTPCREL(%rip),%rax\nmovq %rax,32(%rdi)\nmovq $5,%rax\nret\n.Lrt_sites_three:\nmovq $3,%rax\nret\n.Lrt_sites_none:\nxorq %rax,%rax\nret\n");
+                } else {
+                    push_bytes(&mut native, "rt_sites:\ncmpq $3,%rsi\njb .Lrt_sites_none\nleaq __start_grail_sites(%rip),%rax\nmovq %rax,(%rdi)\nleaq __stop_grail_sites(%rip),%rax\nmovq %rax,8(%rdi)\nmovq %rbp,16(%rdi)\ncmpq $5,%rsi\njb .Lrt_sites_three\nleaq __start_grail_funcs(%rip),%rax\nmovq %rax,24(%rdi)\nleaq __stop_grail_funcs(%rip),%rax\nmovq %rax,32(%rdi)\nmovq $5,%rax\nret\n.Lrt_sites_three:\nmovq $3,%rax\nret\n.Lrt_sites_none:\nxorq %rax,%rax\nret\n");
+                }
             }
             if c.probes != 0 {
                 native = optimize::probe_frames(native, 0);
@@ -78015,7 +78273,7 @@ pub fn main() -> u64 {
             out = site_resolve(&c, out);
         }
         emit_funcs := release_sites(&c).u64();
-        lowered := llvm::lower_for(out, target, &c.facts, c.verify_facts, c.range_facts, c.cpu, emit_funcs);
+        lowered := llvm::lower_for(out, target, &c.facts, c.verify_facts, c.range_facts, c.cpu, emit_funcs, c.pic);
         if lowered.error.len() != 0 {
             host::print(lowered.error);
             return 1;
@@ -78029,7 +78287,11 @@ pub fn main() -> u64 {
         }
         mut rest := strip_gsite(lowered.native);
         if emit_funcs != 0 {
-            push_bytes(&mut rest, "\n.text\n.weak __start_grail_sites\n.weak __stop_grail_sites\n.weak __start_grail_funcs\n.weak __stop_grail_funcs\n.weak rt_sites\nrt_sites:\ncmpq $3,%rsi\njb .Lrt_sites_none\nleaq __start_grail_sites(%rip),%rax\nmovq %rax,(%rdi)\nleaq __stop_grail_sites(%rip),%rax\nmovq %rax,8(%rdi)\nmovq %rbp,16(%rdi)\ncmpq $5,%rsi\njb .Lrt_sites_three\nleaq __start_grail_funcs(%rip),%rax\nmovq %rax,24(%rdi)\nleaq __stop_grail_funcs(%rip),%rax\nmovq %rax,32(%rdi)\nmovq $5,%rax\nret\n.Lrt_sites_three:\nmovq $3,%rax\nret\n.Lrt_sites_none:\nxorq %rax,%rax\nret\n");
+            push_bytes(&mut rest, "\n.text\n.weak __start_grail_sites\n.weak __stop_grail_sites\n.weak __start_grail_funcs\n.weak __stop_grail_funcs\n.weak rt_sites\n");
+            if (c.pic != 0) && (c.plat == 0) {
+                push_bytes(&mut rest, ".hidden __start_grail_sites\n.hidden __stop_grail_sites\n.hidden __start_grail_funcs\n.hidden __stop_grail_funcs\n.hidden rt_sites\n");
+            }
+            push_bytes(&mut rest, "rt_sites:\ncmpq $3,%rsi\njb .Lrt_sites_none\nleaq __start_grail_sites(%rip),%rax\nmovq %rax,(%rdi)\nleaq __stop_grail_sites(%rip),%rax\nmovq %rax,8(%rdi)\nmovq %rbp,16(%rdi)\ncmpq $5,%rsi\njb .Lrt_sites_three\nleaq __start_grail_funcs(%rip),%rax\nmovq %rax,24(%rdi)\nleaq __stop_grail_funcs(%rip),%rax\nmovq %rax,32(%rdi)\nmovq $5,%rax\nret\n.Lrt_sites_three:\nmovq $3,%rax\nret\n.Lrt_sites_none:\nxorq %rax,%rax\nret\n");
         }
         if c.probes != 0 {
             rest = optimize::probe_frames(rest, (target == 4).u64());
