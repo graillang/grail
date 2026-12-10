@@ -1837,6 +1837,7 @@ fn compile_mode<a, b, d, e, g, k>(
     // through the content-addressed store. Without --cache nothing below changes a thing.
     mut id := BuildId {
         flags: u8[],
+        roots: u8[],
         compiler: u8[],
         assembler: u8[],
         linker: u8[],
@@ -2258,11 +2259,27 @@ fn resolved_paths<a>(text: &a [u8]) -> u8[][] {
     }
     return paths;
 }
-fn resolved_inputs<a>(note: &a [u8]) -> u8[] {
+// Compact digest of a source file's module-resolution signature (`module` name + `uses` / implicit
+// dependency set). When a file's mtime changes from a body-only edit without altering its resolution
+// signature (and no directory stamps moved), the settled module list cannot change and `--print-inputs`
+// can be skipped cleanly.
+fn resolved_uses_sig<a, b>(store: &a mut Cache, path: &b [u8]) -> u8[] {
+    info := cache_file_info(&mut store, path, true);
+    mut buf := u8[];
+    push_bytes(&mut buf, info.module);
+    buf.push(10);
+    for u in info.uses.len() {
+        push_bytes(&mut buf, info.uses[u]);
+        buf.push(10);
+    }
+    h := store_hash(buf);
+    return h[0..16].copy();
+}
+fn resolved_inputs<a, b>(store: &a mut Cache, note: &b [u8]) -> u8[] {
     if (note.len() == 0) || (host::exists(note) == 0) {
         return u8[];
     }
-    // `F <stamp>\t<path>` and `D <stamp>\t<dir>` lines, a `--` line, then the answer.
+    // `F <stamp>|<sig>\t<path>` and `D <stamp>\t<dir>` lines, a `--` line, then the answer.
     body := host::read_file(note);
     mut i := 0;
     while i < body.len() {
@@ -2282,14 +2299,29 @@ fn resolved_inputs<a>(note: &a [u8]) -> u8[] {
             return u8[];
         }
         path := row[tab + 1..row.len()].copy();
-        mut now := u8[];
         if row[0] == 70 {
-            now = file_stamp(path);
+            mut bar := 2;
+            while (bar < tab) && (row[bar] != 124) {
+                bar += 1;
+            }
+            now := file_stamp(path);
+            if now.len() == 0 {
+                return u8[];
+            }
+            if !eq(row[2..bar], now) {
+                if (bar >= tab) || (tab - bar - 1 != 16) {
+                    return u8[];
+                }
+                cur_sig := resolved_uses_sig(&mut store, path);
+                if !eq(row[bar + 1..tab], cur_sig) {
+                    return u8[];
+                }
+            }
         } else {
-            now = dir_stamp(path);
-        }
-        if !eq(row[2..tab], now) {
-            return u8[];
+            now := dir_stamp(path);
+            if !eq(row[2..tab], now) {
+                return u8[];
+            }
         }
         i = end + 1;
     }
@@ -2313,8 +2345,11 @@ fn resolved_note<a, b, d, e>(store: &a mut Cache, note: &b [u8], command: &d u8[
         if !read_settled(path, probe_ms) {
             waits.push(path.copy());
         }
+        sig := resolved_uses_sig(&mut store, path);
         push_bytes(&mut body, "F ");
         push_bytes(&mut body, stamp);
+        body.push(124);
+        push_bytes(&mut body, sig);
         body.push(9);
         push_bytes(&mut body, path);
         body.push(10);
@@ -2355,7 +2390,7 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
     }
     mut groups := ModuleGroup[];
     note := resolved_key(&mut store, &probe, command);
-    mut text := resolved_inputs(note);
+    mut text := resolved_inputs(&mut store, note);
     if text.len() == 0 {
         probe_ms := host::wall_ms();
         if host::command(probe) != 0 {
@@ -2368,6 +2403,7 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
         resolved_note(&mut store, note, command, text, probe_ms);
     }
     mut slots := gc_zero_slots(32);
+    mut is_script := u8[];
     mut start := 0;
     mut i := 0;
     while i <= text.len() {
@@ -2388,17 +2424,23 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
                 for j in cut + 1..i {
                     path.push(text[j]);
                 }
-                uses := cache_file_info(&mut store, path, true).uses;
+                finfo := cache_file_info(&mut store, path, true);
+                script_file := (finfo.module.len() == 0).u8();
+                uses := finfo.uses;
                 g := group_table_find(&slots, &groups, name);
                 if g == 0 {
                     if (groups.len() + 1) * 2 >= slots.len() {
                         slots = group_table_build(&groups);
                     }
                     groups.push(ModuleGroup { name: name, files: u8[][path], uses: uses, done: 0 });
+                    is_script.push(script_file);
                     s := group_slot(&slots, &groups, groups[groups.len() - 1].name);
                     slots[s] = groups.len();
                 } else {
                     groups[g - 1].files.push(path);
+                    if script_file != 0 {
+                        is_script[g - 1] = 1;
+                    }
                     for u in uses.len() {
                         groups[g - 1].uses.push(item(&uses, u));
                     }
@@ -2457,7 +2499,7 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
                 if has_scalar && !eq(name, "scalar") {
                     groups[g].uses.push(copy("scalar"));
                 }
-                if under_any[g] == 0 {
+                if (under_any[g] == 0) && (is_script[g] != 0) {
                     for m in implicit_names.len() {
                         groups[g].uses.push(implicit_names[m].copy());
                     }
@@ -5097,6 +5139,7 @@ struct Cache {
 }
 struct BuildId {
     flags: u8[],
+    roots: u8[],
     compiler: u8[],
     assembler: u8[],
     linker: u8[],
@@ -7458,6 +7501,7 @@ fn cache_build_id<a, b, d, e, g>(
 ) -> BuildId {
     mut id := BuildId {
         flags: u8[],
+        roots: u8[],
         compiler: u8[],
         assembler: u8[],
         linker: u8[],
@@ -7471,6 +7515,8 @@ fn cache_build_id<a, b, d, e, g>(
     if lto_off {
         push_bytes(&mut flagbuf, "lto=off\n");
     }
+    mut rootsbuf := u8[];
+    push_bytes(&mut rootsbuf, "grail-cache-roots 1\n");
     mut i: u64 = 1;
     while i < argv.len() {
         a := item(&argv, i);
@@ -7480,12 +7526,13 @@ fn cache_build_id<a, b, d, e, g>(
             flagbuf.push(10);
             i += 2;
         } else if eq(a, "--module-root") && (i + 1 < argv.len()) {
-            // `--module-root DIR` names the directory `use` resolves modules in, and DIR is a
-            // *directory*, not a source to hash. The flag is in the key; the modules it makes
-            // reachable are hashed one by one as the sources they are.
-            push_bytes(&mut flagbuf, "module-root ");
-            push_bytes(&mut flagbuf, item(&argv, i + 1));
-            flagbuf.push(10);
+            // `--module-root DIR` controls module resolution for the program as a whole, not a
+            // settled unit (`per_module_build` strips `--module-root` and keys each unit by its
+            // resolved source and dependency digests). Keep roots in `id.roots` for program-level
+            // cache keys so warmed/shared stdlib units hit across projects in different directories.
+            push_bytes(&mut rootsbuf, "module-root ");
+            push_bytes(&mut rootsbuf, item(&argv, i + 1));
+            rootsbuf.push(10);
             i += 2;
         } else if eq(a, "--diagnostics-json") && (i + 1 < argv.len()) {
             i += 2;
@@ -7525,6 +7572,7 @@ fn cache_build_id<a, b, d, e, g>(
         }
     }
     id.flags = store_hash(flagbuf);
+    id.roots = store_hash(rootsbuf);
     exe := host::exe_path();
     id.compiler = cache_digest_file(&mut c, exe);
     // The assembler's identity: clang's `--version`, or for the internal assembler (`grail asm`) the
@@ -7552,6 +7600,8 @@ fn cache_program_key<a, b, d, e>(
     push_bytes(&mut buf, target);
     push_bytes(&mut buf, "\nflags ");
     push_bytes(&mut buf, id.flags);
+    push_bytes(&mut buf, "\nroots ");
+    push_bytes(&mut buf, id.roots);
     push_bytes(&mut buf, "\ncompiler ");
     push_bytes(&mut buf, id.compiler);
     push_bytes(&mut buf, "\nassembler ");
@@ -7586,6 +7636,8 @@ fn cache_module_key<a, b, d, e, g>(
     push_bytes(&mut buf, target);
     push_bytes(&mut buf, "\nflags ");
     push_bytes(&mut buf, id.flags);
+    push_bytes(&mut buf, "\nroots ");
+    push_bytes(&mut buf, id.roots);
     push_bytes(&mut buf, "\ncompiler ");
     push_bytes(&mut buf, id.compiler);
     push_bytes(&mut buf, "\nassembler ");

@@ -1319,6 +1319,8 @@ struct C {
     mod_roots: u8[][],
     mod_names: u8[][],
     mod_files: u8[][],
+    mod_base_names: u8[][],
+    mod_file_names: u8[][],
     mod_base: u64,
     mod_list: u64,
     mod_list_file: u8[],
@@ -9211,6 +9213,10 @@ fn iface_spellable<a>(c: &a mut C, ty: u64) -> bool {
 // The interface writer keeps its own spelling and its own refusal: this describes a type, it does
 // not promise an interface can carry one.
 fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
+    type_key_mode(&mut c, &mut out, ty, depth, 1);
+    return;
+}
+fn type_key_mode<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64, closure_sym: u64) {
     k := ty_kind(&mut c, ty);
     mode := ty_mode(&mut c, ty);
     // A distinct type's mode is its declaration's position in this run's table: the key spells the
@@ -9221,7 +9227,7 @@ fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
         push_bytes(&mut out, "::");
         push_bytes(&mut out, c.decls[mode].name);
         out.push(32);
-        type_key(&mut c, &mut out, ty_arg(&mut c, ty), depth + 1);
+        type_key_mode(&mut c, &mut out, ty_arg(&mut c, ty), depth + 1, closure_sym);
         out.push(41);
         return;
     }
@@ -9253,19 +9259,21 @@ fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
             // An environment record is synthesised per program and named by registration order, so
             // its name is not a property of the type; its captures are.
             push_bytes(&mut out, "(env");
-            // ...and the literal it was written as: a specialisation calls a closure's body
-            // directly (a callable-bound `F`), so two closures with the same captures and signature
-            // are two specialisations. The source position is the same for a literal synthesised
-            // twice, so that still keys one.
-            cidx := find_closure_by_decl(&mut c, arg);
-            if cidx != 0 {
-                out.push(64);
-                push_bytes(&mut out, c.closures[cidx - 1].symbol);
+            // When the caller can invoke the closure body directly (a constrained/callable-bound
+            // specialisation or method), key by its stable closure symbol so two distinct closures
+            // never collide and fn-cache replays remain position-independent; unconstrained free
+            // generics and drop helpers depend only on the capture layout and agree across modules.
+            if closure_sym != 0 {
+                cidx := find_closure_by_decl(&mut c, arg);
+                if cidx != 0 {
+                    out.push(64);
+                    push_bytes(&mut out, c.closures[cidx - 1].symbol);
+                }
             }
             for i in count {
                 field_ty := c.fields[first + i].ty;
                 out.push(32);
-                type_key(&mut c, &mut out, field_ty, depth + 1);
+                type_key_mode(&mut c, &mut out, field_ty, depth + 1, closure_sym);
             }
             push_bytes(&mut out, ")");
         } else {
@@ -9277,14 +9285,14 @@ fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
     args := type_args(&mut c, ty);
     for i in args.len() {
         out.push(32);
-        type_key(&mut c, &mut out, args[i], depth + 1);
+        type_key_mode(&mut c, &mut out, args[i], depth + 1, closure_sym);
     }
     arg := ty_arg(&mut c, ty);
     if (k == 6) || (k == 7) || (k == 10) || (k == 11) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20)
         || (k == 25) || (k == 26) || (k == 27) || (k == 32) || (k == 36) || (k == 38) {
         // The payload is a type.
         out.push(32);
-        type_key(&mut c, &mut out, arg, depth + 1);
+        type_key_mode(&mut c, &mut out, arg, depth + 1, closure_sym);
     } else if k == 15 {
         // A proof names an interface; the id is a position in this program's interface table, so the
         // interface's own name goes in instead.
@@ -9327,7 +9335,7 @@ fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
         // depends on nothing else.
         if arg < c.types.len() {
             out.push(32);
-            type_key(&mut c, &mut out, arg, depth + 1);
+            type_key_mode(&mut c, &mut out, arg, depth + 1, closure_sym);
         } else {
             out.push(32);
             decimal(&mut out, arg);
@@ -9336,7 +9344,7 @@ fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
     env := ty_env(&mut c, ty);
     if env != 0 {
         out.push(32);
-        type_key(&mut c, &mut out, env, depth + 1);
+        type_key_mode(&mut c, &mut out, env, depth + 1, closure_sym);
     }
     out.push(41);
     return;
@@ -9462,7 +9470,7 @@ fn drop_symbol<a>(c: &a mut C, ty: u64) -> u8[] {
         return c.drop_names[ty].copy();
     }
     mut key := u8[];
-    type_key(&mut c, &mut key, ty, 0);
+    type_key_mode(&mut c, &mut key, ty, 0, 0);
     // The user's `drop` is part of what the helper does, so it is part of the key: two objects that
     // both know the implementation emit one body and the linker merges them, and an object that
     // never saw the implementation cannot be handed a helper that silently skips it.
@@ -26691,6 +26699,8 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         mod_roots: vec_borrow(&s.mod_roots),
         mod_names: vec_borrow(&s.mod_names),
         mod_files: vec_borrow(&s.mod_files),
+        mod_base_names: vec_borrow(&s.mod_base_names),
+        mod_file_names: vec_borrow(&s.mod_file_names),
         mod_base: s.mod_base,
         mod_list: s.mod_list,
         mod_list_file: vec_borrow(&s.mod_list_file),
@@ -26944,6 +26954,8 @@ fn par_worker_detach<a>(c: &a mut C) {
     vec_unborrow(&mut c.mod_roots);
     vec_unborrow(&mut c.mod_names);
     vec_unborrow(&mut c.mod_files);
+    vec_unborrow(&mut c.mod_base_names);
+    vec_unborrow(&mut c.mod_file_names);
     vec_unborrow(&mut c.mod_list_file);
     vec_unborrow(&mut c.virt_path);
     vec_unborrow(&mut c.virt_text);
@@ -36113,6 +36125,68 @@ fn hdr_word<a>(text: &a [u8], from: u64, end: u64) -> u8[] {
 // The header and top-level `use` / `pub use` imports of one source: the module it declares
 // (empty when it declares none, which only the entry file may do) and every module named in a
 // top-level `use` / `pub use` / `pub(crate) use` line (tracked at brace depth 0).
+// Fast module declaration extractor: reads only the leading header (before any non-`use` item)
+// so large files like `runtime.grl` are identified in nanoseconds without scanning their bodies.
+fn module_decl_of<a>(text: &a [u8]) -> u8[] {
+    mut pos: u64 = 0;
+    n := text.len();
+    while pos < n {
+        mut end := pos;
+        while (end < n) && (text[end] != 10) {
+            end += 1;
+        }
+        a := hdr_skip_space(text, pos, end);
+        if (a < end) && (text[a] != 47) {
+            ch := text[a];
+            if ch == 109 {
+                w := hdr_word(text, a, end);
+                if same(w, "module") {
+                    b := hdr_skip_space(text, a + w.len(), end);
+                    return hdr_word(text, b, end);
+                }
+                return u8[];
+            } else if ch == 117 {
+                w := hdr_word(text, a, end);
+                if same(w, "unsafe") {
+                    b := hdr_skip_space(text, a + w.len(), end);
+                    w2 := hdr_word(text, b, end);
+                    if same(w2, "module") {
+                        s := hdr_skip_space(text, b + w2.len(), end);
+                        return hdr_word(text, s, end);
+                    }
+                    return u8[];
+                } else if !same(w, "use") {
+                    return u8[];
+                }
+            } else if ch == 112 {
+                w := hdr_word(text, a, end);
+                if same(w, "pub") {
+                    mut b := hdr_skip_space(text, a + w.len(), end);
+                    if (b < end) && (text[b] == 40) {
+                        b += 1;
+                        while (b < end) && (text[b] != 41) {
+                            b += 1;
+                        }
+                        if b < end {
+                            b += 1;
+                        }
+                        b = hdr_skip_space(text, b, end);
+                    }
+                    w2 := hdr_word(text, b, end);
+                    if !same(w2, "use") {
+                        return u8[];
+                    }
+                } else {
+                    return u8[];
+                }
+            } else {
+                return u8[];
+            }
+        }
+        pos = end + 1;
+    }
+    return u8[];
+}
 fn header_of<a>(text: &a [u8]) -> Header {
     mut h := Header { module: u8[], uses: u8[][] };
     mut pos: u64 = 0;
@@ -36128,6 +36202,10 @@ fn header_of<a>(text: &a [u8]) -> Header {
         }
         a := hdr_skip_space(text, pos, end);
         if (depth == 0) && (a < end) && (text[a] != 47) {
+            c0 := text[a];
+            if (c0 != 117) && (c0 != 112) && !(in_header && (c0 == 109)) {
+                in_header = false;
+            } else {
             w := hdr_word(text, a, end);
             if same(w, "use") {
                 b := hdr_skip_space(text, a + w.len(), end);
@@ -36177,6 +36255,7 @@ fn header_of<a>(text: &a [u8]) -> Header {
                 }
             } else {
                 in_header = false;
+            }
             }
         }
         // Update brace depth across this line (skipping `//` comments and string/char literals).
@@ -36519,17 +36598,19 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
     // The command line's files open the set: their declared names are what a `use` line resolves to,
     // so naming a module explicitly is never wrong - it only stops being necessary.
     mut queue := u8[][];
+    mut queue_text := u8[][];
+    mut queue_fidx := u64[];
     i = 2;
     while i < base {
         path := host::arg(i + offset);
         if host::exists(path) == 0 {
             // A missing input is `load_file`'s error to report, with its name.
+            c.mod_base_names.push(copy_bytes("main"));
             i += 1;
             continue;
         }
         text := host::read_file(path);
-        h := header_of(text);
-        mut name := h.module.copy();
+        mut name := module_decl_of(text);
         // The entry file is the one file that may omit its `module` line: index 2, or index 3 in a
         // compile-time probe, where the probe's own synthesized file comes first (toplevel's rule).
         entry_at := 2 + c.probe_mode;
@@ -36537,9 +36618,19 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
             name = "main".copy();
         }
         if name.len() != 0 {
-            c.mod_names.push(name);
+            c.mod_base_names.push(name.copy());
+            c.mod_names.push(name.copy());
+        } else {
+            c.mod_base_names.push(copy_bytes("main"));
         }
-        queue.push(path.copy());
+        // The trusted `runtime` base (runtime.grl + os-*.grl, ~500 KB) never `use`s stdlib modules
+        // and never triggers implicit `iter`/script imports; skipping its full-body scans saves
+        // ~50M instructions on every `--print-inputs` probe.
+        if !same(name, "runtime") {
+            queue.push(path.copy());
+            queue_text.push(text);
+            queue_fidx.push(0);
+        }
         i += 1;
     }
     // `core` is part of every program that has it: `Some(x)` and `None` lower to its constructors.
@@ -36557,17 +36648,27 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
             found := mod_find(&c, name);
             if found.len() != 0 {
                 c.mod_names.push(copy_bytes(name));
-                queue.push(found.copy());
-                c.mod_files.push(found);
+                c.mod_file_names.push(copy_bytes(name));
+                c.mod_files.push(found.copy());
+                queue.push(found);
+                queue_text.push(u8[]);
+                queue_fidx.push(c.mod_files.len());
             }
         }
     }
     mut k := 0;
     while k < queue.len() {
         file := queue[k].copy();
+        fidx := queue_fidx[k];
+        mut text := (&mut queue_text[k]).replace(u8[]);
         k += 1;
-        text := host::read_file(file);
+        if text.len() == 0 {
+            text = host::read_file(file);
+        }
         h := header_of(text);
+        if (fidx != 0) && (h.module.len() != 0) {
+            c.mod_file_names[fidx - 1] = h.module.copy();
+        }
         // `iter()` on a vector is a vector's, a view's and a slice's own method, written with no `use` line:
         // its iterator type and the impls that give it live in `iter`, so a source that calls it
         // brings that module in, as every program brings in `core`. Other programs do not pay for it.
@@ -36575,14 +36676,17 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
             found := mod_find(&c, "iter");
             if found.len() != 0 {
                 c.mod_names.push(copy_bytes("iter"));
+                c.mod_file_names.push(copy_bytes("iter"));
                 c.mod_files.push(found.copy());
                 queue.push(found);
+                queue_text.push(u8[]);
+                queue_fidx.push(c.mod_files.len());
             }
         }
         // A script's own files only - those without a `module` line and outside std/. A declared
         // module (the standard library, the compiler, a package's modules) names what it uses with
         // `use`, so what it builds against never depends on which method names its text calls.
-        is_script := (in_std_dir(file) == 0) && !declares_module(text);
+        is_script := (in_std_dir(file) == 0) && (h.module.len() == 0);
         // A script also links what it names without a `use` line: a standard-library module written
         // as a path (`hash::fnv1a64`), `math` for a float method of its (`x.tan()`), and the modules
         // its `@derive(...)` needs.
@@ -36604,8 +36708,11 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
                     found := mod_find(&c, wanted[w]);
                     if (found.len() != 0) && (in_std_dir(found) != 0) {
                         c.mod_names.push(copy_bytes(wanted[w]));
+                        c.mod_file_names.push(copy_bytes(wanted[w]));
                         c.mod_files.push(found.copy());
                         queue.push(found);
+                        queue_text.push(u8[]);
+                        queue_fidx.push(c.mod_files.len());
                     }
                 }
             }
@@ -36615,8 +36722,11 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
                 found := mod_find(&c, "hashmap");
                 if found.len() != 0 {
                     c.mod_names.push(copy_bytes("hashmap"));
+                    c.mod_file_names.push(copy_bytes("hashmap"));
                     c.mod_files.push(found.copy());
                     queue.push(found);
+                    queue_text.push(u8[]);
+                    queue_fidx.push(c.mod_files.len());
                 }
             }
             // Sorting, searching and summing a vector (`xs.sort()`, `xs.contains(&x)`, `xs.sum()`) and
@@ -36637,8 +36747,11 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
                     found := mod_find(&c, lib_name);
                     if found.len() != 0 {
                         c.mod_names.push(copy_bytes(lib_name));
+                        c.mod_file_names.push(copy_bytes(lib_name));
                         c.mod_files.push(found.copy());
                         queue.push(found);
+                        queue_text.push(u8[]);
+                        queue_fidx.push(c.mod_files.len());
                     }
                 }
             }
@@ -36661,8 +36774,11 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
             }
             // In the set before its own `use` lines are read: that is what ends a cycle.
             c.mod_names.push(name.copy());
+            c.mod_file_names.push(name.copy());
             c.mod_files.push(found.copy());
             queue.push(found);
+            queue_text.push(u8[]);
+            queue_fidx.push(c.mod_files.len());
         }
     }
     return;
@@ -36777,9 +36893,15 @@ fn print_inputs<a>(c: &a mut C, count: u64) {
     mut i := 2;
     while i < count {
         path := input_path(&c, i);
-        text := host::read_file(path);
-        h := header_of(text);
-        mut name := h.module.copy();
+        mut name := u8[];
+        if (i < c.mod_base) && (i - 2 < c.mod_base_names.len()) {
+            name = c.mod_base_names[i - 2].copy();
+        } else if (c.mod_base <= i) && (i - c.mod_base < c.mod_file_names.len()) {
+            name = c.mod_file_names[i - c.mod_base].copy();
+        } else {
+            text := host::read_file(path);
+            name = module_decl_of(text);
+        }
         if name.len() == 0 {
             // Only the entry file may omit its `module` line (the parser's rule), and it is `main`.
             name = copy_bytes("main");
@@ -45840,6 +45962,12 @@ fn special_key<a>(c: &a mut C, index: u64) -> u8[] {
     f := &c.funcs[c.specs[index].template];
     mut module := f.module.copy();
     mut name := f.name.copy();
+    mut keyed_closure: u64 = ((f.owner != 0) || (f.contract != 0)).u64();
+    for j in f.constraints.len() {
+        if f.constraints[j].len() != 0 {
+            keyed_closure = 1;
+        }
+    }
     mut args := u64[];
     for i in c.specs[index].args.len() {
         args.push(c.specs[index].args[i]);
@@ -45851,7 +45979,7 @@ fn special_key<a>(c: &a mut C, index: u64) -> u8[] {
     push_bytes(&mut out, name);
     for i in args.len() {
         out.push(32);
-        type_key(&mut c, &mut out, args[i], 0);
+        type_key_mode(&mut c, &mut out, args[i], 0, keyed_closure);
     }
     return out;
 }
@@ -80199,6 +80327,8 @@ pub fn main() -> u64 {
         mod_roots: u8[][],
         mod_names: u8[][],
         mod_files: u8[][],
+        mod_base_names: u8[][],
+        mod_file_names: u8[][],
         mod_base: 0,
         mod_list: 0,
         mod_list_file: u8[],
@@ -81158,6 +81288,13 @@ pub fn main() -> u64 {
     }
     ct_write_deps(&mut c);
     if c.skip_bodies.len() != 0 {
+        // Standalone `--emit-interface` still publishes the checked declarations (and manifest)
+        // before rejecting body errors, so callers can be checked against those interfaces.
+        // Separate per-module builds (`--separate`) keep interfaces unpublished on failure so
+        // pipelined downstream modules are never unblocked by a broken unit.
+        if (c.iface_emit.len() != 0) && (c.separate == 0) {
+            iface_emit_facts(&mut c, false);
+        }
         // Every error this compile has is reported; the program is still rejected, and nothing it
         // would have written is.
         error_summary(c.reported.len(), (c.diag_json.len() != 0).u64());
