@@ -208,6 +208,17 @@ if (import.meta.main) {
       console.log(same ? `ok ${name} (records)` : `FAIL ${name} (records): ${b.stdout}${b.stderr}`);
       if (!same) bad++;
     }
+    // What has no encoding is refused, not encoded as something else: `movq $0,%xmm1` once came out
+    // as `movq $0,%rcx` (C7 /0 with the SSE register's number), so a compiler bug that wrote the
+    // line was a wrong program instead of a failed build.
+    for (const [name, line] of [['movq-imm-xmm', 'movq $0,%xmm1'], ['movq-imm-xmm-high', 'movq $1,%xmm9']]) {
+      const source = join(work, `refused-${name}.s`);
+      writeFileSync(source, `.text\nf:\n${line}\nret\n`);
+      const r = run([...assembler, source, '-o', join(work, `refused-${name}.o`)]);
+      const refused = r.status !== 0 && `${r.stdout}${r.stderr}`.includes(`unsupported operands: \`${line}\``);
+      console.log(refused ? `ok refuses \`${line}\`` : `FAIL \`${line}\` was not refused (status ${r.status}): ${r.stdout}${r.stderr}`);
+      if (!refused) bad++;
+    }
     process.exit(bad ? 1 : 0);
   }
   let failed = 0;

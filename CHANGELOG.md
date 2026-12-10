@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **The x86-64 assembler refuses `movq $imm,%xmmN` (`compiler/asm_x86.grl`)**: the instruction has no encoding, and the assembler wrote `C7 /0` with the SSE register's number as a general register's, so `movq $0,%xmm1` assembled to `movq $0,%rcx` and the SSE register kept its old value. That is how 0.4.2's operand misclassification (fixed in 0.4.3) became wrong results instead of a failed build: with the optimiser writing that line for the `0.0` operand of an `f32` operation, `v == 0.0` was true for every `v` after `v != v`, `v < 0.0` and `0.0 < v` were false, `v + 0.0` was `v + v`. The line is now `unsupported operands`. Corpus case `float-zero-constant-operand-loads-its-sse-register` holds the values on every target and backend and pins that no immediate is moved into an SSE register; `tools/asm-oracle.mjs --suite` checks the refusal.
+
 ## [0.4.3] (2026-12-10)
 
 - **Corrected x86-64 floating-point and SIMD code generation**: classify segment-prefixed memory operands separately from registers, so normal scalar and vector programs retain the correct instructions. The v0.4.2 tag failed release verification and was never published; this release includes its C-ABI library export support.
