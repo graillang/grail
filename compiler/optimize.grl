@@ -2364,9 +2364,11 @@ fn build_pairs<a>(o: &a mut ir::Body, ns: u64) {
 // keyed by the frame slot numbers the passes go on to compact
 // (docs/design/typed-ir.md, "The serializer").
 fn body<a, b, c, d, e>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::Facts, ix: &d ir::FactIndex, want_ir: u64, ir_text: &mut u8[], call_syms: &mut u8[][], call_counts: &mut u64[]) {
-    ir::build(&mut o, s, facts, ix);
     if want_ir != 0 {
+        ir::build(&mut o, s, facts, ix);
         ir::write_body(&o, s, &mut ir_text);
+    } else {
+        ir::build_facts(&mut o, s, facts, ix);
     }
     // What the effect recorder's count is held against: the calls this body parses to.
     call_syms.push(o.name.copy());
@@ -7918,9 +7920,21 @@ fn copy_label<a, b>(text: &a [u8], a: u64, e: u64, prefixes: &b u8[][]) -> bool 
     if (d >= a + 3) && (text[d - 2] == 105) && (text[d - 3] == 95) {
         return true;
     }
+    mut has_i := false;
+    mut q := a + 1;
+    while q + 2 < d {
+        if (text[q] == 95) && (text[q + 1] == 105) {
+            has_i = true;
+            break;
+        }
+        q += 1;
+    }
+    if !has_i {
+        return false;
+    }
     for k in prefixes.len() {
         pl := prefixes[k].len();
-        if (d - 1 >= a + pl + 2) && ir::same_range(text, d - 1 - pl, d - 1, prefixes[k]) && (text[d - 2 - pl] == 105) && (text[d - 3 - pl] == 95) {
+        if (pl != 0) && (d - 1 >= a + pl + 2) && (text[d - 2 - pl] == 105) && (text[d - 3 - pl] == 95) && (text[d - 2] == prefixes[k][pl - 1]) && ir::same_range(text, d - 1 - pl, d - 1, prefixes[k]) {
             return true;
         }
     }
@@ -7960,19 +7974,18 @@ fn mark_bounds_checks<a>(text: &a [u8]) -> u8[] {
     mut p1e := 0;
     mut p2a := 0;
     mut p2e := 0;
+    mut pend := 0;
     mut a := 0;
     while a < n {
-        mut e := a;
-        while (e < n) && (text[e] != 10) {
-            e += 1;
+        mut e := bytes::find_byte(text, a, 10);
+        if n <= e {
+            e = n;
         }
         directive := (e > a) && (text[a] == 46);
-        if (e - a == 13) && ir::at(text, a, "call rt_abort") && (p1e > p1a + 3) && ir::at(text, p1a, "jb ") && (p2e - p2a == 17) && ir::at(text, p2a, "cmpq 8(%rdi),%rsi") {
+        if (e - a == 13) && (text[a] == 99) && ir::at(text, a, "call rt_abort") && (p1e > p1a + 3) && ir::at(text, p1a, "jb ") && (p2e - p2a == 17) && ir::at(text, p2a, "cmpq 8(%rdi),%rsi") {
+            out.append(text[pend..a]);
             app(&mut out, ".gkind 1\n");
-        }
-        out.append(text[a..e]);
-        if e < n {
-            out.push(10);
+            pend = a;
         }
         if !directive && (e > a) {
             p2a = p1a;
@@ -7982,13 +7995,26 @@ fn mark_bounds_checks<a>(text: &a [u8]) -> u8[] {
         }
         a = e + 1;
     }
+    out.append(text[pend..n]);
     return out;
 }
 // Rename copy labels (`.L..._i<prefix>_<site>`, `.Lret_i...`) in a single body into that body's
-// own `.L<prefix>_<scope>_<n>` numbering (falling back to `subq $.F<prefix>_<scope>_1,%rsp` when
-// the body has no `.L` labels of its own), advancing global `nums`/`tops` so no numbering collides
-// across bodies or extern callback trampolines.
-fn number_copy_labels_one<a, b>(text: &a [u8], prefixes: &b u8[][], nums: &mut u8[][], tops: &mut u64[], nhead: &mut u64[], nnext: &mut u64[], round: u64) -> u8[] {
+// own `.L<prefix>_<scope>_<n>` numbering. When `check_owner != 0` (parallel worker), returns an
+// empty vector and sets `deferred.* = true` if the body's prefix is shared with another body (or
+// external labels) so the parent can renumber it sequentially without collisions.
+fn number_copy_labels_one<a, b>(
+    text: &a [u8],
+    prefixes: &b u8[][],
+    nums: &mut u8[][],
+    tops: &mut u64[],
+    nhead: &mut u64[],
+    nnext: &mut u64[],
+    nowner: &mut u64[],
+    nshared: &mut u64[],
+    check_owner: u64,
+    round: u64,
+    deferred: &mut bool
+) -> u8[] {
     be := text.len();
     mut pa := 0;
     mut pe := 0;
@@ -7996,7 +8022,11 @@ fn number_copy_labels_one<a, b>(text: &a [u8], prefixes: &b u8[][], nums: &mut u
     mut names := u8[][];
     mut i := 0;
     while i + 2 < be {
-        if (text[i] == 46) && (text[i + 1] == 76) && ((i == 0) || !label_char(text[i - 1])) {
+        i = bytes::find_byte(text, i, 46);
+        if be <= i + 2 {
+            break;
+        }
+        if (text[i + 1] == 76) && ((i == 0) || !label_char(text[i - 1])) {
             mut e := i + 2;
             while (e < be) && label_char(text[e]) {
                 e += 1;
@@ -8006,6 +8036,7 @@ fn number_copy_labels_one<a, b>(text: &a [u8], prefixes: &b u8[][], nums: &mut u
                 for x in names.len() {
                     if (names[x].len() == e - i) && ir::same_range(text, i, e, names[x]) {
                         known = true;
+                        break;
                     }
                 }
                 if !known {
@@ -8066,7 +8097,13 @@ fn number_copy_labels_one<a, b>(text: &a [u8], prefixes: &b u8[][], nums: &mut u
         while k != 0 {
             x := k - 1;
             if (nums[x].len() == prefix.len()) && ir::same_range(nums[x], 0, prefix.len(), prefix) {
-                base = tops[x];
+                if (check_owner != 0) && ((nshared[x] != 0) || ((nowner[x] != 0) && (nowner[x] != check_owner))) {
+                    deferred.* = true;
+                    return u8[];
+                }
+                if base < tops[x] {
+                    base = tops[x];
+                }
                 ir::put(&mut tops, x, base + names.len());
                 found = true;
                 break;
@@ -8074,9 +8111,15 @@ fn number_copy_labels_one<a, b>(text: &a [u8], prefixes: &b u8[][], nums: &mut u
             k = nnext[x];
         }
         if !found {
+            if check_owner != 0 {
+                deferred.* = true;
+                return u8[];
+            }
             idx := nums.len();
             nums.push(prefix.copy());
             tops.push(base + names.len());
+            nowner.push(0);
+            nshared.push(1);
             nnext.push(nhead[h]);
             ir::put(&mut nhead, h, idx + 1);
         }
@@ -8085,7 +8128,11 @@ fn number_copy_labels_one<a, b>(text: &a [u8], prefixes: &b u8[][], nums: &mut u
     mut j := 0;
     mut pend := 0;
     while j + 2 < be {
-        if (text[j] == 46) && (text[j + 1] == 76) && ((j == 0) || !label_char(text[j - 1])) {
+        j = bytes::find_byte(text, j, 46);
+        if be <= j + 2 {
+            break;
+        }
+        if (text[j + 1] == 76) && ((j == 0) || !label_char(text[j - 1])) {
             mut e := j + 2;
             while (e < be) && label_char(text[e]) {
                 e += 1;
@@ -8118,7 +8165,7 @@ fn number_copy_labels_one<a, b>(text: &a [u8], prefixes: &b u8[][], nums: &mut u
 fn is_rt_name<a>(n: &a [u8]) -> bool {
     return (n.len() > 3) && (n[0] == 114) && (n[1] == 116) && (n[2] == 95);
 }
-fn body_calls_in_range<a, b, c>(text: &a [u8], o: &b ir::Body, cand_from: u64, cand_to: u64, unit: &c [u8]) -> bool {
+fn body_calls_in_range<a, b, c, d>(text: &a [u8], o: &b ir::Body, cand_from: u64, cand_to: u64, active_bits: &d u64[], unit: &c [u8]) -> bool {
     n := text.len();
     mut a := 0;
     while a < n {
@@ -8126,69 +8173,259 @@ fn body_calls_in_range<a, b, c>(text: &a [u8], o: &b ir::Body, cand_from: u64, c
         if n <= e {
             e = n;
         }
-        if (e - a > 5) && (text[a] == 99) && ir::at(text, a, "call ") {
+        if (e - a > 5) && (text[a] == 99) && (text[a + 1] == 97) && (text[a + 2] == 108) && (text[a + 3] == 108) && (text[a + 4] == 32) {
             h := name_hash(text, a + 5, e);
-            mut k := o.inl_head[h];
-            while k != 0 {
-                idx := k - 1;
-                if (cand_from <= idx) && (idx < cand_to) {
-                    nm := &o.inl_names[idx];
-                    if (nm.len() == e - (a + 5)) && ir::same_range(text, a + 5, e, nm) {
-                        if (unit.len() == 0) || same_text(o.inl_units[idx], unit) || crossing_unit(o.inl_units[idx]) {
-                            return true;
+            if ((active_bits[h >> 6] >> (h & 63)) & 1) != 0 {
+                mut k := o.inl_head[h];
+                while k != 0 {
+                    idx := k - 1;
+                    if (cand_from <= idx) && (idx < cand_to) {
+                        nm := &o.inl_names[idx];
+                        if (nm.len() == e - (a + 5)) && ir::same_range(text, a + 5, e, nm) {
+                            if (unit.len() == 0) || same_text(o.inl_units[idx], unit) || crossing_unit(o.inl_units[idx]) {
+                                return true;
+                            }
                         }
                     }
+                    k = o.inl_next[idx];
                 }
-                k = o.inl_next[idx];
             }
         }
         a = e + 1;
     }
     return false;
 }
-// Scan `.L...:` label definitions in `s` once (O(lines), hashed O(1) lookup) to seed `nums`/`tops`.
-fn scan_label_tops<a, b>(s: &a [u8], prefixes: &b u8[][], nums: &mut u8[][], tops: &mut u64[], nhead: &mut u64[], nnext: &mut u64[]) {
+fn record_label_top<a>(
+    prefix: &a [u8],
+    v: u64,
+    owner: u64,
+    nums: &mut u8[][],
+    tops: &mut u64[],
+    nhead: &mut u64[],
+    nnext: &mut u64[],
+    nowner: &mut u64[],
+    nshared: &mut u64[]
+) {
+    h := name_hash(prefix, 0, prefix.len());
+    mut k := nhead[h];
+    while k != 0 {
+        x := k - 1;
+        if (nums[x].len() == prefix.len()) && ir::same_range(nums[x], 0, prefix.len(), prefix) {
+            if tops[x] < v {
+                ir::put(&mut tops, x, v);
+            }
+            if (owner == 0) || (nowner[x] != owner) {
+                ir::put(&mut nshared, x, 1);
+            }
+            return;
+        }
+        k = nnext[x];
+    }
+    idx := nums.len();
+    nums.push(prefix.copy());
+    tops.push(v);
+    nowner.push(owner);
+    nshared.push((owner == 0).u64());
+    nnext.push(nhead[h]);
+    ir::put(&mut nhead, h, idx + 1);
+}
+// Scan `.L...:` label definitions and `subq $.F...` fallback prefixes in `s` once, recording each
+// own-label prefix's max counter and whether more than one body (or code outside bodies) owns it.
+fn scan_label_tops<a, b, c, d>(
+    s: &a [u8],
+    prefixes: &b u8[][],
+    rb_lo: &c u64[],
+    rb_hi: &d u64[],
+    nums: &mut u8[][],
+    tops: &mut u64[],
+    nhead: &mut u64[],
+    nnext: &mut u64[],
+    nowner: &mut u64[],
+    nshared: &mut u64[]
+) {
     n := s.len();
+    nb := rb_lo.len();
+    mut bi := 0;
     mut pos := 0;
     while pos < n {
-        mut e := bytes::find_byte(s, pos, 10);
-        if n <= e {
-            e = n;
+        c := bytes::find_byte(s, pos, 58);
+        if n <= c {
+            break;
         }
-        if (e - pos > 5) && (s[pos] == 46) && (s[pos + 1] == 76) && (s[e - 1] == 58) {
-            mut v := 0;
-            pe := own_label(s, pos, e - 1, &mut v);
-            if (pe != 0) && !copy_label(s, pos, e - 1, prefixes) {
-                h := name_hash(s, pos, pe);
-                mut k := nhead[h];
-                mut found := false;
-                while k != 0 {
-                    x := k - 1;
-                    if (nums[x].len() == pe - pos) && ir::same_range(s, pos, pe, nums[x]) {
-                        if tops[x] < v {
-                            ir::put(&mut tops, x, v);
-                        }
-                        found = true;
-                        break;
+        if (c + 1 == n) || (s[c + 1] == 10) {
+            mut ls := c;
+            while (0 < ls) && (s[ls - 1] != 10) {
+                ls -= 1;
+            }
+            if (c - ls > 4) && (s[ls] == 46) && (s[ls + 1] == 76) {
+                mut v := 0;
+                pe := own_label(s, ls, c, &mut v);
+                if (pe != 0) && !copy_label(s, ls, c, prefixes) {
+                    while (bi < nb) && (rb_hi[bi] <= ls) {
+                        bi += 1;
                     }
-                    k = nnext[x];
-                }
-                if !found {
-                    idx := nums.len();
-                    nums.push(s[pos..pe].copy());
-                    tops.push(v);
-                    nnext.push(nhead[h]);
-                    ir::put(&mut nhead, h, idx + 1);
+                    owner := if (bi < nb) && (rb_lo[bi] <= ls) { bi + 1 } else { 0 };
+                    record_label_top(s[ls..pe], v, owner, nums, tops, nhead, nnext, nowner, nshared);
                 }
             }
         }
-        pos = e + 1;
+        pos = c + 1;
     }
+    // Also record each body's `subq $.F<prefix>_<scope>_...` fallback prefix so sibling bodies
+    // sharing a scope (e.g. a `.proved` body without `.L` labels and its checked wrapper) are
+    // marked shared rather than exclusively owned by one body.
+    mut fpref := u8[];
+    for b in nb {
+        lo := rb_lo[b];
+        hi := rb_hi[b];
+        mut k := lo;
+        while k + 10 < hi {
+            d := bytes::find_byte(s, k, 36);
+            if hi <= d + 5 {
+                break;
+            }
+            if (5 <= d - lo) && ((d == lo + 5) || (s[d - 6] == 10)) && (s[d + 1] == 46) && (s[d + 2] == 70) && ir::at(s, d - 5, "subq $.F") {
+                mut fe := d + 3;
+                while (fe < hi) && label_char(s[fe]) {
+                    fe += 1;
+                }
+                mut fv := 0;
+                fpe := own_label(s, d + 1, fe, &mut fv);
+                if fpe != 0 {
+                    fpref.clear();
+                    fpref.push(46);
+                    fpref.push(76);
+                    fpref.append(s[d + 3..fpe]);
+                    record_label_top(fpref, 0, b + 1, nums, tops, nhead, nnext, nowner, nshared);
+                }
+                break;
+            }
+            k = d + 1;
+        }
+    }
+}
+fn targeted_max_jobs() -> u64 {
+    mut jobs := host::cpus();
+    asked := host::env("GRAIL_JOBS");
+    if asked.len() != 0 {
+        jobs = 0;
+        for i in asked.len() {
+            if (47 < asked[i]) && (asked[i] < 58) {
+                jobs = jobs * 10 + (asked[i] - 48).u64();
+            }
+        }
+    }
+    if 32 < jobs {
+        jobs = 32;
+    }
+    if jobs == 0 {
+        jobs = 1;
+    }
+    return jobs;
+}
+fn targeted_merge_inl<a, b, c, d>(o: &a mut ir::Body, cn: &b [u8], cb: &c [u8], cu: &d [u8]) {
+    if is_rt_name(cn) {
+        return;
+    }
+    h := name_hash(cn, 0, cn.len());
+    mut k := o.inl_head[h];
+    mut identical := false;
+    while k != 0 {
+        if same_text(o.inl_names[k - 1], cn) {
+            if same_text(o.inl_bodies[k - 1], cb) {
+                identical = true;
+            }
+            break;
+        }
+        k = o.inl_next[k - 1];
+    }
+    if !identical {
+        inl_file(&mut o, cn.copy(), cb.copy(), cu.copy());
+    }
+}
+// Splice one body `b` for round `round`. Sets `deferred.* = true` if `check_owner != 0` and its
+// label prefix is shared across bodies.
+fn targeted_splice_body<a, b, c>(
+    o: &a mut ir::Body,
+    s: &b [u8],
+    bidx: u64,
+    rb_unit: &u8[][],
+    rb_uprefix: &u8[][],
+    rb_lo: &u64[],
+    rb_hi: &u64[],
+    rb_spliced: &u8[][],
+    prefixes: &c u8[][],
+    nums: &mut u8[][],
+    tops: &mut u64[],
+    nhead: &mut u64[],
+    nnext: &mut u64[],
+    nowner: &mut u64[],
+    nshared: &mut u64[],
+    tr_cross: &mut u8[][],
+    tr_cross_known: &mut u64[],
+    b_lines: &mut u64[],
+    dummy_marks: &mut u64[],
+    has_sites: bool,
+    check_owner: u64,
+    round: u64,
+    deferred: &mut bool
+) -> u8[] {
+    mut buf := u8[];
+    has_hdr := rb_unit[bidx].len() != 0;
+    if has_hdr {
+        app(&mut buf, ".grail_part ");
+        buf.append(rb_unit[bidx][..]);
+        buf.push(32);
+        buf.append(rb_uprefix[bidx][..]);
+        buf.push(10);
+    }
+    if rb_spliced[bidx].len() != 0 {
+        buf.append(rb_spliced[bidx][..]);
+    } else {
+        lo := rb_lo[bidx];
+        hi := rb_hi[bidx];
+        buf.append(s[lo..hi]);
+    }
+    saved_out := o.out.replace(buf);
+    b_lines.clear();
+    lines_of_interest(o.out, 0, b_lines);
+    inline_calls_with_cross(&mut o, 1, dummy_marks, b_lines, tr_cross, tr_cross_known);
+    spliced_full := o.out.replace(saved_out);
+    mut body_start: u64 = 0;
+    if has_hdr {
+        nl := bytes::find_byte(spliced_full, 0, 10);
+        if nl < spliced_full.len() {
+            body_start = nl + 1;
+        }
+    }
+    numbered := number_copy_labels_one(
+        spliced_full[body_start..spliced_full.len()],
+        prefixes,
+        nums,
+        tops,
+        nhead,
+        nnext,
+        nowner,
+        nshared,
+        check_owner,
+        round,
+        deferred
+    );
+    if deferred.* {
+        return u8[];
+    }
+    mut spliced_body := drop_jumps_to_next(numbered);
+    if has_sites {
+        spliced_body = mark_bounds_checks(spliced_body);
+    }
+    return spliced_body;
 }
 // Targeted multi-round inlining (dyn-and-callable-bounds.md 7): only bodies that actually call a
 // newly discovered non-runtime inline candidate are spliced and re-optimised, so untouched bodies
-// pay nothing (no copying, no parsing, no re-optimising). Returns true if any body in `o.out` changed.
-fn targeted_rounds<a, b, c, x>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::Facts, ix: &x ir::FactIndex, rounds: u64) -> bool {
+// pay nothing. Both candidate detection/splicing and `one_body` run in parallel across forked
+// workers (using opt-memo when `--fn-cache` is enabled), while preserving exact stream order and
+// deferring any shared-prefix bodies to the parent. Updates `lines` in place on change.
+fn targeted_rounds<a, b, c, x, h>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::Facts, ix: &x ir::FactIndex, rounds: u64, lines: &mut u64[], js: &h mut jobs::Jobs) -> bool {
     mut any_non_rt := false;
     for k in o.inl_names.len() {
         if !is_rt_name(o.inl_names[k]) {
@@ -8199,7 +8436,8 @@ fn targeted_rounds<a, b, c, x>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::F
     if !any_non_rt {
         return false;
     }
-    // Index raw body spans [lo..hi] in `s` without copying body bytes.
+    // Index raw body spans [lo..hi] in `s` without copying body bytes, skipping directly over
+    // front-end noted bodies (`o.known`) so their interiors are not scanned line by line.
     n := s.len();
     mut prefixes := u8[][];
     mut rb_sym := u8[][];
@@ -8210,6 +8448,10 @@ fn targeted_rounds<a, b, c, x>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::F
     mut rb_lo := u64[];
     mut rb_hi := u64[];
     mut rb_spliced := u8[][];
+    mut rb_opt := u8[][];
+    mut rb_opt_lines := u64[][];
+    mut sym_head := u64[0; 4096];
+    mut sym_next := u64[];
     mut u_names := u8[][];
     mut u_counts := u64[];
     mut u_plain: u64 = 0;
@@ -8220,8 +8462,61 @@ fn targeted_rounds<a, b, c, x>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::F
     mut inside := 0;
     mut opened := 0;
     mut cur_sym := u8[];
+    mut ki := 0;
+    kn := o.known.open.len();
     mut pos := 0;
     while pos < n {
+        if inside == 0 {
+            while (ki < kn) && (o.known.open[ki] < pos) {
+                ki += 1;
+            }
+            if (ki < kn) && (o.known.open[ki] == pos) {
+                mut ae := bytes::find_byte(s, pos, 10);
+                if n <= ae {
+                    ae = n;
+                }
+                end := o.known.end[ki];
+                sym := ir::type_symbol(s, pos, ae);
+                bidx := rb_sym.len();
+                sh := name_hash(sym, 0, sym.len());
+                sym_next.push(sym_head[sh]);
+                ir::put(&mut sym_head, sh, bidx + 1);
+                rb_sym.push(sym);
+                rb_unit.push(cur_unit.copy());
+                rb_uprefix.push(cur_uprefix.copy());
+                rb_gbase.push(cur_gbase);
+                mut ord: u64 = 0;
+                if cur_unit.len() == 0 {
+                    u_plain += 1;
+                    ord = u_plain;
+                } else {
+                    mut ui := u_names.len();
+                    for xi in u_names.len() {
+                        if same_text(u_names[xi], cur_unit) {
+                            ui = xi;
+                            break;
+                        }
+                    }
+                    if ui == u_names.len() {
+                        u_names.push(cur_unit.copy());
+                        u_counts.push(1);
+                        ord = 1;
+                    } else {
+                        ord = u_counts[ui] + 1;
+                        ir::put(&mut u_counts, ui, ord);
+                    }
+                }
+                rb_ord.push(ord);
+                rb_lo.push(pos);
+                rb_hi.push(end);
+                rb_spliced.push(u8[]);
+                rb_opt.push(u8[]);
+                rb_opt_lines.push(u64[]);
+                pos = end;
+                ki += 1;
+                continue;
+            }
+        }
         mut e := bytes::find_byte(s, pos, 10);
         if n <= e {
             e = n;
@@ -8256,6 +8551,10 @@ fn targeted_rounds<a, b, c, x>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::F
             }
         } else if closes_body(s, pos, e) {
             end := if next <= n { next } else { n };
+            bidx := rb_sym.len();
+            sh := name_hash(cur_sym, 0, cur_sym.len());
+            sym_next.push(sym_head[sh]);
+            ir::put(&mut sym_head, sh, bidx + 1);
             rb_sym.push(cur_sym.copy());
             rb_unit.push(cur_unit.copy());
             rb_uprefix.push(cur_uprefix.copy());
@@ -8285,17 +8584,26 @@ fn targeted_rounds<a, b, c, x>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::F
             rb_lo.push(opened);
             rb_hi.push(end);
             rb_spliced.push(u8[]);
+            rb_opt.push(u8[]);
+            rb_opt_lines.push(u64[]);
             inside = 0;
         }
         pos = next;
+    }
+    nb := rb_sym.len();
+    if nb == 0 {
+        return false;
     }
     mut tops_ready := false;
     mut nums := u8[][];
     mut tops := u64[];
     mut nhead := u64[];
     mut nnext := u64[];
-    mut repl_sym := u8[][];
-    mut repl_opt := u8[][];
+    mut nowner := u64[];
+    mut nshared := u64[];
+    mut tr_cross := u8[][];
+    mut tr_cross_known := u64[];
+    mut any_replaced := false;
     mut active_from: u64 = 0;
     mut active_to := o.inl_names.len();
     mut round: u64 = 2;
@@ -8307,199 +8615,482 @@ fn targeted_rounds<a, b, c, x>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::F
                 hidden.push(k);
             }
         }
+        while tr_cross.len() < o.inl_names.len() {
+            tr_cross.push(u8[]);
+            tr_cross_known.push(0);
+        }
         prev_len := o.inl_names.len();
-        mut any_spliced := false;
-        for b in rb_sym.len() {
-            mut calls := false;
-            if rb_spliced[b].len() != 0 {
-                calls = body_calls_in_range(rb_spliced[b], &o, active_from, active_to, rb_unit[b]);
-            } else {
-                calls = body_calls_in_range(s[rb_lo[b]..rb_hi[b]], &o, active_from, active_to, rb_unit[b]);
+        mut active_bits := u64[0; 64];
+        for ci in active_from..active_to {
+            if o.inl_names[ci][0] != 33 {
+                ch := name_hash(o.inl_names[ci], 0, o.inl_names[ci].len());
+                widx := ch >> 6;
+                prev_bits := active_bits[widx];
+                ir::put(&mut active_bits, widx, prev_bits | (1 << (ch & 63)));
             }
-            if !calls {
-                continue;
-            }
+        }
+        keep_spliced := round < rounds;
+        mut want_w := targeted_max_jobs();
+        if (round >= 3) && (4 < want_w) {
+            want_w = 4;
+        }
+        if (nb < 16) || (n < 262144) {
+            want_w = 1;
+        } else if nb / 8 < want_w {
+            want_w = nb / 8;
+        }
+        if want_w < 1 {
+            want_w = 1;
+        }
+        pieces := if want_w >= 2 { jobs::workers(&mut js, want_w) } else { 1 };
+        mut any_round := false;
+        mut ran_parallel := false;
+        if pieces >= 2 {
             if !tops_ready {
-                for hi in 4096 {
-                    nhead.push(0);
-                }
-                scan_label_tops(s, &prefixes, &mut nums, &mut tops, &mut nhead, &mut nnext);
+                nhead = u64[0; 4096];
+                scan_label_tops(s, &prefixes, &rb_lo, &rb_hi, &mut nums, &mut tops, &mut nhead, &mut nnext, &mut nowner, &mut nshared);
                 tops_ready = true;
             }
-            mut buf := u8[];
-            has_hdr := rb_unit[b].len() != 0;
-            if has_hdr {
-                app(&mut buf, ".grail_part ");
-                buf.append(rb_unit[b][..]);
-                buf.push(32);
-                buf.append(rb_uprefix[b][..]);
-                buf.push(10);
+            mut total_bytes: u64 = 0;
+            for b in nb {
+                total_bytes += if rb_spliced[b].len() != 0 { rb_spliced[b].len() } else { rb_hi[b] - rb_lo[b] };
             }
-            if rb_spliced[b].len() != 0 {
-                buf.append(rb_spliced[b][..]);
-            } else {
-                buf.append(s[rb_lo[b]..rb_hi[b]]);
-            }
-            saved_out := o.out.replace(buf);
-            mut b_lines := u64[];
-            lines_of_interest(o.out, 0, &mut b_lines);
-            mut dummy_marks := u64[];
-            inline_calls(&mut o, 1, &mut dummy_marks, &b_lines);
-            spliced_full := o.out.replace(saved_out);
-            mut body_start: u64 = 0;
-            if has_hdr {
-                nl := bytes::find_byte(spliced_full, 0, 10);
-                if nl < spliced_full.len() {
-                    body_start = nl + 1;
+            mut w_lo := u64[];
+            mut w_hi := u64[];
+            share := total_bytes / pieces;
+            mut cur := 0;
+            for w in pieces {
+                w_lo.push(cur);
+                if w + 1 == pieces {
+                    cur = nb;
+                } else {
+                    mut acc: u64 = 0;
+                    limit := nb - (pieces - 1 - w);
+                    while (cur < limit) && ((acc == 0) || (acc < share)) {
+                        acc += if rb_spliced[cur].len() != 0 { rb_spliced[cur].len() } else { rb_hi[cur] - rb_lo[cur] };
+                        cur += 1;
+                    }
                 }
+                w_hi.push(cur);
             }
-            mut spliced_body := drop_jumps_to_next(number_copy_labels_one(spliced_full[body_start..spliced_full.len()], &prefixes, &mut nums, &mut tops, &mut nhead, &mut nnext, round));
-            if has_sites {
-                spliced_body = mark_bounds_checks(spliced_body);
+            mut readers := u64[];
+            mut children := u64[];
+            mut forked := true;
+            for w in pieces {
+                pair := host::pipe();
+                child := host::fork();
+                if child == 0 {
+                    host::close(pair[0]);
+                    for r in readers.len() {
+                        host::close(readers[r]);
+                    }
+                    // Release parent's 63MB output buffer in child before splicing into o.out.
+                    o.out = u8[];
+                    mut sub := ir::new_body();
+                    sub.inl_head = u64[0; 4096];
+                    sub.memo_dir = o.memo_dir.copy();
+                    sub.memo_id = o.memo_id.copy();
+                    mut d_ir := u8[];
+                    mut d_syms := u8[][];
+                    mut d_counts := u64[];
+                    mut b_lines := u64[];
+                    mut dummy_marks := u64[];
+                    mut packed := u8[];
+                    for b in w_lo[w]..w_hi[w] {
+                        mut calls := false;
+                        if rb_spliced[b].len() != 0 {
+                            calls = body_calls_in_range(rb_spliced[b], &o, active_from, active_to, &active_bits, rb_unit[b]);
+                        } else {
+                            calls = body_calls_in_range(s[rb_lo[b]..rb_hi[b]], &o, active_from, active_to, &active_bits, rb_unit[b]);
+                        }
+                        if !calls {
+                            continue;
+                        }
+                        mut deferred := false;
+                        spliced_body := targeted_splice_body(
+                            &mut o, s, b, &rb_unit, &rb_uprefix, &rb_lo, &rb_hi, &rb_spliced,
+                            &prefixes, &mut nums, &mut tops, &mut nhead, &mut nnext, &mut nowner, &mut nshared,
+                            &mut tr_cross, &mut tr_cross_known, &mut b_lines, &mut dummy_marks,
+                            has_sites, b + 1, round, &mut deferred
+                        );
+                        if deferred {
+                            put_word(&mut packed, 2);
+                            put_word(&mut packed, b);
+                            continue;
+                        }
+                        sub.name = rb_sym[b].copy();
+                        sub.unit = rb_unit[b].copy();
+                        sub.uprefix = rb_uprefix[b].copy();
+                        sub.gbase = rb_gbase[b];
+                        sub.uniq = rb_ord[b] * 1048576 + round * 16384;
+                        sub.out.clear();
+                        sub.interest.clear();
+                        d_ir.clear();
+                        d_syms.clear();
+                        d_counts.clear();
+                        inl_before := sub.inl_names.len();
+                        one_body(&mut sub, spliced_body, 0, spliced_body.len(), true, "", facts, ix, 0, &mut d_ir, &mut d_syms, &mut d_counts);
+                        put_word(&mut packed, 1);
+                        put_word(&mut packed, b);
+                        if keep_spliced {
+                            put_text(&mut packed, spliced_body);
+                        }
+                        put_text(&mut packed, sub.out);
+                        put_word(&mut packed, sub.interest.len());
+                        for li in sub.interest.len() {
+                            put_word(&mut packed, sub.interest[li]);
+                        }
+                        put_word(&mut packed, sub.inl_names.len() - inl_before);
+                        for ci in inl_before..sub.inl_names.len() {
+                            put_text(&mut packed, sub.inl_names[ci]);
+                            put_text(&mut packed, sub.inl_bodies[ci]);
+                            put_text(&mut packed, sub.inl_units[ci]);
+                        }
+                    }
+                    put_word(&mut packed, 0);
+                    used := sub.memo_used.replace(u8[][]);
+                    fncache::note_used(sub.memo_dir, &used);
+                    put_word(&mut packed, 6072411188134084935);
+                    host::write_fd(pair[1], packed);
+                    host::close(pair[1]);
+                    host::exit(0);
+                }
+                host::close(pair[1]);
+                if 9223372036854775807 < child {
+                    host::close(pair[0]);
+                    assert(w == 0);
+                    forked = false;
+                    break;
+                }
+                readers.push(pair[0]);
+                children.push(child);
             }
-            rb_spliced[b] = spliced_body.copy();
+            if forked {
+                ran_parallel = true;
+                mut deferred_b := u64[];
+                mut w_b := u64[];
+                mut w_cn := u8[][];
+                mut w_cb := u8[][];
+                mut w_cu := u8[][];
+                for w in pieces {
+                    mut packed := u8[];
+                    while true {
+                        chunk := host::read_fd(readers[w], 1048576);
+                        if chunk.len() == 0 {
+                            break;
+                        }
+                        packed.append(chunk);
+                    }
+                    host::close(readers[w]);
+                    status := host::wait(children[w]);
+                    mut whole := (status == 0) && (16 <= packed.len());
+                    if whole {
+                        mut tail := packed.len() - 8;
+                        whole = take_word(packed, &mut tail) == 6072411188134084935;
+                    }
+                    if !whole {
+                        jobs::give_all(&mut js);
+                        host::print("grail: an optimiser worker did not finish (GRAIL_JOBS=1 runs the optimiser in one process)\n");
+                        host::exit(1);
+                    }
+                    mut at := 0;
+                    while true {
+                        tag := take_word(packed, &mut at);
+                        if tag == 0 {
+                            break;
+                        }
+                        b := take_word(packed, &mut at);
+                        if tag == 2 {
+                            deferred_b.push(b);
+                            continue;
+                        }
+                        if keep_spliced {
+                            rb_spliced[b] = take_text(packed, &mut at);
+                        }
+                        rb_opt[b] = take_text(packed, &mut at);
+                        n_int := take_word(packed, &mut at);
+                        mut il := u64[];
+                        for li in n_int {
+                            il.push(take_word(packed, &mut at));
+                        }
+                        rb_opt_lines[b] = il;
+                        n_inl := take_word(packed, &mut at);
+                        for ci in n_inl {
+                            w_b.push(b);
+                            w_cn.push(take_text(packed, &mut at));
+                            w_cb.push(take_text(packed, &mut at));
+                            w_cu.push(take_text(packed, &mut at));
+                        }
+                        any_round = true;
+                        any_replaced = true;
+                    }
+                }
+                jobs::give_all(&mut js);
+                mut d_b := u64[];
+                mut d_cn := u8[][];
+                mut d_cb := u8[][];
+                mut d_cu := u8[][];
+                if deferred_b.len() != 0 {
+                    mut sub := ir::new_body();
+                    sub.inl_head = u64[0; 4096];
+                    sub.memo_dir = o.memo_dir.copy();
+                    sub.memo_id = o.memo_id.copy();
+                    mut d_ir := u8[];
+                    mut d_syms := u8[][];
+                    mut d_counts := u64[];
+                    mut b_lines := u64[];
+                    mut dummy_marks := u64[];
+                    for di in deferred_b.len() {
+                        b := deferred_b[di];
+                        mut def_flag := false;
+                        spliced_body := targeted_splice_body(
+                            &mut o, s, b, &rb_unit, &rb_uprefix, &rb_lo, &rb_hi, &rb_spliced,
+                            &prefixes, &mut nums, &mut tops, &mut nhead, &mut nnext, &mut nowner, &mut nshared,
+                            &mut tr_cross, &mut tr_cross_known, &mut b_lines, &mut dummy_marks,
+                            has_sites, 0, round, &mut def_flag
+                        );
+                        sub.name = rb_sym[b].copy();
+                        sub.unit = rb_unit[b].copy();
+                        sub.uprefix = rb_uprefix[b].copy();
+                        sub.gbase = rb_gbase[b];
+                        sub.uniq = rb_ord[b] * 1048576 + round * 16384;
+                        sub.out.clear();
+                        sub.interest.clear();
+                        d_ir.clear();
+                        d_syms.clear();
+                        d_counts.clear();
+                        inl_before := sub.inl_names.len();
+                        one_body(&mut sub, spliced_body, 0, spliced_body.len(), true, "", facts, ix, 0, &mut d_ir, &mut d_syms, &mut d_counts);
+                        if keep_spliced {
+                            rb_spliced[b] = spliced_body;
+                        }
+                        rb_opt[b] = sub.out.copy();
+                        rb_opt_lines[b] = sub.interest.copy();
+                        for ci in inl_before..sub.inl_names.len() {
+                            d_b.push(b);
+                            d_cn.push(sub.inl_names[ci].copy());
+                            d_cb.push(sub.inl_bodies[ci].copy());
+                            d_cu.push(sub.inl_units[ci].copy());
+                        }
+                        any_round = true;
+                        any_replaced = true;
+                    }
+                    used := sub.memo_used.replace(u8[][]);
+                    fncache::note_used(sub.memo_dir, &used);
+                }
+                mut wi := 0;
+                mut di := 0;
+                while (wi < w_b.len()) || (di < d_b.len()) {
+                    if (di == d_b.len()) || ((wi < w_b.len()) && (w_b[wi] <= d_b[di])) {
+                        targeted_merge_inl(&mut o, w_cn[wi], w_cb[wi], w_cu[wi]);
+                        wi += 1;
+                    } else {
+                        targeted_merge_inl(&mut o, d_cn[di], d_cb[di], d_cu[di]);
+                        di += 1;
+                    }
+                }
+            } else {
+                jobs::give_all(&mut js);
+            }
+        }
+        if !ran_parallel {
+            // Single-process path: reuse one `Body` so `pm_head` stays warm across bodies.
             mut sub := ir::new_body();
-            for hi in 4096 {
-                sub.inl_head.push(0);
-            }
-            sub.name = rb_sym[b].copy();
-            sub.unit = rb_unit[b].copy();
-            sub.uprefix = rb_uprefix[b].copy();
-            sub.gbase = rb_gbase[b];
-            sub.uniq = rb_ord[b] * 1048576 + round * 16384;
+            sub.inl_head = u64[0; 4096];
+            sub.memo_dir = o.memo_dir.copy();
+            sub.memo_id = o.memo_id.copy();
             mut d_ir := u8[];
             mut d_syms := u8[][];
             mut d_counts := u64[];
-            one_body(&mut sub, spliced_body, 0, spliced_body.len(), true, "", facts, ix, 0, &mut d_ir, &mut d_syms, &mut d_counts);
-            mut rslot := repl_sym.len();
-            for ri in repl_sym.len() {
-                if same_text(repl_sym[ri], rb_sym[b]) {
-                    rslot = ri;
-                    break;
+            mut b_lines := u64[];
+            mut dummy_marks := u64[];
+            mut new_cn := u8[][];
+            mut new_cb := u8[][];
+            mut new_cu := u8[][];
+            for b in nb {
+                mut calls := false;
+                if rb_spliced[b].len() != 0 {
+                    calls = body_calls_in_range(rb_spliced[b], &o, active_from, active_to, &active_bits, rb_unit[b]);
+                } else {
+                    calls = body_calls_in_range(s[rb_lo[b]..rb_hi[b]], &o, active_from, active_to, &active_bits, rb_unit[b]);
                 }
-            }
-            if rslot == repl_sym.len() {
-                repl_sym.push(rb_sym[b].copy());
-                repl_opt.push(sub.out.copy());
-            } else {
-                repl_opt[rslot] = sub.out.copy();
-            }
-            any_spliced = true;
-            for ci in sub.inl_names.len() {
-                cn := &sub.inl_names[ci];
-                cb := &sub.inl_bodies[ci];
-                cu := &sub.inl_units[ci];
-                if is_rt_name(cn) {
+                if !calls {
                     continue;
                 }
-                h := name_hash(cn, 0, cn.len());
-                mut k := o.inl_head[h];
-                mut identical := false;
-                while k != 0 {
-                    if same_text(o.inl_names[k - 1], cn) {
-                        if same_text(o.inl_bodies[k - 1], cb) {
-                            identical = true;
-                        }
-                        break;
-                    }
-                    k = o.inl_next[k - 1];
+                if !tops_ready {
+                    nhead = u64[0; 4096];
+                    scan_label_tops(s, &prefixes, &rb_lo, &rb_hi, &mut nums, &mut tops, &mut nhead, &mut nnext, &mut nowner, &mut nshared);
+                    tops_ready = true;
                 }
-                if !identical {
-                    inl_file(&mut o, cn.copy(), cb.copy(), cu.copy());
+                mut def_flag := false;
+                spliced_body := targeted_splice_body(
+                    &mut o, s, b, &rb_unit, &rb_uprefix, &rb_lo, &rb_hi, &rb_spliced,
+                    &prefixes, &mut nums, &mut tops, &mut nhead, &mut nnext, &mut nowner, &mut nshared,
+                    &mut tr_cross, &mut tr_cross_known, &mut b_lines, &mut dummy_marks,
+                    has_sites, 0, round, &mut def_flag
+                );
+                sub.name = rb_sym[b].copy();
+                sub.unit = rb_unit[b].copy();
+                sub.uprefix = rb_uprefix[b].copy();
+                sub.gbase = rb_gbase[b];
+                sub.uniq = rb_ord[b] * 1048576 + round * 16384;
+                sub.out.clear();
+                sub.interest.clear();
+                d_ir.clear();
+                d_syms.clear();
+                d_counts.clear();
+                inl_before := sub.inl_names.len();
+                one_body(&mut sub, spliced_body, 0, spliced_body.len(), true, "", facts, ix, 0, &mut d_ir, &mut d_syms, &mut d_counts);
+                if keep_spliced {
+                    rb_spliced[b] = spliced_body;
                 }
+                rb_opt[b] = sub.out.copy();
+                rb_opt_lines[b] = sub.interest.copy();
+                for ci in inl_before..sub.inl_names.len() {
+                    new_cn.push(sub.inl_names[ci].copy());
+                    new_cb.push(sub.inl_bodies[ci].copy());
+                    new_cu.push(sub.inl_units[ci].copy());
+                }
+                any_round = true;
+                any_replaced = true;
             }
+            for ci in new_cn.len() {
+                targeted_merge_inl(&mut o, new_cn[ci], new_cb[ci], new_cu[ci]);
+            }
+            used := sub.memo_used.replace(u8[][]);
+            fncache::note_used(sub.memo_dir, &used);
         }
         for hi in hidden.len() {
             o.inl_names[hidden[hi]][0] = 114;
         }
-        if !any_spliced || (o.inl_names.len() == prev_len) {
+        if !any_round || (o.inl_names.len() == prev_len) {
             break;
         }
         active_from = prev_len;
         active_to = o.inl_names.len();
         round += 1;
     }
-    if repl_sym.len() == 0 {
+    if !any_replaced {
         return false;
     }
+    // Patch `o.out` in one O(N) pass, jumping straight to `@function` openings via `find_byte('@')`
+    // and updating `lines` incrementally (shifting untouched offsets and appending replaced bodies'
+    // `sub.interest`) so the full output never has to be rescanned by `lines_of_interest`.
     orig := o.out.replace(u8[]);
+    old_lines := lines.replace(u64[]);
     m := orig.len();
-    mut p := 0;
     mut pend := 0;
-    mut in_b := 0;
-    mut open_p := 0;
-    mut open_r := repl_sym.len();
-    while p < m {
-        mut e := bytes::find_byte(orig, p, 10);
-        if m <= e {
-            e = m;
+    mut li := 0;
+    mut q := 0;
+    while q < m {
+        q = bytes::find_byte(orig, q, 64);
+        if m <= q {
+            break;
         }
-        next := e + 1;
-        if in_b == 0 {
-            if opens_body(orig, p, e) {
-                sym := ir::type_symbol(orig, p, e);
-                open_r = repl_sym.len();
-                for ri in repl_sym.len() {
-                    if same_text(repl_sym[ri], sym) {
-                        open_r = ri;
+        if (q + 9 <= m) && ((q + 9 == m) || (orig[q + 9] == 10)) && ir::at(orig, q, "@function") {
+            mut p := q;
+            while (0 < p) && (orig[p - 1] != 10) {
+                p -= 1;
+            }
+            if opens_body(orig, p, q + 9) {
+                sym := ir::type_symbol(orig, p, q + 9);
+                mut open_r := nb;
+                sh := name_hash(sym, 0, sym.len());
+                mut sk := sym_head[sh];
+                while sk != 0 {
+                    idx := sk - 1;
+                    if same_text(rb_sym[idx], sym) {
+                        if rb_opt[idx].len() != 0 {
+                            open_r = idx;
+                        }
                         break;
                     }
+                    sk = sym_next[idx];
                 }
-                open_p = p;
-                in_b = 1;
+                if open_r < nb {
+                    mut cp := if q + 9 < m { q + 10 } else { m };
+                    mut close_end := m;
+                    while cp < m {
+                        mut ce := bytes::find_byte(orig, cp, 10);
+                        if m <= ce {
+                            ce = m;
+                        }
+                        cnext := if ce < m { ce + 1 } else { m };
+                        if closes_body(orig, cp, ce) {
+                            close_end = cnext;
+                            break;
+                        }
+                        cp = cnext;
+                    }
+                    base_unch := o.out.len();
+                    o.out.append(orig[pend..p]);
+                    while (li < old_lines.len()) && (old_lines[li] < pend) {
+                        li += 1;
+                    }
+                    while (li < old_lines.len()) && (old_lines[li] < p) {
+                        lines.push(base_unch + (old_lines[li] - pend));
+                        li += 1;
+                    }
+                    base_rep := o.out.len();
+                    o.out.append(rb_opt[open_r][..]);
+                    for j in rb_opt_lines[open_r].len() {
+                        lines.push(base_rep + rb_opt_lines[open_r][j]);
+                    }
+                    pend = close_end;
+                    q = close_end;
+                    continue;
+                }
             }
-        } else if closes_body(orig, p, e) {
-            if open_r < repl_sym.len() {
-                o.out.append(orig[pend..open_p]);
-                o.out.append(repl_opt[open_r][..]);
-                pend = if next <= m { next } else { m };
-            }
-            in_b = 0;
         }
-        p = next;
+        q += 1;
     }
+    base_tail := o.out.len();
     o.out.append(orig[pend..m]);
+    while (li < old_lines.len()) && (old_lines[li] < pend) {
+        li += 1;
+    }
+    while li < old_lines.len() {
+        lines.push(base_tail + (old_lines[li] - pend));
+        li += 1;
+    }
     return true;
 }
 // `jmp L` whose next line (past directives) is `L:` - a copy's jump to its own end - is dropped.
 fn drop_jumps_to_next<a>(text: &a [u8]) -> u8[] {
     mut out := u8[];
     n := text.len();
+    mut pend := 0;
     mut a := 0;
     while a < n {
-        mut e := a;
-        while (e < n) && (text[e] != 10) {
-            e += 1;
+        mut e := bytes::find_byte(text, a, 10);
+        if n <= e {
+            e = n;
         }
-        mut keep := true;
-        if (e - a > 5) && ir::at(text, a, "jmp .L") {
+        next := if e < n { e + 1 } else { n };
+        if (e - a > 5) && (text[a] == 106) && ir::at(text, a, "jmp .L") {
             // The next line that is not a directive (`.gpos`, `.loc`, a site label) must be the target.
-            mut b := e + 1;
+            mut b := next;
             while b < n {
-                mut f := b;
-                while (f < n) && (text[f] != 10) {
-                    f += 1;
+                mut f := bytes::find_byte(text, b, 10);
+                if n <= f {
+                    f = n;
                 }
                 directive := (f > b) && (text[b] == 46) && (text[f - 1] != 58);
-                site := (f - b > 4) && ir::at(text, b, ".Lgs") && (text[f - 1] == 58);
+                site := (f - b > 4) && (text[b] == 46) && ir::at(text, b, ".Lgs") && (text[f - 1] == 58);
                 if directive || site {
-                    b = f + 1;
+                    b = if f < n { f + 1 } else { n };
                     continue;
                 }
                 if (f - b == e - a - 3) && (text[f - 1] == 58) && ir::same_range(text, b, f - 1, text[a + 4..e]) {
-                    keep = false;
+                    out.append(text[pend..a]);
+                    pend = next;
                 }
                 break;
             }
         }
-        if keep {
-            out.append(text[a..e]);
-            if e < n {
-                out.push(10);
-            }
-        }
-        a = e + 1;
+        a = next;
     }
+    out.append(text[pend..n]);
     return out;
 }
 fn name_hash<b>(s: &b [u8], a: u64, e: u64) -> u64 {
@@ -9122,9 +9713,9 @@ fn lines_of_interest<a, b>(text: &a [u8], from: u64, out: &b mut u64[]) {
             start = i + 1;
             if i - a > 5 {
                 first := text[a];
-                if (first == 99) && ir::at(text, a, "call ") {
+                if (first == 99) && (text[a + 1] == 97) && (text[a + 2] == 108) && (text[a + 3] == 108) && (text[a + 4] == 32) {
                     out.push(a);
-                } else if (first == 46) && (i - a > 12) && ir::at(text, a, ".grail_part ") {
+                } else if (first == 46) && (i - a > 12) && (text[a + 1] == 103) && ir::at(text, a, ".grail_part ") {
                     out.push(a);
                 }
             }
@@ -9142,11 +9733,20 @@ fn note_interest<a>(o: &a mut ir::Body, from: u64) {
 // Inlining rewrites the output, so the `--split` marker offsets recorded on the way through are
 // rewritten with it: markers are copied in stream order, and each one takes its new offset here.
 fn inline_calls<a, b>(o: &a mut ir::Body, split: u64, marks: &a mut u64[], lines: &b u64[]) {
+    mut cross := u8[][];
+    mut cross_known := u64[0; o.inl_names.len()];
+    for i in o.inl_names.len() {
+        cross.push(u8[]);
+    }
+    inline_calls_with_cross(&mut o, split, marks, lines, &mut cross, &mut cross_known);
+}
+fn inline_calls_with_cross<a, b>(o: &a mut ir::Body, split: u64, marks: &a mut u64[], lines: &b u64[], cross: &mut u8[][], cross_known: &mut u64[]) {
     text := o.out.replace(u8[]);
+    n_text := text.len();
+    mut modified := false;
     mut start := 0;
-    // Text is copied in runs: `pend` is where the lines not yet written begin, and they are written
-    // in one piece when a line is replaced or dropped, when a marker needs the output's length,
-    // and at the end.
+    // Text is copied in runs once the first edit occurs; if nothing inlines and markers stay
+    // (`split != 0`), `text` is moved back into `o.out` without copying a byte.
     mut pend := 0;
     mut site := 0;
     mut next := 0;
@@ -9156,21 +9756,14 @@ fn inline_calls<a, b>(o: &a mut ir::Body, split: u64, marks: &a mut u64[], lines
     mut seen := u8[][];
     mut counts := u64[];
     mut cur := 0;
-    // The form each body crosses a unit in (crossing), worked out when a call first asks for it.
-    mut cross := u8[][];
-    mut cross_known := u64[];
-    for i in o.inl_names.len() {
-        cross.push(u8[]);
-        cross_known.push(0);
-    }
     // Only the lines that can matter are visited: the calls and the unit markers, whose offsets
     // were noted when the text was made (lines_of_interest). Everything between is copied.
     for at in lines.len() {
         {
             a := lines[at];
-            mut e := a;
-            while (e < text.len()) && (text[e] != 10) {
-                e += 1;
+            mut e := bytes::find_byte(text, a, 10);
+            if n_text <= e {
+                e = n_text;
             }
             start = e + 1;
             mut done := 0;
@@ -9194,9 +9787,10 @@ fn inline_calls<a, b>(o: &a mut ir::Body, split: u64, marks: &a mut u64[], lines
                         }
                         mut copy := here != 0;
                         if !copy && ir::same_range(text, a + 5, e, n) {
-                            copy = crossing(&o, k - 1, &mut cross, &mut cross_known);
+                            copy = crossing(&o, k - 1, cross, cross_known);
                         }
                         if copy && ir::same_range(text, a + 5, e, n) {
+                            modified = true;
                             site += 1;
                             o.out.append(text[pend..a]);
                             pend = start;
@@ -9205,14 +9799,14 @@ fn inline_calls<a, b>(o: &a mut ir::Body, split: u64, marks: &a mut u64[], lines
                                 if here == 0 {
                                     body = cross[k - 1].copy();
                                 }
-                                expand_copy(&mut o, body, unit, uprefix, 1, &mut site, &mut cross, &mut cross_known);
+                                expand_copy(&mut o, body, unit, uprefix, 1, &mut site, cross, cross_known);
                             }
                             // The caller's code after the copy is the caller's statement again.
                             p := caller_position(text, a);
                             if p < a {
-                                mut pe := p;
-                                while text[pe] != 10 {
-                                    pe += 1;
+                                mut pe := bytes::find_byte(text, p, 10);
+                                if n_text <= pe {
+                                    pe = n_text;
                                 }
                                 o.out.append(text[p..pe + 1]);
                             }
@@ -9258,16 +9852,23 @@ fn inline_calls<a, b>(o: &a mut ir::Body, split: u64, marks: &a mut u64[], lines
                     cur = slot;
                     site = counts[slot];
                     uprefix = fresh_prefix;
-                    o.out.append(text[pend..a]);
-                    pend = a;
                     if split != 0 {
-                        if next < marks.len() {
-                            marks[next] = o.out.len();
+                        if modified {
+                            o.out.append(text[pend..a]);
+                            pend = a;
+                            if next < marks.len() {
+                                marks[next] = o.out.len();
+                                next += 1;
+                            }
+                        } else if next < marks.len() {
+                            marks[next] = a;
                             next += 1;
                         }
                     } else {
                         // A single-file build keeps no markers: they are the splitter's, and the
                         // units they name exist only for the optimizer's own decisions.
+                        modified = true;
+                        o.out.append(text[pend..a]);
                         pend = start;
                         done = 1;
                     }
@@ -9275,7 +9876,11 @@ fn inline_calls<a, b>(o: &a mut ir::Body, split: u64, marks: &a mut u64[], lines
             }
         }
     }
-    o.out.append(text[pend..text.len()]);
+    if !modified {
+        o.out = text;
+    } else {
+        o.out.append(text[pend..n_text]);
+    }
 }
 // Where the caller's statement marker for the call at `call` starts (the last `.gpos` line of the
 // function before it), or `call` when the function has none before it: the lines are read back from
@@ -9674,9 +10279,7 @@ pub fn optimize_parts<b, c, d, e, m, q, r, t>(s: &b [u8], split: u64, marks: &mu
     // The type facts, indexed by body symbol once: the table is complete before any body is walked.
     ix := ir::index_facts(facts);
     mut o := ir::new_body();
-    for i in 4096 {
-        o.inl_head.push(0);
-    }
+    o.inl_head = u64[0; 4096];
     o.memo_dir = memo_dir.copy();
     o.known = known_checked(s, known);
     o.memo_id = memo_id.copy();
@@ -9722,10 +10325,7 @@ pub fn optimize_parts<b, c, d, e, m, q, r, t>(s: &b [u8], split: u64, marks: &mu
     import_bodies(&mut o, &shared);
     imported_end := o.inl_names.len();
     if (rounds > 1) && (o.inl_names.len() != 0) {
-        if targeted_rounds(&mut o, s, facts, &ix, rounds) {
-            lines.clear();
-            lines_of_interest(o.out, 0, &mut lines);
-        }
+        targeted_rounds(&mut o, s, facts, &ix, rounds, &mut lines, &mut js);
     }
     if (o.inl_names.len() != 0) || (o.marked != 0) {
         inline_calls(&mut o, split, marks, &lines);
@@ -10245,9 +10845,7 @@ fn run_forked<a, b, c, e, x, g, h>(o: &a mut ir::Body, s: &b [u8], cuts: &g Cut[
                 host::close(readers[r]);
             }
             mut w := ir::new_body();
-            for i in 4096 {
-                w.inl_head.push(0);
-            }
+            w.inl_head = u64[0; 4096];
             cut := &cuts[k];
             w.unit = cut.unit.copy();
             w.uprefix = cut.uprefix.copy();

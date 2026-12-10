@@ -658,6 +658,31 @@ pub fn classify<a, b>(o: &a mut Body, s: &b [u8], a: u64, e: u64, second: u64) {
         } else {
             if c == 36 {
                 k = 3;
+            } else if (c == 45) && (e - a > 7) && same_range(s, e - 6, e, "(%rbp)") {
+                // -N(%rbp) with decimal N is a frame slot; check before scanning mentions.
+                mut n := 0;
+                mut ok := 1;
+                for i in e - 7 - a {
+                    d := s[a + 1 + i];
+                    if d < 48 || 57 < d {
+                        ok = 0;
+                        break;
+                    }
+                    n = n * 10 + d.u64() - 48;
+                }
+                if ok != 0 && n != 0 {
+                    k = 2;
+                    v = n;
+                    m = 0;
+                    if n % 8 != 0 {
+                        o.weird = 1;
+                    }
+                    if o.maxslot < n {
+                        o.maxslot = n;
+                    }
+                } else {
+                    m = mentions(s, a, e);
+                }
             } else {
                 m = mentions(s, a, e);
                 if c == 46 {
@@ -669,32 +694,6 @@ pub fn classify<a, b>(o: &a mut Body, s: &b [u8], a: u64, e: u64, second: u64) {
                         j += 1;
                     }
                     v = numbered(&mut o, s, a, j);
-                }
-                // -N(%rbp) with decimal N is a frame slot.
-                if (c == 45) && (e - a > 7) {
-                    if same_range(s, e - 6, e, "(%rbp)") {
-                        mut n := 0;
-                        mut ok := 1;
-                        for i in e - 7 - a {
-                            d := s[a + 1 + i];
-                            if d < 48 || 57 < d {
-                                ok = 0;
-                            } else {
-                                n = n * 10 + d.u64() - 48;
-                            }
-                        }
-                        if ok != 0 && n != 0 {
-                            k = 2;
-                            v = n;
-                            m = 0;
-                            if n % 8 != 0 {
-                                o.weird = 1;
-                            }
-                            if o.maxslot < n {
-                                o.maxslot = n;
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -914,14 +913,13 @@ pub fn parse<a, b>(o: &a mut Body, s: &b [u8], a: u64, e: u64) {
         h = (h ^ s[i].u64()).wrap_mul(1099511628211);
     }
     if o.pm_head.len() == 0 {
-        for i in PM_SLOTS {
-            o.pm_head.push(0);
-        }
+        o.pm_head = u64[0; PM_SLOTS];
     }
+    len := e - a;
     mut slot := (h ^ (h >> 29)) & (PM_SLOTS - 1);
     while o.pm_head[slot] != 0 {
         r := (o.pm_head[slot] - 1) * PM_STRIDE;
-        if (o.pm_rec[r + 12] == e - a) && same_range(s, a, e, o.pm_text[o.pm_rec[r + 13]..o.pm_rec[r + 13] + e - a]) {
+        if (o.pm_rec[r + 12] == len) && same_bytes(s, a, o.pm_text, o.pm_rec[r + 13], len) {
             pm_replay(&mut o, s, a, e, r);
             return;
         }
@@ -954,6 +952,14 @@ const PM_STRIDE: u64 = 14;
 fn ir_put_head<a>(o: &a mut Body, slot: u64, v: u64) {
     put(&mut o.pm_head, slot, v);
 }
+fn same_bytes<a, b>(s: &a [u8], a: u64, t: &b [u8], b: u64, len: u64) -> bool {
+    for i in len {
+        if s[a + i] != t[b + i] {
+            return false;
+        }
+    }
+    return true;
+}
 // A kept line's record, at `a`: the spans moved to it, the label operands numbered again and the
 // frame slots counted, as classify does.
 fn pm_replay<a, b>(o: &a mut Body, s: &b [u8], a: u64, e: u64, r: u64) {
@@ -966,42 +972,54 @@ fn pm_replay<a, b>(o: &a mut Body, s: &b [u8], a: u64, e: u64, r: u64) {
     o.lab.push(0);
     o.ms.push(a);
     o.me.push(a + o.pm_rec[r + 1]);
-    for j in 2 {
-        base := r + 2 + 5 * j;
-        k := o.pm_rec[base];
-        mut v := o.pm_rec[base + 1];
-        sa := a + o.pm_rec[base + 2];
-        se := a + o.pm_rec[base + 3];
-        m := o.pm_rec[base + 4];
-        if (k != 1) && (k != 6) && (k != 3) && (sa < se) && (s[sa] == 46) {
-            mut x := sa + 1;
-            while (x < se) && (alnum(s[x].u64()) || (s[x] == 95)) {
-                x += 1;
-            }
-            v = numbered(&mut o, s, sa, x);
+    k0 := o.pm_rec[r + 2];
+    mut v0 := o.pm_rec[r + 3];
+    sa0 := a + o.pm_rec[r + 4];
+    se0 := a + o.pm_rec[r + 5];
+    m0 := o.pm_rec[r + 6];
+    if (k0 == 4) && (sa0 < se0) && (s[sa0] == 46) {
+        mut x := sa0 + 1;
+        while (x < se0) && (alnum(s[x].u64()) || (s[x] == 95)) {
+            x += 1;
         }
-        if k == 2 {
-            if v % 8 != 0 {
-                o.weird = 1;
-            }
-            if o.maxslot < v {
-                o.maxslot = v;
-            }
+        v0 = numbered(&mut o, s, sa0, x);
+    } else if k0 == 2 {
+        if v0 % 8 != 0 {
+            o.weird = 1;
         }
-        if j != 0 {
-            o.k1.push(k);
-            o.v1.push(v);
-            o.s1.push(sa);
-            o.e1.push(se);
-            o.m1.push(m);
-        } else {
-            o.k0.push(k);
-            o.v0.push(v);
-            o.s0.push(sa);
-            o.e0.push(se);
-            o.m0.push(m);
+        if o.maxslot < v0 {
+            o.maxslot = v0;
         }
     }
+    o.k0.push(k0);
+    o.v0.push(v0);
+    o.s0.push(sa0);
+    o.e0.push(se0);
+    o.m0.push(m0);
+    k1 := o.pm_rec[r + 7];
+    mut v1 := o.pm_rec[r + 8];
+    sa1 := a + o.pm_rec[r + 9];
+    se1 := a + o.pm_rec[r + 10];
+    m1 := o.pm_rec[r + 11];
+    if (k1 == 4) && (sa1 < se1) && (s[sa1] == 46) {
+        mut x := sa1 + 1;
+        while (x < se1) && (alnum(s[x].u64()) || (s[x] == 95)) {
+            x += 1;
+        }
+        v1 = numbered(&mut o, s, sa1, x);
+    } else if k1 == 2 {
+        if v1 % 8 != 0 {
+            o.weird = 1;
+        }
+        if o.maxslot < v1 {
+            o.maxslot = v1;
+        }
+    }
+    o.k1.push(k1);
+    o.v1.push(v1);
+    o.s1.push(sa1);
+    o.e1.push(se1);
+    o.m1.push(m1);
 }
 fn parse_line<a, b>(o: &a mut Body, s: &b [u8], a: u64, e: u64) {
     o.ls.push(a);
@@ -1523,10 +1541,10 @@ pub fn reset<a>(o: &a mut Body) {
     o.s1.clear();
     o.e1.clear();
     o.m1.clear();
-    o.gen = u8[];
-    o.dyn_pairs = u64[];
-    o.pair_widths = u64[];
-    o.pair = u64[];
+    o.gen.clear();
+    o.dyn_pairs.clear();
+    o.pair_widths.clear();
+    o.pair.clear();
     o.ret2 = 0;
     o.weird = 0;
     o.lscope = 0;
@@ -1693,29 +1711,41 @@ fn mint(o: &mut Body, loc: u64, ty: u64, width: u64, ins: u64) -> u64 {
     return o.vspace.len() - 1;
 }
 
-// The type facts, indexed by body symbol: a 4096-bucket hash table whose chains hold fact indices
-// (index + 1, so 0 means "no fact"). The table is append-only and complete before the bodies are
-// walked, so it is indexed once per compile and a slot lookup is a scan of one body's few facts
-// instead of a scan of the whole table.
+// The type facts, indexed by body symbol: a power-of-two hash table sized to at least 2x the fact
+// count (floor 4096) whose chains hold fact indices (index + 1, so 0 means "no fact"). The table is
+// append-only and complete before the bodies are walked, so it is indexed once per compile and a
+// lookup stays O(1) even for large modules.
 pub struct FactIndex {
     pub head: u64[],
     pub next: u64[],
-    pub count: u64
+    pub count: u64,
+    pub mask: u64
 }
-fn fact_bucket<a>(facts: &a llvm::Facts, i: u64) -> u64 {
+fn fact_bucket<a>(facts: &a llvm::Facts, i: u64, mask: u64) -> u64 {
     mut h: u64 = 2166136261;
     for j in llvm::fact_name_len(facts, i) {
         h = (h ^ llvm::fact_name_byte(facts, i, j)).wrap_mul(16777619);
     }
-    return h % 4096;
+    return (h ^ (h >> 16)) & mask;
+}
+fn fact_slice_bucket<a>(s: &a [u8], a: u64, e: u64, mask: u64) -> u64 {
+    mut h: u64 = 2166136261;
+    for j in e - a {
+        h = (h ^ s[a + j].u64()).wrap_mul(16777619);
+    }
+    return (h ^ (h >> 16)) & mask;
 }
 pub fn index_facts<a>(facts: &a llvm::Facts) -> FactIndex {
-    mut ix := FactIndex { head: u64[], next: u64[], count: llvm::facts_len(facts) };
-    for i in 4096 {
-        ix.head.push(0);
+    count := llvm::facts_len(facts);
+    mut buckets: u64 = 4096;
+    want := count * 2;
+    while buckets < want {
+        buckets = buckets * 2;
     }
-    for i in ix.count {
-        h := fact_bucket(facts, i);
+    mask := buckets - 1;
+    mut ix := FactIndex { head: u64[0; buckets], next: u64[], count: count, mask: mask };
+    for i in count {
+        h := fact_bucket(facts, i, mask);
         ix.next.push(ix.head[h]);
         put(&mut ix.head, h, i + 1);
     }
@@ -1727,11 +1757,7 @@ pub fn facts_digest<a, b, c>(ix: &a FactIndex, facts: &b llvm::Facts, name: &c [
     if ix.count == 0 {
         return total;
     }
-    mut h: u64 = 2166136261;
-    for j in name.len() {
-        h = (h ^ name[j].u64()).wrap_mul(16777619);
-    }
-    mut at := ix.head[h % 4096];
+    mut at := ix.head[fact_slice_bucket(name, 0, name.len(), ix.mask)];
     while at != 0 {
         i := at - 1;
         if llvm::fact_name_len(facts, i) == name.len() {
@@ -1739,6 +1765,7 @@ pub fn facts_digest<a, b, c>(ix: &a FactIndex, facts: &b llvm::Facts, name: &c [
             for j in name.len() {
                 if llvm::fact_name_byte(facts, i, j) != name[j].u64() {
                     same = 0;
+                    break;
                 }
             }
             if same != 0 {
@@ -1819,11 +1846,7 @@ fn exact_calls<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix
         }
         a := o.s0[i];
         e := o.e0[i];
-        mut h: u64 = 2166136261;
-        for j in e - a {
-            h = (h ^ s[a + j].u64()).wrap_mul(16777619);
-        }
-        mut at := ix.head[h % 4096];
+        mut at := ix.head[fact_slice_bucket(s, a, e, ix.mask)];
         while at != 0 {
             f := at - 1;
             if (llvm::fact_kind(facts, f) == llvm::FACT_SIGNATURE) && (llvm::fact_name_len(facts, f) == e - a) {
@@ -1850,7 +1873,9 @@ fn exact_calls<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix
         }
     }
 }
-pub fn build<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix: &d FactIndex) {
+// Populate the per-body fact tables used by the optimiser passes (`exact_calls`, `sfact`, `sf32`,
+// `stable`, `dyn_pairs`, `pair_widths`, `ret2`) without building the textual SSA-IR layer.
+pub fn build_facts<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix: &d FactIndex) {
     exact_calls(&mut o, s, facts, ix);
     // The `DynPair`s this body builds, and whether it returns one, are typed-IR facts keyed by the
     // body symbol (docs/design/fat-dyn.md): one read, here, so every consumer of the width sees the
@@ -1859,9 +1884,9 @@ pub fn build<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix: 
     // All of this body's facts in one walk of its bucket in the index: the slot types (`sfact`, by
     // N/8), the DynPair slots and the two-word result. Scanning the whole table per body was
     // quadratic once the native path records facts for every function.
-    o.dyn_pairs = u64[];
+    o.dyn_pairs.clear();
     o.ret2 = 0;
-    o.pair_widths = u64[];
+    o.pair_widths.clear();
     o.sfact.clear();
     o.sf32.clear();
     o.stable.clear();
@@ -1872,12 +1897,8 @@ pub fn build<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix: 
         o.sf32.push(0);
     }
     if (o.name.len() != 0) && (ix.count != 0) {
-        mut h: u64 = 2166136261;
-        for j in o.name.len() {
-            h = (h ^ o.name[j].u64()).wrap_mul(16777619);
-        }
         mut pairs := u64[];
-        mut at := ix.head[h % 4096];
+        mut at := ix.head[fact_slice_bucket(o.name, 0, o.name.len(), ix.mask)];
         while at != 0 {
             i := at - 1;
             if llvm::fact_name_len(facts, i) == o.name.len() {
@@ -1938,6 +1959,9 @@ pub fn build<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix: 
             o.pair_widths.push(w);
         }
     }
+}
+pub fn build<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix: &d FactIndex) {
+    build_facts(&mut o, s, facts, ix);
     o.dval.clear();
     o.use0.clear();
     o.use1.clear();
@@ -2143,26 +2167,13 @@ pub fn count_calls<a>(o: &a Body) -> u64 {
 // The serializer: one function per unit, versioned, textual.
 
 fn append<a, b>(out: &a mut u8[], t: &b [u8]) {
-    for i in t.len() {
-        out.push(t[i]);
-    }
+    out.append(t);
 }
 pub fn append_num<a>(out: &a mut u8[], n: u64) {
-    mut digits := u8[];
-    mut v := n;
-    if v == 0 {
-        out.push(48);
-        return;
+    if n >= 10 {
+        append_num(out, n / 10);
     }
-    while v != 0 {
-        digits.push(48 + v % 10);
-        v = v / 10;
-    }
-    mut i := digits.len();
-    while 0 < i {
-        i -= 1;
-        out.push(digits[i]);
-    }
+    out.push((48 + n % 10).u8());
 }
 
 // The body as one unit of the serialised IR. The format is version 1:
@@ -2229,9 +2240,7 @@ pub fn write_body<a, b>(o: &a Body, s: &b [u8], out: &mut u8[]) {
         append_num(&mut out, i);
         append(&mut out, " ");
         if o.op[i] < 100 {
-            for x in o.me[i] - o.ms[i] {
-                out.push(s[o.ms[i] + x]);
-            }
+            out.append(s[o.ms[i]..o.me[i]]);
         } else if o.op[i] == 100 {
             append(&mut out, "label");
         } else {
@@ -2258,9 +2267,7 @@ pub fn write_body<a, b>(o: &a Body, s: &b [u8], out: &mut u8[]) {
         append(&mut out, " x=");
         append_num(&mut out, o.le[i] - o.ls[i]);
         append(&mut out, ":");
-        for x in o.le[i] - o.ls[i] {
-            out.push(s[o.ls[i] + x]);
-        }
+        out.append(s[o.ls[i]..o.le[i]]);
         append(&mut out, "\n");
     }
     for c in o.calls.len() {
