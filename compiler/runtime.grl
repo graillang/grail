@@ -4852,8 +4852,12 @@ fn rt_thread_spawn_detached(entry: u64, arg: u64) -> u64 {
 // and rt_host_thread (native.grl) clears the TID word when the thread's Grail work is done. Without
 // libc the runtime clones the thread itself on an 8 MiB region with a guard page, and the kernel
 // clears the TID word.
+fn rt_live_threads_word() -> u64 {
+    return raw_state() + 2696;
+}
 fn rt_thread_start(entry: u64, arg: u64, handle: u64) -> u64 {
     // From here on the allocator is shared: see rt_allocator_lock.
+    raw_atomic_fetch_add(rt_live_threads_word(), 1);
     raw_atomic_store_release(raw_state() + 3416, 1);
     bridge := raw_load(rt_state_host_thread());
     if (bridge == 0) & (raw_load(raw_state() + 184) != 0) & (raw_target() != 3) & (raw_target() != 4) {
@@ -5326,6 +5330,7 @@ fn rt_thread_join(handle: u64) -> u64 {
         rt_abort();
     }
     rt_free(handle);
+    raw_atomic_fetch_sub(rt_live_threads_word(), 1);
     return 0;
 }
 // ---- jobs: run-to-completion work on the scheduler's own workers -----------------------------
@@ -5364,6 +5369,7 @@ fn rt_thread_join(handle: u64) -> u64 {
 //   1920..1984   main thread's waiter block   rt_main_waiter             parking
 //   2048..2672   sampling profiler block      rt_prof_words              --
 //   2688         detached thread handles      rt_reap_word               threads
+//   2696         live OS threads              rt_live_threads_word       threads
 //   3200         jobs block (ring, records)   rt_state_jobs              one-scheduler
 //   3216         glibc thread bridge          rt_state_host_thread       ffi-threads
 //   3224         compile-time probe mode      os-linux: rt_comptime_on   comptime-c3
@@ -11134,7 +11140,15 @@ fn f_host_cpus() -> u64 {
 }
 fn f_host_fork() -> u64 {
     if raw_load(raw_state() + 3416) != 0 {
-        return 0.wrap_sub(11);
+        rt_reap_detached(0);
+        if (raw_atomic_load(rt_live_threads_word()) != 0) | (raw_atomic_load(rt_detached_word()) != 0) {
+            return 0.wrap_sub(11);
+        }
+        tp := raw_tp_get();
+        if tp != 0 {
+            rt_cache_retire(tp);
+        }
+        raw_atomic_store_release(raw_state() + 3416, 0);
     }
     return rt_fork();
 }

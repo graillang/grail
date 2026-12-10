@@ -777,6 +777,8 @@ struct C {
     file_cache_index: u64[],
     file_cache_src: u8[][],
     file_cache_toks: lexer::Token[][],
+    file_cache_braces: u64[][],
+    brace_match: u64[],
     // The functions by module, for the interface writer (iface_func_ids): an open-addressed table
     // of groups (`fmod_slots` holds group + 1), each group's module, its key and its functions in
     // table order; `fmod_n` functions are filed. Functions are only ever appended.
@@ -798,6 +800,27 @@ struct C {
     decl_keys: u64[],
     spec_slots: u64[],
     spec_keys: u64[],
+    spec_tpls: u64[],
+    spec_tpl_count: u64[],
+    iface_slots: u64[],
+    iface_keys: u64[],
+    reexport_slots: u64[],
+    reexport_keys: u64[],
+    impl_param_slots: u64[],
+    impl_param_keys: u64[],
+    impl_by_contract: u64[][],
+    impl_has_generic: u64[],
+    impl_exact_slots: u64[],
+    impl_exact_keys: u64[],
+    impl_indexed: u64,
+    method_iface: u64[],
+    closure_by_decl: u64[],
+    closure_decls: u64[],
+    closure_prev: u64[],
+    import_slots: u64[],
+    import_keys: u64[],
+    ct_done_slots: u64[],
+    ct_done_keys: u64[],
     ty_slots: u64[],
     ty_keys: u64[],
     // What type_caps and contains_borrow remember, per type id (see type_walk_stamp).
@@ -1282,6 +1305,7 @@ struct C {
     // Interfaces read with `--use`, waiting for their definition sweep.
     iface_loaded: u8[][],
     iface_loaded_path: u8[][],
+    iface_loaded_bytes: u8[][],
     // Module roots (`--module-root DIR`, repeatable) and what they resolved
     // (docs/design/module-resolution.md). `mod_names` is every module the program has - the command
     // line's own names first - so a `use` of a name already there resolves to that file and no
@@ -1429,6 +1453,19 @@ struct C {
     par_fail: u64,
     par_jobs: jobs::Jobs,
     par_hits: u64,
+    par_thr: u64,
+    par_thr_ro: u64,
+    par_toks_owned: u64,
+    par_done: u64,
+    par_files: u64,
+    par_start_file: u64,
+    par_start_off: u64,
+    par_started: u64,
+    par_in_defaults: u64,
+    par_recs: u64[],
+    par_outs: u64[],
+    par_items: ParItem[],
+    par_thr_items: ParItem[][],
     // Inferred error unions (`error` + `!T` + `anyerror`, docs/design/inferred-errors.md).
     err_descs: u64[],
     err_cur_fn: u64,
@@ -1693,6 +1730,154 @@ fn decl_index_sync<a>(c: &a mut C) {
         key := name_key(c.decls[i].module, c.decls[i].name);
         index_add(&mut c.decl_slots, &mut c.decl_keys, key);
     }
+    return;
+}
+fn u64_key(v: u64) -> u64 {
+    mut h: u64 = (14695981039346656037 ^ v).wrap_mul(1099511628211);
+    h = h ^ (h >> 29);
+    return h;
+}
+fn u64_pair_key(a: u64, b: u64) -> u64 {
+    mut h: u64 = (14695981039346656037 ^ a).wrap_mul(1099511628211);
+    h = (h ^ b).wrap_mul(1099511628211);
+    h = h ^ (h >> 29);
+    return h;
+}
+fn import_key<a, b, d>(file: u64, local: &a [u8], m: &b [u8], n: &d [u8]) -> u64 {
+    mut h: u64 = (14695981039346656037 ^ file).wrap_mul(1099511628211);
+    for i in local.len() {
+        h = (h ^ local[i].u64()).wrap_mul(1099511628211);
+    }
+    h = (h ^ 255).wrap_mul(1099511628211);
+    for i in m.len() {
+        h = (h ^ m[i].u64()).wrap_mul(1099511628211);
+    }
+    h = (h ^ 255).wrap_mul(1099511628211);
+    for i in n.len() {
+        h = (h ^ n[i].u64()).wrap_mul(1099511628211);
+    }
+    return h;
+}
+fn record_iface_method<a>(c: &a mut C, iface_id: u64, func_idx: u64) {
+    while c.method_iface.len() <= func_idx {
+        c.method_iface.push(0);
+    }
+    c.method_iface[func_idx] = iface_id;
+    return;
+}
+fn impl_param_index_sync<a>(c: &a mut C) {
+    if c.impl_params.len() < c.impl_param_keys.len() {
+        index_cut(&mut c.impl_param_slots, &mut c.impl_param_keys, c.impl_params.len());
+    }
+    while c.impl_param_keys.len() < c.impl_params.len() {
+        i := c.impl_param_keys.len();
+        key := u64_key(c.impl_params[i].decl);
+        index_add(&mut c.impl_param_slots, &mut c.impl_param_keys, key);
+    }
+    return;
+}
+fn impl_index_sync<a>(c: &a mut C) {
+    while c.impl_indexed < c.implementations.len() {
+        i := c.impl_indexed;
+        c.impl_indexed = i + 1;
+        cid := c.implementations[i].contract;
+        ity := c.implementations[i].ty;
+        while c.impl_by_contract.len() <= cid {
+            c.impl_by_contract.push(u64[]);
+            c.impl_has_generic.push(0);
+        }
+        c.impl_by_contract[cid].push(i);
+        key := u64_pair_key(cid, ity);
+        index_add(&mut c.impl_exact_slots, &mut c.impl_exact_keys, key);
+        if impl_record(&mut c, generic_impl_key(i + 1)) != 0 {
+            c.impl_has_generic[cid] = 1;
+        }
+    }
+    return;
+}
+fn spec_tpl_sync<a>(c: &a mut C) {
+    while c.specs.len() < c.spec_tpls.len() {
+        tpl := c.spec_tpls.pop()!;
+        c.spec_tpl_count[tpl] = c.spec_tpl_count[tpl] - 1;
+    }
+    while c.spec_tpls.len() < c.specs.len() {
+        i := c.spec_tpls.len();
+        tpl := c.specs[i].template;
+        c.spec_tpls.push(tpl);
+        while c.spec_tpl_count.len() <= tpl {
+            c.spec_tpl_count.push(0);
+        }
+        c.spec_tpl_count[tpl] = c.spec_tpl_count[tpl] + 1;
+    }
+    return;
+}
+fn closure_index_sync<a>(c: &a mut C) {
+    while c.closures.len() < c.closure_decls.len() {
+        d := c.closure_decls.pop()!;
+        prev := c.closure_prev.pop()!;
+        c.closure_by_decl[d] = prev;
+    }
+    while c.closure_decls.len() < c.closures.len() {
+        i := c.closure_decls.len();
+        d := c.closures[i].decl;
+        c.closure_decls.push(d);
+        while c.closure_by_decl.len() <= d {
+            c.closure_by_decl.push(0);
+        }
+        c.closure_prev.push(c.closure_by_decl[d]);
+        c.closure_by_decl[d] = i + 1;
+    }
+    return;
+}
+fn find_closure_by_decl<a>(c: &a mut C, decl: u64) -> u64 {
+    closure_index_sync(&mut c);
+    if decl < c.closure_by_decl.len() {
+        return c.closure_by_decl[decl];
+    }
+    return 0;
+}
+fn ct_done_index_sync<a>(c: &a mut C) {
+    while c.ct_done_keys.len() < c.ct_done.len() {
+        i := c.ct_done_keys.len();
+        key := name_key("", c.ct_done[i].key);
+        index_add(&mut c.ct_done_slots, &mut c.ct_done_keys, key);
+    }
+    return;
+}
+fn find_reexport_direct<a, b, d>(c: &a C, module: &b [u8], name: &d [u8]) -> u64 {
+    if c.reexport_slots.len() == 0 {
+        return 0;
+    }
+    key := name_key(module, name);
+    mask := c.reexport_slots.len() - 1;
+    mut h := key & mask;
+    while c.reexport_slots[h] != 0 {
+        i := c.reexport_slots[h] - 1;
+        if c.reexport_keys[i] == key {
+            r := &c.reexports[i];
+            if same(r.module, module) && same(r.name, name) {
+                return i + 1;
+            }
+        }
+        h = (h + 1) & mask;
+    }
+    return 0;
+}
+fn build_brace_match<a>(c: &a mut C) {
+    n := c.toks.len();
+    mut bmatch := u64[];
+    mut bstack := u64[];
+    for i in n {
+        bmatch.push(0);
+        k := c.toks[i].kind;
+        if k == 123 {
+            bstack.push(i);
+        } else if (k == 125) && (bstack.len() != 0) {
+            open := bstack.pop()!;
+            bmatch[open] = i + 1;
+        }
+    }
+    c.brace_match = bmatch;
     return;
 }
 
@@ -9012,14 +9197,12 @@ fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
             // directly (a callable-bound `F`), so two closures with the same captures and signature
             // are two specialisations. The source position is the same for a literal synthesised
             // twice, so that still keys one.
-            for j in c.closures.len() {
-                if c.closures[j].decl == arg {
-                    out.push(64);
-                    decimal(&mut out, c.closures[j].file);
-                    out.push(58);
-                    decimal(&mut out, c.closures[j].start);
-                    break;
-                }
+            cidx := find_closure_by_decl(&mut c, arg);
+            if cidx != 0 {
+                out.push(64);
+                decimal(&mut out, c.closures[cidx - 1].file);
+                out.push(58);
+                decimal(&mut out, c.closures[cidx - 1].start);
             }
             for i in count {
                 field_ty := c.fields[first + i].ty;
@@ -9298,16 +9481,33 @@ fn drop_ref_name<a>(c: &a mut C, ty: u64) -> u8[] {
 fn drop_call_out<a>(c: &a mut C, ty: u64) {
     // A framed record's words belong to a frame or to the place that holds them: nothing to free.
     // An array that owns its elements still drops them, in place (its helper frees no storage).
-    if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
-        return;
-    }
-    // A framed value's words are where it is held, so it is dropped in place.
-    if framed(&mut c, ty) {
+    is_framed := framed(&mut c, ty);
+    if is_framed {
+        if !frame_drops(&mut c, ty) {
+            return;
+        }
+        // A framed value's words are where it is held, so it is dropped in place.
         call_out(&mut c, drop_in_place_ref(&mut c, ty));
         return;
     }
     name := drop_ref_name(&mut c, ty);
     call_out(&mut c, name);
+    return;
+}
+fn drop_call_check<a>(c: &a mut C, ty: u64) {
+    if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
+        return;
+    }
+    mut target := closure_record(&mut c, ty);
+    if framed(&mut c, ty) {
+        target = base_type(&mut c, target);
+    }
+    if c.fn_rec != 0 {
+        fn_reg_drop(&mut c, target);
+    }
+    if c.drop_generic != 0 {
+        c.drop_refs.push(target);
+    }
     return;
 }
 fn release<a>(c: &a mut C, index: u64) {
@@ -9338,14 +9538,27 @@ fn release<a>(c: &a mut C, index: u64) {
             fail(&mut c, "cleanup conflicts with live loan");
         }
     }
+    if c.check_only != 0 {
+        // In --check mode no assembly is written: keep drop/borrow/effect/generic-Drop facts and
+        // skip emitting labels, stack-slot compares, and drop symbol hashing when effects are off.
+        if concrete_type(&mut c, ty) {
+            if c.fx_cur != 0 {
+                drop_call_out(&mut c, ty);
+            } else {
+                drop_call_check(&mut c, ty);
+            }
+        }
+        close_loans(&mut c);
+        return;
+    }
     done := label(&mut c);
     o(&mut c, "cmpq $0,");
     stack_slot(&mut c, flag - 1);
-    c.out.push(10);
+    o(&mut c, "\n");
     jump(&mut c, "je", done);
     o(&mut c, "movq $0,");
     stack_slot(&mut c, flag - 1);
-    c.out.push(10);
+    o(&mut c, "\n");
     // A body emitted without its bindings cannot name a helper (the name would be keyed by a type
     // parameter, and no helper exists for one); the body that is kept is the replayed one.
     if concrete_type(&mut c, ty) {
@@ -10028,6 +10241,9 @@ fn fail<a, b>(c: &a mut C, msg: &b [u8]) {
     // A body worker reports nothing: its parent sees the short stream and compiles the module
     // itself, which reports the error exactly as a compile in one process does.
     if c.par_me != 0 {
+        if c.par_thr != 0 {
+            assert(false);
+        }
         host::exit(3);
     }
     // The diagnostic is rendered through the emitters.
@@ -14272,6 +14488,10 @@ fn body_brace<a>(c: &a mut C, position: u64) {
     return;
 }
 fn skip_braces<a>(c: &a mut C) {
+    if (c.pos < c.brace_match.len()) && (c.brace_match[c.pos] != 0) && (c.toks[c.pos].kind == 123) {
+        c.pos = c.brace_match[c.pos];
+        return;
+    }
     mut depth := 0;
     opened := c.pos;
     while true {
@@ -14417,6 +14637,34 @@ fn load_file<a>(c: &a mut C, index: u64) {
         return;
     }
     c.angle_ok = 0;
+    if c.par_thr_ro != 0 {
+        for i in c.file_cache_index.len() {
+            if c.file_cache_index[i] == index {
+                if c.file_loaded != 0 {
+                    vec_set_borrowed(&mut c.src, &c.file_cache_src[i]);
+                    vec_set_borrowed(&mut c.brace_match, &c.file_cache_braces[i]);
+                    if c.par_toks_owned != 0 {
+                        c.toks = vec_borrow(&c.file_cache_toks[i]);
+                        c.par_toks_owned = 0;
+                    } else {
+                        vec_set_borrowed(&mut c.toks, &c.file_cache_toks[i]);
+                    }
+                } else {
+                    c.src = vec_borrow(&c.file_cache_src[i]);
+                    c.toks = vec_borrow(&c.file_cache_toks[i]);
+                    c.brace_match = vec_borrow(&c.file_cache_braces[i]);
+                    c.par_toks_owned = 0;
+                }
+                c.file_loaded = index + 1;
+                load_file_reset(&mut c);
+                return;
+            }
+        }
+        if c.par_me != 0 {
+            assert(false);
+        }
+        par_fall_back(&mut c, "uncached file during parallel bodies");
+    }
     if c.file_loaded != 0 {
         parked := c.file_loaded - 1;
         mut slot := c.file_cache_index.len();
@@ -14430,11 +14678,14 @@ fn load_file<a>(c: &a mut C, index: u64) {
             c.file_cache_index.push(parked);
             c.file_cache_src.push(u8[]);
             c.file_cache_toks.push(lexer::Token[]);
+            c.file_cache_braces.push(u64[]);
         }
         old_toks := c.toks.replace(lexer::Token[]);
         old_src := c.src.replace(u8[]);
+        old_braces := c.brace_match.replace(u64[]);
         c.file_cache_toks[slot] = old_toks;
         c.file_cache_src[slot] = old_src;
+        c.file_cache_braces[slot] = old_braces;
         c.file_loaded = 0;
     }
     for i in c.file_cache_index.len() {
@@ -14442,8 +14693,10 @@ fn load_file<a>(c: &a mut C, index: u64) {
             // The entry stays in the list, empty, until this file is parked again.
             back_toks := (&mut c.file_cache_toks[i]).replace(lexer::Token[]);
             back_src := (&mut c.file_cache_src[i]).replace(u8[]);
+            back_braces := (&mut c.file_cache_braces[i]).replace(u64[]);
             c.toks = back_toks;
             c.src = back_src;
+            c.brace_match = back_braces;
             c.file_loaded = index + 1;
             load_file_reset(&mut c);
             return;
@@ -14488,8 +14741,17 @@ fn load_file<a>(c: &a mut C, index: u64) {
     c.toks = toks;
     c.src = src_text;
     c.pos = 0;
+    mut bmatch := u64[];
+    mut bstack := u64[];
     for i in c.toks.len() {
+        bmatch.push(0);
         k := c.toks[i].kind;
+        if k == 123 {
+            bstack.push(i);
+        } else if (k == 125) && (bstack.len() != 0) {
+            open := bstack.pop()!;
+            bmatch[open] = i + 1;
+        }
         if k == 997 {
             // `&'static T` / `&&'static T`: the one tick-written lifetime (parse_reference).
             mut prev := 0;
@@ -14519,6 +14781,7 @@ fn load_file<a>(c: &a mut C, index: u64) {
             fail(&mut c, "unexpected character");
         }
     }
+    c.brace_match = bmatch;
     c.file_loaded = index + 1;
     load_file_reset(&mut c);
     return;
@@ -15861,11 +16124,21 @@ fn declaration_constraints<a>(c: &a C, index: u64) -> u64[][] {
     return copy_constraints(&d.constraints);
 }
 fn find_interface_direct<a, b, d>(c: &a C, module: &b [u8], name: &d [u8]) -> u64 {
-    for i in c.interfaces.len() {
-        item := &c.interfaces[i];
-        if same(item.module, module) && same(item.name, name) {
-            return i + 1;
+    if c.iface_slots.len() == 0 {
+        return 0;
+    }
+    key := name_key(module, name);
+    mask := c.iface_slots.len() - 1;
+    mut h := key & mask;
+    while c.iface_slots[h] != 0 {
+        i := c.iface_slots[h] - 1;
+        if c.iface_keys[i] == key {
+            item := &c.interfaces[i];
+            if same(item.module, module) && same(item.name, name) {
+                return i + 1;
+            }
         }
+        h = (h + 1) & mask;
     }
     return 0;
 }
@@ -15874,22 +16147,23 @@ fn find_interface<a, b, d>(c: &a C, module: &b [u8], name: &d [u8]) -> u64 {
     if direct != 0 {
         return direct;
     }
-    mut cur_m := copy_bytes(module);
-    mut cur_n := copy_bytes(name);
-    for step in 16 {
-        mut hit := false;
-        for i in c.reexports.len() {
-            r := &c.reexports[i];
-            if same(r.module, cur_m) && same(r.name, cur_n) {
-                cur_m = r.target_mod.copy();
-                cur_n = r.target_name.copy();
-                hit = true;
-                break;
-            }
-        }
-        if !hit {
+    first := find_reexport_direct(&c, module, name);
+    if first == 0 {
+        return 0;
+    }
+    mut cur_m := c.reexports[first - 1].target_mod.copy();
+    mut cur_n := c.reexports[first - 1].target_name.copy();
+    first_id := find_interface_direct(&c, cur_m, cur_n);
+    if first_id != 0 {
+        return first_id;
+    }
+    for step in 15 {
+        hit := find_reexport_direct(&c, cur_m, cur_n);
+        if hit == 0 {
             break;
         }
+        cur_m = c.reexports[hit - 1].target_mod.copy();
+        cur_n = c.reexports[hit - 1].target_name.copy();
         id := find_interface_direct(&c, cur_m, cur_n);
         if id != 0 {
             return id;
@@ -15898,16 +16172,21 @@ fn find_interface<a, b, d>(c: &a C, module: &b [u8], name: &d [u8]) -> u64 {
     return 0;
 }
 fn resolve_mod_alias<a, b>(c: &a mut C, alias: &b [u8]) -> u8[] {
-    here := module_copy(&mut c);
+    if c.mod_aliases.len() == 0 {
+        return u8[];
+    }
     mut found := u8[];
-    for i in c.mod_aliases.len() {
-        matched := if c.file >= 1000000 {
-            same(c.mod_aliases[i].owner, here)
-        } else {
-            c.mod_aliases[i].file == c.file
-        };
-        if matched && same(c.mod_aliases[i].alias, alias) {
-            found = c.mod_aliases[i].module.copy();
+    if c.file >= 1000000 {
+        for i in c.mod_aliases.len() {
+            if same(c.mod_aliases[i].owner, c.module) && same(c.mod_aliases[i].alias, alias) {
+                found = c.mod_aliases[i].module.copy();
+            }
+        }
+    } else {
+        for i in c.mod_aliases.len() {
+            if (c.mod_aliases[i].file == c.file) && same(c.mod_aliases[i].alias, alias) {
+                found = c.mod_aliases[i].module.copy();
+            }
         }
     }
     return found;
@@ -15920,26 +16199,25 @@ fn resolve_mod_name<a, b>(c: &a mut C, name: &b [u8]) -> u8[] {
     return copy_bytes(name);
 }
 fn resolve_reexport<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> ResolvedImport {
-    mut cur_m := copy_bytes(module);
-    mut cur_n := copy_bytes(name);
-    mut hops: u64 = 0;
+    first := find_reexport_direct(&c, module, name);
+    if first == 0 {
+        return ResolvedImport { found: 0, module: u8[], name: u8[] };
+    }
+    first_pub := c.reexports[first - 1].public;
+    if first_pub != 1 {
+        require_visible_level(&mut c, module, name, first_pub);
+    }
+    mut cur_m := c.reexports[first - 1].target_mod.copy();
+    mut cur_n := c.reexports[first - 1].target_name.copy();
+    mut hops: u64 = 1;
     while true {
-        mut hit := false;
-        mut next_m := u8[];
-        mut next_n := u8[];
-        mut rpub: u64 = 0;
-        for i in c.reexports.len() {
-            if same(c.reexports[i].module, cur_m) && same(c.reexports[i].name, cur_n) {
-                next_m = c.reexports[i].target_mod.copy();
-                next_n = c.reexports[i].target_name.copy();
-                rpub = c.reexports[i].public;
-                hit = true;
-                break;
-            }
-        }
-        if !hit {
+        hit := find_reexport_direct(&c, cur_m, cur_n);
+        if hit == 0 {
             break;
         }
+        rpub := c.reexports[hit - 1].public;
+        next_m := c.reexports[hit - 1].target_mod.copy();
+        next_n := c.reexports[hit - 1].target_name.copy();
         if rpub != 1 {
             require_visible_level(&mut c, cur_m, cur_n, rpub);
         }
@@ -15949,9 +16227,6 @@ fn resolve_reexport<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Res
         }
         cur_m = next_m;
         cur_n = next_n;
-    }
-    if hops == 0 {
-        return ResolvedImport { found: 0, module: u8[], name: u8[] };
     }
     return ResolvedImport { found: 1, module: cur_m, name: cur_n };
 }
@@ -16018,6 +16293,7 @@ fn ensure_interface<a>(c: &a mut C, module: u8[], name: u8[]) -> u64 {
     if existing != 0 {
         return existing;
     }
+    key := name_key(module, name);
     c
         .interfaces
         .push(
@@ -16036,6 +16312,7 @@ fn ensure_interface<a>(c: &a mut C, module: u8[], name: u8[]) -> u64 {
                 param_defaults: u64[],
             }
         );
+    index_add(&mut c.iface_slots, &mut c.iface_keys, key);
     return c.interfaces.len();
 }
 // ---- the built-in `Drop` interface --------------------------------------------------------------
@@ -16109,6 +16386,7 @@ fn builtin_drop_interface<a>(c: &a mut C) {
     item.methods.push(index);
     item.defaults.push(0);
     item.default_files.push(0);
+    record_iface_method(&mut c, id, index);
     return;
 }
 // `.builtin::Ordinal { fn ordinal(self: Self) -> u64; }`: written `E: Ordinal` in a bound. No
@@ -16168,6 +16446,7 @@ fn builtin_ordinal_interface<a>(c: &a mut C) {
     item.methods.push(index);
     item.defaults.push(0);
     item.default_files.push(0);
+    record_iface_method(&mut c, id, index);
     return;
 }
 // The question ordinal_ok answers, asked without refusing anything.
@@ -16262,8 +16541,30 @@ fn find_implementation<a>(c: &a mut C, contract: u64, ty: u64) -> u64 {
 // The implementation of `contract` for `ty` with the interface arguments `args` (`impl Mul<f32>
 // for Vec3` is `(Vec3, [f32])`); empty `args` stands for the interface's defaults bound to `ty`.
 fn find_implementation_args<a>(c: &a mut C, contract: u64, ty: u64, args: u64[]) -> u64 {
+    impl_index_sync(&mut c);
+    if (contract >= c.impl_by_contract.len()) || (c.impl_by_contract[contract].len() == 0) {
+        return 0;
+    }
     actual := base_type(&mut c, ty);
     nparams := c.interfaces[contract - 1].params.len();
+    if (nparams == 0) && (c.impl_has_generic[contract] == 0) && (c.impl_exact_slots.len() != 0) {
+        ak := ty_kind(&mut c, actual);
+        if (ak != 12) && (ak != 20) && (ak != 25) {
+            key := u64_pair_key(contract, actual);
+            mask := c.impl_exact_slots.len() - 1;
+            mut h := key & mask;
+            while c.impl_exact_slots[h] != 0 {
+                i := c.impl_exact_slots[h] - 1;
+                if c.impl_exact_keys[i] == key {
+                    item := &c.implementations[i];
+                    if (item.contract == contract) && (item.ty == actual) {
+                        return i + 1;
+                    }
+                }
+                h = (h + 1) & mask;
+            }
+        }
+    }
     mut wanted := u64[];
     if nparams != 0 {
         if args.len() == nparams {
@@ -16274,38 +16575,35 @@ fn find_implementation_args<a>(c: &a mut C, contract: u64, ty: u64, args: u64[])
             wanted = iface_default_args(&mut c, contract, actual);
         }
     }
-    for i in c.implementations.len() {
-        item := &c.implementations[i];
-        id := item.contract;
-        other := item.ty;
-        if id == contract {
-            mut bindings := u64[];
-            mut fits := same_type(&mut c, actual, other) != 0;
-            // `impl<T: B> I for X<T>` answers for every X<U> with U satisfying B.
-            if !fits && (impl_record(&mut c, generic_impl_key(i + 1)) != 0) {
-                bindings = impl_bindings(&mut c, i + 1, actual);
-                fits = bindings.len() != 0;
+    bucket_len := c.impl_by_contract[contract].len();
+    for bi in bucket_len {
+        i := c.impl_by_contract[contract][bi];
+        other := c.implementations[i].ty;
+        mut bindings := u64[];
+        mut fits := same_type(&mut c, actual, other) != 0;
+        // `impl<T: B> I for X<T>` answers for every X<U> with U satisfying B.
+        if !fits && (impl_record(&mut c, generic_impl_key(i + 1)) != 0) {
+            bindings = impl_bindings(&mut c, i + 1, actual);
+            fits = bindings.len() != 0;
+        }
+        if fits && (nparams != 0) {
+            if c.implementations[i].args.len() != nparams {
+                fits = false;
             }
-            if fits && (nparams != 0) {
-                given := copy_numbers(&c.implementations[i].args);
-                if given.len() != nparams {
+            mut k := 0;
+            while fits && (k < nparams) {
+                mut g := c.implementations[i].args[k];
+                if bindings.len() != 0 {
+                    g = bind_types(&mut c, g, &bindings);
+                }
+                if same_type(&mut c, g, wanted[k]) == 0 {
                     fits = false;
                 }
-                mut k := 0;
-                while fits && (k < nparams) {
-                    mut g := given[k];
-                    if bindings.len() != 0 {
-                        g = bind_types(&mut c, g, &bindings);
-                    }
-                    if same_type(&mut c, g, wanted[k]) == 0 {
-                        fits = false;
-                    }
-                    k += 1;
-                }
+                k += 1;
             }
-            if fits {
-                return i + 1;
-            }
+        }
+        if fits {
+            return i + 1;
         }
     }
     return 0;
@@ -16479,13 +16777,8 @@ fn interface_implies<a>(c: &a mut C, id: u64, contract: u64) -> bool {
 }
 // The interface an interface method belongs to (its module is `.interface_N`).
 fn interface_of_method<a>(c: &a mut C, index: u64) -> u64 {
-    for i in c.interfaces.len() {
-        methods := copy_numbers(&c.interfaces[i].methods);
-        for j in methods.len() {
-            if methods[j] == index {
-                return i + 1;
-            }
-        }
+    if index < c.method_iface.len() {
+        return c.method_iface[index];
     }
     return 0;
 }
@@ -19148,28 +19441,32 @@ fn record_destructure<a>(c: &a mut C) {
 
 // These declarations back concise syntax and are not public nominal types.
 fn find_decl<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
-    here := module_copy(&mut c);
-    if same(m, "hashmap") && same(n, "Map") && !same(here, "hashmap") {
+    if same(m, "hashmap") && same(n, "Map") && !same(c.module, "hashmap") {
         return 0;
     }
-    mut found := find_decl_internal(&mut c, m, n);
-    mut check_n := copy_bytes(n);
-    if found == 0 {
-        re := resolve_reexport(&mut c, m, n);
-        if re.found != 0 {
-            if same(re.module, "hashmap") && same(re.name, "Map") && !same(here, "hashmap") {
-                return 0;
-            }
-            found = find_decl_internal(&mut c, re.module, re.name);
-            check_n = re.name;
+    found := find_decl_internal(&mut c, m, n);
+    if found != 0 {
+        if c.decls[found - 1].public != 1 {
+            home := c.decls[found - 1].module.copy();
+            level := c.decls[found - 1].public;
+            require_visible_level(&mut c, home, n, level);
         }
+        return found;
     }
-    if (found != 0) && (c.decls[found - 1].public != 1) {
-        home := c.decls[found - 1].module.copy();
-        level := c.decls[found - 1].public;
-        require_visible_level(&mut c, home, check_n, level);
+    re := resolve_reexport(&mut c, m, n);
+    if re.found != 0 {
+        if same(re.module, "hashmap") && same(re.name, "Map") && !same(c.module, "hashmap") {
+            return 0;
+        }
+        refound := find_decl_internal(&mut c, re.module, re.name);
+        if (refound != 0) && (c.decls[refound - 1].public != 1) {
+            home := c.decls[refound - 1].module.copy();
+            level := c.decls[refound - 1].public;
+            require_visible_level(&mut c, home, re.name, level);
+        }
+        return refound;
     }
-    return found;
+    return 0;
 }
 fn find_func_direct<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
     mut found := 0;
@@ -19193,21 +19490,26 @@ fn find_func_direct<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
     return found;
 }
 fn find_func<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
-    mut found := find_func_direct(&mut c, m, n);
-    mut check_n := copy_bytes(n);
-    if found == 0 {
-        re := resolve_reexport(&mut c, m, n);
-        if re.found != 0 {
-            found = find_func_direct(&mut c, re.module, re.name);
-            check_n = re.name;
+    found := find_func_direct(&mut c, m, n);
+    if found != 0 {
+        if c.funcs[found - 1].public != 1 {
+            home := c.funcs[found - 1].home.copy();
+            level := c.funcs[found - 1].public;
+            require_visible_level(&mut c, home, n, level);
         }
+        return found;
     }
-    if (found != 0) && (c.funcs[found - 1].public != 1) {
-        home := c.funcs[found - 1].home.copy();
-        level := c.funcs[found - 1].public;
-        require_visible_level(&mut c, home, check_n, level);
+    re := resolve_reexport(&mut c, m, n);
+    if re.found != 0 {
+        refound := find_func_direct(&mut c, re.module, re.name);
+        if (refound != 0) && (c.funcs[refound - 1].public != 1) {
+            home := c.funcs[refound - 1].home.copy();
+            level := c.funcs[refound - 1].public;
+            require_visible_level(&mut c, home, re.name, level);
+        }
+        return refound;
     }
-    return found;
+    return 0;
 }
 fn norm_dir_prefix<a>(dir: &a [u8]) -> u8[] {
     mut out := copy_bytes(dir);
@@ -19344,10 +19646,10 @@ fn require_visible_level<a, b, d>(c: &a mut C, home: &b [u8], name: &d [u8], lev
     if (c.vis_off != 0) || (level == 1) {
         return;
     }
-    here := module_copy(&mut c);
-    if same(here, home) || same(here, "runtime") || same(home, "runtime") {
+    if same(c.module, home) || same(c.module, "runtime") || same(home, "runtime") {
         return;
     }
+    here := module_copy(&mut c);
     if (c.probe_mode != 0) && same(here, "grail_probe") {
         return;
     }
@@ -24692,6 +24994,1008 @@ fn fn_facts_restore<a>(c: &a mut C, data: &a [u8]) {
 // Anything a worker does not finish - an error in a body, a crash - sends the rest of the walk to
 // this process, which then reports what one process reports.
 //
+
+// ---- In-process body worker threads (Tier 2 #12a) ----------------------------------------------
+//
+// Body workers run on dedicated OS threads (`thread_spawn_raw` / `host::thread_start`) inside the
+// compiler process instead of `host::fork()` + 88 MB pipe serialization. Read-only pass-1/2 tables
+// (~35+ MB of lexed tokens, sources, brace-skip tables, functions, interfaces, implementations and
+// their hash indexes) are borrowed read-only via `vec_borrow` and detached via `vec_unborrow`
+// before the worker's `C` drops; small mutable pass-3 tables are cloned per worker (~1 ms), and
+// produced `fncache::Unit` values move directly back to the parent in RAM with zero IPC encoding,
+// decoding or hashing.
+struct ParItem {
+    file: u64,
+    off: u64,
+    kind: u64,
+    unit: fncache::Unit
+}
+struct ParWorkerOut {
+    items: ParItem[],
+    used: u8[][],
+    ok: u64
+}
+struct ParWorkerArg {
+    c: C,
+    files: u64,
+    out_addr: u64,
+    die: u64
+}
+fn vec_borrow<a, T>(src: &a T[]) -> T[] {
+    unsafe {
+        return src.ptr().read();
+    }
+}
+fn vec_unborrow<a, T>(dst: &a mut T[]) {
+    unsafe {
+        dst.mut_ptr().write(T[]);
+    }
+    return;
+}
+fn vec_set_borrowed<a, b, T>(dst: &a mut T[], src: &b T[]) {
+    unsafe {
+        dst.mut_ptr().write(src.ptr().read());
+    }
+    return;
+}
+fn par_clone_tys<a>(src: &a Ty[]) -> Ty[] {
+    mut out := Ty[];
+    for i in src.len() {
+        t := &src[i];
+        out.push(Ty { kind: t.kind, arg: t.arg, mode: t.mode, regions: copy_numbers(&t.regions), args: copy_numbers(&t.args), env: t.env });
+    }
+    return out;
+}
+fn par_clone_decls<a>(src: &a Decl[]) -> Decl[] {
+    mut out := Decl[];
+    for i in src.len() {
+        d := &src[i];
+        out.push(
+            Decl {
+                module: d.module.copy(),
+                name: d.name.copy(),
+                declared_at: d.declared_at.copy(),
+                public: d.public,
+                is_enum: d.is_enum,
+                is_error: d.is_error,
+                opaque: d.opaque,
+                transfer: d.transfer,
+                share: d.share,
+                c_layout: d.c_layout,
+                first: d.first,
+                count: d.count,
+                drop: d.drop,
+                is_move: d.is_move,
+                repr: d.repr,
+                discs: copy_numbers(&d.discs),
+                dense: d.dense,
+                is_distinct: d.is_distinct,
+                regions: d.regions,
+                types: d.types,
+                success: d.success,
+                bounds: copy_numbers(&d.bounds),
+                constraints: copy_constraints(&d.constraints),
+            }
+        );
+    }
+    return out;
+}
+fn par_clone_fields<a>(src: &a Field[]) -> Field[] {
+    mut out := Field[];
+    for i in src.len() {
+        f := &src[i];
+        out.push(
+            Field {
+                name: f.name.copy(),
+                ty: f.ty,
+                vis: f.vis,
+                pred: Pred { file: f.pred.file, lo: f.pred.lo, hi: f.pred.hi },
+                dflt: Pred { file: f.dflt.file, lo: f.dflt.lo, hi: f.dflt.hi },
+            }
+        );
+    }
+    return out;
+}
+fn par_clone_closures<a>(src: &a Closure[]) -> Closure[] {
+    mut out := Closure[];
+    for i in src.len() {
+        cl := &src[i];
+        out.push(
+            Closure {
+                decl: cl.decl,
+                start: cl.start,
+                file: cl.file,
+                module: cl.module.copy(),
+                captures: copy_names(&cl.captures),
+                names: copy_names(&cl.names),
+                params: copy_numbers(&cl.params),
+                ret: cl.ret,
+                symbol: cl.symbol.copy(),
+                tnames: copy_names(&cl.tnames),
+                bindings: copy_numbers(&cl.bindings),
+                regions: cl.regions,
+                self_name: cl.self_name.copy(),
+                thin: cl.thin,
+                written: copy_numbers(&cl.written),
+                weak: cl.weak,
+                unit: cl.unit.copy(),
+                mode: cl.mode,
+                body_file: cl.body_file,
+                body_pos: cl.body_pos,
+                spec: cl.spec,
+                entry_eq: cl.entry_eq,
+            }
+        );
+    }
+    return out;
+}
+fn par_clone_constants<a>(src: &a Constant[]) -> Constant[] {
+    mut out := Constant[];
+    for i in src.len() {
+        k := &src[i];
+        out.push(
+            Constant {
+                module: k.module.copy(),
+                name: k.name.copy(),
+                declared_at: k.declared_at.copy(),
+                file: k.file,
+                at: k.at,
+                public: k.public,
+                ty: k.ty,
+                value: k.value,
+                text: k.text.copy(),
+            }
+        );
+    }
+    return out;
+}
+fn par_clone_statics<a>(src: &a Static[]) -> Static[] {
+    mut out := Static[];
+    for i in src.len() {
+        st := &src[i];
+        out.push(
+            Static {
+                module: st.module.copy(),
+                name: st.name.copy(),
+                declared_at: st.declared_at.copy(),
+                file: st.file,
+                at: st.at,
+                public: st.public,
+                ty: st.ty,
+                imported: st.imported,
+                init_at: st.init_at,
+                state: st.state,
+                ready: st.ready,
+                value: st.value,
+                text: st.text.copy(),
+                fact_kind: st.fact_kind,
+                fact: st.fact,
+            }
+        );
+    }
+    return out;
+}
+fn par_clone_specs<a>(src: &a Spec[]) -> Spec[] {
+    mut out := Spec[];
+    for i in src.len() {
+        sp := &src[i];
+        out.push(Spec { template: sp.template, args: copy_numbers(&sp.args), first: sp.first, ret: sp.ret, requester: sp.requester.copy() });
+    }
+    return out;
+}
+fn par_clone_ct_calls<a>(src: &a CtCall[]) -> CtCall[] {
+    mut out := CtCall[];
+    for i in src.len() {
+        cc := &src[i];
+        out.push(CtCall { module: cc.module.copy(), name: cc.name.copy(), text: cc.text.copy(), is_static: cc.is_static });
+    }
+    return out;
+}
+fn par_clone_ct_done<a>(src: &a CtDone[]) -> CtDone[] {
+    mut out := CtDone[];
+    for i in src.len() {
+        cd := &src[i];
+        out.push(CtDone { key: cd.key.copy(), res: CTRes { ty: cd.res.ty, value: cd.res.value, text: cd.res.text.copy() } });
+    }
+    return out;
+}
+fn par_clone_err_sources<a>(src: &a ErrSource[]) -> ErrSource[] {
+    mut out := ErrSource[];
+    for i in src.len() {
+        es := &src[i];
+        out.push(ErrSource { from_src: es.from_src, direct: copy_numbers(&es.direct), excluded: copy_numbers(&es.excluded), open: es.open });
+    }
+    return out;
+}
+fn par_clone_err_obligations<a>(src: &a ErrObligation[]) -> ErrObligation[] {
+    mut out := ErrObligation[];
+    for i in src.len() {
+        eo := &src[i];
+        out.push(ErrObligation { kind: eo.kind, file: eo.file, pos: eo.pos, src: eo.src, handled: copy_numbers(&eo.handled), ok_ty: eo.ok_ty });
+    }
+    return out;
+}
+fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
+    return C {
+        src: u8[],
+        toks: lexer::Token[],
+        pos: s.pos,
+        out: u8[],
+        split: s.split,
+        separate: s.separate,
+        part: s.part.copy(),
+        lpart: s.lpart.copy(),
+        lunit: s.lunit,
+        lunits: copy_names(&s.lunits),
+        lnext: copy_numbers(&s.lnext),
+        rnext: copy_numbers(&s.rnext),
+        gbase: s.gbase,
+        fscope: s.fscope,
+        fnext: copy_numbers(&s.fnext),
+        marks: u64[],
+        part_names: u8[][],
+        module: s.module.copy(),
+        target: s.target,
+        cpu: s.cpu,
+        plat: s.plat,
+        debug: s.debug,
+        lines: s.lines,
+        no_debug_info: s.no_debug_info,
+        backend: s.backend,
+        facts: llvm::facts_new(),
+        facts_fn: u8[],
+        f64_ops: s.f64_ops,
+        call_ord: s.call_ord,
+        f1_names: u8[][],
+        f1_counts: u64[],
+        f1_ord: s.f1_ord,
+        trap_next: s.trap_next,
+        verify_facts: s.verify_facts,
+        boxed: u64[],
+        range_facts: s.range_facts,
+        emit_ir: s.emit_ir,
+        no_sites: s.no_sites,
+        check_only: s.check_only,
+        quiet: s.quiet,
+        f1_what: s.f1_what,
+        forge_index: s.forge_index,
+        pv_element: s.pv_element,
+        pv_kill_log: u8[][],
+        pv_indexed: u8[][],
+        forge_sig: u8[],
+        forge_words: s.forge_words,
+        forge_result: s.forge_result,
+        lent_arg_at: s.lent_arg_at,
+        lent_frames: u64[],
+        pending_words: s.pending_words,
+        forge_indirect: u8[],
+        pending_at: s.pending_at,
+        fn_text_at: s.fn_text_at,
+        debug_funcs: DebugFunc[],
+        debug_vars: DebugVar[],
+        debug_types: DebugType[],
+        arg_offset: s.arg_offset,
+        overflow: s.overflow,
+        exports: u8[][],
+        export_hits: u64[],
+        specs: par_clone_specs(&s.specs),
+        bindings: u64[],
+        current_spec: 0,
+        spec_closures: s.spec_closures,
+        validating: 0,
+        ffi_fixed: s.ffi_fixed,
+        ffi_blocking: vec_borrow(&s.ffi_blocking),
+        ffi_block_now: s.ffi_block_now,
+        ffi_nonblocking: vec_borrow(&s.ffi_nonblocking),
+        caddr: u64[],
+        interior: u64[],
+        result_dest: s.result_dest,
+        word_refs: u64[],
+        temps: u64[],
+        box_thunks: copy_numbers(&s.box_thunks),
+        zip_adapters: copy_numbers(&s.zip_adapters),
+        layout_memo: copy_numbers(&s.layout_memo),
+        layout_offsets: u64[][],
+        export_fret: s.export_fret,
+        cb_thunked: s.cb_thunked,
+        cfield_more: s.cfield_more,
+        alias_next: s.alias_next,
+        types: par_clone_tys(&s.types),
+        decls: par_clone_decls(&s.decls),
+        aliases: vec_borrow(&s.aliases),
+        imports: vec_borrow(&s.imports),
+        mod_aliases: vec_borrow(&s.mod_aliases),
+        reexports: vec_borrow(&s.reexports),
+        mod_crates: vec_borrow(&s.mod_crates),
+        fields: par_clone_fields(&s.fields),
+        file_loaded: 0,
+        file_cache_index: vec_borrow(&s.file_cache_index),
+        file_cache_src: vec_borrow(&s.file_cache_src),
+        file_cache_toks: vec_borrow(&s.file_cache_toks),
+        file_cache_braces: vec_borrow(&s.file_cache_braces),
+        brace_match: u64[],
+        fmod_slots: vec_borrow(&s.fmod_slots),
+        fmod_keys: vec_borrow(&s.fmod_keys),
+        fmod_names: vec_borrow(&s.fmod_names),
+        fmod_ids: vec_borrow(&s.fmod_ids),
+        fmod_n: s.fmod_n,
+        srcdig_paths: vec_borrow(&s.srcdig_paths),
+        srcdig_vals: vec_borrow(&s.srcdig_vals),
+        srcdig_lens: vec_borrow(&s.srcdig_lens),
+        funcs: vec_borrow(&s.funcs),
+        func_slots: vec_borrow(&s.func_slots),
+        func_keys: vec_borrow(&s.func_keys),
+        decl_slots: copy_numbers(&s.decl_slots),
+        decl_keys: copy_numbers(&s.decl_keys),
+        spec_slots: copy_numbers(&s.spec_slots),
+        spec_keys: copy_numbers(&s.spec_keys),
+        spec_tpls: copy_numbers(&s.spec_tpls),
+        spec_tpl_count: copy_numbers(&s.spec_tpl_count),
+        iface_slots: vec_borrow(&s.iface_slots),
+        iface_keys: vec_borrow(&s.iface_keys),
+        reexport_slots: vec_borrow(&s.reexport_slots),
+        reexport_keys: vec_borrow(&s.reexport_keys),
+        impl_param_slots: vec_borrow(&s.impl_param_slots),
+        impl_param_keys: vec_borrow(&s.impl_param_keys),
+        impl_by_contract: vec_borrow(&s.impl_by_contract),
+        impl_has_generic: vec_borrow(&s.impl_has_generic),
+        impl_exact_slots: vec_borrow(&s.impl_exact_slots),
+        impl_exact_keys: vec_borrow(&s.impl_exact_keys),
+        impl_indexed: s.impl_indexed,
+        method_iface: vec_borrow(&s.method_iface),
+        closure_by_decl: copy_numbers(&s.closure_by_decl),
+        closure_decls: copy_numbers(&s.closure_decls),
+        closure_prev: copy_numbers(&s.closure_prev),
+        import_slots: vec_borrow(&s.import_slots),
+        import_keys: vec_borrow(&s.import_keys),
+        ct_done_slots: copy_numbers(&s.ct_done_slots),
+        ct_done_keys: copy_numbers(&s.ct_done_keys),
+        ty_slots: copy_numbers(&s.ty_slots),
+        ty_keys: copy_numbers(&s.ty_keys),
+        caps_stamp: u64[],
+        caps_memo: u64[][],
+        borrow_stamp: copy_numbers(&s.borrow_stamp),
+        res_last: u64[],
+        res_prev: u64[],
+        res_synced: s.res_synced,
+        bond_head: u64[],
+        bond_next: u64[],
+        bond_hhead: u64[],
+        bond_hnext: u64[],
+        bond_under: u64[],
+        bond_unranged: s.bond_unranged,
+        angle_close: u64[],
+        angle_ok: 0,
+        spec_em_slots: u64[],
+        spec_em_keys: u64[],
+        drop_em_slots: u64[],
+        drop_em_keys: u64[],
+        params: copy_numbers(&s.params),
+        locals: Local[],
+        next: s.next,
+        entry: s.entry,
+        file: s.file,
+        label: s.label,
+        brk: s.brk,
+        cont: s.cont,
+        raw: s.raw,
+        unsafe_depth: s.unsafe_depth,
+        pending_unsafe: s.pending_unsafe,
+        in_return: s.in_return,
+        cptr_address: s.cptr_address,
+        method_lstart: s.method_lstart,
+        embedded: u64[],
+        libs: copy_names(&s.libs),
+        pending_ext: s.pending_ext,
+        pending_symbol: u8[],
+        export_tls: s.export_tls,
+        export_adopt: s.export_adopt,
+        export_pin: s.export_pin,
+        ct_pass: s.ct_pass,
+        ct_in_if: s.ct_in_if,
+        decl_public: s.decl_public,
+        vis_off: s.vis_off,
+        ct_unbound: s.ct_unbound,
+        ct_fp: s.ct_fp,
+        probes: 0,
+        array_big: s.array_big,
+        array_big_at: s.array_big_at,
+        array_fresh: u64[],
+        probe_mode: s.probe_mode,
+        ct_loop_names: u8[][],
+        ct_loop_decls: u64[],
+        ct_loop_index: u64[],
+        embed_used: s.embed_used,
+        skip_bodies: u64[],
+        body_file: s.body_file,
+        body_pos: s.body_pos,
+        reported: u8[][],
+        diag_json: u8[],
+        export_copyback: u64[],
+        rnames: u8[][],
+        tnames: u8[][],
+        closures: par_clone_closures(&s.closures),
+        fn_thunk_used: s.fn_thunk_used,
+        closure_env: s.closure_env,
+        closure_spec: s.closure_spec,
+        hint_params: u64[],
+        hint_ret: s.hint_ret,
+        hint_set: s.hint_set,
+        inherent: s.inherent,
+        inherent_types: copy_numbers(&s.inherent_types),
+        constants: par_clone_constants(&s.constants),
+        statics: par_clone_statics(&s.statics),
+        ct_calls: par_clone_ct_calls(&s.ct_calls),
+        ct_done: par_clone_ct_done(&s.ct_done),
+        const_later: u64[],
+        const_later_public: u64[],
+        const_replay: s.const_replay,
+        r4_on: s.r4_on,
+        r4_keep: vec_borrow(&s.r4_keep),
+        ct_guards: copy_names(&s.ct_guards),
+        ct_deps_path: s.ct_deps_path.copy(),
+        static_scratch: s.static_scratch,
+        impl_params: vec_borrow(&s.impl_params),
+        receiver: s.receiver,
+        receiver_ty: s.receiver_ty,
+        has_receiver: s.has_receiver,
+        call_self_hint: s.call_self_hint,
+        positional: s.positional,
+        lazy_input: s.lazy_input,
+        lazy_inty: s.lazy_inty,
+        lazy_xty: s.lazy_xty,
+        lit_start: s.lit_start,
+        lit_end: s.lit_end,
+        lit_value: s.lit_value,
+        hints: copy_numbers(&s.hints),
+        tolerant: s.tolerant,
+        retry: s.retry,
+        attempts: s.attempts,
+        cf_start: s.cf_start,
+        cf_end: s.cf_end,
+        cf_local: s.cf_local,
+        cur_ppreds: Pred[],
+        cur_rpred: no_pred(),
+        body_lo: s.body_lo,
+        body_hi: s.body_hi,
+        pv_on: s.pv_on,
+        pv_facts: Atom[],
+        pv_marks: u64[],
+        pv_trmarks: u64[],
+        pv_trail: Atom[],
+        pv_trown: u64[],
+        pv_pending: Atom[],
+        pv_caps: u8[][],
+        pv_pred_mode: s.pv_pred_mode,
+        pv_arith_ok: s.pv_arith_ok,
+        addr_arg: s.addr_arg,
+        ref_assign_target: s.ref_assign_target,
+        pv_spec_open: s.pv_spec_open,
+        pv_spec_ok: s.pv_spec_ok,
+        pv_spec_cands: Atom[],
+        pv_spec_failed: u64[],
+        pv_spec_dropped: Atom[],
+        report_checks: s.report_checks,
+        checks_report: u8[],
+        checks_count: s.checks_count,
+        fx_verified_index: s.fx_verified_index,
+        dyn_result_seen: s.dyn_result_seen,
+        proved_label: s.proved_label,
+        ref_assign_d: s.ref_assign_d,
+        ref_assign_k: s.ref_assign_k,
+        ref_assign_base: s.ref_assign_base,
+        ref_assign_rty: s.ref_assign_rty,
+        strict_refinements: s.strict_refinements,
+        strict_modules: vec_borrow(&s.strict_modules),
+        strict_next: s.strict_next,
+        contracts_mode: s.contracts_mode,
+        pending_action: s.pending_action,
+        pending_pure: s.pending_pure,
+        strict_here: s.strict_here,
+        cur_name: u8[],
+        cur_file: s.cur_file,
+        cur_pos: s.cur_pos,
+        ref_next: s.ref_next,
+        lit_negative: s.lit_negative,
+        byte_start: s.byte_start,
+        byte_end: s.byte_end,
+        flit_start: s.flit_start,
+        flit_end: s.flit_end,
+        flit_tok: s.flit_tok,
+        flit_neg: s.flit_neg,
+        fexpr_start: s.fexpr_start,
+        fexpr_end: s.fexpr_end,
+        type_bounds: u64[],
+        type_interfaces: u64[][],
+        interfaces: vec_borrow(&s.interfaces),
+        implementations: vec_borrow(&s.implementations),
+        self_type: NO_TYPE,
+        current_impl: 0,
+        default_copies: vec_borrow(&s.default_copies),
+        assoc_eqs: u64[],
+        func_eqs: vec_borrow(&s.func_eqs),
+        vtables: copy_numbers(&s.vtables),
+        dyn_ifaces: copy_numbers(&s.dyn_ifaces),
+        headers_complete: s.headers_complete,
+        pre_t: s.pre_t,
+        pre_ty: s.pre_ty,
+        resources: Resource[],
+        loopmark: s.loopmark,
+        result: s.result,
+        check: ownership::new(),
+        members: Member[],
+        terminated: s.terminated,
+        loopcheck: ownership::new(),
+        breaks: ownership::new(),
+        hasbreak: s.hasbreak,
+        bonds: Bond[],
+        pointers: Pointer[],
+        origins: Origin[],
+        scope_end: s.scope_end,
+        ln_file: 0,
+        ln_toks_len: 0,
+        ln_start: 0,
+        ln_end: 0,
+        ln_gen: 0,
+        ln_meta: u64[],
+        ln_slot_gen: u64[],
+        ln_head: u64[],
+        ln_tail: u64[],
+        ln_events: LnEvent[],
+        loop_start: s.loop_start,
+        loop_end: s.loop_end,
+        arm_value: s.arm_value,
+        arm_slot: s.arm_slot,
+        arm_ty: s.arm_ty,
+        arm_hint: s.arm_hint,
+        arm_at: s.arm_at,
+        arm_place: s.arm_place,
+        arm_target: s.arm_target,
+        arm_target_set: s.arm_target_set,
+        if_place: s.if_place,
+        if_target: s.if_target,
+        if_target_set: s.if_target_set,
+        loop_frames: LoopFrame[],
+        defers: Defer[],
+        in_defer: s.in_defer,
+        defer_loops: s.defer_loops,
+        pending_label: u8[],
+        pending_loop_expr: s.pending_loop_expr,
+        no_range: s.no_range,
+        tail_mode: s.tail_mode,
+        arm_tail: s.arm_tail,
+        tail_now: s.tail_now,
+        narrowed: u64[],
+        local_fn: s.local_fn,
+        local_self: u8[],
+        sink: s.sink,
+        sink_hint: s.sink_hint,
+        sink_hint_at: s.sink_hint_at,
+        sink_slot: s.sink_slot,
+        sink_ty: s.sink_ty,
+        sink_place: s.sink_place,
+        sink_target: s.sink_target,
+        sink_target_set: s.sink_target_set,
+        last_semi_at: s.last_semi_at,
+        last_semi_ty: s.last_semi_ty,
+        no_union: s.no_union,
+        no_option: s.no_option,
+        ignored_failure: s.ignored_failure,
+        parsing_input: s.parsing_input,
+        local_type: s.local_type,
+        closure_input: s.closure_input,
+        output_region: s.output_region,
+        receiver_region: s.receiver_region,
+        input_regions: u64[],
+        none_start: s.none_start,
+        none_end: s.none_end,
+        deny_ambient: s.deny_ambient,
+        host_optin: s.host_optin,
+        host_modules: vec_borrow(&s.host_modules),
+        use_from: vec_borrow(&s.use_from),
+        use_to: vec_borrow(&s.use_to),
+        cap_denial: s.cap_denial,
+        cap_segs: u8[][],
+        iface_dir: vec_borrow(&s.iface_dir),
+        iface_use: vec_borrow(&s.iface_use),
+        iface_vouched: s.iface_vouched,
+        iface_only: vec_borrow(&s.iface_only),
+        iface_only_on: s.iface_only_on,
+        no_entry: s.no_entry,
+        pic: s.pic,
+        lib_mode: s.lib_mode,
+        c_exports: copy_names(&s.c_exports),
+        iface_used: vec_borrow(&s.iface_used),
+        body_module: s.body_module.copy(),
+        drop_iface: s.drop_iface,
+        ordinal_iface: s.ordinal_iface,
+        drop_generic: s.drop_generic,
+        drop_refs: copy_numbers(&s.drop_refs),
+        drop_names: u8[][],
+        drop_walked: u64[],
+        drop_names_by_ty: u8[][],
+        framable_memo: copy_numbers(&s.framable_memo),
+        ty_closed: s.ty_closed.copy(),
+        wty_bytes: u8[][],
+        wty_deps: u64[][],
+        layout_busy: s.layout_busy,
+        spec_emitted: u8[][],
+        spell_lenient: s.spell_lenient,
+        spell_failed: s.spell_failed,
+        drop_emitted: u8[][],
+        xinl: optimize::new_shared(),
+        lifted_sig_names: u8[][],
+        lifted_sig_codes: u64[],
+        iface_emit: vec_borrow(&s.iface_emit),
+        iface_verify: s.iface_verify,
+        iface_dump: vec_borrow(&s.iface_dump),
+        iface_roundtrip: vec_borrow(&s.iface_roundtrip),
+        iface_list: vec_borrow(&s.iface_list),
+        iface_loaded: vec_borrow(&s.iface_loaded),
+        iface_loaded_path: vec_borrow(&s.iface_loaded_path),
+        iface_loaded_bytes: u8[][],
+        mod_roots: vec_borrow(&s.mod_roots),
+        mod_names: vec_borrow(&s.mod_names),
+        mod_files: vec_borrow(&s.mod_files),
+        mod_base: s.mod_base,
+        mod_list: s.mod_list,
+        mod_list_file: vec_borrow(&s.mod_list_file),
+        iface_env: u64[],
+        iface_env_names: u8[][],
+        virt_path: vec_borrow(&s.virt_path),
+        virt_text: vec_borrow(&s.virt_text),
+        diag_labels: DiagLabel[],
+        diag_help: u8[][],
+        diag_primary: u8[],
+        lib_owner: copy_names(&s.lib_owner),
+        fx_any: s.fx_any,
+        fx_cur: 0,
+        fx_syms: copy_names(&s.fx_syms),
+        fx_sym_slots: copy_numbers(&s.fx_sym_slots),
+        fx_sym_keys: copy_numbers(&s.fx_sym_keys),
+        fx_row: copy_numbers(&s.fx_row),
+        iface_out_file: u8[][],
+        iface_out_text: u8[][],
+        iface_out_module: u8[][],
+        fx_body: copy_numbers(&s.fx_body),
+        fx_attr_alloc: copy_numbers(&s.fx_attr_alloc),
+        fx_attr_panic: copy_numbers(&s.fx_attr_panic),
+        fx_attr_block: copy_numbers(&s.fx_attr_block),
+        fx_own_block: copy_numbers(&s.fx_own_block),
+        fx_block: copy_numbers(&s.fx_block),
+        fx_block_thru: copy_numbers(&s.fx_block_thru),
+        fx_fail_entry: copy_numbers(&s.fx_fail_entry),
+        fx_own_alloc: copy_numbers(&s.fx_own_alloc),
+        fx_own_panic: copy_numbers(&s.fx_own_panic),
+        fx_alloc: copy_numbers(&s.fx_alloc),
+        fx_panic: copy_numbers(&s.fx_panic),
+        fx_alloc_thru: copy_numbers(&s.fx_alloc_thru),
+        fx_panic_thru: copy_numbers(&s.fx_panic_thru),
+        fx_fn_name: copy_names(&s.fx_fn_name),
+        fx_fn_file: copy_numbers(&s.fx_fn_file),
+        fx_fn_pos: copy_numbers(&s.fx_fn_pos),
+        fx_edge_from: copy_numbers(&s.fx_edge_from),
+        fx_edge_name: copy_names(&s.fx_edge_name),
+        fx_edge_to: copy_numbers(&s.fx_edge_to),
+        fx_edge_kind: copy_numbers(&s.fx_edge_kind),
+        fx_edge_file: copy_numbers(&s.fx_edge_file),
+        fx_edge_pos: copy_numbers(&s.fx_edge_pos),
+        fx_edge_why: copy_names(&s.fx_edge_why),
+        fx_pending_alloc: s.fx_pending_alloc,
+        fx_pending_panic: s.fx_pending_panic,
+        fx_pending_block: s.fx_pending_block,
+        fx_bounded: s.fx_bounded,
+        fx_trusted: s.fx_trusted,
+        fx_calls: 0,
+        fx_entry_panic: copy_numbers(&s.fx_entry_panic),
+        fx_edge_mark: s.fx_edge_mark,
+        fx_body_sym: copy_names(&s.fx_body_sym),
+        fx_body_calls: copy_numbers(&s.fx_body_calls),
+        fn_dir: vec_borrow(&s.fn_dir),
+        fn_id: vec_borrow(&s.fn_id),
+        fn_pack: vec_borrow(&s.fn_pack),
+        fn_pk: fncache::Pack {
+            names: vec_borrow(&s.fn_pk.names),
+            offs: vec_borrow(&s.fn_pk.offs),
+            lens: vec_borrow(&s.fn_pk.lens),
+            data: vec_borrow(&s.fn_pk.data),
+            slots: vec_borrow(&s.fn_pk.slots),
+        },
+        fn_pk_read: s.fn_pk_read,
+        fn_wnames: u8[][],
+        fn_woffs: u64[],
+        fn_wlens: u64[],
+        fn_wdata: u8[],
+        fn_wslots: u64[],
+        fn_wscratch: u8[],
+        fn_quiet: s.fn_quiet,
+        object: vec_borrow(&s.object),
+        fn_flags: vec_borrow(&s.fn_flags),
+        fn_surface: vec_borrow(&s.fn_surface),
+        shift_decls: s.shift_decls,
+        par_on: 1,
+        par_me: me,
+        par_j: s.par_j,
+        par_cut_file: vec_borrow(&s.par_cut_file),
+        par_cut_off: vec_borrow(&s.par_cut_off),
+        par_rr: s.par_rr,
+        par_n: 0,
+        par_fds: u64[],
+        par_pids: u64[],
+        par_data: u8[][],
+        par_at: u64[],
+        par_read: u64[],
+        par_buf: u8[],
+        par_wfd: 0,
+        par_fail: 0,
+        par_jobs: jobs::none(),
+        par_hits: 0,
+        err_descs: copy_numbers(&s.err_descs),
+        err_cur_fn: s.err_cur_fn,
+        err_slot_src: copy_numbers(&s.err_slot_src),
+        err_sources: par_clone_err_sources(&s.err_sources),
+        err_fn_direct: copy_constraints(&s.err_fn_direct),
+        err_fn_edges: copy_constraints(&s.err_fn_edges),
+        err_fn_open: copy_numbers(&s.err_fn_open),
+        err_obligations: par_clone_err_obligations(&s.err_obligations),
+        err_solved_decls: vec_borrow(&s.err_solved_decls),
+        err_solved_open: vec_borrow(&s.err_solved_open),
+        plan_at: u64[],
+        reg_slots: copy_numbers(&s.reg_slots),
+        reg_keys: copy_numbers(&s.reg_keys),
+        reg_blobs: copy_names(&s.reg_blobs),
+        reg_types: copy_numbers(&s.reg_types),
+        known: ir::no_known(),
+        recs: asm_x86::rec_new(),
+        dr_on: 0,
+        dr_at: s.dr_at,
+        dr_file: u64[],
+        dr_off: u64[],
+        dr_end: u64[],
+        dr_count: u64[],
+        dr_col: u64[],
+        dr_ord: u64[],
+        dr_hash: u8[][],
+        dr_unit: u8[][],
+        dr_name: u8[][],
+        dr_regs: u8[][],
+        dr_ctx: u8[][],
+        dw: u8[],
+        dw_n: 0,
+        dr_key: u8[],
+        dr_ct: s.dr_ct,
+        dr_hits: 0,
+        fn_used: u8[][],
+        par_armed: 0,
+        par_t0: s.par_t0,
+        par_p0: s.par_p0,
+        par_sizes: vec_borrow(&s.par_sizes),
+        fn_hits: 0,
+        fn_filed: 0,
+        fn_kept: 0,
+        tm_hits: s.tm_hits,
+        tm_filed: s.tm_filed,
+        tm_kept: s.tm_kept,
+        fn_rec: 0,
+        tmemo_off: s.tmemo_off,
+        fn_regs: u8[],
+        fn_reg_types: u64[],
+        fn_uses: copy_numbers(&s.fn_uses),
+        fn_why: copy_numbers(&s.fn_why),
+        file_text: vec_borrow(&s.file_text),
+        derive_pending: s.derive_pending,
+        layout_c_pending: s.layout_c_pending,
+        move_pending: s.move_pending,
+        impls_known: s.impls_known,
+        dr_pos: s.dr_pos,
+        dr_rnames: u8[][],
+        dr_tnames: u8[][],
+        dr_bounds: u64[],
+        dr_constraints: u64[][],
+        dr_used: vec_borrow(&s.dr_used),
+        dr_applied: vec_borrow(&s.dr_applied),
+        dr_pass: s.dr_pass,
+        dr_tail: u8[],
+        dr_trace: s.dr_trace,
+        par_thr: 1,
+        par_thr_ro: 1,
+        par_toks_owned: 0,
+        par_done: 0,
+        par_files: s.par_files,
+        par_start_file: start_file,
+        par_start_off: start_off,
+        par_started: 0,
+        par_in_defaults: 0,
+        par_recs: u64[],
+        par_outs: u64[],
+        par_items: ParItem[],
+        par_thr_items: ParItem[][],
+    };
+}
+fn par_worker_detach<a>(c: &a mut C) {
+    if c.file_loaded != 0 {
+        vec_unborrow(&mut c.src);
+        vec_unborrow(&mut c.brace_match);
+        if c.par_toks_owned == 0 {
+            vec_unborrow(&mut c.toks);
+        }
+        c.file_loaded = 0;
+        c.par_toks_owned = 0;
+    }
+    vec_unborrow(&mut c.ffi_blocking);
+    vec_unborrow(&mut c.ffi_nonblocking);
+    vec_unborrow(&mut c.aliases);
+    vec_unborrow(&mut c.imports);
+    vec_unborrow(&mut c.mod_aliases);
+    vec_unborrow(&mut c.reexports);
+    vec_unborrow(&mut c.mod_crates);
+    vec_unborrow(&mut c.file_cache_index);
+    vec_unborrow(&mut c.file_cache_src);
+    vec_unborrow(&mut c.file_cache_toks);
+    vec_unborrow(&mut c.file_cache_braces);
+    vec_unborrow(&mut c.fmod_slots);
+    vec_unborrow(&mut c.fmod_keys);
+    vec_unborrow(&mut c.fmod_names);
+    vec_unborrow(&mut c.fmod_ids);
+    vec_unborrow(&mut c.srcdig_paths);
+    vec_unborrow(&mut c.srcdig_vals);
+    vec_unborrow(&mut c.srcdig_lens);
+    vec_unborrow(&mut c.funcs);
+    vec_unborrow(&mut c.func_slots);
+    vec_unborrow(&mut c.func_keys);
+    vec_unborrow(&mut c.iface_slots);
+    vec_unborrow(&mut c.iface_keys);
+    vec_unborrow(&mut c.reexport_slots);
+    vec_unborrow(&mut c.reexport_keys);
+    vec_unborrow(&mut c.impl_param_slots);
+    vec_unborrow(&mut c.impl_param_keys);
+    vec_unborrow(&mut c.impl_by_contract);
+    vec_unborrow(&mut c.impl_has_generic);
+    vec_unborrow(&mut c.impl_exact_slots);
+    vec_unborrow(&mut c.impl_exact_keys);
+    vec_unborrow(&mut c.method_iface);
+    vec_unborrow(&mut c.import_slots);
+    vec_unborrow(&mut c.import_keys);
+    vec_unborrow(&mut c.r4_keep);
+    vec_unborrow(&mut c.impl_params);
+    vec_unborrow(&mut c.strict_modules);
+    vec_unborrow(&mut c.interfaces);
+    vec_unborrow(&mut c.implementations);
+    vec_unborrow(&mut c.default_copies);
+    vec_unborrow(&mut c.func_eqs);
+    vec_unborrow(&mut c.host_modules);
+    vec_unborrow(&mut c.use_from);
+    vec_unborrow(&mut c.use_to);
+    vec_unborrow(&mut c.iface_dir);
+    vec_unborrow(&mut c.iface_use);
+    vec_unborrow(&mut c.iface_only);
+    vec_unborrow(&mut c.iface_used);
+    vec_unborrow(&mut c.iface_emit);
+    vec_unborrow(&mut c.iface_dump);
+    vec_unborrow(&mut c.iface_roundtrip);
+    vec_unborrow(&mut c.iface_list);
+    vec_unborrow(&mut c.iface_loaded);
+    vec_unborrow(&mut c.iface_loaded_path);
+    vec_unborrow(&mut c.mod_roots);
+    vec_unborrow(&mut c.mod_names);
+    vec_unborrow(&mut c.mod_files);
+    vec_unborrow(&mut c.mod_list_file);
+    vec_unborrow(&mut c.virt_path);
+    vec_unborrow(&mut c.virt_text);
+    vec_unborrow(&mut c.fn_dir);
+    vec_unborrow(&mut c.fn_id);
+    vec_unborrow(&mut c.fn_pack);
+    vec_unborrow(&mut c.fn_pk.names);
+    vec_unborrow(&mut c.fn_pk.offs);
+    vec_unborrow(&mut c.fn_pk.lens);
+    vec_unborrow(&mut c.fn_pk.data);
+    vec_unborrow(&mut c.fn_pk.slots);
+    vec_unborrow(&mut c.object);
+    vec_unborrow(&mut c.fn_flags);
+    vec_unborrow(&mut c.fn_surface);
+    vec_unborrow(&mut c.par_cut_file);
+    vec_unborrow(&mut c.par_cut_off);
+    vec_unborrow(&mut c.err_solved_decls);
+    vec_unborrow(&mut c.err_solved_open);
+    vec_unborrow(&mut c.par_sizes);
+    vec_unborrow(&mut c.file_text);
+    vec_unborrow(&mut c.dr_used);
+    vec_unborrow(&mut c.dr_applied);
+    return;
+}
+fn par_park_file<a>(c: &a mut C) -> u64 {
+    if c.file_loaded == 0 {
+        return c.file_cache_index.len();
+    }
+    parked := c.file_loaded - 1;
+    mut slot := c.file_cache_index.len();
+    for i in c.file_cache_index.len() {
+        if c.file_cache_index[i] == parked {
+            slot = i;
+            break;
+        }
+    }
+    if slot == c.file_cache_index.len() {
+        c.file_cache_index.push(parked);
+        c.file_cache_src.push(u8[]);
+        c.file_cache_toks.push(lexer::Token[]);
+        c.file_cache_braces.push(u64[]);
+    }
+    old_toks := c.toks.replace(lexer::Token[]);
+    old_src := c.src.replace(u8[]);
+    old_braces := c.brace_match.replace(u64[]);
+    c.file_cache_toks[slot] = old_toks;
+    c.file_cache_src[slot] = old_src;
+    c.file_cache_braces[slot] = old_braces;
+    c.file_loaded = 0;
+    return slot;
+}
+fn par_leave_ro<a>(c: &a mut C, reload: u64) {
+    if c.par_thr_ro == 0 {
+        return;
+    }
+    saved_file := c.file;
+    saved_pos := c.pos;
+    saved_angle := c.angle_ok;
+    if c.file_loaded != 0 {
+        vec_unborrow(&mut c.src);
+        vec_unborrow(&mut c.brace_match);
+        if c.par_toks_owned == 0 {
+            vec_unborrow(&mut c.toks);
+        } else {
+            c.toks = lexer::Token[];
+        }
+        c.file_loaded = 0;
+        c.par_toks_owned = 0;
+    }
+    c.par_thr_ro = 0;
+    if (reload != 0) && (saved_file != 0) {
+        load_file(&mut c, saved_file);
+        c.pos = saved_pos;
+        c.angle_ok = saved_angle;
+    }
+    return;
+}
+fn par_cow_toks<a>(c: &a mut C) {
+    if (c.par_thr_ro == 0) || (c.par_toks_owned != 0) {
+        return;
+    }
+    mut owned := lexer::Token[];
+    for i in c.toks.len() {
+        t := &c.toks[i];
+        owned.push(lexer::Token { kind: t.kind, start: t.start, end: t.end, line: t.line, col: t.col });
+    }
+    vec_unborrow(&mut c.toks);
+    c.toks = owned;
+    c.par_toks_owned = 1;
+    return;
+}
+fn par_worker_entry<a>(c: &a mut C, files: u64, out_addr: u64) {
+    mut i := c.par_start_file;
+    while (i < files) && (c.par_done == 0) {
+        load_file(&mut c, i);
+        c.file = i;
+        toplevel(&mut c, 3);
+        i += 1;
+    }
+    if c.par_done == 0 {
+        c.par_in_defaults = 1;
+        default_methods(&mut c, 3);
+        c.par_in_defaults = 0;
+    }
+    mut what := copy_bytes("worker-");
+    decimal(&mut what, c.par_me);
+    push_bytes(&mut what, "-done-items-");
+    decimal(&mut what, c.par_items.len());
+    jobs::phase(what);
+    items := c.par_items.replace(ParItem[]);
+    used := c.fn_used.replace(u8[][]);
+    unsafe {
+        out_addr.mut_ptr<ParWorkerOut>().write(ParWorkerOut { items: items, used: used, ok: 1 });
+    }
+    return;
+}
+
 fn par_debug<a>(msg: &a [u8]) {
     if host::env("GRAIL_DEBUG").len() != 0 {
         host::print(msg);
@@ -24755,6 +26059,8 @@ fn par_start<a>(c: &a mut C, files: u64) {
         return;
     }
     c.par_sizes = sizes;
+    c.par_files = files;
+    c.par_thr = (!same(host::env("GRAIL_BODY_THREADS"), "0")).u64();
     c.par_armed = 1;
     c.par_t0 = 0;
     return;
@@ -24815,6 +26121,10 @@ fn par_cpu_ms() -> u64 {
 // it, one process per 150 ms of the estimate, up to the job count. 0 means not yet, or never (the
 // walk is then disarmed). GRAIL_BODY_SLICE forces workers at the first body.
 fn par_decide<a>(c: &a mut C, file: u64, off: u64) -> u64 {
+    if c.par_in_defaults != 0 {
+        c.par_armed = 0;
+        return 0;
+    }
     if host::env("GRAIL_BODY_SLICE").len() != 0 {
         return jobs::count();
     }
@@ -24901,6 +26211,73 @@ fn par_fork<a>(c: &a mut C, file: u64, off: u64, want: u64) -> u64 {
     c.par_on = 1;
     c.par_n = 0;
     die := host::env("GRAIL_TEST_BODY_WORKER_DIE").len() != 0;
+    if c.par_thr != 0 {
+        // Pre-sync read-only hash indexes so neither the main thread nor any worker mutates them
+        // while worker threads are active.
+        func_index_sync(&mut c);
+        fmod_sync(&mut c);
+        impl_index_sync(&mut c);
+        impl_param_index_sync(&mut c);
+        decl_index_sync(&mut c);
+        spec_index_sync(&mut c);
+        spec_tpl_sync(&mut c);
+        closure_index_sync(&mut c);
+        ct_done_index_sync(&mut c);
+        cur_file := c.file;
+        cur_slot := par_park_file(&mut c);
+        c.par_thr_ro = 1;
+        c.par_toks_owned = 0;
+        if cur_slot < c.file_cache_index.len() {
+            c.src = vec_borrow(&c.file_cache_src[cur_slot]);
+            c.toks = vec_borrow(&c.file_cache_toks[cur_slot]);
+            c.brace_match = vec_borrow(&c.file_cache_braces[cur_slot]);
+            c.file_loaded = cur_file + 1;
+        }
+        c.par_jobs = js;
+        for k in j - 1 {
+            mut out_addr := 0;
+            mut arg_addr := 0;
+            unsafe {
+                out_ptr := alloc(ParWorkerOut, 1);
+                out_addr = out_ptr.addr();
+                arg_ptr := alloc(ParWorkerArg, 1);
+                wc := par_worker_new(&c, k + 1, file, off);
+                arg_ptr.write(ParWorkerArg { c: wc, files: c.par_files, out_addr: out_addr, die: (die && (k == 0)).u64() });
+                arg_addr = arg_ptr.addr();
+                rec := thread_spawn_raw(|| {
+                    unsafe {
+                        mut arg := arg_addr.mut_ptr<ParWorkerArg>().read();
+                        arg_addr.mut_ptr<ParWorkerArg>().free();
+                        if arg.die != 0 {
+                            assert(false);
+                        }
+                        par_worker_entry(&mut arg.c, arg.files, arg.out_addr);
+                        par_worker_detach(&mut arg.c);
+                    }
+                });
+                words := rec.mut_ptr<u64>();
+                words.add(2).write(33554432);
+                why := host::thread_start(rec);
+                if why != 0 {
+                    mut arg := arg_addr.mut_ptr<ParWorkerArg>().read();
+                    arg_addr.mut_ptr<ParWorkerArg>().free();
+                    par_worker_detach(&mut arg.c);
+                    out_addr.mut_ptr<ParWorkerOut>().free();
+                    c.par_fail = 1;
+                    break;
+                }
+                c.par_recs.push(rec);
+                c.par_outs.push(out_addr);
+                c.par_thr_items.push(ParItem[]);
+                c.par_at.push(0);
+                c.par_read.push(0);
+            }
+        }
+        if c.par_fail != 0 {
+            par_fall_back(&mut c, "a body worker thread could not be started");
+        }
+        return 0;
+    }
     for k in j - 1 {
         pair := host::pipe();
         child := host::fork();
@@ -24945,6 +26322,37 @@ fn par_collect<a>(c: &a mut C, k: u64) {
     if c.par_read[k - 1] != 0 {
         return;
     }
+    if c.par_thr != 0 {
+        rec := c.par_recs[k - 1];
+        out_addr := c.par_outs[k - 1];
+        mut failed := 0;
+        mut out := ParWorkerOut { items: ParItem[], used: u8[][], ok: 0 };
+        unsafe {
+            failed = host::thread_wait(rec);
+            if failed != 0 {
+                host::thread_forget_failure(rec);
+            }
+            host::thread_release(rec);
+            if out_addr.mut_ptr<u64>().read() != 0 {
+                out = out_addr.mut_ptr<ParWorkerOut>().read();
+            }
+            out_addr.mut_ptr<ParWorkerOut>().free();
+        }
+        mut what := copy_bytes("collected-");
+        decimal(&mut what, k);
+        jobs::phase(what);
+        jobs::give(&mut c.par_jobs);
+        if (failed == 0) && (out.ok != 0) {
+            c.par_read[k - 1] = 1;
+            c.par_thr_items[k - 1] = out.items;
+            for ui in out.used.len() {
+                c.fn_used.push(out.used[ui].copy());
+            }
+        } else {
+            c.par_read[k - 1] = 2;
+        }
+        return;
+    }
     fd := c.par_fds[k - 1];
     mut data := u8[];
     while true {
@@ -24979,8 +26387,15 @@ fn par_collect<a>(c: &a mut C, k: u64) {
 // Every worker read and waited for, and the rest of the walk this process's.
 fn par_fall_back<a, b>(c: &a mut C, why: &b [u8]) {
     c.par_fail = 1;
-    for k in c.par_fds.len() {
-        par_collect(&mut c, k + 1);
+    if c.par_thr != 0 {
+        for k in c.par_recs.len() {
+            par_collect(&mut c, k + 1);
+        }
+        par_leave_ro(&mut c, 1);
+    } else {
+        for k in c.par_fds.len() {
+            par_collect(&mut c, k + 1);
+        }
     }
     mut line := copy_bytes("grail: ");
     push_bytes(&mut line, why);
@@ -24997,6 +26412,38 @@ fn par_unexpected<a, b>(c: &a mut C, why: &b [u8]) {
 // The next thing worker `owner` sent, which has to be for the body at `file`/`off`: its unit, with
 // `outcome` 1 (made) or 2 (from the store); no unit when it is not one, or the worker did not finish.
 fn par_take<a, b>(c: &a mut C, owner: u64, file: u64, off: u64, outcome: &b mut u64) -> fncache::Unit {
+    if c.par_thr != 0 {
+        if c.par_recs.len() < owner {
+            return fncache::none();
+        }
+        par_collect(&mut c, owner);
+        if c.par_read[owner - 1] != 1 {
+            par_fall_back(&mut c, "a body worker did not finish");
+            return fncache::none();
+        }
+        idx := c.par_at[owner - 1];
+        if c.par_thr_items[owner - 1].len() <= idx {
+            par_fall_back(&mut c, "a body worker sent too few bodies");
+            return fncache::none();
+        }
+        got_file := c.par_thr_items[owner - 1][idx].file;
+        got_off := c.par_thr_items[owner - 1][idx].off;
+        kind := c.par_thr_items[owner - 1][idx].kind;
+        c.par_at[owner - 1] = idx + 1;
+        if (got_file != file) || (got_off != off) {
+            par_fall_back(&mut c, "a body worker sent the bodies out of order");
+            return fncache::none();
+        }
+        if kind == 0 {
+            return fncache::none();
+        }
+        outcome.* = kind;
+        u := (&mut c.par_thr_items[owner - 1][idx].unit).replace(fncache::none());
+        if u.key.len() == 0 {
+            par_fall_back(&mut c, "a body worker sent an empty unit");
+        }
+        return u;
+    }
     if c.par_fds.len() < owner {
         return fncache::none();
     }
@@ -25027,7 +26474,31 @@ fn par_take<a, b>(c: &a mut C, owner: u64, file: u64, off: u64, outcome: &b mut 
     return u;
 }
 // A worker's account of one of its bodies: 0 not a unit, 1 a unit it made, 2 one from the store.
+fn par_record_move<a>(c: &a mut C, at_off: u64, kind: u64, u: fncache::Unit) {
+    if c.par_thr != 0 {
+        if kind == 0 {
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: 0, unit: fncache::none() });
+        } else if c.check_only != 0 {
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key, text: u8[], facts: u8[], regs: u.regs } });
+        } else {
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: u });
+        }
+        return;
+    }
+    par_record(&mut c, at_off, kind, &u);
+    return;
+}
 fn par_record<a, b>(c: &a mut C, at_off: u64, kind: u64, u: &b fncache::Unit) {
+    if c.par_thr != 0 {
+        if kind == 0 {
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: 0, unit: fncache::none() });
+        } else if c.check_only != 0 {
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.copy(), text: u8[], facts: u8[], regs: u.regs.copy() } });
+        } else {
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.copy(), text: u.text.copy(), facts: u.facts.copy(), regs: u.regs.copy() } });
+        }
+        return;
+    }
     iface_wv(&mut c.par_buf, c.file);
     iface_wv(&mut c.par_buf, at_off);
     iface_wv(&mut c.par_buf, kind);
@@ -25069,8 +26540,18 @@ fn par_end<a>(c: &a mut C) {
     if c.par_on == 0 {
         return;
     }
-    for k in c.par_fds.len() {
-        par_collect(&mut c, k + 1);
+    if c.par_thr != 0 {
+        for k in c.par_recs.len() {
+            par_collect(&mut c, k + 1);
+        }
+        par_leave_ro(&mut c, 0);
+        c.par_thr_items = ParItem[][];
+        c.par_recs = u64[];
+        c.par_outs = u64[];
+    } else {
+        for k in c.par_fds.len() {
+            par_collect(&mut c, k + 1);
+        }
     }
     jobs::give_all(&mut c.par_jobs);
     c.par_on = 0;
@@ -25977,12 +27458,37 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         at_off = c.toks[position].start;
     }
     if (c.par_on != 0) && (pass == 3) && (c.current_spec == 0) && (c.validating == 0) {
+        if (c.par_me != 0) && (c.par_thr != 0) && (c.par_started == 0) {
+            if (c.par_in_defaults == 0) && (c.file == c.par_start_file) && (at_off < c.par_start_off) {
+                llvm::facts_truncate(&mut c.facts, fact_mark);
+                skip_braces(&mut c);
+                return;
+            }
+            if (c.par_in_defaults == 0) && (c.file == c.par_start_file) && (at_off == c.par_start_off) {
+                c.par_started = 1;
+                part(&mut c, unit);
+                k := c.lunit;
+                if (k != 0) && (k <= c.fnext.len()) {
+                    c.fnext[k - 1] = c.fnext[k - 1] + 1;
+                }
+                llvm::facts_truncate(&mut c.facts, fact_mark);
+                skip_braces(&mut c);
+                return;
+            }
+            c.par_started = 1;
+        }
         n := c.par_n;
         c.par_n = n + 1;
         owner := par_owner(&c, c.file, at_off, n);
         if c.par_me != 0 {
             if owner != c.par_me {
                 if (c.par_rr == 0) && (c.par_me < owner) {
+                    if c.par_thr != 0 {
+                        c.par_done = 1;
+                        llvm::facts_truncate(&mut c.facts, fact_mark);
+                        skip_braces(&mut c);
+                        return;
+                    }
                     par_worker_finish(&mut c);
                 }
                 part(&mut c, unit);
@@ -25990,6 +27496,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                 if (k != 0) && (k <= c.fnext.len()) {
                     c.fnext[k - 1] = c.fnext[k - 1] + 1;
                 }
+                llvm::facts_truncate(&mut c.facts, fact_mark);
                 skip_braces(&mut c);
                 return;
             }
@@ -26038,7 +27545,10 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                         hit_name := fn_key_name.copy();
                         c.fn_used.push(hit_name.copy());
                         // Every unit the run applied - a store hit or a body worker's - goes into
-                        // the pack the run files.
+                        // the pack the run files (or unpacked store when worker threads skipped disk writes).
+                        if from_worker && (par_outcome == 1) && (c.fn_dir.len() != 0) && !fn_packed(&c) && (c.par_thr != 0) {
+                            fn_save_unit(&mut c, hit_name, &hit);
+                        }
                         fn_pack_keep(&mut c, hit_name, &hit);
                         hit_regs := hit.regs.copy();
                         dr_note(&mut c, position, end, hit_ord, unit, hit_name, hit_regs);
@@ -26521,22 +28031,28 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
             if c.fn_dir.len() != 0 {
                 // `produced.key` is this body's key (fn_key_text), so its name is the one taken above.
                 filed_name := fn_key_name.copy();
-                // A body worker files nothing when the run packs its units: it hands the unit to
-                // the parent, which keeps it.
-                if !(fn_packed(&c) && (c.par_me != 0)) {
+                // A body worker files nothing when the run packs its units or runs in-process
+                // threads: it hands the unit to the parent, which keeps it.
+                if !((fn_packed(&c) || (c.par_thr != 0)) && (c.par_me != 0)) {
                     fn_save_unit(&mut c, filed_name, &produced);
                 }
                 c.fn_used.push(filed_name);
                 c.fn_filed = c.fn_filed + 1;
             }
-            if par_mine != 0 {
-                par_record(&mut c, at_off, 1, &produced);
-                par_mine = 0;
-            }
             // A worker's own output is thrown away: what it made is the unit just recorded, and
             // taking the body back out to put it in again would be work for nothing.
             if c.par_me != 0 {
+                if par_mine != 0 {
+                    par_record_move(&mut c, at_off, 1, produced);
+                    par_mine = 0;
+                }
+                c.out.truncate(apply_mark);
+                llvm::facts_truncate(&mut c.facts, fact_mark);
                 return;
+            }
+            if par_mine != 0 {
+                par_record(&mut c, at_off, 1, &produced);
+                par_mine = 0;
             }
             c.out.truncate(apply_mark);
             llvm::facts_truncate(&mut c.facts, fact_mark);
@@ -26915,6 +28431,7 @@ fn interface_declaration<a>(c: &a mut C, pass: u64) {
         item.methods.push(index);
         item.defaults.push(default);
         item.default_files.push(here_file);
+        record_iface_method(&mut c, id, index);
     }
     c.self_type = NO_TYPE;
     return;
@@ -26931,6 +28448,9 @@ fn default_methods<a>(c: &a mut C, pass: u64) {
     saved_raw := c.raw;
     mut touched := false;
     for k in c.implementations.len() {
+        if c.par_done != 0 {
+            break;
+        }
         implementation := &c.implementations[k];
         contract := implementation.contract;
         ty := implementation.ty;
@@ -26945,6 +28465,9 @@ fn default_methods<a>(c: &a mut C, pass: u64) {
         files := copy_numbers(&interface.default_files);
         home := interface.module.copy();
         for j in expected.len() {
+            if c.par_done != 0 {
+                break;
+            }
             if (defaults.len() <= j) || (defaults[j] == 0) {
                 continue;
             }
@@ -27673,11 +29196,19 @@ fn generic_impl_key(id: u64) -> u64 {
     return 1000000000 + id;
 }
 fn impl_record<a>(c: &a mut C, owner: u64) -> u64 {
-    for i in c.impl_params.len() {
-        p := &c.impl_params[i];
-        if p.decl == owner {
+    impl_param_index_sync(&mut c);
+    if c.impl_param_slots.len() == 0 {
+        return 0;
+    }
+    key := u64_key(owner);
+    mask := c.impl_param_slots.len() - 1;
+    mut h := key & mask;
+    while c.impl_param_slots[h] != 0 {
+        i := c.impl_param_slots[h] - 1;
+        if (c.impl_param_keys[i] == key) && (c.impl_params[i].decl == owner) {
             return i + 1;
         }
+        h = (h + 1) & mask;
     }
     return 0;
 }
@@ -28054,6 +29585,9 @@ fn implementation<a>(c: &a mut C, pass: u64) {
     c.self_type = ty;
     expect(&mut c, "{");
     while !eat(&mut c, "}") {
+        if c.par_done != 0 {
+            break;
+        }
         // `type Item = u64;`: an associated type, before the methods that name it.
         if eat(&mut c, "type") {
             assoc_name := ident(&mut c);
@@ -30992,10 +32526,18 @@ fn run_tier<a, b, d, e>(c: &a mut C, module: &b [u8], text: &d [u8], key: &e [u8
 // static's record literal, `static ORIGIN: P = P { x: 1, y: 2 };`, is computed by the same probe.
 fn run_tier_typed<a, b, d, e>(c: &a mut C, module: &b [u8], text: &d [u8], key: &e [u8], known: u64) -> CTRes {
     if key.len() != 0 {
-        for i in c.ct_done.len() {
-            if same(c.ct_done[i].key, key) {
-                r := &c.ct_done[i].res;
-                return CTRes { ty: r.ty, value: r.value, text: r.text.copy() };
+        ct_done_index_sync(&mut c);
+        if c.ct_done_slots.len() != 0 {
+            hk := name_key("", key);
+            mask := c.ct_done_slots.len() - 1;
+            mut h := hk & mask;
+            while c.ct_done_slots[h] != 0 {
+                i := c.ct_done_slots[h] - 1;
+                if (c.ct_done_keys[i] == hk) && same(c.ct_done[i].key, key) {
+                    r := &c.ct_done[i].res;
+                    return CTRes { ty: r.ty, value: r.value, text: r.text.copy() };
+                }
+                h = (h + 1) & mask;
             }
         }
     }
@@ -34184,10 +35726,20 @@ fn interface_in_scope<a>(c: &a mut C, iface: u64) -> bool {
     return false;
 }
 fn add_import<a, b, d, e, f>(c: &a mut C, owner: &b [u8], local: &d [u8], m: &e [u8], n: &f [u8]) {
-    for i in c.imports.len() {
-        if (c.imports[i].file == c.file) && same(c.imports[i].local, local)
-            && same(c.imports[i].module, m) && same(c.imports[i].name, n) {
-            return;
+    key := import_key(c.file, local, m, n);
+    if c.import_slots.len() != 0 {
+        mask := c.import_slots.len() - 1;
+        mut h := key & mask;
+        while c.import_slots[h] != 0 {
+            i := c.import_slots[h] - 1;
+            if c.import_keys[i] == key {
+                imp := &c.imports[i];
+                if (imp.file == c.file) && same(imp.local, local)
+                    && same(imp.module, m) && same(imp.name, n) {
+                    return;
+                }
+            }
+            h = (h + 1) & mask;
         }
     }
     c.imports.push(Import {
@@ -34197,6 +35749,7 @@ fn add_import<a, b, d, e, f>(c: &a mut C, owner: &b [u8], local: &d [u8], m: &e 
         module: copy_bytes(m),
         name: copy_bytes(n)
     });
+    index_add(&mut c.import_slots, &mut c.import_keys, key);
     return;
 }
 fn add_mod_alias<a, b, d, e>(c: &a mut C, owner: &b [u8], alias: &d [u8], m: &e [u8]) {
@@ -34215,11 +35768,10 @@ fn add_mod_alias<a, b, d, e>(c: &a mut C, owner: &b [u8], alias: &d [u8], m: &e 
     return;
 }
 fn add_reexport<a, b, d, e, f>(c: &a mut C, m: &b [u8], name: &d [u8], tm: &e [u8], tn: &f [u8], public: u64) {
-    for i in c.reexports.len() {
-        if same(c.reexports[i].module, m) && same(c.reexports[i].name, name) {
-            return;
-        }
+    if find_reexport_direct(&c, m, name) != 0 {
+        return;
     }
+    key := name_key(m, name);
     c.reexports.push(Reexport {
         module: copy_bytes(m),
         name: copy_bytes(name),
@@ -34227,15 +35779,18 @@ fn add_reexport<a, b, d, e, f>(c: &a mut C, m: &b [u8], name: &d [u8], tm: &e [u
         target_name: copy_bytes(tn),
         public: public
     });
+    index_add(&mut c.reexport_slots, &mut c.reexport_keys, key);
     return;
 }
 fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
     here := module_copy(&mut c);
     m := ident(&mut c);
-    note_use(&mut c, here, m);
+    if pass != 3 {
+        note_use(&mut c, here, m);
+    }
     if same(m, "host") {
         c.host_optin = 1;
-        if !host_opted(&c, c.module) {
+        if (pass != 3) && !host_opted(&c, c.module) {
             c.host_modules.push(module_copy(&mut c));
         }
     }
@@ -34244,7 +35799,9 @@ fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
         if vis != 0 {
             fail(&mut c, "`pub use module as alias;` is not supported; re-export items with `pub use module::{Item, ...};`");
         }
-        add_mod_alias(&mut c, here, alias, m);
+        if pass != 3 {
+            add_mod_alias(&mut c, here, alias, m);
+        }
         expect(&mut c, ";");
         return;
     }
@@ -34260,7 +35817,9 @@ fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
                         if vis != 0 {
                             fail(&mut c, "`pub use module::{self as alias};` is not supported");
                         }
-                        add_mod_alias(&mut c, here, alias, m);
+                        if pass != 3 {
+                            add_mod_alias(&mut c, here, alias, m);
+                        }
                     } else if vis != 0 {
                         fail(&mut c, "`pub use module::{self};` cannot re-export a module");
                     }
@@ -34269,7 +35828,9 @@ fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
                     if eat(&mut c, "as") {
                         local = ident(&mut c);
                     }
-                    add_import(&mut c, here, local, m, item);
+                    if pass != 3 {
+                        add_import(&mut c, here, local, m, item);
+                    }
                     if (vis != 0) && (pass == 1) {
                         add_reexport(&mut c, here, local, m, item, vis);
                     }
@@ -34290,7 +35851,9 @@ fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
         if eat(&mut c, "as") {
             local = ident(&mut c);
         }
-        add_import(&mut c, here, local, m, n);
+        if pass != 3 {
+            add_import(&mut c, here, local, m, n);
+        }
         if (vis != 0) && (pass == 1) {
             add_reexport(&mut c, here, local, m, n, vis);
         }
@@ -34349,10 +35912,12 @@ fn toplevel<a>(c: &a mut C, pass: u64) {
     }
     c.module = m;
     c.host_optin = 0;
-    here := module_copy(&mut c);
-    here_path := input_path(&c, c.file);
-    register_mod_crate(&mut c, here, here_path, 0);
-    note_use(&mut c, here, here);
+    if pass != 3 {
+        here := module_copy(&mut c);
+        here_path := input_path(&c, c.file);
+        register_mod_crate(&mut c, here, here_path, 0);
+        note_use(&mut c, here, here);
+    }
     while true {
         saved_pos := c.pos;
         if eat(&mut c, "use") {
@@ -34369,7 +35934,7 @@ fn toplevel<a>(c: &a mut C, pass: u64) {
         }
         break;
     }
-    while kind(&mut c) != 0 {
+    while (kind(&mut c) != 0) && (c.par_done == 0) {
         toplevel_item(&mut c, pass);
     }
     if c.dr_tail.len() != 0 {
@@ -34396,7 +35961,7 @@ fn ref_strict_form<a>(c: &a mut C) -> u64 {
         // The mode is kept by module name, so a replayed body is compiled in the mode its module
         // asked for, wherever the replay happens.
         m := module_copy(&mut c);
-        if !ref_module_strict(&c, m) {
+        if (c.par_thr_ro == 0) && !ref_module_strict(&c, m) {
             c.strict_modules.push(m);
         }
         return 2;
@@ -35606,6 +37171,7 @@ fn dr_parse_tail<a>(c: &a mut C, pass: u64) {
     }
     toks := lexer::tokenize(c.src);
     c.toks = toks;
+    build_brace_match(&mut c);
     c.pos = before;
     while kind(&mut c) != 0 {
         toplevel_item(&mut c, pass);
@@ -36068,6 +37634,12 @@ fn fx_called<a>(c: &a mut C) {
 fn call_out<a, b>(c: &a mut C, callee: &b [u8]) {
     fx_edge(&mut c, callee, 0);
     fx_called(&mut c);
+    if c.quiet != 0 {
+        if (c.trap_next != 0) && same(callee, "rt_abort") {
+            c.trap_next = 0;
+        }
+        return;
+    }
     o(&mut c, "call ");
     if (c.trap_next != 0) && same(callee, "rt_abort") {
         c.trap_next = 0;
@@ -36086,6 +37658,9 @@ fn call_verified_out<a, b>(c: &a mut C, callee: &b [u8]) {
     push_bytes(&mut body, ".proved");
     fx_edge(&mut c, body, 8);
     fx_called(&mut c);
+    if c.quiet != 0 {
+        return;
+    }
     o(&mut c, "call ");
     o(&mut c, callee);
     c.out.push(10);
@@ -38393,9 +39968,8 @@ fn enum_frame<a>(c: &a mut C, tag: u64, payload: u64, ety: u64, pty: u64) -> u64
 // its value is the address of frame words, its drop frees nothing, and a holder that keeps it past
 // the statement boxes it.
 fn framed<a>(c: &a mut C, ty: u64) -> bool {
-    // An array is always frame storage (docs/design/fixed-arrays.md), whatever the switch says.
-    if is_array(&mut c, ty) {
-        return true;
+    if (c.raw == 0) && (ty < c.framable_memo.len()) && (c.framable_memo[ty] != 0) {
+        return c.framable_memo[ty] == 2;
     }
     return framable(&mut c, ty);
 }
@@ -43382,12 +44956,8 @@ fn iface_owned<a, b>(c: &a mut C, m: &b [u8]) -> bool {
 // True when this run instantiates that template, so its body has to be replayed here even if the
 // module that defines it is another object.
 fn instantiated<a>(c: &a mut C, template: u64) -> bool {
-    for i in c.specs.len() {
-        if c.specs[i].template == template {
-            return true;
-        }
-    }
-    return false;
+    spec_tpl_sync(&mut c);
+    return (template < c.spec_tpl_count.len()) && (c.spec_tpl_count[template] != 0);
 }
 fn type_args_for_spec<a>(c: &a mut C, index: u64) -> u64[] {
     spec := &c.specs[index];
@@ -44929,10 +46499,9 @@ fn closure_as_function<a>(c: &a mut C, v: Val, expected: u64) -> Val {
     mut index := 0;
     if env != 0 {
         d := ty_arg(&mut c, env);
-        for i in c.closures.len() {
-            if (c.closures[i].decl == d) && (c.closures[i].symbol.len() != 0) {
-                index = i + 1;
-            }
+        cidx := find_closure_by_decl(&mut c, d);
+        if (cidx != 0) && (c.closures[cidx - 1].symbol.len() != 0) {
+            index = cidx;
         }
     }
     if index == 0 {
@@ -45458,11 +47027,10 @@ fn closure_body_symbol<a>(c: &a mut C, ty: u64) -> u8[] {
         return u8[];
     }
     d := ty_arg(&mut c, env);
-    for i in c.closures.len() {
-        if (c.closures[i].decl == d) && (c.closures[i].symbol.len() != 0) {
-            symbol := c.closures[i].symbol.copy();
-            return mangle_name(&mut c, ".closure", symbol);
-        }
+    cidx := find_closure_by_decl(&mut c, d);
+    if (cidx != 0) && (c.closures[cidx - 1].symbol.len() != 0) {
+        symbol := c.closures[cidx - 1].symbol.copy();
+        return mangle_name(&mut c, ".closure", symbol);
     }
     return u8[];
 }
@@ -45477,11 +47045,10 @@ fn closure_captures_nothing<a>(c: &a mut C, ty: u64) -> bool {
         return false;
     }
     d := ty_arg(&mut c, env);
-    for i in c.closures.len() {
-        if (c.closures[i].decl == d) && (c.closures[i].symbol.len() != 0) {
-            // A recursive local function calls itself through the environment it is handed.
-            return (c.closures[i].captures.len() == 0) && (c.closures[i].self_name.len() == 0);
-        }
+    cidx := find_closure_by_decl(&mut c, d);
+    if (cidx != 0) && (c.closures[cidx - 1].symbol.len() != 0) {
+        // A recursive local function calls itself through the environment it is handed.
+        return (c.closures[cidx - 1].captures.len() == 0) && (c.closures[cidx - 1].self_name.len() == 0);
     }
     return false;
 }
@@ -64095,6 +65662,7 @@ fn compound_user_assignment<a>(c: &a mut C, op_pos: u64) {
         fail(&mut c, msg);
     }
     // `place = PRE;` over the place's own tokens, then the end of the stream again.
+    par_cow_toks(&mut c);
     first := c.toks.len();
     mut eof_at := first;
     if (first != 0) && (c.toks[first - 1].kind == 0) {
@@ -64153,6 +65721,7 @@ fn shift_assign_builtin<a>(c: &a mut C, start: u64, op_pos: u64) {
     count := expr_expected(&mut c, 0, NO_TYPE);
     expect(&mut c, ";");
     after := c.pos;
+    par_cow_toks(&mut c);
     first := c.toks.len();
     mut eof_at := first;
     if (first != 0) && (c.toks[first - 1].kind == 0) {
@@ -70207,6 +71776,9 @@ fn with_link_notes<a, b, d>(libs: &a u8[][], c_exports: &b u8[][], body: &d [u8]
     return out;
 }
 fn emit_drops<a>(c: &a mut C) {
+    if (c.check_only != 0) && (c.fx_any == 0) && (c.iface_emit.len() == 0) && (c.drop_generic == 0) {
+        return;
+    }
     saved_raw := c.raw.replace(0);
     // Drop helpers are not module code: they are this object's own helpers, so they get a part of
     // their own. A build made of several objects takes each module's code from exactly one object
@@ -70255,9 +71827,9 @@ fn emit_drops<a>(c: &a mut C) {
                     helper_sym := drop_symbol(&mut c, ty);
                     fx_helper(&mut c, helper_sym);
                     weak_def(&mut c);
-                    push_bytes(&mut c.out, helper_sym);
-                    c.out.push(10);
-                    push_bytes(&mut c.out, helper_sym);
+                    o(&mut c, helper_sym);
+                    o(&mut c, "\n");
+                    o(&mut c, helper_sym);
                     o(&mut c, ":\ntestq %rdi,%rdi\n");
                     jump(&mut c, "jz", done);
                     o(&mut c, "pushq %rbp\nmovq %rsp,%rbp\npushq %r12\npushq %r13\nmovq %rdi,%r12\n");
@@ -70272,9 +71844,9 @@ fn emit_drops<a>(c: &a mut C) {
                 helper_sym := drop_symbol(&mut c, ty);
                 fx_helper(&mut c, helper_sym);
                 weak_def(&mut c);
-                push_bytes(&mut c.out, helper_sym);
-                c.out.push(10);
-                push_bytes(&mut c.out, helper_sym);
+                o(&mut c, helper_sym);
+                o(&mut c, "\n");
+                o(&mut c, helper_sym);
                 o(&mut c, ":\ntestq %rdi,%rdi\n");
                 jump(&mut c, "jz", done);
                 o(
@@ -70456,9 +72028,9 @@ fn emit_drop_in_place<a, b>(c: &a mut C, ty: u64, hook: &b [u8]) {
     sym := drop_in_place_symbol(&mut c, ty);
     fx_helper(&mut c, sym);
     weak_def(&mut c);
-    push_bytes(&mut c.out, sym);
-    c.out.push(10);
-    push_bytes(&mut c.out, sym);
+    o(&mut c, sym);
+    o(&mut c, "\n");
+    o(&mut c, sym);
     o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\npushq %r12\npushq %r13\nmovq %rdi,%r12\n");
     if ty_kind(&mut c, ty) == 32 {
         // An array drops each element in place; its boxed helper calls this then frees the box.
@@ -70560,8 +72132,12 @@ fn drop_in_place_ref<a>(c: &a mut C, alias: u64) -> u8[] {
     alias := closure_record(&mut c, alias);
     // An alias (a bound type parameter) names the helper of the type it stands for.
     ty := base_type(&mut c, alias);
-    drop_ref_name(&mut c, ty);
-    return drop_in_place_symbol(&mut c, ty);
+    fn_reg_drop(&mut c, ty);
+    c.drop_refs.push(ty);
+    rec := c.fn_rec.replace(0);
+    name := drop_in_place_symbol(&mut c, ty);
+    c.fn_rec = rec;
+    return name;
 }
 fn emit_exit<a, b>(c: &a mut C, argument: &b [u8]) {
     if c.target == 4 {
@@ -73224,18 +74800,7 @@ fn iface_listed_fns<a, b>(items: &a IItem[], keep: &b u64[]) -> u64[] {
 // Records what the LLVM lowering defined each lifted body with, then writes this run's interfaces
 // (and the runtime's summary) again with it: they were written before lowering, which runs last.
 fn record_lifted_sigs<a, b>(c: &a mut C, names: &b u8[][], codes: &b u64[]) {
-    mut order := u64[];
-    for i in names.len() {
-        order.push(i);
-    }
-    // Insertion sort by name; a module's lifted bodies are a few thousand at most.
-    for i in 1..order.len() {
-        mut j := i;
-        while (j > 0) && bytes_less(names[order[j]], names[order[j - 1]]) {
-            order.swap(j, j - 1);
-            j -= 1;
-        }
-    }
+    order := iface_sorted(names);
     c.lifted_sig_names.clear();
     c.lifted_sig_codes.clear();
     for i in order.len() {
@@ -73304,8 +74869,9 @@ fn iface_facts_bytes<a, b, d>(c: &a mut C, m: &b [u8], listed: &d u64[]) -> u8[]
     // One entry per symbol, in symbol order: the order a read file's declarations come back in is
     // not the order the source declared them, and the bytes must not depend on either.
     mut parts := u8[][];
-    mut n := 0;
     mut seen := u8[][];
+    mut seen_slots := u64[];
+    mut seen_keys := u64[];
     for li in listed.len() {
         i := listed[li];
         if i >= c.funcs.len() {
@@ -73332,13 +74898,7 @@ fn iface_facts_bytes<a, b, d>(c: &a mut C, m: &b [u8], listed: &d u64[]) -> u8[]
             p = c.fx_own_panic[kk];
             bl = c.fx_own_block[kk];
         }
-        mut dup := 0;
-        for j in seen.len() {
-            if same(seen[j], sym) {
-                dup = 1;
-            }
-        }
-        if dup != 0 {
+        if names_find(&mut seen_slots, &mut seen_keys, &seen, sym) != 0 {
             continue;
         }
         seen.push(sym.copy());
@@ -73368,46 +74928,18 @@ fn iface_facts_bytes<a, b, d>(c: &a mut C, m: &b [u8], listed: &d u64[]) -> u8[]
             bt = c.fx_syms[c.fx_block_thru[kk] - 1].copy();
         }
         iface_ws(&mut entries, bt);
-        // Insertion by symbol: `seen` and `parts` stay in step.
-        mut j := parts.len();
         parts.push(entries);
-        while (j > 0) && bytes_less(seen[seen.len() - 1], fx_sym_of_part(&parts[j - 1])) {
-            parts.swap(j, j - 1);
-            j -= 1;
-        }
-        n += 1;
     }
-    if n == 0 {
+    if parts.len() == 0 {
         return u8[];
     }
+    order := iface_sorted(&seen);
     mut body := u8[];
-    iface_wv(&mut body, n);
-    for i in parts.len() {
-        push_bytes(&mut body, parts[i]);
+    iface_wv(&mut body, parts.len());
+    for i in order.len() {
+        push_bytes(&mut body, parts[order[i]]);
     }
     return body;
-}
-// The symbol an encoded summary entry starts with.
-fn fx_sym_of_part<a>(part: &a u8[]) -> u8[] {
-    mut at := 0;
-    mut len := 0;
-    mut scale := 1;
-    mut more := 1;
-    while (more != 0) && (at < part.len()) {
-        b := part[at].u64();
-        at += 1;
-        len = len + (b & 127) * scale;
-        if (b & 128) == 0 {
-            more = 0;
-        } else {
-            scale = scale * 128;
-        }
-    }
-    mut out := u8[];
-    for i in len {
-        out.push(part[at + i]);
-    }
-    return out;
 }
 // Byte-wise order: `a` before `b`.
 fn bytes_less<a, b>(x: &a [u8], y: &b [u8]) -> bool {
@@ -74408,6 +75940,7 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
             item.defaults.push(0);
         }
         item.default_files.push(dfile);
+        record_iface_method(&mut c, contract, index);
     }
     return;
 }
@@ -75258,6 +76791,7 @@ fn iface_decode<a, b>(c: &a mut C, path: &a [u8], bytes: &a [u8], source_path: &
         register_mod_crate(&mut c, module, head.source, head.std);
         c.iface_loaded.push(module.copy());
         c.iface_loaded_path.push(path.copy());
+        c.iface_loaded_bytes.push(p.data.replace(u8[]));
         c
             .iface_list
             .push(
@@ -76952,6 +78486,8 @@ pub fn main() -> u64 {
         file_cache_index: u64[],
         file_cache_src: u8[][],
         file_cache_toks: lexer::Token[][],
+        file_cache_braces: u64[][],
+        brace_match: u64[],
         fmod_slots: u64[],
         fmod_keys: u64[],
         fmod_names: u8[][],
@@ -76967,6 +78503,27 @@ pub fn main() -> u64 {
         decl_keys: u64[],
         spec_slots: u64[],
         spec_keys: u64[],
+        spec_tpls: u64[],
+        spec_tpl_count: u64[],
+        iface_slots: u64[],
+        iface_keys: u64[],
+        reexport_slots: u64[],
+        reexport_keys: u64[],
+        impl_param_slots: u64[],
+        impl_param_keys: u64[],
+        impl_by_contract: u64[][],
+        impl_has_generic: u64[],
+        impl_exact_slots: u64[],
+        impl_exact_keys: u64[],
+        impl_indexed: 0,
+        method_iface: u64[],
+        closure_by_decl: u64[],
+        closure_decls: u64[],
+        closure_prev: u64[],
+        import_slots: u64[],
+        import_keys: u64[],
+        ct_done_slots: u64[],
+        ct_done_keys: u64[],
         ty_slots: u64[],
         ty_keys: u64[],
         caps_stamp: u64[],
@@ -77260,6 +78817,7 @@ pub fn main() -> u64 {
         iface_list: IModule[],
         iface_loaded: u8[][],
         iface_loaded_path: u8[][],
+        iface_loaded_bytes: u8[][],
         mod_roots: u8[][],
         mod_names: u8[][],
         mod_files: u8[][],
@@ -77350,6 +78908,19 @@ pub fn main() -> u64 {
         par_fail: 0,
         par_jobs: jobs::none(),
         par_hits: 0,
+        par_thr: 0,
+        par_thr_ro: 0,
+        par_toks_owned: 0,
+        par_done: 0,
+        par_files: 0,
+        par_start_file: 0,
+        par_start_off: 0,
+        par_started: 0,
+        par_in_defaults: 0,
+        par_recs: u64[],
+        par_outs: u64[],
+        par_items: ParItem[],
+        par_thr_items: ParItem[][],
         plan_at: u64[],
         reg_slots: u64[],
         reg_keys: u64[],
@@ -78065,7 +79636,9 @@ pub fn main() -> u64 {
             }
         }
         if pass == 2 {
+            c.par_in_defaults = 1;
             default_methods(&mut c, 3);
+            c.par_in_defaults = 0;
             if c.par_me != 0 {
                 par_worker_finish(&mut c);
             }
@@ -78080,8 +79653,14 @@ pub fn main() -> u64 {
         // when its names were registered.
         if (pass == 0) && (c.iface_verify == 0) {
             for k in c.iface_loaded.len() {
-                iface_load(&mut c, c.iface_loaded_path[k].copy(), "", 2);
+                old_vouched := c.iface_vouched.replace(1);
+                mut rt := u8[];
+                p_path := c.iface_loaded_path[k].copy();
+                p_bytes := (&mut c.iface_loaded_bytes[k]).replace(u8[]);
+                iface_decode(&mut c, p_path, p_bytes, "", 2, &mut rt);
+                c.iface_vouched = old_vouched;
             }
+            c.iface_loaded_bytes = u8[][];
             fx_read_runtime_facts(&mut c);
         }
         if pass == 1 {
