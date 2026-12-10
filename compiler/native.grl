@@ -498,7 +498,9 @@ struct DebugVar {
     line: u64,
     param: u64,
     // The variable's full DWARF type: an index into c.debug_types.
-    ty: u64
+    ty: u64,
+    // The compiler's interned type id, so parallel `--debug` workers can replay into parent's debug_types.
+    cty: u64
 }
 // One DWARF type of the program's debug information:
 //   kind 0 base type (enc, size)
@@ -627,6 +629,8 @@ struct C {
     plat: u64,
     // Emit .file/.loc DWARF line info (Linux x86-64 native output only).
     debug: u64,
+    // Fast dev mode (`--fast` / `-O0`): skip the text optimiser and site table without DWARF overhead.
+    fast: u64,
     // Line tables and function ranges in an optimised build (the default where DWARF or CodeView is
     // written): the line pass in site_table derives them from the statement markers that went
     // through the optimiser. `no_debug_info` is `--no-debug-info`.
@@ -710,6 +714,7 @@ struct C {
     fn_text_at: u64,
     debug_funcs: DebugFunc[],
     debug_vars: DebugVar[],
+    debug_type_idx: u64[],
     debug_types: DebugType[],
     arg_offset: u64,
     overflow: u64,
@@ -1544,6 +1549,18 @@ struct C {
     // excluded in this run (`fn_why`, printed with the run's account).
     fn_uses: u64[],
     fn_why: u64[],
+    fn_closures: u64,
+    fn_closure_decls: u64,
+    fn_closure_mark: u64,
+    fn_spell_closures: u64,
+    fn_replay_decls: u64[],
+    // Per-function dependency surface (replaces whole-module c.fn_surface in fn_key):
+    fn_base_surface: u8[],
+    fn_decl_hash: u64[],
+    fn_sym_keys: u8[][],
+    fn_sym_vals: u64[],
+    fn_sym_idx: u64[],
+    fn_dep_ready: u64,
     // Sources that came from the command line with a `@derive` expansion appended to them
     // (docs/design/derives.md). The expansion is part of the file from the pass that can see the
     // declaration's fields, and every later load has to return the same bytes: a generic body is
@@ -1957,7 +1974,7 @@ fn unit_prefix<a>(name: &a [u8]) -> u8[] {
 // 1 when the optimizer runs, so emission units are named in the stream it reads. `--debug` and the
 // other backends read the stream untouched, so they get no marker and no label namespace.
 fn unit_markers<a>(c: &a C) -> u64 {
-    if (c.debug != 0) || (c.backend != 0) {
+    if (c.debug != 0) || (c.fast != 0) || (c.backend != 0) {
         return 0;
     }
     return 1;
@@ -2289,35 +2306,40 @@ fn contains_text<a, b>(text: &a [u8], needle: &b [u8]) -> bool {
 // source location after every `.popsection`. This keeps the first statement of a function on the
 // line table even when it starts by pushing a string literal.
 fn debug_locs<a>(text: &a [u8]) -> u8[] {
+    n := text.len();
     mut out := u8[];
-    mut loc := u8[];
-    mut line := u8[];
-    for i in text.len() {
-        b := text[i];
-        line.push(b);
-        if b == 10 {
-            if starts_with(line, ".loc ") || starts_with(line, ".cv_loc ") {
-                mut fresh := u8[];
-                for k in line.len() {
-                    fresh.push(line[k]);
-                }
-                loc = fresh;
-            }
-            for k in line.len() {
-                out.push(line[k]);
-            }
-            if contains_text(line, ".popsection") {
-                for k in loc.len() {
-                    out.push(loc[k]);
-                }
-            }
-            line = u8[];
+    mut loc_s := 0;
+    mut loc_e := 0;
+    mut chunk := 0;
+    mut a := 0;
+    while a < n {
+        mut e := a;
+        while (e < n) && (text[e] != 10) {
+            e += 1;
         }
+        mut next := e;
+        if next < n {
+            next += 1;
+        }
+        len := e - a;
+        if (5 <= len) && (text[a] == 46) {
+            b1 := text[a + 1];
+            if (b1 == 108) && (text[a + 2] == 111) && (text[a + 3] == 99) && (text[a + 4] == 32) {
+                loc_s = a;
+                loc_e = next;
+            } else if (b1 == 99) && (8 <= len) && (text[a + 2] == 118) && (text[a + 3] == 95) && (text[a + 4] == 108) && (text[a + 5] == 111) && (text[a + 6] == 99) && (text[a + 7] == 32) {
+                loc_s = a;
+                loc_e = next;
+            } else if (b1 == 112) && (11 <= len) && (loc_s < loc_e) && (text[a + 2] == 111) && (text[a + 3] == 112) && (text[a + 4] == 115) && (text[a + 5] == 101) && (text[a + 6] == 99) && (text[a + 7] == 116) && (text[a + 8] == 105) && (text[a + 9] == 111) && (text[a + 10] == 110) {
+                out.append(text[chunk.. next]);
+                out.append(text[loc_s.. loc_e]);
+                chunk = next;
+            }
+        }
+        a = next;
     }
-    if line.len() != 0 {
-        for k in line.len() {
-            out.push(line[k]);
-        }
+    if chunk < n {
+        out.append(text[chunk.. n]);
     }
     return out;
 }
@@ -2490,15 +2512,51 @@ fn debug_type_size<a>(c: &a mut C, ty: u64) -> u64 {
 // record is a pointer to its fields, one 8-byte word each; an extern "C" record is a pointer to its C
 // layout, embedded records inline. A record that mentions itself is entered before its members, so
 // the recursion ends. `c_layout` 1 describes a field of a C record (its C size, not a word).
-fn debug_type_add<a>(c: &a mut C, t: DebugType) -> u64 {
-    for i in c.debug_types.len() {
-        e := &c.debug_types[i];
-        if same(e.name, t.name) && (e.kind == t.kind) && (e.size == t.size) {
-            return i;
-        }
+fn debug_type_hash<a>(name: &a [u8], kind: u64, size: u64) -> u64 {
+    return fn_mix(fn_mix(fn_hash_u64(name), kind), size);
+}
+fn debug_type_rehash<a>(c: &a mut C, cap: u64) {
+    mut idx := u64[];
+    for i in cap {
+        idx.push(0);
     }
-    c.debug_types.push(t);
-    return c.debug_types.len() - 1;
+    mask := cap - 1;
+    for i in c.debug_types.len() {
+        h := debug_type_hash(&c.debug_types[i].name, c.debug_types[i].kind, c.debug_types[i].size);
+        mut slot := h & mask;
+        while idx[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        idx[slot] = i + 1;
+    }
+    c.debug_type_idx = idx;
+    return;
+}
+fn debug_type_add<a>(c: &a mut C, t: DebugType) -> u64 {
+    if (c.debug_type_idx.len() == 0) || ((c.debug_types.len() + 1) * 2 >= c.debug_type_idx.len()) {
+        mut cap := c.debug_type_idx.len() * 2;
+        if cap < 64 {
+            cap = 64;
+        }
+        debug_type_rehash(&mut c, cap);
+    }
+    mask := c.debug_type_idx.len() - 1;
+    mut slot := debug_type_hash(&t.name, t.kind, t.size) & mask;
+    while true {
+        cur := c.debug_type_idx[slot];
+        if cur == 0 {
+            id := c.debug_types.len();
+            c.debug_types.push(t);
+            c.debug_type_idx[slot] = id + 1;
+            return id;
+        }
+        e := &c.debug_types[cur - 1];
+        if same(e.name, t.name) && (e.kind == t.kind) && (e.size == t.size) {
+            return cur - 1;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return 0;
 }
 fn debug_base<a, b>(c: &a mut C, name: &b [u8], enc: u64, size: u64) -> u64 {
     return debug_type_add(&mut c, DebugType { name: copy_bytes(name), kind: 0, enc: enc, size: size, pointee: 0, members: DebugMember[] });
@@ -2706,7 +2764,8 @@ fn record_debug_func<a, b, d>(c: &a mut C, name: &b [u8], module: &d [u8], site:
                 slot: l.slot,
                 line: l.line,
                 param: l.param,
-                ty: l.ty
+                ty: l.ty,
+                cty: l.cty
             }
         );
     }
@@ -3231,7 +3290,7 @@ fn debug_sections<a, b>(c: &a C, funcs: &DebugFunc[], entry: &b [u8]) -> u8[] {
 // be removed. Not on macOS, which has no section to bracket. Windows puts the table in grouped PE
 // sections (site_table) instead of the `grail_sites` section an ELF linker brackets for us.
 fn site_table_on<a>(c: &a C) -> bool {
-    return (c.plat == 0) && (c.backend == 0) && (c.debug == 0) && (c.split == 0) && (c.no_sites == 0);
+    return (c.plat == 0) && (c.backend == 0) && (c.debug == 0) && (c.fast == 0) && (c.split == 0) && (c.no_sites == 0);
 }
 // A release (LLVM) build of a Linux target records statement positions too: no table is built from
 // them (the lifted code's addresses are clang's), but site_resolve turns them into `.gsite` lines the
@@ -5051,6 +5110,7 @@ fn scope_begin<a>(c: &a mut C) {
     c.fscope = f;
     c.label = 1;
     c.ref_next = 0;
+    c.fn_closures = 0;
     return;
 }
 // The function ends: the unit's own counters are current again.
@@ -9200,9 +9260,7 @@ fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
             cidx := find_closure_by_decl(&mut c, arg);
             if cidx != 0 {
                 out.push(64);
-                decimal(&mut out, c.closures[cidx - 1].file);
-                out.push(58);
-                decimal(&mut out, c.closures[cidx - 1].start);
+                push_bytes(&mut out, c.closures[cidx - 1].symbol);
             }
             for i in count {
                 field_ty := c.fields[first + i].ty;
@@ -22253,7 +22311,8 @@ fn bind<a>(c: &a mut C, name: u8[], ty: u64, id: u64, mutable: u64) {
                     slot: id,
                     line: line,
                     param: 0,
-                    ty: debug_type_of(&mut c, ty, 0)
+                    ty: debug_type_of(&mut c, ty, 0),
+                    cty: ty
                 }
             );
     }
@@ -24140,7 +24199,7 @@ fn fn_on<a>(c: &a C) -> bool {
     // fn_facts_encode/restore preserves every LLVM fact and fn_flags_now hashes --backend=llvm).
     // A debug build inspects the whole stream for line tables, and the PE/Mach-O writers rewrite it
     // after selection; the ARM and RISC-V selection is not what this cache was measured on.
-    if (c.plat != 0) || (c.target != 0) || (c.debug != 0) || (c.emit_ir != 0) {
+    if (c.plat != 0) || (c.target != 0) || (c.emit_ir != 0) {
         return false;
     }
     // `--export` counts the definitions that matched it, and a replayed body is one it never sees.
@@ -24237,9 +24296,9 @@ fn fn_use<a>(c: &a mut C, rule: u64) {
 // Where every rule stands; a body is a unit when none of them moved while it was emitted.
 fn fn_marks<a>(c: &a C) -> u64[] {
     mut m := c.fn_uses.copy();
-    m[FN_CLOSURE] = c.closures.len();
+    m[FN_CLOSURE] = 0;
     m[FN_CONSTANT] = c.constants.len();
-    m[FN_DECLARATION] = c.decls.len();
+    m[FN_DECLARATION] = c.decls.len() - c.fn_closure_decls;
     // An effect record is not here any more: a unit carries its body's (fx_unit_record).
     m[FN_EFFECT] = 0;
     return m;
@@ -24250,10 +24309,12 @@ fn fn_spell<a>(c: &a mut C, out: &a mut u8[], ty: u64) -> bool {
     mut deps := u64[];
     old_lenient := c.spell_lenient.replace(1);
     old_failed := c.spell_failed.replace(0);
+    old_sc := c.fn_spell_closures.replace(1);
     iface_w_type(&mut c, &mut out, &mut deps, ty);
     failed := c.spell_failed;
     c.spell_lenient = old_lenient;
     c.spell_failed = old_failed;
+    c.fn_spell_closures = old_sc;
     return failed == 0;
 }
 // The body names type `ty`'s drop helper: registration `1 <type>`.
@@ -24271,15 +24332,22 @@ fn fn_reg_drop<a>(c: &a mut C, ty: u64) {
     c.fn_reg_types.push(ty);
     return;
 }
-// The body asks for `template` instantiated at `map`: registration `2 <template> <n> <type>...`.
-// The template is its index in the function table, which the declaration surface in the key fixes.
+// The body asks for `template` instantiated at `map`: registration `2 <mod> <name> <n> <type>...`.
+// Naming the template by `(module, name)` keeps registrations independent of `c.funcs` indices.
 fn fn_reg_spec<a, b>(c: &a mut C, template: u64, map: &b u64[]) {
     if c.fn_rec == 0 {
         return;
     }
+    tmod := c.funcs[template].module.copy();
+    tname := c.funcs[template].name.copy();
+    if find_func_direct(&mut c, tmod, tname) != template + 1 {
+        fn_use(&mut c, FN_UNSPELLED);
+        return;
+    }
     mut rec := u8[];
     rec.push(2);
-    iface_wv(&mut rec, template);
+    iface_ws(&mut rec, tmod);
+    iface_ws(&mut rec, tname);
     iface_wv(&mut rec, map.len());
     for i in map.len() {
         if !fn_spell(&mut c, &mut rec, map[i]) {
@@ -24293,14 +24361,150 @@ fn fn_reg_spec<a, b>(c: &a mut C, template: u64, map: &b u64[]) {
     }
     return;
 }
+// A closure created by a body, recorded inside its unit (kind 6) and replayed into `c.closures`
+// by `fn_apply` so `emit_closures` emits the identical closure body on a cache hit or worker unit.
+struct FnClosure {
+    decl: u64,
+    start_delta: u64,
+    module: u8[],
+    captures: u8[][],
+    names: u8[][],
+    params: u64[],
+    ret: u64,
+    symbol: u8[],
+    regions: u64,
+    self_name: u8[],
+    thin: u64,
+    written: u64[],
+    unit: u8[],
+    mode: u64,
+    entry_eq: u64
+}
 // One registration, read back: `kind` 1 names the drop helper of `types[0]`, 2 asks for `template`
-// at `types`.
+// at `types`, 3 is an effect record, 4/5 are adapters, 6 is a closure descriptor, 7 is a DebugFunc.
 struct FnReg {
     kind: u64,
     template: u64,
     types: u64[],
     // Kind 3: the body's effect record (fx_unit_record), replayed by fx_unit_replay.
-    data: u8[]
+    data: u8[],
+    // Kind 6: the closure descriptor replayed into `c.closures`.
+    closures: FnClosure[],
+    // Kind 7: the debug function record replayed into `c.debug_funcs`.
+    debug: DebugFunc[]
+}
+fn fn_debug_encode<a, b>(c: &a mut C, df_idx: u64, ok: &b mut u64) -> u8[] {
+    mut out := u8[];
+    df := &c.debug_funcs[df_idx];
+    dname := df.name.copy();
+    dmod := df.module.copy();
+    dfile := df.file;
+    dline := df.line;
+    dparams := df.params;
+    dlink := df.link.copy();
+    dlo := df.lo.copy();
+    dhi := df.hi.copy();
+    nv := df.vars.len();
+    mut vnames := u8[][];
+    mut vslots := u64[];
+    mut vlines := u64[];
+    mut vparams := u64[];
+    mut vctys := u64[];
+    for j in nv {
+        v := &df.vars[j];
+        vnames.push(v.name.copy());
+        vslots.push(v.slot);
+        vlines.push(v.line);
+        vparams.push(v.param);
+        vctys.push(v.cty);
+    }
+    out.push(7);
+    iface_ws(&mut out, dname);
+    iface_ws(&mut out, dmod);
+    iface_wv(&mut out, dfile);
+    iface_wv(&mut out, dline);
+    iface_wv(&mut out, dparams);
+    iface_ws(&mut out, dlink);
+    iface_ws(&mut out, dlo);
+    iface_ws(&mut out, dhi);
+    iface_wv(&mut out, nv);
+    for j in nv {
+        iface_ws(&mut out, vnames[j]);
+        iface_wv(&mut out, vslots[j]);
+        iface_wv(&mut out, vlines[j]);
+        iface_wv(&mut out, vparams[j]);
+        if !fn_spell(&mut c, &mut out, vctys[j]) {
+            ok.* = 0;
+            return u8[];
+        }
+    }
+    return out;
+}
+fn fn_closure_encode<a, b>(c: &a mut C, from: u64, at: u64, ok: &b mut u64) -> u8[] {
+    mut out := u8[];
+    mut i := from;
+    while i < c.closures.len() {
+        cl := &c.closures[i];
+        if (cl.file != c.file) || (cl.start < at) || (cl.body_file != c.file) || (cl.body_pos != at + 1) || (cl.spec != 0) || (cl.weak != 0) || (cl.tnames.len() != 0) || (cl.bindings.len() != 0) {
+            ok.* = 0;
+            return u8[];
+        }
+        cl_decl := cl.decl;
+        start_delta := cl.start - at;
+        cl_module := cl.module.copy();
+        cl_symbol := cl.symbol.copy();
+        cl_unit := cl.unit.copy();
+        cl_self := cl.self_name.copy();
+        cl_regions := cl.regions;
+        cl_thin := cl.thin;
+        cl_mode := cl.mode;
+        cl_entry_eq := cl.entry_eq;
+        cl_ret := cl.ret;
+        cl_names := copy_names(&cl.names);
+        cl_params := copy_numbers(&cl.params);
+        cl_captures := copy_names(&cl.captures);
+        cl_written := copy_numbers(&cl.written);
+        decl_name := c.decls[cl_decl].name.copy();
+        first := c.decls[cl_decl].first;
+        mut cap_tys := u64[];
+        for j in cl_captures.len() {
+            cap_tys.push(c.fields[first + 2 + j].ty);
+        }
+        out.push(6);
+        iface_wv(&mut out, start_delta);
+        iface_ws(&mut out, cl_module);
+        iface_ws(&mut out, cl_symbol);
+        iface_ws(&mut out, cl_unit);
+        iface_ws(&mut out, cl_self);
+        iface_ws(&mut out, decl_name);
+        iface_wv(&mut out, cl_regions);
+        iface_wv(&mut out, cl_thin);
+        iface_wv(&mut out, cl_mode);
+        iface_wv(&mut out, cl_entry_eq);
+        if !fn_spell(&mut c, &mut out, cl_ret) {
+            ok.* = 0;
+            return u8[];
+        }
+        iface_wv(&mut out, cl_params.len());
+        for j in cl_params.len() {
+            iface_ws(&mut out, cl_names[j]);
+            if !fn_spell(&mut c, &mut out, cl_params[j]) {
+                ok.* = 0;
+                return u8[];
+            }
+        }
+        iface_wv(&mut out, cl_captures.len());
+        for j in cl_captures.len() {
+            iface_ws(&mut out, cl_captures[j]);
+            iface_wv(&mut out, cl_written[j]);
+            if !fn_spell(&mut c, &mut out, cap_tys[j]) {
+                ok.* = 0;
+                return u8[];
+            }
+        }
+        i += 1;
+    }
+    return out;
 }
 // The registrations of a unit, with every type interned in this run. `ok` goes to 0 when a record is
 // not one this compiler writes, and then nothing of the unit may be applied.
@@ -24309,7 +24513,10 @@ fn fn_regs_read<a, b, d>(c: &a mut C, data: &b [u8], ok: &d mut u64) -> FnReg[] 
     if data.len() == 0 {
         return out;
     }
-    return fn_regs_decode(&mut c, data, ok);
+    saved_rd := c.fn_replay_decls.replace(u64[]);
+    out = fn_regs_decode(&mut c, data, ok);
+    c.fn_replay_decls = saved_rd;
+    return out;
 }
 fn fn_regs_decode<a, b, d>(c: &a mut C, data: &b [u8], ok: &d mut u64) -> FnReg[] {
     mut out := FnReg[];
@@ -24318,26 +24525,154 @@ fn fn_regs_decode<a, b, d>(c: &a mut C, data: &b [u8], ok: &d mut u64) -> FnReg[
         kind := iface_r1(&mut p);
         if kind == 1 {
             ty := fn_reg_type(&mut p, &mut c);
-            out.push(FnReg { kind: 1, template: 0, types: u64[ty], data: u8[] });
+            out.push(FnReg { kind: 1, template: 0, types: u64[ty], data: u8[], closures: FnClosure[], debug: DebugFunc[] });
         } else if kind == 2 {
-            template := iface_rv(&mut p);
+            tmod := iface_rs(&mut p);
+            tname := iface_rs(&mut p);
+            found := find_func_direct(&mut c, tmod, tname);
             n := iface_rv(&mut p);
-            if (c.funcs.len() <= template) || (p.stop < n) {
+            if (found == 0) || (p.stop < n) {
                 ok.* = 0;
                 return out;
             }
+            template := found - 1;
             mut types := u64[];
             for i in n {
                 types.push(fn_reg_type(&mut p, &mut c));
             }
-            out.push(FnReg { kind: 2, template: template, types: types, data: u8[] });
+            out.push(FnReg { kind: 2, template: template, types: types, data: u8[], closures: FnClosure[], debug: DebugFunc[] });
         } else if kind == 3 {
             data := iface_rs(&mut p);
-            out.push(FnReg { kind: 3, template: 0, types: u64[], data: data });
+            out.push(FnReg { kind: 3, template: 0, types: u64[], data: data, closures: FnClosure[], debug: DebugFunc[] });
         } else if (kind == 4) || (kind == 5) {
             // A result adapter (4) or a zip adapter (5) the body names: its shape code.
             code := iface_rv(&mut p);
-            out.push(FnReg { kind: kind, template: code, types: u64[], data: u8[] });
+            out.push(FnReg { kind: kind, template: code, types: u64[], data: u8[], closures: FnClosure[], debug: DebugFunc[] });
+        } else if kind == 6 {
+            start_delta := iface_rv(&mut p);
+            cl_module := iface_rs(&mut p);
+            cl_symbol := iface_rs(&mut p);
+            cl_unit := iface_rs(&mut p);
+            cl_self := iface_rs(&mut p);
+            decl_name := iface_rs(&mut p);
+            cl_regions := iface_rv(&mut p);
+            cl_thin := iface_rv(&mut p);
+            cl_mode := iface_rv(&mut p);
+            cl_entry_eq := iface_rv(&mut p);
+            cl_ret := fn_reg_type(&mut p, &mut c);
+            np := iface_rv(&mut p);
+            if p.stop < np {
+                ok.* = 0;
+                return out;
+            }
+            mut cl_names := u8[][];
+            mut cl_params := u64[];
+            for j in np {
+                cl_names.push(iface_rs(&mut p));
+                cl_params.push(fn_reg_type(&mut p, &mut c));
+            }
+            nc := iface_rv(&mut p);
+            if p.stop < nc {
+                ok.* = 0;
+                return out;
+            }
+            mut cl_captures := u8[][];
+            mut cl_written := u64[];
+            mut cap_tys := u64[];
+            for j in nc {
+                cl_captures.push(iface_rs(&mut p));
+                cl_written.push(iface_rv(&mut p));
+                cap_tys.push(fn_reg_type(&mut p, &mut c));
+            }
+            first := c.fields.len();
+            c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            for j in nc {
+                c.fields.push(Field { name: cl_captures[j].copy(), ty: cap_tys[j], pred: no_pred(), dflt: no_pred(), vis: 0 });
+            }
+            c
+                .decls
+                .push(
+                    Decl {
+                        public: 1,
+                        module: copy_bytes(".closure"),
+                        name: decl_name, declared_at: u8[],
+                        is_enum: 0, is_error: 0,
+                        opaque: 0,
+                        transfer: 0,
+                        share: 0,
+                        c_layout: 0,
+                        first: first,
+                        count: 2 + nc,
+                        drop: 0,
+                        is_move: 0,
+                        repr: NO_TYPE,
+                        discs: u64[],
+                        dense: 0,
+                        is_distinct: 0,
+                        regions: 0,
+                        types: 0,
+                        success: 0,
+                        bounds: u64[],
+                        constraints: u64[][],
+                    }
+                );
+            decl := c.decls.len() - 1;
+            c.fn_closure_decls = c.fn_closure_decls + 1;
+            c.fn_replay_decls.push(decl);
+            fc := FnClosure {
+                decl: decl,
+                start_delta: start_delta,
+                module: cl_module,
+                captures: cl_captures,
+                names: cl_names,
+                params: cl_params,
+                ret: cl_ret,
+                symbol: cl_symbol,
+                regions: cl_regions,
+                self_name: cl_self,
+                thin: cl_thin,
+                written: cl_written,
+                unit: cl_unit,
+                mode: cl_mode,
+                entry_eq: cl_entry_eq
+            };
+            out.push(FnReg { kind: 6, template: 0, types: u64[], data: u8[], closures: FnClosure[fc], debug: DebugFunc[] });
+        } else if kind == 7 {
+            dname := iface_rs(&mut p);
+            dmod := iface_rs(&mut p);
+            dfile := iface_rv(&mut p);
+            dline := iface_rv(&mut p);
+            dparams := iface_rv(&mut p);
+            dlink := iface_rs(&mut p);
+            dlo := iface_rs(&mut p);
+            dhi := iface_rs(&mut p);
+            nv := iface_rv(&mut p);
+            if p.stop < nv {
+                ok.* = 0;
+                return out;
+            }
+            mut vars := DebugVar[];
+            for j in nv {
+                vname := iface_rs(&mut p);
+                vslot := iface_rv(&mut p);
+                vline := iface_rv(&mut p);
+                vparam := iface_rv(&mut p);
+                vcty := fn_reg_type(&mut p, &mut c);
+                vars.push(DebugVar { name: vname, slot: vslot, line: vline, param: vparam, ty: 0, cty: vcty });
+            }
+            df := DebugFunc {
+                name: dname,
+                module: dmod,
+                file: dfile,
+                line: dline,
+                params: dparams,
+                vars: vars,
+                link: dlink,
+                lo: dlo,
+                hi: dhi
+            };
+            out.push(FnReg { kind: 7, template: 0, types: u64[], data: u8[], closures: FnClosure[], debug: DebugFunc[df] });
         } else {
             ok.* = 0;
             return out;
@@ -24349,6 +24684,9 @@ fn fn_regs_decode<a, b, d>(c: &a mut C, data: &b [u8], ok: &d mut u64) -> FnReg[
 // `same<u64>`), and reading a spelling interns it: the same bytes are the same type every time in
 // a run, so a spelling read once is looked up by its bytes after that.
 fn fn_reg_type<a, b>(p: &a mut IR, c: &b mut C) -> u64 {
+    if c.fn_replay_decls.len() != 0 {
+        return iface_r_type(&mut p, &mut c);
+    }
     start := p.at;
     // A type record is its tag, its length and that many bytes (iface_w_type).
     mut at := start + 1;
@@ -24485,6 +24823,78 @@ fn fn_apply<a, b, d>(c: &a mut C, u: &b fncache::Unit, regs: &d FnReg[], line: u
             box_thunk_add(&mut c, template);
         } else if kind == 5 {
             zip_adapter_add(&mut c, template);
+        } else if kind == 6 {
+            fc := &regs[i].closures[0];
+            c
+                .closures
+                .push(
+                    Closure {
+                        decl: fc.decl,
+                        start: at + fc.start_delta,
+                        file: c.file,
+                        module: fc.module.copy(),
+                        captures: copy_names(&fc.captures),
+                        names: copy_names(&fc.names),
+                        params: copy_numbers(&fc.params),
+                        ret: fc.ret,
+                        symbol: fc.symbol.copy(),
+                        tnames: u8[][],
+                        bindings: u64[],
+                        regions: fc.regions,
+                        self_name: fc.self_name.copy(),
+                        thin: fc.thin,
+                        written: copy_numbers(&fc.written),
+                        weak: 0,
+                        unit: fc.unit.copy(),
+                        mode: fc.mode,
+                        body_file: c.file,
+                        body_pos: at + 1,
+                        spec: 0,
+                        entry_eq: fc.entry_eq
+                    }
+                );
+        } else if kind == 7 {
+            df := &regs[i].debug[0];
+            dname := df.name.copy();
+            dmod := df.module.copy();
+            dfile := df.file;
+            dline := df.line;
+            dparams := df.params;
+            dlink := df.link.copy();
+            dlo := df.lo.copy();
+            dhi := df.hi.copy();
+            nv := df.vars.len();
+            mut vnames := u8[][];
+            mut vslots := u64[];
+            mut vlines := u64[];
+            mut vparams := u64[];
+            mut vctys := u64[];
+            for j in nv {
+                v := &df.vars[j];
+                vnames.push(v.name.copy());
+                vslots.push(v.slot);
+                vlines.push(v.line);
+                vparams.push(v.param);
+                vctys.push(v.cty);
+            }
+            mut vars := DebugVar[];
+            for j in nv {
+                dty := debug_type_of(&mut c, vctys[j], 0);
+                vars.push(DebugVar { name: vnames[j].copy(), slot: vslots[j], line: vlines[j], param: vparams[j], ty: dty, cty: vctys[j] });
+            }
+            c.debug_funcs.push(
+                DebugFunc {
+                    name: dname,
+                    module: dmod,
+                    file: dfile,
+                    line: dline,
+                    params: dparams,
+                    vars: vars,
+                    link: dlink,
+                    lo: dlo,
+                    hi: dhi
+                }
+            );
         } else {
             specialize(&mut c, template, &types);
         }
@@ -24613,7 +25023,7 @@ fn fx_unit_replay<a, b>(c: &a mut C, data: &b [u8], text_at: u64, at: u64, claim
 //
 // An empty key means "not a unit": a type with no interface spelling cannot be named, and a unit
 // keyed by a partial signature would be reused on a guess.
-fn fn_key<a, b, d>(c: &a mut C, unit: &b [u8], symbol: &d [u8], from: u64, to: u64, at: u64, count: u64, ret: u64) -> u8[] {
+fn fn_key<a, b, d>(c: &a mut C, unit: &b [u8], symbol: &d [u8], from: u64, to: u64, at: u64, tok_end: u64, count: u64, ret: u64) -> u8[] {
     mut sig := u8[];
     mut deps := u64[];
     old_lenient := c.spell_lenient.replace(1);
@@ -24623,15 +25033,24 @@ fn fn_key<a, b, d>(c: &a mut C, unit: &b [u8], symbol: &d [u8], from: u64, to: u
         iface_w_type(&mut c, &mut sig, &mut deps, ty);
     }
     iface_w_type(&mut c, &mut sig, &mut deps, ret);
+    mut owner_decl := 0;
+    if c.inherent != 0 {
+        owner_decl = c.inherent;
+    } else if c.current_impl != 0 {
+        ity := c.implementations[c.current_impl - 1].ty;
+        mut dummy := u8[];
+        iface_w_type(&mut c, &mut dummy, &mut deps, ity);
+    }
     mut failed := c.spell_failed;
     c.spell_lenient = old_lenient;
     c.spell_failed = old_failed;
     if failed != 0 {
         return u8[];
     }
+    dep_surface := fn_dep_surface(&mut c, at, tok_end, &deps, owner_decl);
     place := fn_place(&mut c, at);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey 5\nunit ");
+    push_bytes(&mut key, "grail-fnkey 7\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -24646,7 +25065,7 @@ fn fn_key<a, b, d>(c: &a mut C, unit: &b [u8], symbol: &d [u8], from: u64, to: u
     push_bytes(&mut key, "\ncompiler ");
     push_bytes(&mut key, c.fn_id);
     push_bytes(&mut key, "\nsurface ");
-    push_bytes(&mut key, c.fn_surface);
+    push_bytes(&mut key, dep_surface);
     // The declaration and the signature as they are, each after its length: the key is hashed once,
     // for the file's name, rather than each piece being hashed into it first.
     push_bytes(&mut key, "\ndecl ");
@@ -24659,6 +25078,10 @@ fn fn_key<a, b, d>(c: &a mut C, unit: &b [u8], symbol: &d [u8], from: u64, to: u
     key.append(sig);
     push_bytes(&mut key, "\nfile ");
     decimal(&mut key, c.file);
+    if c.debug != 0 {
+        push_bytes(&mut key, "\nline ");
+        decimal(&mut key, place.line);
+    }
     push_bytes(&mut key, "\ncolumn ");
     decimal(&mut key, place.col);
     push_bytes(&mut key, "\nordinal ");
@@ -24667,6 +25090,641 @@ fn fn_key<a, b, d>(c: &a mut C, unit: &b [u8], symbol: &d [u8], from: u64, to: u
     decimal(&mut key, c.raw);
     key.push(10);
     return key;
+}
+
+fn fn_hash_u64<a>(data: &a [u8]) -> u64 {
+    mut h: u64 = 14695981039346656037;
+    for i in data.len() {
+        h = (h ^ data[i].u64()).wrap_mul(1099511628211);
+    }
+    h = (h ^ (h >> 30)).wrap_mul(13787848793156543929);
+    h = (h ^ (h >> 27)).wrap_mul(10723151780598845931);
+    return h ^ (h >> 31);
+}
+
+fn fn_hash_span<a>(data: &a [u8], from: u64, to: u64) -> u64 {
+    mut h: u64 = 14695981039346656037;
+    mut i := from;
+    while i < to {
+        h = (h ^ data[i].u64()).wrap_mul(1099511628211);
+        i += 1;
+    }
+    h = (h ^ (h >> 30)).wrap_mul(13787848793156543929);
+    h = (h ^ (h >> 27)).wrap_mul(10723151780598845931);
+    return h ^ (h >> 31);
+}
+
+fn fn_mix(h: u64, x: u64) -> u64 {
+    mut v := (h ^ x.wrap_add(11400714819323198485)).wrap_mul(14029467366897019727);
+    v = (v ^ (v >> 33)).wrap_mul(1609587929392839161);
+    return v ^ (v >> 29);
+}
+
+fn fn_sym_put<a, b>(c: &a mut C, name: &b [u8], val: u64) {
+    mask := c.fn_sym_idx.len() - 1;
+    mut slot := fn_hash_u64(name) & mask;
+    while true {
+        cur := c.fn_sym_idx[slot];
+        if cur == 0 {
+            id := c.fn_sym_keys.len();
+            c.fn_sym_keys.push(name.copy());
+            mut v := fn_mix(14695981039346656037, val);
+            if v == 0 {
+                v = 1;
+            }
+            c.fn_sym_vals.push(v);
+            c.fn_sym_idx[slot] = id + 1;
+            return;
+        }
+        if same(c.fn_sym_keys[cur - 1], name) {
+            mut v := fn_mix(c.fn_sym_vals[cur - 1], val);
+            if v == 0 {
+                v = 1;
+            }
+            c.fn_sym_vals[cur - 1] = v;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return;
+}
+
+fn fn_sym_get<a, b>(c: &a C, name: &b [u8]) -> u64 {
+    if c.fn_sym_idx.len() == 0 {
+        return 0;
+    }
+    mask := c.fn_sym_idx.len() - 1;
+    mut slot := fn_hash_u64(name) & mask;
+    while true {
+        cur := c.fn_sym_idx[slot];
+        if cur == 0 {
+            return 0;
+        }
+        if same(c.fn_sym_keys[cur - 1], name) {
+            return c.fn_sym_vals[cur - 1];
+        }
+        slot = (slot + 1) & mask;
+    }
+    return 0;
+}
+
+fn fn_sym_get_span<a>(c: &a C, from: u64, to: u64) -> u64 {
+    if c.fn_sym_idx.len() == 0 {
+        return 0;
+    }
+    len := to - from;
+    mask := c.fn_sym_idx.len() - 1;
+    mut slot := fn_hash_span(&c.src, from, to) & mask;
+    while true {
+        cur := c.fn_sym_idx[slot];
+        if cur == 0 {
+            return 0;
+        }
+        k := &c.fn_sym_keys[cur - 1];
+        if k.len() == len {
+            mut eq := 1;
+            for j in len {
+                if k[j] != c.src[from + j] {
+                    eq = 0;
+                    break;
+                }
+            }
+            if eq != 0 {
+                return c.fn_sym_vals[cur - 1];
+            }
+        }
+        slot = (slot + 1) & mask;
+    }
+    return 0;
+}
+
+fn fn_ident_byte(ch: u64) -> bool {
+    return ((64 < ch) && (ch < 91)) || ((96 < ch) && (ch < 123)) || ((47 < ch) && (ch < 58)) || (ch == 95);
+}
+
+fn fn_ident_start(ch: u64) -> bool {
+    return ((64 < ch) && (ch < 91)) || ((96 < ch) && (ch < 123)) || (ch == 95);
+}
+
+// Per-function dependency surface: hashes `fn_base_surface` (imports/reexports/interfaces/impls/trait methods/.gi)
+// plus the transitive structural digests of every `Decl` in the function's signature/owner and every symbol
+// named by an identifier token (or f-string interpolation) in `[tok_from..tok_to]`.
+fn fn_dep_surface<a, b>(c: &a mut C, tok_from: u64, tok_to: u64, sig_deps: &b u64[], owner_decl: u64) -> u8[] {
+    if c.fn_dep_ready == 0 {
+        return c.fn_surface.copy();
+    }
+    mut h1: u64 = 14695981039346656037;
+    mut h2: u64 = 11400714819323198485;
+    if (owner_decl != 0) && (owner_decl - 1 < c.fn_decl_hash.len()) {
+        dh := c.fn_decl_hash[owner_decl - 1];
+        h1 = fn_mix(h1, dh);
+        h2 = fn_mix(h2, dh ^ 7);
+    }
+    for i in sig_deps.len() {
+        d := sig_deps[i];
+        if d < c.fn_decl_hash.len() {
+            dh := c.fn_decl_hash[d];
+            h1 = fn_mix(h1, dh);
+            h2 = fn_mix(h2, dh ^ 13);
+        }
+    }
+    mut stop := tok_to;
+    if c.toks.len() <= stop {
+        if c.toks.len() == 0 {
+            stop = 0;
+        } else {
+            stop = c.toks.len() - 1;
+        }
+    }
+    mut t := tok_from;
+    while t <= stop {
+        tk := c.toks[t].kind;
+        if tk == 1 {
+            s := c.toks[t].start;
+            e := c.toks[t].end;
+            v := fn_sym_get_span(&c, s, e);
+            if v != 0 {
+                h1 = fn_mix(h1, v);
+                h2 = fn_mix(h2, fn_mix(v, e - s));
+            }
+        } else if tk == 8 {
+            // f-string: scan interpolated `{...}` regions for identifier runs.
+            s := c.toks[t].start;
+            e := c.toks[t].end;
+            mut depth := 0;
+            mut p := s;
+            while p < e {
+                ch := c.src[p].u64();
+                if ch == 123 {
+                    if (p + 1 < e) && (c.src[p + 1] == 123) && (depth == 0) {
+                        p += 2;
+                        continue;
+                    }
+                    depth += 1;
+                    p += 1;
+                } else if ch == 125 {
+                    if (depth == 0) && (p + 1 < e) && (c.src[p + 1] == 125) {
+                        p += 2;
+                        continue;
+                    }
+                    if 0 < depth {
+                        depth -= 1;
+                    }
+                    p += 1;
+                } else if (0 < depth) && fn_ident_start(ch) {
+                    mut q := p + 1;
+                    while (q < e) && fn_ident_byte(c.src[q].u64()) {
+                        q += 1;
+                    }
+                    v := fn_sym_get_span(&c, p, q);
+                    if v != 0 {
+                        h1 = fn_mix(h1, v);
+                        h2 = fn_mix(h2, fn_mix(v, q - p));
+                    }
+                    p = q;
+                } else {
+                    p += 1;
+                }
+            }
+        }
+        t += 1;
+    }
+    mut out := c.fn_base_surface.copy();
+    out.push(58);
+    decimal(&mut out, h1);
+    out.push(58);
+    decimal(&mut out, h2);
+    return out;
+}
+
+// Precomputes per-Decl transitive structural digests, the unqualified-name symbol digest table,
+// and `fn_base_surface` once at end of pass 1 (only when `--fn-cache` is active).
+fn fn_surface_build<a>(c: &a mut C) {
+    if (c.fn_dep_ready != 0) || (c.fn_surface.len() == 0) || (c.fn_dir.len() == 0) {
+        return;
+    }
+    old_lenient := c.spell_lenient.replace(1);
+    old_failed := c.spell_failed.replace(0);
+    nd := c.decls.len();
+    mut raw_dh := u64[];
+    mut decl_deps := u64[][];
+    for i in nd {
+        mut buf := u8[];
+        mut deps := u64[];
+        m := c.decls[i].module.copy();
+        n := c.decls[i].name.copy();
+        iface_ws(&mut buf, m);
+        iface_ws(&mut buf, n);
+        iface_wv(&mut buf, c.decls[i].public);
+        iface_wv(&mut buf, c.decls[i].is_enum);
+        iface_wv(&mut buf, c.decls[i].is_error);
+        iface_wv(&mut buf, c.decls[i].opaque);
+        iface_wv(&mut buf, c.decls[i].transfer);
+        iface_wv(&mut buf, c.decls[i].share);
+        iface_wv(&mut buf, c.decls[i].c_layout);
+        iface_wv(&mut buf, c.decls[i].drop);
+        iface_wv(&mut buf, c.decls[i].is_move);
+        iface_wv(&mut buf, c.decls[i].repr);
+        iface_wv(&mut buf, c.decls[i].dense);
+        iface_wv(&mut buf, c.decls[i].is_distinct);
+        iface_wv(&mut buf, c.decls[i].regions);
+        iface_wv(&mut buf, c.decls[i].types);
+        iface_wv(&mut buf, c.decls[i].success);
+        ndisc := c.decls[i].discs.len();
+        iface_wv(&mut buf, ndisc);
+        for k in ndisc {
+            iface_wv(&mut buf, c.decls[i].discs[k]);
+        }
+        nb := c.decls[i].bounds.len();
+        iface_wv(&mut buf, nb);
+        for k in nb {
+            iface_wv(&mut buf, c.decls[i].bounds[k]);
+        }
+        nc := c.decls[i].constraints.len();
+        iface_wv(&mut buf, nc);
+        for k in nc {
+            nl := c.decls[i].constraints[k].len();
+            iface_wv(&mut buf, nl);
+            for l in nl {
+                iface_wv(&mut buf, c.decls[i].constraints[k][l]);
+            }
+        }
+        nf := c.decls[i].count;
+        first := c.decls[i].first;
+        iface_wv(&mut buf, nf);
+        for j in nf {
+            fname := c.fields[first + j].name.copy();
+            fty := c.fields[first + j].ty;
+            fvis := c.fields[first + j].vis;
+            pf := c.fields[first + j].pred.file;
+            pl := c.fields[first + j].pred.lo;
+            ph := c.fields[first + j].pred.hi;
+            df := c.fields[first + j].dflt.file;
+            dl := c.fields[first + j].dflt.lo;
+            dh := c.fields[first + j].dflt.hi;
+            iface_ws(&mut buf, fname);
+            iface_wv(&mut buf, fvis);
+            if ph != 0 {
+                pt := pred_text(&mut c, Pred { file: pf, lo: pl, hi: ph });
+                iface_ws(&mut buf, pt);
+            } else {
+                iface_wv(&mut buf, 0);
+            }
+            if dh != 0 {
+                dt := pred_text(&mut c, Pred { file: df, lo: dl, hi: dh });
+                iface_ws(&mut buf, dt);
+            } else {
+                iface_wv(&mut buf, 0);
+            }
+            iface_w_type(&mut c, &mut buf, &mut deps, fty);
+        }
+        raw_dh.push(fn_hash_u64(buf));
+        decl_deps.push(deps);
+    }
+    // Transitive BFS closure per Decl: deterministic and independent of unrelated Decl indices.
+    mut dhash := u64[];
+    mut seen := u64[];
+    for i in nd {
+        seen.push(0);
+    }
+    for i in nd {
+        stamp := i + 1;
+        mut queue := u64[i];
+        seen[i] = stamp;
+        mut qat := 0;
+        mut h: u64 = 14695981039346656037;
+        while qat < queue.len() {
+            cur := queue[qat];
+            qat += 1;
+            h = fn_mix(h, raw_dh[cur]);
+            edges := &decl_deps[cur];
+            for k in edges.len() {
+                nxt := edges[k];
+                if (nxt < nd) && (seen[nxt] != stamp) {
+                    seen[nxt] = stamp;
+                    queue.push(nxt);
+                }
+            }
+        }
+        dhash.push(h);
+    }
+    c.fn_decl_hash = dhash;
+
+    // Size open-addressed symbol table generously once so it never resizes.
+    mut est := nd + c.aliases.len() + c.funcs.len() + c.constants.len() + c.statics.len() + c.fields.len() + c.imports.len() + c.reexports.len() + 32;
+    mut cap: u64 = 64;
+    while cap < est * 4 {
+        cap = cap * 2;
+    }
+    c.fn_sym_keys = u8[][];
+    c.fn_sym_vals = u64[];
+    mut idx := u64[];
+    for i in cap {
+        idx.push(0);
+    }
+    c.fn_sym_idx = idx;
+
+    // Decls & enum variant names.
+    for i in nd {
+        h := c.fn_decl_hash[i];
+        dname := c.decls[i].name.copy();
+        fn_sym_put(&mut c, dname, fn_mix(1, h));
+        if c.decls[i].is_enum != 0 {
+            nf := c.decls[i].count;
+            first := c.decls[i].first;
+            for j in nf {
+                vname := c.fields[first + j].name.copy();
+                fn_sym_put(&mut c, vname, fn_mix(2, h));
+            }
+        }
+    }
+    // Type aliases.
+    for i in c.aliases.len() {
+        mut buf := u8[];
+        mut deps := u64[];
+        m := c.aliases[i].module.copy();
+        n := c.aliases[i].name.copy();
+        pub := c.aliases[i].public;
+        ty := c.aliases[i].ty;
+        iface_ws(&mut buf, m);
+        iface_ws(&mut buf, n);
+        iface_wv(&mut buf, pub);
+        iface_w_type(&mut c, &mut buf, &mut deps, ty);
+        mut h := fn_hash_u64(buf);
+        for k in deps.len() {
+            if deps[k] < nd {
+                h = fn_mix(h, c.fn_decl_hash[deps[k]]);
+            }
+        }
+        fn_sym_put(&mut c, n, fn_mix(3, h));
+    }
+    mut base := u8[];
+    // Functions: contract != 0 (trait impls like Drop, Add, Index, Iterator) go into base surface;
+    // regular functions and inherent methods go into the per-symbol table!
+    for i in c.funcs.len() {
+        mut buf := u8[];
+        mut deps := u64[];
+        m := c.funcs[i].module.copy();
+        n := c.funcs[i].name.copy();
+        home := c.funcs[i].home.copy();
+        sym := c.funcs[i].symbol.copy();
+        pub := c.funcs[i].public;
+        npar := c.funcs[i].count;
+        first := c.funcs[i].first;
+        ret := c.funcs[i].ret;
+        ext := c.funcs[i].ext;
+        strict := c.funcs[i].strict;
+        no_alloc := c.funcs[i].no_alloc;
+        no_panic := c.funcs[i].no_panic;
+        no_block := c.funcs[i].no_block;
+        unsafe_fn := c.funcs[i].unsafe_fn;
+        raw := c.funcs[i].raw;
+        owner := c.funcs[i].owner;
+        contract := c.funcs[i].contract;
+        arity := c.funcs[i].types;
+        regions := c.funcs[i].regions;
+        iface_ws(&mut buf, m);
+        iface_ws(&mut buf, n);
+        iface_ws(&mut buf, home);
+        iface_ws(&mut buf, sym);
+        iface_wv(&mut buf, pub);
+        iface_wv(&mut buf, ext);
+        iface_wv(&mut buf, strict);
+        iface_wv(&mut buf, no_alloc);
+        iface_wv(&mut buf, no_panic);
+        iface_wv(&mut buf, no_block);
+        iface_wv(&mut buf, unsafe_fn);
+        iface_wv(&mut buf, raw);
+        iface_wv(&mut buf, contract);
+        iface_wv(&mut buf, arity);
+        iface_wv(&mut buf, regions);
+        if (owner != 0) && (owner - 1 < nd) {
+            if contract != 0 {
+                om := c.decls[owner - 1].module.copy();
+                oname := c.decls[owner - 1].name.copy();
+                iface_ws(&mut buf, om);
+                iface_ws(&mut buf, oname);
+            } else {
+                iface_wv(&mut buf, c.fn_decl_hash[owner - 1]);
+            }
+        } else {
+            iface_wv(&mut buf, 0);
+        }
+        nb := c.funcs[i].bounds.len();
+        iface_wv(&mut buf, nb);
+        for k in nb {
+            iface_wv(&mut buf, c.funcs[i].bounds[k]);
+        }
+        nc := c.funcs[i].constraints.len();
+        iface_wv(&mut buf, nc);
+        for k in nc {
+            nl := c.funcs[i].constraints[k].len();
+            iface_wv(&mut buf, nl);
+            for l in nl {
+                iface_wv(&mut buf, c.funcs[i].constraints[k][l]);
+            }
+        }
+        npn := c.funcs[i].pnames.len();
+        iface_wv(&mut buf, npn);
+        for k in npn {
+            pn := c.funcs[i].pnames[k].copy();
+            iface_ws(&mut buf, pn);
+        }
+        npp := c.funcs[i].ppreds.len();
+        iface_wv(&mut buf, npp);
+        for k in npp {
+            pf := c.funcs[i].ppreds[k].file;
+            pl := c.funcs[i].ppreds[k].lo;
+            ph := c.funcs[i].ppreds[k].hi;
+            if ph != 0 {
+                pt := pred_text(&mut c, Pred { file: pf, lo: pl, hi: ph });
+                iface_ws(&mut buf, pt);
+            } else {
+                iface_wv(&mut buf, 0);
+            }
+        }
+        rpf := c.funcs[i].rpred.file;
+        rpl := c.funcs[i].rpred.lo;
+        rph := c.funcs[i].rpred.hi;
+        if rph != 0 {
+            rt := pred_text(&mut c, Pred { file: rpf, lo: rpl, hi: rph });
+            iface_ws(&mut buf, rt);
+        } else {
+            iface_wv(&mut buf, 0);
+        }
+        npd := c.funcs[i].pdefaults.len();
+        iface_wv(&mut buf, npd);
+        for k in npd {
+            df := c.funcs[i].pdefaults[k].file;
+            dl := c.funcs[i].pdefaults[k].lo;
+            dh := c.funcs[i].pdefaults[k].hi;
+            if dh != 0 {
+                dt := pred_text(&mut c, Pred { file: df, lo: dl, hi: dh });
+                iface_ws(&mut buf, dt);
+            } else {
+                iface_wv(&mut buf, 0);
+            }
+        }
+        iface_wv(&mut buf, npar);
+        for j in npar {
+            pty := c.params[first + j];
+            iface_w_type(&mut c, &mut buf, &mut deps, pty);
+        }
+        iface_w_type(&mut c, &mut buf, &mut deps, ret);
+        raw_fh := fn_hash_u64(buf);
+        if contract != 0 {
+            iface_wv(&mut base, raw_fh);
+        } else {
+            mut h := raw_fh;
+            for k in deps.len() {
+                if deps[k] < nd {
+                    h = fn_mix(h, c.fn_decl_hash[deps[k]]);
+                }
+            }
+            fn_sym_put(&mut c, n, fn_mix(4, h));
+        }
+    }
+    // Constants.
+    for i in c.constants.len() {
+        mut buf := u8[];
+        mut deps := u64[];
+        m := c.constants[i].module.copy();
+        n := c.constants[i].name.copy();
+        text := c.constants[i].text.copy();
+        pub := c.constants[i].public;
+        ty := c.constants[i].ty;
+        val := c.constants[i].value;
+        iface_ws(&mut buf, m);
+        iface_ws(&mut buf, n);
+        iface_ws(&mut buf, text);
+        iface_wv(&mut buf, pub);
+        iface_wv(&mut buf, val);
+        iface_w_type(&mut c, &mut buf, &mut deps, ty);
+        mut h := fn_hash_u64(buf);
+        for k in deps.len() {
+            if deps[k] < nd {
+                h = fn_mix(h, c.fn_decl_hash[deps[k]]);
+            }
+        }
+        fn_sym_put(&mut c, n, fn_mix(5, h));
+    }
+    // Statics.
+    for i in c.statics.len() {
+        mut buf := u8[];
+        mut deps := u64[];
+        m := c.statics[i].module.copy();
+        n := c.statics[i].name.copy();
+        pub := c.statics[i].public;
+        ty := c.statics[i].ty;
+        iface_ws(&mut buf, "static");
+        iface_ws(&mut buf, m);
+        iface_ws(&mut buf, n);
+        iface_wv(&mut buf, pub);
+        iface_w_type(&mut c, &mut buf, &mut deps, ty);
+        mut fact_kind := 0;
+        mut fact := 0;
+        static_fact(&mut c, i, &mut fact_kind, &mut fact);
+        iface_wv(&mut buf, fact_kind);
+        iface_wv(&mut buf, fact);
+        mut h := fn_hash_u64(buf);
+        for k in deps.len() {
+            if deps[k] < nd {
+                h = fn_mix(h, c.fn_decl_hash[deps[k]]);
+            }
+        }
+        fn_sym_put(&mut c, n, fn_mix(6, h));
+    }
+    // Propagate aliased imports/reexports (2 passes for chains).
+    for pass in 2 {
+        for i in c.imports.len() {
+            l := c.imports[i].local.copy();
+            n := c.imports[i].name.copy();
+            if !same(l, n) {
+                th := fn_sym_get(&c, n);
+                if th != 0 {
+                    fn_sym_put(&mut c, l, fn_mix(7, th));
+                }
+            }
+        }
+        for i in c.reexports.len() {
+            n := c.reexports[i].name.copy();
+            tn := c.reexports[i].target_name.copy();
+            if !same(n, tn) {
+                th := fn_sym_get(&c, tn);
+                if th != 0 {
+                    fn_sym_put(&mut c, n, fn_mix(8, th));
+                }
+            }
+        }
+    }
+    // Base surface: imports, mod_aliases, reexports, interfaces, implementations, external .gi files.
+    mut bdeps := u64[];
+    for i in c.imports.len() {
+        o := c.imports[i].owner.copy();
+        l := c.imports[i].local.copy();
+        m := c.imports[i].module.copy();
+        n := c.imports[i].name.copy();
+        iface_ws(&mut base, o);
+        iface_ws(&mut base, l);
+        iface_ws(&mut base, m);
+        iface_ws(&mut base, n);
+    }
+    for i in c.mod_aliases.len() {
+        o := c.mod_aliases[i].owner.copy();
+        a := c.mod_aliases[i].alias.copy();
+        m := c.mod_aliases[i].module.copy();
+        iface_ws(&mut base, o);
+        iface_ws(&mut base, a);
+        iface_ws(&mut base, m);
+    }
+    for i in c.reexports.len() {
+        m := c.reexports[i].module.copy();
+        n := c.reexports[i].name.copy();
+        tm := c.reexports[i].target_mod.copy();
+        tn := c.reexports[i].target_name.copy();
+        rp := c.reexports[i].public;
+        iface_ws(&mut base, m);
+        iface_ws(&mut base, n);
+        iface_ws(&mut base, tm);
+        iface_ws(&mut base, tn);
+        iface_wv(&mut base, rp);
+    }
+    for i in c.interfaces.len() {
+        m := c.interfaces[i].module.copy();
+        n := c.interfaces[i].name.copy();
+        pub := c.interfaces[i].public;
+        methods := c.interfaces[i].methods.len();
+        iface_ws(&mut base, m);
+        iface_ws(&mut base, n);
+        iface_wv(&mut base, pub);
+        iface_wv(&mut base, methods);
+    }
+    for i in c.implementations.len() {
+        m := c.implementations[i].module.copy();
+        contract := c.implementations[i].contract;
+        ty := c.implementations[i].ty;
+        methods := c.implementations[i].methods.len();
+        iface_ws(&mut base, m);
+        iface_wv(&mut base, contract);
+        iface_wv(&mut base, methods);
+        bdeps = u64[];
+        iface_w_type(&mut c, &mut base, &mut bdeps, ty);
+    }
+    for i in c.iface_loaded_path.len() {
+        p := c.iface_loaded_path[i].copy();
+        text := host::read_file(p);
+        iface_ws(&mut base, p);
+        iface_ws(&mut base, iface_digest(iface_surface(text)));
+    }
+    failed := c.spell_failed;
+    c.spell_lenient = old_lenient;
+    c.spell_failed = old_failed;
+    if failed != 0 {
+        return;
+    }
+    c.fn_base_surface = fncache::hash(base);
+    c.fn_dep_ready = 1;
+    return;
 }
 
 // The declaration surface of this run: every declaration, alias, function signature, constant,
@@ -25233,6 +26291,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         cpu: s.cpu,
         plat: s.plat,
         debug: s.debug,
+        fast: s.fast,
         lines: s.lines,
         no_debug_info: s.no_debug_info,
         backend: s.backend,
@@ -25267,6 +26326,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fn_text_at: s.fn_text_at,
         debug_funcs: DebugFunc[],
         debug_vars: DebugVar[],
+        debug_type_idx: u64[],
         debug_types: DebugType[],
         arg_offset: s.arg_offset,
         overflow: s.overflow,
@@ -25776,6 +26836,17 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fn_reg_types: u64[],
         fn_uses: copy_numbers(&s.fn_uses),
         fn_why: copy_numbers(&s.fn_why),
+        fn_closures: 0,
+        fn_closure_decls: s.fn_closure_decls,
+        fn_closure_mark: 0,
+        fn_spell_closures: 0,
+        fn_replay_decls: u64[],
+        fn_base_surface: vec_borrow(&s.fn_base_surface),
+        fn_decl_hash: vec_borrow(&s.fn_decl_hash),
+        fn_sym_keys: vec_borrow(&s.fn_sym_keys),
+        fn_sym_vals: vec_borrow(&s.fn_sym_vals),
+        fn_sym_idx: vec_borrow(&s.fn_sym_idx),
+        fn_dep_ready: s.fn_dep_ready,
         file_text: vec_borrow(&s.file_text),
         derive_pending: s.derive_pending,
         layout_c_pending: s.layout_c_pending,
@@ -25887,6 +26958,11 @@ fn par_worker_detach<a>(c: &a mut C) {
     vec_unborrow(&mut c.object);
     vec_unborrow(&mut c.fn_flags);
     vec_unborrow(&mut c.fn_surface);
+    vec_unborrow(&mut c.fn_base_surface);
+    vec_unborrow(&mut c.fn_decl_hash);
+    vec_unborrow(&mut c.fn_sym_keys);
+    vec_unborrow(&mut c.fn_sym_vals);
+    vec_unborrow(&mut c.fn_sym_idx);
     vec_unborrow(&mut c.par_cut_file);
     vec_unborrow(&mut c.par_cut_off);
     vec_unborrow(&mut c.err_solved_decls);
@@ -26016,7 +27092,7 @@ fn par_owner<a>(c: &a C, file: u64, off: u64, n: u64) -> u64 {
 // process applies itself faster than a worker could send them, so the walk forks only when it has
 // compiled some bodies the store did not have (par_fork) - at once when there is no store.
 fn par_start<a>(c: &a mut C, files: u64) {
-    if (c.plat != 0) || (c.target != 0) || (c.debug != 0) || (c.emit_ir != 0) {
+    if (c.plat != 0) || (c.target != 0) || (c.emit_ir != 0) {
         return;
     }
     if (c.fx_any != 0) || (c.exports.len() != 0) || (c.validating != 0) || (c.skip_bodies.len() != 0) {
@@ -26711,6 +27787,9 @@ fn fn_pack_file<a>(c: &a C) -> u8[] {
     if c.debug != 0 {
         push_bytes(&mut name, "-debug");
     }
+    if c.fast != 0 {
+        push_bytes(&mut name, "-fast");
+    }
     return name;
 }
 // Reads the module's pack, once, before any body (and before body workers fork, so they share it).
@@ -26826,7 +27905,7 @@ fn fn_note_used<a>(c: &a mut C) {
 // The fast path: the body whose `fn` is token `position`, if the record has it unmoved. Returns
 // true when the body was applied and skipped.
 fn dr_fast<a>(c: &a mut C, position: u64, claim_alloc: u64, claim_panic: u64, claim_block: u64) -> bool {
-    if position >= c.toks.len() {
+    if (c.debug != 0) || (position >= c.toks.len()) {
         return false;
     }
     from := c.toks[position].start;
@@ -26866,12 +27945,7 @@ fn dr_fast<a>(c: &a mut C, position: u64, claim_alloc: u64, claim_panic: u64, cl
         return false;
     }
     c.dr_at = k + 1;
-    mut readable := 1;
     rbytes := c.dr_regs[k].copy();
-    regs := fn_regs_read(&mut c, rbytes, &mut readable);
-    if readable == 0 {
-        return false;
-    }
     mut u := fncache::Unit { key: c.dr_name[k].copy(), text: u8[], facts: u8[], regs: rbytes.copy() };
     if c.check_only == 0 {
         // A build needs the text: the unit itself, as filed (a check unit has none and is a miss).
@@ -26880,6 +27954,11 @@ fn dr_fast<a>(c: &a mut C, position: u64, claim_alloc: u64, claim_panic: u64, cl
         if u.key.len() == 0 {
             return false;
         }
+    }
+    mut readable := 1;
+    regs := fn_regs_read(&mut c, rbytes, &mut readable);
+    if readable == 0 {
+        return false;
     }
     unit := c.dr_unit[k].copy();
     // The specialisations its registrations ask for are this module's requests, as func makes them
@@ -26922,7 +28001,10 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     part_label := c.label;
     part_ref := c.ref_next;
     closure_mark := c.closures.len();
+    specs_mark := c.specs.len();
+    retry_drop_mark := c.drop_refs.len();
     spec_closure_mark := c.spec_closures;
+    fn_closure_count_mark := c.fn_closures;
     mut dstart := 0;
     mut dend := 0;
     mut decl_kind: u64 = 0;
@@ -27509,7 +28591,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         // Hoisted: `fn_key` borrows `c` mutably, so no argument may read it.
         decl_from := c.toks[position].start;
         decl_to := c.toks[end].end;
-        key := fn_key(&mut c, unit, fn_symbol, decl_from, decl_to, position, count, ret);
+        key := fn_key(&mut c, unit, fn_symbol, decl_from, decl_to, position, end, count, ret);
         if key.len() != 0 {
             from_worker := par_unit.key.len() != 0;
             mut hit := par_unit;
@@ -27566,6 +28648,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
             fn_marks_at = fn_marks(&c);
             fn_candidate = 1;
             c.fn_rec = 1;
+            c.fn_closure_mark = closure_mark;
             c.fn_regs = u8[];
             c.fn_reg_types = u64[];
         } else {
@@ -27935,8 +29018,16 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         while closure_mark < c.closures.len() {
             c.closures.pop()!;
         }
+        closure_index_sync(&mut c);
+        while specs_mark < c.specs.len() {
+            c.specs.pop()!;
+        }
+        while retry_drop_mark < c.drop_refs.len() {
+            c.drop_refs.pop()!;
+        }
         // The retried body creates its closures again, so their ordinals start where they did.
         c.spec_closures = spec_closure_mark;
+        c.fn_closures = fn_closure_count_mark;
         c.retry = 0;
         c.tolerant = 0;
         c.attempts = c.attempts + 1;
@@ -27979,12 +29070,38 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
             }
         }
         mut regs := FnReg[];
+        mut closure_bytes := u8[];
+        if (unit_ok != 0) && (closure_mark < c.closures.len()) {
+            mut cl_ok := 1;
+            closure_bytes = fn_closure_encode(&mut c, closure_mark, position, &mut cl_ok);
+            if cl_ok == 0 {
+                c.fn_why[FN_CLOSURE] = c.fn_why[FN_CLOSURE] + 1;
+                unit_ok = 0;
+            }
+        }
+        mut debug_bytes := u8[];
+        if (unit_ok != 0) && (c.debug != 0) && (c.validating == 0) && (c.debug_funcs.len() != 0) {
+            mut dbg_ok := 1;
+            debug_bytes = fn_debug_encode(&mut c, c.debug_funcs.len() - 1, &mut dbg_ok);
+            if dbg_ok == 0 {
+                c.fn_why[FN_UNSPELLED] = c.fn_why[FN_UNSPELLED] + 1;
+                unit_ok = 0;
+            }
+        }
         if unit_ok != 0 {
             // The registrations have to read back as the types the body named: a spelling that
             // interned to another type would ask the run for something else on a replay.
             mut readable := 1;
             written := c.fn_regs.copy();
-            regs = fn_regs_read(&mut c, written, &mut readable);
+            mut verify_decls := u64[];
+            mut ci := closure_mark;
+            while ci < c.closures.len() {
+                verify_decls.push(c.closures[ci].decl);
+                ci += 1;
+            }
+            saved_rd := c.fn_replay_decls.replace(verify_decls);
+            regs = fn_regs_decode(&mut c, written, &mut readable);
+            c.fn_replay_decls = saved_rd;
             mut at := 0;
             for i in regs.len() {
                 for j in regs[i].types.len() {
@@ -28001,6 +29118,13 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         }
         if unit_ok != 0 {
             mut produced := fn_unit_of(&mut c, fn_key_text, text_mark, fact_mark);
+            if closure_bytes.len() != 0 {
+                closure_bytes.append(produced.regs);
+                produced.regs = closure_bytes;
+            }
+            if debug_bytes.len() != 0 {
+                produced.regs.append(debug_bytes);
+            }
             // The body's effect record travels in the unit; this run already has it, so the apply
             // below is given the registrations without it.
             effect := fx_unit_record(&mut c, fx_label, text_mark, position, fx_edge_at);
@@ -53686,6 +54810,12 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
     fx_calls_trial := c.fx_calls;
     closures_mark := c.closures.len();
     specs_mark := c.specs.len();
+    drop_refs_mark := c.drop_refs.len();
+    saved_fn_rec := c.fn_rec.replace(0);
+    saved_fn_uses := c.fn_uses.copy();
+    saved_fn_closures := c.fn_closures;
+    saved_spec_closures := c.spec_closures;
+    saved_debug_vars := c.debug_vars.replace(DebugVar[]);
     saved_locals := c.locals.replace(Local[]);
     saved_resources := c.resources.replace(Resource[]);
     resources_swapped(&mut c);
@@ -53758,9 +54888,18 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
     while closures_mark < c.closures.len() {
         c.closures.pop()!;
     }
+    closure_index_sync(&mut c);
     while specs_mark < c.specs.len() {
         c.specs.pop()!;
     }
+    while drop_refs_mark < c.drop_refs.len() {
+        c.drop_refs.pop()!;
+    }
+    c.fn_rec = saved_fn_rec;
+    c.fn_uses = saved_fn_uses;
+    c.fn_closures = saved_fn_closures;
+    c.spec_closures = saved_spec_closures;
+    c.debug_vars = saved_debug_vars;
     c.locals = saved_locals;
     c.resources = saved_resources;
     resources_swapped(&mut c);
@@ -54293,8 +55432,42 @@ fn closure_literal<a>(c: &a mut C) -> Val {
     }
     // Environment record type: {__code, __drop, captures...}.
     index := c.closures.len();
+    mut here := module_copy(&mut c);
+    mut symbol := unit_module(&mut c, here);
+    mut weak := 0;
+    mut owner_unit := symbol.copy();
     mut decl_name := copy_bytes("Closure");
-    decimal(&mut decl_name, index);
+    if c.current_spec != 0 {
+        spec := c.current_spec - 1;
+        symbol = special_name(&mut c, spec);
+        requester := c.specs[spec].requester.copy();
+        owner_unit = unit_module(&mut c, requester);
+        n := c.spec_closures;
+        c.spec_closures = n + 1;
+        symbol.push(95);
+        symbol.push(99);
+        decimal(&mut symbol, n);
+        weak = 1;
+        decimal(&mut decl_name, index);
+    } else if c.fscope != 0 {
+        n := c.fn_closures;
+        c.fn_closures = n + 1;
+        if 1 < c.fscope {
+            symbol.push(95);
+            symbol.push(102);
+            decimal(&mut symbol, c.fscope);
+        }
+        symbol.push(95);
+        symbol.push(99);
+        decimal(&mut symbol, n);
+        decl_name.push(95);
+        push_bytes(&mut decl_name, symbol);
+    } else {
+        symbol.push(95);
+        symbol.push(103);
+        decimal(&mut symbol, index);
+        decimal(&mut decl_name, index);
+    }
     first := c.fields.len();
     c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
     c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
@@ -54357,6 +55530,7 @@ fn closure_literal<a>(c: &a mut C) -> Val {
             }
         );
     decl := c.decls.len() - 1;
+    c.fn_closure_decls = c.fn_closure_decls + 1;
     envty := intern_args(&mut c, 8, decl, 0, u64[], u64[]);
     fnty := intern_env(&mut c, 20, ret, mode, caps, copy_numbers(&params), envty);
     // Build the object: its environment's words in the caller's frame - the whole argument of a lent
@@ -54376,40 +55550,47 @@ fn closure_literal<a>(c: &a mut C) -> Val {
     // The environment's place exists before the captures are stored, so a borrowed capture can
     // record its loan against the field it lands in.
     own(&mut c, obj, fnty);
-    // The body's symbol carries the module it belongs to: `c<index>` alone is a position in this
-    // run's closure table, so two objects of one program both define `c0` and a build made of
-    // several objects cannot link (B1 stage 3). A module is compiled once, so within it the index is
-    // still enough.
-    mut here := module_copy(&mut c);
-    mut symbol := unit_module(&mut c, here);
-    mut weak := 0;
-    mut owner_unit := symbol.copy();
-    if c.current_spec != 0 {
-        // Inside a specialisation the closure is part of the specialisation's body: its name is the
-        // specialisation's content-addressed name and its ordinal within that body, which every
-        // object replaying the same body reaches in the same order. It is emitted weak, into the
-        // part of the module that asked for the specialisation.
-        spec := c.current_spec - 1;
-        symbol = special_name(&mut c, spec);
-        // stays: a vector element read is a loan, so it conflicts with the call's &mut.
-        requester := c.specs[spec].requester.copy();
-        owner_unit = unit_module(&mut c, requester);
-        n := c.spec_closures;
-        c.spec_closures = n + 1;
-        symbol.push(95);
-        symbol.push(99);
-        decimal(&mut symbol, n);
-        weak = 1;
-    } else {
-        symbol.push(95);
-        symbol.push(99);
-        decimal(&mut symbol, index);
-    }
     o(&mut c, "leaq ");
     mangle(&mut c, ".closure", symbol);
     o(&mut c, "(%rip),%rax\n");
     code := save(&mut c);
     rec_store(&mut c, obj, 0, code);
+    // Register the closure before `drop_name(envty)` so `type_key(envty)` sees it identically
+    // during fresh compilation and during fn-cache replay.
+    file := c.file;
+    module := module_copy(&mut c);
+    if c.validating == 0 {
+        tn := copy_names(&c.tnames);
+        bn := copy_numbers(&c.bindings);
+        c
+            .closures
+            .push(
+                Closure {
+                    decl: decl,
+                    start: start,
+                    file: file,
+                    module: module,
+                    captures: captures,
+                    names: names,
+                    params: params,
+                    ret: ret,
+                    symbol: symbol,
+                    tnames: tn,
+                    bindings: bn,
+                    regions: param_regions,
+                    self_name: self_name.copy(),
+                    thin: 0,
+                    written: written,
+                    weak: weak,
+                    unit: owner_unit,
+                    mode: mode,
+                    body_file: c.body_file,
+                    body_pos: c.body_pos,
+                    spec: c.current_spec,
+                    entry_eq: 0,
+                }
+            );
+    }
     o(&mut c, "leaq ");
     if frame_env {
         // The environment is frame words: its drop drops the captures in place and frees nothing.
@@ -54489,40 +55670,6 @@ fn closure_literal<a>(c: &a mut C) -> Val {
                 pointer_transfer(&mut c, captured, field_place);
             }
         }
-    }
-    file := c.file;
-    module := module_copy(&mut c);
-    if c.validating == 0 {
-        tn := copy_names(&c.tnames);
-        bn := copy_numbers(&c.bindings);
-        c
-            .closures
-            .push(
-                Closure {
-                    decl: decl,
-                    start: start,
-                    file: file,
-                    module: module,
-                    captures: captures,
-                    names: names,
-                    params: params,
-                    ret: ret,
-                    symbol: symbol,
-                    tnames: tn,
-                    bindings: bn,
-                    regions: param_regions,
-                    self_name: self_name.copy(),
-                    thin: 0,
-                    written: written,
-                    weak: weak,
-                    unit: owner_unit,
-                    mode: mode,
-                    body_file: c.body_file,
-                    body_pos: c.body_pos,
-                    spec: c.current_spec,
-                    entry_eq: 0,
-                }
-            );
     }
     if nested_mark != 18446744073709551615 {
         pop_locals(&mut c, nested_mark);
@@ -54730,6 +55877,81 @@ fn closure_body_end<a>(c: &a mut C, start: u64) -> u64 {
     }
     return i;
 }
+fn fn_closure_key<a, b, d, e, f, g>(c: &a mut C, unit: &b [u8], symbol: &d [u8], decl: u64, from_byte: u64, to_byte: u64, start_tok: u64, end_tok: u64, names: &e u8[][], params: &f u64[], ret: u64, envmode: u64, self_name: &g [u8], cl_idx: u64) -> u8[] {
+    mut sig := u8[];
+    mut deps := u64[];
+    old_lenient := c.spell_lenient.replace(1);
+    old_failed := c.spell_failed.replace(0);
+    old_sc := c.fn_spell_closures.replace(2);
+    iface_wv(&mut sig, envmode);
+    iface_wv(&mut sig, c.closures[cl_idx].thin);
+    iface_wv(&mut sig, c.closures[cl_idx].entry_eq);
+    iface_wv(&mut sig, c.closures[cl_idx].regions);
+    iface_ws(&mut sig, self_name);
+    first := c.decls[decl].first;
+    nc := c.decls[decl].count - 2;
+    iface_wv(&mut sig, nc);
+    for j in nc {
+        fname := c.fields[first + 2 + j].name.copy();
+        fty := c.fields[first + 2 + j].ty;
+        wr := c.closures[cl_idx].written[j];
+        iface_ws(&mut sig, fname);
+        iface_wv(&mut sig, wr);
+        iface_w_type(&mut c, &mut sig, &mut deps, fty);
+    }
+    iface_wv(&mut sig, params.len());
+    for j in params.len() {
+        iface_ws(&mut sig, names[j]);
+        iface_w_type(&mut c, &mut sig, &mut deps, params[j]);
+    }
+    iface_w_type(&mut c, &mut sig, &mut deps, ret);
+    failed := c.spell_failed;
+    c.spell_lenient = old_lenient;
+    c.spell_failed = old_failed;
+    c.fn_spell_closures = old_sc;
+    if failed != 0 {
+        return u8[];
+    }
+    dep_surface := fn_dep_surface(&mut c, start_tok, end_tok, &deps, 0);
+    place := fn_place(&mut c, start_tok);
+    mut key := u8[];
+    push_bytes(&mut key, "grail-fnkey-cl 1\nunit ");
+    push_bytes(&mut key, unit);
+    push_bytes(&mut key, "\nprefix ");
+    push_bytes(&mut key, c.lpart);
+    push_bytes(&mut key, "\nsymbol ");
+    push_bytes(&mut key, symbol);
+    push_bytes(&mut key, "\nflags ");
+    push_bytes(&mut key, c.fn_flags);
+    if c.contracts_mode != 0 {
+        push_bytes(&mut key, " contracts=");
+        decimal(&mut key, c.contracts_mode);
+    }
+    push_bytes(&mut key, "\ncompiler ");
+    push_bytes(&mut key, c.fn_id);
+    push_bytes(&mut key, "\nsurface ");
+    push_bytes(&mut key, dep_surface);
+    push_bytes(&mut key, "\ndecl ");
+    decimal(&mut key, to_byte - from_byte);
+    key.push(32);
+    key.append(c.src[from_byte.. to_byte]);
+    push_bytes(&mut key, "\nsig ");
+    decimal(&mut key, sig.len());
+    key.push(32);
+    key.append(sig);
+    push_bytes(&mut key, "\nfile ");
+    decimal(&mut key, c.file);
+    if c.debug != 0 {
+        push_bytes(&mut key, "\nline ");
+        decimal(&mut key, place.line);
+    }
+    push_bytes(&mut key, "\ncolumn ");
+    decimal(&mut key, place.col);
+    push_bytes(&mut key, "\nordinal ");
+    decimal(&mut key, scope_next(&c));
+    key.push(10);
+    return key;
+}
 // Emits the closure bodies recorded from `from` onward and returns how many there are.
 fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
     mut i := from;
@@ -54846,12 +56068,63 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
         unit := c.closures[i].unit.copy();
         weak := c.closures[i].weak;
         part(&mut c, unit);
+        mut cl_key_text := u8[];
+        mut cl_key_name := u8[];
+        mut cl_marks_at := u64[];
+        mut cl_candidate := 0;
+        mut cl_line := 0;
+        if start < c.toks.len() {
+            cl_line = c.toks[start].line;
+        }
+        cl_apply_mark := c.out.len();
+        cl_fact_mark := llvm::facts_len(&c.facts);
+        cl_drop_mark := c.drop_refs.len();
+        cl_closure_mark := c.closures.len();
+        if fn_on(&c) && (c.fn_dir.len() != 0) && (weak == 0) && (c.closures[i].spec == 0) && (c.closures[i].tnames.len() == 0) && (c.closures[i].bindings.len() == 0) && (c.validating == 0) && (start < c.toks.len()) {
+            mut cl_tok_end := body_end;
+            if (kind_at(&mut c, start) != 123) && (start < body_end) {
+                cl_tok_end = body_end - 1;
+            }
+            if (cl_tok_end < c.toks.len()) && (start <= cl_tok_end) {
+                cl_from := c.toks[start].start;
+                cl_to := c.toks[cl_tok_end].end;
+                cl_self := c.closures[i].self_name.copy();
+                ckey := fn_closure_key(&mut c, unit, symbol, decl, cl_from, cl_to, start, cl_tok_end, &names, &params, ret, envmode, cl_self, i);
+                if ckey.len() != 0 {
+                    cl_key_name = fncache::hash(ckey);
+                    hit := fn_load_unit(&mut c, cl_key_name, c.check_only != 0);
+                    if (hit.key.len() != 0) && same(hit.key, ckey) {
+                        mut readable := 1;
+                        regs := fn_regs_read(&mut c, hit.regs, &mut readable);
+                        if readable != 0 {
+                            fn_apply(&mut c, &hit, &regs, cl_line, start, 0, 0, 0);
+                            hit_name := cl_key_name.copy();
+                            c.fn_used.push(hit_name.copy());
+                            fn_pack_keep(&mut c, hit_name, &hit);
+                            c.fn_hits = c.fn_hits + 1;
+                            c.closure_env = 0;
+                            c.closure_spec = 0;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    cl_key_text = ckey;
+                    cl_marks_at = fn_marks(&c);
+                    cl_candidate = 1;
+                    c.fn_rec = 1;
+                    c.fn_closure_mark = cl_closure_mark;
+                    c.fn_regs = u8[];
+                    c.fn_reg_types = u64[];
+                }
+            }
+        }
         scope_begin(&mut c);
         if sites_on(&c) && (start < c.toks.len()) {
             base_line := c.toks[start].line;
             c.plan_at.push(c.out.len());
             site_base(&mut c, base_line);
         }
+        cl_text_mark := c.out.len();
         // A closure of a specialisation is weak like the specialisation: func_directive states the
         // binding once, so a per-module object never sees `.globl` turn `.weak`.
         mut mark := 0;
@@ -55009,6 +56282,59 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
             emit_thin_entry(&mut c, symbol, weak);
         }
         scope_end(&mut c);
+        c.fn_rec = 0;
+        if cl_candidate != 0 {
+            mut unit_ok := 1;
+            after := fn_marks(&c);
+            for r in after.len() {
+                if after[r] != cl_marks_at[r] {
+                    c.fn_why[r] = c.fn_why[r] + 1;
+                    unit_ok = 0;
+                }
+            }
+            if cl_closure_mark != c.closures.len() {
+                c.fn_why[FN_CLOSURE] = c.fn_why[FN_CLOSURE] + 1;
+                unit_ok = 0;
+            }
+            mut regs := FnReg[];
+            if unit_ok != 0 {
+                mut readable := 1;
+                written := c.fn_regs.copy();
+                regs = fn_regs_read(&mut c, written, &mut readable);
+                mut at := 0;
+                for ri in regs.len() {
+                    for rj in regs[ri].types.len() {
+                        if (c.fn_reg_types.len() <= at) || (c.fn_reg_types[at] != regs[ri].types[rj]) {
+                            readable = 0;
+                        }
+                        at += 1;
+                    }
+                }
+                if (readable == 0) || (at != c.fn_reg_types.len()) {
+                    c.fn_why[FN_UNSPELLED] = c.fn_why[FN_UNSPELLED] + 1;
+                    unit_ok = 0;
+                }
+            }
+            if unit_ok != 0 {
+                produced := fn_unit_of(&mut c, cl_key_text, cl_text_mark, cl_fact_mark);
+                filed_name := cl_key_name.copy();
+                fn_save_unit(&mut c, filed_name, &produced);
+                c.fn_used.push(filed_name);
+                c.fn_filed = c.fn_filed + 1;
+                c.out.truncate(cl_apply_mark);
+                llvm::facts_truncate(&mut c.facts, cl_fact_mark);
+                while cl_drop_mark < c.drop_refs.len() {
+                    c.drop_refs.pop()!;
+                }
+                k := c.lunit;
+                if (c.validating == 0) && (k != 0) && (k <= c.fnext.len()) {
+                    c.fnext[k - 1] = c.fnext[k - 1] - 1;
+                }
+                fn_apply(&mut c, &produced, &regs, cl_line, start, 0, 0, 0);
+            } else {
+                c.fn_kept = c.fn_kept + 1;
+            }
+        }
         c.closure_env = 0;
         c.closure_spec = 0;
         i += 1;
@@ -71745,6 +73071,7 @@ fn push_bytes<a, b>(out: &a mut u8[], s: &b [u8]) {
     return;
 }
 fn record_c_export<a, b>(c: &a mut C, sym: &b [u8]) {
+    fn_use(&mut c, FN_LINK);
     for i in c.c_exports.len() {
         if same(c.c_exports[i], sym) {
             return;
@@ -72720,6 +74047,41 @@ fn iface_w_ref<a>(c: &a mut C, out: &a mut u8[], decl: u64) {
     m := d.module.copy();
     n := d.name.copy();
     if same(m, ".closure") {
+        if c.fn_spell_closures == 2 {
+            iface_ws(&mut out, ".closure");
+            iface_ws(&mut out, n);
+            return;
+        }
+        if c.fn_spell_closures == 1 {
+            mut found_cl := 0;
+            mut cl_idx := 0;
+            mut j := c.fn_closure_mark;
+            while j < c.closures.len() {
+                if c.closures[j].decl == decl {
+                    cl_idx = j - c.fn_closure_mark;
+                    found_cl = 1;
+                    break;
+                }
+                j += 1;
+            }
+            if found_cl != 0 {
+                mut local := copy_bytes("u");
+                decimal(&mut local, cl_idx);
+                iface_ws(&mut out, ".closure");
+                iface_ws(&mut out, local);
+                return;
+            }
+            if c.closure_env != 0 {
+                iface_ws(&mut out, ".closure");
+                iface_ws(&mut out, n);
+                return;
+            }
+            if c.spell_lenient != 0 {
+                c.spell_failed = 1;
+                return;
+            }
+            iface_refuse("<interface>", "a closure environment is outside this unit");
+        }
         local := iface_env_name(&mut c, decl);
         iface_ws(&mut out, ".closure");
         iface_ws(&mut out, local);
@@ -72993,7 +74355,8 @@ fn iface_rt_num<a>(p: &a mut IR, s: &a [u8], n: u64) {
 fn iface_w_type<a>(c: &a mut C, out: &a mut u8[], deps: &a mut u64[], ty: u64) {
     // A type's encoding is a function of the type alone (interned types and declarations do not
     // change), and every declaration and unit key spells the same few types again and again.
-    if (ty < c.wty_bytes.len()) && (c.wty_bytes[ty].len() != 0) {
+    bypass_wty := (c.fn_spell_closures != 0) && (c.closures.len() != 0);
+    if !bypass_wty && (ty < c.wty_bytes.len()) && (c.wty_bytes[ty].len() != 0) {
         push_bytes(&mut out, c.wty_bytes[ty]);
         for i in c.wty_deps[ty].len() {
             deps.push(c.wty_deps[ty][i]);
@@ -73005,7 +74368,7 @@ fn iface_w_type<a>(c: &a mut C, out: &a mut u8[], deps: &a mut u64[], ty: u64) {
     failed_before := c.spell_failed;
     iface_w_type_now(&mut c, &mut out, &mut deps, ty);
     // A type with no spelling is not remembered: the refusal or the lenient flag happens again.
-    if (failed_before == 0) && (c.spell_failed == 0) && (ty < c.types.len()) {
+    if !bypass_wty && (failed_before == 0) && (c.spell_failed == 0) && (ty < c.types.len()) {
         while c.wty_bytes.len() <= ty {
             c.wty_bytes.push(u8[]);
             c.wty_deps.push(u64[]);
@@ -77959,6 +79322,27 @@ fn virtual_source<a, b>(c: &a mut C, path: &b [u8], text: &b [u8]) -> u64 {
 // `.closure::envN` names an environment record this file carries: an importer rebuilds it here as
 // a fresh `.closure` declaration, so a closure type's captured fields survive the boundary.
 fn iface_env_type<a, b>(c: &a mut C, p: &a mut IR, local: &b [u8]) -> u64 {
+    if (c.fn_replay_decls.len() != 0) && (local.len() >= 2) && (local[0] == 117) {
+        mut idx := 0;
+        mut valid := 1;
+        for i in 1..local.len() {
+            ch := local[i];
+            if (ch < 48) || (57 < ch) {
+                valid = 0;
+                break;
+            }
+            idx = idx * 10 + (ch - 48).u64();
+        }
+        if (valid != 0) && (idx < c.fn_replay_decls.len()) {
+            return intern_args(&mut c, 8, c.fn_replay_decls[idx], 0, u64[], u64[]);
+        }
+    }
+    if (c.closure_env != 0) && (local.len() >= 8) && (local[0] == 67) {
+        found := find_decl_internal(&mut c, ".closure", local);
+        if found != 0 {
+            return intern_args(&mut c, 8, found - 1, 0, u64[], u64[]);
+        }
+    }
     decl := iface_env_decl(&mut c, local);
     if decl == 0 {
         iface_bad(&mut p, "carries a reference to an environment record this program does not declare");
@@ -78390,6 +79774,7 @@ pub fn main() -> u64 {
         plat: 0,
         cpu: 0,
         debug: 0,
+        fast: 0,
         lines: 0,
         no_debug_info: 0,
         backend: 0,
@@ -78424,6 +79809,7 @@ pub fn main() -> u64 {
         fn_text_at: 0,
         debug_funcs: DebugFunc[],
         debug_vars: DebugVar[],
+        debug_type_idx: u64[],
         debug_types: DebugType[],
         arg_offset: 0,
         file_text: u8[][],
@@ -78954,7 +80340,18 @@ pub fn main() -> u64 {
         fn_regs: u8[],
         fn_reg_types: u64[],
         fn_uses: u64[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        fn_why: u64[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        fn_why: u64[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        fn_closures: 0,
+        fn_closure_decls: 0,
+        fn_closure_mark: 0,
+        fn_spell_closures: 0,
+        fn_replay_decls: u64[],
+        fn_base_surface: u8[],
+        fn_decl_hash: u64[],
+        fn_sym_keys: u8[][],
+        fn_sym_vals: u64[],
+        fn_sym_idx: u64[],
+        fn_dep_ready: 0
     };
     c.target = host::target();
     for k in 5 {
@@ -79366,6 +80763,9 @@ pub fn main() -> u64 {
                     if same(option, "--debug") {
                         c.debug = 1;
                         offset += 1;
+                    } else if same(option, "--fast") || same(option, "-O0") {
+                        c.fast = 1;
+                        offset += 1;
                     } else if same(option, "--no-debug-info") {
                         c.no_debug_info = 1;
                         offset += 1;
@@ -79543,7 +80943,7 @@ pub fn main() -> u64 {
     }
     // Splitting is a build-shape change on the native assembly path; the line tables and the LLVM
     // route inspect the whole stream, and the Mach-O/PE writers rewrite it after selection.
-    if (c.split != 0) && ((c.target != 0) || (c.plat != 0) || (c.debug != 0) || (c.backend != 0)) {
+    if (c.split != 0) && ((c.target != 0) || (c.plat != 0) || (c.debug != 0) || (c.fast != 0) || (c.backend != 0)) {
         fail_option(
             &mut c,
             "--split is implemented for the Linux x86_64 assembler path, without --debug"
@@ -79692,6 +81092,7 @@ pub fn main() -> u64 {
             // while a body is emitted must not move the surface under the bodies that follow it.
             c.fn_flags = fn_flags_now(&mut c, 0);
             c.fn_surface = fn_surface_now(&mut c);
+            fn_surface_build(&mut c);
             fncache::ensure(c.fn_dir);
             fn_pack_open(&mut c);
         }
@@ -79766,7 +81167,7 @@ pub fn main() -> u64 {
     // optimisation or assembly) so downstream modules can start right away. In --backend=llvm
     // (non-check), publication waits until record_lifted_sigs adds cross-module LLVM signatures.
     if (c.backend == 0) || (c.check_only != 0) {
-        emit_rt := (c.check_only != 0) || (c.debug != 0);
+        emit_rt := (c.check_only != 0) || (c.debug != 0) || (c.fast != 0);
         iface_emit_facts(&mut c, emit_rt);
     }
     if c.no_entry != 0 {
@@ -80100,13 +81501,14 @@ pub fn main() -> u64 {
     mut ir_text := u8[];
     mut call_syms := u8[][];
     mut call_counts := u64[];
-    if (c.debug != 0) || (c.backend != 0) {
-        out = copy_bytes(c.out);
-        // A debug build skips the optimiser but not the lowering of the leaf accessors, which
-        // would otherwise stay calls (`rt_slot4` per `f32[]` element). The LLVM lifter models the
-        // calls themselves, so its stream keeps them.
-        if (c.debug != 0) && (c.backend == 0) && (c.emit_ir == 0) {
+    if (c.debug != 0) || (c.fast != 0) || (c.backend != 0) {
+        out = c.out.replace(u8[]);
+        // A debug or --fast build skips the optimiser but not the lowering of the leaf accessors,
+        // which would otherwise stay calls (`rt_slot4` per `f32[]` element). The LLVM lifter models
+        // the calls themselves, so its stream keeps them.
+        if ((c.debug != 0) || (c.fast != 0)) && (c.backend == 0) && (c.emit_ir == 0) {
             out = optimize::lower_leaf_calls(out);
+            jobs::phase("leaf-lowered");
         }
     } else {
         if c.split != 0 {
@@ -80195,10 +81597,12 @@ pub fn main() -> u64 {
         }
         if c.debug != 0 {
             out = debug_locs(out);
+            jobs::phase("debug-locs");
         }
         if (c.debug != 0) || (c.debug_funcs.len() != 0) {
             sections := debug_sections(&c, &c.debug_funcs, host::arg(2 + offset));
             out.append(sections);
+            jobs::phase("debug-sections");
         }
         if c.backend != 0 {
             // LLVM IR for the lifted functions beside the native remainder: PATH.ll and PATH.

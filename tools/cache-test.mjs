@@ -909,17 +909,17 @@ function proveUnits(count) {
   assert.equal(referenceBuild(output).status, 0, 'the uncached body-only build failed');
   assert.deepEqual(bytes(output), bodyImage, 'the body-only edit is not the uncached build');
 
-  // (4) an interface change: a new `pub` function moves the big module's declaration surface, and
-  // the surface is in every key of that module, so every one of its units is a miss - not one
-  // replayed body. The modules nobody touched are still module-level hits, so one edit does not
-  // throw the store away.
+  // (4) an interface change: a new `pub` function moves the big module's exported interface, while
+  // per-function dependency fingerprints keep every unchanged body that does not name `extra` as a
+  // fn-cache hit. The modules nobody touched are still module-level hits, so one edit does not throw
+  // the store away.
   writeFileSync(bigPath, `${readFileSync(bigPath, 'utf8')}\npub fn extra(x: u64) -> u64 {\n    return x + 1;\n}\n`);
   const surface = build(['--cache', '-o', output], { measure: true });
   assert.equal(surface.status, 0, `the interface edit failed\n${surface.output}`);
   assert.equal(surface.line.names[0], 'big', `the edited module must rerun first:\n${surface.output}`);
   const bigAfter = forModule(unitLines(surface.output), 'big');
-  assert.equal(bigAfter.hits, 0, `a surface change must invalidate every unit of the module:\n${surface.output}`);
-  assert.ok(bigAfter.filed >= bigFiled, `every body of the module is emitted and filed again:\n${surface.output}`);
+  assert.equal(bigAfter.hits, bigFiled, `an unrelated addition must preserve every unchanged unit of the module:\n${surface.output}`);
+  assert.equal(bigAfter.filed, 1, `only the added body is emitted and filed:\n${surface.output}`);
   assert.ok(surface.line.hits >= 3, `a surface change must not throw away the modules before it:\n${surface.output}`);
   const surfaceImage = bytes(output);
   assert.equal(referenceBuild(output).status, 0, 'the uncached surface build failed');

@@ -1452,6 +1452,9 @@ fn build_argv<a, b, d, e, g, k>(
     if debug != 0 {
         command.push(copy("--debug"));
     }
+    if (flags / 8388608) % 2 != 0 {
+        command.push(copy("--fast"));
+    }
     if (flags / 131072) % 2 != 0 {
         command.push(copy("--no-debug-info"));
     }
@@ -1638,6 +1641,10 @@ fn compile_mode<a, b, d, e, g, k>(
         say("grail: --shared/--staticlib and --split cannot be combined");
         return 1;
     }
+    if ((flags / 8388608) % 2 != 0) && (split != 0) {
+        say("grail: --fast and --split cannot be combined");
+        return 1;
+    }
     build_start := host::now_ms();
     if release != 0 {
         // The LLVM backend lifts the Linux streams; a release build of another platform, or one
@@ -1649,6 +1656,10 @@ fn compile_mode<a, b, d, e, g, k>(
         }
         if debug != 0 {
             say("grail: --release and --debug cannot be combined yet: the LLVM backend writes no line tables");
+            return 1;
+        }
+        if (flags / 8388608) % 2 != 0 {
+            say("grail: --release and --fast cannot be combined");
             return 1;
         }
         if split != 0 {
@@ -7952,7 +7963,8 @@ struct Options {
     shared: u64,
     staticlib: u64,
     // 0 default (thin), 1 `--lto=thin`, 2 `--lto=off`.
-    lto: u64
+    lto: u64,
+    fast: u64
 }
 // The code-generation flag vector, in one place: it is what the compiler is told, and what the build
 // cache keys on. Bit 0 check only, 1 debug, 2 deny ambient host, 3 split, 4/5 overflow, 6 cache,
@@ -8005,6 +8017,8 @@ fn flag_bits<a>(o: &a Options, check_only: bool = false) -> u64 {
         * 2097152
         + (o.lto == 2).u64()
         * 4194304
+        + o.fast
+        * 8388608
         // A release build wraps by default; `--overflow=` on the command line still decides.
         + ((o.release != 0) && (o.overflow == 0)).u64()
         * 16;
@@ -8128,6 +8142,7 @@ const F_SHARED: u64 = 50;
 const F_STATICLIB: u64 = 51;
 const F_LTO_THIN: u64 = 52;
 const F_LTO_OFF: u64 = 53;
+const F_FAST: u64 = 54;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -8142,6 +8157,8 @@ fn flag_table() -> Flag[] {
         Flag { word: copy("--print-inputs"), kind: FLAG_TEXT, field: F_INPUTS },
         Flag { word: copy("--check"), kind: FLAG_SWITCH, field: F_CHECK },
         Flag { word: copy("--debug"), kind: FLAG_SWITCH, field: F_DEBUG },
+        Flag { word: copy("--fast"), kind: FLAG_SWITCH, field: F_FAST },
+        Flag { word: copy("-O0"), kind: FLAG_SWITCH, field: F_FAST },
         Flag { word: copy("--no-debug-info"), kind: FLAG_SWITCH, field: F_NO_DEBUG },
         Flag { word: copy("--release"), kind: FLAG_SWITCH, field: F_RELEASE },
         Flag { word: copy("--cpu"), kind: FLAG_TEXT, field: F_CPU },
@@ -8306,6 +8323,8 @@ fn switch_on<a>(o: &a mut Options, field: u64) {
         o.lto = 1;
     } else if field == F_LTO_OFF {
         o.lto = 2;
+    } else if field == F_FAST {
+        o.fast = 1;
     }
 }
 // The word a flag takes, stored in the slot its row names. The kind decides which setter it is.
@@ -8397,6 +8416,7 @@ fn options<a>(args: &a u8[][]) -> Options {
         shared: 0,
         staticlib: 0,
         lto: 0,
+        fast: 0,
     };
     table := flag_table();
     mut i := 0;
