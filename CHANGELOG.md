@@ -1,5 +1,9 @@
 ## Unreleased
 
+## [0.4.2] (2026-12-10)
+
+- **Build C-ABI libraries on Linux x86-64**: `grail build --shared` produces a position-independent ELF shared library (`.so`), and `grail build --staticlib` produces a static archive (`.a`). Libraries expose public `extern "C"` functions while keeping Grail runtime symbols private, so C programs and Grail executables can link them without symbol collisions. Both modes support development and `--release` builds; neither can be combined with `--split`.
+
 ## [0.4.1] (2026-12-08)
 
 - **Diagnostics spell where `?` binds (`compiler/native.grl`)**: a reference to or box of an optional prints as `&(T?)` / `&mut (T?)` / `^(T?)`, and an optional raw pointer as `(*T)?`. Before, `&(T?)` printed as `&T?`, the optional reference, so a mismatch between the two read "expected `&T?`, found `&T?`". A mismatch that differs only in where the `?` binds also gets a help line naming both spellings. Parsing is unchanged.
