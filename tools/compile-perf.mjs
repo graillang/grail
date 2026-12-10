@@ -55,19 +55,23 @@ const programs = {
 };
 // The toolchain's own modules - runtime, platform and standard library - checked and built once into
 // a template store.
-const template = join(work, 'template');
-mkdirSync(template, { recursive: true });
-writeFileSync(join(template, 'main.grl'), 'fn main() {\n    println("template");\n}\n');
-measure([compiler, 'cache', 'warm'], { cwd: template, env: { ...process.env, GRAIL_CACHE_DIR: join(template, 'store') } });
+function warmStore(grail, label) {
+  const dir = join(work, `template-${label}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'main.grl'), 'fn main() {\n    println("template");\n}\n');
+  measure([grail, 'cache', 'warm'], { cwd: dir, env: { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') } });
+  return join(dir, 'store');
+}
 // One compiler's rows: the checks, then syn1000 built cold and after the edit, in one directory, so
 // the second build has the first one's store. `prefix` names the compiler's rows.
 const figures = {};
 function rows(grail, prefix) {
+  const templateStore = warmStore(grail, prefix || 'dev');
   for (const [name, text] of Object.entries(programs)) {
     const dir = join(work, `${prefix}${name}`);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'main.grl'), text);
-    cpSync(join(template, 'store'), join(dir, 'store'), { recursive: true });
+    cpSync(templateStore, join(dir, 'store'), { recursive: true });
     const env = { ...process.env, GRAIL_JOBS: '1', GRAIL_CACHE_DIR: join(dir, 'store') };
     const m = measure([grail, 'check', 'main.grl'], { cwd: dir, env });
     if (!(m.instructions > 0)) {
@@ -80,7 +84,7 @@ function rows(grail, prefix) {
   const dir = join(work, `${prefix}build-syn1000`);
   mkdirSync(dir, { recursive: true });
   const text = programs.syn1000;
-  cpSync(join(template, 'store'), join(dir, 'store'), { recursive: true });
+  cpSync(templateStore, join(dir, 'store'), { recursive: true });
   const env = { ...process.env, GRAIL_JOBS: '1', GRAIL_CACHE_DIR: join(dir, 'store') };
   const at = text.indexOf('% 1000', text.search(/fn work500\(/));
   const edited = text.slice(0, at) + '% 1001' + text.slice(at + 6);
