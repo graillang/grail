@@ -1099,8 +1099,8 @@ fn slots_live_in<a, b>(o: &a ir::Body, s: &b [u8], cands: &u64[], prologue: u64)
     // Worked out once for every chunk: each line's jump target and whether a call never returns,
     // and the slots an address-taking or opaque line uses, which count as read.
     last := o.op.len();
-    mut tgt := u64[];
-    mut stops := u64[];
+    mut tgt := u64[0; last];
+    mut stops := u64[0; last];
     mut top := 0;
     for c in cands.len() {
         if top < cands[c] + 1 {
@@ -1114,8 +1114,8 @@ fn slots_live_in<a, b>(o: &a ir::Body, s: &b [u8], cands: &u64[], prologue: u64)
         if ir::is_jump(op) && (op != 15) {
             t = jump_target(&o, i);
         }
-        tgt.push(t);
-        stops.push(((op == 15) && never_returns(&o, s, i)).u64());
+        tgt[i] = t;
+        stops[i] = ((op == 15) && never_returns(&o, s, i)).u64();
         if (o.del[i] == 0) && ((op == 3) || (op == 0)) {
             if (o.k0[i] == 2) && (o.v0[i] % 8 == 0) && (o.v0[i] / 8 < top) {
                 ir::put(&mut opaque, o.v0[i] / 8, 1);
@@ -1459,7 +1459,7 @@ pub fn leaf_expansion<a, b>(out: &a mut u8[], op: u64, label: &b [u8], n: u64, m
         out.append("movq (%rdi),%rax\nleaq (%rax,%rsi,4),%rax\n");
         return;
     }
-    if op == 45 || op == 46 {
+    if op == 45 || op == 46 || op == 57 {
         fast := n;
         done := more;
         app(&mut out, "movq 8(%rdi),%rcx\ncmpq 16(%rdi),%rcx\njb .L");
@@ -1467,6 +1467,8 @@ pub fn leaf_expansion<a, b>(out: &a mut u8[], op: u64, label: &b [u8], n: u64, m
         put_num(&mut out, fast);
         if op == 45 {
             app(&mut out, "\ncall rt_push\njmp .L");
+        } else if op == 57 {
+            app(&mut out, "\ncall rt_push4\njmp .L");
         } else {
             app(&mut out, "\ncall rt_pushb\njmp .L");
         }
@@ -1480,6 +1482,11 @@ pub fn leaf_expansion<a, b>(out: &a mut u8[], op: u64, label: &b [u8], n: u64, m
                 &mut out,
                 ":\nmovq (%rdi),%rdx\nmovq %rsi,(%rdx,%rcx,8)\nincq %rcx\nmovq %rcx,8(%rdi)\n"
             );
+        } else if op == 57 {
+            app(
+                &mut out,
+                ":\nmovq (%rdi),%rdx\nmovl %esi,(%rdx,%rcx,4)\nincq %rcx\nmovq %rcx,8(%rdi)\n"
+            );
         } else {
             app(
                 &mut out,
@@ -1492,6 +1499,76 @@ pub fn leaf_expansion<a, b>(out: &a mut u8[], op: u64, label: &b [u8], n: u64, m
         app(&mut out, ":\n");
         return;
     }
+    if op == 56 {
+        app(&mut out, "call rt_pushwk\n");
+        return;
+    }
+}
+// Inline fast path for `rt_pushwk` when the element width in %rdx is a small constant multiple of
+// 8 bytes (up to 64 bytes, e.g. lexer::Token = 40 bytes): check len < cap inline, copy the words
+// via %r8, and only branch to `call rt_pushwk` on growth.
+fn pushwk_const_width<a, b>(o: &a ir::Body, s: &b [u8], i: u64) -> u64 {
+    mut p := i;
+    mut steps := 0;
+    while (p > 0) && (steps < 16) {
+        p -= 1;
+        if o.del[p] != 0 {
+            continue;
+        }
+        steps += 1;
+        op := o.op[p];
+        if ((op == 1) || (op == 2)) && (o.k0[p] == 3) && (o.k1[p] == 1) && (o.v1[p] == 2) {
+            a := o.s0[p];
+            e := o.e0[p];
+            if (a + 1 >= e) || (s[a] != 36) {
+                return 0;
+            }
+            mut v: u64 = 0;
+            mut j := a + 1;
+            while j < e {
+                ch := s[j];
+                if (ch < 48) || (57 < ch) {
+                    return 0;
+                }
+                v = v * 10 + ch.u64() - 48;
+                j += 1;
+            }
+            return v;
+        }
+        if (op == 0) || (op == 15) || (op == 31) || (op == 32) || (op >= 100) || ir::is_jump(op) || ((ir::writes(o, p) & 4) != 0) {
+            return 0;
+        }
+    }
+    return 0;
+}
+fn pushwk_expansion<a, b>(out: &a mut u8[], label: &b [u8], fast: u64, done: u64, w: u64) {
+    app(&mut out, "movq 8(%rdi),%rcx\ncmpq 16(%rdi),%rcx\njb .L");
+    out.append(label);
+    put_num(&mut out, fast);
+    app(&mut out, "\ncall rt_pushwk\njmp .L");
+    out.append(label);
+    put_num(&mut out, done);
+    app(&mut out, "\n.L");
+    out.append(label);
+    put_num(&mut out, fast);
+    app(&mut out, ":\nmovq %rcx,%rax\nimulq %rdx,%rax\naddq (%rdi),%rax\n");
+    mut off: u64 = 0;
+    while off < w {
+        if off == 0 {
+            app(&mut out, "movq (%rsi),%r8\nmovq %r8,(%rax)\n");
+        } else {
+            app(&mut out, "movq ");
+            put_num(&mut out, off);
+            app(&mut out, "(%rsi),%r8\nmovq %r8,");
+            put_num(&mut out, off);
+            app(&mut out, "(%rax)\n");
+        }
+        off += 8;
+    }
+    app(&mut out, "incq %rcx\nmovq %rcx,8(%rdi)\nmovq $0,%rax\n.L");
+    out.append(label);
+    put_num(&mut out, done);
+    app(&mut out, ":\n");
 }
 fn put_num<a>(out: &a mut u8[], n: u64) {
     if 9 < n {
@@ -2176,7 +2253,7 @@ pub fn lower_leaf_calls<a>(s: &a [u8]) -> u8[] {
             n += 1;
             first := n;
             mut more := 0;
-            if op == 45 || op == 46 {
+            if op == 45 || op == 46 || op == 57 {
                 n += 1;
                 more = n;
             }
@@ -2197,7 +2274,8 @@ fn leaf_op<a>(name: &a [u8]) -> u64 {
     names := u8[][copy_text("rt_slot"), copy_text("rt_at"), copy_text("rt_len"), copy_text("rt_xchg"),
         copy_text("rt_atb"), copy_text("rt_push"), copy_text("rt_pushb"), copy_text("rt_slotu"),
         copy_text("rt_atbu"), copy_text("rt_slot4"), copy_text("rt_slot4u"), copy_text("rt_at4"),
-        copy_text("rt_slotw"), copy_text("rt_aslot"), copy_text("rt_aslotu"), copy_text("rt_write")];
+        copy_text("rt_slotw"), copy_text("rt_aslot"), copy_text("rt_aslotu"), copy_text("rt_write"),
+        copy_text("rt_pushwk"), copy_text("rt_push4")];
     for i in names.len() {
         if names[i].len() == name.len() {
             mut same := true;
@@ -2241,7 +2319,23 @@ fn emit_line<a, b>(o: &a mut ir::Body, s: &b [u8], i: u64) {
         array_imm_expansion(&mut o, s, i);
         return;
     }
-    if (39 < op) && (op < 56) {
+    if (39 < op) && (op < 58) {
+        if op == 56 {
+            w := pushwk_const_width(&o, s, i);
+            if (w >= 8) && (w <= 64) && ((w & 7) == 0) {
+                mut label := u8[];
+                label.append("opt");
+                prefix := o.uprefix.copy();
+                label.append(prefix);
+                label.push(95);
+                fast := ir::uniq_take(&mut o);
+                done := ir::uniq_take(&mut o);
+                pushwk_expansion(&mut o.out, label, fast, done, w);
+                return;
+            }
+            app(&mut o.out, "call rt_pushwk\n");
+            return;
+        }
         mut label := u8[];
         label.append("opt");
         prefix := o.uprefix.copy();
@@ -2250,10 +2344,10 @@ fn emit_line<a, b>(o: &a mut ir::Body, s: &b [u8], i: u64) {
         // Only the forms with labels number them, as they always have.
         mut n := 0;
         mut more := 0;
-        if op == 40 || op == 41 || op == 44 || op == 49 || op == 51 || op == 52 || op == 53 || op == 55 || op == 45 || op == 46 {
+        if op == 40 || op == 41 || op == 44 || op == 49 || op == 51 || op == 52 || op == 53 || op == 55 || op == 45 || op == 46 || op == 57 {
             n = ir::uniq_take(&mut o);
         }
-        if op == 45 || op == 46 {
+        if op == 45 || op == 46 || op == 57 {
             more = ir::uniq_take(&mut o);
         }
         leaf_expansion(&mut o.out, op, label, n, more, 0);
@@ -2481,10 +2575,9 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
     bump(&mut o);
     mut refs := u64[];
     if minlab != 0 {
-        for x in maxlab - base + 1 {
-            o.table.push(0);
-            refs.push(0);
-        }
+        nlab := maxlab - base + 1;
+        o.table = u64[0; nlab];
+        refs = u64[0; nlab];
         for i in last {
             if o.lab[i] != 0 {
                 ir::put(&mut o.table, o.lab[i] - 1 - base, i + 1);
@@ -2605,12 +2698,8 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
     // At a drop helper call, the SSE registers (bit per register number) to save around it.
     mut xsave := u64[0; last];
     if prologue != 0 {
-        mut opens := u64[];
-        mut closes := u64[];
-        for i in last + 1 {
-            opens.push(0);
-            closes.push(0);
-        }
+        mut opens := u64[0; last + 1];
+        mut closes := u64[0; last + 1];
         for i in last {
             op := o.op[i];
             if ir::is_jump(op) && op != 15 && o.del[i] == 0 {
@@ -2932,12 +3021,8 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
         }
         // Which promoted slot each rewritten line reads (lsrc) and writes (ldst), +1: the f32
         // narrowing needs the slot behind a register that several slots share.
-        mut lsrc := u64[];
-        mut ldst := u64[];
-        for i in last {
-            lsrc.push(0);
-            ldst.push(0);
-        }
+        mut lsrc := u64[0; last];
+        mut ldst := u64[0; last];
         if (chosen.len() != 0) || (xchosen.len() != 0) {
             for i in last {
                 if o.del[i] == 0 {
@@ -3714,7 +3799,7 @@ fn xmm_live<a, b>(o: &a ir::Body, s: &b [u8], cands: &u64[], lin: &mut u64[], pr
             }
             continue;
         }
-        if (op == 45) || (op == 46) {
+        if (op == 45) || (op == 46) || (op == 56) || (op == 57) {
             was := out[0];
             ir::put(&mut out, 0, was | live);
             continue;
@@ -3752,14 +3837,10 @@ fn xmm_live<a, b>(o: &a ir::Body, s: &b [u8], cands: &u64[], lin: &mut u64[], pr
 // cleared frame's 0).
 fn xmm_choose<a, b, c>(o: &a ir::Body, s: &b [u8], f: &c mut F, ns: u64, prologue: u64, regs: &mut u64[], slots: &mut u64[], init: &mut u64[], xsave: &mut u64[]) {
     last := o.op.len();
-    mut ok := u64[];
-    mut fl := u64[];
+    mut ok := u64[1; ns];
+    mut fl := u64[0; ns];
     // The SSE registers (bit per register number) the body already uses by name.
     mut named := 0;
-    for n in ns {
-        ok.push(1);
-        fl.push(0);
-    }
     for i in last {
         if (o.del[i] != 0) || (o.op[i] == 101) || (o.op[i] == 100) {
             continue;
@@ -4881,12 +4962,8 @@ fn live_out<a>(o: &a mut ir::Body) -> u64[] {
 fn loop_consts<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64, pre: &mut u64[], pre_line: &mut u64[], pre_val: &mut u64[], fl: &mut XFlow) {
     // Precompute the earliest and latest live non-call jump targeting each line so label and
     // loop-entry checks are O(1) per line instead of scanning all instructions per label.
-    mut min_jmp := u64[];
-    mut max_jmp := u64[];
-    for _ in last {
-        min_jmp.push(last);
-        max_jmp.push(0);
-    }
+    mut min_jmp := u64[last; last];
+    mut max_jmp := u64[0; last];
     for i in last {
         if (o.del[i] == 0) && ir::is_jump(o.op[i]) && (o.op[i] != 15) {
             g := jump_target(&o, i);
@@ -4936,7 +5013,7 @@ fn loop_consts<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64, pre: &mut u64[],
                 continue;
             }
             op := o.op[y];
-            if (op == 0) || (op == 45) || (op == 46) || ((op == 15) && !never_returns(&o, s, y)) {
+            if (op == 0) || (op == 45) || (op == 46) || (op == 56) || (op == 57) || ((op == 15) && !never_returns(&o, s, y)) {
                 ok = false;
             }
             if ir::is_jump(op) && (op != 15) {
@@ -7812,13 +7889,17 @@ fn lea_slot_operands<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) {
             ir::put(&mut addr_taken, o.v0[i] / 8, 1);
         }
     }
+    // Reuse one generation-stamped array across every `leaq` in the body instead of allocating
+    // and zeroing a fresh `u64[0; ns + 1]` per `leaq`.
+    mut held_slot := u64[0; ns + 1];
+    mut gen: u64 = 0;
     for i in last {
         if (o.del[i] != 0) || (o.op[i] != 3) || (o.k0[i] != 2) || (o.k1[i] != 1) {
             continue;
         }
+        gen += 1;
         slot := o.v0[i];
         mut held: u64 = ir::bit(o.v1[i]);
-        mut held_slot := u64[0; ns + 1];
         mut held_slots := 0;
         mut j := i + 1;
         while (j < last) && ((held != 0) || (held_slots != 0)) {
@@ -7853,16 +7934,16 @@ fn lea_slot_operands<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) {
                 }
             }
             copied_reg := (op == 1) && (o.k0[j] == 1) && (o.k1[j] == 1) && ((held & ir::bit(o.v0[j])) != 0);
-            loaded_slot := (op == 1) && (o.k0[j] == 2) && (o.k1[j] == 1) && (o.v0[j] / 8 < held_slot.len()) && (held_slot[o.v0[j] / 8] != 0);
+            loaded_slot := (op == 1) && (o.k0[j] == 2) && (o.k1[j] == 1) && (o.v0[j] / 8 < held_slot.len()) && (held_slot[o.v0[j] / 8] == gen);
             stored_slot := (op == 1) && (o.k0[j] == 1) && (o.k1[j] == 2) && ((held & ir::bit(o.v0[j])) != 0) && (o.v1[j] != slot) && (o.v1[j] / 8 < addr_taken.len()) && (addr_taken[o.v1[j] / 8] == 0);
             if (o.k1[j] == 2) && (o.v1[j] / 8 < held_slot.len()) {
                 idx := o.v1[j] / 8;
                 if stored_slot {
-                    if held_slot[idx] == 0 {
-                        ir::put(&mut held_slot, idx, 1);
+                    if held_slot[idx] != gen {
+                        ir::put(&mut held_slot, idx, gen);
                         held_slots += 1;
                     }
-                } else if held_slot[idx] != 0 {
+                } else if held_slot[idx] == gen {
                     ir::put(&mut held_slot, idx, 0);
                     held_slots -= 1;
                 }
@@ -9137,7 +9218,7 @@ fn inline_candidate<a, b, c>(o: &a mut ir::Body, s: &b [u8], prologue: u64, chos
                     if 96 < count {
                         return;
                     }
-                    if op == 0 || op == 31 || op == 32 || op == 45 || op == 46 {
+                    if op == 0 || op == 31 || op == 32 || op == 45 || op == 46 || op == 56 || op == 57 {
                         return;
                     }
                     // A slot used where a register cannot stand - its address taken (`leaq -8(%rbp)`,
@@ -10773,9 +10854,7 @@ fn verify_memo<a>(unit_key: &a [u8]) -> bool {
     return (unit_key.len() != 0) && (host::env("GRAIL_MEMO_VERIFY").len() != 0);
 }
 fn copy_text<a>(text: &a [u8]) -> u8[] {
-    mut out := u8[];
-    out.append(text);
-    return out;
+    return text.copy();
 }
 fn hex_word<a>(out: &a mut u8[], n: u64) {
     mut shift := 64;

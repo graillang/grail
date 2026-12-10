@@ -226,7 +226,10 @@ pub fn arg_regs() -> u64 {
 // which take the value in rdi alone. A register mask with bit 63 set; 0 for any other call, which
 // reads every argument register.
 pub fn call_args<b>(s: &b [u8], a: u64, e: u64) -> u64 {
-    if (e - a == 18) && at(s, a, ".D") {
+    if (e - a == 18) && (at(s, a, ".D") || at(s, a, ".P")) {
+        return 9223372036854775808 + 128;
+    }
+    if same_range(s, a, e, "rt_drop_seq") || same_range(s, a, e, "rt_free") {
         return 9223372036854775808 + 128;
     }
     if same_range(s, a, e, "rt_abort") {
@@ -1240,6 +1243,12 @@ fn parse_line<a, b>(o: &a mut Body, s: &b [u8], a: u64, e: u64) {
             if same_range(s, first, e, "rt_write") {
                 fast = 55;
             }
+            if same_range(s, first, e, "rt_pushwk") {
+                fast = 56;
+            }
+            if same_range(s, first, e, "rt_push4") {
+                fast = 57;
+            }
             if fast != 0 {
                 // stays: the written place is indexed (`&mut o.op[last]`), and two-phase defers
                 // only a plain `&mut path`, so the length read is part of taking the place.
@@ -1363,9 +1372,13 @@ pub fn reads<a>(o: &a Body, i: u64) -> u64 {
     if op == 54 {
         return 196;
     }
-    if op == 55 {
-        // rt_write: the vector in rdi, the index in rsi, the byte in rdx.
+    if op == 55 || op == 56 {
+        // rt_write / rt_pushwk: the vector in rdi, index/src in rsi, byte/width in rdx.
         return 196;
+    }
+    if op == 57 {
+        // rt_push4: the vector in rdi, element in rsi.
+        return 192;
     }
     if op == 42 {
         return 128;
@@ -1444,7 +1457,7 @@ pub fn writes<a>(o: &a Body, i: u64) -> u64 {
     if (39 < op) && (op < 45) {
         return 1;
     }
-    if op == 45 || op == 46 {
+    if op == 45 || op == 46 || op == 56 || op == 57 {
         return caller_saved();
     }
     if (46 < op) && (op < 56) {
@@ -2152,7 +2165,7 @@ pub fn count_calls<a>(o: &a Body) -> u64 {
         // pseudo-instructions 40..55: the front end wrote them with `call_out`, so they are calls the
         // recorder counted even when the printer inlines them.
         mut call := o.op[i] == 15;
-        if (39 < o.op[i]) && (o.op[i] < 56) {
+        if (39 < o.op[i]) && (o.op[i] < 58) {
             call = true;
         }
         if call {

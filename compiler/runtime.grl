@@ -1898,9 +1898,20 @@ fn rt_free_slow(ptr: u64) -> u64 {
         rt_abort();
     }
     size := raw_load(block);
-    // Classes of at least 512 KiB occupy their own arena. Return those mappings to the OS
-    // immediately; smaller freed objects remain reusable in the segregated slab caches.
+    // Classes of at least 512 KiB occupy their own arena. Retain at most one freed block per
+    // power-of-two class up to 2 MiB (bins 14..16) on the existing bin list so repeated large
+    // temporary buffers reuse their mapping without mmap/munmap and page-fault churn; rt_shutdown
+    // still unmaps every retained arena on exit. Larger (>= 4 MiB) or excess blocks unmap immediately.
     if (size < 524288) == 0 {
+        if size < 2097153 {
+            head := state.wrap_add(256).wrap_add(rt_block_bin(size).wrap_mul(8));
+            if raw_load(head) == 0 {
+                raw_store(block.wrap_add(8), 0);
+                raw_store(head, block);
+                raw_store(state.wrap_add(24), raw_load(state.wrap_add(24)).wrap_sub(1));
+                return 0;
+            }
+        }
         return rt_free_own(ptr);
     }
     head := state.wrap_add(256).wrap_add(rt_block_bin(size).wrap_mul(8));
@@ -2274,6 +2285,10 @@ fn rt_copy_bytes(dst: u64, src: u64, n: u64) -> u64 {
     while i < words {
         raw_store(dst.wrap_add(i), raw_load(src.wrap_add(i)));
         i = i.wrap_add(8);
+    }
+    if i.wrap_add(4) <= n {
+        raw_store32(dst.wrap_add(i), raw_load32(src.wrap_add(i)));
+        i = i.wrap_add(4);
     }
     while i < n {
         raw_putbyte(dst.wrap_add(i), raw_byte(src.wrap_add(i)));
@@ -2700,6 +2715,22 @@ fn rt_cstr_view(s: u64) -> u64 {
 }
 // Unzeroed allocation for runtime helpers that immediately overwrite every byte [0..n).
 fn rt_alloc_unzeroed(n: u64) -> u64 {
+    state := raw_state();
+    if (raw_load(state.wrap_add(3416)) == 0) & (n < 241) {
+        bin := (4294945360 >> (((n.wrap_add(15)) >> 4) << 1)) & 3;
+        head := state.wrap_add(256.wrap_add(bin << 3));
+        block := raw_load(head);
+        if block != 0 {
+            raw_store(head, raw_load(block.wrap_add(8)));
+            raw_store(block.wrap_add(8), 1);
+            live := state.wrap_add(24);
+            raw_store(live, raw_load(live).wrap_add(1));
+            return block.wrap_add(16);
+        }
+    }
+    return rt_alloc_unzeroed_slow(n);
+}
+fn rt_alloc_unzeroed_slow(n: u64) -> u64 {
     if raw_load(raw_state().wrap_add(3416)) == 0 {
         return rt_alloc_take(n, n);
     }
@@ -2724,31 +2755,31 @@ fn rt_append(dst: u64, src: u64) -> u64 {
 // instead of two; spare slab bytes serve small subsequent pushes/appends in place, and a larger
 // append moves the bytes to a buffer of their own (rt_reserveb).
 fn rt_copy(src: u64) -> u64 {
-    n := raw_load(src + 8);
+    n := raw_load(src.wrap_add(8));
     if n == 0 {
         return rt_new();
     }
-    need := 24 + n;
+    need := n.wrap_add(24);
     dst := rt_alloc_unzeroed(need);
-    cap := rt_usable_bytes(need) - 24;
-    raw_store(dst, dst + 24);
-    raw_store(dst + 8, n);
-    raw_store(dst + 16, cap);
-    rt_copy_bytes(dst + 24, raw_load(src), n);
+    cap := raw_load(dst.wrap_sub(16)).wrap_sub(40);
+    raw_store(dst, dst.wrap_add(24));
+    raw_store(dst.wrap_add(8), n);
+    raw_store(dst.wrap_add(16), cap);
+    rt_copy_bytes(dst.wrap_add(24), raw_load(src), n);
     return dst;
 }
 // A copy of a vector of plain words (elements that need no drop): one buffer copied in one call
 // without pre-zeroing bytes that rt_copy_bytes immediately overwrites.
 fn rt_vec_copy(src: u64) -> u64 {
     dst := rt_new();
-    n := raw_load(src + 8);
+    n := raw_load(src.wrap_add(8));
     if n != 0 {
         bytes := n.wrap_mul(8);
         ptr := rt_alloc_unzeroed(bytes);
         rt_copy_bytes(ptr, raw_load(src), bytes);
         raw_store(dst, ptr);
         raw_store(dst.wrap_add(8), n);
-        raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) >> 3);
+        raw_store(dst.wrap_add(16), raw_load(ptr.wrap_sub(16)).wrap_sub(16) >> 3);
     }
     return dst;
 }
@@ -2765,7 +2796,7 @@ fn rt_vec_copyw(src: u64, w: u64) -> u64 {
         rt_copy_bytes(ptr, raw_load(src), bytes);
         raw_store(dst, ptr);
         raw_store(dst.wrap_add(8), n);
-        raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) / w);
+        raw_store(dst.wrap_add(16), raw_load(ptr.wrap_sub(16)).wrap_sub(16) / w);
     }
     return dst;
 }
@@ -2773,13 +2804,13 @@ fn rt_lit(ptr: u64, n: u64) -> u64 {
     if n == 0 {
         return rt_new();
     }
-    need := 24 + n;
+    need := n.wrap_add(24);
     s := rt_alloc_unzeroed(need);
-    cap := rt_usable_bytes(need) - 24;
-    raw_store(s, s + 24);
+    cap := raw_load(s.wrap_sub(16)).wrap_sub(40);
+    raw_store(s, s.wrap_add(24));
     raw_store(s.wrap_add(8), n);
     raw_store(s.wrap_add(16), cap);
-    rt_copy_bytes(s + 24, ptr, n);
+    rt_copy_bytes(s.wrap_add(24), ptr, n);
     return s;
 }
 fn rt_rec(n: u64) -> u64 {
@@ -2823,20 +2854,66 @@ fn rt_xchg(p: u64, v: u64) -> u64 {
     raw_store(p, v);
     return old;
 }
+// Releases a sequence header and its data buffer. The fast path stays a leaf (no callee-saved
+// spills) for static literals, empty/inline-buffer headers, and small single-threaded buffers;
+// large, shared, or unusual blocks fall through to rt_drop_seq_slow.
 fn rt_drop_seq(s: u64) -> u64 {
-    if s != 0 {
-        // A literal's static object (block state 2) owns nothing and is never freed. Most of what
-        // is dropped is one of those - every static byte literal has one - so it is settled here and
-        // not by two calls of rt_free that each find the same thing out.
-        if raw_load(s.wrap_sub(8)) == 2 {
-            return 0;
-        }
-        // Bytes that share the header's block (rt_copy) go with it.
-        if raw_load(s) != s.wrap_add(24) {
-            rt_free(raw_load(s));
-        }
-        rt_free(s);
+    if s == 0 {
+        return 0;
     }
+    st := raw_load(s.wrap_sub(8));
+    if st == 2 {
+        return 0;
+    }
+    if (s & 8) == 0 {
+        block := s.wrap_sub(16);
+        state := raw_state();
+        if (raw_load(state.wrap_add(3416)) == 0) & (st == 1) {
+            size := raw_load(block);
+            if size < 257 {
+                data := raw_load(s);
+                if (data == 0) | (data == s.wrap_add(24)) {
+                    class := (size >> 6).wrap_sub(size >> 8);
+                    head := state.wrap_add(256.wrap_add(class << 3));
+                    raw_store(block.wrap_add(8), raw_load(head));
+                    raw_store(head, block);
+                    live := state.wrap_add(24);
+                    raw_store(live, raw_load(live).wrap_sub(1));
+                    return 0;
+                }
+                if (data & 8) == 0 {
+                    db := data.wrap_sub(16);
+                    if raw_load(db.wrap_add(8)) == 1 {
+                        dsize := raw_load(db);
+                        if dsize < 257 {
+                            dclass := (dsize >> 6).wrap_sub(dsize >> 8);
+                            dhead := state.wrap_add(256.wrap_add(dclass << 3));
+                            raw_store(db.wrap_add(8), raw_load(dhead));
+                            raw_store(dhead, db);
+                            class := (size >> 6).wrap_sub(size >> 8);
+                            head := state.wrap_add(256.wrap_add(class << 3));
+                            raw_store(block.wrap_add(8), raw_load(head));
+                            raw_store(head, block);
+                            live := state.wrap_add(24);
+                            raw_store(live, raw_load(live).wrap_sub(2));
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return rt_drop_seq_slow(s);
+}
+fn rt_drop_seq_slow(s: u64) -> u64 {
+    if raw_load(s.wrap_sub(8)) == 2 {
+        return 0;
+    }
+    data := raw_load(s);
+    if (data != 0) & (data != s.wrap_add(24)) {
+        rt_free(data);
+    }
+    rt_free(s);
     return 0;
 }
 fn rt_pack(s: u64) -> u64 {
@@ -11825,7 +11902,38 @@ fn rt_pushw(s: u64, src: u64, w: u64) -> u64 {
     return 0;
 }
 // rt_pushw without freeing the source: a plain record's source is frame words.
+// Fast path for flat record push: leaf function (no callee-saved spills) when capacity remains
+// and width is word-aligned; growth and odd widths go out-of-line to rt_pushwk_slow.
 fn rt_pushwk(s: u64, src: u64, w: u64) -> u64 {
+    n := raw_load(s.wrap_add(8));
+    if (n == raw_load(s.wrap_add(16))) | ((w & 7) != 0) {
+        return rt_pushwk_slow(s, src, w);
+    }
+    dst := raw_load(s).wrap_add(n.wrap_mul(w));
+    if w == 40 {
+        raw_store(dst, raw_load(src));
+        raw_store(dst.wrap_add(8), raw_load(src.wrap_add(8)));
+        raw_store(dst.wrap_add(16), raw_load(src.wrap_add(16)));
+        raw_store(dst.wrap_add(24), raw_load(src.wrap_add(24)));
+        raw_store(dst.wrap_add(32), raw_load(src.wrap_add(32)));
+    } else if w == 16 {
+        raw_store(dst, raw_load(src));
+        raw_store(dst.wrap_add(8), raw_load(src.wrap_add(8)));
+    } else if w == 24 {
+        raw_store(dst, raw_load(src));
+        raw_store(dst.wrap_add(8), raw_load(src.wrap_add(8)));
+        raw_store(dst.wrap_add(16), raw_load(src.wrap_add(16)));
+    } else {
+        mut i := 0;
+        while i < w {
+            raw_store(dst.wrap_add(i), raw_load(src.wrap_add(i)));
+            i = i.wrap_add(8);
+        }
+    }
+    raw_store(s.wrap_add(8), n.wrap_add(1));
+    return 0;
+}
+fn rt_pushwk_slow(s: u64, src: u64, w: u64) -> u64 {
     n := raw_load(s.wrap_add(8));
     cap := raw_load(s.wrap_add(16));
     if n == cap {
@@ -11843,17 +11951,16 @@ fn rt_pushwk(s: u64, src: u64, w: u64) -> u64 {
         raw_store(s.wrap_add(16), capacity);
     }
     dst := raw_load(s).wrap_add(n.wrap_mul(w));
-    // Records are whole words: copy them as such, without the byte copier's call and tail loop.
     if (w & 7) == 0 {
         mut i := 0;
         while i < w {
             raw_store(dst.wrap_add(i), raw_load(src.wrap_add(i)));
-            i = i + 8;
+            i = i.wrap_add(8);
         }
     } else {
         rt_copy_bytes(dst, src, w);
     }
-    raw_store(s.wrap_add(8), n + 1);
+    raw_store(s.wrap_add(8), n.wrap_add(1));
     return 0;
 }
 fn rt_vec_insertwk(s: u64, index: u64, src: u64, w: u64) -> u64 {
@@ -12110,16 +12217,9 @@ fn rt_vec_truncatew(s: u64, keep: u64, w: u64, dropper: u64) -> u64 {
 }
 fn rt_vec_truncate(s: u64, keep: u64, dropper: u64) -> u64 {
     if dropper == 0 {
-        // Plain words: clear the tail and set the length, instead of a pop per element.
-        n := raw_load(s + 8);
-        if keep < n {
-            base := raw_load(s);
-            mut i := keep;
-            while i < n {
-                raw_store(base + i * 8, 0);
-                i += 1;
-            }
-            raw_store(s + 8, keep);
+        // Plain words own nothing: shortening is setting the length (as in rt_vec_truncate4).
+        if keep < raw_load(s.wrap_add(8)) {
+            raw_store(s.wrap_add(8), keep);
         }
         return 0;
     }
