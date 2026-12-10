@@ -414,6 +414,25 @@ struct Func {
     framed: u64
 }
 
+struct SsaSnap {
+    rval: u8[][],
+    rvalid: u64,
+    rdirty: u64,
+    rlow8: u8[][],
+    rlow8_pend: u64,
+    xval: u8[][],
+    xvalid: u64,
+    xdirty: u64,
+    fval: u8[][],
+    fvalid: u64,
+    fdirty: u64,
+    fkind: u64,
+    fx: u8[],
+    fy: u8[],
+    fr: u8[],
+    fcached: u64
+}
+
 struct L {
     // 0 x86-64, 1 AArch64, 2 RISC-V 64 (the native backend's numbering).
     target: u64,
@@ -654,7 +673,41 @@ struct L {
     has_round: u64,
     emit_funcs: u64,
     shared_names: u8[][],
-    shared_masks: u64[]
+    shared_masks: u64[],
+    // Intra-block SSA register/XMM/flag cache & lazy EFLAGS:
+    rval: u8[][],
+    rvalid: u64,
+    rdirty: u64,
+    rlow8: u8[][],
+    rlow8_pend: u64,
+    r_alloca: u64,
+    xval: u8[][],
+    xvalid: u64,
+    xdirty: u64,
+    x_alloca: u64,
+    fval: u8[][],
+    fvalid: u64,
+    fdirty: u64,
+    f_alloca: u64,
+    fkind: u64,
+    fx: u8[],
+    fy: u8[],
+    fr: u8[],
+    fcached: u64,
+    // Pre-pass 35-bit liveness & stack-slot SSA classification:
+    fn_written: u64,
+    lbl_blk: Map,
+    blk_live_in: u64[],
+    blk_single_pred: u64[],
+    snap_idx: u64[],
+    snaps: SsaSnap[],
+    flag_after: u64[],
+    slot_mode: u64[],
+    sval: u8[][],
+    svalid_gen: u64[],
+    sdirty_gen: u64[],
+    sdirty_list: u64[],
+    sgen: u64
 }
 
 fn eq<a, b>(a: &a [u8], b: &b [u8]) -> bool {
@@ -1243,6 +1296,275 @@ fn slot_of<a>(kind: &a [u8], name: &a [u8]) -> u8[] {
     put(&mut out, name);
     return out;
 }
+fn reg_by_index(ri: u64) -> u8[] {
+    if ri == 0 { return copy("rax"); }
+    if ri == 1 { return copy("rbx"); }
+    if ri == 2 { return copy("rcx"); }
+    if ri == 3 { return copy("rdx"); }
+    if ri == 4 { return copy("rsi"); }
+    if ri == 5 { return copy("rdi"); }
+    if ri == 6 { return copy("r8"); }
+    if ri == 7 { return copy("r9"); }
+    if ri == 8 { return copy("r10"); }
+    if ri == 9 { return copy("r11"); }
+    if ri == 10 { return copy("r12"); }
+    if ri == 11 { return copy("r13"); }
+    if ri == 12 { return copy("r14"); }
+    return copy("r15");
+}
+fn arg_reg_index(i: u64) -> u64 {
+    if i == 0 { return 5; }
+    if i == 1 { return 4; }
+    if i == 2 { return 3; }
+    if i == 3 { return 2; }
+    if i == 4 { return 6; }
+    return 7;
+}
+fn xmm_index<a>(name: &a [u8]) -> u64 {
+    mut n: u64 = 0;
+    for i in name.len() - 3 {
+        n = n * 10 + name[3 + i].u64() - 48;
+    }
+    return n;
+}
+fn xmm_slot_name(xi: u64) -> u8[] {
+    mut out := copy("%x.xmm");
+    num(&mut out, xi);
+    return out;
+}
+fn flag_slot_name(fi: u64) -> u8[] {
+    if fi == 0 { return copy("%f.Z"); }
+    if fi == 1 { return copy("%f.C"); }
+    if fi == 2 { return copy("%f.S"); }
+    if fi == 3 { return copy("%f.O"); }
+    return copy("%f.P");
+}
+fn flag_index<a>(flag: &a [u8]) -> u64 {
+    if flag.len() == 0 { return 0; }
+    ch := flag[0];
+    if ch == 90 { return 0; }
+    if ch == 67 { return 1; }
+    if ch == 83 { return 2; }
+    if ch == 79 { return 3; }
+    return 4;
+}
+// Flags owned by deferred flag op `fkind` (bit 0=Z, 1=C, 2=S, 3=O, 4=P).
+fn fkind_mask(kind: u64) -> u64 {
+    if kind == 0 { return 0; }
+    if (kind == 1) || (kind == 2) || (kind == 3) || (kind == 4) || (kind == 9) || (kind == 11) || (kind == 12) {
+        return 15;
+    }
+    if kind == 5 { return 5; }
+    if kind == 6 { return 31; }
+    if (kind == 7) || (kind == 10) { return 13; }
+    if kind == 8 { return 10; }
+    return 0;
+}
+fn resolve_low8<a>(l: &a mut L, ri: u64) {
+    bit := 1 << ri;
+    if (l.rlow8_pend & bit) == 0 {
+        return;
+    }
+    l.rlow8_pend = l.rlow8_pend & (18446744073709551615 - bit);
+    lo := copy(l.rlow8[ri]);
+    old := get_reg_64(&mut l, ri);
+    mut merged := copy(lo);
+    if !eq(old, "0") {
+        hi := def(&mut l, "and i64 {}, -256", &u8[][old]);
+        merged = def(&mut l, "or i64 {}, {}", &u8[][hi, lo]);
+    }
+    l.rval[ri] = copy(merged);
+    l.rvalid = l.rvalid | bit;
+    l.rdirty = l.rdirty | bit;
+    return;
+}
+fn get_reg_64<a>(l: &a mut L, ri: u64) -> u8[] {
+    bit := 1 << ri;
+    if (l.rlow8_pend & bit) != 0 {
+        resolve_low8(&mut l, ri);
+    }
+    if (l.rvalid & bit) != 0 {
+        return copy(l.rval[ri]);
+    }
+    if (l.fn_written & bit) == 0 {
+        return copy("0");
+    }
+    l.r_alloca = l.r_alloca | bit;
+    v := def(&mut l, "load i64, ptr {}", &u8[][slot_of("%r.", reg_by_index(ri))]);
+    l.rval[ri] = copy(v);
+    l.rvalid = l.rvalid | bit;
+    return v;
+}
+fn get_xmm<a>(l: &a mut L, xi: u64) -> u8[] {
+    if xi >= 16 {
+        bad(&mut l);
+        return copy("0");
+    }
+    bit := 1 << xi;
+    if (l.xvalid & bit) != 0 {
+        return copy(l.xval[xi]);
+    }
+    if (l.fn_written & (1 << (14 + xi))) == 0 {
+        return copy("0");
+    }
+    l.x_alloca = l.x_alloca | bit;
+    v := def(&mut l, "load i64, ptr {}", &u8[][xmm_slot_name(xi)]);
+    l.xval[xi] = copy(v);
+    l.xvalid = l.xvalid | bit;
+    return v;
+}
+fn set_xmm<a, b>(l: &a mut L, xi: u64, v: &b [u8]) {
+    if xi >= 16 {
+        bad(&mut l);
+        return;
+    }
+    bit := 1 << xi;
+    l.xval[xi] = copy(v);
+    l.xvalid = l.xvalid | bit;
+    l.xdirty = l.xdirty | bit;
+    return;
+}
+fn ssa_reset<a>(l: &a mut L) {
+    l.rvalid = 0;
+    l.rdirty = 0;
+    l.rlow8_pend = 0;
+    l.xvalid = 0;
+    l.xdirty = 0;
+    l.fvalid = 0;
+    l.fdirty = 0;
+    l.fkind = 0;
+    l.fcached = 0;
+    l.sgen += 1;
+    l.sdirty_list = u64[];
+    return;
+}
+fn flush_slots<a>(l: &a mut L) {
+    for i in l.sdirty_list.len() {
+        idx := l.sdirty_list[i];
+        mut sn := copy("%s.");
+        num(&mut sn, idx);
+        sv := copy(l.sval[idx]);
+        emit(&mut l, "store i64 {}, ptr {}, align 8", &u8[][sv, sn]);
+        l.sdirty_gen[idx] = 0;
+    }
+    l.sdirty_list = u64[];
+    return;
+}
+fn flush_state<a>(l: &a mut L, live_mask: u64) {
+    // Flush dirty GPRs live-in to target.
+    mut rd := l.rdirty & live_mask;
+    if rd != 0 {
+        for ri in 14 {
+            bit := 1 << ri;
+            if (rd & bit) != 0 {
+                if (l.rlow8_pend & bit) != 0 {
+                    resolve_low8(&mut l, ri);
+                }
+                l.r_alloca = l.r_alloca | bit;
+                rv := copy(l.rval[ri]);
+                emit(&mut l, "store i64 {}, ptr {}", &u8[][rv, slot_of("%r.", reg_by_index(ri))]);
+                l.rdirty = l.rdirty & (18446744073709551615 - bit);
+            }
+        }
+    }
+    // Flush dirty XMMs live-in to target.
+    mut xd := l.xdirty & ((live_mask >> 14) & 65535);
+    if xd != 0 {
+        for xi in 16 {
+            bit := 1 << xi;
+            if (xd & bit) != 0 {
+                l.x_alloca = l.x_alloca | bit;
+                xv := copy(l.xval[xi]);
+                emit(&mut l, "store i64 {}, ptr {}", &u8[][xv, xmm_slot_name(xi)]);
+                l.xdirty = l.xdirty & (18446744073709551615 - bit);
+            }
+        }
+    }
+    // Flush dirty EFLAGS live-in to target.
+    mut fd := l.fdirty & ((live_mask >> 30) & 31);
+    if fd != 0 {
+        for fi in 5 {
+            bit := 1 << fi;
+            if (fd & bit) != 0 {
+                fv := materialize_flag(&mut l, fi);
+                l.f_alloca = l.f_alloca | bit;
+                emit(&mut l, "store i1 {}, ptr {}", &u8[][fv, flag_slot_name(fi)]);
+                l.fdirty = l.fdirty & (18446744073709551615 - bit);
+            }
+        }
+    }
+    return;
+}
+fn save_snap<a>(l: &a mut L, b: u64) {
+    mut rv := u8[][];
+    for i in 14 { rv.push(copy(l.rval[i])); }
+    mut rl := u8[][];
+    for i in 14 { rl.push(copy(l.rlow8[i])); }
+    mut xv := u8[][];
+    for i in 16 { xv.push(copy(l.xval[i])); }
+    mut fv := u8[][];
+    for i in 5 { fv.push(copy(l.fval[i])); }
+    snap := SsaSnap {
+        rval: rv, rvalid: l.rvalid, rdirty: l.rdirty,
+        rlow8: rl, rlow8_pend: l.rlow8_pend,
+        xval: xv, xvalid: l.xvalid, xdirty: l.xdirty,
+        fval: fv, fvalid: l.fvalid, fdirty: l.fdirty,
+        fkind: l.fkind, fx: copy(l.fx), fy: copy(l.fy), fr: copy(l.fr), fcached: l.fcached
+    };
+    l.snaps.push(snap);
+    l.snap_idx[b] = l.snaps.len();
+    return;
+}
+fn restore_snap<a>(l: &a mut L, b: u64) -> bool {
+    if (b >= l.snap_idx.len()) || (l.snap_idx[b] == 0) {
+        return false;
+    }
+    si := l.snap_idx[b] - 1;
+    l.snap_idx[b] = 0;
+    for i in 14 {
+        l.rval[i] = copy(l.snaps[si].rval[i]);
+        l.rlow8[i] = copy(l.snaps[si].rlow8[i]);
+    }
+    l.rvalid = l.snaps[si].rvalid;
+    l.rdirty = l.snaps[si].rdirty;
+    l.rlow8_pend = l.snaps[si].rlow8_pend;
+    for i in 16 {
+        l.xval[i] = copy(l.snaps[si].xval[i]);
+    }
+    l.xvalid = l.snaps[si].xvalid;
+    l.xdirty = l.snaps[si].xdirty;
+    for i in 5 {
+        l.fval[i] = copy(l.snaps[si].fval[i]);
+    }
+    l.fvalid = l.snaps[si].fvalid;
+    l.fdirty = l.snaps[si].fdirty;
+    l.fkind = l.snaps[si].fkind;
+    l.fx = copy(l.snaps[si].fx);
+    l.fy = copy(l.snaps[si].fy);
+    l.fr = copy(l.snaps[si].fr);
+    l.fcached = l.snaps[si].fcached;
+    l.sgen += 1;
+    l.sdirty_list = u64[];
+    return true;
+}
+fn flush_before_label<a, b>(l: &a mut L, label: &b [u8]) {
+    hit := map_get(&l.lbl_blk, label);
+    mut live: u64 = 34359738367;
+    if hit != 0 {
+        b := hit - 1;
+        if (b < l.blk_single_pred.len()) && (l.blk_single_pred[b] != 0) {
+            save_snap(&mut l, b);
+            flush_slots(&mut l);
+            return;
+        }
+        if b < l.blk_live_in.len() {
+            live = l.blk_live_in[b];
+        }
+    }
+    flush_state(&mut l, live);
+    flush_slots(&mut l);
+    return;
+}
 fn get_reg<a, b>(l: &a mut L, name: &b [u8]) -> u8[] {
     r := reg_name(name);
     if r.len() == 0 {
@@ -1256,10 +1578,17 @@ fn get_reg<a, b>(l: &a mut L, name: &b [u8]) -> u8[] {
         callee := copy(l.rdxcallee);
         sig_wrong(&mut l, callee, why);
     }
-    v := def(&mut l, "load i64, ptr {}", &u8[][slot_of("%r.", r)]);
     w := reg_width(name);
     ri := reg_index(r);
-    if (w == 64) && (ri < 14) && (((l.rc_mask >> ri) & 1) != 0) {
+    if ri >= 14 {
+        bad(&mut l);
+        return copy("0");
+    }
+    if (w == 8) && ((l.rlow8_pend & (1 << ri)) != 0) {
+        return copy(l.rlow8[ri]);
+    }
+    v := get_reg_64(&mut l, ri);
+    if (w == 64) && (((l.rc_mask >> ri) & 1) != 0) && (v.len() != 0) && (v[0] == 37) {
         rk := copy(l.regconst[ri]);
         note_const(&mut l, v, rk);
     }
@@ -1267,9 +1596,15 @@ fn get_reg<a, b>(l: &a mut L, name: &b [u8]) -> u8[] {
         set_add(&mut l.evals, v);
     }
     if w == 32 {
+        if eq(v, "0") {
+            return v;
+        }
         return def(&mut l, "and i64 {}, 4294967295", &u8[][v]);
     }
     if w == 8 {
+        if eq(v, "0") {
+            return v;
+        }
         return def(&mut l, "and i64 {}, 255", &u8[][v]);
     }
     return v;
@@ -1379,32 +1714,199 @@ fn set_reg<a, b, c>(l: &a mut L, name: &b [u8], value: &c [u8]) {
         l.ebase[ri] = ((reg_width(name) == 64) && (l.evals.count != 0) && set_has(&l.evals, value)).u64();
     }
     w := reg_width(name);
+    bit := 1 << ri;
     mut v := copy(value);
-    if w == 32 {
-        v = def(&mut l, "and i64 {}, 4294967295", &u8[][v]);
-    }
     if w == 8 {
-        old := def(&mut l, "load i64, ptr {}", &u8[][slot_of("%r.", r)]);
-        hi := def(&mut l, "and i64 {}, -256", &u8[][old]);
-        lo := def(&mut l, "and i64 {}, 255", &u8[][v]);
-        v = def(&mut l, "or i64 {}, {}", &u8[][hi, lo]);
+        if !eq(v, "0") && !eq(v, "1") {
+            v = def(&mut l, "and i64 {}, 255", &u8[][v]);
+        }
+        l.rlow8[ri] = copy(v);
+        l.rlow8_pend = l.rlow8_pend | bit;
+        l.rdirty = l.rdirty | bit;
+        return;
     }
-    emit(&mut l, "store i64 {}, ptr {}", &u8[][v, slot_of("%r.", r)]);
+    if w == 32 {
+        if !eq(v, "0") {
+            v = def(&mut l, "and i64 {}, 4294967295", &u8[][v]);
+        }
+    }
+    l.rlow8_pend = l.rlow8_pend & (18446744073709551615 - bit);
+    l.rval[ri] = copy(v);
+    l.rvalid = l.rvalid | bit;
+    l.rdirty = l.rdirty | bit;
     return;
 }
-fn set_flag<a, b>(l: &a mut L, flag: &b [u8], value: &b [u8]) {
-    emit(&mut l, "store i1 {}, ptr {}", &u8[][copy(value), slot_of("%f.", flag)]);
+fn materialize_flag<a>(l: &a mut L, fi: u64) -> u8[] {
+    bit := 1 << fi;
+    km := fkind_mask(l.fkind);
+    if (km & bit) != 0 {
+        if (l.fcached & bit) != 0 {
+            return copy(l.fval[fi]);
+        }
+        mut out := copy("false");
+        k := l.fkind;
+        fx := copy(l.fx);
+        fy := copy(l.fy);
+        fr := copy(l.fr);
+        if k == 1 {
+            // FK_CMP: x - y
+            if fi == 0 {
+                out = def(&mut l, "icmp eq i64 {}, {}", &u8[][fx, fy]);
+            } else if fi == 1 {
+                out = def(&mut l, "icmp ult i64 {}, {}", &u8[][fx, fy]);
+            } else if fi == 2 {
+                d := def(&mut l, "sub i64 {}, {}", &u8[][fx, fy]);
+                out = def(&mut l, "icmp slt i64 {}, 0", &u8[][d]);
+            } else if fi == 3 {
+                sg := materialize_flag(&mut l, 2);
+                lt := def(&mut l, "icmp slt i64 {}, {}", &u8[][fx, fy]);
+                out = op1(&mut l, "xor", sg, lt);
+            }
+        } else if (k == 2) || (k == 11) {
+            // FK_ADD / FK_ADD_OV
+            if fi == 0 {
+                out = def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]);
+            } else if fi == 1 {
+                out = def(&mut l, "icmp ult i64 {}, {}", &u8[][fr, fx]);
+            } else if fi == 2 {
+                out = def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]);
+            } else if fi == 3 {
+                pair := def(&mut l, "call {i64, i1} @llvm.sadd.with.overflow.i64(i64 {}, i64 {})", &u8[][fx, fy]);
+                out = def(&mut l, "extractvalue {i64, i1} {}, 1", &u8[][pair]);
+            }
+        } else if k == 3 {
+            // FK_SUB
+            if fi == 0 {
+                out = def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]);
+            } else if fi == 1 {
+                out = def(&mut l, "icmp ult i64 {}, {}", &u8[][fx, fy]);
+            } else if fi == 2 {
+                out = def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]);
+            } else if fi == 3 {
+                sg := materialize_flag(&mut l, 2);
+                lt := def(&mut l, "icmp slt i64 {}, {}", &u8[][fx, fy]);
+                out = op1(&mut l, "xor", sg, lt);
+            }
+        } else if k == 4 {
+            // FK_LOGIC: C=0, O=0
+            if fi == 0 {
+                out = def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]);
+            } else if fi == 2 {
+                out = def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]);
+            }
+        } else if k == 5 {
+            // FK_ZS
+            if fi == 0 {
+                out = def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]);
+            } else if fi == 2 {
+                out = def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]);
+            }
+        } else if k == 6 {
+            // FK_UCOMI: xd, yd
+            if fi == 0 {
+                out = def(&mut l, "fcmp ueq double {}, {}", &u8[][fx, fy]);
+            } else if fi == 1 {
+                out = def(&mut l, "fcmp ult double {}, {}", &u8[][fx, fy]);
+            } else if fi == 4 {
+                out = def(&mut l, "fcmp uno double {}, {}", &u8[][fx, fy]);
+            }
+        } else if k == 7 {
+            // FK_INC: x + 1
+            if fi == 0 {
+                out = def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]);
+            } else if fi == 2 {
+                out = def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]);
+            } else if fi == 3 {
+                out = def(&mut l, "icmp eq i64 {}, 9223372036854775807", &u8[][fx]);
+            }
+        } else if k == 8 {
+            // FK_MUL: hi in fr, C = O = (hi != 0)
+            if (fi == 1) || (fi == 3) {
+                out = def(&mut l, "icmp ne i64 {}, 0", &u8[][fr]);
+            }
+        } else if (k == 9) || (k == 12) {
+            // FK_IMUL / FK_IMUL_OV
+            if fi == 0 {
+                out = def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]);
+            } else if fi == 2 {
+                out = def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]);
+            } else if (fi == 1) || (fi == 3) {
+                pair := def(&mut l, "call {i64, i1} @llvm.smul.with.overflow.i64(i64 {}, i64 {})", &u8[][fx, fy]);
+                out = def(&mut l, "extractvalue {i64, i1} {}, 1", &u8[][pair]);
+                l.fval[1] = copy(out);
+                l.fval[3] = copy(out);
+                l.fcached = l.fcached | 10;
+                return out;
+            }
+        } else if k == 10 {
+            // FK_LOCK_DEC: old in fx, new in fr
+            if fi == 0 {
+                out = def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]);
+            } else if fi == 2 {
+                out = def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]);
+            } else if fi == 3 {
+                out = def(&mut l, "icmp eq i64 {}, 9223372036854775808", &u8[][fx]);
+            }
+        }
+        l.fval[fi] = copy(out);
+        l.fcached = l.fcached | bit;
+        return out;
+    }
+    if (l.fvalid & bit) != 0 {
+        return copy(l.fval[fi]);
+    }
+    if (l.fn_written & (1 << (30 + fi))) == 0 {
+        return copy("false");
+    }
+    l.f_alloca = l.f_alloca | bit;
+    v := def(&mut l, "load i1, ptr {}", &u8[][flag_slot_name(fi)]);
+    l.fval[fi] = copy(v);
+    l.fvalid = l.fvalid | bit;
+    return v;
+}
+fn set_lazy_flags<a, b, c, d, e>(l: &a mut L, kind: u64, x: &b [u8], y: &c [u8], r: &d [u8], precached: u64, pre_o: &e [u8]) {
+    old_mask := fkind_mask(l.fkind);
+    new_mask := fkind_mask(kind);
+    if l.fkind != 0 {
+        mut live: u64 = 31;
+        if l.rline < l.flag_after.len() {
+            live = l.flag_after[l.rline];
+        }
+        dropped := old_mask & (31 - new_mask);
+        surv := dropped & live;
+        if surv != 0 {
+            for fi in 5 {
+                bit := 1 << fi;
+                if (surv & bit) != 0 {
+                    v := materialize_flag(&mut l, fi);
+                    l.fval[fi] = v;
+                    l.fvalid = l.fvalid | bit;
+                }
+            }
+        }
+        dead := dropped & (31 - live);
+        if dead != 0 {
+            l.fvalid = l.fvalid & (31 - dead);
+            l.fdirty = l.fdirty & (31 - dead);
+        }
+    }
+    l.fkind = kind;
+    l.fx = copy(x);
+    l.fy = copy(y);
+    l.fr = copy(r);
+    l.fcached = precached;
+    if (precached & 8) != 0 {
+        l.fval[3] = copy(pre_o);
+    }
+    if (precached & 2) != 0 {
+        l.fval[1] = copy(pre_o);
+    }
+    l.fvalid = l.fvalid & (31 - new_mask);
+    l.fdirty = l.fdirty | new_mask;
     return;
 }
 fn get_flag<a, b>(l: &a mut L, flag: &b [u8]) -> u8[] {
-    return def(&mut l, "load i1, ptr {}", &u8[][slot_of("%f.", flag)]);
-}
-fn zero_sign<a, b>(l: &a mut L, r: &b [u8]) {
-    z := def(&mut l, "icmp eq i64 {}, 0", &u8[][copy(r)]);
-    set_flag(&mut l, "Z", z);
-    s := def(&mut l, "icmp slt i64 {}, 0", &u8[][copy(r)]);
-    set_flag(&mut l, "S", s);
-    return;
+    return materialize_flag(&mut l, flag_index(flag));
 }
 
 // ---- operands ----
@@ -1519,6 +2021,9 @@ fn address<a, b>(l: &a mut L, op: &b [u8]) -> u8[] {
             }
             mut slot := copy("%s.");
             num(&mut slot, at);
+            if off == 0 {
+                return slot;
+            }
             mut wt := u8[];
             inum(&mut wt, off);
             return def(&mut l, "getelementptr i8, ptr {}, i64 {}", &u8[][slot, wt]);
@@ -1531,8 +2036,12 @@ fn address<a, b>(l: &a mut L, op: &b [u8]) -> u8[] {
         pk := prov_find(&l, reg_name(base));
         if pk != 0 {
             ptr := l.pvptr[pk - 1].copy();
+            poff := l.pvoff[pk - 1] + d;
+            if (inner.len() == 1) && (poff == 0) {
+                return ptr;
+            }
             mut off := copy("");
-            inum(&mut off, l.pvoff[pk - 1] + d);
+            inum(&mut off, poff);
             mut total := off;
             if inner.len() >= 2 {
                 index := get_reg(&mut l, sub(inner[1], 1, inner[1].len()));
@@ -1730,7 +2239,7 @@ fn value<a, b>(l: &a mut L, op: &b [u8], width: u64) -> u8[] {
         name := sub(op, 1, op.len());
         if is_xmm(name) {
             xmm_read(&mut l, name);
-            return def(&mut l, "load i64, ptr {}", &u8[][slot_of("%x.", name)]);
+            return get_xmm(&mut l, xmm_index(name));
         }
         return get_reg(&mut l, name);
     }
@@ -1757,10 +2266,38 @@ fn value<a, b>(l: &a mut L, op: &b [u8], width: u64) -> u8[] {
         if h.len() != 0 {
             return h;
         }
+        sk := frame_slot_of(op);
+        if (l.split != 0) && (width == 64) && (sk != 0) && (sk - 1 < l.slot_mode.len()) && (l.slot_mode[sk - 1] != 0) {
+            idx := sk - 1;
+            mut loaded := u8[];
+            if l.svalid_gen[idx] == l.sgen {
+                loaded = copy(l.sval[idx]);
+            } else if l.slot_mode[idx] == 2 {
+                loaded = copy("0");
+            } else {
+                mut sn := copy("%s.");
+                num(&mut sn, idx);
+                loaded = def(&mut l, "load i64, ptr {}, align 8", &u8[][sn]);
+                l.sval[idx] = copy(loaded);
+                l.svalid_gen[idx] = l.sgen;
+            }
+            if (sk < l.sc_gen.len()) && (l.sc_gen[sk] == l.sc_epoch) {
+                l.lastload = copy(loaded);
+                l.lastconst = copy(l.sc_vals[l.sc_pos[sk]]);
+            }
+            if frame_slot_holds(&l, op) {
+                set_add(&mut l.evals, loaded);
+            }
+            return loaded;
+        }
         p := address(&mut l, op);
         if width == 64 {
-            loaded := def(&mut l, "load i64, ptr {}, align 1", &u8[][p]);
-            sk := frame_slot_of(op);
+            mut loaded := u8[];
+            if (l.split != 0) && (sk != 0) {
+                loaded = def(&mut l, "load i64, ptr {}, align 8", &u8[][p]);
+            } else {
+                loaded = def(&mut l, "load i64, ptr {}, align 1", &u8[][p]);
+            }
             if (sk != 0) && (sk < l.sc_gen.len()) && (l.sc_gen[sk] == l.sc_epoch) {
                 l.lastload = copy(loaded);
                 l.lastconst = copy(l.sc_vals[l.sc_pos[sk]]);
@@ -1787,7 +2324,7 @@ fn store<a, b, c>(l: &a mut L, op: &b [u8], v: &c [u8], width: u64) {
         name := sub(op, 1, op.len());
         if is_xmm(name) {
             xmm_written(&mut l, name);
-            emit(&mut l, "store i64 {}, ptr {}", &u8[][copy(v), slot_of("%x.", name)]);
+            set_xmm(&mut l, xmm_index(name), v);
             return;
         }
         set_reg(&mut l, name, v);
@@ -1811,10 +2348,29 @@ fn store<a, b, c>(l: &a mut L, op: &b [u8], v: &c [u8], width: u64) {
         return;
     }
     note_slot_const(&mut l, op, v, width);
+    sk := frame_slot_of(op);
+    if (l.split != 0) && (width == 64) && (sk != 0) && (sk - 1 < l.slot_mode.len()) && (l.slot_mode[sk - 1] != 0) {
+        frame_slot_note(&mut l, op, v);
+        idx := sk - 1;
+        if (l.svalid_gen[idx] == l.sgen) && eq(l.sval[idx], v) {
+            return;
+        }
+        l.sval[idx] = copy(v);
+        l.svalid_gen[idx] = l.sgen;
+        if (l.slot_mode[idx] == 1) && (l.sdirty_gen[idx] != l.sgen) {
+            l.sdirty_gen[idx] = l.sgen;
+            l.sdirty_list.push(idx);
+        }
+        return;
+    }
     p := address(&mut l, op);
     if width == 64 {
         frame_slot_note(&mut l, op, v);
-        emit(&mut l, "store i64 {}, ptr {}, align 1", &u8[][copy(v), p]);
+        if (l.split != 0) && (sk != 0) {
+            emit(&mut l, "store i64 {}, ptr {}, align 8", &u8[][copy(v), p]);
+        } else {
+            emit(&mut l, "store i64 {}, ptr {}, align 1", &u8[][copy(v), p]);
+        }
         return;
     }
     frame_slot_note(&mut l, op, "");
@@ -2876,8 +3432,76 @@ fn op1<a, b, c>(l: &a mut L, op: &b [u8], x: &c [u8], y: &c [u8]) -> u8[] {
     put(&mut t, " i1 {}, {}");
     return def(&mut l, t, &u8[][copy(x), copy(y)]);
 }
-// The i1 for a jcc/setcc condition code, from the flags the last flag-setting instruction stored.
+// The i1 for a jcc/setcc condition code, emitted directly from the deferred flag producer when possible.
 fn condition<a, b>(l: &a mut L, cc: &b [u8]) -> u8[] {
+    k := l.fkind;
+    if k != 0 {
+        fx := copy(l.fx);
+        fy := copy(l.fy);
+        fr := copy(l.fr);
+        if (k == 1) || (k == 3) {
+            // FK_CMP / FK_SUB: direct single icmp on (fx, fy)
+            if eq(cc, "e") || eq(cc, "z") { return def(&mut l, "icmp eq i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "ne") || eq(cc, "nz") { return def(&mut l, "icmp ne i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "b") || eq(cc, "c") || eq(cc, "nae") { return def(&mut l, "icmp ult i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "ae") || eq(cc, "nc") || eq(cc, "nb") { return def(&mut l, "icmp uge i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "be") { return def(&mut l, "icmp ule i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "a") { return def(&mut l, "icmp ugt i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "l") { return def(&mut l, "icmp slt i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "ge") { return def(&mut l, "icmp sge i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "le") { return def(&mut l, "icmp sle i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "g") { return def(&mut l, "icmp sgt i64 {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "s") {
+                if k == 3 { return def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]); }
+                d := def(&mut l, "sub i64 {}, {}", &u8[][fx, fy]);
+                return def(&mut l, "icmp slt i64 {}, 0", &u8[][d]);
+            }
+            if eq(cc, "ns") {
+                if k == 3 { return def(&mut l, "icmp sge i64 {}, 0", &u8[][fr]); }
+                d := def(&mut l, "sub i64 {}, {}", &u8[][fx, fy]);
+                return def(&mut l, "icmp sge i64 {}, 0", &u8[][d]);
+            }
+        } else if k == 4 {
+            // FK_LOGIC: C=0, O=0, Z=(fr==0), S=(fr<s 0)
+            if eq(cc, "e") || eq(cc, "z") || eq(cc, "be") { return def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "ne") || eq(cc, "nz") || eq(cc, "a") { return def(&mut l, "icmp ne i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "b") || eq(cc, "c") || eq(cc, "nae") { return copy("false"); }
+            if eq(cc, "ae") || eq(cc, "nc") || eq(cc, "nb") { return copy("true"); }
+            if eq(cc, "l") || eq(cc, "s") { return def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "ge") || eq(cc, "ns") { return def(&mut l, "icmp sge i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "le") { return def(&mut l, "icmp sle i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "g") { return def(&mut l, "icmp sgt i64 {}, 0", &u8[][fr]); }
+        } else if (k == 2) || (k == 11) {
+            // FK_ADD / FK_ADD_OV
+            if eq(cc, "e") || eq(cc, "z") { return def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "ne") || eq(cc, "nz") { return def(&mut l, "icmp ne i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "b") || eq(cc, "c") || eq(cc, "nae") { return def(&mut l, "icmp ult i64 {}, {}", &u8[][fr, fx]); }
+            if eq(cc, "ae") || eq(cc, "nc") || eq(cc, "nb") { return def(&mut l, "icmp uge i64 {}, {}", &u8[][fr, fx]); }
+            if eq(cc, "s") { return def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "ns") { return def(&mut l, "icmp sge i64 {}, 0", &u8[][fr]); }
+        } else if k == 6 {
+            // FK_UCOMI: Z=ueq, C=ult, P=uno, O=0, S=0
+            if eq(cc, "e") || eq(cc, "z") || eq(cc, "le") { return def(&mut l, "fcmp ueq double {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "ne") || eq(cc, "nz") || eq(cc, "g") { return def(&mut l, "fcmp one double {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "b") || eq(cc, "c") || eq(cc, "nae") { return def(&mut l, "fcmp ult double {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "ae") || eq(cc, "nc") || eq(cc, "nb") { return def(&mut l, "fcmp oge double {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "be") { return def(&mut l, "fcmp ule double {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "a") { return def(&mut l, "fcmp ogt double {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "p") { return def(&mut l, "fcmp uno double {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "np") { return def(&mut l, "fcmp ord double {}, {}", &u8[][fx, fy]); }
+            if eq(cc, "l") || eq(cc, "s") { return copy("false"); }
+            if eq(cc, "ge") || eq(cc, "ns") { return copy("true"); }
+        } else if k == 8 {
+            // FK_MUL: C = O = (hi != 0)
+            if eq(cc, "b") || eq(cc, "c") || eq(cc, "nae") { return def(&mut l, "icmp ne i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "ae") || eq(cc, "nc") || eq(cc, "nb") { return def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]); }
+        } else if (k == 5) || (k == 7) || (k == 9) || (k == 10) || (k == 12) {
+            if eq(cc, "e") || eq(cc, "z") { return def(&mut l, "icmp eq i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "ne") || eq(cc, "nz") { return def(&mut l, "icmp ne i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "s") { return def(&mut l, "icmp slt i64 {}, 0", &u8[][fr]); }
+            if eq(cc, "ns") { return def(&mut l, "icmp sge i64 {}, 0", &u8[][fr]); }
+        }
+    }
     if eq(cc, "e") || eq(cc, "z") {
         return get_flag(&mut l, "Z");
     }
@@ -2971,25 +3595,7 @@ fn begin_block<a, b>(l: &a mut L, name: &b [u8]) {
     l.term = 0;
     return;
 }
-// add/sub/cmp: result and the four arithmetic flags.
-fn arith<a, b, c>(l: &a mut L, kind: &b [u8], x: &c [u8], y: &c [u8]) -> u8[] {
-    mut call := u8[];
-    put(&mut call, "call {i64, i1} @llvm.");
-    put(&mut call, kind);
-    put(&mut call, ".with.overflow.i64(i64 {}, i64 {})");
-    pair := def(&mut l, call, &u8[][copy(x), copy(y)]);
-    r := def(&mut l, "extractvalue {i64, i1} {}, 0", &u8[][copy(pair)]);
-    o := def(&mut l, "extractvalue {i64, i1} {}, 1", &u8[][pair]);
-    set_flag(&mut l, "O", o);
-    zero_sign(&mut l, r);
-    return r;
-}
-fn logic_flags<a, b>(l: &a mut L, r: &b [u8]) {
-    set_flag(&mut l, "C", "false");
-    set_flag(&mut l, "O", "false");
-    zero_sign(&mut l, r);
-    return;
-}
+
 fn binop_name<a>(op: &a [u8]) -> u8[] {
     if eq(op, "andq") || eq(op, "testq") || eq(op, "andb") {
         return copy("and");
@@ -3028,8 +3634,11 @@ fn reg_slot_ptr<a, b>(l: &a mut L, reg: &b [u8]) -> u8[] {
     if k == 0 {
         return u8[];
     }
-    mut off := u8[];
     o := l.pvoff[k - 1];
+    if o == 0 {
+        return copy(l.pvptr[k - 1][..]);
+    }
+    mut off := u8[];
     if o < 0 {
         off.push(45);
         num(&mut off, (0 - o).u64());
@@ -5030,17 +5639,22 @@ fn lift_locked<a, b>(l: &a mut L, rest: &b [u8]) {
     p := address(&mut l, operand);
     mut rmw := copy("atomicrmw add ptr {}, i64 1 seq_cst, align 8");
     mut step := copy("add i64 {}, 1");
-    mut edge := copy("icmp eq i64 {}, 9223372036854775807");
+    mut fk: u64 = 7;
     if eq(inner, "decq") {
         rmw = copy("atomicrmw sub ptr {}, i64 1 seq_cst, align 8");
         step = copy("sub i64 {}, 1");
-        edge = copy("icmp eq i64 {}, 9223372036854775808");
+        fk = 10;
     }
     old := def(&mut l, rmw, &u8[][p]);
-    new := def(&mut l, step, &u8[][copy(old)]);
-    over := def(&mut l, edge, &u8[][old]);
-    set_flag(&mut l, "O", over);
-    zero_sign(&mut l, new);
+    mut live: u64 = 31;
+    if l.rline < l.flag_after.len() {
+        live = l.flag_after[l.rline];
+    }
+    mut new := copy("0");
+    if (live & 5) != 0 {
+        new = def(&mut l, step, &u8[][copy(old)]);
+    }
+    set_lazy_flags(&mut l, fk, old, "", new, 0, "");
     return;
 }
 fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
@@ -5250,7 +5864,10 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
     }
     if eq(op, "movzbq") {
         v := value(&mut l, o[0], 8);
-        m := def(&mut l, "and i64 {}, 255", &u8[][v]);
+        mut m := v;
+        if (o[0].len() != 0) && (o[0][0] == 36) {
+            m = def(&mut l, "and i64 {}, 255", &u8[][m]);
+        }
         store(&mut l, o[1], m, 64);
         return;
     }
@@ -5309,10 +5926,25 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
                 poff = l.pvoff[pk - 1];
             }
         }
+        mut flive: u64 = 31;
+        if l.rline < l.flag_after.len() {
+            flive = l.flag_after[l.rline];
+        }
         if eq(op, "addq") {
-            r := arith(&mut l, "sadd", x, y);
-            c := def(&mut l, "icmp ult i64 {}, {}", &u8[][copy(r), copy(x)]);
-            set_flag(&mut l, "C", c);
+            mut r := u8[];
+            if (flive & 8) != 0 {
+                pair := def(&mut l, "call {i64, i1} @llvm.sadd.with.overflow.i64(i64 {}, i64 {})", &u8[][copy(x), copy(y)]);
+                r = def(&mut l, "extractvalue {i64, i1} {}, 0", &u8[][copy(pair)]);
+                ov := def(&mut l, "extractvalue {i64, i1} {}, 1", &u8[][pair]);
+                set_lazy_flags(&mut l, 11, x, y, r, 8, ov);
+            } else {
+                r = def(&mut l, "add i64 {}, {}", &u8[][copy(x), copy(y)]);
+                if flive != 0 {
+                    set_lazy_flags(&mut l, 2, x, y, r, 0, "");
+                } else {
+                    set_lazy_flags(&mut l, 0, "", "", "", 0, "");
+                }
+            }
             store(&mut l, o[1], r, 64);
             chain_arith(&mut l, o[1], o[0], 0);
             if (pk != 0) && imm_ok {
@@ -5321,25 +5953,15 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
             return;
         }
         if eq(op, "cmpq") {
-            // A compare's flags from its operands, not from `ssub.with.overflow`: that call is the
-            // same as a later `subq` of the same operands, so GVN made fib's `n - 2` at the guard
-            // `n < 2` and kept it live across the first recursive call. Exact still: OF of x - y is
-            // SF xor (x <s y), so a `jl` folds to one `icmp slt`, and unused S and O die early.
-            c := def(&mut l, "icmp ult i64 {}, {}", &u8[][copy(x), copy(y)]);
-            set_flag(&mut l, "C", c);
-            z := def(&mut l, "icmp eq i64 {}, {}", &u8[][copy(x), copy(y)]);
-            set_flag(&mut l, "Z", z);
-            d := def(&mut l, "sub i64 {}, {}", &u8[][copy(x), copy(y)]);
-            sg := def(&mut l, "icmp slt i64 {}, 0", &u8[][d]);
-            set_flag(&mut l, "S", sg);
-            lt := def(&mut l, "icmp slt i64 {}, {}", &u8[][copy(x), copy(y)]);
-            ov := op1(&mut l, "xor", sg, lt);
-            set_flag(&mut l, "O", ov);
+            set_lazy_flags(&mut l, 1, x, y, "", 0, "");
             return;
         }
-        r := arith(&mut l, "ssub", x, y);
-        c := def(&mut l, "icmp ult i64 {}, {}", &u8[][copy(x), copy(y)]);
-        set_flag(&mut l, "C", c);
+        r := def(&mut l, "sub i64 {}, {}", &u8[][copy(x), copy(y)]);
+        if flive != 0 {
+            set_lazy_flags(&mut l, 3, x, y, r, 0, "");
+        } else {
+            set_lazy_flags(&mut l, 0, "", "", "", 0, "");
+        }
         if eq(op, "subq") {
             store(&mut l, o[1], r, 64);
             chain_arith(&mut l, o[1], o[0], 1);
@@ -5351,7 +5973,8 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
     }
     if eq(op, "incq") {
         x := value(&mut l, o[0], 64);
-        r := arith(&mut l, "sadd", x, "1");
+        r := def(&mut l, "add i64 {}, 1", &u8[][copy(x)]);
+        set_lazy_flags(&mut l, 7, x, "", r, 0, "");
         store(&mut l, o[0], r, 64);
         return;
     }
@@ -5367,12 +5990,22 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
         if eq(op, "andb") {
             w = 8;
         }
+        if (eq(op, "xorq") || eq(op, "xorl")) && eq(o[0], o[1]) && (o[0].len() > 1) && (o[0][0] == 37) {
+            set_lazy_flags(&mut l, 4, "", "", "0", 0, "");
+            store(&mut l, o[1], "0", w);
+            return;
+        }
+        if eq(op, "testq") && eq(o[0], o[1]) {
+            x := value(&mut l, o[1], 64);
+            set_lazy_flags(&mut l, 4, "", "", x, 0, "");
+            return;
+        }
         x := value(&mut l, o[1], w);
         y := value(&mut l, o[0], w);
         mut t := binop_name(op);
         put(&mut t, " i64 {}, {}");
         r := def(&mut l, t, &u8[][x, y]);
-        logic_flags(&mut l, r);
+        set_lazy_flags(&mut l, 4, "", "", r, 0, "");
         if !eq(op, "testq") {
             store(&mut l, o[1], r, w);
         }
@@ -5396,7 +6029,7 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
         }
         put(&mut k, " i64 {}, {}");
         r := def(&mut l, k, &u8[][x, m]);
-        zero_sign(&mut l, r);
+        set_lazy_flags(&mut l, 5, "", "", r, 0, "");
         store(&mut l, o[1], r, 64);
         return;
     }
@@ -5407,9 +6040,20 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
         }
         x := value(&mut l, o[1], 64);
         y := value(&mut l, o[0], 64);
-        r := arith(&mut l, "smul", x, y);
-        overflow := get_flag(&mut l, "O");
-        set_flag(&mut l, "C", overflow);
+        mut flive: u64 = 31;
+        if l.rline < l.flag_after.len() {
+            flive = l.flag_after[l.rline];
+        }
+        mut r := u8[];
+        if (flive & 10) != 0 {
+            pair := def(&mut l, "call {i64, i1} @llvm.smul.with.overflow.i64(i64 {}, i64 {})", &u8[][copy(x), copy(y)]);
+            r = def(&mut l, "extractvalue {i64, i1} {}, 0", &u8[][copy(pair)]);
+            ov := def(&mut l, "extractvalue {i64, i1} {}, 1", &u8[][pair]);
+            set_lazy_flags(&mut l, 12, x, y, r, 10, ov);
+        } else {
+            r = def(&mut l, "mul i64 {}, {}", &u8[][copy(x), copy(y)]);
+            set_lazy_flags(&mut l, 9, x, y, r, 0, "");
+        }
         store(&mut l, o[1], r, 64);
         return;
     }
@@ -5422,9 +6066,7 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
         lo := narrow(&mut l, p);
         hs := def(&mut l, "lshr i128 {}, 64", &u8[][p]);
         hi := narrow(&mut l, hs);
-        c := def(&mut l, "icmp ne i64 {}, 0", &u8[][copy(hi)]);
-        set_flag(&mut l, "C", c);
-        set_flag(&mut l, "O", c);
+        set_lazy_flags(&mut l, 8, "", "", hi, 0, "");
         set_reg(&mut l, "rax", lo);
         set_reg(&mut l, "rdx", hi);
         return;
@@ -5433,6 +6075,13 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
         lo := get_reg(&mut l, "rax");
         hi := get_reg(&mut l, "rdx");
         y := value(&mut l, o[0], 64);
+        if eq(hi, "0") {
+            q := def(&mut l, "udiv i64 {}, {}", &u8[][copy(lo), copy(y)]);
+            r := def(&mut l, "urem i64 {}, {}", &u8[][lo, y]);
+            set_reg(&mut l, "rax", q);
+            set_reg(&mut l, "rdx", r);
+            return;
+        }
         lw := wide(&mut l, lo);
         hw := wide(&mut l, hi);
         hs := def(&mut l, "shl i128 {}, 64", &u8[][hw]);
@@ -5454,6 +6103,23 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
         c := condition(&mut l, sub(op, 3, op.len()));
         z := def(&mut l, "zext i1 {} to i64", &u8[][c]);
         if o[0][0] == 37 {
+            name := sub(o[0], 1, o[0].len());
+            r := reg_name(name);
+            if (r.len() != 0) && (reg_width(name) == 8) {
+                ri := reg_index(r);
+                if ri < 14 {
+                    prov_clear(&mut l, r);
+                    if eq(r, "rdx") { l.rdxdead = 0; }
+                    l.rc_mask = l.rc_mask & (18446744073709551615 ^ (1 << ri));
+                    if eq(r, "rdi") { l.rdiconst = u8[]; }
+                    if ri < l.ebase.len() { l.ebase[ri] = 0; }
+                    bit := 1 << ri;
+                    l.rlow8[ri] = z;
+                    l.rlow8_pend = l.rlow8_pend | bit;
+                    l.rdirty = l.rdirty | bit;
+                    return;
+                }
+            }
             store(&mut l, o[0], z, 64);
         } else {
             store(&mut l, o[0], z, 8);
@@ -5478,6 +6144,7 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
             bad(&mut l);
             return;
         }
+        flush_before_label(&mut l, o[0]);
         emit(&mut l, "br label %{}", &u8[][block_name(o[0])]);
         ends_terminator(&mut l);
         return;
@@ -5488,6 +6155,7 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
             return;
         }
         c := condition(&mut l, sub(op, 1, op.len()));
+        flush_before_label(&mut l, o[0]);
         next := fresh_block(&mut l);
         emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][c, block_name(o[0]), copy(next)]);
         begin_block(&mut l, next);
@@ -5608,14 +6276,7 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
         yv := value(&mut l, o[0], 64);
         x := as_double(&mut l, xv);
         y := as_double(&mut l, yv);
-        unordered := def(&mut l, "fcmp uno double {}, {}", &u8[][copy(x), copy(y)]);
-        same := def(&mut l, "fcmp ueq double {}, {}", &u8[][copy(x), copy(y)]);
-        below := def(&mut l, "fcmp ult double {}, {}", &u8[][x, y]);
-        set_flag(&mut l, "Z", same);
-        set_flag(&mut l, "P", unordered);
-        set_flag(&mut l, "C", below);
-        set_flag(&mut l, "O", "false");
-        set_flag(&mut l, "S", "false");
+        set_lazy_flags(&mut l, 6, x, y, "", 0, "");
         return;
     }
     bad(&mut l);
@@ -6162,9 +6823,7 @@ fn lower_ffi_call<a, b>(l: &a mut L, target: &b [u8], code: u64, mem: u64) {
         put(&mut args, get_reg(&mut l, names[i]));
     }
     for k in floats {
-        mut xn := copy("xmm");
-        num(&mut xn, k);
-        w := def(&mut l, "load i64, ptr {}", &u8[][slot_of("%x.", xn)]);
+        w := get_xmm(&mut l, k);
         l.xpend = l.xpend & (18446744073709551615 - (1 << k));
         if (ints != 0) || (k != 0) {
             put(&mut args, ", ");
@@ -6234,7 +6893,7 @@ fn lower_ffi_call<a, b>(l: &a mut L, target: &b [u8], code: u64, mem: u64) {
             b := def(&mut l, "bitcast float {} to i32", &u8[][r]);
             word = def(&mut l, "zext i32 {} to i64", &u8[][b]);
         }
-        emit(&mut l, "store i64 {}, ptr {}", &u8[][word, slot_of("%x.", "xmm0")]);
+        set_xmm(&mut l, 0, word);
     }
     // The call's result is a scalar (a fact is only made for one), so the other vector registers
     // hold nothing it returned: code that saves them across the foreign-call marker (rt_foreign_lost)
@@ -7420,6 +8079,684 @@ fn compute_no_zero<a, b>(l: &a L, instrs: &b u8[][], slots: u64) -> u64[] {
     return out;
 }
 // Lowers one function into l.body; l.fail is set when any line is not understood.
+// ---- 35-bit reg/XMM/flag liveness & stack-slot SSA pre-pass ----
+fn cond_flag_bits(cc: &[u8]) -> u64 {
+    if eq(cc, "e") || eq(cc, "z") || eq(cc, "ne") || eq(cc, "nz") { return 1 << 30; }
+    if eq(cc, "b") || eq(cc, "c") || eq(cc, "nae") || eq(cc, "ae") || eq(cc, "nc") || eq(cc, "nb") { return 1 << 31; }
+    if eq(cc, "a") || eq(cc, "be") { return (1 << 30) | (1 << 31); }
+    if eq(cc, "l") || eq(cc, "ge") { return (1 << 32) | (1 << 33); }
+    if eq(cc, "g") || eq(cc, "le") { return (1 << 30) | (1 << 32) | (1 << 33); }
+    if eq(cc, "s") || eq(cc, "ns") { return 1 << 32; }
+    if eq(cc, "p") || eq(cc, "np") { return 1 << 34; }
+    return 31 << 30;
+}
+fn mem_reg_mask(op: &[u8]) -> u64 {
+    mut open := op.len();
+    for i in op.len() {
+        if (op[i] == 40) && (open == op.len()) {
+            open = i;
+        }
+    }
+    if (open >= op.len()) || (op[op.len() - 1] != 41) {
+        return 0;
+    }
+    inner := operands(sub(op, open + 1, op.len() - 1));
+    mut mask: u64 = 0;
+    for i in inner.len() {
+        part := inner[i][..];
+        if (part.len() > 1) && (part[0] == 37) {
+            r := reg_name(sub(part, 1, part.len()));
+            if r.len() != 0 {
+                ri := reg_index(r);
+                if ri < 14 {
+                    mask = mask | (1 << ri);
+                }
+            }
+        }
+    }
+    return mask;
+}
+fn src_reg_mask(op: &[u8]) -> u64 {
+    if (op.len() == 0) || (op[0] == 36) {
+        return 0;
+    }
+    if starts(op, "%fs:") {
+        return mem_reg_mask(op);
+    }
+    if op[0] == 37 {
+        name := sub(op, 1, op.len());
+        if is_xmm(name) {
+            xi := xmm_index(name);
+            if xi < 16 {
+                return 1 << (14 + xi);
+            }
+            return 0;
+        }
+        r := reg_name(name);
+        if r.len() != 0 {
+            ri := reg_index(r);
+            if ri < 14 {
+                return 1 << ri;
+            }
+        }
+        return 0;
+    }
+    if has(op, "(") {
+        return mem_reg_mask(op);
+    }
+    return 0;
+}
+fn dst_reg_use(op: &[u8]) -> u64 {
+    if op.len() == 0 {
+        return 0;
+    }
+    if starts(op, "%fs:") || has(op, "(") {
+        return mem_reg_mask(op);
+    }
+    if op[0] == 37 {
+        name := sub(op, 1, op.len());
+        if !is_xmm(name) && (reg_width(name) == 8) {
+            r := reg_name(name);
+            if r.len() != 0 {
+                ri := reg_index(r);
+                if ri < 14 {
+                    return 1 << ri;
+                }
+            }
+        }
+    }
+    return 0;
+}
+fn dst_reg_def(op: &[u8], include_partial: u64) -> u64 {
+    if (op.len() <= 1) || (op[0] != 37) || starts(op, "%fs:") {
+        return 0;
+    }
+    name := sub(op, 1, op.len());
+    if is_xmm(name) {
+        xi := xmm_index(name);
+        if xi < 16 {
+            return 1 << (14 + xi);
+        }
+        return 0;
+    }
+    r := reg_name(name);
+    if r.len() != 0 {
+        ri := reg_index(r);
+        if ri < 14 {
+            if (include_partial != 0) || (reg_width(name) != 8) {
+                return 1 << ri;
+            }
+        }
+    }
+    return 0;
+}
+fn arg_bits_n(n: u64) -> u64 {
+    mut m: u64 = 0;
+    mut k := n;
+    if 6 < k {
+        k = 6;
+    }
+    for i in k {
+        m = m | (1 << arg_reg_index(i));
+    }
+    return m;
+}
+fn instr_use_def(l: &L, line: &[u8], use_out: &mut u64, def_must: &mut u64, def_may: &mut u64) {
+    use_out.* = 0;
+    def_must.* = 0;
+    def_may.* = 0;
+    if (line.len() == 0) || (line[0] == 46) {
+        return;
+    }
+    mut sp := line.len();
+    for i in line.len() {
+        if (line[i] == 32) && (sp == line.len()) {
+            sp = i;
+        }
+    }
+    op := sub(line, 0, sp);
+    mut rest := u8[];
+    if sp + 1 < line.len() {
+        rest = trim(line[sp + 1..line.len()]);
+    }
+    if eq(op, "leave") {
+        return;
+    }
+    if eq(op, "ret") {
+        if l.retw == 1 {
+            use_out.* = 1;
+        } else {
+            use_out.* = 1 | (1 << 3);
+        }
+        return;
+    }
+    if eq(op, "syscall") {
+        // rax, rdi, rsi, rdx, r10, r8, r9
+        use_out.* = (1 << 0) | (1 << 5) | (1 << 4) | (1 << 3) | (1 << 8) | (1 << 6) | (1 << 7);
+        def_must.* = 1;
+        def_may.* = 1;
+        return;
+    }
+    if starts(op, "atom.") {
+        use_out.* = (1 << 5) | (1 << 0) | (1 << 2);
+        def_may.* = 1;
+        return;
+    }
+    if starts(op, "simd.") {
+        use_out.* = (1 << 5) | (1 << 4) | (1 << 3) | (1 << 2) | (1 << 0);
+        def_must.* = 0;
+        def_may.* = (1 << 0) | (1 << 3);
+        return;
+    }
+    if eq(op, "lock") {
+        mut sp2 := 0;
+        while (sp2 < rest.len()) && (rest[sp2] != 32) {
+            sp2 += 1;
+        }
+        if sp2 < rest.len() {
+            use_out.* = mem_reg_mask(trim(sub(rest, sp2 + 1, rest.len())));
+        }
+        def_must.* = (1 << 30) | (1 << 32) | (1 << 33);
+        def_may.* = (1 << 30) | (1 << 32) | (1 << 33);
+        return;
+    }
+    if eq(op, "cstack") || eq(op, "cunstack") {
+        return;
+    }
+    if eq(op, "cstarg") {
+        use_out.* = 1;
+        return;
+    }
+    if (eq(op, "subq") || eq(op, "addq")) && ends(rest, ",%rsp") {
+        return;
+    }
+    if eq(op, "call") {
+        if eq(rest, "rt_abort") {
+            return;
+        }
+        if eq(rest, "*%rax") {
+            use_out.* = (1 << 0) | arg_bits_n(6);
+            def_must.* = (1 << 0) | (1 << 3);
+            def_may.* = (1 << 0) | (1 << 3);
+            return;
+        }
+        fcode := set_get(&l.ffis, rest);
+        if (fcode > 1) && (set_get(&l.sigs, rest) == 0) && (l.target == 0) {
+            floats := ((fcode - 2) >> 3) & 15;
+            mut xm: u64 = 0;
+            for k in floats {
+                if k < 16 {
+                    xm = xm | (1 << (14 + k));
+                }
+            }
+            use_out.* = arg_bits_n(6) | xm;
+            def_may.* = (1 << 0) | (1 << 3) | (1 << 14);
+            return;
+        }
+        csig := set_get(&l.sigs, rest);
+        if (csig != 0) && (l.sibnames.len() == 0) {
+            use_out.* = arg_bits_n(csig / 4);
+        } else {
+            use_out.* = arg_bits_n(6);
+        }
+        def_must.* = 1;
+        def_may.* = (1 << 0) | (1 << 3);
+        return;
+    }
+    o := operands(rest);
+    n := o.len();
+    if eq(op, "jmp") {
+        if (n == 1) && eq(o[0], "*%r11") {
+            use_out.* = arg_bits_n(6) | (1 << 9);
+            def_may.* = (1 << 0) | (1 << 3);
+        }
+        return;
+    }
+    if starts(op, "j") {
+        use_out.* = cond_flag_bits(sub(op, 1, op.len()));
+        return;
+    }
+    if starts(op, "set") {
+        mut u := cond_flag_bits(sub(op, 3, op.len()));
+        if n >= 1 {
+            u = u | dst_reg_use(o[0]);
+            def_must.* = dst_reg_def(o[0], 0);
+            def_may.* = dst_reg_def(o[0], 1);
+        }
+        use_out.* = u;
+        return;
+    }
+    if eq(op, "movq") || eq(op, "movabsq") || eq(op, "movl") || eq(op, "movb") || eq(op, "movzbq")
+        || eq(op, "movd") || eq(op, "cvtss2sd") || eq(op, "cvtsd2ss") || eq(op, "sqrtsd")
+        || eq(op, "cvtsi2sdq") || eq(op, "cvttsd2si") {
+        if n == 2 {
+            if ends(o[1], "(%rsp)") {
+                use_out.* = src_reg_mask(o[0]);
+                return;
+            }
+            if has(o[0], "(%rsp)") {
+                def_must.* = dst_reg_def(o[1], 0);
+                def_may.* = dst_reg_def(o[1], 1);
+                return;
+            }
+            use_out.* = src_reg_mask(o[0]) | dst_reg_use(o[1]);
+            def_must.* = dst_reg_def(o[1], 0);
+            def_may.* = dst_reg_def(o[1], 1);
+        }
+        return;
+    }
+    if eq(op, "leaq") {
+        if n == 2 {
+            use_out.* = mem_reg_mask(o[0]) | dst_reg_use(o[1]);
+            def_must.* = dst_reg_def(o[1], 0);
+            def_may.* = dst_reg_def(o[1], 1);
+        }
+        return;
+    }
+    if eq(op, "cmpq") || eq(op, "testq") {
+        if n == 2 {
+            use_out.* = src_reg_mask(o[0]) | src_reg_mask(o[1]);
+        }
+        def_must.* = 15 << 30;
+        def_may.* = 15 << 30;
+        return;
+    }
+    if eq(op, "ucomisd") {
+        if n == 2 {
+            use_out.* = src_reg_mask(o[0]) | src_reg_mask(o[1]);
+        }
+        def_must.* = 31 << 30;
+        def_may.* = 31 << 30;
+        return;
+    }
+    if eq(op, "addq") || eq(op, "subq") || eq(op, "imulq") {
+        if n == 2 {
+            use_out.* = src_reg_mask(o[0]) | src_reg_mask(o[1]);
+            def_must.* = dst_reg_def(o[1], 0) | (15 << 30);
+            def_may.* = dst_reg_def(o[1], 1) | (15 << 30);
+        }
+        return;
+    }
+    if eq(op, "incq") {
+        if n >= 1 {
+            use_out.* = src_reg_mask(o[0]);
+            def_must.* = dst_reg_def(o[0], 0) | (13 << 30);
+            def_may.* = dst_reg_def(o[0], 1) | (13 << 30);
+        }
+        return;
+    }
+    if eq(op, "andq") || eq(op, "orq") || eq(op, "xorq") || eq(op, "xorl") || eq(op, "andb") {
+        if n == 2 {
+            if (eq(op, "xorq") || eq(op, "xorl")) && eq(o[0], o[1]) && (o[0].len() > 1) && (o[0][0] == 37) {
+                use_out.* = 0;
+                def_must.* = dst_reg_def(o[1], 0) | (15 << 30);
+                def_may.* = dst_reg_def(o[1], 1) | (15 << 30);
+                return;
+            }
+            use_out.* = src_reg_mask(o[0]) | src_reg_mask(o[1]);
+            def_must.* = dst_reg_def(o[1], 0) | (15 << 30);
+            def_may.* = dst_reg_def(o[1], 1) | (15 << 30);
+        }
+        return;
+    }
+    if eq(op, "shlq") || eq(op, "shrq") || eq(op, "sarq") {
+        if n == 2 {
+            use_out.* = src_reg_mask(o[0]) | src_reg_mask(o[1]);
+            def_must.* = dst_reg_def(o[1], 0) | (5 << 30);
+            def_may.* = dst_reg_def(o[1], 1) | (5 << 30);
+        }
+        return;
+    }
+    if eq(op, "mulq") {
+        mut u: u64 = 1;
+        if n >= 1 {
+            u = u | src_reg_mask(o[0]);
+        }
+        use_out.* = u;
+        def_must.* = 1 | (1 << 3) | (10 << 30);
+        def_may.* = 1 | (1 << 3) | (10 << 30);
+        return;
+    }
+    if eq(op, "divq") {
+        mut u: u64 = 1 | (1 << 3);
+        if n >= 1 {
+            u = u | src_reg_mask(o[0]);
+        }
+        use_out.* = u;
+        def_must.* = 1 | (1 << 3);
+        def_may.* = 1 | (1 << 3);
+        return;
+    }
+    if eq(op, "addsd") || eq(op, "subsd") || eq(op, "mulsd") || eq(op, "divsd") {
+        if n == 2 {
+            use_out.* = src_reg_mask(o[0]) | src_reg_mask(o[1]);
+            def_must.* = dst_reg_def(o[1], 0);
+            def_may.* = dst_reg_def(o[1], 1);
+        }
+        return;
+    }
+    // Unknown instruction (will call bad() during lowering): conservative all-use.
+    use_out.* = 34359738367;
+    return;
+}
+fn is_term_line(line: &[u8]) -> u64 {
+    // 0: not terminator, 1: jmp label, 2: jcc label, 3: ret / jmp *%r11 / never_returns call
+    if (line.len() == 0) || (line[0] == 46) {
+        return 0;
+    }
+    if eq(line, "ret") {
+        return 3;
+    }
+    if starts(line, "jmp ") {
+        if eq(line, "jmp *%r11") {
+            return 3;
+        }
+        return 1;
+    }
+    if (line[0] == 106) && has(line, " ") {
+        return 2;
+    }
+    if starts(line, "call ") {
+        tgt := trim(sub(line, 5, line.len()));
+        if eq(tgt, "rt_abort") || never_returns(tgt) {
+            return 3;
+        }
+    }
+    return 0;
+}
+fn analyze_function<a, b>(l: &a mut L, instrs: &b u8[][], count: u64, inregs: u64) {
+    m_len := instrs.len();
+    l.lbl_blk = map_new(m_len / 4 + 16);
+    mut blk_start := u64[];
+    mut blk_end := u64[];
+    mut blk_term := u64[];
+    mut instr_blk := u64[];
+    // Block 0 is `body`.
+    blk_start.push(0);
+    blk_end.push(0);
+    blk_term.push(0);
+    mut cur: u64 = 0;
+    mut prev_term: u64 = 0;
+    for m in m_len {
+        line := instrs[m][..];
+        name := label_of(line);
+        is_lbl := (name.len() != 0) && (name.len() + 1 == line.len());
+        if is_lbl {
+            blk_end[cur] = m;
+            blk_term[cur] = prev_term;
+            cur = blk_start.len();
+            blk_start.push(m);
+            blk_end.push(m);
+            blk_term.push(0);
+            map_put(&mut l.lbl_blk, name, cur);
+            prev_term = 0;
+            instr_blk.push(cur);
+            continue;
+        }
+        if prev_term != 0 {
+            blk_end[cur] = m;
+            blk_term[cur] = prev_term;
+            cur = blk_start.len();
+            blk_start.push(m);
+            blk_end.push(m);
+            blk_term.push(0);
+            prev_term = 0;
+        }
+        instr_blk.push(cur);
+        if !starts(line, ".gsite") {
+            tk := is_term_line(line);
+            if tk != 0 {
+                prev_term = tk;
+            }
+        }
+    }
+    blk_end[cur] = m_len;
+    blk_term[cur] = prev_term;
+    nblks := blk_start.len();
+    // Build successor edges (1-based block id, 0 = none).
+    mut s1 := u64[];
+    mut s2 := u64[];
+    for b in nblks {
+        s1.push(0);
+        s2.push(0);
+        tk := blk_term[b];
+        end := blk_end[b];
+        if tk == 0 {
+            if b + 1 < nblks {
+                s1[b] = b + 2;
+            }
+        } else if (tk == 1) || (tk == 2) {
+            if end > blk_start[b] {
+                last := instrs[end - 1][..];
+                mut sp := 0;
+                while (sp < last.len()) && (last[sp] != 32) {
+                    sp += 1;
+                }
+                if sp + 1 < last.len() {
+                    tgt := trim(sub(last, sp + 1, last.len()));
+                    hit := map_get(&l.lbl_blk, tgt);
+                    if hit != 0 {
+                        s1[b] = hit;
+                    }
+                }
+            }
+            if (tk == 2) && (b + 1 < nblks) {
+                s2[b] = b + 2;
+            }
+        }
+    }
+    // Forward single-predecessor label blocks (pred_count == 1 and sole pred < b).
+    mut pcnt := u64[];
+    mut psrc := u64[];
+    for b in nblks {
+        pcnt.push(0);
+        psrc.push(0);
+    }
+    for b in nblks {
+        if s1[b] != 0 {
+            t := s1[b] - 1;
+            pcnt[t] = pcnt[t] + 1;
+            psrc[t] = b;
+        }
+        if (s2[b] != 0) && (s2[b] != s1[b]) {
+            t := s2[b] - 1;
+            pcnt[t] = pcnt[t] + 1;
+            psrc[t] = b;
+        }
+    }
+    l.blk_single_pred = u64[];
+    l.snap_idx = u64[];
+    l.snaps = SsaSnap[];
+    for b in nblks {
+        if (b > 0) && (pcnt[b] == 1) && (psrc[b] < b) {
+            l.blk_single_pred.push(1);
+        } else {
+            l.blk_single_pred.push(0);
+        }
+        l.snap_idx.push(0);
+    }
+    // Per-instruction USE/DEF_MUST and per-block summaries + fn_written.
+    mut i_use := u64[];
+    mut i_def := u64[];
+    mut written := arg_bits_n(inregs);
+    for m in m_len {
+        mut u: u64 = 0;
+        mut dm: u64 = 0;
+        mut dmay: u64 = 0;
+        line := instrs[m][..];
+        name := label_of(line);
+        if !((name.len() != 0) && (name.len() + 1 == line.len())) {
+            instr_use_def(&l, line, &mut u, &mut dm, &mut dmay);
+            written = written | dmay;
+        }
+        i_use.push(u);
+        i_def.push(dm);
+    }
+    l.fn_written = written;
+    mut b_use := u64[];
+    mut b_def := u64[];
+    mut b_in := u64[];
+    mut b_out := u64[];
+    for b in nblks {
+        mut u: u64 = 0;
+        mut d: u64 = 0;
+        mut m := blk_start[b];
+        end := blk_end[b];
+        while m < end {
+            u = u | (i_use[m] & (18446744073709551615 - d));
+            d = d | i_def[m];
+            m += 1;
+        }
+        b_use.push(u);
+        b_def.push(d);
+        b_in.push(u);
+        b_out.push(0);
+    }
+    // Backward liveness fixpoint over 35-bit masks.
+    mut changed: u64 = 1;
+    while changed != 0 {
+        changed = 0;
+        mut b := nblks;
+        while b > 0 {
+            b -= 1;
+            mut out: u64 = 0;
+            if s1[b] != 0 {
+                out = out | b_in[s1[b] - 1];
+            }
+            if s2[b] != 0 {
+                out = out | b_in[s2[b] - 1];
+            }
+            nin := b_use[b] | (out & (18446744073709551615 - b_def[b]));
+            if (out != b_out[b]) || (nin != b_in[b]) {
+                b_out[b] = out;
+                b_in[b] = nin;
+                changed = 1;
+            }
+        }
+    }
+    l.blk_live_in = b_in;
+    // Exact per-instruction 5-bit flag liveness after each instruction.
+    mut fa := u64[];
+    for m in m_len {
+        fa.push(0);
+    }
+    for b in nblks {
+        mut fl := (b_out[b] >> 30) & 31;
+        mut m := blk_end[b];
+        start := blk_start[b];
+        while m > start {
+            m -= 1;
+            fa[m] = fl;
+            fl = ((i_use[m] >> 30) & 31) | (fl & (31 - ((i_def[m] >> 30) & 31)));
+        }
+    }
+    l.flag_after = fa;
+    // Stack-slot SSA eligibility & single-block elision (split frames only).
+    l.slot_mode = u64[];
+    l.sval = u8[][];
+    l.svalid_gen = u64[];
+    l.sdirty_gen = u64[];
+    l.sdirty_list = u64[];
+    l.sgen = 1;
+    if (l.split == 0) || (count == 0) {
+        return;
+    }
+    mut s_bad := u64[];
+    mut s_blk := u64[];
+    mut s_rbw := u64[];
+    mut s_wr := u64[];
+    for k in count {
+        mut bad_k: u64 = 0;
+        if (pair_base(&l, k) != 0) || (pair_second(&l, k) != 0) || slot_typed(&l, k) || (header_slot_kind(&l, k) != 0) {
+            bad_k = 1;
+        }
+        s_bad.push(bad_k);
+        s_blk.push(0);
+        s_rbw.push(0);
+        s_wr.push(0);
+    }
+    for m in m_len {
+        line := instrs[m][..];
+        if !has(line, "(%rbp)") || (line[0] == 46) {
+            continue;
+        }
+        mut sp := line.len();
+        for i in line.len() {
+            if (line[i] == 32) && (sp == line.len()) {
+                sp = i;
+            }
+        }
+        if sp >= line.len() {
+            continue;
+        }
+        op := sub(line, 0, sp);
+        rest := trim(line[sp + 1..line.len()]);
+        o := operands(rest);
+        n := o.len();
+        is_pure_wr := eq(op, "movq") || eq(op, "movabsq") || eq(op, "movd")
+            || eq(op, "cvtss2sd") || eq(op, "cvtsd2ss") || eq(op, "sqrtsd")
+            || eq(op, "cvtsi2sdq") || eq(op, "cvttsd2si");
+        is_bad_op := eq(op, "leaq") || eq(op, "lock") || starts(op, "atom.") || starts(op, "simd.")
+            || eq(op, "movl") || eq(op, "movb") || eq(op, "movzbq") || eq(op, "xorl")
+            || eq(op, "andb") || starts(op, "set");
+        b := instr_blk[m];
+        for idx in n {
+            opnd := o[idx][..];
+            if !has(opnd, "(%rbp)") {
+                continue;
+            }
+            mut open := opnd.len();
+            for j in opnd.len() {
+                if (opnd[j] == 40) && (open == opnd.len()) {
+                    open = j;
+                }
+            }
+            if open == 0 {
+                continue;
+            }
+            parsed := parse_int(sub(opnd, 0, open));
+            if (parsed.ok == 0) || (parsed.v >= 0) {
+                continue;
+            }
+            k := (0 - (parsed.v + 1)).u64() / 8;
+            within := parsed.v + (8 * (k + 1)).i64();
+            if k >= count {
+                continue;
+            }
+            if is_bad_op || (within != 0) || has(opnd, ",") {
+                s_bad[k] = 1;
+                continue;
+            }
+            if s_blk[k] == 0 {
+                s_blk[k] = b + 1;
+            } else if s_blk[k] != b + 1 {
+                s_blk[k] = 999999999;
+            }
+            if is_pure_wr && (n == 2) && (idx == 1) {
+                s_wr[k] = 1;
+            } else {
+                if s_wr[k] == 0 {
+                    s_rbw[k] = 1;
+                }
+            }
+        }
+    }
+    for k in count {
+        mut mode: u64 = 0;
+        if s_bad[k] == 0 {
+            if (s_blk[k] == 0) || ((s_blk[k] != 999999999) && (s_rbw[k] == 0)) {
+                mode = 2;
+            } else {
+                mode = 1;
+            }
+        }
+        l.slot_mode.push(mode);
+        l.sval.push(u8[]);
+        l.svalid_gen.push(0);
+        l.sdirty_gen.push(0);
+    }
+    return;
+}
 fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c Facts) {
     l.body = u8[];
     l.ebase = u64[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -7493,6 +8830,47 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
     l.xpend = 0;
     l.xstale = 18446744073709551615;
     l.rdxdead = 0;
+    l.rval = u8[][];
+    l.rlow8 = u8[][];
+    for ri in 14 {
+        l.rval.push(u8[]);
+        l.rlow8.push(u8[]);
+    }
+    l.rvalid = 0;
+    l.rdirty = 0;
+    l.rlow8_pend = 0;
+    l.r_alloca = 0;
+    l.xval = u8[][];
+    for xi in 16 {
+        l.xval.push(u8[]);
+    }
+    l.xvalid = 0;
+    l.xdirty = 0;
+    l.x_alloca = 0;
+    l.fval = u8[][];
+    for fi in 5 {
+        l.fval.push(u8[]);
+    }
+    l.fvalid = 0;
+    l.fdirty = 0;
+    l.f_alloca = 0;
+    l.fkind = 0;
+    l.fx = u8[];
+    l.fy = u8[];
+    l.fr = u8[];
+    l.fcached = 0;
+    l.fn_written = 0;
+    l.blk_live_in = u64[];
+    l.blk_single_pred = u64[];
+    l.snap_idx = u64[];
+    l.snaps = SsaSnap[];
+    l.flag_after = u64[];
+    l.slot_mode = u64[];
+    l.sval = u8[][];
+    l.svalid_gen = u64[];
+    l.sdirty_gen = u64[];
+    l.sdirty_list = u64[];
+    l.sgen = 1;
     l.nargs = 6;
     l.retw = 2;
     mut sigcode := 0;
@@ -7583,20 +8961,12 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
         }
     }
     size := f.frame;
-    names := u8[][copy("rax"), copy("rbx"), copy("rcx"), copy("rdx"), copy("rsi"), copy("rdi"), copy("r8"), copy("r9"), copy("r10"), copy("r11"), copy("r12"), copy("r13"), copy("r14"), copy("r15")];
     // The entry block is registered so the block graph read back from the body can name it.
+    // Only registers/XMMs/flags actually spilled across blocks receive allocas (spliced at the end).
     begin_block(&mut l, "entry");
-    for r in names.len() {
-        emit(&mut l, "{} = alloca i64", &u8[][slot_of("%r.", names[r])]);
-    }
-    for x in 16 {
-        mut xn := copy("xmm");
-        num(&mut xn, x);
-        emit(&mut l, "{} = alloca i64", &u8[][slot_of("%x.", xn)]);
-    }
-    flags := u8[][copy("Z"), copy("C"), copy("S"), copy("O"), copy("P")];
-    for q in flags.len() {
-        emit(&mut l, "{} = alloca i1", &u8[][slot_of("%f.", flags[q])]);
+    mut inregs := l.nargs;
+    if 6 < inregs {
+        inregs = 6;
     }
     mut deepest: u64 = 0;
     l.split = frame_split(&instrs, &mut deepest);
@@ -7646,6 +9016,7 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
             l.vo.push(0);
             l.vo2.push(0);
         }
+        analyze_function(&mut l, &instrs, count, inregs);
         if l.sibwidth != 0 {
             // Argument 0 arrives as the typed header pointer.
             set_chain(&mut l, reg_index("rdi") + 1, 1, 0, 0);
@@ -7655,6 +9026,9 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
             no_zero = compute_no_zero(&l, &instrs, slots);
         }
         for k in count {
+            if (k < l.slot_mode.len()) && (l.slot_mode[k] == 2) {
+                continue;
+            }
             if pair_second(&l, k) != 0 {
                 // The second word of a two-word value lives in the alloca of the first word.
                 continue;
@@ -7704,6 +9078,7 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
             }
         }
     } else {
+        analyze_function(&mut l, &instrs, 0, inregs);
         mut fs := u8[];
         num(&mut fs, size + 16);
         emit(&mut l, "%frame = alloca [{} x i8], align 16", &u8[][fs]);
@@ -7713,12 +9088,8 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
             emit(&mut l, "call void @llvm.memset.p0.i64(ptr %frame, i8 0, i64 {}, i1 false)", &u8[][zs]);
         }
     }
-    args := u8[][copy("rdi"), copy("rsi"), copy("rdx"), copy("rcx"), copy("r8"), copy("r9")];
     // Words past the sixth are not in registers: stack_param reads them as %a6.. directly.
-    mut inregs := l.nargs;
-    if 6 < inregs {
-        inregs = 6;
-    }
+    // Initialize incoming register parameters in the SSA cache (entry dominates body).
     for a in inregs {
         mut an := copy("%a");
         num(&mut an, a);
@@ -7732,7 +9103,11 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
             // A reference parameter arrives as `ptr`; the word machine holds its integer form.
             av = def(&mut l, "ptrtoint ptr {} to i64", &u8[][copy(an)]);
         }
-        emit(&mut l, "store i64 {}, ptr {}", &u8[][av, slot_of("%r.", args[a])]);
+        ari := arg_reg_index(a);
+        abit := 1 << ari;
+        l.rval[ari] = av;
+        l.rvalid = l.rvalid | abit;
+        l.rdirty = l.rdirty | abit;
     }
     if l.split == 0 {
         mut ss := u8[];
@@ -7768,9 +9143,14 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
         if (name.len() != 0) && (name.len() + 1 == line.len()) {
             b := block_name(name);
             if l.term == 0 {
+                flush_before_label(&mut l, name);
                 emit(&mut l, "br label %{}", &u8[][copy(b)]);
             }
             begin_block(&mut l, b);
+            lhit := map_get(&l.lbl_blk, name);
+            if (lhit == 0) || !restore_snap(&mut l, lhit - 1) {
+                ssa_reset(&mut l);
+            }
             if regions.len() != 0 {
                 region_establish(&mut l, m, &regions);
             }
@@ -7787,6 +9167,7 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
         if l.term != 0 {
             next := fresh_block(&mut l);
             begin_block(&mut l, next);
+            ssa_reset(&mut l);
         }
         l.rline = m;
         if (l.verify != 0) || (l.why.len() != 0) {
@@ -7796,6 +9177,47 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
     }
     if l.term == 0 {
         emit(&mut l, "unreachable", &u8[][]);
+    }
+    // Splice only the register/XMM/flag allocas actually needed (plus any late byval buffers)
+    // directly after `entry:\n`, so both regular functions and typed siblings get them.
+    if (l.r_alloca != 0) || (l.x_alloca != 0) || (l.f_alloca != 0) || (l.entryextra.len() != 0) {
+        mut late := u8[];
+        for ri in 14 {
+            if (l.r_alloca & (1 << ri)) != 0 {
+                put(&mut late, "  %r.");
+                put(&mut late, reg_by_index(ri));
+                put(&mut late, " = alloca i64\n");
+            }
+        }
+        for xi in 16 {
+            if (l.x_alloca & (1 << xi)) != 0 {
+                put(&mut late, "  %x.xmm");
+                num(&mut late, xi);
+                put(&mut late, " = alloca i64\n");
+            }
+        }
+        for fi in 5 {
+            if (l.f_alloca & (1 << fi)) != 0 {
+                put(&mut late, "  ");
+                put(&mut late, flag_slot_name(fi));
+                put(&mut late, " = alloca i1\n");
+            }
+        }
+        if l.entryextra.len() != 0 {
+            late.append(l.entryextra);
+            l.entryextra = u8[];
+        }
+        mut nl := 0;
+        while (nl < l.body.len()) && (l.body[nl] != 10) {
+            nl += 1;
+        }
+        if nl < l.body.len() {
+            mut merged := u8[];
+            merged.append(l.body[0..nl + 1]);
+            merged.append(late);
+            merged.append(l.body[nl + 1..l.body.len()]);
+            l.body = merged;
+        }
     }
     return;
 }
@@ -7811,7 +9233,7 @@ fn assume_operand<a>(l: &a mut L, val: u64, mode: u64, signed: u64, width: u64, 
     }
     args := u8[][copy("rdi"), copy("rsi"), copy("rdx"), copy("rcx"), copy("r8"), copy("r9")];
     if mode == 0 {
-        mut v := def(l, "load i64, ptr {}", &u8[][slot_of("%r.", args[val])]);
+        mut v := get_reg(l, args[val]);
         if (signed != 0) && ((width == 8) || (width == 16) || (width == 32)) {
             mut iw := copy("i");
             num(&mut iw, width);
@@ -7826,7 +9248,7 @@ fn assume_operand<a>(l: &a mut L, val: u64, mode: u64, signed: u64, width: u64, 
         num(&mut an, val);
         p = an;
     } else {
-        raw := def(l, "load i64, ptr {}", &u8[][slot_of("%r.", args[val])]);
+        raw := get_reg(l, args[val]);
         p = def(l, "inttoptr i64 {} to ptr", &u8[][raw]);
     }
     if mode == 3 {
@@ -8036,7 +9458,7 @@ fn region_establish(l: &mut L, m: u64, regions: &u64[]) {
             continue;
         }
         sp := address(&mut l, slot_needle(k));
-        w := def(&mut l, "load i64, ptr {}, align 1", &u8[][sp]);
+        w := def(&mut l, "load i64, ptr {}, align 8", &u8[][sp]);
         establish(&mut l, k, w, true);
         l.elo[k] = t;
         l.ehi[k] = end;
@@ -11904,7 +13326,7 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
             }
         }
     }
-    mut l := L { target: target, ir: u8[], body: u8[], fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: u8[][], addrs: u8[][], split: 0, refs: u8[][], lifted: u8[][], flags: 0, frame: 0, pairs: u64[], pair_widths: u64[], pair_written: u64[], pair_idx: u64[], fslots: u64[], fslot_set: u64[], fops: u64[], fordinal: 0, verify: verify, hslots: u64[], hwhat: u64[], hwidth: u64[], hslot_idx: u64[], hesc_slots: u64[], eon: u64[], edata: u8[][], elen: u8[][], edptr: u8[][], vk: u64[], vo: u64[], vo2: i64[], hcall: u64[], hcallwhat: u64[], hstable: u64[], hesc: u64[], cnames: u8[][], ccount: u64[], sibwhat: 0, sibwidth: 0, sd: u8[], sl: u8[], fname: u8[], sibnames: u8[][], sibbodies: u8[][], eblk: u64[], elo: u64[], ehi: u64[], blk: 0, body_blk: 0, r11sym: u8[], sitepath: u8[], siteline: 0, sitecol: 0, fn_sitepath: u8[], fn_siteline: 0, sitedefs: u8[], sitecount: 0, rdiconst: u8[], sc_gen: u64[], sc_pos: u64[], sc_vals: u8[][], sc_epoch: 1, lastload: u8[], lastconst: u8[], regconst: u8[][u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[]], rc_mask: 0, kmap: map_new(16), kvals: u8[][], ebase: u64[], eptrs: set_new(16), evals: set_new(16), eslot: u64[], eslot_epoch: 1, dnames: u8[][], dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: u64[], sl_lines: u64[], proof: u64[], rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: u8[][], pvptr: u8[][], pvoff: i64[], asmap: map_new(16), asx: u8[][], rdxcallee: u8[], curline: u8[], sigerr: u8[], wrong: u8[][], area: u8[][], areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: u8[], outer: u8[][], outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: u8[][], grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: u8[][], shared_masks: u64[] };
+    mut l := L { target: target, ir: u8[], body: u8[], fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: u8[][], addrs: u8[][], split: 0, refs: u8[][], lifted: u8[][], flags: 0, frame: 0, pairs: u64[], pair_widths: u64[], pair_written: u64[], pair_idx: u64[], fslots: u64[], fslot_set: u64[], fops: u64[], fordinal: 0, verify: verify, hslots: u64[], hwhat: u64[], hwidth: u64[], hslot_idx: u64[], hesc_slots: u64[], eon: u64[], edata: u8[][], elen: u8[][], edptr: u8[][], vk: u64[], vo: u64[], vo2: i64[], hcall: u64[], hcallwhat: u64[], hstable: u64[], hesc: u64[], cnames: u8[][], ccount: u64[], sibwhat: 0, sibwidth: 0, sd: u8[], sl: u8[], fname: u8[], sibnames: u8[][], sibbodies: u8[][], eblk: u64[], elo: u64[], ehi: u64[], blk: 0, body_blk: 0, r11sym: u8[], sitepath: u8[], siteline: 0, sitecol: 0, fn_sitepath: u8[], fn_siteline: 0, sitedefs: u8[], sitecount: 0, rdiconst: u8[], sc_gen: u64[], sc_pos: u64[], sc_vals: u8[][], sc_epoch: 1, lastload: u8[], lastconst: u8[], regconst: u8[][u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[]], rc_mask: 0, kmap: map_new(16), kvals: u8[][], ebase: u64[], eptrs: set_new(16), evals: set_new(16), eslot: u64[], eslot_epoch: 1, dnames: u8[][], dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: u64[], sl_lines: u64[], proof: u64[], rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: u8[][], pvptr: u8[][], pvoff: i64[], asmap: map_new(16), asx: u8[][], rdxcallee: u8[], curline: u8[], sigerr: u8[], wrong: u8[][], area: u8[][], areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: u8[], outer: u8[][], outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: u8[][], grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: u8[][], shared_masks: u64[], rval: u8[][], rvalid: 0, rdirty: 0, rlow8: u8[][], rlow8_pend: 0, r_alloca: 0, xval: u8[][], xvalid: 0, xdirty: 0, x_alloca: 0, fval: u8[][], fvalid: 0, fdirty: 0, f_alloca: 0, fkind: 0, fx: u8[], fy: u8[], fr: u8[], fcached: 0, fn_written: 0, lbl_blk: map_new(16), blk_live_in: u64[], blk_single_pred: u64[], snap_idx: u64[], snaps: SsaSnap[], flag_after: u64[], slot_mode: u64[], sval: u8[][], svalid_gen: u64[], sdirty_gen: u64[], sdirty_list: u64[], sgen: 1 };
     if ranges != 0 {
         for i in facts.items.len() {
             q := &facts.items[i];

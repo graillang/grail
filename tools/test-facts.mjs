@@ -282,7 +282,7 @@ ok('ffi: the values are the native build\'s', run([ffi.exe]).stdout === '500\n1.
 const indirect = build('indirect-words', 'indirect_words.grl', { backend: 'llvm', verifyFacts: true });
 const indirectIr = readFileSync(indirect.ll, 'utf8');
 ok('indirect: the fact is recorded', /^; fact f_main_apply indirect 0 words 2$/m.test(indirectIr), indirectIr.match(/^; fact f_main_apply.*$/gm));
-ok('indirect: the call passes poison past its words', /call \{i64, i64\} %t\d+\(i64 %t\d+, i64 %t\d+, i64 poison, i64 poison, i64 poison, i64 poison\)/.test(indirectIr));
+ok('indirect: the call passes poison past its words', /call \{i64, i64\} %t\d+\(i64 %[at]\d+, i64 %[at]\d+, i64 poison, i64 poison, i64 poison, i64 poison\)/.test(indirectIr));
 ok('indirect: the values are right', run([indirect.exe]).stdout === '30\n', JSON.stringify(run([indirect.exe]).stdout));
 const shortFact = refused('indirect-short', 'f_main_apply', '--forge-indirect=');
 ok('indirect: a fact one word short fails under --verify-facts', /the signature fact of f_main_apply is wrong: an indirect call passes 1 words but %rsi was loaded for it/.test(shortFact), shortFact.slice(0, 400));
