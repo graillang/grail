@@ -1,6 +1,10 @@
 ## Unreleased
 
-## [0.4.2] (2026-12-10)
+## [0.4.3] (2026-12-10)
+
+- **Corrected x86-64 floating-point and SIMD code generation**: classify segment-prefixed memory operands separately from registers, so normal scalar and vector programs retain the correct instructions. The v0.4.2 tag failed release verification and was never published; this release includes its C-ABI library export support.
+
+## [0.4.2] (2026-12-10; not published)
 
 - **Build C-ABI libraries on Linux x86-64**: `grail build --shared` produces a position-independent ELF shared library (`.so`), and `grail build --staticlib` produces a static archive (`.a`). Libraries expose public `extern "C"` functions while keeping Grail runtime symbols private, so C programs and Grail executables can link them without symbol collisions. Both modes support development and `--release` builds; neither can be combined with `--split`.
 
