@@ -9,17 +9,19 @@ charted:
 
 - **Compile speed — build:** Across the three 20-unit projects (`syn1000`, `syn4000` and the
   3-layer generic/interface/HashMap DAG `app2000`, 6 build rows at 4 jobs, every language producing
-  a linked debug executable), C (1.26x, 1/6) and Grail (1.26x, 2/6: fastest on edited `syn1000`
-  and `syn4000`, tied with C on edited `app2000`) lead, followed by Go (1.61x, fastest on all 3
-  cold builds: 0.25 s, 0.64 s and 0.34 s), Rust (2.60x, 20-crate workspace), C++ (4.47x) and Zig
-  (5.85x, self-hosted x86-64 backend; fastest 1-process cold build, but 1.25x 4-job scaling and no
-  on-disk incremental cache outside `--watch`). Default `grail build` runs the native optimiser and
-  writes line tables (`grail build --debug` turns the optimiser off, writes full variable DWARF and
-  builds `syn4000` cold in 0.44 s).
-- **Compile speed — check:** Across the 5 languages with a type-check-only command (Go is omitted
-  because `go vet` compiles and runs static analysis; it stays in the detail tables below), Grail
-  leads all 6 rows (1.00x: 0.20 s cold / 0.03 s edited on `syn4000`, 0.14 s / 0.03 s on `app2000`),
-  ahead of C (1.42x), Zig (4.25x), Rust (4.44x) and C++ (9.44x).
+  a linked debug executable), Grail leads at 1.10x (fastest on 3/6: all three edited builds),
+  ahead of C (clang) (1.43x), Go (1.65x, fastest on all 3 cold builds: 0.22 s, 0.61 s and 0.34 s),
+  C (gcc) (2.29x), Rust (2.87x, 20-crate workspace), C++ (5.01x) and Zig (6.55x, self-hosted x86-64
+  backend; fastest 1-process cold CPU time on `syn4000`, but 1.3x 4-job scaling and no on-disk
+  incremental cache outside `--watch`). Default `grail build` runs the native optimiser and writes
+  line tables; `grail build --fast` (`-O0`) skips the optimiser while keeping the incremental build
+  store (`syn4000` 0.43 s cold / 0.06 s edited), and `grail build --debug` also writes full
+  variable DWARF (`syn4000` 0.38 s cold).
+- **Compile speed — check:** Across the 6 compilers with a check-only command (Go is omitted
+  because `go vet` compiles and runs static analysis; it stays in the detail tables below),
+  C (gcc) (`-fsyntax-only`, 1.00x, fastest on 6/6) and Grail (1.38x: 0.07 s cold / 0.01 s edited
+  on `syn1000`, 0.20 s / 0.02 s on `syn4000`, 0.17 s / 0.03 s on `app2000`) lead, ahead of
+  C (clang) (2.08x), Zig (6.14x), Rust (6.26x) and C++ (13.53x).
 - **Release builds:** Over the 18 comparable programs (`chan` is kept in the Engine chart below
   because C, C++ and Zig lack a stdlib channel), Zig (1.10x, 9/18) and Grail (1.17x, 3/18:
   `iterchain`, `xform_f32` and `xform_f64`) lead, ahead of C (1.21x, 4/18), C++ (1.24x, 3/18),
@@ -280,10 +282,10 @@ builds:
 - **Grail:** a `grail.toml` project with `src/main.grl` and `src/m0.grl`..`src/m19.grl`, checked
   with `grail check` and built with `grail build` through the build store (which writes line tables
   and function ranges by default, though not yet variable/type DWARF).
-- **C and C++:** 21 translation units (`main` plus `m0`..`m19` with per-module headers) built by a
-  `Makefile` (`clang -O0 -g -fuse-ld=lld` and `clang++ -std=c++20 -O0 -g -fuse-ld=lld`). `make -jN
-  check` runs `-fsyntax-only` only on changed translation units; `make -jN` recompiles only `m10`
-  and relinks on an edit.
+- **C (clang), C (gcc) and C++:** 21 translation units (`main` plus `m0`..`m19` with per-module
+  headers) built by a `Makefile` (`clang -O0 -g -fuse-ld=lld`, `gcc -O0 -g -fuse-ld=lld` and
+  `clang++ -std=c++20 -O0 -g -fuse-ld=lld`). `make -jN check` runs `-fsyntax-only` only on changed
+  translation units; `make -jN` recompiles only the edited unit and relinks.
 - **Go:** module `syn` with 20 sub-packages `m0`..`m19`, checked with `go vet ./...` (`go build -o
   /dev/null .` is measured beside it below) and built with `go build -o syn .` (caching the 19
   untouched packages in `GOCACHE` on an edit).
@@ -309,27 +311,35 @@ below, while the overview panels average the 6 build rows and 6 check rows of `s
 **Where Grail stands.** On both the 104,000-line flat project (`syn4000`) and the 3-layer generic
 DAG (`app2000`):
 
-- **Incremental edits:** On `syn4000`, Grail leads every language on builds (**0.63 G / 0.10 s**
-  against C's 0.84 G / 0.16 s, Rust's 2.44 G / 0.34 s, Go's 6.34 G / 0.35 s, C++'s 2.87 G / 0.48 s
-  and Zig's 16.72 G / 1.69 s). On a mid-layer edit to `mid4` in `app2000`, Grail (**0.92 G / 0.13 s**)
-  and C (**0.76 G / 0.13 s**) lead, ahead of Go (0.18 s), Rust (0.18 s), C++ (0.35 s) and Zig
-  (1.00 s). On edited check, Grail leads both (`syn4000` **0.03 s**, `app2000` **0.03 s**).
-- **Cold checks:** Grail leads all six 4-job wall-time check rows (`syn4000` **0.20 s**, `app2000`
-  **0.14 s**), ahead of C (0.24 s / 0.15 s), Zig (0.29 s / 0.22 s), Rust (0.91 s / 0.36 s) and C++
-  (1.60 s / 0.62 s).
+- **Incremental edits:** On `syn4000`, Grail leads every compiler on builds (**0.79 G / 0.10 s**
+  against C (clang)'s 0.84 G / 0.16 s, C (gcc)'s 2.34 G / 0.26 s, Rust's 2.44 G / 0.30 s, Go's
+  6.33 G / 0.34 s, C++'s 2.87 G / 0.47 s and Zig's 16.73 G / 1.71 s). On a mid-layer edit to
+  `mid4` in `app2000`, Grail leads every compiler (**0.64 G / 0.08 s**), ahead of C (clang)
+  (0.76 G / 0.14 s), Go (0.18 s), Rust (0.20 s), C (gcc) (0.23 s), C++ (0.36 s) and Zig (1.02 s).
+  On edited check, C (gcc) and Grail lead (`syn1000` **0.01 s** each, `syn4000` **0.02 s** each,
+  `app2000` 0.02 s vs **0.03 s**), ahead of C (clang) (0.02 s / 0.05 s / 0.04 s).
+- **Cold checks:** C (gcc)'s `-fsyntax-only` leads cold checks (`syn1000` **0.07 s**, `syn4000`
+  **0.11 s**, `app2000` **0.07 s**), with Grail second (`syn1000` **0.07 s**, `syn4000` **0.20 s**,
+  `app2000` **0.17 s**), ahead of C (clang) (0.14 s / 0.24 s / 0.16 s), Zig (0.19 s / 0.30 s /
+  0.23 s), Rust (0.34 s / 0.89 s / 0.37 s) and C++ (1.41 s / 1.63 s / 0.67 s).
 - **Cold builds:** **Go has the fastest 4-job wall time on all three cold builds** (`syn1000`
-  **0.25 s**, `syn4000` **0.64 s**, `app2000` **0.34 s** — 2.4–3.1x faster than Rust's 0.69 s /
-  2.00 s / 0.81 s), followed by C (0.29 s / 0.80 s / 0.38 s) and Grail (0.29 s / 1.26 s / 0.57 s),
-  ahead of Rust (0.69 s / 2.00 s / 0.81 s), Zig (0.70 s / 1.65 s / 1.00 s) and C++ (1.74 s / 2.80 s
-  / 1.06 s). In single-process CPU time, Zig's self-hosted backend is actually the fastest on
-  `syn4000` cold (2.12 s / 17.49 G), but scales only ~1.25x across 4 cores and recompiles from
-  scratch on one-shot CLI edits.
-- **Debug-info trade-off:** Default `grail build` runs the native optimiser and writes line tables
-  and function ranges (so dev binaries run 5x faster than Rust dev and 2.6x faster than Zig Debug).
-  Running `grail build --debug` turns the optimiser off and emits full variable DWARF too — on
-  `syn4000`, cold `grail build --debug` takes **0.44 s** (2.6x faster than default `grail build`
-  at 1.23 s, and faster than Go's 0.73 s and C's 0.79 s), though `--debug` does not yet reuse the
-  incremental build store on edits.
+  **0.22 s**, `syn4000` **0.61 s**, `app2000` **0.34 s** — 2.5–3.2x faster than Rust's 0.71 s /
+  1.93 s / 0.85 s), followed closely by **Grail** (0.24 s / 0.77 s / 0.44 s) and C (clang) (0.30 s
+  / 0.82 s / 0.38 s), well ahead of C (gcc) (0.45 s / 1.51 s / 0.72 s), Rust (0.71 s / 1.93 s /
+  0.85 s), Zig (0.70 s / 1.66 s / 1.02 s) and C++ (1.80 s / 2.76 s / 1.09 s). Clang and GCC invert
+  between check and build: GCC `-fsyntax-only` is roughly twice as fast as Clang, while Clang
+  `-O0 -g` builds 1.5–1.9x faster than GCC. In single-process CPU time on `syn4000` cold, Zig
+  (2.19 s / 17.49 G) and Grail (2.25 s / 24.15 G) lead C (clang) (2.81 s / 16.20 G), Go (2.99 s),
+  C (gcc) (5.06 s) and Rust (5.70 s), though Zig scales only ~1.3x across 4 cores and recompiles
+  from scratch on one-shot CLI edits.
+- **Fast-dev, debug and LTO trade-offs:** Default `grail build` runs the native optimiser and
+  writes line tables and function ranges (so dev binaries run 5x faster than Rust dev and 2.6x
+  faster than Zig Debug). `grail build --fast` (`-O0`) turns the optimiser off while keeping the
+  incremental build store — on `syn4000`, it builds cold in **0.43 s** (faster than Go's 0.61 s,
+  C (clang)'s 0.82 s and C (gcc)'s 1.51 s) and rebuilds after a one-function edit in **0.06 s**.
+  `grail build --debug` also skips the optimiser and emits full variable DWARF (**0.38 s** cold on
+  `syn4000`, though `--debug` does not yet reuse the incremental build store on edits). For
+  `--release` (LLVM), `--lto=off` skips ThinLTO when iterating on optimised builds.
 
 The chart is the release compiler of the commit named, built with ThinLTO and profile-guided
 optimisation.

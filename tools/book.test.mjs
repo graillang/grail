@@ -184,7 +184,7 @@ test('the languages overview: compile speed and scheduler panels, a language wit
   expect(compileCheck.absent).toEqual(['Go']);
   expect(compileBuild.languages.map(l => l.key)).not.toContain('go-build'); // Go's other check is not a language
   expect(lang(compileBuild, 'c').count).toBe(0); // a file without C or C++ columns: not measured, said so
-  expect(compileBuild.unmeasured).toEqual(['C', 'C++']);
+  expect(compileBuild.unmeasured).toEqual(['C (clang)', 'C (gcc)', 'C++']);
   expect(compileBuild.absent).toEqual([]);
   // The scheduler: Grail's release build, rayon as Rust, oneTBB as C++; a row with one language is
   // left out, and so is a row Grail has no figure on (named in the panel's source line).
@@ -202,7 +202,7 @@ test('the languages overview: compile speed and scheduler panels, a language wit
   expect(html).toContain('Compile speed - build - 1 measurements');
   expect(html).toContain('Compile speed - check - 1 measurements');
   expect(html).toContain('bench/results/compile.json; 4-job wall time');
-  expect(html).toContain('No C or C++: not measured in this file');
+  expect(html).toContain('No C (clang), C (gcc) or C++: not measured in this file');
   expect(html).toContain('bench/results/sched-rivals.json; wall time');
   expect(html).toContain('Grail LLVM, Rust rayon, C++ oneTBB');
   expect(html).toContain('No C, Go or Zig: no scheduler twin');

@@ -11,11 +11,12 @@
 
 const escape = text => String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 // One colour per language, the same in every chart; Grail's builds share the book's accent family.
-const palette = { grail: ['#d9480f', '#f08c00', '#f59f00'], c: '#4263eb', cpp: '#c2255c', rust: '#8d5524', go: '#0b7285', zig: '#7048e8', tbb: '#2b8a3e', rayon: '#8d5524', other: '#868e96' };
+const palette = { grail: ['#d9480f', '#f08c00', '#f59f00'], c: '#4263eb', gcc: '#1c7ed6', cpp: '#c2255c', rust: '#8d5524', go: '#0b7285', zig: '#7048e8', tbb: '#2b8a3e', rayon: '#8d5524', other: '#868e96' };
 function colourOf(column, grailIndex) {
   if (column.grail) return palette.grail[Math.min(grailIndex, palette.grail.length - 1)];
   const key = column.key.toLowerCase();
   if (key.startsWith('cpp')) return palette.cpp;
+  if (key.startsWith('gcc')) return palette.gcc;
   if (key.startsWith('c')) return palette.c;
   if (key.startsWith('rust')) return palette.rust;
   if (key.startsWith('go')) return palette.go;
@@ -227,9 +228,9 @@ export function summary(files) {
 const languageNames = { c: 'C', cpp: 'C++', rust: 'Rust', go: 'Go', zig: 'Zig', grail: 'Grail' };
 export const overviewPanels = [
   { id: 'compile-build', label: 'Compile speed - build', files: ['compile'], table: 'compile-wall', only: /^(syn\d+|app\d+) build (cold|edited)$/, figure: '4-job wall time (20-unit flat + layered generic builds)', rows: 'measurements', missing: 'no figure for',
-    languages: [['c', 'C', 'c'], ['cpp', 'C++', 'cpp'], ['rust', 'Rust', 'rust'], ['go', 'Go', 'go'], ['zig', 'Zig', 'zig'], ['grail', 'Grail', 'grail']] },
+    languages: [['c', 'C (clang)', 'c'], ['gcc', 'C (gcc)', 'gcc'], ['cpp', 'C++', 'cpp'], ['rust', 'Rust', 'rust'], ['go', 'Go', 'go'], ['zig', 'Zig', 'zig'], ['grail', 'Grail', 'grail']] },
   { id: 'compile-check', label: 'Compile speed - check', files: ['compile'], table: 'compile-wall', only: /^(syn\d+|app\d+) check (cold|edited)$/, figure: '4-job wall time (20-unit flat + layered generic checks)', rows: 'measurements', missing: 'no figure for', why: 'no check-only mode',
-    languages: [['c', 'C', 'c'], ['cpp', 'C++', 'cpp'], ['rust', 'Rust', 'rust'], ['zig', 'Zig', 'zig'], ['grail', 'Grail', 'grail']] },
+    languages: [['c', 'C (clang)', 'c'], ['gcc', 'C (gcc)', 'gcc'], ['cpp', 'C++', 'cpp'], ['rust', 'Rust', 'rust'], ['zig', 'Zig', 'zig'], ['grail', 'Grail', 'grail']] },
   { id: 'release', label: 'Release builds - run time', files: ['bench-rivals', 'engine', 'parallel'], table: 'release', skip: /^chan$/, figure: 'CPU time (wall for parallel ECS; excl. chan)', rows: 'programs', missing: 'no twin of',
     languages: [['c', 'C', 'c'], ['cpp', 'C++', 'cpp'], ['rust-release', 'Rust', 'rust'], ['go', 'Go', 'go'], ['zig-fast', 'Zig', 'zig'], ['grail-llvm', 'Grail', 'grail']] },
   { id: 'dev', label: 'Development builds - run time', files: ['bench-rivals', 'engine', 'parallel'], table: 'dev', skip: /^chan$/, figure: 'CPU time (wall for parallel ECS; excl. chan)', rows: 'programs', missing: 'no twin of', why: 'dev builds not measured',

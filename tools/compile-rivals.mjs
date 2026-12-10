@@ -238,7 +238,7 @@ const passes = {
 
 const twins = option('--twins', 'hashmap,bintrees,strings,json,dyncall,iterchain,ecs').split(',').filter(Boolean);
 const twinText = (lang, name) => lang === 'grail' ? readFileSync(join(root, 'bench', `${name}.grl`), 'utf8')
-  : lang === 'c' ? readFileSync(join(root, 'bench', `${name}.c`), 'utf8')
+  : (lang === 'c' || lang === 'gcc') ? readFileSync(join(root, 'bench', `${name}.c`), 'utf8')
   : lang === 'rust' ? readFileSync(existsSync(join(root, 'bench/rivals', `${name}-rs`)) ? join(root, 'bench/rivals', `${name}-rs/src/main.rs`) : join(root, 'bench/rivals', `${name}.rs`), 'utf8')
   : readFileSync(join(root, 'bench/rivals', `${name}.${lang}`), 'utf8');
 const twinEdit = {
@@ -247,6 +247,7 @@ const twinEdit = {
   go: t => t.replace(/^func main\(\) \{/m, m => `${m}\n\t_ = 1`),
   zig: t => t.replace(/^pub fn main\(\) !void \{/m, m => `${m}\n    _ = 1;`),
   c: t => t.replace(/^int main\(void\) \{/m, m => `${m}\n    (void)1;`),
+  gcc: t => t.replace(/^int main\(void\) \{/m, m => `${m}\n    (void)1;`),
   cpp: t => t.replace(/^int main\(\) \{/m, m => `${m}\n    (void)1;`),
 };
 
@@ -286,6 +287,16 @@ const languages = {
     build: (multi, jobs) => multi ? ['make', '-s', `-j${jobs}`] : ['make', '-s'],
     exe: 'main',
   },
+  gcc: {
+    file: 'main.c', comment: '//', scaling: cScaling, app: cApp, hello: cHello,
+    fresh(dir, spec) {
+      if (!spec.multi) writeFileSync(join(dir, 'Makefile'), 'CC = gcc\nCFLAGS = -O0 -g\nLDFLAGS = -fuse-ld=lld\n\nmain: main.c\n\t$(CC) $(CFLAGS) $(LDFLAGS) -o main main.c\n');
+    },
+    env: () => ({}),
+    check: (multi, jobs) => multi ? ['make', '-s', `-j${jobs}`, 'CC=gcc', 'check'] : ['gcc', '-fsyntax-only', 'main.c'],
+    build: (multi, jobs) => multi ? ['make', '-s', `-j${jobs}`, 'CC=gcc'] : ['make', '-s', 'CC=gcc'],
+    exe: 'main',
+  },
   cpp: {
     file: 'main.cpp', comment: '//', scaling: cppScaling, app: cppApp, hello: cppHello,
     fresh(dir, spec) {
@@ -311,9 +322,9 @@ const languages = {
   },
 };
 const have = toolchains();
-for (const lang of ['c', 'cpp', 'go', 'zig', 'rust']) if (!have[lang] || ((lang === 'c' || lang === 'cpp') && spawnSync('make', ['--version']).status !== 0)) delete languages[lang];
+for (const lang of ['c', 'gcc', 'cpp', 'go', 'zig', 'rust']) if (!have[lang] || ((lang === 'c' || lang === 'gcc' || lang === 'cpp') && spawnSync('make', ['--version']).status !== 0)) delete languages[lang];
 const names = Object.keys(languages);
-const headOf = { grail: 'Grail', c: 'C', cpp: 'C++', go: 'Go', zig: 'Zig', rust: 'Rust', 'go-build': 'Go (build to /dev/null)' };
+const headOf = { grail: 'Grail', c: 'C (clang)', gcc: 'C (gcc)', cpp: 'C++', go: 'Go', zig: 'Zig', rust: 'Rust', 'go-build': 'Go (build to /dev/null)' };
 let failed = 0;
 
 let serial = 0;
@@ -455,13 +466,13 @@ if (jsonPath) {
     rows: rows.filter(([name]) => keepRow(name)).map(([name, figures]) => ({ name, unit: { cpu: 's CPU', wall: 's wall', instructions: 'G instructions' }[field], values: Object.fromEntries(cols.map(k => [k, figures[k]?.[field]])) })),
   });
   writeResults(jsonPath, {
-    tool: 'compile-rivals', title: 'Compile speed against C, C++, Go, Zig and rustc', commit: measuredGrail.commit, versions: v, load,
+    tool: 'compile-rivals', title: 'Compile speed against C (clang, gcc), C++, Go, Zig and rustc', commit: measuredGrail.commit, versions: v, load,
     commands: [`bun tools/compile-rivals.mjs --runs ${runs} --sizes ${sizes.join(',')} --apps ${appSizes.join(',')} --twins ${twins.join(',')}`,
       `syn1000 and syn4000 are flat 20-unit projects; app2000 is a 3-layer 20-unit dependency DAG (4 foundation + 8 domain + 8 service modules/packages/crates/TUs) using generics, interfaces/traits, Option/optional, and hash maps, edited in mid-layer unit mid4`,
       `Grail's store before each cold run: ${templateFrom}; Go's GOCACHE holds its standard library, Zig's cache its compiler_rt, and cargo uses the offline registry, so the standard library is warm for every toolchain`,
       'one process: GRAIL_JOBS=1, GOMAXPROCS=1 GOFLAGS=-p=1, make -j1, CARGO_BUILD_JOBS=1; four jobs: the same at 4',
       'Grail: check `grail check`, build `grail build` (grail.toml project with 20 modules under src/)',
-      'C/C++: multi-TU Makefile (`clang -O0 -g -fuse-ld=lld`, `clang++ -std=c++20 -O0 -g -fuse-ld=lld`); check runs `-fsyntax-only` per changed TU',
+      'C (clang) / C (gcc) / C++: multi-TU Makefile (`clang`/`gcc -O0 -g -fuse-ld=lld`, `clang++ -std=c++20 -O0 -g -fuse-ld=lld`); check runs `-fsyntax-only` per changed TU',
       'Go: check `go vet ./...`, build `go build -o syn .` (20 packages under module `syn`)',
       'Zig: check `zig build-exe -fno-emit-bin main.zig`, build `zig build-exe -O Debug -fno-llvm -fno-lld main.zig` (self-hosted x86_64 backend, 20 imported modules)',
       'Rust: check `cargo check --offline -q`, build `cargo build --offline -q` (20-crate Cargo workspace)',

@@ -30,11 +30,11 @@ is the default, and an explicit theme choice is remembered.
 Comparison notes distinguish actual differences from capabilities both languages share.
 
 **Prerequisites:** Bun 1.4 or newer and `just` for this book. Running Grail examples additionally
-requires a supported Linux CPU, Clang used only as an assembler, and LLD. Checking the Rust comparisons also needs `rustc` (edition 2024). Reading/building the static book needs neither compiler toolchains nor Rust.
+requires a supported Linux CPU, LLD for linking, and Clang for `--release` LLVM builds (development builds assemble in-process). Checking the Rust comparisons also needs `rustc` (edition 2024). Reading/building the static book needs neither compiler toolchains nor Rust.
 
 **Your own programs:** `just install` puts the `grail` tool on your path. `grail new hello`
 creates a project, `grail run` builds and runs it (an optimised development build with line
-tables a debugger reads; `--release` for the LLVM build, `--debug` to step through unoptimised code), `grail test` runs the programs in `tests/`,
+tables a debugger reads; `--fast` / `-O0` for the quickest unoptimised build, `--release` for the LLVM build, `--debug` to step through unoptimised code), `grail test` runs the programs in `tests/`,
 `grail fmt` applies the canonical layout used in this book, and `grail add NAME` adds a
 dependency (`--path` and `--git` for a directory or a repository) resolved into `grail.lock`.
 

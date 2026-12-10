@@ -312,21 +312,24 @@ system library.
   RISC-V) and a PDB on Windows x86-64, none on macOS and Windows AArch64. They are read back with
   `grail debug lines` and `grail debug info`, and `--no-debug-info` leaves them out. Code the
   optimiser inlined is attributed to the statement that called it, so a row never names a line of
-  another function. `grail build --debug` is the build for stepping through: the optimiser off,
-  and typed parameters and locals described as well. A release build (`--release`) has no debug
-  information. Debugger attach and DAP are not implemented. `grail profile` samples a Linux x86-64 program's own runtime with
-  `ITIMER_PROF` and attributes samples to functions without `perf` or a debug section, and the
-  language server `tools/lsp/main.grl` gives editors compiler-sourced diagnostics and same-file
-  definitions. The `sys_grail` wrappers over the Linux ABI (files, clocks, environment, loopback
-  TCP) are on `main`.
-- The optimizer is a per-function pass (slot forwarding, dead-code removal, callee-saved register
-  promotion, branch fusion); there is no general inlining or loop optimization yet. Every build
-  reads all input files and emits one assembly file. `grail build --split` cuts the finished stream
-  at module boundaries and links one object per module (Linux x86-64, without `--debug` or the LLVM
-  backend) without changing the code; separate compilation with checked module interfaces is
-  designed, not implemented. Implicit module loading, general async/await syntax and a general trait
-  system are not covered here; structured tasks, cancellation and suspending green-task I/O are
-  described in the concurrency chapter.
+  another function. `grail build --fast` (or `-O0`) skips the native optimiser for the quickest
+  compile-link turnaround while keeping the incremental build store; `grail build --debug` also
+  turns the optimiser off and emits full typed parameter and local DWARF for stepping through. A
+  release build (`--release`) lowers through the LLVM backend (`--lto=thin` by default;
+  `--lto=off` skips ThinLTO for faster release iteration) and carries no debug information.
+  Debugger attach and DAP are not implemented. `grail profile` samples a Linux x86-64 program's
+  own runtime with `ITIMER_PROF` and attributes samples to functions without `perf` or a debug
+  section, and the language server `tools/lsp/main.grl` gives editors compiler-sourced diagnostics
+  and same-file definitions. The `sys_grail` wrappers over the Linux ABI (files, clocks,
+  environment, loopback TCP) are on `main`.
+- The native optimiser runs per-function passes (slot forwarding, dead-code removal, callee-saved
+  register promotion, branch fusion, and bounded call inlining) across parallel workers. Multi-module
+  projects compile separately through checked `.iface` module interfaces, pipelining downstream
+  modules as soon as upstream interfaces are emitted, with a content-addressed incremental build
+  store (per-module and per-function caching) and in-process body worker threads on Linux.
+  Implicit module loading, general async/await syntax and a general trait system are not covered
+  here; structured tasks, cancellation and suspending green-task I/O are described in the
+  concurrency chapter.
 - Abort paths, including failed assertions and `!` on an error, do not unwind or run normal cleanup.
 - Borrow checking intentionally rejects some valid programs. Whole-frame guards, weak updates
   and opaque external invariant boundaries are conservative.

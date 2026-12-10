@@ -25,10 +25,12 @@
   - Moved `--module-root` out of per-unit cache keys (`id.flags` → `id.roots` in program keys only) so `grail cache warm` build units and compiled stdlib modules hit across projects in different directories.
   - Scoped implicit `vecs`/`strings`/`clone`/`math` dependency injection in `resolved_groups` to undeclared scripts so declared stdlib modules (`default`, `hashmap`, `json`, etc.) share stable unit keys between `cache warm` and user builds.
   - Skipped redundant full-body scans of `runtime.grl`/`os-*.grl` in `resolve_modules` and disk re-reads in `print_inputs`, and added per-file resolution-signature checks (`resolved_uses_sig`) to `resolved_inputs` so body-only edits skip `--print-inputs` entirely.
+  - Eliminated redundant per-file `fsync(2)` flushes from verified build-store and per-function cache writes (`compiler/cli.grl`, `compiler/fncache.grl`, opt-in via `GRAIL_CACHE_FSYNC=1`) and tightened multi-worker poll wakeups from 10 ms to 2 ms (3.4×–7× faster wall times on btrfs).
   - Preserved standalone `--emit-interface` manifest emission on body errors while keeping `--separate` pipelined builds unpublished on failure, and kept unconstrained generic / drop closure keys structural across modules while keying callable-bound/method specializations by stable closure symbol.
-- **Refreshed toolchain artifacts (`compiler/bootstrap/`, `tools/pgo/grail.profdata.xz`, `bench/results/`)**:
+- **Refreshed toolchain artifacts, GCC rival metrics, and Grail Book (`compiler/bootstrap/`, `tools/pgo/grail.profdata.xz`, `bench/results/`, `book/`)**:
   - Reseeded cross-architecture `v0.5.0` bootstrap seeds (`x86_64`, `aarch64`, `riscv64`) with verified direct self-hosting and assembly identity on all three architectures.
-  - Regenerated `tools/pgo/grail.profdata.xz` for the updated hot paths and refreshed `bench/results/compile.json` and `bench/results/compile-perf.json` (plus updated `tools/rivals/app-project.mjs` to 0.4 syntax and warmed the release store separately in `tools/compile-perf.mjs`).
+  - Regenerated `tools/pgo/grail.profdata.xz` for the updated hot paths, added `C (gcc)` alongside `C (clang)` in `tools/compile-rivals.mjs` and `tools/perf-charts.mjs`, and refreshed `bench/results/compile.json` and `bench/results/compile-perf.json` (plus updated `tools/rivals/app-project.mjs` to 0.4 syntax and warmed the release store separately in `tools/compile-perf.mjs`).
+  - Updated the Grail Book (`book/chapters/performance.md`, `cleanup-and-boundaries.md`, `cheatsheet.md`, `introduction.md`) for `0.5.0` compile-speed results, GCC comparisons, `--fast`/`-O0`, `--lto=thin|off`, and shipped separate compilation / `.iface` pipelining / worker threads.
 
 ### Codegen & Assembler Fixes
 
