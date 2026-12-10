@@ -32,7 +32,9 @@
   - Regenerated `tools/pgo/grail.profdata.xz` for the updated hot paths, added `C (gcc)` alongside `C (clang)` in `tools/compile-rivals.mjs` and `tools/perf-charts.mjs`, and refreshed `bench/results/compile.json` and `bench/results/compile-perf.json` (plus updated `tools/rivals/app-project.mjs` to 0.4 syntax and warmed the release store separately in `tools/compile-perf.mjs`).
   - Updated the Grail Book (`book/chapters/performance.md`, `cleanup-and-boundaries.md`, `cheatsheet.md`, `introduction.md`) for `0.5.0` compile-speed results, GCC comparisons, `--fast`/`-O0`, `--lto=thin|off`, and shipped separate compilation / `.iface` pipelining / worker threads.
 
-### Codegen & Assembler Fixes
+### Runtime, Codegen & Assembler Fixes
+
+- **Linux `host::rename` (`rt_rename`) uses `renameat2` (`276`) on AArch64 and RISC-V64 (`compiler/os-linux.grl`)**: generic syscall `38` (`renameat`) is omitted on RISC-V64 (`ENOSYS`), which broke atomic `.iface` publication (`iface_write_atomic`) on `linux-riscv64`. Dispatching `rt_syscall4(264, ...)` to `raw_syscall4(276, ...)` (`renameat2` with `flags = 0`, already zeroed in `%r8`/`x4`/`a4`) works uniformly on both AArch64 and RISC-V64.
 
 - **The x86-64 assembler refuses `movq $imm,%xmmN` (`compiler/asm_x86.grl`)**: the instruction has no encoding, and the assembler wrote `C7 /0` with the SSE register's number as a general register's, so `movq $0,%xmm1` assembled to `movq $0,%rcx` and the SSE register kept its old value. That is how 0.4.2's operand misclassification (fixed in 0.4.3) became wrong results instead of a failed build: with the optimiser writing that line for the `0.0` operand of an `f32` operation, `v == 0.0` was true for every `v` after `v != v`, `v < 0.0` and `0.0 < v` were false, `v + 0.0` was `v + v`. The line is now `unsupported operands`. Corpus case `float-zero-constant-operand-loads-its-sse-register` holds the values on every target and backend and pins that no immediate is moved into an SSE register; `tools/asm-oracle.mjs --suite` checks the refusal.
 
