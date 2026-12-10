@@ -443,9 +443,13 @@ struct L {
     pair_widths: u64[],
     // 1 per entry of `pairs` whose words need no zeroing (facts_pair_written).
     pair_written: u64[],
+    // Per frame slot k: 1-based index into `pairs` covering slot k, or 0.
+    pair_idx: u64[],
     // Accepted f32 slot facts of the function being lowered: every slot in here is emitted as
     // `alloca float` and read and written with `load float`/`store float` (docs/design/typed-ir.md).
     fslots: u64[],
+    // Per frame slot k: 1 when k is in `fslots`, else 0.
+    fslot_set: u64[],
     // Per `rt_f64_op` call in the function being lowered, indexed by its ordinal: 0 when the call
     // has no fact, else the opcode (42, 43, 45, 47) the call performs on two f32 operands.
     fops: u64[],
@@ -456,6 +460,10 @@ struct L {
     hslots: u64[],
     hwhat: u64[],
     hwidth: u64[],
+    // Per frame slot k: 1-based index into `hslots`, or 0.
+    hslot_idx: u64[],
+    // Subset of `hslots` whose address is taken (`hesc[i] != 0`), for O(|escaped|) invalidation.
+    hesc_slots: u64[],
     // The established `data`/`len` of each accepted header slot: `eon[k]` is 1 while the two SSA
     // words loaded where the fact was established are current -- the hoist docs/design/typed-ir.md
     // asks for, executed once on the path that establishes it -- 2 once a call that receives the
@@ -497,14 +505,19 @@ struct L {
     // The integer constant the stream last put in %rdi in this block, or empty: a runtime helper's
     // selector (`rt_f64_op`'s opcode) is written there just before the call.
     rdiconst: u8[],
-    // Integer constants stored to frame slots in this block (by slot index), and the last value
-    // loaded from such a slot with its constant: how a constant reaches %rdi through `imm`'s slot.
-    slotconst: u8[][],
+    // Integer constants stored to frame slots in this block (generation-stamped by slot index so
+    // block/call resets are O(1) without dropping or regrowing per-slot tables), and the last
+    // value loaded from such a slot with its constant.
+    sc_gen: u64[],
+    sc_pos: u64[],
+    sc_vals: u8[][],
+    sc_epoch: u64,
     lastload: u8[],
     lastconst: u8[],
-    // Per register (reg_index order), the integer constant it holds in this block, or empty; and
-    // the SSA values known to be such a constant (kmap: value -> index into kvals).
+    // Per register (reg_index order, 14 slots), the integer constant it holds in this block when
+    // bit `ri` of `rc_mask` is set; and SSA values known to be constants (kmap -> kvals).
     regconst: u8[][],
+    rc_mask: u64,
     kmap: Map,
     kvals: u8[][],
     // Type-based alias information (docs/design/release-builds-and-parity.md, P3): which registers
@@ -519,6 +532,7 @@ struct L {
     // valid within the current block): an address saved to a slot and read back is still one.
     evals: Set,
     eslot: u64[],
+    eslot_epoch: u64,
     // Block names in the order `begin_block` first saw them. A hoisted `data`/`len` is reused only
     // in the block that established it: that is the one placement the lifter can prove, and the
     // cross-block hoist needs the region fact docs/design/typed-ir.md describes.
@@ -597,9 +611,9 @@ struct L {
     pvreg: u8[][],
     pvptr: u8[][],
     pvoff: i64[],
-    // Frame slots that only ever hold one frame slot's address (address_slots): `asy[i]` holds the
-    // address of `asx[i]`, so a load of it has provenance on every path.
-    asy: u8[][],
+    // Frame slots that only ever hold one frame slot's address (address_slots): `asmap` maps
+    // operand text `y` to its index in `asx`, so a load of it has provenance on every path.
+    asmap: Map,
     asx: u8[][],
     rdxcallee: u8[],
     // --verify-facts: the instruction being lowered, for the message of a wrong fact.
@@ -628,7 +642,7 @@ struct L {
     // the slot pointers the argument registers held when the current call began (lower_call).
     refsigs: Set,
     // The frame slot operands whose address the function takes (address_slots; slot_key).
-    takenslots: u8[][],
+    takenset: Set,
     ownrefs: u64,
     argptrs: u8[][],
     // Every Grail body (a signature fact names it): calls to these pass no vector registers.
@@ -1245,7 +1259,7 @@ fn get_reg<a, b>(l: &a mut L, name: &b [u8]) -> u8[] {
     v := def(&mut l, "load i64, ptr {}", &u8[][slot_of("%r.", r)]);
     w := reg_width(name);
     ri := reg_index(r);
-    if (w == 64) && (ri < l.regconst.len()) && (l.regconst[ri].len() != 0) {
+    if (w == 64) && (ri < 14) && (((l.rc_mask >> ri) & 1) != 0) {
         rk := copy(l.regconst[ri]);
         note_const(&mut l, v, rk);
     }
@@ -1350,10 +1364,12 @@ fn set_reg<a, b, c>(l: &a mut L, name: &b [u8], value: &c [u8]) {
     }
     rci := reg_index(r);
     if rci < 14 {
-        while l.regconst.len() <= rci {
-            l.regconst.push(u8[]);
+        if known.len() != 0 {
+            l.regconst[rci] = copy(known);
+            l.rc_mask = l.rc_mask | (1 << rci);
+        } else {
+            l.rc_mask = l.rc_mask & (18446744073709551615 ^ (1 << rci));
         }
-        l.regconst[rci] = copy(known);
     }
     if eq(r, "rdi") {
         l.rdiconst = known;
@@ -1591,15 +1607,29 @@ fn frame_slot_note(l: &mut L, op: &[u8], v: &[u8]) {
     if k == 0 {
         return;
     }
+    holds := (v.len() != 0) && (l.evals.count != 0) && set_has(&l.evals, v);
+    if !holds {
+        if k < l.eslot.len() {
+            l.eslot[k] = 0;
+        }
+        return;
+    }
     while l.eslot.len() <= k {
         l.eslot.push(0);
     }
-    l.eslot[k] = ((v.len() != 0) && (l.evals.count != 0) && set_has(&l.evals, v)).u64();
+    l.eslot[k] = l.eslot_epoch;
     return;
 }
 fn frame_slot_holds(l: &L, op: &[u8]) -> bool {
     k := frame_slot_of(op);
-    return (k != 0) && (k < l.eslot.len()) && (l.eslot[k] != 0);
+    return (k != 0) && (k < l.eslot.len()) && (l.eslot[k] == l.eslot_epoch);
+}
+fn clear_slot_const(l: &mut L) {
+    l.sc_epoch += 1;
+    if l.sc_vals.len() != 0 {
+        l.sc_vals.clear();
+    }
+    return;
 }
 // A store to a frame slot: the slot holds the integer constant `v` when `v` is one (a decimal
 // literal) and the store is a whole word, else nothing known.
@@ -1608,14 +1638,27 @@ fn note_slot_const(l: &mut L, op: &[u8], v: &[u8], width: u64) {
     if k == 0 {
         return;
     }
-    while l.slotconst.len() <= k {
-        l.slotconst.push(u8[]);
-    }
     mut known := u8[];
     if width == 64 {
         known = const_of(&l, v);
     }
-    l.slotconst[k] = known;
+    if known.len() == 0 {
+        if (k < l.sc_gen.len()) && (l.sc_gen[k] == l.sc_epoch) {
+            l.sc_gen[k] = 0;
+        }
+        return;
+    }
+    while l.sc_gen.len() <= k {
+        l.sc_gen.push(0);
+        l.sc_pos.push(0);
+    }
+    if l.sc_gen[k] == l.sc_epoch {
+        l.sc_vals[l.sc_pos[k]] = known;
+    } else {
+        l.sc_gen[k] = l.sc_epoch;
+        l.sc_pos[k] = l.sc_vals.len();
+        l.sc_vals.push(known);
+    }
     return;
 }
 // The integer constant a value is: a decimal literal, or an SSA value recorded as one; else empty.
@@ -1718,9 +1761,9 @@ fn value<a, b>(l: &a mut L, op: &b [u8], width: u64) -> u8[] {
         if width == 64 {
             loaded := def(&mut l, "load i64, ptr {}, align 1", &u8[][p]);
             sk := frame_slot_of(op);
-            if (sk != 0) && (sk < l.slotconst.len()) && (l.slotconst[sk].len() != 0) {
+            if (sk != 0) && (sk < l.sc_gen.len()) && (l.sc_gen[sk] == l.sc_epoch) {
                 l.lastload = copy(loaded);
-                l.lastconst = copy(l.slotconst[sk]);
+                l.lastconst = copy(l.sc_vals[l.sc_pos[sk]]);
             }
             if frame_slot_holds(&l, op) {
                 set_add(&mut l.evals, loaded);
@@ -1835,12 +1878,7 @@ fn slot_needle(k: u64) -> u8[] {
 }
 // Whether slot k is one of the function's accepted f32 slots.
 fn slot_typed<a>(l: &a L, k: u64) -> bool {
-    for i in l.fslots.len() {
-        if l.fslots[i] == k {
-            return true;
-        }
-    }
-    return false;
+    return (k < l.fslot_set.len()) && (l.fslot_set[k] != 0);
 }
 // The slot an eight-byte frame operand addresses, plus one, when that slot carries an accepted
 // f32 fact; 0 otherwise (including every mode that does not split the frame into slots).
@@ -1976,38 +2014,47 @@ fn slot_body_ok<a, b>(l: &a L, instrs: &b u8[][], k: u64) -> bool {
 // touches it in a way the word ABI does not spell as one eight-byte word.
 fn accept_slots<a, b, c, d>(l: &a mut L, instrs: &b u8[][], facts: &c Facts, fname: &d [u8], slots: u64) {
     l.fslots = u64[];
+    l.fslot_set = u64[];
+    if slots == 0 {
+        return;
+    }
+    // Per slot: 0 = unseen, 1 = candidate f32, 2 = rejected.
+    mut st := u64[];
+    for z in slots {
+        st.push(0);
+    }
     mut cand := u64[];
-    mut bad := u64[];
     for i in facts.items.len() {
         f := &facts.items[i];
-        if (f.kind != FACT_SLOT) || !eq(f.fn, fname) {
+        if (f.kind != FACT_SLOT) || !eq(f.fn, fname) || (f.a >= slots) {
             continue;
         }
-        mut seen := 0;
-        for j in cand.len() {
-            if cand[j] == f.a {
-                seen = 1;
-            }
-        }
-        if seen == 0 {
-            cand.push(f.a);
+        k := f.a;
+        if st[k] == 0 {
+            cand.push(k);
+            st[k] = 1;
         }
         // The declared width is part of the fact: an f32 slot is four bytes, and a slot fact that
         // says anything else is not the value this lowering can carry.
         if (f.what != 1) || (f.width != 4) {
-            bad.push(f.a);
+            st[k] = 2;
         }
+    }
+    if cand.len() == 0 {
+        return;
     }
     for i in cand.len() {
         k := cand[i];
-        mut rejected := 0;
-        for j in bad.len() {
-            if bad[j] == k {
-                rejected = 1;
-            }
-        }
-        if (rejected == 0) && (k < slots) && slot_body_ok(&l, &instrs, k) {
+        if (st[k] == 1) && slot_body_ok(&l, &instrs, k) {
             l.fslots.push(k);
+        }
+    }
+    if l.fslots.len() != 0 {
+        for z in slots {
+            l.fslot_set.push(0);
+        }
+        for i in l.fslots.len() {
+            l.fslot_set[l.fslots[i]] = 1;
         }
     }
     return;
@@ -2274,17 +2321,19 @@ fn op_chain_off<a>(l: &a L, op: &[u8]) -> i64 {
 }
 // Whether slot k carries an accepted F1 header fact.
 fn header_slot_kind(l: &L, k: u64) -> u64 {
-    for i in l.hslots.len() {
-        if l.hslots[i] == k {
-            return l.hwhat[i];
+    if k < l.hslot_idx.len() {
+        idx := l.hslot_idx[k];
+        if idx != 0 {
+            return l.hwhat[idx - 1];
         }
     }
     return 0;
 }
 fn header_slot_width(l: &L, k: u64) -> u64 {
-    for i in l.hslots.len() {
-        if l.hslots[i] == k {
-            return l.hwidth[i];
+    if k < l.hslot_idx.len() {
+        idx := l.hslot_idx[k];
+        if idx != 0 {
+            return l.hwidth[idx - 1];
         }
     }
     return 0;
@@ -2341,52 +2390,65 @@ fn accept_headers(l: &mut L, instrs: &u8[][], facts: &Facts, fname: &[u8], slots
     l.hwidth = u64[];
     l.hstable = u64[];
     l.hesc = u64[];
+    l.hslot_idx = u64[];
+    l.hesc_slots = u64[];
+    if slots == 0 {
+        return;
+    }
+    // Per slot: 0 = unseen, else index into cand + 1, or slots + 1 when rejected.
+    mut st := u64[];
+    for z in slots {
+        st.push(0);
+    }
     mut cand := u64[];
     mut cwhat := u64[];
     mut cwidth := u64[];
-    mut bad := u64[];
+    reject := slots + 1;
     for i in facts.items.len() {
         f := &facts.items[i];
-        if (f.kind != FACT_SLOT) || !eq(f.fn, fname) {
+        if (f.kind != FACT_SLOT) || !eq(f.fn, fname) || (f.a >= slots) {
             continue;
         }
-        mut seen := 0;
-        for j in cand.len() {
-            if cand[j] == f.a {
-                seen = 1;
-            }
-        }
-        if seen == 0 {
-            cand.push(f.a);
+        k := f.a;
+        if st[k] == 0 {
+            cand.push(k);
             cwhat.push(f.what);
             cwidth.push(f.width);
+            st[k] = cand.len();
         }
         // Every fact naming the slot has to agree, and a header is `what` 2/3/4 (a vector) or 5 (a
         // slice's descriptor).
         if (f.what < 2) || (f.what > 5) {
-            bad.push(f.a);
-        } else {
-            for j in cand.len() {
-                if (cand[j] == f.a) && (cwhat[j] != f.what) {
-                    bad.push(f.a);
-                }
+            st[k] = reject;
+        } else if st[k] != reject {
+            if cwhat[st[k] - 1] != f.what {
+                st[k] = reject;
             }
         }
     }
+    if cand.len() == 0 {
+        return;
+    }
     for i in cand.len() {
         k := cand[i];
-        mut rejected := 0;
-        for j in bad.len() {
-            if bad[j] == k {
-                rejected = 1;
-            }
-        }
-        if (rejected == 0) && (k < slots) && (cwhat[i] >= 2) && (cwhat[i] <= 5) && header_body_ok(&l, &instrs, k) {
+        if (st[k] != reject) && (cwhat[i] >= 2) && (cwhat[i] <= 5) && header_body_ok(&l, &instrs, k) {
             l.hslots.push(k);
             l.hwhat.push(cwhat[i]);
             l.hwidth.push(cwidth[i]);
-            l.hstable.push(((cwhat[i] == 5) && written_once(&instrs, k)).u64());
-            l.hesc.push(slot_addressed(&l, &instrs, k).u64());
+            l.hstable.push(((cwhat[i] == 5) && written_once(&l, &instrs, k)).u64());
+            esc := slot_addressed(&l, &instrs, k).u64();
+            l.hesc.push(esc);
+            if esc != 0 {
+                l.hesc_slots.push(k);
+            }
+        }
+    }
+    if l.hslots.len() != 0 {
+        for z in slots {
+            l.hslot_idx.push(0);
+        }
+        for i in l.hslots.len() {
+            l.hslot_idx[l.hslots[i]] = i + 1;
         }
     }
     return;
@@ -2628,23 +2690,24 @@ fn in_region(l: &L, k: u64) -> bool {
     return (l.rline > l.elo[k]) && (l.rline <= l.ehi[k]);
 }
 fn header_stable(l: &L, k: u64) -> bool {
-    for i in l.hslots.len() {
-        if (l.hslots[i] == k) && (i < l.hstable.len()) {
-            return l.hstable[i] != 0;
+    if k < l.hslot_idx.len() {
+        idx := l.hslot_idx[k];
+        if (idx != 0) && (idx - 1 < l.hstable.len()) {
+            return l.hstable[idx - 1] != 0;
         }
     }
     return false;
 }
 // Whether slot k is written by exactly one instruction of the body and never has its address taken:
 // the destination operand is the slot itself, matched whole (`-8(%rbp)` is not `-48(%rbp)`).
-fn written_once(instrs: &u8[][], k: u64) -> bool {
+fn written_once(l: &L, instrs: &u8[][], k: u64) -> bool {
+    if k + 1 >= l.sl_start.len() {
+        return false;
+    }
     needle := slot_needle(k);
     mut writes := 0;
-    for m in instrs.len() {
-        line := instrs[m][..];
-        if !has(line, needle) {
-            continue;
-        }
+    for q in l.sl_start[k + 1] - l.sl_start[k] {
+        line := instrs[l.sl_lines[l.sl_start[k] + q]][..];
         mut comma := line.len();
         for j in line.len() {
             if line[j] == 44 {
@@ -2727,10 +2790,8 @@ fn invalidate_args(l: &mut L, target: &[u8]) {
     // A header whose slot's address was taken can be reached by this call whatever it was handed:
     // `pad(&mut out)` passes the slot's address, not the header word, and a callee that pushes
     // through it moves `len` and `data` (the stale-length miscompile).
-    for i in l.hslots.len() {
-        if (i < l.hesc.len()) && (l.hesc[i] != 0) {
-            stale(&mut l, l.hslots[i]);
-        }
+    for i in l.hesc_slots.len() {
+        stale(&mut l, l.hesc_slots[i]);
     }
     for i in 6 {
         id := reg_index(arg_reg(i)) + 1;
@@ -2898,14 +2959,12 @@ fn begin_block<a, b>(l: &a mut L, name: &b [u8]) {
     prov_reset(&mut l);
     l.blk = block_id(&mut l, name);
     l.rdiconst = u8[];
-    l.slotconst = u8[][];
-    l.regconst = u8[][];
+    clear_slot_const(&mut l);
+    l.rc_mask = 0;
     for i in l.ebase.len() {
         l.ebase[i] = 0;
     }
-    for i in l.eslot.len() {
-        l.eslot[i] = 0;
-    }
+    l.eslot_epoch += 1;
     l.rdxdead = 0;
     put(&mut l.body, name);
     put(&mut l.body, ":\n");
@@ -3545,7 +3604,7 @@ fn f64_trunc_word<a>(l: &a mut L, v: &a [u8]) -> u8[] {
 }
 fn reg_const_text<a>(l: &a L, name: &a [u8]) -> u8[] {
     ri := reg_index(name);
-    if (ri < l.regconst.len()) && (l.regconst[ri].len() != 0) {
+    if (ri < 14) && (((l.rc_mask >> ri) & 1) != 0) {
         return copy(l.regconst[ri]);
     }
     return u8[];
@@ -3879,9 +3938,9 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
         a := get_reg(&mut l, "rdi");
         v := get_reg(&mut l, "rsi");
         w := get_reg(&mut l, "rdx");
-        l.slotconst = u8[][];
+        clear_slot_const(&mut l);
         l.lastload = u8[];
-        l.regconst = u8[][];
+        l.rc_mask = 0;
         invalidate_args(&mut l, target);
         p := def(&mut l, "inttoptr i64 {} to ptr", &u8[][copy(a)]);
         if cw != 0 {
@@ -3994,9 +4053,9 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
         }
     }
     // A call may write a frame slot whose address it was given: the constants known in slots end.
-    l.slotconst = u8[][];
+    clear_slot_const(&mut l);
     l.lastload = u8[];
-    l.regconst = u8[][];
+    l.rc_mask = 0;
     // The ordinal this call has among the calls to the same callee in this function: the key an
     // F1 call fact carries, counted in emission order on both sides of the table.
     ord := callee_ordinal(&mut l, target);
@@ -5156,18 +5215,16 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts) {
         }
         // A load of an address slot: a fresh getelementptr on the slot it points into, which
         // dominates every block.
-        if (dstr.len() != 0) && (l.split != 0) {
-            for i in l.asy.len() {
-                if eq(l.asy[i], o[0]) {
-                    x := l.asx[i].copy();
-                    if starts(x, "%a") {
-                        // A reference parameter's slot: the parameter itself is the pointer.
-                        prov_set(&mut l, dstr, x, 0);
-                    } else {
-                        ptr := address(&mut l, x);
-                        prov_set(&mut l, dstr, ptr, 0);
-                    }
-                    break;
+        if (dstr.len() != 0) && (l.split != 0) && (l.asx.len() != 0) {
+            hit := map_get(&l.asmap, o[0]);
+            if hit != 0 {
+                x := l.asx[hit - 1].copy();
+                if starts(x, "%a") {
+                    // A reference parameter's slot: the parameter itself is the pointer.
+                    prov_set(&mut l, dstr, x, 0);
+                } else {
+                    ptr := address(&mut l, x);
+                    prov_set(&mut l, dstr, ptr, 0);
                 }
             }
         }
@@ -6705,36 +6762,63 @@ fn function_pairs<a, b, d>(l: &a mut L, facts: &b Facts, name: &d [u8]) {
     l.pairs = u64[];
     l.pair_widths = u64[];
     l.pair_written = u64[];
+    l.pair_idx = u64[];
     facts_dyn_pairs(facts, name, &mut l.pairs);
     facts_pair_widths(facts, name, &mut l.pair_widths);
     facts_pair_written(facts, name, &mut l.pair_written);
+    if l.pairs.len() == 0 {
+        return;
+    }
+    mut max_slot: u64 = 0;
+    for i in l.pairs.len() {
+        if l.pairs[i] + 1 > max_slot {
+            max_slot = l.pairs[i] + 1;
+        }
+    }
+    for z in max_slot {
+        l.pair_idx.push(0);
+    }
+    for i in l.pairs.len() {
+        b := l.pairs[i];
+        w := l.pair_widths[i];
+        for j in w {
+            if b >= j {
+                k := b - j;
+                if l.pair_idx[k] == 0 {
+                    l.pair_idx[k] = i + 1;
+                }
+            }
+        }
+    }
     return;
 }
 // The two-word value slot k belongs to, +1: its first word's slot, or 0 when k is a plain slot.
 // Slot k is the first word when it is the base, and the second word when the base is k+1.
 fn pair_base<a>(l: &a L, k: u64) -> u64 {
-    for i in l.pairs.len() {
-        b := l.pairs[i];
-        if (k <= b) && (b < k + l.pair_widths[i]) {
-            return b + 1;
+    if k < l.pair_idx.len() {
+        idx := l.pair_idx[k];
+        if idx != 0 {
+            return l.pairs[idx - 1] + 1;
         }
     }
     return 0;
 }
 // Whether the multi-word value whose base (counted from one) is `base` needs no zeroing.
 fn pair_written_before_read<a>(l: &a L, base: u64) -> bool {
-    for i in l.pairs.len() {
-        if (l.pairs[i] + 1 == base) && (i < l.pair_written.len()) {
-            return l.pair_written[i] != 0;
+    if (base != 0) && (base - 1 < l.pair_idx.len()) {
+        idx := l.pair_idx[base - 1];
+        if (idx != 0) && (l.pairs[idx - 1] + 1 == base) && (idx - 1 < l.pair_written.len()) {
+            return l.pair_written[idx - 1] != 0;
         }
     }
     return false;
 }
 // The word count of the multi-word value whose base (counted from one) is `base`.
 fn pair_words<a>(l: &a L, base: u64) -> u64 {
-    for i in l.pairs.len() {
-        if l.pairs[i] + 1 == base {
-            return l.pair_widths[i];
+    if (base != 0) && (base - 1 < l.pair_idx.len()) {
+        idx := l.pair_idx[base - 1];
+        if (idx != 0) && (l.pairs[idx - 1] + 1 == base) {
+            return l.pair_widths[idx - 1];
         }
     }
     return 1;
@@ -6806,57 +6890,37 @@ fn slot_key<a, b>(l: &a L, op: &b [u8]) -> u8[] {
     if (l.split == 0) || !ends(op, "(%rbp)") || (op.len() < 7) {
         return u8[];
     }
-    for i in l.takenslots.len() {
-        if eq(l.takenslots[i], op) {
-            return u8[];
-        }
+    if (l.takenset.count != 0) && set_has(&l.takenset, op) {
+        return u8[];
     }
     mut k := copy("@");
     put(&mut k, op);
     return k;
-}
-// Whether any of `instrs` before `m` names register `r` as its last (destination) operand.
-fn reg_written_before<a, b>(instrs: &a u8[][], m: u64, r: &b [u8]) -> bool {
-    for i in m {
-        line := instrs[i][..];
-        mut sp := 0;
-        while (sp < line.len()) && (line[sp] != 32) {
-            sp += 1;
-        }
-        if sp >= line.len() {
-            if starts(line, "call") {
-                return true;
-            }
-            continue;
-        }
-        if starts(line, "call") {
-            return true;
-        }
-        o := operands(sub(line, sp + 1, line.len()));
-        if o.len() == 0 {
-            continue;
-        }
-        d := o[o.len() - 1].copy();
-        if (d.len() > 1) && (d[0] == 37) && eq(reg_name(sub(d, 1, d.len())), reg_name(r)) {
-            return true;
-        }
-    }
-    return false;
 }
 // The frame slots of a function that only ever hold the address of one other frame slot (B1): every
 // write to slot Y is `leaq X(%rbp),%R` immediately followed by `movq %R,Y(%rbp)` with the same X,
 // and Y's own address is never taken. A `match` on a two-word option keeps its scrutinee's address
 // so; reading it back must keep pointing into X's alloca, in whatever block it is read.
 fn address_slots<a, b>(l: &a mut L, instrs: &b u8[][]) {
-    l.takenslots = u8[][];
+    l.takenset = set_new(16);
     mut ys := u8[][];
     mut xs := u8[][];
-    mut bad_ys := u8[][];
+    // ymap maps slot operand text -> 0 when disqualified, else (index into ys/xs) + 1.
+    // Note map_get returns stored_val + 1 (0 if absent), so 1 = disqualified, idx + 2 = candidate.
+    mut ymap := map_new(32);
+    // Bitmask of argument registers (0..5) written or clobbered by a call before instruction `m`.
+    mut written_args: u64 = 0;
     for m in instrs.len() {
         line := instrs[m][..];
         mut sp := 0;
         while (sp < line.len()) && (line[sp] != 32) {
             sp += 1;
+        }
+        if starts(line, "call") {
+            written_args = 63;
+            if sp >= line.len() {
+                continue;
+            }
         }
         if sp >= line.len() {
             continue;
@@ -6868,76 +6932,498 @@ fn address_slots<a, b>(l: &a mut L, instrs: &b u8[][]) {
         }
         // The address of a slot taken: it may be written through the pointer.
         if eq(op, "leaq") && (o.len() == 2) && has(o[0], "(%rbp)") {
-            bad_ys.push(copy(o[0]));
-            l.takenslots.push(copy(o[0]));
+            map_put(&mut ymap, o[0], 0);
+            set_add(&mut l.takenset, o[0]);
         }
         last := o[o.len() - 1].copy();
-        if !has(last, "(%rbp)") {
-            continue;
-        }
-        // A write to slot `last`: the address-store form, or anything else.
-        mut x := u8[];
-        if eq(op, "movq") && (o.len() == 2) && (m > 0) && (o[0].len() > 1) && (o[0][0] == 37) {
-            prev := instrs[m - 1][..];
-            mut psp := 0;
-            while (psp < prev.len()) && (prev[psp] != 32) {
-                psp += 1;
+        if has(last, "(%rbp)") {
+            // A write to slot `last`: the address-store form, or anything else.
+            mut x := u8[];
+            if eq(op, "movq") && (o.len() == 2) && (m > 0) && (o[0].len() > 1) && (o[0][0] == 37) {
+                prev := instrs[m - 1][..];
+                mut psp := 0;
+                while (psp < prev.len()) && (prev[psp] != 32) {
+                    psp += 1;
+                }
+                if (psp < prev.len()) && eq(sub(prev, 0, psp), "leaq") {
+                    po := operands(sub(prev, psp + 1, prev.len()));
+                    if (po.len() == 2) && eq(po[1], o[0]) && has(po[0], "(%rbp)") {
+                        x = po[0].copy();
+                    }
+                }
             }
-            if (psp < prev.len()) && eq(sub(prev, 0, psp), "leaq") {
-                po := operands(sub(prev, psp + 1, prev.len()));
-                if (po.len() == 2) && eq(po[1], o[0]) && has(po[0], "(%rbp)") {
-                    x = po[0].copy();
+            // A reference parameter spilled at entry (`movq %rdi,Y(%rbp)` with no earlier write of
+            // %rdi): Y holds the `ptr` parameter, which the lifter takes as the address (fact `refs`).
+            if (x.len() == 0) && eq(op, "movq") && (o.len() == 2) && (o[0].len() > 1) && (o[0][0] == 37) {
+                k := arg_index(sub(o[0], 1, o[0].len()));
+                if (k < 6) && (((l.ownrefs >> k) & 1) != 0) && (((written_args >> k) & 1) == 0) {
+                    x = copy("%a");
+                    num(&mut x, k);
+                }
+            }
+            if x.len() == 0 {
+                map_put(&mut ymap, last, 0);
+            } else {
+                hit := map_get(&ymap, last);
+                if hit == 0 {
+                    idx := ys.len();
+                    ys.push(last.copy());
+                    xs.push(x);
+                    map_put(&mut ymap, last, idx + 1);
+                } else if hit >= 2 {
+                    if !eq(xs[hit - 2], x) {
+                        map_put(&mut ymap, last, 0);
+                    }
                 }
             }
         }
-        // A reference parameter spilled at entry (`movq %rdi,Y(%rbp)` with no earlier write of
-        // %rdi): Y holds the `ptr` parameter, which the lifter takes as the address (fact `refs`).
-        if (x.len() == 0) && eq(op, "movq") && (o.len() == 2) && (o[0].len() > 1) && (o[0][0] == 37) {
-            k := arg_index(sub(o[0], 1, o[0].len()));
-            if (k < 6) && (((l.ownrefs >> k) & 1) != 0) && !reg_written_before(instrs, m, sub(o[0], 1, o[0].len())) {
-                x = copy("%a");
-                num(&mut x, k);
+        if (last.len() > 1) && (last[0] == 37) {
+            dk := arg_index(reg_name(sub(last, 1, last.len())));
+            if dk < 6 {
+                written_args = written_args | (1 << dk);
             }
-        }
-        if x.len() == 0 {
-            bad_ys.push(last.copy());
-            continue;
-        }
-        mut found := false;
-        for i in ys.len() {
-            if eq(ys[i], last) {
-                found = true;
-                if !eq(xs[i], x) {
-                    bad_ys.push(last.copy());
-                }
-            }
-        }
-        if !found {
-            ys.push(last.copy());
-            xs.push(x);
         }
     }
-    l.asy = u8[][];
+    l.asmap = map_new(16);
     l.asx = u8[][];
     for i in ys.len() {
-        mut ok := true;
-        for j in bad_ys.len() {
-            if eq(bad_ys[j], ys[i]) {
-                ok = false;
-            }
-        }
-        if ok {
-            l.asy.push(ys[i].copy());
+        if map_get(&ymap, ys[i]) == i + 2 {
+            id := l.asx.len();
             l.asx.push(xs[i].copy());
+            map_put(&mut l.asmap, ys[i], id);
         }
     }
     return;
+}
+// Per-slot entry zero-store elision for split frames: returns `no_zero` of length `slots` where
+// `no_zero[k] == 1` proves that no reachable execution path can read or observe any byte of plain
+// slot `k` before a full 64-bit `movq` store overwrites all 8 bytes of slot `k`.
+// Builds the x86 basic-block CFG in O(M), computes the dominator tree iteratively (Cooper-Harvey-
+// Kennedy) and its DFS entry/exit timestamps in O(B), then checks in O(M) whether every reachable
+// block with an exposed use of slot `k` lies strictly inside the dominator subtree of some full
+// 64-bit store to slot `k` (`tin[def] < min_use_tin[k] && max_use_tin[k] <= tout[def]`).
+fn compute_no_zero<a, b>(l: &a L, instrs: &b u8[][], slots: u64) -> u64[] {
+    mut out := u64[];
+    for z in slots {
+        out.push(0);
+    }
+    if slots == 0 {
+        return out;
+    }
+    if instrs.len() == 0 {
+        for z in slots {
+            out[z] = 1;
+        }
+        return out;
+    }
+    // Pass 1a: partition `instrs` into basic blocks matching `lower_function`, record block id per
+    // instruction, map labels to blocks, record fallthrough edges and jump sites.
+    // Every block has at most 2 successors (`succ0`, `succ1`); `0` encodes "none", `b + 1` encodes
+    // target block `b`.
+    mut succ0 := u64[];
+    mut succ1 := u64[];
+    succ0.push(0);
+    succ1.push(0);
+    mut num_blks: u64 = 1;
+    mut cur: u64 = 0;
+    mut term: u64 = 0;
+    mut lbl_map := map_new(instrs.len() / 8 + 16);
+    mut instr_blk := u64[];
+    mut jmp_src := u64[];
+    mut jmp_tgt := u8[][];
+    for m in instrs.len() {
+        line := instrs[m][..];
+        name := label_of(line);
+        if (name.len() != 0) && (name.len() + 1 == line.len()) {
+            nb := num_blks;
+            num_blks += 1;
+            succ0.push(0);
+            succ1.push(0);
+            map_put(&mut lbl_map, name, nb);
+            if term == 0 {
+                if succ0[cur] == 0 {
+                    succ0[cur] = nb + 1;
+                } else {
+                    succ1[cur] = nb + 1;
+                }
+            }
+            cur = nb;
+            term = 0;
+            instr_blk.push(cur);
+            continue;
+        }
+        if starts(line, ".gsite") {
+            instr_blk.push(cur);
+            continue;
+        }
+        if (line.len() == 0) || (line[0] == 46) {
+            return out;
+        }
+        if term != 0 {
+            nb := num_blks;
+            num_blks += 1;
+            succ0.push(0);
+            succ1.push(0);
+            cur = nb;
+            term = 0;
+        }
+        instr_blk.push(cur);
+        mut sp := 0;
+        while (sp < line.len()) && (line[sp] != 32) {
+            sp += 1;
+        }
+        op := sub(line, 0, sp);
+        if eq(op, "ret") || eq(op, "retq") {
+            term = 1;
+            continue;
+        }
+        if starts(op, "j") {
+            if sp >= line.len() {
+                return out;
+            }
+            tgt := sub(line, sp + 1, line.len());
+            if eq(op, "jmp") {
+                if !eq(tgt, "*%r11") {
+                    jmp_src.push(cur);
+                    jmp_tgt.push(copy(tgt));
+                }
+                term = 1;
+                continue;
+            }
+            // Conditional jump: edge to target label AND fallthrough to a new block.
+            jmp_src.push(cur);
+            jmp_tgt.push(copy(tgt));
+            nb := num_blks;
+            num_blks += 1;
+            succ0.push(0);
+            succ1.push(0);
+            succ0[cur] = nb + 1;
+            cur = nb;
+            term = 0;
+        }
+    }
+    // Pass 1b: resolve jump targets into succ0/succ1.
+    for i in jmp_src.len() {
+        hit := map_get(&lbl_map, jmp_tgt[i]);
+        if hit == 0 {
+            return out;
+        }
+        sb := jmp_src[i];
+        if succ0[sb] == 0 {
+            succ0[sb] = hit;
+        } else {
+            succ1[sb] = hit;
+        }
+    }
+    // Pass 2: iterative DFS from block 0 to compute reverse postorder (RPO).
+    mut vis := u64[];
+    mut rpo_num := u64[];
+    for b in num_blks {
+        vis.push(0);
+        rpo_num.push(0);
+    }
+    mut post := u64[];
+    mut stk_b := u64[];
+    mut stk_s := u64[];
+    vis[0] = 1;
+    stk_b.push(0);
+    stk_s.push(0);
+    while stk_b.len() != 0 {
+        top := stk_b.len() - 1;
+        b := stk_b[top];
+        st := stk_s[top];
+        if st == 0 {
+            stk_s[top] = 1;
+            s0 := succ0[b];
+            if (s0 != 0) && (vis[s0 - 1] == 0) {
+                vis[s0 - 1] = 1;
+                stk_b.push(s0 - 1);
+                stk_s.push(0);
+            }
+        } else if st == 1 {
+            stk_s[top] = 2;
+            s1 := succ1[b];
+            if (s1 != 0) && (vis[s1 - 1] == 0) {
+                vis[s1 - 1] = 1;
+                stk_b.push(s1 - 1);
+                stk_s.push(0);
+            }
+        } else {
+            post.push(b);
+            stk_b.pop()!;
+            stk_s.pop()!;
+        }
+    }
+    n_reach := post.len();
+    mut rpo_blk := u64[];
+    for i in n_reach {
+        b := post[n_reach - 1 - i];
+        rpo_blk.push(b);
+        rpo_num[b] = i + 1;
+    }
+    // Build CSR predecessor lists for reachable blocks (in RPO indices 0..n_reach-1).
+    mut pdeg := u64[];
+    for r in n_reach + 1 {
+        pdeg.push(0);
+    }
+    for r in n_reach {
+        b := rpo_blk[r];
+        s0 := succ0[b];
+        if s0 != 0 {
+            sr := rpo_num[s0 - 1];
+            if sr != 0 {
+                pdeg[sr - 1] = pdeg[sr - 1] + 1;
+            }
+        }
+        s1 := succ1[b];
+        if s1 != 0 {
+            sr := rpo_num[s1 - 1];
+            if sr != 0 {
+                pdeg[sr - 1] = pdeg[sr - 1] + 1;
+            }
+        }
+    }
+    mut pstart := u64[];
+    mut pat: u64 = 0;
+    for r in n_reach + 1 {
+        pstart.push(pat);
+        pat += pdeg[r];
+    }
+    mut pfill := pstart.copy();
+    mut plist := u64[];
+    for z in pat {
+        plist.push(0);
+    }
+    for r in n_reach {
+        b := rpo_blk[r];
+        s0 := succ0[b];
+        if s0 != 0 {
+            sr := rpo_num[s0 - 1];
+            if sr != 0 {
+                idx := sr - 1;
+                plist[pfill[idx]] = r;
+                pfill[idx] = pfill[idx] + 1;
+            }
+        }
+        s1 := succ1[b];
+        if s1 != 0 {
+            sr := rpo_num[s1 - 1];
+            if sr != 0 {
+                idx := sr - 1;
+                plist[pfill[idx]] = r;
+                pfill[idx] = pfill[idx] + 1;
+            }
+        }
+    }
+    // Pass 3: Cooper-Harvey-Kennedy iterative dominators on RPO indices.
+    undef := n_reach;
+    mut idom := u64[];
+    for r in n_reach {
+        idom.push(undef);
+    }
+    idom[0] = 0;
+    mut changed := true;
+    while changed {
+        changed = false;
+        for r in 1..n_reach {
+            mut new_idom := undef;
+            mut q := pstart[r];
+            pe := pstart[r + 1];
+            while q < pe {
+                pr := plist[q];
+                q += 1;
+                if idom[pr] == undef {
+                    continue;
+                }
+                if new_idom == undef {
+                    new_idom = pr;
+                } else {
+                    mut f1 := pr;
+                    mut f2 := new_idom;
+                    while f1 != f2 {
+                        while f1 > f2 {
+                            f1 = idom[f1];
+                        }
+                        while f2 > f1 {
+                            f2 = idom[f2];
+                        }
+                    }
+                    new_idom = f1;
+                }
+            }
+            if (new_idom != undef) && (idom[r] != new_idom) {
+                idom[r] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    // Pass 4: build dominator tree children and run iterative DFS for tin/tout per block.
+    mut dhead := u64[];
+    mut dnext := u64[];
+    for r in n_reach {
+        dhead.push(undef);
+        dnext.push(undef);
+    }
+    for r in 1..n_reach {
+        p := idom[r];
+        if p < n_reach {
+            dnext[r] = dhead[p];
+            dhead[p] = r;
+        }
+    }
+    mut tin := u64[];
+    mut tout := u64[];
+    for b in num_blks {
+        tin.push(0);
+        tout.push(0);
+    }
+    mut timer: u64 = 1;
+    tin[rpo_blk[0]] = 1;
+    mut dt_n := u64[];
+    mut dt_c := u64[];
+    dt_n.push(0);
+    dt_c.push(dhead[0]);
+    while dt_n.len() != 0 {
+        top := dt_n.len() - 1;
+        c := dt_c[top];
+        if c != undef {
+            dt_c[top] = dnext[c];
+            timer += 1;
+            tin[rpo_blk[c]] = timer;
+            dt_n.push(c);
+            dt_c.push(dhead[c]);
+        } else {
+            u := dt_n[top];
+            tout[rpo_blk[u]] = timer;
+            dt_n.pop()!;
+            dt_c.pop()!;
+        }
+    }
+    // Pass 5: scan reachable instructions once to classify per-slot exposed uses and full stores.
+    inf := timer + 1;
+    mut slot_bad := u64[];
+    mut seen_blk := u64[];
+    mut min_use := u64[];
+    mut max_use := u64[];
+    mut dom_def := u64[];
+    for z in slots {
+        slot_bad.push(0);
+        seen_blk.push(0);
+        min_use.push(inf);
+        max_use.push(0);
+        dom_def.push(0);
+    }
+    // Multi-word pair slots keep their own `pair_written_before_read` decision.
+    for i in l.pairs.len() {
+        pb := l.pairs[i];
+        pw := l.pair_widths[i];
+        for j in pw {
+            if pb >= j {
+                pk := pb - j;
+                if pk < slots {
+                    slot_bad[pk] = 1;
+                }
+            }
+        }
+    }
+    mut store_slot := u64[];
+    mut store_blk := u64[];
+    for m in instrs.len() {
+        b_id := instr_blk[m];
+        if tin[b_id] == 0 {
+            continue;
+        }
+        line := instrs[m][..];
+        if !has(line, "(%rbp)") {
+            continue;
+        }
+        mut sp := 0;
+        while (sp < line.len()) && (line[sp] != 32) {
+            sp += 1;
+        }
+        if sp >= line.len() {
+            continue;
+        }
+        op := sub(line, 0, sp);
+        if eq(op, "movq") {
+            o := operands(sub(line, sp + 1, line.len()));
+            if (o.len() == 2) && !has(o[0], "%rbp") {
+                sk := frame_slot_of(o[1]);
+                if sk != 0 {
+                    k := sk - 1;
+                    if k < slots {
+                        if seen_blk[k] != b_id + 1 {
+                            seen_blk[k] = b_id + 1;
+                        }
+                        store_slot.push(k);
+                        store_blk.push(b_id);
+                    }
+                    continue;
+                }
+            }
+        }
+        is_lea := eq(op, "leaq");
+        mut i: u64 = 0;
+        while i + 4 <= line.len() {
+            if occurs_at(line, i, "%rbp") {
+                mut b := i - 1;
+                while (b > 0) && (line[b - 1] != 32) && (line[b - 1] != 44) {
+                    b -= 1;
+                }
+                d := parse_int(sub(line, b, i - 1));
+                if (d.ok != 0) && (d.v < 0) {
+                    pos := (0 - d.v).u64();
+                    k := (pos - 1) / 8;
+                    if (pos % 8) != 0 {
+                        if k < slots {
+                            slot_bad[k] = 1;
+                        }
+                        if (k > 0) && (k - 1 < slots) {
+                            slot_bad[k - 1] = 1;
+                        }
+                    } else if k < slots {
+                        if is_lea {
+                            slot_bad[k] = 1;
+                        } else if seen_blk[k] != b_id + 1 {
+                            seen_blk[k] = b_id + 1;
+                            t := tin[b_id];
+                            if t < min_use[k] {
+                                min_use[k] = t;
+                            }
+                            if t > max_use[k] {
+                                max_use[k] = t;
+                            }
+                        }
+                    }
+                }
+                i += 4;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    // Pass 6: check if any full 64-bit store strictly dominates all exposed-use blocks of its slot.
+    for i in store_slot.len() {
+        k := store_slot[i];
+        if (slot_bad[k] == 0) && (min_use[k] != inf) && (dom_def[k] == 0) {
+            b := store_blk[i];
+            if (tin[b] < min_use[k]) && (max_use[k] <= tout[b]) {
+                dom_def[k] = 1;
+            }
+        }
+    }
+    for k in slots {
+        if (slot_bad[k] == 0) && ((min_use[k] == inf) || (dom_def[k] != 0)) {
+            out[k] = 1;
+        }
+    }
+    return out;
 }
 // Lowers one function into l.body; l.fail is set when any line is not understood.
 fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c Facts) {
     l.body = u8[];
     l.ebase = u64[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    l.eptrs = set_new((f.end - f.first) * 2 + 64);
+    l.eptrs = set_new(64);
     l.sitepath = u8[];
     l.fn_sitepath = u8[];
     l.fn_siteline = 0;
@@ -6945,8 +7431,14 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
     l.sitecount = 0;
     l.kmap = map_new(16);
     l.kvals = u8[][];
-    l.evals = set_new((f.end - f.first) * 2 + 64);
+    l.evals = set_new(64);
     l.eslot = u64[];
+    l.eslot_epoch = 1;
+    l.sc_gen = u64[];
+    l.sc_pos = u64[];
+    l.sc_vals = u8[][];
+    l.sc_epoch = 1;
+    l.rc_mask = 0;
     // A function's temporaries and fresh blocks are named within it, so a function lowers to the
     // same text whatever was lowered before it (in this process or a forked one).
     l.t = 0;
@@ -7111,7 +7603,8 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
     if l.split != 0 {
         address_slots(&mut l, &instrs);
     } else {
-        l.asy = u8[][];
+        l.takenset = set_new(16);
+        l.asmap = map_new(16);
         l.asx = u8[][];
     }
     function_pairs(&mut l, facts, f.name);
@@ -7157,6 +7650,10 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
             // Argument 0 arrives as the typed header pointer.
             set_chain(&mut l, reg_index("rdi") + 1, 1, 0, 0);
         }
+        mut no_zero := u64[];
+        if (zero >= 0) && (slots > zero.u64()) {
+            no_zero = compute_no_zero(&l, &instrs, slots);
+        }
         for k in count {
             if pair_second(&l, k) != 0 {
                 // The second word of a two-word value lives in the alloca of the first word.
@@ -7196,12 +7693,12 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
             // zero is all-zero bytes, so the frame clear is bit-identical.
             if slot_typed(&l, k) {
                 emit(&mut l, "{} = alloca float, align 4", &u8[][copy(sn)]);
-                if (zero >= 0) && (k >= zero.u64()) && (k < slots) {
+                if (zero >= 0) && (k >= zero.u64()) && (k < slots) && (no_zero[k] == 0) {
                     emit(&mut l, "store float 0.0, ptr {}", &u8[][sn]);
                 }
             } else {
                 emit(&mut l, "{} = alloca i64, align 8", &u8[][copy(sn)]);
-                if (zero >= 0) && (k >= zero.u64()) && (k < slots) {
+                if (zero >= 0) && (k >= zero.u64()) && (k < slots) && (no_zero[k] == 0) {
                     emit(&mut l, "store i64 0, ptr {}", &u8[][sn]);
                 }
             }
@@ -11208,7 +11705,7 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
             }
         }
     }
-    mut l := L { target: target, ir: u8[], body: u8[], fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: u8[][], addrs: u8[][], split: 0, refs: u8[][], lifted: u8[][], flags: 0, frame: 0, pairs: u64[], pair_widths: u64[], pair_written: u64[], fslots: u64[], fops: u64[], fordinal: 0, verify: verify, hslots: u64[], hwhat: u64[], hwidth: u64[], eon: u64[], edata: u8[][], elen: u8[][], edptr: u8[][], vk: u64[], vo: u64[], vo2: i64[], hcall: u64[], hcallwhat: u64[], hstable: u64[], hesc: u64[], cnames: u8[][], ccount: u64[], sibwhat: 0, sibwidth: 0, sd: u8[], sl: u8[], fname: u8[], sibnames: u8[][], sibbodies: u8[][], eblk: u64[], elo: u64[], ehi: u64[], blk: 0, body_blk: 0, r11sym: u8[], sitepath: u8[], siteline: 0, sitecol: 0, fn_sitepath: u8[], fn_siteline: 0, sitedefs: u8[], sitecount: 0, rdiconst: u8[], slotconst: u8[][], lastload: u8[], lastconst: u8[], regconst: u8[][], kmap: map_new(16), kvals: u8[][], ebase: u64[], eptrs: set_new(16), evals: set_new(16), eslot: u64[], dnames: u8[][], dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: u64[], sl_lines: u64[], proof: u64[], rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: u8[][], pvptr: u8[][], pvoff: i64[], asy: u8[][], asx: u8[][], rdxcallee: u8[], curline: u8[], sigerr: u8[], wrong: u8[][], area: u8[][], areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: u8[], outer: u8[][], outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenslots: u8[][], ownrefs: 0, argptrs: u8[][], grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: u8[][], shared_masks: u64[] };
+    mut l := L { target: target, ir: u8[], body: u8[], fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: u8[][], addrs: u8[][], split: 0, refs: u8[][], lifted: u8[][], flags: 0, frame: 0, pairs: u64[], pair_widths: u64[], pair_written: u64[], pair_idx: u64[], fslots: u64[], fslot_set: u64[], fops: u64[], fordinal: 0, verify: verify, hslots: u64[], hwhat: u64[], hwidth: u64[], hslot_idx: u64[], hesc_slots: u64[], eon: u64[], edata: u8[][], elen: u8[][], edptr: u8[][], vk: u64[], vo: u64[], vo2: i64[], hcall: u64[], hcallwhat: u64[], hstable: u64[], hesc: u64[], cnames: u8[][], ccount: u64[], sibwhat: 0, sibwidth: 0, sd: u8[], sl: u8[], fname: u8[], sibnames: u8[][], sibbodies: u8[][], eblk: u64[], elo: u64[], ehi: u64[], blk: 0, body_blk: 0, r11sym: u8[], sitepath: u8[], siteline: 0, sitecol: 0, fn_sitepath: u8[], fn_siteline: 0, sitedefs: u8[], sitecount: 0, rdiconst: u8[], sc_gen: u64[], sc_pos: u64[], sc_vals: u8[][], sc_epoch: 1, lastload: u8[], lastconst: u8[], regconst: u8[][u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[], u8[]], rc_mask: 0, kmap: map_new(16), kvals: u8[][], ebase: u64[], eptrs: set_new(16), evals: set_new(16), eslot: u64[], eslot_epoch: 1, dnames: u8[][], dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: u64[], sl_lines: u64[], proof: u64[], rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: u8[][], pvptr: u8[][], pvoff: i64[], asmap: map_new(16), asx: u8[][], rdxcallee: u8[], curline: u8[], sigerr: u8[], wrong: u8[][], area: u8[][], areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: u8[], outer: u8[][], outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: u8[][], grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: u8[][], shared_masks: u64[] };
     if ranges != 0 {
         for i in facts.items.len() {
             q := &facts.items[i];
