@@ -2,7 +2,62 @@
 
 A self-hosted language/compiler exploring explicit ownership, checked arithmetic and compact,
 uniform syntax. The compiler and runtime are written in Grail and emit native assembly for
-Linux **x86-64, ARM64 and RISC-V 64**.
+Linux **x86-64, ARM64 and RISC-V 64**, Windows **x86-64**, and macOS **AArch64 and x86-64**.
+
+## Performance
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/overview-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/overview-light.svg">
+  <img alt="Grail performance overview: compile speed (build and check), release and development run times, and scheduler against C (clang, gcc), C++, Go, Rust and Zig" src="docs/charts/overview-light.svg">
+</picture>
+
+<details>
+<summary><strong>Detailed charts: compile speed (4-job wall time), release &amp; dev run times, and scheduler</strong></summary>
+
+### Compile speed (20-unit scaling projects, 4-job wall time)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/compile-scaling-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/compile-scaling-light.svg">
+  <img alt="Compile speed breakdown across syn1000, syn4000 and app2000 at 4 jobs" src="docs/charts/compile-scaling-light.svg">
+</picture>
+
+### Release builds — compute &amp; engine run time
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/release-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/release-light.svg">
+  <img alt="Release build compute benchmarks vs C, C++, Rust, Go and Zig" src="docs/charts/release-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/engine-release-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/engine-release-light.svg">
+  <img alt="Release build engine benchmarks vs C, C++, Rust, Go and Zig" src="docs/charts/engine-release-light.svg">
+</picture>
+
+### Development builds — run time
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/dev-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/dev-light.svg">
+  <img alt="Development build run time vs Go, Rust dev and Zig Debug" src="docs/charts/dev-light.svg">
+</picture>
+
+### Work-stealing scheduler
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/scheduler-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/scheduler-light.svg">
+  <img alt="Scheduler performance vs Rust rayon and C++ oneTBB" src="docs/charts/scheduler-light.svg">
+</picture>
+
+</details>
+
+Full methodology, instruction counts, and tables are in
+[book/chapters/performance.md](book/chapters/performance.md) (charts generated from
+`bench/results/*.json` via `bun tools/readme-charts.mjs`).
 
 ```grl
 fn main() {
