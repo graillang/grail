@@ -37,37 +37,173 @@ pub struct Loan {
 pub struct State {
     pub places: Place[],
     pub loans: Loan[],
-    // The loans that are live, by id, in the order they were made - when `live_ok` says the list is
-    // current. A function makes a loan for nearly every statement and almost all of them are over
-    // within it, so the questions asked of "every live loan" walk this and not the whole history.
-    // A join or a restore rewrites the flags wholesale and clears `live_ok`; the list is rebuilt
-    // the next time it is asked for (live_ids).
+    // The loans that are live, by id, in ascending order - kept current (`live_ok == 1`) across
+    // borrow/reborrow/end_loan/restore/merge/join so loan checks walk only live loans rather than
+    // the entire history of dead loans.
     pub live_list: u64[],
     pub live_ok: u64,
     // The group a reborrow joins while a split makes its halves (open_group), and the last one made.
     pub group_now: u64,
-    pub groups: u64
+    pub groups: u64,
+    // Packed 2-bit place statuses (32 places per u64), maintained in sync with `places[i].status`
+    // on live states and stored directly on compact snapshots.
+    pub status_words: u64[],
+    // Packed 1-bit `external` flags (64 places per u64), allocated lazily only when `has_ext != 0`.
+    pub ext_words: u64[],
+    pub has_ext: u64,
+    // `(place_id << 32) | parent_id` for places created by `field` (parent != 0), sorted by id.
+    pub field_links: u64[],
+    // When `compact != 0`, `snapshot` returns a compact snapshot (`is_snap == 1`) holding only
+    // `status_words`, `ext_words`, `field_links`, `live_list`, and place/loan counts instead of
+    // deep-copying every `Place` and `Loan`.
+    pub compact: u64,
+    pub is_snap: u64,
+    pub snap_places: u64,
+    pub snap_loans: u64
+}
+
+fn get_status_word<a>(words: &a u64[], idx: u64) -> u64 {
+    w := idx >> 5;
+    if w >= words.len() {
+        return 0;
+    }
+    return (words[w] >> ((idx & 31) << 1)) & 3;
+}
+fn set_status_word<a>(words: &a mut u64[], idx: u64, val: u64) {
+    w := idx >> 5;
+    while words.len() <= w {
+        words.push(0);
+    }
+    sh := (idx & 31) << 1;
+    cur := (words[w] >> sh) & 3;
+    if cur != (val & 3) {
+        words[w] = words[w] ^ ((cur ^ (val & 3)) << sh);
+    }
+    return;
+}
+fn get_ext<a>(s: &a State, idx: u64) -> bool {
+    if s.has_ext == 0 {
+        return false;
+    }
+    w := idx >> 6;
+    if w >= s.ext_words.len() {
+        return false;
+    }
+    return ((s.ext_words[w] >> (idx & 63)) & 1) != 0;
+}
+fn set_ext<a>(s: &a mut State, idx: u64) {
+    s.has_ext = 1;
+    w := idx >> 6;
+    while s.ext_words.len() <= w {
+        s.ext_words.push(0);
+    }
+    s.ext_words[w] = s.ext_words[w] | (1 << (idx & 63));
+    return;
+}
+fn field_lower_bound<a>(links: &a u64[], min_id: u64) -> u64 {
+    mut lo := 0;
+    mut hi := links.len();
+    while lo < hi {
+        mid := lo + ((hi - lo) >> 1);
+        if (links[mid] >> 32) < min_id {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+fn lookup_field_parent<a>(links: &a u64[], id: u64) -> u64 {
+    idx := field_lower_bound(links, id);
+    if (idx < links.len()) && ((links[idx] >> 32) == id) {
+        return links[idx] & 4294967295;
+    }
+    return 0;
+}
+fn state_place_count<a>(s: &a State) -> u64 {
+    if s.is_snap != 0 {
+        return s.snap_places;
+    }
+    return s.places.len();
+}
+fn state_loan_count<a>(s: &a State) -> u64 {
+    if s.is_snap != 0 {
+        return s.snap_loans;
+    }
+    return s.loans.len();
+}
+fn copy_live_list<a>(s: &a State) -> u64[] {
+    if s.live_ok != 0 {
+        return s.live_list.copy();
+    }
+    mut fresh := u64[];
+    for i in s.loans.len() {
+        if s.loans[i].live != 0 {
+            fresh.push(i + 1);
+        }
+    }
+    return fresh;
 }
 
 pub fn new() -> State {
-    return State { places: Place[], loans: Loan[], live_list: u64[], live_ok: 1, group_now: 0, groups: 0 };
+    return State {
+        places: Place[],
+        loans: Loan[],
+        live_list: u64[],
+        live_ok: 1,
+        group_now: 0,
+        groups: 0,
+        status_words: u64[],
+        ext_words: u64[],
+        has_ext: 0,
+        field_links: u64[],
+        compact: 0,
+        is_snap: 0,
+        snap_places: 0,
+        snap_loans: 0
+    };
+}
+pub fn new_compact() -> State {
+    return State {
+        places: Place[],
+        loans: Loan[],
+        live_list: u64[],
+        live_ok: 1,
+        group_now: 0,
+        groups: 0,
+        status_words: u64[],
+        ext_words: u64[],
+        has_ext: 0,
+        field_links: u64[],
+        compact: 1,
+        is_snap: 0,
+        snap_places: 0,
+        snap_loans: 0
+    };
 }
 pub fn root<a>(s: &a mut State, copy: u64, initialized: u64) -> u64 {
     s.places.push(Place { parent: 0, status: initialized, copy: copy, filled: initialized, child: 0, next: 0, external: 0 });
-    return s.places.len();
+    made := s.places.len();
+    set_status_word(&mut s.status_words, made - 1, initialized);
+    return made;
 }
 // Borrowed storage outside the current function (an abstract origin behind a lifetime or guard
 // bond): lazily created on first access, so it remains live across branch restore and merge.
 pub fn external_root<a>(s: &a mut State, copy: u64) -> u64 {
     s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 1, child: 0, next: 0, external: 1 });
-    return s.places.len();
+    made := s.places.len();
+    set_status_word(&mut s.status_words, made - 1, 1);
+    set_ext(&mut s, made - 1);
+    return made;
 }
 // Storage that exists and may be borrowed but holds no value yet: the place a foreign
 // out-parameter is handed, and what `mut r: R;` gives an extern record. `read`/`take` refuse it
 // until `filled` says a write happened.
 pub fn unfilled_slot<a>(s: &a mut State, copy: u64) -> u64 {
     s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 0, child: 0, next: 0, external: 0 });
-    return s.places.len();
+    made := s.places.len();
+    set_status_word(&mut s.status_words, made - 1, 1);
+    return made;
 }
 pub fn field<a>(s: &a mut State, parent: u64, copy: u64) -> u64 {
     if parent == 0 || s.places.len() < parent {
@@ -81,6 +217,11 @@ pub fn field<a>(s: &a mut State, parent: u64, copy: u64) -> u64 {
     s.places.push(Place { parent: parent, status: status, copy: copy, filled: filled, child: 0, next: sibling, external: ext });
     made := s.places.len();
     s.places[parent - 1].child = made;
+    set_status_word(&mut s.status_words, made - 1, status);
+    if ext != 0 {
+        set_ext(&mut s, made - 1);
+    }
+    s.field_links.push((made << 32) | parent);
     return made;
 }
 fn parent_of<a>(s: &a State, id: u64) -> u64 {
@@ -88,8 +229,11 @@ fn parent_of<a>(s: &a State, id: u64) -> u64 {
     return p.parent;
 }
 pub fn status<a>(s: &a State, id: u64) -> u64 {
-    if id == 0 || s.places.len() < id {
+    if id == 0 || state_place_count(&s) < id {
         return 0;
+    }
+    if s.is_snap != 0 {
+        return get_status_word(&s.status_words, id - 1);
     }
     mut p := &s.places[id - 1];
     return p.status;
@@ -187,8 +331,6 @@ fn live_made<a>(s: &a mut State) {
     }
     return;
 }
-// The ids of the live loans, oldest first. Brings the list up to date if a join or a restore left
-// it behind.
 // The number of live loans, with the list of them made current (live_ids without the copy): read
 // it with live_at. end_loan removes only the loan it ends from the list, so a walk from the end
 // that ends the loan it is at sees every other entry where it was.
@@ -276,6 +418,7 @@ fn set_tree<a>(s: &a mut State, id: u64, status: u64) {
         return;
     }
     s.places[id - 1].status = status;
+    set_status_word(&mut s.status_words, id - 1, status);
     mut k := s.places[id - 1].child;
     while k != 0 {
         set_tree(&mut s, k, status);
@@ -451,6 +594,21 @@ fn use_loan_checked<a>(s: &a State, id: u64, write: u64, group: u64, read: bool)
         return 4;
     }
     if mode != 0 {
+        if s.live_ok != 0 {
+            for k in s.live_list.len() {
+                other_id := s.live_list[k];
+                if other_id != id {
+                    child := &s.loans[other_id - 1];
+                    shared_beside_read := read && (child.mode == 0);
+                    if ((group == 0) || (child.group != group)) && !shared_beside_read {
+                        if loan_ancestor(&s, id, other_id) {
+                            return 6;
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
         for i in s.loans.len() {
             child := &s.loans[i];
             active := child.live;
@@ -486,16 +644,34 @@ pub fn reborrow<a>(s: &a mut State, parent: u64, mode: u64) -> u64 {
     if pmode == 0 {
         authority = gp;
     }
-    for i in s.loans.len() {
-        other := &s.loans[i];
-        live := other.live;
-        omode := other.mode;
-        osource := other.source;
-        if live != 0 && i + 1 != parent {
-            if !loan_ancestor(&s, i + 1, parent) && !split_apart(&s, i + 1, parent, s.group_now) {
-                if mode != 0 || omode != 0 {
-                    if overlaps(&s, source, osource) {
-                        return 0;
+    if s.live_ok != 0 {
+        for k in s.live_list.len() {
+            other_id := s.live_list[k];
+            if other_id != parent {
+                other := &s.loans[other_id - 1];
+                omode := other.mode;
+                osource := other.source;
+                if (mode != 0) || (omode != 0) {
+                    if !loan_ancestor(&s, other_id, parent) && !split_apart(&s, other_id, parent, s.group_now) {
+                        if overlaps(&s, source, osource) {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for i in s.loans.len() {
+            other := &s.loans[i];
+            live := other.live;
+            omode := other.mode;
+            osource := other.source;
+            if live != 0 && i + 1 != parent {
+                if !loan_ancestor(&s, i + 1, parent) && !split_apart(&s, i + 1, parent, s.group_now) {
+                    if mode != 0 || omode != 0 {
+                        if overlaps(&s, source, osource) {
+                            return 0;
+                        }
                     }
                 }
             }
@@ -554,12 +730,23 @@ pub fn share<a>(s: &a mut State, id: u64) -> u64 {
     if id == 0 || s.loans.len() < id {
         return 1;
     }
-    for i in s.loans.len() {
-        child := &s.loans[i];
-        active := child.live;
-        if active != 0 && i + 1 != id {
-            if loan_ancestor(&s, id, i + 1) {
-                return 6;
+    if s.live_ok != 0 {
+        for k in s.live_list.len() {
+            other_id := s.live_list[k];
+            if other_id != id {
+                if loan_ancestor(&s, id, other_id) {
+                    return 6;
+                }
+            }
+        }
+    } else {
+        for i in s.loans.len() {
+            child := &s.loans[i];
+            active := child.live;
+            if active != 0 && i + 1 != id {
+                if loan_ancestor(&s, id, i + 1) {
+                    return 6;
+                }
             }
         }
     }
@@ -567,7 +754,8 @@ pub fn share<a>(s: &a mut State, id: u64) -> u64 {
     l.mode = 0;
     return 0;
 }
-pub fn snapshot<a>(s: &a State) -> State {
+// Full deep copy of a live state, used when the caller will run live ownership checks on the copy.
+pub fn clone<a>(s: &a State) -> State {
     mut places := Place[];
     mut loans := Loan[];
     for i in s.places.len() {
@@ -578,7 +766,88 @@ pub fn snapshot<a>(s: &a State) -> State {
         mut l := &s.loans[i];
         loans.push(Loan { source: l.source, parent: l.parent, mode: l.mode, live: l.live, group: l.group });
     }
-    return State { places: places, loans: loans, live_list: u64[], live_ok: 0, group_now: s.group_now, groups: s.groups };
+    return State {
+        places: places,
+        loans: loans,
+        live_list: copy_live_list(&s),
+        live_ok: 1,
+        group_now: s.group_now,
+        groups: s.groups,
+        status_words: s.status_words.copy(),
+        ext_words: s.ext_words.copy(),
+        has_ext: s.has_ext,
+        field_links: s.field_links.copy(),
+        compact: s.compact,
+        is_snap: 0,
+        snap_places: 0,
+        snap_loans: 0
+    };
+}
+pub fn snapshot<a>(s: &a State) -> State {
+    if (s.is_snap != 0) || (s.compact != 0) {
+        return State {
+            places: Place[],
+            loans: Loan[],
+            live_list: copy_live_list(&s),
+            live_ok: 1,
+            group_now: s.group_now,
+            groups: s.groups,
+            status_words: s.status_words.copy(),
+            ext_words: s.ext_words.copy(),
+            has_ext: s.has_ext,
+            field_links: s.field_links.copy(),
+            compact: 1,
+            is_snap: 1,
+            snap_places: state_place_count(&s),
+            snap_loans: state_loan_count(&s)
+        };
+    }
+    return clone(&s);
+}
+fn merge_sorted_live<a, b>(a: &a u64[], b: &b u64[], max_id: u64) -> u64[] {
+    mut out := u64[];
+    mut i := 0;
+    mut j := 0;
+    while (i < a.len()) && (j < b.len()) {
+        av := a[i];
+        bv := b[j];
+        if (max_id != 0) && (av > max_id) {
+            i = a.len();
+            break;
+        }
+        if (max_id != 0) && (bv > max_id) {
+            j = b.len();
+            break;
+        }
+        if av < bv {
+            out.push(av);
+            i += 1;
+        } else if bv < av {
+            out.push(bv);
+            j += 1;
+        } else {
+            out.push(av);
+            i += 1;
+            j += 1;
+        }
+    }
+    while i < a.len() {
+        av := a[i];
+        if (max_id != 0) && (av > max_id) {
+            break;
+        }
+        out.push(av);
+        i += 1;
+    }
+    while j < b.len() {
+        bv := b[j];
+        if (max_id != 0) && (bv > max_id) {
+            break;
+        }
+        out.push(bv);
+        j += 1;
+    }
+    return out;
 }
 // Conservative join: definitely initialized places intersect, possible live loans union.
 // Different storage/authority shapes are rejected instead of pretending they are interchangeable.
@@ -608,58 +877,112 @@ pub fn join<a, b>(s: &a mut State, other: &b State) -> u64 {
         if old != incoming {
             mut a := &mut s.places[i];
             a.status = 3;
+            set_status_word(&mut s.status_words, i, 3);
         }
     }
-    for i in s.loans.len() {
-        mut a := &s.loans[i];
-        live := a.live;
-        b := &other.loans[i];
-        incoming := b.live;
-        if live == 0 && incoming != 0 {
-            mut a := &mut s.loans[i];
-            a.live = 1;
+    a_live := copy_live_list(&s);
+    b_live := copy_live_list(&other);
+    for k in b_live.len() {
+        id := b_live[k];
+        if s.loans[id - 1].live == 0 {
+            s.loans[id - 1].live = 1;
         }
     }
-    s.live_ok = 0;
+    s.live_list = merge_sorted_live(&a_live, &b_live, s.loans.len());
+    s.live_ok = 1;
     return 0;
 }
 // Restore an earlier control-flow point without reusing place IDs allocated in another arm.
 // Newly seen fields of old storage inherit the parent's state; arm-local roots are dead.
 pub fn restore<a, b>(s: &a mut State, saved: &b State) {
-    for i in s.places.len() {
-        mut state := 2;
-        if i < saved.places.len() {
-            mut p := &saved.places[i];
-            state = p.status;
-        } else {
-            mut p := &s.places[i];
-            if p.external != 0 {
-                state = 1;
-            } else if p.parent != 0 {
-                state = status(&s, p.parent);
+    n_s := s.places.len();
+    n_saved := state_place_count(&saved);
+    mut common := n_s;
+    if n_saved < common {
+        common = n_saved;
+    }
+    full_words := common >> 5;
+    for w in full_words {
+        old_w := s.status_words[w];
+        new_w := saved.status_words[w];
+        if old_w != new_w {
+            s.status_words[w] = new_w;
+            mut diff := old_w ^ new_w;
+            base := w << 5;
+            mut bit := 0;
+            while diff != 0 {
+                if (diff & 3) != 0 {
+                    s.places[base + bit].status = (new_w >> (bit << 1)) & 3;
+                }
+                diff = diff >> 2;
+                bit += 1;
             }
         }
-        mut p := &mut s.places[i];
-        p.status = state;
     }
-    for i in s.loans.len() {
-        mut live := 0;
-        if i < saved.loans.len() {
-            mut l := &saved.loans[i];
-            live = l.live;
+    mut i := full_words << 5;
+    while i < common {
+        st := get_status_word(&saved.status_words, i);
+        if s.places[i].status != st {
+            s.places[i].status = st;
+            set_status_word(&mut s.status_words, i, st);
         }
-        mut l := &mut s.loans[i];
-        l.live = live;
+        i += 1;
     }
-    s.live_ok = 0;
+    while i < n_s {
+        mut st: u64 = 2;
+        ext := s.places[i].external;
+        parent := s.places[i].parent;
+        if ext != 0 {
+            st = 1;
+        } else if parent != 0 {
+            st = s.places[parent - 1].status;
+        }
+        if s.places[i].status != st {
+            s.places[i].status = st;
+            set_status_word(&mut s.status_words, i, st);
+        }
+        i += 1;
+    }
+    // Restore live loans in O(live loans) while keeping `s.live_list` sorted and current.
+    if s.live_ok != 0 {
+        for k in s.live_list.len() {
+            s.loans[s.live_list[k] - 1].live = 0;
+        }
+    } else {
+        for k in s.loans.len() {
+            s.loans[k].live = 0;
+        }
+    }
+    mut fresh := u64[];
+    if saved.live_ok != 0 {
+        for k in saved.live_list.len() {
+            id := saved.live_list[k];
+            if id <= s.loans.len() {
+                s.loans[id - 1].live = 1;
+                fresh.push(id);
+            }
+        }
+    } else {
+        mut lim := saved.loans.len();
+        if s.loans.len() < lim {
+            lim = s.loans.len();
+        }
+        for k in lim {
+            if saved.loans[k].live != 0 {
+                s.loans[k].live = 1;
+                fresh.push(k + 1);
+            }
+        }
+    }
+    s.live_list = fresh;
+    s.live_ok = 1;
     return;
 }
-fn inherited_status<a, b>(s: &a State, saved: &b State, id: u64) -> u64 {
+fn inherited_status_live<a, b>(s: &a State, saved: &b State, n_saved: u64, id: u64) -> u64 {
     mut p := id;
     while p != 0 {
-        if p < saved.places.len() + 1 {
-            v := &saved.places[p - 1];
-            return v.status;
+        if p <= n_saved {
+            return get_status_word(&saved.status_words, p - 1);
         }
         if s.places[p - 1].external != 0 {
             return 1;
@@ -668,62 +991,240 @@ fn inherited_status<a, b>(s: &a State, saved: &b State, id: u64) -> u64 {
     }
     return 2;
 }
+fn inherited_status_snap<a, b>(s: &a State, saved: &b State, n_saved: u64, id: u64) -> u64 {
+    mut p := id;
+    while p != 0 {
+        if p <= n_saved {
+            return get_status_word(&saved.status_words, p - 1);
+        }
+        if get_ext(&s, p - 1) {
+            return 1;
+        }
+        p = lookup_field_parent(&s.field_links, p);
+    }
+    return 2;
+}
 pub fn merge<a, b>(s: &a mut State, saved: &b State) {
-    mut i := s.places.len();
-    while i < saved.places.len() {
-        mut p := &saved.places[i];
-        parent := p.parent;
-        copy := p.copy;
-        ext := p.external;
-        mut state := 2;
-        if ext != 0 {
-            state = 1;
-        } else if parent != 0 {
-            state = status(&s, parent);
+    // Defensive: merging a compact snapshot into an empty default-initialized State.
+    if (s.is_snap == 0) && (s.places.len() == 0) && (s.loans.len() == 0) && (saved.is_snap != 0) {
+        s.is_snap = 1;
+        s.compact = 1;
+    }
+    if s.is_snap != 0 {
+        n_saved := state_place_count(&saved);
+        if s.snap_places < n_saved {
+            mut fi := field_lower_bound(&saved.field_links, s.snap_places + 1);
+            mut i := s.snap_places;
+            while i < n_saved {
+                id := i + 1;
+                ext := get_ext(&saved, i);
+                if ext {
+                    set_ext(&mut s, i);
+                }
+                mut parent: u64 = 0;
+                if (fi < saved.field_links.len()) && ((saved.field_links[fi] >> 32) == id) {
+                    parent = saved.field_links[fi] & 4294967295;
+                    s.field_links.push(saved.field_links[fi]);
+                    fi += 1;
+                }
+                mut st: u64 = 2;
+                if ext {
+                    st = 1;
+                } else if parent != 0 {
+                    st = get_status_word(&s.status_words, parent - 1);
+                }
+                set_status_word(&mut s.status_words, i, st);
+                i += 1;
+            }
+            s.snap_places = n_saved;
         }
-        filled := p.filled;
-        // Linked into this state's own tree, as `field` links one (the saved state's links are
-        // its own).
-        mut sibling := 0;
-        if parent != 0 {
-            sibling = s.places[parent - 1].child;
+        mut common := s.snap_places;
+        if n_saved < common {
+            common = n_saved;
         }
-        s.places.push(Place { parent: parent, status: state, copy: copy, filled: filled, child: 0, next: sibling, external: ext });
-        if parent != 0 {
+        full_words := common >> 5;
+        for w in full_words {
+            old_w := s.status_words[w];
+            inc_w := saved.status_words[w];
+            if old_w != inc_w {
+                diff := old_w ^ inc_w;
+                if s.has_ext == 0 {
+                    any := (diff | (diff >> 1)) & 6148914691236517205;
+                    s.status_words[w] = old_w | any | (any << 1);
+                } else {
+                    mut d := diff;
+                    mut new_w := old_w;
+                    base := w << 5;
+                    mut bit := 0;
+                    while d != 0 {
+                        if (d & 3) != 0 {
+                            sh := bit << 1;
+                            old_st := (old_w >> sh) & 3;
+                            inc_st := (inc_w >> sh) & 3;
+                            mut next_st: u64 = 3;
+                            if get_ext(&s, base + bit) && ((old_st == 1) || (inc_st == 1)) {
+                                next_st = 1;
+                            }
+                            if next_st != old_st {
+                                new_w = new_w ^ ((old_st ^ next_st) << sh);
+                            }
+                        }
+                        d = d >> 2;
+                        bit += 1;
+                    }
+                    s.status_words[w] = new_w;
+                }
+            }
+        }
+        mut i := full_words << 5;
+        while i < common {
+            old_st := get_status_word(&s.status_words, i);
+            inc_st := get_status_word(&saved.status_words, i);
+            if old_st != inc_st {
+                mut next_st: u64 = 3;
+                if get_ext(&s, i) && ((old_st == 1) || (inc_st == 1)) {
+                    next_st = 1;
+                }
+                set_status_word(&mut s.status_words, i, next_st);
+            }
+            i += 1;
+        }
+        while i < s.snap_places {
+            old_st := get_status_word(&s.status_words, i);
+            inc_st := inherited_status_snap(&s, &saved, n_saved, i + 1);
+            if old_st != inc_st {
+                mut next_st: u64 = 3;
+                if get_ext(&s, i) && ((old_st == 1) || (inc_st == 1)) {
+                    next_st = 1;
+                }
+                set_status_word(&mut s.status_words, i, next_st);
+            }
+            i += 1;
+        }
+        saved_loans := state_loan_count(&saved);
+        if s.snap_loans < saved_loans {
+            s.snap_loans = saved_loans;
+        }
+        b_live := copy_live_list(&saved);
+        merged_live := merge_sorted_live(&s.live_list, &b_live, 0);
+        s.live_list = merged_live;
+        s.live_ok = 1;
+        return;
+    }
+    // Live `s`: append any missing places/loans only when merging from a larger full state.
+    if saved.is_snap == 0 {
+        mut i := s.places.len();
+        while i < saved.places.len() {
+            mut p := &saved.places[i];
+            parent := p.parent;
+            copy := p.copy;
+            ext := p.external;
+            mut state: u64 = 2;
+            if ext != 0 {
+                state = 1;
+            } else if parent != 0 {
+                state = status(&s, parent);
+            }
+            filled := p.filled;
+            mut sibling := 0;
+            if parent != 0 {
+                sibling = s.places[parent - 1].child;
+            }
+            s.places.push(Place { parent: parent, status: state, copy: copy, filled: filled, child: 0, next: sibling, external: ext });
             made := s.places.len();
-            s.places[parent - 1].child = made;
-        }
-        i = i + 1;
-    }
-    for i in s.places.len() {
-        old := status(&s, i + 1);
-        incoming := inherited_status(&s, &saved, i + 1);
-        if old != incoming {
-            mut next_status := 3;
-            if (s.places[i].external != 0) && ((old == 1) || (incoming == 1)) {
-                next_status = 1;
+            if parent != 0 {
+                s.places[parent - 1].child = made;
+                s.field_links.push((made << 32) | parent);
             }
-            mut p := &mut s.places[i];
-            p.status = next_status;
+            set_status_word(&mut s.status_words, made - 1, state);
+            if ext != 0 {
+                set_ext(&mut s, made - 1);
+            }
+            i = i + 1;
         }
     }
-    mut j := s.loans.len();
-    while j < saved.loans.len() {
-        mut l := &saved.loans[j];
-        s.loans.push(Loan { source: l.source, parent: l.parent, mode: l.mode, live: 0, group: l.group });
-        j = j + 1;
+    n_s := s.places.len();
+    n_saved := state_place_count(&saved);
+    mut common := n_s;
+    if n_saved < common {
+        common = n_saved;
     }
-    for i in saved.loans.len() {
-        if i < s.loans.len() {
-            mut l := &saved.loans[i];
-            live := l.live;
-            if live != 0 {
-                mut l := &mut s.loans[i];
-                l.live = 1;
+    full_words := common >> 5;
+    for w in full_words {
+        old_w := s.status_words[w];
+        inc_w := saved.status_words[w];
+        if old_w != inc_w {
+            mut diff := old_w ^ inc_w;
+            mut new_w := old_w;
+            base := w << 5;
+            mut bit := 0;
+            while diff != 0 {
+                if (diff & 3) != 0 {
+                    sh := bit << 1;
+                    old_st := (old_w >> sh) & 3;
+                    inc_st := (inc_w >> sh) & 3;
+                    mut next_st: u64 = 3;
+                    if (s.places[base + bit].external != 0) && ((old_st == 1) || (inc_st == 1)) {
+                        next_st = 1;
+                    }
+                    s.places[base + bit].status = next_st;
+                    if next_st != old_st {
+                        new_w = new_w ^ ((old_st ^ next_st) << sh);
+                    }
+                }
+                diff = diff >> 2;
+                bit += 1;
+            }
+            s.status_words[w] = new_w;
+        }
+    }
+    mut i := full_words << 5;
+    while i < common {
+        old_st := s.places[i].status;
+        inc_st := get_status_word(&saved.status_words, i);
+        if old_st != inc_st {
+            mut next_st: u64 = 3;
+            if (s.places[i].external != 0) && ((old_st == 1) || (inc_st == 1)) {
+                next_st = 1;
+            }
+            s.places[i].status = next_st;
+            set_status_word(&mut s.status_words, i, next_st);
+        }
+        i += 1;
+    }
+    while i < n_s {
+        old_st := s.places[i].status;
+        inc_st := inherited_status_live(&s, &saved, n_saved, i + 1);
+        if old_st != inc_st {
+            mut next_st: u64 = 3;
+            if (s.places[i].external != 0) && ((old_st == 1) || (inc_st == 1)) {
+                next_st = 1;
+            }
+            s.places[i].status = next_st;
+            set_status_word(&mut s.status_words, i, next_st);
+        }
+        i += 1;
+    }
+    if saved.is_snap == 0 {
+        mut j := s.loans.len();
+        while j < saved.loans.len() {
+            mut l := &saved.loans[j];
+            s.loans.push(Loan { source: l.source, parent: l.parent, mode: l.mode, live: 0, group: l.group });
+            j = j + 1;
+        }
+    }
+    a_live := copy_live_list(&s);
+    b_live := copy_live_list(&saved);
+    for k in b_live.len() {
+        id := b_live[k];
+        if id <= s.loans.len() {
+            if s.loans[id - 1].live == 0 {
+                s.loans[id - 1].live = 1;
             }
         }
     }
-    s.live_ok = 0;
+    s.live_list = merge_sorted_live(&a_live, &b_live, s.loans.len());
+    s.live_ok = 1;
     return;
 }
 // Whether place `id` is `root` or lies inside it (follows the parent chain; parents precede children).
@@ -739,28 +1240,89 @@ fn place_within<a>(s: &a State, id: u64, root: u64) -> bool {
     }
     return false;
 }
+fn entry_tree_live<a, b>(s: &a State, entry: &b State, id: u64, n_entry: u64) -> bool {
+    if get_status_word(&entry.status_words, id - 1) != 1 {
+        return false;
+    }
+    mut k := s.places[id - 1].child;
+    while k != 0 {
+        if k <= n_entry {
+            if !entry_tree_live(&s, &entry, k, n_entry) {
+                return false;
+            }
+        }
+        k = s.places[k - 1].next;
+    }
+    return true;
+}
+fn entry_complete<a, b>(s: &a State, entry: &b State, id: u64, n_entry: u64) -> u64 {
+    if id == 0 || n_entry < id {
+        return 1;
+    }
+    mut p := id;
+    while p != 0 {
+        if get_status_word(&entry.status_words, p - 1) != 1 {
+            return 2;
+        }
+        p = parent_of(&s, p);
+    }
+    if !entry_tree_live(&s, &entry, id, n_entry) {
+        return 5;
+    }
+    return 0;
+}
 // The entry place a repeating backedge consumed: the first one `backedge` refuses for, or 0. It is
 // what lets the diagnostic name the value the second iteration would use twice (native.grl).
 pub fn consumed_entry<a, b>(s: &a State, entry: &b State) -> u64 {
-    for i in entry.places.len() {
-        mut p := &entry.places[i];
-        if p.status == 1 {
+    n_entry := state_place_count(&entry);
+    mut has_dead_new_field := false;
+    mut j := n_entry;
+    while j < s.places.len() {
+        if (s.places[j].status != 1) && (s.places[j].parent != 0) {
+            has_dead_new_field = true;
+            break;
+        }
+        j += 1;
+    }
+    mut all_same := true;
+    full_words := n_entry >> 5;
+    for w in full_words {
+        if s.status_words[w] != entry.status_words[w] {
+            all_same = false;
+            break;
+        }
+    }
+    if all_same {
+        mut k := full_words << 5;
+        while k < n_entry {
+            if s.places[k].status != get_status_word(&entry.status_words, k) {
+                all_same = false;
+                break;
+            }
+            k += 1;
+        }
+    }
+    if all_same && !has_dead_new_field {
+        return 0;
+    }
+    for i in n_entry {
+        if get_status_word(&entry.status_words, i) == 1 {
             // Consumed in the body: the place itself died, or it was whole at entry and is not
             // now. A place already partly moved before the loop (`f := r.inner;`) is not; each of
             // its fields is a place of its own, checked here, so a field moved in the body is.
-            if (s.places[i].status != 1) || ((complete(&s, i + 1) != 0) && (complete(&entry, i + 1) == 0)) {
+            if (s.places[i].status != 1) || ((complete(&s, i + 1) != 0) && (entry_complete(&s, &entry, i + 1, n_entry) == 0)) {
                 return i + 1;
             }
             // Fields are tracked from their first move, so a field of a partly-moved place that
             // the body moves (`eat(r.other)` after `f := r.inner;`) is a place made in the loop:
             // dead now and inside this place, it was consumed here.
-            if complete(&entry, i + 1) != 0 {
-                mut j := entry.places.len();
-                while j < s.places.len() {
-                    if (s.places[j].status != 1) && place_within(&s, j + 1, i + 1) {
+            if has_dead_new_field && (entry_complete(&s, &entry, i + 1, n_entry) != 0) {
+                mut m := n_entry;
+                while m < s.places.len() {
+                    if (s.places[m].status != 1) && (s.places[m].parent != 0) && place_within(&s, m + 1, i + 1) {
                         return i + 1;
                     }
-                    j += 1;
+                    m += 1;
                 }
             }
         }
@@ -772,13 +1334,75 @@ pub fn backedge<a, b>(s: &a State, entry: &b State) -> u64 {
     if consumed_entry(&s, &entry) != 0 {
         return 2;
     }
+    n_entry_loans := state_loan_count(&entry);
+    mut fail_code: u64 = 3;
+    if entry.is_snap != 0 {
+        // Compact snapshots do not carry `entry.loans`; handle origin-root shared loans right here
+        // and return non-3 on failure so callers do not inspect `entry.loans`.
+        fail_code = 4;
+    }
+    if (s.live_ok != 0) && (entry.live_ok != 0) {
+        mut si := 0;
+        mut ei := 0;
+        while (si < s.live_list.len()) && (s.live_list[si] <= n_entry_loans) {
+            if (ei >= entry.live_list.len()) || (s.live_list[si] != entry.live_list[ei]) {
+                return fail_code;
+            }
+            si += 1;
+            ei += 1;
+        }
+        if (ei < entry.live_list.len()) && (entry.live_list[ei] <= s.loans.len()) {
+            return fail_code;
+        }
+        while si < s.live_list.len() {
+            id := s.live_list[si];
+            current := &s.loans[id - 1];
+            mode := current.mode;
+            source := current.source;
+            parent := current.parent;
+            mut stable := false;
+            if mode == 0 {
+                for ej in entry.live_list.len() {
+                    oid := entry.live_list[ej];
+                    mut omode: u64 = 0;
+                    mut osource: u64 = 0;
+                    mut oparent: u64 = 0;
+                    if entry.is_snap != 0 {
+                        old := &s.loans[oid - 1];
+                        omode = old.mode;
+                        osource = old.source;
+                        oparent = old.parent;
+                    } else {
+                        old := &entry.loans[oid - 1];
+                        omode = old.mode;
+                        osource = old.source;
+                        oparent = old.parent;
+                    }
+                    if (omode == 0) && (osource == source) && (oparent == parent) {
+                        stable = true;
+                        break;
+                    }
+                }
+                if !stable && (parent == 0) && (source != 0) && (source <= s.places.len()) {
+                    if (s.places[source - 1].parent == 0) && (s.places[source - 1].external != 0) {
+                        stable = true;
+                    }
+                }
+            }
+            if !stable {
+                return fail_code;
+            }
+            si += 1;
+        }
+        return 0;
+    }
     for i in entry.loans.len() {
         old := &entry.loans[i];
         live := old.live;
         if i < s.loans.len() {
             current := &s.loans[i];
             if current.live != live {
-                return 3;
+                return fail_code;
             }
         }
     }
@@ -804,7 +1428,7 @@ pub fn backedge<a, b>(s: &a State, entry: &b State) -> u64 {
                 }
             }
             if stable == 0 {
-                return 3;
+                return fail_code;
             }
         }
         i = i + 1;
@@ -834,15 +1458,31 @@ pub fn access_loan<a>(s: &a State, parent: u64, target: u64, write: u64) -> u64 
     if e != 0 {
         return e;
     }
+    if s.live_ok != 0 {
+        for k in s.live_list.len() {
+            other_id := s.live_list[k];
+            l := &s.loans[other_id - 1];
+            m := l.mode;
+            osource := l.source;
+            if (write != 0) || (m != 0) {
+                if !loan_ancestor(&s, other_id, parent) && !split_apart(&s, other_id, parent, 0) {
+                    if overlaps(&s, target, osource) {
+                        return 3;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
     for i in s.loans.len() {
         mut l := &s.loans[i];
         active := l.live;
         m := l.mode;
-        mut p := l.source;
+        mut lp := l.source;
         if active != 0 {
             if !loan_ancestor(&s, i + 1, parent) && !split_apart(&s, i + 1, parent, 0) {
                 if write != 0 || m != 0 {
-                    if overlaps(&s, target, p) {
+                    if overlaps(&s, target, lp) {
                         return 3;
                     }
                 }

@@ -1178,11 +1178,30 @@ pub fn tokenize<a>(source: &a [u8]) -> Token[] {
 // of the chain, which binds exactly that chain (`p.next.*` derefs `p.next`). Only a `.` written
 // right against the `*` and right after an operand counts, so `a..*p` stays a range.
 fn deref_keyword<a>(src: &a [u8], t: &Token) -> bool {
-    words := string["return", "if", "else", "while", "for", "in", "match", "mut", "let", "break", "continue", "unsafe", "move", "defer", "errdefer", "yield", "where", "requires", "ensures", "const", "static", "and", "or", "not"];
-    for i in words.len() {
-        if token_is(src, t, words[i]) {
-            return true;
-        }
+    n := t.end - t.start;
+    if n == 2 {
+        return token_is(src, t, "if") || token_is(src, t, "in") || token_is(src, t, "or");
+    }
+    if n == 3 {
+        return token_is(src, t, "for") || token_is(src, t, "mut") || token_is(src, t, "let")
+            || token_is(src, t, "and") || token_is(src, t, "not");
+    }
+    if n == 4 {
+        return token_is(src, t, "else") || token_is(src, t, "move");
+    }
+    if n == 5 {
+        return token_is(src, t, "while") || token_is(src, t, "match") || token_is(src, t, "break")
+            || token_is(src, t, "defer") || token_is(src, t, "yield") || token_is(src, t, "where")
+            || token_is(src, t, "const");
+    }
+    if n == 6 {
+        return token_is(src, t, "return") || token_is(src, t, "unsafe") || token_is(src, t, "static");
+    }
+    if n == 7 {
+        return token_is(src, t, "ensures");
+    }
+    if n == 8 {
+        return token_is(src, t, "continue") || token_is(src, t, "errdefer") || token_is(src, t, "requires");
     }
     return false;
 }
@@ -1249,56 +1268,92 @@ fn deref_chain_start<a>(toks: &a Token[], src: &a [u8], last: u64, none: u64) ->
 }
 fn postfix_deref<a>(tokens: Token[], src: &a [u8]) -> Token[] {
     mut out := tokens;
-    mut i := 1;
-    while i + 1 < out.len() {
-        star := out[i + 1].kind;
-        if (out[i].kind != 46) || ((star != 42) && (star != 264)) || (out[i].end != out[i + 1].start) {
-            i += 1;
+    n := out.len();
+    if n < 2 {
+        return out;
+    }
+    mut w := 1;
+    mut r := 1;
+    while r + 1 < n {
+        star := out[r + 1].kind;
+        if (out[r].kind != 46) || ((star != 42) && (star != 264)) || (out[r].end != out[r + 1].start) {
+            if w != r {
+                tok := out[r];
+                out[w] = tok;
+            }
+            w += 1;
+            r += 1;
             continue;
         }
-        if (out[i - 1].kind == 46) || !deref_operand_end(src, &out[i - 1]) {
-            i += 1;
+        if (out[w - 1].kind == 46) || !deref_operand_end(src, &out[w - 1]) {
+            if w != r {
+                tok := out[r];
+                out[w] = tok;
+            }
+            w += 1;
+            r += 1;
             continue;
         }
-        after := out[i + 2].kind;
+        mut after: u64 = 0;
+        if r + 2 < n {
+            after = out[r + 2].kind;
+        }
         // `r.*..n` is a range from the referent: the `..` after the star continues no chain.
-        range_after := (after == 46) && (i + 3 < out.len()) && (out[i + 3].kind == 46) && (out[i + 2].end == out[i + 3].start);
+        range_after := (after == 46) && (r + 3 < n) && (out[r + 3].kind == 46) && (out[r + 2].end == out[r + 3].start);
         // `pp.*.*` dereferences twice (a pointer to a pointer, a `&&T`): the first `.*` ends a chain
         // of its own rather than being dropped as an accessor step.
-        deref_after := (after == 46) && (i + 3 < out.len()) && ((out[i + 3].kind == 42) || (out[i + 3].kind == 264))
-            && (out[i + 2].end == out[i + 3].start);
+        deref_after := (after == 46) && (r + 3 < n) && ((out[r + 3].kind == 42) || (out[r + 3].kind == 264))
+            && (out[r + 2].end == out[r + 3].start);
         if (star == 42) && !range_after && !deref_after && ((after == 46) || (after == 91) || (after == 40)) {
-            out.remove(i);
-            out.remove(i);
+            r += 2;
             continue;
         }
-        none := out.len();
-        s := deref_chain_start(&out, src, i - 1, none);
-        if s == none {
-            i += 1;
+        s := deref_chain_start(&out, src, w - 1, w);
+        if s == w {
+            if w != r {
+                tok := out[r];
+                out[w] = tok;
+            }
+            w += 1;
+            r += 1;
             continue;
         }
         borrowed := (s >= 1) && ((out[s - 1].kind == 38) || ((s >= 2) && (out[s - 2].kind == 38) && token_is(src, &out[s - 1], "mut")));
         if borrowed && (star == 42) {
-            out.remove(i);
-            out.remove(i);
+            r += 2;
             continue;
         }
-        st := out[i + 1].start;
-        line := out[i + 1].line;
-        col := out[i + 1].col;
+        st := out[r + 1].start;
+        en := out[r + 1].end;
+        line := out[r + 1].line;
+        col := out[r + 1].col;
+        // Single-pass in-place rewrite: `w <= r` always holds, so shifting `out[s..w]` right by 1
+        // touches only the current accessor chain rather than the remainder of the token stream.
+        mut k := w;
+        while k > s {
+            prev := out[k - 1];
+            out[k] = prev;
+            k -= 1;
+        }
+        out[s] = Token { kind: 281, start: st, end: st + 1, line: line, col: col };
+        w += 1;
         if star == 264 {
             // `r.*=v`: the `*=` the lexer joined is the dereference and an `=`.
-            out[i + 1].kind = 61;
-            out[i + 1].start = st + 1;
-            out[i + 1].col = col + 1;
-            out.remove(i);
-        } else {
-            out.remove(i);
-            out.remove(i);
+            out[w] = Token { kind: 61, start: st + 1, end: en, line: line, col: col + 1 };
+            w += 1;
         }
-        out.insert(s, Token { kind: 281, start: st, end: st + 1, line: line, col: col });
-        i += 1;
+        r += 2;
+    }
+    while r < n {
+        if w != r {
+            tok := out[r];
+            out[w] = tok;
+        }
+        w += 1;
+        r += 1;
+    }
+    while out.len() > w {
+        out.pop()!;
     }
     return out;
 }

@@ -449,6 +449,14 @@ struct Bond {
     loan: u64,
     guard: u64
 }
+struct LnEvent {
+    tok: u64,
+    kind: u64,
+    st: u64,
+    en: u64,
+    semi: u64,
+    next: u64
+}
 struct Origin {
     place: u64,
     region: u64
@@ -1100,6 +1108,17 @@ struct C {
     pointers: Pointer[],
     origins: Origin[],
     scope_end: u64,
+    // Per-body index for `last_name` (one linear pass per function body `[ln_start, ln_end)`).
+    ln_file: u64,
+    ln_toks_len: u64,
+    ln_start: u64,
+    ln_end: u64,
+    ln_gen: u64,
+    ln_meta: u64[],
+    ln_slot_gen: u64[],
+    ln_head: u64[],
+    ln_tail: u64[],
+    ln_events: LnEvent[],
     loop_start: u64,
     loop_end: u64,
     // An expression `match` (`x := match n { 0 => 1, _ => 2 }`): 1 while its arms are compiled (a
@@ -7540,7 +7559,203 @@ fn text_mentions<a, b>(src: &a [u8], st: u64, en: u64, name: &b [u8], braced: bo
     }
     return false;
 }
-fn last_name<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64 {
+fn ln_word_byte(b: u8) -> bool {
+    return ((b >= 97) && (b <= 122)) || ((b >= 65) && (b <= 90)) || ((b >= 48) && (b <= 57)) || (b == 95);
+}
+fn ln_hash_slice<a>(src: &a [u8], st: u64, en: u64) -> u64 {
+    mut h: u64 = 14695981039346656037;
+    mut i := st;
+    while i < en {
+        h = (h ^ src[i].u64()).wrap_mul(1099511628211);
+        i += 1;
+    }
+    return h ^ (h >> 29);
+}
+fn ln_hash_name<a>(name: &a [u8]) -> u64 {
+    mut h: u64 = 14695981039346656037;
+    for i in name.len() {
+        h = (h ^ name[i].u64()).wrap_mul(1099511628211);
+    }
+    return h ^ (h >> 29);
+}
+fn ln_push_event<a>(c: &a mut C, mask: u64, gen: u64, tok: u64, ev_kind: u64, st: u64, en: u64, semi: u64) -> u64 {
+    slot := ln_hash_slice(&c.src, st, en) & mask;
+    c.ln_events.push(LnEvent { tok: tok, kind: ev_kind, st: st, en: en, semi: semi, next: 0 });
+    ev_id := c.ln_events.len();
+    if c.ln_slot_gen[slot] != gen {
+        c.ln_slot_gen[slot] = gen;
+        c.ln_head[slot] = ev_id;
+        c.ln_tail[slot] = ev_id;
+    } else {
+        prev := c.ln_tail[slot];
+        c.ln_events[prev - 1].next = ev_id;
+        c.ln_tail[slot] = ev_id;
+    }
+    return ev_id - 1;
+}
+fn ln_build<a>(c: &a mut C, start: u64, end: u64) {
+    n := end - start;
+    mut want: u64 = 256;
+    while (want < n) && (want < 65536) {
+        want = want << 1;
+    }
+    if c.ln_slot_gen.len() < want {
+        mut cap := c.ln_slot_gen.len();
+        if cap == 0 {
+            cap = want;
+        } else {
+            while cap < want {
+                cap = cap << 1;
+            }
+        }
+        while c.ln_slot_gen.len() < cap {
+            c.ln_slot_gen.push(0);
+            c.ln_head.push(0);
+            c.ln_tail.push(0);
+        }
+    }
+    c.ln_gen += 1;
+    gen := c.ln_gen;
+    mask := c.ln_slot_gen.len() - 1;
+    c.ln_meta = u64[];
+    c.ln_events = LnEvent[];
+    mut cur_d: u64 = 100000;
+    mut wait_ev := u64[];
+    mut wait_d := u64[];
+    tok_len := c.toks.len();
+    mut i := start;
+    while i < end {
+        c.ln_meta.push(cur_d << 32);
+        kind := c.toks[i].kind;
+        st := c.toks[i].start;
+        en := c.toks[i].end;
+        if kind == 123 {
+            cur_d += 1;
+        } else if kind == 125 {
+            if cur_d > 0 {
+                cur_d -= 1;
+            }
+        } else if kind == 59 {
+            if wait_ev.len() != 0 {
+                mut w := 0;
+                for k in wait_ev.len() {
+                    if wait_d[k] == cur_d {
+                        c.ln_events[wait_ev[k]].semi = i;
+                    } else {
+                        wait_ev[w] = wait_ev[k];
+                        wait_d[w] = wait_d[k];
+                        w += 1;
+                    }
+                }
+                while wait_ev.len() > w {
+                    wait_ev.pop()!;
+                    wait_d.pop()!;
+                }
+            }
+        } else if kind == 1 {
+            if (en - st == 3) && (c.src[st] == 109) && (c.src[st + 1] == 117) && (c.src[st + 2] == 116) {
+                mut declaration := true;
+                if (i != 0) && (c.toks[i - 1].kind == 38) {
+                    declaration = false;
+                }
+                if declaration && (i + 1 < tok_len) {
+                    ds := c.toks[i + 1].start;
+                    de := c.toks[i + 1].end;
+                    if de > ds {
+                        ev := ln_push_event(&mut c, mask, gen, i, 3, ds, de, end);
+                        wait_ev.push(ev);
+                        wait_d.push(cur_d);
+                    }
+                }
+            }
+            if (i + 1 < tok_len) && (c.toks[i + 1].kind == 261) && (en > st) {
+                ev := ln_push_event(&mut c, mask, gen, i, 4, st, en, end);
+                wait_ev.push(ev);
+                wait_d.push(cur_d);
+            }
+            if en > st {
+                mut is_use := true;
+                if i != 0 {
+                    prev := c.toks[i - 1].kind;
+                    if (prev == 46) || (prev == 260) {
+                        is_use = false;
+                    }
+                }
+                if is_use && (i + 1 < tok_len) {
+                    next := c.toks[i + 1].kind;
+                    if (next == 58) || (next == 260) || (next == 261) {
+                        is_use = false;
+                    }
+                }
+                if is_use {
+                    ln_push_event(&mut c, mask, gen, i, 1, st, en, end);
+                }
+            }
+        } else if (kind == 3) && (en > st + 3) {
+            mut p := st + 1;
+            while p + 2 < en {
+                if c.src[p] == 123 {
+                    ws := p + 1;
+                    mut we := ws;
+                    while (we < en) && ln_word_byte(c.src[we]) {
+                        we += 1;
+                    }
+                    if (we > ws) && (we < en) && ((we - ws) + 2 < en - st)
+                        && ((c.src[we] == 125) || (c.src[we] == 46) || (c.src[we] == 58)) {
+                        ln_push_event(&mut c, mask, gen, i, 2, ws, we, end);
+                        p = we;
+                    } else {
+                        p += 1;
+                    }
+                } else {
+                    p += 1;
+                }
+            }
+        } else if (kind == 8) && (en > st + 3) {
+            mut p := st + 2;
+            while p + 1 < en {
+                if ln_word_byte(c.src[p]) {
+                    ws := p;
+                    while (p + 1 < en) && ln_word_byte(c.src[p]) {
+                        p += 1;
+                    }
+                    if (p > ws) && ((p - ws) + 2 < en - st) {
+                        ln_push_event(&mut c, mask, gen, i, 2, ws, p, end);
+                    }
+                } else {
+                    p += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    // Single backward pass: pack enclosing closing `}` (low 32 bits) into `ln_meta` in O(N).
+    mut close_stack := u64[];
+    close_stack.push(end);
+    mut idx := n;
+    while idx > 0 {
+        idx -= 1;
+        ti := start + idx;
+        k := c.toks[ti].kind;
+        if k == 125 {
+            c.ln_meta[idx] = c.ln_meta[idx] | ti;
+            close_stack.push(ti);
+        } else if k == 123 {
+            if close_stack.len() > 1 {
+                close_stack.pop()!;
+            }
+            c.ln_meta[idx] = c.ln_meta[idx] | close_stack[close_stack.len() - 1];
+        } else {
+            c.ln_meta[idx] = c.ln_meta[idx] | close_stack[close_stack.len() - 1];
+        }
+    }
+    c.ln_file = c.file + 1;
+    c.ln_toks_len = tok_len;
+    c.ln_start = start;
+    c.ln_end = end;
+    return;
+}
+fn last_name_direct<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64 {
     mut last := 0;
     if from != 0 {
         last = from - 1;
@@ -7574,8 +7789,6 @@ fn last_name<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64 {
             }
             depth = depth - 1;
         }
-        // The tokens are read in place: this scan visits every token of the scope for every
-        // binding, and copying each one out to compare it was most of a check's allocations.
         if (kind == 1) && (hidden == 0) && (pending == 0) {
             if (en - st == 3) && (c.src[st] == 109) && (c.src[st + 1] == 117) && (c.src[st + 2] == 116) {
                 mut declaration := 1;
@@ -7585,7 +7798,6 @@ fn last_name<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64 {
                     }
                 }
                 if declaration != 0 {
-                    // Past the last token is the empty text, as `tok_text` has it.
                     mut declared := name.len() == 0;
                     if i + 1 < c.toks.len() {
                         ds := c.toks[i + 1].start;
@@ -7620,8 +7832,6 @@ fn last_name<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64 {
                 }
             }
         }
-        // Whether the token is a use is asked only of a name of the right length: the neighbours
-        // are read for that one, not for every token of the scope.
         if kind == 1 && en - st == name.len() && i != skip && hidden == 0 {
             mut use := 1;
             if i != 0 {
@@ -7630,9 +7840,6 @@ fn last_name<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64 {
                     use = 0;
                 }
             }
-            // `name(` is a use too: a local holding a closure (or a reference to one) is called by its
-            // name, and the call reads it. Counting a same-named function's call as well only keeps the
-            // local alive a little longer, which is the conservative side.
             if i + 1 < c.toks.len() {
                 next := c.toks[i + 1].kind;
                 if (next == 58) || (next == 260) || (next == 261) {
@@ -7652,8 +7859,6 @@ fn last_name<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64 {
                 last = i;
             }
         }
-        // A name read inside an f-string hole (`f"{name}"`) or a format capture (`"{name}"`) is a use
-        // of the binding as well: the hole compiles from a virtual source after this scan has run.
         if ((kind == 8) || (kind == 3)) && (hidden == 0) && (name.len() != 0) && (name.len() + 2 < en - st) {
             if text_mentions(&c.src, st, en, name, kind == 3) {
                 last = i;
@@ -7667,6 +7872,109 @@ fn last_name<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64 {
             pending = 0;
         }
         i = i + 1;
+    }
+    return last;
+}
+fn last_name<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64 {
+    if (name.len() == 0) || (to <= from) || (to - from < 256) || (to > c.toks.len()) {
+        return last_name_direct(&mut c, name, from, to);
+    }
+    if (c.ln_file != c.file + 1) || (c.ln_toks_len != c.toks.len()) || (from < c.ln_start) || (to > c.ln_end) {
+        ln_build(&mut c, from, to);
+    }
+    mut last: u64 = 0;
+    if from != 0 {
+        last = from - 1;
+    }
+    fidx := from - c.ln_start;
+    fmeta := c.ln_meta[fidx];
+    mut limit := fmeta & 4294967295;
+    if to < limit {
+        limit = to;
+    }
+    if limit <= from {
+        return last;
+    }
+    mask := c.ln_slot_gen.len() - 1;
+    slot := ln_hash_name(name) & mask;
+    if c.ln_slot_gen[slot] != c.ln_gen {
+        return last;
+    }
+    mut base_depth := fmeta >> 32;
+    if c.toks[from].kind == 123 {
+        base_depth += 1;
+    }
+    mut hide_until: u64 = 0;
+    mut pending_semi: u64 = 0;
+    mut pending_break := false;
+    mut pending_hide_until: u64 = 0;
+    mut skip_tok := limit;
+    nlen := name.len();
+    mut cur := c.ln_head[slot];
+    while cur != 0 {
+        e := &c.ln_events[cur - 1];
+        cur = e.next;
+        tok := e.tok;
+        if tok < from {
+            continue;
+        }
+        if tok >= limit {
+            break;
+        }
+        if (pending_semi != 0) && (tok >= pending_semi) {
+            if pending_break {
+                break;
+            }
+            hide_until = pending_hide_until;
+            pending_semi = 0;
+            skip_tok = limit;
+        }
+        if tok < hide_until {
+            continue;
+        }
+        st := e.st;
+        en := e.en;
+        if en - st != nlen {
+            continue;
+        }
+        mut matched := true;
+        mut j := 0;
+        while j < nlen {
+            if c.src[st + j] != name[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if !matched {
+            continue;
+        }
+        ek := e.kind;
+        if (ek == 3) || (ek == 4) {
+            if pending_semi == 0 {
+                decl_depth := c.ln_meta[tok - c.ln_start] >> 32;
+                if ek == 3 {
+                    skip_tok = tok + 1;
+                } else {
+                    skip_tok = tok;
+                }
+                semi := e.semi;
+                if semi < limit {
+                    pending_semi = semi;
+                    pending_break = decl_depth == base_depth;
+                    pending_hide_until = c.ln_meta[semi - c.ln_start] & 4294967295;
+                } else {
+                    pending_semi = limit;
+                    pending_break = false;
+                }
+            }
+        } else if ek == 1 {
+            if tok != skip_tok {
+                last = tok;
+            }
+        } else {
+            last = tok;
+        }
     }
     return last;
 }
@@ -14224,6 +14532,7 @@ fn load_file_reset<a>(c: &a mut C) {
     c.cf_local = 0;
     c.none_start = 0;
     c.none_end = 0;
+    c.ln_file = 0;
     return;
 }
 
@@ -25287,7 +25596,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     c.scope_end = 0;
     c.loop_start = 0;
     c.loop_end = 0;
-    c.check = ownership::new();
+    c.check = ownership::new_compact();
     c.members = Member[];
     c.terminated = 0;
     c.bonds = Bond[];
@@ -26024,7 +26333,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     // The wrapper checks the parameters as they are here, before the body moved any of them.
     mut entry_state := ownership::new();
     if wrapped {
-        entry_state = ownership::snapshot(&c.check);
+        entry_state = ownership::clone(&c.check);
     } else {
         ref_params(&mut c);
     }
@@ -33005,14 +33314,75 @@ fn static_resolve<a>(c: &a mut C, i: u64) {
 }
 // 1 when `path` is in a directory that also holds core.grl: the standard-library directory in
 // the repository (lib/) and in every installed layout (std/). Both separators are accepted.
+fn skip_ws_comments<a>(text: &a [u8], start: u64) -> u64 {
+    size := text.len();
+    mut i := start;
+    while i < size {
+        c := text[i];
+        if (c < 33) && (((4294981120 >> c.u64()) & 1) != 0) {
+            i += 1;
+            continue;
+        }
+        if (c == 47) && (i + 1 < size) {
+            next := text[i + 1];
+            if next == 47 {
+                i += 2;
+                while (i < size) && (text[i] != 10) {
+                    i += 1;
+                }
+                continue;
+            }
+            if next == 42 {
+                mut depth := 0;
+                while i < size {
+                    if (text[i] == 47) && (i + 1 < size) && (text[i + 1] == 42) {
+                        depth += 1;
+                        i += 2;
+                    } else if (text[i] == 42) && (i + 1 < size) && (text[i + 1] == 47) {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth != 0 {
+                    return size;
+                }
+                continue;
+            }
+        }
+        break;
+    }
+    return i;
+}
+fn word_at_is<a, b>(text: &a [u8], pos: u64, word: &b [u8]) -> bool {
+    n := word.len();
+    if pos + n > text.len() {
+        return false;
+    }
+    for j in n {
+        if text[pos + j] != word[j] {
+            return false;
+        }
+    }
+    if pos + n < text.len() {
+        c := text[pos + n];
+        if ((64 < c) && (c < 91)) || ((96 < c) && (c < 123)) || ((47 < c) && (c < 58)) || (c == 95) {
+            return false;
+        }
+    }
+    return true;
+}
 // Whether a source begins (after comments and an optional `unsafe`) with `module name;`.
 fn declares_module<a>(text: &a [u8]) -> bool {
-    toks := lexer::tokenize(text);
-    mut p := 0;
-    if (p < toks.len()) && lexer::token_text_is(text, &toks[p], "unsafe") {
-        p += 1;
+    mut i := skip_ws_comments(text, 0);
+    if word_at_is(text, i, "unsafe") {
+        i = skip_ws_comments(text, i + 6);
     }
-    return (p < toks.len()) && lexer::token_text_is(text, &toks[p], "module");
+    return word_at_is(text, i, "module");
 }
 fn in_std_dir<a>(path: &a [u8]) -> u64 {
     mut cut := 0;
@@ -33548,10 +33918,14 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
                 queue.push(found);
             }
         }
+        // A script's own files only - those without a `module` line and outside std/. A declared
+        // module (the standard library, the compiler, a package's modules) names what it uses with
+        // `use`, so what it builds against never depends on which method names its text calls.
+        is_script := (in_std_dir(file) == 0) && !declares_module(text);
         // A script also links what it names without a `use` line: a standard-library module written
         // as a path (`hash::fnv1a64`), `math` for a float method of its (`x.tan()`), and the modules
         // its `@derive(...)` needs.
-        if (in_std_dir(file) == 0) && !declares_module(text) {
+        if is_script {
             mut wanted := u8[][];
             qualified := lexer::qualified_names(text);
             for q in qualified.len() {
@@ -33574,42 +33948,37 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
                     }
                 }
             }
-        }
-        // A map literal or type (`["a": 1]`, `[string: u64]`) is built-in syntax whose type lives in
-        // `hashmap`: a script that writes one brings it in, as with `iter`.
-        if !mod_known(&c, "hashmap") && (in_std_dir(file) == 0) && !declares_module(text)
-            && lexer::writes_map(text) {
-            found := mod_find(&c, "hashmap");
-            if found.len() != 0 {
-                c.mod_names.push(copy_bytes("hashmap"));
-                c.mod_files.push(found.copy());
-                queue.push(found);
-            }
-        }
-        // Sorting, searching and summing a vector (`xs.sort()`, `xs.contains(&x)`, `xs.sum()`) and
-        // splitting, trimming and joining text are a built-in type's methods in the same way: a source
-        // that calls one brings `vecs` or `strings` in (lexer::vecs_methods, lexer::strings_methods).
-        for lib in 3 {
-            mut lib_name := "vecs";
-            mut names := lexer::vecs_methods();
-            if lib == 1 {
-                lib_name = "strings";
-                names = lexer::strings_methods();
-            }
-            if lib == 2 {
-                lib_name = "pool";
-                names = lexer::pool_methods();
-            }
-            // A script's own files only - those without a `module` line. A declared module (the
-            // standard library, the compiler, a package's modules) names what it uses with `use`,
-            // so what it builds against never depends on which method names its text happens to call.
-            if !mod_known(&c, lib_name) && (in_std_dir(file) == 0) && !declares_module(text)
-                && lexer::calls_any(text, names[..]) {
-                found := mod_find(&c, lib_name);
+            // A map literal or type (`["a": 1]`, `[string: u64]`) is built-in syntax whose type lives in
+            // `hashmap`: a script that writes one brings it in, as with `iter`.
+            if !mod_known(&c, "hashmap") && lexer::writes_map(text) {
+                found := mod_find(&c, "hashmap");
                 if found.len() != 0 {
-                    c.mod_names.push(copy_bytes(lib_name));
+                    c.mod_names.push(copy_bytes("hashmap"));
                     c.mod_files.push(found.copy());
                     queue.push(found);
+                }
+            }
+            // Sorting, searching and summing a vector (`xs.sort()`, `xs.contains(&x)`, `xs.sum()`) and
+            // splitting, trimming and joining text are a built-in type's methods in the same way: a source
+            // that calls one brings `vecs` or `strings` in (lexer::vecs_methods, lexer::strings_methods).
+            for lib in 3 {
+                mut lib_name := "vecs";
+                mut names := lexer::vecs_methods();
+                if lib == 1 {
+                    lib_name = "strings";
+                    names = lexer::strings_methods();
+                }
+                if lib == 2 {
+                    lib_name = "pool";
+                    names = lexer::pool_methods();
+                }
+                if !mod_known(&c, lib_name) && lexer::calls_any(text, names[..]) {
+                    found := mod_find(&c, lib_name);
+                    if found.len() != 0 {
+                        c.mod_names.push(copy_bytes(lib_name));
+                        c.mod_files.push(found.copy());
+                        queue.push(found);
+                    }
                 }
             }
         }
@@ -51758,7 +52127,7 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
     saved_locals := c.locals.replace(Local[]);
     saved_resources := c.resources.replace(Resource[]);
     resources_swapped(&mut c);
-    saved_check := c.check.replace(ownership::new());
+    saved_check := c.check.replace(ownership::new_compact());
     saved_members := c.members.replace(Member[]);
     saved_bonds := c.bonds.replace(Bond[]);
     bonds_swapped(&mut c);
@@ -52859,7 +53228,7 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
         c.scope_end = 0;
         c.loop_start = 0;
         c.loop_end = 0;
-        c.check = ownership::new();
+        c.check = ownership::new_compact();
         c.members = Member[];
         c.terminated = 0;
         c.bonds = Bond[];
@@ -76758,7 +77127,7 @@ pub fn main() -> u64 {
         resources: Resource[],
         loopmark: 0,
         result: NO_TYPE,
-        check: ownership::new(),
+        check: ownership::new_compact(),
         members: Member[],
         terminated: 0,
         loopcheck: ownership::new(),
@@ -76768,6 +77137,16 @@ pub fn main() -> u64 {
         pointers: Pointer[],
         origins: Origin[],
         scope_end: 0,
+        ln_file: 0,
+        ln_toks_len: 0,
+        ln_start: 0,
+        ln_end: 0,
+        ln_gen: 0,
+        ln_meta: u64[],
+        ln_slot_gen: u64[],
+        ln_head: u64[],
+        ln_tail: u64[],
+        ln_events: LnEvent[],
         loop_start: 0,
         loop_end: 0,
         arm_value: 0,
