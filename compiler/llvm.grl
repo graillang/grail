@@ -10746,7 +10746,29 @@ pub struct SplitPlan {
     pub count: u64,
     pub starts: u64[],
     pub ends: u64[],
+    pub head_ends: u64[],
+    pub fn_names: u8[][],
     pub part_of: u64[],
+    pub part_sizes: u64[],
+    pub part_fn_off: u64[],
+    pub part_fn_idx: u64[],
+    // Pre-indexed top-level lines so split_part is O(part_size) instead of rescanning the module.
+    pub always_text: u8[],
+    pub always_has_at: u64,
+    pub glob_starts: u64[],
+    pub glob_ends: u64[],
+    pub glob_next: u64[],
+    pub glob_index: Set,
+    pub gfn_starts: u64[],
+    pub gfn_ends: u64[],
+    pub gfn_next: u64[],
+    pub gfn_names: u8[][],
+    pub gfn_index: Set,
+    pub gfnm_starts: u64[],
+    pub gfnm_ends: u64[],
+    pub gfnm_next: u64[],
+    pub gfnm_index: Set,
+    pub fn_index: Set,
     // The internal functions: hidden once cut, so each is renamed with the unit's suffix and two
     // units' parts cannot both define the same name.
     pub internal: Set,
@@ -10755,52 +10777,264 @@ pub struct SplitPlan {
 pub fn split_plan<a>(text: &a [u8], parts: u64) -> SplitPlan {
     mut starts := u64[];
     mut ends := u64[];
+    mut head_ends := u64[];
+    mut fn_names := u8[][];
+    mut always_text := u8[];
+    mut always_has_at: u64 = 0;
+    mut glob_starts := u64[];
+    mut glob_ends := u64[];
+    mut glob_next := u64[];
+    mut glob_names := u8[][];
+    mut gfn_starts := u64[];
+    mut gfn_ends := u64[];
+    mut gfn_next := u64[];
+    mut gfn_names := u8[][];
+    mut gfn_syms := u8[][];
+    mut gfnm_starts := u64[];
+    mut gfnm_ends := u64[];
+    mut gfnm_next := u64[];
+    mut gfnm_syms := u8[][];
     mut at: u64 = 0;
     mut open := text.len();
+    mut open_he: u64 = 0;
     while at < text.len() {
         mut e := at;
         while (e < text.len()) && (text[e] != 10) {
             e += 1;
         }
-        if (open == text.len()) && occurs_at_safe(text, at, "define ") {
-            open = at;
-        } else if (open != text.len()) && (e == at + 1) && (text[at] == 125) {
+        if open == text.len() {
+            if occurs_at_safe(text, at, "define ") {
+                open = at;
+                open_he = e;
+            } else {
+                line := text[at..e];
+                if !starts(line, "@llvm.used =") {
+                    name := line_name(line);
+                    if name.len() == 0 {
+                        always_text.append(line);
+                        always_text.push(10);
+                        if always_has_at == 0 {
+                            for b in line.len() {
+                                if line[b] == 64 {
+                                    always_has_at = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if starts(name, "grail.fn.") {
+                        gfn_starts.push(at);
+                        gfn_ends.push(e);
+                        gfn_next.push(0);
+                        gfn_names.push(name.copy());
+                        gfn_syms.push(sub(name, 9, name.len()));
+                    } else if starts(name, "grail.fnm.") {
+                        gfnm_starts.push(at);
+                        gfnm_ends.push(e);
+                        gfnm_next.push(0);
+                        gfnm_syms.push(sub(name, 10, name.len()));
+                    } else {
+                        glob_starts.push(at);
+                        glob_ends.push(e);
+                        glob_next.push(0);
+                        glob_names.push(name);
+                    }
+                }
+            }
+        } else if (e == at + 1) && (text[at] == 125) {
             starts.push(open);
             ends.push(e + 1);
+            head_ends.push(open_he);
+            fn_names.push(define_name_of(text, open));
             open = text.len();
         }
         at = e + 1;
     }
     mut internal := set_new(starts.len() * 2 + 64);
+    mut fn_index := set_new(starts.len() * 2 + 64);
     mut internals: u64 = 0;
+    mut total: u64 = 0;
     for f in starts.len() {
-        if occurs_at_safe(text, starts[f], "define internal ") {
-            name := define_name_of(text, starts[f]);
-            if name.len() != 0 {
-                set_add(&mut internal, name);
+        total += ends[f] - starts[f];
+        if fn_names[f].len() != 0 {
+            set_put(&mut fn_index, fn_names[f], f + 1);
+            if occurs_at_safe(text, starts[f], "define internal ") {
+                set_add(&mut internal, fn_names[f]);
                 internals += 1;
             }
         }
     }
-    mut total: u64 = 0;
-    for f in starts.len() {
-        total += ends[f] - starts[f];
+    mut glob_index := set_new(glob_starts.len() * 2 + 64);
+    mut gi := glob_starts.len();
+    while gi > 0 {
+        gi -= 1;
+        prev := set_get(&glob_index, glob_names[gi]);
+        glob_next[gi] = prev;
+        set_put(&mut glob_index, glob_names[gi], gi + 1);
     }
-    mut count := parts;
-    if starts.len() < count {
-        count = starts.len();
+    mut gfn_index := set_new(gfn_starts.len() * 2 + 64);
+    mut fi := gfn_starts.len();
+    while fi > 0 {
+        fi -= 1;
+        prev := set_get(&gfn_index, gfn_syms[fi]);
+        gfn_next[fi] = prev;
+        set_put(&mut gfn_index, gfn_syms[fi], fi + 1);
     }
+    mut gfnm_index := set_new(gfnm_starts.len() * 2 + 64);
+    mut mi := gfnm_starts.len();
+    while mi > 0 {
+        mi -= 1;
+        prev := set_get(&gfnm_index, gfnm_syms[mi]);
+        gfnm_next[mi] = prev;
+        set_put(&mut gfnm_index, gfnm_syms[mi], mi + 1);
+    }
+    mut base_count := parts;
+    if starts.len() < base_count {
+        base_count = starts.len();
+    }
+    if base_count < 1 {
+        base_count = 1;
+    }
+    // Isolate giant functions (>= 256 KiB and either >= half an average part or >= 1 MiB) into
+    // their own dedicated parts so a monster function is never packed with dozens of smaller
+    // functions and can be launched FIRST (LPT) by llvm-compile.
+    mut giants := u64[];
+    if (parts >= 2) && (starts.len() >= 2) {
+        for f in starts.len() {
+            sz := ends[f] - starts[f];
+            if (sz >= 262144) && ((sz * 2 * base_count >= total) || (sz >= 1048576)) {
+                giants.push(f);
+            }
+        }
+        // Sort giants descending by size so if there are more than base_count we isolate the largest.
+        for i in 1..giants.len() {
+            mut j := i;
+            while (j > 0) && ((ends[giants[j]] - starts[giants[j]]) > (ends[giants[j - 1]] - starts[giants[j - 1]])) {
+                giants.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    }
+    mut giant_n := giants.len();
+    if base_count < giant_n {
+        giant_n = base_count;
+    }
+    mut is_giant := u64[];
+    for _ in starts.len() {
+        is_giant.push(0);
+    }
+    for i in giant_n {
+        is_giant[giants[i]] = i + 1;
+    }
+    normal_fns := starts.len() - giant_n;
+    mut normal_buckets := base_count;
+    if normal_fns == 0 {
+        normal_buckets = 0;
+    } else if normal_fns < normal_buckets {
+        normal_buckets = normal_fns;
+    }
+    mut count := normal_buckets + giant_n;
     if count < 1 {
         count = 1;
     }
-    // A function's part is a hash of its name, so an edit to one function changes one part and
-    // the others are the same text as before - which is what lets a store keep their objects. The
-    // count moves only when the module crosses a size step.
+    // Normal functions hash by name into `0..normal_buckets` so single-function edits keep all
+    // other parts' cache keys stable; isolated giants occupy dedicated parts `normal_buckets..count`.
     mut part_of := u64[];
-    for f in starts.len() {
-        part_of.push(fnv(define_name_of(text, starts[f])) % count);
+    mut part_sizes := u64[];
+    mut part_counts := u64[];
+    for _ in count {
+        part_sizes.push(0);
+        part_counts.push(0);
     }
-    return SplitPlan { count: count, starts: starts, ends: ends, part_of: part_of, internal: internal, internals: internals };
+    for f in starts.len() {
+        mut p: u64 = 0;
+        if is_giant[f] != 0 {
+            p = normal_buckets + (is_giant[f] - 1);
+        } else if normal_buckets > 1 {
+            p = fnv(fn_names[f]) % normal_buckets;
+        }
+        part_of.push(p);
+        part_sizes[p] = part_sizes[p] + (ends[f] - starts[f]);
+        part_counts[p] = part_counts[p] + 1;
+    }
+    // CSR index of functions per part so split_part only iterates over its own functions.
+    mut part_fn_off := u64[];
+    mut cursor: u64 = 0;
+    for p in count {
+        part_fn_off.push(cursor);
+        cursor += part_counts[p];
+    }
+    part_fn_off.push(cursor);
+    mut part_fn_idx := u64[];
+    for _ in cursor {
+        part_fn_idx.push(0);
+    }
+    mut fill := u64[];
+    for p in count {
+        fill.push(part_fn_off[p]);
+    }
+    for f in starts.len() {
+        p := part_of[f];
+        pos := fill[p];
+        part_fn_idx[pos] = f;
+        fill[p] = pos + 1;
+    }
+    return SplitPlan {
+        count: count,
+        starts: starts,
+        ends: ends,
+        head_ends: head_ends,
+        fn_names: fn_names,
+        part_of: part_of,
+        part_sizes: part_sizes,
+        part_fn_off: part_fn_off,
+        part_fn_idx: part_fn_idx,
+        always_text: always_text,
+        always_has_at: always_has_at,
+        glob_starts: glob_starts,
+        glob_ends: glob_ends,
+        glob_next: glob_next,
+        glob_index: glob_index,
+        gfn_starts: gfn_starts,
+        gfn_ends: gfn_ends,
+        gfn_next: gfn_next,
+        gfn_names: gfn_names,
+        gfn_index: gfn_index,
+        gfnm_starts: gfnm_starts,
+        gfnm_ends: gfnm_ends,
+        gfnm_next: gfnm_next,
+        gfnm_index: gfnm_index,
+        fn_index: fn_index,
+        internal: internal,
+        internals: internals
+    };
+}
+// Look up a referenced symbol name (possibly renamed with `.SUFFIX` for an internal function)
+// in `plan.fn_index`, returning `fn_idx + 1` or 0.
+fn split_lookup_fn<a, b, c>(plan: &a SplitPlan, name: &b [u8], suffix: &c [u8]) -> u64 {
+    idx := set_get(&plan.fn_index, name);
+    if (idx != 0) && !set_has(&plan.internal, plan.fn_names[idx - 1]) {
+        return idx;
+    }
+    if (plan.internals != 0) && (name.len() > suffix.len() + 1) {
+        dot := name.len() - suffix.len() - 1;
+        if name[dot] == 46 {
+            mut match_suf := true;
+            for i in suffix.len() {
+                if name[dot + 1 + i] != suffix[i] {
+                    match_suf = false;
+                    break;
+                }
+            }
+            if match_suf {
+                base := name[0..dot];
+                idx2 := set_get(&plan.fn_index, base);
+                if (idx2 != 0) && set_has(&plan.internal, base) {
+                    return idx2;
+                }
+            }
+        }
+    }
+    return 0;
 }
 // Part k: every line outside a function, part k's functions (an internal one made hidden), and a
 // declaration of each function another part defines.
@@ -10808,19 +11042,11 @@ pub fn split_part<a, b, c>(text: &a [u8], plan: &b SplitPlan, k: u64, suffix: &c
     // Part k's own functions first, then only the outside names they reach: a part's text is then
     // a function of its functions and their callees' signatures, not of the whole module.
     mut bodies := u8[];
-    mut own := set_new(plan.starts.len() * 2 + 16);
-    for f in plan.starts.len() {
-        if plan.part_of[f] != k {
-            continue;
-        }
-        own_name := define_name_of(text, plan.starts[f]);
-        if own_name.len() != 0 {
-            set_add(&mut own, own_name);
-        }
-        mut he := plan.starts[f];
-        while (he < text.len()) && (text[he] != 10) {
-            he += 1;
-        }
+    lo := plan.part_fn_off[k];
+    hi := plan.part_fn_off[k + 1];
+    for idx in lo..hi {
+        f := plan.part_fn_idx[idx];
+        he := plan.head_ends[f];
         head := renamed(text[plan.starts[f]..he], &plan, suffix);
         bodies.append(hidden_define(head));
         if he < plan.ends[f] {
@@ -10828,149 +11054,120 @@ pub fn split_part<a, b, c>(text: &a [u8], plan: &b SplitPlan, k: u64, suffix: &c
         }
     }
     mut used := set_new(bodies.len() / 16 + 64);
-    note_names(&mut used, bodies);
+    mut used_names := u8[][];
+    note_names_list(&mut used, &mut used_names, bodies);
     // Non-LTO parallel compilation (`clang -O2 -c` + `ld.lld -r`) cannot inline across parts unless
     // small cross-part callees are visible in the caller's part. Emit referenced cross-part helpers
-    // up to 64 KB of lifted IR as `available_externally` (no emitted object symbol, zero duplicate
-    // definitions at link time); two passes let a small helper inline a small callee of its own.
-    mut avail := u64[];
-    for _ in plan.starts.len() {
-        avail.push(0);
-    }
+    // up to 8 KB of lifted IR (capped at 512 KiB total per part so a wide dispatcher cannot blow
+    // up a part) as `available_externally`; two passes let a helper inline a small callee of its own.
+    mut avail := set_new(64);
     mut avail_bodies := u8[];
     if inline_small {
+        mut scan_at: u64 = 0;
         for _ in 2 {
-            mut added := false;
-            for g in plan.starts.len() {
-                if (plan.part_of[g] == k) || (avail[g] != 0) {
+            scan_end := used_names.len();
+            if (scan_at >= scan_end) || (avail_bodies.len() >= 524288) {
+                break;
+            }
+            for ui in scan_at..scan_end {
+                if avail_bodies.len() >= 524288 {
+                    break;
+                }
+                gi := split_lookup_fn(&plan, used_names[ui], suffix);
+                if gi == 0 {
                     continue;
                 }
-                if (plan.ends[g] - plan.starts[g]) > 65536 {
+                g := gi - 1;
+                if plan.part_of[g] == k {
                     continue;
                 }
-                mut name := define_name_of(text, plan.starts[g]);
-                if set_has(&plan.internal, name) {
-                    name.push(46);
-                    name.append(suffix);
-                }
-                if !set_has(&used, name) {
+                if (plan.ends[g] - plan.starts[g]) > 8192 {
                     continue;
                 }
-                mut he := plan.starts[g];
-                while (he < text.len()) && (text[he] != 10) {
-                    he += 1;
+                if set_has(&avail, plan.fn_names[g]) {
+                    continue;
                 }
+                he := plan.head_ends[g];
                 raw_head := text[plan.starts[g]..he];
                 if !can_available_externally(raw_head) {
                     continue;
                 }
-                avail[g] = 1;
-                added = true;
+                set_add(&mut avail, plan.fn_names[g]);
                 head := renamed(raw_head, &plan, suffix);
                 mut fn_text := available_externally_define(head);
                 if he < plan.ends[g] {
                     renamed_into(&mut fn_text, text[he..plan.ends[g]], &plan, suffix);
                 }
-                note_names(&mut used, fn_text);
+                note_names_list(&mut used, &mut used_names, fn_text);
                 avail_bodies.append(fn_text);
             }
-            if !added {
-                break;
-            }
+            scan_at = scan_end;
         }
     }
     // A global kept because `bodies` names it (such as a vtable `@".V..."`) can itself reference
     // other symbols (slot functions, drop helpers), so close `used` over kept global initializers.
-    mut p_at: u64 = 0;
-    mut p_f: u64 = 0;
-    while p_at < text.len() {
-        if (p_f < plan.starts.len()) && (p_at == plan.starts[p_f]) {
-            p_at = plan.ends[p_f];
-            p_f += 1;
-            continue;
-        }
-        mut p_e := p_at;
-        while (p_e < text.len()) && (text[p_e] != 10) {
-            p_e += 1;
-        }
-        p_line := text[p_at..p_e];
-        if (p_line.len() != 0) && (p_line[0] == 64) {
-            p_name := line_name(p_line);
-            if (p_name.len() != 0) && set_has(&used, p_name) {
-                note_names(&mut used, p_line);
+    mut matched_globs := u64[];
+    mut ui: u64 = 0;
+    while ui < used_names.len() {
+        mut gl := set_get(&plan.glob_index, used_names[ui]);
+        while gl != 0 {
+            idx := gl - 1;
+            matched_globs.push(idx);
+            p_line := text[plan.glob_starts[idx]..plan.glob_ends[idx]];
+            if (p_line.len() != 0) && (p_line[0] == 64) {
+                note_names_list(&mut used, &mut used_names, p_line);
                 if plan.internals != 0 {
                     p_ren := renamed(p_line, &plan, suffix);
-                    note_names(&mut used, p_ren);
+                    note_names_list(&mut used, &mut used_names, p_ren);
                 }
             }
+            gl = plan.glob_next[idx];
         }
-        p_at = p_e + 1;
+        ui += 1;
+    }
+    mut m := u8[];
+    if (plan.always_has_at != 0) && (plan.internals != 0) {
+        renamed_into(&mut m, plan.always_text, &plan, suffix);
+    } else {
+        m.append(plan.always_text);
+    }
+    for i in matched_globs.len() {
+        idx := matched_globs[i];
+        renamed_into(&mut m, text[plan.glob_starts[idx]..plan.glob_ends[idx]], &plan, suffix);
+        m.push(10);
     }
     mut fn_used := u8[][];
-    mut m := u8[];
-    // The lines outside functions: those that name a global or declare a function are kept when the
-    // part uses that name; per-function grail_funcs metadata follows the function's part; the rest
-    // (target, attribute groups, comments) always.
-    mut at: u64 = 0;
-    mut f: u64 = 0;
-    while at < text.len() {
-        if (f < plan.starts.len()) && (at == plan.starts[f]) {
-            at = plan.ends[f];
-            f += 1;
-            continue;
-        }
-        mut e := at;
-        while (e < text.len()) && (text[e] != 10) {
-            e += 1;
-        }
-        line := text[at..e];
-        if starts(line, "@llvm.used =") {
-            at = e + 1;
-            continue;
-        }
-        name := line_name(line);
-        if starts(name, "grail.fn.") {
-            sym := sub(name, 9, name.len());
-            if set_has(&own, sym) {
-                renamed_into(&mut m, line, &plan, suffix);
-                m.push(10);
-                fn_used.push(name);
-            }
-            at = e + 1;
-            continue;
-        }
-        if starts(name, "grail.fnm.") {
-            sym := sub(name, 10, name.len());
-            if set_has(&own, sym) {
-                renamed_into(&mut m, line, &plan, suffix);
-                m.push(10);
-            }
-            at = e + 1;
-            continue;
-        }
-        if (name.len() == 0) || set_has(&used, name) {
-            renamed_into(&mut m, line, &plan, suffix);
+    for idx in lo..hi {
+        f := plan.part_fn_idx[idx];
+        sym := &plan.fn_names[f];
+        mut gl := set_get(&plan.gfn_index, sym);
+        while gl != 0 {
+            j := gl - 1;
+            renamed_into(&mut m, text[plan.gfn_starts[j]..plan.gfn_ends[j]], &plan, suffix);
             m.push(10);
+            fn_used.push(plan.gfn_names[j].copy());
+            gl = plan.gfn_next[j];
         }
-        at = e + 1;
+        mut ml := set_get(&plan.gfnm_index, sym);
+        while ml != 0 {
+            j := ml - 1;
+            renamed_into(&mut m, text[plan.gfnm_starts[j]..plan.gfnm_ends[j]], &plan, suffix);
+            m.push(10);
+            ml = plan.gfnm_next[j];
+        }
     }
-    for g in plan.starts.len() {
-        if (plan.part_of[g] == k) || (avail[g] != 0) {
+    mut declared := set_new(64);
+    for q in used_names.len() {
+        gi := split_lookup_fn(&plan, used_names[q], suffix);
+        if gi == 0 {
             continue;
         }
-        mut name := define_name_of(text, plan.starts[g]);
-        if set_has(&plan.internal, name) {
-            name.push(46);
-            name.append(suffix);
-        }
-        if !set_has(&used, name) {
+        g := gi - 1;
+        if (plan.part_of[g] == k) || set_has(&avail, plan.fn_names[g]) || set_has(&declared, plan.fn_names[g]) {
             continue;
         }
-        mut he := plan.starts[g];
-        while (he < text.len()) && (text[he] != 10) {
-            he += 1;
-        }
-        head := renamed(text[plan.starts[g]..he], &plan, suffix);
+        set_add(&mut declared, plan.fn_names[g]);
+        head := renamed(text[plan.starts[g]..plan.head_ends[g]], &plan, suffix);
         m.append(declare_of(head));
         m.push(10);
     }
@@ -10992,8 +11189,8 @@ pub fn split_part<a, b, c>(text: &a [u8], plan: &b SplitPlan, k: u64, suffix: &c
     }
     return m;
 }
-// Every `@"NAME"` and `@NAME` the text mentions.
-fn note_names<a, b>(used: &a mut Set, s: &b [u8]) {
+// Every `@"NAME"` and `@NAME` the text mentions, recording each unique name in `list` too.
+fn note_names_list<a, b, d>(used: &a mut Set, list: &d mut u8[][], s: &b [u8]) {
     mut i: u64 = 0;
     while i + 1 < s.len() {
         if s[i] == 64 {
@@ -11004,6 +11201,7 @@ fn note_names<a, b>(used: &a mut Set, s: &b [u8]) {
                 }
                 if !set_has(&used, s[i + 2..e]) {
                     set_add(&mut used, s[i + 2..e]);
+                    list.push(copy(s[i + 2..e]));
                 }
                 i = e;
                 continue;
@@ -11014,6 +11212,7 @@ fn note_names<a, b>(used: &a mut Set, s: &b [u8]) {
             }
             if (e > i + 1) && !set_has(&used, s[i + 1..e]) {
                 set_add(&mut used, s[i + 1..e]);
+                list.push(copy(s[i + 1..e]));
             }
             i = e;
             continue;

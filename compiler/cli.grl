@@ -1562,11 +1562,11 @@ fn sources_embed<a, b, d>(store: &d mut Cache, entry: &a [u8], modules: &b u8[][
 fn release_part<a>(object: &a [u8]) -> u8[] {
     return cat(object, ".s.o");
 }
-fn release_optimise<a, b>(assemble: &a u8[][], asm: &b [u8], object: &b [u8], emulation: &b [u8], pic: bool = false) -> u8[][][] {
+fn release_optimise<a, b>(assemble: &a u8[][], asm: &b [u8], object: &b [u8], emulation: &b [u8], pic: bool = false, lto_off: bool = false) -> u8[][][] {
     lifted := cat(asm, ".ll");
     optimised := cat(object, ".ll.o");
     native_part := release_part(object);
-    // `grail llvm-compile` runs `clang -O2` over the module cut in parts, in parallel.
+    // `grail llvm-compile` runs `clang` over the module cut in parts, in parallel.
     mut clang := u8[][host::exe_path(), copy("llvm-compile"), copy("--native"), native_part.copy(), lifted.copy(), copy(object), copy(emulation)];
     // Clang for the LLVM module, whatever assembled the native part (`grail asm` on Linux).
     clang.push(tool("GRAIL_ASSEMBLER", "clang"));
@@ -1588,10 +1588,12 @@ fn release_optimise<a, b>(assemble: &a u8[][], asm: &b [u8], object: &b [u8], em
         clang.push(copy("-fPIC"));
     }
     clang.push(copy("-c"));
-    // ThinLTO across units (docs/design/separate-compilation.md, "Release builds: ThinLTO across
-    // modules"): the parts are bitcode, and the unit object is one flat archive of the native part
-    // and every part (`L` takes the members of the parts' archive; lld reads no nested archives).
-    clang.push(copy("-flto=thin"));
+    // ThinLTO across units unless `--lto=off`: with ThinLTO the parts are bitcode in a flat
+    // archive; with `--lto=off` each part compiles directly to native ELF `-O2` and merges via
+    // `ld.lld -r`, skipping ThinLTO backend work at final link time.
+    if !lto_off {
+        clang.push(copy("-flto=thin"));
+    }
     return u8[][][clang];
 }
 fn compile_mode<a, b, d, e, g, k>(
@@ -1622,6 +1624,7 @@ fn compile_mode<a, b, d, e, g, k>(
     verbose_flag := ((flags / 524288) % 2 != 0) || progress_verbose();
     lib_shared := (flags / 1048576) % 2;
     lib_static := (flags / 2097152) % 2;
+    lto_off := (flags / 4194304) % 2 != 0;
     lib_kind: u64 = if lib_shared != 0 { 1 } else if lib_static != 0 { 2 } else { 0 };
     if (lib_shared != 0) && (lib_static != 0) {
         say("grail: --shared and --staticlib cannot be combined");
@@ -1833,7 +1836,7 @@ fn compile_mode<a, b, d, e, g, k>(
     };
     mut program := u8[];
     if cache != 0 {
-        id = cache_build_id(&mut store, &command, asm, emulation, &assemble);
+        id = cache_build_id(&mut store, &command, asm, emulation, &assemble, lto_off);
         program = cache_program_key(&mut store, &id, target, asm, lib_kind);
         // `--verify` asks for the interfaces to be checked against the sources, and `--check` asks for
         // the program to be checked at all: a build that skips the compiler run has to skip the
@@ -1887,7 +1890,8 @@ fn compile_mode<a, b, d, e, g, k>(
             &mut js,
             &env,
             progress_mode,
-            lib_kind
+            lib_kind,
+            lto_off
         );
         jobs::give_all(&mut js);
         if made.len() != 0 {
@@ -1946,7 +1950,7 @@ fn compile_mode<a, b, d, e, g, k>(
             &assemble
         );
     }
-    optimise := release_optimise(&assemble, asm, object, emulation, lib_kind != 0);
+    optimise := release_optimise(&assemble, asm, object, emulation, lib_kind != 0, lto_off);
     assemble.push(copy(asm));
     assemble.push(copy("-o"));
     if release != 0 {
@@ -2851,6 +2855,67 @@ fn reads_failed_exec<a, b>(exec_done: &a u64[], read_idxs: &b u64[]) -> bool {
     }
     return false;
 }
+// True once `name`'s finalized `.iface` (or `runtime.facts`) has been published atomically on disk,
+// allowing downstream modules to start compiling without waiting for backend optimisation/assembly.
+fn iface_published<a, b>(ifaces: &a [u8], name: &b [u8], read_by: bool) -> bool {
+    if eq(name, "runtime") {
+        return host::exists(path_join(ifaces, "runtime.facts")) != 0;
+    }
+    if !read_by {
+        return false;
+    }
+    return host::exists(path_join(ifaces, cat(name, ".iface"))) != 0;
+}
+// Max-heap by size (with lower-index tie-breaker) for LPT Step 2 (`llvm-compile` / assemble) order.
+fn size_better<a>(x: u64, y: u64, sizes: &a u64[]) -> bool {
+    if sizes[x] != sizes[y] {
+        return sizes[x] > sizes[y];
+    }
+    return x < y;
+}
+fn size_heap_push<a, b>(h: &a mut u64[], val: u64, sizes: &b u64[]) {
+    h.push(val);
+    mut i := h.len() - 1;
+    while i != 0 {
+        p := (i - 1) / 2;
+        if !size_better(h[i], h[p], sizes) {
+            break;
+        }
+        tmp := h[p];
+        h[p] = h[i];
+        h[i] = tmp;
+        i = p;
+    }
+    return;
+}
+fn size_heap_pop<a, b>(h: &a mut u64[], sizes: &b u64[]) -> u64 {
+    top := h[0];
+    last := h.pop()!;
+    if h.len() != 0 {
+        h[0] = last;
+        mut i: u64 = 0;
+        n := h.len();
+        while true {
+            l := i * 2 + 1;
+            if l >= n {
+                break;
+            }
+            mut best := l;
+            r := l + 1;
+            if (r < n) && size_better(h[r], h[l], sizes) {
+                best = r;
+            }
+            if !size_better(h[best], h[i], sizes) {
+                break;
+            }
+            tmp := h[i];
+            h[i] = h[best];
+            h[best] = tmp;
+            i = best;
+        }
+    }
+    return top;
+}
 // Min-heap of u64 indices (for deterministic `rec_q` recording order).
 fn min_heap_push<a>(h: &a mut u64[], val: u64) {
     h.push(val);
@@ -3019,15 +3084,12 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
         }
     }
     text := host::read_file(input);
-    mut wanted := text.len() / 4194304 + 1;
-    if thin {
-        // Smaller parts, so an edit to one function re-parses and re-optimises a small part (each
-        // part is stored by its text) and the link's backend re-runs only on that part. The count
-        // depends on the text alone, so the parts of an unchanged module are the same every build.
-        wanted = text.len() / 131072 + 1;
-        if 16 < wanted {
-            wanted = 16;
-        }
+    // Split by IR size alone (up to 16 normal buckets, plus any isolated giant functions) so both
+    // ThinLTO and `--lto=off` get fine-grained parallelism and stable per-part cache keys across
+    // single-function edits and varying `GRAIL_JOBS`.
+    mut wanted := text.len() / 131072 + 1;
+    if 16 < wanted {
+        wanted = 16;
     }
     mut cap := host::cpus();
     asked := host::env("GRAIL_JOBS");
@@ -3037,9 +3099,6 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
     if 32 < cap {
         cap = 32;
     }
-    if (cap < wanted) && !thin {
-        wanted = cap;
-    }
     mut js := jobs::open();
     mut running := wanted;
     if cap < running {
@@ -3048,9 +3107,6 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
     if 1 < running {
         granted := jobs::workers(&mut js, running);
         running = granted;
-        if !thin {
-            wanted = granted;
-        }
     }
     if running == 0 {
         running = 1;
@@ -3059,46 +3115,46 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
     mut cg_prog := progress_init(show_codegen, progress_verbose());
     input_base := basename(input);
     cg_start := host::now_ms();
+    // With ThinLTO (`-flto=thin`), PreLink `-O1` simplifies IR and keeps bitcode summaries compact
+    // so `ld.lld` runs full `-O2` once after cross-module importing instead of running full `-O2`
+    // twice; without ThinLTO (`--lto=off`), compile each part directly at `-O2`.
+    mut has_opt := false;
+    for c in clang.len() {
+        w := item(&clang, c);
+        if (w.len() >= 2) && (w[0] == 45) && (w[1] == 79) {
+            has_opt = true;
+        }
+    }
+    mut opt_flag := copy("-O2");
+    if thin {
+        opt_flag = copy("-O1");
+    }
     if (wanted < 2) && !thin {
         jobs::give_all(&mut js);
         mut run := u8[][];
         for c in clang.len() {
             run.push(item(&clang, c));
         }
-        run.push(copy("-O2"));
+        if !has_opt {
+            run.push(opt_flag.copy());
+        }
         run.push(copy(input));
         run.push(copy("-o"));
         single_start := host::now_ms();
         if cg_prog.enabled {
             progress_codegen_start(&mut cg_prog, 1, 1, input_base, 0);
         }
-        if !thin {
-            run.push(copy(output));
-            rc := host::command(run);
-            if rc != 0 {
-                return rc;
-            }
-            if !valid_part_object(read_if_present(output)) {
-                say("grail: clang -O2 produced an empty or invalid object file");
-                return 1;
-            }
-            if cg_prog.enabled {
-                mut ms: u64 = 0;
-                now := host::now_ms();
-                if single_start < now {
-                    ms = now - single_start;
-                }
-                progress_codegen_done(&mut cg_prog, 1, 1, input_base, ms);
-            }
-            return 0;
+        mut ll_out := copy(output);
+        if native.len() != 0 {
+            ll_out = cat(input, ".0.o");
         }
-        bitcode := cat(input, ".bc");
-        run.push(bitcode.copy());
-        if host::command(run) != 0 {
-            return 1;
+        run.push(ll_out.copy());
+        rc := host::command(run);
+        if rc != 0 {
+            return rc;
         }
-        if !valid_part_object(read_if_present(bitcode)) {
-            say("grail: clang -O2 produced an empty or invalid bitcode object");
+        if !valid_part_object(read_if_present(ll_out)) {
+            say("grail: clang -O2 produced an empty or invalid object file");
             return 1;
         }
         if cg_prog.enabled {
@@ -3109,9 +3165,51 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
             }
             progress_codegen_done(&mut cg_prog, 1, 1, input_base, ms);
         }
-        return thin_archive(output, &u8[][bitcode]);
+        if native.len() == 0 {
+            return 0;
+        }
+        if !valid_part_object(read_if_present(native)) {
+            say("grail: refusing to merge an empty or invalid native part object");
+            return 1;
+        }
+        mut merge := u8[][
+            tool("GRAIL_LINKER", "ld.lld"),
+            copy("-m"),
+            copy(emulation),
+            copy("-r"),
+            native.copy(),
+            ll_out.copy(),
+            copy("-o"),
+            copy(output)
+        ];
+        mrc := host::command(merge);
+        if (mrc == 0) && !valid_part_object(read_if_present(output)) {
+            say("grail: relocatable link produced an empty or invalid object");
+            return 1;
+        }
+        return mrc;
     }
     plan := llvm::split_plan(text, wanted);
+    // Schedule parts largest-first (LPT) so isolated giant functions and the heaviest buckets launch
+    // immediately at t=0, while recording object paths in canonical `0..plan.count` order for a
+    // deterministic archive or relocatable link.
+    mut order := u64[];
+    for k in plan.count {
+        if (plan.starts.len() == 0) || (plan.part_fn_off[k] < plan.part_fn_off[k + 1]) {
+            order.push(k);
+        }
+    }
+    if order.len() == 0 {
+        order.push(0);
+    }
+    for i in 1..order.len() {
+        mut j := i;
+        while (j > 0) && (plan.part_sizes[order[j]] > plan.part_sizes[order[j - 1]]) {
+            order.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    total_parts := order.len();
     // Unique to this unit's module: internal functions keep their own names in every part of it.
     suffix := cat("u", decimal(xxhash::hash64(input, 0)));
     mut pids := u64[];
@@ -3126,26 +3224,31 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
     mut held: u64 = 0;
     budget := memory_budget();
     mut bad := 0;
-    mut objects := u8[][];
-    if native.len() != 0 {
-        objects.push(native.copy());
+    mut part_objects := u8[][];
+    for _ in plan.count {
+        part_objects.push(u8[]);
     }
     mut compiled := u8[][];
     mut destinations := u8[][];
     parts_store := path_join(cache_base(), "llvm-parts");
     cache_mkdirs(parts_store);
-    for k in plan.count {
+    for oi in total_parts {
+        k := order[oi];
         mut name := copy(input);
         push_bytes(&mut name, ".");
         push_bytes(&mut name, decimal(k));
         part := cat(name, ".ll");
         object := cat(name, ".o");
         part_text := llvm::split_part(text, &plan, k, suffix, !thin);
-        // A part's object is stored under the digest of its text and the compile command, so a
-        // rebuild after an edit compiles only the parts whose functions changed.
+        // A part's object is stored under the digest of its text and the compile command (including
+        // opt_flag), so a rebuild after an edit compiles only the parts whose functions changed.
         mut keyed := u8[];
         for c in clang.len() {
             push_bytes(&mut keyed, item(&clang, c));
+            keyed.push(0);
+        }
+        if !has_opt {
+            push_bytes(&mut keyed, opt_flag);
             keyed.push(0);
         }
         push_bytes(&mut keyed, part_text);
@@ -3156,7 +3259,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
             pbytes := read_if_present(stored);
             psha := read_if_present(stored_sha);
             if valid_part_object(pbytes) && (psha.len() == 64) && eq(store_hash(pbytes), psha) {
-                objects.push(stored);
+                part_objects[k] = stored;
                 part_cached += 1;
                 continue;
             }
@@ -3173,7 +3276,9 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
         for c in clang.len() {
             run.push(item(&clang, c));
         }
-        run.push(copy("-O2"));
+        if !has_opt {
+            run.push(opt_flag.copy());
+        }
         run.push(part.copy());
         run.push(copy("-o"));
         run.push(object.copy());
@@ -3208,7 +3313,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
                         if part_starts[j] < now {
                             ms = now - part_starts[j];
                         }
-                        progress_codegen_done(&mut cg_prog, part_cached + part_done, plan.count, input_base, ms);
+                        progress_codegen_done(&mut cg_prog, part_cached + part_done, total_parts, input_base, ms);
                     }
                     reaped = true;
                 } else if host::ready(pipes[j], 0) == 1 {
@@ -3228,7 +3333,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
                             if part_starts[j] < now {
                                 ms = now - part_starts[j];
                             }
-                            progress_codegen_done(&mut cg_prog, part_cached + part_done, plan.count, input_base, ms);
+                            progress_codegen_done(&mut cg_prog, part_cached + part_done, total_parts, input_base, ms);
                         }
                         reaped = true;
                     }
@@ -3242,7 +3347,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
         if cg_prog.enabled {
             started_now := part_cached + part_started;
             done_now := part_cached + part_done;
-            progress_codegen_start(&mut cg_prog, started_now, plan.count, input_base, done_now);
+            progress_codegen_start(&mut cg_prog, started_now, total_parts, input_base, done_now);
         }
         held += need;
         needs.push(need);
@@ -3264,7 +3369,16 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
         }
         alive.push(1);
         live_count += 1;
-        objects.push(object);
+        part_objects[k] = object;
+    }
+    mut objects := u8[][];
+    if native.len() != 0 {
+        objects.push(native.copy());
+    }
+    for k in plan.count {
+        if part_objects[k].len() != 0 {
+            objects.push(part_objects[k].copy());
+        }
     }
     while live_count > 0 {
         mut reaped := false;
@@ -3292,7 +3406,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
                     if part_starts[j] < now {
                         ms = now - part_starts[j];
                     }
-                    progress_codegen_done(&mut cg_prog, part_cached + part_done, plan.count, input_base, ms);
+                    progress_codegen_done(&mut cg_prog, part_cached + part_done, total_parts, input_base, ms);
                 }
                 reaped = true;
             } else if host::ready(pipes[j], 0) == 1 {
@@ -3311,7 +3425,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
                         if part_starts[j] < now {
                             ms = now - part_starts[j];
                         }
-                        progress_codegen_done(&mut cg_prog, part_cached + part_done, plan.count, input_base, ms);
+                        progress_codegen_done(&mut cg_prog, part_cached + part_done, total_parts, input_base, ms);
                     }
                     reaped = true;
                 }
@@ -3327,7 +3441,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
         say("grail: clang -O2 failed on a part of the LLVM module");
         return 1;
     }
-    if cg_prog.enabled && (plan.count > 1) {
+    if cg_prog.enabled && (total_parts > 1) {
         mut cg_ms: u64 = 0;
         now := host::now_ms();
         if cg_start < now {
@@ -3522,7 +3636,7 @@ fn active_module_names<a, b>(groups: &a ModuleGroup[], state: &b u64[]) -> u8[] 
     mut out := u8[];
     mut first := true;
     for g in groups.len() {
-        if state[g] == 1 {
+        if (state[g] == 1) || (state[g] == 6) {
             if !first {
                 push_bytes(&mut out, ", ");
             }
@@ -3536,7 +3650,7 @@ fn active_module_names_timed<a, b, c>(groups: &a ModuleGroup[], state: &b u64[],
     mut out := u8[];
     mut first := true;
     for g in groups.len() {
-        if state[g] == 1 {
+        if (state[g] == 1) || (state[g] == 6) {
             if !first {
                 push_bytes(&mut out, ", ");
             }
@@ -3568,7 +3682,8 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     js: &jb mut jobs::Jobs,
     env: &ev u8[][],
     progress_mode: u64 = 0,
-    lib_kind: u64 = 0
+    lib_kind: u64 = 0,
+    lto_off: bool = false
 ) -> u64 {
     compiler := item(&command, 0);
     mut flags := u8[][];
@@ -3626,13 +3741,22 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     mut link := u8[][];
     mut exports := u8[][];
     mut built := 0;
-    // What each module's run is doing. Execution completion (`exec_done`) is decoupled from
-    // deterministic recording (`groups[g].done` via `rec_q`), so any completed module immediately
-    // unlocks its downstream dependents with zero head-of-line blocking, while objects, link inputs,
-    // diagnostics, and cache reports are still recorded in exact deterministic topological order.
-    //   state: 0 not started, 1 running, 2 restored from store, 3 ended, 4 skipped (dep failed).
+    // Pipelined `.iface`-first, HOL-free scheduling:
+    // - Downstream modules unblock in O(deg) via `iface_rem` as soon as every upstream dependency's
+    //   finalized `.iface` (or `runtime.facts`) is atomically on disk (or restored from cache),
+    //   without waiting for upstream backend optimisation, assembly, or `clang -O2`.
+    // - Multi-step units (release `llvm-compile` or external assembler) separate Step 1 (`compile`,
+    //   producing `.iface` + `.s.ll`) from Step 2 (backend `llvm-compile`/assemble, producing `.o`).
+    //   Step 1 gets priority in critical-path / LPT order (`ready_q` / `spawn_q`) to unlock the DAG
+    //   early, while Step 2 launches largest-first (LPT) via `step2_q`.
+    // - Execution completion is decoupled from deterministic topological recording (`rec_q` / `rec_rem`),
+    //   eliminating head-of-line blocking while preserving deterministic output, objects, and link order.
+    //   state: 0 not started, 1 step 1 running, 2 restored from store, 3 ended (waiting to record),
+    //          4 skipped (`--check` dep failed), 5 step 1 done & `.iface` ready (queued for step 2),
+    //          6 step 2 running.
     gcount := groups.len();
     mut state := u64[];
+    mut iface_ready := u64[];
     mut pids := u64[];
     mut pipes := u64[];
     mut keys := u8[][];
@@ -3643,8 +3767,11 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     mut has_iface := u64[];
     mut iface_hashes := u8[][];
     mut facts_hashes := u8[][];
+    mut step2_cmds := u8[][][];
+    mut step2_sizes := u64[];
     for g in gcount {
         state.push(0);
+        iface_ready.push(0);
         pids.push(0);
         pipes.push(0);
         keys.push(u8[]);
@@ -3655,6 +3782,8 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
         has_iface.push(0);
         iface_hashes.push(u8[]);
         facts_hashes.push(u8[]);
+        step2_cmds.push(u8[][]);
+        step2_sizes.push(0);
     }
     // Pre-resolve the static module DAG once in O(G + E) using an O(1) name hash table.
     gslots := group_table_build(&groups);
@@ -3903,16 +4032,17 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
         unit_embed_digests.push(edigests);
         unit_embed_sizes.push(esizes);
     }
-    // O(1) dependency countdowns and heaps for execution (`ready_q` / `spawn_q`) and deterministic
-    // recording (`rec_q`).
-    mut exec_rem := u64[];
+    // O(1) dependency countdowns and heaps for `.iface`-first Step 1 (`iface_rem` / `ready_q` /
+    // `spawn_q`), LPT Step 2 (`step2_q`), and deterministic topological recording (`rec_rem` / `rec_q`).
+    mut iface_rem := u64[];
     mut rec_rem := u64[];
     mut ready_q := u64[];
     mut spawn_q := u64[];
+    mut step2_q := u64[];
     mut rec_q := u64[];
     for g in gcount {
         dlen := deps[g].len();
-        exec_rem.push(dlen);
+        iface_rem.push(dlen);
         rec_rem.push(dlen);
         if dlen == 0 {
             prio_heap_push(&mut ready_q, g, &cp_work, &height, &src_sizes);
@@ -3941,11 +4071,13 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             }
         }
     }
-    // Main scheduling loop: resolve ready cache hits / skips immediately, launch misses in
-    // critical-path LPT order, drain finished modules in deterministic `rec_q` order, and poll
-    // running workers without HOL blocking.
+    inproc := !checking && (prefix.len() >= 2) && eq(item(&prefix, 1), "asm");
+    // Main scheduling loop: resolve interface-ready cache hits / skips immediately, launch Step 1
+    // misses in critical-path LPT order (priority over Step 2 to unlock the DAG early), launch
+    // queued Step 2 jobs largest-first (LPT), drain finished modules in deterministic `rec_q` order,
+    // and poll active workers for early atomic `.iface` publication and completion without HOL blocking.
     while built < gcount {
-        // Stage A: drain all execution-ready modules (resolves cache hits and check skips in a
+        // Stage A: drain all interface-ready modules (resolves cache hits and check skips in a
         // single cascade without blocking on jobserver tokens, queueing misses into `spawn_q`).
         while (ready_q.len() != 0) && (checking || !build_failed) {
             g := prio_heap_pop(&mut ready_q, &cp_work, &height, &src_sizes);
@@ -3960,8 +4092,8 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 exec_done[g] = 2;
                 for r in rdeps[g].len() {
                     c := rdeps[g][r];
-                    exec_rem[c] -= 1;
-                    if exec_rem[c] == 0 {
+                    iface_rem[c] -= 1;
+                    if iface_rem[c] == 0 {
                         prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
                     }
                 }
@@ -3994,6 +4126,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 }
                 if hit {
                     state[g] = 2;
+                    iface_ready[g] = 1;
                     cached_count += 1;
                     if prog.enabled {
                         done_now := cached_count + finished_compiles + skipped_count;
@@ -4007,8 +4140,8 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     exec_done[g] = 1;
                     for r in rdeps[g].len() {
                         c := rdeps[g][r];
-                        exec_rem[c] -= 1;
-                        if exec_rem[c] == 0 {
+                        iface_rem[c] -= 1;
+                        if iface_rem[c] == 0 {
                             prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
                         }
                     }
@@ -4017,7 +4150,9 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             }
             prio_heap_push(&mut spawn_q, g, &cp_work, &height, &src_sizes);
         }
-        // Stage B: launch ready misses in critical-path / LPT order while jobserver slots are free.
+        // Stage B1: launch Step 1 (`compile`) misses in critical-path / LPT order while jobserver
+        // slots are free. Step 1 gets priority over Step 2 so all `.iface` files publish rapidly
+        // and unblock heavy downstream modules (such as `main`) right at the start of the build.
         while (spawn_q.len() != 0) && (checking || !build_failed) {
             if (running != 0) && !jobs::take(&mut js) {
                 break;
@@ -4030,9 +4165,6 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 read_by = true;
             }
             emits := !checking || read_by;
-            // One process, two steps: this module's code alone, global so the link can bind it,
-            // read against the interfaces of the modules it uses; then the assembler.
-            mut run := u8[][compiler.copy(), copy("unit-build")];
             mut compile := u8[][compiler.copy()];
             for f in flags.len() {
                 fl := item(&flags, f);
@@ -4060,14 +4192,19 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 compile.push(ifaces.copy());
             }
             compile.push(copy("--separate"));
-            // Skip per-function codegen cache on units that use `@embed` so an asset edit cannot
-            // replay stale embedded rodata from an unchanged function body.
-            if (cache != 0) && (release == 0) && (unit_has_embed[g] == 0) && !eq(host::env("GRAIL_FN_CACHE"), "0") {
+            // `GRAIL_FN_CACHE=0` turns the per-function layer off and leaves the module store on:
+            // enabled for both native and `--release` (separate `-llvm` pack suffix keeps packs
+            // disjoint), while skipping units that use `@embed` so an asset edit cannot replay
+            // stale embedded rodata from an unchanged function body.
+            if (cache != 0) && (unit_has_embed[g] == 0) && !eq(host::env("GRAIL_FN_CACHE"), "0") {
                 compile.push(copy("--fn-cache"));
                 compile.push(fn_store(store.root));
                 compile.push(copy("--fn-cache-id"));
                 compile.push(id.compiler.copy());
                 mut pack_id := copy(target);
+                if release != 0 {
+                    push_bytes(&mut pack_id, "-llvm");
+                }
                 if lib_kind != 0 {
                     push_bytes(&mut pack_id, "-pic");
                 }
@@ -4086,10 +4223,10 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             if !eq(name, entry_name) {
                 compile.push(copy("--no-entry"));
             }
-            inproc := !checking && (prefix.len() >= 2) && eq(item(&prefix, 1), "asm");
             if inproc {
                 compile.push(copy("--object"));
                 if release != 0 {
+                    // The native part; llvm-compile puts it in the unit's archive or merges it.
                     compile.push(release_part(cat(stem, ".o")));
                 } else {
                     compile.push(cat(stem, ".o"));
@@ -4099,47 +4236,55 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             for f in groups[g].files.len() {
                 compile.push(groups[g].files[f].copy());
             }
-            if checking || (inproc && (release == 0)) {
-                run = u8[][];
-                for k in compile.len() {
-                    run.push(compile[k].copy());
-                }
-            } else {
-                run.push(decimal(compile.len()));
-                for k in compile.len() {
-                    run.push(compile[k].copy());
-                }
+            // Build Step 2 command for multi-step units (release `llvm-compile` or external asm).
+            mut s2 := u8[][];
+            if !checking && !(inproc && (release == 0)) {
                 unit_object := cat(stem, ".o");
                 if inproc && (release != 0) {
-                    steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0);
-                    for q in steps.len() {
-                        run.push(decimal(steps[q].len()));
-                        for w in steps[q].len() {
-                            run.push(item(&steps[q], w));
+                    steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0, lto_off);
+                    if steps.len() == 1 {
+                        for w in steps[0].len() {
+                            s2.push(item(&steps[0], w));
+                        }
+                    } else if steps.len() > 1 {
+                        s2.push(compiler.copy());
+                        s2.push(copy("unit-build"));
+                        for q in steps.len() {
+                            s2.push(decimal(steps[q].len()));
+                            for w in steps[q].len() {
+                                s2.push(item(&steps[q], w));
+                            }
                         }
                     }
-                }
-                if !inproc {
-                    run.push(decimal(prefix.len() + 3));
-                    for k in prefix.len() {
-                        run.push(item(&prefix, k));
-                    }
-                    run.push(cat(stem, ".s"));
-                    run.push(copy("-o"));
+                } else if !inproc {
                     if release != 0 {
-                        run.push(release_part(unit_object));
-                        steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0);
+                        s2.push(compiler.copy());
+                        s2.push(copy("unit-build"));
+                        s2.push(decimal(prefix.len() + 3));
+                        for k in prefix.len() {
+                            s2.push(item(&prefix, k));
+                        }
+                        s2.push(cat(stem, ".s"));
+                        s2.push(copy("-o"));
+                        s2.push(release_part(unit_object));
+                        steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0, lto_off);
                         for q in steps.len() {
-                            run.push(decimal(steps[q].len()));
+                            s2.push(decimal(steps[q].len()));
                             for w in steps[q].len() {
-                                run.push(item(&steps[q], w));
+                                s2.push(item(&steps[q], w));
                             }
                         }
                     } else {
-                        run.push(unit_object.copy());
+                        for k in prefix.len() {
+                            s2.push(item(&prefix, k));
+                        }
+                        s2.push(cat(stem, ".s"));
+                        s2.push(copy("-o"));
+                        s2.push(unit_object.copy());
                     }
                 }
             }
+            step2_cmds[g] = s2;
             pair := host::pipe();
             mut child_env := u8[][];
             for k in env.len() {
@@ -4150,7 +4295,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             }
             child_env.push(copy("GRAIL_PROGRESS_CHILD=1"));
             starts[g] = host::now_ms();
-            pid := host::spawn(run, child_env, pair[1], pair[1]);
+            pid := host::spawn(compile, child_env, pair[1], pair[1]);
             host::close(pair[1]);
             if 9223372036854775807 < pid {
                 host::close(pair[0]);
@@ -4174,10 +4319,49 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 progress_module_start(&mut prog, checking, started_now, total, name, done_now, active);
             }
         }
+        // Stage B2: launch queued Step 2 (`llvm-compile` / assemble) jobs largest-first (LPT) so
+        // heavy modules like `main` begin `clang` optimization immediately while smaller modules
+        // pack around them.
+        while (step2_q.len() != 0) && !build_failed {
+            if state[step2_q[0]] != 5 {
+                size_heap_pop(&mut step2_q, &step2_sizes);
+                continue;
+            }
+            if (running != 0) && !jobs::take(&mut js) {
+                break;
+            }
+            best := size_heap_pop(&mut step2_q, &step2_sizes);
+            pair := host::pipe();
+            mut child_env := u8[][];
+            for k in env.len() {
+                child_env.push(item(&env, k));
+            }
+            if self_pid.len() != 0 {
+                child_env.push(cat("GRAIL_PARENT=", self_pid));
+            }
+            child_env.push(copy("GRAIL_PROGRESS_CHILD=1"));
+            mut s2_run := u8[][];
+            for k in step2_cmds[best].len() {
+                s2_run.push(item(&step2_cmds[best], k));
+            }
+            pid := host::spawn(s2_run, child_env, pair[1], pair[1]);
+            host::close(pair[1]);
+            if 9223372036854775807 < pid {
+                host::close(pair[0]);
+                progress_bar_clear(&mut prog);
+                say("grail: could not start backend compilation for a module");
+                return 1;
+            }
+            state[best] = 6;
+            pids[best] = pid;
+            pipes[best] = pair[0];
+            active_running.push(best);
+            running += 1;
+        }
         // Stage C: drain every completed module ready in deterministic `rec_q` order.
         while rec_q.len() != 0 {
             pick := rec_q[0];
-            if (state[pick] == 0) || (state[pick] == 1) {
+            if (state[pick] == 0) || (state[pick] == 1) || (state[pick] == 5) || (state[pick] == 6) {
                 break;
             }
             min_heap_pop(&mut rec_q);
@@ -4327,10 +4511,17 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             );
             return 1;
         }
-        // In a non-check build where a module already failed and the next deterministic `pick`
-        // was never started, print the first failed module's output, reap running children, and fail.
-        if !checking && build_failed && (state[rec_q[0]] == 0) {
+        // In a non-check build where a module already failed (possibly ahead of `rec_q[0]` via
+        // pipelining) and the next deterministic `pick` is not running, drain all running workers,
+        // print the first failed module's diagnostics, and abort cleanly without linking.
+        if !checking && build_failed && ((state[rec_q[0]] == 0) || (state[rec_q[0]] == 5)) {
             progress_bar_clear(&mut prog);
+            for ai in active_running.len() {
+                ag := active_running[ai];
+                host::close(pipes[ag]);
+                host::wait(pids[ag]);
+                state[ag] = 3;
+            }
             for fg in gcount {
                 if (state[fg] == 3) && (statuses[fg] != 0) {
                     said := (&mut outputs[fg]).replace(u8[]);
@@ -4340,17 +4531,13 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     break;
                 }
             }
-            for ai in active_running.len() {
-                ag := active_running[ai];
-                host::close(pipes[ag]);
-                host::wait(pids[ag]);
-            }
             return 1;
         }
-        // Stage D: poll active running workers; any worker that finishes immediately unlocks its
-        // dependents into `ready_q` and returns to Stage A/B without waiting on `rec_q[0]`.
+        // Stage D: poll active running workers for early atomic `.iface` publication and completion;
+        // any worker that publishes its `.iface` or completes immediately unlocks its dependents into
+        // `ready_q` via `rdeps` in O(deg) and returns to Stage A/B without waiting on `rec_q[0]`.
         if running == 0 {
-            if (ready_q.len() != 0) || (spawn_q.len() != 0) {
+            if (ready_q.len() != 0) || (spawn_q.len() != 0) || ((step2_q.len() != 0) && !build_failed) {
                 continue;
             }
             progress_bar_clear(&mut prog);
@@ -4358,15 +4545,34 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             return 1;
         }
         mut focus := active_running[0];
-        if state[rec_q[0]] == 1 {
+        if (state[rec_q[0]] == 1) || (state[rec_q[0]] == 6) {
             focus = rec_q[0];
         }
         mut reaped := false;
-        while !reaped {
+        mut unblocked := false;
+        while !reaped && !unblocked {
             mut activity := false;
             mut ai: u64 = 0;
             while ai < active_running.len() {
                 g := active_running[ai];
+                // Poll for early atomic `.iface` (or `runtime.facts`) publication during Step 1
+                // so downstream modules unblock before backend optimisation, `.s.ll` write, and
+                // `asm_x86` finish.
+                if !checking && (state[g] == 1) && (iface_ready[g] == 0) {
+                    if iface_published(ifaces, groups[g].name, read_bys[g] != 0) {
+                        iface_ready[g] = 1;
+                        record_unit_surfaces(&mut store, &groups, ifaces, g, cache != 0, &mut has_iface, &mut iface_hashes, &mut facts_hashes);
+                        for r in rdeps[g].len() {
+                            c := rdeps[g][r];
+                            iface_rem[c] -= 1;
+                            if iface_rem[c] == 0 {
+                                prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
+                            }
+                        }
+                        unblocked = true;
+                        activity = true;
+                    }
+                }
                 if host::ready(pipes[g], 0) != 1 {
                     ai += 1;
                     continue;
@@ -4380,76 +4586,107 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     ai += 1;
                 } else {
                     host::close(pipes[g]);
-                    statuses[g] = host::wait(pids[g]);
-                    state[g] = 3;
+                    st := host::wait(pids[g]);
                     last_ag := active_running.pop()!;
                     if ai < active_running.len() {
                         active_running[ai] = last_ag;
                     }
                     running -= 1;
                     jobs::give(&mut js);
-                    finished_compiles += 1;
-                    if prog.enabled {
-                        mut ms: u64 = 0;
-                        now := host::now_ms();
-                        if starts[g] < now {
-                            ms = now - starts[g];
-                        }
-                        done_now := cached_count + finished_compiles + skipped_count;
-                        if statuses[g] != 0 {
-                            progress_module_failed(&mut prog, groups[g].name, ms);
-                            if checking && prog.tty && (running > 0) {
-                                active := active_module_names(&groups, &state);
-                                progress_bar_draw(&mut prog, "Checking", done_now, total, active);
-                            }
-                        } else if prog.verbose {
-                            mut active := u8[];
-                            if prog.tty {
-                                active = active_module_names_timed(&groups, &state, &starts, now);
-                            }
-                            progress_module_done(&mut prog, checking, done_now, total, groups[g].name, ms, active);
-                        } else if prog.tty {
-                            active := active_module_names_timed(&groups, &state, &starts, now);
-                            mut dur := copy("in ");
-                            push_bytes(&mut dur, format_duration(ms));
-                            if checking {
-                                progress_emit_step(&mut prog, "Checked", 4, "", groups[g].name, dur, "Checking", done_now, total, active);
-                            } else {
-                                progress_emit_step(&mut prog, "Compiled", 4, "", groups[g].name, dur, "Building", done_now, total, active);
+                    if (state[g] == 1) && (st == 0) && (step2_cmds[g].len() != 0) {
+                        // Step 1 succeeded: `.iface` (with facts & LLVM sigs) is finalized on
+                        // disk! Unblock downstream modules immediately (if not already unblocked
+                        // by early polling) and queue Step 2 in LPT size order.
+                        if iface_ready[g] == 0 {
+                            iface_ready[g] = 1;
+                            record_unit_surfaces(&mut store, &groups, ifaces, g, cache != 0, &mut has_iface, &mut iface_hashes, &mut facts_hashes);
+                            for r in rdeps[g].len() {
+                                c := rdeps[g][r];
+                                iface_rem[c] -= 1;
+                                if iface_rem[c] == 0 {
+                                    prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
+                                }
                             }
                         }
-                    }
-                    // Immediately unlock dependents of any completed module (eliminates HOL blocking).
-                    if statuses[g] == 0 {
-                        record_unit_surfaces(&mut store, &groups, ifaces, g, cache != 0, &mut has_iface, &mut iface_hashes, &mut facts_hashes);
-                        exec_done[g] = 1;
-                        for r in rdeps[g].len() {
-                            c := rdeps[g][r];
-                            exec_rem[c] -= 1;
-                            if exec_rem[c] == 0 {
-                                prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
-                            }
+                        stem_g := path_join(dir, groups[g].name);
+                        if release != 0 {
+                            step2_sizes[g] = file_size_follow(cat(stem_g, ".s.ll"));
+                        } else {
+                            step2_sizes[g] = file_size_follow(cat(stem_g, ".s"));
                         }
-                    } else if checking {
-                        exec_done[g] = 2;
-                        for r in rdeps[g].len() {
-                            c := rdeps[g][r];
-                            exec_rem[c] -= 1;
-                            if exec_rem[c] == 0 {
-                                prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
-                            }
-                        }
+                        state[g] = 5;
+                        size_heap_push(&mut step2_q, g, &step2_sizes);
+                        reaped = true;
+                        activity = true;
                     } else {
-                        build_failed = true;
+                        statuses[g] = st;
+                        state[g] = 3;
+                        finished_compiles += 1;
+                        if prog.enabled {
+                            mut ms: u64 = 0;
+                            now := host::now_ms();
+                            if starts[g] < now {
+                                ms = now - starts[g];
+                            }
+                            done_now := cached_count + finished_compiles + skipped_count;
+                            if statuses[g] != 0 {
+                                progress_module_failed(&mut prog, groups[g].name, ms);
+                                if checking && prog.tty && (running > 0) {
+                                    active := active_module_names(&groups, &state);
+                                    progress_bar_draw(&mut prog, "Checking", done_now, total, active);
+                                }
+                            } else if prog.verbose {
+                                mut active := u8[];
+                                if prog.tty {
+                                    active = active_module_names_timed(&groups, &state, &starts, now);
+                                }
+                                progress_module_done(&mut prog, checking, done_now, total, groups[g].name, ms, active);
+                            } else if prog.tty {
+                                active := active_module_names_timed(&groups, &state, &starts, now);
+                                mut dur := copy("in ");
+                                push_bytes(&mut dur, format_duration(ms));
+                                if checking {
+                                    progress_emit_step(&mut prog, "Checked", 4, "", groups[g].name, dur, "Checking", done_now, total, active);
+                                } else {
+                                    progress_emit_step(&mut prog, "Compiled", 4, "", groups[g].name, dur, "Building", done_now, total, active);
+                                }
+                            }
+                        }
+                        // Immediately unlock dependents of any completed module (eliminates HOL blocking).
+                        if st == 0 {
+                            exec_done[g] = 1;
+                            if iface_ready[g] == 0 {
+                                iface_ready[g] = 1;
+                                record_unit_surfaces(&mut store, &groups, ifaces, g, cache != 0, &mut has_iface, &mut iface_hashes, &mut facts_hashes);
+                                for r in rdeps[g].len() {
+                                    c := rdeps[g][r];
+                                    iface_rem[c] -= 1;
+                                    if iface_rem[c] == 0 {
+                                        prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
+                                    }
+                                }
+                            }
+                        } else if checking {
+                            exec_done[g] = 2;
+                            for r in rdeps[g].len() {
+                                c := rdeps[g][r];
+                                iface_rem[c] -= 1;
+                                if iface_rem[c] == 0 {
+                                    prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
+                                }
+                            }
+                        } else {
+                            build_failed = true;
+                        }
+                        reaped = true;
+                        activity = true;
                     }
-                    reaped = true;
-                    activity = true;
                 }
             }
-            if !reaped && !activity {
-                mut wait_ms: u64 = 20;
+            if !reaped && !unblocked && !activity {
+                mut wait_ms: u64 = 10;
                 if running == 1 {
-                    wait_ms = 100;
+                    wait_ms = 20;
                 }
                 host::ready(pipes[focus], wait_ms);
                 if prog.enabled && prog.tty && (running > 0) {
@@ -7205,7 +7442,8 @@ fn cache_build_id<a, b, d, e, g>(
     argv: &b u8[][],
     asm: &d [u8],
     emulation: &e [u8],
-    assemble: &g u8[][]
+    assemble: &g u8[][],
+    lto_off: bool = false
 ) -> BuildId {
     mut id := BuildId {
         flags: u8[],
@@ -7219,6 +7457,9 @@ fn cache_build_id<a, b, d, e, g>(
     };
     mut flagbuf := u8[];
     push_bytes(&mut flagbuf, "grail-cache-flags 1\n");
+    if lto_off {
+        push_bytes(&mut flagbuf, "lto=off\n");
+    }
     mut i: u64 = 1;
     while i < argv.len() {
         a := item(&argv, i);
@@ -7709,7 +7950,9 @@ struct Options {
     verbose: u64,
     contracts: u64,
     shared: u64,
-    staticlib: u64
+    staticlib: u64,
+    // 0 default (thin), 1 `--lto=thin`, 2 `--lto=off`.
+    lto: u64
 }
 // The code-generation flag vector, in one place: it is what the compiler is told, and what the build
 // cache keys on. Bit 0 check only, 1 debug, 2 deny ambient host, 3 split, 4/5 overflow, 6 cache,
@@ -7760,6 +8003,8 @@ fn flag_bits<a>(o: &a Options, check_only: bool = false) -> u64 {
         * 1048576
         + o.staticlib
         * 2097152
+        + (o.lto == 2).u64()
+        * 4194304
         // A release build wraps by default; `--overflow=` on the command line still decides.
         + ((o.release != 0) && (o.overflow == 0)).u64()
         * 16;
@@ -7881,6 +8126,8 @@ const F_CONTRACTS_ASSUME: u64 = 48;
 const F_CONTRACTS_OFF: u64 = 49;
 const F_SHARED: u64 = 50;
 const F_STATICLIB: u64 = 51;
+const F_LTO_THIN: u64 = 52;
+const F_LTO_OFF: u64 = 53;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -7926,7 +8173,9 @@ fn flag_table() -> Flag[] {
         Flag { word: copy("--verbose"), kind: FLAG_SWITCH, field: F_VERBOSE },
         Flag { word: copy("--contracts=check"), kind: FLAG_SWITCH, field: F_CONTRACTS_CHECK },
         Flag { word: copy("--contracts=assume"), kind: FLAG_SWITCH, field: F_CONTRACTS_ASSUME },
-        Flag { word: copy("--contracts=off"), kind: FLAG_SWITCH, field: F_CONTRACTS_OFF }
+        Flag { word: copy("--contracts=off"), kind: FLAG_SWITCH, field: F_CONTRACTS_OFF },
+        Flag { word: copy("--lto=thin"), kind: FLAG_SWITCH, field: F_LTO_THIN },
+        Flag { word: copy("--lto=off"), kind: FLAG_SWITCH, field: F_LTO_OFF }
     ];
 }
 // The row for `word`, or `table.len()` when no row has it: a sentinel rather than an optional, so the
@@ -8053,6 +8302,10 @@ fn switch_on<a>(o: &a mut Options, field: u64) {
         o.shared = 1;
     } else if field == F_STATICLIB {
         o.staticlib = 1;
+    } else if field == F_LTO_THIN {
+        o.lto = 1;
+    } else if field == F_LTO_OFF {
+        o.lto = 2;
     }
 }
 // The word a flag takes, stored in the slot its row names. The kind decides which setter it is.
@@ -8143,6 +8396,7 @@ fn options<a>(args: &a u8[][]) -> Options {
         contracts: 0,
         shared: 0,
         staticlib: 0,
+        lto: 0,
     };
     table := flag_table();
     mut i := 0;
@@ -9183,6 +9437,7 @@ struct TestOptions {
     no_sites: u64,
     // `--release`: the tests are built the way `grail build --release` builds.
     release: u64,
+    lto: u64,
     // Set when an argument cannot be understood: `grail test` then prints its usage.
     bad: u64
 }
@@ -9260,6 +9515,7 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         overflow: 0,
         no_sites: 0,
         release: 0,
+        lto: 0,
         bad: 0
     };
     mut i: u64 = 0;
@@ -9312,6 +9568,10 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
             o.overflow = 1;
         } else if eq(a, "--overflow=checked") {
             o.overflow = 2;
+        } else if eq(a, "--lto=thin") {
+            o.lto = 1;
+        } else if eq(a, "--lto=off") {
+            o.lto = 2;
         } else if starts(a, "--") {
             o.bad = 1;
         } else {
@@ -9325,6 +9585,7 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
 // test can pin debug-info, overflow or authority behaviour.
 fn test_bits<a>(o: &a TestOptions) -> u64 {
     return o.debug * 2 + o.deny * 4 + o.overflow * 16 + o.no_sites * 256 + o.release * 8192 + o.no_debug * 131072
+        + (o.lto == 2).u64() * 4194304
         + ((o.release != 0) && (o.overflow == 0)).u64() * 16;
 }
 // The flags a `--jobs` child needs to build the same binary its parent would have built.
@@ -9352,6 +9613,12 @@ fn test_build_flags<a>(o: &a TestOptions) -> u8[][] {
     }
     if o.overflow == 2 {
         flags.push(copy("--overflow=checked"));
+    }
+    if o.lto == 1 {
+        flags.push(copy("--lto=thin"));
+    }
+    if o.lto == 2 {
+        flags.push(copy("--lto=off"));
     }
     return flags;
 }
@@ -10662,7 +10929,7 @@ fn help() {
     say("grail - the Grail compiler and project tool\n");
     say("usage:");
     say(
-        "  grail build [FILE.grl] [-o OUT] [--target x86_64|aarch64|riscv64|macos-x86_64|macos-aarch64] [--release] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
+        "  grail build [FILE.grl] [-o OUT] [--target x86_64|aarch64|riscv64|macos-x86_64|macos-aarch64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
     );
     say("  grail check [FILE.grl]            type-check without building");
     say("  grail check --watch [--json] [--interval MS] [--debounce MS]   re-check on every change");

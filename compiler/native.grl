@@ -23840,10 +23840,11 @@ fn fn_on<a>(c: &a C) -> bool {
     if c.fn_surface.len() == 0 {
         return false;
     }
-    // The Linux x86-64 word stream is the shape this layer re-emits. A debug build inspects the
-    // whole stream for line tables, the LLVM backend lifts it, and the PE/Mach-O writers rewrite it
+    // The Linux x86-64 word stream is the shape this layer re-emits (both native and --backend=llvm:
+    // fn_facts_encode/restore preserves every LLVM fact and fn_flags_now hashes --backend=llvm).
+    // A debug build inspects the whole stream for line tables, and the PE/Mach-O writers rewrite it
     // after selection; the ARM and RISC-V selection is not what this cache was measured on.
-    if (c.plat != 0) || (c.target != 0) || (c.debug != 0) || (c.backend != 0) || (c.emit_ir != 0) {
+    if (c.plat != 0) || (c.target != 0) || (c.debug != 0) || (c.emit_ir != 0) {
         return false;
     }
     // `--export` counts the definitions that matched it, and a replayed body is one it never sees.
@@ -24717,7 +24718,7 @@ fn par_owner<a>(c: &a C, file: u64, off: u64, n: u64) -> u64 {
 // process applies itself faster than a worker could send them, so the walk forks only when it has
 // compiled some bodies the store did not have (par_fork) - at once when there is no store.
 fn par_start<a>(c: &a mut C, files: u64) {
-    if (c.plat != 0) || (c.target != 0) || (c.debug != 0) || (c.backend != 0) || (c.emit_ir != 0) {
+    if (c.plat != 0) || (c.target != 0) || (c.debug != 0) || (c.emit_ir != 0) {
         return;
     }
     if (c.fx_any != 0) || (c.exports.len() != 0) || (c.validating != 0) || (c.skip_bodies.len() != 0) {
@@ -73241,8 +73242,8 @@ fn record_lifted_sigs<a, b>(c: &a mut C, names: &b u8[][], codes: &b u64[]) {
         c.lifted_sig_names.push(names[order[i]].copy());
         c.lifted_sig_codes.push(codes[order[i]]);
     }
-    if (c.lifted_sig_names.len() != 0) && (c.iface_emit.len() != 0) {
-        iface_emit_facts(&mut c);
+    if c.iface_emit.len() != 0 {
+        iface_emit_facts(&mut c, true);
     }
     return;
 }
@@ -76638,10 +76639,42 @@ fn fx_write_runtime_facts<a>(c: &a mut C) {
     iface_seal_out(&mut out, "");
     host::mkdir(c.iface_emit);
     file := iface_join(c.iface_emit, "runtime", ".facts");
-    if host::write_file(file, out) != 0 {
+    if iface_write_atomic(file, out) != 0 {
         iface_refuse(file, "cannot write the runtime's effect summary");
     }
     return;
+}
+// Atomic interface write (same-dir temp + rename) so concurrent downstream modules in a pipelined
+// build never observe a partial .iface, runtime.facts, or manifest.
+fn iface_pid_suffix() -> u8[] {
+    stat := host::read_file("/proc/self/stat");
+    mut out := copy_bytes(".tmp.");
+    mut n := 0;
+    for i in stat.len() {
+        if (stat[i] < 48) || (57 < stat[i]) {
+            break;
+        }
+        out.push(stat[i]);
+        n += 1;
+    }
+    if n == 0 {
+        out.push(48);
+    }
+    return out;
+}
+fn iface_write_atomic<a, b>(file: &a [u8], data: &b [u8]) -> u64 {
+    mut tmp := copy_bytes(file);
+    push_bytes(&mut tmp, iface_pid_suffix());
+    written := host::write_file(tmp, data);
+    if written != 0 {
+        host::remove(tmp, 0);
+        return written;
+    }
+    if host::rename(tmp, file) != 0 {
+        host::remove(tmp, 0);
+        return 1;
+    }
+    return 0;
 }
 // The runtime's summary, read before any body: its rows answer for the runtime's functions in a run
 // that does not emit them. A run that does emit them replaces each row with its own body's facts. A
@@ -76692,11 +76725,14 @@ fn fx_read_runtime_facts<a>(c: &a mut C) {
 }
 // The interfaces this run wrote, again, now with the summaries its solved bodies give them, and the
 // manifest over the new bytes. A run that emitted no body (a check) leaves them as they were.
-fn iface_emit_facts<a>(c: &a mut C) {
-    fx_write_runtime_facts(&mut c);
+fn iface_emit_facts<a>(c: &a mut C, emit_runtime: bool = true) {
+    if emit_runtime {
+        fx_write_runtime_facts(&mut c);
+    }
     if c.iface_out_file.len() == 0 {
         return;
     }
+    host::mkdir(c.iface_emit);
     mut manifest := u8[];
     push_bytes(&mut manifest, "// grail-interfaces 1\n");
     for i in c.iface_out_file.len() {
@@ -76704,11 +76740,9 @@ fn iface_emit_facts<a>(c: &a mut C) {
         m := c.iface_out_module[i].copy();
         old := c.iface_out_text[i].copy();
         text := iface_with_facts(&mut c, old, m);
-        if !same(text, old) {
-            written := host::write_file(file, text);
-            if written != 0 {
-                iface_refuse(file, "cannot write an interface file");
-            }
+        written := iface_write_atomic(file, text);
+        if written != 0 {
+            iface_refuse(file, "cannot write an interface file");
         }
         mut row := u8[];
         push_bytes(&mut row, m);
@@ -76719,7 +76753,7 @@ fn iface_emit_facts<a>(c: &a mut C) {
         out_push(&mut row, 10);
         push_bytes(&mut manifest, row);
     }
-    host::write_file(iface_join(c.iface_emit, "interfaces", ".manifest"), manifest);
+    iface_write_atomic(iface_join(c.iface_emit, "interfaces", ".manifest"), manifest);
     return;
 }
 // The source digest the manifest records for module `m`: the digest of the file it was read from.
@@ -76764,8 +76798,6 @@ fn iface_emit_all<a>(c: &a mut C) {
         return;
     }
     host::mkdir(dir);
-    mut manifest := u8[];
-    push_bytes(&mut manifest, "// grail-interfaces 1\n");
     mut seen := u8[][];
     for i in c.iface_list.len() {
         m := c.iface_list[i].module.copy();
@@ -76798,23 +76830,13 @@ fn iface_emit_all<a>(c: &a mut C) {
         seen.push(m.copy());
         text := iface_module_bytes(&mut c, m, path, in_std, unsafe_flag, optin, "");
         file := iface_join(dir, m, ".iface");
-        written := host::write_file(file, text);
-        if written != 0 {
-            iface_refuse(file, "cannot write an interface file");
-        }
+        // Stage the interface bytes in memory; iface_emit_facts publishes the finalized
+        // file atomically once effect facts (and LLVM lifted signatures) are settled.
         c.iface_out_file.push(file.copy());
         c.iface_out_text.push(text.copy());
         c.iface_out_module.push(m.copy());
-        mut row := u8[];
-        push_bytes(&mut row, m);
-        out_push(&mut row, 32);
-        push_bytes(&mut row, iface_digest(&text));
-        out_push(&mut row, 32);
-        push_bytes(&mut row, iface_source_digest(&mut c, path));
-        out_push(&mut row, 10);
-        push_bytes(&mut manifest, row);
+        iface_source_digest(&mut c, path);
     }
-    host::write_file(iface_join(dir, "interfaces", ".manifest"), manifest);
     return;
 }
 
@@ -78163,12 +78185,18 @@ pub fn main() -> u64 {
         err_solve(&mut c);
     }
     ct_write_deps(&mut c);
-    iface_emit_facts(&mut c);
     if c.skip_bodies.len() != 0 {
         // Every error this compile has is reported; the program is still rejected, and nothing it
         // would have written is.
         error_summary(c.reported.len(), (c.diag_json.len() != 0).u64());
         host::exit(1);
+    }
+    // Publish finalized .iface files atomically immediately after front-end-done (before backend
+    // optimisation or assembly) so downstream modules can start right away. In --backend=llvm
+    // (non-check), publication waits until record_lifted_sigs adds cross-module LLVM signatures.
+    if (c.backend == 0) || (c.check_only != 0) {
+        emit_rt := (c.check_only != 0) || (c.debug != 0);
+        iface_emit_facts(&mut c, emit_rt);
     }
     if c.no_entry != 0 {
         // A run that emits one module's code for a link, not a program (B1 stage 3): the entry stub
@@ -78518,11 +78546,9 @@ pub fn main() -> u64 {
         // The check the byte scan used to make, now from the IR: a call site that bypasses the
         // recording helpers is a compiler bug, and a bug here is a silently weaker proof.
         fx_check_calls(&mut c, &call_syms, &call_counts);
-        // The runtime's summary again, now with the bodies the optimiser exported (only the run
-        // that emitted the runtime writes it).
-        if c.xinl.names.len() != 0 {
-            fx_write_runtime_facts(&mut c);
-        }
+        // Publish the runtime's summary atomically once the optimiser has collected any
+        // cross-module inlinable bodies (only the run that emitted the runtime writes it).
+        fx_write_runtime_facts(&mut c);
     }
     if c.emit_ir != 0 {
         mut ir_path := copy_bytes(host::arg(1 + offset));
