@@ -1,5 +1,37 @@
 ## Unreleased
 
+## [0.5.0] (2026-12-10)
+
+### Compile-Speed Architecture & Pipeline
+
+- **Eliminated five $O(N^2)$ compiler pathologies across frontend, optimizer, and LLVM lowering (`compiler/lexer.grl`, `compiler/native.grl`, `compiler/ownership.grl`, `compiler/optimize.grl`, `compiler/ir.grl`, `compiler/llvm.grl`)**:
+  - Single-pass $O(N)$ `lexer::postfix_deref` and zero-tokenize `declares_module` header check (removing triple pre-pass tokenization).
+  - Compact/undo-trail ownership checker snapshots (`ownership.grl`) and single-pass $O(N)$ `last_name` analysis.
+  - Parallel forked `targeted_rounds` in `optimize.grl` balanced by body byte size with opt-memo propagation, label-prefix ownership tracking, incremental stream patching, `ir::build_facts()` bypassing unused textual SSA-IR, and a dynamic power-of-two `FactIndex`.
+  - Dominator-based `compute_no_zero` entry zero-store elision in `llvm.grl` (avoiding `SROAPass` blowups on large functions), generation-stamped `sc_gen`/`eslot_epoch` slot tracking, hash-indexed `address_slots`, and $O(1)$ slot lookup tables.
+- **Pipelined multi-module builds, fast dev mode, and LTO control (`compiler/cli.grl`, `compiler/native.grl`, `compiler/llvm.grl`, `compiler/pkg.grl`)**:
+  - Eliminated head-of-line dependency blocking in `per_module_build` with decoupled execution/recording queues, LPT critical-path heap scheduling, $O(1)$ DAG lookup tables, single-pass `prescan_code`, memoized `.iface`/`.facts` digests, and static `@embed(...)` content hashing (instead of disabling caching globally).
+  - Added `.iface`-first Step 1/Step 2 pipelining so downstream modules unblock as soon as finalized `.iface`/`runtime.facts` files publish atomically, before backend optimization or `clang` completes.
+  - Added `--fast` / `-O0` fast dev mode (skipping the native text-IR optimizer while keeping parallel body compilation active) and `--lto=thin|off` for `--release` builds (with PreLink `-O1` under ThinLTO, CSR LPT `llvm-compile` splitting with giant-function isolation, and release `fn-cache` + parallel body workers).
+- **Intra-block SSA & lazy EFLAGS LLVM lowering (`compiler/llvm.grl`)**:
+  - 35-bit pre-pass liveness, lazy EFLAGS materialization with direct `icmp`/`fcmp`, intra-block GPR/XMM SSA forwarding, direct `align 8` typed stack-slot accesses (eliminating dummy `getelementptr i8, ptr %s.k, i64 0`), and dead register/temp-slot alloca elision (-93.6% allocas, 2.5×–3.7× smaller `.ll` IR).
+- **In-process worker threads, frontend hash indexing, and closure/fine-grained `fn-cache` (`compiler/native.grl`, `compiler/runtime.grl`, `compiler/cli.grl`, `docs/design/in-process-worker-pool.md`)**:
+  - Replaced `fork()` + ~78 MiB pipe serialization for body compilation with in-process OS worker threads (`GRAIL_BODY_THREADS=0` fork fallback) borrowing read-only pass-1/2 tables zero-copy via `vec_borrow`/`vec_unborrow`, with live OS thread tracking in `runtime.grl` so `fork()` reclaims single-threaded mode cleanly.
+  - Hash-indexed frontend implementation/interface/reexport/spec/closure/import/`ct_done` tables, zero-copy `find_decl`/`find_func`, precomputed $O(1)$ `brace_match` table for `skip_braces`, memoized `framable`/`ty_kind`, and `--check` drop-cleanup assembly skipping.
+  - Enabled closure-bearing functions as `fn-cache` units, switched `fn-cache` invalidation from whole-module surface hashes to per-function dependency fingerprints (`fn_dep_surface`), and enabled parallel `--debug` body workers.
+- **Runtime & codegen hot-path speedups (`compiler/runtime.grl`, `compiler/native.grl`, `compiler/llvm.grl`, `compiler/optimize.grl`, `compiler/ir.grl`)**:
+  - Added leaf fast paths for `rt_pushwk` (unrolled 16/24/40-byte copies + `rt_pushwk_slow`), `rt_alloc_unzeroed`, and `rt_drop_seq`; inline `rt_push4`/`rt_pushwk` fast paths in native and LLVM codegen; 512 KiB–2 MiB slab retention in `rt_free_slow`; and $O(1)$ POD `rt_vec_truncate`.
+- **Build-store cache hit rate & fast module resolution (`compiler/cli.grl`, `compiler/native.grl`, `tools/compile-perf.mjs`)**:
+  - Moved `--module-root` out of per-unit cache keys (`id.flags` → `id.roots` in program keys only) so `grail cache warm` build units and compiled stdlib modules hit across projects in different directories.
+  - Scoped implicit `vecs`/`strings`/`clone`/`math` dependency injection in `resolved_groups` to undeclared scripts so declared stdlib modules (`default`, `hashmap`, `json`, etc.) share stable unit keys between `cache warm` and user builds.
+  - Skipped redundant full-body scans of `runtime.grl`/`os-*.grl` in `resolve_modules` and disk re-reads in `print_inputs`, and added per-file resolution-signature checks (`resolved_uses_sig`) to `resolved_inputs` so body-only edits skip `--print-inputs` entirely.
+  - Preserved standalone `--emit-interface` manifest emission on body errors while keeping `--separate` pipelined builds unpublished on failure, and kept unconstrained generic / drop closure keys structural across modules while keying callable-bound/method specializations by stable closure symbol.
+- **Refreshed toolchain artifacts (`compiler/bootstrap/`, `tools/pgo/grail.profdata.xz`, `bench/results/`)**:
+  - Reseeded cross-architecture `v0.5.0` bootstrap seeds (`x86_64`, `aarch64`, `riscv64`) with verified direct self-hosting and assembly identity on all three architectures.
+  - Regenerated `tools/pgo/grail.profdata.xz` for the updated hot paths and refreshed `bench/results/compile.json` and `bench/results/compile-perf.json` (plus updated `tools/rivals/app-project.mjs` to 0.4 syntax and warmed the release store separately in `tools/compile-perf.mjs`).
+
+### Codegen & Assembler Fixes
+
 - **The x86-64 assembler refuses `movq $imm,%xmmN` (`compiler/asm_x86.grl`)**: the instruction has no encoding, and the assembler wrote `C7 /0` with the SSE register's number as a general register's, so `movq $0,%xmm1` assembled to `movq $0,%rcx` and the SSE register kept its old value. That is how 0.4.2's operand misclassification (fixed in 0.4.3) became wrong results instead of a failed build: with the optimiser writing that line for the `0.0` operand of an `f32` operation, `v == 0.0` was true for every `v` after `v != v`, `v < 0.0` and `0.0 < v` were false, `v + 0.0` was `v + v`. The line is now `unsupported operands`. Corpus case `float-zero-constant-operand-loads-its-sse-register` holds the values on every target and backend and pins that no immediate is moved into an SSE register; `tools/asm-oracle.mjs --suite` checks the refusal.
 
 ## [0.4.3] (2026-12-10)
