@@ -1536,13 +1536,18 @@ fn build_argv<a, b, d, e, g, k>(
     command.push(path_join(dirname(h.runtime), platform_module(target)));
     return command;
 }
-// True when the entry or any module source mentions `@embed(`.
+// True when a source uses `@embed(...)`.
+fn info_has_embed<a>(info: &a FileInfo) -> bool {
+    return info.embed_untracked || (info.embeds.len() != 0);
+}
 fn sources_embed<a, b, d>(store: &d mut Cache, entry: &a [u8], modules: &b u8[][]) -> bool {
-    if cache_file_info(&mut store, entry, true).embed {
+    einfo := cache_file_info(&mut store, entry, true);
+    if info_has_embed(&einfo) {
         return true;
     }
     for i in modules.len() {
-        if cache_file_info(&mut store, item(&modules, i), true).embed {
+        minfo := cache_file_info(&mut store, item(&modules, i), true);
+        if info_has_embed(&minfo) {
             return true;
         }
     }
@@ -1661,6 +1666,8 @@ fn compile_mode<a, b, d, e, g, k>(
         seen_stamps: u8[][],
         seen: FileInfo[],
         seen_filed: u64[],
+        seen_scanned: u64[],
+        seen_slots: u64[],
         pend_notes: u8[][],
         pend_bodies: u8[][],
         pend_waits: u8[][][],
@@ -1669,8 +1676,8 @@ fn compile_mode<a, b, d, e, g, k>(
         store.root = cache_root(target);
         cache_ensure(&mut store);
     }
-    if (cache != 0) && sources_embed(&mut store, entry, &modules) {
-        // `@embed` reads a file the cache does not key on, so its result cannot be reused safely.
+    if (cache != 0) && (split != 0) && sources_embed(&mut store, entry, &modules) {
+        // Legacy `--split --cache` keys only on source files, not embedded assets.
         say(
             "grail: --cache is skipped: a source uses @embed, whose file the cache does not track"
         );
@@ -2094,6 +2101,40 @@ fn group_of<a, b>(groups: &a ModuleGroup[], name: &b [u8]) -> u64 {
     }
     return 0;
 }
+fn group_slot<a, b, c>(slots: &a u64[], groups: &b ModuleGroup[], name: &c [u8]) -> u64 {
+    mut h: u64 = 14695981039346656037;
+    for i in name.len() {
+        h = (h ^ name[i].u64()).wrap_mul(1099511628211);
+    }
+    mask := slots.len() - 1;
+    mut at := h & mask;
+    while slots[at] != 0 {
+        if eq(groups[slots[at] - 1].name, name) {
+            return at;
+        }
+        at = (at + 1) & mask;
+    }
+    return at;
+}
+fn group_table_find<a, b, c>(slots: &a u64[], groups: &b ModuleGroup[], name: &c [u8]) -> u64 {
+    if slots.len() == 0 {
+        return 0;
+    }
+    return slots[group_slot(slots, groups, name)];
+}
+fn group_table_build<a>(groups: &a ModuleGroup[]) -> u64[] {
+    mut cap: u64 = 16;
+    need := (groups.len() + 2) * 2;
+    while cap < need {
+        cap = cap * 2;
+    }
+    mut slots := gc_zero_slots(cap);
+    for i in groups.len() {
+        at := group_slot(&slots, groups, groups[i].name);
+        slots[at] = i + 1;
+    }
+    return slots;
+}
 // Where a build command's sources start: the output assembly file comes before them.
 fn source_start<a, b>(command: &a u8[][], asm: &b [u8]) -> u64 {
     mut at := 0;
@@ -2108,6 +2149,7 @@ fn source_start<a, b>(command: &a u8[][], asm: &b [u8]) -> u64 {
 // `module` line is the entry's, module `main`.
 fn source_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64) -> ModuleGroup[] {
     mut groups := ModuleGroup[];
+    mut slots := gc_zero_slots(32);
     count := command.len() - at - 1;
     for j in count {
         file := item(&command, at + 1 + j);
@@ -2120,9 +2162,14 @@ fn source_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64) -> Modu
             name = info.module.copy();
         }
         uses := info.uses.replace(u8[][]);
-        g := group_of(&groups, name);
+        g := group_table_find(&slots, &groups, name);
         if g == 0 {
+            if (groups.len() + 1) * 2 >= slots.len() {
+                slots = group_table_build(&groups);
+            }
             groups.push(ModuleGroup { name: name, files: u8[][file], uses: uses, done: 0 });
+            s := group_slot(&slots, &groups, groups[groups.len() - 1].name);
+            slots[s] = groups.len();
         } else {
             groups[g - 1].files.push(file);
             for u in uses.len() {
@@ -2305,6 +2352,7 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
         host::remove(list, 0);
         resolved_note(&mut store, note, command, text, probe_ms);
     }
+    mut slots := gc_zero_slots(32);
     mut start := 0;
     mut i := 0;
     while i <= text.len() {
@@ -2326,9 +2374,14 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
                     path.push(text[j]);
                 }
                 uses := cache_file_info(&mut store, path, true).uses;
-                g := group_of(&groups, name);
+                g := group_table_find(&slots, &groups, name);
                 if g == 0 {
+                    if (groups.len() + 1) * 2 >= slots.len() {
+                        slots = group_table_build(&groups);
+                    }
                     groups.push(ModuleGroup { name: name, files: u8[][path], uses: uses, done: 0 });
+                    s := group_slot(&slots, &groups, groups[groups.len() - 1].name);
+                    slots[s] = groups.len();
                 } else {
                     groups[g - 1].files.push(path);
                     for u in uses.len() {
@@ -2342,33 +2395,30 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
     }
     // `core` is a dependency of every module, with no `use` line to say so: `T?` methods (`is_some`,
     // `unwrap_or`, `map`, etc.) live in `core`. Any module `core` itself `use`s forms the prelude.
-    if group_of(&groups, "core") != 0 {
-        mut prelude := u8[][copy("core")];
+    core_idx := group_table_find(&slots, &groups, "core");
+    if core_idx != 0 {
+        mut in_prelude := u8[];
+        mut under_any := u8[];
+        for g in groups.len() {
+            in_prelude.push(0);
+            under_any.push(0);
+        }
+        mut pwork := u64[core_idx - 1];
+        in_prelude[core_idx - 1] = 1;
         mut k := 0;
-        while k < prelude.len() {
-            here := prelude[k].copy();
+        while k < pwork.len() {
+            here := pwork[k];
             k += 1;
-            at := group_of(&groups, here);
-            if at == 0 {
-                continue;
-            }
-            for u in groups[at - 1].uses.len() {
-                used := groups[at - 1].uses[u].copy();
-                mut have := 0;
-                for i in prelude.len() {
-                    if eq(prelude[i], used) {
-                        have = 1;
-                    }
-                }
-                if have == 0 {
-                    prelude.push(used);
+            for u in groups[here].uses.len() {
+                ug := group_table_find(&slots, &groups, groups[here].uses[u]);
+                if (ug != 0) && (in_prelude[ug - 1] == 0) {
+                    in_prelude[ug - 1] = 1;
+                    pwork.push(ug - 1);
                 }
             }
         }
-        // `vecs` (a vector's sort, search and sum) and `strings` (text's split, trim, lines and join)
-        // are every program module's dependencies as well, except for the modules each is built from:
-        // everything its own `use` lines reach, and `scalar`, which every module depends on.
-        mut below := u8[][][];
+        // `vecs`, `strings`, `clone`, `math` are every program module's dependencies as well, except
+        // for the modules each is built from (its own transitive `use` closure and `scalar`).
         mut implicit_names := u8[][];
         for which in 4 {
             mut name := "vecs";
@@ -2379,37 +2429,20 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
             } else if which == 3 {
                 name = "math";
             }
-            if group_of(&groups, name) != 0 {
+            if group_table_find(&slots, &groups, name) != 0 {
                 implicit_names.push(copy(name));
-                below.push(module_closure(&groups, name));
+                mark_module_closure(&groups, &slots, name, &mut under_any);
             }
         }
+        has_scalar := group_table_find(&slots, &groups, "scalar") != 0;
         for g in groups.len() {
             name := groups[g].name.copy();
-            mut in_prelude := 0;
-            for i in prelude.len() {
-                if eq(prelude[i], name) {
-                    in_prelude = 1;
-                }
-            }
-            if (in_prelude == 0) && !eq(name, "runtime") {
+            if (in_prelude[g] == 0) && !eq(name, "runtime") {
                 groups[g].uses.push(copy("core"));
-                // `scalar` (the integers', `char`'s and the floats' methods) is every module's
-                // dependency in the same way, except its own and the prelude's.
-                if (group_of(&groups, "scalar") != 0) && !eq(name, "scalar") {
+                if has_scalar && !eq(name, "scalar") {
                     groups[g].uses.push(copy("scalar"));
                 }
-                // A module an implicit one is built from - or an implicit module itself - gets none of
-                // them: the standard library below them orders by its own `use` lines.
-                mut under := 0;
-                for m in implicit_names.len() {
-                    for i in below[m].len() {
-                        if eq(below[m][i], name) {
-                            under = 1;
-                        }
-                    }
-                }
-                if under == 0 {
+                if under_any[g] == 0 {
                     for m in implicit_names.len() {
                         groups[g].uses.push(implicit_names[m].copy());
                     }
@@ -2419,31 +2452,32 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
     }
     return groups;
 }
-// `name` and every module its `use` lines reach, with `scalar` (every module's implicit dependency).
-fn module_closure<a, b>(groups: &a ModuleGroup[], name: &b [u8]) -> u8[][] {
-    mut out := u8[][copy(name), copy("scalar")];
+// Mark `name` and every module its `use` lines reach (plus `scalar`) in `visited`.
+fn mark_module_closure<a, b, c, d>(groups: &a ModuleGroup[], slots: &b u64[], name: &c [u8], visited: &d mut u8[]) {
+    mut work := u64[];
+    start := group_table_find(slots, groups, name);
+    if (start != 0) && (visited[start - 1] == 0) {
+        visited[start - 1] = 1;
+        work.push(start - 1);
+    }
+    sc := group_table_find(slots, groups, "scalar");
+    if (sc != 0) && (visited[sc - 1] == 0) {
+        visited[sc - 1] = 1;
+        work.push(sc - 1);
+    }
     mut q := 0;
-    while q < out.len() {
-        here := out[q].copy();
+    while q < work.len() {
+        here := work[q];
         q += 1;
-        g := group_of(groups, here);
-        if g == 0 {
-            continue;
-        }
-        for u in groups[g - 1].uses.len() {
-            used := item(&groups[g - 1].uses, u);
-            mut seen := 0;
-            for i in out.len() {
-                if eq(out[i], used) {
-                    seen = 1;
-                }
-            }
-            if seen == 0 {
-                out.push(used);
+        for u in groups[here].uses.len() {
+            ug := group_table_find(slots, groups, groups[here].uses[u]);
+            if (ug != 0) && (visited[ug - 1] == 0) {
+                visited[ug - 1] = 1;
+                work.push(ug - 1);
             }
         }
     }
-    return out;
+    return;
 }
 // The program's own modules. The runtime and platform files are the base group every program has,
 // and the standard library's core prelude (with `scalar`) is compiled whether a module names it or not, so neither
@@ -2486,14 +2520,19 @@ fn bytes_less<a, b>(x: &a [u8], y: &b [u8]) -> bool {
 // modules it uses and the ones those use, by name and content. An edit that leaves a module's
 // interface unchanged therefore reruns that module alone; one that changes it reruns the modules
 // that read it.
-fn unit_key<a, b, d, e, g, k, r>(
+fn unit_key<a, b, d, e, g, k, m, n, p, q, r, s>(
     store: &a mut Cache,
     id: &b BuildId,
     target: &d [u8],
     name: &e [u8],
     files: &g u8[][],
-    ifaces: &k [u8],
-    reads: &r u8[][]
+    groups: &k ModuleGroup[],
+    read_idxs: &m u64[],
+    iface_hashes: &n u8[][],
+    facts_hashes: &p u8[][],
+    embed_paths: &q u8[][],
+    embed_digests: &r u8[][],
+    embed_sizes: &s u64[]
 ) -> u8[] {
     mut buf := u8[];
     push_bytes(&mut buf, "grail-cache-unit 1\ntarget ");
@@ -2515,42 +2554,36 @@ fn unit_key<a, b, d, e, g, k, r>(
         push_bytes(&mut buf, f);
         buf.push(10);
     }
-    // The interfaces this run can read: the modules it uses and theirs, not whatever else happens
-    // to have been built already - modules are built several at a time, and a key that named its
-    // neighbours would be a different key from one build to the next.
-    mut names := u8[][];
-    for i in reads.len() {
-        // A module with no interface file has no surface to read (the runtime's is the compiler's
-        // own knowledge of it, which the compiler digest above already names).
-        file := cat(reads[i], ".iface");
-        if host::exists(path_join(ifaces, file)) != 0 {
-            names.push(file);
-        }
-    }
-    // The effect summary of a module with no interface (the runtime's `runtime.facts`): what this
-    // run's own summaries are computed from, so a change in it is a change in this run's input.
-    for i in reads.len() {
-        facts := cat(reads[i], ".facts");
-        fpath := path_join(ifaces, facts);
-        if host::exists(fpath) != 0 {
+    // The effect summaries of modules this run reads (e.g. `runtime.facts`), memoized per group.
+    for i in read_idxs.len() {
+        ri := read_idxs[i];
+        if facts_hashes[ri].len() != 0 {
             push_bytes(&mut buf, "facts ");
-            push_bytes(&mut buf, cache_digest_file(&mut store, fpath));
+            push_bytes(&mut buf, facts_hashes[ri]);
             buf.push(32);
-            push_bytes(&mut buf, facts);
-            buf.push(10);
+            push_bytes(&mut buf, groups[ri].name);
+            push_bytes(&mut buf, ".facts\n");
         }
     }
-    for i in names.len() {
-        n := item(&names, i);
-        // An interface's surface: every byte before the trailer, which carries only the source
-        // digest and the file's own digest. An edit that keeps the surface keeps every other
-        // module's key.
-        text := host::read_file(path_join(ifaces, n));
-        surface := native::iface_surface(text);
-        push_bytes(&mut buf, "interface ");
-        push_bytes(&mut buf, store_hash(surface));
+    // The interface surfaces this run reads, memoized once per completed dependency group.
+    for i in read_idxs.len() {
+        ri := read_idxs[i];
+        if iface_hashes[ri].len() != 0 {
+            push_bytes(&mut buf, "interface ");
+            push_bytes(&mut buf, iface_hashes[ri]);
+            buf.push(32);
+            push_bytes(&mut buf, groups[ri].name);
+            push_bytes(&mut buf, ".iface\n");
+        }
+    }
+    // Embedded asset files keyed by content hash, size, and resolved path.
+    for i in embed_paths.len() {
+        push_bytes(&mut buf, "embed ");
+        push_bytes(&mut buf, embed_digests[i]);
         buf.push(32);
-        push_bytes(&mut buf, n);
+        cache_decimal(&mut buf, embed_sizes[i]);
+        buf.push(32);
+        push_bytes(&mut buf, embed_paths[i]);
         buf.push(10);
     }
     return store_hash(buf);
@@ -2793,77 +2826,160 @@ fn unit_restore_check<a, b, e, g>(store: &a mut Cache, key: &b [u8], ifaces: &e 
     }
     return false;
 }
-// The first module of `reads` that has errors, or was not checked because of them (done == 2).
-fn failed_read<a, b>(groups: &a ModuleGroup[], reads: &b u8[][]) -> u8[] {
-    for r in reads.len() {
-        g := group_of(groups, reads[r]);
-        if (g != 0) && (groups[g - 1].done == 2) {
-            return groups[g - 1].name.copy();
+fn file_size_follow<a>(path: &a [u8]) -> u64 {
+    st := host::stat(path, 1);
+    if (3 <= st.len()) && (st[0] == 0) && (st[1] == 1) {
+        return st[2];
+    }
+    return 0;
+}
+// First module in `read_idxs` (already sorted by name) whose recorded state failed (done == 2).
+fn failed_read_idx<a, b>(groups: &a ModuleGroup[], read_idxs: &b u64[]) -> u8[] {
+    for r in read_idxs.len() {
+        ri := read_idxs[r];
+        if groups[ri].done == 2 {
+            return groups[ri].name.copy();
         }
     }
     return u8[];
 }
-fn reads_failed<a, b>(groups: &a ModuleGroup[], reads: &b u8[][]) -> bool {
-    return failed_read(groups, reads).len() != 0;
-}
-fn unit_ready<a, b>(groups: &a ModuleGroup[], base: &b u8[][], g: u64) -> bool {
-    for b in base.len() {
-        if eq(base[b], groups[g].name) {
+fn reads_failed_exec<a, b>(exec_done: &a u64[], read_idxs: &b u64[]) -> bool {
+    for r in read_idxs.len() {
+        if exec_done[read_idxs[r]] == 2 {
             return true;
         }
     }
-    for b in base.len() {
-        bg := group_of(groups, base[b]);
-        if (bg != 0) && (groups[bg - 1].done == 0) {
-            return false;
-        }
-    }
-    for u in groups[g].uses.len() {
-        ug := group_of(groups, groups[g].uses[u]);
-        if (ug != 0) && (ug - 1 != g) && (groups[ug - 1].done == 0) {
-            return false;
-        }
-    }
-    return true;
+    return false;
 }
-// The modules whose interfaces a run of `g` can read: the base, what it uses, and what those use.
-// Sorted, so the list is a function of the program and not of the order modules finished in.
-fn unit_reads<a, b>(groups: &a ModuleGroup[], base: &b u8[][], g: u64) -> u8[][] {
-    mut seen := u64[];
-    for i in groups.len() {
-        seen.push(0);
-    }
-    mut work := u64[g];
-    seen[g] = 1;
-    mut names := u8[][];
-    for b in base.len() {
-        bg := group_of(groups, base[b]);
-        if (bg != 0) && (seen[bg - 1] == 0) {
-            seen[bg - 1] = 1;
-            work.push(bg - 1);
+// Min-heap of u64 indices (for deterministic `rec_q` recording order).
+fn min_heap_push<a>(h: &a mut u64[], val: u64) {
+    h.push(val);
+    mut i := h.len() - 1;
+    while i != 0 {
+        p := (i - 1) / 2;
+        if h[p] <= h[i] {
+            break;
         }
+        tmp := h[p];
+        h[p] = h[i];
+        h[i] = tmp;
+        i = p;
     }
-    mut at := 0;
-    while at < work.len() {
-        here := work[at];
-        at += 1;
-        if here != g {
-            n := groups[here].name.copy();
-            mut slot := names.len();
-            while (0 < slot) && bytes_less(n, names[slot - 1]) {
-                slot -= 1;
+    return;
+}
+fn min_heap_pop<a>(h: &a mut u64[]) -> u64 {
+    top := h[0];
+    last := h.pop()!;
+    if h.len() != 0 {
+        h[0] = last;
+        mut i: u64 = 0;
+        n := h.len();
+        while true {
+            l := i * 2 + 1;
+            if l >= n {
+                break;
             }
-            names.insert(slot, n);
-        }
-        for u in groups[here].uses.len() {
-            ug := group_of(groups, groups[here].uses[u]);
-            if (ug != 0) && (seen[ug - 1] == 0) {
-                seen[ug - 1] = 1;
-                work.push(ug - 1);
+            mut best := l;
+            r := l + 1;
+            if (r < n) && (h[r] < h[l]) {
+                best = r;
             }
+            if h[i] <= h[best] {
+                break;
+            }
+            tmp := h[i];
+            h[i] = h[best];
+            h[best] = tmp;
+            i = best;
         }
     }
-    return names;
+    return top;
+}
+// Critical-path / LPT priority comparator: larger downstream weighted work first, then deeper DAG
+// height, then larger source byte size, then lower group index for determinism.
+fn prio_better<a, b, c>(x: u64, y: u64, cp_work: &a u64[], height: &b u64[], src_sizes: &c u64[]) -> bool {
+    if cp_work[x] != cp_work[y] {
+        return cp_work[x] > cp_work[y];
+    }
+    if height[x] != height[y] {
+        return height[x] > height[y];
+    }
+    if src_sizes[x] != src_sizes[y] {
+        return src_sizes[x] > src_sizes[y];
+    }
+    return x < y;
+}
+fn prio_heap_push<a, b, c, d>(h: &a mut u64[], val: u64, cp_work: &b u64[], height: &c u64[], src_sizes: &d u64[]) {
+    h.push(val);
+    mut i := h.len() - 1;
+    while i != 0 {
+        p := (i - 1) / 2;
+        if !prio_better(h[i], h[p], cp_work, height, src_sizes) {
+            break;
+        }
+        tmp := h[p];
+        h[p] = h[i];
+        h[i] = tmp;
+        i = p;
+    }
+    return;
+}
+fn prio_heap_pop<a, b, c, d>(h: &a mut u64[], cp_work: &b u64[], height: &c u64[], src_sizes: &d u64[]) -> u64 {
+    top := h[0];
+    last := h.pop()!;
+    if h.len() != 0 {
+        h[0] = last;
+        mut i: u64 = 0;
+        n := h.len();
+        while true {
+            l := i * 2 + 1;
+            if l >= n {
+                break;
+            }
+            mut best := l;
+            r := l + 1;
+            if (r < n) && prio_better(h[r], h[l], cp_work, height, src_sizes) {
+                best = r;
+            }
+            if !prio_better(h[best], h[i], cp_work, height, src_sizes) {
+                break;
+            }
+            tmp := h[i];
+            h[i] = h[best];
+            h[best] = tmp;
+            i = best;
+        }
+    }
+    return top;
+}
+// Memoize a completed group's interface surface hash and facts digest once so every dependent's
+// `unit_key` and `--use-module` list reads them in O(1) without re-reading `.iface` files.
+fn record_unit_surfaces<a, b, c, d, e, f>(
+    store: &a mut Cache,
+    groups: &b ModuleGroup[],
+    ifaces: &c [u8],
+    g: u64,
+    need_hashes: bool,
+    has_iface: &d mut u64[],
+    iface_hashes: &e mut u8[][],
+    facts_hashes: &f mut u8[][]
+) {
+    ipath := path_join(ifaces, cat(groups[g].name, ".iface"));
+    if host::exists(ipath) != 0 {
+        has_iface[g] = 1;
+        if need_hashes {
+            text := host::read_file(ipath);
+            surface := native::iface_surface(text);
+            iface_hashes[g] = store_hash(surface);
+        }
+    }
+    if need_hashes {
+        fpath := path_join(ifaces, cat(groups[g].name, ".facts"));
+        if host::exists(fpath) != 0 {
+            facts_hashes[g] = cache_digest_file(&mut store, fpath);
+        }
+    }
+    return;
 }
 // `grail unit-build N <N compiler words> <assembler words>`: one module's compiler run and then its
 // assembly, as one process, so a build can start several modules at once and wait for each as a
@@ -3510,12 +3626,12 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     mut link := u8[][];
     mut exports := u8[][];
     mut built := 0;
-    // What each module's run is doing. A module is started as soon as the modules it reads are
-    // finished, so independent modules compile at the same time, one process each; what the build
-    // *records* - objects, link inputs, the cache's report - is still taken in the order a build of
-    // one module at a time takes it, so the image and the report do not depend on the scheduling.
-    //   0 not started, 1 running (pid, the pipe its output arrives on), 2 restored from the store,
-    //   3 ended (its output and status kept until its turn).
+    // What each module's run is doing. Execution completion (`exec_done`) is decoupled from
+    // deterministic recording (`groups[g].done` via `rec_q`), so any completed module immediately
+    // unlocks its downstream dependents with zero head-of-line blocking, while objects, link inputs,
+    // diagnostics, and cache reports are still recorded in exact deterministic topological order.
+    //   state: 0 not started, 1 running, 2 restored from store, 3 ended, 4 skipped (dep failed).
+    gcount := groups.len();
     mut state := u64[];
     mut pids := u64[];
     mut pipes := u64[];
@@ -3523,7 +3639,11 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     mut outputs := u8[][];
     mut statuses := u64[];
     mut starts := u64[];
-    for g in groups.len() {
+    mut exec_done := u64[];
+    mut has_iface := u64[];
+    mut iface_hashes := u8[][];
+    mut facts_hashes := u8[][];
+    for g in gcount {
         state.push(0);
         pids.push(0);
         pipes.push(0);
@@ -3531,26 +3651,278 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
         outputs.push(u8[]);
         statuses.push(0);
         starts.push(0);
+        exec_done.push(0);
+        has_iface.push(0);
+        iface_hashes.push(u8[]);
+        facts_hashes.push(u8[]);
     }
-    // What each module's run reads, and whether another module of the program reads it (the module
-    // graph does not change while the build runs). Computed once here: asking for every pair as each
-    // module started was quadratic in the program's size and took most of a cached build.
-    mut all_reads := u8[][][];
-    mut read_bys := u64[];
-    for g in groups.len() {
-        all_reads.push(unit_reads(&groups, &base, g));
-        read_bys.push(0);
+    // Pre-resolve the static module DAG once in O(G + E) using an O(1) name hash table.
+    gslots := group_table_build(&groups);
+    mut base_idxs := u64[];
+    mut is_base := u8[];
+    for g in gcount {
+        is_base.push(0);
     }
-    for o in groups.len() {
-        for r in all_reads[o].len() {
-            rg := group_of(&groups, all_reads[o][r]);
-            if (rg != 0) && (rg - 1 != o) {
-                read_bys[rg - 1] = 1;
+    for b in base.len() {
+        bg := group_table_find(&gslots, &groups, base[b]);
+        if (bg != 0) && (is_base[bg - 1] == 0) {
+            is_base[bg - 1] = 1;
+            base_idxs.push(bg - 1);
+        }
+    }
+    mut deps := u64[][];
+    mut rdeps := u64[][];
+    mut dep_mark := u64[];
+    for g in gcount {
+        deps.push(u64[]);
+        rdeps.push(u64[]);
+        dep_mark.push(0);
+    }
+    for g in gcount {
+        if is_base[g] != 0 {
+            continue;
+        }
+        stamp := g + 1;
+        dep_mark[g] = stamp;
+        for b in base_idxs.len() {
+            bg := base_idxs[b];
+            if dep_mark[bg] != stamp {
+                dep_mark[bg] = stamp;
+                deps[g].push(bg);
+                rdeps[bg].push(g);
+            }
+        }
+        for u in groups[g].uses.len() {
+            ug := group_table_find(&gslots, &groups, groups[g].uses[u]);
+            if (ug != 0) && (dep_mark[ug - 1] != stamp) {
+                dep_mark[ug - 1] = stamp;
+                deps[g].push(ug - 1);
+                rdeps[ug - 1].push(g);
             }
         }
     }
-    mut running := 0;
-    total := groups.len();
+    // Pre-sort group indices by module name once (O(G log G) heapsort) so every group's transitive
+    // read set `all_read_idxs[g]` is collected in deterministic name order with zero string compares.
+    mut name_order := u64[];
+    for g in gcount {
+        name_order.push(g);
+    }
+    if gcount > 1 {
+        mut hs := gcount / 2;
+        while hs != 0 {
+            hs -= 1;
+            mut root := hs;
+            while true {
+                left := root * 2 + 1;
+                if left >= gcount {
+                    break;
+                }
+                mut big := left;
+                right := left + 1;
+                if (right < gcount) && bytes_less(groups[name_order[left]].name, groups[name_order[right]].name) {
+                    big = right;
+                }
+                if !bytes_less(groups[name_order[root]].name, groups[name_order[big]].name) {
+                    break;
+                }
+                tmp := name_order[root];
+                name_order[root] = name_order[big];
+                name_order[big] = tmp;
+                root = big;
+            }
+        }
+        mut end := gcount;
+        while end > 1 {
+            end -= 1;
+            tmp := name_order[0];
+            name_order[0] = name_order[end];
+            name_order[end] = tmp;
+            mut root: u64 = 0;
+            while true {
+                left := root * 2 + 1;
+                if left >= end {
+                    break;
+                }
+                mut big := left;
+                right := left + 1;
+                if (right < end) && bytes_less(groups[name_order[left]].name, groups[name_order[right]].name) {
+                    big = right;
+                }
+                if !bytes_less(groups[name_order[root]].name, groups[name_order[big]].name) {
+                    break;
+                }
+                t2 := name_order[root];
+                name_order[root] = name_order[big];
+                name_order[big] = t2;
+                root = big;
+            }
+        }
+    }
+    mut all_read_idxs := u64[][];
+    mut read_bys := u64[];
+    mut bfs_mark := u64[];
+    for g in gcount {
+        read_bys.push(0);
+        bfs_mark.push(0);
+    }
+    for g in gcount {
+        stamp := g + 1;
+        mut work := u64[g];
+        bfs_mark[g] = stamp;
+        mut wat: u64 = 0;
+        while wat < work.len() {
+            here := work[wat];
+            wat += 1;
+            for d in deps[here].len() {
+                di := deps[here][d];
+                if bfs_mark[di] != stamp {
+                    bfs_mark[di] = stamp;
+                    work.push(di);
+                }
+            }
+        }
+        mut rlist := u64[];
+        for k in gcount {
+            ri := name_order[k];
+            if (ri != g) && (bfs_mark[ri] == stamp) {
+                rlist.push(ri);
+                read_bys[ri] = 1;
+            }
+        }
+        all_read_idxs.push(rlist);
+    }
+    // Critical-path / LPT scheduling priorities: source byte size per module, downstream DAG height,
+    // and weighted critical-path work computed in reverse topological order.
+    mut src_sizes := u64[];
+    mut height := u64[];
+    mut cp_work := u64[];
+    mut k_rem := u64[];
+    mut topo := u64[];
+    for g in gcount {
+        mut sz: u64 = 0;
+        for f in groups[g].files.len() {
+            sz += file_size_follow(groups[g].files[f]);
+        }
+        src_sizes.push(sz);
+        height.push(0);
+        cp_work.push(sz + 4096);
+        dlen := deps[g].len();
+        k_rem.push(dlen);
+        if dlen == 0 {
+            topo.push(g);
+        }
+    }
+    mut tat: u64 = 0;
+    while tat < topo.len() {
+        u := topo[tat];
+        tat += 1;
+        for r in rdeps[u].len() {
+            v := rdeps[u][r];
+            k_rem[v] -= 1;
+            if k_rem[v] == 0 {
+                topo.push(v);
+            }
+        }
+    }
+    mut ti := topo.len();
+    while ti != 0 {
+        ti -= 1;
+        g := topo[ti];
+        mut max_h: u64 = 0;
+        mut max_cp: u64 = 0;
+        for r in rdeps[g].len() {
+            c := rdeps[g][r];
+            if height[c] + 1 > max_h {
+                max_h = height[c] + 1;
+            }
+            if cp_work[c] > max_cp {
+                max_cp = cp_work[c];
+            }
+        }
+        height[g] = max_h;
+        cp_work[g] = src_sizes[g] + 4096 + max_cp;
+    }
+    // Per-module `@embed(...)` asset resolution: hash each embedded file into its module's cache
+    // key instead of disabling `--cache` globally; fall back to uncached for a unit only if it has
+    // an untracked/dynamic or missing `@embed` path.
+    mut unit_cacheable := u64[];
+    mut unit_has_embed := u64[];
+    mut unit_embeds := u8[][][];
+    mut unit_embed_digests := u8[][][];
+    mut unit_embed_sizes := u64[][];
+    mut all_units_cacheable := true;
+    for g in gcount {
+        mut cacheable: u64 = 1;
+        mut has_emb: u64 = 0;
+        mut epaths := u8[][];
+        for f in groups[g].files.len() {
+            fi := cache_file_info(&mut store, groups[g].files[f], true);
+            if fi.embed_untracked {
+                has_emb = 1;
+                cacheable = 0;
+            }
+            for e in fi.embeds.len() {
+                has_emb = 1;
+                ep := resolve_embed_path(groups[g].files[f], fi.embeds[e]);
+                mut dup := false;
+                for k in epaths.len() {
+                    if eq(epaths[k], ep) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    mut slot := epaths.len();
+                    while (0 < slot) && bytes_less(ep, epaths[slot - 1]) {
+                        slot -= 1;
+                    }
+                    epaths.insert(slot, ep);
+                }
+            }
+        }
+        mut edigests := u8[][];
+        mut esizes := u64[];
+        if (cache != 0) && (cacheable != 0) && (epaths.len() != 0) {
+            for e in epaths.len() {
+                ep := epaths[e].copy();
+                d := cache_digest_file(&mut store, ep);
+                if d.len() != 64 {
+                    cacheable = 0;
+                    break;
+                }
+                edigests.push(d);
+                esizes.push(file_size_follow(ep));
+            }
+        }
+        if cacheable == 0 {
+            all_units_cacheable = false;
+        }
+        unit_cacheable.push(cacheable);
+        unit_has_embed.push(has_emb);
+        unit_embeds.push(epaths);
+        unit_embed_digests.push(edigests);
+        unit_embed_sizes.push(esizes);
+    }
+    // O(1) dependency countdowns and heaps for execution (`ready_q` / `spawn_q`) and deterministic
+    // recording (`rec_q`).
+    mut exec_rem := u64[];
+    mut rec_rem := u64[];
+    mut ready_q := u64[];
+    mut spawn_q := u64[];
+    mut rec_q := u64[];
+    for g in gcount {
+        dlen := deps[g].len();
+        exec_rem.push(dlen);
+        rec_rem.push(dlen);
+        if dlen == 0 {
+            prio_heap_push(&mut ready_q, g, &cp_work, &height, &src_sizes);
+            min_heap_push(&mut rec_q, g);
+        }
+    }
+    mut active_running := u64[];
+    mut running: u64 = 0;
+    mut build_failed := false;
+    total := gcount;
     mut prog := progress_init(progress_mode != 0, progress_mode == 2);
     build_start := host::now_ms();
     mut cached_count: u64 = 0;
@@ -3569,63 +3941,58 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             }
         }
     }
-    // A module run is started on this process's own token when nothing is running, and on a token
-    // from the jobserver otherwise; each is given back when a run is waited for (`running -= 1`
-    // below gives one back whenever this process holds one).
-    while built < groups.len() {
-        // Start every module whose dependencies are finished.
-        for g in groups.len() {
-            if (groups[g].done != 0) || (state[g] != 0) {
-                continue;
-            }
-            if !unit_ready(&groups, &base, g) {
+    // Main scheduling loop: resolve ready cache hits / skips immediately, launch misses in
+    // critical-path LPT order, drain finished modules in deterministic `rec_q` order, and poll
+    // running workers without HOL blocking.
+    while built < gcount {
+        // Stage A: drain all execution-ready modules (resolves cache hits and check skips in a
+        // single cascade without blocking on jobserver tokens, queueing misses into `spawn_q`).
+        while (ready_q.len() != 0) && (checking || !build_failed) {
+            g := prio_heap_pop(&mut ready_q, &cp_work, &height, &src_sizes);
+            if state[g] != 0 {
                 continue;
             }
             name := groups[g].name.copy();
             stem := path_join(dir, name);
-            // The modules this run reads: what it uses, and theirs. They are finished (that is what
-            // made this one ready), so their interfaces are whole; the run is told to read those
-            // and no others, whatever else is in the directory by now.
-            mut reads := u8[][];
-            for r in all_reads[g].len() {
-                reads.push(all_reads[g][r].copy());
-            }
-            // A module that reads one with errors is not checked: its turn records that.
-            if checking && reads_failed(&groups, &reads) {
+            if checking && reads_failed_exec(&exec_done, &all_read_idxs[g]) {
                 state[g] = 4;
                 skipped_count += 1;
+                exec_done[g] = 2;
+                for r in rdeps[g].len() {
+                    c := rdeps[g][r];
+                    exec_rem[c] -= 1;
+                    if exec_rem[c] == 0 {
+                        prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
+                    }
+                }
                 continue;
             }
-            // Whether another module of the program reads this one. A check of a module nothing reads -
-            // the program's root - writes no interface: no run of this build reads it, the interface
-            // directory is cleared by the next build, and the user's `grail check --interface DIR`
-            // takes its own path. Its run then records effects only for claims it checks (fx_begin).
             mut read_by := read_bys[g] != 0;
-            // The runtime is read by no group but writes `runtime.facts`, which every other run's
-            // effect summaries and cache key are computed from.
             if eq(name, "runtime") {
                 read_by = true;
             }
-            emits := !checking || read_by;
-            if cache != 0 {
-                keys[g] = unit_key(&mut store, id, target, name, &groups[g].files, ifaces, &reads);
+            if (cache != 0) && (unit_cacheable[g] != 0) {
+                keys[g] = unit_key(
+                    &mut store,
+                    id,
+                    target,
+                    name,
+                    &groups[g].files,
+                    &groups,
+                    &all_read_idxs[g],
+                    &iface_hashes,
+                    &facts_hashes,
+                    &unit_embeds[g],
+                    &unit_embed_digests[g],
+                    &unit_embed_sizes[g]
+                );
+                mut hit := false;
                 if checking {
-                    if unit_restore_check(&mut store, keys[g], ifaces, name, read_by) {
-                        state[g] = 2;
-                        cached_count += 1;
-                        if prog.enabled {
-                            // Like Cargo, every module is named as it goes by, cached ones too, and the bar moves
-                            // with each one.
-                            done_now := cached_count + finished_compiles + skipped_count;
-                            mut active := u8[];
-                            if prog.tty {
-                                active = active_module_names(&groups, &state);
-                            }
-                            progress_module_cached(&mut prog, checking, done_now, total, name, active);
-                        }
-                        continue;
-                    }
-                } else if unit_restore(&mut store, keys[g], stem, ifaces, name) {
+                    hit = unit_restore_check(&mut store, keys[g], ifaces, name, read_by);
+                } else {
+                    hit = unit_restore(&mut store, keys[g], stem, ifaces, name);
+                }
+                if hit {
                     state[g] = 2;
                     cached_count += 1;
                     if prog.enabled {
@@ -3636,12 +4003,33 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                         }
                         progress_module_cached(&mut prog, checking, done_now, total, name, active);
                     }
+                    record_unit_surfaces(&mut store, &groups, ifaces, g, true, &mut has_iface, &mut iface_hashes, &mut facts_hashes);
+                    exec_done[g] = 1;
+                    for r in rdeps[g].len() {
+                        c := rdeps[g][r];
+                        exec_rem[c] -= 1;
+                        if exec_rem[c] == 0 {
+                            prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
+                        }
+                    }
                     continue;
                 }
             }
+            prio_heap_push(&mut spawn_q, g, &cp_work, &height, &src_sizes);
+        }
+        // Stage B: launch ready misses in critical-path / LPT order while jobserver slots are free.
+        while (spawn_q.len() != 0) && (checking || !build_failed) {
             if (running != 0) && !jobs::take(&mut js) {
-                continue;
+                break;
             }
+            g := prio_heap_pop(&mut spawn_q, &cp_work, &height, &src_sizes);
+            name := groups[g].name.copy();
+            stem := path_join(dir, name);
+            mut read_by := read_bys[g] != 0;
+            if eq(name, "runtime") {
+                read_by = true;
+            }
+            emits := !checking || read_by;
             // One process, two steps: this module's code alone, global so the link can bind it,
             // read against the interfaces of the modules it uses; then the assembler.
             mut run := u8[][compiler.copy(), copy("unit-build")];
@@ -3657,17 +4045,13 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             if !eq(name, base[0]) {
                 compile.push(copy("--use"));
                 compile.push(ifaces.copy());
-                // Every interface in that directory was written by a run of this build or restored
-                // from a store blob whose bytes hashed to its name: the run need not hash each one
-                // again to check its trailer.
                 compile.push(copy("--use-vouched"));
-                // A module with no interface file has no surface to read (the runtime's is the
-                // compiler's own knowledge of it).
                 compile.push(copy("--use-named"));
-                for r in reads.len() {
-                    if host::exists(path_join(ifaces, cat(reads[r], ".iface"))) != 0 {
+                for r in all_read_idxs[g].len() {
+                    ri := all_read_idxs[g][r];
+                    if has_iface[ri] != 0 {
                         compile.push(copy("--use-module"));
-                        compile.push(reads[r].copy());
+                        compile.push(groups[ri].name.copy());
                     }
                 }
             }
@@ -3676,22 +4060,13 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 compile.push(ifaces.copy());
             }
             compile.push(copy("--separate"));
-            // `GRAIL_FN_CACHE=0` turns the per-function layer off and leaves the module store on: every
-            // body of a module run that misses is compiled, as a build with no unit store compiles
-            // it. It is the reference `tools/cache-test.mjs` compares a replayed module against.
-            if (cache != 0) && (release == 0) && !eq(host::env("GRAIL_FN_CACHE"), "0") {
-                // The per-function codegen cache: a module run that misses can still replay the
-                // functions whose inputs did not move (docs/design/incremental-compilation.md).
-                // It is one directory inside this build's store, so a prune drops it with the rest.
+            // Skip per-function codegen cache on units that use `@embed` so an asset edit cannot
+            // replay stale embedded rodata from an unchanged function body.
+            if (cache != 0) && (release == 0) && (unit_has_embed[g] == 0) && !eq(host::env("GRAIL_FN_CACHE"), "0") {
                 compile.push(copy("--fn-cache"));
                 compile.push(fn_store(store.root));
-                // The compiler's own digest: a unit is code this binary emitted, so a rebuilt
-                // compiler must not replay the previous one's.
                 compile.push(copy("--fn-cache-id"));
                 compile.push(id.compiler.copy());
-                // The module's unit pack: one file for all its units, named by what the module is
-                // (target and name, and the files it is built from), not by its contents, so an
-                // edit refiles the module's own pack and no other (fncache "Packs").
                 mut pack_id := copy(target);
                 if lib_kind != 0 {
                     push_bytes(&mut pack_id, "-pic");
@@ -3711,12 +4086,10 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             if !eq(name, entry_name) {
                 compile.push(copy("--no-entry"));
             }
-            // The internal assembler (`grail asm`) runs inside the module's compiler run.
             inproc := !checking && (prefix.len() >= 2) && eq(item(&prefix, 1), "asm");
             if inproc {
                 compile.push(copy("--object"));
                 if release != 0 {
-                    // The native part; llvm-compile puts it in the unit's archive.
                     compile.push(release_part(cat(stem, ".o")));
                 } else {
                     compile.push(cat(stem, ".o"));
@@ -3727,8 +4100,6 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 compile.push(groups[g].files[f].copy());
             }
             if checking || (inproc && (release == 0)) {
-                // Only the compiler: a check has no assembly to turn into an object, and an
-                // in-process assembly has its object when the run ends.
                 run = u8[][];
                 for k in compile.len() {
                     run.push(compile[k].copy());
@@ -3738,8 +4109,6 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 for k in compile.len() {
                     run.push(compile[k].copy());
                 }
-                // In-process assembly needs no assembler step: the compiler run wrote the object
-                // (`--object`); a release unit still has its LLVM module to compile and archive.
                 unit_object := cat(stem, ".o");
                 if inproc && (release != 0) {
                     steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0);
@@ -3776,8 +4145,6 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             for k in env.len() {
                 child_env.push(item(&env, k));
             }
-            // The run dies with this driver (os-linux.grl, rt_parent_watch): a driver killed by a
-            // timeout, an editor or the OOM killer leaves no compiler running on behind it.
             if self_pid.len() != 0 {
                 child_env.push(cat("GRAIL_PARENT=", self_pid));
             }
@@ -3794,6 +4161,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             state[g] = 1;
             pids[g] = pid;
             pipes[g] = pair[0];
+            active_running.push(g);
             running += 1;
             started_compiles += 1;
             if prog.enabled {
@@ -3806,121 +4174,60 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                 progress_module_start(&mut prog, checking, started_now, total, name, done_now, active);
             }
         }
-        // The next module to record: the first unfinished one whose dependencies are finished,
-        // which is the one a build of one module at a time would be on.
-        mut pick := groups.len();
-        for g in groups.len() {
-            if (pick == groups.len()) && (groups[g].done == 0) && unit_ready(&groups, &base, g) {
-                pick = g;
+        // Stage C: drain every completed module ready in deterministic `rec_q` order.
+        while rec_q.len() != 0 {
+            pick := rec_q[0];
+            if (state[pick] == 0) || (state[pick] == 1) {
+                break;
             }
-        }
-        if pick == groups.len() {
-            progress_bar_clear(&mut prog);
-            say(
-                "grail: --per-module found a cycle of `use` between modules; build without --per-module"
-            );
-            return 1;
-        }
-        if state[pick] == 4 {
-            // Not checked: it reads a module with errors, whose interface it would be checked
-            // against. One line, in the order the modules are recorded, and its readers in turn.
-            progress_bar_clear(&mut prog);
-            pick_reads := unit_reads(&groups, &base, pick);
-            mut line := cat("grail: not checked: `", groups[pick].name);
-            line = cat(line, "` depends on `");
-            line = cat(line, failed_read(&groups, &pick_reads));
-            line = cat(line, "`, which has errors");
-            say(line);
-            groups[pick].done = 2;
-            failed += 1;
-            built += 1;
-            continue;
-        }
-        if (state[pick] == 0) || (state[pick] == 1) {
-            // Poll every running worker so progress updates the instant any worker finishes and freed
-            // jobserver tokens launch the next ready module immediately, while recording still runs
-            // in deterministic `pick` order below.
-            mut focus := pick;
-            if state[pick] == 0 {
-                focus = groups.len();
-                for g in groups.len() {
-                    if (focus == groups.len()) && (state[g] == 1) {
-                        focus = g;
+            min_heap_pop(&mut rec_q);
+            if state[pick] == 4 {
+                progress_bar_clear(&mut prog);
+                mut line := cat("grail: not checked: `", groups[pick].name);
+                line = cat(line, "` depends on `");
+                line = cat(line, failed_read_idx(&groups, &all_read_idxs[pick]));
+                line = cat(line, "`, which has errors");
+                say(line);
+                groups[pick].done = 2;
+                failed += 1;
+                built += 1;
+                for r in rdeps[pick].len() {
+                    c := rdeps[pick][r];
+                    rec_rem[c] -= 1;
+                    if rec_rem[c] == 0 {
+                        min_heap_push(&mut rec_q, c);
                     }
                 }
-                if focus == groups.len() {
+                continue;
+            }
+            name := groups[pick].name.copy();
+            stem := path_join(dir, name);
+            unit_asm := cat(stem, ".s");
+            unit_obj := cat(stem, ".o");
+            if (state[pick] == 2) && checking {
+                store.hits += 1;
+                groups[pick].done = 1;
+                built += 1;
+                for r in rdeps[pick].len() {
+                    c := rdeps[pick][r];
+                    rec_rem[c] -= 1;
+                    if rec_rem[c] == 0 {
+                        min_heap_push(&mut rec_q, c);
+                    }
+                }
+                continue;
+            }
+            if state[pick] == 2 {
+                store.hits += 1;
+            } else {
+                said := (&mut outputs[pick]).replace(u8[]);
+                status := statuses[pick];
+                if said.len() != 0 {
                     progress_bar_clear(&mut prog);
-                    say("grail: a module is ready and nothing is running to wait for");
-                    return 1;
-                }
-            }
-            mut reaped := false;
-            while !reaped {
-                mut activity := false;
-                for g in groups.len() {
-                    if state[g] != 1 {
-                        continue;
-                    }
-                    if host::ready(pipes[g], 0) != 1 {
-                        continue;
-                    }
-                    chunk := host::read_fd(pipes[g], 65536);
-                    if chunk.len() != 0 {
-                        mut prev := (&mut outputs[g]).replace(u8[]);
-                        push_bytes(&mut prev, chunk);
-                        outputs[g] = prev;
-                        activity = true;
-                    } else {
-                        host::close(pipes[g]);
-                        statuses[g] = host::wait(pids[g]);
-                        state[g] = 3;
-                        running -= 1;
-                        jobs::give(&mut js);
-                        finished_compiles += 1;
-                        if prog.enabled {
-                            mut ms: u64 = 0;
-                            now := host::now_ms();
-                            if starts[g] < now {
-                                ms = now - starts[g];
-                            }
-                            done_now := cached_count + finished_compiles + skipped_count;
-                            if statuses[g] != 0 {
-                                progress_module_failed(&mut prog, groups[g].name, ms);
-                                if checking && prog.tty && (running > 0) {
-                                    active := active_module_names(&groups, &state);
-                                    progress_bar_draw(&mut prog, "Checking", done_now, total, active);
-                                }
-                            } else if prog.verbose {
-                                mut active := u8[];
-                                if prog.tty {
-                                    active = active_module_names_timed(&groups, &state, &starts, now);
-                                }
-                                progress_module_done(&mut prog, checking, done_now, total, groups[g].name, ms, active);
-                            } else if prog.tty {
-                                active := active_module_names_timed(&groups, &state, &starts, now);
-                                mut dur := copy("in ");
-                                push_bytes(&mut dur, format_duration(ms));
-                                if checking {
-                                    progress_emit_step(&mut prog, "Checked", 4, "", groups[g].name, dur, "Checking", done_now, total, active);
-                                } else {
-                                    progress_emit_step(&mut prog, "Compiled", 4, "", groups[g].name, dur, "Building", done_now, total, active);
-                                }
-                            }
-                        }
-                        reaped = true;
-                        activity = true;
-                    }
-                }
-                if !reaped && !activity {
-                    mut wait_ms: u64 = 20;
-                    if running == 1 {
-                        wait_ms = 100;
-                    }
-                    host::ready(pipes[focus], wait_ms);
-                    if prog.enabled && prog.tty && (running > 0) {
-                        tick_now := host::now_ms();
+                    host::print(said);
+                    if prog.enabled && prog.tty && (running > 0) && ((status == 0) || checking) {
                         done_now := cached_count + finished_compiles + skipped_count;
-                        active := active_module_names_timed(&groups, &state, &starts, tick_now);
+                        active := active_module_names(&groups, &state);
                         if checking {
                             progress_bar_draw(&mut prog, "Checking", done_now, total, active);
                         } else {
@@ -3928,33 +4235,227 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                         }
                     }
                 }
+                if checking && (status != 0) {
+                    groups[pick].done = 2;
+                    failed += 1;
+                    built += 1;
+                    for r in rdeps[pick].len() {
+                        c := rdeps[pick][r];
+                        rec_rem[c] -= 1;
+                        if rec_rem[c] == 0 {
+                            min_heap_push(&mut rec_q, c);
+                        }
+                    }
+                    continue;
+                }
+                if checking {
+                    if cache != 0 {
+                        store.misses += 1;
+                        store.names.push(name.copy());
+                        if unit_cacheable[pick] != 0 {
+                            unit_file_check(&mut store, keys[pick], ifaces, name);
+                        }
+                    }
+                    groups[pick].done = 1;
+                    built += 1;
+                    for r in rdeps[pick].len() {
+                        c := rdeps[pick][r];
+                        rec_rem[c] -= 1;
+                        if rec_rem[c] == 0 {
+                            min_heap_push(&mut rec_q, c);
+                        }
+                    }
+                    continue;
+                }
+                if status != 0 {
+                    progress_bar_clear(&mut prog);
+                    for ai in active_running.len() {
+                        ag := active_running[ai];
+                        host::close(pipes[ag]);
+                        host::wait(pids[ag]);
+                    }
+                    return 1;
+                }
+                if cache != 0 {
+                    store.misses += 1;
+                    store.names.push(name.copy());
+                }
+                if write_unit_links(stem, unit_asm, &groups[pick].files) != 0 {
+                    progress_bar_clear(&mut prog);
+                    for ai in active_running.len() {
+                        ag := active_running[ai];
+                        host::close(pipes[ag]);
+                        host::wait(pids[ag]);
+                    }
+                    say("grail: could not write a module's link inputs");
+                    return 1;
+                }
+                if (cache != 0) && (unit_cacheable[pick] != 0) {
+                    unit_file(&mut store, keys[pick], stem, ifaces, name);
+                }
             }
-            if state[pick] != 3 {
-                continue;
+            objects.push(unit_obj);
+            for l in unit_links(stem) {
+                if starts(l, "export:") {
+                    add_link(&mut exports, tail_from(l, 7));
+                } else {
+                    add_link(&mut link, l);
+                }
             }
-        }
-        name := groups[pick].name.copy();
-        stem := path_join(dir, name);
-        unit_asm := cat(stem, ".s");
-        unit_obj := cat(stem, ".o");
-        if (state[pick] == 2) && checking {
-            store.hits += 1;
             groups[pick].done = 1;
             built += 1;
-            continue;
+            for r in rdeps[pick].len() {
+                c := rdeps[pick][r];
+                rec_rem[c] -= 1;
+                if rec_rem[c] == 0 {
+                    min_heap_push(&mut rec_q, c);
+                }
+            }
         }
-        if state[pick] == 2 {
-            store.hits += 1;
-        } else {
-            // Whatever the run printed, then how it ended.
-            said := (&mut outputs[pick]).replace(u8[]);
-            status := statuses[pick];
-            if said.len() != 0 {
-                progress_bar_clear(&mut prog);
-                host::print(said);
-                if prog.enabled && prog.tty && (running > 0) && ((status == 0) || checking) {
+        if built >= gcount {
+            break;
+        }
+        if rec_q.len() == 0 {
+            progress_bar_clear(&mut prog);
+            for ai in active_running.len() {
+                ag := active_running[ai];
+                host::close(pipes[ag]);
+                host::wait(pids[ag]);
+            }
+            say(
+                "grail: --per-module found a cycle of `use` between modules; build without --per-module"
+            );
+            return 1;
+        }
+        // In a non-check build where a module already failed and the next deterministic `pick`
+        // was never started, print the first failed module's output, reap running children, and fail.
+        if !checking && build_failed && (state[rec_q[0]] == 0) {
+            progress_bar_clear(&mut prog);
+            for fg in gcount {
+                if (state[fg] == 3) && (statuses[fg] != 0) {
+                    said := (&mut outputs[fg]).replace(u8[]);
+                    if said.len() != 0 {
+                        host::print(said);
+                    }
+                    break;
+                }
+            }
+            for ai in active_running.len() {
+                ag := active_running[ai];
+                host::close(pipes[ag]);
+                host::wait(pids[ag]);
+            }
+            return 1;
+        }
+        // Stage D: poll active running workers; any worker that finishes immediately unlocks its
+        // dependents into `ready_q` and returns to Stage A/B without waiting on `rec_q[0]`.
+        if running == 0 {
+            if (ready_q.len() != 0) || (spawn_q.len() != 0) {
+                continue;
+            }
+            progress_bar_clear(&mut prog);
+            say("grail: a module is ready and nothing is running to wait for");
+            return 1;
+        }
+        mut focus := active_running[0];
+        if state[rec_q[0]] == 1 {
+            focus = rec_q[0];
+        }
+        mut reaped := false;
+        while !reaped {
+            mut activity := false;
+            mut ai: u64 = 0;
+            while ai < active_running.len() {
+                g := active_running[ai];
+                if host::ready(pipes[g], 0) != 1 {
+                    ai += 1;
+                    continue;
+                }
+                chunk := host::read_fd(pipes[g], 65536);
+                if chunk.len() != 0 {
+                    mut prev := (&mut outputs[g]).replace(u8[]);
+                    push_bytes(&mut prev, chunk);
+                    outputs[g] = prev;
+                    activity = true;
+                    ai += 1;
+                } else {
+                    host::close(pipes[g]);
+                    statuses[g] = host::wait(pids[g]);
+                    state[g] = 3;
+                    last_ag := active_running.pop()!;
+                    if ai < active_running.len() {
+                        active_running[ai] = last_ag;
+                    }
+                    running -= 1;
+                    jobs::give(&mut js);
+                    finished_compiles += 1;
+                    if prog.enabled {
+                        mut ms: u64 = 0;
+                        now := host::now_ms();
+                        if starts[g] < now {
+                            ms = now - starts[g];
+                        }
+                        done_now := cached_count + finished_compiles + skipped_count;
+                        if statuses[g] != 0 {
+                            progress_module_failed(&mut prog, groups[g].name, ms);
+                            if checking && prog.tty && (running > 0) {
+                                active := active_module_names(&groups, &state);
+                                progress_bar_draw(&mut prog, "Checking", done_now, total, active);
+                            }
+                        } else if prog.verbose {
+                            mut active := u8[];
+                            if prog.tty {
+                                active = active_module_names_timed(&groups, &state, &starts, now);
+                            }
+                            progress_module_done(&mut prog, checking, done_now, total, groups[g].name, ms, active);
+                        } else if prog.tty {
+                            active := active_module_names_timed(&groups, &state, &starts, now);
+                            mut dur := copy("in ");
+                            push_bytes(&mut dur, format_duration(ms));
+                            if checking {
+                                progress_emit_step(&mut prog, "Checked", 4, "", groups[g].name, dur, "Checking", done_now, total, active);
+                            } else {
+                                progress_emit_step(&mut prog, "Compiled", 4, "", groups[g].name, dur, "Building", done_now, total, active);
+                            }
+                        }
+                    }
+                    // Immediately unlock dependents of any completed module (eliminates HOL blocking).
+                    if statuses[g] == 0 {
+                        record_unit_surfaces(&mut store, &groups, ifaces, g, cache != 0, &mut has_iface, &mut iface_hashes, &mut facts_hashes);
+                        exec_done[g] = 1;
+                        for r in rdeps[g].len() {
+                            c := rdeps[g][r];
+                            exec_rem[c] -= 1;
+                            if exec_rem[c] == 0 {
+                                prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
+                            }
+                        }
+                    } else if checking {
+                        exec_done[g] = 2;
+                        for r in rdeps[g].len() {
+                            c := rdeps[g][r];
+                            exec_rem[c] -= 1;
+                            if exec_rem[c] == 0 {
+                                prio_heap_push(&mut ready_q, c, &cp_work, &height, &src_sizes);
+                            }
+                        }
+                    } else {
+                        build_failed = true;
+                    }
+                    reaped = true;
+                    activity = true;
+                }
+            }
+            if !reaped && !activity {
+                mut wait_ms: u64 = 20;
+                if running == 1 {
+                    wait_ms = 100;
+                }
+                host::ready(pipes[focus], wait_ms);
+                if prog.enabled && prog.tty && (running > 0) {
+                    tick_now := host::now_ms();
                     done_now := cached_count + finished_compiles + skipped_count;
-                    active := active_module_names(&groups, &state);
+                    active := active_module_names_timed(&groups, &state, &starts, tick_now);
                     if checking {
                         progress_bar_draw(&mut prog, "Checking", done_now, total, active);
                     } else {
@@ -3962,58 +4463,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     }
                 }
             }
-            if checking && (status != 0) {
-                // A check goes on: this module's errors are given, the modules that read it are not
-                // checked, and the others still are.
-                groups[pick].done = 2;
-                failed += 1;
-                built += 1;
-                continue;
-            }
-            if checking {
-                if cache != 0 {
-                    store.misses += 1;
-                    store.names.push(name.copy());
-                    unit_file_check(&mut store, keys[pick], ifaces, name);
-                }
-                groups[pick].done = 1;
-                built += 1;
-                continue;
-            }
-            if status != 0 {
-                progress_bar_clear(&mut prog);
-                // The modules still running are left to finish; nothing of theirs is recorded.
-                for g in groups.len() {
-                    if state[g] == 1 {
-                        host::close(pipes[g]);
-                        host::wait(pids[g]);
-                    }
-                }
-                return 1;
-            }
-            if cache != 0 {
-                store.misses += 1;
-                store.names.push(name.copy());
-            }
-            if write_unit_links(stem, unit_asm, &groups[pick].files) != 0 {
-                progress_bar_clear(&mut prog);
-                say("grail: could not write a module's link inputs");
-                return 1;
-            }
-            if cache != 0 {
-                unit_file(&mut store, keys[pick], stem, ifaces, name);
-            }
         }
-        objects.push(unit_obj);
-        for l in unit_links(stem) {
-            if starts(l, "export:") {
-                add_link(&mut exports, tail_from(l, 7));
-            } else {
-                add_link(&mut link, l);
-            }
-        }
-        groups[pick].done = 1;
-        built += 1;
     }
     progress_bar_clear(&mut prog);
     if checking {
@@ -4051,44 +4501,51 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     }
     if cache != 0 {
         cache_report(&mut store, 1, prog.verbose);
-        // The image is this build's answer for as long as every input and every file the link named
-        // is the one it was linked from, so a rebuild of unchanged sources runs nothing at all.
-        image := cache_blob_put_image(&mut store, output);
-        if image.len() == 64 {
-            mut record := u8[];
-            push_bytes(&mut record, "// grail-cache-program 1\nblob ");
-            push_bytes(&mut record, image);
-            push_bytes(&mut record, "\nparts ");
-            cache_decimal(&mut record, groups.len());
-            push_bytes(&mut record, "\noutput ");
-            push_bytes(&mut record, output);
-            record.push(10);
-            for i in link.len() {
-                input := item(&link, i);
-                if host::exists(input) != 0 {
-                    push_bytes(&mut record, "link ");
-                    push_bytes(&mut record, cache_digest_file(&mut store, input));
-                    record.push(32);
-                    push_bytes(&mut record, input);
-                    record.push(10);
-                }
-            }
-            // Every module source this build compiles, not only the ones the command line named: `use`
-            // resolution adds the standard closure, and the image shortcut has to see an edit there
-            // (docs/design/separate-compilation.md, "What a run compiles, and what it writes").
-            for g in groups.len() {
-                for f in groups[g].files.len() {
-                    source := groups[g].files[f].copy();
-                    if host::exists(source) != 0 {
-                        push_bytes(&mut record, "source ");
-                        push_bytes(&mut record, cache_digest_file(&mut store, source));
+        // The image is this build's answer for as long as every source, link input, and embedded
+        // asset is unchanged. Skip filing the whole-program shortcut if any unit had an untracked
+        // `@embed`.
+        if all_units_cacheable {
+            image := cache_blob_put_image(&mut store, output);
+            if image.len() == 64 {
+                mut record := u8[];
+                push_bytes(&mut record, "// grail-cache-program 1\nblob ");
+                push_bytes(&mut record, image);
+                push_bytes(&mut record, "\nparts ");
+                cache_decimal(&mut record, gcount);
+                push_bytes(&mut record, "\noutput ");
+                push_bytes(&mut record, output);
+                record.push(10);
+                for i in link.len() {
+                    input := item(&link, i);
+                    if host::exists(input) != 0 {
+                        push_bytes(&mut record, "link ");
+                        push_bytes(&mut record, cache_digest_file(&mut store, input));
                         record.push(32);
-                        push_bytes(&mut record, source);
+                        push_bytes(&mut record, input);
                         record.push(10);
                     }
                 }
+                for g in gcount {
+                    for f in groups[g].files.len() {
+                        source := groups[g].files[f].copy();
+                        if host::exists(source) != 0 {
+                            push_bytes(&mut record, "source ");
+                            push_bytes(&mut record, cache_digest_file(&mut store, source));
+                            record.push(32);
+                            push_bytes(&mut record, source);
+                            record.push(10);
+                        }
+                    }
+                    for e in unit_embeds[g].len() {
+                        push_bytes(&mut record, "embed ");
+                        push_bytes(&mut record, unit_embed_digests[g][e]);
+                        record.push(32);
+                        push_bytes(&mut record, unit_embeds[g][e]);
+                        record.push(10);
+                    }
+                }
+                cache_record_put(&mut store, "prog", program, record);
             }
-            cache_record_put(&mut store, "prog", program, record);
         }
     }
     // Last, after everything this build files: the store is measured with it in.
@@ -4380,6 +4837,10 @@ struct Cache {
     seen: FileInfo[],
     // 1 once the record of seen[k] is written.
     seen_filed: u64[],
+    // 1 when seen[k] holds full prescan facts (not digest-only).
+    seen_scanned: u64[],
+    // Open-addressing hash index over seen_paths (entry index + 1, 0 = empty).
+    seen_slots: u64[],
     // Module sets resolved from a file the probe read too soon after its write (resolved_note): the
     // record, and the files it waits on, written by cache_seen_flush once they are verified.
     pend_notes: u8[][],
@@ -4813,7 +5274,46 @@ struct FileInfo {
     digest: u8[],
     module: u8[],
     uses: u8[][],
-    embed: bool
+    embeds: u8[][],
+    embed_untracked: bool
+}
+fn empty_file_info() -> FileInfo {
+    return FileInfo { digest: u8[], module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
+}
+fn clone_file_info<a>(info: &a FileInfo) -> FileInfo {
+    mut uses := u8[][];
+    for u in info.uses.len() {
+        uses.push(info.uses[u].copy());
+    }
+    mut embeds := u8[][];
+    for e in info.embeds.len() {
+        embeds.push(info.embeds[e].copy());
+    }
+    return FileInfo {
+        digest: info.digest.copy(),
+        module: info.module.copy(),
+        uses: uses,
+        embeds: embeds,
+        embed_untracked: info.embed_untracked
+    };
+}
+// Resolve `@embed(rel)` relative to `src_path`, matching native.grl's embed_file exactly.
+fn resolve_embed_path<a, b>(src_path: &a [u8], rel: &b [u8]) -> u8[] {
+    if (rel.len() != 0) && (rel[0] == 47) {
+        return copy(rel);
+    }
+    mut cut := 0;
+    for i in src_path.len() {
+        if src_path[i] == 47 {
+            cut = i + 1;
+        }
+    }
+    mut joined := u8[];
+    for i in cut {
+        joined.push(src_path[i]);
+    }
+    push_bytes(&mut joined, rel);
+    return joined;
 }
 // A file's identity as the kernel reports it: size, modification time to the nanosecond, inode and
 // device - what cargo and go compare before they hash. Empty when it is not a regular file. A
@@ -4870,163 +5370,638 @@ fn fp_path<a, b>(c: &a mut Cache, path: &b [u8]) -> u8[] {
     h := store_hash(name);
     return path_join(path_join(c.root, "fp"), h[0..32]);
 }
-// The word after each line-leading `keyword` (`module NAME;`, `use NAME;`).
-fn source_words<a, b>(text: &a [u8], keyword: &b [u8]) -> u8[][] {
-    mut out := u8[][];
-    mut i := 0;
-    while i < text.len() {
-        while (i < text.len()) && ((text[i] == 32) || (text[i] == 9) || (text[i] == 13)) {
-            i += 1;
-        }
-        mut start := i;
-        while (i < text.len()) && ident_byte(text[i]) {
-            i += 1;
-        }
-        if eq(text[start..i], keyword) {
-            while (i < text.len()) && ((text[i] == 32) || (text[i] == 9)) {
-                i += 1;
-            }
-            start = i;
-            while (i < text.len()) && ident_byte(text[i]) {
-                i += 1;
-            }
-            if i != start {
-                out.push(text[start..i].copy());
-            }
-        }
-        while (i < text.len()) && (text[i] != 10) {
-            i += 1;
-        }
-        i += 1;
-    }
-    return out;
+// Single-pass source prescan: collects module declaration, `use` lines, qualified paths,
+// `@derive(...)` modules, `@embed(...)` asset paths, implicit method calls (`iter`, `vecs`,
+// `strings`, `math`, `pool`), map syntax (`[K: V]`), and parenthesised ranges `(a..b)` in one pass.
+struct Prescan {
+    module: u8[],
+    uses: u8[][],
+    qualified: u8[][],
+    embeds: u8[][],
+    embed_untracked: bool,
+    method_bits: u64,
+    derive_bits: u64,
+    has_map: bool,
+    has_range: bool
 }
-fn source_uses<a>(text: &a [u8]) -> u8[][] {
-    mut out := u8[][];
-    mut i := 0;
-    while i < text.len() {
-        while (i < text.len()) && ((text[i] == 32) || (text[i] == 9) || (text[i] == 13)) {
-            i += 1;
-        }
-        mut start := i;
-        while (i < text.len()) && ident_byte(text[i]) {
-            i += 1;
-        }
-        if eq(text[start..i], "pub") {
-            while (i < text.len()) && ((text[i] == 32) || (text[i] == 9)) {
-                i += 1;
-            }
-            if (i < text.len()) && (text[i] == 40) {
-                i += 1;
-                while (i < text.len()) && (text[i] != 41) && (text[i] != 10) {
-                    i += 1;
-                }
-                if (i < text.len()) && (text[i] == 41) {
-                    i += 1;
-                }
-                while (i < text.len()) && ((text[i] == 32) || (text[i] == 9)) {
-                    i += 1;
-                }
-            }
-            start = i;
-            while (i < text.len()) && ident_byte(text[i]) {
-                i += 1;
-            }
-        }
-        if eq(text[start..i], "use") {
-            while (i < text.len()) && ((text[i] == 32) || (text[i] == 9)) {
-                i += 1;
-            }
-            start = i;
-            while (i < text.len()) && ident_byte(text[i]) {
-                i += 1;
-            }
-            if i != start {
-                out.push(text[start..i].copy());
-            }
-        }
-        while (i < text.len()) && (text[i] != 10) {
-            i += 1;
-        }
-        i += 1;
-    }
-    return out;
+fn ident_start(c: u8) -> bool {
+    return ((c >= 97) && (c <= 122)) || ((c >= 65) && (c <= 90)) || (c == 95);
 }
-fn mentions_embed<a>(text: &a [u8]) -> bool {
-    needle := "@embed(";
-    mut i := 0;
-    while i + needle.len() <= text.len() {
-        if text[i] == 64 {
-            mut hit := true;
-            for j in needle.len() {
-                if text[i + j] != needle[j] {
-                    hit = false;
+// Bitmask for implicit stdlib method calls: 1=iter, 2=vecs, 4=strings, 8=math, 16=pool.
+fn classify_method<a>(word: &a [u8]) -> u64 {
+    n := word.len();
+    if n == 0 {
+        return 0;
+    }
+    c0 := word[0];
+    if c0 == 97 {
+        if eq(word, "all") || eq(word, "any") { return 2; }
+        if eq(word, "acos") || eq(word, "asin") || eq(word, "atan") || eq(word, "atan2") { return 8; }
+        return 0;
+    }
+    if c0 == 98 {
+        if eq(word, "binary_search") { return 2; }
+        return 0;
+    }
+    if c0 == 99 {
+        if eq(word, "contains") || eq(word, "count") { return 2; }
+        if eq(word, "char_count") || eq(word, "char_indices") || eq(word, "chars") || eq(word, "chunks") { return 4; }
+        if eq(word, "cos") { return 8; }
+        return 0;
+    }
+    if c0 == 100 {
+        if eq(word, "dedup") { return 2; }
+        return 0;
+    }
+    if c0 == 101 {
+        if eq(word, "exp") || eq(word, "exp2") || eq(word, "exp_m1") { return 8; }
+        return 0;
+    }
+    if c0 == 102 {
+        if eq(word, "find") { return 6; }
+        if eq(word, "filter") || eq(word, "filter_map") || eq(word, "first") || eq(word, "flat_map") || eq(word, "fold") || eq(word, "for_each") { return 2; }
+        if eq(word, "fmod") { return 8; }
+        return 0;
+    }
+    if c0 == 103 {
+        if eq(word, "get") { return 2; }
+        return 0;
+    }
+    if c0 == 104 {
+        if eq(word, "hypot") { return 8; }
+        return 0;
+    }
+    if c0 == 105 {
+        if eq(word, "iter") { return 1; }
+        if eq(word, "insert_sorted") || eq(word, "into_iter") || eq(word, "is_sorted") { return 2; }
+        if eq(word, "is_char_boundary") || eq(word, "is_utf8") { return 4; }
+        return 0;
+    }
+    if c0 == 106 {
+        if eq(word, "join") { return 4; }
+        return 0;
+    }
+    if c0 == 108 {
+        if eq(word, "last") { return 2; }
+        if eq(word, "lines") { return 4; }
+        if eq(word, "ln") || eq(word, "ln_1p") || eq(word, "log10") || eq(word, "log2") { return 8; }
+        return 0;
+    }
+    if c0 == 109 {
+        if eq(word, "map") || eq(word, "max") || eq(word, "max_by_key") || eq(word, "max_index") || eq(word, "min") || eq(word, "min_by_key") || eq(word, "min_index") { return 2; }
+        return 0;
+    }
+    if c0 == 112 {
+        if eq(word, "par_map") { return 16; }
+        if eq(word, "position") { return 2; }
+        if eq(word, "parse_f64") || eq(word, "parse_i64") || eq(word, "parse_u64") { return 4; }
+        if eq(word, "pow") || eq(word, "powi") { return 8; }
+        return 0;
+    }
+    if c0 == 114 {
+        if eq(word, "reduce") { return 2; }
+        return 0;
+    }
+    if c0 == 115 {
+        if eq(word, "sort") || eq(word, "sort_by") || eq(word, "sort_by_key") || eq(word, "sum") { return 2; }
+        if eq(word, "slice_chars") || eq(word, "split") || eq(word, "split_owned") || eq(word, "split_whitespace") { return 4; }
+        if eq(word, "sin") { return 8; }
+        return 0;
+    }
+    if c0 == 116 {
+        if eq(word, "to_str") || eq(word, "to_text_lossy") || eq(word, "trim") || eq(word, "trim_end") || eq(word, "trim_start") { return 4; }
+        if eq(word, "tan") || eq(word, "tanh") { return 8; }
+        return 0;
+    }
+    if c0 == 117 {
+        if eq(word, "utf8_error") { return 4; }
+        return 0;
+    }
+    if c0 == 119 {
+        if eq(word, "windows") { return 4; }
+        return 0;
+    }
+    return 0;
+}
+fn prescan_push_unique<a, b>(list: &a mut u8[][], item_bytes: &b [u8]) {
+    if (list.len() != 0) && eq(list[list.len() - 1], item_bytes) {
+        return;
+    }
+    for k in list.len() {
+        if eq(list[k], item_bytes) {
+            return;
+        }
+    }
+    list.push(copy(item_bytes));
+    return;
+}
+// Parse the argument of `@embed(...)` starting just after `(`. Returns index after `)` if valid,
+// or 0 if dynamic / malformed (caller marks embed_untracked).
+fn prescan_parse_embed<a, b>(text: &a [u8], pos: u64, out_path: &b mut u8[]) -> u64 {
+    n := text.len();
+    mut j := pos;
+    while (j < n) && ((text[j] == 32) || (text[j] == 9) || (text[j] == 10) || (text[j] == 13)) {
+        j += 1;
+    }
+    if j >= n {
+        return 0;
+    }
+    if text[j] == 34 {
+        // Normal string literal `"..."`.
+        j += 1;
+        while (j < n) && (text[j] != 34) {
+            if text[j] == 92 {
+                j += 1;
+                if j >= n {
+                    return 0;
+                }
+                e := text[j];
+                if e == 92 {
+                    out_path.push(92);
+                } else if e == 34 {
+                    out_path.push(34);
+                } else if e == 39 {
+                    out_path.push(39);
+                } else if e == 116 {
+                    out_path.push(9);
+                } else if e == 48 {
+                    out_path.push(0);
+                } else {
+                    // Reject newline/CR/unicode/hex escapes so fp/ line format stays lossless and exact.
+                    return 0;
+                }
+                j += 1;
+                continue;
+            }
+            if (text[j] == 10) || (text[j] == 13) {
+                return 0;
+            }
+            out_path.push(text[j]);
+            j += 1;
+        }
+        if (j >= n) || (text[j] != 34) {
+            return 0;
+        }
+        j += 1;
+    } else if (text[j] == 114) && (j + 1 < n) && ((text[j + 1] == 34) || (text[j + 1] == 35)) {
+        // Raw string literal `r"..."` or `r#"..."#`.
+        j += 1;
+        mut hashes := 0;
+        while (j < n) && (text[j] == 35) {
+            hashes += 1;
+            j += 1;
+        }
+        if (j >= n) || (text[j] != 34) {
+            return 0;
+        }
+        j += 1;
+        mut closed := false;
+        while j < n {
+            if text[j] == 34 {
+                mut ok := true;
+                if j + hashes >= n {
+                    return 0;
+                }
+                for h in hashes {
+                    if text[j + 1 + h] != 35 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    j = j + 1 + hashes;
+                    closed = true;
                     break;
                 }
             }
-            if hit {
-                return true;
+            if (text[j] == 10) || (text[j] == 13) {
+                return 0;
             }
+            out_path.push(text[j]);
+            j += 1;
         }
+        if !closed {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    while (j < n) && ((text[j] == 32) || (text[j] == 9) || (text[j] == 10) || (text[j] == 13)) {
+        j += 1;
+    }
+    if (j >= n) || (text[j] != 41) {
+        return 0;
+    }
+    return j + 1;
+}
+fn prescan_code<a, b>(text: &a [u8], st: &b mut Prescan, top_level: bool) {
+    n := text.len();
+    mut depth := u8[];
+    mut pdepth: u64 = 0;
+    mut bdepth: u64 = 0;
+    mut at_line_start := top_level;
+    mut i: u64 = 0;
+    while i < n {
+        ch := text[i];
+        if ch == 10 {
+            at_line_start = top_level;
+            i += 1;
+            continue;
+        }
+        if (ch == 32) || (ch == 9) || (ch == 13) {
+            i += 1;
+            continue;
+        }
+        // Line comment `// ...` and nested block comment `/* ... */`
+        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 47) {
+            i += 2;
+            while (i < n) && (text[i] != 10) {
+                i += 1;
+            }
+            continue;
+        }
+        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 42) {
+            mut cdepth: u64 = 1;
+            mut saw_nl := false;
+            i += 2;
+            while (i < n) && (cdepth != 0) {
+                if text[i] == 10 {
+                    saw_nl = true;
+                    i += 1;
+                } else if (text[i] == 47) && (i + 1 < n) && (text[i + 1] == 42) {
+                    cdepth += 1;
+                    i += 2;
+                } else if (text[i] == 42) && (i + 1 < n) && (text[i + 1] == 47) {
+                    cdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if saw_nl {
+                at_line_start = top_level;
+            }
+            continue;
+        }
+        // Char / byte literal `'x'`, `'"'`, `'\n'`, `'\u{...}'`
+        if ch == 39 {
+            at_line_start = false;
+            mut j := i + 1;
+            if (j < n) && (text[j] == 92) {
+                j += 2;
+                while (j < n) && (text[j] != 39) && (text[j] != 10) && (j < i + 12) {
+                    j += 1;
+                }
+            } else if j < n {
+                j += 1;
+                while (j < n) && ((text[j] & 192) == 128) {
+                    j += 1;
+                }
+            }
+            if (j < n) && (text[j] == 39) {
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // String / f-string literal
+        if ch == 34 {
+            at_line_start = false;
+            if lexer::fstring_quote(text, i) {
+                mut bad := 0;
+                fend := lexer::fstring_end(text, i - 1, &mut bad);
+                if fend > i {
+                    holes := lexer::fstring_code(text, i - 1, fend);
+                    prescan_code(&holes, &mut st, false);
+                    i = fend;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            while (i < n) && (text[i] != 34) {
+                if text[i] == 92 {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        // `@derive(...)` and `@embed(...)`
+        if ch == 64 {
+            at_line_start = false;
+            if (i + 8 <= n) && eq(text[i..i + 8], "@derive(") {
+                mut j := i + 8;
+                while (j < n) && (text[j] != 41) {
+                    start := j;
+                    while (j < n) && ident_byte(text[j]) {
+                        j += 1;
+                    }
+                    if j != start {
+                        w := text[start..j];
+                        if eq(w, "Eq") { st.derive_bits = st.derive_bits | 1; }
+                        else if eq(w, "Ord") { st.derive_bits = st.derive_bits | 2; }
+                        else if eq(w, "Hash") { st.derive_bits = st.derive_bits | 4; }
+                        else if eq(w, "Clone") { st.derive_bits = st.derive_bits | 8; }
+                        else if eq(w, "Debug") { st.derive_bits = st.derive_bits | 16; }
+                        else if eq(w, "Default") { st.derive_bits = st.derive_bits | 32; }
+                    } else {
+                        j += 1;
+                    }
+                }
+                if (j < n) && (text[j] == 41) {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            if (i + 7 <= n) && eq(text[i..i + 7], "@embed(") {
+                mut epath := u8[];
+                next := prescan_parse_embed(text, i + 7, &mut epath);
+                if next != 0 {
+                    prescan_push_unique(&mut st.embeds, epath);
+                    i = next;
+                } else {
+                    st.embed_untracked = true;
+                    i += 7;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // Dot: range `(a..b)` or method call `.name(`
+        if ch == 46 {
+            at_line_start = false;
+            if !st.has_range && (i + 1 < n) && (text[i + 1] == 46) && (pdepth != 0) && (bdepth == 0) {
+                st.has_range = true;
+            }
+            mut j := i + 1;
+            while (j < n) && ident_byte(text[j]) {
+                j += 1;
+            }
+            if j > i + 1 {
+                mut k := j;
+                while (k < n) && (text[k] == 32) {
+                    k += 1;
+                }
+                if (k < n) && (text[k] == 40) {
+                    st.method_bits = st.method_bits | classify_method(text[i + 1..j]);
+                }
+                if ident_start(text[i + 1]) && (j + 1 < n) && (text[j] == 58) && (text[j + 1] == 58) {
+                    prescan_push_unique(&mut st.qualified, text[i + 1..j]);
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // Brackets and map colon
+        if ch == 40 {
+            at_line_start = false;
+            depth.push(40);
+            pdepth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == 91 {
+            at_line_start = false;
+            depth.push(91);
+            bdepth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == 123 {
+            at_line_start = false;
+            depth.push(123);
+            i += 1;
+            continue;
+        }
+        if ch == 41 {
+            at_line_start = false;
+            if depth.len() != 0 {
+                depth.pop()!;
+            }
+            if pdepth != 0 {
+                pdepth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == 93 {
+            at_line_start = false;
+            if depth.len() != 0 {
+                depth.pop()!;
+            }
+            if bdepth != 0 {
+                bdepth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == 125 {
+            at_line_start = false;
+            if depth.len() != 0 {
+                depth.pop()!;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == 58 {
+            at_line_start = false;
+            if !st.has_map && (depth.len() != 0) && (depth[depth.len() - 1] == 91) {
+                colon_pair := ((i + 1 < n) && (text[i + 1] == 58)) || ((i > 0) && (text[i - 1] == 58));
+                if !colon_pair {
+                    st.has_map = true;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Identifiers: line-leading `module` / `[pub[(...)]] use`, and qualified `mod::...`
+        if ident_byte(ch) {
+            was_line_start := at_line_start;
+            at_line_start = false;
+            start := i;
+            while (i < n) && ident_byte(text[i]) {
+                i += 1;
+            }
+            word := text[start..i];
+            if was_line_start {
+                if eq(word, "module") {
+                    mut k := i;
+                    while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
+                        k += 1;
+                    }
+                    mstart := k;
+                    while (k < n) && ident_byte(text[k]) {
+                        k += 1;
+                    }
+                    if (k != mstart) && (st.module.len() == 0) {
+                        st.module = text[mstart..k].copy();
+                    }
+                    i = k;
+                    continue;
+                }
+                if eq(word, "use") {
+                    mut k := i;
+                    while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
+                        k += 1;
+                    }
+                    ustart := k;
+                    while (k < n) && ident_byte(text[k]) {
+                        k += 1;
+                    }
+                    if k != ustart {
+                        st.uses.push(text[ustart..k].copy());
+                    }
+                    i = k;
+                    continue;
+                }
+                if eq(word, "pub") {
+                    mut k := i;
+                    while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
+                        k += 1;
+                    }
+                    if (k < n) && (text[k] == 40) {
+                        k += 1;
+                        while (k < n) && (text[k] != 41) && (text[k] != 10) {
+                            k += 1;
+                        }
+                        if (k < n) && (text[k] == 41) {
+                            k += 1;
+                        }
+                        while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
+                            k += 1;
+                        }
+                    }
+                    kw_start := k;
+                    while (k < n) && ident_byte(text[k]) {
+                        k += 1;
+                    }
+                    if eq(text[kw_start..k], "use") {
+                        while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
+                            k += 1;
+                        }
+                        ustart := k;
+                        while (k < n) && ident_byte(text[k]) {
+                            k += 1;
+                        }
+                        if k != ustart {
+                            st.uses.push(text[ustart..k].copy());
+                        }
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+            // Raw string / byte raw string: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`
+            if (eq(word, "r") || eq(word, "br")) && (i < n) && ((text[i] == 34) || (text[i] == 35)) {
+                mut h: u64 = 0;
+                while (i + h < n) && (text[i + h] == 35) {
+                    h += 1;
+                }
+                if (i + h < n) && (text[i + h] == 34) {
+                    i = i + h + 1;
+                    while i < n {
+                        if text[i] == 34 {
+                            mut ok := true;
+                            if i + h >= n {
+                                ok = false;
+                            } else {
+                                for k in h {
+                                    if text[i + 1 + k] != 35 {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                i = i + 1 + h;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            if ident_start(ch) && ((start == 0) || !ident_byte(text[start - 1])) && (i + 1 < n) && (text[i] == 58) && (text[i + 1] == 58) && ((start == 0) || (text[start - 1] != 58)) {
+                prescan_push_unique(&mut st.qualified, word);
+            }
+            continue;
+        }
+        at_line_start = false;
         i += 1;
     }
-    return false;
+    return;
 }
 fn info_of<a>(text: &a [u8], scan: bool) -> FileInfo {
-    mut info := FileInfo { digest: store_hash(text), module: u8[], uses: u8[][], embed: false };
+    mut info := FileInfo { digest: store_hash(text), module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
     if scan {
-        names := source_words(text, "module");
-        if names.len() != 0 {
-            info.module = item(&names, 0);
-        }
-        info.uses = source_uses(text);
-        // `iter()` on a vector needs no `use` line, but the unit that calls it is built after `iter`.
-        if (lexer::calls_iter(text) || lexer::uses_range_expr(text)) && !eq(info.module, "iter") {
+        mut st := Prescan {
+            module: u8[],
+            uses: u8[][],
+            qualified: u8[][],
+            embeds: u8[][],
+            embed_untracked: false,
+            method_bits: 0,
+            derive_bits: 0,
+            has_map: false,
+            has_range: false
+        };
+        prescan_code(text, &mut st, true);
+        info.module = st.module;
+        info.uses = st.uses;
+        info.embeds = st.embeds;
+        info.embed_untracked = st.embed_untracked;
+        // `iter()` on a vector or a parenthesised range needs no `use` line, but the unit is built after `iter`.
+        if (((st.method_bits & 1) != 0) || st.has_range) && !eq(info.module, "iter") {
             info.uses.push(copy("iter"));
         }
-        // A script (no `module` line) gets the built-in types' other modules the same way: a map
-        // literal or type brings `hashmap`, a vector's or text's method brings `vecs` or `strings`
-        // (native.grl's discovery applies the same rule).
+        // A script (no `module` line) gets the built-in types' other modules the same way.
         if info.module.len() == 0 {
-            if lexer::writes_map(text) {
+            if st.has_map {
                 info.uses.push(copy("hashmap"));
             }
-            if lexer::calls_any(text, lexer::vecs_methods()[..]) {
+            if (st.method_bits & 2) != 0 {
                 info.uses.push(copy("vecs"));
             }
-            if lexer::calls_any(text, lexer::strings_methods()[..]) {
+            if (st.method_bits & 4) != 0 {
                 info.uses.push(copy("strings"));
             }
-            if lexer::calls_any(text, lexer::math_methods()[..]) {
+            if (st.method_bits & 8) != 0 {
                 info.uses.push(copy("math"));
             }
-            if lexer::calls_any(text, lexer::pool_methods()[..]) {
+            if (st.method_bits & 16) != 0 {
                 info.uses.push(copy("pool"));
             }
         }
-        // A qualified path's module (`hash::fnv1a64`, `other_mod::f`) when it names another module
-        // in the build (readers filter through `group_of`, so enum qualifiers like `Shape::Circle`
-        // are ignored).
-        qualified := lexer::qualified_names(text);
-        for q in qualified.len() {
-            if !eq(info.module, qualified[q]) {
-                info.uses.push(copy(qualified[q]));
+        // A qualified path's module (`hash::fnv1a64`, `other_mod::f`).
+        for q in st.qualified.len() {
+            if !eq(info.module, st.qualified[q]) {
+                info.uses.push(st.qualified[q].copy());
             }
         }
-        derived := lexer::derive_modules(text);
-        for d in derived.len() {
-            if !eq(info.module, derived[d]) {
-                info.uses.push(copy(derived[d]));
-            }
-        }
-        info.embed = mentions_embed(text);
+        // `@derive(...)` modules.
+        if ((st.derive_bits & 1) != 0) && !eq(info.module, "ops") { info.uses.push(copy("ops")); }
+        if ((st.derive_bits & 2) != 0) && !eq(info.module, "order") { info.uses.push(copy("order")); }
+        if ((st.derive_bits & 4) != 0) && !eq(info.module, "hash") { info.uses.push(copy("hash")); }
+        if ((st.derive_bits & 8) != 0) && !eq(info.module, "clone") { info.uses.push(copy("clone")); }
+        if ((st.derive_bits & 16) != 0) && !eq(info.module, "debug") { info.uses.push(copy("debug")); }
+        if ((st.derive_bits & 32) != 0) && !eq(info.module, "default") { info.uses.push(copy("default")); }
     }
     return info;
 }
 // The record: the path, the stamp, the digest, then `-` for a file read only for its digest, or the
-// module (`-` for none), the embed flag and the `use`d names, and the scan's format (fp_scan).
+// module (`-` for none), the untracked-embed flag and `use`d names, the scan's format (fp_scan),
+// and one `embed <path>` line per static `@embed(...)` literal.
 fn fp_scan() -> string {
-    return "scan8";
+    return "scan9";
 }
 fn fp_write<a, b, d, e>(c: &a mut Cache, path: &b [u8], stamp: &d [u8], info: &e FileInfo, scan: bool) {
     if (c.root.len() == 0) || (stamp.len() == 0) {
@@ -5045,7 +6020,7 @@ fn fp_write<a, b, d, e>(c: &a mut Cache, path: &b [u8], stamp: &d [u8], info: &e
             push_bytes(&mut body, info.module);
         }
         body.push(10);
-        if info.embed {
+        if info.embed_untracked {
             body.push(49);
         } else {
             body.push(48);
@@ -5054,10 +6029,13 @@ fn fp_write<a, b, d, e>(c: &a mut Cache, path: &b [u8], stamp: &d [u8], info: &e
             body.push(32);
             push_bytes(&mut body, info.uses[u]);
         }
-        // The scan's format: a record from a scan that did not add the implicit `iter` dependency
-        // (info_of) lacks this line, and is scanned again rather than trusted.
         body.push(10);
         push_bytes(&mut body, fp_scan());
+        for e in info.embeds.len() {
+            body.push(10);
+            push_bytes(&mut body, "embed ");
+            push_bytes(&mut body, info.embeds[e]);
+        }
     } else {
         body.push(45);
     }
@@ -5068,17 +6046,57 @@ fn fp_write<a, b, d, e>(c: &a mut Cache, path: &b [u8], stamp: &d [u8], info: &e
 // Note a digest the driver already knows - a file it has just read whole, or written - so the next
 // question about that file is answered from its stamp.
 fn fp_note<a, b, d>(c: &a mut Cache, path: &b [u8], digest: &d [u8]) {
-    info := FileInfo { digest: copy(digest), module: u8[], uses: u8[][], embed: false };
+    info := FileInfo { digest: copy(digest), module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
     fp_write(&mut c, path, file_stamp(path), &info, false);
     return;
 }
-// What the store knows about a file: answered from `fp/` when the file's stamp is the one recorded
+fn cache_seen_find<a, b>(c: &a Cache, path: &b [u8]) -> u64 {
+    if c.seen_slots.len() == 0 {
+        return 0;
+    }
+    at := gc_slot(&c.seen_slots, &c.seen_paths, path);
+    return c.seen_slots[at];
+}
+fn cache_seen_put<a, b, d, e>(c: &a mut Cache, path: &b [u8], stamp: &d [u8], info: &e FileInfo, filed: u64, scanned: u64) {
+    if c.seen_slots.len() == 0 {
+        c.seen_slots = gc_zero_slots(64);
+    }
+    idx := cache_seen_find(&c, path);
+    if idx != 0 {
+        k := idx - 1;
+        c.seen_stamps[k] = copy(stamp);
+        c.seen[k] = clone_file_info(info);
+        c.seen_filed[k] = filed;
+        c.seen_scanned[k] = scanned;
+        return;
+    }
+    if (c.seen_paths.len() + 1) * 2 >= c.seen_slots.len() {
+        c.seen_slots = gc_rehash(c.seen_slots.len() * 2, &c.seen_paths);
+    }
+    c.seen_paths.push(copy(path));
+    c.seen_stamps.push(copy(stamp));
+    c.seen.push(clone_file_info(info));
+    c.seen_filed.push(filed);
+    c.seen_scanned.push(scanned);
+    at := gc_slot(&c.seen_slots, &c.seen_paths, path);
+    c.seen_slots[at] = c.seen_paths.len();
+    return;
+}
+// What the store knows about a file: answered from memory or `fp/` when the file's stamp matches
 // (no byte of it is read), else from one read that is then recorded. `scan` asks for the source
 // facts as well as the digest. The digest is empty when the file is not there.
 fn cache_file_info<a, b>(c: &a mut Cache, path: &b [u8], scan: bool) -> FileInfo {
     stamp := file_stamp(path);
     if stamp.len() == 0 {
-        return FileInfo { digest: u8[], module: u8[], uses: u8[][], embed: false };
+        return empty_file_info();
+    }
+    // Answered from memory first when already seen in this process at this stamp.
+    seen_idx := cache_seen_find(&c, path);
+    if seen_idx != 0 {
+        k := seen_idx - 1;
+        if eq(c.seen_stamps[k], stamp) && (!scan || (c.seen_scanned[k] != 0)) {
+            return clone_file_info(&c.seen[k]);
+        }
     }
     mut note := u8[];
     if c.root.len() != 0 {
@@ -5088,34 +6106,34 @@ fn cache_file_info<a, b>(c: &a mut Cache, path: &b [u8], scan: bool) -> FileInfo
         rows := lines(host::read_file(note));
         if (rows.len() >= 4) && eq(rows[0], path) && eq(rows[1], stamp) && (rows[2].len() == 64) {
             if !scan {
-                return FileInfo { digest: rows[2].copy(), module: u8[], uses: u8[][], embed: false };
+                info := FileInfo { digest: rows[2].copy(), module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
+                cache_seen_put(&mut c, path, stamp, &info, 1, 0);
+                return info;
             }
             if (rows.len() >= 6) && eq(rows[5], fp_scan()) {
-                // The fifth line is the embed flag, then the `use`d names; the sixth the scan's format.
+                // Line 4: untracked-embed flag then `use`d names; line 5: scan format; line 6+: `embed <path>`.
                 w := words(rows[4]);
-                mut info := FileInfo { digest: rows[2].copy(), module: rows[3].copy(), uses: u8[][], embed: false };
+                mut info := FileInfo { digest: rows[2].copy(), module: rows[3].copy(), uses: u8[][], embeds: u8[][], embed_untracked: false };
                 if eq(info.module, "-") {
                     info.module = u8[];
                 }
                 for k in w.len() {
                     if k == 0 {
-                        info.embed = eq(w[0], "1");
+                        info.embed_untracked = eq(w[0], "1");
                     } else {
                         info.uses.push(w[k].copy());
                     }
                 }
+                mut r := 6;
+                while r < rows.len() {
+                    if starts(rows[r], "embed ") {
+                        info.embeds.push(tail_from(rows[r], 6));
+                    }
+                    r += 1;
+                }
+                cache_seen_put(&mut c, path, stamp, &info, 1, 1);
                 return info;
             }
-        }
-    }
-    // Scanned already in this process at this stamp: answered from memory (cache_seen_file records it).
-    for k in c.seen_paths.len() {
-        if eq(c.seen_paths[k], path) && eq(c.seen_stamps[k], stamp) {
-            mut uses := u8[][];
-            for u in c.seen[k].uses.len() {
-                uses.push(c.seen[k].uses[u].copy());
-            }
-            return FileInfo { digest: c.seen[k].digest.copy(), module: c.seen[k].module.copy(), uses: uses, embed: c.seen[k].embed };
         }
     }
     read_ms := host::wall_ms();
@@ -5125,16 +6143,7 @@ fn cache_file_info<a, b>(c: &a mut Cache, path: &b [u8], scan: bool) -> FileInfo
     if settled {
         fp_write(&mut c, path, stamp, &info, scan);
     }
-    if scan {
-        c.seen_paths.push(copy(path));
-        c.seen_stamps.push(stamp.copy());
-        mut uses := u8[][];
-        for u in info.uses.len() {
-            uses.push(info.uses[u].copy());
-        }
-        c.seen.push(FileInfo { digest: info.digest.copy(), module: info.module.copy(), uses: uses, embed: info.embed });
-        c.seen_filed.push(settled.u64());
-    }
+    cache_seen_put(&mut c, path, stamp, &info, settled.u64(), scan.u64());
     return info;
 }
 // The end of a build: a source scanned too soon after it was written to be recorded (read_settled) is
@@ -5145,7 +6154,7 @@ fn cache_seen_flush<a>(c: &a mut Cache) {
         return;
     }
     for k in c.seen_paths.len() {
-        if c.seen_filed[k] != 0 {
+        if (c.seen_filed[k] != 0) || (c.seen_scanned[k] == 0) {
             continue;
         }
         path := c.seen_paths[k].copy();
@@ -5157,11 +6166,7 @@ fn cache_seen_flush<a>(c: &a mut Cache) {
         if !read_settled(path, read_ms) || !eq(store_hash(text), c.seen[k].digest) {
             continue;
         }
-        mut uses := u8[][];
-        for u in c.seen[k].uses.len() {
-            uses.push(c.seen[k].uses[u].copy());
-        }
-        info := FileInfo { digest: c.seen[k].digest.copy(), module: c.seen[k].module.copy(), uses: uses, embed: c.seen[k].embed };
+        info := clone_file_info(&c.seen[k]);
         stamp := c.seen_stamps[k].copy();
         fp_write(&mut c, path, stamp, &info, true);
         c.seen_filed[k] = 1;
@@ -5171,9 +6176,11 @@ fn cache_seen_flush<a>(c: &a mut Cache) {
         mut ready := true;
         for w in c.pend_waits[n].len() {
             path := c.pend_waits[n][w].copy();
+            idx := cache_seen_find(&c, path);
             mut found := false;
-            for k in c.seen_paths.len() {
-                if eq(c.seen_paths[k], path) && (c.seen_filed[k] != 0) && eq(file_stamp(path), c.seen_stamps[k]) {
+            if idx != 0 {
+                k := idx - 1;
+                if (c.seen_filed[k] != 0) && eq(file_stamp(path), c.seen_stamps[k]) {
                     found = true;
                 }
             }
@@ -5897,7 +6904,7 @@ fn cache_warm<a>(args: &a u8[][]) -> u64 {
     if (args.len() == 3) && eq(item(args, 1), "--target") {
         target = item(args, 2);
     }
-    mut store := Cache { root: u8[], cwd: host::cwd(), hits: 0, misses: 0, names: u8[][], quiet: 1, seen_paths: u8[][], seen_stamps: u8[][], seen: FileInfo[], seen_filed: u64[], pend_notes: u8[][], pend_bodies: u8[][], pend_waits: u8[][][] };
+    mut store := Cache { root: u8[], cwd: host::cwd(), hits: 0, misses: 0, names: u8[][], quiet: 1, seen_paths: u8[][], seen_stamps: u8[][], seen: FileInfo[], seen_filed: u64[], seen_scanned: u64[], seen_slots: u64[], pend_notes: u8[][], pend_bodies: u8[][], pend_waits: u8[][][] };
     mut program := u8[];
     entries := host::list_dir(h.std);
     mut count := 0;
@@ -6426,10 +7433,10 @@ fn cache_up_to_date<a, b, d>(c: &a mut Cache, key: &b [u8], output: &d [u8], sho
         mut skip := 0;
         if starts(row, "link ") {
             skip = 5;
-        } else {
-            if starts(row, "source ") {
-                skip = 7;
-            }
+        } else if starts(row, "source ") {
+            skip = 7;
+        } else if starts(row, "embed ") {
+            skip = 6;
         }
         if (skip != 0) && (skip + 65 <= row.len()) {
             mut wanted := u8[];

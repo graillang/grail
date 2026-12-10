@@ -4831,31 +4831,60 @@ fn lock_check_root<a, b, c, d>(
 }
 // Two packages shipping one module name would compile into a duplicate definition. Refuse it here,
 // naming the two files, because the compiler's message can only point at the generated paths.
+fn mod_name_slot<a, b, c>(slots: &a u64[], names: &b u8[][], name: &c [u8]) -> u64 {
+    mut h: u64 = 14695981039346656037;
+    for i in name.len() {
+        h = (h ^ name[i].u64()).wrap_mul(1099511628211);
+    }
+    mask := slots.len() - 1;
+    mut at := h & mask;
+    while slots[at] != 0 {
+        if eqb(names[slots[at] - 1], name) {
+            return at;
+        }
+        at = (at + 1) & mask;
+    }
+    return at;
+}
 fn check_module_names<a, b, c>(p: &a Plan, dir: &b [u8], err: &c mut u8[]) -> bool {
+    mut cap: u64 = 16;
+    need := (p.modules.len() + 2) * 2;
+    while cap < need {
+        cap = cap * 2;
+    }
+    mut slots := u64[];
+    for i in cap {
+        slots.push(0);
+    }
     mut names := u8[][];
     mut paths := u8[][];
     entry_mod := module_decl_of(p.entry);
-    names.push(entry_mod);
-    paths.push(copyb(p.entry));
+    if entry_mod.len() != 0 {
+        names.push(entry_mod);
+        paths.push(copyb(p.entry));
+        at := mod_name_slot(&slots, &names, names[0]);
+        slots[at] = 1;
+    }
     for i in p.modules.len() {
         mut f := item(&p.modules, i);
         mod_name := module_decl_of(f);
         if mod_name.len() == 0 {
             continue;
         }
-        for j in names.len() {
-            if names[j].len() != 0 && eqb(names[j], mod_name) {
-                mut msg := catb("module <", mod_name);
-                msg = catb(msg, "> is defined twice:\n  ");
-                msg = catb(msg, paths[j]);
-                msg = catb(msg, "\n  ");
-                msg = catb(msg, f);
-                set_err(err, msg);
-                return false;
-            }
+        at := mod_name_slot(&slots, &names, mod_name);
+        if slots[at] != 0 {
+            j := slots[at] - 1;
+            mut msg := catb("module <", mod_name);
+            msg = catb(msg, "> is defined twice:\n  ");
+            msg = catb(msg, paths[j]);
+            msg = catb(msg, "\n  ");
+            msg = catb(msg, f);
+            set_err(err, msg);
+            return false;
         }
         names.push(mod_name);
         paths.push(copyb(f));
+        slots[at] = names.len();
     }
     return true;
 }
