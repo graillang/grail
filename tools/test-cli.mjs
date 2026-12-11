@@ -848,13 +848,23 @@ witness settlement_reachable(s: &Escrow) -> bool {
   assert.match(plain.stderr, /    Finished app in \d+\.\d+s \(\d+ cached, \d+ compiled\)/, plain.stderr);
   checks++;
 
-  // Like Cargo, every module is named as it goes by, cached ones too: a rebuild after only main.grl changed
-  // names the cached dep (not only with GRAIL_VERBOSE).
+  // Like Cargo, a cached module prints no line by default: a rebuild after only main.grl changed
+  // compiles main and says nothing about the cached dep.
   writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(dep::inc(40)); }\n');
   const named = spawnSync(grail, ['build', 'main.grl', '--cache', '--module-root', '.', '-o', 'target/app'], { cwd: dir, encoding: 'utf8', env: baseEnv });
   assert.equal(named.status, 0, named.stdout + named.stderr);
-  assert.match(named.stderr, /      Cached \[\s*\d+\/\d+\] dep/, named.stderr);
+  assert.ok(!named.stderr.includes('Cached'), `default build must not print cached modules: ${named.stderr}`);
   assert.match(named.stderr, /   Compiling \[\s*\d+\/\d+\] main/, named.stderr);
+  assert.match(named.stderr, /    Finished app in \d+\.\d+s \([1-9]\d* cached, \d+ compiled\)/, named.stderr);
+  checks++;
+
+  // `--verbose` (like Cargo's `-v`) names each cached module too, and is not in the cache key: the
+  // rebuild reuses dep from the default builds above.
+  writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(dep::inc(39)); }\n');
+  const verbose = spawnSync(grail, ['build', 'main.grl', '--cache', '--module-root', '.', '-o', 'target/app', '--verbose'], { cwd: dir, encoding: 'utf8', env: baseEnv });
+  assert.equal(verbose.status, 0, verbose.stdout + verbose.stderr);
+  assert.match(verbose.stderr, /      Cached \[\s*\d+\/\d+\] dep/, verbose.stderr);
+  assert.match(verbose.stderr, /   Compiling \[\s*\d+\/\d+\] main/, verbose.stderr);
   checks++;
 
   // GRAIL_COLOR=always forces Cargo bold green/cyan/dim ANSI codes even on a pipe, still without CR.
