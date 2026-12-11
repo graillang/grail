@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fixed: `--quiet` and `--verbose` no longer switch contracts off (`compiler/cli.grl`)**: in the driver's flag word, `quiet` and `verbose` shared bits 18 and 19 with the two-bit `contracts` field. So `--quiet` built with `--contracts=assume` and `--verbose` with `--contracts=off`, silently dropping every `requires`/`ensures` check. Because the cache key comes from the compiler command line, a `--verbose` build also reused none of a normal build's modules. In the other direction, `--contracts=assume` made the build quiet and `--contracts=off` made it verbose. `quiet` and `verbose` now use bits 24 and 25, which only shape the progress output and never reach the compiler command or a cache key. `tools/test-cli.mjs` checks that `--quiet`/`--verbose` builds still abort on a broken `requires`, that `--contracts=off`/`=assume` builds print ordinary progress, and that a `--verbose` rebuild reuses cached modules.
+
 ## [0.5.0] (2026-12-10)
 
 ### Compile-Speed Architecture & Pipeline

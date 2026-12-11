@@ -803,6 +803,31 @@ witness settlement_reachable(s: &Escrow) -> bool {
   assert.ok(vStdout.stdout.includes('structure Escrow where') && !vStdout.stdout.includes('inductive Reachable'));
   checks++;
 }
+// `--quiet` and `--verbose` only shape the progress output. Each once shared a flag-word bit with
+// `--contracts`, so `--quiet` built with `--contracts=assume`, `--verbose` with `--contracts=off`
+// (dropping every `requires` check), and `--contracts=assume`/`=off` were quiet/verbose.
+{
+  const dir = join(work, 'progress-flags-contracts'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'main.grl'), 'fn half(x: u64) -> u64\n    requires x > 0\n{\n    return x / 2;\n}\n\nfn main() {\n    println(half(host::argc() - 1));\n}\n');
+  const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
+  delete env.GRAIL_QUIET;
+  delete env.GRAIL_VERBOSE;
+  for (const [flag, name] of [['--quiet', 'app-quiet'], ['--verbose', 'app-verbose']]) {
+    const built = spawnSync(grail, ['build', 'main.grl', '-o', name, flag], { cwd: dir, encoding: 'utf8', env });
+    assert.equal(built.status, 0, built.stdout + built.stderr);
+    const ran = spawnSync(join(dir, name), [], { encoding: 'utf8' });
+    assert.notEqual(ran.status, 0, `${flag} must keep contracts checked: ${ran.stdout}${ran.stderr}`);
+    assert.match(ran.stdout + ran.stderr, /refinement violated: x > 0/, ran.stdout + ran.stderr);
+  }
+  const off = spawnSync(grail, ['build', 'main.grl', '-o', 'app-off', '--contracts=off'], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(off.status, 0, off.stdout + off.stderr);
+  assert.ok(!off.stderr.includes('Checking '), `--contracts=off must not be verbose: ${off.stderr}`);
+  assert.equal(spawnSync(join(dir, 'app-off'), [], { encoding: 'utf8' }).stdout, '0\n');
+  const assume = spawnSync(grail, ['build', 'main.grl', '-o', 'app-assume', '--contracts=assume'], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(assume.status, 0, assume.stdout + assume.stderr);
+  assert.match(assume.stderr, /    Finished app-assume in /, `--contracts=assume must not be quiet: ${assume.stderr}`);
+  checks++;
+}
 // Cargo-style ANSI progress, GRAIL_COLOR / NO_COLOR controls, and pkg.grl missing-manifest diagnostic.
 {
   const dir = join(work, 'progress-colors'); mkdirSync(dir, { recursive: true });
