@@ -46149,6 +46149,31 @@ fn emit_specializations<a>(c: &a mut C) {
     drain_specs(&mut c, 0);
     return;
 }
+// Emits every drop helper named so far and everything it leads to, until nothing new is named, and
+// returns how many specialisations there are then. A helper can be the first thing to ask for a
+// generic `Drop` implementation's specialisation (`drop_hook_symbol`); that body names the helper of
+// the value it drops, whose field walk names the helpers of the fields, and a field's own generic
+// `Drop` asks for one more specialisation. An `Arc` of a record holding an `Arc` is such a chain,
+// as deep as the types nest. A fixed number of rounds left its last specialisation named but never
+// emitted: an undefined symbol at link time, in whichever object was the only one to name it (the
+// specialisation's name spells its impl's position in this run's table, so another object's copy
+// of the same body need not have the same name). `drain_specs` and `emit_drops` skip what they
+// already emitted, so the round that finds nothing new is cheap.
+fn settle_drops<a>(c: &a mut C, specs_from: u64, closures_from: u64) -> u64 {
+    mut specs_done := specs_from;
+    mut closures_done := closures_from;
+    while true {
+        emit_drops(&mut c);
+        if (specs_done == c.specs.len()) && (closures_done == c.closures.len()) {
+            return specs_done;
+        }
+        while (specs_done < c.specs.len()) || (closures_done < c.closures.len()) {
+            specs_done = drain_specs(&mut c, specs_done);
+            closures_done = emit_closures(&mut c, closures_done);
+        }
+    }
+    return specs_done;
+}
 // Emits the specialisations requested from `from` onward - including any requested while emitting
 // them - and returns how many there are. Closures and specialisations can each request the other,
 // so the caller alternates this with emit_closures until neither list grows.
@@ -81256,26 +81281,17 @@ pub fn main() -> u64 {
     emit_fn_thunk(&mut c);
     emit_box_thunks(&mut c);
     emit_zip_adapters(&mut c);
-    emit_drops(&mut c);
-    jobs::phase("drop-helpers");
     // A drop helper can be the first thing to ask for a generic `Drop` implementation's
-    // specialisation, so anything it requested is emitted before the helpers are written out.
-    helpers_specs := c.specs.len();
-    while (specs_done < c.specs.len()) || (closures_done < c.closures.len()) {
-        specs_done = drain_specs(&mut c, specs_done);
-        closures_done = emit_closures(&mut c, closures_done);
-    }
-    if specs_done != helpers_specs {
-        // Those bodies can name more helpers, and a named helper with no body is an undefined symbol.
-        emit_drops(&mut c);
-    }
-    jobs::phase("helper-specialisations");
+    // specialisation, so the helpers and everything they ask for are emitted to a fixpoint.
+    specs_done = settle_drops(&mut c, specs_done, closures_done);
+    closures_done = c.closures.len();
+    jobs::phase("drop-helpers");
     emit_vtables(&mut c);
     emit_error_descs(&mut c);
     jobs::phase("vtables");
     // A vtable's drop slot is a helper too, and the bodies emitted above were the first to name
-    // some types: one more sweep emits what they named and leaves no symbol undefined.
-    emit_drops(&mut c);
+    // some types: one more settle emits what they named and leaves no symbol undefined.
+    settle_drops(&mut c, specs_done, closures_done);
     fx_end(&mut c);
     // Every body is emitted: the effect claims are settled over the whole call graph.
     jobs::phase("drops-vtables");
