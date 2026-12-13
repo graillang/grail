@@ -36,6 +36,10 @@ Each specialization is identified by the complete type and value arguments, incl
 arguments. `W<W<A>>` and `W<W<B>>` remain different however many wrappers you add. The compiler
 compares the keys before sharing a symbol and reports E6118 on a collision.
 
+An object-safe `dyn Shape` satisfies `Shape` behind a reference. For `show<T: Shape>(s: &T)` and
+`d: &dyn Shape`, `show(d)` and `show<dyn Shape>(d)` use one shared specialization. Calls through
+`s` use the object's method table. An unrelated bound is an error at the call.
+
 Recursive calls can forward or permute parameters. A cycle that wraps a parameter in a larger
 type, such as `f<T>` calling `f<T[]>`, would require unbounded specialization. It is rejected even
 across functions and even when unused (E6117). Forward value parameters unchanged on a cycle or
