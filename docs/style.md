@@ -400,6 +400,12 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   `s.bytes()[a..b]`.
 - **Live.** Source files are valid UTF-8 (E6106); escapes still spell any byte. `utf8::Utf8String`
   keeps its storage private (`from_bytes`, `from_text`, `as_bytes()`, E6131).
+- **Live.** `s.get(a..b)` is the non-trapping slice (an option). Bytes become text once, at
+  `strings::validate(bytes)` (a `&str`, no copy) or `strings::decode(owned)` (a `string`, same
+  storage); both report `Utf8Error { valid_up_to, error_len }`.
+- **Live.** Only `f"..."` reads bindings; in `format`, `println` and `write_fmt`, pass values to
+  `{}`. Bytes never go into text under a plain `{}`: write `{b:?}` (escaped), `{b:x}` (hex) or
+  `{b.to_text_lossy()}`. `u8[]` targets and `println` to stdout take raw bytes.
 - **Pending (numbers, text).** Library functions that take text as `&[u8]` move to `&str`.
 
 ## Patterns
