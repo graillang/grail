@@ -1,0 +1,83 @@
+// Hot loop over 2^20 records: specialized generic, a contiguous witness call, and boxed `dyn`.
+// Prints three equal checksums, then the best of 15 runs in picoseconds per element.
+use host;
+
+interface Val {
+    fn val(&self) -> u64;
+}
+struct A {
+    x: u64
+}
+impl Val for A {
+    fn val(&self) -> u64 {
+        self.x * 3
+    }
+}
+fn val_a(a: &A) -> u64 {
+    a.x * 3
+}
+fn val_b(a: &A) -> u64 {
+    a.x + 3
+}
+fn sum<T: Val>(xs: &T[]) -> u64 {
+    mut t: u64 = 0;
+    for i in xs.len() {
+        t = t + xs[i].val();
+    }
+    t
+}
+// Shared code in the Swift/Go style: one body, the operation passed in as a witness.
+fn sum_witness(xs: &A[], w: fn(&A) -> u64) -> u64 {
+    mut t: u64 = 0;
+    for i in xs.len() {
+        t = t + w(&xs[i]);
+    }
+    t
+}
+fn sum_dyn(xs: &(dyn Val)[]) -> u64 {
+    mut t: u64 = 0;
+    for i in xs.len() {
+        t = t + xs[i].val();
+    }
+    t
+}
+fn main() {
+    n: u64 = 1048576;
+    mut xs := A[];
+    mut ds := (dyn Val)[];
+    for i in n {
+        xs.push(A { x: i & 1023 });
+        ds.push(A { x: i & 1023 });
+    }
+    // Unknown at compile time, so the witness cannot be constant-folded into the loop.
+    w := if (host::now_ns() >> 63) == 1 { val_b } else { val_a };
+    mut best := u64[18446744073709551615, 18446744073709551615, 18446744073709551615];
+    mut sums := u64[0, 0, 0];
+    for r in 15 {
+        t0 := host::now_ns();
+        sums[0] = sum(&xs);
+        t1 := host::now_ns();
+        sums[1] = sum_witness(&xs, w);
+        t2 := host::now_ns();
+        sums[2] = sum_dyn(&ds);
+        t3 := host::now_ns();
+        if t1 - t0 < best[0] {
+            best[0] = t1 - t0;
+        }
+        if t2 - t1 < best[1] {
+            best[1] = t2 - t1;
+        }
+        if t3 - t2 < best[2] {
+            best[2] = t3 - t2;
+        }
+    }
+    println(
+        "{} {} {} {} {} {}",
+        sums[0],
+        sums[1],
+        sums[2],
+        best[0] * 1000 / n,
+        best[1] * 1000 / n,
+        best[2] * 1000 / n
+    );
+}
