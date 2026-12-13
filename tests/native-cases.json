@@ -10909,7 +10909,7 @@
   },
   {
     "name": "fsx-text-handles-and-errors",
-    "source": "use fs;\nuse core;\nuse io;\nuse strings;\n\n// Text that is not UTF-8 is refused with the offset of the first ill-formed byte, a file handle is\n// closed exactly once, and a name that is not ASCII is a name like any other.\nfn main(){\n    raw := u8[111, 107, 255, 254]; // \"ok\" then two bytes that are not UTF-8\n    fs::write(\"bad.txt\", raw).expect(\"write succeeds\");\n    match fs::read_text(\"bad.txt\") {\n        e: fs::Error => { println(e.show()); },\n        t: string => { println(t); }\n    }\n    match fs::metadata(\"missing.txt\") {\n        e: fs::Error => { println(e.is_not_found()); },\n        m: fs::Metadata => { println(false); }\n    }\n    match fs::list_dir(\"missing\") {\n        e: fs::Error => { println(e.is_not_found()); },\n        names: u8[][] => { println(false); }\n    }\n    match fs::read_text(\"missing.txt\") {\n        e: fs::Error => { println(e.show()); },\n        t: string => { println(t); }\n    }\n    mut writer := fs::create(\"handles.txt\").expect(\"create succeeds\");\n    writer.write(\"first line\").expect(\"write succeeds\");\n    writer.close().expect(\"close succeeds\");\n    println(writer.is_open());\n    match writer.close() {\n        e: fs::Error => { println(e.show()); },\n        _ => { println(\"closed twice\"); }\n    }\n    mut reader := fs::open(\"handles.txt\").expect(\"open succeeds\");\n    data := reader.read_all().expect(\"read_all succeeds\");\n    println(data.len());\n    reader.close().expect(\"close succeeds\");\n    name := \"a file with spaces \\u{e9}\\u{4e16}.txt\";\n    fs::write(name, \"payload\").expect(\"write succeeds\");\n    println(fs::read_text(name).expect(\"read_text succeeds\"));\n    println(fs::path_of(name).file_name().expect(\"file_name succeeds\").len() > 20);\n    println(\"done\");\n}\n",
+    "source": "use fs;\nuse core;\nuse io;\nuse strings;\n\n// Text that is not UTF-8 is refused with the offset of the first ill-formed byte, a file handle is\n// closed exactly once (it is linear), and a name that is not ASCII is a name like any other.\nfn main(){\n    raw := u8[111, 107, 255, 254]; // \"ok\" then two bytes that are not UTF-8\n    fs::write(\"bad.txt\", raw).expect(\"write succeeds\");\n    match fs::read_text(\"bad.txt\") {\n        e: fs::Error => { println(e.show()); },\n        t: string => { println(t); }\n    }\n    match fs::metadata(\"missing.txt\") {\n        e: fs::Error => { println(e.is_not_found()); },\n        m: fs::Metadata => { println(false); }\n    }\n    match fs::list_dir(\"missing\") {\n        e: fs::Error => { println(e.is_not_found()); },\n        names: u8[][] => { println(false); }\n    }\n    match fs::read_text(\"missing.txt\") {\n        e: fs::Error => { println(e.show()); },\n        t: string => { println(t); }\n    }\n    mut writer := fs::create(\"handles.txt\").expect(\"create succeeds\");\n    writer.write(\"first line\").expect(\"write succeeds\");\n    writer.close().expect(\"close succeeds\");\n    mut reader := fs::open(\"handles.txt\").expect(\"open succeeds\");\n    data := reader.read_all().expect(\"read_all succeeds\");\n    println(data.len());\n    reader.close().expect(\"close succeeds\");\n    name := \"a file with spaces \\u{e9}\\u{4e16}.txt\";\n    fs::write(name, \"payload\").expect(\"write succeeds\");\n    println(fs::read_text(name).expect(\"read_text succeeds\"));\n    println(fs::path_of(name).file_name().expect(\"file_name succeeds\").len() > 20);\n    println(\"done\");\n}\n",
     "modules": [
       "lib/fs.grl",
       "lib/io.grl",
@@ -10919,7 +10919,27 @@
       "lib/time.grl",
       "lib/iter.grl"
     ],
-    "stdout": "bad.txt: text is not valid UTF-8 (ill-formed at byte 2)\ntrue\ntrue\nmissing.txt: not found\nfalse\nhandles.txt: os error 9\n10\npayload\ntrue\ndone\n"
+    "stdout": "bad.txt: text is not valid UTF-8 (ill-formed at byte 2)\ntrue\ntrue\nmissing.txt: not found\n10\npayload\ntrue\ndone\n"
+  },
+  {
+    "name": "fs-file-unclosed-refused",
+    "source": "use fs;\nfn main() {\n    mut f := fs::create(\"unclosed.txt\").expect(\"create\");\n    f.write(\"data\").expect(\"write\");\n}\n",
+    "reject": true,
+    "diagnostic": "error[E6202]: linear value must be consumed",
+    "note": "an fs::File is linear: leaving it open at the end of its scope is a compile error, not a silent descriptor leak"
+  },
+  {
+    "name": "fs-file-closed-twice-refused",
+    "source": "use fs;\nfn main() {\n    f := fs::create(\"twice.txt\").expect(\"create\");\n    f.close().expect(\"close\");\n    f.close().expect(\"close again\");\n}\n",
+    "reject": true,
+    "diagnostic": "use of moved",
+    "note": "close consumes the file, so a second close is a use of a moved value rather than a runtime EBADF"
+  },
+  {
+    "name": "fs-file-closed-on-every-path",
+    "source": "use fs;\nfn copy_first(path: &[u8], keep: bool) -> fs::Error!u64 {\n    mut f := fs::open(path)?;\n    data := match f.read(4) {\n        d: u8[] => d,\n        e: fs::Error => {\n            f.close().ignore();\n            return e;\n        }\n    };\n    f.close()?;\n    if keep {\n        return data.len();\n    }\n    return 0;\n}\nfn main() {\n    fs::write(\"paths.txt\", \"abcdef\").expect(\"write\");\n    println(copy_first(\"paths.txt\", true) ?? 99);\n    println(copy_first(\"missing.txt\", true) ?? 99);\n    fs::remove_file(\"paths.txt\").expect(\"remove\");\n}\n",
+    "stdout": "4\n99\n",
+    "note": "a file is closed on the error path and the success path; `?` before the open needs nothing, since no file exists yet"
   },
   {
     "name": "fsx-walk-symlink-policy",

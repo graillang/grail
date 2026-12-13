@@ -594,7 +594,7 @@ fn create_new<a>(path: &a [u8]) -> Error!File {
     if fd > 9223372036854775807 {
         return failed(path, 0.wrap_sub(fd));
     }
-    return File { fd: fd, path: path.copy(), open: true };
+    return File { fd: fd, path: path.copy() };
 }
 
 // Syncs the directory holding `target`, which is what makes a rename into it durable. A file system
@@ -619,27 +619,51 @@ fn sync_dir_of<a>(target: &a [u8]) -> Error!() {
 // new ones, never a partial file; a failure removes the temporary file.
 pub fn write_atomic<a, b>(path: &a [u8], data: &b [u8]) -> Error!() {
     temp := temporary_name(path);
-    mut file := create_new(temp)?;
-    errdefer {
-        file.close() ?? ();
-        remove_file(temp) ?? ();
+    file := create_new(temp)?;
+    match write_and_close(file, data) {
+        () => {},
+        e: Error => {
+            remove_file(temp).ignore();
+            return e;
+        }
     }
-    file.write(data)?;
-    file.sync_data()?;
-    file.close()?;
-    rename(temp, path)?;
-    sync_dir_of(path)?;
-    return ();
+    match rename(temp, path) {
+        () => {},
+        e: Error => {
+            remove_file(temp).ignore();
+            return e;
+        }
+    }
+    return sync_dir_of(path);
+}
+// Writes `data` durably (fdatasync) and closes `file` whatever happened: the first failure is the
+// answer, and the descriptor is released on every path.
+fn write_and_close<a>(file: File, data: &a [u8]) -> Error!() {
+    mut f := file;
+    match f.write(data) {
+        () => {},
+        e: Error => {
+            f.close().ignore();
+            return e;
+        }
+    }
+    match f.sync_data() {
+        () => {},
+        e: Error => {
+            f.close().ignore();
+            return e;
+        }
+    }
+    return f.close();
 }
 
 // ---- open files --------------------------------------------------------------------------------
 
-// An open file, from `open` or `create`. The descriptor is released exactly once, by `close`; a
-// `File` that is dropped without closing leaks it, because the language runs no destructor for it.
-pub struct File {
-    pub fd: u64,
-    pub path: u8[],
-    pub open: bool
+// An open file, from `open` or `create`. It is linear: the descriptor is released exactly once, by
+// `close`, and a `File` that would be dropped without it is a compile error (E6202), never a leak.
+pub struct File: linear {
+    fd: u64,
+    path: u8[]
 }
 
 // `path` opened for reading.
@@ -648,7 +672,7 @@ pub fn open<a>(path: &a [u8]) -> Error!File {
     if fd > 9223372036854775807 {
         return failed(path, 0.wrap_sub(fd));
     }
-    return File { fd: fd, path: path.copy(), open: true };
+    return File { fd: fd, path: path.copy() };
 }
 // `path` opened for writing, created when missing and truncated when present.
 pub fn create<a>(path: &a [u8]) -> Error!File {
@@ -656,7 +680,7 @@ pub fn create<a>(path: &a [u8]) -> Error!File {
     if fd > 9223372036854775807 {
         return failed(path, 0.wrap_sub(fd));
     }
-    return File { fd: fd, path: path.copy(), open: true };
+    return File { fd: fd, path: path.copy() };
 }
 
 impl File {
@@ -667,21 +691,12 @@ impl File {
     pub fn fd(&self) -> u64 {
         return self.fd;
     }
-    pub fn is_open(&self) -> bool {
-        return self.open;
-    }
     // Up to `max` bytes. An empty answer is end-of-file; a read failure on an open descriptor has no
     // separate answer at this layer, which is why `read_all` is what a whole-file read uses.
     pub fn read(&mut self, max: u64) -> Error!u8[] {
-        if !self.open {
-            return failed(self.path, 9); // EBADF
-        }
         return host::read_fd(self.fd, max);
     }
     pub fn read_all(&mut self) -> Error!u8[] {
-        if !self.open {
-            return failed(self.path, 9);
-        }
         mut out := u8[];
         loop {
             chunk := host::read_fd(self.fd, 65536);
@@ -723,9 +738,6 @@ impl File {
     }
     // Every byte of `data`, or `ShortWrite` naming how many the platform accepted.
     pub fn write<a>(&mut self, data: &a [u8]) -> Error!() {
-        if !self.open {
-            return failed(self.path, 9);
-        }
         written := host::write_fd(self.fd, data);
         if written != data.len() {
             return Error { path: self.path.copy(), kind: io::Error::ShortWrite(written) };
@@ -735,9 +747,6 @@ impl File {
     // The file's bytes, and the metadata needed to read them back, on stable storage: fdatasync
     // (F_FULLFSYNC on macOS, FlushFileBuffers on Windows).
     pub fn sync_data(&mut self) -> Error!() {
-        if !self.open {
-            return failed(self.path, 9);
-        }
         code := host::sync_fd(self.fd, 1);
         if code != 0 {
             return failed(self.path, code);
@@ -746,26 +755,24 @@ impl File {
     }
     // The same plus every other piece of metadata (fsync).
     pub fn sync_all(&mut self) -> Error!() {
-        if !self.open {
-            return failed(self.path, 9);
-        }
         code := host::sync_fd(self.fd, 0);
         if code != 0 {
             return failed(self.path, code);
         }
         return ();
     }
-    // Releases the descriptor. Closing twice is `EBADF`, not a silent no-op.
-    pub fn close(&mut self) -> Error!() {
-        if !self.open {
-            return failed(self.path, 9);
+    // Releases the descriptor and consumes the file: there is nothing left to close twice. The
+    // answer is the platform's verdict on the close, which can report a write that failed late.
+    pub fn close(self) -> Error!() {
+        match self {
+            File { fd, path } => {
+                code := host::close(fd);
+                if code > 9223372036854775807 {
+                    return failed(path[..], 0.wrap_sub(code));
+                }
+                return ();
+            }
         }
-        self.open = false;
-        code := host::close(self.fd);
-        if code > 9223372036854775807 {
-            return failed(self.path, 0.wrap_sub(code));
-        }
-        return ();
     }
 }
 

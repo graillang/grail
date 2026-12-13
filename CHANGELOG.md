@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Breaking: `fs::File` is linear.** A file must be closed on every path: `close(self) -> Error!()` consumes it, and a `File` left open is a compile error (E6202) instead of a leaked descriptor. `is_open()` and the public `fd`/`path` fields are gone; use `fd()` and `path()`. [Files](book/chapters/standard-library.md)
+
 - **Integer limits and char constants:** `u8::MAX` … `u64::MAX`, `i8::MIN` … `i64::MAX` and `T::BITS` name every width's limits, including in constant expressions. `const C: char = '\u{FFFD}';` is accepted.
 
 - **Faster integer code:** shifts of `u8`, `u16`, `u32` and signed integers and `i64` multiplication are inline instead of runtime calls (a `u32` xorshift step: 539 → 12 instructions in release). `checked_add`, `checked_sub` and `checked_mul` are compiler built-ins on every width, and `x.checked_mul(10)?` exits on the overflow branch without building an optional. Expressions over named constants and value parameters (`N - 1`, `K / 1000`) are folded; one that would overflow still traps where it is written. Numbers in [docs/design/performance-1.0.md](docs/design/performance-1.0.md).

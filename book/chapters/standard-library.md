@@ -305,8 +305,9 @@ reports the link itself instead of what it points at.
 and normal without requiring anything to exist. Two writers' rules are stated where they matter:
 `rename` replaces a destination file atomically and refuses a non-empty destination directory (the
 operating system's rule), and `copy` creates or truncates its destination and copies a regular file
-only. A `File` handle is closed exactly once - `close` consumes the descriptor's liveness, a second
-close is `EBADF`, a short write is `ShortWrite` - because the language runs no destructor for it.
+only. A `File` handle is linear: `close(self)` consumes it and reports the platform's verdict, a second
+close is a use of a moved value, and a `File` left open at the end of its scope is a compile error
+(E6202) rather than a leaked descriptor. A short write is `ShortWrite`.
 
 ## Processes
 
