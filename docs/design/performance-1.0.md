@@ -105,6 +105,54 @@ The method form is still 1.40× the hand-inlined one in development builds (it w
 a call (its body is past the inliner's budget) and each statement reloads the fields it reads.
 Release builds are identical for both.
 
+### What checked arithmetic costs in release builds (backlog 6)
+
+`--overflow=wrap` no longer exists, so the unchecked baseline is a measurement-only compiler (not
+committed) that emits `+`, `-` and `*` without their overflow branch and is otherwise the release
+compiler; narrowing casts and bounds checks stay. Release builds of `bench/` with working ThinLTO
+(after the A8 fix below), instructions:
+
+| program | checked | unchecked | cost |
+|---|---:|---:|---:|
+| nbody | 966.6 M | 966.4 M | +0.02% |
+| sort | 4,493.2 M | 4,493.2 M | 0.00% |
+| dot_f64 | 1,227.1 M | 1,227.1 M | 0.00% |
+| dot_f32 | 1,225.3 M | 1,225.3 M | 0.00% |
+| fnv | 3,959.6 M | 3,959.6 M | 0.00% |
+| matmul | 2,029.5 M | 2,029.4 M | 0.00% |
+| sieve | 3,550.8 M | 3,541.8 M | +0.25% |
+| json | 1,653.1 M | 1,579.9 M | +4.6% |
+| strings | 2,347.6 M | 2,230.0 M | +5.3% |
+| hashmap | 505.3 M | 375.0 M | +34.7% |
+
+The numeric kernels pay nothing: the front end's interval proofs and LLVM already remove their
+checks (`i * 3 + k` under `i < 5`). What is left is in library code, and in `hashmap` it is concrete:
+Robin Hood placement (`lib/hashmap.grl` `place`) keeps both `(pos + 1)` and `dist += 1` checked
+inside its probe loop, where `pos` is always `x & mask` and `mask` is `len - 1`, so `pos + 1` cannot
+overflow, but the fact lives on a loop-carried value neither prover follows. The checks also change
+inlining: the checked `place` stays a call where the unchecked one is inlined into `rebuild`. Next
+step: carry `x & m <= m` (and `m < 2^64 - 1` for a checked `len - 1`) through loop-carried
+assignments in the front-end prover, so the proof removes the check in both backends and
+`--verify-facts` can recheck it.
+
+### Release builds lost cross-part inlining (found while measuring)
+
+A release unit's LLVM module is compiled in parts, and since ad2e30a6 each cached part is written
+again with the build's source positions. That rewrite ran `clang -flto=thin -O1 -Xclang
+-disable-llvm-passes`, and with the pipeline disabled the module summary is not written either: the
+parts reached the ThinLTO link without one, so nothing was imported or inlined across parts. The
+rewrite now runs at `-O0` for ThinLTO parts (no optimisation pass, but the summary is written);
+`tools/release-positions-test.mjs` checks every rewritten part has a summary and no `optnone`.
+
+| program (release) | without summaries | with | |
+|---|---:|---:|---:|
+| bintrees | 4,372 M | 3,176 M | −27% |
+| strings | 3,137 M | 2,348 M | −25% |
+| nbody | 1,205 M | 967 M | −20% |
+| json | 1,912 M | 1,653 M | −14% |
+| adapter_chain (bench/micro) | 335 M | 311 M | −7% |
+| hashmap, sort | | | unchanged |
+
 ## Backlog
 
 | # | Gap (as reported) | State |
@@ -112,6 +160,6 @@ Release builds are identical for both.
 | 1 | Named constants not folded in dev builds | Done (above) |
 | 2 | `checked_mul(10)?.checked_add(d)?` 2.5× a manual guard in dev, +18% release | Done (above): now below the guard in both |
 | 3 | 4-word record with a `&mut self` helper (SipRound) doubles dev instructions | Partly done (above): 1.83× → 1.40× the hand-inlined form in dev; equal in release |
-| 4 | Native SIMD dot product ~7× slower than release: vectors round-trip through memory | Open |
-| 5 | map/filter/fold chain over 64-element batches ~1.7× a loop | Reproduced: 335 M vs 157 M instructions in release, 958 M vs 312 M dev; each pipeline boxes the two composed closures (`rt_flat_box`) and calls the fold out of line. A single fold matches the loop (167 M) |
-| 6 | Checked-arithmetic cost in release on `bench/` | Open |
+| 4 | Native SIMD dot product ~7× slower than release: vectors round-trip through memory | Open. A vector is a frame record and every `simd.*` line loads its operands from addresses parked in slots and stores its result through one (about 50 instructions per four elements in `bench/simd_dot.grl`'s loop); residency needs SIMD values the optimiser can keep in `%xmm` registers |
+| 5 | map/filter/fold chain over 64-element batches ~1.7× a loop | Diagnosed: with the ThinLTO fix 311 M vs 157 M (loop) and 165 M (one fold) in release, 958 M vs 312 M dev. Each pipeline boxes the closures the adapters' `fold`s capture by value (two `rt_flat_box`; `@no_alloc` refuses the chain). Capturing `&mut` references instead reaches 193 M with no allocation; it needs borrow-by-default captures and calls through a captured reference, which the places stream (P03–P05) is landing |
+| 6 | Checked-arithmetic cost in release on `bench/` | Measured (above): 0% on the numeric kernels; json +4.6%, strings +5.3%, hashmap +34.7%. Range facts for the hashmap probe loops next |
