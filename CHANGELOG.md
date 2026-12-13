@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Derives:** generated implementations now repeat value parameters, including their declared types.
+
 - **Formatting:** `grail fmt` now preserves `return` and `-> ()`. `fmt --json` previews versioned edits without writing. Refuse malformed UTF-8 or non-regular input instead of rewriting it.
 
 - **Offline help:** `grail explain` now covers E6101–E6104, E6113, E6116 and E6191. Unsafe-call guidance asks for verified preconditions rather than a mechanical rewrite.

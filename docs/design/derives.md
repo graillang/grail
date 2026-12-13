@@ -77,6 +77,9 @@ its declared type, and there is no implementation yet that writes one.
 
 ## Checks
 
+Generated implementations repeat value parameters with their declared types (`impl<@n: u64>`),
+using their names in the receiver type (`Foo<n>`), without adding interface bounds to values.
+
 A derive is checked in the last pass, where every implementation in the build is known, so the
 message can name the field and its type:
 
@@ -86,6 +89,6 @@ implementation: add `@derive(Clone)` to its type
 ```
 
 Refused: an unknown name, a repeated name, `@derive` before anything but a struct or an enum, a type
-with no fields or variants, a value parameter, a field or payload that cannot do what the derive
+with no fields or variants, a field or payload that cannot do what the derive
 needs, `Ord` on a type with no total order, `Hash` on `f64`, and a missing standard-library module
 (the message names the file to add).
