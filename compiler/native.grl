@@ -53083,6 +53083,65 @@ fn widen_to_u64<a>(c: &a mut C, v: Val) -> Val {
     mark(&mut c, ok);
     return val(slot, 0);
 }
+// Compute a checked add/sub (or narrow multiply) into %rax and branch to `ok` if it fits.
+// Scalar arithmetic traps on fallthrough; atomic arithmetic must return None before any store.
+fn checked_integer_op<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64, ok: u64) {
+    get(&mut c, right, "%rcx");
+    get(&mut c, left, "%rax");
+    if ty == 0 {
+        if k == 43 {
+            o(&mut c, "addq %rcx,%rax\n");
+        } else {
+            o(&mut c, "subq %rcx,%rax\n");
+        }
+        jump(&mut c, "jnc", ok);
+        return;
+    }
+    bits := ty_arg(&mut c, ty);
+    if bits < 64 {
+        // Exact in 64 bits for these widths; then the result must fit the type.
+        if k == 43 {
+            o(&mut c, "addq %rcx,%rax\n");
+        }
+        if k == 45 {
+            o(&mut c, "subq %rcx,%rax\n");
+        }
+        if k == 42 {
+            o(&mut c, "imulq %rcx,%rax\n");
+        }
+        mut span := 1;
+        for i in bits {
+            span = span * 2;
+        }
+        o(&mut c, "movq %rax,%rdx\n");
+        if ty_mode(&mut c, ty) != 0 {
+            o(&mut c, "movabsq $");
+            on(&mut c, span / 2);
+            o(&mut c, ",%rcx\naddq %rcx,%rdx\n");
+        }
+        o(&mut c, "movabsq $");
+        on(&mut c, span);
+        o(&mut c, ",%rcx\ncmpq %rcx,%rdx\n");
+        jump(&mut c, "jb", ok);
+    } else {
+        // i64: overflow when the sign of the result disagrees with both (add) / the minuend (sub).
+        o(&mut c, "movq %rax,%rdx\n");
+        if k == 43 {
+            o(
+                &mut c,
+                "addq %rcx,%rax\nxorq %rax,%rdx\nmovq %rcx,%r11\nxorq %rax,%r11\nandq %r11,%rdx\n"
+            );
+        } else {
+            o(
+                &mut c,
+                "subq %rcx,%rax\nmovq %rdx,%r11\nxorq %rcx,%r11\nxorq %rax,%rdx\nandq %r11,%rdx\n"
+            );
+        }
+        o(&mut c, "shrq $63,%rdx\ntestq %rdx,%rdx\n");
+        jump(&mut c, "jz", ok);
+    }
+    return;
+}
 fn int_binary<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
     // Sized integers are canonical (sign-extended) words, so most operations are emitted inline.
     bits := ty_arg(&mut c, ty);
@@ -53120,58 +53179,9 @@ fn int_binary<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         }
         return val(save(&mut c), ty);
     }
-    if (k == 43 || k == 45 || k == 42) && bits < 64 {
-        // Exact in 64 bits for these widths; then the result must fit the type.
-        get(&mut c, right, "%rcx");
-        get(&mut c, left, "%rax");
-        if k == 43 {
-            o(&mut c, "addq %rcx,%rax\n");
-        }
-        if k == 45 {
-            o(&mut c, "subq %rcx,%rax\n");
-        }
-        if k == 42 {
-            o(&mut c, "imulq %rcx,%rax\n");
-        }
-        mut span := 1;
-        for i in bits {
-            span = span * 2;
-        }
-        o(&mut c, "movq %rax,%rdx\n");
-        if signed != 0 {
-            o(&mut c, "movabsq $");
-            on(&mut c, span / 2);
-            o(&mut c, ",%rcx\naddq %rcx,%rdx\n");
-        }
-        o(&mut c, "movabsq $");
-        on(&mut c, span);
-        o(&mut c, ",%rcx\ncmpq %rcx,%rdx\n");
+    if ((((k == 43) || (k == 45)) && ((bits < 64) || (signed != 0))) || ((k == 42) && (bits < 64))) {
         ok := label(&mut c);
-        jump(&mut c, "jb", ok);
-        site_kind(&mut c, 2);
-        call_out(&mut c, "rt_abort");
-        mark(&mut c, ok);
-        return val(save(&mut c), ty);
-    }
-    if (k == 43 || k == 45) && bits == 64 && signed != 0 {
-        // i64: overflow when the sign of the result disagrees with both (add) / the minuend (sub).
-        get(&mut c, right, "%rcx");
-        get(&mut c, left, "%rax");
-        o(&mut c, "movq %rax,%rdx\n");
-        if k == 43 {
-            o(
-                &mut c,
-                "addq %rcx,%rax\nxorq %rax,%rdx\nmovq %rcx,%r11\nxorq %rax,%r11\nandq %r11,%rdx\n"
-            );
-        } else {
-            o(
-                &mut c,
-                "subq %rcx,%rax\nmovq %rdx,%r11\nxorq %rcx,%r11\nxorq %rax,%rdx\nandq %r11,%rdx\n"
-            );
-        }
-        o(&mut c, "shrq $63,%rdx\ntestq %rdx,%rdx\n");
-        ok := label(&mut c);
-        jump(&mut c, "jz", ok);
+        checked_integer_op(&mut c, k, left, right, ty, ok);
         site_kind(&mut c, 2);
         call_out(&mut c, "rt_abort");
         mark(&mut c, ok);
@@ -56522,8 +56532,52 @@ fn atomic_no_method<a, b>(c: &a mut C, ty: u64, name: &b [u8], valid: &b [u8]) {
     fail(&mut c, msg);
     return;
 }
-// An `Atomic<T>` method is its `atom.*` op at the call site: no call, no allocation, no failure
-// (docs/design/concurrency-stages-5-7.md, "Stage 7"). The ordering is the name's suffix and only
+fn atomic_emit<a, b, d>(c: &a mut C, op: &b [u8], order: u64, width: &d [u8]) {
+    orders := u8[][copy_bytes("relaxed"), copy_bytes("acquire"), copy_bytes("release"), copy_bytes("acqrel"), copy_bytes("seqcst")];
+    o(&mut c, "atom.");
+    o(&mut c, op);
+    o(&mut c, " ");
+    o(&mut c, orders[order]);
+    o(&mut c, " ");
+    o(&mut c, width);
+    o(&mut c, "\n");
+    return;
+}
+// Load with the failure order of the CAS: release has no effect on a read. On a miss
+// %rax holds the newly observed value; recheck it without evaluating either operand again.
+fn atomic_checked<a>(c: &a mut C, cell: u64, delta: u64, elem: u64, k: u64, order: u64) -> Val {
+    width := atomic_width(&mut c, elem);
+    mut read_order := order;
+    if (order == 2) || (order == 3) {
+        read_order = order - 2;
+    }
+    opt := make_option_type(&mut c, elem);
+    some := success_variant(&mut c, ty_arg(&mut c, opt));
+    tag := imm(&mut c, 1 - some);
+    retry := label(&mut c);
+    fits := label(&mut c);
+    done := label(&mut c);
+    get(&mut c, cell, "%rdi");
+    atomic_emit(&mut c, "load", read_order, width);
+    mark(&mut c, retry);
+    previous := save(&mut c);
+    checked_integer_op(&mut c, k, previous, delta, elem, fits);
+    jump(&mut c, "jmp", done);
+    mark(&mut c, fits);
+    o(&mut c, "movq %rax,%rcx\n");
+    get(&mut c, previous, "%rax");
+    get(&mut c, cell, "%rdi");
+    atomic_emit(&mut c, "cas", order, width);
+    get(&mut c, previous, "%rcx");
+    o(&mut c, "cmpq %rcx,%rax\n");
+    jump(&mut c, "jne", retry);
+    bool_store(&mut c, tag, some != 0);
+    mark(&mut c, done);
+    slot := enum_frame(&mut c, tag, previous, opt, elem);
+    own(&mut c, slot, opt);
+    return val(slot, opt);
+}
+// An `Atomic<T>` method emits inline `atom.*` ops. The ordering is the name's suffix and only
 // the valid pairs have a name: loads take `_relaxed`/`_acquire`, stores `_relaxed`/`_release`,
 // read-modify-writes and compare-exchanges all four; the bare name is sequentially consistent.
 // `compare_exchange` returns the value it saw; `compare_exchange_weak` may fail spuriously and so
@@ -56533,42 +56587,39 @@ fn atomic_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
     cell := value.t;
     elem := ty_arg(&mut c, value.ty);
     flag := is_bool(&mut c, elem);
-    // kind: 1 load, 2 store, 3 rmw (with `op`), 4 strong compare-exchange, 5 weak.
-    mut kind := 0;
     mut op := u8[];
     mut order := 5;
+    mut arithmetic := 0;
     loads := atomic_suffix(name, "load");
     if (loads == 0) || (loads == 1) || (loads == 4) {
-        kind = 1;
+        op = copy_bytes("load");
         order = loads;
     }
     stores := atomic_suffix(name, "store");
     if (stores == 0) || (stores == 2) || (stores == 4) {
-        kind = 2;
+        op = copy_bytes("store");
         order = stores;
     }
-    rmws := u8[][copy_bytes("swap"), copy_bytes("fetch_add"), copy_bytes("fetch_sub"), copy_bytes("fetch_and"), copy_bytes("fetch_or"), copy_bytes("fetch_xor"), copy_bytes("fetch_min"), copy_bytes("fetch_max")];
-    ops := u8[][copy_bytes("xchg"), copy_bytes("add"), copy_bytes("sub"), copy_bytes("and"), copy_bytes("or"), copy_bytes("xor"), copy_bytes("min"), copy_bytes("max")];
-    for i in rmws.len() {
-        r := atomic_suffix(name, rmws[i]);
+    names := u8[][copy_bytes("swap"), copy_bytes("fetch_wrap_add"), copy_bytes("fetch_wrap_sub"), copy_bytes("fetch_and"), copy_bytes("fetch_or"), copy_bytes("fetch_xor"), copy_bytes("fetch_min"), copy_bytes("fetch_max"), copy_bytes("compare_exchange"), copy_bytes("compare_exchange_weak")];
+    ops := u8[][copy_bytes("rmw xchg"), copy_bytes("rmw add"), copy_bytes("rmw sub"), copy_bytes("rmw and"), copy_bytes("rmw or"), copy_bytes("rmw xor"), copy_bytes("rmw min"), copy_bytes("rmw max"), copy_bytes("cas"), copy_bytes("casw")];
+    for i in names.len() {
+        r := atomic_suffix(name, names[i]);
         if r < 5 {
-            kind = 3;
             op = ops[i].copy();
             order = r;
         }
     }
-    // `compare_exchange` is a prefix of `compare_exchange_weak`: the weak name is tried second.
-    strong := atomic_suffix(name, "compare_exchange");
-    if strong < 5 {
-        kind = 4;
-        order = strong;
+    add := atomic_suffix(name, "fetch_add");
+    sub := atomic_suffix(name, "fetch_sub");
+    if add < 5 {
+        arithmetic = 43;
+        order = add;
     }
-    weak := atomic_suffix(name, "compare_exchange_weak");
-    if weak < 5 {
-        kind = 5;
-        order = weak;
+    if sub < 5 {
+        arithmetic = 45;
+        order = sub;
     }
-    if kind == 0 {
+    if order == 5 {
         if (loads < 5) || ((4 <= name.len()) && same(name[.. 4], "load")) {
             atomic_no_method(&mut c, value.ty, name, "the loads are load, load_relaxed and load_acquire");
         }
@@ -56579,10 +56630,10 @@ fn atomic_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
             &mut c,
             value.ty,
             name,
-            "its methods are load, store, swap, fetch_add, fetch_sub, fetch_and, fetch_or, fetch_xor, fetch_min, fetch_max, compare_exchange and compare_exchange_weak; read-modify-writes and compare-exchanges take _relaxed, _acquire, _release or _acqrel, loads _relaxed or _acquire, stores _relaxed or _release"
+            "its methods are load, store, swap, fetch_add, fetch_sub, fetch_wrap_add, fetch_wrap_sub, fetch_and, fetch_or, fetch_xor, fetch_min, fetch_max, compare_exchange and compare_exchange_weak; read-modify-writes and compare-exchanges take _relaxed, _acquire, _release or _acqrel, loads _relaxed or _acquire, stores _relaxed or _release"
         );
     }
-    if flag && (kind == 3) && (same(op, "add") || same(op, "sub") || same(op, "min") || same(op, "max")) {
+    if flag && ((arithmetic != 0) || same(op, "rmw add") || same(op, "rmw sub") || same(op, "rmw min") || same(op, "rmw max")) {
         atomic_no_method(&mut c, value.ty, name, "an Atomic<bool> has load, store, swap, fetch_and, fetch_or, fetch_xor, compare_exchange and compare_exchange_weak");
     }
     observe(&mut c, cell);
@@ -56599,10 +56650,10 @@ fn atomic_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
         borrow_reference(&mut c, keeper, ty, cell, target, 0);
     }
     mut arity := 1;
-    if kind == 1 {
+    if same(op, "load") {
         arity = 0;
     }
-    if kind > 3 {
+    if same(op, "cas") || same(op, "casw") {
         arity = 2;
     }
     mut args := u64[];
@@ -56627,51 +56678,34 @@ fn atomic_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
     }
     expect(&mut c, ")");
     observe(&mut c, cell);
-    if arity == 1 {
-        get(&mut c, args[0], "%rax");
-    }
-    if arity == 2 {
-        get(&mut c, args[0], "%rax");
-        get(&mut c, args[1], "%rcx");
-    }
-    get(&mut c, cell, "%rdi");
-    orders := u8[][copy_bytes("relaxed"), copy_bytes("acquire"), copy_bytes("release"), copy_bytes("acqrel"), copy_bytes("seqcst")];
-    mut line := copy_bytes("atom.");
-    if kind == 1 {
-        push_bytes(&mut line, "load ");
-    }
-    if kind == 2 {
-        push_bytes(&mut line, "store ");
-    }
-    if kind == 3 {
-        push_bytes(&mut line, "rmw ");
-        push_bytes(&mut line, op);
-        line.push(32);
-    }
-    if kind == 4 {
-        push_bytes(&mut line, "cas ");
-    }
-    if kind == 5 {
-        push_bytes(&mut line, "casw ");
-    }
-    push_bytes(&mut line, orders[order]);
-    line.push(32);
-    push_bytes(&mut line, atomic_width(&mut c, elem));
-    line.push(10);
-    o(&mut c, line);
-    mut result := elem;
-    if kind == 2 {
-        result = 1;
-        o(&mut c, "xorq %rax,%rax\n");
-    }
-    if kind == 5 {
-        result = bool_type(&mut c);
-    }
-    slot := save(&mut c);
+    result := atomic_operation(&mut c, cell, elem, op, order, arithmetic, &args);
     if keeper != 0 {
         index := resource(&mut c, keeper);
         release(&mut c, index - 1);
     }
+    return result;
+}
+fn atomic_operation<a, b, d>(c: &a mut C, cell: u64, elem: u64, op: &b [u8], order: u64, arithmetic: u64, args: &d [u64]) -> Val {
+    if arithmetic != 0 {
+        return atomic_checked(&mut c, cell, args[0], elem, arithmetic, order);
+    }
+    if args.len() > 0 {
+        get(&mut c, args[0], "%rax");
+    }
+    if args.len() == 2 {
+        get(&mut c, args[1], "%rcx");
+    }
+    get(&mut c, cell, "%rdi");
+    atomic_emit(&mut c, op, order, atomic_width(&mut c, elem));
+    mut result := elem;
+    if same(op, "store") {
+        result = 1;
+        o(&mut c, "xorq %rax,%rax\n");
+    }
+    if same(op, "casw") {
+        result = bool_type(&mut c);
+    }
+    slot := save(&mut c);
     return val(slot, result);
 }
 fn method_receiver<a>(c: &a mut C, input: u64, inty: u64, xty: u64, formal: u64) -> Val {

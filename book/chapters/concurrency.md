@@ -127,11 +127,15 @@ spelling is always the safe one:
 |---|---|
 | load | `load`, `load_relaxed`, `load_acquire` |
 | store | `store`, `store_relaxed`, `store_release` |
-| read-modify-write, returns the old value | `swap`, `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor`, `fetch_min`, `fetch_max`, each also `_relaxed`, `_acquire`, `_release`, `_acqrel` |
+| checked read-modify-write, returns `T?` | `fetch_add`, `fetch_sub`, each also `_relaxed`, `_acquire`, `_release`, `_acqrel` |
+| read-modify-write, returns the old value | `swap`, `fetch_wrap_add`, `fetch_wrap_sub`, `fetch_and`, `fetch_or`, `fetch_xor`, `fetch_min`, `fetch_max`, each also `_relaxed`, `_acquire`, `_release`, `_acqrel` |
 | compare-exchange | `compare_exchange(expected, new) -> T` returns the value it saw; `compare_exchange_weak(expected, new) -> bool` may fail spuriously and returns whether it stored; both also `_relaxed`, `_acquire`, `_release`, `_acqrel` |
 
 A pair that makes no sense has no name, so `load_release` is a "no method" error that lists the
-loads there are. `fetch_add`/`fetch_sub` wrap at `T`'s width, and `fetch_min`/`fetch_max` compare as
+loads there are. `fetch_add` and `fetch_sub` return `Some(previous)` on success and `None` without
+storing on overflow. They retry a strong compare-exchange on contention. `fetch_wrap_add` and
+`fetch_wrap_sub` explicitly wrap at `T`'s width and return the previous value. Both forms
+evaluate the operand once. The operations `fetch_min`/`fetch_max` compare as
 `T` does: signed for `i*`, unsigned for `u*`. An `Atomic<bool>` has no arithmetic. A
 compare-exchange's failure ordering is derived as C++ derives it: acquire for `_acquire` and
 `_acqrel`, relaxed for `_relaxed` and `_release`. `fence()`, `fence_acquire()` and
@@ -149,7 +153,7 @@ Each method compiles to the instructions at the call site. There is no runtime c
 them allocates or fails, and every one is allowed in a `@no_alloc @no_panic` function. The ops are:
 
 - **x86-64:** acquire loads and release stores are plain `mov`s. A sequentially consistent load is
-  a `mov` as well, and a sequentially consistent store is an `xchg`. A 64-bit `fetch_add` is one
+  a `mov` as well, and a sequentially consistent store is an `xchg`. A 64-bit `fetch_wrap_add` is one
   `lock xadd`. Operations that compute the new value from the old one, such as `fetch_min` or a
   narrow `fetch_add`, are a `lock cmpxchg` loop.
 - **AArch64:** `ldar`/`stlr`, and exclusive-pair loops (`ldaxr`/`stlxr` and their relaxed forms) on
@@ -168,7 +172,7 @@ both backends, and runs them. The two cross targets run under qemu-user:
 
 - `tests/atomics/litmus.grl`: message passing, with relaxed data, a release flag and an acquire
   read, over 20,000 rounds. Then 24 jobs count through `compare_exchange`, through a
-  `compare_exchange_weak` retry loop, through `fetch_add`, and through a 16-bit `fetch_add` that
+  `compare_exchange_weak` retry loop, through `fetch_add`, and through a 16-bit `fetch_wrap_add` that
   wraps. They also drive `fetch_min`/`fetch_max` to the i64, u8 and i8 boundaries.
 - `tests/atomics/litmus_sb.grl`: store buffering with sequentially consistent stores and loads.
 - `tests/atomics/widths.grl`: every width wraps at its own size, with min/max at every boundary.
