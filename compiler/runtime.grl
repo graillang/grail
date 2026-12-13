@@ -2186,6 +2186,7 @@ fn rt_live() -> u64 {
 // the number it sees on fd 2 and lets the program exit normally. It never reports nothing: an
 // unexplained balance is either aborted on or printed.
 fn rt_leak_exit() -> u64 {
+    rt_test_end();
     // The main thread's locals (thread::Local) are dropped as any thread's are when it ends.
     tp := raw_tp_get();
     if tp != 0 {
@@ -4053,6 +4054,10 @@ fn rt_park_until(b: u64, q: u64, until: u64, flags: u64) -> u64 {
         poll = 1;
     }
     mut code := 0;
+    if owner != 0 {
+        rt_test_wait(owner, 2);
+    }
+    outside := rt_test_outside();
     while raw_atomic_load(b + 8) == 0 {
         mut give_up := 0;
         if cancellable {
@@ -4085,11 +4090,11 @@ fn rt_park_until(b: u64, q: u64, until: u64, flags: u64) -> u64 {
                     now := f_host_now_ms();
                     mut armed := 0;
                     if now < until {
-                        armed = rt_os_timer(rt_sched(), owner, until - now) == 0;
+                        armed = rt_timer_arm(rt_sched(), owner, until - now) == 0;
                     }
                     if armed {
                         rt_suspend(owner);
-                        rt_os_timer_done(rt_sched(), owner);
+                        rt_timer_done(rt_sched(), owner);
                     } else {
                         rt_yield();
                     }
@@ -4097,6 +4102,8 @@ fn rt_park_until(b: u64, q: u64, until: u64, flags: u64) -> u64 {
                     rt_suspend(owner);
                 }
             }
+        } else if outside != 0 {
+            rt_test_dispatch(outside, until, 0, b + 8);
         } else {
             if until != 0 {
                 rt_os_wait_ms(b + 8, 0, until - f_host_now_ms());
@@ -4104,6 +4111,9 @@ fn rt_park_until(b: u64, q: u64, until: u64, flags: u64) -> u64 {
                 rt_syscall_low(202, b + 8, 128, 0);
             }
         }
+    }
+    if owner != 0 {
+        rt_test_wait(owner, 0);
     }
     if cancellable {
         raw_atomic_store(owner + 128, 0);
@@ -5101,13 +5111,13 @@ fn rt_sleep_for(ms: u64, flags: u64) -> u64 {
         // A timer per pass, for what is left: a wake that came early (another wake, or a clock
         // that reads a millisecond short when the timer fires) re-arms instead of sleeping for
         // good on a timer that has already fired.
-        if rt_os_timer(s, t, left) != 0 {
+        if rt_timer_arm(s, t, left) != 0 {
             raw_atomic_store(t + 128, 0);
             rt_sleep_plain(left);
             return 0;
         }
         rt_suspend(t);
-        rt_os_timer_done(s, t);
+        rt_timer_done(s, t);
         if raw_atomic_load(token) != 0 {
             break;
         }
@@ -6203,6 +6213,9 @@ fn rt_thread_init() -> u64 {
     }
     // Armed only when `grail profile` left its rendezvous file in the working directory.
     rt_prof_start();
+    if rt_test_requested() != 0 {
+        rt_sched(); // before main reads the clock or spawns
+    }
     return 0;
 }
 fn rt_current() -> u64 {
@@ -6271,6 +6284,7 @@ fn rt_env_is(name: u64, value: u64) -> u64 {
 // 168 the directory's lock
 // 256 the idle word (rt_idle_word), 264 the idle lock, 272 the parked workers' bit mask, on a line of
 //     their own
+// 288 reactor fence payload; 320..440 and 1520..1650 deterministic test scheduling (rt_test_sched)
 // 1024..1112 the task injection ring (rt_task_ring): 0 lock  8 head  16 tail  80 buffer  88 capacity
 // Worker block (raw_map, one page per worker):
 //   0 deque buffer  16 deque tail (atomic)  24 deque mask (word 8 is unused: the head is at 1024)
@@ -6329,6 +6343,9 @@ fn rt_sched() -> u64 {
         if 64 < workers {
             workers = 64;
         }
+        if rt_test_config(made) != 0 {
+            workers = 1;
+        }
         raw_store(made + 32, workers);
         ring := rt_task_ring(made);
         raw_store(ring + 80, raw_map(65536));
@@ -6369,7 +6386,9 @@ fn rt_sched_start(s: u64) -> u64 {
     if raw_load(s + 40) != 0 {
         rt_thread_spawn_detached(rt_reactor, s);
     }
-    rt_thread_spawn_detached(rt_sysmon, s);
+    if raw_load(s + 320) == 0 {
+        rt_thread_spawn_detached(rt_sysmon, s); // tests must not gain a spare worker
+    }
     return 0;
 }
 // The monitor: every 5 ms it looks at each worker's foreign-call pair (block word 320: `seq`, then
@@ -6842,6 +6861,9 @@ fn rt_enqueue(t: u64) -> u64 {
 // A wake: the task was parked, so the scheduler exists, and this neither makes it nor reaches
 // anything that could (a wake is on the failure path, which allocates nothing).
 fn rt_enqueue_in(s: u64, t: u64) -> u64 {
+    if raw_load(s + 320) != 0 {
+        return rt_inject_push(s, t);
+    }
     w := rt_worker_self();
     mut placed := 0;
     if w != 0 {
@@ -6861,6 +6883,9 @@ fn rt_enqueue_in(s: u64, t: u64) -> u64 {
 // worker while another sleeps - waking only into an empty deque hung exactly that
 // (task-scopes-join-cancel-abandon).
 fn rt_spawn_enqueue(s: u64, t: u64) -> u64 {
+    if raw_load(s + 320) != 0 {
+        return rt_inject_push(s, t);
+    }
     if rt_worker_self() == 0 {
         x := rt_job_block();
         if x != 0 {
@@ -6897,6 +6922,9 @@ fn rt_worker_loop(worker: u64) -> u64 {
         rt_os_pin(raw_load(worker + 40), worker + 896);
     }
     rt_os_stack_warm(rt_sched_setting(32));
+    if raw_load(s + 320) != 0 {
+        return rt_test_worker(s, worker);
+    }
     spin := rt_sched_setting(48);
     searching := rt_idle_word(s);
     // 1 after a wake: the waker already counted this worker as searching (rt_idle_wake).
@@ -8476,7 +8504,12 @@ fn rt_wake(t: u64) -> u64 {
 fn rt_yield() -> u64 {
     t := rt_current();
     if (t == 0) {
-        rt_syscall_low(24, 0, 0, 0);
+        ts := rt_test_outside();
+        if ts != 0 {
+            rt_test_dispatch(ts, 0, 1, 0);
+        } else {
+            rt_syscall_low(24, 0, 0, 0);
+        }
         return 0;
     }
     raw_store(t + 136, 1);
@@ -8547,6 +8580,9 @@ fn rt_task_spawn(s: u64, f: u64, item: u64, dropper: u64) -> u64 {
     // runs it (rt_worker_run), not here. A burst of 100k spawns therefore costs records and queue
     // slots, not 100k stack mappings, and only the tasks that actually run hold a stack.
     sched := rt_sched();
+    if raw_load(sched + 320) != 0 {
+        rt_test_spawned(sched, t);
+    }
     rt_scope_take(s);
     rt_spawn_enqueue(sched, t);
     return t;
@@ -8556,6 +8592,7 @@ fn rt_task_spawn(s: u64, f: u64, item: u64, dropper: u64) -> u64 {
 // paid. It was made for every task, waited on or not: a burst of 100k spawns made 100k futex wakes
 // that nobody slept in. 1 marks the word taken: whoever comes after the publish finds the task done.
 fn rt_task_published(t: u64) -> u64 {
+    rt_test_finished(t);
     joiner := raw_atomic_swap(t + 88, 1);
     // A registered joiner may be woken by something else. Publish the final
     // state only AFTER dispatch: no wake may target an already freed waiter.
@@ -8577,9 +8614,11 @@ fn rt_task_wait(t: u64) -> u64 {
     me := rt_current();
     if me != 0 {
         if raw_atomic_cas(t + 88, 0, me) == 0 {
+            rt_test_wait(me, 1);
             while raw_atomic_load(t + 96) == 0 {
                 rt_suspend(me);
             }
+            rt_test_wait(me, 0);
         }
         while raw_atomic_load(t + 96) != 1 {
             rt_yield();
@@ -8588,6 +8627,13 @@ fn rt_task_wait(t: u64) -> u64 {
     }
     // A thread that runs no task: register as the futex waiter (rt_task_published), then sleep on
     // word 96. If the publisher already swapped 88, wait for its final store without parking.
+    ts := rt_test_outside();
+    if ts != 0 {
+        while raw_atomic_load(t + 96) != 1 {
+            rt_test_dispatch(ts, 0, 0, t + 96);
+        }
+        return 0;
+    }
     seen := raw_atomic_cas(t + 88, 0, 2);
     if (seen == 0) || (seen == 2) {
         while raw_atomic_load(t + 96) == 0 {
@@ -9000,7 +9046,7 @@ fn rt_wait_fd_until(fd: u64, events: u64, deadline_ns: u64) -> u64 {
             }
             // What is left, rounded up to the reactor timer's millisecond; re-armed per pass, as
             // rt_sleep_job does, so an early wake never sleeps on a timer that already fired.
-            timed = rt_os_timer(s, t, rt_div(deadline_ns - now + 999999, 1000000)) == 0;
+            timed = rt_timer_arm(s, t, rt_div(deadline_ns - now + 999999, 1000000)) == 0;
             if !timed {
                 rt_yield();
                 continue;
@@ -9008,7 +9054,7 @@ fn rt_wait_fd_until(fd: u64, events: u64, deadline_ns: u64) -> u64 {
         }
         rt_suspend(t);
         if timed {
-            rt_os_timer_done(s, t);
+            rt_timer_done(s, t);
         }
     }
     if (code != 0) && (rt_fd_unlink(e, dir, node) == 0) {
@@ -9042,12 +9088,12 @@ fn rt_sleep_job(t: u64, ms: u64) -> u64 {
     until := f_host_now_ms() + ms;
     mut left := ms;
     while left != 0 {
-        if rt_os_timer(s, t, left) != 0 {
+        if rt_timer_arm(s, t, left) != 0 {
             rt_sleep_plain(left);
             return 0;
         }
         rt_suspend(t);
-        rt_os_timer_done(s, t);
+        rt_timer_done(s, t);
         now := f_host_now_ms();
         if now < until {
             left = until - now;
@@ -9060,6 +9106,10 @@ fn rt_sleep_job(t: u64, ms: u64) -> u64 {
 }
 // The sleep with no task to park: this thread sleeps, or a helper does while the task parks.
 fn rt_sleep_plain(ms: u64) -> u64 {
+    ts := rt_test_outside();
+    if ts != 0 {
+        return rt_test_sleep(ts, ms);
+    }
     spec := rt_alloc(32);
     raw_store(spec + 16, rt_div(ms, 1000));
     raw_store(spec + 24, (ms % 1000) * 1000000);
@@ -9088,6 +9138,10 @@ fn f_host_workers() -> u64 {
     return raw_load(s + 32);
 }
 fn f_host_now_ms() -> u64 {
+    ts := rt_test_sched();
+    if ts != 0 {
+        return raw_load(ts + 336);
+    }
     spec := rt_alloc(16);
     rt_syscall_low(228, 1, spec, 0);
     ms := raw_load(spec) * 1000 + rt_div(raw_load(spec + 8), 1000000);
@@ -9097,6 +9151,10 @@ fn f_host_now_ms() -> u64 {
 // The same monotonic clock in microseconds: a frame time or a join cost is not measurable in
 // whole milliseconds.
 fn f_host_now_us() -> u64 {
+    ts := rt_test_sched();
+    if ts != 0 {
+        return raw_load(ts + 336) * 1000;
+    }
     spec := rt_alloc(16);
     rt_syscall_low(228, 1, spec, 0);
     us := raw_load(spec) * 1000000 + rt_div(raw_load(spec + 8), 1000);
@@ -9105,6 +9163,10 @@ fn f_host_now_us() -> u64 {
 }
 // The monotonic clock in nanoseconds: the deadline scale of host::wait_fd_until.
 fn f_host_now_ns() -> u64 {
+    ts := rt_test_sched();
+    if ts != 0 {
+        return raw_load(ts + 336) * 1000000;
+    }
     spec := rt_alloc(16);
     rt_syscall_low(228, 1, spec, 0);
     ns := raw_load(spec) * 1000000000 + raw_load(spec + 8);
@@ -9231,6 +9293,9 @@ fn f_host_close(fd: u64) -> u64 {
 // monitor's 5 ms tick, 504 free list of retired foreign-call counters (rt_job_carve), 512 "the
 // monitor's warning was printed".
 fn rt_blocking_enter() -> u64 {
+    if rt_test_sched() != 0 {
+        return 0; // the one test worker keeps its block
+    }
     tp := raw_tp_get();
     if tp == 0 {
         return 0;
@@ -13035,4 +13100,392 @@ fn rt_fma64(a: u64, b: u64, c: u64) -> u64 {
 }
 fn rt_fma32(a: u64, b: u64, c: u64) -> u64 {
     return rt_fma_bits(a & 4294967295, b & 4294967295, c & 4294967295, 24, 255, RT_FMA_OFF - 149, 31);
+}
+
+// ---- deterministic test scheduling ----------------------------------------------------------------
+// GRAIL_TEST_SCHED_SEED selects one worker. A thread outside the scheduler hands it a baton for
+// one task dispatch at each wait or yield, so the outside thread and tasks never overlap. Sleeps and
+// timed waits use a virtual clock that advances only when no task is runnable.
+// Scheduler words: 320 enabled, 328 PRNG, 336 virtual ms, 344 baton, 352 steps, 360 budget,
+// 368 trace fd + 1, 376 replay bytes, 384 replay cursor, 392 last task number, 400 task nodes,
+// 408 outside thread's deadline, 416 outside-thread lock, 424 free nodes, 432 outside wait word,
+// 1520 timespec, 1536 trace line.
+// Task word 488 (padding) holds its test node: 0 task, 8 next, 16 number, 24 deadline, 32 wait.
+fn rt_test_sched() -> u64 {
+    s := raw_atomic_load(raw_state() + 72);
+    if s != 0 {
+        if raw_load(s + 320) != 0 {
+            return s;
+        }
+    }
+    return 0;
+}
+// The scheduler when this thread is outside it: not a worker and not running a task.
+fn rt_test_outside() -> u64 {
+    s := rt_test_sched();
+    if (s == 0) || (rt_worker_self() != 0) || (rt_current() != 0) {
+        return 0;
+    }
+    return s;
+}
+fn rt_test_requested() -> u64 {
+    name := b"GRAIL_TEST_SCHED_SEED=";
+    n := rt_len(name);
+    mut ep := raw_load(raw_state() + 16);
+    while raw_load(ep) != 0 {
+        entry := raw_load(ep);
+        mut i := 0;
+        while (i < n) && (raw_byte(entry + i) == rt_atb(name, i)) {
+            i += 1;
+        }
+        if i == n {
+            return 1;
+        }
+        ep = ep + 8;
+    }
+    return 0;
+}
+fn rt_test_config(s: u64) -> u64 {
+    seed := f_host_env(b"GRAIL_TEST_SCHED_SEED");
+    if rt_len(seed) == 0 {
+        rt_drop_seq(seed);
+        return 0;
+    }
+    raw_store(s + 320, 1);
+    // Keep seed 0 valid: xorshift has no zero state.
+    raw_store(s + 328, rt_test_number(seed) ^ 11400714819323198485);
+    steps := f_host_env(b"GRAIL_TEST_SCHED_STEPS");
+    if rt_len(steps) == 0 {
+        rt_drop_seq(steps);
+        raw_store(s + 360, 100000);
+    } else {
+        raw_store(s + 360, rt_test_number(steps));
+        if raw_load(s + 360) == 0 {
+            rt_test_bad(b"GRAIL_TEST_SCHED_STEPS must be positive\n");
+        }
+    }
+    replay := f_host_env(b"GRAIL_TEST_SCHED_REPLAY");
+    if rt_len(replay) != 0 {
+        fd := f_host_open(rt_slice(replay, 0, rt_len(replay)), 0);
+        if rt_error(fd) {
+            rt_test_bad(b"cannot open GRAIL_TEST_SCHED_REPLAY\n");
+        }
+        rt_syscall(3, fd, 0, 0);
+        raw_store(s + 376, rt_read_file_blocking(rt_slice(replay, 0, rt_len(replay))));
+    }
+    rt_drop_seq(replay);
+    trace := f_host_env(b"GRAIL_TEST_SCHED_TRACE");
+    if rt_len(trace) != 0 {
+        fd := f_host_open(rt_slice(trace, 0, rt_len(trace)), 1);
+        if rt_error(fd) {
+            rt_test_bad(b"cannot create GRAIL_TEST_SCHED_TRACE\n");
+        }
+        raw_store(s + 368, fd + 1);
+    }
+    rt_drop_seq(trace);
+    return 1;
+}
+fn rt_test_bad(why: string) -> u64 {
+    rt_write_text(2, b"error: test scheduler: ");
+    rt_write_text(2, why);
+    return rt_hard_exit(1);
+}
+fn rt_test_number(text: u64) -> u64 {
+    mut n := 0;
+    mut i := 0;
+    while i < rt_len(text) {
+        b := rt_atb(text, i);
+        if (b < 48) || (57 < b) || (1844674407370955161 < n) || ((n == 1844674407370955161) && (53 < b)) {
+            rt_test_bad(b"expected a decimal u64 setting\n");
+        }
+        n = n * 10 + (b - 48);
+        i += 1;
+    }
+    rt_drop_seq(text);
+    return n;
+}
+fn rt_test_node(s: u64, t: u64) -> u64 {
+    mut node := raw_load(t + 488);
+    if node == 0 {
+        // Nodes come from mapped chunks: no heap allocation on wait or failure paths.
+        node = raw_load(s + 424);
+        if node == 0 {
+            chunk := raw_map(65536);
+            if rt_error(chunk) {
+                rt_abort();
+            }
+            mut at := 0;
+            while at + 48 <= 65536 {
+                raw_store(chunk + at + 8, raw_load(s + 424));
+                raw_store(s + 424, chunk + at);
+                at += 48;
+            }
+            node = raw_load(s + 424);
+        }
+        raw_store(s + 424, raw_load(node + 8));
+        raw_store(s + 392, raw_load(s + 392) + 1);
+        raw_store(node, t);
+        raw_store(node + 8, raw_load(s + 400));
+        raw_store(node + 16, raw_load(s + 392));
+        raw_store(node + 24, 0);
+        raw_store(node + 32, 0);
+        raw_store(s + 400, node);
+        raw_store(t + 488, node);
+    }
+    return node;
+}
+fn rt_test_spawned(s: u64, t: u64) -> u64 {
+    raw_store(t + 488, 0);
+    rt_test_node(s, t);
+    return 0;
+}
+fn rt_test_finished(t: u64) -> u64 {
+    s := rt_test_sched();
+    if s == 0 {
+        return 0;
+    }
+    node := raw_load(t + 488);
+    if node == 0 {
+        return 0;
+    }
+    mut p := s + 400;
+    while raw_load(p) != node {
+        p = raw_load(p) + 8;
+    }
+    raw_store(p, raw_load(node + 8));
+    raw_store(t + 488, 0);
+    raw_store(node + 8, raw_load(s + 424));
+    raw_store(s + 424, node);
+    return 0;
+}
+// 1 join, 2 synchronization queue, 0 neither. Allocation-free: failure drains wait for joins.
+fn rt_test_wait(t: u64, kind: u64) -> u64 {
+    if rt_test_sched() != 0 {
+        node := raw_load(t + 488);
+        if node != 0 {
+            raw_store(node + 32, kind);
+        }
+    }
+    return 0;
+}
+fn rt_timer_arm(s: u64, t: u64, ms: u64) -> u64 {
+    if raw_load(s + 320) != 0 {
+        raw_store(rt_test_node(s, t) + 24, raw_load(s + 336) + ms);
+        return 0;
+    }
+    return rt_os_timer(s, t, ms);
+}
+fn rt_timer_done(s: u64, t: u64) -> u64 {
+    if raw_load(s + 320) != 0 {
+        node := raw_load(t + 488);
+        if node != 0 {
+            raw_store(node + 24, 0);
+        }
+        return 0;
+    }
+    return rt_os_timer_done(s, t);
+}
+// One step on the worker. With `idle`, an empty queue returns quietly (an outside yield).
+fn rt_test_dispatch(s: u64, deadline: u64, idle: u64, watch: u64) -> u64 {
+    rt_spin_lock(s + 416);
+    raw_store(s + 408, deadline);
+    raw_store(s + 432, watch);
+    raw_atomic_store(s + 344, 1 + idle);
+    rt_syscall_low(202, s + 344, 129, 1);
+    mut mode := raw_atomic_load(s + 344);
+    while mode != 0 {
+        rt_syscall_low(202, s + 344, 128, mode);
+        mode = raw_atomic_load(s + 344);
+    }
+    rt_spin_unlock(s + 416);
+    return 0;
+}
+fn rt_test_sleep(s: u64, ms: u64) -> u64 {
+    until := raw_load(s + 336) + ms;
+    while raw_load(s + 336) < until {
+        rt_test_dispatch(s, until, 0, 0);
+    }
+    return 0;
+}
+fn rt_test_worker(s: u64, w: u64) -> u64 {
+    while true {
+        mut mode := raw_atomic_load(s + 344);
+        while mode == 0 {
+            rt_syscall_low(202, s + 344, 128, 0);
+            mode = raw_atomic_load(s + 344);
+        }
+        rt_test_step(s, w, mode == 2);
+        raw_atomic_store(s + 344, 0);
+        rt_syscall_low(202, s + 344, 129, 1);
+    }
+    return 0;
+}
+fn rt_test_choose(s: u64, n: u64) -> u64 {
+    replay := raw_load(s + 376);
+    if replay != 0 {
+        mut p := raw_load(s + 384);
+        mut pick := 0;
+        mut digits := 0;
+        while (p < rt_len(replay)) && (rt_atb(replay, p) != 32) {
+            ch := rt_atb(replay, p);
+            if (ch < 48) || (57 < ch) || (n < pick) {
+                rt_test_bad(b"schedule diverged from replay\n");
+            }
+            pick = pick * 10 + (ch - 48);
+            digits += 1;
+            p += 1;
+        }
+        if (digits == 0) || (n <= pick) {
+            rt_test_bad(b"schedule diverged from replay\n");
+        }
+        return pick;
+    }
+    mut x := raw_load(s + 328);
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    raw_store(s + 328, x);
+    return x % n;
+}
+// A trace line: chosen offset, virtual ms, runnable count, task number.
+fn rt_test_trace(s: u64, pick: u64, count: u64, t: u64) -> u64 {
+    buf := s + 1536;
+    mut n := rt_fail_num(buf, 0, pick);
+    raw_putbyte(buf + n, 32);
+    n = rt_fail_num(buf, n + 1, raw_load(s + 336));
+    raw_putbyte(buf + n, 32);
+    n = rt_fail_num(buf, n + 1, count);
+    raw_putbyte(buf + n, 32);
+    n = rt_fail_num(buf, n + 1, raw_load(rt_test_node(s, t) + 16));
+    raw_putbyte(buf + n, 10);
+    n += 1;
+    replay := raw_load(s + 376);
+    if replay != 0 {
+        p := raw_load(s + 384);
+        mut i := 0;
+        while i < n {
+            if (rt_len(replay) <= p + i) || (rt_atb(replay, p + i) != raw_byte(buf + i)) {
+                rt_test_bad(b"schedule diverged from replay\n");
+            }
+            i += 1;
+        }
+        raw_store(s + 384, p + n);
+    }
+    if raw_load(s + 368) != 0 {
+        if rt_write_all(raw_load(s + 368) - 1, buf, n) != 0 {
+            rt_test_bad(b"cannot write GRAIL_TEST_SCHED_TRACE\n");
+        }
+    }
+    return 0;
+}
+fn rt_test_end() -> u64 {
+    s := rt_test_sched();
+    if s != 0 {
+        replay := raw_load(s + 376);
+        if replay != 0 {
+            if raw_load(s + 384) != rt_len(replay) {
+                rt_test_bad(b"replay has unused schedule entries\n");
+            }
+            rt_drop_seq(replay);
+            raw_store(s + 376, 0);
+        }
+        if raw_load(s + 368) != 0 {
+            rt_syscall(3, raw_load(s + 368) - 1, 0, 0);
+            raw_store(s + 368, 0);
+        }
+    }
+    return 0;
+}
+fn rt_test_stalled(s: u64, why: string) -> u64 {
+    rt_write_text(2, b"error: test scheduler ");
+    rt_write_text(2, why);
+    rt_write_text(2, b"\n  outside thread: waiting\n");
+    buf := s + 1536;
+    mut node := raw_load(s + 400);
+    while node != 0 {
+        n := rt_fail_num(buf, 0, raw_load(node + 16));
+        rt_write_text(2, b"  task ");
+        rt_write_all(2, buf, n);
+        if raw_load(node + 24) != 0 {
+            rt_write_text(2, b": timer\n");
+        } else if raw_load(node + 32) == 1 {
+            rt_write_text(2, b": join\n");
+        } else if raw_load(node + 32) == 2 {
+            rt_write_text(2, b": synchronization queue\n");
+        } else {
+            rt_write_text(2, b": runnable or external wait\n");
+        }
+        node = raw_load(node + 8);
+    }
+    return rt_hard_exit(1);
+}
+fn rt_test_ready(ring: u64) -> u64 {
+    return raw_atomic_load(ring + 16) - raw_atomic_load(ring + 8);
+}
+fn rt_test_step(s: u64, w: u64, idle: bool) -> u64 {
+    ring := rt_task_ring(s);
+    if rt_test_ready(ring) == 0 {
+        mut soon := raw_load(s + 408);
+        mut node := raw_load(s + 400);
+        while node != 0 {
+            deadline := raw_load(node + 24);
+            if (deadline != 0) && ((soon == 0) || (deadline < soon)) {
+                soon = deadline;
+            }
+            node = raw_load(node + 8);
+        }
+        if soon == 0 {
+            if idle {
+                return 0;
+            }
+            // Reactor wakes and OS threads are real. Give them 1 s before declaring a deadlock.
+            mut waited := 0;
+            raw_store(s + 1520, 0);
+            raw_store(s + 1528, 1000000);
+            watch := raw_load(s + 432);
+            while (rt_test_ready(ring) == 0) && (waited < 1000) {
+                if (watch != 0) && (raw_atomic_load(watch) != 0) {
+                    return 0; // an OS thread satisfied the outside wait
+                }
+                rt_syscall_low(35, s + 1520, 0, 0);
+                waited += 1;
+            }
+            if (watch != 0) && (raw_atomic_load(watch) != 0) {
+                return 0;
+            }
+            if rt_test_ready(ring) == 0 {
+                return rt_test_stalled(s, b"deadlock");
+            }
+        } else {
+            if raw_load(s + 336) < soon {
+                raw_store(s + 336, soon);
+            }
+            node = raw_load(s + 400);
+            while node != 0 {
+                if (raw_load(node + 24) != 0) && (raw_load(node + 24) <= soon) {
+                    raw_store(node + 24, 0);
+                    rt_wake(raw_load(node));
+                }
+                node = raw_load(node + 8);
+            }
+            if rt_test_ready(ring) == 0 {
+                return 0;
+            }
+        }
+    }
+    if raw_load(s + 360) <= raw_load(s + 352) {
+        return rt_test_stalled(s, b"step limit reached");
+    }
+    raw_store(s + 352, raw_load(s + 352) + 1);
+    head := raw_load(ring + 8);
+    count := raw_load(ring + 16) - head;
+    pick := rt_test_choose(s, count);
+    cap := raw_load(ring + 88);
+    data := raw_load(ring + 80);
+    slot := data + ((head + pick) % cap) * 8;
+    t := raw_load(slot);
+    raw_store(slot, raw_load(data + (head % cap) * 8));
+    raw_store(ring + 8, head + 1);
+    rt_test_trace(s, pick, count, t);
+    return rt_worker_run(s, w, t);
 }

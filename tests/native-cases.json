@@ -23562,5 +23562,55 @@
     "name": "enum-inline-payload-drop-order",
     "source": "struct Item { n:u64 }\nimpl Drop for Item { fn drop(&mut self) { println(self.n); } }\nenum Chain { End, Link(Pair) }\nstruct Pair { item: Item, rest: Chain }\nfn main(){\n  c := Chain::Link(Pair{item:Item{n:1}, rest: Chain::Link(Pair{item:Item{n:2}, rest: Chain::End})});\n  d := Chain::Link(Pair{item:Item{n:3}, rest: Chain::End});\n  match d { .Link(p) => { println(p.item.n); }, .End => {} }\n  println(0);\n}",
     "stdout": "3\n3\n0\n1\n2\n"
+  },
+  {
+    "name": "sched-test-seed-reproducible",
+    "note": "GRAIL_TEST_SCHED_SEED picks every dispatch from a seeded generator on one worker: the same seed prints the same interleaving of yielding tasks.",
+    "source": "use host;\nfn work(n: u64, unused: u64) -> u64 {\n    host::yield_now();\n    println(n);\n    host::yield_now();\n    return n;\n}\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    mut many := Task<u64>[];\n    for i in 6 {\n        many.push(sc.spawn(i, work));\n    }\n    mut total := 0;\n    while many.len() != 0 {\n        total += many.pop()!.join();\n    }\n    return total;\n}\nfn main() {\n    println(task_scope(0, body));\n}\n",
+    "env": {
+      "GRAIL_TEST_SCHED_SEED": "3"
+    },
+    "stdout": "3\n0\n5\n2\n4\n1\n15\n"
+  },
+  {
+    "name": "sched-test-virtual-clock",
+    "note": "Under the test scheduler sleeps and now_ms use virtual time, which jumps to the earliest deadline when nothing is runnable: 10 s of sleeping finishes at once with exact differences.",
+    "source": "use host;\nfn nap(n: u64, unused: u64) -> u64 {\n    host::sleep_ms(n);\n    return host::now_ms();\n}\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    a := sc.spawn(10000, nap);\n    b := sc.spawn(2500, nap);\n    x := a.join();\n    y := b.join();\n    return x - y;\n}\nfn main() {\n    start := host::now_ms();\n    println(task_scope(0, body));\n    println(host::now_ms() - start);\n    host::sleep_ms(5);\n    println(host::now_ms() - start);\n}\n",
+    "env": {
+      "GRAIL_TEST_SCHED_SEED": "4"
+    },
+    "stdout": "7500\n10000\n10005\n"
+  },
+  {
+    "name": "sched-test-deadlock-names-waits",
+    "note": "A task waiting on a latch nobody counts down while main joins it: the test scheduler reports a deadlock and names the task's wait instead of hanging.",
+    "source": "use sync;\nstruct Shared { l: sync::Latch }\nfn stuck(n: u64, s: &Shared) -> u64 {\n    s.l.wait();\n    return n;\n}\nfn body<sc>(scope: &sc Scope<(&Shared)>, s: &Shared) -> u64 {\n    t := scope.spawn(1, stuck);\n    return t.join();\n}\nfn main() {\n    s := Shared { l: sync::Latch::new(1) };\n    println(task_scope(&s, body));\n}\n",
+    "env": {
+      "GRAIL_TEST_SCHED_SEED": "4"
+    },
+    "status": 1,
+    "stdout": "",
+    "stderr": [
+      "error: test scheduler deadlock",
+      "task 1: synchronization queue"
+    ]
+  },
+  {
+    "name": "sched-test-step-limit",
+    "note": "A task that yields forever exhausts GRAIL_TEST_SCHED_STEPS and is reported, not left spinning.",
+    "source": "use host;\nfn spin(n: u64, unused: u64) -> u64 {\n    while true {\n        host::yield_now();\n    }\n    return n;\n}\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    t := sc.spawn(1, spin);\n    return t.join();\n}\nfn main() {\n    println(task_scope(0, body));\n}\n",
+    "env": {
+      "GRAIL_TEST_SCHED_SEED": "4",
+      "GRAIL_TEST_SCHED_STEPS": "50"
+    },
+    "status": 1,
+    "stdout": "",
+    "stderr": "error: test scheduler step limit reached"
+  },
+  {
+    "name": "sched-test-trace-replays",
+    "note": "A recorded schedule replays under a different seed and reproduces the recorded interleaving; a schedule that does not match the run is refused.",
+    "source": "use host;\nuse process;\n// The parent is not under the test scheduler. It records one child's schedule and replays it\n// under a different seed, then shows that a schedule that does not match is refused.\nfn work(n: u64, unused: u64) -> u64 {\n    host::yield_now();\n    println(n);\n    host::yield_now();\n    return n;\n}\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    mut many := Task<u64>[];\n    for i in 6 {\n        many.push(sc.spawn(i, work));\n    }\n    mut total := 0;\n    while many.len() != 0 {\n        total += many.pop()!.join();\n    }\n    return total;\n}\nfn child(seed: string, name: string, value: string) -> process::Output {\n    mut env := process::environment();\n    env.set(b\"GRAIL_TEST_SCHED_SEED\", seed);\n    env.set(name, value);\n    mut argv := u8[][];\n    argv.push(process::executable());\n    return process::run_in(&argv, &env)!;\n}\nfn main() {\n    if process::var(b\"GRAIL_TEST_SCHED_SEED\").is_some() {\n        println(task_scope(0, body));\n        return;\n    }\n    recorded := child(\"7\", \"GRAIL_TEST_SCHED_TRACE\", \"schedule.trace\");\n    other := child(\"8\", \"GRAIL_TEST_SCHED_TRACE\", \"other.trace\");\n    replayed := child(\"8\", \"GRAIL_TEST_SCHED_REPLAY\", \"schedule.trace\");\n    host::write_file(\"bad.trace\", \"0 0 6 9\\n\");\n    refused := child(\"7\", \"GRAIL_TEST_SCHED_REPLAY\", \"bad.trace\");\n    host::print(recorded.out());\n    host::print(other.out());\n    host::print(replayed.out());\n    println(replayed.succeeded());\n    println(refused.code());\n    host::print(refused.err());\n}\n",
+    "stdout": "1\n5\n0\n4\n2\n3\n15\n5\n0\n3\n1\n2\n4\n15\n1\n5\n0\n4\n2\n3\n15\ntrue\n1\nerror: test scheduler: schedule diverged from replay\n"
   }
 ]

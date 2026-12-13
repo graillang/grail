@@ -10,6 +10,8 @@
 
 - **C records:** `@c struct` fields may declare defaults (`reserved: u32 = 0`) for `..` construction. The C layout is unchanged.
 
+- **Deterministic task tests:** `GRAIL_TEST_SCHED_SEED` runs tasks on one seeded worker with virtual time. `GRAIL_TEST_SCHED_STEPS`, `_TRACE` and `_REPLAY` bound, record and replay schedules; a deadlock names every task's wait. [Deterministic schedules](docs/testing.md#deterministic-task-schedules).
+
 - Containment waits for scoped threads, tasks and pool forks before releasing the failed stack or poisoning its locks.
 
 - `@no_suspend` checks for suspension through calls and imports. Thread-affine handles must not be live across a possible suspension (E6139). Regenerate interfaces for the new effect summary.

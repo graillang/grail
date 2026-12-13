@@ -34,6 +34,28 @@ be positive decimal integers and the worst-case check count (`traces × (steps +
 and rate numerator (`traces × 1,000,000`) must fit in u64. Each trace checks the initial state;
 a model needs at least one invariant. A pass reports sampled checks, not an exhaustive proof.
 
+## Deterministic task schedules
+
+Set `GRAIL_TEST_SCHED_SEED=N`, a decimal u64, to make task interleavings reproducible:
+
+- One scheduler worker runs tasks. At every dispatch a seeded generator picks one runnable task.
+- The thread outside the scheduler, normally `main`, never runs alongside a task. Spawned tasks
+  wait in the queue; that thread dispatches one task at each join, lock or latch wait, sleep and
+  yield.
+- Sleeps, timed waits and `host::now_ms`, `now_us` and `now_ns` use virtual time starting at 0.
+  It jumps to the earliest deadline only when no task is runnable.
+- `GRAIL_TEST_SCHED_STEPS=N` bounds the dispatches (default 100,000).
+- A deadlock or an exhausted budget exits with status 1 and names each task's wait: a timer, a
+  join, a synchronization queue, or runnable or external.
+- `GRAIL_TEST_SCHED_TRACE=PATH` writes one line per dispatch: `choice time runnable task`.
+  `choice` is the chosen offset in the runnable queue and `task` the spawn number.
+  `GRAIL_TEST_SCHED_REPLAY=PATH` makes the same choices under any seed and checks every field. A
+  mismatch or unused line exits with status 1.
+
+The seed does not control real I/O, `thread::spawn` threads or pool jobs. Those can still make
+runs differ. A task that busy-waits without yielding holds the only worker. Before reporting a
+deadlock, the scheduler gives real I/O and OS threads one second to finish an outside wait.
+
 ## `grail test`: one command, two corpora
 
 `grail test` runs project programs by default. The suite is explicit:
