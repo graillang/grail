@@ -59732,6 +59732,7 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
     // slot operations may box a frame value and take it out of its box again.
     if same(name, "slot_read") {
         expect(&mut c, ")");
+        ptr_check_aligned(&mut c, address, 8);
         get(&mut c, address, "%rax");
         o(&mut c, "movq (%rax),%rax\n");
         slot := save(&mut c);
@@ -59747,6 +59748,7 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
         v := pointer_operand(&mut c, pointee, true);
         expect(&mut c, ")");
         pv_raw_store(&mut c);
+        ptr_check_aligned(&mut c, address, 8);
         mut data := v.t;
         if framed(&mut c, pointee) {
             data = frame_box(&mut c, data, pointee);
@@ -59809,6 +59811,11 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
     slot_ref := same(name, "slot_ref") || same(name, "slot_mut");
     if inline_ref || slot_ref || same(name, "as_ref") || same(name, "as_mut") {
         expect(&mut c, ")");
+        if slot_ref {
+            ptr_check_aligned(&mut c, address, 8);
+        } else {
+            ptr_check_aligned(&mut c, address, ptr_align(&mut c, pointee));
+        }
         write := (same(name, "as_mut") || same(name, "slot_mut") || same(name, "plain_mut")).u64();
         if (write != 0) && (mode == 0) {
             fail(&mut c, "as_mut needs a *mut T; a *T only reads");
@@ -59962,7 +59969,40 @@ fn pointer_deref<a>(c: &a mut C, p: Val) -> Val {
     return v;
 }
 // Inline reads copy exactly the layout size: the last word may be partial.
+// The alignment a raw read or write of `pointee` requires: a number's width, a record's or array's
+// layout alignment, a word for anything else (an owner, a handle). A type parameter is checked in
+// each instance.
+fn ptr_align<a>(c: &a mut C, pointee: u64) -> u64 {
+    if !concrete_type(&mut c, pointee) {
+        return 1;
+    }
+    if subword(&mut c, pointee) {
+        return narrow_width(&mut c, base_type(&mut c, pointee));
+    }
+    if direct(&mut c, pointee) {
+        return member_align(&mut c, pointee);
+    }
+    return 8;
+}
+// `p.read()`, `p.write(v)`, `p.*` and the references made from a pointer require the pointee's
+// alignment (`read_unaligned`/`write_unaligned` do not): one test and branch, and a failure that
+// names the address instead of an access the target may fault on or tear.
+fn ptr_check_aligned<a>(c: &a mut C, at: u64, align: u64) {
+    if (align <= 1) || (c.raw != 0) {
+        return;
+    }
+    get(&mut c, at, "%rax");
+    o(&mut c, "andq $");
+    on(&mut c, align - 1);
+    o(&mut c, ",%rax\ncmpq $0,%rax\n");
+    ok := label(&mut c);
+    jump(&mut c, "je", ok);
+    invoke(&mut c, "rt_fail", three(imm(&mut c, 26), at, imm(&mut c, align)));
+    mark(&mut c, ok);
+    return;
+}
 fn ptr_load<a>(c: &a mut C, address: u64, pointee: u64) -> u64 {
+    ptr_check_aligned(&mut c, address, ptr_align(&mut c, pointee));
     if direct(&mut c, pointee) {
         bytes := record_bytes(&mut c, pointee);
         count := imm(&mut c, bytes);
@@ -59982,6 +60022,7 @@ fn ptr_load<a>(c: &a mut C, address: u64, pointee: u64) -> u64 {
 }
 // A write transfers ownership without dropping an old value.
 fn ptr_store<a>(c: &a mut C, address: u64, v: u64, pointee: u64) {
+    ptr_check_aligned(&mut c, address, ptr_align(&mut c, pointee));
     if subword(&mut c, pointee) {
         caddr_store(&mut c, address, pointee, v);
         return;
@@ -76305,14 +76346,14 @@ fn bytes_base<a>(data: &a [u8]) -> u64 {
 fn word_at(p: u64) -> u64 {
     mut v: u64 = 0;
     unsafe {
-        v = p.mut_ptr<u64>().read();
+        v = p.mut_ptr<u64>().read_unaligned();
     }
     return v;
 }
 fn half_at(p: u64) -> u64 {
     mut v: u64 = 0;
     unsafe {
-        v = (p.mut_ptr<u32>().read()).u64();
+        v = (p.mut_ptr<u32>().read_unaligned()).u64();
     }
     return v;
 }
@@ -76393,10 +76434,10 @@ pub fn fast_hash<a>(data: &a [u8]) -> u8[] {
         mut w3: u64 = 0;
         mut w4: u64 = 0;
         unsafe {
-            w1 = q.mut_ptr<u64>().read();
-            w2 = q.wrap_add(8).mut_ptr<u64>().read();
-            w3 = q.wrap_add(16).mut_ptr<u64>().read();
-            w4 = q.wrap_add(24).mut_ptr<u64>().read();
+            w1 = q.mut_ptr<u64>().read_unaligned();
+            w2 = q.wrap_add(8).mut_ptr<u64>().read_unaligned();
+            w3 = q.wrap_add(16).mut_ptr<u64>().read_unaligned();
+            w4 = q.wrap_add(24).mut_ptr<u64>().read_unaligned();
         }
         w1 = w1.wrap_mul(XP2);
         w2 = w2.wrap_mul(XP2);

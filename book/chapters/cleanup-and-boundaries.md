@@ -49,6 +49,10 @@ The low-level storage libraries separately use `slot_read`, `slot_write`, `slot_
 `slot_mut` for a single **word** holding a value, boxing larger values. Do not use these
 on a pointer to inline storage or mix the two representations.
 
+`p.read()`, `p.write(v)`, `p.*` and a reference made with `as_ref`/`as_mut` need an address that
+the pointee's alignment divides (its width for a number, its layout's for a record); a misaligned
+one fails with the address, where `read_unaligned`/`write_unaligned` take any address.
+
 `p.*` is `p.read()` and `p.* = v` is `p.write(v)`; `p.add(1).*` is `(p.add(1)).*`, as for references, and
 `pp.*.*` reads through a pointer to a pointer. Reading an owned value duplicates ownership and writing
 moves `v` in without dropping what was there - the same contract as Rust's `ptr::read` and

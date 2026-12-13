@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Raw pointer alignment:** `p.read()`, `p.write(v)`, `p.*` and `as_ref`/`as_mut` check that the address suits the pointee's alignment and fail naming it otherwise; `lib/bytes` and `lib/xxhash` read words with `read_unaligned`.
+
 - **Formatting:** pointer type arguments such as `mut_ptr<^Selector>()` and `<*mut T>` are no longer spaced as comparisons.
 
 - **thread:** `thread::Config` fields declare their defaults, so `thread::Config { name: "render".text(), .. }` replaces `config()` plus assignments.
