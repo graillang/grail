@@ -101,7 +101,11 @@ fits and that adding the lane count cannot wrap. `i < x.len()` alone proves too 
 Instead `bench/simd_dot.grl` checks each length is at least four before comparing `i` with
 both `nx - 4` and `ny - 4`. It processes only complete groups in the common prefix.
 
-Writes and mutable loans invalidate facts. Computed arguments, arrays, unproved bounds and
+For a fixed array, the length is part of the type. A single unsigned literal index can skip the
+check if `lanes <= length` and `index <= length - lanes`, even for an array field. This removes
+four checks in `tests/simd/array_field_loop.grl`, letting clang inline its summing helper.
+
+Writes and mutable loans invalidate slice facts. Computed indices, unproved bounds and
 `--verify-facts` keep the normal last-lane check, including carry detection. Aligned operations
 still check alignment. `bun tools/test-simd.mjs --bounds-only` checks emitted IR and runs
 exact-fit and out-of-bounds cases on x86-64.

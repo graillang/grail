@@ -68,19 +68,24 @@ check('tests/simd/inline_loop.grl', 'p', '177\n', [/^mulps/, /^addps/], 12);
 // Loads straight from a `[f32; 16]` struct field, the structs flat in a vector: the array is the
 // load's source, never copied (docs/design/fixed-arrays.md section 6).
 check('tests/simd/array_field_loop.grl', 'q', '629\n', [/^movups\s+0x30\(/, /^addps/], 40);
-// Check the front end, not clang's ability to rediscover a bound. In verify mode both
+// Check the front end, not clang's ability to rediscover a bound. In verify mode all
 // last-lane failures must still be present in the unoptimised IR.
 for (const verifyFacts of [false, true]) {
   const name = verifyFacts ? 'verified' : 'plain';
-  for (const [file, fn] of [['bench/simd_dot.grl', 'dot'], ['tests/simd/ranges.grl', 'copy_group']]) {
+  for (const [file, fn, count, expected] of [
+    ['bench/simd_dot.grl', 'dot', 2, '24570.375\n'],
+    ['tests/simd/ranges.grl', 'copy_group', 2, '14\n'],
+    ['tests/simd/array_field_loop.grl', 'total', 4, '629\n'],
+  ]) {
     const exe = compileProgram(compiler, [join(root, file)], work, {
       name: `${fn}-${name}`, target: 'x86_64', backend: 'llvm', overflow: 'wrap', verifyFacts,
     });
     const ir = readFileSync(`${exe}.s.ll`, 'utf8');
-    const body = ir.split('\n}').find(s => s.includes(`define internal i64 @"f_main_${fn}"(`));
-    ok(`${fn}: ${name} bounds checks`, body && (body.match(/call .*@"rt_fail"/g) ?? []).length === (verifyFacts ? 2 : 0));
+    const definition = new RegExp(`^define internal [^\\n]*@"f_main_${fn}"\\(`, 'm');
+    const body = ir.split('\n}').find(s => definition.test(s));
+    ok(`${fn}: ${name} bounds checks`, body && (body.match(/call .*@"rt_fail"/g) ?? []).length === (verifyFacts ? count : 0));
     const ran = spawnSync(exe, fn === 'dot' ? ['check'] : [''], { encoding: 'utf8' });
-    ok(`${fn}: ${name} result`, ran.status === 0 && ran.stdout === (fn === 'dot' ? '24570.375\n' : '14\n'), ran.stderr);
+    ok(`${fn}: ${name} result`, ran.status === 0 && ran.stdout === expected, ran.stderr);
   }
 }
 // In wrap mode a first-lane bound, overflowing guard, underflowing guard, loan, rebind or
@@ -91,7 +96,8 @@ for (const backend of ['llvm', 'native']) {
   });
   const good = spawnSync(exe, [''], { encoding: 'utf8' });
   ok(`${backend} exact fit`, good.status === 0 && good.stdout === '14\n', good.stderr);
-  for (const [i, last] of [4, '18446744073709551615', 3, 4, 3, 3].entries()) {
+  const max = '18446744073709551615';
+  for (const [i, last] of [4, max, 3, 4, 3, 3, 3, max, 4].entries()) {
     const ran = spawnSync(exe, ['x'.repeat(i + 1)], { encoding: 'utf8' });
     ok(`${backend} range negative ${i + 1}`, ran.signal === 'SIGABRT' && ran.stderr.includes(`index ${last} out of bounds`), ran.stderr);
   }

@@ -1,6 +1,6 @@
 ## Unreleased
 
-- **SIMD slice bounds:** Native and LLVM now omit the last-lane check when the prover shows the whole load or store fits without wrapping. `--verify-facts` keeps it. [Dot product and measurements](docs/design/simd.md#proving-a-whole-vector).
+- **SIMD slice and fixed-array bounds:** Native and LLVM now omit the last-lane check when the prover shows the whole load or store fits without wrapping. `--verify-facts` keeps it. [Dot product and measurements](docs/design/simd.md#proving-a-whole-vector).
 
 - **Bounds-check safety:** The prover no longer assumes a conjunct across a top-level `||` or restores a shadowed bound after a write to its other operand.
 
