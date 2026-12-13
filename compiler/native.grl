@@ -1396,6 +1396,9 @@ struct C {
     // `@no_alloc` function that reaches one is told which one (docs/design/effects.md).
     fx_edge_why: u8[][],
     fx_pending_alloc: u64,
+    // The type an expression is parsed for: a named function value given where a callable type
+    // bounds invocation proves the bound against that function where it is named.
+    fnval_hint: u64,
     fx_pending_panic: u64,
     fx_pending_block: u64,
     fx_pending_det: u64,
@@ -15056,6 +15059,32 @@ const DROP_BOUNDS: u64 = 983040;
 const FX_EDGE_NO_ALLOC: u64 = 1048576;
 const FX_EDGE_NO_PANIC: u64 = 2097152;
 const FX_EDGE_CLEANUP: u64 = 4194304;
+// Invocation bound E of an erased callable: effects calling it is proven not to have.
+const CALL_NO_ALLOC: u64 = 16777216;
+const CALL_NO_PANIC: u64 = 33554432;
+const CALL_NO_BLOCK: u64 = 67108864;
+const CALL_DET: u64 = 134217728;
+const CALL_BOUNDS: u64 = 251658240;
+const FX_EDGE_INVOKE: u64 = 8388608;
+// Invocation bits moved to the cleanup positions, so both bounds share one edge encoding.
+fn invoke_as_drop(bits: u64) -> u64 {
+    return (bits & CALL_BOUNDS) >> 8;
+}
+fn invoke_edge_bits(mode: u64) -> u64 {
+    return cleanup_edge_bits(invoke_as_drop(mode));
+}
+// A concrete callable (a closure body or a named function, `body`) will be called through a type
+// that bounds its invocation: checked after solving, and charged to the converting body meanwhile.
+fn invoke_obligation<a, b>(c: &a mut C, body: &b [u8], need: u64) {
+    if (c.validating != 0) || (c.fx_cur == 0) {
+        return;
+    }
+    if body.len() == 0 {
+        fail(&mut c, "callable invocation may violate the declared effect bound");
+    }
+    fx_edge(&mut c, body, FX_EDGE_INVOKE + invoke_as_drop(need));
+    return;
+}
 fn with_mode<a>(c: &a mut C, ty: u64, mode: u64) -> u64 {
     result := ty_arg(&mut c, ty);
     regions := type_regions(&mut c, ty);
@@ -15115,6 +15144,15 @@ fn closure_bounds_text_named<a, b>(out: &a mut u8[], mode: u64, region: &b [u8])
     }
     if (mode & CLOSURE_OWNED) != 0 {
         words.push(copy_bytes("Owned"));
+    }
+    if (mode & CALL_BOUNDS) != 0 {
+        names := cleanup_bound_names();
+        bits := cleanup_bound_bits_list();
+        for i in names.len() {
+            if (mode & (bits[i] << 8)) != 0 {
+                words.push(names[i].copy());
+            }
+        }
     }
     if (mode & DROP_BOUNDS) != 0 {
         mut d := copy_bytes("drop(");
@@ -15196,7 +15234,17 @@ fn closure_bounds_list<a, b>(c: &a mut C, fnmut: bool, regions: &b mut u64[]) ->
             expect(&mut c, ",");
             continue;
         }
-        bit := closure_bound_bit(name);
+        mut bit := closure_bound_bit(name);
+        // `no_alloc`, `no_panic`, `no_block`, `deterministic`: what calling it is proven not to do.
+        if bit == 0 {
+            names := cleanup_bound_names();
+            values := cleanup_bound_bits_list();
+            for i in names.len() {
+                if same(names[i], name) {
+                    bit = values[i] << 8;
+                }
+            }
+        }
         if bit == 0 {
             if (96 < name[0]) && (name[0] < 123) {
                 mut found := 0;
@@ -15352,10 +15400,15 @@ fn closure_converts<a>(c: &a mut C, actual: u64, expected: u64) -> u64 {
     if loses_safety(&mut c, actual, expected) || ((em & CLOSURE_UNBUILT) != 0) {
         return 0;
     }
-    need := em & DROP_BOUNDS;
+    need := em & (DROP_BOUNDS + CALL_BOUNDS);
     if need != 0 {
         if ty_env(&mut c, actual) != 0 {
-            cleanup_obligation(&mut c, ty_env(&mut c, actual), need);
+            if (need & DROP_BOUNDS) != 0 {
+                cleanup_obligation(&mut c, ty_env(&mut c, actual), need & DROP_BOUNDS);
+            }
+            if (need & CALL_BOUNDS) != 0 {
+                invoke_obligation(&mut c, closure_body_symbol(&mut c, actual), need & CALL_BOUNDS);
+            }
         } else if ((am & CLOSURE_UNBUILT) == 0) && ((am & need) != need) {
             return 0;
         }
@@ -18607,6 +18660,12 @@ fn callable_contract<a, b>(
     if ((ak == 12) || (ak == 20)) && ((ty_mode(&mut c, actual) & CALL_UNSAFE) != (ty_mode(&mut c, expected) & CALL_UNSAFE)) {
         return false;
     }
+    if ak == 12 {
+        need := ty_mode(&mut c, expected) & CALL_BOUNDS;
+        if (ty_mode(&mut c, actual) & need) != need {
+            return false;
+        }
+    }
     if ak == 20 {
         // The call mode is part of the type. So are the bounds, but a closure expression's own type
         // states none: its environment answers for it (closure_bounds_hold). Two signature types
@@ -18623,10 +18682,15 @@ fn callable_contract<a, b>(
         if (ty_env(&mut c, actual) != 0) && (ty_env(&mut c, expected) != 0) && (ty_env(&mut c, actual) != ty_env(&mut c, expected)) {
             return false;
         }
-        need := em & DROP_BOUNDS;
+        need := em & (DROP_BOUNDS + CALL_BOUNDS);
         if need != 0 {
             if ty_env(&mut c, actual) != 0 {
-                cleanup_obligation(&mut c, ty_env(&mut c, actual), need);
+                if (need & DROP_BOUNDS) != 0 {
+                    cleanup_obligation(&mut c, ty_env(&mut c, actual), need & DROP_BOUNDS);
+                }
+                if (need & CALL_BOUNDS) != 0 {
+                    invoke_obligation(&mut c, closure_body_symbol(&mut c, actual), need & CALL_BOUNDS);
+                }
             } else if ((am & CLOSURE_UNBUILT) == 0) && ((am & need) != need) {
                 return false;
             }
@@ -18693,7 +18757,7 @@ fn callable_contract<a, b>(
         // A parameter's cleanup bound is contravariant: a callee that requires quiet cleanup
         // cannot stand where callers are promised none is required.
         if (ty_kind(&mut c, left) == 20) && (ty_kind(&mut c, right) == 20) && (ty_env(&mut c, right) == 0) {
-            required := ty_mode(&mut c, left) & DROP_BOUNDS;
+            required := ty_mode(&mut c, left) & (DROP_BOUNDS + CALL_BOUNDS);
             if (ty_mode(&mut c, right) & required) != required {
                 return false;
             }
@@ -19386,10 +19450,14 @@ fn require_store_type<a>(c: &a mut C, actual: u64, expected: u64, raw_write: boo
             }
         }
         k := ty_kind(&mut c, want);
-        need := ty_mode(&mut c, want) & DROP_BOUNDS;
-        if (k == 20) && (ty_kind(&mut c, actual) == 20) && (ty_env(&mut c, actual) == 0) && ((ty_mode(&mut c, actual) & need) != need) {
+        need := ty_mode(&mut c, want) & (DROP_BOUNDS + CALL_BOUNDS);
+        if ((k == 20) || (k == 12)) && (ty_kind(&mut c, actual) == k) && (ty_env(&mut c, actual) == 0) && ((ty_mode(&mut c, actual) & need) != need) {
             wider := ty_mode(&mut c, actual) | need;
             bounded := with_mode(&mut c, actual, wider);
+            if (same_type(&mut c, bounded, want) != 0) && ((ty_mode(&mut c, actual) & need & DROP_BOUNDS) == (need & DROP_BOUNDS)) {
+                diag_help(&mut c, "this callable's type does not bound its invocation as the target requires; pass a closure literal or a named function, or state the bound in the parameter type");
+                fail(&mut c, "callable invocation may violate the declared effect bound");
+            }
             if same_type(&mut c, bounded, want) != 0 {
                 diag_help(&mut c, "this callable's type does not bound its cleanup as the target requires; pass a closure literal whose captures have quiet cleanup, or state `drop(..)` in the parameter type");
                 fail(&mut c, "callable cleanup may violate the declared effect bound");
@@ -21484,8 +21552,8 @@ fn parse_dyn_object<a>(c: &a mut C) -> u64 {
     mut dyn_bits := 0;
     if is(&mut c, "<") {
         dyn_bits = closure_bounds_list(&mut c, false, &mut dyn_regions);
-        if (dyn_bits & DROP_BOUNDS) != 0 {
-            fail(&mut c, "a cleanup bound `drop(..)` is written on a callable type, not on `dyn`");
+        if (dyn_bits & (DROP_BOUNDS + CALL_BOUNDS)) != 0 {
+            fail(&mut c, "effect bounds are written on a callable type, not on `dyn`");
         }
         if (dyn_bits & CLOSURE_OWNED) != 0 {
             fail(&mut c, "`Owned` is not written on `dyn`: a `dyn I` holds no borrow already; `dyn<s> I` is the one that may");
@@ -21776,6 +21844,15 @@ fn base_named<a>(c: &a mut C, first: u8[], safety: u64) -> u64 {
         return intern_args(&mut c, 25, result, 0, u64[], params);
     }
     if same(first, "fn") {
+        // `fn<no_alloc>(..)`: what calling the function is proven not to do.
+        mut fn_bounds := 0;
+        if is(&mut c, "<") {
+            mut no_regions := u64[];
+            fn_bounds = closure_bounds_list(&mut c, false, &mut no_regions);
+            if ((fn_bounds & CALL_BOUNDS) != fn_bounds) || (no_regions.len() != 0) {
+                fail(&mut c, "a function pointer type states only invocation bounds: `fn<no_alloc>(..)`");
+            }
+        }
         expect(&mut c, "(");
         mut params := u64[];
         if !eat(&mut c, ")") {
@@ -21790,7 +21867,7 @@ fn base_named<a>(c: &a mut C, first: u8[], safety: u64) -> u64 {
         }
         expect(&mut c, "->");
         result := parse_type(&mut c);
-        return intern_args(&mut c, 12, result, safety, u64[], params);
+        return intern_args(&mut c, 12, result, safety + fn_bounds, u64[], params);
     }
     named := int_name(first);
     if named != 0 {
@@ -26921,6 +26998,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_edge_pos: copy_numbers(&s.fx_edge_pos),
         fx_edge_why: copy_names(&s.fx_edge_why),
         fx_pending_alloc: s.fx_pending_alloc,
+        fnval_hint: NO_TYPE,
         fx_pending_panic: s.fx_pending_panic,
         fx_pending_block: s.fx_pending_block,
         fx_pending_det: s.fx_pending_det,
@@ -28452,9 +28530,18 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                 fail(&mut c, text);
             }
             // A claim bounds what disposing an owned erased callback may do; callers prove it.
+            if ty_kind(&mut c, ty) == 12 {
+                calls := (claimed_alloc * DROP_NO_ALLOC + claimed_panic * DROP_NO_PANIC
+                    + claimed_block * DROP_NO_BLOCK + (deterministic != 0).u64() * DROP_DET) << 8;
+                if calls != 0 {
+                    bounded := ty_mode(&mut c, ty) | calls;
+                    ty = with_mode(&mut c, ty, bounded);
+                }
+            }
             if (ty_kind(&mut c, ty) == 20) && (ty_env(&mut c, ty) == 0) {
-                bits := claimed_alloc * DROP_NO_ALLOC + claimed_panic * DROP_NO_PANIC
+                drops := claimed_alloc * DROP_NO_ALLOC + claimed_panic * DROP_NO_PANIC
                     + claimed_block * DROP_NO_BLOCK + (deterministic != 0).u64() * DROP_DET;
+                bits := drops + (drops << 8);
                 if bits != 0 {
                     bounded := ty_mode(&mut c, ty) | bits;
                     ty = with_mode(&mut c, ty, bounded);
@@ -39320,9 +39407,10 @@ fn fx_inputs<a, b>(c: &a mut C, selector: &b [u8]) {
 fn fx_cleanup_report<a>(c: &a mut C) {
     for e in c.fx_edge_from.len() {
         kind := c.fx_edge_kind[e];
-        if (kind & FX_EDGE_CLEANUP) == 0 {
+        if (kind & (FX_EDGE_CLEANUP + FX_EDGE_INVOKE)) == 0 {
             continue;
         }
+        invoking := (kind & FX_EDGE_INVOKE) != 0;
         to := c.fx_edge_to[e];
         mut what := u8[];
         if to == 0 {
@@ -39340,14 +39428,23 @@ fn fx_cleanup_report<a>(c: &a mut C) {
             what = copy_bytes("may observe or change state outside its inputs");
         }
         if what.len() != 0 {
-            mut help := copy_bytes("cleanup of the captured values ");
-            push_bytes(&mut help, what);
+            mut help := u8[];
             mut bound := copy_bytes("Fn<");
-            closure_bounds_text_named(&mut bound, kind & DROP_BOUNDS, "");
+            if invoking {
+                push_bytes(&mut help, "calling it ");
+                closure_bounds_text_named(&mut bound, (kind & DROP_BOUNDS) << 8, "");
+            } else {
+                push_bytes(&mut help, "cleanup of the captured values ");
+                closure_bounds_text_named(&mut bound, kind & DROP_BOUNDS, "");
+            }
+            push_bytes(&mut help, what);
             push_bytes(&mut help, "; the callable type it becomes requires `");
             push_bytes(&mut help, bound[3..]);
-            push_bytes(&mut help, "` (an effect claim on a function bounds its owned callable parameters)");
+            push_bytes(&mut help, "` (an effect claim on a function bounds its callable parameters)");
             diag_help(&mut c, help);
+            if invoking {
+                fx_fail(&mut c, c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("callable invocation may violate the declared effect bound"));
+            }
             fx_fail(&mut c, c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("callable cleanup may violate the declared effect bound"));
         }
     }
@@ -47729,6 +47826,12 @@ fn function_value<a>(c: &a mut C, index: u64) -> Val {
     }
     safety := c.funcs[index].unsafe_fn * CALL_UNSAFE;
     ty := intern_args(&mut c, value_kind, result, safety, u64[], params);
+    mut label_sym := u8[];
+    if foreign == 2 {
+        label_sym = symbol.copy();
+    } else {
+        label_sym = mangle_name(&mut c, m, name);
+    }
     o(&mut c, "leaq ");
     if foreign == 2 {
         o(&mut c, symbol);
@@ -47736,7 +47839,17 @@ fn function_value<a>(c: &a mut C, index: u64) -> Val {
         mangle(&mut c, m, name);
     }
     o(&mut c, "(%rip),%rax\n");
-    return val(save(&mut c), ty);
+    mut proven := ty;
+    hint := c.fnval_hint;
+    if (hint != NO_TYPE) && is_type_id(hint) && ((ty_kind(&mut c, hint) == 20) || (ty_kind(&mut c, hint) == 12)) {
+        need := ty_mode(&mut c, hint) & CALL_BOUNDS;
+        if need != 0 {
+            invoke_obligation(&mut c, label_sym, need);
+            wider := ty_mode(&mut c, ty) | need;
+            proven = with_mode(&mut c, ty, wider);
+        }
+    }
+    return val(save(&mut c), proven);
 }
 // A function value used where a closure type `Fn(...)` is expected (Rust/Zig let any function be
 // passed as a callable): a capture-free closure object {code, drop, target} whose code is the
@@ -47751,6 +47864,12 @@ fn function_as_closure<a>(c: &a mut C, v: Val, expected: u64) -> Val {
         return v;
     }
     check_callable_safety(&mut c, v.ty, expected);
+    // A named function proves an invocation bound where it is named for it (function_value).
+    need := ty_mode(&mut c, expected) & CALL_BOUNDS;
+    if (ty_mode(&mut c, v.ty) & need) != need {
+        diag_help(&mut c, "name the function where the bounded callable is expected, so its body can be checked against the bound");
+        fail(&mut c, "callable invocation may violate the declared effect bound");
+    }
     decl := fn_value_decl(&mut c);
     record := intern_args(&mut c, 8, decl, 0, u64[], u64[]);
     sz := imm(&mut c, 3);
@@ -48594,6 +48713,11 @@ fn indirect_call<a>(c: &a mut C, value: Val, opened: u64) -> Val {
     } else {
         get(&mut c, target, "%rax");
         call_slot_out(&mut c, "call *%rax\n", "a function value");
+        // What the callable's type bounds, its invocation is proven not to do.
+        if ((kind == 20) || (kind == 12)) && ((ty_mode(&mut c, ty) & CALL_BOUNDS) != 0) && (c.fx_cur != 0) {
+            last := c.fx_edge_kind.len() - 1;
+            c.fx_edge_kind[last] = c.fx_edge_kind[last] | invoke_edge_bits(ty_mode(&mut c, ty));
+        }
     }
     release_call_args(&mut c, area);
     slot := save_result(&mut c, resulttype);
@@ -53863,6 +53987,9 @@ fn widen_to_fnmut_formal<a>(c: &a mut C, v: Val, formal: u64) -> Val {
     if ((fm & DROP_BOUNDS) != 0) && (ty_env(&mut c, v.ty) != 0) {
         cleanup_obligation(&mut c, ty_env(&mut c, v.ty), fm & DROP_BOUNDS);
     }
+    if ((fm & CALL_BOUNDS) != 0) && (ty_env(&mut c, v.ty) != 0) {
+        invoke_obligation(&mut c, closure_body_symbol(&mut c, v.ty), fm & CALL_BOUNDS);
+    }
     if ((am & CLOSURE_FNMUT) != 0) && ((fm & CLOSURE_FNMUT) == 0) {
         return v;
     }
@@ -53881,7 +54008,7 @@ fn widen_to_fnmut_formal<a>(c: &a mut C, v: Val, formal: u64) -> Val {
     result := ty_arg(&mut c, v.ty);
     regions := type_regions(&mut c, v.ty);
     args := type_args(&mut c, v.ty);
-    widened := intern_args(&mut c, 20, result, fm & (CLOSURE_FNMUT + CLOSURE_BOUNDS + CALL_UNSAFE + DROP_BOUNDS), regions, args);
+    widened := intern_args(&mut c, 20, result, fm & (CLOSURE_FNMUT + CLOSURE_BOUNDS + CALL_UNSAFE + DROP_BOUNDS + CALL_BOUNDS), regions, args);
     return move_as(&mut c, v, widened);
 }
 // `&mut Fn(...)` used where `&mut FnMut(...)` is expected: same referent, same loan, wider call
@@ -66704,7 +66831,9 @@ fn expr_expected<a>(c: &a mut C, min: u64, expected: u64) -> Val {
             first = expr_expected(&mut c, 0, expected);
             expect(&mut c, ")");
         } else {
+            old_hint := c.fnval_hint.replace(expected);
             first = primary(&mut c, expected);
+            c.fnval_hint = old_hint;
         }
     }
     // Most operands are followed by no operator: then the loop below would leave on its first
@@ -82692,6 +82821,7 @@ pub fn main() -> u64 {
         fx_edge_pos: u64[],
         fx_edge_why: u8[][],
         fx_pending_alloc: 0,
+        fnval_hint: NO_TYPE,
         fx_pending_panic: 0,
         fx_pending_block: 0,
         fx_pending_det: 0,

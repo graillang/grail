@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Effect bounds on callables:** `Fn<no_alloc, no_panic, no_block, deterministic>` and `fn<..>` bound invocation; `drop(..)` bounds cleanup. Claims add both to a function's callable parameters. Callers prove them for each closure or named function they pass (E6150, E6122), so a claimed function can call an erased quiet callback.
+
 - **Breaking:** An `unsafe fn` body no longer counts as an `unsafe` block. Wrap each unchecked step in its own `unsafe { ... }`; the declaration only obliges callers.
 
 - **Patterns:** Integer and character matches are checked against interval coverage. Ranges can cover a type without `_`, missing values are named, and unreachable patterns or arms are rejected. Enum arms accept guards, which never count toward coverage, and duplicate variant detection is linear.

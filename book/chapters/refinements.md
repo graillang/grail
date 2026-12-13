@@ -268,18 +268,21 @@ calls the field's or the element's helper directly, and a `dyn` value's drop is 
 vtable to the drop helper of every concrete type that vtable can hold, because the compiler built
 that vtable itself.
 
-A claim also covers dropping what the function owns, including owned callable parameters it never
-calls. In `@no_alloc fn sink(f: Fn() -> u64)`, the parameter type becomes
-`Fn<drop(no_alloc)>() -> u64`. Each caller must prove that the closure it passes cleans up its
-captures without allocating:
+A claim also bounds the function's callable parameters, both calling them and dropping them. In
+`@no_alloc fn apply(f: Fn(u64) -> u64)`, the parameter type becomes
+`Fn<no_alloc, drop(no_alloc)>(u64) -> u64`, and a `fn(u64) -> u64` parameter becomes
+`fn<no_alloc>(u64) -> u64`. The call `f(1)` inside `apply` is then known not to allocate. Each
+caller proves the bound for the closure or named function it passes, at the place where it names it:
 
 ```
+error[E6150]: callable invocation may violate the declared effect bound
 error[E6122]: callable cleanup may violate the declared effect bound
 ```
 
-Write the cleanup bound yourself when storing a callable or passing one on:
-`Fn<drop(no_alloc, no_panic)>() -> u64`. An owned erased callable whose type states no bound may do
-anything when dropped. Freeing memory is not a failure for `@no_panic`; the allocator stops only if
+Write the bounds yourself when storing a callable or passing one on:
+`Fn<no_panic, drop(no_alloc, no_panic)>() -> u64`. An erased callable whose type states no bound
+may do anything when called or dropped. A value of an unbounded type, such as `g := inc`, cannot
+become bounded later; name the function where the bounded type is expected. Freeing memory is not a failure for `@no_panic`; the allocator stops only if
 the heap is already corrupt.
 
 `@no_block` claims that a function never waits: no lock that can park, no sleep, no channel receive,

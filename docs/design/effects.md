@@ -284,6 +284,10 @@ Anything else is refused, and the refusal names what is missing.
 
 - **A `dyn` value of a public interface** keeps an honest unknown: an implementation from another
   module may be the one dropped (*The `dyn` drop*).
+- **Calls through function values and erased closures** are unknown edges except for what the
+  callable type's invocation bound (`Fn<no_alloc, ..>`, `fn<no_alloc>(..)`) excludes. Claims add
+  that bound to the function's callable parameters. A concrete closure or a function named where a
+  bounded type is expected records an edge to its body, checked after solving (`E6150`).
 - **A closure's environment drop** is followed to the environment's helper when the closure's type
   is concrete. An erased owned callable is an unknown edge except for what its type's cleanup bound
   `drop(no_alloc, no_panic, no_block, deterministic)` excludes. A function's claims add that bound
