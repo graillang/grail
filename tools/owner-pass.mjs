@@ -277,6 +277,8 @@ function compilerEnv(ctx, tc) {
     const sdk = quick('xcrun', ['--sdk', 'macosx', '--show-sdk-path']);
     if (sdk.ok) env.GRAIL_SDK = sdk.out.trim();
     env.GRAIL_LINKER ??= 'ld';
+    // Homebrew's libraries (SDL3 for Mothership) for a link that names them with -l.
+    env.LIBRARY_PATH = ['/opt/homebrew/lib', '/usr/local/lib', env.LIBRARY_PATH].filter(Boolean).join(':');
   }
   return env;
 }

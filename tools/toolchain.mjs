@@ -107,7 +107,8 @@ function pristine(home, sha) {
   const head = git(['rev-parse', '--show-toplevel', 'HEAD'], home);
   if (head.status !== 0) return false;
   const [top, commit] = head.stdout.trim().split('\n');
-  if (top !== realpathSync(home) || commit !== sha) return false;
+  // resolve() also turns git's C:/... into C:\... on Windows.
+  if (resolve(top) !== resolve(realpathSync(home)) || commit !== sha) return false;
   const changes = git(['status', '--porcelain', '--untracked-files=no'], home);
   return changes.status === 0 && changes.stdout === '';
 }
