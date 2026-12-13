@@ -48,6 +48,13 @@ entry did not, unless the next iteration provably agrees with them (`lv_backedge
   that is not `mut`, or of storage behind a shared reference, meets no write. A reborrow, a holder
   reached through a reference or a holder declared in the body keeps the refusal.
 
+A missed `if let` or `let ... else` pattern binds nothing from its subject. On that path the
+loans taken while evaluating the subject (a receiver such as `m` in `m.get(&k)`, an element
+reference) end, and so does the subject itself when it is a temporary whose drop reads none of its
+loans. The `else` may then write `m`. A subject that is an owned temporary holding no loans
+(`v[i].free.pop()` is a `u64?`) ends those loans as soon as it is evaluated, in `if let`, `let ...
+else` and `match` alike. A named subject keeps its loans, as any local does.
+
 The refusal now says what happened: "a borrow made in the loop is still held when it repeats, and
 the next iteration would conflict with it".
 

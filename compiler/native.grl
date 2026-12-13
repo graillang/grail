@@ -72631,6 +72631,39 @@ fn chain_miss<a, b>(c: &a mut C, payloads: u64, misses: &b mut ownership::State[
     ownership::restore(&mut c.check, &keep);
     return;
 }
+// The subject of `if let`, `let ... else` or `match` has been evaluated into `xt`. When it is an
+// owned temporary that holds no loans, such as `v[i].free.pop()`'s `u64?`, nothing any path binds can borrow
+// what its evaluation borrowed (a receiver, an element reference), so those loans end now.
+fn subject_evaluated<a>(c: &a mut C, tests: u64, xt: u64, xty: u64) {
+    if (c.raw != 0) || is_local_slot(&mut c, xt) || contains_borrow(&mut c, xty, 0) {
+        return;
+    }
+    r := resource(&mut c, xt);
+    if (r == 0) || (c.resources[r - 1].base != 0) {
+        return;
+    }
+    end_temporaries(&mut c, tests, xt);
+    return;
+}
+// A missed pattern binds nothing from the subject: what evaluating it borrowed is unreachable on the
+// miss path, and so is the subject itself when it is a temporary whose drop reads none of its loans
+// (`m.get(&k)`'s `(&V)?`, whose shell is still dropped through its flag at the statement's end).
+// They own nothing, so no code is emitted.
+fn subject_missed<a>(c: &a mut C, tests: u64, xt: u64, xty: u64) {
+    if c.raw != 0 {
+        return;
+    }
+    end_temporaries(&mut c, tests, xt);
+    if !is_local_slot(&mut c, xt) && !implicit_use(&mut c, xty) {
+        r := resource(&mut c, xt);
+        sp := place_of(&mut c, xt);
+        if (r != 0) && (c.resources[r - 1].base == 0) && (sp != 0) && ownership::can_cleanup(&c.check, sp) {
+            ownership::cleanup(&mut c.check, sp);
+            close_loans(&mut c);
+        }
+    }
+    return;
+}
 fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     mut name := ident(&mut c);
     mut qual := u8[];
@@ -72678,6 +72711,7 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     if c.raw == 0 {
         materialise(&mut c, xt, xty);
     }
+    subject_evaluated(&mut c, tests, xt, xty);
     before := ownership::snapshot(&c.check);
     no := label(&mut c);
     end := label(&mut c);
@@ -72807,6 +72841,7 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
         get(&mut c, xt, "%rdi");
         drop_call(&mut c, xty);
     }
+    subject_missed(&mut c, tests, xt, xty);
     // The chain's later misses join here, with what they bound already dropped.
     mark(&mut c, chain_no);
     for i in chain_misses.len() {
@@ -74662,6 +74697,7 @@ fn let_else_stmt<a>(c: &a mut C) {
         expect(&mut c, ")");
     }
     expect(&mut c, "=");
+    tests := c.resources.len();
     s := expr(&mut c, 0);
     mut byref := 0;
     mut refmode := 0;
@@ -74688,6 +74724,9 @@ fn let_else_stmt<a>(c: &a mut C) {
     if (byref == 0) && (c.raw == 0) {
         materialise(&mut c, xt, xty);
     }
+    if byref == 0 {
+        subject_evaluated(&mut c, tests, xt, xty);
+    }
     // A miss leaves the value with its owner: the diverging `else` may return or inspect it.
     after_check := ownership::snapshot(&c.check);
     ok_lbl := label(&mut c);
@@ -74700,6 +74739,9 @@ fn let_else_stmt<a>(c: &a mut C) {
         move_out(&mut c, val(xt, xty));
         get(&mut c, xt, "%rdi");
         drop_call(&mut c, xty);
+    }
+    if byref == 0 {
+        subject_missed(&mut c, tests, xt, xty);
     }
     else_at := c.pos;
     expect(&mut c, "else");
@@ -77634,6 +77676,7 @@ fn match_statement<a>(c: &a mut C) {
     // Matching through a reference (`match self`) inspects the value in place: payloads are bound
     // as references of the same mode instead of being moved out.
     scrut_at := c.pos;
+    tests := c.resources.len();
     s := expr(&mut c, 0);
     scrut_end := c.pos;
     // The term an arm's pattern is about: the scrutinee's own name or literal, when the source
@@ -77707,6 +77750,9 @@ fn match_statement<a>(c: &a mut C) {
     // its loan in each arm once no payload reference is live, like a `match &s` scrutinee: the
     // `None` arm may then modify `m`.
     borrowed := byref == 0 && c.raw == 0 && contains_borrow(&mut c, x.ty, 0);
+    if temp {
+        subject_evaluated(&mut c, tests, xt, x.ty);
+    }
     mut before := ownership::snapshot(&c.check);
     mut exits := ownership::new();
     mut have := 0;

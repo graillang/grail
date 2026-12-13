@@ -7171,6 +7171,86 @@
     "note": "positive control: a forged fact the validator can rebuild from a dominating guard removes the check (docs/design/check-removal.md)"
   },
   {
+    "name": "loans-iflet-else-get-insert",
+    "source": "use hashmap;\nfn main() {\n    mut m: [u64: u64] = [u64: u64]();\n    key: u64 = 1;\n    if let Some(ci) = m.get(&key) {\n        println(f\"{ci.*}\");\n    } else {\n        m.insert(key, 2);\n    }\n    println(f\"{m.len()}\");\n}\n",
+    "modules": [
+      "lib/hashmap.grl",
+      "lib/hash.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "1\n",
+    "note": "a missed `if let` binds nothing from `m.get(&key)`: the `else` may insert into m (mod-abundance-engine-c)"
+  },
+  {
+    "name": "loans-iflet-else-get-insert-loop",
+    "source": "use hashmap;\nfn main() {\n    mut m: [u64: u64] = [u64: u64]();\n    for key in 3 {\n    if let Some(ci) = m.get(&key) {\n        println(f\"{ci.*}\");\n    } else {\n        m.insert(key, 2);\n    }\n    }\n    println(f\"{m.len()}\");\n}\n",
+    "modules": [
+      "lib/hashmap.grl",
+      "lib/hash.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "3\n",
+    "note": "the same in a loop: the miss path holds no loan into the next iteration"
+  },
+  {
+    "name": "loans-iflet-else-if-vector",
+    "source": "use hashmap;\nfn main() {\n    mut m: [u64: u64] = [u64: u64]();\n    mut v := u64[];\n    for key in 3 {\n        if let Some(ci) = m.get(&key) {\n            idx := ci.*;\n            v[idx] = v[idx] + 1;\n        } else if v.len() < 10 {\n            idx := v.len();\n            m.insert(key, idx);\n            v.push(1);\n        }\n    }\n    println(f\"{v.len()}\");\n}\n",
+    "modules": [
+      "lib/hashmap.grl",
+      "lib/hash.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "3\n",
+    "note": "an `else if` after a missed `if let` may write both the map and a vector the hit path indexes"
+  },
+  {
+    "name": "loans-iflet-by-value-subject",
+    "source": "struct S { free: u64[], n: u64 }\nfn take(s: &mut S) -> u64 { s.n += 1; s.n }\nfn main() {\n    mut v := S[S { free: u64[], n: 0 }];\n    i: u64 = 0;\n    if let Some(f) = v[i].free.pop() {\n        println(f\"{f}\");\n    } else {\n        println(f\"{take(&mut v[i])}\");\n    }\n}\n",
+    "stdout": "1\n",
+    "note": "a by-value subject (`v[i].free.pop()` is `u64?`) holds no loan after it is evaluated: the `else` may borrow `v[i]` mutably"
+  },
+  {
+    "name": "loans-let-else-get-insert",
+    "source": "use hashmap;\nfn get(m: &mut [u64: u64], key: u64) -> u64 {\n    let Some(ci) = m.get(&key) else {\n        m.insert(key, 2);\n        return 0;\n    };\n    return ci.*;\n}\nfn main() {\n    mut m: [u64: u64] = [u64: u64]();\n    println(get(&mut m, 1));\n    println(get(&mut m, 1));\n}\n",
+    "modules": [
+      "lib/hashmap.grl",
+      "lib/hash.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "0\n2\n",
+    "note": "a missed `let ... else` binds nothing from the subject: its diverging `else` may insert"
+  },
+  {
+    "name": "loans-match-by-value-subject",
+    "source": "struct S { free: u64[], n: u64 }\nfn take(s: &mut S) -> u64 { s.n += 1; s.n }\nfn main() {\n    mut v := S[S { free: u64[], n: 0 }];\n    i: u64 = 0;\n    match v[i].free.pop() {\n        Some(f) => { println(f\"{f}\"); },\n        None => { println(f\"{take(&mut v[i])}\"); }\n    }\n}\n",
+    "stdout": "1\n",
+    "note": "a `match` on a by-value subject holds no loan from evaluating it"
+  },
+  {
+    "name": "loans-control-iflet-hit-writes",
+    "source": "use hashmap;\nfn main() {\n    mut m: [u64: u64] = [u64: u64]();\n    key: u64 = 1;\n    m.insert(key, 5);\n    if let Some(ci) = m.get(&key) {\n        m.insert(key, 2);\n        println(f\"{ci.*}\");\n    } else {\n        m.insert(key, 3);\n    }\n}\n",
+    "modules": [
+      "lib/hashmap.grl",
+      "lib/hash.grl",
+      "lib/core.grl"
+    ],
+    "reject": true,
+    "diagnostic": "borrow conflicts with active access",
+    "note": "the hit path still holds the payload's loan: inserting before reading `ci` conflicts"
+  },
+  {
+    "name": "loans-control-iflet-named-subject",
+    "source": "use hashmap;\nfn main() {\n    mut m: [u64: u64] = [u64: u64]();\n    key: u64 = 1;\n    o := m.get(&key);\n    if let Some(ci) = o {\n        println(f\"{ci.*}\");\n    } else {\n        m.insert(key, 2);\n        println(o.is_some());\n    }\n}\n",
+    "modules": [
+      "lib/hashmap.grl",
+      "lib/hash.grl",
+      "lib/core.grl"
+    ],
+    "reject": true,
+    "diagnostic": "borrow conflicts with active access",
+    "note": "a named subject stays live in the `else`, which uses it after the insert"
+  },
+  {
     "name": "comptime-constants-if-assert",
     "targets": ["x86_64", "aarch64", "riscv64"],
     "source": "const PAGE: u64 = 4 * 1024;\nMASK := PAGE - 1;\nSQUARE := PAGE ** 2;\nDEBUG := false;\nNAME := \"grail\";\n@c struct Header { magic: u32, flags: u16, kind: u8, pad: u8, size: u64 }\n\n@assert(size_of<Header>() == 16, \"Header is read from disk\");\n@if target.os == .linux {\n    fn platform() -> u64 {\n        return 1;\n    }\n} else {\n    fn platform() -> u64 {\n        return 2;\n    }\n}\n\nfn main() -> u64 {\n    println(MASK);\n    println(SQUARE);\n    println(NAME);\n    println(platform());\n    @if target.os == .windows {\n        this_function_does_not_exist();\n    } else @if DEBUG {\n        println(\"debug\");\n    } else {\n        println(\"release\");\n    }\n    @assert((MASK & PAGE) == 0, \"PAGE is a power of two\");\n    x := @(PAGE * 2) + 1;\n    println(x);\n    println(size_of<u32>() + align_of<Header>() * 100);\n    return 0;\n}\n",

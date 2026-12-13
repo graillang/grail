@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **`if let` loans:** a missed `if let` or `let ... else` holds no loan from its subject, so `if let Some(v) = m.get(&k) { .. } else { m.insert(k, x); }` is accepted. A by-value temporary subject (`v[i].free.pop()`) holds no loan after it is evaluated, in `match` too.
+
 - **Thread affinity is checked where a task starts (E6139).** A thread-affine value (a foreign handle such as an SDL window, a `@thread_affine` type) may now stay live across a file read, a sleep, a lock wait or a yield in `main`, in a `thread::spawn` body and in anything they call, since those never move to another thread. Each function's "holds an affine value across a suspension" fact is solved through its calls and published in interfaces; spawning a task or forking a pool job whose entry has it is refused at the spawn, naming the chain (`work -> helper -> host::sleep_ms`). The `thread::Ctx` exemption for thread bodies is gone: no exemption is needed. [Concurrency](book/chapters/concurrency.md)
 
 - **Release check removal:** the LLVM lifter's range facts (`--range-facts`) remove an accessor check only where the check-removal validator also confirms the source access.
