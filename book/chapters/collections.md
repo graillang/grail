@@ -117,7 +117,7 @@ a `&map` loop hands them out. A walk borrows the map for as long as it lives, so
 insert or remove. `len`, `is_empty`, `contains_key`, `get` and `get_mut` are `[K: V]`'s, and `insert`
 is the upsert: it replaces the value for an equal key and returns the old one, while `get_or_insert`
 places a value only when the key is absent and answers the stored one either way. `remove` answers
-`V?`, `first` and `last` answer `((&K, &V))?`, and `clear` empties the map.
+`V?`, `first` and `last` answer `(&K, &V)?`, and `clear` empties the map.
 
 Every operation is O(log n) in node visits (each a binary search over at most seven keys), a walk is
 O(1) a pair, and `range` costs O(log n) to start. Deletion keeps the tree balanced by lending a key
