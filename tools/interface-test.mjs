@@ -250,8 +250,13 @@ function effectsAt(bytes, from) {
   at += 1; // public
   at = skipVar(bytes, at); // generic parameters
   at = skipVar(bytes, at); // lifetimes
-  at = skipVar(bytes, at); // extern kind
-  at = skipStr(bytes, at); // extern symbol
+  const [externWord, afterExtern] = readVar(bytes, at);
+  at = skipStr(bytes, afterExtern); // extern symbol
+  if (externWord & 1024) {
+    const [links, afterLinks] = readVar(bytes, at);
+    at = afterLinks;
+    for (let i = 0; i < links; i += 1) at = skipStr(bytes, at);
+  }
   const safety = at + 1;
   at += 2; // @strict and unsafe fn
   const [params, afterParams] = readVar(bytes, at);
@@ -969,7 +974,7 @@ function proveBlockingTravels() {
   const directory = join(work, 'blocking');
   mkdirSync(directory, { recursive: true });
   const lib = join(directory, 'sleeper.grl');
-  writeFileSync(lib, 'module sleeper;\n\npub extern "C" blocking lib "c" fn usleep(us: u32) -> i32;\n');
+  writeFileSync(lib, 'module sleeper;\n\npub extern "C" blocking lib "sleeper.o" lib "c" fn usleep(us: u32) -> i32;\npub extern "C" lib "unused.o" fn unused();\n');
   const main = join(directory, 'main.grl');
   writeFileSync(main, 'use sleeper;\n\nfn main() {\n    unsafe {\n        sleeper::usleep(1000);\n    }\n    println(1);\n}\n');
   const ifaces = emit([main, lib, runtime, platform], join(directory, 'emit'));
@@ -980,6 +985,9 @@ function proveBlockingTravels() {
   assert.equal(caller.status, 0, `the caller must build against the interface\n${caller.output}`);
   const asm = readFileSync(caller.asm, 'utf8');
   assert.match(asm, /call rt_blocking_enter/, 'a call through the interface must hand its worker off');
+  assert.match(asm, /grail-link: sleeper\.o/, 'the called binding contributes its object');
+  assert.match(asm, /grail-link: c$/m, 'all of its inputs survive');
+  assert.doesNotMatch(asm, /grail-link: unused\.o/, 'unused declarations do not request inputs');
   return true;
 }
 report('extern "C" blocking travels in an interface', proveBlockingTravels());

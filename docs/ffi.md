@@ -18,8 +18,9 @@ extern "C" fn c_identity(v: u64) -> u64;
 
 - The ABI name is required and must be exactly `"C"`. Any other name is rejected; there
   is no fallback convention.
-- `lib "INPUT"` names one link input for this declaration. The compiler deduplicates the
-  inputs in declaration order and emits them as leading `// grail-link: INPUT` lines in
+- `lib "INPUT"` names one link input for this declaration. The requirement travels with its
+  signature in interfaces, but only an emitted call requests the input. The compiler deduplicates
+  the requested inputs, keeps their declaration order, and emits them as leading `// grail-link: INPUT` lines in
   the generated assembly. Build tooling (`tools/native.mjs`, `grail build`) obeys those
   lines: a relative `*.o`/`*.a`/`*.so` input resolves against the declaring source file,
   a bare name becomes `-lNAME`, and anything starting with `-` or `/` passes through.
@@ -804,7 +805,7 @@ $ grail bindgen /usr/include/zlib.h -o src/zlib.grl
 | `-I DIR`, `-isystem DIR` | `#include` search path, in that order before the defaults |
 | `-D NAME[=VALUE]` | define a macro before reading the header |
 | `--cc PATH` | target GCC/Clang driver (default `cc`); must match the requested data model |
-| `-l LIB` | emit `pub extern "C" lib "LIB";` for every declaration |
+| `-l LIB` | attach `lib "LIB"` to each function; repeat for multiple inputs |
 | `-M lp64\|llp64` | `long` is 64 bits (Unix, the default) or 32 (Win64) |
 | `--module NAME` | the `module NAME;` the output declares (default: the `-o` file's stem) |
 | `--strict` | refuse file-scope variables and function-like macros instead of noting them |

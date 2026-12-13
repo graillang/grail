@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **C link inputs:** an unused declaration no longer links its library or object. Standalone `extern "C" lib "...";` remains an explicit module requirement.
+
 - **C symbol contracts:** conflicting prototypes are errors, even before a call. Use one `dlsym` declaration and an explicit unsafe `as_cfn` conversion.
 
 - **Float bits:** `f32` travels as raw binary32 through calls, arrays, C records and SIMD lanes. `to_bits` preserves signaling NaNs and their payloads for both float widths and vectors.

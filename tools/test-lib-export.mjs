@@ -158,7 +158,7 @@ int main(void) {
     const hostPath = join(dir, `host_${mode}_${lib.replace(/\./g, '_')}.grl`);
     const binPath = join(dir, `host_${mode}_${lib.replace(/\./g, '_')}`);
     writeFileSync(hostPath, `module main;
-extern "C" lib "c" fn getpid() -> i32;
+extern "C" lib "c";
 extern "C" lib "${libPath}" fn lib_add(a: i64, b: i64) -> i64;
 extern "C" lib "${libPath}" fn lib_sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64;
 extern "C" lib "${libPath}" fn lib_format(name: CPtr, name_len: u64, out: CMutPtr, out_cap: u64) -> u64;

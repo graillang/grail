@@ -55,6 +55,12 @@ if (update) {
     'the committed fixture binding no longer matches the generator (run `bun tools/bindgen-test.mjs --update`)');
 }
 
+const linked = join(fixtureDirectory, 'linked.grl');
+const importLinked = bindgen(['tests/bindgen/fixture.h', '-I', 'tests/bindgen', '-l', 'one', '-l', 'two', '-o', linked]);
+ok(importLinked.status === 0, 'generate link requirements');
+const linkedText = readFileSync(linked, 'utf8');
+ok(linkedText.includes('pub extern "C" lib "one" lib "two" fn fix_text('), 'repeated link inputs belong to the binding');
+ok(!linkedText.includes('lib "two";'), 'importing a binding alone does not require its library');
 const fixtureText = readFileSync(generated, 'utf8');
 // The layout the C compiler agrees with (checked again at run time below, through fixture_shim.c).
 ok(/pub const FIX_RECORD_SIZE: u64 = 48;/.test(fixtureText), 'fix_record must be 48 bytes');

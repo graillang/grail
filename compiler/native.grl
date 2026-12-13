@@ -224,6 +224,7 @@ struct Func {
     // 0 Grail, 1 C declaration, 2 checked Grail callback, 3 variadic C declaration.
     // Only 2 has a Grail body behind a C symbol.
     ext: u64,
+    links: u8[][],
     symbol: u8[],
     // The source text of a generic template's declaration, captured at the declaration pass so the
     // interface can carry it (B1 stage 3). Empty for everything else: only a template is replayed.
@@ -866,6 +867,8 @@ struct C {
     embedded: u64[],
     // Linker inputs declared by `extern "C" lib "..."`, deduplicated in order.
     libs: u8[][],
+    // Every declared C link input, in declaration order: requested inputs are emitted in this order.
+    lib_rank: u8[][],
     // Set while an `extern "C" fn` definition is handed to the function parser:
     // 2 means C-callable with the given unmangled symbol.
     pending_ext: u64,
@@ -1308,15 +1311,14 @@ struct C {
     // registered here as a file, so `load_file` and every diagnostic treat it like any other file.
     virt_path: u8[][],
     virt_text: u8[][],
-    // The link inputs each module's `extern "C" lib "..."` declarations ask for. `libs` stays
-    // program-wide (that is what the stream carries); this attributes them to a module so an
-    // interface can re-request them.
     // Extra context for the next error (G11): secondary labels at other source positions, and
     // `help:` lines under the source excerpt. Set just before `fail`.
     diag_labels: DiagLabel[],
     diag_help: u8[][],
     // Text under the primary span (`expected `u64`, found `string``).
     diag_primary: u8[],
+    // Explicit module requirements only. Per-function requirements travel with Func.
+    module_lib: u8[][],
     lib_owner: u8[][],
     // ---- checked effects (G26, docs/design/effects.md) --------------------------------------------
     // One record per emitted body or read declaration: the claim `@no_alloc`/`@no_panic` makes, the
@@ -16433,6 +16435,7 @@ fn builtin_drop_interface<a>(c: &a mut C) {
                 contract: id,
                 owner: 0,
                 ext: 0,
+                links: u8[][],
                 symbol: u8[],
                 body: u8[],
                 ppreds: Pred[],
@@ -16494,6 +16497,7 @@ fn builtin_ordinal_interface<a>(c: &a mut C) {
                 contract: id,
                 owner: 0,
                 ext: 0,
+                links: u8[][],
                 symbol: u8[],
                 body: u8[],
                 ppreds: Pred[],
@@ -24001,18 +24005,46 @@ fn ffi_prototype_type<a>(c: &a mut C, x: u64, y: u64, parameter: bool) -> bool {
     }
     return same_type(&mut c, x, y) != 0 && same_type(&mut c, y, x) != 0;
 }
+fn ffi_rank<a, b>(c: &a mut C, input: &b [u8]) {
+    for i in c.lib_rank.len() {
+        if same(c.lib_rank[i], input) {
+            return;
+        }
+    }
+    c.lib_rank.push(input.copy());
+}
+fn ffi_rank_of<a, b>(c: &a C, input: &b [u8]) -> u64 {
+    for i in c.lib_rank.len() {
+        if same(c.lib_rank[i], input) {
+            return i;
+        }
+    }
+    return c.lib_rank.len();
+}
+// Only emitted calls request an input, but requested inputs keep declaration order: static
+// archives are order-sensitive, and the first call site is not a stable dependency order.
 fn ffi_link<a, b>(c: &a mut C, input: &b [u8]) {
-    // The link request is program-wide (it is emitted once, at the head of the stream), but an
-    // interface has to know which module asked for it so a build that reads the module's
-    // declarations instead of its source still asks the linker for the same input.
     fn_use(&mut c, FN_LINK);
-    c.lib_owner.push(module_copy(&mut c));
     for i in c.libs.len() {
         if same(c.libs[i], input) {
             return;
         }
     }
-    c.libs.push(input.copy());
+    rank := ffi_rank_of(&c, input);
+    mut out := u8[][];
+    mut placed := false;
+    for i in c.libs.len() {
+        current := c.libs[i].copy();
+        if !placed && rank < ffi_rank_of(&c, current) {
+            out.push(input.copy());
+            placed = true;
+        }
+        out.push(current);
+    }
+    if !placed {
+        out.push(input.copy());
+    }
+    c.libs = out;
     return;
 }
 // `&self`, `&mut self` and `self` at the start of a signature's parameter list: the receiver
@@ -24096,7 +24128,7 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
     if !same(abi, "C") {
         fail(&mut c, "only extern \"C\" declarations are supported");
     }
-    mut input := u8[];
+    mut inputs := u8[][];
     mut symbol := u8[];
     mut blocking := 0;
     mut nonblocking := 0;
@@ -24111,7 +24143,7 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
             // vkQueuePresentKHR): on a worker it gives the worker to a spare thread for its duration.
             blocking = 1;
         } else if eat(&mut c, "lib") {
-            input = ffi_string(&mut c, "lib requires a quoted link input");
+            inputs.push(ffi_string(&mut c, "lib requires a quoted link input"));
         } else {
             if eat(&mut c, "as") {
                 symbol = ffi_string(&mut c, "as requires a quoted C symbol name");
@@ -24120,13 +24152,18 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
             }
         }
     }
-    if (0 < input.len()) && (symbol.len() == 0) && is(&mut c, ";") {
+    if (0 < inputs.len()) && (symbol.len() == 0) && is(&mut c, ";") {
         // `extern "C" lib "c";`: a library this module needs linked although it calls nothing in
         // it directly - the C runtime a C++ shim it binds expects, say. A PE import names a symbol,
         // so on Windows there is nothing to request.
         advance(&mut c);
-        if (c.target != 3) && (c.target != 4) {
-            ffi_link(&mut c, input);
+        if (pass == 2) && (c.target != 3) && (c.target != 4) {
+            for i in inputs.len() {
+                ffi_rank(&mut c, inputs[i]);
+                c.module_lib.push(inputs[i].copy());
+                c.lib_owner.push(module_copy(&mut c));
+                ffi_link(&mut c, inputs[i]);
+            }
         }
         return;
     }
@@ -24238,9 +24275,10 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
         fail(&mut c, duplicate_msg(&mut c, name));
     }
     // An object or archive (`lib "shim.o"`) is linked in on every target; only a library name is a DLL.
-    is_object := ends_with(input, ".o") || ends_with(input, ".obj")
-        || ends_with(input, ".a") || ends_with(input, ".lib");
-    if 0 < input.len() {
+    for i in inputs.len() {
+        input := inputs[i].copy();
+        is_object := ends_with(input, ".o") || ends_with(input, ".obj")
+            || ends_with(input, ".a") || ends_with(input, ".lib");
         if ((c.target == 3) || (c.target == 4)) && !is_object {
             // A PE image binds each symbol to one DLL through the import table, so Windows tooling
             // needs the pair, not just the library: `// grail-link: import kernel32 LoadLibraryA`.
@@ -24249,10 +24287,11 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
             push_bytes(&mut note, input);
             note.push(32);
             push_bytes(&mut note, symbol);
-            ffi_link(&mut c, note);
-        } else {
-            ffi_link(&mut c, input);
+            inputs[i] = note;
         }
+    }
+    for i in inputs.len() {
+        ffi_rank(&mut c, inputs[i]);
     }
     item_public_7 := c.decl_public;
     item_home_7 := module_copy(&mut c);
@@ -24278,6 +24317,7 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
                 contract: 0,
                 owner: 0,
                 ext: 1 + 2 * variadic,
+                links: inputs,
                 symbol: symbol,
                 body: u8[],
                 ppreds: Pred[],
@@ -26097,6 +26137,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         method_lstart: s.method_lstart,
         embedded: u64[],
         libs: copy_names(&s.libs),
+        lib_rank: copy_names(&s.lib_rank),
         pending_ext: s.pending_ext,
         pending_symbol: u8[],
         export_tls: s.export_tls,
@@ -26358,6 +26399,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         diag_labels: DiagLabel[],
         diag_help: u8[][],
         diag_primary: u8[],
+        module_lib: copy_names(&s.module_lib),
         lib_owner: copy_names(&s.lib_owner),
         fx_any: s.fx_any,
         fx_cur: 0,
@@ -28110,6 +28152,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                     contract: 0,
                     owner: method_owner,
                     ext: export,
+                    links: u8[][],
                     symbol: export_symbol,
                     body: u8[],
                     ppreds: copy_preds(&ppreds),
@@ -29200,6 +29243,7 @@ fn interface_declaration<a>(c: &a mut C, pass: u64) {
                     contract: id,
                     owner: 0,
                     ext: 0,
+                    links: u8[][],
                     symbol: u8[],
                     body: default_text,
                     ppreds: Pred[],
@@ -46317,6 +46361,12 @@ fn emit_resolved_call<a>(
         // A call by name to a checked Grail callback (ext == 2) has a known body.
         if (ext != 2) && (c.raw == 0) && (c.unsafe_depth == 0) {
             fail(&mut c, "extern C call requires an unsafe block");
+        }
+        if c.validating == 0 {
+            for i in c.funcs[index - 1].links.len() {
+                input := c.funcs[index - 1].links[i].copy();
+                ffi_link(&mut c, input);
+            }
         }
         if ext == 3 {
             c.ffi_fixed = count;
@@ -72306,6 +72356,7 @@ fn host_fn<a, b>(c: &a mut C, name: &b [u8], ret: u64) {
                 contract: 0,
                 owner: 0,
                 ext: 0,
+                links: u8[][],
                 symbol: u8[],
                 body: u8[],
                 ppreds: Pred[],
@@ -74572,8 +74623,17 @@ fn iface_enc_fn<a>(c: &a mut C, index: u64, deps: &a mut u64[], text: &a mut u8[
             }
         }
     }
+    if ext != 0 {
+        ext_word = ext_word | 1024;
+    }
     iface_wv(&mut body_bytes, ext_word);
     iface_ws(&mut body_bytes, symbol);
+    if ext != 0 {
+        iface_wv(&mut body_bytes, c.funcs[index].links.len());
+        for i in c.funcs[index].links.len() {
+            iface_ws(&mut body_bytes, c.funcs[index].links[i]);
+        }
+    }
     iface_w1(&mut body_bytes, strict);
     iface_w1(&mut body_bytes, c.funcs[index].unsafe_fn);
     iface_wv(&mut body_bytes, params.len());
@@ -75350,10 +75410,10 @@ fn iface_module_bytes<a, b, d>(c: &a mut C, m: &b [u8], path: &d [u8], in_std: u
     // than misreading the bytes that follow.
     iface_ws(&mut head, iface_dyn_abi());
     iface_wrec(&mut out, IFACE_TAG_MODULE, head);
-    for i in c.libs.len() {
+    for i in c.module_lib.len() {
         if same(c.lib_owner[i], m) {
             mut body := u8[];
-            iface_ws(&mut body, c.libs[i]);
+            iface_ws(&mut body, c.module_lib[i]);
             iface_wrec(&mut out, IFACE_TAG_LINK, body);
         }
     }
@@ -76264,6 +76324,18 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
     ext_word := iface_rv(&mut p);
     ext := ext_word & 255;
     symbol := iface_rs(&mut p);
+    mut links := u8[][];
+    if ext != 0 {
+        if (ext_word & 1024) == 0 {
+            iface_bad(&mut p, "lacks the C binding contract; rebuild from source");
+        }
+        count := iface_rv(&mut p);
+        for i in count {
+            link := iface_rs(&mut p);
+            ffi_rank(&mut c, link);
+            links.push(link);
+        }
+    }
     if (ext_word & 512) != 0 {
         c.ffi_nonblocking.push(symbol.copy());
     }
@@ -76457,6 +76529,7 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
         contract: contract,
         owner: owner,
         ext: ext,
+        links: links,
         symbol: symbol,
         body: u8[],
         ppreds: Pred[],
@@ -77098,10 +77171,9 @@ fn iface_walk<a>(c: &a mut C, p: &a mut IR, home: &a [u8], source_index: u64, ra
                 push_bytes(&mut p.rtext, input);
                 push_bytes(&mut p.rtext, "\"");
                     }
-            if (p.phase == 1) || (p.phase == 2) {
+            if p.phase == 2 {
+                ffi_rank(&mut c, input);
                 ffi_link(&mut c, input);
-                last := c.lib_owner.len() - 1;
-                c.lib_owner[last] = copy_bytes(home);
             }
         } else if tag == IFACE_TAG_TYPE {
             iface_rec_type(&mut c, &mut p);
@@ -79142,6 +79214,7 @@ pub fn main() -> u64 {
         method_lstart: 0,
         embedded: u64[],
         libs: u8[][],
+        lib_rank: u8[][],
         pending_ext: 0,
         pending_symbol: u8[],
         export_tls: 0,
@@ -79411,6 +79484,7 @@ pub fn main() -> u64 {
         diag_labels: DiagLabel[],
         diag_help: u8[][],
         diag_primary: u8[],
+        module_lib: u8[][],
         lib_owner: u8[][],
         fx_any: 0,
         fx_cur: 0,
