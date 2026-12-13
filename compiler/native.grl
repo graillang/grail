@@ -14998,6 +14998,20 @@ const CLOSURE_SHARE: u64 = 4;
 const CLOSURE_OWNED: u64 = 8;
 const CLOSURE_UNBUILT: u64 = 16;
 const CLOSURE_BOUNDS: u64 = 14;
+// Shared by thin functions and closures. Permission is checked at invocation, not
+// acquisition: even an unsafe block cannot discharge a future caller's obligation.
+const CALL_UNSAFE: u64 = 32;
+fn loses_safety<a>(c: &a mut C, actual: u64, expected: u64) -> bool {
+    k := ty_kind(&mut c, actual);
+    return ((k == 12) || (k == 20)) && ((ty_mode(&mut c, actual) & CALL_UNSAFE) != 0)
+        && ((ty_mode(&mut c, expected) & CALL_UNSAFE) == 0);
+}
+fn check_callable_safety<a>(c: &a mut C, actual: u64, expected: u64) {
+    if loses_safety(&mut c, actual, expected) {
+        fail(&mut c, "unsafe function cannot become a safe callable");
+    }
+    return;
+}
 fn closure_bound_bit<a>(name: &a [u8]) -> u64 {
     if same(name, "Send") {
         return CLOSURE_SEND;
@@ -15214,7 +15228,7 @@ fn closure_converts<a>(c: &a mut C, actual: u64, expected: u64) -> u64 {
     if ((am & CLOSURE_FNMUT) != 0) && ((em & CLOSURE_FNMUT) == 0) {
         return 0;
     }
-    if (em & CLOSURE_UNBUILT) != 0 {
+    if loses_safety(&mut c, actual, expected) || ((em & CLOSURE_UNBUILT) != 0) {
         return 0;
     }
     erased := closure_as(&mut c, actual, expected);
@@ -15403,7 +15417,7 @@ fn meets_requirement<a, b>(c: &a mut C, ty: u64, id: u64, map: &b u64[]) -> bool
             return (ty_kind(&mut c, t) == 20) || (ty_kind(&mut c, t) == 12);
         }
         bound := bind_types(&mut c, id - CALLABLE_BOUND, &map);
-        if callable_tied_param(&mut c, t, bound) != 0 {
+        if loses_safety(&mut c, t, bound) || (callable_tied_param(&mut c, t, bound) != 0) {
             return false;
         }
         if same_type(&mut c, t, bound) != 0 {
@@ -15585,7 +15599,7 @@ fn callable_calltype<a>(c: &a mut C, pty: u64, bound: u64) -> u64 {
     }
     // A named function given for F: called through its pointer with the bound's signature.
     if ty_kind(&mut c, bound) == 12 {
-        return intern_args(&mut c, 12, ty_arg(&mut c, sig), 0, u64[], type_args(&mut c, sig));
+        return intern_args(&mut c, 12, ty_arg(&mut c, sig), ty_mode(&mut c, sig), u64[], type_args(&mut c, sig));
     }
     return bound;
 }
@@ -17112,6 +17126,7 @@ fn require_interfaces<a, b, d>(c: &a mut C, arguments: &b u64[], sets: &d u64[][
                 // A closure written inside a specialisation is typed by its aliases, one passed in
                 // from outside by plain types: either form of the bound is met.
                 aliased := bind_types(&mut c, id - CALLABLE_BOUND, &arguments);
+                check_callable_safety(&mut c, given, bound);
                 tied := callable_tied_param(&mut c, given, bound);
                 if tied != 0 {
                     mut msg := copy_bytes("this argument does not meet the callable bound `");
@@ -17234,7 +17249,7 @@ fn lifetime_parameters<a>(c: &a mut C) {
                 if eat(&mut c, ":") {
                     while true {
                         // `F: FnMut(T) -> U`: a callable bound, the closure type it names.
-                        if (is(&mut c, "Fn") || is(&mut c, "FnMut")) && ((kind_at(&mut c, c.pos + 1) == 40) || (kind_at(&mut c, c.pos + 1) == 60)) {
+                        if is(&mut c, "unsafe") || ((is(&mut c, "Fn") || is(&mut c, "FnMut")) && ((kind_at(&mut c, c.pos + 1) == 40) || (kind_at(&mut c, c.pos + 1) == 60))) {
                             // Read once the whole parameter scope exists (an impl's `T` is added
                             // after a method's own list): only its position is kept here.
                             for q in requirements.len() {
@@ -18438,6 +18453,9 @@ fn callable_contract<a, b>(
             return false;
         }
     }
+    if ((ak == 12) || (ak == 20)) && ((ty_mode(&mut c, actual) & CALL_UNSAFE) != (ty_mode(&mut c, expected) & CALL_UNSAFE)) {
+        return false;
+    }
     if ak == 20 {
         // The call mode is part of the type. So are the bounds, but a closure expression's own type
         // states none: its environment answers for it (closure_bounds_hold). Two signature types
@@ -19021,10 +19039,15 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
         push_bytes(&mut out, c.tnames[arg]);
         return out;
     }
-    if (k == 20) && (ty_env(&mut c, ty) == 0) {
+    if (k == 12) || ((k == 20) && (ty_env(&mut c, ty) == 0)) {
         // A closure type as a signature writes it: `Fn<Send>(u64) -> u64`.
         mode := ty_mode(&mut c, ty);
-        if (mode & CLOSURE_FNMUT) != 0 {
+        if (mode & CALL_UNSAFE) != 0 {
+            push_bytes(&mut out, "unsafe ");
+        }
+        if k == 12 {
+            push_bytes(&mut out, "fn");
+        } else if (mode & CLOSURE_FNMUT) != 0 {
             push_bytes(&mut out, "FnMut");
         } else {
             push_bytes(&mut out, "Fn");
@@ -19182,6 +19205,14 @@ fn require_store_type<a>(c: &a mut C, actual: u64, expected: u64, raw_write: boo
             }
             if (type_regions(&mut c, actual).len() != 0) && (type_regions(&mut c, want).len() == 0) {
                 fail(&mut c, "this `dyn` holds a borrow - it is `dyn<s> I` - and a bare `dyn I` holds none: keep the lifetime in the type");
+            }
+        }
+        k := ty_kind(&mut c, want);
+        if ((k == 12) || (k == 20)) && (ty_kind(&mut c, actual) == k) && loses_safety(&mut c, actual, want) {
+            mode := ty_mode(&mut c, actual) - CALL_UNSAFE;
+            safe := intern_args(&mut c, k, ty_arg(&mut c, actual), mode, type_regions(&mut c, actual), type_args(&mut c, actual));
+            if same_type(&mut c, safe, want) != 0 {
+                fail(&mut c, "unsafe function cannot become a safe callable");
             }
         }
         // `Fn` and `FnMut` have the same signature and differ only in whether a call needs
@@ -21393,10 +21424,14 @@ fn parse_type_base<a>(c: &a mut C) -> u64 {
         expect(&mut c, ")");
         return t;
     }
+    safety := eat(&mut c, "unsafe").u64() * CALL_UNSAFE;
     first := ident(&mut c);
-    return base_named(&mut c, first);
+    if (safety != 0) && !same(first, "fn") && !same(first, "Fn") && !same(first, "FnMut") {
+        fail(&mut c, "expected fn, Fn or FnMut after unsafe");
+    }
+    return base_named(&mut c, first, safety);
 }
-fn base_named<a>(c: &a mut C, first: u8[]) -> u64 {
+fn base_named<a>(c: &a mut C, first: u8[], safety: u64) -> u64 {
     for i in c.tnames.len() {
         t := &c.tnames[i];
         if same(t, first) {
@@ -21504,7 +21539,7 @@ fn base_named<a>(c: &a mut C, first: u8[]) -> u64 {
         }
         expect(&mut c, "->");
         result := parse_type(&mut c);
-        return intern_args(&mut c, 20, result, fnmut, closure_regions, params);
+        return intern_args(&mut c, 20, result, fnmut + safety, closure_regions, params);
     }
     if same(first, "cfn") {
         // C function pointer: one word, no environment, called with the C ABI. Only
@@ -21565,7 +21600,7 @@ fn base_named<a>(c: &a mut C, first: u8[]) -> u64 {
         }
         expect(&mut c, "->");
         result := parse_type(&mut c);
-        return intern_args(&mut c, 12, result, 0, u64[], params);
+        return intern_args(&mut c, 12, result, safety, u64[], params);
     }
     named := int_name(first);
     if named != 0 {
@@ -30780,7 +30815,8 @@ fn bound_signature<a, b>(c: &a mut C, index: u64, arguments: &b u64[]) -> u64 {
         params.push(bound);
     }
     result := bind_types(&mut c, ret, &arguments);
-    return intern_args(&mut c, 12, result, 0, u64[], params);
+    safety := c.funcs[index].unsafe_fn * CALL_UNSAFE;
+    return intern_args(&mut c, 12, result, safety, u64[], params);
 }
 fn resolve_interface_method<a, b>(c: &a mut C, contract: u64, ty: u64, name: &b [u8]) -> u64 {
     return resolve_interface_method_args(&mut c, contract, ty, u64[], name);
@@ -46324,12 +46360,6 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
         push_bytes(&mut msg, "`");
         fail(&mut c, msg);
     }
-    // An `unsafe fn` is called from inside an `unsafe` block, like the foreign calls it stands for.
-    if c.funcs[f - 1].unsafe_fn != 0 {
-        if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "unsafe function called outside an `unsafe` block");
-        }
-    }
     info := &c.funcs[f - 1];
     count := info.count;
     template_first := info.first;
@@ -46420,6 +46450,12 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
             return specialized_function_value(&mut c, f - 1, map);
         }
         expect(&mut c, "(");
+    }
+    // An `unsafe fn` is called from inside an `unsafe` block, like the foreign calls it stands for.
+    if c.funcs[f - 1].unsafe_fn != 0 {
+        if (c.raw == 0) && (c.unsafe_depth == 0) {
+            fail(&mut c, "unsafe function called outside an `unsafe` block");
+        }
     }
     // One entry per parameter, filled by the slot each argument names or by the parameter's default:
     // when the list is read, `args[i]` is parameter `i`'s value however it was written. A variadic
@@ -47378,7 +47414,8 @@ fn specialized_function_value<a>(c: &a mut C, index: u64, map: u64[]) -> Val {
         params.push(bound);
     }
     result := bind_types(&mut c, ret, &map);
-    ty := intern_args(&mut c, 12, result, 0, u64[], params);
+    safety := c.funcs[index].unsafe_fn * CALL_UNSAFE;
+    ty := intern_args(&mut c, 12, result, safety, u64[], params);
     if c.validating != 0 {
         return val(imm(&mut c, 0), ty);
     }
@@ -47443,7 +47480,8 @@ fn function_value<a>(c: &a mut C, index: u64) -> Val {
     if foreign == 2 {
         value_kind = 25;
     }
-    ty := intern_args(&mut c, value_kind, result, 0, u64[], params);
+    safety := c.funcs[index].unsafe_fn * CALL_UNSAFE;
+    ty := intern_args(&mut c, value_kind, result, safety, u64[], params);
     o(&mut c, "leaq ");
     if foreign == 2 {
         o(&mut c, symbol);
@@ -47465,6 +47503,7 @@ fn function_as_closure<a>(c: &a mut C, v: Val, expected: u64) -> Val {
     if same_type(&mut c, as_closure, expected) == 0 {
         return v;
     }
+    check_callable_safety(&mut c, v.ty, expected);
     decl := fn_value_decl(&mut c);
     record := intern_args(&mut c, 8, decl, 0, u64[], u64[]);
     sz := imm(&mut c, 3);
@@ -47520,6 +47559,7 @@ fn closure_as_function<a>(c: &a mut C, v: Val, expected: u64) -> Val {
     if same_type(&mut c, result, ty_arg(&mut c, expected)) == 0 {
         return v;
     }
+    check_callable_safety(&mut c, v.ty, expected);
     spelled := closure_type_spelling(&mut c, expected);
     if (ty_mode(&mut c, v.ty) & CLOSURE_UNBUILT) != 0 {
         // Template validation: the specialisation builds and converts the real closure.
@@ -48103,6 +48143,9 @@ fn indirect_call<a>(c: &a mut C, value: Val, opened: u64) -> Val {
     // so that a borrowed pointer has the same obligation as a local one.
     if (kind == 25) && (c.raw == 0) && (c.unsafe_depth == 0) {
         fail(&mut c, "indirect C call requires an unsafe block");
+    }
+    if ((ty_mode(&mut c, ty) & CALL_UNSAFE) != 0) && (c.raw == 0) && (c.unsafe_depth == 0) {
+        fail(&mut c, "unsafe function called outside an `unsafe` block");
     }
     // An `FnMut` closure writes its environment through this value, so the call borrows it
     // exclusively for the whole call. A closure with no written capture stays `Fn`: reading it
@@ -53533,6 +53576,7 @@ fn widen_to_fnmut_formal<a>(c: &a mut C, v: Val, formal: u64) -> Val {
     }
     am := ty_mode(&mut c, v.ty);
     fm := ty_mode(&mut c, formal);
+    check_callable_safety(&mut c, v.ty, formal);
     if ((am & CLOSURE_FNMUT) != 0) && ((fm & CLOSURE_FNMUT) == 0) {
         return v;
     }
@@ -53551,7 +53595,7 @@ fn widen_to_fnmut_formal<a>(c: &a mut C, v: Val, formal: u64) -> Val {
     result := ty_arg(&mut c, v.ty);
     regions := type_regions(&mut c, v.ty);
     args := type_args(&mut c, v.ty);
-    widened := intern_args(&mut c, 20, result, fm & (CLOSURE_FNMUT + CLOSURE_BOUNDS), regions, args);
+    widened := intern_args(&mut c, 20, result, fm & (CLOSURE_FNMUT + CLOSURE_BOUNDS + CALL_UNSAFE), regions, args);
     return move_as(&mut c, v, widened);
 }
 // `&mut Fn(...)` used where `&mut FnMut(...)` is expected: same referent, same loan, wider call

@@ -231,13 +231,17 @@ def S01(c):
             )
 
 
+UNSAFE_CALL = "unsafe function called outside an `unsafe` block"
+
+
 def S02(c):
     f = fixture("checker")
     local = "fn main(){f:Fn(u64)->u64 = marked; f(1);}"
     unsafe = "unsafe " + f.IDENTITY
     for use in (
         local,
-        "fn main(){f:=marked; f(1);}",
+        "fn main(){f:fn(u64)->u64 = marked;}",
+        "fn invoke<F: Fn(u64)->u64>(f:F)->u64 {f(1)} fn main(){invoke(marked);}",
         "fn apply(f:Fn(u64)->u64)->u64 {f(1)} fn main(){apply(marked);}",
     ):
         c.check("safe", f.IDENTITY + use)
@@ -252,7 +256,14 @@ def S02(c):
     )
     c.check("mismatch", unsafe + local.replace("->u64", "->bool"), "type mismatch", control=True)
     c.put("dep.grl", "module dep;\npub unsafe fn v()->u64 {1}")
-    c.check("imported value", "use dep;\nfn main() { f:=dep::v; f(); }", "S02", both=True)
+    for annotation in ("", ":unsafe fn(u64)->u64 ", ":unsafe Fn(u64)->u64 "):
+        prefix = "fn main(){f" + (annotation or ":") + "=marked; "
+        c.check("indirect unsafe", unsafe + prefix + "f(1);}", UNSAFE_CALL)
+        c.check("guarded indirect", unsafe + prefix + "unsafe { f(1); }}")
+    c.check("specialized guarded", "unsafe fn marked<T>(n:T)->T {n} fn main(){f:=marked<u64>; unsafe { f(1); }}")
+    c.check("unsafe bound", unsafe + "fn apply<F: unsafe Fn(u64)->u64>(f:F)->u64 {unsafe {f(1)}} fn main(){apply(marked);}")
+    c.check("imported value", "use dep;\nfn main() { f:=dep::v; f(); }", UNSAFE_CALL, both=True)
+    c.check("imported erased", "use dep;\nfn main() { f:Fn()->u64 = dep::v; }", "S02", both=True)
     c.check("direct", unsafe + f.DIRECT, f.UNSAFE, control=True)
 
 

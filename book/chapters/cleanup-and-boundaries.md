@@ -106,6 +106,12 @@ fn main() {
 }
 ```
 
+Taking the address does not call the function. `f := bump` infers `unsafe fn(*mut u64) -> u64`;
+`unsafe { f(p) }` authorizes one call. A callback parameter or generic bound may likewise say
+`unsafe Fn(*mut u64) -> u64` (or `unsafe FnMut`). Even inside an unsafe block you cannot put
+`bump` in an ordinary safe callable. To offer a safe callback, write a wrapper that establishes
+the preconditions before calling it.
+
 ### Audited records
 
 A record that holds a raw pointer (or other foreign state) is thread-affine, which is the right
