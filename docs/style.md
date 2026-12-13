@@ -176,8 +176,8 @@ vector, closure or unjoined task handle. A generic parameter admits a result onl
 
 ```grl
 // Before
-v := queue.pop()!;          // which invariant?
-fs::remove_file(path);      // E6200 now
+v := queue.pop().expect("pop failed"); // which invariant?
+fs::remove_file(path);                 // E6200: the result is dropped
 // After
 v := queue.pop().expect("the loop runs only while the queue is non-empty");
 fs::remove_file(path).ignore(); // a stale file is harmless here
