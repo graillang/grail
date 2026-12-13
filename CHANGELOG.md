@@ -1,3 +1,117 @@
+## 1.0 (not yet released): summary and migration from 0.6
+
+Grail 1.0 is the redesign recorded in the [foundations plan](docs/design/foundations-plan.md):
+0.6 was a prototype, and no source or binary compatibility with it is kept. This section is the
+summary by area, with what to change in 0.6 code; every change has its own entry, with details and
+links, under **Unreleased** below. Section 9 of the plan gives the implementation status of each
+decision.
+
+### Errors and results
+- `expect(reason)` replaces postfix `!` and `unwrap()`; `?`, `??` and `expect` work by tag on `T?`,
+  `E!T`, `!T` and task outcomes only. **Migrate:** `x!` → `x.expect("why it must be there")`;
+  plain unions and custom enums use `match`.
+- A result can no longer be dropped implicitly (E6200): handle it with `?`, `??`, `match` or
+  `expect`, or discard it by name with `.ignore()` (which replaces `ignore_failure()`).
+- Public, package-only and interface signatures declare their error sets (`E!T`, `(E1 | E2)!T`);
+  inferred `!T` stays private to a module.
+- A `match` consumes its value only on the arm it chooses; `if let` and `let .. else` leave a missed
+  value with its owner. Patterns gain nested payloads, or-pattern bindings, interval coverage for
+  integers and characters, let chains and `@non_exhaustive` enums.
+
+### Values, records and destruction
+- Projections are places: `data[b].gets[j]` reads one value, and an index that mutates its own base is
+  a borrow conflict. **Migrate:** compute the index first (`i := f(&mut v); v[i]`).
+- `..` fills omitted fields only from declared defaults, and every omitted field must be accessible
+  (E6111, E6112). **Migrate:** declare defaults (`height: u32 = 0`) or spell the fields.
+- Linear types (`struct T: linear`) must be consumed on every path; `fs::File`, sockets, TCP and TLS
+  streams and `process::Child` are linear. **Migrate:** call `close(self)` / `wait(self)` on every path.
+- Destruction follows Rust's order, never unwinds, and deep structures drop on a constant stack.
+
+### Borrowing and closures
+- Loans end on paths that cannot reach their holder, and loops may replace a holder whole.
+- Closures borrow what they capture, and capture lists state the mode (`[copy n, move job, &p,
+  &mut q]`); `FnOnce` exists, owning erasure is explicit (`^Fn`, `^closure`), `keep` marks a retained
+  callback, and callable types carry effect bounds (`Fn<no_alloc, no_block, ..>`, `drop(..)`).
+  **Migrate:** write `[move x]`/`[copy x]` where a closure must own a capture.
+
+### Numbers
+- Integer arithmetic and narrowing are checked in every profile, release, SIMD lanes and atomics
+  included; `--overflow=wrap` is refused (E6133). **Migrate:** `wrap_add`, `wrap_sub`, `wrap_mul`,
+  `wrap_u8`..`wrap_isize`, `fetch_wrap_add` where modular arithmetic is intended.
+- Floats keep every bit when moved; arithmetic NaN payloads are unspecified, and `@deterministic`
+  code observes bits through `canonical_bits()`. `mul_add`, `round_ties_even` and named reduction
+  trees are explicit. Integer limits (`u64::MAX`, `T::BITS`) and ranges over every integer type exist.
+
+### Text
+- `&str` and `string` are validated UTF-8, separate from bytes; text literals are static `&str`.
+  Text has no integer subscript (`s.bytes()[i]`), and `s[a..b]` checks character boundaries.
+  **Migrate:** `s[i]` → `s.bytes()[i]`; `mut s := "x".to_string()` to grow a literal.
+- Interpolation happens only in f-strings, and bytes in text need an explicit policy (`{b:x}`,
+  `{b:?}`). **Migrate:** `println("x is {x}")` → `println(f"x is {x}")`.
+- Source files must be valid UTF-8 (E6106).
+
+### Unsafe code and raw memory
+- An `unsafe fn` body is not an `unsafe` block, and unsafe function values keep their obligation
+  everywhere (E6110, E6119). **Migrate:** wrap each unchecked step in `unsafe { .. }`.
+- References are plain addresses; raw pointers keep their source loan to last use, check alignment,
+  and gain `expose`/`from_exposed`, unaligned and volatile access and `alloc_uninit`.
+  **Migrate:** `addr.ptr<T>()` → `from_exposed<T>(addr)`.
+- `grail run --check` / `grail test --check` run the checked IR in an interpreter that reports
+  use-after-free, double free, leaks, aliasing violations, uninitialized reads and data races.
+
+### Generics, interfaces and derives
+- Owned interface objects are explicit: `o: ^dyn Shape = ^square`.
+- Generic instances have complete identities; growing specialization cycles are refused (E6117).
+- An `impl` belongs to the package of its interface or outer type; overlaps are refused.
+- `@derive(Ord)` refuses floats without a total order (E6116), and `@derive(Default)` on enums is
+  refused; `Clone` covers vectors, options and maps.
+
+### Concurrency and tasks
+- Sharing is checked: a shared slice needs `Share` elements (E6123); scoped threads and `Local`
+  keys are sealed (E6127, E6128).
+- Lock callbacks cannot block (E6150); `sync::lock_all` takes several locks in address order.
+- Waits answer `time::WaitError` (`Cancelled`, `TimedOut`) instead of ending the task; scopes carry
+  cancellation and deadlines. **Migrate:** handle the result of `sleep_ms`, joins, channel
+  operations and lock waits; replace `CancelToken`/`scope.token()` with `task::cancelled()`.
+- Suspension is an inferred effect, and thread-affine values cannot be live across a possible park
+  (E6139). `GRAIL_TASKS=thread` is refused (E6137); use `thread::spawn`.
+- Tests can run on a seeded deterministic scheduler with virtual time (`grail test --schedule`).
+
+### Modules and packages
+- Everything is private by default; a package lists its public items in `[exports]`.
+- Conflicting imports fail at the second binding (E6109); a graph holds one version per
+  compatibility line; lock files (format 2) are validated (E6108) and every dependency must accept
+  the compiler (E6107). **Migrate:** add `[exports]`, then `grail update` to rewrite locks;
+  regenerate `.iface` files (format 18).
+
+### Compile-time evaluation
+- One in-process interpreter runs all compile-time code with the target's facts; native probes are
+  gone, console output is refused (E6113) and over-budget work fails (E6191). Typed reflection,
+  value generics and explicit type and value arguments are checked like ordinary calls.
+
+### Standard library
+- `arena::Pool<T>` replaces `Arena`, `bump::Region` replaces `Bump`, and `mem::Bounded<T, N>`,
+  `with_capacity`, `reserve`, `try_reserve` and `push_within` make storage explicit.
+- Library records keep their fields private and declare defaults for configuration
+  (`thread::Config { name: .., .. }`). **Migrate:** use the accessors and `..` instead of fields.
+
+### C interop
+- Calls through C function pointers need `unsafe` (E6142); bindgen verifies layouts and prototypes
+  with the target C compiler and can generate checked wrappers from contracts; libraries export only
+  versioned `pub extern "C" as "name_vN"` definitions.
+
+### Tools
+- `grail test` reports versioned evidence (`--json`), supports `--affected`, `--reuse` and
+  `--schedule`, and `lib/property` adds generated tests with replay.
+- `check`, `build`, watch, `fmt --json` and the LSP share one versioned JSON protocol; LSP rename is
+  binding-safe (E6104); `grail fmt` is layout only; `grail edit` makes conditional edits with
+  receipts; `grail explain` covers the new codes.
+
+### Platforms and builds
+- Windows ARM64 joins the targets, macOS links require a real SDK (E6146), the native corpus runs on
+  Windows x64/ARM64 and Apple silicon in CI, and builds are reproducible independent of the
+  directory.
+
 ## Unreleased
 
 - **Formatting:** a `match` assigned to an existing binding (`acc = match acc { ... };`) keeps one arm per line when the source broke the line after its `{`.
