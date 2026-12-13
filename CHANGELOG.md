@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Packed pools:** `par_map`, `range` and `reduce` use the actual input and result strides, including `f32`, `u32`, `i32` and byte buffers. Deterministic reductions can fold packed scalar results.
+
 - **Checked atomic updates:** `fetch_add` and `fetch_sub` return `Some(previous)` or `None` without storing on overflow. Use `fetch_wrap_add` and `fetch_wrap_sub` for modular counters.
 
 - **Checked SIMD:** Integer lanes, intermediate sums and `f32` → `i32` lanes trap on overflow. Use `wrap_add`, `wrap_sub`, `wrap_mul`, `wrap_sum` or `sat_trunc_i32` for explicit alternatives.

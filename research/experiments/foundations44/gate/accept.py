@@ -52,7 +52,6 @@ DIAG = {
     "S15": "E6129: bump allocation metadata is private",
     "U01": "E6131: validated UTF-8 storage is private",
     "S21": "E6133: global overflow wrapping is unsupported; use explicit wrapping operations",
-    "N01": "E6135: pool input requires a verified element stride",
     "T00": "E6137: GRAIL_TASKS=thread is unsupported; use the green scheduler",
     "S14": "E6138: CancelToken requires a scope-bound lifetime",
     "S13": "E6139: thread-affine value may be live across suspension",
@@ -912,8 +911,12 @@ def N01(c):
         "use pool; fn main() { mut a := f32[]; for i in 64 { a.push(1.0); } "
         "b := a.par_map(|x: f32| -> f64 x.f64()); println(b[63]); }"
     )
-    c.check("packed", src, "N01")
-    c.check("word", src.replace("f32", "f64").replace("x.f64()", "x"))
+    src = src.replace("println(b[63]);", "assert(b.len()==64); for i in b.len() { println(b[i]); }")
+    for flags in PROFILES:
+        for ty in ("f64", "f32"):
+            c.build(src.replace("f32", ty), flags)
+            for workers in "148":
+                c.output(f"{ty} {flags} workers={workers}", "1 " * 63 + "1", GRAIL_WORKERS=workers, control=ty == "f64")
 
 
 def N02(c):

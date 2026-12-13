@@ -5669,7 +5669,7 @@ fn rt_job_map_leaf(d: u64, k: u64) -> u64 {
     context := raw_load(d + 16);
     items := raw_load(d + 24);
     out := raw_load(d + 40);
-    // Words 48 and 56 carry the inline item and result widths in their top 24 bits (word 64 and
+    // Words 48 and 56 carry the input and result codecs in their top 24 bits (word 64 and
     // up belong to the job record's list links, which the scheduler writes).
     n := raw_load(d + 48) & 1099511627775;
     per := raw_load(d + 56) & 1099511627775;
@@ -5688,8 +5688,17 @@ fn rt_job_map_leaf(d: u64, k: u64) -> u64 {
         mut item := 0;
         if iw == 0 {
             item = raw_load(items + i * 8);
+        } else if iw == 4 {
+            item = raw_byte(items + i);
+        } else if iw < 4 {
+            item = raw_load32(items + i * 4);
+            if iw == 1 {
+                item = rt_f32_from_bits(item);
+            } else if (iw == 3) & ((item & 2147483648) != 0) {
+                item = item | 18446744069414584320;
+            }
         } else {
-            item = items + i * iw;
+            item = items + i * (iw - 4);
         }
         mut r := 0;
         if env == 0 {
@@ -5699,8 +5708,15 @@ fn rt_job_map_leaf(d: u64, k: u64) -> u64 {
         }
         if rw == 0 {
             raw_store(out + i * 8, r);
+        } else if rw == 4 {
+            raw_putbyte(out + i, r);
+        } else if rw < 4 {
+            if rw == 1 {
+                r = rt_f32_bits(r);
+            }
+            raw_store32(out + i * 4, r);
         } else {
-            rt_copy_bytes(out + i * rw, r, rw);
+            rt_copy_bytes(out + i * (rw - 4), r, rw - 4);
             rt_free(r);
         }
         i += 1;
@@ -5827,34 +5843,35 @@ fn rt_parallel_zip(pairs: u64, count: u64, grain: u64, adapter: u64, f: u64, env
     rt_job_release(d);
     return 0;
 }
-// Results land in their input slots, so the order of `out` is the input order whatever order the
-// leaves finish in. Every fork is joined before this returns, so no worker can still write into
-// `out` (or read `items`) afterwards; that is the whole structured-join contract.
-fn rt_parallel_map(items: u64, context: u64, f: u64, env: u64) -> u64 {
-    return rt_parallel_mapw(items, context, f, env, 0, 0);
+// Compiler map_codec: 0 word; narrow_code 1 f32, 2 u32, 3 i32; 4 byte;
+// 4 + width for inline values passed by address and returned in a box.
+fn rt_map_stride(code: u64) -> u64 {
+    if code == 0 { return 8; }
+    if code < 4 { return 4; }
+    if code == 4 { return 1; }
+    return code - 4;
 }
-// parallel_map over inline elements or into inline results (docs/design/unboxed-values.md): `iw` is
-// the width in bytes of an inline item (each call is handed the item's address, which is the
-// record), `rw` of an inline result (each call returns a box, copied into place and freed); 0 is a
-// word either way.
+// Results land in input order. Descriptor fields are 40-bit counts and
+// 24-bit codecs; prove both byte extents before packing, allocation or fork.
 fn rt_parallel_mapw(items: u64, context: u64, f: u64, env: u64, iw: u64, rw: u64) -> u64 {
     n := rt_len(items);
-    out := rt_new();
-    if rw == 0 {
-        mut i := 0;
-        while i < n {
-            rt_push(out, 0);
-            i += 1;
-        }
-    } else if n != 0 {
-        raw_store(out, rt_grow(0, 0, n.wrap_mul(rw)));
-        raw_store(out.wrap_add(8), n);
-        raw_store(out.wrap_add(16), n);
+    if (1099511627775 < n) | (16777215 < iw) | (16777215 < rw) | (raw_load(items + 16) < n) {
+        rt_abort();
     }
+    input_bytes := n * rt_map_stride(iw);
+    result_bytes := n * rt_map_stride(rw);
+    if (1152921504606846976 < input_bytes) | (1152921504606846976 < result_bytes) {
+        rt_abort();
+    }
+    out := rt_new();
     if n == 0 {
         rt_drop_seq(items);
         return out;
     }
+    // Each worker fully initializes a disjoint range. No zero-fill or push loop.
+    raw_store(out, rt_alloc_unzeroed(result_bytes));
+    raw_store(out + 8, n);
+    raw_store(out + 16, n);
     // At most 256 leaves, a function of n alone: the same items land in the same leaves on any
     // machine, so a reduction over the results is the same on 4 cores and on 64.
     rt_sched();

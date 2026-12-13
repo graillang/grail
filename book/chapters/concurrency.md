@@ -17,8 +17,12 @@ longer shows the captures the worker would reach.
 
 Behind `parallel_map` are the scheduler's worker threads, one per CPU - the same ones that run
 tasks - stealing work from each other, so a call pays no thread-creation cost, a nested call uses
-the same workers, and the calling thread runs leaves itself instead of sleeping. For
-`T[]`-shaped work, `lib/pool.grl` wraps it in methods on the data, named after rayon's:
+the same workers, and the calling thread runs leaves itself instead of sleeping.
+Packed arrays stay packed across worker boundaries. For example, mapping `f32[]` to `f64[]`
+reads four bytes per input and writes eight per output. The pool checks both byte extents before
+launching jobs. Reduction partials use the result type's storage, not the callback argument size.
+
+For `T[]`-shaped work, `lib/pool.grl` wraps it in methods on the data, named after rayon's:
 `items.par_map(f)` is the per-element form,
 `pool::run(count, f)` gives job `i` to `f(i)`, `data.into_par_chunks(grain, f)` consumes a vector
 and hands each job one contiguous owned piece of at most `grain` elements, `pool::range(n, grain, f)`

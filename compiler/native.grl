@@ -37807,7 +37807,8 @@ fn fx_det_runtime<a>(s: &a [u8]) -> bool {
     return same(s, "rt_trap") || same(s, "rt_refine") || same(s, "rt_abort")
         || same(s, "rt_fail") || same(s, "rt_error") || fx_index_accessor(s)
         || same(s, "rt_new") || same(s, "rt_drop_seq")
-        || same(s, "rt_pop_quiet") || same(s, "rt_len") || same(s, "rt_flat_box")
+        || same(s, "rt_pop_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
+        || same(s, "rt_len") || same(s, "rt_flat_box")
         || same(s, "rt_vec_reverse") || same(s, "rt_vec_reverse4")
         || same(s, "rt_vec_reversew") || same(s, "rt_bytes_reverse")
         || same(s, "rt_f64_from_int") || same(s, "rt_f64_op")
@@ -50683,6 +50684,17 @@ fn require_parallel_closure<a, b>(c: &a mut C, ty: u64, shared: u64, subject: &b
     require_closure_captures(&mut c, ty, shared, subject);
     return;
 }
+// Storage at the vector boundary, not the callback ABI. See rt_map_stride.
+fn map_codec<a>(c: &a mut C, elem: u64) -> u64 {
+    if byte_elem(&mut c, elem) {
+        return 4;
+    }
+    size := flat_bytes(&mut c, elem);
+    if size != 0 {
+        return 4 + size;
+    }
+    return narrow_code(&mut c, elem);
+}
 // parallel_map(items, context, f): structured fork-join. Items move to workers, the context is
 // shared read-only, and every worker is joined before the call returns, so no task outlives a loan.
 fn parallel_map_builtin<a>(c: &a mut C, items: Val) -> Val {
@@ -50770,12 +50782,11 @@ fn parallel_map_builtin<a>(c: &a mut C, items: Val) -> Val {
     }
     // Inline items are handed over by address; an inline result comes back boxed - a plain one of
     // up to two words through an adapter (box_result_thunk), a larger one boxed by its own return.
-    iw := flat_bytes(&mut c, item);
-    mut rw := 0;
+    iw := map_codec(&mut c, item);
+    rw := map_codec(&mut c, result);
     mut fn_target := target;
     mut fn_env := env;
-    if (c.raw == 0) && (flat_bytes(&mut c, result) != 0) {
-        rw = flat_bytes(&mut c, result);
+    if (c.raw == 0) && (rw > 4) {
         if framed(&mut c, result) {
             words := record_words(&mut c, base_type(&mut c, result));
             if !closure {
