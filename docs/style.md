@@ -11,7 +11,7 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `21b1d99b` (2026-12-13). The library (`lib/`), `examples/` and the book are
+Checked against main `c89d360a` (2026-12-13). The library (`lib/`), `examples/` and the book are
 being moved to this guide module by module.
 
 ## Principles
@@ -163,15 +163,26 @@ fn parse(text: &str, line: u64) -> ParseError!u64 {
 }
 ```
 
-**Live for `T?`, pending for results (outcomes, V01).** Extract with `x.expect("reason")`, where the
-reason states the invariant (`"the queue is non-empty after the check above"`), not postfix `x!` or
-`unwrap()`, which are being removed.
+**Live.** `x.expect("reason")` is the one extraction that fails the task, on `T?`, `E!T`, `!T` and
+task outcomes; the reason states the invariant and is evaluated only on failure. There is no postfix
+`!` and no `unwrap()`.
 
-**Pending (outcomes, V02/A6).** A result must be handled on every normal exit: propagated, matched,
-returned or explicitly discarded with `.ignore()`, including inside a tuple, record or vector.
-Calling a fallible function as a statement (`flush(f);`) becomes an error (E6200). Prefer `x?` or
-`x ?? return ...` to testing `is_none()` and then extracting. Task outcomes follow the same rule, and
-waits return `Result<T, WaitError>` with cancellation and timeout distinct from end-of-file.
+**Live.** A result must be handled on every normal exit (E6200): propagated, matched, returned,
+extracted with `expect`, or discarded by name with `.ignore()`, including inside a tuple, record,
+vector, closure or unjoined task handle. A generic parameter admits a result only when declared
+`T: any` (E6201).
+
+```grl
+// Before
+v := queue.pop()!;          // which invariant?
+fs::remove_file(path);      // E6200 now
+// After
+v := queue.pop().expect("the loop runs only while the queue is non-empty");
+fs::remove_file(path).ignore(); // a stale file is harmless here
+```
+
+Prefer `x?` or `x ?? return ...` to testing `is_none()` and then extracting. Use `.ignore()` only
+where dropping the failure is the decision, and say why when it is not obvious.
 
 ## Ownership, borrows and places
 
@@ -191,8 +202,11 @@ waits return `Result<T, WaitError>` with cancellation and timeout distinct from 
   the value read is copied, so `data[b].gets[j]` loads one word, not the whole record. An index or
   slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`):
   bind the index first. A part of an element that owns storage moves only with `.copy()`.
-- **Pending (outcomes).** Linear types must be consumed on every normal exit. Values are destroyed
-  in Rust's order: locals in reverse, fields in declaration order.
+- **Live.** A type whose values must not be dropped silently (a ticket, a transaction) is declared
+  `struct T: linear { .. }`: every normal path passes it on, returns it or takes it apart (E6202).
+  It cannot implement `Drop`, and a generic parameter admits it only as `T: any`.
+- **Live.** Values are destroyed in Rust's order: locals in reverse (interleaved with `defer`s),
+  fields and closure captures in declaration order, vectors front to back. A trap runs no cleanup.
 
 ## Closures
 
@@ -275,8 +289,8 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   A thread-affine handle must not be live across a possible suspension (E6139).
 - **Pending (checker, S08).** Dropping a callback is charged separately from calling it: a captured
   value whose destructor allocates violates `@no_alloc` even if the closure is never called.
-- **Pending (numbers).** Inside `@deterministic` code, use `canonical_bits()`, not `to_bits()`, to
-  observe float bits.
+- **Live.** Inside `@deterministic` code, observe float bits with `canonical_bits()` (or
+  `canonicalize_nan()` first), not `to_bits()`: arithmetic NaN payloads are unspecified.
 
 ## Concurrency
 
@@ -348,8 +362,9 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** Name constants instead of writing magic numbers, and write bytes as byte literals:
   `out.push(b':')`, not `out.push(58)`.
 - **Live.** Float results are strict IEEE and reproducible; there is no fast-math switch.
-- **Pending (numbers).** Fused multiply-add is the explicit `x.mul_add(y, z)`, and reductions
-  name their tree shape (`math::dot_tree32`, `dot_tree32_fma`); `round_ties_even` joins `round`.
+- **Live.** Fused multiply-add is the explicit `x.mul_add(y, z)`, rounded once on every target;
+  reductions name their tree shape (`math::dot_tree32`, `dot_tree32_fma`); `round_ties_even` rounds
+  halves to even.
 
 ## Text and bytes
 
@@ -358,12 +373,12 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** `"..."` is a static `&str`, `b"..."` a static `&[u8]`, `f"..."` an owned `string`.
 - **Live.** Text has byte lengths and byte offsets, never an integer character index; walk
   characters with `chars()` or `char_indices()`.
-- **Pending (numbers, text).** `s[a..b]` on `&str` or `string` is a checked `&str` that traps unless
-  both ends are character boundaries; there is no `s[i]` on text. Index bytes through the byte view:
-  `s.bytes()[i]`, `s.bytes()[a..b]`. Write that today, and it keeps working.
-- **Pending (numbers, text).** `utf8::Utf8String`'s storage is private (`from_bytes`, `from_text`,
-  `as_bytes()`), and library functions that take text as `&[u8]` move to `&str`. Source files must
-  be valid UTF-8 (E6106).
+- **Live.** `s[a..b]` on `&str` or `string` is a `&str` that stops the program unless both ends are
+  character boundaries; there is no `s[i]` on text. Bytes go through the byte view: `s.bytes()[i]`,
+  `s.bytes()[a..b]`.
+- **Live.** Source files are valid UTF-8 (E6106); escapes still spell any byte. `utf8::Utf8String`
+  keeps its storage private (`from_bytes`, `from_text`, `as_bytes()`, E6131).
+- **Pending (numbers, text).** Library functions that take text as `&[u8]` move to `&str`.
 
 ## Patterns
 
@@ -390,7 +405,9 @@ match self {
 
 - **Pending (checker, S22).** Guarded arms never count toward exhaustiveness; end with an unguarded
   arm.
-- **Pending (outcomes).** A match inspects its value without taking it; bindings take ownership
+- **Live.** `?`, `??` and `expect` select by tag and refuse plain unions and custom enums, even with
+  two variants: take those apart with `match`.
+- **Pending (patterns).** A match inspects its value without taking it; bindings take ownership
   only after the guard succeeds.
 
 ## Comments and documentation
@@ -420,12 +437,9 @@ match self {
 
 | Rule | Stream | Ledger / plan |
 |---|---|---|
-| `expect(reason)` on results; remove postfix `!` and `unwrap()` | outcomes | V01, [errors](design/foundations-plan.md#errors-and-results) |
-| Must-handle results and task outcomes; explicit discard | outcomes | V02/A6, [patterns](design/foundations-plan.md#patterns) |
-| Linear types; declaration-order destruction | outcomes | [destruction](design/foundations-plan.md#destruction-and-resources) |
+| Match inspects without taking; bindings own only after the guard | outcomes/checker | [patterns](design/foundations-plan.md#patterns) |
 | Closure captures (`copy`/`move`), non-escaping callbacks, `FnOnce`, explicit boxing | places | P03-P05, [closures](design/foundations-plan.md#closures) |
-| Checked text slices, no integer subscript on text; sealed `Utf8String`; UTF-8 sources | numbers | U01, U02, [text](design/foundations-plan.md#text) |
-| `mul_add`, named reduction trees; `canonical_bits()` in deterministic code | numbers | [numbers](design/foundations-plan.md#numbers) |
+| Library text parameters as `&str` | numbers | [text](design/foundations-plan.md#text) |
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |
 | Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
