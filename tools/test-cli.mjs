@@ -212,6 +212,7 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
     assert.match(events[1].output, /passed 9/);
     assert.equal(events[4].passed, 1);
     assert.equal(events[4].failed, fast ? 1 : 2);
+    assert.equal(events[4].outcome, 'rejected');
     checks++;
   }
 }
@@ -598,7 +599,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   await stream.settled('the json stream');
   writeFileSync(file, ok);
   const fixed = JSON.parse(await stream.at(2, 'the json cycle after the fix'));
-  assert.equal(fixed.cycle, 2); assert.equal(fixed.status, 'ok'); assert.deepEqual(fixed.diagnostics, []);
+  assert.equal(fixed.cycle, 2); assert.equal(fixed.status, 'ok'); assert.equal(fixed.outcome, 'success'); assert.deepEqual(fixed.diagnostics, []);
   assert.ok(stream.lines.every(line => { try { JSON.parse(line); return true; } catch { return false; } }), 'every line of the stream is one JSON object');
   checks += 3;
   await stream.stop();
@@ -632,6 +633,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.ok(Array.isArray(records[0].related) && Array.isArray(records[0].help));
   const single = run(['check', '--json', file], dir, false);
   assert.equal(single.status, 1);
+  assert.equal(JSON.parse(single.stdout.trim().split('\n').at(-1)).outcome, 'rejected');
   const json = single.stdout.trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(json.map(e => e.event), ['start', 'terminal']);
   assert.deepEqual(json[1].diagnostics, records);
@@ -641,6 +643,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.notEqual(missing.status, 0);
   assert.match(missing.stderr, /cannot read input file/);
   assert.deepEqual(missing.stdout.trim().split('\n').map(s => JSON.parse(s).event), ['start', 'terminal']);
+  assert.equal(JSON.parse(missing.stdout.trim().split('\n')[1]).outcome, 'failure', 'no diagnostic means the tool failed');
   checks += 14;
   assert.deepEqual({ file: records[0].file, line: records[0].line, col: records[0].col, code: records[0].code }, { file, line: 3, col: 5, code: 'E0005' });
   assert.match(records[0].message, /assignment requires mut/);

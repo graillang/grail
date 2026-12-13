@@ -53,7 +53,9 @@ With `--check`, pending edits also make the exit status nonzero. Neither flag wr
 ## Error codes
 
 `grail check --json FILE` and `grail build --json FILE` produce version 1 JSON Lines: a `start`
-and a `terminal` containing `status`, elapsed `ms`, `count` and `diagnostics`. Other driver messages go to stderr. Watch repeats the pair per
+and a `terminal` containing `status`, `outcome` (`success`, `rejected` with diagnostics, or `failure`
+of the tool without one), elapsed `ms`, `count` and `diagnostics`. `grail test --json` reports
+`success` only when nothing failed or was skipped. Other driver messages go to stderr. Watch repeats the pair per
 cycle. Missing terminal is incomplete. The `--diagnostics-json FILE` side channel carries the
 same individual `diagnostic` records: file and `source` digest (lowercase hex of XXH64 over the
 original bytes with seeds 0, 1, 2 and 3 concatenated in that order), half-open byte `start`/`end`,
