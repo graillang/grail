@@ -202,6 +202,21 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks += 2;
 }
 
+// A match assigned to an existing binding keeps the arms the source put on their own lines (it was
+// collapsed onto one line that kept the trailing comma); a short one written inline stays inline.
+{
+  const assigned = join(work, 'match-assign.grl');
+  writeFileSync(assigned, "fn total(xs: u64[]) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(total(u64[1, 2]).expect(\"non-empty\"));\n}\n");
+  run(['fmt', assigned]);
+  assert.equal(readFileSync(assigned, 'utf8'), "fn total(xs: u64[]) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(total(u64[1, 2]).expect(\"non-empty\"));\n}\n", 'fmt keeps an assigned match one arm per line');
+  assert.equal(run(['check', assigned], undefined, false).status, 0);
+  const inline = join(work, 'match-inline.grl');
+  writeFileSync(inline, "fn f(a: u64?) -> u64 {\n    y := match a { Some(v) => v, None => 0 };\n    y\n}\n");
+  run(['fmt', inline]);
+  assert.equal(readFileSync(inline, 'utf8'), "fn f(a: u64?) -> u64 {\n    y := match a { Some(v) => v, None => 0 };\n    y\n}\n", 'a short inline match stays on its line');
+  checks += 3;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])
