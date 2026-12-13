@@ -1,19 +1,26 @@
 # Grail foundations review (foundations44)
 
-A zero-compatibility review of Grail 0.6.0's language and compiler design. Every claim below is
-backed by a study in this directory that reruns against the released compiler:
+A zero-compatibility review of Grail 0.6.0's language and compiler design, in two waves plus a
+check of the Blood languages. **Start with [synthesis/README.md](synthesis/README.md)**: it has
+the consolidated defect ledger (67 entries, 26 blocking 0.6.1), the minimal semantic core every
+decision reduces to, and the dependency-ordered work plan. This file is the wave-1 record and a
+summary of wave 2.
+
+Every claim is backed by a study in this directory that reruns against the released compiler:
 
 ```sh
-python3 research/experiments/foundations44/run_all.py          # all 14 studies, about 30 s
+python3 research/experiments/foundations44/run_all.py          # all 24 studies, about 4 minutes
 python3 research/experiments/foundations44/run_all.py escape   # one study
 ```
 
 `GRAIL` defaults to `dist/release-v0.6.0-01a26d93/.../grail-0.6.0-linux-x86_64-compiler` (source
 `2d7da2a1`). A study that stops holding exits nonzero; its README says what that would mean.
 
-Studies were written by GPT-6.3 Astra (high), except `builds`, `review` and `overflow` (the
-coordinating session) and `escape`, which Claude Opus 5.5 (xhigh) finished after the configured
-model fallback. Two further Astra reviewers checked this record against the studies.
+Who wrote what: GPT-6.3 Astra (high) wrote the wave-1 studies, `closures`, `core`, `blood` and the
+synthesis. The coordinating session wrote `builds`, `review` and `overflow`. Claude Opus 5.5
+(xhigh) finished `escape`, `concurrency`, `ffi`, `drop`, `async`, `generics`, `memory` and
+`allocation` after the configured model fallback took over from Astra. Adversarial reviewers (Astra,
+and Opus for one) checked this record and the synthesis against the studies.
 
 ## Part A: defects to fix in 0.6.x, independent of any redesign
 
@@ -145,24 +152,62 @@ representation instead of declared meaning. As proposed principles:
 - **Keep:** offline HLSL and DXC. **Adopt:** an explicit host/device wire schema, checked against
   every compiled target and permutation. A Grail kernel language would need the same check.
 
+## Wave 2: concurrency, boundaries, resources and abstraction
+
+Each study inventories 0.6.0, compares at least two rival designs on concrete programs, and
+recommends one. None reverses a wave-1 decision. Their defects are in the synthesis ledger.
+
+| Area | Decision | Key evidence |
+|---|---|---|
+| [concurrency](concurrency/) | Keep `Send`/`Share`/`Owned` and scoped borrows. Safe code is race-free; lock callbacks can't block; determinism is opt-in for `pool`. | Over 84 modeled value shapes, only 0.6.0's `&[T]` rule was unsound. Swift 6 can't lend `&mut` to a child; Pony accepted the fewest safe programs. |
+| [ffi](ffi/) | Bindings checked by the C compiler; raw calls unsafe, including through `cfn`; safe wrappers generated from short contracts. | Per-binding C assertions caught 4 of 4 layout and ABI mismatches under clang and gcc, with no false alarms. |
+| [drop](drop/) | Rust-order scope destruction, no unwinding; linear (must-consume) types only for normal exits. | Grail matched Rust on 9 of 9 drop-order cases. In Rust, unwinding gave 1.70× the code of abort. |
+| [async](async/) | Keep stackful structured tasks; no `async`/`await`, futures or `Pin`. Suspension becomes an inferred effect; cancellation is a must-handle answer at waits. | 8.6 KiB per parked task vs 0.3 KiB Rust futures: about 0.9 GB at 100,000 idle connections. Deterministic test scheduler modeled over 400 seeded runs. |
+| [closures](closures/) | Non-escaping callback parameters by default; borrow-by-default captures with explicit `copy`/`move`; `FnOnce`; explicit boxing to escape. | Scoped callbacks, specialized or erased, cost the same as plain code (≈0.98 ns/step, no allocation); a fresh escaping closure cost 3.56 ns and one allocation per step. |
+| [generics](generics/) | Monomorphization only; sharing is explicit through `dyn`. Reject growing polymorphic recursion at the definition. | 1,024 generic instances = 1,024 hand-written copies in size and build time. A shared body ran 0.96 vs 0.30 ns/element. |
+| [memory](memory/) | Strict provenance with range-scoped leases: raw pointers keep their source's loan; `&mut` exclusive from creation except a call-argument reservation. | Over 128 modeled calls, plain pointers allowed 42 `noalias` violations; the proposal allowed none. |
+| [allocation](allocation/) | One implicit global heap; no allocator types in signatures. Speed from storage shape (pools, spans, fixed capacity). | Parser: Grail 6,338 instructions/request vs Zig 6,234 and Rust 7,986. Tree: drop glue 57% of Grail's instructions, allocation 11%. |
+| [core](core/) | No universal effect handlers. Share one compiler-owned, one-shot suspension mechanism between async and generators; keep dedicated failure, iterators, allocators and authority. | Open handler dispatch: 31 vs 21 model instructions; tail-resumptive handlers needed no frames. |
+
+### Blood ([blood](blood/))
+
+Two unrelated languages are called Blood. Adopt from them:
+
+- **A definition store**, after Unison and jkindrix/blood: separate identities for interface,
+  implementation, specialization, source position, link and test, plus machine-readable edit
+  receipts for agents. One hash can't fix A3, A8, G1 and D5 together; jkindrix's own hashes are
+  unstable because they include compiler-local indices.
+- **"No unsafe" as a package policy**, enforced by the build, while keeping explicit unsafe
+  obligations and verified FFI contracts in the trusted base.
+- **Millisecond rechecks as a target**, gated on cold/warm agreement. 0.6.0 already rechecks small
+  edits in about 5 ms, but also replayed an invalid cached body.
+- **A prototype of checked SIMD slice loads**, using the validated-bounds approach.
+
+Reject generational references and value semantics as replacements for places and loans (keep
+generations for pools and a checking mode), general handlers, and open multiple dispatch.
+blood-lang.org's whole-source safety, self-hosting and benchmark claims can't be verified until its
+source is published; its five Linux tool binaries dynamically link glibc.
+
 ## Order of work
 
-1. Fix A1-A3 and A10 with their regression rows. For A2, reject `unsafe fn` values (including
-   generic specializations) until unsafe callable types exist, and record the flag in interfaces.
-   Add the uncached/fresh/warm differential check. Release as 0.6.1.
-2. Specify and prototype the semantic-identity rule, places (A4) and propagation/must-handle
-   (A5, A6). These change the language, so do them before more library code depends on 0.6
-   behavior.
-3. Per-target GPU layout validation (A9) before any typed kernel launch work, and
-   position-independent release objects (A8).
-4. Callable effect bounds and unsafe callable types.
-5. Edge-sensitive loans, after the optimizer-fact audit.
+The synthesis (§6) replaces the earlier list:
 
-## Not covered
+1. **0.6.1, containment.** Fix the 26 blocking rows (A1-A3 and A10 among them), or refuse the
+   unsafe path with a clear diagnostic where a full fix needs new contracts. Gate on uncached, fresh and
+   warm checks agreeing.
+2. **0.7, contracts.** Specify the control-flow graph with normal, error and trap exits, places,
+   leases, linear consumption and tagged outcomes; then callable contracts (safety, effects,
+   capabilities, retention), wait results and cancellation. Restore refused functionality under
+   them.
+3. **Compiler architecture.** The definition store, an independent validator for removed checks,
+   and the optimizer-fact audit before widening loans. Then performance work against checked
+   baselines, and GPU work behind per-target layout validation.
 
-Concurrency (`Send`/`Share`, data races), FFI boundaries, drop order, async and suspension,
-closure capture rules, and the compile-time cost of generics were not studied. Each needs the same
-treatment before 1.0.
+## Not yet studied
+
+Modules, visibility and packages; compile-time evaluation; floating-point semantics; strings and
+Unicode; ABI stability across versions; and macOS and Windows targets. Wave 2 settled concurrency,
+FFI, destruction, async, closures, generics, the unsafe memory model and allocation.
 
 ## Limits
 
