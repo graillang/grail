@@ -87,4 +87,6 @@ E0006: use of a moved value
 | E0020 | requires an `unsafe` block |
 
 The table and the explanations live in `compiler/explain.grl`, compiled into the `grail` binary.
+`grail explain E6101` through `E6104` cover work path reservation, worker status, simulation counts and binding-safe rename respectively. See E6113, E6116 and E6191 for compile-time I/O, floating-point ordering and constant evaluation.
+
 A diagnostic without a code is rarer, and its message says everything there is to say.

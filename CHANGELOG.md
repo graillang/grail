@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Offline help:** `grail explain` now covers E6101–E6104, E6113, E6116 and E6191. Unsafe-call guidance asks for verified preconditions rather than a mechanical rewrite.
+
 - **Diagnostic protocol:** test and diagnostic directories are reserved with exclusive creation; `check`, `build` and watch JSON now frame each cycle; compiler records carry source digests, byte ranges, related labels and help. The LSP uses the compiler reason code and guards rename edits with versions when supported.
 
 - **Error contracts:** Use `E!T` or `(E1 | E2)!T` in public, package-only and interface signatures. Inferred `!T` is private to a module.
