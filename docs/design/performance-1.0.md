@@ -29,6 +29,7 @@ check.
 | (control) the same round written out in one function with locals | `lib/hash`'s hand-inlined style | 535 M → 435 M (−19%) | 95 M | 105 → 84 ms (same) |
 | Division by a constant without `divq` (dev only) | 2 M digit sums (`n % 10`, `n / 10`) plus `i % 1000`, `bench/micro/const_div.grl` | 376 M → 493 M (more, cheaper instructions) | 297 M (unchanged: LLVM) | 74 → 37 ms / 22 ms |
 | Vectors in SSE registers (dev only) | `bench/simd_dot.grl`, `f32x4` dot of two 4,096-element slices, 2,000 rounds | 140.2 M → 44.0 M (−69%) | 14.6 M (unchanged: LLVM) | 1.39 → 0.39 ns per element / 0.16-0.39 |
+| Signed orderings in registers (dev only) | `bench/micro/signed_scan.grl`, a disc scan with i64 offsets and bounds tests | 97.8 M → 85.8 M (−12%) | 39.7 M (unchanged: LLVM) | |
 | An f32 result stored with one `movss` (dev only) | `bench/xform_f32.grl`, `x[i] = x[i] * a + y[i]` over one million f32, 2,000 passes | 38.09 G → 30.09 G (−21%) | (LLVM) | |
 
 The idiomatic `checked_*` chain is now *cheaper* than the manual guard it was measured against in
@@ -150,6 +151,18 @@ jumps are threaded straight to the exit, `jmp .L10; .L9: jmp .L8; .L10:` remains
 no jump names. `skip_dead_runs` deletes the unreachable lines between a `jmp` and its target and the
 jump with them: the dot loop above runs 44.0 M → 41.9 M instructions (2,000 rounds). The `bench/`
 programs, whose hot loops test one condition, are unchanged.
+
+### Signed orderings in development builds
+
+`a < b` on `i64` compared the words with both sign bits flipped, and the front end flipped each
+operand on its own: the mask loaded into %rcx, the left word flipped and saved to a frame slot, the
+mask loaded again, the right word flipped, and both moved back, eleven instructions and a slot per
+comparison. Both operands now go to registers and are flipped with one mask in %rdx before the
+`cmpq` (`int_binary`); `==` and `!=` flip nothing. A terrain-style disc scan with i64 offsets and
+four bounds tests a cell (`bench/micro/signed_scan.grl`, the shape of Abundance's stepped-hills
+planner, where those tests were 16% of the program) runs 12% fewer instructions. The corpus case
+`signed-comparisons-at-every-width-edge` runs the six orderings on i8, i16, i32 and i64 at each
+width's edges on every target.
 
 ### f32 element stores in development builds
 
