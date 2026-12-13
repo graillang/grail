@@ -62,7 +62,9 @@ fn hp(target: &Entity?) -> u64 {
 optional itself is untouched, so it can still be tested or passed on afterwards. Narrowing applies
 to a binding that is not `mut` and holds an optional of a value that owns nothing: a number, a
 `bool`, a reference. An optional that owns its value (`string?`) is taken apart with
-`if let Some(s) = s`, which moves the value out. A structural union such as `T | U` holds a value of either member type: return a member
+`if let Some(s) = s`, which moves the value out only when it matches. On a miss, as with
+`let Some(s) = s else { .. }`, the value stays where it was, so the `else` branch may still use or
+return it. A structural union such as `T | U` holds a value of either member type: return a member
 directly and match it by type. Matches must cover every member, or use a final `_` arm.
 
 A result `F!S` separates success alternatives from failure alternatives. Three operations take it

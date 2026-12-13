@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Breaking:** `if let` and `let .. else` no longer take the value when the pattern misses. The `else` branch can still use or return it, and only a match moves the payload out.
+
 - **Or-patterns bind:** `A(x) | B(x) => ..` binds `x` when every alternative names it and the payload types agree.
 
 - **Nested patterns:** enum arms accept literals, ranges and variants inside a payload (`Some(0)`, `B(Inner(1..=9))`). Partial arms combine for exhaustiveness, a missing payload is named, and nested scalars bind by copy.

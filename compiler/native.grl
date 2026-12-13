@@ -70523,8 +70523,8 @@ fn narrowed_as_optional<a>(c: &a mut C, expected: u64) -> bool {
     }
     return false;
 }
-// if let Variant(binding) = value { ... } else { ... }: consumes value like match; the else
-// branch drops it (so a different variant's payload is cleaned up).
+// if let Variant(binding) = value { ... } else { ... }: the tag is tested in place. Only a match
+// takes the value apart; a miss leaves it with its owner (the else branch may still use it).
 // A body's final `if` without `else` in a function that returns a value: with the condition false
 // the body ends without one.
 fn tail_if_needs_else<a>(c: &a mut C, mode: u64, at: u64) {
@@ -70607,7 +70607,6 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     k := find_field(&mut c, d, name);
     pty := field_type(&mut c, xty, k);
     tag := rec_load(&mut c, xt, 0, 0);
-    move_out(&mut c, val(xt, xty));
     before := ownership::snapshot(&c.check);
     no := label(&mut c);
     end := label(&mut c);
@@ -70616,6 +70615,7 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     on(&mut c, k);
     o(&mut c, ",%rax\n");
     jump(&mut c, "jne", no);
+    move_out(&mut c, val(xt, xty));
     mark := c.locals.len();
     payloads := c.resources.len();
     payload := payload_load(&mut c, xt, xty, pty);
@@ -70644,8 +70644,6 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     mark(&mut c, no);
     ownership::restore(&mut c.check, &before);
     c.terminated = 0;
-    get(&mut c, xt, "%rdi");
-    drop_call(&mut c, xty);
     if eat(&mut c, "else") {
         c.tail_mode = mode;
         if is(&mut c, "if") {
@@ -72510,9 +72508,7 @@ fn let_else_stmt<a>(c: &a mut C) {
     k := find_field(&mut c, d, name);
     pty := field_type(&mut c, xty, k);
     tag := rec_load(&mut c, xt, 0, 0);
-    if byref == 0 {
-        move_out(&mut c, val(xt, xty));
-    }
+    // A miss leaves the value with its owner: the diverging `else` may return or inspect it.
     after_check := ownership::snapshot(&c.check);
     ok_lbl := label(&mut c);
     get(&mut c, tag, "%rax");
@@ -72520,10 +72516,6 @@ fn let_else_stmt<a>(c: &a mut C) {
     on(&mut c, k);
     o(&mut c, ",%rax\n");
     jump(&mut c, "je", ok_lbl);
-    if byref == 0 {
-        get(&mut c, xt, "%rdi");
-        drop_call(&mut c, xty);
-    }
     else_at := c.pos;
     expect(&mut c, "else");
     c.terminated = 0;
@@ -72535,6 +72527,9 @@ fn let_else_stmt<a>(c: &a mut C) {
     mark(&mut c, ok_lbl);
     ownership::restore(&mut c.check, &after_check);
     c.terminated = 0;
+    if byref == 0 {
+        move_out(&mut c, val(xt, xty));
+    }
     if byref != 0 {
         if has_binding != 0 {
             if scalar(&mut c, pty) {
