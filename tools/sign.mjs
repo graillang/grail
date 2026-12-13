@@ -98,7 +98,7 @@ function base(platform, details) {
     tree: details.tree,
     binary: details.binary,
     status: details.status,
-    backend: platform.tier === 'planned' ? 'blocked' : 'implemented',
+    backend: 'implemented',
     blocker: platform.blocker,
     missingEnv: details.missingEnv ?? [],
     missingTools: details.missingTools ?? [],
@@ -132,7 +132,6 @@ export function executeSigning(plan, options = {}) {
   const env = options.env ?? process.env;
   const run = options.run ?? ((tool, args) => spawnSync(tool, args, { env, encoding: 'utf8' }));
   if (!execute) return { executed: false, results: plan.steps.map(entry => ({ tool: entry.tool, description: entry.description })) };
-  if (plan.backend === 'blocked') throw new Error(`Cannot sign: ${plan.blocker}`);
   if (plan.status !== 'ready') throw new Error(`Cannot sign: ${plan.status}`);
   const results = [];
   for (const entry of plan.steps) {

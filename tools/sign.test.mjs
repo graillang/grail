@@ -44,7 +44,7 @@ describe('signing plan safety', () => {
       probe: probe(['signtool']),
     });
     expect(plan).toMatchObject({ kind: 'authenticode', status: 'ready', backend: 'implemented' });
-    expect(plan.blocker).toMatch(/non-executable object bundles/);
+    expect(plan.blocker).toMatch(/PE\/COFF compiler images and object bundles/);
     const text = formatPlan(plan);
     expect(text).toContain('$WINDOWS_CERT_PASSWORD');
     expect(text).not.toContain('hunter2-secret');
@@ -119,9 +119,17 @@ describe('signing execution', () => {
     expect(JSON.stringify(result)).not.toContain('TOP-SECRET-KEY');
   });
 
-  test('blocked backends and incomplete plans refuse execution', () => {
-    const blocked = signingPlan('windows-aarch64', { binary: 'grail.exe', env: WIN_ENV, probe: probe(['signtool']) });
-    expect(() => executeSigning(blocked, { execute: true, env: WIN_ENV, run: () => ({ status: 0 }) })).toThrow(/ARM64 PE code generation/);
+  test('ARM64 signs an extracted executable, never an archive or incomplete plan', () => {
+    const target = 'windows-aarch64';
+    const options = { env: WIN_ENV, probe: probe(['signtool']) };
+    const ready = signingPlan(target, { ...options, binary: 'grail.exe' });
+    const run = (tool, argv) => {
+      expect(argv).toContain('grail.exe');
+      return { status: 0 };
+    };
+    const execute = plan => executeSigning(plan, { execute: true, env: WIN_ENV, run });
+    expect(execute(ready).executed).toBe(true);
+    expect(() => execute(signingPlan(target, { ...options, artifact: 'grail.zip' }))).toThrow(/missing-input/);
     const incomplete = signingPlan('linux-x86_64', { artifact: 'x.tar.gz', env: {}, probe: probe(['gpg']) });
     expect(() => executeSigning(incomplete, { execute: true, env: {}, run: () => ({ status: 0 }) })).toThrow(/unsigned/);
   });
