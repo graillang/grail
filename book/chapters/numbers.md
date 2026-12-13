@@ -14,6 +14,12 @@ When you want arithmetic modulo 2⁶⁴, such as a rolling hash, say so: `a.wrap
 postfix too: `x.u32()`, `n.f64()` and `c.char()` are checked casts that stop the program when the
 value does not fit, and `x.wrap_u8()` .. `x.wrap_isize()` truncate on purpose.
 
+Integer SIMD checks `+`, `-`, `*` and each intermediate in the halving tree of `.sum()`.
+An error names the first failing lane, in stage order for sums, counting from zero. Use
+`.wrap_add()`, `.wrap_sub()`, `.wrap_mul()` or `.wrap_sum()` for modular results.
+On `f32` vectors, `.i32()` truncates toward zero and traps on NaN or overflow;
+`.sat_trunc_i32()` clamps instead, mapping NaN to zero.
+
 ## Integer methods
 
 Every integer type has Rust's everyday methods, with no `use` line: `min`, `max`, `clamp`, `pow`,

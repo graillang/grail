@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Checked SIMD:** Integer lanes, intermediate sums and `f32` → `i32` lanes trap on overflow. Use `wrap_add`, `wrap_sub`, `wrap_mul`, `wrap_sum` or `sat_trunc_i32` for explicit alternatives.
+
 - **Integer checks in release:** Arithmetic and narrowing now check in every profile. Global wrapping is rejected; use [explicit wrapping operations](book/chapters/numbers.md) for modular arithmetic.
 
 - **Derives:** generated library names are isolated from module aliases. Enum `Eq` and `Ord` expansions grow linearly with the number of variants.

@@ -5166,6 +5166,68 @@ fn simd_word<a, b, d>(l: &a mut L, s: &b machine::Simd, e: &d [u8]) {
     set_reg(&mut l, "rax", v);
     return;
 }
+// All supported targets are little-endian: lane 0 is bit 0. A sum appends
+// each level's failures above the earlier ones, never dropping an overflow
+// just because a later addition of the wrapped results would fit.
+fn simd_failures<a, b>(l: &a mut L, n: u64, mask: &b [u8], offset: u64) {
+    mut t := copy("bitcast ");
+    put(&mut t, simd_vec(n, "i1"));
+    put(&mut t, " {} to i");
+    num(&mut t, n);
+    bits := def(&mut l, t, &u8[][copy(mask)]);
+    mut ext := copy("zext i");
+    num(&mut ext, n);
+    put(&mut ext, " {} to i64");
+    mut word := def(&mut l, ext, &u8[][bits]);
+    if offset != 0 {
+        prior := get_reg(&mut l, "rdx");
+        mut shift := copy("shl i64 {}, ");
+        num(&mut shift, offset);
+        high := def(&mut l, shift, &u8[][word]);
+        word = def(&mut l, "or i64 {}, {}", &u8[][prior, high]);
+    }
+    set_reg(&mut l, "rdx", word);
+}
+fn simd_overflow_type<a>(n: u64, vt: &a [u8]) -> u8[] {
+    mut t := copy("{");
+    put(&mut t, vt);
+    put(&mut t, ", ");
+    put(&mut t, simd_vec(n, "i1"));
+    put(&mut t, "}");
+    return t;
+}
+fn simd_overflow_name<a, b>(n: u64, e: &a [u8], unsigned: bool, op: &b [u8]) -> u8[] {
+    mut name := copy("@llvm.s");
+    if unsigned {
+        name = copy("@llvm.u");
+    }
+    put(&mut name, op);
+    put(&mut name, ".with.overflow.v");
+    num(&mut name, n);
+    put(&mut name, e);
+    return name;
+}
+fn simd_checked<a, b, c, d, f>(l: &a mut L, s: &b machine::Simd, n: u64, op: &c [u8], x: &d [u8], y: &f [u8], offset: u64) -> u8[] {
+    e := simd_int_elem(&s);
+    vt := simd_vec(n, e);
+    pair := simd_overflow_type(n, vt);
+    mut t := copy("call ");
+    put(&mut t, pair);
+    put(&mut t, " ");
+    put(&mut t, simd_overflow_name(n, e, s.elem == 4, op));
+    put(&mut t, "(");
+    put(&mut t, vt);
+    put(&mut t, " {}, ");
+    put(&mut t, vt);
+    put(&mut t, " {})");
+    both := def(&mut l, t, &u8[][copy(x), copy(y)]);
+    mut extract := copy("extractvalue ");
+    put(&mut extract, pair);
+    put(&mut extract, " {}, ");
+    mask := def(&mut l, cat_text(extract, "1"), &u8[][copy(both)]);
+    simd_failures(&mut l, n, mask, offset);
+    return def(&mut l, cat_text(extract, "0"), &u8[][both]);
+}
 fn lift_simd<a, b>(l: &a mut L, line: &b [u8]) {
     s := machine::simd_parse(line);
     if (s.op == 33) || (s.op == 34) {
@@ -5208,7 +5270,11 @@ fn lift_simd<a, b>(l: &a mut L, line: &b [u8]) {
                 instr.push(102);
             }
             put(&mut instr, name);
-            r = simd_op2(&mut l, instr, ty, a, b);
+            if s.checked {
+                r = simd_checked(&mut l, &s, n, instr, a, b, 0);
+            } else {
+                r = simd_op2(&mut l, instr, ty, a, b);
+            }
         } else if op <= 7 {
             mut name := "and";
             if op == 6 {
@@ -5369,6 +5435,8 @@ fn lift_simd<a, b>(l: &a mut L, line: &b [u8]) {
             hi := def(&mut l, hi_t, &u8[][copy(v)]);
             if float {
                 v = simd_op2(&mut l, "fadd", hvt, lo, hi);
+            } else if s.checked {
+                v = simd_checked(&mut l, &s, h, "add", lo, hi, n - m);
             } else {
                 v = simd_op2(&mut l, "add", hvt, lo, hi);
             }
@@ -5451,20 +5519,27 @@ fn lift_simd<a, b>(l: &a mut L, line: &b [u8]) {
             simd_store(&mut l, ft, r, pd, &s);
             return;
         }
-        // Truncation toward zero, saturated, a NaN lane 0: a select over the lanes fptosi would make
-        // poison for (selecting another operand there is defined).
+        // The exact f32 interval is [-2^31, 2^31). Mask invalid inputs *before*
+        // fptosi so even a failing conversion never produces poison.
         a := simd_load(&mut l, ft, pa, &s);
+        hi := simd_op2(&mut l, "fcmp oge", ft, a, simd_splat_const(n, "float", "0x41E0000000000000"));
+        lo := simd_op2(&mut l, "fcmp olt", ft, a, simd_splat_const(n, "float", "0xC1E0000000000000"));
+        nan := simd_op2(&mut l, "fcmp uno", ft, a, a);
+        mt := simd_vec(n, "i1");
+        outside := simd_op2(&mut l, "or", mt, hi, lo);
+        invalid := simd_op2(&mut l, "or", mt, outside, nan);
+        safe := simd_select(&mut l, n, invalid, ft, "zeroinitializer", a, "");
         mut t := copy("fptosi ");
         put(&mut t, ft);
         put(&mut t, " {} to ");
         put(&mut t, it);
-        r0 := def(&mut l, t, &u8[][copy(a)]);
-        hi := simd_op2(&mut l, "fcmp oge", ft, a, simd_splat_const(n, "float", "0x41E0000000000000"));
-        lo := simd_op2(&mut l, "fcmp olt", ft, a, simd_splat_const(n, "float", "0xC1E0000000000000"));
-        nan := simd_op2(&mut l, "fcmp uno", ft, a, a);
-        r1 := simd_select(&mut l, n, hi, it, simd_splat_const(n, "i32", "2147483647"), r0, "");
-        r2 := simd_select(&mut l, n, lo, it, simd_splat_const(n, "i32", "-2147483648"), r1, "");
-        r := simd_select(&mut l, n, nan, it, "zeroinitializer", r2, "");
+        mut r := def(&mut l, t, &u8[][safe]);
+        if s.checked {
+            simd_failures(&mut l, n, invalid, 0);
+        } else {
+            high := simd_select(&mut l, n, hi, it, simd_splat_const(n, "i32", "2147483647"), r, "");
+            r = simd_select(&mut l, n, lo, it, simd_splat_const(n, "i32", "-2147483648"), high, "");
+        }
         simd_store(&mut l, it, r, pd, &s);
         return;
     }
@@ -5738,7 +5813,8 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts, unroll: boo
         s := machine::simd_parse(line);
         set_reg(&mut l, "rdi", "0");
         set_reg(&mut l, "rsi", "0");
-        if s.op != 25 {
+        // Checked operations return the lane mask here, not an address.
+        if (s.op != 25) && !s.checked {
             set_reg(&mut l, "rdx", "0");
         }
         set_reg(&mut l, "rcx", "0");
@@ -12043,6 +12119,28 @@ fn atomics_inline<a>(out: &a mut u8[], target: u64) {
     }
     return;
 }
+// Include the shorter addition vectors used only by the halving tree.
+fn simd_overflow_decls<a, b>(out: &a mut u8[], e: &b [u8], unsigned: bool, largest: u64) {
+    ops := u8[][copy("add"), copy("sub"), copy("mul")];
+    mut n := largest;
+    while n != 0 {
+        vt := simd_vec(n, e);
+        for i in ops.len() {
+            if (i == 0) || (largest / 2 <= n) {
+                put(&mut out, "declare ");
+                put(&mut out, simd_overflow_type(n, vt));
+                put(&mut out, " ");
+                put(&mut out, simd_overflow_name(n, e, unsigned, ops[i]));
+                put(&mut out, "(");
+                put(&mut out, vt);
+                put(&mut out, ", ");
+                put(&mut out, vt);
+                put(&mut out, ")\n");
+            }
+        }
+        n = n / 2;
+    }
+}
 fn header<a>(out: &a mut u8[]) {
     put(&mut out, "attributes #0 = { noreturn cold nounwind }\n");
     // TBAA (P3): vector header fields and element storage are distinct types under one root.
@@ -12061,6 +12159,10 @@ fn header<a>(out: &a mut u8[]) {
     put(&mut out, "declare double @llvm.ceil.f64(double)\n");
     put(&mut out, "declare double @llvm.trunc.f64(double)\n");
     put(&mut out, "declare double @llvm.round.f64(double)\n");
+    simd_overflow_decls(&mut out, "i8", true, 32);
+    simd_overflow_decls(&mut out, "i32", true, 8);
+    simd_overflow_decls(&mut out, "i32", false, 8);
+    simd_overflow_decls(&mut out, "i64", false, 4);
     // The SIMD mul_add (lift_simd): only for targets with a fused instruction, where it is one.
     put(&mut out, "declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)\n");
     put(&mut out, "declare <8 x float> @llvm.fma.v8f32(<8 x float>, <8 x float>, <8 x float>)\n");

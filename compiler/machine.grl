@@ -1369,6 +1369,8 @@ fn atom_x86<a>(o: &a mut Out, a: &Atom) {
 pub struct Simd {
     // The op's index in simd_ops() plus 1; 0 when the line is not a SIMD op.
     pub op: u64,
+    // checked_ ops return a nonzero failure mask in %rdx on overflow.
+    pub checked: bool,
     // 1 float, 2 signed integer, 3 mask, 4 unsigned integer.
     pub elem: u64,
     pub bits: u64,
@@ -1401,7 +1403,7 @@ fn simd_number<a>(s: &a [u8]) -> u64 {
     return n;
 }
 pub fn simd_parse<a>(line: &a [u8]) -> Simd {
-    mut s := Simd { op: 0, elem: 0, bits: 0, lanes: 0, k: 0, idx: u64[] };
+    mut s := Simd { op: 0, checked: false, elem: 0, bits: 0, lanes: 0, k: 0, idx: u64[] };
     if !starts(line, "simd.") {
         return s;
     }
@@ -1409,7 +1411,11 @@ pub fn simd_parse<a>(line: &a [u8]) -> Simd {
     if (words.len() < 2) || (3 < words.len()) {
         bad(line);
     }
-    name := words[0][5..].copy();
+    mut name := words[0][5..].copy();
+    if starts(name, "checked_") {
+        s.checked = true;
+        name = name[8..].copy();
+    }
     ops := simd_ops();
     for i in ops.len() {
         if eq(name, ops[i]) {
@@ -2981,11 +2987,94 @@ fn simd_iconst<a>(o: &a mut Out, v: u64) {
     }
     return;
 }
-pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
-    if simd_x86(&o) && simd_x86_packed(&mut o, &s) {
+// A narrow product fits in a full word, even u32 * u32. Store into the private
+// destination, then compare its sign/zero extension with the full result. i64
+// needs the signed overflow flag or the high half of the full product instead.
+fn simd_int_lane<a>(o: &a mut Out, s: &Simd, op: u64, off: u64, failures: &mut u64[]) {
+    if !s.checked {
+        simd_ibin(&mut o, op);
+        simd_sti(&mut o, 0, off, s.bits);
         return;
     }
-    if (o.target == 1) && simd_a64_packed(&mut o, &s) {
+    bad_lane := fresh(&mut o);
+    failures.push(bad_lane);
+    if s.bits < 64 {
+        simd_ibin(&mut o, op);
+        simd_sti(&mut o, 0, off, s.bits);
+        simd_ldx(&mut o, 1, 0, off, s.bits, s.elem == 4);
+        if o.target == 1 {
+            put(&mut o, "cmp x9,x10\nb.ne ");
+        } else if o.target == 2 {
+            put(&mut o, "bne t0,t1,");
+        } else {
+            put(&mut o, "cmpq %rcx,%rax\njne ");
+        }
+    } else if o.target == 1 {
+        if op == 3 {
+            put(&mut o, "smulh x11,x9,x10\nmul x9,x9,x10\nasr x10,x9,#63\ncmp x11,x10\nb.ne ");
+        } else if op == 2 {
+            put(&mut o, "subs x9,x9,x10\nb.vs ");
+        } else {
+            put(&mut o, "adds x9,x9,x10\nb.vs ");
+        }
+    } else if o.target == 2 {
+        if op == 3 {
+            put(&mut o, "mulh t2,t0,t1\nmul t0,t0,t1\nsrai t1,t0,63\nbne t2,t1,");
+        } else {
+            // For addition (subtraction), result < lhs iff rhs is negative (positive).
+            if op == 2 {
+                put(&mut o, "sub t2,t0,t1\nslt t1,zero,t1\n");
+            } else {
+                put(&mut o, "add t2,t0,t1\nslt t1,t1,zero\n");
+            }
+            put(&mut o, "slt t3,t2,t0\nmv t0,t2\nbne t3,t1,");
+        }
+    } else {
+        simd_ibin(&mut o, op);
+        put(&mut o, "jo ");
+    }
+    simd_label(&mut o, bad_lane);
+    put(&mut o, "\n");
+    if s.bits == 64 {
+        simd_sti(&mut o, 0, off, s.bits);
+    }
+}
+// %rdx is free after the last operand read. Stop at the first failing lane;
+// its bit alone suffices. On success keep the scalar sum in %rax.
+fn simd_status<a>(o: &a mut Out, failures: &u64[]) {
+    if failures.len() == 0 {
+        return;
+    }
+    done := fresh(&mut o);
+    failed := fresh(&mut o);
+    if o.target == 1 {
+        put(&mut o, "mov x2,xzr\n");
+    } else if o.target == 2 {
+        put(&mut o, "li a2,0\n");
+    } else {
+        put(&mut o, "movq $0,%rdx\n");
+    }
+    simd_jmp(&mut o, done);
+    for i in failures.len() {
+        simd_mark(&mut o, failures[i]);
+        simd_iconst(&mut o, 1 << i);
+        simd_jmp(&mut o, failed);
+    }
+    simd_mark(&mut o, failed);
+    if o.target == 1 {
+        put(&mut o, "mov x2,x9\n");
+    } else if o.target == 2 {
+        put(&mut o, "mv a2,t0\n");
+    } else {
+        put(&mut o, "movq %rax,%rdx\n");
+    }
+    simd_mark(&mut o, done);
+}
+pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
+    if !s.checked && simd_x86(&o) && simd_x86_packed(&mut o, &s) {
+        return;
+    }
+    if !s.checked && (o.target == 1) && simd_a64_packed(&mut o, &s) {
         return;
     }
     eb := s.bits / 8;
@@ -2994,6 +3083,7 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
     float := s.elem == 1;
     bits := s.bits;
     uns := s.elem == 4;
+    mut failures := u64[];
     if (op <= 7) && !((op == 4) && !float) {
         for i in n {
             off := i * eb;
@@ -3005,10 +3095,10 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
             } else {
                 simd_ldx(&mut o, 0, 1, off, bits, uns);
                 simd_ldx(&mut o, 1, 2, off, bits, uns);
-                simd_ibin(&mut o, op);
-                simd_sti(&mut o, 0, off, bits);
+                simd_int_lane(&mut o, &s, op, off, &mut failures);
             }
         }
+        simd_status(&mut o, &failures);
         return;
     }
     if (op == 8) || (op == 9) {
@@ -3156,8 +3246,7 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
                 } else {
                     simd_ldx(&mut o, 0, from, i * eb, bits, uns);
                     simd_ldx(&mut o, 1, from, (i + half) * eb, bits, uns);
-                    simd_ibin(&mut o, 1);
-                    simd_sti(&mut o, 0, i * eb, bits);
+                    simd_int_lane(&mut o, &s, 1, i * eb, &mut failures);
                 }
             }
             from = 0;
@@ -3169,6 +3258,7 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
         } else {
             simd_ldx(&mut o, 0, 0, 0, bits, uns);
         }
+        simd_status(&mut o, &failures);
         return;
     }
     if op == 21 {
@@ -3258,7 +3348,7 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
         return;
     }
     if op == 29 {
-        // toi32: each f32 lane truncated toward zero, saturated to the i32 range; a NaN is 0.
+        // f32 has no fractional values near either endpoint. Check [-2^31, 2^31) before conversion.
         for i in n {
             off := i * 4;
             below := fresh(&mut o);
@@ -3273,14 +3363,25 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
             } else {
                 put(&mut o, "cvtss2sd %xmm0,%xmm0\n");
             }
+            if s.checked {
+                failures.push(zero);
+            }
             simd_jnan(&mut o, 0, 64, zero);
             simd_fconst(&mut o, 1, "0x41e0");
             simd_jflt(&mut o, 0, 1, 64, below);
-            simd_iconst(&mut o, 2147483647);
-            simd_jmp(&mut o, done);
+            if s.checked {
+                simd_jmp(&mut o, zero);
+            } else {
+                simd_iconst(&mut o, 2147483647);
+                simd_jmp(&mut o, done);
+            }
             simd_mark(&mut o, below);
             simd_fconst(&mut o, 1, "0xc1e0");
-            simd_jflt(&mut o, 0, 1, 64, low);
+            if s.checked {
+                simd_jflt(&mut o, 0, 1, 64, zero);
+            } else {
+                simd_jflt(&mut o, 0, 1, 64, low);
+            }
             if o.target == 1 {
                 put(&mut o, "fcvtzs x9,d0\n");
             } else if o.target == 2 {
@@ -3288,15 +3389,18 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
             } else {
                 put(&mut o, "cvttsd2si %xmm0,%rax\n");
             }
-            simd_jmp(&mut o, done);
-            simd_mark(&mut o, low);
-            simd_iconst(&mut o, 2147483648);
-            simd_jmp(&mut o, done);
-            simd_mark(&mut o, zero);
-            simd_iconst(&mut o, 0);
-            simd_mark(&mut o, done);
+            if !s.checked {
+                simd_jmp(&mut o, done);
+                simd_mark(&mut o, low);
+                simd_iconst(&mut o, 2147483648);
+                simd_jmp(&mut o, done);
+                simd_mark(&mut o, zero);
+                simd_iconst(&mut o, 0);
+                simd_mark(&mut o, done);
+            }
             simd_sti(&mut o, 0, off, 32);
         }
+        simd_status(&mut o, &failures);
         return;
     }
     if (op == 32) && (o.target == 2) {

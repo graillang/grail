@@ -26,7 +26,7 @@ The director approved these on 2026-11-17. The four marked ⚠ change earlier de
   from S2 as a checked contract: one test and branch, and a misaligned address aborts with the
   address. It is never undefined behaviour.
 - **Operations** (S1):
-  - lane-wise `+ - * /` on floats, wrapping `+ - *` on integers, `& | ^` on integers and masks;
+  - lane-wise `+ - * /` on floats, checked `+ - *` on integers, `& | ^` on integers and masks;
   - `min`/`max`;
   - compares `eq ne lt le gt ge` returning masks;
   - `mask.select(a, b)`, `mask.any()`, `mask.all()`, `mask.not()`;
@@ -39,7 +39,7 @@ The director approved these on 2026-11-17. The four marked ⚠ change earlier de
   - Compares are ordered except `ne`.
   - `min`/`max` follow the scalar rule (a NaN operand gives the other; a tie gives the first, so
     `min(+0.0, -0.0)` is `+0.0`).
-  - Integer arithmetic wraps.
+  - Integer arithmetic checks each lane, including each reduction intermediate.
   - `sum` is the fixed halving tree: lane i of each level is `l[i] + l[i + n/2]`, down to one lane.
     It is what an SSE/NEON horizontal add does, and it is bit-identical on every target and
     backend.
@@ -157,7 +157,7 @@ for an `Atomic<u64>` (`atomic-element-is-part-of-the-type`).
 **Types added.** `u8x16` `u8x32` `u32x4` `u32x8` `i64x2` `i64x4`, and the masks `m8x16` `m8x32`.
 - Unsigned lanes compare and order as unsigned: `lt`/`le`/`gt`/`ge`, `min`/`max`.
 - A lane is read zero-extended, as a `u8` or `u32` word is held.
-- `u8` lanes wrap at 8 bits, `sum` included.
+- `u8` lanes check at 8 bits, `sum` included. Only `wrap_add`, `wrap_sub`, `wrap_mul` and `wrap_sum` truncate.
 
 **Operations added.**
 - **Shuffles.** `v.shuffle(i0, .., iN-1)` makes lane j v's lane i_j. `v.shuffle2(w, ..)` indexes v
@@ -165,10 +165,9 @@ for an `Atomic<u64>` (`atomic-element-is-part-of-the-type`).
   they are one `shufflevector`, which clang turns into `shufps`, `unpcklps` and `movlhps` as the
   pattern allows. Natively they are lane copies.
 - **Conversions.**
-  - `to_f32()` on i32 lanes gives the nearest f32.
-  - `to_i32()` on f32 lanes truncates toward zero and saturates to the i32 range; a NaN lane is 0.
-    That is LLVM's `fptosi.sat` semantics, written as `fptosi` and three `select`s. The selects are
-    defined for out-of-range lanes because the poison lane is never the chosen operand.
+  - `f32()` on i32 lanes gives the nearest f32.
+  - `i32()` on f32 lanes truncates toward zero, trapping on NaN or overflow. `sat_trunc_i32()`
+    clamps instead and maps NaN to zero. LLVM masks invalid lanes before `fptosi`.
   - `bits()` reinterprets f32 lanes as u32 and f64 lanes as i64. `T::from_bits` goes back.
 - **`load_aligned`/`store_aligned`** (decision 1 above). One `and`/`cmp`/`je` on the address, and a
   misaligned address fails with `address A is not N-byte aligned` (`rt_fail` kind 20). Only then is

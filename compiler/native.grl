@@ -55861,8 +55861,21 @@ fn simd_emit<a, b>(c: &a mut C, op: &b [u8], shape_ty: u64, rty: u64, a: u64, b:
     if scalar != SIMD_NONE {
         get(&mut c, scalar, "%rax");
     }
+    // Ordinary integer operations and f32 narrowing are checked independently of profile.
+    narrow := same(op, "toi32");
+    reduce := same(op, "sum");
+    checked := narrow || (!simd_float(&mut c, shape_ty) && (reduce || same(op, "add") || same(op, "sub") || same(op, "mul")));
     mut line := copy_bytes("simd.");
-    push_bytes(&mut line, op);
+    if checked {
+        push_bytes(&mut line, "checked_");
+    }
+    if starts_with(op, "wrap_") {
+        push_bytes(&mut line, op[5..]);
+    } else if same(op, "sat_trunc_i32") {
+        push_bytes(&mut line, "toi32");
+    } else {
+        push_bytes(&mut line, op);
+    }
     line.push(32);
     push_bytes(&mut line, simd_shape(&mut c, shape_ty));
     if same(op, "lane") {
@@ -55871,10 +55884,23 @@ fn simd_emit<a, b>(c: &a mut C, op: &b [u8], shape_ty: u64, rty: u64, a: u64, b:
     }
     line.push(10);
     o(&mut c, line);
-    if is_simd(&mut c, rty) {
-        return dst;
+    if !is_simd(&mut c, rty) {
+        dst = save(&mut c);
     }
-    return save(&mut c);
+    if checked {
+        // %rdx is a lane mask, in stage order for a sum. Even unused results must trap.
+        ok := label(&mut c);
+        o(&mut c, "movq %rdx,%rax\ncmpq $0,%rax\n");
+        jump(&mut c, "je", ok);
+        failures := save(&mut c);
+        mut width := 0;
+        if reduce {
+            width = simd_lanes(&mut c, shape_ty) / 2;
+        }
+        invoke(&mut c, "rt_fail", three(imm(&mut c, 22 + narrow.u64()), failures, imm(&mut c, width)));
+        mark(&mut c, ok);
+    }
+    return dst;
 }
 // The vector at the address in `src` copied into the vector storage at the address in `dst`.
 fn simd_copy_to<a>(c: &a mut C, dst: u64, src: u64, ty: u64) {
@@ -56194,9 +56220,9 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
     elem := simd_elem(&mut c, ty);
     mask := simd_is_mask(&mut c, ty);
     float := simd_float(&mut c, ty);
-    if same(name, "sum") && !mask {
+    if !mask && (same(name, "sum") || (!float && same(name, "wrap_sum"))) {
         expect(&mut c, ")");
-        return val(simd_emit(&mut c, "sum", ty, elem, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, true), elem);
+        return val(simd_emit(&mut c, name, ty, elem, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, true), elem);
     }
     if same(name, "lane") && !mask {
         // A constant lane: `v.lane(2)`.
@@ -56272,11 +56298,14 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
         rty := simd_with_elem(&mut c, ty, f32_type(&mut c));
         return val(simd_emit(&mut c, "tof32", ty, rty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), rty);
     }
-    if same(name, "i32") && float && (simd_bits(&mut c, ty) == 32) {
-        // Each f32 lane truncated toward zero and saturated to the i32 range; a NaN lane is 0.
+    if (same(name, "i32") || same(name, "sat_trunc_i32")) && float && (simd_bits(&mut c, ty) == 32) {
+        mut op := "toi32";
+        if same(name, "sat_trunc_i32") {
+            op = "sat_trunc_i32";
+        }
         expect(&mut c, ")");
         rty := simd_with_elem(&mut c, ty, int_type(&mut c, 32, 1));
-        return val(simd_emit(&mut c, "toi32", ty, rty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), rty);
+        return val(simd_emit(&mut c, op, ty, rty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), rty);
     }
     if same(name, "bits") && float {
         // The lanes' bit patterns: f32 lanes as u32, f64 lanes as i64.
@@ -56339,7 +56368,8 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
         }
         return val(dst, ty);
     }
-    if (same(name, "min") || same(name, "max")) && !mask {
+    wrap := !float && (same(name, "wrap_add") || same(name, "wrap_sub") || same(name, "wrap_mul"));
+    if (wrap || same(name, "min") || same(name, "max")) && !mask {
         other := simd_vector_arg(&mut c, ty);
         expect(&mut c, ")");
         return val(simd_emit(&mut c, name, ty, ty, value.t, other, SIMD_NONE, SIMD_NONE, 0, false), ty);
@@ -56381,12 +56411,12 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
     if mask {
         push_bytes(&mut msg, "`; a mask's methods are select, any, all and not");
     } else {
-        push_bytes(&mut msg, "`; its methods are sum, lane, store, store_aligned, shuffle, shuffle2, min, max, eq, ne, lt, le, gt and ge, with bits, mul_add and i32 on a float vector and f32 on i32 lanes");
+        push_bytes(&mut msg, "`; its methods are sum, lane, store, store_aligned, shuffle, shuffle2, min, max, eq, ne, lt, le, gt and ge, with wrap_add, wrap_sub, wrap_mul and wrap_sum on integers, bits and mul_add on floats, i32 and sat_trunc_i32 on f32 lanes and f32 on i32 lanes");
     }
     fail(&mut c, msg);
     return val(0, 0);
 }
-// `a OP b` on two vectors of one type: lane-wise + - * / on floats, + - * (wrapping) on integers,
+// `a OP b` on two vectors of one type: lane-wise + - * / on floats, checked + - * on integers,
 // & | ^ on integers and masks. A comparison operator is refused: a lane-wise compare is a mask, and
 // `.eq(b)`, `.lt(b)` and so on say so.
 fn simd_binary<a>(c: &a mut C, k: u64, left: u64, ty: u64, right: Val) -> Val {
