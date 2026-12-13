@@ -1280,89 +1280,6 @@ fn windows_link<a, b, d, e>(
     }
     return 0;
 }
-fn put<a, b>(out: &a mut u8[], text: &b [u8]) {
-    for i in text.len() {
-        out.push(text[i]);
-    }
-    return;
-}
-// The undefined C symbols of one object, exactly as the linker sees them: `nm -u` prints one per
-// line. The shell passes the two paths as positional parameters, so a directory with a space in it
-// is just a path here, and GRAIL_NM names the nm to use, as tools/native.mjs does. Returns 0 when
-// the list was written.
-fn macho_undefined<a, b>(object: &a [u8], out: &b [u8]) -> u64 {
-    script := "nm=${GRAIL_NM:-llvm-nm}; \"$nm\" -u \"$1\" > \"$2\"";
-    mut argv := u8[][
-        copy("sh"),
-        copy("-c"),
-        copy(script),
-        copy("sh"),
-        copy(object),
-        copy(out)
-    ];
-    return host::command(argv);
-}
-// A macOS link without an SDK: ld64.lld needs a libSystem, and a text-based stub that exports the C
-// symbols the object leaves undefined is the whole of what a cross-link needs - the same linkage
-// scaffolding tools/macos.mjs builds. The image still records the real /usr/lib/libSystem.B.dylib
-// dependency, so a program linked here is inspected (and released) like a native one. Writes
-// <object dir>/.grail-macos/libSystem.tbd and returns that directory, or nothing when the object
-// has no imports to export or no nm could be run.
-fn macho_libsystem<a, b, d>(object: &a [u8], arch: &b [u8], asm: &d [u8]) -> u8[] {
-    dir := path_join(dirname(object), ".grail-macos");
-    host::mkdir(dir);
-    names := path_join(dir, "undefined");
-    if macho_undefined(object, names) != 0 {
-        return u8[];
-    }
-    text := host::read_file(names);
-    host::remove(names, 0);
-    mut symbols := u8[];
-    mut count := 0;
-    mut start: u64 = 0;
-    mut i: u64 = 0;
-    while i <= text.len() {
-        if (i == text.len()) || (text[i] == 10) {
-            mut name := u8[];
-            for j in i - start {
-                ch := text[start + j];
-                if ch != 13 {
-                    name.push(ch);
-                }
-            }
-            if name.len() != 0 {
-                if count != 0 {
-                    symbols.push(44);
-                    symbols.push(32);
-                }
-                put(&mut symbols, name);
-                count += 1;
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if count == 0 {
-        return u8[];
-    }
-    // The binder is the one symbol every Mach-O image needs and no object names.
-    put(&mut symbols, ", dyld_stub_binder");
-    platform := cat(arch, "-macos");
-    mut body := u8[];
-    put(&mut body, "--- !tapi-tbd\ntbd-version: 4\ntargets: [ ");
-    put(&mut body, platform);
-    put(
-        &mut body,
-        " ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\ncurrent-version: 1311\nexports:\n  - targets: [ "
-    );
-    put(&mut body, platform);
-    put(&mut body, " ]\n    symbols: [ ");
-    put(&mut body, symbols);
-    put(&mut body, " ]\n...\n");
-    stub := path_join(dir, "libSystem.tbd");
-    host::write_file(stub, body);
-    return dir;
-}
 fn tool<a, b>(variable: &a [u8], fallback: &b [u8]) -> u8[] {
     v := host::env(variable);
     if v.len() != 0 {
@@ -2022,26 +1939,16 @@ fn compile_mode<a, b, d, e, g, k>(
             copy("11.0"),
             copy("11.0")
         ];
-        sdk := host::env("GRAIL_SDK");
-        if sdk.len() != 0 {
-            libs := path_join(sdk, "usr/lib");
-            link.push(copy("-syslibroot"));
-            link.push(copy(sdk));
-            link.push(cat("-L", libs));
-            link.push(copy("-lSystem"));
-        } else {
-            // No SDK on this host: the stub stands in for libSystem (see macho_libsystem).
-            stub := macho_libsystem(object, arch, asm);
-            if stub.len() == 0 {
-                say(
-                    "grail: the Mach-O object is assembled, but no libSystem to link it against"
-                );
-                say("grail: set GRAIL_SDK to a macOS SDK, or put llvm-nm on PATH");
-                return 1;
-            }
-            link.push(cat("-L", stub));
-            link.push(copy("-lSystem"));
+        sdk := tool("GRAIL_SDK", host::env("SDKROOT"));
+        system := path_join(sdk, "usr/lib/libSystem.tbd");
+        if (sdk.len() == 0) || (host::exists(system) == 0) {
+            say("error[E6146]: macOS executable requires a verified SDK link");
+            say("note: set GRAIL_SDK to the path from xcrun --sdk macosx --show-sdk-path");
+            return 1;
         }
+        link.push(copy("-syslibroot"));
+        link.push(copy(sdk));
+        link.push(copy(system));
         link.push(copy("-e"));
         link.push(copy("_main"));
         link.push(copy(object));
@@ -2052,7 +1959,7 @@ fn compile_mode<a, b, d, e, g, k>(
             link.push(item(&inputs, i));
         }
         if host::command(link) != 0 {
-            say("grail: linking failed (needs ld64.lld, and an SDK or llvm-nm)");
+            say("grail: macOS SDK link failed");
             return 1;
         }
         return 0;

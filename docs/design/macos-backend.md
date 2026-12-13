@@ -101,15 +101,15 @@ symbol. It decodes the runtime's stable operation numbers into libSystem calls a
 `--target=arm64-apple-macos11` and links with `ld64.lld`:
 
 ```
-ld64.lld -arch x86_64|arm64 -platform_version macos 11.0 11.0 -L <dir> -lSystem -e _main obj -o out
+ld64.lld -arch x86_64|arm64 -platform_version macos 11.0 11.0 -syslibroot <sdk> <sdk>/usr/lib/libSystem.tbd -e _main obj -o out
 ```
 
-Without an SDK there is no `libSystem.tbd`, so the driver exports a stub `tbd` from the object's
-own undefined symbols (plus `dyld_stub_binder`). That produces a structurally complete executable —
-`LC_BUILD_VERSION`, `LC_MAIN`, `LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib`, `NOUNDEFS` — but it is a
-link-time artifact only and cannot run on Linux. With a real SDK the driver passes
-`-syslibroot $GRAIL_SDK` and links the SDK's own `libSystem.tbd`; `grail build --target macos-*`
-uses the same SDK path and otherwise stops after writing the object and says so.
+Set `GRAIL_SDK=$(xcrun --sdk macosx --show-sdk-path)` (or `SDKROOT`) and export it.
+On macOS use `GRAIL_LINKER=ld` for the system linker. Both the compiler and tooling
+pass `-syslibroot` and the SDK's `usr/lib/libSystem.tbd` directly. The SDK is a trusted
+input. Missing SDKs fail with E6146; undefined symbols must resolve at link time. For
+SDK-free inspection use `compileOnly` and `assembleObject`; the static tests use a fixed,
+inspection-only fixture, never a library inferred from undefined symbols.
 
 ### Frameworks
 

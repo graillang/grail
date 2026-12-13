@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, rmSync } from 'node:fs';
-import { root, buildCompiler, compileProgram, compileOnly, assembleDylib, command, machoTargets, frameworkInstallName, machoArchitectures } from './native.mjs';
+import { root, buildCompiler, compileProgram, frameworkStub, compileOnly, assembleDylib, command, machoTargets, frameworkInstallName, machoArchitectures } from './native.mjs';
 import { dylibs, verifyCodeSignature, LC_CODE_SIGNATURE, loadCommands, dylibId, exportedSymbols, undefinedSymbols, rpaths } from './macos.mjs';
 
 const compiler = buildCompiler();
@@ -58,6 +58,20 @@ const libSystem = new Set([
   '_stat',
   '_symlink',
 ]);
+// Inspection only. Exports are independent of the object under test.
+const sdk = join(work, 'inspection-only');
+const libs = join(sdk, 'usr/lib');
+mkdirSync(libs, { recursive: true });
+writeFileSync(join(libs, 'libSystem.tbd'), `--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, x86_64-macos ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-macos, x86_64-macos ]
+    symbols: [ ${[...libSystem, '_dlopen', '_dlsym', '_dlclose', '_strlen', 'dyld_stub_binder'].join(', ')} ]
+...
+`);
+process.env.GRAIL_SDK = sdk;
 const programs = [
   { name: 'hello', source: 'fn main() {\n    println("Hello, macOS!");\n}\n', literal: true },
   { name: 'numbers', source: 'fn main() {\n    mut total := 0;\n    for i in 5 {\n        total += i * i;\n    }\n    println(total);\n}\n', literal: false },
@@ -180,6 +194,8 @@ for (const target of machoTargets) {
   mkdirSync(directory, { recursive: true });
   const source = join(directory, 'hello.grl');
   writeFileSync(source, programs[0].source);
+  const frameworks = join(sdk, 'System/Library/Frameworks');
+  frameworkStub(frameworks, 'Foundation', ['_NSLog']);
   const executable = compileProgram(compiler, [source], directory, {
     target,
     name: 'hello_framework',
@@ -189,7 +205,7 @@ for (const target of machoTargets) {
   const loaded = dylibs(executable);
   check(loaded.includes(dependency), `${target}: factory stub did not become an LC_LOAD_DYLIB (${loaded.join(', ')})`);
   check(loaded.some(name => name === '/usr/lib/libSystem.B.dylib'), `${target}: libSystem dependency lost`);
-  has(readFileSync(join(directory, 'Foundation.framework', 'Foundation.tbd'), 'utf8'),
+  has(readFileSync(join(frameworks, 'Foundation.framework', 'Foundation.tbd'), 'utf8'),
     new RegExp(`install-name: '${dependency.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`),
     `${target}: framework stub has the wrong install name`);
   frameworkLinks += 1;
@@ -198,7 +214,7 @@ for (const target of machoTargets) {
   // refuse it rather than invent a stub that satisfies the linker.
   let failed = null;
   try {
-    compileProgram(compiler, [source], directory, { target, name: 'unknown_framework', frameworks: ['NoSuchFramework'] });
+    compileProgram(compiler, [source], directory, { target, name: 'unknown_framework', sdk: null, frameworks: ['NoSuchFramework'] });
   } catch (error) {
     failed = error;
   }
@@ -211,7 +227,7 @@ for (const target of machoTargets) {
   const linkError = spawnSync(process.env.GRAIL_LINKER ?? 'ld64.lld', [
     '-arch', target === 'macos-x86_64' ? 'x86_64' : 'arm64',
     '-platform_version', 'macos', '11.0', '11.0',
-    '-L', directory, '-lSystem',
+    '-L', libs, '-lSystem',
     '-F', directory, '-framework', 'NoSuchFramework',
     '-e', '_main', `${executable}.o`, '-o', join(directory, 'unknown_framework.out'),
   ], { cwd: root, encoding: 'utf8' });
@@ -277,7 +293,7 @@ for (const target of machoTargets) {
   const executable = join(directory, 'consumer');
   command([process.env.GRAIL_LINKER ?? 'ld64.lld',
     '-arch', machoArchitectures[target], '-platform_version', 'macos', '11.0', '11.0',
-    '-L', directory, '-lSystem',
+    '-L', libs, '-lSystem',
     '-u', '_f_greet_add', library, consumerObject, '-e', '_main', '-o', executable]);
   check(dylibs(executable).includes(installName), `${target}: consumer does not load the dylib by install name (${dylibs(executable).join(', ')})`);
   has(tool('llvm-nm', ['-u', executable]), /_f_greet_add/, `${target}: consumer did not resolve the dylib symbol`);
@@ -286,7 +302,7 @@ for (const target of machoTargets) {
   // Negative: a symbol the dylib does not export must fail the link, not resolve to something else.
   const missing = spawnSync(process.env.GRAIL_LINKER ?? 'ld64.lld', [
     '-arch', machoArchitectures[target], '-platform_version', 'macos', '11.0', '11.0',
-    '-L', directory, '-lSystem',
+    '-L', libs, '-lSystem',
     '-u', '_f_greet_absent', library, consumerObject, '-e', '_main', '-o', join(directory, 'missing'),
   ], { cwd: root, encoding: 'utf8' });
   check(missing.status !== 0, `${target}: an unexported symbol linked successfully`);
@@ -328,7 +344,7 @@ for (const target of machoTargets) {
   const loaderPath = '@loader_path/../lib';
   command([process.env.GRAIL_LINKER ?? 'ld64.lld',
     '-arch', machoArchitectures[target], '-platform_version', 'macos', '11.0', '11.0',
-    '-L', directory, '-lSystem',
+    '-L', libs, '-lSystem',
     '-rpath', loaderPath,
     '-u', '_f_greet_add', library, join(work, target, 'hello', 'hello.o'), '-e', '_main', '-o', consumer]);
   check(dylibs(consumer).includes('@rpath/libgreet.dylib'), `${target}: consumer did not record the @rpath dependency (${dylibs(consumer).join(', ')})`);
@@ -372,10 +388,7 @@ for (const target of machoTargets) {
   loaderLinks += 1;
 }
 
-// The driver itself, not just the tooling: `grail build --target macos-*` has to assemble and link
-// a Mach-O executable on a host with no macOS SDK. This is the path a user (and the CI job on
-// macos-15) takes, and it failed at the assembler until the emitter stopped writing ELF directives
-// and Darwin spelled weak definitions `.weak_definition`.
+// Test the CLI without an SDK, then the independent provider fixture.
 let driverBuilds = 0;
 for (const target of machoTargets) {
   const directory = join(work, target, 'driver');
@@ -385,13 +398,23 @@ for (const target of machoTargets) {
   writeFileSync(source, programs[0].source);
   const executable = join(directory, 'hello');
   const env = { ...process.env };
-  // No SDK: the driver has to build its own libSystem stub from the object's undefined symbols.
-  delete env.GRAIL_SDK;
-  const built = spawnSync(compiler, ['build', '--target', target, source, '-o', executable], {
-    cwd: root, encoding: 'utf8', env, maxBuffer: 64 * 1024 * 1024,
+  const build = sdkPath => spawnSync(compiler, ['build', '--target', target, source, '-o', executable], {
+    cwd: root, encoding: 'utf8', env: { ...env, GRAIL_SDK: sdkPath, SDKROOT: '' }, maxBuffer: 64 * 1024 * 1024,
   });
-  check(built.status === 0, `${target}: grail build failed\n${built.stdout}${built.stderr}`);
-  check(!/set GRAIL_SDK/.test(built.stdout), `${target}: grail build still asks for an SDK`);
+  for (const path of ['', directory]) {
+    const refused = build(path);
+    assert.equal(refused.status, 1);
+    has(refused.stdout + refused.stderr, /error\[E6146\]/, `${target}: missing SDK was not diagnosed`);
+    assert.ok(!existsSync(executable));
+  }
+  writeFileSync(source, 'extern "C" fn absent_probe(x:u64)->u64; fn main(){unsafe {println(absent_probe(1));}}');
+  const missing = build(sdk);
+  assert.equal(missing.status, 1);
+  has(missing.stdout + missing.stderr, /undefined symbol: _absent_probe/, `${target}: expected real undefined symbol`);
+  assert.ok(!existsSync(executable));
+  writeFileSync(source, programs[0].source);
+  const built = build(sdk);
+  check(built.status === 0, `${target}: grail build failed: ${built.stdout}${built.stderr}`);
   check(existsSync(executable), `${target}: grail build wrote no executable`);
   has(tool('file', [executable]), new RegExp(`Mach-O 64-bit ${files[target]} executable`), `${target}: grail build did not link a Mach-O executable`);
   has(tool('file', [executable]), /NOUNDEFS/, `${target}: grail build left undefined imports`);
@@ -399,13 +422,6 @@ for (const target of machoTargets) {
   has(commands, /platform macos/, `${target}: grail build image has no LC_BUILD_VERSION`);
   has(commands, /cmd LC_MAIN/, `${target}: grail build image has no LC_MAIN`);
   check(dylibs(executable).includes('/usr/lib/libSystem.B.dylib'), `${target}: grail build image does not load libSystem (${dylibs(executable).join(', ')})`);
-  // The stub it wrote is linkage scaffolding, not a claim about Apple's library: it exports the
-  // object's own imports and nothing else.
-  const stub = join(directory, '.grail-macos', 'libSystem.tbd');
-  check(existsSync(stub), `${target}: grail build did not write its libSystem stub`);
-  const stubText = readFileSync(stub, 'utf8');
-  has(stubText, /install-name: '\/usr\/lib\/libSystem\.B\.dylib'/, `${target}: the stub has the wrong install name`);
-  has(stubText, /_write/, `${target}: the stub does not export the runtime's libSystem imports`);
   driverBuilds += 1;
 }
 

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **macOS links:** `grail build` requires a macOS SDK (`GRAIL_SDK` or `SDKROOT`) and no longer invents providers for unresolved symbols.
+
 ## [0.6.0] (2026-12-13)
 
 **Upgrading from 0.5.x:** Regenerate `.iface` files (format 17). Recheck `@no_block` functions that call host services; previously missed blocking calls now fail the check.

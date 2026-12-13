@@ -47,17 +47,10 @@ export const emulations = { x86_64: 'elf_x86_64', aarch64: 'aarch64elf', riscv64
 export const machoArchitectures = { 'macos-x86_64': 'x86_64', 'macos-aarch64': 'arm64' };
 // Targets string used inside .tbd stubs (tapi names the platform, not the Grail target).
 const platformTargets = ['x86_64-macos', 'arm64-macos'];
-// lld's Mach-O port needs a libSystem to link against. Without an SDK on hand, a stub tbd exported
-// from the object's own undefined symbols is enough to produce and inspect a real executable.
-function libSystemStub(directory, object, architecture) {
-  const bare = ['x86_64-macos', 'arm64-macos'];
-  const nm = spawnSync(process.env.GRAIL_NM ?? 'llvm-nm', ['-u', object], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  if (nm.error) throw new Error('linking a Mach-O executable needs llvm-nm (or GRAIL_NM) to build a libSystem stub');
-  if (nm.status !== 0) throw new Error(`llvm-nm failed on ${object}\n${nm.stderr ?? ''}`);
-  const symbols = nm.stdout.split('\n').map(line => line.trim()).filter(line => line.startsWith('_'));
-  const stub = `${directory}/libSystem.tbd`;
-  writeFileSync(stub, `--- !tapi-tbd\ntbd-version: 4\ntargets: [ ${bare.join(', ')} ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\ncurrent-version: 1311\nexports:\n  - targets: [ ${bare.join(', ')} ]\n    symbols: [ ${[...symbols, 'dyld_stub_binder'].join(', ')} ]\n...\n`);
-  return { stub, architecture };
+function macSystem(sdk) {
+  const system = sdk && join(sdk, 'usr/lib/libSystem.tbd');
+  if (!system || !existsSync(system)) throw new Error('error[E6146]: macOS executable requires a verified SDK link');
+  return ['-syslibroot', sdk, system];
 }
 // A framework's install location is fixed by Apple's layout; the stub only carries the exports a
 // cross-link needs, so this is linkage scaffolding, not a copy of the framework.
@@ -232,7 +225,7 @@ export function assembleObject(source, object, target = hostTarget) {
   return object;
 }
 
-export function assemble(source, executable, target = hostTarget, linkArgs = [], { frameworkArgs = [], sign = false, sdk = undefined } = {}) {
+export function assemble(source, executable, target = hostTarget, linkArgs = [], { frameworkArgs = [], sign = false, sdk = process.env.GRAIL_SDK ?? process.env.SDKROOT } = {}) {
   targetName(target);
   // Unique per process: two concurrent builds of the same target otherwise truncate each
   // other's object file mid-assembly, which clang reports as SIGBUS. `object` is this process's
@@ -242,17 +235,12 @@ export function assemble(source, executable, target = hostTarget, linkArgs = [],
   const stable = `${executable}.o`;
   assembleObject(source, object, target);
   if (machoTargets.includes(target)) {
-    // An SDK supplies the real libSystem.tbd; a cross-build without one links against a stub
-    // exported from this object's own imports.
-    const system = sdk
-      ? ['-syslibroot', sdk, '-L', join(sdk, 'usr/lib')]
-      : ['-L', dirname(libSystemStub(dirname(object), object, machoArchitectures[target]).stub)];
     const link = [
       process.env.GRAIL_LINKER ?? 'ld64.lld',
       '-arch', machoArchitectures[target],
       '-platform_version', 'macos', '11.0', '11.0',
       ...(sign ? ['-adhoc_codesign'] : []),
-      ...system, '-lSystem',
+      ...macSystem(sdk),
       ...frameworkArgs,
       ...linkArgs,
       '-e', '_main',
@@ -291,7 +279,6 @@ export function assembleDylib(source, output, target = hostTarget, { installName
   command([process.env.GRAIL_ASSEMBLER ?? 'clang', `--target=${triples[target]}`, '-c', source, '-o', object]);
   const list = `${output}.exports`;
   writeFileSync(list, `${symbols.join('\n')}\n`);
-  const { stub } = libSystemStub(dirname(object), object, machoArchitectures[target]);
   command([
     process.env.GRAIL_LINKER ?? 'ld64.lld',
     '-arch', machoArchitectures[target],
@@ -301,7 +288,7 @@ export function assembleDylib(source, output, target = hostTarget, { installName
     '-current_version', '1', '-compatibility_version', '1',
     '-exported_symbols_list', list,
     ...rpath.flatMap(path => ['-rpath', path]),
-    '-L', dirname(stub), '-lSystem',
+    ...macSystem(process.env.GRAIL_SDK ?? process.env.SDKROOT),
     ...linkArgs,
     object, '-o', output,
   ]);
@@ -666,7 +653,7 @@ export function compileOnly(compiler, inputs, directory, { target = hostTarget, 
 }
 // backend 'llvm' (or GRAIL_BACKEND=llvm) lowers through compiler/llvm.grl: the compiler writes
 // NAME.s.ll beside NAME.s, clang -O2 compiles it, and the object joins the link.
-export function compileProgram(compiler, inputs, directory, { target = hostTarget, overflow = 'checked', name = 'program', interfaces = null, runtime = join(root, 'compiler/runtime.grl'), osRuntime = join(root, 'compiler/os-linux.grl'), darwin = join(root, 'compiler/darwin.grl'), frameworks = [], sdk = process.env.GRAIL_SDK, sign = false, backend = process.env.GRAIL_BACKEND ?? 'native', verifyFacts = process.env.GRAIL_VERIFY_FACTS === '1', rangeFacts = process.env.GRAIL_RANGE_FACTS === '1', extra = [], output = null, progress = false, cacheDir = undefined } = {}) {
+export function compileProgram(compiler, inputs, directory, { target = hostTarget, overflow = 'checked', name = 'program', interfaces = null, runtime = join(root, 'compiler/runtime.grl'), osRuntime = join(root, 'compiler/os-linux.grl'), darwin = join(root, 'compiler/darwin.grl'), frameworks = [], sdk = process.env.GRAIL_SDK ?? process.env.SDKROOT, sign = false, backend = process.env.GRAIL_BACKEND ?? 'native', verifyFacts = process.env.GRAIL_VERIFY_FACTS === '1', rangeFacts = process.env.GRAIL_RANGE_FACTS === '1', extra = [], output = null, progress = false, cacheDir = undefined } = {}) {
   targetName(target);
   const started = Date.now();
   if (!['checked', 'wrap'].includes(overflow)) throw new Error('overflow must be checked or wrap');
@@ -705,7 +692,7 @@ export function compileProgram(compiler, inputs, directory, { target = hostTarge
   // A caller that asks for the compiler's own output (`output`) is measuring the compiler - the
   // unit-identity check compiles the same program twice, an empty unit store then a warm one, and
   // counts what each run reports - so it gets a real compile, never a stored artefact.
-  if ((process.env.GRAIL_NO_BUILD_CACHE !== '1') && !output) {
+  if (!machoTargets.includes(target) && process.env.GRAIL_NO_BUILD_CACHE !== '1' && !output) {
     try {
       if (readFileSync(stampFile, 'utf8') === stamp && statSync(executable).size > 0) {
         if (progress) status('Fresh', `${name} (${files.length} sources unchanged)`);
