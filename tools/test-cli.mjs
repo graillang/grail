@@ -85,6 +85,19 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks++;
 }
 
+// Long lines break at their loosest structure: a signature at its parameter list (generic bounds
+// stay whole), an operator chain only at its lowest-precedence operators, and a closure argument
+// as one item. Value parameters are generic, and a hand-broken parameter list stays one per line.
+{
+  const wrap = join(work, 'wrap.grl');
+  writeFileSync(wrap, "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(map: &Map<K, V>, key: K, value: V) -> V? { None }\nfn valid(s: &S, slots: &S[]) -> bool { s.slot < slots.len() && slots[s.slot].kind == s.kind && slots[s.slot].instance == s.instance + 1000 }\nstruct Bounded<T, @N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(Insert { key: key, value: value }, |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value));\n}\n");
+  run(['fmt', wrap]);
+  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, @N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapping follows structure and precedence');
+  run(['fmt', wrap]);
+  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, @N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapped output is a fixed point');
+  checks += 2;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])

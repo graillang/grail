@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Formatting:** long lines break at the loosest operators first, keep generic bounds and closure parameters whole, keep hand-broken parameter lists one per line, and accept value parameters such as `Bounded<T, @N: u64>`.
+
 - **Formatting:** a reference written against the `!` of an error type (`u64!&[u8]`, `Error!&a str`) or after a prefix `!` is no longer split by `grail fmt`.
 
 - **Places:** An index followed by a field or another index reads through the element: `data[b].gets[j]` loads one `u64` instead of copying the whole record first (4 KiB tiles: 81 → 2 ns per read with `--release`, 416 → 6 natively). The element stays borrowed until the final value is read; a Copy leaf is copied there and the loan ends, so a later argument may mutate the vector (`f(&mut g, g.rows[0].ty)` now compiles). **Breaking:** an index or slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`, also for arrays, assignment targets and `ops::Index`); bind the index first. A part of an element that moves, such as an array over four words, needs `.copy()` instead of an implicit copy of the whole element. [Book](book/chapters/records-and-vectors.md).

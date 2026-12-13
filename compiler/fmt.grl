@@ -504,6 +504,8 @@ fn mark_generics<a, b>(f: &a mut F, s: &b [u8]) {
                             || c == 91
                             || c == 93
                             || ((c == 59) && (nest != 0))
+                            // `Bounded<T, @N: u64>`: a value parameter.
+                            || ((c == 64) && (j + 1 < n) && (f.kind[j + 1] == 1))
                             // `Add<Rhs = Self>`, `Iterator<Item = u64>`: a default or a fixed
                             // associated type, after the name it gives.
                             || ((c == 61) && (j > 0) && (f.kind[j - 1] == 1));
@@ -1246,6 +1248,88 @@ fn code_at<a>(f: &a F, j: u64) -> u64 {
     }
     return f.code[t];
 }
+// The compiler's binding strength (native.grl `prec`): `||` loosest, then `&&`, comparisons and `??`,
+// `|`, `^`, `&`, `+ -`, `* / %`, `**`.
+fn op_prec<a>(f: &a F, j: u64) -> u64 {
+    c := code_at(&f, j);
+    if c == 274 {
+        return 1;
+    }
+    if c == 273 {
+        return 2;
+    }
+    if (c == 258) || (c == 259) || (c == 269) || (c == 270) || (c == 276) {
+        return 3;
+    }
+    if c == 124 {
+        return 4;
+    }
+    if c == 94 {
+        return 5;
+    }
+    if c == 38 {
+        return 6;
+    }
+    if (c == 43) || (c == 45) {
+        return 8;
+    }
+    if (c == 42) || (c == 37) || (c == 47) {
+        return 9;
+    }
+    return 10;
+}
+// Nesting for line breaks: brackets, a generic `<...>` and closure parameters `|...|`. An operator
+// or a comma inside a type argument list or a closure's parameters is never a break point.
+fn nest_open<a>(f: &a F, j: u64) -> bool {
+    t := f.ltoken[j];
+    if f.kind[t] != 4 {
+        return false;
+    }
+    c := f.code[t];
+    return opens(c) || ((c == 60) && (f.generic[t] == 1)) || ((c == 124) && (f.generic[t] == 2));
+}
+fn nest_close<a>(f: &a F, j: u64) -> bool {
+    t := f.ltoken[j];
+    if f.kind[t] != 4 {
+        return false;
+    }
+    c := f.code[t];
+    return shuts(c) || ((c == 62) && (f.generic[t] == 1)) || ((c == 124) && (f.generic[t] == 3));
+}
+// A signature whose parameters were written one per line keeps that layout even where the line
+// would fit: the newline after `(` and before `)` is the author's choice, not something to undo.
+fn kept_parameters<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) -> bool {
+    mut j := lo;
+    while (j < hi) && !is(&f, s, f.ltoken[j], "fn") {
+        j += 1;
+    }
+    j += 1;
+    mut d := 0;
+    while j < hi {
+        if (d == 0) && (code_at(&f, j) == 40) {
+            break;
+        }
+        if nest_open(&f, j) {
+            d += 1;
+        }
+        if nest_close(&f, j) && (d != 0) {
+            d -= 1;
+        }
+        j += 1;
+    }
+    if j >= hi {
+        return false;
+    }
+    close := close_of(&f, j, hi);
+    if (close >= hi) || (j + 1 >= close) {
+        return false;
+    }
+    if (f.nl[f.ltoken[j + 1]] == 0) || (f.nl[f.ltoken[close]] == 0) {
+        return false;
+    }
+    list_at(&mut f, s, lo, hi, indent, j, close);
+    return true;
+}
 fn opens(c: u64) -> bool {
     return (c == 40) || (c == 91) || (c == 123);
 }
@@ -1295,7 +1379,10 @@ fn breakable<a, b>(f: &a F, s: &b [u8], j: u64) -> bool {
         || c == 263
         || c == 264
         || c == 265
-        || c == 266 {
+        || c == 266
+        || c == 275
+        || c == 277
+        || c == 278 {
         return false;
     }
     if unary(&f, s, t) {
@@ -1314,10 +1401,10 @@ fn trailing_ok<a>(f: &a F, lo: u64, hi: u64) -> bool {
     mut commas := 0;
     while j < hi {
         c := code_at(&f, j);
-        if opens(c) {
+        if nest_open(&f, j) {
             d += 1;
         }
-        if shuts(c) {
+        if nest_close(&f, j) {
             if d != 0 {
                 d -= 1;
             }
@@ -1406,10 +1493,10 @@ fn chain_break<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) -> 
     mut dots := 0;
     while j < hi {
         c := code_at(&f, j);
-        if opens(c) {
+        if nest_open(&f, j) {
             d += 1;
         }
-        if shuts(c) {
+        if nest_close(&f, j) {
             if d != 0 {
                 d -= 1;
             }
@@ -1427,10 +1514,10 @@ fn chain_break<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) -> 
     j = lo;
     while j < hi {
         c := code_at(&f, j);
-        if opens(c) {
+        if nest_open(&f, j) {
             d += 1;
         }
-        if shuts(c) {
+        if nest_close(&f, j) {
             if d != 0 {
                 d -= 1;
             }
@@ -1544,10 +1631,10 @@ fn list_at<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64, open: u
     mut m := open + 1;
     while m < close {
         c := code_at(&f, m);
-        if opens(c) {
+        if nest_open(&f, m) {
             d += 1;
         }
-        if shuts(c) {
+        if nest_close(&f, m) {
             if d != 0 {
                 d -= 1;
             }
@@ -1568,22 +1655,29 @@ fn list_at<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64, open: u
     }
     render(&mut f, s, close, hi, indent);
 }
-// Binary operator chain: each operator starts its continuation line.
+// Binary operator chain: the loosest operators outside any bracket, type argument list or closure
+// parameters each start a continuation line, and a piece still too long breaks at its own loosest:
+// `a < n && b == c + 1` splits at `&&` only, keeping the comparison and the sum whole.
 fn op_break<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) -> bool {
     mut d := 0;
     mut j := lo;
     mut count := 0;
+    mut low := 0;
     while j < hi {
         c := code_at(&f, j);
-        if opens(c) {
+        if nest_open(&f, j) {
             d += 1;
         }
-        if shuts(c) {
+        if nest_close(&f, j) {
             if d != 0 {
                 d -= 1;
             }
         }
         if (d == 0) && (lo < j) && breakable(&f, s, j) {
+            p := op_prec(&f, j);
+            if (count == 0) || (p < low) {
+                low = p;
+            }
             count += 1;
         }
         j += 1;
@@ -1597,15 +1691,15 @@ fn op_break<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) -> boo
     mut rest := 0;
     while j < hi {
         c := code_at(&f, j);
-        if opens(c) {
+        if nest_open(&f, j) {
             d += 1;
         }
-        if shuts(c) {
+        if nest_close(&f, j) {
             if d != 0 {
                 d -= 1;
             }
         }
-        if (d == 0) && (lo < j) && breakable(&f, s, j) {
+        if (d == 0) && (lo < j) && breakable(&f, s, j) && (op_prec(&f, j) == low) {
             mut ind := indent;
             if rest != 0 {
                 ind = indent + 1;
@@ -1620,6 +1714,9 @@ fn op_break<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) -> boo
     return true;
 }
 fn render<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) {
+    if kept_parameters(&mut f, s, lo, hi, indent) {
+        return;
+    }
     if indent * 4 + range_width(&f, lo, hi) < 101 || hi - lo < 3 {
         write_range(&mut f, s, lo, hi, indent);
         return;
