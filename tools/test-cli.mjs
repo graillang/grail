@@ -352,7 +352,7 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
 {
   const dir = join(work, 'schedule');
   mkdirSync(join(dir, 'tests'), { recursive: true });
-  writeFileSync(join(dir, 'tests/env.grl'), 'fn main() {\n    s := host::env("GRAIL_TEST_SCHED_SEED");\n    t := host::env("GRAIL_TEST_SCHED_STEPS");\n    println(f"seed={s} steps={t}");\n}\n');
+  writeFileSync(join(dir, 'tests/env.grl'), 'fn main() {\n    s := host::env("GRAIL_TEST_SCHED_SEED");\n    t := host::env("GRAIL_TEST_SCHED_STEPS");\n    println(f"seed={s:?} steps={t:?}");\n}\n');
   writeFileSync(join(dir, 'tests/other.grl'), 'fn main() {}\n');
   const leaked = { ...process.env, GRAIL_TEST_SCHED_SEED: '99', GRAIL_TEST_SCHED_STEPS: '5' };
   const plain = run(['test', '--json', 'tests/env.grl'], dir, true, leaked);

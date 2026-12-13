@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Byte formatting policies:** formatting into text (`f"..."`, `format`, `write_fmt` on a `string`, task messages) refuses a byte argument under plain `{}`; write `{b:x}` (hex), `{b:?}` (printable ASCII, other bytes as `\xNN`) or `{b.to_text_lossy()}`. `{:x}` and `{:?}` work for bytes in every sink, and byte sinks (`u8[]`, `println` to stdout) still take raw bytes. `append_format` is now `write_fmt`.
+
+- **Interpolation is f-strings only:** `println("x is {x}")` and `format("{name}")` no longer read bindings. A plain literal that spells a binding in scope is refused with the f-string spelled out; write `f"x is {x}"`, or pass the value to `{}`.
+
 - **Tuple payloads:** `if let Some((a, b)) = ..` and `while let Some((a, b)) = ..` bind the parts of a tuple payload.
 
 - **Breaking: when a match takes its value.** Constructor arms consume the value once chosen; unbound parts drop at the arm's end. A `_` arm leaves the value with its owner, and a `_` that could reach an unhandled failure or a linear value is refused (E6200/E6202). See [the patterns chapter](book/chapters/enums-and-errors.md#when-a-match-takes-its-value).

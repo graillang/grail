@@ -176,7 +176,7 @@ MODES = {
     'static': ('s: &str = "abc"; total += s.len();', 3),
     'format': ('s := f"id={u}"; total += s[8].u64();', 52.453125),
     'pad': ('s := f"id={u:08}"; total += s[10].u64();', 52.453125),
-    'reuse': ('buf.clear(); buf.append_format("id={}", u); total += buf[8].u64();', 52.453125),
+    'reuse': ('buf.clear(); buf.write_fmt("id={}", u); total += buf[8].u64();', 52.453125),
 }
 BENCH = """
 fn filtered(s: &[u8], key: &[u8]) -> u64? {

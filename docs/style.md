@@ -333,7 +333,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   `v.try_reserve(n)` when running out is a result the caller handles, and `v.push_within(x)` to
   append only within the current capacity (`use vecs;`).
 - **Live.** Reuse buffers in loops (`clear()` keeps capacity) and write into an existing buffer
-  (`out.append_format("{}:{};", a, b)`) instead of building and appending a temporary string.
+  (`out.write_fmt("{}:{};", a, b)`) instead of building and appending a temporary string.
 - **Live.** String and byte literals are static: `s := "x"` is a `&'static str` and allocates
   nothing. A literal becomes an owned `string` only where the declared type asks for one (`string`
   annotation, parameter, return or element type). Write `mut s := "x".to_string()` when you will

@@ -966,7 +966,9 @@ def U02(c):
         c.check(expr, ("fn main(){" + expr + ";}").encode().replace(b"~", b"\xff"), "U02", both=True)
     c.check("bytes", r'fn main(){x:=b"\xff";}')
     c.check("escaped text", r'fn main(){x:="\xff";}', "invalid UTF-8", control=True)
-    c.check("hole", 'fn raw(b:&[u8])->string {return f"{b}";} fn main(){}')
+    # Bytes never become text by accident: a plain hole is refused, a policy is explicit.
+    c.check("hole", 'fn raw(b:&[u8])->string {return f"{b}";} fn main(){}', "bytes are not text: formatting them into text needs a policy")
+    c.check("hole policy", 'fn raw(b:&[u8])->string {return f"{b:?}";} fn main(){}')
 
 
 def U03(c):

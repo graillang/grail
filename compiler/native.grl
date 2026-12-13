@@ -1098,6 +1098,9 @@ struct C {
     // Span of the most recent byte read (`bytes[i]`): an untyped word known to be 0..255.
     byte_start: u64,
     byte_end: u64,
+    // Nonzero while formatting into text (an f-string, `format`, `write_fmt` on a `string`): a byte
+    // argument needs an explicit policy there (`{b:x}`, `{b:?}`), never raw bytes.
+    fmt_text: u64,
     flit_start: u64,
     flit_end: u64,
     flit_tok: u64,
@@ -27309,6 +27312,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         lit_negative: s.lit_negative,
         byte_start: s.byte_start,
         byte_end: s.byte_end,
+        fmt_text: 0,
         flit_start: s.flit_start,
         flit_end: s.flit_end,
         flit_tok: s.flit_tok,
@@ -50500,7 +50504,10 @@ fn print_builtin<a>(c: &a mut C, newline: u64) -> Val {
     }
     // print("x = {}, y = {}", x, y): the literal is split at compile time; {{ and }} are braces. A
     // literal alone takes this path too when it names a capture (`println("x is {x}")`).
-    if (kind(&mut c) == 3) && ((next_kind(&mut c) == 44) || ((next_kind(&mut c) == 41) && names_binding(&mut c, decode_literal(&mut c, c.pos)))) {
+    if (kind(&mut c) == 3) && (next_kind(&mut c) == 41) {
+        refuse_plain_capture(&mut c, decode_literal(&mut c, c.pos));
+    }
+    if (kind(&mut c) == 3) && (next_kind(&mut c) == 44) {
         text := decode_literal(&mut c, c.pos);
         advance(&mut c);
         mut piece := u8[];
@@ -50523,7 +50530,7 @@ fn print_builtin<a>(c: &a mut C, newline: u64) -> Val {
             }
             if (b == 123) && (next == 58) {
                 // {:[fill][<^>][0][width][.precision]} (precision: f64 decimals, rounded half to even like Rust).
-                sp := parse_spec(&mut c, text, i, false);
+                sp := parse_spec(&mut c, text, i);
                 print_raw(&mut c, piece);
                 piece = u8[];
                 end := sp.end;
@@ -50548,12 +50555,7 @@ fn print_builtin<a>(c: &a mut C, newline: u64) -> Val {
             if b == 123 {
                 close := capture_end(text, i + 1);
                 if close != 0 {
-                    print_raw(&mut c, piece);
-                    piece = u8[];
-                    value := format_capture(&mut c, text[i + 1..close]);
-                    print_value(&mut c, value, 0);
-                    i = close + 1;
-                    continue;
+                    plain_capture_fail(&mut c, text[i + 1..close]);
                 }
             }
             if (b == 123) || (b == 125) {
@@ -50588,7 +50590,14 @@ fn format_brace_refuse<a, b>(c: &a mut C, text: &b [u8], at: u64) {
 // expression compiled from a virtual source of its own (virtual_expr), formatted as `format` would
 // (format_arg), or through a spec after the hole's first top-level `:` (format_spec_value). The
 // buffer is checked to be UTF-8 only when a hole may have written bytes that are not text.
+// An f-string builds text: a byte hole needs a policy (format_arg).
 fn fstring_lit<a>(c: &a mut C) -> Val {
+    old := c.fmt_text.replace(1);
+    v := fstring_text(&mut c);
+    c.fmt_text = old;
+    return v;
+}
+fn fstring_text<a>(c: &a mut C) -> Val {
     p := c.pos;
     st := c.toks[p].start;
     en := c.toks[p].end;
@@ -50655,11 +50664,11 @@ fn fstring_lit<a>(c: &a mut C) -> Val {
         }
         format_raw(&mut c, acc, piece);
         piece = u8[];
-        value := virtual_expr(&mut c, "f-string hole", &code, true);
+        value := virtual_expr(&mut c, "f-string hole", &code);
         if colon != 0 {
             mut spec := copy_bytes("{");
             push_bytes(&mut spec, src[colon..stop]);
-            sp := parse_spec(&mut c, &spec, 0, true);
+            sp := parse_spec(&mut c, &spec, 0);
             if sp.end != spec.len() {
                 fail(&mut c, "bad format spec (expected {:[fill][<^>][0][width][.precision][x|X|b|o]})");
             }
@@ -50763,16 +50772,34 @@ fn format_builtin<a>(c: &a mut C) -> Val {
     acc := invoke(&mut c, "rt_new", u64[]);
     // The buffer becomes the string itself; it is checked to be UTF-8 only when an argument may
     // have written bytes that are not.
+    old := c.fmt_text.replace(1);
     raw := format_pieces(&mut c, acc);
+    c.fmt_text = old;
     if raw {
         invoke(&mut c, "rt_utf8", one(acc));
     }
     return own(&mut c, acc, 3);
 }
 // The literal and its arguments up to the closing `)`, appended to the byte buffer `acc`: what
-// `format(...)` builds into a fresh buffer and `out.append_format(...)` into `out`. True when an
+// `format(...)` builds into a fresh buffer and `out.write_fmt(...)` into `out`. True when an
 // argument may have written bytes that are not UTF-8 (a byte vector, a view, a record or vector
 // shown through its fields, a padded spec); numbers, bools, chars and strings never do.
+// Only an f-string reads bindings: a plain literal is the same text wherever it is written. A plain
+// format literal that spells a binding in scope (`println("x is {x}")`) is refused with the fix,
+// rather than printed with its braces; one whose braces name nothing (`println("{json}")`) is text.
+fn refuse_plain_capture<a, b>(c: &a mut C, text: &b [u8]) {
+    if names_binding(&mut c, text) {
+        diag_help(&mut c, "write an f-string, `f\"x is {x}\"`, or pass the value: `println(\"x is {}\", x)`");
+        fail(&mut c, "a plain string does not read bindings: only an f-string interpolates");
+    }
+}
+fn plain_capture_fail<a, b>(c: &a mut C, name: &b [u8]) {
+    mut help := copy_bytes("write an f-string, `f\"...{");
+    push_bytes(&mut help, name);
+    push_bytes(&mut help, "}...\"`, pass the value to a `{}`, or write `{{` for a literal brace");
+    diag_help(&mut c, help);
+    fail(&mut c, "a plain format string does not read bindings: only an f-string interpolates");
+}
 // Whether a lone format literal names a binding in scope (`println("x is {x}")`): then its braces
 // are captures. A literal whose braces name nothing in scope (`println("{json}")`) prints as written.
 fn names_binding<a, b>(c: &a mut C, text: &b [u8]) -> bool {
@@ -50823,15 +50850,7 @@ fn capture_end<a>(text: &a [u8], from: u64) -> u64 {
     }
     return 0;
 }
-// A named capture's value: `name` (or `p.field`) compiled from a virtual source, with the caller's
-// file and position restored afterwards, as a parameter's default is.
-fn format_capture<a, b>(c: &a mut C, name: &b [u8]) -> Val {
-    return virtual_expr(&mut c, "format capture", name, false);
-}
-// `text` compiled as one expression from a virtual source of its own (named `label` in
-// diagnostics), in the caller's scope: a format capture (`any_expr` false: a name or a field path)
-// or an f-string hole (any expression).
-fn virtual_expr<a, b, d>(c: &a mut C, label: &b [u8], text: &d [u8], any_expr: bool) -> Val {
+fn virtual_expr<a, b, d>(c: &a mut C, label: &b [u8], text: &d [u8]) -> Val {
     file := virtual_source(&mut c, label, text);
     saved_file := c.file;
     saved_pos := c.pos;
@@ -50845,11 +50864,8 @@ fn virtual_expr<a, b, d>(c: &a mut C, label: &b [u8], text: &d [u8], any_expr: b
     c.pos = 0;
     v := expr(&mut c, 0);
     if kind(&mut c) != 0 {
-        if any_expr {
-            diag_help(&mut c, "a `:` at the top of a hole starts its format spec (`{x:04}`); parenthesise an expression that holds one");
-            fail(&mut c, "an f-string hole holds one expression");
-        }
-        fail(&mut c, "a named capture in a format string is a name or a field path: `{x}`, `{p.x}`");
+        diag_help(&mut c, "a `:` at the top of a hole starts its format spec (`{x:04}`); parenthesise an expression that holds one");
+        fail(&mut c, "an f-string hole holds one expression");
     }
     load_file(&mut c, saved_file);
     c.file = saved_file;
@@ -50887,7 +50903,7 @@ fn format_pieces<a>(c: &a mut C, acc: u64) -> bool {
             continue;
         }
         if (b == 123) && (next == 58) {
-            sp := parse_spec(&mut c, text, i, false);
+            sp := parse_spec(&mut c, text, i);
             format_raw(&mut c, acc, piece);
             piece = u8[];
             end := sp.end;
@@ -50916,16 +50932,7 @@ fn format_pieces<a>(c: &a mut C, acc: u64) -> bool {
         if b == 123 {
             close := capture_end(text, i + 1);
             if close != 0 {
-                format_raw(&mut c, acc, piece);
-                piece = u8[];
-                input := format_capture(&mut c, text[i + 1..close]);
-                ak := ty_kind(&mut c, input.ty);
-                if !((input.ty == 0) || (ak == 1) || (ak == 4) || (ak == 18) || (ak == 19) || (ak == 21) || (ak == 22)) {
-                    raw = true;
-                }
-                format_arg(&mut c, acc, input);
-                i = close + 1;
-                continue;
+                plain_capture_fail(&mut c, text[i + 1..close]);
             }
         }
         if (b == 123) || (b == 125) {
@@ -51111,7 +51118,26 @@ fn element_code<a>(c: &a mut C, ty: u64) -> u64 {
     }
     return 0;
 }
+// A byte sequence, byte view or `&[u8]` that is not text.
+fn byte_arg<a>(c: &a mut C, ty: u64) -> bool {
+    mut t := ty;
+    if ty_kind(&mut c, t) == 7 {
+        t = ty_arg(&mut c, t);
+    }
+    k := ty_kind(&mut c, t);
+    if k == 3 {
+        return true;
+    }
+    if (k == 5) && !is_str(&mut c, t) {
+        return true;
+    }
+    return (k == 27) && byte_elem(&mut c, ty_arg(&mut c, t));
+}
 fn format_arg<a>(c: &a mut C, acc: u64, input: Val) -> bool {
+    if (c.raw == 0) && (c.fmt_text != 0) && byte_arg(&mut c, input.ty) {
+        diag_help(&mut c, "write `{b:x}` for hex, `{b:?}` for the escaped form, or `{b.to_text_lossy()}`");
+        fail(&mut c, "bytes are not text: formatting them into text needs a policy");
+    }
     original := input.t;
     inty := input.ty;
     value := deref(&mut c, input);
@@ -51183,8 +51209,8 @@ struct FormatSpec {
     radix: u64,
     end: u64
 }
-// {:[fill][<^>][0][width][.precision][x|X|b|o]} ; precision 18446744073709551615 = none.
-fn parse_spec<a, b>(c: &a mut C, text: &b [u8], start: u64, radix_ok: bool) -> FormatSpec {
+// {:[fill][<^>][0][width][.precision][x|X|b|o|?]} ; precision 18446744073709551615 = none.
+fn parse_spec<a, b>(c: &a mut C, text: &b [u8], start: u64) -> FormatSpec {
     mut i := start + 2;
     mut sp := FormatSpec {
         precision: 18446744073709551615,
@@ -51261,20 +51287,17 @@ fn parse_spec<a, b>(c: &a mut C, text: &b [u8], start: u64, radix_ok: bool) -> F
             sp.precision = n;
         }
     }
-    // `{:x}` / `{:X}` / `{:b}` / `{:o}`: an integer in base 16, 2 or 8 (f-strings only; the legacy
-    // `format` placeholders keep their old specs until they go in Phase 4).
-    if radix_ok && (i < text.len()) {
+    // `{:x}` / `{:X}` / `{:b}` / `{:o}`: an integer in base 16, 2 or 8; on bytes `{:x}` is hex and
+    // `{:?}` the escaped form.
+    if i < text.len() {
         t := text[i];
-        if (t == 120) || (t == 88) || (t == 98) || (t == 111) {
+        if (t == 120) || (t == 88) || (t == 98) || (t == 111) || (t == 63) {
             sp.radix = t.u64();
             i += 1;
         }
     }
     if !(i < text.len()) || (text[i] != 125) {
-        if radix_ok {
-            fail(&mut c, "bad format spec (expected {:[fill][<^>][0][width][.precision][x|X|b|o]})");
-        }
-        fail(&mut c, "bad format spec (expected {:[fill][<^>][0][width][.precision]})");
+        fail(&mut c, "bad format spec (expected {:[fill][<^>][0][width][.precision][x|X|b|o|?]})");
     }
     sp.end = i + 1;
     return sp;
@@ -51293,7 +51316,21 @@ fn format_spec_arg<a>(c: &a mut C, acc: u64, sp: FormatSpec) {
 fn format_spec_value<a>(c: &a mut C, acc: u64, sp: FormatSpec, value: Val) {
     tmp := invoke(&mut c, "rt_new", u64[]);
     mut numeric := true;
-    if sp.radix != 0 {
+    if ((sp.radix == 120) || (sp.radix == 63)) && byte_arg(&mut c, value.ty) {
+        // Bytes with a policy: `{:x}` two lowercase hex digits each, `{:?}` printable ASCII as it is
+        // and every other byte as `\xNN` (a quote and a backslash escaped too). Either is valid text.
+        if sp.precision != 18446744073709551615 {
+            fail(&mut c, "{:x} and {:?} on bytes take no precision");
+        }
+        mut f := "rt_fmt_bytes_hex";
+        if sp.radix == 63 {
+            f = "rt_fmt_bytes_escaped";
+        }
+        invoke(&mut c, f.bytes(), two(tmp, deref(&mut c, value).t));
+        numeric = false;
+    } else if sp.radix == 63 {
+        fail(&mut c, "{:?} formats bytes (escaped); text and numbers print with {}");
+    } else if sp.radix != 0 {
         vk := ty_kind(&mut c, value.ty);
         if (sp.precision != 18446744073709551615) || !((value.ty == 0) || (vk == 18)) {
             fail(&mut c, "{:x}, {:X}, {:b} and {:o} need an integer argument (and no precision)");
@@ -51681,14 +51718,13 @@ fn expect_failure<a>(c: &a mut C) {
     // and allocates nothing, so `expect` is as quiet as an index check.
     if (kind(&mut c) == 3) && (next_kind(&mut c) == 41) {
         text := decode_literal(&mut c, c.pos);
-        if !names_binding(&mut c, text) {
-            advance(&mut c);
-            advance(&mut c);
-            ptr := rodata_bytes(&mut c, &text);
-            n := imm(&mut c, text.len());
-            invoke(&mut c, "rt_fail", three(imm(&mut c, 25), ptr, n));
-            return;
-        }
+        refuse_plain_capture(&mut c, text);
+        advance(&mut c);
+        advance(&mut c);
+        ptr := rodata_bytes(&mut c, &text);
+        n := imm(&mut c, text.len());
+        invoke(&mut c, "rt_fail", three(imm(&mut c, 25), ptr, n));
+        return;
     }
     task_fail_message(&mut c, 0);
 }
@@ -51696,6 +51732,9 @@ fn expect_failure<a>(c: &a mut C) {
 fn task_fail_message<a>(c: &a mut C, id: u64) {
     mut msg_slot := 0;
     mut msg_temp := 0;
+    if (kind(&mut c) == 3) && (next_kind(&mut c) == 41) {
+        refuse_plain_capture(&mut c, decode_literal(&mut c, c.pos));
+    }
     if eat(&mut c, ")") {
         mut def := copy_bytes("explicit panic");
         if id == 69 {
@@ -51706,11 +51745,11 @@ fn task_fail_message<a>(c: &a mut C, id: u64) {
         ptr := rodata_bytes(&mut c, &def);
         n := imm(&mut c, def.len());
         msg_slot = invoke(&mut c, "rt_lit", two(ptr, n));
-    } else if (kind(&mut c) == 3)
-        && ((next_kind(&mut c) == 44)
-            || ((next_kind(&mut c) == 41) && names_binding(&mut c, decode_literal(&mut c, c.pos)))) {
+    } else if (kind(&mut c) == 3) && (next_kind(&mut c) == 44) {
         acc := invoke(&mut c, "rt_new", u64[]);
+        old := c.fmt_text.replace(1);
         raw := format_pieces(&mut c, acc);
+        c.fmt_text = old;
         if raw {
             invoke(&mut c, "rt_utf8", one(acc));
         }
@@ -62338,19 +62377,21 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         release_temporary(&mut c, input);
         return own(&mut c, slot, ty);
     }
-    // `out.append_format("{}:{};", a, b)`: `format`'s text written onto the end of `out`, with no
-    // string of its own (Rust's `write!(out, ...)`). Onto a string, only the new tail is checked to
-    // be UTF-8.
-    if same(name, "append_format") {
+    // `out.write_fmt("{}:{};", a, b)`: `format`'s text written onto the end of `out`, with no
+    // string of its own (Rust's `write!(out, ...)`). A `string` is a text sink (a byte argument needs
+    // `{b:x}` or `{b:?}`, and only the new tail is checked to be UTF-8); a `u8[]` takes raw bytes.
+    if same(name, "write_fmt") {
         if (c.raw == 0) && (k != 3) && (k != 4) {
-            fail(&mut c, "append_format requires a string or a byte vector as its destination");
+            fail(&mut c, "write_fmt requires a string or a byte vector as its destination");
         }
         require_write(&mut c, xt);
         mut start := 0;
         if k == 4 {
             start = invoke(&mut c, "rt_len", one(xt));
         }
+        old := c.fmt_text.replace((k == 4).u64());
         raw := format_pieces(&mut c, xt);
+        c.fmt_text = old;
         if (k == 4) && raw {
             invoke(&mut c, "rt_utf8_from", two(xt, start));
         }
@@ -84575,6 +84616,7 @@ pub fn main() -> u64 {
         lit_negative: 0,
         byte_start: 0,
         byte_end: 0,
+        fmt_text: 0,
         flit_start: 0,
         flit_end: 0,
         flit_tok: 0,

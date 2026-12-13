@@ -52,7 +52,7 @@ exact fallback, shared with `json`). `parse_u64` accepts decimal
 digits only and rejects empty input, a stray character and overflow; `parse_i64` also accepts a
 leading `-` and checks the signed range. `value.to_string()`, a method every integer has, is their
 inverse. Building a line from parts needs no library call:
-`format("{} of {}", done, total)` is a builtin and returns a `string`, which is what `println` uses. `out.append_format("{} of {}", done, total)` writes the same text onto the end of a
+`format("{} of {}", done, total)` is a builtin and returns a `string`, which is what `println` uses. `out.write_fmt("{} of {}", done, total)` writes the same text onto the end of a
 `string` or byte vector `out` instead, with no string of its own.
 
 ## Errors

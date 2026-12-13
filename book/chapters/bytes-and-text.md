@@ -83,12 +83,20 @@ copying form for a piece that must outlive it. `part[..1]` is the first byte as 
 
 A loop over the pieces borrows them, whether it is `for part in name.split(' ')` or a loop over a
 bound `&parts`. `parse_f64` reads a decimal number correctly rounded, as Rust's and Go's parsers do,
-and `out.append_format("{}:{};", a, b)` writes `format`'s text onto the end of `out` without making a
+and `out.write_fmt("{}:{};", a, b)` writes `format`'s text onto the end of `out` without making a
 string of its own (Rust's `write!`).
 
-A placeholder may name what it prints: `format("x is {x}")` and `println("{p.name} at {p.x}")` read
-the binding or field path in scope, and `{}` still takes the next argument. A lone `println` literal
-whose braces name nothing in scope prints as written; `{{` and `}}` are braces everywhere.
+Only an f-string reads bindings: `f"x is {x}"` and `f"{p.name} at {p.x}"` interpolate, while a
+plain literal is the same text wherever it appears. In `format`, `println` and `write_fmt`, `{}` takes
+the next argument and `{{`/`}}` are braces. A plain literal whose braces spell a binding in scope
+(`println("x is {x}")`) is refused with the f-string spelled out, so it is never printed with its
+braces by mistake; one whose braces name nothing (`println("{json}")`) is just text.
+
+Text sinks only ever receive text. Formatting into a `string` - an f-string, `format`, or
+`write_fmt` on a `string` - refuses a byte argument under a plain `{}`, because bytes are not text:
+choose `{b:x}` (two hex digits per byte), `{b:?}` (printable ASCII as it is, other bytes as `\xNN`),
+or `{b.to_text_lossy()}`. Byte sinks - `write_fmt` on a `u8[]`, and `println`/`print`, which write
+bytes to standard output - take the raw bytes under `{}`, and `{:x}`/`{:?}` work there too.
 
 **Try it:** print `clean.len()` and `line.len()` to see what `trim` removed.
 
