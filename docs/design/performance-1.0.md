@@ -29,6 +29,7 @@ check.
 | (control) the same round written out in one function with locals | `lib/hash`'s hand-inlined style | 535 M → 435 M (−19%) | 95 M | 105 → 84 ms (same) |
 | Division by a constant without `divq` (dev only) | 2 M digit sums (`n % 10`, `n / 10`) plus `i % 1000`, `bench/micro/const_div.grl` | 376 M → 493 M (more, cheaper instructions) | 297 M (unchanged: LLVM) | 74 → 37 ms / 22 ms |
 | Vectors in SSE registers (dev only) | `bench/simd_dot.grl`, `f32x4` dot of two 4,096-element slices, 2,000 rounds | 140.2 M → 44.0 M (−69%) | 14.6 M (unchanged: LLVM) | 1.39 → 0.39 ns per element / 0.16-0.39 |
+| An f32 result stored with one `movss` (dev only) | `bench/xform_f32.grl`, `x[i] = x[i] * a + y[i]` over one million f32, 2,000 passes | 38.09 G → 30.09 G (−21%) | (LLVM) | |
 
 The idiomatic `checked_*` chain is now *cheaper* than the manual guard it was measured against in
 both profiles: the guard compares against a precomputed limit and then repeats the check `*` and `+`
@@ -145,6 +146,16 @@ jumps are threaded straight to the exit, `jmp .L10; .L9: jmp .L8; .L10:` remains
 no jump names. `skip_dead_runs` deletes the unreachable lines between a `jmp` and its target and the
 jump with them: the dot loop above runs 44.0 M → 41.9 M instructions (2,000 rounds). The `bench/`
 programs, whose hot loops test one condition, are unchanged.
+
+### f32 element stores in development builds
+
+`x[i] = x[i] * a + y[i]` on f32 stored its result as `movd %xmm0,%eax; movq %rax,%r13; movq
+%r13,%rax; movl %eax,(%rbx,%rsi,4)`: the value parked in a slot while the element's address was
+checked, and the slot later given a register. `copy_backs` drops the second move of such a pair
+(it copies a register onto its own value), and the store fold that makes `movd`..`movl` one `movss`
+now also takes the element address `desc_regs` folded into the store. The loop body goes from 17
+instructions to 14, `bench/xform_f32.grl` from 38.09 G to 30.09 G instructions; f64 code is
+unchanged.
 
 ### Float comparisons and conversions in release builds without LTO (Mothership's render)
 

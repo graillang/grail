@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Faster development builds:** an f32 value stored into a slice element is one `movss` instead of a round trip through a general register (`bench/xform_f32.grl` runs 21% fewer instructions).
+
 - **Iterator chains allocate nothing:** `v.iter().map(..).filter(..).fold(..)` no longer boxes a closure per pipeline. The adapters' `fold`s borrow the callbacks they hand down, so `@no_alloc` accepts the chain, and a release build makes it one loop (bench/micro adapter_chain: 320 M → 259 M instructions; a hand-written loop is 157 M). [Numbers](docs/design/performance-1.0.md).
 
 - **Fix (development builds):** `a / b` and `a % b` of the same operands with a constant `b` (after inlining) gave a wrong quotient and divided by a stale register; the constant-division rewrite now leaves the divisor where the next division reads it.

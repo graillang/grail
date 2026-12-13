@@ -3130,6 +3130,7 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
     // which whole-body liveness (xmm_dead_flow, recomputed after an edit at most 32 times) can tell.
     mut flows := xflow_new(32);
     loop_consts(&mut o, s, last, &mut cpre, &mut cline, &mut cval, &mut flows);
+    copy_backs(&mut o, last);
     dead_defs(&mut o, s, first, last);
     xmm_loads(&mut o, s, last);
     xmm_stores(&mut o, s, last);
@@ -7045,7 +7046,12 @@ fn xmm_stores<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) {
             j = next_live(&o, j, last);
             steps += 1;
         }
-        if (j >= last) || (o.op[j] != 98) || (o.k0[j] != 6) || (o.k1[j] != 4) {
+        // The destination as parsed, or the element address desc_regs folded into it (kind 5, with
+        // its registers in m1).
+        if (j >= last) || (o.op[j] != 98) || (o.k0[j] != 6) || ((o.k1[j] != 4) && (o.k1[j] != 5)) {
+            continue;
+        }
+        if (o.k1[j] == 5) && (o.m1[j] == 0) {
             continue;
         }
         if !ir::same_range(s, o.s0[j], o.e0[j], "%eax") {
@@ -8755,6 +8761,24 @@ fn skip_dead_runs<a>(o: &a mut ir::Body, last: u64) {
             kill(&mut o, i);
         }
     }
+}
+// `movq %A,%B` then, with nothing between, `movq %B,%A`: the second move copies %A onto itself. The
+// pair is what a value parked in a slot leaves once the slot has a register (`movq %rax,%r13;
+// movq %r13,%rax` around an f32 result on its way to a store), and it hides the `movd`..`movl` pair
+// xmm_stores folds into one `movss`.
+fn copy_backs<a>(o: &a mut ir::Body, last: u64) -> bool {
+    mut changed := false;
+    for i in last {
+        if (o.del[i] != 0) || (o.op[i] != 1) || (o.k0[i] != 1) || (o.k1[i] != 1) || (o.v0[i] == o.v1[i]) {
+            continue;
+        }
+        j := next_live(&o, i, last);
+        if (j < last) && (o.op[j] == 1) && (o.k0[j] == 1) && (o.k1[j] == 1) && (o.v0[j] == o.v1[i]) && (o.v1[j] == o.v0[i]) && (o.tr[j] == 0) {
+            kill(&mut o, j);
+            changed = true;
+        }
+    }
+    changed
 }
 fn all_regs_mask() -> u64 {
     return 65535;
