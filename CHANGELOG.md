@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fix (close):** closing an `fs::File`, a `socket` or `net` handle or a `tls::TlsStream` reports a failed close(2) (for example EBADF) instead of answering success. The runtime's close answers the errno itself, and these modules read it as a negated one. Other host answers go through the new `io::errno_of(answer)`.
+
 - **Float bit names:** the standard library, tests and book use `to_bits()` (exact) and `canonical_bits()` (one NaN) on floats. The older float `bits()`/`exact_bits()` spellings remain only until the next bootstrap reseed.
 
 - **Breaking: closures borrow what they capture.** A closure reads a captured binding through a shared borrow and writes it through an exclusive one, so `|| { n += 1 }` changes the caller's `n`, and the loans end at the closure's last use. A closure that outlives its captures - returned, stored, sent to a thread or a pool job - lists them: `[copy n, move data] || ..`; the error names the borrow and spells the list (`write [copy n] here`). A local function takes a list too: `[copy k] fn tri(n: u64) -> u64 { .. }`. `thread_spawn_raw` refuses a closure that borrows a local (the compiler's own worker spawn borrowed a loop-reused local). `grail fmt` never breaks a line inside a capture list. [Book](book/chapters/closures.md).

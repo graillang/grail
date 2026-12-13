@@ -44,6 +44,13 @@ impl Error {
 fn failed(path: &[u8], code: u64) -> Error {
     Error { path: path.copy(), kind: io::from_errno(code) }
 }
+// The descriptor a host open answered, or the failure it carries.
+fn opened(path: &[u8], answer: u64) -> Error!u64 {
+    if let Some(code) = io::errno_of(answer) {
+        return failed(path, code);
+    }
+    answer
+}
 // An empty read or a short write in a task whose scopes stopped the wait (a pipe, a FIFO): Cancelled
 // or TimedOut, never end of file or ShortWrite. A regular file never waits.
 fn stopped(path: &[u8]) -> Error? {
@@ -561,10 +568,7 @@ fn without_separator(name: &[u8]) -> u8[] {
 
 // Every byte of the file at `path`.
 pub fn read(path: &[u8]) -> Error!u8[] {
-    fd := host::open(path, 0);
-    if fd > 9223372036854775807 {
-        return failed(path, 0.wrap_sub(fd));
-    }
+    fd := opened(path, host::open(path, 0))?;
     mut out := u8[];
     loop {
         chunk := host::read_fd(fd, 65536);
@@ -615,11 +619,8 @@ fn temporary_name(path: &[u8]) -> u8[] {
 
 // `path` created for writing; `AlreadyExists` when anything is there (O_EXCL).
 fn create_new(path: &[u8]) -> Error!File {
-    fd := host::open(path, 3);
-    if fd > 9223372036854775807 {
-        return failed(path, 0.wrap_sub(fd));
-    }
-    File { fd: fd, path: path.copy() }
+    fd := opened(path, host::open(path, 3))?;
+    File { fd, path: path.copy() }
 }
 
 // Syncs the directory holding `target`, which is what makes a rename into it durable. A file system
@@ -693,19 +694,13 @@ pub struct File: linear {
 
 // `path` opened for reading.
 pub fn open(path: &[u8]) -> Error!File {
-    fd := host::open(path, 0);
-    if fd > 9223372036854775807 {
-        return failed(path, 0.wrap_sub(fd));
-    }
-    File { fd: fd, path: path.copy() }
+    fd := opened(path, host::open(path, 0))?;
+    File { fd, path: path.copy() }
 }
 // `path` opened for writing, created when missing and truncated when present.
 pub fn create(path: &[u8]) -> Error!File {
-    fd := host::open(path, 1);
-    if fd > 9223372036854775807 {
-        return failed(path, 0.wrap_sub(fd));
-    }
-    File { fd: fd, path: path.copy() }
+    fd := opened(path, host::open(path, 1))?;
+    File { fd, path: path.copy() }
 }
 
 impl File {
@@ -804,11 +799,12 @@ impl File {
     pub fn close(self) -> Error!() {
         match self {
             File { fd, path } => {
+                // close answers the errno itself, 0 when it succeeded.
                 code := host::close(fd);
-                if code > 9223372036854775807 {
-                    return failed(path[..], 0.wrap_sub(code));
+                if code != 0 {
+                    return failed(path[..], code);
                 }
-                return ();
+                ()
             }
         }
     }
@@ -869,10 +865,7 @@ fn names_of(path: &[u8]) -> Error!u8[][] {
         return failed(path, 20);
     }
     if !is_windows() {
-        fd := host::open(path, 0);
-        if fd > 9223372036854775807 {
-            return failed(path, 0.wrap_sub(fd));
-        }
+        fd := opened(path, host::open(path, 0))?;
         host::close(fd);
     }
     raw := host::list_dir(path);
