@@ -10205,15 +10205,17 @@ fn drop_taken<a>(c: &a mut C, ty: u64) -> u64 {
 }
 
 fn drop_name<a>(c: &a mut C, ty: u64) {
-    // Named as a dropper, a framed record is always a holder's box (a dyn cell, a task result): freed,
-    // after its owners are dropped in place (the boxed helper) when it has any.
-    if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
-        push_bytes(&mut c.out, "rt_free");
-        return;
-    }
-    name := drop_ref_name(&mut c, ty);
+    name := dropper_symbol(&mut c, ty);
     push_bytes(&mut c.out, name);
     return;
+}
+// Named as a dropper, a framed record is always a holder's box (a dyn cell, a task result): freed,
+// after its owners are dropped in place (the boxed helper) when it has any.
+fn dropper_symbol<a>(c: &a mut C, ty: u64) -> u8[] {
+    if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
+        return copy_bytes("rt_free");
+    }
+    return drop_ref_name(&mut c, ty);
 }
 // A drop helper's name, and the request for its body: naming one is what makes the drop walk emit it.
 // Every naming goes through here, and a unit records each one (fn_reg_drop): a replayed body names
@@ -15752,6 +15754,10 @@ const FX_EDGE_INVOKE: u64 = 34359738368;
 const FX_EDGE_LOCK: u64 = 68719476736;
 // An unknown edge (a call through a bounded callable) that cannot suspend its task.
 const FX_EDGE_NO_SUSPEND: u64 = 137438953472;
+// A runtime call whose one call it cannot name is the element dropper it is handed (`truncate`,
+// `clear`): the dropper is this body's own edge, recorded just before, so the runtime call itself
+// charges nothing (fx_drop_dispatch).
+const FX_EDGE_DROPS: u64 = 274877906944;
 // Invocation bits moved to the cleanup positions, so both bounds share one edge encoding.
 fn invoke_as_drop(bits: u64) -> u64 {
     return (bits & CALL_BOUNDS) >> 8;
@@ -39476,7 +39482,7 @@ fn fx_callee_panic<a>(c: &a C, k: u64) -> u64 {
 // (rt_suspend, thread word 120), and a blocking handoff keeps the task here. An unresolved
 // call is unknown unless it is one of the trusted runtime's assembly stubs.
 fn fx_suspends<a>(c: &a C, edge: u64) -> bool {
-    if (c.fx_edge_kind[edge] & 128) != 0 {
+    if (c.fx_edge_kind[edge] & (128 + FX_EDGE_DROPS)) != 0 {
         return false;
     }
     to := c.fx_edge_to[edge];
@@ -39710,6 +39716,11 @@ fn fx_solve<a>(c: &a mut C) {
         from := c.fx_edge_from[e];
         to := c.fx_edge_to[e];
         kind := c.fx_edge_kind[e];
+        if (kind & FX_EDGE_DROPS) != 0 {
+            // Its dropper is the edge before it; the runtime loop around it is value storage.
+            c.fx_edge_kind[e] = kind | 256;
+            continue;
+        }
         mut a := 0;
         mut p := 0;
         mut bl := 0;
@@ -39790,7 +39801,7 @@ fn fx_solve<a>(c: &a mut C) {
     mut into := u64[0; start[n] + 1];
     for e in c.fx_edge_from.len() {
         to := c.fx_edge_to[e];
-        if (to != 0) && (c.fx_body[to - 1] != 0) {
+        if (to != 0) && (c.fx_body[to - 1] != 0) && ((c.fx_edge_kind[e] & FX_EDGE_DROPS) == 0) {
             into[start[to - 1] + fill[to - 1]] = e;
             fill[to - 1] = fill[to - 1] + 1;
         }
@@ -39842,6 +39853,9 @@ fn fx_solve<a>(c: &a mut C) {
         from := c.fx_edge_from[e];
         to := c.fx_edge_to[e];
         kind := c.fx_edge_kind[e];
+        if (kind & FX_EDGE_DROPS) != 0 {
+            continue;
+        }
         mut a := 0;
         mut p := 0;
         mut bl := 0;
@@ -53197,6 +53211,21 @@ fn fx_parallel_dispatch<a, b>(c: &a mut C, fty: u64, name: &b [u8], args: u64[])
     }
     return slot;
 }
+// A runtime call that drops elements through the dropper it is handed (FX_EDGE_DROPS): the dropper
+// is recorded as this body's own call, so a lock_with callback that shortens a vector of records is
+// judged by what their drops do, not refused for the runtime's call through a value.
+fn fx_drop_dispatch<a, b, d>(c: &a mut C, dropper: &b [u8], name: &d [u8], args: u64[]) -> u64 {
+    if dropper.len() == 0 {
+        return invoke(&mut c, name, args);
+    }
+    fx_edge(&mut c, dropper, 0);
+    dispatch := c.fx_edge_kind.len();
+    slot := invoke(&mut c, name, args);
+    if dispatch < c.fx_edge_kind.len() {
+        c.fx_edge_kind[dispatch] = c.fx_edge_kind[dispatch] | FX_EDGE_DROPS;
+    }
+    return slot;
+}
 // `xs.par_split(chunks, f)` over `&mut [T]`: the exclusive-slice shape of the pool, and the one
 // Abundance's geometry work wants. The caller's slice is split by the runtime into `chunks`
 // contiguous, disjoint regions and each job receives `&mut [T]` over its own; the descriptors address
@@ -62981,22 +63010,25 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
                 return val(imm(&mut c, 0), 1);
             }
             mut dropper := imm(&mut c, 0);
+            mut dropper_sym := u8[];
             // A word element's dropper (an inline element is dropped in place below).
             if needs_drop(&mut c, elem) && (width == 0) {
+                dropper_sym = dropper_symbol(&mut c, elem);
                 o(&mut c, "leaq ");
-                drop_name(&mut c, elem);
+                push_bytes(&mut c.out, dropper_sym);
                 o(&mut c, "(%rip),%rax\n");
                 dropper = save(&mut c);
             }
             if (width != 0) && frame_drops(&mut c, elem) {
                 // Inline elements that own something are dropped in place as they go.
+                inplace_sym := drop_in_place_ref(&mut c, elem);
                 o(&mut c, "leaq ");
-                push_bytes(&mut c.out, drop_in_place_ref(&mut c, elem));
+                push_bytes(&mut c.out, inplace_sym);
                 o(&mut c, "(%rip),%rax\n");
                 inplace := save(&mut c);
                 mut args := three(xt, keep, imm(&mut c, width));
                 args.push(inplace);
-                invoke(&mut c, "rt_vec_truncatew", args);
+                fx_drop_dispatch(&mut c, inplace_sym, "rt_vec_truncatew", args);
                 return val(imm(&mut c, 0), 1);
             }
             if (code != 0) || (width != 0) || !needs_drop(&mut c, elem) {
@@ -63004,7 +63036,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
                 invoke(&mut c, "rt_vec_truncate4", two(xt, keep));
                 return val(imm(&mut c, 0), 1);
             }
-            invoke(&mut c, "rt_vec_truncate", three(xt, keep, dropper));
+            fx_drop_dispatch(&mut c, dropper_sym, "rt_vec_truncate", three(xt, keep, dropper));
             return val(imm(&mut c, 0), 1);
         }
         if same(name, "remove") {

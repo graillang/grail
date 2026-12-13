@@ -8,6 +8,8 @@
 
 - **Faster development builds:** division and remainder by a constant (`n / 10`, `n % 1000`) compile to a multiply-high and shifts instead of `divq`; a digit-sum loop runs in half the time. [Numbers](docs/design/performance-1.0.md).
 
+- **Fix (lock callbacks):** `truncate` and `clear` of a vector whose elements have drop glue (records owning vectors, strings, nested vectors) inside a `lock_with` or `sync::lock_all` callback are no longer refused with "may block: ... -> rt_vec_truncatew". The element drop the runtime loop calls is now followed like any other call, so the callback is judged by what the drops do; a `Drop` that can block is still refused, with the chain through it.
+
 - **Fix (containment):** a task, thread or pool job that fails inside `lock_with` while one of its own forks or task scope children waits for the same mutex no longer hangs. The failure poisons the mutex and wakes its waiters before it waits for those children, so they fail with "mutex poisoned" instead of waiting for the lock; the lock is still released only after the children are done. [Concurrency](book/chapters/concurrency.md#a-failed-task-is-a-value)
 
 - **Ranges over every integer type:** `for i in 0..n` with `n: i64` (or any sized integer), `for j in -2..2i32` and `for i in n` with a signed `n` now count in that type. A literal end is checked against the other end's type.

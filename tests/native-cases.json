@@ -25551,5 +25551,28 @@
     "stderr": [
       "note: "
     ]
+  },
+  {
+    "name": "lock-callback-truncate-drops-only-memory",
+    "note": "G4 precision: truncate, clear and plain drops of vectors whose elements have drop glue (inline records, strings, vectors of vectors) inside lock_with and sync::lock_all callbacks. The runtime's truncate loop calls the element dropper it is handed; the dropper is now recorded as the callback's own call, so the drops are judged by what they do (free memory) instead of being refused as a call through a value (\"may block: shrink -> rt_vec_truncatew\").",
+    "source": "use sync;\n// Shortening or replacing a vector whose elements have drop glue inside a lock callback: the drops\n// only free memory, so the callback cannot block and is accepted - through truncate's and clear's\n// runtime loop (which calls the element dropper it is handed), and through an ordinary drop.\nstruct Item {\n    data: f64[] = []\n}\nstruct Box {\n    items: Item[] = [],\n    names: string[] = [],\n    rows: u64[][] = []\n}\nfn shrink(b: &mut Box, n: u64) -> u64 {\n    b.items.truncate(n);\n    b.names.truncate(n);\n    b.rows.truncate(n);\n    b.items.len() + b.names.len() + b.rows.len()\n}\nfn empty(b: &mut Box, n: u64) -> u64 {\n    b.items.clear();\n    b.names.clear();\n    b.rows.clear();\n    b.items.len() + n\n}\nfn replace(b: &mut Box, n: u64) -> u64 {\n    b.items = Item[Item { data: f64[1.0, 2.0] }];\n    scratch := Item[Item { .. }, Item { .. }];\n    b.items.len() + scratch.len() + n\n}\nfn both(a: &mut Box, b: &mut Box, n: u64) -> u64 {\n    a.items.truncate(n);\n    b.names.clear();\n    a.items.len() + b.names.len()\n}\nfn fill() -> Box {\n    Box {\n        items: Item[Item { data: f64[1.0] }, Item { .. }, Item { .. }],\n        names: string[\"a\", \"b\", \"c\"],\n        rows: u64[][u64[1], u64[2, 3], u64[]]\n    }\n}\nfn main() {\n    m := Mutex::new(fill());\n    println(m.lock_with(1, shrink));\n    println(m.lock_with(0, empty));\n    println(m.lock_with(0, replace));\n    other := Mutex::new(fill());\n    println(sync::lock_all(&m, &other, 0, both));\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/core.grl",
+      "lib/time.grl"
+    ],
+    "stdout": "3\n0\n3\n0\n"
+  },
+  {
+    "name": "lock-callback-truncate-blocking-drop-refused",
+    "note": "The control: an element whose Drop sleeps makes the same truncate a blocking callback, and the chain goes through the drop the runtime's truncate loop calls.",
+    "source": "use sync;\nuse host;\n// The same truncate refused when an element's drop can block: the chain goes through the drop the\n// runtime's truncate loop calls.\nstruct Slow {\n    n: u64\n}\nimpl Drop for Slow {\n    fn drop(&mut self) {\n        host::sleep_ms(1);\n    }\n}\nstruct Box {\n    items: Slow[] = []\n}\nfn shrink(b: &mut Box, n: u64) -> u64 {\n    b.items.truncate(n);\n    b.items.len()\n}\nfn main() {\n    m := Mutex::new(Box { items: Slow[Slow { n: 1 }, Slow { n: 2 }] });\n    println(m.lock_with(1, shrink));\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/core.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "may block: shrink -> drop glue for `main::Slow` -> drop -> f_host_sleep_ms"
   }
 ]
