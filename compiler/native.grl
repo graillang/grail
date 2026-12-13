@@ -873,6 +873,7 @@ struct C {
     // 2 means C-callable with the given unmangled symbol.
     pending_ext: u64,
     pending_symbol: u8[],
+    pending_publish: bool,
     // Slot holding the host TLS base inside an exported function's body, or 0.
     export_tls: u64,
     export_adopt: u64,
@@ -23935,6 +23936,9 @@ fn ffi_prototype<a>(c: &a mut C, index: u64) {
         if c.funcs[i].ext == 0 || !same(c.funcs[i].symbol, name) {
             continue;
         }
+        if c.funcs[i].ext == 2 && c.funcs[index].ext == 2 {
+            fail(&mut c, "duplicate C symbol definition");
+        }
         a := c.funcs[i].first;
         b := c.funcs[index].first;
         count := c.funcs[index].count;
@@ -24178,6 +24182,10 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
         // `extern "C" fn name(...) -> R { ... }` defines a Grail function that C can
         // call: it is emitted with the stated (unmangled) symbol and its signature
         // must sit inside the C ABI slice. The normal function parser emits the body.
+        c.pending_publish = public != 0 && symbol.len() != 0;
+        if c.lib_mode != 0 && c.pending_publish && !versioned_c_name(symbol) {
+            fail_at(&mut c, position, "C library exports need a non-reserved explicit name ending in _vN, for example `step_v1`");
+        }
         mut exported := symbol;
         if exported.len() == 0 {
             exported = name.copy();
@@ -24188,6 +24196,7 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
         func(&mut c, pass, public);
         c.pending_ext = 0;
         c.pending_symbol = u8[];
+        c.pending_publish = false;
         return;
     }
     if pass != 2 {
@@ -26140,6 +26149,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         lib_rank: copy_names(&s.lib_rank),
         pending_ext: s.pending_ext,
         pending_symbol: u8[],
+        pending_publish: false,
         export_tls: s.export_tls,
         export_adopt: s.export_adopt,
         export_pin: s.export_pin,
@@ -27820,6 +27830,9 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     c.body_module = asker;
     export := c.pending_ext;
     export_symbol := c.pending_symbol.copy();
+    // A library publishes only its explicit versioned list; an executable keeps every callback
+    // visible to its own loader (dlsym of a callback in the main program).
+    publish := c.pending_publish || (c.lib_mode == 0);
     if c.current_impl != 0 {
         m = private_module(".impl_", c.current_impl);
     }
@@ -28439,7 +28452,9 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         // `<symbol>_grail_body`, entered with C's registers untouched - and unpins. Only a thread
         // C created (no record yet) takes the framed path that adopts one around the call.
         push_bytes(&mut body_symbol, "_grail_body");
-        record_c_export(&mut c, export_symbol);
+        if publish {
+            record_c_export(&mut c, export_symbol);
+        }
         if (exported(&mut c, name) != 0) || (c.pic != 0) || (c.lib_mode != 0) || own_object(&c) {
             o(&mut c, ".globl ");
             o(&mut c, export_symbol);
@@ -28448,7 +28463,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         callback_thunk(&mut c, export_symbol, body_symbol);
         c.cb_thunked = 1;
     } else {
-        if export == 2 {
+        if export == 2 && publish {
             record_c_export(&mut c, export_symbol);
         }
         if (exported(&mut c, name) != 0) || ((export == 2) && ((c.pic != 0) || (c.lib_mode != 0))) {
@@ -72447,6 +72462,26 @@ fn push_bytes<a, b>(out: &a mut u8[], s: &b [u8]) {
     out.append(s);
     return;
 }
+// The list is written in source: only `pub extern "C" as "api_v1" fn ... { ... }`.
+// A private callback still has a linkable address. It never enters the library export list.
+fn versioned_c_name<a>(name: &a [u8]) -> bool {
+    if name.len() < 4 || starts_with(name, "rt_") || starts_with(name, "f_") || starts_with(name, "grail_") {
+        return false;
+    }
+    mut suffix := 0;
+    for i in name.len() {
+        ch := name[i];
+        if 48 <= ch && ch <= 57 && i != 0 {
+            continue;
+        }
+        if !((65 <= ch && ch <= 90) || (97 <= ch && ch <= 122) || (ch == 95 && i != 0)) {
+            return false;
+        }
+        suffix = i;
+    }
+    return 1 < suffix && name[suffix - 1] == 95 && name[suffix] == 118
+        && suffix + 1 < name.len() && name[suffix + 1] != 48;
+}
 fn record_c_export<a, b>(c: &a mut C, sym: &b [u8]) {
     fn_use(&mut c, FN_LINK);
     for i in c.c_exports.len() {
@@ -79268,6 +79303,7 @@ pub fn main() -> u64 {
         lib_rank: u8[][],
         pending_ext: 0,
         pending_symbol: u8[],
+        pending_publish: false,
         export_tls: 0,
         export_adopt: 0,
         export_pin: 0,

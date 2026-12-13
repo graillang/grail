@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **C library exports:** `--shared` and `--staticlib` export only `pub extern "C" as "name_vN"` definitions. Private callbacks and unversioned C definitions stay local, and duplicate C definitions are errors.
+
 - **Bindgen contracts:** `--contracts FILE` generates checked safe wrappers for byte extents, C strings, status codes, owned handles and same-thread drained registrations. Unsupported or mismatched contracts publish no binding.
 
 - **Build cache:** An editor that saves by writing a temporary file and renaming it changes the directory timestamp. The module set is now resolved again only when a directory's list of names or a file's `module`/`use` lines change. A body edit saved this way no longer starts the compiler just to resolve modules.

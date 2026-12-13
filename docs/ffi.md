@@ -904,6 +904,21 @@ running callback and that none starts afterwards. The token holds a raw pointer,
 thread. Registrations from other threads, other callback
 shapes and every other lifetime are refused, so those functions remain raw and `unsafe`.
 
+## Exporting C functions from a library
+
+`--shared` and `--staticlib` export only an explicit, versioned C name:
+
+```grail
+pub extern "C" as "step_v1" fn step(state: &mut State) -> i32 { ... }
+```
+
+The name must end in `_vN` (N starts at 1) and cannot use the reserved `rt_`, `f_` or `grail_`
+prefixes. A `pub extern "C" fn` without `as`, a non-public callback and ordinary Grail functions stay
+local, although a private callback still has an address that can be passed to C. Two definitions of one
+C symbol are an error. The export list governs both the shared object's version script and the
+static archive's global symbols; `tools/test-lib-export.mjs` checks the actual sets with `nm`.
+To change an exported prototype, add `step_v2` rather than editing `step_v1`.
+
 ## Limits
 
 Not implemented yet, and each rejected rather than approximated:

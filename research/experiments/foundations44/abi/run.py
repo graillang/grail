@@ -173,12 +173,13 @@ def libraries(d, release):
             if nm:
                 flags = '-Dg' if ext == 'so' else '-g'
                 syms = run(d, 'nm', flags, '--defined-only', name)
+                # ABI2, fixed: only the explicit versioned name is published.
                 assert {s.split()[-1] for s in syms.splitlines() if len(s.split()) >= 3} == {
-                    'step_v1', 'private_cb'}, syms[:500]
+                    'step_v1'}, syms[:500]
             if ext == 'so':
                 providers.append(name)
     if nm:
-        print('defined globals: step_v1 + private_cb (non-pub)')
+        print('defined globals: step_v1 only (private_cb stays local)')
     if have('rustc'):
         (d/'plug.rs').write_text('#[no_mangle] pub extern "C" fn step_v1(x:u64)->u64{x+1}')
         run(d, 'rustc', '--crate-type=cdylib', 'plug.rs', '-o', 'rust.so')
