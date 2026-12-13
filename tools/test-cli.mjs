@@ -109,6 +109,17 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks++;
 }
 
+// A closure with a block body inside a record literal keeps its lines (it was flattened, arms and
+// all, onto the literal's line), an impl's owner type stays a separate word (`impl<T> [T]`), and a
+// long signature breaks at its parameters, not inside a callable bound.
+{
+  const blocks = join(work, 'closure-blocks.grl');
+  writeFileSync(blocks, "pub struct Iter<T> {\n    pub step: FnMut() -> T?\n}\nimpl<T> Iter<T> {\n    pub fn next(&mut self) -> T? {\n        return (self.step)();\n    }\n    pub fn map<U>(self, f: FnMut<Owned>(T) -> U) -> Iter<U> {\n        mut src := self;\n        mut g := f;\n        return Iter { step: || -> U? {\n            match src.next() {\n                Some(x) => {\n                    return Some(g(x));\n                },\n                None => {\n                    return None;\n                }\n            }\n        } };\n    }\n    pub fn filter<a>(self, keep: FnMut<Owned>((&a T)) -> bool) -> Iter<T> {\n        mut src := self;\n        mut k := keep;\n        return Iter { step: || -> T? {\n            while let Some(x) = src.next() {\n                if k(&x) {\n                    return Some(x);\n                }\n            }\n            return None;\n        } };\n    }\n}\nimpl<T> [T] {\n    pub fn second(&self) -> u64 {\n        return 2;\n    }\n}\nfn filter_step<b, d, T, A, K: FnMut((&T)) -> bool, H: FnMut(A, T) -> A>(\n    keep: &b mut K,\n    step: &d mut H,\n    acc: A,\n    x: T\n) -> A {\n    if keep(&x) {\n        return step(acc, x);\n    }\n    return acc;\n}\n");
+  run(['fmt', blocks]);
+  assert.equal(readFileSync(blocks, 'utf8'), "pub struct Iter<T> {\n    pub step: FnMut() -> T?\n}\nimpl<T> Iter<T> {\n    pub fn next(&mut self) -> T? {\n        return (self.step)();\n    }\n    pub fn map<U>(self, f: FnMut<Owned>(T) -> U) -> Iter<U> {\n        mut src := self;\n        mut g := f;\n        return Iter { step: || -> U? {\n            match src.next() {\n                Some(x) => {\n                    return Some(g(x));\n                },\n                None => {\n                    return None;\n                }\n            }\n        } };\n    }\n    pub fn filter<a>(self, keep: FnMut<Owned>((&a T)) -> bool) -> Iter<T> {\n        mut src := self;\n        mut k := keep;\n        return Iter { step: || -> T? {\n            while let Some(x) = src.next() {\n                if k(&x) {\n                    return Some(x);\n                }\n            }\n            return None;\n        } };\n    }\n}\nimpl<T> [T] {\n    pub fn second(&self) -> u64 {\n        return 2;\n    }\n}\nfn filter_step<b, d, T, A, K: FnMut((&T)) -> bool, H: FnMut(A, T) -> A>(\n    keep: &b mut K,\n    step: &d mut H,\n    acc: A,\n    x: T\n) -> A {\n    if keep(&x) {\n        return step(acc, x);\n    }\n    return acc;\n}\n", 'fmt keeps block closures, impl owners and bounds');
+  checks++;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])

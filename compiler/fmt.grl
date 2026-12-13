@@ -864,6 +864,10 @@ fn space<a, b>(f: &a F, s: &b [u8], p: u64, i: u64, inline: u64) -> bool {
         if pc == 60 {
             return false;
         }
+        // `impl<T> [T]`: the owner type after an impl's own parameters is a separate word.
+        if (pc == 62) && impl_parameters_close(&f, s, p) {
+            return true;
+        }
         if k == 4 {
             if !(c == 40 || c == 91 || c == 260 || c == 46 || c == 123) {
                 return true;
@@ -937,6 +941,46 @@ fn emit<a>(f: &a mut F, i: u64, sp: u64) {
 }
 // Context kinds: 1 block, 2 declaration (one item per line), 3 match, 4 inline literal, 5 paren, 6 bracket.
 // Whether the braces opening at `open` hold a `;` of their own (not one in a nested bracket).
+// Whether the `{` at `i` opens a closure's body: right after its parameters (`|x|`, `||`), or
+// after its result type (`|| -> (u64, T)? {`).
+fn closure_body<a, b>(f: &a F, s: &b [u8], i: u64) -> bool {
+    mut j := i;
+    mut d := 0;
+    while j > 0 {
+        j -= 1;
+        if f.kind[j] != 4 {
+            continue;
+        }
+        c := f.code[j];
+        if ((c == 124) && (f.generic[j] == 3)) || ((c == 274) && prefix_position(&f, s, j)) {
+            return true;
+        }
+        if (c == 41) || (c == 93) || ((c == 62) && (f.generic[j] == 1)) {
+            d += 1;
+            continue;
+        }
+        if (c == 40) || (c == 91) || ((c == 60) && (f.generic[j] == 1)) {
+            if d == 0 {
+                return false;
+            }
+            d -= 1;
+            continue;
+        }
+        if (d == 0) && !((c == 256) || (c == 63) || (c == 33) || (c == 38) || (c == 260) || (c == 42)) {
+            return false;
+        }
+    }
+    return false;
+}
+// A body that opens with a control construct (`match`, `if`, a loop) holds blocks of its own, so it
+// is laid out as a block even without a `;` - flattened, its arms would run together on one line.
+fn control_body<a, b>(f: &a F, s: &b [u8], open: u64) -> bool {
+    j := open + 1;
+    if j >= f.kind.len() {
+        return false;
+    }
+    return is(&f, s, j, "match") || is(&f, s, j, "if") || is(&f, s, j, "while") || is(&f, s, j, "for") || is(&f, s, j, "loop");
+}
 fn holds_statements<a>(f: &a F, open: u64) -> bool {
     n := f.kind.len();
     mut depth := 0;
@@ -1115,7 +1159,7 @@ fn layout<a, b>(f: &a mut F, s: &b [u8]) {
             }
             // A brace that holds statements is a block wherever it is written - a closure's body in an
             // argument, an arm of an `if` expression, a block expression - so it gets a line each.
-            if (kind == 4) && holds_statements(&f, i) {
+            if (kind == 4) && (holds_statements(&f, i) || (closure_body(&f, s, i) && control_body(&f, s, i))) {
                 kind = 1;
             }
             stack.push(kind);
@@ -1137,6 +1181,10 @@ fn layout<a, b>(f: &a mut F, s: &b [u8]) {
             start = 1;
             header = 0;
             pending = 1;
+            // A block that ends a closure inside a record literal: `} };` closes both on one line.
+            if (stack.len() != 0) && (stack[stack.len() - 1] == 4) && punct(&f, i + 1, 125) {
+                pending = 0;
+            }
             if i + 1 < n {
                 if punct(&f, i + 1, 44)
                     || punct(&f, i + 1, 41)
@@ -1550,8 +1598,19 @@ fn list_break<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) -> b
     mut open := hi;
     mut close := hi;
     mut j := lo;
+    // A bracket inside type arguments (`K: FnMut((&T)) -> bool`) is part of a bound, not a list
+    // to break: a signature breaks at its parameters.
+    mut angle := 0;
     while j < hi {
-        if opener(&f, j) {
+        t := f.ltoken[j];
+        if (f.kind[t] == 4) && (f.generic[t] == 1) {
+            if f.code[t] == 60 {
+                angle += 1;
+            } else if (f.code[t] == 62) && (angle != 0) {
+                angle -= 1;
+            }
+        }
+        if (angle == 0) && opener(&f, j) {
             m := close_of(&f, j, hi);
             if (m < hi) && (j + 1 < m) {
                 open = j;
