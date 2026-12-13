@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Generic identity:** Fixed wrong dispatch and memory corruption when distinct type arguments shared the same first 17 levels of nesting.
+
 - **Generic recursion:** E6117 rejects growing specialization cycles at the definition, including unused and mutually recursive templates.
 
 - **Variadic C declarations:** keep variadic foreign symbols distinct from checked Grail callbacks; they cannot be taken as function pointer values.

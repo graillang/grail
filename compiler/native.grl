@@ -1259,6 +1259,9 @@ struct C {
     wty_bytes: u8[][],
     wty_deps: u64[][],
     layout_busy: u64,
+    instance_names: u8[][],
+    instance_keys: u8[][],
+    emitted_specs: u64[],
     spec_emitted: u8[][],
     spell_lenient: u64,
     spell_failed: u64,
@@ -9170,155 +9173,80 @@ fn iface_spellable<a>(c: &a mut C, ty: u64) -> bool {
     c.spell_failed = 0;
     return failed == 0;
 }
-// A type's identity, spelled structurally and *totally*: every kind is answered, including one this
-// compiler does not know, and nothing here can fail. That matters because a name is wanted in the
-// middle of an ordinary build - a drop helper is referenced from every scope exit, a specialisation
-// from every call - and a build must not fail because an optional serialisation has no spelling for
-// a type.
-//
-// Everything it writes is a function of the type: the kind, its mode, its lifetime slots, the
-// nominal name (or, for a synthesised environment record, the captures it holds), its type
-// arguments, its payload when the payload is a type, and an interface's *name* for a proof. No
-// index this run chose goes in, so two runs - and two modules of one program - compute the same key
-// for the same type, whatever order they met it in.
-//
-// The interface writer keeps its own spelling and its own refusal: this describes a type, it does
-// not promise an interface can carry one.
-fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64) {
-    type_key_mode(&mut c, &mut out, ty, depth, 1);
+// Prefix encoding: each node carries a kind, mode, counted region and child lists,
+// then the payload defined by its kind. Strings are length-prefixed, never joined
+// with punctuation. Nominal recursion stops at declaration references, not depth.
+fn type_key<a>(c: &a mut C, out: &a mut u8[], ty: u64) {
+    type_key_mode(&mut c, &mut out, ty, 1);
     return;
 }
-fn type_key_mode<a>(c: &a mut C, out: &a mut u8[], ty: u64, depth: u64, closure_sym: u64) {
+fn type_key_mode<a>(c: &a mut C, out: &a mut u8[], ty: u64, closure_sym: u64) {
     k := ty_kind(&mut c, ty);
-    mode := ty_mode(&mut c, ty);
-    // A distinct type's mode is its declaration's position in this run's table: the key spells the
-    // declaration by name instead, then the underlying type.
-    if k == 39 {
-        push_bytes(&mut out, "(39:0 ");
-        push_bytes(&mut out, c.decls[mode].module);
-        push_bytes(&mut out, "::");
-        push_bytes(&mut out, c.decls[mode].name);
-        out.push(32);
-        type_key_mode(&mut c, &mut out, ty_arg(&mut c, ty), depth + 1, closure_sym);
-        out.push(41);
-        return;
-    }
-    out.push(40);
-    decimal(&mut out, k);
-    out.push(58);
-    decimal(&mut out, mode);
-    // The region numbers are part of a reference or view type's identity: `(&[1] T)` and `(&[2] T)`
-    // are different types, and leaving them out made two helpers collide on one label.
-    rs := type_regions(&mut c, ty);
-    for i in rs.len() {
-        out.push(47);
-        decimal(&mut out, rs[i]);
-    }
-    if 16 < depth {
-        // A store this deep is a cycle; the marker is still a function of the type and the cap
-        // keeps the walk finite.
-        push_bytes(&mut out, ":~");
-        return;
-    }
-    if (k == 8) || (k == 23) || (k == 28) {
-        arg := ty_arg(&mut c, ty);
-        mut module := c.decls[arg].module.copy();
-        mut name := c.decls[arg].name.copy();
-        count := c.decls[arg].count;
-        first := c.decls[arg].first;
-        out.push(32);
-        if same(module, ".closure") {
-            // An environment record is synthesised per program and named by registration order, so
-            // its name is not a property of the type; its captures are.
-            push_bytes(&mut out, "(env");
-            // When the caller can invoke the closure body directly (a constrained/callable-bound
-            // specialisation or method), key by its stable closure symbol so two distinct closures
-            // never collide and fn-cache replays remain position-independent; unconstrained free
-            // generics and drop helpers depend only on the capture layout and agree across modules.
-            if closure_sym != 0 {
-                cidx := find_closure_by_decl(&mut c, arg);
-                if cidx != 0 {
-                    out.push(64);
-                    push_bytes(&mut out, c.closures[cidx - 1].symbol);
-                }
-            }
-            for i in count {
-                field_ty := c.fields[first + i].ty;
-                out.push(32);
-                type_key_mode(&mut c, &mut out, field_ty, depth + 1, closure_sym);
-            }
-            push_bytes(&mut out, ")");
-        } else {
-            push_bytes(&mut out, module);
-            push_bytes(&mut out, "::");
-            push_bytes(&mut out, name);
-        }
-    }
-    args := type_args(&mut c, ty);
-    for i in args.len() {
-        out.push(32);
-        type_key_mode(&mut c, &mut out, args[i], depth + 1, closure_sym);
-    }
     arg := ty_arg(&mut c, ty);
-    if (k == 6) || (k == 7) || (k == 10) || (k == 11) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20)
-        || (k == 25) || (k == 26) || (k == 27) || (k == 32) || (k == 36) || (k == 38) {
-        // The payload is a type.
-        out.push(32);
-        type_key_mode(&mut c, &mut out, arg, depth + 1, closure_sym);
-    } else if k == 15 {
-        // A proof names an interface; the id is a position in this program's interface table, so the
-        // interface's own name goes in instead.
-        out.push(32);
-        mut module := c.interfaces[arg - 1].module.copy();
-        mut name := c.interfaces[arg - 1].name.copy();
-        push_bytes(&mut out, module);
-        push_bytes(&mut out, "::");
-        push_bytes(&mut out, name);
-    } else if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 5) || (k == 17) || (k == 19)
-        || (k == 22) || (k == 24) {
-        // No payload of its own: the kind, the mode and the regions are the whole type. A view is
-        // here rather than with the payload kinds because its drop does not depend on an element;
-        // `&str` is the one view whose argument is part of its identity.
-        if (k == 5) && (arg != 0) {
-            push_bytes(&mut out, " str");
-        }
-    } else if (k == 8) || (k == 23) || (k == 28) {
-        // The nominal payload is already in the key.
-    } else if (k == 18) || (k == 21) || (k == 31) {
-        // An integer or float width is part of the type and is not a run-local choice.
-        out.push(32);
-        decimal(&mut out, arg);
-    } else if k == 9 {
-        // A type parameter's slot number is what the declaration counts, not what this run chose.
-        out.push(32);
-        decimal(&mut out, arg);
-    } else if k == 37 {
-        push_bytes(&mut out, " anyerror");
-    } else if k == 33 {
-        // An interface object: the interface by name, not by this run's index.
-        out.push(32);
-        push_bytes(&mut out, c.interfaces[arg - 1].module);
-        push_bytes(&mut out, "::");
-        push_bytes(&mut out, c.interfaces[arg - 1].name);
+    mode := ty_mode(&mut c, ty);
+    if k == 10 {
+        type_key_mode(&mut c, &mut out, arg, closure_sym);
+        return;
+    }
+    iface_wv(&mut out, k);
+    if k == 39 {
+        iface_ws(&mut out, c.decls[mode].module);
+        iface_ws(&mut out, c.decls[mode].name);
+    } else if k == 30 {
+        iface_w_iface_ref(&mut c, &mut out, mode / 1024);
+        iface_wv(&mut out, mode % 1024);
     } else {
-        // A store extension this compiler does not know. Its payload is a type if the number points
-        // into the type table, so walk it; either way the kind, the mode, the regions and the
-        // arguments above are a function of the type, and the emitter's code for an unknown kind
-        // depends on nothing else.
-        if arg < c.types.len() {
-            out.push(32);
-            type_key_mode(&mut c, &mut out, arg, depth + 1, closure_sym);
+        iface_wv(&mut out, mode);
+    }
+    iface_w_num_list(&mut out, &c.types[ty].regions);
+    args := type_args(&mut c, ty);
+    iface_wv(&mut out, args.len());
+    for i in args.len() {
+        type_key_mode(&mut c, &mut out, args[i], closure_sym);
+    }
+    if (k == 8) || (k == 23) {
+        d := &c.decls[arg];
+        first := d.first;
+        count := d.count;
+        iface_ws(&mut out, d.module);
+        if same(d.module, ".closure") {
+            // An erased environment depends only on its capture layout. If this
+            // instance can directly invoke it, include the literal's symbol too.
+            mut symbol := u8[];
+            if closure_sym != 0 {
+                index := find_closure_by_decl(&mut c, arg);
+                if index != 0 { symbol = c.closures[index - 1].symbol.copy(); }
+            }
+            iface_ws(&mut out, symbol);
+            iface_wv(&mut out, count);
+            for i in count {
+                field := c.fields[first + i].ty;
+                type_key_mode(&mut c, &mut out, field, closure_sym);
+            }
         } else {
-            out.push(32);
-            decimal(&mut out, arg);
+            d := &c.decls[arg];
+            iface_ws(&mut out, d.name);
+            iface_wv(&mut out, d.is_enum);
+            iface_wv(&mut out, d.success);
+            iface_wv(&mut out, d.c_layout);
+            iface_wv(&mut out, d.is_move);
+            iface_wv(&mut out, d.drop);
         }
+    } else if (k == 15) || (k == 33) {
+        iface_w_iface_ref(&mut c, &mut out, arg);
+    } else if type_payload(k) {
+        type_key_mode(&mut c, &mut out, arg, closure_sym);
+    } else if (k == 5) || (k == 9) || (k == 18) || (k == 21) || (k == 31) {
+        iface_wv(&mut out, arg);
+    } else if !((k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 17) || (k == 19)
+        || (k == 22) || (k == 24) || (k == 37)) {
+        fail(&mut c, "cannot uniquely identify generic instance");
     }
     env := ty_env(&mut c, ty);
+    iface_wv(&mut out, (env != 0).u64());
     if env != 0 {
-        out.push(32);
-        type_key_mode(&mut c, &mut out, env, depth + 1, closure_sym);
+        type_key_mode(&mut c, &mut out, env, closure_sym);
     }
-    out.push(41);
     return;
 }
 // Note what an `impl Drop` covers. A self type that is the declaration applied to its own parameters
@@ -9442,7 +9370,7 @@ fn drop_symbol<a>(c: &a mut C, ty: u64) -> u8[] {
         return c.drop_names[ty].copy();
     }
     mut key := u8[];
-    type_key_mode(&mut c, &mut key, ty, 0, 0);
+    type_key_mode(&mut c, &mut key, ty, 0);
     // The user's `drop` is part of what the helper does, so it is part of the key: two objects that
     // both know the implementation emit one body and the linker merges them, and an object that
     // never saw the implementation cannot be handed a helper that silently skips it.
@@ -9461,13 +9389,18 @@ fn drop_symbol<a>(c: &a mut C, ty: u64) -> u8[] {
     return name;
 }
 // True when this specialisation has already been emitted in this object, whatever entry asked
-// first: the name is the identity, and two entries can share one.
+// first: different entries may describe the same instance.
 fn spec_taken<a>(c: &a mut C, index: u64) -> u64 {
     name := special_name(&mut c, index);
-    if names_find(&mut c.spec_em_slots, &mut c.spec_em_keys, &c.spec_emitted, name) != 0 {
+    hit := names_find(&mut c.spec_em_slots, &mut c.spec_em_keys, &c.spec_emitted, name);
+    if hit != 0 {
+        if !same(c.instance_keys[c.emitted_specs[hit - 1]], c.instance_keys[index]) {
+            fail(&mut c, "cannot uniquely identify generic instance");
+        }
         return 1;
     }
-    c.spec_emitted.push(name.copy());
+    c.emitted_specs.push(index);
+    c.spec_emitted.push(name);
     return 0;
 }
 // True when this helper has already been defined in this object, whatever index asked first.
@@ -17669,7 +17602,7 @@ fn borrow_dyn_handle<a>(c: &a mut C, v: Val, expected: u64) -> u64 {
 // two objects that both build one emit the same weak definition.
 fn vtable_symbol<a>(c: &a mut C, id: u64, concrete: u64) -> u8[] {
     mut key := u8[];
-    type_key(&mut c, &mut key, concrete, 0);
+    type_key(&mut c, &mut key, concrete);
     push_bytes(&mut key, " as ");
     push_bytes(&mut key, c.interfaces[id - 1].module);
     push_bytes(&mut key, "::");
@@ -21439,7 +21372,7 @@ fn inherent_type_unit<a>(c: &a mut C, owner: u64) -> u8[] {
     mut out := copy_bytes(".inherent_type$");
     ty := inherent_owner_type(&mut c, owner);
     mut key := u8[];
-    type_key(&mut c, &mut key, ty, 0);
+    type_key(&mut c, &mut key, ty);
     digest := iface_digest(&key);
     for i in 16 {
         out.push(digest[i]);
@@ -21474,7 +21407,7 @@ fn symbol_unit<a, b>(c: &a mut C, m: &b [u8]) -> u8[] {
             }
             out.push(36);
             mut key := u8[];
-            type_key(&mut c, &mut key, ty, 0);
+            type_key(&mut c, &mut key, ty);
             digest := iface_digest(&key);
             for i in 16 {
                 out.push(digest[i]);
@@ -26640,6 +26573,9 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         wty_bytes: u8[][],
         wty_deps: u64[][],
         layout_busy: s.layout_busy,
+        instance_names: u8[][],
+        instance_keys: u8[][],
+        emitted_specs: u64[],
         spec_emitted: u8[][],
         spell_lenient: s.spell_lenient,
         spell_failed: s.spell_failed,
@@ -28993,7 +28929,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         }
         closure_index_sync(&mut c);
         while specs_mark < c.specs.len() {
-            c.specs.pop()!;
+            discard_spec(&mut c);
         }
         while retry_drop_mark < c.drop_refs.len() {
             c.drop_refs.pop()!;
@@ -44937,8 +44873,7 @@ fn canonical_type<a, b>(c: &a mut C, ty: u64, next: &b mut u64) -> u64 {
     if k == 10 {
         return canonical_type(&mut c, arg, &mut next);
     }
-    if (k == 6) || (k == 27) || (k == 7) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 29)
-        || (k == 34) || (k == 38) {
+    if type_payload(k) {
         arg = canonical_type(&mut c, arg, &mut next);
     }
     mut args := type_args(&mut c, ty);
@@ -44978,50 +44913,131 @@ fn decimal<a>(out: &a mut u8[], n: u64) {
     out.push(48 + n % 10);
     return;
 }
-// The key a specialisation is deduplicated by: the template's identity plus the canonical spelling
-// of its type arguments. `canonical_type` has already erased aliases and lifted captured lifetimes
-// into fresh slots, so the spelling is a function of the types alone - not of the order
-// instantiations were met in, of which other modules share the build, or of which compiler run this
-// is. That is what lets one module emit the body and every other module reference it, in whatever
-// order the modules are compiled (B1 stage 3).
+// The resolved implementation, not its registration ordinal. The pattern and
+// interface arguments distinguish implementations declared in the same module.
+fn key_impl<a>(c: &a mut C, out: &a mut u8[], id: u64) {
+    iface_wv(&mut out, (id != 0).u64());
+    if id == 0 { return; }
+    imp := &c.implementations[id - 1];
+    ty := imp.ty;
+    contract := imp.contract;
+    args := imp.args.copy();
+    iface_ws(&mut out, imp.module);
+    iface_w_iface_ref(&mut c, &mut out, contract);
+    type_key(&mut c, &mut out, ty);
+    iface_wv(&mut out, args.len());
+    for i in args.len() {
+        type_key(&mut c, &mut out, args[i]);
+    }
+    return;
+}
+// Record the layout recipe once per reachable declaration. Walking declared
+// fields (rather than expanding substitutions) also handles recursive records.
+fn key_layout<a>(c: &a mut C, out: &a mut u8[], seen: &a mut u64[], ty: u64) {
+    k := ty_kind(&mut c, ty);
+    arg := ty_arg(&mut c, ty);
+    if type_payload(k) {
+        key_layout(&mut c, &mut out, &mut seen, arg);
+    }
+    args := type_args(&mut c, ty);
+    for i in args.len() {
+        key_layout(&mut c, &mut out, &mut seen, args[i]);
+    }
+    if k != 8 { return; }
+    for i in seen.len() {
+        if seen[i] == arg { return; }
+    }
+    seen.push(arg);
+    d := &c.decls[arg];
+    first := d.first;
+    count := d.count;
+    repr := d.repr;
+    iface_wv(&mut out, count);
+    iface_w_num_list(&mut out, &d.discs);
+    iface_wv(&mut out, (repr != NO_TYPE).u64());
+    if repr != NO_TYPE { type_key(&mut c, &mut out, repr); }
+    for i in count {
+        field := c.fields[first + i].ty;
+        type_key_mode(&mut c, &mut out, field, 0);
+        key_layout(&mut c, &mut out, &mut seen, field);
+    }
+    return;
+}
 fn special_key<a>(c: &a mut C, index: u64) -> u8[] {
-    f := &c.funcs[c.specs[index].template];
+    template := c.specs[index].template;
+    f := &c.funcs[template];
     mut module := f.module.copy();
-    mut name := f.name.copy();
-    mut keyed_closure: u64 = ((f.owner != 0) || (f.contract != 0)).u64();
-    for j in f.constraints.len() {
-        if f.constraints[j].len() != 0 {
-            keyed_closure = 1;
+    mut out := u8[];
+    iface_wv(&mut out, c.target);
+    iface_wv(&mut out, c.plat);
+    iface_ws(&mut out, f.home);
+    iface_ws(&mut out, f.name);
+    iface_wv(&mut out, f.unsafe_fn);
+    iface_wv(&mut out, f.raw);
+    mut keyed_closure := ((f.owner != 0) || (f.contract != 0)).u64();
+    args := c.specs[index].args.copy();
+    owner := symbol_unit(&mut c, module);
+    iface_ws(&mut out, owner);
+    sets := function_constraints(&c, template);
+    for j in sets.len() {
+        if sets[j].len() != 0 { keyed_closure = 1; }
+    }
+    iface_wv(&mut out, args.len());
+    for i in args.len() {
+        ty := args[i];
+        type_key_mode(&mut c, &mut out, ty, keyed_closure);
+        mut glue := 0;
+        if drop_type(&mut c, ty) != 0 {
+            glue = find_implementation(&mut c, c.drop_iface, ty);
+        }
+        key_impl(&mut c, &mut out, glue);
+        iface_wv(&mut out, sets[i].len());
+        for j in sets[i].len() {
+            id := sets[i][j];
+            if id < CALLABLE_BOUND {
+                out.push(1);
+                iface_w_iface_ref(&mut c, &mut out, id);
+                selected := find_implementation(&mut c, id, ty);
+                key_impl(&mut c, &mut out, selected);
+            } else {
+                out.push(0);
+                type_key(&mut c, &mut out, id - CALLABLE_BOUND);
+            }
         }
     }
-    mut args := u64[];
-    for i in c.specs[index].args.len() {
-        args.push(c.specs[index].args[i]);
-    }
-    mut out := u8[];
-    push_bytes(&mut out, module);
-    out.push(58);
-    out.push(58);
-    push_bytes(&mut out, name);
+    mut seen := u64[];
+    mut layout := u8[];
     for i in args.len() {
-        out.push(32);
-        type_key_mode(&mut c, &mut out, args[i], 0, keyed_closure);
+        key_layout(&mut c, &mut layout, &mut seen, args[i]);
     }
+    iface_ws(&mut out, layout);
     return out;
 }
-// A specialisation's symbol: the template's name and the first 64 bits of the SHA-256 of its key, as
-// 16 lowercase hex characters. A position in this run's `c.specs` would not survive separate
-// compilation - the importer and the defining module do not build that list in the same order - so
-// the name is derived from the key instead.
-fn special_name<a>(c: &a mut C, index: u64) -> u8[] {
-    mut out := c.funcs[c.specs[index].template].name.copy();
-    out.push(36);
-    key := special_key(&mut c, index);
-    digest := iface_digest(&key);
-    for i in 16 {
-        out.push(digest[i]);
+// Symbols are an index only. Retain the bytes to compare on every symbol hit,
+// including replays that interned equivalent environments under different IDs.
+fn discard_spec<a>(c: &a mut C) {
+    c.specs.pop()!;
+    if c.specs.len() < c.instance_keys.len() {
+        c.instance_keys.pop()!;
+        c.instance_names.pop()!;
     }
-    return out;
+    return;
+}
+fn special_name<a>(c: &a mut C, index: u64) -> u8[] {
+    while c.instance_names.len() <= index {
+        c.instance_names.push(u8[]);
+        c.instance_keys.push(u8[]);
+    }
+    if c.instance_names[index].len() == 0 {
+        mut out := c.funcs[c.specs[index].template].name.copy();
+        out.push(36);
+        key := special_key(&mut c, index);
+        digest := iface_digest(&key);
+        for i in 16 { out.push(digest[i]); }
+        c.instance_names[index] = out;
+        c.instance_keys[index] = key;
+    }
+    return c.instance_names[index].copy();
 }
 fn specialize<a, b>(c: &a mut C, template: u64, map: &b u64[]) -> u64 {
     if c.fn_rec != 0 {
@@ -54234,7 +54250,7 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
     }
     closure_index_sync(&mut c);
     while specs_mark < c.specs.len() {
-        c.specs.pop()!;
+        discard_spec(&mut c);
     }
     while drop_refs_mark < c.drop_refs.len() {
         c.drop_refs.pop()!;
@@ -79574,6 +79590,9 @@ pub fn main() -> u64 {
         wty_bytes: u8[][],
         wty_deps: u64[][],
         layout_busy: 0,
+        instance_names: u8[][],
+        instance_keys: u8[][],
+        emitted_specs: u64[],
         spec_emitted: u8[][],
         spell_lenient: 0,
         spell_failed: 0,
