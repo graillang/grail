@@ -23,7 +23,7 @@ use asm_x86;
 // Type kinds: 1 u64, 2 unit, 3 bytes, 4 string, 5 view, 6 vec(arg), 7 ref(arg),
 // 8 named(decl, args), 9 opaque template parameter, 10 opaque bound parameter (arg, identity),
 // 11 Atomic<u64>, 12 capture-free typed function pointer, 13 Mutex<T>, 14 Scope<C>, 15 interface proof,
-// 16 Task<R>, 17 CancelToken, 18 sized integer (arg bits, mode signed), 19 bool, 20 closure Fn(..)->R, 21 f64,
+// 16 Task<R>, 18 sized integer (arg bits, mode signed), 19 bool, 20 closure Fn(..)->R, 21 f64,
 // 22 char, 23 opaque foreign handle (arg = decl), 24 CStr, 25 cfn pointer, 26 bare C pointer,
 // 27 slice (arg = element, mode 1 writable), 28 byval(extern record),
 // 29 job (arg = result): a running pool job handle. Move-only, like Task<R>, and its drop waits.
@@ -6586,7 +6586,7 @@ fn type_is_copy<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
         }
         return type_is_copy(&mut c, ty_arg(&mut c, t), depth + 1);
     }
-    if (k == 1) || (k == 2) || (k == 12) || (k == 17) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
+    if (k == 1) || (k == 2) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
         || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 34) || (k == 36) {
         return true;
     }
@@ -9244,7 +9244,7 @@ fn type_key_mode<a>(c: &a mut C, out: &a mut u8[], ty: u64, closure_sym: u64) {
         type_key_mode(&mut c, &mut out, arg, closure_sym);
     } else if (k == 5) || (k == 9) || (k == 18) || (k == 21) || (k == 31) {
         iface_wv(&mut out, arg);
-    } else if !((k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 17) || (k == 19)
+    } else if !((k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 19)
         || (k == 22) || (k == 24) || (k == 37)) {
         fail(&mut c, "cannot uniquely identify generic instance");
     }
@@ -15580,7 +15580,7 @@ fn transfer_capability<a, b>(
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
     // Plain data: no foreign authority and no interior mutability.
-    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 11) || (k == 12) || (k == 17) || (k == 18) || (k == 19) || (k == 21) || (k == 22) {
+    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 11) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) {
         return true;
     }
     // A Scope is the thread that runs its body: it never leaves that thread.
@@ -15979,7 +15979,7 @@ fn type_name<a>(c: &a mut C, ty: u64) -> u8[] {
         push_bytes(&mut out, "()");
         return out;
     }
-    if (k == 1) || (k == 3) || (k == 4) || (k == 17) || (k == 19) || (k == 21) || (k == 22) || (k == 24) {
+    if (k == 1) || (k == 3) || (k == 4) || (k == 19) || (k == 21) || (k == 22) || (k == 24) {
         push_bytes(&mut out, iface_plain_word(k));
         return out;
     }
@@ -21436,7 +21436,7 @@ fn base_named<a>(c: &a mut C, first: u8[]) -> u64 {
         return intern(&mut c, 29, e);
     }
     if (shadowed == false) && same(first, "CancelToken") {
-        return intern(&mut c, 17, 0);
+        fail(&mut c, "CancelToken requires a scope-bound lifetime");
     }
     if (shadowed == false) && same(first, "TaskFailure") {
         // What a `try_join` produces when the task failed: kind, message and site. A synthesized
@@ -22340,7 +22340,7 @@ fn bind<a>(c: &a mut C, name: u8[], ty: u64, id: u64, mutable: u64) {
     if c.raw == 0 {
         if place_of(&mut c, id) == 0 {
             kind := ty_kind(&mut c, ty);
-            if (kind == 1) || (kind == 2) || (kind == 12) || (kind == 17) || (kind == 18) || (kind == 19) || (kind == 21) || (kind == 22) || (kind == 26)
+            if (kind == 1) || (kind == 2) || (kind == 12) || (kind == 18) || (kind == 19) || (kind == 21) || (kind == 22) || (kind == 26)
                 || ((kind == 32) && !array_moves(&mut c, ty))
                 || ((kind == 8) && is_copy_record(&mut c, ty))
                 || ((kind == 39) && !affine(&mut c, ty)) {
@@ -51734,7 +51734,7 @@ fn task_scope_builtin<a>(c: &a mut C, context: Val) -> Val {
     close_loans(&mut c);
     return own(&mut c, slot, result);
 }
-// `scope.spawn(item, f)`: f(item, context) or f(item, context, CancelToken) on its own thread.
+// `scope.spawn(item, f)`: f(item, context) on the scheduler.
 fn spawn_builtin<a>(c: &a mut C, scope: Val) -> Val {
     item := expr(&mut c, 0);
     expect(&mut c, ",");
@@ -51754,23 +51754,13 @@ fn spawn_builtin<a>(c: &a mut C, scope: Val) -> Val {
     f := callee_signature(&mut c, callee);
     signature := type_args(&mut c, f.ty);
     result := ty_arg(&mut c, f.ty);
-    count := signature.len();
-    if (count != 2) && (count != 3) {
-        fail(
-            &mut c,
-            "spawned callback takes (item, context) or (item, context, CancelToken)"
-        );
+    if signature.len() != 2 {
+        fail(&mut c, "spawned callback takes (item, context)");
     }
     first := signature[0];
     second := signature[1];
     require_type(&mut c, item.ty, first);
     require_type(&mut c, context, second);
-    if count == 3 {
-        third := signature[2];
-        if ty_kind(&mut c, third) != 17 {
-            fail(&mut c, "third spawned callback parameter must be CancelToken");
-        }
-    }
     require_sendable_owned(&mut c, item.ty, "spawned item");
     require_sendable_owned(&mut c, result, "spawned result");
     mut value := item.t;
@@ -51802,11 +51792,10 @@ fn spawn_builtin<a>(c: &a mut C, scope: Val) -> Val {
             kind = 3;
         }
         o(&mut c, "leaq ");
-        push_bytes(&mut c.out, result_adapter(&mut c, kind, count, words));
+        push_bytes(&mut c.out, result_adapter(&mut c, kind, 2, words));
         o(&mut c, "(%rip),%rax\n");
         entry = save(&mut c);
     }
-    arity := imm(&mut c, count);
     mut dropper := imm(&mut c, 0);
     if needs_drop(&mut c, result) {
         o(&mut c, "leaq ");
@@ -51818,7 +51807,6 @@ fn spawn_builtin<a>(c: &a mut C, scope: Val) -> Val {
     args.push(sv.t);
     args.push(entry);
     args.push(value);
-    args.push(arity);
     args.push(dropper);
     slot := invoke(&mut c, "rt_task_spawn", args);
     ty := intern(&mut c, 16, result);
@@ -51976,25 +51964,21 @@ fn require_handled<a>(c: &a mut C, ty: u64, place: u64) {
     );
     return;
 }
-fn scope_method<a, b>(c: &a mut C, value: u64, kind: u64, name: &b [u8]) -> Val {
+fn scope_method<a, b>(c: &a mut C, value: u64, name: &b [u8]) -> Val {
     expect(&mut c, ")");
     observe(&mut c, value);
     if same(name, "cancelled") {
-        slot := invoke(&mut c, "rt_cancelled", one(value));
+        slot := invoke(&mut c, "rt_scope_cancelled", one(value));
         return val(slot, 0);
     }
-    if kind == 14 {
-        if same(name, "cancel") {
-            invoke(&mut c, "rt_cancel", one(value));
-            return val(imm(&mut c, 0), 1);
-        }
-        if same(name, "token") {
-            slot := invoke(&mut c, "rt_scope_token", one(value));
-            ty := intern(&mut c, 17, 0);
-            return val(slot, ty);
-        }
+    if same(name, "cancel") {
+        invoke(&mut c, "rt_cancel", one(value));
+        return val(imm(&mut c, 0), 1);
     }
-    fail(&mut c, "unknown Scope/CancelToken method (expected cancel, cancelled or token)");
+    if same(name, "token") {
+        fail(&mut c, "CancelToken requires a scope-bound lifetime");
+    }
+    fail(&mut c, "unknown Scope method (expected cancel or cancelled)");
     return val(0, 0);
 }
 // ---- sized integers: kind 18 (arg = bits, mode = signed). ----
@@ -59246,8 +59230,8 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         release_temporary(&mut c, input);
         return val(slot, result);
     }
-    if (k == 14) || (k == 17) {
-        return scope_method(&mut c, xt, k, name);
+    if k == 14 {
+        return scope_method(&mut c, xt, name);
     }
     if is_array(&mut c, xty) {
         if same(name, "len") || same(name, "copy") || same(name, "copy_from") {
@@ -74441,7 +74425,7 @@ fn iface_w_type_now<a>(c: &a mut C, out: &a mut u8[], deps: &a mut u64[], ty: u6
     }
     iface_wv(&mut body, written_mode);
     iface_w_num_list(&mut body, &rs);
-    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 17) || (k == 19)
+    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 19)
         || (k == 22) || (k == 24) || (k == 37) {
         // A plain kind: its mode, its slots and nothing else.
     } else if k == 21 {
@@ -78581,7 +78565,7 @@ fn iface_type_raw<a, b>(out: &a mut u8[], c: &b mut C, ty: u64) {
         push_bytes(&mut out, ")");
         return;
     }
-    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 17) || (k == 19) || (k == 22) || (k == 24) || (k == 37) {
+    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 19) || (k == 22) || (k == 24) || (k == 37) {
         push_bytes(&mut out, iface_plain_word(k));
         return;
     }
@@ -80381,6 +80365,7 @@ pub fn main() -> u64 {
     host_fn(&mut c, "yield_now", 0);
     host_fn(&mut c, "thread_plain", 0);
     host_fn(&mut c, "storage_id", 0);
+    host_fn(&mut c, "task_status", 0);
     host_fn(&mut c, "thread_local_key", 0);
     host_fn(&mut c, "sleep_until_ms", 0);
     host_fn_unsafe(&mut c, "thread_local", 0);

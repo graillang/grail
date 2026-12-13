@@ -9,6 +9,9 @@
 - **Test reuse:** With `grail test --reuse`, a test whose exact program (definition keys, standard library, compiler, flags and rules) previously passed reports `reused:passed` and is not run again. Only tests without host inputs, threads, clocks or processes are reused. Failures and other tests always run. [Test reuse](docs/design/edit-receipts.md#test-reuse).
 
 - **C records:** `@c struct` fields may declare defaults (`reserved: u32 = 0`) for `..` construction. The C layout is unchanged.
+
+- Deleted `CancelToken`, `scope.token()` and third-argument injection. Children observe their scope with `task::cancelled()` or `task::check()`.
+
 - **Enum nodes (V17):** a recursive enum, or one with its own `Drop`, now stores a record payload in the same heap block as its tag: one allocation per node instead of two (about 15% fewer instructions building, walking and dropping a tree).
 
 - **Deep destruction (V09):** dropping a chain through a value's last owned field, an option or a vector's last element runs in a loop with constant stack, so a 1,000,000-node list no longer overflows the stack. User `drop` order is unchanged.

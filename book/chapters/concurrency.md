@@ -208,10 +208,11 @@ Grail scopes the guard to a callback instead.
 The library also provides `[K: V]` maps (keyed SipHash, user key types via the `Hash` and
 `Equal` interfaces, imported with `use hash::Hash;` and `use hash::Equal;`) and a sharded `concurrent_map::Map` usable from many threads at once.
 
-`task_scope(context, body)` starts structured tasks. Inside the body, `scope.spawn(context, f)`
-returns a `Task<R>` handle and `handle.join()` waits for its result; every task is joined or
-cancelled before the scope ends. `scope.cancel()` cancels the scope, and an optional
-`CancelToken` parameter lets a task observe cancellation. `host::read_file`, `host::write_file`
+`task_scope(context, body)` starts structured tasks. Inside the body, `scope.spawn(item, f)`
+runs `f(item, context)` and returns a `Task<R>` handle. `handle.join()` waits for the result;
+the scope waits for every task, even after `scope.cancel()`. A child can poll `task::cancelled()`
+or propagate `task::check()?` (`time::WaitError!()`). No token changes hands. Outside a task
+these report `false` and success respectively. `host::read_file`, `host::write_file`
 and `host::command` inside a green task hand the blocking work to a dedicated OS thread and suspend
 the task until it finishes, so other tasks keep running. A foreign (`extern "C"`) call does not get
 that treatment: it occupies the thread that makes it, and foreign calls stay on the main thread.

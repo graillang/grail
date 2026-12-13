@@ -61,7 +61,7 @@ nothing knows about is denied.
 
 | Type kind | transferable | shareable |
 |---|---|---|
-| scalars: u64, unit, bytes, string, char, bool, sized int, Atomic, f64; capture-free fn pointer; CancelToken | yes | yes |
+| scalars: u64, unit, bytes, string, char, bool, sized int, Atomic, f64; capture-free fn pointer | yes | yes |
 | record / enum / union (8) | every field | every field |
 | vector (6) | element | element |
 | typed slice (27) | element | element, and only a read-only slice |
