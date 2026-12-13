@@ -14,6 +14,20 @@
 #include <stddef.h>
 #include <stdio.h>
 
+/* Check the host's scalar type and array extent as well as the byte layout. */
+#define GR_TYPE_row_major_float4x4 float (*)[16]
+#define GR_TYPE_float4 float (*)[4]
+#define GR_TYPE_uint uint32_t *
+#define GR_TYPE_uint3 uint32_t (*)[3]
+#define GR_FIELD(name, kind, offset, size) \
+    _Static_assert(offsetof(gr_frame_constants, name) == offset && \
+        sizeof(((gr_frame_constants *)0)->name) == size && \
+        _Generic(&((gr_frame_constants *)0)->name, GR_TYPE_##kind: 1, default: 0), \
+        "host frame schema: " #name);
+#include "../shaders/include/grail_frame.def"
+#undef GR_FIELD
+_Static_assert(sizeof(gr_frame_constants) == 416, "host frame size");
+
 static const char *kind_name(uint16_t kind)
 {
     switch (kind) {
@@ -123,28 +137,15 @@ static int check_file(const char *path, int verbose)
          * turns "the HLSL mirror and the C struct agree" from a claim into a build failure. */
         if (frame) {
             static const struct { const char *name; uint32_t offset, size; } kExpected[] = {
-                { "view",           (uint32_t)offsetof(gr_frame_constants, view),           64 },
-                { "proj",           (uint32_t)offsetof(gr_frame_constants, proj),           64 },
-                { "view_proj",      (uint32_t)offsetof(gr_frame_constants, view_proj),      64 },
-                { "inv_view_proj",  (uint32_t)offsetof(gr_frame_constants, inv_view_proj),  64 },
-                { "origin",         (uint32_t)offsetof(gr_frame_constants, origin),         16 },
-                { "viewport",       (uint32_t)offsetof(gr_frame_constants, viewport),       16 },
-                { "time",           (uint32_t)offsetof(gr_frame_constants, time),           16 },
-                { "sun_direction",  (uint32_t)offsetof(gr_frame_constants, sun_direction),  16 },
-                { "sun_illuminance",(uint32_t)offsetof(gr_frame_constants, sun_illuminance),16 },
-                { "camera_forward", (uint32_t)offsetof(gr_frame_constants, camera_forward), 16 },
-                { "jitter",         (uint32_t)offsetof(gr_frame_constants, jitter),         16 },
-                { "exposure",       (uint32_t)offsetof(gr_frame_constants, exposure),       16 },
-                { "frame_index",    (uint32_t)offsetof(gr_frame_constants, frame_index),     4 },
-                { "frame_seed",     (uint32_t)offsetof(gr_frame_constants, frame_seed),      4 },
-                { "flags",          (uint32_t)offsetof(gr_frame_constants, flags),           4 },
-                { "version",        (uint32_t)offsetof(gr_frame_constants, version),         4 },
-                { "light_count",    (uint32_t)offsetof(gr_frame_constants, light_count),     4 },
-                { "_reserved0",     (uint32_t)offsetof(gr_frame_constants, _reserved0),     12 },
+#define GR_FIELD(name, kind, offset, size) { #name, offset, size },
+#include "../shaders/include/grail_frame.def"
+#undef GR_FIELD
             };
             const gr_reflect_binding *block =
                 gr_reflect_find_binding(&refl, GR_BINDLESS_SET_FRAME, GR_BINDING_FRAME_CONSTANTS);
             uint32_t m;
+            if (!block || block->member_count != sizeof(kExpected) / sizeof(kExpected[0]))
+                failures++;
             for (m = 0; block && m < block->member_count; ++m) {
                 const gr_reflect_member *member = &refl.members[block->member_first + m];
                 const char *full = gr_reflect_string(&refl, member->name);
@@ -166,6 +167,8 @@ static int check_file(const char *path, int verbose)
                     }
                     break;
                 }
+                if (k != m || k == sizeof(kExpected) / sizeof(kExpected[0]))
+                    failures++;
             }
             printf("  frame constants members checked against offsetof\n");
         }

@@ -1024,6 +1024,8 @@ def B11(c):
         ("default", original, (24, 24)),
         ("swap", swap, (24, 24)),
         ("column", g.replace(original, view, "column_major " + view), (36, 36)),
+        ("spirv-only", g.replace(original, view, "#ifdef __spirv__\ncolumn_major\n#endif\n" + view), (36, 24)),
+        ("permutation", g.replace(original, view, "#if BAD && !defined(__spirv__)\ncolumn_major\n#endif\n" + view), (24, 36)),
         (
             "dxil-only",
             g.replace(original, view, "#ifndef __spirv__\ncolumn_major\n#endif\n" + view),
@@ -1031,6 +1033,8 @@ def B11(c):
         ),
     ]:
         header.write_text(text)
+        if name == "permutation":
+            shader.write_text("// grail:permutation BAD default=0 values=0,1\n" + shader.read_text())
         p = c.call(
             "tools/shader.mjs",
             shader,
@@ -1039,28 +1043,30 @@ def B11(c):
             DXC=os.environ["DXC"],
             SPIRV_VAL="0",
         )
-        if p.rc:
-            raise RuntimeError(p.log)
         base = c.d / name / "core/frame_setup"
+        if name != "default":
+            # A failed build publishes nothing. Compile the same probe independently
+            # to keep proving the exact physical offsets of both rejected binaries.
+            c.want(name, p.rc == 1 and diagnostic(p.log, "B11") and not any(base.parent.glob("frame_setup.*")), p)
+            if name == "swap":
+                c.want(name + " field names", all("MEMBER OFFSET MISMATCH: " + field in p.log
+                       for field in ("frame_seed", "frame_index")), p, True)
+            base = c.d / name
+            cmd = [os.environ["DXC"], "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-Zpr", "-O3",
+                   "-I", header.parent, "-Wno-ignored-attributes", shader]
+            if name == "permutation":
+                cmd.append("-DBAD=1")
+            g.run(*cmd, "-spirv", "-fspv-target-env=vulkan1.3", "-fvk-use-scalar-layout", "-Fo", base.with_suffix(".cs.spv"))
+            g.run(*cmd, "-Fo", base.with_suffix(".cs.dxil"))
+        elif p.rc:
+            raise RuntimeError(p.log)
         spv = base.with_suffix(".cs.spv")
         g.run("spirv-val", "--target-env", "vulkan1.3", spv)
         got = g.spirv_offset(spv), g.dxil_offset(base.with_suffix(".cs.dxil"))
         c.want(name + " binary offsets", got == offsets, got, True)
-        p = c.call(base.with_suffix(".cs.refl.bin"), exe="./inspect")
         if name == "default":
+            p = c.call(base.with_suffix(".cs.refl.bin"), exe="./inspect")
             c.want(name, p.rc == 0 and "(verified)" in p.log, p, True)
-        elif name == "swap":
-            c.want(
-                name,
-                p.rc == 1
-                and all(
-                    "MEMBER OFFSET MISMATCH: " + field in p.log for field in ("frame_seed", "frame_index")
-                ),
-                p,
-                True,
-            )
-        else:
-            c.want(name, p.rc == 1 and diagnostic(p.log, "B11"), p)
 
 
 def test_log(c, p, bad, good=None, control=False):

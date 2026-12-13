@@ -17,7 +17,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -94,7 +94,7 @@ const OP = {
   TypeStruct: 30, TypePointer: 32, TypeFunction: 33, Constant: 43, ConstantComposite: 46,
   Variable: 59, Decorate: 71, MemberDecorate: 72,
 };
-const DECOR = { Binding: 33, DescriptorSet: 34, Offset: 35, Location: 30, BuiltIn: 11 };
+const DECOR = { RowMajor: 4, ColMajor: 5, MatrixStride: 7, Binding: 33, DescriptorSet: 34, Offset: 35, Location: 30, BuiltIn: 11 };
 const STORAGE = { UniformConstant: 0, Input: 1, Uniform: 2, Output: 3, PushConstant: 9, StorageBuffer: 12 };
 const EXEC_MODEL = { 0: 'vs', 4: 'ps', 5: 'cs', 5267: 'as', 5268: 'ms' };
 
@@ -116,7 +116,7 @@ function parseSpirv(buffer) {
   const words = new Uint32Array(buffer.buffer, buffer.byteOffset, buffer.length >> 2);
   const mod = {
     names: new Map(), memberNames: new Map(), decorations: new Map(), memberOffsets: new Map(),
-    memberBuiltIn: new Set(),
+    matrix: new Map(), memberBuiltIn: new Set(),
     types: new Map(), constants: new Map(), variables: [], entryPoint: null, localSize: null,
   };
 
@@ -182,6 +182,11 @@ function parseSpirv(buffer) {
       }
       case OP.MemberDecorate: {
         const type = u32(i + 1), member = u32(i + 2), decoration = u32(i + 3);
+        if ([DECOR.RowMajor, DECOR.ColMajor, DECOR.MatrixStride].includes(decoration)) {
+          const key = `${type}:${member}`;
+          if (!mod.matrix.has(key)) mod.matrix.set(key, new Map());
+          mod.matrix.get(key).set(decoration, u32(i + 4));
+        }
         if (decoration === DECOR.BuiltIn) mod.memberBuiltIn.add(`${type}:${member}`);
         if (decoration === DECOR.Offset) {
           if (!mod.memberOffsets.has(type)) mod.memberOffsets.set(type, new Map());
@@ -309,6 +314,80 @@ function vertexFormat(mod, typeId) {
   const scalar = memberTypeId(mod, typeId);
   return { name: FORMATS[scalar.name] ?? 'R32_FLOAT', components: 1 };
 }
+
+// Wire format shared with the C verifier. Neither source qualifiers nor -Zpr are
+// evidence: check the compiled bindings and every field on each target separately.
+const frameFields = readFileSync(join(includeRoot, 'grail_frame.def'), 'utf8').trim().split(/\r?\n/).map(line => {
+  const [, name, kind, offset, size] = /^GR_FIELD\((\w+), (\w+), (\d+), (\d+)\)$/.exec(line);
+  return { name, kind, offset: Number(offset), size: Number(size) };
+});
+
+function mismatch(detail) {
+  throw new Error(`\nerror[E6147]: shader layout does not match the host schema\n  = ${detail}`);
+}
+
+function verifyFields(target, fields, size) {
+  if (size !== 416 || fields.length !== frameFields.length) mismatch(`${target}: g_frame extent or member count`);
+  const errors = [];
+  for (const [i, expected] of frameFields.entries()) {
+    const actual = fields[i];
+    if (expected.name !== actual.name || expected.offset !== actual.offset)
+      errors.push(`MEMBER OFFSET MISMATCH: ${expected.name} expected ${expected.offset}, got ${actual.name} at ${actual.offset}`);
+    if (expected.kind !== actual.kind || expected.size !== actual.size)
+      errors.push(`${expected.name}: expected ${expected.kind} (${expected.size}), got ${actual.kind} (${actual.size})`);
+  }
+  if (errors.length) mismatch(`${target}: ${errors.join('; ')}`);
+}
+
+function verifySpirv(mod) {
+  const frames = mod.variables.filter(v => {
+    const d = mod.decorations.get(v.id);
+    return mod.names.get(v.id) === 'g_frame' || (d?.get(DECOR.DescriptorSet) === 1 && d.get(DECOR.Binding) === 0);
+  });
+  if (!frames.length) return false; // unused bindings can be removed by DXC
+  const [v] = frames;
+  const d = mod.decorations.get(v.id);
+  const type = mod.types.get(v.typeId)?.pointee;
+  const block = mod.types.get(type);
+  if (frames.length !== 1 || mod.names.get(v.id) !== 'g_frame' || d?.get(DECOR.DescriptorSet) !== 1 ||
+      d.get(DECOR.Binding) !== 0 || v.storage !== STORAGE.Uniform || block?.kind !== 'struct') mismatch('SPIR-V: g_frame binding');
+  const fields = block.members.map((id, i) => {
+    const t = mod.types.get(id);
+    const matrix = t.kind === 'mat';
+    const vec = matrix ? mod.types.get(t.column) : t;
+    const scalar = vec.kind === 'vec' ? mod.types.get(vec.component) : vec;
+    let kind = scalar.kind === 'float' ? 'float' : scalar.kind === 'int' && !scalar.signed ? 'uint' : 'invalid';
+    if (scalar.width !== 32) kind = 'invalid';
+    if (vec.kind === 'vec') kind += vec.count;
+    if (matrix) {
+      // DXC transposes matrix *types* when translating HLSL to SPIR-V. A ColMajor
+      // SPIR-V vector is therefore a row of the HLSL array, at a 16-byte stride.
+      const decorations = mod.matrix.get(`${type}:${i}`);
+      if (!decorations?.has(DECOR.ColMajor) || decorations.has(DECOR.RowMajor) || decorations.get(DECOR.MatrixStride) !== 16)
+        mismatch(`SPIR-V: g_frame member ${i} matrix order or stride`);
+      kind = `row_major_${kind}x${t.columns}`;
+    }
+    return { name: mod.memberNames.get(type)?.get(i), offset: mod.memberOffsets.get(type)?.get(i), kind, size: typeSize(mod, id) };
+  });
+  verifyFields('SPIR-V', fields, typeSize(mod, type));
+  return true;
+}
+
+function verifyDxil(dump, used) {
+  const bindings = dump.split(/\r?\n/).filter(line => /^;\s+\w+\s+cbuffer\s/.test(line) && /\bg_frame\b|\bcb0,space1\b/.test(line));
+  if (!bindings.length && !used && !/^; cbuffer g_frame\s*$/m.test(dump)) return;
+  if (bindings.length !== 1 || !/^;\s+g_frame\s+cbuffer\s+.*\bcb0,space1\s+1\s*$/.test(bindings[0])) mismatch('DXIL: g_frame binding');
+  const block = /^; cbuffer g_frame\s*\n([\s\S]*?)^;\s+\} g_frame;\s+; Offset:\s*0 Size:\s*(\d+)/m.exec(dump);
+  if (!block) mismatch('DXIL: missing g_frame reflection');
+  const fields = [];
+  for (const [, type, name, offset] of block[1].matchAll(/^;\s+((?:(?:row|column)_major )?\w+) (\w+);\s+; Offset:\s*(\d+)/gm)) {
+    const kind = type.replace(' ', '_');
+    const size = { row_major_float4x4: 64, float4: 16, uint: 4, uint3: 12 }[kind];
+    fields.push({ name, kind, offset: Number(offset), size });
+  }
+  verifyFields('DXIL', fields, Number(block[2]));
+}
+
 
 function extractReflection(mod, stage) {
   const strings = [];
@@ -710,8 +789,8 @@ function stageOf(file) {
 // here, so the base build and every permutation go through exactly the same flags.
 function buildVariant(file, stage, options, { suffix = '', defines = [], dxc, dxcVersion }) {
   const rel = relative(shaderRoot, file).replace(/\.hlsl$/, '');
-  mkdirSync(join(outRoot, dirname(rel)), { recursive: true });
-  const base = join(outRoot, rel) + suffix;
+  mkdirSync(join(options.staging, dirname(rel)), { recursive: true });
+  const base = join(options.staging, rel) + suffix;
   const profile = ['-T', `${stage}_${PROFILE}`];
   const entry = stage === 'lib' ? [] : ['-E', 'main'];
   const defineFlags = defines.map(d => `-D${d.name}=${d.value}`);
@@ -725,14 +804,8 @@ function buildVariant(file, stage, options, { suffix = '', defines = [], dxc, dx
   run([dxc, ...spvFlags, '-Fo', spvPath, file], `dxc (spirv) ${label}`);
   let dxil = null;
   if (!options.noDxil) {
-    try {
-      run([dxc, ...dxilFlags, '-Fo', dxilPath, file], `dxc (dxil) ${label}`);
-      dxil = readFileSync(dxilPath);
-    } catch (error) {
-      // A missing dxil.dll is a normal state on a machine without it: the SPIR-V is still
-      // valid, so report and continue rather than failing the whole build.
-      process.stderr.write(`  dxil failed (continuing with SPIR-V only): ${String(error.message).split('\n')[0]}\n`);
-    }
+    run([dxc, ...dxilFlags, '-Fo', dxilPath, file], `dxc (dxil) ${label}`);
+    dxil = readFileSync(dxilPath);
   }
 
   const spirv = readFileSync(spvPath);
@@ -742,6 +815,8 @@ function buildVariant(file, stage, options, { suffix = '', defines = [], dxc, dx
   }
 
   const mod = parseSpirv(spirv);
+  const frame = verifySpirv(mod);
+  if (dxil) verifyDxil(run([dxc, '-dumpbin', dxilPath], `DXIL reflection ${label}`).stdout, frame);
   const refl = extractReflection(mod, stage);
   const layoutHash = computeLayoutHash(refl);
 
@@ -783,7 +858,23 @@ function frameConstantsSize(refl) {
   return last.offset + last.size;
 }
 
+// A bad last permutation must not publish any bytes from this build.
 function compile(file, options) {
+  mkdirSync(outRoot, { recursive: true });
+  const staging = mkdtempSync(join(outRoot, '.compile-'));
+  try {
+    const result = compileStaged(file, { ...options, staging });
+    const dir = dirname(relative(shaderRoot, file));
+    mkdirSync(join(outRoot, dir), { recursive: true });
+    for (const name of readdirSync(join(staging, dir)))
+      renameSync(join(staging, dir, name), join(outRoot, dir, name));
+    return result;
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+function compileStaged(file, options) {
   const stage = stageOf(file);
   if (!stage) throw new Error(`${relative(root, file)} has no stage suffix (<name>.<vs|ps|cs|ms|as|lib>.hlsl)`);
   const dxc = findDxc();
@@ -794,6 +885,7 @@ function compile(file, options) {
   const domains = parsePermutationDomains(sourceText);
   const v = buildVariant(file, stage, options, { dxc, dxcVersion });
   const { refl, mod, layoutHash } = v;
+  const published = join(outRoot, relative(options.staging, v.spvPath));
 
   const inputs = refl.vertices.length;
   const quoted = value => `0x${value.toString(16).padStart(16, '0')}`;
@@ -848,7 +940,7 @@ function compile(file, options) {
     local_size: mod.localSize,
     source: relative(root, file),
     compiler: `dxc ${dxcVersion}`,
-    flags: [...SPIRV_FLAGS, '-Fo', relative(root, v.spvPath)].join(' '),
+    flags: [...SPIRV_FLAGS, '-Fo', relative(root, published)].join(' '),
     layout_hash: quoted(layoutHash[0]) + quoted(layoutHash[1]).slice(2),
     spirv_sha256: v.spirvSha256,
     dxil_sha256: v.dxilSha256,
@@ -889,7 +981,7 @@ function compile(file, options) {
   }
 
   return {
-    shader: relative(root, file), stage, spvPath: v.spvPath, json, blobBytes, inputs,
+    shader: relative(root, file), stage, spvPath: published, json, blobBytes, inputs,
     metal: v.metal, domains, variants,
   };
 }

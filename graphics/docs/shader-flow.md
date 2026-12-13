@@ -356,3 +356,53 @@ Verified on this host: `frame_setup.cs`, `fullscreen.vs` and `tonemap.ps` all co
 `spirv-val --target-env vulkan1.3`, produce the binding numbers in the table above, report
 416-byte frame constants whose 18 members match `offsetof` exactly, and carry a matching
 digest. The Metal leg reports that SPIRV-Cross is absent and continues rather than failing.
+
+## Frame ABI and hardware qualification (B11)
+
+`shaders/include/grail_frame.def` is the 416-byte wire schema. The C inspector checks
+`gr_frame_constants` against it at compile time (including each scalar type and array extent).
+Before publishing any permutation the packager verifies the effective SPIR-V member layout
+and the DXC dump of each compiled DXIL container separately. The frame binding is set 1,
+binding 0 (`b0,space1`). DXC represents HLSL rows as SPIR-V columns. A 4×4 row-major float
+matrix has 16-byte rows: `view[1][2]` is byte 24, **not** 36. `-Zpr` alone proves nothing.
+`--no-dxil` is an explicit SPIR-V-only build; otherwise a failed DXIL compile fails the build.
+`error[E6147]` rejects schema mismatches before publishing the package. The ordinary layout
+hash remains a resource-layout key, not a device ABI check.
+
+### Owner pass: Vulkan, D3D12, Metal (separate receipts)
+
+On each native host, record commit, compiler/tool versions, GPU, OS and driver. Run
+`GRAIL=$(bun tools/native.mjs build) python3 research/experiments/foundations44/gate/accept.py B11`
+on the build host first. In a clean scratch tree add `asuint(g_frame.view[1][2]) ^ ` before
+`g_push.seed` in the **value expression** of `core/frame_setup.cs.hlsl`. Build this probe with
+`node graphics/tools/shader.mjs graphics/shaders/core/frame_setup.cs.hlsl` (add `--metal`
+for SPIRV-Cross, then build MSL with the Apple SDK). Save SHA-256 of the binaries actually used.
+Never dispatch a rejected permutation.
+
+1. Use a hardware adapter with validation enabled. Follow the dispatch, barriers and readback
+   in `graphics/tests/test_vk_backend.c` or `test_d3d12_backend.c`. On Metal bind the generated
+   argument buffers and frame slot, dispatch the MSL kernel, then synchronize the managed output
+   or blit private output into a shared buffer and wait for command-buffer completion.
+2. Zero the frame, set `version=1`, `view[6]=1.0f`, `view[9]=-2.0f`. Bind a fresh 256-byte
+   storage buffer at the push constant's `counters_slot`, `count=64`, `seed=12345`. Dispatch
+   one 64-thread group. Wait for completion and read back all 64 little-endian uint32s.
+3. Compare **every** word with the CPU oracle below. Repeat once identically, once with only
+   `view[9]` changed (must be identical) and once with `view[6]=-2.0f` (must change and match).
+
+```python
+import struct
+
+def expected(view6):
+    bits, = struct.unpack('<I', struct.pack('<f', view6))
+    for i in range(64):
+        x = bits ^ 12345 ^ ((i * 0x9e3779b9) & 0xffffffff)
+        x = ((x ^ (x >> 16)) * 0x7feb352d) & 0xffffffff
+        yield x ^ (x >> 15)
+
+# actual is the 256-byte readback for the selected value of view6.
+assert struct.unpack('<64I', actual) == tuple(expected(view6))
+```
+
+Archive validation logs and readback bytes. A single difference, device error or validation
+error fails that backend. Missing hardware, compiler, or backend is **not run**, not a pass;
+software Vulkan, cross compilation and Metal translation do not substitute for dispatch.

@@ -55,7 +55,7 @@ test: $(TEST_BINS)
 # The C reflection inspector. It is what makes the tool's output trustworthy: it opens every
 # blob, validates it, recomputes the layout digest with an independent implementation and
 # compares every frame-constant member offset against offsetof().
-$(BUILD)/grail-reflect: src/grail_reflect_tool.c $(OBJ) $(HEADERS) | $(BUILD)
+$(BUILD)/grail-reflect: src/grail_reflect_tool.c shaders/include/grail_frame.def $(OBJ) $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(OBJ) $(LDLIBS)
 
 tool: $(BUILD)/grail-reflect
@@ -63,7 +63,7 @@ tool: $(BUILD)/grail-reflect
 shaders:
 	node tools/shader.mjs --all
 
-shader-check: shaders tool
+shader-check: shaders tool $(BUILD)/test_library
 	@set -e; for blob in $$(find ../.work/shaders -name '*.refl.bin'); do \
 		$(BUILD)/grail-reflect $$blob >/dev/null || { \
 			echo "FAILED: $$blob"; $(BUILD)/grail-reflect $$blob; exit 1; }; \
