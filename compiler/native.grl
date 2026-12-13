@@ -20054,6 +20054,16 @@ fn find_field<a, b>(c: &a mut C, decl: u64, n: &b [u8]) -> u64 {
     fail(&mut c, msg);
     return 0;
 }
+// find_field without the error: NO_TYPE when the record has no such field.
+fn find_field_or_none<a, b>(c: &a mut C, decl: u64, n: &b [u8]) -> u64 {
+    first := c.decls[decl].first;
+    for i in c.decls[decl].count {
+        if same(c.fields[first + i].name, n) {
+            return i;
+        }
+    }
+    return NO_TYPE;
+}
 fn field_ty<a>(c: &a mut C, decl: u64, index: u64) -> u64 {
     d := &c.decls[decl];
     k := d.first + index;
@@ -42509,7 +42519,7 @@ fn place<a>(c: &a mut C, write: u64, slot: u64) -> Val {
     name := ident(&mut c);
     mut l := find_local(&mut c, name);
     if l == 0 {
-        return capture_place(&mut c, name, write);
+        return capture_place(&mut c, capture_key_ahead(&mut c, name), write);
     }
     id := local_id(&mut c, l - 1);
     ty := local_ty(&mut c, l - 1);
@@ -54795,6 +54805,43 @@ fn capture_index<a, b>(names: &a u8[][], name: &b [u8]) -> u64 {
     return 0;
 }
 // Index + 1 of a capture of the closure being compiled, or 0.
+// The capture key a use of `root` in the closure body names, at the token after `root`: `root`
+// itself, or the longest borrowed field path of it the use reads through (`v.a` for `v.a.len()`
+// under `[&v.a]`). A use outside every path of a binding captured by paths is refused.
+fn capture_key_ahead<a, b>(c: &a mut C, root: &b [u8]) -> u8[] {
+    current := c.closure_env;
+    if current == 0 {
+        return root.copy();
+    }
+    keys := copy_names(&c.closures[current - 1].captures);
+    if !keys_have_path(&keys, root) {
+        return root.copy();
+    }
+    fields := use_fields(&mut c, c.pos - 1);
+    m := path_capture_match(&keys, root, &fields);
+    if m == 0 {
+        mut msg := copy_bytes("this closure borrows `");
+        push_bytes(&mut msg, root);
+        push_bytes(&mut msg, "` only along the paths its list names, and this use is outside them");
+        fail(&mut c, msg);
+    }
+    return keys[m - 1].copy();
+}
+// `name` itself when it is a capture key of the closure being compiled, else the first key that
+// borrows a path of it (the probe binds the binding once, whatever paths of it are captured).
+fn capture_key_of<a, b>(c: &a mut C, name: &b [u8]) -> u8[] {
+    current := c.closure_env;
+    if current == 0 {
+        return name.copy();
+    }
+    keys := copy_names(&c.closures[current - 1].captures);
+    for j in keys.len() {
+        if same(key_root(keys[j]), name) {
+            return keys[j].copy();
+        }
+    }
+    return name.copy();
+}
 fn capture_of<a, b>(c: &a mut C, name: &b [u8]) -> u64 {
     current := c.closure_env;
     if current == 0 {
@@ -55013,11 +55060,12 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
                     cap_names.push(name);
                     cap_types.push(t);
                     cap_mut.push(c.locals[local - 1].mutable);
-                } else if capture_of(&mut c, name) != 0 {
+                } else if capture_of(&mut c, capture_key_of(&mut c, name)) != 0 {
                     // A capture of the closure whose body this is: the probe has no environment,
-                    // so it is bound to the type that body sees.
-                    cap_types.push(capture_place_type(&mut c, name));
-                    cap_mut.push(capture_writable(&mut c, name));
+                    // so it is bound to the type that body sees (a path capture's: the binding's).
+                    key := capture_key_of(&mut c, name);
+                    cap_types.push(capture_place_type(&mut c, key));
+                    cap_mut.push(capture_writable(&mut c, key));
                     cap_names.push(name);
                 }
             }
@@ -55315,6 +55363,140 @@ const CAPTURE_EXCLUSIVE: u64 = 4;
 // A borrowed capture of the enclosing closure, borrowed again: a local of its name already holds the
 // reborrow, and the closure keeps that reference and reads through it like a borrowed capture.
 const CAPTURE_RELENT: u64 = 5;
+// A capture's key is the binding's name, or for a borrowed field path the name and its fields joined
+// by dots (`v.a.b`, from `[&v.a.b]`). The binding a key names:
+fn key_root<a>(key: &a [u8]) -> u8[] {
+    mut out := u8[];
+    for i in key.len() {
+        if key[i] == 46 {
+            return out;
+        }
+        out.push(key[i]);
+    }
+    return out;
+}
+// The fields a key names after its binding (none for a whole binding).
+fn key_fields<a>(key: &a [u8]) -> u8[][] {
+    mut out := u8[][];
+    mut part := u8[];
+    mut seen := false;
+    for i in key.len() {
+        if key[i] == 46 {
+            if seen {
+                out.push(part.copy());
+            }
+            part = u8[];
+            seen = true;
+        } else {
+            part.push(key[i]);
+        }
+    }
+    if seen {
+        out.push(part);
+    }
+    return out;
+}
+// The fields a use of a binding at token `i` reads through (`v.a.b.len()` → a, b): a `.name` chain,
+// stopping before a method call.
+fn use_fields<a>(c: &a mut C, i: u64) -> u8[][] {
+    mut out := u8[][];
+    mut q := i + 1;
+    while (kind_at(&mut c, q) == 46) && (kind_at(&mut c, q + 1) == 1) && (kind_at(&mut c, q + 2) != 40) {
+        out.push(tok_text(&mut c, q + 1));
+        q += 2;
+    }
+    return out;
+}
+// Of `keys`, the one a use of `root` through `fields` falls under: the longest key on `root` whose
+// fields begin the use's (index + 1), or 0.
+fn path_capture_match<a, b, d>(keys: &a u8[][], root: &b [u8], fields: &d u8[][]) -> u64 {
+    mut best := 0;
+    mut best_len := 0;
+    for j in keys.len() {
+        if !same(key_root(keys[j]), root) {
+            continue;
+        }
+        kf := key_fields(keys[j]);
+        if kf.len() > fields.len() {
+            continue;
+        }
+        mut fits := true;
+        for f in kf.len() {
+            if !same(kf[f], fields[f]) {
+                fits = false;
+            }
+        }
+        if fits && ((best == 0) || (kf.len() > best_len)) {
+            best = j + 1;
+            best_len = kf.len();
+        }
+    }
+    return best;
+}
+// Whether one of `keys` borrows a field path of `root` (rather than `root` whole).
+fn keys_have_path<a, b>(keys: &a u8[][], root: &b [u8]) -> bool {
+    for j in keys.len() {
+        if (keys[j].len() > root.len()) && same(key_root(keys[j]), root) {
+            return true;
+        }
+    }
+    return false;
+}
+// Whether the use of a binding of type `ty` at token `i` (with its field path) writes it: an
+// assignment to it or into it, a mutating method on the place the path reaches, or `&mut`.
+fn use_writes<a>(c: &a mut C, i: u64, end: u64, ty: u64) -> bool {
+    fields := use_fields(&mut c, i);
+    mut t := ty;
+    mut last := i;
+    for f in fields.len() {
+        bt := base_type(&mut c, t);
+        if (ty_kind(&mut c, bt) != 8) || (c.decls[type_decl(&c, bt)].is_enum != 0) {
+            break;
+        }
+        k := find_field_or_none(&mut c, type_decl(&c, bt), fields[f]);
+        if k == NO_TYPE {
+            break;
+        }
+        t = field_type(&mut c, bt, k);
+        last += 2;
+    }
+    if capture_written_at(&mut c, last, end, t) {
+        return true;
+    }
+    return (i > 1) && (kind_at(&mut c, i - 2) == 38) && same(tok_text(&mut c, i - 1), "mut");
+}
+// A reference to the binding `id` whose loan covers only the field path `fields` of it (`&v.a`
+// in a capture list): the closure reaches `v` through it, and only along that path.
+fn path_reference<a, b>(c: &a mut C, id: u64, ty: u64, fields: &b u8[][], write: u64, at: u64) -> Val {
+    if fields.len() == 0 {
+        return place_slot(&mut c, id, ty, write);
+    }
+    mut place := place_of(&mut c, id);
+    mut t := ty;
+    for f in fields.len() {
+        bt := base_type(&mut c, t);
+        if (ty_kind(&mut c, bt) != 8) || (c.decls[type_decl(&c, bt)].is_enum != 0) {
+            fail_at(&mut c, at, "a capture path goes through record fields");
+        }
+        d := type_decl(&c, bt);
+        k := find_field_or_none(&mut c, d, fields[f]);
+        if k == NO_TYPE {
+            fail_at(&mut c, at, "a capture path names a field the record does not have");
+        }
+        check_field_access(&mut c, d, k, at, "read");
+        t = field_type(&mut c, bt, k);
+        place = member_place(&mut c, place, k, t);
+    }
+    if write != 0 {
+        require_mutable_binding(&mut c, id, 1);
+    }
+    slot := slot_reference(&mut c, id, ty);
+    out := reference_type(&mut c, ty, write != 0);
+    own(&mut c, slot, out);
+    bind_loan(&mut c, slot, id, place, write);
+    set_target(&mut c, slot, place_of(&mut c, id), slot + 1);
+    return val(slot, out);
+}
 // Whether `how` keeps a reference in the environment that the body reads through.
 fn capture_lent(how: u64) -> bool {
     return (how == CAPTURE_SHARED) || (how == CAPTURE_EXCLUSIVE) || (how == CAPTURE_RELENT);
@@ -55329,6 +55511,10 @@ fn capture_list_end<a>(c: &a mut C, i: u64) -> u64 {
     while true {
         if (kind_at(&mut c, q) == 1) && (is_at(&mut c, q, "copy") || is_at(&mut c, q, "move")) && (kind_at(&mut c, q + 1) == 1) {
             q += 2;
+            // `copy v.x` is read as a list so it can be refused by name (closure_literal).
+            while (kind_at(&mut c, q) == 46) && (kind_at(&mut c, q + 1) == 1) {
+                q += 2;
+            }
         } else if kind_at(&mut c, q) == 38 {
             q += 1;
             if is_at(&mut c, q, "mut") && (kind_at(&mut c, q + 1) == 1) {
@@ -55338,6 +55524,10 @@ fn capture_list_end<a>(c: &a mut C, i: u64) -> u64 {
                 return 0;
             }
             q += 1;
+            // `&v.a.b`: a borrow of a field path.
+            while (kind_at(&mut c, q) == 46) && (kind_at(&mut c, q + 1) == 1) {
+                q += 2;
+            }
         } else {
             return 0;
         }
@@ -55392,7 +55582,18 @@ fn closure_literal<a>(c: &a mut C) -> Val {
                 expect(&mut c, "copy");
             }
             at := c.pos;
-            name := ident(&mut c);
+            mut name := ident(&mut c);
+            if (how != CAPTURE_SHARED) && (how != CAPTURE_EXCLUSIVE) && is(&mut c, ".") {
+                fail(&mut c, "`copy` and `move` take a whole binding; a field path is borrowed (`&v.a`, `&mut v.a`)");
+            }
+            if (how == CAPTURE_SHARED) || (how == CAPTURE_EXCLUSIVE) {
+                // `&v.a.b`: the key of a borrowed field path.
+                while is(&mut c, ".") && (next_kind(&mut c) == 1) {
+                    advance(&mut c);
+                    name.push(46);
+                    push_bytes(&mut name, ident(&mut c));
+                }
+            }
             if capture_index(&listed, name) != 0 {
                 c.pos = at;
                 fail(&mut c, "a name appears twice in a capture list");
@@ -55633,6 +55834,8 @@ fn closure_literal<a>(c: &a mut C) -> Val {
                     && closure_free_name(&mut c, name, &captures) {
                     if find_local(&mut c, name) != 0 {
                         captures.push(name);
+                    } else if (c.closure_env != 0) && keys_have_path(&c.closures[c.closure_env - 1].captures, name) {
+                        fail_at(&mut c, i, "a closure inside this one cannot use a binding this one borrows along a path: list it whole (`&v`) in the enclosing closure");
                     } else if capture_indirect(&mut c, name) {
                         // A capture the enclosing closure borrows: this one borrows the same place
                         // again, through a reborrow of the enclosing field's reference bound to a
@@ -55718,8 +55921,13 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         how.push(CAPTURE_IMPLIED);
     }
     if has_list {
+        // Every binding the body names is under some entry: its name, or a path of it.
+        mut listed_roots := u8[][];
+        for l in listed.len() {
+            listed_roots.push(key_root(listed[l]));
+        }
         for j in captures.len() {
-            if capture_index(&listed, captures[j]) == 0 {
+            if capture_index(&listed_roots, captures[j]) == 0 {
                 mut at := start;
                 while (at < end) && !((kind_at(&mut c, at) == 1) && same(tok_text(&mut c, at), captures[j])) {
                     at += 1;
@@ -55738,24 +55946,54 @@ fn closure_literal<a>(c: &a mut C) -> Val {
                 fail_at(&mut c, at, msg);
             }
         }
-        mut ordered := u8[][];
+        // Which entry each use falls under, and which entries the body writes through.
         mut ordered_written := u64[];
+        for l in listed.len() {
+            ordered_written.push(0);
+        }
+        mut q := start;
+        while q < end {
+            if (kind_at(&mut c, q) == 1) && (capture_index(&captures, tok_text(&mut c, q)) != 0) {
+                pk := kind_at(&mut c, q - 1);
+                nk := kind_at(&mut c, q + 1);
+                if (pk != 46) && (pk != 260) && (nk != 58) && (nk != 260) {
+                    root := tok_text(&mut c, q);
+                    fields := use_fields(&mut c, q);
+                    m := path_capture_match(&listed, root, &fields);
+                    if m == 0 {
+                        mut msg := copy_bytes("this closure borrows `");
+                        push_bytes(&mut msg, root);
+                        push_bytes(&mut msg, "` only along the paths its list names, and this use is outside them");
+                        mut help := copy_bytes("list the path this use reads, or `&");
+                        push_bytes(&mut help, root);
+                        push_bytes(&mut help, "` whole");
+                        diag_help(&mut c, help);
+                        fail_at(&mut c, q, msg);
+                    }
+                    local := find_local(&mut c, root);
+                    if (ordered_written[m - 1] == 0) && (local != 0) && use_writes(&mut c, q, end, local_ty(&mut c, local - 1)) {
+                        ordered_written[m - 1] = 1;
+                    }
+                }
+            }
+            q += 1;
+        }
+        mut ordered := u8[][];
         how = u64[];
         for l in listed.len() {
-            j := capture_index(&captures, listed[l]);
-            if j == 0 {
-                if find_local(&mut c, listed[l]) == 0 {
-                    fail_at(&mut c, listed_at[l], "a capture list names a binding of the enclosing body");
-                }
-                ordered_written.push(0);
-            } else {
-                ordered_written.push(written[j - 1]);
+            root := key_root(listed[l]);
+            path := listed[l].len() > root.len();
+            if find_local(&mut c, root) == 0 {
+                fail_at(&mut c, listed_at[l], "a capture list names a binding of the enclosing body");
             }
             ordered.push(listed[l].copy());
             mut entry := listed_how[l];
-            local := find_local(&mut c, listed[l]);
+            local := find_local(&mut c, root);
             ty := local_ty(&mut c, local - 1);
-            if capture_index(&relent, listed[l]) != 0 {
+            if capture_index(&relent, root) != 0 {
+                if path {
+                    fail_at(&mut c, listed_at[l], "a capture the enclosing closure borrows is borrowed again whole: list it without a path");
+                }
                 if (entry != CAPTURE_SHARED) && (entry != CAPTURE_EXCLUSIVE) {
                     fail_at(&mut c, listed_at[l], "a capture the enclosing closure borrows can only be borrowed again: list it with `&` or `&mut`");
                 }
@@ -55768,8 +56006,8 @@ fn closure_literal<a>(c: &a mut C) -> Val {
             if ((entry == CAPTURE_SHARED) || (entry == CAPTURE_EXCLUSIVE)) && capture_borrow(&mut c, ty) {
                 // A shared reference, view or slice is itself a loan: `&r` shares it as `copy r`
                 // does. An exclusive one is handed over whole.
-                if (entry == CAPTURE_EXCLUSIVE) || (ty_mode(&mut c, ty) != 0) {
-                    fail_at(&mut c, listed_at[l], "an exclusive reference is captured whole: list it with `move`");
+                if path || (entry == CAPTURE_EXCLUSIVE) || (ty_mode(&mut c, ty) != 0) {
+                    fail_at(&mut c, listed_at[l], "a reference is captured whole: list it with `copy` (a shared one) or `move`");
                 }
                 entry = CAPTURE_COPY;
             }
@@ -55819,14 +56057,14 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         mut lent_types := u64[];
         for j in captures.len() {
             name := &captures[j];
-            local := find_local(&mut c, name);
+            local := find_local(&mut c, key_root(name));
             id := local_id(&mut c, local - 1);
             ty := local_ty(&mut c, local - 1);
             if capture_lent(how[j]) {
                 mut r := val(id, ty);
                 if how[j] != CAPTURE_RELENT {
                     commit_flex(&mut c, local - 1);
-                    r = place_slot(&mut c, id, ty, (how[j] == CAPTURE_EXCLUSIVE).u64());
+                    r = path_reference(&mut c, id, ty, &key_fields(name), (how[j] == CAPTURE_EXCLUSIVE).u64(), start);
                 }
                 add_region(&mut caps, capture_region(&mut c, r.t));
                 lent.push(r.t);
@@ -55907,7 +56145,7 @@ fn closure_literal<a>(c: &a mut C) -> Val {
     mut caps := u64[];
     for j in captures.len() {
         name := &captures[j];
-        local := find_local(&mut c, name);
+        local := find_local(&mut c, key_root(name));
         id := local_id(&mut c, local - 1);
         ty := local_ty(&mut c, local - 1);
         if contains_task(&mut c, ty, 0) {
@@ -55925,7 +56163,7 @@ fn closure_literal<a>(c: &a mut C) -> Val {
                 // The binding is read and written through the loan from now on, not known to hold
                 // the literal it was declared with (as `&mut x` commits it in `place`).
                 commit_flex(&mut c, local - 1);
-                r = place_slot(&mut c, id, ty, (how[j] == CAPTURE_EXCLUSIVE).u64());
+                r = path_reference(&mut c, id, ty, &key_fields(name), (how[j] == CAPTURE_EXCLUSIVE).u64(), start);
             }
             add_region(&mut caps, capture_region(&mut c, r.t));
             field := capture_field_type(&mut c, r.ty);
@@ -63746,7 +63984,8 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         v := field_path(&mut c, id, ty, 0);
         return val(signed_word(&mut c, v.t, v.ty), v.ty);
     }
-    captured := capture_field(&mut c, first, 0, 0);
+    key := capture_key_ahead(&mut c, first);
+    captured := capture_field(&mut c, key, 0, 0);
     if captured.ty != NO_TYPE {
         // A captured shared reference, view or slice read as a value is re-borrowed - `load(&name)`,
         // which keeps the loan it came from - so it can be passed on, bound or returned without
@@ -63755,7 +63994,7 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         if ((ck == 5) || (ck == 7) || (ck == 27)) && (ty_mode(&mut c, captured.ty) == 0) && (c.validating == 0) {
             nk := kind(&mut c);
             if (nk != 91) && (nk != 46) {
-                field := capture_field(&mut c, first, 1, 0);
+                field := capture_field(&mut c, key, 1, 0);
                 return deref_value(&mut c, field);
             }
         }
@@ -72295,11 +72534,12 @@ fn statement_body<a>(c: &a mut C) {
         }
         mut l := find_local(&mut c, name);
         if l == 0 {
-            if capture_of(&mut c, name) != 0 {
+            key := capture_key_ahead(&mut c, name);
+            if capture_of(&mut c, key) != 0 {
                 // A capture is a field of the closure's environment: the store goes through an
                 // exclusive reference to that field, which only an `FnMut` closure may take.
                 if (kind(&mut c) == 46) && (next_kind(&mut c) != 40) {
-                    head := capture_place(&mut c, name, 1);
+                    head := capture_place(&mut c, key, 1);
                     a := assign_field_path(&mut c, head.t, head.ty);
                     target := a.t;
                     fieldty := ty_arg(&mut c, a.ty);
@@ -72307,7 +72547,7 @@ fn statement_body<a>(c: &a mut C) {
                     assignment_tail(&mut c, 0, head.t, head.ty, target, u64[1, fieldty, c.ref_assign_d, c.ref_assign_k, c.ref_assign_base, c.ref_assign_rty], none, 0, 0, 0, 0, 0, 0, assign_start);
                     return;
                 }
-                capture_assignment(&mut c, name);
+                capture_assignment(&mut c, key);
                 return;
             }
             here_module := module_copy(&mut c);

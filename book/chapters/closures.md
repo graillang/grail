@@ -179,6 +179,10 @@ len := [move bytes] || bytes.len();        // the closure owns bytes
 | `&x` | a shared borrow; the body reads `x` itself | readable, not writable |
 | `&mut x` | an exclusive borrow; the body reads and writes `x` itself | unusable |
 
+A borrow can name a field path: `[&v.a] || v.a.len()` borrows only `v.a`, so `v.b` stays
+writable while the closure lives, and `[&mut v.a, &v.b]` borrows the two fields separately. The body
+may use the binding only along the paths its list names.
+
 A list names every capture: a name the body uses that is not in the list is an error, with a help
 line that offers the three entries. `copy` needs a Copy value (it never clones); `&x` of a shared
 reference shares that reference, and an exclusive reference is listed with `move`. Writing a capture

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Closures:** A capture list can borrow a field path (`[&v.a] || v.a.len()`, `[&mut v.q.x]`), so the rest of the record stays usable while the closure lives. The body may use the binding only along the listed paths.
+
 - **Breaking: `process::Child` is linear.** A spawned child must be reaped with `wait(self)`; one left unwaited is a compile error (E6202). Its fields are private; use `id()`. [Processes](book/chapters/standard-library.md#processes)
 
 - **Formatting:** an operator after a postfix dereference (`hash.* ^ x`) stays binary, and generic lists with callable bounds such as `<Cb: FnMut(&u64) -> bool>` are no longer spaced as comparisons.
