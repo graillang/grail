@@ -3113,6 +3113,63 @@ fn record_unit_surfaces<a, b, c, d, e, f>(
 // cut into parts (llvm::split_module) compiled at once - as many as the build's jobserver grants,
 // about one per 4 MB of IR - and linked into one relocatable OUT.o. A release unit's optimisation is
 // then bounded by its largest part rather than by the whole module.
+fn apply_positions<a, b, d, e>(clang: &a u8[][], inputs: &b u8[][], table: &d mut u64[], base: &e [u8], opt: &e [u8]) -> u8[][] {
+    mut parts := u8[][];
+    mut coords := u8[];
+    for i in table.len() {
+        cache_decimal(&mut coords, table[i]);
+        coords.push(10);
+    }
+    positions := store_hash(coords);
+    for i in inputs.len() {
+        mut read := u8[][];
+        mut write := u8[][];
+        for k in clang.len() {
+            if !eq(item(&clang, k), "-c") { read.push(item(&clang, k)); }
+            write.push(item(&clang, k));
+        }
+        read.push(copy("-x"));
+        read.push(copy("ir"));
+        read.push(copy("-S"));
+        read.push(copy("-emit-llvm"));
+        read.push(copy("-Xclang"));
+        read.push(copy("-disable-llvm-passes"));
+        read.push(item(&inputs, i));
+        read.push(copy("-o"));
+        stem := cat(cat(base, ".pos."), decimal(i));
+        path := cat(stem, ".ll");
+        object := cat(stem, ".o");
+        key := cat(positions, store_hash(read_if_present(item(&inputs, i))));
+        stamp := cat(stem, ".stamp");
+        old := read_if_present(stamp);
+        if (old.len() == key.len() + 64) && starts(old, key) {
+            bytes := read_if_present(object);
+            if valid_part_object(bytes) && eq(store_hash(bytes), old[key.len()..old.len()]) {
+                parts.push(object);
+                continue;
+            }
+        }
+        read.push(path.copy());
+        if host::command(read) != 0 {
+            return u8[][];
+        }
+        ir := llvm::positions(host::read_file(path), &mut table, true);
+        host::write_file(path, ir);
+        write.push(copy(opt));
+        write.push(copy("-Xclang"));
+        write.push(copy("-disable-llvm-passes"));
+        write.push(path);
+        write.push(copy("-o"));
+        write.push(object.copy());
+        if host::command(write) != 0 {
+            return u8[][];
+        }
+        digest := store_hash(read_if_present(object));
+        cache_checked_write(stamp, cat(key, digest));
+        parts.push(object);
+    }
+    return parts;
+}
 fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
     // `--native PATH`: a release unit's native part, put into OUT's archive beside the parts (ThinLTO
     // only), so the unit object is written in one step.
@@ -3143,7 +3200,8 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
             thin = true;
         }
     }
-    text := host::read_file(input);
+    mut table := u64[];
+    text := llvm::positions(host::read_file(input), &mut table, false);
     // Split by IR size alone (up to 16 normal buckets, plus any isolated giant functions) so both
     // ThinLTO and `--lto=off` get fine-grained parallelism and stable per-part cache keys across
     // single-function edits and varying `GRAIL_JOBS`.
@@ -3189,7 +3247,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
     if thin {
         opt_flag = copy("-O1");
     }
-    if (wanted < 2) && !thin {
+    if (wanted < 2) && !thin && (table.len() == 0) {
         jobs::give_all(&mut js);
         mut run := u8[][];
         for c in clang.len() {
@@ -3312,7 +3370,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
             keyed.push(0);
         }
         push_bytes(&mut keyed, part_text);
-        key_stem := decimal(xxhash::hash64(keyed, 0));
+        key_stem := store_hash(keyed);
         stored := path_join(parts_store, cat(key_stem, ".o"));
         stored_sha := path_join(parts_store, cat(key_stem, ".sha"));
         if host::exists(stored) != 0 {
@@ -3339,6 +3397,7 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
         if !has_opt {
             run.push(opt_flag.copy());
         }
+        if table.len() != 0 { run.push(copy("-emit-llvm")); }
         run.push(part.copy());
         run.push(copy("-o"));
         run.push(object.copy());
@@ -3530,6 +3589,15 @@ fn llvm_compile_command<a>(args: &a u8[][]) -> u64 {
             push_bytes(&mut sha_dest, ".sha");
             cache_checked_write(sha_dest, digest);
         }
+    }
+    if table.len() != 0 {
+        mut files := u8[][];
+        mut offset: u64 = 0;
+        if native.len() != 0 { offset = 1; }
+        for j in offset..objects.len() { files.push(item(&objects, j)); }
+        live := apply_positions(&clang, &files, &mut table, input, opt_flag);
+        if live.len() != files.len() { return 1; }
+        for j in live.len() { objects[offset + j] = item(&live, j); }
     }
     if thin {
         return thin_archive(output, &objects);

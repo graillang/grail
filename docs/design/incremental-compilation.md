@@ -319,6 +319,17 @@ bytes. Its unit's text starts after the marker (the point `func` takes a unit ba
 and a hit or a worker's unit opens the part before it is applied, so since the parallel-bodies pass
 the first body is a unit like any other.
 
+### Release objects and source positions
+
+`grail llvm-compile` replaces each source line and column in the lifted module with a module-local
+site number before splitting and optimizing it. This applies to statement trap records, function-entry
+stack-fault records and LLVM `!DILocation`/`!DISubprogram` metadata. A part's cache key therefore
+names its code but not its physical location. After optimizing, the current table writes the real
+positions back into each part. That final step is keyed by the optimized part and the table. A comment
+moved above a function compiles nothing new, while failures and DWARF still report the moved line.
+`tools/release-positions-test.mjs` checks the trap text, entry table and line rows under ThinLTO and
+`--lto=off`. Columns are stored in the table, not LLVM's 16-bit column field.
+
 ## Parallel bodies
 
 **Implemented** (2026-11-16, branch `gaps12-parbodies`). A unit is a value produced by compiling one

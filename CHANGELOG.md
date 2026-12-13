@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Release cache:** Moving code without changing it (for example, adding a comment above it) no longer recompiles cached LLVM parts. Bounds failures, stack-fault entries and DWARF lines still report the new location.
+
 - **C link inputs:** an unused declaration no longer links its library or object. Standalone `extern "C" lib "...";` remains an explicit module requirement.
 
 - **C symbol contracts:** conflicting prototypes are errors, even before a call. Use one `dlsym` declaration and an explicit unsafe `as_cfn` conversion.

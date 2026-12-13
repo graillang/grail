@@ -12439,6 +12439,92 @@ pub struct SplitPlan {
     pub internal: Set,
     pub internals: u64
 }
+// The optimiser sees statement numbers, never physical lines. The module-local slot table
+// is rebuilt on every lowering. It is also used to materialise positions after optimising;
+// assigning slots before splitting keeps bucket sizes independent of physical line widths.
+fn position_slot<a, b>(row: &a [u8], tag: &b [u8], start: u64) -> u64 {
+    mut i := start;
+    while i + tag.len() < row.len() {
+        if (row[i] == tag[0]) && occurs_at_safe(row, i, tag) {
+            return i + tag.len();
+        }
+        i += 1;
+    }
+    return row.len();
+}
+fn position_end<a>(row: &a [u8], off: u64) -> u64 {
+    mut end := off;
+    while (end < row.len()) && (48 <= row[end]) && (row[end] <= 57) {
+        end += 1;
+    }
+    return end;
+}
+// For !DILocation the column is only 16 bits wide. Use the line field as the index
+// and a fixed nonzero marker to keep the column present through bitcode serialization.
+pub fn positions<a, b>(text: &a [u8], table: &b mut u64[], restore: bool) -> u8[] {
+    mut start: u64 = 0;
+    mut run: u64 = 0;
+    mut out := u8[];
+    while start < text.len() {
+        mut end := start;
+        while (end < text.len()) && (text[end] != 10) {
+            end += 1;
+        }
+        row := text[start..end];
+        mut off := row.len();
+        mut tag := "";
+        if (row.len() > 0) && (row[0] == 33) {
+            off = position_slot(row, "!DILocation(line: ", 0);
+            if off != row.len() {
+                tag = ", column: ";
+            } else if position_slot(row, "!DISubprogram(", 0) < row.len() {
+                off = position_slot(row, ", line: ", 0);
+                tag = ", scopeLine: ";
+            }
+        } else if starts(row, "@\"grail.site.") || starts(row, "@grail.site.") {
+            off = position_slot(row, "), i64 ", 0);
+        } else if starts(row, "@\"grail.fs.") || starts(row, "@grail.fs.") {
+            off = position_slot(row, ", i64 ", position_slot(row, "grail.fsp.", 0));
+        }
+        if off < row.len() {
+            tail := position_end(row, off);
+            if tail > off {
+                put(&mut out, text[run..start + off]);
+                value := number_of_text(row[off..tail]);
+                mut index := value;
+                if restore {
+                    if index == 0 {
+                        out.push(48);
+                    } else {
+                        num(&mut out, table[index - 1]);
+                    }
+                } else {
+                    table.push(value);
+                    index = table.len();
+                    num(&mut out, index);
+                }
+                run = start + tail;
+                if (tag.len() != 0) && (index != 0) {
+                    second := position_slot(row, tag, tail);
+                    if second < row.len() {
+                        last := position_end(row, second);
+                        put(&mut out, row[tail..second]);
+                        if restore {
+                            num(&mut out, table[index]);
+                        } else {
+                            table.push(number_of_text(row[second..last]));
+                            out.push(49);
+                        }
+                        run = start + last;
+                    }
+                }
+            }
+        }
+        start = end + 1;
+    }
+    put(&mut out, text[run..text.len()]);
+    return out;
+}
 pub fn split_plan<a>(text: &a [u8], parts: u64) -> SplitPlan {
     mut starts := u64[];
     mut ends := u64[];
