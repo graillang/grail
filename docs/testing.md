@@ -422,6 +422,45 @@ On a loaded machine the x86-64 native suite is roughly 10–20 minutes, the aarc
 are slower because every case runs under QEMU, and the LLVM legs recompile the whole corpus. A full
 gate is 2–3 hours; run it in a watched job that logs to a file rather than holding a terminal.
 
+## Sanitizer and differential lanes
+
+Two CI lanes look for bugs the corpus pins cannot see: memory errors that happen not to change the
+output, and builds that agree with a pin but not with each other.
+
+**Sanitizers.** `bun tools/test-sanitize.mjs [abi|graphics|ffi]` builds the C in the tree with
+AddressSanitizer and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined
+-fno-sanitize-recover=all`) and runs its tests; any report fails the step.
+
+- `abi`: the C runtime ABI (`runtime/abi`) through `tools/abi-test.mjs` with `GRAIL_SANITIZE=1`.
+  The tests are ordinary C programs, so LeakSanitizer runs at their exit too.
+- `graphics`: the graphics library and its null-backend suites, `make -C graphics test` into
+  `.work/graphics-sanitize`.
+- `ffi`: the FFI shims (`tests/ffi`) through `tools/test-ffi.mjs` with `GRAIL_SANITIZE=1`: the shims
+  and the loader and thread fixtures' C are built by the host C compiler with the sanitizers, and
+  each Grail program that calls them links the compiler's shared ASan and UBSan runtimes
+  (`cc -print-file-name=libasan.so`). Host only, native backend only. A Grail program leaves through
+  `exit_group` without running `atexit`, so LeakSanitizer does not run there; out-of-bounds,
+  use-after-free and undefined behaviour in a shim do stop the fixture.
+
+Grail code is sanitized by the checking interpreter instead: `bun tools/test-check.mjs`
+([checking-interpreter.md](design/checking-interpreter.md)) runs every runnable corpus case
+interpreted, which reports use after free, double free, out-of-bounds through a pointer's own block,
+uninitialized reads, aliasing violations, data races and leaks, and holds the output to the pins.
+CI runs the two as the `sanitize-c` and `sanitize-grail` jobs (30 and 60 minutes).
+
+**Differential.** `bun tools/test-differential.mjs [--filter REGEX] [--shard i/n] [--jobs N]` takes
+every runnable corpus case (one x86-64 program with a pinned output; the selection and staging are
+shared with `test-check.mjs` in `tools/corpus-cases.mjs`) and runs it three ways: a native
+development build, an LLVM release build (`--backend=llvm` and `clang -O2`) and `grail run --check`.
+The three must agree on standard output and exit status, a signal counting as 128 plus its number.
+The pins hold each build to the case; this holds the builds to each other, so a difference shows up
+even where a pin is loose (a stderr fragment, an unpinned status), and the report names the build
+that differs and the first byte where it does. A case scoped to the native backend is compared
+native against the interpreter only. A case whose program reaches something outside the
+interpreter's subset (an unmodelled system call or C symbol) is counted by reason, not compared;
+so is a case on the known-race list. Any difference, build error or timeout fails the run.
+CI runs it as the `differential` job in four shards of at most an hour each (`--shard i/4 --jobs 4`).
+
 ## What each suite covers
 
 - `test-native.mjs <target>` — compile, run and compare `tests/native-cases.json` (execution,
@@ -436,6 +475,9 @@ gate is 2–3 hours; run it in a watched job that logs to a file rather than hol
 - `test-check.mjs` — the checking interpreter (docs/design/checking-interpreter.md) against every
   runnable corpus case and its own `tests/check-cases.json`: interpreted output and status must match
   the case's pins, and the run reports how many cases the interpreter covers.
+- `test-sanitize.mjs` — the sanitizer lane (above).
+- `test-differential.mjs` — the differential lane (above): native, LLVM release and interpreted runs
+  of every interpreter-supported corpus case must agree.
 - `test-selfhost.mjs` — the compiler compiles itself twice and the two outputs must be identical.
 - `split-test.mjs` — per-module emission: the parts must concatenate to the single assembly file, the
   objects must match it outside relocations, and the linked programs must behave identically. It also

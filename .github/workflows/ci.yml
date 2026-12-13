@@ -85,11 +85,30 @@ jobs:
       - name: C header importer (grail bindgen)
         run: bun tools/bindgen-test.mjs
 
-  # The checking interpreter (docs/design/checking-interpreter.md): every runnable corpus case run
-  # interpreted and held to its pinned output, plus the interpreter's own memory-check cases.
-  check-interpreter:
+  # Sanitizer lane (docs/testing.md, "Sanitizer and differential lanes"): the C in the tree -
+  # the runtime ABI, the graphics library and the FFI shims - built with AddressSanitizer and
+  # UndefinedBehaviorSanitizer and run through its tests; then Grail code, under the checking
+  # interpreter, which reports use after free, out-of-bounds, uninitialized reads, aliasing,
+  # data races and leaks (docs/design/checking-interpreter.md).
+  sanitize-c:
+    timeout-minutes: 30
+    name: "sanitizers: C runtime, graphics and FFI shims (ASan+UBSan)"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install a C compiler with its sanitizer runtimes, clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang lld llvm
+      - name: C runtime ABI, graphics and FFI shims under ASan+UBSan
+        run: bun tools/test-sanitize.mjs
+
+  sanitize-grail:
     timeout-minutes: 60
-    name: checking interpreter corpus
+    name: "sanitizers: Grail code (checking interpreter corpus)"
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -102,6 +121,30 @@ jobs:
           sudo apt-get install -y lld
       - name: Corpus through grail run --check
         run: bun tools/test-check.mjs --jobs 4 --min-pass 1100
+
+  # Differential lane (docs/testing.md, "Sanitizer and differential lanes"): every corpus case the
+  # checking interpreter supports runs as a native development build, an LLVM release build and
+  # `grail run --check`, and the three must print the same output and exit the same way. Four
+  # shards keep each job inside a hosted runner's hour.
+  differential:
+    timeout-minutes: 60
+    name: "differential: native dev, LLVM release and run --check (shard ${{ matrix.shard }})"
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install clang, lld and llvm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
+      - name: Three builds of each interpreter-supported case must agree
+        run: bun tools/test-differential.mjs --shard ${{ matrix.shard }} --jobs 4
 
   # LLVM backend: the native execution suite with every program lowered through
   # compiler/llvm.grl and clang -O2 (docs/design/llvm-backend.md).

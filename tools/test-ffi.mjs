@@ -327,7 +327,33 @@ const fixtures = [
     modules: ['lib/thread.grl', 'lib/time.grl'],
   },
 ];
-const selected = process.argv[2] ? [targetName(process.argv[2])] : [hostTarget, ...targets.filter(t => t !== hostTarget)];
+// GRAIL_SANITIZE=1 (tools/test-sanitize.mjs): the C shims are built with AddressSanitizer and
+// UndefinedBehaviorSanitizer by the host C compiler and the programs link its shared sanitizer
+// runtimes, so a shim that reads or writes outside what Grail passed it stops the fixture. Host only.
+const sanitize = process.env.GRAIL_SANITIZE === '1';
+const sanitizeFlags = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer', '-g'];
+const hostCC = process.env.CC ?? 'cc';
+const sanitizerRuntimes = sanitize ? ['libasan.so', 'libubsan.so'].map(lib => {
+  const found = spawnSync(hostCC, [`-print-file-name=${lib}`], { encoding: 'utf8' }).stdout.trim();
+  if (!found || !found.startsWith('/')) throw new Error(`${hostCC} has no ${lib}: install the compiler's sanitizer runtimes`);
+  return found;
+}) : [];
+if (sanitize) {
+  // Programs linked against the instrumented shims must never come from (or go to) the shared
+  // build store: its key does not cover the shim objects.
+  process.env.GRAIL_NO_BUILD_CACHE = '1';
+}
+const sanitizerEnv = sanitize ? {
+  ASAN_OPTIONS: 'halt_on_error=1:abort_on_error=0:detect_leaks=0:verify_asan_link_order=0',
+  UBSAN_OPTIONS: 'halt_on_error=1:print_stacktrace=1',
+} : {};
+// The C compiler and target flags for a shim: clang for every target, or the host compiler with the
+// sanitizers when sanitizing.
+function shimCompiler(target) {
+  if (sanitize) return [hostCC, ...sanitizeFlags];
+  return [process.env.GRAIL_ASSEMBLER ?? 'clang', `--target=${triples[target]}`];
+}
+const selected = sanitize ? [hostTarget] : process.argv[2] ? [targetName(process.argv[2])] : [hostTarget, ...targets.filter(t => t !== hostTarget)];
 const compiler = buildCompiler();
 const work = join(root, '.work/ffi');
 let executed = 0;
@@ -339,15 +365,16 @@ function shim(target) {
   mkdirSync(directory, { recursive: true });
   const object = join(directory, 'shim.o');
   const flags = target === 'riscv64' ? ['-march=rv64imafd', '-mabi=lp64d'] : [];
-  const result = spawnSync(process.env.GRAIL_ASSEMBLER ?? 'clang', [
-    `--target=${triples[target]}`, ...flags, '-c', '-O1', '-ffreestanding',
+  const [shimCC, ...shimFlags] = shimCompiler(target);
+  const result = spawnSync(shimCC, [
+    ...shimFlags, ...flags, '-c', '-O1', '-ffreestanding',
     '-fno-stack-protector', '-fno-pic', join(root, 'tests/ffi/shim.c'), '-o', object,
   ], { cwd: root, maxBuffer: 16 * 1024 * 1024, timeout: 900_000 });
   if (result.status !== 0) throw new Error(`shim.c for ${target} failed: ${result.stderr}`);
   if (target === 'x86_64') {
     // The __m256 functions, built for AVX so their vectors travel in ymm registers (vectors256).
-    const avx = spawnSync(process.env.GRAIL_ASSEMBLER ?? 'clang', [
-      `--target=${triples[target]}`, '-mavx', '-c', '-O1', '-ffreestanding', '-fno-stack-protector', '-fno-pic',
+    const avx = spawnSync(shimCC, [
+      ...shimFlags, '-mavx', '-c', '-O1', '-ffreestanding', '-fno-stack-protector', '-fno-pic',
       join(root, 'tests/ffi/vector_avx_shim.c'), '-o', join(directory, 'shim_avx.o'),
     ], { cwd: root, maxBuffer: 16 * 1024 * 1024, timeout: 900_000 });
     if (avx.status !== 0) throw new Error(`vector_avx_shim.c failed: ${avx.stderr}`);
@@ -372,13 +399,15 @@ for (const target of selected) {
   if ((target === hostTarget) || sysroot) {
     const cross = sysroot ? [`--target=${triples[target]}`, `--sysroot=${sysroot}`, '-fuse-ld=lld', '-nostdlib',
       ...(target === 'riscv64' ? ['-march=rv64imafd', '-mabi=lp64d'] : [])] : [];
-    const library = spawnSync(process.env.GRAIL_ASSEMBLER ?? 'clang', [
-      ...cross, '-shared', '-fPIC', '-O1', join(root, 'tests/ffi/dl_shim.c'),
+    const [libCC, ...libFlags] = sanitize ? shimCompiler(target) : [process.env.GRAIL_ASSEMBLER ?? 'clang'];
+    const library = spawnSync(libCC, [
+      ...libFlags, ...cross, '-shared', '-fPIC', '-O1', join(root, 'tests/ffi/dl_shim.c'),
       '-o', join(directory, 'libdlshim.so'),
     ], { cwd: root, maxBuffer: 8 * 1024 * 1024, timeout: 300_000 });
     if (library.status !== 0) throw new Error(`dl_shim.c for ${target} failed: ${library.stderr}`);
     // A libc-linked object for the threads fixture: real errno/pthread headers, no outlined atomics.
-    const threadShim = spawnSync(process.env.GRAIL_ASSEMBLER ?? 'clang', [
+    const threadShim = spawnSync(libCC, [
+      ...libFlags,
       ...(sysroot ? [`--target=${triples[target]}`, `--sysroot=${sysroot}`] : []),
       ...(target === 'riscv64' ? ['-march=rv64imafd', '-mabi=lp64d'] : []),
       ...(target === 'aarch64' ? ['-mno-outline-atomics'] : []),
@@ -411,7 +440,7 @@ for (const target of selected) {
     // relative to the declaring source, which is the documented rule.
     const source = join(directory, `${name}.grl`);
     copyFileSync(join(root, `tests/ffi/${name}.grl`), source);
-    const executable = compileProgram(compiler, [source, ...modules.map(m => join(root, m))], directory, { target, name, extra });
+    const executable = compileProgram(compiler, [source, ...modules.map(m => join(root, m))], directory, { target, name, extra, linkExtra: sanitizerRuntimes });
     // On the LLVM backend a lifted caller's C call is in the IR module, not the native text.
     const lifted = existsSync(join(directory, `${name}.s.ll`)) ? readFileSync(join(directory, `${name}.s.ll`), 'utf8') : '';
     const assembly = readFileSync(join(directory, `${name}.s`), 'utf8') + lifted.split('\n').filter(l => / call [^@]*@"/.test(l)).map(l => `call ${l.match(/@"([^"]+)"/)[1]}`).join('\n') + '\n';
@@ -434,7 +463,7 @@ for (const target of selected) {
       linkedOnly++;
       continue;
     }
-    const result = execute(executable, [], target, { cwd: directory, ...(env ? { env: { ...process.env, ...env } } : {}) });
+    const result = execute(executable, [], target, { cwd: directory, ...((env || sanitize) ? { env: { ...process.env, ...sanitizerEnv, ...(env ?? {}) } } : {}) });
     if (signal) {
       // An aborting fixture pins the signal (SIGABRT, not the SIGSEGV a bad unwrap would produce)
       // and whatever ran before it.
@@ -456,11 +485,11 @@ for (const target of selected) {
 // results execute under Wine as tests/windows-cases.json cases (tools/windows.mjs).
 
 const skipped = linkedOnly ? ` (${linkedOnly} linked but not executed: no cross emulator installed)` : '';
-console.log(`ffi: ${executed} linked and executed, ${linkedOnly} linked only, ${crossCompiled} cross-compiled only${skipped}`);
+console.log(`ffi${sanitize ? ' (ASan+UBSan shims)' : ''}: ${executed} linked and executed, ${linkedOnly} linked only, ${crossCompiled} cross-compiled only${skipped}`);
 // The same fixtures on the LLVM backend (x86-64 host, with --verify-facts): lifted C calls are typed
 // per the SysV classification (byval records by eightbyte, MEMORY records `ptr byval`), so every
 // shape here is also a check of the lifter's calls. The child run is this file with the backend set.
-if (!process.env.GRAIL_BACKEND && hostTarget === 'x86_64' && selected.includes('x86_64')) {
+if (!sanitize && !process.env.GRAIL_BACKEND && hostTarget === 'x86_64' && selected.includes('x86_64')) {
   const leg = spawnSync(process.execPath, [process.argv[1], 'x86_64'], {
     env: { ...process.env, GRAIL_BACKEND: 'llvm', GRAIL_VERIFY_FACTS: '1' }, stdio: 'inherit', timeout: 1_800_000,
   });

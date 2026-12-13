@@ -9,9 +9,10 @@
 //
 //   bun tools/test-check.mjs [--filter REGEX] [--jobs N] [--json FILE] [--timeout SECONDS] [--budget INSTRUCTIONS] [--min-pass N]
 import { spawn } from 'node:child_process';
-import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { buildCompiler, root } from './native.mjs';
+import { corpusCases, interpretArgv, knownRaces, runnable, signals, stageCase } from './corpus-cases.mjs';
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -29,50 +30,13 @@ const compiler = process.env.GRAIL_COMPILER ?? buildCompiler();
 const work = join(root, '.work/check-corpus');
 rmSync(work, { recursive: true, force: true });
 mkdirSync(work, { recursive: true });
-const cases = JSON.parse(readFileSync(join(root, 'tests/native-cases.json'), 'utf8'));
+const cases = corpusCases();
 // The interpreter's own cases: what it reports that a native run cannot (tests/check-cases.json).
 // Each pins its status and stderr fragments exactly as a corpus case does, and always runs.
 const own = JSON.parse(readFileSync(join(root, 'tests/check-cases.json'), 'utf8'));
-// Corpus cases whose programs have a data race the interpreter reports, each with its cause. A case
-// here must keep reporting a race: once the cause is fixed, the run fails until the entry is gone.
-const knownRaces = new Map([
-]);
-const signals = { SIGABRT: 6, SIGSEGV: 11, SIGFPE: 8, SIGILL: 4, SIGTRAP: 5, SIGBUS: 7, SIGKILL: 9 };
-
-// A case the interpreter can be asked about: one program, compiled and run once on x86-64, with a
-// pinned output. Driver, project, interface, codegen-only and timing cases measure something else.
-function runnable(test) {
-  if (test.reject || test.stdout === undefined || test.source === undefined) return false;
-  if (test.driver || test.project || test.compileOnly || test.interfaces || test.interfaceFiles || test.timing || test.pending) return false;
-  if (test.targets && !test.targets.includes('x86_64')) return false;
-  if (test.backends && !test.backends.includes('native')) return false;
-  return true;
-}
-
 function runOne(test, index) {
   const directory = join(work, `${index}`);
-  mkdirSync(directory, { recursive: true });
-  const input = join(directory, 'input.grl');
-  writeFileSync(input, test.source);
-  const extra = [];
-  for (const file of [...(test.files ?? []), ...(test.modules ?? [])]) {
-    const source = resolve(root, file);
-    if (resolve(source, '..') === join(root, 'lib')) { extra.push(source); continue; }
-    const staged = join(directory, `${extra.length}-${basename(file)}`);
-    copyFileSync(source, staged);
-    extra.push(staged);
-  }
-  const roots = ['--module-root', join(root, 'lib')];
-  if (test.roots) {
-    const byName = join(directory, 'roots');
-    mkdirSync(byName, { recursive: true });
-    for (const file of test.roots) copyFileSync(resolve(root, file), join(byName, basename(file)));
-    roots.push('--module-root', byName);
-  }
-  for (const file of test.data ?? []) copyFileSync(resolve(root, file), join(directory, basename(file)));
-  const argv = [...roots, '--target', 'x86_64', `--overflow=${test.overflow ?? 'checked'}`, ...(test.flags ?? []), '--interpret'];
-  for (const a of test.args ?? []) argv.push('--interpret-arg', a);
-  argv.push(join(directory, 'program.s'), input, ...extra, join(root, 'compiler/runtime.grl'), join(root, 'compiler/os-linux.grl'));
+  const argv = interpretArgv(test, directory, stageCase(test, directory));
   return new Promise(done => {
     const child = spawn(compiler, argv, { cwd: directory, env: { ...process.env, GRAIL_CHECK_BUDGET: budget, ...(test.env ?? {}) }, stdio: ['ignore', 'pipe', 'pipe'] });
     const out = [];

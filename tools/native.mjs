@@ -661,7 +661,7 @@ export function compileOnly(compiler, inputs, directory, { target = hostTarget, 
 }
 // backend 'llvm' (or GRAIL_BACKEND=llvm) lowers through compiler/llvm.grl: the compiler writes
 // NAME.s.ll beside NAME.s, clang -O2 compiles it, and the object joins the link.
-export function compileProgram(compiler, inputs, directory, { target = hostTarget, overflow = 'checked', name = 'program', interfaces = null, runtime = join(root, 'compiler/runtime.grl'), osRuntime = join(root, 'compiler/os-linux.grl'), darwin = join(root, 'compiler/darwin.grl'), frameworks = [], sdk = process.env.GRAIL_SDK ?? process.env.SDKROOT, sign = false, backend = process.env.GRAIL_BACKEND ?? 'native', verifyFacts = process.env.GRAIL_VERIFY_FACTS === '1', rangeFacts = process.env.GRAIL_RANGE_FACTS === '1', extra = [], output = null, progress = false, cacheDir = undefined } = {}) {
+export function compileProgram(compiler, inputs, directory, { target = hostTarget, overflow = 'checked', name = 'program', interfaces = null, runtime = join(root, 'compiler/runtime.grl'), osRuntime = join(root, 'compiler/os-linux.grl'), darwin = join(root, 'compiler/darwin.grl'), frameworks = [], sdk = process.env.GRAIL_SDK ?? process.env.SDKROOT, sign = false, backend = process.env.GRAIL_BACKEND ?? 'native', verifyFacts = process.env.GRAIL_VERIFY_FACTS === '1', rangeFacts = process.env.GRAIL_RANGE_FACTS === '1', extra = [], linkExtra = [], output = null, progress = false, cacheDir = undefined } = {}) {
   targetName(target);
   const started = Date.now();
   if (overflow !== 'checked') throw new Error('global wrapping is unsupported');
@@ -682,7 +682,7 @@ export function compileProgram(compiler, inputs, directory, { target = hostTarge
   // sixty programs and a lane's gate should not rebuild the ones a change did not touch.
   const stampFile = join(directory, `${name}.stamp`);
   const stampParts = [compiler, backend, target, overflow, name, verifyFacts ? '1' : '0', rangeFacts ? '1' : '0',
-    interfaces ?? '', ...extra, ...files];
+    interfaces ?? '', ...extra, ...linkExtra, ...files];
   for (const file of [compiler, ...files]) {
     let st;
     try {
@@ -731,7 +731,9 @@ export function compileProgram(compiler, inputs, directory, { target = hostTarge
   if (progress) status('Linking', `${name} (compiled in ${elapsed(started)})`);
   // `output`, when a caller passes an array, receives what the compiler printed.
   if (output) output.push(`${compiled.stdout ?? ''}${compiled.stderr ?? ''}`);
-  const linkArgs = linkInputs(readFileSync(assembly, 'utf8'), dirname(resolve(root, inputs[0])));
+  // `linkExtra`: inputs the caller links beside the program's own (the sanitizer runtimes the
+  // sanitizer lane links with instrumented C shims, tools/test-sanitize.mjs).
+  const linkArgs = [...linkInputs(readFileSync(assembly, 'utf8'), dirname(resolve(root, inputs[0]))), ...linkExtra];
   if (llvm) {
     const object = join(directory, `${name}.ll.o`);
     const llvmEnv = cacheDir ? { ...process.env, GRAIL_CACHE_DIR: cacheDir } : process.env;

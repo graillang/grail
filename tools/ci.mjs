@@ -663,6 +663,12 @@ function lint() {
   check('the importer corpus case compiles the committed binding',
     readFileSync(join(root, 'tests/native-cases.json'), 'utf8').includes('tests/bindgen/fixture_binding.grl'));
   check('CI runs the FFI shim test', readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8').includes('tools/test-ffi.mjs'));
+  // The sanitizer and differential lanes (docs/testing.md, "Sanitizer and differential lanes").
+  const ciText = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
+  check('CI runs the C sanitizer lane', ciText.includes('bun tools/test-sanitize.mjs'));
+  check('CI runs the Grail memory sanitizer (checking interpreter corpus)', ciText.includes('bun tools/test-check.mjs'));
+  check('CI runs the differential lane', ciText.includes('bun tools/test-differential.mjs'));
+  check('docs/testing.md documents the sanitizer lane', readFileSync(join(root, 'docs/testing.md'), 'utf8').includes('## Sanitizer and differential lanes'));
   check('module interface test exists', existsSync(join(root, 'tools/interface-test.mjs')));
   check('CI runs the module interface test', readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8').includes('tools/interface-test.mjs'));
   check('overflow parity test exists', existsSync(join(root, 'tools/overflow-parity-test.mjs')));

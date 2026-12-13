@@ -9,7 +9,11 @@ mkdirSync(work, { recursive: true });
 
 const cc = process.env.CC ?? 'cc';
 const clang = process.env.GRAIL_CLANG ?? 'clang';
-const cflags = ['-std=c11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror', '-Iinclude', '-pthread'];
+// GRAIL_SANITIZE=1 (tools/test-sanitize.mjs): every test executable is built and run with
+// AddressSanitizer (leaks included) and UndefinedBehaviorSanitizer; the compile-only checks are skipped.
+const sanitize = process.env.GRAIL_SANITIZE === '1';
+const cflags = ['-std=c11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror', '-Iinclude', '-pthread',
+  ...(sanitize ? ['-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer', '-g'] : [])];
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', ...options });
@@ -52,6 +56,10 @@ buildAndRun('paths-posix', ['tests/abi/test_paths.c', 'runtime/abi/grail_abi.c',
 buildAndRun('paths-windows', ['tests/abi/test_paths.c', 'runtime/abi/grail_abi.c',
   'runtime/abi/grail_error.c', 'runtime/abi/grail_path.c'], ['-DGRAIL_ABI_PATH_WINDOWS=1']);
 
+if (sanitize) {
+  console.log('abi (ASan+UBSan): all executed checks passed');
+  process.exit(0);
+}
 run(cc, ['-x', 'c++', '-std=c++17', '-fsyntax-only', '-Wall', '-Wextra', '-Werror',
   '-Iinclude', 'tests/abi/test_headers.c']);
 console.log('headers: C++17 parses');
