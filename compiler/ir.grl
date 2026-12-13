@@ -64,9 +64,6 @@ pub struct Body {
     pub lscope: u64,
     // This body's slot type facts by N/8, `(what << 8) | width`, 0 for none (filled by `build`).
     pub sfact: u64[],
-    // By N/8: 1 when every slot fact for the slot types it f32 (the word is then an f32 value
-    // widened, whatever stores it: the LLVM lifter's `accept_slots` rule), 0 otherwise.
-    pub sf32: u64[],
     // The loop-stability facts (llvm FACT_LOOP_STABLE) of this body, as pairs: the header's slot by
     // N/8 and the loop head's label number (filled by `build`).
     pub stable: u64[],
@@ -1611,7 +1608,6 @@ pub fn new_body() -> Body {
         inl_rel: u8[],
         lscope: 0,
         sfact: u64[],
-        sf32: u64[],
         stable: u64[],
         slotmap: u64[],
         edits: 0,
@@ -1886,7 +1882,7 @@ fn exact_calls<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix
         }
     }
 }
-// Populate the per-body fact tables used by the optimiser passes (`exact_calls`, `sfact`, `sf32`,
+// Populate the per-body fact tables used by the optimiser passes (`exact_calls`, `sfact`,
 // `stable`, `dyn_pairs`, `pair_widths`, `ret2`) without building the textual SSA-IR layer.
 pub fn build_facts<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts, ix: &d FactIndex) {
     exact_calls(&mut o, s, facts, ix);
@@ -1901,13 +1897,11 @@ pub fn build_facts<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts
     o.ret2 = 0;
     o.pair_widths.clear();
     o.sfact.clear();
-    o.sf32.clear();
     o.stable.clear();
     o.dd_at = 0;
     o.slotmap.clear();
     for n in o.maxslot / 8 + 2 {
         o.sfact.push(0);
-        o.sf32.push(0);
     }
     if (o.name.len() != 0) && (ix.count != 0) {
         mut pairs := u64[];
@@ -1931,15 +1925,6 @@ pub fn build_facts<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts
                         if (n < o.sfact.len()) && (o.sfact[n] == 0) {
                             put(&mut o.sfact, n, (llvm::fact_what(facts, i) << 8) | (llvm::fact_width(facts, i) & 255));
                         }
-                        if n < o.sf32.len() {
-                            // 1: f32 so far; 2: some fact says otherwise, for good.
-                            f32 := (llvm::fact_what(facts, i) == 1) && (llvm::fact_width(facts, i) == 4);
-                            if !f32 {
-                                put(&mut o.sf32, n, 2);
-                            } else if o.sf32[n] == 0 {
-                                put(&mut o.sf32, n, 1);
-                            }
-                        }
                     }
                     if kind == llvm::FACT_PAIR {
                         pairs.push(i);
@@ -1954,11 +1939,6 @@ pub fn build_facts<a, b, c, d>(o: &a mut Body, s: &b [u8], facts: &c llvm::Facts
                 }
             }
             at = ix.next[i];
-        }
-        for n in o.sf32.len() {
-            if o.sf32[n] != 1 {
-                put(&mut o.sf32, n, 0);
-            }
         }
         // In table order, as the facts were recorded; a pair's width (0 recorded as 2 words).
         mut k := pairs.len();

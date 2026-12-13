@@ -2281,17 +2281,6 @@ fn simd_jilt<a>(o: &a mut Out, x: u64, y: u64, n: u64, uns: bool) {
     put(&mut o, "\n");
     return;
 }
-// F0 (an f32) widened to binary64 and its bits in G0, as every f32 word holds it.
-fn simd_widen<a>(o: &a mut Out) {
-    if o.target == 1 {
-        put(&mut o, "fcvt d0,s0\nfmov x9,d0\n");
-    } else if o.target == 2 {
-        put(&mut o, "fcvt.d.s ft0,ft0\nfmv.x.d t0,ft0\n");
-    } else {
-        put(&mut o, "cvtss2sd %xmm0,%xmm0\nmovq %xmm0,%rax\n");
-    }
-    return;
-}
 // S3, x86-64: the `simd.` ops SSE2 does exactly as the scalar lanes would, as packed instructions,
 // 16 bytes at a time (docs/design/simd.md). Every load goes through `movups` into a register, since a
 // legacy SSE memory operand must be 16-byte aligned; %xmm0..%xmm5 are scratch, as in the lanes. What
@@ -2505,7 +2494,7 @@ fn simd_x86_packed<a>(o: &a mut Out, s: &Simd) -> bool {
             put(&mut o, "negq %rax\n");
         }
         if float && (bits == 32) {
-            put(&mut o, "movq %rax,%xmm0\ncvtsd2ss %xmm0,%xmm0\nshufps $0,%xmm0,%xmm0\n");
+            put(&mut o, "movq %rax,%xmm0\nshufps $0,%xmm0,%xmm0\n");
         } else if bits == 32 {
             put(&mut o, "movd %eax,%xmm0\npshufd $0,%xmm0,%xmm0\n");
         } else {
@@ -2529,7 +2518,8 @@ fn simd_x86_packed<a>(o: &a mut Out, s: &Simd) -> bool {
         put(&mut o, ps);
         put(&mut o, " %xmm1,%xmm0\n");
         if bits == 32 {
-            put(&mut o, "movaps %xmm0,%xmm1\nshufps $85,%xmm1,%xmm1\naddss %xmm1,%xmm0\ncvtss2sd %xmm0,%xmm0\n");
+            put(&mut o, "movaps %xmm0,%xmm1\nshufps $85,%xmm1,%xmm1\naddss %xmm1,%xmm0\nmovd %xmm0,%eax\n");
+            return true;
         }
         put(&mut o, "movq %xmm0,%rax\n");
         return true;
@@ -2856,7 +2846,7 @@ fn simd_a64_packed<a>(o: &a mut Out, s: &Simd) -> bool {
             put(&mut o, "sub x9,xzr,x9\n");
         }
         if float && (bits == 32) {
-            put(&mut o, "fmov d0,x9\nfcvt s0,d0\ndup v0.4s,v0.s[0]\n");
+            put(&mut o, "fmov s0,w9\ndup v0.4s,v0.s[0]\n");
         } else if bits == 64 {
             put(&mut o, "dup v0.2d,x9\n");
         } else {
@@ -2876,7 +2866,7 @@ fn simd_a64_packed<a>(o: &a mut Out, s: &Simd) -> bool {
             a64_v3(&mut o, "fadd", t, 0, 0, 1);
         }
         if bits == 32 {
-            put(&mut o, "ext v1.16b,v0.16b,v0.16b,#8\nfadd v0.4s,v0.4s,v1.4s\nfaddp s0,v0.2s\nfcvt d0,s0\nfmov x9,d0\n");
+            put(&mut o, "ext v1.16b,v0.16b,v0.16b,#8\nfadd v0.4s,v0.4s,v1.4s\nfaddp s0,v0.2s\nfmov w9,s0\n");
         } else {
             put(&mut o, "faddp d0,v0.2d\nfmov x9,d0\n");
         }
@@ -3191,27 +3181,6 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
             first = s.k;
             count = 1;
         }
-        if float && (bits == 32) {
-            // The scalar is an f32 word (binary64 holding an f32 value): narrowed exactly.
-            if o.target == 1 {
-                put(&mut o, "fmov d0,x9\nfcvt s0,d0\n");
-            } else if o.target == 2 {
-                put(&mut o, "fmv.d.x ft0,t0\nfcvt.s.d ft0,ft0\n");
-            } else {
-                put(&mut o, "movq %rax,%xmm0\ncvtsd2ss %xmm0,%xmm0\n");
-            }
-            if simd_x86(&o) {
-                put(&mut o, "movd %xmm0,%eax\n");
-                for i in count {
-                    simd_sti(&mut o, 0, (first + i) * eb, bits);
-                }
-            } else {
-                for i in count {
-                    simd_stf(&mut o, 0, (first + i) * eb, bits);
-                }
-            }
-            return;
-        }
         if s.elem == 3 {
             // A mask's lane from a bool: false 0, true all ones.
             simd_neg(&mut o);
@@ -3222,12 +3191,7 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
         return;
     }
     if op == 19 {
-        if float && (bits == 32) {
-            simd_ldf(&mut o, 0, 1, s.k * eb, bits);
-            simd_widen(&mut o);
-        } else {
-            simd_ldx(&mut o, 0, 1, s.k * eb, bits, uns);
-        }
+        simd_ldx(&mut o, 0, 1, s.k * eb, bits, uns || float);
         return;
     }
     if op == 20 {
@@ -3252,12 +3216,7 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
             from = 0;
             half = half / 2;
         }
-        if float && (bits == 32) {
-            simd_ldf(&mut o, 0, 0, 0, bits);
-            simd_widen(&mut o);
-        } else {
-            simd_ldx(&mut o, 0, 0, 0, bits, uns);
-        }
+        simd_ldx(&mut o, 0, 0, 0, bits, uns || float);
         simd_status(&mut o, &failures);
         return;
     }
@@ -3516,13 +3475,13 @@ fn c_abi<a, b, c>(o: &a mut Out, op: &b [u8], rest: &c [u8]) -> bool {
     }
     if eq(op, "cfarg32") {
         if arm {
-            put(&mut o, "fmov d16,x9\nfcvt s");
+            put(&mut o, "fmov s");
             put(&mut o, rest);
-            put(&mut o, ",d16\n");
+            put(&mut o, ",w9\n");
         } else {
-            put(&mut o, "fmv.d.x ft0,t0\nfcvt.s.d fa");
+            put(&mut o, "fmv.w.x fa");
             put(&mut o, rest);
-            put(&mut o, ",ft0\n");
+            put(&mut o, ",t0\n");
         }
         return true;
     }
@@ -3536,9 +3495,9 @@ fn c_abi<a, b, c>(o: &a mut Out, op: &b [u8], rest: &c [u8]) -> bool {
     }
     if eq(op, "cfret32") {
         if arm {
-            put(&mut o, "fcvt d0,s0\nfmov x9,d0\n");
+            put(&mut o, "fmov w9,s0\n");
         } else {
-            put(&mut o, "fcvt.d.s fa0,fa0\nfmv.x.d t0,fa0\n");
+            put(&mut o, "fmv.x.w t0,fa0\nslli t0,t0,32\nsrli t0,t0,32\n");
         }
         return true;
     }
@@ -3556,27 +3515,14 @@ fn c_abi<a, b, c>(o: &a mut Out, op: &b [u8], rest: &c [u8]) -> bool {
             }
         }
         if arm {
-            if single != 0 {
-                put(&mut o, "fcvt d");
-                u64(&mut o, k);
-                put(&mut o, ",s");
-                u64(&mut o, k);
-                put(&mut o, "\n");
-            }
-            put(&mut o, "fmov x9,d");
-            u64(&mut o, k);
-            put(&mut o, "\n");
+            if single != 0 { put(&mut o, "fmov w9,s"); } else { put(&mut o, "fmov x9,d"); }
         } else {
-            if single != 0 {
-                put(&mut o, "fcvt.d.s fa");
-                u64(&mut o, k);
-                put(&mut o, ",fa");
-                u64(&mut o, k);
-                put(&mut o, "\n");
-            }
-            put(&mut o, "fmv.x.d t0,fa");
-            u64(&mut o, k);
-            put(&mut o, "\n");
+            if single != 0 { put(&mut o, "fmv.x.w t0,fa"); } else { put(&mut o, "fmv.x.d t0,fa"); }
+        }
+        u64(&mut o, k);
+        put(&mut o, "\n");
+        if !arm && (single != 0) {
+            put(&mut o, "slli t0,t0,32\nsrli t0,t0,32\n");
         }
         return true;
     }
@@ -3623,27 +3569,9 @@ fn c_abi<a, b, c>(o: &a mut Out, op: &b [u8], rest: &c [u8]) -> bool {
     }
     if eq(op, "cbfret32") {
         if arm {
-            put(&mut o, "fmov d0,x9\nfcvt s0,d0\n");
+            put(&mut o, "fmov s0,w9\n");
         } else {
-            put(&mut o, "fmv.d.x fa0,t0\nfcvt.s.d fa0,fa0\n");
-        }
-        return true;
-    }
-    // The inverse: binary32 bits in x9/t0 widened to the binary64 word Grail holds.
-    if eq(op, "cf32widen") {
-        if arm {
-            put(&mut o, "fmov s16,w9\nfcvt d16,s16\nfmov x9,d16\n");
-        } else {
-            put(&mut o, "fmv.w.x ft0,t0\nfcvt.d.s ft0,ft0\nfmv.x.d t0,ft0\n");
-        }
-        return true;
-    }
-    // The binary32 bits of an f32 value, for a stack slot or an integer register.
-    if eq(op, "cf32bits") {
-        if arm {
-            put(&mut o, "fmov d16,x9\nfcvt s16,d16\nfmov w9,s16\n");
-        } else {
-            put(&mut o, "fmv.d.x ft0,t0\nfcvt.s.d ft0,ft0\nfmv.x.w t0,ft0\n");
+            put(&mut o, "fmv.w.x fa0,t0\n");
         }
         return true;
     }
@@ -3877,6 +3805,21 @@ fn float_sse<a, b, c, d>(o: &a mut Out, op: &b [u8], src: &c [u8], dst: &d [u8])
         return false;
     }
     if eq(op, "movd") {
+        // Moving out of a binary32 register writes only the low 32 bits. RV64's
+        // fmv.x.w sign-extends, whereas movd into %eax clears the high word.
+        fs := freg(target, src, true);
+        if (fs.len() != 0) && eq(dst, "%eax") {
+            if arm {
+                put(&mut o, "fmov w9,");
+                put(&mut o, fs);
+                put(&mut o, "\n");
+            } else {
+                put(&mut o, "fmv.x.w t0,");
+                put(&mut o, fs);
+                put(&mut o, "\nslli t0,t0,32\nsrli t0,t0,32\n");
+            }
+            return true;
+        }
         // A binary32 constant's bits from a general register into a floating-point one, read in its
         // single-precision view (optimize.grl `f32_const_ops`: `movl $K,%ecx; movd %ecx,%xmm1`).
         fd := freg(target, dst, true);

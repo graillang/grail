@@ -627,7 +627,7 @@ struct C {
     facts: llvm::Facts,
     // Body symbol of the function being emitted; facts are keyed by it.
     facts_fn: u8[],
-    // Ordinal of the next `call rt_f64_op` in the function being emitted, and of the one most
+    // Ordinal of the next `call rt_f32_op` in the function being emitted, and of the one most
     // recently emitted (its site, which knows the opcode, records the fact after the call).
     f64_ops: u64,
     call_ord: u64,
@@ -2387,8 +2387,7 @@ fn dlocation<a>(out: &a mut u8[], slot: u64) {
     return;
 }
 // DWARF base types for a Grail value held in an 8-byte slot. Integers, floats, bool and char
-// are exact (all targets are little-endian, so a narrow value's bytes start the slot; an f32
-// slot holds the binary64 word of its value and is described as an 8-byte float); a
+// are exact (all targets are little-endian, so narrow values start the slot); a
 // string, record or other owned value is shown as its 8-byte handle, named after its type.
 fn debug_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
     mut out := u8[];
@@ -2464,8 +2463,7 @@ fn debug_type_size<a>(c: &a mut C, ty: u64) -> u64 {
     if k == 18 {
         return ty_arg(&mut c, ty) / 8;
     }
-    // An f32 value is held as the binary64 word of its value, so its slot reads as a double.
-    if k == 22 {
+    if (k == 22) || is_f32(&mut c, ty) {
         return 4;
     }
     return 8;
@@ -2658,7 +2656,7 @@ fn debug_type_of<a>(c: &a mut C, ty: u64, c_layout: u64) -> u64 {
         return debug_pointer(&mut c, s);
     }
     if (c_layout != 0) && (k == 21) {
-        // A C float field is a real binary32 (a Grail f32 slot holds the binary64 of its value).
+        // Use the C name in a C record.
         if is_f32(&mut c, ty) {
             return debug_base(&mut c, "float", 4, 4);
         }
@@ -6550,7 +6548,7 @@ fn invoke<a, b>(c: &a mut C, name: &b [u8], args: u64[]) -> u64 {
         get(&mut c, args[i], r);
     }
     call_out(&mut c, name);
-    if same(name, "rt_f64_op") {
+    if same(name, "rt_f32_op") {
         n := c.f64_ops;
         c.call_ord = n;
         c.f64_ops = n + 1;
@@ -22591,7 +22589,7 @@ fn float_text<a>(c: &a mut C, id: u64) {
     return;
 }
 // Whether float operations are emitted in line. The native backend does; the LLVM lifter keys on the
-// calls (`rt_f64_op` with its F2 fact, `rt_f32_round`, `rt_f64_cmp`), so that stream keeps them, and
+// calls (`rt_f32_op` with its F2 fact, `rt_f32_round`, `rt_f64_cmp`), so that stream keeps them, and
 // the unsafe runtime is where the called forms are defined.
 fn float_inline<a>(c: &a C) -> bool {
     return (c.backend == 0) && (c.emit_ir == 0) && (c.raw == 0);
@@ -22608,7 +22606,9 @@ fn float_emit<a>(c: &a mut C, id: u64, lhs: u64, rhs: u64) -> u64 {
 }
 // A float comparison, 0 or 1: `k` is the operator token and `op` the slot already holding it, which
 // the called form passes. NaN compares false under every operator but `!=`.
-fn float_cmp_call<a>(c: &a mut C, k: u64, op: u64, x: u64, y: u64) -> u64 {
+fn float_cmp_call<a>(c: &a mut C, k: u64, op: u64, a: u64, b: u64, single: bool) -> u64 {
+    x := float_wide(&mut c, a, single);
+    y := float_wide(&mut c, b, single);
     if !float_inline(&c) {
         return invoke(&mut c, "rt_f64_cmp", three(op, x, y));
     }
@@ -22642,11 +22642,12 @@ fn float_cmp_call<a>(c: &a mut C, k: u64, op: u64, x: u64, y: u64) -> u64 {
     return save(&mut c);
 }
 // A float's sign bit flipped (`mask` the sign bit) or cleared (`mask` everything else).
-fn float_sign<a>(c: &a mut C, value: u64, negate: u64) -> u64 {
+fn float_sign<a>(c: &a mut C, value: u64, negate: u64, single: bool) -> u64 {
     mut mask := 9223372036854775807;
     if negate != 0 {
         mask = 9223372036854775808;
     }
+    if single { mask = mask >> 32; }
     m := imm(&mut c, mask);
     get(&mut c, value, "%rax");
     get(&mut c, m, "%rcx");
@@ -22657,55 +22658,48 @@ fn float_sign<a>(c: &a mut C, value: u64, negate: u64) -> u64 {
     }
     return save(&mut c);
 }
-// `lhs op rhs` as the type computes it: the binary64 operation, and for f32 (`single`) its result
-// rounded to f32. In line the two are one sequence, with no slot between the operation and its
-// rounding.
+// Numeric conversion only. Storage and calls carry the raw bits, never a widened value.
+fn float_wide<a>(c: &a mut C, value: u64, single: bool) -> u64 {
+    if !single { return value; }
+    if !float_inline(&c) { return invoke(&mut c, "rt_f32_from_bits", one(value)); }
+    get(&mut c, value, "%rax");
+    o(&mut c, "movd %eax,%xmm0\ncvtss2sd %xmm0,%xmm0\nmovq %xmm0,%rax\n");
+    return save(&mut c);
+}
 fn float_arith<a>(c: &a mut C, op: u64, lhs: u64, rhs: u64, single: u64) -> u64 {
-    if (single == 0) || !float_inline(&c) {
-        t := float_op_call(&mut c, op, lhs, rhs, single);
-        if single != 0 {
-            return f32_round(&mut c, t);
+    if single == 0 { return float_op_call(&mut c, op, lhs, rhs); }
+    if !float_inline(&c) {
+        opv := imm(&mut c, op);
+        t := invoke(&mut c, "rt_f32_op", three(opv, lhs, rhs));
+        if wants_facts(&c) {
+            llvm::fact_op(&mut c.facts, copy_bytes(c.facts_fn), c.call_ord, op);
         }
         return t;
     }
-    mut id := 123;
-    if op == 45 {
-        id = 124;
-    }
-    if op == 42 {
-        id = 125;
-    }
-    if op == 47 {
-        id = 126;
-    }
     get(&mut c, lhs, "%rax");
     get(&mut c, rhs, "%rcx");
-    mut instr := "addsd";
-    if id == 124 {
-        instr = "subsd";
+    mut instr := "addss";
+    if op == 45 { instr = "subss"; }
+    if op == 42 { instr = "mulss"; }
+    if op == 47 { instr = "divss"; }
+    // The x86 word is already zero-extended: movq lets the ordinary slot
+    // promotion pass keep loop-carried values and constants in SSE registers.
+    // RV64 needs a single-precision move to NaN-box its inputs.
+    if c.target == 2 {
+        o(&mut c, "movd %eax,%xmm0\nmovd %ecx,%xmm1\n");
+    } else {
+        o(&mut c, "movq %rax,%xmm0\nmovq %rcx,%xmm1\n");
     }
-    if id == 125 {
-        instr = "mulsd";
-    }
-    if id == 126 {
-        instr = "divsd";
-    }
-    o(&mut c, "movq %rax,%xmm0\nmovq %rcx,%xmm1\n");
     o(&mut c, instr);
-    o(&mut c, " %xmm1,%xmm0\ncvtsd2ss %xmm0,%xmm0\ncvtss2sd %xmm0,%xmm0\nmovq %xmm0,%rax\n");
+    o(&mut c, " %xmm1,%xmm0\nmovd %xmm0,%eax\n");
     return save(&mut c);
 }
-// A binary64 word rounded to the nearest f32 (ties to even) and widened again: the value every f32
-// result is. The native backend rounds in hardware - one narrowing and one widening conversion, which
-// is IEEE's rounding and so agrees with `rt_f32_round` on every non-NaN word; a NaN comes out a quiet
-// NaN and its payload bits are not promised. The LLVM lifter keys on the call (it becomes
-// `fptrunc` + `fpext`, llvm.grl), so that backend keeps it.
 fn f32_round<a>(c: &a mut C, value: u64) -> u64 {
-    if (c.backend != 0) || (c.emit_ir != 0) {
+    if !float_inline(&c) {
         return invoke(&mut c, "rt_f32_round", one(value));
     }
     get(&mut c, value, "%rax");
-    o(&mut c, "movq %rax,%xmm0\ncvtsd2ss %xmm0,%xmm0\ncvtss2sd %xmm0,%xmm0\nmovq %xmm0,%rax\n");
+    o(&mut c, "movq %rax,%xmm0\ncvtsd2ss %xmm0,%xmm0\nmovd %xmm0,%eax\n");
     return save(&mut c);
 }
 // A 64-bit integer to the nearest f32, rounded once (x86 only): `cvtsi2ssq` converts a signed word
@@ -22716,19 +22710,15 @@ fn f32_round<a>(c: &a mut C, value: u64) -> u64 {
 fn f32_from_wide<a>(c: &a mut C, value: u64, signed: bool) -> u64 {
     get(&mut c, value, "%rax");
     if signed {
-        o(&mut c, "cvtsi2ssq %rax,%xmm0\ncvtss2sd %xmm0,%xmm0\nmovq %xmm0,%rax\n");
+        o(&mut c, "cvtsi2ssq %rax,%xmm0\nmovd %xmm0,%eax\n");
         return save(&mut c);
     }
     o(&mut c, "movq %rax,%rcx\nshrq $63,%rcx\nmovq %rax,%rdx\nandq %rcx,%rdx\nshrq %cl,%rax\norq %rdx,%rax\n");
     o(&mut c, "cvtsi2ssq %rax,%xmm0\naddq $1,%rcx\ncvtsi2ssq %rcx,%xmm1\nmulss %xmm1,%xmm0\n");
-    o(&mut c, "cvtss2sd %xmm0,%xmm0\nmovq %xmm0,%rax\n");
+    o(&mut c, "movd %xmm0,%eax\n");
     return save(&mut c);
 }
-// `op(lhs, rhs)` on floats. With `single` (both operands' static type is f32) the call carries the
-// fact the LLVM lifter rewrites into real `f* float` arithmetic; an f64 call gets none and keeps
-// the word lowering. `invoke` has just recorded which call this is, and the opcode travels with
-// the fact so the lifter needs neither the immediate nor a second look at the word.
-fn float_op_call<a>(c: &a mut C, op: u64, lhs: u64, rhs: u64, single: u64) -> u64 {
+fn float_op_call<a>(c: &a mut C, op: u64, lhs: u64, rhs: u64) -> u64 {
     if float_inline(&c) {
         mut id := 123;
         if op == 45 {
@@ -22743,11 +22733,7 @@ fn float_op_call<a>(c: &a mut C, op: u64, lhs: u64, rhs: u64, single: u64) -> u6
         return float_emit(&mut c, id, lhs, rhs);
     }
     opv := imm(&mut c, op);
-    t := invoke(&mut c, "rt_f64_op", three(opv, lhs, rhs));
-    if (single != 0) && wants_facts(&c) {
-        llvm::fact_op(&mut c.facts, copy_bytes(c.facts_fn), c.call_ord, op);
-    }
-    return t;
+    return invoke(&mut c, "rt_f64_op", three(opv, lhs, rhs));
 }
 // ---- v3 C FFI: foreign declarations ----
 // `extern "C" [lib "INPUT"] [as "SYMBOL"] fn NAME(params) -> RESULT;` declares a
@@ -22999,21 +22985,6 @@ fn ffi_store_stack<a>(c: &a mut C, x86: u64, offset: u64) {
         o(&mut c, "cstarg ");
         on(&mut c, offset);
         c.out.push(10);
-    }
-    return;
-}
-// The binary32 bits of the f32 value in %rax, left in %rax.
-fn ffi_f32_bits<a>(c: &a mut C, x86: u64) {
-    if x86 != 0 {
-        // xmm5 is volatile on Win64 and free here: a stack-bound f32 on Win64 comes after the four
-        // register slots, and on SysV after xmm0-xmm7, where xmm8+ are free and volatile too.
-        if c.target == 3 {
-            o(&mut c, "movq %rax,%xmm5\ncvtsd2ss %xmm5,%xmm5\nmovd %xmm5,%eax\n");
-            return;
-        }
-        o(&mut c, "movq %rax,%xmm15\ncvtsd2ss %xmm15,%xmm15\nmovd %xmm15,%eax\n");
-    } else {
-        o(&mut c, "cf32bits\n");
     }
     return;
 }
@@ -23311,16 +23282,7 @@ fn ffi_emit_call<a, b, d, e, f>(
                     c.out.push(10);
                 }
                 if x86 {
-                    if single {
-                        // Narrowed in its own register: no scratch, so nothing callee-saved is touched.
-                        o(&mut c, "movq %rax,%xmm");
-                        on(&mut c, freg);
-                        o(&mut c, "\ncvtsd2ss %xmm");
-                        on(&mut c, freg);
-                        o(&mut c, ",%xmm");
-                    } else {
-                        o(&mut c, "movq %rax,%xmm");
-                    }
+                    o(&mut c, "movq %rax,%xmm");
                     on(&mut c, freg);
                     c.out.push(10);
                 } else {
@@ -23337,7 +23299,6 @@ fn ffi_emit_call<a, b, d, e, f>(
                     if apple_arm {
                         fail(&mut c, "macOS arm64 packs stack arguments; an f32 stack argument is not supported");
                     }
-                    ffi_f32_bits(&mut c, x86);
                 }
                 if ireg != 99 {
                     o(&mut c, "movq %rax,");
@@ -23452,9 +23413,10 @@ fn ffi_emit_call<a, b, d, e, f>(
             single := is_f32(&mut c, ret);
             if x86 {
                 if single {
-                    o(&mut c, "cvtss2sd %xmm0,%xmm0\n");
+                    o(&mut c, "movd %xmm0,%eax\n");
+                } else {
+                    o(&mut c, "movq %xmm0,%rax\n");
                 }
-                o(&mut c, "movq %xmm0,%rax\n");
             } else {
                 if single {
                     o(&mut c, "cfret32\n");
@@ -27751,7 +27713,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     c.resources = Resource[];
     resources_swapped(&mut c);
     c.next = 0;
-    // Facts are keyed by the symbol this body will be lifted under, and the `rt_f64_op` ordinals
+    // Facts are keyed by the symbol this body will be lifted under, and the `rt_f32_op` ordinals
     // restart with it. Both are known before the signature is parsed, so parameters get facts too.
     mut label := name.copy();
     if c.current_spec != 0 {
@@ -33674,6 +33636,9 @@ fn constant_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
                 t := invoke(&mut c, f, two(ptr, n));
                 return own(&mut c, t, 3);
             }
+            if is_f32(&mut c, ty) {
+                return val(imm(&mut c, f64_bits_to_f32_bits(value)), ty);
+            }
             return val(imm(&mut c, value), ty);
         }
     }
@@ -37811,7 +37776,8 @@ fn fx_det_runtime<a>(s: &a [u8]) -> bool {
         || same(s, "rt_len") || same(s, "rt_flat_box")
         || same(s, "rt_vec_reverse") || same(s, "rt_vec_reverse4")
         || same(s, "rt_vec_reversew") || same(s, "rt_bytes_reverse")
-        || same(s, "rt_f64_from_int") || same(s, "rt_f64_op")
+        || same(s, "rt_f64_from_int") || same(s, "rt_f64_op") || same(s, "rt_f32_op")
+        || same(s, "rt_f32_from_int") || same(s, "rt_f32_from_bits") || same(s, "rt_f32_round")
         || same(s, "rt_push") || same(s, "rt_pushb") || same(s, "rt_push4")
         || same(s, "rt_alloc") || same(s, "rt_free") || same(s, "rt_view_free");
 }
@@ -40415,7 +40381,7 @@ fn field_store<a>(c: &a mut C, base: u64, ty: u64, k: u64, value: u64) {
         on(&mut c, off);
         o(&mut c, "(%rax),%rax\n");
         addr := save(&mut c);
-        sized_store(&mut c, addr, value, width, is_f32(&mut c, ft).u64());
+        sized_store(&mut c, addr, value, width);
         return;
     }
     rec_store(&mut c, base, off / 8, value);
@@ -40458,7 +40424,7 @@ fn field_load<a>(c: &a mut C, base: u64, ty: u64, k: u64, address: u64) -> u64 {
         if ty_kind(&mut c, ft) == 18 {
             signed = ty_mode(&mut c, ft);
         }
-        return sized_load(&mut c, addr, width, signed, is_f32(&mut c, ft).u64());
+        return sized_load(&mut c, addr, width, signed);
     }
     return word_load(&mut c, base, off / 8, address);
 }
@@ -40563,19 +40529,12 @@ fn cfield_load<a>(c: &a mut C, base: u64, d: u64, k: u64, address: u64) -> u64 {
     if ty_kind(&mut c, ty) == 18 {
         signed = ty_mode(&mut c, ty);
     }
-    if is_f32(&mut c, ty) {
-        // binary32 bits in memory; Grail holds f32 values as binary64 words.
-        return sized_load(&mut c, addr, size, 0, 1);
-    }
-    return sized_load(&mut c, addr, size, signed, 0);
+    return sized_load(&mut c, addr, size, signed);
 }
 // ---- sized memory access ------------------------------------------------------------------------
 // The one emitter for a value narrower than a word behind an address: a field of a C-layout record,
 // an element of a narrow vector, and whatever else stores its values at their own width.
-// `width` is 1, 2, 4 or 8 bytes; `signed` asks for sign extension to the word; `float` (width 4) says
-// the bytes are a binary32, which Grail holds as the binary64 word of the same value. Any bounds
-// check is the caller's and comes first: these take an address that is already known to be valid.
-//
+// Only signed integers need extension. Binary32 and u32 use the same word representation.
 // The native backend emits the access in line, at every width on every target. The LLVM path and
 // the unsafe runtime keep the calls (`rt_load_sized`, `rt_store_sized`).
 fn sized_inline<a>(c: &a C, width: u64) -> bool {
@@ -40584,16 +40543,11 @@ fn sized_inline<a>(c: &a C, width: u64) -> bool {
     }
     return (width == 1) || (width == 2) || (width == 4) || (width == 8);
 }
-fn sized_load<a>(c: &a mut C, addr: u64, width: u64, signed: u64, float: u64) -> u64 {
+fn sized_load<a>(c: &a mut C, addr: u64, width: u64, signed: u64) -> u64 {
     if !sized_inline(&c, width) {
         w := imm(&mut c, width);
         sign := imm(&mut c, signed);
         loaded := invoke(&mut c, "rt_load_sized", three(addr, w, sign));
-        if float != 0 {
-            get(&mut c, loaded, "%rax");
-            ffi_f32_widen(&mut c);
-            return save(&mut c);
-        }
         return loaded;
     }
     get(&mut c, addr, "%rax");
@@ -40602,9 +40556,7 @@ fn sized_load<a>(c: &a mut C, addr: u64, width: u64, signed: u64, float: u64) ->
     }
     if width == 4 {
         o(&mut c, "movl (%rax),%eax\n");
-        if float != 0 {
-            ffi_f32_widen(&mut c);
-        } else if signed != 0 {
+        if signed != 0 {
             o(&mut c, "shlq $32,%rax\nsarq $32,%rax\n");
         }
     }
@@ -40623,24 +40575,7 @@ fn sized_load<a>(c: &a mut C, addr: u64, width: u64, signed: u64, float: u64) ->
     }
     return save(&mut c);
 }
-// The store: `value` is the word Grail holds, of which the low `width` bytes are written - after
-// narrowing to binary32 when `float` says the destination is one.
-fn sized_store<a>(c: &a mut C, addr: u64, value: u64, width: u64, float: u64) {
-    mut stored := value;
-    if float != 0 {
-        get(&mut c, value, "%rax");
-        if (c.target == 0) || (c.target == 3) {
-            o(&mut c, "movq %rax,%xmm0\ncvtsd2ss %xmm0,%xmm0\nmovd %xmm0,%eax\n");
-        } else {
-            o(&mut c, "cf32bits\n");
-        }
-        if sized_inline(&c, width) {
-            get(&mut c, addr, "%rcx");
-            o(&mut c, "movl %eax,(%rcx)\n");
-            return;
-        }
-        stored = save(&mut c);
-    }
+fn sized_store<a>(c: &a mut C, addr: u64, stored: u64, width: u64) {
     if !sized_inline(&c, width) {
         w := imm(&mut c, width);
         invoke(&mut c, "rt_store_sized", three(addr, stored, w));
@@ -40659,14 +40594,6 @@ fn sized_store<a>(c: &a mut C, addr: u64, value: u64, width: u64, float: u64) {
     }
     if width == 1 {
         o(&mut c, "movb %al,(%rcx)\n");
-    }
-    return;
-}
-fn ffi_f32_widen<a>(c: &a mut C) {
-    if (c.target == 0) || (c.target == 3) {
-        o(&mut c, "movd %eax,%xmm0\ncvtss2sd %xmm0,%xmm0\nmovq %xmm0,%rax\n");
-    } else {
-        o(&mut c, "cf32widen\n");
     }
     return;
 }
@@ -40707,19 +40634,10 @@ fn cfield_store<a>(c: &a mut C, base: u64, d: u64, k: u64, value: u64) {
         on(&mut c, off);
         o(&mut c, ",%rax\n");
         at := save(&mut c);
-        sized_store(&mut c, at, value, size, is_f32(&mut c, ty).u64());
+        sized_store(&mut c, at, value, size);
         return;
     }
-    mut stored := value;
-    if is_f32(&mut c, ty) {
-        get(&mut c, value, "%rax");
-        if (c.target == 0) || (c.target == 3) {
-            o(&mut c, "movq %rax,%xmm0\ncvtsd2ss %xmm0,%xmm0\nmovd %xmm0,%eax\n");
-        } else {
-            o(&mut c, "cf32bits\n");
-        }
-        stored = save(&mut c);
-    }
+    stored := value;
     get(&mut c, base, "%rax");
     o(&mut c, "addq $");
     on(&mut c, off);
@@ -40764,7 +40682,7 @@ fn embedded_place<a>(c: &a mut C, slot: u64) -> bool {
     return false;
 }
 // Loads a narrow C field through its address slot as a Grail word (sign- or zero-extended,
-// f32 widened to the binary64 word Grail holds).
+// f32 bits zero-extended).
 fn caddr_load<a>(c: &a mut C, slot: u64, ty0: u64) -> u64 {
     mut ty := repr_ty(&mut c, base_type(&mut c, ty0));
     if is_array(&mut c, ty) {
@@ -40779,7 +40697,7 @@ fn caddr_load<a>(c: &a mut C, slot: u64, ty0: u64) -> u64 {
         signed = ty_mode(&mut c, ty);
     }
     size := ffi_field_size(&mut c, ty);
-    return sized_load(&mut c, slot, size, signed, is_f32(&mut c, ty).u64());
+    return sized_load(&mut c, slot, size, signed);
 }
 // Stores a Grail word into a narrow C field through its address slot.
 fn caddr_store<a>(c: &a mut C, slot: u64, ty0: u64, value: u64) {
@@ -40802,7 +40720,7 @@ fn caddr_store<a>(c: &a mut C, slot: u64, ty0: u64, value: u64) {
         ty = repr_ty(&mut c, base_type(&mut c, te));
     }
     size := ffi_field_size(&mut c, ty);
-    sized_store(&mut c, slot, value, size, is_f32(&mut c, ty).u64());
+    sized_store(&mut c, slot, value, size);
     return;
 }
 // Narrow vectors (`f32[]`, `u32[]`, `i32[]`) store 4-byte elements: 1 for f32, 2 for u32, 3 for
@@ -40871,31 +40789,13 @@ fn narrow_vector<a>(c: &a mut C, ty: u64) -> u64 {
     elem := ty_arg(&mut c, vty);
     return narrow_code(&mut c, elem);
 }
-// A value as the 32-bit unit a narrow vector stores: an f32's binary32 bits; an integer as is (the
-// store keeps its low 32 bits).
-fn narrow_encode<a>(c: &a mut C, code: u64, value: u64) -> u64 {
-    if code != 1 {
-        return value;
-    }
-    get(&mut c, value, "%rax");
-    if (c.target == 0) || (c.target == 3) {
-        o(&mut c, "movq %rax,%xmm0\ncvtsd2ss %xmm0,%xmm0\nmovd %xmm0,%eax\n");
-    } else {
-        o(&mut c, "cf32bits\n");
-    }
-    return save(&mut c);
-}
-// A loaded 32-bit unit (zero-extended) as the word Grail holds: f32 widened, i32 sign-extended.
+// Only signed i32 needs extension from a narrow vector unit.
 fn narrow_decode<a>(c: &a mut C, code: u64, unit: u64) -> u64 {
-    if code == 2 {
+    if code != 3 {
         return unit;
     }
     get(&mut c, unit, "%rax");
-    if code == 1 {
-        ffi_f32_widen(&mut c);
-    } else {
-        o(&mut c, "shlq $32,%rax\nsarq $32,%rax\n");
-    }
+    o(&mut c, "shlq $32,%rax\nsarq $32,%rax\n");
     return save(&mut c);
 }
 // How many integer argument words this target's callback prologue can read: the Win64 thunk under
@@ -40915,7 +40815,7 @@ fn ffi_callback_fits<a>(c: &a mut C, first: u64, count: u64) {
 // An exported callback's prologue: each parameter is read from where a C caller put it (Win64:
 // positionally, the thunk having moved rcx/rdx/r8/r9 and stack words five and six into Grail's
 // registers; SysV/AAPCS64/RV64: integer-class parameters packed into the integer registers and
-// floats into the vector registers), f32 widened, narrow integers extended, then spilled.
+// floats into the vector registers), f32 low words, narrow integers extended, then spilled.
 fn callback_params<a>(c: &a mut C, count: u64) {
     win := c.target == 3;
     x86 := c.target == 0 || win;
@@ -40957,16 +40857,12 @@ fn callback_params<a>(c: &a mut C, count: u64) {
             }
             if place == 0 {
                 if x86 {
-                    if single {
-                        o(&mut c, "cvtss2sd %xmm");
-                        on(&mut c, fpos);
-                        o(&mut c, ",%xmm");
-                        on(&mut c, fpos);
-                        c.out.push(10);
-                    }
                     o(&mut c, "movq %xmm");
                     on(&mut c, fpos);
                     o(&mut c, ",%rax\n");
+                    if single {
+                        o(&mut c, "shlq $32,%rax\nshrq $32,%rax\n");
+                    }
                 } else {
                     o(&mut c, "cbfarg ");
                     on(&mut c, fpos);
@@ -41004,11 +40900,7 @@ fn callback_params<a>(c: &a mut C, count: u64) {
                     }
                 }
                 if single {
-                    if x86 {
-                        o(&mut c, "movd %eax,%xmm0\ncvtss2sd %xmm0,%xmm0\nmovq %xmm0,%rax\n");
-                    } else {
-                        o(&mut c, "cf32widen\n");
-                    }
+                    o(&mut c, "shlq $32,%rax\nshrq $32,%rax\n");
                 }
             }
         } else {
@@ -41580,7 +41472,7 @@ fn ffi_float_result<a>(c: &a mut C, slot: u64, d: u64, plan: u64) {
             on(&mut c, leaves[i].off);
             o(&mut c, ",%rax\n");
             addr := save(&mut c);
-            sized_store(&mut c, addr, held, leaves[i].size, 0);
+            sized_store(&mut c, addr, held, leaves[i].size);
         }
     }
     return;
@@ -42667,7 +42559,7 @@ fn structural_eq<a>(c: &a mut C, x: u64, y: u64, ty: u64, depth: u64) -> u64 {
     }
     op := imm(&mut c, 258);
     if k == 21 {
-        return float_cmp_call(&mut c, 258, op, x, y);
+        return float_cmp_call(&mut c, 258, op, x, y, is_f32(&mut c, ty));
     }
     if (k == 3) || (k == 4) || (k == 5) {
         return invoke(&mut c, "rt_seq_cmp", three(op, x, y));
@@ -45462,8 +45354,7 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
         }
         require_type(&mut c, value.ty, want);
         if is32 {
-            t := invoke(&mut c, "rt_f32_from_bits", one(value.t));
-            return val(t, f32_type(&mut c));
+            return val(value.t, f32_type(&mut c));
         }
         return val(value.t, float_type(&mut c));
     }
@@ -45798,6 +45689,12 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                 // A variadic argument: C default promotions; integers widen to 64 bits, floats to
                 // double, and the remaining parameter kinds pass as pointers or handles.
                 ffi_direct_param(&mut c, v.ty, "variadic C arguments must be an integer, f32, f64, CStr, handle or byte view");
+                // Promote before assigning registers: a later variadic float must
+                // not overwrite the first C floating argument in xmm0.
+                if is_f32(&mut c, v.ty) {
+                    t := float_wide(&mut c, v.t, true);
+                    v = val(t, float_type(&mut c));
+                }
                 argtypes.push(v.ty);
                 held := move_value(&mut c, v);
                 sources.push(held.t);
@@ -49327,7 +49224,7 @@ fn format_spec_value<a>(c: &a mut C, acc: u64, sp: FormatSpec, value: Val) {
             fail(&mut c, "{:.N} needs an f64 argument");
         }
         dv := imm(&mut c, sp.precision);
-        invoke(&mut c, "rt_fmt_f64_fixed", three(tmp, value.t, dv));
+        invoke(&mut c, "rt_fmt_f64_fixed", three(tmp, float_wide(&mut c, value.t, is_f32(&mut c, value.ty)), dv));
     } else {
         numeric = format_arg(&mut c, tmp, value);
     }
@@ -52033,7 +51930,7 @@ fn plain_behind<a>(c: &a mut C, ty: u64) -> u64 {
 fn is_float<a>(c: &a mut C, ty: u64) -> bool {
     return ty_kind(&mut c, ty) == 21;
 }
-// f32 shares the float kind (argument 32); its values are binary64 words holding binary32 values.
+// f32 shares the float kind (argument 32); its words hold zero-extended binary32 bits.
 fn f32_type<a>(c: &a mut C) -> u64 {
     return intern(&mut c, 21, 32);
 }
@@ -53064,9 +52961,9 @@ fn adopt_float<a>(c: &a mut C, v: Val, start: u64, end: u64, expected: u64) -> V
 }
 fn float_literal_slot<a>(c: &a mut C, tok: u64, negative: u64) -> u64 {
     t := tok_text(&mut c, tok);
-    mut bits := float_bits_p(&mut c, t, 24);
+    mut bits := f64_bits_to_f32_bits(float_bits_p(&mut c, t, 24));
     if negative != 0 {
-        bits = bits ^ 9223372036854775808;
+        bits = bits ^ 2147483648;
     }
     o(&mut c, "movabsq $");
     on(&mut c, bits);
@@ -56328,19 +56225,22 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
         rty := simd_with_elem(&mut c, ty, int_type(&mut c, 32, 1));
         return val(simd_emit(&mut c, op, ty, rty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), rty);
     }
-    if same(name, "bits") && float {
+    if (same(name, "bits") || same(name, "to_bits") || same(name, "exact_bits")) && float {
         // The lanes' bit patterns: f32 lanes as u32, f64 lanes as i64.
         expect(&mut c, ")");
         mut rty := simd_with_elem(&mut c, ty, int_type(&mut c, 32, 0));
         if simd_bits(&mut c, ty) == 64 {
             rty = simd_with_elem(&mut c, ty, int_type(&mut c, 64, 1));
         }
+        if !same(name, "bits") { return val(value.t, rty); }
         // A NaN lane reads as the one quiet NaN (0x7FC00000, 0x7FF8000000000000), as scalar
         // bits() does: hardware differs in the NaN an operation makes. A lane equals itself unless
         // it is a NaN, so the lanes that fail the compare take a splat of the canonical NaN.
         mty := simd_mask_of(&mut c, ty);
         same_lane := simd_emit(&mut c, "eq", ty, mty, value.t, value.t, SIMD_NONE, SIMD_NONE, 0, false);
-        nan_word := imm(&mut c, 9221120237041090560);
+        mut nan := 2143289344;
+        if simd_bits(&mut c, ty) == 64 { nan = 9221120237041090560; }
+        nan_word := imm(&mut c, nan);
         get(&mut c, nan_word, "%rax");
         nan_scalar := save(&mut c);
         nans := simd_emit(&mut c, "splat", ty, ty, SIMD_NONE, SIMD_NONE, SIMD_NONE, nan_scalar, 0, false);
@@ -57681,13 +57581,11 @@ fn scalar_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8], lstart: u6
         exact := same(name, "exact_bits");
         if is_float(&mut c, xty) {
             if is_f32(&mut c, xty) {
-                // The binary32 pattern, as a u32; `bits` reads every NaN as the canonical 0x7FC00000.
                 mut word := xt;
                 if !exact {
-                    word = invoke(&mut c, "rt_float_bits", one(xt));
+                    word = invoke(&mut c, "rt_f32_canonical", one(xt));
                 }
-                slot := invoke(&mut c, "rt_f32_bits", one(word));
-                return val(slot, int_type(&mut c, 32, 0));
+                return val(word, int_type(&mut c, 32, 0));
             }
             if exact {
                 // The f64's exact pattern, sign and NaN payload included.
@@ -58699,7 +58597,10 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             if same(name, "max") {
                 f = "rt_f64_max";
             }
-            slot := invoke(&mut c, f, two(xt, y.t));
+            xw := float_wide(&mut c, xt, single);
+            yw := float_wide(&mut c, y.t, single);
+            mut slot := invoke(&mut c, f, two(xw, yw));
+            if single { slot = f32_round(&mut c, slot); }
             release_temporary(&mut c, input);
             return val(slot, xty);
         }
@@ -58751,20 +58652,24 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             release_temporary(&mut c, input);
             return val(slot, xty);
         }
+        if same(name, "abs") {
+            result := float_sign(&mut c, xt, 0, single);
+            release_temporary(&mut c, input);
+            return val(result, xty);
+        }
+        arg := float_wide(&mut c, xt, single);
         mut slot := 0;
         if float_inline(&c) && same(name, "sqrt") {
-            slot = float_emit(&mut c, 129, xt, 0);
-        } else if float_inline(&c) && same(name, "abs") {
-            slot = float_sign(&mut c, xt, 0);
+            slot = float_emit(&mut c, 129, arg, 0);
         } else {
-            slot = invoke(&mut c, f, one(xt));
+            slot = invoke(&mut c, f, one(arg));
         }
         release_temporary(&mut c, input);
         if boolean != 0 {
             bt := bool_type(&mut c);
             return val(slot, bt);
         }
-        if single && same(name, "sqrt") {
+        if single {
             slot = f32_round(&mut c, slot);
         }
         return val(slot, xty);
@@ -59297,7 +59202,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             return val(imm(&mut c, 0), 1);
         }
         if code != 0 {
-            unit := narrow_encode(&mut c, code, bt);
+            unit := bt;
             invoke(&mut c, "rt_vec_insert4", three(xt, i.t, unit));
             return val(imm(&mut c, 0), 1);
         }
@@ -59428,13 +59333,13 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             } else if code != 0 {
                 bytes = 4;
             }
-            unit := narrow_encode(&mut c, code, bt);
+            unit := bt;
             invoke(&mut c, "rt_push_spare", three(xt, unit, imm(&mut c, bytes)));
         }
     } else if (k == 6) && (width != 0) {
         invoke(&mut c, flat_push(&mut c, b.ty), three(xt, bt, imm(&mut c, width)));
     } else {
-        unit := narrow_encode(&mut c, code, bt);
+        unit := bt;
         invoke(&mut c, f, two(xt, unit));
     }
     root := place_of(&mut c, xt);
@@ -59528,7 +59433,7 @@ fn collection_body<a>(
                 if code != 0 {
                     fill = "rt_fill4";
                 }
-                unit := narrow_encode(&mut c, code, v.t);
+                unit := v.t;
                 mut args := two(slot, unit);
                 args.push(count.t);
                 invoke(&mut c, fill, args);
@@ -59558,7 +59463,7 @@ fn collection_body<a>(
             if width != 0 {
                 invoke(&mut c, flat_push(&mut c, v.ty), three(slot, value, imm(&mut c, width)));
             } else {
-                unit := narrow_encode(&mut c, code, value);
+                unit := value;
                 invoke(&mut c, f, two(slot, unit));
             }
             target := place_of(&mut c, slot);
@@ -60656,7 +60561,7 @@ fn scalar_convert<a, b>(c: &a mut C, value: Val, vstart: u64, vend: u64, target:
         source := value.ty;
         ty := float_type(&mut c);
         if is_float(&mut c, source) {
-            return val(value.t, ty);
+            return val(float_wide(&mut c, value.t, is_f32(&mut c, source)), ty);
         }
         if !integer(&mut c, source) {
             fail(&mut c, "f64 conversion needs an integer or f64");
@@ -60768,7 +60673,7 @@ fn scalar_convert<a, b>(c: &a mut C, value: Val, vstart: u64, vend: u64, target:
         }
         to := int_code(&mut c, ty);
         tv := imm(&mut c, to);
-        slot := invoke(&mut c, "rt_int_from_f64", two(value.t, tv));
+        slot := invoke(&mut c, "rt_int_from_f64", two(float_wide(&mut c, value.t, is_f32(&mut c, source)), tv));
         return val(slot, ty);
     }
     from := int_code(&mut c, source);
@@ -61457,7 +61362,8 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
                 }
             }
         }
-        bits := float_bits_p(&mut c, t, precision);
+        mut bits := float_bits_p(&mut c, t, precision);
+        if precision == 24 { bits = f64_bits_to_f32_bits(bits); }
         if suffixed == 0 {
             c.flit_start = p;
             c.flit_end = c.pos;
@@ -61690,12 +61596,7 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         if is_float(&mut c, ot) {
             fl := (c.flit_start == start + 1) && (c.flit_end == c.pos);
             fe := (c.fexpr_start == start + 1) && (c.fexpr_end == c.pos);
-            mut slot := 0;
-            if float_inline(&c) {
-                slot = float_sign(&mut c, operand.t, 1);
-            } else {
-                slot = invoke(&mut c, "rt_f64_neg", one(operand.t));
-            }
+            slot := float_sign(&mut c, operand.t, 1, is_f32(&mut c, ot));
             if fl {
                 c.flit_start = start;
                 c.flit_neg = 1;
@@ -64970,7 +64871,7 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
                                             t = float_arith(&mut c, k, snap, right.t, single);
                                         } else {
                                             if is_comparison(k) {
-                                                t = float_cmp_call(&mut c, k, op, snap, right.t);
+                                                t = float_cmp_call(&mut c, k, op, snap, right.t, is_f32(&mut c, ty));
                                                 ty = bool_type(&mut c);
                                             } else {
                                                 fail(
@@ -67290,7 +67191,7 @@ fn index_assignment<a>(c: &a mut C) {
                 require_type(&mut c, v.ty, elem);
             }
             require_write(&mut c, r.t);
-            unit := narrow_encode(&mut c, code, v.t);
+            unit := v.t;
             get(&mut c, r.t, "%rcx");
             get(&mut c, unit, "%rax");
             o(&mut c, "movl %eax,(%rcx)\n");
@@ -69167,9 +69068,6 @@ fn return_exit<a>(c: &a mut C, how: u64) {
         // A C caller reads a float result from the vector register.
         if (c.target == 0) || (c.target == 3) {
             o(&mut c, "movq %rax,%xmm0\n");
-            if fret == 2 {
-                o(&mut c, "cvtsd2ss %xmm0,%xmm0\n");
-            }
         } else {
             if fret == 2 {
                 o(&mut c, "cbfret32\n");
@@ -71157,6 +71055,7 @@ fn settle_flex<a>(c: &a mut C, i: u64, value_ty: u64) -> u64 {
             wide = wide ^ 9223372036854775808;
             narrow = narrow ^ 9223372036854775808;
         }
+        narrow = f64_bits_to_f32_bits(narrow);
         if wide != narrow {
             done := label(&mut c);
             o(&mut c, "movabsq $");

@@ -2715,7 +2715,7 @@ fn rt_vslice(s: u64, a: u64, b: u64, width: u64) -> u64 {
 // no target needs new instruction selection: `width` is 1, 2 or 4.
 // C arrays inline in extern records (`f: [T; N]`) are copied whole into and out of Grail vectors.
 // kind 0: integers and words (`size` bytes, sign-extended when `signed`); 1: f32 (binary32 in
-// memory, binary64 in Grail); 2: extern records of `size` bytes, each a fresh `words`-word record;
+// memory, zero-extended in Grail); 2: extern records of `size` bytes, each a fresh `words`-word record;
 // 3: bytes, into and out of a Grail byte sequence (`[u8; N]`); 4: 32-bit units into and out of a
 // narrow vector (`f32[]`, `u32[]`, `i32[]` store binary32 bits and low words already, as C does).
 fn rt_carray_load(src: u64, n: u64, size: u64, signed: u64, kind: u64, words: u64) -> u64 {
@@ -2732,7 +2732,7 @@ fn rt_carray_load(src: u64, n: u64, size: u64, signed: u64, kind: u64, words: u6
             rt_pushw(out, rt_flat_box(a, size), size);
         } else {
             if kind == 1 {
-                rt_push(out, rt_f32_from_bits(rt_load_sized(a, 4, 0)));
+                rt_push(out, rt_load_sized(a, 4, 0));
             } else if size == 8 {
                 // A whole word (i64, u64, CStr, CPtr): rt_load_sized's scale would overflow.
                 rt_push(out, raw_load(a));
@@ -2785,7 +2785,7 @@ fn rt_store_sized(a: u64, v: u64, width: u64) -> u64 {
     }
     return 0;
 }
-// IEEE binary32 bits of an f32 (held as the binary64 word of the same value). Every f32 value is
+// Pack a binary64 value already rounded to f32. Every finite f32 value is
 // a normal or zero binary64, so the conversion is exact integer rearrangement.
 fn rt_f32_bits(w: u64) -> u64 {
     sign := (w >> 63) << 31;
@@ -5692,9 +5692,7 @@ fn rt_job_map_leaf(d: u64, k: u64) -> u64 {
             item = raw_byte(items + i);
         } else if iw < 4 {
             item = raw_load32(items + i * 4);
-            if iw == 1 {
-                item = rt_f32_from_bits(item);
-            } else if (iw == 3) & ((item & 2147483648) != 0) {
+            if (iw == 3) & ((item & 2147483648) != 0) {
                 item = item | 18446744069414584320;
             }
         } else {
@@ -5711,9 +5709,6 @@ fn rt_job_map_leaf(d: u64, k: u64) -> u64 {
         } else if rw == 4 {
             raw_putbyte(out + i, r);
         } else if rw < 4 {
-            if rw == 1 {
-                r = rt_f32_bits(r);
-            }
             raw_store32(out + i * 4, r);
         } else {
             rt_copy_bytes(out + i * (rw - 4), r, rw - 4);
@@ -10033,8 +10028,7 @@ fn rt_f64_from_int(v: u64, code: u64) -> u64 {
 }
 // `bits(x)` of a float: its pattern, with every NaN made the one quiet NaN 0x7FF8000000000000.
 // Hardware differs in the NaN an operation produces (x86 sets the sign bit, ARM and RISC-V do
-// not), so without this a program would see different bits on different targets. A float is held
-// as its f64 pattern (an f32 widened), so one test covers both.
+// not). This is the canonical view for f64; rt_f32_canonical handles f32.
 fn rt_float_bits(v: u64) -> u64 {
     if (v & 9223372036854775807) > 9218868437227405312 {
         return 9221120237041090560;
@@ -10155,18 +10149,15 @@ fn rt_f64_is_infinite(v: u64) -> u64 {
 // next_up/next_down: the adjacent representable value (NaN returns itself; +-0 step to the smallest
 // subnormal). `bits` is 64 for f64; for f32 the step is taken on the binary32 bits.
 fn rt_float_step(v: u64, up: u64, single: u64) -> u64 {
-    if raw_feq(v, v) == 0 {
-        return v;
-    }
-    mut b := v;
+    b := v;
     mut sign: u64 = 9223372036854775808;
     mut inf: u64 = 9218868437227405312;
     if single {
-        b = rt_f32_bits(v);
         sign = 2147483648;
         inf = 2139095040;
     }
     magnitude := b & (sign - 1);
+    if magnitude > inf { return b; }
     negative := (b & sign) != 0;
     mut r := b;
     if magnitude == 0 {
@@ -10182,9 +10173,6 @@ fn rt_float_step(v: u64, up: u64, single: u64) -> u64 {
         } else {
             r = b - 1;
         }
-    }
-    if single {
-        return rt_f32_from_bits(r);
     }
     return r;
 }
@@ -10610,10 +10598,20 @@ fn rt_print_f64(v: u64, newline: u64) -> u64 {
     return 0;
 }
 
-// ---- f32: binary32 values carried as the binary64 with the same value ----
+// ---- f32 words are zero-extended binary32 encodings ----
+fn rt_f32_op(op: u64, a: u64, b: u64) -> u64 {
+    return rt_f32_round(rt_f64_op(op, rt_f32_from_bits(a), rt_f32_from_bits(b)));
+}
+fn rt_f32_canonical(v: u64) -> u64 {
+    if (v & 2147483647) > 2139095040 { return 2143289344; }
+    return v;
+}
 // Round to the nearest binary32 (ties to even; overflow gives infinity). Arithmetic computes in
 // binary64 and rounds once: for + - * / and sqrt that equals the correctly rounded binary32.
 fn rt_f32_round(v: u64) -> u64 {
+    return rt_f32_bits(rt_round_binary32(v));
+}
+fn rt_round_binary32(v: u64) -> u64 {
     sign := v & 9223372036854775808;
     e := rt_div(v, 4503599627370496) & 2047;
     if e == 2047 {
@@ -10671,12 +10669,13 @@ fn rt_f32_from_int(v: u64, code: u64) -> u64 {
     }
     out := rt_f32_round(f);
     if negative {
-        return rt_f64_neg(out);
+        return out ^ 2147483648;
     }
     return out;
 }
 // Shortest decimal digits that read back to the same binary32 (like Rust's Display for f32).
-fn rt_fmt_f32(acc: u64, v: u64) -> u64 {
+fn rt_fmt_f32(acc: u64, bits: u64) -> u64 {
+    v := rt_f32_from_bits(bits);
     if raw_feq(v, v) == 0 {
         return rt_push_text(acc, 78, 97, 78);
     }
@@ -12121,11 +12120,11 @@ fn rt_vec_contains4(s: u64, v: u64) -> u64 {
     }
     return 0;
 }
-// A 4-byte element as the word Grail holds, given its element code: f32 (7) widened, a signed
+// A 4-byte element as the word Grail holds, given its element code: f32 (7) unchanged, a signed
 // integer (int code bit 8) sign-extended, an unsigned one as is.
 fn rt_narrow_decode(unit: u64, code: u64) -> u64 {
     if code == 7 {
-        return rt_f32_from_bits(unit);
+        return unit;
     }
     if (1023 < code) & (((code - 1024) & 256) != 0) {
         if (unit & 2147483648) != 0 {

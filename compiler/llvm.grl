@@ -183,7 +183,7 @@ pub fn fact_slot<a>(facts: &a mut Facts, name: u8[], slot: u64, f32: u64) {
 }
 // The call to `rt_f64_op` `ordinal` in `name` computes `op` on two f32 operands.
 pub fn fact_op<a>(facts: &a mut Facts, name: u8[], ordinal: u64, op: u64) {
-    facts.items.push(Fact { kind: FACT_CALL, fn: name, a: ordinal, b: 0, callee: copy("rt_f64_op"), what: 7, width: op });
+    facts.items.push(Fact { kind: FACT_CALL, fn: name, a: ordinal, b: 0, callee: copy("rt_f32_op"), what: 7, width: op });
     return;
 }
 // F1: slot `slot` of `name` holds a pointer to a sequence header (`what` 2/3/4 for a vector of
@@ -2342,8 +2342,7 @@ fn store<a, b, c>(l: &a mut L, op: &b [u8], v: &c [u8], width: u64) {
             return;
         }
         sn := slot_name(k - 1);
-        d := as_double(&mut l, v);
-        f := def(&mut l, "fptrunc double {} to float", &u8[][copy(d)]);
+        f := float_of_word(&mut l, v);
         verify_fact(&mut l, v, f);
         emit(&mut l, "store float {}, ptr {}, align 4", &u8[][f, sn]);
         return;
@@ -2389,27 +2388,22 @@ fn as_word<a, b>(l: &a mut L, d: &b [u8]) -> u8[] {
 
 // ---- F2: "this word holds an f32" (docs/design/typed-ir.md) ----
 
-// The word form of an f32: its binary64 widening, which is what the untyped rest of the program
-// already holds for an f32 value today.
+// Binary32 transport never goes through a numeric conversion. In particular a
+// signaling NaN cannot be quieted on the way into or out of a typed slot.
 fn word_of_float<a, b>(l: &a mut L, f: &b [u8]) -> u8[] {
-    d := def(&mut l, "fpext float {} to double", &u8[][copy(f)]);
-    return as_word(&mut l, d);
+    bits := def(&mut l, "bitcast float {} to i32", &u8[][copy(f)]);
+    return def(&mut l, "zext i32 {} to i64", &u8[][bits]);
 }
-// The f32 an f32-valued word holds. Lossless only because the fact says the word is exactly the
-// widening of an f32; that is the one boundary a wrong fact would corrupt, so --verify-facts
-// checks it there.
 fn float_of_word<a, b>(l: &a mut L, w: &b [u8]) -> u8[] {
-    d := as_double(&mut l, w);
-    return def(&mut l, "fptrunc double {} to float", &u8[][d]);
+    bits := def(&mut l, "trunc i64 {} to i32", &u8[][copy(w)]);
+    return def(&mut l, "bitcast i32 {} to float", &u8[][bits]);
 }
-// --verify-facts: assert `fpext(fptrunc(d)) == d` for the word a fact is about, compared on the
-// bit pattern so a NaN passes. One compare and a cold branch per fact use; off by default.
+// Require the original word to have no high bits.
 fn verify_fact<a, b, c>(l: &a mut L, w: &b [u8], f: &c [u8]) {
     if l.verify == 0 {
         return;
     }
-    d := def(&mut l, "fpext float {} to double", &u8[][copy(f)]);
-    back := as_word(&mut l, d);
+    back := word_of_float(&mut l, f);
     same := def(&mut l, "icmp eq i64 {}, {}", &u8[][copy(w), back]);
     good := fresh_block(&mut l);
     wrong := fresh_block(&mut l);
@@ -4377,7 +4371,7 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
         return;
     }
     if eq(target, "rt_f32_from_int") {
-        // An integer to the nearest f32, rounded once (ties to even), held widened: `sitofp` for a
+        // An integer to the nearest f32, rounded once (ties to even), held as bits: `sitofp` for a
         // signed source and `uitofp` for an unsigned one, chosen by the type code's signed bit as
         // the runtime's body chooses. The body halves the value in a loop and calls rt_f32_round;
         // this is the one instruction it computes.
@@ -4388,18 +4382,16 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
         sf := def(&mut l, "sitofp i64 {} to float", &u8[][copy(x)]);
         uf := def(&mut l, "uitofp i64 {} to float", &u8[][copy(x)]);
         n := def(&mut l, "select i1 {}, float {}, float {}", &u8[][signed, sf, uf]);
-        w := def(&mut l, "fpext float {} to double", &u8[][n]);
-        word := as_word(&mut l, w);
+        word := word_of_float(&mut l, n);
         set_reg(&mut l, "rax", word);
         return;
     }
     if eq(target, "rt_f32_round") {
-        // Rounding a binary64 word to the nearest f32 (ties to even) is fptrunc + fpext.
+        // Rounding a binary64 word to the nearest f32 (ties to even) uses fptrunc.
         x := get_reg(&mut l, "rdi");
         d := as_double(&mut l, x);
         n := def(&mut l, "fptrunc double {} to float", &u8[][d]);
-        w := def(&mut l, "fpext float {} to double", &u8[][n]);
-        word := as_word(&mut l, w);
+        word := word_of_float(&mut l, n);
         set_reg(&mut l, "rax", word);
         return;
     }
@@ -4652,14 +4644,13 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
         clear_args(&mut l);
         return;
     }
-    if eq(target, "rt_f64_op") {
-        // F2: with a fact for this call, both operands are f32-valued words, so the operation is
-        // a correctly rounded binary32 operation on the widened floats and the result is widened
-        // back once. Bit-identical by p2 >= 2*p1 + 2 (53 >= 2*24 + 2), the same argument the
-        // narrowing of `fptrunc (fmul (fpext a), (fpext b))` in stage 2a uses.
-        ordinal := l.fordinal;
-        l.fordinal += 1;
-        mut op := call_op(&l, ordinal);
+    if eq(target, "rt_f32_op") || eq(target, "rt_f64_op") {
+        single := eq(target, "rt_f32_op");
+        mut op := 0;
+        if single {
+            op = call_op(&l, l.fordinal);
+            l.fordinal += 1;
+        }
         // The opcode the stream passes, when it is a constant: a fact naming another operation is
         // about another call, and is not used.
         mut seen: u64 = 0;
@@ -4669,7 +4660,8 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
         if (op != 0) && (seen != 0) && (seen != op) {
             op = 0;
         }
-        if (op == 0) && ((seen == 42) || (seen == 43) || (seen == 45) || (seen == 47)) {
+        if single && ((seen == 42) || (seen == 43) || (seen == 45) || (seen == 47)) { op = seen; }
+        if !single && ((seen == 42) || (seen == 43) || (seen == 45) || (seen == 47)) {
             // No fact: the operation on the two binary64 words it is given, exactly as the
             // runtime's body computes it (one IEEE double operation), with its one result word in
             // %rax and %rdx left alone - not a six-word call that stores a second word into %rdx.
@@ -5145,13 +5137,12 @@ fn simd_indices(from: u64, count: u64) -> u8[] {
     put(&mut t, ">");
     return t;
 }
-// A lane value (an element of type `e`) as the word %rax holds: an f32 widened to binary64, an f64's
+// A lane value (an element of type `e`) as the word %rax holds: a zero-extended f32, an f64's
 // bits, an i32 sign-extended.
 fn simd_word<a, b, d>(l: &a mut L, s: &b machine::Simd, e: &d [u8]) {
     mut v := copy(e);
     if (s.elem == 1) && (s.bits == 32) {
-        d := def(&mut l, "fpext float {} to double", &u8[][v]);
-        v = def(&mut l, "bitcast double {} to i64", &u8[][d]);
+        v = word_of_float(&mut l, v);
     } else if s.elem == 1 {
         v = def(&mut l, "bitcast double {} to i64", &u8[][v]);
     } else if s.bits != 64 {
@@ -5363,8 +5354,7 @@ fn lift_simd<a, b>(l: &a mut L, line: &b [u8]) {
             x = def(&mut l, "sub i64 0, {}", &u8[][x]);
         }
         if float && (s.bits == 32) {
-            d := def(&mut l, "bitcast i64 {} to double", &u8[][x]);
-            x = def(&mut l, "fptrunc double {} to float", &u8[][d]);
+            x = float_of_word(&mut l, x);
         } else if float {
             x = def(&mut l, "bitcast i64 {} to double", &u8[][x]);
         } else if s.bits != 64 {
@@ -9029,7 +9019,7 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
     for i in facts.items.len() {
         q := &facts.items[i];
         // Only the call this rewrite knows: `rt_f64_op(op, lhs, rhs)` on two f32 operands.
-        if (q.kind != 1) || (q.what != 7) || !eq(q.callee, "rt_f64_op") || !eq(q.fn, f.name) {
+        if (q.kind != 1) || (q.what != 7) || !eq(q.callee, "rt_f32_op") || !eq(q.fn, f.name) {
             continue;
         }
         while l.fops.len() <= q.a {

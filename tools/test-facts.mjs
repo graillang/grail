@@ -1,7 +1,7 @@
 // The typed-IR fact table (docs/design/typed-ir.md, F2) end to end:
 //  - the f32 fixtures print the reference binary32 results on the LLVM backend, and identically
 //    with and without --verify-facts;
-//  - --verify-facts emits the `fpext(fptrunc(d)) == d` check at every word the lifter treats as
+//  - --verify-facts emits the `zext(trunc(w)) == w` check at every word the lifter treats as
 //    an f32, and writes the table into the module as comments;
 //  - a slot gets a fact only when its whole body spells it as one eight-byte word: an address-taken
 //    f32 local keeps its table entry but is dropped by the lifter, which is why an absent fact is
@@ -82,9 +82,9 @@ ok('f32 locals become real float slots', (main.match(/alloca float/g) ?? []).len
 for (const kind of ['fadd float', 'fsub float', 'fmul float', 'fdiv float']) {
   ok(`the lifter emits ${kind}`, main.includes(kind));
 }
-ok('a fact-carrying call is no longer a call', !/call (i64|\{i64, i64\}) @"rt_f64_op"/.test(main));
-ok('widening is a single fpext', /fpext float .* to double/.test(main));
-// The verify check is a bit compare of the widening: one per fact use, on the cold path.
+ok('a fact-carrying call is no longer a call', !/call (i64|\{i64, i64\}) @"rt_f32_op"/.test(main));
+ok('f32 values are raw zero-extended bits', /zext i32 .* to i64/.test(main));
+// The verify check is a bit compare of the zero extension: one per fact use, on the cold path.
 ok('--verify-facts emits the round-trip check', /icmp eq i64 %t\d+, %t\d+/.test(main) && ir.includes('rt_abort.cold'));
 ok('--verify-facts is off by default', !readFileSync(plain.ll, 'utf8').includes('; fact'));
 

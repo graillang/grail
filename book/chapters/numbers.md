@@ -99,6 +99,9 @@ fn main() {
 
 `f32` is the single-precision float: write `0.5f32`, or let an `f32` context adopt a plain literal
 (`ratio: f32 = 0.1`). Every result is rounded to `f32`, and an `f32[]` stores 4 bytes per element.
+The `from_bits` and `to_bits` pair is exact. Passing a float through a function, a record,
+a collection or a vector lane preserves even the sign and payload of a signaling NaN. Use
+`bits()` instead to read any NaN as the same positive quiet NaN.
 `char` is a Unicode scalar value: `'ï'` is a `char`, while an ASCII literal such as `'g'` is a byte
 unless a `char` context adopts it. Characters compare with `<` and `==`, convert with `c.u32()` and the
 checked `n.char()`, and offer `is_alphabetic`, `is_whitespace`, `to_upper`, `to_lower`, `to_digit(radix)`,
@@ -146,8 +149,8 @@ where the mask is set, else from `b`), and `m.any()`, `m.all()` and `m.not()` re
 `u8x16`, `u8x32`, `u32x4` and `i64x2` hold bytes, unsigned words and 64-bit integers; unsigned lanes
 compare and order as unsigned. `v.shuffle(3, 2, 1, 0)` rearranges lanes, and `v.shuffle2(w, 0, 4, 1,
 5)` picks from `v` followed by `w` (which is how a 4x4 transpose is written); the indices are
-literals. `.f32()` and `.i32()` convert lanes (`.i32()` truncates, saturates and turns NaN into
-0), and `.bits()`/`T::from_bits` reinterpret them. `load_aligned` and `store_aligned` promise an
+literals. `.f32()` and `.i32()` convert lanes (`.i32()` truncates and checks; `.sat_trunc_i32()`
+saturates and turns NaN into zero). `.to_bits()`/`T::from_bits` reinterpret the lanes. `load_aligned` and `store_aligned` promise an
 address aligned to the vector's size, and a program that breaks the promise stops with the address
 rather than reading the wrong bytes.
 

@@ -3019,10 +3019,6 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
             }
             zchosen.push(z);
         }
-        // Which promoted slot each rewritten line reads (lsrc) and writes (ldst), +1: the f32
-        // narrowing needs the slot behind a register that several slots share.
-        mut lsrc := u64[0; last];
-        mut ldst := u64[0; last];
         if (chosen.len() != 0) || (xchosen.len() != 0) {
             for i in last {
                 if o.del[i] == 0 {
@@ -3042,11 +3038,6 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
                             for c in xslots.len() {
                                 if xslots[c] * 8 == v {
                                     set_operand(&mut o, i, j, 7, xchosen[c]);
-                                    if j == 0 {
-                                        ir::put(&mut lsrc, i, xslots[c] + 1);
-                                    } else {
-                                        ir::put(&mut ldst, i, xslots[c] + 1);
-                                    }
                                 }
                             }
                         }
@@ -3061,9 +3052,8 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
             forward(&mut o, &mut g, s, first, last);
             dead_defs(&mut o, s, first, last);
             if xchosen.len() != 0 {
-                xmm_moves(&mut o, s, last, &mut lsrc);
+                xmm_moves(&mut o, s, last);
                 dead_defs(&mut o, s, first, last);
-                xmm_narrow(&mut o, s, &lsrc, &ldst, &xslots, last);
                 xmm_fold(&mut o, s, last, &mut noflow);
             }
         }
@@ -4062,7 +4052,7 @@ fn xmm_choose<a, b, c>(o: &a ir::Body, s: &b [u8], f: &c mut F, ns: u64, prologu
 // only a way between two SSE ones. The first move stays for dead_defs to remove when R is dead.
 // X promoted (kind 7) may be some lines back, provided nothing between writes R or X; a parsed SSE
 // register (kind 6) is tracked by nobody, so its move must be the line just before.
-fn xmm_moves<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64, lsrc: &mut u64[]) {
+fn xmm_moves<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) {
     for j in last {
         if (o.del[j] != 0) || (o.op[j] != 1) || (o.k0[j] != 1) {
             continue;
@@ -4107,8 +4097,6 @@ fn xmm_moves<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64, lsrc: &mut u64[]) 
             }
             if clean {
                 // j now reads what `found` read.
-                was := lsrc[found];
-                ir::put(&mut lsrc, j, was);
                 ir::put(&mut o.op, j, 68);
                 bump(&mut o);
                 set_operand(&mut o, j, 0, o.k0[found], o.v0[found]);
@@ -4348,373 +4336,6 @@ fn names_xmm<b>(s: &b [u8], a: u64, e: u64, r: u64) -> bool {
         x += 1;
     }
     return false;
-}
-// f32 values in binary32 (P2). A promoted slot is narrow when every store into it is a value just
-// made by `cvtss2sd` (so binary32-exact) or zero, and every load is a `movaps` into a scratch
-// register. It then holds the binary32 value: a store copies it before the widening, and a load
-// feeds either an operation narrowed with it - `OPsd; cvtsd2ss; cvtss2sd` over two narrow loads is
-// `OPss; cvtss2sd`, exact for + - * / and sqrt since 53 >= 2*24 + 2 (the argument llvm.grl's lifter
-// makes) - or is widened by a `cvtss2sd` in the `movaps`'s place.
-// The position in `xslots` of the slot recorded as n + 1 (xslots.len() when absent).
-fn slot_index(xslots: &u64[], tag: u64) -> u64 {
-    mut c := 0;
-    while (c < xslots.len()) && (xslots[c] + 1 != tag) {
-        c += 1;
-    }
-    return c;
-}
-// A decimal immediate `$N` or `$-N` (operand text a..e) as its 64 bits (wrapping), for f32
-// exactness tests; imm_digits says whether the text is one.
-fn imm_digits<b>(s: &b [u8], a: u64, e: u64) -> bool {
-    if (e < a + 2) || (s[a] != 36) {
-        return false;
-    }
-    mut i := a + 1;
-    if s[i] == 45 {
-        i += 1;
-    }
-    if (i >= e) || (e - i > 20) {
-        return false;
-    }
-    while i < e {
-        if (s[i] < 48) || (57 < s[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    return true;
-}
-fn imm_bits<b>(s: &b [u8], a: u64, e: u64) -> u64 {
-    mut i := a + 1;
-    neg := s[i] == 45;
-    if neg {
-        i += 1;
-    }
-    mut n := 0;
-    while i < e {
-        n = n.wrap_mul(10).wrap_add(s[i].u64() - 48);
-        i += 1;
-    }
-    if neg {
-        return 0.wrap_sub(n);
-    }
-    return n;
-}
-// No live line strictly between `from` and `to` names SSE register r (as either operand).
-fn xmm_quiet<a, b>(o: &a ir::Body, s: &b [u8], from: u64, to: u64, r: u64) -> bool {
-    mut j := from + 1;
-    while j < to {
-        if (o.del[j] == 0) && (o.op[j] != 101) {
-            if (xmm_no(&o, s, j, 0) == r) || (xmm_no(&o, s, j, 1) == r) {
-                return false;
-            }
-        }
-        j += 1;
-    }
-    return true;
-}
-// The line `cvtss2sd %A,%B` that defines u's source operand B (text a..e) within the three lines
-// before u, with nothing between writing A or B; `last` (the body's length) when there is none.
-fn widened_from<a, b>(o: &a ir::Body, s: &b [u8], u: u64, a: u64, e: u64) -> u64 {
-    last := o.op.len();
-    mut p := u;
-    for step in 3 {
-        mut q := p;
-        mut moved := false;
-        while 0 < q {
-            q -= 1;
-            if (o.del[q] == 0) && (o.op[q] != 101) {
-                moved = true;
-                break;
-            }
-        }
-        if !moved {
-            return last;
-        }
-        p = q;
-        op := o.op[p];
-        if (op == 100) || (op == 0) || (op == 15) || ir::is_jump(op) {
-            return last;
-        }
-        if (op == 65) && (o.k0[p] == 6) && xmm_is(&o, s, p, 1, a, e) {
-            return p;
-        }
-        // Anything else that writes B ends the search; a write of A is checked below.
-        if xmm_is(&o, s, p, 1, a, e) {
-            return last;
-        }
-    }
-    return last;
-}
-fn xmm_narrow<a, b>(o: &a mut ir::Body, s: &b [u8], lsrc: &u64[], ldst: &u64[], xslots: &u64[], last: u64) {
-    mut ok := u64[];
-    for c in xslots.len() {
-        ok.push(1);
-    }
-    // The constant and f32-typed general-register stores to round once the slot is known to be narrow.
-    mut kconst := u64[];
-    // A load into a general register (`movq %xmmS,%rax`, a returned accumulator) widens through
-    // %xmm15, so it is allowed only when the body uses %xmm15 for nothing else.
-    mut free15 := true;
-    for i in last {
-        if (o.del[i] == 0) && ((xmm_no(&o, s, i, 0) == 15) || (xmm_no(&o, s, i, 1) == 15)) {
-            free15 = false;
-        }
-    }
-    for i in last {
-        if o.del[i] != 0 {
-            continue;
-        }
-        op := o.op[i];
-        if ldst[i] != 0 {
-            c := slot_index(xslots, ldst[i]);
-            mut p := i;
-            while 0 < p {
-                p -= 1;
-                if (o.del[p] == 0) && (o.op[p] != 101) {
-                    break;
-                }
-            }
-            mut good := false;
-            if (op == 68) && (o.k0[i] == 6) && (p < i) && (o.op[p] == 65) && (o.k0[p] == 6)
-                && xmm_is(&o, s, p, 1, o.s0[i], o.e0[i]) && xmm_is(&o, s, p, 0, o.s0[i], o.e0[i]) {
-                good = true;
-            }
-            // `movq $0` straight into the register (xmm_choose's zero store): +0.0 in binary32 too.
-            if (op == 1) && (o.k0[i] == 3) && is_zero_imm(s, o.s0[i], o.e0[i]) {
-                good = true;
-            }
-            if (op == 1) && (o.k0[i] == 1) && (p < i) && (o.k1[p] == 1) && (o.v1[p] == o.v0[i]) {
-                // imm_value is the value + 1, and 0 for an immediate it cannot read (wider than 18
-                // digits, as 2.0's bits are): only a 1 is a zero.
-                if ((o.op[p] == 1) || (o.op[p] == 2)) && (o.k0[p] == 3) && (imm_value(&o, s, p) == 1) {
-                    good = true;
-                } else if ((o.op[p] == 1) || (o.op[p] == 2)) && (o.k0[p] == 3) && imm_digits(s, o.s0[p], o.e0[p])
-                    && (f32_exact_bits(imm_bits(s, o.s0[p], o.e0[p])) != 0) {
-                    // A constant that is an f32 value widened (`dt: f32 := 0.016` hoisted out of a
-                    // loop): the store also rounds it (op 121, below), exactly, so the register
-                    // then holds the binary32 value like any narrow store.
-                    good = true;
-                    kconst.push(i);
-                }
-                if (o.op[p] == 10) && (o.k0[p] == 1) && (o.v0[p] == o.v0[i]) {
-                    good = true;
-                }
-            }
-            // A slot the front end types f32 holds an f32 value widened, whatever stores it (an
-            // argument register, a call's result): the store rounds it to binary32 (op 121), exactly.
-            if !good && (op == 1) && (o.k0[i] == 1) && (c < xslots.len()) && (xslots[c] < o.sf32.len())
-                && (o.sf32[xslots[c]] != 0) {
-                good = true;
-                kconst.push(i);
-            }
-            if !good && (c < ok.len()) {
-                ir::put(&mut ok, c, 0);
-            }
-        }
-        if lsrc[i] != 0 {
-            c := slot_index(xslots, lsrc[i]);
-            gpr := free15 && (op == 1) && (o.k0[i] == 7) && (o.k1[i] == 1);
-            if !((op == 68) && (o.k0[i] == 7) && (o.k1[i] == 6)) && !gpr && (c < ok.len()) {
-                ir::put(&mut ok, c, 0);
-            }
-        }
-    }
-    mut any := false;
-    for c in xslots.len() {
-        if ok[c] != 0 {
-            any = true;
-        }
-    }
-    if !any {
-        return;
-    }
-    for k in kconst.len() {
-        i := kconst[k];
-        c := slot_index(xslots, ldst[i]);
-        if (c < xslots.len()) && (ok[c] != 0) {
-            ir::put(&mut o.op, i, 121);
-            bump(&mut o);
-            ir::put(&mut o.chg, i, 1);
-        }
-    }
-    // Narrow loads, each with the line that consumes its scratch register (last: none usable).
-    mut loads := u64[];
-    mut uses := u64[];
-    for i in last {
-        if (o.del[i] != 0) || (lsrc[i] == 0) || (o.op[i] != 68) || (o.k0[i] != 7) {
-            continue;
-        }
-        c := slot_index(xslots, lsrc[i]);
-        if (c == xslots.len()) || (ok[c] == 0) {
-            continue;
-        }
-        a := o.s1[i];
-        e := o.e1[i];
-        mut user := last;
-        mut j := i;
-        for step in 8 {
-            j = next_live(&o, j, last);
-            if j >= last {
-                break;
-            }
-            op := o.op[j];
-            if (op == 100) || (op == 0) || (op == 15) || ir::is_jump(op) {
-                break;
-            }
-            if xmm_is(&o, s, j, 0, a, e) || xmm_is(&o, s, j, 1, a, e) {
-                user = j;
-                break;
-            }
-        }
-        loads.push(i);
-        uses.push(user);
-    }
-    // Each consumer: an f32 rounding of the loaded value is already done; an operation is narrowed
-    // when every operand it reads comes from a narrow load and its result is rounded to f32 at once.
-    mut narrowed := u64[0; loads.len()];
-    for x in loads.len() {
-        u := uses[x];
-        if (u == last) || (narrowed[x] != 0) {
-            continue;
-        }
-        op := o.op[u];
-        if (op == 66) && xmm_is(&o, s, u, 0, o.s1[loads[x]], o.e1[loads[x]])
-            && xmm_is(&o, s, u, 1, o.s1[loads[x]], o.e1[loads[x]]) {
-            kill(&mut o, u);
-            ir::put(&mut narrowed, x, 1);
-            continue;
-        }
-        if (59 < op) && (op < 65) && (o.k0[u] == 6) && (o.k1[u] == 6) {
-            // The operands: both from narrow loads consumed here.
-            mut both := true;
-            mut mine := u64[];
-            mut wline := last;
-            mut dline := last;
-            for j in 2 {
-                mut a := o.s0[u];
-                mut e := o.e0[u];
-                if j != 0 {
-                    a = o.s1[u];
-                    e = o.e1[u];
-                }
-                mut found := loads.len();
-                for y in loads.len() {
-                    if (uses[y] == u) && ir::same_range(s, o.s1[loads[y]], o.e1[loads[y]], s[a..e]) {
-                        found = y;
-                    }
-                }
-                if found == loads.len() {
-                    // An operand may instead be `cvtss2sd %A,%B` just before: B is A widened, and A is
-                    // binary32 by the instruction's definition. Nothing between may name A or B.
-                    w := widened_from(&o, s, u, a, e);
-                    if w == last {
-                        both = false;
-                    } else {
-                        ra := xmm_no(&o, s, w, 0);
-                        rb := xmm_no(&o, s, w, 1);
-                        if (ra == 99) || (rb == 99) || !xmm_quiet(&o, s, w, u, ra) || !xmm_quiet(&o, s, w, u, rb) {
-                            both = false;
-                        } else if j == 0 {
-                            // The source: read A in B's place, so B must be dead after u (A == B
-                            // included: the widening line then goes).
-                            if xmm_dead_after(&o, s, u, rb, 3) {
-                                wline = w;
-                            } else {
-                                both = false;
-                            }
-                        } else {
-                            // The destination: copy A's bits instead of widening them.
-                            dline = w;
-                        }
-                    }
-                } else {
-                    mine.push(found);
-                }
-            }
-            r1 := next_live(&o, u, last);
-            mut r2 := last;
-            if r1 < last {
-                r2 = next_live(&o, r1, last);
-            }
-            // The result must be rounded to binary32 at once (`cvtsd2ss %D,%D`); what follows it -
-            // a widening again or a binary32 use - reads the same low 32 bits either way (the bits
-            // above are no value's after a cvtsd2ss).
-            if both && (r1 < last) && (o.op[r1] == 66)
-                && xmm_is(&o, s, r1, 0, o.s1[u], o.e1[u]) && xmm_is(&o, s, r1, 1, o.s1[u], o.e1[u]) {
-                ir::put(&mut o.op, u, op + 12);
-                bump(&mut o);
-                ir::put(&mut o.chg, u, 1);
-                kill(&mut o, r1);
-                if wline != last {
-                    // Read A itself; B is dead after u, so its widening goes.
-                    set_range(&mut o, u, 0, o.s0[wline], o.e0[wline]);
-                    kill(&mut o, wline);
-                }
-                if dline != last {
-                    ir::put(&mut o.op, dline, 68);
-                    bump(&mut o);
-                    ir::put(&mut o.chg, dline, 1);
-                }
-                for m in mine.len() {
-                    ir::put(&mut narrowed, mine[m], 1);
-                }
-            }
-        }
-    }
-    // A load into a general register widens through %xmm15 (op 120, emit_line).
-    for i in last {
-        if (o.del[i] != 0) || (lsrc[i] == 0) || (o.op[i] != 1) || (o.k0[i] != 7) || (o.k1[i] != 1) {
-            continue;
-        }
-        c := slot_index(xslots, lsrc[i]);
-        if (c < xslots.len()) && (ok[c] != 0) {
-            ir::put(&mut o.op, i, 120);
-            bump(&mut o);
-            ir::put(&mut o.chg, i, 1);
-        }
-    }
-    // Every other narrow load widens.
-    for x in loads.len() {
-        if narrowed[x] == 0 {
-            ir::put(&mut o.op, loads[x], 65);
-            bump(&mut o);
-            ir::put(&mut o.chg, loads[x], 1);
-        }
-    }
-    // Narrow stores copy the binary32 value: `cvtss2sd %xmmN,%xmmN; movaps %xmmN,%xmmK` becomes
-    // `movaps %xmmN,%xmmK; cvtss2sd %xmmN,%xmmN`, and the widening goes when nothing reads it.
-    for i in last {
-        if (o.del[i] != 0) || (ldst[i] == 0) || (o.op[i] != 68) || (o.k1[i] != 7) || (o.k0[i] != 6) {
-            continue;
-        }
-        c := slot_index(xslots, ldst[i]);
-        if (c == xslots.len()) || (ok[c] == 0) {
-            continue;
-        }
-        mut p := i;
-        while 0 < p {
-            p -= 1;
-            if (o.del[p] == 0) && (o.op[p] != 101) {
-                break;
-            }
-        }
-        k := o.v1[i];
-        a := o.s0[i];
-        e := o.e0[i];
-        ir::put(&mut o.op, p, 68);
-        bump(&mut o);
-        set_operand(&mut o, p, 1, 7, k);
-        ir::put(&mut o.op, i, 65);
-        bump(&mut o);
-        set_operand(&mut o, i, 0, 6, 0);
-        set_range(&mut o, i, 0, a, e);
-        set_operand(&mut o, i, 1, 6, 0);
-        set_range(&mut o, i, 1, a, e);
-        if xmm_dead_after(&o, s, i, xmm_no(&o, s, i, 0), 3) {
-            kill(&mut o, i);
-        }
-    }
 }
 // The 90..97 form of an element accessor: 40 rt_slot, 41 rt_at, 44 rt_atb, 49 rt_slot4, 51 rt_at4,
 // 47 rt_slotu, 48 rt_atbu, 50 rt_slot4u; 55 rt_write is 89.
@@ -5283,7 +4904,9 @@ fn desc_fold<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64, lo: &u64[], i: u64
                     return true;
                 }
             }
-            break;
+            // An unrelated move may overwrite just one copy of the address (e.g.
+            // the result restored to %rax for a 32-bit store through %rcx).
+            if !((yo == 1) && ((o.k0[y] == 1) || (o.k0[y] == 2)) && (o.k1[y] == 1)) { break; }
         }
         if (ir::reads(&o, y) & held) != 0 {
             break;
@@ -5552,6 +5175,10 @@ fn f32_indexed<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) {
             fits = true;
         }
         if (op == 94) && (o.op[j] == 70) && (o.k0[j] == 6) && ir::same_range(s, o.s0[j], o.e0[j], "%eax") {
+            fits = true;
+        }
+        // rt_at4 clears the high word, so a raw movq also loads a binary32 lane.
+        if (op == 94) && (o.op[j] == 1) && (o.k0[j] == 1) && (o.v0[j] == 0) {
             fits = true;
         }
         if !fits || !((o.k1[j] == 7) || ((o.k1[j] == 6) && is_xmm_text(s, o.s1[j], o.e1[j]))) || !dead_after(&o, j, 0, 6) {
@@ -7300,13 +6927,12 @@ fn xmm_loads<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) {
     // The binary32 form: `movl MEM,%eax; movd %eax,%xmmN` with %rax dead after is `movss MEM,%xmmN`
     // (an f32 element). Both zero the register above the low 32 bits.
     for j in last {
-        if (o.del[j] != 0) || (o.op[j] != 70) || (o.k0[j] != 6) || (o.m0[j] != 1) {
+        raw := (o.op[j] == 1) && (o.k0[j] == 1) && (o.v0[j] == 0);
+        lane := (o.op[j] == 70) && (o.k0[j] == 6) && (o.m0[j] == 1) && ir::same_range(s, o.s0[j], o.e0[j], "%eax");
+        if (o.del[j] != 0) || !(raw || lane) {
             continue;
         }
         if !((o.k1[j] == 7) || ((o.k1[j] == 6) && is_xmm_text(s, o.s1[j], o.e1[j]))) {
-            continue;
-        }
-        if !ir::same_range(s, o.s0[j], o.e0[j], "%eax") {
             continue;
         }
         p := prev_live(&o, j);
