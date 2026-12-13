@@ -264,6 +264,11 @@ fn unused() { println(expired(&Live { offset: 0 })); }
     assert.notEqual(scoped(name, false).status, 0, `reject unresolved inputs:${name}`);
   }
   checks += 8;
+  const random = report('use hashmap; fn main(){ println(hashmap::random_seed()); }');
+  assert.match(random, /main -> random_seed -> rt_random_seed -> host::random_u64/);
+  assert.equal(random.match(/host::random_u64/g)?.length, 1);
+  assert.match(report('use hashmap; fn main(){ m := [u64: u64]::with_seed(1, 2); println(m.len()); }'), /no host inputs found/);
+  checks += 3;
   const fsInputs = report('use fs; fn main(){ fs::write_atomic("output", "value")!; }');
   assert.match(fsInputs, /main -> write_atomic -> temporary_name -> host::random_u64/);
   assert.match(report('fn apply(f: Fn(u64) -> u64) -> u64 { return f(1); } fn main(){ println(apply(|x: u64| -> u64 x + 1)); }'), /main -> apply -> unknown:/);

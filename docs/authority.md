@@ -121,7 +121,9 @@ It reports the first unresolved call as `unknown` rather than guessing what a ca
 
 The report doesn't execute the program or change the result of a successful check. It bypasses
 the build cache to see private bodies together. Run it separately from `--watch`, `--cache`,
-`--split`, interface checks and JSON diagnostics. It doesn't follow runtime internals, program
+`--split`, interface checks and JSON diagnostics. The report follows the random seed request
+for map literals (`rt_random_seed`); use `with_seed` with explicit seeds in replay experiments.
+It otherwise doesn't follow runtime internals, program
 startup (including argument setup), or indirect calls. It cannot rule out scheduling effects,
 address dependence, platform differences or other nondeterminism. Don't use an empty report to
 skip tests or enforce capabilities.
