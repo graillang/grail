@@ -6,6 +6,7 @@
 //   bun tools/toolchain.mjs [PROJECT]      the commit in PROJECT/.grail-toolchain (default: .)
 //   bun tools/toolchain.mjs --commit REV   any commit this repository has or can fetch from origin
 //   bun tools/toolchain.mjs --remove REV   delete that commit's toolchain
+//   bun tools/toolchain.mjs --source REV   only check it out: GRAIL_HOME, no compiler
 //
 //   GRAIL_HOME=<cache>/<sha>
 //   GRAIL_BIN=<cache>/<sha>/.work/native/<hash>/grail
@@ -23,8 +24,9 @@ import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(import.meta.url);
 const checkout = resolve(dirname(script), '..');
-// A build sources the .env file, so a path in it carries no whitespace, quoting or expansion.
-const plainPath = /^[\w./@%+,:-]+$/;
+// A build sources the .env file, so a path in it carries no whitespace, quoting or expansion. Windows
+// has no shell consumer, only its own path syntax.
+const plainPath = process.platform === 'win32' ? /^[^\r\n"'`$]+$/ : /^[\w./@%+,:-]+$/;
 
 function fail(message) {
   process.stderr.write(`toolchain: ${message}\n`);
@@ -87,6 +89,10 @@ function locked(root, sha, args, work) {
   const argv = [process.execPath, script, ...args];
   const options = { stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', env: { ...process.env, GRAIL_TOOLCHAIN_LOCK: lock } };
   let run = spawnSync('flock', ['-n', '-E', '75', lock, ...argv], options);
+  if (run.error?.code === 'ENOENT' && process.platform !== 'linux') {
+    // macOS and Windows ship no flock(1): a single owner run there does the work unlocked.
+    return work();
+  }
   if (run.status === 75) {
     status('Waiting', `for another build of Grail ${sha.slice(0, 12)}`);
     run = spawnSync('flock', [lock, ...argv], options);
@@ -106,11 +112,8 @@ function pristine(home, sha) {
   return changes.status === 0 && changes.stdout === '';
 }
 
-function materialize(root, sha) {
-  const envFile = join(root, `${sha}.env`);
-  const done = ready(envFile);
-  if (done) return done;
-  rmSync(envFile, { force: true });
+// The pristine worktree of the commit, checked out if it is missing or damaged.
+function checkOut(root, sha) {
   const home = join(root, sha);
   if (hasCommit(sha).status !== 0) {
     status('Fetching', `origin for Grail ${sha.slice(0, 12)}`);
@@ -133,6 +136,15 @@ function materialize(root, sha) {
     const added = git(['worktree', 'add', '--quiet', '--force', '--force', '--detach', '--lock', '--reason', 'pinned Grail toolchain (tools/toolchain.mjs)', home, sha]);
     if (added.status !== 0) fail(`git worktree add ${home} ${sha} failed\n${added.stderr}`);
   }
+  return home;
+}
+
+function materialize(root, sha) {
+  const envFile = join(root, `${sha}.env`);
+  const done = ready(envFile);
+  if (done) return done;
+  rmSync(envFile, { force: true });
+  const home = checkOut(root, sha);
   status('Building', `the Grail ${sha.slice(0, 12)} compiler (once for this commit)`);
   // The pin's own tools build it, from its own seed: nothing of the caller's Grail setup applies.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GRAIL_') || name === 'GRAIL_JOBS'));
@@ -164,13 +176,19 @@ function remove(root, sha) {
 }
 
 const args = process.argv.slice(2);
-const usage = 'usage: bun tools/toolchain.mjs [PROJECT] | --commit REV | --remove REV';
+const usage = 'usage: bun tools/toolchain.mjs [PROJECT] | --commit REV | --source REV | --remove REV';
 if (args[0] === '-h' || args[0] === '--help') {
   console.log(usage);
   process.exit(0);
 }
 const root = cacheRoot();
-if (args[0] === '--remove' && args.length === 2) {
+if (args[0] === '--source' && args.length === 2) {
+  // Only the sources, for a host whose compiler comes from elsewhere (tools/owner-pass.mjs on macOS
+  // and Windows, which cannot build Grail from its Linux seed).
+  const sha = commitOf(args[1]);
+  const home = locked(root, sha, ['--source', sha], () => `GRAIL_HOME=${checkOut(root, sha)}\n`);
+  process.stdout.write(home);
+} else if (args[0] === '--remove' && args.length === 2) {
   const sha = commitOf(args[1]);
   locked(root, sha, ['--remove', sha], () => remove(root, sha));
 } else if (args[0] === '--commit' && args.length === 2) {

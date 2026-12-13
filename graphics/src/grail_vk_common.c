@@ -8,7 +8,17 @@
 
 gr_result gr_vk_loader_open(gr_vk_loader *loader)
 {
+#if defined(__APPLE__)
+    /* MoltenVK behind the Vulkan loader: $VULKAN_SDK (the LunarG SDK), dyld's default search
+     * (Homebrew on Intel), and Homebrew on Apple silicon, whose prefix dyld does not search. */
+    char sdk_loader[512];
+    const char *sdk = getenv("VULKAN_SDK");
+    const char *kCandidates[] = { sdk_loader, "libvulkan.1.dylib", "/opt/homebrew/lib/libvulkan.1.dylib",
+                                  "/usr/local/lib/libvulkan.1.dylib", NULL };
+    snprintf(sdk_loader, sizeof(sdk_loader), "%s/lib/libvulkan.1.dylib", sdk ? sdk : "");
+#else
     static const char *kCandidates[] = { "libvulkan.so.1", "libvulkan.so", NULL };
+#endif
     int i;
 
     if (!loader)
@@ -91,6 +101,18 @@ gr_result gr_vk_instance_create(gr_vk_loader *loader, uint32_t requested_api,
     create_info.ppEnabledLayerNames = layer_count ? layers : NULL;
     create_info.enabledExtensionCount = extension_count;
     create_info.ppEnabledExtensionNames = extension_count ? extensions : NULL;
+#if defined(__APPLE__)
+    /* MoltenVK is a portability implementation: the loader lists it only to an instance that
+     * enumerates portability devices. An older loader without the extension gets the plain list. */
+    const char *portable[17];
+    if (extension_count < 16u) {
+        memcpy(portable, extensions, extension_count * sizeof(*portable));
+        portable[extension_count] = "VK_KHR_portability_enumeration";
+        create_info.flags = 0x00000001; /* VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR */
+        create_info.enabledExtensionCount = extension_count + 1u;
+        create_info.ppEnabledExtensionNames = portable;
+    }
+#endif
 
     /* Try what the caller asked for, then the two versions that matter: 1.3 is the contract's
      * floor, 1.0 is what any loader accepts. A 1.2 device then gets a report with its real API
@@ -107,6 +129,20 @@ gr_result gr_vk_instance_create(gr_vk_loader *loader, uint32_t requested_api,
         }
         *out_instance = VK_NULL_HANDLE;
     }
+#if defined(__APPLE__)
+    if (create_info.flags) {
+        create_info.flags = 0;
+        create_info.enabledExtensionCount = extension_count;
+        create_info.ppEnabledExtensionNames = extension_count ? extensions : NULL;
+        app.apiVersion = requested_api ? requested_api : VK_API_VERSION_1_3;
+        if (create_instance(&create_info, NULL, out_instance) == VK_SUCCESS) {
+            if (out_api)
+                *out_api = app.apiVersion;
+            return GR_OK;
+        }
+        *out_instance = VK_NULL_HANDLE;
+    }
+#endif
     return GR_ERROR_UNSUPPORTED;
 }
 

@@ -74,6 +74,7 @@ fn main() {
 - **Semantics:** [compiler/NATIVE.md](compiler/NATIVE.md).
 - **Tests:** `bun tools/test-native.mjs` and `bun tools/book.mjs check`.
 - **Pin an app's Grail:** `.grail-toolchain` and `bun tools/toolchain.mjs`, see [docs/toolchains.md](docs/toolchains.md).
+- **Owner hardware pass:** `bun tools/owner-pass.mjs --commit SHA` on each machine, see [docs/hardware-pass.md](docs/hardware-pass.md).
 - **Cross-platform CI / release tooling:** [docs/tooling/cross-platform-ci.md](docs/tooling/cross-platform-ci.md).
 - **LSP / debugger / profiler plan:** [docs/tooling/lsp-debugger-profiler.md](docs/tooling/lsp-debugger-profiler.md).
 - **Sampling profiler (Linux x86-64):** `grail profile --rate N -- PROGRAM`; see

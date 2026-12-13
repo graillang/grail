@@ -749,7 +749,7 @@ gr_result gr_vk_abi_device_create(const gr_device_desc *desc, gr_handle *out_dev
     /* Function scope, not block scope: device_info points into this and is used after any inner
      * block would have ended. A dangling name here makes vkCreateDevice fail with
      * EXTENSION_NOT_PRESENT, which reads like a missing extension rather than a lifetime bug. */
-    const char *device_extensions[1];
+    const char *device_extensions[2];
     uint32_t device_extension_count = 0;
 
     if (!out_device || !desc)
@@ -1000,6 +1000,23 @@ gr_result gr_vk_abi_device_create(const gr_device_desc *desc, gr_handle *out_dev
      * swapchain reported UNSUPPORTED with no further explanation. */
     if (!gr_handle_is_null(desc->window))
         device_extensions[device_extension_count++] = "VK_KHR_swapchain";
+#if defined(__APPLE__)
+    /* A device that offers VK_KHR_portability_subset (MoltenVK) must have it enabled. */
+    {
+        PFN_vkEnumerateDeviceExtensionProperties enumerate_extensions =
+            (PFN_vkEnumerateDeviceExtensionProperties)dev->loader.gipa(dev->instance, "vkEnumerateDeviceExtensionProperties");
+        uint32_t count = 0, k;
+        VkExtensionProperties *offered = NULL;
+        if (enumerate_extensions && enumerate_extensions(dev->physical, NULL, &count, NULL) == VK_SUCCESS && count)
+            offered = (VkExtensionProperties *)calloc(count, sizeof(*offered));
+        if (offered && enumerate_extensions(dev->physical, NULL, &count, offered) >= 0) {
+            for (k = 0; k < count; ++k)
+                if (strcmp(offered[k].extensionName, "VK_KHR_portability_subset") == 0)
+                    device_extensions[device_extension_count++] = "VK_KHR_portability_subset";
+        }
+        free(offered);
+    }
+#endif
     device_info.enabledExtensionCount = device_extension_count;
     device_info.ppEnabledExtensionNames = device_extension_count ? device_extensions : NULL;
     if (create_device(dev->physical, &device_info, NULL, &dev->device) != VK_SUCCESS) {

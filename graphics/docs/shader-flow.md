@@ -371,6 +371,10 @@ hash remains a resource-layout key, not a device ABI check.
 
 ### Owner pass: Vulkan, D3D12, Metal (separate receipts)
 
+`bun tools/owner-pass.mjs` runs this procedure for Vulkan and D3D12 with
+`graphics/tests/test_frame_abi.c` and records the receipts ([docs/hardware-pass.md](../../docs/hardware-pass.md)).
+The manual steps below remain the definition, and the only path for Metal.
+
 On each native host, record commit, compiler/tool versions, GPU, OS and driver. Run
 `GRAIL=$(bun tools/native.mjs build) python3 research/experiments/foundations44/gate/accept.py B11`
 on the build host first. In a clean scratch tree add `asuint(g_frame.view[1][2]) ^ ` before

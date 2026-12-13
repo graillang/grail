@@ -1,0 +1,77 @@
+# The Windows and macOS compilers and GPU-gate files for an owner hardware pass (docs/hardware-pass.md).
+# tools/owner-pass.mjs dispatches this for the commit it checks and downloads the artifacts with
+# `gh run download`; ci.yml's own runs of a main commit are usually cancelled by the next push.
+name: owner-pass
+run-name: owner pass ${{ inputs.commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The Grail commit the pass checks (full SHA)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  # That commit's compiler, cross-built for the hosts that cannot build Grail from its Linux seed:
+  # grail.exe for Windows and the Mach-O objects a Mac links with its own clang.
+  native-compilers:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install clang, LLD and LLVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
+          command -v ld64.lld || sudo ln -s "$(ls /usr/bin/ld64.lld-* /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null | sort -V | tail -1)" /usr/local/bin/ld64.lld
+      - name: Build grail.exe and the Mach-O objects
+        run: |
+          mkdir -p native
+          for cpu in x86_64 aarch64; do
+            cp "$(bun tools/windows.mjs compiler --target windows-$cpu)" native/grail-$cpu.exe
+          done
+          bun -e 'import {buildCompiler,compileOnly,assembleObject,targetCompilerInputs} from "./tools/native.mjs";
+            for (const target of ["macos-aarch64", "macos-x86_64"]) {
+              const s=compileOnly(buildCompiler(),targetCompilerInputs(),`.work/mac-${target}`,{target});
+              assembleObject(s,`native/grail-${target}.o`,target);
+            }'
+          git rev-parse HEAD > native/COMMIT
+          file native/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-compilers
+          path: native/
+          if-no-files-found: error
+
+  # The B11 frame-ABI gate's probe shaders (SPIR-V, signed DXIL, MSL) and its Windows (D3D12) and macOS
+  # (Vulkan through MoltenVK) harnesses, from the kit: this workflow's own commit, which the commit
+  # under test may predate.
+  owner-pass-kit:
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: SPIRV-Cross, SPIRV-Tools, the Vulkan headers and zig (DXC is fetched and checked by the tool)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y spirv-cross spirv-tools libvulkan-dev make
+          curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.14.1" >> "$GITHUB_PATH"
+      - name: Build the kit
+        run: bun tools/owner-pass.mjs kit owner-pass-kit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-pass-kit
+          path: owner-pass-kit/
+          if-no-files-found: error

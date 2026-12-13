@@ -243,8 +243,8 @@ Owner decision: maximise support; a target's cost is verification, not code.
 | 2, tested, not blocking | Linux RV64, macOS Intel | RV64 under QEMU; Intel macOS natively on the owner's Intel MacBook (promotable to tier 1 as a self-hosted runner) |
 
 Hosted runners have no GPU or real-time audio, so each release also gets a hardware pass on the
-owner's machines: Vulkan on Linux, D3D12 on Windows and Metal on both Macs for the GPU layout and
-readback gates, native Windows beyond Wine, and Abundance and Mothership smoke tests including
+owner's machines (`tools/owner-pass.mjs`, docs/hardware-pass.md): Vulkan on Linux, D3D12 on
+Windows and Vulkan through MoltenVK on both Macs for the GPU layout and readback gates, native Windows beyond Wine, and Abundance and Mothership smoke tests including
 audio latency. Native runners for macOS and Windows were required work: the hosted native corpus
 now runs on Windows x64 and ARM64 and Apple silicon, Windows ARM64 compilers are built, and the
 owner's hardware pass remains outstanding (section 9).
@@ -388,6 +388,7 @@ a release, but the affected claims are withheld.
 | Integer subscript on text | Rejected | Ambiguous between bytes, characters and graphemes; byte offsets are explicit. |
 | Stable Grail ABI, plugin ABI | Rejected for 1.0 | Freezes layouts and calling conventions; C exports and state-migrating reload cover the needs. |
 | Inferred public error sets | Rejected | A body edit silently changed a public contract. |
+| Native Metal backend | Deferred past 1.0 | No owner app needs the GPU on macOS yet; the macOS hardware pass runs the layout and readback gate through Vulkan on MoltenVK. |
 
 ## 7. Open questions
 
@@ -509,7 +510,8 @@ its 49 rows on `main`; S08 and S09 currently fail on regressions reported to the
 | Generated bindings checked by the target C compiler | Implemented | [991ce2ff](https://github.com/graillang/grail/commit/991ce2ff) (B02-B05) |
 | Every raw foreign call is `unsafe`, through C function pointers too | Implemented | [6eaa0dd8](https://github.com/graillang/grail/commit/6eaa0dd8), [9eea9eed](https://github.com/graillang/grail/commit/9eea9eed) (B01) |
 | Safe wrappers generated from per-function contracts | Implemented | [e7112cf2](https://github.com/graillang/grail/commit/e7112cf2) |
-| Shader layouts checked against a host schema before launch | Partial | Offline schema checks pass the B11 gate row; the Vulkan/D3D12/Metal hardware pass is pending the owner's machines |
+| Shader layouts checked against a host schema before launch | Partial | Offline schema checks pass the B11 gate row; on hardware, `tools/owner-pass.mjs` runs the gate on Vulkan (passing on the Linux build host) and D3D12, and through MoltenVK on macOS. It is pending the owner's machines. |
+| Native Metal backend | Deferred | Past 1.0 (section 6): macOS runs the GPU gate through Vulkan on MoltenVK |
 | A Grail kernel subset | Deferred | By decision, until layout validation exists on hardware |
 | No stable Grail ABI; explicit versioned C exports | Implemented | [820daae0](https://github.com/graillang/grail/commit/820daae0) |
 | Hot reload by moving state into a fresh worker | Deferred | Policy recorded in [443c83d0](https://github.com/graillang/grail/commit/443c83d0); no reload mechanism is built |

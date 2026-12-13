@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Owner hardware pass:** run `bun tools/owner-pass.mjs --commit SHA` on each machine. It checks the toolchain, the native corpus, the B11 GPU frame-ABI gate against the CPU oracle (Vulkan, D3D12, and Vulkan through MoltenVK on macOS), and the Abundance and Mothership smokes. Reports go in `docs/hardware-pass/`. `tools/toolchain.mjs --source REV` checks out a commit without building it. [Hardware pass](docs/hardware-pass.md).
+
 - **`mem::swap(&mut a, &mut b)`** exchanges two places of any type, moving each value into the other: nothing is copied, dropped or allocated, so `@no_alloc` code may use it. The two exclusive borrows keep the places apart (a place with itself, or two elements of one vector, is refused: use `v.swap(i, j)`). Replacing a value stays `x.replace(v)`.
 
 - **Fixed:** a consuming `for` loop over a generic `T[]` with `T` = u8 read words from the byte vector, so `vecs` methods such as `dedup` and `map` on a `u8[]` returned wrong elements.

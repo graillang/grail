@@ -175,6 +175,22 @@ VKD3D_PROTON ?= $(HOME)/.local/share/Steam/steamapps/common/Proton - Experimenta
 $(WIN_BUILD)/test_d3d12_present.exe: tests/test_d3d12_present.c $(WIN_OBJ) $(HEADERS) | $(WIN_BUILD)
 	$(WIN_CC) $(CFLAGS) $(INCLUDES) $< $(WIN_OBJ) -ld3d12 -ldxgi -o $@
 
+# The same gate for macOS hosts, Vulkan through MoltenVK, cross-built with zig. Only the Vulkan
+# headers come from VULKAN_HEADERS (vulkan/ and vk_video/), never the host's libc headers.
+VULKAN_HEADERS ?= /usr/include
+MAC_VK := $(BUILD)/vulkan-headers
+
+$(MAC_VK)/vulkan/vulkan.h:
+	mkdir -p $(MAC_VK) && ln -sfn $(VULKAN_HEADERS)/vulkan $(MAC_VK)/vulkan && ln -sfn $(VULKAN_HEADERS)/vk_video $(MAC_VK)/vk_video
+
+$(BUILD)/macos-%/test_frame_abi: tests/test_frame_abi.c $(SRC) $(HEADERS) $(MAC_VK)/vulkan/vulkan.h
+	mkdir -p $(dir $@)
+	$(ZIG) cc -target $*-macos $(CFLAGS) $(INCLUDES) -isystem $(MAC_VK) $< $(SRC) -o $@
+
+# The B11 frame-ABI gate for Windows hosts (tools/owner-pass.mjs runs it natively, on D3D12 and Vulkan).
+$(WIN_BUILD)/test_frame_abi.exe: tests/test_frame_abi.c $(WIN_OBJ) $(HEADERS) | $(WIN_BUILD)
+	$(WIN_CC) $(CFLAGS) $(INCLUDES) $< $(WIN_OBJ) -ld3d12 -ldxgi -o $@
+
 d3d12-smoke: shaders $(WIN_BUILD)/test_d3d12_backend.exe
 	@if pgrep -x Abundance >/dev/null; then echo "refusing: the game is running"; exit 1; fi
 	@test -f "$(VKD3D_PROTON)/x86_64-windows/d3d12.dll" || { echo "vkd3d-proton not found at $(VKD3D_PROTON); set VKD3D_PROTON"; exit 1; }
