@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Float bit names, final:** a float reads its pattern with `to_bits()` (exact) or `canonical_bits()` (every NaN alike); `bits()` is for integers and chars, and `exact_bits()` is gone. `to_bits` is now the compiler's own method, so it also works without the standard library prelude.
+
 - **Formatting:** a `match` assigned to an existing binding (`acc = match acc { ... };`) keeps one arm per line when the source broke the line after its `{`.
 
 - **Closures:** a capture list names only what it copies or moves (`[copy a] |p| b.push(a + p)`); a capture it leaves out is borrowed as with no list. A handle, C string or raw pointer parameter is a place like a number's, so a closure borrows it by default and `&h` borrows it (both were "borrow target is not tracked"); methods on a C or raw pointer read the captured word, and a closure borrows an array it captures.

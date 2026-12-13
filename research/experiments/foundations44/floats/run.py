@@ -65,7 +65,7 @@ BITS = """fn main(arg: &[u8]) {
     k := 1.0f32;
     r := -0.0f32;
     d := f64::from_bits(0xfff8000000000021 + z.u64());
-    println(d.to_bits()); println(d.exact_bits()); println(b.bits());
+    println(d.to_bits()); println(d.to_bits()); println(b.canonical_bits());
     mut xs := f32[]; xs.push(a);
     println(a.to_bits()); println(xs[0].to_bits()); println(f32x4::splat(a).lane(0).to_bits());
     println((b).to_bits());

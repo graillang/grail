@@ -32661,9 +32661,9 @@ fn ct_float_pair<a, b, d>(c: &a mut C, l: &b CVal, r: &d CVal, what: &a [u8]) ->
 // folds as f32 arithmetic, to nearest even after every step.
 fn ct_round_bits<a>(c: &a mut C, x: f64) -> u64 {
     if c.ct_fp == 24 {
-        return x.f32().f64().bits();
+        return x.f32().f64().canonical_bits();
     }
-    return x.bits();
+    return x.canonical_bits();
 }
 // size_of<T>() / align_of<T>(): defined where the size is a fact of the target - scalars, bool, handles and
 // C pointers, and extern "C" records (their C layout). A Grail record or vector is a managed
@@ -40007,12 +40007,12 @@ const DET_CALL: u64 = 4;
 const DET_FLOAT_BITS: u64 = 5;
 // A float's exact bits read where determinism is claimed: a NaN from arithmetic has an unspecified
 // payload, so only `canonical_bits` is replayable. The standard library's own bit tests (classifying
-// a value inside `math`) do not leak a payload, except through the public `to_bits` itself.
+// a value inside `math`) do not leak a payload.
 fn fx_det_float_bits<a>(c: &a mut C) {
     if c.fx_cur == 0 {
         return;
     }
-    if (in_std_dir(site_path(&c, c.file)) != 0) && !ends_with(c.fx_fn_name[c.fx_cur - 1], "to_bits") {
+    if in_std_dir(site_path(&c, c.file)) != 0 {
         return;
     }
     fx_det_local(&mut c, DET_FLOAT_BITS);
@@ -60347,19 +60347,19 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
         rty := simd_with_elem(&mut c, ty, int_type(&mut c, 32, 1));
         return val(simd_emit(&mut c, op.bytes(), ty, rty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), rty);
     }
-    if (same(name, "bits") || same(name, "to_bits") || same(name, "exact_bits") || same(name, "canonical_bits")) && float {
+    if (same(name, "to_bits") || same(name, "canonical_bits")) && float {
         // The lanes' bit patterns: f32 lanes as u32, f64 lanes as i64.
         expect(&mut c, ")");
         mut rty := simd_with_elem(&mut c, ty, int_type(&mut c, 32, 0));
         if simd_bits(&mut c, ty) == 64 {
             rty = simd_with_elem(&mut c, ty, int_type(&mut c, 64, 1));
         }
-        if same(name, "to_bits") || same(name, "exact_bits") {
+        if same(name, "to_bits") {
             fx_det_float_bits(&mut c);
             return val(value.t, rty);
         }
         // A NaN lane reads as the one quiet NaN (0x7FC00000, 0x7FF8000000000000), as scalar
-        // bits() does: hardware differs in the NaN an operation makes. A lane equals itself unless
+        // canonical_bits() does: hardware differs in the NaN an operation makes. A lane equals itself unless
         // it is a NaN, so the lanes that fail the compare take a splat of the canonical NaN.
         mty := simd_mask_of(&mut c, ty);
         same_lane := simd_emit(&mut c, "eq", ty, mty, value.t, value.t, SIMD_NONE, SIMD_NONE, 0, false);
@@ -61906,7 +61906,7 @@ fn scalar_postfix_name<a>(name: &a [u8]) -> bool {
     if (int_name(name) != 0) || same(name, "f32") || same(name, "f64") || same(name, "char") {
         return true;
     }
-    if same(name, "bits") || same(name, "exact_bits") {
+    if same(name, "bits") || same(name, "to_bits") {
         return true;
     }
     if same(name, "canonical_bits") || same(name, "canonicalize_nan") {
@@ -61975,33 +61975,31 @@ fn scalar_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8], lstart: u6
         }
         return val(word, 0);
     }
-    if same(name, "bits") || same(name, "exact_bits") {
+    if same(name, "to_bits") {
+        // A float's exact pattern, sign and NaN payload included: an f32's as a u32, an f64's as a
+        // u64. Where determinism is claimed only `canonical_bits()` may observe it (fx_det).
         expect(&mut c, ")");
-        exact := same(name, "exact_bits");
-        if exact && is_float(&mut c, xty) {
-            fx_det_float_bits(&mut c);
+        if !is_float(&mut c, xty) {
+            diag_help(&mut c, "an integer's or a char's pattern is `x.bits()`");
+            fail(&mut c, "`to_bits` takes an f32 or f64");
         }
-        if is_float(&mut c, xty) {
-            if is_f32(&mut c, xty) {
-                mut word := xt;
-                if !exact {
-                    word = invoke(&mut c, "rt_f32_canonical", one(xt));
-                }
-                return val(word, int_type(&mut c, 32, 0));
-            }
-            if exact {
-                // The f64's exact pattern, sign and NaN payload included.
-                return val(xt, 0);
-            }
-            // Every NaN reads as the one canonical pattern, whatever the target made.
-            return val(invoke(&mut c, "rt_float_bits", one(xt)), 0);
+        fx_det_float_bits(&mut c);
+        if is_f32(&mut c, xty) {
+            return val(xt, int_type(&mut c, 32, 0));
         }
+        return val(xt, 0);
+    }
+    if same(name, "bits") {
+        expect(&mut c, ")");
         mut source := xty;
         if is_char(&mut c, xty) {
             source = int_type(&mut c, 32, 0);
         }
         if !integer(&mut c, source) {
-            fail(&mut c, "bits and exact_bits take an integer, a float or a char");
+            if is_float(&mut c, xty) {
+                diag_help(&mut c, "a float's pattern is `x.to_bits()` (exact) or `x.canonical_bits()` (every NaN alike)");
+            }
+            fail(&mut c, "`bits` takes an integer or a char");
         }
         // An integer's two's-complement pattern, as the unsigned type of its width.
         from := int_code(&mut c, source);
@@ -62608,7 +62606,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         }
     }
     // The built-in scalar methods: conversions (`x.u8()`, `x.f64()`, `x.wrap_u8()`), bit patterns
-    // (`x.bits()`, `x.exact_bits()`) and wrapping arithmetic (`x.wrap_add(y)`). No impl may define
+    // (`x.bits()`, `x.to_bits()`, `x.canonical_bits()`) and wrapping arithmetic (`x.wrap_add(y)`). No impl may define
     // these names (builtin_method_name).
     if ((xty == 0) || (k == 18) || (k == 19) || (k == 21) || (k == 22)) && scalar_postfix_name(name) {
         return scalar_method(&mut c, xt, xty, name, lstart, dot_at, targ);
@@ -65139,7 +65137,7 @@ fn removed_builtin<a>(n: &a [u8]) -> string {
         return "`x.bits()`";
     }
     if same(n, "f64_bits") {
-        return "`x.exact_bits()`";
+        return "`x.to_bits()`";
     }
     if same(n, "f32_from_bits") {
         return "`f32::from_bits(w)`";
@@ -65402,7 +65400,7 @@ fn postfix_changes_float_type<a>(c: &a mut C, after: u64) -> bool {
                         || same(mname, "f64")
                         || same(mname, "char")
                         || same(mname, "bits")
-                        || same(mname, "exact_bits")
+                        || same(mname, "to_bits")
                         || same(mname, "canonical_bits")
                         || same(mname, "canonicalize_nan")
                         || (starts_with(mname, "wrap_") && (int_name(mname[5..]) != 0)) {
