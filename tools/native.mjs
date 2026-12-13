@@ -110,6 +110,12 @@ export function frameworkArguments(frameworks = [], { directory, sdk } = {}) {
   return { args, stubs };
 }
 
+// The Mach-O linker: GRAIL_LINKER, else Apple's ld on a Mac (what Xcode installs, and what the
+// compiler itself uses there) and LLVM's ld64.lld elsewhere.
+export function macLinker() {
+  return process.env.GRAIL_LINKER ?? (process.platform === 'darwin' ? 'ld' : 'ld64.lld');
+}
+
 // Ad-hoc signing: `codesign --sign -` is the macOS tool, otherwise lld writes the signature itself
 // with -adhoc_codesign (the default for arm64, optional for x86_64).
 export function adhocSigner() {
@@ -236,7 +242,7 @@ export function assemble(source, executable, target = hostTarget, linkArgs = [],
   assembleObject(source, object, target);
   if (machoTargets.includes(target)) {
     const link = [
-      process.env.GRAIL_LINKER ?? 'ld64.lld',
+      macLinker(),
       '-arch', machoArchitectures[target],
       '-platform_version', 'macos', '11.0', '11.0',
       ...(sign ? ['-adhoc_codesign'] : []),
@@ -280,7 +286,7 @@ export function assembleDylib(source, output, target = hostTarget, { installName
   const list = `${output}.exports`;
   writeFileSync(list, `${symbols.join('\n')}\n`);
   command([
-    process.env.GRAIL_LINKER ?? 'ld64.lld',
+    macLinker(),
     '-arch', machoArchitectures[target],
     '-platform_version', 'macos', '11.0', '11.0',
     '-dylib',
