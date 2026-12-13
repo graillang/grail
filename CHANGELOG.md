@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Iterator chains allocate nothing:** `v.iter().map(..).filter(..).fold(..)` no longer boxes a closure per pipeline. The adapters' `fold`s borrow the callbacks they hand down, so `@no_alloc` accepts the chain, and a release build makes it one loop (bench/micro adapter_chain: 320 M → 259 M instructions; a hand-written loop is 157 M). [Numbers](docs/design/performance-1.0.md).
+
 - **Fix (development builds):** `a / b` and `a % b` of the same operands with a constant `b` (after inlining) gave a wrong quotient and divided by a stale register; the constant-division rewrite now leaves the divisor where the next division reads it.
 
 - **Fixes:** `for k in 1..v.n` through a reference `v` no longer reports "access has no live reference authority": a name after a range's `..` was read as a field name, so the reference's use there was missed. An index assignment through a reference whose right side is a block or an `if` with blocks (`s.v[i] = if x < 1.0 { x } else { 1.0 }`) no longer reports "reference has no access authority". Field init shorthand inside a closure takes its captures (`|| Scales { hs, vs }`).
