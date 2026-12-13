@@ -289,7 +289,7 @@ other payload is borrowed shared: a record, a tuple, a vector, a string, a refer
 that is Copy. There are no binding keywords (`ref`, `copy`, `move`) to learn: by value a match
 moves, through `&mut` it borrows exclusively, and through `&` it copies plain values and borrows
 the rest. `if let`, `let .. else` and `while let` bind the same way through a reference
-(`if let Some(n) = &mut count { n.* += 1; }`).
+(`if let Some(n) = &mut count { n.* += 1; }`), and so do the fields of a record pattern.
 
 ## When a match takes its value
 

@@ -223,9 +223,12 @@ does not name is an error unless `..` covers the rest, and an unknown field is r
 Matching through a reference leaves the record with its owner: `match &order` binds owned fields as
 shared references and `match &mut order` as exclusive ones, so the arm reads or changes them in
 place. Matching the record itself moves it instead, so owned fields are bound by move and the fields
-`..` leaves out are dropped with the record. Plain scalars (numbers, `bool`, `char`, `f32`) in a
-record pattern are always copied; to change one in place, write through the record
-(`match &mut order { Order { .. } => order.count += 1 }`) or borrow the field (`&mut order.count`).
+`..` leaves out are dropped with the record. Fields follow the enum payload rule: by value they
+move, through `&mut` every field is borrowed exclusively, a plain one too
+(`match &mut order { Order { count, .. } => count.* += 1 }`), and through `&` plain fields are
+copied and the rest borrowed. Each field binding is its own borrow, live until its last use. A
+refined field cannot be bound through `&mut`, since a write through the binding would skip its
+predicate: leave it to `..` and assign it (`order.count = n`), which checks.
 
 {{example:record-patterns}}
 

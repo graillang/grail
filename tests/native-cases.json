@@ -7300,6 +7300,51 @@
     "note": "through `&mut`, narrow, signed, float, bool and char payloads are borrowed in place; a write keeps the word the enum holds them in valid"
   },
   {
+    "name": "record-pattern-mut-two",
+    "source": "struct R { n: u64, k: u8, t: bool }\nfn bump(x: &mut u64) { x.* += 1; }\nfn main() {\n    mut r := R { n: 1, k: 200, t: false };\n    match &mut r {\n        R { n, k, t } => {\n            bump(n);\n            k.* += 50;\n            t.* = !t.*;\n            n.* *= 10;\n        }\n    }\n    println(f\"{r.n} {r.k} {r.t}\");\n    match &r {\n        R { n, .. } => println(n + 1)\n    }\n}\n",
+    "stdout": "20 250 true\n21\n",
+    "note": "a record pattern through `&mut` borrows each field exclusively, plain fields too: the bindings are disjoint reborrows, each live to its own last use"
+  },
+  {
+    "name": "record-pattern-mut-nested",
+    "source": "struct In { v: u64, w: i32 }\nstruct Out { inner: In, n: u64, tag: char }\nfn main() {\n    mut o := Out { inner: In { v: 1, w: -1 }, n: 5, tag: 'a' };\n    match &mut o {\n        Out { inner, n, tag } => {\n            match inner {\n                In { v, w } => {\n                    v.* += n.*;\n                    w.* -= 2;\n                }\n            }\n            inner.v += 100;\n            n.* = 0;\n            tag.* = 'z';\n        }\n    }\n    println(f\"{o.inner.v} {o.inner.w} {o.n} {o.tag}\");\n}\n",
+    "stdout": "106 -3 0 z\n",
+    "note": "nested record patterns through `&mut`: an inner match on a field reference borrows its fields; the outer bindings stay usable"
+  },
+  {
+    "name": "record-pattern-mut-mixed",
+    "source": "struct P { x: u64 }\nstruct R { a: P, b: P, count: u64, name: u8[] }\nfn main() {\n    mut r := R { a: P { x: 1 }, b: P { x: 2 }, count: 0, name: u8[114] };\n    match &mut r {\n        R { a, b, count, name } => {\n            a.x += 1;\n            b.x += a.x;\n            count.* += a.x + b.x;\n            name.push(33);\n        }\n    }\n    println(f\"{r.a.x} {r.b.x} {r.count} {r.name.len()}\");\n}\n",
+    "stdout": "2 4 6 2\n",
+    "note": "record and plain fields of one record bound together through `&mut`, read and written in any order"
+  },
+  {
+    "name": "record-pattern-mut-iflet",
+    "source": "struct P { x: u64, y: u64 }\nfn main() {\n    mut o: P? = Some(P { x: 1, y: 2 });\n    if let Some(p) = &mut o {\n        match p {\n            P { x, y } => {\n                x.* += y.*;\n                y.* = 0;\n            }\n        }\n    }\n    match &o { Some(p) => println(f\"{p.x} {p.y}\"), None => {} }\n}\n",
+    "stdout": "3 0\n",
+    "note": "a record pattern on an `if let` payload reference borrows its fields in place"
+  },
+  {
+    "name": "record-pattern-mut-control-alias-field",
+    "source": "struct P { x: u64 }\nstruct R { a: P, b: P }\nfn main() {\n    mut r := R { a: P { x: 1 }, b: P { x: 2 } };\n    match &mut r {\n        R { a, .. } => {\n            r.a.x = 5;\n            a.x += 1;\n        }\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "field assignment conflicts with live borrow",
+    "note": "writing the record's field directly while a pattern binding of it is still used is refused"
+  },
+  {
+    "name": "record-pattern-mut-control-duplicate-field",
+    "source": "struct R { n: u64, k: u64 }\nfn main() {\n    mut r := R { n: 1, k: 2 };\n    match &mut r {\n        R { n, n: m, .. } => {\n            n.* += 1;\n            m.* += 1;\n        }\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "duplicate field in a record pattern",
+    "note": "two bindings of one field in a pattern are refused"
+  },
+  {
+    "name": "record-pattern-mut-control-refined-scalar",
+    "source": "struct R { n: u64, lim: u64 where lim > 0 }\nfn main() {\n    mut r := R { n: 1, lim: 5 };\n    match &mut r {\n        R { n, lim } => {\n            lim.* = 0;\n            n.* += 1;\n        }\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "cannot borrow the refined field `R.lim` mutably",
+    "note": "a refined plain field cannot be bound mutably: a write through it would skip its predicate"
+  },
+  {
     "name": "comptime-constants-if-assert",
     "targets": ["x86_64", "aarch64", "riscv64"],
     "source": "const PAGE: u64 = 4 * 1024;\nMASK := PAGE - 1;\nSQUARE := PAGE ** 2;\nDEBUG := false;\nNAME := \"grail\";\n@c struct Header { magic: u32, flags: u16, kind: u8, pad: u8, size: u64 }\n\n@assert(size_of<Header>() == 16, \"Header is read from disk\");\n@if target.os == .linux {\n    fn platform() -> u64 {\n        return 1;\n    }\n} else {\n    fn platform() -> u64 {\n        return 2;\n    }\n}\n\nfn main() -> u64 {\n    println(MASK);\n    println(SQUARE);\n    println(NAME);\n    println(platform());\n    @if target.os == .windows {\n        this_function_does_not_exist();\n    } else @if DEBUG {\n        println(\"debug\");\n    } else {\n        println(\"release\");\n    }\n    @assert((MASK & PAGE) == 0, \"PAGE is a power of two\");\n    x := @(PAGE * 2) + 1;\n    println(x);\n    println(size_of<u32>() + align_of<Header>() * 100);\n    return 0;\n}\n",
@@ -16328,7 +16373,7 @@
     "source": "struct R { n: u64 where n > 5, items: u64[] where items.len() < 10 }\nfn main() {\n    mut r := R { n: 9, items: u64[] };\n    match &mut r {\n        R { n, items } => {\n            items.push(3);\n            println(n);\n        }\n    }\n}\n",
     "reject": true,
     "diagnostic": [
-      "cannot borrow the refined field `R.items` mutably"
+      "cannot borrow the refined field `R.n` mutably"
     ],
     "targets": [
       "x86_64",
@@ -16338,7 +16383,7 @@
     "backends": [
       "native"
     ],
-    "note": "a record pattern through a `&mut` scrutinee binds a non-copy field by `&mut`"
+    "note": "a record pattern through a `&mut` scrutinee binds every field by `&mut`, a plain one too, so a refined field is refused whatever its type"
   },
   {
     "name": "refinement-field-loan-match-rest",

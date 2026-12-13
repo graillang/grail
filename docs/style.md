@@ -476,8 +476,8 @@ match self {
   .. else`, `while let` on `&mut x`) borrows every payload exclusively, a number too, so
   `match &mut shape { .Circle(c) => c.r = 2.0, .. }` and `if let Some(n) = &mut count { n.* += 1; }`
   update in place. `match &x` copies a plain-value payload (number, `bool`, `char`, typed enum, raw
-  pointer) and borrows every other payload shared. A record pattern's plain fields are copied either
-  way. Match by value to move a payload out.
+  pointer) and borrows every other payload shared. A record pattern's fields follow the same rule.
+  Match by value to move a payload out.
 
 ## Comments and documentation
 
