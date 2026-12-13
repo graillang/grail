@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Closures over `&mut` bindings:** a closure that captures an exclusive reference which is used again later (`s` in `t := find(&|x| seen(s, x)); s.c = t;`) reborrows it for the closure's life, shared when it only reads. Before, the reference moved in and the binding lost its write authority. A reference the function never uses again still moves in.
+
 - **`if let` loans:** a missed `if let` or `let ... else` holds no loan from its subject, so `if let Some(v) = m.get(&k) { .. } else { m.insert(k, x); }` is accepted. A by-value temporary subject (`v[i].free.pop()`) holds no loan after it is evaluated, in `match` too.
 
 - **Hot reload:** `grail run --reload` runs a program as a worker, rebuilds it when a source changes, and moves its state into a fresh worker running the new build. Only the state the program declares crosses, through `lib/reload.grl`: a `reload::Session` for a named, versioned schema, and a typed encoding (`Writer`/`Reader`). The new worker checks the snapshot's schema, version (`reads_from` declares migrations), digest and round trip before any of its code runs. If it refuses, or the build fails, the old worker keeps running with its state. Nothing native crosses: no memory, code, handles or closures. A program without a session is restarted on a change. Linux and macOS. [Hot reload](book/chapters/hot-reload.md)

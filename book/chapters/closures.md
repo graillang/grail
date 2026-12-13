@@ -233,6 +233,11 @@ as with no list (`[move job] || job.run(n)` moves `job` and borrows `n`). `copy`
 listed with `move`. Writing a capture the list lends shared is refused, and so is `&mut x` of a
 binding declared without `mut`.
 
+An exclusive reference the body uses without a list entry moves into the closure when the function
+never uses it again. When it does, the closure reborrows it instead, shared if the body only reads
+through it, exclusively if it writes. In `t := find(&|x| seen(s, x)); s.c = t;` the closure borrows
+`s` until its last call, and `s` can be written again afterwards.
+
 A borrowing closure is held to the borrow like a reference is: it cannot be returned or stored
 past the binding it borrows, and the binding cannot be written (or, for `&mut`, read) while the
 closure may still be called. The loan ends at the closure's last use, not at the end of its scope:
