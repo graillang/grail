@@ -710,6 +710,12 @@ def E01(c):
                 shutil.rmtree(c.d / ".work/comptime/v")
             p = c.call("run", *flags, "p.grl", cache=f"embed{i}")
             c.want(f"asset {i}/{step}", p.rc == 0 and p.out.strip() == f"{n} {n}", p, step == 0)
+    c.d = root / "content"
+    c.put("p.grl", src.replace(".len()", "[0].u64()"))
+    for byte in "aba":
+        c.put("asset", byte)
+        p = c.call("run", "p.grl", cache="content")
+        c.want("same-size edit", p.rc == 0 and p.out.strip() == f"{ord(byte)} {ord(byte)}", p)
     c.d = root
     guard = src.replace("fn main", '@assert(N==1,"asset"); fn main')
     history(c, "guard", [({"p.grl": guard, "asset": "a"}, None), ({"asset": "aaa"}, "@assert failed: asset")])

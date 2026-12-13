@@ -76,7 +76,8 @@ fn show<T>(v: &T) {
 
 `variants(E)` does the same over an enum's variants (`v.name`, `v.index`). `@embed("logo.png")` is
 a file's bytes, read while compiling and placed in the program as `u8[]`; the path is relative to the
-source file.
+source file. The compiler hashes and snapshots the bytes once per path. A compile-time call
+and every runtime use read the same snapshot, including when body workers run in parallel.
 
 A record takes value parameters as functions do: `struct Ring<T, @N: u64>` makes `Ring<u64, 8>` and
 `Ring<u64, 16>` two types, and `fn capacity<T, @N: u64>(r: &Ring<T, N>) -> u64` reads `N` back from

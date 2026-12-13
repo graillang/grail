@@ -897,8 +897,10 @@ struct C {
     ct_loop_names: u8[][],
     ct_loop_decls: u64[],
     ct_loop_index: u64[],
-    // Set once a compile used `@embed`, which reads a file the build cache does not key on.
-    embed_used: u64,
+    // Frozen declared inputs. A missing input has no digest (an empty file still has one).
+    embed_paths: u8[][],
+    embed_data: u8[][],
+    embed_hashes: u8[][],
     // Several errors per compile (docs/diagnostics.md): the bodies an earlier run of this compile
     // already reported an error in, as file index and position pairs, skipped here; and the body
     // being checked now, which an error in it adds to that list.
@@ -14781,6 +14783,12 @@ fn load_file<a>(c: &a mut C, index: u64) {
             open := bstack.pop()!;
             bmatch[open] = i + 1;
         }
+        if (k == 64) && is_at(&mut c, i + 1, "embed") && is_at(&mut c, i + 2, "(") && (kind_at(&mut c, i + 3) == 3) && is_at(&mut c, i + 4, ")") {
+            saved_file := c.file.replace(index);
+            rel := decode_literal(&mut c, i + 3);
+            snapshot_embed(&mut c, rel);
+            c.file = saved_file;
+        }
         if k == 997 {
             // `&'static T` / `&&'static T`: the one tick-written lifetime (parse_reference).
             mut prev := 0;
@@ -25718,6 +25726,11 @@ fn fn_surface_build<a>(c: &a mut C) {
 // trailer, which carries only source digests), exactly as the module key's own rule does.
 fn fn_surface_now<a>(c: &a mut C) -> u8[] {
     mut out := u8[];
+    iface_wv(&mut out, c.embed_paths.len());
+    for i in c.embed_paths.len() {
+        iface_ws(&mut out, c.embed_paths[i]);
+        iface_ws(&mut out, c.embed_hashes[i]);
+    }
     old_lenient := c.spell_lenient.replace(1);
     old_failed := c.spell_failed.replace(0);
     mut deps := u64[];
@@ -26411,7 +26424,9 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         ct_loop_names: u8[][],
         ct_loop_decls: u64[],
         ct_loop_index: u64[],
-        embed_used: s.embed_used,
+        embed_paths: vec_borrow(&s.embed_paths),
+        embed_data: vec_borrow(&s.embed_data),
+        embed_hashes: vec_borrow(&s.embed_hashes),
         skip_bodies: u64[],
         body_file: s.body_file,
         body_pos: s.body_pos,
@@ -26850,6 +26865,9 @@ fn par_worker_detach<a>(c: &a mut C) {
     vec_unborrow(&mut c.file_cache_src);
     vec_unborrow(&mut c.file_cache_toks);
     vec_unborrow(&mut c.file_cache_braces);
+    vec_unborrow(&mut c.embed_paths);
+    vec_unborrow(&mut c.embed_data);
+    vec_unborrow(&mut c.embed_hashes);
     vec_unborrow(&mut c.fmod_slots);
     vec_unborrow(&mut c.fmod_keys);
     vec_unborrow(&mut c.fmod_names);
@@ -42215,9 +42233,36 @@ fn static_cstr_bytes<a>(c: &a mut C, bytes: u8[]) -> Val {
     slot := save(&mut c);
     return val(slot, intern(&mut c, 24, 0));
 }
-// `@embed("path")`: the bytes of a file, read while compiling and placed in the program as
-// read-only data, as a `u8[]`. The path is relative to the source file that names it. A build that
-// embeds a file is not served from the build cache, which keys on sources only.
+// Discover literal inputs during tokenization, before a worker can fork. Parallel
+// body compilers borrow these tables, and neither folding nor emission reopens files.
+fn snapshot_embed<a, b>(c: &a mut C, rel: &b [u8]) -> u64 {
+    mut path := u8[];
+    if (rel.len() == 0) || (rel[0] != 47) {
+        base := input_path(&c, c.file);
+        mut cut := 0;
+        for i in base.len() {
+            if (base[i] == 47) || (base[i] == 92) { cut = i + 1; }
+        }
+        for i in cut { path.push(base[i]); }
+    }
+    push_bytes(&mut path, rel);
+    for i in c.embed_paths.len() {
+        if same(c.embed_paths[i], path) { return i; }
+    }
+    if c.par_thr_ro != 0 { ct_refuse(&mut c); }
+    idx := c.embed_paths.len();
+    if let Some(bytes) = cli::frozen_embed(path) {
+        digest := iface_digest(bytes);
+        c.embed_hashes.push(digest);
+        c.embed_data.push(bytes);
+    } else {
+        // Missing is diagnosed only if selected by @if.
+        c.embed_hashes.push(u8[]);
+        c.embed_data.push(u8[]);
+    }
+    c.embed_paths.push(path);
+    return idx;
+}
 fn embed_bytes<a>(c: &a mut C) -> u8[] {
     advance(&mut c);
     advance(&mut c);
@@ -42226,35 +42271,15 @@ fn embed_bytes<a>(c: &a mut C) -> u8[] {
         fail(&mut c, "@embed takes a path string");
     }
     rel := decode_literal(&mut c, c.pos);
+    idx := snapshot_embed(&mut c, rel);
+    if c.embed_hashes[idx].len() == 0 {
+        mut msg := copy_bytes("@embed cannot read ");
+        push_bytes(&mut msg, c.embed_paths[idx]);
+        fail(&mut c, msg);
+    }
     advance(&mut c);
     expect(&mut c, ")");
-    mut path := rel.copy();
-    if (rel.len() == 0) || (rel[0] != 47) {
-        mut base := u8[];
-        if c.file < 1000000 {
-            base = input_path(&c, c.file);
-        }
-        mut cut := 0;
-        for i in base.len() {
-            if base[i] == 47 {
-                cut = i + 1;
-            }
-        }
-        mut joined := u8[];
-        for i in cut {
-            joined.push(base[i]);
-        }
-        push_bytes(&mut joined, rel);
-        path = joined;
-    }
-    c.embed_used = 1;
-    if let Some(bytes) = cli::frozen_embed(path) {
-        return bytes;
-    }
-    mut msg := copy_bytes("@embed cannot read ");
-    push_bytes(&mut msg, path);
-    fail(&mut c, msg);
-    return u8[];
+    return c.embed_data[idx].copy();
 }
 fn embed_file<a>(c: &a mut C) -> Val {
     bytes := embed_bytes(&mut c);
@@ -79111,7 +79136,9 @@ pub fn main() -> u64 {
         ct_loop_names: u8[][],
         ct_loop_decls: u64[],
         ct_loop_index: u64[],
-        embed_used: 0,
+        embed_paths: u8[][],
+        embed_data: u8[][],
+        embed_hashes: u8[][],
         skip_bodies: u64[],
         body_file: 0,
         body_pos: 0,

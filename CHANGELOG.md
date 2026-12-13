@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Embedded files:** The compiler snapshots and hashes `@embed` inputs before compiling bodies, so calls and emitted data use identical bytes.
+
 - **Compile-time calls:** `check` and builds interpret initializers and inline calls with target facts, without native probes or stdout decoding. Console output is rejected (E6113); unsupported effects, indirect calls and over-budget computations fail with E6191.
 
 - **Checked release:** Linux main-stack overflow reports the entering function’s first statement as a source location, without walking the exhausted stack.
