@@ -418,8 +418,8 @@ checked the wave records, the synthesis and this plan against the studies.
 
 Audited against `main` for 1.0. **Implemented** means built and tested on `main` (commit links
 below; gate rows refer to `research/experiments/foundations44/gate/accept.py`). **Partial** says which
-part exists. **Deferred** and **Not implemented** give the reason. The containment gate passes 47 of
-its 49 rows on `main`; S08 and S09 currently fail on regressions reported to their owners.
+part exists. **Deferred** and **Not implemented** give the reason. The containment gate passes all 49
+rows on `main`, with every control.
 
 ### Values, places and ownership
 
@@ -549,7 +549,7 @@ its 49 rows on `main`; S08 and S09 currently fail on regressions reported to the
 |---|---|---|
 | Definition store with separate identities; positions-only edits keep compiled parts | Implemented | [3db2feee](https://github.com/graillang/grail/commit/3db2feee), [ad2e30a6](https://github.com/graillang/grail/commit/ad2e30a6), [ccba49af](https://github.com/graillang/grail/commit/ccba49af): interface, implementation, code and position identities per definition (`grail check --trace-reads`), each checked against the compiler's machine code and checked interfaces by `tools/node-veto-test.mjs`; compiled parts are kept across position-only edits (release parts keyed without positions, function units by their own text and the records they name); tests are reused by code identity |
 | Cache invariant: uncached, fresh and warm checks agree | Implemented | S04 gate row (84 probes) |
-| Untrusted optimizer facts rechecked by a validator | Partial | Fact invalidation on raw stores [3714d87d](https://github.com/graillang/grail/commit/3714d87d), [9bd351b7](https://github.com/graillang/grail/commit/9bd351b7); the general validator is not built |
+| Untrusted optimizer facts rechecked by a validator | Implemented | Fact invalidation on raw stores [3714d87d](https://github.com/graillang/grail/commit/3714d87d), [9bd351b7](https://github.com/graillang/grail/commit/9bd351b7); every removed bounds, overflow and SIMD check goes through an independent validator [a52dcaf4](https://github.com/graillang/grail/commit/a52dcaf4), including LLVM range-fact removals [cc41bd85](https://github.com/graillang/grail/commit/cc41bd85) |
 | Review records and edit receipts | Implemented | [ac1a84b6](https://github.com/graillang/grail/commit/ac1a84b6), [498df28e](https://github.com/graillang/grail/commit/498df28e), [ccba49af](https://github.com/graillang/grail/commit/ccba49af): receipts name each changed definition by the identity it moved, the affected definitions with reason edges, the contract and trust deltas, every selected test with its evidence (run, reused or not run and why), and a review record (proved, tested, assumed; nothing is measured yet) |
 | Warm private-edit checks within p95 32 ms | Implemented | [d2af0c40](https://github.com/graillang/grail/commit/d2af0c40), [5dde6b57](https://github.com/graillang/grail/commit/5dde6b57): gated in the landing suites by `tools/warm-check-perf.mjs` (instructions on a pinned Borg workload, 4% band); wall p95 26.0, 28.5 and 30.7 ms for a body edit, a comment and an added function at 2 jobs on a shared 24-core host; `--wall` enforces 32 ms on a pinned host |
 | One test protocol; evidence-reporting test tools; `--affected`; reuse only when every input is unchanged | Implemented | [d24a80fb](https://github.com/graillang/grail/commit/d24a80fb), [9f54bb20](https://github.com/graillang/grail/commit/9f54bb20), [55a5794a](https://github.com/graillang/grail/commit/55a5794a) |
