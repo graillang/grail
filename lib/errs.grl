@@ -20,14 +20,14 @@ pub struct Message {
 }
 
 impl Message {
-    pub fn new<a>(text: &a [u8]) -> Message {
-        return Message { text: text.text() };
+    pub fn new(text: &[u8]) -> Message {
+        Message { text: text.text() }
     }
 }
 
 impl Error for Message {
     fn message(&self) -> u8[] {
-        return self.text.copy();
+        self.text.copy()
     }
 }
 
@@ -35,7 +35,7 @@ impl Error for Message {
 // failure generically does not need to know which stdlib module produced it.
 impl Error for io::Error {
     fn message(&self) -> u8[] {
-        return self.show().copy();
+        self.show().copy()
     }
 }
 
@@ -60,78 +60,63 @@ pub struct Report {
 
 impl Error for Report {
     fn message(&self) -> u8[] {
-        return self.message.copy();
+        self.message.copy()
     }
 }
 
 // The message and nothing else: no context, no origin, no stack. This is the error path that
 // allocates one value, and it is the one to use where a failure is expected and cheap.
-pub fn report<a>(text: &a [u8]) -> Report {
-    return Report {
-        message: text.text(),
-        origin: Origin::None,
-        frames: u8[][],
-        stack: u8[]
-    };
+pub fn report(text: &[u8]) -> Report {
+    Report { message: text.text(), origin: Origin::None, frames: u8[][], stack: u8[] }
 }
 // The same, capturing the stack where the error is created (host::backtrace). The capture costs one
 // formatted buffer and its own walk, so it is a call-site choice: nothing is captured unless the
 // caller asks, and a build that carries no tables captures no text at all.
-pub fn traced<a>(text: &a [u8]) -> Report {
-    return Report {
-        message: text.text(),
-        origin: Origin::None,
-        frames: u8[][],
-        stack: host::backtrace()
-    };
+pub fn traced(text: &[u8]) -> Report {
+    Report { message: text.text(), origin: Origin::None, frames: u8[][], stack: host::backtrace() }
 }
 // An io::Error about `what` ("while opening /x"): the operation becomes the first context frame and
 // the error itself stays reachable through origin(). There is no implicit From, so this call is where
 // a layer chooses to convert.
-pub fn from_os<a>(e: io::Error, what: &a [u8]) -> Report {
+pub fn from_os(e: io::Error, what: &[u8]) -> Report {
     mut frames := u8[][];
     frames.push(what.copy());
-    return Report { message: e.show(), origin: Origin::Os(e), frames: frames, stack: u8[] };
+    Report { message: e.show(), origin: Origin::Os(e), frames: frames, stack: u8[] }
 }
 // A message record becomes a chain with that message as its cause.
 pub fn of(msg: Message) -> Report {
-    return Report { message: msg.text, origin: Origin::None, frames: u8[][], stack: u8[] };
+    Report { message: msg.text, origin: Origin::None, frames: u8[][], stack: u8[] }
 }
 
 impl Report {
     // One more context frame: the report is consumed and returned, so a chain is built by
     // reassignment (`r = r.context(view("while parsing config"))`) and every frame it holds is owned.
-    pub fn context<a>(self, text: &a [u8]) -> Report {
+    pub fn context(self, text: &[u8]) -> Report {
         mut frames := self.frames;
         frames.push(text.copy());
-        return Report {
-            message: self.message,
-            origin: self.origin,
-            frames: frames,
-            stack: self.stack
-        };
+        Report { message: self.message, origin: self.origin, frames: frames, stack: self.stack }
     }
     // How many context frames the report carries, not counting the cause.
     pub fn depth(&self) -> u64 {
-        return self.frames.len();
+        self.frames.len()
     }
     // The `index`th context frame, oldest first: frame(depth() - 1) is the outermost one. A frame is
     // returned as a borrow of the owned text it is, not as a byte view: the checker does not let a
     // view of a record's owned text outlive the borrow of the record it came from.
-    pub fn frame<a>(&a self, index: u64) -> &a u8[] {
-        return &self.frames[index];
+    pub fn frame(&self, index: u64) -> &u8[] {
+        &self.frames[index]
     }
     // The innermost cause: the message the chain ends at. It is a copy, because a view of owned text
     // that lives in a record cannot be handed out with the record's own lifetime.
     pub fn cause(&self) -> u8[] {
-        return self.message.copy();
+        self.message.copy()
     }
-    pub fn origin<a>(&a self) -> &a Origin {
-        return &self.origin;
+    pub fn origin(&self) -> &Origin {
+        &self.origin
     }
     // The captured stack, empty when nothing was captured.
     pub fn trace(&self) -> u8[] {
-        return self.stack.copy();
+        self.stack.copy()
     }
     // The whole chain on one line, outermost context first and the cause last, joined with ": ":
     //   while loading app: while parsing config: while opening /x: not found
@@ -141,28 +126,21 @@ impl Report {
         mut out := u8[];
         mut i := self.frames.len();
         while i > 0 {
-            i = i - 1;
-            part := &self.frames[i];
-            for b in part {
-                out.push(b);
-            }
-            out.push(58);
-            out.push(32);
+            i -= 1;
+            out.append(&self.frames[i]);
+            out.append(": ");
         }
-        for b in &self.message {
-            out.push(b);
-        }
-        return out;
+        out.append(&self.message);
+        out
     }
     // Write the chain to stderr, then the captured stack, one frame per line. A report built with
     // `report` has no stack, so it prints its message alone rather than a heading for nothing.
     pub fn to_stderr(&self) {
         mut line := self.show();
-        line.push(10);
+        line.push(b'\n');
         host::write_fd(2, line);
         if self.stack.len() != 0 {
             host::write_fd(2, self.stack);
         }
-        return;
     }
 }
