@@ -1,8 +1,8 @@
 # The checking interpreter
 
-Status: **stages 1, 2 and 3a implemented** (the core, heap checks, pointer provenance, leases for
-the references made from pointers, threads and tasks, `grail run --check`, `grail test --check`, the
-corpus sweep). Race detection (stage 3b) is next; see [Stages](#stages).
+Status: **stages 1-3 implemented** (the core, heap checks, pointer provenance, leases for the
+references made from pointers, threads and tasks, data races between threads, `grail run --check`,
+`grail test --check`, the corpus sweep). See [Stages](#stages) for what is not covered yet.
 
 `grail run --check FILE.grl` and `grail test --check` run a program in an interpreter instead of
 building it. The interpreter executes the program's **checked typed IR**: the word-machine stream
@@ -73,6 +73,17 @@ constants, the statement table a failure report reads) and hands it to `compiler
    The safe checker already rejects these patterns among references it can see; the leases cover
    the references it takes on trust from a pointer.
 
+6. **Data races.** Each thread has a vector clock. A thread start gives the new thread its parent's
+   clock; a futex wake, a thread's exit (the clear-child-tid word its join waits on) and a write to
+   an eventfd publish the thread's clock at that word, and the waiter, the joiner and the reader take
+   it; every atomic (`atom.*`, and the locked `xchg`, `cmpxchg` and `xadd`) reads and publishes at its
+   cell, as if sequentially consistent. Each 8-byte word the program's own code touches remembers
+   the last write and the last read, as a thread and its clock. A write after another thread's read
+   or write, or a read after another thread's write, that the thread's clock does not cover is a
+   **data race**, reported with both accesses. On the first corpus sweep this found one in the
+   standard library: `Arc::drop` reads and writes the word holding the count cell with plain
+   accesses (`lib/rc.grl`), which two handles dropping on two threads do at once.
+
 The runtime's own code (functions of `runtime.grl` and `os-linux.grl`) is executed but not checked:
 it is what implements allocation. A failure the program itself reports (a bounds check, an
 assertion, a refinement, a stack overflow) is reported exactly as the native program reports it,
@@ -111,7 +122,9 @@ the case's - the expectations the native suite holds the native program to - so 
 differential test of the interpreter against the native build. It also runs the interpreter's own
 cases (`tests/check-cases.json`: the memory errors, leak sites, stack overflow and an unsupported
 construct). A mismatch, a memory error in a corpus case, a timeout or a failing own case fails the
-run; an unsupported case is counted. CI runs it on Linux x86-64.
+run; an unsupported case is counted. A corpus case on the `knownRaces` list of `test-check.mjs` must
+keep reporting its race (the list names the cause); one that stops is a failure until it is removed.
+CI runs it on Linux x86-64.
 
 Coverage (2026-12-14, x86-64, budget 800M instructions; 1018 of 1149 at the first landing, before
 threads):
@@ -152,7 +165,10 @@ the slowest take minutes, which is what the budget is for.
    has no `alloc_uninit` yet: `alloc` zeroes), and strict `expose`/`from_exposed` (an
    integer-to-pointer round trip keeps its tag, because the value is moved, not recomputed; telling
    the two apart needs the typed IR's pointer facts).
-3. **Tasks.** (a, done) Threads, the task scheduler's workers and reactor, futexes and epoll as
-   interpreter threads under a deterministic schedule. (b, next) Happens-before tracking on every
-   access the program makes and on the runtime's synchronisation (atomics, futexes, thread start
-   and join, task spawn and join), so a data race between tasks is reported with both accesses.
+3. **Tasks (done).** (a) Threads, the task scheduler's workers and reactor, futexes and epoll as
+   interpreter threads under a deterministic schedule. (b) Happens-before tracking over threads, as
+   above. Not yet: two tasks that run one after the other on the same worker share that worker's
+   clock, so a race between them is only seen when they land on different workers (the interpreter
+   reports two CPUs: one worker beside the main thread); relaxed atomics are treated as sequentially
+   consistent, which can hide a race but never invents one; and a word keeps only its last read, so
+   a write racing with an earlier reader that a later, ordered read replaced is missed.

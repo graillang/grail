@@ -33,6 +33,12 @@ const cases = JSON.parse(readFileSync(join(root, 'tests/native-cases.json'), 'ut
 // The interpreter's own cases: what it reports that a native run cannot (tests/check-cases.json).
 // Each pins its status and stderr fragments exactly as a corpus case does, and always runs.
 const own = JSON.parse(readFileSync(join(root, 'tests/check-cases.json'), 'utf8'));
+// Corpus cases whose programs have a data race the interpreter reports, each with its cause. A case
+// here must keep reporting a race: once the cause is fixed, the run fails until the entry is gone.
+const knownRaces = new Map([
+  ['thread-detached-all-finished-before-exit-leak-check-passes', 'lib/rc.grl Arc::drop reads and writes the count-cell word non-atomically'],
+  ['chan-bounded-close-and-mpmc-checksum', 'lib/rc.grl Arc::drop reads and writes the count-cell word non-atomically'],
+]);
 const signals = { SIGABRT: 6, SIGSEGV: 11, SIGFPE: 8, SIGILL: 4, SIGTRAP: 5, SIGBUS: 7, SIGKILL: 9 };
 
 // A case the interpreter can be asked about: one program, compiled and run once on x86-64, with a
@@ -94,6 +100,9 @@ function runOne(test, index) {
       else if (status === 98 && stderr.includes('grail --check: unsupported:')) {
         outcome = 'unsupported';
         why = stderr.split('grail --check: unsupported: ')[1].split('\n')[0];
+      } else if (status === 99 && stderr.includes('grail --check: data race') && knownRaces.has(test.name)) {
+        outcome = 'known-race';
+        why = knownRaces.get(test.name);
       } else if (status === 99 && stderr.includes('grail --check: ')) {
         outcome = 'memory';
         why = stderr.slice(stderr.indexOf('grail --check: ')).split('\n').slice(0, 3).join(' | ');
@@ -108,6 +117,10 @@ function runOne(test, index) {
           outcome = 'mismatch';
           why = `status ${status} (wanted ${wanted}); stdout ${JSON.stringify(stdout.slice(0, 200))} (wanted ${JSON.stringify(test.stdout.slice(0, 200))})${stderrOk ? '' : '; stderr pins missing'}; ${stderr.slice(-300)}`;
         }
+      }
+      if (outcome === 'pass' && knownRaces.has(test.name)) {
+        outcome = 'mismatch';
+        why = `listed as a known race (${knownRaces.get(test.name)}) but no race was reported: remove it from knownRaces`;
       }
       if (outcome === 'pass') rmSync(directory, { recursive: true, force: true });
       done({ name: test.name, outcome, why });
@@ -146,8 +159,9 @@ if (reasons.size) {
 const pass = count('pass');
 const runnableCount = corpusResults.length;
 console.log(`check: interpreter cases (tests/check-cases.json): ${ownResults.length - ownFailed.length}/${ownResults.length} pass`);
-const summary = { runnable: runnableCount, own: ownResults.length, ownFailed: ownFailed.length, pass, unsupported: count('unsupported'), mismatch: count('mismatch'), memory: count('memory'), timeout: count('timeout'), compile: count('compile') };
-console.log(`check x86_64: ${runnableCount} runnable corpus cases: passed ${pass}, unsupported ${summary.unsupported}, mismatched ${summary.mismatch}, memory errors ${summary.memory}, timeouts ${summary.timeout}, compile errors ${summary.compile} (coverage ${(100 * pass / Math.max(1, runnableCount)).toFixed(1)}%)`);
+for (const r of corpusResults.filter(r => r.outcome === 'known-race')) console.log(`KNOWN RACE ${r.name}: ${r.why}`);
+const summary = { runnable: runnableCount, knownRaces: count('known-race'), own: ownResults.length, ownFailed: ownFailed.length, pass, unsupported: count('unsupported'), mismatch: count('mismatch'), memory: count('memory'), timeout: count('timeout'), compile: count('compile') };
+console.log(`check x86_64: ${runnableCount} runnable corpus cases: passed ${pass}, unsupported ${summary.unsupported}, mismatched ${summary.mismatch}, memory errors ${summary.memory}, known races ${summary.knownRaces}, timeouts ${summary.timeout}, compile errors ${summary.compile} (coverage ${(100 * pass / Math.max(1, runnableCount)).toFixed(1)}%)`);
 if (jsonOut) writeFileSync(jsonOut, JSON.stringify({ summary, results }, null, 1));
 const bad = summary.mismatch + summary.memory + summary.compile + summary.timeout + ownFailed.length;
 if (bad || pass < minPass) {
