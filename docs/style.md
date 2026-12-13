@@ -318,7 +318,8 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   `task::check()?` inside; no token parameters. Cancellation is answered at waits.
 - **Live.** A function that must not suspend says `@no_suspend`; a thread-affine handle cannot be
   live across a suspension (E6139).
-- **Pending (runtime).** Deadlines belong to scopes.
+- **Live.** Deadlines belong to scopes: put a timeout around code with `task_scope(context, body,
+  ms)`; a nested scope keeps the earlier deadline.
 - **Pending (checker, S10).** A shared slice crossing threads needs `Share` elements, not just
   `Send`.
 
@@ -460,7 +461,6 @@ match self {
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |
 | Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
-| Scope deadlines | runtime | [tasks](design/foundations-plan.md#tasks-and-suspension) |
 | `Bounded<T, N>`; provenance, expose/recover, unaligned and volatile access | memory | [memory model](design/foundations-plan.md#memory-model-for-unsafe-code) |
 | Generated, checked C bindings and contract wrappers | ffi | B01-B09, [C](design/foundations-plan.md#c-and-other-foreign-code) |
 | Implementation ownership by package | modules | [modules](design/foundations-plan.md#modules-and-packages) |

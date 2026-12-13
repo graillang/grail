@@ -52753,9 +52753,20 @@ fn require_sendable_owned<a, b>(c: &a mut C, ty: u64, subject: &b [u8]) {
 }
 // task_scope(context, body): body(ref scope, context) may spawn tasks; every task is joined
 // before task_scope returns (also unjoined/abandoned ones), so tasks never outlive the scope.
+// task_scope(context, body, ms) also gives the scope a deadline `ms` milliseconds from now: its
+// waits, its children's and those of the scopes nested in it answer TimedOut once it passes, and a
+// nested scope keeps the earlier of its own deadline and its parents' (runtime.grl, rt_stop).
 fn task_scope_builtin<a>(c: &a mut C, context: Val) -> Val {
     expect(&mut c, ",");
     callee := expr(&mut c, 0);
+    mut limit := 0;
+    mut timed := false;
+    if eat(&mut c, ",") {
+        within := expr(&mut c, 0);
+        require_type(&mut c, within.ty, 0);
+        limit = within.t;
+        timed = true;
+    }
     expect(&mut c, ")");
     input := callee.t;
     ct := context.ty;
@@ -52790,7 +52801,12 @@ fn task_scope_builtin<a>(c: &a mut C, context: Val) -> Val {
         place := target_of(&mut c, context.t);
         capture_authority(&mut c, place);
     }
-    handle := invoke(&mut c, "rt_scope_begin", one(context.t));
+    mut handle := 0;
+    if timed {
+        handle = invoke(&mut c, "rt_scope_begin_within", two(context.t, limit));
+    } else {
+        handle = invoke(&mut c, "rt_scope_begin", one(context.t));
+    }
     get(&mut c, handle, "%rdi");
     get(&mut c, context.t, "%rsi");
     get(&mut c, body.t, "%rax");

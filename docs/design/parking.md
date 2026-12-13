@@ -95,7 +95,7 @@ timer can be armed for a task (Windows) it yields and looks at the clock.
 
 A task's word 72 names the innermost scope (or shield) its waits answer to, and every scope names
 the one it nests in (scope word 48): the scope a task was spawned in, and the scopes its own body
-opened since. A cancellable wait walks that chain (`rt_stop`): a cancelled scope answers Cancelled,
+opened since. A scope's deadline (word 56, `task_scope(context, body, ms)`) is fixed when it opens. A cancellable wait walks that chain (`rt_stop`): a cancelled scope answers Cancelled,
 a passed deadline TimedOut, and a shield ends the chain. The wait also gives up at the earliest
 deadline on the chain, so its timer is armed for that. Both answers are sticky: once a scope is
 cancelled, every later wait under it answers at once. The waiting task sets its "in a cancellable

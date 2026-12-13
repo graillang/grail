@@ -241,6 +241,13 @@ fn fetch(n: u64, c: u64) -> u64 {
 Cleanup that must still wait runs in `task::shield(ms, ctx, f)`: inside it, waits ignore the
 cancellation and answer `TimedOut` once `ms` have passed.
 
+Deadlines belong to scopes, not to calls. `task_scope(context, body, ms)` gives the scope a deadline
+`ms` milliseconds from now: once it passes, every wait of its tasks answers
+`time::WaitError::TimedOut`. A scope opened inside another keeps the earlier of the two deadlines,
+so a timeout around any piece of code is a nested scope, and no callee can extend its caller's
+deadline. The body's own waits answer too when it runs on a task; on a thread (`main`) only the
+tasks it spawns are bounded.
+
 `host::read_file`, `host::write_file`
 and `host::command` inside a green task hand the blocking work to a dedicated OS thread and suspend
 the task until it finishes, so other tasks keep running. A foreign (`extern "C"`) call does not get
