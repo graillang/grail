@@ -427,7 +427,7 @@ function windowsStaticCheck(target, options = {}) {
       target: target.compilerTarget, name: 'release', backend: 'llvm',
     });
     const ir = readFileSync(`${release.assembly}.ll`, 'utf8');
-    if (!/^define .*f_main_main/m.test(ir) || !ir.includes('target triple = "aarch64-pc-windows-msvc"')) throw new Error('missing lifted ARM64 main');
+    if (!/^define [^@]*@"f_\w*main_main(\.ll)?"/m.test(ir) || !ir.includes('target triple = "aarch64-pc-windows-msvc"')) throw new Error('missing lifted ARM64 main');
     return { platform: target.id, compiler: stage0, mode: 'static', checks: inspectWindowsArtifacts(built, target), release: inspectWindowsArtifacts(release, target) };
   }
   const result = spawnSync('bun', ['tools/windows.mjs', 'check'], {
