@@ -2135,9 +2135,10 @@
   },
   {
     "name": "closure-use-after-move-rejected",
-    "source": "fn main(){d:=u8[1];f:=|| -> u64 d.len();println(d.len());}",
+    "source": "fn main(){d:=u8[1];f:=[move d] || -> u64 d.len();println(d.len());}",
     "reject": true,
-    "diagnostic": "use of moved"
+    "diagnostic": "use of moved",
+    "note": "The capture list moves the value in; without it the closure would borrow it."
   },
   {
     "name": "closure-capture-mutation-fnmut",
@@ -3073,9 +3074,10 @@
   },
   {
     "name": "generic-closure-capture-moves",
-    "source": "fn g<T>(x:T)->T{f:=|| -> u64 {y:=x;return 1;};return x;}fn main(){}",
+    "source": "fn g<T>(x:T)->T{f:=[move x] || -> u64 {y:=x;return 1;};return x;}fn main(){}",
     "reject": true,
-    "diagnostic": "use of moved"
+    "diagnostic": "use of moved",
+    "note": "The capture list moves the value in; without it the closure would borrow it."
   },
   {
     "name": "text-comparison-and-concatenation",
@@ -6379,7 +6381,7 @@
   },
   {
     "name": "ffi-reject-cptr-closure-escape",
-    "source": "module ffi_reject;@c struct AppInfo { api_version: u32, flags: u32 }@c struct CreateInfo { s_type: u32, pad: u32, p_app: CPtr, count: u32 }extern \"C\" fn c_take(p: CPtr) -> i64;extern \"C\" fn c_info(info: CreateInfo) -> i64;fn leak() -> Fn(u64) -> i64 { app := AppInfo { api_version: 5, flags: 0 };mut p := CPtr::null();unsafe { p = app.cptr(); }return |x: u64| -> i64 { mut v: i64 = 0; unsafe { v = c_take(p); } return v; }; }fn main(){}",
+    "source": "module ffi_reject;@c struct AppInfo { api_version: u32, flags: u32 }@c struct CreateInfo { s_type: u32, pad: u32, p_app: CPtr, count: u32 }extern \"C\" fn c_take(p: CPtr) -> i64;extern \"C\" fn c_info(info: CreateInfo) -> i64;fn leak() -> Fn(u64) -> i64 { app := AppInfo { api_version: 5, flags: 0 };mut p := CPtr::null();unsafe { p = app.cptr(); }return [copy p] |x: u64| -> i64 { mut v: i64 = 0; unsafe { v = c_take(p); } return v; }; }fn main(){}",
     "reject": true,
     "diagnostic": "cannot return a C pointer to `app`: the pointer would outlive it",
     "note": "a closure that captured the pointer holds the borrow in its environment"
@@ -6466,7 +6468,7 @@
     "note": "The aliasing case the in-place surface must refuse: a chunk callback that reaches the same vector the call already holds exclusively. The argument is an exclusive loan of the whole vector, so the capture cannot be formed - the refusal happens at the call site, before any job exists.",
     "source": "fn main() {\n    mut v := u64[1, 2, 3, 4];\n    (&mut v[0.. 4]).par_split(2, |s: &mut [u64]| {\n        for i in s.len() { s[i] = v[i]; }\n    });\n}\n",
     "reject": true,
-    "diagnostic": "use of moved, borrowed or partially initialized value"
+    "diagnostic": "borrow conflicts with active access"
   },
   {
     "name": "pool-reject-chunk-mutable-capture",
@@ -7629,8 +7631,8 @@
     "name": "closure-by-reference-keeps-capture-borrowed",
     "source": "fn main() -> u64 {\n    mut v := u64[1, 2, 3];\n    f := || -> u64 { return v.len(); };\n    r := &f;\n    println(r());\n    v.push(4);\n    println(r());\n    return 0;\n}\n",
     "reject": true,
-    "diagnostic": "use of moved, borrowed or partially initialized value",
-    "note": "the reference stays live through its later call, so the captured vector cannot change in between"
+    "diagnostic": "mutation conflicts with live borrow",
+    "note": "the closure borrows `v` and the reference keeps the closure live through its later call, so the vector cannot change in between"
   },
   {
     "name": "range-fill-loop",
@@ -8131,7 +8133,7 @@
   },
   {
     "name": "closure-parameter-inference",
-    "source": "use iter;\nfn apply(f: Fn(u64) -> u64, x: u64) -> u64 {\n    return f(x);\n}\nfn main() -> u64 {\n    v := u64[1, 2, 3, 4];\n    k := 10;\n    d := v.into_iter().filter(|x| x.* % 2 == 0).map(|x| x * k).collect();\n    println(\"{} {}\", d.len(), d[1]);\n    println(apply(|y| y + 1, 41));\n    w := u64[5, 6];\n    t := w.iter().map(|r| r.* + 1).fold(0, |a, b| a + b);\n    println(t);\n    return 0;\n}\n",
+    "source": "use iter;\nfn apply(f: Fn(u64) -> u64, x: u64) -> u64 {\n    return f(x);\n}\nfn main() -> u64 {\n    v := u64[1, 2, 3, 4];\n    k := 10;\n    d := v.into_iter().filter(|x| x.* % 2 == 0).map([copy k] |x| x * k).collect();\n    println(\"{} {}\", d.len(), d[1]);\n    println(apply(|y| y + 1, 41));\n    w := u64[5, 6];\n    t := w.iter().map(|r| r.* + 1).fold(0, |a, b| a + b);\n    println(t);\n    return 0;\n}\n",
     "modules": [
       "lib/iter.grl",
       "lib/core.grl"
@@ -11511,6 +11513,50 @@
     "note": "the closure's last literal (`5`) sits at the same token positions as `p` in `self.at = p + 1` of the SliceIter.next it asks for; the replayed body reads `p`, not the closure's literal, so the loop sees all three elements"
   },
   {
+    "name": "closure-borrows-writes-caller",
+    "source": "fn main() {\n    mut n := 0;\n    mut f := || { n += 1; };\n    f();\n    f();\n    println(n);\n}\n",
+    "stdout": "2\n",
+    "note": "a closure borrows what it captures: writing `n` borrows it exclusively and the caller sees both writes once the closure's last call is past"
+  },
+  {
+    "name": "closure-borrows-reads-shared",
+    "source": "fn main() {\n    v := u64[1, 2];\n    f := || v.len();\n    println(f());\n    println(v.len());\n}\n",
+    "stdout": "2\n2\n",
+    "note": "a read borrows shared: the vector is not moved into the closure"
+  },
+  {
+    "name": "closure-borrow-blocks-mutation",
+    "source": "fn main() {\n    mut v := u64[1, 2];\n    f := || v.len();\n    v.push(3);\n    println(f());\n}\n",
+    "reject": true,
+    "diagnostic": "mutation conflicts with live borrow",
+    "note": "the borrowed vector cannot grow while the closure may still read it"
+  },
+  {
+    "name": "closure-escape-names-capture-list",
+    "source": "fn make(k: u64) -> Fn() -> u64 {\n    || k + 1\n}\nfn main() {\n    println(make(1)());\n}\n",
+    "reject": true,
+    "diagnostic": "write `[copy k]` here",
+    "note": "a returned closure that borrows a parameter is refused, and the label shows the capture list that gives it the value"
+  },
+  {
+    "name": "closure-loop-over-borrowed-iterator",
+    "source": "use iter;\nfn main() {\n    v := u64[1, 2, 3];\n    mut src := v.iter();\n    mut f := || -> u64 { mut n := 0; while let Some(x) = src.next() { n = n + x.*; } return n; };\n    println(f());\n}\n",
+    "stdout": "6\n",
+    "note": "a closure that drives a borrowed iterator in a loop: the capture's loan exists before the loop (it is primed at the body's start), so the back edge sees no new loan"
+  },
+  {
+    "name": "local-fn-capture-list",
+    "source": "fn make(k: u64) -> Fn(u64) -> u64 {\n    [copy k] fn tri(n: u64) -> u64 {\n        if n == 0 { 0 } else { n * k + tri(n - 1) }\n    }\n    tri\n}\nfn main() {\n    println(make(2)(4));\n}\n",
+    "stdout": "20\n",
+    "note": "a local function takes a capture list before `fn` (`[copy k] fn tri(..)`), so it can be returned"
+  },
+  {
+    "name": "closure-generic-borrowed-capture-method",
+    "source": "use clone;\nfn fill<T>(n: u64, f: FnMut(u64) -> T) -> T[] {\n    mut out := T[];\n    for i in n { out.push(f(i)); }\n    out\n}\nfn rep<T: clone::Clone>(n: u64, init: T) -> T[] {\n    return fill(n, |i: u64| -> T init.clone());\n}\nfn main() {\n    println(rep(3, 7).len());\n}\n",
+    "stdout": "3\n",
+    "note": "a generic capture borrowed shared and used through an interface method whose receiver is `&self`"
+  },
+  {
     "name": "closure-postfix-deref-body-keyed",
     "source": "fn main() {\n    x := 1;\n    y := 5;\n    p := &x;\n    q := &y;\n    f := || p.*;\n    g := || { q.* };\n    println(f() + g());\n}\n",
     "stdout": "6\n",
@@ -11519,8 +11565,8 @@
   {
     "name": "closure-inferred-result-writes-mut-capture",
     "source": "fn main() {\n    mut n := 1;\n    mut f := || { n += 1; n };\n    println(f());\n    println(f());\n    println(n);\n}\n",
-    "stdout": "2\n3\n1\n",
-    "note": "P04: the result type of a block body is found by compiling it in isolation, with each capture as mutable as the binding it names, so a write to a `mut` capture types as it compiles (same output as `|| -> u64 { .. }`)"
+    "stdout": "2\n3\n3\n",
+    "note": "P04: the result type of a block body is found by compiling it in isolation, with each capture as mutable as the binding it names; the closure borrows `n` exclusively, so the caller sees the writes once the closure's last call is past"
   },
   {
     "name": "closure-inferred-result-immutable-capture-write-rejected",
@@ -14307,10 +14353,10 @@
   },
   {
     "name": "closure-bounds-p09-join-branches-share-owner",
-    "note": "P09: two branches cannot both take the vector",
+    "note": "P09: one branch borrows the vector shared while the other borrows it exclusively: refused",
     "source": "// Both branches reach `a`: one reads on a worker while the other writes on the caller. Must refuse.\nuse pool;\nfn main() {\n    mut a := u64[1, 2, 3];\n    p := pool::join(|| -> u64 a[0] + a[1], || -> u64 { a[0] = 20; return 2; });\n    println(p.first + p.second);\n}\n",
     "reject": true,
-    "diagnostic": "`a` was moved",
+    "diagnostic": "borrow conflicts with active access",
     "modules": [
       "lib/pool.grl",
       "lib/core.grl"
@@ -14436,7 +14482,7 @@
   {
     "name": "closure-bounds-drop-a-bound",
     "note": "a closure type that says more is accepted where less is asked",
-    "source": "fn plain(f: Fn() -> u64) -> u64 { return f(); }\nfn strict(f: Fn<Send, Owned>() -> u64) -> u64 { return plain(f); }\nfn main() { n := 6; println(strict(|| -> u64 n * 7)); }\n",
+    "source": "fn plain(f: Fn() -> u64) -> u64 { return f(); }\nfn strict(f: Fn<Send, Owned>() -> u64) -> u64 { return plain(f); }\nfn main() { n := 6; println(strict([copy n] || -> u64 n * 7)); }\n",
     "stdout": "42\n"
   },
   {
@@ -14501,7 +14547,7 @@
   {
     "name": "closure-bounds-fnmut-send-owned-inferred-result",
     "note": "the bounds of a parameter are checked while its result type is still being inferred, and a job may write the captures it owns",
-    "source": "fn start<R: Send + Owned>(f: FnMut<Send, Owned>() -> R) -> Job<R> { return parallel_spawn(f); }\nfn main() {\n    mut n := 41;\n    j := start(|| -> u64 { n += 1; return n; });\n    println(j.join());\n}\n",
+    "source": "fn start<R: Send + Owned>(f: FnMut<Send, Owned>() -> R) -> Job<R> { return parallel_spawn(f); }\nfn main() {\n    mut n := 41;\n    j := start([copy n] || -> u64 { n += 1; return n; });\n    println(j.join());\n}\n",
     "stdout": "42\n"
   },
   {
@@ -14514,7 +14560,7 @@
   {
     "name": "closure-bounds-closure-in-generic-function",
     "note": "a closure written in a generic function is checked when the function is specialised, not while its template is validated",
-    "source": "fn run(f: Fn<Send, Owned>() -> u64) -> u64 { return f(); }\nfn through<T: Send + Owned>(t: T, n: u64) -> u64 { return run(|| -> u64 n + 1); }\nfn main() { println(through(u64[1], 41)); }\n",
+    "source": "fn run(f: Fn<Send, Owned>() -> u64) -> u64 { return f(); }\nfn through<T: Send + Owned>(t: T, n: u64) -> u64 { return run([copy n] || -> u64 n + 1); }\nfn main() { println(through(u64[1], 41)); }\n",
     "stdout": "42\n"
   },
   {
@@ -14785,7 +14831,7 @@
   {
     "name": "closure-owned-unnamed-region-refused",
     "note": "`Owned` (the default of an `Iter`'s step): every region a closure borrows must appear in its own type. This one returns `&a` but also captured `extra: &b`, which nothing names; the diagnostic names `b` and the two fixes",
-    "source": "use iter;\nfn walk<a, b>(v: &a u64[], extra: &b u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::from_fn(|| -> (&a u64)? {\n        if i < v.len() + extra.len() { p := i; i = i + 1; return Some(&v[p]); }\n        return None;\n    });\n}\nfn main() { a := u64[1, 2]; b := u64[3]; for x in walk(&a, &b) { println(x.*); } }\n",
+    "source": "use iter;\nfn walk<a, b>(v: &a u64[], extra: &b u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::from_fn([copy i, copy v, copy extra] || -> (&a u64)? {\n        if i < v.len() + extra.len() { p := i; i = i + 1; return Some(&v[p]); }\n        return None;\n    });\n}\nfn main() { a := u64[1, 2]; b := u64[3]; for x in walk(&a, &b) { println(x.*); } }\n",
     "reject": true,
     "diagnostic": [
       "this closure captures a borrow its type does not name (lifetime `b`)",
@@ -14823,7 +14869,7 @@
   {
     "name": "closure-owned-mut-capture-named",
     "note": "a captured `&a mut` whose region the result type names is `Owned`: it may be stored in an Iter",
-    "source": "use iter;\nfn counting<a>(n: &a mut u64) -> iter::Iter<&a u64> {\n    mut left := 3;\n    return iter::from_fn(|| -> (&a u64)? {\n        if left == 0 { return None; }\n        left = left - 1;\n        n.* = n.* + 1;\n        return None;\n    });\n}\nfn main() {\n    mut count := 0;\n    {\n        mut it := counting(&mut count);\n        while let Some(x) = it.next() { println(x.*); }\n    }\n    println(count);\n}\n",
+    "source": "use iter;\nfn counting<a>(n: &a mut u64) -> iter::Iter<&a u64> {\n    mut left := 3;\n    return iter::from_fn([copy left, move n] || -> (&a u64)? {\n        if left == 0 { return None; }\n        left = left - 1;\n        n.* = n.* + 1;\n        return None;\n    });\n}\nfn main() {\n    mut count := 0;\n    {\n        mut it := counting(&mut count);\n        while let Some(x) = it.next() { println(x.*); }\n    }\n    println(count);\n}\n",
     "stdout": "1\n"
   },
   {
@@ -16258,7 +16304,7 @@
   },
   {
     "name": "thread-detached-all-finished-before-exit-leak-check-passes",
-    "source": "use thread;\nuse rc;\nuse host;\nstruct Count { n: Atomic<u64>, go: Atomic<u64> }\nfn detach_some(c: &rc::Arc<Count>, k: u64) {\n    for i in k {\n        mine := c.clone();\n        t := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {\n            // Still running when it is detached (one that has already ended is joined by its handle).\n            while mine.get().go.load() < k { host::sleep_ms(1); }\n            mine.get().n.fetch_add(1).expect(\"mine has the entry\");\n            return i;\n        }).expect(\"the value is present\");\n        t.detach();\n    }\n    c.get().go.store(k);\n}\nfn wait_for(c: &rc::Arc<Count>, n: u64) {\n    while c.get().n.load() < n { host::sleep_ms(2); }\n    // Past the count each thread still drops its closure and record; give them time to end.\n    host::sleep_ms(100);\n}\nfn main() {\n    c := rc::Arc::new(Count { n: Atomic::new(0), go: Atomic::new(0) });\n    detach_some(&c, 8);\n    wait_for(&c, 8);\n    // The next spawn releases the OS-thread handles the finished detached threads left behind.\n    j := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 { return 7; }).expect(\"the value is present\");\n    println(j.join());\n    c.get().go.store(0);\n    // These finish before main returns: the end-of-main leak check releases their handles and passes.\n    detach_some(&c, 4);\n    wait_for(&c, 12);\n    println(\"all {} finished\", c.get().n.load());\n}\n",
+    "source": "use thread;\nuse rc;\nuse host;\nstruct Count { n: Atomic<u64>, go: Atomic<u64> }\nfn detach_some(c: &rc::Arc<Count>, k: u64) {\n    for i in k {\n        mine := c.clone();\n        t := thread::spawn<u64>(thread::config(), [move mine, copy k, copy i] |ctx: &thread::Ctx| -> u64 {\n            // Still running when it is detached (one that has already ended is joined by its handle).\n            while mine.get().go.load() < k { host::sleep_ms(1); }\n            mine.get().n.fetch_add(1).expect(\"mine has the entry\");\n            return i;\n        }).expect(\"the value is present\");\n        t.detach();\n    }\n    c.get().go.store(k);\n}\nfn wait_for(c: &rc::Arc<Count>, n: u64) {\n    while c.get().n.load() < n { host::sleep_ms(2); }\n    // Past the count each thread still drops its closure and record; give them time to end.\n    host::sleep_ms(100);\n}\nfn main() {\n    c := rc::Arc::new(Count { n: Atomic::new(0), go: Atomic::new(0) });\n    detach_some(&c, 8);\n    wait_for(&c, 8);\n    // The next spawn releases the OS-thread handles the finished detached threads left behind.\n    j := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 { return 7; }).expect(\"the value is present\");\n    println(j.join());\n    c.get().go.store(0);\n    // These finish before main returns: the end-of-main leak check releases their handles and passes.\n    detach_some(&c, 4);\n    wait_for(&c, 12);\n    println(\"all {} finished\", c.get().n.load());\n}\n",
     "modules": [
       "lib/thread.grl",
       "lib/time.grl",
@@ -16315,7 +16361,7 @@
   },
   {
     "name": "thread-spawn-fixed-array-in-record",
-    "source": "use thread;\nstruct State { taps: [4]u64 }\nfn main() {\n    input := State { taps: [2, 3, 5, 7] };\n    t := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 { return input.taps[3]; }).expect(\"the value is present\");\n    println(t.join());\n}\n",
+    "source": "use thread;\nstruct State { taps: [4]u64 }\nfn main() {\n    input := State { taps: [2, 3, 5, 7] };\n    t := thread::spawn<u64>(thread::config(), [copy input] |ctx: &thread::Ctx| -> u64 { return input.taps[3]; }).expect(\"the value is present\");\n    println(t.join());\n}\n",
     "modules": [
       "lib/thread.grl",
       "lib/time.grl"
@@ -16329,7 +16375,7 @@
   },
   {
     "name": "thread-spawn-owned-captures-and-fnmut",
-    "source": "use thread;\nfn main() {\n    v := u64[1, 2, 3];\n    mut n := 10;\n    t := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 { n += v.len(); return n; }).expect(\"the value is present\");\n    println(t.join());\n}\n",
+    "source": "use thread;\nfn main() {\n    v := u64[1, 2, 3];\n    mut n := 10;\n    t := thread::spawn<u64>(thread::config(), [copy n, move v] |ctx: &thread::Ctx| -> u64 { n += v.len(); return n; }).expect(\"the value is present\");\n    println(t.join());\n}\n",
     "modules": [
       "lib/thread.grl",
       "lib/time.grl"
@@ -16357,7 +16403,7 @@
   },
   {
     "name": "thread-local-per-thread-and-dropped-at-exit",
-    "source": "use thread;\nstruct Tally { n: u64, log: u64[] }\nfn fresh() -> Tally {\n    return Tally { n: 100, log: u64[] };\n}\nfn bump(counter: &thread::Local<Tally>, ctx: &mut thread::Ctx, by: u64) -> u64 {\n    return counter.with(ctx, |t: &mut Tally| -> u64 { t.n += by; t.log.push(by); return t.n + t.log.len(); });\n}\nfn main() {\n    counter := thread::local<Tally>(fresh);\n    mut threads: thread::Thread<u64>[] = [];\n    for i in 4 {\n        mine := counter.same();\n        threads.push(thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {\n            n := i;\n            local := mine;\n            return thread::with_current_mut<u64>(|exclusive: &mut thread::Ctx| -> u64 {\n                for k in n {\n                    bump(&local, exclusive, 10);\n                }\n                return bump(&local, exclusive, 1);\n            }).expect(\"the value is present\");\n        }).expect(\"the value is present\"));\n    }\n    while let Some(t) = threads.pop() {\n        println(t.join());\n    }\n    on_main := thread::with_current_mut<u64>(|ctx: &mut thread::Ctx| -> u64 bump(&counter, ctx, 5)).expect(\"the value is present\");\n    println(on_main);\n}\n",
+    "source": "use thread;\nstruct Tally { n: u64, log: u64[] }\nfn fresh() -> Tally {\n    return Tally { n: 100, log: u64[] };\n}\nfn bump(counter: &thread::Local<Tally>, ctx: &mut thread::Ctx, by: u64) -> u64 {\n    return counter.with(ctx, |t: &mut Tally| -> u64 { t.n += by; t.log.push(by); return t.n + t.log.len(); });\n}\nfn main() {\n    counter := thread::local<Tally>(fresh);\n    mut threads: thread::Thread<u64>[] = [];\n    for i in 4 {\n        mine := counter.same();\n        threads.push(thread::spawn<u64>(thread::config(), [copy i, copy mine] |ctx: &thread::Ctx| -> u64 {\n            n := i;\n            local := mine;\n            return thread::with_current_mut<u64>(|exclusive: &mut thread::Ctx| -> u64 {\n                for k in n {\n                    bump(&local, exclusive, 10);\n                }\n                return bump(&local, exclusive, 1);\n            }).expect(\"the value is present\");\n        }).expect(\"the value is present\"));\n    }\n    while let Some(t) = threads.pop() {\n        println(t.join());\n    }\n    on_main := thread::with_current_mut<u64>(|ctx: &mut thread::Ctx| -> u64 bump(&counter, ctx, 5)).expect(\"the value is present\");\n    println(on_main);\n}\n",
     "modules": [
       "lib/thread.grl",
       "lib/time.grl"
@@ -16429,7 +16475,7 @@
   },
   {
     "name": "thread-failure-holding-mutex-poisons-it",
-    "source": "use thread;\nuse rc;\nuse host;\nstruct Shared { total: Mutex<u64>, entered: Atomic<u64> }\nfn bad<a>(v: &a mut u64, n: u64) -> u64 {\n    v.* += 1;\n    w := u64[1];\n    return w[n];\n}\nfn peek<a>(v: &a mut u64, n: u64) -> u64 { return v.*; }\nfn main() {\n    s := rc::Arc::new(Shared { total: Mutex::new(0), entered: Atomic::new(0) });\n    one := s.clone();\n    t := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {\n        return one.get().total.lock_with(5, bad);\n    }).expect(\"the value is present\");\n    match t.try_join() {\n        TaskFailure(e) => { println(\"thread failed: {}\", e.message); },\n        u64(v) => { println(v); }\n    }\n    // The failed thread's stack was discarded with the lock held: the runtime released it and\n    // poisoned it, so the next locker fails at lock_with (contained on its thread) and never gets in.\n    two := s.clone();\n    waiter := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {\n        got := two.get().total.lock_with(0, peek);\n        two.get().entered.store(1);\n        return got;\n    }).expect(\"the value is present\");\n    waiter.detach();\n    host::sleep_ms(200);\n    println(\"second locker got in: {}\", s.get().entered.load());\n}\n",
+    "source": "use thread;\nuse rc;\nuse host;\nstruct Shared { total: Mutex<u64>, entered: Atomic<u64> }\nfn bad<a>(v: &a mut u64, n: u64) -> u64 {\n    v.* += 1;\n    w := u64[1];\n    return w[n];\n}\nfn peek<a>(v: &a mut u64, n: u64) -> u64 { return v.*; }\nfn main() {\n    s := rc::Arc::new(Shared { total: Mutex::new(0), entered: Atomic::new(0) });\n    one := s.clone();\n    t := thread::spawn<u64>(thread::config(), [move one] |ctx: &thread::Ctx| -> u64 {\n        return one.get().total.lock_with(5, bad);\n    }).expect(\"the value is present\");\n    match t.try_join() {\n        TaskFailure(e) => { println(\"thread failed: {}\", e.message); },\n        u64(v) => { println(v); }\n    }\n    // The failed thread's stack was discarded with the lock held: the runtime released it and\n    // poisoned it, so the next locker fails at lock_with (contained on its thread) and never gets in.\n    two := s.clone();\n    waiter := thread::spawn<u64>(thread::config(), [move two] |ctx: &thread::Ctx| -> u64 {\n        got := two.get().total.lock_with(0, peek);\n        two.get().entered.store(1);\n        return got;\n    }).expect(\"the value is present\");\n    waiter.detach();\n    host::sleep_ms(200);\n    println(\"second locker got in: {}\", s.get().entered.load());\n}\n",
     "modules": [
       "lib/thread.grl",
       "lib/time.grl",
@@ -16478,7 +16524,7 @@
     "backends": [
       "native"
     ],
-    "source": "use sync;\nuse thread;\nuse rc;\nstruct Shared { m: Mutex<u64> }\nfn bad<a>(v: &a mut u64, n: u64) -> u64 {\n    v.* += 1;\n    w := u64[1];\n    return w[n];\n}\nfn peek<a>(v: &a mut u64, n: u64) -> u64 { return v.*; }\nfn fix<a>(v: &a mut u64, n: u64) -> u64 { v.* = n; return v.*; }\nfn fails(n: u64, s: &Shared) -> u64 {\n    return s.m.lock_with(5, bad);\n}\nfn reads(n: u64, s: &Shared) -> u64 {\n    return s.m.lock_with(0, peek);\n}\nfn tries(n: u64, s: &Shared) -> u64 {\n    return s.m.try_lock_with(0, |v: &mut u64, k: u64| -> u64 v.*).expect(\"try_lock_with succeeds\");\n}\nfn body<sc>(scope: &sc Scope<(&Shared)>, s: &Shared) -> u64 {\n    t := scope.spawn(0, fails);\n    match t.try_join() {\n        TaskFailure(e) => { println(\"task failed: {}\", e.message); },\n        u64(v) => { println(v); }\n    }\n    println(s.m.is_poisoned());\n    // A later locker fails, naming the first failure.\n    u := scope.spawn(0, reads);\n    match u.try_join() {\n        TaskFailure(e) => {\n            m := e.message;\n            // \"mutex poisoned: its holder failed at FILE:8:5\", whatever the path to FILE is.\n            println(\"{} {}\", e.kind, m.len() > 40);\n            println(m[m.len() - 3] == 56);\n        },\n        u64(v) => { println(v); }\n    }\n    // try_lock_with fails the same way: \"not available\" would hide it.\n    w := scope.spawn(0, tries);\n    match w.try_join() {\n        TaskFailure(e) => { println(\"try: {}\", e.kind); },\n        u64(v) => { println(v); }\n    }\n    println(s.m.recover_with(7, |v: &mut u64, k: u64| -> u64 { v.* = k; return v.*; }));\n    println(s.m.is_poisoned());\n    return s.m.lock_with(0, peek);\n}\nfn main() {\n    s := Shared { m: Mutex::new(0) };\n    println(task_scope(&s, body));\n    // A thread that fails holding the lock poisons it the same way.\n    a := rc::Arc::new(Shared { m: Mutex::new(0) });\n    one := a.clone();\n    t := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 { return one.get().m.lock_with(9, bad); }).expect(\"the value is present\");\n    match t.try_join() {\n        TaskFailure(e) => { println(\"thread failed: {}\", e.message); },\n        u64(v) => { println(v); }\n    }\n    shared := a.get();\n    println(shared.m.is_poisoned());\n}\n",
+    "source": "use sync;\nuse thread;\nuse rc;\nstruct Shared { m: Mutex<u64> }\nfn bad<a>(v: &a mut u64, n: u64) -> u64 {\n    v.* += 1;\n    w := u64[1];\n    return w[n];\n}\nfn peek<a>(v: &a mut u64, n: u64) -> u64 { return v.*; }\nfn fix<a>(v: &a mut u64, n: u64) -> u64 { v.* = n; return v.*; }\nfn fails(n: u64, s: &Shared) -> u64 {\n    return s.m.lock_with(5, bad);\n}\nfn reads(n: u64, s: &Shared) -> u64 {\n    return s.m.lock_with(0, peek);\n}\nfn tries(n: u64, s: &Shared) -> u64 {\n    return s.m.try_lock_with(0, |v: &mut u64, k: u64| -> u64 v.*).expect(\"try_lock_with succeeds\");\n}\nfn body<sc>(scope: &sc Scope<(&Shared)>, s: &Shared) -> u64 {\n    t := scope.spawn(0, fails);\n    match t.try_join() {\n        TaskFailure(e) => { println(\"task failed: {}\", e.message); },\n        u64(v) => { println(v); }\n    }\n    println(s.m.is_poisoned());\n    // A later locker fails, naming the first failure.\n    u := scope.spawn(0, reads);\n    match u.try_join() {\n        TaskFailure(e) => {\n            m := e.message;\n            // \"mutex poisoned: its holder failed at FILE:8:5\", whatever the path to FILE is.\n            println(\"{} {}\", e.kind, m.len() > 40);\n            println(m[m.len() - 3] == 56);\n        },\n        u64(v) => { println(v); }\n    }\n    // try_lock_with fails the same way: \"not available\" would hide it.\n    w := scope.spawn(0, tries);\n    match w.try_join() {\n        TaskFailure(e) => { println(\"try: {}\", e.kind); },\n        u64(v) => { println(v); }\n    }\n    println(s.m.recover_with(7, |v: &mut u64, k: u64| -> u64 { v.* = k; return v.*; }));\n    println(s.m.is_poisoned());\n    return s.m.lock_with(0, peek);\n}\nfn main() {\n    s := Shared { m: Mutex::new(0) };\n    println(task_scope(&s, body));\n    // A thread that fails holding the lock poisons it the same way.\n    a := rc::Arc::new(Shared { m: Mutex::new(0) });\n    one := a.clone();\n    t := thread::spawn<u64>(thread::config(), [move one] |ctx: &thread::Ctx| -> u64 { return one.get().m.lock_with(9, bad); }).expect(\"the value is present\");\n    match t.try_join() {\n        TaskFailure(e) => { println(\"thread failed: {}\", e.message); },\n        u64(v) => { println(v); }\n    }\n    shared := a.get();\n    println(shared.m.is_poisoned());\n}\n",
     "modules": [
       "lib/sync.grl",
       "lib/thread.grl",
@@ -17263,7 +17309,7 @@
   {
     "name": "closure-call-scoped-forward-and-owned-store",
     "note": "a call-scoped parameter may be called, aliased and passed on to another call-scoped parameter; one typed `Fn<Owned>` may be stored",
-    "source": "struct Q { items: (Fn() -> u64)[] }\nfn keep(q: &mut Q, f: Fn<Owned>() -> u64) { q.items.push(f); }\nfn pass(f: Fn() -> u64) -> u64 { mut g := f; return run(g); }\nfn run(f: Fn() -> u64) -> u64 { return f(); }\nfn main() {\n    mut q := Q { items: (Fn() -> u64)[] };\n    n := 20;\n    keep(&mut q, || -> u64 n + 1);\n    println(pass(|| -> u64 n));\n    f := q.items.pop().expect(\"q.items is not empty\");\n    println(f());\n}\n",
+    "source": "struct Q { items: (Fn() -> u64)[] }\nfn keep(q: &mut Q, f: Fn<Owned>() -> u64) { q.items.push(f); }\nfn pass(f: Fn() -> u64) -> u64 { mut g := f; return run(g); }\nfn run(f: Fn() -> u64) -> u64 { return f(); }\nfn main() {\n    mut q := Q { items: (Fn() -> u64)[] };\n    n := 20;\n    keep(&mut q, [copy n] || -> u64 n + 1);\n    println(pass(|| -> u64 n));\n    f := q.items.pop().expect(\"q.items is not empty\");\n    println(f());\n}\n",
     "stdout": "20\n21\n"
   },
   {
@@ -17287,7 +17333,7 @@
   {
     "name": "iter-hidden-borrow-not-a-task-item",
     "note": "...nor be handed to a task",
-    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn total(it: iter::Iter<u64>, unused: u64) -> u64 { mut s := 0; for x in it { s += x; } return s; }\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    v := u64[1, 2, 3];\n    it := refs(&v).map(|x: &u64| -> u64 x.* + base);\n    t := sc.spawn(it, total);\n    return t.join();\n}\nfn main() { println(task_scope(10, body)); }\n",
+    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: [copy i, copy v] || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn total(it: iter::Iter<u64>, unused: u64) -> u64 { mut s := 0; for x in it { s += x; } return s; }\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    v := u64[1, 2, 3];\n    it := refs(&v).map([copy base] |x: &u64| -> u64 x.* + base);\n    t := sc.spawn(it, total);\n    return t.join();\n}\nfn main() { println(task_scope(10, body)); }\n",
     "reject": true,
     "diagnostic": "cannot transfer spawned item: step is a closure whose type does not say what it captured"
   },
@@ -19596,7 +19642,7 @@
     "reject": true,
     "note": "the callback cannot reach a zipped vector",
     "source": "fn main() {\n    mut a := f32[0.0; 8];\n    b := f32[1.0; 8];\n    (&mut a[0.. 8]).par_for_zip(&b[0.. 8], 2, |p: &mut [f32], v: &[f32]| { p[0] = a[1] + v[0]; });\n}\n",
-    "diagnostic": "use of moved, borrowed or partially initialized value: `a`"
+    "diagnostic": "borrow conflicts with active access"
   },
   {
     "name": "reject-parallel-for-zip-mode-mismatch",
@@ -19884,7 +19930,7 @@
   {
     "name": "callabi-lent-closure-frame-env",
     "source": "fn apply(f: Fn(u64) -> u64, x: u64) -> u64 {\n    return f(x) + f(x + 1);\n}\nfn each(n: u64, f: FnMut(u64) -> ()) {\n    mut call := f;\n    for i in n { call(i); }\n}\nfn main() -> u64 {\n    k := host::argc();\n    v := u64[10, 20, 30];\n    mut total := 0;\n    for i in 1000 {\n        owned := u64[i, i + 1];\n        r := &v;\n        total += apply(|x: u64| -> u64 x + r[0] + owned.len() + k, i);\n    }\n    mut seen := 0;\n    each(5, |i: u64| { seen += i * k; });\n    println(\"{} {} {}\", total, seen, v.len());\n    return 0;\n}\n",
-    "stdout": "1026000 0 3\n",
+    "stdout": "1026000 10 3\n",
     "note": "call ABI S6 (B): a closure literal passed to a plain non-Owned Fn(..) / FnMut(..) parameter gets its environment in the caller's frame (frame_alloc with an aggregate fact, an in-place drop as its drop word); it captures an owned vector made per iteration, a borrowed vector and a scalar, and is called twice; the FnMut closure mutates its own copy of a captured variable (captures are by value). valgrind-clean on both backends."
   },
   {
@@ -20953,7 +20999,7 @@
   },
   {
     "name": "chan-bounded-close-and-mpmc-checksum",
-    "source": "use chan;\nuse thread;\nuse rc;\nfn main() {\n    c := chan::bounded<u64>(4);\n    for i in 3 { c.send(i + 10) ?? false; }\n    println((c.recv() ?? None).expect(\"recv succeeds\"));\n    c.close();\n    println((c.recv() ?? None).expect(\"recv succeeds\"));\n    println((c.recv() ?? None).expect(\"recv succeeds\"));\n    println((c.recv() ?? None).is_none());\n    println(c.send(5) ?? true);\n    // Four producers and four consumers through eight slots: every value arrives once.\n    m := rc::Arc::new(chan::bounded<u64>(8));\n    mut senders: thread::Thread<u64>[] = [];\n    for p in 4 {\n        mine := m.clone();\n        senders.push(thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {\n            ch := mine.get();\n            for i in 20000 { ch.send(p * 100000 + i + 1) ?? false; }\n            return 0;\n        }).expect(\"the value is present\"));\n    }\n    mut receivers: thread::Thread<u64>[] = [];\n    for q in 4 {\n        mine := m.clone();\n        receivers.push(thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {\n            ch := mine.get();\n            mut sum := 0;\n            while let Some(v) = ch.recv() ?? None { sum += v; }\n            return sum;\n        }).expect(\"the value is present\"));\n    }\n    while let Some(t) = senders.pop() { t.join(); }\n    m.get().close();\n    mut total := 0;\n    while let Some(t) = receivers.pop() { total += t.join(); }\n    println(total);\n}\n",
+    "source": "use chan;\nuse thread;\nuse rc;\nfn main() {\n    c := chan::bounded<u64>(4);\n    for i in 3 { c.send(i + 10) ?? false; }\n    println((c.recv() ?? None).expect(\"recv succeeds\"));\n    c.close();\n    println((c.recv() ?? None).expect(\"recv succeeds\"));\n    println((c.recv() ?? None).expect(\"recv succeeds\"));\n    println((c.recv() ?? None).is_none());\n    println(c.send(5) ?? true);\n    // Four producers and four consumers through eight slots: every value arrives once.\n    m := rc::Arc::new(chan::bounded<u64>(8));\n    mut senders: thread::Thread<u64>[] = [];\n    for p in 4 {\n        mine := m.clone();\n        senders.push(thread::spawn<u64>(thread::config(), [move mine, copy p] |ctx: &thread::Ctx| -> u64 {\n            ch := mine.get();\n            for i in 20000 { ch.send(p * 100000 + i + 1) ?? false; }\n            return 0;\n        }).expect(\"the value is present\"));\n    }\n    mut receivers: thread::Thread<u64>[] = [];\n    for q in 4 {\n        mine := m.clone();\n        receivers.push(thread::spawn<u64>(thread::config(), [move mine] |ctx: &thread::Ctx| -> u64 {\n            ch := mine.get();\n            mut sum := 0;\n            while let Some(v) = ch.recv() ?? None { sum += v; }\n            return sum;\n        }).expect(\"the value is present\"));\n    }\n    while let Some(t) = senders.pop() { t.join(); }\n    m.get().close();\n    mut total := 0;\n    while let Some(t) = receivers.pop() { total += t.join(); }\n    println(total);\n}\n",
     "modules": [
       "lib/chan.grl",
       "lib/sync.grl",
@@ -20990,7 +21036,7 @@
       "lib/thread.grl",
       "lib/rc.grl"
     ],
-    "source": "use chan;\nuse thread;\nuse rc;\n// Two threads hand a counter back and forth through two one-slot channels: every send waits for\n// the other side's receive, so the spin, yield and park paths all run.\nfn main() {\n    there := rc::Arc::new(chan::bounded<u64>(1));\n    back := rc::Arc::new(chan::bounded<u64>(1));\n    t1 := there.clone();\n    b1 := back.clone();\n    echo := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {\n        inbox := t1.get();\n        outbox := b1.get();\n        mut seen := 0;\n        while let Some(v) = inbox.recv() ?? None {\n            outbox.send(v + 1) ?? false;\n            seen += 1;\n        }\n        return seen;\n    }).expect(\"the value is present\");\n    out := there.get();\n    reply := back.get();\n    mut v := 0;\n    for i in 20000 {\n        out.send(v) ?? false;\n        v = (reply.recv() ?? None).expect(\"recv succeeds\");\n    }\n    there.get().close();\n    println(v);\n    println(echo.join());\n}\n",
+    "source": "use chan;\nuse thread;\nuse rc;\n// Two threads hand a counter back and forth through two one-slot channels: every send waits for\n// the other side's receive, so the spin, yield and park paths all run.\nfn main() {\n    there := rc::Arc::new(chan::bounded<u64>(1));\n    back := rc::Arc::new(chan::bounded<u64>(1));\n    t1 := there.clone();\n    b1 := back.clone();\n    echo := thread::spawn<u64>(thread::config(), [move t1, move b1] |ctx: &thread::Ctx| -> u64 {\n        inbox := t1.get();\n        outbox := b1.get();\n        mut seen := 0;\n        while let Some(v) = inbox.recv() ?? None {\n            outbox.send(v + 1) ?? false;\n            seen += 1;\n        }\n        return seen;\n    }).expect(\"the value is present\");\n    out := there.get();\n    reply := back.get();\n    mut v := 0;\n    for i in 20000 {\n        out.send(v) ?? false;\n        v = (reply.recv() ?? None).expect(\"recv succeeds\");\n    }\n    there.get().close();\n    println(v);\n    println(echo.join());\n}\n",
     "stdout": "20000\n20000\n",
     "targets": [
       "x86_64",
@@ -21391,7 +21437,7 @@
   },
   {
     "name": "closure-owned-through-lock-with-runs",
-    "source": "use sync;\nstruct Spec { body: Fn<Owned, Share, no_block, drop(no_block)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run(b: &mut Box, i: u64) -> u64 { return (b.jobs[i].body)(10); }\nfn add(m: &Mutex<Box>, f: Fn<Owned, Share, no_block, drop(no_block)>(u64) -> u64) { r := m.lock_with(Spec{body: f}, keep); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    add(m, |x: u64| -> u64 { return x + 1; });\n    q := p.*;\n    add(m, |x: u64| -> u64 { return x + q; });\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock_with(0, run));\n    println(m.lock_with(1, run));\n}\n",
+    "source": "use sync;\nstruct Spec { body: Fn<Owned, Share, no_block, drop(no_block)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run(b: &mut Box, i: u64) -> u64 { return (b.jobs[i].body)(10); }\nfn add(m: &Mutex<Box>, f: Fn<Owned, Share, no_block, drop(no_block)>(u64) -> u64) { r := m.lock_with(Spec{body: f}, keep); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    add(m, |x: u64| -> u64 { return x + 1; });\n    q := p.*;\n    add(m, [copy q] |x: u64| -> u64 { return x + q; });\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock_with(0, run));\n    println(m.lock_with(1, run));\n}\n",
     "modules": [
       "lib/sync.grl"
     ],
@@ -21409,7 +21455,7 @@
   },
   {
     "name": "closure-record-built-at-literal-through-lock-with-runs",
-    "source": "use sync;\nstruct Spec { body: Fn<Share, no_block, drop(no_block)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(x); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    q := p.*;\n    r := m.lock_with(Spec{body: |x: u64| -> u64 { return x + q; }}, keep);\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock_with(1, run0));\n}\n",
+    "source": "use sync;\nstruct Spec { body: Fn<Share, no_block, drop(no_block)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(x); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    q := p.*;\n    r := m.lock_with(Spec{body: [copy q] |x: u64| -> u64 { return x + q; }}, keep);\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock_with(1, run0));\n}\n",
     "modules": [
       "lib/sync.grl"
     ],
@@ -21910,7 +21956,7 @@
   },
   {
     "name": "fn-literal-argument-binding-return",
-    "source": "fn apply(f: Fn(u64) -> u64, x: u64) -> u64 {\n    f(x)\n}\nfn adder(n: u64) -> Fn(u64) -> u64 {\n    |x: u64| -> u64 { x + n }\n}\nfn main() {\n    println(apply(|a: u64| -> u64 { a * 2 }, 21));\n    double := |a: u64| -> u64 { a * 2 };\n    println(double(4));\n    add3 := adder(3);\n    println(add3(4));\n    println(adder(10)(5));\n    say := || { println(\"hi\"); };\n    say();\n    blockish := |x: u64| -> u64 {\n        y := x * 2;\n        y + 1\n    };\n    println(blockish(3));\n}\n",
+    "source": "fn apply(f: Fn(u64) -> u64, x: u64) -> u64 {\n    f(x)\n}\nfn adder(n: u64) -> Fn(u64) -> u64 {\n    [copy n] |x: u64| -> u64 { x + n }\n}\nfn main() {\n    println(apply(|a: u64| -> u64 { a * 2 }, 21));\n    double := |a: u64| -> u64 { a * 2 };\n    println(double(4));\n    add3 := adder(3);\n    println(add3(4));\n    println(adder(10)(5));\n    say := || { println(\"hi\"); };\n    say();\n    blockish := |x: u64| -> u64 {\n        y := x * 2;\n        y + 1\n    };\n    println(blockish(3));\n}\n",
     "stdout": "42\n8\n7\n15\nhi\n7\n",
     "note": "`fn(params) -> R { body }` is a closure literal: an argument, a binding, a returned value (here the tail of `adder`), with the body's tail as its result."
   },
@@ -21922,14 +21968,14 @@
   },
   {
     "name": "local-fn-moves-capture-rejected",
-    "source": "fn main() {\n    words := u8[1, 2, 3];\n    fn size() -> u64 {\n        words.len()\n    }\n    println(size());\n    println(words.len());\n}\n",
+    "source": "fn main() {\n    words := u8[1, 2, 3];\n    [move words] fn size() -> u64 {\n        words.len()\n    }\n    println(size());\n    println(words.len());\n}\n",
     "reject": true,
     "diagnostic": "use of moved",
-    "note": "A local function moves an owned capture in, exactly as a closure does."
+    "note": "A local function moves an owned capture in, exactly as a closure does. The capture list moves the value in; without it the closure would borrow it."
   },
   {
     "name": "local-fn-recursive",
-    "source": "fn make(k: u64) -> Fn(u64) -> u64 {\n    fn tri(n: u64) -> u64 {\n        if n == 0 { 0 } else { n * k + tri(n - 1) }\n    }\n    tri\n}\nfn main() {\n    fn fact(n: u64) -> u64 {\n        if n == 0 { 1 } else { n * fact(n - 1) }\n    }\n    println(fact(10));\n    base := 100;\n    fn fib(n: u64) -> u64 {\n        if n < 2 {\n            return n + base;\n        }\n        fib(n - 1) + fib(n - 2) - base\n    }\n    println(fib(10));\n    println(make(2)(4));\n}\n",
+    "source": "fn make(k: u64) -> Fn(u64) -> u64 {\n    [copy k] fn tri(n: u64) -> u64 {\n        if n == 0 { 0 } else { n * k + tri(n - 1) }\n    }\n    tri\n}\nfn main() {\n    fn fact(n: u64) -> u64 {\n        if n == 0 { 1 } else { n * fact(n - 1) }\n    }\n    println(fact(10));\n    base := 100;\n    fn fib(n: u64) -> u64 {\n        if n < 2 {\n            return n + base;\n        }\n        fib(n - 1) + fib(n - 2) - base\n    }\n    println(fib(10));\n    println(make(2)(4));\n}\n",
     "stdout": "3628800\n155\n20\n",
     "note": "A local function may call itself by name, capturing or not, also after it was returned as a closure."
   },

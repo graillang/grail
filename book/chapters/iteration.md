@@ -36,7 +36,8 @@ implement it for your own type and generic code takes `I: iter::Iterator` and na
 Each adapter is also a method, so a chain reads left to right:
 `v.into_iter().filter(|x| x > 1).map(|x| x * 2).collect()`; `count()` and
 `fold(init, f)` consume one.
-The closures passed to adapters are `FnMut`, so they may update their own captures.
+The closures passed to adapters are `FnMut`, so they may update what they capture: `|x| { seen += 1; x * 2 }`
+counts into the caller's `seen`.
 
 To iterate a vector you keep, ask it: `v.iter()` is a method of every vector, view (`&T[]`) and
 slice (`&[T]`), with no `use` line, and it yields references into it, as Rust's `iter()` does - `v`

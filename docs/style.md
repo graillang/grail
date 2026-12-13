@@ -253,19 +253,18 @@ fn count_where<F: FnMut(u64) -> bool>(xs: &u64[], pred: F) -> u64 {
 }
 ```
 
-**Live.** A capture list says how a closure takes each capture, and names every capture:
-`[copy n, move job, &p, &mut q] |x| ...`. Write one when the default would surprise a reader (a
-snapshot of a counter, a moved job); a borrowed capture reads and writes the binding itself. A
-closure's loans end at its last use, and a block body that writes a `mut` capture gets its result
-type inferred.
+**Live.** A closure borrows what it captures - shared for reads, exclusive when it writes - and its
+loans end at its last use, so a synchronous callback needs no annotation. A closure that outlives
+its captures (returned, stored, sent to a thread or a job) says so with a capture list, which names
+every capture: `[copy n, move job, &p, &mut q] |x| ...`; the compiler's help line spells the list.
 
 **Live.** A closure is `Fn`, `FnMut` or `FnOnce` by how it uses its environment: one that gives a
 captured value away (`[move job] || job`) is `FnOnce` and runs once. Take `F: FnOnce() -> R` for a
 callback called at most once; it accepts every closure. A borrow in a capture list can name a field
 path (`[&v.a]`), leaving the rest of the record usable.
 
-**Pending (places).** Callback parameters are non-escaping by default and captures borrow unless the
-list says otherwise; storing different closures behind one type boxes them explicitly.
+**Pending (places).** Callback parameters are non-escaping by default; storing different closures
+behind one type boxes them explicitly (`^Fn`).
 
 ## Generics and `dyn`
 
@@ -498,7 +497,7 @@ match self {
 
 | Rule | Stream | Ledger / plan |
 |---|---|---|
-| Borrowing captures by default, non-escaping callbacks, explicit boxing | places | [closures](design/foundations-plan.md#closures) |
+| Non-escaping callbacks, explicit boxing | places | [closures](design/foundations-plan.md#closures) |
 | Library text parameters as `&str` | numbers | [text](design/foundations-plan.md#text) |
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |

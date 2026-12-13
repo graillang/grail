@@ -117,9 +117,10 @@ fn bump(s: &mut [u64], depth: u64) {
 `pool::spawn`/`pool::wait`. A handle may outlive the statement that made it, and even the frame: its
 captures were moved into the job and its result comes back owned, so nothing it holds is frame
 memory. The compiler refuses a callback that captured a *borrow* (the handle's type records no such
-lifetime), a job that would return another handle (two waits on one record), and sharing a handle
-between threads. Dropping a handle without waiting on it waits and discards the result, so a job is
-never left running with no owner.
+lifetime; the error spells the capture list that moves the values in, such as
+`[move data, copy n]`), a job that would return another handle (two waits on one record), and
+sharing a handle between threads. Dropping a handle without waiting on it waits and discards the
+result, so a job is never left running with no owner.
 
 {{example:pool-job-handle}}
 
@@ -218,10 +219,11 @@ machine asserts. The repository builds its own qemu with that gap closed (`tools
 full barrier after each store-release). Its `--version` ends in `(grail-stlr-rcsc)`, and under it
 the litmus tool asserts a count of zero, which was the result over 200,000 rounds on both backends.
 
-Rust's `std::thread::scope` gives the same "joined before the scope ends" guarantee with
-closures. Grail closures capture by value, so shared state is passed explicitly as the `context`
-argument; callbacks may be named functions or value-capturing closures. A Rust `MutexGuard` is a value you can hold;
-Grail scopes the guard to a callback instead.
+Rust's `std::thread::scope` gives the same "joined before the scope ends" guarantee with closures. A
+Grail closure borrows what it captures, so a scoped thread may read and write the caller's locals
+directly; a detached `thread::spawn` or a pool job needs owned captures, listed with `[move x]` or
+`[copy n]`. Shared state can also be passed explicitly as the `context` argument. A Rust
+`MutexGuard` is a value you can hold; Grail scopes the guard to a callback instead.
 
 The library also provides `[K: V]` maps (keyed SipHash, user key types via the `Hash` and
 `Equal` interfaces, imported with `use hash::Hash;` and `use hash::Equal;`) and a sharded `concurrent_map::Map` usable from many threads at once.
@@ -360,11 +362,11 @@ latency is the operating system's and yours, not the scheduler's. It reaches the
 - **`thread::sleep_until(instant)`** sleeps to a point on the monotonic clock rather than for a
   duration, so a loop that sleeps to the next frame does not drift by the time the frame took.
 
-Use `thread::scope` when a thread needs to borrow from its caller. The scope joins all its
-threads before returning. Call `join` on a `ScopedThread` to take its result. Only the `thread`
-module can create handles or change the scope's list of outstanding threads. A standalone
-`thread::spawn` needs owned, transferable captures. On macOS `spawn` returns `Unsupported`: this runtime cannot start threads
-there.
+Use `thread::scope` when a thread needs to borrow from its caller. The scope joins all its threads
+before returning. Call `join` on a `ScopedThread` to take its result. Only the `thread` module can
+create handles or change the scope's list of outstanding threads. A standalone `thread::spawn` needs
+owned, transferable captures: `thread::spawn(cfg, [move data] |ctx| ..)`. On macOS `spawn` returns
+`Unsupported`: this runtime cannot start threads there.
 
 ## What this month added
 

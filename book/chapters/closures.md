@@ -101,11 +101,13 @@ So a parameter that only calls what it is given takes `Fn(..)`; take `fn(..)` on
 function pointer is what you need.
 
 Closures have the type `Fn(params) -> result`, so they can be passed to and returned from
-functions. Numbers and other plain values are copied into the closure; owned values such as the
-text in `words` are moved into it, and the original name can no longer be used. A closure is
-called like a function and can be called many times; when it goes out of scope, the values it
-captured are cleaned up with it. Closures work inside generic functions; the checker keeps their
-captures affine like other values.
+functions. A closure borrows what it captures: `add_offset` reads `offset` where it lives, and a
+closure that writes a capture borrows it exclusively, so the caller sees the writes. The borrow
+lasts until the closure's last use, as a reference's does. A closure that must outlive what it
+uses - returned like `make_adder`'s, stored, or handed to a thread - takes the values with a
+capture list instead: `[copy n]` copies a number, `[move words]` moves an owned value in (see
+*Capture lists* below). A closure is called like a function and can be called many times; when it
+goes out of scope, what it owns is cleaned up with it.
 
 A closure that only reads what it captured is `Fn`, and calling it only reads the closure, so it is
 callable through a shared reference and stays usable where a shared call is promised.
@@ -257,14 +259,12 @@ The stdlib callbacks that run on your thread, one call at a time — the vector 
 `filter`, `filter_map`, `flat_map`, `fold`, `reduce`, `any`, `all`, `count`, `find`, `position`,
 `for_each`, `sort_by` and `sort_by_key`, the iterator adapters on `iter::Iter`, an option's `map`
 and the second callback of `pool::join` — take `FnMut`, so a comparator or predicate may write what
-it captured. To see the result in the caller, capture a `&mut` and write through it; a captured
-number is the closure's own copy:
+it captured, and the caller sees the writes:
 
 ```grl
 mut compares := 0;
-counter := &mut compares;
 items.sort_by(|a, b| {
-    counter.* += 1;
+    compares += 1;
     a < b
 });
 println(compares);
@@ -315,7 +315,8 @@ A type that says more is accepted where less is asked; the reverse is refused, b
 longer shows its captures. A named function captures nothing and meets every bound. `Owned` is also
 a bound on a type parameter (`R: Send + Owned`): the type holds no borrow.
 
-**Try it:** use `words` again after creating `length` and read the compiler's message.
+**Try it:** remove `[copy n]` from `make_adder` and read the compiler's message: it names the
+borrow and the capture list that fixes it.
 
 ## What is not supported
 

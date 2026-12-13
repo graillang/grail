@@ -99,10 +99,11 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
 }
 
 // A capture list opens the closure after it: `[copy k] |x| x + k` keeps its bars tight, as do `^`
-// boxed closures and `keep` callback parameters; a `|` after an index stays a binary operator.
+// boxed closures and `keep` callback parameters; a `|` after an index stays a binary operator. A
+// line too long to fit never breaks inside a capture list.
 {
   const caps = join(work, 'captures.grl');
-  const text = 'fn adder(k: u64) -> ^Fn(u64) -> u64 {\n    ^[copy k] |x| x + k\n}\nfn remember<F: Fn() -> u64>(f: keep F) -> F {\n    f\n}\nfn main() {\n    mut n := 1;\n    v := u64[1, 2];\n    mut f := [&mut n, &v] || {\n        n += v.len();\n        n\n    };\n    g := [move v] |x: u64| -> u64 { x };\n    m := u64[1, 2];\n    x := m[0] | m[1];\n}\n';
+  const text = 'fn adder(k: u64) -> ^Fn(u64) -> u64 {\n    ^[copy k] |x| x + k\n}\nfn make(k: u64) -> Fn(u64) -> u64 {\n    [copy k] fn tri(n: u64) -> u64 {\n        n * k\n    }\n    tri\n}\nfn remember<F: Fn() -> u64>(f: keep F) -> F {\n    f\n}\nfn main() {\n    mut n := 1;\n    v := u64[1, 2];\n    mut f := [&mut n, &v] || {\n        n += v.len();\n        n\n    };\n    g := [move v] |x: u64| -> u64 { x };\n    t := thread::spawn<u64>(thread::config(), [move mine, copy each, copy p] |ctx: &thread::Ctx| -> u64 {\n        q := p + each;\n        q\n    });\n    m := u64[1, 2];\n    x := m[0] | m[1];\n}\n';
   writeFileSync(caps, text);
   run(['fmt', caps]);
   assert.equal(readFileSync(caps, 'utf8'), text, 'grail fmt keeps capture lists, ^ closures and keep parameters');

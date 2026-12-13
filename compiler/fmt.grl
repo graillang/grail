@@ -1080,9 +1080,21 @@ fn layout<a, b>(f: &a mut F, s: &b [u8]) {
     // its name, then the stack depth of its `(`. The item it marks starts after the `)`.
     mut attr := 0;
     mut attr_depth := 0;
+    // `[copy k] fn name(..)` at a statement's start: the `]` of the capture list (+1), which keeps
+    // the statement's start open until its `fn`.
+    mut list_end := 0;
     for i in n {
         k := f.kind[i];
         c := f.code[i];
+        if (start != 0) && (k == 4) && (c == 91) && (list_end == 0) {
+            mut j := i + 1;
+            while (j < n) && !((f.kind[j] == 4) && (f.code[j] == 93)) {
+                j += 1;
+            }
+            if (j + 1 < n) && capture_list_close(&f, s, j) && is(&f, s, j + 1, "fn") {
+                list_end = j + 1;
+            }
+        }
         if (k == 4) && (f.generic[i] != 0) {
             if c == 60 {
                 angle += 1;
@@ -1181,8 +1193,11 @@ fn layout<a, b>(f: &a mut F, s: &b [u8]) {
                 }
             }
             in_pub_crate := is(&f, s, i, "crate") && (i > 1) && punct(&f, i - 1, 40) && is(&f, s, i - 2, "pub");
-            if !(is(&f, s, i, "pub") || is(&f, s, i, "unsafe") || in_pub_crate || ((i > 0) && punct(&f, i - 1, 64))) {
+            if !(is(&f, s, i, "pub") || is(&f, s, i, "unsafe") || in_pub_crate || ((i > 0) && punct(&f, i - 1, 64)) || (i < list_end)) {
                 start = 0;
+            }
+            if i >= list_end {
+                list_end = 0;
             }
         }
         if (k == 4) && (c == 64) && (start != 0) {
@@ -1196,7 +1211,7 @@ fn layout<a, b>(f: &a mut F, s: &b [u8]) {
         }
         pub_crate_punct := (k == 4) && (((c == 40) && (i > 0) && is(&f, s, i - 1, "pub"))
             || ((c == 41) && (i > 2) && is(&f, s, i - 1, "crate") && punct(&f, i - 2, 40) && is(&f, s, i - 3, "pub")));
-        if start != 0 && k != 1 && k != 5 && k != 6 && !((k == 4) && (c == 64)) && !pub_crate_punct {
+        if start != 0 && k != 1 && k != 5 && k != 6 && !((k == 4) && (c == 64)) && !pub_crate_punct && (i >= list_end) {
             start = 0;
         }
         if k == 5 {
@@ -1710,6 +1725,12 @@ fn list_break<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) -> b
         }
         if (angle == 0) && opener(&f, j) {
             m := close_of(&f, j, hi);
+            // A capture list (`[move job, copy n] |x| ..`) is the head of its closure, not a list
+            // of values: it stays whole on the closure's line.
+            if (m < hi) && (code_at(&f, m) == 93) && capture_list_close(&f, s, f.ltoken[m]) {
+                j = m + 1;
+                continue;
+            }
             if (m < hi) && (j + 1 < m) {
                 open = j;
                 close = m;
