@@ -70442,6 +70442,7 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
     mut exits := ownership::new();
     mut have := 0;
     mut seen := u64[];
+    mut guarded_literals := false;
     mut default := 0;
     end := label(&mut c);
     expect(&mut c, "{");
@@ -70468,6 +70469,7 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
                 wildcard = 1;
             }
         }
+        covered := seen.len();
         // `if` after a pattern adds a guard; a guarded arm never makes the match exhaustive.
         if wildcard != 0 {
             if !is(&mut c, "if") {
@@ -70634,6 +70636,12 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
             bind(&mut c, binding, ty, xt, 0);
         }
         if eat(&mut c, "if") {
+            // Alternatives are checked against each other, but a failed guard
+            // resumes at the next arm. None of this arm's literals covers it.
+            while covered < seen.len() {
+                guarded_literals = true;
+                seen.pop()!;
+            }
             tests := c.resources.len();
             guard_at := c.pos;
             g := expr(&mut c, 0);
@@ -70686,6 +70694,12 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
     }
     complete := default != 0 || (boolean && seen.len() == 2);
     if !complete {
+        if boolean && guarded_literals {
+            fail_at(&mut c, scrut_at, "guarded patterns do not establish exhaustive coverage");
+        }
+        if boolean && seen.len() == 0 {
+            fail_at(&mut c, scrut_at, "non-exhaustive match: `true` and `false` are not covered");
+        }
         if boolean && seen.len() == 1 {
             // A bool has two values: name the one no arm takes.
             if seen[0] == 0 {

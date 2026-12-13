@@ -200,7 +200,10 @@ tuple owns its elements like a record owns its fields; `enumerate` and `zip` yie
 {{example:records-patterns}}
 
 `match` works on enums, unions, bools, integers and records (the next section): a name with a guard (`t if t < 0`) catches values that pass the test,
-`0..15` matches 0 up to but not including 15, and `_` handles everything else. `{:>4}` right-aligns a
+`0..15` matches 0 up to but not including 15, and `_` handles everything else.
+A guard applies to the whole `|` pattern and runs at most once per arm. It can fail, so
+only unguarded arms establish coverage. For example, after `true if ready => 1` you still
+need cases for both `true` and `false`, or a fallback. `{:>4}` right-aligns a
 number in four columns and `{:.1}` prints one decimal. `mut total: i32 = 0` declares the type
 explicitly; without it the literal `0` would be a `u64`.
 

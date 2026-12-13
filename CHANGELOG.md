@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Guarded match alternatives no longer count toward exhaustiveness or hide a later unguarded literal. Incomplete guarded boolean matches report E6148.
+
 - Callable bounds keep fresh input lifetimes independent of inferred results and context types. Returning a fresh borrow now reports E6120 even when lifetime numbers happen to coincide.
 
 - Unsafe function values retain their caller obligation through inference, specialization and `unsafe fn` / `unsafe Fn` types. Only the call needs an unsafe block; conversion to a safe callable is rejected.
