@@ -27,25 +27,25 @@ use time;
 // The address a block pointer holds.
 fn address(p: *mut u64) -> u64 {
     unsafe {
-        return p.addr();
+        p.addr()
     }
 }
 // The mutex block behind a `&Mutex<T>`: the reference is the address of the word that holds it.
 fn block<T>(m: &Mutex<T>) -> u64 {
     unsafe {
-        return (m).ptr().cast(u64).read();
+        (m).ptr().cast(u64).read()
     }
 }
 // The payload read-only, for a Condition's predicate (the lock is held).
 fn payload_ref<T>(m: &Mutex<T>, at: u64) -> &T {
     unsafe {
-        return (at + 8).mut_ptr<T>().slot_ref();
+        (at + 8).mut_ptr<T>().slot_ref()
     }
 }
 // The payload, borrowed for as long as the mutex reference; every caller holds the lock.
 fn payload<T>(m: &Mutex<T>, at: u64) -> &mut T {
     unsafe {
-        return (at + 8).mut_ptr<T>().slot_mut();
+        (at + 8).mut_ptr<T>().slot_mut()
     }
 }
 
@@ -119,7 +119,7 @@ impl<T> Mutex<T> {
     pub fn is_poisoned(&self) -> bool {
         at := block<T>(self);
         unsafe {
-            return host::mutex_poisoned(at) != 0;
+            host::mutex_poisoned(at) != 0
         }
     }
 
@@ -131,16 +131,7 @@ impl<T> Mutex<T> {
     ) -> time::WaitError!R {
         mut call := f;
         at := block<T>(self);
-        mut code := 0;
-        unsafe {
-            code = host::mutex_lock_until(at, deadline.millis());
-        }
-        if code == 3 {
-            return time::WaitError::TimedOut;
-        }
-        if code == 4 {
-            return time::WaitError::Cancelled;
-        }
+        time::wait_answer(unsafe { host::mutex_lock_until(at, deadline.millis()) })?;
         r := call(payload<T>(self, at), ctx);
         unsafe {
             host::mutex_unlock(at);
@@ -182,20 +173,17 @@ impl<T> RwLock<T> {
 
     fn shared(&self) -> &T {
         unsafe {
-            return (address(self.cell) + 32).mut_ptr<T>().slot_ref();
+            (address(self.cell) + 32).mut_ptr<T>().slot_ref()
         }
     }
     fn exclusive(&self) -> &mut T {
         unsafe {
-            return (address(self.cell) + 32).mut_ptr<T>().slot_mut();
+            (address(self.cell) + 32).mut_ptr<T>().slot_mut()
         }
     }
     pub fn read_with<C, R: Owned>(&self, ctx: C, f: Fn((&T), C) -> R) -> R {
         at := address(self.cell);
-        mut node := 0;
-        unsafe {
-            node = host::rw_lock(at, 1, 0, 0);
-        }
+        node := unsafe { host::rw_lock(at, 1, 0, 0) };
         r := f(self.shared(), ctx);
         unsafe {
             host::rw_release(node, 1);
@@ -205,10 +193,7 @@ impl<T> RwLock<T> {
     pub fn write_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
         mut call := f;
         at := address(self.cell);
-        mut node := 0;
-        unsafe {
-            node = host::rw_lock(at, 2, 0, 0);
-        }
+        node := unsafe { host::rw_lock(at, 2, 0, 0) };
         r := call(self.exclusive(), ctx);
         unsafe {
             host::rw_release(node, 2);
@@ -253,17 +238,9 @@ impl<T> RwLock<T> {
         f: Fn((&T), C) -> R
     ) -> time::WaitError!R {
         at := address(self.cell);
-        mut code := 0;
-        unsafe {
-            code = host::rw_lock(at, 1, deadline.millis(), 1);
-        }
-        if code == 3 {
-            return time::WaitError::TimedOut;
-        }
-        if code == 4 {
-            return time::WaitError::Cancelled;
-        }
-        node := code;
+        // A node, or the runtime's timed-out or cancelled answer (never a node address).
+        node := unsafe { host::rw_lock(at, 1, deadline.millis(), 1) };
+        time::wait_answer(node)?;
         r := f(self.shared(), ctx);
         unsafe {
             host::rw_release(node, 1);
@@ -278,17 +255,9 @@ impl<T> RwLock<T> {
     ) -> time::WaitError!R {
         mut call := f;
         at := address(self.cell);
-        mut code := 0;
-        unsafe {
-            code = host::rw_lock(at, 2, deadline.millis(), 1);
-        }
-        if code == 3 {
-            return time::WaitError::TimedOut;
-        }
-        if code == 4 {
-            return time::WaitError::Cancelled;
-        }
-        node := code;
+        // A node, or the runtime's timed-out or cancelled answer (never a node address).
+        node := unsafe { host::rw_lock(at, 2, deadline.millis(), 1) };
+        time::wait_answer(node)?;
         r := call(self.exclusive(), ctx);
         unsafe {
             host::rw_release(node, 2);
@@ -299,10 +268,7 @@ impl<T> RwLock<T> {
     pub fn recover_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
         mut call := f;
         at := address(self.cell);
-        mut node := 0;
-        unsafe {
-            node = host::rw_lock(at, 2, 0, 4);
-        }
+        node := unsafe { host::rw_lock(at, 2, 0, 4) };
         r := call(self.exclusive(), ctx);
         unsafe {
             host::rw_release(node, 3);
@@ -311,7 +277,7 @@ impl<T> RwLock<T> {
     }
     pub fn is_poisoned(&self) -> bool {
         unsafe {
-            return host::rw_poisoned(address(self.cell)) != 0;
+            host::rw_poisoned(address(self.cell)) != 0
         }
     }
 }
@@ -338,7 +304,7 @@ pub fn condition() -> Condition {
 impl Condition {
     pub fn new() -> Condition {
         unsafe {
-            return Condition { queue: alloc(u64, 1) };
+            Condition { queue: alloc(u64, 1) }
         }
     }
 
@@ -380,20 +346,9 @@ impl Condition {
     ) -> time::WaitError!R {
         mut call := then;
         at := block<T>(m);
-        unsafe {
-            code := host::mutex_lock_until(at, deadline.millis());
-            if code == 3 {
-                return time::WaitError::TimedOut;
-            }
-            if code == 4 {
-                return time::WaitError::Cancelled;
-            }
-        }
+        time::wait_answer(unsafe { host::mutex_lock_until(at, deadline.millis()) })?;
         while !ready(payload_ref<T>(m, at), &ctx) {
-            mut code := 0;
-            unsafe {
-                code = host::cond_wait(address(self.queue), at, deadline.millis(), 1);
-            }
+            code := unsafe { host::cond_wait(address(self.queue), at, deadline.millis(), 1) };
             if code != 0 {
                 unsafe {
                     host::mutex_unlock(at);
@@ -458,10 +413,7 @@ impl Latch {
         }
     }
     pub fn wait_until(&self, deadline: time::Instant) -> time::WaitError!() {
-        mut code := 0;
-        unsafe {
-            code = host::latch_wait(address(self.cell), deadline.millis(), 1);
-        }
+        code := unsafe { host::latch_wait(address(self.cell), deadline.millis(), 1) };
         time::wait_answer(code)
     }
 }
@@ -493,14 +445,11 @@ impl Barrier {
     // True for exactly one arrival per round: the one that completed it.
     pub fn wait(&self) -> bool {
         unsafe {
-            return host::barrier_wait(address(self.cell), 0, plain()) == 1;
+            host::barrier_wait(address(self.cell), 0, plain()) == 1
         }
     }
     pub fn wait_until(&self, deadline: time::Instant) -> time::WaitError!bool {
-        mut code := 0;
-        unsafe {
-            code = host::barrier_wait(address(self.cell), deadline.millis(), 1);
-        }
+        code := unsafe { host::barrier_wait(address(self.cell), deadline.millis(), 1) };
         if code == 1 {
             return true;
         }
@@ -555,10 +504,7 @@ impl Semaphore {
     pub fn acquire_with<C, R: Owned>(&self, permits: u64, ctx: C, f: FnMut(C) -> R) -> R {
         mut call := f;
         at := address(self.cell);
-        mut node := 0;
-        unsafe {
-            node = host::sem_acquire(at, permits, 0, plain());
-        }
+        node := unsafe { host::sem_acquire(at, permits, 0, plain()) };
         r := call(ctx);
         unsafe {
             host::sem_give(node);
@@ -574,17 +520,8 @@ impl Semaphore {
     ) -> time::WaitError!R {
         mut call := f;
         at := address(self.cell);
-        mut node := 0;
-        unsafe {
-            code := host::sem_acquire(at, permits, deadline.millis(), 1);
-            if code == 3 {
-                return time::WaitError::TimedOut;
-            }
-            if code == 4 {
-                return time::WaitError::Cancelled;
-            }
-            node = code;
-        }
+        node := unsafe { host::sem_acquire(at, permits, deadline.millis(), 1) };
+        time::wait_answer(node)?;
         r := call(ctx);
         unsafe {
             host::sem_give(node);
@@ -592,10 +529,7 @@ impl Semaphore {
         r
     }
     pub fn try_acquire(&self, permits: u64) -> Permit? {
-        mut node := 0;
-        unsafe {
-            node = host::sem_try(address(self.cell), permits);
-        }
+        node := unsafe { host::sem_try(address(self.cell), permits) };
         if node == 0 {
             return None;
         }
@@ -629,7 +563,7 @@ pub fn once<T>() -> Once<T> {
 impl<T> Once<T> {
     pub fn new() -> Once<T> {
         unsafe {
-            return Once { cell: alloc(u64, 3) };
+            Once { cell: alloc(u64, 3) }
         }
     }
 
@@ -645,10 +579,7 @@ impl<T> Once<T> {
         self.value()
     }
     pub fn get(&self) -> (&T)? {
-        mut done := 0;
-        unsafe {
-            done = self.cell.add(1).read();
-        }
+        done := unsafe { self.cell.add(1).read() };
         if done == 2 {
             return Some(self.value());
         }
@@ -656,7 +587,7 @@ impl<T> Once<T> {
     }
     fn value(&self) -> &T {
         unsafe {
-            return (address(self.cell) + 16).mut_ptr<T>().slot_ref();
+            (address(self.cell) + 16).mut_ptr<T>().slot_ref()
         }
     }
 }
