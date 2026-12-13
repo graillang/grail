@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Release `dyn` calls with many arguments:** `grail build --release` no longer crashes on an interface method taking more than six argument words (`&self` and six integers, references or floats). The owned-object adapter passes the words past the sixth on to the method.
+
 - **Book:** the `newtypes` example declares defaults for the fields it fills with `..`, and the cheatsheet no longer says `..` fills omitted fields with zero.
 
 - **Compile-time calls:** a function body's final expression, including an `if`/`else` in tail position, returns its value at compile time. This fixes the `statics` book example (E6191).

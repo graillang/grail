@@ -4871,6 +4871,12 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
         lower_ffi_call(&mut l, target, fcode - 2, fmem_use);
         return;
     }
+    if (nwords > 6) && (l.areaopen == 0) {
+        // A callee taking stack words reached with no outgoing area (a jump that forwards its
+        // caller's) has nothing this call could pass them from: it stays native.
+        bad(&mut l);
+        return;
+    }
     mut args := call_args_n(&mut l, nwords);
     refs := ref_mask(&l, target);
     if (refs != 0) && (nwords <= 6) {
@@ -6299,7 +6305,34 @@ fn instruction<a, b, c>(l: &a mut L, line: &b [u8], facts: &c Facts, unroll: boo
         // call, then the callee's result returned as this function's. LLVM sees the callee and can
         // inline it into the thunk, so a `dyn` call costs one indirect call, not a call and a jump.
         sym := copy(l.r11sym);
-        lower_call(&mut l, sym, &facts);
+        words := body_words(&l, &facts, sym);
+        if words == 0 {
+            // Nothing says how many words the target takes: a word past the sixth would be lost.
+            bad(&mut l);
+            return;
+        }
+        if (words > 6) && (l.areaopen == 0) {
+            // The words past the sixth are on the caller's stack, which a jump leaves in place: they
+            // are this thunk's own parameters (lower_function, thunk_words), passed on as the
+            // call's outgoing area.
+            if l.nargs < words {
+                bad(&mut l);
+                return;
+            }
+            mut forward := u8[][];
+            for k in words - 6 {
+                mut a := copy("%a");
+                num(&mut a, 6 + k);
+                forward.push(a);
+            }
+            l.area = forward;
+            l.areaopen = 1;
+            lower_call(&mut l, sym, &facts);
+            l.area = u8[][];
+            l.areaopen = 0;
+        } else {
+            lower_call(&mut l, sym, &facts);
+        }
         instruction(&mut l, "ret", &facts);
         return;
     }
@@ -9008,6 +9041,34 @@ fn pair_latch(code: &u8[][], h: u64) -> u64 {
     }
     return 0;
 }
+// The argument words of the body `name`: its signature, or for a body whose address is taken (which
+// `signatures` keeps only past six words) its own fact. 0 when nothing says.
+fn body_words<a, b, c>(l: &a L, facts: &b Facts, name: &c [u8]) -> u64 {
+    code := set_get(&l.sigs, name);
+    if code != 0 {
+        return code / 4;
+    }
+    for i in facts.items.len() {
+        f := &facts.items[i];
+        if (f.kind == FACT_SIGNATURE) && eq(f.fn, name) {
+            return f.a;
+        }
+    }
+    return 0;
+}
+// The argument words of the target of a body ending `leaq T(%rip),%r11` / `jmp *%r11` (a dyn
+// adapter thunk), 0 for any other body.
+fn thunk_words<a, b, c>(l: &a L, body: &b u8[][], facts: &c Facts) -> u64 {
+    for i in body.len() {
+        if (i != 0) && eq(body[i], "jmp *%r11") {
+            prev := body[i - 1][..];
+            if starts(prev, "leaq ") && ends(prev, "(%rip),%r11") {
+                return body_words(&l, &facts, sub(prev, 5, prev.len() - 11));
+            }
+        }
+    }
+    return 0;
+}
 fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c Facts) {
     l.body = u8[];
     l.ebase = u64[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -9135,6 +9196,15 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
         l.retw = sigcode % 4;
     }
     body := body_lines(&lines, &f);
+    if sigcode == 0 {
+        // A dyn adapter thunk (native.grl, `emit_vtables`) leaves its caller's stack words in
+        // place for its target. Lifted, it takes the words its target takes, so the ones past the
+        // sixth are its own parameters and the forwarding call passes them on.
+        tw := thunk_words(&l, &body, &facts);
+        if tw > 6 {
+            l.nargs = tw;
+        }
+    }
     l.labels = set_new(body.len() / 4 + 16);
     mut i: u64 = 0;
     if (body.len() >= 2) && eq(body[0], "pushq %rbp") {
