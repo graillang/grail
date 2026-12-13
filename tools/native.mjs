@@ -778,12 +778,26 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log(buildReleaseCompiler({ log: line => console.error(line) }));
   } else if (mode === 'pgo-train') {
     console.log(await trainProfile({ log: line => console.error(line) }));
+  } else if (mode === 'selfcheck') {
+    // The tree's compiler checks its own sources (compilerSources, the list every build uses, so the
+    // two cannot drift) with its front end alone: no code is generated, assembled or compared, and
+    // any diagnostic fails it. It catches sources that two separately green changes combine into and
+    // the new compiler rejects, in seconds once the compiler is built; `bun tools/test-selfhost.mjs`
+    // is the full fixed point.
+    const compiler = buildCompiler();
+    const out = join(root, '.work/native', `selfcheck.${process.pid}.s`);
+    try {
+      command([compiler, '--check', out, ...compilerSources], { env: compilerEnvironment() });
+    } finally {
+      rmSync(out, { force: true });
+    }
+    console.log(compiler);
   } else if (mode === 'compiler') {
     // `bun tools/native.mjs compiler --target macos-aarch64`: the compiler as a Mach-O binary.
     const at = process.argv.indexOf('--target');
     const target = at === -1 ? hostTarget : process.argv[at + 1];
     console.log(buildTargetCompiler(target).executable ?? buildTargetCompiler(target));
   } else {
-    throw new Error('usage: bun tools/native.mjs <build|release|pgo-train|compiler> [--target T]');
+    throw new Error('usage: bun tools/native.mjs <build|selfcheck|release|pgo-train|compiler> [--target T]');
   }
 }

@@ -196,6 +196,12 @@ git add compiler/bootstrap && git commit -m "Reseed the bootstrap"
 GRAIL_COMPILER= bun tools/bootstrap.mjs verify x86_64   # the clone's view: the seed builds the tree
 ```
 
+**Under the landing lock**, after the rebase, `bun tools/native.mjs selfcheck` builds the tree's
+compiler and has it check its own sources with its front end (`--check`: no code generated; seconds
+once the compiler is built): it catches two separately green changes that combine into compiler
+sources the new compiler rejects.
+`bun tools/test-selfhost.mjs` remains the full fixed-point check.
+
 **On one machine.** `tools/reseed.sh` does all of the above here, with the `qemu-user` binaries in
 `$HOME/.local/qemu-static/usr/bin` (or `GRAIL_QEMU_PATH`): it builds main's compiler with the
 checked-in seed, stages x86_64 and then aarch64 and riscv64 side by side (one compiler job each;
