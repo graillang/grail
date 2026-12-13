@@ -580,7 +580,11 @@ function lint() {
     check(`${workflow}: every job has timeout-minutes`, unbounded.length === 0, unbounded.join(', '));
   }
   check('windows-x86_64 has a required cross lane', LANES.some(lane => lane.required && lane.target === 'windows-x86_64'));
-  check('windows-x86_64 lane is static-only', LANES.filter(lane => lane.target === 'windows-x86_64').every(lane => lane.execution === 'static'));
+  // Wine is not qualification: the Linux cross lane is static, and the Windows runner executes.
+  check('windows-x86_64 cross lane is static-only', LANES.filter(lane => lane.target === 'windows-x86_64' && lane.kind === 'cross').every(lane => lane.execution === 'static'));
+  for (const id of ['windows-x86_64', 'windows-aarch64', 'macos-aarch64']) {
+    check(`${id} has a required native lane`, LANES.some(lane => lane.required && lane.kind === 'native' && lane.target === id && lane.execution === 'native'));
+  }
   for (const id of ['windows-x86_64', 'windows-aarch64', 'macos-aarch64', 'macos-x86_64']) {
     const name = artifactName(id, version ?? '0.0.0', 'objects');
     check(`${id} object bundle name`, new RegExp(artifactPattern(id)).test(name), name);
@@ -867,7 +871,7 @@ exit codes: 0 ok, 1 usage/internal, 2 not applicable, 3 blocked, 4 missing depen
     try {
       if (!options.platform) throw new Blocked('objects needs --platform windows-x86_64|macos-aarch64|macos-x86_64', EXIT.usage);
       const target = platformById(options.platform);
-      if (target.tier !== BUILD_ONLY) throw new Blocked(`cannot build object bundles for ${target.id}: tier is ${target.tier}`);
+      if (target.os === 'linux') throw new Blocked(`cannot build object bundles for ${target.id}: Linux targets ship executables`);
       const version = options.version ?? readVersion();
       const stage0 = options.compiler ? resolve(root, options.compiler) : buildCompiler();
       const result = buildObjectBundle({ platform: target.id, version, outDir: resolve(root, options.out ?? 'dist'), stage0 });
@@ -881,7 +885,7 @@ exit codes: 0 ok, 1 usage/internal, 2 not applicable, 3 blocked, 4 missing depen
 
   if (commandName === 'sign') {
     try {
-      if (!options.artifact) throw new Blocked('sign needs --artifact PATH', EXIT.usage);
+      if (!options.artifact && !options.binary && !options.tree) throw new Blocked('sign needs --artifact, --binary or --tree PATH', EXIT.usage);
       const plan = signingPlan(platform, {
         artifact: options.artifact,
         tree: options.tree,

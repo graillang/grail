@@ -24,9 +24,10 @@ are separate evidence, not inferred from static tests.
 | Linux x86-64 | ELF | native tests, CLI checks, book checks, byte-identical self-host | **Executed (native)** |
 | Linux AArch64 | ELF cross-image | cross-build and ELF machine checks; qemu-static used for self-host and the FFI fixtures | **Cross-build + qemu checks** |
 | Linux RISC-V 64 | ELF cross-image | cross-build and ELF machine checks; qemu-static used for self-host and the FFI fixtures | **Cross-build + qemu checks** |
-| Windows x86-64 | PE32+ console images, COFF objects, kernel32 imports, Win32 OS layer; the **compiler itself** as `grail.exe` | `bun tools/windows.mjs check` (the `tests/windows-cases.json` programs execute under Wine: thread join, wake, FFI out-parameters, seven-word calls, a C callback abort); `bun tools/windows.mjs selfhost` runs the native compiler under Wine: it builds hello end to end, and its stage 2 is byte-identical to the Linux compiler's; `grail build` on this host links a PE image with lld-link that runs under Wine | **Executed (under Wine); native CI lane on windows-latest** |
-| Windows AArch64 | PE32+ compiler and programs, COFF objects, Win64 imports | Checked native and LLVM images; native CI on `windows-11-arm` | **Cross-built on Linux** |
-| macOS x86-64 / AArch64 | Mach-O objects and executables, libSystem layer, platform-module runtime; the **compiler itself** as a Mach-O binary | `bun tools/test-macos.mjs` (objects, images, frameworks, dylibs, signatures) plus both driver links; the compiler cross-builds and links for both targets | **Executed objects; native CI lane on macos-15** |
+| Windows x86-64 | PE32+ console images, COFF objects, kernel32 imports, Win32 OS layer; the **compiler itself** as `grail.exe` | `bun tools/windows.mjs check` (the `tests/windows-cases.json` programs execute under Wine: thread join, wake, FFI out-parameters, seven-word calls, a C callback abort); `bun tools/windows.mjs selfhost` runs the native compiler under Wine: it builds hello end to end, and its stage 2 is byte-identical to the Linux compiler's; `grail build` on this host links a PE image with lld-link that runs under Wine | **Tier 1: native corpus on windows-latest (CI and release)** |
+| Windows AArch64 | PE32+ compiler and programs, COFF objects, Win64 imports | Checked native and LLVM images; the shipped compiler runs the native corpus on `windows-11-arm` | **Tier 1: native corpus on windows-11-arm** |
+| macOS AArch64 | Mach-O objects and executables, libSystem layer, platform-module runtime; the **compiler itself** as a Mach-O binary | `bun tools/test-macos.mjs` statically; the compiler object is linked with Xcode clang on `macos-15`, where the shipped compiler runs the native corpus | **Tier 1: native corpus on macos-15** |
+| macOS x86-64 | the same Mach-O output for Intel | `bun tools/test-macos.mjs` statically; the Intel Mac owner pass below | **Object bundles; not executed** |
 
 Linux x86-64 is the only target with full compiler and runtime execution evidence on this host.
 Linux AArch64 and RISC-V 64 build and pass ELF checks; qemu-static was used for both self-hosting
@@ -35,12 +36,11 @@ Win32 console/files/argv/time layer, Win32 threads and address waits (`CreateThr
 `WaitForSingleObject`, futex operations mapped to `WaitOnAddress`/`WakeByAddress*`), the same
 green `Scope`/`Task` scheduler Linux runs, with Win32 fibers; `spawn`, `task_scope`, `parallel_map`, sleeps and offloaded file I/O execute
 under Wine, and so do the other executed programs. Windows AArch64 has PE/COFF images and `.pdata`/`.xdata` frame records,
-statically verified. ARM64 thread creation, sockets and an IOCP reactor remain unimplemented. COM has a
+and its threads, processes and sockets run on `windows-11-arm`. COM has a
 22-check/11-Wine branch implementation that is not yet integrated on `main`; its remaining limits
 stay open. Grail-internal calls still use the private register convention;
-Win64 is used at import boundaries. This is Wine verification, not Windows hardware verification,
-and the Windows release artifacts are non-executable object bundles, not a hosted Windows
-toolchain.
+Win64 is used at import boundaries. The Windows release ships both compilers as toolchains,
+each published only after it has run the native corpus on its hosted runner (docs/releases.md).
 
 ### Porting a program from Linux to Windows
 
@@ -95,18 +95,17 @@ it, and each one made a real program fail:
   server task that accepts in a loop while other tasks connect does not finish under Wine - see
   *Sockets: what is verified, and what is not* in docs/design/windows-backend.md.
 
-Still open on Windows: UDP, cancellation of a task blocked in a socket call, `host::pipe`, and file
-metadata beyond existence. Nothing here has run on Windows hardware yet - the native CI lane is the
-first place it will, though the Wine suite executes the path cases.
+Still open on Windows: UDP and file metadata beyond existence. A task blocked reading a socket or
+an anonymous pipe ends its wait when its scope is cancelled (CancelIoEx; PeekNamedPipe polling).
 
 macOS has a libSystem layer and a platform-module runtime, and links frameworks and ad-hoc
 signatures with static LC_LOAD_DYLIB/CodeDirectory verification. It also emits shared Mach-O
 dylibs with explicit `--export` symbol lists, `@rpath/...` install names and `LC_RPATH` entries;
-`tools/macos.mjs` reads back `LC_ID_DYLIB`, the export/import sets and RPATHs. `grail build
---target macos-aarch64|x86_64` requires a real SDK (`GRAIL_SDK` or `SDKROOT`). The
-inspection-only mock in the static test is not a link target for the CLI. On Apple hardware the same
-path runs with `GRAIL_LINKER=ld` (the system ld64) and the SDK `xcrun` reports. There is still no
-Apple-hardware execution on this host, and signing proves integrity, not trust or notarization.
+`tools/macos.mjs` reads back `LC_ID_DYLIB`, the export/import sets and RPATHs. Cross-linking from
+Linux (`grail build --target macos-aarch64|x86_64`) requires a real SDK (`GRAIL_SDK` or `SDKROOT`);
+on a Mac the compiler uses Apple's `ld` and the SDK of Xcode or its command-line tools by itself.
+Apple-silicon execution evidence comes from the hosted `macos-15` runners; an ad-hoc signature proves
+integrity, not trust - the Developer ID and notarization steps run when the owner configures them.
 Grail-internal calls still use the private register convention; the C ABI is used at imports. The
 macOS images must not be run on Linux.
 

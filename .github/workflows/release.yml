@@ -7,6 +7,8 @@ name: release
 on:
   push:
     tags: ['v*']
+  # A rehearsal: every build, signing and qualification job runs, and nothing is published.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,9 +39,16 @@ jobs:
       - name: Validate the tag against VERSION
         id: version
         run: |
-          version="$(bun tools/release.mjs version --tag "$GITHUB_REF_NAME")"
+          tag="$GITHUB_REF_NAME"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then tag="v$(cat VERSION)"; fi
+          version="$(bun tools/release.mjs version --tag "$tag")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "releasing Grail $version from $GITHUB_REF_NAME"
+      - name: The bootstrap seed matches the compiler sources
+        # A tag ships a seed that builds itself: reseed (tools/reseed.sh, or
+        # bun tools/bootstrap.mjs update all) and land that before tagging.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then bun tools/release.mjs seed; else bun tools/release.mjs seed --require-fresh; fi
       - name: Static checks and tooling tests
         run: |
           bun tools/ci.mjs lint
@@ -141,24 +150,150 @@ jobs:
           llvm-readobj --version
       - name: Build ${{ matrix.platform }} from the checked-in seed
         run: bun tools/release.mjs build --platform ${{ matrix.platform }} --out dist/release/${{ matrix.platform }}
-      - name: Static COFF/PE checks (no Windows execution)
+      - name: Static COFF/PE checks
         run: bun tools/ci.mjs test --platform ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: built-${{ matrix.platform }}
+          path: dist/release/${{ matrix.platform }}
+          if-no-files-found: error
+
+  # On the target's own runner: Authenticode-sign the shipped compiler when the release signing
+  # credentials are configured (docs/releases.md, "Signing"), and rebuild the archive around it.
+  windows-sign:
+    timeout-minutes: 30
+    name: sign ${{ matrix.platform }}
+    needs: [checks, windows-images]
+    strategy:
+      matrix:
+        include:
+          - { platform: windows-x86_64, runner: windows-latest }
+          - { platform: windows-aarch64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: built-${{ matrix.platform }}
+          path: dist/release/${{ matrix.platform }}
+      - name: Authenticode-sign the compiler
+        if: vars.RELEASE_SIGNING == 'true'
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          export WINDOWS_CERT_FILE="$RUNNER_TEMP/release.pfx"
+          printf '%s' "$WINDOWS_CERT_PFX_BASE64" | base64 -d > "$WINDOWS_CERT_FILE"
+          signtool="$(ls '/c/Program Files (x86)/Windows Kits/10/bin/'*/x64/signtool.exe | sort -V | tail -1)"
+          export PATH="$(dirname "$signtool"):$PATH"
+          compiler="dist/release/${{ matrix.platform }}/grail-${{ needs.checks.outputs.version }}-${{ matrix.platform }}-compiler.exe"
+          bun tools/ci.mjs sign --platform ${{ matrix.platform }} --binary "$compiler" --execute
+          signtool.exe verify //pa "$compiler"
+          rm -f "$WINDOWS_CERT_FILE"
+          bun tools/release.mjs repackage --platform ${{ matrix.platform }} --dir dist/release/${{ matrix.platform }} --signed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-${{ matrix.platform }}
+          path: dist/release/${{ matrix.platform }}
+          if-no-files-found: error
+
+  # The shipped (and signed) compiler runs the whole native corpus on its own hardware, in two
+  # parts; each part's summary line is the evidence `qualify` records.
+  windows-qualify:
+    timeout-minutes: 150
+    name: qualify ${{ matrix.platform }} (${{ matrix.part }}/2)
+    needs: [checks, windows-sign]
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x86_64, windows-aarch64]
+        part: [1, 2]
+        include:
+          - { platform: windows-x86_64, runner: windows-latest }
+          - { platform: windows-aarch64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-${{ matrix.platform }}
+          path: dist/release/${{ matrix.platform }}
+      - name: LLVM toolchain (clang, lld-link, llvm-ar)
+        run: |
+          command -v clang >/dev/null 2>&1 || { choco install llvm -y --no-progress; echo "C:/Program Files/LLVM/bin" >> "$GITHUB_PATH"; }
+      - name: Native corpus with the shipped compiler
+        env:
+          GRAIL_COMMAND_TIMEOUT: '600'
+          GRAIL_TEST_SHARD: ${{ matrix.part }}/2
+        run: |
+          export GRAIL_TEST_COMPILER="$PWD/dist/release/${{ matrix.platform }}/grail-${{ needs.checks.outputs.version }}-${{ matrix.platform }}-compiler.exe"
+          bun tools/test-native.mjs ${{ matrix.platform }} --jobs 2 | tee corpus.log
+          mkdir -p evidence
+          grep -E '^${{ matrix.platform }}: passed [0-9]+ failed 0 ' corpus.log | tail -1 > evidence/${{ matrix.platform }}-${{ matrix.part }}.txt
+          test -s evidence/${{ matrix.platform }}-${{ matrix.part }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence-${{ matrix.platform }}-${{ matrix.part }}
+          path: evidence/
+
+  windows-finalize:
+    timeout-minutes: 20
+    name: release ${{ matrix.platform }} (qualified)
+    needs: [checks, windows-qualify]
+    strategy:
+      matrix:
+        platform: [windows-x86_64, windows-aarch64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-${{ matrix.platform }}
+          path: dist/release/${{ matrix.platform }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: evidence-${{ matrix.platform }}-*
+          path: evidence
+          merge-multiple: true
+      - name: Record the native qualification
+        run: |
+          evidence="$(cat evidence/${{ matrix.platform }}-*.txt | paste -sd ';' -)"
+          bun tools/release.mjs qualify --platform ${{ matrix.platform }} --dir dist/release/${{ matrix.platform }} --evidence "$evidence" --runner "${{ matrix.platform == 'windows-x86_64' && 'windows-latest' || 'windows-11-arm' }}"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
           path: dist/release/${{ matrix.platform }}
           if-no-files-found: error
 
+  # Both macOS targets build on Linux: the Intel object bundle is the whole release for
+  # macos-x86_64; for Apple silicon it is the compiler object, linked on macOS below.
   macos-objects:
     timeout-minutes: 60
-    name: release ${{ matrix.platform }} objects (static)
+    name: release ${{ matrix.platform }} objects
     needs: checks
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-aarch64
-          - platform: macos-x86_64
+          - { platform: macos-aarch64, upload: built-macos-aarch64 }
+          - { platform: macos-x86_64, upload: release-macos-x86_64 }
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -172,20 +307,140 @@ jobs:
           # Ubuntu ships the Mach-O linker only under its versioned name.
           command -v ld64.lld || sudo ln -s "$(ls /usr/bin/ld64.lld-* /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null | sort -V | tail -1)" /usr/local/bin/ld64.lld
           ld64.lld --version
-      - name: Build the macOS object bundle from the checked-in seed
+      - name: Build from the checked-in seed
         run: bun tools/release.mjs build --platform ${{ matrix.platform }} --out dist/release/${{ matrix.platform }}
       - name: Mach-O static checks (no execution)
         run: bun tools/ci.mjs test --platform ${{ matrix.platform }}
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.platform }}
+          name: ${{ matrix.upload }}
           path: dist/release/${{ matrix.platform }}
+          if-no-files-found: error
+
+  # Apple silicon: link with Xcode clang, sign (Developer ID when configured, ad hoc otherwise),
+  # notarize when configured, package, and run the unpacked package once.
+  macos-link:
+    timeout-minutes: 45
+    name: link macos-aarch64
+    needs: [checks, macos-objects]
+    runs-on: macos-15
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: built-macos-aarch64
+          path: dist/release/macos-aarch64
+      - name: Import the Developer ID certificate
+        if: vars.RELEASE_SIGNING == 'true'
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$APPLE_CERT_P12_BASE64" | base64 -D > "$RUNNER_TEMP/release.p12"
+          security import "$RUNNER_TEMP/release.p12" -k "$keychain" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/release.p12"
+      - name: Link, sign and package the compiler
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ vars.RELEASE_SIGNING == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+        run: |
+          export GRAIL_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          bun tools/release.mjs link --platform macos-aarch64 --dir dist/release/macos-aarch64
+      - name: Notarize
+        if: vars.RELEASE_SIGNING == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          compiler="dist/release/macos-aarch64/grail-${{ needs.checks.outputs.version }}-macos-aarch64-compiler"
+          ditto -c -k --keepParent "$compiler" "$RUNNER_TEMP/notary.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notary.zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linked-macos-aarch64
+          path: dist/release/macos-aarch64
+          if-no-files-found: error
+
+  macos-qualify:
+    timeout-minutes: 120
+    name: qualify macos-aarch64 (${{ matrix.part }}/4)
+    needs: [checks, macos-link]
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: linked-macos-aarch64
+          path: dist/release/macos-aarch64
+      - name: Native corpus with the shipped compiler
+        env:
+          GRAIL_COMMAND_TIMEOUT: '600'
+          GRAIL_TEST_SHARD: ${{ matrix.part }}/4
+        run: |
+          export GRAIL_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          export GRAIL_TEST_COMPILER="$PWD/dist/release/macos-aarch64/grail-${{ needs.checks.outputs.version }}-macos-aarch64-compiler"
+          chmod +x "$GRAIL_TEST_COMPILER"
+          bun tools/test-native.mjs macos-aarch64 --jobs 3 | tee corpus.log
+          mkdir -p evidence
+          grep -E '^macos-aarch64: passed [0-9]+ failed 0 ' corpus.log | tail -1 > evidence/macos-aarch64-${{ matrix.part }}.txt
+          test -s evidence/macos-aarch64-${{ matrix.part }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence-macos-aarch64-${{ matrix.part }}
+          path: evidence/
+
+  macos-finalize:
+    timeout-minutes: 20
+    name: release macos-aarch64 (qualified)
+    needs: [checks, macos-qualify]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: linked-macos-aarch64
+          path: dist/release/macos-aarch64
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: evidence-macos-aarch64-*
+          path: evidence
+          merge-multiple: true
+      - name: Record the native qualification
+        run: |
+          evidence="$(cat evidence/macos-aarch64-*.txt | paste -sd ';' -)"
+          bun tools/release.mjs qualify --platform macos-aarch64 --dir dist/release/macos-aarch64 --evidence "$evidence" --runner macos-15
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-aarch64
+          path: dist/release/macos-aarch64
           if-no-files-found: error
 
   publish:
     timeout-minutes: 30
     name: publish GitHub release
-    needs: [checks, linux-native, linux-riscv64, windows-images, macos-objects]
+    environment: release
+    needs: [checks, linux-native, linux-riscv64, windows-finalize, macos-objects, macos-finalize]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -202,6 +457,17 @@ jobs:
         run: |
           bun tools/release.mjs assemble --dir dist/release --out dist/release/upload
           bun tools/release.mjs verify --dir dist/release/upload
+      - name: GPG-sign the toolchain archives
+        if: vars.RELEASE_SIGNING == 'true'
+        env:
+          GRAIL_GPG_PRIVATE_KEY: ${{ secrets.GRAIL_GPG_PRIVATE_KEY }}
+          GRAIL_GPG_KEY: ${{ secrets.GRAIL_GPG_KEY }}
+        run: |
+          printf '%s' "$GRAIL_GPG_PRIVATE_KEY" | gpg --batch --import
+          for archive in dist/release/upload/grail-*.tar.gz dist/release/upload/grail-*.zip; do
+            gpg --batch --yes --detach-sign --armor --local-user "$GRAIL_GPG_KEY" "$archive"
+          done
+          bun tools/release.mjs verify --dir dist/release/upload
       - name: Show what will be published
         run: |
           ls -l dist/release/upload
@@ -212,6 +478,7 @@ jobs:
           path: dist/release/upload
           if-no-files-found: error
       - name: Publish the tag release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

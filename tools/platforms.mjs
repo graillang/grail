@@ -14,7 +14,6 @@ export const SUPPORTED = 'supported';
 export const BUILD_ONLY = 'build-only';
 
 const linuxBlocker = null;
-const windowsBlocker = 'PE/COFF compiler images and object bundles are cross-built on Linux. Static checks do not qualify execution on Windows.';
 const macosBlocker = 'Mach-O objects build and pass static checks, but no macOS execution is ' +
   'verified here; release artifacts are non-executable object bundles, not runnable toolchains';
 
@@ -93,8 +92,8 @@ export const PLATFORMS = [
     osLabel: 'Windows',
     arch: 'x86_64',
     archLabel: 'x86-64',
-    tier: BUILD_ONLY,
-    runnable: false,
+    tier: SUPPORTED,
+    runnable: true,
     compilerTarget: 'windows-x86_64',
     triple: 'x86_64-pc-windows-msvc',
     emulation: null,
@@ -105,11 +104,11 @@ export const PLATFORMS = [
     installer: 'install.ps1',
     qemu: null,
     requiredTools: ['clang', 'lld-link', 'llvm-ar', 'llvm-readobj', 'llvm-objdump'],
-    hostedRunner: 'ubuntu-24.04',
+    hostedRunner: 'windows-latest',
     crossHost: 'linux-x86_64',
     objectFormat: 'coff',
     objectExtension: '.obj',
-    blocker: windowsBlocker,
+    blocker: null,
     signing: {
       kind: 'authenticode',
       optional: false,
@@ -124,8 +123,8 @@ export const PLATFORMS = [
     osLabel: 'Windows',
     arch: 'aarch64',
     archLabel: 'AArch64',
-    tier: BUILD_ONLY,
-    runnable: false,
+    tier: SUPPORTED,
+    runnable: true,
     compilerTarget: 'windows-aarch64',
     triple: 'aarch64-pc-windows-msvc',
     emulation: null,
@@ -140,7 +139,7 @@ export const PLATFORMS = [
     crossHost: 'linux-x86_64',
     objectFormat: 'coff',
     objectExtension: '.obj',
-    blocker: windowsBlocker,
+    blocker: null,
     signing: {
       kind: 'authenticode',
       optional: false,
@@ -155,8 +154,8 @@ export const PLATFORMS = [
     osLabel: 'macOS',
     arch: 'aarch64',
     archLabel: 'AArch64',
-    tier: BUILD_ONLY,
-    runnable: false,
+    tier: SUPPORTED,
+    runnable: true,
     compilerTarget: 'macos-aarch64',
     triple: 'arm64-apple-macos11',
     emulation: null,
@@ -169,9 +168,9 @@ export const PLATFORMS = [
     requiredTools: ['clang', 'llvm-objdump', 'llvm-nm'],
     objectFormat: 'macho',
     objectExtension: '.o',
-    hostedRunner: 'ubuntu-24.04',
+    hostedRunner: 'macos-15',
     crossHost: 'linux-x86_64',
-    blocker: macosBlocker,
+    blocker: null,
     signing: {
       kind: 'apple',
       optional: false,
@@ -222,12 +221,12 @@ export const LANES = [
   { id: 'cross-linux-riscv64', host: 'linux-x86_64', target: 'linux-riscv64', kind: 'cross', execution: 'qemu', required: true },
   { id: 'native-linux-riscv64', host: 'linux-riscv64', target: 'linux-riscv64', kind: 'native', execution: 'native', required: false },
   { id: 'cross-windows-x86_64', host: 'linux-x86_64', target: 'windows-x86_64', kind: 'cross', execution: 'static', required: true },
-  { id: 'native-windows-x86_64', host: 'windows-x86_64', target: 'windows-x86_64', kind: 'native', execution: 'static', required: false },
+  { id: 'native-windows-x86_64', host: 'windows-x86_64', target: 'windows-x86_64', kind: 'native', execution: 'native', required: true },
   { id: 'cross-windows-aarch64', host: 'linux-x86_64', target: 'windows-aarch64', kind: 'cross', execution: 'static', required: true },
-  { id: 'native-windows-aarch64', host: 'windows-aarch64', target: 'windows-aarch64', kind: 'native', execution: 'native', required: false },
+  { id: 'native-windows-aarch64', host: 'windows-aarch64', target: 'windows-aarch64', kind: 'native', execution: 'native', required: true },
   { id: 'cross-macos-aarch64', host: 'linux-x86_64', target: 'macos-aarch64', kind: 'cross', execution: 'static', required: true },
   { id: 'cross-macos-x86_64', host: 'linux-x86_64', target: 'macos-x86_64', kind: 'cross', execution: 'static', required: true },
-  { id: 'native-macos-aarch64', host: 'macos-aarch64', target: 'macos-aarch64', kind: 'native', execution: 'static', required: false },
+  { id: 'native-macos-aarch64', host: 'macos-aarch64', target: 'macos-aarch64', kind: 'native', execution: 'native', required: true },
   { id: 'native-macos-x86_64', host: 'macos-x86_64', target: 'macos-x86_64', kind: 'native', execution: 'static', required: false },
   { id: 'cross-macos-x86_64-native', host: 'macos-aarch64', target: 'macos-x86_64', kind: 'cross', execution: 'static', required: false },
 ];
@@ -386,12 +385,14 @@ function detectSdk(platform, probe, env = process.env) {
   if (platform.os === 'linux') {
     return { name: 'glibc (assembler/linker only)', available: true, path: null, detail: 'static ELF, no SDK required' };
   }
-  if (platform.os === 'macos' && platform.tier === BUILD_ONLY) {
+  // A cross-built target (built on its crossHost) needs only the LLVM tools there; the macOS link
+  // of a supported target happens on the hosted macOS runner, with Xcode's SDK.
+  if (platform.os === 'macos' && platform.crossHost) {
     return {
       name: 'Mach-O object toolchain',
       available: true,
       path: null,
-      detail: 'clang emits Mach-O objects; no SDK or linker is needed for object bundles',
+      detail: 'clang emits Mach-O objects on the cross host; a supported compiler is linked on macOS with the Xcode SDK',
     };
   }
   if (platform.os === 'macos') {
@@ -404,7 +405,7 @@ function detectSdk(platform, probe, env = process.env) {
       detail: path ? 'xcrun resolved the macOS SDK' : 'requires macOS with Xcode command-line tools',
     };
   }
-  if (platform.os === 'windows' && platform.tier === BUILD_ONLY) {
+  if (platform.os === 'windows' && platform.crossHost) {
     return {
       name: 'COFF toolchain (in-tree import library)',
       available: true,

@@ -6,19 +6,27 @@
 // toolchain. Nothing here publishes a claim the toolchain cannot support:
 //
 //   linux-x86_64 / linux-aarch64 / linux-riscv64  real ELF compiler executables
-//   windows-x86_64 / windows-aarch64              cross-built PE32+ compiler images
-//                                                 plus a COFF object bundle
-//   macos-aarch64 / macos-x86_64                  static-checked Mach-O object
-//                                                 bundles only; no executable
+//   windows-x86_64 / windows-aarch64              PE32+ compilers cross-built on Linux and
+//                                                 qualified on hosted Windows runners
+//   macos-aarch64                                 compiler object cross-built on Linux, linked
+//                                                 with Xcode clang and qualified on macos-15
+//   macos-x86_64                                  static-checked Mach-O object bundle only
+//
+// A supported target that is not built on its own OS is published only after `qualify` records
+// the native run of its shipped compiler (verify refuses it otherwise).
 //
 // Commands:
 //   version --tag vX.Y.Z                 validate a tag against VERSION
+//   seed [--require-fresh]               the seed's digests; fail when it predates the sources
 //   build --platform ID [--out DIR]      build one target's release assets
+//   link --platform macos-aarch64 --dir DIR   link the compiler on macOS and package it
+//   qualify --platform ID --dir DIR --evidence TEXT   record a native qualification run
 //   assemble --dir DIR [--out DIR]       merge targets into checksums + README
 //   verify --dir DIR                     recompute checksums, check the claims
 //   dry-run [--out DIR]                  build everything locally, assemble, verify
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import {
@@ -26,7 +34,7 @@ import {
   inspectBinary, normalizeVersion, platformById, readVersion, root,
 } from './platforms.mjs';
 import { bootstrapStatus, buildTarget } from './ci.mjs';
-import { buildCompiler } from './native.mjs';
+import { assembleObject, buildCompiler, compileOnly, targetCompilerInputs } from './native.mjs';
 import { createPackage, sha256, verifyPackage, writeChecksums } from './package.mjs';
 import { buildObjectBundle, verifyObjectBundle } from './objects.mjs';
 
@@ -53,17 +61,17 @@ const POLICY = {
     execution: 'shipped compiler smoke-run under qemu-riscv64-static and a compile-only ELF check in the release workflow',
     limits: 'not executed on RISC-V hardware; the full qemu suite remains in .github/workflows/ci.yml',
   },
-  ...Object.fromEntries(['windows-x86_64', 'windows-aarch64'].map(id => [id, {
-    runsOn: `Windows ${platformById(id).archLabel} PE32+ console image`,
+  ...Object.fromEntries([['windows-x86_64', 'windows-latest'], ['windows-aarch64', 'windows-11-arm']].map(([id, runner]) => [id, {
+    runsOn: `Windows ${platformById(id).archLabel} (PE32+ console image)`,
     verified: 'Matching COFF/PE machine, grail_entry, kernel32 import, console subsystem, package layout and SHA-256',
-    execution: 'cross-built and inspected on Linux; native execution is a separate gate',
-    limits: 'neither cross-linking nor Wine is evidence of native qualification',
+    execution: `cross-built on Linux; the shipped compiler runs the native corpus on ${runner} before publication`,
+    limits: 'unsigned unless the release signing credentials are configured',
   }])),
   'macos-aarch64': {
-    runsOn: '**Nothing.** A non-executable Mach-O object bundle; no macOS execution is claimed',
-    verified: 'Mach-O MH_MAGIC_64, ARM64 cputype, LC_BUILD_VERSION for macOS, _main in .text, bundle manifest and SHA-256',
-    execution: 'none; the bundle contains no executable and is never run',
-    limits: 'no macOS compiler executable is built or published',
+    runsOn: 'macOS 11 or later on Apple silicon (Mach-O executable)',
+    verified: 'Mach-O ARM64 executable, code signature, package layout and every file SHA-256',
+    execution: 'compiler object cross-built on Linux, linked with Xcode clang on macos-15, where the shipped compiler runs the native corpus before publication',
+    limits: 'ad-hoc signed and not notarized unless the Apple signing credentials are configured',
   },
   'macos-x86_64': {
     runsOn: '**Nothing.** A non-executable Mach-O object bundle; no macOS execution is claimed',
@@ -99,9 +107,14 @@ function insideRoot(path) {
   return path === root || path.startsWith(`${root}${sep}`);
 }
 
+// A compiler object (macos-aarch64) cross-built on Linux, linked on macOS by `link`.
+function compilerObjectName(platformId, version) {
+  return `${artifactName(platformId, version, 'compiler')}.o`;
+}
+
 function releaseAssets(platformId, version) {
   const target = platformById(platformId);
-  if (target.os === 'macos') return [artifactName(platformId, version, 'objects')];
+  if (target.os === 'macos' && target.tier !== SUPPORTED) return [artifactName(platformId, version, 'objects')];
   const compiler = artifactName(platformId, version, 'compiler');
   const assets = [
     artifactName(platformId, version, 'toolchain'),
@@ -109,8 +122,18 @@ function releaseAssets(platformId, version) {
     `${compiler}.build.json`,
     artifactName(platformId, version, 'assembly'),
   ];
-  if (target.os === 'windows') assets.push(artifactName(platformId, version, 'objects'));
+  if (target.os !== 'linux') assets.push(artifactName(platformId, version, 'objects'));
   return assets;
+}
+
+// What `build` writes for a target: everything for a target built where it runs, and for macOS the
+// assembly, the compiler object and the object bundle, which `link` turns into the published set.
+function builtAssets(platformId, version) {
+  const target = platformById(platformId);
+  if (target.os === 'macos' && target.tier === SUPPORTED) {
+    return [artifactName(platformId, version, 'assembly'), compilerObjectName(platformId, version), artifactName(platformId, version, 'objects')];
+  }
+  return releaseAssets(platformId, version);
 }
 
 function seedInfo() {
@@ -162,17 +185,21 @@ export function buildPlatform(platformId, options = {}) {
   if (!insideRoot(outDir)) throw new Error(`release output must stay inside the repository (${outDir})`);
   mkdirSync(outDir, { recursive: true });
 
-  const assets = releaseAssets(platformId, version);
-  for (const name of [...assets, `release-${platformId}.json`]) rmSync(join(outDir, name), { force: true });
+  const assets = builtAssets(platformId, version);
+  for (const name of [...releaseAssets(platformId, version), ...assets, `release-${platformId}.json`]) rmSync(join(outDir, name), { force: true });
 
   console.log(`release: ${platformId}: stage0 ${relative(root, stage0.path)} (${stage0.sha256.slice(0, 16)}…), building ${buildKind}`);
 
   let built;
-  if (target.tier === SUPPORTED) {
+  if (target.os === 'linux') {
     built = buildTarget(platformId, { out: outDir, version, stage0: stage0.path });
     const pkg = createPackage({ platform: platformId, version, compiler: built.artifact, outDir });
     verifyPackage(pkg.artifact, platformId, version);
     if (buildKind === 'native') smokeInstalledPackage(pkg.artifact, platformId, version);
+  } else if (target.os === 'macos' && target.tier === SUPPORTED) {
+    built = buildMacCompilerObject(target, { outDir, version, stage0: stage0.path });
+    const bundle = buildObjectBundle({ platform: platformId, version, outDir, stage0: stage0.path });
+    verifyObjectBundle(bundle.artifact, platformId, version);
   } else if (target.os === 'windows') {
     built = buildTarget(platformId, { out: outDir, version, stage0: stage0.path });
     const pkg = createPackage({ platform: platformId, version, compiler: built.artifact, outDir });
@@ -188,12 +215,10 @@ export function buildPlatform(platformId, options = {}) {
     const path = join(outDir, name);
     if (!existsSync(path)) throw new Error(`${platformId}: expected asset ${name} was not written`);
   }
-  const binary = target.tier === SUPPORTED
+  const binary = target.os === 'linux' || target.os === 'windows'
     ? inspectBinary(join(outDir, artifactName(platformId, version, 'compiler')))
-    : target.os === 'windows'
-      ? inspectBinary(join(outDir, artifactName(platformId, version, 'compiler')))
-      : null;
-  if (target.tier === SUPPORTED && (binary.format !== 'elf' || binary.arch !== target.arch)) {
+    : null;
+  if (target.os === 'linux' && (binary.format !== 'elf' || binary.arch !== target.arch)) {
     throw new Error(`${platformId}: compiler is ${binary.format}/${binary.arch}, expected elf/${target.arch}`);
   }
   if (target.os === 'windows' && (binary.format !== 'pe' || binary.arch !== target.arch)) {
@@ -210,7 +235,10 @@ export function buildPlatform(platformId, options = {}) {
     arch: target.arch,
     triple: target.triple,
     tier: target.tier,
-    runnable: target.tier === SUPPORTED,
+    // A target built where it runs is qualified by that build's own suite; any other supported
+    // target becomes runnable when `qualify` records its native run.
+    runnable: target.tier === SUPPORTED && (target.os === 'linux' || buildKind === 'native'),
+    qualification: null,
     build: {
       kind: buildKind,
       host,
@@ -234,6 +262,112 @@ export function buildPlatform(platformId, options = {}) {
   writeFileSync(join(outDir, `release-${platformId}.json`), `${JSON.stringify(summary, null, 2)}\n`);
   writeChecksums(outDir);
   console.log(`release: ${platformId}: ${assets.length} assets in ${relative(root, outDir)}`);
+  return summary;
+}
+
+// macOS: the compiler's Mach-O object and its assembly, from the Linux stage0. The executable is
+// linked on macOS (`link`), where Xcode's clang and SDK are.
+function buildMacCompilerObject(target, { outDir, version, stage0 }) {
+  const work = join(root, '.work/release', target.id);
+  mkdirSync(work, { recursive: true });
+  const assembly = compileOnly(stage0, targetCompilerInputs(), work, { target: target.compilerTarget, name: 'grail' });
+  const object = join(outDir, compilerObjectName(target.id, version));
+  assembleObject(assembly, object, target.compilerTarget);
+  const info = inspectBinary(object);
+  if (info.format !== 'macho' || info.arch !== target.arch) throw new Error(`${target.id}: compiler object is ${info.format}/${info.arch}, expected macho/${target.arch}`);
+  writeFileSync(join(outDir, artifactName(target.id, version, 'assembly')), gzipSync(readFileSync(assembly), { level: 9 }));
+  return { artifact: object, assembly };
+}
+
+function readSummary(directory, platformId) {
+  const path = join(directory, `release-${platformId}.json`);
+  if (!existsSync(path)) throw new Error(`no release-${platformId}.json in ${directory}; run build first`);
+  return { path, summary: JSON.parse(readFileSync(path, 'utf8')) };
+}
+
+function writeSummary(directory, path, summary, names) {
+  summary.assets = names.map(name => ({ name, sha256: sha256(readFileSync(join(directory, name))), size: statSync(join(directory, name)).size }));
+  writeFileSync(path, `${JSON.stringify(summary, null, 2)}\n`);
+  writeChecksums(directory);
+}
+
+// On macOS: link the compiler object `build` wrote with the system clang (Xcode's SDK), sign it
+// ad hoc (an identity replaces the signature in the signing step), package it and run the unpacked
+// package once. The summary then lists the published set; `qualify` records the corpus run.
+export function linkMacCompiler(platformId, options = {}) {
+  const target = platformById(platformId);
+  if (target.os !== 'macos' || target.tier !== SUPPORTED) throw new Error(`${platformId} has no linked macOS compiler`);
+  if (process.platform !== 'darwin') throw new Error('link runs on macOS, with Xcode clang and the macOS SDK');
+  const version = versionOf(options);
+  const directory = resolve(root, options.dir ?? join('dist/release', platformId));
+  const { path, summary } = readSummary(directory, platformId);
+  const object = join(directory, compilerObjectName(platformId, version));
+  if (!existsSync(object)) throw new Error(`missing ${basename(object)} in ${directory}`);
+  const compiler = join(directory, artifactName(platformId, version, 'compiler'));
+  const linked = spawnSync('clang', ['-arch', 'arm64', object, '-o', compiler], { encoding: 'utf8' });
+  if (linked.status !== 0) throw new Error(`${platformId}: clang could not link the compiler: ${linked.stderr}`);
+  // APPLE_SIGNING_IDENTITY (a Developer ID imported into the runner's keychain) signs with the
+  // hardened runtime and a timestamp; without it the signature is ad hoc, which arm64 requires.
+  const identity = process.env.APPLE_SIGNING_IDENTITY;
+  const signArgs = identity ? ['--force', '--options', 'runtime', '--timestamp', '--sign', identity, compiler] : ['--force', '--sign', '-', compiler];
+  const signed = spawnSync('codesign', signArgs, { encoding: 'utf8' });
+  if (signed.status !== 0) throw new Error(`${platformId}: codesign failed: ${signed.stderr}`);
+  const checked = spawnSync('codesign', ['--verify', '--strict', compiler], { encoding: 'utf8' });
+  if (checked.status !== 0) throw new Error(`${platformId}: the signature does not verify: ${checked.stderr}`);
+  chmodSync(compiler, 0o755);
+  const binary = inspectBinary(compiler);
+  if (binary.format !== 'macho' || binary.arch !== target.arch) throw new Error(`${platformId}: linked compiler is ${binary.format}/${binary.arch}`);
+  const manifest = {
+    schema: 1, name: 'grail', version, platform: platformId, target: target.triple, compilerTarget: target.compilerTarget,
+    tier: target.tier, commit: gitCommit(), binary, linkedOn: { os: 'macos', clang: spawnSync('clang', ['--version'], { encoding: 'utf8' }).stdout.split('\n')[0] },
+    stage0: summary.build.stage0, object: { name: basename(object), sha256: sha256(readFileSync(object)) },
+  };
+  writeFileSync(`${compiler}.build.json`, `${JSON.stringify(manifest, null, 2)}\n`);
+  const pkg = createPackage({ platform: platformId, version, compiler, outDir: directory });
+  verifyPackage(pkg.artifact, platformId, version);
+  smokeInstalledPackage(pkg.artifact, platformId, version);
+  rmSync(object, { force: true });
+  summary.build.linked = manifest.linkedOn;
+  summary.signing = identity ? { kind: 'developer-id', identity } : { kind: 'ad-hoc' };
+  writeSummary(directory, path, summary, releaseAssets(platformId, version));
+  console.log(`release: ${platformId}: linked, signed ad hoc and packaged in ${relative(root, directory)}`);
+  return summary;
+}
+
+// After a signing step replaced the shipped compiler's bytes (signtool on Windows): the toolchain
+// archive is rebuilt around the signed binary, so the archive and the raw image carry one signature.
+export function repackageRelease(platformId, options = {}) {
+  const target = platformById(platformId);
+  const version = versionOf(options);
+  const directory = resolve(root, options.dir ?? join('dist/release', platformId));
+  const { path, summary } = readSummary(directory, platformId);
+  const compiler = join(directory, artifactName(platformId, version, 'compiler'));
+  const pkg = createPackage({ platform: platformId, version, compiler, outDir: directory });
+  verifyPackage(pkg.artifact, platformId, version);
+  if (options.signed) summary.signing = { kind: target.signing.kind, signed: true };
+  writeSummary(directory, path, summary, summary.assets.map(asset => asset.name));
+  console.log(`release: ${platformId}: repackaged around ${basename(compiler)}`);
+  return summary;
+}
+
+// Records that the shipped compiler ran its native corpus on a hosted runner of its own OS, which
+// is what makes a cross-built supported target runnable. `evidence` is the corpus summary line.
+export function qualifyRelease(platformId, options = {}) {
+  const target = platformById(platformId);
+  if (target.tier !== SUPPORTED) throw new Error(`${platformId} is ${target.tier}; only supported targets are qualified`);
+  const directory = resolve(root, options.dir ?? join('dist/release', platformId));
+  const { path, summary } = readSummary(directory, platformId);
+  // One summary line per corpus part, joined with `;`: every part has to be clean.
+  const evidence = String(options.evidence ?? '').trim();
+  const parts = evidence.split(';').map(part => part.trim()).filter(Boolean);
+  const clean = new RegExp(`^${platformId}: passed [1-9]\\d* failed 0\\b`);
+  if (parts.length === 0 || !parts.every(part => clean.test(part))) {
+    throw new Error(`${platformId}: qualification needs a clean corpus summary per part ("${platformId}: passed N failed 0"), got ${JSON.stringify(evidence)}`);
+  }
+  summary.runnable = true;
+  summary.qualification = { runner: options.runner ?? process.env.RUNNER_NAME ?? null, os: process.platform, arch: process.arch, evidence, at: new Date().toISOString() };
+  writeSummary(directory, path, summary, summary.assets.map(asset => asset.name));
+  console.log(`release: ${platformId}: qualified (${evidence})`);
   return summary;
 }
 
@@ -262,8 +396,7 @@ function readSummaries(directory) {
 
 function gapList(summaries, version) {
   const gaps = [
-    'macOS artifacts contain no compiler executable and nothing is executed on macOS; they are static-checked Mach-O object bundles only.',
-    'Windows PE images are cross-built on Linux; native qualification is separate.',
+    'macOS x86-64 artifacts are static-checked Mach-O object bundles only; no Intel Mac compiler executable is published.',
     'RISC-V 64 is cross-built and smoke-checked under qemu; it is not executed on RISC-V hardware by this release lane.',
     'Artifacts are unsigned by default. `bun tools/ci.mjs sign` prints the GPG, Authenticode and codesign/notary commands; signing runs only when the credentials and `RELEASE_SIGNING=true` are configured.',
   ];
@@ -366,6 +499,8 @@ export function assembleRelease(options = {}) {
       build: summary.build,
       assets: summary.assets,
       verification: summary.verification,
+      qualification: summary.qualification ?? null,
+      signing: summary.signing ?? null,
       seed: summary.seed,
     });
   }
@@ -404,6 +539,8 @@ export function verifyRelease(options = {}) {
 
   const allowed = new Set([...release.assets.map(asset => asset.name), 'SHA256SUMS', 'RELEASE-README.md', 'release.json']);
   for (const entry of readdirSync(directory)) {
+    // A detached GPG signature (publish, when signing is configured) belongs to one asset.
+    if (entry.endsWith('.asc') && release.assets.some(asset => `${asset.name}.asc` === entry)) continue;
     if (!allowed.has(entry)) throw new Error(`unexpected file in release output: ${entry}`);
   }
   const sums = new Map(readFileSync(join(directory, 'SHA256SUMS'), 'utf8').trim().split('\n').filter(Boolean)
@@ -430,13 +567,23 @@ export function verifyRelease(options = {}) {
       throw new Error(`RELEASE-README.md does not mention ${id}`);
     }
   }
+  const pending = [];
   for (const entry of release.platforms) {
     const target = platformById(entry.platform);
     if (target.tier === BUILD_ONLY && entry.runnable) throw new Error(`${entry.platform} is build-only but marked runnable`);
+    // A local dry run cannot reach the Windows and macOS runners: it reports what is still to be
+    // qualified there instead of failing on it.
+    const unqualified = target.tier === SUPPORTED && target.os !== 'linux' && !entry.qualification;
+    if (unqualified && options.local) {
+      pending.push(entry.platform);
+      continue;
+    }
     if (target.tier === SUPPORTED && !entry.runnable) throw new Error(`${entry.platform} is supported but not marked runnable`);
-    if (target.os === 'macos' && entry.assets.some(asset => /(^|\/)bin\/grail$|-compiler(\.s\.gz|\.build\.json)?$|\.dylib$/.test(asset.name))) {
+    if (unqualified) throw new Error(`${entry.platform} has no native qualification run recorded (release.mjs qualify)`);
+    if (target.tier === BUILD_ONLY && target.os === 'macos' && entry.assets.some(asset => /(^|\/)bin\/grail$|-compiler(\.s\.gz|\.build\.json)?$|\.dylib$/.test(asset.name))) {
       throw new Error(`${entry.platform} bundle must not contain a compiler or dylib`);
     }
+    if (entry.assets.some(asset => asset.name.endsWith('-compiler.o'))) throw new Error(`${entry.platform}: the unlinked compiler object is not a release asset`);
 
   }
   const result = {
@@ -446,6 +593,7 @@ export function verifyRelease(options = {}) {
     assets: release.assets.length,
     platforms: release.platforms.map(entry => ({ platform: entry.platform, tier: entry.tier, runnable: entry.runnable })),
     notCovered: release.notCovered.length,
+    pendingNativeQualification: pending,
   };
   console.log(JSON.stringify(result, null, 2));
   return result;
@@ -457,9 +605,10 @@ export function verifyRelease(options = {}) {
 export function smokeInstalledPackage(artifact, platformId, version) {
   const work = mkdtempSync(join(tmpdir(), 'grail-package-smoke-'));
   try {
-    const unpack = spawnSync('tar', ['-xzf', artifact, '-C', work], { encoding: 'utf8' });
+    // bsdtar (macOS, Windows) reads zip as well as tar.gz.
+    const unpack = spawnSync('tar', ['-xf', artifact, '-C', work], { encoding: 'utf8' });
     if (unpack.status !== 0) throw new Error(`${platformId}: cannot unpack ${basename(artifact)}: ${unpack.stderr}`);
-    const grail = join(work, `grail-${version}-${platformId}`, 'bin', 'grail');
+    const grail = join(work, `grail-${version}-${platformId}`, 'bin', `grail${platformById(platformId).executableSuffix}`);
     const program = join(work, 'hello.grl');
     writeFileSync(program, 'fn main() { println("package smoke ok"); }\n');
     const home = join(work, 'home');
@@ -485,7 +634,7 @@ export function dryRun(options = {}) {
     summaries.push(buildPlatform(platform.id, { version, out: join(base, platform.id) }));
   }
   const release = assembleRelease({ version, dir: base, out: join(base, 'upload') });
-  const verified = verifyRelease({ version, dir: join(base, 'upload') });
+  const verified = verifyRelease({ version, dir: join(base, 'upload'), local: true });
   console.log(`release: dry run complete for ${version}: ${release.assets.length} assets, ${summaries.length} targets, verification ${verified.ok ? 'passed' : 'failed'}`);
   console.log('release: execution suites are not run by dry-run; the tag workflow runs them on the release runners.');
   return { version, targets: summaries.map(summary => summary.platform), assets: release.assets.map(asset => asset.name), verified: verified.ok };
@@ -507,7 +656,11 @@ function run(argv) {
     console.log(`usage: bun tools/release.mjs <command> [options]
 
   version --tag vX.Y.Z           validate a release tag against VERSION
+  seed [--require-fresh]          report the seed; fail when it predates the compiler sources
   build --platform ID [--out DIR] build one target's release assets from the seed
+  link --platform ID --dir DIR    (macOS) link, sign and package the compiler object
+  repackage --platform ID --dir DIR [--signed]  rebuild the archive around a re-signed compiler
+  qualify --platform ID --dir DIR --evidence TEXT  record the native corpus run
   assemble --dir DIR [--out DIR]  merge built targets, write SHA256SUMS and the README
   verify --dir DIR                recompute checksums and check every published claim
   dry-run [--out DIR]             build every locally buildable target, assemble, verify
@@ -518,6 +671,28 @@ the checked-in compiler/bootstrap seed.`);
   }
   if (command === 'version') {
     console.log(tagVersion(options.tag ?? ''));
+    return EXIT.ok;
+  }
+  if (command === 'seed') {
+    const info = seedInfo();
+    console.log(JSON.stringify(info, null, 2));
+    if (options['require-fresh'] && !info.sourcesMatch) {
+      throw new Error(`the checked-in bootstrap seed predates the compiler sources (${info.changedSources.join(', ')}); reseed (bun tools/bootstrap.mjs update all, or tools/reseed.sh) before tagging`);
+    }
+    return EXIT.ok;
+  }
+  if (command === 'link') {
+    linkMacCompiler(options.platform ?? 'macos-aarch64', options);
+    return EXIT.ok;
+  }
+  if (command === 'repackage') {
+    if (!options.platform) throw new Error('repackage needs --platform ID');
+    repackageRelease(options.platform, options);
+    return EXIT.ok;
+  }
+  if (command === 'qualify') {
+    if (!options.platform) throw new Error('qualify needs --platform ID');
+    qualifyRelease(options.platform, options);
     return EXIT.ok;
   }
   if (command === 'build') {

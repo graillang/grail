@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { createArchive, listArchive } from './archive.mjs';
-import { BUILD_ONLY, artifactName, gitCommit, inspectBinary, platformById, root } from './platforms.mjs';
+import { artifactName, gitCommit, inspectBinary, platformById, root } from './platforms.mjs';
 import { sha256, writeChecksums } from './package.mjs';
 import { assembleObject as assembleWithCompiler, buildCompiler, command, compilerSources, useAssemblerOf } from './native.mjs';
 import { assemble as assembleCoff, inspectObject as inspectCoff } from './windows.mjs';
@@ -38,7 +38,7 @@ export function objectNotice(platform, version) {
 
 export function createObjectBundle({ platform, version, objects, assembly = [], stage0 = null, commit = gitCommit(), outDir, env = process.env }) {
   const target = platformById(platform);
-  if (target.tier !== BUILD_ONLY) throw new Error(`${target.id} is ${target.tier}; object bundles are build-only`);
+  if (target.os === 'linux') throw new Error(`${target.id} ships executables; object bundles are for Windows and macOS`);
   if (!target.objectFormat) throw new Error(`${target.id} has no object format`);
   if (!objects.length) throw new Error('object bundle needs at least one object');
   for (const entry of objects) {
@@ -165,7 +165,7 @@ export function inspectObject(platform, object) {
 
 export function buildObjectBundle({ platform, version, outDir, stage0 = null, commit = gitCommit(), env = process.env }) {
   const target = platformById(platform);
-  if (target.tier !== BUILD_ONLY) throw new Error(`${target.id} is ${target.tier}; only build-only targets produce object bundles`);
+  if (target.os === 'linux') throw new Error(`${target.id} ships executables; only Windows and macOS targets produce object bundles`);
   if (!target.compilerTarget || !target.objectFormat) throw new Error(`${target.id} has no object backend`);
   const compiler = stage0 ?? buildCompiler();
   const info = inspectBinary(compiler);

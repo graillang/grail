@@ -2,9 +2,9 @@
 //
 // A plan is always safe to print: environment values are shown as `$NAME`,
 // never resolved. `executeSigning` resolves them only when it runs a command.
-// Windows and macOS lanes are distribution scaffolding until their compiler
-// backends exist, so their plans report the backend blocker but still show the
-// exact commands a release job will run once the backend lands.
+// The release workflow runs these plans when the owner has configured the
+// credentials (docs/releases.md, "Signing"); without them every artifact ships
+// unsigned (macOS: ad-hoc signed) and the plan says so.
 import { spawnSync } from 'node:child_process';
 import { createProbe, platformById } from './platforms.mjs';
 

@@ -113,7 +113,7 @@ The macOS lanes compile with `--target macos-x86_64|macos-aarch64`, the
     `.debug_line` rows, `.debug_info` subprogram/variable DIEs and
     `grail debug lines|info` for Linux x86-64.
 
-`release-sign` is tag-only and environment-gated (`RELEASE_SIGNING=true`).
+Release signing happens in the tag workflow when `RELEASE_SIGNING=true` (docs/releases.md, "Signing").
 `.github/workflows/release.yml` is the tag-driven artifact pipeline described in
 [docs/releases.md](../releases.md): it builds every non-planned target from the
 checked-in bootstrap seed, runs the target-appropriate checks, and publishes one

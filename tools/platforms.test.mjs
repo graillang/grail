@@ -24,9 +24,9 @@ describe('platform matrix', () => {
     expect(new Set(PLATFORMS.map(p => p.id)).size).toBe(PLATFORMS.length);
   });
 
-  test('linux is runnable while Windows x86-64 and macOS are build-only object targets', () => {
+  test('the five tier-1 targets and RISC-V are runnable; Intel macOS is a build-only object target', () => {
     for (const platform of PLATFORMS) {
-      if (platform.os === 'linux') {
+      if (platform.id !== 'macos-x86_64') {
         expect(platform.tier).toBe(SUPPORTED);
         expect(platform.runnable).toBe(true);
         expect(platform.compilerTarget).toBeTruthy();
@@ -154,29 +154,31 @@ describe('toolchain detection', () => {
     expect(result.host).toBe(false);
   });
 
-  test('windows-x86_64 is buildable but explicitly non-runnable', () => {
+  test('windows-x86_64 is cross-buildable on Linux and runnable once qualified natively', () => {
     const tools = {
       clang: '/c/clang', 'lld-link': '/c/lld-link', 'llvm-ar': '/c/llvm-ar',
       'llvm-readobj': '/c/llvm-readobj', 'llvm-objdump': '/c/llvm-objdump',
     };
     const result = detectToolchain('windows-x86_64', { probe: fakeProbe({ tools, outputs: { clang: 'clang 18' }, env: {} }), host: 'linux-x86_64', env: {} });
-    expect(result).toMatchObject({ tier: BUILD_ONLY, backend: 'implemented', status: 'build-only', buildable: true, runnable: false });
+    expect(result).toMatchObject({ tier: SUPPORTED, backend: 'implemented', status: 'ready', buildable: true, runnable: true });
     expect(result.sdk.available).toBe(true);
-    expect(result.blocker).toMatch(/Static checks do not qualify execution/);
+    expect(result.blocker).toBeNull();
   });
 
-  test('macOS is buildable as objects but not runnable', () => {
+  test('macOS objects build on Linux; only Apple silicon is a runnable compiler', () => {
     const probe = fakeProbe({ tools: { clang: '/c/clang', 'llvm-objdump': '/c/llvm-objdump', 'llvm-nm': '/c/llvm-nm' }, env: {} });
     const mac = detectToolchain('macos-aarch64', { probe, host: 'linux-x86_64', env: {} });
-    expect(mac).toMatchObject({ status: 'build-only', buildable: true, backend: 'implemented', runnable: false });
+    expect(mac).toMatchObject({ status: 'ready', buildable: true, backend: 'implemented', runnable: true });
     expect(mac.sdk).toMatchObject({ name: 'Mach-O object toolchain', available: true });
-    expect(mac.blocker).toMatch(/object bundles/);
+    const intel = detectToolchain('macos-x86_64', { probe, host: 'linux-x86_64', env: {} });
+    expect(intel).toMatchObject({ status: 'build-only', buildable: true, runnable: false });
+    expect(intel.blocker).toMatch(/object bundles/);
   });
 
   test('Windows ARM64 uses the native COFF tools for cross-builds', () => {
     const tools = Object.fromEntries(platformById('windows-aarch64').requiredTools.map(name => [name, '/tools/' + name]));
     const arm = detectToolchain('windows-aarch64', { probe: fakeProbe({ tools }), host: 'linux-x86_64', env: {} });
-    expect(arm).toMatchObject({ status: 'build-only', buildable: true, backend: 'implemented', runnable: false });
+    expect(arm).toMatchObject({ status: 'ready', buildable: true, backend: 'implemented', runnable: true });
   });
 
   test('detects signing credentials by name without exposing values', () => {
@@ -205,8 +207,8 @@ describe('lanes and plan coverage', () => {
     }
     expect(required.some(lane => lane.target === 'linux-riscv64')).toBe(true);
     const windows = required.filter(lane => lane.target === 'windows-x86_64');
-    expect(windows).toHaveLength(1);
-    expect(windows[0]).toMatchObject({ id: 'cross-windows-x86_64', kind: 'cross', execution: 'static' });
+    expect(windows.map(lane => lane.id).sort()).toEqual(['cross-windows-x86_64', 'native-windows-x86_64']);
+    expect(windows.find(lane => lane.kind === 'cross')).toMatchObject({ execution: 'static' });
     for (const id of ['macos-aarch64', 'macos-x86_64']) {
       expect(required.find(entry => entry.target === id)).toMatchObject({ kind: 'cross', execution: 'static', required: true });
     }
@@ -224,7 +226,7 @@ describe('lanes and plan coverage', () => {
     expect(present).toMatchObject({ status: 'runnable', applicable: true, runner: '/q' });
   });
 
-  test('windows-x86_64 cross lane is static-only even when wine is present', () => {
+  test('windows-x86_64 cross lane is static-only even when wine is present: Windows runs qualify', () => {
     const lane = LANES.find(l => l.id === 'cross-windows-x86_64');
     const tools = {
       clang: '/c/clang', 'lld-link': '/c/lld-link', 'llvm-ar': '/c/llvm-ar',
@@ -232,7 +234,9 @@ describe('lanes and plan coverage', () => {
     };
     const result = laneStatus(lane, { probe: fakeProbe({ tools }), host: 'linux-x86_64', env: {} });
     expect(result).toMatchObject({ status: 'static-only', staticOnly: true, runnable: false, applicable: true, backend: 'implemented' });
-    expect(result.blocker).toMatch(/Static checks do not qualify execution/);
+    for (const id of ['windows-x86_64', 'windows-aarch64', 'macos-aarch64']) {
+      expect(LANES.find(entry => entry.id === `native-${id}`)).toMatchObject({ execution: 'native', required: true });
+    }
   });
 
   test('macOS object lanes are static-only and required', () => {
@@ -241,8 +245,8 @@ describe('lanes and plan coverage', () => {
       const lane = LANES.find(entry => entry.id === `cross-${id}`);
       const result = laneStatus(lane, { probe: fakeProbe({ tools }), host: 'linux-x86_64', env: {} });
       expect(result).toMatchObject({ status: 'static-only', staticOnly: true, runnable: false, applicable: true, required: true });
-      expect(result.blocker).toMatch(/object bundles/);
     }
+    expect(platformById('macos-x86_64').blocker).toMatch(/object bundles/);
   });
 
   test('the generated plan covers all platforms, lanes and artifact names', () => {
@@ -252,8 +256,8 @@ describe('lanes and plan coverage', () => {
     expect(plan.lanes.map(l => l.id)).toEqual(LANES.map(l => l.id));
     expect(plan.platforms.every(p => p.artifact.startsWith('grail-0.1.0-'))).toBe(true);
     expect(plan.platforms.find(p => p.id === 'linux-x86_64').detection.status).toBe('ready');
-    expect(plan.platforms.find(p => p.id === 'windows-x86_64')).toMatchObject({ tier: BUILD_ONLY, runnable: false });
+    expect(plan.platforms.find(p => p.id === 'windows-x86_64')).toMatchObject({ tier: SUPPORTED, runnable: true });
     expect(plan.lanes.find(l => l.id === 'cross-windows-x86_64').runnable).toBe(false);
-    expect(plan.platforms.find(p => p.id === 'macos-aarch64')).toMatchObject({ tier: BUILD_ONLY, runnable: false, objects: 'grail-0.1.0-macos-aarch64-objects.tar.gz' });
+    expect(plan.platforms.find(p => p.id === 'macos-x86_64')).toMatchObject({ tier: BUILD_ONLY, runnable: false, objects: 'grail-0.1.0-macos-x86_64-objects.tar.gz' });
   });
 });

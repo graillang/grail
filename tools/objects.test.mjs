@@ -104,7 +104,7 @@ describe('object bundle layout', () => {
       version: VERSION,
       objects: [{ name: 'grail.o', data: Buffer.from('x'), info: {} }],
       outDir: directory,
-    })).toThrow(/build-only/);
+    })).toThrow(/ships executables/);
     expect(() => createObjectBundle({
       platform: 'windows-x86_64',
       version: VERSION,
