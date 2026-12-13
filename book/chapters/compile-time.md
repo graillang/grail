@@ -17,6 +17,7 @@ is `@`.
   build error.
   A negative value folds as a signed one: `const DOWN: i32 = (-5).i32();`, `const STEP: i64 = -3 * 4;`,
   and comparisons order it below zero. A value outside the constant's type is a build error.
+  A `char` constant takes a character literal (`const REPLACEMENT: char = '\u{FFFD}';`).
 - `@assert(condition, "message")` is a compile error carrying the message when the condition is
   false. `size_of` and `align_of` describe the *target*: scalars, handles and C pointers, and
   `@c struct` types, whose C layout is fixed.
@@ -32,7 +33,7 @@ is `@`.
   while compiling as an `@f()` is. A record is a `static`, not a `const`: a constant is pasted into
   each use, and the refusal says which to write.
 
-Constant expressions use literals, other constants, `size_of`, `align_of`, `target.os`,
+Constant expressions use literals, other constants, integer limits (`u32::MAX`), `size_of`, `align_of`, `target.os`,
 `target.arch` and `target.pointer_bits`, with the usual operators; arithmetic is checked, so an
 overflow is a compile error rather than a wrapped value.
 

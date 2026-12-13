@@ -31484,6 +31484,11 @@ fn ct_operand<a>(c: &a mut C) -> CVal {
         mut module := module_copy(&mut c);
         mut name := ident(&mut c);
         if eat(&mut c, "::") {
+            limit := int_limit(&mut c, name, tok_text(&mut c, c.pos));
+            if limit.found != 0 {
+                advance(&mut c);
+                return ct_val(limit.value, limit.ty);
+            }
             module = resolve_mod_name(&mut c, name);
             name = ident(&mut c);
         } else if find_constant_direct(&mut c, module, name) == 0 {
@@ -33902,10 +33907,18 @@ fn constant_declaration<a>(c: &a mut C, pass: u64) {
                 c.pos = here;
                 fail(&mut c, "bool constant needs a bool value");
             }
+        } else if is_char(&mut c, ty) {
+            // An ASCII literal (`'\n'`) is a byte until a `char` context adopts it, as this one does.
+            quoted := tok_text(&mut c, here);
+            ascii_literal := (quoted.len() != 0) && (quoted[0] == 39) && ((v.ty == 0) || integer(&mut c, v.ty));
+            if !is_char(&mut c, v.ty) && !ascii_literal {
+                c.pos = here;
+                fail(&mut c, "char constant needs a char value");
+            }
         } else {
             if (ty != 0) && (ty_kind(&mut c, ty) != 18) {
                 c.pos = here;
-                fail(&mut c, "constants must be integer, float, bool or text");
+                fail(&mut c, "constants must be integer, float, bool, char or text");
             }
             // A typed integer (a conversion call's, `u8(200)`) is an integer value too; it must fit the
             // constant's type like a literal.
@@ -46033,6 +46046,46 @@ fn two_phase_order<a, b>(c: &a mut C, ranges: &b u64[]) -> u64[] {
         order.push(late[j]);
     }
     return order;
+}
+// `u8::MAX`, `i32::MIN`, `u64::BITS`: the limits of every integer width, as typed constants (BITS is
+// a u32, as in Rust). `found` is 0 for any other name.
+struct IntLimit {
+    found: u64,
+    value: u64,
+    ty: u64
+}
+fn int_limit<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> IntLimit {
+    code := int_name(m);
+    if (code == 0) || !(same(name, "MAX") || same(name, "MIN") || same(name, "BITS")) {
+        return IntLimit { found: 0, value: 0, ty: 0 };
+    }
+    ty := int_type_named(&mut c, code);
+    // Type 0 is the plain word, u64.
+    mut bits: u64 = 64;
+    mut signed := false;
+    if ty != 0 {
+        bits = ty_arg(&mut c, ty);
+        signed = ty_mode(&mut c, ty) != 0;
+    }
+    if same(name, "BITS") {
+        return IntLimit { found: 1, value: bits, ty: int_type(&mut c, 32, 0) };
+    }
+    mut top: u64 = 18446744073709551615;
+    if bits < 64 {
+        top = (1 << bits) - 1;
+    }
+    if signed {
+        half := top >> 1;
+        if same(name, "MAX") {
+            return IntLimit { found: 1, value: half, ty: ty };
+        }
+        // The two's-complement word of -(half + 1), sign-extended to 64 bits as a signed value is held.
+        return IntLimit { found: 1, value: 18446744073709551615 ^ half, ty: ty };
+    }
+    if same(name, "MAX") {
+        return IntLimit { found: 1, value: top, ty: ty };
+    }
+    return IntLimit { found: 1, value: 0, ty: ty };
 }
 // The module of the inherent impl that gives the scalar type spelled `m` (`f64`, `u32`, `char`,
 // `bool`) the function `name`, or empty: `f64::from_bits(b)` names a type, not a module.
@@ -63154,6 +63207,10 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
             return record(&mut c, r - 1, NO_TYPE);
         }
         if !(is(&mut c, "(") || is(&mut c, "<")) {
+            limit := int_limit(&mut c, qmod, second);
+            if limit.found != 0 {
+                return val(imm(&mut c, limit.value), limit.ty);
+            }
             function := find_func(&mut c, qmod, second);
             if function != 0 {
                 return function_value(&mut c, function - 1);

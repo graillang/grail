@@ -60,6 +60,7 @@ For a particular width or for negative numbers, use `u8`, `u16`, `u32`, `i8`, `i
 
 {{example:integers}}
 
+Each integer type names its limits: `u8::MAX`, `i64::MIN`, and `u32::BITS` (the width, a `u32`).
 A suffix such as `200u8` or `-12i32` fixes a literal's type, and an unsuffixed literal next to a sized
 value takes that value's type, checked to fit. Nothing converts implicitly: `small.u16()` converts and
 stops the program if the value does not fit, `300.wrap_u8()` deliberately keeps the low bits, and

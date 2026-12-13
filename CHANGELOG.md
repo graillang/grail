@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Integer limits and char constants:** `u8::MAX` … `u64::MAX`, `i8::MIN` … `i64::MAX` and `T::BITS` name every width's limits, including in constant expressions. `const C: char = '\u{FFFD}';` is accepted.
+
 - **Faster integer code:** shifts of `u8`, `u16`, `u32` and signed integers and `i64` multiplication are inline instead of runtime calls (a `u32` xorshift step: 539 → 12 instructions in release). `checked_add`, `checked_sub` and `checked_mul` are compiler built-ins on every width, and `x.checked_mul(10)?` exits on the overflow branch without building an optional. Expressions over named constants and value parameters (`N - 1`, `K / 1000`) are folded; one that would overflow still traps where it is written. Numbers in [docs/design/performance-1.0.md](docs/design/performance-1.0.md).
 
 - **Compatibility lines:** A graph may hold one version per package name and compatibility line (`1.x`, `0.3.x`, `0.0.5`). `aaa` on `log ^1` and `bbb` on `log ^2` build together, each seeing its own line. Registry requirements must stay within one line: `*` and `>=1.0` are refused, and `grail add NAME` writes a caret on the newest version.
