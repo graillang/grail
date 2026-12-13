@@ -39596,6 +39596,14 @@ fn value_bytes<a>(c: &a mut C, ty0: u64) -> u64 {
     return bytes;
 }
 // The offsets table of a record that holds plain records inline, worked out once per type.
+fn uninit_storage<a>(c: &a mut C, alias: u64) -> bool {
+    ty := base_type(&mut c, alias);
+    if ty_kind(&mut c, ty) != 8 {
+        return false;
+    }
+    d := ty_arg(&mut c, ty);
+    return same(c.decls[d].name, "Uninit") && same(c.decls[d].module, "mem");
+}
 fn field_layout<a>(c: &a mut C, alias: u64) -> u64 {
     ty := base_type(&mut c, closure_record(&mut c, alias));
     while c.layout_offsets.len() <= ty {
@@ -39626,6 +39634,17 @@ fn field_layout<a>(c: &a mut C, alias: u64) -> u64 {
             table.push(at * 2);
         }
         at = at + member_bytes(&mut c, ft);
+    }
+    // Uninit<T> reserves the space a direct pointer to T needs, rounded to a
+    // whole slot. It has no T field: merely owning the storage never drops T.
+    if uninit_storage(&mut c, ty) {
+        args := type_args(&mut c, ty);
+        if args.len() == 1 {
+            stride := ptr_stride(&mut c, args[0]);
+            if at < stride {
+                at = round_up(stride, 8);
+            }
+        }
     }
     if live_word(&mut c, ty) && (align < 8) {
         align = 8;
@@ -42531,6 +42550,11 @@ fn infer_type<a, b>(c: &a mut C, formal: u64, actual: u64, map: &b mut u64[]) {
         infer_type(&mut c, arg, ty_arg(&mut c, actual), &mut map);
         largs := type_args(&mut c, formal);
         if largs.len() == 1 {
+            if array_parametric(&mut c, actual) {
+                actual_args := type_args(&mut c, actual);
+                infer_type(&mut c, largs[0], actual_args[0], &mut map);
+                return;
+            }
             length := intern(&mut c, 31, ty_mode(&mut c, actual));
             l := largs[0];
             if (ty_kind(&mut c, l) == 9) && (ty_arg(&mut c, l) < map.len()) && (map[ty_arg(&mut c, l)] != NO_TYPE) {
@@ -43375,7 +43399,7 @@ fn array_literal<a>(c: &a mut C, ty: u64) -> Val {
         v = adopt_value(&mut c, v, estart, c.pos, elem);
         require_type(&mut c, v.ty, elem);
         if (count == 0) && is(&mut c, ";") {
-            if needs_drop(&mut c, elem) {
+            if needs_drop(&mut c, elem) && !uninit_storage(&mut c, elem) {
                 fail(
                     &mut c,
                     "a repeated element must be a plain value: `[x; N]` writes N byte copies of one value, so an element that holds storage (a record, a string, a vector) would be shared by every element and dropped once per element; give the elements (`[a, b, c]`) or fill the array in a loop"

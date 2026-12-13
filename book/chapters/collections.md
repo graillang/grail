@@ -47,6 +47,11 @@ vector intact on failure. `push_within(item)` never grows the buffer. It returns
 `vecs::Full<T>!()` with the original `value` in the error when there is no room. For
 example, `v.push_within(item)!` insists the capacity you set aside is enough.
 
+`mem::Bounded<T, N>` holds up to `N` values inline, with no heap block. `push` returns
+`vecs::Full<T>!()` with the value when all `N` slots are full, and `pop` returns `T?`. Only the
+first `len()` slots are initialized. `clear` and dropping release those values, last first. Each
+slot is a `mem::Uninit<T>`: storage the size of `T` that never drops a `T` itself.
+
 A vector's operations are its own methods, with no `use` line: `vecs`, where the generic ones live,
 is linked by a program file that calls one (text's `split`, `trim`, `lines` and `join` come from
 `strings` the same way). A file that declares `module name;` writes `use vecs;` itself. They are `map`,

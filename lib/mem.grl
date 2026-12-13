@@ -1,0 +1,87 @@
+// Uninitialized storage and fixed-capacity inline vectors.
+module mem;
+use vecs;
+
+// Room for one `T` that holds no value of its own: dropping an `Uninit<T>` never drops a `T`.
+// The compiler sizes it to `T`'s layout, so an array of them is inline storage.
+pub struct Uninit<T> {
+    word: u64
+}
+
+impl<T> Uninit<T> {
+    pub fn new() -> Uninit<T> {
+        return Uninit<T> { word: 0 };
+    }
+
+    // Moves `value` in without dropping anything that was there.
+    pub fn write(&mut self, value: T) {
+        unsafe {
+            self.mut_ptr().cast(T).write(value);
+        }
+    }
+
+    // Takes the value out. The slot must hold one written by `write` and not yet taken.
+    fn assume_init(&mut self) -> T {
+        unsafe {
+            return self.mut_ptr().cast(T).read();
+        }
+    }
+}
+
+// Up to `N` values stored inline, with no heap allocation. Only the first `len()` slots hold
+// values, and only those are dropped.
+@move
+pub struct Bounded<T, @N: u64> {
+    used: u64,
+    items: [N]Uninit<T>
+}
+
+impl<T, @N: u64> Bounded<T, N> {
+    pub fn new() -> Bounded<T, N> {
+        return Bounded<T, N> { used: 0, items: [Uninit<T>::new(); N] };
+    }
+
+    pub fn len(&self) -> u64 {
+        return self.used;
+    }
+
+    pub fn capacity(&self) -> u64 {
+        return N;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.used == 0;
+    }
+
+    // Hands `value` back in `Full` when all `N` slots are in use.
+    pub fn push(&mut self, value: T) -> vecs::Full<T>!() {
+        if self.used == N {
+            return vecs::Full<T> { value: value };
+        }
+        (&mut self.items[self.used]).write(value);
+        self.used += 1;
+        return ();
+    }
+
+    pub fn pop(&mut self) -> T? {
+        if self.used == 0 {
+            return None;
+        }
+        self.used -= 1;
+        return Some((&mut self.items[self.used]).assume_init());
+    }
+
+    // Drops the values last first.
+    pub fn clear(&mut self) {
+        while self.used != 0 {
+            self.used -= 1;
+            v := (&mut self.items[self.used]).assume_init();
+        }
+    }
+}
+
+impl<T, @N: u64> Drop for Bounded<T, N> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
