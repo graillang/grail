@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Enum nodes (V17):** a recursive enum, or one with its own `Drop`, now stores a record payload in the same heap block as its tag: one allocation per node instead of two (about 15% fewer instructions building, walking and dropping a tree).
+
 - **Deep destruction (V09):** dropping a chain through a value's last owned field, an option or a vector's last element runs in a loop with constant stack, so a 1,000,000-node list no longer overflows the stack. User `drop` order is unchanged.
 
 - **Book (V12):** the text chapter no longer claims a string literal never allocates: binding one or calling a method on it copies it to the heap, which `@no_alloc` refuses.

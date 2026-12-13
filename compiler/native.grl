@@ -20016,14 +20016,14 @@ fn some_expr<a>(c: &a mut C, expected: u64) -> Val {
     source := place_of(&mut c, v.t);
     tag := imm(&mut c, 0);
     mut payload := v.t;
-    if framed(&mut c, v.ty) && !framed(&mut c, opt) {
+    if framed(&mut c, v.ty) && !framed(&mut c, opt) && !boxed_inline(&mut c, opt, v.ty) {
         payload = frame_box(&mut c, v.t, v.ty);
     }
     mut slot := 0;
     if framed(&mut c, opt) {
         slot = enum_frame(&mut c, tag, payload, opt, v.ty);
     } else {
-        slot = invoke(&mut c, "rt_enum", two(tag, payload));
+        slot = boxed_enum(&mut c, tag, payload, opt, v.ty);
     }
     own(&mut c, slot, opt);
     dest := place_of(&mut c, slot);
@@ -20224,14 +20224,14 @@ fn wrap_infer_ok<a>(c: &a mut C, v: Val, expected: u64) -> Val {
     source := place_of(&mut c, v.t);
     tag := imm(&mut c, 0);
     mut payload := v.t;
-    if framed(&mut c, v.ty) && !framed(&mut c, expected) {
+    if framed(&mut c, v.ty) && !framed(&mut c, expected) && !boxed_inline(&mut c, expected, v.ty) {
         payload = frame_box(&mut c, v.t, v.ty);
     }
     mut slot := 0;
     if framed(&mut c, expected) {
         slot = enum_frame(&mut c, tag, payload, expected, v.ty);
     } else {
-        slot = invoke(&mut c, "rt_enum", two(tag, payload));
+        slot = boxed_enum(&mut c, tag, payload, expected, v.ty);
     }
     own(&mut c, slot, expected);
     dest := place_of(&mut c, slot);
@@ -20247,7 +20247,7 @@ fn wrap_infer_err<a>(c: &a mut C, aev: Val, expected: u64) -> Val {
     if framed(&mut c, expected) {
         slot = enum_frame(&mut c, tag, aev.t, expected, aev.ty);
     } else {
-        slot = invoke(&mut c, "rt_enum", two(tag, aev.t));
+        slot = boxed_enum(&mut c, tag, aev.t, expected, aev.ty);
     }
     own(&mut c, slot, expected);
     move_out(&mut c, aev);
@@ -39844,11 +39844,54 @@ fn inline_enum<a>(c: &a mut C, ty: u64) -> bool {
 // block is freed.
 fn enum_from_block<a>(c: &a mut C, block: u64, ty: u64) -> u64 {
     if !framed(&mut c, ty) {
+        if boxed_inline_any(&mut c, ty) {
+            return block_inline(&mut c, block, ty);
+        }
         return block;
     }
     ety := base_type(&mut c, ty);
-    words := enum_words(&mut c, ety);
-    n := frame_alloc(&mut c, words);
+    n := frame_alloc(&mut c, enum_words(&mut c, ety));
+    block_into_frame(&mut c, block, ety, n);
+    return n;
+}
+// A runtime-built block {tag, payload word} of the boxed enum `ty` in its own layout: a payload the
+// type holds inline is copied out of its box into a new block, and both old blocks are freed.
+fn block_inline<a>(c: &a mut C, block: u64, ty: u64) -> u64 {
+    ety := base_type(&mut c, ty);
+    result := imm(&mut c, 0);
+    get(&mut c, block, "%rax");
+    o(&mut c, "movq %rax,");
+    stack_slot(&mut c, result);
+    c.out.push(10);
+    count := c.decls[ty_arg(&mut c, ety)].count;
+    done := label(&mut c);
+    for j in count {
+        pj := field_type(&mut c, ety, j);
+        if boxed_inline(&mut c, ety, pj) {
+            next := label(&mut c);
+            get(&mut c, block, "%rax");
+            o(&mut c, "cmpq $");
+            on(&mut c, j);
+            o(&mut c, ",(%rax)\n");
+            jump(&mut c, "jne", next);
+            boxw := word_load(&mut c, block, 1, 0);
+            n := invoke(&mut c, "rt_enum_inline", three(imm(&mut c, j), boxw, imm(&mut c, value_bytes(&mut c, base_type(&mut c, pj)))));
+            invoke(&mut c, "rt_free", one(boxw));
+            invoke(&mut c, "rt_free", one(block));
+            get(&mut c, n, "%rax");
+            o(&mut c, "movq %rax,");
+            stack_slot(&mut c, result);
+            c.out.push(10);
+            jump(&mut c, "jmp", done);
+            mark(&mut c, next);
+        }
+    }
+    mark(&mut c, done);
+    return result;
+}
+// The block {tag, payload word} as the small enum `ety`'s frame words at `n`: a record payload,
+// which the block holds as a box of its own, is copied in and that box freed; the block is freed.
+fn block_into_frame<a>(c: &a mut C, block: u64, ety: u64, n: u64) {
     get(&mut c, block, "%rcx");
     get(&mut c, n, "%rdx");
     o(&mut c, "movq (%rcx),%rax\nmovq %rax,(%rdx)\nmovq 8(%rcx),%rax\nmovq %rax,8(%rdx)\n");
@@ -39878,7 +39921,7 @@ fn enum_from_block<a>(c: &a mut C, block: u64, ty: u64) -> u64 {
     }
     mark(&mut c, done);
     invoke(&mut c, "rt_free", one(block));
-    return n;
+    return;
 }
 // The words of a small enum: the tag, then the largest payload.
 fn enum_words<a>(c: &a mut C, ty: u64) -> u64 {
@@ -39896,10 +39939,57 @@ fn enum_words<a>(c: &a mut C, ty: u64) -> u64 {
     }
     return 1 + most;
 }
+// One heap block per boxed enum value (V17): a boxed enum (recursive, or with a `Drop` of its own)
+// holds a record or array payload inline after the tag, {tag, payload bytes}, as a small enum does
+// in the frame, instead of in a second box. Word payloads stay one word.
+fn boxed_inline<a>(c: &a mut C, ety: u64, pty: u64) -> bool {
+    if (c.raw != 0) || (pty == 0) || (pty == 1) || (pty == NO_TYPE) {
+        return false;
+    }
+    e := base_type(&mut c, ety);
+    if (ty_kind(&mut c, e) != 8) || inline_enum(&mut c, e) {
+        return false;
+    }
+    d := ty_arg(&mut c, e);
+    if (c.decls[d].is_enum == 0) || (c.decls[d].repr != NO_TYPE) {
+        return false;
+    }
+    return framed(&mut c, base_type(&mut c, pty));
+}
+// Whether some variant of the boxed enum `ety` holds its payload inline.
+fn boxed_inline_any<a>(c: &a mut C, ety: u64) -> bool {
+    e := base_type(&mut c, ety);
+    if ty_kind(&mut c, e) != 8 {
+        return false;
+    }
+    count := c.decls[ty_arg(&mut c, e)].count;
+    for j in count {
+        if boxed_inline(&mut c, e, field_type(&mut c, e, j)) {
+            return true;
+        }
+    }
+    return false;
+}
+// A boxed enum value: the tag and the payload in one block. `payload` is the payload's frame words
+// when the variant holds it inline, otherwise its word.
+fn boxed_enum<a>(c: &a mut C, tag: u64, payload: u64, ety: u64, pty: u64) -> u64 {
+    if boxed_inline(&mut c, ety, pty) {
+        bytes := imm(&mut c, value_bytes(&mut c, base_type(&mut c, pty)));
+        return invoke(&mut c, "rt_enum_inline", three(tag, payload, bytes));
+    }
+    return invoke(&mut c, "rt_enum", two(tag, payload));
+}
 // The payload of the enum at `xt` (of type `ety`) whose variant's payload type is `pty`: a plain
 // payload of a small enum is its words inline at word 1, so the value is their address (an interior
 // value: owning it copies it out); any other payload is the word there.
 fn payload_load<a>(c: &a mut C, xt: u64, ety: u64, pty: u64) -> u64 {
+    if boxed_inline(&mut c, ety, pty) {
+        // The block is freed once the payload is taken: the words are copied to the frame first.
+        get(&mut c, xt, "%rax");
+        o(&mut c, "leaq 8(%rax),%rax\n");
+        at := save(&mut c);
+        return frame_copy(&mut c, at, pty);
+    }
     if inline_payload(&mut c, ety, pty) {
         get(&mut c, xt, "%rax");
         o(&mut c, "leaq 8(%rax),%rax\n");
@@ -39915,7 +40005,7 @@ fn payload_ref_word<a>(c: &a mut C, xt: u64, ety: u64, pty: u64) -> u64 {
     return rec_load(&mut c, xt, 1, 1);
 }
 fn payload_reference<a>(c: &a mut C, at: u64, ety: u64, pty: u64) -> u64 {
-    if inline_payload(&mut c, ety, pty) {
+    if inline_payload(&mut c, ety, pty) || boxed_inline(&mut c, ety, pty) {
         return at;
     }
     return word_reference(&mut c, at, pty);
@@ -40141,9 +40231,10 @@ fn retag_enum<a>(c: &a mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
     small := framed(&mut c, from);
     if !framed(&mut c, ty) {
         if small {
-            // Into a boxed enum: a plain payload becomes a box of its own, chosen by the source's
-            // variant at run time; a word payload is the word.
+            // Into a boxed enum: a plain payload is copied into the new block (or becomes a box of
+            // its own), chosen by the source's variant at run time; a word payload is the word.
             payload := word_load(&mut c, xt, 1, 0);
+            result := imm(&mut c, 0);
             src := base_type(&mut c, from);
             d := ty_arg(&mut c, src);
             count := c.decls[d].count;
@@ -40160,17 +40251,64 @@ fn retag_enum<a>(c: &a mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
                     get(&mut c, xt, "%rax");
                     o(&mut c, "leaq 8(%rax),%rax\n");
                     at := save(&mut c);
-                    boxed := frame_box(&mut c, at, pj);
-                    get(&mut c, boxed, "%rax");
+                    mut made := 0;
+                    if boxed_inline(&mut c, ty, pj) {
+                        made = boxed_enum(&mut c, tag, at, ty, pj);
+                    } else {
+                        boxed := frame_box(&mut c, at, pj);
+                        made = invoke(&mut c, "rt_enum", two(tag, boxed));
+                    }
+                    get(&mut c, made, "%rax");
                     o(&mut c, "movq %rax,");
-                    stack_slot(&mut c, payload);
+                    stack_slot(&mut c, result);
                     c.out.push(10);
                     jump(&mut c, "jmp", done);
                     mark(&mut c, next);
                 }
             }
+            plain := invoke(&mut c, "rt_enum", two(tag, payload));
+            get(&mut c, plain, "%rax");
+            o(&mut c, "movq %rax,");
+            stack_slot(&mut c, result);
+            c.out.push(10);
             mark(&mut c, done);
-            return invoke(&mut c, "rt_enum", two(tag, payload));
+            return result;
+        }
+        if boxed_inline_any(&mut c, from) {
+            // A payload held inline is copied into the new block: blocks differ in size by variant.
+            result := imm(&mut c, 0);
+            src := base_type(&mut c, from);
+            count := c.decls[ty_arg(&mut c, src)].count;
+            done := label(&mut c);
+            for j in count {
+                pj := field_type(&mut c, src, j);
+                if boxed_inline(&mut c, src, pj) {
+                    next := label(&mut c);
+                    get(&mut c, xt, "%rax");
+                    o(&mut c, "cmpq $");
+                    on(&mut c, j);
+                    o(&mut c, ",(%rax)\n");
+                    jump(&mut c, "jne", next);
+                    get(&mut c, xt, "%rax");
+                    o(&mut c, "leaq 8(%rax),%rax\n");
+                    at := save(&mut c);
+                    made := boxed_enum(&mut c, tag, at, ty, pj);
+                    invoke(&mut c, "rt_free", one(xt));
+                    get(&mut c, made, "%rax");
+                    o(&mut c, "movq %rax,");
+                    stack_slot(&mut c, result);
+                    c.out.push(10);
+                    jump(&mut c, "jmp", done);
+                    mark(&mut c, next);
+                }
+            }
+            plain := invoke(&mut c, "rt_enum_retag", two(xt, tag));
+            get(&mut c, plain, "%rax");
+            o(&mut c, "movq %rax,");
+            stack_slot(&mut c, result);
+            c.out.push(10);
+            mark(&mut c, done);
+            return result;
         }
         return invoke(&mut c, "rt_enum_retag", two(xt, tag));
     }
@@ -40199,8 +40337,45 @@ fn retag_enum<a>(c: &a mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
         o(&mut c, "movq %rax,(%rcx)\n");
         return n;
     }
+    ety := base_type(&mut c, ty);
+    n := frame_alloc(&mut c, enum_words(&mut c, ety));
+    if boxed_inline_any(&mut c, from) {
+        // A payload the source holds inline goes straight into the frame words.
+        src := base_type(&mut c, from);
+        count := c.decls[ty_arg(&mut c, src)].count;
+        done := label(&mut c);
+        for j in count {
+            pj := field_type(&mut c, src, j);
+            if boxed_inline(&mut c, src, pj) {
+                next := label(&mut c);
+                get(&mut c, xt, "%rax");
+                o(&mut c, "cmpq $");
+                on(&mut c, j);
+                o(&mut c, ",(%rax)\n");
+                jump(&mut c, "jne", next);
+                get(&mut c, n, "%rax");
+                o(&mut c, "leaq 8(%rax),%rax\n");
+                at := save(&mut c);
+                get(&mut c, xt, "%rax");
+                o(&mut c, "leaq 8(%rax),%rax\n");
+                from_at := save(&mut c);
+                invoke(&mut c, "rt_copy_bytes", three(at, from_at, imm(&mut c, value_bytes(&mut c, base_type(&mut c, pj)))));
+                get(&mut c, tag, "%rax");
+                get(&mut c, n, "%rcx");
+                o(&mut c, "movq %rax,(%rcx)\n");
+                invoke(&mut c, "rt_free", one(xt));
+                jump(&mut c, "jmp", done);
+                mark(&mut c, next);
+            }
+        }
+        retagged := invoke(&mut c, "rt_enum_retag", two(xt, tag));
+        block_into_frame(&mut c, retagged, ety, n);
+        mark(&mut c, done);
+        return n;
+    }
     retagged := invoke(&mut c, "rt_enum_retag", two(xt, tag));
-    return enum_from_block(&mut c, retagged, ty);
+    block_into_frame(&mut c, retagged, ety, n);
+    return n;
 }
 fn free_enum_shell<a>(c: &a mut C, xt: u64, ty: u64) {
     if !framed(&mut c, ty) {
@@ -44669,7 +44844,7 @@ fn variant<a, b>(c: &a mut C, d: u64, name: &b [u8], explicit: u64) -> Val {
     mut pty := 1;
     if has != 0 {
         pty = field_type(&mut c, ty, k);
-        if framed(&mut c, pty) && !framed(&mut c, ty) {
+        if framed(&mut c, pty) && !framed(&mut c, ty) && !boxed_inline(&mut c, ty, pty) {
             payload = frame_box(&mut c, payload, pty);
         }
     }
@@ -44679,7 +44854,7 @@ fn variant<a, b>(c: &a mut C, d: u64, name: &b [u8], explicit: u64) -> Val {
     } else if (has == 0) && (c.raw == 0) {
         n = static_unit_variant(&mut c, k);
     } else {
-        n = invoke(&mut c, "rt_enum", two(tag, payload));
+        n = boxed_enum(&mut c, tag, payload, ty, pty);
     }
     own(&mut c, n, ty);
     root := place_of(&mut c, n);
@@ -52979,14 +53154,14 @@ fn adopt_value<a>(c: &a mut C, initial: Val, start: u64, end: u64, expected: u64
             source := place_of(&mut c, v.t);
             tag := imm(&mut c, success_variant(&mut c, od));
             mut payload := v.t;
-            if framed(&mut c, v.ty) && !framed(&mut c, expected) {
+            if framed(&mut c, v.ty) && !framed(&mut c, expected) && !boxed_inline(&mut c, expected, v.ty) {
                 payload = frame_box(&mut c, v.t, v.ty);
             }
             mut slot := 0;
             if framed(&mut c, expected) {
                 slot = enum_frame(&mut c, tag, payload, expected, v.ty);
             } else {
-                slot = invoke(&mut c, "rt_enum", two(tag, payload));
+                slot = boxed_enum(&mut c, tag, payload, expected, v.ty);
             }
             own(&mut c, slot, expected);
             dest := place_of(&mut c, slot);
@@ -53142,7 +53317,7 @@ fn adopt_value<a>(c: &a mut C, initial: Val, start: u64, end: u64, expected: u64
             source := place_of(&mut c, v.t);
             tag := imm(&mut c, which);
             mut payload := v.t;
-            if framed(&mut c, v.ty) && !framed(&mut c, expected) {
+            if framed(&mut c, v.ty) && !framed(&mut c, expected) && !boxed_inline(&mut c, expected, v.ty) {
                 // An enum is a holder: the record it carries is its box.
                 payload = frame_box(&mut c, v.t, v.ty);
             }
@@ -53150,7 +53325,7 @@ fn adopt_value<a>(c: &a mut C, initial: Val, start: u64, end: u64, expected: u64
             if framed(&mut c, expected) {
                 slot = enum_frame(&mut c, tag, payload, expected, v.ty);
             } else {
-                slot = invoke(&mut c, "rt_enum", two(tag, payload));
+                slot = boxed_enum(&mut c, tag, payload, expected, v.ty);
             }
             own(&mut c, slot, expected);
             dest := place_of(&mut c, slot);
@@ -60602,7 +60777,14 @@ fn pop_option<a>(c: &a mut C, had: u64, element: u64, ty: u64) -> Val {
     mut args := two(had, element);
     args.push(imm(&mut c, some));
     args.push(imm(&mut c, 1 - some));
-    slot := invoke(&mut c, "rt_pop_option", args);
+    mut slot := 0;
+    if boxed_inline(&mut c, opt, ty) {
+        // The element came out of an inline vector as a box: its words go into the option's block.
+        args.push(imm(&mut c, value_bytes(&mut c, base_type(&mut c, ty))));
+        slot = invoke(&mut c, "rt_pop_option_inline", args);
+    } else {
+        slot = invoke(&mut c, "rt_pop_option", args);
+    }
     own(&mut c, slot, opt);
     return val(slot, opt);
 }
@@ -62596,14 +62778,14 @@ fn propagate_inferred_result<a>(c: &a mut C, x: Val, unwrap: u64) -> Val {
             unpacked := unbox_error(&mut c, ae, fj);
             tag := imm(&mut c, j);
             mut payload := unpacked.t;
-            if framed(&mut c, fj) && !framed(&mut c, result) {
+            if framed(&mut c, fj) && !framed(&mut c, result) && !boxed_inline(&mut c, result, fj) {
                 payload = frame_box(&mut c, unpacked.t, fj);
             }
             mut out := 0;
             if framed(&mut c, result) {
                 out = enum_frame(&mut c, tag, payload, result, fj);
             } else {
-                out = invoke(&mut c, "rt_enum", two(tag, payload));
+                out = boxed_enum(&mut c, tag, payload, result, fj);
             }
             move_out(&mut c, unpacked);
             own(&mut c, out, result);
@@ -72911,13 +73093,30 @@ fn emit_drops<a>(c: &a mut C) {
                         // payload, a closure's capture), is a box that is freed with its holder.
                         if needs_drop(&mut c, t) || (framed(&mut c, t) && ((is_enum != 0) || !inline_field(&mut c, ty, i))) {
                             if is_enum != 0 {
+                                inline_held := boxed_inline(&mut c, ty, t);
+                                if inline_held && !frame_drops(&mut c, t) {
+                                    // Plain words in the block: freeing the block is all.
+                                    continue;
+                                }
                                 skip := label(&mut c);
                                 o(&mut c, "cmpq $");
                                 on(&mut c, i);
                                 o(&mut c, ",(%r12)\n");
                                 jump(&mut c, "jne", skip);
-                                next := holder_step(&mut c, t);
-                                if next.len() != 0 {
+                                mut next := u8[];
+                                if !inline_held {
+                                    next = holder_step(&mut c, t);
+                                }
+                                if inline_held {
+                                    // The payload is dropped in place, by its step, before the block
+                                    // is freed; what the step hands back is handed on.
+                                    o(&mut c, "leaq 8(%r12),%rdi\n");
+                                    call_out(&mut c, drop_step_symbol(drop_in_place_ref(&mut c, t)));
+                                    o(&mut c, "movq %rax,%r13\nsubq $16,%rsp\nmovq %rdx,(%rsp)\nmovq %r12,%rdi\n");
+                                    call_out(&mut c, "rt_free");
+                                    o(&mut c, "movq (%rsp),%rdx\nmovq %r13,%rax\naddq $16,%rsp\n");
+                                    jump(&mut c, "jmp", tail);
+                                } else if next.len() != 0 {
                                     o(&mut c, "movq 8(%r12),%r13\nmovq %r12,%rdi\n");
                                     call_out(&mut c, "rt_free");
                                     o(&mut c, "movq %r13,%rdx\nleaq ");

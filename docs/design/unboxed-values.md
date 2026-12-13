@@ -636,8 +636,9 @@ vector on panic paths. Acceptance: allocator-balance corpus, `impl Drop` order c
   reached leak with the frame, and the end-of-main leak check reports it instead of aborting - the
   documented cost of task-failure-containment.md, as Rust's panic in drop. Case:
   `stage4-failure-in-drop-is-contained`.
-- *Raw pointers* keep main's box in the pointer's word for a framed pointee (cc1cea0): `write`
-  boxes, `read` takes the box apart, `as_ref` is the word's content.
+- *Raw pointers* address a framed pointee's own bytes (S17): `read` copies them out, `write` copies
+  them in, `add` steps by the layout size. Library storage that keeps one value per word (rc,
+  sync, chan, thread) uses `slot_read`/`slot_write`/`slot_ref`/`slot_mut`, which box as before.
 - *Measured* (`check syn1000`, each compiler built by itself, base 7a43b29): record boxes
   (`rt_rec`) 404 k -> 70.6 k, all allocations 5.45 M -> 5.24 M, peak RSS 53.4 -> 41.2 MB,
   instructions 8.45 G -> 8.65 G (+2.4%: word copies on moves, which 3d's copies in registers should
@@ -651,6 +652,20 @@ vector on panic paths. Acceptance: allocator-balance corpus, `impl Drop` order c
 edges. Files: native.grl (constructors, `match`, `?`/`!`, retag in place), runtime.grl
 (`rt_pop_option`, `rt_enum*` deleted), interface writer. Acceptance: recursive-type cases, `match`
 corpus, fixed point.
+
+*Boxed enums, one block each* (V17, foundations44 allocation study). An enum that stays boxed
+(recursive, or with a `Drop` of its own) holds a framed payload inline after its tag: the block is
+{tag, payload bytes}, sized per variant (`boxed_inline`, `rt_enum_inline`). Moving the payload out
+copies its words to the frame before the block is freed; a reference to it is its address in the
+block; the drop helper drops it in place. Runtime-built blocks ({tag, payload box}: task outcomes,
+`pop` of a flat vector) are converted where they enter (`block_inline`, `rt_pop_option_inline`).
+A 65,536-node tree build, sum and drop: 23.8 M -> 20.2 M instructions, one allocation per node
+instead of two.
+
+*Drop steps* (V09). Each `.D`/`.P` helper is a loop over step functions `.S`/`.Q` that return
+(rax = the next step, rdx = its argument): the last owned word of a record, an enum's payload, an
+option's value and a vector's last element are handed back instead of dropped by a nested call, so
+an owner chain of any length is destroyed on a constant stack, in the same order.
 
 **Stage 6 - vector and string headers inline.** Every runtime function that returns a vector takes
 a destination instead. Removes the 40 %. Risk: breadth of runtime.grl; literals' static headers.
