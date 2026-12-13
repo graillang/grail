@@ -1,8 +1,8 @@
 # The checking interpreter
 
-Status: **stage 1 and stage 2a implemented** (the core, heap checks, pointer provenance,
-`grail run --check`, `grail test --check`, the corpus sweep). Leases (stage 2b) and tasks (stage 3)
-are the next steps; see [Stages](#stages).
+Status: **stages 1 and 2 implemented** (the core, heap checks, pointer provenance, leases for the
+references made from pointers, `grail run --check`, `grail test --check`, the corpus sweep). Tasks
+(stage 3) are next; see [Stages](#stages).
 
 `grail run --check FILE.grl` and `grail test --check` run a program in an interpreter instead of
 building it. The interpreter executes the program's **checked typed IR**: the word-machine stream
@@ -51,6 +51,19 @@ constants, the statement table a failure report reads) and hands it to `compiler
    the allocator's usable size (a vector fills its block's capacity without growing), except for a
    block the program asked for itself (`alloc(T, n)`), which is exactly what it asked for. Growth
    (`rt_grow`) ends the old block even when the new one starts at the same address.
+
+5. **Leases.** A reference made from a pointer (`p.as_ref()`, `p.as_mut()`, the slot and plain
+   forms) leases the pointee's bytes under the pointer's own lease; under `--interpret` the front
+   end marks each with a `lease.mut`/`lease.shared` line, which the native stream never carries.
+   Making the reference is an access through the pointer - a write for `as_mut`, which is exclusive
+   from creation. Every checked access through lease L to a range ends each other live lease of the
+   block that overlaps the range and is not L or above it: an exclusive one always, a shared one
+   when the access writes. An access through an ended lease is an **aliasing violation**, reported
+   with where the reference was made and the access that ended it. Two `&mut` made from one
+   pointer to one place, or a write through the raw pointer while a `&mut` made from it is still
+   used, are violations; disjoint `&mut`s and any number of shared references to one place are not.
+   The safe checker already rejects these patterns among references it can see; the leases cover
+   the references it takes on trust from a pointer.
 
 The runtime's own code (functions of `runtime.grl` and `os-linux.grl`) is executed but not checked:
 it is what implements allocation. A failure the program itself reports (a bounds check, an
@@ -120,14 +133,14 @@ the slowest take minutes, which is what the budget is for.
 1. **The core (done).** Scalars, records, vectors, slices, strings, calls, closures, generics,
    `dyn`, refinements, the runtime's failure reports; heap generations, use after free, double free
    and leak sites; `grail run --check`, `grail test --check`, the corpus sweep.
-2. **Unsafe raw pointers.** (a, done) A shadow tag beside every word gives a pointer the
+2. **Unsafe raw pointers (done).** (a) A shadow tag beside every word gives a pointer the
    allocation it was derived from, so an access outside its own block is out of bounds even when it
-   lands in a neighbour. (b, next) Initialized-byte maps for `alloc_uninit`; the front end marks
-   `&`/`&mut` creation, reborrows and the call-argument reservation in the stream, and the
-   interpreter keeps a range-scoped lease tree per allocation: `&mut` is exclusive from creation, an
-   access through a pointer requires its lease alive and in range, and ends the overlapping leases
-   the model says it ends. Integer-to-pointer round trips keep their tag today (the value is moved,
-   not recomputed); strict `expose`/`from_exposed` rules need the typed IR's pointer facts.
+   lands in a neighbour. (b) A range-scoped lease tree per allocation for the references made from
+   pointers, as above. Not yet: leases for references the safe checker made (it already proves
+   them), the call-argument reservation (it only matters for those), initialized-byte maps (Grail
+   has no `alloc_uninit` yet: `alloc` zeroes), and strict `expose`/`from_exposed` (an
+   integer-to-pointer round trip keeps its tag, because the value is moved, not recomputed; telling
+   the two apart needs the typed IR's pointer facts).
 3. **Tasks.** Threads and the task scheduler as interpreter threads under a deterministic schedule
    (the runtime's `GRAIL_TEST_SCHED_SEED` scheduler), with happens-before tracking on every access
    and the runtime's synchronisation, so a data race between tasks is reported with both accesses.

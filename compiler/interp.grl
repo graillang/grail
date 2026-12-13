@@ -93,6 +93,9 @@ const O_BITS: u64 = 56;
 const O_RDTSC: u64 = 57;
 const O_CLTD: u64 = 58;
 const O_ATOM: u64 = 59;
+const O_LEASE: u64 = 60;
+// A tag with this bit names a lease (index + 1 below it); without it, a block (index + 1).
+const LEASE: u64 = 2147483648;
 
 // The program: instructions in emission order, three operand slots each, and the data image.
 struct Prog {
@@ -1259,6 +1262,13 @@ fn decode_one<a>(p: &a mut Prog, i: u64) -> bool {
         k += 1;
     }
     mut m := p.text[a..k].copy();
+    if starts(m, "lease.") {
+        // `lease.mut $N,SLOT` / `lease.shared $N,SLOT`: the reference in SLOT starts a lease of N
+        // bytes (emitted under --interpret by `as_ref`/`as_mut`).
+        p.op[i] = O_LEASE;
+        p.w[i] = 8;
+        p.aux[i] = same(m, "lease.mut").u64();
+    }
     if starts(m, "atom.") {
         line := p.text[a..e].copy();
         at := machine::atom_parse(line);
@@ -1286,7 +1296,7 @@ fn decode_one<a>(p: &a mut Prog, i: u64) -> bool {
         m.append(rest);
         k = j2;
     }
-    if !mnemonic(&mut p, i, m) {
+    if (p.op[i] != O_LEASE) && !mnemonic(&mut p, i, m) {
         line := p.text[a..e].copy();
         p.error = "instruction ".copy();
         p.error.append(line);
@@ -1415,14 +1425,31 @@ struct M {
     xth: u64[],
     rtag: u32[][],
     // Growth in flight: the call depth it returns to, the block it was given, the size it asked for.
-    rpend: u64[]
+    rpend: u64[],
+    // ---- leases ----
+    // Each reference made from a pointer (`as_ref`, `as_mut`) leases the pointee's bytes under the
+    // pointer's own lease (0: the block itself). A lease is live until an access it does not
+    // dominate ends it; `bleases[k]` lists the leases of block k.
+    lblock: u64[],
+    lparent: u64[],
+    lbase: u64[],
+    lsize: u64[],
+    lmut: u64[],
+    lalive: u64[],
+    lsite: u64[],
+    lend: u64[],
+    bleases: u64[][],
+    // The lease a failed access was made through (index + 1), for the report.
+    lcode: u64
 }
 fn new_machine() -> M {
     mut m := M { r: u64[], xl: u64[], xh: u64[], cf: 0, zf: 0, sf: 0, of: 0, pf: 0, fs: 0, pc: 0, steps: 0,
         rb: u64[], rm: u8[][], hit: 0, sorted: u64[], stack_r: NONE, mmap_next: MMAP, stop: 0, code: 0, why: u8[], calls: u64[], seed: 88172645463325252, slept: 0,
         check: false, abase: u64[], asize: u64[], alive: u64[], asite: u64[], afree: u64[], rown: u32[][], pend: u64[],
         quarantine: u64[], draining: false, leak_check: false, hook: u8[], free_fn: NONE,
-        rt: u64[], xtl: u64[], xth: u64[], rtag: u32[][], rpend: u64[] };
+        rt: u64[], xtl: u64[], xth: u64[], rtag: u32[][], rpend: u64[],
+        lblock: u64[], lparent: u64[], lbase: u64[], lsize: u64[], lmut: u64[], lalive: u64[], lsite: u64[], lend: u64[],
+        bleases: u64[][], lcode: 0 };
     for i in 16 {
         m.r.push(0);
         m.xl.push(0);
@@ -1520,10 +1547,42 @@ fn set_mem_tag<a>(m: &a mut M, addr: u64, w: u64, tag: u64) {
 }
 // An access the program makes through a pointer derived from block `tag - 1`.
 fn check_prov<a>(m: &a mut M, tag: u64, addr: u64, w: u64, write: bool) {
-    if (tag == 0) || (m.stop != 0) || (tag > m.abase.len()) {
+    b := block_of(&m, tag);
+    if (b == 0) || (m.stop != 0) || (b > m.abase.len()) {
         return;
     }
-    k := tag - 1;
+    k := b - 1;
+    if (tag & LEASE) != 0 {
+        l := (tag ^ LEASE) - 1;
+        gone := ended_lease(&m, l);
+        if gone != 0 {
+            mut why := "aliasing violation: ".copy();
+            if write {
+                why.append("write of ");
+            } else {
+                why.append("read of ");
+            }
+            why.append(dec(w));
+            why.append(" bytes through a reference whose lease another access ended");
+            m.why = why;
+            m.stop = 3;
+            m.code = b;
+            m.lcode = gone;
+            return;
+        }
+        if (addr < m.lbase[l]) || (addr.wrap_add(w) > m.lbase[l].wrap_add(m.lsize[l])) {
+            mut why := "out of bounds: access of ".copy();
+            why.append(dec(w));
+            why.append(" bytes outside the ");
+            why.append(dec(m.lsize[l]));
+            why.append(" bytes its reference leases");
+            m.why = why;
+            m.stop = 3;
+            m.code = b;
+            m.lcode = l + 1;
+            return;
+        }
+    }
     base := m.abase[k];
     dead := m.alive[k] == 0;
     outside := (addr < base) || (addr.wrap_add(w) > base.wrap_add(m.asize[k]));
@@ -1554,7 +1613,7 @@ fn check_prov<a>(m: &a mut M, tag: u64, addr: u64, w: u64, write: bool) {
     why.append("-byte block, through a pointer derived from it");
     m.why = why;
     m.stop = 3;
-    m.code = tag;
+    m.code = b;
 }
 // The provenance of a memory operand's address: its base register's, else its index's.
 fn addr_tag<a, b>(m: &a M, p: &b Prog, j: u64) -> u64 {
@@ -1764,7 +1823,11 @@ fn get<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64) -> u64 {
     if k == K_MEM {
         a := ea(&m, &p, j);
         if m.check {
-            check_prov(&mut m, addr_tag(&m, &p, j), a, w, false);
+            t := addr_tag(&m, &p, j);
+            if t != 0 {
+                check_prov(&mut m, t, a, w, false);
+                lease_effects(&mut m, &p, t, a, w, false);
+            }
         }
         return rd(&mut m, a, w);
     }
@@ -1796,7 +1859,11 @@ fn put_t<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64, v: u64, tag: u64) {
     if k == K_MEM {
         a := ea(&m, &p, j);
         if m.check {
-            check_prov(&mut m, addr_tag(&m, &p, j), a, w, true);
+            t := addr_tag(&m, &p, j);
+            if t != 0 {
+                check_prov(&mut m, t, a, w, true);
+                lease_effects(&mut m, &p, t, a, w, true);
+            }
         }
         wr(&mut m, a, w, v);
         set_mem_tag(&mut m, a, w, tag);
@@ -2294,6 +2361,7 @@ fn new_block<a, b>(m: &a mut M, p: &b Prog, ptr: u64, n: u64) {
     m.alive.push(1);
     m.asite.push(site);
     m.afree.push(NONE);
+    m.bleases.push(u64[]);
     mark_block(&mut m, ptr, size, m.abase.len());
     m.rt[0] = m.abase.len();
 }
@@ -2301,14 +2369,78 @@ fn new_block<a, b>(m: &a mut M, p: &b Prog, ptr: u64, n: u64) {
 // difference or a hash computed from a pointer is not a pointer, and must not lend its tag to the
 // value it is later added to.
 fn near<a>(m: &a M, tag: u64, v: u64) -> u64 {
-    if (tag == 0) || (tag > m.abase.len()) {
+    b := block_of(&m, tag);
+    if (b == 0) || (b > m.abase.len()) {
         return 0;
     }
-    base := m.abase[tag - 1];
-    if (v.wrap_add(65536) >= base) && (v <= base.wrap_add(m.asize[tag - 1]).wrap_add(65536)) {
+    base := m.abase[b - 1];
+    if (v.wrap_add(65536) >= base) && (v <= base.wrap_add(m.asize[b - 1]).wrap_add(65536)) {
         return tag;
     }
     return 0;
+}
+// The block a tag belongs to (index + 1), through its lease when it is one.
+fn block_of<a>(m: &a M, tag: u64) -> u64 {
+    if (tag & LEASE) == 0 {
+        return tag;
+    }
+    l := (tag ^ LEASE) - 1;
+    if l >= m.lblock.len() {
+        return 0;
+    }
+    return m.lblock[l];
+}
+// Whether lease `l` (an index) and every lease above it are live: the first that is not, + 1.
+fn ended_lease<a>(m: &a M, l: u64) -> u64 {
+    mut k := l + 1;
+    while k != 0 {
+        if m.lalive[k - 1] == 0 {
+            return k;
+        }
+        k = m.lparent[k - 1];
+    }
+    return 0;
+}
+// An access through `tag` to `[addr, addr + w)` ends every other live lease of the block that it
+// overlaps and that is not the access's own lease or above it - an exclusive one always, a shared
+// one when the access writes (docs/design/checking-interpreter.md, "Leases").
+fn lease_effects<a, b>(m: &a mut M, p: &b Prog, tag: u64, addr: u64, w: u64, write: bool) {
+    b := block_of(&m, tag);
+    if (b == 0) || (m.bleases[b - 1].len() == 0) {
+        return;
+    }
+    mut own: u64 = 0;
+    if (tag & LEASE) != 0 {
+        own = tag ^ LEASE;
+    }
+    list := m.bleases[b - 1].copy();
+    for q in list.len() {
+        l := list[q];
+        if m.lalive[l] == 0 {
+            continue;
+        }
+        if (m.lbase[l] >= addr.wrap_add(w)) || (m.lbase[l].wrap_add(m.lsize[l]) <= addr) {
+            continue;
+        }
+        if !(write || (m.lmut[l] != 0)) {
+            continue;
+        }
+        // Not when the lease is the access's own or one it was made under.
+        mut above := false;
+        mut k := own;
+        while k != 0 {
+            if k == l + 1 {
+                above = true;
+                break;
+            }
+            k = m.lparent[k - 1];
+        }
+        if above {
+            continue;
+        }
+        m.lalive[l] = 0;
+        m.lend[l] = own_site(&m, &p, m.pc - 1);
+    }
 }
 // A growth (`rt_grow`) returned: the block it was given has ended even when the new one starts at
 // the same address - growth may relocate, so a pointer from before it is stale either way. A block
@@ -2803,6 +2935,39 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
     }
     if op == O_ATOM {
         atom(&mut m, p.aux[i]);
+        return;
+    }
+    if op == O_LEASE {
+        // A reference made from a pointer: creating it is an access through the pointer (a write
+        // for `as_mut`, which is exclusive from creation), then it leases the pointee's bytes.
+        size := p.od[j];
+        v := get(&mut m, &p, j + 1, 8);
+        t := tag_of(&mut m, &p, j + 1, 8);
+        if (t == 0) || !m.check {
+            return;
+        }
+        write := p.aux[i] != 0;
+        check_prov(&mut m, t, v, size, write);
+        if m.stop != 0 {
+            return;
+        }
+        lease_effects(&mut m, &p, t, v, size, write);
+        b := block_of(&m, t);
+        mut parent: u64 = 0;
+        if (t & LEASE) != 0 {
+            parent = t ^ LEASE;
+        }
+        index := m.lblock.len();
+        m.lblock.push(b);
+        m.lparent.push(parent);
+        m.lbase.push(v);
+        m.lsize.push(size);
+        m.lmut.push(write.u64());
+        m.lalive.push(1);
+        m.lsite.push(own_site(&m, &p, i));
+        m.lend.push(NONE);
+        m.bleases[b - 1].push(index);
+        put_t(&mut m, &p, j + 1, 8, v, LEASE | (index + 1));
         return;
     }
     if op == O_NOP {
@@ -3383,6 +3548,17 @@ pub fn run(text: u8[], files: u8[][], args: u8[][], env: u8[][]) -> u64 {
             out.append("   = and freed at ");
             out.append(position(&p, m.afree[k]));
             out.push(10);
+        }
+        if (m.lcode != 0) && (m.lcode <= m.lsite.len()) {
+            l := m.lcode - 1;
+            out.append("   = the reference's lease was made at ");
+            out.append(position(&p, m.lsite[l]));
+            out.push(10);
+            if m.lend[l] != NONE {
+                out.append("   = and ended at ");
+                out.append(position(&p, m.lend[l]));
+                out.append(" by an access through another pointer\n");
+            }
         }
         host::write_fd(2, out);
     }
