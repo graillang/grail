@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Variadic C declarations:** keep variadic foreign symbols distinct from checked Grail callbacks; they cannot be taken as function pointer values.
+
 - **C strings:** reject interior NUL bytes and return optional bytes from `CStr.to_bytes()` so null is distinct from empty.
 
 - **Callback diagnostics:** report a type mismatch instead of aborting when a pointer-taking callback is assigned to `cfn(byval R)`.
