@@ -420,14 +420,15 @@ def S08(c):
         src = f"""use host; struct Token {{ x:u64 }}
 impl Drop for Token {{ fn drop(&mut self) {{ {body} }} }}
 @{claim} fn sink(f: Fn() -> u64) -> u64 {{ return 0; }}
-fn main() -> u64 {{ t:=Token{{x:1}}; return sink(|| t.x); }}"""
+fn main() -> u64 {{ t:=Token{{x:1}}; return sink([move t] || t.x); }}"""
         c.check(claim, src, "S08")
         c.check("quiet " + claim, src.replace(body, ""))
-        c.check("forward " + claim, src.replace("fn main()", "fn pass(f: Fn() -> u64) -> u64 { return sink(f); }\nfn main()").replace("sink(|| t.x)", "pass(|| t.x)"), "S08")
-        c.check("value " + claim, src.replace("return sink(|| t.x)", f"h: fn(Fn<{claim}, drop({claim})>() -> u64) -> u64 = sink; return h(|| t.x)"), "S08")
+        c.check("borrowing " + claim, src.replace("[move t] || t.x", "|| t.x"))
+        c.check("forward " + claim, src.replace("fn main()", "fn pass(f: Fn() -> u64) -> u64 { return sink(f); }\nfn main()").replace("sink([move t] || t.x)", "pass([move t] || t.x)"), "S08")
+        c.check("value " + claim, src.replace("return sink([move t] || t.x)", f"h: fn(Fn<{claim}, drop({claim})>() -> u64) -> u64 = sink; return h([move t] || t.x)"), "S08")
         c.check(
             "direct " + claim,
-            src.replace("Fn() -> u64", "Token").replace("|| t.x", "t"),
+            src.replace("Fn() -> u64", "Token").replace("[move t] || t.x", "t"),
             {
                 "no_alloc": "`@no_alloc` function `sink` performs a heap allocation: it calls sink -> drop glue for `main::Token` -> drop -> rt_new -> rt_alloc",
                 "no_block": "`@no_block` function `sink` can block: it calls sink -> drop glue for `main::Token` -> drop -> f_host_sleep_ms -> rt_sleep_for",
