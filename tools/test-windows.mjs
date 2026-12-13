@@ -333,6 +333,20 @@ export async function check(compiler) {
   assert.equal(readFileSync(assembly, 'utf8'), 'prior valid artifact', 'rejected target overwrote the output');
   passed++;
 
+  // `.seh_stackalloc` has no encoding for 0 or a partial slot: the assembler refuses it with a
+  // diagnostic (as LLVM does) instead of underflowing UWOP_ALLOC_SMALL's (n - 8) / 8.
+  const sehDirectory = join(work, 'seh-stackalloc');
+  rmSync(sehDirectory, { recursive: true, force: true });
+  mkdirSync(sehDirectory, { recursive: true });
+  for (const [size, message] of [[0, /stack allocation size must be non-zero/], [12, /not a multiple of 8/]]) {
+    const source = join(sehDirectory, `alloc-${size}.s`);
+    writeFileSync(source, `.text\n.globl f\n.def f\n.scl 2\n.type 32\n.endef\nf:\n.seh_proc f\npushq %rbp\n.seh_pushreg %rbp\n.seh_stackalloc ${size}\n.seh_endprologue\npopq %rbp\nret\n.seh_endproc\n`);
+    const result = execute(compiler, ['asm', '--target', windowsTarget, source, '-o', join(sehDirectory, `alloc-${size}.obj`)]);
+    assert.equal(result.status, 1, `.seh_stackalloc ${size}: ${result.status} ${result.stderr}`);
+    assert.match(`${result.stdout}${result.stderr}`, message, `.seh_stackalloc ${size} diagnostic`);
+  }
+  passed++;
+
   // The shared x86-64 path and the portable runtime must still produce and run ELF programs.
   const elfDirectory = join(work, 'linux-regression');
   rmSync(elfDirectory, { recursive: true, force: true });
