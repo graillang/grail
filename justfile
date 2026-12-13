@@ -80,6 +80,11 @@ test-selfhost:
 test-split:
     bun tools/split-test.mjs
 
+# Loans and optimizer facts: accepted borrow shapes behave alike unoptimised, optimised, with facts
+# re-checked and through LLVM release (docs/design/edge-loans.md).
+test-loan-facts:
+    bun tools/loan-facts-test.mjs
+
 # Build cache (B1 stage 4): reuse what is unchanged, and nothing else.
 test-cache:
     bun tools/cache-test.mjs

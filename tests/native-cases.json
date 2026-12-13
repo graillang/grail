@@ -6721,6 +6721,91 @@
     "stdout": "9\n31\n50\n"
   },
   {
+    "name": "loans-control-return-child-after-parent-write",
+    "source": "fn pick<a>(x: &a mut u64, b: bool) -> &a mut u64 { v := &mut x.*; if b { x.* = 1; return v; } return x; }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "reference is suspended or expired",
+    "note": "study invalid control: the child is returned after the parent was written on the same path"
+  },
+  {
+    "name": "loans-control-use-child-after-rejoin",
+    "source": "fn p(x: &mut u64, b: bool) { v := &mut x.*; if b { v.* = 7; } else { x.* = 8; } v.* = 9; }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "reference is suspended or expired",
+    "note": "study invalid control: the child is used after the join, so the parent write on the other branch conflicts"
+  },
+  {
+    "name": "loans-control-insert-on-hit",
+    "source": "use core;\nuse order;\nuse btree;\nfn get<a>(m: &a mut btree::BTreeMap<u64,u64>, k: u64) -> &a mut u64 {\nmatch m.get_mut(&k) {\nSome(v) => { m.insert(k,0); return v; },\nNone => { m.insert(k,0); return m.get_mut(&k).expect(\"just inserted\"); } } }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "reference is suspended or expired",
+    "note": "study invalid control: inserting on the hit invalidates the returned entry",
+    "modules": [
+      "lib/btree.grl",
+      "lib/order.grl",
+      "lib/core.grl"
+    ]
+  },
+  {
+    "name": "loans-control-insert-on-hit-if-let",
+    "source": "use core;\nuse order;\nuse btree;\nfn get<a>(m: &a mut btree::BTreeMap<u64,u64>, k: u64) -> &a mut u64 {\nif let Some(v) = m.get_mut(&k) { m.insert(k,0); return v; }\nm.insert(k,0); return m.get_mut(&k).expect(\"just inserted\"); }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "reference is suspended or expired",
+    "note": "study invalid control: inserting on the early hit invalidates the returned entry",
+    "modules": [
+      "lib/btree.grl",
+      "lib/order.grl",
+      "lib/core.grl"
+    ]
+  },
+  {
+    "name": "loans-control-insert-on-hit-retry",
+    "source": "use core;\nuse order;\nuse btree;\nfn get<a>(m: &a mut btree::BTreeMap<u64,u64>, k: u64) -> &a mut u64 {\nloop { if let Some(v) = m.get_mut(&k) { m.insert(k,0); return v; }\nm.insert(k,0); } }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "reference is suspended or expired",
+    "note": "study invalid control: inserting on the hit inside the retry loop invalidates the returned entry",
+    "modules": [
+      "lib/btree.grl",
+      "lib/order.grl",
+      "lib/core.grl"
+    ]
+  },
+  {
+    "name": "loans-control-loop-field-only-update",
+    "source": "struct Cell<a> { r: &a u64 }\nfn p(n: u64) -> u64 {\n    mut x := 0; y := 1; mut cell := Cell { r: &y }; mut total := 0;\n    for i in n { total = total ^ cell.r.*; x = i; cell.r = &x; }\n    return total ^ cell.r.*;\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "loop backedge consumes entry storage",
+    "note": "a field-only update does not kill the loan the previous iteration stored in the holder; only a whole overwrite does"
+  },
+  {
+    "name": "loans-control-loop-write-before-read",
+    "source": "struct Cell<a> { r: &a u64 }\nfn p(n: u64) -> u64 {\n    mut x := 0; y := 1; mut cell := Cell { r: &y }; mut total := 0;\n    for i in n { x = i; total = total ^ cell.r.*; cell = Cell { r: &x }; }\n    return total ^ cell.r.*;\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "loop backedge consumes entry storage",
+    "note": "study invalid control: the write precedes the read of the previous capture, which conflicts from the second iteration"
+  },
+  {
+    "name": "loans-control-call-alias",
+    "source": "fn audit(x: &mut u64, y: &u64) { x.* = y.*; }\nfn main() { mut x := 0; y := 1; audit(&mut x,&x); }\n",
+    "reject": true,
+    "diagnostic": "borrow conflicts with active access",
+    "note": "study invalid control: one object passed as exclusive and shared to one call (LLVM noalias depends on this)"
+  },
+  {
+    "name": "loans-control-outer-loan-in-loop",
+    "source": "fn mix(xs: &u64[], ys: &mut u64[]) -> u64 {\n    mut total := 0;\n    g := &mut ys.*;\n    for i in xs.len() {\n        if xs[i] % 2 == 0 {\n            g.push(xs[i]);\n        } else {\n            total += ys[ys.len() - 1];\n        }\n    }\n    return total;\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "reference is suspended or expired",
+    "note": "a loan taken before the loop is used on later iterations, so the owner read on the other branch conflicts (descriptor hoisting depends on this)"
+  },
+  {
+    "name": "loans-control-call-alias-on-branch",
+    "source": "fn audit(x: &mut u64[], y: &u64[]) {\n    x.push(y[0]);\n}\nfn f(xs: &mut u64[], b: bool) {\n    v := &mut xs.*;\n    if b {\n        audit(v, xs);\n    }\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "borrow conflicts with active access",
+    "note": "a reborrow and its owner passed to one call on one branch still alias at that call"
+  },
+  {
     "name": "comptime-constants-if-assert",
     "source": "const PAGE: u64 = 4 * 1024;\nMASK := PAGE - 1;\nSQUARE := PAGE ** 2;\nDEBUG := false;\nNAME := \"grail\";\n@c struct Header { magic: u32, flags: u16, kind: u8, pad: u8, size: u64 }\n\n@assert(size_of<Header>() == 16, \"Header is read from disk\");\n@if target.os == .linux {\n    fn platform() -> u64 {\n        return 1;\n    }\n} else {\n    fn platform() -> u64 {\n        return 2;\n    }\n}\n\nfn main() -> u64 {\n    println(MASK);\n    println(SQUARE);\n    println(NAME);\n    println(platform());\n    @if target.os == .windows {\n        this_function_does_not_exist();\n    } else @if DEBUG {\n        println(\"debug\");\n    } else {\n        println(\"release\");\n    }\n    @assert((MASK & PAGE) == 0, \"PAGE is a power of two\");\n    x := @(PAGE * 2) + 1;\n    println(x);\n    println(size_of<u32>() + align_of<Header>() * 100);\n    return 0;\n}\n",
     "stdout": "4095\n16777216\ngrail\n1\nrelease\n8193\n804\n",
