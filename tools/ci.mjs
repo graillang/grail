@@ -392,6 +392,8 @@ function testTarget(platformId, options = {}) {
     if (cli.status !== 0) throw new Error(`linux-x86_64 CLI tests failed (${cli.status})`);
     const authority = spawnSync('bun', ['tools/test-authority.mjs'], { cwd: root, stdio: 'inherit', env: { ...process.env, GRAIL_COMPILER: compiler } });
     if (authority.status !== 0) throw new Error(`linux-x86_64 authority tests failed (${authority.status})`);
+    const reload = spawnSync('bun', ['tools/test-reload.mjs'], { cwd: root, stdio: 'inherit', env: { ...process.env, GRAIL_COMPILER: compiler } });
+    if (reload.status !== 0) throw new Error(`linux-x86_64 hot reload tests failed (${reload.status})`);
   }
   return { platform: target.id, compiler, mode: 'native', status: 'passed' };
 }

@@ -8300,6 +8300,9 @@ struct Options {
     interval: u64,
     debounce: u64,
     json: u64,
+    // `grail run --reload`: run the program as a worker and hand its state to each new build
+    // (run_reload).
+    reload: u64,
     // `--diagnostics-json FILE`: the compiler appends one JSON object per diagnostic to FILE and
     // prints nothing, and the driver prints no summary, so a driver (an editor, the language
     // server) reads fields instead of text. Watch mode settles on its own file when this is empty.
@@ -8503,6 +8506,7 @@ const F_LTO_THIN: u64 = 52;
 const F_LTO_OFF: u64 = 53;
 const F_FAST: u64 = 54;
 const F_SHOW_DERIVES: u64 = 55;
+const F_RELOAD: u64 = 56;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -8543,6 +8547,7 @@ fn flag_table() -> Flag[] {
         Flag { word: copy("--interface"), kind: FLAG_TEXT, field: F_IFACE },
         Flag { word: copy("--verify"), kind: FLAG_SWITCH, field: F_VERIFY },
         Flag { word: copy("--watch"), kind: FLAG_SWITCH, field: F_WATCH },
+        Flag { word: copy("--reload"), kind: FLAG_SWITCH, field: F_RELOAD },
         Flag { word: copy("--json"), kind: FLAG_SWITCH, field: F_JSON },
         Flag { word: copy("--diagnostics-json"), kind: FLAG_TEXT, field: F_DIAG },
         Flag { word: copy("--interval"), kind: FLAG_NUMBER, field: F_INTERVAL },
@@ -8663,6 +8668,8 @@ fn switch_on<a>(o: &a mut Options, field: u64) {
         o.verify = 1;
     } else if field == F_WATCH {
         o.watch = 1;
+    } else if field == F_RELOAD {
+        o.reload = 1;
     } else if field == F_JSON {
         o.json = 1;
     } else if field == F_NO_ENTRY {
@@ -8771,6 +8778,7 @@ fn options<a>(args: &a u8[][]) -> Options {
         interval: 0,
         debounce: 0,
         json: 0,
+        reload: 0,
         diag: u8[],
         paths: u8[][],
         roots: u8[][],
@@ -9861,8 +9869,11 @@ fn watch<a, b>(h: &a Home, o: &b mut Options, mode: u64) -> u64 {
 fn run_command<a>(args: &a u8[][]) -> u64 {
     mut o := options(&args);
     if o.watch != 0 {
-        say("grail run: watch mode is `grail build --watch` and `grail check --watch`");
+        say("grail run: watch mode is `grail build --watch` and `grail check --watch`; `grail run --reload` reruns a program");
         return 1;
+    }
+    if o.reload != 0 {
+        return run_reload(&args, &mut o);
     }
     host_target := target_name(host::target());
     if !eq(o.target, host_target) {
@@ -9908,6 +9919,373 @@ fn run_command<a>(args: &a u8[][]) -> u64 {
         command.push(item(&o.rest, i));
     }
     return host::command(command);
+}
+// ---- `grail run --reload`: hot reload by moving state into a fresh worker -------------------------
+// The supervisor builds the program and runs it as a worker process; when an input changes it builds
+// again and, if that build succeeds, moves the worker's state into a fresh worker running the new
+// build (book: chapters/hot-reload.md; the worker's side is lib/reload.grl, which also documents
+// the control files). No code or memory is swapped under live frames: the state crosses as a
+// versioned, typed snapshot the new worker checks before anything of it runs, and the old worker
+// keeps running if the new one refuses it.
+//
+//   * Each generation N is its own image, `gen-N` in the run's control directory, built by `grail
+//     build` in a child process with the run's own words, so a build never rewrites a running image.
+//   * A worker is started through `grail reload-worker`, a keeper that starts it, waits for it and
+//     writes `exit-N` with its status: the supervisor learns that a worker ended without blocking on
+//     it, and the keeper is what it reaps.
+//   * A worker that never opened a `reload::Session` (no `ready-N`) is restarted from scratch on a
+//     change, and one that does not answer in time is stopped (`kill`), so the newest build always
+//     runs. The supervisor ends with the worker's status when a worker ends on its own.
+const RELOAD_POLL_MS: u64 = 100;
+const RELOAD_QUIET_MS: u64 = 120;
+const RELOAD_STEP_MS: u64 = 10;
+// How long a worker may take to hand over, a new worker to answer and an old one to return from
+// `main` after handing over, before the supervisor stops it.
+const RELOAD_LIMIT_MS: u64 = 10000;
+fn reload_note<a>(text: &a [u8]) {
+    mut line := copy("reload: ");
+    push_bytes(&mut line, text);
+    line.push(10);
+    host::write_fd(2, line);
+}
+fn reload_file<a, b>(dir: &a [u8], name: &b [u8], n: u64) -> u8[] {
+    mut leaf := copy(name);
+    leaf.push(45);
+    push_bytes(&mut leaf, decimal(n));
+    return path_join(dir, leaf);
+}
+// Written whole under another name and renamed into place, so a reader never sees half of it.
+fn reload_publish<a, b>(path: &a [u8], data: &b [u8]) {
+    tmp := cat(path, ".tmp");
+    host::write_file(tmp, data);
+    host::rename(tmp, path);
+    return;
+}
+fn reload_number<a>(text: &a [u8]) -> u64 {
+    mut n := 0;
+    for i in text.len() {
+        ch := text[i];
+        if (ch < 48) || (57 < ch) {
+            break;
+        }
+        n = n * 10 + (ch - 48).u64();
+    }
+    return n;
+}
+fn reload_read<a>(path: &a [u8]) -> u8[] {
+    if host::exists(path) == 0 {
+        return u8[];
+    }
+    return host::read_file(path);
+}
+// The text after a verdict's first word, without its line end.
+fn reload_rest<a>(text: &a [u8], from: u64) -> u8[] {
+    mut out := u8[];
+    mut i := from;
+    while (i < text.len()) && (text[i] != 10) {
+        out.push(text[i]);
+        i += 1;
+    }
+    return out;
+}
+// The words a generation is built with: the run's own, without `--reload`, `-o` and the program's
+// arguments.
+fn reload_build_words<a>(args: &a u8[][]) -> u8[][] {
+    mut out := u8[][];
+    mut i := 0;
+    while i < args.len() {
+        a := item(args, i);
+        if eq(a, "--") {
+            break;
+        }
+        if eq(a, "-o") {
+            i += 2;
+            continue;
+        }
+        if !eq(a, "--reload") {
+            out.push(a);
+        }
+        i += 1;
+    }
+    return out;
+}
+// Builds generation `n` into the control directory; the build's diagnostics are its own output.
+fn reload_build<a, b>(words: &a u8[][], dir: &b [u8], n: u64) -> u64 {
+    mut cmd := u8[][host::exe_path(), copy("build")];
+    for i in words.len() {
+        cmd.push(item(words, i));
+    }
+    cmd.push(copy("-o"));
+    cmd.push(reload_file(dir, "gen", n));
+    pid := host::spawn(cmd, host::environment(), 1, 2);
+    if pid > 9223372036854775807 {
+        return 1;
+    }
+    word := host::wait(pid);
+    if (word > 65535) || (word % 256 != 0) {
+        return 1;
+    }
+    return word / 256;
+}
+// Starts generation `n` through its keeper, with the state of `state` (a snapshot path) or none.
+// The answer is the keeper's id.
+fn reload_start<a, b, c>(dir: &a [u8], n: u64, rest: &b u8[][], state: &c [u8]) -> u64 {
+    mut cmd := u8[][host::exe_path(), copy("reload-worker"), copy(dir), decimal(n), reload_file(dir, "gen", n)];
+    for i in rest.len() {
+        cmd.push(item(rest, i));
+    }
+    mut env := u8[][];
+    vars := host::environment();
+    for i in vars.len() {
+        entry := item(&vars, i);
+        if !starts(entry, "GRAIL_RELOAD_") {
+            env.push(entry);
+        }
+    }
+    env.push(cat("GRAIL_RELOAD_DIR=", dir));
+    env.push(cat("GRAIL_RELOAD_GEN=", decimal(n)));
+    if state.len() != 0 {
+        env.push(cat("GRAIL_RELOAD_STATE=", state));
+    }
+    return host::spawn(cmd, env, 1, 2);
+}
+// Waits until `path` exists (1), generation `watched` has ended (2) or `limit` ms have passed (0).
+fn reload_await<a, b>(path: &a [u8], dir: &b [u8], watched: u64, limit: u64) -> u64 {
+    start := host::now_ms();
+    ended := reload_file(dir, "exit", watched);
+    while true {
+        if host::exists(path) != 0 {
+            return 1;
+        }
+        if host::exists(ended) != 0 {
+            return 2;
+        }
+        if (limit != 0) && (limit <= host::now_ms() - start) {
+            return 0;
+        }
+        host::sleep_ms(RELOAD_STEP_MS);
+    }
+    return 0;
+}
+// Stops generation `n` (TERM, then KILL) unless it has ended, and waits until its keeper has seen it
+// end.
+fn reload_stop<a>(dir: &a [u8], n: u64) {
+    ended := reload_file(dir, "exit", n);
+    pid := reload_read(reload_file(dir, "pid", n));
+    if (host::exists(ended) == 0) && (pid.len() != 0) {
+        host::command(u8[][copy("kill"), copy("-TERM"), copy(pid)]);
+        if reload_await(ended, dir, n, 3000) == 0 {
+            host::command(u8[][copy("kill"), copy("-KILL"), copy(pid)]);
+        }
+    }
+    reload_await(ended, dir, n, 0);
+    return;
+}
+// The control directory and everything in it: the generations' images, their module objects and
+// the protocol's files.
+fn reload_remove_tree<a>(dir: &a [u8]) {
+    entries := host::list_dir(dir);
+    for i in entries.len() {
+        name := item(&entries, i);
+        sub := path_join(dir, name);
+        if ends(name, "/") {
+            reload_remove_tree(sub);
+        } else {
+            host::remove(sub, 0);
+        }
+    }
+    host::remove(dir, 1);
+    return;
+}
+// The status a run reports for a worker's wait word: its exit code, or 128 + the signal.
+fn reload_status(word: u64) -> u64 {
+    if (word & 127) != 0 {
+        return 128 + (word & 127);
+    }
+    return (word >> 8) & 255;
+}
+// `grail reload-worker DIR N PROGRAM ARGS...`: the keeper of one generation.
+fn reload_worker_command<a>(args: &a u8[][]) -> u64 {
+    if args.len() < 3 {
+        say("grail reload-worker: started by `grail run --reload`, not by hand");
+        return 2;
+    }
+    dir := item(args, 0);
+    n := reload_number(item(args, 1));
+    mut argv := u8[][];
+    for i in args.len() - 2 {
+        argv.push(item(args, i + 2));
+    }
+    pid := host::spawn(argv, host::environment(), 1, 2);
+    if pid > 9223372036854775807 {
+        reload_publish(reload_file(dir, "exit", n), decimal(127 * 256));
+        return 1;
+    }
+    reload_publish(reload_file(dir, "pid", n), decimal(pid));
+    word := host::wait(pid);
+    reload_publish(reload_file(dir, "exit", n), decimal(word));
+    return 0;
+}
+// What one attempt to hand generation `old`'s state to `old + 1` ended in.
+struct ReloadOutcome {
+    // 0 the new generation runs, 1 the old one keeps running, 2 the old one ended on its own.
+    kind: u64,
+    keeper: u64
+}
+fn reload_hand_over<a, b>(dir: &a [u8], rest: &b u8[][], old: u64, fresh: u64, old_keeper: u64, attempt: u64) -> ReloadOutcome {
+    started := host::now_ms();
+    request := reload_file(dir, "request", old);
+    state := reload_file(dir, "state", attempt);
+    reload_publish(request, decimal(attempt));
+    got := reload_await(state, dir, old, RELOAD_LIMIT_MS);
+    if got == 2 {
+        host::remove(request, 0);
+        return ReloadOutcome { kind: 2, keeper: old_keeper };
+    }
+    if got == 0 {
+        // A worker that does not reach `Session::due` in time is restarted: its state starts over.
+        host::remove(request, 0);
+        reload_note(cat(cat("generation ", decimal(old)), " did not hand over its state within 10 s: restarting the program"));
+        reload_stop(dir, old);
+        host::wait(old_keeper);
+        keeper := reload_start(dir, fresh, rest, "");
+        return ReloadOutcome { kind: 0, keeper: keeper };
+    }
+    keeper := reload_start(dir, fresh, rest, state);
+    verdict_path := reload_file(dir, "verdict", attempt);
+    answered := reload_await(verdict_path, dir, fresh, RELOAD_LIMIT_MS);
+    verdict := reload_read(verdict_path);
+    if (answered == 1) && starts(verdict, "ok ") {
+        reload_publish(reload_file(dir, "commit", attempt), "");
+        host::remove(request, 0);
+        if reload_await(reload_file(dir, "exit", old), dir, old, RELOAD_LIMIT_MS) == 0 {
+            reload_note(cat(cat("generation ", decimal(old)), " did not return from main within 10 s of handing over: stopping it"));
+            reload_stop(dir, old);
+        }
+        host::wait(old_keeper);
+        reload_publish(reload_file(dir, "go", attempt), "");
+        host::remove(state, 0);
+        mut line := cat(cat("generation ", decimal(fresh)), " took over: ");
+        push_bytes(&mut line, reload_rest(verdict, 3));
+        push_bytes(&mut line, " bytes in ");
+        push_bytes(&mut line, decimal(host::now_ms() - started));
+        push_bytes(&mut line, " ms");
+        reload_note(line);
+        return ReloadOutcome { kind: 0, keeper: keeper };
+    }
+    mut reason := copy("generation ");
+    push_bytes(&mut reason, decimal(fresh));
+    if answered == 1 {
+        reason = reload_rest(verdict, 9);
+    } else if answered == 2 {
+        push_bytes(&mut reason, " ended before it answered (does it open a reload::Session and call resume?)");
+    } else {
+        push_bytes(&mut reason, " did not answer within 10 s (call Session::resume before the program's work)");
+    }
+    reload_stop(dir, fresh);
+    host::wait(keeper);
+    host::remove(request, 0);
+    reload_publish(reload_file(dir, "abort", attempt), "");
+    host::remove(state, 0);
+    mut line := copy("refused: ");
+    push_bytes(&mut line, reason);
+    push_bytes(&mut line, "; generation ");
+    push_bytes(&mut line, decimal(old));
+    push_bytes(&mut line, " keeps running");
+    reload_note(line);
+    return ReloadOutcome { kind: 1, keeper: old_keeper };
+}
+fn run_reload<a, b>(args: &a u8[][], o: &b mut Options) -> u64 {
+    if o.check != 0 {
+        say("grail run --reload: workers run natively; --check runs the checking interpreter instead");
+        return 1;
+    }
+    if host::target() == 3 || host::target() == 4 {
+        say("grail run --reload: needs a POSIX host (Linux or macOS) to stop a worker");
+        return 1;
+    }
+    h := program_home(&o);
+    if h.runtime.len() == 0 {
+        return 1;
+    }
+    mut project := u8[][];
+    if o.file.len() == 0 {
+        project = planned_files();
+    }
+    host::mkdir("target");
+    claimed := claim_directory("target/reload-");
+    if claimed.len() == 0 {
+        say("grail run --reload: cannot create a control directory under target/");
+        return 1;
+    }
+    mut dir := claimed.copy();
+    here := host::cwd();
+    if here.len() != 0 {
+        dir = path_join(here, claimed);
+    }
+    words := reload_build_words(&args);
+    if reload_build(&words, dir, 1) != 0 {
+        reload_remove_tree(dir);
+        return 1;
+    }
+    mut current := watch_stamps(&watch_inputs(&h, &o, &project));
+    // The running generation, and the last one started: a refused worker's number is not reused, so
+    // no file of its attempt is mistaken for the next one's.
+    mut generation := 1;
+    mut last := 1;
+    mut keeper := reload_start(dir, 1, &o.rest, "");
+    mut attempt := 0;
+    mut changed_at := 0;
+    while true {
+        ended := reload_file(dir, "exit", generation);
+        if host::exists(ended) != 0 {
+            word := reload_number(reload_read(ended));
+            host::wait(keeper);
+            reload_remove_tree(dir);
+            return reload_status(word);
+        }
+        host::sleep_ms(RELOAD_POLL_MS);
+        next := watch_stamps(&watch_inputs(&h, &o, &project));
+        now := host::now_ms();
+        if !watch_settled(&current, &next) {
+            changed_at = now;
+            current = next;
+            continue;
+        }
+        current = next;
+        if (changed_at == 0) || (now - changed_at < RELOAD_QUIET_MS) {
+            continue;
+        }
+        changed_at = 0;
+        if o.file.len() == 0 {
+            project = planned_files();
+        }
+        fresh := last + 1;
+        if reload_build(&words, dir, fresh) != 0 {
+            reload_note(cat(cat("the build failed; generation ", decimal(generation)), " keeps running"));
+            continue;
+        }
+        if host::exists(reload_file(dir, "ready", generation)) == 0 {
+            // No session to hand over: the new build starts from scratch.
+            reload_note(cat(cat("generation ", decimal(generation)), " opened no reload::Session: restarting the program"));
+            reload_stop(dir, generation);
+            host::wait(keeper);
+            keeper = reload_start(dir, fresh, &o.rest, "");
+            generation = fresh;
+            last = fresh;
+            continue;
+        }
+        attempt += 1;
+        outcome := reload_hand_over(dir, &o.rest, generation, fresh, keeper, attempt);
+        if outcome.kind != 2 {
+            last = fresh;
+        }
+        if outcome.kind == 0 {
+            keeper = outcome.keeper;
+            generation = fresh;
+        }
+    }
+    return 0;
 }
 // ---- `grail test` -------------------------------------------------------------------------------
 // Use --corpus explicitly for the repository engine; projects never choose scripts by cwd.
@@ -11842,6 +12220,7 @@ fn help() {
     say("  grail bindgen HEADER.h -o OUT.grl  import a C header as extern \"C\" declarations [-I DIR] [-l LIB]");
     say("  grail profile [--rate N] [--out FILE] -- PROGRAM [ARGS]   sampling profile");
     say("  grail run [FILE.grl] [-- ARGS...]");
+    say("  grail run --reload [FILE.grl] [-- ARGS...]   rebuild on change and hand the state to the new build");
     say("  grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--module-root DIR] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("             [--schedule SEED [--schedule-steps N] [--schedule-trace PATH | --schedule-replay PATH]]   seeded task schedule");
     say("                                    compile and run tests/ (in the Grail tree: the regression corpus)");
@@ -13300,6 +13679,7 @@ pub fn is_command<a>(name: &a [u8]) -> bool {
         || eq(name, "profile")
         || eq(name, "cache")
         || eq(name, "unit-build")
+        || eq(name, "reload-worker")
         || eq(name, "llvm-compile")
         || eq(name, "explain")
         || eq(name, "asm")
@@ -13367,6 +13747,9 @@ pub fn run() -> u64 {
     }
     if eq(name, "unit-build") {
         return unit_build_command(&args);
+    }
+    if eq(name, "reload-worker") {
+        return reload_worker_command(&args);
     }
     if eq(name, "llvm-compile") {
         return llvm_compile_command(&args);

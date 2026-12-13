@@ -1,0 +1,553 @@
+module reload;
+
+// Hot reload: a program that `grail run --reload` runs hands its state to the next build of itself
+// instead of losing it (book: chapters/reload.md).
+//
+// The supervisor runs the program as a worker process. When a source changes it builds the program
+// again, and if that build succeeds it asks the running worker to hand over. The worker does that at
+// a point it chooses - `Session::due` between two frames, ticks or audio blocks - by encoding the
+// state it declared into a snapshot: a versioned, typed byte encoding with a schema name, a version,
+// a length and a digest. A fresh worker running the new build decodes the snapshot, checks it and
+// answers; only when it accepts does the old worker return from `main` and the new one go on. When
+// it refuses (a wrong schema, a version this build cannot read, a damaged or misread snapshot) the
+// old worker keeps running with its own state, and the new one ends without running any of its code.
+// Nothing else moves between the two: no memory, no code, no handles, no closures. What the old
+// worker held - windows, devices, files - it releases by returning from `main`, and the new one opens
+// again from its state.
+//
+// Outside a supervisor a session is inactive: `resume` answers None, `due` false and `hand_over`
+// false, so the same program runs unchanged under `grail run` and as a built executable.
+//
+// The supervisor and its workers talk through files in one control directory (GRAIL_RELOAD_DIR):
+//   ready-G        worker generation G can hand over (its schema)
+//   request-G      the supervisor asks worker G to hand over; it holds the attempt number A
+//   state-A        worker G's snapshot for attempt A
+//   verdict-A      the new worker's answer: `ok ...` or `refused: <reason>`
+//   commit-A       the old worker returns from main; abort-A: it keeps running
+//   go-A           the new worker runs its code (written once the old worker has ended)
+// Every file is written whole under another name and renamed into place, so a reader never sees half
+// of one.
+use host;
+use fs;
+use process;
+use xxhash;
+use strings;
+
+// The snapshot's first bytes and its encoding's version: a snapshot this module cannot read is
+// refused by its magic or format before anything else is looked at.
+const MAGIC: u64 = 1145523271; // "GRLD", little-endian
+const FORMAT: u64 = 1;
+// How often `due` looks for a request at most, and how often a waiting worker looks for an answer.
+const CHECK_MS: u64 = 50;
+const POLL_MS: u64 = 5;
+// The value tags of the payload: every value says what it is, so a reader that expects another kind
+// of value is refused at that offset instead of reading the wrong bytes.
+const TAG_U64: u8 = 1;
+const TAG_I64: u8 = 2;
+const TAG_F64: u8 = 3;
+const TAG_BOOL: u8 = 4;
+const TAG_BYTES: u8 = 5;
+const TAG_TEXT: u8 = 6;
+const TAG_COUNT: u8 = 7;
+
+pub enum ErrorKind {
+    // The snapshot ends inside a value.
+    Truncated,
+    // The value at the offset is not the kind the reader asked for.
+    WrongType,
+    // A text value is not UTF-8.
+    BadText,
+    // Not a snapshot of this encoding: wrong magic or format.
+    NotSnapshot,
+    // The payload's digest does not match: the snapshot was damaged.
+    Damaged,
+    // The snapshot holds another program's state.
+    Schema,
+    // The snapshot's version is not one this build reads.
+    Version,
+    // The reader stopped before the end of the payload.
+    Unread,
+    // Saved again, the state is not the snapshot it was read from: `load` misread it.
+    Mismatch,
+    // The snapshot could not be read or written.
+    Io
+}
+
+pub struct Error {
+    pub kind: ErrorKind,
+    // The payload offset the error is at (0 where the error is about the whole snapshot).
+    pub at: u64,
+    pub message: string
+}
+
+impl Error {
+    pub fn show(&self) -> string {
+        self.message.to_string()
+    }
+}
+
+fn error(kind: ErrorKind, at: u64, message: string) -> Error {
+    Error { kind, at, message }
+}
+
+// The name and version of the state a program hands over. A build reads snapshots of its own name
+// whose version is between `oldest` and `version`; `reads_from` widens that to older versions, which
+// `load` then migrates (it asks the reader which version it has).
+pub struct Schema {
+    name: string,
+    version: u64,
+    oldest: u64
+}
+
+pub fn schema(name: &str, version: u64) -> Schema {
+    Schema { name: name.to_string(), version, oldest: version }
+}
+
+impl Schema {
+    pub fn reads_from(self, oldest: u64) -> Schema {
+        mut s := self;
+        if oldest < s.version {
+            s.oldest = oldest;
+        }
+        s
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+// ---- the encoding ------------------------------------------------------------------------------
+
+// Writes the values of a state in order. Each value is tagged with its kind.
+pub struct Writer {
+    bytes: u8[]
+}
+
+fn put_word(out: &mut u8[], v: u64) {
+    for i in 8 {
+        out.push(((v >> (i * 8)) & 255).u8());
+    }
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer { bytes: u8[] }
+    }
+    pub fn u64(&mut self, v: u64) {
+        self.bytes.push(TAG_U64);
+        put_word(&mut self.bytes, v);
+    }
+    pub fn i64(&mut self, v: i64) {
+        self.bytes.push(TAG_I64);
+        put_word(&mut self.bytes, v.wrap_u64());
+    }
+    pub fn f64(&mut self, v: f64) {
+        self.bytes.push(TAG_F64);
+        put_word(&mut self.bytes, v.to_bits());
+    }
+    pub fn bool(&mut self, v: bool) {
+        self.bytes.push(TAG_BOOL);
+        if v {
+            self.bytes.push(1);
+        } else {
+            self.bytes.push(0);
+        }
+    }
+    pub fn bytes(&mut self, v: &[u8]) {
+        self.bytes.push(TAG_BYTES);
+        put_word(&mut self.bytes, v.len());
+        self.bytes.append(v);
+    }
+    pub fn text(&mut self, v: &str) {
+        self.bytes.push(TAG_TEXT);
+        put_word(&mut self.bytes, v.len());
+        self.bytes.append(v);
+    }
+    // The length of a sequence whose elements follow: read back with `Reader::count`.
+    pub fn count(&mut self, n: u64) {
+        self.bytes.push(TAG_COUNT);
+        put_word(&mut self.bytes, n);
+    }
+    // The payload written so far.
+    pub fn payload(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+// Reads the values of a state back, in the order they were written.
+pub struct Reader {
+    bytes: u8[],
+    at: u64,
+    version: u64
+}
+
+impl Reader {
+    // A reader over a bare payload of `version`, as `Writer::payload` gives it.
+    pub fn over(payload: &[u8], version: u64) -> Reader {
+        Reader { bytes: payload.copy(), at: 0, version }
+    }
+    // The version the snapshot was written as: what `load` migrates from.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    // Whether every value has been read.
+    pub fn at_end(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+    pub fn u64(&mut self) -> Error!u64 {
+        self.tag(TAG_U64, "u64")?;
+        self.word()
+    }
+    pub fn i64(&mut self) -> Error!i64 {
+        self.tag(TAG_I64, "i64")?;
+        w := self.word()?;
+        w.wrap_i64()
+    }
+    pub fn f64(&mut self) -> Error!f64 {
+        self.tag(TAG_F64, "f64")?;
+        w := self.word()?;
+        f64::from_bits(w)
+    }
+    pub fn bool(&mut self) -> Error!bool {
+        self.tag(TAG_BOOL, "bool")?;
+        if self.at >= self.bytes.len() {
+            return error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.at}, inside a bool");
+        }
+        b := self.bytes[self.at];
+        self.at += 1;
+        b != 0
+    }
+    pub fn bytes(&mut self) -> Error!u8[] {
+        self.tag(TAG_BYTES, "bytes")?;
+        self.run()
+    }
+    pub fn text(&mut self) -> Error!string {
+        start := self.at;
+        self.tag(TAG_TEXT, "text")?;
+        raw := self.run()?;
+        match raw.to_string() {
+            e: strings::Error => error(ErrorKind::BadText, start, f"the text at byte {start} is not UTF-8"),
+            s: string => s
+        }
+    }
+    pub fn count(&mut self) -> Error!u64 {
+        self.tag(TAG_COUNT, "count")?;
+        self.word()
+    }
+    fn tag(&mut self, want: u8, name: &str) -> Error!() {
+        if self.at >= self.bytes.len() {
+            return error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.at}, where a {name} was expected");
+        }
+        got := self.bytes[self.at];
+        if got != want {
+            return error(ErrorKind::WrongType, self.at, f"byte {self.at} holds a {tag_name(got)}, not a {name}");
+        }
+        self.at += 1;
+        ()
+    }
+    fn word(&mut self) -> Error!u64 {
+        if self.at + 8 > self.bytes.len() {
+            return error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.at}, inside a word");
+        }
+        mut v: u64 = 0;
+        for i in 8 {
+            v = v | (self.bytes[self.at + i].u64() << (i * 8));
+        }
+        self.at += 8;
+        v
+    }
+    fn run(&mut self) -> Error!u8[] {
+        n := self.word()?;
+        if n > self.bytes.len() - self.at {
+            return error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.bytes.len()}, inside {n} bytes at {self.at}");
+        }
+        out := self.bytes[self.at..self.at + n].copy();
+        self.at += n;
+        out
+    }
+}
+
+fn tag_name(tag: u8) -> string {
+    if tag == TAG_U64 {
+        return "u64".to_string();
+    }
+    if tag == TAG_I64 {
+        return "i64".to_string();
+    }
+    if tag == TAG_F64 {
+        return "f64".to_string();
+    }
+    if tag == TAG_BOOL {
+        return "bool".to_string();
+    }
+    if tag == TAG_BYTES {
+        return "bytes".to_string();
+    }
+    if tag == TAG_TEXT {
+        return "text".to_string();
+    }
+    if tag == TAG_COUNT {
+        return "count".to_string();
+    }
+    f"value of unknown kind {tag}"
+}
+
+// ---- snapshots ---------------------------------------------------------------------------------
+
+// `state`, saved by `save`, as a snapshot of `schema`: the header (magic, format, schema name,
+// version, payload length, payload digest) and the payload.
+pub fn encode<S>(schema: &Schema, state: &S, save: fn(&S, &mut Writer) -> ()) -> u8[] {
+    mut w := Writer::new();
+    save(state, &mut w);
+    snapshot(schema, w.payload())
+}
+
+fn snapshot(schema: &Schema, payload: &[u8]) -> u8[] {
+    mut out := u8[];
+    put_word(&mut out, MAGIC);
+    put_word(&mut out, FORMAT);
+    put_word(&mut out, schema.name.len());
+    out.append(&schema.name);
+    put_word(&mut out, schema.version);
+    put_word(&mut out, payload.len());
+    put_word(&mut out, xxhash::hash64(payload, 0));
+    out.append(payload);
+    out
+}
+
+fn header_word(bytes: &[u8], at: u64) -> u64? {
+    if at + 8 > bytes.len() {
+        return None;
+    }
+    mut v: u64 = 0;
+    for i in 8 {
+        v = v | (bytes[at + i].u64() << (i * 8));
+    }
+    Some(v)
+}
+
+// The state in `snapshot`, checked: its magic and format, the schema name, a version this schema
+// reads, the payload's length and digest; then `load` must read every value, and a snapshot of the
+// current version must save back to exactly the same payload, so a `load` that reads fields in the
+// wrong order or drops one is refused rather than trusted.
+pub fn decode<S>(schema: &Schema, snapshot: &[u8], load: fn(&mut Reader) -> Error!S, save: fn(&S, &mut Writer) -> ()) -> Error!S {
+    bad := error(ErrorKind::NotSnapshot, 0, "not a reload snapshot".to_string());
+    magic := header_word(snapshot, 0) ?? return bad;
+    format := header_word(snapshot, 8) ?? return bad;
+    if (magic != MAGIC) || (format != FORMAT) {
+        return bad;
+    }
+    name_len := header_word(snapshot, 16) ?? return bad;
+    if name_len > snapshot.len() {
+        return bad;
+    }
+    name_end := 24 + name_len;
+    version := header_word(snapshot, name_end) ?? return bad;
+    length := header_word(snapshot, name_end + 8) ?? return bad;
+    digest := header_word(snapshot, name_end + 16) ?? return bad;
+    start := name_end + 24;
+    name := &snapshot[24..name_end];
+    if !(name == schema.name.bytes()) {
+        return error(ErrorKind::Schema, 0, f"the snapshot holds `{name.to_text_lossy()}` state, and this build reads `{schema.name}`");
+    }
+    if (version < schema.oldest) || (version > schema.version) {
+        return error(ErrorKind::Version, 0, version_refusal(schema, version));
+    }
+    if (start > snapshot.len()) || (length != snapshot.len() - start) {
+        return error(ErrorKind::Truncated, 0, f"the snapshot holds {snapshot.len() - start.min(snapshot.len())} payload bytes and says {length}");
+    }
+    payload := &snapshot[start..snapshot.len()];
+    if xxhash::hash64(payload, 0) != digest {
+        return error(ErrorKind::Damaged, 0, "the snapshot's digest does not match its payload".to_string());
+    }
+    mut r := Reader::over(payload, version);
+    state := load(&mut r)?;
+    if !r.at_end() {
+        return error(ErrorKind::Unread, r.at, f"load stopped at byte {r.at} of {payload.len()}: the state has values it did not read");
+    }
+    if version == schema.version {
+        mut again := Writer::new();
+        save(&state, &mut again);
+        if !(again.payload() == payload) {
+            return error(ErrorKind::Mismatch, 0, "saved again, the loaded state differs from the snapshot: load reads values into the wrong places".to_string());
+        }
+    }
+    state
+}
+
+fn version_refusal(schema: &Schema, version: u64) -> string {
+    if version > schema.version {
+        return f"the snapshot is `{schema.name}` version {version}, newer than this build's version {schema.version}: a build cannot read state a later one wrote";
+    }
+    if schema.oldest == schema.version {
+        return f"the snapshot is `{schema.name}` version {version}, and this build reads version {schema.version} only (declare `reads_from({version})` and migrate in load)";
+    }
+    f"the snapshot is `{schema.name}` version {version}, and this build reads versions {schema.oldest} to {schema.version}"
+}
+
+// ---- the session -------------------------------------------------------------------------------
+
+// One worker's side of the supervisor's protocol. Inactive (every method a no-op) when the program
+// does not run under `grail run --reload`.
+pub struct Session {
+    schema: Schema,
+    dir: u8[],
+    generation: u64,
+    handed: u8[],
+    checked_at: u64,
+    attempt: u64
+}
+
+// The session of this process for `schema`: what the supervisor said in the environment.
+pub fn session(schema: Schema) -> Session {
+    dir := process::var("GRAIL_RELOAD_DIR") ?? u8[];
+    generation := number(&(process::var("GRAIL_RELOAD_GEN") ?? u8[]));
+    handed := process::var("GRAIL_RELOAD_STATE") ?? u8[];
+    Session { schema, dir, generation, handed, checked_at: 0, attempt: 0 }
+}
+
+fn number(text: &[u8]) -> u64 {
+    mut n: u64 = 0;
+    for b in text {
+        if (b < b'0') || (b > b'9') {
+            break;
+        }
+        n = n * 10 + (b - b'0').u64();
+    }
+    n
+}
+
+fn control(dir: &[u8], name: &str, n: u64) -> u8[] {
+    mut path := dir.copy();
+    path.push(b'/');
+    path.append(name);
+    path.push(b'-');
+    path.append(f"{n}");
+    path
+}
+
+// Writes `data` whole under a temporary name and renames it into place.
+fn publish(path: &[u8], data: &[u8]) -> bool {
+    mut tmp := path.copy();
+    tmp.append(".tmp");
+    fs::write(&tmp, data) ?? return false;
+    fs::rename(&tmp, path) ?? return false;
+    true
+}
+
+impl Session {
+    // Whether a supervisor runs this worker.
+    pub fn active(&self) -> bool {
+        self.dir.len() != 0
+    }
+    // Which build of the program this is: 1 for the first, one more after each handover; 0 outside
+    // a supervisor.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    // The state the previous worker handed over, checked by `decode`, or None for the first worker
+    // (and outside a supervisor). When the snapshot is refused this worker tells the supervisor why
+    // and ends here, before any of its code runs, and the previous worker keeps running. When it is
+    // accepted this waits until the previous worker has ended, so the two never run at once.
+    pub fn resume<S>(&self, load: fn(&mut Reader) -> Error!S, save: fn(&S, &mut Writer) -> ()) -> S? {
+        if !self.active() {
+            return None;
+        }
+        ready := f"{self.schema.name} {self.schema.version}\n";
+        publish(&control(&self.dir, "ready", self.generation), ready.bytes());
+        if self.handed.len() == 0 {
+            return None;
+        }
+        attempt := attempt_of(&self.handed);
+        verdict := control(&self.dir, "verdict", attempt);
+        bytes := match fs::read(&self.handed) {
+            e: fs::Error => {
+                refuse(&verdict, f"the snapshot could not be read: {e.show()}");
+                return None;
+            },
+            b: u8[] => b
+        };
+        state := match decode(&self.schema, &bytes, load, save) {
+            e: Error => {
+                refuse(&verdict, e.message.to_string());
+                return None;
+            },
+            s: S => s
+        };
+        publish(&verdict, f"ok {self.schema.name} {self.schema.version} {bytes.len()}\n".bytes());
+        go := control(&self.dir, "go", attempt);
+        while !fs::exists(&go) {
+            host::sleep_ms(POLL_MS);
+        }
+        Some(state)
+    }
+    // Whether the supervisor has asked this worker to hand over: call it where the state is whole -
+    // between frames, ticks or blocks - and `hand_over` when it says so. It looks at most every 50 ms.
+    pub fn due(&mut self) -> bool {
+        if !self.active() {
+            return false;
+        }
+        if self.attempt != 0 {
+            return true;
+        }
+        now := host::now_ms();
+        if (self.checked_at != 0) && (now - self.checked_at < CHECK_MS) {
+            return false;
+        }
+        self.checked_at = now;
+        request := control(&self.dir, "request", self.generation);
+        if !fs::exists(&request) {
+            return false;
+        }
+        text := fs::read(&request) ?? u8[];
+        self.attempt = number(&text);
+        self.attempt != 0
+    }
+    // Hands `state` to the new worker the supervisor started: saves it, waits for the answer, and
+    // answers true when the new worker took it - this worker then returns from `main`, releasing what
+    // it holds, and must not change anything the new one can see. False: there was no request, or the
+    // new worker refused the state (the supervisor says why), and this worker goes on as it was.
+    pub fn hand_over<S>(&mut self, state: &S, save: fn(&S, &mut Writer) -> ()) -> bool {
+        if !self.due() {
+            return false;
+        }
+        attempt := self.attempt;
+        self.attempt = 0;
+        published := publish(&control(&self.dir, "state", attempt), &encode(&self.schema, state, save));
+        if !published {
+            return false;
+        }
+        commit := control(&self.dir, "commit", attempt);
+        abort := control(&self.dir, "abort", attempt);
+        loop {
+            if fs::exists(&commit) {
+                return true;
+            }
+            if fs::exists(&abort) {
+                return false;
+            }
+            host::sleep_ms(POLL_MS);
+        }
+    }
+}
+
+// The attempt a snapshot path names: `.../state-A`.
+fn attempt_of(path: &[u8]) -> u64 {
+    mut at := path.len();
+    while (at != 0) && (path[at - 1] != b'-') {
+        at -= 1;
+    }
+    number(&path[at..path.len()])
+}
+
+// Tells the supervisor why the snapshot is refused, and ends this worker before its code runs.
+fn refuse(verdict: &[u8], reason: string) {
+    mut text := "refused: ".to_string();
+    text.append(&reason);
+    text.append("\n");
+    publish(verdict, text.bytes());
+    process::exit(3);
+}
