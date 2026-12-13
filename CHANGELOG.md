@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Generic calls:** a named function passed for a callable parameter with a fixed type converts before later arguments fix the call's type arguments (`apply(quiet, 1)` with `fn apply<T>(f: Fn(u64) -> u64, x: T)`). A generic template's effect claims bound its specialisations' callable parameters.
+
 - **Byte formatting policies:** formatting into text (`f"..."`, `format`, `write_fmt` on a `string`, task messages) refuses a byte argument under plain `{}`; write `{b:x}` (hex), `{b:?}` (printable ASCII, other bytes as `\xNN`) or `{b.to_text_lossy()}`. `{:x}` and `{:?}` work for bytes in every sink, and byte sinks (`u8[]`, `println` to stdout) still take raw bytes. `append_format` is now `write_fmt`.
 
 - **Interpolation is f-strings only:** `println("x is {x}")` and `format("{name}")` no longer read bindings. A plain literal that spells a binding in scope is refused with the f-string spelled out; write `f"x is {x}"`, or pass the value to `{}`.

@@ -29066,19 +29066,26 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                 diag_help(&mut c, help);
                 fail(&mut c, text);
             }
-            // A claim bounds what disposing an owned erased callback may do; callers prove it.
+            // A claim bounds what calling and disposing an owned erased callback may do; callers
+            // prove it. A specialisation's claims are its template's.
+            mut claims := claimed_alloc * DROP_NO_ALLOC + claimed_panic * DROP_NO_PANIC
+                + claimed_block * DROP_NO_BLOCK + (deterministic != 0).u64() * DROP_DET;
+            if c.current_spec != 0 {
+                template := c.specs[c.current_spec - 1].template;
+                claims = claims | (c.funcs[template].no_alloc != 0).u64() * DROP_NO_ALLOC
+                    | (c.funcs[template].no_panic != 0).u64() * DROP_NO_PANIC
+                    | (c.funcs[template].no_block != 0).u64() * DROP_NO_BLOCK
+                    | (c.funcs[template].deterministic != 0).u64() * DROP_DET;
+            }
             if ty_kind(&mut c, ty) == 12 {
-                calls := (claimed_alloc * DROP_NO_ALLOC + claimed_panic * DROP_NO_PANIC
-                    + claimed_block * DROP_NO_BLOCK + (deterministic != 0).u64() * DROP_DET) << 8;
+                calls := claims << 8;
                 if calls != 0 {
                     bounded := ty_mode(&mut c, ty) | calls;
                     ty = with_mode(&mut c, ty, bounded);
                 }
             }
             if (ty_kind(&mut c, ty) == 20) && (ty_env(&mut c, ty) == 0) {
-                drops := claimed_alloc * DROP_NO_ALLOC + claimed_panic * DROP_NO_PANIC
-                    + claimed_block * DROP_NO_BLOCK + (deterministic != 0).u64() * DROP_DET;
-                bits := drops + (drops << 8);
+                bits := claims + (claims << 8);
                 if bits != 0 {
                     bounded := ty_mode(&mut c, ty) | bits;
                     ty = with_mode(&mut c, ty, bounded);
@@ -47599,8 +47606,14 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                         known = 0;
                     }
                 }
+                pformal := c.params[template_first + argi];
+                pk := ty_kind(&mut c, pformal);
                 if known != 0 {
-                    context = bind_types(&mut c, c.params[template_first + argi], &map);
+                    context = bind_types(&mut c, pformal, &map);
+                } else if ((pk == 12) || (pk == 20)) && !mentions_unbound(&mut c, pformal, &map) && !closure_at(&mut c, c.pos) {
+                    // A callable parameter whose own type is fixed already: a named function given
+                    // for it is checked against that type (and its invocation bound) where it is named.
+                    context = bind_types(&mut c, pformal, &map);
                 } else if closure_at(&mut c, c.pos) {
                     // A closure argument of a generic call: the parameter types the call already
                     // fixes type its parameters; its result is inferred from its body. For a
@@ -47798,7 +47811,9 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                                     all = false;
                                 }
                             }
-                            if all {
+                            // The parameter's own type may be fixed already (`f: Fn(u64) -> u64` beside
+                            // a `T` a later argument fixes): convert as soon as it names no open slot.
+                            if all || !mentions_unbound(&mut c, formal, &map) {
                                 expected := bind_types(&mut c, formal, &map);
                                 v = function_as_closure(&mut c, v, expected);
                             }
