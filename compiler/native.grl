@@ -895,7 +895,7 @@ struct C {
     // site_pos's position cache (file, byte offset, line, column).
     // `@for f in fields(T)` bindings in scope, innermost last: name, decl, field index.
     ct_loop_names: u8[][],
-    ct_loop_decls: u64[],
+    ct_loop_owners: u64[],
     ct_loop_index: u64[],
     // Frozen declared inputs. A missing input has no digest (an empty file still has one).
     embed_paths: u8[][],
@@ -26422,7 +26422,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         array_big_at: s.array_big_at,
         array_fresh: u64[],
         ct_loop_names: u8[][],
-        ct_loop_decls: u64[],
+        ct_loop_owners: u64[],
         ct_loop_index: u64[],
         embed_paths: vec_borrow(&s.embed_paths),
         embed_data: vec_borrow(&s.embed_data),
@@ -32859,6 +32859,10 @@ fn ct_for<a>(c: &a mut C) {
         fail(&mut c, "fields takes a record type; use variants for an enum");
     }
     count := c.decls[d].count;
+    // Check the whole shape, even when the body only reads names. Charge expansion
+    // before emitting it, including every occurrence inside another unrolled loop.
+    ct_charge(&mut c, count * (close - open));
+    for i in count { check_field_access(&mut c, d, i, open, "reflect"); }
     // The block's tokens are compiled once per field, so a binding whose last use is inside it is
     // still used by the next copy: the same window a run-time loop sets keeps it alive to the end.
     mut start := c.loop_start;
@@ -32871,12 +32875,12 @@ fn ct_for<a>(c: &a mut C) {
     old_end := c.loop_end.replace(end);
     for i in count {
         c.ct_loop_names.push(name.copy());
-        c.ct_loop_decls.push(d);
+        c.ct_loop_owners.push(t);
         c.ct_loop_index.push(i);
         c.pos = open;
         block(&mut c);
         c.ct_loop_names.pop()!;
-        c.ct_loop_decls.pop()!;
+        c.ct_loop_owners.pop()!;
         c.ct_loop_index.pop()!;
     }
     c.loop_start = old_start;
@@ -32896,7 +32900,8 @@ fn ct_loop_binding<a, b>(c: &a mut C, name: &b [u8]) -> u64 {
     return 0;
 }
 fn ct_loop_field_name<a>(c: &a mut C, b: u64) -> u8[] {
-    d := c.ct_loop_decls[b - 1];
+    owner := c.ct_loop_owners[b - 1];
+    d := ty_arg(&mut c, owner);
     first := c.decls[d].first;
     return c.fields[first + c.ct_loop_index[b - 1]].name.copy();
 }
@@ -41788,7 +41793,20 @@ fn field_path<a>(c: &a mut C, id: u64, lty: u64, address: u64) -> Val {
         }
         advance(&mut c);
         field_at := c.pos;
-        f := member_name(&mut c);
+        mut descriptor := 0;
+        mut f := u8[];
+        if eat(&mut c, "@") {
+            n := ident(&mut c);
+            descriptor = ct_loop_binding(&mut c, n);
+            if descriptor == 0 {
+                fail(&mut c, "x.@f needs a field from an enclosing @for f in fields(T)");
+            }
+        } else if kind(&mut c) == 2 {
+            f = tok_text(&mut c, c.pos);
+            advance(&mut c);
+        } else {
+            f = ident(&mut c);
+        }
         if ty_kind(&mut c, ty) == 7 {
             via = 1;
         }
@@ -41843,7 +41861,12 @@ fn field_path<a>(c: &a mut C, id: u64, lty: u64, address: u64) -> Val {
         if decl.is_enum != 0 {
             fail(&mut c, "enum payload requires match or unwrap");
         }
-        k := find_field(&mut c, d, f);
+        mut k := 0;
+        if descriptor != 0 {
+            k = ct_member(&mut c, base.ty, descriptor);
+        } else {
+            k = find_field(&mut c, d, f);
+        }
         if address >= 2 {
             check_field_access(&mut c, d, k, field_at, "write");
         } else {
@@ -42719,23 +42742,12 @@ fn constructed_type<a>(c: &a mut C, decl: u64, hint: u64, map: u64[]) -> u64 {
     return intern_args(&mut c, 8, decl, 0, rs, map);
 }
 // Record member names.
-fn member_name<a>(c: &a mut C) -> u8[] {
-    if kind(&mut c) == 64 {
-        // `x.@f`: the field an `@for` binding names.
-        advance(&mut c);
-        n := ident(&mut c);
-        b := ct_loop_binding(&mut c, n);
-        if b == 0 {
-            fail(&mut c, "x.@f needs a field from an enclosing @for f in fields(T)");
-        }
-        return ct_loop_field_name(&mut c, b);
+fn ct_member<a>(c: &a mut C, receiver: u64, descriptor: u64) -> u64 {
+    owner := c.ct_loop_owners[descriptor - 1];
+    if same_type(&mut c, owner, receiver) == 0 {
+        fail(&mut c, "reflected field belongs to a different record type");
     }
-    if kind(&mut c) == 2 {
-        t := tok_text(&mut c, c.pos);
-        advance(&mut c);
-        return t.copy();
-    }
-    return ident(&mut c);
+    return c.ct_loop_index[descriptor - 1];
 }
 // name ':' type ('=' | ':=') ... ; scans to the end of the statement for an initializer.
 fn typed_binding_ahead<a>(c: &a mut C) -> bool {
@@ -79176,7 +79188,7 @@ pub fn main() -> u64 {
         array_big_at: 0,
         array_fresh: u64[],
         ct_loop_names: u8[][],
-        ct_loop_decls: u64[],
+        ct_loop_owners: u64[],
         ct_loop_index: u64[],
         embed_paths: u8[][],
         embed_data: u8[][],

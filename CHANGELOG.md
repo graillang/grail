@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Typed reflection:** `fields(T)` checks field visibility and `x.@f` requires the concrete owner of `f`. Unrolling is budgeted.
+
 - **Derived ordering:** `@derive(Ord)` rejects floating-point fields and variant payloads without a total order (E6116), including through nested records.
 
 - **Target selection:** Compile-time calls resolve only the selected `@if` arm, including in transitive effect checks.

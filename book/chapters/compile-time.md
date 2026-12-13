@@ -64,6 +64,8 @@ The Rust version spreads the same ideas over `const`, `const _: () = assert!(...
 ## Reflection
 
 `@for f in fields(T) { ... }` compiles its block once per field of a record, in declaration order.
+All fields must be visible. `x.@f` projects the exact field of `T`, not a same-named field on
+another type or another specialization. The compiler charges the expanded body against its work budget.
 Inside, `f.name` is the field's name as a string, `f.index` its position, and `x.@f` the field
 itself, typed as that field is - so one generic function prints, compares or serialises any record:
 
