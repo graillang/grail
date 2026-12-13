@@ -51125,14 +51125,19 @@ fn virtual_expr<a, b, d>(c: &a mut C, label: &b [u8], text: &d [u8]) -> Val {
     saved_cf_local := c.cf_local;
     saved_none_start := c.none_start;
     saved_none_end := c.none_end;
+    saved_scope_end := c.scope_end;
     load_file(&mut c, file);
     c.file = file;
     c.pos = 0;
+    // Positions inside the hole are this virtual source's tokens: a temporary the hole binds (the
+    // `.borrowed` of `&one()`) is scoped to the hole, not to the caller's block.
+    c.scope_end = c.toks.len();
     v := expr(&mut c, 0);
     if kind(&mut c) != 0 {
         diag_help(&mut c, "a `:` at the top of a hole starts its format spec (`{x:04}`); parenthesise an expression that holds one");
         fail(&mut c, "an f-string hole holds one expression");
     }
+    c.scope_end = saved_scope_end;
     load_file(&mut c, saved_file);
     c.file = saved_file;
     c.pos = saved_pos;
@@ -75580,6 +75585,19 @@ fn settle_flex<a>(c: &a mut C, i: u64, value_ty: u64) -> u64 {
     // binary32 cannot represent), so a first assignment inside a loop converts it once.
     if (flex == 2) && is_f32(&mut c, value_ty) {
         out = value_ty;
+        // The binding was compiled as an f64 literal; an f32 holds binary32 bits, so a path that
+        // skips this assignment (`if g > 2.0 { t += g; }`) must not read the binary64 word. Compile
+        // the body again with the binding typed f32 at its declaration (find_hint), as a literal
+        // whose type a later use fixes is. The rewrite below stays for a body out of attempts.
+        if (c.raw == 0) && (c.attempts <= 3) {
+            at := c.locals[i].at;
+            if (at != 0) && (find_hint(&mut c, at) == 0) {
+                c.hints.push(at);
+                c.hints.push(value_ty);
+                c.retry = 1;
+                c.tolerant = 1;
+            }
+        }
         text := tok_text(&mut c, lit);
         mut wide := float_bits_p(&mut c, text, 53);
         mut narrow := float_bits_p(&mut c, text, 24);
