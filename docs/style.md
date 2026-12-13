@@ -11,8 +11,10 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `8f08ae4e` (2026-12-13). The library (`lib/`), `examples/` and the book are
-being moved to this guide module by module.
+Checked against main `c72ab181` (2026-12-13). The library (`lib/`), `examples/` and the book are
+being moved to this guide module by module. The modules the compiler itself links (`lib/core`,
+`lib/iter`, `lib/bytes`, `lib/xxhash`) are compiled by the bootstrap seed, so they adopt a new rule
+only after the next reseed.
 
 ## Principles
 
