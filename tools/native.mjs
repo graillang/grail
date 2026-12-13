@@ -296,6 +296,8 @@ export function assembleDylib(source, output, target = hostTarget, { installName
 }
 
 export function runner(target = hostTarget) {
+  if (process.platform === 'win32' && target === `windows-${hostTarget}`) return [];
+  if (process.platform === 'darwin' && target === `macos-${hostTarget}`) return [];
   targetName(target);
   if (machoTargets.includes(target)) throw new Error(`${target} executables cannot be executed on ${process.platform}; they need macOS hardware (or a Darwin emulator)`);
   if (target === hostTarget) return [];
@@ -307,6 +309,10 @@ export function runner(target = hostTarget) {
   return [existsSync(local) ? local : `qemu-${target}-static`, ...loaderPath];
 }
 export function execute(executable, args = [], target = hostTarget, options = {}) {
+  if (process.platform === 'win32') {
+    runner(target);
+    return spawnSync(executable, args, { cwd: root, maxBuffer: 16 * 1024 * 1024, timeout: 900_000, ...options });
+  }
   // Prevent negative tests from producing host core files; argv is never interpolated.
   return spawnSync('sh', ['-c', 'ulimit -c 0; exec "$@"', 'grail-test', ...runner(target), executable, ...args], {
     cwd: root, maxBuffer: 16 * 1024 * 1024, timeout: 900_000, ...options,

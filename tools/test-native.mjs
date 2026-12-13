@@ -15,10 +15,11 @@ import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, existsSync
 import { join, basename, resolve, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { root, compilerSources, hostTarget, targetName, buildCompiler, compileProgram, execute, useAssemblerOf } from './native.mjs';
+import { root, compilerSources, hostTarget, buildCompiler, compileProgram as compileUnix, execute, useAssemblerOf } from './native.mjs';
 
 const legacyReferenceSyntax = /\b(?:borrow|borrow_mut)\s*\(|(?<!\bfn )\b(?:read|mut)\s*</;
-const targetNames = ['x86_64', 'aarch64', 'riscv64', 'macos-x86_64', 'macos-aarch64'];
+import { compileProgram as compileWindows } from './windows.mjs';
+const targetNames = ['windows-x86_64', 'windows-aarch64', 'x86_64', 'aarch64', 'riscv64', 'macos-x86_64', 'macos-aarch64'];
 const usage = `usage: bun tools/test-native.mjs [TARGET] [PATHS...] [--filter REGEX] [--shard i/n]
                                   [--jobs N] [--list] [--fail-fast] [--update]
 
@@ -81,6 +82,10 @@ function parseArguments(argv) {
     else options.paths.push(arg);
   }
   if (options.target === null) options.target = hostTarget;
+  if (options.target.includes('-') && !options.list) {
+    const system = { darwin: 'macos', win32: 'windows' }[process.platform];
+    if (options.target !== `${system}-${hostTarget}`) throw new Error(`expected native runner for ${options.target}, got ${process.platform}/${process.arch}`);
+  }
   if (!targetNames.includes(options.target)) throw new Error(`unknown target ${options.target}\n${usage}`);
   options.filter = options.filter ? new RegExp(options.filter) : null;
   if (options.shard) {
@@ -269,6 +274,10 @@ function describeDifference(a, b) {
   while (at < a.length && at < b.length && a[at] === b[at]) at++;
   const line = bytes => { const from = bytes.lastIndexOf(10, at - 1) + 1; let to = bytes.indexOf(10, at); if (to < 0) to = bytes.length; return JSON.stringify(bytes.subarray(from, to).toString()); };
   return `first difference at byte ${at}: ${line(a)} / ${line(b)}`;
+}
+function compileProgram(compiler, files, directory, options) {
+  if (options.target.startsWith('windows-')) return compileWindows(compiler, files, directory, options).executable;
+  return compileUnix(compiler, files, directory, { ...options, darwin: options.osRuntime });
 }
 function runCase(test, position, context) {
   const { compiler, target, work, snapshot, runtime, osRuntime, roots } = context;
@@ -554,7 +563,12 @@ function runCase(test, position, context) {
       assert.equal(ifaceResult.stdout.toString(), ran.stdout.toString(), `${test.name}: the interface build prints something else`);
     }
     if (test.signal) {
-      assert.equal(ran.signal, test.signal, `${test.name}: ${ran.status}: ${ran.stderr}`);
+      if (target.startsWith('windows-') && test.signal === 'SIGABRT') {
+        // Windows has no POSIX SIGABRT. rt_hard_exit terminates with precisely 134.
+        assert.equal(ran.status, 134, `${test.name}: ${ran.stderr}`);
+      } else {
+        assert.equal(ran.signal, test.signal, `${test.name}: ${ran.status}: ${ran.stderr}`);
+      }
       if (test.stdout !== undefined) assert.equal(ran.stdout.toString(), test.stdout, test.name);
     } else {
       assert.equal(ran.status, test.status ?? 0, `${test.name}: ${ran.signal}: ${ran.stderr}`);
@@ -613,8 +627,9 @@ function stage(context) {
   mkdirSync(snapshot, { recursive: true });
   const runtime = join(snapshot, 'runtime.grl');
   writeFileSync(runtime, readFileSync(join(root, 'compiler/runtime.grl')));
-  const osRuntime = join(snapshot, 'os-linux.grl');
-  writeFileSync(osRuntime, readFileSync(join(root, 'compiler/os-linux.grl')));
+  const os = context.target.startsWith('windows-') ? 'os-windows.grl' : context.target.startsWith('macos-') ? 'darwin.grl' : 'os-linux.grl';
+  const osRuntime = join(snapshot, os);
+  writeFileSync(osRuntime, readFileSync(join(root, 'compiler', os)));
   // The standard library keeps its layout (a directory holding core.grl), because the compiler
   // recognises stdlib modules by location and compiles them in the stdlib's own modes.
   const stdSnapshot = join(snapshot, 'lib');
@@ -809,7 +824,7 @@ if (options.list) {
 // --jobs N: N children, one stripe each, merged and printed here so the report is identical to a
 // sequential run of the same selection, in case order.
 if (!isChild && options.jobs > 1) {
-  const compiler = buildCompiler();
+  const compiler = process.env.GRAIL_TEST_COMPILER ?? buildCompiler();
   const childArgv = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--jobs') { i++; continue; }

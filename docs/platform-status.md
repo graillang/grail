@@ -14,11 +14,10 @@ backend. A project that has a port plan is not a port.
 
 The compiler emits for the six target rows below: the three Linux ELF targets, Windows x86-64,
 Windows AArch64, and macOS x86-64/AArch64, and the *compiler itself* is a native program on Windows
-x86-64 and on both macOS targets. On this host Linux x86-64 executes natively and the Windows
-compiler executes under Wine; the native lanes in
-[.github/workflows/ci.yml](../../.github/workflows/ci.yml) run the same binaries on
-`windows-latest` and `macos-15`. Linux AArch64 and RISC-V 64 are runnable targets whose qemu lanes
-need a runner, and Windows AArch64 has no ARM64 runner.
+x86-64, Windows ARM64 and both macOS targets. The native lanes in
+[CI](../.github/workflows/ci.yml) use `windows-latest`, `windows-11-arm`, `macos-15`,
+`ubuntu-24.04` and `ubuntu-24.04-arm`. The Linux cross runs use qemu-user; hardware results
+are separate evidence, not inferred from static tests.
 
 | Target | Compiler output | Execution evidence | Status |
 | --- | --- | --- | --- |
@@ -26,7 +25,7 @@ need a runner, and Windows AArch64 has no ARM64 runner.
 | Linux AArch64 | ELF cross-image | cross-build and ELF machine checks; qemu-static used for self-host and the FFI fixtures | **Cross-build + qemu checks** |
 | Linux RISC-V 64 | ELF cross-image | cross-build and ELF machine checks; qemu-static used for self-host and the FFI fixtures | **Cross-build + qemu checks** |
 | Windows x86-64 | PE32+ console images, COFF objects, kernel32 imports, Win32 OS layer; the **compiler itself** as `grail.exe` | `bun tools/windows.mjs check` (the `tests/windows-cases.json` programs execute under Wine: thread join, wake, FFI out-parameters, seven-word calls, a C callback abort); `bun tools/windows.mjs selfhost` runs the native compiler under Wine: it builds hello end to end, and its stage 2 is byte-identical to the Linux compiler's; `grail build` on this host links a PE image with lld-link that runs under Wine | **Executed (under Wine); native CI lane on windows-latest** |
-| Windows AArch64 | ARM64 PE/COFF objects and images, Win64 ARM64 imports | 4 ARM64 images statically verified; no ARM64 runner | **Cross-build only; not executable** |
+| Windows AArch64 | PE32+ compiler and programs, COFF objects, Win64 imports | Checked native and LLVM images; native CI on `windows-11-arm` | **Cross-built on Linux** |
 | macOS x86-64 / AArch64 | Mach-O objects and executables, libSystem layer, platform-module runtime; the **compiler itself** as a Mach-O binary | `bun tools/test-macos.mjs` (objects, images, frameworks, dylibs, signatures) plus both driver links; the compiler cross-builds and links for both targets | **Executed objects; native CI lane on macos-15** |
 
 Linux x86-64 is the only target with full compiler and runtime execution evidence on this host.
@@ -110,14 +109,37 @@ macOS has a libSystem layer and a platform-module runtime, and links frameworks 
 signatures with static LC_LOAD_DYLIB/CodeDirectory verification. It also emits shared Mach-O
 dylibs with explicit `--export` symbol lists, `@rpath/...` install names and `LC_RPATH` entries;
 `tools/macos.mjs` reads back `LC_ID_DYLIB`, the export/import sets and RPATHs. `grail build
---target macos-aarch64|x86_64` assembles and links to a finish on a Linux host: with `GRAIL_SDK`
-it links against a real SDK, and without one the driver writes the libSystem `.tbd` stub
-`tools/macos.mjs` uses (exported from the object's own `nm -u` list), so the image carries the
-`/usr/lib/libSystem.B.dylib` dependency and a valid ad-hoc signature. On Apple hardware the same
+--target macos-aarch64|x86_64` requires a real SDK (`GRAIL_SDK` or `SDKROOT`). The
+inspection-only mock in the static test is not a link target for the CLI. On Apple hardware the same
 path runs with `GRAIL_LINKER=ld` (the system ld64) and the SDK `xcrun` reports. There is still no
 Apple-hardware execution on this host, and signing proves integrity, not trust or notarization.
 Grail-internal calls still use the private register convention; the C ABI is used at imports. The
 macOS images must not be run on Linux.
+
+## Native qualification
+
+`GRAIL_TEST_COMPILER` names the host executable, not a Linux cross compiler. Run
+`bun tools/test-native.mjs TARGET --jobs 2` from a clean checkout with that variable set.
+The same suite checks exact output, traps and diagnostics using the platform runtime;
+`SIGABRT` maps to Windows process status 134. Report failures and skipped counts with the
+commit, runner image, architecture, SDK and compiler SHA-256. Cross-built packages are not
+certified by that build alone. Windows ARM64 `grail build --release` lifts the program to
+LLVM and uses Clang -O2 and lld-link ThinLTO; `--lto=off` keeps separate COFF objects.
+
+For Intel Mac tier 2, repeat the `native-toolchains` Mach-O object build with
+`target="macos-x86_64"` and output `grail-intel.o`. On an actual Intel Mac confirm
+`uname -m` is `x86_64`, install Bun and Xcode command-line tools, and run:
+
+```sh
+export GRAIL_SDK=$(xcrun --sdk macosx --show-sdk-path) GRAIL_LINKER=ld
+clang -arch x86_64 grail-intel.o -o grail-intel
+export GRAIL_TEST_COMPILER=$PWD/grail-intel
+bun tools/test-native.mjs macos-x86_64 --jobs 2
+```
+
+Do not count Rosetta or a signature check as this pass. RV64 tier 2 runs the sharded
+`linux-cross` corpus on QEMU; run `GRAIL=$(bun tools/native.mjs build) python3 tools/test-rv64.py`
+for the positive and negative mixed-C ABI controls.
 
 ## Runtime ABI
 

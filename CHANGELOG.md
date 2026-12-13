@@ -50,6 +50,8 @@
 
 - **Compile-time calls:** `check` and builds interpret initializers and inline calls with target facts, without native probes or stdout decoding. Console output is rejected (E6113); unsupported effects, indirect calls and over-budget computations fail with E6191.
 
+- **Native CI:** Windows x64 and ARM64 and Apple silicon run the shared safety and output corpus with native compilers. RV64 QEMU also checks mixed-C ThinLTO links.
+
 - **Windows ARM64:** `grail build --target windows-aarch64` builds PE32+ images, including LLVM ThinLTO with `--release`. Releases include an ARM64 compiler ZIP and object bundle.
 
 - **Checked release:** Linux main-stack overflow reports the entering function’s first statement as a source location, without walking the exhausted stack.

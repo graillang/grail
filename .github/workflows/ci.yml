@@ -276,6 +276,9 @@ jobs:
           ${{ matrix.qemu }} --version
       - name: Build the host compiler once
         run: bun tools/ci.mjs build --platform linux-x86_64
+      - name: RV64 C ABI, ThinLTO and mismatched-provider controls
+        if: matrix.platform == 'linux-riscv64' && startsWith(matrix.shard, '1/')
+        run: GRAIL=$(bun tools/native.mjs build) python3 tools/test-rv64.py
       - name: Build and cross-test this shard
         env:
           # The emulated compiler compiles the compiler under qemu: well past the 40-minute default.
@@ -340,6 +343,7 @@ jobs:
       matrix:
         include:
           - platform: windows-x86_64
+          - platform: windows-aarch64
           - platform: macos-aarch64
           - platform: macos-x86_64
     steps:
@@ -478,26 +482,31 @@ jobs:
       - name: Build grail.exe and the Mach-O grail
         run: |
           mkdir -p native
-          cp "$(bun tools/windows.mjs compiler)" native/grail.exe
+          for cpu in x86_64 aarch64; do
+            cp "$(bun tools/windows.mjs compiler --target windows-$cpu)" native/grail-$cpu.exe
+          done
           bun -e 'import {buildCompiler,compileOnly,assembleObject,targetCompilerInputs} from "./tools/native.mjs";
             const target="macos-aarch64", s=compileOnly(buildCompiler(),targetCompilerInputs(),".work/mac",{target});
             assembleObject(s,"native/grail-macos-aarch64.o",target)'
-          file native/grail.exe native/grail-macos-aarch64.o
+          file native/*.exe native/grail-macos-aarch64.o
       - uses: actions/upload-artifact@v4
         with:
           name: native-compilers
           path: native/
           if-no-files-found: error
 
-  # Windows x86-64, natively. The downloaded grail.exe is the compiler; every step below is a
-  # command tools/windows.mjs runs under Wine on Linux, so what CI exercises is exactly what the
-  # local Wine check exercises, with real Win32 underneath. LLVM is the whole toolchain: clang
-  # assembles, llvm-ar writes the import library and lld-link links - no Visual Studio is installed
-  # or needed.
   windows-native:
-    name: windows-x86_64 native
+    name: windows-${{ matrix.cpu }} native
     needs: native-toolchains
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cpu: x86_64
+            runner: windows-latest
+          - cpu: aarch64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
@@ -524,36 +533,45 @@ jobs:
       - name: The native compiler builds and runs book examples
         run: |
           mkdir -p out
-          ./native/grail.exe build --target windows-x86_64 book/examples/hello.grl -o out/hello.exe
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} book/examples/hello.grl -o out/hello.exe
           ./out/hello.exe > out/hello.txt
           grep -qx "Hello, world!" out/hello.txt
-          ./native/grail.exe build --target windows-x86_64 book/examples/numbers.grl -o out/numbers.exe
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} book/examples/numbers.grl -o out/numbers.exe
           ./out/numbers.exe > out/numbers.txt
           grep -qx "42" out/numbers.txt
-          ./native/grail.exe build --target windows-x86_64 book/examples/arguments.grl -o out/arguments.exe
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} book/examples/arguments.grl -o out/arguments.exe
           ./out/arguments.exe alpha > out/arguments.txt
           grep -qx "5" out/arguments.txt
       - name: The native compiler builds and runs corpus cases
         run: |
           set -x
           # record_pointers links `lib "shim.o"`: the C shim tools/test-ffi.mjs builds elsewhere.
-          clang --target=x86_64-pc-windows-msvc -O1 -fno-stack-protector -c tests/ffi/shim.c -o tests/ffi/shim.o
+          clang --target=${{ matrix.cpu }}-pc-windows-msvc -O1 -fno-stack-protector -c tests/ffi/shim.c -o tests/ffi/shim.o
           cp tests/ffi/shim.o shim.o
-          ./native/grail.exe build --target windows-x86_64 tests/concurrency/scope_tasks.grl -o out/tasks.exe
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} tests/concurrency/scope_tasks.grl -o out/tasks.exe
           ./out/tasks.exe > out/tasks.txt
           printf '42\n9\n' > out/tasks.expected
           diff out/tasks.txt out/tasks.expected
-          ./native/grail.exe build --target windows-x86_64 tests/ffi/record_pointers.grl -o out/ffi.exe
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} tests/ffi/record_pointers.grl -o out/ffi.exe
           ./out/ffi.exe > out/ffi.txt
           head -1 out/ffi.txt | grep -qx "13"
+      - name: Full native safety and output corpus
+        env:
+          GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-${{ matrix.cpu }}.exe
+        run: bun tools/test-native.mjs windows-${{ matrix.cpu }} --jobs 2
+      - name: ARM64 ThinLTO output
+        if: matrix.cpu == 'aarch64'
+        run: |
+          ./native/grail-aarch64.exe build --target windows-aarch64 --release book/examples/numbers.grl -o out/optimized.exe
+          ./out/optimized.exe | grep -qx '42'
       - name: Self-compile, then run the compiler it produced
         env:
           # No Wine: the compiler binary runs directly on this host.
           GRAIL_WINE: ''
-        run: bun tools/windows.mjs selfhost --existing native/grail.exe --full
+        run: bun tools/windows.mjs selfhost --target windows-${{ matrix.cpu }} --existing native/grail-${{ matrix.cpu }}.exe --full
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-native-output
+          name: windows-${{ matrix.cpu }}-output
           path: out/
           if-no-files-found: error
 
@@ -598,13 +616,16 @@ jobs:
         env:
           GRAIL_LINKER: ld
         run: |
-          # Sequential programs only: the Mach-O runtime cannot start OS threads yet (darwin.grl
-          # rt_thread), so task-parallel corpus cases are not run on this lane.
           for e in records vectors enums closures; do
             ./native/grail-macos-aarch64 build --target macos-aarch64 book/examples/$e.grl -o out/$e
             ./out/$e > out/$e.txt
             python3 -c "import json,sys; d=json.load(open('book/book.json'))['examples']; want=[x['output'] for x in d if x['id']==sys.argv[1]][0]; got=open('out/'+sys.argv[1]+'.txt').read(); sys.exit(0 if got==want else print(sys.argv[1], 'differs', repr(got[:200])) or 1)" $e
           done
+      - name: Full native safety and output corpus
+        env:
+          GRAIL_LINKER: ld
+          GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-macos-aarch64
+        run: bun tools/test-native.mjs macos-aarch64 --jobs 2
       - name: Self-compile
         env:
           GRAIL_LINKER: ld
@@ -621,34 +642,6 @@ jobs:
           name: macos-native-output
           path: out/
           if-no-files-found: error
-
-  # Planned lanes run detection and scaffolding only. `--allow-blocked` turns
-  # the expected "compiler backend not implemented" result into a green job, so
-  # the matrix stays covered without pretending a Windows/macOS binary exists.
-  # windows-x86_64 is a native lane above; windows-aarch64 stays a planned lane (the compiler's
-  # ARM64 Win32 codegen is not implemented yet, so there is nothing to run).
-  windows:
-    name: windows ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-aarch64
-            runner: windows-11-arm
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-      - name: Detect toolchain and report the backend blocker
-        shell: bash
-        run: |
-          bun tools/ci.mjs detect --platform ${{ matrix.platform }}
-          bun tools/ci.mjs build --platform ${{ matrix.platform }} --allow-blocked
-      - name: Package/sign scaffolding stays printable
-        shell: bash
-        run: bun tools/ci.mjs plan
 
   # macos-aarch64 is a native lane above; macos-x86_64 stays here as the signing dry-run lane.
   macos:
