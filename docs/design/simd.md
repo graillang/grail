@@ -90,8 +90,12 @@ Nothing is forwarded or moved across it.
    escape.
 4. 16-byte results cross as `topair`/`frompair` bitcasts, not i64 stores into the vector's storage.
 5. Slice loads use the typed accessors `rt_slot4`/`rt_slot` with their header fact. The lifter then
-   reads `data` and `len` once, outside the loop, and a loop bound of the shorter length lets LLVM
-   drop both checks.
+   can use the shorter length to eliminate checks, but this is **not guaranteed**. Rechecking
+   `bench/simd_dot.grl` on Linux x86-64 at `3761884d` found two last-lane comparisons branching
+   to failure inside `f_main_dot` even in `--release` (`objdump -d --disassemble=f_main_dot`).
+   Testing both lengths directly or using `n - i >= 4` kept both checks. Native `--report-checks`
+   also reported both indices. A future optimisation needs to prove the entire access fits each
+   slice without wrapping; keep `simd-load-is-bounds-checked` as a negative control.
 
 **Measured** (x86-64, `bun tools/bench-simd.mjs`): the dot product of two 4096-element `f32`
 slices, one accumulator, against `bench/simd_dot.c` with SSE2 intrinsics and the same horizontal

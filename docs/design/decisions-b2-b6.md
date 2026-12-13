@@ -100,10 +100,20 @@ deviation without changing the default:
   distinct `authority::Error` value, not an OS error. `docs/authority.md` states the rule and the
   paths it does not cover.
 - `--deny-ambient-host` turns every `host::` reference in a module that has not written `use host;`
-  into a compile error, and `lib/authority.grl` is the only standard-library module that opts in. A
-  program written against `authority::` therefore needs no ambient access at all.
+  into a compile error. `lib/authority.grl` opts in, as do other modules such as `fs`, `env` and
+  `time`. The caller need not opt in to **either** the gated or the ungated route.
 
-Neither is the capability model: `host::` stays ambient unless the switch is given, the switch is
+**Service-declaration evaluation.** Under `grail check --deny-ambient-host`, a bare
+`host::now_ms()` without an opt-in is rejected. A function marked `@no_block` can still call
+`time::unix_seconds()` or `env::var("TZ")`, as it should: nonblocking is not deterministic.
+A transitive service declaration could expose those dependencies, but would not restrict which
+files a retained descriptor can access. Do not add `needs` solely for test substitution: a
+`Clock` interface with `fn now(&self) -> u64` and `expired<T: Clock>(clock: &T, deadline: u64)`
+compiled to separate fixed and live specialisations on native x86-64, with no indirect call.
+For code needing just one instant, pass a `time::Instant` and construct it with `time::at_ns`
+in the test. Revisit transitive summaries when enforcing a concrete component policy.
+
+Neither the library nor the compiler switch is the capability model: `host::` stays ambient unless the switch is given, the switch is
 per-build rather than per-component, and there is still no place to express "this component may not
 spawn processes" for a module the build did not author. Revisit triggers 1-4 are unchanged.
 

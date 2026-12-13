@@ -73,9 +73,9 @@ authority:: functions (--deny-ambient-host) at byte 123 near '('
 ```
 
 The opt-in is the module-level declaration the language already has: `use host;` (or
-`use host::read_file;`). Grail has no attribute syntax, so this reuses an existing declaration
-rather than inventing one. `lib/authority.grl` is the only standard-library module that opts in,
-so a program that uses `authority::` needs no ambient access at all:
+`use host::read_file;`). A caller using `authority::` needs no direct opt-in. Neither does a
+caller using `fs::`, `env::` or `time::` — those modules opt in themselves. The switch checks the
+module spelling `host::`, not the transitive dependencies of its callers:
 
 ```text
 $ grail build --deny-ambient-host     # grail check and grail test forward it too
