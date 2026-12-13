@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **C function pointers:** calls through `cfn` require `unsafe` (E6142). Calling a Grail-defined C callback by name is safe.
+
 - **Native corpus:** count target exclusions only within their selected stripe and check that the merged totals partition the corpus.
 
 - **JSON output:** malformed bytes in diagnostics, paths and test logs are escaped individually while valid Unicode is preserved.

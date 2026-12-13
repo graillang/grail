@@ -281,7 +281,9 @@ extern "C" fn c_apply(callback: cfn(i64) -> i64, value: i64) -> i64;
 - `cfn(P...) -> R` is the type of a C function pointer: one word, no environment, called
   with the C ABI. Only `extern "C"` definitions have such a value, so a closure or an
   ordinary Grail function is a type mismatch where a `cfn` is expected — there is no way
-  to hand C an address it cannot call.
+  to hand C an address it cannot call. A direct call by name to a Grail-defined callback is safe.
+  Every call through a `cfn`, even to that same callback, requires an `unsafe` block at the call
+  site (E6142). A `cfn` never converts to `fn` or `Fn`; use a checked wrapper instead.
 - Taking the address of an `extern "C"` *declaration* (no body) is still rejected: that
   is a symbol C owns, not a Grail value.
 - Generated code preserves the callee-saved registers it allocates and keeps the frame

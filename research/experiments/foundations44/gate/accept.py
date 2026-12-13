@@ -919,7 +919,8 @@ def B01(c):
         "B01",
     )
     c.check("guarded", invoke.replace("return f(0);", "unsafe {return f(0);}"))
-    c.check("direct", cb + "fn main(){cb(1);}", "extern C call requires an unsafe block", control=True)
+    c.check("direct", cb + "fn main(){cb(1);}")
+    c.check("foreign", cb.replace("{x}", ";") + "fn main(){cb(1);}", "extern C call requires an unsafe block", control=True)
     c.check("Grail", "fn cb(x:u64)->u64{x} fn main(){cb(1);}")
 
 
