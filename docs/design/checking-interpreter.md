@@ -84,6 +84,13 @@ constants, the statement table a failure report reads) and hands it to `compiler
    standard library: `Arc::drop` reads and writes the word holding the count cell with plain
    accesses (`lib/rc.grl`), which two handles dropping on two threads do at once.
 
+7. **Initialized bytes.** A block from `alloc_uninit(T, n)` holds no value until it is written: under
+   `--interpret` the front end marks it with an `uninit` line, every byte of it starts unwritten, any
+   write (the runtime's too) writes its bytes, and a read the program makes of a byte not written
+   since is an **uninitialized read**. The allocator returns zeroed memory, so natively such a read
+   quietly gives 0. Inline `Uninit<T>` storage is zero-filled by its own `new()`, so it is not
+   tracked.
+
 The runtime's own code (functions of `runtime.grl` and `os-linux.grl`) is executed but not checked:
 it is what implements allocation. A failure the program itself reports (a bounds check, an
 assertion, a refinement, a stack overflow) is reported exactly as the native program reports it,
@@ -160,11 +167,10 @@ the slowest take minutes, which is what the budget is for.
 2. **Unsafe raw pointers (done).** (a) A shadow tag beside every word gives a pointer the
    allocation it was derived from, so an access outside its own block is out of bounds even when it
    lands in a neighbour. (b) A range-scoped lease tree per allocation for the references made from
-   pointers, as above. Not yet: leases for references the safe checker made (it already proves
-   them), the call-argument reservation (it only matters for those), initialized-byte maps (Grail
-   has no `alloc_uninit` yet: `alloc` zeroes), and strict `expose`/`from_exposed` (an
-   integer-to-pointer round trip keeps its tag, because the value is moved, not recomputed; telling
-   the two apart needs the typed IR's pointer facts).
+   pointers, as above. (c) Initialized-byte maps for `alloc_uninit` blocks. Not yet: leases for
+   references the safe checker made (it already proves them), the call-argument reservation (it only
+   matters for those), and strict `expose`/`from_exposed` (an address keeps its tag through the
+   round trip, because the value is moved, not recomputed).
 3. **Tasks (done).** (a) Threads, the task scheduler's workers and reactor, futexes and epoll as
    interpreter threads under a deterministic schedule. (b) Happens-before tracking over threads, as
    above. Not yet: two tasks that run one after the other on the same worker share that worker's

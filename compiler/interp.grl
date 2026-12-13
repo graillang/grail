@@ -94,6 +94,7 @@ const O_RDTSC: u64 = 57;
 const O_CLTD: u64 = 58;
 const O_ATOM: u64 = 59;
 const O_LEASE: u64 = 60;
+const O_UNINIT: u64 = 61;
 // A tag with this bit names a lease (index + 1 below it); without it, a block (index + 1).
 const LEASE: u64 = 2147483648;
 
@@ -1263,6 +1264,11 @@ fn decode_one<a>(p: &a mut Prog, i: u64) -> bool {
         k += 1;
     }
     mut m := p.text[a..k].copy();
+    if same(m, "uninit") {
+        // `uninit PTR,SIZE`: the block `alloc_uninit` just made holds no value yet.
+        p.op[i] = O_UNINIT;
+        p.w[i] = 8;
+    }
     if starts(m, "lease.") {
         // `lease.mut $N,SLOT` / `lease.shared $N,SLOT`: the reference in SLOT starts a lease of N
         // bytes (emitted under --interpret by `as_ref`/`as_mut`).
@@ -1297,7 +1303,7 @@ fn decode_one<a>(p: &a mut Prog, i: u64) -> bool {
         m.append(rest);
         k = j2;
     }
-    if (p.op[i] != O_LEASE) && !mnemonic(&mut p, i, m) {
+    if (p.op[i] != O_LEASE) && (p.op[i] != O_UNINIT) && !mnemonic(&mut p, i, m) {
         line := p.text[a..e].copy();
         p.error = "instruction ".copy();
         p.error.append(line);
@@ -1510,6 +1516,9 @@ struct M {
     rre: u64[][],
     rws: u32[][],
     rrs: u32[][],
+    // Per byte of a region that holds an `alloc_uninit` block: 1 once written (made on first use,
+    // with every byte written).
+    rinit: u8[][],
     // The other access of a reported race: its instruction and its thread.
     race_site: u64,
     race_thread: u64
@@ -1523,7 +1532,7 @@ fn new_machine() -> M {
         lblock: u64[], lparent: u64[], lbase: u64[], lsize: u64[], lmut: u64[], lalive: u64[], lsite: u64[], lend: u64[],
         bleases: u64[][], lcode: 0,
         ths: Th[], cur: 0, slice: 4096, next_tid: 4242, fds: Fd[], t0_mono: 0, t0_wall: 0, jumped: 0, nsys: 0, nswitch: 0,
-        vc: u64[][], skey: u64[], sval: u64[][], scount: 0, rwe: u64[][], rre: u64[][], rws: u32[][], rrs: u32[][],
+        vc: u64[][], skey: u64[], sval: u64[][], scount: 0, rwe: u64[][], rre: u64[][], rws: u32[][], rrs: u32[][], rinit: u8[][],
         race_site: NONE, race_thread: 0 };
     for i in 16 {
         m.r.push(0);
@@ -1553,6 +1562,7 @@ fn map_region<a>(m: &a mut M, base: u64, size: u64) {
     m.rre.push(u64[]);
     m.rws.push(u32[]);
     m.rrs.push(u32[]);
+    m.rinit.push(u8[]);
     if base == STACK_TOP - STACK_SIZE {
         m.stack_r = index;
     }
@@ -1730,6 +1740,27 @@ fn tag_of<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64) -> u64 {
     }
     return 0;
 }
+// The program reads bytes of an `alloc_uninit` block before anything wrote them.
+fn check_init<a>(m: &a mut M, r: u64, addr: u64, w: u64) {
+    if m.stop != 0 {
+        return;
+    }
+    off := addr - m.rb[r];
+    for q in w {
+        if m.rinit[r][off + q] == 0 {
+            mut why := "uninitialized read: ".copy();
+            why.append(dec(w));
+            why.append(" bytes, of which byte ");
+            why.append(dec(q));
+            why.append(" was never written since `alloc_uninit`");
+            m.why = why;
+            m.stop = 3;
+            id := owner(&m, r, addr);
+            m.code = id;
+            return;
+        }
+    }
+}
 // A check on the program's own access to `[addr, addr + w)`: the bytes must not belong to a block
 // the program freed. (Without provenance a pointer cannot tell its block from a neighbour, so an
 // access landing in another live block is not reported here.)
@@ -1834,6 +1865,9 @@ fn rd<a>(m: &a mut M, addr: u64, w: u64) -> u64 {
     }
     if m.check {
         check_access(&mut m, r, addr, w, false);
+        if m.rinit[r].len() != 0 {
+            check_init(&mut m, r, addr, w);
+        }
     }
     off := addr - m.rb[r];
     if w == 8 {
@@ -1868,6 +1902,11 @@ fn wr<a>(m: &a mut M, addr: u64, w: u64, v: u64) {
         while k <= last {
             m.rtag[r][k] = 0;
             k += 1;
+        }
+    }
+    if m.rinit[r].len() != 0 {
+        for q in w {
+            m.rinit[r][off + q] = 1;
         }
     }
     if w == 8 {
@@ -3693,6 +3732,23 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
     }
     if op == O_ATOM {
         atom(&mut m, p.aux[i]);
+        return;
+    }
+    if op == O_UNINIT {
+        ptr := get(&mut m, &p, j, 8);
+        size := get(&mut m, &p, j + 1, 8);
+        r := region(&mut m, ptr, 1);
+        if (r != NONE) && (size != 0) {
+            if m.rinit[r].len() == 0 {
+                m.rinit[r] = u8[1; m.rm[r].len()];
+            }
+            off := ptr - m.rb[r];
+            mut q: u64 = 0;
+            while (q < size) && (off + q < m.rinit[r].len()) {
+                m.rinit[r][off + q] = 0;
+                q += 1;
+            }
+        }
         return;
     }
     if op == O_LEASE {
