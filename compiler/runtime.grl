@@ -1804,9 +1804,16 @@ fn rt_alloc_slow(n: u64) -> u64 {
 // An allocation whose reused block is cleared from byte `from` on (a word boundary at or below it):
 // rt_grow copies the old contents over the first `from` bytes, so clearing them first was wasted.
 fn rt_alloc_take(n: u64, from: u64) -> u64 {
+    ptr := rt_try_take(n, from);
+    if ptr == 0 {
+        rt_oom(n);
+    }
+    return ptr;
+}
+fn rt_try_take(n: u64, from: u64) -> u64 {
     state := raw_state();
     if 1152921504606846976 < n {
-        rt_oom(n);
+        return 0;
     }
     bin := rt_alloc_bin(n);
     bin8 := bin.wrap_mul(8);
@@ -1845,7 +1852,7 @@ fn rt_alloc_take(n: u64, from: u64) -> u64 {
     left := state.wrap_add(1280).wrap_add(bin8);
     if raw_load(left) == 0 {
         if rt_arena_new(bump, left, size) == 0 {
-            rt_oom(n);
+            return 0;
         }
     }
     fresh := raw_load(bump);
@@ -2127,6 +2134,76 @@ fn rt_shutdown() -> u64 {
     }
     raw_store(state + 32, 0);
     return 0;
+}
+// Non-growing stores deliberately have no edge to the allocator, even in unoptimized code.
+fn rt_push_spare(s: u64, unit: u64, width: u64) -> u64 {
+    n := raw_load(s + 8);
+    if raw_load(s + 16) <= n {
+        rt_fail(1, n, n);
+    }
+    at := raw_load(s).wrap_add(n.wrap_mul(width));
+    if width == 1 {
+        raw_putbyte(at, unit);
+    } else if width == 4 {
+        raw_store32(at, unit);
+    } else {
+        raw_store(at, unit);
+    }
+    raw_store(s + 8, n + 1);
+    return 0;
+}
+fn rt_push_spare_inline(s: u64, src: u64, width: u64) -> u64 {
+    n := raw_load(s + 8);
+    if raw_load(s + 16) <= n {
+        rt_fail(1, n, n);
+    }
+    rt_copy_bytes(raw_load(s).wrap_add(n.wrap_mul(width)), src, width);
+    raw_store(s + 8, n + 1);
+    return 0;
+}
+fn rt_capacity(s: u64) -> u64 {
+    return raw_load(s + 16);
+}
+// The descriptor counts elements. Only initialized bytes move, and a failed fallible
+// reservation leaves even the old data address unchanged. Some byte buffers share a
+// mapping with their header: the interior pointer must never be passed to rt_free.
+fn rt_reserve(s: u64, additional: u64, stride: u64, fallible: u64) -> u64 {
+    n := raw_load(s + 8);
+    cap := raw_load(s + 16);
+    if additional <= cap - n {
+        return 1;
+    }
+    limit := 1152921504606846976 / stride;
+    if (limit < additional) || (limit - additional < n) {
+        if fallible != 0 {
+            return 0;
+        }
+        rt_oom(18446744073709551615);
+    }
+    need := (n + additional) * stride;
+    old := raw_load(s);
+    used := n * stride;
+    mut ptr := 0;
+    if fallible != 0 {
+        rt_allocator_lock();
+        ptr = rt_try_take(need, need);
+        rt_allocator_unlock();
+        if ptr == 0 {
+            return 0;
+        }
+        rt_copy_bytes(ptr, old, used);
+        if (old != 0) && (old != s + 24) {
+            rt_free(old);
+        }
+    } else if old == s + 24 {
+        ptr = rt_alloc_unzeroed(need);
+        rt_copy_bytes(ptr, old, used);
+    } else {
+        ptr = rt_grow_raw(old, used, need);
+    }
+    raw_store(s, ptr);
+    raw_store(s + 16, rt_usable_bytes(need) / stride);
+    return 1;
 }
 fn rt_new() -> u64 {
     return rt_alloc(24);

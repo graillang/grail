@@ -38,6 +38,15 @@ out.
 `v.sort()` sorts any vector whose element type implements the `Ord` interface, imported here with
 `use order::Ord;`; numbers and text already do, and here `Score` sorts by points, highest first.
 
+`T[]::with_capacity(n)` starts empty with room for at least `n` elements. `v.capacity()`
+counts elements, not bytes. `v.reserve(n)` makes room for `n` **additional** elements;
+the heap may round up. It can relocate storage, so finish any borrows first.
+
+With `use vecs;`, `try_reserve(n)` returns `vecs::AllocError!()` and leaves the old
+vector intact on failure. `push_within(item)` never grows the buffer. It returns
+`vecs::Full<T>!()` with the original `value` in the error when there is no room. For
+example, `v.push_within(item)!` insists the capacity you set aside is enough.
+
 A vector's operations are its own methods, with no `use` line: `vecs`, where the generic ones live,
 is linked by a program file that calls one (text's `split`, `trim`, `lines` and `join` come from
 `strings` the same way). A file that declares `module name;` writes `use vecs;` itself. They are `map`,

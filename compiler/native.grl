@@ -29246,6 +29246,10 @@ fn protocol_method_name<a, b>(c: &a mut C, k: u64, name: &b [u8]) -> bool {
     // protocol (`len`, indexed access, growth).
     if (k == 3) || (k == 4) || (k == 5) || (k == 6) || (k == 27) {
         if same(name, "len")
+            || same(name, "capacity")
+            || same(name, "reserve")
+            || same(name, "push_spare")
+            || same(name, "try_grow_by")
             || same(name, "push")
             || same(name, "pop")
             || same(name, "insert")
@@ -55334,7 +55338,7 @@ fn box_method_needs_write<a, b>(c: &a mut C, box_ty: u64, name: &b [u8]) -> u64 
         }
         return 0;
     }
-    if same(name, "push") || same(name, "pop") || same(name, "clear")
+    if same(name, "push_spare") || same(name, "try_grow_by") || same(name, "push") || same(name, "pop") || same(name, "clear")
         || same(name, "insert") || same(name, "remove") || same(name, "swap")
         || same(name, "reverse") || same(name, "truncate") || same(name, "append")
         || same(name, "append_byte") || same(name, "reserve") || same(name, "extend")
@@ -58523,6 +58527,12 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             fail(&mut c, msg);
         }
     }
+    if ((k == 3) || (k == 6)) && same(name, "capacity") {
+        expect(&mut c, ")");
+        slot := apply(&mut c, "rt_capacity", one(xt));
+        release_temporary(&mut c, input);
+        return val(slot, 0);
+    }
     if same(name, "len") {
         expect(&mut c, ")");
         slot := apply(&mut c, "rt_len", one(xt));
@@ -58642,7 +58652,9 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     }
     // Every remaining method mutates its receiver; an unknown name is reported as such before the
     // receiver's mutability is checked.
-    known := same(name, "pop")
+    reserve := ((k == 3) || (k == 6)) && (same(name, "reserve") || same(name, "try_grow_by"));
+    spare := ((k == 3) || (k == 6)) && same(name, "push_spare");
+    known := reserve || spare || same(name, "pop")
         || same(name, "clear")
         || same(name, "truncate")
         || same(name, "reverse")
@@ -58680,6 +58692,18 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     }
     ref_refuse_field_receiver(&mut c, xt);
     require_mutable_binding(&mut c, xt, 0);
+    if reserve {
+        fallible := same(name, "try_grow_by");
+        count := expr_expected(&mut c, 0, 0);
+        expect(&mut c, ")");
+        require_type(&mut c, count.ty, 0);
+        require_write(&mut c, xt);
+        result := reserve_vector(&mut c, xt, xty, count.t, fallible);
+        if fallible {
+            return val(result, bool_type(&mut c));
+        }
+        return val(imm(&mut c, 0), 1);
+    }
     if same(name, "pop") {
         expect(&mut c, ")");
         mut ty := 0;
@@ -58881,8 +58905,8 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
                 invoke(&mut c, "rt_vec_truncatew", args);
                 return val(imm(&mut c, 0), 1);
             }
-            if (code != 0) || (width != 0) {
-                // 4-byte and plain inline elements own nothing: shortening is setting the length.
+            if (code != 0) || (width != 0) || !needs_drop(&mut c, elem) {
+                // Drop-free word, 4-byte and plain inline elements own nothing: shortening is setting the length.
                 invoke(&mut c, "rt_vec_truncate4", two(xt, keep));
                 return val(imm(&mut c, 0), 1);
             }
@@ -58972,7 +58996,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     pstart := c.pos;
     // `v.push(...)` onto a vector: the argument reads the element type as expected type.
     mut pushed := NO_TYPE;
-    if (k == 6) && (c.raw == 0) && same(name, "push") {
+    if (k == 6) && (c.raw == 0) && (spare || same(name, "push")) {
         pushed = ty_arg(&mut c, xty);
     } else if ((k == 3) || (k == 4)) && (c.raw == 0) && same(name, "append") {
         pushed = view_type_of(&mut c);
@@ -59071,7 +59095,21 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     source := place_of(&mut c, bt);
     move_out(&mut c, val(bt, b.ty));
     width := flat_bytes(&mut c, ty_arg(&mut c, base_type(&mut c, xty)));
-    if (k == 6) && (width != 0) {
+    if spare {
+        if (k == 6) && (width != 0) {
+            invoke(&mut c, "rt_push_spare_inline", three(xt, bt, imm(&mut c, width)));
+        } else {
+            mut bytes := 8;
+            if (k == 3) || byte_vector(&mut c, xty) {
+                require_type(&mut c, b.ty, int_type(&mut c, 8, 0));
+                bytes = 1;
+            } else if code != 0 {
+                bytes = 4;
+            }
+            unit := narrow_encode(&mut c, code, bt);
+            invoke(&mut c, "rt_push_spare", three(xt, unit, imm(&mut c, bytes)));
+        }
+    } else if (k == 6) && (width != 0) {
         invoke(&mut c, flat_push(&mut c, b.ty), three(xt, bt, imm(&mut c, width)));
     } else {
         unit := narrow_encode(&mut c, code, bt);
@@ -59930,6 +59968,24 @@ fn promoted_literal<a>(c: &a mut C, cty: u64) -> Val {
     own(&mut c, slot, cty);
     return val(slot, cty);
 }
+fn reserve_vector<a>(c: &a mut C, slot: u64, ty: u64, count: u64, fallible: bool) -> u64 {
+    mut stride := 1;
+    if ty_kind(&mut c, ty) == 6 {
+        elem := ty_arg(&mut c, ty);
+        if !byte_elem(&mut c, elem) {
+            stride = flat_bytes(&mut c, elem);
+            if stride == 0 {
+                stride = 8;
+                if narrow_code(&mut c, elem) != 0 {
+                    stride = 4;
+                }
+            }
+        }
+    }
+    mut args := three(slot, count, imm(&mut c, stride));
+    args.push(imm(&mut c, fallible.u64()));
+    return apply(&mut c, "rt_reserve", args);
+}
 fn finish_type_literal<a>(c: &a mut C, ty: u64) -> Val {
     mut out := ty;
     while is(&mut c, "[") {
@@ -59949,6 +60005,15 @@ fn finish_type_literal<a>(c: &a mut C, ty: u64) -> Val {
     }
     slot := apply(&mut c, "rt_new", u64[]);
     own(&mut c, slot, out);
+    if is(&mut c, "::") && is_at(&mut c, c.pos + 1, "with_capacity") {
+        advance(&mut c);
+        advance(&mut c);
+        expect(&mut c, "(");
+        count := expr_expected(&mut c, 0, 0);
+        expect(&mut c, ")");
+        require_type(&mut c, count.ty, 0);
+        reserve_vector(&mut c, slot, out, count.t, false);
+    }
     return val(slot, out);
 }
 // `T[]` for some `T` (and `u8[]`, which is type 2).

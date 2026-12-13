@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Vector capacity:** `T[]::with_capacity(n)`, `capacity`, `reserve`, `try_reserve` and `push_within` make growth explicit; clearing drop-free vectors is allocation-free.
+
 - **Allocation failures:** heap exhaustion reports the requested byte count and exits 71. Leak aborts name the count still live at exit.
 
 - **Bounds proofs:** raw stores invalidate live and shadowed range facts and prevent hoisting a possibly overwritten loop descriptor.
