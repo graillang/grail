@@ -11,7 +11,7 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `6d005522` (2026-12-13). The library (`lib/`), `examples/` and the book are
+Checked against main `8f08ae4e` (2026-12-13). The library (`lib/`), `examples/` and the book are
 being moved to this guide module by module.
 
 ## Principles
@@ -430,8 +430,8 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   breaks them. Declare `@non_exhaustive pub enum` when it is meant to grow; other packages then
   need a `_` arm, even inside nested patterns, and its own package still lists every variant.
 - **Live.** Patterns nest: literals, ranges and variants inside a payload (`Some(0) =>`,
-  `.Parsed(.Int(1..=9)) =>`). An or-pattern binds a name that every alternative binds at one type
-  (`.Add(n) | .Sub(n) => n`).
+  `.Parsed(.Int(1..=9)) =>`), and tuples inside them (`while let Some((key, value)) = pairs.pop()`).
+  An or-pattern binds a name that every alternative binds at one type (`.Add(n) | .Sub(n) => n`).
 - **Live.** Write `.Variant` when the type is known, arm bodies as expressions (`Some(v) => v,`)
   and braces only for statements. Join alternatives (`.A | .B =>`) and use ranges (`0..=9 =>`).
 - **Live.** `if let` for one interesting case, `let ... else` for an unpacking guard, `while let`
@@ -458,8 +458,10 @@ match self {
   arm.
 - **Live.** `?`, `??` and `expect` select by tag and refuse plain unions and custom enums, even with
   two variants: take those apart with `match`.
-- **Pending (patterns).** A `match` inspects its value without taking it; bindings take ownership
-  only after the guard succeeds.
+- **Live.** A match takes nothing up front: the arm that is chosen, after its guard, consumes the
+  value, and parts it does not bind drop at the arm's end. `_` leaves the value with its owner, so
+  it cannot stand for a failure or a linear value (E6200/E6202): name that arm
+  (`e: io::Error => ..`).
 
 ## Comments and documentation
 
@@ -488,7 +490,6 @@ match self {
 
 | Rule | Stream | Ledger / plan |
 |---|---|---|
-| Match inspects without taking; bindings own only after the guard | outcomes/checker | [patterns](design/foundations-plan.md#patterns) |
 | Borrowing captures by default, non-escaping callbacks, explicit boxing | places | [closures](design/foundations-plan.md#closures) |
 | Library text parameters as `&str` | numbers | [text](design/foundations-plan.md#text) |
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
