@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Edge-sensitive loans:** a loan ends on any path that cannot reach its holder again. Uses in another `if` or `match` arm, or after a statement `return`, no longer keep it alive. The owner can now be used on the other branch or after the join. A function can return the parent on one path and a child reborrow on another, and `match map.get_mut(&k) { Some(v) => return v, None => insert }` is accepted. All invalid study shapes are still rejected. [Design](docs/design/edge-loans.md)
+
 - **Text gates:** `s.get(lo..hi)` is the non-trapping form of `s[lo..hi]` on text and returns an option. `strings::validate(bytes)` checks bytes into a `&str` without copying, and `strings::decode(bytes)` turns an owned `u8[]` into a `string` in place. Both report `strings::Utf8Error { valid_up_to, error_len }`, where `error_len` is 0 for a truncated final character. [Details](book/chapters/bytes-and-text.md).
 
 - **Checking interpreter: leases.** A reference made from a pointer (`as_ref`, `as_mut`) leases the pointee's bytes: a second `&mut` to the same place, or a write through the pointer, ends the first, and using it afterwards is reported as an aliasing violation with where the reference was made and what ended it.

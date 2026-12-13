@@ -408,6 +408,8 @@ struct Local {
     id: u64,
     last: u64,
     born: u64,
+    // The token that ends the binding's scope (its block's `}`), or 0 when it is not a block scope.
+    scope: u64,
     mutable: u64,
     flex: u64,
     lit: u64,
@@ -1615,7 +1617,23 @@ struct C {
     dr_pass: u64,
     // The expansions this file's declarations asked for in the pass being parsed (dr_parse_tail).
     dr_tail: u8[],
-    dr_trace: u64
+    dr_trace: u64,
+    // Edge-sensitive holder liveness (lv_table): the cached block table of the body being checked,
+    // and the position the last unresolved query gave up at (diagnosed by lv_note).
+    lv_file: u64,
+    lv_toks: u64,
+    lv_lo: u64,
+    lv_hi: u64,
+    lv_kinds: u64[],
+    lv_next: u64[],
+    lv_enc: u64[],
+    lv_opens: u64[],
+    lv_stop: u64,
+    lv_unresolved: u64,
+    lv_paths_only: u64,
+    // Positions of `defer` and `errdefer` in the cached body: a deferred body runs at its scope's
+    // exit, out of the token order the analysis follows, so a holder in such a scope stays live.
+    lv_defers: u64[]
 }
 
 fn same<a, b>(x: &a [u8], y: &b [u8]) -> bool {
@@ -8322,6 +8340,309 @@ fn implicit_use<a>(c: &a mut C, ty: u64) -> bool {
     mut path := u64[];
     return drop_reads_loans(&mut c, ty, &mut path);
 }
+// ---- edge-sensitive holder liveness (docs/design/edge-loans.md) ----------------------------------
+//
+// Whether a holder named `name` can be used again on some control-flow path from token `from`,
+// before its scope ends or a whole overwrite replaces its value. Branches that a path cannot reach
+// (the other arm of an `if`, the arms of a `match` after the taken one, the code after a `return`)
+// do not count, which is the difference from the textual last use. Releasing a loan early only
+// costs precision: every later use of a holder is still checked against its loan. The answer is
+// 0 (dead), 1 (live) or 2 (unresolved: the work limit ran out; callers treat it as live).
+const LV_PLAIN: u64 = 1;
+const LV_OPAQUE: u64 = 2;
+const LV_BRANCH: u64 = 3;
+const LV_LOOP: u64 = 4;
+const LV_MATCH: u64 = 5;
+const LV_ARM: u64 = 6;
+const LV_BUDGET: u64 = 20000;
+// The token index after an `if` chain whose branch block closes just before `after`.
+fn lv_chain_end<a>(c: &a mut C, after: u64) -> u64 {
+    mut k := after;
+    while is_at(&mut c, k, "else") {
+        if is_at(&mut c, k + 1, "if") {
+            mut j := k + 2;
+            mut depth := 0;
+            while (kind_at(&mut c, j) != 0) && !((kind_at(&mut c, j) == 123) && (depth == 0)) {
+                t := kind_at(&mut c, j);
+                if (t == 40) || (t == 91) { depth += 1; }
+                if ((t == 41) || (t == 93)) && (depth != 0) { depth -= 1; }
+                j += 1;
+            }
+            if (j >= c.brace_match.len()) || (c.brace_match[j] == 0) { return j; }
+            k = c.brace_match[j];
+        } else {
+            if (k + 1 >= c.brace_match.len()) || (c.brace_match[k + 1] == 0) { return k; }
+            k = c.brace_match[k + 1];
+        }
+    }
+    return k;
+}
+// What each `{` in [lo, hi) opens, where its successor is (lv_next), and for every token the
+// innermost enclosing `{` (lv_enc, index + 1). Cached for the body being checked.
+fn lv_table<a>(c: &a mut C, lo: u64, hi: u64) {
+    if (c.lv_file == c.file + 1) && (c.lv_toks == c.toks.len()) && (c.lv_lo <= lo) && (hi <= c.lv_hi) {
+        return;
+    }
+    c.lv_file = c.file + 1;
+    c.lv_toks = c.toks.len();
+    c.lv_lo = lo;
+    c.lv_hi = hi;
+    mut kinds := u64[];
+    mut next := u64[];
+    mut enc := u64[];
+    mut opens := u64[];
+    for i in lo..hi {
+        kinds.push(0);
+        next.push(0);
+        enc.push(0);
+        opens.push(0);
+    }
+    mut defers := u64[];
+    mut stack := u64[];
+    mut pend_kind := 0;
+    mut pend_head := 0;
+    mut pend_depth := 0;
+    mut depth := 0;
+    for i in lo..hi {
+        k := kind_at(&mut c, i);
+        if stack.len() != 0 {
+            enc[i - lo] = stack[stack.len() - 1] + 1;
+        }
+        if (k == 40) || (k == 91) {
+            depth += 1;
+        } else if ((k == 41) || (k == 93)) && (depth != 0) {
+            depth -= 1;
+        } else if k == 1 {
+            if is_at(&mut c, i, "defer") || is_at(&mut c, i, "errdefer") {
+                defers.push(i);
+            }
+            if is_at(&mut c, i, "if") || is_at(&mut c, i, "match") {
+                pend_kind = LV_BRANCH;
+                if is_at(&mut c, i, "match") { pend_kind = LV_MATCH; }
+                pend_depth = depth;
+            } else if is_at(&mut c, i, "while") || is_at(&mut c, i, "for") || is_at(&mut c, i, "loop") {
+                pend_kind = LV_LOOP;
+                pend_head = 0;
+                if is_at(&mut c, i, "while") { pend_head = i + 1; }
+                pend_depth = depth;
+            }
+        } else if k == 123 {
+            mut prev := 0;
+            if i != 0 { prev = kind_at(&mut c, i - 1); }
+            mut bk := LV_OPAQUE;
+            mut nx := 0;
+            close := c.brace_match[i];
+            if (pend_kind != 0) && (pend_depth == depth) {
+                bk = pend_kind;
+                if bk == LV_BRANCH { nx = lv_chain_end(&mut c, close); }
+                if bk == LV_LOOP {
+                    nx = pend_head;
+                    if nx == 0 { nx = i + 1; }
+                }
+                pend_kind = 0;
+            } else if is_at(&mut c, i - 1, "else") {
+                bk = LV_BRANCH;
+                nx = close;
+            } else if prev == 257 {
+                if (stack.len() != 0) && (kinds[stack[stack.len() - 1] - lo] == LV_MATCH) {
+                    bk = LV_ARM;
+                    nx = c.brace_match[stack[stack.len() - 1]];
+                }
+            } else if (prev == 59) || (prev == 123) || (prev == 125) || is_at(&mut c, i - 1, "unsafe") {
+                bk = LV_PLAIN;
+            }
+            kinds[i - lo] = bk;
+            next[i - lo] = nx;
+            stack.push(i);
+        } else if k == 125 {
+            if stack.len() != 0 {
+                open := stack.pop() ?? panic("stack is not empty");
+                opens[i - lo] = open + 1;
+            }
+        }
+    }
+    c.lv_kinds = kinds;
+    c.lv_next = next;
+    c.lv_enc = enc;
+    c.lv_opens = opens;
+    c.lv_defers = defers;
+    return;
+}
+// Token `i` is a use of `name`: not a field or path segment, a field label, or a new binding.
+fn lv_use<a, b>(c: &a mut C, i: u64, name: &b [u8]) -> bool {
+    k := kind_at(&mut c, i);
+    if (k == 3) || (k == 8) {
+        st := c.toks[i].start;
+        en := c.toks[i].end;
+        return (name.len() + 2 < en - st) && text_mentions(&c.src, st, en, name, k == 3);
+    }
+    if (k != 1) || !is_at(&mut c, i, name) {
+        return false;
+    }
+    if i != 0 {
+        prev := kind_at(&mut c, i - 1);
+        if (prev == 46) || (prev == 260) { return false; }
+    }
+    next := kind_at(&mut c, i + 1);
+    return (next != 58) && (next != 260) && (next != 261);
+}
+// The tokens from `i` to the end of the statement (`;` or the enclosing `}` at depth 0) mention
+// `name`, and where that end is (in `c.lv_stop`).
+fn lv_statement_uses<a, b, d>(c: &a mut C, i: u64, name: &b [u8], budget: &d mut u64) -> bool {
+    mut j := i;
+    mut depth := 0;
+    while kind_at(&mut c, j) != 0 {
+        if budget.* == 0 { return true; }
+        budget.* -= 1;
+        k := kind_at(&mut c, j);
+        if (depth == 0) && ((k == 59) || (k == 125)) {
+            c.lv_stop = j;
+            return false;
+        }
+        if (k == 40) || (k == 91) || (k == 123) { depth += 1; }
+        if ((k == 41) || (k == 93) || (k == 125)) && (depth != 0) { depth -= 1; }
+        if lv_use(&mut c, j, name) { return true; }
+        j += 1;
+    }
+    c.lv_stop = j;
+    return false;
+}
+fn lv_live<a, b>(c: &a mut C, name: &b [u8], from: u64, scope_end: u64, lo: u64, kill_ok: bool) -> u64 {
+    if (lo > from) || (scope_end <= from) || (scope_end > c.toks.len()) || (c.brace_match.len() < c.toks.len()) {
+        return 1;
+    }
+    lv_table(&mut c, lo, scope_end);
+    for d in c.lv_defers.len() {
+        if (lo <= c.lv_defers[d]) && (c.lv_defers[d] < scope_end) {
+            return 1;
+        }
+    }
+    mut budget := LV_BUDGET;
+    mut work := u64[from];
+    mut seen := u64[];
+    while let Some(start) = work.pop() {
+        mut again := false;
+        for s in seen.len() {
+            if seen[s] == start { again = true; }
+        }
+        if again { continue; }
+        seen.push(start);
+        mut j := start;
+        while (j < scope_end) && (kind_at(&mut c, j) != 0) {
+            if budget == 0 { return 2; }
+            budget -= 1;
+            k := kind_at(&mut c, j);
+            if k == 125 {
+                if (j < c.lv_lo) || (j >= c.lv_hi) || (c.lv_opens[j - c.lv_lo] == 0) { return 1; }
+                open := c.lv_opens[j - c.lv_lo] - 1;
+                if open < c.lv_lo { return 1; }
+                bk := c.lv_kinds[open - c.lv_lo];
+                if (bk == LV_BRANCH) || (bk == LV_ARM) {
+                    work.push(c.lv_next[open - c.lv_lo]);
+                    break;
+                }
+                if bk == LV_LOOP {
+                    work.push(c.lv_next[open - c.lv_lo]);
+                    work.push(j + 1);
+                    break;
+                }
+                if (bk == LV_PLAIN) || (bk == LV_MATCH) {
+                    j += 1;
+                    continue;
+                }
+                // The end of a closure, `defer` or literal body the path started inside.
+                return 1;
+            }
+            if k == 123 {
+                if (j < c.lv_lo) || (j >= c.lv_hi) { return 1; }
+                bk := c.lv_kinds[j - c.lv_lo];
+                close := c.brace_match[j] - 1;
+                if bk == LV_BRANCH {
+                    work.push(j + 1);
+                    alt := close + 1;
+                    if is_at(&mut c, alt, "else") {
+                        if is_at(&mut c, alt + 1, "if") {
+                            work.push(alt + 1);
+                        } else {
+                            work.push(alt + 2);
+                        }
+                    } else {
+                        work.push(alt);
+                    }
+                    break;
+                }
+                if bk == LV_LOOP {
+                    work.push(j + 1);
+                    work.push(close + 1);
+                    break;
+                }
+                if (bk == LV_PLAIN) || (bk == LV_MATCH) {
+                    j += 1;
+                    continue;
+                }
+                if bk == LV_ARM {
+                    work.push(j + 1);
+                    j = close + 1;
+                    continue;
+                }
+                // A closure, `defer` or literal: what it mentions counts as used here.
+                for t in (j + 1)..close {
+                    if budget == 0 { return 2; }
+                    budget -= 1;
+                    if lv_use(&mut c, t, name) { return 1; }
+                }
+                j = close + 1;
+                continue;
+            }
+            if k == 1 {
+                pk := kind_at(&mut c, j - 1);
+                // Only a transfer that is a statement ends the path: `x ?? return e` is conditional.
+                at_start := (pk == 59) || (pk == 123) || (pk == 125) || (pk == 257);
+                if at_start && (is_at(&mut c, j, "return") || is_at(&mut c, j, "break") || is_at(&mut c, j, "continue")) {
+                    if lv_statement_uses(&mut c, j + 1, name, &mut budget) { return 1; }
+                    if !is_at(&mut c, j, "return") {
+                        // Every enclosing loop: its head for `continue`, its exit for `break` (a label
+                        // can name an outer one; following all of them only adds paths).
+                        mut e := c.lv_enc[j - c.lv_lo];
+                        while e != 0 {
+                            open := e - 1;
+                            if open < c.lv_lo { return 1; }
+                            if c.lv_kinds[open - c.lv_lo] == LV_LOOP {
+                                if is_at(&mut c, j, "continue") {
+                                    work.push(c.lv_next[open - c.lv_lo]);
+                                } else {
+                                    work.push(c.brace_match[open]);
+                                }
+                            }
+                            e = c.lv_enc[open - c.lv_lo];
+                        }
+                    }
+                    break;
+                }
+                if lv_use(&mut c, j, name) {
+                    prev := kind_at(&mut c, j - 1);
+                    starts := (prev == 59) || (prev == 123) || (prev == 125);
+                    if kill_ok && starts && (kind_at(&mut c, j + 1) == 61) {
+                        // A whole overwrite reads its right side first, then ends the old value.
+                        if lv_statement_uses(&mut c, j + 2, name, &mut budget) { return 1; }
+                        break;
+                    }
+                    return 1;
+                }
+            } else if (k == 3) || (k == 8) {
+                if lv_use(&mut c, j, name) { return 1; }
+            }
+            j += 1;
+        }
+    }
+    return 0;
+}
+fn expire_path_dead<a>(c: &a mut C) {
+    c.lv_paths_only = 1;
+    expire_locals(&mut c);
+    c.lv_paths_only = 0;
+    return;
+}
 fn expire_locals<a>(c: &a mut C) {
     if c.raw != 0 {
         return;
@@ -8330,8 +8651,9 @@ fn expire_locals<a>(c: &a mut C) {
         mut l := &c.locals[i];
         slot := l.id;
         ty := l.ty;
-        last := l.last;
+        mut last := l.last;
         born := l.born;
+        scope := l.scope;
         k := ty_kind(&mut c, ty);
         mut carrier := k == 5 || k == 7 || k == 27;
         root := place_of(&mut c, slot);
@@ -8343,13 +8665,40 @@ fn expire_locals<a>(c: &a mut C) {
             }
         }
         if carrier {
+            mut postpone := 0;
             if last < c.pos {
-                mut postpone := 0;
                 if c.loop_end != 0 {
                     if (born < c.loop_start) && (last < c.loop_end) {
                         postpone = 1;
                     }
                 }
+            }
+            // Compiler-made locals (`__iterator`, `.env`) have no tokens to follow.
+            synthetic := (c.locals[i].name.len() == 0) || (c.locals[i].name[0] == 46) || ((c.locals[i].name.len() > 1) && (c.locals[i].name[0] == 95) && (c.locals[i].name[1] == 95));
+            mut path_dead := false;
+            // A holder from outside the loop being checked keeps its state to the backedge, which is
+            // compared with the loop's entry; only holders made in this iteration end early.
+            in_iteration := (c.loop_end == 0) || (born >= c.loop_start);
+            if (scope != 0) && (born < c.pos) && !synthetic && in_iteration && ((c.lv_paths_only != 0) || (last >= c.pos) || (postpone != 0)) {
+                // No path from here reaches a use, though the text after here may mention one.
+                name := c.locals[i].name.copy();
+                live := lv_live(&mut c, name, c.pos, scope, born, !needs_drop(&mut c, ty));
+                if live == 0 {
+                    path_dead = true;
+                } else if live == 2 {
+                    c.lv_unresolved = c.pos + 1;
+                }
+            }
+            if path_dead {
+                postpone = 0;
+                last = 0;
+            } else if (c.lv_paths_only != 0) && !(synthetic && (i + 1 == c.locals.len()) && same(c.locals[i].name, ".scrutinee")) {
+                // At a block's start only the path analysis ends loans; the textual rule runs after
+                // the first statement, as it always has. The exception is an arm's hidden scrutinee
+                // when the pattern bound nothing from it (`None => {`): no payload carries its loan.
+                last = c.pos;
+            }
+            if last < c.pos {
                 if postpone == 0 {
                     mut r := resource(&mut c, slot);
                     if r != 0 {
@@ -11119,6 +11468,7 @@ fn pred_value<a, b, d, e>(c: &a mut C, pred: Pred, names: &b u8[][], slots: &d u
                     id: slots[k],
                     last: 1000000000,
                     born: 0,
+                    scope: 0,
                     mutable: 0,
                     flex: 0,
                     lit: 0,
@@ -22955,6 +23305,7 @@ fn bind<a>(c: &a mut C, name: u8[], ty: u64, id: u64, mutable: u64) {
                 id: id,
                 last: last,
                 born: from,
+                scope: c.scope_end,
                 mutable: mutable,
                 flex: 0,
                 lit: 0,
@@ -27217,6 +27568,18 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         dr_pass: s.dr_pass,
         dr_tail: u8[],
         dr_trace: s.dr_trace,
+        lv_file: 0,
+        lv_toks: 0,
+        lv_lo: 0,
+        lv_hi: 0,
+        lv_kinds: u64[],
+        lv_next: u64[],
+        lv_enc: u64[],
+        lv_opens: u64[],
+        lv_stop: 0,
+        lv_unresolved: 0,
+        lv_paths_only: 0,
+        lv_defers: u64[],
         par_thr: 1,
         par_thr_ro: 1,
         par_toks_owned: 0,
@@ -68996,6 +69359,8 @@ fn block<a>(c: &a mut C) {
     c.scope_end = end;
     brace := c.pos;
     expect(&mut c, "{");
+    // A branch, arm or loop body starts one successor: loans whose holders no path from here uses end.
+    expire_path_dead(&mut c);
     // One scope of facts per block: what a condition or an arm's pattern stated for it holds here,
     // and a binding's shadowing of a name it mentions ends with it (docs/design/refinements.md).
     pv_ir_open(&mut c);
@@ -74430,6 +74795,7 @@ fn arm_scrutinee<a>(c: &a mut C, slot: u64, ty: u64) {
                 id: slot,
                 last: c.pos,
                 born: c.pos,
+                scope: 0,
                 mutable: 0,
                 flex: 0,
                 lit: 0,
@@ -83496,6 +83862,18 @@ pub fn main() -> u64 {
         dr_pass: 0,
         dr_tail: u8[],
         dr_trace: 0,
+        lv_file: 0,
+        lv_toks: 0,
+        lv_lo: 0,
+        lv_hi: 0,
+        lv_kinds: u64[],
+        lv_next: u64[],
+        lv_enc: u64[],
+        lv_opens: u64[],
+        lv_stop: 0,
+        lv_unresolved: 0,
+        lv_paths_only: 0,
+        lv_defers: u64[],
         exports: u8[][],
         export_hits: u64[],
         specs: Spec[],

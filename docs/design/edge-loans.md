@@ -1,6 +1,6 @@
 # Edge-sensitive loans and the optimizer facts that depend on them
 
-Status: **audit done, analysis in progress** (2026-12-13). The design is the
+Status: **branches implemented; loop holder replacement in progress** (2026-12-13). The design is the
 [loans study](../../research/experiments/foundations44/loans/README.md): a loan's liveness follows
 control-flow edges, not the textual last use of its holder. Before the checker accepts more
 programs, this note records which optimizer facts rely on today's rejections and the tests that
@@ -19,6 +19,28 @@ Implicit destruction counts as a use: a holder whose drop glue can read its loan
 to its drop (S07, `expire_locals` and `drop_reads_loans`). Only a proven whole overwrite of a holder
 kills the loan it held; a field update does not (`loans-control-loop-field-only-update`).
 
+## The analysis
+
+`expire_locals` asks `lv_live` whether any control-flow path from the current statement or block
+start can still use a holder, before its scope ends or a statement-level `holder = value` replaces
+it. A per-body table of what each `{` opens drives the walk: the other arms of an `if` chain or a
+`match` are not successors of the taken arm; a statement `return`, `break` or `continue` ends a
+path (a `return` inside an expression such as `x ?? return e` does not); loop bodies flow back to
+their head and out. Closures, `defer` bodies and literals are scanned only for uses. Each
+query has a fixed budget of 20,000 tokens; an unresolved query keeps the loan live.
+
+At a block's start only this path analysis ends loans, and so does an arm's hidden scrutinee when
+its pattern binds nothing (`None => {`). Holders made by the compiler (`__iterator`) are left to the
+textual rule. So are holders declared outside the loop being checked: the loop body is checked
+once, and its backedge state must match its entry. A scope with a `defer` keeps its holders live.
+
+Ending a loan early can only reject more programs later. Every use of a holder is still checked
+against its loan, so a path the walk misses causes a rejection, not an unchecked access.
+
+Accepted now: the child returned on one path and the parent on another, a reborrow used on one
+branch while the owner is used on the other and after the join, and `match` get-or-insert. Still
+rejected: all seven invalid study shapes and the three optimizer guards.
+
 ## Tests
 
 `bun tools/loan-facts-test.mjs` (`just test-loan-facts`, CI job `loan-facts`) compiles every
@@ -29,8 +51,8 @@ silently. The programs cover branch-dependent growth, a rejoin followed by index
 parent on one path, map get-or-insert, loop holder replacement, indexing beside a grown vector,
 drop order across branches, exclusive/shared parameter pairs and writes through a `mut` literal.
 
-Each edge-sensitive shape the analysis will accept is in `tests/loans` beside its currently
-accepted (sunk or reordered) twin, marked `pending` in `tests/loans/cases.json` with the diagnostic
-it gets today. The harness fails if a pending case is accepted before the marker is removed. Then it
-must pass all six builds. The study's seven invalid controls, the field-only loop update and the
+Each edge-sensitive shape is in `tests/loans` beside its sunk or reordered twin. A shape the
+analysis does not accept yet (`loop_replace`) is marked `pending` in `tests/loans/cases.json`,
+together with the diagnostic it gets today. The harness fails if a pending shape is accepted before
+the marker is removed, and an accepted shape must pass all six builds. The study's seven invalid controls, the field-only loop update and the
 two optimizer guards above are `loans-control-*` cases in `tests/native-cases.json`.
