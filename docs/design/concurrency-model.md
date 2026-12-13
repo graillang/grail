@@ -123,7 +123,7 @@ Windows uses fibers (64 KiB committed in 8 MiB reserved); macOS matches Linux
 - **Runtime blocking call** (`host::read_file`, `write_file`, `command`): from a task,
   `rt_offload` **spawns a new OS thread for that one call** (map 8 MiB, clone, join, unmap) and
   parks the task [V runtime.grl:4083-4133]. [P5: 100 reads take 3 ms in a task, 1 ms on main.]
-- **Descriptor I/O and sleep**: non-blocking syscall, then the task parks on epoll or a `timerfd`
+- **Descriptor I/O and sleep**: non-blocking syscall, then the task parks on epoll or the timer heap
   [V runtime.grl:3875-3912, 3921-3945]. On a plain thread (including a pool job) they block it.
 - **`Mutex`.** A plain thread uses a futex mutex. A green task **does not park: it loops
   `CAS; rt_yield()`** [V runtime.grl:3592-3610]. Correct, and expensive [P3: eight waiters burn
@@ -605,9 +605,8 @@ or yields a handle whose drop waits. The only detach is `thread::detach`, and it
 - **No hidden allocation** on the frame path: job records in frames or the scope block, wait nodes
   in frames, channels pre-sized, stacks warmed. Task `spawn` is one slab record. `@no_alloc`
   already proves the rest per function.
-- **Timers.** A task sleep is a `timerfd` per sleep [V os-linux.grl:463-483]; frame pacing uses
-  `thread::sleep_until` on the thread that owns the frame. A timer wheel in the reactor replaces
-  the per-sleep descriptor (stage 6).
+- **Timers.** A task sleep is an entry in the reactor's timer min-heap (`rt_os_timer`); frame
+  pacing uses `thread::sleep_until` on the thread that owns the frame.
 
 ## 3. Comparisons that changed a decision
 

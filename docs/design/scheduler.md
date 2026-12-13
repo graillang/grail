@@ -264,8 +264,10 @@ runs without it and the operations that wanted it fall back to offload. That is 
 original Windows bug, where the portable scheduler asked for epoll, got a syscall error, and aborted
 the process (status 134 with no output).
 
-- **Linux** - epoll, an `eventfd` for the fence, `timerfd` per sleep. Every registration is
-  `EPOLLONESHOT` and carries the task pointer in its data word; the reactor thread wakes that task.
+- **Linux** - epoll, an `eventfd` for the fence and a timer min-heap in the scheduler block. The
+  reactor waits in `epoll_wait` until the earliest deadline, then wakes the expired sleepers. A
+  sleep holds no descriptor, so many sleeping tasks neither exhaust `RLIMIT_NOFILE` nor fall back
+  to blocking a worker.
 - **Windows** - one I/O completion port created with one thread per worker. The reactor thread
   blocks in `GetQueuedCompletionStatus`; a completion key is the task to wake, 0 is the fence and 1
   says the timer heap changed. A helper thread that finished a blocking operation posts its task to
