@@ -62250,6 +62250,7 @@ fn pattern_loop<a, b>(
     mut payloads := 0;
     mut patmark := 0;
     mut nomatch_entry := ownership::new();
+    mut scrut_byref := 0;
     if pattern != 0 {
         mut s := val(0, 0);
         if iter_owner.len() != 0 {
@@ -62263,6 +62264,14 @@ fn pattern_loop<a, b>(
         } else {
             s = expr(&mut c, 0);
         }
+        // Through a reference (`while let Some(l) = &mut o`) the payload is borrowed in place.
+        mut byref := 0;
+        mut refmode := 0;
+        if (c.raw == 0) && (iter_owner.len() == 0) && (ty_kind(&mut c, s.ty) == 7) && (names.len() == 0) {
+            byref = 1;
+            refmode = ty_mode(&mut c, s.ty);
+        }
+        scrut_byref = byref;
         x := deref(&mut c, s);
         xt := x.t;
         xty := x.ty;
@@ -62279,7 +62288,9 @@ fn pattern_loop<a, b>(
         k := find_field(&mut c, d, variant);
         pty := field_type(&mut c, xty, k);
         tag := rec_load(&mut c, xt, 0, 0);
-        move_out(&mut c, val(xt, xty));
+        if byref == 0 {
+            move_out(&mut c, val(xt, xty));
+        }
         nomatch = label(&mut c);
         get(&mut c, tag, "%rax");
         o(&mut c, "cmpq $");
@@ -62289,21 +62300,34 @@ fn pattern_loop<a, b>(
         nomatch_entry = ownership::snapshot(&c.check);
         patmark = c.locals.len();
         payloads = c.resources.len();
-        payload := payload_load(&mut c, xt, xty, pty);
-        own(&mut c, payload, pty);
-        source := place_of(&mut c, xt);
-        dest := place_of(&mut c, payload);
-        if contains_borrow(&mut c, pty, 0) {
-            transfer_bonds(&mut c, source, dest);
+        // The binding's scope is the loop body.
+        outer_scope := c.scope_end;
+        if is(&mut c, "{") {
+            c.scope_end = block_end(&mut c, c.pos);
         }
-        stored_source(&mut c, payload, pty);
-        free_enum_shell(&mut c, xt, xty);
-        if has_binding != 0 {
-            bind(&mut c, binding.copy(), pty, payload, 0);
-            if names.len() != 0 {
-                tuple_element_bind(&mut c, names, pty, payload);
+        if byref != 0 {
+            if has_binding != 0 {
+                bind_payload_ref(&mut c, binding.copy(), xt, xty, pty, refmode, 0);
+            }
+            arm_scrutinee(&mut c, s.t, s.ty);
+        } else {
+            payload := payload_load(&mut c, xt, xty, pty);
+            own(&mut c, payload, pty);
+            source := place_of(&mut c, xt);
+            dest := place_of(&mut c, payload);
+            if contains_borrow(&mut c, pty, 0) {
+                transfer_bonds(&mut c, source, dest);
+            }
+            stored_source(&mut c, payload, pty);
+            free_enum_shell(&mut c, xt, xty);
+            if has_binding != 0 {
+                bind(&mut c, binding.copy(), pty, payload, 0);
+                if names.len() != 0 {
+                    tuple_element_bind(&mut c, names, pty, payload);
+                }
             }
         }
+        c.scope_end = outer_scope;
     }
     if !endless && (pattern == 0) {
         tests := c.resources.len();
@@ -62361,8 +62385,11 @@ fn pattern_loop<a, b>(
         body_exit := ownership::snapshot(&c.check);
         mark(&mut c, nomatch);
         ownership::restore(&mut c.check, &nomatch_entry);
-        get(&mut c, scrutinee, "%rdi");
-        drop_call(&mut c, scrutty);
+        // A subject reached through a reference belongs to its owner.
+        if scrut_byref == 0 {
+            get(&mut c, scrutinee, "%rdi");
+            drop_call(&mut c, scrutty);
+        }
         cleanup(&mut c, loopmark);
         pop_resources(&mut c, loopmark);
         if terminated == 0 {
@@ -73608,6 +73635,36 @@ fn chain_miss<a, b>(c: &a mut C, payloads: u64, misses: &b mut ownership::State[
 // The subject of `if let`, `let ... else` or `match` has been evaluated into `xt`. When it is an
 // owned temporary that holds no loans, such as `v[i].free.pop()`'s `u64?`, nothing any path binds can borrow
 // what its evaluation borrowed (a receiver, an element reference), so those loans end now.
+// A payload bound through a reference subject (`match &mut o`, `if let Some(l) = &o`): a plain
+// value (a number, `bool`, `char`) is copied into its binder, anything else is borrowed in place with
+// the subject's mode (book, "Binding through a reference").
+fn bind_payload_ref<a>(c: &a mut C, b: u8[], xt: u64, xty: u64, pty: u64, refmode: u64, bind_mut: u64) {
+    if scalar(&mut c, pty) {
+        value := rec_load(&mut c, xt, 1, 0);
+        bind(&mut c, b, pty, value, bind_mut);
+        return;
+    }
+    at := payload_ref_word(&mut c, xt, xty, pty);
+    n := payload_reference(&mut c, at, xty, pty);
+    refty := reference_type(&mut c, pty, refmode);
+    root := place_of(&mut c, xt);
+    target := member_place(&mut c, root, 1, pty);
+    authority := authority_of(&mut c, xt);
+    c.resources.push(Resource {
+        slot: n,
+        ty: refty,
+        flag: 0,
+        base: xt + 1,
+        field: 1,
+        via: 1,
+        place: 0,
+        target: target,
+        authority: authority,
+    });
+    r := borrow_reference(&mut c, n, refty, xt, target, refmode);
+    bind(&mut c, b, r.ty, r.t, bind_mut);
+    return;
+}
 fn subject_evaluated<a>(c: &a mut C, tests: u64, xt: u64, xty: u64) {
     if (c.raw != 0) || is_local_slot(&mut c, xt) || contains_borrow(&mut c, xty, 0) {
         return;
@@ -73664,6 +73721,14 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     tests := c.resources.len();
     // The subject stops before `&&`: a let chain continues after it.
     s := expr(&mut c, 3);
+    // Through a reference (`if let Some(l) = &mut o`) the payload is borrowed in place, as `match`
+    // does it; a tuple pattern still takes the value apart.
+    mut byref := 0;
+    mut refmode := 0;
+    if (c.raw == 0) && (ty_kind(&mut c, s.ty) == 7) && (names.len() == 0) {
+        byref = 1;
+        refmode = ty_mode(&mut c, s.ty);
+    }
     x := deref(&mut c, s);
     xt := x.t;
     xty := x.ty;
@@ -73682,10 +73747,12 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     pty := field_type(&mut c, xty, k);
     tag := rec_load(&mut c, xt, 0, 0);
     // The representation is settled on both paths before the test (see match_statement).
-    if c.raw == 0 {
+    if (c.raw == 0) && (byref == 0) {
         materialise(&mut c, xt, xty);
     }
-    subject_evaluated(&mut c, tests, xt, xty);
+    if byref == 0 {
+        subject_evaluated(&mut c, tests, xt, xty);
+    }
     before := ownership::snapshot(&c.check);
     no := label(&mut c);
     end := label(&mut c);
@@ -73694,24 +73761,40 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     on(&mut c, k);
     o(&mut c, ",%rax\n");
     jump(&mut c, "jne", no);
-    move_out(&mut c, val(xt, xty));
     mark := c.locals.len();
-    payloads := c.resources.len();
-    payload := payload_load(&mut c, xt, xty, pty);
-    own(&mut c, payload, pty);
-    source := place_of(&mut c, xt);
-    dest := place_of(&mut c, payload);
-    if contains_borrow(&mut c, pty, 0) {
-        transfer_bonds(&mut c, source, dest);
+    mut payloads := c.resources.len();
+    // The bindings' scope is the body, not the block around the `if let`: a later binding of the same
+    // name there is another binding.
+    outer_scope := c.scope_end;
+    if is(&mut c, "{") {
+        c.scope_end = block_end(&mut c, c.pos);
     }
-    stored_source(&mut c, payload, pty);
-    free_enum_shell(&mut c, xt, xty);
-    if has_binding != 0 {
-        bind(&mut c, binding, pty, payload, 0);
-        if names.len() != 0 {
-            tuple_element_bind(&mut c, &names, pty, payload);
+    if byref != 0 {
+        if has_binding != 0 {
+            bind_payload_ref(&mut c, binding, xt, xty, pty, refmode, 0);
+        }
+        // The subject's reference lives only while a payload reference does, as in `match &x`.
+        arm_scrutinee(&mut c, s.t, s.ty);
+    } else {
+        move_out(&mut c, val(xt, xty));
+        payloads = c.resources.len();
+        payload := payload_load(&mut c, xt, xty, pty);
+        own(&mut c, payload, pty);
+        source := place_of(&mut c, xt);
+        dest := place_of(&mut c, payload);
+        if contains_borrow(&mut c, pty, 0) {
+            transfer_bonds(&mut c, source, dest);
+        }
+        stored_source(&mut c, payload, pty);
+        free_enum_shell(&mut c, xt, xty);
+        if has_binding != 0 {
+            bind(&mut c, binding, pty, payload, 0);
+            if names.len() != 0 {
+                tuple_element_bind(&mut c, &names, pty, payload);
+            }
         }
     }
+    c.scope_end = outer_scope;
     // `&& condition` and `&& let Q = e`, left to right: each success commits at once and its
     // bindings scope over the rest of the chain and the body. A later miss cannot roll an earlier
     // move back: it drops what the chain has bound and takes the `else`.
@@ -73810,7 +73893,7 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     mark(&mut c, no);
     ownership::restore(&mut c.check, &before);
     c.terminated = 0;
-    if miss_discharges(&mut c, xty, k) {
+    if (byref == 0) && miss_discharges(&mut c, xty, k) {
         move_out(&mut c, val(xt, xty));
         get(&mut c, xt, "%rdi");
         drop_call(&mut c, xty);
@@ -75736,30 +75819,7 @@ fn let_else_stmt<a>(c: &a mut C) {
     }
     if byref != 0 {
         if has_binding != 0 {
-            if scalar(&mut c, pty) {
-                value := rec_load(&mut c, xt, 1, 0);
-                bind(&mut c, binding, pty, value, bind_mut);
-            } else {
-                at_w := payload_ref_word(&mut c, xt, xty, pty);
-                n := payload_reference(&mut c, at_w, xty, pty);
-                refty := reference_type(&mut c, pty, refmode);
-                root := place_of(&mut c, xt);
-                target := member_place(&mut c, root, 1, pty);
-                authority := authority_of(&mut c, xt);
-                c.resources.push(Resource {
-                    slot: n,
-                    ty: refty,
-                    flag: 0,
-                    base: xt + 1,
-                    field: 1,
-                    via: 1,
-                    place: 0,
-                    target: target,
-                    authority: authority,
-                });
-                r := borrow_reference(&mut c, n, refty, xt, target, refmode);
-                bind(&mut c, binding, r.ty, r.t, bind_mut);
-            }
+            bind_payload_ref(&mut c, binding, xt, xty, pty, refmode, bind_mut);
         }
     } else {
         payload := payload_load(&mut c, xt, xty, pty);
@@ -79064,34 +79124,7 @@ fn match_statement<a>(c: &a mut C) {
                 expect(&mut c, ")");
             }
             if b.len() != 0 {
-                if scalar(&mut c, pty) {
-                    value := rec_load(&mut c, xt, 1, 0);
-                    bind(&mut c, b, pty, value, 0);
-                } else {
-                    at := payload_ref_word(&mut c, xt, x.ty, pty);
-                    n := payload_reference(&mut c, at, x.ty, pty);
-                    refty := reference_type(&mut c, pty, refmode);
-                    root := place_of(&mut c, xt);
-                    target := member_place(&mut c, root, 1, pty);
-                    authority := authority_of(&mut c, xt);
-                    c
-                        .resources
-                        .push(
-                            Resource {
-                                slot: n,
-                                ty: refty,
-                                flag: 0,
-                                base: xt + 1,
-                                field: 1,
-                                via: 1,
-                                place: 0,
-                                target: target,
-                                authority: authority,
-                            }
-                        );
-                    r := borrow_reference(&mut c, n, refty, xt, target, refmode);
-                    bind(&mut c, b, r.ty, r.t, 0);
-                }
+                bind_payload_ref(&mut c, b, xt, x.ty, pty, refmode, 0);
             }
         } else {
             // A by-value constructor arm consumes the value once its guard holds: a copied scalar

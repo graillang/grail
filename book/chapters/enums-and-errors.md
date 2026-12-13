@@ -287,7 +287,8 @@ binder. Any other payload is borrowed from the scrutinee with the reference's mo
 tuple, a vector, a string, a reference, even a record that is Copy. Through `&mut`, `B(p) => p.x = 10`
 therefore updates the payload in place, while `A(n) => n + 1` works on a copy. There are no binding
 keywords (`ref`, `copy`, `move`) to learn: by value a match moves, through a reference it copies
-plain values and borrows the rest.
+plain values and borrows the rest. `if let`, `let .. else` and `while let` bind the same way through a reference
+(`if let Some(p) = &mut slot { p.x = 10; }`).
 
 ## When a match takes its value
 

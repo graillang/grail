@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **`if let` through a reference:** `if let`, `let ... else` and `while let` on `&x` or `&mut x` bind payloads in place, as `match` does. A record is borrowed with the reference's mode and a plain value is copied. Previously they tried to move out of the borrowed value (E0007).
+
 - **macOS backtraces:** `host::backtrace` (and `errs::traced`) no longer aborts on macOS at the outermost frame, whose return address is 0.
 
 - **Faster development builds:** a signed ordering (`a < b` on `i64`, `i32`, ..) flips both operands in registers instead of saving each to the frame; a disc scan with signed bounds tests runs 12% fewer instructions.
