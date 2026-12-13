@@ -3153,6 +3153,7 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
         dead_defs(&mut o, s, first, last);
     }
     fold_addresses(&mut o, s, last);
+    skip_dead_runs(&mut o, last);
     newframe := compact(&mut o, s, prologue, ns);
     // Rule 3 (call ABI S4): of the cleared range, only the slots that may be read before written.
     mut zkeep := u64[];
@@ -8683,6 +8684,67 @@ fn vr_cleanup<a, b>(o: &a mut ir::Body, s: &b [u8], f: &mut F, first: u64, last:
         }
         if stores {
             dead_stores(&mut o, &mut f, first, last);
+        }
+    }
+}
+// `jmp L` over lines nothing reaches falls through to L. Threading a loop condition's `&&` sends its
+// failure jumps straight to the exit and leaves `jmp .L10; .L9: jmp .L8; .L10:` - a taken jump every
+// iteration around a line no jump names. Where every line between a `jmp` and its target below is a
+// directive, a label no live line names, or an instruction after such a label or the jump (so never
+// run), those instructions and the jump go.
+fn skip_dead_runs<a>(o: &a mut ir::Body, last: u64) {
+    mut named := u64[0; last];
+    for i in last {
+        if o.del[i] != 0 {
+            continue;
+        }
+        // An indirect jump may land on any label.
+        if (o.op[i] == 16) && (o.k0[i] != 4) {
+            return;
+        }
+        for j in 2 {
+            mut k := o.k0[i];
+            mut v := o.v0[i];
+            if j != 0 {
+                k = o.k1[i];
+                v = o.v1[i];
+            }
+            if (k == 4) && (v != 0) {
+                n := v - 1;
+                if (n < o.base) || (o.table.len() <= n - o.base) || (o.table[n - o.base] == 0) {
+                    return;
+                }
+                named[o.table[n - o.base] - 1] = 1;
+            }
+        }
+    }
+    for i in last {
+        if (o.del[i] != 0) || (o.op[i] != 16) || (o.tr[i] != 0) {
+            continue;
+        }
+        t := jump_target(&o, i);
+        if (t >= last) || (t <= i) {
+            continue;
+        }
+        mut ok := true;
+        for x in t - i - 1 {
+            y := i + 1 + x;
+            if (o.del[y] != 0) || (o.op[y] == 101) {
+                continue;
+            }
+            if ((o.op[y] == 100) && (named[y] != 0)) || (o.tr[y] != 0) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            for x in t - i - 1 {
+                y := i + 1 + x;
+                if (o.del[y] == 0) && (o.op[y] != 100) && (o.op[y] != 101) {
+                    kill(&mut o, y);
+                }
+            }
+            kill(&mut o, i);
         }
     }
 }

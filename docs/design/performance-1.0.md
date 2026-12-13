@@ -140,6 +140,12 @@ whole-operand SIMD lines in an SSE register, and deletes the setups no line read
 and aos2soa from 11.3 to 6.5 ns per record; both are still well behind release, on their shuffles
 and their loads' bounds checks.
 
+A loop condition `a && b` left a taken jump per iteration in development builds: once its failure
+jumps are threaded straight to the exit, `jmp .L10; .L9: jmp .L8; .L10:` remains, a jump over a line
+no jump names. `skip_dead_runs` deletes the unreachable lines between a `jmp` and its target and the
+jump with them: the dot loop above runs 44.0 M → 41.9 M instructions (2,000 rounds). The `bench/`
+programs, whose hot loops test one condition, are unchanged.
+
 ### What checked arithmetic costs in release builds (backlog 6)
 
 `--overflow=wrap` no longer exists, so the unchecked baseline is a measurement-only compiler (not

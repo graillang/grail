@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Faster development builds:** a loop whose condition is `a && b` no longer jumps over a dead line on every iteration (the SIMD dot product runs 5% fewer instructions).
+
 - **Checking interpreter: uninitialized reads.** A read of bytes of an `alloc_uninit` block that nothing has written yet is reported with the block's allocation site (natively it reads the allocator's zeroes).
 
 - **Let chains:** `if let P = e && condition && let Q = f { .. }` tests left to right. Each match commits its bindings for the rest of the chain, and a later miss drops what the chain bound before the `else`.
