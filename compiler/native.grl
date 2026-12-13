@@ -27781,7 +27781,7 @@ fn par_worker_entry<a>(c: &a mut C, files: u64, out_addr: u64) {
     items := c.par_items.replace(ParItem[]);
     used := c.fn_used.replace(u8[][]);
     unsafe {
-        out_addr.mut_ptr<ParWorkerOut>().write(ParWorkerOut { items: items, used: used, ok: 1 });
+        from_exposed<ParWorkerOut>(out_addr).write(ParWorkerOut { items: items, used: used, ok: 1 });
     }
     return;
 }
@@ -28035,8 +28035,8 @@ fn par_fork<a>(c: &a mut C, file: u64, off: u64, want: u64) -> u64 {
                 arg_addr = arg_ptr.addr();
                 rec := thread_spawn_raw(|| {
                     unsafe {
-                        mut arg := arg_addr.mut_ptr<ParWorkerArg>().read();
-                        arg_addr.mut_ptr<ParWorkerArg>().free();
+                        mut arg := from_exposed<ParWorkerArg>(arg_addr).read();
+                        from_exposed<ParWorkerArg>(arg_addr).free();
                         if arg.die != 0 {
                             assert(false);
                         }
@@ -28044,14 +28044,14 @@ fn par_fork<a>(c: &a mut C, file: u64, off: u64, want: u64) -> u64 {
                         par_worker_detach(&mut arg.c);
                     }
                 });
-                words := rec.mut_ptr<u64>();
+                words := from_exposed<u64>(rec);
                 words.add(2).write(33554432);
                 why := host::thread_start(rec);
                 if why != 0 {
-                    mut arg := arg_addr.mut_ptr<ParWorkerArg>().read();
-                    arg_addr.mut_ptr<ParWorkerArg>().free();
+                    mut arg := from_exposed<ParWorkerArg>(arg_addr).read();
+                    from_exposed<ParWorkerArg>(arg_addr).free();
                     par_worker_detach(&mut arg.c);
-                    out_addr.mut_ptr<ParWorkerOut>().free();
+                    from_exposed<ParWorkerOut>(out_addr).free();
                     c.par_fail = 1;
                     break;
                 }
@@ -28122,10 +28122,10 @@ fn par_collect<a>(c: &a mut C, k: u64) {
                 host::thread_forget_failure(rec);
             }
             host::thread_release(rec);
-            if out_addr.mut_ptr<u64>().read() != 0 {
-                out = out_addr.mut_ptr<ParWorkerOut>().read();
+            if from_exposed<u64>(out_addr).read() != 0 {
+                out = from_exposed<ParWorkerOut>(out_addr).read();
             }
-            out_addr.mut_ptr<ParWorkerOut>().free();
+            from_exposed<ParWorkerOut>(out_addr).free();
         }
         mut what := copy_bytes("collected-");
         decimal(&mut what, k);
@@ -60803,7 +60803,7 @@ fn scalar_postfix_name<a>(name: &a [u8]) -> bool {
     if (int_name(name) != 0) || same(name, "f32") || same(name, "f64") || same(name, "char") {
         return true;
     }
-    if same(name, "bits") || same(name, "exact_bits") || same(name, "ptr") || same(name, "mut_ptr") {
+    if same(name, "bits") || same(name, "exact_bits") {
         return true;
     }
     if same(name, "canonical_bits") || same(name, "canonicalize_nan") {
@@ -60844,19 +60844,6 @@ fn from_exposed_builtin<a>(c: &a mut C, expected: u64) -> Val {
     return val(x.t, intern_full(&mut c, 34, pointee, mode, u64[]));
 }
 fn scalar_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8], lstart: u64, dot_at: u64, targ: u64) -> Val {
-    if same(name, "ptr") || same(name, "mut_ptr") {
-        // `addr.ptr<T>()` is `*T`, `addr.mut_ptr<T>()` is `*mut T`: a pointer at the address. An
-        // address carries no provenance, so the caller vouches for it.
-        expect(&mut c, ")");
-        raw_pointer_gate(&mut c, name);
-        if !integer(&mut c, xty) {
-            fail(&mut c, "`addr.ptr<T>()` and `addr.mut_ptr<T>()` take an integer address");
-        }
-        if targ == NO_TYPE {
-            fail(&mut c, "name the pointee: `addr.ptr<T>()` is `*T`, `addr.mut_ptr<T>()` is `*mut T`");
-        }
-        return val(xt, intern_full(&mut c, 34, targ, same(name, "mut_ptr").u64(), u64[]));
-    }
     if same(name, "wrap_add") || same(name, "wrap_sub") || same(name, "wrap_mul") || same(name, "wrap_pow") {
         return int_wrap_method(&mut c, xt, xty, name, lstart, dot_at);
     }
@@ -61272,14 +61259,14 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     dot_at := c.pos;
     advance(&mut c);
     name := ident(&mut c);
-    // `addr.ptr<T>()`, `p.to_vec<T>(n)`: the built-in methods that name a type take it here.
+    // `p.as_cfn<T>()`, `p.to_vec<T>(n)`: the built-in methods that name a type take it here.
     mut targ := NO_TYPE;
     if is(&mut c, "<") {
         advance(&mut c);
         targ = parse_type(&mut c);
         expect(&mut c, ">");
-        if !(same(name, "ptr") || same(name, "mut_ptr") || same(name, "as_cfn") || same(name, "to_vec")) {
-            fail(&mut c, "only the built-in methods `addr.ptr<T>()`, `addr.mut_ptr<T>()`, `p.as_cfn<T>()` and `p.to_vec<T>(n)` take a type argument");
+        if !(same(name, "as_cfn") || same(name, "to_vec")) {
+            fail(&mut c, "only the built-in methods `p.as_cfn<T>()` and `p.to_vec<T>(n)` take a type argument (an address becomes a pointer with `from_exposed<T>(addr)`)");
         }
     }
     expect(&mut c, "(");
@@ -61518,8 +61505,8 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         }
     }
     // The built-in scalar methods: conversions (`x.u8()`, `x.f64()`, `x.wrap_u8()`), bit patterns
-    // (`x.bits()`, `x.exact_bits()`), wrapping arithmetic (`x.wrap_add(y)`) and pointers made from
-    // an address (`addr.ptr<T>()`). No impl may define these names (builtin_method_name).
+    // (`x.bits()`, `x.exact_bits()`) and wrapping arithmetic (`x.wrap_add(y)`). No impl may define
+    // these names (builtin_method_name).
     if ((xty == 0) || (k == 18) || (k == 19) || (k == 21) || (k == 22)) && scalar_postfix_name(name) {
         return scalar_method(&mut c, xt, xty, name, lstart, dot_at, targ);
     }
@@ -63185,7 +63172,7 @@ fn borrow_chain_end<a>(c: &a mut C, start: u64) -> u64 {
     }
     return e;
 }
-// Whether `.name<` at the cursor opens the type arguments of a method call (`addr.ptr<T>()`) rather
+// Whether `.name<` at the cursor opens the type arguments of a method call (`p.to_vec<T>(n)`) rather
 // than a comparison (`x.ptr < y`): the `<` closes with a matching `>` over tokens a type may hold -
 // names, paths, `&`, `*`, `^`, `?`, brackets, numbers, and a `,` only inside nested arguments - and
 // `(` follows it. `>>` arrives as two `>` tokens.
@@ -64089,7 +64076,7 @@ fn removed_builtin<a>(n: &a [u8]) -> string {
         return "`(&x).ptr()` or `(&mut x).mut_ptr()`";
     }
     if same(n, "ptr_from_addr") {
-        return "`addr.ptr<T>()` or `addr.mut_ptr<T>()`";
+        return "`from_exposed<T>(addr)`";
     }
     if same(n, "spawn") {
         return "`scope.spawn(item, f)`";
@@ -77705,14 +77692,14 @@ fn bytes_base<a>(data: &a [u8]) -> u64 {
 fn word_at(p: u64) -> u64 {
     mut v: u64 = 0;
     unsafe {
-        v = p.mut_ptr<u64>().read_unaligned();
+        v = from_exposed<u64>(p).read_unaligned();
     }
     return v;
 }
 fn half_at(p: u64) -> u64 {
     mut v: u64 = 0;
     unsafe {
-        v = (p.mut_ptr<u32>().read_unaligned()).u64();
+        v = (from_exposed<u32>(p).read_unaligned()).u64();
     }
     return v;
 }
@@ -77793,10 +77780,10 @@ pub fn fast_hash<a>(data: &a [u8]) -> u8[] {
         mut w3: u64 = 0;
         mut w4: u64 = 0;
         unsafe {
-            w1 = q.mut_ptr<u64>().read_unaligned();
-            w2 = q.wrap_add(8).mut_ptr<u64>().read_unaligned();
-            w3 = q.wrap_add(16).mut_ptr<u64>().read_unaligned();
-            w4 = q.wrap_add(24).mut_ptr<u64>().read_unaligned();
+            w1 = from_exposed<u64>(q).read_unaligned();
+            w2 = from_exposed<u64>(q.wrap_add(8)).read_unaligned();
+            w3 = from_exposed<u64>(q.wrap_add(16)).read_unaligned();
+            w4 = from_exposed<u64>(q.wrap_add(24)).read_unaligned();
         }
         w1 = w1.wrap_mul(XP2);
         w2 = w2.wrap_mul(XP2);

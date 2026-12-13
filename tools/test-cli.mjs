@@ -134,9 +134,9 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
 // spaced as two comparisons), as does a `*mut T` argument; a binary `^` is still spaced.
 {
   const ptrs = join(work, 'pointer-args.grl');
-  writeFileSync(ptrs, "fn sel(at: u64) -> u64 {\n    p := at.mut_ptr<^Selector>().as_ref();\n    q := Box<*mut u64>::empty();\n    return p + q + (at ^ 3);\n}\n");
+  writeFileSync(ptrs, "fn sel(at: u64) -> u64 {\n    p := from_exposed<^Selector>(at).as_ref();\n    q := Box<*mut u64>::empty();\n    return p + q + (at ^ 3);\n}\n");
   run(['fmt', ptrs]);
-  assert.equal(readFileSync(ptrs, 'utf8'), "fn sel(at: u64) -> u64 {\n    p := at.mut_ptr<^Selector>().as_ref();\n    q := Box<*mut u64>::empty();\n    return p + q + (at ^ 3);\n}\n", 'fmt keeps pointer type arguments generic');
+  assert.equal(readFileSync(ptrs, 'utf8'), "fn sel(at: u64) -> u64 {\n    p := from_exposed<^Selector>(at).as_ref();\n    q := Box<*mut u64>::empty();\n    return p + q + (at ^ 3);\n}\n", 'fmt keeps pointer type arguments generic');
   checks++;
 }
 

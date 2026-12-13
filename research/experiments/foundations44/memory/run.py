@@ -33,7 +33,7 @@ def cases():
     yield 'fn f(p: *u64) -> u64 { p.* } fn main() {}', gate + 'read'
     yield 'fn f(p: *mut u64) { p.* = 2; } fn main() {}', gate + 'write'
     yield 'fn main() { p := alloc(u64, 1); }', gate + 'alloc'
-    yield 'fn main() { x := 0; a := x.ptr<u64>(); }', gate + 'ptr'
+    yield 'fn main() { x := 0; a := from_exposed<u64>(x); }', gate + 'from_exposed'
     yield 'unsafe fn f(p: *u64) -> u64 { p.* } fn main() {}', ''
     yield 'unsafe fn f<a>(p: *mut u64, a: &a u64) -> &a u64 { p.as_ref() } fn main() {}', ''
     pair = 'fn f(x: &mut u64, y: &u64) { x.* = y.*; } '
@@ -49,7 +49,7 @@ def cases():
         ('x := 7; p := (&x).mut_ptr();', '`mut_ptr` needs'),
         ('x := 7; p := (&x).ptr(); p.* = 8;', 'write needs a *mut'),
         ('mut x: u64; println(x);', 'use of moved, borrowed'),
-        ('a := 0; q := a.ptr<u64>(); println(q.*);', ''),
+        ('a := 0; q := from_exposed<u64>(a); println(q.*);', ''),
         ('p := alloc(f32, 1); x := p.*;', 'do not reinterpret a float'),
     ]:
         yield 'fn main() { unsafe { ' + body + ' } }', err
@@ -57,7 +57,7 @@ def cases():
         ('p.write(1); println(p.read()); p.free();', ''),
         ('p.write("abc");', ''), ('p.* = "abc";', 'type mismatch'),
         ('r := p.as_ref();', 'only the returned value'),
-        ('x := p.addr(); q := x.mut_ptr<u64>(); q.* = 2; p.free();', ''),
+        ('x := p.addr(); q := from_exposed<u64>(x); q.* = 2; p.free();', ''),
         ('q := p.cast(u8).add(1).cast(u32); println(q.*);', ''),
         ('println(p.add(1).*);', ''), ('p.free(); println(p.*);', ''),
         ('p.free(); p.free();', ''), ('println(p.*); p.free();', ''),

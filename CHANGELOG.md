@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Address to pointer:** `addr.ptr<T>()` and `addr.mut_ptr<T>()` are gone; `from_exposed<T>(addr)` is the one way from an integer to a pointer (a `*T` where one is expected), pairing with `p.expose()`. The standard library and the compiler use it.
+
 - **Formatting:** an item attribute with arguments (`@derive(Hash)`) no longer sends the rest of the file into list layout. `grail fmt` refuses a file it cannot scan (an unclosed literal or comment) and leaves it unchanged, still formats the others, and reports `refused` events in `--json`. `tools/fmt-corpus-test.mjs` checks in CI and the gate that every library, example and corpus program is a fixed point and still checks after formatting.
 
 - **Clone:** `clone::Clone` now covers `T[]` (element by element) and `T?`. `hashmap::clone_map` and `btree::clone_tree` deep-copy maps. `@derive(Clone)` accepts records with vector, string, optional, map and plain fixed-array fields, so `q.clone()` copies them deeply. Fields holding a result union `E!T` are still unsupported.

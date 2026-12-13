@@ -28,7 +28,7 @@ fn main() {
 | `(&x).ptr()` / `(&mut x).mut_ptr()` | `*T` / `*mut T`: the address of `x` (a record's own bytes) |
 | `alloc(T, n)` | `*mut T` over `n` zeroed elements; `p.free()` releases it |
 | `alloc_uninit(T, n)` | the same block without clearing it: write each element before reading it |
-| `p.addr()` / `a.mut_ptr<T>()` | the address as a `u64`, and a `*mut T` at one |
+| `p.addr()` | the address as a `u64` |
 | `p.add(n)` / `p.sub(n)` | step by the element width: the natural width of a sized integer, f32 and f64, a record's layout size, one word for everything else |
 | `p.*` / `p.* = v` | load and store at that width; storing needs `*mut T`, and `p.* += v` (any `op=`) is both |
 | `p.read()` / `p.write(v)` | the same load and store, spelled as methods |

@@ -139,7 +139,7 @@ pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Send, Owned>((&Ctx)) -> R) -
             unsafe {
                 // A detached thread has nobody to hand its result to: it is dropped here.
                 if host::thread_keep(me) != 0 {
-                    (me + RESULT_AT).mut_ptr<R>().slot_write(r);
+                    from_exposed<R>(me + RESULT_AT).slot_write(r);
                 }
             }
         });
@@ -151,7 +151,7 @@ pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Send, Owned>((&Ctx)) -> R) -
         Realtime(p) => 3 + p.u64(),
     };
     unsafe {
-        words := rec.mut_ptr<u64>();
+        words := from_exposed<u64>(rec);
         words.add(STACK_WORD).write(stack_bytes);
         words.add(PRIORITY_WORD).write(priority);
         put_name(rec, label);
@@ -167,7 +167,7 @@ pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Send, Owned>((&Ctx)) -> R) -
             };
             return Error { what, code: why % 65536 };
         }
-        Thread { result: (rec + RESULT_AT).mut_ptr<R>() }
+        Thread { result: from_exposed<R>(rec + RESULT_AT) }
     }
 }
 
@@ -179,7 +179,7 @@ fn run_body<R>(body: (&mut FnMut<Send, Owned>((&Ctx)) -> R), ctx: &Ctx) -> R {
 // The label, cut to the 15 bytes the record (and Linux) holds.
 fn put_name(rec: u64, label: string) {
     unsafe {
-        name := (rec + NAME_AT).mut_ptr<u8>();
+        name := from_exposed<u8>(rec + NAME_AT);
         shown := label.len().min(15);
         for i in shown {
             byte := label.bytes()[i];
@@ -189,7 +189,7 @@ fn put_name(rec: u64, label: string) {
 }
 fn put_affinity(rec: u64, pinned: CpuSet?) {
     unsafe {
-        words := rec.mut_ptr<u64>();
+        words := from_exposed<u64>(rec);
         match pinned {
             Some(set) => {
                 mut n := set.bits.len();
@@ -218,7 +218,7 @@ impl<R: Send + Owned> Thread<R> {
         mut handle := self;
         unsafe {
             result := handle.result;
-            handle.result = 0.mut_ptr<R>();
+            handle.result = from_exposed<R>(0);
             rec := result.addr() - RESULT_AT;
             if host::thread_wait(rec) != 0 {
                 host::thread_refail(rec);
@@ -234,7 +234,7 @@ impl<R: Send + Owned> Thread<R> {
         mut handle := self;
         unsafe {
             result := handle.result;
-            handle.result = 0.mut_ptr<R>();
+            handle.result = from_exposed<R>(0);
             rec := result.addr() - RESULT_AT;
             if host::thread_wait(rec) != 0 {
                 failure := host::thread_failure(rec);
@@ -256,7 +256,7 @@ impl<R: Send + Owned> Thread<R> {
         unsafe {
             rec := handle.result.addr() - RESULT_AT;
             if host::thread_detach(rec) != 0 {
-                handle.result = 0.mut_ptr<R>();
+                handle.result = from_exposed<R>(0);
             }
             // Otherwise it had already finished: the handle's drop joins it, which no longer waits.
         }
@@ -289,7 +289,7 @@ pub fn with_current_mut<R: Owned>(f: FnMut((&mut Ctx)) -> R) -> R? {
         return None;
     }
     unsafe {
-        lease := host::thread_local(0).mut_ptr<u64>();
+        lease := from_exposed<u64>(host::thread_local(0));
         if lease.read() != 0 {
             return None;
         }
@@ -299,7 +299,7 @@ pub fn with_current_mut<R: Owned>(f: FnMut((&mut Ctx)) -> R) -> R? {
     mut ctx := Ctx { token: token };
     answer := f(&mut ctx);
     unsafe {
-        host::thread_local(0).mut_ptr<u64>().write(0);
+        from_exposed<u64>(host::thread_local(0)).write(0);
     }
     Some(answer)
 }
@@ -325,7 +325,7 @@ pub fn local<T: Owned>(make: fn() -> T) -> Local<T> {
 }
 fn drop_local<T>(cell: u64, unused: u64) -> u64 {
     unsafe {
-        p := cell.mut_ptr<T>();
+        p := from_exposed<T>(cell);
         v := p.slot_read();
         v.drop();
         p.free();
@@ -339,7 +339,7 @@ impl<T> Local<T> {
     }
     pub fn with<R: Owned>(&self, ctx: &mut Ctx, f: FnMut((&mut T)) -> R) -> R {
         unsafe {
-            pair := host::thread_local(self.key).mut_ptr<u64>();
+            pair := from_exposed<u64>(host::thread_local(self.key));
             if pair.read() == 0 {
                 cell := alloc(u64, 1).cast(T);
                 cell.slot_write((self.make)());
@@ -347,7 +347,7 @@ impl<T> Local<T> {
                 pair.add(1).write((&dropper).ptr().cast(u64).read());
                 pair.write(cell.addr());
             }
-            return f(local_value<T>(ctx, pair.read().mut_ptr<T>()));
+            return f(local_value<T>(ctx, from_exposed<T>(pair.read())));
         }
     }
 }
@@ -388,12 +388,12 @@ pub struct ScopedThread<s, U> {
 // The refusal word, unused once a thread runs, is 1 when a handle took the outcome.
 fn mark_taken(rec: u64) {
     unsafe {
-        (rec + TAKEN_AT).mut_ptr<u64>().write(1);
+        from_exposed<u64>(rec + TAKEN_AT).write(1);
     }
 }
 fn taken(rec: u64) -> bool {
     unsafe {
-        (rec + TAKEN_AT).mut_ptr<u64>().read() == 1
+        from_exposed<u64>(rec + TAKEN_AT).read() == 1
     }
 }
 impl<s, U> Drop for ScopedThread<s, U> {
@@ -403,7 +403,7 @@ impl<s, U> Drop for ScopedThread<s, U> {
             unsafe {
                 if host::thread_wait(rec) == 0 {
                     // Joined by its drop: the result goes; a failure stays for the scope to raise.
-                    v := (rec + RESULT_AT).mut_ptr<U>().slot_read();
+                    v := from_exposed<U>(rec + RESULT_AT).slot_read();
                     v.drop();
                     mark_taken(rec);
                 }
@@ -422,7 +422,7 @@ impl<s> Threads<s> {
                 unsafe {
                     // A scoped thread is never detached: the result always waits for its handle.
                     host::thread_keep(me);
-                    (me + RESULT_AT).mut_ptr<U>().slot_write(r);
+                    from_exposed<U>(me + RESULT_AT).slot_write(r);
                 }
             });
             why := host::thread_start_scoped(rec);
@@ -483,6 +483,6 @@ fn join_scoped<s, U>(h: ScopedThread<s, U>) -> U {
         if host::thread_wait(rec) != 0 {
             host::thread_reraise(rec);
         }
-        return (rec + RESULT_AT).mut_ptr<U>().slot_read();
+        return from_exposed<U>(rec + RESULT_AT).slot_read();
     }
 }
