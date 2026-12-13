@@ -585,16 +585,18 @@ jobs:
 
   windows-native:
     timeout-minutes: 150
-    name: windows-${{ matrix.cpu }} native
+    name: windows-${{ matrix.cpu }} native (${{ matrix.part }}/2)
     needs: native-toolchains
     strategy:
       fail-fast: false
       matrix:
+        # The corpus is split in two per CPU (GRAIL_TEST_SHARD) so each job ends well inside its
+        # limit; the book examples, ThinLTO and the self-compile run in part 1.
         include:
-          - cpu: x86_64
-            runner: windows-latest
-          - cpu: aarch64
-            runner: windows-11-arm
+          - { cpu: x86_64, runner: windows-latest, part: 1 }
+          - { cpu: x86_64, runner: windows-latest, part: 2 }
+          - { cpu: aarch64, runner: windows-11-arm, part: 1 }
+          - { cpu: aarch64, runner: windows-11-arm, part: 2 }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -620,6 +622,7 @@ jobs:
           lld-link --version | head -1
           llvm-ar --version | head -1
       - name: The native compiler builds and runs book examples
+        if: matrix.part == 1
         run: |
           mkdir -p out
           ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} book/examples/hello.grl -o out/hello.exe
@@ -632,6 +635,7 @@ jobs:
           ./out/arguments.exe alpha > out/arguments.txt
           grep -qx "5" out/arguments.txt
       - name: The native compiler builds and runs corpus cases
+        if: matrix.part == 1
         run: |
           set -x
           # record_pointers links `lib "shim.o"`: the C shim tools/test-ffi.mjs builds elsewhere.
@@ -648,19 +652,22 @@ jobs:
         env:
           # A compile that hangs fails its case after 10 minutes instead of stalling the stripe.
           GRAIL_COMMAND_TIMEOUT: '600'
+          GRAIL_TEST_SHARD: ${{ matrix.part }}/2
           GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-${{ matrix.cpu }}.exe
         run: bun tools/test-native.mjs windows-${{ matrix.cpu }} --jobs 2
       - name: ARM64 ThinLTO output
-        if: matrix.cpu == 'aarch64'
+        if: matrix.cpu == 'aarch64' && matrix.part == 1
         run: |
           ./native/grail-aarch64.exe build --target windows-aarch64 --release book/examples/numbers.grl -o out/optimized.exe
           ./out/optimized.exe | grep -qx '42'
       - name: Self-compile, then run the compiler it produced
+        if: matrix.part == 1
         env:
           # No Wine: the compiler binary runs directly on this host.
           GRAIL_WINE: ''
         run: bun tools/windows.mjs selfhost --target windows-${{ matrix.cpu }} --existing native/grail-${{ matrix.cpu }}.exe --full
       - uses: actions/upload-artifact@v4
+        if: matrix.part == 1
         with:
           name: windows-${{ matrix.cpu }}-output
           path: out/
@@ -671,9 +678,14 @@ jobs:
   # LLVM's ld64.lld works too and is the default.
   macos-native:
     timeout-minutes: 150
-    name: macos-aarch64 native
+    name: macos-aarch64 native (${{ matrix.part }}/4)
     needs: native-toolchains
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Four parts of the corpus (GRAIL_TEST_SHARD); the examples and self-compile run in part 1.
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -689,13 +701,16 @@ jobs:
           echo "GRAIL_SDK=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
           clang --version | head -1
           ld -v 2>&1 | head -1
+      - name: Link the native compiler
+        run: |
+          clang native/grail-macos-aarch64.o -o native/grail-macos-aarch64
+          mkdir -p out
       - name: The native compiler builds and runs book examples
+        if: matrix.part == 1
         env:
           GRAIL_LINKER: ld
         run: |
           set -x
-          clang native/grail-macos-aarch64.o -o native/grail-macos-aarch64
-          mkdir -p out
           ./native/grail-macos-aarch64 build --target macos-aarch64 book/examples/hello.grl -o out/hello
           ./out/hello > out/hello.txt
           grep -qx "Hello, world!" out/hello.txt
@@ -705,6 +720,7 @@ jobs:
           ./native/grail-macos-aarch64 build --target macos-aarch64 book/examples/floats.grl -o out/floats
           ./out/floats | head -1 | grep -qx "0.30000000000000004"
       - name: The native compiler builds and runs corpus cases
+        if: matrix.part == 1
         env:
           GRAIL_LINKER: ld
         run: |
@@ -717,9 +733,11 @@ jobs:
         env:
           GRAIL_LINKER: ld
           GRAIL_COMMAND_TIMEOUT: '600'
+          GRAIL_TEST_SHARD: ${{ matrix.part }}/4
           GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-macos-aarch64
         run: bun tools/test-native.mjs macos-aarch64 --jobs 2
       - name: Self-compile
+        if: matrix.part == 1
         env:
           GRAIL_LINKER: ld
         run: |
@@ -731,6 +749,7 @@ jobs:
             compiler/docgen.grl compiler/verify.grl compiler/interp.grl compiler/cli.grl compiler/runtime.grl compiler/darwin.grl
           test -s out/stage2.s
       - uses: actions/upload-artifact@v4
+        if: matrix.part == 1
         with:
           name: macos-native-output
           path: out/

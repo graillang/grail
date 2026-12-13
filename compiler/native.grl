@@ -22729,6 +22729,12 @@ fn mangle_into<a, b, d>(out: &a mut u8[], plat: u64, m: &b [u8], n: &d [u8]) {
         out.push(95);
     }
     if same(m, "runtime") {
+        // Mach-O's process entry is the C symbol `_main` (the runtime's start code), so a runtime
+        // module's own `main` - a program written as `unsafe module runtime` - takes another name.
+        if (plat == 1) && same(n, "main") {
+            push_bytes(&mut out, "rt_program_main");
+            return;
+        }
         push_bytes(&mut out, n);
         return;
     }
@@ -49104,6 +49110,21 @@ fn zip_adapter_add<a>(c: &a mut C, code: u64) {
     c.zip_adapters.push(code);
     return;
 }
+// An adapter's weak definition and its label, without the `:`. Its users name it in `leaq`/`call`
+// lines, which darwinify gives Mach-O's leading `_`; the definition has to carry it too.
+fn adapter_def<a, b>(c: &a mut C, name: &b [u8]) {
+    weak_def(&mut c);
+    if c.plat == 1 {
+        c.out.push(95);
+    }
+    push_bytes(&mut c.out, name);
+    c.out.push(10);
+    if c.plat == 1 {
+        c.out.push(95);
+    }
+    push_bytes(&mut c.out, name);
+    return;
+}
 fn emit_zip_adapters<a>(c: &a mut C) {
     if c.zip_adapters.len() == 0 {
         return;
@@ -49114,10 +49135,7 @@ fn emit_zip_adapters<a>(c: &a mut C) {
         closure := code / 16 == 1;
         slices := code % 16;
         name := zip_adapter(&mut c, closure, slices);
-        weak_def(&mut c);
-        push_bytes(&mut c.out, name);
-        c.out.push(10);
-        push_bytes(&mut c.out, name);
+        adapter_def(&mut c, name);
         o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nmovq %rdi,%rax\n");
         mut reg := 0;
         if closure {
@@ -49311,10 +49329,7 @@ fn emit_box_thunks<a>(c: &a mut C) {
         args := (code / 65536) % 16;
         kind := code / 1048576;
         name := result_adapter(&mut c, kind, args, words);
-        weak_def(&mut c);
-        push_bytes(&mut c.out, name);
-        c.out.push(10);
-        push_bytes(&mut c.out, name);
+        adapter_def(&mut c, name);
         // -8..-32 the incoming argument registers, -40 the result box, -48 the task cell.
         o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nsubq $48,%rsp\nmovq %rdi,-8(%rbp)\nmovq %rsi,-16(%rbp)\nmovq %rdx,-24(%rbp)\nmovq %rcx,-32(%rbp)\n");
         big := words > 2;
@@ -86463,7 +86478,13 @@ pub fn main() -> u64 {
         mut tail := copy_bytes(" ");
         push_bytes(&mut tail, entry_param);
         tail.push(10);
-        o(&mut c, ".pushsection .rodata\nrt_entry_usage_head:\n.byte 117,115,97,103,101,58,32\nrt_entry_usage_tail:\n.byte ");
+        // Mach-O has no .rodata and names every symbol with a leading `_` (darwinify prefixes the
+        // leaq references below).
+        if c.plat == 1 {
+            o(&mut c, ".pushsection __TEXT,__const\n_rt_entry_usage_head:\n.byte 117,115,97,103,101,58,32\n_rt_entry_usage_tail:\n.byte ");
+        } else {
+            o(&mut c, ".pushsection .rodata\nrt_entry_usage_head:\n.byte 117,115,97,103,101,58,32\nrt_entry_usage_tail:\n.byte ");
+        }
         for i in tail.len() {
             if i != 0 {
                 o(&mut c, ",");

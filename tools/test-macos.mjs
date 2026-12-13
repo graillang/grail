@@ -58,6 +58,8 @@ const libSystem = new Set([
   '_stat',
   '_symlink', '_abort', '_pthread_create', '_pthread_join', '_pthread_detach', '_pthread_setname_np',
   '_pthread_key_create', '_pthread_getspecific', '_pthread_setspecific',
+  // TCP for lib/net (darwin.grl's BSD sockets behind the runtime's operation numbers).
+  '_socket', '_connect', '_bind', '_listen', '_accept', '_getsockname', '_setsockopt',
 ]);
 // Inspection only. Exports are independent of the object under test.
 const sdk = join(work, 'inspection-only');

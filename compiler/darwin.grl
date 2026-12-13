@@ -74,9 +74,75 @@ fn rt_faccessat(path: u64) -> u64 {
     // access(path, F_OK): succeed only when the path exists.
     return rt_os_result(raw_import("access", path, 0, 0));
 }
+// ---- sockets: BSD calls behind the Linux operation numbers the runtime issues ----------------
+// A Linux sockaddr_in starts with a 16-bit family; BSD's starts with a length byte and a family
+// byte. Port and address follow at the same offsets, so only the first two bytes are rewritten.
+fn rt_os_sockaddr_bsd(linux: u64, len: u64) -> u64 {
+    out := rt_alloc(len + 8);
+    rt_os_copy(out, linux, len);
+    raw_putbyte(out, len & 255);
+    raw_putbyte(out + 1, raw_byte(linux));
+    return out;
+}
+fn rt_os_sockaddr_linux(addr: u64) -> u64 {
+    family := raw_byte(addr + 1);
+    raw_putbyte(addr, family);
+    raw_putbyte(addr + 1, 0);
+    return 0;
+}
+// The flags Linux takes in socket(2)/accept4(2) - SOCK_NONBLOCK (0x800) and SOCK_CLOEXEC (0x80000) -
+// set with fcntl, and SO_NOSIGPIPE (0x1022 at SOL_SOCKET 0xffff): Darwin has no MSG_NOSIGNAL, and a
+// write to a reset connection must answer EPIPE, not kill the process.
+fn rt_os_socket_flags(fd: u64, flags: u64) -> u64 {
+    if (flags & 2048) != 0 {
+        status := rt_os_fcntl(fd, 3);
+        if status >= 0 {
+            rt_os_fcntl(fd, 4, status.u64() | 4);
+        }
+    }
+    if (flags & 524288) != 0 {
+        rt_os_fcntl(fd, 2, 1);
+    }
+    one := rt_alloc(8);
+    raw_store(one, 1);
+    raw_import("setsockopt", fd, 65535, 4130, one, 4);
+    rt_free(one);
+    return 0;
+}
+fn rt_os_socket(domain: u64, kind: u64, protocol: u64) -> u64 {
+    fd := rt_os_result(raw_import("socket", domain, kind & 15, protocol));
+    if negative(fd) {
+        return fd;
+    }
+    rt_os_socket_flags(fd, kind);
+    return fd;
+}
+fn rt_os_connect(fd: u64, addr: u64, len: u64) -> u64 {
+    bsd := rt_os_sockaddr_bsd(addr, len);
+    r := rt_os_result(raw_import("connect", fd, bsd, len));
+    rt_free(bsd);
+    return r;
+}
+fn rt_os_bind(fd: u64, addr: u64, len: u64) -> u64 {
+    bsd := rt_os_sockaddr_bsd(addr, len);
+    r := rt_os_result(raw_import("bind", fd, bsd, len));
+    rt_free(bsd);
+    return r;
+}
+fn rt_os_sockname(fd: u64, addr: u64, lenp: u64) -> u64 {
+    r := rt_os_result(raw_import("getsockname", fd, addr, lenp));
+    if negative(r) == 0 {
+        rt_os_sockaddr_linux(addr);
+    }
+    return r;
+}
 fn rt_accept4(fd: u64) -> u64 {
-    // Sockets are not mapped on Darwin yet; report it instead of issuing a Linux syscall.
-    return 0.wrap_sub(38);
+    c := rt_os_result(raw_import("accept", fd, 0, 0));
+    if negative(c) {
+        return c;
+    }
+    rt_os_socket_flags(c, 526336);
+    return c;
 }
 
 // Runs `argv` (a NUL-terminated table of words) once per candidate in `paths` and waits for the
@@ -144,9 +210,100 @@ fn rt_os_result(r: u64) -> u64 {
     // pointer results give the 64-bit -1. Taking only that one made every failed int call a
     // success: `exists` said yes to a missing file and the read that followed aborted.
     if (r == 0.wrap_sub(1)) || (r == 4294967295) {
-        return 0.wrap_sub(rt_os_error());
+        return 0.wrap_sub(rt_os_linux_errno(rt_os_error()));
     }
     return r;
+}
+// The runtime and lib/io.grl speak Linux errno values (os-linux.grl passes them through). Darwin
+// agrees on 1..34 except that its 11 is EDEADLK; from 35 on the BSD numbering differs. A value with
+// no Linux counterpart is kept above 65536, as os-windows.grl keeps unmapped Win32 codes.
+fn rt_os_linux_errno(e: u64) -> u64 {
+    if e == 11 {
+        return 35; // EDEADLK
+    }
+    if e < 35 {
+        return e;
+    }
+    if e == 35 {
+        return 11; // EAGAIN, EWOULDBLOCK
+    }
+    if e <= 61 {
+        // EINPROGRESS (36) .. ECONNREFUSED (61) run in the same order as Linux's 115, 114, 88..111.
+        if e == 36 {
+            return 115;
+        }
+        if e == 37 {
+            return 114;
+        }
+        return e + 50; // ENOTSOCK 38 -> 88 ... ECONNREFUSED 61 -> 111
+    }
+    if e == 62 {
+        return 40; // ELOOP
+    }
+    if e == 63 {
+        return 36; // ENAMETOOLONG
+    }
+    if e == 64 {
+        return 112; // EHOSTDOWN
+    }
+    if e == 65 {
+        return 113; // EHOSTUNREACH
+    }
+    if e == 66 {
+        return 39; // ENOTEMPTY
+    }
+    if e == 68 {
+        return 87; // EUSERS
+    }
+    if e == 69 {
+        return 122; // EDQUOT
+    }
+    if e == 70 {
+        return 116; // ESTALE
+    }
+    if e == 77 {
+        return 37; // ENOLCK
+    }
+    if e == 78 {
+        return 38; // ENOSYS
+    }
+    if e == 84 {
+        return 75; // EOVERFLOW
+    }
+    if e == 89 {
+        return 125; // ECANCELED
+    }
+    if e == 90 {
+        return 43; // EIDRM
+    }
+    if e == 91 {
+        return 42; // ENOMSG
+    }
+    if e == 92 {
+        return 84; // EILSEQ
+    }
+    if e == 94 {
+        return 74; // EBADMSG
+    }
+    if e == 96 {
+        return 61; // ENODATA
+    }
+    if e == 100 {
+        return 71; // EPROTO
+    }
+    if e == 101 {
+        return 62; // ETIME
+    }
+    if e == 102 {
+        return 95; // EOPNOTSUPP
+    }
+    if e == 104 {
+        return 131; // ENOTRECOVERABLE
+    }
+    if e == 105 {
+        return 130; // EOWNERDEAD
+    }
+    return 65536 + e;
 }
 fn rt_os_copy(dst: u64, src: u64, n: u64) -> u64 {
     mut i := 0;
@@ -288,18 +445,14 @@ fn rt_os_mremap(old: u64, oldsize: u64, newsize: u64) -> u64 {
     return fresh;
 }
 // flock(2) through libSystem: the same LOCK_SH 1, LOCK_EX 2, LOCK_NB 4 and LOCK_UN 8 as Linux. 0 or a
-// positive errno; a lock held elsewhere under LOCK_NB is EWOULDBLOCK, 35 here, answered as Linux's 11
-// because that is the value the runtime documents and fs::File::lock tests for.
+// positive errno; a lock held elsewhere under LOCK_NB is EWOULDBLOCK, Darwin's 35, which
+// rt_os_result already answers as Linux's 11 - the value fs::File::lock tests for.
 fn rt_flock(fd: u64, operation: u64) -> u64 {
     r := rt_os_result(raw_import("flock", fd, operation, 0));
     if r == 0 {
         return 0;
     }
-    e := 0.wrap_sub(r);
-    if e == 35 {
-        return 11;
-    }
-    return e;
+    return 0.wrap_sub(r);
 }
 // fcntl(2) is variadic: on Apple arm64 its third argument travels on the stack, so it goes through a
 // declared C prototype rather than raw_import's registers.
@@ -393,6 +546,21 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 293 {
         return rt_os_pipe(a, b);
     }
+    if n == 41 {
+        return rt_os_socket(a, b, c);
+    }
+    if n == 42 {
+        return rt_os_connect(a, b, c);
+    }
+    if n == 49 {
+        return rt_os_bind(a, b, c);
+    }
+    if n == 50 {
+        return rt_os_result(raw_import("listen", a, b, 0));
+    }
+    if n == 51 {
+        return rt_os_sockname(a, b, c);
+    }
     if n == 59 {
         return rt_os_result(raw_import("execve", a, b, c));
     }
@@ -426,9 +594,6 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     }
     if n == 271 {
         return rt_os_result(raw_import("poll", a, b, 0.wrap_sub(1)));
-    }
-    if n == 293 {
-        return rt_os_pipe(a, b);
     }
     if n == 202 {
         // The portable scheduler's futex encoding: bit 7 private, bit 0 wake. __ulock_wait compares

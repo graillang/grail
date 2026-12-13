@@ -86,7 +86,8 @@ function parseArguments(argv) {
     const system = { darwin: 'macos', win32: 'windows' }[process.platform];
     // Windows x86-64 also runs under Wine on Linux x86-64 (native.mjs `runner`).
     const wine = options.target === 'windows-x86_64' && process.platform === 'linux' && hostTarget === 'x86_64';
-    if (options.target !== `${system}-${hostTarget}` && !wine) throw new Error(`expected native runner for ${options.target}, got ${process.platform}/${process.arch}`);
+    const buildOnly = process.env.GRAIL_TEST_BUILD_ONLY === '1';
+    if (options.target !== `${system}-${hostTarget}` && !wine && !buildOnly) throw new Error(`expected native runner for ${options.target}, got ${process.platform}/${process.arch}`);
   }
   if (!targetNames.includes(options.target)) throw new Error(`unknown target ${options.target}\n${usage}`);
   options.filter = options.filter ? new RegExp(options.filter) : null;
@@ -531,7 +532,9 @@ function runCase(test, position, context) {
     }
     // The interface build is a second program from the same sources; it has to behave the same.
     const interfaceExecutable = viaInterface ? compileProgram(compiler, files, directory, { target, overflow: test.overflow ?? 'checked', runtime, osRuntime, name: 'program-interface', interfaces: viaInterface.ifaces, extra: caseRoots }) : null;
-    if (test.compileOnly) { result.outcome = 'pass'; return result; }
+    // GRAIL_TEST_BUILD_ONLY=1: build every case (compile, assemble, link) and run none - how a target
+    // this host cannot execute (macOS from Linux, with GRAIL_SDK) is checked up to its image.
+    if (test.compileOnly || process.env.GRAIL_TEST_BUILD_ONLY === '1') { result.outcome = 'pass'; return result; }
     // A case may pin the environment it needs (`"env": {"GRAIL_WORKERS": "1"}`), which is how a
     // test proves a worker count the host would not otherwise choose. Everything else is inherited.
     const options = test.env ? { cwd: directory, env: { ...process.env, ...test.env } } : { cwd: directory };
