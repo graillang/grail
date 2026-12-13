@@ -293,7 +293,12 @@ ARM64 isn't built at all yet, and full native release qualification is outstandi
 
 ## 5. Releases
 
-### 0.6.1: safety containment
+**Owner decision:** there is no separate 0.6.1 release. Every defect below is fixed directly with
+its final 1.0 semantics instead of a temporary refusal, and the 0.6.1 acceptance gate is the first
+milestone on the way to 1.0. Where a gate row expected a temporary refusal, the row is updated to
+the final behavior, keeping its safety assertion.
+
+### First milestone: the containment gate
 
 Fix the 47 blocking defects in the
 [defect ledger](../../research/experiments/foundations44/synthesis/README.md) (115 entries in
