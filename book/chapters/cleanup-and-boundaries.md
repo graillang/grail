@@ -27,11 +27,16 @@ fn main() {
 | --- | --- |
 | `(&x).ptr()` / `(&mut x).mut_ptr()` | `*T` / `*mut T`: the address of `x` (a record's own bytes) |
 | `alloc(T, n)` | `*mut T` over `n` zeroed elements; `p.free()` releases it |
+| `alloc_uninit(T, n)` | the same block without clearing it: write each element before reading it |
 | `p.addr()` / `a.mut_ptr<T>()` | the address as a `u64`, and a `*mut T` at one |
 | `p.add(n)` / `p.sub(n)` | step by the element width: the natural width of a sized integer, f32 and f64, a record's layout size, one word for everything else |
 | `p.*` / `p.* = v` | load and store at that width; storing needs `*mut T`, and `p.* += v` (any `op=`) is both |
 | `p.read()` / `p.write(v)` | the same load and store, spelled as methods |
 | `p.is_null()` / `p.cast(U)` | the null pointer, and the same address as `*U` |
+| `p.byte_add(n)` / `p.wrapping_add(n)` | step by `n` bytes, or by `n` elements with wrapping address arithmetic; both keep `p`'s loan |
+| `p.expose()` / `p.with_addr(a)` | the address as a `u64`, and a pointer at address `a` that keeps `p`'s provenance and loan |
+| `p.read_unaligned()` / `p.write_unaligned(v)` | an integer, bool, char or f32 at any alignment |
+| `p.read_volatile()` / `p.write_volatile(v)` | one access of the pointee's width that the optimizer keeps and does not merge; not atomic |
 
 A raw pointer is the untagged address of its referent. A narrow load or store uses the
 pointee’s width even when the local lives in a full word. A pointer to a record points

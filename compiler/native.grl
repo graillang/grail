@@ -47790,6 +47790,12 @@ fn builtin_id<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     if k == 12 {
+        if f == 97 {
+            if same(n, "alloc_uninit") {
+                return 49;
+            }
+            return 0;
+        }
         if f == 112 {
             if same(n, "parallel_map") {
                 return 32;
@@ -50560,6 +50566,8 @@ fn builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
     if id == 49 {
         // `alloc(T, n)`: `*mut T` over n zeroed elements. The element size is the one `add`/`sub`
         // step by: the natural width of a sized integer, f32 and f64, one word for everything else.
+        // `alloc_uninit(T, n)` is the same block without the clearing pass.
+        zeroed := !same(tok_text(&mut c, c.pos - 2), "alloc_uninit");
         raw_pointer_gate(&mut c, "alloc");
         elem := parse_type(&mut c);
         expect(&mut c, ",");
@@ -50576,7 +50584,9 @@ fn builtin<a>(c: &a mut C, id: u64, expected: u64) -> Val {
         o(&mut c, ",%rcx\nimulq %rcx,%rax\n");
         total := save(&mut c);
         pslot := invoke(&mut c, "rt_alloc", one(total));
-        zslot := invoke(&mut c, "rt_zero", two(pslot, total));
+        if zeroed {
+            invoke(&mut c, "rt_zero", two(pslot, total));
+        }
         return val(pslot, intern_full(&mut c, 34, elem, 1, u64[]));
     }
     a := expr(&mut c, 0);
@@ -57458,6 +57468,80 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
         get(&mut c, address, "%rax");
         slot := save(&mut c);
         return derived_pointer(&mut c, word, slot, ty);
+    }
+    unaligned := same(name, "read_unaligned") || same(name, "write_unaligned");
+    volatile := same(name, "read_volatile") || same(name, "write_volatile");
+    if unaligned || volatile {
+        // Exact-width scalar accesses. Volatile goes through an opaque runtime call that the
+        // LLVM lowering turns into a `load volatile`/`store volatile`; neither is atomic.
+        if direct(&mut c, pointee) || framed(&mut c, pointee) || needs_drop(&mut c, pointee) || is_float(&mut c, pointee) && !is_f32(&mut c, pointee) {
+            fail(&mut c, "unaligned and volatile accesses take an integer, bool, char or f32 pointee");
+        }
+        width := narrow_width(&mut c, base_type(&mut c, pointee));
+        mut signed := 0;
+        pt := repr_ty(&mut c, base_type(&mut c, pointee));
+        if ty_kind(&mut c, pt) == 18 {
+            signed = ty_mode(&mut c, pt) & 1;
+        }
+        if same(name, "read_unaligned") || same(name, "read_volatile") {
+            expect(&mut c, ")");
+            mut slot := 0;
+            if volatile {
+                slot = invoke(&mut c, "rt_volatile_load", three(address, imm(&mut c, width), imm(&mut c, signed)));
+            } else {
+                slot = sized_load(&mut c, address, width, signed);
+            }
+            release_temporary(&mut c, word);
+            return val(slot, pointee);
+        }
+        pointer_writable(&mut c, mode);
+        v := pointer_operand(&mut c, pointee, true);
+        expect(&mut c, ")");
+        pv_raw_store(&mut c);
+        if volatile {
+            invoke(&mut c, "rt_volatile_store", three(address, v.t, imm(&mut c, width)));
+        } else {
+            sized_store(&mut c, address, v.t, width);
+        }
+        release_temporary(&mut c, word);
+        return val(imm(&mut c, 0), intern(&mut c, 2, 0));
+    }
+    if same(name, "byte_add") || same(name, "wrapping_add") {
+        nv := expr(&mut c, 0);
+        expect(&mut c, ")");
+        nx := deref(&mut c, nv);
+        if !integer(&mut c, nx.ty) {
+            fail(&mut c, "byte_add and wrapping_add take a step count");
+        }
+        mut step := nx.t;
+        if same(name, "wrapping_add") {
+            get(&mut c, nx.t, "%rax");
+            o(&mut c, "movq $");
+            on(&mut c, ptr_stride(&mut c, pointee));
+            o(&mut c, ",%rcx\nimulq %rcx,%rax\n");
+            step = save(&mut c);
+        }
+        get(&mut c, address, "%rax");
+        get(&mut c, step, "%rcx");
+        o(&mut c, "addq %rcx,%rax\n");
+        slot := save(&mut c);
+        return derived_pointer(&mut c, word, slot, pty);
+    }
+    if same(name, "with_addr") {
+        nv := expr(&mut c, 0);
+        expect(&mut c, ")");
+        nx := deref(&mut c, nv);
+        if !integer(&mut c, nx.ty) {
+            fail(&mut c, "with_addr takes an integer address");
+        }
+        get(&mut c, nx.t, "%rax");
+        slot := save(&mut c);
+        return derived_pointer(&mut c, word, slot, pty);
+    }
+    if same(name, "expose") {
+        expect(&mut c, ")");
+        release_temporary(&mut c, word);
+        return val(address, 0);
     }
     if same(name, "add") || same(name, "sub") {
         nv := expr(&mut c, 0);
