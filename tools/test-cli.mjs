@@ -250,10 +250,20 @@ fn expired<T: Clock>(clock: &T) -> bool { return clock.now() >= 1700; }
 fn unused() { println(expired(&Live { offset: 0 })); }
 `;
   assert.match(report(clocks + 'fn main(){ println(expired(&Fixed { value: 1700 })); }'), /no host inputs found/);
-  const live = report(clocks + 'fn main(){ unused(); println(expired(&Live { offset: 0 })); }');
+  const live = report(clocks + 'fn main(){ unused(); println(expired(&Live { offset: 0 })); println(expired(&Fixed { value: 1700 })); }');
   assert.match(live, /main -> expired<Live> -> now -> unix_seconds -> host::wall_ms/);
   assert.equal(live.match(/host::wall_ms/g)?.length, 1);
   assert.doesNotMatch(live, /host::print/);
+  // Same executable, different roots. Never silently substitute main for an invalid request.
+  const scoped = (name, ok = true) => run(['check', '--report', `inputs:${name}`, file], work, ok);
+  assert.match(scoped('expired<Fixed>').stdout, /no host inputs found/);
+  assert.match(scoped('expired<Live>').stdout, /^  expired<Live> -> now -> unix_seconds -> host::wall_ms/m);
+  assert.match(scoped('time::unix_seconds').stdout, /^  unix_seconds -> host::wall_ms/m);
+  assert.match(scoped('unused').stdout, /^  unused -> expired<Live>/m);
+  for (const name of ['missing', 'expired', 'expired<Missing>', '']) {
+    assert.notEqual(scoped(name, false).status, 0, `reject unresolved inputs:${name}`);
+  }
+  checks += 8;
   const fsInputs = report('use fs; fn main(){ fs::write_atomic("output", "value")!; }');
   assert.match(fsInputs, /main -> write_atomic -> temporary_name -> host::random_u64/);
   assert.match(report('fn apply(f: Fn(u64) -> u64) -> u64 { return f(1); } fn main(){ println(apply(|x: u64| -> u64 x + 1)); }'), /main -> apply -> unknown:/);

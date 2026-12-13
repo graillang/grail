@@ -39686,16 +39686,74 @@ fn fx_input_path<a, b, d>(c: &a C, parent: &b u64[], from: u64, end: &d [u8]) {
     host::print(end);
     host::print("\n");
 }
-fn fx_inputs<a>(c: &a mut C) {
+// Resolve a source-level selector against the declarations, not a substring
+// of a linker symbol. Bare names are local to the entry module. A generic
+// needs the exact display name of an instance that this program emitted.
+fn fx_input_root<a, b>(c: &a mut C, selector: &b [u8]) -> u64 {
+    entry := c.entry - 1;
+    if selector.len() == 0 {
+        return fx_find(&mut c, fx_func_symbol(&mut c, entry));
+    }
+    mut m := c.funcs[entry].module.copy();
+    mut start := 0;
+    mut end := selector.len();
+    for i in selector.len() {
+        if selector[i] == 60 {
+            end = i;
+            break;
+        }
+        if (selector[i] == 58) && (i + 1 < selector.len()) && (selector[i + 1] == 58) {
+            m = copy_bytes(selector[..i]);
+            start = i + 2;
+        }
+    }
+    if start >= end {
+        return 0;
+    }
+    decl := find_func_direct(&mut c, m, selector[start..end]);
+    if (decl == 0) || (c.funcs[decl - 1].raw != 0) || (c.funcs[decl - 1].ext != 0) {
+        return 0;
+    }
+    if end == selector.len() {
+        return fx_find(&mut c, fx_func_symbol(&mut c, decl - 1));
+    }
+    mut found := 0;
+    for i in c.specs.len() {
+        if c.specs[i].template != decl - 1 {
+            continue;
+        }
+        mut sym := u8[];
+        instance := special_name(&mut c, i);
+        mangle_into(&mut sym, c.plat, m, instance);
+        k := fx_find(&mut c, sym);
+        if (k != 0) && same(c.fx_fn_name[k - 1], selector[start..]) {
+            if (found != 0) && (found != k) {
+                return 0;
+            }
+            found = k;
+        }
+    }
+    return found;
+}
+fn fx_inputs<a, b>(c: &a mut C, selector: &b [u8]) {
     if c.entry == 0 {
         return;
     }
-    entry := c.entry - 1;
-    sym := fx_func_symbol(&mut c, entry);
-    root := fx_find(&mut c, sym);
+    root := fx_input_root(&mut c, selector);
     if (root == 0) || (c.fx_body[root - 1] == 0) {
-        host::print("inputs: unknown (entry body unavailable)\n");
-        return;
+        if selector.len() == 0 {
+            host::print("inputs: unknown (entry body unavailable)\n");
+            return;
+        }
+        host::print("grail: input report needs one emitted function; cannot resolve `");
+        host::print(selector);
+        host::print("`\n");
+        host::exit(1);
+    }
+    if selector.len() != 0 {
+        host::print("inputs for ");
+        host::print(selector);
+        host::print(":\n");
     }
     n := c.fx_syms.len();
     mut first := u64[0; n];
@@ -80749,6 +80807,7 @@ pub fn main() -> u64 {
     host_fn(&mut c, "cwd", 2);
     argc := host::argc();
     mut report_inputs := false;
+    mut input_selector := u8[];
     mut offset := 0;
     if 1 < argc {
         first := host::arg(1);
@@ -81047,8 +81106,11 @@ pub fn main() -> u64 {
                             c.cpu = level;
                             offset += 1;
                         } else {
-                            if same(option, "--report-inputs") {
+                            if same(option, "--report-inputs") || (starts_with(option, "--report-inputs:") && (option.len() > 16)) {
                                 report_inputs = true;
+                                if option.len() > 16 {
+                                    input_selector = copy_bytes(option[16..]);
+                                }
                                 c.fx_any = 1;
                                 offset += 1;
                             } else if same(option, "--report-checks") {
@@ -81711,7 +81773,7 @@ pub fn main() -> u64 {
     }
     }
     if report_inputs && (c.probe_mode == 0) {
-        fx_inputs(&mut c);
+        fx_inputs(&mut c, input_selector);
     }
     if (c.fn_dir.len() != 0) && (c.fn_quiet == 0) {
         // What this run did with the store, one line per module run: bodies replayed from cache,

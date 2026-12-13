@@ -1,6 +1,6 @@
 ## Unreleased
 
-- **Hidden input report:** `grail check --report inputs` traces reachable host operations from the program entry, including through generic specialisations. The opt-in report flags unresolved calls; it is not a determinism guarantee. See [authority](docs/authority.md#finding-hidden-inputs).
+- **Hidden input report:** `grail check --report inputs` traces reachable host operations from the program entry. Use `--report inputs:FUNCTION` to start at one function or an emitted generic specialisation instead. The opt-in report flags unresolved calls; it is not a determinism guarantee. See [authority](docs/authority.md#finding-hidden-inputs).
 
 - **Fixed `@no_block` false negatives:** process spawn/wait, descriptor polling, file locking and filesystem metadata operations now count as potentially blocking, including through wrappers. `flock` is conservative even when its operation word requests a nonblocking lock.
 

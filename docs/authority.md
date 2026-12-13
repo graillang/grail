@@ -98,8 +98,22 @@ potential host inputs (not a determinism proof):
   main -> write_atomic -> create_new -> host::open
 ```
 
+To separate a computation from its caller, select the function to start from:
+
+```sh
+grail check --report inputs:work bench/frame.grl
+grail check --report inputs:io_task bench/frame.grl
+```
+
+Here `work` has no visible host inputs, while `io_task` reaches `host::now_us`, `host::read_file`
+and `host::sleep_ms`. This also lets you inspect a callback directly when the report from `main`
+cannot follow an indirect call. Bare names select a top-level function in the entry module. Use
+`inputs:module::function` for another module or quote an emitted generic specialisation exactly
+as printed in a call path, e.g. `'inputs:expired<Fixed>'`. A selector must identify one emitted
+body. A typo, an unspecialised template or an unavailable instance fails the command.
+
 This is an **advisory** whole-program check. It follows the compiler's resolved calls from the
-entry body, showing one shortest path per reachable `host::` operation (except console prints).
+chosen function, showing one shortest path per reachable `host::` operation (except console prints).
 Writes are included because their status and byte counts can affect control flow. Unused helpers
 don't count. The report distinguishes generic specialisations: passing a fixed clock instead of a
 live clock can remove `host::wall_ms` from the report without changing the generic function.
