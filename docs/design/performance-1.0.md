@@ -301,14 +301,34 @@ compiler; narrowing casts and bounds checks stay. Release builds of `bench/` wit
 | hashmap | 505.3 M | 375.0 M | +34.7% |
 
 The numeric kernels pay nothing: the front end's interval proofs and LLVM already remove their
-checks (`i * 3 + k` under `i < 5`). What is left is in library code, and in `hashmap` it is concrete:
-Robin Hood placement (`lib/hashmap.grl` `place`) keeps both `(pos + 1)` and `dist += 1` checked
-inside its probe loop, where `pos` is always `x & mask` and `mask` is `len - 1`, so `pos + 1` cannot
-overflow, but the fact lives on a loop-carried value neither prover follows. The checks also change
-inlining: the checked `place` stays a call where the unchecked one is inlined into `rebuild`. Next
-step: carry `x & m <= m` (and `m < 2^64 - 1` for a checked `len - 1`) through loop-carried
-assignments in the front-end prover, so the proof removes the check in both backends and
-`--verify-facts` can recheck it.
+checks (`i * 3 + k` under `i < 5`).
+
+**Remeasured after the release fixes below** (same measurement-only compiler, ThinLTO tuned for
+x86-64, release):
+
+| program | checked | unchecked | cost | where |
+|---|---:|---:|---:|---|
+| iterchain | 3,284.2 M | 2,017.5 M | +62.8% | `(x + r) * 2` on every element: two checks a lane keep the chain's loop from vectorising |
+| hashmap | 460.1 M | 366.7 M | +25.5% | inlining: `locate`'s checks kept it above LLVM's inline threshold |
+| dyncall | 652.8 M | 606.1 M | +7.7% | `self.w * self.h` on fields the program filled from random numbers |
+| json | 1,726.0 M | 1,654.8 M | +4.3% | number parsing |
+| bintrees | 3,024.7 M | 2,904.7 M | +4.1% | `1 + check(..) + check(..)` |
+| sieve, nbody, sort, matmul, fnv, ecs | | | ≤ 0.3% | |
+
+What is left is mostly checks on values that come from data (vector contents, record fields filled
+at run time, recursion results), which no range fact local to the expression can bound; they are
+the checks checked arithmetic exists for. `hashmap` was the exception, and the measurements locate
+where its cost is. Recovering its loop-carried facts, `pos = (pos + 1) & mask` and `dist += 1` (a
+validated "every definition of `pos` is `_ & mask`" rule was the plan), is worth 0.8%: LLVM already
+removes those two checks after inlining `hash::equal`. The cost is `(w & LOW) - 1`, the entry index
+read from a slot word: its check, with its own failure block, kept `locate` (inline cost 320 against
+225) out of `get`, `insert`, `remove` and `contains`. No range fact can discharge it, since the
+low word is never 0 only by the table's invariant, but it is redundant: `(w & LOW).wrap_sub(1)`
+gives `u64::MAX` exactly when the subtraction would trap, and the bounds check on `keys` that
+follows then fails at the same line. `lib/hashmap.grl`'s `locate` now reads the index that way:
+one check instead of two, `locate` inlines, and `bench/hashmap.grl` runs 460.1 M → 409.6 M
+instructions in release (−11%; development builds −0.2%). The failure for a corrupted table is
+then "index out of bounds" instead of "arithmetic overflow", at the same line.
 
 ### Release builds lost cross-part inlining (found while measuring)
 
@@ -337,7 +357,7 @@ rewrite now runs at `-O0` for ThinLTO parts (no optimisation pass, but the summa
 | 3 | 4-word record with a `&mut self` helper (SipRound) doubles dev instructions | Partly done (above): 1.83× → 1.40× the hand-inlined form in dev; equal in release |
 | 4 | Native SIMD dot product ~7× slower than release: vectors round-trip through memory | Done (above) for x86-64: 1.39 → 0.39 ns per element against 0.16-0.39 in release; mat4 2.6× and aos2soa 1.7× faster. Next: the index arithmetic around the loads, shuffles in registers, AArch64 |
 | 5 | map/filter/fold chain over 64-element batches ~1.7× a loop | Allocation gone: with borrow-by-default captures the adapters' `fold`s capture their callbacks by reference, so a pipeline makes no `rt_flat_box` and `@no_alloc` accepts it (`iter-adapter-chain-no-alloc`). Release 320 M → 259 M against 157 M (loop) and 234 M (one fold); dev 958 M → 773 M against 390 M. In release the chain is one loop, every closure inlined, at 18 instructions an element against the loop's 12: the slot of the innermost `f` is stored each turn because the trap path takes its address, and that store keeps the borrowed capture `r` from being hoisted (the lifted IR's `inttoptr` addresses may alias it); about 140 instructions a batch build and copy the three closure records. Dev is one loop too: the native optimiser inlines every closure into the innermost `fold`'s loop, at about 45 instructions an element against the loop's 30 |
-| 6 | Checked-arithmetic cost in release on `bench/` | Measured (above): 0% on the numeric kernels; json +4.6%, strings +5.3%, hashmap +34.7%. Range facts for the hashmap probe loops next |
+| 6 | Checked-arithmetic cost in release on `bench/` | Measured and remeasured (above): 0% on the numeric kernels; the rest is checks on values from data (iterchain, dyncall, json, bintrees). hashmap's +25% was `locate`'s redundant index subtraction blocking inlining: 460 M → 410 M. Its loop-carried facts would add 0.8% and were not built |
 
 ## Check removal under an independent validator
 
