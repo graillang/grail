@@ -280,10 +280,10 @@ for (const target of machoTargets) {
   // --export promotes exactly the named definition to a global symbol in the compiler itself.
   const assembly = compileOnly(compiler, [source], directory, { target, name: 'greet', exports: ['add'] });
   const installName = '/usr/local/lib/libgreet.dylib';
-  const library = assembleDylib(assembly, join(directory, 'libgreet.dylib'), target, { installName, exports: ['_f_greet_add'] });
+  const library = assembleDylib(assembly, join(directory, 'libgreet.dylib'), target, { installName, exports: ['_f_5_greet_add'] });
 
-  check(exportedSymbols(library).sort().join(' ') === '_f_greet_add',
-    `${target}: dylib exports ${JSON.stringify(exportedSymbols(library))} instead of just _f_greet_add`);
+  check(exportedSymbols(library).sort().join(' ') === '_f_5_greet_add',
+    `${target}: dylib exports ${JSON.stringify(exportedSymbols(library))} instead of just _f_5_greet_add`);
   check(dylibId(library) === installName, `${target}: LC_ID_DYLIB is ${JSON.stringify(dylibId(library))}`);
   has(tool('file', [library]), /Mach-O 64-bit (x86_64|arm64) dynamically linked shared library/, `${target}: not a shared library`);
   has(tool('llvm-objdump', ['--macho', '--private-headers', library]), /MH_MAGIC_64\s+\w+\s+\w+\s+\w+\s+DYLIB/, `${target}: object file type is not DYLIB`);
@@ -298,24 +298,24 @@ for (const target of machoTargets) {
   command([process.env.GRAIL_LINKER ?? 'ld64.lld',
     '-arch', machoArchitectures[target], '-platform_version', 'macos', '11.0', '11.0',
     '-L', libs, '-lSystem',
-    '-u', '_f_greet_add', library, consumerObject, '-e', '_main', '-o', executable]);
+    '-u', '_f_5_greet_add', library, consumerObject, '-e', '_main', '-o', executable]);
   check(dylibs(executable).includes(installName), `${target}: consumer does not load the dylib by install name (${dylibs(executable).join(', ')})`);
-  has(tool('llvm-nm', ['-u', executable]), /_f_greet_add/, `${target}: consumer did not resolve the dylib symbol`);
+  has(tool('llvm-nm', ['-u', executable]), /_f_5_greet_add/, `${target}: consumer did not resolve the dylib symbol`);
   dylibsBuilt += 1;
 
   // Negative: a symbol the dylib does not export must fail the link, not resolve to something else.
   const missing = spawnSync(process.env.GRAIL_LINKER ?? 'ld64.lld', [
     '-arch', machoArchitectures[target], '-platform_version', 'macos', '11.0', '11.0',
     '-L', libs, '-lSystem',
-    '-u', '_f_greet_absent', library, consumerObject, '-e', '_main', '-o', join(directory, 'missing'),
+    '-u', '_f_5_greet_absent', library, consumerObject, '-e', '_main', '-o', join(directory, 'missing'),
   ], { cwd: root, encoding: 'utf8' });
   check(missing.status !== 0, `${target}: an unexported symbol linked successfully`);
-  has(`${missing.stdout ?? ''}${missing.stderr ?? ''}`, /undefined symbol: _f_greet_absent/,
+  has(`${missing.stdout ?? ''}${missing.stderr ?? ''}`, /undefined symbol: _f_5_greet_absent/,
     `${target}: missing export produced the wrong diagnostic`);
 
   // Negative: the driver refuses a dylib without an install name or without exports.
   for (const [options, pattern, what] of [
-    [{ exports: ['_f_greet_add'] }, /needs an install name/, 'install name'],
+    [{ exports: ['_f_5_greet_add'] }, /needs an install name/, 'install name'],
     [{ installName }, /needs at least one exported symbol/, 'export list'],
   ]) {
     let refused = null;
@@ -330,7 +330,7 @@ for (const target of machoTargets) {
   check(bogus !== null, `${target}: an undefined --export name was accepted`);
   has(String(bogus && bogus.message), /export 'nope' is not defined by any function/, `${target}: undefined export gave the wrong error`);
 
-  has(readFileSync(assembly, 'utf8'), /^\.globl _f_greet_add$/m, `${target}: --export did not make _f_greet_add global`);
+  has(readFileSync(assembly, 'utf8'), /^\.globl _f_5_greet_add$/m, `${target}: --export did not make _f_5_greet_add global`);
 }
 
 // @rpath: a dylib can advertise an @rpath install name and the consumer carries LC_RPATH entries.
@@ -341,7 +341,7 @@ for (const target of machoTargets) {
   if (!existsSync(source)) continue;
   const library = assembleDylib(source, join(directory, 'librpath.dylib'), target, {
     installName: '@rpath/libgreet.dylib',
-    exports: ['_f_greet_add'],
+    exports: ['_f_5_greet_add'],
   });
   check(dylibId(library) === '@rpath/libgreet.dylib', `${target}: @rpath install name not recorded (${dylibId(library)})`);
   const consumer = join(directory, 'rpath_consumer');
@@ -350,7 +350,7 @@ for (const target of machoTargets) {
     '-arch', machoArchitectures[target], '-platform_version', 'macos', '11.0', '11.0',
     '-L', libs, '-lSystem',
     '-rpath', loaderPath,
-    '-u', '_f_greet_add', library, join(work, target, 'hello', 'hello.o'), '-e', '_main', '-o', consumer]);
+    '-u', '_f_5_greet_add', library, join(work, target, 'hello', 'hello.o'), '-e', '_main', '-o', consumer]);
   check(dylibs(consumer).includes('@rpath/libgreet.dylib'), `${target}: consumer did not record the @rpath dependency (${dylibs(consumer).join(', ')})`);
   check(rpaths(consumer).includes(loaderPath), `${target}: consumer lost LC_RPATH (${rpaths(consumer).join(', ')})`);
   rpathLinks += 1;

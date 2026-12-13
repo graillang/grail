@@ -106,7 +106,7 @@ export async function check(compiler) {
 
     // Source-level evidence: COFF directives only, no ELF-only directives or Linux entry.
     assert.ok(assembly.includes('.globl grail_entry\ngrail_entry:'), `${test.name}: missing PE entry`);
-    const entrySymbol = test.entry ?? 'f_main_main';
+    const entrySymbol = test.entry ?? 'f_4_main_main';
     assert.match(assembly, new RegExp(`^\\.def ${entrySymbol}\\n\\.scl 2\\n\\.type 32\\n\\.endef$`, 'm'), `${test.name}: missing COFF function directive`);
     assert.ok(!assembly.includes(',@function'), `${test.name}: ELF symbol type leaked into COFF output`);
     assert.ok(!assembly.includes('.note.GNU-stack'), `${test.name}: ELF note section leaked into COFF output`);
@@ -242,7 +242,7 @@ export async function check(compiler) {
 
     // ARM64 instructions and PE import sequences, with no x86 or ELF spelling left behind.
     assert.ok(assembly.includes('.globl grail_entry\ngrail_entry:'), `${name}/${windowsAarch64}: missing PE entry`);
-    const armEntry = test.entry ?? 'f_main_main';
+    const armEntry = test.entry ?? 'f_4_main_main';
     assert.match(assembly, new RegExp(`^\\.def ${armEntry}$`, 'm'), `${name}/${windowsAarch64}: missing COFF function record`);
     assert.ok(assembly.includes('adrp x16,__imp_ExitProcess'), `${name}/${windowsAarch64}: exit is not an IAT load`);
     assert.ok(assembly.includes('ldr x16,[x16,:lo12:__imp_ExitProcess]'), `${name}/${windowsAarch64}: IAT load is not page-relative`);

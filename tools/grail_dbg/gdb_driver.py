@@ -114,11 +114,10 @@ def _demangle_sym(name: Optional[str], pc: Optional[int], elf_info: Optional[Any
     if elf_info is not None and pc is not None:
         gname = elf_info.grail_funcs.get(pc)
         if gname:
-            return gname if not gname.startswith("f_") else symbols.demangle(gname, known_modules=elf_info.known_modules)
+            return gname if not gname.startswith("f_") else symbols.demangle(gname)
     if not name:
         return None
-    known = elf_info.known_modules if elf_info is not None else None
-    return symbols.demangle(name, known_modules=known)
+    return symbols.demangle(name)
 
 
 def _quote_gdb_sym(sym: str) -> str:

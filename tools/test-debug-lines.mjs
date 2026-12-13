@@ -360,8 +360,8 @@ try {
     console.log(`debug-lines: windows-x86_64 default build PDB rows ${[...new Set(lines)].sort((a, b) => a - b).join(', ')}`);
   }
   const unwind = ok(['llvm-readobj', '--unwind', win.object]).stdout;
-  assert.match(unwind, /StartAddress: f_main_main/, 'debug build lost the main unwind entry');
-  assert.match(unwind, /StartAddress: f_main_add/, 'debug build lost the add unwind entry');
+  assert.match(unwind, /StartAddress: f_4_main_main/, 'debug build lost the main unwind entry');
+  assert.match(unwind, /StartAddress: f_4_main_add/, 'debug build lost the add unwind entry');
   console.log(`debug-lines: windows-x86_64 PDB rows for lines ${[...new Set(pdbRows)].sort((a, b) => a - b).join(', ')}; typed rbp-relative locals; unwind entries kept`);
 
   console.log(`debug-lines: ${mainRows.length} source rows verified (lines ${[...lines].sort((a, b) => a - b).join(', ')})`);

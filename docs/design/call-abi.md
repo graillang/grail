@@ -7,6 +7,15 @@ Tree: gaps12-callabi = origin/gaps13-int-b at 5dc07da. Measurements: perf_event 
 and cycle counters (own wrapper, `.work/probe/icount`; no `perf` binary on this host), load 20-30.
 N: = compiler/native.grl, M: = machine.grl, L: = llvm.grl, O: = optimize.grl, R: = runtime.grl.
 
+## Grail link symbols
+
+A Grail definition uses `f_<bytes>_<unit>_<name>`. The decimal byte count delimits the module
+(or synthetic method owner); the entire remainder is the function name and any specialization
+suffix. Thus `a::b_c` is `f_1_a_b_c`, not `f_3_a_b_c` (`a_b::c`). Consumers must not guess the
+boundary from underscores. The platform prefix, fixed runtime and host entry table, and explicit
+C names are separate. There is no cross-compiler Grail ABI. `bun tools/cache-link-test.mjs`
+checks both names in one executable with the native, release and whole-program pipelines.
+
 ## 1. The convention as it is
 
 The pipeline: the front end emits an x86-64-spelled word-machine text (every value a 64-bit word);

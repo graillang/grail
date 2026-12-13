@@ -355,7 +355,7 @@ fn unused() { println(expired(&Live { offset: 0 })); }
   writeFileSync(join(work, 'checks.grl'), 'fn total(v: &u64[], k: u64) -> u64 {\n    mut s: u64 = 0;\n    for i in v.len() {\n        s = s + v[i];\n    }\n    return s / k + v[k];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(total(&v, 1));\n}\n');
   const r = spawnSync(grail, ['build', 'checks.grl', '-o', join(work, 'checks'), '--report', 'checks'], { cwd: work, encoding: 'utf8', timeout: 300_000 });
   assert.equal(r.status, 0, `--report checks builds: ${r.stdout}${r.stderr}`);
-  const rows = r.stdout.split('\n').filter(line => line.includes('f_main_total'));
+  const rows = r.stdout.split('\n').filter(line => line.includes('f_4_main_total'));
   assert.deepEqual(rows.map(line => line.split('\t').slice(1).join(' ').replace(/^.*checks\.grl/, 'checks.grl')),
     ['checks.grl:4:9 overflow', 'checks.grl:6:5 divide', 'checks.grl:6:5 index', 'checks.grl:6:5 overflow'], `the report of total: ${r.stdout}`);
   // A release build reports the checks that survived LLVM's optimisation and the link, per function:
@@ -363,8 +363,8 @@ fn unused() { println(expired(&Live { offset: 0 })); }
   if (spawnSync('clang', ['--version']).status === 0) {
     const rel = spawnSync(grail, ['build', 'checks.grl', '-o', join(work, 'checks-release'), '--release', '--report', 'checks'], { cwd: work, encoding: 'utf8', timeout: 900_000 });
     assert.equal(rel.status, 0, `--release --report checks builds: ${rel.stdout}${rel.stderr}`);
-    const row = rel.stdout.split('\n').find(line => line.includes('f_main_total')) ?? '';
-    assert.match(row, /^  f_main_total\t2\tdivide 1, index 1$/, `the release report of total: ${rel.stdout}`);
+    const row = rel.stdout.split('\n').find(line => line.includes('f_4_main_total')) ?? '';
+    assert.match(row, /^  f_4_main_total\t2\tdivide 1, index 1$/, `the release report of total: ${rel.stdout}`);
     assert.equal(String(execute(join(work, 'checks-release'), []).stdout), '8\n', 'the reported release build runs');
     checks += 3;
   }

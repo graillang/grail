@@ -57,7 +57,7 @@ for (let i = 0; i < 1000; i++) {
 ok('the loop prints its sum', ran.status === 0 && ran.stdout.trim() === String(steps), `${ran.status} ${ran.stdout}${ran.stderr}`);
 
 const lines = readFileSync(join(work, 'loop.s'), 'utf8').split('\n');
-const from = lines.indexOf('f_main_collatz:');
+const from = lines.indexOf('f_4_main_collatz:');
 const to = lines.findIndex((line, i) => i > from && line.startsWith('.set '));
 ok('collatz is in the assembly', from !== -1 && to !== -1);
 const body = lines.slice(from, to);
@@ -104,7 +104,7 @@ const floatRun = spawnSync(floatExe, [], { encoding: 'utf8' });
 // x_k = x_0 / 8 + 0.5 * (1/4 + 1/2 + 1) per element: sum(i) / 8 + 1000 * 0.875.
 ok('the float loop prints its sum', floatRun.status === 0 && floatRun.stdout.trim() === String(499500 / 8 + 875), `${floatRun.status} ${floatRun.stdout}${floatRun.stderr}`);
 const floatLines = readFileSync(join(work, 'xform.s'), 'utf8').split('\n');
-const ffrom = floatLines.indexOf('f_main_scale_add:');
+const ffrom = floatLines.indexOf('f_4_main_scale_add:');
 const fbody = floatLines.slice(ffrom, floatLines.findIndex((line, i) => i > ffrom && line.startsWith('.set ')));
 const fback = fbody.findLastIndex((line, i) => line.startsWith('jmp .L') && fbody.indexOf(`${line.slice(4)}:`) !== -1 && fbody.indexOf(`${line.slice(4)}:`) < i);
 const floop = fback === -1 ? [] : fbody.slice(fbody.indexOf(`${fbody[fback].slice(4)}:`), fback + 1);

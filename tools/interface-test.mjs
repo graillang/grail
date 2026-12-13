@@ -1014,7 +1014,7 @@ report('renamed field refused (--verify)', tamper.field);
 //                                       transferable but not shareable is refused by name, from the
 //                                       interface as well as from the source.
 
-const specPattern = /^f_generic_twice\$[0-9a-f]{16}:$/;
+const specPattern = /^f_7_generic_twice\$[0-9a-f]{16}:$/;
 
 function parts(directory) {
   const manifest = readFileSync(join(directory, 'out.parts'), 'utf8');
@@ -1097,7 +1097,7 @@ function proveGenericBodies() {
         if (specPattern.test(line)) bodyNames.add(line);
       }
     }
-    assert.ok(own.some(file => /^\.weak f_generic_twice\$[0-9a-f]{16}$/m.test(readFileSync(file, 'utf8'))),
+    assert.ok(own.some(file => /^\.weak f_7_generic_twice\$[0-9a-f]{16}$/m.test(readFileSync(file, 'utf8'))),
       `generics: ${label} emitted the instantiation without a weak binding`);
   }
   assert.equal(bodyNames.size, 1, `generics: the importers named one instantiation differently: ${[...bodyNames].join(', ')}`);
@@ -1240,7 +1240,7 @@ fn main() {
   const secondDir = join(directory, 'b');
   const second = compile(files, secondDir);
   assert.equal(second.status, 0, `naming: the same program does not compile twice\n${second.output}`);
-  const symbols = text => [...text.matchAll(/f_[a-z_]+_?[a-z]*\$[0-9a-z]+/g)].map(m => m[0]).sort();
+  const symbols = text => [...text.matchAll(/f_[0-9]+_[a-z_]+_?[a-z]*\$[0-9a-z]+/g)].map(m => m[0]).sort();
   const a = symbols(readFileSync(first.asm, 'utf8'));
   const b = symbols(readFileSync(second.asm, 'utf8'));
   assert.ok(a.length > 0, 'naming: the program produced no specialisation symbols to compare');
@@ -1289,7 +1289,7 @@ function proveStructuralKeyAcrossModules() {
     assert.equal(built.status, 0, `closure-key: ${module} does not compile against interfaces\n${built.output}`);
   }
 
-  const pattern = /^f_closure_gen_keep\$[0-9a-f]{16}:$/;
+  const pattern = /^f_11_closure_gen_keep\$[0-9a-f]{16}:$/;
   // Both importers emit the instantiation on a capturing closure themselves, and the structural key
   // gives it one name in both objects although each run synthesised its own environment record.
   const names = ['closure_a', 'closure_b'].map(module => {

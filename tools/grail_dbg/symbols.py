@@ -14,7 +14,7 @@ import shutil
 import struct
 import subprocess
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
     "parse_grail_funcs",
@@ -81,7 +81,6 @@ class _ELFInfo:
     grail_func_addrs: List[int]  # sorted all addresses in grail_funcs (including null-name entries)
     symbols: List[Dict[str, Any]]  # sorted by addr_int
     sym_addrs: List[int]
-    known_modules: List[str]  # sorted longest-first
 
 
 _ELF_CACHE: Dict[Tuple[str, int, int], _ELFInfo] = {}
@@ -132,141 +131,40 @@ def _vaddr_to_offset(
     return None
 
 
-def _split_type_method(rest: str) -> Tuple[str, str]:
-    """Split '<Type>_<method>' cleanly where Type is typically CamelCase and method is snake_case."""
-    if "_" not in rest:
-        return rest, ""
-    # Prefer the first '_' followed by a lowercase letter (e.g. LiveAudio_last_error -> LiveAudio, last_error).
-    for i, ch in enumerate(rest):
-        if ch == "_" and i > 0 and i + 1 < len(rest) and (rest[i + 1].islower() or rest[i + 1].isdigit()):
-            return rest[:i], rest[i + 1 :]
-    head, tail = rest.split("_", 1)
-    return head, tail
-
-
-def demangle(name: str, *, known_modules: Optional[Sequence[str]] = None) -> str:
-    """Demangle a Grail ELF symbol name into a human-readable Grail path.
-
-    Handles:
-      - f_<mod>_<fn>
-      - f_.inherent$<mod>$<Type>_<method>
-      - f_.inherent_type$<digest>_<method>
-      - f_.impl$<mod>$<Trait>$<TypeOrDigest>_<method>
-      - f_.interface$<mod>$<Interface>_<method>
-      - f_.closure_<mod>_c<N>[_thin]
-      - f_.drop$<...>
-      - .ll / .cold / .cold.u<N> / .proved / .part.<N> suffixes
-    """
-    if not name:
-        return ""
+def demangle(name: str) -> str:
+    """Decode f_<unit byte count>_<unit>_<name>, including synthetic method units."""
     raw = name.strip()
-    if "::" in raw and not raw.startswith("f_"):
-        return raw
-
-    # Strip compiler suffixes (.ll, .cold, .cold.u..., .proved, etc.)
-    cold_tag = False
-    base = raw
-    m_suf = _SUFFIX_RE.search(base)
-    if m_suf:
-        suf_text = m_suf.group(0)
-        if ".cold" in suf_text:
-            cold_tag = True
-        base = base[: m_suf.start()]
-
-    def _finish(out: str) -> str:
-        return f"{out} [cold]" if cold_tag else out
-
-    if not base.startswith("f_"):
-        return _finish(base)
-
-    body = base[2:]  # strip "f_"
-
-    # 1. Inherent methods on declared types: f_.inherent$<mod>$<Type>_<method>
-    if body.startswith(".inherent$"):
-        rest = body[len(".inherent$") :]
-        parts = rest.split("$", 1)
-        if len(parts) == 2:
-            mod, type_meth = parts
-            ty, meth = _split_type_method(type_meth)
-            if meth:
-                return _finish(f"{mod}::{ty}::{meth}" if mod else f"{ty}::{meth}")
-            return _finish(f"{mod}::{ty}" if mod else ty)
-        return _finish(rest)
-
-    # 2. Inherent methods on written/primitive types: f_.inherent_type$<digest>_<method>
-    if body.startswith(".inherent_type$"):
-        rest = body[len(".inherent_type$") :]
-        if "_" in rest:
-            digest, meth = rest.split("_", 1)
-            short_d = digest[:8] if len(digest) >= 8 else digest
-            return _finish(f"<type#{short_d}>::{meth}")
-        return _finish(f"<type#{rest}>")
-
-    # 3. Trait/contract impls: f_.impl$<mod>$<Trait>$<TypeOrDigest>_<method>
-    if body.startswith(".impl$"):
-        rest = body[len(".impl$") :]
-        parts = rest.split("$")
-        if len(parts) >= 3:
-            mod = parts[0]
-            trait_name = parts[1]
-            tail = "$".join(parts[2:])
-            ty, meth = _split_type_method(tail)
+    suffix = _SUFFIX_RE.search(raw)
+    base = raw[:suffix.start()] if suffix else raw
+    cold = " [cold]" if suffix and ".cold" in suffix.group(0) else ""
+    if base.startswith("f_host_"):
+        return "host::" + base[7:] + cold
+    match = re.match(rb"f_([0-9]{1,9})_", base.encode())
+    if not match:
+        return base + cold
+    data = match.string[match.end():]
+    size = int(match[1])
+    if not size or size + 1 >= len(data) or data[size] != ord("_"):
+        return base + cold
+    unit = data[:size].decode()
+    fn = data[size + 1:].decode()
+    if unit.startswith((".inherent$", ".interface$")):
+        unit = unit.split("$", 1)[1].replace("$", "::")
+    elif unit.startswith(".inherent_type$"):
+        unit = f"<type#{unit.split('$', 1)[1][:8]}>"
+    elif unit.startswith(".impl$"):
+        parts = unit.split("$")
+        if len(parts) == 4:
+            _, mod, trait, ty = parts
             if re.fullmatch(r"[0-9a-f]{16}", ty):
-                ty_disp = f"type#{ty[:8]}"
-            else:
-                ty_disp = ty
-            trait_disp = f"{mod}::{trait_name}" if mod else trait_name
-            if meth:
-                return _finish(f"<{ty_disp} as {trait_disp}>::{meth}")
-            return _finish(f"<{ty_disp} as {trait_disp}>")
-        return _finish(rest.replace("$", "::"))
-
-    # 4. Interface default methods: f_.interface$<mod>$<Interface>_<method>
-    if body.startswith(".interface$"):
-        rest = body[len(".interface$") :]
-        parts = rest.split("$", 1)
-        if len(parts) == 2:
-            mod, iface_meth = parts
-            iface, meth = _split_type_method(iface_meth)
-            if meth:
-                return _finish(f"{mod}::{iface}::{meth}" if mod else f"{iface}::{meth}")
-            return _finish(f"{mod}::{iface}" if mod else iface)
-        return _finish(rest)
-
-    # 5. Closures: f_.closure_<mod>_c<N>[_thin]
-    if body.startswith(".closure_"):
-        rest = body[len(".closure_") :]
-        thin = False
-        if rest.endswith("_thin"):
-            thin = True
-            rest = rest[: -len("_thin")]
-        m_cl = re.match(r"^(.*)_c(\d+)$", rest)
-        if m_cl:
-            mod, idx = m_cl.group(1), m_cl.group(2)
-            tag = " [thin]" if thin else ""
-            return _finish(f"{mod}::closure#{idx}{tag}" if mod else f"closure#{idx}{tag}")
-        return _finish(f"closure::{rest}")
-
-    # 6. Drop glue: f_.drop$<mod>$<Type> or f_.drop$<Type>
-    if body.startswith(".drop$"):
-        rest = body[len(".drop$") :]
-        parts = [p for p in rest.split("$") if p]
-        return _finish("drop::" + "::".join(parts) if parts else "drop")
-
-    # 7. Other dotted synthetic names
-    if body.startswith("."):
-        return _finish(body.lstrip(".").replace("$", "::"))
-
-    # 8. Regular function: f_<mod>_<fn>
-    if known_modules:
-        for mod in known_modules:
-            prefix = mod + "_"
-            if body.startswith(prefix) and len(body) > len(prefix):
-                return _finish(f"{mod}::{body[len(prefix):]}")
-    if "_" in body:
-        mod, fn = body.split("_", 1)
-        return _finish(f"{mod}::{fn}")
-    return _finish(body)
+                ty = f"type#{ty[:8]}"
+            unit = f"<{ty} as {mod}::{trait}>"
+    elif unit == ".closure":
+        closure = re.fullmatch(r"(.*)_c(\d+)(_thin)?", fn)
+        if closure:
+            mod, idx, thin = closure.groups()
+            return f"{mod}::closure#{idx}" + (" [thin]" if thin else "") + cold
+    return f"{unit}::{fn}{cold}"
 
 
 def is_runtime_symbol(symbol: str, file_path: Optional[str] = None) -> bool:
@@ -384,31 +282,6 @@ def _load_elf(binary: str) -> _ELFInfo:
             if prev is None or (prev[0] == 0 and st_size > 0):
                 raw_syms[key] = (st_size, kind)
 
-    # Discover known Grail module prefixes from .inherent$ / .impl$ / .interface$ / .closure_
-    mod_set = {"main", "std", "core", "host"}
-    all_names: Iterable[str] = list(grail_funcs.values()) + [k[1] for k in raw_syms.keys()]
-    for nm in all_names:
-        if nm.startswith("f_.inherent$"):
-            parts = nm[len("f_.inherent$") :].split("$", 1)
-            if parts[0]:
-                mod_set.add(parts[0])
-        elif nm.startswith("f_.impl$"):
-            parts = nm[len("f_.impl$") :].split("$", 1)
-            if parts[0]:
-                mod_set.add(parts[0])
-        elif nm.startswith("f_.interface$"):
-            parts = nm[len("f_.interface$") :].split("$", 1)
-            if parts[0]:
-                mod_set.add(parts[0])
-        elif nm.startswith("f_.closure_"):
-            rest = nm[len("f_.closure_") :]
-            if rest.endswith("_thin"):
-                rest = rest[: -len("_thin")]
-            m_cl = re.match(r"^(.*)_c\d+$", rest)
-            if m_cl and m_cl.group(1):
-                mod_set.add(m_cl.group(1))
-    known_modules = sorted(mod_set, key=len, reverse=True)
-
     # Merge .symtab/.dynsym with grail_funcs (preferring grail_funcs when .symtab is stripped)
     seen_addrs = {addr for addr, _ in raw_syms.keys()}
     text_end = 0
@@ -421,9 +294,9 @@ def _load_elf(binary: str) -> _ELFInfo:
         if gname and not gname.startswith("f_"):
             dem = gname
         elif gname:
-            dem = demangle(gname, known_modules=known_modules)
+            dem = demangle(gname)
         else:
-            dem = demangle(sname, known_modules=known_modules)
+            dem = demangle(sname)
         sym_list.append(
             {
                 "addr": hex(addr),
@@ -442,7 +315,7 @@ def _load_elf(binary: str) -> _ELFInfo:
             continue
         next_addr = grail_func_addrs[i + 1] if i + 1 < len(grail_func_addrs) else text_end
         est_size = max(0, next_addr - addr) if next_addr > addr else 0
-        dem = gname if not gname.startswith("f_") else demangle(gname, known_modules=known_modules)
+        dem = gname if not gname.startswith("f_") else demangle(gname)
         sym_list.append(
             {
                 "addr": hex(addr),
@@ -470,7 +343,6 @@ def _load_elf(binary: str) -> _ELFInfo:
         grail_func_addrs=grail_func_addrs,
         symbols=sym_list,
         sym_addrs=sym_addrs,
-        known_modules=known_modules,
     )
     if len(_ELF_CACHE) > 16:
         _ELF_CACHE.clear()
@@ -486,7 +358,7 @@ def parse_grail_funcs(binary: str) -> List[Dict[str, Any]]:
         gname = info.grail_funcs.get(addr)
         dem = None
         if gname:
-            dem = gname if not gname.startswith("f_") else demangle(gname, known_modules=info.known_modules)
+            dem = gname if not gname.startswith("f_") else demangle(gname)
         out.append(
             {
                 "addr": hex(addr),
@@ -617,7 +489,7 @@ def resolve_symbol(binary: str, query: str, limit: int = 20) -> Dict[str, Any]:
         rank: Optional[int] = None
         if sym == q or gname == q or dem == q or dem_nocold == q_low:
             rank = 0
-        elif sym_l == q_low or gname_l == q_low or dem_l == q_low or sym_l == f"f_{q_norm}":
+        elif sym_l == q_low or gname_l == q_low or dem_l == q_low:
             rank = 1
         elif dem_nocold.endswith(f"::{q_low}"):
             # e.g., query "LiveAudio::last_error" or "show" matches "abundance_platform_audio::LiveAudio::last_error" or "main::show"
@@ -795,9 +667,9 @@ def _format_symbolized_entry(
         if gname and not gname.startswith("f_"):
             dem = gname
         elif gname and (not fn or fn == elf_sym):
-            dem = demangle(gname, known_modules=info.known_modules)
+            dem = demangle(gname)
         else:
-            dem = demangle(fn, known_modules=info.known_modules) if fn else ""
+            dem = demangle(fn) if fn else ""
         fname = fr.get("FileName") or ""
         if fname == "??":
             fname = ""

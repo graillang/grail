@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Linking:** Grail symbols now encode the module byte length. `a::b_c` and `a_b::c` compile and link together, and profiler and debugger output distinguish them. Rebuild Grail objects and update symbol filters.
+
 - **Shared build stores:** Replaying a function that boxes an error now also requests its descriptor and drop glue, fixing an undefined `.E…` symbol when linking a second build.
 
 - **Module interfaces:** Regenerate `.iface` files (format 18). Imported and re-exported `unsafe fn` calls require an unsafe block just like local calls (E6110).

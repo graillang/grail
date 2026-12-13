@@ -77,7 +77,7 @@ const defined = (text, name) => {
   const at = text.search(new RegExp(`^define [^\n]*@"${name.replace(/[.$]/g, '\\$&')}"\\(`, 'm'));
   return at < 0 ? '' : text.slice(at, text.indexOf('\n}\n', at));
 };
-const main = defined(ir, 'f_main_main');
+const main = defined(ir, 'f_4_main_main');
 ok('f32 locals become real float slots', (main.match(/alloca float/g) ?? []).length >= 3, String((main.match(/alloca float/g) ?? []).length));
 for (const kind of ['fadd float', 'fsub float', 'fmul float', 'fdiv float']) {
   ok(`the lifter emits ${kind}`, main.includes(kind));
@@ -206,7 +206,7 @@ ok('--verify-facts records the verdict it checked', /^; range \d+ 3$/m.test(chec
 // and the --range-facts build read 70 bytes past the end instead of aborting. With widening it
 // converges, and the guard (100) still does not prove the access against the length (30), so the
 // pass must keep the accessor call - the checked code - and record no verdict.
-const mainOf = text => defined(text, 'f_main_main');
+const mainOf = text => defined(text, 'f_4_main_main');
 for (const [fixture, aborts] of [['range_long_trip.grl', true]]) {
   const tag = fixture.replace('.grl', '').replace(/_/g, '-');
   const native = run([build(`${tag}-native`, fixture, { backend: 'native' }).exe]);
@@ -246,9 +246,9 @@ for (const [fixture, expect] of [['range_long_proof.grl', '300'], ['range_push_l
 // --verify-facts fails the compile naming the fact.
 const signature = build('signature', 'signature.grl', { backend: 'llvm', verifyFacts: true });
 const sigIr = readFileSync(signature.ll, 'utf8');
-ok('signature: the facts are recorded', /^; fact f_main_two signature 2$/m.test(sigIr) && /^; fact f_main_as_shape signature 1 refs 1$/m.test(sigIr));
-ok('signature: a two-word body takes two words and gives one', /^define internal i64 @"f_main_two"\(i64 %a0, i64 %a1\)/m.test(sigIr), sigIr.match(/^define.*f_main_two.*$/m)?.[0]);
-ok('signature: a `&dyn` result stays two words, its reference parameter a ptr', /^define internal \{i64, i64\} @"f_main_as_shape"\(ptr %a0\)/m.test(sigIr), sigIr.match(/^define.*f_main_as_shape.*$/m)?.[0]);
+ok('signature: the facts are recorded', /^; fact f_4_main_two signature 2$/m.test(sigIr) && /^; fact f_4_main_as_shape signature 1 refs 1$/m.test(sigIr));
+ok('signature: a two-word body takes two words and gives one', /^define internal i64 @"f_4_main_two"\(i64 %a0, i64 %a1\)/m.test(sigIr), sigIr.match(/^define.*f_4_main_two.*$/m)?.[0]);
+ok('signature: a `&dyn` result stays two words, its reference parameter a ptr', /^define internal \{i64, i64\} @"f_4_main_as_shape"\(ptr %a0\)/m.test(sigIr), sigIr.match(/^define.*f_4_main_as_shape.*$/m)?.[0]);
 ok('signature: the right facts run', run([signature.exe]).stdout === '44 7\n', JSON.stringify(run([signature.exe]).stdout));
 const refused = (directory, forge, flag = '--forge-signature=', file = flag === '--forge-signature=' ? 'signature.grl' : 'indirect_words.grl') => {
   try {
@@ -258,15 +258,15 @@ const refused = (directory, forge, flag = '--forge-signature=', file = flag === 
     return String(error.message);
   }
 };
-const fewer = refused('signature-fewer', 'f_main_two:1');
-ok('signature: a fact with fewer argument words than the body reads fails under --verify-facts', /the signature fact of f_main_two is wrong: it gives 1 argument words and the body reads %rsi/.test(fewer), fewer.slice(0, 400));
-const narrow = refused('signature-narrow', 'f_main_as_shape:1:1');
-ok('signature: a one-word result fact for a two-word result fails under --verify-facts', /the signature fact of f_main_as_shape is wrong: it gives a one-word result and \S+ reads %rdx/.test(narrow), narrow.slice(0, 400));
-const quiet = build('signature-quiet', 'signature.grl', { backend: 'llvm', extra: ['--forge-signature=f_main_two:1'] });
-ok('signature: without --verify-facts a forged fact is dropped (six words again) and the program is right', run([quiet.exe]).stdout === '44 7\n' && /^define internal \{i64, i64\} @"f_main_two"\(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5\)/m.test(readFileSync(quiet.ll, 'utf8')));
+const fewer = refused('signature-fewer', 'f_4_main_two:1');
+ok('signature: a fact with fewer argument words than the body reads fails under --verify-facts', /the signature fact of f_4_main_two is wrong: it gives 1 argument words and the body reads %rsi/.test(fewer), fewer.slice(0, 400));
+const narrow = refused('signature-narrow', 'f_4_main_as_shape:1:1');
+ok('signature: a one-word result fact for a two-word result fails under --verify-facts', /the signature fact of f_4_main_as_shape is wrong: it gives a one-word result and \S+ reads %rdx/.test(narrow), narrow.slice(0, 400));
+const quiet = build('signature-quiet', 'signature.grl', { backend: 'llvm', extra: ['--forge-signature=f_4_main_two:1'] });
+ok('signature: without --verify-facts a forged fact is dropped (six words again) and the program is right', run([quiet.exe]).stdout === '44 7\n' && /^define internal \{i64, i64\} @"f_4_main_two"\(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5\)/m.test(readFileSync(quiet.ll, 'utf8')));
 const wide = build('signature-wide', 'signature_wide.grl', { backend: 'llvm', verifyFacts: true });
 const wideIr = readFileSync(wide.ll, 'utf8');
-ok('signature: >64 argument words lift cleanly under --verify-facts', /^; fact f_main_sum65 signature 65$/m.test(wideIr) && /^define internal i64 @"f_main_sum65"\(i64 %a0,.*i64 %a64\)/m.test(wideIr), wideIr.match(/^define.*f_main_sum65.*$/m)?.[0]);
+ok('signature: >64 argument words lift cleanly under --verify-facts', /^; fact f_4_main_sum65 signature 65$/m.test(wideIr) && /^define internal i64 @"f_4_main_sum65"\(i64 %a0,.*i64 %a64\)/m.test(wideIr), wideIr.match(/^define.*f_4_main_sum65.*$/m)?.[0]);
 ok('signature: >64 argument words compute exact result', run([wide.exe]).stdout === '2081\n', JSON.stringify(run([wide.exe]).stdout));
 
 // ---- the FFI fact: a C call with floats is lifted, typed as C types it ----
@@ -275,17 +275,17 @@ const ffiIr = readFileSync(ffi.ll, 'utf8');
 ok('ffi: the C functions are declared with their float types', /^declare double @"scale"\(i64, double, float\)$/m.test(ffiIr) && /^declare float @"half"\(float\)$/m.test(ffiIr));
 // The externs are blocking (the default): the foreign-call marker around each call (native.grl
 // ffi_marker_enter/leave) must not keep the caller out of the LLVM module.
-ok('ffi: the caller of a blocking extern is lifted and calls it typed', /call double @"scale"\(i64 %t\d+, double %t\d+, float %t\d+\)/.test(ffiIr) && /^define [^\n]*@"f_main_main"/m.test(ffiIr));
+ok('ffi: the caller of a blocking extern is lifted and calls it typed', /call double @"scale"\(i64 %t\d+, double %t\d+, float %t\d+\)/.test(ffiIr) && /^define [^\n]*@"f_4_main_main"/m.test(ffiIr));
 ok('ffi: the values are the native build\'s', run([ffi.exe]).stdout === '500\n1.5\n', JSON.stringify(run([ffi.exe]).stdout));
 
 // ---- the indirect-call fact: a closure call passes only its words; a short fact is refused ----
 const indirect = build('indirect-words', 'indirect_words.grl', { backend: 'llvm', verifyFacts: true });
 const indirectIr = readFileSync(indirect.ll, 'utf8');
-ok('indirect: the fact is recorded', /^; fact f_main_apply indirect 0 words 2$/m.test(indirectIr), indirectIr.match(/^; fact f_main_apply.*$/gm));
+ok('indirect: the fact is recorded', /^; fact f_4_main_apply indirect 0 words 2$/m.test(indirectIr), indirectIr.match(/^; fact f_4_main_apply.*$/gm));
 ok('indirect: the call passes poison past its words', /call \{i64, i64\} %t\d+\(i64 %[at]\d+, i64 %[at]\d+, i64 poison, i64 poison, i64 poison, i64 poison\)/.test(indirectIr));
 ok('indirect: the values are right', run([indirect.exe]).stdout === '30\n', JSON.stringify(run([indirect.exe]).stdout));
-const shortFact = refused('indirect-short', 'f_main_apply', '--forge-indirect=');
-ok('indirect: a fact one word short fails under --verify-facts', /the signature fact of f_main_apply is wrong: an indirect call passes 1 words but %rsi was loaded for it/.test(shortFact), shortFact.slice(0, 400));
+const shortFact = refused('indirect-short', 'f_4_main_apply', '--forge-indirect=');
+ok('indirect: a fact one word short fails under --verify-facts', /the signature fact of f_4_main_apply is wrong: an indirect call passes 1 words but %rsi was loaded for it/.test(shortFact), shortFact.slice(0, 400));
 
 // ---- a byval C record from a lifted body: never a one-word typed call ----
 spawnSync('cc', ['-O2', '-c', join(root, 'compiler/tests/ffi_byval.c'), '-o', join(root, 'compiler/tests/ffi_byval.o')], { stdio: 'inherit' });
@@ -295,10 +295,10 @@ ok('ffi: a byval record argument crosses whole on the LLVM backend', run([byval.
 // ---- noalias on exclusive &mut params, lifted rt_push* fast paths, and !DILocation metadata ----
 const noaliasPush = build('noalias-push', 'noalias_and_push.grl', { backend: 'llvm', verifyFacts: true });
 const npIr = readFileSync(noaliasPush.ll, 'utf8');
-const npFill = defined(npIr, 'f_main_fill_all');
+const npFill = defined(npIr, 'f_4_main_fill_all');
 ok('noalias: exclusive &mut params get `ptr noalias`, shared `&` gets plain `ptr`',
-  /^define internal i64 @"f_main_update_pair"\(ptr noalias %a0, ptr %a1, ptr noalias %a2\)/m.test(npIr),
-  npIr.match(/^define.*f_main_update_pair.*$/m)?.[0]);
+  /^define internal i64 @"f_4_main_update_pair"\(ptr noalias %a0, ptr %a1, ptr noalias %a2\)/m.test(npIr),
+  npIr.match(/^define.*f_4_main_update_pair.*$/m)?.[0]);
 ok('lifted rt_push*: fast paths use TBAA tags and fall back to cold _slow helpers',
   !/call [^\n]*@"rt_push(4|b)?"\(/.test(npFill)
   && /@"rt_push_slow"/.test(npFill)
@@ -308,7 +308,7 @@ ok('lifted rt_push*: fast paths use TBAA tags and fall back to cold _slow helper
   && /!tbaa !3/.test(npFill));
 ok('debug metadata: LLVM module emits !DICompileUnit, !DISubprogram, and !DILocation',
   /!DICompileUnit\(/.test(npIr)
-  && /!DISubprogram\(name: "f_main_fill_all"/.test(npIr)
+  && /!DISubprogram\(name: "f_4_main_fill_all"/.test(npIr)
   && /!DILocation\(line: /.test(npIr));
 ok('noalias + lifted rt_push* run produces exact output',
   run([noaliasPush.exe]).stdout === '17 34\n567\n',
@@ -319,27 +319,27 @@ const contractsVerify = build('contracts-verify', 'contracts_assume.grl', { back
 const cvIr = readFileSync(contractsVerify.ll, 'utf8');
 ok('contracts: declares @llvm.assume(i1) and records FACT_ASSUME entries',
   cvIr.includes('declare void @llvm.assume(i1)')
-  && /; fact f_main_midpoint\.proved assume /.test(cvIr)
-  && /; fact f_main_safe_idx\.proved assume /.test(cvIr)
-  && /; fact f_main_read_checked\.proved assume /.test(cvIr)
-  && /; fact f_main_read_wrapped\.proved assume /.test(cvIr));
+  && /; fact f_4_main_midpoint\.proved assume /.test(cvIr)
+  && /; fact f_4_main_safe_idx\.proved assume /.test(cvIr)
+  && /; fact f_4_main_read_checked\.proved assume /.test(cvIr)
+  && /; fact f_4_main_read_wrapped\.proved assume /.test(cvIr));
 ok('contracts: emits call void @llvm.assume(i1 ...) in proved bodies',
-  /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(cvIr, 'f_main_midpoint.proved'))
-  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(cvIr, 'f_main_safe_idx.proved'))
-  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(cvIr, 'f_main_read_checked.proved')));
+  /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(cvIr, 'f_4_main_midpoint.proved'))
+  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(cvIr, 'f_4_main_safe_idx.proved'))
+  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(cvIr, 'f_4_main_read_checked.proved')));
 ok('contracts: verified run prints exact output',
   run([contractsVerify.exe]).stdout === '15\n33\n44\n',
   JSON.stringify(run([contractsVerify.exe]).stdout));
 
 const contractsRel = build('contracts-rel', 'contracts_assume.grl', { backend: 'llvm', rangeFacts: true });
 const crIr = readFileSync(contractsRel.ll, 'utf8');
-const crReadChecked = defined(crIr, 'f_main_read_checked.proved');
-const crReadWrapped = defined(crIr, 'f_main_read_wrapped.proved');
+const crReadChecked = defined(crIr, 'f_4_main_read_checked.proved');
+const crReadWrapped = defined(crIr, 'f_4_main_read_wrapped.proved');
 ok('contracts: requires i < v.len() eliminates bounds check in read_checked',
   !crReadChecked.includes('@"rt_fail"') && !crReadChecked.includes('@"rt_slot"'));
 ok('contracts: callee ensures result < n propagates to eliminate bounds check in read_wrapped',
   !crReadWrapped.includes('@"rt_fail"') && !crReadWrapped.includes('@"rt_slot"')
-  && crReadWrapped.includes('@"f_main_safe_idx.proved"'));
+  && crReadWrapped.includes('@"f_4_main_safe_idx.proved"'));
 ok('contracts: release run prints exact output',
   run([contractsRel.exe]).stdout === '15\n33\n44\n',
   JSON.stringify(run([contractsRel.exe]).stdout));
@@ -348,7 +348,7 @@ const contractsAssume = build('contracts-assume', 'contracts_assume.grl', { back
 const caIr = readFileSync(contractsAssume.ll, 'utf8');
 ok('contracts: --contracts=assume skips rt_refine checks while emitting @llvm.assume',
   !/call [^\n]*@"rt_refine"/.test(caIr)
-  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(caIr, 'f_main_safe_idx')));
+  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(caIr, 'f_4_main_safe_idx')));
 ok('contracts: --contracts=assume run prints exact output',
   run([contractsAssume.exe]).stdout === '15\n33\n44\n',
   JSON.stringify(run([contractsAssume.exe]).stdout));
@@ -360,7 +360,7 @@ const pairDir = join(work, 'pair-loops');
 const nbody = compileProgram(compiler, [join(root, 'bench/nbody.grl')], pairDir,
   { backend: 'llvm', overflow: 'wrap' });
 const pairIR = readFileSync(join(pairDir, 'program.s.ll'), 'utf8');
-const pairMain = defined(pairIR, 'f_main_main');
+const pairMain = defined(pairIR, 'f_4_main_main');
 const latches = [...pairMain.matchAll(/^br label %(\w+), !llvm.loop !(\d+)/gm)];
 ok('pair loops: two distinct backedge hints', latches.length === 2
   && latches[0][2] !== latches[1][2] && latches.every(([_, label, id], i) =>
@@ -389,7 +389,7 @@ ok('pair loops: build guard cases', pairBuild.status === 0, pairBuild.stderr);
 const casesIR = readFileSync(`${pairAsm}.ll`, 'utf8');
 ok('pair loops: no-site PIC metadata assembles', run(['clang', '-c', `${pairAsm}.ll`, '-o', join(work, 'pair-cases.o')]).status === 0);
 for (const name of ['small', 'large', 'dynamic', 'bigbody', 'stride']) {
-  const body = defined(casesIR, `f_main_${name}`);
+  const body = defined(casesIR, `f_4_main_${name}`);
   ok(`pair loops: ${name}`, body && (body.match(/!llvm\.loop/g) ?? []).length === (name === 'small' ? 2 : 0));
 }
 

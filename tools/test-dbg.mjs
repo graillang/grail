@@ -364,13 +364,14 @@ fn main() -> u64 {
   test('4. symbols, grail_funcs, demangle, symbolize, symbolize_log, and disasm', () => {
     const res = runPyJson(`
 dem = {
-    "fn": grail_dbg.demangle("f_main_show"),
-    "ll": grail_dbg.demangle("f_main_show.ll"),
-    "cold": grail_dbg.demangle("f_main_show.cold"),
-    "inherent": grail_dbg.demangle("f_.inherent$abundance_platform_audio$LiveAudio_last_error"),
-    "closure": grail_dbg.demangle("f_.closure_abundance_gathering_c4_thin"),
-    "drop": grail_dbg.demangle("f_.drop$main$Buffer"),
-    "impl": grail_dbg.demangle("f_.impl$clone$Clone$fda1f0f65578d0d1_clone"),
+    "fn": grail_dbg.demangle("f_4_main_show"),
+    "ll": grail_dbg.demangle("f_4_main_show.ll"),
+    "cold": grail_dbg.demangle("f_4_main_show.cold"),
+    "inherent": grail_dbg.demangle("f_44_.inherent$abundance_platform_audio$LiveAudio_last_error"),
+    "closure": grail_dbg.demangle("f_8_.closure_abundance_gathering_c4_thin"),
+    "left": grail_dbg.demangle("f_1_a_b_c"),
+    "right": grail_dbg.demangle("f_3_a_b_c"),
+    "impl": grail_dbg.demangle("f_34_.impl$clone$Clone$fda1f0f65578d0d1_clone"),
 }
 r_show = grail_dbg.resolve_symbol(${JSON.stringify(debugMembersBin)}, "main::show")
 show_addr = int(r_show["matches"][0]["addr"], 16)
@@ -395,10 +396,11 @@ print(json.dumps({
     assert.equal(res.dem.cold, 'main::show [cold]');
     assert.equal(res.dem.inherent, 'abundance_platform_audio::LiveAudio::last_error');
     assert.equal(res.dem.closure, 'abundance_gathering::closure#4 [thin]');
-    assert.equal(res.dem.drop, 'drop::main::Buffer');
+    assert.equal(res.dem.left, 'a::b_c');
+    assert.equal(res.dem.right, 'a_b::c');
     assert.equal(res.dem.impl, '<type#fda1f0f6 as clone::Clone>::clone');
     assert.equal(res.r_show.exact, true);
-    assert.equal(res.r_show.matches[0].symbol, 'f_main_show');
+    assert.equal(res.r_show.matches[0].symbol, 'f_4_main_show');
     assert.ok(res.gf_opt_count > 0, 'expected non-empty grail_funcs in optimized Grail binary');
     assert.ok(res.dis_insns > 10);
     assert.equal(res.dis_has_source, true);
@@ -752,7 +754,7 @@ print(json.dumps(tr))
   test('8. CLI --json round-trips via tools/grail-dbg and python3 -m grail_dbg', () => {
     const syms = JSON.parse(ok([grailDbgCli, '--json', 'symbols', debugMembersBin, 'main::show', '--resolve']).stdout);
     assert.equal(syms.exact, true);
-    assert.equal(syms.matches[0].symbol, 'f_main_show');
+    assert.equal(syms.matches[0].symbol, 'f_4_main_show');
 
     const dis = JSON.parse(ok([grailDbgCli, 'disasm', debugMembersBin, 'main::show', '--max-insns', '20', '--json']).stdout);
     assert.equal(dis.demangled, 'main::show');

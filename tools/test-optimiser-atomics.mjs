@@ -70,7 +70,7 @@ ok('the program prints what the source computes', ran.status === 0 && ran.stdout
 
 const lines = readFileSync(join(work, 'barrier.s'), 'utf8').split('\n');
 const body = name => {
-  const from = lines.indexOf(`f_main_${name}:`);
+  const from = lines.indexOf(`f_4_main_${name}:`);
   const to = lines.findIndex((line, i) => i > from && line.startsWith('.set '));
   ok(`${name} is in the assembly`, from !== -1 && to !== -1);
   return from === -1 ? [] : lines.slice(from, to);

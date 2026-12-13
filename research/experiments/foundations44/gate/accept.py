@@ -365,8 +365,8 @@ def S05(c):
             layout = g.nest(g.LAYOUT, depth, "Small { x: 1 }", "Big { x: 5, y: 6, z: 7, w: 8 }")
             cold = "if host::now_ns()==0 {" + "println(0);" * 32 + "} "
             c.build("use host;\n" + layout.replace("return x;", cold + "return x;"), flags)
-            p = c.call("--disassemble=f_main_main", "bin", exe="objdump")
-            targets = re.findall(r"\bcallq?\s+([0-9a-f]+) <(f_main_id\$[\w$]+)>", p.out)
+            p = c.call("--disassemble=f_4_main_main", "bin", exe="objdump")
+            targets = re.findall(r"\bcallq?\s+([0-9a-f]+) <(f_4_main_id\$[\w$]+)>", p.out)
             safe = (
                 p.rc == 0
                 and len(targets) == 2

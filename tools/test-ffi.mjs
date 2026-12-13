@@ -422,7 +422,7 @@ for (const target of selected) {
       // x86-64 and RISC-V spell the call `call SYM`; AArch64 lowers it to `bl SYM`.
       assert.ok(new RegExp(`(^|\\n)(call|bl) ${symbol}\\n`).test(assembly), `${target}/${name}: missing unmangled call to ${symbol}`);
     }
-    assert.ok(!/f_ffi_[a-z_]+_c_/.test(assembly), `${target}/${name}: a C symbol was mangled`);
+    assert.ok(!/f_\d+_ffi_[a-z_]+_c_/.test(assembly), `${target}/${name}: a C symbol was mangled`);
     for (const symbol of defines) {
       assert.ok(new RegExp(`(^|\\n)${symbol}:\\n`).test(assembly), `${target}/${name}: callback symbol ${symbol} was not exported unmangled`);
     }

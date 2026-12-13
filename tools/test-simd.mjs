@@ -81,7 +81,7 @@ for (const verifyFacts of [false, true]) {
       name: `${fn}-${name}`, target: 'x86_64', backend: 'llvm', overflow: 'wrap', verifyFacts,
     });
     const ir = readFileSync(`${exe}.s.ll`, 'utf8');
-    const definition = new RegExp(`^define internal [^\\n]*@"f_main_${fn}"\\(`, 'm');
+    const definition = new RegExp(`^define internal [^\\n]*@"f_4_main_${fn}"\\(`, 'm');
     const body = ir.split('\n}').find(s => definition.test(s));
     ok(`${fn}: ${name} bounds checks`, body && (body.match(/call .*@"rt_fail"/g) ?? []).length === (verifyFacts ? count : 0));
     const ran = spawnSync(exe, fn === 'dot' ? ['check'] : [''], { encoding: 'utf8' });

@@ -8,9 +8,9 @@ import { buildCompiler, root } from './native.mjs';
 
 const compiler = buildCompiler();
 const work = mkdtempSync(join(root, '.work/link-test-'));
-function check(cwd, store, flags, expected) {
+function check(cwd, store, flags, expected, entry = 'a.grl') {
   const env = { ...process.env, GRAIL_CACHE_DIR: store, GRAIL_HOME: root, GRAIL_FN_CACHE: '1', GRAIL_DEBUG: '1' };
-  const result = spawnSync(compiler, ['build', '--module-root', '.', ...flags, '-o', 'bin', 'a.grl'], { cwd, env, encoding: 'utf8' });
+  const result = spawnSync(compiler, ['build', '--module-root', '.', ...flags, '-o', 'bin', entry], { cwd, env, encoding: 'utf8' });
   const log = result.stdout + result.stderr;
   assert.equal(result.status, 0, log);
   const run = spawnSync('./bin', [], { cwd, encoding: 'utf8' });
@@ -33,7 +33,21 @@ fn main(){ ${which === 'b' ? 'println(0);' : ''} println(may(false) ?? 0); }
   }
 }
 
+function symbols(flags, second) {
+  const cwd = join(work, `symbols-${second}-${flags.join('')}`);
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(cwd, 'a.grl'), 'module a;\npub fn b_c(x:u64)->u64 {x+1}\n');
+  writeFileSync(join(cwd, 'a_b.grl'), `module a_b;\npub fn ${second}(x:u64)->u64 {x+2}\n`);
+  writeFileSync(join(cwd, 'entry.grl'), `use a;\nuse a_b;\nfn main(){ println(a::b_c(1)); println(a_b::${second}(1)); }\n`);
+  check(cwd, join(work, 'symbols-store'), flags, '2\n3', 'entry.grl');
+}
+
 try {
+  for (const flags of [[], ['--release'], ['--whole-program']]) {
+    symbols(flags, 'c');
+    symbols(flags, 'z');
+  }
+  console.log('Length-delimited symbols verified');
   for (const flags of [[], ['--release']]) {
     descriptors(flags, 'ab');
     descriptors(flags, 'ba');
