@@ -42250,13 +42250,22 @@ fn static_literal_string_ref<a>(c: &a mut C) -> Val {
     }
     return val(slot, rty);
 }
-// `cstr("literal")`: a pointer to NUL-terminated bytes in read-only static storage. The
-// literal must end in NUL itself (`"name\0"`), which is checked now rather than at run time.
-fn static_literal_cstr<a>(c: &a mut C) -> Val {
+fn checked_cstr_literal<a>(c: &a mut C) -> u8[] {
     bytes := decode_literal(&mut c, c.pos);
     if (bytes.len() == 0) || (bytes[bytes.len() - 1] != 0) {
         fail(&mut c, "cstr of a literal requires the literal to end in a NUL byte (\\0)");
     }
+    for i in bytes.len() - 1 {
+        if bytes[i] == 0 {
+            fail(&mut c, "C string contains an interior NUL byte");
+        }
+    }
+    return bytes;
+}
+// `cstr("literal")`: a pointer to NUL-terminated bytes in read-only static storage. The
+// literal must end in NUL itself (`"name\0"`), which is checked now rather than at run time.
+fn static_literal_cstr<a>(c: &a mut C) -> Val {
+    bytes := checked_cstr_literal(&mut c);
     advance(&mut c);
     expect(&mut c, ")");
     return static_cstr_bytes(&mut c, bytes);
@@ -42267,10 +42276,7 @@ fn static_literal_cstr_method<a>(c: &a mut C) -> Val {
     if (c.raw == 0) && (c.unsafe_depth == 0) {
         fail(&mut c, "x.cstr() requires an unsafe block");
     }
-    bytes := decode_literal(&mut c, c.pos);
-    if (bytes.len() == 0) || (bytes[bytes.len() - 1] != 0) {
-        fail(&mut c, "cstr of a literal requires the literal to end in a NUL byte (\\0)");
-    }
+    bytes := checked_cstr_literal(&mut c);
     advance(&mut c);
     advance(&mut c);
     advance(&mut c);
@@ -57917,8 +57923,8 @@ fn universal_late<a, b>(c: &a mut C, input: u64, inty: u64, xt: u64, xty: u64, n
             fail(&mut c, "p.to_bytes() requires an unsafe block");
         }
         slot := apply(&mut c, "rt_cstr_bytes", one(xt));
-        own(&mut c, slot, 2);
-        return val(slot, 2);
+        // The null sentinel has no allocation. A present empty sequence still owns one.
+        return pop_option(&mut c, slot, slot, 2);
     }
     if ((k == 24) || (k == 26)) && same(name, "to_vec") {
         // `p.to_vec<T>(n)`: the n elements of C type T at p (u8 when no type is named) copied into a

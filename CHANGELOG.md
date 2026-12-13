@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **C strings:** reject interior NUL bytes and return optional bytes from `CStr.to_bytes()` so null is distinct from empty.
+
 - **Callback diagnostics:** report a type mismatch instead of aborting when a pointer-taking callback is assigned to `cfn(byval R)`.
 
 - **Bindgen:** verify generated layouts and prototypes with the target C compiler (`--cc`) before publishing. Pass records by value, preserve enum width and signedness, type callback parameters, and reject unsupported attributes.

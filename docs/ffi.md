@@ -212,14 +212,14 @@ mutably borrowed elsewhere in the same expression.
 ### C strings
 
 `CStr` is a one-word `const char *`. It is produced by `unsafe value.cstr()` where `value`
-is a byte sequence or view whose last byte is NUL: the cast is zero-copy and checks the
-terminator at runtime (a non-terminated sequence aborts); on a literal the terminator is checked
+is a byte sequence or view containing exactly one NUL, at the end. The zero-copy cast checks
+this at runtime (an interior or missing NUL aborts); on a literal the same rule is checked
 at compile time (`"name\0".cstr()`). It is `unsafe` because the pointer has no lifetime tracking
 across the call: C may keep it, and the bytes stay owned by Grail.
 
 `unsafe s.to_bytes()` goes the other way: it copies the bytes of a C string - one C returned
-(`SDL_GetError()`), or one Grail made - into a fresh `u8[]`, up to the NUL. A null `CStr` reads as
-empty. It is `unsafe` because only C knows the string is terminated and alive for the copy; the
+(`SDL_GetError()`), or one Grail made - into a fresh `?u8[]`, up to the NUL. A null `CStr` gives
+`None`; a non-null pointer to a single NUL gives `Some` with zero bytes. It is `unsafe` because only C knows the string is terminated and alive for the copy; the
 result is ordinary Grail bytes with no tie to C memory.
 
 ### C arrays
@@ -249,7 +249,7 @@ An element may be an integer, `f32`/`f64`, a `handle`, `CStr`, `CPtr` or an `@c 
 ```grl
 names := SDL_Vulkan_GetInstanceExtensions(count).to_vec<CStr>(count.value.u64());
 for i in names.len() {
-    println(names[i].to_bytes().text());
+    println((names[i].to_bytes() ?? u8[]).text());
 }
 ```
 
