@@ -167,6 +167,27 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
   assert.match(run(['test'], dir).stdout, /passed 2 failed 0 skipped 0/);
   checks++;
 }
+// JSON events name evidence, not output that happens to look like a pass.
+{
+  const dir = join(work, 'events');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'a.grl'), 'fn main() { println("passed 9"); }');
+  writeFileSync(join(dir, 'b.grl'), 'fn main() { assert(false); }');
+  writeFileSync(join(dir, 'c.grl'), 'fn main() { missing(); }');
+  for (const fast of [false, true]) {
+    const r = run(['test', '--json', '--affected', '.', ...(fast ? ['--fail-fast'] : [])], dir, false);
+    assert.equal(r.status, 1);
+    const events = r.stdout.trim().split('\n').map(line => JSON.parse(line));
+    assert.ok(events.every(e => e.version === 1));
+    assert.deepEqual(events.map(e => e.event), ['start', 'case', 'case', 'case', 'terminal']);
+    assert.equal(events[0].selection, 'affected:open-inputs');
+    assert.deepEqual(events.slice(1, 4).map(e => e.evidence), ['executed:passed', 'executed:failed', fast ? 'skipped:fail-fast' : 'build-failed']);
+    assert.match(events[1].output, /passed 9/);
+    assert.equal(events[4].passed, 1);
+    assert.equal(events[4].failed, fast ? 1 : 2);
+    checks++;
+  }
+}
 // Keep slot zero running while corrupting the completed second worker's receipt.
 {
   const dir = join(work, 'receipts');

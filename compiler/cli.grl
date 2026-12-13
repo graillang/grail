@@ -9438,16 +9438,13 @@ fn run_command<a>(args: &a u8[][]) -> u64 {
     return host::command(command);
 }
 // ---- `grail test` -------------------------------------------------------------------------------
-// Two corpora, one command. Inside this repository `tests/native-cases.json` is the regression
-// corpus and `tools/test-native.mjs` is its engine, so `grail test` forwards every argument there:
-// the semantics are the engine's, not a copy of them (docs/testing.md says which command owns what).
-// A project - a grail.pkg and tests/*.grl programs - runs those programs instead, with the same
-// selection flags, the same summary line and the same failure report shape.
+// Use --corpus explicitly for the repository engine; projects never choose scripts by cwd.
 struct TestOptions {
     paths: u8[][],
     filter: u8[],
     list: u64,
     affected: bool,
+    json: bool,
     // `--one FILE`: the mode `--jobs` uses to run exactly one test in a child process.
     one: u8[],
     slot: u8[],
@@ -9500,8 +9497,8 @@ fn contains<a, b>(text: &a [u8], part: &b [u8]) -> bool {
     return false;
 }
 fn test_usage() {
-    say("usage: grail test [FILES or DIRS] [--affected] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
-    say("       in the Grail repository this forwards to tools/test-native.mjs (--update, --target, --shard, --jobs)");
+    say("usage: grail test [FILES or DIRS] [--json] [--affected] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("       grail test --corpus forwards to tools/test-native.mjs (--update, --target, --shard, --jobs)");
 }
 fn set_test_shard<a>(o: &a mut TestOptions, text: &a [u8]) {
     mut slash: u64 = 0;
@@ -9531,6 +9528,7 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         filter: u8[],
         list: 0,
         affected: false,
+        json: false,
         one: u8[],
         slot: u8[],
         fail_fast: 0,
@@ -9560,6 +9558,8 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
             o.list = 1;
         } else if eq(a, "--affected") {
             o.affected = true;
+        } else if eq(a, "--json") {
+            o.json = true;
         } else if eq(a, "--one") && (i + 2 < args.len()) {
             i += 1;
             o.one = item(&args, i);
@@ -9678,10 +9678,15 @@ fn test_directory() -> u8[] {
 fn test_slot<a>(dir: &a [u8], i: u64) -> u8[] {
     return path_join(dir, decimal(i));
 }
-fn test_record<a, b>(slot: &a [u8], file: &b [u8], status: u64) -> u8[] {
+fn test_record<a, b>(slot: &a [u8], file: &b [u8], status: u64, executed: bool) -> u8[] {
     mut out := cat(slot, " ");
     push_bytes(&mut out, decimal(status));
     out.push(32);
+    if executed {
+        push_bytes(&mut out, "run ");
+    } else {
+        push_bytes(&mut out, "build ");
+    }
     push_bytes(&mut out, decimal(file.len()));
     out.push(58);
     push_bytes(&mut out, file);
@@ -9695,7 +9700,7 @@ fn test_failure<a, b>(file: &a [u8], status: u64, log_path: &b [u8], note: &b [u
     mut wanted := copy("  exit:   status ");
     push_bytes(&mut wanted, decimal(status));
     if 128 < status {
-        push_bytes(&mut wanted, " (a signal: 128 + the signal)");
+        push_bytes(&mut wanted, " (exit code or 128 + signal)");
     }
     push_bytes(&mut wanted, ", expected 0");
     say(wanted);
@@ -9717,14 +9722,18 @@ fn test_failure<a, b>(file: &a [u8], status: u64, log_path: &b [u8], note: &b [u
     }
     return;
 }
-fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> u64 {
+struct TestResult {
+    status: u64,
+    executed: bool
+}
+fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> TestResult {
     // In a project, a test sees the root's modules and every dependency's - its dev-dependencies
     // too, which no other build sees (docs/packages.md): the plan grail.lock already resolved.
     mut modules := u8[][];
     if host::exists("grail.toml") != 0 {
         p := pkg::plan(1);
         if p.name.len() == 0 {
-            return 1;
+            return TestResult { status: 1, executed: false };
         }
         for i in p.modules.len() {
             modules.push(item(&p.modules, i));
@@ -9733,10 +9742,10 @@ fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> u64 {
     out := cat(o.slot, ".bin");
     status := compile(h: h, entry: file[..], modules: &modules, output: out[..], target: o.target[..], flags: test_bits(&o));
     if status != 0 {
-        return status;
+        return TestResult { status: status, executed: false };
     }
     mut one := u8[][path_join(".", out)];
-    return host::command(one);
+    return TestResult { status: host::command(one), executed: true };
 }
 fn test_one_mode<a>(o: &a TestOptions) -> u64 {
     h := home();
@@ -9744,7 +9753,7 @@ fn test_one_mode<a>(o: &a TestOptions) -> u64 {
         return 1;
     }
     result := test_run_here(&h, &o, o.one);
-    record := test_record(o.slot, o.one, result);
+    record := test_record(o.slot, o.one, result.status, result.executed);
     fd := host::open(cat(o.slot, ".rc"), 3);
     if fd > 9223372036854775807 {
         return 1;
@@ -9753,7 +9762,7 @@ fn test_one_mode<a>(o: &a TestOptions) -> u64 {
     if (host::close(fd) != 0) || (written != record.len()) {
         return 1;
     }
-    return result;
+    return result.status;
 }
 fn test_summary(passed: u64, failed: u64, skipped: u64) {
     mut line := copy("passed ");
@@ -9766,13 +9775,11 @@ fn test_summary(passed: u64, failed: u64, skipped: u64) {
     return;
 }
 fn test_command<a>(args: &a u8[][]) -> u64 {
-    // The repository's regression corpus: one engine, driven by tools/test-native.mjs. Inside the
-    // tree that is what `grail test` means; the tree's tests/ directory is not a project's tests.
-    if host::exists("tests/native-cases.json") != 0 && host::exists("tools/test-native.mjs") != 0 {
+    if (args.len() != 0) && eq(args[0], "--corpus") {
         say("grail test: the repository regression corpus (tools/test-native.mjs)");
         mut command := u8[][copy("bun"), copy("tools/test-native.mjs")];
-        for i in args.len() {
-            command.push(item(&args, i));
+        for i in args.len() - 1 {
+            command.push(item(&args, i + 1));
         }
         return host::command(command);
     }
@@ -9861,6 +9868,45 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
     host::remove(dir, 1);
     return status;
 }
+fn test_start<a, b>(o: &a TestOptions, dir: &b [u8], count: u64) {
+    mut line := copy("{\"version\":1,\"event\":\"start\",\"command\":\"test\",\"run\":\"");
+    json_text(&mut line, dir);
+    push_bytes(&mut line, "\",\"target\":\"");
+    json_text(&mut line, o.target);
+    push_bytes(&mut line, "\",\"selected\":");
+    push_bytes(&mut line, decimal(count));
+    if o.affected {
+        push_bytes(&mut line, ",\"selection\":\"affected:open-inputs\"");
+    } else {
+        push_bytes(&mut line, ",\"selection\":\"full\"");
+    }
+    say2(line, "}");
+}
+fn test_event<a, b, c>(file: &a [u8], evidence: &b [u8], status: u64, log: &c [u8]) {
+    mut line := copy("{\"version\":1,\"event\":\"case\",\"id\":\"");
+    json_text(&mut line, file);
+    push_bytes(&mut line, "\",\"evidence\":\"");
+    json_text(&mut line, evidence);
+    push_bytes(&mut line, "\",\"status\":");
+    if status > 255 {
+        push_bytes(&mut line, "null");
+    } else {
+        push_bytes(&mut line, decimal(status));
+    }
+    push_bytes(&mut line, ",\"output\":\"");
+    if log.len() != 0 {
+        json_text(&mut line, read_if_present(log));
+    }
+    say2(line, "\"}");
+}
+fn test_terminal(passed: u64, failed: u64, skipped: u64) {
+    mut line := cat("{\"version\":1,\"event\":\"terminal\",\"passed\":", decimal(passed));
+    push_bytes(&mut line, ",\"failed\":");
+    push_bytes(&mut line, decimal(failed));
+    push_bytes(&mut line, ",\"skipped\":");
+    push_bytes(&mut line, decimal(skipped));
+    say2(line, "}");
+}
 fn run_plan<a, b, d>(o: &a TestOptions, selected: &b u8[][], dir: &d [u8]) -> u64 {
     for i in selected.len() {
         fd := host::open(cat(test_slot(dir, i), ".log"), 3);
@@ -9868,6 +9914,9 @@ fn run_plan<a, b, d>(o: &a TestOptions, selected: &b u8[][], dir: &d [u8]) -> u6
             say("error[E6101]: test work paths are not unique");
             return 1;
         }
+    }
+    if o.json {
+        test_start(&o, dir, selected.len());
     }
     flags := test_build_flags(&o);
     exe := host::exe_path();
@@ -9894,35 +9943,64 @@ fn run_plan<a, b, d>(o: &a TestOptions, selected: &b u8[][], dir: &d [u8]) -> u6
             }
         }
         f := item(&selected, i);
-        host::print("test ");
-        host::print(f);
+        if !o.json {
+            host::print("test ");
+            host::print(f);
+        }
         if i >= pids.len() {
-            say(" ... skipped (fail-fast)");
+            if o.json {
+                test_event(f, "skipped:fail-fast", 256, "");
+            } else {
+                say(" ... skipped (fail-fast)");
+            }
             skipped += 1;
             continue;
         }
         slot := test_slot(dir, i);
         mut status: u64 = 256;
         if pids[i] <= 9223372036854775807 {
-            status = host::wait(pids[i]);
+            // wait returns the raw wait word. A signalled worker did not finish publishing.
+            word := host::wait(pids[i]);
+            if (word <= 65535) && (word % 256 == 0) {
+                status = word / 256;
+            }
         }
         record := read_if_present(cat(slot, ".rc"));
         log := cat(slot, ".log");
-        if (status > 255) || !eq(record, test_record(slot, f, status)) || (host::exists(log) == 0) {
-            say(" ... FAILED");
+        executed := eq(record, test_record(slot, f, status, true));
+        build_failed := (status != 0) && eq(record, test_record(slot, f, status, false));
+        corrupt := (status > 255) || !(executed || build_failed) || (host::exists(log) == 0);
+        if corrupt || (status != 0) {
             failed += 1;
-            say("error[E6102]: missing, malformed or duplicate test status");
-            test_failure(f, status, log, "worker infrastructure failure");
-        } else if status == 0 {
-            say(" ... ok");
-            passed += 1;
+            if o.json {
+                if corrupt {
+                    test_event(f, "infrastructure:E6102", status, log);
+                } else if build_failed {
+                    test_event(f, "build-failed", status, log);
+                } else {
+                    test_event(f, "executed:failed", status, log);
+                }
+            } else {
+                say(" ... FAILED");
+                if corrupt {
+                    say("error[E6102]: missing, malformed or duplicate test status");
+                }
+                test_failure(f, status, log, "");
+            }
         } else {
-            say(" ... FAILED");
-            failed += 1;
-            test_failure(f, status, log, "");
+            passed += 1;
+            if o.json {
+                test_event(f, "executed:passed", status, log);
+            } else {
+                say(" ... ok");
+            }
         }
     }
-    test_summary(passed, failed, skipped);
+    if o.json {
+        test_terminal(passed, failed, skipped);
+    } else {
+        test_summary(passed, failed, skipped);
+    }
     return failed != 0;
 }
 fn fmt_command<a>(args: &a u8[][]) -> u64 {
@@ -10961,7 +11039,7 @@ fn help() {
     say("  grail bindgen HEADER.h -o OUT.grl  import a C header as extern \"C\" declarations [-I DIR] [-l LIB]");
     say("  grail profile [--rate N] [--out FILE] -- PROGRAM [ARGS]   sampling profile");
     say("  grail run [FILE.grl] [-- ARGS...]");
-    say("  grail test [FILES or DIRS] [--affected] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("  grail test [FILES or DIRS] [--json] [--affected] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("                                    compile and run tests/ (in the Grail tree: the regression corpus)");
     say("  grail fmt [--check] [FILES or DIRS]");
     say("  grail sim FILE.grl [--steps N] [--traces M] [--seed S]   native state-machine simulator");

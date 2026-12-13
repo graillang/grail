@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Test evidence:** `grail test --json` emits versioned case results. The repository runner is now selected explicitly with `--corpus`, never by directory contents.
+
 - **LSP rename:** re-resolve proposed edits and refuse capture, ambiguous names and stale document versions (E6104).
 
 - **Simulation:** `grail sim` rejects invalid budgets and models without invariant checks (E6103).

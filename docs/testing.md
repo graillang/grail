@@ -13,11 +13,10 @@ a model needs at least one invariant. A pass reports sampled checks, not an exha
 
 ## `grail test`: one command, two corpora
 
-`grail test` is the front door, and what it runs depends on where it runs:
+`grail test` runs project programs by default. The suite is explicit:
 
-- **In the Grail tree** (a `tests/native-cases.json` and a `tools/test-native.mjs` beside the working
-  directory) it forwards every argument to `tools/test-native.mjs`. That is one engine, not two: the
-  semantics of `grail test --filter ffi- --jobs 8` and `bun tools/test-native.mjs --filter ffi- --jobs 8`
+- **`grail test --corpus`** forwards the remaining arguments to `tools/test-native.mjs`.
+  The semantics of `grail test --corpus --filter ffi- --jobs 8` and `bun tools/test-native.mjs --filter ffi- --jobs 8`
   are the same by construction, and every gate that calls the tool directly keeps working.
 - **In a project** (`grail new`, a `grail.toml` and programs under `tests/`) it compiles each selected
   program and runs it; a non-zero exit is the failure. Paths on the command line are files or
@@ -37,6 +36,12 @@ did, so `grail test` is a gate in a script.
 | `--fail-fast` | stop at the first failure. With `--jobs N` the tests already running finish, and the ones that never started are reported as `skipped` |
 | `--affected` | project only: rerun every case whose inputs are not closed (see below) |
 | `--update` | corpus only: rewrite the expectations of the selected cases that differ, and nothing else |
+
+`grail test --json` outputs JSON Lines version 1 for execution. The `start` record names the run,
+target, selected count and selection policy. Each `case` names its path (`id`), combined `output`,
+process `status` (null if unavailable) and `evidence`: `executed:passed`, `executed:failed`,
+`build-failed`, `infrastructure:E6102` or `skipped:fail-fast`. The `terminal` counts must match
+the plan. Missing records, missing terminal or a nonzero exit never establish a passing run.
 
 Project tests freeze a sorted plan of distinct paths, filter before sharding and reject empty
 runs. Each run claims a fresh directory under `target/tests`, then assigns numeric slots.
