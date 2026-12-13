@@ -71765,6 +71765,16 @@ fn wild_discharges<a, b>(c: &a mut C, xty: u64, hit: &b u64[]) -> bool {
     }
     return true;
 }
+// A later conjunct of an `if let` chain failed: drop what the chain bound (resources above
+// `payloads`) on that edge, record its state for the `else`, and go there.
+fn chain_miss<a, b>(c: &a mut C, payloads: u64, misses: &b mut ownership::State[], to: u64) {
+    keep := ownership::snapshot(&c.check);
+    cleanup(&mut c, payloads);
+    misses.push(ownership::snapshot(&c.check));
+    jump(&mut c, "jmp", to);
+    ownership::restore(&mut c.check, &keep);
+    return;
+}
 fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     mut name := ident(&mut c);
     mut qual := u8[];
@@ -71789,7 +71799,8 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     }
     expect(&mut c, "=");
     tests := c.resources.len();
-    s := expr(&mut c, 0);
+    // The subject stops before `&&`: a let chain continues after it.
+    s := expr(&mut c, 3);
     x := deref(&mut c, s);
     xt := x.t;
     xty := x.ty;
@@ -71837,6 +71848,90 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
             tuple_element_bind(&mut c, &names, pty, payload);
         }
     }
+    // `&& condition` and `&& let Q = e`, left to right: each success commits at once and its
+    // bindings scope over the rest of the chain and the body. A later miss cannot roll an earlier
+    // move back: it drops what the chain has bound and takes the `else`.
+    mut chain_misses := ownership::State[];
+    chain_no := label(&mut c);
+    while eat(&mut c, "&&") {
+        ok := label(&mut c);
+        if eat(&mut c, "let") {
+            mut cname := ident(&mut c);
+            mut cqual := u8[];
+            while eat(&mut c, "::") {
+                cqual = cname.copy();
+                cname = ident(&mut c);
+            }
+            mut cbind := u8[];
+            mut cnames := u8[][];
+            if eat(&mut c, "(") {
+                if is(&mut c, "(") {
+                    cnames = pattern_names(&mut c);
+                    cbind = copy_bytes("__element");
+                } else if !eat(&mut c, "_") {
+                    cbind = ident(&mut c);
+                }
+                expect(&mut c, ")");
+            }
+            expect(&mut c, "=");
+            cs := expr(&mut c, 3);
+            cx := deref(&mut c, cs);
+            cty := cx.ty;
+            if ty_kind(&mut c, cty) != 8 {
+                fail(&mut c, "if let requires an enum value");
+            }
+            cd := ty_arg(&mut c, cty);
+            if c.decls[cd].is_enum == 0 {
+                fail(&mut c, "if let requires an enum value");
+            }
+            if cqual.len() != 0 {
+                check_pattern_qualifier(&mut c, cd, cqual, cname);
+            }
+            ck := find_field(&mut c, cd, cname);
+            cpty := field_type(&mut c, cty, ck);
+            ctag := rec_load(&mut c, cx.t, 0, 0);
+            if c.raw == 0 {
+                materialise(&mut c, cx.t, cty);
+            }
+            get(&mut c, ctag, "%rax");
+            o(&mut c, "cmpq $");
+            on(&mut c, ck);
+            o(&mut c, ",%rax\n");
+            jump(&mut c, "je", ok);
+            chain_miss(&mut c, payloads, &mut chain_misses, chain_no);
+            mark(&mut c, ok);
+            move_out(&mut c, val(cx.t, cty));
+            cp := payload_load(&mut c, cx.t, cty, cpty);
+            own(&mut c, cp, cpty);
+            csource := place_of(&mut c, cx.t);
+            cdest := place_of(&mut c, cp);
+            if contains_borrow(&mut c, cpty, 0) {
+                transfer_bonds(&mut c, csource, cdest);
+            }
+            stored_source(&mut c, cp, cpty);
+            free_enum_shell(&mut c, cx.t, cty);
+            if cbind.len() != 0 {
+                bind(&mut c, cbind, cpty, cp, 0);
+                if cnames.len() != 0 {
+                    tuple_element_bind(&mut c, &cnames, cpty, cp);
+                }
+            }
+        } else {
+            ctests := c.resources.len();
+            g := expr(&mut c, 3);
+            if c.raw == 0 {
+                require_type(&mut c, g.ty, 0);
+                strict_condition(&mut c, g.ty);
+            }
+            cleanup(&mut c, ctests);
+            pop_resources(&mut c, ctests);
+            get(&mut c, g.t, "%rax");
+            o(&mut c, "testq %rax,%rax\n");
+            jump(&mut c, "jnz", ok);
+            chain_miss(&mut c, payloads, &mut chain_misses, chain_no);
+            mark(&mut c, ok);
+        }
+    }
     c.terminated = 0;
     c.tail_mode = mode;
     block(&mut c);
@@ -71855,6 +71950,11 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
         move_out(&mut c, val(xt, xty));
         get(&mut c, xt, "%rdi");
         drop_call(&mut c, xty);
+    }
+    // The chain's later misses join here, with what they bound already dropped.
+    mark(&mut c, chain_no);
+    for i in chain_misses.len() {
+        ownership::merge(&mut c.check, &chain_misses[i]);
     }
     if eat(&mut c, "else") {
         c.tail_mode = mode;

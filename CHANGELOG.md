@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Let chains:** `if let P = e && condition && let Q = f { .. }` tests left to right. Each match commits its bindings for the rest of the chain, and a later miss drops what the chain bound before the `else`.
+
 - **Match temporaries:** a temporary scrutinee such as `match make()` drops what the chosen arm does not bind before the arm body runs, not after it.
 
 - **Fixed:** a mutable float literal binding (`mut t := 1.0`) whose type an assignment inside a branch, loop, match or closure body later fixed as `f32` read 0 on the path that skipped that assignment. An f-string hole that borrowed a call result (`f"{g(&one())}"`) crashed the compiler.

@@ -118,6 +118,12 @@ fn forward(flag: u64) -> ParseError!bool | u64 {
 Matching selects members by their types, not by declaration names. Name the payload in a member
 pattern (`data: u8[]`) or match the bare type. A tuple payload is taken apart by names: `if let Some((a, b)) = pair { .. }`, as in
 `for (a, b) in pairs`.
+
+`if let` can continue with conditions and further patterns joined by `&&`:
+`if let Some(g) = a && ready(&g) && let Some(k) = b { .. }`. They run left to right. Each match
+commits at once, and its names are visible in the rest of the chain and in the body. A later
+condition that fails cannot undo an earlier move: what the chain bound is dropped before the
+`else`, so a linear value bound early must be tested by reference or matched with a guard instead.
 Generic calls and constructors infer a type parameter when exactly one unbound union member fits;
 they reject the call if the choice is ambiguous or the inferred union would contain the same
 member twice.
