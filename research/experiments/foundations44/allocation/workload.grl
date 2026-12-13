@@ -1,0 +1,262 @@
+// One request-parsing kernel, four storage choices. Every mode prints the same digest.
+// owned: idiomatic owned values from the global heap (a fresh Req per request, freed at the end)
+// region: the same copies, appended to one retained byte buffer and token vectors (reset per request)
+// view: tokens are spans into the input line, kept in retained vectors
+// fixed: spans in fixed arrays; the parser is checked `@no_alloc`
+// tree/pool/keys: a binary tree per request: one heap block per node, nodes in a retained vector,
+// or lib/arena's generational keys
+// box/bump: 24 small values per request, boxed on the global heap or placed in lib/bump
+use env;
+use time;
+use bump;
+use strings;
+use arena;
+
+struct Param { key: u8[], value: u8[] }
+struct Req { method: u8[], segs: u8[][], params: Param[] }
+struct Tok { lo: u64, hi: u64 }
+struct Pair { key: Tok, value: Tok }
+struct Toks { bytes: u8[], method: Tok, segs: Tok[], params: Pair[] }
+enum Tree { Leaf, Node(Branch) }
+struct Branch { left: Tree, right: Tree }
+struct PNode { left: u64, right: u64 }
+struct Fixed { method: Tok, segs: [16]Tok, nseg: u64, params: [16]Pair, npar: u64 }
+
+fn parse_owned(line: &[u8]) -> Req {
+    n := line.len();
+    mut i := 0;
+    while line[i] != 32 { i += 1; }
+    mut r := Req { method: line[0..i].copy(), segs: [], params: Param[] };
+    i += 2;
+    mut s := i;
+    while line[i] != 32 {
+        if line[i] == 47 { r.segs.push(line[s..i].copy()); s = i + 1; }
+        i += 1;
+    }
+    r.segs.push(line[s..i].copy());
+    i += 1;
+    s = i;
+    mut eq := i;
+    while i < n {
+        c := line[i];
+        if (c == 61) || (c == 58) {
+            eq = i;
+        } else if (c == 38) || (c == 59) || (c == 32) {
+            r.params.push(Param { key: line[s..eq].copy(), value: line[eq + 1..i].copy() });
+            s = i + 1;
+        }
+        i += 1;
+    }
+    r.params.push(Param { key: line[s..eq].copy(), value: line[eq + 1..n].copy() });
+    return r;
+}
+
+fn digest_owned(r: &Req) -> u64 {
+    mut t := r.method.len();
+    for k, seg in &r.segs { t += seg.len() * (k + 1); }
+    for p in &r.params { t += p.key.len() * 3 + p.value.len() + p.value[0].u64(); }
+    return t;
+}
+
+// `copy` 1: the token's bytes are appended to `r.bytes` (the region); 0: it is a span of `line`.
+fn tok(r: &mut Toks, line: &[u8], lo: u64, hi: u64, copy: u64) -> Tok {
+    if copy == 0 { return Tok { lo: lo, hi: hi }; }
+    at := r.bytes.len();
+    r.bytes.append(&line[lo..hi]);
+    return Tok { lo: at, hi: r.bytes.len() };
+}
+
+fn parse_toks(line: &[u8], r: &mut Toks, copy: u64) {
+    r.bytes.clear();
+    r.segs.clear();
+    r.params.clear();
+    n := line.len();
+    mut i := 0;
+    while line[i] != 32 { i += 1; }
+    r.method = tok(r, line, 0, i, copy);
+    i += 2;
+    mut s := i;
+    while line[i] != 32 {
+        if line[i] == 47 { t := tok(r, line, s, i, copy); r.segs.push(t); s = i + 1; }
+        i += 1;
+    }
+    t := tok(r, line, s, i, copy);
+    r.segs.push(t);
+    i += 1;
+    s = i;
+    mut eq := i;
+    while i < n {
+        c := line[i];
+        if (c == 61) || (c == 58) {
+            eq = i;
+        } else if (c == 38) || (c == 59) || (c == 32) {
+            k := tok(r, line, s, eq, copy);
+            v := tok(r, line, eq + 1, i, copy);
+            r.params.push(Pair { key: k, value: v });
+            s = i + 1;
+        }
+        i += 1;
+    }
+    k := tok(r, line, s, eq, copy);
+    v := tok(r, line, eq + 1, n, copy);
+    r.params.push(Pair { key: k, value: v });
+}
+
+fn digest_toks(r: &Toks, src: &[u8]) -> u64 {
+    mut t := r.method.hi - r.method.lo;
+    for k, seg in &r.segs { t += (seg.hi - seg.lo) * (k + 1); }
+    for p in &r.params { t += (p.key.hi - p.key.lo) * 3 + (p.value.hi - p.value.lo) + src[p.value.lo].u64(); }
+    return t;
+}
+
+// False when the request has more than 16 segments or parameters: a capacity error, not a crash.
+@no_alloc
+fn parse_fixed(line: &[u8], r: &mut Fixed) -> bool {
+    r.nseg = 0;
+    r.npar = 0;
+    n := line.len();
+    mut i := 0;
+    while line[i] != 32 { i += 1; }
+    r.method = Tok { lo: 0, hi: i };
+    i += 2;
+    mut s := i;
+    while line[i] != 32 {
+        if line[i] == 47 {
+            if r.nseg == 16 { return false; }
+            r.segs[r.nseg] = Tok { lo: s, hi: i };
+            r.nseg += 1;
+            s = i + 1;
+        }
+        i += 1;
+    }
+    if r.nseg == 16 { return false; }
+    r.segs[r.nseg] = Tok { lo: s, hi: i };
+    r.nseg += 1;
+    i += 1;
+    s = i;
+    mut eq := i;
+    while i < n {
+        c := line[i];
+        if (c == 61) || (c == 58) {
+            eq = i;
+        } else if (c == 38) || (c == 59) || (c == 32) {
+            if r.npar == 16 { return false; }
+            r.params[r.npar] = Pair { key: Tok { lo: s, hi: eq }, value: Tok { lo: eq + 1, hi: i } };
+            r.npar += 1;
+            s = i + 1;
+        }
+        i += 1;
+    }
+    if r.npar == 16 { return false; }
+    r.params[r.npar] = Pair { key: Tok { lo: s, hi: eq }, value: Tok { lo: eq + 1, hi: n } };
+    r.npar += 1;
+    return true;
+}
+
+@no_alloc
+fn digest_fixed(r: &Fixed, src: &[u8]) -> u64 {
+    mut t := r.method.hi - r.method.lo;
+    for k in r.nseg { t += (r.segs[k].hi - r.segs[k].lo) * (k + 1); }
+    for k in r.npar {
+        p := r.params[k];
+        t += (p.key.hi - p.key.lo) * 3 + (p.value.hi - p.value.lo) + src[p.value.lo].u64();
+    }
+    return t;
+}
+
+// A tree per request (the AST shape): one heap block per node, or nodes in a retained vector
+// addressed by index (index 0 is the leaf).
+fn make(d: u64) -> Tree {
+    if d == 0 { return Tree::Leaf; }
+    return Tree::Node(Branch { left: make(d - 1), right: make(d - 1) });
+}
+fn count(t: &Tree) -> u64 {
+    match t {
+        Leaf => { return 1; },
+        Node(b) => { return 1 + count(&b.left) + count(&b.right); },
+    }
+}
+fn make_pool(p: &mut PNode[], d: u64) -> u64 {
+    if d == 0 { return 0; }
+    l := make_pool(p, d - 1);
+    r := make_pool(p, d - 1);
+    p.push(PNode { left: l, right: r });
+    return p.len();
+}
+fn count_pool(p: &PNode[], i: u64) -> u64 {
+    if i == 0 { return 1; }
+    n := &p[i - 1];
+    return 1 + count_pool(p, n.left) + count_pool(p, n.right);
+}
+
+struct KNode { left: arena::Key?, right: arena::Key? }
+fn make_keys(a: &mut arena::Arena<KNode>, d: u64) -> arena::Key? {
+    if d == 0 { return None; }
+    l := make_keys(a, d - 1);
+    r := make_keys(a, d - 1);
+    return Some(a.insert(KNode { left: l, right: r }));
+}
+fn count_keys(a: &arena::Arena<KNode>, k: &(arena::Key?)) -> u64 {
+    match k {
+        Some(key) => { n := a.get(key)!; return 1 + count_keys(a, &n.left) + count_keys(a, &n.right); },
+        None => { return 1; },
+    }
+}
+
+fn main() {
+    args := env::args();
+    mode := args[1].copy();
+    n := args[2].parse_u64()!;
+    mut lines: u8[][] = [];
+    for i in 1024 {
+        u := (i * 7919) % 100000;
+        line := f"GET /api/v{i % 3 + 1}/users/{u}/orders/{(i * 31) % 977} limit={i % 50 + 1}&sort=asc&page={i % 7}&fields=id,name,total host:example.com;accept:application/json;user-agent:grail-bench/{u};x-request-id:{i * 104729}";
+        lines.push(line.copy());
+    }
+    mut total := 0;
+    start := time::now();
+    if mode == "owned" {
+        for i in n {
+            r := parse_owned(&lines[i % 1024]);
+            total += digest_owned(&r);
+        }
+    } else if (mode == "region") || (mode == "view") {
+        copy := if mode == "region" { 1 } else { 0 };
+        mut r := Toks { bytes: u8[], method: Tok { lo: 0, hi: 0 }, segs: Tok[], params: Pair[] };
+        for i in n {
+            line := &lines[i % 1024];
+            parse_toks(line, &mut r, copy);
+            if copy == 1 { total += digest_toks(&r, &r.bytes); } else { total += digest_toks(&r, line); }
+        }
+    } else if mode == "fixed" {
+        z := Tok { lo: 0, hi: 0 };
+        mut r := Fixed { method: z, segs: [z; 16], nseg: 0, params: [Pair { key: z, value: z }; 16], npar: 0 };
+        for i in n {
+            line := &lines[i % 1024];
+            if parse_fixed(line, &mut r) { total += digest_fixed(&r, line); }
+        }
+    } else if mode == "tree" {
+        for i in n { t := make(7 + i % 2); total += count(&t); }
+    } else if mode == "pool" {
+        mut p := PNode[];
+        for i in n { p.clear(); root := make_pool(&mut p, 7 + i % 2); total += count_pool(&p, root); }
+    } else if mode == "keys" {
+        for i in n {
+            mut a := arena::Arena<KNode>::new();
+            root := make_keys(&mut a, 7 + i % 2);
+            total += count_keys(&a, &root);
+        }
+    } else if mode == "box" {
+        for i in n {
+            for k in 24 { b := ^(i + k); total += b.*; }
+        }
+    } else if mode == "bump" {
+        mut b := bump::Bump::new(24 * 8);
+        for i in n {
+            for k in 24 { x := b.alloc(i + k); total += x.*; }
+            b.reset();
+        }
+    }
+    ns := start.elapsed_ns();
+    println("{} {} {}", mode, total, ns);
+}
