@@ -52,14 +52,16 @@ contract unchanged                    without its source names and digests
 diagnostic <json>                     the edited check's diagnostics, with staged paths removed
 test <file> <evidence>                executed:passed|reused:passed|executed:failed|build-failed|not-run:unaffected
 tests selected N ran R reused U unaffected K failed F, or not-run: ... when there are none
-review <kind> <module>::<name> proved checked|failed tested P/N assumed unsafe U host H measured none
+review <kind> <module>::<name> proved checked|failed tested P/N assumed unsafe U host H [effects E] measured none
 status published|preview|failed-preview|rejected
 ```
 
 `review` is the edited definition's review record. `proved` says whether the checker accepted the
 edited program, so that types, ownership, effects and the declared contract are proved. `tested`
 counts the selected tests that passed, run or reused. `assumed` counts the `unsafe` and `host` words
-in the declaration as it was before the edit, the places where the checker relies on the author.
+in the declaration as it was before the edit, the places where the checker relies on the author,
+and for a foreign declaration the effect claims it makes after the edit (`effects no_alloc+no_panic`):
+trusted, never proved.
 Nothing is measured: no benchmark is linked to a definition yet.
 
 `decl` names every definition of the program whose own text the edit changed, by the identity the

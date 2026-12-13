@@ -660,6 +660,42 @@ live owner in an unknown state.
 - A `defer`/scope cleanup inside the aborting Grail frame does not run either. Cleanup is for
   ordinary return, error propagation and structured scope exit, not for abort.
 
+## Effect claims on foreign declarations
+
+C's body is not this build's to prove, so a call to a C function is an unknown callee: a caller that
+claims `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend` or `@deterministic` is refused through it.
+The declaration may claim those effects for C:
+
+```grail
+@no_alloc @no_panic @no_block extern "C" lib "SDL3" fn SDL_RenderLine(r: Renderer, x1: f32, y1: f32, x2: f32, y2: f32) -> bool;
+
+@no_alloc @no_panic @no_block
+fn draw_frame(r: Renderer) {
+    unsafe {
+        SDL_RenderLine(r, 0.0, 0.0, 10.0, 10.0);
+    }
+}
+```
+
+- A claim is **trusted, not proved**: the callers' proofs take it as the C function's own facts, and
+  nothing checks C against it. A wrong claim makes the callers' proofs wrong, as a wrong `unsafe`
+  block does. It covers only the effects it names.
+- `@no_block` is the stronger `nonblocking`: the call is bare (no foreign-call marker), and the
+  declaration cannot also say `blocking`. `nonblocking` alone is still only a promise about
+  blocking: a `@no_alloc` caller is refused through it.
+- `@deterministic` on the declaration lets a `@deterministic` caller call it. Inside a
+  deterministic boundary an `unsafe` block is no longer refused for being one: each unsafe
+  operation in it is (a raw pointer access, a `cptr`, an unclaimed foreign or `cfn` call, an
+  `unsafe fn` call).
+- Every declaration of one C symbol (aliases with `as`) makes the same claims, or the build is
+  refused.
+- The claims travel in interfaces; `grail iface dump` prints them on the function's `effects` line
+  marked `assumed`, and each claiming declaration is an `unsafe assumed <name>` site of the module's
+  unsafe surface, which a package with `unsafe = "forbid"` refuses (docs/packages.md). An edit
+  receipt's review record lists them as `assumed ... effects no_alloc+no_panic`.
+- A C call that is not `nonblocking` or `@no_block` keeps its foreign-call marker. The marker's
+  return path neither allocates nor fails, so it does not undo a claim.
+
 ## Blocking foreign calls
 
 A task is a green task: a stack that a scheduler worker runs. What a foreign call does to that
@@ -673,6 +709,7 @@ call that occupies its worker for the call):
 | `extern "C" nonblocking fn` | a bare call, as from C: the promise is that it never blocks (math, an engine API that only records commands). If it blocks anyway, its worker is held for the call - latency, never a safety problem | none: the call is `call sym@plt` |
 
 The attributes travel in interface files, so a call from another module behaves as declared.
+`@no_block` on the declaration (below) implies `nonblocking`, and contradicts `blocking`.
 Off a worker - `main`, a `thread::spawn` thread, a callback from C - every form is a plain call: the
 thread is its own. Threads for blocked calls are made on demand and reused; an idle one retires
 after a second once more than the worker count are waiting. At most 10,000 threads may be blocked

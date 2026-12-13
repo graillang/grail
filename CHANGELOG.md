@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Effect claims on foreign declarations:** `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend` and `@deterministic` may be written on an `extern "C"` declaration. They are trusted (shown `assumed` in interfaces, review records and the unsafe surface, refused by `unsafe = "forbid"`) and callers' effect proofs use them; `@no_block` implies `nonblocking`. A `@deterministic` boundary now refuses the unsafe operations inside an `unsafe` block rather than the block itself. [docs/ffi.md](docs/ffi.md#effect-claims-on-foreign-declarations)
+
 - **Breaking: matching through `&mut` borrows every payload.** `match &mut x`, and `if let`, `let ... else` and `while let` on `&mut x`, now bind a plain-value payload (a number, `bool`, `char`) as `&mut T` too. So `if let Some(n) = &mut count { n.* += 1; }` and `bump(n)` update it in place. Code that used the copied value now writes `n.*`. Matching through `&` still copies plain values. A record pattern's plain fields are still copied. [Book](book/chapters/enums-and-errors.md)
 
 - **`if let` through a reference:** `if let`, `let ... else` and `while let` on `&x` or `&mut x` bind payloads in place, as `match` does. A record is borrowed with the reference's mode and a plain value is copied. Previously they tried to move out of the borrowed value (E0007).

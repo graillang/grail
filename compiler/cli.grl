@@ -11944,7 +11944,10 @@ struct EditDecl {
     // anything else.
     head: u64,
     unsafe_words: u64,
-    host_words: u64
+    host_words: u64,
+    // The effect claims a foreign declaration makes (`@no_alloc @no_panic extern "C" fn f(..);`),
+    // joined with `+`: trusted, not proved, so a review record lists them as assumed.
+    claims: u8[]
 }
 fn edit_is<a, b, d>(src: &a [u8], toks: &b lexer::Token[], i: u64, word: &d [u8]) -> bool {
     return (i < toks.len()) && (toks[i].kind == 1) && eq(src[toks[i].start..toks[i].end], word);
@@ -12018,6 +12021,26 @@ fn edit_count<a, b, d>(src: &a [u8], toks: &b lexer::Token[], lo: u64, hi: u64, 
     }
     return n;
 }
+// The effect claims of a foreign declaration: attributes in `toks[first..head]` when the item is an
+// `extern "C" fn` with no body (it ends at `;`), joined with `+`; empty otherwise.
+fn edit_foreign_claims<a, b>(src: &a [u8], toks: &b lexer::Token[], first: u64, head: u64, end: u64) -> u8[] {
+    mut out := u8[];
+    if (end == 0) || (end > toks.len()) || (toks[end - 1].kind != 59) || (edit_count(src, toks, first, head, "extern") == 0) {
+        return out;
+    }
+    for i in first..head {
+        if (toks[i].kind == 64) && (i + 1 < head) && (toks[i + 1].kind == 1) {
+            word := src[toks[i + 1].start..toks[i + 1].end];
+            if eq(word, "no_alloc") || eq(word, "no_panic") || eq(word, "no_block") || eq(word, "no_suspend") || eq(word, "deterministic") {
+                if out.len() != 0 {
+                    out.push(43);
+                }
+                push_bytes(&mut out, word);
+            }
+        }
+    }
+    return out;
+}
 // Top-level declarations of one file, and the methods inside its `impl` blocks, named under
 // `owner` (`impl Shape for Square::area`).
 fn edit_scan<a, b, d, e>(src: &a [u8], toks: &b lexer::Token[], lo: u64, hi: u64, owner: &d [u8], file: &d [u8], module: &d [u8], out: &e mut EditDecl[]) {
@@ -12025,15 +12048,26 @@ fn edit_scan<a, b, d, e>(src: &a [u8], toks: &b lexer::Token[], lo: u64, hi: u64
     while (i < hi) && (toks[i].kind != 0) {
         first := i;
         mut moving := true;
+        mut saw_extern := false;
         while moving && (i < hi) {
             moving = false;
-            if (toks[i].kind == 64) && (i + 1 < hi) && (toks[i + 1].kind == 1) {
+            if saw_extern && (edit_is(src, toks, i, "lib") || edit_is(src, toks, i, "as") || edit_is(src, toks, i, "blocking") || edit_is(src, toks, i, "nonblocking")) {
+                // A foreign declaration's modifiers (`extern "C" nonblocking lib "m" as "sym" fn ...`).
+                i += 1;
+                if (i < hi) && (toks[i].kind == 3) {
+                    i += 1;
+                }
+                moving = true;
+            } else if (toks[i].kind == 64) && (i + 1 < hi) && (toks[i + 1].kind == 1) {
                 i += 2;
                 if (i < hi) && (toks[i].kind == 40) {
                     i = edit_close(toks, i) + 1;
                 }
                 moving = true;
             } else if edit_is(src, toks, i, "pub") || edit_is(src, toks, i, "unsafe") || edit_is(src, toks, i, "extern") || edit_is(src, toks, i, "export") {
+                if edit_is(src, toks, i, "extern") {
+                    saw_extern = true;
+                }
                 i += 1;
                 if (i < hi) && (toks[i].kind == 3) {
                     i += 1;
@@ -12114,7 +12148,8 @@ fn edit_scan<a, b, d, e>(src: &a [u8], toks: &b lexer::Token[], lo: u64, hi: u64
             col: toks[first].col,
             head: head,
             unsafe_words: edit_count(src, toks, first, end, "unsafe"),
-            host_words: edit_count(src, toks, first, end, "host")
+            host_words: edit_count(src, toks, first, end, "host"),
+            claims: edit_foreign_claims(src, toks, first, i, end)
         });
         if eq(kind, "impl") && (body < end) && (toks[body].kind == 123) {
             close := edit_close(toks, body);
@@ -12865,9 +12900,24 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
                 nh = decls[k].host_words;
             }
         }
+        // The edited declaration's own claims: what the review accepts on trust after the edit.
+        mut claims := u8[];
+        {
+            new_toks := lexer::tokenize(replacement);
+            mut scanned := EditDecl[];
+            edit_scan(replacement, &new_toks, 0, new_toks.len(), "", d.file, d.module, &mut scanned);
+            if scanned.len() != 0 {
+                claims = scanned[0].claims.copy();
+            }
+        }
         push_bytes(&mut line, decimal(nu));
         push_bytes(&mut line, " host ");
         push_bytes(&mut line, decimal(nh));
+        // A foreign declaration's effect claims are trusted, never proved: assumed, by name.
+        if claims.len() != 0 {
+            push_bytes(&mut line, " effects ");
+            push_bytes(&mut line, claims);
+        }
         push_bytes(&mut line, " measured none");
         edit_field(&mut r, "review", line);
     }

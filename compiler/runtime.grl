@@ -6579,7 +6579,8 @@ fn rt_marker_cache(tp: u64, w: u64) -> u64 {
 // 1 -> 0 cancels the monitor's retake and this thread keeps its block; 2 means the block was taken
 // during the call; 0 means the monitor cancelled first.
 fn rt_foreign_return(symbol: u64, pair: u64) -> u64 {
-    if raw_atomic_cas(pair + 8, 1, 0) == 2 {
+    // Wrapping arithmetic: this runs after every marked foreign call, so it can fail no check.
+    if raw_atomic_cas(pair.wrap_add(8), 1, 0) == 2 {
         rt_foreign_lost(symbol);
     }
     return 0;
@@ -6615,24 +6616,22 @@ fn rt_work_queued(s: u64) -> u64 {
 // naming the function, because declaring it `blocking` hands off at once instead of after 10 ms.
 fn rt_foreign_lost(symbol: u64) -> u64 {
     tp := raw_tp_get();
-    raw_store(tp + 24, 0);
-    raw_store(tp + 32, 0);
+    raw_store(tp.wrap_add(24), 0);
+    raw_store(tp.wrap_add(32), 0);
     rt_marker_cache(tp, 0);
     j := raw_load(rt_state_jobs());
-    if raw_atomic_cas(j + 512, 0, 1) == 0 {
-        mut n := 0;
-        while raw_byte(symbol + n) != 0 {
-            n += 1;
+    if raw_atomic_cas(j.wrap_add(512), 0, 1) == 0 {
+        mut n: u64 = 0;
+        while raw_byte(symbol.wrap_add(n)) != 0 {
+            n = n.wrap_add(1);
         }
+        // Written from the literals' own bytes: the return path of every marked foreign call runs
+        // this, so it must not allocate (a `@no_alloc` caller of a claimed C function reaches it).
         head := b"grail: the foreign call `";
-        p := rt_pack(head);
-        rt_write_std(2, p, rt_len(head));
-        rt_free(p);
+        rt_write_std(2, raw_load(head), rt_len(head));
         rt_write_std(2, symbol, n);
         tail := b"` held a worker for more than 10 ms, so the worker was given to another thread; declare it `extern \"C\" blocking` to hand off at once\n";
-        q := rt_pack(tail);
-        rt_write_std(2, q, rt_len(tail));
-        rt_free(q);
+        rt_write_std(2, raw_load(tail), rt_len(tail));
     }
     return 0;
 }

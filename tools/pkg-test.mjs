@@ -461,6 +461,7 @@ const distDir = join(work, 'dist');
     '    unsafe: u64',
     '}',
     'extern "C" fn labs(x: i64) -> i64;',
+    '@no_alloc extern "C" fn llabs(x: i64) -> i64;',
     'extern "C" lib "m";',
     'unsafe fn raw() -> u64 {',
     '    return 1;',
@@ -475,7 +476,8 @@ const distDir = join(work, 'dist');
   writeFileSync(src, sites);
   writeFileSync(join(project, 'src/util.grl'), 'module util;\npub fn two() -> u64 {\n    return 2;\n}\n');
   run(['update', '--offline'], project);
-  const lines = ['6:1', '7:1', '8:1', '13:10'];
+  // A foreign declaration that claims effects is two sites: the declaration and its trusted claim.
+  const lines = ['6:1', '7:11', '7:11', '8:1', '9:1', '14:10'];
   for (const args of [['check'], ['check'], ['check', '--no-cache'], ['build', '--whole-program']]) {
     const refused = run(args, project, 1);
     const found = [...refused.text.matchAll(/error\[E6134\]: [^\n]*\n *--> src\/main\.grl:(\d+:\d+)/g)].map((m) => m[1]);
@@ -483,7 +485,7 @@ const distDir = join(work, 'dist');
   }
   // A field or a method spelled `unsafe` is not a site, and the dependency's own unsafe code is
   // its business: with the four sites gone the program builds and runs.
-  writeFileSync(src, sites.split('\n').filter((_, i) => ![5, 6, 7, 8, 9].includes(i)).join('\n').replace('x := unsafe { raw() };', 'x := 1;'));
+  writeFileSync(src, sites.split('\n').filter((_, i) => ![5, 6, 7, 8, 9, 10].includes(i)).join('\n').replace('x := unsafe { raw() };', 'x := 1;'));
   assert.equal(run(['run'], project).stdout.trim(), '8', 'a forbidding package uses a dependency that allows unsafe code');
   checks++;
   writeFileSync(join(project, 'tests/smoke.grl'), 'fn main() {\n    unsafe {\n        assert(true);\n    }\n}\n');

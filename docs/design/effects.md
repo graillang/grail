@@ -274,6 +274,27 @@ because an allocation on the failure path happens while the program can still ob
 report text is built before anything ends); blocking after the failure is irrelevant to what
 `@no_block` promises. Without this rule every function that indexes would block.
 
+## Foreign declarations
+
+A foreign declaration may carry the claims (`@no_alloc @no_panic @no_block extern "C" fn f(..);`).
+They are the one place a claim is trusted rather than proved: there is no body to prove it against.
+`fx_solve` seeds the C symbol's record from them, as it seeds an imported function's from its
+interface row, so an edge to the symbol resolves to that record and takes its claimed facts; an
+unclaimed C symbol has no record and stays an unknown edge. `@no_block` makes the call bare (the
+`nonblocking` edge bit 64 is set too), and a `nonblocking` edge keeps its bit when the symbol has a
+record. `@deterministic` exempts the call from the determinism refusal: the foreign call itself is
+not counted as an unsafe operation (`unsafe_used`), and the edge is not a foreign cause. The
+foreign-call marker's return (`rt_foreign_return`) is audited: it allocates nothing, its checks are
+not a failure of the caller, and it is a deterministic value operation.
+
+The determinism refusal for unsafe code moved from the `unsafe` block to the unsafe operations in it
+(each gate that requires an `unsafe` block calls `unsafe_used`), so a block that only calls C
+functions claimed `@deterministic` keeps the proof.
+
+The claims are recorded in the declaration's interface row like any function's, shown `assumed` by
+`grail iface dump`; the module's unsafe surface lists an `assumed` site per claiming declaration.
+Declarations of one symbol must claim alike (`ffi_prototype`).
+
 ## Interface files
 
 Interface files carry `effects <no_alloc> <no_panic> <strict> <no_block>` rows after a function, written from the

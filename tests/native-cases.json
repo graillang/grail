@@ -19975,6 +19975,75 @@
     ]
   },
   {
+    "name": "ffi-effect-claims-prove-callers",
+    "note": "Effect claims on a foreign declaration are trusted (docs/design/effects.md, \"Foreign declarations\"): a caller's `@no_alloc @no_panic @no_block` and `@deterministic` proofs take them as the C function's facts. `@no_block` implies `nonblocking`, so that call is bare; the `@deterministic`-only call keeps its foreign-call marker, whose return path allocates nothing.",
+    "source": "extern \"C\" lib \"c\";\n@no_alloc @no_panic @no_block extern \"C\" fn labs(x: i64) -> i64;\n@deterministic @no_alloc @no_panic extern \"C\" fn llabs(x: i64) -> i64;\n@no_alloc @no_panic @no_block\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\n@deterministic @no_alloc @no_panic\nfn step(x: i64) -> i64 {\n    unsafe {\n        return llabs(x);\n    }\n}\nfn main() {\n    println(draw(-5) + step(-2));\n}\n",
+    "stdout": "7\n",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "ffi-effect-claims-are-per-effect",
+    "note": "A claim covers only the effects it names: `labs` claims `@no_alloc`, so a `@no_panic` caller is still refused through it.",
+    "source": "extern \"C\" lib \"c\";\n@no_alloc extern \"C\" fn labs(x: i64) -> i64;\n@no_alloc @no_panic\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(draw(-5));\n}\n",
+    "reject": true,
+    "diagnostic": "`@no_panic` function `draw` can fail: it calls draw -> labs",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "ffi-unclaimed-c-call-names-the-claim",
+    "note": "An unclaimed C function is an unknown callee; the refusal says how to claim its effects.",
+    "source": "extern \"C\" lib \"c\" fn labs(x: i64) -> i64;\n@no_alloc\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(draw(-5));\n}\n",
+    "reject": true,
+    "diagnostic": "if C really does not allocate, write `@no_alloc extern \"C\" fn ...` (a trusted claim, recorded as assumed)",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "ffi-nonblocking-is-only-a-blocking-claim",
+    "note": "`nonblocking` alone promises only that the call does not block: a `@no_alloc` caller is still refused.",
+    "source": "extern \"C\" nonblocking lib \"c\" fn labs(x: i64) -> i64;\n@no_alloc\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(draw(-5));\n}\n",
+    "reject": true,
+    "diagnostic": "the target is `labs`, a C function declared `nonblocking`",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "ffi-effect-claims-agree-across-aliases",
+    "note": "Declarations of one C symbol make one set of claims.",
+    "source": "extern \"C\" lib \"c\";\n@no_alloc extern \"C\" fn labs(x: i64) -> i64;\nextern \"C\" as \"labs\" fn abs2(x: i64) -> i64;\nfn main() {\n    unsafe {\n        println(labs(-5) + abs2(1));\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "conflicting effect claims for C symbol `labs`",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "ffi-no-block-claim-refuses-blocking",
+    "note": "`@no_block` and `blocking` contradict each other.",
+    "source": "@no_block extern \"C\" blocking lib \"c\" fn labs(x: i64) -> i64;\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a foreign function claimed `@no_block` cannot be declared `blocking`",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "ffi-deterministic-refuses-unclaimed-c-call",
+    "note": "Without a `@deterministic` claim a C call is an unsafe operation the proof cannot see into.",
+    "source": "extern \"C\" lib \"c\" fn labs(x: i64) -> i64;\n@deterministic\nfn step(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(step(-2));\n}\n",
+    "reject": true,
+    "diagnostic": "`@deterministic` cannot verify `step`: step -> unsafe code",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
     "name": "callable-bound-fresh-ref-closure-capture-independent",
     "note": "a closure with an elided `&mut` parameter that also captures a borrowed key is accepted: its parameters are typed in its own lifetime namespace, so nothing ties the fresh parameter to the capture (was a false refusal when the enclosing function named lifetimes; concurrent_map's remove on RwLock::write_with, /root/thread_alloc)",
     "source": "struct Box1<T> { v: T }\nfn with_lock<a, T, C, R: Owned, F: FnMut((&mut T), C) -> R>(m: &a mut Box1<T>, ctx: C, f: F) -> R { mut g := f; return g(&mut m.v, ctx); }\nfn rem<a, b>(v: &a mut u64[], k: &b u64) -> u64 { return v.len(); }\nfn go<a, b>(m: &a mut Box1<u64[]>, key: &b u64) -> u64 { return with_lock(&mut m, 0, |v: &mut u64[], unused: u64| -> u64 rem(v, key)); }\nfn main() { mut m := Box1 { v: u64[1] }; k := 5; println(go(&mut m, &k)); }\n",
@@ -20828,7 +20897,8 @@
   },
   {
     "name": "fx-deterministic-unsafe",
-    "source": "@deterministic fn main(){unsafe { assert(true); }}\n",
+    "note": "An unsafe operation (here a raw pointer read) is a cause the proof cannot see into; an `unsafe` block alone is not.",
+    "source": "@deterministic fn main(){ x: u64 = 3; unsafe { p := (&x).ptr(); assert(p.read() == 3); }}\n",
     "reject": true,
     "diagnostic": "main -> unsafe code"
   },

@@ -166,7 +166,12 @@ try {
   // The review record: proved by the check, exercised by one of the two tests, nothing assumed.
   assert.deepEqual(auto.field('review'), ['fn a::g proved checked tested 1/2 assumed unsafe 0 host 0 measured none'], auto.out);
   assert.deepEqual(trust.field('review'), ['fn a::g proved checked tested 0/0 assumed unsafe 0 host 0 measured none'], trust.out);
-  checks += 15;
+  // A foreign declaration's effect claims are trusted, not proved: the review lists them as assumed.
+  writeFileSync(join(dir, 'a.grl'), A + 'pub fn public_g() -> u64 { g() }\npub extern "C" lib "c" fn labs(x: i64) -> i64;\n');
+  const claimed = edit('a::labs', '@no_alloc @no_panic pub extern "C" lib "c" fn labs(x: i64) -> i64;', ['--test', 't_f.grl', '--dry-run']);
+  assert.ok(claimed.field('contract').includes('+ unsafe assumed labs'), claimed.out);
+  assert.deepEqual(claimed.field('review'), ['fn a::labs proved checked tested 0/1 assumed unsafe 0 host 0 effects no_alloc+no_panic measured none'], claimed.out);
+  checks += 16;
   console.log(`edit: ${checks} receipt checks passed`);
 } finally {
   rmSync(dir, { recursive: true, force: true });

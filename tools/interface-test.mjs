@@ -992,6 +992,34 @@ function proveBlockingTravels() {
 }
 report('extern "C" blocking travels in an interface', proveBlockingTravels());
 
+// A foreign declaration's effect claims travel too: the interface records them (shown `assumed`,
+// since C's body was never proved), and a caller's `@no_alloc @no_panic @no_block` proof built
+// against the interface relies on them. Without the claims the same caller is refused.
+function proveForeignClaimsTravel() {
+  const directory = join(work, 'claims');
+  mkdirSync(directory, { recursive: true });
+  const lib = join(directory, 'cmath.grl');
+  writeFileSync(lib, 'module cmath;\n\n@no_alloc @no_panic @no_block pub extern "C" lib "c" fn labs(x: i64) -> i64;\npub extern "C" lib "c" as "labs" fn labs_unclaimed_alias(x: i64) -> i64;\n');
+  const main = join(directory, 'main.grl');
+  writeFileSync(main, 'use cmath;\n\n@no_alloc @no_panic @no_block\nfn mag(x: i64) -> i64 {\n    unsafe {\n        return cmath::labs(x);\n    }\n}\n\nfn main() {\n    println(mag(-3));\n}\n');
+  const refused = compile([main, lib, runtime, platform], join(directory, 'conflict'));
+  assert.notEqual(refused.status, 0, 'two declarations of one C symbol must claim the same effects');
+  assert.match(refused.output, /conflicting effect claims for C symbol `labs`/, refused.output);
+  writeFileSync(lib, 'module cmath;\n\n@no_alloc @no_panic @no_block pub extern "C" lib "c" fn labs(x: i64) -> i64;\n');
+  const ifaces = emit([main, lib, runtime, platform], join(directory, 'emit'));
+  const text = dump(join(ifaces, 'cmath.iface'));
+  assert.match(text, /effects 1 1 0 1 assumed/, `the claims must travel in the interface, marked assumed\n${text}`);
+  assert.match(text, /unsafe assumed labs/, `the claim is an unsafe-surface item of the module\n${text}`);
+  const caller = compile([main, lib, runtime, platform], join(directory, 'caller'), ['--interface', ifaces]);
+  assert.equal(caller.status, 0, `the caller's proof must build against the claims in the interface\n${caller.output}`);
+  writeFileSync(lib, 'module cmath;\n\npub extern "C" lib "c" fn labs(x: i64) -> i64;\n');
+  const bare = compile([main, lib, runtime, platform], join(directory, 'bare'));
+  assert.notEqual(bare.status, 0, 'without the claims the caller is refused');
+  assert.match(bare.output, /`@no_alloc` function `mag` performs a heap allocation/, bare.output);
+  return true;
+}
+report('foreign effect claims travel in an interface', proveForeignClaimsTravel());
+
 const tamper = proveTampering();
 report('edited transfer refused (seal)', tamper.edited);
 report('re-digested transfer refused (manifest)', tamper.manifest);

@@ -73,7 +73,9 @@ The package's `src/` files and its `tests/` files may not contain:
 - an `unsafe fn` declaration, including in an `impl` or an interface;
 - an `unsafe struct` or `unsafe enum` capability claim;
 - a foreign function declaration (`extern "C" fn f(...);` with no body);
-- a foreign link request (`extern "C" lib "m";`).
+- a foreign link request (`extern "C" lib "m";`);
+- a trusted effect claim on a foreign declaration (`@no_alloc extern "C" fn ...;`), reported as a
+  site of its own beside the declaration.
 
 Each site is a separate error (E6134), so one check lists them all. An `extern "C" fn` with a body
 is Grail code that C can call, so it is allowed. Naming an `unsafe` callable type is also allowed;
