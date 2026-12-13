@@ -1,8 +1,8 @@
 # The checking interpreter
 
-Status: **stages 1 and 2 implemented** (the core, heap checks, pointer provenance, leases for the
-references made from pointers, `grail run --check`, `grail test --check`, the corpus sweep). Tasks
-(stage 3) are next; see [Stages](#stages).
+Status: **stages 1, 2 and 3a implemented** (the core, heap checks, pointer provenance, leases for
+the references made from pointers, threads and tasks, `grail run --check`, `grail test --check`, the
+corpus sweep). Race detection (stage 3b) is next; see [Stages](#stages).
 
 `grail run --check FILE.grl` and `grail test --check` run a program in an interpreter instead of
 building it. The interpreter executes the program's **checked typed IR**: the word-machine stream
@@ -30,8 +30,16 @@ constants, the statement table a failure report reads) and hands it to `compiler
    as the kernel lays it (argc, argv, envp, an auxiliary vector) and anonymous mappings for the
    runtime's own `mmap`s. The portable atomics (`atom.load`, `atom.cas`, ...) execute with the
    register convention `machine.grl` documents. System calls the runtime makes on one thread are
-   emulated (write, read of stdin, mmap, clocks, `getrandom`, signal set-up, exits); time is the
-   host clock plus every sleep the program asked for, so `sleep` costs nothing and is still seen.
+   emulated (write, read of stdin, mmap, clocks, `getrandom`, signal set-up, exits). Threads are
+   emulated too: `clone` makes a thread with its own registers, stack and `%fs`; `futex` waits and
+   wakes, the clear-child-tid word a join waits on, `epoll` over the scheduler's `eventfd` fences,
+   `membarrier`, guard pages (touching one is that stack's overflow, reported as the native handler
+   reports it) and `munmap` of finished task stacks. One host thread runs them all, round robin: a
+   thread runs until it waits, spins (`pause`, `atom.spin`), yields, or uses its 4096-instruction
+   turn, so a run is deterministic. Time is virtual: the host clock at the start plus one
+   microsecond per thousand instructions, and when every thread waits it jumps to the earliest
+   deadline, so `sleep` costs nothing and is still seen. Every thread waiting with no deadline is a
+   **deadlock**, reported as an error.
 3. **Check.** Every block the runtime's allocator hands out (`rt_alloc` and its slow paths) is an
    allocation with a size, a generation (its index) and the program statement that asked for it.
    A block the program frees is held back from the allocator - its address is never reused while
@@ -105,22 +113,25 @@ cases (`tests/check-cases.json`: the memory errors, leak sites, stack overflow a
 construct). A mismatch, a memory error in a corpus case, a timeout or a failing own case fails the
 run; an unsupported case is counted. CI runs it on Linux x86-64.
 
-Coverage at the first landing (2026-12-14, x86-64, budget 800M instructions):
+Coverage (2026-12-14, x86-64, budget 800M instructions; 1018 of 1149 at the first landing, before
+threads):
 
 | | cases |
 | --- | --- |
-| runnable corpus cases | 1149 |
-| run to the pinned result | 1018 (88.6%) |
-| unsupported: `epoll` (the task scheduler's poller) | 61 |
-| unsupported: threads (`clone`) and processes (`fork`) | 23 |
-| unsupported: other system calls (files, sockets, `statx`) | 18 |
+| runnable corpus cases | 1180 |
+| run to the pinned result | 1115 (94.5%) |
+| unsupported: other system calls (files, sockets, `statx`) | 21 |
+| over the instruction budget (exhaustive float sweeps, million-node drops, heavy thread tests) | 13 |
 | unsupported: SIMD lines | 12 |
 | unsupported: foreign functions (libc, sockets, TLS) | 11 |
-| over the instruction budget (exhaustive float sweeps, million-node drops) | 6 |
+| unsupported: processes (`fork`) | 8 |
 | mismatched | 0 |
 
 No corpus case reports a memory error: the interpreter's checks agree with the corpus that its
 programs are clean.
+
+`GRAIL_INTERP_TRACE=1` prints a line every 4M instructions: which thread runs where, the thread
+states, and the sizes of the interpreter's own tables - what to look at when a run is slow.
 
 ## Speed
 
@@ -141,6 +152,7 @@ the slowest take minutes, which is what the budget is for.
    has no `alloc_uninit` yet: `alloc` zeroes), and strict `expose`/`from_exposed` (an
    integer-to-pointer round trip keeps its tag, because the value is moved, not recomputed; telling
    the two apart needs the typed IR's pointer facts).
-3. **Tasks.** Threads and the task scheduler as interpreter threads under a deterministic schedule
-   (the runtime's `GRAIL_TEST_SCHED_SEED` scheduler), with happens-before tracking on every access
-   and the runtime's synchronisation, so a data race between tasks is reported with both accesses.
+3. **Tasks.** (a, done) Threads, the task scheduler's workers and reactor, futexes and epoll as
+   interpreter threads under a deterministic schedule. (b, next) Happens-before tracking on every
+   access the program makes and on the runtime's synchronisation (atomics, futexes, thread start
+   and join, task spawn and join), so a data race between tasks is reported with both accesses.

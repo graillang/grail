@@ -1157,7 +1157,8 @@ fn mnemonic<a, b>(p: &a mut Prog, i: u64, m: &b [u8]) -> bool {
     else if same(m, "cqto") || same(m, "cqo") { op = O_CQTO; }
     else if same(m, "cltq") { op = O_CLTQ; }
     else if same(m, "cltd") || same(m, "cdq") { op = O_CLTD; }
-    else if same(m, "mfence") || same(m, "lfence") || same(m, "sfence") || same(m, "pause") || same(m, "nop") { op = O_NOP; }
+    else if same(m, "pause") { op = O_NOP; aux = 1; }
+    else if same(m, "mfence") || same(m, "lfence") || same(m, "sfence") || same(m, "nop") { op = O_NOP; }
     else if same(m, "rdtsc") { op = O_RDTSC; }
     else if same(m, "rep stosq") || same(m, "rep stosb") || same(m, "rep stosl") {
         op = O_STOS;
@@ -1362,6 +1363,42 @@ fn decode<a>(p: &a mut Prog) {
 }
 
 // ---- the machine ----------------------------------------------------------------------------
+// A thread's own state while another runs (the running thread's lives in M).
+struct Th {
+    r: u64[],
+    xl: u64[],
+    xh: u64[],
+    rt: u64[],
+    xtl: u64[],
+    xth: u64[],
+    flags: u64,
+    fs: u64,
+    pc: u64,
+    calls: u64[],
+    pend: u64[],
+    rpend: u64[],
+    fpend: u64[],
+    // 0 runnable, 1 waiting on the futex word `wait`, 2 waiting on epoll `wait`, 3 exited, 4 asleep.
+    state: u64,
+    wait: u64,
+    // The virtual time (microseconds) a wait gives up at, or NONE.
+    until: u64,
+    tid: u64,
+    ctid: u64,
+    // Where an epoll wait writes its events, and how many it may.
+    out: u64,
+    room: u64
+}
+// An emulated file descriptor: 1 epoll, 2 eventfd.
+struct Fd {
+    kind: u64,
+    count: u64,
+    nonblock: bool,
+    // epoll: the descriptors it watches, their event masks and data words.
+    watch: u64[],
+    mask: u64[],
+    data: u64[]
+}
 struct M {
     r: u64[],
     xl: u64[],
@@ -1377,6 +1414,9 @@ struct M {
     // Memory: regions of bytes at fixed bases; `hit` is the last one an access found.
     rb: u64[],
     rm: u8[][],
+    // The lowest address of each region a program may touch: a guard page made PROT_NONE at the
+    // bottom of a stack raises it, and touching below it is that stack's overflow.
+    rlo: u64[],
     hit: u64,
     // The region indices in order of base address, for a binary search, and the stack's.
     sorted: u64[],
@@ -1426,6 +1466,8 @@ struct M {
     rtag: u32[][],
     // Growth in flight: the call depth it returns to, the block it was given, the size it asked for.
     rpend: u64[],
+    // A free that went through to the allocator, by the call depth it returns to.
+    fpend: u64[],
     // ---- leases ----
     // Each reference made from a pointer (`as_ref`, `as_mut`) leases the pointee's bytes under the
     // pointer's own lease (0: the block itself). A lease is live until an access it does not
@@ -1440,16 +1482,32 @@ struct M {
     lend: u64[],
     bleases: u64[][],
     // The lease a failed access was made through (index + 1), for the report.
-    lcode: u64
+    lcode: u64,
+    // ---- threads ----
+    // The threads (the running one's slot is stale until it is switched out), which runs, and how
+    // many instructions it has left before the next is given a turn.
+    ths: Th[],
+    cur: u64,
+    slice: u64,
+    next_tid: u64,
+    fds: Fd[],
+    // Virtual time: microseconds since the run started are steps / 1000 plus every jump the
+    // scheduler made to the earliest deadline; the clocks add it to the host's time at the start.
+    t0_mono: u64,
+    t0_wall: u64,
+    jumped: u64,
+    nsys: u64,
+    nswitch: u64
 }
 fn new_machine() -> M {
     mut m := M { r: u64[], xl: u64[], xh: u64[], cf: 0, zf: 0, sf: 0, of: 0, pf: 0, fs: 0, pc: 0, steps: 0,
-        rb: u64[], rm: u8[][], hit: 0, sorted: u64[], stack_r: NONE, mmap_next: MMAP, stop: 0, code: 0, why: u8[], calls: u64[], seed: 88172645463325252, slept: 0,
+        rb: u64[], rm: u8[][], rlo: u64[], hit: 0, sorted: u64[], stack_r: NONE, mmap_next: MMAP, stop: 0, code: 0, why: u8[], calls: u64[], seed: 88172645463325252, slept: 0,
         check: false, abase: u64[], asize: u64[], alive: u64[], asite: u64[], afree: u64[], rown: u32[][], pend: u64[],
         quarantine: u64[], draining: false, leak_check: false, hook: u8[], free_fn: NONE,
-        rt: u64[], xtl: u64[], xth: u64[], rtag: u32[][], rpend: u64[],
+        rt: u64[], xtl: u64[], xth: u64[], rtag: u32[][], rpend: u64[], fpend: u64[],
         lblock: u64[], lparent: u64[], lbase: u64[], lsize: u64[], lmut: u64[], lalive: u64[], lsite: u64[], lend: u64[],
-        bleases: u64[][], lcode: 0 };
+        bleases: u64[][], lcode: 0,
+        ths: Th[], cur: 0, slice: 4096, next_tid: 4242, fds: Fd[], t0_mono: 0, t0_wall: 0, jumped: 0, nsys: 0, nswitch: 0 };
     for i in 16 {
         m.r.push(0);
         m.xl.push(0);
@@ -1470,6 +1528,7 @@ fn map_region<a>(m: &a mut M, base: u64, size: u64) {
     bytes := u8[0; size];
     index := m.rb.len();
     m.rb.push(base);
+    m.rlo.push(base);
     m.rm.push(bytes);
     m.rown.push(u32[]);
     m.rtag.push(u32[]);
@@ -1570,7 +1629,7 @@ fn check_prov<a>(m: &a mut M, tag: u64, addr: u64, w: u64, write: bool) {
             m.lcode = gone;
             return;
         }
-        if (addr < m.lbase[l]) || (addr.wrap_add(w) > m.lbase[l].wrap_add(m.lsize[l])) {
+        if (m.lalive[l] == 1) && ((addr < m.lbase[l]) || (addr.wrap_add(w) > m.lbase[l].wrap_add(m.lsize[l]))) {
             mut why := "out of bounds: access of ".copy();
             why.append(dec(w));
             why.append(" bytes outside the ");
@@ -1688,7 +1747,7 @@ fn region<a>(m: &a mut M, addr: u64, n: u64) -> u64 {
     h := m.hit;
     if h < m.rb.len() {
         b := m.rb[h];
-        if (addr >= b) && (addr - b + n <= m.rm[h].len()) {
+        if (addr >= m.rlo[h]) && (addr - b + n <= m.rm[h].len()) {
             return h;
         }
     }
@@ -1708,17 +1767,26 @@ fn region<a>(m: &a mut M, addr: u64, n: u64) -> u64 {
     }
     i := m.sorted[lo - 1];
     b := m.rb[i];
-    if addr - b + n <= m.rm[i].len() {
+    if (addr >= m.rlo[i]) && (addr - b + n <= m.rm[i].len()) {
         m.hit = i;
         return i;
     }
     return NONE;
 }
+// Whether `addr` is inside a guard page some region keeps at its bottom.
+fn in_guard<a>(m: &a M, addr: u64) -> bool {
+    for i in m.rb.len() {
+        if (addr >= m.rb[i]) && (addr < m.rlo[i]) {
+            return true;
+        }
+    }
+    return false;
+}
 // Running off the bottom of the main stack is what the runtime's SIGSEGV handler reports as a
 // stack overflow: the interpreter stops the program the same way (status 134, the same words).
 fn stack_fault<a>(m: &a mut M, addr: u64) -> bool {
     floor := STACK_TOP - STACK_SIZE;
-    if (addr < floor) && (addr + 8388608 >= floor) {
+    if ((addr < floor) && (addr + 8388608 >= floor)) || in_guard(&m, addr) {
         if m.stop == 0 {
             m.stop = 4;
             m.code = 134;
@@ -2026,16 +2094,430 @@ fn xmm_src<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64) -> u64 {
     return get(&mut m, &p, j, w);
 }
 
+// ---- threads ----------------------------------------------------------------------------------
+fn vnow<a>(m: &a M) -> u64 {
+    return (m.steps / 1000).wrap_add(m.slept).wrap_add(m.jumped);
+}
+fn empty_th(tid: u64) -> Th {
+    return Th { r: u64[], xl: u64[], xh: u64[], rt: u64[], xtl: u64[], xth: u64[], flags: 0, fs: 0, pc: 0, calls: u64[], pend: u64[],
+        rpend: u64[], fpend: u64[], state: 0, wait: 0, until: NONE, tid: tid, ctid: 0, out: 0, room: 0 };
+}
+fn flags_word<a>(m: &a M) -> u64 {
+    return m.cf | (m.zf << 1) | (m.sf << 2) | (m.of << 3) | (m.pf << 4);
+}
+// The running thread's state into its slot, and thread `t`'s out of its slot.
+fn switch_to<a>(m: &a mut M, t: u64) {
+    if t == m.cur {
+        return;
+    }
+    m.nswitch += 1;
+    c := m.cur;
+    in_r := m.ths[t].r.replace(u64[]);
+    out_r := m.r.replace(in_r);
+    m.ths[c].r = out_r;
+    in_xl := m.ths[t].xl.replace(u64[]);
+    out_xl := m.xl.replace(in_xl);
+    m.ths[c].xl = out_xl;
+    in_xh := m.ths[t].xh.replace(u64[]);
+    out_xh := m.xh.replace(in_xh);
+    m.ths[c].xh = out_xh;
+    in_rt := m.ths[t].rt.replace(u64[]);
+    out_rt := m.rt.replace(in_rt);
+    m.ths[c].rt = out_rt;
+    in_xtl := m.ths[t].xtl.replace(u64[]);
+    out_xtl := m.xtl.replace(in_xtl);
+    m.ths[c].xtl = out_xtl;
+    in_xth := m.ths[t].xth.replace(u64[]);
+    out_xth := m.xth.replace(in_xth);
+    m.ths[c].xth = out_xth;
+    in_calls := m.ths[t].calls.replace(u64[]);
+    out_calls := m.calls.replace(in_calls);
+    m.ths[c].calls = out_calls;
+    in_pend := m.ths[t].pend.replace(u64[]);
+    out_pend := m.pend.replace(in_pend);
+    m.ths[c].pend = out_pend;
+    in_rpend := m.ths[t].rpend.replace(u64[]);
+    out_rpend := m.rpend.replace(in_rpend);
+    m.ths[c].rpend = out_rpend;
+    in_fpend := m.ths[t].fpend.replace(u64[]);
+    out_fpend := m.fpend.replace(in_fpend);
+    m.ths[c].fpend = out_fpend;
+    m.ths[c].flags = flags_word(&m);
+    m.ths[c].fs = m.fs;
+    m.ths[c].pc = m.pc;
+    f := m.ths[t].flags;
+    m.cf = f & 1;
+    m.zf = (f >> 1) & 1;
+    m.sf = (f >> 2) & 1;
+    m.of = (f >> 3) & 1;
+    m.pf = (f >> 4) & 1;
+    m.fs = m.ths[t].fs;
+    m.pc = m.ths[t].pc;
+    m.cur = t;
+}
+// The value a blocked thread's system call returns, set as it is woken.
+fn wake<a>(m: &a mut M, t: u64, value: u64) {
+    m.ths[t].state = 0;
+    m.ths[t].until = NONE;
+    if t == m.cur {
+        m.r[0] = value;
+    } else {
+        m.ths[t].r[0] = value;
+    }
+}
+// Wake up to `n` threads waiting on the futex word at `addr`; how many.
+fn futex_wake<a>(m: &a mut M, addr: u64, n: u64) -> u64 {
+    mut woken: u64 = 0;
+    for t in m.ths.len() {
+        if woken >= n {
+            break;
+        }
+        if (m.ths[t].state == 1) && (m.ths[t].wait == addr) {
+            wake(&mut m, t, 0);
+            woken += 1;
+        }
+    }
+    return woken;
+}
+// The ready events an epoll descriptor has, written for a waiting thread; how many.
+fn epoll_ready<a>(m: &a mut M, epfd: u64, out: u64, room: u64) -> u64 {
+    mut n: u64 = 0;
+    if epfd >= m.fds.len() {
+        return 0;
+    }
+    count := m.fds[epfd].watch.len();
+    for k in count {
+        if n >= room {
+            break;
+        }
+        fd := m.fds[epfd].watch[k];
+        if (fd < m.fds.len()) && (m.fds[fd].kind == 2) && (m.fds[fd].count != 0) && ((m.fds[epfd].mask[k] & 1) != 0) {
+            at := out.wrap_add(n * 12);
+            wr(&mut m, at, 4, 1);
+            data := m.fds[epfd].data[k];
+            wr(&mut m, at.wrap_add(4), 8, data);
+            n += 1;
+        }
+    }
+    return n;
+}
+// An eventfd became readable: wake every epoll wait that watches it.
+fn eventfd_ready<a>(m: &a mut M, fd: u64) {
+    for t in m.ths.len() {
+        if m.ths[t].state != 2 {
+            continue;
+        }
+        epfd := m.ths[t].wait;
+        mut watches := false;
+        if epfd < m.fds.len() {
+            for k in m.fds[epfd].watch.len() {
+                if m.fds[epfd].watch[k] == fd {
+                    watches = true;
+                }
+            }
+        }
+        if watches {
+            out := m.ths[t].out;
+            room := m.ths[t].room;
+            n := epoll_ready(&mut m, epfd, out, room);
+            if n != 0 {
+                wake(&mut m, t, n);
+            }
+        }
+    }
+}
+// The running thread waits: it is switched out at the end of this instruction.
+fn block<a>(m: &a mut M, state: u64, wait: u64, until: u64) {
+    c := m.cur;
+    m.ths[c].state = state;
+    m.ths[c].wait = wait;
+    m.ths[c].until = until;
+    m.slice = 0;
+}
+// The next thread to run once the running one's turn ends or it waits: round robin; when every
+// thread waits, virtual time jumps to the earliest deadline. False when nothing can ever run again.
+fn schedule<a>(m: &a mut M) -> bool {
+    n := m.ths.len();
+    mut k := 1;
+    while k <= n {
+        t := (m.cur + k) % n;
+        if m.ths[t].state == 0 {
+            switch_to(&mut m, t);
+            m.slice = 4096;
+            return true;
+        }
+        k += 1;
+    }
+    // Everyone waits: the earliest deadline, if any.
+    mut best := NONE;
+    mut who := NONE;
+    for t in n {
+        st := m.ths[t].state;
+        if ((st == 1) || (st == 2) || (st == 4)) && (m.ths[t].until < best) {
+            best = m.ths[t].until;
+            who = t;
+        }
+    }
+    if who == NONE {
+        return false;
+    }
+    now := vnow(&m);
+    if best > now {
+        m.jumped = m.jumped.wrap_add(best - now);
+    }
+    st := m.ths[who].state;
+    if st == 1 {
+        wake(&mut m, who, 0.wrap_sub(110));
+    } else {
+        wake(&mut m, who, 0);
+    }
+    switch_to(&mut m, who);
+    m.slice = 4096;
+    return true;
+}
+fn new_fd<a>(m: &a mut M, kind: u64, count: u64, nonblock: bool) -> u64 {
+    // Descriptors 0-2 are the standard ones; the table's first three slots stay unused.
+    while m.fds.len() < 3 {
+        m.fds.push(Fd { kind: 0, count: 0, nonblock: false, watch: u64[], mask: u64[], data: u64[] });
+    }
+    for i in m.fds.len() {
+        if (i >= 3) && (m.fds[i].kind == 0) {
+            m.fds[i] = Fd { kind: kind, count: count, nonblock: nonblock, watch: u64[], mask: u64[], data: u64[] };
+            return i;
+        }
+    }
+    m.fds.push(Fd { kind: kind, count: count, nonblock: nonblock, watch: u64[], mask: u64[], data: u64[] });
+    return m.fds.len() - 1;
+}
+fn fd_kind<a>(m: &a M, fd: u64) -> u64 {
+    if (fd < 3) || (fd >= m.fds.len()) {
+        return 0;
+    }
+    return m.fds[fd].kind;
+}
 // ---- system calls ---------------------------------------------------------------------------
 fn sys_ret<a>(m: &a mut M, v: u64) {
     m.r[0] = v;
 }
 fn syscall<a, b>(m: &a mut M, p: &b Prog) {
+    m.nsys += 1;
     n := m.r[0];
     a := m.r[7];
     b := m.r[6];
     d := m.r[2];
     r10 := m.r[10];
+    if (n == 1) && (fd_kind(&m, a) == 2) {
+        v := rd(&mut m, b, 8);
+        m.fds[a].count = m.fds[a].count.wrap_add(v);
+        eventfd_ready(&mut m, a);
+        sys_ret(&mut m, 8);
+        return;
+    }
+    if (n == 0) && (fd_kind(&m, a) == 2) {
+        if m.fds[a].count == 0 {
+            if m.fds[a].nonblock {
+                sys_ret(&mut m, 0.wrap_sub(11));
+                return;
+            }
+            halt(&mut m, 2, "a blocking eventfd read");
+            return;
+        }
+        v := m.fds[a].count;
+        m.fds[a].count = 0;
+        wr(&mut m, b, 8, v);
+        sys_ret(&mut m, 8);
+        return;
+    }
+    if (n == 3) && (fd_kind(&m, a) != 0) {
+        m.fds[a].kind = 0;
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if n == 291 {
+        sys_ret(&mut m, new_fd(&mut m, 1, 0, false));
+        return;
+    }
+    if n == 290 {
+        sys_ret(&mut m, new_fd(&mut m, 2, a, (b & 2048) != 0));
+        return;
+    }
+    if n == 233 {
+        // epoll_ctl(epfd, op, fd, event): add, delete or modify a watch.
+        if fd_kind(&m, a) != 1 {
+            sys_ret(&mut m, 0.wrap_sub(9));
+            return;
+        }
+        if fd_kind(&m, d) != 2 {
+            halt(&mut m, 2, "epoll on a descriptor other than an eventfd (sockets, pipes, files)");
+            return;
+        }
+        mut at := NONE;
+        for k in m.fds[a].watch.len() {
+            if m.fds[a].watch[k] == d {
+                at = k;
+            }
+        }
+        if b == 2 {
+            if at != NONE {
+                m.fds[a].watch.remove(at);
+                m.fds[a].mask.remove(at);
+                m.fds[a].data.remove(at);
+            }
+            sys_ret(&mut m, 0);
+            return;
+        }
+        mask := rd(&mut m, r10, 4);
+        data := rd(&mut m, r10.wrap_add(4), 8);
+        if at == NONE {
+            m.fds[a].watch.push(d);
+            m.fds[a].mask.push(mask);
+            m.fds[a].data.push(data);
+        } else {
+            m.fds[a].mask[at] = mask;
+            m.fds[a].data[at] = data;
+        }
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if (n == 281) || (n == 232) {
+        // epoll_pwait(epfd, events, max, timeout ms): what is ready, or wait for it.
+        if fd_kind(&m, a) != 1 {
+            sys_ret(&mut m, 0.wrap_sub(9));
+            return;
+        }
+        got := epoll_ready(&mut m, a, b, d);
+        if (got != 0) || (r10 == 0) {
+            sys_ret(&mut m, got);
+            return;
+        }
+        mut until := NONE;
+        if (r10 >> 31) == 0 {
+            until = vnow(&m).wrap_add((r10 & 2147483647).wrap_mul(1000));
+        }
+        c := m.cur;
+        m.ths[c].out = b;
+        m.ths[c].room = d;
+        block(&mut m, 2, a, until);
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if n == 56 {
+        // clone(flags, stack, ptid, ctid, tls): a thread of this process.
+        if (a & 256) == 0 {
+            halt(&mut m, 2, "clone of a process (not a thread)");
+            return;
+        }
+        tid := m.next_tid + 1;
+        m.next_tid = tid;
+        mut th := empty_th(tid);
+        th.r = m.r.copy();
+        th.r[0] = 0;
+        th.r[4] = b;
+        th.xl = m.xl.copy();
+        th.xh = m.xh.copy();
+        th.rt = m.rt.copy();
+        th.rt[0] = 0;
+        th.rt[4] = 0;
+        th.xtl = m.xtl.copy();
+        th.xth = m.xth.copy();
+        th.flags = flags_word(&m);
+        th.fs = m.fs;
+        if (a & 524288) != 0 {
+            th.fs = m.r[8];
+        }
+        th.pc = m.pc;
+        if (a & 2097152) != 0 {
+            th.ctid = r10;
+        }
+        m.ths.push(th);
+        if (a & 1048576) != 0 {
+            wr(&mut m, d, 4, tid);
+        }
+        sys_ret(&mut m, tid);
+        return;
+    }
+    if n == 202 {
+        // futex(addr, op, val, timeout, ...): wait and wake on one word.
+        op := b & 127;
+        if (op == 0) || (op == 9) {
+            cur := rd(&mut m, a, 4);
+            if cur != (d & 4294967295) {
+                sys_ret(&mut m, 0.wrap_sub(11));
+                return;
+            }
+            mut until := NONE;
+            if r10 != 0 {
+                secs := rd(&mut m, r10, 8);
+                nanos := rd(&mut m, r10.wrap_add(8), 8);
+                span := secs.wrap_mul(1000000).wrap_add(nanos / 1000);
+                if op == 0 {
+                    until = vnow(&m).wrap_add(span);
+                } else {
+                    // An absolute CLOCK_MONOTONIC deadline, on the clock the program reads.
+                    base := m.t0_mono;
+                    if span > base {
+                        until = span - base;
+                    } else {
+                        until = 0;
+                    }
+                }
+            }
+            block(&mut m, 1, a, until);
+            sys_ret(&mut m, 0);
+            return;
+        }
+        if (op == 1) || (op == 10) {
+            sys_ret(&mut m, futex_wake(&mut m, a, d));
+            return;
+        }
+        halt(&mut m, 2, "a futex operation other than wait and wake");
+        return;
+    }
+    if n == 60 {
+        // One thread ends: its clear-child-tid word is zeroed and woken (a join waits on it).
+        c := m.cur;
+        ctid := m.ths[c].ctid;
+        if ctid != 0 {
+            wr(&mut m, ctid, 4, 0);
+            futex_wake(&mut m, ctid, 1);
+        }
+        m.ths[c].state = 3;
+        m.slice = 0;
+        mut live := false;
+        for t in m.ths.len() {
+            if m.ths[t].state != 3 {
+                live = true;
+            }
+        }
+        if !live {
+            m.stop = 1;
+            m.code = a & 255;
+        }
+        return;
+    }
+    if n == 24 {
+        m.slice = 0;
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if (n == 218) || (n == 186) {
+        tid := m.ths[m.cur].tid;
+        sys_ret(&mut m, tid);
+        return;
+    }
+    if (n == 273) || (n == 157) || (n == 203) || (n == 141) || (n == 144) {
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if n == 334 {
+        sys_ret(&mut m, 0.wrap_sub(38));
+        return;
+    }
+    if n == 324 {
+        // membarrier: one host thread runs every emulated thread, so every barrier has happened.
+        sys_ret(&mut m, 0);
+        return;
+    }
     if n == 1 {
         if (a != 1) && (a != 2) {
             halt(&mut m, 2, "write to a file descriptor other than stdout and stderr");
@@ -2093,6 +2575,28 @@ fn syscall<a, b>(m: &a mut M, p: &b Prog) {
         sys_ret(&mut m, addr);
         return;
     }
+    if (n == 10) && (d == 0) {
+        // mprotect(addr, len, PROT_NONE) at the bottom of a mapping: the stack's guard page.
+        r := region(&mut m, a, 1);
+        if (r != NONE) && (a == m.rlo[r]) {
+            m.rlo[r] = a.wrap_add(b);
+        }
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if n == 11 {
+        // munmap of a whole mapping (a finished task's stack): its bytes are released. The address
+        // range is never handed out again, so a stale pointer into it still faults.
+        r := region(&mut m, a, 1);
+        if (r != NONE) && (m.rb[r] == a) && (m.rm[r].len() <= ((b + 4095) / 4096) * 4096) && (r != m.stack_r) && (m.rb[r] != DATA) {
+            m.rm[r] = u8[];
+            m.rown[r] = u32[];
+            m.rtag[r] = u32[];
+            m.hit = 0;
+        }
+        sys_ret(&mut m, 0);
+        return;
+    }
     if (n == 11) || (n == 10) || (n == 28) {
         sys_ret(&mut m, 0);
         return;
@@ -2119,22 +2623,32 @@ fn syscall<a, b>(m: &a mut M, p: &b Prog) {
         if req != 0 {
             secs := rd(&mut m, req, 8);
             nanos := rd(&mut m, req.wrap_add(8), 8);
-            m.slept = m.slept.wrap_add(secs.wrap_mul(1000000)).wrap_add(nanos / 1000);
+            span := secs.wrap_mul(1000000).wrap_add(nanos / 1000);
+            if (n == 230) && ((b & 1) != 0) {
+                // TIMER_ABSTIME on the clock the program reads.
+                base := m.t0_mono;
+                if span > base.wrap_add(vnow(&m)) {
+                    block(&mut m, 4, 0, span - base);
+                }
+            } else {
+                block(&mut m, 4, 0, vnow(&m).wrap_add(span));
+            }
         }
         sys_ret(&mut m, 0);
         return;
     }
-    if (n == 13) || (n == 14) || (n == 131) || (n == 15) || (n == 202) || (n == 24) {
+    if (n == 13) || (n == 14) || (n == 131) || (n == 15) {
         // Signal set-up, futex wake on a single thread, yields and sleeps: nothing to do.
         sys_ret(&mut m, 0);
         return;
     }
     if n == 228 {
-        mut t := host::now_us();
+        // Virtual time: the host's clock at the start, plus the run's own progress.
+        mut t := m.t0_mono;
         if (a == 0) || (a == 5) || (a == 8) || (a == 11) {
-            t = host::wall_ms().wrap_mul(1000);
+            t = m.t0_wall;
         }
-        t = t.wrap_add(m.slept);
+        t = t.wrap_add(vnow(&m));
         wr(&mut m, b, 8, t / 1000000);
         wr(&mut m, b.wrap_add(8), 8, (t % 1000000) * 1000);
         sys_ret(&mut m, 0);
@@ -2155,8 +2669,9 @@ fn syscall<a, b>(m: &a mut M, p: &b Prog) {
         sys_ret(&mut m, 4242);
         return;
     }
-    if n == 62 {
-        if b == 6 {
+    if (n == 62) || (n == 234) || (n == 200) {
+        sig := if n == 234 { d } else { b };
+        if sig == 6 {
             m.stop = 1;
             m.code = 134;
             return;
@@ -2174,7 +2689,9 @@ fn syscall<a, b>(m: &a mut M, p: &b Prog) {
         return;
     }
     if n == 204 {
-        wr(&mut m, d, 8, 1);
+        // Two CPUs: the runtime starts one worker beside the main thread, so tasks really do run
+        // on another thread, and the run stays small.
+        wr(&mut m, d, 8, 3);
         sys_ret(&mut m, 8);
         return;
     }
@@ -2200,7 +2717,12 @@ fn atom<a>(m: &a mut M, aux: u64) {
     order := (aux >> 8) & 15;
     bits := (aux >> 12) & 255;
     signed := (aux >> 20) & 1;
-    if (kind == 6) || (kind == 7) {
+    if kind == 7 {
+        // A spin hint: the thread is waiting for another, so the other gets its turn now.
+        m.slice = 0;
+        return;
+    }
+    if kind == 6 {
         return;
     }
     cell := m.r[7];
@@ -2413,16 +2935,18 @@ fn lease_effects<a, b>(m: &a mut M, p: &b Prog, tag: u64, addr: u64, w: u64, wri
     if (tag & LEASE) != 0 {
         own = tag ^ LEASE;
     }
-    list := m.bleases[b - 1].copy();
-    for q in list.len() {
-        l := list[q];
+    // Ended leases never come back: the list keeps only live ones, so it stays as small as the set
+    // of references that can still be used.
+    mut keep := u64[];
+    count := m.bleases[b - 1].len();
+    for q in count {
+        l := m.bleases[b - 1][q];
         if m.lalive[l] == 0 {
             continue;
         }
-        if (m.lbase[l] >= addr.wrap_add(w)) || (m.lbase[l].wrap_add(m.lsize[l]) <= addr) {
-            continue;
-        }
-        if !(write || (m.lmut[l] != 0)) {
+        overlaps := (m.lbase[l] < addr.wrap_add(w)) && (m.lbase[l].wrap_add(m.lsize[l]) > addr);
+        if !overlaps || !(write || (m.lmut[l] != 0)) {
+            keep.push(l);
             continue;
         }
         // Not when the lease is the access's own or one it was made under.
@@ -2436,11 +2960,13 @@ fn lease_effects<a, b>(m: &a mut M, p: &b Prog, tag: u64, addr: u64, w: u64, wri
             k = m.lparent[k - 1];
         }
         if above {
+            keep.push(l);
             continue;
         }
         m.lalive[l] = 0;
         m.lend[l] = own_site(&m, &p, m.pc - 1);
     }
+    m.bleases[b - 1] = keep;
 }
 // A growth (`rt_grow`) returned: the block it was given has ended even when the new one starts at
 // the same address - growth may relocate, so a pointer from before it is stale either way. A block
@@ -2560,8 +3086,12 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         }
         h := m.hook[t];
         if h != 0 {
-            if (h == 2) && !m.draining && free_hook(&mut m, &p, i) {
-                return;
+            if (h == 2) && !m.draining && (m.fpend.len() == 0) {
+                if free_hook(&mut m, &p, i) {
+                    return;
+                }
+                // A free that goes through: the frees it makes inside are the same one.
+                m.fpend.push(m.calls.len() + 1);
             }
             if h == 3 {
                 if m.quarantine.len() != 0 {
@@ -2607,6 +3137,9 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
             m.pend.remove(m.pend.len() - 1);
             ptr := m.r[0];
             allocated(&mut m, &p, ptr, n, exact);
+        }
+        if (m.fpend.len() != 0) && (m.fpend[m.fpend.len() - 1] == m.calls.len()) {
+            m.fpend.remove(m.fpend.len() - 1);
         }
         if (m.rpend.len() != 0) && (m.rpend[m.rpend.len() - 3] == m.calls.len()) {
             need := m.rpend[m.rpend.len() - 1];
@@ -2957,6 +3490,23 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         if (t & LEASE) != 0 {
             parent = t ^ LEASE;
         }
+        // The same shared reference made again (a loop reading one slot) is the same lease.
+        if !write {
+            for q in m.bleases[b - 1].len() {
+                l := m.bleases[b - 1][q];
+                if (m.lalive[l] == 1) && (m.lmut[l] == 0) && (m.lparent[l] == parent) && (m.lbase[l] == v) && (m.lsize[l] == size) {
+                    put_t(&mut m, &p, j + 1, 8, v, LEASE | (l + 1));
+                    return;
+                }
+            }
+        }
+        // A block keeps at most 256 tracked leases: the oldest is forgotten (still live, no longer
+        // checked) rather than ended, which would report a violation that is not one.
+        if m.bleases[b - 1].len() >= 256 {
+            old := m.bleases[b - 1][0];
+            m.lalive[old] = 2;
+            m.bleases[b - 1].remove(0);
+        }
         index := m.lblock.len();
         m.lblock.push(b);
         m.lparent.push(parent);
@@ -2971,6 +3521,9 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         return;
     }
     if op == O_NOP {
+        if p.aux[i] == 1 {
+            m.slice = 0;
+        }
         return;
     }
     if op == O_STOS {
@@ -3471,10 +4024,71 @@ pub fn run(text: u8[], files: u8[][], args: u8[][], env: u8[][]) -> u64 {
             }
         }
     }
+    m.ths.push(empty_th(4242));
+    m.t0_mono = host::now_us();
+    m.t0_wall = host::wall_ms().wrap_mul(1000);
     while m.stop == 0 {
         at = m.pc;
         step(&mut m, &p);
         m.steps += 1;
+        if m.slice != 0 {
+            m.slice -= 1;
+        }
+        if ((m.slice == 0) || (m.ths[m.cur].state != 0)) && (m.stop == 0) && ((m.ths.len() > 1) || (m.ths[m.cur].state != 0)) {
+            if !schedule(&mut m) {
+                halt(&mut m, 3, "deadlock: every thread waits and no deadline will wake one");
+            }
+            if m.ths[m.cur].state != 0 {
+                halt(&mut m, 3, "deadlock: every thread waits and no deadline will wake one");
+            }
+        }
+        if ((m.steps & 4194303) == 0) && (host::env("GRAIL_INTERP_TRACE").len() != 0) {
+            mut line := "steps ".copy();
+            line.append(dec(m.steps));
+            line.append(" ms ");
+            line.append(dec((host::now_us() - started) / 1000));
+            line.append(" thread ");
+            line.append(dec(m.cur));
+            line.append(" in ");
+            line.append(p.fnames[p.lfn[m.pc]]);
+            line.append(" states");
+            for t in m.ths.len() {
+                line.push(32);
+                line.append(dec(m.ths[t].state));
+            }
+            line.append(" regions ");
+            line.append(dec(m.rb.len()));
+            line.append(" calls ");
+            line.append(dec(m.calls.len()));
+            line.append(" pend ");
+            line.append(dec(m.pend.len()));
+            line.append(" rpend ");
+            line.append(dec(m.rpend.len()));
+            line.append(" fpend ");
+            line.append(dec(m.fpend.len()));
+            line.append(" blocks ");
+            line.append(dec(m.abase.len()));
+            line.append(" quarantine ");
+            line.append(dec(m.quarantine.len()));
+            line.append(" sys ");
+            line.append(dec(m.nsys));
+            line.append(" switches ");
+            line.append(dec(m.nswitch));
+            line.append(" fds ");
+            line.append(dec(m.fds.len()));
+            line.append(" jumped ");
+            line.append(dec(m.jumped));
+            line.append(" leases ");
+            line.append(dec(m.lblock.len()));
+            mut live: u64 = 0;
+            for q in m.bleases.len() {
+                live += m.bleases[q].len();
+            }
+            line.append(" listed ");
+            line.append(dec(live));
+            line.push(10);
+            host::write_fd(2, line);
+        }
         if m.steps >= budget {
             mut why := "the instruction budget (GRAIL_CHECK_BUDGET=".copy();
             why.append(dec(budget));

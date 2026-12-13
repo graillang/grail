@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Checking interpreter: threads and tasks.** `grail run --check` runs programs that spawn threads and tasks, use channels, locks and sleeps: threads, futexes and the scheduler's epoll are emulated on one deterministic schedule with virtual time, and a run where every thread waits forever is reported as a deadlock. The corpus coverage rises to 1115 of 1180 runnable cases.
+
 - **Callable `no_suspend`:** `Fn<no_suspend>` and `drop(no_suspend)` bound invocation and cleanup, and `@no_suspend` bounds a function's callable parameters. A lone `@no_suspend` is no longer misread as a `deterministic` bound on those parameters.
 
 - **Generic calls:** a named function passed for a callable parameter with a fixed type converts before later arguments fix the call's type arguments (`apply(quiet, 1)` with `fn apply<T>(f: Fn(u64) -> u64, x: T)`). A generic template's effect claims bound its specialisations' callable parameters.
