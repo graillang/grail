@@ -81,7 +81,7 @@ Linux builds of every target (x86-64, AArch64 and RISC-V). Windows, macOS, `--de
 `--no-error-sites` and the LLVM backend carry no table, so what they print for a failed check names
 no place.
 
-The same goes for division by zero, `unwrap` of `None`, and overflow under `--overflow=checked`. Vectors of owners drop their
+The same goes for division by zero, `expect` on `None`, and integer overflow. Vectors of owners drop their
 remaining elements; callers own popped elements. `==` compares vectors of numbers element by element.
 `for value in values` moves owned elements out of the vector and consumes it; plain values such as numbers are copied, so a numeric vector stays usable. `for value in &values` borrows the elements either way (see [Branches and loops](control-flow.html)).
 Any vector can be sliced (see [Views and slices](views.html)).

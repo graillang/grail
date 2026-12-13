@@ -148,14 +148,15 @@ bounded number of times, so a hostile message is `Error::Malformed` rather than 
 `time::now()` reads the monotonic clock. Only differences of an `Instant` mean anything; the wall
 clock is a separate call, for a stamp or a date. Both clocks read in milliseconds, so elapsed time
 is exact to one millisecond, and `sleep_ms` suspends the calling task rather than a worker thread,
-so other tasks keep running.
+so other tasks keep running. It answers `time::WaitError` (`Cancelled`, `TimedOut`) when the task's
+scope is cancelled or past its deadline, and that result must be handled.
 
 ```grl
 use time;
 
 fn main() {
     started := time::now();
-    time::sleep_ms(20);
+    time::sleep_ms(20).expect("the main thread is never cancelled");
     println(started.elapsed_ms() >= 15);
     println(time::unix_seconds() > 1600000000);
 }

@@ -81,7 +81,9 @@ the lifetime the borrow gets:
 
 ```grl
 unsafe fn value_of<a>(p: *mut u64, anchor: &a u64) -> &a u64 {
-    p.as_ref()
+    unsafe {
+        return p.as_ref();
+    }
 }
 ```
 
