@@ -43,6 +43,29 @@ copyFileSync(join(root, 'tests/fmt/messy.grl'), messy);
   const unknown = run(['explain', 'E9999'], undefined, false);
   assert.equal(unknown.status, 1, 'an unknown error code is refused'); checks++;
 }
+{
+  const before = readFileSync(messy);
+  const preview = run(['fmt', '--json', messy]);
+  const rows = preview.stdout.trim().split('\n').map(s => JSON.parse(s));
+  assert.deepEqual(rows.map(e => e.event), ['start', 'edit', 'terminal']);
+  const edit = rows[1];
+  assert.match(edit.source, /^[0-9a-f]{64}$/);
+  assert.equal(edit.start, 0);
+  assert.equal(edit.end, before.length);
+  assert.equal(edit.text, readFileSync(join(root, 'tests/fmt/messy.expected.grl'), 'utf8'));
+  assert.equal(rows[2].status, 'ok');
+  assert.equal(rows[2].changed, 1);
+  assert.equal(run(['fmt', '--json', '--check', messy], work, false).status, 1);
+  assert.deepEqual(readFileSync(messy), before, 'preview never writes');
+  const raw = join(work, 'bad-utf8.grl');
+  writeFileSync(raw, Buffer.from([47,47,255]));
+  const refused = run(['fmt', '--json', raw], work, false);
+  assert.equal(refused.status, 1);
+  assert.equal(JSON.parse(refused.stdout.trim().split('\n').at(-1)).status, 'error');
+  assert.deepEqual(readFileSync(raw), Buffer.from([47,47,255]));
+  rmSync(raw);
+  checks += 12;
+}
 run(['fmt', messy]);
 assert.equal(readFileSync(messy, 'utf8'), readFileSync(join(root, 'tests/fmt/messy.expected.grl'), 'utf8'), 'golden formatting');
 assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;

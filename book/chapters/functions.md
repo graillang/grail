@@ -62,8 +62,7 @@ A function that returns a value and can reach its closing brace without one is r
 diagnostic names the type it owes; when the body ends in `expr;` of that type, it points at the `;`
 to remove. A tail in a block whose value nobody takes - a `()` function's body, a loop's body - must
 itself be `()`: `fn f() { a + 1 }` is refused with the help to end it with `;` or declare `-> u64`.
-`grail fmt` writes a body's final `return x;` as the tail `x`. Early returns, a bare `return;`
-and a returned `if`/`match`/block (whose tail form returns from each arm instead) stay as written.
+`grail fmt` preserves both explicit returns and tail expressions.
 
 ## Naming arguments, and letting the declaration fill them in
 

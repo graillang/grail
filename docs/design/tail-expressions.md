@@ -33,7 +33,7 @@ nested block starts as a statement block unless its construct hands the mode on)
   `return x;`, with the expression ending at the `}` instead of a `;`. The two spellings are one
   program - same checks, same ownership (the value moves out, the body's locals drop, references are
   checked against the signature's lifetimes), same code. `tools/test-cli.mjs` holds the formatter
-  to that: the compiler, formatted (which rewrites thousands of final returns), compiles to the same
+  to that: the formatted compiler compiles to the same
   assembly. A unit body's tail goes the same way, and a non-unit value there is refused: *this body
   returns `unit`, but it ends in a `u64` value*, help *end it with `;` to discard the value, or
   declare the result: `-> u64`*.
@@ -75,10 +75,7 @@ still asks for the result type.
 
 ## Formatter
 
-`grail fmt` (`tail_returns` in `compiler/fmt.grl`) writes a function's or closure's final
-`return x;` as `x`. It leaves early returns, a bare `return;` and `return ();` (a unit body simply
-ends; deleting them would also change the generated code), and a returned `if`/`match`/`unsafe`/block,
-whose tail form returns from each arm - the same result, compiled differently. A brace that holds a
+Formatting preserves explicit `return` and `-> ()`; changing either is a source migration. A brace that holds a
 `;` of its own is laid out as a block wherever it is written, so a value block with statements gets
 a line per statement.
 

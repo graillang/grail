@@ -10211,19 +10211,56 @@ fn fmt_command<a>(args: &a u8[][]) -> u64 {
         }
     }
     mut changed := 0;
+    if o.json != 0 {
+        say("{\"version\":1,\"event\":\"start\",\"command\":\"fmt\"}");
+    }
     for i in files.len() {
         f := item(&files, i);
-        data := host::read_file(f);
-        out := fmt::format(data);
-        if !eq(data, out) {
-            changed += 1;
-            if o.check != 0 {
-                say2("would reformat ", f);
+        info := host::stat(f, 0);
+        if (info.len() < 4) || (info[0] != 0) || (info[1] != 1) {
+            if o.json != 0 {
+                say("{\"version\":1,\"event\":\"terminal\",\"status\":\"error\",\"message\":\"expected a regular file\"}");
             } else {
-                host::write_file(f, out);
-                say2("formatted ", f);
+                say2("grail fmt: expected a regular file: ", f);
             }
+            return 1;
         }
+        data := host::read_file(f);
+        if !native::utf8_well_formed(&data) || !native::utf8_well_formed(&f) {
+            if o.json != 0 {
+                say("{\"version\":1,\"event\":\"terminal\",\"status\":\"error\",\"message\":\"invalid UTF-8\"}");
+            } else {
+                say2("grail fmt: invalid UTF-8: ", f);
+            }
+            return 1;
+        }
+        out := fmt::format(data);
+        if eq(data, out) {
+            continue;
+        }
+        changed += 1;
+        if o.json != 0 {
+            mut row := copy("{\"version\":1,\"event\":\"edit\",\"file\":\"");
+            json_text(&mut row, f);
+            push_bytes(&mut row, "\",\"source\":\"");
+            push_bytes(&mut row, store_hash(data));
+            push_bytes(&mut row, "\",\"start\":0,\"end\":");
+            push_bytes(&mut row, decimal(data.len()));
+            push_bytes(&mut row, ",\"text\":\"");
+            json_text(&mut row, out);
+            say2(row, "\"}");
+        } else if o.check != 0 {
+            say2("would reformat ", f);
+        } else {
+            if !eq(data, read_if_present(f)) || !cache_atomic_write_mode(f, out, info[3] & 511, false) {
+                say2("grail fmt: cannot publish edit to ", f);
+                return 1;
+            }
+            say2("formatted ", f);
+        }
+    }
+    if o.json != 0 {
+        say2(cat("{\"version\":1,\"event\":\"terminal\",\"status\":\"ok\",\"changed\":", decimal(changed)), "}");
     }
     if o.check != 0 {
         return changed != 0;
@@ -11244,7 +11281,7 @@ fn help() {
     say("  grail run [FILE.grl] [-- ARGS...]");
     say("  grail test [FILES or DIRS] [--json] [--affected] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("                                    compile and run tests/ (in the Grail tree: the regression corpus)");
-    say("  grail fmt [--check] [FILES or DIRS]");
+    say("  grail fmt [--check] [--json] [FILES or DIRS]    --json previews without writing");
     say("  grail sim FILE.grl [--steps N] [--traces M] [--seed S]   native state-machine simulator");
     say("  grail verify --lean [--veil] FILE.grl [-o OUT.lean]      export Lean 4 / Veil verification module");
     say("  grail new NAME                    create a project (grail.toml, src/, tests/)");

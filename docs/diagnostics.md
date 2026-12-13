@@ -42,6 +42,14 @@ usual excerpt (`diagx-char-literal-too-long`, `diagx-string-raw-control-byte`). 
 not finish and the front end renders it. Nothing in the scanner asserts on source text: an assert on
 input is a compiler bug, not a refusal, and it prints a compiler source line where a refusal belongs.
 
+## Edit previews
+
+`grail fmt --json FILE` previews layout edits without writing. A version 1 `start` is followed
+by an `edit` per changed file and a `terminal` with `status` and (on success) `changed`.
+Each `edit` replaces `[start,end)` in the original file with `text`. Apply only after a successful
+terminal, and only to the same unchanged bytes identified by `source` (digest below).
+With `--check`, pending edits also make the exit status nonzero. Neither flag writes.
+
 ## Error codes
 
 `grail check --json FILE` and `grail build --json FILE` produce version 1 JSON Lines: a `start`
