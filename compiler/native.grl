@@ -17820,7 +17820,7 @@ fn emit_vtables<a>(c: &a mut C) {
                 if framed(&mut c, concrete) {
                     receiver = ":\nleaq 16(%rdi),%rdi\n";
                 }
-                if (c.backend != 0) && (c.target == 0) {
+                if c.target == 0 {
                     push_bytes(&mut thunks, receiver);
                     push_bytes(&mut thunks, "leaq ");
                     push_bytes(&mut thunks, target);
@@ -74458,7 +74458,9 @@ pub fn source_digest<a>(data: &a [u8]) -> u8[] {
 // views, encodes typed C-compatible enums (dkind 7) and distinct newtypes (dkind 6, kind 39), and
 // carries interface type parameters/defaults, implementation type arguments and projection arguments.
 // Format 17 adds the deterministic obligation and the inferred replay-safety fact.
-const IFACE_VERSION: u64 = 17;
+// The 0.6 hotfix line: interfaces carry methods in declaration order, the vtable slot order. Its
+// own number, distinct from main's formats, so no compiler reads another line's files.
+const IFACE_VERSION: u64 = 117;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -76037,6 +76039,32 @@ fn iface_written_methods<a, b>(c: &a mut C, key: u64, m: &b [u8]) -> u64[] {
     }
     return mine;
 }
+// The positions in `methods` (the interface's `.interface_` functions) in slot order: the interface's
+// own method list first, as declared, then anything else in that module by name.
+fn iface_method_order<a, b, d>(c: &a mut C, index: u64, methods: &b u64[], names: &d u8[][]) -> u64[] {
+    mut out := u64[];
+    declared := copy_numbers(&c.interfaces[index].methods);
+    for i in declared.len() {
+        for j in methods.len() {
+            if methods[j] == declared[i] {
+                out.push(j);
+            }
+        }
+    }
+    sorted := iface_sorted(&names);
+    for k in sorted.len() {
+        mut listed := false;
+        for i in declared.len() {
+            if methods[sorted[k]] == declared[i] {
+                listed = true;
+            }
+        }
+        if !listed {
+            out.push(sorted[k]);
+        }
+    }
+    return out;
+}
 fn iface_items<a>(c: &a mut C, m: &a [u8]) -> IItem[] {
     mut items := IItem[];
     decls := iface_decl_ids(&mut c, m);
@@ -76340,7 +76368,10 @@ fn iface_items<a>(c: &a mut C, m: &a [u8]) -> IItem[] {
         owner_module := private_module(".interface_", index + 1);
         methods := iface_func_ids(&mut c, owner_module);
         mnames := iface_names_of_funcs(&mut c, &methods);
-        morder := iface_sorted(&mnames);
+        // Declaration order, never sorted: the order a reader rebuilds `methods` in is the vtable's
+        // slot order (dyn_methods), and the module that declares the interface dispatches by its own
+        // declaration order. A reader that sorted them called the wrong method through `&dyn`.
+        morder := iface_method_order(&mut c, index, &methods, &mnames);
         for j in morder.len() {
             method := methods[morder[j]];
             mut mdeps := u64[];

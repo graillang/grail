@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fix (wrong method through `dyn`):** an interface method called through `&dyn` could run another method when the interface was declared in one module and implemented or called in another and its methods were not in alphabetical order (per-module, cached and `--release` builds; `--whole-program` was correct). Interfaces now carry methods in declaration order, which is the vtable slot order; regenerate `.iface` files (hotfix format 117). A boxed `dyn` built by native per-module code now links when another module implements the method.
+
 - **Checked release:** Linux main-stack overflow reports the entering function’s first statement as a source location, without walking the exhausted stack.
 
 - **RV64 release:** ThinLTO now preserves RV64IMAFD and the LP64D hard-float calling convention, including links to C objects.
