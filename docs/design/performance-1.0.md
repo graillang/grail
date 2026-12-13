@@ -27,6 +27,7 @@ check.
 | Fold constant expressions over named constants | `(x + (K - 1)) / K` and `(x & MASK) + (N - 1) / K`, 5 M calls | 150 M → 130 M (−13%) | 31.3 M → 31.3 M (LLVM folded it already) | 15.7 → 15.3 ms / 2.3 → 2.3 ms |
 | Scratch registers for temporaries, fields addressed from `self` (dev only) | 5 M `compress` calls of a 4-word SipRound state, round as a `&mut self` method | 980 M → 610 M (−38%) | 95 M (unchanged: LLVM) | 231 → 111 ms (median of 15 interleaved runs, loaded host) |
 | (control) the same round written out in one function with locals | `lib/hash`'s hand-inlined style | 535 M → 435 M (−19%) | 95 M | 105 → 84 ms (same) |
+| Division by a constant without `divq` (dev only) | 2 M digit sums (`n % 10`, `n / 10`) plus `i % 1000`, `bench/micro/const_div.grl` | 376 M → 493 M (more, cheaper instructions) | 297 M (unchanged: LLVM) | 74 → 37 ms / 22 ms |
 
 The idiomatic `checked_*` chain is now *cheaper* than the manual guard it was measured against in
 both profiles: the guard compares against a precomputed limit and then repeats the check `*` and `+`
@@ -104,6 +105,27 @@ movq %rax,8(%rbx)
 The method form is still 1.40× the hand-inlined one in development builds (it was 1.83×): `round` is
 a call (its body is past the inliner's budget) and each statement reloads the fields it reads.
 Release builds are identical for both.
+
+### Division by a constant in development builds
+
+`n / 10` and `n % 1000` compiled to `divq` in development builds: one instruction, but 26 to 40-odd
+cycles of latency, and the digit loop of every number formatter is a chain of them. The optimizer
+now rewrites `divq` by a constant held in `%rcx` (`const_divs`) as Granlund and Montgomery's
+multiply-high: `q = (n * m) >> (64 + s)` with `m = ceil(2^(64+s) / d)` for the smallest `s` whose
+error `m*d - 2^(64+s)` is at most `2^s`, which makes the quotient exact for every 64-bit `n`. An even
+divisor with no such `m` (100, 1000, 3600) shifts its trailing zero bits out of both operands first,
+which relaxes the bound to `2^(s+t)`; the divisors left (7, 7919) take the round-up form, a
+multiply-high, a subtract, an add and two shifts. A power of two is a shift and a mask. The
+remainder `n - q*d` is computed only when it is read.
+
+```
+movabsq $-3689348814741910323,%rdx; mulq %rdx; movq %rdx,%rax; shrq $3,%rax   # n / 10
+```
+
+The digit-sum loop runs more instructions than before (one `divq` becomes four to eight) and in half
+the time. Every expansion was checked against Python's integer division on 2,600 generated
+quotient/remainder pairs covering each form, the corpus case `const-divisor-multiply-high` pins the
+four forms and that no `divq` is left, and a divisor of 19 digits or more (rare) still divides.
 
 ### What checked arithmetic costs in release builds (backlog 6)
 

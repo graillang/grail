@@ -2299,6 +2299,10 @@ fn emit_line<a, b>(o: &a mut ir::Body, s: &b [u8], i: u64) {
         desc_expansion(&mut o, i);
         return;
     }
+    if op == 125 {
+        udiv_const_expansion(&mut o, i);
+        return;
+    }
     // xmm_late: `movss %xmmN,(%D,%rsi,4)`, D in operand 1.
     if op == 124 {
         app(&mut o.out, "movss ");
@@ -3066,6 +3070,7 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
     retarget(&mut o, s, last);
     offset_loads(&mut o, s, last);
     const_muls(&mut o, s, last);
+    const_divs(&mut o, s, last);
     array_regs(&mut o, s, last);
     dead_defs(&mut o, s, first, last);
     xmm_loads(&mut o, s, last);
@@ -7762,6 +7767,206 @@ fn fold_bases<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) -> bool {
         }
     }
     changed
+}
+// `xorq %rdx,%rdx; divq %rcx` with a constant divisor in %rcx (`n / 1000`, `n % 10`): no `divq`,
+// which takes tens of cycles. A power of two is a shift and a mask. Any other divisor d is a
+// multiply-high by m and a shift (Granlund and Montgomery): m = ceil(2^(64+s) / d') for the
+// smallest s whose error m*d' - 2^(64+s) is at most 2^(s+t), where d' is d with t trailing zero
+// bits shifted out of both operands first (t = 0 is tried first; the bound makes the quotient exact
+// for every dividend below 2^(64-t)). A divisor no such m fits in 64 bits for (7, 7919) takes the
+// round-up form: multiply-high, subtract, shift, add, shift. The remainder `n - q*d` is computed
+// only when %rdx is read after. Op 125, d in v0, v1 bit 0 for the remainder and bit 1 when %rcx
+// must hold d again after; expanded by emit_line. It reads %rax and writes %rax, %rcx and %rdx.
+fn const_divs<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) {
+    // Labels a live jump reaches; the others (a check folded away left its label) are no boundary.
+    mut entered := u64[0; last + 1];
+    for i in last {
+        if (o.del[i] == 0) && (o.tr[i] == 0) && ir::is_jump(o.op[i]) && (o.op[i] != 15) && !jump_to_next(&o, i, last) {
+            t := jump_target(&o, i);
+            if t < last {
+                ir::put(&mut entered, t, 1);
+            } else {
+                return;
+            }
+        }
+    }
+    for d in last {
+        if (o.del[d] != 0) || (o.op[d] != 13) || (o.k0[d] != 1) || (o.v0[d] != 1) {
+            continue;
+        }
+        // The zeroing of %rdx right before it.
+        mut x := d;
+        mut found := false;
+        while 0 < x {
+            x -= 1;
+            if (o.del[x] == 0) && (o.op[x] != 101) {
+                found = (o.op[x] == 10) && (o.k0[x] == 1) && (o.v0[x] == 2) && (o.k1[x] == 1) && (o.v1[x] == 2);
+                break;
+            }
+        }
+        if !found {
+            continue;
+        }
+        // The constant in %rcx: its last definition in the straight run before.
+        mut k := x;
+        mut value := 0;
+        mut steps := 0;
+        while (0 < k) && (steps < 12) {
+            k -= 1;
+            if (o.del[k] != 0) || (o.op[k] == 101) {
+                continue;
+            }
+            steps += 1;
+            kop := o.op[k];
+            if (kop == 100) && (entered[k] == 0) {
+                continue;
+            }
+            if (kop == 100) || (kop == 0) || ir::is_jump(kop) || (39 < kop) {
+                break;
+            }
+            if ((ir::writes(&o, k) >> 1) & 1) != 0 {
+                if ((kop == 1) || (kop == 2)) && (o.k0[k] == 3) && (o.k1[k] == 1) && (o.v1[k] == 1) {
+                    value = imm_value(&o, s, k);
+                }
+                break;
+            }
+        }
+        // imm_value is the constant plus one: divisors 0 and 1 are left alone.
+        if value < 3 {
+            continue;
+        }
+        mut flags := 0;
+        if !dead_after(&o, d, 2, 4) {
+            flags = 1;
+        }
+        if !dead_after(&o, d, 1, 4) {
+            flags = flags | 2;
+        }
+        ir::put(&mut o.op, d, 125);
+        set_operand(&mut o, d, 0, 0, value - 1);
+        set_operand(&mut o, d, 1, 0, flags);
+        kill(&mut o, x);
+    }
+}
+// floor(hi * 2^64 / d) and the remainder, for hi < d: long division one bit at a time.
+fn div_wide(hi: u64, d: u64) -> (u64, u64) {
+    mut q: u64 = 0;
+    mut r := hi;
+    for b in 64 {
+        // r < d, but 2r may not fit: note the bit shifted out before doubling.
+        top := r >> 63;
+        r = r.wrap_add(r);
+        q = q.wrap_add(q);
+        if (top != 0) || (r >= d) {
+            r = r.wrap_sub(d);
+            q += 1;
+        }
+    }
+    (q, r)
+}
+// The expansion of op 125 (const_divs): %rax divided by the constant v0.
+fn udiv_const_expansion<a>(o: &a mut ir::Body, i: u64) {
+    d := o.v0[i];
+    rem := (o.v1[i] & 1) != 0;
+    restore := (o.v1[i] & 2) != 0;
+    if (d & (d - 1)) == 0 {
+        mut k := 0;
+        while (1 << k) < d {
+            k += 1;
+        }
+        if rem {
+            app(&mut o.out, "movabsq $");
+            out_number(&mut o, d - 1);
+            app(&mut o.out, ",%rdx\nandq %rax,%rdx\n");
+        }
+        app(&mut o.out, "shrq $");
+        out_number(&mut o, k);
+        app(&mut o.out, ",%rax\n");
+        return;
+    }
+    mut zeros := 0;
+    while ((d >> zeros) & 1) == 0 {
+        zeros += 1;
+    }
+    // The multiplier m, the pre-shift t and the post-shift of the multiply-high form, if one fits.
+    mut fits := false;
+    mut m: u64 = 0;
+    mut t := 0;
+    mut post := 0;
+    mut pass := 0;
+    while !fits && (pass < 2) && ((pass == 0) || (zeros != 0)) {
+        if pass == 1 {
+            t = zeros;
+        }
+        dd := d >> t;
+        mut sh := 0;
+        while !fits && ((1 << sh) < dd) {
+            qr := div_wide(1 << sh, dd);
+            if (qr.1 == 0) || (qr.0 < u64::MAX) {
+                mut err := 0;
+                mut mm := qr.0;
+                if qr.1 != 0 {
+                    err = dd - qr.1;
+                    mm += 1;
+                }
+                if (63 <= sh + t) || (err <= (1 << (sh + t))) {
+                    fits = true;
+                    m = mm;
+                    post = sh;
+                }
+            }
+            sh += 1;
+        }
+        pass += 1;
+    }
+    if rem || !fits {
+        app(&mut o.out, "movq %rax,%rcx\n");
+    }
+    if fits {
+        if t != 0 {
+            app(&mut o.out, "shrq $");
+            out_number(&mut o, t);
+            app(&mut o.out, ",%rax\n");
+        }
+        app(&mut o.out, "movabsq $");
+        out_number(&mut o, m);
+        app(&mut o.out, ",%rdx\nmulq %rdx\nmovq %rdx,%rax\n");
+        if post != 0 {
+            app(&mut o.out, "shrq $");
+            out_number(&mut o, post);
+            app(&mut o.out, ",%rax\n");
+        }
+    } else {
+        // l = ceil(log2 d) and m = floor(2^64 * (2^l - d) / d) + 1, which fits in 64 bits.
+        mut l := 0;
+        while (l < 64) && ((1 << l) < d) {
+            l += 1;
+        }
+        mut hi := 0;
+        if l < 64 {
+            hi = (1 << l) - d;
+        } else {
+            hi = 0.wrap_sub(d);
+        }
+        app(&mut o.out, "movabsq $");
+        out_number(&mut o, div_wide(hi, d).0.wrap_add(1));
+        app(&mut o.out, ",%rdx\nmulq %rdx\nmovq %rcx,%rax\nsubq %rdx,%rax\nshrq $1,%rax\naddq %rdx,%rax\n");
+        if 1 < l {
+            app(&mut o.out, "shrq $");
+            out_number(&mut o, l - 1);
+            app(&mut o.out, ",%rax\n");
+        }
+    }
+    if rem {
+        app(&mut o.out, "movabsq $");
+        out_number(&mut o, d);
+        app(&mut o.out, ",%rdx\nimulq %rax,%rdx\nsubq %rdx,%rcx\nmovq %rcx,%rdx\n");
+    }
+    if (rem || !fits) && restore {
+        app(&mut o.out, "movabsq $");
+        out_number(&mut o, d);
+        app(&mut o.out, ",%rcx\n");
+    }
 }
 fn all_regs_mask() -> u64 {
     return 65535;
