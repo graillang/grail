@@ -57,6 +57,39 @@ pub fn recover_with<T, C, R: Owned>(m: &Mutex<T>, ctx: C, f: FnMut((&mut T), C) 
     m.recover_with(ctx, f)
 }
 
+// Two locks taken together: always in one order, by address, so two tasks that each lock the same
+// pair through lock_all cannot deadlock however they name it. `f` gets both payloads, and both
+// locks are released after it. The same mutex twice fails the caller. Like lock_with's, the waits
+// are not cancellable, and a poisoned mutex fails the caller.
+pub fn lock_all<A, B, C, R: Owned>(
+    first: &Mutex<A>,
+    second: &Mutex<B>,
+    ctx: C,
+    f: FnMut((&mut A), (&mut B), C) -> R
+) -> R {
+    mut call := f;
+    x := block<A>(first);
+    y := block<B>(second);
+    if x == y {
+        task_fail("lock_all: the same mutex twice");
+    }
+    unsafe {
+        if x < y {
+            host::mutex_lock(x);
+            host::mutex_lock(y);
+        } else {
+            host::mutex_lock(y);
+            host::mutex_lock(x);
+        }
+    }
+    r := call(payload<A>(first, x), payload<B>(second, y), ctx);
+    unsafe {
+        host::mutex_unlock(x);
+        host::mutex_unlock(y);
+    }
+    r
+}
+
 pub fn is_poisoned<T>(m: &Mutex<T>) -> bool {
     m.is_poisoned()
 }

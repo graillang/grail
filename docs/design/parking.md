@@ -134,6 +134,7 @@ What the waiter sees:
 | type | blocks on | failure while holding | Send / Share |
 |---|---|---|---|
 | `Mutex<T>` (builtin) | lock | released, poisoned | as before |
+| `sync::lock_all(&a, &b, ctx, f)` | both locks, taken in address order | both released, poisoned | - |
 | `RwLock<T>` | read / write, writer-preferring | writer: released, poisoned; reader: released | `unsafe struct ...: transferable, shareable` - each type argument must classify too, so Share needs `T: Share` |
 | `Condition` | `wait_with(&m, ctx, ready, then)` | (holds the mutex only inside `then`) | transferable, shareable |
 | `Latch`, `Barrier` | until zero / until a round completes (one leader) | - | transferable, shareable |

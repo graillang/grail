@@ -24844,5 +24844,18 @@
       "GRAIL_TEST_SCHED_SEED": "1"
     },
     "stdout": "200 200 50\n"
+  },
+  {
+    "name": "sync-lock-all-opposite-orders",
+    "note": "sync::lock_all takes two mutexes in address order whatever the argument order: eight tasks moving value both ways between two accounts finish and conserve the total; the same mutex twice fails the caller.",
+    "source": "use sync;\nuse host;\n// sync::lock_all takes both locks in one order whatever the argument order, so tasks moving money\n// both ways between two accounts never deadlock, and the total is conserved. The same mutex twice\n// fails the caller.\nstruct Bank { a: Mutex<u64>, b: Mutex<u64> }\nfn move_one<x, y>(from: &x mut u64, to: &y mut u64, n: u64) -> u64 {\n    if from.* >= n {\n        from.* -= n;\n        to.* += n;\n    }\n    return from.* + to.*;\n}\nfn read<a>(v: &a mut u64, k: u64) -> u64 {\n    return v.*;\n}\nfn forth(n: u64, bank: &Bank) -> u64 {\n    for i in 20000 {\n        sync::lock_all(&bank.a, &bank.b, 1, move_one);\n    }\n    return 0;\n}\nfn back(n: u64, bank: &Bank) -> u64 {\n    for i in 20000 {\n        sync::lock_all(&bank.b, &bank.a, 1, move_one);\n    }\n    return 0;\n}\nfn twice(n: u64, bank: &Bank) -> u64 {\n    return sync::lock_all(&bank.a, &bank.a, 1, move_one);\n}\nfn body<s>(sc: &s Scope<(&Bank)>, bank: &Bank) -> u64 {\n    mut all := Task<u64>[];\n    for i in 4 {\n        all.push(sc.spawn(i, forth));\n        all.push(sc.spawn(i, back));\n    }\n    while let Some(t) = all.pop() {\n        t.join();\n    }\n    match sc.spawn(0, twice).try_join() {\n        TaskFailure(e) => { println(e.message); },\n        u64(v) => { println(v); }\n    }\n    return bank.a.lock_with(0, read) + bank.b.lock_with(0, read);\n}\nfn main() {\n    bank := Bank { a: Mutex::new(500), b: Mutex::new(500) };\n    println(task_scope(&bank, body));\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "stdout": "lock_all: the same mutex twice\n1000\n",
+    "stderr": [
+      "note: "
+    ]
   }
 ]

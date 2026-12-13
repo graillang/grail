@@ -120,7 +120,9 @@ In the `concurrency` example above, four tasks each increment an `Atomic` counte
 `lock_with(context, callback)`, which gives the callback
 exclusive access to the payload only while the lock is held. The compiler rejects callbacks that
 try to return or stash a reference to the guarded value, so the lock cannot be bypassed later.
-Waiting threads sleep in the kernel (futex) instead of spinning.
+Waiting threads sleep in the kernel (futex) instead of spinning. To hold two locks at once, take them together with
+`sync::lock_all(&a, &b, context, callback)`: it locks them in one order (by address) whatever
+order they are named in, so two tasks locking the same pair cannot deadlock each other.
 
 ### Atomics and memory orderings
 

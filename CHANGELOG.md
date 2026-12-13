@@ -117,6 +117,8 @@
 
 - **C records:** `@c struct` fields may declare defaults (`reserved: u32 = 0`) for `..` construction. The C layout is unchanged.
 
+- **`sync::lock_all`:** takes two mutexes together in address order, whatever order they are named in, and runs a callback with both payloads, so tasks locking the same pair cannot deadlock. [Concurrency](book/chapters/concurrency.md)
+
 - **Scope deadlines:** `task_scope(context, body, ms)` gives a scope a deadline: once it passes, every wait of its tasks answers `TimedOut`, and a nested scope keeps the earlier of its own deadline and its parents'. [Concurrency](book/chapters/concurrency.md)
 
 - **Breaking: waits answer cancellation.** A task's waits return `time::WaitError` (`Cancelled`, `TimedOut`) instead of ending the task, so a cancelled task drops its values and releases its locks instead of discarding its stack and poisoning them. `time::sleep_ms`, `thread::sleep_until`, `Latch.wait`, `Barrier.wait`, `Semaphore.acquire_with`, `Condition.wait_with`, `Once.get_or_init` and a channel's `send` and `recv` return `WaitError!R`; once a scope is cancelled every later wait in it answers at once. `time::try_sleep_ms` is removed: `sleep_ms` answers. `task::shield(ms, ctx, f)` runs cleanup whose waits ignore the cancellation and time out after `ms`. [Concurrency](book/chapters/concurrency.md)
