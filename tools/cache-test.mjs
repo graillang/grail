@@ -14,8 +14,7 @@
 //                    re-digested, manifest rewritten) misses the module that reads it, and only it;
 //  (f) corruption  - a corrupted store entry is a miss and a rebuild, never a wrong binary, and the
 //                    entry is repaired instead of missing forever;
-//  (o) comptime    - a compile-time value reruns its probe when a body it reached changes, and only
-//                    then;
+//  (o) comptime    - values change after reached edits without any native probe links;
 //  (q) staging     - a build never stages into a directory another build holds: staging names come
 //                    from the shared monotonic clock, so two builds on one store meet on the same name,
 //                    and a shared directory once filed one build's record text as another's object.
@@ -1359,10 +1358,8 @@ const llvmParts = proveLlvmParts();
 const pruning = provePruning();
 const modules = proveModules();
 const editCost = proveEditCost(flags.includes('--big') ? 2000 : 400);
-// (o) compile-time values (docs/design/comptime-speed.md, R3): a value is cached with what its
-// computation read - the bodies the probe reached, the non-function declarations, the other values -
-// so an edit elsewhere runs no probe, and an edit to a body the value reached runs exactly one. The
-// probes are counted by the link each one makes (GRAIL_CC), in a project of its own.
+// (o) Both cold and changed computations must use the interpreter. Count accidental
+// probe links independently of checking the results after a reachable body edit.
 function proveComptimeValues() {
   const dir = join(work, 'comptime');
   rmSync(dir, { recursive: true, force: true });
@@ -1400,22 +1397,19 @@ fn main() -> u64 {
   };
   const cold = step(source(1, ''));
   assert.equal(cold.out, '45\n7\n');
-  assert.equal(cold.probes, 1, 'a cold build computes every value in one probe');
+  assert.equal(cold.probes, 0, 'a cold build interprets every value');
   const warm = step(source(1, ''));
   assert.equal(warm.probes, 0, 'an unchanged build runs no probe');
   const elsewhere = step(source(1, 'fn unrelated() -> u64 {\n    return 1;\n}\n'));
   assert.equal(elsewhere.probes, 0, 'an edit no value reached runs no probe');
   const reached = step(source(2, 'fn unrelated() -> u64 {\n    return 1;\n}\n'));
   assert.equal(reached.out, '90\n7\n');
-  assert.equal(reached.probes, 1, 'an edit to a body a value reached runs the probe again');
+  assert.equal(reached.probes, 0, 'changed code is interpreted too');
   const again = step(source(2, 'fn unrelated() -> u64 {\n    return 2;\n}\n'));
   assert.equal(again.probes, 0, 'and after it, an edit elsewhere runs none');
   return { cold, warm, elsewhere, reached, again };
 }
-// (n) a check needs no C toolchain (docs/design/comptime-speed.md): a run-tier value under
-// `grail check` is computed by a probe the compiler assembles itself and links with the build's
-// linker, so a `cc` that fails cannot matter; and check and build give the same verdict for a value
-// that fails.
+// (n) A check needs no C toolchain, and check and build must diagnose the same failure.
 function proveCheckNeedsNoCc() {
   const dir = join(work, 'nocc');
   rmSync(dir, { recursive: true, force: true });
@@ -1437,7 +1431,7 @@ function proveCheckNeedsNoCc() {
   });
   assert.equal(verdicts[0].status, 1, 'check accepted a value that fails');
   assert.deepEqual(verdicts[0], verdicts[1], 'check and build disagree on a value that fails');
-  assert.ok(verdicts[0].said.includes('compile-time value `main::LIMIT`'), verdicts[0].said);
+  assert.ok(verdicts[0].said.includes('compile-time value does not fit in `u8`'), verdicts[0].said);
   return verdicts[0].said.split('\n').length;
 }
 const comptimeValues = proveComptimeValues();

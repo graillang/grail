@@ -33,8 +33,18 @@ is `@`.
 
 Constant expressions use literals, other constants, `size_of`, `align_of`, `target.os`,
 `target.arch` and `target.pointer_bits`, with the usual operators; arithmetic is checked, so an
-overflow is a compile error rather than a wrapped value. Calling a function at compile time comes with the next stage of the design
-(`docs/design/comptime.md`).
+overflow is a compile error rather than a wrapped value.
+
+## Function calls
+
+`N := count(10);`, `static T: u64[] = @table();` and `@count(10)` use the same bounded
+interpreter in `check` and builds. It evaluates direct calls with the requested target's facts.
+It supports checked arithmetic, branches, local variables, loops, recursion, and constructing
+records and vectors. A cycle among module values is an error even when no function reads them.
+
+There is no native execution fallback. Console output is an error (E6113), including in a helper.
+Host calls, unsafe code and unknown calls through function values are outside the checked subset
+(E6191). A computation that exhausts its budget also fails compilation rather than running later.
 
 ## Value parameters
 

@@ -1,5 +1,7 @@
 # Compile-time evaluation at build speed
 
+> Historical proposal, superseded by [the in-process interpreter](comptime.md). Native probes and fallback have been removed.
+
 Status: **proposal** (2026-11-16), branch `gaps12-statics-impl`. Nothing is built. Target, from the
 director: 100 run-tier values in a module within one second of extra compile time on this machine,
 and a warm rebuild that runs no probe.

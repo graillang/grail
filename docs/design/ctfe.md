@@ -1,5 +1,7 @@
 # Compile-time evaluation in the compiler (CTFE)
 
+> Historical proposal, superseded by [the in-process interpreter](comptime.md). Native probes and fallback have been removed.
+
 Status: **design, not built** (2026-11-17). The long-term replacement for run-tier probes where a
 probe is the wrong tool: `grail check`, and statics in the compiler's own sources.
 

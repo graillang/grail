@@ -361,21 +361,6 @@ struct Constant {
     value: u64,
     text: u8[]
 }
-// A run-tier value of the program: a module binding `NAME := f(...);` or a static `@f(...)`. Every
-// probe defines a wrapper for each (ct_probe_wrappers), so code the probe compiles reads a value by
-// calling its initialiser instead of starting another probe (docs/design/comptime-speed.md, R1).
-// A value the build's batch probe computed (ct_batch), looked up by run_tier before it starts a probe.
-struct CtDone {
-    key: u8[],
-    res: CTRes
-}
-struct CtCall {
-    module: u8[],
-    name: u8[],
-    // The call's source text, unqualified, as written.
-    text: u8[],
-    is_static: u64
-}
 // A module static (docs/design/module-values.md): one object at one address, in the declaring
 // module's object. Stage 1 is the baked tier only - the value is computed while compiling (a
 // constant expression or `@f(...)`) and emitted as read-only data, so a read is an address and
@@ -395,9 +380,7 @@ struct Static {
     init_at: u64,
     // 0 not evaluated, 1 being evaluated, 2 evaluated (static_resolve).
     state: u64,
-    // The evaluated initialiser: `ready` is 0 only inside the probe computing this static; `value`
-    // is a scalar's word or a run-tier table's element count, `text` its bytes or printed form.
-    ready: u64,
+    // A scalar word or element count, and frozen data in declaration order.
     value: u64,
     text: u8[],
     // What the prover may know of an imported static (from its interface): 0 nothing, 1 the value of
@@ -825,8 +808,6 @@ struct C {
     closure_prev: u64[],
     import_slots: u64[],
     import_keys: u64[],
-    ct_done_slots: u64[],
-    ct_done_keys: u64[],
     ty_slots: u64[],
     ty_keys: u64[],
     // What type_caps and contains_borrow remember, per type id (see type_walk_stamp).
@@ -912,8 +893,6 @@ struct C {
     // Slots holding the address of array storage nothing is bound to yet (a literal's, a copy's).
     array_fresh: u64[],
     // site_pos's position cache (file, byte offset, line, column).
-    // `--comptime-probe`: this compile builds the probe program for a compile-time call (C3).
-    probe_mode: u64,
     // `@for f in fields(T)` bindings in scope, innermost last: name, decl, field index.
     ct_loop_names: u8[][],
     ct_loop_decls: u64[],
@@ -960,24 +939,13 @@ struct C {
     inherent_types: u64[],
     constants: Constant[],
     statics: Static[],
-    ct_calls: CtCall[],
-    ct_done: CtDone[],
+    ct: CtMachine,
     // A constant whose expression names one declared later in its file (`const A: u64 = B * 2;`
     // above `const B`): its `const` token and whether it was `pub`, folded once the file's names are
     // in (constants_deferred). `const_replay` marks the fold of one of them.
     const_later: u64[],
     const_later_public: u64[],
     const_replay: u64,
-    // R4 (comptime-speed.md): in a probe compile, the functions the probe reaches by name, as
-    // (file, position) pairs; a body outside them is not compiled. 0 in r4_on: compile everything.
-    r4_on: u64,
-    r4_keep: u64[],
-    // The module-binding guards a probe compile has defined (static_probe_init).
-    ct_guards: u8[][],
-    // Where the batch probe writes the bodies each value reached (ct_write_deps), or empty.
-    ct_deps_path: u8[],
-    // Where a static read parks the result of a call it makes only for its effect.
-    static_scratch: u64,
     impl_params: ImplParams[],
     receiver: u64,
     // The receiver type of the call being compiled, or NO_TYPE before it is prepared: id 0 is u64,
@@ -1860,14 +1828,6 @@ fn find_closure_by_decl<a>(c: &a mut C, decl: u64) -> u64 {
         return c.closure_by_decl[decl];
     }
     return 0;
-}
-fn ct_done_index_sync<a>(c: &a mut C) {
-    while c.ct_done_keys.len() < c.ct_done.len() {
-        i := c.ct_done_keys.len();
-        key := name_key("", c.ct_done[i].key);
-        index_add(&mut c.ct_done_slots, &mut c.ct_done_keys, key);
-    }
-    return;
 }
 fn find_reexport_direct<a, b, d>(c: &a C, module: &b [u8], name: &d [u8]) -> u64 {
     if c.reexport_slots.len() == 0 {
@@ -10522,12 +10482,6 @@ fn diag_record<a, b, d, e>(c: &a mut C, path: &b [u8], here: DiagPos, span: u64,
 // outside any body - a declaration, a signature - ends the compile, since what follows it would
 // mostly be consequences of it.
 fn next_error<a, b>(c: &a mut C, key: &b [u8]) {
-    // A compile-time probe reports its first error and stops: the outer compile says which call did
-    // not compile. Re-running a probe to find its next error re-ran every probe beneath it, so a
-    // failure deep in a chain multiplied through every level (docs/design/comptime-speed.md).
-    if c.probe_mode != 0 {
-        return;
-    }
     // The cap is on runs, not on printed diagnostics: a chain that makes no progress still ends.
     attempts := c.skip_bodies.len() / 2 + 1;
     if (c.body_pos == 0) || (20 <= attempts) {
@@ -14515,11 +14469,6 @@ fn pv_strict_fail<a, b>(c: &a mut C, pred: Pred, pos: u64, need: &b [u8]) {
     return;
 }
 fn pv_strict_fail_why<a, b, d>(c: &a mut C, pred: Pred, pos: u64, need: &b [u8], why: &d [u8]) {
-    // In a probe a static's value is not known while compiling (it is computed by the probe), so a
-    // proof that needed it is missing there; the check stays, which is all the probe needs.
-    if c.probe_mode != 0 {
-        return;
-    }
     text := pred_text(&mut c, pred);
     mut facts := Atom[];
     pv_ir_read(&mut c, &mut facts);
@@ -19733,9 +19682,6 @@ fn require_visible_level<a, b, d>(c: &a mut C, home: &b [u8], name: &d [u8], lev
         return;
     }
     here := module_copy(&mut c);
-    if (c.probe_mode != 0) && same(here, "grail_probe") {
-        return;
-    }
     if (level == 2) && same_crate(&c, here, home) {
         return;
     }
@@ -25955,14 +25901,7 @@ fn fn_surface_now<a>(c: &a mut C) -> u8[] {
 // The option vector as the driver spelled it: every argument except the output path (which reaches
 // no emitted byte) and this layer's own directory. Hashing the words means a flag added later is in
 // every unit's key by construction - the same argument `build_argv` rests on at the module level.
-// With `value` set it is a compile-time value's view of them (ct_value_id): a value is the same
-// whether the build files units or not and in every re-run that reports the next error, so the
-// store's options and the internal re-run ones are not in it, and the compiler is always named by
-// its file (a value entry filed by a build with the store is the one a build without it reads).
-// The entry a build finds decides whether the call runs a probe, and a whole-program probe reports
-// the program's errors itself: a key that differed between the two would make their diagnostics
-// differ.
-fn fn_flags_now<a>(c: &a mut C, value: u64) -> u8[] {
+fn fn_flags_now<a>(c: &a mut C) -> u8[] {
     mut out := u8[];
     argc := host::argc();
     mut i := 0;
@@ -25986,12 +25925,6 @@ fn fn_flags_now<a>(c: &a mut C, value: u64) -> u8[] {
             if same(prev, "--fn-cache") || same(prev, "--fn-cache-id") || same(prev, "--object") {
                 skip = 1;
             }
-            if (value != 0) && (same(prev, "--fn-pack") || same(prev, "--skip-body") || same(prev, "--reported") || same(prev, "--diagnostics-json")) {
-                skip = 1;
-            }
-        }
-        if (value != 0) && (same(w, "--fn-pack") || same(w, "--skip-body") || same(w, "--reported") || same(w, "--diagnostics-json")) {
-            skip = 1;
         }
         if skip == 0 {
             iface_ws(&mut out, w);
@@ -26003,7 +25936,7 @@ fn fn_flags_now<a>(c: &a mut C, value: u64) -> u8[] {
     // and replaying a previous compiler's would be exactly the stale splice this cache must not do.
     // With `--fn-cache-id` the driver has named the compiler by its content, and a binary renamed
     // into place again (same bytes, new time) is the same compiler.
-    if (c.fn_id.len() != 0) && (value == 0) {
+    if c.fn_id.len() != 0 {
         return fncache::hash(out);
     }
     exe := host::exe_path();
@@ -26256,7 +26189,6 @@ fn par_clone_statics<a>(src: &a Static[]) -> Static[] {
                 imported: st.imported,
                 init_at: st.init_at,
                 state: st.state,
-                ready: st.ready,
                 value: st.value,
                 text: st.text.copy(),
                 fact_kind: st.fact_kind,
@@ -26271,22 +26203,6 @@ fn par_clone_specs<a>(src: &a Spec[]) -> Spec[] {
     for i in src.len() {
         sp := &src[i];
         out.push(Spec { template: sp.template, args: copy_numbers(&sp.args), first: sp.first, ret: sp.ret, requester: sp.requester.copy() });
-    }
-    return out;
-}
-fn par_clone_ct_calls<a>(src: &a CtCall[]) -> CtCall[] {
-    mut out := CtCall[];
-    for i in src.len() {
-        cc := &src[i];
-        out.push(CtCall { module: cc.module.copy(), name: cc.name.copy(), text: cc.text.copy(), is_static: cc.is_static });
-    }
-    return out;
-}
-fn par_clone_ct_done<a>(src: &a CtDone[]) -> CtDone[] {
-    mut out := CtDone[];
-    for i in src.len() {
-        cd := &src[i];
-        out.push(CtDone { key: cd.key.copy(), res: CTRes { ty: cd.res.ty, value: cd.res.value, text: cd.res.text.copy() } });
     }
     return out;
 }
@@ -26441,8 +26357,6 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         closure_prev: copy_numbers(&s.closure_prev),
         import_slots: vec_borrow(&s.import_slots),
         import_keys: vec_borrow(&s.import_keys),
-        ct_done_slots: copy_numbers(&s.ct_done_slots),
-        ct_done_keys: copy_numbers(&s.ct_done_keys),
         ty_slots: copy_numbers(&s.ty_slots),
         ty_keys: copy_numbers(&s.ty_keys),
         caps_stamp: u64[],
@@ -26494,7 +26408,6 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         array_big: s.array_big,
         array_big_at: s.array_big_at,
         array_fresh: u64[],
-        probe_mode: s.probe_mode,
         ct_loop_names: u8[][],
         ct_loop_decls: u64[],
         ct_loop_index: u64[],
@@ -26518,16 +26431,10 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         inherent_types: copy_numbers(&s.inherent_types),
         constants: par_clone_constants(&s.constants),
         statics: par_clone_statics(&s.statics),
-        ct_calls: par_clone_ct_calls(&s.ct_calls),
-        ct_done: par_clone_ct_done(&s.ct_done),
+        ct: ct_machine(),
         const_later: u64[],
         const_later_public: u64[],
         const_replay: s.const_replay,
-        r4_on: s.r4_on,
-        r4_keep: vec_borrow(&s.r4_keep),
-        ct_guards: copy_names(&s.ct_guards),
-        ct_deps_path: s.ct_deps_path.copy(),
-        static_scratch: s.static_scratch,
         impl_params: vec_borrow(&s.impl_params),
         receiver: s.receiver,
         receiver_ty: s.receiver_ty,
@@ -26966,7 +26873,6 @@ fn par_worker_detach<a>(c: &a mut C) {
     vec_unborrow(&mut c.method_iface);
     vec_unborrow(&mut c.import_slots);
     vec_unborrow(&mut c.import_keys);
-    vec_unborrow(&mut c.r4_keep);
     vec_unborrow(&mut c.impl_params);
     vec_unborrow(&mut c.strict_modules);
     vec_unborrow(&mut c.interfaces);
@@ -27163,7 +27069,7 @@ fn par_start<a>(c: &a mut C, files: u64) {
         i += 1;
     }
     if c.fn_surface.len() == 0 {
-        c.fn_flags = fn_flags_now(&mut c, 0);
+        c.fn_flags = fn_flags_now(&mut c);
         // Every key carries the surface, so it carries its digest: the bytes are every declaration
         // of the run, and copying and hashing them once per body was most of what a unit that
         // missed cost. Empty stays empty - a surface that cannot be spelled makes no units.
@@ -27339,7 +27245,6 @@ fn par_fork<a>(c: &a mut C, file: u64, off: u64, want: u64) -> u64 {
         spec_index_sync(&mut c);
         spec_tpl_sync(&mut c);
         closure_index_sync(&mut c);
-        ct_done_index_sync(&mut c);
         cur_file := c.file;
         cur_slot := par_park_file(&mut c);
         c.par_thr_ro = 1;
@@ -28128,12 +28033,6 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         return;
     }
     if pass == 1 {
-        body_brace(&mut c, position);
-        skip_braces(&mut c);
-        return;
-    }
-    if (pass == 3) && (typecount == 0) && (c.r4_on != 0) && !r4_kept(&c, c.file, position) {
-        // R4: a probe compiles only what its values reach; this body is not one of them.
         body_brace(&mut c, position);
         skip_braces(&mut c);
         return;
@@ -31195,6 +31094,7 @@ fn ct_int<a>(c: &a mut C, v: CVal) -> u64 {
     if (v.ty != 0) && (ty_kind(&mut c, v.ty) == 39) {
         fail(&mut c, "a distinct value has no arithmetic at compile time: unwrap it with `.inner()`");
     }
+    if !integer(&mut c, v.ty) { ct_refuse(&mut c); }
     return v.value;
 }
 // A folded float: its type is the float type and its `value` the binary64 word the language holds
@@ -31337,6 +31237,9 @@ fn ct_int_conversion<a>(name: &a [u8]) -> u64 {
 // prefix operator: `~0x0F.u8()` is `~(0x0F.u8())`.
 fn ct_primary<a>(c: &a mut C) -> CVal {
     mut left := ct_operand(&mut c);
+    if (c.ct.active != 0) && is_type_id(left.ty) {
+        left = ct_project(&mut c, left);
+    }
     while is(&mut c, ".") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, "(") && is_at(&mut c, c.pos + 3, ")")
         && (ct_int_conversion(tok_text(&mut c, c.pos + 1)) != 0) && (left.ty != ct_tag_ty())
         && ((left.ty == 0) || (ty_kind(&mut c, left.ty) != 39)) {
@@ -31348,6 +31251,40 @@ fn ct_primary<a>(c: &a mut C) -> CVal {
 fn ct_operand<a>(c: &a mut C) -> CVal {
     here := c.pos;
     k := kind(&mut c);
+    ct_charge(&mut c, 1);
+    if (k == 3) && (c.ct.active != 0) {
+        bytes := decode_literal(&mut c, here);
+        advance(&mut c);
+        return ct_bytes(&mut c, 3, bytes);
+    }
+    if (k == 64) && is_at(&mut c, here + 1, "embed") {
+        bytes := embed_bytes(&mut c);
+        return ct_bytes(&mut c, 2, bytes);
+    }
+    if (k == 1) && (c.ct.active != 0) {
+        name := tok_text(&mut c, here);
+        idx := ct_local(&mut c, name);
+        if idx != 0 {
+            advance(&mut c);
+            return ct_val(c.ct.locals[idx - 1].value, c.ct.locals[idx - 1].ty);
+        }
+        m := module_copy(&mut c);
+        st := find_static(&mut c, m, name);
+        if st != 0 {
+            i := st - 1;
+            if c.statics[i].state == 1 { ct_cycle(&mut c, name); }
+            static_resolve(&mut c, i);
+            if (c.statics[i].state != 2) || (c.statics[i].imported != 0) { ct_refuse(&mut c); }
+            advance(&mut c);
+            ty := c.statics[i].ty;
+            word := c.statics[i].value;
+            data := c.statics[i].text.copy();
+            return ct_read_data(&mut c, ty, word, data);
+        }
+        if ((next_kind(&mut c) == 91) && (find_constant_direct(&mut c, m, name) == 0)) || ((next_kind(&mut c) == 123) && (find_decl(&mut c, m, name) != 0)) {
+            return ct_construct(&mut c);
+        }
+    }
     bt := bool_type(&mut c);
     if k == 2 {
         t := tok_text(&mut c, here);
@@ -31522,13 +31459,13 @@ fn ct_operand<a>(c: &a mut C) -> CVal {
             return ct_distinct_construct(&mut c, dd - 1);
         }
         if ct_call_ahead(&mut c) {
-            text := ct_take_call_text(&mut c);
-            here_module := module_copy(&mut c);
-            r := run_tier(&mut c, here_module, text, "");
-            if (r.ty == 3) || ((r.ty != 0) && (ct_seq_elem(&mut c, r.ty) != NO_TYPE)) || static_structured(&mut c, r.ty) {
-                fail(&mut c, "a compile-time call in an expression must give an integer or a bool; bind a string or a table with NAME := f();");
+            c.ct.active += 1;
+            result := ct_call(&mut c);
+            c.ct.active -= 1;
+            if (c.ct.active == 0) && !integer(&mut c, result.ty) && !is_bool(&mut c, result.ty) && !is_float(&mut c, result.ty) {
+                fail(&mut c, "bind a string or a table with NAME := f();");
             }
-            return ct_val(r.value, r.ty);
+            return result;
         }
         mut module := module_copy(&mut c);
         mut name := ident(&mut c);
@@ -31831,6 +31768,10 @@ fn ct_expr<a>(c: &a mut C, min: u64) -> CVal {
             advance(&mut c);
         }
         right := ct_expr(&mut c, p);
+        if (is_type_id(left.ty) && ((left.ty == 2) || (left.ty == 3) || (ty_kind(&mut c, left.ty) == 6) || (ty_kind(&mut c, left.ty) == 8)))
+            || (is_type_id(right.ty) && ((right.ty == 2) || (right.ty == 3) || (ty_kind(&mut c, right.ty) == 6) || (ty_kind(&mut c, right.ty) == 8))) {
+            ct_refuse(&mut c);
+        }
         ld := (left.ty != 0) && (left.ty != ct_tag_ty()) && (ty_kind(&mut c, left.ty) == 39);
         rd := (right.ty != 0) && (right.ty != ct_tag_ty()) && (ty_kind(&mut c, right.ty) == 39);
         if ld || rd {
@@ -31975,6 +31916,7 @@ fn ct_expr<a>(c: &a mut C, min: u64) -> CVal {
         }
         if k == 267 {
             r = 1;
+            ct_charge(&mut c, b);
             for i in b {
                 if (a != 0) && (r > 18446744073709551615 / a) {
                     fail(&mut c, "compile-time integer overflow");
@@ -32036,21 +31978,6 @@ fn ct_branch<a>(c: &a mut C, pass: u64, top: u64, take: u64) {
 }
 // `@assert(cond, "message")`: a compile error carrying the message when cond is false.
 fn ct_assert<a>(c: &a mut C) {
-    if c.probe_mode != 0 {
-        // The program's own compile checks its assertions; a probe only computes a value.
-        mut depth := 0;
-        while (kind(&mut c) != 0) && ((depth != 0) || !is(&mut c, ";")) {
-            tk := kind(&mut c);
-            if (tk == 40) || (tk == 91) {
-                depth += 1;
-            } else if ((tk == 41) || (tk == 93)) && (depth != 0) {
-                depth -= 1;
-            }
-            advance(&mut c);
-        }
-        advance(&mut c);
-        return;
-    }
     at := c.pos;
     c.ct_unbound = 0;
     expect(&mut c, "assert");
@@ -32123,12 +32050,6 @@ fn ct_form<a>(c: &a mut C, pass: u64, top: u64) {
     fail(&mut c, "unknown compile-time form: expected @if, @assert or @for here");
     return;
 }
-// ---- the run tier (docs/design/comptime.md, C3) -------------------------------------------------
-// A compile-time form that calls a function is evaluated by running it: the compiler writes a probe
-// program whose `main` prints the call's value, compiles it together with this program's own
-// files (so the call is this program's code, compiled by this compiler), links and runs it with
-// every ambient effect refused, and reads the value back. Results are cached by the digest of the
-// probe and every input file, so an unchanged program never runs a probe twice.
 struct CTRes {
     ty: u64,
     value: u64,
@@ -32199,17 +32120,18 @@ fn resolve_pending<a>(c: &a mut C, i: u64) {
     m := c.constants[i].module.copy();
     n := c.constants[i].name.copy();
     text := c.constants[i].text.copy();
-    mut key := m.copy();
-    push_bytes(&mut key, "::");
-    push_bytes(&mut key, n);
-    pending := host::env("GRAIL_COMPTIME_PENDING");
-    if ct_list_has(pending, key) {
-        mut msg := copy_bytes("constant `");
-        push_bytes(&mut msg, n);
-        push_bytes(&mut msg, "` depends on itself through a compile-time call");
-        fail(&mut c, msg);
+    if c.constants[i].value == 0 {
+        ct_cycle(&mut c, n);
     }
-    r := run_tier(&mut c, m, text, key);
+    file := c.constants[i].file;
+    pos := c.constants[i].value;
+    saved := ct_enter(&mut c, file, pos, m);
+    c.constants[i].value = 0;
+    root := ct_root(&mut c, n);
+    c.ct.roots.push(root);
+    r := ct_freeze(&mut c, NO_TYPE);
+    c.ct.roots.pop()!;
+    ct_leave(&mut c, saved);
     if static_structured(&mut c, r.ty) {
         mut msg := copy_bytes("`");
         push_bytes(&mut msg, n);
@@ -32226,11 +32148,8 @@ fn resolve_pending<a>(c: &a mut C, i: u64) {
     return;
 }
 // Every constant still pending at the end of a compile is evaluated, so its errors are reported and
-// an interface records its value. A probe compile evaluates only what it uses.
+// an interface records its value.
 fn resolve_all_pending<a>(c: &a mut C) {
-    if c.probe_mode != 0 {
-        return;
-    }
     for i in c.constants.len() {
         if c.constants[i].ty == CT_PENDING {
             // Nothing reads this constant, so the parse has moved on to whichever file came last; a
@@ -32255,32 +32174,6 @@ fn resolve_all_pending<a>(c: &a mut C) {
     }
     return;
 }
-// The type a pending constant will have: its call's result type.
-fn ct_pending_type<a>(c: &a mut C, i: u64) -> u64 {
-    text := c.constants[i].text.copy();
-    m := c.constants[i].module.copy();
-    toks := lexer::tokenize(text);
-    if toks.len() == 0 {
-        return NO_TYPE;
-    }
-    mut fmod := m.copy();
-    mut fname := slice_bytes(text, toks[0].start, toks[0].end);
-    if (toks.len() > 2) && (toks[1].kind == 260) {
-        fmod = fname.copy();
-        fname = slice_bytes(text, toks[2].start, toks[2].end);
-    }
-    f := ct_module_names(&mut c, fmod, fname);
-    if f == 0 {
-        // No such function: the constant's type is unknown, not u64 (id 0 is u64, so returning 0
-        // here typed an unresolvable constant as an integer).
-        return NO_TYPE;
-    }
-    ret := c.funcs[f - 1].ret;
-    if is_bool(&mut c, ret) || (ret == 3) || (ct_seq_elem(&mut c, ret) != NO_TYPE) || integer(&mut c, ret) || static_structured(&mut c, ret) {
-        return ret;
-    }
-    return 0;
-}
 // The element type of a vector of integers (bytes count as u8), or the "none" word.
 fn ct_seq_elem<a>(c: &a mut C, ty: u64) -> u64 {
     // A sentinel is not a type to look inside: asking about one is answered "not a sequence", which
@@ -32299,667 +32192,571 @@ fn ct_seq_elem<a>(c: &a mut C, ty: u64) -> u64 {
     }
     return NO_TYPE;
 }
-fn ct_list_has<a, b>(list: &a [u8], item: &b [u8]) -> bool {
-    mut start := 0;
-    mut i := 0;
-    while i <= list.len() {
-        if (i == list.len()) || (list[i] == 44) {
-            if i - start == item.len() {
-                mut hit := true;
-                for j in item.len() {
-                    if list[start + j] != item[j] {
-                        hit = false;
-                    }
-                }
-                if hit {
-                    return true;
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    return false;
+// Compile-time calls share ct_expr and the declaration, type and target tables with
+// ordinary constant folding. No virtual addresses: composite words index a root-local
+// arena. The only mutable objects are freshly constructed local vectors.
+struct CtMachine {
+    fuel: u64,
+    depth: u64,
+    floor: u64,
+    names: u8[][],
+    locals: CVal[],
+    objects: CVal[][],
+    checked: u64[],
+    roots: u8[][],
+    active: u64
 }
-// A function or constant of `module` named `name` (no visibility check: the probe's own lookup).
-fn ct_module_names<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> u64 {
-    for i in c.funcs.len() {
-        if same(c.funcs[i].module, module) && same(c.funcs[i].name, name) {
+fn ct_machine() -> CtMachine {
+    return CtMachine { fuel: 4000000, depth: 0, floor: 0, names: u8[][], locals: CVal[], objects: CVal[][], checked: u64[], roots: u8[][], active: 0 };
+}
+fn ct_refuse<a>(c: &a mut C) {
+    fail(&mut c, "constant cannot be evaluated within the checked subset");
+}
+fn ct_charge<a>(c: &a mut C, n: u64) {
+    if c.ct.fuel < n {
+        ct_refuse(&mut c);
+    }
+    c.ct.fuel -= n;
+}
+fn ct_root<a, b>(c: &a mut C, name: &b [u8]) -> u8[] {
+    mut id := module_copy(&mut c);
+    push_bytes(&mut id, "::");
+    push_bytes(&mut id, name);
+    return id;
+}
+fn ct_cycle<a, b>(c: &a mut C, name: &b [u8]) {
+    id := ct_root(&mut c, name);
+    mut start := 0;
+    end := c.ct.roots.len();
+    while (start < end) && !same(c.ct.roots[start], id) { start += 1; }
+    mut msg := u8[];
+    for i in start..end {
+        if i != start {
+            if i + 1 == end { push_bytes(&mut msg, " and "); } else { push_bytes(&mut msg, ", "); }
+        }
+        msg.push(96);
+        push_bytes(&mut msg, c.ct.roots[i]);
+        msg.push(96);
+    }
+    if start + 1 == end {
+        push_bytes(&mut msg, " depends on itself while compiling: ");
+    } else {
+        push_bytes(&mut msg, " depend on each other while compiling: ");
+    }
+    for i in start..end {
+        push_bytes(&mut msg, c.ct.roots[i]);
+        push_bytes(&mut msg, " -> ");
+    }
+    push_bytes(&mut msg, id);
+    fail(&mut c, msg);
+}
+struct CtFrame {
+    file: u64,
+    pos: u64,
+    module: u8[],
+    floor: u64,
+    cf: u64[]
+}
+fn ct_enter<a, b>(c: &a mut C, file: u64, pos: u64, home: &b [u8]) -> CtFrame {
+    ct_charge(&mut c, 1);
+    if c.ct.depth >= 96 {
+        ct_refuse(&mut c);
+    }
+    c.ct.depth += 1;
+    old := CtFrame { file: c.file, pos: c.pos, module: c.module.replace(copy_bytes(home)), floor: c.ct.floor,
+        cf: u64[c.cf_start, c.cf_end, c.cf_local, c.none_start, c.none_end] };
+    c.ct.floor = c.ct.locals.len();
+    if file != c.file {
+        load_file(&mut c, file);
+        c.file = file;
+    }
+    c.pos = pos;
+    return old;
+}
+fn ct_pop<a>(c: &a mut C, mark: u64) {
+    while c.ct.locals.len() > mark {
+        c.ct.locals.pop()!;
+        c.ct.names.pop()!;
+    }
+}
+fn ct_leave<a>(c: &a mut C, old: CtFrame) {
+    ct_pop(&mut c, c.ct.floor);
+    c.ct.floor = old.floor;
+    c.ct.depth -= 1;
+    if old.file != c.file {
+        load_file(&mut c, old.file);
+        c.file = old.file;
+    }
+    c.pos = old.pos;
+    c.module = old.module;
+    c.cf_start = old.cf[0];
+    c.cf_end = old.cf[1];
+    c.cf_local = old.cf[2];
+    c.none_start = old.cf[3];
+    c.none_end = old.cf[4];
+}
+fn ct_local<a, b>(c: &a mut C, name: &b [u8]) -> u64 {
+    mut i := c.ct.locals.len();
+    while i > c.ct.floor {
+        i -= 1;
+        if same(c.ct.names[i], name) {
             return i + 1;
         }
     }
     return 0;
 }
-fn ct_shell_quote<a>(text: &a [u8]) -> u8[] {
-    mut out := copy_bytes("'");
-    for i in text.len() {
-        if text[i] == 39 {
-            push_bytes(&mut out, "'\\''");
-        } else {
-            out.push(text[i]);
-        }
-    }
-    out.push(39);
-    return out;
+fn ct_bind<a>(c: &a mut C, name: u8[], v: CVal) {
+    c.ct.names.push(name);
+    c.ct.locals.push(v);
 }
-// `text` (a call) with `module`'s own names qualified, so the probe module can say it.
-fn ct_qualify<a, b>(c: &a mut C, module: &b [u8], text: &b [u8]) -> u8[] {
-    toks := lexer::tokenize(text);
-    mut qualified := u8[];
-    mut last_end := 0;
-    for i in toks.len() {
-        tstart := toks[i].start;
-        tend := toks[i].end;
-        tkind := toks[i].kind;
-        for j in last_end..tstart {
-            qualified.push(text[j]);
+fn ct_lookup_call<a>(c: &a mut C) -> u64 {
+    mut home := module_copy(&mut c);
+    mut name := ident(&mut c);
+    if eat(&mut c, "::") {
+        home = resolve_mod_name(&mut c, name);
+        name = ident(&mut c);
+    } else if find_func_direct(&mut c, home, name) == 0 {
+        imp := resolve_import_full(&mut c, name);
+        if imp.found != 0 {
+            home = imp.module;
+            name = imp.name;
         }
-        word := slice_bytes(text, tstart, tend);
-        prev_scope := (i >= 1) && (toks[i - 1].kind == 260);
-        prev_dot := (i >= 1) && (toks[i - 1].kind == 46);
-        next_scope := (i + 1 < toks.len()) && (toks[i + 1].kind == 260);
-        // A record or alias the module declares heads a literal (`P { .. }`, `P[..]`) - but a word
-        // followed by `:` is a field being written, not a type.
-        next_colon := (i + 1 < toks.len()) && (toks[i + 1].kind == 58);
-        names_type := !next_colon && ((find_decl_internal(&mut c, module, word) != 0) || (find_alias(&mut c, module, word) != 0)
-            || (find_constant(&mut c, module, word) != 0) || (find_static(&mut c, module, word) != 0));
-        if (tkind == 1) && !prev_scope && !prev_dot && !next_scope && ((ct_module_names(&mut c, module, word) != 0) || names_type) {
-            push_bytes(&mut qualified, module);
-            push_bytes(&mut qualified, "::");
-        }
-        push_bytes(&mut qualified, word);
-        last_end = tend;
     }
-    for j in last_end..text.len() {
-        qualified.push(text[j]);
+    if same(name, "print") || same(name, "println") || same(name, "eprint") || same(name, "eprintln") {
+        fail(&mut c, "console output is not allowed at compile time");
     }
-    return qualified;
+    f := find_func(&mut c, home, name);
+    if (f == 0) || (c.funcs[f - 1].ext != 0) || (c.funcs[f - 1].unsafe_fn != 0) || (c.funcs[f - 1].raw != 0) || (c.funcs[f - 1].file == 0) {
+        ct_refuse(&mut c);
+    }
+    if c.funcs[f - 1].public != 1 {
+        owner := c.funcs[f - 1].home.copy();
+        level := c.funcs[f - 1].public;
+        require_visible_level(&mut c, owner, name, level);
+    }
+    return f - 1;
 }
-fn ct_add_use<a>(uses: &a mut u8[][], m: &a [u8]) {
-    for i in uses.len() {
-        if same(uses[i], m) {
+fn ct_body<a>(c: &a mut C, f: u64) -> CtFrame {
+    home := c.funcs[f].home.copy();
+    file := c.funcs[f].file;
+    at := c.funcs[f].pos;
+    saved := ct_enter(&mut c, file, at, home);
+    body_brace(&mut c, at);
+    return saved;
+}
+// Walk both sides of ordinary control flow before taking any of it. Mark before
+// descending: recursion is legal, bounded dynamically by fuel and frame depth.
+fn ct_certify<a>(c: &a mut C, f: u64) {
+    for i in c.ct.checked.len() {
+        if c.ct.checked[i] == f {
             return;
         }
     }
-    uses.push(copy_bytes(m));
-    return;
-}
-// A run-tier type spelled so the probe module can write it: records by `module::Name`.
-fn ct_type_src<a>(c: &a mut C, ty: u64, uses: &a mut u8[][]) -> u8[] {
-    if (ty == 3) || (ty == 2) || integer(&mut c, ty) || is_bool(&mut c, ty) {
-        return source_type_name(&mut c, ty);
-    }
-    k := ty_kind(&mut c, ty);
-    if k == 6 {
-        mut out := ct_type_src(&mut c, ty_arg(&mut c, ty), &mut uses);
-        push_bytes(&mut out, "[]");
-        return out;
-    }
-    if k == 8 {
-        d := ty_arg(&mut c, ty);
-        m := c.decls[d].module.copy();
-        ct_add_use(&mut uses, m);
-        mut out := m.copy();
-        push_bytes(&mut out, "::");
-        push_bytes(&mut out, c.decls[d].name);
-        return out;
-    }
-    return source_type_name(&mut c, ty);
-}
-// The type a run-tier value has: a static's declared type, a binding's call's result type.
-fn ct_call_type<a>(c: &a mut C, k: u64) -> u64 {
-    m := c.ct_calls[k].module.copy();
-    n := c.ct_calls[k].name.copy();
-    if c.ct_calls[k].is_static != 0 {
-        st := find_static(&mut c, m, n);
-        if st != 0 {
-            return c.statics[st - 1].ty;
+    c.ct.checked.push(f);
+    saved := ct_body(&mut c, f);
+    first := c.pos;
+    skip_braces(&mut c);
+    end := c.pos;
+    c.pos = first;
+    while c.pos < end {
+        ct_charge(&mut c, 1);
+        if is(&mut c, "unsafe") || is(&mut c, "asm") || is(&mut c, "defer") || is(&mut c, "errdefer") {
+            ct_refuse(&mut c);
         }
-        return NO_TYPE;
+        if ct_call_ahead(&mut c) && !is_at(&mut c, c.pos - 1, ".") && !is(&mut c, "embed") && !is(&mut c, "assert") && !is(&mut c, "if") && !is(&mut c, "return") && !is(&mut c, "while") {
+            callee := ct_lookup_call(&mut c);
+            ct_certify(&mut c, callee);
+        } else {
+            advance(&mut c);
+        }
     }
-    kc := find_constant(&mut c, m, n);
-    if kc == 0 {
-        return NO_TYPE;
-    }
-    ty := c.constants[kc - 1].ty;
-    if ty == CT_PENDING {
-        return ct_pending_type(&mut c, kc - 1);
-    }
-    return ty;
+    ct_leave(&mut c, saved);
 }
-// The result type of the function a run-tier call names (`f(...)` or `m::f(...)` read in `module`),
-// or NO_TYPE when no such function is known.
-fn ct_call_result<a, b>(c: &a mut C, module: &b [u8], text: &b [u8]) -> u64 {
-    // A value computed by a function body: this run files no body record (dr_save).
-    c.dr_ct = 1;
-    toks := lexer::tokenize(text);
-    if toks.len() == 0 {
-        return NO_TYPE;
+fn ct_typed<a>(c: &a mut C, v: CVal, ty: u64) -> CVal {
+    if !is_type_id(v.ty) { ct_refuse(&mut c); }
+    if (ty == v.ty) || (ty == NO_TYPE) {
+        return v;
     }
-    mut fmod := copy_bytes(module);
-    mut fname := slice_bytes(text, toks[0].start, toks[0].end);
-    if (toks.len() > 2) && (toks[1].kind == 260) {
-        fmod = fname.copy();
-        fname = slice_bytes(text, toks[2].start, toks[2].end);
+    if integer(&mut c, ty) && integer(&mut c, v.ty) && !is_bool(&mut c, ty) && !is_bool(&mut c, v.ty) {
+        word := v.value;
+        site := c.pos;
+        ct_value_fits(&mut c, v, ty, site);
+        return ct_val(word, ty);
     }
-    f := ct_module_names(&mut c, fmod, fname);
-    if f == 0 {
-        return NO_TYPE;
-    }
-    return c.funcs[f - 1].ret;
+    ct_refuse(&mut c);
+    return ct_val(0, 0);
 }
-// The symbol suffix of a run-tier value's probe functions.
-fn ct_value_tag<a>(m: &a [u8], n: &a [u8]) -> u8[] {
-    mut out := copy_bytes(m);
-    push_bytes(&mut out, "__");
-    push_bytes(&mut out, n);
-    return out;
+fn ct_call<a>(c: &a mut C) -> CVal {
+    f := ct_lookup_call(&mut c);
+    ct_certify(&mut c, f);
+    expect(&mut c, "(");
+    mut args := CVal[];
+    mut map := u64[];
+    for i in c.funcs[f].types { map.push(NO_TYPE); }
+    count := c.funcs[f].count;
+    first := c.funcs[f].first;
+    while !eat(&mut c, ")") {
+        if args.len() == count {
+            ct_refuse(&mut c);
+        }
+        mut ty := c.params[first + args.len()];
+        v := ct_expr(&mut c, 0);
+        if map.len() != 0 {
+            infer_type(&mut c, ty, v.ty, &mut map);
+            ty = bind_types(&mut c, ty, &map);
+        }
+        args.push(ct_typed(&mut c, v, ty));
+        if !is(&mut c, ")") {
+            expect(&mut c, ",");
+        }
+    }
+    if count != args.len() {
+        ct_refuse(&mut c);
+    }
+    mut ret := c.funcs[f].ret;
+    if map.len() != 0 {
+        for i in map.len() { if map[i] == NO_TYPE { ct_refuse(&mut c); } }
+        ret = bind_types(&mut c, ret, &map);
+    }
+    saved := ct_body(&mut c, f);
+    for i in count {
+        name := c.funcs[f].pnames[i].copy();
+        ct_bind(&mut c, name, ct_val(args[i].value, args[i].ty));
+    }
+    v := ct_block(&mut c);
+    if v.ty == NO_TYPE {
+        ct_refuse(&mut c);
+    }
+    result := ct_typed(&mut c, v, ret);
+    ct_leave(&mut c, saved);
+    return result;
 }
-// For every run-tier value of the program, two probe functions: `grail_value__M__N()`, which
-// computes it (announcing itself on stderr, so a cycle can be traced back), and
-// `grail_cycle__M__N()`, which a read reaching it while it is being computed calls before the
-// probe stops. Reads inside a probe call these instead of starting another probe.
-fn ct_probe_wrappers<a>(c: &a mut C, uses: &a mut u8[][]) -> u8[] {
-    mut out := u8[];
-    for k in c.ct_calls.len() {
-        ty := ct_call_type(&mut c, k);
-        if !is_type_id(ty) {
+fn ct_condition<a>(c: &a mut C) -> bool {
+    v := ct_expr(&mut c, 0);
+    return ct_bool(&mut c, v, "a condition needs a bool") != 0;
+}
+fn ct_block<a>(c: &a mut C) -> CVal {
+    expect(&mut c, "{");
+    mark := c.ct.locals.len();
+    while !eat(&mut c, "}") {
+        ct_charge(&mut c, 1);
+        if eat(&mut c, "return") {
+            result := ct_expr(&mut c, 0);
+            expect(&mut c, ";");
+            return result;
+        }
+        if eat(&mut c, "@") {
+            if is(&mut c, "assert") {
+                ct_assert(&mut c);
+                continue;
+            }
+            if !is(&mut c, "if") {
+                ct_refuse(&mut c);
+            }
+        }
+        if eat(&mut c, "if") {
+            take := ct_condition(&mut c);
+            if take {
+                v := ct_block(&mut c);
+                if v.ty != NO_TYPE { return v; }
+            } else {
+                skip_braces(&mut c);
+            }
+            if eat(&mut c, "else") {
+                if take {
+                    skip_braces(&mut c);
+                } else {
+                    v := ct_block(&mut c);
+                    if v.ty != NO_TYPE { return v; }
+                }
+            }
             continue;
         }
-        m := c.ct_calls[k].module.copy();
-        n := c.ct_calls[k].name.copy();
-        ct_add_use(&mut uses, m);
-        tag := ct_value_tag(m, n);
-        mut key := m.copy();
-        push_bytes(&mut key, "::");
-        push_bytes(&mut key, n);
-        ctext := c.ct_calls[k].text.copy();
-        if c.ct_calls[k].is_static != 0 {
-            // The wrapper returns the static's declared type, so the call must give exactly it; a
-            // mismatch is the static's own error, reported at it before any probe is written.
-            got := ct_call_result(&mut c, m, ctext);
-            if is_type_id(got) && (got != ty) {
-                st := find_static(&mut c, m, n) - 1;
-                mut msg := copy_bytes("static `");
-                push_bytes(&mut msg, n);
-                push_bytes(&mut msg, "` is declared `");
-                push_bytes(&mut msg, source_type_name(&mut c, ty));
-                push_bytes(&mut msg, "`, and `@");
-                push_bytes(&mut msg, ctext);
-                push_bytes(&mut msg, "` gives `");
-                push_bytes(&mut msg, source_type_name(&mut c, got));
-                push_bytes(&mut msg, "`");
-                sfile := c.statics[st].file;
-                sat := c.statics[st].init_at;
-                fail_in_file(&mut c, sfile, sat, msg);
+        if eat(&mut c, "for") {
+            name := ident(&mut c);
+            expect(&mut c, "in");
+            mut lo := 0;
+            mut hi := ct_int(&mut c, ct_expr(&mut c, 0));
+            if eat(&mut c, "..") {
+                lo = hi;
+                hi = ct_int(&mut c, ct_expr(&mut c, 0));
             }
-        }
-        call := ct_qualify(&mut c, m, ctext);
-        tsrc := ct_type_src(&mut c, ty, &mut uses);
-        push_bytes(&mut out, "pub fn grail_value__");
-        push_bytes(&mut out, tag);
-        push_bytes(&mut out, "() -> ");
-        push_bytes(&mut out, tsrc);
-        push_bytes(&mut out, " {\n    host::write_fd(2, \"@enter ");
-        push_bytes(&mut out, key);
-        push_bytes(&mut out, "\\n\");\n    v := ");
-        push_bytes(&mut out, call);
-        push_bytes(&mut out, ";\n    host::write_fd(2, \"@leave ");
-        push_bytes(&mut out, key);
-        push_bytes(&mut out, "\\n\");\n    return v;\n}\npub fn grail_cycle__");
-        push_bytes(&mut out, tag);
-        push_bytes(&mut out, "() -> u64 {\n    host::write_fd(2, \"@cycle ");
-        push_bytes(&mut out, key);
-        push_bytes(&mut out, "\\n\");\n    return 0;\n}\n");
-    }
-    return out;
-}
-// The probe's stderr without its trace lines: what the runtime itself reported.
-fn ct_trace_report<a>(trace: &a [u8]) -> u8[] {
-    mut out := u8[];
-    mut start := 0;
-    for i in trace.len() + 1 {
-        if (i == trace.len()) || (trace[i] == 10) {
-            line := slice_bytes(trace, start, i);
-            // Not the probe's own frames (its generated source is no one's program) and not the
-            // `timeout` wrapper's note about the core the abort left.
-            keep := (i > start) && (trace[start] != 64) && !ct_list_has_sub(line, ".probe.grl") && !ct_list_has_prefix(line, "timeout: ");
-            if keep {
-                push_bytes(&mut out, line);
-                out.push(10);
+            start := c.pos;
+            skip_braces(&mut c);
+            end := c.pos;
+            while lo < hi {
+                ct_charge(&mut c, 1);
+                c.pos = start;
+                ct_bind(&mut c, name.copy(), ct_val(lo, 0));
+                v := ct_block(&mut c);
+                if v.ty != NO_TYPE { return v; }
+                at := c.ct.locals.len() - 1;
+                ct_pop(&mut c, at);
+                lo += 1;
             }
-            start = i + 1;
+            c.pos = end;
+            continue;
         }
-    }
-    return out;
-}
-// "`A` and `B` depend on each other while compiling: A -> B -> A", from the trace: the values
-// entered and not yet left, from the one the cycle reached back to.
-fn ct_trace_cycle<a>(trace: &a [u8]) -> u8[] {
-    mut stack := u8[][];
-    mut target := u8[];
-    mut start := 0;
-    for i in trace.len() + 1 {
-        if (i == trace.len()) || (trace[i] == 10) {
-            line := slice_bytes(trace, start, i);
-            if ct_list_has_prefix(line, "@enter ") {
-                stack.push(slice_bytes(line, 7, line.len()));
-            } else if ct_list_has_prefix(line, "@leave ") {
-                if stack.len() != 0 {
-                    stack.pop()!;
+        if eat(&mut c, "while") {
+            start := c.pos;
+            while ct_condition(&mut c) {
+                ct_charge(&mut c, 1);
+                v := ct_block(&mut c);
+                if v.ty != NO_TYPE { return v; }
+                c.pos = start;
+            }
+            skip_braces(&mut c);
+            continue;
+        }
+        eat(&mut c, "mut");
+        name := ident(&mut c);
+        local := ct_local(&mut c, name);
+        if is(&mut c, ":=") || is(&mut c, ":") {
+            mut ty := NO_TYPE;
+            if eat(&mut c, ":") {
+                ty = parse_type(&mut c);
+                expect(&mut c, "=");
+            } else {
+                advance(&mut c);
+            }
+            v := ct_typed(&mut c, ct_expr(&mut c, 0), ty);
+            ct_bind(&mut c, name, v);
+        } else if local == 0 {
+            ct_refuse(&mut c);
+        } else if eat(&mut c, ".") {
+            expect(&mut c, "push");
+            expect(&mut c, "(");
+            obj := c.ct.locals[local - 1].value;
+            ty := c.ct.locals[local - 1].ty;
+            elem := ct_element(&mut c, ty);
+            v := ct_typed(&mut c, ct_expr(&mut c, 0), elem);
+            ct_charge(&mut c, 16);
+            c.ct.objects[obj].push(v);
+            expect(&mut c, ")");
+        } else {
+            ty := c.ct.locals[local - 1].ty;
+            lhs := c.ct.locals[local - 1].value;
+            plus := is(&mut c, "+=");
+            minus := is(&mut c, "-=");
+            if !plus && !minus && !is(&mut c, "=") { ct_refuse(&mut c); }
+            advance(&mut c);
+            mut v := ct_expr(&mut c, 0);
+            if plus || minus {
+                if !integer(&mut c, ty) || !integer(&mut c, v.ty) { ct_refuse(&mut c); }
+                if ct_signed(&mut c, ty) {
+                    v = ct_signed_op(&mut c, 45 - 2 * plus.u64(), lhs, ty, v.value, v.ty);
+                } else if plus && (lhs.wrap_add(v.value) >= lhs) {
+                    v = ct_val(lhs + v.value, 0);
+                } else if minus && (lhs >= v.value) {
+                    v = ct_val(lhs - v.value, 0);
+                } else {
+                    fail(&mut c, "compile-time integer overflow");
                 }
-            } else if ct_list_has_prefix(line, "@cycle ") {
-                target = slice_bytes(line, 7, line.len());
             }
-            start = i + 1;
+            result := ct_typed(&mut c, v, ty);
+            c.ct.locals[local - 1] = result;
+        }
+        expect(&mut c, ";");
+    }
+    ct_pop(&mut c, mark);
+    return ct_val(0, NO_TYPE);
+}
+fn ct_element<a>(c: &a mut C, ty: u64) -> u64 {
+    if (ty == 2) || (ty == 3) { return int_type(&mut c, 8, 0); }
+    if ty_kind(&mut c, ty) != 6 { ct_refuse(&mut c); }
+    return ty_arg(&mut c, ty);
+}
+fn ct_object<a>(c: &a mut C, ty: u64, data: CVal[]) -> CVal {
+    ct_charge(&mut c, 24);
+    slot := c.ct.objects.len();
+    c.ct.objects.push(data);
+    return ct_val(slot, ty);
+}
+fn ct_bytes<a, b>(c: &a mut C, ty: u64, bytes: &b [u8]) -> CVal {
+    ct_charge(&mut c, 16 * bytes.len());
+    elem := int_type(&mut c, 8, 0);
+    mut data := CVal[];
+    for i in bytes.len() { data.push(ct_val(bytes[i].u64(), elem)); }
+    return ct_object(&mut c, ty, data);
+}
+fn ct_construct<a>(c: &a mut C) -> CVal {
+    mut ty := NO_TYPE;
+    mut pending := 0;
+    mut map := u64[];
+    if next_kind(&mut c) == 123 {
+        m := module_copy(&mut c);
+        n := tok_text(&mut c, c.pos);
+        decl := find_decl(&mut c, m, n);
+        if (decl != 0) && (c.decls[decl - 1].types != 0) {
+            pending = decl;
+            for i in c.decls[decl - 1].types { map.push(NO_TYPE); }
+            advance(&mut c);
         }
     }
-    if target.len() == 0 {
-        return u8[];
-    }
-    mut from := stack.len();
-    for i in stack.len() {
-        if same(stack[i], target) {
-            from = i;
-            break;
+    if pending == 0 { ty = parse_type_base(&mut c); }
+    mut data := CVal[];
+    if eat(&mut c, "[") {
+        while !eat(&mut c, "]") {
+            ct_charge(&mut c, 16);
+            data.push(ct_typed(&mut c, ct_expr(&mut c, 0), ty));
+            if !is(&mut c, "]") { expect(&mut c, ","); }
         }
+        return ct_object(&mut c, vec_of(&mut c, ty), data);
     }
-    if from == stack.len() {
-        return u8[];
+    if pending == 0 {
+        if ty_kind(&mut c, ty) != 8 { ct_refuse(&mut c); }
+        pending = ty_arg(&mut c, ty) + 1;
     }
-    mut path := u8[];
-    mut names := u8[][];
-    for i in from..stack.len() {
-        push_bytes(&mut path, stack[i]);
-        push_bytes(&mut path, " -> ");
-        ct_add_use(&mut names, stack[i]);
+    d := pending - 1;
+    if c.decls[d].is_enum != 0 { ct_refuse(&mut c); }
+    count := c.decls[d].count;
+    ct_charge(&mut c, 16 * count);
+    for i in count { data.push(ct_val(0, NO_TYPE)); }
+    expect(&mut c, "{");
+    while !eat(&mut c, "}") {
+        at := c.pos;
+        name := ident(&mut c);
+        idx := field_index(&mut c, d, name);
+        if (idx == 0) || (data[idx - 1].ty != NO_TYPE) { ct_refuse(&mut c); }
+        check_field_access(&mut c, d, idx - 1, at, "initialize");
+        expect(&mut c, ":");
+        mut fty := c.fields[c.decls[d].first + idx - 1].ty;
+        v := ct_expr(&mut c, 0);
+        if map.len() != 0 {
+            infer_type(&mut c, fty, v.ty, &mut map);
+            fty = bind_types(&mut c, fty, &map);
+        }
+        data[idx - 1] = ct_typed(&mut c, v, fty);
+        if !is(&mut c, "}") { expect(&mut c, ","); }
     }
-    push_bytes(&mut path, target);
-    mut msg := u8[];
-    if names.len() == 1 {
-        push_bytes(&mut msg, "`");
-        push_bytes(&mut msg, names[0]);
-        push_bytes(&mut msg, "` depends on itself while compiling: ");
+    for i in count {
+        if data[i].ty == NO_TYPE { ct_refuse(&mut c); }
+    }
+    if map.len() != 0 {
+        for i in map.len() { if map[i] == NO_TYPE { ct_refuse(&mut c); } }
+        ty = intern_args(&mut c, 8, d, 0, u64[], map);
+    }
+    if drop_type(&mut c, ty) != 0 { ct_refuse(&mut c); }
+    return ct_object(&mut c, ty, data);
+}
+fn ct_project<a>(c: &a mut C, initial: CVal) -> CVal {
+    mut v := initial;
+    while (v.ty == 2) || (v.ty == 3) || (ty_kind(&mut c, v.ty) == 6) || (ty_kind(&mut c, v.ty) == 8) {
+        obj := v.value;
+        mut i := 0;
+        if eat(&mut c, "[") {
+            ct_element(&mut c, v.ty);
+            i = ct_int(&mut c, ct_expr(&mut c, 0));
+            expect(&mut c, "]");
+        } else if eat(&mut c, ".") {
+            at := c.pos;
+            name := ident(&mut c);
+            if eat(&mut c, "(") {
+                expect(&mut c, ")");
+                if same(name, "len") && (ty_kind(&mut c, v.ty) != 8) {
+                    return ct_val(c.ct.objects[obj].len(), 0);
+                }
+                if same(name, "text") && (v.ty == 3) { continue; }
+                ct_refuse(&mut c);
+            }
+            if ty_kind(&mut c, v.ty) != 8 { ct_refuse(&mut c); }
+            d := ty_arg(&mut c, v.ty);
+            idx := field_index(&mut c, d, name);
+            if idx == 0 { fail_unknown_field(&mut c, name); }
+            i = idx - 1;
+            check_field_access(&mut c, d, i, at, "read");
+        } else { break; }
+        if i >= c.ct.objects[obj].len() { fail(&mut c, "compile-time index out of bounds"); }
+        v = ct_val(c.ct.objects[obj][i].value, c.ct.objects[obj][i].ty);
+    }
+    return v;
+}
+fn ct_pack<a>(c: &a mut C, v: CVal, out: &a mut u8[]) {
+    ct_charge(&mut c, 8);
+    if integer(&mut c, v.ty) || is_bool(&mut c, v.ty) {
+        for b in 8 { out.push(((v.value >> (8 * b)) & 255).u8()); }
+        return;
+    }
+    count := c.ct.objects[v.value].len();
+    if ty_kind(&mut c, v.ty) != 8 {
+        for b in 8 { out.push(((count >> (8 * b)) & 255).u8()); }
+    }
+    for i in count {
+        w := c.ct.objects[v.value][i].value;
+        ty := c.ct.objects[v.value][i].ty;
+        if v.ty == 3 { out.push(w.u8()); } else { ct_pack(&mut c, ct_val(w, ty), &mut out); }
+    }
+}
+fn ct_unpack<a, b>(c: &a mut C, ty: u64, bytes: &b [u8], at: &a mut u64) -> CVal {
+    if integer(&mut c, ty) || is_bool(&mut c, ty) {
+        return ct_val(static_read_num(bytes, &mut at), ty);
+    }
+    mut count := 0;
+    mut elem := 0;
+    if ty_kind(&mut c, ty) == 8 {
+        count = c.decls[ty_arg(&mut c, ty)].count;
     } else {
-        for i in names.len() {
-            if i != 0 {
-                if i + 1 == names.len() {
-                    push_bytes(&mut msg, " and ");
-                } else {
-                    push_bytes(&mut msg, ", ");
-                }
-            }
-            push_bytes(&mut msg, "`");
-            push_bytes(&mut msg, names[i]);
-            push_bytes(&mut msg, "`");
-        }
-        push_bytes(&mut msg, " depend on each other while compiling: ");
+        count = static_read_num(bytes, &mut at);
+        elem = ct_element(&mut c, ty);
     }
-    push_bytes(&mut msg, path);
-    return msg;
+    mut data := CVal[];
+    for i in count {
+        ct_charge(&mut c, 16);
+        if ty == 3 {
+            data.push(ct_val(bytes[at.*].u64(), elem));
+            at.* = at.* + 1;
+        } else {
+            if ty_kind(&mut c, ty) == 8 { elem = field_type(&mut c, ty, i); }
+            data.push(ct_unpack(&mut c, elem, bytes, &mut at));
+        }
+    }
+    return ct_object(&mut c, ty, data);
 }
-fn ct_list_has_prefix<a, b>(text: &a [u8], prefix: &b [u8]) -> bool {
-    if text.len() < prefix.len() {
-        return false;
+fn ct_read_data<a>(c: &a mut C, ty: u64, word: u64, bytes: u8[]) -> CVal {
+    if static_structured(&mut c, ty) {
+        mut at := 0;
+        return ct_unpack(&mut c, ty, bytes, &mut at);
     }
-    for i in prefix.len() {
-        if text[i] != prefix[i] {
-            return false;
+    if ty == 3 { return ct_bytes(&mut c, ty, bytes); }
+    elem := ct_seq_elem(&mut c, ty);
+    if elem == NO_TYPE { return ct_val(word, ty); }
+    width := ffi_field_size(&mut c, elem);
+    mut data := CVal[];
+    for i in word {
+        ct_charge(&mut c, 16);
+        mut x := ct_read_le(bytes, i * width, width);
+        if (width < 8) && ct_signed(&mut c, elem) && ((x >> (8 * width - 1)) != 0) {
+            x = x | (18446744073709551615 << (8 * width));
         }
+        data.push(ct_val(x, elem));
     }
-    return true;
+    return ct_object(&mut c, ty, data);
 }
-// Compile, link and run a probe program (cached by its text and every input file) and answer what
-// it printed. `text` names the call in messages; `key` is the value it computes, if it is one. With
-// `soft` set a failure is not reported: `status` says it (non-zero), the probe compile's errors are
-// discarded, and the caller decides (the batch falls back to one probe per value, which reports).
-fn ct_probe_exec<a, b, d, e>(c: &a mut C, probe: &b [u8], text: &d [u8], key: &e [u8], soft: u64, status_out: &a mut u64) -> u8[] {
-    status_out.* = 0;
-    // The cache key: the probe and every input file.
-    mut keyed := copy_bytes(probe);
-    offset := c.arg_offset;
-    argc := host::argc();
-    mut files := u8[][];
-    mut fi := offset + 2;
-    if c.probe_mode != 0 {
-        // A probe compile's own first file is its probe; a nested probe takes the program's files.
-        fi = offset + 3;
+fn ct_freeze<a>(c: &a mut C, want: u64) -> CTRes {
+    c.ct.active += 1;
+    v := ct_typed(&mut c, ct_expr(&mut c, 0), want);
+    c.ct.active -= 1;
+    ty := v.ty;
+    mut word := v.value;
+    mut bytes := u8[];
+    if !static_baked_type(&mut c, ty) {
+        fail(&mut c, "a compile-time call must give an integer, a bool, a string, bytes, a vector or a plain record of those (a value the program can hold as data)");
     }
-    while fi < argc {
-        path := host::arg(fi);
-        files.push(path.copy());
-        push_bytes(&mut keyed, path);
-        push_bytes(&mut keyed, host::read_file(path));
-        fi += 1;
-    }
-    // A module of a separate build reads the runtime as an interface; the probe links alone, so it
-    // compiles the runtime's sources (the ones the driver would).
-    mut has_runtime := false;
-    for i in files.len() {
-        if ct_list_has_sub(files[i], "runtime.grl") {
-            has_runtime = true;
+    if static_structured(&mut c, ty) {
+        ct_pack(&mut c, v, &mut bytes);
+        word = 0;
+    } else if (ty == 3) || (ct_seq_elem(&mut c, ty) != NO_TYPE) {
+        word = c.ct.objects[v.value].len();
+        elem := ct_element(&mut c, ty);
+        width := ffi_field_size(&mut c, elem);
+        for i in word {
+            x := c.ct.objects[v.value][i].value;
+            for b in width { bytes.push(((x >> (8 * b)) & 255).u8()); }
         }
     }
-    if !has_runtime {
-        extra := cli::probe_runtime_sources();
-        for i in extra.len() {
-            files.push(extra[i].copy());
-            push_bytes(&mut keyed, extra[i]);
-            push_bytes(&mut keyed, host::read_file(extra[i]));
-        }
-    }
-    // The files the module roots added are inputs of the value too: the probe is compiled with the
-    // same roots, so a change to a resolved module changes what the call computes.
-    for i in c.mod_files.len() {
-        path := c.mod_files[i];
-        files.push(path.copy());
-        push_bytes(&mut keyed, path);
-        push_bytes(&mut keyed, host::read_file(path));
-    }
-    digest := iface_digest(&keyed);
-    mut dir := copy_bytes(".work/comptime/");
-    for i in 24 {
-        dir.push(digest[i]);
-    }
-    out_path := path_cat(dir, "/value");
-    if host::exists(out_path) == 0 {
-        mut mk := u8[][copy_bytes("mkdir"), copy_bytes("-p"), dir.copy()];
-        host::command(mk);
-        // Compiles that run the same call at once (parallel test shards, a parallel build) share
-        // `dir`: each builds under names of its own - keyed by this compile's output path - and
-        // only the finished value is published, by rename, so no one reads a half-written file.
-        own_key := iface_digest(&host::arg(offset + 1));
-        mut tag := copy_bytes("/");
-        for i in 12 {
-            tag.push(own_key[i]);
-        }
-        probe_src := path_cat(path_cat(dir, tag), ".probe.grl");
-        probe_s := path_cat(path_cat(dir, tag), ".probe.s");
-        probe_exe := path_cat(path_cat(dir, tag), ".probe");
-        probe_o := path_cat(path_cat(dir, tag), ".probe.o");
-        value_tmp := path_cat(path_cat(dir, tag), ".value");
-        host::write_file(probe_src, probe);
-        self := host::exe_path();
-        // The runtime, the platform module and the standard library are the same in every probe:
-        // they are compiled once into a base object with their interfaces (ct_probe_base), and a
-        // probe compiles only itself and the program's own sources against them.
-        mut user_files := u8[][];
-        mut base_files := u8[][];
-        for i in files.len() {
-            if ct_std_path(files[i]) {
-                base_files.push(files[i].copy());
-            } else {
-                user_files.push(files[i].copy());
-            }
-        }
-        mut base_mods := u8[][];
-        base_dir := ct_probe_base(&mut c, self, &base_files, &mut base_mods, soft);
-        if base_dir.len() == 0 {
-            status_out.* = 1;
-            return u8[];
-        }
-        mut cmd := ct_shell_quote(self);
-        mut opt := 1;
-        while opt < offset + 1 {
-            a := host::arg(opt);
-            // The probe is a compile of the same program, so it resolves `use` in the same roots; the
-            // options that change what the code means travel with it.
-            if starts_with(a, "--overflow=") {
-                cmd.push(32);
-                push_bytes(&mut cmd, a);
-            } else if same(a, "--module-root") {
-                cmd.push(32);
-                push_bytes(&mut cmd, "--module-root");
-                cmd.push(32);
-                push_bytes(&mut cmd, ct_shell_quote(host::arg(opt + 1)));
-                opt += 1;
-            }
-            opt += 1;
-        }
-        push_bytes(&mut cmd, " --use ");
-        push_bytes(&mut cmd, ct_shell_quote(path_cat(base_dir, "/if")));
-        push_bytes(&mut cmd, " --use-named");
-        for m in base_mods.len() {
-            push_bytes(&mut cmd, " --use-module ");
-            push_bytes(&mut cmd, base_mods[m]);
-        }
-        push_bytes(&mut cmd, " --separate");
-        // Assembled in process (`--object`), as a build is: a probe needs no C toolchain, only the
-        // linker a build uses.
-        // The probe runs here, so it is built for the machine the compiler is running on.
-        push_bytes(&mut cmd, " --target ");
-        mut probe_target := copy_bytes("x86_64");
-        if host::target() == 1 {
-            probe_target = copy_bytes("aarch64");
-        } else if host::target() == 2 {
-            probe_target = copy_bytes("riscv64");
-        }
-        push_bytes(&mut cmd, probe_target);
-        push_bytes(&mut cmd, " --object ");
-        push_bytes(&mut cmd, ct_shell_quote(probe_o));
-        push_bytes(&mut cmd, " --comptime-probe ");
-        push_bytes(&mut cmd, ct_shell_quote(probe_s));
-        cmd.push(32);
-        push_bytes(&mut cmd, ct_shell_quote(probe_src));
-        for i in user_files.len() {
-            cmd.push(32);
-            push_bytes(&mut cmd, ct_shell_quote(user_files[i]));
-        }
-        mut pending := host::env("GRAIL_COMPTIME_PENDING");
-        if key.len() != 0 {
-            if pending.len() != 0 {
-                pending.push(44);
-            }
-            push_bytes(&mut pending, key);
-        }
-        depth_text := host::env("GRAIL_COMPTIME_DEPTH");
-        mut depth := 0;
-        for i in depth_text.len() {
-            depth = depth * 10 + (depth_text[i] - 48).u64();
-        }
-        if 8 <= depth {
-            if soft != 0 {
-                status_out.* = 1;
-                return u8[];
-            }
-            fail(&mut c, "compile-time calls nest more than 8 deep");
-        }
-        mut compile := copy_bytes("GRAIL_COMPTIME_DEPTH=");
-        decimal(&mut compile, depth + 1);
-        if c.ct_deps_path.len() != 0 {
-            push_bytes(&mut compile, " GRAIL_COMPTIME_DEPS=");
-            push_bytes(&mut compile, ct_shell_quote(c.ct_deps_path));
-        }
-        push_bytes(&mut compile, " GRAIL_COMPTIME_PENDING=");
-        push_bytes(&mut compile, ct_shell_quote(pending));
-        compile.push(32);
-        push_bytes(&mut compile, cmd);
-        if soft != 0 {
-            // A diagnostic is printed on stdout; the value's own probe reports it if it matters.
-            push_bytes(&mut compile, " > /dev/null 2>&1");
-        }
-        mut sh := u8[][copy_bytes("sh"), copy_bytes("-c"), compile.copy()];
-        if host::command(sh) != 0 {
-            if soft != 0 {
-                status_out.* = 1;
-                return u8[];
-            }
-            mut msg := copy_bytes("compile-time call `");
-            push_bytes(&mut msg, text);
-            push_bytes(&mut msg, "` did not compile (the errors above)");
-            fail(&mut c, msg);
-        }
-        asm := host::read_file(probe_s);
-        if ct_list_has_sub(asm, "// grail-link: ") {
-            if soft != 0 {
-                status_out.* = 1;
-                return u8[];
-            }
-            fail(&mut c, "compile-time code cannot call C: the call reaches an extern function");
-        }
-        // Linked as a build links (cli.grl link_objects): the linker GRAIL_LINKER names, ld.lld by
-        // default; the probe is one static object with no libraries.
-        mut ld := host::env("GRAIL_LINKER");
-        if ld.len() == 0 {
-            ld = copy_bytes("ld.lld");
-        }
-        mut emulation := copy_bytes("elf_x86_64");
-        if host::target() == 1 {
-            emulation = copy_bytes("aarch64linux");
-        } else if host::target() == 2 {
-            emulation = copy_bytes("elf64lriscv");
-        }
-        mut link := u8[][ld, copy_bytes("-m"), emulation.copy(), copy_bytes("-static"), probe_o.copy(), path_cat(base_dir, "/base.o"), copy_bytes("-o"), probe_exe.copy()];
-        mut link2 := u8[][];
-        for li in link.len() {
-            link2.push(link[li].copy());
-        }
-        mut linked := host::command(link) == 0;
-        if !linked {
-            // R4 left out a function the probe uses after all (reached in a way a name walk does not
-            // see): compile the whole program and link again.
-            mut whole := copy_bytes("GRAIL_PROBE_WHOLE=1 ");
-            push_bytes(&mut whole, compile);
-            mut sh3 := u8[][copy_bytes("sh"), copy_bytes("-c"), whole];
-            if host::command(sh3) == 0 {
-                linked = host::command(link2) == 0;
-            }
-        }
-        if !linked {
-            if soft != 0 {
-                status_out.* = 1;
-                return u8[];
-            }
-            fail(&mut c, "compile-time call: linking the probe failed (needs ld.lld, as a build does)");
-        }
-        mut run := copy_bytes("GRAIL_COMPTIME=1 timeout 30 ");
-        push_bytes(&mut run, ct_shell_quote(probe_exe));
-        push_bytes(&mut run, " > ");
-        push_bytes(&mut run, ct_shell_quote(value_tmp));
-        // The probe's stderr carries its trace (`@enter`/`@leave`/`@cycle` lines from the value
-        // functions) and, on a failure, the runtime's report; both are read back below.
-        err_tmp := path_cat(path_cat(dir, tag), ".err");
-        push_bytes(&mut run, " 2> ");
-        push_bytes(&mut run, ct_shell_quote(err_tmp));
-        mut sh2 := u8[][copy_bytes("sh"), copy_bytes("-c"), run];
-        status := host::command(sh2);
-        if (status != 0) && (soft != 0) {
-            status_out.* = status;
-            return u8[];
-        }
-        if status != 0 {
-            trace := host::read_file(err_tmp);
-            report := ct_trace_report(trace);
-            if report.len() != 0 {
-                host::write_fd(2, report);
-            }
-            mut msg := u8[];
-            if key.len() != 0 {
-                push_bytes(&mut msg, "compile-time value `");
-                push_bytes(&mut msg, key);
-                push_bytes(&mut msg, "` = `");
-            } else {
-                push_bytes(&mut msg, "compile-time call `");
-            }
-            push_bytes(&mut msg, text);
-            if status == 124 {
-                push_bytes(&mut msg, "` ran past the 30 s limit");
-            } else if status == 4 {
-                cycle := ct_trace_cycle(trace);
-                if cycle.len() != 0 {
-                    msg = cycle;
-                } else {
-                    push_bytes(&mut msg, "` reads a constant that is still being computed: the constants depend on each other in a cycle");
-                }
-            } else if status == 134 {
-                push_bytes(&mut msg, "` stopped with a runtime error while compiling (above)");
-            } else if status == 3 {
-                push_bytes(&mut msg, "` was refused an effect compile-time code may not have (above)");
-            } else {
-                push_bytes(&mut msg, "` exited with status ");
-                decimal(&mut msg, status);
-                push_bytes(&mut msg, " while compiling");
-            }
-            fail(&mut c, msg);
-        }
-        mut mv := u8[][copy_bytes("mv"), copy_bytes("-f"), value_tmp.copy(), out_path.copy()];
-        host::command(mv);
-        mut tidy := u8[][copy_bytes("rm"), copy_bytes("-f"), probe_src.copy(), probe_s.copy(), probe_o.copy(), probe_exe.copy(), err_tmp.copy()];
-        host::command(tidy);
-    }
-    if host::exists(out_path) == 0 {
-        return u8[];
-    }
-    return host::read_file(out_path);
+    return CTRes { ty: ty, value: word, text: bytes };
 }
-// ---- R3: compile-time values cached by what they reach (docs/design/comptime-speed.md) ----------
-//
-// A value's cache entry is keyed by its identity - the compiler, the options, the target, the value's
-// name, its call and its type - and records what its computation depended on: the declaration
-// surface that is not functions (types, aliases, constants), the text of every function body the
-// probe reached from the value's function (its effect call graph), and the calls of the other values
-// it read. A later build uses the entry when all of those are still what they were, so an edit
-// anywhere else runs no probe.
 
-// The hash of a function's declaration as written: its tokens from `pos` through the closing brace
-// of its body (or the `;` of a body-less one), so spacing and comments do not count.
-fn ct_decl_hash<a>(c: &a mut C, file: u64, pos: u64) -> u8[] {
-    saved_file := c.file;
-    saved_pos := c.pos;
-    if (file != 0) && (file != saved_file) {
-        load_file(&mut c, file);
-        c.file = file;
-    }
-    mut text := u8[];
-    mut i := pos;
-    mut depth := 0;
-    while i < c.toks.len() {
-        k := kind_at(&mut c, i);
-        if k == 0 {
-            break;
-        }
-        push_bytes(&mut text, tok_text(&mut c, i));
-        text.push(32);
-        if k == 40 {
-            depth += 1;
-        }
-        if (k == 41) && (depth > 0) {
-            depth -= 1;
-        }
-        if (depth == 0) && (k == 59) {
-            break;
-        }
-        if (depth == 0) && (k == 123) {
-            mut braces := 1;
-            i += 1;
-            while (braces > 0) && (i < c.toks.len()) {
-                kb := kind_at(&mut c, i);
-                if kb == 0 {
-                    break;
-                }
-                push_bytes(&mut text, tok_text(&mut c, i));
-                text.push(32);
-                if kb == 123 {
-                    braces += 1;
-                }
-                if kb == 125 {
-                    braces -= 1;
-                }
-                i += 1;
-            }
-            break;
-        }
-        i += 1;
-    }
-    if (file != 0) && (file != saved_file) {
-        load_file(&mut c, saved_file);
-        c.file = saved_file;
-    }
-    c.pos = saved_pos;
-    return fncache::hash(text);
-}
-// Whether a source file is the runtime, a platform module or the standard library: those are covered
-// by their files' contents in every value's identity (ct_std_digest), not body by body.
 fn ct_std_file<a>(c: &a mut C, file: u64) -> bool {
     path := file_path(&mut c, file);
     if in_std_dir(path) != 0 {
@@ -32973,902 +32770,6 @@ fn ct_std_file<a>(c: &a mut C, file: u64) -> bool {
     }
     base := slice_bytes(path, cut, path.len());
     return same(base, "runtime.grl") || same(base, "os-linux.grl") || same(base, "os-windows.grl") || same(base, "darwin.grl");
-}
-// The contents of every runtime, platform and standard-library file this compile read.
-fn ct_std_digest<a>(c: &a mut C) -> u8[] {
-    mut all := u8[];
-    mut f := 2;
-    while f < c.mod_base + c.mod_files.len() {
-        if ct_std_file(&mut c, f) {
-            path := file_path(&mut c, f);
-            push_bytes(&mut all, path);
-            push_bytes(&mut all, fncache::hash(host::read_file(path)));
-        }
-        f += 1;
-    }
-    return fncache::hash(all);
-}
-// What a run-tier value's call is, as a dependency of another value that read it.
-fn ct_call_hash<a>(c: &a mut C, k: u64) -> u8[] {
-    mut t := copy_bytes("value ");
-    push_bytes(&mut t, c.ct_calls[k].module);
-    push_bytes(&mut t, "::");
-    push_bytes(&mut t, c.ct_calls[k].name);
-    t.push(32);
-    push_bytes(&mut t, c.ct_calls[k].text);
-    return fncache::hash(t);
-}
-fn ct_call_index<a, b>(c: &a C, tag: &b [u8]) -> u64 {
-    for k in c.ct_calls.len() {
-        t := ct_value_tag(c.ct_calls[k].module, c.ct_calls[k].name);
-        if same(t, tag) {
-            return k + 1;
-        }
-    }
-    return 0;
-}
-// In a probe compile, after the call graph is solved: for every value function the probe defines,
-// the bodies it reaches, written to GRAIL_COMPTIME_DEPS as `TAG H <hash>` (a body's text) and
-// `TAG V <tag>` (another value it read).
-fn ct_write_deps<a>(c: &a mut C) {
-    path := host::env("GRAIL_COMPTIME_DEPS");
-    if (c.probe_mode == 0) || (path.len() == 0) {
-        return;
-    }
-    n := c.fx_syms.len();
-    mut adj := u64[][];
-    for i in n {
-        adj.push(u64[]);
-    }
-    for e in c.fx_edge_from.len() {
-        from := c.fx_edge_from[e];
-        // The probe makes no effect claim, so the solver did not resolve the edges: look them up.
-        name := c.fx_edge_name[e].copy();
-        mut to := 0;
-        if name.len() != 0 {
-            to = fx_lookup(&mut c, name);
-        }
-        if (to != 0) && (from < n) {
-            adj[from].push(to - 1);
-        }
-    }
-    value_prefix := "f_grail_probe_grail_value__";
-    mut out := u8[];
-    // A body's hash, once: many values reach the same functions.
-    mut memo := u8[][];
-    mut memo_done := u64[];
-    for i in n {
-        memo.push(u8[]);
-        memo_done.push(0);
-    }
-    for w in n {
-        if !ct_list_has_prefix(c.fx_syms[w], value_prefix) {
-            continue;
-        }
-        tag := slice_bytes(c.fx_syms[w], value_prefix.len(), c.fx_syms[w].len());
-        mut seen := u64[];
-        for i in n {
-            seen.push(0);
-        }
-        mut work := u64[w];
-        seen[w] = 1;
-        while work.len() != 0 {
-            v := work.pop()!;
-            for j in adj[v].len() {
-                t := adj[v][j];
-                if seen[t] == 0 {
-                    seen[t] = 1;
-                    sym := c.fx_syms[t].copy();
-                    if ct_list_has_prefix(sym, value_prefix) {
-                        // Another value: its own call is the dependency, not what it reaches.
-                        push_bytes(&mut out, tag);
-                        push_bytes(&mut out, " V ");
-                        push_bytes(&mut out, slice_bytes(sym, value_prefix.len(), sym.len()));
-                        out.push(10);
-                        continue;
-                    }
-                    work.push(t);
-                    if ct_list_has_prefix(sym, "f_grail_probe_") {
-                        continue;
-                    }
-                    if (t < c.fx_body.len()) && (c.fx_body[t] != 0) && (c.fx_fn_file[t] != 0) {
-                        if memo_done[t] == 0 {
-                            memo_done[t] = 1;
-                            tfile := c.fx_fn_file[t];
-                            if !ct_std_file(&mut c, tfile) {
-                                tpos := c.fx_fn_pos[t];
-                                memo[t] = ct_decl_hash(&mut c, tfile, tpos);
-                            }
-                        }
-                        if memo[t].len() != 0 {
-                            push_bytes(&mut out, tag);
-                            push_bytes(&mut out, " H ");
-                            push_bytes(&mut out, memo[t]);
-                            out.push(10);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    host::write_file(path, out);
-    return;
-}
-// The declaration surface a value can read that is not a function: records and enums with their
-// fields, aliases, constants. Adding or editing a function does not change it.
-fn ct_types_digest<a>(c: &a mut C) -> u8[] {
-    mut out := u8[];
-    old_lenient := c.spell_lenient.replace(1);
-    old_failed := c.spell_failed.replace(0);
-    mut deps := u64[];
-    for i in c.decls.len() {
-        iface_ws(&mut out, c.decls[i].module);
-        iface_ws(&mut out, c.decls[i].name);
-        iface_wv(&mut out, c.decls[i].is_enum);
-        iface_wv(&mut out, c.decls[i].c_layout);
-        nf := c.decls[i].count;
-        first := c.decls[i].first;
-        iface_wv(&mut out, nf);
-        for j in nf {
-            fname := c.fields[first + j].name.copy();
-            fty := c.fields[first + j].ty;
-            iface_ws(&mut out, fname);
-            iface_w_type(&mut c, &mut out, &mut deps, fty);
-        }
-    }
-    for i in c.aliases.len() {
-        iface_ws(&mut out, c.aliases[i].module);
-        iface_ws(&mut out, c.aliases[i].name);
-        ty := c.aliases[i].ty;
-        iface_w_type(&mut c, &mut out, &mut deps, ty);
-    }
-    for i in c.constants.len() {
-        iface_ws(&mut out, c.constants[i].module);
-        iface_ws(&mut out, c.constants[i].name);
-        iface_ws(&mut out, c.constants[i].text);
-        iface_wv(&mut out, c.constants[i].value);
-    }
-    c.spell_lenient = old_lenient;
-    c.spell_failed = old_failed;
-    return fncache::hash(out);
-}
-// A value's identity: the compiler, the options, the target, the value, its call and its type.
-fn ct_value_id<a, b>(c: &a mut C, k: u64, ty: u64, std: &b [u8]) -> u8[] {
-    mut t := copy_bytes("grail-ctv 1\n");
-    push_bytes(&mut t, std);
-    t.push(10);
-    push_bytes(&mut t, host::exe_path());
-    t.push(10);
-    push_bytes(&mut t, fn_flags_now(&mut c, 1));
-    t.push(10);
-    decimal(&mut t, c.target);
-    t.push(10);
-    push_bytes(&mut t, c.ct_calls[k].module);
-    push_bytes(&mut t, "::");
-    push_bytes(&mut t, c.ct_calls[k].name);
-    t.push(10);
-    push_bytes(&mut t, c.ct_calls[k].text);
-    t.push(10);
-    push_bytes(&mut t, type_name(&mut c, ty));
-    return fncache::hash(t);
-}
-fn ct_entry_path<a>(id: &a [u8]) -> u8[] {
-    mut p := copy_bytes(".work/comptime/v/");
-    push_bytes(&mut p, id);
-    return p;
-}
-// The cached flat value of entry `id`, or empty when there is no entry or one of what it read has
-// changed. `known` is every current function declaration's hash, `types` the current digest.
-fn ct_entry_valid<a, b>(c: &a mut C, id: &b [u8], types: &b [u8], known: &a u8[][]) -> u8[] {
-    path := ct_entry_path(id);
-    if host::exists(path) == 0 {
-        return u8[];
-    }
-    data := host::read_file(path);
-    mut at := 0;
-    mut start := 0;
-    while at < data.len() {
-        if data[at] != 10 {
-            at += 1;
-            continue;
-        }
-        line := slice_bytes(data, start, at);
-        at += 1;
-        start = at;
-        if same(line, "value") {
-            return slice_bytes(data, at, data.len());
-        }
-        if ct_list_has_prefix(line, "types ") {
-            if !same(slice_bytes(line, 6, line.len()), types) {
-                return u8[];
-            }
-        } else if ct_list_has_prefix(line, "H ") {
-            h := slice_bytes(line, 2, line.len());
-            mut hit := false;
-            for i in known.len() {
-                if same(known[i], h) {
-                    hit = true;
-                    break;
-                }
-            }
-            if !hit {
-                return u8[];
-            }
-        } else if ct_list_has_prefix(line, "V ") {
-            // `V tag hash`: the other value's call is still that call.
-            rest := slice_bytes(line, 2, line.len());
-            mut sp := 0;
-            while (sp < rest.len()) && (rest[sp] != 32) {
-                sp += 1;
-            }
-            tag := slice_bytes(rest, 0, sp);
-            want := slice_bytes(rest, sp + 1, rest.len());
-            ki := ct_call_index(&c, tag);
-            if ki == 0 {
-                return u8[];
-            }
-            if !same(ct_call_hash(&mut c, ki - 1), want) {
-                return u8[];
-            }
-        }
-    }
-    return u8[];
-}
-// Skip one value of type `ty` in the flat form (static_dump_src): the reader static_bake uses,
-// without emitting anything.
-fn static_flat_skip<a>(c: &a mut C, ty: u64, text: &a [u8], at: &a mut u64) {
-    if integer(&mut c, ty) || is_bool(&mut c, ty) {
-        static_read_num(text, &mut at);
-        return;
-    }
-    if ty == 3 {
-        n := static_read_num(text, &mut at);
-        at.* = at.* + n + 1;
-        return;
-    }
-    if (ty == 2) || (ty_kind(&mut c, ty) == 6) {
-        mut elem := int_type(&mut c, 8, 0);
-        if ty != 2 {
-            elem = ty_arg(&mut c, ty);
-        }
-        n := static_read_num(text, &mut at);
-        for j in n {
-            static_flat_skip(&mut c, elem, text, &mut at);
-        }
-        return;
-    }
-    d := ty_arg(&mut c, ty);
-    first := c.decls[d].first;
-    for j in c.decls[d].count {
-        fty := c.fields[first + j].ty;
-        static_flat_skip(&mut c, fty, text, &mut at);
-    }
-    return;
-}
-// One value of the batch's output turned into what run_tier would have answered for it.
-fn ct_res_from_flat<a>(c: &a mut C, ty: u64, text: &a [u8], at: &a mut u64) -> CTRes {
-    if integer(&mut c, ty) || is_bool(&mut c, ty) {
-        v := static_read_num(text, &mut at);
-        return CTRes { ty: ty, value: v, text: u8[] };
-    }
-    if ty == 3 {
-        n := static_read_num(text, &mut at);
-        mut bytes := u8[];
-        for j in n {
-            if at.* + j < text.len() {
-                bytes.push(text[at.* + j]);
-            }
-        }
-        at.* = at.* + n + 1;
-        return CTRes { ty: 3, value: 0, text: bytes };
-    }
-    if ct_seq_elem(&mut c, ty) != NO_TYPE {
-        // The elements at the element's C width, as run_tier lays a table out.
-        elem := ct_seq_elem(&mut c, ty);
-        width := ffi_field_size(&mut c, elem);
-        n := static_read_num(text, &mut at);
-        mut data := u8[];
-        for j in n {
-            v := static_read_num(text, &mut at);
-            for b in width {
-                data.push(((v >> (8 * b)) & 255).u8());
-            }
-        }
-        return CTRes { ty: ty, value: n, text: data };
-    }
-    start := at.*;
-    static_flat_skip(&mut c, ty, text, &mut at);
-    return CTRes { ty: ty, value: 0, text: slice_bytes(text, start, at.*) };
-}
-// R2 (docs/design/comptime-speed.md): every run-tier value of the build not computed yet, in one
-// probe that prints each after a `#k` line, in the flat form. The results go to `ct_done`, which
-// run_tier answers from. If the batch fails - a value does not compile, panics, is refused an
-// effect, exits, or the values form a cycle - nothing is recorded, and each value is computed
-// by its own probe where it is needed, which reports the failure at the value.
-fn ct_batch<a>(c: &a mut C) {
-    if c.probe_mode != 0 {
-        return;
-    }
-    mut keys := u8[][];
-    mut types := u64[];
-    mut calls := u64[];
-    mut ids := u8[][];
-    mut uses := u8[][];
-    mut body := u8[];
-    // R3: what the cached entries are checked against, worked out once.
-    mut known := u8[][];
-    mut digest := u8[];
-    mut prepared := false;
-    mut std := u8[];
-    for k in c.ct_calls.len() {
-        m := c.ct_calls[k].module.copy();
-        n := c.ct_calls[k].name.copy();
-        if c.ct_calls[k].is_static != 0 {
-            st := find_static(&mut c, m, n);
-            if (st == 0) || (c.statics[st - 1].state != 0) {
-                continue;
-            }
-        } else {
-            kc := find_constant(&mut c, m, n);
-            if (kc == 0) || (c.constants[kc - 1].ty != CT_PENDING) {
-                continue;
-            }
-        }
-        ty := ct_call_type(&mut c, k);
-        if !is_type_id(ty) || !static_baked_type(&mut c, ty) {
-            continue;
-        }
-        mut key := m.copy();
-        push_bytes(&mut key, "::");
-        push_bytes(&mut key, n);
-        if std.len() == 0 {
-            std = ct_std_digest(&mut c);
-        }
-        id := ct_value_id(&mut c, k, ty, std);
-        if host::exists(ct_entry_path(id)) != 0 {
-            if !prepared {
-                prepared = true;
-                digest = ct_types_digest(&mut c);
-                for f in c.funcs.len() {
-                    ffile := c.funcs[f].file;
-                    fpos := c.funcs[f].pos;
-                    if (ffile != 0) && !ct_std_file(&mut c, ffile) {
-                        known.push(ct_decl_hash(&mut c, ffile, fpos));
-                    }
-                }
-            }
-            flat := ct_entry_valid(&mut c, id, digest, &known);
-            if flat.len() != 0 {
-                mut fat := 0;
-                res := ct_res_from_flat(&mut c, ty, flat, &mut fat);
-                c.ct_done.push(CtDone { key: key.copy(), res: res });
-                continue;
-            }
-        }
-        ct_add_use(&mut uses, m);
-        mut var := copy_bytes("grail_v");
-        decimal(&mut var, keys.len());
-        push_bytes(&mut body, "    println(\"#");
-        decimal(&mut body, keys.len());
-        push_bytes(&mut body, "\");\n    ");
-        push_bytes(&mut body, var);
-        push_bytes(&mut body, " := ");
-        push_bytes(&mut body, key);
-        push_bytes(&mut body, ";\n");
-        static_dump_src(&mut c, ty, var, 0, &mut body);
-        keys.push(key);
-        types.push(ty);
-        calls.push(k);
-        ids.push(id);
-    }
-    if keys.len() == 0 {
-        return;
-    }
-    wrappers := ct_probe_wrappers(&mut c, &mut uses);
-    mut probe := copy_bytes("module grail_probe;\n\n");
-    for u in uses.len() {
-        push_bytes(&mut probe, "use ");
-        push_bytes(&mut probe, uses[u]);
-        push_bytes(&mut probe, ";\n");
-    }
-    push_bytes(&mut probe, "use host;\n\n");
-    push_bytes(&mut probe, wrappers);
-    push_bytes(&mut probe, "fn main() -> u64 {\n");
-    push_bytes(&mut probe, body);
-    push_bytes(&mut probe, "    return 0;\n}\n");
-    mut status := 0;
-    host::command(u8[][copy_bytes("mkdir"), copy_bytes("-p"), copy_bytes(".work/comptime/v")]);
-    deps_path := path_cat(".work/comptime/v/deps.", iface_digest(&probe));
-    host::command(u8[][copy_bytes("rm"), copy_bytes("-f"), deps_path.copy()]);
-    c.ct_deps_path = deps_path.copy();
-    printed := ct_probe_exec(&mut c, probe, "the build's compile-time values", "", 1, &mut status);
-    c.ct_deps_path = u8[];
-    if (status != 0) || (printed.len() == 0) {
-        return;
-    }
-    mut at := 0;
-    mut results := CtDone[];
-    mut flats := u8[][];
-    for k in keys.len() {
-        // `#k` and its newline.
-        if (at >= printed.len()) || (printed[at] != 35) {
-            return;
-        }
-        at = at + 1;
-        idx := static_read_num(printed, &mut at);
-        if idx != k {
-            return;
-        }
-        vstart := at;
-        res := ct_res_from_flat(&mut c, types[k], printed, &mut at);
-        results.push(CtDone { key: keys[k].copy(), res: res });
-        flats.push(slice_bytes(printed, vstart, at));
-    }
-    // R3: an entry per value - what it read, then the value - when the probe said what it reached.
-    if host::exists(deps_path) != 0 {
-        deps := host::read_file(deps_path);
-        if digest.len() == 0 {
-            digest = ct_types_digest(&mut c);
-        }
-        for k in keys.len() {
-            tag := ct_value_tag(c.ct_calls[calls[k]].module, c.ct_calls[calls[k]].name);
-            mut entry := copy_bytes("grail-ctv 1\ntypes ");
-            push_bytes(&mut entry, digest);
-            entry.push(10);
-            mut start := 0;
-            for i in deps.len() + 1 {
-                if (i == deps.len()) || (deps[i] == 10) {
-                    line := slice_bytes(deps, start, i);
-                    start = i + 1;
-                    if (line.len() > tag.len() + 3) && ct_list_has_prefix(line, tag) && (line[tag.len()] == 32) {
-                        rest := slice_bytes(line, tag.len() + 1, line.len());
-                        if ct_list_has_prefix(rest, "H ") {
-                            push_bytes(&mut entry, rest);
-                            entry.push(10);
-                        } else if ct_list_has_prefix(rest, "V ") {
-                            other := slice_bytes(rest, 2, rest.len());
-                            ki := ct_call_index(&c, other);
-                            if ki != 0 {
-                                push_bytes(&mut entry, "V ");
-                                push_bytes(&mut entry, other);
-                                entry.push(32);
-                                push_bytes(&mut entry, ct_call_hash(&mut c, ki - 1));
-                                entry.push(10);
-                            }
-                        }
-                    }
-                }
-            }
-            push_bytes(&mut entry, "value\n");
-            push_bytes(&mut entry, flats[k]);
-            host::write_file(ct_entry_path(ids[k]), entry);
-        }
-        host::command(u8[][copy_bytes("rm"), copy_bytes("-f"), deps_path.copy()]);
-    }
-    for r in results.len() {
-        c.ct_done.push(CtDone { key: results[r].key.copy(), res: CTRes { ty: results[r].res.ty, value: results[r].res.value, text: results[r].res.text.copy() } });
-    }
-    return;
-}
-// Whether a path is the runtime's, a platform module's or the standard library's.
-fn ct_std_path<a>(path: &a [u8]) -> bool {
-    if in_std_dir(path) != 0 {
-        return true;
-    }
-    mut cut := 0;
-    for i in path.len() {
-        if (path[i] == 47) || (path[i] == 92) {
-            cut = i + 1;
-        }
-    }
-    base := slice_bytes(path, cut, path.len());
-    return same(base, "runtime.grl") || same(base, "os-linux.grl") || same(base, "os-windows.grl") || same(base, "darwin.grl");
-}
-// The probes' base: the runtime, the platform module and the standard library modules `files`
-// names, compiled once (separately, no entry) into `<build store>/probe-base/<key>/base.o` with their
-// interfaces in `if/`. The key is the compiler, the options and every file's contents, so a base is
-// reused until one of them changes. Answers the directory, or empty (with the failure reported,
-// unless `soft`); `mods` gets the modules that have an interface, for `--use-module`.
-fn ct_probe_base<a, b>(c: &a mut C, self: &b [u8], files: &a u8[][], mods: &a mut u8[][], soft: u64) -> u8[] {
-    mut keyed := copy_bytes("grail-probe-base 1\n");
-    push_bytes(&mut keyed, self);
-    keyed.push(10);
-    // The compiler as the function cache names a hand-run one: its path, size and time.
-    parts := host::stat(self, 1);
-    if 5 < parts.len() {
-        decimal(&mut keyed, parts[2]);
-        keyed.push(32);
-        decimal(&mut keyed, parts[4]);
-        keyed.push(46);
-        decimal(&mut keyed, parts[5]);
-    }
-    keyed.push(10);
-    mut flags := u8[];
-    offset := c.arg_offset;
-    mut opt := 1;
-    while opt < offset + 1 {
-        a := host::arg(opt);
-        if starts_with(a, "--overflow=") {
-            flags.push(32);
-            push_bytes(&mut flags, a);
-        } else if same(a, "--module-root") {
-            flags.push(32);
-            push_bytes(&mut flags, "--module-root");
-            flags.push(32);
-            push_bytes(&mut flags, ct_shell_quote(host::arg(opt + 1)));
-            opt += 1;
-        }
-        opt += 1;
-    }
-    push_bytes(&mut keyed, flags);
-    for i in files.len() {
-        push_bytes(&mut keyed, files[i]);
-        keyed.push(10);
-        push_bytes(&mut keyed, fncache::hash(host::read_file(files[i])));
-        keyed.push(10);
-    }
-    digest := iface_digest(&keyed);
-    root := cli::probe_base_root();
-    mut dir := root.copy();
-    dir.push(47);
-    for i in 24 {
-        dir.push(digest[i]);
-    }
-    ifdir := path_cat(dir, "/if");
-    object := path_cat(dir, "/base.o");
-    if host::exists(object) == 0 {
-        // Built in a directory of its own and renamed into place, so two compiles that build the same
-        // base at once never see half of one.
-        mut tmp := dir.copy();
-        push_bytes(&mut tmp, ".tmp");
-        decimal(&mut tmp, host::now_ms());
-        host::command(u8[][copy_bytes("rm"), copy_bytes("-rf"), tmp.copy()]);
-        host::command(u8[][copy_bytes("mkdir"), copy_bytes("-p"), path_cat(tmp, "/if")]);
-        mut cmd := ct_shell_quote(self);
-        push_bytes(&mut cmd, flags);
-        push_bytes(&mut cmd, " --target ");
-        if host::target() == 1 {
-            push_bytes(&mut cmd, "aarch64");
-        } else if host::target() == 2 {
-            push_bytes(&mut cmd, "riscv64");
-        } else {
-            push_bytes(&mut cmd, "x86_64");
-        }
-        push_bytes(&mut cmd, " --emit-interface ");
-        push_bytes(&mut cmd, ct_shell_quote(path_cat(tmp, "/if")));
-        push_bytes(&mut cmd, " --separate --no-entry --object ");
-        push_bytes(&mut cmd, ct_shell_quote(path_cat(tmp, "/base.o")));
-        cmd.push(32);
-        push_bytes(&mut cmd, ct_shell_quote(path_cat(tmp, "/base.s")));
-        for i in files.len() {
-            cmd.push(32);
-            push_bytes(&mut cmd, ct_shell_quote(files[i]));
-        }
-        if soft != 0 {
-            push_bytes(&mut cmd, " > /dev/null 2>&1");
-        }
-        mut sh := u8[][copy_bytes("sh"), copy_bytes("-c"), cmd];
-        if host::command(sh) != 0 {
-            if soft == 0 {
-                fail(&mut c, "compile-time values: compiling the runtime and the standard library for the probes failed (the errors above)");
-            }
-            return u8[];
-        }
-        host::command(u8[][copy_bytes("mkdir"), copy_bytes("-p"), root.copy()]);
-        mut mv := u8[][copy_bytes("mv"), copy_bytes("-T"), tmp.copy(), dir.copy()];
-        if host::command(mv) != 0 {
-            // Another compile put the same base in place first: use it, drop ours.
-            host::command(u8[][copy_bytes("rm"), copy_bytes("-rf"), tmp.copy()]);
-        }
-    }
-    // The standard library modules: one interface each, named by the file (the runtime has none).
-    for i in files.len() {
-        f := files[i].copy();
-        mut cut := 0;
-        for j in f.len() {
-            if f[j] == 47 {
-                cut = j + 1;
-            }
-        }
-        n := slice_bytes(f, cut, f.len());
-        if (in_std_dir(f) != 0) && (n.len() > 4) {
-            m := slice_bytes(n, 0, n.len() - 4);
-            if host::exists(path_cat(ifdir, path_cat("/", path_cat(m, ".iface")))) != 0 {
-                mods.push(m);
-            }
-        }
-    }
-    return dir;
-}
-// ---- R4: a probe compiles only what its values reach (docs/design/comptime-speed.md) -----------------
-fn r4_kept<a>(c: &a C, file: u64, pos: u64) -> bool {
-    for i in c.r4_keep.len() / 2 {
-        if (c.r4_keep[2 * i] == file) && (c.r4_keep[2 * i + 1] == pos) {
-            return true;
-        }
-    }
-    return false;
-}
-// Before the bodies of a probe compile: the functions reachable by name from the probe's own,
-// token by token - a call, a method call and a generic's instantiation all name the function, so a
-// name reaches every function that has it - plus every `drop`, which runs without being named. A
-// reached body that names `dyn` or makes a closure reaches what a name walk cannot see: then the
-// probe compiles everything. GRAIL_PROBE_WHOLE=1 turns it off (the fallback when a link finds a
-// skipped function after all).
-fn r4_compute<a>(c: &a mut C) {
-    if (c.probe_mode == 0) || (host::env("GRAIL_PROBE_WHOLE").len() != 0) {
-        return;
-    }
-    n := c.funcs.len();
-    mut seen := u64[];
-    for i in n {
-        seen.push(0);
-    }
-    mut work := u64[];
-    for i in n {
-        m := c.funcs[i].module.copy();
-        nm := c.funcs[i].name.copy();
-        if same(m, "grail_probe") || same(nm, "drop") {
-            seen[i] = 1;
-            work.push(i);
-        }
-    }
-    saved_file := c.file;
-    saved_pos := c.pos;
-    mut whole := false;
-    while (work.len() != 0) && !whole {
-        f := work.pop()!;
-        file := c.funcs[f].file;
-        if file == 0 {
-            continue;
-        }
-        if file != c.file {
-            load_file(&mut c, file);
-            c.file = file;
-        }
-        mut i := c.funcs[f].pos;
-        // To the body's opening brace, then through its matching close.
-        while (i < c.toks.len()) && (kind_at(&mut c, i) != 123) && (kind_at(&mut c, i) != 0) && (kind_at(&mut c, i) != 59) {
-            i += 1;
-        }
-        if kind_at(&mut c, i) != 123 {
-            continue;
-        }
-        mut depth := 0;
-        mut prev := u8[];
-        while i < c.toks.len() {
-            k := kind_at(&mut c, i);
-            if k == 0 {
-                break;
-            }
-            t := tok_text(&mut c, i);
-            if k == 123 {
-                depth += 1;
-            }
-            if k == 125 {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            if same(t, "dyn") {
-                whole = true;
-                break;
-            }
-            if (same(t, "|") || same(t, "||")) && (same(prev, "(") || same(prev, ",") || same(prev, "=") || same(prev, ":=") || same(prev, "return") || same(prev, "{") || same(prev, ";") || same(prev, "=>")) {
-                whole = true;
-                break;
-            }
-            if k == 1 {
-                for g in n {
-                    if (seen[g] == 0) && same(c.funcs[g].name, t) {
-                        seen[g] = 1;
-                        work.push(g);
-                    }
-                }
-            }
-            prev = t;
-            i += 1;
-        }
-    }
-    if c.file != saved_file {
-        load_file(&mut c, saved_file);
-        c.file = saved_file;
-    }
-    c.pos = saved_pos;
-    if whole {
-        return;
-    }
-    for f in n {
-        if seen[f] != 0 {
-            c.r4_keep.push(c.funcs[f].file);
-            c.r4_keep.push(c.funcs[f].pos);
-        }
-    }
-    c.r4_on = 1;
-    return;
-}
-fn run_tier<a, b, d, e>(c: &a mut C, module: &b [u8], text: &d [u8], key: &e [u8]) -> CTRes {
-    return run_tier_typed(&mut c, module, text, key, NO_TYPE);
-}
-// run_tier for a value whose type is already known (`known`, NO_TYPE when the call names it): a
-// static's record literal, `static ORIGIN: P = P { x: 1, y: 2 };`, is computed by the same probe.
-fn run_tier_typed<a, b, d, e>(c: &a mut C, module: &b [u8], text: &d [u8], key: &e [u8], known: u64) -> CTRes {
-    if key.len() != 0 {
-        ct_done_index_sync(&mut c);
-        if c.ct_done_slots.len() != 0 {
-            hk := name_key("", key);
-            mask := c.ct_done_slots.len() - 1;
-            mut h := hk & mask;
-            while c.ct_done_slots[h] != 0 {
-                i := c.ct_done_slots[h] - 1;
-                if (c.ct_done_keys[i] == hk) && same(c.ct_done[i].key, key) {
-                    r := &c.ct_done[i].res;
-                    return CTRes { ty: r.ty, value: r.value, text: r.text.copy() };
-                }
-                h = (h + 1) & mask;
-            }
-        }
-    }
-    mut ret := known;
-    if known == NO_TYPE {
-        // The call's function, for its result type.
-        toks := lexer::tokenize(text);
-        if (toks.len() < 3) || (toks[0].kind != 1) {
-            fail(&mut c, "a compile-time call is `f(...)` or `module::f(...)`");
-        }
-        mut fmod := module.copy();
-        mut fname := slice_bytes(text, toks[0].start, toks[0].end);
-        if (toks.len() > 2) && (toks[1].kind == 260) && (toks[2].kind == 1) {
-            fmod = fname.copy();
-            fname = slice_bytes(text, toks[2].start, toks[2].end);
-        }
-        f := ct_module_names(&mut c, fmod, fname);
-        if f == 0 {
-            mut msg := copy_bytes("compile-time call to an unknown function `");
-            push_bytes(&mut msg, fname);
-            msg.push(96);
-            fail(&mut c, msg);
-        }
-        ret = c.funcs[f - 1].ret;
-        if c.funcs[f - 1].types != 0 {
-            fail(&mut c, "a compile-time call names a generic function; call a function of concrete types");
-        }
-    }
-    mut rty := 0;
-    if is_bool(&mut c, ret) {
-        rty = bool_type(&mut c);
-    } else if ret == 3 {
-        rty = 3;
-    } else if ct_seq_elem(&mut c, ret) != NO_TYPE {
-        // A vector of integers, or bytes: a table, which is what running code early is for.
-        rty = ret;
-    } else if static_structured(&mut c, ret) {
-        // A record, or a vector of records or strings: printed field by field (static_dump_src).
-        rty = ret;
-    } else if !integer(&mut c, ret) {
-        fail(&mut c, "a compile-time call must give an integer, a bool, a string, bytes, a vector or a plain record of those (a value the program can hold as data)");
-    } else {
-        // The integer's own type, so a signed result keeps its sign and width (it was read back as
-        // a u64, and a negative one did not parse).
-        rty = ret;
-    }
-    // A signed element is printed as an i64: `u64(v[i])` is a checked conversion, and stopped the
-    // probe on the first negative element.
-    mut elem_signed := false;
-    if (rty != 0) && (rty != 3) && !is_bool(&mut c, rty) && (ct_seq_elem(&mut c, rty) != NO_TYPE) {
-        se := ct_seq_elem(&mut c, rty);
-        elem_signed = (ty_kind(&mut c, se) == 18) && (ty_mode(&mut c, se) != 0);
-    }
-    // The probe: this module's names qualified, the value printed. A named value is read by its
-    // name, so the probe reaches it through the same guarded initialisation every other read does
-    // and a cycle back to it is seen; an `@f()` in an expression is the call itself.
-    mut qualified := ct_qualify(&mut c, module, text);
-    if key.len() != 0 {
-        qualified = copy_bytes(key);
-    }
-    mut uses := u8[][];
-    uses.push(copy_bytes(module));
-    wrappers := ct_probe_wrappers(&mut c, &mut uses);
-    mut probe := copy_bytes("module grail_probe;\n\n");
-    for u in uses.len() {
-        push_bytes(&mut probe, "use ");
-        push_bytes(&mut probe, uses[u]);
-        push_bytes(&mut probe, ";\n");
-    }
-    push_bytes(&mut probe, "use host;\n\n");
-    push_bytes(&mut probe, wrappers);
-    push_bytes(&mut probe, "fn main() -> u64 {\n    v := ");
-    push_bytes(&mut probe, qualified);
-    if rty == 3 {
-        push_bytes(&mut probe, ";\n    print(v);\n    return 0;\n}\n");
-    } else if static_structured(&mut c, rty) {
-        push_bytes(&mut probe, ";\n");
-        static_dump_src(&mut c, rty, "v", 0, &mut probe);
-        push_bytes(&mut probe, "    return 0;\n}\n");
-    } else if elem_signed {
-        // One element per line, as a signed word.
-        push_bytes(&mut probe, ";\n    for i in v.len() {\n        println(v[i].i64());\n    }\n    return 0;\n}\n");
-    } else if (rty != 0) && !is_bool(&mut c, rty) && (ct_seq_elem(&mut c, rty) != NO_TYPE) {
-        // One element per line, as an unsigned word.
-        push_bytes(&mut probe, ";\n    for i in v.len() {\n        println(v[i].u64());\n    }\n    return 0;\n}\n");
-    } else {
-        push_bytes(&mut probe, ";\n    println(v);\n    return 0;\n}\n");
-    }
-    mut probe_status := 0;
-    printed := ct_probe_exec(&mut c, probe, text, key, 0, &mut probe_status);
-    if (rty == 3) || static_structured(&mut c, rty) {
-        return CTRes { ty: rty, value: 0, text: printed };
-    }
-    if (rty != 0) && (ct_seq_elem(&mut c, rty) != NO_TYPE) {
-        // The elements, laid out at the element's C width (little-endian), for read-only data.
-        elem := ct_seq_elem(&mut c, rty);
-        width := ffi_field_size(&mut c, elem);
-        mut data := u8[];
-        mut count := 0;
-        mut v: u64 = 0;
-        mut digits := 0;
-        mut minus := false;
-        for i in printed.len() {
-            ch := printed[i];
-            if (48 <= ch) && (ch <= 57) {
-                v = v.wrap_mul(10).wrap_add((ch - 48).u64());
-                digits += 1;
-            } else if (ch == 45) && (digits == 0) {
-                minus = true;
-            } else if digits != 0 {
-                if minus {
-                    // Two's complement, so the low `width` bytes are the element's C bytes.
-                    v = 0.wrap_sub(v);
-                }
-                for b in width {
-                    data.push(((v >> (8 * b)) & 255).u8());
-                }
-                count += 1;
-                v = 0;
-                digits = 0;
-                minus = false;
-            }
-        }
-        return CTRes { ty: rty, value: count, text: data };
-    }
-    mut body := printed.copy();
-    while (body.len() > 0) && (body[body.len() - 1] == 10) {
-        body.pop()!;
-    }
-    if (rty != 0) && is_bool(&mut c, rty) {
-        return CTRes { ty: rty, value: same(body, "true").u64(), text: u8[] };
-    }
-    mut v := 0;
-    mut minus := false;
-    for i in body.len() {
-        if (i == 0) && (body[i] == 45) {
-            minus = true;
-        } else {
-            v = v.wrap_mul(10).wrap_add((body[i] - 48).u64());
-        }
-    }
-    if minus {
-        v = 0.wrap_sub(v);
-    }
-    return CTRes { ty: rty, value: v, text: u8[] };
-}
-fn ct_list_has_sub<a, b>(text: &a [u8], part: &b [u8]) -> bool {
-    mut i := 0;
-    while i + part.len() <= text.len() {
-        mut hit := true;
-        for j in part.len() {
-            if text[i + j] != part[j] {
-                hit = false;
-                break;
-            }
-        }
-        if hit {
-            return true;
-        }
-        i += 1;
-    }
-    return false;
 }
 fn slice_bytes<a>(text: &a [u8], start: u64, end: u64) -> u8[] {
     mut out := u8[];
@@ -33989,13 +32890,11 @@ fn module_binding<a>(c: &a mut C, pass: u64) {
     mut value := 0;
     mut text := u8[];
     if ct_call_ahead(&mut c) {
-        // `NAME := f(...);`: the run tier (C3). The call is evaluated when the constant is first
-        // used - by then every function's signature is known - by compiling and running a probe.
+        // Preserve the initializer position until the signatures are known.
         text = ct_take_call_text(&mut c);
         expect(&mut c, ";");
-        c.ct_calls.push(CtCall { module: module.copy(), name: name.copy(), text: text.copy(), is_static: 0 });
         constant_public := c.decl_public;
-        c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name,  public: constant_public, ty: CT_PENDING, value: 0, text: text });
+        c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name,  public: constant_public, ty: CT_PENDING, value: at_name + 2, text: text });
         return;
     }
     if kind(&mut c) == 3 {
@@ -34822,30 +33721,7 @@ fn constant_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
             name_buf = re.name;
         }
     }
-    if c.probe_mode != 0 {
-        // In a probe a module binding the probe has not been told is computed where it is read,
-        // by the value function the probe defines - never by another probe.
-        for i in c.constants.len() {
-            if same(c.constants[i].module, mod_buf) && same(c.constants[i].name, name_buf) && (c.constants[i].ty == CT_PENDING) {
-                pty := ct_pending_type(&mut c, i);
-                if is_type_id(pty) {
-                    if c.constants[i].public != 1 {
-                        home := c.constants[i].module.copy();
-                        kpub := c.constants[i].public;
-                        require_visible_level(&mut c, home, name_buf, kpub);
-                    }
-                    t := static_probe_init(&mut c, mod_buf, name_buf, "", 0, pty);
-                    if (pty == 3) || (pty == 2) || ((pty != 0) && (ct_seq_elem(&mut c, pty) != NO_TYPE)) || static_structured(&mut c, pty) {
-                        return own(&mut c, t, pty);
-                    }
-                    return val(t, pty);
-                }
-            }
-        }
-    }
-    if c.probe_mode == 0 {
-        resolve_pending_named(&mut c, mod_buf, name_buf);
-    }
+    resolve_pending_named(&mut c, mod_buf, name_buf);
     for i in c.constants.len() {
         k := &c.constants[i];
         if same(k.module, mod_buf) && same(k.name, name_buf) {
@@ -34959,99 +33835,6 @@ fn static_symbol<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u8[] {
     push_bytes(&mut out, n);
     return out;
 }
-// In a compile-time probe, whether `m::n` is the static whose value the probe is computing.
-fn static_pending_here<a, b>(m: &a [u8], n: &b [u8]) -> bool {
-    mut key := copy_bytes(m);
-    push_bytes(&mut key, "::");
-    push_bytes(&mut key, n);
-    pending := host::env("GRAIL_COMPTIME_PENDING");
-    return ct_list_has(pending, key);
-}
-fn ct_list_contains<a, b>(list: &a u8[][], item: &b [u8]) -> bool {
-    for i in list.len() {
-        if same(list[i], item) {
-            return true;
-        }
-    }
-    return false;
-}
-fn static_guard_symbol<a, b>(m: &a [u8], n: &b [u8]) -> u8[] {
-    mut out := copy_bytes("g_");
-    push_bytes(&mut out, m);
-    out.push(95);
-    push_bytes(&mut out, n);
-    return out;
-}
-// Inside a probe, the code a read of run-tier value `m::n` runs first: for a static (`memo` 1) its
-// guard says whether it is done; if not, the value function the probe defines computes it into
-// the static's word. For a module binding (`memo` 0) the value is computed at every read, as a
-// constant is a value at every use, and the guard only marks "being computed". A read that finds
-// it being computed is a cycle: the probe says which (grail_cycle__) and stops.
-fn static_probe_init<a, b, d, e>(c: &a mut C, m: &b [u8], n: &d [u8], sym: &e [u8], memo: u64, ty: u64) -> u64 {
-    guard := static_guard_symbol(m, n);
-    tag := ct_value_tag(m, n);
-    mut value_fn := copy_bytes("grail_value__");
-    push_bytes(&mut value_fn, tag);
-    mut cycle_fn := copy_bytes("grail_cycle__");
-    push_bytes(&mut cycle_fn, tag);
-    value_sym := mangle_name(&mut c, "grail_probe", value_fn);
-    cycle_sym := mangle_name(&mut c, "grail_probe", cycle_fn);
-    done := label(&mut c);
-    start := label(&mut c);
-    if (memo == 0) && !ct_list_contains(&c.ct_guards, guard) {
-        // A module binding's guard: defined once, with the entry stub (the internal assembler has
-        // no `.comm`, and a data section in the middle of a body would cut it).
-        c.ct_guards.push(guard.copy());
-    }
-    o(&mut c, "movq ");
-    o(&mut c, guard);
-    o(&mut c, "(%rip),%rax\n");
-    if memo != 0 {
-        o(&mut c, "cmpq $2,%rax\n");
-        jump(&mut c, "je", done);
-    }
-    o(&mut c, "cmpq $1,%rax\n");
-    jump(&mut c, "jne", start);
-    said := invoke(&mut c, cycle_sym, u64[]);
-    c.static_scratch = said;
-    stop := invoke(&mut c, "rt_comptime_cycle", u64[]);
-    c.static_scratch = stop;
-    mark(&mut c, start);
-    o(&mut c, "movq $1,");
-    o(&mut c, guard);
-    o(&mut c, "(%rip)\n");
-    mut t := 0;
-    if framed(&mut c, ty) {
-        // A plain record comes back as a result does (save_result); the static's word holds a box
-        // of its own, which word_reference reads as the record.
-        dest := call_dest(&mut c, ty);
-        if dest != 0 {
-            get(&mut c, dest, "%rdi");
-        }
-        call_out(&mut c, value_sym);
-        t = save_result(&mut c, ty);
-        if memo != 0 {
-            t = frame_box(&mut c, t, ty);
-        }
-    } else {
-        t = invoke(&mut c, value_sym, u64[]);
-    }
-    if memo != 0 {
-        get(&mut c, t, "%rax");
-        o(&mut c, "movq %rax,");
-        o(&mut c, sym);
-        o(&mut c, "(%rip)\nmovq $2,");
-    } else {
-        o(&mut c, "movq $0,");
-    }
-    o(&mut c, guard);
-    o(&mut c, "(%rip)\n");
-    mark(&mut c, done);
-    return t;
-}
-// A read of `m::n`, or a value with type NO_TYPE when no static has that name. A scalar is loaded
-// (a copy of the word); anything else is a shared borrow of the object, whose target is storage
-// outside every frame - the same external place a borrowed parameter's referent is.
 fn static_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
     k := find_static(&mut c, module, name);
     if k == 0 {
@@ -35069,12 +33852,6 @@ fn static_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
         fail(&mut c, "internal: a static is read before its type is known");
     }
     sym := static_symbol(&mut c, real_mod, real_name);
-    if c.probe_mode != 0 {
-        static_resolve(&mut c, k - 1);
-        if (c.statics[k - 1].state == 2) && (c.statics[k - 1].ready == 0) {
-            static_probe_init(&mut c, real_mod, real_name, sym, 1, ty);
-        }
-    }
     o(&mut c, "leaq ");
     o(&mut c, sym);
     o(&mut c, "(%rip),%rax\n");
@@ -35112,11 +33889,7 @@ fn static_baked_type<a>(c: &a mut C, ty: u64) -> bool {
 // ---- baked records and tables of them (module-values stage 4) --------------------------------------
 //
 // A baked type is an integer, a bool, a string, bytes, a vector of baked types, or a plain record
-// (not C-laid-out, not an enum, not opaque, not generic) whose fields are baked types. The run tier
-// hands a structured value back as a flat stream the probe prints (static_dump_src) and the
-// compiler reads in the same order (static_bake): a number per line (integers signed or unsigned
-// as their type is, a bool as 0/1), a string as its length then its bytes, a vector as its length
-// then its elements, a record as its fields in declaration order.
+// (not C-laid-out, not an enum, not opaque, not generic) whose fields are baked types.
 fn static_baked_type_at<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
     if (16 < depth) || !is_type_id(ty) {
         return false;
@@ -35158,86 +33931,11 @@ fn static_structured<a>(c: &a mut C, ty: u64) -> bool {
     }
     return static_baked_type_at(&mut c, ty, 0);
 }
-// Probe source that prints the value of `expr` (of type `ty`) in the flat form static_bake reads.
-fn static_dump_src<a, b>(c: &a mut C, ty: u64, expr: &b [u8], depth: u64, out: &a mut u8[]) {
-    if is_bool(&mut c, ty) {
-        push_bytes(&mut out, "    if ");
-        push_bytes(&mut out, expr);
-        push_bytes(&mut out, " {\n        println(1);\n    } else {\n        println(0);\n    }\n");
-        return;
-    }
-    if integer(&mut c, ty) {
-        if (ty != 0) && (ty_mode(&mut c, ty) != 0) {
-            push_bytes(&mut out, "    println((");
-            push_bytes(&mut out, expr);
-            push_bytes(&mut out, ").i64());\n");
-        } else {
-            push_bytes(&mut out, "    println((");
-            push_bytes(&mut out, expr);
-            push_bytes(&mut out, ").u64());\n");
-        }
-        return;
-    }
-    if ty == 3 {
-        push_bytes(&mut out, "    println(");
-        push_bytes(&mut out, expr);
-        push_bytes(&mut out, ".len());\n    println(\"{}\", ");
-        push_bytes(&mut out, expr);
-        push_bytes(&mut out, ");\n");
-        return;
-    }
-    mut loopvar := copy_bytes("grail_probe_i");
-    decimal(&mut loopvar, depth);
-    if (ty == 2) || (ty_kind(&mut c, ty) == 6) {
-        mut elem := int_type(&mut c, 8, 0);
-        if ty != 2 {
-            elem = ty_arg(&mut c, ty);
-        }
-        push_bytes(&mut out, "    println(");
-        push_bytes(&mut out, expr);
-        push_bytes(&mut out, ".len());\n    for ");
-        push_bytes(&mut out, loopvar);
-        push_bytes(&mut out, " in ");
-        push_bytes(&mut out, expr);
-        push_bytes(&mut out, ".len() {\n");
-        mut item := copy_bytes(expr);
-        item.push(91);
-        push_bytes(&mut item, loopvar);
-        item.push(93);
-        static_dump_src(&mut c, elem, item, depth + 1, &mut out);
-        push_bytes(&mut out, "    }\n");
-        return;
-    }
-    d := ty_arg(&mut c, ty);
-    first := c.decls[d].first;
-    for j in c.decls[d].count {
-        mut field := copy_bytes(expr);
-        field.push(46);
-        push_bytes(&mut field, c.fields[first + j].name);
-        fty := c.fields[first + j].ty;
-        static_dump_src(&mut c, fty, field, depth, &mut out);
-    }
-    return;
-}
-// One number of the flat form, signed or not, and the newline after it.
+// The frozen representation uses little-endian words, not a text protocol.
 fn static_read_num<a>(text: &a [u8], at: &a mut u64) -> u64 {
-    mut v := 0;
-    mut minus := false;
-    if (at.* < text.len()) && (text[at.*] == 45) {
-        minus = true;
-        at.* = at.* + 1;
-    }
-    while (at.* < text.len()) && (48 <= text[at.*]) && (text[at.*] <= 57) {
-        v = v.wrap_mul(10).wrap_add((text[at.*] - 48).u64());
-        at.* = at.* + 1;
-    }
-    if at.* < text.len() {
-        at.* = at.* + 1;
-    }
-    if minus {
-        return 0.wrap_sub(v);
-    }
-    return v;
+    word := ct_read_le(text, at.*, 8);
+    at.* = at.* + 8;
+    return word;
 }
 fn static_quad_label<a>(c: &a mut C, word: u64, is_label: u64) {
     o(&mut c, ".quad ");
@@ -35288,7 +33986,7 @@ fn static_bake<a>(c: &a mut C, ty: u64, text: &a [u8], at: &a mut u64, is_label:
                 bytes.push(text[at.* + j]);
             }
         }
-        at.* = at.* + n + 1;
+        at.* = at.* + n;
         return static_seq_object(&mut c, &bytes, n);
     }
     if (ty == 2) || (ty_kind(&mut c, ty) == 6) {
@@ -35490,41 +34188,13 @@ fn static_quad<a>(c: &a mut C, value: u64) {
     }
     return;
 }
-// The storage of static `i`, in its module's part. `ready` is 0 only inside the probe computing
-// this static: its storage exists so the probe links, and every read of it stops the probe.
-fn static_emit<a, b>(c: &a mut C, i: u64, ready: u64, value: u64, text: &b [u8]) {
+fn static_emit<a, b>(c: &a mut C, i: u64, value: u64, text: &b [u8]) {
     module := c.statics[i].module.copy();
     name := c.statics[i].name.copy();
     ty := c.statics[i].ty;
     unit := unit_module(&mut c, module);
     part(&mut c, unit);
     sym := static_symbol(&mut c, module, name);
-    if ready == 0 {
-        // A probe's run-tier static: a writable word the first read fills, and its guard
-        // (0 not started, 1 being computed, 2 done).
-        o(&mut c, ".pushsection .data\n.p2align 3\n.globl ");
-        o(&mut c, sym);
-        o(&mut c, "\n");
-        if (c.pic != 0) && (c.plat == 0) {
-            o(&mut c, ".hidden ");
-            o(&mut c, sym);
-            o(&mut c, "\n");
-        }
-        o(&mut c, sym);
-        o(&mut c, ":\n.quad 0\n");
-        guard := static_guard_symbol(module, name);
-        o(&mut c, ".globl ");
-        o(&mut c, guard);
-        o(&mut c, "\n");
-        if (c.pic != 0) && (c.plat == 0) {
-            o(&mut c, ".hidden ");
-            o(&mut c, guard);
-            o(&mut c, "\n");
-        }
-        o(&mut c, guard);
-        o(&mut c, ":\n.quad 0\n.popsection\n");
-        return;
-    }
     if c.plat == 1 {
         o(&mut c, ".pushsection __DATA,__const\n");
     } else if c.pic != 0 {
@@ -35543,18 +34213,15 @@ fn static_emit<a, b>(c: &a mut C, i: u64, ready: u64, value: u64, text: &b [u8])
         }
         o(&mut c, sym);
         o(&mut c, ":\n.quad ");
-        static_quad(&mut c, value * ready);
+        static_quad(&mut c, value);
         o(&mut c, "\n.popsection\n");
         return;
     }
     if static_structured(&mut c, ty) {
         // A record or a table of objects: every nested object first, then the static's word.
-        mut word := 0;
         mut flag := 0;
-        if ready != 0 {
-            mut at := 0;
-            word = static_bake(&mut c, ty, text, &mut at, &mut flag);
-        }
+        mut at := 0;
+        word := static_bake(&mut c, ty, text, &mut at, &mut flag);
         o(&mut c, ".p2align 3\n.globl ");
         o(&mut c, sym);
         o(&mut c, "\n");
@@ -35573,36 +34240,34 @@ fn static_emit<a, b>(c: &a mut C, i: u64, ready: u64, value: u64, text: &b [u8])
     // element, a word for everything else. The run tier hands a table back in C layout.
     mut bytes := u8[];
     mut n := 0;
-    if ready != 0 {
-        if ty == 3 {
-            n = text.len();
-            for j in text.len() {
-                bytes.push(text[j]);
+    if ty == 3 {
+        n = text.len();
+        for j in text.len() {
+            bytes.push(text[j]);
+        }
+    } else {
+        elem := ct_seq_elem(&mut c, ty);
+        e := carray_elem_of(&mut c, elem);
+        size := e[0];
+        signed := e[1];
+        mut width := 8;
+        if e[2] == 3 {
+            width = 1;
+        }
+        if e[2] == 4 {
+            width = 4;
+        }
+        n = value;
+        for j in n {
+            mut w := 0;
+            for b in size {
+                w = w | (text[j * size + b].u64() << (8 * b));
             }
-        } else {
-            elem := ct_seq_elem(&mut c, ty);
-            e := carray_elem_of(&mut c, elem);
-            size := e[0];
-            signed := e[1];
-            mut width := 8;
-            if e[2] == 3 {
-                width = 1;
+            if (signed != 0) && (size < 8) && (((w >> (8 * size - 1)) & 1) != 0) {
+                w = w | 0.wrap_sub(1 << (8 * size));
             }
-            if e[2] == 4 {
-                width = 4;
-            }
-            n = value;
-            for j in n {
-                mut w := 0;
-                for b in size {
-                    w = w | (text[j * size + b].u64() << (8 * b));
-                }
-                if (signed != 0) && (size < 8) && (((w >> (8 * size - 1)) & 1) != 0) {
-                    w = w | 0.wrap_sub(1 << (8 * size));
-                }
-                for b in width {
-                    bytes.push((w >> (8 * b)) & 255);
-                }
+            for b in width {
+                bytes.push((w >> (8 * b)) & 255);
             }
         }
     }
@@ -35663,7 +34328,7 @@ fn static_fact<a>(c: &a mut C, i: u64, kind: &a mut u64, fact: &a mut u64) {
         return;
     }
     static_resolve(&mut c, i);
-    if (c.statics[i].state != 2) || (c.statics[i].ready == 0) {
+    if (c.statics[i].state != 2) {
         return;
     }
     ty := c.statics[i].ty;
@@ -35756,7 +34421,6 @@ fn static_declaration<a>(c: &a mut C, pass: u64) {
                 imported: 0,
                 init_at: 0,
                 state: 0,
-                ready: 0,
                 value: 0,
                 text: u8[],
                 fact_kind: 0,
@@ -35778,62 +34442,19 @@ fn static_declaration<a>(c: &a mut C, pass: u64) {
             fail(&mut c, "a static needs an initialiser: `static NAME: T = value;`");
         }
         c.statics[i].init_at = c.pos + 1;
-        if kind_at(&mut c, c.pos + 1) == 64 {
-            advance(&mut c);
-            advance(&mut c);
-            if ct_call_ahead(&mut c) {
-                call := ct_take_call_text(&mut c);
-                c.ct_calls.push(CtCall { module: module.copy(), name: name.copy(), text: call, is_static: 1 });
-            }
-        } else if static_structured(&mut c, ty) && (kind_at(&mut c, c.pos + 1) == 1) {
-            advance(&mut c);
-            if !ct_call_ahead(&mut c) {
-                literal := static_literal_text(&mut c);
-                c.ct_calls.push(CtCall { module: module.copy(), name: name.copy(), text: literal, is_static: 1 });
-            }
-        }
         static_skip_item(&mut c);
         return;
     }
     static_resolve(&mut c, i);
     value := c.statics[i].value;
     text := c.statics[i].text.copy();
-    ready := c.statics[i].ready;
-    static_emit(&mut c, i, ready, value, text);
+    static_emit(&mut c, i, value, text);
     static_skip_item(&mut c);
     return;
 }
 // Evaluate static `i`'s initialiser once, where it is written: at its declaration in the third pass,
 // or earlier when the prover, an interface or the function cache asks for its value first. The
 // type rules run first, so a refusal reads the same whichever asks. The value is kept on the entry.
-// A static's written-out value, from here to the `;` at bracket depth 0, as source text.
-fn static_literal_text<a>(c: &a mut C) -> u8[] {
-    first := c.pos;
-    mut depth := 0;
-    while true {
-        k := kind(&mut c);
-        if k == 0 {
-            fail(&mut c, "a static's initialiser ends at `;`");
-        }
-        if (k == 40) || (k == 91) || (k == 123) {
-            depth += 1;
-        }
-        if ((k == 41) || (k == 93) || (k == 125)) && (depth > 0) {
-            depth -= 1;
-        }
-        if (k == 59) && (depth == 0) {
-            break;
-        }
-        advance(&mut c);
-    }
-    start := c.toks[first].start;
-    end := c.toks[c.pos - 1].end;
-    mut out := u8[];
-    for i in start..end {
-        out.push(c.src[i]);
-    }
-    return out;
-}
 fn static_resolve<a>(c: &a mut C, i: u64) {
     if (c.statics[i].imported != 0) || (c.statics[i].state != 0) || (c.statics[i].init_at == 0) {
         return;
@@ -35855,62 +34476,40 @@ fn static_resolve<a>(c: &a mut C, i: u64) {
     ty := c.statics[i].ty;
     at_name := c.statics[i].at;
     static_type_rules(&mut c, ty, at_name);
+    root := ct_root(&mut c, name);
+    c.ct.roots.push(root);
     c.pos = c.statics[i].init_at;
     init := c.pos;
     mut value := 0;
     mut text := u8[];
-    mut ready := 1;
     k := kind(&mut c);
     if k == 64 {
         advance(&mut c);
         if !ct_call_ahead(&mut c) {
             fail(&mut c, "`@` on a static's initialiser takes a call: `static TABLE: u64[] = @build();`");
         }
+        start := c.pos;
         call := ct_take_call_text(&mut c);
-        after_call := c.pos;
-        mut key := module.copy();
-        push_bytes(&mut key, "::");
-        push_bytes(&mut key, name);
-        if c.probe_mode != 0 {
-            // Inside a probe a run-tier static is computed by the probe itself, on first read
-            // (static_value): no probe starts another.
-            ready = 0;
-        } else {
-            c.pos = init;
-            r := run_tier(&mut c, module, call, key);
-            if r.ty != ty {
-                mut msg := copy_bytes("static `");
-                push_bytes(&mut msg, name);
-                push_bytes(&mut msg, "` is declared `");
-                push_bytes(&mut msg, source_type_name(&mut c, ty));
-                push_bytes(&mut msg, "`, and `@");
-                push_bytes(&mut msg, call);
-                push_bytes(&mut msg, "` gives `");
-                push_bytes(&mut msg, source_type_name(&mut c, r.ty));
-                push_bytes(&mut msg, "`");
-                static_refuse(&mut c, init, msg);
-            }
-            value = r.value;
-            text = r.text;
-            c.pos = after_call;
+        c.pos = start;
+        r := ct_freeze(&mut c, NO_TYPE);
+        if r.ty != ty {
+            mut msg := copy_bytes("static `");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, "` is declared `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "`, and `@");
+            push_bytes(&mut msg, call);
+            push_bytes(&mut msg, "` gives `");
+            push_bytes(&mut msg, source_type_name(&mut c, r.ty));
+            push_bytes(&mut msg, "`");
+            static_refuse(&mut c, init, msg);
         }
+        value = r.value;
+        text = r.text;
     } else if static_structured(&mut c, ty) && (k == 1) && !ct_call_ahead(&mut c) {
-        // `static ORIGIN: P = P { x: 1, y: 2 };` (or `R[R { .. }, ..]`): the value is written out
-        // and computed while compiling by the same probe an `@f()` runs, typed by the declaration.
-        literal := static_literal_text(&mut c);
-        after_literal := c.pos;
-        mut key := module.copy();
-        push_bytes(&mut key, "::");
-        push_bytes(&mut key, name);
-        if c.probe_mode != 0 {
-            ready = 0;
-        } else {
-            c.pos = init;
-            r := run_tier_typed(&mut c, module, literal, key, ty);
-            value = r.value;
-            text = r.text;
-            c.pos = after_literal;
-        }
+        r := ct_freeze(&mut c, ty);
+        value = r.value;
+        text = r.text;
     } else if k == 3 {
         if ty != 3 {
             mut msg := copy_bytes("a string literal initialises a `string` static; this one is `");
@@ -36015,7 +34614,7 @@ fn static_resolve<a>(c: &a mut C, i: u64) {
     expect(&mut c, ";");
     c.statics[i].value = value;
     c.statics[i].text = text;
-    c.statics[i].ready = ready;
+    c.ct.roots.pop()!;
     c.statics[i].state = 2;
     c.module = saved_module;
     if file != saved_file {
@@ -36651,9 +35250,8 @@ fn resolve_modules<a>(c: &a mut C, offset: u64) {
         }
         text := host::read_file(path);
         mut name := module_decl_of(text);
-        // The entry file is the one file that may omit its `module` line: index 2, or index 3 in a
-        // compile-time probe, where the probe's own synthesized file comes first (toplevel's rule).
-        entry_at := 2 + c.probe_mode;
+        // The entry file is the one file that may omit its `module` line.
+        entry_at := 2;
         if (i == entry_at) && (name.len() == 0) {
             name = "main".copy();
         }
@@ -37170,7 +35768,7 @@ fn toplevel<a>(c: &a mut C, pass: u64) {
         m = ident(&mut c);
         expect(&mut c, ";");
     } else {
-        entry_file := (c.file == 2) || ((c.file == 3) && (c.probe_mode != 0));
+        entry_file := c.file == 2;
         if !entry_file || raw != 0 {
             fail(&mut c, "dependency files require an explicit module");
         }
@@ -43620,7 +42218,7 @@ fn static_cstr_bytes<a>(c: &a mut C, bytes: u8[]) -> Val {
 // `@embed("path")`: the bytes of a file, read while compiling and placed in the program as
 // read-only data, as a `u8[]`. The path is relative to the source file that names it. A build that
 // embeds a file is not served from the build cache, which keys on sources only.
-fn embed_file<a>(c: &a mut C) -> Val {
+fn embed_bytes<a>(c: &a mut C) -> u8[] {
     advance(&mut c);
     advance(&mut c);
     expect(&mut c, "(");
@@ -43649,13 +42247,17 @@ fn embed_file<a>(c: &a mut C) -> Val {
         push_bytes(&mut joined, rel);
         path = joined;
     }
-    if host::exists(path) == 0 {
-        mut msg := copy_bytes("@embed cannot read ");
-        push_bytes(&mut msg, path);
-        fail(&mut c, msg);
-    }
     c.embed_used = 1;
-    bytes := host::read_file(path);
+    if let Some(bytes) = cli::frozen_embed(path) {
+        return bytes;
+    }
+    mut msg := copy_bytes("@embed cannot read ");
+    push_bytes(&mut msg, path);
+    fail(&mut c, msg);
+    return u8[];
+}
+fn embed_file<a>(c: &a mut C) -> Val {
+    bytes := embed_bytes(&mut c);
     ptr := rodata_bytes(&mut c, &bytes);
     n := imm(&mut c, bytes.len());
     t := invoke(&mut c, "rt_bytes_from", two(ptr, n));
@@ -45363,9 +43965,6 @@ fn check_field_access<a, b>(c: &a mut C, d: u64, k: u64, at: u64, what: &b [u8])
     }
     here := module_copy(&mut c);
     if same(here, dmod) || same(here, "runtime") || same(dmod, "runtime") {
-        return;
-    }
-    if (c.probe_mode != 0) && same(here, "grail_probe") {
         return;
     }
     if (level == 2) && same_crate(&c, here, dmod) {
@@ -61399,7 +59998,7 @@ fn type_literal_ahead<a, b>(c: &a mut C, name: &b [u8]) -> bool {
 // could move, mutate or borrow it into something longer-lived, a closure in its scope, a shadowing
 // declaration - keeps the fresh vector.
 fn promote_literal_ok<a>(c: &a mut C, cty: u64) -> bool {
-    if (c.raw != 0) || (c.probe_mode != 0) {
+    if c.raw != 0 {
         return false;
     }
     elem := ct_seq_elem(&mut c, cty);
@@ -62449,16 +61048,6 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
             }
             fail(&mut c, "a field from @for has .name and .index (and x.@f for the value)");
         }
-    }
-    if (k == 64) && (c.probe_mode != 0) {
-        // Inside a probe, `@f(...)` is the same value computed now: call it, rather than start
-        // another probe (which would compile this same program again).
-        after_at := c.pos + 1;
-        c.pos = after_at;
-        if ct_call_ahead(&mut c) {
-            return primary(&mut c, expected);
-        }
-        c.pos = after_at - 1;
     }
     if k == 64 {
         advance(&mut c);
@@ -77530,7 +76119,6 @@ fn iface_rec_static<a>(c: &a mut C, p: &a mut IR) {
                     imported: 1,
                     init_at: 0,
                     state: 2,
-                    ready: 1,
                     value: 0,
                     text: u8[],
                     fact_kind: fact_kind,
@@ -80469,8 +79057,6 @@ pub fn main() -> u64 {
         closure_prev: u64[],
         import_slots: u64[],
         import_keys: u64[],
-        ct_done_slots: u64[],
-        ct_done_keys: u64[],
         ty_slots: u64[],
         ty_keys: u64[],
         caps_stamp: u64[],
@@ -80522,7 +79108,6 @@ pub fn main() -> u64 {
         array_big: 0,
         array_big_at: 0,
         array_fresh: u64[],
-        probe_mode: 0,
         ct_loop_names: u8[][],
         ct_loop_decls: u64[],
         ct_loop_index: u64[],
@@ -80546,16 +79131,10 @@ pub fn main() -> u64 {
         inherent_types: u64[],
         constants: Constant[],
         statics: Static[],
-        ct_calls: CtCall[],
-        ct_done: CtDone[],
+        ct: ct_machine(),
         const_later: u64[],
         const_later_public: u64[],
         const_replay: 0,
-        r4_on: 0,
-        r4_keep: u64[],
-        ct_guards: u8[][],
-        ct_deps_path: u8[],
-        static_scratch: 0,
         impl_params: ImplParams[],
         receiver: 0,
         receiver_ty: NO_TYPE,
@@ -81072,11 +79651,6 @@ pub fn main() -> u64 {
             // can see what the compiler generated without a debugger (docs/design/derives.md).
             c.dr_trace = 1;
             offset += 1;
-        } else if same(option, "--comptime-probe") {
-            // Internal: this compile builds the probe for a compile-time call. The probe file comes
-            // first, so the program's own entry file (which may omit its `module` line) is second.
-            c.probe_mode = 1;
-            offset += 1;
         } else if same(option, "--skip-body") {
             // Internal: a function body an earlier run of this same compile reported an error in
             // (`FILE:POS`). It is skipped, so the run goes on to the next error.
@@ -81567,7 +80141,6 @@ pub fn main() -> u64 {
         if pass == 2 {
             jobs::phase("declarations");
             c.impls_known = 1;
-            r4_compute(&mut c);
             par_start(&mut c, n);
             dr_load(&mut c, n);
             // From the bodies on, a check writes no text (`quiet`): its units are check units, with
@@ -81651,15 +80224,7 @@ pub fn main() -> u64 {
                     }
                 }
             }
-            // Every run-tier value of the build in one probe (comptime-speed R2), before anything
-            // asks for one: the interfaces below, the function cache's surface, the bodies.
-            ct_batch(&mut c);
-            // A value the batch could not give (it failed, or a cycle) is computed now by its own
-            // probe, which reports the failure at the value - before the interfaces and the
-            // function cache's surface, which need every value's type.
-            if c.probe_mode == 0 {
-                resolve_all_pending(&mut c);
-            }
+            resolve_all_pending(&mut c);
             iface_emit_all(&mut c);
         }
         if (pass == 1) && (c.shift_decls != 0) {
@@ -81674,7 +80239,7 @@ pub fn main() -> u64 {
             // The declaration surface is final once every declaration is known. Both hashes are
             // computed once, here, before the first body is emitted: a declaration synthesised
             // while a body is emitted must not move the surface under the bodies that follow it.
-            c.fn_flags = fn_flags_now(&mut c, 0);
+            c.fn_flags = fn_flags_now(&mut c);
             c.fn_surface = fn_surface_now(&mut c);
             fn_surface_build(&mut c);
             fncache::ensure(c.fn_dir);
@@ -81725,13 +80290,8 @@ pub fn main() -> u64 {
     // Every body is emitted: the effect claims are settled over the whole call graph.
     jobs::phase("drops-vtables");
     fx_solve(&mut c);
-    // A probe is not the program: its job is to run initialisers, and a body it compiles may read a
-    // value through a lazy initialiser the program itself never calls. Claims are the program's.
-    if c.probe_mode == 0 {
-        fx_report(&mut c);
-        err_solve(&mut c);
-    }
-    ct_write_deps(&mut c);
+    fx_report(&mut c);
+    err_solve(&mut c);
     if c.skip_bodies.len() != 0 {
         // Standalone `--emit-interface` still publishes the checked declarations (and manifest)
         // before rejecting body errors, so callers can be checked against those interfaces.
@@ -81826,7 +80386,7 @@ pub fn main() -> u64 {
         // No function in the entry file can be the program's entry. Say that at the file the caller
         // named: the last pass to run read a standard module, and this refusal used to point into
         // lib/result.grl - a location in a file the user never mentioned.
-        at := 2 + c.probe_mode;
+        at := 2;
         if c.file != at {
             load_file(&mut c, at);
             c.file = at;
@@ -81883,18 +80443,6 @@ pub fn main() -> u64 {
     // The entry stub and the process state (rt_state, the TLS bases, .note.GNU-stack) exist once per
     // program and belong to no module, so they get their own synthetic part.
     part(&mut c, "__start");
-    if c.ct_guards.len() != 0 {
-        o(&mut c, ".pushsection .data\n.p2align 3\n");
-        for g in c.ct_guards.len() {
-            gname := c.ct_guards[g].copy();
-            o(&mut c, ".globl ");
-            o(&mut c, gname);
-            o(&mut c, "\n");
-            o(&mut c, gname);
-            o(&mut c, ":\n.quad 0\n");
-        }
-        o(&mut c, ".popsection\n");
-    }
     if (c.target == 3) {
         // A PE image starts without arguments: the loader leaves argv to the runtime, which reads
         // the Win32 command line. The process state words start empty and are filled by
@@ -81986,10 +80534,7 @@ pub fn main() -> u64 {
     }
     // The leak check: balanced -> return, a leak -> abort, a leak after a contained task failure ->
     // a note on fd 2 and a normal exit (rt_leak_exit; see task-failure-containment.md).
-    if c.probe_mode == 0 {
-        // A probe keeps the values it built on purpose (statics initialised lazily inside it).
         o(&mut c, "call rt_leak_exit\n");
-    }
     o(&mut c, "call rt_shutdown\n");
     emit_exit(&mut c, "movq %r14,%rdi\n");
     if c.target == 3 {
@@ -82022,7 +80567,7 @@ pub fn main() -> u64 {
     }
     }
     }
-    if report_inputs && (c.probe_mode == 0) {
+    if report_inputs {
         fx_inputs(&mut c, input_selector);
     }
     if (c.fn_dir.len() != 0) && (c.fn_quiet == 0) {
