@@ -1,6 +1,6 @@
 # Grail foundations plan
 
-Status: **complete for review**. Covers all three research waves (32 studies) and the owner's
+Status: **adopted; implementation status per decision in [section 9](#9-implementation-status)**. Covers all three research waves (32 studies) and the owner's
 platform decisions. Evidence for every decision is in
 [research/experiments/foundations44](../../research/experiments/foundations44/README.md); the
 [synthesis](../../research/experiments/foundations44/synthesis/README.md) has the full defect
@@ -245,9 +245,9 @@ Owner decision: maximise support; a target's cost is verification, not code.
 Hosted runners have no GPU or real-time audio, so each release also gets a hardware pass on the
 owner's machines: Vulkan on Linux, D3D12 on Windows and Metal on both Macs for the GPU layout and
 readback gates, native Windows beyond Wine, and Abundance and Mothership smoke tests including
-audio latency. Native runners for macOS and Windows
-are required work for 0.7: release CI cross-builds Windows x86-64 and macOS objects, Windows
-ARM64 isn't built at all yet, and full native release qualification is outstanding.
+audio latency. Native runners for macOS and Windows were required work: the hosted native corpus
+now runs on Windows x64 and ARM64 and Apple silicon, Windows ARM64 compilers are built, and the
+owner's hardware pass remains outstanding (section 9).
 
 ### Modules and packages
 
@@ -408,3 +408,145 @@ eight studies and one review through the configured model fallback. The coordina
 wrote three studies (`builds`, `review`, `overflow`). Attribution per study is listed in the
 [research record](../../research/experiments/foundations44/README.md). Adversarial reviewers
 checked the wave records, the synthesis and this plan against the studies.
+
+## 9. Implementation status
+
+Audited against `main` for 1.0. **Implemented** means built and tested on `main` (commit links
+below; gate rows refer to `research/experiments/foundations44/gate/accept.py`). **Partial** says which
+part exists. **Deferred** and **Not implemented** give the reason. The containment gate passes 47 of
+its 49 rows on `main`; S08 and S09 currently fail on regressions reported to their owners.
+
+### Values, places and ownership
+
+| Decision | Status | Evidence |
+|---|---|---|
+| Values move by default; `Copy` is opt-in | Implemented | Language rule; the book's [ownership chapter](../../book/chapters/ownership.md) |
+| Projections are places: indices checked once, only the final value copied; a mutating index is a borrow conflict | Implemented | [b4a02f27](https://github.com/graillang/grail/commit/b4a02f27), [9175cfca](https://github.com/graillang/grail/commit/9175cfca) |
+| Record literals fill omitted fields only from declared defaults | Implemented | [02968ee0](https://github.com/graillang/grail/commit/02968ee0) (M01, M02) |
+| Linear types; results and task outcomes must be handled | Implemented | [5cfcc25b](https://github.com/graillang/grail/commit/5cfcc25b), [38b52a15](https://github.com/graillang/grail/commit/38b52a15), [0493f01e](https://github.com/graillang/grail/commit/0493f01e), [d5843af4](https://github.com/graillang/grail/commit/d5843af4), [395d53a9](https://github.com/graillang/grail/commit/395d53a9) (V02; files, processes and sockets are linear) |
+
+### Borrowing
+
+| Decision | Status | Evidence |
+|---|---|---|
+| Per-path borrow checking without lifetime annotations in ordinary code | Implemented | [ec72fa2b](https://github.com/graillang/grail/commit/ec72fa2b), [2ff48695](https://github.com/graillang/grail/commit/2ff48695) (edge-sensitive and loop loans) |
+| A fixed, deterministic analysis budget; over-budget code is rejected | Partial | The liveness analysis has a fixed budget (`LV_BUDGET` in `compiler/native.grl`); a single refusal rule for every analysis is not yet gated |
+| A destructor counts as a use of what its value borrows | Implemented | [26866a02](https://github.com/graillang/grail/commit/26866a02) (S07) |
+| Lifetimes in a callable type belong to that type | Implemented | [844a90c9](https://github.com/graillang/grail/commit/844a90c9) (S01 gate row) |
+| Generic associated types | Deferred | By decision: lending uses concrete borrowed results, fixed lending interfaces and scoped callbacks |
+
+### Errors, patterns and waits
+
+| Decision | Status | Evidence |
+|---|---|---|
+| `?`, `??` and `expect(reason)` only on results and options, choosing by tag; postfix `!` removed | Implemented | [a41ae3ba](https://github.com/graillang/grail/commit/a41ae3ba) (V01) |
+| Exhaustive, reachable matches including nested payloads and integer ranges; extensible public enums | Implemented | [f0c05da6](https://github.com/graillang/grail/commit/f0c05da6), [6f01594a](https://github.com/graillang/grail/commit/6f01594a), [54af7422](https://github.com/graillang/grail/commit/54af7422) |
+| A match inspects without taking; bindings own only after the guard | Implemented | [7ea5e210](https://github.com/graillang/grail/commit/7ea5e210), [2272f197](https://github.com/graillang/grail/commit/2272f197) |
+| Guarded arms never count toward exhaustiveness | Implemented | [165eeebc](https://github.com/graillang/grail/commit/165eeebc) (S22) |
+| Wait operations return `WaitError` results; cancelled reads are not end-of-file | Implemented | [5860cc23](https://github.com/graillang/grail/commit/5860cc23), [a3e276d0](https://github.com/graillang/grail/commit/a3e276d0) (V04, V05) |
+
+### Numbers
+
+| Decision | Status | Evidence |
+|---|---|---|
+| Checked arithmetic and narrowing in every profile, SIMD and atomics included; wrapping is explicit | Implemented | [2a92161b](https://github.com/graillang/grail/commit/2a92161b), [153aecad](https://github.com/graillang/grail/commit/153aecad), [1f734666](https://github.com/graillang/grail/commit/1f734666) (S21, C6) |
+| Strict IEEE floats; moving bits preserves them; NaN payloads unspecified, canonicalized where deterministic code observes bits | Implemented | [b08f1c98](https://github.com/graillang/grail/commit/b08f1c98), [3082dfde](https://github.com/graillang/grail/commit/3082dfde), [43e20aa6](https://github.com/graillang/grail/commit/43e20aa6) (N04; owner decision recorded in [d9aa3b49](https://github.com/graillang/grail/commit/d9aa3b49)) |
+| No fast-math switch; explicit `mul_add`; named reduction trees | Implemented | [3082dfde](https://github.com/graillang/grail/commit/3082dfde) |
+
+### Text
+
+| Decision | Status | Evidence |
+|---|---|---|
+| `&str`/`string` separate from bytes; validated once; boundary-checked slicing; no integer subscript | Implemented | [c89d360a](https://github.com/graillang/grail/commit/c89d360a), [01fe1c03](https://github.com/graillang/grail/commit/01fe1c03), [49b51e5e](https://github.com/graillang/grail/commit/49b51e5e) |
+| Static string literals; interpolation only in f-strings | Implemented | [9af009a8](https://github.com/graillang/grail/commit/9af009a8), [fcb72143](https://github.com/graillang/grail/commit/fcb72143) (V12) |
+
+### Unsafe and the memory model
+
+| Decision | Status | Evidence |
+|---|---|---|
+| `unsafe fn` obligation survives function values, generics and interfaces | Implemented | [d94eb235](https://github.com/graillang/grail/commit/d94eb235), [fb201d14](https://github.com/graillang/grail/commit/fb201d14) (S02, S03) |
+| Unchecked operations need an `unsafe` block inside an `unsafe fn` too | Implemented | [d21caa6f](https://github.com/graillang/grail/commit/d21caa6f) |
+| A package can declare that it contains no `unsafe` | Not implemented | Pending: no manifest declaration exists yet |
+| Pointer provenance; raw pointers keep their source borrow to last use | Implemented | [cafd5e05](https://github.com/graillang/grail/commit/cafd5e05), [27bbc3ca](https://github.com/graillang/grail/commit/27bbc3ca) (S18) |
+| Expose/recover, uninitialized, unaligned and volatile operations; plain addresses | Implemented | [5a9050dd](https://github.com/graillang/grail/commit/5a9050dd), [034fa35c](https://github.com/graillang/grail/commit/034fa35c), [7bdfcaff](https://github.com/graillang/grail/commit/7bdfcaff), [73f18a12](https://github.com/graillang/grail/commit/73f18a12) (S17, S19) |
+| A checking interpreter over the typed IR is the reference for unsafe code | Partial | [4cf35477](https://github.com/graillang/grail/commit/4cf35477), [5dada1cd](https://github.com/graillang/grail/commit/5dada1cd), [b0a2eccb](https://github.com/graillang/grail/commit/b0a2eccb), [da89542d](https://github.com/graillang/grail/commit/da89542d), [7367efb1](https://github.com/graillang/grail/commit/7367efb1); corpus coverage is recorded in [88405f17](https://github.com/graillang/grail/commit/88405f17), not yet every case |
+
+### Closures and generics
+
+| Decision | Status | Evidence |
+|---|---|---|
+| Non-escaping callback parameters by default; retention marked with `keep` | Implemented | [be140350](https://github.com/graillang/grail/commit/be140350) |
+| Captures borrow by default; `copy`/`move` capture lists; `Fn`, `FnMut`, `FnOnce` | Implemented | [6edff074](https://github.com/graillang/grail/commit/6edff074), [89c4dc17](https://github.com/graillang/grail/commit/89c4dc17), [a12bfe77](https://github.com/graillang/grail/commit/a12bfe77) |
+| Owning type erasure is explicit and boxed (`^Fn`, `^dyn`) | Implemented | [be140350](https://github.com/graillang/grail/commit/be140350), [a7f4b8b7](https://github.com/graillang/grail/commit/a7f4b8b7) |
+| Every instantiation specialized; complete instance identity; growing polymorphic recursion rejected | Implemented | [0058e918](https://github.com/graillang/grail/commit/0058e918), [c8f5bd01](https://github.com/graillang/grail/commit/c8f5bd01) (S05, S06) |
+
+### Effects, concurrency and tasks
+
+| Decision | Status | Evidence |
+|---|---|---|
+| Checked effect sets on functions and callable types, invocation and cleanup separately | Implemented | [9acd9af3](https://github.com/graillang/grail/commit/9acd9af3), [cbca0061](https://github.com/graillang/grail/commit/cbca0061), [2b284aae](https://github.com/graillang/grail/commit/2b284aae) (S08) |
+| `@deterministic`; opt-in deterministic `pool` operations | Implemented | [29701f2e](https://github.com/graillang/grail/commit/29701f2e), [39c48ede](https://github.com/graillang/grail/commit/39c48ede) (G5) |
+| `Send`/`Share`/`Owned`; a shared slice needs `Share` | Implemented | [e469d129](https://github.com/graillang/grail/commit/e469d129) (S10) |
+| Scoped threads and tasks borrow from the parent, which always waits, failure included | Implemented | [8d478da5](https://github.com/graillang/grail/commit/8d478da5), [b9cf2992](https://github.com/graillang/grail/commit/b9cf2992), [4c1047f8](https://github.com/graillang/grail/commit/4c1047f8) (S11, S09, D02) |
+| Lock callbacks cannot block; several locks through one call | Implemented | [a7ff21cd](https://github.com/graillang/grail/commit/a7ff21cd), [d1ce8fd7](https://github.com/graillang/grail/commit/d1ce8fd7), [e44aac7b](https://github.com/graillang/grail/commit/e44aac7b) (G4) |
+| Stackful structured tasks; suspension inferred; thread-affine values cannot cross a possible park | Implemented | [af1900f9](https://github.com/graillang/grail/commit/af1900f9), [c54bf1dd](https://github.com/graillang/grail/commit/c54bf1dd), [c9e04045](https://github.com/graillang/grail/commit/c9e04045) (S13) |
+| Cancellation answered at waits; deadlines belong to scopes | Implemented | [ceb01f62](https://github.com/graillang/grail/commit/ceb01f62), [01645a6d](https://github.com/graillang/grail/commit/01645a6d) (S14) |
+| Deterministic seeded test scheduler with a virtual clock | Implemented | [071ce612](https://github.com/graillang/grail/commit/071ce612), [a91229bd](https://github.com/graillang/grail/commit/a91229bd) |
+| Scheduler fixes: one timer heap, fair yields, no huge-page stacks; no thread-per-task mode | Implemented | [7b8e7e59](https://github.com/graillang/grail/commit/7b8e7e59), [499a4577](https://github.com/graillang/grail/commit/499a4577), [6ad90676](https://github.com/graillang/grail/commit/6ad90676), [6c07af18](https://github.com/graillang/grail/commit/6c07af18) (V06-V08, T00) |
+
+### Destruction and allocation
+
+| Decision | Status | Evidence |
+|---|---|---|
+| No unwinding; borrowers drained before locks are released or storage reused | Implemented | [b9cf2992](https://github.com/graillang/grail/commit/b9cf2992), [4c1047f8](https://github.com/graillang/grail/commit/4c1047f8) |
+| Recursive types destroyed without deep recursion | Implemented | [aefdbe5f](https://github.com/graillang/grail/commit/aefdbe5f), [4f459d30](https://github.com/graillang/grail/commit/4f459d30), [73ddf380](https://github.com/graillang/grail/commit/73ddf380) (V09) |
+| Capacity reservation, `Bounded<T, N>`, value pools and drop-free regions | Implemented | [a0c01274](https://github.com/graillang/grail/commit/a0c01274), [0630ddbe](https://github.com/graillang/grail/commit/0630ddbe), [0b4074d8](https://github.com/graillang/grail/commit/0b4074d8), [e2d73abb](https://github.com/graillang/grail/commit/e2d73abb) (S15, S16) |
+
+### C, GPU and binary interfaces
+
+| Decision | Status | Evidence |
+|---|---|---|
+| Generated bindings checked by the target C compiler | Implemented | [991ce2ff](https://github.com/graillang/grail/commit/991ce2ff) (B02-B05) |
+| Every raw foreign call is `unsafe`, through C function pointers too | Implemented | [6eaa0dd8](https://github.com/graillang/grail/commit/6eaa0dd8), [9eea9eed](https://github.com/graillang/grail/commit/9eea9eed) (B01) |
+| Safe wrappers generated from per-function contracts | Implemented | [e7112cf2](https://github.com/graillang/grail/commit/e7112cf2) |
+| Shader layouts checked against a host schema before launch | Partial | Offline schema checks pass the B11 gate row; the Vulkan/D3D12/Metal hardware pass is pending the owner's machines |
+| A Grail kernel subset | Deferred | By decision, until layout validation exists on hardware |
+| No stable Grail ABI; explicit versioned C exports | Implemented | [820daae0](https://github.com/graillang/grail/commit/820daae0) |
+| Hot reload by moving state into a fresh worker | Deferred | Policy recorded in [443c83d0](https://github.com/graillang/grail/commit/443c83d0); no reload mechanism is built |
+| Reproducible builds independent of directory | Implemented | [c9cff3b4](https://github.com/graillang/grail/commit/c9cff3b4) (ABI4) |
+
+### Platforms
+
+| Decision | Status | Evidence |
+|---|---|---|
+| Tier 1 natively: Linux x86-64/ARM64, Windows x86-64/ARM64, macOS Apple silicon | Partial | [bf3a782e](https://github.com/graillang/grail/commit/bf3a782e), [8e8427e7](https://github.com/graillang/grail/commit/8e8427e7), [b92f6cd4](https://github.com/graillang/grail/commit/b92f6cd4); hosted native corpus runs on all five, the owner's hardware pass is outstanding |
+
+### Modules and packages
+
+| Decision | Status | Evidence |
+|---|---|---|
+| Private by default; one explicit export table | Implemented | [402ccab6](https://github.com/graillang/grail/commit/402ccab6) |
+| Each implementation owned by the package of the interface or type | Implemented | See CHANGELOG, *Implementation ownership* |
+| Public error sets are declared; inferred `!T` stays private | Implemented | [23d82091](https://github.com/graillang/grail/commit/23d82091) |
+| One version per compatibility line; bounded deterministic resolution; validated lock files | Implemented | [7e3ef326](https://github.com/graillang/grail/commit/7e3ef326), [3ffc7c11](https://github.com/graillang/grail/commit/3ffc7c11), [84c70353](https://github.com/graillang/grail/commit/84c70353), [dc3fe0af](https://github.com/graillang/grail/commit/dc3fe0af), [d3310f06](https://github.com/graillang/grail/commit/d3310f06) (M03-M05) |
+
+### Compile-time evaluation
+
+| Decision | Status | Evidence |
+|---|---|---|
+| One bounded interpreter for all compile-time code; native probes removed | Implemented | [1d1dd779](https://github.com/graillang/grail/commit/1d1dd779), [7aa8767c](https://github.com/graillang/grail/commit/7aa8767c), [758fa424](https://github.com/graillang/grail/commit/758fa424) (E01-E03) |
+| Static branches, value generics, typed reflection and hygienic derives | Implemented | [6f81128b](https://github.com/graillang/grail/commit/6f81128b), [cfe045a6](https://github.com/graillang/grail/commit/cfe045a6), [0033193b](https://github.com/graillang/grail/commit/0033193b) (E04) |
+
+### Compiler and tools
+
+| Decision | Status | Evidence |
+|---|---|---|
+| Definition store with separate identities; positions-only edits keep compiled parts | Partial | [3db2feee](https://github.com/graillang/grail/commit/3db2feee), [ad2e30a6](https://github.com/graillang/grail/commit/ad2e30a6); full store not built |
+| Cache invariant: uncached, fresh and warm checks agree | Implemented | S04 gate row (84 probes) |
+| Untrusted optimizer facts rechecked by a validator | Partial | Fact invalidation on raw stores [3714d87d](https://github.com/graillang/grail/commit/3714d87d), [9bd351b7](https://github.com/graillang/grail/commit/9bd351b7); the general validator is not built |
+| Review records and edit receipts | Partial | [ac1a84b6](https://github.com/graillang/grail/commit/ac1a84b6), [498df28e](https://github.com/graillang/grail/commit/498df28e), [66ed5092](https://github.com/graillang/grail/commit/66ed5092); receipts do not yet cover every listed delta |
+| Warm private-edit checks within p95 32 ms | Partial | Measured in [a9a44c0f](https://github.com/graillang/grail/commit/a9a44c0f); not yet a gated target |
+| One test protocol; evidence-reporting test tools; `--affected`; reuse only when every input is unchanged | Implemented | [d24a80fb](https://github.com/graillang/grail/commit/d24a80fb), [9f54bb20](https://github.com/graillang/grail/commit/9f54bb20), [55a5794a](https://github.com/graillang/grail/commit/55a5794a) |
+| Generated property tests and fuzz replay | Implemented | [239a3a25](https://github.com/graillang/grail/commit/239a3a25) |
+| Sanitizer and differential CI jobs | Not implemented | Pending: no sanitizer lane exists in CI yet |
+| One versioned diagnostic and edit protocol for CLI, formatter, LSP and review tools | Implemented | [71db2f86](https://github.com/graillang/grail/commit/71db2f86), [41775f07](https://github.com/graillang/grail/commit/41775f07), [5b712080](https://github.com/graillang/grail/commit/5b712080) |

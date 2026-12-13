@@ -6,6 +6,14 @@ the consolidated defect ledger (116 entries, 48 blocking 0.6.1), the minimal sem
 decision reduces to, and the work plan; [the plan](../../../docs/design/foundations-plan.md) is the
 readable summary. This file is the wave-1 record and summaries of waves 2 and 3.
 
+> **Implementation notes (1.0).** Where implementation changed a decision, the record below keeps
+> the original recommendation and the plan's [section 9](../../../docs/design/foundations-plan.md#9-implementation-status)
+> has the status per decision. The changes: there was **no 0.6.1 release** (each blocking row was
+> fixed with its final semantics); arithmetic **NaN payloads are unspecified** and canonicalized only
+> where `@deterministic` code observes bits, not per operation; and the **thread-affinity rule** is
+> a refusal (E6139) of thread-affine values live across a possible park, with C calls and printing
+> never counted as parks, rather than pinning tasks to a worker.
+
 Every claim is backed by a study in this directory that reruns against the released compiler:
 
 ```sh
@@ -192,7 +200,8 @@ source is published; its five Linux tool binaries dynamically link glibc.
 
 The synthesis (§6) replaces the earlier list:
 
-1. **0.6.1, containment.** Fix the 48 blocking rows of 116 (A1-A3 and A10 among them), or refuse
+1. **0.6.1, containment.** (Implementation: no separate 0.6.1 release; the rows were fixed with
+   their final 1.0 semantics and the gate is the first milestone.) Fix the 48 blocking rows of 116 (A1-A3 and A10 among them), or refuse
    the unsafe path with a clear diagnostic where a full fix needs new contracts. Gate on uncached, fresh and
    warm checks agreeing.
 2. **0.7, contracts.** Specify the control-flow graph with normal, error and trap exits, places,
@@ -222,7 +231,7 @@ this is a proof of Grail's soundness.
 |---|---|---|
 | [modules](modules/) | Module-private by default; one export table per package; implementations owned by the interface's or type's package; public error sets declared, never inferred; one version per compatibility line, replayed from the lock. | 216 modeled dependency diamonds: greedy single-version 84, backtracking 134, compatibility lines 212. A leaf body edit changed a public error contract. |
 | [comptime](comptime/) | One bounded, target-semantic interpreter of checked Grail for all compile-time code; keep static branches, value generics, typed reflection and derives; no macros, plugins or native probes. | An edited embedded file left a stale constant even with `--no-cache`; a `println` became a function's result. The cache model kept all 600 verdicts with 301 evaluations. |
-| [floats](floats/) | Strict binary32/64, canonical arithmetic NaNs, lossless bit transport, explicit `mul_add`, named reduction trees; no fast-math switch; checked narrowing in every profile. | Checked fixed-tree dot 20.6 ms vs 127.1 ms serial and 19.8 ms Clang fast math. `pool::reduce<f32>` of four ones returned 3.75. |
+| [floats](floats/) | Strict binary32/64, arithmetic NaN payloads unspecified (canonical only where deterministic code observes bits; changed during implementation), lossless bit transport, explicit `mul_add`, named reduction trees; no fast-math switch; checked narrowing in every profile. | Checked fixed-tree dot 20.6 ms vs 127.1 ms serial and 19.8 ms Clang fast math. `pool::reduce<f32>` of four ones returned 3.75. |
 | [text](text/) | One sealed UTF-8 `&str`/`string` pair separate from bytes; validate once at boundaries; checked byte-offset slicing; no integer subscript; static literals; sink-based formatting. | 6.6 ns per prevalidated record vs 538 ns revalidating. `Utf8String` bytes were publicly forgeable. |
 | [abi](abi/) | No stable Grail ABI or plugin ABI in 1.0; versioned C exports; hot reload by moving state into a new worker; reproducible builds as a tested guarantee. | 32 layout variants: frozen offsets accepted 1, resilient metadata or a C adapter all 32. Same-directory rebuilds were bit-identical; moving the directory changed debug and development binaries. |
 | [targets](targets/) | Study recommended Linux x86-64 only for tier 1. **Overridden by the owner** (see below). | 92 executions across native Linux, QEMU and Wine. RV64 ThinLTO can't link `println(42)`; macOS builds "link" a missing C symbol. |
