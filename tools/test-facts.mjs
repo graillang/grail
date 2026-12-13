@@ -7,7 +7,7 @@
 //    f32 local keeps its table entry but is dropped by the lifter, which is why an absent fact is
 //    safe.
 //   bun tools/test-facts.mjs
-import { readFileSync, mkdirSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { root, buildCompiler, compileProgram } from './native.mjs';
@@ -352,6 +352,46 @@ ok('contracts: --contracts=assume skips rt_refine checks while emitting @llvm.as
 ok('contracts: --contracts=assume run prints exact output',
   run([contractsAssume.exe]).stdout === '15\n33\n44\n',
   JSON.stringify(run([contractsAssume.exe]).stdout));
+
+// The two full-unroll requests belong on the pair latches, not on the
+// enclosing time loop or either of the other counted loops. Test pre-opt IR:
+// whether LLVM accepts the hints depends on the target and LLVM version.
+const pairDir = join(work, 'pair-loops');
+const nbody = compileProgram(compiler, [join(root, 'bench/nbody.grl')], pairDir,
+  { backend: 'llvm', overflow: 'wrap' });
+const pairIR = readFileSync(join(pairDir, 'program.s.ll'), 'utf8');
+const pairMain = defined(pairIR, 'f_main_main');
+const latches = [...pairMain.matchAll(/^br label %(\w+), !llvm.loop !(\d+)/gm)];
+ok('pair loops: two distinct backedge hints', latches.length === 2
+  && latches[0][2] !== latches[1][2] && latches.every(([_, label, id], i) =>
+    pairMain.slice(0, latches[i].index).includes(`\n${label}:`)
+    && pairIR.includes(`!${id} = distinct !{!${id}, !{!"llvm.loop.unroll.full"}}`)));
+ok('pair loops: unchanged energies', run([nbody]).stdout === '-0.16928991197034388\n-0.16929768983759946\n');
+
+// Generate a large body without a large fixture. Keep the loop shape otherwise
+// identical, including a small positive control without debug locations.
+const pairCases = join(work, 'pair-cases.grl');
+const pairFn = (name, n, body = 's += j;', step = 1) => `
+fn ${name}(limit: u64) -> u64 {
+    mut s := limit;
+    for i in ${n} {
+        mut j := i + 1;
+        while j < ${n} { ${body} j += ${step}; }
+    }
+    return s;
+}`;
+writeFileSync(pairCases, [pairFn('small', 6), pairFn('large', 7), pairFn('dynamic', 'limit'),
+  pairFn('bigbody', 5, 's += j; '.repeat(80)), pairFn('stride', 5, 's += j;', 2),
+  'fn main() { println(small(0) + large(0) + dynamic(0) + bigbody(0) + stride(0)); }'].join('\n'));
+const pairAsm = join(work, 'pair-cases.s');
+const pairBuild = run([compiler, '--backend=llvm', '--overflow=wrap', '--no-error-sites', '--pic', pairAsm, pairCases]);
+ok('pair loops: build guard cases', pairBuild.status === 0, pairBuild.stderr);
+const casesIR = readFileSync(`${pairAsm}.ll`, 'utf8');
+ok('pair loops: no-site PIC metadata assembles', run(['clang', '-c', `${pairAsm}.ll`, '-o', join(work, 'pair-cases.o')]).status === 0);
+for (const name of ['small', 'large', 'dynamic', 'bigbody', 'stride']) {
+  const body = defined(casesIR, `f_main_${name}`);
+  ok(`pair loops: ${name}`, body && (body.match(/!llvm\.loop/g) ?? []).length === (name === 'small' ? 2 : 0));
+}
 
 if (failed) {
   console.log(`facts: ${failed} check(s) failed`);

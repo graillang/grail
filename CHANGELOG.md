@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Release compiler:** LLVM now gets paired unroll hints for small triangular loops. Unchanged `bench/nbody.grl` took 36% less time with 1.1% more text on x86-64. [Limits and measurements](docs/design/llvm-backend.md#small-triangular-loops).
+
 - **`@deterministic`** checks replayable state updates through unannotated helpers and emitted generic specialisations. It rejects host, unsafe, static, atomic and unverified operations. Compiled interfaces move to format 17; regenerate earlier `.iface` files. See [the contract and limits](docs/design/effects.md#deterministic-boundaries).
 
 - **Fixed hidden map entropy:** `grail check --report inputs` now traces implicit hash-map seeding to `host::random_u64`. Explicit `with_seed` calls do not request that entropy.

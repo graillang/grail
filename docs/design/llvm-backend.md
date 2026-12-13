@@ -472,6 +472,35 @@ provenance ("this is the `data` field of a descriptor whose `len` bounding this 
 change that elides a check it should have kept violates the bit-identical requirement. It is a
 front-end job, for the same reason as F1.
 
+## Small triangular loops
+
+`compiler/llvm.grl` recognises the word-stream shape of
+`for i in N { mut j := i + 1; while j < N { ...; j += 1; } }`. It asks for
+`llvm.loop.unroll.full` on **both** backedges. With only the outer hint LLVM 23 left
+part of the inner loop rolled; the inner hint alone could not resolve the variable
+trip count. Together, unrolling the outer loop exposes constant counts for the
+inner copies. No global unroll thresholds, arithmetic flags or safety checks change.
+The match is a cost heuristic, not a trip-count assertion. LLVM must still establish
+legality and can decline the hints.
+
+The filter admits one nest per function, a literal N of 2–6, at most 640 raw
+stream lines including both latches, and at most one additional counted dimension
+of 2–4. It skips other branches and calls outside a short list of numeric and
+fixed-array helpers. These limits bound the requested expansion, not final machine bytes.
+`bun tools/test-facts.mjs` checks the hints, guard cases and exact nbody energies.
+
+Compared with `6d205982` on a Ryzen 9 7900X, clang 23.1.5, Linux x86-64,
+`grail build --release bench/nbody.grl` (default ThinLTO), unchanged input:
+
+- Median of 15 alternating runs pinned to one CPU after one warm-up each:
+  103.35 → 66.52 ms on a shared host (36% less time). Quieter runs were about
+  93 → 59 ms. Both energy lines matched byte for byte, also with `--lto=off`.
+- GNU `size` text: 249,975 → 252,724 bytes (+1.1%). Seven alternating builds
+  per compiler with empty build caches: median 1.03 → 1.00 s. Build times varied
+  considerably; no clear compile-time change.
+- `matmul`, `sieve`, `dot_f64`, `sort` and `simd_mat4` emitted byte-identical
+  LLVM IR to baseline and matched its outputs and text sizes.
+
 ## Verification
 
 - A benchmark suite (`tools/bench.mjs`) times Grail against C `-O2` on meshopt simplify, clod,
