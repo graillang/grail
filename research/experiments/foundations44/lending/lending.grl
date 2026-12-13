@@ -1,0 +1,62 @@
+// Zero-copy hex decoder: every item is a view of one reused scratch buffer.
+struct Hex<s> { src: &s [u8], pos: u64, buf: u8[] }
+struct Pair<a> { key: &a [u8], val: &a [u8] }
+fn nibble(c: u8) -> u8 { if c >= 97 { c - 87 } else { c - 48 } }
+impl<s> Hex<s> {
+    fn next(&mut self) -> &[u8]? {
+        while self.pos < self.src.len() && self.src[self.pos] == 32 { self.pos = self.pos + 1; }
+        if self.pos >= self.src.len() { return None; }
+        self.buf.clear();
+        while self.pos + 1 < self.src.len() && self.src[self.pos] != 32 {
+            self.buf.push(nibble(self.src[self.pos]) * 16 + nibble(self.src[self.pos + 1]));
+            self.pos = self.pos + 2;
+        }
+        Some(self.buf[..])
+    }
+    // A second borrowed item shape over the same scratch: key=value.
+    fn next_pair<b>(self: &b mut Hex<s>) -> Pair<b>? {
+        x := self.next()?;
+        mut i := 0;
+        while i < x.len() && x[i] != 61 { i = i + 1; }
+        Some(Pair { key: x[..i], val: x[i..] })
+    }
+    // Conditional return of a lent item from a loop (NLL problem case 3).
+    fn find_long(&mut self, n: u64) -> &[u8]? {
+        while let Some(x) = self.next() { if x.len() >= n { return Some(x); } }
+        None
+    }
+}
+// Fixed lending interface: precise for exactly one borrowed item shape.
+interface LendBytes { fn next_bytes(&mut self) -> &[u8]?; }
+impl<s> LendBytes for Hex<s> { fn next_bytes(&mut self) -> &[u8]? { self.next() } }
+fn score(x: &[u8]) -> u64 {
+    mut h := x.len();
+    for b in x { h = h * 31 + b.u64(); }
+    h
+}
+// UFCS: `l.next_bytes()` is refused here when L has a lifetime (case g_method_sugar).
+fn checksum<L: LendBytes>(l: &mut L) -> u64 {
+    mut t := 0;
+    while let Some(x) = LendBytes::next_bytes(l) { t = t * 7 + score(x); }
+    t
+}
+fn pair_checksum<s>(d: &mut Hex<s>) -> u64 {
+    mut t := 0;
+    while let Some(p) = d.next_pair() { t = t * 7 + score(p.key) * 3 + score(p.val); }
+    t
+}
+// Scoped callback: the item is visible only during f.
+fn with_next<s, t, R, F: Fn(&[u8]) -> R>(d: &t mut Hex<s>, f: F) -> R? { Some(f(d.next()?)) }
+fn main() {
+    text := "6b3d76 61623d6364 78 48656c6c6f";
+    mut d := Hex { src: text[..], pos: 0, buf: u8[] };
+    println("bytes {}", checksum(&mut d));
+    d = Hex { src: text[..], pos: 0, buf: u8[] };
+    println("pairs {}", pair_checksum(&mut d));
+    d = Hex { src: text[..], pos: 0, buf: u8[] };
+    println("find {}", score(d.find_long(4)!));
+    d = Hex { src: text[..], pos: 0, buf: u8[] };
+    mut t := 0;
+    while let Some(v) = with_next(&mut d, score) { t = t * 7 + v; }
+    println("scoped {}", t);
+}
