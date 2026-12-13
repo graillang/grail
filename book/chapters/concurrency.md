@@ -36,8 +36,15 @@ there is nobody free to help. All of them state the same rule: everything a job'
 results come back in input order whatever order the jobs finish in. And the pieces depend on the
 length and the grain only, never on the number of cores, so a floating-point `reduce` prints the
 same bits on a laptop and on a 64-core server. When several pieces fail, the failure reported is the
-lowest-indexed piece's, whichever failed first. See
-`docs/design/parallelism.md`.
+lowest-indexed piece's, whichever failed first.
+
+Determinism is opt-in. Inside a `@deterministic` function the compiler follows the callbacks of
+`pool::run`, `range`, `reduce`, `par_map`, `into_par_chunks`, `par_chunks_reduce`, `par_chunks_mut`,
+`par_chunks_mut_at` and `zip2`..`zip4` into their pieces and refuses any that synchronizes (atomics,
+locks, channels) or reads the outside world (clocks, I/O, randomness). Such a call's result, and its
+failure, do not depend on the worker count or the schedule; an in-place form that fails leaves its
+slice partly written. `join`, `spawn`, tasks and threads make no determinism promise. See
+`docs/design/parallelism.md` and `docs/design/effects.md`.
 
 ### Parallel loops
 

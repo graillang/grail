@@ -45,6 +45,13 @@ module pool;
 // every function here cuts its work into pieces that depend on the length and the grain alone, never
 // on how many workers there are, so a reduction gives the same bits on any number of cores.
 //
+// Determinism is opt-in (G5). Every callback below is a type parameter, so a `@deterministic`
+// caller's proof follows the closure it passed into the pieces, and `parallel_map`,
+// `par_split` and `par_for_zip` hand it over as the fork's callback: a callback that synchronizes
+// (atomics, locks, channels) or reads the outside world (clocks, I/O, randomness) is refused, and
+// one that passes makes the call's result, and its failure - the lowest failing piece's - the same
+// on any number of workers. `join`, `spawn` and `wait` make no such promise.
+//
 // A named `fn` passed where a `Fn` is expected needs the type arguments written out
 // (`pool::spawn<u64>(work)`, `pool::run<u64>(n, work)`) - a `fn` value and an `Fn` signature
 // are different types to inference, which is a property of the language, not of this module. An
@@ -59,7 +66,7 @@ module pool;
 impl<T: Send> T[] {
     // One job per element, results in input order (rayon's `v.into_par_iter().map(f).collect()`).
     // The closure captures are read-only on every worker, so they must be plain data (see above).
-    pub fn par_map<U: Send + Owned>(self, f: Fn<Share>(T) -> U) -> U[] {
+    pub fn par_map<U: Send + Owned, F: Fn<Share>(T) -> U>(self, f: F) -> U[] {
         parallel_map(self, 0, |item: T, unused: u64| -> U f(item))
     }
 }
@@ -70,10 +77,10 @@ impl<T: Send + Owned> T[] {
     // into their piece, never copied, and no piece can see another. Moving every element into a
     // piece is two passes over the data; `par_chunks_mut` hands out the caller's own elements
     // instead.
-    pub fn into_par_chunks<U: Send + Owned>(
+    pub fn into_par_chunks<U: Send + Owned, F: Fn<Share>(T[]) -> U>(
         self,
         grain: u64 where grain > 0,
-        f: Fn<Share>(T[]) -> U
+        f: F
     ) -> U[] {
         n := self.len();
         if n == 0 {
@@ -117,7 +124,7 @@ impl<T: Send> [T] {
     // name the caller's data again - the receiver is an exclusive loan of the whole thing, so any
     // capture that could reach it (a move, a shared slice, an exclusive slice) is a borrow error at
     // the call site.
-    pub fn par_chunks_mut(&mut self, grain: u64 where grain > 0, f: Fn<Share>((&mut [T])) -> ()) {
+    pub fn par_chunks_mut<F: Fn<Share>((&mut [T])) -> ()>(&mut self, grain: u64 where grain > 0, f: F) {
         self.par_split(grain, f);
     }
 
@@ -125,10 +132,10 @@ impl<T: Send> [T] {
     // data[base + i] - for reading a captured table at the same rows, or writing per-piece results
     // into a vector indexed by base / grain (docs/design/simd-layout-parallel-loops.md 4.2). The
     // pieces are par_chunks_mut's.
-    pub fn par_chunks_mut_at(
+    pub fn par_chunks_mut_at<F: Fn<Share>(u64, &mut [T]) -> ()>(
         &mut self,
         grain: u64 where grain > 0,
-        f: Fn<Share>(u64, &mut [T]) -> ()
+        f: F
     ) {
         self.par_split(grain, f);
     }
@@ -140,12 +147,12 @@ impl<T: Share> [T] {
     // `par_chunks(grain).map(leaf).reduce(..)`, with a fixed fold order). The pieces and the fold
     // depend on (length, grain) alone, so a floating-point sum is the same bits on any number of
     // workers (decision D4).
-    pub fn par_chunks_reduce<R: Send + Owned>(
+    pub fn par_chunks_reduce<R: Send + Owned, L: Fn<Share>((&[T])) -> R, M: Fn<Share>(R, R) -> R>(
         &self,
         grain: u64 where grain > 0,
         zero: R,
-        leaf: Fn<Share>((&[T])) -> R,
-        merge: Fn<Share>(R, R) -> R
+        leaf: L,
+        merge: M
     ) -> R {
         reduce<R>(self.len(), grain, zero, |lo: u64, hi: u64| -> R leaf(&self[lo..hi]), merge)
     }
@@ -153,7 +160,7 @@ impl<T: Share> [T] {
 
 // `count` independent jobs, job `i` calling f(i); results in index order, so this is the parallel
 // "map over 0..count" and the shape a chunked loop takes when the caller does its own splits.
-pub fn run<U: Send + Owned>(count: u64, f: Fn<Share>(u64) -> U) -> U[] {
+pub fn run<U: Send + Owned, F: Fn<Share>(u64) -> U>(count: u64, f: F) -> U[] {
     mut index := u64[];
     for i in count {
         index.push(i);

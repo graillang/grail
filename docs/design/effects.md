@@ -30,21 +30,38 @@ or indirect call, a host operation (including printing), an unsafe block or func
 (even immutable), atomic access, or an unverified runtime operation fails the check, and so does
 reading a float's exact bits (`to_bits` on a scalar or vector): a NaN that arithmetic produced has an
 unspecified payload, so the replayable view is `canonical_bits()`. The runtime
-allowlist covers checked traps and a small set of value operations, including scalar vector storage,
-indexing and destruction. This can reject otherwise repeatable code. For instance, implicit map
+allowlist covers checked traps and a small set of value operations: scalar vector storage, filling,
+copying, popping, indexing (checked or proved), slicing and destruction. This can reject otherwise
+repeatable code. For instance, implicit map
 construction calls `rt_random_seed`; explicit seeds remove that input but do not certify every
 map operation. `--report inputs` is only a debugging aid, not this proof.
 
 The effect solver propagates a refusal through callers, including cycles, and reports a witness.
+A refused claim is blamed on the body it was proved for, so the rerun that looks for the next error
+skips that body; it used to skip whichever body was emitted last, and the rerun then reported an
+echo of the first refusal under a mangled symbol name.
 An imported function needs a verified summary even if the declaration has an annotation. Format 17
 interfaces carry both the declaration obligation and the inferred effect for unannotated helpers;
 regenerate older interfaces. A cached function unit stores the local cause and replays its edges,
 not a previously solved answer. No runtime checks are added by the annotation.
 
-### Ordered parallel reductions
+### Deterministic pool operations (G5)
 
-`pool::reduce` can run inside a checked boundary. Give the compiler a concrete closure for
-both callbacks. For example, with `use pool;` and a deterministic `piece(lo, hi)`:
+Determinism is opt-in, per boundary: the structured `pool` operations - `run`, `range`, `reduce`,
+`par_map`, `into_par_chunks`, `par_chunks_reduce`, `par_chunks_mut`, `par_chunks_mut_at` and
+`zip2`..`zip4` - can run inside a checked boundary. Each takes its callbacks as type parameters, so
+the specialisation calls the closure the caller wrote, and each fork (`rt_parallel_mapw`,
+`rt_parallel_split_at`, `rt_parallel_zip`) is recorded with its callback as a call edge: the proof
+passes through the fork into the callback, and a callback that synchronizes (atomics, locks,
+channels) or reads the outside world (clocks, I/O, randomness) is refused with the chain to it. A
+fork's pieces depend on the length and the grain alone, and a failure is the lowest failing piece's
+(`rt_job_split` joins the lower half first), so a proved call's result and its failure do not depend
+on the worker count or the schedule. An in-place form that fails leaves its slice partly written,
+and which higher pieces finished is not specified. `join`, `spawn` and `wait`, tasks and threads make
+no determinism promise.
+
+Give the compiler a concrete closure for every callback. For example, with `use pool;` and a
+deterministic `piece(lo, hi)`:
 
 ```grl
 @deterministic

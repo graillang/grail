@@ -14449,10 +14449,10 @@
   },
   {
     "name": "closure-bounds-share-refuses-fnmut-callback",
-    "note": "`Fn<Share>` asked of a closure that writes a capture",
+    "note": "`Fn<Share>` asked of a closure that writes a capture: refused at the callback's bound (par_map's callback is a type parameter `F: Fn<Share>(T) -> U`)",
     "source": "use pool;\nfn main() {\n    mut count := 0;\n    out := u64[1, 2, 3].par_map(|x: u64| -> u64 { count += 1; return x; });\n    println(out.len());\n}\n",
     "reject": true,
-    "diagnostic": "a closure that mutates a captured value is FnMut, not Fn",
+    "diagnostic": "an FnMut closure would race on its own environment",
     "modules": [
       "lib/pool.grl",
       "lib/core.grl"
@@ -25438,5 +25438,53 @@
     "note": "The quiet function passed to the same generic bounded parameter is accepted (it used to be refused with 'name the function where the bounded callable is expected').",
     "source": "fn apply<R>(f: Fn<no_alloc>(u64) -> R) -> R {\n    return f(1);\n}\nfn noisy(x: u64) -> u64 {\n    v := u64[x];\n    return v.len();\n}\nfn quiet(x: u64) -> u64 {\n    return x;\n}\nfn keep(f: fn(u64) -> u64) -> u64 {\n    return f(1);\n}\nfn main() {\n    println(apply(quiet));\n    println(keep(quiet));\n}\n",
     "stdout": "1\n1\n"
+  },
+  {
+    "name": "pool-deterministic-opt-in",
+    "note": "G5: inside a @deterministic function the callbacks of run, par_map, into_par_chunks, range, reduce, par_chunks_reduce, par_chunks_mut, par_chunks_mut_at and zip2 are followed through the fork and proven; a vector copy and a pop are value operations.",
+    "source": "use pool;\nfn sq(i: u64) -> u64 {\n    i * i\n}\nfn halves(part: u64[]) -> u64 {\n    part.len()\n}\n// Opted in: the callback of every structured pool operation is followed and proven to touch nothing\n// outside its inputs, so neither a result nor a failure can depend on the worker count or the\n// schedule.\n@deterministic\nfn all(n: u64, v: u64[]) -> u64[] {\n    a := pool::run<u64>(n, |i: u64| -> u64 sq(i));\n    b := v.copy().par_map(|i: u64| -> u64 sq(i));\n    c := v.copy().into_par_chunks(2, |p: u64[]| -> u64 halves(p));\n    d := pool::range<u64>(n, 3, |lo: u64, hi: u64| -> u64 hi - lo);\n    e := pool::reduce<u64>(n, 3, 0, |lo: u64, hi: u64| -> u64 hi - lo, |x: u64, y: u64| -> u64 x * 10 + y);\n    f := v.par_chunks_reduce(2, 0, |p: &[u64]| -> u64 p.len(), |x: u64, y: u64| -> u64 x * 10 + y);\n    mut w := v.copy();\n    w.par_chunks_mut(2, |p: &mut [u64]| {\n        for i in p.len() {\n            p[i] = p[i] * 2;\n        }\n    });\n    w.par_chunks_mut_at(2, |at: u64, p: &mut [u64]| {\n        for i in p.len() {\n            p[i] = p[i] + at;\n        }\n    });\n    mut z := u64[0; w.len()];\n    pool::zip2(&mut z[0..w.len()], &w[0..w.len()], 2, |out: &mut [u64], from: &[u64]| {\n        for i in out.len() {\n            out[i] = from[i] + 1;\n        }\n    });\n    u64[a.len(), b[2], c.len(), d.len(), e, f, z[4]]\n}\nfn main() {\n    r := all(10, u64[1, 2, 3, 4, 5]);\n    println(f\"{r[0]} {r[1]} {r[2]} {r[3]} {r[4]} {r[5]} {r[6]}\");\n}\n",
+    "modules": [
+      "lib/pool.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "10 9 3 4 3331 221 15\n"
+  },
+  {
+    "name": "pool-deterministic-refuses-clock-in-run",
+    "note": "G5: a pool::run callback that reads the clock fails the @deterministic proof, with the chain to the clock - reported once: the rerun that looks for the next error skips the refused function's body, not the last body emitted, so no echo names a mangled symbol.",
+    "source": "use pool;\nuse host;\nfn stamp(i: u64) -> u64 {\n    host::now_ms()\n}\n@deterministic\nfn all(n: u64) -> u64 {\n    pool::run<u64>(n, |i: u64| -> u64 stamp(i)).len()\n}\nfn main() {\n    println(all(10));\n}\n",
+    "modules": [
+      "lib/pool.grl",
+      "lib/core.grl"
+    ],
+    "reject": true,
+    "diagnostic": "`@deterministic` cannot verify `all`",
+    "diagnosticCount": 1
+  },
+  {
+    "name": "pool-deterministic-refuses-atomic-in-place",
+    "note": "G5: an in-place par_chunks_mut callback that reads an atomic fails the @deterministic proof, with the chain through the instance and the closure to the atomic access: the fork hands the proof to its callback (it used to stop at the dispatch, an unaudited runtime call).",
+    "source": "use pool;\n// An in-place piece that reads an atomic: the result could depend on the schedule, so the proof\n// refuses it.\n@deterministic\nfn stamp(v: &mut [u64], seen: &Atomic<u64>) {\n    v.par_chunks_mut(2, |p: &mut [u64]| {\n        p[0] = seen.load();\n    });\n}\nfn main() {\n    mut v := u64[0; 4];\n    seen: Atomic<u64> = Atomic::new(7);\n    stamp(&mut v[0..4], &seen);\n    println(v[2]);\n}\n",
+    "modules": [
+      "lib/pool.grl",
+      "lib/core.grl"
+    ],
+    "reject": true,
+    "diagnostic": [
+      "`@deterministic` cannot verify `stamp`: stamp -> par_chunks_mut<",
+      "-> closure -> atomic access"
+    ]
+  },
+  {
+    "name": "pool-in-place-failure-reports-lowest-piece",
+    "note": "G5: the in-place forms report the lowest failing piece too, whatever the worker count and whichever fails first in time (piece 3 is slow; 7 and 9 fail long before it) - for par_chunks_mut_at and zip2.",
+    "source": "use pool;\n// Several pieces of an in-place pool operation fail; the lowest-indexed piece's failure is the one\n// reported, whatever the worker count and whichever piece fails first in time: piece 3 is made slow,\n// so 7 and 9 fail long before it.\nfn slow_fail(i: u64) {\n    if i == 3 {\n        mut x := 0;\n        for k in 20000000 {\n            x = x.wrap_add(k);\n        }\n        if x != 7 {\n            task_fail(\"piece 3\");\n        }\n    }\n    if i == 7 {\n        task_fail(\"piece 7\");\n    }\n    if i == 9 {\n        task_fail(\"piece 9\");\n    }\n}\nfn chunks(n: u64, c: u64) -> u64 {\n    mut v := u64[0; 10];\n    v.par_chunks_mut_at(1, |at: u64, p: &mut [u64]| {\n        slow_fail(at);\n        p[0] = at;\n    });\n    return v[9];\n}\nfn zipped(n: u64, c: u64) -> u64 {\n    mut v := u64[0; 10];\n    w := u64[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];\n    pool::zip2(&mut v[0..10], &w[0..10], 1, |out: &mut [u64], from: &[u64]| {\n        slow_fail(from[0]);\n        out[0] = from[0];\n    });\n    return v[9];\n}\nfn report(t: Task<u64>) {\n    match t.try_join() {\n        TaskFailure(e) => { println(e.message); },\n        u64(v) => { println(v); }\n    }\n}\nfn body<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    report(sc.spawn(0, chunks));\n    report(sc.spawn(0, zipped));\n    return 0;\n}\nfn main() {\n    task_scope(0, body);\n}\n",
+    "env": {
+      "GRAIL_WORKERS": "8"
+    },
+    "stdout": "piece 3\npiece 3\n",
+    "stderr": [
+      "note: "
+    ]
   }
 ]

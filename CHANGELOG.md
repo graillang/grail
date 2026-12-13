@@ -6,6 +6,10 @@
 
 - **Checking interpreter: threads and tasks.** `grail run --check` runs programs that spawn threads and tasks, use channels, locks and sleeps: threads, futexes and the scheduler's epoll are emulated on one deterministic schedule with virtual time, and a run where every thread waits forever is reported as a deadlock. The corpus coverage rises to 1115 of 1180 runnable cases.
 
+- **Deterministic pool operations (G5):** `pool::run`, `par_map`, `into_par_chunks`, `par_chunks_reduce`, `par_chunks_mut` and `par_chunks_mut_at` take their callbacks as type parameters, as `range`, `reduce` and `zip2`..`zip4` already did, so a `@deterministic` function can call every structured pool operation: the proof follows each callback through its fork (the in-place forks used to stop it as an unaudited runtime call) and refuses synchronization, clocks, I/O and randomness. A proved call's result and its failure, the lowest failing piece's, do not depend on the worker count. Copying, popping, filling, slicing and proved indexing now count as value operations in a `@deterministic` function. [Concurrency](book/chapters/concurrency.md)
+
+- **Fix (effects):** a refused `@deterministic`, `@no_alloc`, `@no_panic`, `@no_block` or `@no_suspend` claim is reported once. The rerun that looks for the next error used to skip whichever body was emitted last, and then printed an echo of the refusal naming a mangled symbol such as `f_4_pool_range$54b147075cd327c8`.
+
 - **Callable `no_suspend`:** `Fn<no_suspend>` and `drop(no_suspend)` bound invocation and cleanup, and `@no_suspend` bounds a function's callable parameters. A lone `@no_suspend` is no longer misread as a `deterministic` bound on those parameters.
 
 - **Generic calls:** a named function passed for a callable parameter with a fixed type converts before later arguments fix the call's type arguments (`apply(quiet, 1)` with `fn apply<T>(f: Fn(u64) -> u64, x: T)`). A generic template's effect claims bound its specialisations' callable parameters.

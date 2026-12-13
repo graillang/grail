@@ -1403,6 +1403,10 @@ struct C {
     fx_fn_name: u8[][],
     fx_fn_file: u64[],
     fx_fn_pos: u64[],
+    // The body (file, position + 1) each record was emitted in: what a rerun skips after an effect
+    // claim it refuses (next_error), so the next run reports the next error, not this one's echo.
+    fx_fn_body_file: u64[],
+    fx_fn_body_pos: u64[],
     fx_edge_from: u64[],
     fx_edge_name: u8[][],
     fx_edge_to: u64[],
@@ -26457,6 +26461,8 @@ fn fx_unit_replay<a, b>(c: &a mut C, data: &b [u8], text_at: u64, at: u64, claim
     c.fx_fn_name[k] = shown.copy();
     c.fx_fn_file[k] = c.file;
     c.fx_fn_pos[k] = at;
+    c.fx_fn_body_file[k] = c.body_file;
+    c.fx_fn_body_pos[k] = c.body_pos;
     n := iface_rv(&mut p);
     for i in n {
         name := iface_rs(&mut p);
@@ -27737,6 +27743,8 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_fn_name: copy_names(&s.fx_fn_name),
         fx_fn_file: copy_numbers(&s.fx_fn_file),
         fx_fn_pos: copy_numbers(&s.fx_fn_pos),
+        fx_fn_body_file: copy_numbers(&s.fx_fn_body_file),
+        fx_fn_body_pos: copy_numbers(&s.fx_fn_body_pos),
         fx_edge_from: copy_numbers(&s.fx_edge_from),
         fx_edge_name: copy_names(&s.fx_edge_name),
         fx_edge_to: copy_numbers(&s.fx_edge_to),
@@ -38827,6 +38835,8 @@ fn fx_sym<a, b>(c: &a mut C, sym: &b [u8]) -> u64 {
     c.fx_fn_name.push(u8[]);
     c.fx_fn_file.push(0);
     c.fx_fn_pos.push(0);
+    c.fx_fn_body_file.push(0);
+    c.fx_fn_body_pos.push(0);
     c.fx_entry_panic.push(0);
     c.fx_attr_det.push(0);
     c.fx_det.push(0);
@@ -38914,6 +38924,8 @@ fn fx_begin<a, b, d>(c: &a mut C, sym: &b [u8], name: &d [u8], file: u64, pos: u
     c.fx_fn_name[k] = display;
     c.fx_fn_file[k] = file;
     c.fx_fn_pos[k] = pos;
+    c.fx_fn_body_file[k] = c.body_file;
+    c.fx_fn_body_pos[k] = c.body_pos;
     c.fx_entry_panic[k] = 0;
     trusted := c.raw;
     c.fx_trusted = trusted;
@@ -39349,6 +39361,8 @@ fn fx_glue<a, b>(c: &a mut C, sym: &b [u8], ty: u64) {
 fn fx_helper<a, b>(c: &a mut C, sym: &b [u8]) {
     k := fx_sym(&mut c, sym) - 1;
     c.fx_body[k] = 1;
+    c.fx_fn_body_file[k] = 0;
+    c.fx_fn_body_pos[k] = 0;
     c.fx_row[k] = 0;
     c.fx_alloc_thru[k] = 0;
     c.fx_panic_thru[k] = 0;
@@ -39510,13 +39524,23 @@ fn fx_func_symbol<a>(c: &a mut C, i: u64) -> u8[] {
 // A deterministic boundary is an obligation, never an assumption. Only these
 // runtime operations have value semantics: checked failure, sequence storage
 // and access, and scalar arithmetic. Unknown operations fail closed.
-// A parallel dispatch also needs a separately recorded callback edge.
+// A parallel dispatch also needs a separately recorded callback edge (fx_parallel_dispatch).
 const FX_MAP_CALLBACK: u64 = 512;
+// The structured forks whose pieces are a function of the length and the grain alone, and whose
+// failure is the lowest failing piece's (rt_job_split): deterministic when their callback is.
+fn fx_det_dispatch<a>(s: &a [u8]) -> bool {
+    return same(s, "rt_parallel_mapw") || same(s, "rt_parallel_split_at") || same(s, "rt_parallel_zip");
+}
 fn fx_det_runtime<a>(s: &a [u8]) -> bool {
     return same(s, "rt_trap") || same(s, "rt_refine") || same(s, "rt_abort")
         || same(s, "rt_fail") || same(s, "rt_error") || fx_index_accessor(s)
         || same(s, "rt_new") || same(s, "rt_drop_seq")
+        || same(s, "rt_pop") || same(s, "rt_pop4") || same(s, "rt_popb")
         || same(s, "rt_pop_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
+        || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copy4")
+        || same(s, "rt_slice") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_aslice_into")
+        || same(s, "rt_fill") || same(s, "rt_fill4") || same(s, "rt_fillb") || same(s, "rt_fillw")
+        || same(s, "rt_slotu") || same(s, "rt_slot4u") || same(s, "rt_slotw") || same(s, "rt_atbu") || same(s, "rt_at4u")
         || same(s, "rt_len") || same(s, "rt_flat_box")
         || same(s, "rt_vec_reverse") || same(s, "rt_vec_reverse4")
         || same(s, "rt_vec_reversew") || same(s, "rt_bytes_reverse")
@@ -39600,7 +39624,7 @@ fn fx_det_report<a>(c: &a mut C, root: u64) {
         }
         k = to - 1;
     }
-    fx_fail(&mut c, at_file, at_pos, msg);
+    fx_fail_in(&mut c, root, at_file, at_pos, msg);
 }
 // The declarations' attributes, then the edges, then the fixpoint over them. A function's own
 // allocation and failure (the runtime's roots) are its starting facts; a call passes its callee's
@@ -39717,7 +39741,7 @@ fn fx_solve<a>(c: &a mut C) {
         off := ((name.len() != 0) && (name[0] == 95)).u64();
         runtime := starts_with(name[off..], "rt_");
         foreign := (kind & 128) != 0;
-        mapped := ((kind & FX_MAP_CALLBACK) != 0) && same(name[off..], "rt_parallel_mapw");
+        mapped := ((kind & FX_MAP_CALLBACK) != 0) && fx_det_dispatch(name[off..]);
         if runtime && !foreign && (mapped || fx_det_runtime(name[off..])) {
             c.fx_edge_kind[e] = kind | 256;
         } else if (c.fx_det[from] == 0) && ((kind & 256) == 0) && (runtime || foreign || (to == 0)
@@ -39993,6 +40017,16 @@ fn fx_fail<a>(c: &a mut C, file: u64, pos: u64, msg: u8[]) {
     c.file = file;
     c.pos = pos;
     fail(&mut c, msg);
+    return;
+}
+// A refused claim of body record `k`. The claims are settled after every body is emitted, so the
+// error is blamed on the body `k` came from: the run after it (next_error) skips that body, not
+// whichever one happened to be emitted last, whose absence would only echo this error under a
+// symbol name.
+fn fx_fail_in<a>(c: &a mut C, k: u64, file: u64, pos: u64, msg: u8[]) {
+    c.body_file = c.fx_fn_body_file[k];
+    c.body_pos = c.fx_fn_body_pos[k];
+    fx_fail(&mut c, file, pos, msg);
     return;
 }
 // The edge of `from` that names `to`: the call site a diagnostic points at.
@@ -40320,7 +40354,7 @@ fn fx_cleanup_report<a>(c: &a mut C) {
             push_bytes(&mut help, what);
             push_bytes(&mut help, "; take two locks together with `sync::lock_all`");
             diag_help(&mut c, help);
-            fx_fail(&mut c, c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("a lock_with callback must not block"));
+            fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("a lock_with callback must not block"));
         }
         if what.len() != 0 {
             mut help := u8[];
@@ -40338,9 +40372,9 @@ fn fx_cleanup_report<a>(c: &a mut C) {
             push_bytes(&mut help, "` (an effect claim on a function bounds its callable parameters)");
             diag_help(&mut c, help);
             if invoking {
-                fx_fail(&mut c, c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("callable invocation may violate the declared effect bound"));
+                fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("callable invocation may violate the declared effect bound"));
             }
-            fx_fail(&mut c, c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("callable cleanup may violate the declared effect bound"));
+            fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("callable cleanup may violate the declared effect bound"));
         }
     }
     return;
@@ -40351,12 +40385,12 @@ fn fx_report<a>(c: &a mut C) {
         if ((c.fx_edge_kind[e] & FX_AFFINE_LIVE) != 0) && fx_suspends(&c, e) {
             file := c.fx_edge_file[e];
             pos := c.fx_edge_pos[e];
-            fx_fail(&mut c, file, pos, copy_bytes("thread-affine value may be live across suspension"));
+            fx_fail_in(&mut c, k, file, pos, copy_bytes("thread-affine value may be live across suspension"));
         }
         if (c.fx_attr_suspend[k] != 0) && fx_suspends(&c, e) {
             file := c.fx_edge_file[e];
             pos := c.fx_edge_pos[e];
-            fx_fail(&mut c, file, pos, copy_bytes("`@no_suspend` function may suspend"));
+            fx_fail_in(&mut c, k, file, pos, copy_bytes("`@no_suspend` function may suspend"));
         }
     }
     if c.fx_any == 0 {
@@ -40414,7 +40448,7 @@ fn fx_report<a>(c: &a mut C) {
                 at_pos = fx_unknown_pos_of(&mut c, k);
             }
         }
-        fx_fail(&mut c, at_file, at_pos, msg);
+        fx_fail_in(&mut c, k, at_file, at_pos, msg);
     }
     for k in c.fx_syms.len() {
         if k >= c.fx_attr_panic.len() {
@@ -40465,7 +40499,7 @@ fn fx_report<a>(c: &a mut C) {
                 at_pos = fx_unknown_pos_of(&mut c, k);
             }
         }
-        fx_fail(&mut c, at_file, at_pos, msg);
+        fx_fail_in(&mut c, k, at_file, at_pos, msg);
     }
     for k in c.fx_syms.len() {
         if (k >= c.fx_attr_block.len()) || (c.fx_body[k] == 0) || (c.fx_attr_block[k] == 0) || (c.fx_block[k] == 0) {
@@ -40506,7 +40540,7 @@ fn fx_report<a>(c: &a mut C) {
                 at_pos = fx_unknown_pos_of(&mut c, k);
             }
         }
-        fx_fail(&mut c, at_file, at_pos, msg);
+        fx_fail_in(&mut c, k, at_file, at_pos, msg);
     }
     return;
 }
@@ -49238,7 +49272,7 @@ fn parallel_zip_core<a>(c: &a mut C, grain: Val, callee: Val, slices: Val[], lit
     args.push(adapter);
     args.push(target);
     args.push(env);
-    slot := invoke(&mut c, "rt_parallel_zip", args);
+    slot := fx_parallel_dispatch(&mut c, fty, "rt_parallel_zip", args);
     for i in slices.len() {
         release_temporary(&mut c, slices[i].t);
     }
@@ -53132,8 +53166,18 @@ fn parallel_map_builtin<a>(c: &a mut C, items: Val) -> Val {
     pargs.push(fn_env);
     pargs.push(imm(&mut c, iw));
     pargs.push(imm(&mut c, rw));
-    // The runtime joins every worker and preserves slot order. Its callback
-    // runs outside the caller's machine code; retain the logical call edge.
+    // The runtime joins every worker and preserves slot order.
+    slot := fx_parallel_dispatch(&mut c, fty, "rt_parallel_mapw", pargs);
+    ty := intern(&mut c, 6, result);
+    observe(&mut c, context.t);
+    release_temporary(&mut c, input);
+    close_loans(&mut c);
+    return own(&mut c, slot, ty);
+}
+// A structured parallel call: its callback runs outside the caller's machine code, on the workers,
+// so the logical call edge is recorded first - the closure's body when the callable's type names
+// one, an unknown call otherwise - and the dispatch is marked as the fork that edge goes through.
+fn fx_parallel_dispatch<a, b>(c: &a mut C, fty: u64, name: &b [u8], args: u64[]) -> u64 {
     callback := closure_body_symbol(&mut c, fty);
     if callback.len() != 0 {
         fx_edge(&mut c, callback, 0);
@@ -53141,15 +53185,11 @@ fn parallel_map_builtin<a>(c: &a mut C, items: Val) -> Val {
         fx_edge(&mut c, "", 1);
     }
     dispatch := c.fx_edge_kind.len();
-    slot := invoke(&mut c, "rt_parallel_mapw", pargs);
+    slot := invoke(&mut c, name, args);
     if dispatch < c.fx_edge_kind.len() {
         c.fx_edge_kind[dispatch] = c.fx_edge_kind[dispatch] | FX_MAP_CALLBACK;
     }
-    ty := intern(&mut c, 6, result);
-    observe(&mut c, context.t);
-    release_temporary(&mut c, input);
-    close_loans(&mut c);
-    return own(&mut c, slot, ty);
+    return slot;
 }
 // `xs.par_split(chunks, f)` over `&mut [T]`: the exclusive-slice shape of the pool, and the one
 // Abundance's geometry work wants. The caller's slice is split by the runtime into `chunks`
@@ -53218,7 +53258,17 @@ fn parallel_split_builtin<a>(c: &a mut C, data: Val) -> Val {
     if with_at {
         require_type(&mut c, signature[0], 0);
     }
-    require_type(&mut c, slice, signature[signature.len() - 1]);
+    // The piece is the slice's own type: same kind, mode and element. Lifetimes are not compared, as
+    // in par_for_zip - a callable bound (`F: Fn<Share>((&mut [T])) -> ()`) is higher-ranked in them,
+    // and each piece is a fresh reborrow the call outlives.
+    piece := signature[signature.len() - 1];
+    mut same_slice := (ty_kind(&mut c, slice) == ty_kind(&mut c, piece)) && (ty_mode(&mut c, slice) == ty_mode(&mut c, piece));
+    if same_slice && (k == 27) {
+        same_slice = same_type(&mut c, base_type(&mut c, ty_arg(&mut c, slice)), base_type(&mut c, ty_arg(&mut c, piece))) != 0;
+    }
+    if !same_slice {
+        require_type(&mut c, slice, piece);
+    }
     result := ty_arg(&mut c, fty);
     if ty_kind(&mut c, result) != 2 {
         fail(&mut c, "par_split callback returns (): write the elements");
@@ -53245,7 +53295,7 @@ fn parallel_split_builtin<a>(c: &a mut C, data: Val) -> Val {
     pargs.push(env);
     pargs.push(width);
     pargs.push(imm(&mut c, with_at.u64()));
-    slot := invoke(&mut c, "rt_parallel_split_at", pargs);
+    slot := fx_parallel_dispatch(&mut c, fty, "rt_parallel_split_at", pargs);
     release_temporary(&mut c, data.t);
     release_temporary(&mut c, input);
     close_loans(&mut c);
@@ -85101,6 +85151,8 @@ pub fn main() -> u64 {
         fx_fn_name: u8[][],
         fx_fn_file: u64[],
         fx_fn_pos: u64[],
+        fx_fn_body_file: u64[],
+        fx_fn_body_pos: u64[],
         fx_edge_from: u64[],
         fx_edge_name: u8[][],
         fx_edge_to: u64[],
