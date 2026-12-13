@@ -8728,6 +8728,25 @@ fn backedge_ok<a, b>(c: &a mut C, entry: &b ownership::State) -> bool {
     if code == 0 {
         return true;
     }
+    if (code == 3) || (code == 4) {
+        // Shared pairs accumulated in a vector borrow their data, not the
+        // temporary pair. An immutable local vector cannot be reallocated
+        // before the next push; keep its loan alive after the loop.
+        mut stable := u64[];
+        for i in c.locals.len() {
+            l := &c.locals[i];
+            id := l.id;
+            ty := l.ty;
+            mutable := l.mutable;
+            if (mutable == 0) && (ty_kind(&mut c, ty) == 6) {
+                p := place_of(&mut c, id);
+                if (p != 0) && (c.check.places[p - 1].parent == 0) {
+                    stable.push(p);
+                }
+            }
+        }
+        if ownership::backedge_shared(&c.check, &entry, &stable) == 0 { return true; }
+    }
     if code != 3 {
         return false;
     }
@@ -39596,6 +39615,9 @@ fn plain<a>(c: &a mut C, alias: u64) -> bool {
 // plain record's words, or an `extern "C"` record's C size - and 0 for a vector of words.
 fn flat_bytes<a>(c: &a mut C, elem: u64) -> u64 {
     ty := base_type(&mut c, elem);
+    // Keep the pair itself in the destination. A pointer to the conversion's
+    // frame slots would alias every previous iteration of the same push.
+    if borrowed_object(&mut c, ty) != 0 { return 16; }
     // `[f32; 3][]` is a C `float[n][3]`: elements of exactly the array's bytes.
     if is_array(&mut c, ty) {
         return array_bytes(&mut c, ty);
@@ -40026,7 +40048,7 @@ fn inline_address<a>(c: &a mut C, base: u64, ty: u64, k: u64) -> u64 {
 // The push of an inline element: a plain record's source is frame words and stays; an extern "C"
 // record's source is a box, which the push frees.
 fn flat_push<a>(c: &a mut C, elem: u64) -> string {
-    if framed(&mut c, elem) {
+    if framed(&mut c, elem) || (borrowed_object(&mut c, base_type(&mut c, elem)) != 0) {
         return "rt_pushwk";
     }
     return "rt_pushw";
@@ -40455,6 +40477,7 @@ fn field_reference<a>(c: &a mut C, base: u64, ty: u64, k: u64) -> u64 {
 }
 // The words a record's own storage takes: a word per field, or an `extern "C"` record's C size.
 fn record_words<a>(c: &a mut C, ty: u64) -> u64 {
+    if borrowed_object(&mut c, ty) != 0 { return 2; }
     if (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) {
         return 2;
     }
@@ -59453,7 +59476,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         if width != 0 {
             mut args := three(xt, i.t, bt);
             args.push(imm(&mut c, width));
-            if framed(&mut c, elem) {
+            if framed(&mut c, elem) || (borrowed_object(&mut c, base_type(&mut c, elem)) != 0) {
                 invoke(&mut c, "rt_vec_insertwk", args);
             } else {
                 invoke(&mut c, "rt_vec_insertw", args);
@@ -59892,6 +59915,7 @@ fn direct<a>(c: &a mut C, alias: u64) -> bool {
         return true;
     }
     ty := base_type(&mut c, alias);
+    if borrowed_object(&mut c, ty) != 0 { return true; }
     // An array value is the address of its bytes, as a record's is; so is a view's (its pair).
     if (ty_kind(&mut c, ty) == 32) || (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) {
         return true;
@@ -60458,6 +60482,7 @@ fn is_vector_type<a>(c: &a mut C, ty: u64) -> bool {
 // An element taken out of an inline vector lands in frame words of the site when it is a framed
 // record (not an array, which has its own unboxing, and not a C record, whose value is a box).
 fn pop_in_place<a>(c: &a mut C, ty: u64) -> bool {
+    if borrowed_object(&mut c, base_type(&mut c, ty)) != 0 { return true; }
     return framed(&mut c, ty) && !is_array(&mut c, ty);
 }
 fn option_of<a>(c: &a mut C, ty: u64) -> u64 {

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Borrowed objects in vectors:** A loop can push `&xs[i]` from an immutable vector into `(&dyn I)[]`. Each element stores its own data and vtable pair.
+
 - **Borrowed interface arguments:** `work(d)` and `work<dyn Val>(d)` now dispatch through `d: &dyn Val` for a `work<T: Val>(x: &T)` template. An unrelated bound fails at the call.
 
 - **Generic identity:** Fixed wrong dispatch and memory corruption when distinct type arguments shared the same first 17 levels of nesting.

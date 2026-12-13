@@ -230,7 +230,7 @@ for i in shapes.len() {
 ```
 
 A borrowed object is a pair of words - where the value is, and the table of its methods - kept in
-the frame that borrowed it, so building one allocates nothing and the value itself never moves or
+the borrowing frame or copied into the destination vector element. Building one allocates nothing and the value itself never moves or
 copies. `&mut dyn Shape` mutates the original, never a copy. The rules are `&T`'s: the value cannot
 be moved or dropped while the borrow lives, a function may return a `&dyn Shape` borrowed from its
 inputs, and one borrowed from a local is refused (`fn made() -> &dyn Shape { c := Circle { r: 1 };
@@ -240,10 +240,9 @@ names the lifetime: `struct Wrapper<a> { shape: &a dyn Shape }`.
 That pair has a fixed shape, and it is the language's, not the compiler's: a `&dyn Shape` is **one
 word**, the address of a 16-byte, 8-byte-aligned pair whose first word is the data pointer and whose
 second word is the method table (`docs/design/fat-dyn.md`). The table's first word is the
-destructor's slot and its later words are the interface's methods in declaration order. Being one
-word is why a `&dyn Shape` sits in a record field, a vector element or a function result exactly
-where a `&Square` would, and why it copies like one; the value it points at is the single word
-`&q`, so a method dispatched through it writes through that word and the mutation lands in `q`.
+destructor's slot and its later words are the interface's methods in declaration order. A vector stores the pair inline, so a loop such as
+`for i in xs.len() { shapes.push(&xs[i]); }` over an immutable vector keeps each of its borrows
+separately, without allocating per element. The call ABI is unchanged.
 `dyn Shape` on its own is one word too - a pointer to a heap cell holding the value and its table -
 and dropping it runs the concrete type's destructor through the table's first slot.
 

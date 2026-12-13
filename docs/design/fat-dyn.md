@@ -21,8 +21,9 @@ dyn I         (owned) 8 bytes         one pointer to a heap cell { value @0, vta
 ```
 
 A borrowed object is therefore a *thin* pointer, exactly like `&T`: same size, same alignment,
-same copy, same drop (none - it does not own), same place in a record field, array element or
-generic argument. The pair itself is not a value the language can name or copy: it is the
+same copy, same drop (none - it does not own). A vector stores each pair inline at stride 16;
+indexing borrows the pair at its destination, so repeated conversions in a loop do not all point
+at the last pair. The data pointer still borrows the original storage. The pair itself is not a value the language can name or copy: it is the
 referent the handle points at, 16 bytes written into the borrowing frame at the conversion.
 
 `VTable` word 0 is the drop glue: the concrete type's destructor (a user `impl Drop`, then its
