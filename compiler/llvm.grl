@@ -9767,6 +9767,9 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
                 emit(&mut l, "br label %{}", &u8[][copy(b)]);
             }
             begin_block(&mut l, b);
+            // A join point: an argument register loaded on one path into it was not loaded for
+            // the call after it.
+            l.argwritten = 0;
             lhit := map_get(&l.lbl_blk, name);
             if (lhit == 0) || !restore_snap(&mut l, lhit - 1) {
                 ssa_reset(&mut l);
@@ -14318,8 +14321,24 @@ fn lower_target<a, b, c>(stream: &a [u8], triple: &b [u8], target: u64, facts: &
         if (lowered.wrong.len() == 0) || (verify != 0) {
             return lowered;
         }
+        // Each retry drops the refused signature facts. A refusal that does not depend on the
+        // function's own fact (a C call's argument registers, say) comes back on the next attempt
+        // too; once a round adds nothing new, the attempt already keeps every refused body native.
+        mut added := false;
         for i in lowered.wrong.len() {
-            excluded.push(copy(lowered.wrong[i]));
+            mut known := false;
+            for k in excluded.len() {
+                if eq(excluded[k], lowered.wrong[i]) {
+                    known = true;
+                }
+            }
+            if !known {
+                excluded.push(copy(lowered.wrong[i]));
+                added = true;
+            }
+        }
+        if !added {
+            return lowered;
         }
     }
     return lower_attempt(stream, triple, target, facts, verify, ranges, cpu, emit_funcs, pic, &excluded);

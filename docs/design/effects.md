@@ -287,6 +287,21 @@ not counted as an unsafe operation (`unsafe_used`), and the edge is not a foreig
 foreign-call marker's return (`rt_foreign_return`) is audited: it allocates nothing, its checks are
 not a failure of the caller, and it is a deterministic value operation.
 
+### Audited runtime entries
+
+An edge to an audited runtime entry does not pass the callee's failure on (edge kind 16): its own
+checks cannot fail for any call the compiler emits. The list (`fx_free_runtime`): `rt_free`,
+`rt_drop_seq` and `rt_view_free` (only heap corruption stops them), `rt_foreign_return` (the
+foreign-call marker's return, bookkeeping on the runtime's own words), `rt_load_sized` and
+`rt_store_sized` (a C field's bytes at widths 1, 2, 4 and 8), and the software float helpers
+(`fx_float_runtime`: `rt_f64_op`, `rt_f64_cmp`, `rt_f32_op`, `rt_f32_from_bits`, `rt_f32_round`,
+`rt_f64_trunc`, `rt_f64_floor`, `rt_f64_ceil`, `rt_f64_round`), whose shift amounts are bounded by
+the exponent cases before them and whose operator dispatch fails only on a code the compiler never
+passes. A backend that leaves floats and narrow fields to these helpers (the LLVM lowering, which
+replaces most of them with instructions again) proves `@no_panic` exactly as the native one does.
+Converting a float to an integer (`rt_int_from_f64`) is not audited: it fails on a value out of
+range.
+
 The determinism refusal for unsafe code moved from the `unsafe` block to the unsafe operations in it
 (each gate that requires an `unsafe` block calls `unsafe_used`), so a block that only calls C
 functions claimed `@deterministic` keeps the proof.

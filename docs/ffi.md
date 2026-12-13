@@ -337,10 +337,12 @@ extern "C" fn c_mixed_fill(m: Mixed, d: i64) -> i64;
   with portable byte-wise runtime helpers, so all three targets share one implementation
   (`rt_load_sized`/`rt_store_sized`);
 - a record *parameter* is passed as the address of the struct's fields, i.e. the C
-  `R *`. The call borrows the record for its duration: Grail keeps ownership of the
-  allocation and frees it at the end of the Grail scope, so C must not free or retain it;
-- record construction allocates the C size rounded up to whole eight-byte words, and the
-  drop path frees exactly that allocation;
+  `R *`. The call borrows the record for its duration: the bytes are Grail's, so C must not free
+  or retain the pointer;
+- a record is plain data held as its C bytes wherever it is held - frame words for a local, a
+  temporary or a call's result, inline in a containing record or vector - so constructing,
+  copying, passing and returning one allocates nothing (`tests/ffi/byval_no_alloc.grl` proves it
+  with `@no_alloc` on every target);
 - a field may declare a default, as in `reserved: u32 = 0`. With `R { tag: 1, .. }`, omitted
   fields take their declared defaults; `..` never fills a field with zero. Defaults do not
   change the layout.
@@ -379,6 +381,16 @@ length := unsafe { c_length(vec) };
   arguments around it, and a call through a `cfn` that declares the marker uses the same lowering.
 - The record is borrowed, not moved: it is still usable after the call, like a C-layout record passed
   by pointer.
+- Nothing is allocated, either direction: an argument is copied from the record's frame words into
+  its registers, its stack slots or the caller's 16-byte-aligned copy the ABI passes by reference,
+  and a result lands in frame words of the call site, from registers or through the hidden result
+  pointer (`sret`). A function that passes and returns records by value proves `@no_alloc`
+  (`tests/ffi/byval_no_alloc.grl`, whose C declarations claim `@no_alloc @no_block`).
+- Verified against the C compiler on every ABI: `tools/test-ffi.mjs` runs the fixtures on Linux
+  x86-64, AArch64 and RISC-V 64 (qemu) with the shim built by clang, and `tools/test-ffi-host.mjs`
+  runs the same fixtures with the host's clang on the CI's Windows x64, Windows ARM64 and macOS
+  arm64 runners (and on Linux, Windows x64 under Wine); each fixture prints checksums the C side
+  computed over every field it received, which must match the Linux output exactly.
 - Win64 passes a record of 1, 2, 4 or 8 bytes as one integer word in its positional slot
   (`rcx`/`rdx`/`r8`/`r9`, then the stack above the 32-byte home area) - floats included, since Win64
   never passes a struct in `xmm` - and any other size by reference to a 16-byte-aligned copy the
@@ -386,9 +398,9 @@ length := unsafe { c_length(vec) };
   `v` registers, up to 16 bytes in `x` registers, larger by reference), which is the lowering it uses.
   The Win64 shapes execute under Wine (`ffi-byval-records` in `tests/windows-cases.json`): every
   record size from 4 to 40 bytes, both directions and the callee-writes-its-copy case, with the
-  same 25 checksum values the ELF targets print. Windows ARM64 is built as a COFF-ARM64 image and
-  its AAPCS64 lowering is the one Linux AArch64 executes, but it is not run (no ARM64 Windows
-  runner here).
+  same 25 checksum values the ELF targets print. Windows ARM64 follows AAPCS64 for fixed parameters
+  and runs on the CI's `windows-11-arm` runner, macOS arm64 (Apple's AAPCS64 variant) on its
+  `macos-15` runner, both through `tools/test-ffi-host.mjs`.
 - Refused with a diagnostic rather than approximated: anything that is not an `@c struct`
   (``byval must name an `@c struct` type; a bare record parameter is a pointer``), and an
   `extern "C" fn` definition, because a C callback cannot take a record by value yet.
@@ -807,10 +819,10 @@ blocking (the default), so its foreign-call marker is included. x86-64, 2026-11-
 | shape | C -> C | Grail native | Grail LLVM | where the difference is |
 |---|---|---|---|---|
 | (a) three `i64` | 9 | 22 | 15 | the marker (counter in, counter out plus one load; no locked instruction since the asymmetric-fence marker) |
-| (b) `byval` 16-byte record | 8 | 293 | 190 | the record literal is boxed per iteration (`rt_rec` + drop), not the call |
-| (b) `byval` {f64, i64} | 13 | 298 | 205 | same |
-| (b) `byval` 24-byte record (memory) | 15 | 311 | 208 | same |
-| (b) record result in rax:rdx | 9 | 305 | 203 | same (the result record is boxed) |
+| (b) `byval` 16-byte record | 8 | 27 | 14.5 | the marker, and the record's fields written to frame words before they are loaded into registers (2026-12-13; was 293/190 while records were boxed) |
+| (b) `byval` {f64, i64} | 13 | 32 | 15.5 | same |
+| (b) `byval` 24-byte record (memory) | 15 | 40 | 22.5 | the marker, and the copy into the outgoing stack area |
+| (b) record result in rax:rdx | 9 | 35 | 21.5 | the marker, and the result stored to frame words and read back |
 | (c) `f64` arguments and result | 6 | 25 | 15 | the marker |
 | (c) `f32` | 8 | 27 | 13 | the marker |
 | (d) `&[u8]` (pointer, length) | 10 | 95 | 128 | a drop helper runs per call on the view's temporary |
@@ -822,10 +834,11 @@ Scalars and floats are within the marker's cost of C (about 5 instructions on LL
 monitor pays with `membarrier` instead; docs/design/concurrency-model.md, 2.4.1), its time cost is
 small: user cycles per call on LLVM, before -> after, against C: three `i64` 8.6 -> 8.7 (C 6.5),
 `f64` 14.5 -> 8.8 (C 6.4), `f32` 8.2 -> 6.8 (C 6.6). What is left is the marker's entry, which finds
-the thread's record and its worker block (a libc-mode branch, a kind test and two loads). Records passed by value and returned cost 25x C because an
-`@c struct` is still a heap box in Grail (unboxed-values.md has C records outside the frame
-layout): the call is cheap, building the argument is not. The view row's cost is its temporary's
-drop. The callback rows are the entry thunk. These three are the open items; the table is
+the thread's record and its worker block (a libc-mode branch, a kind test and two loads). Records passed by value and returned
+are no longer boxed: an `@c struct` is frame words, so the (b) rows cost the marker and a store and
+reload of the fields around the call, and nothing is allocated (re-measured 2026-12-13, user
+instructions per call counted with perf_event as before). The view row's cost is its
+temporary's drop. The callback rows are the entry thunk. Those two are the open items; the table is
 re-measured with the sources in `bench/ffi/` (README there).
 
 ## Importing a C header: `grail bindgen`

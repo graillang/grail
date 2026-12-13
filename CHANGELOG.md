@@ -114,6 +114,12 @@ decision.
 
 ## Unreleased
 
+- **Records by value across the C ABI, verified on every ABI:** an `@c struct` passed or returned by value is frame words copied to and from registers, stack slots or the ABI's caller copy and hidden result pointer, with no allocation (`tests/ffi/byval_no_alloc.grl` proves `@no_alloc`). `tools/test-ffi-host.mjs` runs the by-value, HFA and register-exhaustion fixtures against the host's clang on Windows x64, Windows ARM64 and macOS arm64 in CI. The FFI cost table is re-measured: a 16-byte `byval` call costs 27 instructions native and 14.5 on LLVM, down from 293 and 190.
+
+- **`@no_panic` with floats and C fields in every build:** the software float helpers and the sized C-field accessors a backend may call are audited runtime entries, so `@no_panic` over f32/f64 arithmetic and narrow `@c struct` fields holds on the LLVM backend too.
+
+- **Fixed:** the LLVM backend could retry lowering forever when a function was refused for a reason unrelated to its own signature fact (two bare `nonblocking` C calls in a row); a join point now resets the argument-register tracking, and the retry stops once a round refuses nothing new.
+
 - **Record patterns through `&mut`:** each field binding is now its own exclusive borrow, live until its last use, so `match &mut r { R { a, b } => { a.x += 1; b.x += 1; } }` works. Before, using one binding ended the other. Fields follow the payload rule: through `&mut` every field, plain ones included, binds as `&mut` (`count.* += 1`). A refined field cannot be bound through `&mut`.
 
 - **Breaking: matching through `&mut` borrows every payload.** `match &mut x`, and `if let`, `let ... else` and `while let` on `&mut x`, now bind a plain-value payload (a number, `bool`, `char`) as `&mut T` too. So `if let Some(n) = &mut count { n.* += 1; }` and `bump(n)` update it in place. Code that used the copied value now writes `n.*`. Matching through `&` still copies plain values. [Book](book/chapters/enums-and-errors.md)

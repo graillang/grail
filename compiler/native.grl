@@ -40530,11 +40530,24 @@ fn fx_edge<a, b>(c: &a mut C, name: &b [u8], proved: u64) {
 // The checked sequence accessors an index proof stands for.
 // Audited runtime entries whose internal checks are not a checked failure of the caller: a free stops
 // only on heap corruption, which safe code cannot cause, and the foreign-call marker's return
-// (rt_foreign_return) does arithmetic on the runtime's own thread and scheduler words.
+// (rt_foreign_return) does arithmetic on the runtime's own thread and scheduler words. The sized
+// accessors of C fields (rt_load_sized, rt_store_sized) shift and divide by constants only, for
+// the widths the compiler passes (1, 2, 4, 8); the LLVM lowering replaces them by plain loads and
+// stores.
 fn fx_free_runtime<a>(sym: &a [u8]) -> bool {
     off := ((sym.len() != 0) && (sym[0] == 95)).u64();
     name := sym[off..];
-    return same(name, "rt_free") || same(name, "rt_drop_seq") || same(name, "rt_view_free") || same(name, "rt_foreign_return");
+    return same(name, "rt_free") || same(name, "rt_drop_seq") || same(name, "rt_view_free") || same(name, "rt_foreign_return")
+        || same(name, "rt_load_sized") || same(name, "rt_store_sized") || fx_float_runtime(name);
+}
+// The software float helpers a build calls for arithmetic the LLVM lowering or a target without
+// inline floats leaves to the runtime. Each is bit arithmetic whose shift amounts are bounded by the
+// exponent cases before them, and `rt_f64_op` fails only on an operator code the compiler never
+// passes, so none can fail for any value (docs/design/effects.md, "Audited runtime entries").
+fn fx_float_runtime<a>(name: &a [u8]) -> bool {
+    return same(name, "rt_f64_op") || same(name, "rt_f64_cmp") || same(name, "rt_f32_op") || same(name, "rt_f32_from_bits")
+        || same(name, "rt_f32_round") || same(name, "rt_f64_trunc") || same(name, "rt_f64_floor")
+        || same(name, "rt_f64_ceil") || same(name, "rt_f64_round");
 }
 fn fx_index_accessor<a>(name: &a [u8]) -> bool {
     return same(name, "rt_slot") || same(name, "rt_slot4") || same(name, "rt_slotb")
@@ -40999,7 +41012,9 @@ fn fx_det_runtime<a>(s: &a [u8]) -> bool {
         || same(s, "rt_alloc") || same(s, "rt_free") || same(s, "rt_view_free")
         // The foreign-call marker's return: scheduler bookkeeping around a C call, whose own
         // determinism is decided by the C function's declaration.
-        || same(s, "rt_foreign_return");
+        || same(s, "rt_foreign_return")
+        // A C field's bytes read or written at its own width.
+        || same(s, "rt_load_sized") || same(s, "rt_store_sized");
 }
 // Direct, non-call operations which introduce state outside the explicit inputs.
 const DET_UNSAFE: u64 = 1;
