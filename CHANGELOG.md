@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Native corpus:** count target exclusions only within their selected stripe and check that the merged totals partition the corpus.
+
 - **JSON output:** malformed bytes in diagnostics, paths and test logs are escaped individually while valid Unicode is preserved.
 
 - **Generated tests:** `lib/property` supplies seeded trials, edge-biased integers, byte mutations, bounded reduction and failure-ID replay. [Example](docs/testing.md#generated-properties-and-byte-replay).

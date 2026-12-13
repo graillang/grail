@@ -672,8 +672,8 @@ function stage(context) {
 function runSelection(options, context) {
   const report = { passed: 0, failed: 0, skipped: 0, resumed: 0, failures: [], units: { hits: 0, filed: 0, kept: 0, debug: 0, mutated: 0, programs: 0, why: {} } };
   for (const [position, test] of context.cases.entries()) {
-    if (hostOnly(test, options.target)) { report.skipped++; continue; }
     if (!selected(test, position, options)) continue;
+    if ((options.failFast && report.failed) || hostOnly(test, options.target)) { report.skipped++; continue; }
     const marker = join(context.markers, test.name);
     if (options.resume && existsSync(marker)) { report.resumed++; continue; }
     const result = runCase(test, position, context);
@@ -684,10 +684,18 @@ function runSelection(options, context) {
     } else {
       report.failed++;
       report.failures.push(result);
-      if (options.failFast) break;
     }
   }
   return report;
+}
+
+// Compute this independently from the reports: a lost or double-counted result must
+// not be silently absorbed into (or make negative) the not-selected bucket.
+function notSelected(options, report) {
+  const filtered = cases.filter((test, position) => !selected(test, position, options)).length;
+  assert.equal(filtered + report.passed + report.failed + report.resumed + report.skipped,
+    cases.length, 'the worker totals must partition the corpus exactly once');
+  return filtered;
 }
 
 function summaryLine(options, report, updated, filtered) {
@@ -824,6 +832,8 @@ if (!isChild && options.jobs > 1) {
     merged.failures.push(...stripe.report.failures);
     updates.push(...(stripe.report.updates ?? []));
   }
+  if (crashed) process.exit(1);
+  const filtered = notSelected(options, merged);
   merged.failures.sort((a, b) => a.position - b.position);
   for (const failure of merged.failures) console.log(failureBlock(failure));
   let updated = 0;
@@ -833,10 +843,9 @@ if (!isChild && options.jobs > 1) {
     updated = updates.filter(update => Object.keys(update.fields).length).length;
     if (updated) console.log(`updated ${updated} cases in ${writeCases(pristine)}`);
   }
-  const filtered = cases.length - merged.passed - merged.failed - merged.skipped - merged.resumed;
   console.log(summaryLine(options, merged, updated, filtered));
   const unresolved = updates.filter(update => update.reason !== '').length;
-  process.exit(crashed || (options.update ? unresolved : merged.failed) ? 1 : 0);
+  process.exit((options.update ? unresolved : merged.failed) ? 1 : 0);
 }
 
 const compiler = process.env.GRAIL_TEST_COMPILER ?? buildCompiler();
@@ -863,7 +872,7 @@ if (options.update && updates.length) {
   for (const change of changes) Object.assign(pristine[change.position], change.fields);
   if (updated) console.log(`updated ${updated} cases in ${writeCases(pristine)}`);
 }
-const filtered = cases.length - report.passed - report.failed - report.skipped - report.resumed;
+const filtered = notSelected(options, report);
 console.log(summaryLine(options, report, updated, filtered));
 const unresolved = updates.filter(update => update.reason !== '').length;
 process.exit(options.update ? (unresolved ? 1 : 0) : (report.failed ? 1 : 0));

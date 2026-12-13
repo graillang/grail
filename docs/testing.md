@@ -45,6 +45,8 @@ a model needs at least one invariant. A pass reports sampled checks, not an exha
   program and runs it; a non-zero exit is the failure. Paths on the command line are files or
   directories, and the default is `tests/`.
 
+The native corpus counts exclusions and unstarted fail-fast cases only in the selected shard and worker. The merged counts, including resumed and not-selected, must cover the corpus exactly once.
+
 Both print the same report: one `test NAME ... ok` line per case, a `FAIL NAME` block for each
 failure (the name, its source path, the exit status and signal, and what the program printed), and a
 final `passed X failed Y skipped Z` line. The exit status is 0 when nothing failed, 1 when something
