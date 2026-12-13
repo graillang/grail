@@ -372,6 +372,32 @@ rewrite now runs at `-O0` for ThinLTO parts (no optimisation pass, but the summa
 | 5 | map/filter/fold chain over 64-element batches ~1.7× a loop | Allocation gone: with borrow-by-default captures the adapters' `fold`s capture their callbacks by reference, so a pipeline makes no `rt_flat_box` and `@no_alloc` accepts it (`iter-adapter-chain-no-alloc`). Release 320 M → 259 M against 157 M (loop) and 234 M (one fold); dev 958 M → 773 M against 390 M. In release the chain is one loop, every closure inlined, at 18 instructions an element against the loop's 12: the slot of the innermost `f` is stored each turn because the trap path takes its address, and that store keeps the borrowed capture `r` from being hoisted (the lifted IR's `inttoptr` addresses may alias it); about 140 instructions a batch build and copy the three closure records. Dev is one loop too: the native optimiser inlines every closure into the innermost `fold`'s loop, at about 45 instructions an element against the loop's 30 |
 | 6 | Checked-arithmetic cost in release on `bench/` | Measured and remeasured (above): 0% on the numeric kernels; the rest is checks on values from data (iterchain, dyncall, json, bintrees). hashmap's +25% was `locate`'s redundant index subtraction blocking inlining: 460 M → 410 M. Its loop-carried facts would add 0.8% and were not built |
 
+### Measured and open
+
+What the profiles above leave, largest first, with what each would take:
+
+- **Development builds, checked element reads.** An accessor's bounds check is expanded in place
+  (`emit_line`) as `cmpq len,i; jb ok; <failure>; ok: movq (base,i,8),%rax`: the hot path takes a
+  branch over the failure code on every element, and a float element then goes through %rax
+  (`movq %rax,%xmmN`) where the passes that fold that pair (`xmm_loads`, `xmm_memops`) never see
+  it. `bench/xform_f64.grl`'s loop is 14 instructions an element against Go's 6. Moving the failure
+  code out of line needs the statement table (`site_table`, which runs before the optimiser) to keep
+  naming its statement; the load fold can be done in the expansion itself.
+- **`--lto=off` release builds and small library functions.** Mothership's render spends 5% in
+  `f64::clamp` from `lib/scalar.grl`, called across a module boundary that only ThinLTO inlines
+  over. Carrying small library bodies in interfaces ("Small library bodies across modules" in
+  separate-compilation.md) now has a program that shows the sites; ThinLTO is 5% faster on this
+  render than `--lto=off` (78 against 80 µs a block).
+- **Checked arithmetic that blocks vectorisation.** `bench/iterchain.grl` is 63% more instructions
+  checked than unchecked: `(x + r) * 2` traps per element, so the loop cannot become vector code.
+  Recovering it soundly needs either range facts about vector contents or a vectorised overflow test
+  (`or` of the per-lane overflow bits, one branch a vector), which keeps the failure at the same
+  element.
+- **Native SIMD on x86-64.** The dot loop's address arithmetic (`movq %rbx,%rsi; leaq
+  (%r12,%rsi,4),%rax; movq %rax,%rsi; movups (%rsi)`) is three instructions a load that an indexed
+  `movups (%r12,%rbx,4)` would not need; shuffles still go through %xmm0/%xmm1; AArch64 keeps its
+  vectors in memory.
+
 ## Check removal under an independent validator
 
 Every bounds, overflow and SIMD-range check the native front end removes is now confirmed by
