@@ -1,8 +1,13 @@
 // The veto suite for definition reuse (docs/design/edit-receipts.md, "Definition nodes"). For
-// each edit, the shadow trace's node keys (`grail check --trace-reads`) are compared with what the
-// compiler actually produced: a function whose machine code or diagnostics changed must have a new
-// key. A leading comment must change no key, and undoing an edit must restore every key. Reuse of
-// definitions stays off unless this passes.
+// each edit, the identities `grail check --trace-reads` gives every definition are compared with
+// what the compiler actually produced:
+// - code: a function whose machine code or diagnostics changed must have a new code key;
+// - interface: a declaration whose record in the module's checked interface (`grail iface dump`,
+//   less the inferred `facts` rows) changed must have a new interface key;
+// - implementation and position: a body edit changes the edited definition's implementation key
+//   and no other's, and a comment moves only positions.
+// A leading comment changes no code, interface or implementation key, and undoing an edit restores
+// every key. Reuse rests on these keys only while this passes.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -23,9 +28,10 @@ function trace(dir) {
   for (const line of readFileSync(out, 'utf8').split('\n')) {
     const f = line.split(' ');
     if (f[0] !== 'node') continue;
-    const own = f[f.length - 1] === '1';
+    const at = word => f[f.indexOf(word) + 1];
+    const own = at('own') === '1';
     const label = f.slice(3, f.indexOf('group')).join(' ');
-    nodes.set(f[2] + ' ' + f[3], { key: f[1], label, own });
+    nodes.set(f[2] + ' ' + f[3], { key: f[1], label, own, iface: at('iface'), impl: at('impl'), pos: at('pos') });
   }
   return { nodes, status: r.status };
 }
@@ -54,6 +60,34 @@ function oracle(dir) {
     for (const line of readFileSync(json, 'utf8').split('\n')) if (line.trim()) diagnostics.push(JSON.parse(line));
   }
   return { ok: built.status === 0, code: new Map([...code].map(([k, v]) => [k, v.join('\n')])), diagnostics };
+}
+// Module `a`'s checked interface, one record per declaration: its header and indented rows, an
+// inherent method under its type (`a::V::get`). The `facts` rows are inferred from bodies.
+function ifaceRecords(dir) {
+  const out = join(dir, 'ifc');
+  rmSync(out, { recursive: true, force: true });
+  const checked = spawnSync(grail, ['check', '--module-root', '.', '--emit-interface', out, 'main.grl'], { cwd: dir, env, encoding: 'utf8' });
+  const records = new Map();
+  if (checked.status !== 0) return null;
+  const dump = spawnSync(grail, ['iface', 'dump', join(out, 'a.iface')], { cwd: dir, env, encoding: 'utf8' }).stdout;
+  let current = null;
+  let inherent = null;
+  for (const line of dump.split('\n')) {
+    if (!line.trim()) continue;
+    if (!line.startsWith(' ')) {
+      const m = line.match(/^(type|const|static|fn|interface|impl|inherent)\s+(\S+)/);
+      inherent = m && m[1] === 'inherent' ? m[2] : null;
+      current = m && !inherent ? m[2] : null;
+      if (current) records.set(current, line + '\n');
+      continue;
+    }
+    const method = inherent && line.match(/^  fn (\S+)/);
+    if (method) {
+      current = `${inherent}::${method[1]}`;
+      records.set(current, line + '\n');
+    } else if (current) records.set(current, records.get(current) + line + '\n');
+  }
+  return records;
 }
 // `f_<n>_<module>_<rest>`: the module and the words of the rest.
 function owner(symbol) {
@@ -86,21 +120,54 @@ function declAt(dir, file, line) {
   return best?.label;
 }
 let vetoes = 0;
+let ifaceVetoes = 0;
 const report = [];
-function scenario(name, base, edit, { none = false, undo = true } = {}) {
+function scenario(name, base, edit, { none = false, undo = true, expect } = {}) {
   const dir = mkdtempSync(join(work, name.replace(/\W+/g, '-') + '-'));
   write(dir, base);
   const t0 = trace(dir);
   const o0 = oracle(dir);
+  const r0 = ifaceRecords(dir);
   assert.ok(o0.ok, `${name}: the base program must build`);
   write(dir, edit(base));
   const t1 = trace(dir);
   const o1 = oracle(dir);
+  const r1 = ifaceRecords(dir);
+  const byName = t => new Map([...t.nodes.values()].map(n => [n.label.split(' ').slice(1).join(' '), n]));
+  const n0 = byName(t0);
+  const n1 = byName(t1);
+  // Every declaration whose interface record changed has a new interface key.
+  if (r0 && r1) {
+    for (const [qualified, text] of r1) {
+      if (r0.get(qualified) === text) continue;
+      const before = n0.get(qualified);
+      const after = n1.get(qualified);
+      if (!before || !after) continue;
+      assert.notEqual(after.iface, before.iface, `${name}: false hit: ${qualified}'s interface record changed but its interface key did not`);
+      ifaceVetoes++;
+    }
+  }
+  // The identities the edit is declared to move, and those it must leave alone.
+  for (const [qualified, moves] of Object.entries(expect ?? {})) {
+    const before = n0.get(qualified);
+    const after = n1.get(qualified);
+    assert.ok(before && after, `${name}: no definition ${qualified}`);
+    for (const identity of ['key', 'iface', 'impl', 'pos']) {
+      const moved = before[identity] !== after[identity];
+      if (moves.includes(identity)) assert.ok(moved, `${name}: ${qualified}'s ${identity} identity did not change`);
+      else assert.ok(!moved, `${name}: ${qualified}'s ${identity} identity changed`);
+    }
+  }
   const moved = changedKeys(t0, t1);
   const keyed = new Set(moved);
   const before = vetoes;
   if (none) {
     assert.deepEqual(moved, [], `${name}: no definition may change key`);
+    for (const [anchor, node] of t0.nodes) {
+      const after = t1.nodes.get(anchor);
+      if (!node.own || !after) continue;
+      assert.ok(after.iface === node.iface && after.impl === node.impl, `${name}: ${node.label} changed an interface or implementation key`);
+    }
     assert.deepEqual([...o1.code].filter(([s, c]) => owner(s) && o0.code.get(s) !== c).map(([s]) => s), [], `${name}: the code moved`);
   }
   // Every function whose code changed has a new key.
@@ -128,7 +195,8 @@ function scenario(name, base, edit, { none = false, undo = true } = {}) {
   if (undo) {
     write(dir, base);
     const t2 = trace(dir);
-    assert.deepEqual([...t2.nodes].map(([k, v]) => k + ' ' + v.key), [...t0.nodes].map(([k, v]) => k + ' ' + v.key), `${name}: undo must restore every key`);
+    const all = t => [...t.nodes].map(([k, v]) => [k, v.key, v.iface, v.impl, v.pos].join(' '));
+    assert.deepEqual(all(t2), all(t0), `${name}: undo must restore every key`);
   }
   report.push(`${name}: ${moved.length} of ${[...t0.nodes.values()].filter(n => n.own).length} own nodes rekeyed`);
 }
@@ -160,8 +228,9 @@ fn main() {
 `;
 const base = { 'a.grl': A, 'main.grl': MAIN };
 try {
-  scenario('leading comment', base, b => ({ ...b, 'a.grl': '// a comment\n\n' + b['a.grl'] }), { none: true, undo: false });
-  scenario('body edit and undo', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('{ 5 }', '{ 6 }') }));
+  scenario('leading comment', base, b => ({ ...b, 'a.grl': '// a comment\n\n' + b['a.grl'] }), { none: true, undo: false, expect: { 'a::g': ['pos'], 'a::V::get': ['pos'], 'main::main': [] } });
+  scenario('body edit and undo', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('{ 5 }', '{ 6 }') }), { expect: { 'a::g': ['key', 'impl'], 'a::f': [], 'main::main': ['key'] } });
+  scenario('signature edit', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub fn g() -> u64 { 5 }', 'pub fn g() -> u32 { 5 }') }), { expect: { 'a::g': ['key', 'iface', 'impl'], 'a::f': [], 'main::main': ['key', 'impl'] } });
   scenario('constant read by a function', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub N := 3;', 'pub N := 4;') }));
   scenario('capture of a constant', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub X := 10;', 'pub X := 11;') }));
   scenario('capture edit inside the closure', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('k := || X + 1;', 'x := 7; k := || x + 1;') }));
@@ -170,7 +239,7 @@ try {
   scenario('mutual recursion', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('return false; } ev', 'return true; } ev') }));
   scenario('method through a value', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('self.v * 2', 'self.v * 3') }));
   console.log(report.join('\n'));
-  console.log(`node veto: ${vetoes} changed definitions, every one rekeyed; comments rekey nothing; undo restores every key`);
+  console.log(`node veto: ${vetoes} changed definitions, every one rekeyed; ${ifaceVetoes} changed interface records, every one with a new interface key; comments move only positions; undo restores every key`);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

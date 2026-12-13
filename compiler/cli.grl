@@ -8317,9 +8317,6 @@ struct Options {
     interval: u64,
     debounce: u64,
     json: u64,
-    // `grail run --reload`: run the program as a worker and hand its state to each new build
-    // (run_reload).
-    reload: u64,
     // `--diagnostics-json FILE`: the compiler appends one JSON object per diagnostic to FILE and
     // prints nothing, and the driver prints no summary, so a driver (an editor, the language
     // server) reads fields instead of text. Watch mode settles on its own file when this is empty.
@@ -8523,7 +8520,6 @@ const F_LTO_THIN: u64 = 52;
 const F_LTO_OFF: u64 = 53;
 const F_FAST: u64 = 54;
 const F_SHOW_DERIVES: u64 = 55;
-const F_RELOAD: u64 = 56;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -8564,7 +8560,6 @@ fn flag_table() -> Flag[] {
         Flag { word: copy("--interface"), kind: FLAG_TEXT, field: F_IFACE },
         Flag { word: copy("--verify"), kind: FLAG_SWITCH, field: F_VERIFY },
         Flag { word: copy("--watch"), kind: FLAG_SWITCH, field: F_WATCH },
-        Flag { word: copy("--reload"), kind: FLAG_SWITCH, field: F_RELOAD },
         Flag { word: copy("--json"), kind: FLAG_SWITCH, field: F_JSON },
         Flag { word: copy("--diagnostics-json"), kind: FLAG_TEXT, field: F_DIAG },
         Flag { word: copy("--interval"), kind: FLAG_NUMBER, field: F_INTERVAL },
@@ -8685,8 +8680,6 @@ fn switch_on<a>(o: &a mut Options, field: u64) {
         o.verify = 1;
     } else if field == F_WATCH {
         o.watch = 1;
-    } else if field == F_RELOAD {
-        o.reload = 1;
     } else if field == F_JSON {
         o.json = 1;
     } else if field == F_NO_ENTRY {
@@ -8795,7 +8788,6 @@ fn options<a>(args: &a u8[][]) -> Options {
         interval: 0,
         debounce: 0,
         json: 0,
-        reload: 0,
         diag: u8[],
         paths: u8[][],
         roots: u8[][],
@@ -9886,11 +9878,8 @@ fn watch<a, b>(h: &a Home, o: &b mut Options, mode: u64) -> u64 {
 fn run_command<a>(args: &a u8[][]) -> u64 {
     mut o := options(&args);
     if o.watch != 0 {
-        say("grail run: watch mode is `grail build --watch` and `grail check --watch`; `grail run --reload` reruns a program");
+        say("grail run: watch mode is `grail build --watch` and `grail check --watch`");
         return 1;
-    }
-    if o.reload != 0 {
-        return run_reload(&args, &mut o);
     }
     host_target := target_name(host::target());
     if !eq(o.target, host_target) {
@@ -9936,373 +9925,6 @@ fn run_command<a>(args: &a u8[][]) -> u64 {
         command.push(item(&o.rest, i));
     }
     return host::command(command);
-}
-// ---- `grail run --reload`: hot reload by moving state into a fresh worker -------------------------
-// The supervisor builds the program and runs it as a worker process; when an input changes it builds
-// again and, if that build succeeds, moves the worker's state into a fresh worker running the new
-// build (book: chapters/hot-reload.md; the worker's side is lib/reload.grl, which also documents
-// the control files). No code or memory is swapped under live frames: the state crosses as a
-// versioned, typed snapshot the new worker checks before anything of it runs, and the old worker
-// keeps running if the new one refuses it.
-//
-//   * Each generation N is its own image, `gen-N` in the run's control directory, built by `grail
-//     build` in a child process with the run's own words, so a build never rewrites a running image.
-//   * A worker is started through `grail reload-worker`, a keeper that starts it, waits for it and
-//     writes `exit-N` with its status: the supervisor learns that a worker ended without blocking on
-//     it, and the keeper is what it reaps.
-//   * A worker that never opened a `reload::Session` (no `ready-N`) is restarted from scratch on a
-//     change, and one that does not answer in time is stopped (`kill`), so the newest build always
-//     runs. The supervisor ends with the worker's status when a worker ends on its own.
-const RELOAD_POLL_MS: u64 = 100;
-const RELOAD_QUIET_MS: u64 = 120;
-const RELOAD_STEP_MS: u64 = 10;
-// How long a worker may take to hand over, a new worker to answer and an old one to return from
-// `main` after handing over, before the supervisor stops it.
-const RELOAD_LIMIT_MS: u64 = 10000;
-fn reload_note<a>(text: &a [u8]) {
-    mut line := copy("reload: ");
-    push_bytes(&mut line, text);
-    line.push(10);
-    host::write_fd(2, line);
-}
-fn reload_file<a, b>(dir: &a [u8], name: &b [u8], n: u64) -> u8[] {
-    mut leaf := copy(name);
-    leaf.push(45);
-    push_bytes(&mut leaf, decimal(n));
-    return path_join(dir, leaf);
-}
-// Written whole under another name and renamed into place, so a reader never sees half of it.
-fn reload_publish<a, b>(path: &a [u8], data: &b [u8]) {
-    tmp := cat(path, ".tmp");
-    host::write_file(tmp, data);
-    host::rename(tmp, path);
-    return;
-}
-fn reload_number<a>(text: &a [u8]) -> u64 {
-    mut n := 0;
-    for i in text.len() {
-        ch := text[i];
-        if (ch < 48) || (57 < ch) {
-            break;
-        }
-        n = n * 10 + (ch - 48).u64();
-    }
-    return n;
-}
-fn reload_read<a>(path: &a [u8]) -> u8[] {
-    if host::exists(path) == 0 {
-        return u8[];
-    }
-    return host::read_file(path);
-}
-// The text after a verdict's first word, without its line end.
-fn reload_rest<a>(text: &a [u8], from: u64) -> u8[] {
-    mut out := u8[];
-    mut i := from;
-    while (i < text.len()) && (text[i] != 10) {
-        out.push(text[i]);
-        i += 1;
-    }
-    return out;
-}
-// The words a generation is built with: the run's own, without `--reload`, `-o` and the program's
-// arguments.
-fn reload_build_words<a>(args: &a u8[][]) -> u8[][] {
-    mut out := u8[][];
-    mut i := 0;
-    while i < args.len() {
-        a := item(args, i);
-        if eq(a, "--") {
-            break;
-        }
-        if eq(a, "-o") {
-            i += 2;
-            continue;
-        }
-        if !eq(a, "--reload") {
-            out.push(a);
-        }
-        i += 1;
-    }
-    return out;
-}
-// Builds generation `n` into the control directory; the build's diagnostics are its own output.
-fn reload_build<a, b>(words: &a u8[][], dir: &b [u8], n: u64) -> u64 {
-    mut cmd := u8[][host::exe_path(), copy("build")];
-    for i in words.len() {
-        cmd.push(item(words, i));
-    }
-    cmd.push(copy("-o"));
-    cmd.push(reload_file(dir, "gen", n));
-    pid := host::spawn(cmd, host::environment(), 1, 2);
-    if pid > 9223372036854775807 {
-        return 1;
-    }
-    word := host::wait(pid);
-    if (word > 65535) || (word % 256 != 0) {
-        return 1;
-    }
-    return word / 256;
-}
-// Starts generation `n` through its keeper, with the state of `state` (a snapshot path) or none.
-// The answer is the keeper's id.
-fn reload_start<a, b, c>(dir: &a [u8], n: u64, rest: &b u8[][], state: &c [u8]) -> u64 {
-    mut cmd := u8[][host::exe_path(), copy("reload-worker"), copy(dir), decimal(n), reload_file(dir, "gen", n)];
-    for i in rest.len() {
-        cmd.push(item(rest, i));
-    }
-    mut env := u8[][];
-    vars := host::environment();
-    for i in vars.len() {
-        entry := item(&vars, i);
-        if !starts(entry, "GRAIL_RELOAD_") {
-            env.push(entry);
-        }
-    }
-    env.push(cat("GRAIL_RELOAD_DIR=", dir));
-    env.push(cat("GRAIL_RELOAD_GEN=", decimal(n)));
-    if state.len() != 0 {
-        env.push(cat("GRAIL_RELOAD_STATE=", state));
-    }
-    return host::spawn(cmd, env, 1, 2);
-}
-// Waits until `path` exists (1), generation `watched` has ended (2) or `limit` ms have passed (0).
-fn reload_await<a, b>(path: &a [u8], dir: &b [u8], watched: u64, limit: u64) -> u64 {
-    start := host::now_ms();
-    ended := reload_file(dir, "exit", watched);
-    while true {
-        if host::exists(path) != 0 {
-            return 1;
-        }
-        if host::exists(ended) != 0 {
-            return 2;
-        }
-        if (limit != 0) && (limit <= host::now_ms() - start) {
-            return 0;
-        }
-        host::sleep_ms(RELOAD_STEP_MS);
-    }
-    return 0;
-}
-// Stops generation `n` (TERM, then KILL) unless it has ended, and waits until its keeper has seen it
-// end.
-fn reload_stop<a>(dir: &a [u8], n: u64) {
-    ended := reload_file(dir, "exit", n);
-    pid := reload_read(reload_file(dir, "pid", n));
-    if (host::exists(ended) == 0) && (pid.len() != 0) {
-        host::command(u8[][copy("kill"), copy("-TERM"), copy(pid)]);
-        if reload_await(ended, dir, n, 3000) == 0 {
-            host::command(u8[][copy("kill"), copy("-KILL"), copy(pid)]);
-        }
-    }
-    reload_await(ended, dir, n, 0);
-    return;
-}
-// The control directory and everything in it: the generations' images, their module objects and
-// the protocol's files.
-fn reload_remove_tree<a>(dir: &a [u8]) {
-    entries := host::list_dir(dir);
-    for i in entries.len() {
-        name := item(&entries, i);
-        sub := path_join(dir, name);
-        if ends(name, "/") {
-            reload_remove_tree(sub);
-        } else {
-            host::remove(sub, 0);
-        }
-    }
-    host::remove(dir, 1);
-    return;
-}
-// The status a run reports for a worker's wait word: its exit code, or 128 + the signal.
-fn reload_status(word: u64) -> u64 {
-    if (word & 127) != 0 {
-        return 128 + (word & 127);
-    }
-    return (word >> 8) & 255;
-}
-// `grail reload-worker DIR N PROGRAM ARGS...`: the keeper of one generation.
-fn reload_worker_command<a>(args: &a u8[][]) -> u64 {
-    if args.len() < 3 {
-        say("grail reload-worker: started by `grail run --reload`, not by hand");
-        return 2;
-    }
-    dir := item(args, 0);
-    n := reload_number(item(args, 1));
-    mut argv := u8[][];
-    for i in args.len() - 2 {
-        argv.push(item(args, i + 2));
-    }
-    pid := host::spawn(argv, host::environment(), 1, 2);
-    if pid > 9223372036854775807 {
-        reload_publish(reload_file(dir, "exit", n), decimal(127 * 256));
-        return 1;
-    }
-    reload_publish(reload_file(dir, "pid", n), decimal(pid));
-    word := host::wait(pid);
-    reload_publish(reload_file(dir, "exit", n), decimal(word));
-    return 0;
-}
-// What one attempt to hand generation `old`'s state to `old + 1` ended in.
-struct ReloadOutcome {
-    // 0 the new generation runs, 1 the old one keeps running, 2 the old one ended on its own.
-    kind: u64,
-    keeper: u64
-}
-fn reload_hand_over<a, b>(dir: &a [u8], rest: &b u8[][], old: u64, fresh: u64, old_keeper: u64, attempt: u64) -> ReloadOutcome {
-    started := host::now_ms();
-    request := reload_file(dir, "request", old);
-    state := reload_file(dir, "state", attempt);
-    reload_publish(request, decimal(attempt));
-    got := reload_await(state, dir, old, RELOAD_LIMIT_MS);
-    if got == 2 {
-        host::remove(request, 0);
-        return ReloadOutcome { kind: 2, keeper: old_keeper };
-    }
-    if got == 0 {
-        // A worker that does not reach `Session::due` in time is restarted: its state starts over.
-        host::remove(request, 0);
-        reload_note(cat(cat("generation ", decimal(old)), " did not hand over its state within 10 s: restarting the program"));
-        reload_stop(dir, old);
-        host::wait(old_keeper);
-        keeper := reload_start(dir, fresh, rest, "");
-        return ReloadOutcome { kind: 0, keeper: keeper };
-    }
-    keeper := reload_start(dir, fresh, rest, state);
-    verdict_path := reload_file(dir, "verdict", attempt);
-    answered := reload_await(verdict_path, dir, fresh, RELOAD_LIMIT_MS);
-    verdict := reload_read(verdict_path);
-    if (answered == 1) && starts(verdict, "ok ") {
-        reload_publish(reload_file(dir, "commit", attempt), "");
-        host::remove(request, 0);
-        if reload_await(reload_file(dir, "exit", old), dir, old, RELOAD_LIMIT_MS) == 0 {
-            reload_note(cat(cat("generation ", decimal(old)), " did not return from main within 10 s of handing over: stopping it"));
-            reload_stop(dir, old);
-        }
-        host::wait(old_keeper);
-        reload_publish(reload_file(dir, "go", attempt), "");
-        host::remove(state, 0);
-        mut line := cat(cat("generation ", decimal(fresh)), " took over: ");
-        push_bytes(&mut line, reload_rest(verdict, 3));
-        push_bytes(&mut line, " bytes in ");
-        push_bytes(&mut line, decimal(host::now_ms() - started));
-        push_bytes(&mut line, " ms");
-        reload_note(line);
-        return ReloadOutcome { kind: 0, keeper: keeper };
-    }
-    mut reason := copy("generation ");
-    push_bytes(&mut reason, decimal(fresh));
-    if answered == 1 {
-        reason = reload_rest(verdict, 9);
-    } else if answered == 2 {
-        push_bytes(&mut reason, " ended before it answered (does it open a reload::Session and call resume?)");
-    } else {
-        push_bytes(&mut reason, " did not answer within 10 s (call Session::resume before the program's work)");
-    }
-    reload_stop(dir, fresh);
-    host::wait(keeper);
-    host::remove(request, 0);
-    reload_publish(reload_file(dir, "abort", attempt), "");
-    host::remove(state, 0);
-    mut line := copy("refused: ");
-    push_bytes(&mut line, reason);
-    push_bytes(&mut line, "; generation ");
-    push_bytes(&mut line, decimal(old));
-    push_bytes(&mut line, " keeps running");
-    reload_note(line);
-    return ReloadOutcome { kind: 1, keeper: old_keeper };
-}
-fn run_reload<a, b>(args: &a u8[][], o: &b mut Options) -> u64 {
-    if o.check != 0 {
-        say("grail run --reload: workers run natively; --check runs the checking interpreter instead");
-        return 1;
-    }
-    if host::target() == 3 || host::target() == 4 {
-        say("grail run --reload: needs a POSIX host (Linux or macOS) to stop a worker");
-        return 1;
-    }
-    h := program_home(&o);
-    if h.runtime.len() == 0 {
-        return 1;
-    }
-    mut project := u8[][];
-    if o.file.len() == 0 {
-        project = planned_files();
-    }
-    host::mkdir("target");
-    claimed := claim_directory("target/reload-");
-    if claimed.len() == 0 {
-        say("grail run --reload: cannot create a control directory under target/");
-        return 1;
-    }
-    mut dir := claimed.copy();
-    here := host::cwd();
-    if here.len() != 0 {
-        dir = path_join(here, claimed);
-    }
-    words := reload_build_words(&args);
-    if reload_build(&words, dir, 1) != 0 {
-        reload_remove_tree(dir);
-        return 1;
-    }
-    mut current := watch_stamps(&watch_inputs(&h, &o, &project));
-    // The running generation, and the last one started: a refused worker's number is not reused, so
-    // no file of its attempt is mistaken for the next one's.
-    mut generation := 1;
-    mut last := 1;
-    mut keeper := reload_start(dir, 1, &o.rest, "");
-    mut attempt := 0;
-    mut changed_at := 0;
-    while true {
-        ended := reload_file(dir, "exit", generation);
-        if host::exists(ended) != 0 {
-            word := reload_number(reload_read(ended));
-            host::wait(keeper);
-            reload_remove_tree(dir);
-            return reload_status(word);
-        }
-        host::sleep_ms(RELOAD_POLL_MS);
-        next := watch_stamps(&watch_inputs(&h, &o, &project));
-        now := host::now_ms();
-        if !watch_settled(&current, &next) {
-            changed_at = now;
-            current = next;
-            continue;
-        }
-        current = next;
-        if (changed_at == 0) || (now - changed_at < RELOAD_QUIET_MS) {
-            continue;
-        }
-        changed_at = 0;
-        if o.file.len() == 0 {
-            project = planned_files();
-        }
-        fresh := last + 1;
-        if reload_build(&words, dir, fresh) != 0 {
-            reload_note(cat(cat("the build failed; generation ", decimal(generation)), " keeps running"));
-            continue;
-        }
-        if host::exists(reload_file(dir, "ready", generation)) == 0 {
-            // No session to hand over: the new build starts from scratch.
-            reload_note(cat(cat("generation ", decimal(generation)), " opened no reload::Session: restarting the program"));
-            reload_stop(dir, generation);
-            host::wait(keeper);
-            keeper = reload_start(dir, fresh, &o.rest, "");
-            generation = fresh;
-            last = fresh;
-            continue;
-        }
-        attempt += 1;
-        outcome := reload_hand_over(dir, &o.rest, generation, fresh, keeper, attempt);
-        if outcome.kind != 2 {
-            last = fresh;
-        }
-        if outcome.kind == 0 {
-            keeper = outcome.keeper;
-            generation = fresh;
-        }
-    }
-    return 0;
 }
 // ---- `grail test` -------------------------------------------------------------------------------
 // Use --corpus explicitly for the repository engine; projects never choose scripts by cwd.
@@ -10698,7 +10320,15 @@ fn test_key<a, b, d>(o: &a TestOptions, file: &b [u8], flags: &d u8[][]) -> u8[]
     cache_decimal(&mut buf, rules.len());
     buf.push(58);
     push_bytes(&mut buf, rules);
-    push_bytes(&mut buf, trace_nodes(&files, trace_env(&files)));
+    // The program's code identities, not its positions: moving code (a comment above it) does not
+    // change what a passing test computes, and keeps its record.
+    g := trace_graph(&files, trace_env(&files));
+    for m in g.decls.len() {
+        push_bytes(&mut buf, g.decls[m].key);
+        buf.push(32);
+        push_bytes(&mut buf, g.code[m]);
+        buf.push(10);
+    }
     return store_hash(buf);
 }
 // A test whose result can stand for the next run of the same program: no host input the compiler
@@ -12237,7 +11867,6 @@ fn help() {
     say("  grail bindgen HEADER.h -o OUT.grl  import a C header as extern \"C\" declarations [-I DIR] [-l LIB]");
     say("  grail profile [--rate N] [--out FILE] -- PROGRAM [ARGS]   sampling profile");
     say("  grail run [FILE.grl] [-- ARGS...]");
-    say("  grail run --reload [FILE.grl] [-- ARGS...]   rebuild on change and hand the state to the new build");
     say("  grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--module-root DIR] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("             [--schedule SEED [--schedule-steps N] [--schedule-trace PATH | --schedule-replay PATH]]   seeded task schedule");
     say("                                    compile and run tests/ (in the Grail tree: the regression corpus)");
@@ -12754,76 +12383,65 @@ fn edit_field<a, b, d>(r: &a mut u8[], key: &b [u8], value: &d [u8]) {
     r.push(10);
     return;
 }
-// Who reads the edited declaration, as reason edges for the tests that must run again even when
-// its contract did not move: `a::f` from another module, and the declarations of its own module
-// that name `f`. A method is reached through a value's type, which this scan cannot see, so every
-// module that uses its module counts instead. A same-named local is counted too: the list may be
-// wider than the truth, never narrower.
-fn edit_readers<a, b, d, e>(files: &a EditFile[], decls: &b EditDecl[], d: &d EditDecl, r: &e mut u8[]) {
-    mut leaf := u8[];
-    mut method := false;
-    for i in d.name.len() {
-        if d.name[i] == 58 {
-            method = true;
-            leaf = u8[];
-        } else {
-            leaf.push(d.name[i]);
+// `kind module::name`, as the trace writes a definition.
+fn edit_label<a>(d: &a EditDecl) -> u8[] {
+    mut out := d.kind.copy();
+    out.push(32);
+    push_bytes(&mut out, d.module);
+    push_bytes(&mut out, "::");
+    push_bytes(&mut out, d.name);
+    return out;
+}
+// The definition of `g` with anchor `key`, as its index + 1, or 0.
+fn edit_anchor<a, b>(g: &a TraceGraph, key: &b [u8]) -> u64 {
+    for i in g.decls.len() {
+        if eq(g.decls[i].key, key) {
+            return i + 1;
         }
     }
-    for f in files.len() {
-        if !files[f].own {
-            continue;
+    return 0;
+}
+// Whether test `test` can see the edit: its program reaches the edited module, and a definition of
+// the test's own file has a different code identity with the edited text. A code identity covers
+// everything the definition can name, transitively (trace_graph), so an unchanged one means the
+// test's program computes what it computed before.
+fn edit_test_affected<a, b, d, e, g>(h: &a Home, o: &b Options, test: &d [u8], module: &e [u8], file: &e [u8], text: &g [u8]) -> bool {
+    none := u8[][];
+    before := edit_program(&h, &o, test, &none, quiet: true);
+    if before.len() == 0 {
+        return true;
+    }
+    mut reaches := false;
+    mut after := EditFile[];
+    for f in before.len() {
+        mut body := before[f].text.copy();
+        if eq(before[f].module, module) && before[f].own {
+            reaches = true;
+            if eq(before[f].path, file) {
+                body = copy(text);
+            }
         }
-        toks := lexer::tokenize(files[f].text);
-        if eq(files[f].module, d.module) {
-            for k in decls.len() {
-                if !eq(decls[k].file, files[f].path) || eq(decls[k].key, d.key) || eq(decls[k].kind, "impl") {
-                    continue;
-                }
-                mut named := false;
-                for i in toks.len() {
-                    if (toks[i].start >= decls[k].start) && (toks[i].end <= decls[k].end) && edit_is(files[f].text, &toks, i, leaf) {
-                        named = true;
-                    }
-                }
-                if named {
-                    mut why := decls[k].module.copy();
-                    push_bytes(&mut why, "::");
-                    push_bytes(&mut why, decls[k].name);
-                    push_bytes(&mut why, " names ");
-                    push_bytes(&mut why, leaf);
-                    edit_field(&mut r, "reads", why);
-                }
-            }
-        } else if method {
-            if edit_has(&files[f].uses, d.module) {
-                mut why := files[f].module.copy();
-                push_bytes(&mut why, " uses ");
-                push_bytes(&mut why, d.module);
-                push_bytes(&mut why, ": may call method ");
-                push_bytes(&mut why, d.name);
-                edit_field(&mut r, "reads", why);
-            }
-        } else {
-            mut named := false;
-            for i in toks.len() {
-                if edit_is(files[f].text, &toks, i, d.module) && (i + 2 < toks.len()) && (toks[i + 1].kind == 260) && edit_is(files[f].text, &toks, i + 2, leaf) {
-                    named = true;
-                }
-            }
-            if named {
-                mut why := files[f].path.copy();
-                push_bytes(&mut why, " (");
-                push_bytes(&mut why, files[f].module);
-                push_bytes(&mut why, ") names ");
-                push_bytes(&mut why, d.module);
-                push_bytes(&mut why, "::");
-                push_bytes(&mut why, leaf);
-                edit_field(&mut r, "reads", why);
-            }
+        mut uses := u8[][];
+        for u in before[f].uses.len() {
+            uses.push(before[f].uses[u].copy());
+        }
+        after.push(EditFile { path: before[f].path.copy(), module: before[f].module.copy(), uses: uses, version: store_hash(body), text: body, own: before[f].own });
+    }
+    if !reaches {
+        return false;
+    }
+    env := trace_env(&before);
+    g0 := trace_graph(&before, env);
+    g1 := trace_graph(&after, env);
+    if g0.decls.len() != g1.decls.len() {
+        return true;
+    }
+    for i in g1.decls.len() {
+        if eq(g1.decls[i].file, test) && !eq(g0.code[i], g1.code[i]) {
+            return true;
         }
     }
-    return;
+    return false;
 }
 fn edit_usage() -> u64 {
     say("usage: grail edit FILE.grl [--module-root DIR]                      list root, versions and declarations");
@@ -13012,7 +12630,6 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
         edited.push(EditFile { path: files[f].path.copy(), module: files[f].module.copy(), uses: uses, version: v, text: t, own: files[f].own });
     }
     new_root := edit_root(&edited);
-    new_decls := edit_decls(&edited);
     edit_field(&mut r, "root", new_root);
     mut row := d.file.copy();
     row.push(32);
@@ -13020,56 +12637,72 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
     push_bytes(&mut row, " -> ");
     push_bytes(&mut row, edited[fi].version);
     edit_field(&mut r, "file", row);
-    for n in decls.len() {
-        if !eq(decls[n].file, d.file) {
+    // Every definition of the program, before and after, matched by its anchor: which of its
+    // identities the edit moved (trace_graph). A definition whose own text is unchanged but whose
+    // code identity moved is affected, with the definitions it reads that moved as the reasons.
+    env := trace_env(&files);
+    g0 := trace_graph(&files, env);
+    g1 := trace_graph(&edited, env);
+    for m in g1.decls.len() {
+        if g1.own[m] == 0 {
             continue;
         }
-        mut kept := false;
-        for m in new_decls.len() {
-            if eq(new_decls[m].key, decls[n].key) {
-                kept = true;
-                if (decls[n].end - decls[n].start != new_decls[m].end - new_decls[m].start) || (n == di) {
-                    mut line := decls[n].key.copy();
-                    push_bytes(&mut line, " changed ");
-                    push_bytes(&mut line, decls[n].module);
-                    push_bytes(&mut line, "::");
-                    push_bytes(&mut line, decls[n].name);
-                    edit_field(&mut r, "decl", line);
-                    mut trust := copy(decls[n].name);
-                    push_bytes(&mut trust, " unsafe ");
-                    push_bytes(&mut trust, decimal(decls[n].unsafe_words));
-                    push_bytes(&mut trust, " -> ");
-                    push_bytes(&mut trust, decimal(new_decls[m].unsafe_words));
-                    push_bytes(&mut trust, " host ");
-                    push_bytes(&mut trust, decimal(decls[n].host_words));
-                    push_bytes(&mut trust, " -> ");
-                    push_bytes(&mut trust, decimal(new_decls[m].host_words));
-                    edit_field(&mut r, "trust", trust);
-                }
-            }
+        label := edit_label(&g1.decls[m]);
+        n := edit_anchor(&g0, g1.decls[m].key);
+        if n == 0 {
+            edit_field(&mut r, "decl", cat(cat(g1.decls[m].key, " added "), label));
+            continue;
         }
-        if !kept {
-            mut line := decls[n].key.copy();
-            push_bytes(&mut line, " removed ");
-            push_bytes(&mut line, decls[n].name);
+        was := n - 1;
+        mut what := u8[];
+        if !eq(g0.itokens[was], g1.itokens[m]) {
+            what = copy("interface");
+        } else if !eq(g0.tokens[was], g1.tokens[m]) {
+            what = copy("implementation");
+        } else if !eq(g0.pos[was], g1.pos[m]) {
+            what = copy("positions");
+        }
+        if what.len() != 0 {
+            mut line := g1.decls[m].key.copy();
+            line.push(32);
+            push_bytes(&mut line, what);
+            line.push(32);
+            push_bytes(&mut line, label);
             edit_field(&mut r, "decl", line);
+        }
+        if eq(what, "interface") || eq(what, "implementation") {
+            mut trust := copy(g1.decls[m].name);
+            push_bytes(&mut trust, " unsafe ");
+            push_bytes(&mut trust, decimal(g0.decls[was].unsafe_words));
+            push_bytes(&mut trust, " -> ");
+            push_bytes(&mut trust, decimal(g1.decls[m].unsafe_words));
+            push_bytes(&mut trust, " host ");
+            push_bytes(&mut trust, decimal(g0.decls[was].host_words));
+            push_bytes(&mut trust, " -> ");
+            push_bytes(&mut trust, decimal(g1.decls[m].host_words));
+            edit_field(&mut r, "trust", trust);
+            continue;
+        }
+        if eq(g0.code[was], g1.code[m]) {
+            continue;
+        }
+        for k in g1.edges[m].len() {
+            dep := g1.edges[m][k];
+            if dep == m {
+                continue;
+            }
+            o := edit_anchor(&g0, g1.decls[dep].key);
+            if (o == 0) || !eq(g0.code[o - 1], g1.code[dep]) {
+                mut why := label.copy();
+                push_bytes(&mut why, " reads ");
+                push_bytes(&mut why, edit_label(&g1.decls[dep]));
+                edit_field(&mut r, "affected", why);
+            }
         }
     }
-    for m in new_decls.len() {
-        if !eq(new_decls[m].file, d.file) {
-            continue;
-        }
-        mut known := false;
-        for n in decls.len() {
-            if eq(decls[n].key, new_decls[m].key) {
-                known = true;
-            }
-        }
-        if !known {
-            mut line := new_decls[m].key.copy();
-            push_bytes(&mut line, " added ");
-            push_bytes(&mut line, new_decls[m].name);
-            edit_field(&mut r, "decl", line);
+    for n in g0.decls.len() {
+        if (g0.own[n] != 0) && (edit_anchor(&g1, g0.decls[n].key) == 0) {
+            edit_field(&mut r, "decl", cat(cat(g0.decls[n].key, " removed "), edit_label(&g0.decls[n])));
         }
     }
     // The checked contract of the edited module, line by line, and who reads it.
@@ -13094,31 +12727,6 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
     } else if !moved {
         edit_field(&mut r, "contract", "unchanged");
     }
-    mut affected := u8[][module.copy()];
-    edit_field(&mut r, "affected", cat(module, " implementation changed"));
-    if moved || (rc != 0) || (base_rc != 0) {
-        mut at: u64 = 0;
-        while at < affected.len() {
-            reached := affected[at].copy();
-            at += 1;
-            for f in files.len() {
-                if edit_has(&affected, files[f].module) || !edit_has(&files[f].uses, reached) {
-                    continue;
-                }
-                affected.push(files[f].module.copy());
-                mut why := files[f].module.copy();
-                push_bytes(&mut why, " uses ");
-                push_bytes(&mut why, reached);
-                if moved {
-                    push_bytes(&mut why, ": contract changed");
-                } else {
-                    push_bytes(&mut why, ": contract unknown");
-                }
-                edit_field(&mut r, "affected", why);
-            }
-        }
-    }
-    edit_readers(&files, &decls, d, &mut r);
     diag := read_if_present(path_join(after, "diagnostics.json"));
     prefix := cat(after, "/");
     mut count: u64 = 0;
@@ -13135,22 +12743,39 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
     edit_field(&mut r, "diagnostics", decimal(count));
     edit_field(&mut r, "base-check", decimal(base_rc));
     edit_field(&mut r, "check", decimal(rc));
-    // The tests the request names run against the edited copy, through `grail test --reuse`: a
-    // test whose exact program already passed is reused, any other is built and run. A failing
+    // The tests: those the request names, else every program under `tests/`. A test the edit
+    // cannot reach (edit_test_affected) is not run and says so; any other runs against the edited
+    // copy through `grail test --reuse`, which reuses a pass only for its exact program. A failing
     // test blocks promotion even when the contract did not move.
     mut failed_tests: u64 = 0;
+    mut review_passed: u64 = 0;
+    if (tests.len() == 0) && (host::exists("tests") != 0) {
+        mut found := u8[][];
+        collect("tests", &mut found);
+        for k in found.len() {
+            if ends(item(&found, k), ".grl") {
+                tests.push(item(&found, k));
+            }
+        }
+    }
     if tests.len() == 0 {
-        edit_field(&mut r, "tests", "not-run: no test evidence; name tests with --test before promotion");
+        edit_field(&mut r, "tests", "not-run: no tests found; name tests with --test before promotion");
     } else if rc != 0 {
         edit_field(&mut r, "tests", "not-run: the edited program does not check");
     } else {
         mut ran: u64 = 0;
         mut reused: u64 = 0;
+        mut unaffected: u64 = 0;
         for t in tests.len() {
             test := item(&tests, t);
             if host::exists(test) == 0 {
                 edit_field(&mut r, "test", cat(test, " missing"));
                 failed_tests += 1;
+                continue;
+            }
+            if !edit_test_affected(&h, &o, test, d.module, d.file, text) {
+                edit_field(&mut r, "test", cat(test, " not-run:unaffected"));
+                unaffected += 1;
                 continue;
             }
             staged := edit_staged(test, after);
@@ -13194,8 +12819,10 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
             }
             if eq(evidence, "reused:passed") {
                 reused += 1;
+                review_passed += 1;
             } else if eq(evidence, "executed:passed") {
                 ran += 1;
+                review_passed += 1;
             } else {
                 failed_tests += 1;
             }
@@ -13210,9 +12837,39 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
         push_bytes(&mut summary, decimal(ran));
         push_bytes(&mut summary, " reused ");
         push_bytes(&mut summary, decimal(reused));
+        push_bytes(&mut summary, " unaffected ");
+        push_bytes(&mut summary, decimal(unaffected));
         push_bytes(&mut summary, " failed ");
         push_bytes(&mut summary, decimal(failed_tests));
         edit_field(&mut r, "tests", summary);
+    }
+    // The review record of the edited definition: what the checker proved about it, which tests
+    // exercised it and how, what it assumes (its `unsafe` and `host` words), and what was measured.
+    {
+        mut line := edit_label(d);
+        if rc == 0 {
+            push_bytes(&mut line, " proved checked");
+        } else {
+            push_bytes(&mut line, " proved failed");
+        }
+        push_bytes(&mut line, " tested ");
+        push_bytes(&mut line, decimal(review_passed));
+        line.push(47);
+        push_bytes(&mut line, decimal(tests.len()));
+        push_bytes(&mut line, " assumed unsafe ");
+        mut nu: u64 = 0;
+        mut nh: u64 = 0;
+        for k in decls.len() {
+            if eq(decls[k].key, d.key) {
+                nu = decls[k].unsafe_words;
+                nh = decls[k].host_words;
+            }
+        }
+        push_bytes(&mut line, decimal(nu));
+        push_bytes(&mut line, " host ");
+        push_bytes(&mut line, decimal(nh));
+        push_bytes(&mut line, " measured none");
+        edit_field(&mut r, "review", line);
     }
     edit_clear(stage);
     if (rc == 0) && (failed_tests != 0) {
@@ -13344,7 +13001,266 @@ fn trace_first<a>(toks: &a lexer::Token[], at: u64) -> u64 {
     }
     return lo;
 }
-pub fn trace_nodes<a, b>(files: &a EditFile[], env: &b [u8]) -> u8[] {
+// The tokens of [lo, hi) of one file as a canonical digest (kind, length and bytes; no positions),
+// the positions alone as another, and each name the range uses with the declarations it can name.
+struct TraceRange {
+    digest: u8[],
+    places: u8[],
+    names: u8[][],
+    cands: u64[][],
+    out: u64[]
+}
+fn trace_range<a, b, d, e, g>(text: &a [u8], toks: &b lexer::Token[], lo: u64, hi: u64, decls: &d EditDecl[], leaves: &e u8[][], head: &g u64[], next: &g u64[], impl_names: &e u8[][], impl_of: &g u64[], ihead: &g u64[], inext: &g u64[], size: u64) -> TraceRange {
+    mut names := u8[][];
+    mut cands := u64[][];
+    mut out := u64[];
+    mut canon := copy("grail-tokens 1\n");
+    mut places := copy("grail-places 1\n");
+    mut t := trace_first(toks, lo);
+    while (t < toks.len()) && (toks[t].kind != 0) && (toks[t].end <= hi) {
+        cache_decimal(&mut canon, toks[t].kind);
+        canon.push(58);
+        cache_decimal(&mut canon, toks[t].end - toks[t].start);
+        canon.push(58);
+        push_bytes(&mut canon, text[toks[t].start..toks[t].end]);
+        cache_decimal(&mut places, toks[t].line);
+        places.push(58);
+        cache_decimal(&mut places, toks[t].col);
+        places.push(10);
+        mut found := u8[][];
+        trace_identifiers(text, &toks[t], &mut found);
+        for f in found.len() {
+            mut seen := false;
+            for k in names.len() {
+                if eq(names[k], found[f]) {
+                    seen = true;
+                }
+            }
+            if seen {
+                continue;
+            }
+            mut list := u64[];
+            s := trace_slot(found[f], size);
+            mut at := head[s];
+            while at != 0 {
+                if eq(leaves[at - 1], found[f]) {
+                    trace_add(&mut list, at - 1);
+                    if trace_type_kind(decls[at - 1].kind) {
+                        mut im := ihead[s];
+                        while im != 0 {
+                            if eq(impl_names[im - 1], found[f]) {
+                                trace_add(&mut list, impl_of[im - 1]);
+                            }
+                            im = inext[im - 1];
+                        }
+                    }
+                }
+                at = next[at - 1];
+            }
+            for k in list.len() {
+                trace_add(&mut out, list[k]);
+            }
+            names.push(found[f].copy());
+            cands.push(list);
+        }
+        t += 1;
+    }
+    return TraceRange { digest: store_hash(canon), places: store_hash(places), names: names, cands: cands, out: out };
+}
+// Where a function's interface ends: its body's `{`, the first brace outside parentheses and
+// brackets after the `fn`. A generic function's body is instantiated by its readers, so all of a
+// generic function is interface, as all of a type, constant or `impl` header is.
+fn trace_interface_end<a, b, d>(text: &a [u8], toks: &b lexer::Token[], decl: &d EditDecl) -> u64 {
+    if !eq(decl.kind, "fn") {
+        if eq(decl.kind, "impl") {
+            return decl.head;
+        }
+        return decl.end;
+    }
+    mut t := trace_first(toks, decl.start);
+    while (t < toks.len()) && !edit_is(text, toks, t, "fn") {
+        t += 1;
+    }
+    if (t + 2 < toks.len()) && (toks[t + 2].kind == 60) {
+        return decl.end;
+    }
+    mut depth: u64 = 0;
+    while (t < toks.len()) && (toks[t].kind != 0) && (toks[t].end <= decl.end) {
+        k := toks[t].kind;
+        if (k == 40) || (k == 91) {
+            depth += 1;
+        } else if ((k == 41) || (k == 93)) && (depth > 0) {
+            depth -= 1;
+        } else if (k == 123) && (depth == 0) {
+            return toks[t].start;
+        }
+        t += 1;
+    }
+    return decl.end;
+}
+// Keys over strongly connected groups (Tarjan, with an explicit stack), each group encoded after
+// every group it reads, so its outside edges always have keys: members in anchor order, edges inside
+// the group by slot, edges out of it by the target's key; a member's key is the group digest and its
+// slot. `tag` versions the encoding of one identity.
+struct TraceKeys {
+    keys: u8[][],
+    groups: u8[][],
+    slots: u64[]
+}
+fn trace_keys<a, b, d, e, g, k>(tag: &a [u8], env: &a [u8], decls: &b EditDecl[], owner: &d u64[], bodies: &e u8[][], names: &g u8[][][], cands: &k u64[][][], edges: &k u64[][]) -> TraceKeys {
+    n := decls.len();
+    mut index := u64[];
+    mut low := u64[];
+    mut on := u64[];
+    mut group := u64[];
+    mut keys := u8[][];
+    mut gkeys := u8[][];
+    mut slots := u64[];
+    for i in n {
+        index.push(0);
+        low.push(0);
+        on.push(0);
+        group.push(0);
+        keys.push(u8[]);
+        gkeys.push(u8[]);
+        slots.push(0);
+    }
+    mut stack := u64[];
+    mut call := u64[];
+    mut edge_at := u64[];
+    mut counter: u64 = 0;
+    mut ngroups: u64 = 0;
+    for root in n {
+        if index[root] != 0 {
+            continue;
+        }
+        call.push(root);
+        edge_at.push(0);
+        counter += 1;
+        index[root] = counter;
+        low[root] = counter;
+        stack.push(root);
+        on[root] = 1;
+        while call.len() != 0 {
+            v := call[call.len() - 1];
+            e := edge_at[edge_at.len() - 1];
+            if e < edges[v].len() {
+                edge_at[edge_at.len() - 1] = e + 1;
+                w := edges[v][e];
+                if index[w] == 0 {
+                    counter += 1;
+                    index[w] = counter;
+                    low[w] = counter;
+                    stack.push(w);
+                    on[w] = 1;
+                    call.push(w);
+                    edge_at.push(0);
+                } else if (on[w] != 0) && (index[w] < low[v]) {
+                    low[v] = index[w];
+                }
+                continue;
+            }
+            call.pop();
+            edge_at.pop();
+            if call.len() != 0 {
+                parent := call[call.len() - 1];
+                if low[v] < low[parent] {
+                    low[parent] = low[v];
+                }
+            }
+            if low[v] == index[v] {
+                mut members := u64[];
+                mut done := false;
+                while !done {
+                    w := stack.pop() ?? panic("stack is not empty");
+                    on[w] = 0;
+                    members.push(w);
+                    done = (w == v);
+                }
+                for a in 1..members.len() {
+                    mut b := a;
+                    while (b > 0) && bytes_less(decls[members[b]].key, decls[members[b - 1]].key) {
+                        members.swap(b, b - 1);
+                        b -= 1;
+                    }
+                }
+                ngroups += 1;
+                for s in members.len() {
+                    group[members[s]] = ngroups;
+                    slots[members[s]] = s;
+                }
+                mut enc := copy(tag);
+                enc.push(10);
+                push_bytes(&mut enc, env);
+                enc.push(10);
+                for s in members.len() {
+                    m := members[s];
+                    push_bytes(&mut enc, decls[m].key);
+                    enc.push(32);
+                    push_bytes(&mut enc, bodies[m]);
+                    enc.push(10);
+                    for r in names[m].len() {
+                        cache_decimal(&mut enc, names[m][r].len());
+                        enc.push(58);
+                        push_bytes(&mut enc, names[m][r]);
+                        if cands[m][r].len() == 0 {
+                            push_bytes(&mut enc, " absent");
+                        }
+                        for q in cands[m][r].len() {
+                            t := cands[m][r][q];
+                            if group[t] == ngroups {
+                                push_bytes(&mut enc, " slot ");
+                                cache_decimal(&mut enc, slots[t]);
+                            } else {
+                                enc.push(32);
+                                push_bytes(&mut enc, keys[t]);
+                            }
+                        }
+                        enc.push(10);
+                    }
+                    if owner[m] != 0 {
+                        t := owner[m] - 1;
+                        push_bytes(&mut enc, "owner ");
+                        if group[t] == ngroups {
+                            cache_decimal(&mut enc, slots[t]);
+                        } else {
+                            push_bytes(&mut enc, keys[t]);
+                        }
+                        enc.push(10);
+                    }
+                }
+                digest := store_hash(enc);
+                for s in members.len() {
+                    m := members[s];
+                    mut member := digest.copy();
+                    cache_decimal(&mut member, s);
+                    keys[m] = store_hash(member);
+                    gkeys[m] = digest.copy();
+                }
+            }
+        }
+    }
+    return TraceKeys { keys: keys, groups: gkeys, slots: slots };
+}
+// A program's definitions (trace_graph): each one's identities and what it reads.
+struct TraceGraph {
+    decls: EditDecl[],
+    own: u64[],
+    code: u8[][],
+    groups: u8[][],
+    slots: u64[],
+    iface: u8[][],
+    impl: u8[][],
+    pos: u8[][],
+    // Digests of each one's own tokens, all and its interface part (no positions, no reads).
+    tokens: u8[][],
+    itokens: u8[][],
+    // The definitions each one can read (its names' candidates, its impl and methods).
+    edges: u64[][],
+    names: u8[][][],
+    cands: u64[][][]
+}
+pub fn trace_graph<a, b>(files: &a EditFile[], env: &b [u8]) -> TraceGraph {
     // Every declaration, and each file's tokens.
     mut decls := EditDecl[];
     mut ftoks := lexer::Token[][];
@@ -13414,11 +13330,16 @@ pub fn trace_nodes<a, b>(files: &a EditFile[], env: &b [u8]) -> u8[] {
     mut ihead := u64[];
     mut inext := u64[];
     trace_index(&impl_names, size, &mut ihead, &mut inext);
-    // Reads: names in order of first use, each with its candidates.
+    // Each definition's ranges: all of it (its code), and its interface (trace_interface_end).
+    mut bodies := u8[][];
+    mut places := u8[][];
     mut read_names := u8[][][];
     mut read_cands := u64[][][];
     mut edges := u64[][];
-    mut bodies := u8[][];
+    mut ibodies := u8[][];
+    mut inames := u8[][][];
+    mut icands := u64[][][];
+    mut iedges := u64[][];
     for i in n {
         toks := &ftoks[dfile[i]];
         text := &files[dfile[i]].text;
@@ -13426,57 +13347,14 @@ pub fn trace_nodes<a, b>(files: &a EditFile[], env: &b [u8]) -> u8[] {
         if eq(decls[i].kind, "impl") {
             hi = decls[i].head;
         }
-        mut names := u8[][];
-        mut cands := u64[][];
-        mut out := u64[];
-        mut canon := copy("grail-tokens 1\n");
-        mut t := trace_first(toks, decls[i].start);
-        while (t < toks.len()) && (toks[t].kind != 0) && (toks[t].end <= hi) {
-            cache_decimal(&mut canon, toks[t].kind);
-            canon.push(58);
-            cache_decimal(&mut canon, toks[t].end - toks[t].start);
-            canon.push(58);
-            push_bytes(&mut canon, text[toks[t].start..toks[t].end]);
-            mut found := u8[][];
-            trace_identifiers(text, &toks[t], &mut found);
-            for f in found.len() {
-                mut seen := false;
-                for k in names.len() {
-                    if eq(names[k], found[f]) {
-                        seen = true;
-                    }
-                }
-                if seen {
-                    continue;
-                }
-                mut list := u64[];
-                s := trace_slot(found[f], size);
-                mut at := head[s];
-                while at != 0 {
-                    if eq(leaves[at - 1], found[f]) {
-                        trace_add(&mut list, at - 1);
-                        if trace_type_kind(decls[at - 1].kind) {
-                            mut im := ihead[s];
-                            while im != 0 {
-                                if eq(impl_names[im - 1], found[f]) {
-                                    trace_add(&mut list, impl_of[im - 1]);
-                                }
-                                im = inext[im - 1];
-                            }
-                        }
-                    }
-                    at = next[at - 1];
-                }
-                for k in list.len() {
-                    trace_add(&mut out, list[k]);
-                }
-                names.push(found[f].copy());
-                cands.push(list);
-            }
-            t += 1;
-        }
+        full := trace_range(text, toks, decls[i].start, hi, &decls, &leaves, &head, &next, &impl_names, &impl_of, &ihead, &inext, size);
+        ihi := trace_interface_end(text, toks, &decls[i]);
+        part := trace_range(text, toks, decls[i].start, ihi, &decls, &leaves, &head, &next, &impl_names, &impl_of, &ihead, &inext, size);
+        mut out := full.out.copy();
+        mut iout := part.out.copy();
         if owner[i] != 0 {
             trace_add(&mut out, owner[i] - 1);
+            trace_add(&mut iout, owner[i] - 1);
         }
         if eq(decls[i].kind, "impl") {
             for j in n {
@@ -13485,174 +13363,111 @@ pub fn trace_nodes<a, b>(files: &a EditFile[], env: &b [u8]) -> u8[] {
                 }
             }
         }
-        read_names.push(names);
-        read_cands.push(cands);
+        bodies.push(full.digest.copy());
+        places.push(full.places.copy());
+        read_names.push(full.names);
+        read_cands.push(full.cands);
         edges.push(out);
-        bodies.push(store_hash(canon));
+        ibodies.push(part.digest.copy());
+        inames.push(part.names);
+        icands.push(part.cands);
+        iedges.push(iout);
     }
-    // Strongly connected groups (Tarjan, with an explicit stack), each emitted after every group
-    // it reads, so a group's outside edges always have keys.
-    mut index := u64[];
-    mut low := u64[];
-    mut on := u64[];
-    mut group := u64[];
-    for i in n {
-        index.push(0);
-        low.push(0);
-        on.push(0);
-        group.push(0);
-    }
-    mut stack := u64[];
-    mut call := u64[];
-    mut edge_at := u64[];
-    mut counter: u64 = 0;
-    mut groups := u64[][];
-    for root in n {
-        if index[root] != 0 {
-            continue;
+    // The code identity: everything a definition's compiled form can depend on, transitively.
+    code := trace_keys("grail-group 1", env, &decls, &owner, &bodies, &read_names, &read_cands, &edges);
+    // The interface identity: the declared contract and the interfaces it names, transitively.
+    iface := trace_keys("grail-iface 1", env, &decls, &owner, &ibodies, &inames, &icands, &iedges);
+    mut impls := u8[][];
+    mut poss := u8[][];
+    mut own := u64[];
+    for m in n {
+        // The implementation identity: its own tokens and the interfaces of what it names. A body
+        // edit changes it and nothing else's; only an interface change reaches the readers'.
+        mut buf := copy("grail-impl 1\n");
+        push_bytes(&mut buf, env);
+        buf.push(10);
+        push_bytes(&mut buf, decls[m].key);
+        buf.push(32);
+        push_bytes(&mut buf, bodies[m]);
+        buf.push(10);
+        for r in read_names[m].len() {
+            cache_decimal(&mut buf, read_names[m][r].len());
+            buf.push(58);
+            push_bytes(&mut buf, read_names[m][r]);
+            if read_cands[m][r].len() == 0 {
+                push_bytes(&mut buf, " absent");
+            }
+            for q in read_cands[m][r].len() {
+                buf.push(32);
+                push_bytes(&mut buf, iface.keys[read_cands[m][r][q]]);
+            }
+            buf.push(10);
         }
-        call.push(root);
-        edge_at.push(0);
-        counter += 1;
-        index[root] = counter;
-        low[root] = counter;
-        stack.push(root);
-        on[root] = 1;
-        while call.len() != 0 {
-            v := call[call.len() - 1];
-            e := edge_at[edge_at.len() - 1];
-            if e < edges[v].len() {
-                edge_at[edge_at.len() - 1] = e + 1;
-                w := edges[v][e];
-                if index[w] == 0 {
-                    counter += 1;
-                    index[w] = counter;
-                    low[w] = counter;
-                    stack.push(w);
-                    on[w] = 1;
-                    call.push(w);
-                    edge_at.push(0);
-                } else if (on[w] != 0) && (index[w] < low[v]) {
-                    low[v] = index[w];
-                }
-                continue;
-            }
-            call.pop();
-            edge_at.pop();
-            if call.len() != 0 {
-                parent := call[call.len() - 1];
-                if low[v] < low[parent] {
-                    low[parent] = low[v];
-                }
-            }
-            if low[v] == index[v] {
-                mut members := u64[];
-                mut done := false;
-                while !done {
-                    w := stack.pop() ?? panic("stack is not empty");
-                    on[w] = 0;
-                    group[w] = groups.len() + 1;
-                    members.push(w);
-                    done = (w == v);
-                }
-                // Anchor order, so the group's encoding does not depend on traversal order.
-                for a in 1..members.len() {
-                    mut b := a;
-                    while (b > 0) && bytes_less(decls[members[b]].key, decls[members[b - 1]].key) {
-                        members.swap(b, b - 1);
-                        b -= 1;
-                    }
-                }
-                groups.push(members);
-            }
+        if owner[m] != 0 {
+            push_bytes(&mut buf, "owner ");
+            push_bytes(&mut buf, iface.keys[owner[m] - 1]);
         }
+        impls.push(store_hash(buf));
+        // The position identity: the file and every token's line and column.
+        mut pos := copy("grail-position 1\n");
+        push_bytes(&mut pos, files[dfile[m]].path);
+        pos.push(10);
+        push_bytes(&mut pos, places[m]);
+        poss.push(store_hash(pos));
+        own.push(files[dfile[m]].own.u64());
     }
-    mut keys := u8[][];
-    mut slots := u64[];
-    for i in n {
-        keys.push(u8[]);
-        slots.push(0);
-    }
-    mut out := copy("grail-nodes 1\n");
+    return TraceGraph {
+        decls: decls,
+        own: own,
+        code: code.keys,
+        groups: code.groups,
+        slots: code.slots,
+        iface: iface.keys,
+        impl: impls,
+        pos: poss,
+        tokens: bodies,
+        itokens: ibodies,
+        edges: edges,
+        names: read_names,
+        cands: read_cands
+    };
+}
+// Every definition of the program and its identities, as `grail check --trace-reads` writes them.
+pub fn trace_nodes<a, b>(files: &a EditFile[], env: &b [u8]) -> u8[] {
+    g := trace_graph(files, env);
+    mut out := copy("grail-nodes 2\n");
     push_bytes(&mut out, "env ");
     push_bytes(&mut out, env);
     out.push(10);
-    for g in groups.len() {
-        members := &groups[g];
-        for s in members.len() {
-            slots[members[s]] = s;
-        }
-        mut enc := copy("grail-group 1\n");
-        push_bytes(&mut enc, env);
-        enc.push(10);
-        for s in members.len() {
-            m := members[s];
-            push_bytes(&mut enc, decls[m].key);
-            enc.push(32);
-            push_bytes(&mut enc, bodies[m]);
-            enc.push(10);
-            for r in read_names[m].len() {
-                cache_decimal(&mut enc, read_names[m][r].len());
-                enc.push(58);
-                push_bytes(&mut enc, read_names[m][r]);
-                if read_cands[m][r].len() == 0 {
-                    push_bytes(&mut enc, " absent");
-                }
-                for k in read_cands[m][r].len() {
-                    t := read_cands[m][r][k];
-                    if group[t] == g + 1 {
-                        push_bytes(&mut enc, " slot ");
-                        cache_decimal(&mut enc, slots[t]);
-                    } else {
-                        enc.push(32);
-                        push_bytes(&mut enc, keys[t]);
-                    }
-                }
-                enc.push(10);
-            }
-            if owner[m] != 0 {
-                t := owner[m] - 1;
-                push_bytes(&mut enc, "owner ");
-                if group[t] == g + 1 {
-                    cache_decimal(&mut enc, slots[t]);
-                } else {
-                    push_bytes(&mut enc, keys[t]);
-                }
-                enc.push(10);
-            }
-        }
-        digest := store_hash(enc);
-        for s in members.len() {
-            m := members[s];
-            mut member := digest.copy();
-            cache_decimal(&mut member, s);
-            keys[m] = store_hash(member);
-        }
-        for s in members.len() {
-            m := members[s];
-            push_bytes(&mut out, "node ");
-            push_bytes(&mut out, keys[m]);
-            out.push(32);
-            push_bytes(&mut out, decls[m].key);
-            out.push(32);
-            push_bytes(&mut out, decls[m].kind);
-            out.push(32);
-            push_bytes(&mut out, decls[m].module);
-            push_bytes(&mut out, "::");
-            push_bytes(&mut out, decls[m].name);
-            push_bytes(&mut out, " group ");
-            push_bytes(&mut out, digest);
-            push_bytes(&mut out, " slot ");
-            cache_decimal(&mut out, s);
-            push_bytes(&mut out, " own ");
-            cache_decimal(&mut out, files[dfile[m]].own.u64());
-            out.push(10);
-            for r in read_names[m].len() {
-                if read_cands[m][r].len() == 0 {
-                    push_bytes(&mut out, "absent ");
-                    push_bytes(&mut out, read_names[m][r]);
-                    out.push(10);
-                }
+    for m in g.decls.len() {
+        push_bytes(&mut out, "node ");
+        push_bytes(&mut out, g.code[m]);
+        out.push(32);
+        push_bytes(&mut out, g.decls[m].key);
+        out.push(32);
+        push_bytes(&mut out, g.decls[m].kind);
+        out.push(32);
+        push_bytes(&mut out, g.decls[m].module);
+        push_bytes(&mut out, "::");
+        push_bytes(&mut out, g.decls[m].name);
+        push_bytes(&mut out, " group ");
+        push_bytes(&mut out, g.groups[m]);
+        push_bytes(&mut out, " slot ");
+        cache_decimal(&mut out, g.slots[m]);
+        push_bytes(&mut out, " own ");
+        cache_decimal(&mut out, g.own[m]);
+        push_bytes(&mut out, " iface ");
+        push_bytes(&mut out, g.iface[m]);
+        push_bytes(&mut out, " impl ");
+        push_bytes(&mut out, g.impl[m]);
+        push_bytes(&mut out, " pos ");
+        push_bytes(&mut out, g.pos[m]);
+        out.push(10);
+        for r in g.names[m].len() {
+            if g.cands[m][r].len() == 0 {
+                push_bytes(&mut out, "absent ");
+                push_bytes(&mut out, g.names[m][r]);
+                out.push(10);
             }
         }
     }
@@ -13696,7 +13511,6 @@ pub fn is_command<a>(name: &a [u8]) -> bool {
         || eq(name, "profile")
         || eq(name, "cache")
         || eq(name, "unit-build")
-        || eq(name, "reload-worker")
         || eq(name, "llvm-compile")
         || eq(name, "explain")
         || eq(name, "asm")
@@ -13764,9 +13578,6 @@ pub fn run() -> u64 {
     }
     if eq(name, "unit-build") {
         return unit_build_command(&args);
-    }
-    if eq(name, "reload-worker") {
-        return reload_worker_command(&args);
     }
     if eq(name, "llvm-compile") {
         return llvm_compile_command(&args);

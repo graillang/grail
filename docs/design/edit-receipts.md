@@ -1,9 +1,10 @@
 # Conditional edits and receipts
 
-`grail edit` changes one declaration only when the request still matches what the requester saw,
-then reports what that change touched. It is the first stage of the definition store
-([synthesis](../../research/experiments/foundations44/synthesis/README.md), "Definition store and
-edit receipts"). It reuses nothing: the base and edited programs are both checked in full.
+This is the definition store ([synthesis](../../research/experiments/foundations44/synthesis/README.md),
+"Definition store and edit receipts"): every definition has separate identities (below), `grail
+edit` changes one declaration only when the request still matches what the requester saw and then
+reports which identities the change moved, and tests are reused only for an unchanged program. The
+edit itself reuses nothing: the base and edited programs are both checked in full.
 
 ## Listing
 
@@ -43,71 +44,100 @@ grail-edit-receipt 1
 base-root, root                       before and after
 target, toolchain                     the target and the compiler (version and file identity)
 file <path> <old> -> <new>
-decl <key> changed|added|removed <module>::<name>
+decl <key> interface|implementation|positions|added|removed <kind> <module>::<name>
 trust <name> unsafe A -> B host C -> D    `unsafe` and `host` words in the declaration
+affected <kind> <module>::<name> reads <kind> <module>::<name>
 contract - LINE / contract + LINE      the edited module's checked interface (grail iface dump),
 contract unchanged                    without its source names and digests
-affected <module> ...                 the edited module, and modules that use it when its contract moved
-reads <who> names <module>::<name>    declarations and files that name the edited declaration
 diagnostic <json>                     the edited check's diagnostics, with staged paths removed
-test <file> <evidence>                each `--test`: executed:passed|reused:passed|executed:failed|build-failed
-tests selected N ran R reused U failed F, or not-run: ... when none were named
+test <file> <evidence>                executed:passed|reused:passed|executed:failed|build-failed|not-run:unaffected
+tests selected N ran R reused U unaffected K failed F, or not-run: ... when there are none
+review <kind> <module>::<name> proved checked|failed tested P/N assumed unsafe U host H measured none
 status published|preview|failed-preview|rejected
 ```
 
-`reads` is the reason list for tests: a changed constant leaves the contract unchanged but changes
-what its readers compute. Methods are reached through a value's type, which this scan does not
-resolve, so every module that uses the method's module is listed instead. A same-named local also
-counts. The list can include unaffected code, but it does not omit a direct reader. Missing evidence
-stays visible: tests are reported as not run rather than passing.
+`review` is the edited definition's review record. `proved` says whether the checker accepted the
+edited program, so that types, ownership, effects and the declared contract are proved. `tested`
+counts the selected tests that passed, run or reused. `assumed` counts the `unsafe` and `host` words
+in the declaration as it was before the edit, the places where the checker relies on the author.
+Nothing is measured: no benchmark is linked to a definition yet.
 
-Each `--test` program is copied into the edited copy and run there through `grail test --reuse`
-with the edit's module roots. A test whose exact program already passed is reused, and any other is
-built and run. A failing test makes the receipt a failed preview, so nothing is written, even when
-the contract is unchanged. This is how a wrong constant gets caught.
+`decl` names every definition of the program whose own text the edit changed, by the identity the
+change moved: `interface` when the declared contract changed (a signature, a type's fields, a
+constant's value, all of a generic function), `implementation` when only a body did, and `positions`
+when only where its tokens are did (a comment above it). `affected` lists every definition whose own
+text is unchanged but whose code identity moved, once per definition it reads that moved: the reason
+edges, transitively, through the definition graph (`trace_graph`). A changed constant leaves the
+contract unchanged but changes what its readers compute, and they are listed. The `contract` rows
+include the inferred `facts` of each function (what it can fail with, block on or allocate), so an
+implementation change that moves a caller-visible effect shows there.
+
+The tests are those named with `--test`, else every program under `tests/`. A test is not run when
+the edit cannot reach it: its program does not contain the edited module, or no definition of the
+test's own file has a different code identity with the edited text. The receipt says
+`not-run:unaffected` rather than claiming a pass. Any other test is copied into the edited copy and
+run there through `grail test --reuse` with the edit's module roots: a test whose exact program
+already passed is reused, any other is built and run. A failing test makes the receipt a failed
+preview, so nothing is written, even when the contract is unchanged. Missing evidence stays
+visible: with no tests, the receipt says the tests were not run.
 
 ## Definition nodes
 
-`grail check FILE.grl --trace-reads OUT` writes a shadow read-set trace before an ordinary check.
-It does not change the check, and nothing reuses it yet. Every declaration in the program,
-including the standard library, becomes a node:
+`grail check FILE.grl --trace-reads OUT` writes the definition store of the program beside an
+ordinary check. Every declaration, including the standard library's, is a node with four
+identities and its absent lookups:
 
 ```
-grail-nodes 1
+grail-nodes 2
 env <digest>                          runtime and standard-library versions, compiler stamp
-node <key> <anchor> <kind> <module>::<name> group <digest> slot <n> own 0|1
+node <code> <anchor> <kind> <module>::<name> group <digest> slot <n> own 0|1 iface <key> impl <key> pos <key>
 absent <name>                         a name in the node that no declaration has
 ```
 
-A node's canonical encoding is versioned and length-delimited. It contains the anchor (as above),
-the node's tokens without positions or comments, and, for every name the node uses in order of first
-use, every declaration that name can resolve to. Resolution is by name only, so it is never narrower
-than the compiler's: a method call reads every method of that name, and a local variable reads any
-declaration it shares a name with. A name with no candidate is recorded as absent, so adding a
-declaration of that name later changes the reader's key. Reading a type also reads each `impl` whose
-header names it (the applicable impl set). An `impl` reads its methods, and each method reads its
-`impl`, so an operator or a call through a value's type reaches the method body.
+| Identity | Covers | Changes when |
+|---|---|---|
+| anchor | module, kind, qualified name, ordinal among equal anchors | the declaration is renamed or moved to another module |
+| interface (`iface`) | the declared contract: a function's tokens up to its body, all of a generic function, type, constant or `impl` header; and the interfaces of the names it uses | the contract or a contract it names changes |
+| implementation (`impl`) | all its own tokens, and the interfaces of the names it uses | its own text changes, or the contract of something it names does |
+| code (`code`) | all its own tokens, and the code of everything it can name, transitively | anything it can reach changes |
+| position (`pos`) | the file, and every token's line and column | a token of it moves |
 
-Keys are computed bottom-up over strongly connected groups (Tarjan). A group's members are ordered by
-anchor. An edge within the group is encoded by slot, and an edge out of it by the target's key. A
-member's key is the group digest followed by its slot. Mutual recursion is therefore keyed as one
-group, and a node's key changes exactly when its own tokens change, the candidates of one of its
-names change, or a key it depends on transitively changes. Reads with no name in the source, such as
-a `for` loop's iterator protocol or formatting, use the runtime and standard library, so their
-versions are in `env`.
+Tokens are encoded without positions or comments. For every name a node uses, in order of first
+use, the encoding lists every declaration the name can resolve to. Resolution is by name only, so it
+is never narrower than the compiler's: a method call reads every method of that name, and a local
+reads any declaration it shares a name with. A name with no candidate is recorded as absent, so
+adding a declaration of that name later changes the reader's identities. Reading a type also reads
+each `impl` whose header names it (the applicable impl set). An `impl` reads its methods, and each
+method reads its `impl`, so an operator or a call through a value's type reaches the method body.
+
+Interface and code identities are computed bottom-up over strongly connected groups (Tarjan). A
+group's members are ordered by anchor; an edge inside the group is encoded by slot and an edge out
+of it by the target's key; a member's key is the group digest followed by its slot. Mutual recursion
+is therefore keyed as one group. Reads with no name in the source, such as a `for` loop's iterator
+protocol or formatting, use the runtime and standard library, so their versions are in `env`.
+
+Each identity has a consumer. The code identity decides test reuse and test selection. The interface
+and implementation identities classify an edit in a receipt. The position identity is what a comment
+edit moves and nothing else does; a release build keeps its compiled parts across such an edit by
+keying them without positions (`ad2e30a6`). Inside the compiler, the function cache keys each body by
+its own text and the records of the declarations it names (`fn_dep_surface`), the same split of
+implementation from interface, and each module run by the surfaces of the interfaces it reads.
 
 ### The veto suite
 
-`tools/node-veto-test.mjs` compares node keys with the compiler's actual output for one program
-across each kind of edit the synthesis names: a leading comment, a body edit and its undo, a
-constant read by a function, a constant captured by a closure, an edit inside the closure, a
-transitive field default, an `unsafe` bit on a callee, mutual recursion, and a method reached through
-a value. For each edit it builds before and after with `--no-error-sites --no-debug-info` and
-compares each function's machine code, without addresses. It also places each new diagnostic in its
-declaration. Every function whose code or diagnostics changed must have a new key. A leading comment
-must change no key and no code, undoing the edit must restore every key, and an edit that changes
-nothing observable fails the suite because it tests nothing. Reuse may only depend on these keys
-while this suite passes in CI on every change.
+`tools/node-veto-test.mjs` checks every identity against what the compiler produces, for one
+program across each kind of edit the synthesis names: a leading comment, a body edit and its undo,
+a signature edit, a constant read by a function, a constant captured by a closure, an edit inside
+the closure, a transitive field default, an `unsafe` bit on a callee, mutual recursion, and a method
+reached through a value. For each edit it builds before and after with `--no-error-sites
+--no-debug-info` and compares each function's machine code, without addresses, and it places each
+new diagnostic in its declaration: every function whose code or diagnostics changed must have a new
+code identity. It writes and dumps module `a`'s checked interface before and after: every declaration
+whose interface record changed must have a new interface identity. A body edit must move the edited
+function's implementation identity and leave every other implementation identity alone; a leading
+comment must move positions and nothing else; undoing an edit must restore every identity; and an
+edit that changes nothing observable fails the suite because it tests nothing. Reuse may only depend
+on these identities while this suite passes in CI on every change.
 
 ## Test reuse
 
@@ -173,7 +203,9 @@ template checks' replay of their units, and process start.
 
 ## Limits
 
-Only a named entry file is supported, not a `grail.toml` project. The receipt's declaration scan is
-syntactic and cannot see indirect calls. The caller names the tests to run, and receipts do not
-compare resolved binding graphs. Definition reuse inside the compiler is still off; tests are reused
-only through `--reuse` and `--test`. `tools/edit-test.mjs` exercises each receipt status and field.
+Only a named entry file is supported, not a `grail.toml` project. The definition scan is syntactic,
+so it over-approximates reads (by name) and cannot see a call through a function value except as a
+read of the name that produced it. Receipts do not compare resolved binding graphs. Inferred effect
+summaries (`facts`) are reported as contract rows, not as a separate identity: a caller that depends
+on one is covered by its code identity. `tools/edit-test.mjs` exercises each receipt status and
+field.

@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Definition store:** `grail check --trace-reads` now writes four identities for every definition: interface, implementation, code and positions (trace format 2). The veto suite checks each identity against the compiler's machine code and checked interfaces. `grail edit` receipts classify every changed definition by the identity it moved and list each affected definition with the changed definitions it reads. With no `--test`, receipts select tests under `tests/` from their code identities, and report unaffected tests as `not-run:unaffected` rather than as passes. [Definition store](docs/design/edit-receipts.md).
+
 - **Breaking: owning erasure and retention are explicit.** A field, a result, a static or an element whose type is an erased closure `Fn(..)` is refused (E6211); write `^Fn(..)` (a closure literal converts there). A callback parameter that a function returns, stores or hands to a keeping parameter is declared `keep` (E6212). A kept erased closure's type says what it may borrow (`keep Fn<Owned>(..)`, `keep Fn<s>(..)` or `keep F`; E6213). The library is migrated: `Iter::step` is `^FnMut`, the adapters and `pool::spawn`/`thread::spawn` take `keep` callbacks. Interfaces carry each function's `keep` parameters (format 21). [Book](book/chapters/closures.md#boxed-closures-fn).
 
 - **Release builds tuned for x86-64 under ThinLTO:** the link's code generation now targets the same CPU as `--lto=off` (it targeted none), so release loops unroll and vectorise as clang's do (dot products −37% instructions, fnv −17%, matmul −8%). A boxed enum's inline payload is written straight into its box. [Numbers](docs/design/performance-1.0.md).
