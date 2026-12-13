@@ -515,3 +515,11 @@ Compared with `6d205982` on a Ryzen 9 7900X, clang 23.1.5, Linux x86-64,
 
 LLVM does not change Grail's semantics: overflow and bounds checks, ownership checks and the
 deterministic float rules all stay.
+
+## RISC-V bitcode links
+
+Every RV64 module has the error-on-conflict `target-abi=lp64d` LLVM flag.
+The function attributes and LLD target machine both select M, A, F and D:
+Clang's `-march` and `-mabi` alone do not survive a ThinLTO link. Run
+`python3 tools/test-rv64.py` with `GRAIL` set to the compiler to compare
+mixed C calls across native, non-LTO and ThinLTO and reject a soft-float provider.

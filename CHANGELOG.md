@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **RV64 release:** ThinLTO now preserves RV64IMAFD and the LP64D hard-float calling convention, including links to C objects.
+
 - **Linux stacks:** guard protection, recycling and overflow detection now use the kernel page size on 4, 16 and 64 KiB systems.
 
 - **Darwin threads:** scheduler workers and dedicated threads now use pthreads, with per-thread Grail state and guarded task and thread stacks.
