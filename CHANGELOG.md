@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **thread:** `thread::Config` fields declare their defaults, so `thread::Config { name: "render".text(), .. }` replaces `config()` plus assignments.
+
 - **Effects across modules:** a per-module build now follows calls to the inherent methods of written types (`f64::clamp`, `f32::signum` and other `impl f64`/`impl f32` methods), so `@no_alloc` and the other effect claims accept them as whole-program builds already did.
 
 - **Formatting:** a `match` used as an initializer or returned value keeps one arm per line when an arm has a block body.
