@@ -16988,11 +16988,9 @@ fn require_interfaces<a, b, d>(c: &a mut C, arguments: &b u64[], sets: &d u64[][
                     push_bytes(&mut msg, "::");
                     push_bytes(&mut msg, c.interfaces[id - 1].name);
                 }
-                push_bytes(&mut msg, "` (argument type kind ");
-                decimal(&mut msg, ty_kind(&mut c, ty));
-                push_bytes(&mut msg, ", in module ");
-                push_bytes(&mut msg, c.module);
-                push_bytes(&mut msg, ")");
+                push_bytes(&mut msg, "`: got `");
+                push_bytes(&mut msg, source_type_name(&mut c, base_type(&mut c, ty)));
+                msg.push(96);
                 fail(&mut c, msg);
             }
         }
@@ -17221,11 +17219,14 @@ fn lifetime_parameters<a>(c: &a mut C) {
 }
 // A value argument of a record type (`8` in `Ring<u64, 8>`): a value parameter in scope stands
 // for its binding (or, in a template, for itself), anything else is a compile-time constant.
-fn type_level_value<a>(c: &a mut C) -> u64 {
+fn type_level_value<a>(c: &a mut C, expected: u64) -> u64 {
     if kind(&mut c) == 1 {
         name_text := tok_text(&mut c, c.pos);
         vp := value_param(&mut c, name_text);
         if vp != 0 {
+            if c.type_bounds[vp - 1] / 8 != expected {
+                fail(&mut c, "value parameter type does not match the declared argument type");
+            }
             advance(&mut c);
             i := vp - 1;
             if c.bindings.len() != 0 {
@@ -17234,10 +17235,12 @@ fn type_level_value<a>(c: &a mut C) -> u64 {
             return intern_args(&mut c, 9, i, c.type_bounds[i], u64[], u64[]);
         }
     }
+    at := c.pos;
     v := ct_expr(&mut c, prec(62));
     if v.ty == ct_tag_ty() {
         fail(&mut c, "a value argument is an integer or a bool, not a target tag");
     }
+    ct_value_fits(&mut c, v, expected, at);
     return intern(&mut c, 31, v.value);
 }
 fn nominal_type<a>(c: &a mut C, d: u64) -> u64 {
@@ -17271,7 +17274,7 @@ fn nominal_type<a>(c: &a mut C, d: u64) -> u64 {
                 j := i - count;
                 record_bounds := declaration_bounds(&c, d);
                 if (j < record_bounds.len()) && ((record_bounds[j] & 4) != 0) {
-                    args.push(type_level_value(&mut c));
+                    args.push(type_level_value(&mut c, record_bounds[j] / 8));
                 } else {
                     t := parse_type(&mut c);
                     args.push(t);
@@ -20588,7 +20591,7 @@ fn fixed_array_type<a>(c: &a mut C) -> u64 {
     mut lenty := NO_TYPE;
     mut n := 0;
     if (kind(&mut c) == 1) && (value_param(&mut c, tok_text(&mut c, c.pos)) != 0) && (kind_at(&mut c, c.pos + 1) == 93) {
-        lenty = type_level_value(&mut c);
+        lenty = type_level_value(&mut c, 0);
         // A binding may arrive behind an indirection (kind 10), as value_param_value says.
         while (lenty != NO_TYPE) && is_type_id(lenty) && (ty_kind(&mut c, lenty) == 10) {
             lenty = ty_arg(&mut c, lenty);
@@ -45818,6 +45821,7 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
     types := info.types;
     // Which generic slots are value parameters (bounds bit 4), copied out so the loop below can
     // advance the parser while it reads them.
+    value_bounds := info.bounds.copy();
     mut value_slots := u64[];
     for i in info.bounds.len() {
         value_slots.push(info.bounds[i] & 4);
@@ -45848,6 +45852,7 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                 if v.ty == ct_tag_ty() {
                     fail(&mut c, "a value argument is an integer or a bool, not a target tag");
                 }
+                ct_value_fits(&mut c, v, value_bounds[slot] / 8, start);
                 map.push(intern(&mut c, 31, v.value));
             } else {
                 if dyn_type_ahead(&mut c) {
