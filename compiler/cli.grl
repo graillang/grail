@@ -9830,6 +9830,9 @@ struct TestOptions {
     affected: bool,
     // `--reuse`: a test whose exact program passed before, and is closed, is not run again.
     reuse: bool,
+    // `--module-root DIR`, as for a build: where a test of a program that is not a project finds
+    // the modules it `use`s.
+    roots: u8[][],
     json: bool,
     schedule: u8[],
     steps: u8[],
@@ -9886,7 +9889,7 @@ fn contains<a, b>(text: &a [u8], part: &b [u8]) -> bool {
     return false;
 }
 fn test_usage() {
-    say("usage: grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("usage: grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--module-root DIR] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("       [--schedule SEED [--schedule-steps N] [--schedule-trace PATH | --schedule-replay PATH]]");
     say("       grail test --corpus forwards to tools/test-native.mjs (--update, --target, --shard, --jobs)");
 }
@@ -9919,6 +9922,7 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         list: 0,
         affected: false,
         reuse: false,
+        roots: u8[][],
         json: false,
         schedule: u8[],
         steps: u8[],
@@ -9954,6 +9958,9 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
             o.affected = true;
         } else if eq(a, "--reuse") {
             o.reuse = true;
+        } else if eq(a, "--module-root") && (i + 1 < args.len()) {
+            i += 1;
+            o.roots.push(item(&args, i));
         } else if eq(a, "--json") {
             o.json = true;
         } else if eq(a, "--schedule") && (i + 1 < args.len()) {
@@ -10048,6 +10055,10 @@ fn test_build_flags<a>(o: &a TestOptions) -> u8[][] {
     mut flags := u8[][];
     flags.push(copy("--target"));
     flags.push(copy(o.target));
+    for r in o.roots.len() {
+        flags.push(copy("--module-root"));
+        flags.push(item(&o.roots, r));
+    }
     if o.schedule.len() != 0 {
         flags.push(copy("--schedule"));
         flags.push(copy(o.schedule));
@@ -10163,7 +10174,10 @@ struct TestResult {
 fn test_program<a, b, d>(o: &a TestOptions, file: &b [u8], rules: &d mut u8[]) -> EditFile[] {
     mut args := u8[][copy(file), copy("--target"), copy(o.target)];
     opts := options(&args);
-    h := home();
+    mut h := home();
+    for r in o.roots.len() {
+        h.roots.push(item(&o.roots, r));
+    }
     mut modules := u8[][];
     if host::exists("grail.toml") != 0 {
         p := pkg::plan(1);
@@ -10208,7 +10222,12 @@ fn test_closed<a, b, d>(o: &a TestOptions, file: &b [u8], dir: &d [u8]) -> bool 
         }
     }
     report := path_join(dir, "inputs-report");
-    argv := u8[][copy("sh"), copy("-c"), copy("exec \"$0\" check --report inputs \"$1\" > \"$2\" 2>&1"), host::exe_path(), copy(file), report.copy()];
+    mut argv := u8[][copy("sh"), copy("-c"), copy("out=\"$0\" && exec \"$@\" > \"$out\" 2>&1"), report.copy(), host::exe_path(), copy("check"), copy("--report"), copy("inputs")];
+    for r in o.roots.len() {
+        argv.push(copy("--module-root"));
+        argv.push(item(&o.roots, r));
+    }
+    argv.push(copy(file));
     status := host::command(argv);
     text := read_if_present(report);
     host::remove(report, 0);
@@ -10273,7 +10292,10 @@ fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> TestResu
     return TestResult { status: host::command_with(one, environment), executed: true };
 }
 fn test_one_mode<a>(o: &a TestOptions) -> u64 {
-    h := home();
+    mut h := home();
+    for r in o.roots.len() {
+        h.roots.push(item(&o.roots, r));
+    }
     if h.runtime.len() == 0 {
         return 1;
     }
@@ -11673,7 +11695,7 @@ fn help() {
     say("  grail bindgen HEADER.h -o OUT.grl  import a C header as extern \"C\" declarations [-I DIR] [-l LIB]");
     say("  grail profile [--rate N] [--out FILE] -- PROGRAM [ARGS]   sampling profile");
     say("  grail run [FILE.grl] [-- ARGS...]");
-    say("  grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("  grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--module-root DIR] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("             [--schedule SEED [--schedule-steps N] [--schedule-trace PATH | --schedule-replay PATH]]   seeded task schedule");
     say("                                    compile and run tests/ (in the Grail tree: the regression corpus)");
     say("  grail fmt [--check] [--json] [FILES or DIRS]    --json previews without writing");
@@ -12271,6 +12293,7 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
     mut version := u8[];
     mut with := u8[];
     mut dry := false;
+    mut tests := u8[][];
     mut rest := u8[][];
     mut i: u64 = 0;
     while i < args.len() {
@@ -12286,6 +12309,11 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
             } else {
                 with = v;
             }
+            i += 2;
+            continue;
+        }
+        if eq(a, "--test") && (i + 1 < args.len()) {
+            tests.push(item(&args, i + 1));
             i += 2;
             continue;
         }
@@ -12557,8 +12585,91 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
     edit_field(&mut r, "diagnostics", decimal(count));
     edit_field(&mut r, "base-check", decimal(base_rc));
     edit_field(&mut r, "check", decimal(rc));
-    edit_field(&mut r, "tests", "not-run: no test evidence; run `grail test` before promotion");
+    // The tests the request names run against the edited copy, through `grail test --reuse`: a
+    // test whose exact program already passed is reused, any other is built and run. A failing
+    // test blocks promotion even when the contract did not move.
+    mut failed_tests: u64 = 0;
+    if tests.len() == 0 {
+        edit_field(&mut r, "tests", "not-run: no test evidence; name tests with --test before promotion");
+    } else if rc != 0 {
+        edit_field(&mut r, "tests", "not-run: the edited program does not check");
+    } else {
+        mut ran: u64 = 0;
+        mut reused: u64 = 0;
+        for t in tests.len() {
+            test := item(&tests, t);
+            if host::exists(test) == 0 {
+                edit_field(&mut r, "test", cat(test, " missing"));
+                failed_tests += 1;
+                continue;
+            }
+            staged := edit_staged(test, after);
+            cache_mkdirs(dirname(staged));
+            host::write_file(staged, host::read_file(test));
+            out := path_join(host::cwd(), path_join(stage, cat("test.", decimal(t))));
+            mut argv := u8[][copy("sh"), copy("-c"), copy("cd \"$0\" && out=\"$1\" && shift && exec \"$@\" > \"$out\" 2>&1"), after.copy(), out.copy(), host::exe_path(), copy("test"), copy("--reuse"), copy("--json")];
+            for k in o.roots.len() {
+                // Relative roots name the same directories inside the staged copy.
+                argv.push(copy("--module-root"));
+                root_k := item(&o.roots, k);
+                if (root_k.len() != 0) && (root_k[0] == 47) {
+                    argv.push(edit_staged(root_k, path_join(host::cwd(), after)));
+                } else {
+                    argv.push(root_k);
+                }
+            }
+            argv.push(test.copy());
+            host::command(argv);
+            text := read_if_present(out);
+            mut evidence := copy("infrastructure");
+            rows := lines(text);
+            for k in rows.len() {
+                row := item(&rows, k);
+                if contains(row, "\"event\":\"case\"") {
+                    mut at: u64 = 0;
+                    key := "\"evidence\":\"";
+                    while (at + key.len() <= row.len()) && !eq(row[at..at + key.len()], key) {
+                        at += 1;
+                    }
+                    if at + key.len() <= row.len() {
+                        mut e := at + key.len();
+                        mut word := u8[];
+                        while (e < row.len()) && (row[e] != 34) {
+                            word.push(row[e]);
+                            e += 1;
+                        }
+                        evidence = word;
+                    }
+                }
+            }
+            if eq(evidence, "reused:passed") {
+                reused += 1;
+            } else if eq(evidence, "executed:passed") {
+                ran += 1;
+            } else {
+                failed_tests += 1;
+            }
+            mut line := test.copy();
+            line.push(32);
+            push_bytes(&mut line, evidence);
+            edit_field(&mut r, "test", line);
+        }
+        mut summary := copy("selected ");
+        push_bytes(&mut summary, decimal(tests.len()));
+        push_bytes(&mut summary, " ran ");
+        push_bytes(&mut summary, decimal(ran));
+        push_bytes(&mut summary, " reused ");
+        push_bytes(&mut summary, decimal(reused));
+        push_bytes(&mut summary, " failed ");
+        push_bytes(&mut summary, decimal(failed_tests));
+        edit_field(&mut r, "tests", summary);
+    }
     edit_clear(stage);
+    if (rc == 0) && (failed_tests != 0) {
+        edit_field(&mut r, "status", "failed-preview");
+        host::print(r);
+        return 1;
+    }
     if rc != 0 {
         edit_field(&mut r, "status", "failed-preview");
         host::print(r);

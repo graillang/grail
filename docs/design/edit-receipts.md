@@ -25,7 +25,7 @@ but they are not editable and are not listed.
 ## Editing
 
 ```
-grail edit FILE.grl --base ROOT --decl KEY --version V --with NEW [--dry-run]
+grail edit FILE.grl --base ROOT --decl KEY --version V --with NEW [--test TEST.grl]... [--dry-run]
 ```
 
 The edit is refused (`status rejected`, exit 3) unless the current root is `ROOT`, `KEY` still names
@@ -49,7 +49,8 @@ contract unchanged                    without its source names and digests
 affected <module> ...                 the edited module, and modules that use it when its contract moved
 reads <who> names <module>::<name>    declarations and files that name the edited declaration
 diagnostic <json>                     the edited check's diagnostics, with staged paths removed
-tests not-run: ...                    no test evidence yet
+test <file> <evidence>                each `--test`: executed:passed|reused:passed|executed:failed|build-failed
+tests selected N ran R reused U failed F, or not-run: ... when none were named
 status published|preview|failed-preview|rejected
 ```
 
@@ -58,6 +59,11 @@ what its readers compute. Methods are reached through a value's type, which this
 resolve, so every module that uses the method's module is listed instead. A same-named local also
 counts. The list can include unaffected code, but it does not omit a direct reader. Missing evidence
 stays visible: tests are reported as not run rather than passing.
+
+Each `--test` program is copied into the edited copy and run there through `grail test --reuse`
+with the edit's module roots. A test whose exact program already passed is reused, and any other is
+built and run. A failing test makes the receipt a failed preview, so nothing is written, even when
+the contract is unchanged. This is how a wrong constant gets caught.
 
 ## Definition nodes
 
@@ -141,6 +147,6 @@ when a module's run reads re-exports or caller-compiled defaults.
 ## Limits
 
 Only a named entry file is supported, not a `grail.toml` project. The receipt's declaration scan is
-syntactic and cannot see indirect calls. Receipts do not select or run tests and do not compare
-resolved binding graphs. Definition reuse inside the compiler is still off; only tests are reused,
-and only with `--reuse`. `tools/edit-test.mjs` exercises each receipt status and field.
+syntactic and cannot see indirect calls. The caller names the tests to run, and receipts do not
+compare resolved binding graphs. Definition reuse inside the compiler is still off; tests are reused
+only through `--reuse` and `--test`. `tools/edit-test.mjs` exercises each receipt status and field.

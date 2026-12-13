@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Edit receipts run tests:** `grail edit ... --test T.grl` runs each named test on the edited copy, reusing a pass for an unchanged program, and lists each test's evidence. A failing test blocks the edit even if the contract is unchanged. `grail test` accepts `--module-root DIR` for tests of programs that are not projects.
+
 - **Deep trees:** dropping a tree that is deep through an earlier field of an enum variant's record (a left-deep tree) no longer overflows the stack; the drop order is unchanged.
 
 - **Exposed addresses:** `from_exposed<T>(addr)` turns an address that `p.expose()` published back into a pointer, and `mem::device<T>(addr)` names memory Grail does not own (device registers) with volatile-only `read`/`write`.

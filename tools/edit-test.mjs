@@ -121,6 +121,23 @@ try {
   assert.equal(method.state, 'published', method.out);
   assert.ok(method.field('reads').includes('main uses a: may call method Foo::m'), method.out);
   checks += 2;
+  // Tests named with --test run against the edited copy through `grail test --reuse`: a wrong
+  // constant leaves the contract alone but fails its test and blocks promotion.
+  reset();
+  writeFileSync(join(dir, 't_f.grl'), 'use a;\nfn main() { if a::f(1) != 2 { host::exit(1); } }\n');
+  const wrong = edit('a::f', 'pub fn f(x: u64) -> u64 { x + 2 }', ['--test', 't_f.grl']);
+  assert.equal(wrong.status, 1, wrong.out);
+  assert.equal(wrong.state, 'failed-preview');
+  assert.deepEqual(wrong.field('contract'), ['unchanged']);
+  assert.deepEqual(wrong.field('test'), ['t_f.grl executed:failed'], wrong.out);
+  assert.equal(readFileSync(join(dir, 'a.grl'), 'utf8'), A, 'a failing test writes nothing');
+  const fine = edit('a::g', 'fn g() -> u64 { 2 + 0 }', ['--test', 't_f.grl', '--dry-run']);
+  assert.equal(fine.state, 'preview', fine.out);
+  assert.deepEqual(fine.field('test'), ['t_f.grl executed:passed'], fine.out);
+  const again = edit('a::g', 'fn g() -> u64 { 2 + 0 }', ['--test', 't_f.grl', '--dry-run']);
+  assert.deepEqual(again.field('test'), ['t_f.grl reused:passed'], again.out);
+  assert.deepEqual(again.field('tests'), ['selected 1 ran 0 reused 1 failed 0']);
+  checks += 8;
   console.log(`edit: ${checks} receipt checks passed`);
 } finally {
   rmSync(dir, { recursive: true, force: true });
