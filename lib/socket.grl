@@ -20,8 +20,8 @@ use order;
 // create just as it does on one it did. A descriptor is closed through `host::close`, never libc's
 // `close`: the runtime keeps one reactor registration per descriptor and drops it there.
 //
-// A stream, a listener and a datagram socket each own one descriptor: `close` releases it, and a
-// value that is simply dropped leaks it until the process exits (none of them has a destructor).
+// A stream, a listener and a datagram socket each own one descriptor and are linear: `close` releases
+// it and reports the outcome, and a socket left unclosed is a compile error (E6202), never a leak.
 
 extern "C" lib "c" as "socket" fn c_socket(domain: i32, kind: i32, protocol: i32) -> i32;
 extern "C" lib "c" as "bind" fn c_bind(fd: i32, addr: CPtr, len: u32) -> i32;
@@ -92,21 +92,21 @@ const ECONNABORTED: u64 = 103;
 const EINVAL: u64 = 22;
 
 // One open TCP connection.
-pub struct Stream {
-    pub fd: u64
+pub struct Stream: linear {
+    fd: u64
 }
 
 // One listening TCP port.
-pub struct Listener {
-    pub fd: u64,
-    pub family: u64,
+pub struct Listener: linear {
+    fd: u64,
+    family: u64,
     // 1 when the listener refuses IPv4 peers (IPV6_V6ONLY), 0 when it accepts them as mapped ones.
-    pub v6_only: u64
+    v6_only: u64
 }
 
 // One UDP socket.
-pub struct Datagram {
-    pub fd: u64
+pub struct Datagram: linear {
+    fd: u64
 }
 
 // One received datagram and who sent it: what a server needs to answer.
@@ -417,7 +417,7 @@ pub fn bound_datagram(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Data
     }
     if rc != 0 {
         errno := errno_now();
-        opened.close();
+        opened.close().ignore();
         return failure(errno);
     }
     opened
@@ -511,9 +511,25 @@ impl Stream {
         address_of(self.fd, false)
     }
 
-    pub fn close(self) {
-        host::close(self.fd);
+    // Releases the descriptor and consumes the stream.
+    pub fn close(self) -> io::Error!() {
+        match self {
+            Stream { fd } => close_fd(fd),
+        }
     }
+
+    // Gives up the stream without closing it: the descriptor becomes the caller's to release.
+    pub fn into_raw_fd(self) -> u64 {
+        match self {
+            Stream { fd } => fd,
+        }
+    }
+}
+
+// A stream over `fd`, which the caller must own and hand over: a descriptor that something else also
+// closes would be released twice.
+pub unsafe fn stream_from_raw_fd(fd: u64) -> Stream {
+    Stream { fd }
 }
 
 impl Listener {
@@ -572,8 +588,18 @@ impl Listener {
         }
     }
 
-    pub fn close(self) {
-        host::close(self.fd);
+    // Releases the descriptor and consumes the listener.
+    pub fn close(self) -> io::Error!() {
+        match self {
+            Listener { fd, family, v6_only } => close_fd(fd),
+        }
+    }
+
+    // Gives up the listener without closing it: the descriptor becomes the caller's to release.
+    pub fn into_raw_fd(self) -> u64 {
+        match self {
+            Listener { fd, family, v6_only } => fd,
+        }
     }
 }
 
@@ -652,7 +678,26 @@ impl Datagram {
         }
     }
 
-    pub fn close(self) {
-        host::close(self.fd);
+    // Releases the descriptor and consumes the socket.
+    pub fn close(self) -> io::Error!() {
+        match self {
+            Datagram { fd } => close_fd(fd),
+        }
     }
+
+    // Gives up the socket without closing it: the descriptor becomes the caller's to release.
+    pub fn into_raw_fd(self) -> u64 {
+        match self {
+            Datagram { fd } => fd,
+        }
+    }
+}
+
+// The runtime's close: 0, or a negated errno.
+fn close_fd(fd: u64) -> io::Error!() {
+    code := host::close(fd);
+    if code > 9223372036854775807 {
+        return failure(0.wrap_sub(code));
+    }
+    ()
 }

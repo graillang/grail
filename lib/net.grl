@@ -7,20 +7,20 @@ use io;
 // tasks keep running on the same workers.
 //
 // Addresses are IPv4 dotted quads (`"127.0.0.1"`); there is no name lookup. A stream or listener
-// owns one descriptor: `close` releases it. Neither has a destructor, so a value that is simply
-// dropped leaks its descriptor until the process exits.
+// owns one descriptor and is linear: `close` releases it and reports the outcome, and a value left
+// unclosed is a compile error (E6202) rather than a leaked descriptor.
 //
 // A refused or failed connection is an `io::Error`, whose `show` names the common cases. Reading a
 // closed connection is not an error: `read` returns 0 bytes and `read_all` returns what it got. A
 // wait that the task's scopes stop is: `io::Error::Cancelled` or `TimedOut`, never 0 bytes.
 
 // One open TCP connection.
-pub struct TcpStream {
+pub struct TcpStream: linear {
     fd: u64
 }
 
 // One listening TCP port.
-pub struct TcpListener {
+pub struct TcpListener: linear {
     fd: u64
 }
 
@@ -135,9 +135,19 @@ impl TcpStream {
         true
     }
 
-    // Releases the descriptor. The stream cannot be used afterwards; use it exactly once.
-    pub fn close(self) {
-        host::close(self.fd);
+    // Releases the descriptor and consumes the stream.
+    pub fn close(self) -> io::Error!() {
+        match self {
+            TcpStream { fd } => close_fd(fd),
+        }
+    }
+
+    // Gives up the stream without closing it: the descriptor becomes the caller's to release, as a
+    // TLS stream does when it takes over the connection.
+    pub fn into_raw_fd(self) -> u64 {
+        match self {
+            TcpStream { fd } => fd,
+        }
     }
 }
 
@@ -161,10 +171,20 @@ impl TcpListener {
         TcpStream { fd }
     }
 
-    // Releases the descriptor; the listener cannot accept afterwards.
-    pub fn close(self) {
-        host::close(self.fd);
+    // Releases the descriptor and consumes the listener.
+    pub fn close(self) -> io::Error!() {
+        match self {
+            TcpListener { fd } => close_fd(fd),
+        }
     }
+}
+
+fn close_fd(fd: u64) -> io::Error!() {
+    code := host::close(fd);
+    if code > MAX_FD {
+        return io::from_errno(0.wrap_sub(code));
+    }
+    ()
 }
 
 // The runtime's socket calls answer a descriptor, or a negated errno: anything above this.

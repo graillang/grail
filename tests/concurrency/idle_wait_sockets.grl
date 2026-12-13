@@ -12,21 +12,25 @@ pub fn open_pair() -> u64 {
     listener := socket::bind(&local, 0, true).expect("bind succeeds");
     client := socket::connect(&local, listener.port(), 1000).expect("connect succeeds");
     server := listener.accept(1000).expect("accept succeeds");
-    return listener.fd + client.fd * 1048576 + server.fd * 1099511627776;
+    // The sockets cross as words: each handle gives up its descriptor, and close_pair releases them.
+    return listener.into_raw_fd() + client.into_raw_fd() * 1048576 + server.into_raw_fd() * 1099511627776;
 }
 
 // What one `Stream::read` with `timeout_ms` got from the server end, which nobody writes to: 0 when
 // the read timed out.
 pub fn read_silent(pair: u64, timeout_ms: u64) -> u64 {
-    mut server := socket::Stream { fd: pair / 1099511627776 };
+    // The pair still owns the descriptor: the stream borrows it for one read and gives it back.
+    mut server := unsafe { socket::stream_from_raw_fd(pair / 1099511627776) };
     mut buffer := u8[0; 16];
-    return server.read(&mut buffer, timeout_ms) ?? 0;
+    got := server.read(&mut buffer, timeout_ms) ?? 0;
+    server.into_raw_fd();
+    return got;
 }
 
 pub fn close_pair(pair: u64) {
-    socket::Listener { fd: pair % 1048576, family: 4, v6_only: 1 }.close();
-    socket::Stream { fd: pair / 1048576 % 1048576 }.close();
-    socket::Stream { fd: pair / 1099511627776 }.close();
+    host::close(pair % 1048576);
+    host::close(pair / 1048576 % 1048576);
+    host::close(pair / 1099511627776);
 }
 
 // An empty pipe: its read end and write end, 20 bits each (read end at the low end).

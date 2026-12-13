@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Breaking: sockets and TLS streams are linear.** `socket::Stream`, `Listener` and `Datagram`, `net::TcpStream` and `TcpListener`, and `tls::TlsStream` must be closed on every path. `close(self)` consumes the handle and returns `io::Error!()` (`tls::Error!()` for TLS), and a handle left open is a compile error (E6202) instead of a leaked descriptor. Fields are private. `into_raw_fd(self)` hands a descriptor over without closing it, and `unsafe socket::stream_from_raw_fd` takes one back. A vector of handles is closed with a consuming `for` loop. [Networking](book/chapters/standard-library.md)
+
 - **Extensible enums:** `@non_exhaustive pub enum` makes other packages add a `_` arm. Its own package still matches the enum exhaustively, and the flag travels in interfaces.
 
 - **Breaking:** `if let` and `let .. else` no longer take the value when the pattern misses. The `else` branch can still use or return it, and only a match moves the payload out.

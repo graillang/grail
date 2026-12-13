@@ -299,7 +299,7 @@ second process on the port; the failure is in the transport, not in TLS - the se
 // bad: port from bind(0)+close, then a child process listens on it
 probe := net::bind("127.0.0.1", 0).expect("bind succeeds");
 port := probe.port();
-probe.close();
+probe.close().expect("release the probe port");
 host::command(command_argv("openssl s_server -accept <port> ... &"));   // or any server
 mut s = client.connect("127.0.0.1", port, "127.0.0.1").expect("connect succeeds");                 // handshake succeeds
 s.write_all(view("abcdefg\n")).expect("write_all succeeds");                                        // returns 8

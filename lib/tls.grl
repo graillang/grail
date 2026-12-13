@@ -9,11 +9,11 @@ use net;
 // ```grl
 // mut cfg := tls::config();
 // cfg.add_alpn("h2,http/1.1");
-// client := tls::client(&cfg)!;
-// mut s := client.connect("93.184.216.34", 443, "example.com")!;
-// s.write_all(view("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"))!;
+// client := tls::client(&cfg)?;
+// mut s := client.connect("93.184.216.34", 443, "example.com")?;
+// s.write_all(view("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"))?;
 // body := s.read_all()?;
-// s.close();
+// s.close()?;
 // ```
 //
 // The binding is the first half of this module and every `unsafe` block is in it: a caller sees
@@ -834,14 +834,12 @@ pub fn client(config: &TlsConfig) -> Error!TlsClient {
     TlsClient { ctx: ctx }
 }
 
-// One TLS connection. It owns the socket it was handed: `close` releases both, and a stream that is
-// simply dropped leaks its descriptor and its session until the process exits (Grail has no
-// destructor).
-pub struct TlsStream {
-    pub state: PlatformState,
-    pub fd: u64,
-    pub sent_close: u64,
-    pub closed: u64
+// One TLS connection. It owns the socket it was handed and is linear: `close` releases both, and a
+// stream left unclosed is a compile error (E6202) rather than a leaked descriptor and session.
+pub struct TlsStream: linear {
+    state: PlatformState,
+    fd: u64,
+    sent_close: u64
 }
 
 impl TlsClient {
@@ -863,11 +861,17 @@ impl TlsClient {
     // The same handshake over a socket the caller already has. The stream takes ownership of it:
     // the `TcpStream` value is consumed here, so it cannot be closed twice.
     pub fn connect_over(&self, stream: net::TcpStream, server_name: string) -> Error!TlsStream {
-        fd := stream.fd();
-        mut state := session_new(self.ctx, server_name, fd)?;
+        fd := stream.into_raw_fd();
+        mut state := match session_new(self.ctx, server_name, fd) {
+            made: PlatformState => made,
+            error: Error => {
+                host::close(fd);
+                return error;
+            }
+        };
         match handshake(&state, fd) {
             ok: () => {
-                return TlsStream { state: state, fd: fd, sent_close: 0, closed: 0 };
+                return TlsStream { state: state, fd: fd, sent_close: 0 };
             },
             error: Error => {
                 session_free(&state);
@@ -915,9 +919,6 @@ impl TlsStream {
     // Up to `buffer.len()` bytes of application data, waiting for the peer when there is none yet.
     // 0 means the peer sent a close_notify; a connection that ends without one is `Error::Closed`.
     pub fn read(&mut self, buffer: &mut u8[]) -> Error!u64 {
-        if self.closed != 0 {
-            return Error::Closed;
-        }
         if buffer.len() == 0 {
             return 0;
         }
@@ -928,9 +929,6 @@ impl TlsStream {
     // Every byte until the peer's close_notify; `Error::Closed` for a connection that ended without
     // one.
     pub fn read_all(&mut self) -> Error!u8[] {
-        if self.closed != 0 {
-            return Error::Closed;
-        }
         fd := self.fd;
         mut out := u8[];
         loop {
@@ -948,9 +946,6 @@ impl TlsStream {
 
     // One write to the record layer: the count may be short, as a socket write may be.
     pub fn write(&mut self, data: &[u8]) -> Error!u64 {
-        if self.closed != 0 {
-            return Error::Closed;
-        }
         if data.len() == 0 {
             return 0;
         }
@@ -960,9 +955,6 @@ impl TlsStream {
 
     // Every byte, looping while the record layer takes a prefix; returns the count.
     pub fn write_all(&mut self, data: &[u8]) -> Error!u64 {
-        if self.closed != 0 {
-            return Error::Closed;
-        }
         fd := self.fd;
         mut offset: u64 = 0;
         while offset < data.len() {
@@ -978,9 +970,6 @@ impl TlsStream {
     // Sends a close_notify and flushes it: the connection is half-closed for writing and the peer's
     // data may still be read. The socket stays open; `close` releases it.
     pub fn shutdown(&mut self) -> Error!() {
-        if self.closed != 0 {
-            return Error::Closed;
-        }
         if self.sent_close != 0 {
             return ();
         }
@@ -990,16 +979,23 @@ impl TlsStream {
         return ();
     }
 
-    // Sends a close_notify (when nothing failed and it was not already sent), releases the session
-    // and closes the socket. Call it exactly once; the stream cannot be used afterwards.
-    pub fn close(self) {
-        if self.closed == 0 {
-            if self.sent_close == 0 {
-                send_close_quietly(&self.state, self.fd);
+    // Sends a close_notify (unless `shutdown` already did), releases the session and closes the
+    // socket, consuming the stream. The answer is the socket's close: a peer that has already gone
+    // does not make the close_notify's failure the caller's.
+    pub fn close(self) -> Error!() {
+        match self {
+            TlsStream { state, fd, sent_close } => {
+                if sent_close == 0 {
+                    send_close_quietly(&state, fd);
+                }
+                session_free(&state);
+                code := host::close(fd);
+                if code > 9223372036854775807 {
+                    return Error::Io(0.wrap_sub(code));
+                }
+                return ();
             }
-            session_free(&self.state);
         }
-        host::close(self.fd);
     }
 }
 

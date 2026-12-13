@@ -97,7 +97,7 @@ fn main() {
     listener := socket::bind(&everything, 0, false).expect("bind to any port"); // dual-stack: :: plus mapped IPv4
     println(listener.family()); // 6
     println(listener.port() > 0); // the kernel picked a port
-    listener.close();
+    listener.close().expect("release the port");
     match ip::Ipv6::parse("fe80::1%2") {
         Some(link) => {
             kind := link.scope();
@@ -180,8 +180,8 @@ use io;
 
 fn client(port: u64, unused: u64) -> u64 {
     mut stream := net::connect("127.0.0.1", port).expect("the server is listening");
-    stream.write_all("hello");
-    stream.close();
+    stream.write_all("hello").expect("send the greeting");
+    stream.close().expect("close the connection");
     1
 }
 
@@ -189,9 +189,9 @@ fn serve<s>(scope: &s Scope<u64>, unused: u64) -> u64 {
     listener := net::bind("127.0.0.1", 0).expect("bind to any port");
     peer := scope.spawn(listener.port(), client);
     mut stream := listener.accept().expect("a client connects");
-    data := stream.read_all();
-    stream.close();
-    listener.close();
+    data := stream.read_all().expect("read the greeting");
+    stream.close().expect("close the connection");
+    listener.close().expect("release the port");
     assert(peer.join() == 1);
     println(data.text());
     0
@@ -205,8 +205,10 @@ fn main() {
 Reading a connection the peer closed is not an error: `read` returns 0 bytes and `read_all` returns
 what arrived. `read` fills a caller's buffer (`read(&mut stream, &mut buffer)`) and reports how many
 bytes it read; `write_all` writes the whole view and returns false only if the connection failed
-partway. A stream and a listener each own one descriptor, there is no destructor, so `close` is what
-releases it - use it exactly once. The runtime's listener covers every local interface for its port
+partway. A stream and a listener each own one descriptor and are linear: `close(self)` releases it
+and reports the outcome, so it happens exactly once, and a stream or listener left unclosed is a
+compile error (E6202) rather than a leaked descriptor. The same holds for `socket`'s `Stream`,
+`Listener` and `Datagram`. The runtime's listener covers every local interface for its port
 and a bind the operating system refuses stops the program; `bind` validates the address text and the
 port instead.
 
@@ -236,7 +238,7 @@ fn main() -> u64 {
             s.write_all(request).expect("send the request");
             body := s.read_all().expect("read the response");
             println(body.len() > 0);
-            s.close();
+            s.close().expect("close the connection");
         },
         error: tls::Error => {
             println(error.show());
@@ -260,8 +262,8 @@ peer's connection ended without a `close_notify`: `read` returns `0` **only** fo
 One `TlsClient` holds one TLS context, and that is where the library's session cache lives: create
 one per process (per policy) and connections through it can resume, while a client per connection
 resumes nothing. A `TlsStream` owns the socket it was given - `connect_over` consumes a
-`net::TcpStream`, so the same descriptor cannot be closed twice - and `close` sends `close_notify`
-and releases both. `shutdown` sends `close_notify` and leaves the socket open for reading.
+`net::TcpStream`, so the same descriptor cannot be closed twice - and is linear itself: `close` sends
+`close_notify`, releases both and reports the socket's close. `shutdown` sends `close_notify` and leaves the socket open for reading.
 
 A TLS stream suspends its task exactly like `net::TcpStream`: the socket is never handed to the C
 library, which drives a memory BIO on Linux while the module waits with the runtime's own
