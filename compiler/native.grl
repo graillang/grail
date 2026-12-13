@@ -8251,6 +8251,45 @@ fn release_temporary<a>(c: &a mut C, slot: u64) {
     }
     return;
 }
+// A projection's ordinary last use is not its final use when user drop glue
+// may inspect it. Follow owned children only: dropping &Watch never runs Watch.drop.
+fn drop_reads_loans<a, b>(c: &a mut C, ty: u64, path: &b mut u64[]) -> bool {
+    k := ty_kind(&mut c, ty);
+    if (k == 6) || (k == 10) || (k == 13) || (k == 16) || (k == 29) || (k == 32) || (k == 38) {
+        return drop_reads_loans(&mut c, ty_arg(&mut c, ty), &mut path);
+    }
+    if k == 20 {
+        env := ty_env(&mut c, ty);
+        return (env == 0) || drop_reads_loans(&mut c, env, &mut path);
+    }
+    if k != 8 {
+        return (k == 9) || (k == 30) || (k == 33);
+    }
+    if drop_type(&mut c, ty) != 0 {
+        return true;
+    }
+    for i in path.len() {
+        if path[i] == ty {
+            return false;
+        }
+    }
+    path.push(ty);
+    d := ty_arg(&mut c, ty);
+    count := c.decls[d].count;
+    for i in count {
+        field := field_type(&mut c, ty, i);
+        if drop_reads_loans(&mut c, field, &mut path) {
+            path.pop()!;
+            return true;
+        }
+    }
+    path.pop()!;
+    return false;
+}
+fn implicit_use<a>(c: &a mut C, ty: u64) -> bool {
+    mut path := u64[];
+    return drop_reads_loans(&mut c, ty, &mut path);
+}
 fn expire_locals<a>(c: &a mut C) {
     if c.raw != 0 {
         return;
@@ -8287,8 +8326,12 @@ fn expire_locals<a>(c: &a mut C) {
                         if place != 0 {
                             if ownership::can_cleanup(&c.check, place) {
                                 if early {
-                                    ownership::cleanup(&mut c.check, place);
-                                    close_loans(&mut c);
+                                    // Leave live until release (all normal/error exits), a
+                                    // move, or replacement of this particular holder.
+                                    if !implicit_use(&mut c, ty) {
+                                        ownership::cleanup(&mut c.check, place);
+                                        close_loans(&mut c);
+                                    }
                                 } else {
                                     release(&mut c, r - 1);
                                 }
@@ -18760,6 +18803,17 @@ fn borrow_walk<a, b>(c: &a mut C, ty: u64, trail: &b mut u64[]) -> bool {
             }
         }
         trail.push(ty);
+        // User glue can own a type argument indirectly (e.g. Rc<T>'s *mut T).
+        // Preserve the argument's bonds through moves, wrappers and clones.
+        if drop_type(&mut c, ty) != 0 {
+            args := type_args(&mut c, ty);
+            for i in args.len() {
+                if borrow_walk(&mut c, args[i], &mut trail) {
+                    trail.pop()!;
+                    return true;
+                }
+            }
+        }
         d := &c.decls[arg];
         count := d.count;
         for i in count {
@@ -51266,6 +51320,42 @@ fn borrow_context<a, b>(c: &a mut C, place: u64, action: &b [u8]) {
 fn pointer_conflict<a, b>(c: &a mut C, place: u64, action: &b [u8], reading: u64) {
     if (c.raw != 0) || (place == 0) {
         return;
+    }
+    // Diagnose an implicit final read only when no later explicit use
+    // already explains the conflict. Bonds include payload and field holders.
+    for i in c.check.loans.len() {
+        l := &c.check.loans[i];
+        source := l.source;
+        if (l.live == 0) || ((reading != 0) && (l.mode == 0)) {
+            continue;
+        }
+        if !ownership::ancestor(&c.check, place, source) && !ownership::ancestor(&c.check, source, place) {
+            continue;
+        }
+        for j in c.bonds.len() {
+            h := c.bonds[j].holder;
+            if c.bonds[j].loan != i + 1 {
+                continue;
+            }
+            state := ownership::status(&c.check, h);
+            if (state != 1) && (state != 3) {
+                continue;
+            }
+            for n in c.locals.len() {
+                slot := c.locals[n].id;
+                ty := c.locals[n].ty;
+                if c.locals[n].last < c.pos {
+                    root := place_of(&mut c, slot);
+                    if (root != 0) && ownership::ancestor(&c.check, root, h) && implicit_use(&mut c, ty) {
+                        mut text := copy_bytes("drop `");
+                        push_bytes(&mut text, c.locals[n].name);
+                        push_bytes(&mut text, "` before invalidating its borrow");
+                        diag_help(&mut c, text);
+                        fail(&mut c, "borrow is still used by implicit destruction");
+                    }
+                }
+            }
+        }
     }
     for i in c.pointers.len() {
         p := &c.pointers[i];

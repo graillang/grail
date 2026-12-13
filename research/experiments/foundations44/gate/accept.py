@@ -399,6 +399,14 @@ def S07(c):
     for name, (body, seen, sound) in d.D1.items():
         error = None if sound == "ok" else ("S07" if seen == "ok" else seen)
         c.check(name, d.WATCH.replace("BODY", body), error, control=name.startswith("ctl:"))
+    for body, error in [
+        ("mut w:=Watch{s:&v}; w=Watch{s:&u}; v.drop();", None),
+        ("mut w:=Watch{s:&v}; w=Watch{s:&u}; u.drop();", "S07"),
+        ("w:=Watch{s:&v}; x:=w; v.drop(); return;", "S07"),
+        ("r:=rc::Rc::new(Watch{s:&v}); q:=r.clone(); r.drop(); v.drop();", "S07"),
+        ("for i in 2 { w:=Watch{s:&v}; v.push(i.u8()); continue; }", "S07"),
+    ]:
+        c.check(body, d.WATCH.replace("BODY", body), error)
 
 
 def S08(c):

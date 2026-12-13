@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Implicit destruction keeps held borrows live through user `Drop` glue, including nested values, vector elements and shared owners. Drop borrowers before changing or consuming their source (E6121).
+
 - Guarded match alternatives no longer count toward exhaustiveness or hide a later unguarded literal. Incomplete guarded boolean matches report E6148.
 
 - Callable bounds keep fresh input lifetimes independent of inferred results and context types. Returning a fresh borrow now reports E6120 even when lifetime numbers happen to coincide.

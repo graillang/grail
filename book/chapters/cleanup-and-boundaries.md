@@ -138,6 +138,12 @@ Owned values are released deterministically on normal control flow. You usually 
 
 {{example:cleanup}}
 
+When cleanup can run user `Drop` code, it uses the borrows held by that value. For example,
+if `watch` holds a view into `v` that its destructor may read, `v.push(x)` cannot invalidate
+the view even after the last mention of `watch`. End its scope or call `watch.drop()` first.
+This applies through owning containers too. A plain view with no user cleanup may still end
+its borrow at its last read.
+
 Generated cleanup handles scope exits, partial moves, active enum payloads, vector elements,
 early returns, propagation and loop transfers. Native programs check for zero live runtime
 allocations at normal exit. This is not a guarantee about resident memory: the allocator caches
