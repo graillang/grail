@@ -118,6 +118,8 @@ decision.
 
 - **Faster release builds:** a byte store whose index is proved carries the same aliasing tags as the accessors, and drop helpers and runtime functions are called with the words they take instead of six. `bench/sieve.grl` now runs as many instructions as its C twin (−18.5%), iterator chains −12%, the hash map −9%. [Numbers](docs/design/performance-1.0.md).
 
+- **Fix (effects):** an exchange through a reference (`rt_xchg`, `rt_swap`) counts as a value operation in a `@deterministic` function, so the LLVM backend accepts what the native one does (`pool-deterministic-opt-in` was refused with "all -> zip2 -> closure -> rt_xchg" under `--backend=llvm`).
+
 - **Checking interpreter: NaN bits.** `grail run --check` now leaves NaN results as x86 does: a NaN operand comes back quieted with its sign and payload, and an invalid operation (0/0, the square root of a negative number) gives the default NaN with the sign bit set, so `to_bits()` of an arithmetic NaN prints what native and release builds print. Found by the differential lane.
 
 - **Sanitizer and differential lanes:** `bun tools/test-sanitize.mjs` builds the C runtime ABI, the graphics library and the FFI shims with AddressSanitizer and UndefinedBehaviorSanitizer and runs their tests. `bun tools/test-differential.mjs` runs every corpus case the checking interpreter supports as a native development build, an LLVM release build and `grail run --check`, and fails on any difference in output or exit status. CI runs both beside the checking-interpreter corpus, which sanitizes Grail code. [docs/testing.md](docs/testing.md#sanitizer-and-differential-lanes)
