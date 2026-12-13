@@ -887,6 +887,11 @@ const fast = ['--interval', '40', '--debounce', '60'];
   writeFileSync(join(dir, 'claim_loop.grl'), '@no_alloc\nfn total(v: &u64[]) -> u64 {\n    mut t := 0;\n    for x in v {\n        t = t.wrap_add(x.*);\n    }\n    return t;\n}\nfn main() {\n    v := u64[1, 2];\n    println(total(&v));\n}\n');
   const loop = check('claim_loop.grl');
   assert.equal(loop.status, 0, `grail check of a claimed loop over a borrowed vector failed\n${loop.stdout}${loop.stderr}`); checks++;
+  // A float's inherent methods (lib/scalar.grl `impl f64`) are summarised under the symbol they are
+  // emitted with, so a per-module build follows them as it follows the integer ones.
+  writeFileSync(join(dir, 'claim_float.grl'), '@no_alloc\nfn level(x: f64) -> f64 {\n    x.clamp(-1.0, 1.0)\n}\n@no_alloc\nfn small(x: f32) -> f32 {\n    x.signum().abs().min(2.0)\n}\nfn main() {\n    println(level(3.0));\n    println(small(-3.0));\n}\n');
+  const floats = check('claim_float.grl');
+  assert.equal(floats.status, 0, `a @no_alloc call to f64::clamp checks per module\n${floats.stdout}${floats.stderr}`); checks++;
 }
 
 // A killed driver leaves no compiler behind: a module run started by `grail check` dies with it

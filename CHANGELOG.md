@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Effects across modules:** a per-module build now follows calls to the inherent methods of written types (`f64::clamp`, `f32::signum` and other `impl f64`/`impl f32` methods), so `@no_alloc` and the other effect claims accept them as whole-program builds already did.
+
 - **Formatting:** a `match` used as an initializer or returned value keeps one arm per line when an arm has a block body.
 
 - **Effect bounds on callables:** `Fn<no_alloc, no_panic, no_block, deterministic>` and `fn<..>` bound invocation; `drop(..)` bounds cleanup. Claims add both to a function's callable parameters. Callers prove them for each closure or named function they pass (E6150, E6122), so a claimed function can call an erased quiet callback.
