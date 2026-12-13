@@ -828,6 +828,9 @@ fn handle_change(s: &mut Server, msg: &json::Value) {
                             version := int_or(document, "version", 0);
                             versioned := has_member(document, "version");
                             mut d := &mut s.docs[index];
+                            if versioned && d.versioned && (version <= d.version) {
+                                return;
+                            }
                             d.text = text;
                             d.version = version;
                             d.versioned = versioned;
@@ -1032,6 +1035,11 @@ fn prepare(s: &mut Server, msg: &json::Value, method: &[u8]) -> (Request)? {
                                 return None;
                             }
                             d := &s.docs[index];
+                            if eq(method, "textDocument/rename") && has_member(document, "version")
+                                && (!d.versioned || (int_or(document, "version", -1) != d.version)) {
+                                answer_error(msg, -32602, "E6104: rename would change a binding");
+                                return None;
+                            }
                             offset := document_offset(d.text, line, character);
                             if offset == no_index() {
                                 invalid(msg, method, "names a position outside the document");
@@ -1204,6 +1212,7 @@ fn rename_edit(
     mut body := u8[];
     put(&mut body, "{\"changes\":{");
     mut files := 0;
+    mut proposed := analysis::Source[];
     for i in s.docs.len() {
         src := &sources[i];
         mut spans := analysis::Span[];
@@ -1235,6 +1244,15 @@ fn rename_edit(
                 }
             }
         }
+        mut candidate := u8[];
+        mut cursor := 0;
+        for k in spans.len() {
+            put(&mut candidate, src.text[cursor..spans[k].lo]);
+            put(&mut candidate, new_name);
+            cursor = spans[k].hi;
+        }
+        put(&mut candidate, src.text[cursor..]);
+        proposed.push(analysis::source_new(candidate));
         if 0 < spans.len() {
             if 0 < files {
                 body.push(44);
@@ -1257,6 +1275,18 @@ fn rename_edit(
         }
     }
     put(&mut body, "}}");
+    for i in sources.len() {
+        if (target.kind == analysis::R_LOCAL) && (i != request.index) {
+            continue;
+        }
+        old_world := world_of(sources, i);
+        new_world := world_of(&proposed, i);
+        if !s.docs[i].versioned || !analysis::preserves_bindings(
+            &sources[i], &proposed[i], &old_world, &new_world, target, new_name
+        ) {
+            return None;
+        }
+    }
     if files == 0 {
         return None;
     }
@@ -1367,8 +1397,8 @@ fn handle_rename(s: &mut Server, msg: &json::Value) {
                         None => {
                             send_error(
                                 id,
-                                -32001,
-                                "the declaration of this name is not in an open document"
+                                -32602,
+                                "E6104: rename would change a binding"
                             );
                         }
                     }

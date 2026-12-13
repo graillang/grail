@@ -2071,7 +2071,19 @@ fn resolve_binding(s: &Source, at: u64) -> u64 {
         if b.owner == owner {
             if b.token < at && b.depth <= depth {
                 if eq(b.name, name) {
-                    best = b.token;
+                    // Equal depth alone also admits bindings in a *previous* sibling block.
+                    mut live := true;
+                    mut j := b.token + 1;
+                    while j < at {
+                        if s.tokens[j].depth < b.depth {
+                            live = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if live {
+                        best = b.token;
+                    }
                 }
             }
         }
@@ -4009,6 +4021,65 @@ pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
         }
     }
     return no_rename();
+}
+// Reanalyse the whole proposed overlay. Token ordinals, unlike byte offsets, survive an
+// identifier replacement. Local identities are declaration ordinals; imported declarations
+// also carry the module and owner. Never treat two unresolved affected uses as a match.
+pub fn preserves_bindings(
+    before: &Source, after: &Source, old_world: &Item[], new_world: &Item[], target: &Target, new_name: &[u8]
+) -> bool {
+    if is_keyword(new_name) || eq(new_name, "_") || eq(new_name, "self") || eq(new_name, "main")
+        || eq(target.name, "main") || (before.tokens.len() != after.tokens.len()) {
+        return false;
+    }
+    for i in before.tokens.len() {
+        a := &before.tokens[i];
+        b := &after.tokens[i];
+        if (a.kind != b.kind) || (a.depth != b.depth) || (a.kind == 999) {
+            return false;
+        }
+        // The scanner does not expose references embedded in interpolation holes.
+        if (a.kind == 3) && (before.text[a.start] == 102) {
+            return false;
+        }
+        if a.kind != 1 {
+            continue;
+        }
+        word := before.text[a.start..a.end];
+        edited := !eq(word, after.text[b.start..b.end]);
+        old := rename_target(before, old_world, a.start);
+        next := rename_target(after, new_world, b.start);
+        if (old.kind != next.kind) || (old.decl != next.decl) || !eq(old.module, next.module) {
+            return false;
+        }
+        if !eq(old.record, next.record) && !((target.kind == R_ITEM) && eq(old.record, target.name)
+            && eq(next.record, new_name) && eq(old.module, target.module)) {
+            return false;
+        }
+        if edited {
+            if (old.kind != target.kind) || !eq(old.name, target.name) || !eq(old.module, target.module)
+                || !eq(old.record, target.record) || !eq(next.name, new_name) {
+                return false;
+            }
+            if (target.kind == R_LOCAL) && (old.decl != target.decl) {
+                return false;
+            }
+            // A shorthand field simultaneously denotes a local, not one editable reference.
+            if (old.kind == R_FIELD) && is_pun_position(before, i) && (i != 0)
+                && ((before.tokens[i - 1].kind == 123) || (before.tokens[i - 1].kind == 44)) {
+                return false;
+            }
+        } else if eq(word, new_name) {
+            // Even if a collision has no uses yet it can make a declaration ambiguous.
+            if (old.kind == 0) || ((old.kind == target.kind) && eq(old.module, target.module)
+                && eq(old.record, target.record)) {
+                return false;
+            }
+        } else if eq(word, target.name) && (old.kind == 0) {
+            return false;
+        }
+    }
+    return true;
 }
 // The tokens to rewrite when renaming a local or parameter: exactly the uses that resolve
 // to that binding, so a shadowing binding's uses are never touched.

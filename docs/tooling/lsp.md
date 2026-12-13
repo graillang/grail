@@ -148,6 +148,11 @@ symbol, an enum variant (it belongs to its enum), a method (it is named at every
 type), and a name in a module whose source is not open. A `newName` that is not an identifier is
 `-32602`.
 
+Before sending edits the server applies the proposal to a private copy of the versioned open
+buffers and resolves names again, including **unedited** uses. A changed binding, stale request
+version, collision or incomplete evidence (e.g. interpolated strings with hidden uses) returns
+`-32602` / `E6104` without edits. This check covers the open overlay, not files outside it.
+
 ## Diagnostics come from the compiler
 
 No diagnostic is invented here. For every change the server:

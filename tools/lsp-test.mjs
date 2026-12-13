@@ -720,6 +720,18 @@ const URI = 'file:///virtual/session.grl';
     // `Pair` has a field of the same name and is a different field: untouched.
     ok(!field.some(span => span.range.start.line >= 22), 'a same-named field of another record is not renamed');
   }
+  const nested = 'fn main() { x:=1; { x:=2; println(x); } { y:=3; println(x); println(y); } }';
+  const nestedUri = 'file:///virtual/nested.grl';
+  await client.open(nestedUri, 3, nested);
+  const tryRename = (name, newName, version = 3) => client.request(nextId(), 'textDocument/rename', {
+    textDocument: { uri: nestedUri, version }, position: pointIn(nested, name, 0), newName });
+  for (const reply of [await tryRename('x:=1', 'y'), await tryRename('y:=3', 'x'),
+    await tryRename('x:=1', 'longer', 2), await tryRename('y:=3', 'if')]) {
+    equal(reply.error, { code: -32602, message: 'E6104: rename would change a binding' }, 'reject capture or stale rename');
+    ok(!reply.result, 'no partial edit');
+  }
+  const fresh = (await tryRename('x:=1', 'longer')).result.changes[nestedUri];
+  equal(fresh.map(e => e.range.start.character), [nested.indexOf('x'), nested.lastIndexOf('x')], 'sibling is not an ancestor');
   // Refusals: a keyword, a builtin, and anything the server cannot name.
   {
     const keyword = await renameAt(pointIn(RENAME, 'fn add', 0));

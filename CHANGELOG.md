@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **LSP rename:** re-resolve proposed edits and refuse capture, ambiguous names and stale document versions (E6104).
+
 - **Simulation:** `grail sim` rejects invalid budgets and models without invariant checks (E6103).
 
 - **Project tests:** each run owns fresh, short work paths. Missing or corrupt results fail the run. `--affected` executes tests with unclosed inputs instead of trusting executable equality. [Test evidence](docs/testing.md).
