@@ -190,6 +190,17 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks += 6;
 }
 
+// A `loop` in an initializer whose body is only a `match` keeps its lines (it was collapsed onto the
+// statement's line, arms glued together), as any brace that opens with a control construct does.
+{
+  const looped = join(work, 'loop-initializer.grl');
+  writeFileSync(looped, "fn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(at);\n}\n");
+  run(['fmt', looped]);
+  assert.equal(readFileSync(looped, 'utf8'), "fn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(at);\n}\n", 'fmt keeps a loop initializer with a match body');
+  assert.equal(run(['check', looped], undefined, false).status, 0);
+  checks += 2;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])
