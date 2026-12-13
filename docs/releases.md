@@ -51,8 +51,8 @@ Names follow `grail-VERSION-PLATFORM[-KIND].EXT` from `tools/platforms.mjs`.
 | `linux-x86_64` | toolchain `.tar.gz` (bin/grail, runtime, std, installers, docs), raw `-compiler`, `-compiler.s.gz`, `-compiler.build.json` | **Linux x86-64**, static ELF; built and executed natively |
 | `linux-aarch64` | same layout | **Linux AArch64**, static ELF; built and executed natively on the AArch64 release runner |
 | `linux-riscv64` | same layout | **Linux RISC-V 64**, static ELF; cross-built on x86-64, smoke-run under `qemu-riscv64-static` |
-| `windows-x86_64` | toolchain `.zip`, raw `-compiler.exe`, `-compiler.build.json`, `-objects.zip` | **Nothing yet.** PE32+ console image and COFF objects; cross-built on Linux and static-checked only. The Windows runtime is incomplete, so the `.exe` is not a runnable compiler |
-| `windows-aarch64` | none — **not built** | ARM64 PE/COFF code generation is not implemented, so the lane is planned; no artifact is published |
+| `windows-x86_64` | toolchain `.zip`, raw `-compiler.exe`, assembly, build manifest and `-objects.zip` | x64 PE32+ and COFF, cross-built and inspected on Linux |
+| `windows-aarch64` | toolchain `.zip`, raw `-compiler.exe`, assembly, build manifest and `-objects.zip` | ARM64 PE32+ and COFF, cross-built and inspected on Linux |
 | `macos-aarch64` | `-objects.tar.gz` | **Nothing.** Non-executable Mach-O objects, statically checked; no macOS execution is claimed |
 | `macos-x86_64` | `-objects.tar.gz` | **Nothing.** Non-executable Mach-O objects, statically checked; no macOS execution is claimed |
 
@@ -73,7 +73,7 @@ Every Linux toolchain archive installs with its bundled `install.sh`:
 | Native compiler test suite and CLI regressions on x86-64 | release workflow `linux-native` job (and the required local commands above) |
 | Native compiler test suite on AArch64 | release workflow `linux-native` job on `ubuntu-24.04-arm` |
 | RISC-V 64 qemu smoke run + compile-only ELF check | release workflow `linux-riscv64` job |
-| Windows COFF/PE static checks | release workflow `windows-x86_64` job; no Windows execution |
+| Windows COFF/PE static checks | release workflow `windows-images` matrix; native runs are in CI |
 | Mach-O object/executable static checks | release workflow `macos-objects` job; no execution |
 | Full qemu suites, Wine execution, ABI, LLVM, self-host, LSP, DWARF | the regular `.github/workflows/ci.yml` lanes, not duplicated in the release lane |
 
@@ -111,7 +111,7 @@ release: linux-riscv64: stage0 .work/native/f2fac8450c9d2f6cb048717c/grail (ad21
 release: linux-riscv64: 4 assets in dist/release/linux-riscv64
 release: windows-x86_64: stage0 .work/native/f2fac8450c9d2f6cb048717c/grail (ad21f97a6fce81e6…), building cross
 release: windows-x86_64: 5 assets in dist/release/windows-x86_64
-release: windows-aarch64: skipped (PE/COFF output exists only for windows-x86_64; ARM64 PE code generation is not implemented, so this lane is distribution scaffolding)
+release: windows-aarch64: 5 assets in dist/release/windows-aarch64
 release: macos-aarch64: stage0 .work/native/f2fac8450c9d2f6cb048717c/grail (ad21f97a6fce81e6…), building cross
 release: macos-aarch64: 1 assets in dist/release/macos-aarch64
 release: macos-x86_64: stage0 .work/native/f2fac8450c9d2f6cb048717c/grail (ad21f97a6fce81e6…), building cross
@@ -129,15 +129,9 @@ grail-0.1.0-windows-x86_64.zip: OK
 
 ## Honest gaps
 
-- `windows-aarch64` is **not built**: ARM64 PE/COFF code generation does not
-  exist, the lane is `planned`, and the workflow deliberately omits it. No
-  placeholder artifact is published.
-- Windows x86-64 is **cross-built and not runnable**: argv recovery, worker
-  threads, file/directory services and `.pdata`/unwind data are missing. The
-  `.exe` is published for inspection and static verification, not as a
-  toolchain; nothing executes it on Windows in the release lane.
+- Windows x64 and ARM64 images require separate native verification. Inspecting the binary alone does not qualify the compiler.
 - macOS has **no compiler executable**: the release publishes static-checked
-  Mach-O object bundles only, and nothing runs on macOS.
+  Mach-O object bundles only. Native macOS CI uses the Apple SDK.
 - RISC-V 64 is cross-built and smoke-run under qemu; the release lane does not
   execute it on RISC-V hardware. The full qemu suite stays in `ci.yml`.
 - Artifacts are **unsigned by default**. `bun tools/ci.mjs sign` prints the GPG,

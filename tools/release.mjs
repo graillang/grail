@@ -6,10 +6,8 @@
 // toolchain. Nothing here publishes a claim the toolchain cannot support:
 //
 //   linux-x86_64 / linux-aarch64 / linux-riscv64  real ELF compiler executables
-//   windows-x86_64                                cross-built PE32+ compiler image
-//                                                 plus a COFF object bundle; not
-//                                                 runnable on Windows yet
-//   windows-aarch64                               planned, not built or published
+//   windows-x86_64 / windows-aarch64              cross-built PE32+ compiler images
+//                                                 plus a COFF object bundle
 //   macos-aarch64 / macos-x86_64                  static-checked Mach-O object
 //                                                 bundles only; no executable
 //
@@ -24,7 +22,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import {
-  BUILD_ONLY, PLANNED, PLATFORMS, SUPPORTED, artifactName, gitCommit, hostPlatformId,
+  BUILD_ONLY, PLATFORMS, SUPPORTED, artifactName, gitCommit, hostPlatformId,
   inspectBinary, normalizeVersion, platformById, readVersion, root,
 } from './platforms.mjs';
 import { bootstrapStatus, buildTarget } from './ci.mjs';
@@ -55,12 +53,12 @@ const POLICY = {
     execution: 'shipped compiler smoke-run under qemu-riscv64-static and a compile-only ELF check in the release workflow',
     limits: 'not executed on RISC-V hardware; the full qemu suite remains in .github/workflows/ci.yml',
   },
-  'windows-x86_64': {
-    runsOn: '**Nothing yet.** A PE32+ console image; the Windows runtime is incomplete, so this is not a runnable compiler',
-    verified: 'COFF object and PE32+ image static checks (grail_entry, kernel32 import, console subsystem), package layout and SHA-256',
-    execution: 'no Windows execution; Wine execution of generated programs is a ci.yml check, not a compiler claim',
-    limits: 'argv recovery, worker threads, file/directory host services and .pdata/unwind data are missing; the .exe must not be used as a toolchain',
-  },
+  ...Object.fromEntries(['windows-x86_64', 'windows-aarch64'].map(id => [id, {
+    runsOn: `Windows ${platformById(id).archLabel} PE32+ console image`,
+    verified: 'Matching COFF/PE machine, grail_entry, kernel32 import, console subsystem, package layout and SHA-256',
+    execution: 'cross-built and inspected on Linux; native execution is a separate gate',
+    limits: 'neither cross-linking nor Wine is evidence of native qualification',
+  }])),
   'macos-aarch64': {
     runsOn: '**Nothing.** A non-executable Mach-O object bundle; no macOS execution is claimed',
     verified: 'Mach-O MH_MAGIC_64, ARM64 cputype, LC_BUILD_VERSION for macOS, _main in .text, bundle manifest and SHA-256',
@@ -76,7 +74,6 @@ const POLICY = {
 };
 
 const PLATFORM_IDS = PLATFORMS.map(platform => platform.id);
-const PLANNED_IDS = PLATFORMS.filter(platform => platform.tier === PLANNED).map(platform => platform.id);
 
 function parse(argv) {
   const options = { _: [] };
@@ -112,7 +109,7 @@ function releaseAssets(platformId, version) {
     `${compiler}.build.json`,
     artifactName(platformId, version, 'assembly'),
   ];
-  if (target.id === 'windows-x86_64') assets.push(artifactName(platformId, version, 'objects'));
+  if (target.os === 'windows') assets.push(artifactName(platformId, version, 'objects'));
   return assets;
 }
 
@@ -152,9 +149,6 @@ function stage0FromSeed() {
 export function buildPlatform(platformId, options = {}) {
   const target = platformById(platformId);
   if (!PLATFORM_IDS.includes(platformId)) throw new Error(`unknown platform ${platformId}`);
-  if (target.tier === PLANNED) {
-    throw new Error(`${target.id} has no compiler backend (${target.blocker}); it is not built or published`);
-  }
   if (!POLICY[platformId]) throw new Error(`no release policy for ${platformId}`);
   const version = versionOf(options);
   const seed = seedInfo();
@@ -179,7 +173,7 @@ export function buildPlatform(platformId, options = {}) {
     const pkg = createPackage({ platform: platformId, version, compiler: built.artifact, outDir });
     verifyPackage(pkg.artifact, platformId, version);
     if (buildKind === 'native') smokeInstalledPackage(pkg.artifact, platformId, version);
-  } else if (target.id === 'windows-x86_64') {
+  } else if (target.os === 'windows') {
     built = buildTarget(platformId, { out: outDir, version, stage0: stage0.path });
     const pkg = createPackage({ platform: platformId, version, compiler: built.artifact, outDir });
     verifyPackage(pkg.artifact, platformId, version);
@@ -196,14 +190,14 @@ export function buildPlatform(platformId, options = {}) {
   }
   const binary = target.tier === SUPPORTED
     ? inspectBinary(join(outDir, artifactName(platformId, version, 'compiler')))
-    : target.id === 'windows-x86_64'
+    : target.os === 'windows'
       ? inspectBinary(join(outDir, artifactName(platformId, version, 'compiler')))
       : null;
   if (target.tier === SUPPORTED && (binary.format !== 'elf' || binary.arch !== target.arch)) {
     throw new Error(`${platformId}: compiler is ${binary.format}/${binary.arch}, expected elf/${target.arch}`);
   }
-  if (target.id === 'windows-x86_64' && (binary.format !== 'pe' || binary.arch !== 'x86_64')) {
-    throw new Error(`windows-x86_64: compiler is ${binary.format}/${binary.arch}, expected pe/x86_64`);
+  if (target.os === 'windows' && (binary.format !== 'pe' || binary.arch !== target.arch)) {
+    throw new Error(`${target.id}: compiler is ${binary.format}/${binary.arch}, expected pe/${target.arch}`);
   }
 
   const summary = {
@@ -268,9 +262,8 @@ function readSummaries(directory) {
 
 function gapList(summaries, version) {
   const gaps = [
-    '`windows-aarch64` is not built or published: ARM64 PE/COFF code generation is not implemented, so the lane remains planned.',
     'macOS artifacts contain no compiler executable and nothing is executed on macOS; they are static-checked Mach-O object bundles only.',
-    'Windows x86-64 artifacts are cross-built on Linux and are not executed on Windows; the PE32+ compiler image is not a runnable toolchain yet.',
+    'Windows PE images are cross-built on Linux; native qualification is separate.',
     'RISC-V 64 is cross-built and smoke-checked under qemu; it is not executed on RISC-V hardware by this release lane.',
     'Artifacts are unsigned by default. `bun tools/ci.mjs sign` prints the GPG, Authenticode and codesign/notary commands; signing runs only when the credentials and `RELEASE_SIGNING=true` are configured.',
   ];
@@ -334,7 +327,7 @@ export function assembleRelease(options = {}) {
   if (!existsSync(directory)) throw new Error(`no release staging directory at ${directory}`);
   const version = versionOf(options);
   const summaries = readSummaries(directory);
-  const missing = PLATFORMS.filter(platform => platform.tier !== PLANNED && !summaries.has(platform.id)).map(platform => platform.id);
+  const missing = PLATFORMS.filter(platform => !summaries.has(platform.id)).map(platform => platform.id);
   if (missing.length) throw new Error(`release is missing built targets: ${missing.join(', ')}`);
   for (const { summary, path } of summaries.values()) {
     if (summary.version !== version) throw new Error(`${path}: version ${summary.version}, expected ${version}`);
@@ -428,9 +421,8 @@ export function verifyRelease(options = {}) {
   if (sums.size !== release.assets.length) throw new Error('SHA256SUMS does not list every release asset');
 
   const covered = new Set(release.platforms.map(entry => entry.platform));
-  const expected = PLATFORMS.filter(platform => platform.tier !== PLANNED).map(platform => platform.id);
+  const expected = PLATFORM_IDS;
   for (const id of expected) if (!covered.has(id)) throw new Error(`release does not cover ${id}`);
-  for (const id of PLANNED_IDS) if (covered.has(id)) throw new Error(`release must not publish planned target ${id}`);
 
   const readme = readFileSync(join(directory, 'RELEASE-README.md'), 'utf8');
   for (const id of PLATFORM_IDS) {
@@ -445,7 +437,7 @@ export function verifyRelease(options = {}) {
     if (target.os === 'macos' && entry.assets.some(asset => /(^|\/)bin\/grail$|-compiler(\.s\.gz|\.build\.json)?$|\.dylib$/.test(asset.name))) {
       throw new Error(`${entry.platform} bundle must not contain a compiler or dylib`);
     }
-    if (!release.notCovered.some(gap => /windows-aarch64/.test(gap))) throw new Error('release.json must say why windows-aarch64 is absent');
+
   }
   const result = {
     ok: true,
@@ -490,10 +482,6 @@ export function dryRun(options = {}) {
   if (!insideRoot(base)) throw new Error(`dry-run output must stay inside the repository (${base})`);
   const summaries = [];
   for (const platform of PLATFORMS) {
-    if (platform.tier === PLANNED) {
-      console.log(`release: ${platform.id}: skipped (${platform.blocker})`);
-      continue;
-    }
     summaries.push(buildPlatform(platform.id, { version, out: join(base, platform.id) }));
   }
   const release = assembleRelease({ version, dir: base, out: join(base, 'upload') });

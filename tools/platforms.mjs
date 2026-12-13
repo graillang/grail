@@ -12,11 +12,9 @@ export const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export const SUPPORTED = 'supported';
 export const BUILD_ONLY = 'build-only';
-export const PLANNED = 'planned';
 
 const linuxBlocker = null;
-const windowsBlocker = 'PE/COFF output exists only for windows-x86_64; ARM64 PE code generation ' +
-  'is not implemented, so this lane is distribution scaffolding';
+const windowsBlocker = 'PE/COFF compiler images and object bundles are cross-built on Linux. Static checks do not qualify execution on Windows.';
 const macosBlocker = 'Mach-O objects build and pass static checks, but no macOS execution is ' +
   'verified here; release artifacts are non-executable object bundles, not runnable toolchains';
 
@@ -111,10 +109,7 @@ export const PLATFORMS = [
     crossHost: 'linux-x86_64',
     objectFormat: 'coff',
     objectExtension: '.obj',
-    blocker:
-      'PE/COFF objects and console images build and pass static checks. Release artifacts here ' +
-      'are non-executable object bundles; Windows execution is verified separately under Wine ' +
-      'and this lane does not claim a hosted Windows toolchain',
+    blocker: windowsBlocker,
     signing: {
       kind: 'authenticode',
       optional: false,
@@ -129,9 +124,9 @@ export const PLATFORMS = [
     osLabel: 'Windows',
     arch: 'aarch64',
     archLabel: 'AArch64',
-    tier: PLANNED,
+    tier: BUILD_ONLY,
     runnable: false,
-    compilerTarget: null,
+    compilerTarget: 'windows-aarch64',
     triple: 'aarch64-pc-windows-msvc',
     emulation: null,
     elfMachine: null,
@@ -140,9 +135,11 @@ export const PLATFORMS = [
     archiveFormat: 'zip',
     installer: 'install.ps1',
     qemu: null,
-    requiredTools: ['clang', 'ld.lld'],
-    sysroot: 'mingw-w64',
+    requiredTools: ['clang', 'lld-link', 'llvm-ar', 'llvm-readobj', 'llvm-objdump'],
     hostedRunner: 'windows-11-arm',
+    crossHost: 'linux-x86_64',
+    objectFormat: 'coff',
+    objectExtension: '.obj',
     blocker: windowsBlocker,
     signing: {
       kind: 'authenticode',
@@ -226,7 +223,7 @@ export const LANES = [
   { id: 'native-linux-riscv64', host: 'linux-riscv64', target: 'linux-riscv64', kind: 'native', execution: 'native', required: false },
   { id: 'cross-windows-x86_64', host: 'linux-x86_64', target: 'windows-x86_64', kind: 'cross', execution: 'static', required: true },
   { id: 'native-windows-x86_64', host: 'windows-x86_64', target: 'windows-x86_64', kind: 'native', execution: 'static', required: false },
-  { id: 'cross-windows-aarch64', host: 'windows-x86_64', target: 'windows-aarch64', kind: 'cross', execution: 'native', required: false },
+  { id: 'cross-windows-aarch64', host: 'linux-x86_64', target: 'windows-aarch64', kind: 'cross', execution: 'static', required: true },
   { id: 'native-windows-aarch64', host: 'windows-aarch64', target: 'windows-aarch64', kind: 'native', execution: 'native', required: false },
   { id: 'cross-macos-aarch64', host: 'linux-x86_64', target: 'macos-aarch64', kind: 'cross', execution: 'static', required: true },
   { id: 'cross-macos-x86_64', host: 'linux-x86_64', target: 'macos-x86_64', kind: 'cross', execution: 'static', required: true },
@@ -459,7 +456,7 @@ export function detectToolchain(platform, options = {}) {
   const missing = tools.filter(tool => !tool.found).map(tool => tool.name);
   const sdk = detectSdk(target, probe, env);
   const signing = describeSigning(target, probe, env);
-  const backend = target.tier === PLANNED ? 'blocked' : 'implemented';
+  const backend = 'implemented';
   const runnable = target.tier === SUPPORTED && target.runnable === true;
   const ready = missing.length === 0 && sdk.available;
   return {
@@ -469,8 +466,8 @@ export function detectToolchain(platform, options = {}) {
     backend,
     runnable,
     ready,
-    buildable: backend === 'implemented' && ready,
-    status: backend === 'blocked' ? 'blocked-backend' : !ready ? 'missing-tools' : runnable ? 'ready' : 'build-only',
+    buildable: ready,
+    status: !ready ? 'missing-tools' : runnable ? 'ready' : 'build-only',
     tools,
     missing,
     sdk,
@@ -487,11 +484,10 @@ export function laneStatus(lane, options = {}) {
   const probe = options.probe ?? { ...createProbe(options.env ?? process.env), env: options.env ?? process.env };
   const runner = lane.execution === 'qemu' ? findRunner(target.id, probe) : null;
   const applicable = host === lane.host;
-  const backend = target.tier === PLANNED ? 'blocked' : 'implemented';
+  const backend = 'implemented';
   const staticOnly = lane.execution === 'static';
   let status;
-  if (backend === 'blocked') status = 'blocked-backend';
-  else if (!applicable) status = 'not-applicable';
+  if (!applicable) status = 'not-applicable';
   else if (lane.execution === 'qemu' && !runner) status = 'missing-runner';
   else if (staticOnly) status = 'static-only';
   else status = 'runnable';

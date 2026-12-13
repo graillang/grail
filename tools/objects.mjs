@@ -134,7 +134,7 @@ function programSources(platform) {
 
 function assembleObject(platform, assembly, object) {
   const target = platformById(platform);
-  if (target.objectFormat === 'coff') return assembleCoff(assembly, object);
+  if (target.objectFormat === 'coff') return assembleCoff(assembly, object, target.compilerTarget);
   useAssemblerOf(buildCompiler());
   return assembleWithCompiler(assembly, object, target.compilerTarget);
 }
@@ -143,9 +143,9 @@ export function inspectObject(platform, object) {
   const target = platformById(platform);
   if (target.objectFormat === 'coff') {
     const report = inspectCoff(object);
-    if (!/Format: COFF-x86-64/.test(report)) throw new Error(`${object}: not a COFF x86-64 object`);
-    if (!/Machine: IMAGE_FILE_MACHINE_AMD64/.test(report)) throw new Error(`${object}: wrong COFF machine`);
-    return { format: 'coff-x86-64', arch: 'x86_64', machine: 'IMAGE_FILE_MACHINE_AMD64' };
+    const machine = target.arch === 'aarch64' ? 'IMAGE_FILE_MACHINE_ARM64' : 'IMAGE_FILE_MACHINE_AMD64';
+    if (!report.includes(`Machine: ${machine} `)) throw new Error(`${object}: wrong COFF machine`);
+    return { format: target.arch === 'aarch64' ? 'coff-arm64' : 'coff-x86-64', arch: target.arch, machine };
   }
   if (target.objectFormat === 'macho') {
     const headers = command(['llvm-objdump', '--macho', '--private-headers', object]).stdout.toString();

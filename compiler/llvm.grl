@@ -9035,7 +9035,7 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
         }
     }
     if i < body.len() {
-        if starts(body[i], "subq $.F") && ends(body[i], ",%rsp") {
+        if (starts(body[i], "subq $.F") && ends(body[i], ",%rsp")) || starts(body[i], "framesub .F") {
             i += 1;
         }
     }
@@ -13046,6 +13046,9 @@ fn dbg_intern_file(fmap: &mut Map, fdefs: &mut u8[], next_id: &mut u64, path: &[
 }
 
 pub fn lower_for<a, b>(stream: &a [u8], target: u64, facts: &b Facts, verify: u64, ranges: u64, cpu: u64 = 0, emit_funcs: u64 = 1, pic: u64 = 0) -> Lowered {
+    if target == 4 {
+        return lower_target(stream, "aarch64-pc-windows-msvc", 1, facts, verify, ranges, cpu, emit_funcs, pic);
+    }
     triple := target_triple(target);
     return lower_target(stream, triple, target, facts, verify, ranges, cpu, emit_funcs, pic);
 }
@@ -13164,6 +13167,18 @@ fn lower_range<a, b, c, d, e, g, h, p>(l: &a mut L, lines: &b u8[][], funcs: &c 
         }
         put(&mut g, f.name);
         p.native.push(g);
+        // COFF .def records have to precede their own unlifted frame for arm_unwind.
+        if f.framed != 0 {
+            for k in f.end - f.first {
+                if starts(lines[f.first + k], "framesub .F") {
+                    mut def := copy(".def ");
+                    put(&mut def, f.name);
+                    put(&mut def, "\n.scl 2\n.type 32\n.endef");
+                    p.native.push(def);
+                    break;
+                }
+            }
+        }
         if !set_has(&pub_syms, f.name) {
             mut h := copy(".hidden ");
             put(&mut h, f.name);
@@ -13184,6 +13199,8 @@ fn lower_range<a, b, c, d, e, g, h, p>(l: &a mut L, lines: &b u8[][], funcs: &c 
                 line := kept[k][..];
                 if starts(line, "subq $.F") && (sym.len() == 0) {
                     sym = sub(line, 6, line.len() - 5);
+                } else if starts(line, "framesub .F") {
+                    sym = sub(line, 9, line.len());
                 }
             }
             mut set := copy(".set ");

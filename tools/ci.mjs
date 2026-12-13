@@ -9,7 +9,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, 
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
-  PLATFORMS, LANES, BUILD_ONLY, PLANNED, SUPPORTED, artifactName, artifactPattern, buildPlan,
+  PLATFORMS, LANES, BUILD_ONLY, SUPPORTED, artifactName, artifactPattern, buildPlan,
   detectToolchain, findRunner, gitCommit, hostPlatformId, inspectBinary, platformById,
   readVersion, root,
 } from './platforms.mjs';
@@ -167,8 +167,7 @@ function hostFor(platform) {
 
 export function buildTarget(platformId, options = {}) {
   const target = platformById(platformId);
-  if (target.tier === PLANNED) throw new Blocked(`cannot build ${target.id}: ${target.blocker}`);
-  if (target.id === 'windows-x86_64') return buildWindowsCompiler(target, options);
+  if (target.os === 'windows') return buildWindowsCompiler(target, options);
   if (target.os !== 'linux') throw new Blocked(`cannot build ${target.id}: no backend`);
   const host = hostFor();
   if (host !== 'linux-x86_64' && host !== target.id) {
@@ -243,7 +242,7 @@ export function buildTarget(platformId, options = {}) {
   return { platform: target.id, artifact, assembly: assemblyArtifact, manifest: manifestPath, binary, version };
 }
 
-function inspectWindowsArtifacts(built) {
+function inspectWindowsArtifacts(built, target) {
   const object = inspectPeObject(built.object);
   const image = inspectPeImage(built.executable);
   const headers = windowsHeaders(built.executable);
@@ -252,15 +251,15 @@ function inspectWindowsArtifacts(built) {
     .filter(Boolean)
     .map(match => match[1])
     .sort();
-  if (!/Format: COFF-x86-64/.test(object)) throw new Error('Windows object is not COFF x86-64');
-  if (!/Machine: IMAGE_FILE_MACHINE_AMD64/.test(object)) throw new Error('Windows object has the wrong COFF machine');
+  const machine = target.arch === 'aarch64' ? 'IMAGE_FILE_MACHINE_ARM64' : 'IMAGE_FILE_MACHINE_AMD64';
+  if (!object.includes(`Machine: ${machine} `)) throw new Error('Windows object has the wrong COFF machine');
   if (!/Name: grail_entry/.test(object)) throw new Error('Windows object is missing grail_entry');
   if (!/Name: kernel32\.dll/.test(image)) throw new Error('PE image is missing the kernel32 import descriptor');
   if (!/Magic\s+020b\t\(PE32\+\)/.test(headers)) throw new Error('Windows image is not PE32+');
   if (!/Subsystem\s+00000003\t\(Windows CUI\)/.test(headers)) throw new Error('Windows image is not a console image');
   const entry = headers.match(/AddressOfEntryPoint\s+([0-9a-f]+)/)?.[1] ?? '0';
   if (Number.parseInt(entry, 16) === 0) throw new Error('Windows image has no entry point');
-  return { object: 'COFF-x86-64', machine: 'IMAGE_FILE_MACHINE_AMD64', image: 'PE32+', subsystem: 'console', entryRva: `0x${entry}`, imports, executed: false };
+  return { object: target.arch === 'aarch64' ? 'COFF-ARM64' : 'COFF-x86-64', machine, image: 'PE32+', subsystem: 'console', entryRva: `0x${entry}`, imports, executed: false };
 }
 
 function buildWindowsCompiler(target, options = {}) {
@@ -292,11 +291,11 @@ function buildWindowsCompiler(target, options = {}) {
   // compileWindowsProgram appends runtime.grl and os-windows.grl, so the Linux
   // platform module must not be passed as well (duplicate rt_syscall/rt_syscall4).
   const sources = compilerSources.filter(path => !path.endsWith('/runtime.grl') && !path.endsWith('/os-linux.grl'));
-  const built = compileWindowsProgram(stage0, sources, work, { name: 'grail' });
-  const staticChecks = inspectWindowsArtifacts(built);
+  const built = compileWindowsProgram(stage0, sources, work, { name: 'grail', target: target.compilerTarget });
+  const staticChecks = inspectWindowsArtifacts(built, target);
   const binary = inspectBinary(built.executable);
-  if (binary.format !== 'pe' || binary.arch !== 'x86_64') {
-    throw new Error(`built Windows compiler is ${binary.format}/${binary.arch}, expected pe/x86_64`);
+  if (binary.format !== 'pe' || binary.arch !== target.arch) {
+    throw new Error(`built Windows compiler is ${binary.format}/${binary.arch}, expected pe/${target.arch}`);
   }
   const outDir = resolve(root, options.out ?? 'dist');
   mkdirSync(outDir, { recursive: true });
@@ -342,8 +341,7 @@ function qemuFor(target, env = process.env) {
 
 function testTarget(platformId, options = {}) {
   const target = platformById(platformId);
-  if (target.tier === PLANNED) throw new Blocked(`cannot test ${target.id}: ${target.blocker}`);
-  if (target.id === 'windows-x86_64') return windowsStaticCheck(target, options);
+  if (target.os === 'windows') return windowsStaticCheck(target, options);
   if (target.os === 'macos') return macosStaticCheck(target, options);
   const host = hostFor();
   const checkOnly = options['compile-only'] ?? false;
@@ -423,6 +421,15 @@ function windowsStaticCheck(target, options = {}) {
   const stage0 = provided && provided.format === 'elf' && provided.arch === 'x86_64'
     ? resolve(root, options.compiler)
     : buildCompiler();
+  if (target.arch === 'aarch64') {
+    const built = compileWindowsProgram(stage0, ['book/examples/hello.grl'], join(root, '.work/ci', target.id), { target: target.compilerTarget });
+    const release = compileWindowsProgram(stage0, ['book/examples/numbers.grl'], join(root, '.work/ci', target.id), {
+      target: target.compilerTarget, name: 'release', backend: 'llvm',
+    });
+    const ir = readFileSync(`${release.assembly}.ll`, 'utf8');
+    if (!/^define .*f_main_main/m.test(ir) || !ir.includes('target triple = "aarch64-pc-windows-msvc"')) throw new Error('missing lifted ARM64 main');
+    return { platform: target.id, compiler: stage0, mode: 'static', checks: inspectWindowsArtifacts(built, target), release: inspectWindowsArtifacts(release, target) };
+  }
   const result = spawnSync('bun', ['tools/windows.mjs', 'check'], {
     cwd: root,
     stdio: 'inherit',
@@ -554,7 +561,7 @@ function lint() {
   check('install.ps1 exists', existsSync(join(root, 'packaging/install.ps1')));
   check('windows-x86_64 has a required cross lane', LANES.some(lane => lane.required && lane.target === 'windows-x86_64'));
   check('windows-x86_64 lane is static-only', LANES.filter(lane => lane.target === 'windows-x86_64').every(lane => lane.execution === 'static'));
-  for (const id of ['windows-x86_64', 'macos-aarch64', 'macos-x86_64']) {
+  for (const id of ['windows-x86_64', 'windows-aarch64', 'macos-aarch64', 'macos-x86_64']) {
     const name = artifactName(id, version ?? '0.0.0', 'objects');
     check(`${id} object bundle name`, new RegExp(artifactPattern(id)).test(name), name);
     check(`${id} required static lane`, LANES.some(lane => lane.required && lane.target === id));
@@ -688,11 +695,7 @@ function lint() {
     check('release workflow validates the tag against VERSION', text.includes('tools/release.mjs version --tag'));
     check('release workflow runs the static checks', text.includes('bun tools/ci.mjs lint'));
     for (const platform of PLATFORMS) {
-      if (platform.tier === PLANNED) {
-        check(`release workflow explains planned ${platform.id}`, text.includes(platform.id) && /planned|not built|deliberately absent/i.test(text));
-      } else {
-        check(`release workflow builds ${platform.id}`, text.includes(`--platform ${platform.id}`) || text.includes(`platform: ${platform.id}`));
-      }
+      check(`release workflow builds ${platform.id}`, text.includes(`--platform ${platform.id}`) || text.includes(`platform: ${platform.id}`));
     }
     check('release workflow assembles SHA256SUMS', text.includes('tools/release.mjs assemble') && text.includes('SHA256SUMS'));
     check('release workflow verifies the assembled release', text.includes('tools/release.mjs verify'));
@@ -709,7 +712,7 @@ function lint() {
     check('release doc documents the dry run', text.includes('bun tools/release.mjs dry-run'));
     check('release doc documents checksums', text.includes('SHA256SUMS'));
     check('release doc says GRAIL_COMPILER is refused', text.includes('GRAIL_COMPILER'));
-    check('release doc marks windows-aarch64 as not built', /windows-aarch64[^\n]*(planned|not built|no compiler)/i.test(text));
+    check('release doc lists windows-aarch64 packages', /windows-aarch64[^\n]*zip/i.test(text));
   } else {
     check('release doc exists', false, 'docs/releases.md');
   }
@@ -822,8 +825,6 @@ exit codes: 0 ok, 1 usage/internal, 2 not applicable, 3 blocked, 4 missing depen
       if (!compiler) {
         const built = buildTarget(platform, { out: options.out, version, stage0: options.stage0 });
         compiler = built.artifact;
-      } else if (target.tier === PLANNED && !existsSync(compiler)) {
-        throw new Blocked(`no compiler at ${compiler}; planned lanes package a supplied cross-built binary`);
       }
       const result = createPackage({ platform, version, compiler, outDir: resolve(root, options.out ?? 'dist') });
       verifyPackage(result.artifact, platform, version);

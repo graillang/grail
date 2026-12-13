@@ -2,7 +2,7 @@ import { test, expect, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  PLATFORMS, LANES, SUPPORTED, BUILD_ONLY, PLANNED, root,
+  PLATFORMS, LANES, SUPPORTED, BUILD_ONLY, root,
   platformById, platformId, hostPlatformId, normalizeVersion, readVersion,
   artifactName, artifactPattern, inspectBinary, detectToolchain, laneStatus, buildPlan,
 } from './platforms.mjs';
@@ -31,11 +31,6 @@ describe('platform matrix', () => {
         expect(platform.runnable).toBe(true);
         expect(platform.compilerTarget).toBeTruthy();
         expect(platform.blocker).toBeNull();
-      } else if (platform.id === 'windows-aarch64') {
-        expect(platform.tier).toBe(PLANNED);
-        expect(platform.runnable).toBe(false);
-        expect(platform.compilerTarget).toBeNull();
-        expect(platform.blocker).toMatch(/not implemented/);
       } else {
         expect(platform.tier).toBe(BUILD_ONLY);
         expect(platform.runnable).toBe(false);
@@ -167,7 +162,7 @@ describe('toolchain detection', () => {
     const result = detectToolchain('windows-x86_64', { probe: fakeProbe({ tools, outputs: { clang: 'clang 18' }, env: {} }), host: 'linux-x86_64', env: {} });
     expect(result).toMatchObject({ tier: BUILD_ONLY, backend: 'implemented', status: 'build-only', buildable: true, runnable: false });
     expect(result.sdk.available).toBe(true);
-    expect(result.blocker).toMatch(/non-executable object bundles/);
+    expect(result.blocker).toMatch(/Static checks do not qualify execution/);
   });
 
   test('macOS is buildable as objects but not runnable', () => {
@@ -178,11 +173,10 @@ describe('toolchain detection', () => {
     expect(mac.blocker).toMatch(/object bundles/);
   });
 
-  test('Windows AArch64 remains a blocked backend', () => {
-    const probe = fakeProbe({ tools: { clang: '/c/clang', 'ld.lld': '/c/ld.lld' }, env: {} });
-    const arm = detectToolchain('windows-aarch64', { probe, host: 'windows-aarch64', env: {} });
-    expect(arm).toMatchObject({ status: 'blocked-backend', buildable: false, backend: 'blocked', runnable: false });
-    expect(arm.blocker).toMatch(/ARM64 PE/);
+  test('Windows ARM64 uses the native COFF tools for cross-builds', () => {
+    const tools = Object.fromEntries(platformById('windows-aarch64').requiredTools.map(name => [name, '/tools/' + name]));
+    const arm = detectToolchain('windows-aarch64', { probe: fakeProbe({ tools }), host: 'linux-x86_64', env: {} });
+    expect(arm).toMatchObject({ status: 'build-only', buildable: true, backend: 'implemented', runnable: false });
   });
 
   test('detects signing credentials by name without exposing values', () => {
@@ -218,15 +212,8 @@ describe('lanes and plan coverage', () => {
     }
   });
 
-  test('planned lanes are non-required and report the backend blocker', () => {
-    const planned = LANES.filter(lane => platformById(lane.target).tier === PLANNED);
-    expect(planned.length).toBeGreaterThanOrEqual(2);
-    expect(planned.every(lane => lane.target === 'windows-aarch64')).toBe(true);
-    for (const lane of planned) expect(lane.required).toBe(false);
-    const probe = fakeProbe({ tools: { clang: '/c', 'ld.lld': '/l' }, env: {} });
-    const arm = laneStatus(planned.find(lane => lane.target === 'windows-aarch64'), { probe, host: 'windows-aarch64', env: {} });
-    expect(arm.status).toBe('blocked-backend');
-    expect(arm.blocker).toMatch(/ARM64 PE/);
+  test('Windows ARM64 has a required static cross lane', () => {
+    expect(LANES.find(l => l.id === 'cross-windows-aarch64')).toMatchObject({ host: 'linux-x86_64', required: true, execution: 'static' });
   });
 
   test('cross lane without QEMU is missing-runner, with QEMU is runnable', () => {
@@ -245,7 +232,7 @@ describe('lanes and plan coverage', () => {
     };
     const result = laneStatus(lane, { probe: fakeProbe({ tools }), host: 'linux-x86_64', env: {} });
     expect(result).toMatchObject({ status: 'static-only', staticOnly: true, runnable: false, applicable: true, backend: 'implemented' });
-    expect(result.blocker).toMatch(/non-executable object bundles/);
+    expect(result.blocker).toMatch(/Static checks do not qualify execution/);
   });
 
   test('macOS object lanes are static-only and required', () => {

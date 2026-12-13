@@ -1146,11 +1146,23 @@ fn remove_split<a>(output: &a [u8]) {
     return;
 }
 fn target_name(t: u64) -> u8[] {
+    if t == 10 {
+        return copy("macos-x86_64");
+    }
+    if t == 11 {
+        return copy("macos-aarch64");
+    }
     if t == 1 {
         return copy("aarch64");
     }
     if t == 2 {
         return copy("riscv64");
+    }
+    if t == 3 {
+        return copy("windows-x86_64");
+    }
+    if t == 4 {
+        return copy("windows-aarch64");
     }
     return copy("x86_64");
 }
@@ -1188,12 +1200,12 @@ fn push_le32<a>(out: &a mut u8[], v: u64) {
     return;
 }
 // One 20-byte COFF short import: the header lld reads, then "SYMBOL\0DLL.DLL\0".
-fn pe_short_import<a, b>(dll: &a [u8], symbol: &b [u8]) -> u8[] {
+fn pe_short_import<a, b>(dll: &a [u8], symbol: &b [u8], machine: u64) -> u8[] {
     mut out := u8[];
     push_le16(&mut out, 0); // Sig1
     push_le16(&mut out, 65535); // Sig2: 0xFFFF marks a short import
     push_le16(&mut out, 0); // Version
-    push_le16(&mut out, 34404); // Machine: IMAGE_FILE_MACHINE_AMD64
+    push_le16(&mut out, machine);
     push_le32(&mut out, 0); // TimeDateStamp
     push_le32(&mut out, symbol.len() + dll.len() + 6); // SizeOfData
     push_le16(&mut out, 0); // Ordinal/hint
@@ -1216,7 +1228,7 @@ fn pe_short_import<a, b>(dll: &a [u8], symbol: &b [u8]) -> u8[] {
 // Every `// grail-link: import DLL SYMBOL` note of one assembly file as a short-import object, in
 // the order the notes appear. The compiler emits one note per entry point, so there is nothing to
 // deduplicate here.
-fn windows_imports<a, b>(asm: &a [u8], dir: &b [u8]) -> u8[][] {
+fn windows_imports<a, b>(asm: &a [u8], dir: &b [u8], machine: u64) -> u8[][] {
     text := host::read_file(asm);
     prefix := "// grail-link: import ";
     mut out := u8[][];
@@ -1244,7 +1256,7 @@ fn windows_imports<a, b>(asm: &a [u8], dir: &b [u8]) -> u8[][] {
                         symbol.push(ch);
                     }
                 }
-                image := pe_short_import(dll, symbol);
+                image := pe_short_import(dll, symbol, machine);
                 path := path_join(dir, cat(cat("imp-", symbol), ".obj"));
                 host::write_file(path, image);
                 out.push(path);
@@ -1278,15 +1290,24 @@ fn windows_link<a, b, d, e>(
     output: &b [u8],
     object: &d [u8],
     entry: &e [u8],
-    debug: u64
+    debug: u64,
+    arm: bool,
+    release: u64
 ) -> u64 {
-    dir := path_join(dirname(object), ".grail-win");
+    mut machine := 34404; // IMAGE_FILE_MACHINE_AMD64
+    mut flag := copy("/machine:x64");
+    if arm {
+        machine = 43620; // IMAGE_FILE_MACHINE_ARM64
+        flag = copy("/machine:arm64");
+    }
+    dir := cat(object, ".imports");
     host::mkdir(dir);
-    imports := windows_imports(asm, dir);
+    imports := windows_imports(asm, dir, machine);
     mut link := u8[][
         tool("GRAIL_WIN_LINKER", "lld-link"),
         copy("/nologo"),
-        copy("/machine:x64"),
+        flag,
+        copy("/timestamp:0"),
         copy("/entry:grail_entry"),
         copy("/subsystem:console"),
         copy("/nodefaultlib"),
@@ -1300,6 +1321,9 @@ fn windows_link<a, b, d, e>(
     }
     link.push(cat("/out:", output));
     link.push(copy(object));
+    if release != 0 {
+        link.push(release_part(object));
+    }
     if imports.len() != 0 {
         link.push(import_library(dir, &imports));
     }
@@ -1615,8 +1639,8 @@ fn compile_mode<a, b, d, e, g, k>(
         // The LLVM backend lifts the Linux streams; a release build of another platform, or one
         // that asks for what the lifter cannot carry, is refused rather than built native.
         linux := eq(target, "x86_64") || eq(target, "aarch64") || eq(target, "riscv64");
-        if !linux {
-            say("grail: --release builds with the LLVM backend, which is implemented for Linux x86_64, aarch64 and riscv64");
+        if !linux && !eq(target, "windows-aarch64") {
+            say("grail: --release needs the LLVM backend (Linux x86_64, aarch64, riscv64 and Windows ARM64)");
             return 1;
         }
         if debug != 0 {
@@ -1690,6 +1714,10 @@ fn compile_mode<a, b, d, e, g, k>(
     mut pe := 0;
     if eq(target, "windows-x86_64") {
         triple = copy("--target=x86_64-pc-windows-msvc");
+        pe = 1;
+    }
+    if eq(target, "windows-aarch64") {
+        triple = copy("--target=aarch64-pc-windows-msvc");
         pe = 1;
     }
     // The assembler: the compiler's own (`grail asm`, compiler/asm_x86.grl) for a Linux x86-64
@@ -1940,7 +1968,19 @@ fn compile_mode<a, b, d, e, g, k>(
         say("grail: assembling failed (needs clang)");
         return 1;
     }
-    if release != 0 {
+    if (release != 0) && (pe != 0) {
+        mut bitcode := u8[][tool("GRAIL_ASSEMBLER", "clang"), copy("--target=aarch64-pc-windows-msvc"), copy("-O2"), copy("-c")];
+        if !lto_off {
+            bitcode.push(copy("-flto=thin"));
+        }
+        bitcode.push(cat(asm, ".ll"));
+        bitcode.push(copy("-o"));
+        bitcode.push(copy(object));
+        if host::command(bitcode) != 0 {
+            say("grail: optimising the LLVM module failed (needs clang)");
+            return 1;
+        }
+    } else if release != 0 {
         for k in optimise.len() {
             mut step := u8[][];
             for w in optimise[k].len() {
@@ -1960,7 +2000,7 @@ fn compile_mode<a, b, d, e, g, k>(
         // A Windows x86-64 development build carries CodeView line tables unless told not to
         // (`--no-debug-info`), and /debug is what turns them into the PDB beside the image.
         lines := (release == 0) && ((flags / 131072) % 2 == 0) && eq(target, "windows-x86_64");
-        return windows_link(asm, output, object, entry, debug | lines.u64());
+        return windows_link(asm, output, object, entry, debug | lines.u64(), eq(target, "windows-aarch64"), release);
     }
     if macho != 0 {
         mut link := u8[][
@@ -11050,7 +11090,7 @@ fn help() {
     say("grail - the Grail compiler and project tool\n");
     say("usage:");
     say(
-        "  grail build [FILE.grl] [-o OUT] [--target x86_64|aarch64|riscv64|macos-x86_64|macos-aarch64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
+        "  grail build [FILE.grl] [-o OUT] [--target x86_64|aarch64|riscv64|windows-x86_64|windows-aarch64|macos-x86_64|macos-aarch64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
     );
     say("  grail check [FILE.grl]            type-check without building");
     say("  grail check --report inputs[:FUNCTION]   trace host inputs from the entry or a named function");

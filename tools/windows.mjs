@@ -204,6 +204,7 @@ export function link(objects, executable, { entry = 'grail_entry', subsystem = '
     // A CodeView object (grail --debug) links with /DEBUG into a PDB next to the image.
     ...(pdb ? ['/debug', `/pdb:${pdb}`] : []),
     `/machine:${machine}`,
+    '/timestamp:0',
     `/entry:${entry}`,
     `/subsystem:${subsystem}`,
     // A Grail program is as deeply recursive as its data (the compiler is the extreme case), and
@@ -227,6 +228,7 @@ export function compileProgram(compiler, inputs, directory, {
   runtime = join(root, 'compiler/runtime.grl'),
   osRuntime = join(root, 'compiler/os-windows.grl'),
   shims = [],
+  extra = [], overflow = 'checked', interfaces = null, backend = process.env.GRAIL_BACKEND ?? 'native',
   debug = false,
   // The default build's CodeView line tables become a PDB too when asked (`grail build` links them
   // with /debug unless --no-debug-info); a plain object is linked without one, as before.
@@ -239,7 +241,12 @@ export function compileProgram(compiler, inputs, directory, {
   const object = join(directory, `${name}.obj`);
   const executable = join(directory, `${name}.exe`);
   const files = [...inputs.map(p => resolve(root, p)), resolve(root, runtime), resolve(root, osRuntime)];
-  command([compiler, ...(debug ? ['--debug'] : []), '--target', target, assembly, ...files]);
+  command([compiler, ...(interfaces ? ['--interface', interfaces] : []), ...(backend === 'llvm' ? ['--backend=llvm'] : []),
+    ...extra, ...(debug ? ['--debug'] : []), '--target', target, `--overflow=${overflow}`, assembly, ...files]);
+  if (backend === 'llvm') {
+    const lifted = `${object}.ll.obj`;
+    command(['clang', `--target=${spec.triple}`, '-O2', '-flto=thin', '-c', `${assembly}.ll`, '-o', lifted]);
+  }
   assemble(assembly, object, target);
   // A C-ABI shim (for example the in-process COM object) is assembled for the same target.
   const shimObjects = shims.map((shim, i) => {
@@ -250,7 +257,7 @@ export function compileProgram(compiler, inputs, directory, {
   const library = writeImportLibrary(join(directory, 'lib'), spec.machine,
     programImports(readFileSync(assembly, 'utf8')));
   const pdb = debug || wantPdb ? join(directory, `${name}.pdb`) : null;
-  link([object, ...shimObjects, library], executable, { machine: spec.linkMachine, pdb });
+  link([object, ...(backend === 'llvm' ? [`${object}.ll.obj`] : []), ...shimObjects, library], executable, { machine: spec.linkMachine, pdb });
   return { assembly, object, executable, library, shimObjects, pdb };
 }
 
@@ -411,7 +418,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const [mode, ...rest] = process.argv.slice(2);
   if (mode === 'compiler') {
     // The compiler as a PE image: what `windows.mjs selfhost` and the native CI job start from.
-    console.log(buildWindowsCompiler(buildCompiler()).executable);
+    const at = process.argv.indexOf('--target');
+    const target = at < 0 ? windowsTarget : process.argv[at + 1];
+    console.log(buildWindowsCompiler(buildCompiler(), { target, directory: join(workDirectory, target, 'compiler') }).executable);
   } else if (mode === 'implib') {
     console.log(writeImportLibrary(rest[0]));
   } else if (mode === 'build') {
@@ -437,7 +446,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } else if (mode === 'selfhost') {
     const at = rest.indexOf('--existing');
     const existing = at === -1 ? null : rest[at + 1];
-    const result = selfhost({ full: rest.includes('--full'), existing });
+    const cpu = rest.indexOf('--target');
+    const target = cpu === -1 ? windowsTarget : rest[cpu + 1];
+    const result = selfhost({ full: rest.includes('--full'), existing, target });
     console.log(result.built.executable);
   } else {
     usage();
