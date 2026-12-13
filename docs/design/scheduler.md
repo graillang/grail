@@ -201,7 +201,12 @@ the first worker to run the task creates the stack (`rt_worker_run` calls `rt_os
 mappings, and only the tasks that actually run hold a stack.
 
 On Linux and macOS a stack is an 8 MiB anonymous mapping whose lowest page is `mprotect`ed
-`PROT_NONE`:
+`PROT_NONE`. Linux reads `AT_PAGESZ` at executable startup (4, 16 or 64 KiB);
+this also sets dedicated-thread rounding, the recycling boundary and the fault
+range. Linux library code without ELF startup uses a 64 KiB guard. Darwin
+reserves 16 KiB for the guard. Verify shallow task reuse and deep task and
+thread overflows on each claimed page size; 4 KiB results alone do not qualify
+a larger-page kernel.
 
 - `mmap` (through `raw_map`) is lazy, so the kernel commits pages as the task touches them and a
   task that uses 20 KiB costs five pages of physical memory;

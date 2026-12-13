@@ -319,7 +319,30 @@ fn rt_spawn_wait(paths: u64, argv: u64, envp: u64) -> u64 {
 // fault handler: the main thread takes it, and an alternate stack to run it on, before any user code
 // can run out of stack. A program that spawns a task installs the same pair on each worker when the
 // worker starts (rt_os_sched_prepare).
+// The ELF entry stub saves the original envp, followed by a null and
+// the kernel auxiliary vector. Read AT_PAGESZ before starting workers.
+fn rt_os_page_init() -> u64 {
+    mut p := raw_load(raw_state() + 16);
+    while raw_load(p) != 0 {
+        p += 8;
+    }
+    p += 8;
+    while raw_load(p) != 0 {
+        if raw_load(p) == 6 {
+            page := raw_load(p + 8);
+            if (page == 4096) | (page == 16384) | (page == 65536) {
+                raw_store(raw_state() + 2712, page);
+                return 0;
+            }
+            break;
+        }
+        p += 16;
+    }
+    rt_abort();
+    return 0;
+}
 fn rt_os_init() -> u64 {
+    rt_os_page_init();
     rt_os_stack_guard_install_main();
     rt_parent_watch();
     return 0;
@@ -742,13 +765,8 @@ fn rt_os_stack_reserve() -> u64 {
     if rt_error(stack) {
         rt_abort();
     }
-    // The range is reserved PROT_NONE, then only the usable part is made writable: the low page
-    // stays PROT_NONE as the guard, and the kernel commits the writable pages on first touch (no
-    // page of a task stack is backed until the task uses it).
-    if rt_error(rt_syscall(10, stack, size, 0)) {
-        rt_abort();
-    }
-    if rt_error(rt_syscall(10, stack + 4096, size - 4096, 3)) {
+    // raw_map returns a lazy writable mapping. Protect just the guard.
+    if rt_error(rt_syscall(10, stack, rt_os_stack_guard(), 0)) {
         rt_abort();
     }
     return stack;
@@ -772,7 +790,8 @@ fn rt_os_stack_give(stack: u64) -> u64 {
     if (w != 0) && (raw_load(w + 64) < 32) {
         // Return lower stack pages to the kernel (MADV_DONTNEED = 4) while leaving the guard page
         // untouched and the top 64 KiB hot so shallow tasks incur no extra page faults.
-        rt_syscall(28, stack + 4096, size - 4096 - 65536, 4);
+        guard := rt_os_stack_guard();
+        rt_syscall(28, stack + guard, size - guard - 65536, 4);
         raw_store(stack + size - 8, raw_load(w + 56));
         raw_store(w + 56, stack);
         raw_store(w + 64, raw_load(w + 64) + 1);
@@ -801,10 +820,10 @@ fn rt_os_stack_guard_hit(addr: u64) -> u64 {
     }
     base := raw_load(t + 8);
     size := raw_load(t + 16);
-    if size <= 4096 {
+    if size <= rt_os_stack_guard() {
         return 0;
     }
-    return (base <= addr) && (addr < base + 4096);
+    return (base <= addr) && (addr < base + rt_os_stack_guard());
 }
 // Runs on the alternate stack: the faulting stack has no room for a frame. si_addr is the fourth
 // member of the Linux siginfo_t union (offset 16 on every ELF target).
@@ -854,7 +873,7 @@ fn rt_os_main_stack_hit(addr: u64, sp: u64) -> u64 {
     if sp <= window {
         return 0;
     }
-    return (sp - window <= addr) && (addr < sp + 4096);
+    return (sp - window <= addr) && (addr < sp + rt_os_stack_guard());
 }
 // The interrupted stack pointer and instruction pointer, out of the ucontext_t the kernel passes as
 // the handler's third argument, in the ucontext_t's own layout per target:
@@ -1023,7 +1042,13 @@ fn rt_os_thread_join(handle: u64) -> u64 {
     return 0;
 }
 fn rt_os_stack_guard() -> u64 {
-    return 4096;
+    page := raw_load(raw_state() + 2712);
+    if page == 0 {
+        // A library does not own ELF startup. Reserve a guard aligned to
+        // all supported page sizes without consulting the host environment.
+        return 65536;
+    }
+    return page;
 }
 fn rt_os_clone_stack() -> u64 {
     return 1;
@@ -1035,7 +1060,7 @@ fn rt_os_body_new(rec: u64, size: u64) -> u64 {
     if rt_error(stack) {
         return 1;
     }
-    if rt_error(rt_syscall(10, stack, 4096, 0)) {
+    if rt_error(rt_syscall(10, stack, rt_os_stack_guard(), 0)) {
         rt_syscall(11, stack, size, 0);
         return 1;
     }

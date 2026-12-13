@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Linux stacks:** guard protection, recycling and overflow detection now use the kernel page size on 4, 16 and 64 KiB systems.
+
 - **Darwin threads:** scheduler workers and dedicated threads now use pthreads, with per-thread Grail state and guarded task and thread stacks.
 
 - **macOS links:** `grail build` requires a macOS SDK (`GRAIL_SDK` or `SDKROOT`) and no longer invents providers for unresolved symbols.

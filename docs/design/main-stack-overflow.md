@@ -74,7 +74,7 @@ record sits in the bottom 64 bytes of that mapping; the handler's frames grow do
   business);
 - the thread is not running a green task (`rt_current() == 0`): a task's overflow is its guard page's
   job, and a second opinion by distance there would only add a way to be wrong;
-- the fault address lies in `[sp - 65536, sp + 4096)`, where `sp` is the interrupted stack pointer
+- the fault address lies in `[sp - 65536, sp + page_size)`, where `sp` is the interrupted stack pointer
   read out of the `ucontext` the kernel passes as the handler's third argument.
 
 The window is 64 KiB below because it has to hold a *frame*, not a page: an ordinary push faults a
