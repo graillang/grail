@@ -285,6 +285,8 @@ test leaves everything for the next arm. What happens once an arm is chosen depe
   That means `_` cannot handle a value that must be handled. If `_` could reach a result's failure
   or a linear value, the arm is refused (E6200/E6202). Give each failure member its own arm, or call
   `.ignore()` first. A `_` that can reach only successes or droppable variants consumes the value.
+- A temporary scrutinee (`match make()`) lasts only through selecting the arm and taking its
+  bindings. Whatever the arm does not bind drops before its body runs.
 - A missed `if let` or `let .. else` leaves the value with its owner as well. When the variants
   left after the miss hold nothing that must be handled, as `None` after `Some(..)`, the miss
   discharges the value.

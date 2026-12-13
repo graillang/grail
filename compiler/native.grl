@@ -76589,7 +76589,8 @@ fn enum_or_arm<a, b>(
     sslot: u64,
     sty: u64,
     binder: &b [u8],
-    refmode: u64
+    refmode: u64,
+    temp: bool
 ) -> u64 {
     body := label(&mut c);
     next := label(&mut c);
@@ -76624,8 +76625,8 @@ fn enum_or_arm<a, b>(
     if eat(&mut c, "if") {
         before.* = arm_guard(&mut c, next, &before);
     }
-    // The arm consumes the value: dropped now when none of its variants holds an obligation, else
-    // held until the arm ends, where the release check still applies.
+    // The arm consumes the value. A temporary scrutinee whose variants hold no obligation drops
+    // before the body; a named one is held until the arm ends, where the release check applies.
     if (byref == 0) && !typed && !taken {
         mut owes := false;
         for i in alts.len() {
@@ -76633,7 +76634,7 @@ fn enum_or_arm<a, b>(
                 owes = true;
             }
         }
-        if owes {
+        if owes || !temp {
             move_value(&mut c, val(xt, xty));
         } else {
             consume_now(&mut c, xt, xty);
@@ -76717,6 +76718,12 @@ fn match_statement<a>(c: &a mut C) {
     // here on every path, not only on the first arm that moves it.
     if (byref == 0) && (c.raw == 0) {
         materialise(&mut c, xt, x.ty);
+    }
+    // A temporary scrutinee (`match make()`) lives through selection and binding only.
+    mut temp := false;
+    if (byref == 0) && (c.raw == 0) && !is_local_slot(&mut c, xt) {
+        sr := resource(&mut c, xt);
+        temp = (sr != 0) && (c.resources[sr - 1].base == 0);
     }
     // A by-value scrutinee that holds a loan, such as the optional reference of `match m.get(&k)`, ends
     // its loan in each arm once no payload reference is live, like a `match &s` scrutinee: the
@@ -76818,8 +76825,12 @@ fn match_statement<a>(c: &a mut C) {
             }
             mark := c.locals.len();
             payloads := c.resources.len();
-            if consume {
+            // A temporary scrutinee lasts through selection only: what `_` leaves drops before
+            // the body. A named one that `_` may consume moves here and drops as the arm ends.
+            if temp && (consume || (obligation(&mut c, x.ty) == 0)) {
                 consume_now(&mut c, xt, x.ty);
+            } else if consume {
+                move_value(&mut c, val(xt, x.ty));
             }
             expect(&mut c, "=>");
             if byref != 0 || borrowed {
@@ -76867,7 +76878,7 @@ fn match_statement<a>(c: &a mut C) {
                     fail(&mut c, "a name bound in every alternative of a `|` arm needs payloads of one type");
                 }
             }
-            alt_next := enum_or_arm(&mut c, &alts, &mut seen, &mut hit, &mut before, tag, typed, d, xt, x.ty, byref, borrowed, sslot, sty, &or_binder, refmode);
+            alt_next := enum_or_arm(&mut c, &alts, &mut seen, &mut hit, &mut before, tag, typed, d, xt, x.ty, byref, borrowed, sslot, sty, &or_binder, refmode, temp);
             if c.terminated == 0 {
                 edge := ownership::snapshot(&c.check);
                 if have != 0 {
@@ -76944,10 +76955,10 @@ fn match_statement<a>(c: &a mut C) {
             if eat(&mut c, "if") {
                 before = arm_guard(&mut c, next, &before);
             }
-            // The arm consumes the value. Its payload holds no obligation, so it is dropped now;
-            // otherwise it is held until the arm ends, where the release check still applies.
+            // The arm consumes the value: a temporary whose payload holds no obligation drops
+            // before the body; otherwise it is held until the arm ends (release check there).
             if byref == 0 {
-                if obligation(&mut c, pty) == 0 {
+                if temp && (obligation(&mut c, pty) == 0) {
                     consume_now(&mut c, xt, x.ty);
                 } else {
                     move_value(&mut c, val(xt, x.ty));
@@ -77074,6 +77085,12 @@ fn match_statement<a>(c: &a mut C) {
                 expect(&mut c, "if");
                 before = arm_guard(&mut c, next, &before);
             }
+            // A temporary with nothing left to bind drops before the body.
+            dropped := temp && ((b.len() == 0) || copied) && (obligation(&mut c, pty) == 0);
+            if dropped {
+                consume_now(&mut c, xt, x.ty);
+            }
+            if !dropped {
             move_out(&mut c, val(xt, x.ty));
             payload := payload_load(&mut c, xt, x.ty, pty);
             own(&mut c, payload, pty);
@@ -77086,6 +77103,7 @@ fn match_statement<a>(c: &a mut C) {
             free_enum_shell(&mut c, xt, x.ty);
             if (b.len() != 0) && !copied {
                 bind(&mut c, b, pty, payload, 0);
+            }
             }
         }
         if guarded && binds && (byref != 0) {

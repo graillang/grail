@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Match temporaries:** a temporary scrutinee such as `match make()` drops what the chosen arm does not bind before the arm body runs, not after it.
+
 - **Fixed:** a mutable float literal binding (`mut t := 1.0`) whose type an assignment inside a branch, loop, match or closure body later fixed as `f32` read 0 on the path that skipped that assignment. An f-string hole that borrowed a call result (`f"{g(&one())}"`) crashed the compiler.
 
 - **Checking interpreter: data races.** `grail run --check` reports a data race between threads - two accesses to one word, at least one a write, that no thread start, join, futex, eventfd or atomic orders - with both accesses. It found one in `Arc::drop` (`lib/rc.grl`), which reads and writes its count-cell word with plain accesses.
