@@ -1,0 +1,385 @@
+name: nightly
+
+# Everything too long to gate each push to main: the tier-2 lanes (Linux AArch64 and RISC-V 64
+# under qemu, Intel macOS) and the whole native corpus on Windows ARM64 and macOS, of which
+# ci.yml runs a fixed sample. It runs once a day and on demand, in its own concurrency group, so
+# it never holds main's (docs/tooling/cross-platform-ci.md).
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+# `apt-get update || true`: a third-party list in the runner image (packages.microsoft.com) can
+# fail to refresh; the Ubuntu lists every install below uses still update.
+jobs:
+  # Cross-build lane: one x86-64 host builds and packages AArch64 and RISC-V64,
+  # executes both under qemu-user, and verifies the artifact architecture.
+  # The suite runs the cross-built compiler itself under qemu for every case, which took 4h47m on
+  # AArch64 and ran into GitHub's six-hour job limit on RISC-V64 as one job. Each platform's cases
+  # are split across shard jobs (GRAIL_TEST_SHARD, read by test-native.mjs); shard 1 also packages
+  # and uploads the platform's artifact.
+  linux-cross:
+    timeout-minutes: 240
+    name: linux cross ${{ matrix.platform }} (shard ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-aarch64
+            qemu: qemu-aarch64-static
+            shard: 1/3
+          - platform: linux-aarch64
+            qemu: qemu-aarch64-static
+            shard: 2/3
+          - platform: linux-aarch64
+            qemu: qemu-aarch64-static
+            shard: 3/3
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 1/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 2/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 3/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 4/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 5/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 6/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 7/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 8/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 9/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 10/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 11/12
+          - platform: linux-riscv64
+            qemu: qemu-riscv64-static
+            shard: 12/12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install clang, LLD and qemu-user
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y clang lld llvm qemu-user-static
+          ${{ matrix.qemu }} --version
+      - name: Build the host compiler once
+        run: bun tools/ci.mjs build --platform linux-x86_64
+      - name: RV64 C ABI, ThinLTO and mismatched-provider controls
+        if: matrix.platform == 'linux-riscv64' && startsWith(matrix.shard, '1/')
+        run: GRAIL=$(bun tools/native.mjs build) python3 tools/test-rv64.py
+      - name: Build and cross-test this shard
+        env:
+          # The emulated compiler compiles the compiler under qemu: well past the 40-minute default.
+          GRAIL_COMMAND_TIMEOUT: '7200'
+          GRAIL_TEST_SHARD: ${{ matrix.shard }}
+        run: |
+          bun tools/ci.mjs build --platform ${{ matrix.platform }}
+          bun tools/ci.mjs test --platform ${{ matrix.platform }}
+      - name: Package
+        if: startsWith(matrix.shard, '1/')
+        run: bun tools/ci.mjs package --platform ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        if: startsWith(matrix.shard, '1/')
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  # Windows x86-64: a real PE/COFF cross lane. It builds the compiler as a PE image
+  # and runs static object/image checks. The Windows runtime is not implemented, so
+  # this job never executes the image and publishes a build-only artifact.
+
+  # ---- native toolchains ---------------------------------------------------------------------
+  # One Linux job cross-builds the compiler for the two operating systems whose own binaries this
+  # workflow then exercises: grail.exe (PE/COFF) and the Mach-O grail. tools/windows.mjs and
+  # tools/native.mjs are the same entry points a developer runs locally.
+  native-toolchains:
+    timeout-minutes: 60
+    name: cross-built native compilers
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install clang, LLD and LLVM inspection tools
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y clang lld llvm
+          # Ubuntu ships the Mach-O linker only under its versioned name.
+          command -v ld64.lld || sudo ln -s "$(ls /usr/bin/ld64.lld-* /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null | sort -V | tail -1)" /usr/local/bin/ld64.lld
+          ld64.lld --version
+      - name: Build grail.exe and the Mach-O grail
+        run: |
+          mkdir -p native
+          for cpu in x86_64 aarch64; do
+            cp "$(bun tools/windows.mjs compiler --target windows-$cpu)" native/grail-$cpu.exe
+          done
+          bun -e 'import {buildCompiler,compileOnly,assembleObject,targetCompilerInputs} from "./tools/native.mjs";
+            const target="macos-aarch64", s=compileOnly(buildCompiler(),targetCompilerInputs(),".work/mac",{target});
+            assembleObject(s,"native/grail-macos-aarch64.o",target)'
+          file native/*.exe native/grail-macos-aarch64.o
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-compilers
+          path: native/
+          if-no-files-found: error
+
+  windows-native:
+    timeout-minutes: 90
+    name: windows-${{ matrix.cpu }} native (${{ matrix.part }}/${{ matrix.parts }}, sample ${{ matrix.sample }})
+    needs: native-toolchains
+    strategy:
+      fail-fast: false
+      matrix:
+        # The whole corpus on both CPUs.
+        include:
+          - { cpu: x86_64, runner: windows-latest, part: 1, parts: 4, sample: '1/1' }
+          - { cpu: x86_64, runner: windows-latest, part: 2, parts: 4, sample: '1/1' }
+          - { cpu: x86_64, runner: windows-latest, part: 3, parts: 4, sample: '1/1' }
+          - { cpu: x86_64, runner: windows-latest, part: 4, parts: 4, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 1, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 2, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 3, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 4, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 5, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 6, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 7, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 8, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 9, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 10, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 11, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 12, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 13, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 14, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 15, parts: 16, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 16, parts: 16, sample: '1/1' }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-compilers
+          path: native
+      - name: LLVM toolchain (clang, lld-link, llvm-ar)
+        run: |
+          if command -v clang >/dev/null 2>&1; then
+            echo "LLVM found on PATH"
+          else
+            choco install llvm -y --no-progress
+            echo "C:/Program Files/LLVM/bin" >> "$GITHUB_PATH"
+          fi
+          clang --version | head -1
+          lld-link --version | head -1
+          llvm-ar --version | head -1
+      - name: The native compiler builds and runs book examples
+        if: matrix.part == 1
+        run: |
+          mkdir -p out
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} book/examples/hello.grl -o out/hello.exe
+          ./out/hello.exe > out/hello.txt
+          grep -qx "Hello, world!" out/hello.txt
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} book/examples/numbers.grl -o out/numbers.exe
+          ./out/numbers.exe > out/numbers.txt
+          grep -qx "42" out/numbers.txt
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} book/examples/arguments.grl -o out/arguments.exe
+          ./out/arguments.exe alpha > out/arguments.txt
+          grep -qx "5" out/arguments.txt
+      - name: The native compiler builds and runs corpus cases
+        if: matrix.part == 1
+        run: |
+          set -x
+          # record_pointers links `lib "shim.o"`: the C shim tools/test-ffi.mjs builds elsewhere.
+          clang --target=${{ matrix.cpu }}-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -c tests/ffi/shim.c -o tests/ffi/shim.o
+          cp tests/ffi/shim.o shim.o
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} tests/concurrency/scope_tasks.grl -o out/tasks.exe
+          ./out/tasks.exe > out/tasks.txt
+          printf '42\n9\n' > out/tasks.expected
+          diff out/tasks.txt out/tasks.expected
+          ./native/grail-${{ matrix.cpu }}.exe build --target windows-${{ matrix.cpu }} tests/ffi/record_pointers.grl -o out/ffi.exe
+          ./out/ffi.exe > out/ffi.txt
+          head -1 out/ffi.txt | grep -qx "13"
+      - name: C ABI fixtures against clang (records by value, HFAs, register exhaustion)
+        if: matrix.part == 1
+        env:
+          GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-${{ matrix.cpu }}.exe
+        run: bun tools/test-ffi-host.mjs windows-${{ matrix.cpu }}
+      - name: Native safety and output corpus
+        env:
+          # A compile that hangs fails its case after 10 minutes instead of stalling the stripe.
+          GRAIL_COMMAND_TIMEOUT: '600'
+          GRAIL_TEST_SLOWEST: '25'
+          GRAIL_TEST_SHARD: ${{ matrix.part }}/${{ matrix.parts }}
+          GRAIL_TEST_SAMPLE: ${{ matrix.sample }}
+          GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-${{ matrix.cpu }}.exe
+        # Four runner cores on both CPUs.
+        run: bun tools/test-native.mjs windows-${{ matrix.cpu }} --jobs 4
+      - name: ARM64 ThinLTO output
+        if: matrix.cpu == 'aarch64' && matrix.part == 1
+        run: |
+          ./native/grail-aarch64.exe build --target windows-aarch64 --release book/examples/numbers.grl -o out/optimized.exe
+          ./out/optimized.exe | grep -qx '42'
+      - name: Self-compile, then run the compiler it produced
+        if: matrix.part == 1
+        env:
+          # No Wine: the compiler binary runs directly on this host.
+          GRAIL_WINE: ''
+        run: bun tools/windows.mjs selfhost --target windows-${{ matrix.cpu }} --existing native/grail-${{ matrix.cpu }}.exe --full
+      - uses: actions/upload-artifact@v4
+        if: matrix.part == 1
+        with:
+          name: windows-${{ matrix.cpu }}-output
+          path: out/
+          if-no-files-found: error
+
+  # macOS arm64, natively, on Apple hardware: same shape as the Windows lane, with the SDK the
+  # runner already has. GRAIL_LINKER=ld uses Apple's own ld64, which is what a macOS user has;
+  # LLVM's ld64.lld works too and is the default.
+
+  # macOS arm64, natively, on Apple hardware: same shape as the Windows lane, with the SDK the
+  # runner already has. GRAIL_LINKER=ld uses Apple's own ld64, which is what a macOS user has;
+  # LLVM's ld64.lld works too and is the default.
+  macos-native:
+    timeout-minutes: 90
+    name: macos-aarch64 native (${{ matrix.part }}/8, sample 1/1)
+    needs: native-toolchains
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The whole corpus in eight parts.
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-compilers
+          path: native
+      - name: SDK and toolchain
+        run: |
+          xcode-select -p
+          echo "GRAIL_SDK=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          clang --version | head -1
+          ld -v 2>&1 | head -1
+      - name: Link the native compiler
+        run: |
+          clang native/grail-macos-aarch64.o -o native/grail-macos-aarch64
+          mkdir -p out
+      - name: The native compiler builds and runs book examples
+        if: matrix.part == 1
+        env:
+          GRAIL_LINKER: ld
+        run: |
+          set -x
+          ./native/grail-macos-aarch64 build --target macos-aarch64 book/examples/hello.grl -o out/hello
+          ./out/hello > out/hello.txt
+          grep -qx "Hello, world!" out/hello.txt
+          ./native/grail-macos-aarch64 build --target macos-aarch64 book/examples/numbers.grl -o out/numbers
+          ./out/numbers > out/numbers.txt
+          grep -qx "42" out/numbers.txt
+          ./native/grail-macos-aarch64 build --target macos-aarch64 book/examples/floats.grl -o out/floats
+          ./out/floats | head -1 | grep -qx "0.30000000000000004"
+      - name: The native compiler builds and runs corpus cases
+        if: matrix.part == 1
+        env:
+          GRAIL_LINKER: ld
+        run: |
+          for e in records vectors enums closures; do
+            ./native/grail-macos-aarch64 build --target macos-aarch64 book/examples/$e.grl -o out/$e
+            ./out/$e > out/$e.txt
+            python3 -c "import json,sys; d=json.load(open('book/book.json'))['examples']; want=[x['output'] for x in d if x['id']==sys.argv[1]][0]; got=open('out/'+sys.argv[1]+'.txt').read(); sys.exit(0 if got==want else print(sys.argv[1], 'differs', repr(got[:200])) or 1)" $e
+          done
+      - name: C ABI fixtures against Apple clang (records by value, HFAs, register exhaustion)
+        if: matrix.part == 1
+        env:
+          GRAIL_LINKER: ld
+          GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-macos-aarch64
+        run: bun tools/test-ffi-host.mjs macos-aarch64
+      - name: Native safety and output corpus
+        env:
+          GRAIL_LINKER: ld
+          GRAIL_COMMAND_TIMEOUT: '600'
+          GRAIL_TEST_SLOWEST: '25'
+          GRAIL_TEST_SHARD: ${{ matrix.part }}/8
+          GRAIL_TEST_SAMPLE: '1/1'
+          GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-macos-aarch64
+        # macos-15 runners have three cores.
+        run: bun tools/test-native.mjs macos-aarch64 --jobs 3
+      - name: Self-compile
+        if: matrix.part == 1
+        env:
+          GRAIL_LINKER: ld
+        run: |
+          ./native/grail-macos-aarch64 --module-root lib --target macos-aarch64 out/stage2.s \
+            compiler/native.grl compiler/lexer.grl compiler/ownership.grl compiler/machine.grl \
+            compiler/optimize.grl compiler/llvm.grl compiler/ir.grl compiler/fncache.grl compiler/jobs.grl \
+            compiler/asm_x86.grl compiler/asm_a64.grl compiler/asm_rv64.grl compiler/elf.grl compiler/coff.grl \
+            compiler/macho.grl compiler/fmt.grl compiler/explain.grl compiler/bindgen.grl compiler/pkg.grl \
+            compiler/docgen.grl compiler/verify.grl compiler/interp.grl compiler/validate.grl compiler/cli.grl compiler/runtime.grl compiler/darwin.grl
+          test -s out/stage2.s
+      - uses: actions/upload-artifact@v4
+        if: matrix.part == 1
+        with:
+          name: macos-native-output
+          path: out/
+          if-no-files-found: error
+
+  # macos-aarch64 is a native lane above; macos-x86_64 stays here as the signing dry-run lane.
+
+  # macos-aarch64 is a native lane above; macos-x86_64 stays here as the signing dry-run lane.
+  macos:
+    timeout-minutes: 30
+    name: macos ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Detect SDK/toolchain and report the backend blocker
+        run: |
+          bun tools/ci.mjs detect --platform ${{ matrix.platform }}
+          bun tools/ci.mjs build --platform ${{ matrix.platform }} --allow-blocked
+      - name: Signing/notarization dry-run plan
+        run: bun tools/ci.mjs sign --platform ${{ matrix.platform }} --artifact grail-placeholder.tar.gz --tree unpacked

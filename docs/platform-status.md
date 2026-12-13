@@ -131,7 +131,7 @@ bun tools/test-native.mjs macos-x86_64 --jobs 2
 ```
 
 Do not count Rosetta or a signature check as this pass. RV64 tier 2 runs the sharded
-`linux-cross` corpus on QEMU; run `GRAIL=$(bun tools/native.mjs build) python3 tools/test-rv64.py`
+`linux-cross` corpus on QEMU in the nightly workflow; run `GRAIL=$(bun tools/native.mjs build) python3 tools/test-rv64.py`
 for the positive and negative mixed-C ABI controls.
 
 ## Runtime ABI

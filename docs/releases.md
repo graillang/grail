@@ -87,9 +87,9 @@ Every Linux toolchain archive installs with its bundled `install.sh`:
 | Native compiler test suite on AArch64 | release workflow `linux-native` job on `ubuntu-24.04-arm` |
 | RISC-V 64 qemu smoke run + compile-only ELF check | release workflow `linux-riscv64` job |
 | Windows COFF/PE static checks | release workflow `windows-images` matrix |
-| Native corpus with the shipped Windows compilers | release workflow `windows-qualify` (x64 and ARM64, two parts each) |
+| Native corpus with the shipped Windows compilers | release workflow `windows-qualify` (x64 in four parts, ARM64 in sixteen) |
 | Mach-O static checks; Apple silicon link, signature and package run | release workflow `macos-objects` and `macos-link` |
-| Native corpus with the shipped Apple silicon compiler | release workflow `macos-qualify` (four parts) |
+| Native corpus with the shipped Apple silicon compiler | release workflow `macos-qualify` (eight parts) |
 | Full qemu suites, Wine execution, ABI, LLVM, self-host, LSP, DWARF | the regular `.github/workflows/ci.yml` lanes, not duplicated in the release lane |
 
 ## Local dry run

@@ -109,7 +109,7 @@ jobs:
         run: bun tools/test-sanitize.mjs
 
   sanitize-grail:
-    timeout-minutes: 60
+    timeout-minutes: 45
     name: "sanitizers: Grail code (checking interpreter corpus)"
     runs-on: ubuntu-24.04
     steps:
@@ -129,7 +129,7 @@ jobs:
   # `grail run --check`, and the three must print the same output and exit the same way. Four
   # shards keep each job inside a hosted runner's hour.
   differential:
-    timeout-minutes: 60
+    timeout-minutes: 45
     name: "differential: native dev, LLVM release and run --check (shard ${{ matrix.shard }})"
     runs-on: ubuntu-24.04
     strategy:
@@ -151,9 +151,13 @@ jobs:
   # LLVM backend: the native execution suite with every program lowered through
   # compiler/llvm.grl and clang -O2 (docs/design/llvm-backend.md).
   llvm:
-    timeout-minutes: 120
-    name: LLVM backend native suite
+    timeout-minutes: 45
+    name: LLVM backend native suite (${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -166,13 +170,13 @@ jobs:
       - name: Native suite through --backend=llvm
         run: |
           export GRAIL_COMPILER="$(bun tools/native.mjs build | tail -1)"
-          # Four runner cores: one process took two hours and ran into the job's limit.
-          GRAIL_BACKEND=llvm GRAIL_TEST_SLOWEST=25 bun tools/test-native.mjs x86_64 --jobs 4
+          # Three shards of four processes: one process took two hours.
+          GRAIL_BACKEND=llvm GRAIL_TEST_SHARD=${{ matrix.shard }}/3 GRAIL_TEST_SLOWEST=25 bun tools/test-native.mjs x86_64 --jobs 4
 
   # The compiler compiles itself twice with identical output (a change the seed accepts but the
   # new compiler rejects in its own source fails here, not at the next bootstrap update).
   selfhost:
-    timeout-minutes: 60
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -207,7 +211,7 @@ jobs:
   # Check removal (docs/design/check-removal.md): --verify-facts and the validator accept the same
   # removals in every bench program. Compiles only.
   check-removal:
-    timeout-minutes: 60
+    timeout-minutes: 45
     name: check-removal validator agreement
     runs-on: ubuntu-24.04
     steps:
@@ -244,7 +248,7 @@ jobs:
   # Loans and optimizer facts (docs/design/edge-loans.md): every accepted borrow shape behaves the
   # same unoptimised, optimised, with discharged facts re-checked, and through LLVM release.
   loan-facts:
-    timeout-minutes: 60
+    timeout-minutes: 45
     name: loan and optimizer fact agreement
     runs-on: ubuntu-24.04
     steps:
@@ -336,7 +340,7 @@ jobs:
   # manifest predates the tree still builds it, and preflight reports that as a note, not a
   # blocker (docs/releases.md).
   linux-native:
-    timeout-minutes: 120
+    timeout-minutes: 45
     name: linux native ${{ matrix.platform }}
     needs: preflight
     if: needs.preflight.outputs.ready == 'true'
@@ -359,6 +363,10 @@ jobs:
           sudo apt-get update || true
           sudo apt-get install -y clang lld llvm
       - name: Build, test and package
+        env:
+          # Four runner cores: one test process took 79 minutes on the AArch64 runner.
+          GRAIL_TEST_JOBS: '4'
+          GRAIL_TEST_SLOWEST: '25'
         run: |
           bun tools/ci.mjs build --platform ${{ matrix.platform }}
           bun tools/ci.mjs test --platform ${{ matrix.platform }}
@@ -369,93 +377,8 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # Cross-build lane: one x86-64 host builds and packages AArch64 and RISC-V64,
-  # executes both under qemu-user, and verifies the artifact architecture.
-  # The suite runs the cross-built compiler itself under qemu for every case, which took 4h47m on
-  # AArch64 and ran into GitHub's six-hour job limit on RISC-V64 as one job. Each platform's cases
-  # are split across shard jobs (GRAIL_TEST_SHARD, read by test-native.mjs); shard 1 also packages
-  # and uploads the platform's artifact.
-  linux-cross:
-    timeout-minutes: 330
-    name: linux cross ${{ matrix.platform }} (shard ${{ matrix.shard }})
-    needs: preflight
-    if: needs.preflight.outputs.ready == 'true'
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-aarch64
-            qemu: qemu-aarch64-static
-            shard: 1/3
-          - platform: linux-aarch64
-            qemu: qemu-aarch64-static
-            shard: 2/3
-          - platform: linux-aarch64
-            qemu: qemu-aarch64-static
-            shard: 3/3
-          - platform: linux-riscv64
-            qemu: qemu-riscv64-static
-            shard: 1/8
-          - platform: linux-riscv64
-            qemu: qemu-riscv64-static
-            shard: 2/8
-          - platform: linux-riscv64
-            qemu: qemu-riscv64-static
-            shard: 3/8
-          - platform: linux-riscv64
-            qemu: qemu-riscv64-static
-            shard: 4/8
-          - platform: linux-riscv64
-            qemu: qemu-riscv64-static
-            shard: 5/8
-          - platform: linux-riscv64
-            qemu: qemu-riscv64-static
-            shard: 6/8
-          - platform: linux-riscv64
-            qemu: qemu-riscv64-static
-            shard: 7/8
-          - platform: linux-riscv64
-            qemu: qemu-riscv64-static
-            shard: 8/8
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-      - name: Install clang, LLD and qemu-user
-        run: |
-          sudo apt-get update || true
-          sudo apt-get install -y clang lld llvm qemu-user-static
-          ${{ matrix.qemu }} --version
-      - name: Build the host compiler once
-        run: bun tools/ci.mjs build --platform linux-x86_64
-      - name: RV64 C ABI, ThinLTO and mismatched-provider controls
-        if: matrix.platform == 'linux-riscv64' && startsWith(matrix.shard, '1/')
-        run: GRAIL=$(bun tools/native.mjs build) python3 tools/test-rv64.py
-      - name: Build and cross-test this shard
-        env:
-          # The emulated compiler compiles the compiler under qemu: well past the 40-minute default.
-          GRAIL_COMMAND_TIMEOUT: '7200'
-          GRAIL_TEST_SHARD: ${{ matrix.shard }}
-        run: |
-          bun tools/ci.mjs build --platform ${{ matrix.platform }}
-          bun tools/ci.mjs test --platform ${{ matrix.platform }}
-      - name: Package
-        if: startsWith(matrix.shard, '1/')
-        run: bun tools/ci.mjs package --platform ${{ matrix.platform }}
-      - uses: actions/upload-artifact@v4
-        if: startsWith(matrix.shard, '1/')
-        with:
-          name: dist-${{ matrix.platform }}
-          path: dist/
-          if-no-files-found: error
-
-  # Windows x86-64: a real PE/COFF cross lane. It builds the compiler as a PE image
-  # and runs static object/image checks. The Windows runtime is not implemented, so
-  # this job never executes the image and publishes a build-only artifact.
   windows-cross:
-    timeout-minutes: 90
+    timeout-minutes: 45
     name: windows x86-64 cross (build-only, static)
     needs: preflight
     if: needs.preflight.outputs.ready == 'true'
@@ -489,7 +412,7 @@ jobs:
   # relocatable COFF/Mach-O objects with checksums and provenance; the archives
   # contain no executable and the job never runs a target binary.
   object-bundles:
-    timeout-minutes: 60
+    timeout-minutes: 45
     name: target object bundle ${{ matrix.platform }} (non-executable)
     needs: preflight
     if: needs.preflight.outputs.ready == 'true'
@@ -527,7 +450,7 @@ jobs:
 
   # macOS static checks: Mach-O objects and linked images, no execution.
   macos-static:
-    timeout-minutes: 60
+    timeout-minutes: 45
     name: macOS Mach-O static checks
     needs: preflight
     if: needs.preflight.outputs.ready == 'true'
@@ -649,7 +572,7 @@ jobs:
   # workflow then exercises: grail.exe (PE/COFF) and the Mach-O grail. tools/windows.mjs and
   # tools/native.mjs are the same entry points a developer runs locally.
   native-toolchains:
-    timeout-minutes: 60
+    timeout-minutes: 45
     name: cross-built native compilers
     runs-on: ubuntu-24.04
     steps:
@@ -681,22 +604,25 @@ jobs:
           if-no-files-found: error
 
   windows-native:
-    timeout-minutes: 150
-    name: windows-${{ matrix.cpu }} native (${{ matrix.part }}/${{ matrix.parts }})
+    timeout-minutes: 50
+    name: windows-${{ matrix.cpu }} native (${{ matrix.part }}/${{ matrix.parts }}, sample ${{ matrix.sample }})
     needs: native-toolchains
     strategy:
       fail-fast: false
       matrix:
-        # The corpus is split per CPU (GRAIL_TEST_SHARD) so each job ends well inside its limit: an
-        # x64 half takes about 75 minutes, the slower ARM64 runner takes quarters. The book
-        # examples, ThinLTO and the self-compile run in part 1.
+        # Main gates on the whole corpus for x64 and a fixed sixth of it on the slower ARM64 runner
+        # (each case's compile and clang assembly take about 35 s there); the nightly workflow runs
+        # all of ARM64. The book examples run in part 1; the x64 self-compile too.
         include:
-          - { cpu: x86_64, runner: windows-latest, part: 1, parts: 2 }
-          - { cpu: x86_64, runner: windows-latest, part: 2, parts: 2 }
-          - { cpu: aarch64, runner: windows-11-arm, part: 1, parts: 4 }
-          - { cpu: aarch64, runner: windows-11-arm, part: 2, parts: 4 }
-          - { cpu: aarch64, runner: windows-11-arm, part: 3, parts: 4 }
-          - { cpu: aarch64, runner: windows-11-arm, part: 4, parts: 4 }
+          - { cpu: x86_64, runner: windows-latest, part: 1, parts: 4, sample: '1/1' }
+          - { cpu: x86_64, runner: windows-latest, part: 2, parts: 4, sample: '1/1' }
+          - { cpu: x86_64, runner: windows-latest, part: 3, parts: 4, sample: '1/1' }
+          - { cpu: x86_64, runner: windows-latest, part: 4, parts: 4, sample: '1/1' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 1, parts: 5, sample: '1/6' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 2, parts: 5, sample: '1/6' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 3, parts: 5, sample: '1/6' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 4, parts: 5, sample: '1/6' }
+          - { cpu: aarch64, runner: windows-11-arm, part: 5, parts: 5, sample: '1/6' }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -753,21 +679,23 @@ jobs:
         env:
           GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-${{ matrix.cpu }}.exe
         run: bun tools/test-ffi-host.mjs windows-${{ matrix.cpu }}
-      - name: Full native safety and output corpus
+      - name: Native safety and output corpus
         env:
           # A compile that hangs fails its case after 10 minutes instead of stalling the stripe.
           GRAIL_COMMAND_TIMEOUT: '600'
           GRAIL_TEST_SLOWEST: '25'
           GRAIL_TEST_SHARD: ${{ matrix.part }}/${{ matrix.parts }}
+          GRAIL_TEST_SAMPLE: ${{ matrix.sample }}
           GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-${{ matrix.cpu }}.exe
-        run: bun tools/test-native.mjs windows-${{ matrix.cpu }} --jobs 2
+        # Four runner cores on both CPUs.
+        run: bun tools/test-native.mjs windows-${{ matrix.cpu }} --jobs 4
       - name: ARM64 ThinLTO output
         if: matrix.cpu == 'aarch64' && matrix.part == 1
         run: |
           ./native/grail-aarch64.exe build --target windows-aarch64 --release book/examples/numbers.grl -o out/optimized.exe
           ./out/optimized.exe | grep -qx '42'
       - name: Self-compile, then run the compiler it produced
-        if: matrix.part == 1
+        if: matrix.part == 1 && matrix.cpu == 'x86_64'
         env:
           # No Wine: the compiler binary runs directly on this host.
           GRAIL_WINE: ''
@@ -783,14 +711,15 @@ jobs:
   # runner already has. GRAIL_LINKER=ld uses Apple's own ld64, which is what a macOS user has;
   # LLVM's ld64.lld works too and is the default.
   macos-native:
-    timeout-minutes: 150
-    name: macos-aarch64 native (${{ matrix.part }}/4)
+    timeout-minutes: 50
+    name: macos-aarch64 native (${{ matrix.part }}/4, sample 1/2)
     needs: native-toolchains
     runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
-        # Four parts of the corpus (GRAIL_TEST_SHARD); the examples and self-compile run in part 1.
+        # A fixed half of the corpus in four parts (the nightly workflow runs all of it); the examples
+        # and self-compile run in part 1.
         part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
@@ -841,12 +770,13 @@ jobs:
           GRAIL_LINKER: ld
           GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-macos-aarch64
         run: bun tools/test-ffi-host.mjs macos-aarch64
-      - name: Full native safety and output corpus
+      - name: Native safety and output corpus
         env:
           GRAIL_LINKER: ld
           GRAIL_COMMAND_TIMEOUT: '600'
           GRAIL_TEST_SLOWEST: '25'
           GRAIL_TEST_SHARD: ${{ matrix.part }}/4
+          GRAIL_TEST_SAMPLE: '1/2'
           GRAIL_TEST_COMPILER: ${{ github.workspace }}/native/grail-macos-aarch64
         # macos-15 runners have three cores.
         run: bun tools/test-native.mjs macos-aarch64 --jobs 3
@@ -868,27 +798,4 @@ jobs:
           name: macos-native-output
           path: out/
           if-no-files-found: error
-
-  # macos-aarch64 is a native lane above; macos-x86_64 stays here as the signing dry-run lane.
-  macos:
-    timeout-minutes: 30
-    name: macos ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-x86_64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-      - name: Detect SDK/toolchain and report the backend blocker
-        run: |
-          bun tools/ci.mjs detect --platform ${{ matrix.platform }}
-          bun tools/ci.mjs build --platform ${{ matrix.platform }} --allow-blocked
-      - name: Signing/notarization dry-run plan
-        run: bun tools/ci.mjs sign --platform ${{ matrix.platform }} --artifact grail-placeholder.tar.gz --tree unpacked
 

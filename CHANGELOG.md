@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **CI:** a push to `main` is gated by a run that finishes in about an hour: the tier-1 native corpora run in parallel parts (Windows ARM64 and macOS on a fixed sample), and the qemu suites, Intel macOS and the whole ARM64 and macOS corpora move to a nightly workflow. `GRAIL_TEST_SAMPLE=i/k` selects a fixed sample of the corpus and `GRAIL_TEST_SLOWEST=N` reports the slowest cases.
+
 - **Formatting:** one pass of `grail fmt` is a fixed point when the last field of a record literal fits only without its trailing comma (a nested record literal, a `string[..]` literal or a map constructor `[K: V]()` at exactly 100 columns): the comma now counts toward the width, so the field is broken in the first pass. `tools/fmt-corpus-test.mjs --extra DIR` checks `fmt(fmt(x)) == fmt(x)` over an outside tree too.
 
 - **Records by value across the C ABI, verified on every ABI:** an `@c struct` passed or returned by value is frame words copied to and from registers, stack slots or the ABI's caller copy and hidden result pointer, with no allocation (`tests/ffi/byval_no_alloc.grl` proves `@no_alloc`). `tools/test-ffi-host.mjs` runs the by-value, HFA and register-exhaustion fixtures against the host's clang on Windows x64, Windows ARM64 and macOS arm64 in CI. The FFI cost table is re-measured: a 16-byte `byval` call costs 27 instructions native and 14.5 on LLVM, down from 293 and 190.

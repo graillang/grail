@@ -1,41 +1,27 @@
 # Cross-platform build, test and distribution foundation
 
 This document is the design and operating manual for Grail's cross-platform
-foundation. The implementation is compiler-free: it describes targets, detects
-host tools, builds/packages/signs artifacts and gates CI. The only **natively
-runnable** compiler backends today are Linux ELF on **linux-x86_64**,
-**linux-aarch64** and **linux-riscv64**; the latter two execute under qemu-user
-when a runner is installed. **windows-x86_64** emits PE/COFF objects and PE32+
-images, and ten test programs execute under Wine, but this release lane ships
-**non-executable object bundles** and claims no hosted Windows toolchain.
-**windows-aarch64** emits ARM64 PE/COFF objects and images that pass static
-checks; there is no ARM64 runner, and its release lane remains planned.
-**macos-aarch64** and **macos-x86_64** emit Mach-O objects that are statically
-verified; they are **build-only** targets with no macOS execution claim.
+foundation: it describes targets, detects host tools, builds, packages and signs
+artifacts, and gates CI. The compiler backends live in `compiler/native.grl`,
+`compiler/darwin.grl` and the `os-*` platform modules.
 
-The tooling lanes do not implement code generation; the Windows and macOS
-backends live in `compiler/native.grl`, `compiler/darwin.grl` and the `os-*`
-platform modules.
+Tier 1 - gated on every push to `main` and shipped as runnable toolchains - is
+**linux-x86_64**, **linux-aarch64**, **windows-x86_64**, **windows-aarch64** and
+**macos-aarch64**, each executed on its own hosted runner. Tier 2 runs nightly:
+**linux-riscv64** (cross-built, executed under qemu-user) and **macos-x86_64**
+(Mach-O object bundles, statically checked).
 
 ## Support matrix
 
-| Platform id | OS / CPU | Compiler backend | CI runner | Artifact |
+| Platform id | Tier | OS / CPU | Executed on | Artifact |
 | --- | --- | --- | --- | --- |
-| `linux-x86_64` | Linux / x86-64 | implemented (ELF) | `ubuntu-24.04` | `grail-VERSION-linux-x86_64.tar.gz` |
-| `linux-aarch64` | Linux / AArch64 | implemented (ELF) | `ubuntu-24.04-arm` | `grail-VERSION-linux-aarch64.tar.gz` |
-| `linux-riscv64` | Linux / RISC-V 64 | implemented (ELF) | self-hosted or cross lane | `grail-VERSION-linux-riscv64.tar.gz` |
-| `windows-x86_64` | Windows / x86-64 | **build-only** (PE/COFF objects) | `ubuntu-24.04` (cross) | `grail-VERSION-windows-x86_64-objects.zip` |
-| `windows-aarch64` | Windows / AArch64 | static-only (ARM64 PE/COFF); release lane planned | `windows-11-arm` | `grail-VERSION-windows-aarch64.zip` |
-| `macos-aarch64` | macOS / AArch64 | **build-only** (Mach-O objects) | `ubuntu-24.04` (cross) | `grail-VERSION-macos-aarch64-objects.tar.gz` |
-| `macos-x86_64` | macOS / x86-64 | **build-only** (Mach-O objects) | `ubuntu-24.04` (cross) | `grail-VERSION-macos-x86_64-objects.tar.gz` |
-
-- **supported** — the compiler emits a runnable program for that OS/CPU.
-- **build-only** — objects and images are built and verified statically; release
-  artifacts are non-executable object bundles, not runnable toolchains. Windows
-  execution is verified separately under Wine, but no Windows toolchain is
-  claimed by these artifacts.
-- **planned** — the lane, naming, packaging and signing hooks exist but the
-  compiler backend does not. Planned lanes never claim a runnable binary.
+| `linux-x86_64` | 1 | Linux / x86-64 | `ubuntu-24.04` | `grail-VERSION-linux-x86_64.tar.gz` |
+| `linux-aarch64` | 1 | Linux / AArch64 | `ubuntu-24.04-arm` (and qemu nightly) | `grail-VERSION-linux-aarch64.tar.gz` |
+| `windows-x86_64` | 1 | Windows / x64 | `windows-latest` | `grail-VERSION-windows-x86_64.zip` |
+| `windows-aarch64` | 1 | Windows / ARM64 | `windows-11-arm` | `grail-VERSION-windows-aarch64.zip` |
+| `macos-aarch64` | 1 | macOS / Apple silicon | `macos-15` | `grail-VERSION-macos-aarch64.tar.gz` |
+| `linux-riscv64` | 2 | Linux / RISC-V 64 | qemu-user, nightly | `grail-VERSION-linux-riscv64.tar.gz` |
+| `macos-x86_64` | 2 | macOS / x86-64 | not executed | `grail-VERSION-macos-x86_64-objects.tar.gz` |
 
 `runnable` is an explicit field on every platform and on every lane result.
 `windows-x86_64` and both macOS targets are `build-only`/`runnable: false`.
@@ -79,74 +65,48 @@ The macOS lanes compile with `--target macos-x86_64|macos-aarch64`, the
 
 ## CI workflow and gating
 
-`.github/workflows/ci.yml` has these layers:
+`.github/workflows/ci.yml` gates every push to `main`. It holds `main`'s
+concurrency group (a newer push waits, it does not cancel the run), so a run has
+to finish in about an hour: no job may run past 50 minutes (`bun tools/ci.mjs
+lint` enforces it). Its layers:
 
-1. **tooling** (always green): unit tests for the matrix, archives, packaging
-   and signing, `bun tools/ci.mjs lint`, and the matrix/plan report.
-2. **preflight**: `bun tools/ci.mjs preflight --json` compares the checked-in
-   bootstrap manifest with the compiler sources and exposes `ready`.
-3. **runtime ABI**: `bun tools/abi-test.mjs` runs the C contract tests, the
-   hosted Linux ABI oracle and header parsing for all five ABI targets.
-4. **graphics**: `make -C graphics test` runs the RHI/null-backend/device/wire
-   C suites; `bun test graphics/tests/shader_permutations.test.mjs` proves each
-   shader permutation compiles to distinct bytecode (it skips when DXC is not
-   installed, and says why).
-5. **Linux build lanes**: native x86-64/AArch64 and cross AArch64/RISC-V64.
-   They run only when `preflight.ready == true`.
-6. **Windows x86-64 cross**: builds the host compiler, builds the PE compiler
-   image, runs the static COFF/PE checks and packages the build-only zip. CI does
-   not execute the images; `bun tools/windows.mjs check` runs eight of the test
-   programs under Wine locally, and the job name says `build-only, static`.
-7. **Target object bundles**: a matrix job packages non-executable COFF/Mach-O
-   object bundles for `windows-x86_64`, `macos-aarch64` and `macos-x86_64` with
-   `SHA256SUMS` and `objects.json` provenance. `macos-static` runs the Mach-O
-   object/executable checks without executing anything.
-8. **Windows/macOS coverage**: detection, `build --allow-blocked` and the
-   signing dry-run plan. `--allow-blocked` exits 0 for known backend blockers
-   and for not-applicable hosts, so the matrix is exercised without a false
-   green binary.
-9. **LSP**: the tooling job runs the protocol tests; a preflight-gated `lsp`
-   job builds the compiler and runs the compiler-backed stdio session
-   (`tools/lsp.test.mjs`).
-10. **DWARF line and info tables**: the preflight-gated `debug-lines` job
-    builds the compiler and runs `tools/test-debug-lines.mjs`, verifying
-    `.debug_line` rows, `.debug_info` subprogram/variable DIEs and
-    `grail debug lines|info` for Linux x86-64.
+1. **tooling**: unit tests for the matrix, archives, packaging and signing,
+   `bun tools/ci.mjs lint`, and the matrix/plan report.
+2. **preflight**: checks the bootstrap seed; a seed whose source manifest
+   predates the tree is a note, a seed whose bytes do not match is a blocker.
+3. **language and tool suites**: runtime ABI, sanitizers, differential, LLVM
+   backend (three shards), self-host, split emission, check removal, budgets,
+   loans, interfaces, build cache, graphics, DWARF, LSP, profiler, formatter.
+4. **tier-1 native corpora**, each with `GRAIL_TEST_SLOWEST` so a slow runner
+   says where its time goes:
+   - Linux x86-64 and AArch64: the whole corpus, four processes each;
+   - Windows x64: the whole corpus in four parts; Windows ARM64: a fixed sixth
+     (`GRAIL_TEST_SAMPLE=1/6`, chosen by case name) in five parts, because each
+     case's compile and clang assembly take about 35 s on that runner;
+   - macOS Apple silicon: a fixed half in four parts;
+   - book examples, the C ABI fixtures and (Windows x64) the self-compile.
+5. **static target checks**: Windows cross images, object bundles, Mach-O.
+
+`.github/workflows/nightly.yml` runs once a day and on demand, in its own
+concurrency group: the qemu suites (Linux AArch64 in three shards, RISC-V 64 in
+twelve), the whole corpus on Windows ARM64 (sixteen parts) and macOS (eight),
+the self-compile on both Windows CPUs, and the Intel macOS detection lane.
 
 Release signing happens in the tag workflow when `RELEASE_SIGNING=true` (docs/releases.md, "Signing").
 `.github/workflows/release.yml` is the tag-driven artifact pipeline described in
-[docs/releases.md](../releases.md): it builds every non-planned target from the
-checked-in bootstrap seed, runs the target-appropriate checks, and publishes one
-GitHub release with per-target artifacts, `SHA256SUMS`, `release.json` and a
-generated `RELEASE-README.md`. It does not replace the lanes above; those remain
-the broader execution evidence.
+[docs/releases.md](../releases.md): it builds every target from the checked-in
+bootstrap seed, runs the whole native corpus with each shipped tier-1 compiler on
+its own runner, and publishes one GitHub release with per-target artifacts,
+`SHA256SUMS`, `release.json` and a generated `RELEASE-README.md`.
 
-## Windows x86-64 build-only lane
+## Windows cross lane (static)
 
-`tools/ci.mjs` supports `--platform windows-x86_64` from a Linux x86-64 host:
-
-```sh
-GRAIL_COMPILER=/path/to/host/grail bun tools/ci.mjs build --platform windows-x86_64
-bun tools/ci.mjs test --platform windows-x86_64
-bun tools/ci.mjs package --platform windows-x86_64
-```
-
-The build compiles the compiler sources to `windows-x86_64`, assembles a COFF
-object, generates the in-tree `kernel32.lib` short-import objects and links the
-PE32+ console image. Static checks require:
-
-- object: `Format: COFF-x86-64`, `IMAGE_FILE_MACHINE_AMD64`, `grail_entry` in
-  `.text`, and every `__imp_*` slot backed by a short-import object;
-- image: PE32+, console subsystem, a non-zero entry RVA, a `kernel32.dll`
-  import descriptor, and only the expected imports;
-- process exit is the `ExitProcess` import, not a Linux syscall;
-- a Linux ELF regression still compiles and runs;
-- `--target windows-arm64` is rejected without clobbering an existing artifact.
-
-The package contains `share/doc/grail/WINDOWS-BUILD-ONLY.txt` and its manifest
-records `tier: build-only`, `runnable: false`, `runtime: unverified`. The image
-is **never executed**, even on hosts with Wine: argv recovery, worker threads,
-file/directory host services and `.pdata`/unwind data are not implemented.
+`bun tools/ci.mjs build|test|package --platform windows-x86_64` cross-builds the
+PE32+ compiler on Linux x86-64 and checks it statically: COFF machine,
+`grail_entry`, every `__imp_*` slot backed by a short-import object, a
+`kernel32.dll` import descriptor, console subsystem and a non-zero entry RVA.
+Execution evidence comes from the `windows-native` lane on Windows itself (and
+from `bun tools/windows.mjs check` under Wine on Linux).
 
 ## Target object bundles (non-executable)
 
@@ -319,24 +279,11 @@ bun test graphics/tests/shader_permutations.test.mjs
 Exit codes: `0` ok, `1` usage/internal, `2` not applicable to this host,
 `3` blocked (backend or stage0), `4` missing dependency, `5` failure.
 
-## Current blockers
+## Current gaps
 
-1. **Stale bootstrap source manifest.** `compiler/bootstrap/manifest.json`
-   records source digests from before the latest compiler-source edits, so
-   `bun tools/ci.mjs preflight` reports `ready: false` and the preflight-gated
-   lanes in `ci.yml` skip. The seed artifacts themselves are intact and
-   `bun tools/native.mjs build` still compiles the current tree (the release
-   pipeline relies on exactly that). Refreshing the manifest and seeds needs
-   `bun tools/bootstrap.mjs update all` on a host where all three bootstraps
-   execute (QEMU for AArch64/RISC-V64).
-2. **No qemu-user on the development host.** Linux x86-64 native tests pass;
-   AArch64/RISC-V64 are cross-assembled and architecture-checked, but execution
-   waits for `qemu-aarch64-static` / `qemu-riscv64-static`.
-3. **No hosted Windows/macOS toolchain release.** Windows x86-64 PE/COFF
-   builds are verified statically and executed under Wine by
-   `tools/windows.mjs check`; macOS Mach-O objects/linked images are verified
-   statically. The release artifacts in this lane are non-executable object
-   bundles, and no macOS execution is claimed. Windows AArch64 remains a
-   planned backend.
-4. **No hosted RISC-V64 runner.** RISC-V64 is covered by the x86-64 cross lane;
-   native RISC-V64 remains an optional self-hosted lane.
+1. **Windows ARM64 is slow to compile.** Each corpus case takes about 35 s on
+   `windows-11-arm` (14 s compiling, 20 s in clang's assembler, which the
+   internal assembler would replace once it writes COFF for ARM64), so `main`
+   gates on a sixth of the corpus there and the nightly run takes all of it.
+2. **No hosted RISC-V 64 runner.** RISC-V 64 runs under qemu-user nightly;
+   native RISC-V 64 remains an optional self-hosted lane.

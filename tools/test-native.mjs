@@ -45,6 +45,7 @@ function parseArguments(argv) {
     target: process.env.GRAIL_TEST_TARGET ?? null,
     filter: process.env.GRAIL_TEST_FILTER ?? null,
     shard: process.env.GRAIL_TEST_SHARD ?? null,
+    sample: process.env.GRAIL_TEST_SAMPLE ?? null,
     jobs: process.env.GRAIL_TEST_JOBS ?? '1',
     stripe: process.env.GRAIL_TEST_STRIPE ?? null,
     resume: process.env.GRAIL_TEST_RESUME === '1',
@@ -98,6 +99,16 @@ function parseArguments(argv) {
     if (!(count >= 1 && index >= 1 && index <= count)) throw new Error(`--shard ${options.shard}: index must be 1..${count}`);
     options.shard = { index: index - 1, count };
   }
+  // GRAIL_TEST_SAMPLE=i/k: the cases whose name hashes to i of k - a fixed sample, independent of a
+  // case's position, so it composes with --shard and with the stripes of --jobs. A gating run on a
+  // slow runner takes one sample; the nightly run takes all of them.
+  if (options.sample) {
+    const match = /^(\d+)\/(\d+)$/.exec(options.sample);
+    if (!match) throw new Error(`GRAIL_TEST_SAMPLE must be i/k, got ${options.sample}`);
+    const [index, count] = [Number(match[1]), Number(match[2])];
+    if (!(count >= 1 && index >= 1 && index <= count)) throw new Error(`GRAIL_TEST_SAMPLE ${options.sample}: index must be 1..${count}`);
+    options.sample = { index: index - 1, count };
+  }
   if (options.stripe) {
     const match = /^(\d+)\/(\d+)$/.exec(options.stripe);
     if (!match) throw new Error(`GRAIL_TEST_STRIPE must be i/n, got ${options.stripe}`);
@@ -142,9 +153,16 @@ function checkSources(cases) {
 // ---- selection -------------------------------------------------------------------------------
 // A case is skipped (not a failure) when it names another host or backend, and not selected at all
 // when a filter, a positional fragment, a shard or a job stripe excludes it.
+// FNV-1a of the case name, reduced: which sample a case belongs to.
+function nameBucket(name, count) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < name.length; i++) hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+  return hash % count;
+}
 function selected(test, position, options) {
   for (const path of options.paths) if (!test.name.includes(path)) return false;
   if (options.filter && !options.filter.test(test.name)) return false;
+  if (options.sample && nameBucket(test.name, options.sample.count) !== options.sample.index) return false;
   if (options.shard && position % options.shard.count !== options.shard.index) return false;
   if (options.stripe && position % options.stripe.count !== options.stripe.index) return false;
   return true;

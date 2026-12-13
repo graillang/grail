@@ -527,7 +527,9 @@ function lint() {
   const workflow = join(root, '.github/workflows/ci.yml');
   if (existsSync(workflow)) {
     const text = readFileSync(workflow, 'utf8');
-    for (const id of ids) check(`workflow mentions ${id}`, text.includes(id));
+    // Every platform runs in a workflow: the gating one (ci.yml) or, for tier 2, the nightly one.
+    const nightly = readFileSync(join(root, '.github/workflows/nightly.yml'), 'utf8');
+    for (const id of ids) check(`a workflow runs ${id}`, text.includes(id) || nightly.includes(id));
     check('workflow runs the tooling tests', text.includes('bun test tools'));
     check('workflow runs the CI driver', text.includes('tools/ci.mjs'));
   } else {
@@ -572,12 +574,16 @@ function lint() {
   check('install.ps1 exists', existsSync(join(root, 'packaging/install.ps1')));
   // A job with no limit runs for GitHub's six hours; one hung native corpus held main's concurrency
   // group for hours (every later main run was cancelled while pending).
-  for (const workflow of ['ci.yml', 'release.yml']) {
+  // ci.yml gates every push to main and holds main's concurrency group, so a run has to finish in
+  // about an hour: no job there may run past 50 minutes (the long suites are nightly.yml's).
+  for (const [workflow, ceiling] of [['ci.yml', 50], ['release.yml', 360], ['nightly.yml', 360]]) {
     const text = readFileSync(join(root, '.github/workflows', workflow), 'utf8');
     const body = text.slice(text.indexOf('\njobs:\n'));
     const jobs = [...body.matchAll(/^  ([A-Za-z0-9_-]+):\n((?:    .*\n|\s*\n)*)/gm)];
     const unbounded = jobs.filter(([, , lines]) => !/^    timeout-minutes: \d+$/m.test(lines)).map(([, name]) => name);
     check(`${workflow}: every job has timeout-minutes`, unbounded.length === 0, unbounded.join(', '));
+    const long = jobs.filter(([, , lines]) => Number(/^    timeout-minutes: (\d+)$/m.exec(lines)?.[1] ?? 0) > ceiling).map(([, name]) => name);
+    check(`${workflow}: no job runs past ${ceiling} minutes`, long.length === 0, long.join(', '));
   }
   check('windows-x86_64 has a required cross lane', LANES.some(lane => lane.required && lane.target === 'windows-x86_64'));
   // Wine is not qualification: the Linux cross lane is static, and the Windows runner executes.
