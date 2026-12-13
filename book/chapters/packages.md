@@ -63,11 +63,11 @@ edges between packages. It is written by `grail update` and by `grail add`, and 
 bytes for the same resolution on every machine — so a lockfile diff shows exactly what changed.
 
 `grail build`, `check`, `run` and `test` *read* the lock. They do not resolve, and they never use
-the network. If the manifest and the lock disagree, the build stops and says which dependency has
-no entry:
+the network. Removing a dependency, changing its path, or editing a requirement (even if the
+selected version would still fit) requires an explicit update. Otherwise the build stops:
 
 ```
-error: dependency <missing> is not in grail.lock: run `grail update`
+error[E6108]: grail.lock does not match the dependency graph; run grail update
 ```
 
 A package with no dependencies has nothing to lock, so a fresh `grail new` project builds without

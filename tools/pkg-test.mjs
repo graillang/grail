@@ -77,6 +77,35 @@ const demo = join(work, 'demo');
   ok(/^demo 0\.1\.0\n  mathlib 0\.2\.0 \(path \.\.\/libs\/mathlib\)\n$/.test(tree), `grail tree prints the graph: ${JSON.stringify(tree)}`);
 }
 
+// Editing the lock alone must not change what gets compiled. Keep the bytes on failure.
+{
+  const original = lockOf(demo);
+  for (const mutate of [
+    ([r]) => { r.dependencies[0].version = '0.3.0'; },
+    ([r]) => { r.dependencies.push(r.dependencies[0]); },
+    ([, d]) => { d.dev = true; },
+    ([, d]) => { d.source = 'git'; },
+    ([, d]) => { d.manifest = 'wrong'; },
+    (nodes) => { nodes.push({ ...nodes[1], name: 'unused' }); },
+  ]) {
+    const doc = JSON.parse(original);
+    mutate(doc.packages);
+    const changed = JSON.stringify(doc);
+    writeFileSync(join(demo, 'grail.lock'), changed);
+    const bad = run(['check'], demo, 1);
+    ok(bad.text.includes('error[E6108]') && lockOf(demo) === changed, `reject stale graph: ${bad.text}`);
+  }
+  writeFileSync(join(demo, 'grail.lock'), original);
+  const manifest = readFileSync(join(demo, 'grail.toml'), 'utf8');
+  const other = join(work, 'other');
+  mkdirs(other);
+  writeFileSync(join(other, 'grail.toml'), '[package]\nname="mathlib"\nversion="0.2.0"\ngrl-version=">=99"\n');
+  writeFileSync(join(demo, 'grail.toml'), manifest.replace('../libs/mathlib', '../other'));
+  const bad = run(['check'], demo, 1);
+  ok(bad.text.includes('error[E6107]') && bad.text.includes('mathlib needs grail >=99'), `check live requirements first: ${bad.text}`);
+  writeFileSync(join(demo, 'grail.toml'), manifest);
+}
+
 // 3. A git dependency against a local bare repository, pinned by tag.
 const marksRemote = join(work, 'git/marks.git');
 {

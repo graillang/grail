@@ -3792,6 +3792,7 @@ fn tar_unpack<a, b, c, d>(
 
 // ---- the lockfile (section 4) ----
 struct LNode {
+    manifest: u8[],
     name: u8[],
     version: u8[],
     source: u8[],
@@ -3811,6 +3812,7 @@ struct Lock {
 }
 fn lnode_new(name: u8[], version: u8[], source: u8[]) -> LNode {
     return LNode {
+        manifest: u8[],
         name: name,
         version: version,
         source: source,
@@ -3838,13 +3840,6 @@ fn lock_find<a, b>(l: &a Lock, name: &b [u8]) -> u64 {
     return NO_INDEX;
 }
 fn lock_add_dep<a>(n: &a mut LNode, name: u8[], version: u8[]) {
-    // One edge per (name, version): a package whose two dependencies both need `log 1.2.0` says so
-    // once.
-    for i in n.dep_names.len() {
-        if eqb(n.dep_names[i], name) {
-            return;
-        }
-    }
     n.dep_names.push(name);
     n.dep_versions.push(version);
     return;
@@ -3895,6 +3890,7 @@ pub fn lock_write(l: &a Lock) -> u8[] {
         members.push(json_member("name", json_str(n.name)));
         members.push(json_member("version", json_str(n.version)));
         members.push(json_member("source", json_str(n.source)));
+        members.push(json_member("manifest", json_str(n.manifest)));
         if n.path.len() != 0 {
             members.push(json_member("path", json_str(n.path)));
         }
@@ -3933,7 +3929,7 @@ pub fn lock_write(l: &a Lock) -> u8[] {
         packages.push(Json::JObj(members));
     }
     mut top := JsonMember[];
-    top.push(json_member("lock", Json::JInt(1i64)));
+    top.push(json_member("lock", Json::JInt(2i64)));
     top.push(json_member("root", json_str(l.root)));
     top.push(json_member("packages", Json::JArr(packages)));
     mut doc := Json::JObj(top);
@@ -3941,6 +3937,7 @@ pub fn lock_write(l: &a Lock) -> u8[] {
 }
 fn lock_copy<a>(n: &a LNode) -> LNode {
     mut out := lnode_new(copyb(n.name), copyb(n.version), copyb(n.source));
+    out.manifest = copyb(n.manifest);
     out.path = copyb(n.path);
     out.url = copyb(n.url);
     out.rev = copyb(n.rev);
@@ -3965,10 +3962,10 @@ pub fn lock_parse<a>(text: &a [u8]) -> Err!Lock {
             return err(0, catb("grail.lock: ", json_err_text(&e)));
         }
     }
-    if jint_of(&jfield(&doc, "lock")) != 1i64 {
+    if jint_of(&jfield(&doc, "lock")) != 2i64 {
         return err(
             0,
-            copyb("grail.lock: unsupported lock format (this grail reads format 1)")
+            copyb("grail.lock: unsupported lock format (this grail reads format 2; run grail update)")
         );
     }
     root_field := jfield(&doc, "root");
@@ -3986,6 +3983,7 @@ pub fn lock_parse<a>(text: &a [u8]) -> Err!Lock {
             return err(0, copyb("grail.lock: every package needs name, version and source"));
         }
         mut node := lnode_new(name, version, source);
+        node.manifest = jstr_of(&jfield(&entry, "manifest"));
         node.path = jstr_of(&jfield(&entry, "path"));
         node.url = jstr_of(&jfield(&entry, "url"));
         node.rev = jstr_of(&jfield(&entry, "rev"));
@@ -4414,6 +4412,7 @@ fn project_lock<a, b, c, d, f>(
             lock_add_dep(&mut root, copyb(d.name), v);
         }
     }
+    root.manifest = manifest_key(&m);
     l.nodes.push(root);
     for i in e.picks.len() {
         p := &e.picks[i];
@@ -4469,6 +4468,7 @@ fn project_lock<a, b, c, d, f>(
         if (err.len() != 0) || !dependency_version_ok(&dep, &mut err) {
             return l;
         }
+        node.manifest = manifest_key(&dep);
         for j in c.deps.len() {
             mut d := &c.deps[j];
             mut v := pick_version(&e, d.name);
@@ -4478,62 +4478,71 @@ fn project_lock<a, b, c, d, f>(
         }
         l.nodes.push(node);
     }
-    lock_mark_dev(&mut l, &e);
+    lock_roles(&mut l, &m, true, &mut err);
     return l;
 }
-// A package reachable only through the root's dev-dependencies is marked `"dev": true`, so a plain
-// build leaves it out of the module set without re-deriving reachability. Reachability is walked
-// from the root's *non-dev* edges: a package's own dev-dependencies are never resolved, so every
-// edge out of a dependency is a normal one.
-fn lock_mark_dev<a, b>(l: &a mut Lock, e: &b Engine) {
-    mut reach := u8[][];
-    reach.push(copyb(l.root));
-    for i in e.roots.len() {
-        d := &e.roots[i];
-        if d.dev == 0 {
-            reach.push(copyb(d.name));
-        }
+// Walk from the one root in parent-before-child order. A second root, a
+// disconnected component or a cycle leaves at least one node unvisited.
+fn lock_roles<a, b, c>(l: &a mut Lock, m: &b Manifest, writing: bool, err: &c mut u8[]) -> bool {
+    root := lock_find(&l, m.name);
+    if (root == NO_INDEX) || !eqb(l.root, m.name) || !eqb(l.nodes[root].source, "root") {
+        return stale_lock(err, m.name);
     }
-    mut at: u64 = 0;
-    while at < reach.len() {
-        name := item(&reach, at);
-        at += 1;
-        pi := engine_pick_index(&e, name);
-        if pi == NO_INDEX {
-            continue;
+    mut incoming := u64[];
+    mut dev := u64[];
+    for i in l.nodes.len() {
+        if lock_find(&l, l.nodes[i].name) != i {
+            return stale_lock(err, l.nodes[i].name);
         }
-        ci := e.picks[pi].cand;
-        if ci == NO_INDEX {
-            continue;
-        }
-        c := &e.cands[ci];
-        for j in c.deps.len() {
-            dep := copyb(c.deps[j].name);
-            mut seen := false;
-            for k in reach.len() {
-                if eqb(reach[k], dep) {
-                    seen = true;
-                }
-            }
-            if !seen {
-                reach.push(dep);
-            }
-        }
+        incoming.push(0);
+        dev.push(1);
     }
     for i in l.nodes.len() {
-        if eqb(l.nodes[i].source, "root") {
-            continue;
-        }
-        mut found := false;
-        for k in reach.len() {
-            if eqb(reach[k], l.nodes[i].name) {
-                found = true;
+        for j in l.nodes[i].dep_names.len() {
+            dest := lock_find(&l, l.nodes[i].dep_names[j]);
+            if (dest == NO_INDEX) || (dest == root) {
+                return stale_lock(err, l.nodes[i].dep_names[j]);
             }
-        }
-        if !found {
-            l.nodes[i].dev = 1;
+            incoming[dest] += 1;
         }
     }
+    dev[root] = 0;
+    mut queue := u64[root];
+    mut at := 0;
+    while at < queue.len() {
+        i := queue[at];
+        at += 1;
+        for j in l.nodes[i].dep_names.len() {
+            name := copyb(l.nodes[i].dep_names[j]);
+            dest := lock_find(&l, name);
+            mut role := dev[i];
+            if i == root {
+                for k in m.deps.len() {
+                    if eqb(m.deps[k].name, name) {
+                        role = m.deps[k].dev;
+                    }
+                }
+            }
+            if role == 0 {
+                dev[dest] = 0;
+            }
+            incoming[dest] -= 1;
+            if incoming[dest] == 0 {
+                queue.push(dest);
+            }
+        }
+    }
+    if at != l.nodes.len() {
+        return stale_lock(err, m.name);
+    }
+    for i in l.nodes.len() {
+        if writing {
+            l.nodes[i].dev = dev[i];
+        } else if dev[i] != l.nodes[i].dev {
+            return stale_lock(err, l.nodes[i].name);
+        }
+    }
+    return true;
 }
 // Where a locked package's tree lives. Answers "" (with a message) when the store cannot supply it.
 fn node_dir<a, b, c, d>(
@@ -4668,7 +4677,8 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
             set_err(err, msg);
             return out;
         }
-        root_node := lnode_new(copyb(m.name), copyb(m.version), copyb("root"));
+        mut root_node := lnode_new(copyb(m.name), copyb(m.version), copyb("root"));
+        root_node.manifest = manifest_key(&m);
         l.nodes.push(root_node);
     } else {
         match lock_parse(text) {
@@ -4682,7 +4692,18 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         }
     }
     mut registry := project_registry_of(&m);
-    if !lock_check_root(&l, &m, registry, dev, &mut err) {
+    if !check_locked_manifest(&l, &m, registry, &mut err) || !lock_roles(&mut l, &m, false, &mut err) {
+        // Even a stale lock cannot mask the compiler constraint at a new live path.
+        for i in m.deps.len() {
+            dep := &m.deps[i];
+            if (dep.kind == KIND_PATH) && ((dep.dev == 0) || (dev != 0)) {
+                mut reason := u8[];
+                dm := load_manifest_at(resolve_path(dir, dep.path), &mut reason);
+                if (reason.len() == 0) && !dependency_version_ok(&dm, &mut err) {
+                    return out;
+                }
+            }
+        }
         return out;
     }
     mut store := store_new(0);
@@ -4713,6 +4734,13 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         }
         dm := load_manifest_at(pkg_dir, &mut err);
         if (err.len() != 0) || !dependency_version_ok(&dm, &mut err) {
+            return plan_new();
+        }
+        if !eqb(dm.name, n.name) {
+            stale_lock(&mut err, n.name);
+            return plan_new();
+        }
+        if !check_locked_manifest(&l, &dm, registry, &mut err) {
             return plan_new();
         }
         if dm.overflow.len() != 0 {
@@ -4775,75 +4803,97 @@ fn grl_version_ok<a, b>(m: &a Manifest, err: &b mut u8[]) -> bool {
         }
     }
 }
-// The manifest and the lock must describe the same thing: every requirement the manifest states is
-// an edge of the root node, met by the version the lock chose.
-fn lock_check_root<a, b, c, d>(
-    l: &a Lock,
-    m: &b Manifest,
-    registry: &c [u8],
-    dev: u64,
-    err: &d mut u8[]
-) -> bool {
-    ri := lock_find(l, m.name);
-    if ri == NO_INDEX {
-        mut msg := catb("grail.lock does not describe ", m.name);
-        msg = catb(msg, ": run `grail update`");
-        set_err(err, msg);
+// The solver consumes parsed declarations, not comments, whitespace or table order.
+// Length prefixes keep path and URL bytes distinct from field separators.
+fn manifest_part<a, b>(out: &a mut u8[], value: &b [u8]) {
+    pushb(out, dec(value.len()));
+    out.push(58);
+    pushb(out, value);
+}
+fn manifest_key<a>(m: &a Manifest) -> u8[] {
+    mut data := u8[];
+    manifest_part(&mut data, m.name);
+    manifest_part(&mut data, m.version);
+    manifest_part(&mut data, m.grl_version);
+    manifest_part(&mut data, m.registry);
+    manifest_part(&mut data, m.entry);
+    manifest_part(&mut data, m.overflow);
+    mut names := u8[][];
+    for i in m.deps.len() {
+        names.push(copyb(m.deps[i].name));
+    }
+    order := sorted_indexes(&names);
+    for i in order.len() {
+        d := &m.deps[order[i]];
+        manifest_part(&mut data, d.name);
+        manifest_part(&mut data, dec(d.dev));
+        manifest_part(&mut data, dec(d.kind));
+        manifest_part(&mut data, d.req);
+        manifest_part(&mut data, d.path);
+        manifest_part(&mut data, d.url);
+        manifest_part(&mut data, dec(d.pin_kind));
+        manifest_part(&mut data, d.pin);
+    }
+    return sha256_hex(data);
+}
+fn stale_lock<a, b>(err: &a mut u8[], name: &b [u8]) -> bool {
+    set_err(err, catb("[E6108]: grail.lock does not match the dependency graph; run grail update\n  = missing or changed package: ", name));
+    return false;
+}
+fn edge_matches<a, b, c>(d: &a Dep, n: &b LNode, registry: &c [u8]) -> bool {
+    if !eqb(n.source, source_name(d.kind)) {
         return false;
     }
-    root := &l.nodes[ri];
+    if d.kind == KIND_PATH {
+        return eqb(n.path, d.path);
+    }
+    if d.kind == KIND_GIT {
+        return eqb(n.url, d.url) && (n.rev.len() == 40) && ((d.pin_kind != PIN_REV) || startsb(n.rev, d.pin));
+    }
+    if !eqb(n.index, registry) {
+        return false;
+    }
+    match requirement_parse(d.req) {
+        r: Req => {
+            match version_parse(n.version) {
+                v: Ver => { return requirement_match(&r, &v); },
+                bad: Err => { return false; }
+            }
+        },
+        bad: Err => { return false; }
+    }
+}
+// Check both directions: every live dependency has exactly one matching edge, and
+// the edge count agrees. Never use a version from an edge without checking its node.
+fn check_locked_manifest<a, b, c, d>(l: &a Lock, m: &b Manifest, registry: &c [u8], err: &d mut u8[]) -> bool {
+    idx := lock_find(l, m.name);
+    if idx == NO_INDEX {
+        return stale_lock(err, m.name);
+    }
+    n := &l.nodes[idx];
+    mut count := 0;
     for i in m.deps.len() {
-        mut d := &m.deps[i];
-        if (d.dev != 0) && (dev == 0) {
+        dep := &m.deps[i];
+        if (dep.dev != 0) && !eqb(n.source, "root") {
             continue;
         }
-        mut found := false;
-        mut got := u8[];
-        for j in root.dep_names.len() {
-            if eqb(root.dep_names[j], d.name) {
-                found = true;
-                got = copyb(root.dep_versions[j]);
+        count += 1;
+        target := lock_find(l, dep.name);
+        if (target == NO_INDEX) || !edge_matches(&dep, &l.nodes[target], registry) {
+            return stale_lock(err, dep.name);
+        }
+        mut hits := 0;
+        for j in n.dep_names.len() {
+            if eqb(n.dep_names[j], dep.name) && eqb(n.dep_versions[j], l.nodes[target].version) {
+                hits += 1;
             }
         }
-        if !found {
-            mut msg := catb("dependency <", d.name);
-            msg = catb(msg, "> is not in grail.lock: run `grail update`");
-            set_err(err, msg);
-            return false;
+        if hits != 1 {
+            return stale_lock(err, dep.name);
         }
-        if d.kind == KIND_REGISTRY {
-            match requirement_parse(d.req) {
-                r: Req => {
-                    match version_parse(got) {
-                        v: Ver => {
-                            if !requirement_match(&r, &v) {
-                                mut msg := catb("grail.lock has ", d.name);
-                                msg = catb(msg, " ");
-                                msg = catb(msg, got);
-                                msg = catb(msg, ", which does not satisfy ");
-                                msg = catb(msg, d.req);
-                                set_err(err, msg);
-                                return false;
-                            }
-                        },
-                        bad: Err => {
-                            set_err(err, bad.message);
-                            return false;
-                        }
-                    }
-                },
-                bad: Err => {
-                    set_err(err, bad.message);
-                    return false;
-                }
-            }
-        }
-        if lock_find(l, d.name) == NO_INDEX {
-            mut msg := catb("grail.lock has an edge to ", d.name);
-            msg = catb(msg, " but no package entry: run `grail update`");
-            set_err(err, msg);
-            return false;
-        }
+    }
+    if (count != n.dep_names.len()) || !eqb(n.version, m.version) || !eqb(n.manifest, manifest_key(&m)) {
+        return stale_lock(err, m.name);
     }
     return true;
 }
@@ -4936,7 +4986,7 @@ fn has_flag<a, b>(args: &a u8[][], flag: &b [u8]) -> bool {
     return false;
 }
 fn fail<a>(err: &a mut u8[]) -> u64 {
-    if startsb(err, "[E6107]: ") {
+    if startsb(err, "[E61") {
         say(catb("error", err));
     } else {
         say(catb("error: ", err));
@@ -5576,15 +5626,15 @@ fn add_command<a>(args: &a u8[][]) -> u64 {
         }
     }
     mut text := manifest_add_line(m.text, "dependencies", line);
-    // The edit must still parse; if it does not, nothing is written.
+    mut edited := empty_manifest();
     match manifest_parse(text) {
-        again: Manifest => {},
+        again: Manifest => { edited = again; },
         e2: Err => {
             set_err(&mut err, "the edited grail.toml would not parse; nothing was written");
             return fail(&mut err);
         }
     }
-    mut l := project_lock(dir, &m, &e, &mut store, &mut err);
+    mut l := project_lock(dir, &edited, &e, &mut store, &mut err);
     if err.len() != 0 {
         return fail(&mut err);
     }

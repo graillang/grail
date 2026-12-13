@@ -89,20 +89,24 @@ the next check. E6107 names the package, the required range and the running comp
 
 ## `grail.lock`
 
-JSON, format 1, deterministic byte for byte: keys in a fixed order, packages and edges sorted by
+JSON, format 2, deterministic byte for byte: keys in a fixed order, packages and edges sorted by
 name, two-space indentation, LF, one final newline. `path` is the dependency's path as the manifest
 wrote it, never absolute. `git` is always a commit id. Each fetched package carries the checksum of
-its tree.
+its tree. Each node records a SHA-256 digest of its parsed manifest inputs in dependency-name
+order. Whitespace and comments do not change that digest. Replay checks both directions of every
+selected edge, versions, source locations, graph closure and dev-only reachability. E6108 means
+the graph is stale; run `grail update` explicitly. Path source files remain live.
 
 ```json
 {
-  "lock": 1,
+  "lock": 2,
   "root": "demo",
   "packages": [
     {
       "name": "logging",
       "version": "1.2.0",
       "source": "registry",
+      "manifest": "<sha256 of parsed manifest inputs>",
       "index": "https://example/grail-index.git",
       "tarball": "<sha256 of the archive>",
       "checksum": "<sha256 of the unpacked tree>",
