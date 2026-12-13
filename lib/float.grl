@@ -6,20 +6,23 @@ module float;
 // decides all but a vanishing fraction of inputs), else an exact big-integer division. `strings`
 // (`parse_f64`) and `json` share it; each checks its own grammar first.
 
-pub const INFINITY_BITS: u64 = 9218868437227405312;
-const SIGN_BIT: u64 = 9223372036854775808;
+pub const INFINITY_BITS: u64 = 0x7FF0000000000000;
+const SIGN_BIT: u64 = 0x8000000000000000;
+// The implicit leading bit of a normal double, and the first value past a 53-bit mantissa.
+const HIDDEN_BIT: u64 = 1 << 52;
+const MANTISSA_LIMIT: u64 = 1 << 53;
 
 // The bits of the positive value int_digits.frac_digits * 10^exponent (the runs are ASCII digits;
 // either may be empty). INFINITY_BITS when it rounds beyond the largest double; 0 below the
 // smallest subnormal.
-pub fn digits_to_bits<a, b>(int_digits: &a [u8], frac_digits: &b [u8], exponent: i64) -> u64 {
+pub fn digits_to_bits(int_digits: &[u8], frac_digits: &[u8], exponent: i64) -> u64 {
     // The first 19 significant digits in w, and the power of ten that scales w to the value.
     mut w: u64 = 0;
     mut taken: u64 = 0;
     mut q := exponent;
     mut truncated := false;
     for i in int_digits.len() {
-        d := int_digits[i].u64() - 48;
+        d := (int_digits[i] - b'0').u64();
         if taken < 19 {
             if (taken != 0) || (d != 0) {
                 w = w * 10 + d;
@@ -33,7 +36,7 @@ pub fn digits_to_bits<a, b>(int_digits: &a [u8], frac_digits: &b [u8], exponent:
         }
     }
     for i in frac_digits.len() {
-        d := frac_digits[i].u64() - 48;
+        d := (frac_digits[i] - b'0').u64();
         if taken < 19 {
             if (taken != 0) || (d != 0) {
                 w = w * 10 + d;
@@ -55,17 +58,12 @@ pub fn digits_to_bits<a, b>(int_digits: &a [u8], frac_digits: &b [u8], exponent:
     }
     if !truncated {
         // Clinger: w and 10^|q| are exact doubles, so one correctly rounded operation is the answer.
-        if (w <= 9007199254740992) && (q >= -22) && (q <= 22) {
+        if (w <= MANTISSA_LIMIT) && (q >= -22) && (q <= 22) {
             x := w.f64();
             // 10^k for k <= 22 is exact, and so is every product on the way to it.
             mut scale := 1.0;
-            mut k := q;
-            if k < 0 {
-                k = -k;
-            }
-            while k > 0 {
+            for k in q.abs().u64() {
                 scale = scale * 10.0;
-                k -= 1;
             }
             if q >= 0 {
                 return (x * scale).bits();
@@ -83,14 +81,14 @@ pub fn digits_to_bits<a, b>(int_digits: &a [u8], frac_digits: &b [u8], exponent:
             return r;
         }
     }
-    return slow_path(int_digits, frac_digits, exponent);
+    slow_path(int_digits, frac_digits, exponent)
 }
 // The double nearest a parsed value, with its sign.
 pub fn from_bits_signed(magnitude: u64, negative: bool) -> f64 {
     if negative {
         return f64::from_bits(magnitude | SIGN_BIT);
     }
-    return f64::from_bits(magnitude);
+    f64::from_bits(magnitude)
 }
 
 const ERROR: u64 = u64::MAX;
@@ -104,7 +102,7 @@ fn lemire(q: i64, w_in: u64) -> u64 {
     if q > 308 {
         return INFINITY_BITS;
     }
-    lz := leading_zeros(w_in);
+    lz := w_in.leading_zeros().u64();
     w := w_in << lz;
     index := (q + 342).u64() * 2;
     hi5 := hex_word(POW5, index);
@@ -113,7 +111,7 @@ fn lemire(q: i64, w_in: u64) -> u64 {
     mut lo := first.0;
     mut hi := first.1;
     // Precision 55: the low 9 bits of hi below the 55 kept ones.
-    if (hi & 511) == 511 {
+    if (hi & 0x1FF) == 0x1FF {
         second := mul128(w, lo5);
         sum := lo.wrap_add(second.1);
         if sum < lo {
@@ -138,8 +136,8 @@ fn lemire(q: i64, w_in: u64) -> u64 {
         mantissa += mantissa & 1;
         mantissa = mantissa >> 1;
         // A subnormal that rounded up to the smallest normal carries exponent 1.
-        if mantissa >= 4503599627370496 {
-            return 4503599627370496;
+        if mantissa >= HIDDEN_BIT {
+            return HIDDEN_BIT;
         }
         return mantissa;
     }
@@ -153,88 +151,57 @@ fn lemire(q: i64, w_in: u64) -> u64 {
     }
     mantissa += mantissa & 1;
     mantissa = mantissa >> 1;
-    if mantissa >= 9007199254740992 {
-        mantissa = 4503599627370496;
+    if mantissa >= MANTISSA_LIMIT {
+        mantissa = HIDDEN_BIT;
         power2 += 1;
     }
-    mantissa = mantissa - 4503599627370496;
+    mantissa -= HIDDEN_BIT;
     if power2 >= 2047 {
         return INFINITY_BITS;
     }
-    return (power2.u64() << 52) | mantissa;
+    (power2.u64() << 52) | mantissa
 }
 // Word i of a table of 16-hex-digit words.
-fn hex_word<a>(table: &a [u8], i: u64) -> u64 {
+fn hex_word(table: &[u8], i: u64) -> u64 {
     mut v: u64 = 0;
     base := i * 16;
     for k in 16 {
-        c := table[base + k].u64();
-        if c >= 97 {
-            v = (v << 4) | (c - 87);
-        } else {
-            v = (v << 4) | (c - 48);
-        }
+        c := table[base + k];
+        digit := if c >= b'a' { c - b'a' + 10 } else { c - b'0' };
+        v = (v << 4) | digit.u64();
     }
-    return v;
+    v
 }
 fn power(q: i64) -> i64 {
-    return ((q * 217706) >> 16) + 63;
-}
-fn leading_zeros(x: u64) -> u64 {
-    mut n: u64 = 0;
-    mut v := x;
-    if (v >> 32) == 0 {
-        n += 32;
-        v = v << 32;
-    }
-    if (v >> 48) == 0 {
-        n += 16;
-        v = v << 16;
-    }
-    if (v >> 56) == 0 {
-        n += 8;
-        v = v << 8;
-    }
-    if (v >> 60) == 0 {
-        n += 4;
-        v = v << 4;
-    }
-    if (v >> 62) == 0 {
-        n += 2;
-        v = v << 2;
-    }
-    if (v >> 63) == 0 {
-        n += 1;
-    }
-    return n;
+    ((q * 217706) >> 16) + 63
 }
 // The full 128-bit product as (low word, high word).
 fn mul128(a: u64, b: u64) -> (u64, u64) {
-    a0 := a & 4294967295;
+    a0 := a & 0xFFFFFFFF;
     a1 := a >> 32;
-    b0 := b & 4294967295;
+    b0 := b & 0xFFFFFFFF;
     b1 := b >> 32;
     p00 := a0 * b0;
     p01 := a0 * b1;
     p10 := a1 * b0;
     p11 := a1 * b1;
-    mid := (p00 >> 32) + (p01 & 4294967295) + (p10 & 4294967295);
-    lo := (mid << 32) | (p00 & 4294967295);
+    mid := (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF);
+    lo := (mid << 32) | (p00 & 0xFFFFFFFF);
     hi := p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
-    return (lo, hi);
+    (lo, hi)
 }
 // The slow path's input: the significant digits and their scale.
-fn slow_path<a, b>(int_digits: &a [u8], frac_digits: &b [u8], exponent: i64) -> u64 {
+fn slow_path(int_digits: &[u8], frac_digits: &[u8], exponent: i64) -> u64 {
     mut digits := u8[];
     mut scale := exponent;
     for i in int_digits.len() {
-        d := int_digits[i].u64() - 48;
+        d := (int_digits[i] - b'0').u64();
         if (digits.len() != 0) || (d != 0) {
             digits.push(d.u8());
         }
     }
     for i in frac_digits.len() {
-        d := frac_digits[i].u64() - 48;
+        d := (frac_digits[i] - b'0').u64();
         if (digits.len() != 0) || (d != 0) {
             digits.push(d.u8());
         }
@@ -244,7 +211,7 @@ fn slow_path<a, b>(int_digits: &a [u8], frac_digits: &b [u8], exponent: i64) -> 
         digits.pop().expect("digits is not empty");
         scale += 1;
     }
-    return decimal_to_f64(&digits, scale);
+    decimal_to_f64(&digits, scale)
 }
 
 // 5^q for q in -342..=308, each normalized to 128 bits (top bit set) and truncated: fast_float's
@@ -255,7 +222,7 @@ static POW5: string = "eef453d6923bd65a113faa2906a13b3f9558b4661b6565f84ac7ca59a
 const MAX_DIGITS: u64 = 800;
 // The slow path: exact big-integer division, correctly rounded (half to even). `input` is the
 // significant digits (no leading or trailing zeros), the value digits * 10^scale_in.
-fn decimal_to_f64<a>(input: &a [u8], scale_in: i64) -> u64 {
+fn decimal_to_f64(input: &[u8], scale_in: i64) -> u64 {
     if input.len() == 0 {
         return 0;
     }
@@ -342,49 +309,49 @@ fn decimal_to_f64<a>(input: &a [u8], scale_in: i64) -> u64 {
     if (rest > half) || ((rest == half) && (sticky || ((m & 1) == 1))) {
         m += 1;
     }
-    if m == 9007199254740992 {
-        m = 4503599627370496;
+    if m == MANTISSA_LIMIT {
+        m = HIDDEN_BIT;
         unit += 1;
     }
-    if m < 4503599627370496 {
+    if m < HIDDEN_BIT {
         return m;
     }
     if unit + 52 > 1023 {
         return INFINITY_BITS;
     }
-    return (unit + 52 + 1023).u64() * 4503599627370496 + (m - 4503599627370496);
+    (unit + 52 + 1023).u64() * HIDDEN_BIT + (m - HIDDEN_BIT)
 }
 fn pow10(k: u64) -> f64 {
     mut x := 1.0;
     for i in k {
         x = x * 10.0;
     }
-    return x;
+    x
 }
 // Little-endian base-2^32 naturals, trimmed (no high zero limbs; zero is empty).
-fn big_mul_add<a>(x: &a mut u64[], m: u64, add: u64) {
+fn big_mul_add(x: &mut u64[], m: u64, add: u64) {
     mut carry := add;
     for i in x.len() {
         v := x[i] * m + carry;
-        x[i] = v & 4294967295;
+        x[i] = v & 0xFFFFFFFF;
         carry = v >> 32;
     }
     if carry != 0 {
         x.push(carry);
     }
 }
-fn big_from_digits<a>(digits: &a [u8]) -> u64[] {
+fn big_from_digits(digits: &[u8]) -> u64[] {
     mut x := u64[];
     for d in digits {
         big_mul_add(&mut x, 10, d.u64());
     }
     big_trim(&mut x);
-    return x;
+    x
 }
-fn big_mul_pow10<a>(x: &a mut u64[], k: u64) {
+fn big_mul_pow10(x: &mut u64[], k: u64) {
     mut left := k;
     while left >= 9 {
-        big_mul_add(&mut x, 1000000000, 0);
+        big_mul_add(&mut x, 1_000_000_000, 0);
         left -= 9;
     }
     while left > 0 {
@@ -392,12 +359,12 @@ fn big_mul_pow10<a>(x: &a mut u64[], k: u64) {
         left -= 1;
     }
 }
-fn big_trim<a>(x: &a mut u64[]) {
+fn big_trim(x: &mut u64[]) {
     while (x.len() != 0) && (x[x.len() - 1] == 0) {
         x.pop().expect("x is not empty");
     }
 }
-fn big_bits<a>(x: &a u64[]) -> u64 {
+fn big_bits(x: &u64[]) -> u64 {
     if x.len() == 0 {
         return 0;
     }
@@ -407,9 +374,9 @@ fn big_bits<a>(x: &a u64[]) -> u64 {
         top = top >> 1;
         b += 1;
     }
-    return (x.len() - 1) * 32 + b;
+    (x.len() - 1) * 32 + b
 }
-fn big_shl<a>(x: &a u64[], n: u64) -> u64[] {
+fn big_shl(x: &u64[], n: u64) -> u64[] {
     mut out := u64[];
     for i in n / 32 {
         out.push(0u64);
@@ -418,17 +385,17 @@ fn big_shl<a>(x: &a u64[], n: u64) -> u64[] {
     mut carry: u64 = 0;
     for i in x.len() {
         v := (x[i] << bit) | carry;
-        out.push(v & 4294967295);
+        out.push(v & 0xFFFFFFFF);
         carry = v >> 32;
     }
     if carry != 0 {
         out.push(carry);
     }
     big_trim(&mut out);
-    return out;
+    out
 }
 // 0 less, 1 equal, 2 greater.
-fn big_cmp<a, b>(x: &a u64[], y: &b u64[]) -> u64 {
+fn big_cmp(x: &u64[], y: &u64[]) -> u64 {
     if x.len() < y.len() {
         return 0;
     }
@@ -445,9 +412,9 @@ fn big_cmp<a, b>(x: &a u64[], y: &b u64[]) -> u64 {
             return 2;
         }
     }
-    return 1;
+    1
 }
-fn big_sub<a, b>(x: &a mut u64[], y: &b u64[]) {
+fn big_sub(x: &mut u64[], y: &u64[]) {
     mut borrow: u64 = 0;
     for i in x.len() {
         mut sub := borrow;
@@ -456,7 +423,7 @@ fn big_sub<a, b>(x: &a mut u64[], y: &b u64[]) {
         }
         v := x[i];
         if v < sub {
-            x[i] = v + 4294967296 - sub;
+            x[i] = v + (1 << 32) - sub;
             borrow = 1;
         } else {
             x[i] = v - sub;
@@ -465,7 +432,7 @@ fn big_sub<a, b>(x: &a mut u64[], y: &b u64[]) {
     }
     big_trim(&mut x);
 }
-fn big_shr1<a>(x: &a mut u64[]) {
+fn big_shr1(x: &mut u64[]) {
     mut carry: u64 = 0;
     mut i := x.len();
     while i > 0 {
