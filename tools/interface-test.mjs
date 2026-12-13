@@ -237,13 +237,19 @@ function replacePayload(bytes, record, body) {
   ]);
 }
 // The payload offsets of one function record: its effects bytes and the start of its body field.
+// The walk follows the writer's field order (iface_enc_fn); the body is the record's last field, so
+// a walk that does not end exactly at the record's end means the layout moved, and the test says so
+// instead of editing the wrong bytes.
 function fnLayout(bytes, name) {
   for (const record of frame(bytes)) {
     if (record.tag !== 13) continue;
     const p = payload(bytes, record);
     if (p.str().toString() !== name) continue;
     const at = effectsAt(bytes, p.at);
-    return { record, safety: at.safety, noAlloc: at.noAlloc, noPanic: at.noPanic, body: at.noPanic + 3 }; // no_block, deterministic, then the body
+    const body = at.noPanic + 3; // no_block, deterministic, then the body
+    const [length, text] = readVar(bytes, body);
+    assert.equal(text + length, record.end, `${name}: the function record's layout no longer matches iface_enc_fn (the body is not its last field where the walk ends); update effectsAt`);
+    return { record, safety: at.safety, noAlloc: at.noAlloc, noPanic: at.noPanic, body };
   }
   assert.fail(`no function record named ${name}`);
 }
@@ -262,6 +268,7 @@ function effectsAt(bytes, from) {
   }
   const safety = at + 1;
   at += 2; // @strict and unsafe fn
+  at = skipVar(bytes, at); // the values the function keeps (format 21)
   const [params, afterParams] = readVar(bytes, at);
   at = afterParams;
   for (let i = 0; i < params; i += 1) at = skipType(bytes, at);
@@ -1158,8 +1165,9 @@ function proveGenericBodies() {
   assert.equal(ran.stdout, expected.stdout, 'generics: the separately compiled program prints something else');
 
   // (e4) The interface is checked, not trusted: a template without its body is refused by name. The
-  // body is the last field of the template's record, so emptying it is one byte: the record is
-  // rebuilt with its payload cut at the body, the length re-encoded, the file re-sealed.
+  // body is the last field of the template's record (fnLayout checks that), so emptying it is one
+  // byte: the record is rebuilt with its payload cut at the body, the length re-encoded, the file
+  // re-sealed.
   const edited = join(work, 'generics-nobody');
   mkdirSync(edited, { recursive: true });
   for (const file of interfaceFiles(ifaces)) writeFileSync(join(edited, file.split('/').pop()), readFileSync(file));
