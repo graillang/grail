@@ -140,7 +140,7 @@ const listed = run(['test', '--list'], demo).stdout;
 for (const name of ['tests/smoke.grl', 'tests/bad.grl', 'tests/second.grl']) assert.ok(listed.includes(name), `--list names ${name}: ${listed}`);
 assert.match(listed, /3 tests selected/);
 assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0 skipped 0/);
-// Affected runs compare linked images, not source timestamps or exported interfaces.
+// Affected runs must retest open worlds, even with identical binaries.
 {
   const dir = join(work, 'affected');
   run(['new', 'affected']);
@@ -150,11 +150,12 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
   writeFileSync(join(dir, 'tests/value.grl'), 'use helper; fn main() { assert(helper::value() == 1); }\n');
   const args = ['test', '--affected', '--jobs', '2'];
   assert.match(run(args, dir).stdout, /passed 2 failed 0 skipped 0/);
-  assert.match(run([...args, '--fail-fast'], dir).stdout, /passed 0 failed 0 skipped 2/);
-  writeFileSync(join(dir, 'target/tests/tests-value.grl.passed'), 'x'.repeat(64));
-  const repaired = run(args, dir).stdout;
-  assert.match(repaired, /value.grl ... ok/);
-  assert.match(repaired, /smoke.grl ... unchanged/);
+  assert.match(run([...args, '--fail-fast'], dir).stdout, /passed 2 failed 0 skipped 0/);
+  writeFileSync(join(dir, 'tests/file.grl'), 'use host; fn main(){assert(host::exists("flag")==0);}');
+  run(args, dir);
+  writeFileSync(join(dir, 'flag'), '');
+  assert.equal(run(args, dir, false).status, 1);
+  rmSync(join(dir, 'tests/file.grl'));
   setValue(2);
   for (let i = 0; i < 2; i++) {
     const bad = run(args, dir, false);
@@ -166,7 +167,36 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
   assert.match(run(['test'], dir).stdout, /passed 2 failed 0 skipped 0/);
   checks++;
 }
-// The shards partition the three tests between them, in the filesystem's order, so which shard holds
+// Keep slot zero running while corrupting the completed second worker's receipt.
+{
+  const dir = join(work, 'receipts');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'a.grl'), 'use host; fn main(){for i in 3000 {if host::exists("done") != 0 {return;} host::sleep_ms(10);} assert(false);}');
+  writeFileSync(join(dir, 'b.grl'), 'fn main(){assert(true);}');
+  for (const damage of ['missing', 'truncated', 'duplicate', 'wrong slot', 'wrong status']) {
+    const child = Bun.spawn([grail, 'test', '--jobs', '2', 'b.grl', 'a.grl', './b.grl'], { cwd: dir, stdout: 'pipe' });
+    const base = join(dir, 'target/tests');
+    let path;
+    for (let i = 0; i < 2000; i++) {
+      await Bun.sleep(10);
+      if (!existsSync(base)) continue;
+      path = join(base, readdirSync(base)[0] ?? '', '1.rc');
+      if (existsSync(path) && readFileSync(path, 'utf8').endsWith('\n')) break;
+    }
+    const record = readFileSync(path, 'utf8');
+    if (damage === 'missing') rmSync(path);
+    else writeFileSync(path, { truncated: record.slice(0, -1), duplicate: record.repeat(2),
+      'wrong slot': record.replace('/1 ', '/0 '), 'wrong status': record.replace(' 0 ', ' 1 ') }[damage]);
+    writeFileSync(join(dir, 'done'), '');
+    assert.equal(await child.exited, 1, damage);
+    const out = await new Response(child.stdout).text();
+    assert.match(out, /E6102/);
+    assert.match(out, /passed 1 failed 1 skipped 0/);
+    rmSync(join(dir, 'done'));
+    checks++;
+  }
+}
+// The shards partition the three tests between them, in sorted order, so which shard holds
 // the failing tests/bad.grl is not fixed: each shard's exit status follows its own failures.
 {
   let passed = 0, failed = 0;

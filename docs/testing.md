@@ -12,7 +12,7 @@ set.
   directory) it forwards every argument to `tools/test-native.mjs`. That is one engine, not two: the
   semantics of `grail test --filter ffi- --jobs 8` and `bun tools/test-native.mjs --filter ffi- --jobs 8`
   are the same by construction, and every gate that calls the tool directly keeps working.
-- **In a project** (`grail new`, a `grail.pkg` and programs under `tests/`) it compiles each selected
+- **In a project** (`grail new`, a `grail.toml` and programs under `tests/`) it compiles each selected
   program and runs it; a non-zero exit is the failure. Paths on the command line are files or
   directories, and the default is `tests/`.
 
@@ -28,20 +28,19 @@ did, so `grail test` is a gate in a script.
 | `--shard i/n` | run shard i of n, by position |
 | `--jobs N` | run N in flight: the corpus engine starts N child processes, one stripe of cases each, and a project starts one child per test with a per-test log. The report is still in case order, `--fail-fast` included |
 | `--fail-fast` | stop at the first failure. With `--jobs N` the tests already running finish, and the ones that never started are reported as `skipped` |
-| `--affected` | project only: skip execution of unchanged, previously passing test binaries (see below) |
+| `--affected` | project only: rerun every case whose inputs are not closed (see below) |
 | `--update` | corpus only: rewrite the expectations of the selected cases that differ, and nothing else |
 
-For deterministic project tests, repeat `grail test --affected --jobs 4` while editing. The first
-run builds and runs every selected test. Later runs still build (using the quiet build cache for
-non-debug Linux targets), then compare the linked executable's content digest with the last
-successful affected run in `target/tests/*.passed`. This catches implementation-only changes in
-dependencies. A change to a shared module can also change **multiple** executables. An identical
-image prints `unchanged` and counts as skipped, never as a fresh pass. A failed test runs again.
-`--list` lists candidates before building; filters and shards apply before reuse.
+Project tests freeze a sorted plan of distinct paths, filter before sharding and reject empty
+runs. Each run claims a fresh directory under `target/tests`, then assigns numeric slots.
+The coordinator joins every worker and checks its complete, exclusive terminal record against
+the run, slot, path and observed status. Missing, malformed and duplicate results are failures,
+not skips. Only fail-fast can skip a case the coordinator never launched.
 
-This does **not** track files read at runtime, environment variables, time or other external state.
-Run plain `grail test` for those tests and in CI. It always executes the selected tests and clears
-those tests' saved results.
+`--affected` may use quiet build caching. Every project program currently has an open execution
+environment: the runner cannot seal files (including absence), clocks, process inputs or other
+providers. It therefore always executes the selection. A matching binary alone is not evidence
+that a previous answer still holds. Full CI must still use plain `grail test`.
 
 `--update` rewrites a case's `stdout` and `status`, because those are what a run observes exactly. A
 `stderr` pin and a `signal` pin are contracts of their own (a rejection's diagnostic above all), so a

@@ -9450,6 +9450,7 @@ struct TestOptions {
     affected: bool,
     // `--one FILE`: the mode `--jobs` uses to run exactly one test in a child process.
     one: u8[],
+    slot: u8[],
     fail_fast: u64,
     update: u64,
     jobs: u64,
@@ -9531,6 +9532,7 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         list: 0,
         affected: false,
         one: u8[],
+        slot: u8[],
         fail_fast: 0,
         update: 0,
         jobs: 1,
@@ -9558,9 +9560,11 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
             o.list = 1;
         } else if eq(a, "--affected") {
             o.affected = true;
-        } else if eq(a, "--one") && (i + 1 < args.len()) {
+        } else if eq(a, "--one") && (i + 2 < args.len()) {
             i += 1;
             o.one = item(&args, i);
+            i += 1;
+            o.slot = item(&args, i);
         } else if eq(a, "--fail-fast") {
             o.fail_fast = 1;
         } else if eq(a, "--update") {
@@ -9657,34 +9661,32 @@ fn test_build_flags<a>(o: &a TestOptions) -> u8[][] {
     }
     return flags;
 }
-// One binary name per test program, derived from its own path: `tests/a/x.grl` is
-// `target/tests/tests-a-x.grl`, so two tests with the same file name never share an output and a
-// `--jobs` child's build cannot collide with another's.
-fn test_binary<a>(file: &a [u8]) -> u8[] {
-    mut out := copy("target/tests/");
-    for i in file.len() {
-        ch := file[i];
-        if is_sep(ch.u64()) {
-            out.push(45);
-        } else {
-            out.push(ch);
+// Atomic namespace claim. Within a fresh directory decimal ordinals are injective;
+// reserve each log exclusively before starting any worker, including on case-folding hosts.
+fn test_directory() -> u8[] {
+    host::mkdir("target");
+    host::mkdir("target/tests");
+    base := host::now_us();
+    for n in 100 {
+        dir := cat("target/tests/run-", decimal(base + n));
+        if host::mkdir(dir) == 0 {
+            return dir;
         }
     }
-    return out;
+    return u8[];
 }
-fn test_log<a>(file: &a [u8]) -> u8[] {
-    mut out := test_binary(file);
-    push_bytes(&mut out, ".log");
-    return out;
+fn test_slot<a>(dir: &a [u8], i: u64) -> u8[] {
+    return path_join(dir, decimal(i));
 }
-fn test_rc<a>(file: &a [u8]) -> u8[] {
-    mut out := test_binary(file);
-    push_bytes(&mut out, ".rc");
+fn test_record<a, b>(slot: &a [u8], file: &b [u8], status: u64) -> u8[] {
+    mut out := cat(slot, " ");
+    push_bytes(&mut out, decimal(status));
+    out.push(32);
+    push_bytes(&mut out, decimal(file.len()));
+    out.push(58);
+    push_bytes(&mut out, file);
+    out.push(10);
     return out;
-}
-fn has_shell() -> bool {
-    mut probe := u8[][copy("sh"), copy("-c"), copy("exit 0")];
-    return host::command(probe) == 0;
 }
 // `FAIL FILE`, then the source, what was expected, what happened and what the program printed.
 fn test_failure<a, b>(file: &a [u8], status: u64, log_path: &b [u8], note: &b [u8]) {
@@ -9715,9 +9717,7 @@ fn test_failure<a, b>(file: &a [u8], status: u64, log_path: &b [u8], note: &b [u
     }
     return;
 }
-// 256 is an internal result, not a process exit status. Compare the actual linked
-// image, not the interface hashes: a private dependency edit can change the answer.
-fn test_run_here<a, b, d>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> u64 {
+fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> u64 {
     // In a project, a test sees the root's modules and every dependency's - its dev-dependencies
     // too, which no other build sees (docs/packages.md): the plan grail.lock already resolved.
     mut modules := u8[][];
@@ -9730,52 +9730,28 @@ fn test_run_here<a, b, d>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> u64 {
             modules.push(item(&p.modules, i));
         }
     }
-    out := test_binary(file);
-    stamp := cat(out, ".passed");
-    mut previous := u8[];
-    if o.affected && (file_size_follow(stamp) == 64) {
-        previous = read_if_present(stamp);
-    }
-    // A failed (even interrupted) full run must not leave a previous pass live.
-    if host::exists(stamp) != 0 {
-        if host::remove(stamp, 0) != 0 {
-            say2("grail test: cannot invalidate ", stamp);
-            return 1;
-        }
-    }
+    out := cat(o.slot, ".bin");
     status := compile(h: h, entry: file[..], modules: &modules, output: out[..], target: o.target[..], flags: test_bits(&o));
     if status != 0 {
         return status;
     }
-    mut key := u8[];
-    if o.affected {
-        key = store_hash(host::read_file(out));
-        if eq(key, previous) {
-            cache_checked_write(stamp, key);
-            return 256;
-        }
-    }
     mut one := u8[][path_join(".", out)];
-    result := host::command(one);
-    if o.affected && (result == 0) {
-        cache_checked_write(stamp, key);
-    }
-    return result;
+    return host::command(one);
 }
-// Report a hit through the result file so no test exit code is reserved.
 fn test_one_mode<a>(o: &a TestOptions) -> u64 {
     h := home();
     if h.runtime.len() == 0 {
         return 1;
     }
-    host::mkdir("target");
-    host::mkdir("target/tests");
     result := test_run_here(&h, &o, o.one);
-    if (result == 0) || (result == 256) {
-        if host::write_file(test_rc(o.one), decimal(result)) != 0 {
-            return 1;
-        }
-        return 0;
+    record := test_record(o.slot, o.one, result);
+    fd := host::open(cat(o.slot, ".rc"), 3);
+    if fd > 9223372036854775807 {
+        return 1;
+    }
+    written := host::write_fd(fd, record);
+    if (host::close(fd) != 0) || (written != record.len()) {
+        return 1;
     }
     return result;
 }
@@ -9830,20 +9806,33 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
     } else {
         collect("tests", &mut files);
     }
-    // Selection: a substring of the program's path, then one shard of the survivors, both by
-    // position, which is what the corpus engine's --filter and --shard mean as well.
-    mut selected := u8[][];
+    // Freeze a sorted, deduplicated plan. Keep .. components (which can cross symlinks).
+    mut order := u64[];
     for i in files.len() {
-        f := item(&files, i);
-        if !contains(f, o.filter) {
+        while starts(files[i], "./") {
+            files[i] = tail_from(files[i], 2);
+        }
+        if !contains(files[i], o.filter) {
             continue;
         }
-        if o.shard_count != 0 {
-            if i % o.shard_count != o.shard_index - 1 {
-                continue;
-            }
+        mut j := order.len();
+        order.push(i);
+        while (0 < j) && bytes_less(files[i], files[order[j - 1]]) {
+            order[j] = order[j - 1];
+            j -= 1;
         }
-        selected.push(f);
+        order[j] = i;
+    }
+    mut selected := u8[][];
+    mut pos: u64 = 0;
+    for i in order.len() {
+        if (i != 0) && eq(files[order[i]], files[order[i - 1]]) {
+            continue;
+        }
+        if (o.shard_count == 0) || (pos % o.shard_count == o.shard_index - 1) {
+            selected.push(item(&files, order[i]));
+        }
+        pos += 1;
     }
     if o.list != 0 {
         for i in selected.len() {
@@ -9857,130 +9846,77 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
     }
     if selected.len() == 0 {
         say("grail test: no tests found (put programs in tests/)");
-        test_summary(0, 0, 0);
-        return 0;
+        return 1;
     }
-    host::mkdir("target");
-    host::mkdir("target/tests");
-    if !has_shell() {
-        // No POSIX shell (Windows): run in process, one at a time, with the programs' own output
-        // going to the terminal instead of a per-test log.
-        mut passed: u64 = 0;
-        mut failed: u64 = 0;
-        mut skipped: u64 = 0;
-        for i in selected.len() {
-            f := item(&selected, i);
-            status := test_run_here(&h, &o, f);
-            host::print("test ");
-            host::print(f);
-            if status == 256 {
-                say(" ... unchanged");
-                skipped += 1;
-            } else if status == 0 {
-                say(" ... ok");
-                passed += 1;
-            } else {
-                say(" ... FAILED");
-                test_failure(f, status, "", "no shell: the program's output went to the terminal");
-                failed += 1;
-                if o.fail_fast != 0 {
-                    test_summary(passed, failed, skipped + selected.len() - i - 1);
-                    return 1;
-                }
-            }
-        }
-        test_summary(passed, failed, skipped);
-        return failed != 0;
+    dir := test_directory();
+    if dir.len() == 0 {
+        say("error[E6101]: test work paths are not unique");
+        return 1;
     }
-    // One `sh` script, `--jobs N` tests in flight, each a child process running exactly one test
-    // (`--one`) with its output in a per-test log and its exit status in a per-test `.rc` file. The
-    // parent reports in case order, so the report does not depend on which test finished first.
-    mut stop := copy("target/tests/.stop");
-    host::remove(stop, 0);
-    // A status or log left by an earlier run would let a test this run never started report as ok;
-    // the child writes both, so their absence is the only evidence that it ran.
+    status := run_plan(&o, &selected, dir);
+    host::remove(dir, 1);
+    return status;
+}
+fn run_plan<a, b, d>(o: &a TestOptions, selected: &b u8[][], dir: &d [u8]) -> u64 {
     for i in selected.len() {
-        host::remove(test_rc(item(&selected, i)), 0);
-        host::remove(test_log(item(&selected, i)), 0);
-    }
-    mut jobs := o.jobs;
-    if (jobs == 0) || (selected.len() < jobs) {
-        jobs = selected.len();
-    }
-    exe := host::exe_path();
-    mut script := u8[];
-    mut w: u64 = 0;
-    while w < jobs {
-        push_bytes(&mut script, "(\n");
-        mut i := w;
-        while i < selected.len() {
-            f := item(&selected, i);
-            log_path := test_log(f);
-            rc_path := test_rc(f);
-            if o.fail_fast != 0 {
-                push_bytes(&mut script, "if [ ! -e ");
-                sh_word(&mut script, stop);
-                push_bytes(&mut script, " ]; then\n");
-            }
-            sh_word(&mut script, exe);
-            push_bytes(&mut script, " test --one ");
-            sh_word(&mut script, f);
-            flags := test_build_flags(&o);
-            for j in flags.len() {
-                script.push(32);
-                sh_word(&mut script, item(&flags, j));
-            }
-            push_bytes(&mut script, " > ");
-            sh_word(&mut script, log_path);
-            // A successful child recorded 0 or 256. Only failures (including a
-            // killed child) use the shell status and trigger --fail-fast.
-            push_bytes(&mut script, " 2>&1 || { printf '%s' \"$?\" > ");
-            sh_word(&mut script, rc_path);
-            if o.fail_fast != 0 {
-                push_bytes(&mut script, "; printf 1 > ");
-                sh_word(&mut script, stop);
-            }
-            push_bytes(&mut script, "; }\n");
-            if o.fail_fast != 0 {
-                push_bytes(&mut script, "fi\n");
-            }
-            i += jobs;
+        fd := host::open(cat(test_slot(dir, i), ".log"), 3);
+        if (fd > 9223372036854775807) || (host::close(fd) != 0) {
+            say("error[E6101]: test work paths are not unique");
+            return 1;
         }
-        push_bytes(&mut script, ") &\n");
-        w += 1;
     }
-    push_bytes(&mut script, "wait\n");
-    mut shell := u8[][copy("sh"), copy("-c"), script];
-    host::command(shell);
+    flags := test_build_flags(&o);
+    exe := host::exe_path();
+    mut pids := u64[];
     mut passed: u64 = 0;
     mut failed: u64 = 0;
     mut skipped: u64 = 0;
-    mut i: u64 = 0;
-    while i < selected.len() {
+    for i in selected.len() {
+        // The append-only PID list is also the exact started prefix. Stop admitting work
+        // after fail-fast, but always drain every outstanding child in plan order.
+        while (pids.len() < selected.len()) && ((failed == 0) || (o.fail_fast == 0)) && (pids.len() - i < o.jobs) {
+            j := pids.len();
+            slot := test_slot(dir, j);
+            mut args := u8[][copy(exe), copy("test"), copy("--one"), item(&selected, j), copy(slot)];
+            for k in flags.len() {
+                args.push(item(&flags, k));
+            }
+            fd := host::open(cat(slot, ".log"), 1);
+            if fd > 9223372036854775807 {
+                pids.push(fd);
+            } else {
+                pids.push(host::spawn(args, host::environment(), fd, fd));
+                host::close(fd);
+            }
+        }
         f := item(&selected, i);
         host::print("test ");
         host::print(f);
-        // No status file: --fail-fast stopped the run before this test started. (`host::read_file`
-        // aborts on a missing file, so the check is the file's existence, not its length.)
-        if host::exists(test_rc(f)) == 0 {
-            say(" ... skipped");
+        if i >= pids.len() {
+            say(" ... skipped (fail-fast)");
             skipped += 1;
-            i += 1;
             continue;
         }
-        status := number_of(host::read_file(test_rc(f)));
-        if status == 256 {
-            say(" ... unchanged");
-            skipped += 1;
+        slot := test_slot(dir, i);
+        mut status: u64 = 256;
+        if pids[i] <= 9223372036854775807 {
+            status = host::wait(pids[i]);
+        }
+        record := read_if_present(cat(slot, ".rc"));
+        log := cat(slot, ".log");
+        if (status > 255) || !eq(record, test_record(slot, f, status)) || (host::exists(log) == 0) {
+            say(" ... FAILED");
+            failed += 1;
+            say("error[E6102]: missing, malformed or duplicate test status");
+            test_failure(f, status, log, "worker infrastructure failure");
         } else if status == 0 {
             say(" ... ok");
             passed += 1;
         } else {
             say(" ... FAILED");
             failed += 1;
-            test_failure(f, status, test_log(f), "");
+            test_failure(f, status, log, "");
         }
-        i += 1;
     }
     test_summary(passed, failed, skipped);
     return failed != 0;
