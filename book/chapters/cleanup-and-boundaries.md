@@ -45,6 +45,9 @@ any derived pointer, including copies, offsets and casts. You cannot move, free 
 source while that pointer lives. An exclusive loan also prevents reading by another path. A record holding a raw pointer is
 thread-affine, so it cannot cross to another thread.
 
+The bounds prover discards active and shadowed range facts across a raw store, including
+loop-stability claims for potentially aliased descriptors.
+
 ### Handing a borrow back out
 
 `p.as_ref()` and `p.as_mut()` turn a pointer into a reference again. They may only be the *returned*

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Bounds proofs:** raw stores invalidate live and shadowed range facts and prevent hoisting a possibly overwritten loop descriptor.
+
 - **Typed raw writes:** `p.write(v)` checks and consumes `v` using the same assignment rules as `p.* = v`.
 
 - **Raw pointer loans:** pointers derived from references retain their borrow through last use, including copies, casts, offsets and loop backedges.
