@@ -520,3 +520,21 @@ has a verdict it adds one `remote STAMP GREEN|RED` line to the service's `post.t
 post-landing gate's own lines. The host needs the build dependencies `build.sh` names when one is
 missing (on Ubuntu: `build-essential ninja-build pkg-config libglib2.0-dev libpcre2-dev flex bison
 python3-venv`).
+
+### Windows before landing
+
+A change that can reach Windows output (the compiler's lowering or assembler, `os-windows.grl`,
+the runtime, the PE/COFF tools or `tests/windows-cases.json`) runs the fast Windows check on Linux
+before it lands, about four minutes on a loaded host:
+
+```sh
+GRAIL_TEST_FILTER='^(hello|empty-function-unwind|ffi-com-slot|ffi-call-abi|thread-join)$' \
+  GRAIL_COMPILER=$(bun tools/native.mjs build) bun tools/windows.mjs check
+```
+
+It builds x86-64 PE images and runs them under Wine, and checks the ARM64 COFF objects and images
+statically: calls with stack arguments, COM pointer calls, worker threads, unwind records and the
+assembler's `.seh_*` diagnostics. Without the filter the same command runs every Windows case (about
+fifteen minutes). Any corpus case runs as a Windows program under Wine too:
+`bun tools/test-native.mjs windows-x86_64 --filter REGEX --jobs 2`. ARM64 execution needs the
+`windows-11-arm` CI lane.

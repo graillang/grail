@@ -109,7 +109,11 @@ export function preflight() {
   const blockers = [];
   if (!host) blockers.push(`unsupported host ${process.platform}/${process.arch}; Grail CI supports linux/win32/darwin on x64/arm64/riscv64`);
   if (!stage0.exists) blockers.push(`no stage0 compiler: ${stage0.kind === 'env' ? process.env.GRAIL_COMPILER : 'published bootstrap'}`);
-  if (stage0.kind === 'bootstrap' && !bootstrap.fresh) blockers.push(`${bootstrap.detail}; set GRAIL_COMPILER to a tree-built compiler or refresh bootstraps`);
+  // A seed whose source manifest predates the tree still builds it (every lane's first step proves
+  // that), so staleness is reported, not a blocker; a seed whose bytes do not match the manifest is.
+  const notes = [];
+  if (stage0.kind === 'bootstrap' && !bootstrap.targetsMatch) blockers.push(`${bootstrap.detail}; set GRAIL_COMPILER to a tree-built compiler or refresh bootstraps`);
+  else if (stage0.kind === 'bootstrap' && !bootstrap.fresh) notes.push(`${bootstrap.detail}; refresh with bun tools/bootstrap.mjs update all`);
   const toolchain = host ? detectToolchain(host) : null;
   const windows = detectToolchain('windows-x86_64');
   if (toolchain && !toolchain.ready) blockers.push(`host toolchain incomplete: ${[...toolchain.missing, ...(toolchain.sdk.available ? [] : [toolchain.sdk.name])].join(', ')}`);
@@ -125,6 +129,7 @@ export function preflight() {
     windows,
     ready: blockers.length === 0,
     blockers,
+    notes,
   };
 }
 
