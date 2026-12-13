@@ -48,6 +48,8 @@
 
 - **Checking interpreter: provenance.** A pointer carries the block it was derived from, so `grail run --check` reports an out-of-bounds access through it even when the address lands in another live block; growth ends a vector's old block even when it grows in place. Programs that stay in bounds run unchanged: no corpus case reports an error.
 
+- **dns:** A TCP answer whose two-byte length prefix arrives in two segments is read correctly; the resolver used to overwrite the first byte and report a malformed reply or a timeout.
+
 - **Formatting:** a long assignment to a dereferenced place (`error.* = ...`) breaks its right-hand side instead of splitting `.*`.
 
 - **Checking interpreter:** `grail run --check` and `grail test --check` execute the checked typed IR in an interpreter instead of building it. A use after free or double free stops the run with the access, allocation and free sites (status 99); blocks live at exit are named by allocation site; unmodelled constructs (threads, epoll, foreign calls, SIMD) are reported as unsupported (status 98). `bun tools/test-check.mjs` holds every runnable corpus case to its native output and reports coverage (1018 of 1149 at introduction).
