@@ -81,6 +81,8 @@
 - **Definition nodes:** `grail check FILE --trace-reads OUT` writes a position-independent key for every declaration. Each key covers its tokens, positive and absent name lookups, applicable `impl` sets and recursive groups. The keys are not used for reuse yet; `tools/node-veto-test.mjs` checks them against compiler output. [Definition nodes](docs/design/edit-receipts.md#definition-nodes).
 - **Windows ARM64:** Win32 calls pass arguments past the seventh correctly (`x7`, then the stack), so `grail build`, processes and sockets work on ARM64 hardware. Pointer calls such as ConnectEx branch to the function, not through it.
 
+- **Windows unwind data:** a function with an empty frame no longer crashes the assembler; `.seh_stackalloc` of 0 or a partial slot is a diagnostic.
+
 - **span, sched:** `span::Span`'s fields are private, so `span_of` is the only way to make one. `sched::Config` fields declare their defaults: `sched::Config { workers: 2, .. }`.
 
 - **hash:** `Hasher`'s state is private; start one with `hash::hasher` or `hash::table_hasher`.
