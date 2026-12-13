@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **`mem::swap(&mut a, &mut b)`** exchanges two places of any type, moving each value into the other: nothing is copied, dropped or allocated, so `@no_alloc` code may use it. The two exclusive borrows keep the places apart (a place with itself, or two elements of one vector, is refused: use `v.swap(i, j)`). Replacing a value stays `x.replace(v)`.
+
 - **Fixed:** a consuming `for` loop over a generic `T[]` with `T` = u8 read words from the byte vector, so `vecs` methods such as `dedup` and `map` on a `u8[]` returned wrong elements.
 
 - **Check removal:** every bounds, overflow and SIMD-range check that the native front end removes is now confirmed by an independent validator (`compiler/validate.grl`). It rereads the guards, definitions and intervening writes for the exact access, and keeps the check if it cannot confirm the removal. `--verify-facts` now counts the same removals at every site. `GRAIL_REMOVALS=1` reports proposed and accepted removals. Under `@strict`, a refinement that only the prover could discharge (a static's baked length, a `par_for_zip` chunk length) is now reported as unproved. [Design](docs/design/check-removal.md)

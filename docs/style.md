@@ -204,8 +204,8 @@ must still wait goes in `task::shield(ms, ctx, f)`.
   indexing again.
 - **Live.** Give record fields declared defaults (`height: u32 = 0`) rather than repeating zeros at
   every construction site; `Config { width: 1920, .. }` fills only declared defaults.
-- **Live.** `x.replace(v)` and `opt.take()` instead of hand-written swaps. Don't call `.drop()` except
-  to end a borrow or release a resource early.
+- **Live.** `x.replace(v)`, `opt.take()` and `mem::swap(&mut a, &mut b)` instead of hand-written
+  swaps. Don't call `.drop()` except to end a borrow or release a resource early.
 - **Live.** `Copy` is for small plain values without destructors or borrows; everything else moves.
 - **Live.** A projection `a[i].f[j]` reads through the element: indices are checked once and only
   the value read is copied, so `data[b].gets[j]` loads one word, not the whole record. An index or

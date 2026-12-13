@@ -106,7 +106,9 @@ values only.
 `reference.replace(new_value)` replaces the stored value and returns the old one instead of
 dropping it: use it to move an owned value out of a reference. Its value argument is read before
 the swap, so `x := p.replace(p + 1)` leaves the old `p` in `x`; naming the place itself as
-the value, `a.replace(a)`, is refused.
+the value, `a.replace(a)`, is refused. `mem::swap(&mut a, &mut b)` exchanges two places of the
+same type without copying or allocating; the two exclusive borrows must not overlap, so two
+elements of one vector are swapped with `v.swap(i, j)` instead.
 
 Any element or field can be borrowed, whatever its size: `&mut v[i]` for an `f32[]`, `u32[]`,
 `i32[]` or byte vector, `for x in &mut v`, and `&mut rec.x` for a narrow field of an
