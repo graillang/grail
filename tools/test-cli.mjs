@@ -863,6 +863,14 @@ witness settlement_reachable(s: &Escrow) -> bool {
   assert.ok(formattedText.includes('witness settlement_reachable'), 'fmt preserved witness');
   checks++;
 
+  for (const option of ['--steps', '--traces']) {
+    for (const n of ['0', 'typo', '-2', '18446744073709551616', '18446744073709551615']) {
+      const r = run(['sim', escrowFile, option, n], dir, false);
+      assert.equal(r.status, 1);
+      assert.match(r.stdout + r.stderr, /E6103/);
+      assert.doesNotMatch(r.stdout, /PASS/);
+    }
+  }
   // 3. `grail sim` passing model (invariant passes + witness reached + stats printed)
   const simOk = spawnSync(grail, ['sim', escrowFile, '--steps', '30', '--traces', '500', '--seed', '42'], { cwd: dir, encoding: 'utf8', env });
   assert.equal(simOk.status, 0, `grail sim passing escrow failed\n${simOk.stdout}${simOk.stderr}`);

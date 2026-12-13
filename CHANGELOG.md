@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Simulation:** `grail sim` rejects invalid budgets and models without invariant checks (E6103).
+
 - **Project tests:** each run owns fresh, short work paths. Missing or corrupt results fail the run. `--affected` executes tests with unclosed inputs instead of trusting executable equality. [Test evidence](docs/testing.md).
 
 - **Typed reflection:** `fields(T)` checks field visibility and `x.@f` requires the concrete owner of `f`. Unrolling is budgeted.

@@ -4,6 +4,13 @@ Every suite runs from the repository root with Bun. The compiler is built on dem
 content under `.work/native/<hash>/`; the tools print the compiler path when `GRAIL_COMPILER` is not
 set.
 
+## Simulation
+
+`grail sim MODEL.grl --steps 50 --traces 500 --seed 1` samples a state machine. Both counts must
+be positive decimal integers and the worst-case check count (`traces × (steps + 1) × invariants`)
+and rate numerator (`traces × 1,000,000`) must fit in u64. Each trace checks the initial state;
+a model needs at least one invariant. A pass reports sampled checks, not an exhaustive proof.
+
 ## `grail test`: one command, two corpora
 
 `grail test` is the front door, and what it runs depends on where it runs:
