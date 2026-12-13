@@ -301,6 +301,33 @@ fn rt_flock(fd: u64, operation: u64) -> u64 {
     }
     return e;
 }
+// fcntl(2) is variadic: on Apple arm64 its third argument travels on the stack, so it goes through a
+// declared C prototype rather than raw_import's registers.
+extern "C" lib "System" as "fcntl" fn rt_os_fcntl(fd: u64, cmd: u64, ...) -> i32;
+// pipe2(2): macOS has only pipe(2), so the flags the portable runtime asks for - O_NONBLOCK (Linux
+// 0x800) and O_CLOEXEC (0x80000) - are set on both ends with fcntl. A pipe left blocking parked a
+// whole worker in read(2), where cancelling the task could not reach it.
+fn rt_os_pipe(fds: u64, flags: u64) -> u64 {
+    r := rt_os_result(raw_import("pipe", fds, 0, 0));
+    if negative(r) != 0 {
+        return r;
+    }
+    mut i := 0;
+    while i < 2 {
+        fd := raw_load(fds + i * 4) & 4294967295;
+        if (flags & 2048) != 0 {
+            status := rt_os_fcntl(fd, 3); // F_GETFL
+            if status >= 0 {
+                rt_os_fcntl(fd, 4, status.u64() | 4); // F_SETFL, O_NONBLOCK
+            }
+        }
+        if (flags & 524288) != 0 {
+            rt_os_fcntl(fd, 2, 1); // F_SETFD, FD_CLOEXEC
+        }
+        i = i + 1;
+    }
+    return r;
+}
 pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 0 {
         return rt_os_result(raw_import("read", a, b, c));
@@ -364,7 +391,7 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
         return rt_os_result(raw_import("fork", 0, 0, 0));
     }
     if n == 293 {
-        return rt_os_result(raw_import("pipe", a, 0, 0));
+        return rt_os_pipe(a, b);
     }
     if n == 59 {
         return rt_os_result(raw_import("execve", a, b, c));
@@ -401,7 +428,7 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
         return rt_os_result(raw_import("poll", a, b, 0.wrap_sub(1)));
     }
     if n == 293 {
-        return rt_os_result(raw_import("pipe", a, 0, 0));
+        return rt_os_pipe(a, b);
     }
     if n == 202 {
         // The portable scheduler's futex encoding: bit 7 private, bit 0 wake. __ulock_wait compares

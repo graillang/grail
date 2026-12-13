@@ -21,6 +21,7 @@
 - **Tuple payloads:** `if let Some((a, b)) = ..` and `while let Some((a, b)) = ..` bind the parts of a tuple payload.
 
 - **Breaking: when a match takes its value.** Constructor arms consume the value once chosen; unbound parts drop at the arm's end. A `_` arm leaves the value with its owner, and a `_` that could reach an unhandled failure or a linear value is refused (E6200/E6202). See [the patterns chapter](book/chapters/enums-and-errors.md#when-a-match-takes-its-value).
+- **macOS pipes:** `host::pipe` ends are non-blocking and close-on-exec as on Linux. A task reading an empty pipe no longer blocks its worker thread in `read(2)`, which made cancelling it hang.
 
 - **Fix (interfaces):** a generic record that has both an inherent block and an interface implementation with different parameter bounds (such as `impl<K: Hash + Equal + Clone, V: Clone> Clone for Map<K, V>`) no longer fails in modules that import it with "method signature does not match the interface". The implementation's own bounds now travel in the interface.
 
