@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Build cache:** Module builds share one `@embed` snapshot. Replacing, deleting or restoring an asset invalidates affected program, module and function results even if the timestamp and file size match.
+
 - **Linking:** Grail symbols now encode the module byte length. `a::b_c` and `a_b::c` compile and link together, and profiler and debugger output distinguish them. Rebuild Grail objects and update symbol filters.
 
 - **Shared build stores:** Replaying a function that boxes an error now also requests its descriptor and drop glue, fixing an undefined `.E…` symbol when linking a second build.

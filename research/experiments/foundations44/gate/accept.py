@@ -736,6 +736,21 @@ def E01(c):
         p = c.call("run", "p.grl", cache="content")
         c.want("same-size edit", p.rc == 0 and p.out.strip() == f"{ord(byte)} {ord(byte)}", p)
     c.d = root
+    # Replace with equal-length bytes and restore the timestamp: metadata cannot prove a hit.
+    c.d = root / "content"
+    c.put("p.grl", 'fn main(){a:=@embed ("asset"); b:=@ embed("asset"); println("<{}:{}>",a.text(),b.text());}')
+    for step, data in enumerate(["abc", "def", "abc", "", None, "def"]):
+        if data is None:
+            (c.d / "asset").unlink()
+        else:
+            os.utime(c.put("asset", data), (123400, 123400))
+        p = c.call("run", "p.grl", cache="content-store")
+        if data is None:
+            ok = p.rc != 0 and "@embed cannot read asset" in p.log
+        else:
+            ok = p.rc == 0 and p.out.strip() == f"<{data}:{data}>"
+        c.want(f"asset bytes {step}", ok, p, step == 0)
+    c.d = root
     guard = src.replace("fn main", '@assert(N==1,"asset"); fn main')
     history(c, "guard", [({"p.grl": guard, "asset": "a"}, None), ({"asset": "aaa"}, "@assert failed: asset")])
 

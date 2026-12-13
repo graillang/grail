@@ -60,6 +60,12 @@ map/mod/<key>      one module run: its object, its interface, its link inputs
 fn/<key>           one function-level unit (below): its bytes, its key record, its label counts
 ```
 
+Before a module build can accept a program hit, the driver reads each resolved `@embed` path
+once. The program key includes the current contents (or absence); a file stamp is not sufficient.
+Workers read a private copy, so code and keys describe the same bytes. Each unit and its function
+cache include assets reachable through the interfaces it reads, since those can provide templates.
+A path the prescan cannot classify falls back to the ordinary one-process tokenizer without reuse.
+
 A *key* is the digest of a text record that names every input the artifact is a function of:
 
 - a module run: the module's name and source digests, the *surface* of every interface the run can

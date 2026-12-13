@@ -1829,6 +1829,13 @@ fn compile_mode<a, b, d, e, g, k>(
     }
     // B1 stage 4: an unchanged program is not rebuilt at all, and what is rebuilt assembles and links
     // through the content-addressed store. Without --cache nothing below changes a thing.
+    assets := freeze_assets(&mut store, &groups, per_module != 0);
+    // A path the lightweight scan cannot decode is left to the full parser in one run.
+    // Never publish a module or program key that omits one of its inputs.
+    if assets.untracked {
+        cache = 0;
+        per_module = 0;
+    }
     mut id := BuildId {
         flags: u8[],
         roots: u8[],
@@ -1843,7 +1850,7 @@ fn compile_mode<a, b, d, e, g, k>(
     mut program := u8[];
     if cache != 0 {
         id = cache_build_id(&mut store, &command, asm, emulation, &assemble, lto_off);
-        program = cache_program_key(&mut store, &id, target, asm, lib_kind);
+        program = asset_key(cache_program_key(&mut store, &id, target, asm, lib_kind), &assets);
         // `--verify` asks for the interfaces to be checked against the sources, and `--check` asks for
         // the program to be checked at all: a build that skips the compiler run has to skip the
         // shortcut instead.
@@ -1881,10 +1888,20 @@ fn compile_mode<a, b, d, e, g, k>(
                 progress_mode = 1;
             }
         }
+        mut snapshot := u8[];
+        if assets.paths.len() != 0 {
+            snapshot = stage_assets(output, &assets);
+            if snapshot.len() == 0 {
+                say("grail: cannot stage embedded files");
+                return 1;
+            }
+            env.push(cat("GRAIL_EMBED_ROOT=", snapshot));
+        }
         built := per_module_build(
             &command,
             at,
             &mut groups,
+            &assets,
             output,
             target,
             emulation,
@@ -1899,6 +1916,7 @@ fn compile_mode<a, b, d, e, g, k>(
             lib_kind,
             lto_off
         );
+        clear_assets(snapshot);
         jobs::give_all(&mut js);
         if made.len() != 0 {
             host::close(js.rfd);
@@ -2573,7 +2591,7 @@ fn bytes_less<a, b>(x: &a [u8], y: &b [u8]) -> bool {
 // modules it uses and the ones those use, by name and content. An edit that leaves a module's
 // interface unchanged therefore reruns that module alone; one that changes it reruns the modules
 // that read it.
-fn unit_key<a, b, d, e, g, k, m, n, p, q, r, s>(
+fn unit_key<a, b, d, e, g, k, m, n, p, q>(
     store: &a mut Cache,
     id: &b BuildId,
     target: &d [u8],
@@ -2583,9 +2601,7 @@ fn unit_key<a, b, d, e, g, k, m, n, p, q, r, s>(
     read_idxs: &m u64[],
     iface_hashes: &n u8[][],
     facts_hashes: &p u8[][],
-    embed_paths: &q u8[][],
-    embed_digests: &r u8[][],
-    embed_sizes: &s u64[]
+    assets: &q [u8]
 ) -> u8[] {
     mut buf := u8[];
     push_bytes(&mut buf, "grail-cache-unit 1\ntarget ");
@@ -2629,16 +2645,7 @@ fn unit_key<a, b, d, e, g, k, m, n, p, q, r, s>(
             push_bytes(&mut buf, ".iface\n");
         }
     }
-    // Embedded asset files keyed by content hash, size, and resolved path.
-    for i in embed_paths.len() {
-        push_bytes(&mut buf, "embed ");
-        push_bytes(&mut buf, embed_digests[i]);
-        buf.push(32);
-        cache_decimal(&mut buf, embed_sizes[i]);
-        buf.push(32);
-        push_bytes(&mut buf, embed_paths[i]);
-        buf.push(10);
-    }
+    push_bytes(&mut buf, assets);
     return store_hash(buf);
 }
 // Put a module run's outputs back from the store: its object, the link inputs its own sources ask
@@ -3716,10 +3723,11 @@ fn active_module_names_timed<a, b, c>(groups: &a ModuleGroup[], state: &b u64[],
     }
     return out;
 }
-fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
+fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev, z>(
     command: &a u8[][],
     at: u64,
     groups: &x mut ModuleGroup[],
+    assets: &z Assets,
     output: &d [u8],
     target: &e [u8],
     emulation: &g [u8],
@@ -4020,66 +4028,20 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
         height[g] = max_h;
         cp_work[g] = src_sizes[g] + 4096 + max_cp;
     }
-    // Per-module `@embed(...)` asset resolution: hash each embedded file into its module's cache
-    // key instead of disabling `--cache` globally; fall back to uncached for a unit only if it has
-    // an untracked/dynamic or missing `@embed` path.
-    mut unit_cacheable := u64[];
-    mut unit_has_embed := u64[];
-    mut unit_embeds := u8[][][];
-    mut unit_embed_digests := u8[][][];
-    mut unit_embed_sizes := u64[][];
-    mut all_units_cacheable := true;
+    // Imported templates can read their defining module's assets. Bind the same digest
+    // to module reuse and checked-function replay, including all interfaces in scope.
+    mut unit_assets := u8[][];
     for g in gcount {
-        mut cacheable: u64 = 1;
-        mut has_emb: u64 = 0;
-        mut epaths := u8[][];
-        for f in groups[g].files.len() {
-            fi := cache_file_info(&mut store, groups[g].files[f], true);
-            if fi.embed_untracked {
-                has_emb = 1;
-                cacheable = 0;
-            }
-            for e in fi.embeds.len() {
-                has_emb = 1;
-                ep := resolve_embed_path(groups[g].files[f], fi.embeds[e]);
-                mut dup := false;
-                for k in epaths.len() {
-                    if eq(epaths[k], ep) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if !dup {
-                    mut slot := epaths.len();
-                    while (0 < slot) && bytes_less(ep, epaths[slot - 1]) {
-                        slot -= 1;
-                    }
-                    epaths.insert(slot, ep);
-                }
+        mut bytes := assets.by_group[g].copy();
+        if assets.paths.len() != 0 {
+            for r in all_read_idxs[g].len() {
+                push_bytes(&mut bytes, assets.by_group[all_read_idxs[g][r]]);
             }
         }
-        mut edigests := u8[][];
-        mut esizes := u64[];
-        if (cache != 0) && (cacheable != 0) && (epaths.len() != 0) {
-            for e in epaths.len() {
-                ep := epaths[e].copy();
-                d := cache_digest_file(&mut store, ep);
-                if d.len() != 64 {
-                    cacheable = 0;
-                    break;
-                }
-                edigests.push(d);
-                esizes.push(file_size_follow(ep));
-            }
+        if bytes.len() != 0 {
+            bytes = native::iface_digest(bytes);
         }
-        if cacheable == 0 {
-            all_units_cacheable = false;
-        }
-        unit_cacheable.push(cacheable);
-        unit_has_embed.push(has_emb);
-        unit_embeds.push(epaths);
-        unit_embed_digests.push(edigests);
-        unit_embed_sizes.push(esizes);
+        unit_assets.push(bytes);
     }
     // O(1) dependency countdowns and heaps for `.iface`-first Step 1 (`iface_rem` / `ready_q` /
     // `spawn_q`), LPT Step 2 (`step2_q`), and deterministic topological recording (`rec_rem` / `rec_q`).
@@ -4152,7 +4114,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             if eq(name, "runtime") {
                 read_by = true;
             }
-            if (cache != 0) && (unit_cacheable[g] != 0) {
+            if cache != 0 {
                 keys[g] = unit_key(
                     &mut store,
                     id,
@@ -4163,9 +4125,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     &all_read_idxs[g],
                     &iface_hashes,
                     &facts_hashes,
-                    &unit_embeds[g],
-                    &unit_embed_digests[g],
-                    &unit_embed_sizes[g]
+                    unit_assets[g]
                 );
                 mut hit := false;
                 if checking {
@@ -4243,13 +4203,12 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
             compile.push(copy("--separate"));
             // `GRAIL_FN_CACHE=0` turns the per-function layer off and leaves the module store on:
             // enabled for both native and `--release` (separate `-llvm` pack suffix keeps packs
-            // disjoint), while skipping units that use `@embed` so an asset edit cannot replay
-            // stale embedded rodata from an unchanged function body.
-            if (cache != 0) && (unit_has_embed[g] == 0) && !eq(host::env("GRAIL_FN_CACHE"), "0") {
+            // disjoint). Bind the pack reads to the frozen asset inputs as well.
+            if (cache != 0) && !eq(host::env("GRAIL_FN_CACHE"), "0") {
                 compile.push(copy("--fn-cache"));
                 compile.push(fn_store(store.root));
                 compile.push(copy("--fn-cache-id"));
-                compile.push(id.compiler.copy());
+                compile.push(cat(id.compiler, unit_assets[g]));
                 mut pack_id := copy(target);
                 if release != 0 {
                     push_bytes(&mut pack_id, "-llvm");
@@ -4485,9 +4444,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     if cache != 0 {
                         store.misses += 1;
                         store.names.push(name.copy());
-                        if unit_cacheable[pick] != 0 {
-                            unit_file_check(&mut store, keys[pick], ifaces, name);
-                        }
+                        unit_file_check(&mut store, keys[pick], ifaces, name);
                     }
                     groups[pick].done = 1;
                     built += 1;
@@ -4523,7 +4480,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
                     say("grail: could not write a module's link inputs");
                     return 1;
                 }
-                if (cache != 0) && (unit_cacheable[pick] != 0) {
+                if cache != 0 {
                     unit_file(&mut store, keys[pick], stem, ifaces, name);
                 }
             }
@@ -4787,51 +4744,40 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev>(
     }
     if cache != 0 {
         cache_report(&mut store, 1, prog.verbose);
-        // The image is this build's answer for as long as every source, link input, and embedded
-        // asset is unchanged. Skip filing the whole-program shortcut if any unit had an untracked
-        // `@embed`.
-        if all_units_cacheable {
-            image := cache_blob_put_image(&mut store, output);
-            if image.len() == 64 {
-                mut record := u8[];
-                push_bytes(&mut record, "// grail-cache-program 1\nblob ");
-                push_bytes(&mut record, image);
-                push_bytes(&mut record, "\nparts ");
-                cache_decimal(&mut record, gcount);
-                push_bytes(&mut record, "\noutput ");
-                push_bytes(&mut record, output);
-                record.push(10);
-                for i in link.len() {
-                    input := item(&link, i);
-                    if host::exists(input) != 0 {
-                        push_bytes(&mut record, "link ");
-                        push_bytes(&mut record, cache_digest_file(&mut store, input));
-                        record.push(32);
-                        push_bytes(&mut record, input);
-                        record.push(10);
-                    }
+        // The program key already binds the asset snapshot.
+        image := cache_blob_put_image(&mut store, output);
+        if image.len() == 64 {
+            mut record := u8[];
+            push_bytes(&mut record, "// grail-cache-program 1\nblob ");
+            push_bytes(&mut record, image);
+            push_bytes(&mut record, "\nparts ");
+            cache_decimal(&mut record, gcount);
+            push_bytes(&mut record, "\noutput ");
+            push_bytes(&mut record, output);
+            record.push(10);
+            for i in link.len() {
+                input := item(&link, i);
+                if host::exists(input) != 0 {
+                    push_bytes(&mut record, "link ");
+                    push_bytes(&mut record, cache_digest_file(&mut store, input));
+                    record.push(32);
+                    push_bytes(&mut record, input);
+                    record.push(10);
                 }
-                for g in gcount {
-                    for f in groups[g].files.len() {
-                        source := groups[g].files[f].copy();
-                        if host::exists(source) != 0 {
-                            push_bytes(&mut record, "source ");
-                            push_bytes(&mut record, cache_digest_file(&mut store, source));
-                            record.push(32);
-                            push_bytes(&mut record, source);
-                            record.push(10);
-                        }
-                    }
-                    for e in unit_embeds[g].len() {
-                        push_bytes(&mut record, "embed ");
-                        push_bytes(&mut record, unit_embed_digests[g][e]);
-                        record.push(32);
-                        push_bytes(&mut record, unit_embeds[g][e]);
-                        record.push(10);
-                    }
-                }
-                cache_record_put(&mut store, "prog", program, record);
             }
+            for g in gcount {
+                for f in groups[g].files.len() {
+                    source := groups[g].files[f].copy();
+                    if host::exists(source) != 0 {
+                        push_bytes(&mut record, "source ");
+                        push_bytes(&mut record, cache_digest_file(&mut store, source));
+                        record.push(32);
+                        push_bytes(&mut record, source);
+                        record.push(10);
+                    }
+                }
+            }
+            cache_record_put(&mut store, "prog", program, record);
         }
     }
     // Last, after everything this build files: the store is measured with it in.
@@ -5183,7 +5129,116 @@ fn cache_base() -> u8[] {
     return copy(".work/cache");
 }
 // Compiler input boundary. Missing and an empty snapshot are distinct.
+// The parent reads live assets. Workers only see a private snapshot of those bytes. A
+// missing file is a recorded input as well, distinct from a present, empty file.
+struct Assets {
+    paths: u8[][],
+    digests: u8[][],
+    data: u8[][],
+    by_group: u8[][],
+    untracked: bool
+}
+fn asset_index<a, b>(assets: &a Assets, path: &b [u8]) -> u64 {
+    for i in assets.paths.len() {
+        if eq(assets.paths[i], path) {
+            return i;
+        }
+    }
+    return assets.paths.len();
+}
+fn freeze_assets<a, b>(store: &a mut Cache, groups: &b ModuleGroup[], enabled: bool) -> Assets {
+    mut assets := Assets { paths: u8[][], digests: u8[][], data: u8[][], by_group: u8[][], untracked: false };
+    if !enabled {
+        return assets;
+    }
+    for g in groups.len() {
+        mut group := u8[];
+        for f in groups[g].files.len() {
+            source := groups[g].files[f].copy();
+            info := cache_file_info(&mut store, source, true);
+            if info.embed_untracked {
+                assets.untracked = true;
+            }
+            for e in info.embeds.len() {
+                path := resolve_embed_path(source, info.embeds[e]);
+                index := asset_index(&assets, path);
+                if index < assets.paths.len() {
+                    append_asset(&mut group, &assets, index);
+                    continue;
+                }
+                if host::exists(path) != 0 {
+                    bytes := host::read_file(path);
+                    assets.digests.push(native::iface_digest(bytes));
+                    assets.data.push(bytes);
+                } else {
+                    assets.digests.push(u8[]);
+                    assets.data.push(u8[]);
+                }
+                assets.paths.push(path);
+                append_asset(&mut group, &assets, index);
+            }
+        }
+        if group.len() != 0 {
+            group = native::iface_digest(group);
+        }
+        assets.by_group.push(group);
+    }
+    return assets;
+}
+fn append_asset<a, b>(buf: &a mut u8[], assets: &b Assets, i: u64) {
+    cache_decimal(&mut buf, assets.paths[i].len());
+    buf.push(58);
+    push_bytes(&mut buf, assets.paths[i]);
+    buf.push(assets.digests[i].len().u8());
+    push_bytes(&mut buf, assets.digests[i]);
+}
+fn asset_key<a, b>(program: &a [u8], assets: &b Assets) -> u8[] {
+    if assets.paths.len() == 0 {
+        return copy(program);
+    }
+    mut buf := copy(program);
+    for i in assets.paths.len() {
+        append_asset(&mut buf, &assets, i);
+    }
+    return native::iface_digest(buf);
+}
+fn clear_assets<a>(dir: &a [u8]) {
+    if dir.len() != 0 {
+        names := host::list_dir(dir);
+        for i in names.len() {
+            host::remove(path_join(dir, names[i]), 0);
+        }
+        host::remove(dir, 1);
+    }
+}
+fn stage_assets<a, b>(output: &a [u8], assets: &b Assets) -> u8[] {
+    mut dir := cat(output, ".assets.");
+    push_bytes(&mut dir, own_pid());
+    dir.push(46);
+    push_bytes(&mut dir, decimal(host::now_us()));
+    if host::create_dir(dir) != 0 {
+        return u8[];
+    }
+    for i in assets.paths.len() {
+        if assets.digests[i].len() != 0 {
+            path := path_join(dir, native::iface_digest(assets.paths[i]));
+            if !cache_atomic_write(path, assets.data[i]) {
+                clear_assets(dir);
+                return u8[];
+            }
+        }
+    }
+    return dir;
+}
 pub fn frozen_embed<a>(path: &a [u8]) -> u8[]? {
+    root := host::env("GRAIL_EMBED_ROOT");
+    if root.len() != 0 {
+        frozen := path_join(root, native::iface_digest(path));
+        if host::exists(frozen) == 0 {
+            return None;
+        }
+        return Some(host::read_file(frozen));
+    }
     if host::exists(path) == 0 {
         return None;
     }
@@ -5604,7 +5659,7 @@ fn resolve_embed_path<a, b>(src_path: &a [u8], rel: &b [u8]) -> u8[] {
     }
     mut cut := 0;
     for i in src_path.len() {
-        if src_path[i] == 47 {
+        if (src_path[i] == 47) || (src_path[i] == 92) {
             cut = i + 1;
         }
     }
@@ -6018,15 +6073,32 @@ fn prescan_code<a, b>(text: &a [u8], st: &b mut Prescan, top_level: bool) {
                 i = j;
                 continue;
             }
-            if (i + 7 <= n) && eq(text[i..i + 7], "@embed(") {
+            mut arg := i + 1;
+            while (arg < n) && (text[arg] <= 32) {
+                arg += 1;
+            }
+            if (arg < n) && (text[arg] == 47) {
+                // Comments between the sigil and its name require the tokenizer.
+                st.embed_untracked = true;
+            }
+            if (arg + 5 <= n) && eq(text[arg..arg + 5], "embed") {
+                arg += 5;
+                while (arg < n) && (text[arg] <= 32) {
+                    arg += 1;
+                }
+                if (arg == n) || (text[arg] != 40) {
+                    st.embed_untracked = true;
+                    i = arg;
+                    continue;
+                }
                 mut epath := u8[];
-                next := prescan_parse_embed(text, i + 7, &mut epath);
+                next := prescan_parse_embed(text, arg + 1, &mut epath);
                 if next != 0 {
                     prescan_push_unique(&mut st.embeds, epath);
                     i = next;
                 } else {
                     st.embed_untracked = true;
-                    i += 7;
+                    i = arg + 1;
                 }
                 continue;
             }
@@ -6301,7 +6373,7 @@ fn info_of<a>(text: &a [u8], scan: bool) -> FileInfo {
 // module (`-` for none), the untracked-embed flag and `use`d names, the scan's format (fp_scan),
 // and one `embed <path>` line per static `@embed(...)` literal.
 fn fp_scan() -> string {
-    return "scan9";
+    return "scan10";
 }
 fn fp_write<a, b, d, e>(c: &a mut Cache, path: &b [u8], stamp: &d [u8], info: &e FileInfo, scan: bool) {
     if (c.root.len() == 0) || (stamp.len() == 0) {
@@ -7741,8 +7813,6 @@ fn cache_up_to_date<a, b, d>(c: &a mut Cache, key: &b [u8], output: &d [u8], sho
             skip = 5;
         } else if starts(row, "source ") {
             skip = 7;
-        } else if starts(row, "embed ") {
-            skip = 6;
         }
         if (skip != 0) && (skip + 65 <= row.len()) {
             mut wanted := u8[];
