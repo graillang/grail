@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Typed raw writes:** `p.write(v)` checks and consumes `v` using the same assignment rules as `p.* = v`.
+
 - **Raw pointer loans:** pointers derived from references retain their borrow through last use, including copies, casts, offsets and loop backedges.
 
 - **Scratch storage:** `bump::Region` replaces `Bump`. It stores `Plain` data inline without a drop log. Private metadata and owner-bound marks prevent forged slices and stale rewinds.

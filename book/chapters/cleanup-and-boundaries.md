@@ -36,7 +36,7 @@ fn main() {
 `p.*` is `p.read()` and `p.* = v` is `p.write(v)`; `p.add(1).*` is `(p.add(1)).*`, as for references, and
 `pp.*.*` reads through a pointer to a pointer. Reading an owned value duplicates ownership and writing
 moves `v` in without dropping what was there - the same contract as Rust's `ptr::read` and
-`ptr::write`, and unlike `r.* = v` through a reference, which drops the old value. The compiler
+`ptr::write`, and unlike `r.* = v` through a reference, which drops the old value. Both spellings type-check the operand against the pointee type. The compiler
 enforces that contract in both directions: the value `p.*` hands out is an owner (so it can be
 dropped or moved on with the ordinary rules), and the operand of `p.* = v` is consumed (so an owned
 local written into a block is not also dropped where it came from). `p.* += v` reads, combines and
