@@ -366,7 +366,7 @@ Publish §1 refusals and the support matrix below before implementation. Name th
 
 ### 1.0 target tiers and independent gates
 
-**Owner decision, not study evidence.** Maximize platform support; verification is the constraint. This supersedes [targets:186-203](../targets/README.md#L186-L203). Every tier-1 lane must pass the same safety and output gates natively or block release. Build and test tier 2 every release, publish failures, but do not block on them. Emulation never qualifies a tier-1 lane.
+**Owner decision, not study evidence.** Maximize platform support; verification is the constraint. This supersedes [targets:186-203](../targets/README.md#L186-L203). The five hosted tier-1 lanes must pass the same native safety and output gates or block release. No release depends on a personal machine being online. Build and test tier 2 every release, publish failures, but do not block on them. Emulation never qualifies a tier-1 lane.
 
 Tier | Platform | Runner | Required work and evidence
 ---|---|---|---
@@ -376,10 +376,18 @@ Tier | Platform | Runner | Required work and evidence
 1 | Windows ARM64 | `windows-11-arm` | Replace the [planned lane](../../../../.github/workflows/ci.yml#L625-L644) with native compiler and runtime tests. Qualify its ABI independently of x86-64.
 1 | macOS ARM64 | `macos-15` | Require real SDK resolution, signing, loader, TLS, worker startup/join and both backends on Apple silicon. [targets:127-142](../targets/README.md#L127-L142)
 2 | Linux RV64 | QEMU (no hosted RISC-V runner) | Fix H01: preserve LP64D through ThinLTO. Test `hello`, mixed C calls, negative and trap cases; keep native-backend and no-LTO controls. [targets:115-126](../targets/README.md#L115-L126)
-2 | macOS x86-64 | Rosetta on Apple silicon | Run Intel builds and tests under Rosetta every release until Rosetta is removed, then drop this port.
+2 | macOS x86-64 | Owner’s Intel MacBook (native); Rosetta on Apple silicon for additional coverage | Test natively on Intel. Registration as a self-hosted runner makes this port eligible for tier 1 after the common gates pass; registration alone is not promotion.
 
 **Common tier-1 gate:** run the same safety/output suite on each platform’s actual release binaries and native hardware. Require clean install, CLI, native bootstrap fixed point, compiler parity, native and checked optimizing builds including claimed LTO, negative cases, exact outputs, cleanup and trap kind/order/site. Audit layout, alignment and all stack modes; stress hardware atomics, affinity, cancellation, borrower drains and wake/reuse with sanitizer controls. [targets:205-209](../targets/README.md#L205-L209) [tooling:211-216](../tooling/README.md#L211-L216)
 
 - **Cross-builds:** qualify host and target separately, inspect this pair’s output and run it there against the native oracle including target branches. Pin compiler, source, runtime, features, page set, OS/SDK, linker, flags and providers; check deployment constraints at startup. [targets:210-223](../targets/README.md#L210-L223)
 - **C per mode:** independently check actual prototypes, layouts, passing and return modes, callbacks, TLS, register exhaustion, retention/drain and linked providers. Reject wrong twins. No inherited certification from a host badge. [targets:211](../targets/README.md#L211) [abi:175-185](../abi/README.md#L175-L185)
-- **GPU per binary and permutation:** match schema and hash separately for SPIR-V and DXIL. Reject mutations on Vulkan and D3D12, fence and compare swapped readbacks with CPU. For strict arithmetic also verify rounding, denorms, contraction, fixed tree and device capabilities against adversarial exact bits before timing. Otherwise claim target-specific results only. [gpu:43-49](../gpu/README.md#L43-L49) [floats:223-233](../floats/README.md#L223-L233) [targets:212](../targets/README.md#L212)
+
+#### Pre-release hardware pass (owner decision)
+
+Hosted runners lack GPUs and real-time audio. Test the release candidate on the owner’s machines below. Record build, OS, device, driver and results. Mark unavailable checks **not run**, never passed. Missing evidence withholds the affected hardware claim, not the hosted release.
+
+- **Dual-boot x86-64 workstation:** test Vulkan on Linux and D3D12 on Windows. Boot Windows natively for compiler, runtime and application qualification beyond Wine.
+- **Intel and Apple silicon MacBooks:** test Metal on each Mac’s native architecture and real driver. Rosetta cannot substitute for Intel hardware evidence.
+- **Application smoke tests:** launch Abundance and play through a rendered scene. Run Mothership with real audio I/O; report latency and dropouts alongside sample rate and buffer size.
+- **GPU gate per binary and permutation:** on each machine/API above, verify the artifact hash and wire layout, including offsets, strides and matrix order. Reject mutated packages before launch, then fence and compare swapped-input readbacks with the CPU oracle. Metal extends the study’s Vulkan/D3D12 gate by owner decision. For strict arithmetic also verify rounding, denorms, contraction, fixed tree and device capabilities against adversarial exact bits before timing. Otherwise claim target-specific results only. [gpu:43-49](../gpu/README.md#L43-L49) [floats:223-233](../floats/README.md#L223-L233) [targets:212](../targets/README.md#L212)
