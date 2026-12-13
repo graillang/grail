@@ -3240,11 +3240,35 @@ fn record_unit_surfaces<a, b, c, d, e, f>(
 // cut into parts (llvm::split_module) compiled at once - as many as the build's jobserver grants,
 // about one per 4 MB of IR - and linked into one relocatable OUT.o. A release unit's optimisation is
 // then bounded by its largest part rather than by the whole module.
+// The parts of a release unit, compiled without source positions (so a moved function keeps its
+// cached part), each written again with this build's positions put back: `PART.pos.N.o`. The part
+// was optimised when it was compiled, so the rewrite runs no pass. A ThinLTO part is rewritten at
+// `-O0`, which still runs the bitcode writer's module summary: without the summary the final link
+// imports nothing across parts and inlines nothing between them. A native part keeps its level, for
+// code generation, with the passes off.
 fn apply_positions<a, b, d, e>(clang: &a u8[][], inputs: &b u8[][], table: &d mut u64[], base: &e [u8], opt: &e [u8]) -> u8[][] {
     mut parts := u8[][];
     mut coords := u8[];
     for i in table.len() {
         cache_decimal(&mut coords, table[i]);
+        coords.push(10);
+    }
+    mut thin := false;
+    for k in clang.len() {
+        if eq(item(&clang, k), "-flto=thin") {
+            thin = true;
+        }
+    }
+    mut level := u8[][];
+    if thin {
+        level.push(copy("-O0"));
+    } else {
+        level.push(copy(opt));
+        level.push(copy("-Xclang"));
+        level.push(copy("-disable-llvm-passes"));
+    }
+    for k in level.len() {
+        push_bytes(&mut coords, item(&level, k));
         coords.push(10);
     }
     positions := store_hash(coords);
@@ -3282,9 +3306,9 @@ fn apply_positions<a, b, d, e>(clang: &a u8[][], inputs: &b u8[][], table: &d mu
         }
         ir := llvm::positions(host::read_file(path), &mut table, true);
         host::write_file(path, ir);
-        write.push(copy(opt));
-        write.push(copy("-Xclang"));
-        write.push(copy("-disable-llvm-passes"));
+        for k in level.len() {
+            write.push(item(&level, k));
+        }
         write.push(path);
         write.push(copy("-o"));
         write.push(object.copy());

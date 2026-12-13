@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Release builds:** a release unit's LLVM parts keep their ThinLTO summaries again after their source positions are restored, so the link imports and inlines across parts (`bench/` strings, bintrees and nbody run 20–27% fewer instructions, json 13.5%). Moving code still recompiles no part.
+
 - **Address to pointer:** `addr.ptr<T>()` and `addr.mut_ptr<T>()` are gone; `from_exposed<T>(addr)` is the one way from an integer to a pointer (a `*T` where one is expected), pairing with `p.expose()`. The standard library and the compiler use it.
 
 - **Formatting:** an item attribute with arguments (`@derive(Hash)`) no longer sends the rest of the file into list layout. `grail fmt` refuses a file it cannot scan (an unclosed literal or comment) and leaves it unchanged, still formats the others, and reports `refused` events in `--json`. `tools/fmt-corpus-test.mjs` checks in CI and the gate that every library, example and corpus program is a fixed point and still checks after formatting.

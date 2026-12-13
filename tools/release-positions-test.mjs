@@ -50,6 +50,23 @@ fn main(){v:=u64[4,5];println(index(&v[..],2));}
       if (entries.readBigUInt64LE(off) === BigInt(`0x${pc}`)) site = entries.readBigUInt64LE(off + 16);
     }
     assert.equal(site, (5n << 32n) | BigInt(line), `invalid ${lto} fault entry for ${pc}`);
+    if (lto === 'thin') {
+      // The parts rewritten with positions are ThinLTO bitcode with a module summary: without one
+      // the link imports nothing across parts, so nothing is inlined between them.
+      const modules = join(dir, 'trap.modules');
+      const rewritten = readdirSync(modules).filter(file => /\.pos\.\d+\.o$/.test(file));
+      assert.ok(rewritten.length > 1, 'expected position-rewritten parts');
+      for (const file of rewritten) {
+        const r = spawnSync('llvm-bcanalyzer', [join(modules, file)], { encoding: 'utf8', maxBuffer: 64 << 20 });
+        assert.equal(r.status, 0, r.stderr);
+        assert.match(r.stdout, /GLOBALVAL_SUMMARY_BLOCK/, `${file} has no ThinLTO summary`);
+        // Rewritten at -O0 from IR, which must not mark its functions optnone (clang does so only
+        // when it compiles source at -O0).
+        const ir = spawnSync('llvm-dis', [join(modules, file), '-o', '-'], { encoding: 'utf8', maxBuffer: 256 << 20 });
+        assert.equal(ir.status, 0, ir.stderr);
+        assert.doesNotMatch(ir.stdout, /\boptnone\b/, `${file} gained optnone`);
+      }
+    }
     const now = parts();
     assert.ok(now.size > 1, 'expected split release objects');
     if (!baseline) baseline = now;
@@ -60,7 +77,7 @@ fn main(){v:=u64[4,5];println(index(&v[..],2));}
 try {
   test('thin');
   test('off');
-  console.log('release positions: comment moves no code objects; traps, entry sites and DWARF follow it');
+  console.log('release positions: comment moves no code objects; traps, entry sites and DWARF follow it; parts keep their ThinLTO summaries');
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
