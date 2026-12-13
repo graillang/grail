@@ -196,6 +196,19 @@ git add compiler/bootstrap && git commit -m "Reseed the bootstrap"
 GRAIL_COMPILER= bun tools/bootstrap.mjs verify x86_64   # the clone's view: the seed builds the tree
 ```
 
+**On one machine.** `tools/reseed.sh` does all of the above here, with the `qemu-user` binaries in
+`$HOME/.local/qemu-static/usr/bin` (or `GRAIL_QEMU_PATH`): it builds main's compiler with the
+checked-in seed, stages x86_64 and then aarch64 and riscv64 side by side (one compiler job each;
+about an hour on a loaded host), publishes, checks that the new seed alone builds and self-hosts the
+tree (`GRAIL_COMPILER` unset), and commits `compiler/bootstrap` naming the source commit. Run it in a
+fresh worktree on a branch made from `origin/main`; land the commit alone after the usual checks
+(selfhost and the full suite, built from the new seed with `GRAIL_COMPILER` unset).
+
+**Asking for a reseed.** A stream whose change needs a newly landed feature *inside* `compiler/` or
+`lib/xxhash.grl`/`lib/bytes.grl` (the compiler's own sources) lands the feature first, then asks
+`/root` for a reseed naming the landed commit, and makes the switch once the reseed is on main. A
+feature used only by programs or by the rest of `lib/` needs no reseed.
+
 `stage` parks each target's seed under `.work/bootstrap/staged/<target>.<sources key>.seed`;
 `publish` refuses unless all three were staged from the same compiler sources, so seeds from
 different trees cannot be mixed. Do not edit `compiler/*.grl` while a stage runs: it hashes the
