@@ -33,9 +33,7 @@ Linux AArch64 and RISC-V 64 build and pass ELF checks; qemu-static was used for 
 and the FFI fixture instances (19 fixtures, 57 instances, executed on all three when both runners are installed). They still lack a full native-runtime test lane. Windows x86-64 has `.pdata`/`.xdata`, a
 Win32 console/files/argv/time layer, Win32 threads and address waits (`CreateThread`, joins through
 `WaitForSingleObject`, futex operations mapped to `WaitOnAddress`/`WakeByAddress*`), the same
-green `Scope`/`Task` scheduler Linux runs - one scheduler thread, Win32 fibers, blocking host
-operations offloaded to a helper thread - with thread-per-task available as an opt-in
-(`GRAIL_TASKS=thread`); `spawn`, `task_scope`, `parallel_map`, sleeps and offloaded file I/O execute
+green `Scope`/`Task` scheduler Linux runs, with Win32 fibers; `spawn`, `task_scope`, `parallel_map`, sleeps and offloaded file I/O execute
 under Wine, and so do the other executed programs. Windows AArch64 has PE/COFF images and `.pdata`/`.xdata` frame records,
 statically verified. ARM64 thread creation, sockets and an IOCP reactor remain unimplemented. COM has a
 22-check/11-Wine branch implementation that is not yet integrated on `main`; its remaining limits
@@ -58,10 +56,6 @@ others. Three things a Linux program may have relied on by accident do not carry
 - **Cost, not behaviour.** A task costs a fiber (64 KiB committed inside 256 KiB reserved) instead
   of a 256 KiB mapping, and a blocked task costs the only scheduler thread instead of one of the
   pool's.
-- **`GRAIL_TASKS=thread` is not a perf flag.** It selects the opt-in thread-per-task scheduler on
-  both platforms: each task owns a thread, so a task that never yields still progresses, and
-  nothing keeps two tasks off the same memory. It is the right mode for CPU-bound fan-out once a
-  `Send`/`Sync` check exists, and the wrong mode for anything that assumed the cooperative tick.
 
 The Windows machine-level gaps this increment closed were found by running the compiler itself on
 it, and each one made a real program fail:

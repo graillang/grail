@@ -401,10 +401,7 @@ gate is 2–3 hours; run it in a watched job that logs to a file rather than hol
   lifter must drop. F1 is consumed only where the hoist it performs is provably usable, which on this
   corpus is nowhere, so its numbers are about the fact table rather than speed.
 - `test-ffi.mjs` — C interop fixtures, reporting how many are executed versus cross-compiled only.
-- `windows.mjs check` — PE/COFF cross-builds plus the executed subset under Wine. The task cases
-  run on the default green scheduler; `tasks-thread-mode` sets `GRAIL_TASKS=thread` (per-case `env`
-  in `tests/windows-cases.json`, passed to both the Wine and the ELF run) to pin the opt-in
-  thread-per-task scheduler.
+- `windows.mjs check` — PE/COFF cross-builds plus the executed subset under Wine. All tasks use the green scheduler.
 - `lsp-test.mjs`, `test-profile.mjs`, `test-authority.mjs` — the language server, the sampling
   profiler and the capability model.
 

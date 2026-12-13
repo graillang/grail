@@ -114,24 +114,8 @@ A reactor that cannot be created is not fatal: the scheduler runs without it and
 that wanted it fall back to offload. `docs/design/scheduler.md` states the deques, the parking
 protocol, the stacks, the reactors and what each platform is verified by.
 
-### The opt-in thread-per-task scheduler
-
-`GRAIL_TASKS=thread` in the environment selects the previous Windows scheduler on any platform, and
-it is a *different* semantic rather than a faster one:
-
-- `spawn` creates a task record and a real OS thread; `join` and scope exit wait on the task's
-  finished word and then reap the thread, so its stack is unmapped only after it exited.
-- Suspension (`rt_suspend`/`rt_wake`, used by `rt_offload`) parks the task's own thread on its park
-  word with `WaitOnAddress`.
-- `rt_wait_fd_until` blocks the task's thread in `poll` and `host::sleep_ms` sleeps it: readiness is
-  waited for on the thread that owns the task. `rt_reactor_fence` is a no-op, `rt_yield` is
-  `SwitchToThread`, and a mutex blocks the task's thread.
-- A task that never yields still makes progress beside another one, because both own a thread. That
-  is the point of the mode (CPU-bound fan-out) and the reason it is not the default: there is no
-  `Send`/`Sync` check, so two tasks mutating the same memory race silently.
-
-The mode is resolved once per process from the environment and cached in process state
-(`rt_task_mode`, word 88), so entering it costs no per-task check.
+Tasks run on the green scheduler. `GRAIL_TASKS=thread` is a startup error (E6137),
+not a way to request dedicated OS threads. Use `thread::spawn` for that.
 
 ## Runtime and verification prerequisites
 

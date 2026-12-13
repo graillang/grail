@@ -704,18 +704,7 @@ What differs is only the mechanism, and it lives in the platform module:
 | `host::sleep_ms` | timerfd arm + park | `Sleep` on a helper thread + park |
 | `rt_wait_fd_until` | parks on the descriptor's waiter entry (one edge-triggered epoll registration per descriptor, both directions) | `WSAPoll` on an offloaded call; a socket's reads and writes are overlapped operations, one record per direction |
 
-`GRAIL_TASKS=thread` selects the opt-in **thread-per-task** scheduler instead, on any platform. It
-is a different semantic, not a faster one: each task is its own OS thread, a task that never yields
-still makes progress beside another, suspension blocks that task's thread, `rt_wait_fd_until` blocks
-that thread in `poll` (which is what makes a deadline hold in this mode), and
-`rt_reactor_fence` is a no-op. It is the right choice for CPU-bound fan-out once there is a
-`Send`/`Sync` check to keep shared memory out of it; there is none yet, so two tasks can mutate the
-same memory at once and the compiler says nothing. Under the default green scheduler that race is
-much narrower (one task at a time on the Windows scheduler thread) but not absent on Linux, so this
-mode does not introduce a new kind of unsoundness - it makes an existing hazard easy to hit.
-  `host::read_file`, `host::write_file`, `host::command` and `host::command_with` do.
-- On Windows a task is an OS thread (see `concurrency-v1.md`), so a blocking foreign call blocks
-  only the task that made it and no handoff is needed.
+Tasks always use the green scheduler. For a dedicated OS thread, use `thread::spawn`.
 
 ## Direct calls: calling conventions
 
@@ -948,7 +937,7 @@ its TCB (errno, malloc tcache, stack guard, DTV). On Linux the compiler bridges 
   in a static program that never loaded libc. `_start` stores the loader's base for the main thread
   before `rt_thread_init` installs the main record;
 - in a process that loaded libc, every thread the runtime creates (scheduler workers, which run green
-  tasks and jobs, the reactor, offload threads, `GRAIL_TASKS=thread` task threads) is created by glibc's
+  tasks and jobs, the reactor, offload threads) is created by glibc's
   `pthread_create`, so it has a real TCB that glibc built and will tear down itself; a static program
   keeps cloning its own threads, which have no TCB and need none;
 - every `extern "C"` call switches to the calling thread's own TCB and back, and does not switch at

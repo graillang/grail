@@ -12,8 +12,7 @@ A process has one scheduler worker per CPU (`rt_os_workers`, floor two, ceiling 
 not an optimisation: a cooperative task that spins waiting for a sibling needs a sibling *thread*
 to run on, and the `meet` regression fixture does exactly that. `GRAIL_WORKERS=n` (1 to 64) sets
 the count and is honoured as given; a test that needs four threads at once asks for them. These are
-the only compute threads: there is no separate job pool. Thread-per-task mode (`GRAIL_TASKS=thread`)
-starts the workers only when the first job is forked, because jobs are all they run there.
+the only compute threads: there is no separate job pool.
 
 Each worker owns a **Chase-Lev deque** (`rt_deque_push/pop/steal`): the owner pushes and pops at the
 bottom (the tail) and a thief steals at the top (the head) with a CAS. The owner's tail store is the
@@ -298,7 +297,7 @@ foreign code created keep `SIGABRT`, which is what a parent process observes for
 ## What programs can see
 
 `host::worker_id()` returns the worker running the call, numbered from 1, or 0 off a worker;
-`host::workers()` returns the worker count (0 in thread-per-task mode). They exist for tests that
+`host::workers()` returns the worker count. They exist for tests that
 have to prove work actually spreads - `task-fib-spreads-across-workers` records the id of every task
 and asserts more than one was seen whenever there is more than one worker - and they are cheap
 enough for user code to use for its own accounting.

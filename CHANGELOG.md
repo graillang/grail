@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Tasks always use the green scheduler. `GRAIL_TASKS=thread` now fails at startup (E6137). Use `thread::spawn` for dedicated OS threads.
+
 - **Inferred module constants:** `NAME := value;` is private. Use `pub NAME := value;` to expose it.
 
 - **Record construction:** All omitted fields must be accessible (E6111, E6112). `..` uses only declared defaults, never zero values or implicit `Default` calls.

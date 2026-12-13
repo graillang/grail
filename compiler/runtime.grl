@@ -124,7 +124,7 @@ fn rt_stack_overflow_at(site: u64) -> u64 {
 //    B5 rule applied to one task instead of the process. **Nothing is allocated here**: the failure
 //    is recorded as numbers in the task record and left for the join to format, so a trap is safe
 //    even where the allocator lock is held;
-//  * anywhere else (the main thread, an offload thread, a C callback, thread-per-task mode) the
+//  * anywhere else (the main thread, an offload thread, a C callback) the
 //    process ends exactly as it always has: one reporter, SIGABRT from the main thread, status 134.
 //    The claim is taken before any text is built, so a second failing thread cannot garble the
 //    report.
@@ -191,9 +191,7 @@ fn rt_trap(a: u64, b: u64, kind: u64) -> u64 {
     }
     return rt_fail(kind, a, b);
 }
-// The task whose failure this call may contain, or 0. Only the green scheduler has a containment
-// point: a thread-per-task task owns its OS thread, so there is no scheduler frame to return to and
-// that mode keeps the process abort.
+// The execution whose failure this call may contain, or 0.
 fn rt_containable() -> u64 {
     t := rt_current();
     if t == 0 {
@@ -205,9 +203,6 @@ fn rt_containable() -> u64 {
             return 0;
         }
         return raw_load(tp + 80);
-    }
-    if rt_task_threads() != 0 {
-        return 0;
     }
     // Inside a parallel region (word 152, the stack list, is not empty) a failure is not contained
     // here: it goes through rt_job_fail first, which drains the stack's forks - a stolen child may be
@@ -3799,7 +3794,7 @@ fn rt_park_until(b: u64, q: u64, until: u64, flags: u64) -> u64 {
         raw_atomic_store(owner + 128, 1);
     }
     mut poll := 0;
-    if (until != 0) & (owner != 0) & ((rt_task_threads() != 0) | (rt_os_reactor() == 0)) {
+    if (until != 0) & (owner != 0) & (rt_os_reactor() == 0) {
         poll = 1;
     }
     mut code := 0;
@@ -4830,7 +4825,7 @@ fn f_host_try_sleep_ms(ms: u64) -> u64 {
 }
 fn rt_sleep_for(ms: u64, flags: u64) -> u64 {
     t := rt_current();
-    if (t == 0) | rt_task_threads() | (rt_os_reactor() == 0) {
+    if (t == 0) | (rt_os_reactor() == 0) {
         rt_sleep_plain(ms);
         return 0;
     }
@@ -5331,7 +5326,7 @@ fn f_host_thread_plain() -> u64 {
 // sleep path for what is left; a thread sleeps to the absolute time in the kernel, so a frame loop
 // does not drift by the time it spent working.
 fn f_host_sleep_until_ms(deadline_ms: u64) -> u64 {
-    if (rt_current() != 0) & (rt_task_threads() == 0) {
+    if (rt_current() != 0) {
         now := f_host_now_ms();
         if now < deadline_ms {
             f_host_sleep_ms(deadline_ms - now);
@@ -5439,7 +5434,6 @@ fn rt_thread_join(handle: u64) -> u64 {
 //   64           allocator lock word          rt_allocator_lock          --
 //   72           green scheduler block        rt_sched                   --
 //   80           green scheduler create CAS   rt_sched                   --
-//   88           task-mode cache              rt_task_mode               win-green-tasks
 //   96..120      CreatePipe SECURITY_ATTRIBUTES os-windows: rt_win_pipe_attributes  effects-windows
 //   128..256     main thread's own record     rt_thread_init             thread-alloc (192: its cache)
 //   184          main thread's host TLS base  _start (tls_capture)       ffi-threads
@@ -5571,7 +5565,7 @@ fn rt_job_split(d: u64, lo: u64, hi: u64, kind: u64) -> u64 {
         return rt_job_chunk_leaf(d, lo);
     }
     mid := lo + (hi - lo) / 2;
-    t := rt_job_stack();
+    t := rt_current();
     mut r := 0;
     if kind == 0 {
         r = rt_job_make(t, rt_job_split_map, d, mid, hi, 7);
@@ -5657,7 +5651,7 @@ fn rt_parallel_zip(pairs: u64, count: u64, grain: u64, adapter: u64, f: u64, env
         rt_fail(18, 0, 0);
     }
     leaves := (n + grain - 1) / grain;
-    rt_jobs_sched();
+    rt_sched();
     d := rt_job_new();
     raw_atomic_store(d + 32, 3);
     raw_store(d, adapter);
@@ -5706,7 +5700,7 @@ fn rt_parallel_mapw(items: u64, context: u64, f: u64, env: u64, iw: u64, rw: u64
     }
     // At most 256 leaves, a function of n alone: the same items land in the same leaves on any
     // machine, so a reduction over the results is the same on 4 cores and on 64.
-    rt_jobs_sched();
+    rt_sched();
     mut leaves := 256;
     if n < leaves {
         leaves = n;
@@ -5799,7 +5793,7 @@ fn rt_parallel_split_at(s: u64, grain: u64, f: u64, env: u64, width: u64, at: u6
     }
     size := grain;
     leaves := (n + size - 1) / size;
-    rt_jobs_sched();
+    rt_sched();
     d := rt_job_new();
     raw_atomic_store(d + 32, 3);
     raw_store(d, f);
@@ -5829,8 +5823,8 @@ fn rt_parallel_split_at(s: u64, grain: u64, f: u64, env: u64, width: u64, at: u6
 // allocated. The job owns the object and drops it - calling the environment record's own drop, the
 // same call the frame would have made - before it publishes the result.
 fn rt_parallel_spawn(f: u64, object: u64) -> u64 {
-    rt_jobs_sched();
-    return rt_job_make(rt_job_stack(), rt_job_boxed, 0, f, object, 6);
+    rt_sched();
+    return rt_job_make(rt_current(), rt_job_boxed, 0, f, object, 6);
 }
 // The one-word heap slot the closure ABI reads, for a closure handed to a thread
 // (thread_spawn_raw): the thread's entry passes its address as the callee's first argument.
@@ -5852,7 +5846,7 @@ fn rt_job_boxed(unused: u64, f: u64, object: u64) -> u64 {
 // `parallel_join(handle)` and a handle's drop: the result word, and the record goes back.
 fn rt_job_wait(j: u64) -> u64 {
     rt_region_enter();
-    rt_job_await(j, rt_job_stack());
+    rt_job_await(j, rt_current());
     rt_region_leave();
     r := raw_load(j + 40);
     f := raw_load(j + 80);
@@ -5868,9 +5862,9 @@ fn rt_job_wait(j: u64) -> u64 {
 // Both callbacks take no argument; `env` is 0 for a plain function and the closure ABI's slot
 // address otherwise.
 fn rt_parallel_with(f1: u64, env1: u64, f2: u64, env2: u64, combine: u64) -> u64 {
-    rt_jobs_sched();
+    rt_sched();
     // The stack whose list the fork goes on, looked up once for the fork, the join and the run.
-    t := rt_job_stack();
+    t := rt_current();
     // A green stack counts its region through the stack list (the fork is on it); only a thread
     // that is not running a task keeps a count of its own (rt_region_step), and takes the external
     // slot as it enters - before the fork, so the fork goes on the slot's deque.
@@ -5900,6 +5894,10 @@ fn rt_thread_init() -> u64 {
     // The PE entry has no stack arguments; the OS layer recovers argv/envp from Win32. Linux keeps
     // the entry stub's words and this is a no-op.
     rt_os_init();
+    if rt_env_is(b"GRAIL_TASKS", b"thread") {
+        rt_write_text(2, b"error[E6137]: GRAIL_TASKS=thread is unsupported; use the green scheduler\n");
+        rt_hard_exit(1);
+    }
     // Armed only when `grail profile` left its rendezvous file in the working directory.
     rt_prof_start();
     return 0;
@@ -5922,39 +5920,7 @@ fn rt_spin_unlock(p: u64) -> u64 {
     return 0;
 }
 
-// ---- scheduling mode ----
-// A task is green by default on every target: a scheduler thread runs tasks cooperatively, a task
-// runs until it yields or blocks, and suspension parks the task instead of its thread. Only the
-// mechanism differs per platform (the stack switch and the readiness source live in the platform
-// module: os-linux.grl, os-windows.grl, darwin.grl); the observable scheduling does not
-// (docs/design/concurrency-v1.md and docs/ffi.md state what is identical).
-//
-// `GRAIL_TASKS=thread` in the environment selects the opt-in thread-per-task scheduler: every task
-// is its own OS thread, suspension is an address wait on the task's own park word, host::read_fd
-// and host::sleep_ms block that thread, rt_wait_fd_until blocks that thread in rt_os_poll_fd (which is
-// what makes a deadline hold in this mode), rt_reactor_fence is a no-op and a blocking foreign call blocks
-// only the task that made it. It trades the single-threaded tick for real parallelism, which is
-// faster for CPU-bound fan-out and is *not* the same semantics: there is no Send/Sync check yet, so
-// two tasks really can mutate the same memory at once. See docs/design/concurrency-v1.md.
-// State word 88 caches the resolved mode: 0 unresolved, 1 green, 2 thread-per-task.
-fn rt_task_threads() -> u64 {
-    return rt_task_mode() == 2;
-}
-fn rt_task_mode() -> u64 {
-    state := raw_state();
-    m := raw_atomic_load(state + 88);
-    if m != 0 {
-        return m;
-    }
-    mut chosen := 1;
-    if rt_env_is(b"GRAIL_TASKS", b"thread") {
-        chosen = 2;
-    }
-    raw_atomic_cas(state + 88, 0, chosen);
-    return raw_atomic_load(state + 88);
-}
-// 1 when the environment holds exactly NAME=VALUE. Allocation-free: the mode is resolved before the
-// scheduler exists, and a mode lookup must never depend on the allocator.
+// 1 when the environment holds exactly NAME=VALUE. Allocation-free for use at startup.
 fn rt_env_is(name: u64, value: u64) -> u64 {
     n := rt_len(name);
     v := rt_len(value);
@@ -6032,9 +5998,6 @@ fn rt_env_is(name: u64, value: u64) -> u64 {
 // the shared injection ring, which is also where a spawn from a thread that is not a worker (the
 // main thread, the reactor, an offload helper) and a wake from one of those goes.
 //
-// Green mode creates the scheduler threads and, only on a platform that has one, a reactor beside
-// them. Thread-per-task mode starts neither here: each task brings its own thread, and the workers
-// are started by the first job (rt_jobs_sched), because jobs are all they run in that mode.
 // `GRAIL_WORKERS=n` (1..64) is the worker count, honoured as given; otherwise it is the platform's
 // (one per CPU).
 fn rt_sched() -> u64 {
@@ -6048,8 +6011,7 @@ fn rt_sched() -> u64 {
         if rt_error(made) {
             rt_abort();
         }
-        threads := rt_task_threads();
-        if (threads == 0) & (rt_os_reactor() != 0) {
+        if rt_os_reactor() != 0 {
             // A platform whose reactor cannot be created is not fatal: tasks still run, and the
             // operations that wanted it fall back to the offload path (rt_os_timer/rt_os_ready).
             raw_store(made + 40, rt_os_reactor_open(made));
@@ -6085,9 +6047,7 @@ fn rt_sched() -> u64 {
         // Workers start only once the array and the rings they are reachable through are complete,
         // and the block is published first: rt_sched's other callers spin on word 72.
         raw_atomic_store(state + 72, made);
-        if threads == 0 {
-            rt_sched_start(made);
-        }
+        rt_sched_start(made);
         return made;
     }
     while raw_atomic_load(state + 72) == 0 {
@@ -6106,9 +6066,7 @@ fn rt_sched_start(s: u64) -> u64 {
     if raw_load(s + 40) != 0 {
         rt_thread_spawn_detached(rt_reactor, s);
     }
-    if rt_task_threads() == 0 {
-        rt_thread_spawn_detached(rt_sysmon, s);
-    }
+    rt_thread_spawn_detached(rt_sysmon, s);
     return 0;
 }
 // The monitor: every 5 ms it looks at each worker's foreign-call pair (block word 320: `seq`, then
@@ -6916,7 +6874,7 @@ fn rt_worker_run_detached(t: u64) -> u64 {
 // Jobs block (raw_state()+3200, raw_map): 0 ring lock, 8 ring head, 16 ring tail, 80 ring, 88 ring
 // capacity (the layout rt_inject_pop reads); 24 lock of the lists below, 32 free job records,
 // 40 carve pointer, 48 carve bytes left, 56 free runner records, 64 a word that stays zero (a
-// runner's cancel token), 72 free failure records (rt_job_failure_release), 104 workers started (thread-per-task mode); the Frame ring at 128 and the
+// runner's cancel token), 72 free failure records (rt_job_failure_release); the Frame ring at 128 and the
 // Background ring at 256, laid out like the Normal one at 0; 400 Background jobs running, 408 the
 // cap on them (background_cap), 424 wakes issued (a futex wake each; GRAIL_SCHED_STATS prints it).
 //
@@ -6955,23 +6913,6 @@ fn rt_jobs_create(workers: u64) -> u64 {
     raw_store(j + 480, 0);
     raw_atomic_store(rt_state_jobs(), j);
     return j;
-}
-// The scheduler, with its workers running: what every parallel call asks for first. In
-// thread-per-task mode this is where the workers start, the first time a job is forked.
-fn rt_jobs_sched() -> u64 {
-    // The common case, once everything is running: one load (green mode never needs the second).
-    made := raw_atomic_load(raw_state() + 72);
-    if (made != 0) && (raw_load(raw_state() + 88) == 1) {
-        return made;
-    }
-    s := rt_sched();
-    if rt_task_threads() {
-        j := raw_load(rt_state_jobs());
-        if raw_atomic_cas(j + 104, 0, 1) == 0 {
-            rt_sched_start(s);
-        }
-    }
-    return s;
 }
 // `size` bytes of record storage, zeroed, from a free list or the carve block. The caller holds
 // the lists' lock.
@@ -7120,19 +7061,6 @@ fn rt_job_release(r: u64) -> u64 {
     rt_spin_unlock(j + 24);
     return 0;
 }
-// The task whose stack list this code is on, or 0: a green task or a runner. A thread-per-task
-// task keeps its thread handle in word 152 and is not containable anyway.
-fn rt_job_stack() -> u64 {
-    t := rt_current();
-    if t == 0 {
-        return 0;
-    }
-    // The task mode is chosen before the first task exists (rt_sched), so a plain load is enough.
-    if (raw_load(raw_state() + 88) == 2) && (raw_load(t + 104) != 3) {
-        return 0;
-    }
-    return t;
-}
 fn rt_list_head(t: u64) -> u64 {
     return raw_load(t + 152) & 281474976710655;
 }
@@ -7156,7 +7084,7 @@ fn rt_job_claim_on(w: u64) -> u64 {
 // it stays pending and its forker runs it at the join. `listed` forks are the structured ones - the
 // forker joins them before its frame returns - and go on the forker's stack list; a job handle is
 // not listed, because it owns its captures and may be joined by anyone. `t` is the caller's
-// rt_job_stack(), which a structured fork passes on to its join. `how` is listed (bit 0) plus twice
+// rt_current(), which a structured fork passes on to its join. `how` is listed (bit 0) plus twice
 // the class, class 3 meaning inherit (the parent's class, else the stack's, else Normal): 7 is a
 // structured fork, 6 a job handle.
 fn rt_job_make(t: u64, f: u64, a: u64, b: u64, c: u64, how: u64) -> u64 {
@@ -7383,7 +7311,7 @@ fn rt_job_steal(w: u64, class: u64) -> u64 {
 // task had registered as the waiter: that task is woken and then told so, because it must not carry
 // a wake that arrives after it has moved on.
 fn rt_job_exec(r: u64) -> u64 {
-    return rt_job_exec_by(r, 0, rt_job_stack());
+    return rt_job_exec_by(r, 0, rt_current());
 }
 // `own` is 1 when the forker runs its own job (claimed by pointer at its join): then nobody else
 // can be waiting on the record - the only waiter a job has is its forker - so publishing is a
@@ -7641,7 +7569,7 @@ fn rt_job_join(r: u64, t: u64) -> u64 {
 // The stack whose failure is handled here, or 0: a green task or runner that is inside a parallel
 // region (its stack list is not empty). Anything else fails as it always has.
 fn rt_job_failing() -> u64 {
-    t := rt_job_stack();
+    t := rt_current();
     if t == 0 {
         return 0;
     }
@@ -8089,8 +8017,8 @@ fn f_host_background_wait_us() -> u64 {
 // running it here (claim by pointer) unless a worker took it first; everything it forks inherits
 // the class from it. A plain thread keeps the class in its thread record for the duration.
 fn rt_parallel_class(class: u64, f: u64, env: u64) -> u64 {
-    rt_jobs_sched();
-    t := rt_job_stack();
+    rt_sched();
+    t := rt_current();
     if t != 0 {
         r := rt_job_make(t, f, env, 0, 0, class * 2 + 1);
         return rt_job_join(r, t);
@@ -8208,19 +8136,6 @@ fn rt_green_main() -> u64 {
     rt_abort();
     return 0;
 }
-// Thread-per-task entry (Windows): the task runs to completion on its own OS thread, then publishes
-// its result and wakes whoever waits on its finished word. No stack switch is involved, so a task
-// that blocks in a foreign call blocks only itself.
-fn rt_task_thread_main(t: u64) -> u64 {
-    w := raw_tp_get();
-    raw_store(w + 16, t);
-    raw_store(t + 80, rt_task_body(t));
-    raw_store(t + 144, 1);
-    raw_atomic_store(t + 96, 1);
-    rt_syscall_low(202, t + 96, 129, 2147483647);
-    raw_store(w + 16, 0);
-    return 0;
-}
 // Suspend the current task until rt_wake. A wake that arrives first is not lost.
 fn rt_suspend(t: u64) -> u64 {
     tp := raw_tp_get();
@@ -8242,31 +8157,13 @@ fn rt_suspend(t: u64) -> u64 {
         raw_atomic_store(t + 24, 0);
         return 0;
     }
-    if rt_task_threads() {
-        // No stack switch: block this task's own thread on its park word until a wake marks it.
-        while true {
-            if raw_atomic_load(t + 24) == 3 {
-                raw_atomic_store(t + 24, 0);
-                return 0;
-            }
-            rt_syscall_low(202, t + 24, 128, 1);
-        }
-    }
     rt_os_ctx_leave(t);
     return 0;
 }
 fn rt_wake(t: u64) -> u64 {
     while true {
         s := raw_atomic_load(t + 24);
-        if rt_task_threads() {
-            if s == 3 {
-                return 0;
-            }
-            if raw_atomic_cas(t + 24, s, 3) == s {
-                rt_syscall_low(202, t + 24, 129, 1);
-                return 0;
-            }
-        } else if s == 5 {
+        if s == 5 {
             // Parked pinned on its own thread (rt_suspend, inside a callback).
             if raw_atomic_cas(t + 24, 5, 3) == 5 {
                 rt_syscall_low(202, t + 24, 129, 1);
@@ -8290,8 +8187,7 @@ fn rt_wake(t: u64) -> u64 {
 }
 fn rt_yield() -> u64 {
     t := rt_current();
-    if (t == 0) | rt_task_threads() {
-        // A thread-per-task task owns its thread, so yielding is giving up the CPU, not a switch.
+    if (t == 0) {
         rt_syscall_low(24, 0, 0, 0);
         return 0;
     }
@@ -8343,7 +8239,6 @@ fn rt_cancel(s: u64) -> u64 {
 //       block that follows - which is the overrun that once landed on the next block's header.
 // A failed task has no result: word 80 is never written and its dropper is never called.
 fn rt_task_spawn(s: u64, f: u64, item: u64, arity: u64, dropper: u64) -> u64 {
-    // Word 152 holds the task's OS thread handle in thread-per-task mode (0 in green mode).
     t := rt_task_record_new();
     raw_store(t + 40, f);
     raw_store(t + 48, item);
@@ -8354,10 +8249,6 @@ fn rt_task_spawn(s: u64, f: u64, item: u64, arity: u64, dropper: u64) -> u64 {
     raw_store(t + 120, raw_load(s + 24));
     raw_store(t + 152, 0);
     raw_store(s + 24, t);
-    if rt_task_threads() {
-        raw_store(t + 152, rt_thread_spawn(rt_task_thread_main, t));
-        return t;
-    }
     // Green: the task's execution context (a stack whose initial frame enters rt_green_main on Linux
     // and macOS, a fiber started in rt_win_fiber_start on Windows) is built the first time a worker
     // runs it (rt_worker_run), not here. A burst of 100k spawns therefore costs records and queue
@@ -8382,13 +8273,6 @@ fn rt_task_published(t: u64) -> u64 {
 }
 fn rt_task_wait(t: u64) -> u64 {
     if raw_atomic_load(t + 96) {
-        return 0;
-    }
-    if rt_task_threads() {
-        // The task's own thread publishes word 96 and wakes this address, so the waiter blocks here.
-        while raw_atomic_load(t + 96) == 0 {
-            rt_syscall_low(202, t + 96, 128, 0);
-        }
         return 0;
     }
     me := rt_current();
@@ -8429,7 +8313,6 @@ fn rt_task_join(t: u64) -> u64 {
     }
     rt_task_wait(t);
     raw_store(t + 104, 1);
-    rt_task_reap(t);
     kind := raw_load(t + 160);
     if kind != 0 {
         msg := rt_task_message(t);
@@ -8465,7 +8348,6 @@ fn rt_task_outcome(t: u64) -> u64 {
     }
     rt_task_wait(t);
     raw_store(t + 104, 1);
-    rt_task_reap(t);
     kind := raw_load(t + 160);
     if kind == 0 {
         return rt_enum(0, raw_load(t + 80));
@@ -8524,18 +8406,6 @@ fn rt_task_fail(text: u64) -> u64 {
     }
     return rt_report_die(msg, rt_fail_site_full());
 }
-// A thread-per-task task owns an OS thread: the joiner reaps it once the finished word is set, so
-// the thread has exited before its stack is unmapped and the handle is released. Green tasks have
-// already released their own stack, so this is a no-op there.
-fn rt_task_reap(t: u64) -> u64 {
-    if rt_task_threads() {
-        h := raw_atomic_swap(t + 152, 0);
-        if h != 0 {
-            rt_thread_join(h);
-        }
-    }
-    return 0;
-}
 // Dropping an unjoined handle never blocks: the scope exit joins and destroys the result.
 fn rt_task_abandon(t: u64) -> u64 {
     if raw_load(t + 104) == 0 {
@@ -8546,7 +8416,7 @@ fn rt_task_abandon(t: u64) -> u64 {
 // After this returns, no readiness batch read before the call is still being delivered, so a
 // task woken by cancellation (whose event may already have been read) can be freed safely.
 fn rt_reactor_fence() -> u64 {
-    if (rt_task_threads()) | (rt_os_reactor() == 0) {
+    if rt_os_reactor() == 0 {
         return 0; // no reactor batch to fence
     }
     s := raw_atomic_load(raw_state() + 72);
@@ -8594,7 +8464,6 @@ fn rt_scope_end(s: u64) -> u64 {
         if (state == 2) & (dropper != 0) & (kind == 0) {
             raw_call2(dropper, raw_load(t + 80), 0);
         }
-        rt_task_reap(t);
         next := raw_load(t + 120);
         rt_free(t);
         t = next;
@@ -8776,12 +8645,12 @@ fn rt_fd_forget(fd: u64) -> u64 {
 // Wait until `fd` is ready for `events` (1 readable, 4 writable) or the monotonic clock reaches
 // `deadline_ns` (0: no deadline). 0: ready - or worth retrying the operation; 3: the deadline
 // passed; 4: the task's scope was cancelled (the codes rt_park_until uses). A green task parks on
-// its descriptor's entry and, with a deadline, on a reactor timer for what is left; a thread (plain
-// or thread-per-task) blocks in rt_os_poll_fd; where the platform has no readiness source (Windows)
+// its descriptor's entry and, with a deadline, on a reactor timer for what is left; a plain
+// thread blocks in rt_os_poll_fd; where the platform has no readiness source (Windows)
 // a task offloads rt_os_poll_fd, so its worker keeps running other tasks. Nothing polls on a clock.
 fn rt_wait_fd_until(fd: u64, events: u64, deadline_ns: u64) -> u64 {
     t := rt_current();
-    if (t == 0) || (rt_task_threads() != 0) {
+    if (t == 0) {
         return rt_os_poll_fd(fd, events, deadline_ns);
     }
     token := raw_load(t + 72);
@@ -8891,7 +8760,7 @@ fn rt_sleep_plain(ms: u64) -> u64 {
     spec := rt_alloc(32);
     raw_store(spec + 16, rt_div(ms, 1000));
     raw_store(spec + 24, (ms % 1000) * 1000000);
-    if (rt_current() == 0) | rt_task_threads() {
+    if (rt_current() == 0) {
         rt_syscall_low(35, spec + 16, 0, 0);
     } else {
         rt_blocking_call(rt_sleep_now, spec + 16, 0);
@@ -8900,7 +8769,7 @@ fn rt_sleep_plain(ms: u64) -> u64 {
     return 0;
 }
 // Which scheduler worker is running this call, numbered from 1, or 0 when the caller is not on one
-// (the main thread, a thread-per-task task, an offload helper). A fork-join test records the
+// (the main thread, an offload helper). A fork-join test records the
 // distinct values it sees; it is also the cheapest way to confirm that work actually spreads.
 fn f_host_worker_id() -> u64 {
     w := rt_worker_self();
@@ -8909,12 +8778,9 @@ fn f_host_worker_id() -> u64 {
     }
     return raw_load(w + 40) + 1;
 }
-// How many scheduler workers the process created (0 in thread-per-task mode, which has none). A
+// How many scheduler workers the process created. A
 // program uses it to tell "this host is sequential" from "work did not spread".
 fn f_host_workers() -> u64 {
-    if rt_task_threads() {
-        return 0;
-    }
     s := rt_sched();
     return raw_load(s + 32);
 }
@@ -9190,7 +9056,7 @@ fn rt_write_now(fd: u64, buf: u64, len: u64) -> u64 {
     return rt_syscall(1, fd, buf, len);
 }
 fn rt_io(f: u64, a: u64, b: u64, c: u64) -> u64 {
-    if (rt_current() == 0) | rt_task_threads() | (rt_os_ready() != 0) {
+    if (rt_current() == 0) | (rt_os_ready() != 0) {
         return raw_call3(f, a, b, c);
     }
     return rt_offload(f, a, b, c);
