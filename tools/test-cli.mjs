@@ -192,6 +192,7 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
     const out = await new Response(child.stdout).text();
     assert.match(out, /E6102/);
     assert.match(out, /passed 1 failed 1 skipped 0/);
+    assert.deepEqual(readdirSync(base), [], 'retire the run directory after all joins');
     rmSync(join(dir, 'done'));
     checks++;
   }
