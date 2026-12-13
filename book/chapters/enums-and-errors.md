@@ -131,10 +131,11 @@ fn load_count(mode: u64) -> !u64 {
 
 - **Zero typo traps:** only `T` or an `error` type may be returned from `-> !T`; returning an
   ordinary `struct` is a type error on that line.
-- **Exhaustive `match`:** the compiler tracks every error returned or propagated by `?` (including
-  across module `.iface` boundaries) and checks that `match` covers `T` and every reachable error
-  type. Calls through `dyn` interfaces degrade to an open error set, which requires an `anyerror`
-  or `_` catch-all arm.
+- **Exhaustive `match`:** inside a module, the compiler tracks errors returned or propagated by
+  `?` and checks that `match` covers `T` and every reachable error type.
+- **Public contracts:** use `!T` only for a private function. `pub`, `pub(crate)` and interface
+  methods must declare their errors, for example `-> (ParseError | IoError)!u64`. Callers,
+  including callers through `dyn`, handle that whole set even if one arm is never taken today.
 - **Partial catching:** matching a specific error and forwarding `other: anyerror => { return other; }`
   subtracts the caught error from the enclosing function's inferred error set.
 - **Uniform ABI:** `!T` has a fixed framed layout on the stack (zero heap allocation on success,

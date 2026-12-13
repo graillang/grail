@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Error contracts:** Use `E!T` or `(E1 | E2)!T` in public, package-only and interface signatures. Inferred `!T` is private to a module.
+
 - **Package exports:** List externally accessible public items by module in `[exports]`. Unused re-exports are checked at their declaration, and same-line imports follow statement boundaries.
 - **Vector capacity:** `T[]::with_capacity(n)`, `capacity`, `reserve`, `try_reserve` and `push_within` make growth explicit; clearing drop-free vectors is allocation-free.
 
@@ -40,6 +42,7 @@
 - **Packages:** Every selected dependency must support the running compiler (E6107), including when replaying a lock offline.
 
 - **Module bindings:** Conflicting imports and re-exports fail at the second binding (E6109), even when unused. Acyclic re-exports no longer stop after 16 hops.
+
 - Generic cleanup distinguishes an alias drop helper from the helper it delegates to, including for `Arc` of a callable.
 
 - Template obligations and failed value-parameter assertions point at the requesting call, even when its arguments span several lines.

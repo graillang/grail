@@ -1464,8 +1464,6 @@ struct C {
     err_fn_edges: u64[][],
     err_fn_open: u64[],
     err_obligations: ErrObligation[],
-    err_solved_decls: u64[][],
-    err_solved_open: u64[],
     // Where the lines the optimiser's cut planning reads were written (optimize::plan_from).
     plan_at: u64[],
     // The types registrations spelled, already read in this run, by their bytes (fn_reg_type).
@@ -20369,43 +20367,7 @@ fn err_solve<a>(c: &a mut C) {
             }
         }
     }
-    // 1. Visibility check: a `pub fn -> !T` cannot expose a private `error` from its own module.
-    for i in nfn {
-        mut f_pub := c.funcs[i].public;
-        if c.funcs[i].contract != 0 {
-            f_pub = c.interfaces[c.funcs[i].contract - 1].public;
-        } else if (c.funcs[i].module.len() > 6) && (c.funcs[i].module[0] == 46) {
-            fmod := c.funcs[i].module.copy();
-            for j in c.implementations.len() {
-                if same(fmod, private_module(".impl_", j + 1)) {
-                    cid := c.implementations[j].contract;
-                    if (cid != 0) && (cid <= c.interfaces.len()) {
-                        f_pub = c.interfaces[cid - 1].public;
-                    }
-                    break;
-                }
-            }
-        }
-        f_ret := c.funcs[i].ret;
-        if (f_pub != 0) && is_inferred_result(&mut c, f_ret) {
-            home := c.funcs[i].home.copy();
-            fname := c.funcs[i].name.copy();
-            ffile := c.funcs[i].file;
-            fpos := c.funcs[i].pos;
-            for k in f_decls[i].len() {
-                d := f_decls[i][k];
-                if ((c.decls[d].public == 0) || ((f_pub == 1) && (c.decls[d].public == 2))) && same(c.decls[d].module, home) {
-                    mut msg := copy_bytes("public function `");
-                    push_bytes(&mut msg, fname);
-                    push_bytes(&mut msg, "` leaks private error type `");
-                    push_bytes(&mut msg, c.decls[d].name);
-                    push_bytes(&mut msg, "` (make it `pub` or catch it before returning)");
-                    fx_fail(&mut c, ffile, fpos, msg);
-                }
-            }
-        }
-    }
-    // 2. Check all recorded match and closed-propagation obligations.
+    // Check all recorded match and closed-propagation obligations.
     for oi in c.err_obligations.len() {
         okind := c.err_obligations[oi].kind;
         ofile := c.err_obligations[oi].file;
@@ -20481,8 +20443,6 @@ fn err_solve<a>(c: &a mut C) {
             }
         }
     }
-    c.err_solved_decls = f_decls;
-    c.err_solved_open = f_open;
     return;
 }
 fn result_success_count<a>(c: &a mut C, ty: u64) -> u64 {
@@ -26387,8 +26347,6 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         err_fn_edges: copy_constraints(&s.err_fn_edges),
         err_fn_open: copy_numbers(&s.err_fn_open),
         err_obligations: par_clone_err_obligations(&s.err_obligations),
-        err_solved_decls: vec_borrow(&s.err_solved_decls),
-        err_solved_open: vec_borrow(&s.err_solved_open),
         plan_at: u64[],
         reg_slots: copy_numbers(&s.reg_slots),
         reg_keys: copy_numbers(&s.reg_keys),
@@ -26561,8 +26519,6 @@ fn par_worker_detach<a>(c: &a mut C) {
     vec_unborrow(&mut c.fn_sym_idx);
     vec_unborrow(&mut c.par_cut_file);
     vec_unborrow(&mut c.par_cut_off);
-    vec_unborrow(&mut c.err_solved_decls);
-    vec_unborrow(&mut c.err_solved_open);
     vec_unborrow(&mut c.par_sizes);
     vec_unborrow(&mut c.file_text);
     vec_unborrow(&mut c.dr_used);
@@ -27574,6 +27530,12 @@ fn dr_fast<a>(c: &a mut C, position: u64, claim_alloc: u64, claim_panic: u64, cl
     c.pos = last + 1;
     return true;
 }
+fn require_declared_errors<a>(c: &a mut C, ret: u64) {
+    if is_inferred_result(&mut c, ret) {
+        diag_help(&mut c, "write `E!T` or `(E1 | E2)!T` with the declared errors; `!T` is module-private");
+        fail(&mut c, "public and interface signatures require a declared error set");
+    }
+}
 fn func<a>(c: &a mut C, pass: u64, public: u64) {
     // A body's synthesised declarations (closure environments) are not the function's to hide.
     c.decl_public = 1;
@@ -27894,6 +27856,9 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     mut rpred := no_pred();
     if eat(&mut c, "->") {
         ret = parse_type(&mut c);
+        if (public != 0) || (export != 0) || (c.current_impl != 0) {
+            require_declared_errors(&mut c, ret);
+        }
         if is_array(&mut c, ret) && (export != 0) {
             fail(&mut c, "C cannot return an array by value: return a record that holds it, or fill a `&mut [N]T`");
         }
@@ -29072,6 +29037,7 @@ fn interface_declaration<a>(c: &a mut C, pass: u64) {
         mut ret := 1;
         if eat(&mut c, "->") {
             ret = parse_type(&mut c);
+            require_declared_errors(&mut c, ret);
         }
         c.output_region = 0;
         // `fn name(...) -> T { body }` is a default: an implementation may leave it out.
@@ -73029,8 +72995,6 @@ const IFACE_TAG_INLINE: u64 = 21;
 // (llvm::fact_imported_signature), so the declaration agrees with the definition and a release
 // build inlines across modules. Like the facts, it is not surface: it changes with bodies.
 const IFACE_TAG_SIGS: u64 = 22;
-// Resolved error sets of public `!T` functions for cross-module exhaustive matching.
-const IFACE_TAG_ERRS: u64 = 23;
 const IFACE_TAG_REEXPORT: u64 = 24;
 
 // The ABI this compiler builds objects for, as the one line every interface carries: the `dyn`
@@ -73271,9 +73235,6 @@ fn iface_tag_name(tag: u64) -> string {
     if tag == IFACE_TAG_SIGS {
         return "signatures";
     }
-    if tag == IFACE_TAG_ERRS {
-        return "errors";
-    }
     if tag == IFACE_TAG_REEXPORT {
         return "reexport";
     }
@@ -73285,7 +73246,7 @@ fn iface_known_tag(tag: u64) -> bool {
         || (tag == IFACE_TAG_FN) || (tag == IFACE_TAG_INHERENT) || (tag == IFACE_TAG_IFACE)
         || (tag == IFACE_TAG_IMPL) || (tag == IFACE_TAG_ENV) || (tag == IFACE_TAG_INHERENT_TYPE)
         || (tag == IFACE_TAG_STATIC) || (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_INLINE)
-        || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_ERRS) || (tag == IFACE_TAG_REEXPORT);
+        || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_REEXPORT);
 }
 // Where a refusal happened, so no diagnostic says only "malformed".
 fn iface_where<a>(p: &a IR) -> u8[] {
@@ -75441,7 +75402,7 @@ fn iface_without_facts<a>(bytes: &a [u8]) -> u8[] {
         if tag == IFACE_TAG_TRAILER {
             break;
         }
-        if (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_ERRS) {
+        if (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_SIGS) {
             found = 1;
         } else {
             for i in tag_at..at + len {
@@ -75468,8 +75429,7 @@ fn iface_with_facts<a, b>(c: &a mut C, text: &a [u8], m: &b [u8]) -> u8[] {
     listed := iface_listed_fns(&items, &keep);
     facts := iface_facts_bytes(&mut c, m, &listed);
     sigs := lifted_sigs_bytes(&c);
-    errs := iface_errs_bytes(&mut c, m);
-    if (facts.len() == 0) && (sigs.len() == 0) && (errs.len() == 0) {
+    if (facts.len() == 0) && (sigs.len() == 0) {
         return copy_bytes(text);
     }
     mut out := iface_surface(text);
@@ -75478,9 +75438,6 @@ fn iface_with_facts<a, b>(c: &a mut C, text: &a [u8], m: &b [u8]) -> u8[] {
     }
     if sigs.len() != 0 {
         iface_wrec(&mut out, IFACE_TAG_SIGS, sigs);
-    }
-    if errs.len() != 0 {
-        iface_wrec(&mut out, IFACE_TAG_ERRS, errs);
     }
     head := iface_r_head("", text);
     iface_seal_out(&mut out, head.digest);
@@ -76956,8 +76913,6 @@ fn iface_walk<a>(c: &a mut C, p: &a mut IR, home: &a [u8], source_index: u64, ra
             iface_rec_facts(&mut c, &mut p);
         } else if tag == IFACE_TAG_SIGS {
             iface_rec_sigs(&mut c, &mut p);
-        } else if tag == IFACE_TAG_ERRS {
-            iface_rec_errs(&mut c, &mut p);
         } else if tag == IFACE_TAG_REEXPORT {
             rname := iface_rs(&mut p);
             tmod := iface_rs(&mut p);
@@ -76985,84 +76940,6 @@ fn iface_walk<a>(c: &a mut C, p: &a mut IR, home: &a [u8], source_index: u64, ra
 
 // The summary record: rendered in phase 0, installed in phase 2 as the facts of callees whose
 // bodies are not in this run. A body this run emits wins over a row for the same symbol.
-fn iface_errs_bytes<a, b>(c: &a mut C, m: &b [u8]) -> u8[] {
-    mut rows := u64[];
-    for i in c.funcs.len() {
-        if i >= c.err_solved_open.len() {
-            break;
-        }
-        fret := c.funcs[i].ret;
-        fpub := c.funcs[i].public;
-        in_mod := same(c.funcs[i].home, m);
-        if (fpub != 0) && in_mod && is_inferred_result(&mut c, fret) {
-            rows.push(i);
-        }
-    }
-    if rows.len() == 0 {
-        return u8[];
-    }
-    mut body := u8[];
-    iface_wv(&mut body, rows.len());
-    for ri in rows.len() {
-        fi := rows[ri];
-        iface_ws(&mut body, c.funcs[fi].module);
-        iface_ws(&mut body, c.funcs[fi].name);
-        iface_w1(&mut body, c.err_solved_open[fi]);
-        iface_wv(&mut body, c.err_solved_decls[fi].len());
-        for k in c.err_solved_decls[fi].len() {
-            d := c.err_solved_decls[fi][k];
-            iface_ws(&mut body, c.decls[d].module);
-            iface_ws(&mut body, c.decls[d].name);
-        }
-    }
-    return body;
-}
-fn iface_rec_errs<a>(c: &a mut C, p: &a mut IR) {
-    n := iface_rv(&mut p);
-    for i in n {
-        fmod := iface_rs(&mut p);
-        fname := iface_rs(&mut p);
-        is_open := iface_r1(&mut p);
-        ecount := iface_rv(&mut p);
-        mut emods := u8[][];
-        mut enames := u8[][];
-        for k in ecount {
-            emods.push(iface_rs(&mut p));
-            enames.push(iface_rs(&mut p));
-        }
-        if p.phase == 0 {
-            push_bytes(&mut p.rtext, "errs ");
-            push_bytes(&mut p.rtext, fmod);
-            push_bytes(&mut p.rtext, "::");
-            push_bytes(&mut p.rtext, fname);
-            if is_open != 0 {
-                push_bytes(&mut p.rtext, " open");
-            }
-            for k in ecount {
-                p.rtext.push(32);
-                push_bytes(&mut p.rtext, emods[k]);
-                push_bytes(&mut p.rtext, "::");
-                push_bytes(&mut p.rtext, enames[k]);
-            }
-            p.rtext.push(10);
-        } else if p.phase == 2 {
-            f := find_func(&mut c, fmod, fname);
-            if f != 0 {
-                err_fn_ensure(&mut c, f);
-                if is_open != 0 {
-                    c.err_fn_open[f - 1] = 1;
-                }
-                for k in ecount {
-                    d := find_decl_internal(&mut c, emods[k], enames[k]);
-                    if d != 0 {
-                        err_u64_push_unique(&mut c.err_fn_direct[f - 1], d - 1);
-                    }
-                }
-            }
-        }
-    }
-    return;
-}
 fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
     n := iface_rv(&mut p);
     for i in n {
@@ -79192,8 +79069,6 @@ pub fn main() -> u64 {
         err_fn_edges: u64[][],
         err_fn_open: u64[],
         err_obligations: ErrObligation[],
-        err_solved_decls: u64[][],
-        err_solved_open: u64[],
         dyn_ifaces: u64[],
         headers_complete: 0,
         pre_t: 0,

@@ -78,7 +78,7 @@ Inside `fn f(...) -> !T`:
 - Falling off the end (or bare `return;`) of `-> !unit` returns success `()`.
 - `v := g()?;`:
   - When `g` returns `!U` (direct call): forwards `anyerror` on tag `1`, records edge `f -> g`.
-  - When `g` returns `!U` via `dyn`/closure/fn-ptr: forwards `anyerror` and marks `f` open.
+  - When `g` returns `!U` via closure/fn-ptr: forwards `anyerror` and marks `f` open.
   - When `g` returns closed `(E1 | ...)!U` where every failure member is an `error` type: packs
     the failing member into `anyerror` on the cold path and records `E1, ...` in `f`'s
     `direct_errors`.
@@ -95,18 +95,20 @@ In `match expr` where `expr: !T`:
   matched error types).
 - `_ =>`: wildcard catch-all; drops any unmatched value.
 
-## 4. Whole-program error-set solver & `.iface` integration
+## 4. Module-local error inference
 
 Body checking and codegen run in parallel during Pass 3 without waiting for callees' error sets.
 Each `!T` function records `(direct_errors, edges, open)` and each `match` on `!T` (or closed `?`
 from `!T`) records a lightweight obligation.
 
-After Pass 3 (and after reading `.iface` error summaries for imported modules), a single SCC
+After Pass 3, a single
 fixpoint pass (`err_solve`) computes `resolved_errors[f]` and `resolved_open[f]` for every `!T`
 function:
 
-1. **Visibility check:** a `pub fn ... -> !T` cannot expose a private `error` declaration from its
-   own module in `resolved_errors[f]`.
+1. **Boundary check:** when parsing a public, package-only or interface signature, the compiler
+   requires an explicit error set such as `ParseError!u64` or `(ParseError | IoError)!u64`.
+   This applies to generics and dynamic dispatch. The signature in `.iface` is the whole
+   contract; no body-derived error summary crosses the boundary.
 2. **Exhaustiveness check:** every `match` on `!T` without `_` or `anyerror` must cover `T` and
    every `E` in the scrutinee's resolved error set (and fails if the scrutinee is open).
 3. **Closed propagation check:** `?` from `!U` into closed `(F1 | ...)!T` must have a closed
@@ -114,7 +116,5 @@ function:
 
 ## 5. Planned follow-up
 
-- Cross-module `.iface` error-graph serialization (`errfn`) and `fncache` identity test proving
-  intermediate `?` propagators emit byte-identical assembly when a leaf adds an error.
 - `fmt`, `docgen`, and `lsp` support for `error` declarations, `!T`, and `anyerror`.
 - Evaluating syntax unification of closed `E!T` → `E!T`.
