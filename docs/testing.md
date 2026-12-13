@@ -209,8 +209,17 @@ sources the new compiler rejects.
 checked-in seed, stages x86_64 and then aarch64 and riscv64 side by side (one compiler job each;
 about an hour on a loaded host), publishes, checks that the new seed alone builds and self-hosts the
 tree (`GRAIL_COMPILER` unset), and commits `compiler/bootstrap` naming the source commit. Run it in a
-fresh worktree on a branch made from `origin/main`; land the commit alone after the usual checks
-(selfhost and the full suite, built from the new seed with `GRAIL_COMPILER` unset).
+fresh worktree on a branch made from `origin/main`, as a unit of its own so that neither a session's
+child reaping nor a closed terminal ends it:
+
+```sh
+systemd-run --user --collect --unit=grail-reseed --working-directory=$PWD \
+  --setenv=PATH=$PATH --setenv=HOME=$HOME sh -c 'tools/reseed.sh > .work/reseed.out 2>&1'
+```
+
+After an interruption (a reboot) run it again: targets already staged from this commit are kept.
+Land the commit alone after the usual checks (selfhost and the full suite, built from the new seed
+with `GRAIL_COMPILER` unset).
 
 **Asking for a reseed.** A stream whose change needs a newly landed feature *inside* `compiler/` or
 `lib/xxhash.grl`/`lib/bytes.grl` (the compiler's own sources) lands the feature first, then asks
