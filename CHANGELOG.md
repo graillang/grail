@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Raw pointer loans:** pointers derived from references retain their borrow through last use, including copies, casts, offsets and loop backedges.
+
 - **Scratch storage:** `bump::Region` replaces `Bump`. It stores `Plain` data inline without a drop log. Private metadata and owner-bound marks prevent forged slices and stale rewinds.
 
 - **Value pools:** `arena::Pool<T>` replaces the per-slot vectors of `Arena`. Typed IDs check pool, slot and generation; removal swaps the last value into the hole.

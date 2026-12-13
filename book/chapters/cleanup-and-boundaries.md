@@ -40,9 +40,9 @@ moves `v` in without dropping what was there - the same contract as Rust's `ptr:
 enforces that contract in both directions: the value `p.*` hands out is an owner (so it can be
 dropped or moved on with the ordinary rules), and the operand of `p.* = v` is consumed (so an owned
 local written into a block is not also dropped where it came from). `p.* += v` reads, combines and
-writes, so it is for plain values. A pointer also pins what
-it names: a pointer made from a reference keeps that reference's loan for the rest of the function,
-so the storage cannot be moved or freed underneath it. A record holding a raw pointer is
+writes, so it is for plain values. A pointer made from a reference keeps its loan through the last use of
+any derived pointer, including copies, offsets and casts. You cannot move, free or grow the
+source while that pointer lives. An exclusive loan also prevents reading by another path. A record holding a raw pointer is
 thread-affine, so it cannot cross to another thread.
 
 ### Handing a borrow back out

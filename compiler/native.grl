@@ -446,6 +446,7 @@ struct Origin {
 // A loan held by a C pointer made from Grail storage (`cptr`/`cptr_mut`): `at` is the token of the
 // `cptr` that took it, so a conflict can say which pointer is still live.
 struct Pointer {
+    raw: bool,
     loan: u64,
     at: u64,
     writable: u64
@@ -8249,7 +8250,7 @@ fn expire_locals<a>(c: &a mut C) {
         k := ty_kind(&mut c, ty);
         mut carrier := k == 5 || k == 7 || k == 27;
         root := place_of(&mut c, slot);
-        if (k == 6) || (k == 8) || (k == 26) {
+        if (k == 6) || (k == 8) || (k == 26) || (k == 34) {
             if bond_under(&mut c, root) {
                 carrier = true;
             }
@@ -8269,7 +8270,7 @@ fn expire_locals<a>(c: &a mut C) {
                         place := info.place;
                         if place != 0 {
                             if ownership::can_cleanup(&c.check, place) {
-                                if (k == 6) || (k == 8) || (k == 26) {
+                                if (k == 6) || (k == 8) || (k == 26) || (k == 34) {
                                     ownership::cleanup(&mut c.check, place);
                                     close_loans(&mut c);
                                 } else {
@@ -9765,7 +9766,7 @@ fn move_value<a>(c: &a mut C, v: Val) -> Val {
     if contains_borrow(&mut c, v.ty, 0) || !concrete_type(&mut c, v.ty) || (may_hide_borrow(&mut c, v.ty) && holds_live_loan(&mut c, old)) {
         return_bonds(&mut c, old, dst, (kind == 6 || kind == 8).u64());
     } else {
-        if (kind == 26) && (dst == 0) && (old != 0) && (c.raw == 0) {
+        if ((kind == 26) || (kind == 34)) && (dst == 0) && (old != 0) && (c.raw == 0) {
             dst = pointer_place(&mut c, slot, v.ty);
         }
         pointer_copy(&mut c, old, dst, v.ty);
@@ -49586,11 +49587,11 @@ fn pointer_borrow<a>(c: &a mut C, slot: u64, ty: u64, reference: u64, storage: u
         }
         bind_loan(&mut c, slot, storage, target, writable);
     }
-    pointer_loans(&mut c, holder, writable);
+    pointer_loans(&mut c, holder, writable, false);
     return;
 }
 // Record every live loan `holder` holds as a C-pointer loan made here.
-fn pointer_loans<a>(c: &a mut C, holder: u64, writable: u64) {
+fn pointer_loans<a>(c: &a mut C, holder: u64, writable: u64, raw: bool) {
     at := c.pos;
     for i in c.bonds.len() {
         b := &c.bonds[i];
@@ -49599,7 +49600,7 @@ fn pointer_loans<a>(c: &a mut C, holder: u64, writable: u64) {
         guard := b.guard;
         if (h == holder) && (guard == 0) {
             if loan_live(&mut c, loan) != 0 {
-                c.pointers.push(Pointer { loan: loan, at: at, writable: writable });
+                c.pointers.push(Pointer { loan: loan, at: at, writable: writable, raw: raw });
             }
         }
     }
@@ -49681,7 +49682,7 @@ fn pointer_carrier<a>(c: &a mut C, ty: u64) -> bool {
 fn pointer_walk<a, b>(c: &a mut C, ty: u64, trail: &b mut u64[]) -> bool {
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
-    if (k == 26) || (k == 20) {
+    if (k == 26) || (k == 34) || (k == 20) {
         return true;
     }
     if (k == 10) || (k == 6) || (k == 13) || (k == 29) || (k == 38) {
@@ -49720,7 +49721,7 @@ fn pointer_results<a, b>(c: &a mut C, rslot: u64, rty: u64, first: u64, args: &b
         src := place_of(&mut c, args[i]);
         if holds_pointer(&mut c, src) {
             if keep {
-                if (holder == 0) && (ty_kind(&mut c, rty) == 26) {
+                if holder == 0 {
                     holder = pointer_place(&mut c, rslot, rty);
                 }
                 pointer_transfer(&mut c, src, holder);
@@ -49748,6 +49749,9 @@ fn pointer_escape<a>(c: &a mut C, loan: u64) {
     p := &c.pointers[n - 1];
     at := p.at;
     writable := p.writable;
+    if p.raw {
+        fail(&mut c, "raw pointer conflicts with its source borrow");
+    }
     l := &c.check.loans[loan - 1];
     source := l.source;
     subject := place_name(&mut c, source);
@@ -50039,6 +50043,12 @@ fn pointer_conflict<a, b>(c: &a mut C, place: u64, action: &b [u8], reading: u64
             relevant = false;
         }
         if relevant && (ownership::ancestor(&c.check, place, source) || ownership::ancestor(&c.check, source, place)) {
+            if c.pointers[i].raw {
+                mut help := copy_bytes("raw pointer derived on line ");
+                decimal(&mut help, token_line(&mut c, at));
+                diag_help(&mut c, help);
+                fail(&mut c, "raw pointer conflicts with its source borrow");
+            }
             mut holder := u8[];
             for j in c.bonds.len() {
                 b := &c.bonds[j];
@@ -56947,6 +56957,18 @@ fn raw_pointer_gate<a, b>(c: &a mut C, what: &b [u8]) {
     }
     return;
 }
+// Offsets and casts change neither the underlying loan nor the retention obligation.
+fn derived_pointer<a>(c: &a mut C, word: u64, slot: u64, ty: u64) -> Val {
+    if (c.raw == 0) && (c.pointers.len() != 0) {
+        source := place_of(&mut c, word);
+        if holds_pointer(&mut c, source) {
+            holder := pointer_place(&mut c, slot, ty);
+            pointer_transfer(&mut c, source, holder);
+        }
+    }
+    release_temporary(&mut c, word);
+    return val(slot, ty);
+}
 // The methods of a `*T`. The receiver's word is the address; `name` is the method already read and
 // `(` already expected.
 fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val {
@@ -56972,8 +56994,10 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
     if same(name, "cast") {
         elem := parse_type(&mut c);
         expect(&mut c, ")");
-        release_temporary(&mut c, word);
-        return val(address, intern_full(&mut c, 34, elem, mode, u64[]));
+        ty := intern_full(&mut c, 34, elem, mode, u64[]);
+        get(&mut c, address, "%rax");
+        slot := save(&mut c);
+        return derived_pointer(&mut c, word, slot, ty);
     }
     if same(name, "add") || same(name, "sub") {
         nv := expr(&mut c, 0);
@@ -56996,8 +57020,7 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
             o(&mut c, "subq %rcx,%rax\n");
         }
         slot := save(&mut c);
-        release_temporary(&mut c, word);
-        return val(slot, pty);
+        return derived_pointer(&mut c, word, slot, pty);
     }
     if same(name, "read") {
         expect(&mut c, ")");
@@ -57492,7 +57515,17 @@ fn universal_early<a, b>(c: &a mut C, value: Val, name: &b [u8], lstart: u64, do
         if writable && (ty_mode(&mut c, value.ty) == 0) {
             fail(&mut c, "`mut_ptr` needs a `&mut` reference: `(&mut x).mut_ptr()` is `*mut T`, `(&x).ptr()` is `*T`");
         }
-        return val(value.t, intern_full(&mut c, 34, ty_arg(&mut c, value.ty), writable.u64(), u64[]));
+        ty := intern_full(&mut c, 34, ty_arg(&mut c, value.ty), writable.u64(), u64[]);
+        get(&mut c, value.t, "%rax");
+        slot := save(&mut c);
+        if c.raw == 0 {
+            holder := pointer_place(&mut c, slot, ty);
+            source := place_of(&mut c, value.t);
+            transfer_bonds(&mut c, source, holder);
+            pointer_loans(&mut c, holder, writable.u64(), true);
+        }
+        release_temporary(&mut c, value.t);
+        return val(slot, ty);
     }
     if same(name, "ignore_failure") && outcome_value_type(&mut c, value.ty) {
         // The explicit opt-out: the outcome is dropped by the ordinary rules, and the "must handle"
