@@ -11,7 +11,7 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `b0a2eccb` (2026-12-13). The library (`lib/`), `examples/` and the book are
+Checked against main `6d005522` (2026-12-13). The library (`lib/`), `examples/` and the book are
 being moved to this guide module by module.
 
 ## Principles
@@ -194,7 +194,10 @@ must still wait goes in `task::shield(ms, ctx, f)`.
   consume or store. Take `&[T]` rather than `&T[]` when any contiguous run will do, `&str` for text
   and `&[u8]` for bytes.
 - **Live.** Copies are spelled: `.copy()` duplicates bytes and vectors, `.clone()` a `Clone` value.
-  Restructure rather than clone to satisfy the borrow checker.
+  Restructure rather than clone to satisfy the borrow checker. `@derive(Clone)` deep-copies records
+  holding vectors, strings, options and maps.
+- **Live.** A loan ends on every path that cannot reach its holder again, so the owner is usable on
+  the other branch: `if let Some(v) = map.get_mut(&k) { return v; }` may be followed by an insert.
 - **Live.** Bind a reference to a place you use repeatedly (`slot := &self.slots[i];`) instead of
   indexing again.
 - **Live.** Give record fields declared defaults (`height: u32 = 0`) rather than repeating zeros at
@@ -346,7 +349,8 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   or webs of `Rc`. Drop-free scratch data uses `bump::Region`. (`Arena` and `Bump` are gone.)
 - **Live.** Running out of the default heap is fatal and reported by name; running out of a fixed
   capacity is a result.
-- **Pending (memory).** `Bounded<T, N>`: a fixed-capacity inline vector for small known bounds.
+- **Live.** `mem::Bounded<T, N>` holds up to `N` values inline, for small known bounds: `push`
+  answers `vecs::Full<T>!()` with the value when it is full.
 
 ## Unsafe and FFI
 
@@ -359,9 +363,14 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
 - **Live.** Every direct foreign call is `unsafe`. **Pending (ffi):** calls through C function
   pointers too.
 - **Pending (checker).** Unchecked operations need an `unsafe` block even inside an `unsafe fn`.
-- **Pending (memory).** Pointers keep the provenance of the reference they came from;
-  integer-to-pointer casts go through explicit expose/recover operations, and uninitialized,
-  unaligned and volatile accesses have their own operations (`alloc_uninit`, ...).
+- **Live.** A pointer keeps the provenance of the reference it came from. An address becomes a
+  pointer only through `from_exposed<T>(addr)` after `p.expose()`, or `p.with_addr(addr)`, which
+  keeps `p`'s provenance. `p.*`, `p.read()` and `p.write(v)` need natural alignment; say
+  `read_unaligned`/`write_unaligned`, `read_volatile`/`write_volatile` (or `mem::device<T>(addr)` for
+  a register) and `alloc_uninit(T, n)` where you mean them.
+- **Live.** Run code with `unsafe` under the checking interpreter: `grail run --check` and
+  `grail test --check` report use after free, double free, out-of-bounds and aliasing violations
+  with the sites involved.
 - **Pending (ffi, B01-B09).** Bindings are generated and checked by the target C compiler; safe
   wrappers are generated from short per-function contracts instead of written by hand.
 
@@ -400,8 +409,8 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** Text has byte lengths and byte offsets, never an integer character index; walk
   characters with `chars()` or `char_indices()`.
 - **Live.** `s[a..b]` on `&str` or `string` is a `&str` that stops the program unless both ends are
-  character boundaries; there is no `s[i]` on text. Bytes go through the byte view: `s.bytes()[i]`,
-  `s.bytes()[a..b]`.
+  character boundaries; there is no `s[i]` on text. Bytes go through the byte view:
+  `s.bytes()[i]`, `s.bytes()[a..b]`, and `s.bytes() == other` compares them whole.
 - **Live.** Source files are valid UTF-8 (E6106); escapes still spell any byte. `utf8::Utf8String`
   keeps its storage private (`from_bytes`, `from_text`, `as_bytes()`, E6131).
 - **Live.** `s.get(a..b)` is the non-trapping slice (an option). Bytes become text once, at
@@ -485,7 +494,6 @@ match self {
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |
 | Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
-| `Bounded<T, N>`; provenance, expose/recover, unaligned and volatile access | memory | [memory model](design/foundations-plan.md#memory-model-for-unsafe-code) |
 | Generated, checked C bindings and contract wrappers | ffi | B01-B09, [C](design/foundations-plan.md#c-and-other-foreign-code) |
 | Implementation ownership by package | modules | [modules](design/foundations-plan.md#modules-and-packages) |
 
