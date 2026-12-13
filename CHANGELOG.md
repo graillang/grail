@@ -1,5 +1,7 @@
 ## Unreleased
 
+- `thread::scope` now keeps its join ledger and `ScopedThread` records private (E6127).
+
 - Tasks always use the green scheduler. `GRAIL_TASKS=thread` now fails at startup (E6137). Use `thread::spawn` for dedicated OS threads.
 
 - **Inferred module constants:** `NAME := value;` is private. Use `pub NAME := value;` to expose it.

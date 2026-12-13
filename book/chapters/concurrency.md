@@ -283,9 +283,10 @@ latency is the operating system's and yours, not the scheduler's. It reaches the
 - **`thread::sleep_until(instant)`** sleeps to a point on the monotonic clock rather than for a
   duration, so a loop that sleeps to the next frame does not drift by the time the frame took.
 
-Not here yet: threads that borrow from the caller's frame (`thread::scope`), and the compiler does
-not yet refuse a `spawn` closure that captures a borrow or a thread-affine value - both wait for
-bounds on closure types. On macOS `spawn` returns `Unsupported`: this runtime cannot start threads
+Use `thread::scope` when a thread needs to borrow from its caller. The scope joins all its
+threads before returning. Call `join` on a `ScopedThread` to take its result. Only the `thread`
+module can create handles or change the scope's list of outstanding threads. A standalone
+`thread::spawn` needs owned, transferable captures. On macOS `spawn` returns `Unsupported`: this runtime cannot start threads
 there.
 
 ## What this month added
