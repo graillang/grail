@@ -71455,6 +71455,10 @@ fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     k := find_field(&mut c, d, name);
     pty := field_type(&mut c, xty, k);
     tag := rec_load(&mut c, xt, 0, 0);
+    // The representation is settled on both paths before the test (see match_statement).
+    if c.raw == 0 {
+        materialise(&mut c, xt, xty);
+    }
     before := ownership::snapshot(&c.check);
     no := label(&mut c);
     end := label(&mut c);
@@ -73364,6 +73368,9 @@ fn let_else_stmt<a>(c: &a mut C) {
     k := find_field(&mut c, d, name);
     pty := field_type(&mut c, xty, k);
     tag := rec_load(&mut c, xt, 0, 0);
+    if (byref == 0) && (c.raw == 0) {
+        materialise(&mut c, xt, xty);
+    }
     // A miss leaves the value with its owner: the diverging `else` may return or inspect it.
     after_check := ownership::snapshot(&c.check);
     ok_lbl := label(&mut c);
@@ -75739,7 +75746,12 @@ fn enum_alternative_payload<a>(c: &a mut C) -> u8[] {
 // scrutinee's mode; by value, the payload is taken out and the enum's own block freed.
 fn bind_or_payload<a, b>(c: &a mut C, name: &b [u8], xt: u64, xty: u64, pty: u64, byref: u64, refmode: u64) {
     if scalar(&mut c, pty) {
-        value := rec_load(&mut c, xt, 1, 0);
+        mut value := 0;
+        if byref != 0 {
+            value = rec_load(&mut c, xt, 1, 0);
+        } else {
+            value = payload_load(&mut c, xt, xty, pty);
+        }
         bind(&mut c, name.copy(), pty, value, 0);
         return;
     }
@@ -76271,6 +76283,11 @@ fn match_statement<a>(c: &a mut C) {
     }
     // A by-value match takes nothing up front (patterns rule): a constructor arm consumes the
     // value once its tests and guard pass, and a `_` arm leaves it with its owner.
+    // Its representation is settled once, before the arms branch: a boxed framed value is unboxed
+    // here on every path, not only on the first arm that moves it.
+    if (byref == 0) && (c.raw == 0) {
+        materialise(&mut c, xt, x.ty);
+    }
     // A by-value scrutinee that holds a loan, such as the optional reference of `match m.get(&k)`, ends
     // its loan in each arm once no payload reference is live, like a `match &s` scrutinee: the
     // `None` arm may then modify `m`.
@@ -76620,7 +76637,7 @@ fn match_statement<a>(c: &a mut C) {
             }
             copied := (b.len() != 0) && scalar(&mut c, pty);
             if copied {
-                value := rec_load(&mut c, xt, 1, 0);
+                value := payload_load(&mut c, xt, x.ty, pty);
                 bind(&mut c, b.copy(), pty, value, 0);
             }
             if guarded && binds {
