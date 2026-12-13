@@ -9761,6 +9761,10 @@ struct TestOptions {
     // `--reuse`: a test whose exact program passed before, and is closed, is not run again.
     reuse: bool,
     json: bool,
+    schedule: u8[],
+    steps: u8[],
+    trace: u8[],
+    replay: u8[],
     // `--one FILE`: the mode `--jobs` uses to run exactly one test in a child process.
     one: u8[],
     slot: u8[],
@@ -9813,6 +9817,7 @@ fn contains<a, b>(text: &a [u8], part: &b [u8]) -> bool {
 }
 fn test_usage() {
     say("usage: grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("       [--schedule SEED [--schedule-steps N] [--schedule-trace PATH | --schedule-replay PATH]]");
     say("       grail test --corpus forwards to tools/test-native.mjs (--update, --target, --shard, --jobs)");
 }
 fn set_test_shard<a>(o: &a mut TestOptions, text: &a [u8]) {
@@ -9845,6 +9850,10 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         affected: false,
         reuse: false,
         json: false,
+        schedule: u8[],
+        steps: u8[],
+        trace: u8[],
+        replay: u8[],
         one: u8[],
         slot: u8[],
         fail_fast: 0,
@@ -9877,6 +9886,29 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
             o.reuse = true;
         } else if eq(a, "--json") {
             o.json = true;
+        } else if eq(a, "--schedule") && (i + 1 < args.len()) {
+            i += 1;
+            seed := item(&args, i);
+            // The seed is reported and replayed, so keep one canonical decimal spelling.
+            o.schedule = decimal(number_of(seed));
+            if number_of(seed) == 0 {
+                if seed.len() == 0 { o.bad = 1; }
+                for n in seed.len() {
+                    if seed[n] != 48 { o.bad = 1; }
+                }
+            }
+        } else if eq(a, "--schedule-steps") && (i + 1 < args.len()) {
+            i += 1;
+            o.steps = item(&args, i);
+            if number_of(o.steps) == 0 { o.bad = 1; }
+        } else if eq(a, "--schedule-trace") && (i + 1 < args.len()) {
+            i += 1;
+            o.trace = item(&args, i);
+            if o.trace.len() == 0 { o.bad = 1; }
+        } else if eq(a, "--schedule-replay") && (i + 1 < args.len()) {
+            i += 1;
+            o.replay = item(&args, i);
+            if o.replay.len() == 0 { o.bad = 1; }
         } else if eq(a, "--one") && (i + 2 < args.len()) {
             i += 1;
             o.one = item(&args, i);
@@ -9946,6 +9978,22 @@ fn test_build_flags<a>(o: &a TestOptions) -> u8[][] {
     mut flags := u8[][];
     flags.push(copy("--target"));
     flags.push(copy(o.target));
+    if o.schedule.len() != 0 {
+        flags.push(copy("--schedule"));
+        flags.push(copy(o.schedule));
+        if o.steps.len() != 0 {
+            flags.push(copy("--schedule-steps"));
+            flags.push(copy(o.steps));
+        }
+        if o.trace.len() != 0 {
+            flags.push(copy("--schedule-trace"));
+            flags.push(copy(o.trace));
+        }
+        if o.replay.len() != 0 {
+            flags.push(copy("--schedule-replay"));
+            flags.push(copy(o.replay));
+        }
+    }
     if o.affected {
         flags.push(copy("--affected"));
     }
@@ -10139,7 +10187,20 @@ fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> TestResu
         return TestResult { status: status, executed: false };
     }
     mut one := u8[][path_join(".", out)];
-    return TestResult { status: host::command(one), executed: true };
+    mut environment := u8[][];
+    inherited := host::environment();
+    for i in inherited.len() {
+        if !starts(inherited[i], "GRAIL_TEST_SCHED_") {
+            environment.push(item(&inherited, i));
+        }
+    }
+    if o.schedule.len() != 0 {
+        environment.push(cat("GRAIL_TEST_SCHED_SEED=", o.schedule));
+        if o.steps.len() != 0 { environment.push(cat("GRAIL_TEST_SCHED_STEPS=", o.steps)); }
+        if o.trace.len() != 0 { environment.push(cat("GRAIL_TEST_SCHED_TRACE=", o.trace)); }
+        if o.replay.len() != 0 { environment.push(cat("GRAIL_TEST_SCHED_REPLAY=", o.replay)); }
+    }
+    return TestResult { status: host::command_with(one, environment), executed: true };
 }
 fn test_one_mode<a>(o: &a TestOptions) -> u64 {
     h := home();
@@ -10179,6 +10240,11 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
     }
     o := test_options(&args);
     if o.bad != 0 {
+        test_usage();
+        return 1;
+    }
+    if ((o.schedule.len() == 0) && ((o.steps.len() != 0) || (o.trace.len() != 0) || (o.replay.len() != 0)))
+        || ((o.trace.len() != 0) && (o.replay.len() != 0)) {
         test_usage();
         return 1;
     }
@@ -10250,6 +10316,11 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
         return 1;
     }
     host::mkdir("target");
+    if ((o.trace.len() != 0) || (o.replay.len() != 0)) && (selected.len() != 1) {
+        say("grail test: schedule trace and replay require exactly one case");
+        return 1;
+    }
+    if !o.json && (o.schedule.len() != 0) { say2("schedule seed ", o.schedule); }
     host::mkdir("target/tests");
     dir := claim_directory("target/tests/run-");
     if dir.len() == 0 {
@@ -10271,6 +10342,11 @@ fn test_start<a, b>(o: &a TestOptions, dir: &b [u8], count: u64) {
     json_text(&mut line, o.target);
     push_bytes(&mut line, "\",\"selected\":");
     push_bytes(&mut line, decimal(count));
+    if o.schedule.len() != 0 {
+        push_bytes(&mut line, ",\"scheduleSeed\":\"");
+        push_bytes(&mut line, o.schedule);
+        line.push(34);
+    }
     if o.affected {
         push_bytes(&mut line, ",\"selection\":\"affected:open-inputs\"");
     } else {
@@ -11526,6 +11602,7 @@ fn help() {
     say("  grail profile [--rate N] [--out FILE] -- PROGRAM [ARGS]   sampling profile");
     say("  grail run [FILE.grl] [-- ARGS...]");
     say("  grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("             [--schedule SEED [--schedule-steps N] [--schedule-trace PATH | --schedule-replay PATH]]   seeded task schedule");
     say("                                    compile and run tests/ (in the Grail tree: the regression corpus)");
     say("  grail fmt [--check] [--json] [FILES or DIRS]    --json previews without writing");
     say("  grail sim FILE.grl [--steps N] [--traces M] [--seed S]   native state-machine simulator");

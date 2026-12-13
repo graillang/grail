@@ -244,6 +244,34 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
     checks++;
   }
 }
+// `--schedule` hands the seed and its options to each test executable and nothing else: a
+// scheduler variable inherited from the caller's shell never reaches an unscheduled run.
+{
+  const dir = join(work, 'schedule');
+  mkdirSync(join(dir, 'tests'), { recursive: true });
+  writeFileSync(join(dir, 'tests/env.grl'), 'fn main() {\n    s := host::env("GRAIL_TEST_SCHED_SEED");\n    t := host::env("GRAIL_TEST_SCHED_STEPS");\n    println(f"seed={s} steps={t}");\n}\n');
+  writeFileSync(join(dir, 'tests/other.grl'), 'fn main() {}\n');
+  const leaked = { ...process.env, GRAIL_TEST_SCHED_SEED: '99', GRAIL_TEST_SCHED_STEPS: '5' };
+  const plain = run(['test', '--json', 'tests/env.grl'], dir, true, leaked);
+  const plainEvents = plain.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(plainEvents[0].scheduleSeed, undefined);
+  assert.match(plainEvents[1].output, /seed= steps=\n/, 'an inherited scheduler setting is not passed on');
+  const seeded = run(['test', '--json', '--schedule', '0042', '--schedule-steps', '7', 'tests/env.grl'], dir, true, leaked);
+  const seededEvents = seeded.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(seededEvents[0].scheduleSeed, '42');
+  assert.match(seededEvents[1].output, /seed=42 steps=7\n/);
+  assert.match(run(['test', '--schedule', '3', 'tests/env.grl'], dir).stdout, /^schedule seed 3\n/);
+  for (const bad of [['--schedule', 'x'], ['--schedule', '18446744073709551616'], ['--schedule-steps', '3'],
+    ['--schedule', '1', '--schedule-steps', '0'], ['--schedule', '1', '--schedule-trace', 'a', '--schedule-replay', 'b']]) {
+    const refused = run(['test', ...bad, 'tests/env.grl'], dir, false);
+    assert.equal(refused.status, 1, `grail test ${bad.join(' ')} was accepted`);
+    assert.match(refused.stdout, /usage: grail test/);
+  }
+  const many = run(['test', '--schedule', '1', '--schedule-trace', 'trace.txt'], dir, false);
+  assert.equal(many.status, 1);
+  assert.match(many.stdout, /require exactly one case/);
+  checks += 10;
+}
 // Keep slot zero running while corrupting the completed second worker's receipt.
 {
   const dir = join(work, 'receipts');
