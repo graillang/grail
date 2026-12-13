@@ -279,7 +279,8 @@ error[E6122]: callable cleanup may violate the declared effect bound
 ```
 
 Write the bounds yourself when storing a callable or passing one on:
-`Fn<no_panic, drop(no_alloc, no_panic)>() -> u64`. An erased callable whose type states no bound
+`Fn<no_panic, drop(no_alloc, no_panic)>() -> u64`. The bounds are `no_alloc`, `no_panic`,
+`no_block`, `no_suspend` and `deterministic`. An erased callable whose type states no bound
 may do anything when called or dropped. A value of an unbounded type, such as `g := inc`, cannot
 become bounded later; name the function where the bounded type is expected. Freeing memory is not a failure for `@no_panic`; the allocator stops only if
 the heap is already corrupt.

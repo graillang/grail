@@ -15711,7 +15711,8 @@ const CLOSURE_UNBUILT: u64 = 16;
 // `FnOnce`: a call gives the closure its environment to keep, so it is called at most once. An
 // `FnOnce` type carries CLOSURE_FNMUT too: the call has the closure to itself. A closure type's mode
 // word: 1 FnMut, 2 Send, 4 Share, 8 Owned, 16 unbuilt, 32 CALL_UNSAFE, 64 << i FRESH_INPUT for
-// input i < 5, 2048 FnOnce, 4096 boxed, 0xF0000 DROP_BOUNDS, 0xF000000 CALL_BOUNDS.
+// input i < 5 (a closure type has at most five), 2048 FnOnce, 4096 boxed, 0x1F0000 DROP_BOUNDS,
+// 0x1F000000 CALL_BOUNDS.
 const CLOSURE_ONCE: u64 = 2048;
 // `^Fn(..) -> R`: an erased closure that owns its environment in a box of its own.
 const CLOSURE_BOXED: u64 = 4096;
@@ -15727,7 +15728,8 @@ const DROP_NO_ALLOC: u64 = 65536;
 const DROP_NO_PANIC: u64 = 131072;
 const DROP_NO_BLOCK: u64 = 262144;
 const DROP_DET: u64 = 524288;
-const DROP_BOUNDS: u64 = 983040;
+const DROP_NO_SUSPEND: u64 = 1048576;
+const DROP_BOUNDS: u64 = 2031616;
 // Effect edges: an unknown edge excluding these effects, and the conversion of a
 // concrete environment into a bounded callable, checked against DROP_* after solving.
 // Edge kinds keep bits 16-23 free for the effects an obligation needs (the DROP_* positions).
@@ -15739,10 +15741,13 @@ const CALL_NO_ALLOC: u64 = 16777216;
 const CALL_NO_PANIC: u64 = 33554432;
 const CALL_NO_BLOCK: u64 = 67108864;
 const CALL_DET: u64 = 134217728;
-const CALL_BOUNDS: u64 = 251658240;
+const CALL_NO_SUSPEND: u64 = 268435456;
+const CALL_BOUNDS: u64 = 520093696;
 const FX_EDGE_INVOKE: u64 = 34359738368;
 // The invocation obligation of a lock_with callback, reported as a lock rule (G4).
 const FX_EDGE_LOCK: u64 = 68719476736;
+// An unknown edge (a call through a bounded callable) that cannot suspend its task.
+const FX_EDGE_NO_SUSPEND: u64 = 137438953472;
 // Invocation bits moved to the cleanup positions, so both bounds share one edge encoding.
 fn invoke_as_drop(bits: u64) -> u64 {
     return (bits & CALL_BOUNDS) >> 8;
@@ -15771,6 +15776,7 @@ fn with_mode<a>(c: &a mut C, ty: u64, mode: u64) -> u64 {
 fn cleanup_edge_bits(mode: u64) -> u64 {
     return ((mode & DROP_NO_ALLOC) != 0).u64() * FX_EDGE_NO_ALLOC
         + ((mode & DROP_NO_PANIC) != 0).u64() * FX_EDGE_NO_PANIC
+        + ((mode & DROP_NO_SUSPEND) != 0).u64() * FX_EDGE_NO_SUSPEND
         + ((mode & DROP_NO_BLOCK) != 0).u64() * 64
         + ((mode & DROP_DET) != 0).u64() * 256;
 }
@@ -15865,10 +15871,10 @@ fn closure_bounds_text_named<a, b>(out: &a mut u8[], mode: u64, region: &b [u8])
     return;
 }
 fn cleanup_bound_names() -> u8[][] {
-    return u8[][copy_bytes("no_alloc"), copy_bytes("no_panic"), copy_bytes("no_block"), copy_bytes("deterministic")];
+    return u8[][copy_bytes("no_alloc"), copy_bytes("no_panic"), copy_bytes("no_block"), copy_bytes("deterministic"), copy_bytes("no_suspend")];
 }
 fn cleanup_bound_bits_list() -> u64[] {
-    return u64[DROP_NO_ALLOC, DROP_NO_PANIC, DROP_NO_BLOCK, DROP_DET];
+    return u64[DROP_NO_ALLOC, DROP_NO_PANIC, DROP_NO_BLOCK, DROP_DET, DROP_NO_SUSPEND];
 }
 // `<Send, Owned>` after `Fn` / `FnMut` in a type: the bound bits, 0 when there is no list.
 // A lifetime in the list (`Fn<s>(..)`) is pushed onto `regions`: the closure's borrows come from
@@ -29295,13 +29301,16 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
             }
             // A claim bounds what calling and disposing an owned erased callback may do; callers
             // prove it. A specialisation's claims are its template's.
+            // `claimed_block` packs @no_block (bit 0) and @no_suspend (bit 1).
             mut claims := claimed_alloc * DROP_NO_ALLOC + claimed_panic * DROP_NO_PANIC
-                + claimed_block * DROP_NO_BLOCK + (deterministic != 0).u64() * DROP_DET;
+                + (claimed_block & 1) * DROP_NO_BLOCK + ((claimed_block >> 1) & 1) * DROP_NO_SUSPEND
+                + (deterministic != 0).u64() * DROP_DET;
             if c.current_spec != 0 {
                 template := c.specs[c.current_spec - 1].template;
                 claims = claims | (c.funcs[template].no_alloc != 0).u64() * DROP_NO_ALLOC
                     | (c.funcs[template].no_panic != 0).u64() * DROP_NO_PANIC
-                    | (c.funcs[template].no_block != 0).u64() * DROP_NO_BLOCK
+                    | (c.funcs[template].no_block & 1) * DROP_NO_BLOCK
+                    | ((c.funcs[template].no_block >> 1) & 1) * DROP_NO_SUSPEND
                     | (c.funcs[template].deterministic != 0).u64() * DROP_DET;
             }
             if ty_kind(&mut c, ty) == 12 {
@@ -39452,7 +39461,7 @@ fn fx_suspends<a>(c: &a C, edge: u64) -> bool {
     }
     to := c.fx_edge_to[edge];
     if to == 0 {
-        return (c.fx_edge_kind[edge] & 1) != 0;
+        return ((c.fx_edge_kind[edge] & 1) != 0) && ((c.fx_edge_kind[edge] & FX_EDGE_NO_SUSPEND) == 0);
     }
     k := to - 1;
     if c.fx_fail_entry[k] != 0 {
@@ -40303,6 +40312,8 @@ fn fx_cleanup_report<a>(c: &a mut C) {
             push_bytes(&mut what, fx_chain_block(&mut c, to - 1, 8));
         } else if ((kind & DROP_DET) != 0) && (c.fx_det[to - 1] != 0) {
             what = copy_bytes("may observe or change state outside its inputs");
+        } else if ((kind & DROP_NO_SUSPEND) != 0) && (c.fx_suspend[to - 1] != 0) {
+            what = copy_bytes("may suspend its task");
         }
         if (what.len() != 0) && ((kind & FX_EDGE_LOCK) != 0) {
             mut help := copy_bytes("it runs while the mutex is held, so it cannot lock, join, park or sleep, and this one ");

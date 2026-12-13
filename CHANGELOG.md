@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Callable `no_suspend`:** `Fn<no_suspend>` and `drop(no_suspend)` bound invocation and cleanup, and `@no_suspend` bounds a function's callable parameters. A lone `@no_suspend` is no longer misread as a `deterministic` bound on those parameters.
+
 - **Generic calls:** a named function passed for a callable parameter with a fixed type converts before later arguments fix the call's type arguments (`apply(quiet, 1)` with `fn apply<T>(f: Fn(u64) -> u64, x: T)`). A generic template's effect claims bound its specialisations' callable parameters.
 
 - **Loop loans:** a loop may replace a holder whole after reading the loan its previous iteration stored, then write the borrowed local, and a reference can walk a structure by rebinding (`node = &v[node.next]`). Field-only updates and writes before the read stay rejected, now with "a borrow made in the loop is still held when it repeats". When the loan analysis reaches its work limit, the error says so.
