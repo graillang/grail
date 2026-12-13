@@ -120,6 +120,16 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks++;
 }
 
+// A `match` in an initializer or a `return` with a block arm keeps one arm per line (it was packed
+// onto the statement's line with a dangling brace); a match of plain values stays on one line.
+{
+  const arms = join(work, 'match-arms.grl');
+  writeFileSync(arms, "fn pick(a: u32?, b: u32?) -> u32 {\n    x := match a {\n        Some(v) => v,\n        None => {\n            return 0;\n        }\n    };\n    y := match b { Some(v) => v, None => 0 };\n    return match a {\n        Some(v) => v + x + y,\n        None => {\n            println(\"none\");\n            x\n        }\n    };\n}\n");
+  run(['fmt', arms]);
+  assert.equal(readFileSync(arms, 'utf8'), "fn pick(a: u32?, b: u32?) -> u32 {\n    x := match a {\n        Some(v) => v,\n        None => {\n            return 0;\n        }\n    };\n    y := match b { Some(v) => v, None => 0 };\n    return match a {\n        Some(v) => v + x + y,\n        None => {\n            println(\"none\");\n            x\n        }\n    };\n}\n", 'fmt keeps initializer match arms on their lines');
+  checks++;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])

@@ -981,6 +981,67 @@ fn control_body<a, b>(f: &a F, s: &b [u8], open: u64) -> bool {
     }
     return is(&f, s, j, "match") || is(&f, s, j, "if") || is(&f, s, j, "while") || is(&f, s, j, "for") || is(&f, s, j, "loop");
 }
+// Whether the `{` at `i` opens the arms of a `match` written inside a statement (after `:=`, `=` or
+// `return`): the scrutinee runs back to the `match` without crossing a statement boundary.
+fn match_body<a, b>(f: &a F, s: &b [u8], i: u64) -> bool {
+    mut j := i;
+    mut d := 0;
+    while j > 0 {
+        j -= 1;
+        k := f.kind[j];
+        if k == 1 {
+            if (d == 0) && is(&f, s, j, "match") {
+                return true;
+            }
+            continue;
+        }
+        if k != 4 {
+            continue;
+        }
+        c := f.code[j];
+        if (c == 41) || (c == 93) {
+            d += 1;
+            continue;
+        }
+        if (c == 40) || (c == 91) {
+            if d == 0 {
+                return false;
+            }
+            d -= 1;
+            continue;
+        }
+        if (d == 0) && ((c == 59) || (c == 123) || (c == 125) || (c == 261) || (c == 61) || (c == 257) || (c == 44)) {
+            return false;
+        }
+    }
+    return false;
+}
+// Whether a `match` opening at `open` has an arm with a block body (`=> {`). A match of plain
+// values stays on one line where it fits; one with a block cannot without a dangling brace.
+fn block_arm<a>(f: &a F, open: u64) -> bool {
+    n := f.kind.len();
+    mut depth := 0;
+    mut j := open + 1;
+    while j + 1 < n {
+        if f.kind[j] == 4 {
+            c := f.code[j];
+            if c == 40 || c == 91 || c == 123 {
+                depth += 1;
+            }
+            if c == 41 || c == 93 || c == 125 {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            if (depth == 0) && (c == 257) && punct(&f, j + 1, 123) {
+                return true;
+            }
+        }
+        j += 1;
+    }
+    return false;
+}
 fn holds_statements<a>(f: &a F, open: u64) -> bool {
     n := f.kind.len();
     mut depth := 0;
@@ -1159,6 +1220,11 @@ fn layout<a, b>(f: &a mut F, s: &b [u8]) {
             }
             // A brace that holds statements is a block wherever it is written - a closure's body in an
             // argument, an arm of an `if` expression, a block expression - so it gets a line each.
+            // `x := match a {` and `return match a {`: a match in an initializer or a return lays
+            // out its arms one per line, as a statement match does.
+            if (kind == 4) && !nested && match_body(&f, s, i) && block_arm(&f, i) {
+                kind = 3;
+            }
             if (kind == 4) && (holds_statements(&f, i) || (closure_body(&f, s, i) && control_body(&f, s, i))) {
                 kind = 1;
             }
