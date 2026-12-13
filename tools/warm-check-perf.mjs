@@ -10,9 +10,12 @@
 //   edit_comment  a comment line is inserted at the top: every position in the file moves
 //   edit_decl     a private function is added
 //   noop          nothing changed
-// A figure is the median of the rounds' user-space instructions, driver and module run together
+// A figure is the fewest user-space instructions of its rounds, driver and module run together
 // (inherited perf counters, tools/rivals/measure.c): instructions do not move with the machine's
-// load, so the guard can run on a shared CI host.
+// load, so the guard can run on a shared CI host. The fewest, not the median, because the work is
+// deterministic except for one thing: a file whose time is too close to when its stamp was taken is
+// read again to compare its content, which some rounds hit and others do not. A change that adds
+// work adds it to every round, so the fewest still shows it.
 //
 //   bun tools/warm-check-perf.mjs           fail when a row is more than 4% above the committed
 //                                           baseline (bench/results/warm-check.json), or when an
@@ -91,19 +94,20 @@ for (let i = 0; i < rounds; i++) {
   }
 }
 const median = xs => [...xs].sort((a, b) => a - b)[Math.floor((xs.length - 1) / 2)];
+const fewest = xs => Math.min(...xs);
 const p95 = xs => [...xs].sort((a, b) => a - b)[Math.ceil(0.95 * xs.length) - 1];
 const figures = { cold: cold.instructions };
 console.log(`${'cold'.padEnd(14)} ${(cold.instructions / 1e6).toFixed(1)} M instructions, ${(cold.wall * 1000).toFixed(0)} ms`);
 const walls = {};
 for (const [name, runs] of Object.entries(samples)) {
-  figures[name] = median(runs.map(r => r.instructions));
+  figures[name] = fewest(runs.map(r => r.instructions));
   walls[name] = { p50: median(runs.map(r => r.wall * 1000)), p95: p95(runs.map(r => r.wall * 1000)) };
-  console.log(`${name.padEnd(14)} ${(figures[name] / 1e6).toFixed(1)} M instructions (median of ${runs.length}), wall p50 ${walls[name].p50.toFixed(1)} ms p95 ${walls[name].p95.toFixed(1)} ms`);
+  console.log(`${name.padEnd(14)} ${(figures[name] / 1e6).toFixed(1)} M instructions (fewest of ${runs.length}), wall p50 ${walls[name].p50.toFixed(1)} ms p95 ${walls[name].p95.toFixed(1)} ms`);
 }
 
 if (update) {
   const commit = spawnSync('git', ['-C', root, 'rev-parse', '--short=12', 'HEAD'], { encoding: 'utf8' }).stdout.trim() || 'unknown';
-  writeFileSync(baselinePath, `${JSON.stringify({ what: 'median user instructions of `grail check` after a private edit to borg_json in the Borg aggregates workload (25 modules, warm store, GRAIL_JOBS=1, stage-2 compiler; tools/warm-check-perf.mjs)', ...figures, head: commit }, null, 2)}\n`);
+  writeFileSync(baselinePath, `${JSON.stringify({ what: 'fewest user instructions (of the rounds) of `grail check` after a private edit to borg_json in the Borg aggregates workload (25 modules, warm store, GRAIL_JOBS=1, stage-2 compiler; tools/warm-check-perf.mjs)', ...figures, head: commit }, null, 2)}\n`);
   console.log(`warm-check-perf: baseline written to ${baselinePath}`);
   process.exit(0);
 }

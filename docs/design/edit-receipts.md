@@ -133,8 +133,9 @@ modules of `borg/src`, 25 modules with the standard ones. After a cold check fil
 each round saves one edit to `borg_json` as an editor does (a temporary file renamed over the
 source), checks, and restores the file. The rows are a private function's body edit, a comment
 inserted at the top of the file, a private function added, and a check with nothing changed. A row is
-the median of the rounds' user-space instructions, counted for the driver and its module run
-together. Instruction counts do not move with load, so the gate works on a shared host: it fails
+the fewest user-space instructions of its rounds, counted for the driver and its module run
+together. The work is deterministic except that a file whose time is too close to when its stamp
+was taken is read again to compare content, which some rounds hit; added work shows in every round. Instruction counts do not move with load, so the gate works on a shared host: it fails
 when a row is more than 4% above `bench/results/warm-check.json` or an edit costs more than 6% of the
 cold check. `--wall` (or `GRAIL_PINNED_HOST=1`) also fails an edit row whose wall-clock p95 is over
 32 ms, the foundations target, which is meaningful only on a pinned, quiet host.
