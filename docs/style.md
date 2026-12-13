@@ -330,8 +330,10 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   append only within the current capacity (`use vecs;`).
 - **Live.** Reuse buffers in loops (`clear()` keeps capacity) and write into an existing buffer
   (`out.append_format("{}:{};", a, b)`) instead of building and appending a temporary string.
-- **Live.** String and byte literals are static. Call `.to_string()` or `.text()` only when you need
-  to own the text.
+- **Live.** String and byte literals are static: `s := "x"` is a `&'static str` and allocates
+  nothing. A literal becomes an owned `string` only where the declared type asks for one (`string`
+  annotation, parameter, return or element type). Write `mut s := "x".to_string()` when you will
+  append to it, and pass `s.bytes()` where a byte view (`&[u8]`) is wanted.
 - **Live.** Graphs and entity tables use `arena::Pool<T>` with its checked `Id<T>`, not raw indices
   or webs of `Rc`. Drop-free scratch data uses `bump::Region`. (`Arena` and `Bump` are gone.)
 - **Live.** Running out of the default heap is fatal and reported by name; running out of a fixed
