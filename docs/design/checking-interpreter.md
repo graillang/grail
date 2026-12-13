@@ -1,8 +1,8 @@
 # The checking interpreter
 
-Status: **stage 1 implemented** (the core, heap checks, `grail run --check`, `grail test --check`,
-the corpus sweep). Stage 2 (provenance, initialized bytes, leases) and stage 3 (tasks) are the next
-steps; see [Stages](#stages).
+Status: **stage 1 and stage 2a implemented** (the core, heap checks, pointer provenance,
+`grail run --check`, `grail test --check`, the corpus sweep). Leases (stage 2b) and tasks (stage 3)
+are the next steps; see [Stages](#stages).
 
 `grail run --check FILE.grl` and `grail test --check` run a program in an interpreter instead of
 building it. The interpreter executes the program's **checked typed IR**: the word-machine stream
@@ -40,6 +40,18 @@ constants, the statement table a failure report reads) and hands it to `compiler
    is a **double free**; both name the access, the allocation and the free. When the runtime fails
    a program for blocks live at exit, the interpreter names each one by its allocation site.
 
+4. **Provenance.** Every word - in a register, an SSE register or memory - carries the block it was
+   derived from. An allocation gives its result a fresh tag; moves, loads, stores, pushes and
+   copies (`rep movs`, 16-byte moves) carry it; address arithmetic keeps it while the value stays
+   near its block (a pointer plus or minus an offset, or masked for alignment), and anything else -
+   two pointers combined, a product, an offset far from the block - is not a pointer and carries
+   none. A load or store the program makes through a tagged address must lie inside that block and
+   the block must be live: otherwise it is **out of bounds** or a **use after free**, even when the
+   address lands in a live neighbour, which an address-only check cannot tell. A block's extent is
+   the allocator's usable size (a vector fills its block's capacity without growing), except for a
+   block the program asked for itself (`alloc(T, n)`), which is exactly what it asked for. Growth
+   (`rt_grow`) ends the old block even when the new one starts at the same address.
+
 The runtime's own code (functions of `runtime.grl` and `os-linux.grl`) is executed but not checked:
 it is what implements allocation. A failure the program itself reports (a bounds check, an
 assertion, a refinement, a stack overflow) is reported exactly as the native program reports it,
@@ -60,13 +72,15 @@ it is unsupported too, so a sweep is decided by the program and not by the load 
 
 ```console
 $ grail run --check uaf.grl
-grail --check: use after free: read of 8 bytes at offset 0 of a 8-byte block
+grail --check: use after free: read of 8 bytes at offset 0 of a 8-byte block, through a pointer derived from it
   --> uaf.grl:6:9 (f_4_main_main)
    = the block was allocated at uaf.grl:3:9 (f_4_main_main)
    = and freed at uaf.grl:5:9 (f_4_main_main)
 ```
 
-The same program built natively prints the stale value and exits 0.
+The same program built natively prints the stale value and exits 0. A write two words past
+`a := alloc(u64, 2)` that lands inside a second live block `b` is reported as
+`out of bounds: write of 8 bytes at offset 48 of a 16-byte block`; natively it silently changes `b`.
 
 ## Conformance and coverage
 
@@ -106,14 +120,14 @@ the slowest take minutes, which is what the budget is for.
 1. **The core (done).** Scalars, records, vectors, slices, strings, calls, closures, generics,
    `dyn`, refinements, the runtime's failure reports; heap generations, use after free, double free
    and leak sites; `grail run --check`, `grail test --check`, the corpus sweep.
-2. **Unsafe raw pointers.** A shadow tag beside every word gives a pointer the allocation it was
-   derived from (strict provenance), so an access outside its own block is out of bounds even when
-   it lands in a neighbour, and a pointer that crossed `expose`/`from_exposed` keeps or loses
-   authority as the model says. Initialized-byte maps for `alloc_uninit`. The front end marks
+2. **Unsafe raw pointers.** (a, done) A shadow tag beside every word gives a pointer the
+   allocation it was derived from, so an access outside its own block is out of bounds even when it
+   lands in a neighbour. (b, next) Initialized-byte maps for `alloc_uninit`; the front end marks
    `&`/`&mut` creation, reborrows and the call-argument reservation in the stream, and the
    interpreter keeps a range-scoped lease tree per allocation: `&mut` is exclusive from creation, an
    access through a pointer requires its lease alive and in range, and ends the overlapping leases
-   the model says it ends.
+   the model says it ends. Integer-to-pointer round trips keep their tag today (the value is moved,
+   not recomputed); strict `expose`/`from_exposed` rules need the typed IR's pointer facts.
 3. **Tasks.** Threads and the task scheduler as interpreter threads under a deterministic schedule
    (the runtime's `GRAIL_TEST_SCHED_SEED` scheduler), with happens-before tracking on every access
    and the runtime's synchronisation, so a data race between tasks is reported with both accesses.

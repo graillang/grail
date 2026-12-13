@@ -1404,17 +1404,32 @@ struct M {
     leak_check: bool,
     // What the hook table says about each instruction: 1 allocator entry, 2 free, 3 the exit count.
     hook: u8[],
-    free_fn: u64
+    free_fn: u64,
+    // ---- provenance ----
+    // The block each register's word was derived from (index + 1, 0: none), the same for the SSE
+    // registers' two words, and per 8-byte word of a region (`rtag[r]`, made on first use). A tag
+    // follows a pointer through moves, address arithmetic and memory; an access the program makes
+    // through a tagged pointer must stay inside that block, and the block must be live.
+    rt: u64[],
+    xtl: u64[],
+    xth: u64[],
+    rtag: u32[][],
+    // Growth in flight: the call depth it returns to, the block it was given, the size it asked for.
+    rpend: u64[]
 }
 fn new_machine() -> M {
     mut m := M { r: u64[], xl: u64[], xh: u64[], cf: 0, zf: 0, sf: 0, of: 0, pf: 0, fs: 0, pc: 0, steps: 0,
         rb: u64[], rm: u8[][], hit: 0, sorted: u64[], stack_r: NONE, mmap_next: MMAP, stop: 0, code: 0, why: u8[], calls: u64[], seed: 88172645463325252, slept: 0,
         check: false, abase: u64[], asize: u64[], alive: u64[], asite: u64[], afree: u64[], rown: u32[][], pend: u64[],
-        quarantine: u64[], draining: false, leak_check: false, hook: u8[], free_fn: NONE };
+        quarantine: u64[], draining: false, leak_check: false, hook: u8[], free_fn: NONE,
+        rt: u64[], xtl: u64[], xth: u64[], rtag: u32[][], rpend: u64[] };
     for i in 16 {
         m.r.push(0);
         m.xl.push(0);
         m.xh.push(0);
+        m.rt.push(0);
+        m.xtl.push(0);
+        m.xth.push(0);
     }
     return m;
 }
@@ -1430,6 +1445,7 @@ fn map_region<a>(m: &a mut M, base: u64, size: u64) {
     m.rb.push(base);
     m.rm.push(bytes);
     m.rown.push(u32[]);
+    m.rtag.push(u32[]);
     if base == STACK_TOP - STACK_SIZE {
         m.stack_r = index;
     }
@@ -1465,6 +1481,110 @@ fn mark_block<a>(m: &a mut M, base: u64, size: u64, id: u64) {
         m.rown[r][a] = id.u32();
         a += 1;
     }
+}
+// The provenance of the 8-byte word at `addr` (0 when unaligned, untagged or unmapped).
+fn mem_tag<a>(m: &a mut M, addr: u64) -> u64 {
+    if (addr & 7) != 0 {
+        return 0;
+    }
+    r := region(&mut m, addr, 8);
+    if (r == NONE) || (m.rtag[r].len() == 0) {
+        return 0;
+    }
+    return m.rtag[r][(addr - m.rb[r]) >> 3].u64();
+}
+// A store of `w` bytes at `addr` carrying `tag`: an aligned word keeps it; anything narrower
+// clears the words it touches (a byte written into a pointer is not a pointer any more).
+fn set_mem_tag<a>(m: &a mut M, addr: u64, w: u64, tag: u64) {
+    r := region(&mut m, addr, w);
+    if r == NONE {
+        return;
+    }
+    if m.rtag[r].len() == 0 {
+        if tag == 0 {
+            return;
+        }
+        m.rtag[r] = u32[0; (m.rm[r].len() + 7) >> 3];
+    }
+    off := addr - m.rb[r];
+    if (w == 8) && ((off & 7) == 0) {
+        m.rtag[r][off >> 3] = tag.u32();
+        return;
+    }
+    mut k := off >> 3;
+    last := (off + w - 1) >> 3;
+    while k <= last {
+        m.rtag[r][k] = 0;
+        k += 1;
+    }
+}
+// An access the program makes through a pointer derived from block `tag - 1`.
+fn check_prov<a>(m: &a mut M, tag: u64, addr: u64, w: u64, write: bool) {
+    if (tag == 0) || (m.stop != 0) || (tag > m.abase.len()) {
+        return;
+    }
+    k := tag - 1;
+    base := m.abase[k];
+    dead := m.alive[k] == 0;
+    outside := (addr < base) || (addr.wrap_add(w) > base.wrap_add(m.asize[k]));
+    if !dead && !outside {
+        return;
+    }
+    mut why := u8[];
+    if dead {
+        why.append("use after free: ");
+    } else {
+        why.append("out of bounds: ");
+    }
+    if write {
+        why.append("write of ");
+    } else {
+        why.append("read of ");
+    }
+    why.append(dec(w));
+    why.append(" bytes at offset ");
+    if addr < base {
+        why.append("-");
+        why.append(dec(base - addr));
+    } else {
+        why.append(dec(addr - base));
+    }
+    why.append(" of a ");
+    why.append(dec(m.asize[k]));
+    why.append("-byte block, through a pointer derived from it");
+    m.why = why;
+    m.stop = 3;
+    m.code = tag;
+}
+// The provenance of a memory operand's address: its base register's, else its index's.
+fn addr_tag<a, b>(m: &a M, p: &b Prog, j: u64) -> u64 {
+    b := p.orr[j];
+    if (b != NONE) && (m.rt[b] != 0) && (near(&m, m.rt[b], m.r[b]) != 0) {
+        return m.rt[b];
+    }
+    x := p.ox[j];
+    if (x != NONE) && ((p.os[j] & 255) == 1) {
+        return m.rt[x];
+    }
+    return 0;
+}
+// The provenance of operand `j` read at width `w`.
+fn tag_of<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64) -> u64 {
+    if w != 8 {
+        return 0;
+    }
+    k := p.ok[j];
+    if k == K_REG {
+        return m.rt[p.orr[j]];
+    }
+    if k == K_MEM {
+        a := ea(&m, &p, j);
+        return mem_tag(&mut m, a);
+    }
+    if k == K_XMM {
+        return m.xtl[p.orr[j]];
+    }
+    return 0;
 }
 // A check on the program's own access to `[addr, addr + w)`: the bytes must not belong to a block
 // the program freed. (Without provenance a pointer cannot tell its block from a neighbour, so an
@@ -1589,6 +1709,14 @@ fn wr<a>(m: &a mut M, addr: u64, w: u64, v: u64) {
         check_access(&mut m, r, addr, w, true);
     }
     off := addr - m.rb[r];
+    if m.rtag[r].len() != 0 {
+        mut k := off >> 3;
+        last := (off + w - 1) >> 3;
+        while k <= last {
+            m.rtag[r][k] = 0;
+            k += 1;
+        }
+    }
     if w == 8 {
         m.rm[r][off] = (v & 255).u8();
         m.rm[r][off + 1] = ((v >> 8) & 255).u8();
@@ -1635,6 +1763,9 @@ fn get<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64) -> u64 {
     }
     if k == K_MEM {
         a := ea(&m, &p, j);
+        if m.check {
+            check_prov(&mut m, addr_tag(&m, &p, j), a, w, false);
+        }
         return rd(&mut m, a, w);
     }
     if k == K_XMM {
@@ -1652,19 +1783,30 @@ fn set_reg<a>(m: &a mut M, r: u64, w: u64, v: u64) {
     m.r[r] = (m.r[r] & (mk ^ NONE)) | (v & mk);
 }
 fn put<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64, v: u64) {
+    put_t(&mut m, &p, j, w, v, 0);
+}
+// A write of `v` carrying provenance `tag` (0 for a value computed from no pointer).
+fn put_t<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64, v: u64, tag: u64) {
     k := p.ok[j];
     if k == K_REG {
         set_reg(&mut m, p.orr[j], w, v);
+        m.rt[p.orr[j]] = if w == 8 { tag } else { 0 };
         return;
     }
     if k == K_MEM {
         a := ea(&m, &p, j);
+        if m.check {
+            check_prov(&mut m, addr_tag(&m, &p, j), a, w, true);
+        }
         wr(&mut m, a, w, v);
+        set_mem_tag(&mut m, a, w, tag);
         return;
     }
     if k == K_XMM {
         m.xl[p.orr[j]] = v & mask(w);
         m.xh[p.orr[j]] = 0;
+        m.xtl[p.orr[j]] = if w == 8 { tag } else { 0 };
+        m.xth[p.orr[j]] = 0;
         return;
     }
     halt(&mut m, 2, "operand");
@@ -1740,9 +1882,15 @@ fn alu<a>(m: &a mut M, op: u64, w: u64, a: u64, b: u64) -> u64 {
     return r;
 }
 fn push<a>(m: &a mut M, v: u64) {
+    push_t(&mut m, v, 0);
+}
+fn push_t<a>(m: &a mut M, v: u64, tag: u64) {
     m.r[4] = m.r[4].wrap_sub(8);
     sp := m.r[4];
     wr(&mut m, sp, 8, v);
+    if tag != 0 {
+        set_mem_tag(&mut m, sp, 8, tag);
+    }
 }
 fn pop<a>(m: &a mut M) -> u64 {
     sp := m.r[4];
@@ -1863,6 +2011,21 @@ fn syscall<a, b>(m: &a mut M, p: &b Prog) {
         sys_ret(&mut m, addr);
         return;
     }
+    if n == 25 {
+        // mremap(old, old_size, new_size, MAYMOVE): a fresh mapping holding the old bytes.
+        size := (d + 4095) / 4096 * 4096;
+        addr := m.mmap_next;
+        m.mmap_next = m.mmap_next.wrap_add(size).wrap_add(4096);
+        map_region(&mut m, addr, size);
+        mut k: u64 = 0;
+        while (k < b) && (k < d) {
+            v := rd(&mut m, a.wrap_add(k), 1);
+            wr(&mut m, addr.wrap_add(k), 1, v);
+            k += 1;
+        }
+        sys_ret(&mut m, addr);
+        return;
+    }
     if (n == 11) || (n == 10) || (n == 28) {
         sys_ret(&mut m, 0);
         return;
@@ -1974,34 +2137,50 @@ fn atom<a>(m: &a mut M, aux: u64) {
         return;
     }
     cell := m.r[7];
+    if m.check {
+        tc := m.rt[7];
+        check_prov(&mut m, tc, cell, 8, kind != 1);
+    }
     old := rd(&mut m, cell, 8);
+    told := mem_tag(&mut m, cell);
     if kind == 1 {
         m.r[0] = old;
+        m.rt[0] = told;
         return;
     }
     if kind == 2 {
-        wr(&mut m, cell, 8, m.r[0]);
+        v0 := m.r[0];
+        t0 := m.rt[0];
+        wr(&mut m, cell, 8, v0);
+        set_mem_tag(&mut m, cell, 8, t0);
         if order == 4 {
             m.r[0] = old;
+            m.rt[0] = told;
         }
         return;
     }
     if (kind == 4) || (kind == 5) {
         expected := m.r[0];
         if old == expected {
-            wr(&mut m, cell, 8, m.r[1]);
+            v1 := m.r[1];
+            t1 := m.rt[1];
+            wr(&mut m, cell, 8, v1);
+            set_mem_tag(&mut m, cell, 8, t1);
             m.zf = 1;
         } else {
             m.r[0] = old;
+            m.rt[0] = told;
             m.zf = 0;
         }
         m.cf = (expected < old).u64();
         if kind == 5 {
             m.r[0] = m.zf;
+            m.rt[0] = 0;
         }
         return;
     }
     v := m.r[0];
+    tv := m.rt[0];
     mut new: u64 = v;
     if op == 2 {
         new = old.wrap_add(v);
@@ -2031,11 +2210,17 @@ fn atom<a>(m: &a mut M, aux: u64) {
         }
     }
     wr(&mut m, cell, 8, new);
+    if op == 1 {
+        set_mem_tag(&mut m, cell, 8, tv);
+    }
     if (op != 1) && !((bits == 64) && ((op == 2) || (op == 3))) {
         m.r[6] = v;
         m.r[1] = new;
+        m.rt[6] = tv;
+        m.rt[1] = 0;
     }
     m.r[0] = old;
+    m.rt[0] = told;
 }
 // ---- execution ------------------------------------------------------------------------------
 fn jump_target<a, b>(m: &a mut M, p: &b Prog, j: u64) -> u64 {
@@ -2073,7 +2258,7 @@ fn own_site<a, b>(m: &a M, p: &b Prog, at: u64) -> u64 {
 }
 // The allocator returned `ptr` for `n` bytes: a new block, unless an outer allocator call is
 // returning the block an inner one already registered.
-fn allocated<a, b>(m: &a mut M, p: &b Prog, ptr: u64, n: u64) {
+fn allocated<a, b>(m: &a mut M, p: &b Prog, ptr: u64, n: u64, exact: bool) {
     if ptr == 0 {
         return;
     }
@@ -2083,15 +2268,75 @@ fn allocated<a, b>(m: &a mut M, p: &b Prog, ptr: u64, n: u64) {
     }
     id := owner(&m, r, ptr);
     if (id != 0) && (m.alive[id - 1] != 0) && (m.abase[id - 1] == ptr) {
+        if exact {
+            m.asize[id - 1] = n;
+        }
+        m.rt[0] = id;
         return;
     }
+    new_block(&mut m, &p, ptr, n);
+    if exact {
+        m.asize[m.abase.len() - 1] = n;
+    }
+}
+fn new_block<a, b>(m: &a mut M, p: &b Prog, ptr: u64, n: u64) {
     site := own_site(&m, &p, m.pc);
+    // The block's extent is what the allocator made usable (the size word before it, less the
+    // header), not the bytes asked for: a vector's capacity is its block's usable size, and the
+    // runtime fills up to it without growing.
+    mut size := n;
+    head := rd(&mut m, ptr.wrap_sub(16), 8);
+    if (head > 16) && (head - 16 >= n) && (head < 1099511627776) {
+        size = head - 16;
+    }
     m.abase.push(ptr);
-    m.asize.push(n);
+    m.asize.push(size);
     m.alive.push(1);
     m.asite.push(site);
     m.afree.push(NONE);
-    mark_block(&mut m, ptr, n, m.abase.len());
+    mark_block(&mut m, ptr, size, m.abase.len());
+    m.rt[0] = m.abase.len();
+}
+// Provenance survives arithmetic only while the value still points near its block: an offset, a
+// difference or a hash computed from a pointer is not a pointer, and must not lend its tag to the
+// value it is later added to.
+fn near<a>(m: &a M, tag: u64, v: u64) -> u64 {
+    if (tag == 0) || (tag > m.abase.len()) {
+        return 0;
+    }
+    base := m.abase[tag - 1];
+    if (v.wrap_add(65536) >= base) && (v <= base.wrap_add(m.asize[tag - 1]).wrap_add(65536)) {
+        return tag;
+    }
+    return 0;
+}
+// A growth (`rt_grow`) returned: the block it was given has ended even when the new one starts at
+// the same address - growth may relocate, so a pointer from before it is stale either way. A block
+// the allocator moved was already registered by the inner allocation.
+fn grown<a, b>(m: &a mut M, p: &b Prog, old: u64, out: u64, need: u64) {
+    if out == 0 {
+        return;
+    }
+    if old != 0 {
+        r := region(&mut m, old, 1);
+        if r != NONE {
+            id := owner(&m, r, old);
+            if (id != 0) && (m.alive[id - 1] != 0) && (m.abase[id - 1] == old) {
+                m.alive[id - 1] = 0;
+                m.afree[id - 1] = own_site(&m, &p, m.pc);
+            }
+        }
+    }
+    r := region(&mut m, out, 1);
+    if r == NONE {
+        return;
+    }
+    id := owner(&m, r, out);
+    if (id != 0) && (m.alive[id - 1] != 0) && (m.abase[id - 1] == out) {
+        m.rt[0] = id;
+        return;
+    }
+    new_block(&mut m, &p, out, need);
 }
 // A call to the allocator's free with a block the program was given: held back (the call is not
 // made) so the address is never handed out again while the program runs. Freeing a block twice is
@@ -2139,7 +2384,8 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
     j := i * 3;
     if op == O_MOV {
         v := get(&mut m, &p, j, w);
-        put(&mut m, &p, j + 1, w, v);
+        t := tag_of(&mut m, &p, j, w);
+        put_t(&mut m, &p, j + 1, w, v, t);
         return;
     }
     if op == O_CMP || op == O_TEST || op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == O_ADC || op == O_SBB {
@@ -2147,7 +2393,21 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         a := get(&mut m, &p, j + 1, w);
         r := alu(&mut m, op, w, a, b);
         if (op != O_CMP) && (op != O_TEST) {
-            put(&mut m, &p, j + 1, w, r);
+            // Address arithmetic keeps the pointer's provenance: a pointer plus or minus an offset,
+            // or masked for alignment, is still that pointer. Two pointers combined are neither.
+            ta := tag_of(&mut m, &p, j + 1, w);
+            tb := tag_of(&mut m, &p, j, w);
+            mut t: u64 = 0;
+            if (op == O_ADD) || (op == O_ADC) {
+                t = if ta != 0 { ta } else { tb };
+                if (ta != 0) && (tb != 0) {
+                    t = 0;
+                }
+            } else if (op == O_SUB) || (op == O_SBB) || (op == O_AND) {
+                t = if tb == 0 { ta } else { 0 };
+            }
+            t = near(&m, t, r);
+            put_t(&mut m, &p, j + 1, w, r, t);
         }
         return;
     }
@@ -2190,6 +2450,14 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
             if h == 1 {
                 m.pend.push(m.calls.len() + 1);
                 m.pend.push(m.r[7]);
+                // A call the program makes itself (`alloc(T, n)`) asks for exactly n bytes; one the
+                // runtime makes for a vector gets the whole usable block as its capacity.
+                m.pend.push((p.fraw[p.lfn[i]] == 0).u64());
+            }
+            if h == 4 {
+                m.rpend.push(m.calls.len() + 1);
+                m.rpend.push(m.r[7]);
+                m.rpend.push(m.r[2]);
             }
         }
         push(&mut m, CODE.wrap_add((i + 1).wrap_mul(16)));
@@ -2199,11 +2467,23 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
     }
     if op == O_RET {
         a := pop(&mut m);
-        if (m.pend.len() != 0) && (m.pend[m.pend.len() - 2] == m.calls.len()) {
-            n := m.pend[m.pend.len() - 1];
+        if (m.pend.len() != 0) && (m.pend[m.pend.len() - 3] == m.calls.len()) {
+            exact := m.pend[m.pend.len() - 1] != 0;
+            n := m.pend[m.pend.len() - 2];
             m.pend.remove(m.pend.len() - 1);
             m.pend.remove(m.pend.len() - 1);
-            allocated(&mut m, &p, m.r[0], n);
+            m.pend.remove(m.pend.len() - 1);
+            ptr := m.r[0];
+            allocated(&mut m, &p, ptr, n, exact);
+        }
+        if (m.rpend.len() != 0) && (m.rpend[m.rpend.len() - 3] == m.calls.len()) {
+            need := m.rpend[m.rpend.len() - 1];
+            old := m.rpend[m.rpend.len() - 2];
+            m.rpend.remove(m.rpend.len() - 1);
+            m.rpend.remove(m.rpend.len() - 1);
+            m.rpend.remove(m.rpend.len() - 1);
+            out := m.r[0];
+            grown(&mut m, &p, old, out, need);
         }
         if m.calls.len() != 0 {
             m.calls.remove(m.calls.len() - 1);
@@ -2218,22 +2498,31 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         return;
     }
     if op == O_LEA {
-        put(&mut m, &p, j + 1, w, ea(&m, &p, j));
+        a := ea(&m, &p, j);
+        t := near(&m, addr_tag(&m, &p, j), a);
+        put_t(&mut m, &p, j + 1, w, a, t);
         return;
     }
     if op == O_PUSH {
         v := get(&mut m, &p, j, 8);
-        push(&mut m, v);
+        t := tag_of(&mut m, &p, j, 8);
+        push_t(&mut m, v, t);
         return;
     }
     if op == O_POP {
+        sp := m.r[4];
+        t := mem_tag(&mut m, sp);
         v := pop(&mut m);
-        put(&mut m, &p, j, 8, v);
+        put_t(&mut m, &p, j, 8, v, t);
         return;
     }
     if op == O_LEAVE {
         m.r[4] = m.r[5];
+        m.rt[4] = m.rt[5];
+        sp := m.r[4];
+        t := mem_tag(&mut m, sp);
         m.r[5] = pop(&mut m);
+        m.rt[5] = t;
         return;
     }
     if op == O_MOVZX || op == O_MOVSX {
@@ -2251,7 +2540,8 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
     if op == O_CMOV {
         if cond(&m, p.aux[i]) {
             v := get(&mut m, &p, j, w);
-            put(&mut m, &p, j + 1, w, v);
+            t := tag_of(&mut m, &p, j, w);
+            put_t(&mut m, &p, j + 1, w, v, t);
         } else if w == 4 {
             v := get(&mut m, &p, j + 1, 4);
             put(&mut m, &p, j + 1, 4, v);
@@ -2261,21 +2551,26 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
     if op == O_INC || op == O_DEC || op == O_NEG || op == O_NOT {
         a := get(&mut m, &p, j, w);
         mut r: u64 = 0;
+        mut t: u64 = 0;
         if op == O_INC {
             cf := m.cf;
             r = alu(&mut m, O_ADD, w, a, 1);
             m.cf = cf;
+            t0 := tag_of(&mut m, &p, j, w);
+            t = near(&m, t0, r);
         } else if op == O_DEC {
             cf := m.cf;
             r = alu(&mut m, O_SUB, w, a, 1);
             m.cf = cf;
+            t0 := tag_of(&mut m, &p, j, w);
+            t = near(&m, t0, r);
         } else if op == O_NEG {
             r = alu(&mut m, O_SUB, w, 0, a);
             m.cf = (a != 0).u64();
         } else {
             r = (a ^ NONE) & mask(w);
         }
-        put(&mut m, &p, j, w, r);
+        put_t(&mut m, &p, j, w, r, t);
         return;
     }
     if op == O_SHL || op == O_SHR || op == O_SAR || op == O_ROL || op == O_ROR {
@@ -2349,6 +2644,8 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         a := m.r[0];
         m.r[0] = a.wrap_mul(v);
         m.r[2] = mul_hi(a, v);
+        m.rt[0] = 0;
+        m.rt[2] = 0;
         m.cf = (m.r[2] != 0).u64();
         m.of = m.cf;
         return;
@@ -2404,6 +2701,8 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         }
         hi := m.r[2];
         lo := m.r[0];
+        m.rt[0] = 0;
+        m.rt[2] = 0;
         if op == O_DIV {
             if hi == 0 {
                 m.r[0] = lo / v;
@@ -2451,45 +2750,55 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
     }
     if op == O_CQTO {
         m.r[2] = if (m.r[0] >> 63) != 0 { NONE } else { 0 };
+        m.rt[2] = 0;
         return;
     }
     if op == O_CLTQ {
         m.r[0] = sext(m.r[0] & 4294967295, 4);
+        m.rt[0] = 0;
         return;
     }
     if op == O_CLTD {
         m.r[2] = if ((m.r[0] >> 31) & 1) != 0 { 4294967295 } else { 0 };
+        m.rt[2] = 0;
         return;
     }
     if op == O_XCHG {
         a := get(&mut m, &p, j, w);
         b := get(&mut m, &p, j + 1, w);
-        put(&mut m, &p, j, w, b);
-        put(&mut m, &p, j + 1, w, a);
+        ta := tag_of(&mut m, &p, j, w);
+        tb := tag_of(&mut m, &p, j + 1, w);
+        put_t(&mut m, &p, j, w, b, tb);
+        put_t(&mut m, &p, j + 1, w, a, ta);
         return;
     }
     if op == O_CMPXCHG {
         cur := get(&mut m, &p, j + 1, w);
+        tcur := tag_of(&mut m, &p, j + 1, w);
         acc := m.r[0] & mask(w);
         alu(&mut m, O_CMP, w, acc, cur);
         if acc == cur {
             v := get(&mut m, &p, j, w);
-            put(&mut m, &p, j + 1, w, v);
+            t := tag_of(&mut m, &p, j, w);
+            put_t(&mut m, &p, j + 1, w, v, t);
         } else {
             set_reg(&mut m, 0, w, cur);
+            m.rt[0] = tcur;
         }
         return;
     }
     if op == O_XADD {
         a := get(&mut m, &p, j + 1, w);
         b := get(&mut m, &p, j, w);
+        ta := tag_of(&mut m, &p, j + 1, w);
         r := alu(&mut m, O_ADD, w, a, b);
-        put(&mut m, &p, j, w, a);
-        put(&mut m, &p, j + 1, w, r);
+        put_t(&mut m, &p, j, w, a, ta);
+        put_t(&mut m, &p, j + 1, w, r, ta);
         return;
     }
     if op == O_SYSCALL {
         syscall(&mut m, &p);
+        m.rt[0] = 0;
         return;
     }
     if op == O_ATOM {
@@ -2500,6 +2809,12 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         return;
     }
     if op == O_STOS {
+        if m.check && (m.r[1] != 0) {
+            td := m.rt[7];
+            d0 := m.r[7];
+            n0 := m.r[1].wrap_mul(w);
+            check_prov(&mut m, td, d0, n0, true);
+        }
         while m.r[1] != 0 {
             dst := m.r[7];
             val := m.r[0];
@@ -2513,6 +2828,15 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         return;
     }
     if op == O_MOVS {
+        s0 := m.r[6];
+        d0 := m.r[7];
+        n0 := m.r[1].wrap_mul(w);
+        if m.check && (n0 != 0) {
+            ts := m.rt[6];
+            td := m.rt[7];
+            check_prov(&mut m, ts, s0, n0, false);
+            check_prov(&mut m, td, d0, n0, true);
+        }
         while m.r[1] != 0 {
             src := m.r[6];
             dst := m.r[7];
@@ -2525,6 +2849,17 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
                 return;
             }
         }
+        // A copy moves the provenance of every whole word it copied.
+        if ((s0 ^ d0) & 7) == 0 {
+            mut k := (d0 + 7) & (7 ^ NONE);
+            while k + 8 <= d0 + n0 {
+                t := mem_tag(&mut m, s0 + (k - d0));
+                if t != 0 {
+                    set_mem_tag(&mut m, k, 8, t);
+                }
+                k += 8;
+            }
+        }
         return;
     }
     if op == O_MOVSD {
@@ -2533,48 +2868,74 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
             if p.ok[j] == K_XMM {
                 v := m.xl[p.orr[j]] & mask(w);
                 m.xl[d] = (m.xl[d] & (mask(w) ^ NONE)) | v;
+                m.xtl[d] = if w == 8 { m.xtl[p.orr[j]] } else { 0 };
             } else {
+                t := tag_of(&mut m, &p, j, w);
                 m.xl[d] = get(&mut m, &p, j, w);
                 m.xh[d] = 0;
+                m.xtl[d] = t;
+                m.xth[d] = 0;
             }
         } else {
             v := m.xl[p.orr[j]] & mask(w);
-            put(&mut m, &p, j + 1, w, v);
+            t := if w == 8 { m.xtl[p.orr[j]] } else { 0 };
+            put_t(&mut m, &p, j + 1, w, v, t);
         }
         return;
     }
     if op == O_MOV128 {
         mut lo: u64 = 0;
         mut hi: u64 = 0;
+        mut tl: u64 = 0;
+        mut th: u64 = 0;
         if p.ok[j] == K_XMM {
             lo = m.xl[p.orr[j]];
             hi = m.xh[p.orr[j]];
+            tl = m.xtl[p.orr[j]];
+            th = m.xth[p.orr[j]];
         } else {
             a := ea(&m, &p, j);
+            if m.check {
+                check_prov(&mut m, addr_tag(&m, &p, j), a, 16, false);
+            }
             lo = rd(&mut m, a, 8);
             hi = rd(&mut m, a.wrap_add(8), 8);
+            tl = mem_tag(&mut m, a);
+            th = mem_tag(&mut m, a.wrap_add(8));
         }
         if p.ok[j + 1] == K_XMM {
             m.xl[p.orr[j + 1]] = lo;
             m.xh[p.orr[j + 1]] = hi;
+            m.xtl[p.orr[j + 1]] = tl;
+            m.xth[p.orr[j + 1]] = th;
         } else {
             a := ea(&m, &p, j + 1);
+            if m.check {
+                check_prov(&mut m, addr_tag(&m, &p, j + 1), a, 16, true);
+            }
             wr(&mut m, a, 8, lo);
             wr(&mut m, a.wrap_add(8), 8, hi);
+            set_mem_tag(&mut m, a, 8, tl);
+            set_mem_tag(&mut m, a.wrap_add(8), 8, th);
         }
         return;
     }
     if op == O_MOVQX {
         if p.ok[j + 1] == K_XMM {
+            t := tag_of(&mut m, &p, j, w);
             v := xmm_src(&mut m, &p, j, w);
             m.xl[p.orr[j + 1]] = v;
             m.xh[p.orr[j + 1]] = 0;
+            m.xtl[p.orr[j + 1]] = t;
+            m.xth[p.orr[j + 1]] = 0;
         } else {
             v := m.xl[p.orr[j]] & mask(w);
+            t := if w == 8 { m.xtl[p.orr[j]] } else { 0 };
             if p.ok[j + 1] == K_REG {
                 m.r[p.orr[j + 1]] = v;
+                m.rt[p.orr[j + 1]] = t;
             } else {
-                put(&mut m, &p, j + 1, w, v);
+                put_t(&mut m, &p, j + 1, w, v, t);
             }
         }
         return;
@@ -2612,6 +2973,7 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
             rb = if a > b { m.xl[d] & mask(fw) } else { bv };
         }
         m.xl[d] = (m.xl[d] & (mask(fw) ^ NONE)) | rb;
+        m.xtl[d] = 0;
         return;
     }
     if op == O_UCOMI {
@@ -2650,6 +3012,7 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         } else {
             m.xl[d] = (m.xl[d] & (4294967295 ^ NONE)) | fword(f, false);
         }
+        m.xtl[d] = 0;
         return;
     }
     if op == O_CVTF2I {
@@ -2664,12 +3027,14 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         bv := xmm_src(&mut m, &p, j, 8);
         d := p.orr[j + 1];
         m.xl[d] = (m.xl[d] & (4294967295 ^ NONE)) | fword(f64::from_bits(bv), false);
+        m.xtl[d] = 0;
         return;
     }
     if op == O_CVTS2D {
         bv := xmm_src(&mut m, &p, j, 4);
         d := p.orr[j + 1];
         m.xl[d] = fbits(bv, false).bits();
+        m.xtl[d] = 0;
         return;
     }
     if op == O_PLOGIC {
@@ -2685,6 +3050,8 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         }
         d := p.orr[j + 1];
         k := p.aux[i];
+        m.xtl[d] = 0;
+        m.xth[d] = 0;
         if k == 0 {
             m.xl[d] = m.xl[d] ^ lo;
             m.xh[d] = m.xh[d] ^ hi;
@@ -2740,6 +3107,8 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
     if op == O_RDTSC {
         m.r[0] = m.steps & 4294967295;
         m.r[2] = m.steps >> 32;
+        m.rt[0] = 0;
+        m.rt[2] = 0;
         return;
     }
     if op == O_UD2 {
@@ -2908,6 +3277,13 @@ pub fn run(text: u8[], files: u8[][], args: u8[][], env: u8[][]) -> u64 {
         x := sym_slot(&p, frees[k]);
         if p.hkind[x] == 1 {
             m.hook[p.hval[x]] = 2;
+        }
+    }
+    grows := ["rt_grow", "rt_grow_raw"];
+    for k in grows.len() {
+        x := sym_slot(&p, grows[k]);
+        if p.hkind[x] == 1 {
+            m.hook[p.hval[x]] = 4;
         }
     }
     free_at := sym_slot(&p, "rt_free");
