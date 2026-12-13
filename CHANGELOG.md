@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fix (wrong method through `dyn`):** an interface method called through `&dyn` could run another method when the interface was declared in one module and implemented or called in another and its methods were not in alphabetical order (per-module, cached and `--release` builds; `--whole-program` was correct). Interfaces now carry methods in declaration order, which is the vtable slot order; regenerate `.iface` files (hotfix format 116). A boxed `dyn` built by native per-module code now links when another module implements the method.
+
 ## [0.5.1] (2026-12-12)
 
 - On macOS, use the Mach-O symbol spelling for allocation-effect checks and function thunks. This fixes false `@no_alloc` failures and undefined thunk references.
