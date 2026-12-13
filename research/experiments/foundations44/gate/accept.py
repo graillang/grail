@@ -393,6 +393,17 @@ def S06(c):
         c.check(name, src, error)
         if error:
             c.check(name + " unused", src.split("fn main")[0] + "fn main(){}", error)
+    # A template check replayed from the store still contributes its instance edges: `a` names
+    # only `b`, whose text does not change, so `a` is replayed warm when an edit to `c` closes a
+    # growing cycle a -> b -> c -> a through it.
+    a = "fn a<T>(x: T, n: u64) -> u64 { if n == 0 { return 0; } return b(x, n - 1); }\n"
+    b = "fn b<T>(x: T, n: u64) -> u64 { if n == 0 { return 1; } return c(x, n - 1); }\n"
+    cc = "fn c<T>(x: T, n: u64) -> u64 { if n == 0 { return 2; } return a(ARG, n - 1); }\n"
+    main = "fn main(){ println(a(1, 3)); }\n"
+    history(c, "grow-warm", [
+        ({"p.grl": a + b + cc.replace("ARG", "x") + main}, None),
+        ({"p.grl": a + b + cc.replace("ARG", "Some(x)") + main}, "S06"),
+    ])
 
 
 def S07(c):

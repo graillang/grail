@@ -5153,6 +5153,13 @@ fn ref_number<a>(c: &a mut C) -> u64 {
 }
 // The ordinal the next function of the current unit takes.
 fn scope_next<a>(c: &a C) -> u64 {
+    // A validating replay's text is thrown away and its ordinal is never spent (scope_begin), so
+    // it takes one fixed ordinal past any a unit reaches: its unit key does not then depend on how
+    // many bodies of the run came before it, and a declaration added elsewhere in the module
+    // leaves every template check's key alone.
+    if c.validating != 0 {
+        return 1000000;
+    }
     k := c.lunit;
     if (k != 0) && (k <= c.fnext.len()) {
         return c.fnext[k - 1] + 1;
@@ -26159,6 +26166,33 @@ fn fn_reg_drop<a>(c: &a mut C, ty: u64) {
     c.fn_reg_types.push(ty);
     return;
 }
+// The template check being emitted passes its type parameter `slot` on to parameter `index` of
+// `callee`: registration `9 <mod> <name> <index> <slot> <grows>`. Its three numbers go through the
+// read-back check with the types (fn_reg_types), so a callee that names another template on a
+// replay is not a unit.
+fn fn_reg_flow<a>(c: &a mut C, slot: u64, callee: u64, index: u64, grows: bool) {
+    if c.fn_rec == 0 {
+        return;
+    }
+    tmod := c.funcs[callee].module.copy();
+    tname := c.funcs[callee].name.copy();
+    if find_func_direct(&mut c, tmod, tname) != callee + 1 {
+        fn_use(&mut c, FN_UNSPELLED);
+        return;
+    }
+    mut rec := u8[];
+    rec.push(9);
+    iface_ws(&mut rec, tmod);
+    iface_ws(&mut rec, tname);
+    iface_wv(&mut rec, index);
+    iface_wv(&mut rec, slot);
+    iface_wv(&mut rec, grows.u64());
+    push_bytes(&mut c.fn_regs, rec);
+    c.fn_reg_types.push(index);
+    c.fn_reg_types.push(slot);
+    c.fn_reg_types.push(grows.u64());
+    return;
+}
 // The body asks for `template` instantiated at `map`: registration `2 <mod> <name> <n> <type>...`.
 // Naming the template by `(module, name)` keeps registrations independent of `c.funcs` indices.
 fn fn_reg_spec<a, b>(c: &a mut C, template: u64, map: &b u64[]) {
@@ -26381,6 +26415,18 @@ fn fn_regs_decode<a, b, d>(c: &a mut C, data: &b [u8], ok: &d mut u64) -> FnReg[
         } else if kind == 3 {
             data := iface_rs(&mut p);
             out.push(FnReg { kind: 3, template: 0, types: u64[], data: data, closures: FnClosure[], debug: DebugFunc[] });
+        } else if kind == 9 {
+            tmod := iface_rs(&mut p);
+            tname := iface_rs(&mut p);
+            found := find_func_direct(&mut c, tmod, tname);
+            index := iface_rv(&mut p);
+            slot := iface_rv(&mut p);
+            grows := iface_rv(&mut p);
+            if (found == 0) || (c.funcs[found - 1].types <= index) || (1 < grows) {
+                ok.* = 0;
+                return out;
+            }
+            out.push(FnReg { kind: 9, template: found - 1, types: u64[index, slot, grows], data: u8[], closures: FnClosure[], debug: DebugFunc[] });
         } else if (kind == 4) || (kind == 5) {
             // A result adapter (4) or a zip adapter (5) the body names: its shape code.
             code := iface_rv(&mut p);
@@ -26658,6 +26704,15 @@ fn fn_apply<a, b, d>(c: &a mut C, u: &b fncache::Unit, regs: &d FnReg[], line: u
             register_error_desc(&mut c, template);
         } else if kind == 3 {
             fx_unit_replay(&mut c, regs[i].data, text_at, at, claim_alloc, claim_panic, claim_block);
+        } else if kind == 9 {
+            // An instance-flow edge of a template check: what instance_edge recorded.
+            if c.flow_caller != 0 {
+                caller := c.flow_caller - 1;
+                slot := types[1];
+                if slot < c.funcs[caller].types {
+                    c.flows.push(InstanceFlow { caller: caller, source: c.flow_base[caller] + slot, target: c.flow_base[template] + types[0], grows: types[2] != 0 });
+                }
+            }
         } else if kind == 4 {
             box_thunk_add(&mut c, template);
         } else if kind == 5 {
@@ -27083,7 +27138,7 @@ fn fn_dep_surface<a>(c: &a mut C, tok_from: u64, tok_to: u64) -> u8[] {
         }
         t += 1;
     }
-    return iface_digest(out);
+    return source_digest(&out);
 }
 
 // One declaration encoding for the early replay record and ordinary units. Defaults and
@@ -27147,17 +27202,23 @@ fn fn_surface_now<a>(c: &a mut C) -> u8[] {
             fn_sym_put(&mut c, n, record);
             iface_ws(&mut named, record);
         }
-        if c.funcs[i].rpred.hi != 0 {
-            text.push(1);
-        }
-        for j in c.funcs[i].pdefaults.len() {
-            if c.funcs[i].pdefaults[j].hi != 0 {
+        // Only a declaration compiled from source here can lend its callers text that names this
+        // run's free functions: one read from an interface names its own module's, which the
+        // interface digests below already cover.
+        home := c.funcs[i].home.copy();
+        if !iface_owned(&mut c, home) {
+            if c.funcs[i].rpred.hi != 0 {
                 text.push(1);
             }
-        }
-        for j in c.funcs[i].ppreds.len() {
-            if c.funcs[i].ppreds[j].hi != 0 {
-                text.push(1);
+            for j in c.funcs[i].pdefaults.len() {
+                if c.funcs[i].pdefaults[j].hi != 0 {
+                    text.push(1);
+                }
+            }
+            for j in c.funcs[i].ppreds.len() {
+                if c.funcs[i].ppreds[j].hi != 0 {
+                    text.push(1);
+                }
             }
         }
     }
@@ -27281,7 +27342,7 @@ fn fn_surface_now<a>(c: &a mut C) -> u8[] {
         p := c.iface_loaded_path[i].copy();
         text := host::read_file(p);
         iface_ws(&mut out, p);
-        iface_ws(&mut out, iface_digest(iface_surface(text)));
+        iface_ws(&mut out, source_digest(&text[0..iface_surface_len(text)]));
     }
     mut failed := c.spell_failed;
     c.spell_lenient = old_lenient;
@@ -27296,11 +27357,32 @@ fn fn_surface_now<a>(c: &a mut C) -> u8[] {
         iface_ws(&mut out, c.mod_crates[i].module);
         iface_ws(&mut out, c.mod_crates[i].root);
     }
-    if (text.len() == 0) && (c.imports.len() == 0) && (c.reexports.len() == 0) {
-        c.fn_base_surface = iface_digest(out);
+    // A body names what it reads, so its key can be this base plus the records of the names in it
+    // (fn_dep_surface) - unless a name in it can reach a free function of this run without saying
+    // so: a default or predicate compiled in the caller (above), or an import or re-export that
+    // renames one of this run's own declarations. An import of another module's declaration reads
+    // that module's interface, whose digest is in the base.
+    mut aliases := 0;
+    for i in c.imports.len() {
+        m := c.imports[i].module.copy();
+        if !iface_owned(&mut c, m) {
+            aliases += 1;
+        }
     }
-    iface_ws(&mut out, named);
-    return iface_digest(out);
+    for i in c.reexports.len() {
+        m := c.reexports[i].module.copy();
+        tm := c.reexports[i].target_mod.copy();
+        if !iface_owned(&mut c, m) || !iface_owned(&mut c, tm) {
+            aliases += 1;
+        }
+    }
+    if (text.len() == 0) && (aliases == 0) {
+        c.fn_base_surface = source_digest(&out);
+    }
+    // The base is hashed once: the whole result is the base's digest and the named records.
+    mut whole := source_digest(&out);
+    iface_ws(&mut whole, named);
+    return source_digest(&whole);
 }
 
 // The option vector as the driver spelled it: every argument except the output path (which reaches
@@ -47629,12 +47711,13 @@ struct InstanceFlow {
     target: u64,
     grows: bool,
 }
-fn instance_edge<a>(c: &a mut C, slot: u64, target: u64, grows: bool) {
+fn instance_edge<a>(c: &a mut C, slot: u64, callee: u64, index: u64, grows: bool) {
     caller := c.flow_caller - 1;
     if slot < c.funcs[caller].types {
-        // Template memo units do not carry graph edges. Only cache independent checks.
-        fn_use(&mut c, FN_UNSPELLED);
-        c.flows.push(InstanceFlow { caller: caller, source: c.flow_base[caller] + slot, target: target, grows: grows });
+        // A template check that is a unit carries its edges (registration 9), so a replayed check
+        // gives check_instance_cycles the same graph a fresh one does.
+        fn_reg_flow(&mut c, slot, callee, index, grows);
+        c.flows.push(InstanceFlow { caller: caller, source: c.flow_base[caller] + slot, target: c.flow_base[callee] + index, grows: grows });
     }
     return;
 }
@@ -47643,29 +47726,29 @@ fn type_payload(k: u64) -> bool {
         || (k == 16) || (k == 20) || (k == 25) || (k == 26) || (k == 27) || (k == 28) || (k == 29)
         || (k == 30) || (k == 32) || (k == 34) || (k == 35) || (k == 36) || (k == 38) || (k == 39);
 }
-fn instance_argument<a>(c: &a mut C, ty: u64, target: u64, grows: bool) {
+fn instance_argument<a>(c: &a mut C, ty: u64, callee: u64, index: u64, grows: bool) {
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
     if k == 9 {
-        instance_edge(&mut c, arg, target, grows);
+        instance_edge(&mut c, arg, callee, index, grows);
         return;
     }
     if type_payload(k) {
-        instance_argument(&mut c, arg, target, grows || (k != 10));
+        instance_argument(&mut c, arg, callee, index, grows || (k != 10));
     }
     args := type_args(&mut c, ty);
     for i in args.len() {
-        instance_argument(&mut c, args[i], target, true);
+        instance_argument(&mut c, args[i], callee, index, true);
     }
     env := ty_env(&mut c, ty);
     if env != 0 {
-        instance_argument(&mut c, env, target, true);
+        instance_argument(&mut c, env, callee, index, true);
     }
     if (k == 8) && same(c.decls[arg].module, ".closure") {
         first := c.decls[arg].first;
         for i in c.decls[arg].count {
             field := c.fields[first + i].ty;
-            instance_argument(&mut c, field, target, true);
+            instance_argument(&mut c, field, callee, index, true);
         }
     }
     return;
@@ -47673,7 +47756,7 @@ fn instance_argument<a>(c: &a mut C, ty: u64, target: u64, grows: bool) {
 fn instance_call<a, b>(c: &a mut C, callee: u64, args: &b u64[]) {
     if (c.flow_caller != 0) && (c.funcs[callee].contract == 0) {
         for i in args.len() {
-            instance_argument(&mut c, args[i], c.flow_base[callee] + i, false);
+            instance_argument(&mut c, args[i], callee, i, false);
         }
     }
     return;
@@ -48336,7 +48419,7 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                         if kind_at(&mut c, start + j) == 1 {
                             vp := value_param(&mut c, tok_text(&mut c, start + j));
                             if vp != 0 {
-                                instance_edge(&mut c, vp - 1, c.flow_base[f - 1] + slot, c.pos != start + 1);
+                                instance_edge(&mut c, vp - 1, f - 1, slot, c.pos != start + 1);
                             }
                         }
                     }
@@ -84181,6 +84264,33 @@ fn iface_load<a, b>(c: &a mut C, path: &a [u8], source_path: &b [u8], phase: u64
 }
 // The bytes before the trailer: the surface, which is what a build cache keys on. An edit that
 // changes only the source digest (a body edit that changed no declaration) leaves it alone.
+// How many leading bytes of an interface file are its surface: everything before the trailer.
+pub fn iface_surface_len<a>(bytes: &a [u8]) -> u64 {
+    mut at := 5;
+    while at < bytes.len() {
+        tag_at := at;
+        tag := bytes[at].u64();
+        at += 1;
+        mut len := 0;
+        mut scale := 1;
+        mut more := 1;
+        while (more != 0) && (at < bytes.len()) {
+            b := bytes[at].u64();
+            at += 1;
+            len = len + (b & 127) * scale;
+            if (b & 128) == 0 {
+                more = 0;
+            } else {
+                scale = scale * 128;
+            }
+        }
+        if tag == IFACE_TAG_TRAILER {
+            return tag_at;
+        }
+        at = at + len;
+    }
+    return bytes.len();
+}
 pub fn iface_surface<a>(bytes: &a [u8]) -> u8[] {
     mut at := 5;
     mut cut := bytes.len();

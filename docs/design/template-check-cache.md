@@ -5,7 +5,10 @@ As built, step 1 is not a separate memo but the per-function store itself: a val
 a unit (`fn_on`), keyed like every unit - the run's declaration surface, the body's text and
 signature, the compiler - and its registrations (specialisation, drop, effect records) are recorded
 and made again on a hit (`fn_apply`), as incremental_units required. A body that asks for something
-a unit does not record is not a unit (the FN_* rules; a `parallel_for_zip` adapter is one now). Its
+a unit does not record is not a unit (the FN_* rules; a `parallel_for_zip` adapter is one now). The
+instance-flow edges a check records for `check_instance_cycles` are registration 9 (callee,
+parameter, the checked template's slot, whether it grows), so a check that passes its parameters on
+to another template is a unit too, and its key takes a fixed ordinal (`scope_next`). Its
 key names the whole run's surface, so it serves repeated and edited checks of a program; the
 owner-scoped key below, which would serve a new project's first check, is step 1b.
 

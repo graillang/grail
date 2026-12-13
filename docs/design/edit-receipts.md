@@ -127,23 +127,48 @@ does that should not be considered closed: report it and widen the trace.
 
 ## Measured: warm checks after a private edit
 
-All runs use the CLI (`grail check`, a fresh process each time), two jobs, and an editor-style atomic
-save (write a temporary file, rename it over the source). The host was shared, with load average
-around 14. The 40 samples alternate between the two compilers being compared.
+`tools/warm-check-perf.mjs` is the gate (it runs in the landing service's suites,
+`tools/landsvc/suites.txt`). Its workload is the Borg port's aggregates test: `borg/tests` and the 18
+modules of `borg/src`, 25 modules with the standard ones. After a cold check fills a private store,
+each round saves one edit to `borg_json` as an editor does (a temporary file renamed over the
+source), checks, and restores the file. The rows are a private function's body edit, a comment
+inserted at the top of the file, a private function added, and a check with nothing changed. A row is
+the median of the rounds' user-space instructions, counted for the driver and its module run
+together. Instruction counts do not move with load, so the gate works on a shared host: it fails
+when a row is more than 4% above `bench/results/warm-check.json` or an edit costs more than 6% of the
+cold check. `--wall` (or `GRAIL_PINNED_HOST=1`) also fails an edit row whose wall-clock p95 is over
+32 ms, the foundations target, which is meaningful only on a pinned, quiet host.
 
-| Workload, edit | Before (ac1a84b6) p50 / p95 | After (daba347f) p50 / p95 |
+Instructions per check, single job, the same stage-1 compiler build for both columns:
+
+| Borg check after | Before (29bce3fd) | After |
 |---|---:|---:|
-| Borg aggregates test, 25 modules, `return 127` changed in `borg_json` | 28.2 / 29.6 ms | 23.3 / 25.3 ms |
-| Two modules, body of the imported function changed | 7.1 / 8.1 ms | 5.7 / 6.9 ms |
-| Borg, nothing changed | about 7 ms | about 5 ms |
+| a private body edit | 421.8 M | 210.1 M |
+| a comment at the top of the file | 277.1 M | 203.4 M |
+| a private function added | 422.1 M | 210.3 M |
+| the cold check | 6,577 M | 5,508 M |
 
-The difference is the resolution note: an atomic save no longer starts the compiler to resolve the
-module set. On a quiet host, the Borg private edit splits into 4 ms of driver work before the module
-run, 3 ms of compiler start, 3 ms for names, 4 ms for declarations, 8 ms for template validation, and
-3 ms after the run. The 32 ms p95 target for a warm private-edit check is met for this CLI workload;
-a resident process is not needed for it. Adding a private declaration still re-checks the module's
-bodies (about 70 ms under load), because function keys fall back to the whole declaration surface
-when a module's run reads re-exports or caller-compiled defaults.
+Four changes account for this:
+
+- The function cache's declaration surface and the interface surfaces in it are hashed with the
+  store's `fast_hash`, not SHA-256, and an interface's surface is hashed in place instead of copied.
+  This is most of the cold check's 16%.
+- A body's key is the module's base surface plus the records of the names it uses
+  (`fn_dep_surface`) also when the module imports declarations from other modules. Only imports or
+  re-exports that rename this run's own declarations, and caller-compiled defaults or predicates of
+  this run's functions, still fall back to the whole surface. A private function added no longer
+  re-checks every body of its module.
+- A template check that passes its type parameters to another template is now a unit: the
+  instance-flow edges it records for `check_instance_cycles` travel as unit registration 9 and are
+  replayed on a hit. These were 48 of the 131 template checks of every `borg_json` check, replayed
+  in full each time ([template checks](template-check-cache.md)). Gate row S06 has a warm history
+  in which a replayed template's edge closes a growing cycle; without registration 9 that check
+  runs forever.
+- A validating replay takes one fixed ordinal, since its text is thrown away. A template check's key
+  therefore does not depend on how many bodies of the module come before it.
+
+The remaining cost on this workload is the module run's declarations and names (about a third), the
+template checks' replay of their units, and process start.
 
 ## Limits
 

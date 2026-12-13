@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Faster warm checks:** after a private edit in a 25-module program, `grail check` does about half the work it did before, and a cold check about 16% less. Templates that pass their type parameters to other templates are now cached like other template checks. Adding a private function no longer re-checks every function in its module. Cache keys are hashed with the store's fast hash. `tools/warm-check-perf.mjs` gates these costs by instruction count. [Measurements](docs/design/edit-receipts.md#measured-warm-checks-after-a-private-edit).
+
 - **Closures over `&mut` bindings:** a closure that captures an exclusive reference which is used again later (`s` in `t := find(&|x| seen(s, x)); s.c = t;`) reborrows it for the closure's life, shared when it only reads. Before, the reference moved in and the binding lost its write authority. A reference the function never uses again still moves in.
 
 - **`if let` loans:** a missed `if let` or `let ... else` holds no loan from its subject, so `if let Some(v) = m.get(&k) { .. } else { m.insert(k, x); }` is accepted. A by-value temporary subject (`v[i].free.pop()`) holds no loan after it is evaluated, in `match` too.
