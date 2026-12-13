@@ -21,7 +21,7 @@ use order;
 // `close`: the runtime keeps one reactor registration per descriptor and drops it there.
 //
 // A stream, a listener and a datagram socket each own one descriptor: `close` releases it, and a
-// value that is simply dropped leaks it until the process exits (Grail has no destructor).
+// value that is simply dropped leaks it until the process exits (none of them has a destructor).
 
 extern "C" lib "c" as "socket" fn c_socket(domain: i32, kind: i32, protocol: i32) -> i32;
 extern "C" lib "c" as "bind" fn c_bind(fd: i32, addr: CPtr, len: u32) -> i32;
@@ -89,6 +89,7 @@ const ETIMEDOUT: u64 = 110;
 const ENOTCONN: u64 = 107;
 const ECANCELED: u64 = 125;
 const ECONNABORTED: u64 = 103;
+const EINVAL: u64 = 22;
 
 // One open TCP connection.
 pub struct Stream {
@@ -128,138 +129,79 @@ fn errno_now() -> u64 {
         where = c_errno_location();
         c_memcpy(cell.cptr_mut(), where, 4);
     }
-    cell[0].u64() + 256 * cell[1].u64() + 65536 * cell[2].u64() + 16777216 * cell[3].u64()
+    get_le(&cell, 0, 4)
+}
+
+// The `count`-byte big-endian number at `bytes[at]`.
+fn get_be(bytes: &u8[], at: u64, count: u64) -> u64 {
+    mut value := 0;
+    for i in count {
+        value = (value << 8) | bytes[at + i].u64();
+    }
+    value
+}
+
+// The `count`-byte little-endian number at `bytes[at]`.
+fn get_le(bytes: &u8[], at: u64, count: u64) -> u64 {
+    mut value := 0;
+    for i in count {
+        value = value | (bytes[at + i].u64() << (8 * i));
+    }
+    value
+}
+
+// `value` as `count` big-endian bytes at `out[at]`; a value that does not fit stops the program.
+fn put_be(out: &mut u8[], at: u64, value: u64, count: u64) {
+    assert((count == 8) || ((value >> (8 * count)) == 0));
+    for i in count {
+        out[at + i] = ((value >> (8 * (count - 1 - i))) & 0xFF).u8();
+    }
+}
+
+// `value`'s low `count` bytes, little-endian, at `out[at]`.
+fn put_le(out: &mut u8[], at: u64, value: u64, count: u64) {
+    for i in count {
+        out[at + i] = ((value >> (8 * i)) & 0xFF).u8();
+    }
 }
 
 // The bytes of `sockaddr_in` or `sockaddr_in6` for `addr`:`port`: what bind, connect and sendto take.
 fn encode(addr: &ip::Ip, port: u64) -> u8[] {
-    mut out := u8[];
-    family := addr.family();
-    if family == 4 {
-        for i in 16 {
-            out.push(0);
-        }
-        out[0] = 2;
-        out[1] = 0;
-        // The port is network byte order: most significant byte first.
-        out[2] = port / 256;
-        out[3] = port % 256;
-        match addr {
-            V4(v4) => {
-                octets := v4.octets();
-                for i in 4 {
-                    out[4 + i] = octets[i];
-                }
-            },
-            V6(v6) => {
-                return out;
-            }
-        }
-        return out;
-    }
-    for i in 28 {
-        out.push(0);
-    }
-    out[0] = AF_INET6 % 256;
-    out[1] = AF_INET6 / 256;
-    out[2] = port / 256;
-    out[3] = port % 256;
     match addr {
         V4(v4) => {
-            return out;
+            mut out := u8[0; 16];
+            put_le(&mut out, 0, AF_INET, 2);
+            put_be(&mut out, 2, port, 2); // network byte order
+            put_be(&mut out, 4, v4.bits, 4);
+            out
         },
         V6(v6) => {
-            // The 16 address bytes, most significant first.
-            hi := v6.hi;
-            lo := v6.lo;
-            out[8] = hi / 72057594037927936;
-            out[9] = hi / 281474976710656 % 256;
-            out[10] = hi / 1099511627776 % 256;
-            out[11] = hi / 4294967296 % 256;
-            out[12] = hi / 16777216 % 256;
-            out[13] = hi / 65536 % 256;
-            out[14] = hi / 256 % 256;
-            out[15] = hi % 256;
-            out[16] = lo / 72057594037927936;
-            out[17] = lo / 281474976710656 % 256;
-            out[18] = lo / 1099511627776 % 256;
-            out[19] = lo / 4294967296 % 256;
-            out[20] = lo / 16777216 % 256;
-            out[21] = lo / 65536 % 256;
-            out[22] = lo / 256 % 256;
-            out[23] = lo % 256;
+            mut out := u8[0; 28];
+            put_le(&mut out, 0, AF_INET6, 2);
+            put_be(&mut out, 2, port, 2);
+            put_be(&mut out, 8, v6.hi, 8);
+            put_be(&mut out, 16, v6.lo, 8);
             // The zone becomes the scope id, which is what the kernel matches on.
-            scope := v6.zone();
-            out[24] = scope % 256;
-            out[25] = scope / 256 % 256;
-            out[26] = scope / 65536 % 256;
-            out[27] = scope / 16777216 % 256;
-        }
+            put_le(&mut out, 24, v6.zone(), 4);
+            out
+        },
     }
-    out
 }
 
-// The address in a `sockaddr` the kernel wrote, and 0 when it wrote something unrecognised.
+// The address in a `sockaddr` the kernel wrote, or None when it is not one this module knows.
 fn decode(bytes: &u8[]) -> ip::Ip? {
     if bytes.len() < 4 {
         return None;
     }
-    family := bytes[0].u64() + 256 * bytes[1].u64();
-    if family == 2 {
-        if bytes.len() < 8 {
-            return None;
-        }
-        bits := bytes[4].u64()
-            * 16777216
-            + bytes[5].u64()
-            * 65536
-            + bytes[6].u64()
-            * 256
-            + bytes[7].u64();
-        return Some(ip::Ip::V4(ip::Ipv4 { bits: bits }));
+    family := get_le(bytes, 0, 2);
+    if (family == AF_INET) && (bytes.len() >= 8) {
+        return Some(ip::Ip::V4(ip::Ipv4 { bits: get_be(bytes, 4, 4) }));
     }
-    if family == 10 {
-        if bytes.len() < 28 {
-            return None;
-        }
-        hi := bytes[8].u64()
-            * 72057594037927936
-            + bytes[9].u64()
-            * 281474976710656
-            + bytes[10].u64()
-            * 1099511627776
-            + bytes[11].u64()
-            * 4294967296
-            + bytes[12].u64()
-            * 16777216
-            + bytes[13].u64()
-            * 65536
-            + bytes[14].u64()
-            * 256
-            + bytes[15].u64();
-        lo := bytes[16].u64()
-            * 72057594037927936
-            + bytes[17].u64()
-            * 281474976710656
-            + bytes[18].u64()
-            * 1099511627776
-            + bytes[19].u64()
-            * 4294967296
-            + bytes[20].u64()
-            * 16777216
-            + bytes[21].u64()
-            * 65536
-            + bytes[22].u64()
-            * 256
-            + bytes[23].u64();
-        zone := bytes[24].u64()
-            + bytes[25].u64()
-            * 256
-            + bytes[26].u64()
-            * 65536
-            + bytes[27].u64()
-            * 16777216;
-        return Some(ip::Ip::V6(ip::Ipv6 { hi: hi, lo: lo, zone: zone }));
+    if (family == AF_INET6) && (bytes.len() >= 28) {
+        hi := get_be(bytes, 8, 8);
+        lo := get_be(bytes, 16, 8);
+        zone := get_le(bytes, 24, 4);
+        return Some(ip::Ip::V6(ip::Ipv6 { hi, lo, zone }));
     }
     None
 }
@@ -269,7 +211,7 @@ fn decode_port(bytes: &u8[]) -> u64 {
     if bytes.len() < 4 {
         return 0;
     }
-    bytes[2].u64() * 256 + bytes[3].u64()
+    get_be(bytes, 2, 2)
 }
 
 // The monotonic deadline `timeout_ms` from now, in nanoseconds; 0 - no deadline - for 0.
@@ -277,7 +219,7 @@ fn deadline_after(timeout_ms: u64) -> u64 {
     if timeout_ms == 0 {
         return 0;
     }
-    host::now_ns() + timeout_ms * 1000000
+    host::now_ns() + timeout_ms * 1_000_000
 }
 
 // Parks this task until `fd` is ready for `events` (READABLE or WRITABLE) or `deadline_ns` passes.
@@ -311,16 +253,11 @@ fn pending_error(fd: u64) -> i64 {
     if rc < 0 {
         return rc.i64();
     }
-    (
-        value[0].u64() + 256 * value[1].u64() + 65536 * value[2].u64() + 16777216 * value[3].u64()
-    ).i64()
+    get_le(&value, 0, 4).i64()
 }
 
 fn open_socket(family: u64, kind: u64) -> i64 {
-    mut domain := AF_INET;
-    if family == 6 {
-        domain = AF_INET6;
-    }
+    domain := if family == 6 { AF_INET6 } else { AF_INET };
     mut fd: i32 = 0;
     unsafe {
         fd = c_socket(domain.i32(), (kind + SOCK_NONBLOCK + SOCK_CLOEXEC).i32(), 0);
@@ -328,7 +265,7 @@ fn open_socket(family: u64, kind: u64) -> i64 {
     fd.i64()
 }
 
-// 1 when the socket has a peer (getpeername succeeds): what a completed connect established.
+// Whether the socket has a peer (getpeername succeeds): what a completed connect established.
 fn connected(fd: u64) -> bool {
     mut bytes := u8[0; 28];
     mut length := u8[0; 4];
@@ -342,10 +279,7 @@ fn connected(fd: u64) -> bool {
 
 fn set_int_option(fd: u64, level: u64, name: u64, value: u64) -> bool {
     mut bytes := u8[0; 4];
-    bytes[0] = value % 256;
-    bytes[1] = value / 256 % 256;
-    bytes[2] = value / 65536 % 256;
-    bytes[3] = value / 16777216 % 256;
+    put_le(&mut bytes, 0, value, 4);
     mut rc: i32 = 0;
     unsafe {
         rc = c_setsockopt(fd.i32(), level.i32(), name.i32(), bytes.cptr(), 4);
@@ -375,10 +309,10 @@ fn address_of(fd: u64, peer: bool) -> ip::Ip? {
 // A refusal or a timeout is an `io::Error`, like `net::connect`.
 pub fn connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream {
     if port > 65535 {
-        return failure(22);
+        return failure(EINVAL);
     }
     family := addr.family();
-    mut fd := open_socket(family, SOCK_STREAM);
+    fd := open_socket(family, SOCK_STREAM);
     if fd < 0 {
         return failure(errno_now());
     }
@@ -421,18 +355,15 @@ pub fn connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream {
 // dual-stack listener refuses it and accepts IPv4 peers as `::ffff:a.b.c.d`.
 pub fn bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener {
     if port > 65535 {
-        return failure(22);
+        return failure(EINVAL);
     }
     family := addr.family();
-    mut fd := open_socket(family, SOCK_STREAM);
+    fd := open_socket(family, SOCK_STREAM);
     if fd < 0 {
         return failure(errno_now());
     }
     set_int_option(fd.u64(), SOL_SOCKET, SO_REUSEADDR, 1);
-    mut only := 0;
-    if v6_only == true {
-        only = 1;
-    }
+    mut only := if v6_only { 1 } else { 0 };
     if family == 6 {
         if !set_int_option(fd.u64(), IPPROTO_IPV6, IPV6_V6ONLY, only) {
             errno := errno_now();
@@ -462,17 +393,14 @@ pub fn bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener {
         host::close(fd.u64());
         return failure(errno);
     }
-    Listener { fd: fd.u64(), family: family, v6_only: only.u64() }
+    Listener { fd: fd.u64(), family, v6_only: only }
 }
 
 // A UDP socket bound to `addr`:`port` — what a server of its own needs; port 0 asks the operating
 // system for an unused port, which the datagram reports as `bound_port`.
 pub fn bound_datagram(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Datagram {
     opened := datagram(addr.family())?;
-    mut only := 0;
-    if v6_only == true {
-        only = 1;
-    }
+    only := if v6_only { 1 } else { 0 };
     if addr.family() == 6 {
         set_int_option(opened.fd, IPPROTO_IPV6, IPV6_V6ONLY, only);
     }
@@ -491,7 +419,7 @@ pub fn bound_datagram(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Data
 
 // A UDP socket for `family` (4 or 6).
 pub fn datagram(family: u64) -> io::Error!Datagram {
-    mut fd := open_socket(family, SOCK_DGRAM);
+    fd := open_socket(family, SOCK_DGRAM);
     if fd < 0 {
         return failure(errno_now());
     }
@@ -536,9 +464,7 @@ impl Stream {
             if count == 0 {
                 return out;
             }
-            for i in count {
-                out.push(chunk[i]);
-            }
+            out.append(chunk[0..count]);
         }
     }
 
@@ -562,7 +488,6 @@ impl Stream {
 
     pub fn close(self) {
         host::close(self.fd);
-        return;
     }
 }
 
@@ -624,7 +549,6 @@ impl Listener {
 
     pub fn close(self) {
         host::close(self.fd);
-        return;
     }
 }
 
@@ -672,7 +596,7 @@ impl Datagram {
             }
             if got >= 0 {
                 from := decode(&source) ?? return None;
-                return Some(Packet { count: got.u64(), from: from, port: decode_port(&source) });
+                return Some(Packet { count: got.u64(), from, port: decode_port(&source) });
             }
             errno := errno_now();
             if errno == EINTR {
@@ -688,17 +612,12 @@ impl Datagram {
     // One datagram, or 0 when the wait timed out (or the datagram was empty).
     pub fn recv_from(&self, buffer: &mut u8[], timeout_ms: u64) -> u64 {
         match self.recv_packet(buffer, timeout_ms) {
-            Some(packet) => {
-                return packet.count;
-            },
-            None => {
-                return 0;
-            }
+            Some(packet) => packet.count,
+            None => 0,
         }
     }
 
     pub fn close(self) {
         host::close(self.fd);
-        return;
     }
 }
