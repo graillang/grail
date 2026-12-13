@@ -2215,9 +2215,9 @@ fn source_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64) -> Modu
 }
 // The module set a command resolves to, remembered: `inputs/<key>` holds the compiler's answer to
 // `--print-inputs` with the stamp of every file it named and of every directory resolution looked
-// in (each module root, each named file's directory, the working directory and its `src/`). A
-// directory's time moves when an entry is added or removed, a file's when it is written, so while
-// every stamp holds the compiler would answer the same, and no compiler is started to ask it.
+// in (each module root, each named file's directory, the working directory and its `src/`). When
+// a stamp moves, the note still holds if what resolution reads is unchanged: a file's `module`
+// and `use` lines (resolved_uses_sig), and the names in a directory (resolved_dir_sig).
 fn resolved_key<a, b, d>(store: &a mut Cache, probe: &b u8[][], command: &d u8[][]) -> u8[] {
     if store.root.len() == 0 {
         return u8[];
@@ -2293,6 +2293,33 @@ fn resolved_uses_sig<a, b>(store: &a mut Cache, path: &b [u8]) -> u8[] {
     h := store_hash(buf);
     return h[0..16].copy();
 }
+// The names a directory holds, sorted and digested: what resolution can see of it. An editor that
+// saves by writing a temporary file and renaming it over the source moves the directory's time but
+// not this, and nothing resolution reads has changed.
+fn resolved_dir_sig<a>(dir: &a [u8]) -> u8[] {
+    names := host::list_dir(dir);
+    mut sorted := u8[][];
+    for i in names.len() {
+        name := item(&names, i);
+        if eq(name, ".") || eq(name, "..") {
+            continue;
+        }
+        mut j := sorted.len();
+        sorted.push(name.copy());
+        while (j > 0) && bytes_less(name, sorted[j - 1]) {
+            sorted.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    mut buf := u8[];
+    for i in sorted.len() {
+        cache_decimal(&mut buf, sorted[i].len());
+        buf.push(58);
+        push_bytes(&mut buf, sorted[i]);
+    }
+    h := store_hash(buf);
+    return h[0..16].copy();
+}
 fn resolved_inputs<a, b>(store: &a mut Cache, note: &b [u8]) -> u8[] {
     if (note.len() == 0) || (host::exists(note) == 0) {
         return u8[];
@@ -2336,9 +2363,15 @@ fn resolved_inputs<a, b>(store: &a mut Cache, note: &b [u8]) -> u8[] {
                 }
             }
         } else {
+            mut bar := 2;
+            while (bar < tab) && (row[bar] != 124) {
+                bar += 1;
+            }
             now := dir_stamp(path);
-            if !eq(row[2..tab], now) {
-                return u8[];
+            if !eq(row[2..bar], now) {
+                if (bar >= tab) || (tab - bar - 1 != 16) || !eq(row[bar + 1..tab], resolved_dir_sig(path)) {
+                    return u8[];
+                }
             }
         }
         i = end + 1;
@@ -2376,6 +2409,8 @@ fn resolved_note<a, b, d, e>(store: &a mut Cache, note: &b [u8], command: &d u8[
     for i in dirs.len() {
         push_bytes(&mut body, "D ");
         push_bytes(&mut body, dir_stamp(dirs[i]));
+        body.push(124);
+        push_bytes(&mut body, resolved_dir_sig(dirs[i]));
         body.push(9);
         push_bytes(&mut body, dirs[i]);
         body.push(10);

@@ -53,7 +53,8 @@ The store is `.work/cache/<target>/`, and it is keyed, not timestamped:
 ```
 blob/<digest>      artifact bytes; the file name is the digest of the bytes inside
 fp/<id>            one file at one stamp: its digest, and a source's module, `use`s and `@embed`
-inputs/<key>       a command's resolved module set and the stamps it holds under
+inputs/<key>       a command's resolved module set, and per file and directory the stamp and
+                   what resolution reads (`module`/`use` lines, directory names) it holds under
 map/prog/<key>     the linked image, plus the output path and the link inputs
 map/lnk/<key>      the linked image
 map/mod/<key>      one module run: its object, its interface, its link inputs
