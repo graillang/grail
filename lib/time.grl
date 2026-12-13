@@ -24,7 +24,7 @@ pub fn now() -> Instant {
 // An instant on the monotonic clock's nanosecond scale (host::now_ns), e.g. a deadline a caller
 // computed itself.
 pub fn at_ns(nanos: u64) -> Instant {
-    Instant { nanos: nanos }
+    Instant { nanos }
 }
 
 impl Instant {
@@ -39,25 +39,25 @@ impl Instant {
     // This instant on the millisecond clock (`host::now_ms`), rounded up: a deadline handed to a
     // millisecond wait never ends it before the instant itself.
     pub fn millis(&self) -> u64 {
-        (self.nanos + 999999) / 1000000
+        (self.nanos + 999_999) / NANOS_PER_MS
     }
     // This instant moved `milliseconds` later: a deadline for `thread::sleep_until`.
     pub fn after_ms(&self, milliseconds: u64) -> Instant {
-        Instant { nanos: self.nanos + milliseconds * 1000000 }
+        Instant { nanos: self.nanos + milliseconds * NANOS_PER_MS }
     }
     // Whole milliseconds since this instant was taken; the usual choice for a report.
     pub fn elapsed_ms(&self) -> u64 {
-        self.elapsed_ns() / 1000000
+        self.elapsed_ns() / NANOS_PER_MS
     }
 }
 
 // A duration in nanoseconds, from a millisecond count.
 pub fn nanos_from_ms(milliseconds: u64) -> u64 {
-    milliseconds * 1000000
+    milliseconds * NANOS_PER_MS
 }
 // The whole milliseconds in a nanosecond count.
 pub fn millis_from_nanos(nanoseconds: u64) -> u64 {
-    nanoseconds / 1000000
+    nanoseconds / NANOS_PER_MS
 }
 // Seconds since the Unix epoch, from the wall clock.
 pub fn unix_seconds() -> u64 {
@@ -80,17 +80,17 @@ pub enum WaitError {
 
 // The sleep that a cancellation interrupts by answering, not by ending the task.
 pub fn try_sleep_ms(milliseconds: u64) -> WaitError!() {
-    if host::try_sleep_ms(milliseconds) == 4 {
+    if host::try_sleep_ms(milliseconds) == WAIT_CANCELLED {
         return WaitError::Cancelled;
     }
     return ();
 }
-// The answer of a runtime wait (0 done, 3 timed out, 4 cancelled), for the waits in `sync`.
+// The answer of a runtime wait (0 done, WAIT_TIMED_OUT, WAIT_CANCELLED), for the waits in `sync`.
 pub fn wait_answer(code: u64) -> WaitError!() {
-    if code == 3 {
+    if code == WAIT_TIMED_OUT {
         return WaitError::TimedOut;
     }
-    if code == 4 {
+    if code == WAIT_CANCELLED {
         return WaitError::Cancelled;
     }
     return ();
@@ -118,13 +118,13 @@ pub struct DateTime {
 }
 
 pub fn timestamp(seconds: i64, nanos: u64) -> Timestamp {
-    Timestamp { seconds: seconds, nanos: nanos }
+    Timestamp { seconds, nanos }
 }
 
 // The wall clock now, to the millisecond the runtime reads.
 pub fn now_timestamp() -> Timestamp {
     millis := host::wall_ms();
-    Timestamp { seconds: (millis / 1000).i64(), nanos: (millis % 1000) * 1000000 }
+    Timestamp { seconds: (millis / 1000).i64(), nanos: (millis % 1000) * NANOS_PER_MS }
 }
 
 impl Timestamp {
@@ -132,7 +132,7 @@ impl Timestamp {
     pub fn unix_seconds(&self) -> i64 {
         self.seconds
     }
-    // The whole-second count as a word, so a caller comparing against `host::wall_ms()` needs no cast.
+    // The same as `unix_seconds`.
     pub fn seconds(&self) -> i64 {
         self.seconds
     }
@@ -141,7 +141,7 @@ impl Timestamp {
     }
     // Whole milliseconds since the Unix epoch.
     pub fn unix_millis(&self) -> i64 {
-        self.seconds * 1000 + (self.nanos / 1000000).i64()
+        self.seconds * 1000 + (self.nanos / NANOS_PER_MS).i64()
     }
     // This instant plus a signed number of seconds, for a window such as "an hour from now".
     pub fn plus_seconds(&self, seconds: i64) -> Timestamp {
@@ -186,12 +186,10 @@ impl DateTime {
     }
     // Seconds since the Unix epoch for these calendar fields, reading them as UTC.
     pub fn unix_seconds(&self) -> i64 {
-        days_from_civil(self.year, self.month, self.day)
-            * 86400
-            + self.hour.i64()
-            * 3600
-            + self.minute.i64()
-            * 60
+        days := days_from_civil(self.year, self.month, self.day);
+        (days * SECONDS_PER_DAY)
+            + (self.hour.i64() * 3600)
+            + (self.minute.i64() * 60)
             + self.second.i64()
     }
     pub fn to_timestamp(&self) -> Timestamp {
@@ -209,16 +207,16 @@ fn pad2(value: u64) -> string {
 // The calendar reading of a second count, in UTC (Howard Hinnant's civil-from-days, which needs no
 // table and no loop).
 pub fn date_time_at(seconds: i64, nanos: u64) -> DateTime {
-    mut days := seconds / 86400;
-    mut rest := seconds % 86400;
+    mut days := seconds / SECONDS_PER_DAY;
+    mut rest := seconds % SECONDS_PER_DAY;
     if rest < 0 {
-        days = days - 1;
-        rest = rest + 86400;
+        days -= 1;
+        rest += SECONDS_PER_DAY;
     }
     z := days + 719468;
     mut era := z / 146097;
     if (z < 0) && (z % 146097 != 0) {
-        era = era - 1;
+        era -= 1;
     }
     doe := z - era * 146097;
     yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -231,16 +229,16 @@ pub fn date_time_at(seconds: i64, nanos: u64) -> DateTime {
         month = mp - 9;
     }
     if month < 3 {
-        year = year + 1;
+        year += 1;
     }
     DateTime {
-        year: year,
+        year,
         month: month.u64(),
         day: day.u64(),
         hour: (rest / 3600).u64(),
         minute: ((rest % 3600) / 60).u64(),
         second: (rest % 60).u64(),
-        nanos: nanos,
+        nanos,
     }
 }
 
@@ -249,11 +247,11 @@ pub fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
     mut y := year;
     m := month.i64();
     if m < 3 {
-        y = y - 1;
+        y -= 1;
     }
     mut era := y / 400;
     if (y < 0) && (y % 400 != 0) {
-        era = era - 1;
+        era -= 1;
     }
     yoe := y - era * 400;
     mut shifted := m + 9;
@@ -264,3 +262,9 @@ pub fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
     doe := yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
 }
+
+const NANOS_PER_MS: u64 = 1_000_000;
+const SECONDS_PER_DAY: i64 = 86_400;
+// `host::try_sleep_ms` and the runtime's waits answer 0 when done.
+const WAIT_TIMED_OUT: u64 = 3;
+const WAIT_CANCELLED: u64 = 4;
