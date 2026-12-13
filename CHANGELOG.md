@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Cross-module `str` methods:** a program calling `lib/strings` methods on `str` or `&str` (`"  x ".trim()`, `strip_prefix`) from another module links again. The method's symbol no longer depends on a type number chosen by the compiling run.
+
 - **json:** `Options` fields declare their defaults, so `json::Options { max_depth: 32, .. }` changes one setting.
 
 - **Maps:** a `[K: V]` map's storage (`codes`, `keys`, `values`, `slots`, `base`) and its entry handles' fields are private, so code outside `hashmap` cannot desynchronise the index from the entries. Use the methods (`get`, `insert`, `entry`, `keys`, `key_at`, ...).
