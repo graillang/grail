@@ -99,6 +99,8 @@ borrows that one.
 
 {{example:statics}}
 
+- `NAME := value;` infers a constant’s type. Like `const`, it is private unless explicitly
+  published with `pub` or `pub(crate)`.
 - `static NAME: T = init;` always writes its type. Today a static is *baked*: its initialiser is a
   constant expression or `@f(...)`, it is computed while compiling, and the program carries it as
   read-only data. Nothing runs before `main`, nothing is allocated when it is read, and nothing is

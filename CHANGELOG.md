@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Inferred module constants:** `NAME := value;` is private. Use `pub NAME := value;` to expose it.
+
 - **Record construction:** All omitted fields must be accessible (E6111, E6112). `..` uses only declared defaults, never zero values or implicit `Default` calls.
 
 - **Lock replay:** Format 2 records parsed manifest inputs. Missing, extra or changed graph entries stop builds (E6108); regenerate locks with `grail update`.
