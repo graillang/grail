@@ -9221,7 +9221,16 @@ fn f_host_read_fd(fd: u64, asked: u64) -> u64 {
             if now_only {
                 break;
             }
-            if rt_wait_fd_until(fd, 1, 0) != 0 {
+            why := rt_wait_fd_until(fd, 1, 0);
+            if why == 4 {
+                // Cancelled, not EOF: end the task like any plain long wait (parking.md).
+                if !direct {
+                    rt_free(buf);
+                }
+                rt_drop_seq(out);
+                return rt_wait_cancelled();
+            }
+            if why != 0 {
                 break;
             }
         } else {
@@ -9252,7 +9261,14 @@ fn f_host_write_fd(fd: u64, data: u64) -> u64 {
     while done < length {
         n := rt_io(rt_write_now, fd, packed + done, length - done);
         if n == 0.wrap_sub(11) {
-            if rt_wait_fd_until(fd, 4, 0) != 0 {
+            why := rt_wait_fd_until(fd, 4, 0);
+            if why == 4 {
+                // A short count would read as a closed peer: cancellation ends the task.
+                rt_free(packed);
+                rt_view_free(data);
+                return rt_wait_cancelled();
+            }
+            if why != 0 {
                 break;
             }
         } else {

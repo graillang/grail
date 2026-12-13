@@ -54,7 +54,6 @@ DIAG = {
     "T00": "E6137: GRAIL_TASKS=thread is unsupported; use the green scheduler",
     "S14": "E6138: CancelToken requires a scope-bound lifetime",
     "S13": "E6139: thread-affine value may be live across suspension",
-    "V05": "E6141: cancellable read cannot distinguish cancellation from EOF",
     "B01": "E6142: indirect C call requires an unsafe block",
     "B02": "E6143: unverified C record passing mode",
     "B03": "E6144: unverified C enum representation",
@@ -530,12 +529,18 @@ def T00(c):
 
 def V05(c):
     reader = "fn reader(fd:u64,c:u64)->u64 {return host::read_fd(fd,8).len();}"
+    # Lifted: a writer-closed pipe reads as EOF; a cancelled empty read ends its task (kind 16).
     body = (
         "a:=host::pipe(); b:=host::pipe(); host::close(a[1]); "
         "e:=sc.spawn(a[0],reader); h:=sc.spawn(b[0],reader); host::sleep_ms(50); sc.cancel(); "
-        'println("{} {}", e.join(), h.join()); return 0;'
+        "mut got:=0; match h.try_join() { v: u64 => { got = v; }, f: TaskFailure => { got = 100 + f.kind; }, } "
+        'println("{} {}", e.join(), got); return 0;'
     )
-    c.check("cancel vs EOF", task("u64", body, "task_scope(0,body);", reader), "V05")
+    src = task("u64", body, "task_scope(0,body);", reader)
+    for flags in PROFILES:
+        c.build(src, flags)
+        c.output(f"EOF vs cancellation {flags}", "0 116")
+        c.output(f"EOF vs cancellation, one worker {flags}", "0 116", GRAIL_WORKERS="1")
     c.check("sync", "use host; " + reader + " fn main(){println(reader(0,0));}")
 
 

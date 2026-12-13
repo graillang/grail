@@ -1,4 +1,3 @@
-use task;
 use host;
 // Each reader suspends on its own empty pipe. There are more readers than the worker pool can
 // ever have threads, so the writer only runs if waiting tasks do not occupy workers.
@@ -32,10 +31,9 @@ fn readers<s>(sc: &s Scope<u64>, count: u64) -> u64 {
     assert(w.join() == count * 4);
     return got;
 }
+// A cancelled read ends its task with kind 16; it never returns the empty read that means EOF.
 fn forever(fd: u64, c: u64) -> u64 {
     data := host::read_fd(fd, 8);
-    assert(task::cancelled());
-    host::close(fd);
     return data.len() + 7;
 }
 fn cancelling<s>(sc: &s Scope<u64>, unused: u64) -> u64 {
@@ -43,7 +41,12 @@ fn cancelling<s>(sc: &s Scope<u64>, unused: u64) -> u64 {
     t := sc.spawn(p[0], forever);
     host::sleep_ms(30);
     sc.cancel();
-    r := t.join();
+    mut r := 0;
+    match t.try_join() {
+        n: u64 => { r = n; },
+        f: TaskFailure => { r = f.kind; },
+    }
+    host::close(p[0]);
     host::close(p[1]);
     return r;
 }
@@ -110,7 +113,7 @@ fn commands<s>(sc: &s Scope<u64>, count: u64) -> u64 {
 }
 fn main() {
     assert(task_scope(100, readers) == 400);
-    assert(task_scope(0, cancelling) == 7);
+    assert(task_scope(0, cancelling) == 16);
     start := host::now_ms();
     assert(task_scope(300, napping) == 300);
     elapsed := host::now_ms() - start;

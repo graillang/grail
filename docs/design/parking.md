@@ -99,7 +99,8 @@ What the waiter sees:
 
 - `_until` and `try_` forms answer `R |? time::WaitError` (`Cancelled`, `TimedOut`).
 - A plain LONG wait (`Condition.wait_with`, `Latch.wait`, `Barrier.wait`, `Semaphore.acquire_with`,
-  `Once.get_or_init` while another initialises, `time::sleep_ms`) that is cancelled ends its task
+  `Once.get_or_init` while another initialises, `time::sleep_ms`, and `host::read_fd` or
+  `host::write_fd` waiting for its descriptor) that is cancelled ends its task
   with a failure of kind 16, "the wait was cancelled". `try_join` reports it as a `TaskFailure` with
   that kind; `join` re-raises it; a scope that was itself cancelled does NOT re-raise an abandoned
   child that ended Cancelled - that is what was asked for. (Before this change a cancelled task had
