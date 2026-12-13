@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Bindgen contracts:** `--contracts FILE` generates checked safe wrappers for byte extents, C strings, status codes, owned handles and same-thread drained registrations. Unsupported or mismatched contracts publish no binding.
+
 - **Build cache:** An editor that saves by writing a temporary file and renaming it changes the directory timestamp. The module set is now resolved again only when a directory's list of names or a file's `module`/`use` lines change. A body edit saved this way no longer starts the compiler just to resolve modules.
 
 - **Definition nodes:** `grail check FILE --trace-reads OUT` writes a position-independent key for every declaration. Each key covers its tokens, positive and absent name lookups, applicable `impl` sets and recursive groups. The keys are not used for reuse yet; `tools/node-veto-test.mjs` checks them against compiler output. [Definition nodes](docs/design/edit-receipts.md#definition-nodes).

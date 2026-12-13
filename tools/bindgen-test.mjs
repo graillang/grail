@@ -90,6 +90,39 @@ ok(fixtureRun.status === 0, `fixture_test exited ${fixtureRun.status}: ${fixture
 ok(fixtureOut === '7\n30\n7\n7\n14\n3071\n8\n140\n', `fixture_test printed ${JSON.stringify(fixtureOut)}`);
 ok(readFileSync(join(fixtureDirectory, 'fixture_test.s'), 'utf8').includes('// grail-link: shim.o'), 'the shim is a link input');
 
+// ---- 1b. trusted contracts: generated safe wrappers over a C shim ----
+const contractDirectory = join(work, 'contracts');
+mkdirSync(contractDirectory, { recursive: true });
+const contractBinding = join(contractDirectory, 'contracts.grl');
+const contractBuilt = bindgen(['tests/bindgen/contracts.h', '--contracts', 'tests/bindgen/contracts.txt', '-l', 'shim.o', '-o', contractBinding]);
+ok(contractBuilt.status === 0, `contracts did not generate: ${contractBuilt.stderr}${contractBuilt.stdout}`);
+const contractText = readFileSync(contractBinding, 'utf8');
+ok(contractText.includes('pub fn safe_sum<a>(data: &a [u8]) -> FfiError!i32'), 'an input extent is a byte view');
+ok(contractText.includes('impl Drop for Owned_create'), 'an owned handle is released by Drop');
+ok(contractText.includes('stop_cb(self.raw); drain_cb(self.raw);'), 'a registration unregisters, then drains');
+cc(join(root, 'tests/bindgen/contracts_shim.c'), join(contractDirectory, 'shim.o'), ['-I', join(root, 'tests/bindgen')]);
+for (const file of ['contracts_test.grl', 'contracts_callbacks.grl']) copyFileSync(join(root, 'tests/bindgen', file), join(contractDirectory, file));
+const contractProgram = compileProgram(compiler, [join(contractDirectory, 'contracts_test.grl'), contractBinding, join(contractDirectory, 'contracts_callbacks.grl')],
+  contractDirectory, { target: hostTarget, name: 'contracts_test' });
+const contractRun = execute(contractProgram, [], hostTarget, { cwd: contractDirectory });
+ok(contractRun.status === 0, `contracts_test exited ${contractRun.status}: ${contractRun.stderr}`);
+ok(contractRun.stdout.toString() === '294\n12\n0\n3\ninterior nul refused\n-7\n0\n123\n', `contracts_test printed ${JSON.stringify(contractRun.stdout.toString())}`);
+const badContracts = join(contractDirectory, 'bad.txt');
+for (const [line, why] of [
+  ['sum out nonnull call status', 'direction must match const'],
+  ['fill in nonnull call status', 'a writable buffer cannot be declared input'],
+  ['create owned nonnull drop sum', 'a release function must take the handle and return nothing'],
+  ['listen_cb registered nonnull same_thread unregister stop_cb drain stop_cb', 'drain must be distinct'],
+  ['listen_cb registered nonnull any_thread unregister stop_cb drain drain_cb', 'only same-thread registrations'],
+  ['missing in nonnull call status', 'an unknown function'],
+  ['sum in nonnull call status\nsum in nullable call status', 'a duplicate contract'],
+]) {
+  writeFileSync(badContracts, `${line}\n`);
+  const refused = bindgen(['tests/bindgen/contracts.h', '--contracts', badContracts, '-o', join(contractDirectory, 'bad.grl')]);
+  ok(refused.status !== 0 && /C contract/.test(refused.stdout + refused.stderr), `refuse ${why}`);
+  ok(!existsSync(join(contractDirectory, 'bad.grl')), `no binding is published when ${why}`);
+}
+
 // ---- 2. a real system header: <zlib.h>, if this host has it ----
 const zlibHeader = '/usr/include/zlib.h';
 if (existsSync(zlibHeader)) {

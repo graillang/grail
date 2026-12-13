@@ -4040,6 +4040,183 @@ fn bg_stage<a, b>(path: &a [u8], bytes: &b [u8]) -> u8[] {
     return u8[];
 }
 
+// A contract is trusted input, not Grail code. Match a whole line and its whole C
+// prototype before emitting anything. Every name emitted comes from the header.
+fn bg_contract_fn<a, b>(c: &a mut Ctx, name: &b [u8]) -> u64 {
+    for i in c.fns.len() {
+        if bg_eq(c.fns[i].name, name) {
+            return c.fns[i].ty;
+        }
+    }
+    return 0;
+}
+fn bg_release<a, b>(c: &a mut Ctx, name: &b [u8]) -> bool {
+    ty := bg_contract_fn(&mut c, name);
+    if ty == 0 || c.types[ty].variadic != 0 || c.types[ty].params.len() != 1 {
+        return false;
+    }
+    arg := c.types[ty].params[0];
+    return c.types[c.types[ty].ret].kind == 0 && c.types[arg].kind == 5
+        && c.types[c.types[arg].elem].kind == 0 && c.types[c.types[arg].elem].cconst == 0;
+}
+fn bg_contract_owner<a, b>(c: &a mut Ctx, words: &b u8[][], ty: u64) -> bool {
+    ret := c.types[ty].ret;
+    if c.types[ret].kind != 5 || c.types[c.types[ret].elem].kind != 0 || c.types[c.types[ret].elem].cconst != 0 {
+        return false;
+    }
+    count := c.types[ty].params.len();
+    name := bg_safe(words[0]);
+    mut call := bg_cat(name, "()");
+    mut cleanup := u8[];
+    if words.len() == 5 && bg_eq(words[1], "owned") && bg_eq(words[2], "nonnull") && bg_eq(words[3], "drop") {
+        if count != 0 || !bg_release(&mut c, words[4]) {
+            return false;
+        }
+        cleanup = bg_cat(bg_safe(words[4]), "(self.raw);");
+    } else if words.len() == 8 && bg_eq(words[1], "registered") && bg_eq(words[2], "nonnull")
+        && bg_eq(words[3], "same_thread") && bg_eq(words[4], "unregister") && bg_eq(words[6], "drain") {
+        if count != 1 || !bg_release(&mut c, words[5]) || !bg_release(&mut c, words[7]) {
+            return false;
+        }
+        arg := c.types[ty].params[0];
+        if !bg_eq(bg_spell(&mut c, arg), "cfn(i32) -> i32") || bg_eq(words[5], words[7]) {
+            return false;
+        }
+        // A module-local, checked function, never a borrowed closure or a foreign code
+        // address. The final drain owns reclamation of the C-side registration.
+        callbacks := bg_cat(c.module, "_callbacks");
+        bg_put(&mut c.out, "use ");
+        bg_put(&mut c.out, callbacks);
+        bg_put(&mut c.out, ";\n");
+        trampoline := bg_cat(bg_cat(c.module, "_callback_"), name);
+        bg_put(&mut c.out, "extern \"C\" fn ");
+        bg_put(&mut c.out, trampoline);
+        bg_put(&mut c.out, "(value: i32) -> i32 { return ");
+        bg_put(&mut c.out, callbacks);
+        bg_put(&mut c.out, "::on_");
+        bg_put(&mut c.out, name);
+        bg_put(&mut c.out, "(value); }\n");
+        call = bg_cat(bg_cat(name, "("), bg_cat(trampoline, ")"));
+        cleanup = bg_cat(bg_safe(words[5]), "(self.raw); ");
+        cleanup = bg_cat(cleanup, bg_cat(bg_safe(words[7]), "(self.raw);"));
+    } else {
+        return false;
+    }
+    token := bg_cat("Owned_", name);
+    bg_put(&mut c.out, "pub struct ");
+    bg_put(&mut c.out, token);
+    bg_put(&mut c.out, " { raw: CMutPtr }\nimpl Drop for ");
+    bg_put(&mut c.out, token);
+    bg_put(&mut c.out, " {\n    fn drop(&mut self) { unsafe { ");
+    bg_put(&mut c.out, cleanup);
+    bg_put(&mut c.out, " } }\n}\npub fn safe_");
+    bg_put(&mut c.out, name);
+    bg_put(&mut c.out, "() -> FfiError!");
+    bg_put(&mut c.out, token);
+    bg_put(&mut c.out, " {\n    unsafe {\n        raw := ");
+    bg_put(&mut c.out, call);
+    bg_put(&mut c.out, ";\n        if raw.is_null() { return FfiError::Null; }\n        return ");
+    bg_put(&mut c.out, token);
+    bg_put(&mut c.out, " { raw: raw };\n    }\n}\n");
+    return true;
+}
+fn bg_contract_status<a, b>(c: &a mut Ctx, words: &b u8[][], ty: u64) -> bool {
+    if words.len() != 5 || !bg_eq(words[3], "call") || !bg_eq(words[4], "status") {
+        return false;
+    }
+    ret := c.types[ty].ret;
+    if !bg_eq(bg_spell(&mut c, ret), "i32") || c.types[ret].kind != 1 {
+        return false;
+    }
+    name := bg_safe(words[0]);
+    count := c.types[ty].params.len();
+    if count == 0 { return false; }
+    ptr := c.types[ty].params[0];
+    if c.types[ptr].kind != 5 { return false; }
+    elem := c.types[ptr].elem;
+    nonnull := bg_eq(words[2], "nonnull");
+    if !nonnull && !bg_eq(words[2], "nullable") { return false; }
+    text := bg_eq(words[1], "cstr");
+    input := bg_eq(words[1], "in");
+    output := bg_eq(words[1], "out");
+    mut view := "<a>(data: &a [u8]) -> FfiError!i32".copy();
+    mut prefix := u8[];
+    mut args := u8[];
+    if text {
+        if !nonnull || count != 1 || !bg_eq(bg_spell(&mut c, ptr), "CStr") { return false; }
+        bg_put(&mut prefix, "    mut bytes := u8[];\n    for i in data.len() {\n");
+        bg_put(&mut prefix, "        if data[i] == 0 { return FfiError::Nul; }\n        bytes.push(data[i]);\n    }\n    bytes.push(0);\n");
+        args = "bytes.cstr()".copy();
+    } else {
+        if count != 2 || (!input && !output && !bg_eq(words[1], "inout")) { return false; }
+        extent := c.types[ty].params[1];
+        if !bg_eq(bg_spell(&mut c, extent), "u64") || c.types[extent].kind != 1 { return false; }
+        if c.types[elem].kind != 1 || c.types[elem].bits != 8 || c.types[elem].ch != 0 || c.types[elem].signed != 0 { return false; }
+        if (c.types[elem].cconst != 0) != input { return false; }
+        if output {
+            view = "(n: u64) -> FfiError!u8[]".copy();
+        } else {
+            if !input { view = "<a>(data: &a mut [u8]) -> FfiError!i32".copy(); }
+            bg_put(&mut prefix, "    n := data.len();\n");
+        }
+        if nonnull { bg_put(&mut prefix, "    if n == 0 { return FfiError::Empty; }\n"); }
+        if output { bg_put(&mut prefix, "    mut data := u8[];\n    for i in n { data.push(0); }\n"); }
+        if input { args = "data.cptr(), n".copy(); } else { args = "data.cptr_mut(), n".copy(); }
+    }
+    bg_put(&mut c.out, "pub fn safe_");
+    bg_put(&mut c.out, name);
+    bg_put(&mut c.out, view);
+    bg_put(&mut c.out, " {\n");
+    bg_put(&mut c.out, prefix);
+    bg_put(&mut c.out, "    unsafe {\n        code := ");
+    bg_put(&mut c.out, name);
+    bg_put(&mut c.out, "(");
+    bg_put(&mut c.out, args);
+    bg_put(&mut c.out, ");\n        if code < 0 { return FfiError::Status(code); }\n");
+    if output { bg_put(&mut c.out, "        return data;\n"); } else { bg_put(&mut c.out, "        return code;\n"); }
+    bg_put(&mut c.out, "    }\n}\n");
+    return true;
+}
+fn bg_contracts<a, b>(c: &a mut Ctx, path: &b [u8]) {
+    text := host::read_file(path);
+    file := bg_file_id(&mut c, path);
+    bg_put(&mut c.out, "\n// Generated from trusted C contracts.\npub enum FfiError { Null, Empty, Nul, Status(i32) }\n");
+    mut seen := u64[];
+    mut line := 1;
+    mut i := 0;
+    while i < text.len() {
+        mut words := u8[][];
+        while i < text.len() && text[i] != 10 {
+            if bg_space(text[i].u64()) { i += 1; continue; }
+            if text[i] == 35 {
+                while i < text.len() && text[i] != 10 { i += 1; }
+                break;
+            }
+            first := i;
+            while i < text.len() && !bg_space(text[i].u64()) { i += 1; }
+            words.push(bg_slice(text, first, i));
+        }
+        if words.len() != 0 {
+            ty := bg_contract_fn(&mut c, words[0]);
+            for j in seen.len() {
+                if seen[j] == ty {
+                    bg_refuse(&mut c, file, line, "duplicate C contract");
+                    return;
+                }
+            }
+            seen.push(ty);
+            invalid := ty == 0 || c.types[ty].variadic != 0;
+            if invalid || (!bg_contract_status(&mut c, &words, ty) && !bg_contract_owner(&mut c, &words, ty)) {
+                bg_refuse(&mut c, file, line, "unsupported C contract or incompatible prototype");
+                return;
+            }
+        }
+        line += 1;
+        i += 1;
+    }
+    if seen.len() == 0 { bg_refuse(&mut c, file, 0, "missing or empty contracts file"); }
+}
+
 fn bg_usage() -> u64 {
     host::print("usage: grail bindgen HEADER.h -o OUT.grl [-I DIR]... [-isystem DIR]... [-l LIB]... [-M lp64|llp64] [--strict] [--print]\n");
     host::print("  writes Grail extern \"C\" declarations, C-layout structs and constants for a C header\n");
@@ -4049,6 +4226,7 @@ fn bg_usage() -> u64 {
     host::print("  -D NAME[=VALUE] define a macro before reading the header\n");
     host::print("  --module NAME   the `module NAME;` the output declares (default: the -o file name)\n");
     host::print("  -M lp64|llp64   `long` is 64 bits (Unix, default) or 32 bits (Win64)\n");
+    host::print("  --contracts FILE   generate wrappers from trusted contracts\n");
     host::print("  --cc PATH       verify with this target C compiler (default: cc)\n");
     host::print("  --strict        refuse file-scope variables and function-like macros instead of noting them\n");
     host::print("  --print         write the binding to stdout instead of -o\n");
@@ -4057,6 +4235,7 @@ fn bg_usage() -> u64 {
 }
 pub fn run<a>(args: &a u8[][]) -> u64 {
     mut c := bg_new_ctx();
+    mut contracts := u8[];
     mut cc := "cc".copy();
     mut header := u8[];
     mut out_path := u8[];
@@ -4103,6 +4282,9 @@ pub fn run<a>(args: &a u8[][]) -> u64 {
         } else if bg_eq(a, "--module") && (i + 1 < args.len()) {
             i += 1;
             module_name = bg_arg(&args, i);
+        } else if bg_eq(a, "--contracts") && (i + 1 < args.len()) {
+            i += 1;
+            contracts = bg_arg(&args, i);
         } else if bg_eq(a, "--cc") && (i + 1 < args.len()) {
             i += 1;
             cc = bg_arg(&args, i);
@@ -4230,6 +4412,9 @@ pub fn run<a>(args: &a u8[][]) -> u64 {
     c.module = module_name.copy();
     bg_emit_all(&mut c, header);
     bg_checks(&mut c);
+    if contracts.len() != 0 && c.failed == 0 {
+        bg_contracts(&mut c, contracts);
+    }
     if c.failed != 0 {
         host::print(c.diag);
         return 1;

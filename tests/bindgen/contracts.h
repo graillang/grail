@@ -1,0 +1,10 @@
+int sum(const unsigned char *, unsigned long);
+int scrub(unsigned char *, unsigned long);
+int fill(unsigned char *, unsigned long);
+int length(const char *);
+void *create(void);
+void destroy(void *);
+void *listen_cb(int (*)(int));
+void stop_cb(void *);
+void drain_cb(void *);
+int events(void);

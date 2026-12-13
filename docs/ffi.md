@@ -804,6 +804,7 @@ $ grail bindgen /usr/include/zlib.h -o src/zlib.grl
 | `-o OUT.grl` | output file; `--print` writes to stdout instead |
 | `-I DIR`, `-isystem DIR` | `#include` search path, in that order before the defaults |
 | `-D NAME[=VALUE]` | define a macro before reading the header |
+| `--contracts FILE` | generate safe wrappers from trusted contract lines (see below) |
 | `--cc PATH` | target GCC/Clang driver (default `cc`); must match the requested data model |
 | `-l LIB` | attach `lib "LIB"` to each function; repeat for multiple inputs |
 | `-M lp64\|llp64` | `long` is 64 bits (Unix, the default) or 32 (Win64) |
@@ -878,6 +879,30 @@ real `<zlib.h>` is imported and used to call a C `crc32`, whose value (`0xCBF439
 `"123456789"`) proves the generated pointer and length types; and each refusal above is asserted to
 name its construct and file:line. The corpus case `cimp-fixture-layout` runs the generated binding
 on every target.
+
+### Safe wrappers from contracts
+
+`--contracts FILE` adds safe wrappers to a verified binding. The file is trusted: each line states
+what the C function does, which the header cannot say. Bindgen generates a wrapper only when the
+line matches the C prototype exactly, and the normal checker checks that wrapper again. Anything
+else, including a duplicate line or an unknown function, is refused and no binding is written.
+
+| Contract line | C shape | Generated function |
+| --- | --- | --- |
+| `f in nonnull\|nullable call status` | `int f(const unsigned char *, unsigned long)` | `safe_f(&[u8]) -> FfiError!i32` |
+| `f inout nonnull\|nullable call status` | `int f(unsigned char *, unsigned long)` | `safe_f(&mut [u8]) -> FfiError!i32` |
+| `f out nonnull\|nullable call status` | `int f(unsigned char *, unsigned long)` | `safe_f(n) -> FfiError!u8[]` (zeroed first) |
+| `f cstr nonnull call status` | `int f(const char *)` | `safe_f(&[u8]) -> FfiError!i32`; interior NUL is `Nul` |
+| `f owned nonnull drop g` | `void *f(void)`, `void g(void *)` | `safe_f() -> FfiError!Owned_f`; drop calls `g` |
+| `f registered nonnull same_thread unregister u drain d` | `void *f(int (*)(int))`, `void u(void *)`, `void d(void *)` | `safe_f() -> FfiError!Owned_f` |
+
+The pointer is borrowed only for the call. A negative status is `FfiError::Status(code)`, a null
+handle is `Null`, and an empty `nonnull` extent is `Empty`. A registration calls the checked
+function `on_f` in the companion module `<module>_callbacks`; it is never a borrowed closure or a
+foreign address. Dropping the token calls `u`, then `d`. The contract is that `d` waits for any
+running callback and that none starts afterwards. The token holds a raw pointer, so it is thread-affine and drops on the registering
+thread. Registrations from other threads, other callback
+shapes and every other lifetime are refused, so those functions remain raw and `unsafe`.
 
 ## Limits
 
