@@ -227,7 +227,12 @@ The library also provides `[K: V]` maps (keyed SipHash, user key types via the `
 `Equal` interfaces, imported with `use hash::Hash;` and `use hash::Equal;`) and a sharded `concurrent_map::Map` usable from many threads at once.
 
 A task can continue on a different worker after a wait or yield. The compiler rejects a
-thread-affine handle live across suspension (E6139), including through a call to a helper.
+thread-affine handle live across suspension (E6139), including through a call to a helper, inside
+a record, vector or option, and through a generic function. The check covers foreign handles, the
+values that are bound to one OS thread. Other values that are not `Send` - an `rc::Rc`, a raw
+pointer, a `dyn` or closure value whose type states no `Send` - are not checked across a
+suspension: none of them can reach a value another task or thread holds, so they move with their
+task, but a raw pointer to thread-bound C state is yours to keep off a suspension.
 `@no_suspend` checks that a function never suspends. `@no_block` alone does not imply this:
 `host::yield_now()` is a suspension without blocking a worker.
 
