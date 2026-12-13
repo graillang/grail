@@ -192,20 +192,10 @@ carries no width. Ordering and equality compare the 32-bit units, which order ex
 the same values occupy in a word vector.
 
 References. Every element stays borrowable (`&mut v[i]`, `for x in &mut v`, a `&mut` to a narrow
-field of an `extern "C"` record, and a byte of `u8[]`). A reference to a sub-word type (`f32`, `i32`,
-`u32`, `i16`, `u16`, `i8`, `u8`) is a pointer whose top bit (63) says how its target is stored:
-
-- clear: a word slot (a local, a Grail record field, a map value), read and written as 8 bytes, as
-  every reference was before;
-- set: narrow storage (a 4-byte element, a byte, a narrow C field), at the pointer with the bit
-  cleared, read and written with the type's width and encoding.
-
-User-space addresses have bit 63 clear on every supported target (Linux, Windows and macOS on
-x86-64, AArch64 and RISC-V 64), whatever their alignment (a byte's address may be odd, so the low
-bit is not free), and Grail never exposes a reference's address, so the bit is free. Only the three narrow places produce tagged references; every other reference is
-untagged, exactly as before. Reading or writing through a sub-word reference tests the bit (a shift,
-a `test` and a branch, which LLVM removes wherever the origin is visible). References to word types
-are never tagged and their accesses are unchanged.
+field of an `extern "C"` record, and a byte of `u8[]`). References are plain addresses. The referent’s type determines the access width, not its
+origin. A local may occupy a whole stack word but only the low bytes of a narrow integer
+are significant. Reading it as a word must restore the sign extension. This also lets a
+raw pointer made from a byte, vector element or C field address the storage directly.
 
 In the LLVM lowering a narrow load is `load float` + `fpext`, and a store is `fptrunc` + `store float`.
 LLVM then narrows `fptrunc(fmul(fpext a, fpext b))` to `fmul float` and vectorises 4-byte lanes.
@@ -467,7 +457,7 @@ is reachable by further work inside `llvm.grl` alone, which is what this stage s
 
 Eliding the address-overflow check (`addq %rsi,%off; jb`) or the descriptor-validity check
 (`cmpq $-8`) by pattern-matching the access idiom was considered and dropped: it is sound under the
-same axiom as the tagged references of stage 2a, but recognising the idiom needs per-value
+same axiom as the narrow references of stage 2a, but recognising the idiom needs per-value
 provenance ("this is the `data` field of a descriptor whose `len` bounding this index"), and a
 change that elides a check it should have kept violates the bit-identical requirement. It is a
 front-end job, for the same reason as F1.

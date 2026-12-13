@@ -25,13 +25,22 @@ fn main() {
 
 | operation | what it is |
 | --- | --- |
-| `(&x).ptr()` / `(&mut x).mut_ptr()` | `*T` / `*mut T`: the address of the slot holding the value |
+| `(&x).ptr()` / `(&mut x).mut_ptr()` | `*T` / `*mut T`: the address of `x` (a record's own bytes) |
 | `alloc(T, n)` | `*mut T` over `n` zeroed elements; `p.free()` releases it |
 | `p.addr()` / `a.mut_ptr<T>()` | the address as a `u64`, and a `*mut T` at one |
-| `p.add(n)` / `p.sub(n)` | step by the element width: the natural width of a sized integer, f32 and f64, one word for everything else |
+| `p.add(n)` / `p.sub(n)` | step by the element width: the natural width of a sized integer, f32 and f64, a record's layout size, one word for everything else |
 | `p.*` / `p.* = v` | load and store at that width; storing needs `*mut T`, and `p.* += v` (any `op=`) is both |
 | `p.read()` / `p.write(v)` | the same load and store, spelled as methods |
 | `p.is_null()` / `p.cast(U)` | the null pointer, and the same address as `*U` |
+
+A raw pointer is the untagged address of its referent. A narrow load or store uses the
+pointee’s width even when the local lives in a full word. A pointer to a record points
+to its bytes, not a box: `p.add(1)` advances by the record’s layout size, and `p.read()`
+never frees the source storage.
+
+The low-level storage libraries separately use `slot_read`, `slot_write`, `slot_ref`, and
+`slot_mut` for a single **word** holding a value, boxing larger values. Do not use these
+on a pointer to inline storage or mix the two representations.
 
 `p.*` is `p.read()` and `p.* = v` is `p.write(v)`; `p.add(1).*` is `(p.add(1)).*`, as for references, and
 `pp.*.*` reads through a pointer to a pointer. Reading an owned value duplicates ownership and writing

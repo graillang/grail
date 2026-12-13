@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Plain references (S17):** references and raw pointers are untagged addresses. Narrow storage is read at the referent's width, signed narrow locals stay sign-extended, record pointers address the record's bytes and step by its size, and `p.read()` no longer frees inline storage. Libraries that keep one value per word use `slot_read`/`slot_write`/`slot_ref`/`slot_mut`.
+
 - **C library exports:** `--shared` and `--staticlib` export only `pub extern "C" as "name_vN"` definitions. Private callbacks and unversioned C definitions stay local, and duplicate C definitions are errors.
 
 - **Bindgen contracts:** `--contracts FILE` generates checked safe wrappers for byte extents, C strings, status codes, owned handles and same-thread drained registrations. Unsupported or mismatched contracts publish no binding.

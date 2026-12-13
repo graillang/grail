@@ -90,7 +90,7 @@ impl<R> Drop for Thread<R> {
             if !self.result.is_null() {
                 rec := self.result.addr() - 80;
                 if host::thread_wait(rec) == 0 {
-                    v := self.result.read();
+                    v := self.result.slot_read();
                     v.drop();
                 } else {
                     failure := host::thread_failure(rec);
@@ -120,7 +120,7 @@ pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Send, Owned>((&Ctx)) -> R) -
         unsafe {
             // A detached thread has nobody to hand its result to: it is dropped here.
             if host::thread_keep(me) != 0 {
-                (me + 80).mut_ptr<R>().write(r);
+                (me + 80).mut_ptr<R>().slot_write(r);
             }
         }
     });
@@ -212,7 +212,7 @@ impl<R: Send + Owned> Thread<R> {
             if host::thread_wait(rec) != 0 {
                 host::thread_refail(rec);
             }
-            r := result.read();
+            r := result.slot_read();
             host::thread_release(rec);
             return r;
         }
@@ -230,7 +230,7 @@ impl<R: Send + Owned> Thread<R> {
                 host::thread_release(rec);
                 return failure;
             }
-            r := result.read();
+            r := result.slot_read();
             host::thread_release(rec);
             return r;
         }
@@ -316,7 +316,7 @@ pub fn local<T: Owned>(make: fn() -> T) -> Local<T> {
 fn drop_local<T>(cell: u64, unused: u64) -> u64 {
     unsafe {
         p := cell.mut_ptr<T>();
-        v := p.read();
+        v := p.slot_read();
         v.drop();
         p.free();
     }
@@ -333,7 +333,7 @@ impl<T> Local<T> {
             pair := host::thread_local(self.key).mut_ptr<u64>();
             if pair.read() == 0 {
                 cell := alloc(u64, 1).cast(T);
-                cell.write((self.make)());
+                cell.slot_write((self.make)());
                 dropper := drop_local<T>;
                 pair.add(1).write((&dropper).ptr().cast(u64).read());
                 pair.write(cell.addr());
@@ -345,7 +345,7 @@ impl<T> Local<T> {
 // The thread's value, borrowed for as long as the `Ctx` that proves which thread this is.
 fn local_value<a, T>(ctx: &a mut Ctx, cell: *mut T) -> &a mut T {
     unsafe {
-        return cell.as_mut();
+        return cell.slot_mut();
     }
 }
 
@@ -394,7 +394,7 @@ impl<s, U> Drop for ScopedThread<s, U> {
             unsafe {
                 if host::thread_wait(rec) == 0 {
                     // Joined by its drop: the result goes; a failure stays for the scope to raise.
-                    v := (rec + 80).mut_ptr<U>().read();
+                    v := (rec + 80).mut_ptr<U>().slot_read();
                     v.drop();
                     mark_taken(rec);
                 }
@@ -413,7 +413,7 @@ impl<s> Threads<s> {
                 unsafe {
                     // A scoped thread is never detached: the result always waits for its handle.
                     host::thread_keep(me);
-                    (me + 80).mut_ptr<U>().write(r);
+                    (me + 80).mut_ptr<U>().slot_write(r);
                 }
             });
             why := host::thread_start(rec);
@@ -473,6 +473,6 @@ fn join_scoped<s, U>(h: ScopedThread<s, U>) -> U {
         if host::thread_wait(rec) != 0 {
             host::thread_reraise(rec);
         }
-        return (rec + 80).mut_ptr<U>().read();
+        return (rec + 80).mut_ptr<U>().slot_read();
     }
 }

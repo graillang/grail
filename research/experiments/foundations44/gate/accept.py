@@ -44,7 +44,6 @@ DIAG = {
     "S07": "E6121: borrow is still used by implicit destruction",
     "S08": "E6122: callable cleanup may violate the declared effect bound",
     "S10": "E6123: shared slice elements must be shareable",
-    "S17": "E6124: raw conversion requires untagged storage",
     "S18": "E6125: raw pointer conflicts with its source borrow",
     "S19": "E6126: raw write value does not match the pointee type",
     "S11": "E6127: scoped thread state is private",
@@ -558,7 +557,9 @@ def S16(c):
 
 def S17(c):
     src = fixture("memory").NARROW
-    c.check("tagged", src, "S17")
+    for flags in [(), ("--release",)]:
+        c.build(src, flags)
+        c.output("plain address", "42 42")
     c.check("regular", src.replace(".ptr()", ""))
 
 

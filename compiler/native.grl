@@ -729,9 +729,6 @@ struct C {
     interior: u64[],
     // 1 + the frame slot holding the hidden result address (needs_dest), or 0.
     result_dest: u64,
-    // Slots holding the address of a field's word in a Grail record: a plain, untagged word address,
-    // so a sub-word value there (an f32, a u8) is read and written as the word it is stored as.
-    word_refs: u64[],
     // Slots holding frame words that only one value refers to, fresh from a constructor (a
     // temporary): moving such a value takes its words over instead of copying them.
     temps: u64[],
@@ -26051,7 +26048,6 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         caddr: u64[],
         interior: u64[],
         result_dest: s.result_dest,
-        word_refs: u64[],
         temps: u64[],
         box_thunks: copy_numbers(&s.box_thunks),
         zip_adapters: copy_numbers(&s.zip_adapters),
@@ -28475,7 +28471,6 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     c.caddr = u64[];
     c.interior = u64[];
     c.boxed = u64[];
-    c.word_refs = u64[];
     c.temps = u64[];
         c.lent_frames = u64[];
     // A function with refined parameters is two: the body, `<name>.proved`, which a proved call
@@ -41822,11 +41817,6 @@ fn field_path<a>(c: &a mut C, id: u64, lty: u64, address: u64) -> Val {
             } else {
                 n = field_load(&mut c, b, base.ty, k, last);
             }
-            if last && subword(&mut c, fty) && (narrow_width(&mut c, base_type(&mut c, fty)) == 8) {
-                // A sub-word value held in a word field (a bool, a char): the address is untagged
-                // and the field is the word. A narrow field's address is in c.caddr (field_load).
-                c.word_refs.push(n);
-            }
         }
         if last {
             // 2 is a `&mut` of the field, 3 the place an assignment writes (assign_field_path).
@@ -52879,9 +52869,6 @@ fn adopt_value<a>(c: &a mut C, initial: Val, start: u64, end: u64, expected: u64
                     o(&mut c, "movq %rax,");
                     stack_slot(&mut c, v.t);
                     c.out.push(10);
-                    if !framed(&mut c, want) && subword(&mut c, want) {
-                        c.word_refs.push(v.t);
-                    }
                     return val(v.t, expected);
                 }
             }
@@ -54005,7 +53992,6 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
     // aside with them.
     saved_interior := c.interior.replace(u64[]);
     saved_boxed := c.boxed.replace(u64[]);
-    saved_word_refs := c.word_refs.replace(u64[]);
     saved_temps := c.temps.replace(u64[]);
     saved_lent_frames := c.lent_frames.replace(u64[]);
     saved_scope := c.scope_end.replace(end);
@@ -54087,7 +54073,6 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
     c.next = saved_next;
     c.interior = saved_interior;
     c.boxed = saved_boxed;
-    c.word_refs = saved_word_refs;
     c.temps = saved_temps;
     c.lent_frames = saved_lent_frames;
     c.scope_end = saved_scope;
@@ -55167,7 +55152,6 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
         c.next = 0;
         c.interior = u64[];
         c.boxed = u64[];
-        c.word_refs = u64[];
         c.temps = u64[];
         c.lent_frames = u64[];
         // Facts made in the body (a frame record, a DynPair) are about the body's own frame, under
@@ -55565,9 +55549,6 @@ fn box_borrow<a>(c: &a mut C, value: Val, write: u64) -> Val {
         slot = save(&mut c);
     } else {
         slot = word_reference(&mut c, bx.t, inner);
-    }
-    if !framed(&mut c, inner) && subword(&mut c, inner) {
-        c.word_refs.push(slot);
     }
     rty := reference_type(&mut c, inner, write);
     target := member_place(&mut c, root, 0, inner);
@@ -56901,10 +56882,6 @@ fn method_receiver<a>(c: &a mut C, input: u64, inty: u64, xty: u64, formal: u64)
                 }
                 holder := held_record(&mut c, b);
                 n := field_reference(&mut c, b, holder, field);
-                // A narrow field's reference is tagged exactly as `&a.b` is, so the callee reads
-                // and writes it at the field's width (see ref_load): untagged, `self.a.clone()`
-                // on a struct's f32 field loaded eight bytes and picked up the field after it.
-                tag_narrow_borrow(&mut c, n);
                 root := place_of(&mut c, b);
                 target := member_place(&mut c, root, field, xty);
                 authority := authority_of(&mut c, b);
@@ -57385,7 +57362,15 @@ fn char_method<a>(n: &a [u8]) -> bool {
 }
 // `*T` is one word: the natural width of a sized integer, 4 and 8 for f32 and f64, and one word for
 // everything else, because a record, vector or string value is a pointer to its own storage.
-fn ptr_stride<a>(c: &a mut C, ty: u64) -> u64 {
+fn ptr_stride<a>(c: &a mut C, alias: u64) -> u64 {
+    if direct(&mut c, alias) {
+        bytes := record_bytes(&mut c, alias);
+        if bytes == 0 {
+            return 1;
+        }
+        return bytes;
+    }
+    ty := repr_ty(&mut c, base_type(&mut c, alias));
     k := ty_kind(&mut c, ty);
     if k == 18 {
         return ty_arg(&mut c, ty) / 8;
@@ -57473,6 +57458,36 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
         slot := save(&mut c);
         return derived_pointer(&mut c, word, slot, pty);
     }
+    // A one-word holder is not a pointer to a record's fields: only these explicit
+    // slot operations may box a frame value and take it out of its box again.
+    if same(name, "slot_read") {
+        expect(&mut c, ")");
+        get(&mut c, address, "%rax");
+        o(&mut c, "movq (%rax),%rax\n");
+        slot := save(&mut c);
+        if framed(&mut c, pointee) {
+            unbox_into_frame(&mut c, slot, pointee);
+        }
+        own(&mut c, slot, pointee);
+        release_temporary(&mut c, word);
+        return val(slot, pointee);
+    }
+    if same(name, "slot_write") {
+        pointer_writable(&mut c, mode);
+        v := pointer_operand(&mut c, pointee, true);
+        expect(&mut c, ")");
+        pv_raw_store(&mut c);
+        mut data := v.t;
+        if framed(&mut c, pointee) {
+            data = frame_box(&mut c, data, pointee);
+        }
+        get(&mut c, address, "%rcx");
+        get(&mut c, data, "%rax");
+        o(&mut c, "movq %rax,(%rcx)\n");
+        move_out(&mut c, val(v.t, v.ty));
+        release_temporary(&mut c, word);
+        return val(imm(&mut c, 0), intern(&mut c, 2, 0));
+    }
     if same(name, "read") {
         expect(&mut c, ")");
         v := pointer_read(&mut c, address, pointee);
@@ -57521,9 +57536,10 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
             return val(imm(&mut c, 0), intern(&mut c, 2, 0));
         }
     }
-    if inline_ref || same(name, "as_ref") || same(name, "as_mut") {
+    slot_ref := same(name, "slot_ref") || same(name, "slot_mut");
+    if inline_ref || slot_ref || same(name, "as_ref") || same(name, "as_mut") {
         expect(&mut c, ")");
-        write := (same(name, "as_mut") || same(name, "plain_mut")).u64();
+        write := (same(name, "as_mut") || same(name, "slot_mut") || same(name, "plain_mut")).u64();
         if (write != 0) && (mode == 0) {
             fail(&mut c, "as_mut needs a *mut T; a *T only reads");
         }
@@ -57568,7 +57584,7 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
         // The pointer addresses the word that holds the pointee; a reference to a record is that
         // word's content.
         mut reference := address;
-        if !inline_ref {
+        if slot_ref {
             reference = word_reference(&mut c, address, pointee);
         }
         c
@@ -57675,74 +57691,40 @@ fn pointer_deref<a>(c: &a mut C, p: Val) -> Val {
     release_temporary(&mut c, p.t);
     return v;
 }
-// `p.read()`: the pointee loaded at its natural width, the same instruction raw_load and friends
-// emit for the intrinsic of that width. A float pointee is refused rather than reinterpreted.
+// Inline reads copy exactly the layout size: the last word may be partial.
 fn ptr_load<a>(c: &a mut C, address: u64, pointee: u64) -> u64 {
-    if framed(&mut c, pointee) {
-        // A raw pointer's storage is one word (ptr_width), and a framed value is not one: the word
-        // holds a box of it (ptr_store). Reading takes the value out: a copy in this frame, and the
-        // box is freed - `read` hands ownership over, so the word is not read as this value again.
-        get(&mut c, address, "%rax");
-        o(&mut c, "movq (%rax),%rax\n");
-        slot := save(&mut c);
-        unbox_into_frame(&mut c, slot, pointee);
-        return slot;
+    if direct(&mut c, pointee) {
+        bytes := record_bytes(&mut c, pointee);
+        count := imm(&mut c, bytes);
+        if !framed(&mut c, pointee) && !is_array(&mut c, pointee) {
+            return invoke(&mut c, "rt_flat_box", two(address, count));
+        }
+        dst := frame_alloc_fresh(&mut c, (bytes + 7) / 8, pointee);
+        invoke(&mut c, "rt_copy_bytes", three(dst, address, count));
+        return dst;
     }
-    width := ptr_width(&mut c, pointee);
+    if subword(&mut c, pointee) {
+        return caddr_load(&mut c, address, pointee);
+    }
     get(&mut c, address, "%rax");
-    if width == 8 {
-        o(&mut c, "movq (%rax),%rax\n");
-    }
-    if width == 4 {
-        o(&mut c, "movl (%rax),%eax\n");
-    }
-    if width == 2 {
-        o(&mut c, "movzwl (%rax),%eax\n");
-    }
-    if width == 1 {
-        o(&mut c, "movzbq (%rax),%rax\n");
-    }
+    o(&mut c, "movq (%rax),%rax\n");
     return save(&mut c);
 }
-// `p.write(v)`: the pointee stored at its natural width, with no drop of what was there - the same
-// contract as Rust's `ptr::write`.
+// A write transfers ownership without dropping an old value.
 fn ptr_store<a>(c: &a mut C, address: u64, v: u64, pointee: u64) {
-    width := ptr_width(&mut c, pointee);
-    mut value := v;
-    if framed(&mut c, pointee) {
-        value = frame_box(&mut c, v, pointee);
+    if subword(&mut c, pointee) {
+        caddr_store(&mut c, address, pointee, v);
+        return;
     }
+    if direct(&mut c, pointee) {
+        copy_into(&mut c, address, v, pointee);
+        return;
+    }
+    value := v;
     get(&mut c, address, "%rcx");
     get(&mut c, value, "%rax");
-    if width == 8 {
-        o(&mut c, "movq %rax,(%rcx)\n");
-    }
-    if width == 4 {
-        o(&mut c, "movl %eax,(%rcx)\n");
-    }
-    if width == 2 {
-        o(&mut c, "movw %ax,(%rcx)\n");
-    }
-    if width == 1 {
-        o(&mut c, "movb %al,(%rcx)\n");
-    }
+    o(&mut c, "movq %rax,(%rcx)\n");
     return;
-}
-// The width a raw pointer steps and loads by: the natural width of a sized integer and of f32/f64,
-// one word for everything else (a record, vector or string value is a pointer to its storage).
-fn ptr_width<a>(c: &a mut C, pointee: u64) -> u64 {
-    k := ty_kind(&mut c, pointee);
-    if k == 21 {
-        fail(&mut c, "read and write do not reinterpret a float pointee yet; use an f64[] view");
-    }
-    if k == 18 {
-        bits := ty_arg(&mut c, pointee) / 8;
-        if bits == 8 {
-            return 8;
-        }
-        return bits;
-    }
-    return 8;
 }
 // The names scalar_method answers on an integer, bool, float or char receiver.
 fn scalar_postfix_name<a>(name: &a [u8]) -> bool {
@@ -58124,11 +58106,6 @@ fn place_replace<a>(c: &a mut C, input: u64, inty: u64, xty: u64) -> Val {
                 fail(&mut c, "`x.replace(v)` writes a place: call it on a variable, a field or a `&mut` reference");
             }
         }
-    }
-    // A narrow element's address (`v[i]` of an `i32[]`, read as a `&mut` for this call) is 4-byte
-    // storage: it is tagged, as `&mut v[i]` is, so the exchange reads and writes it at its width.
-    if ty_kind(&mut c, inty) == 7 {
-        tag_narrow_borrow(&mut c, input);
     }
     a := method_receiver(&mut c, input, inty, xty, reference_type(&mut c, xty, 1));
     if c.raw == 0 {
@@ -59243,7 +59220,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             return out;
         }
         if insist {
-            slot := apply(&mut c, "rt_pop", one(xt));
+            slot := signed_word(&mut c, apply(&mut c, "rt_pop", one(xt)), ty);
             own(&mut c, slot, ty);
             result := place_of(&mut c, slot);
             return_bonds(&mut c, root, result, 1);
@@ -59251,7 +59228,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             return val(slot, ty);
         }
         had := apply(&mut c, "rt_len", one(xt));
-        word := apply(&mut c, "rt_pop_quiet", one(xt));
+        word := signed_word(&mut c, apply(&mut c, "rt_pop_quiet", one(xt)), ty);
         out := pop_option(&mut c, had, word, ty);
         result := place_of(&mut c, out.t);
         return_bonds(&mut c, root, result, 1);
@@ -59820,34 +59797,7 @@ fn reference_borrow<a>(c: &a mut C, write: u64, expected: u64) -> Val {
     if stop != c.pos {
         v = chain_walk_mode(&mut c, v, stop, write);
     }
-    tag_narrow_borrow(&mut c, v.t);
     return v;
-}
-// Borrowing narrow storage (an element of f32[]/u32[]/i32[], a byte, a narrow C-record field):
-// the reference is the address with its top bit set, so reads and writes through it use the
-// referent's width (see `ref_load`). Word storage is never tagged.
-fn tag_narrow_borrow<a>(c: &a mut C, slot: u64) {
-    narrow := caddr_ty(&mut c, slot);
-    if (c.raw != 0) || (narrow == 0) {
-        return;
-    }
-    // A record or an array is reached by its address: a reference to one is never tagged.
-    if (is_c_record(&mut c, narrow) != 0) || is_array(&mut c, narrow) {
-        return;
-    }
-    get(&mut c, slot, "%rax");
-    o(&mut c, "movq $1,%rcx\nshlq $63,%rcx\norq %rcx,%rax\nmovq %rax,");
-    stack_slot(&mut c, slot);
-    c.out.push(10);
-    // The slot now holds a tagged reference; it is no longer a bare narrow address.
-    mut i := c.caddr.len();
-    while 1 < i {
-        i = i - 2;
-        if c.caddr[i] == slot {
-            c.caddr[i] = 18446744073709551615;
-        }
-    }
-    return;
 }
 // A type narrow storage can hold: f32 or an 8-, 16- or 32-bit integer.
 fn subword<a>(c: &a mut C, alias: u64) -> bool {
@@ -59863,8 +59813,6 @@ fn subword<a>(c: &a mut C, alias: u64) -> bool {
     }
     return false;
 }
-// Reads the `ty` value a reference slot points at: word storage with an 8-byte load, tagged narrow
-// storage with the type's width and encoding.
 // A reference to a record is the record's own address - the word a value of the record type holds
 // - and not the address of a word holding it (docs/design/unboxed-values.md, stage 1a). So a record
 // is reached through a reference with one load fewer, a reference to a local record is the local's
@@ -59959,22 +59907,9 @@ fn swap_records<a>(c: &a mut C, x: u64, y: u64, ty: u64) {
     }
     return;
 }
-fn is_word_ref<a>(c: &a C, slot: u64) -> bool {
-    for i in c.word_refs.len() {
-        if c.word_refs[i] == slot {
-            return true;
-        }
-    }
-    return false;
-}
 fn ref_load<a>(c: &a mut C, r: u64, ty: u64) -> u64 {
     if direct(&mut c, ty) {
         get(&mut c, r, "%rax");
-        return save(&mut c);
-    }
-    if is_word_ref(&c, r) {
-        get(&mut c, r, "%rax");
-        o(&mut c, "movq (%rax),%rax\n");
         return save(&mut c);
     }
     narrow := caddr_ty(&mut c, r);
@@ -59986,21 +59921,7 @@ fn ref_load<a>(c: &a mut C, r: u64, ty: u64) -> u64 {
         o(&mut c, "movq (%rax),%rax\n");
         return save(&mut c);
     }
-    word := label(&mut c);
-    done := label(&mut c);
-    get(&mut c, r, "%rax");
-    o(&mut c, "movq %rax,%rcx\nshrq $63,%rcx\ntestq %rcx,%rcx\n");
-    jump(&mut c, "jz", word);
-    o(&mut c, "shlq $1,%rax\nshrq $1,%rax\n");
-    at := save(&mut c);
-    concrete := base_type(&mut c, ty);
-    v := caddr_load(&mut c, at, concrete);
-    get(&mut c, v, "%rax");
-    jump(&mut c, "jmp", done);
-    mark(&mut c, word);
-    o(&mut c, "movq (%rax),%rax\n");
-    mark(&mut c, done);
-    return save(&mut c);
+    return caddr_load(&mut c, r, ty);
 }
 // Writes `value` (a `ty`) into the word a place addresses: `r` is the address of the word that holds
 // the value, which is what a reference to anything but a record is, and what an assignment's target
@@ -60031,27 +59952,13 @@ fn ref_store<a>(c: &a mut C, r: u64, ty: u64, value: u64) {
         caddr_store(&mut c, dst, ty, value);
         return;
     }
-    if !subword(&mut c, ty) || is_word_ref(&c, r) {
+    if !subword(&mut c, ty) {
         get(&mut c, value, "%rax");
         get(&mut c, r, "%rcx");
         o(&mut c, "movq %rax,(%rcx)\n");
         return;
     }
-    word := label(&mut c);
-    done := label(&mut c);
-    get(&mut c, r, "%rax");
-    o(&mut c, "movq %rax,%rcx\nshrq $63,%rcx\ntestq %rcx,%rcx\n");
-    jump(&mut c, "jz", word);
-    o(&mut c, "shlq $1,%rax\nshrq $1,%rax\n");
-    at := save(&mut c);
-    concrete := base_type(&mut c, ty);
-    caddr_store(&mut c, at, concrete, value);
-    jump(&mut c, "jmp", done);
-    mark(&mut c, word);
-    get(&mut c, value, "%rax");
-    get(&mut c, r, "%rcx");
-    o(&mut c, "movq %rax,(%rcx)\n");
-    mark(&mut c, done);
+    caddr_store(&mut c, r, ty, value);
     return;
 }
 // The end of a run of `[...]` groups and `.field` accessors (stopping before a method call).
@@ -62325,7 +62232,8 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
                 }
             }
         }
-        return field_path(&mut c, id, ty, 0);
+        v := field_path(&mut c, id, ty, 0);
+        return val(signed_word(&mut c, v.t, v.ty), v.ty);
     }
     captured := capture_field(&mut c, first, 0, 0);
     if captured.ty != NO_TYPE {
@@ -63868,10 +63776,6 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
             ty := reference_type(&mut c, elem, access == 2);
             slot := apply(&mut c, "rt_slotb", two(xt, index));
             fact_seq_arg(&mut c, "rt_slotb", xt, xty);
-            get(&mut c, slot, "%rax");
-            o(&mut c, "movq $1,%rcx\nshlq $63,%rcx\norq %rcx,%rax\nmovq %rax,");
-            stack_slot(&mut c, slot);
-            c.out.push(10);
             mut root := place_of(&mut c, xt);
             if (vk == 27) && (c.raw == 0) {
                 borrowed := slice_source(&mut c, xt);
@@ -63920,8 +63824,6 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
             slot = word_reference(&mut c, at, elem);
         }
         if code != 0 {
-            // The element's address is 4-byte storage: reads and writes through it are sized, and
-            // borrowing it yields a tagged reference (tag_narrow_borrow).
             c.caddr.push(slot);
             c.caddr.push(base_type(&mut c, elem));
         }
@@ -63943,9 +63845,7 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
         // A read of a one-word plain element is the value: numbers, and the C words - a handle, a
         // CStr, a CPtr - which copy freely and have no place a reference could reach into.
         if (access == 0) && (scalar(&mut c, elem) || (ek == 23) || (ek == 24) || (ek == 26)) {
-            get(&mut c, slot, "%rax");
-            o(&mut c, "movq (%rax),%rax\n");
-            result := save(&mut c);
+            result := ref_load(&mut c, slot, elem);
             release_temporary(&mut c, slot);
             return val(result, elem);
         }
@@ -63969,7 +63869,7 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
         }
     }
     if (access != 0) && (c.raw == 0) && element_index_ahead(&mut c) {
-        // `&bytes[i]` / `&mut bytes[i]`: a tagged reference to the byte (see ref_load).
+        // `&bytes[i]` / `&mut bytes[i]`: the plain address of the byte.
         k := ty_kind(&mut c, x.ty);
         if access == 2 {
             if k == 4 {
@@ -63991,10 +63891,6 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
         ty := reference_type(&mut c, elem, access == 2);
         slot := apply(&mut c, "rt_slotb", two(x.t, bound.t));
         fact_seq_arg(&mut c, "rt_slotb", x.t, x.ty);
-        get(&mut c, slot, "%rax");
-        o(&mut c, "movq $1,%rcx\nshlq $63,%rcx\norq %rcx,%rax\nmovq %rax,");
-        stack_slot(&mut c, slot);
-        c.out.push(10);
         mut root := place_of(&mut c, x.t);
         if (k == 5) && (c.raw == 0) {
             borrowed := slice_source(&mut c, x.t);
@@ -64472,6 +64368,30 @@ fn call_result_before<a>(c: &a mut C, close: u64) -> bool {
         i -= 1;
     }
     return false;
+}
+// A narrow signed integer may live in a whole word. A write through an alias only
+// replaces the low bytes, so ignore the padding when reading it back as a word.
+fn signed_word<a>(c: &a mut C, slot: u64, ty: u64) -> u64 {
+    if (c.raw != 0) || (ty == NO_TYPE) || (ty == 0) {
+        return slot;
+    }
+    scalar_ty := repr_ty(&mut c, base_type(&mut c, ty));
+    if (ty_kind(&mut c, scalar_ty) != 18) || (ty_mode(&mut c, scalar_ty) == 0) {
+        return slot;
+    }
+    bits := ty_arg(&mut c, scalar_ty);
+    if bits >= 64 {
+        return slot;
+    }
+    get(&mut c, slot, "%rax");
+    o(&mut c, "shlq $");
+    on(&mut c, 64 - bits);
+    o(&mut c, ",%rax\nsarq $");
+    on(&mut c, 64 - bits);
+    o(&mut c, ",%rax\nmovq %rax,");
+    stack_slot(&mut c, slot);
+    c.out.push(10);
+    return slot;
 }
 fn expr_expected<a>(c: &a mut C, min: u64, expected: u64) -> Val {
     lstart := c.pos;
@@ -69953,7 +69873,7 @@ fn statement_body<a>(c: &a mut C) {
                     elemty = int_type(&mut c, 8, 0);
                 }
                 if (ty_kind(&mut c, v.ty) == 7) && (ty_mode(&mut c, v.ty) != 0) {
-                    // `for b in &mut buf`: each byte is borrowed (a tagged reference, see ref_load);
+                    // `for b in &mut buf`: each byte is borrowed at its address;
                     // `for b in &buf` copies the bytes, as it always has.
                     byref = 1;
                     refmode = ty_mode(&mut c, v.ty);
@@ -70214,13 +70134,6 @@ fn statement_body<a>(c: &a mut C) {
                         index = flat_element(&mut c, seq, i, width, false);
                     } else {
                         index = apply(&mut c, slotf, two(seq, i));
-                    }
-                    if code != 0 || bytewise != 0 {
-                        // A tagged reference to 4-byte storage (see ref_load).
-                        get(&mut c, index, "%rax");
-                        o(&mut c, "movq $1,%rcx\nshlq $63,%rcx\norq %rcx,%rax\nmovq %rax,");
-                        stack_slot(&mut c, index);
-                        c.out.push(10);
                     }
                     rty := reference_type(&mut c, elemty, refmode);
                     root := place_of(&mut c, seq);
@@ -73063,17 +72976,15 @@ fn xx_round(acc: u64, lane: u64) -> u64 {
 fn xx_merge(acc: u64, lane: u64) -> u64 {
     return (acc ^ xx_round(0, lane)).wrap_mul(XP1).wrap_add(XP4);
 }
-// The address of a byte sequence's first byte: the first word of the header its value points to.
-// Through the first element, so it reads the same whatever a view's own representation is (the
-// compiler compiling this may be one from before views became two words). Bit 63 tags a narrow
-// reference.
+// Read the C pointer's address word without assuming a view layout.
 fn bytes_base<a>(data: &a [u8]) -> u64 {
     if data.len() == 0 {
         return 0;
     }
     mut v: u64 = 0;
     unsafe {
-        v = (&data[0]).ptr().addr() & 9223372036854775807;
+        p := data.cptr();
+        v = (&p).ptr().cast(u64).read();
     }
     return v;
 }
@@ -79206,7 +79117,6 @@ pub fn main() -> u64 {
         interior: u64[],
         box_thunks: u64[],
         zip_adapters: u64[],
-        word_refs: u64[],
         temps: u64[],
         result_dest: 0,
         layout_memo: u64[],
