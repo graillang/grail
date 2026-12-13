@@ -26,9 +26,10 @@ that is not a `struct` or an `enum` are refused at the attribute.
 
 In the pass that reads a declaration's fields (pass 2), a derived declaration renders the
 implementations it asked for and hands the text to `dr_append`. When the file's own items are done,
-`dr_parse_tail` appends that text to the *file's own source*, lexes the file again (the prefix is
-unchanged, so every token position already recorded still names the same text) and walks the new
-tail as ordinary top-level items. `load_file` caches the extended text by file index, so a later pass
+`dr_parse_tail` tokenizes only the generated text and attaches those tokens after the existing
+prefix, then walks the new tail as ordinary top-level items. The compiler records the boundary:
+qualified generated paths ignore user module aliases, and the derive libraries are in scope
+only in generated bodies unless the user explicitly imports them. `load_file` caches the extended text by file index, so a later pass
 - and a generic body replayed after the passes are over - reads the same bytes at the same offsets.
 
 That is why the generated code is not a second-class citizen: `impl` headers, `@for`, `where`
@@ -40,6 +41,8 @@ Records and enums differ in one place: a record's fields are reachable as places
 `@for f in fields(Self)` is enough for `Eq`, `Ord` and `Hash`, while `Clone` and `Debug` need the
 field *names* to build a literal and a format string, so those two are rendered field by field. An
 enum has no `fields` loop; each derive renders one `match` arm per variant, in declaration order.
+`Eq` and `Ord` match only the corresponding payload and use a catch-all for unlike variants.
+`Ord` computes the right-hand declaration index once. Both expansions grow linearly.
 
 ## The five implementations
 

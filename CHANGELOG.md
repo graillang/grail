@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Derives:** generated library names are isolated from module aliases. Enum `Eq` and `Ord` expansions grow linearly with the number of variants.
+
 - **Compile-time calls:** repeated scalar calls reuse results within the same compiler snapshot, without bypassing work or recursion limits.
 
 - **Reflection:** interpreted calls can iterate fields and variants, including shared record projections with the same access checks as compiled code.

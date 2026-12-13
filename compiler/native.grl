@@ -1568,6 +1568,7 @@ struct C {
     // (declaration, derives) pairs, recorded when an expansion was generated and read again in the
     // pass where every implementation is known and the derives can be checked field by field.
     dr_applied: u64[],
+    dr_start: u64[],
     // The pass a derive is being expanded in, for --show-derives and for the call trace.
     dr_pass: u64,
     // The expansions this file's declarations asked for in the pass being parsed (dr_parse_tail).
@@ -16229,6 +16230,11 @@ fn find_interface<a, b, d>(c: &a C, module: &b [u8], name: &d [u8]) -> u64 {
     }
     return 0;
 }
+// Generated paths name their defining library directly. Keep the boundary in
+// compiler state (not in the source text) across passes and body workers.
+fn dr_generated<a>(c: &a C) -> bool {
+    return (c.file < c.dr_start.len()) && (c.dr_start[c.file] != 0) && (c.pos >= c.dr_start[c.file]);
+}
 fn import_index<a, b>(c: &a C, local: &b [u8]) -> u64 {
     if c.file >= 1000000 {
         // Replayed template: use the defining module, not the instantiating file.
@@ -16255,6 +16261,7 @@ fn import_index<a, b>(c: &a C, local: &b [u8]) -> u64 {
     return 0;
 }
 fn resolve_mod_alias<a, b>(c: &a mut C, alias: &b [u8]) -> u8[] {
+    if dr_generated(&c) { return u8[]; }
     id := import_index(&c, alias);
     if (id != 0) && (c.imports[id - 1].name.len() == 0) {
         return c.imports[id - 1].module.copy();
@@ -26455,6 +26462,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         dr_constraints: u64[][],
         dr_used: vec_borrow(&s.dr_used),
         dr_applied: vec_borrow(&s.dr_applied),
+        dr_start: vec_borrow(&s.dr_start),
         dr_pass: s.dr_pass,
         dr_tail: u8[],
         dr_trace: s.dr_trace,
@@ -26568,6 +26576,7 @@ fn par_worker_detach<a>(c: &a mut C) {
     vec_unborrow(&mut c.file_text);
     vec_unborrow(&mut c.dr_used);
     vec_unborrow(&mut c.dr_applied);
+    vec_unborrow(&mut c.dr_start);
     return;
 }
 fn par_park_file<a>(c: &a mut C) -> u64 {
@@ -35433,6 +35442,9 @@ fn interface_in_scope<a>(c: &a mut C, iface: u64) -> bool {
     if same(here, home) {
         return true;
     }
+    if dr_generated(&c) {
+        return same(home, "ops") || same(home, "order") || same(home, "hash") || same(home, "clone") || same(home, "debug");
+    }
     if !uses_module(&c, here, here) {
         return true;
     }
@@ -36077,6 +36089,60 @@ fn dr_bind_ref<a, b>(c: &a mut C, out: &b mut u8[], pty: u64, name: &b [u8]) {
     push_bytes(&mut out, name);
     return;
 }
+// Linear expansion: order a different variant by declaration index; for the
+// same variant only its own payload can participate in the comparison.
+fn dr_compare_enum<a, b>(c: &a mut C, out: &b mut u8[], d: u64, count: u64, ordered: bool) {
+    if ordered {
+        push_bytes(&mut out, "        mut tag := 0;\n        match right {\n");
+        for i in count {
+            push_bytes(&mut out, "            ");
+            push_bytes(&mut out, dr_field_name(&mut c, d, i));
+            if dr_field_type(&mut c, d, i) != 1 { push_bytes(&mut out, "(_)"); }
+            push_bytes(&mut out, " => { tag = ");
+            decimal(&mut out, i);
+            push_bytes(&mut out, "; },\n");
+        }
+        push_bytes(&mut out, "        }\n        match left {\n");
+    } else {
+        push_bytes(&mut out, "        match self {\n");
+    }
+    for i in count {
+        variant := dr_field_name(&mut c, d, i);
+        pty := dr_field_type(&mut c, d, i);
+        has := pty != 1;
+        push_bytes(&mut out, "            ");
+        push_bytes(&mut out, variant);
+        if has { push_bytes(&mut out, "(lhs)"); }
+        if ordered {
+            push_bytes(&mut out, " => { match right { ");
+        } else {
+            push_bytes(&mut out, " => { match other { ");
+        }
+        push_bytes(&mut out, variant);
+        if has { push_bytes(&mut out, "(rhs)"); }
+        push_bytes(&mut out, " => { return ");
+        if ordered {
+            if has { dr_ord_payload(&mut c, &mut out, pty, "lhs", "rhs"); }
+            else { push_bytes(&mut out, "false"); }
+        } else {
+            if has { dr_eq_payload(&mut c, &mut out, pty, "lhs", "rhs"); }
+            else { push_bytes(&mut out, "true"); }
+        }
+        push_bytes(&mut out, "; }, ");
+        if count > 1 {
+            push_bytes(&mut out, "_ => { return ");
+            if ordered {
+                decimal(&mut out, i);
+                push_bytes(&mut out, " < tag");
+            } else {
+                push_bytes(&mut out, "false");
+            }
+            push_bytes(&mut out, "; }, ");
+        }
+        push_bytes(&mut out, "} },\n");
+    }
+    push_bytes(&mut out, "        }\n");
+}
 // The implementation `@derive(Eq)` writes: field by field in declaration order, or variant by
 // variant with the payloads compared per variant.
 fn dr_eq_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], is_enum: u64, count: u64) {
@@ -36089,48 +36155,7 @@ fn dr_eq_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], is
         push_bytes(&mut out, "        }\n");
         push_bytes(&mut out, "        return equal;\n");
     } else {
-        push_bytes(&mut out, "        match self {\n");
-        for i in count {
-            vname := dr_field_name(&mut c, d, i);
-            pty := dr_field_type(&mut c, d, i);
-            has := pty != 1;
-            push_bytes(&mut out, "            ");
-            push_bytes(&mut out, vname);
-            if has {
-                mut a := u8[];
-                dr_bind(&mut c, &mut a, "a", i);
-                push_bytes(&mut out, "(");
-                push_bytes(&mut out, a);
-                push_bytes(&mut out, ")");
-            }
-            push_bytes(&mut out, " => { match other { ");
-            for j in count {
-                wname := dr_field_name(&mut c, d, j);
-                push_bytes(&mut out, wname);
-                if has {
-                    mut b := u8[];
-                    dr_bind(&mut c, &mut b, "b", j);
-                    push_bytes(&mut out, "(");
-                    push_bytes(&mut out, b);
-                    push_bytes(&mut out, ")");
-                }
-                push_bytes(&mut out, " => { return ");
-                if i != j {
-                    push_bytes(&mut out, "false");
-                } else if !has {
-                    push_bytes(&mut out, "true");
-                } else {
-                    mut a := u8[];
-                    dr_bind(&mut c, &mut a, "a", i);
-                    mut b := u8[];
-                    dr_bind(&mut c, &mut b, "b", j);
-                    dr_eq_payload(&mut c, &mut out, pty, a, b);
-                }
-                push_bytes(&mut out, "; }, ");
-            }
-            push_bytes(&mut out, "} },\n");
-        }
-        push_bytes(&mut out, "        }\n");
+        dr_compare_enum(&mut c, &mut out, d, count, false);
     }
     push_bytes(&mut out, "    }\n}\n");
     return;
@@ -36146,50 +36171,7 @@ fn dr_ord_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], i
         push_bytes(&mut out, "        }\n");
         push_bytes(&mut out, "        return false;\n");
     } else {
-        push_bytes(&mut out, "        match left {\n");
-        for i in count {
-            vname := dr_field_name(&mut c, d, i);
-            pty := dr_field_type(&mut c, d, i);
-            has := pty != 1;
-            push_bytes(&mut out, "            ");
-            push_bytes(&mut out, vname);
-            if has {
-                mut a := u8[];
-                dr_bind(&mut c, &mut a, "a", i);
-                push_bytes(&mut out, "(");
-                push_bytes(&mut out, a);
-                push_bytes(&mut out, ")");
-            }
-            push_bytes(&mut out, " => { match right { ");
-            for j in count {
-                wname := dr_field_name(&mut c, d, j);
-                push_bytes(&mut out, wname);
-                if has {
-                    mut b := u8[];
-                    dr_bind(&mut c, &mut b, "b", j);
-                    push_bytes(&mut out, "(");
-                    push_bytes(&mut out, b);
-                    push_bytes(&mut out, ")");
-                }
-                push_bytes(&mut out, " => { return ");
-                if i < j {
-                    push_bytes(&mut out, "true");
-                } else if i > j {
-                    push_bytes(&mut out, "false");
-                } else if !has {
-                    push_bytes(&mut out, "false");
-                } else {
-                    mut a := u8[];
-                    dr_bind(&mut c, &mut a, "a", i);
-                    mut b := u8[];
-                    dr_bind(&mut c, &mut b, "b", j);
-                    dr_ord_payload(&mut c, &mut out, pty, a, b);
-                }
-                push_bytes(&mut out, "; }, ");
-            }
-            push_bytes(&mut out, "} },\n");
-        }
-        push_bytes(&mut out, "        }\n");
+        dr_compare_enum(&mut c, &mut out, d, count, true);
     }
     push_bytes(&mut out, "    }\n}\n");
     return;
@@ -36937,20 +36919,10 @@ fn dr_append<a>(c: &a mut C, text: u8[]) {
     push_bytes(&mut c.dr_tail, text);
     return;
 }
-// Parse the expansions this file's declarations asked for. The text goes onto the end of the file's
-// own source, the whole file is lexed again (the prefix is unchanged, so every earlier position is
-// still valid) and the parser walks the new tail as ordinary top-level items.
+// Tokenize the closed builder output separately: the prefix keeps its exact
+// token identities, regardless of comments and parser normalization there.
 fn dr_parse_tail<a>(c: &a mut C, pass: u64) {
     text := c.dr_tail.replace(u8[]);
-    // The generated bodies call each field's own `clone`, `debug`, `hash`, ... - an interface method
-    // on a built-in field type - so the derived interfaces' modules are in scope in this module, as
-    // the `impl ops::Eq for ...` headers the derive writes already name them.
-    here_module := module_copy(&mut c);
-    note_use(&mut c, here_module, "ops");
-    note_use(&mut c, here_module, "order");
-    note_use(&mut c, here_module, "hash");
-    note_use(&mut c, here_module, "clone");
-    note_use(&mut c, here_module, "debug");
     mut before := c.toks.len();
     while before != 0 {
         before = before - 1;
@@ -36969,6 +36941,10 @@ fn dr_parse_tail<a>(c: &a mut C, pass: u64) {
         push_bytes(&mut mark, "\n");
         host::print(mark);
     }
+    while c.dr_start.len() <= c.file { c.dr_start.push(0); }
+    c.dr_start[c.file] = before;
+    bytes := c.src.len();
+    line := c.toks[before].line - 1;
     push_bytes(&mut c.src, text);
     here := c.file;
     mut held := c.file_text.len();
@@ -36981,8 +36957,12 @@ fn dr_parse_tail<a>(c: &a mut C, pass: u64) {
     } else {
         push_bytes(&mut c.file_text[here], text);
     }
-    toks := lexer::tokenize(c.src);
-    c.toks = toks;
+    tail := merge_shift_assign(lexer::tokenize(text));
+    while c.toks.len() > before { c.toks.pop()!; }
+    for i in tail.len() {
+        t := &tail[i];
+        c.toks.push(lexer::Token { kind: t.kind, start: bytes + t.start, end: bytes + t.end, line: line + t.line, col: t.col });
+    }
     build_brace_match(&mut c);
     c.pos = before;
     while kind(&mut c) != 0 {
@@ -79030,6 +79010,7 @@ pub fn main() -> u64 {
         dr_constraints: u64[][],
         dr_used: u64[],
         dr_applied: u64[],
+        dr_start: u64[],
         dr_pass: 0,
         dr_tail: u8[],
         dr_trace: 0,
