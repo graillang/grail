@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Scratch storage:** `bump::Region` replaces `Bump`. It stores `Plain` data inline without a drop log. Private metadata and owner-bound marks prevent forged slices and stale rewinds.
+
 - **Value pools:** `arena::Pool<T>` replaces the per-slot vectors of `Arena`. Typed IDs check pool, slot and generation; removal swaps the last value into the hole.
 
 - **Build cache:** Module builds share one `@embed` snapshot. Replacing, deleting or restoring an asset invalidates affected program, module and function results even if the timestamp and file size match.

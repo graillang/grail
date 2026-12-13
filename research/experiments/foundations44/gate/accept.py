@@ -50,7 +50,6 @@ DIAG = {
     "S11": "E6127: scoped thread state is private",
     "S12": "E6128: Local requires a private key and exclusive context",
     "S15": "E6129: bump allocation metadata is private",
-    "S16": "E6130: offset rewind cannot validate a live bump mark",
     "U01": "E6131: validated UTF-8 storage is private",
     "S21": "E6133: global overflow wrapping is unsupported; use explicit wrapping operations",
     "N01": "E6135: pool input requires a verified element stride",
@@ -529,20 +528,33 @@ def V05(c):
     c.check("sync", "use host; " + reader + " fn main(){println(reader(0,0));}")
 
 
-def bump(c, *names):
-    cases = fixture("allocation").OTHER
-    for name in names:
-        c.check(name, cases[name][0], c.key)
-    c.check("reset", "use bump; fn main(){mut b:=bump::Bump::new(32); b.alloc(1); b.reset();}")
-    c.check("borrow", *cases["use-after-reset"], control=True)
+def region_case(name):
+    src, error = fixture("allocation").OTHER[name]
+    return src.replace("bump::Bump", "bump::Region").replace('"x".text()', "1"), error
 
 
 def S15(c):
-    bump(c, "D1-cap", "D1-count", "D1-alias")
+    for name in ("D1-cap", "D1-count", "D1-alias"):
+        c.check(name, region_case(name)[0], "S15", both=True)
+    c.check("borrow", *region_case("use-after-reset"), control=True)
+    c.check("drop glue", "use bump; fn main(){b:=bump::Region::new(16); b.alloc(u64[1]);}",
+            "type does not satisfy Plain: expected owned drop-free inline data", both=True)
 
 
 def S16(c):
-    bump(c, "D2-stale-mark", "D2-fabricated")
+    c.check("offset", region_case("D2-fabricated")[0], "type mismatch", both=True)
+    # A mark is a value, not a linear token. Check its identity and epoch after reuse,
+    # including the old interior-offset case. A failed rewind must not change the cursor.
+    src = region_case("D2-stale-mark")[0].replace("b.rewind(m); b.alloc(5);", """
+        println(b.rewind(m)); println(b.used());
+        mut other := bump::Region::new(32);
+        println(b.rewind(other.mark())); println(b.used());
+        fresh := b.mark(); b.alloc(1); println(b.rewind(fresh)); println(b.used());
+        println(b.rewind(m)); println(b.used());""")
+    for flags in [(), ("--release",)]:
+        c.build(src, flags)
+        c.output("checked rewind", "false 16 false 16 true 16 false 16")
+    c.check("borrow", *region_case("use-after-reset"), control=True)
 
 
 def S17(c):

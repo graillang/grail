@@ -15972,6 +15972,24 @@ fn type_name<a>(c: &a mut C, ty: u64) -> u8[] {
     push_bytes(&mut out, " (this compiler cannot spell it)");
     return out;
 }
+// An owned, drop-free value with an inline representation. A type parameter must carry proof.
+fn plain_storage<a>(c: &a mut C, alias: u64) -> bool {
+    ty := base_type(&mut c, alias);
+    k := ty_kind(&mut c, ty);
+    if k == 9 {
+        return (ty_mode(&mut c, ty) & 20) == 16;
+    }
+    if (ty == 0) || (k == 1) || (k == 2) || (k == 18) || (k == 19) || (k == 21) || (k == 22) {
+        return true;
+    }
+    if k == 8 {
+        if typed_enum(&mut c, ty) != NO_TYPE {
+            return c.decls[ty_arg(&mut c, ty)].drop == 0;
+        }
+        return direct(&mut c, ty) && plain(&mut c, ty) && !contains_borrow(&mut c, ty, 0);
+    }
+    return is_array(&mut c, ty) && !array_owned(&mut c, ty) && !contains_borrow(&mut c, ty, 0);
+}
 fn require_constraints<a, b, d>(c: &a mut C, arguments: &b u64[], bounds: &d u64[]) {
     if arguments.len() != bounds.len() {
         fail(&mut c, "generic constraint arity");
@@ -15990,6 +16008,9 @@ fn require_constraints<a, b, d>(c: &a mut C, arguments: &b u64[], bounds: &d u64
             if transfer_capability(&mut c, ty, 1, &mut trail, 0) == 0 {
                 bound_fail(&mut c, ty, "Share");
             }
+        }
+        if ((mask & 20) == 16) && !plain_storage(&mut c, ty) {
+            fail(&mut c, "type does not satisfy Plain: expected owned drop-free inline data");
         }
         // `Owned` (bit 8; bit 4 marks a value parameter, whose upper bits are its type): the type
         // holds no borrow, and every type parameter inside it is itself known to be `Owned`.
@@ -17073,6 +17094,9 @@ fn lifetime_parameters<a>(c: &a mut C) {
                         }
                         if same(constraint, "Owned") && !is(&mut c, "::") {
                             bit = 8;
+                        }
+                        if same(constraint, "Plain") && !is(&mut c, "::") {
+                            bit = 24;
                         }
                         if same(constraint, "Ordinal") && !is(&mut c, "::") && (c.ordinal_iface != 0) {
                             here := module_copy(&mut c);
@@ -43581,6 +43605,9 @@ fn check_field_access<a, b>(c: &a mut C, d: u64, k: u64, at: u64, what: &b [u8])
     if (level == 2) && same_crate(&c, here, dmod) {
         return;
     }
+    if same(dmod, "bump") {
+        fail_at(&mut c, at, "bump allocation metadata is private");
+    }
     mut msg := copy_bytes("cannot ");
     push_bytes(&mut msg, what);
     if level == 2 {
@@ -56986,9 +57013,42 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
         release_temporary(&mut c, word);
         return val(imm(&mut c, 0), intern(&mut c, 2, 0));
     }
-    if same(name, "as_ref") || same(name, "as_mut") {
+    // Inline Plain storage, in whole words. Unlike a slot holding a boxed owner this needs no
+    // allocation, indirection or drop. All four operations agree on the representation.
+    inline_ref := same(name, "plain_ref") || same(name, "plain_mut");
+    if inline_ref || same(name, "plain_words") || same(name, "write_plain") {
+        if !plain_storage(&mut c, pointee) {
+            fail(&mut c, "type does not satisfy Plain: expected owned drop-free inline data");
+        }
+        if same(name, "plain_words") {
+            expect(&mut c, ")");
+            mut words := 1;
+            if direct(&mut c, pointee) {
+                words = record_words(&mut c, base_type(&mut c, pointee));
+                if words == 0 {
+                    words = 1;
+                }
+            }
+            release_temporary(&mut c, word);
+            return val(imm(&mut c, words), 0);
+        }
+        if same(name, "write_plain") {
+            pointer_writable(&mut c, mode);
+            v := pointer_operand(&mut c, pointee);
+            expect(&mut c, ")");
+            if direct(&mut c, pointee) {
+                copy_into(&mut c, address, v.t, pointee);
+            } else {
+                ref_store(&mut c, address, pointee, v.t);
+            }
+            move_out(&mut c, val(v.t, v.ty));
+            release_temporary(&mut c, word);
+            return val(imm(&mut c, 0), intern(&mut c, 2, 0));
+        }
+    }
+    if inline_ref || same(name, "as_ref") || same(name, "as_mut") {
         expect(&mut c, ")");
-        write := same(name, "as_mut").u64();
+        write := (same(name, "as_mut") || same(name, "plain_mut")).u64();
         if (write != 0) && (mode == 0) {
             fail(&mut c, "as_mut needs a *mut T; a *T only reads");
         }
@@ -57032,7 +57092,10 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
         place := ownership::root(&mut c.check, 0, 1);
         // The pointer addresses the word that holds the pointee; a reference to a record is that
         // word's content.
-        reference := word_reference(&mut c, address, pointee);
+        mut reference := address;
+        if !inline_ref {
+            reference = word_reference(&mut c, address, pointee);
+        }
         c
             .resources
             .push(

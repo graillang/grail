@@ -121,11 +121,16 @@ nothing.
 `.set(.Flag)`, `.clear(.Flag)` and `.has(.Flag)` work on one flag, and `|`, `&` and `~` combine
 whole sets. `BitSet::empty()` starts with none.
 
-`bump::Bump` is a scratch allocator: `Bump::new(capacity)` reserves one contiguous block,
-`.alloc(v)` places a value in it and returns a reference, `.alloc_slice(n, init)` places `n` copies,
-and nothing is freed one at a time - `.mark()` remembers how far the block is used, `.rewind(m)`
-gives back everything allocated since, and `.reset()` empties it. That suits per-frame or
-per-request data; `arena::Pool<T>` is the choice when values come and go individually.
+`bump::Region::new(bytes)` reserves one thread-affine block, rounded up to whole words.
+`.alloc(v)` lends a mutable reference; `.alloc_slice(n, init)` makes an exclusive slice of
+`n` clones. The `try_` forms return `None` when full. A `Plain` bound requires owned,
+drop-free inline data, such as integers and records of numbers. Values occupy whole words
+without boxes or a drop log. For owners such as vectors, use `arena::Pool<T>` instead.
+
+A `mark()` captures a boundary. `rewind(mark)` frees everything allocated since then and
+returns `true`. A foreign or stale mark returns `false` without changing the cursor. Both a
+successful rewind and `reset()` invalidate **all** previous marks, even if the same offset is
+later reused. Both require exclusive access, so references cannot survive them.
 
 {{example:bitsets-and-bump}}
 
