@@ -125,7 +125,7 @@ whole sets. `BitSet::empty()` starts with none.
 `.alloc(v)` places a value in it and returns a reference, `.alloc_slice(n, init)` places `n` copies,
 and nothing is freed one at a time - `.mark()` remembers how far the block is used, `.rewind(m)`
 gives back everything allocated since, and `.reset()` empties it. That suits per-frame or
-per-request data; `arena::Arena<T>` is the choice when values come and go individually.
+per-request data; `arena::Pool<T>` is the choice when values come and go individually.
 
 {{example:bitsets-and-bump}}
 

@@ -222,24 +222,23 @@ transferable nor shareable: `Rc<^dyn I>` and `Arc<^dyn I>` stay local, and passi
 is refused by name. `Arc` gives shared *ownership*, not shared *mutation* - that is
 `Arc<Mutex<T>>`, and a `&mut self` method is not reachable through a shared handle.
 
-### `Arena<T>`
+### `Pool<T>`
 
-`arena::Arena::new()` collects values and hands out a generational `Key` for each one:
+`arena::Pool<T>::new()` collects values and hands out a generational `Id<T>` for each one:
 
 ```grl
 use arena;
-mut a := arena::Arena<Node>::new();
+mut a := arena::Pool<Node>::new();
 root := a.insert(Node { weight: 1 });
 child := a.insert(Node { weight: 2 });
 println("{}", a.get(&root)!.weight);
 taken := a.remove(&child)!; // the value comes back, still owned
 ```
 
-`get`/`get_mut` borrow the value, `remove` returns it, and a key whose value is gone answers `None`:
-slots are reused with their generation bumped, so a key kept past its value's end can never name
-whatever is stored there next. Insertion, lookup and removal are the vector operations underneath -
-`insert` moves the value in, `remove` moves it back out - so the arena is ordinary safe Grail with no
-pointer of its own.
+`get` and `get_mut` borrow from the pool. An ID from another pool, or one invalidated by
+`remove`, answers `None`. Reuse increments the slot generation; exhausted slots retire.
+Values occupy one dense vector. Removal moves the last value into the hole without changing
+its ID, so destruction at pool drop follows the **current** dense order, not insertion order.
 
 ## Calling C
 
