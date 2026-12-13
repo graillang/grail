@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Nested patterns:** enum arms accept literals, ranges and variants inside a payload (`Some(0)`, `B(Inner(1..=9))`). Partial arms combine for exhaustiveness, a missing payload is named, and nested scalars bind by copy.
+
 - **Closures:** A callback parameter is called directly, an `FnMut` one too (`fn apply(f: FnMut(u64) -> u64, x: u64) -> u64 { f(x) }`): the `mut call := f;` rebinding is no longer needed. A local binding holding an `FnMut` closure still needs `mut`.
 
 - **Closures:** `FnOnce`. A closure whose body gives away a value it holds (`[move job] || job`) is `FnOnce`: a call hands it its environment, drops what it left, and uses the closure up. `FnOnce(T) -> R` parameters and `F: FnOnce() -> R` bounds accept any closure. A record field or generic argument typed `Fn` now refuses a closure that writes its captures (it used to be accepted and abort at its call). [Book](book/chapters/closures.md#calling-once-fnonce).

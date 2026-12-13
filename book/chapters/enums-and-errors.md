@@ -17,6 +17,12 @@ also fix its representation and discriminants, as C and Rust's `#[repr(u8)]` do:
 back. Arms may join alternatives with `|` (`.Alpha | .Additive => ...`), and `match` works on text
 too (`match cmd { "quit" | "exit" => ..., _ => ... }`).
 
+A payload may itself be a pattern: `Some(0) => ...`, `Pressed(true) => ...` or
+`Shape(.Circle(_)) => ...`. A nested pattern is tested in place and takes nothing from the value.
+A name inside it copies a scalar payload; to take a non-scalar payload, bind the outer payload and
+match it again. Arms covering parts of a variant combine, so `A(true)` and `A(false)` together
+cover `A`. A missing part is named, as in `` `B(Inner(0))` is not covered ``.
+
 An arm may add a guard: `Circle(r) if r > 10 => ...`. The guard runs at most once. If it fails,
 the next arm sees the value untouched, so a guarded arm never covers its variant. A guard can read a
 scalar payload, or any payload under `match &value`. It cannot read a payload the arm moves out of

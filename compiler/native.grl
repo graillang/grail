@@ -74906,6 +74906,310 @@ fn arm_guard<a, b>(c: &a mut C, next: u64, before: &b ownership::State) -> owner
     ownership::merge(&mut merged, &after);
     return merged;
 }
+// Nested payload patterns (patterns study): a refutable pattern inside a variant's parentheses.
+// Its shape is kept flattened for coverage: [0] any value, [1, v] a bool, [2, lo, hi] an inclusive
+// interval of order keys, [3, k, child] variant `k` of an enum and its payload's pattern.
+fn sp_end<a>(p: &a u64[], at: u64) -> u64 {
+    k := p[at];
+    if k == 0 {
+        return at + 1;
+    }
+    if k == 1 {
+        return at + 2;
+    }
+    if k == 2 {
+        return at + 3;
+    }
+    return sp_end(&p, at + 2);
+}
+fn sp_sub<a>(p: &a u64[], at: u64) -> u64[] {
+    end := sp_end(&p, at);
+    mut out := u64[];
+    for i in at..end {
+        out.push(p[i]);
+    }
+    return out;
+}
+fn sp_enum<a>(c: &a mut C, ty: u64) -> bool {
+    if (ty == NO_TYPE) || !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) {
+        return false;
+    }
+    d := ty_arg(&mut c, ty);
+    enum := c.decls[d].is_enum != 0;
+    return enum && !is_union(&mut c, ty);
+}
+// Index + 1 of the variant `name` of enum declaration `d`, or 0.
+fn sp_variant<a, b>(c: &a mut C, d: u64, name: &b [u8]) -> u64 {
+    first := c.decls[d].first;
+    for i in c.decls[d].count {
+        if same(c.fields[first + i].name, name) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+// Whether the patterns in `set` together match every value `q` matches.
+fn sp_covered<a, b, d>(c: &a mut C, q: &b u64[], ty: u64, set: &d u64[][]) -> bool {
+    for i in set.len() {
+        if set[i][0] == 0 {
+            return true;
+        }
+    }
+    if set.len() == 0 {
+        return false;
+    }
+    k := q[0];
+    if k == 1 {
+        for i in set.len() {
+            if (set[i][0] == 1) && (set[i][1] == q[1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if k == 2 {
+        mut cover := u64[];
+        for i in set.len() {
+            if set[i][0] == 2 {
+                cover = keys_insert(&cover, set[i][1], set[i][2]);
+            }
+        }
+        return keys_cover(&cover, q[1], q[2]);
+    }
+    if k == 3 {
+        mut children := u64[][];
+        for i in set.len() {
+            if (set[i][0] == 3) && (set[i][1] == q[1]) {
+                children.push(sp_sub(&set[i], 2));
+            }
+        }
+        if children.len() == 0 {
+            return false;
+        }
+        child := sp_sub(&q, 2);
+        pty := field_type(&mut c, ty, q[1]);
+        return sp_covered(&mut c, &child, pty, &children);
+    }
+    // Any value of `ty`.
+    if is_bool(&mut c, ty) {
+        no := u64[1, 0];
+        yes := u64[1, 1];
+        return sp_covered(&mut c, &no, ty, &set) && sp_covered(&mut c, &yes, ty, &set);
+    }
+    if integer(&mut c, ty) || is_char(&mut c, ty) {
+        domain := scalar_keys(&mut c, ty);
+        mut cover := u64[];
+        if is_char(&mut c, ty) {
+            cover.push(55296);
+            cover.push(57343);
+        }
+        for i in set.len() {
+            if set[i][0] == 2 {
+                cover = keys_insert(&cover, set[i][1], set[i][2]);
+            }
+        }
+        return keys_gap(&cover, domain.0, domain.1) == 0;
+    }
+    if sp_enum(&mut c, ty) {
+        ed := ty_arg(&mut c, ty);
+        count := c.decls[ed].count;
+        for v in count {
+            one := u64[3, v, 0];
+            if !sp_covered(&mut c, &one, ty, &set) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+// A pattern of `ty` no pattern in `set` matches, as source text, or empty when they cover it.
+fn sp_witness<a, b>(c: &a mut C, ty: u64, set: &b u64[][]) -> u8[] {
+    any := u64[0];
+    if sp_covered(&mut c, &any, ty, &set) {
+        return u8[];
+    }
+    if is_bool(&mut c, ty) {
+        yes := u64[1, 1];
+        if !sp_covered(&mut c, &yes, ty, &set) {
+            return copy_bytes("true");
+        }
+        return copy_bytes("false");
+    }
+    if integer(&mut c, ty) || is_char(&mut c, ty) {
+        domain := scalar_keys(&mut c, ty);
+        mut cover := u64[];
+        if is_char(&mut c, ty) {
+            cover.push(55296);
+            cover.push(57343);
+        }
+        for i in set.len() {
+            if set[i][0] == 2 {
+                cover = keys_insert(&cover, set[i][1], set[i][2]);
+            }
+        }
+        gap := keys_gap(&cover, domain.0, domain.1);
+        return key_text(&mut c, ty, gap - 1, domain.2);
+    }
+    if sp_enum(&mut c, ty) {
+        d := ty_arg(&mut c, ty);
+        for v in c.decls[d].count {
+            one := u64[3, v, 0];
+            if !sp_covered(&mut c, &one, ty, &set) {
+                mut out := c.fields[c.decls[d].first + v].name.copy();
+                pty := field_type(&mut c, ty, v);
+                if pty != 1 {
+                    mut children := u64[][];
+                    for i in set.len() {
+                        if (set[i][0] == 3) && (set[i][1] == v) {
+                            children.push(sp_sub(&set[i], 2));
+                        }
+                    }
+                    mut inner := sp_witness(&mut c, pty, &children);
+                    if inner.len() == 0 {
+                        inner = copy_bytes("_");
+                    }
+                    out.push(40);
+                    push_bytes(&mut out, inner);
+                    out.push(41);
+                }
+                return out;
+            }
+        }
+    }
+    return copy_bytes("_");
+}
+// Whether the payload pattern after the `(` at the current token can fail: a literal, a range, or
+// a variant of the payload's own enum.
+fn payload_refutable<a>(c: &a mut C, pty: u64) -> bool {
+    p := c.pos + 1;
+    k := kind_at(&mut c, p);
+    if (k == 2) || (k == 4) || (k == 6) || is_at(&mut c, p, "-") || is_at(&mut c, p, "true") || is_at(&mut c, p, "false") || is_at(&mut c, p, ".") {
+        return true;
+    }
+    if (k == 1) && !is_at(&mut c, p, "_") {
+        if is_at(&mut c, p + 1, "(") || is_at(&mut c, p + 1, "::") {
+            return true;
+        }
+        if sp_enum(&mut c, pty) {
+            name := tok_text(&mut c, p);
+            return sp_variant(&mut c, ty_arg(&mut c, pty), name) != 0;
+        }
+    }
+    return false;
+}
+// One literal of `ty` in a nested pattern, as the value's word.
+fn sub_literal<a>(c: &a mut C, ty: u64) -> u64 {
+    negative := eat(&mut c, "-").u64();
+    here := c.pos;
+    k := kind(&mut c);
+    mut value := 0;
+    if k == 2 {
+        t := tok_text(&mut c, here);
+        value = literal_value(&mut c, t);
+    } else if k == 4 {
+        value = char_literal(&mut c, here);
+    } else if k == 6 {
+        value = byte_literal(&mut c, here);
+    } else {
+        fail(&mut c, "a nested pattern is `_`, a name, a literal, a range or a variant");
+    }
+    advance(&mut c);
+    if literal_fits(&mut c, ty, value, negative) == 0 {
+        fail(&mut c, "match pattern out of range for the value's type");
+    }
+    if negative != 0 {
+        value = 0.wrap_sub(value);
+    }
+    return value;
+}
+// A refutable pattern for `value` of type `ty`: jumps to `next` when it does not match, appends its
+// shape to `out`, and collects scalar binders, which the arm binds once it is taken.
+fn sub_pattern<a, b, d, e, g>(c: &a mut C, value: u64, ty: u64, next: u64, out: &b mut u64[], names: &d mut u8[][], slots: &e mut u64[], tys: &g mut u64[]) {
+    if eat(&mut c, "_") {
+        out.push(0);
+        return;
+    }
+    if is_bool(&mut c, ty) && (is(&mut c, "true") || is(&mut c, "false")) {
+        v := is(&mut c, "true").u64();
+        advance(&mut c);
+        o(&mut c, "movabsq $");
+        on(&mut c, v);
+        o(&mut c, ",%rcx\n");
+        get(&mut c, value, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        jump(&mut c, "jne", next);
+        out.push(1);
+        out.push(v);
+        return;
+    }
+    if (integer(&mut c, ty) || is_char(&mut c, ty)) && (is(&mut c, "-") || (kind(&mut c) == 2) || (kind(&mut c) == 4) || (kind(&mut c) == 6)) {
+        flip := scalar_keys(&mut c, ty).2;
+        lo := sub_literal(&mut c, ty);
+        klo := lo ^ flip;
+        mut khi := klo;
+        if (kind(&mut c) == 46) && (next_kind(&mut c) == 46) {
+            advance(&mut c);
+            advance(&mut c);
+            inclusive := eat(&mut c, "=");
+            hi := sub_literal(&mut c, ty);
+            khi = hi ^ flip;
+            if (khi < klo) || (!inclusive && (khi == klo)) {
+                fail(&mut c, "empty range pattern");
+            }
+            if !inclusive {
+                khi = khi - 1;
+            }
+        }
+        o(&mut c, "movabsq $");
+        on(&mut c, lo);
+        o(&mut c, ",%rcx\n");
+        get(&mut c, value, "%rax");
+        o(&mut c, "subq %rcx,%rax\nmovq %rax,%rcx\nmovabsq $");
+        on(&mut c, khi - klo);
+        o(&mut c, ",%rax\ncmpq %rcx,%rax\n");
+        jump(&mut c, "jb", next);
+        out.push(2);
+        out.push(klo);
+        out.push(khi);
+        return;
+    }
+    if sp_enum(&mut c, ty) && (is(&mut c, ".") || ((kind(&mut c) == 1) && (is_at(&mut c, c.pos + 1, "(") || is_at(&mut c, c.pos + 1, "::")
+        || (sp_variant(&mut c, ty_arg(&mut c, ty), tok_text(&mut c, c.pos)) != 0)))) {
+        d := ty_arg(&mut c, ty);
+        name := enum_pattern_name(&mut c, d);
+        k := find_field(&mut c, d, name);
+        typed := c.decls[d].repr != NO_TYPE;
+        mut tag := value;
+        if !typed {
+            tag = rec_load(&mut c, value, 0, 0);
+        }
+        enum_tag_compare(&mut c, tag, typed, d, k);
+        jump(&mut c, "jne", next);
+        out.push(3);
+        out.push(k);
+        if eat(&mut c, "(") {
+            pty := field_type(&mut c, ty, k);
+            payload := payload_load(&mut c, value, ty, pty);
+            sub_pattern(&mut c, payload, pty, next, &mut out, &mut names, &mut slots, &mut tys);
+            expect(&mut c, ")");
+        } else {
+            out.push(0);
+        }
+        return;
+    }
+    if kind(&mut c) == 1 {
+        if !scalar(&mut c, ty) {
+            fail(&mut c, "a nested pattern binds only a scalar payload: bind the outer payload, then match it again");
+        }
+        names.push(ident(&mut c));
+        slots.push(value);
+        tys.push(ty);
+        out.push(0);
+        return;
+    }
+    fail(&mut c, "a nested pattern is `_`, a name, a literal, a range or a variant");
+}
 fn enum_or_arm<a, b>(
     c: &a mut C,
     alts: &b u64[],
@@ -75035,6 +75339,9 @@ fn match_statement<a>(c: &a mut C) {
         width = type_args(&mut c, x.ty).len();
     }
     mut hit := u64[0; width];
+    // Unguarded nested payload patterns, by variant: what each partly covers.
+    mut sub_k := u64[];
+    mut sub_p := u64[][];
     mut vslots := u64[];
     mut vkeys := u64[];
     mut vnames := u8[][];
@@ -75176,6 +75483,77 @@ fn match_statement<a>(c: &a mut C) {
         } else {
             k = variant_lookup(&mut c, d, &mut vslots, &mut vkeys, &mut vnames, name);
         }
+        if (union_arm == 0) && !typed && is(&mut c, "(") && payload_refutable(&mut c, field_type(&mut c, x.ty, k)) {
+            // `V(pattern)`: the payload is tested in place; nothing is taken from the value.
+            pty := field_type(&mut c, x.ty, k);
+            mut next := label(&mut c);
+            enum_tag_compare(&mut c, tag, typed, d, k);
+            jump(&mut c, "jne", next);
+            payload := payload_load(&mut c, xt, x.ty, pty);
+            expect(&mut c, "(");
+            mut child := u64[];
+            mut bnames := u8[][];
+            mut bslots := u64[];
+            mut btys := u64[];
+            sub_pattern(&mut c, payload, pty, next, &mut child, &mut bnames, &mut bslots, &mut btys);
+            expect(&mut c, ")");
+            mut prior := u64[][];
+            for i in sub_k.len() {
+                if sub_k[i] == k {
+                    prior.push(sub_p[i].copy());
+                }
+            }
+            if (hit[k] != 0) || sp_covered(&mut c, &child, pty, &prior) {
+                fail(&mut c, "unreachable match arm: earlier arms already match every value of this pattern");
+            }
+            if !is(&mut c, "if") {
+                sub_k.push(k);
+                sub_p.push(child.copy());
+                prior.push(child.copy());
+                any := u64[0];
+                if sp_covered(&mut c, &any, pty, &prior) {
+                    tag_seen(&mut c, &mut seen, &mut hit, k);
+                }
+            }
+            mark := c.locals.len();
+            payloads := c.resources.len();
+            for i in bnames.len() {
+                bind(&mut c, bnames[i].copy(), btys[i], bslots[i], 0);
+            }
+            if eat(&mut c, "if") {
+                before = arm_guard(&mut c, next, &before);
+            }
+            if byref == 0 {
+                get(&mut c, xt, "%rdi");
+                drop_call(&mut c, x.ty);
+            }
+            expect(&mut c, "=>");
+            if byref != 0 || borrowed {
+                arm_scrutinee(&mut c, sslot, sty);
+            }
+            arm_body(&mut c);
+            if c.terminated == 0 {
+                cleanup(&mut c, payloads);
+            }
+            pop_resources(&mut c, payloads);
+            pop_locals(&mut c, mark);
+            if c.terminated == 0 {
+                edge := ownership::snapshot(&c.check);
+                if have != 0 {
+                    ownership::merge(&mut exits, &edge);
+                } else {
+                    exits = edge;
+                    have = 1;
+                }
+            }
+            jump(&mut c, "jmp", end);
+            mark(&mut c, next);
+            if !eat(&mut c, ",") && !(block_arm_ended(&mut c) && !is(&mut c, "}")) {
+                expect(&mut c, "}");
+                break;
+            }
+            continue;
+        }
         // `V(..) if guard`: the payload parentheses, then the guard. A guarded arm covers nothing.
         mut after := c.pos;
         if is(&mut c, "(") {
@@ -75309,6 +75687,26 @@ fn match_statement<a>(c: &a mut C) {
         }
     }
     if (seen.len() != count) && (default == 0) {
+        // A variant nested patterns cover only in part: name a payload none of them matches.
+        for v in count {
+            if hit[v] == 0 {
+                mut children := u64[][];
+                for i in sub_k.len() {
+                    if sub_k[i] == v {
+                        children.push(sub_p[i].copy());
+                    }
+                }
+                if children.len() != 0 {
+                    vty := field_type(&mut c, x.ty, v);
+                    mut said := copy_bytes("non-exhaustive match: `");
+                    push_bytes(&mut said, c.fields[c.decls[d].first + v].name);
+                    said.push(40);
+                    push_bytes(&mut said, sp_witness(&mut c, vty, &children));
+                    push_bytes(&mut said, ")` is not covered (add an arm for it, or a _ arm)");
+                    fail_at(&mut c, scrut_at, said);
+                }
+            }
+        }
         msg := uncovered_msg(&mut c, d, x.ty, &seen, count);
         fail_at(&mut c, scrut_at, msg);
     }
