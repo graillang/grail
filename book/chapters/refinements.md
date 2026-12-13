@@ -268,6 +268,20 @@ calls the field's or the element's helper directly, and a `dyn` value's drop is 
 vtable to the drop helper of every concrete type that vtable can hold, because the compiler built
 that vtable itself.
 
+A claim also covers dropping what the function owns, including owned callable parameters it never
+calls. In `@no_alloc fn sink(f: Fn() -> u64)`, the parameter type becomes
+`Fn<drop(no_alloc)>() -> u64`. Each caller must prove that the closure it passes cleans up its
+captures without allocating:
+
+```
+error[E6122]: callable cleanup may violate the declared effect bound
+```
+
+Write the cleanup bound yourself when storing a callable or passing one on:
+`Fn<drop(no_alloc, no_panic)>() -> u64`. An owned erased callable whose type states no bound may do
+anything when dropped. Freeing memory is not a failure for `@no_panic`; the allocator stops only if
+the heap is already corrupt.
+
 `@no_block` claims that a function never waits: no lock that can park, no sleep, no channel receive,
 no file or socket I/O, no join on unfinished work, and no C function that is not declared
 `extern "C" nonblocking`. Non-parking operations - `try_lock`, `try_acquire`, atomics - are fine, and

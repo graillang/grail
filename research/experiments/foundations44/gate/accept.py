@@ -422,6 +422,8 @@ impl Drop for Token {{ fn drop(&mut self) {{ {body} }} }}
 fn main() -> u64 {{ t:=Token{{x:1}}; return sink(|| t.x); }}"""
         c.check(claim, src, "S08")
         c.check("quiet " + claim, src.replace(body, ""))
+        c.check("forward " + claim, src.replace("fn main()", "fn pass(f: Fn() -> u64) -> u64 { return sink(f); }\nfn main()").replace("sink(|| t.x)", "pass(|| t.x)"), "S08")
+        c.check("value " + claim, src.replace("return sink(|| t.x)", f"h: fn(Fn<drop({claim})>() -> u64) -> u64 = sink; return h(|| t.x)"), "S08")
         c.check(
             "direct " + claim,
             src.replace("Fn() -> u64", "Token").replace("|| t.x", "t"),

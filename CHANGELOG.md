@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Effect claims now cover cleanup of owned callable values even when they are never called. Claims bound erased callable parameters (`Fn<drop(no_alloc)>`), callers prove captured cleanup (E6122), and unbounded erased disposal is unknown. Heap frees no longer count as failures under `@no_panic`.
+
 - Implicit destruction keeps held borrows live through user `Drop` glue, including nested values, vector elements and shared owners. Drop borrowers before changing or consuming their source (E6121).
 
 - Guarded match alternatives no longer count toward exhaustiveness or hide a later unguarded literal. Incomplete guarded boolean matches report E6148.

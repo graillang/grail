@@ -284,10 +284,11 @@ Anything else is refused, and the refusal names what is missing.
 
 - **A `dyn` value of a public interface** keeps an honest unknown: an implementation from another
   module may be the one dropped (*The `dyn` drop*).
-- **A closure's environment drop** goes through the slot the closure's own body installed
-  (`call_dispatch_out`): the captures' drop helpers are reached by the compiler's dispatch, and the
-  compiled bodies of those helpers are what the fixpoint sees, but the slot itself is not resolved to
-  a symbol the way a vtable's is.
+- **A closure's environment drop** is followed to the environment's helper when the closure's type
+  is concrete. An erased owned callable is an unknown edge except for what its type's cleanup bound
+  `drop(no_alloc, no_panic, no_block, deterministic)` excludes. A function's claims add that bound
+  to its erased callable parameters. Converting a concrete closure to a bounded type records an edge
+  to its environment's helper, checked after solving (`E6122`).
 - **A `drop` of a `dyn` value is an over-approximation** over the interface's recorded vtables, so a
   `@no_alloc` function that drops a `dyn I` is refused when *any* implementation's `Drop` allocates,
   even if the value that flows there is one that does not.
