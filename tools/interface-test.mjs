@@ -36,6 +36,9 @@ import { dirname, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { assemble, buildCompiler, command, compilerSources, emulations, hostTarget, linkInputs, root, targetName, triples } from './native.mjs';
 
+// The interface format this compiler reads, so the refusal checks follow every format bump.
+const IFACE_VERSION = /const IFACE_VERSION: u64 = (\d+);/.exec(readFileSync(join(root, 'compiler/native.grl'), 'utf8'))[1];
+
 const flags = process.argv.slice(2);
 const target = targetName(flags.includes('--target') ? flags[flags.indexOf('--target') + 1] : hostTarget);
 const full = flags.includes('--full');
@@ -679,22 +682,22 @@ pub fn twice(x: u64) -> u64 {
 
   // (c4) an old version is refused by number, before anything else is read.
   const old = Buffer.from(original);
-  old[4] = 19;
+  old[4] = Number(IFACE_VERSION) - 1;
   repin(old);
   const version = compile(files, join(directory, 'version'), ['--interface', ifaces]);
   assert.equal(version.status, 1, 'an interface written by another compiler must be refused');
-  assert.match(version.output, /was written in interface format 19/, `the version refusal must name the version it found: ${version.output}`);
-  assert.match(version.output, /this compiler reads format 20/, 'the version refusal must name the version this compiler reads');
+  assert.match(version.output, new RegExp(`was written in interface format ${Number(IFACE_VERSION) - 1}(?!\\d)`), `the version refusal must name the version it found: ${version.output}`);
+  assert.match(version.output, new RegExp(`this compiler reads format ${IFACE_VERSION}(?!\d)`), 'the version refusal must name the version this compiler reads');
 
   // ... and a file from a *newer* compiler is refused by name as well: a version this compiler
   // does not know is never half-read.
   const future = Buffer.from(original);
-  future[4] = 21;
+  future[4] = Number(IFACE_VERSION) + 1;
   repin(future);
   const ahead = compile(files, join(directory, 'future'), ['--interface', ifaces]);
   assert.equal(ahead.status, 1, 'an interface written by a newer compiler must be refused');
-  assert.match(ahead.output, /was written in interface format 21 by a newer compiler/, `the future-version refusal must name the version it found: ${ahead.output}`);
-  assert.match(ahead.output, /this one reads format 20/, 'the future-version refusal must name the version this compiler reads');
+  assert.match(ahead.output, new RegExp(`was written in interface format ${Number(IFACE_VERSION) + 1} by a newer compiler`), `the future-version refusal must name the version it found: ${ahead.output}`);
+  assert.match(ahead.output, new RegExp(`this one reads format ${IFACE_VERSION}(?!\d)`), 'the future-version refusal must name the version this compiler reads');
 
   // ... a truncated file is refused as truncated.
   repin(Buffer.from(original.subarray(0, Math.floor(original.length * 0.6))));
@@ -1101,7 +1104,7 @@ function proveGenericBodies() {
   const ifaces = emit(all, directory);
   const generic = join(ifaces, 'generic.iface');
   const text = dump(generic);
-  assert.match(text, /^grail-interface 20$/m, 'generics: the interface does not carry the current format version');
+  assert.match(text, new RegExp(`^grail-interface ${IFACE_VERSION}$`, 'm'), 'generics: the interface does not carry the current format version');
   assert.match(text, /^fn generic::twice <1> /m, 'generics: generic.iface does not declare the template');
   assert.match(text, /^\s*body$/m, 'generics: generic.iface carries no body section');
   // The body is the template's own source text, one `|` row per line, readable in a diff.
