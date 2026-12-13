@@ -142,7 +142,7 @@ ci-plan:
 
 # Run tooling unit/static checks; no compiler or QEMU needed.
 test-tooling:
-    bun test tools/platforms.test.mjs tools/archive.test.mjs tools/sign.test.mjs tools/objects.test.mjs
+    bun test tools/platforms.test.mjs tools/archive.test.mjs tools/sign.test.mjs tools/objects.test.mjs tools/toolchain.test.mjs
     bun tools/ci.mjs lint
 
 # Build the compiler for a platform (e.g. just build-platform linux-x86_64).

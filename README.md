@@ -73,6 +73,7 @@ fn main() {
 - **Build / cross-compile:** [compiler/README.md](compiler/README.md).
 - **Semantics:** [compiler/NATIVE.md](compiler/NATIVE.md).
 - **Tests:** `bun tools/test-native.mjs` and `bun tools/book.mjs check`.
+- **Pin an app's Grail:** `.grail-toolchain` and `bun tools/toolchain.mjs`, see [docs/toolchains.md](docs/toolchains.md).
 - **Cross-platform CI / release tooling:** [docs/tooling/cross-platform-ci.md](docs/tooling/cross-platform-ci.md).
 - **LSP / debugger / profiler plan:** [docs/tooling/lsp-debugger-profiler.md](docs/tooling/lsp-debugger-profiler.md).
 - **Sampling profiler (Linux x86-64):** `grail profile --rate N -- PROGRAM`; see
