@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Compile-time calls:** repeated scalar calls reuse results within the same compiler snapshot, without bypassing work or recursion limits.
+
 - **Reflection:** interpreted calls can iterate fields and variants, including shared record projections with the same access checks as compiled code.
 
 - **Generic calls:** compile-time calls such as `@scale<3>(4)` accept explicit type and value arguments, checked as ordinary calls check them.

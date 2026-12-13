@@ -31890,11 +31890,12 @@ struct CtMachine {
     objects: CVal[][],
     checked: u64[],
     checked_maps: u64[][],
+    memo: u64[][],
     roots: u8[][],
     active: u64
 }
 fn ct_machine() -> CtMachine {
-    return CtMachine { fuel: 4000000, depth: 0, floor: 0, names: u8[][], locals: CVal[], objects: CVal[][], checked: u64[], checked_maps: u64[][], roots: u8[][], active: 0 };
+    return CtMachine { fuel: 4000000, depth: 0, floor: 0, names: u8[][], locals: CVal[], objects: CVal[][], checked: u64[], checked_maps: u64[][], memo: u64[][], roots: u8[][], active: 0 };
 }
 fn ct_refuse<a>(c: &a mut C) {
     fail(&mut c, "constant cannot be evaluated within the checked subset");
@@ -32143,6 +32144,28 @@ fn ct_typed<a>(c: &a mut C, v: CVal, ty: u64) -> CVal {
     ct_refuse(&mut c);
     return ct_val(0, 0);
 }
+// Entries belong to one compiler invocation: its immutable declaration graph,
+// target and frozen inputs form the namespace. No arena indices or executable
+// operations cross roots. A collision only evicts an entry; compare every word.
+fn ct_memo_key<a, b, d>(c: &a mut C, f: u64, map: &b u64[], args: &d CVal[], ret: u64) -> u64[] {
+    if (map.len() + args.len() > 64) || (!integer(&mut c, ret) && !is_bool(&mut c, ret)) { return u64[]; }
+    mut key := u64[f, c.ct.depth, ret, map.len()];
+    for i in map.len() { key.push(map[i]); }
+    for i in args.len() {
+        ty := args[i].ty;
+        if !integer(&mut c, ty) && !is_bool(&mut c, ty) { return u64[]; }
+        key.push(ty);
+        key.push(args[i].value);
+    }
+    return key;
+}
+fn ct_memo_equal<a, b>(entry: &a u64[], key: &b u64[]) -> bool {
+    if entry.len() != key.len() + 2 { return false; }
+    for i in key.len() {
+        if key[i] != entry[i] { return false; }
+    }
+    return true;
+}
 fn ct_call<a>(c: &a mut C) -> CVal {
     f := ct_lookup_call(&mut c);
     mut map := ct_arguments(&mut c, f);
@@ -32187,6 +32210,20 @@ fn ct_call<a>(c: &a mut C) -> CVal {
         ret = bind_types(&mut c, ret, &map);
     }
     ct_certify(&mut c, f, &map);
+    mut key := ct_memo_key(&mut c, f, &map, &args, ret);
+    mut slot := 0;
+    if key.len() != 0 {
+        slot = spec_hash(f, &key) & 511;
+        if (slot < c.ct.memo.len()) && ct_memo_equal(&c.ct.memo[slot], &key) {
+            cost := c.ct.memo[slot][key.len()];
+            // If a replay would overflow, run normally to fail at the correct site.
+            if cost <= c.ct.fuel {
+                ct_charge(&mut c, cost);
+                return ct_val(c.ct.memo[slot][key.len() + 1], ret);
+            }
+        }
+    }
+    before := c.ct.fuel;
     saved := ct_body(&mut c, f, &map);
     for i in count {
         name := c.funcs[f].pnames[i].copy();
@@ -32198,6 +32235,12 @@ fn ct_call<a>(c: &a mut C) -> CVal {
     }
     result := ct_typed(&mut c, v, ret);
     ct_leave(&mut c, saved);
+    if key.len() != 0 {
+        while c.ct.memo.len() <= slot { c.ct.memo.push(u64[]); }
+        key.push(before - c.ct.fuel);
+        key.push(result.value);
+        c.ct.memo[slot] = key;
+    }
     return result;
 }
 fn ct_condition<a>(c: &a mut C) -> bool {

@@ -6,6 +6,12 @@ expressions, `size_of`, `align_of`, `target`. C2: value parameters on functions 
 type. C3: `NAME := f(...);` and `@f(...)` interpret a direct call. C4:
 `@for f in fields(T)` / `variants(E)` with `f.name`, `f.index` and `x.@f`, and `@embed("path")`.
 
+Scalar-call memoization is scoped to a compiler invocation: one immutable source and declaration
+snapshot, target and set of frozen inputs. A bounded direct-mapped table compares the exact
+function, generic bindings, result type, typed arguments and entry depth. Hits pay the original
+work charge; if the remaining budget is insufficient the interpreter runs to the failing site.
+No evaluated code or arena references are serialized or reused across compilations.
+
 Grail runs code at compile time with one sigil, `@`. Everything Zig's `comptime` does - constants,
 static branches, unrolled loops, value parameters, reflection, compile errors - is spelled with `@`
 in front of the construct it changes, and nothing else is new syntax. The aim is Zig's model (the
