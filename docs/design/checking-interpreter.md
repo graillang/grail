@@ -138,17 +138,18 @@ threads):
 
 | | cases |
 | --- | --- |
-| runnable corpus cases | 1180 |
-| run to the pinned result | 1115 (94.5%) |
+| runnable corpus cases | 1216 |
+| run to the pinned result | 1145 (94.2%) |
+| a data race the interpreter reports (`knownRaces`, `Arc::drop`) | 2 |
 | unsupported: other system calls (files, sockets, `statx`) | 21 |
-| over the instruction budget (exhaustive float sweeps, million-node drops, heavy thread tests) | 13 |
-| unsupported: SIMD lines | 12 |
-| unsupported: foreign functions (libc, sockets, TLS) | 11 |
+| over the instruction budget (exhaustive float sweeps, million-node drops, heavy thread tests) | 15 |
+| unsupported: SIMD lines | 13 |
+| unsupported: foreign functions (libc, sockets, TLS) | 12 |
 | unsupported: processes (`fork`) | 8 |
 | mismatched | 0 |
 
-No corpus case reports a memory error: the interpreter's checks agree with the corpus that its
-programs are clean.
+Apart from the two `Arc::drop` races, no corpus case reports an error: the interpreter's checks
+agree with the corpus that its programs are clean.
 
 `GRAIL_INTERP_TRACE=1` prints a line every 4M instructions: which thread runs where, the thread
 states, and the sizes of the interpreter's own tables - what to look at when a run is slow.
