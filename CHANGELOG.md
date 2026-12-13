@@ -14,6 +14,8 @@
 
 - **Sleep timers:** On Linux, sleeping tasks are entries in one reactor timer heap instead of a `timerfd` each. Thousands of sleepers no longer exhaust `RLIMIT_NOFILE` or force sleeps onto blocking replacement threads.
 
+- **Task stacks:** Linux task stacks opt out of transparent huge pages, so an idle task no longer pins a 2 MiB page.
+
 - **Cancelled descriptor I/O:** `host::read_fd` and `host::write_fd` no longer report a cancelled wait as EOF or a short write. The task ends with kind 16 (`try_join` sees it), so a cancelled download is never mistaken for a complete one.
 
 - **Deterministic task tests:** `GRAIL_TEST_SCHED_SEED` runs tasks on one seeded worker with virtual time. `GRAIL_TEST_SCHED_STEPS`, `_TRACE` and `_REPLAY` bound, record and replay schedules; a deadlock names every task's wait. [Deterministic schedules](docs/testing.md#deterministic-task-schedules).
