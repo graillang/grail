@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **json:** `Options` fields declare their defaults, so `json::Options { max_depth: 32, .. }` changes one setting.
+
 - **Maps:** a `[K: V]` map's storage (`codes`, `keys`, `values`, `slots`, `base`) and its entry handles' fields are private, so code outside `hashmap` cannot desynchronise the index from the entries. Use the methods (`get`, `insert`, `entry`, `keys`, `key_at`, ...).
 
 - **Vector sort:** `sort` on an `order::Ord` vector uses `sort_by`'s index merge instead of a recursive merge that allocated at every level: 2.5× fewer instructions in development builds and a quarter fewer with `--release` on 200,000 integers. The order is the same (stable).
