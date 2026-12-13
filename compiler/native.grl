@@ -254,7 +254,8 @@ struct Func {
     no_alloc: u64,
     no_panic: u64,
     // 1 for `@no_block`: the body and everything it calls makes no blocking call.
-    no_block: u64
+    no_block: u64,
+    deterministic: u64
 }
 struct Interface {
     module: u8[],
@@ -1365,6 +1366,10 @@ struct C {
     // `@no_block` (docs/design/effects.md, "Blocking"): the claim, the record's own fact, the solved
     // fact and its witness, as for `panic`; and whether the record is a failure entry, whose
     // `block` never reaches a caller (a failure ends the frame the claim is about).
+    // Determinism is inferred even for unannotated helpers. Zero means proved.
+    fx_attr_det: u64[],
+    fx_det: u64[],
+    fx_det_via: u64[],
     fx_attr_block: u64[],
     fx_own_block: u64[],
     fx_block: u64[],
@@ -1392,6 +1397,7 @@ struct C {
     fx_pending_alloc: u64,
     fx_pending_panic: u64,
     fx_pending_block: u64,
+    fx_pending_det: u64,
     fx_bounded: u64,
     // Whether the body being recorded is trusted code (the runtime, a drop helper) and how many calls
     // it has recorded.
@@ -16438,6 +16444,7 @@ fn builtin_drop_interface<a>(c: &a mut C) {
                 no_alloc: 0,
                 no_panic: 0,
                 no_block: 0,
+                deterministic: 0,
             }
         );
     index := c.funcs.len() - 1;
@@ -16498,6 +16505,7 @@ fn builtin_ordinal_interface<a>(c: &a mut C) {
                 no_alloc: 0,
                 no_panic: 0,
                 no_block: 0,
+                deterministic: 0,
             }
         );
     index := c.funcs.len() - 1;
@@ -24174,6 +24182,7 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
                 no_alloc: 0,
                 no_panic: 0,
                 no_block: 0,
+                deterministic: 0,
             }
         );
     return;
@@ -24944,6 +24953,7 @@ fn fx_unit_record<a, b>(c: &a mut C, sym: &b [u8], text_mark: u64, at: u64, edge
     iface_w1(&mut out, c.fx_own_alloc[kk]);
     iface_w1(&mut out, c.fx_own_panic[kk]);
     iface_w1(&mut out, c.fx_own_block[kk]);
+    iface_w1(&mut out, c.fx_det[kk]);
     iface_w1(&mut out, c.fx_entry_panic[kk]);
     iface_wv(&mut out, c.fx_body_calls[last]);
     mut n := 0;
@@ -24974,6 +24984,7 @@ fn fx_unit_replay<a, b>(c: &a mut C, data: &b [u8], text_at: u64, at: u64, claim
     own_a := iface_r1(&mut p);
     own_p := iface_r1(&mut p);
     own_b := iface_r1(&mut p);
+    det := iface_r1(&mut p);
     entry := iface_r1(&mut p);
     calls := iface_rv(&mut p);
     k := fx_sym(&mut c, sym) - 1;
@@ -24984,6 +24995,7 @@ fn fx_unit_replay<a, b>(c: &a mut C, data: &b [u8], text_at: u64, at: u64, claim
     c.fx_own_alloc[k] = own_a;
     c.fx_own_panic[k] = own_p;
     c.fx_own_block[k] = own_b;
+    c.fx_det[k] = det;
     c.fx_block_thru[k] = 0;
     c.fx_entry_panic[k] = entry;
     if claim_block != 0 {
@@ -25486,6 +25498,7 @@ fn fn_surface_build<a>(c: &a mut C) {
         no_alloc := c.funcs[i].no_alloc;
         no_panic := c.funcs[i].no_panic;
         no_block := c.funcs[i].no_block;
+        det := c.funcs[i].deterministic;
         unsafe_fn := c.funcs[i].unsafe_fn;
         raw := c.funcs[i].raw;
         owner := c.funcs[i].owner;
@@ -25502,6 +25515,7 @@ fn fn_surface_build<a>(c: &a mut C) {
         iface_wv(&mut buf, no_alloc);
         iface_wv(&mut buf, no_panic);
         iface_wv(&mut buf, no_block);
+        iface_wv(&mut buf, det);
         iface_wv(&mut buf, unsafe_fn);
         iface_wv(&mut buf, raw);
         iface_wv(&mut buf, contract);
@@ -25792,6 +25806,7 @@ fn fn_surface_now<a>(c: &a mut C) -> u8[] {
         no_alloc := c.funcs[i].no_alloc;
         no_panic := c.funcs[i].no_panic;
         no_block := c.funcs[i].no_block;
+        det := c.funcs[i].deterministic;
         owner := c.funcs[i].owner;
         arity := c.funcs[i].types;
         iface_ws(&mut out, m);
@@ -25804,6 +25819,7 @@ fn fn_surface_now<a>(c: &a mut C) -> u8[] {
         iface_wv(&mut out, no_alloc);
         iface_wv(&mut out, no_panic);
         iface_wv(&mut out, no_block);
+        iface_wv(&mut out, det);
         iface_wv(&mut out, owner);
         iface_wv(&mut out, arity);
         iface_wv(&mut out, npar);
@@ -26725,6 +26741,9 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_body: copy_numbers(&s.fx_body),
         fx_attr_alloc: copy_numbers(&s.fx_attr_alloc),
         fx_attr_panic: copy_numbers(&s.fx_attr_panic),
+        fx_attr_det: copy_numbers(&s.fx_attr_det),
+        fx_det: copy_numbers(&s.fx_det),
+        fx_det_via: copy_numbers(&s.fx_det_via),
         fx_attr_block: copy_numbers(&s.fx_attr_block),
         fx_own_block: copy_numbers(&s.fx_own_block),
         fx_block: copy_numbers(&s.fx_block),
@@ -26749,6 +26768,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_pending_alloc: s.fx_pending_alloc,
         fx_pending_panic: s.fx_pending_panic,
         fx_pending_block: s.fx_pending_block,
+        fx_pending_det: s.fx_pending_det,
         fx_bounded: s.fx_bounded,
         fx_trusted: s.fx_trusted,
         fx_calls: 0,
@@ -28042,6 +28062,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     claimed_alloc := c.fx_pending_alloc.replace(0);
     claimed_panic := c.fx_pending_panic.replace(0);
     claimed_block := c.fx_pending_block.replace(0);
+    deterministic := c.fx_pending_det.replace(0);
     if (pass == 3) && (c.dr_on != 0) && (c.current_spec == 0) && (c.validating == 0) && (c.par_on == 0) && (unsafe_fn == 0) {
         if dr_fast(&mut c, position, claimed_alloc, claimed_panic, claimed_block) {
             return;
@@ -28470,6 +28491,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                     no_alloc: claimed_alloc,
                     no_panic: claimed_panic,
                     no_block: claimed_block,
+                    deterministic: deterministic,
                 }
             );
         index := c.funcs.len();
@@ -28956,6 +28978,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     // `unsafe` block, and the caller owes the block instead.
     depth := c.unsafe_depth;
     if unsafe_fn != 0 {
+        fx_det_local(&mut c, DET_UNSAFE);
         c.unsafe_depth = depth + 1;
     }
     // The facts of this body start at its entry, where a refined parameter holds because the entry
@@ -29554,6 +29577,7 @@ fn interface_declaration<a>(c: &a mut C, pass: u64) {
                     no_alloc: 0,
                     no_panic: 0,
                     no_block: 0,
+                    deterministic: 0,
                 }
             );
         index := c.funcs.len() - 1;
@@ -30523,7 +30547,7 @@ fn implementation<a>(c: &a mut C, pass: u64) {
             // A method carries effect claims the way a function does: `@no_alloc pub fn find(..)`.
             while kind(&mut c) == 64 {
                 if fx_attr_form(&mut c) == 0 {
-                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic` and `@no_block` only");
+                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block` and `@deterministic` only");
                 }
             }
             public := parse_visibility(&mut c);
@@ -35019,6 +35043,7 @@ fn static_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
     if k == 0 {
         return val(0, NO_TYPE);
     }
+    fx_det_local(&mut c, DET_STATIC);
     ty := c.statics[k - 1].ty;
     real_mod := c.statics[k - 1].module.copy();
     real_name := c.statics[k - 1].name.copy();
@@ -38593,6 +38618,13 @@ fn fx_attr_form<a>(c: &a mut C) -> u64 {
         c.fx_any = 1;
         return 1;
     }
+    if same(word, "deterministic") {
+        advance(&mut c);
+        advance(&mut c);
+        c.fx_pending_det = 1;
+        c.fx_any = 1;
+        return 1;
+    }
     if same(word, "no_block") {
         advance(&mut c);
         advance(&mut c);
@@ -38654,6 +38686,9 @@ fn fx_sym<a, b>(c: &a mut C, sym: &b [u8]) -> u64 {
     c.fx_fn_file.push(0);
     c.fx_fn_pos.push(0);
     c.fx_entry_panic.push(0);
+    c.fx_attr_det.push(0);
+    c.fx_det.push(0);
+    c.fx_det_via.push(0);
     c.fx_attr_block.push(0);
     c.fx_own_block.push(0);
     c.fx_block.push(0);
@@ -38701,6 +38736,7 @@ fn fx_begin<a, b, d>(c: &a mut C, sym: &b [u8], name: &d [u8], file: u64, pos: u
     c.fx_own_alloc[k] = 0;
     c.fx_own_panic[k] = 0;
     c.fx_own_block[k] = 0;
+    c.fx_det[k] = 0;
     c.fx_block_thru[k] = 0;
     mut display := copy_bytes(name);
     mut claim_alloc := no_alloc;
@@ -38719,6 +38755,7 @@ fn fx_begin<a, b, d>(c: &a mut C, sym: &b [u8], name: &d [u8], file: u64, pos: u
         if c.funcs[template].no_panic != 0 {
             claim_panic = 1;
         }
+        c.fx_attr_det[k] = c.funcs[template].deterministic;
         if c.funcs[template].no_block != 0 {
             claim_block = 1;
         }
@@ -38738,6 +38775,9 @@ fn fx_begin<a, b, d>(c: &a mut C, sym: &b [u8], name: &d [u8], file: u64, pos: u
     c.fx_entry_panic[k] = 0;
     trusted := c.raw;
     c.fx_trusted = trusted;
+    if trusted != 0 {
+        c.fx_det[k] = DET_CALL;
+    }
     edges := c.fx_edge_from.len();
     c.fx_edge_mark = edges;
     c.fx_calls = 0;
@@ -39108,6 +39148,7 @@ fn fx_helper<a, b>(c: &a mut C, sym: &b [u8]) {
     c.fx_own_alloc[k] = 0;
     c.fx_own_panic[k] = 0;
     c.fx_own_block[k] = 0;
+    c.fx_det[k] = 0;
     c.fx_block_thru[k] = 0;
     c.fx_trusted = 1;
     c.fx_calls = 0;
@@ -39235,6 +39276,72 @@ fn fx_func_symbol<a>(c: &a mut C, i: u64) -> u8[] {
     mangle_into(&mut out, plat, m, n);
     return out;
 }
+// A deterministic boundary is an obligation, never an assumption. Only these
+// runtime operations have value semantics: checked failure, sequence storage
+// and access. Unknown runtime operations (including future ones) fail closed.
+fn fx_det_runtime<a>(s: &a [u8]) -> bool {
+    return same(s, "rt_trap") || same(s, "rt_refine") || same(s, "rt_abort")
+        || same(s, "rt_fail") || same(s, "rt_error") || fx_index_accessor(s)
+        || same(s, "rt_new") || same(s, "rt_drop_seq")
+        || same(s, "rt_push") || same(s, "rt_pushb") || same(s, "rt_push4")
+        || same(s, "rt_alloc") || same(s, "rt_free") || same(s, "rt_view_free");
+}
+// Direct, non-call operations which introduce state outside the explicit inputs.
+const DET_UNSAFE: u64 = 1;
+const DET_STATIC: u64 = 2;
+const DET_ATOMIC: u64 = 3;
+const DET_CALL: u64 = 4;
+fn fx_det_local<a>(c: &a mut C, cause: u64) {
+    if c.fx_cur != 0 {
+        c.fx_det[c.fx_cur - 1] = cause;
+    }
+}
+fn fx_det_report<a>(c: &a mut C, root: u64) {
+    mut msg := copy_bytes("`@deterministic` cannot verify `");
+    push_bytes(&mut msg, c.fx_fn_name[root]);
+    push_bytes(&mut msg, "`: ");
+    mut k := root;
+    mut at_file := c.fx_fn_file[root];
+    mut at_pos := c.fx_fn_pos[root];
+    loop {
+        if c.fx_fn_name[k].len() == 0 {
+            push_bytes(&mut msg, c.fx_syms[k]);
+        } else {
+            push_bytes(&mut msg, c.fx_fn_name[k]);
+        }
+        push_bytes(&mut msg, " -> ");
+        if c.fx_det_via[k] == 0 {
+            if c.fx_det[k] == DET_STATIC {
+                push_bytes(&mut msg, "static state");
+            } else if c.fx_det[k] == DET_ATOMIC {
+                push_bytes(&mut msg, "atomic access");
+            } else if c.fx_det[k] == DET_UNSAFE {
+                push_bytes(&mut msg, "unsafe code");
+            } else {
+                push_bytes(&mut msg, "unverified module effect");
+            }
+            break;
+        }
+        e := c.fx_det_via[k] - 1;
+        if k == root {
+            at_file = c.fx_edge_file[e];
+            at_pos = c.fx_edge_pos[e];
+        }
+        to := c.fx_edge_to[e];
+        if (to == 0) || (c.fx_det[to - 1] == 0) || ((c.fx_edge_kind[e] & 128) != 0)
+            || starts_with(c.fx_edge_name[e], "rt_") || starts_with(c.fx_edge_name[e], "_rt_")
+            || starts_with(c.fx_edge_name[e], "f_host_") || starts_with(c.fx_edge_name[e], "_f_host_") {
+            if c.fx_edge_name[e].len() != 0 {
+                push_bytes(&mut msg, c.fx_edge_name[e]);
+            } else {
+                push_bytes(&mut msg, "indirect call");
+            }
+            break;
+        }
+        k = to - 1;
+    }
+    fx_fail(&mut c, at_file, at_pos, msg);
+}
 // The declarations' attributes, then the edges, then the fixpoint over them. A function's own
 // allocation and failure (the runtime's roots) are its starting facts; a call passes its callee's
 // facts on, so a chain of plain functions is followed to the `rt_alloc` (or the `rt_abort`) at the end
@@ -39245,11 +39352,15 @@ fn fx_solve<a>(c: &a mut C) {
         na := c.funcs[i].no_alloc;
         np := c.funcs[i].no_panic;
         nb := c.funcs[i].no_block;
-        if (na != 0) || (np != 0) || (nb != 0) {
+        det := c.funcs[i].deterministic;
+        if (na != 0) || (np != 0) || (nb != 0) || (det != 0) {
             sym := fx_func_symbol(&mut c, i);
             if sym.len() != 0 {
                 k := fx_sym(&mut c, sym) - 1;
                 if k < c.fx_attr_alloc.len() {
+                    if det != 0 {
+                        c.fx_attr_det[k] = 1;
+                    }
                     if na != 0 {
                         c.fx_attr_alloc[k] = 1;
                     }
@@ -39298,7 +39409,7 @@ fn fx_solve<a>(c: &a mut C) {
     mut db := u64[0; n];
     mut work := u64[];
     for k in n {
-        if (c.fx_alloc[k] != 0) || (c.fx_panic[k] != 0) || (c.fx_block[k] != 0) {
+        if (c.fx_alloc[k] != 0) || (c.fx_panic[k] != 0) || (c.fx_block[k] != 0) || (c.fx_det[k] != 0) {
             work.push(k);
         }
     }
@@ -39338,6 +39449,21 @@ fn fx_solve<a>(c: &a mut C) {
             }
         }
         mut set := 0;
+        // A runtime entry is opaque unless explicitly audited. Never use its
+        // spelling to exempt a foreign declaration or an indirect call.
+        name := c.fx_edge_name[e][..];
+        off := ((name.len() != 0) && (name[0] == 95)).u64();
+        runtime := starts_with(name[off..], "rt_");
+        foreign := (kind & 128) != 0;
+        if runtime && !foreign && fx_det_runtime(name[off..]) {
+            c.fx_edge_kind[e] = kind | 256;
+        } else if (c.fx_det[from] == 0) && (runtime || foreign || (to == 0)
+            || starts_with(name[off..], "f_host_")
+            || ((c.fx_body[to - 1] == 0) && ((c.fx_row[to - 1] == 0) || (c.fx_det[to - 1] != 0)))) {
+            c.fx_det[from] = DET_CALL;
+            c.fx_det_via[from] = e + 1;
+            set = 1;
+        }
         if (a != 0) && (c.fx_alloc[from] == 0) {
             c.fx_alloc[from] = 1;
             da[from] = 1;
@@ -39393,6 +39519,11 @@ fn fx_solve<a>(c: &a mut C) {
             if (c.fx_block[k] != 0) && (c.fx_block[from] == 0) && (c.fx_fail_entry[k] == 0) {
                 c.fx_block[from] = 1;
                 db[from] = db[k] + 1;
+                set = 1;
+            }
+            if (c.fx_det[k] != 0) && (c.fx_det[from] == 0) && ((c.fx_edge_kind[e] & 256) == 0) {
+                c.fx_det[from] = DET_CALL;
+                c.fx_det_via[from] = e + 1;
                 set = 1;
             }
             if set != 0 {
@@ -39831,6 +39962,9 @@ fn fx_report<a>(c: &a mut C) {
         return;
     }
     for k in c.fx_syms.len() {
+        if (c.fx_body[k] != 0) && (c.fx_attr_det[k] != 0) && (c.fx_det[k] != 0) {
+            fx_det_report(&mut c, k);
+        }
         if k >= c.fx_attr_alloc.len() {
             continue;
         }
@@ -40473,6 +40607,9 @@ fn toplevel_item<a>(c: &a mut C, pass: u64) {
         }
         if c.fx_pending_panic != 0 {
             fail(&mut c, "`@no_panic` applies to a function");
+        }
+        if c.fx_pending_det != 0 {
+            fail(&mut c, "`@deterministic` applies to a function");
         }
         if c.fx_pending_block != 0 {
             fail(&mut c, "`@no_block` applies to a function");
@@ -57721,6 +57858,7 @@ fn atomic_no_method<a, b>(c: &a mut C, ty: u64, name: &b [u8], valid: &b [u8]) {
 // `compare_exchange` returns the value it saw; `compare_exchange_weak` may fail spuriously and so
 // returns whether it stored. `fetch_min`/`fetch_max` compare as `T` does (signed for `i*`).
 fn atomic_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
+    fx_det_local(&mut c, DET_ATOMIC);
     cell := value.t;
     elem := ty_arg(&mut c, value.ty);
     flag := is_bool(&mut c, elem);
@@ -62172,6 +62310,7 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
     if (k == 1) && is(&mut c, "unsafe") && is_at(&mut c, c.pos + 1, "{") {
         advance(&mut c);
         depth := c.unsafe_depth;
+        fx_det_local(&mut c, DET_UNSAFE);
         c.unsafe_depth = depth + 1;
         if arm_holds_statements(&mut c, c.pos, block_end(&mut c, c.pos)) {
             // `unsafe { stmts; value }`: a block expression inside the boundary.
@@ -70539,6 +70678,7 @@ fn statement_body<a>(c: &a mut C) {
         if is_at(&mut c, c.pos + 1, "{") {
             advance(&mut c);
             depth := c.unsafe_depth;
+            fx_det_local(&mut c, DET_UNSAFE);
             c.unsafe_depth = depth + 1;
             block(&mut c);
             c.unsafe_depth = depth;
@@ -73368,6 +73508,7 @@ fn host_fn<a, b>(c: &a mut C, name: &b [u8], ret: u64) {
                 no_alloc: 0,
                 no_panic: 0,
                 no_block: 0,
+                deterministic: 0,
             }
         );
     return;
@@ -74227,7 +74368,8 @@ pub fn source_digest<a>(data: &a [u8]) -> u8[] {
 // visibility byte and a declaration its `@move` bit (128 of the kind byte); format 16 marks `&str`
 // views, encodes typed C-compatible enums (dkind 7) and distinct newtypes (dkind 6, kind 39), and
 // carries interface type parameters/defaults, implementation type arguments and projection arguments.
-const IFACE_VERSION: u64 = 16;
+// Format 17 adds the deterministic obligation and the inferred replay-safety fact.
+const IFACE_VERSION: u64 = 17;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -75594,6 +75736,7 @@ fn iface_enc_fn<a>(c: &a mut C, index: u64, deps: &a mut u64[], text: &a mut u8[
     no_alloc := c.funcs[index].no_alloc;
     no_panic := c.funcs[index].no_panic;
     no_block := c.funcs[index].no_block;
+    det := c.funcs[index].deterministic;
     body := c.funcs[index].body.copy();
     params := iface_params(&mut c, index);
     mut bounds := copy_numbers(&c.funcs[index].bounds);
@@ -75710,6 +75853,7 @@ fn iface_enc_fn<a>(c: &a mut C, index: u64, deps: &a mut u64[], text: &a mut u8[
     iface_w1(&mut body_bytes, no_alloc);
     iface_w1(&mut body_bytes, no_panic);
     iface_w1(&mut body_bytes, no_block);
+    iface_w1(&mut body_bytes, det);
     iface_ws(&mut body_bytes, body);
     push_bytes(&mut text, body);
     return body_bytes;
@@ -76609,6 +76753,7 @@ fn iface_facts_bytes<a, b, d>(c: &a mut C, m: &b [u8], listed: &d u64[]) -> u8[]
             bt = c.fx_syms[c.fx_block_thru[kk] - 1].copy();
         }
         iface_ws(&mut entries, bt);
+        iface_w1(&mut entries, c.fx_det[kk]);
         parts.push(entries);
     }
     if parts.len() == 0 {
@@ -77425,6 +77570,7 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
     no_alloc := iface_r1(&mut p);
     no_panic := iface_r1(&mut p);
     no_block := iface_r1(&mut p);
+    det := iface_r1(&mut p);
     body := iface_rs(&mut p);
     if p.phase == 0 {
         if rpred.len() != 0 {
@@ -77442,6 +77588,9 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
         decimal(&mut p.rtext, strict);
         p.rtext.push(32);
         decimal(&mut p.rtext, no_block);
+        if det != 0 {
+            push_bytes(&mut p.rtext, " deterministic");
+        }
         if body.len() != 0 {
             iface_rt_indent(&mut p, indent);
             push_bytes(&mut p.rtext, "body");
@@ -77509,7 +77658,8 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
         strict: strict,
         no_alloc: no_alloc,
         no_panic: no_panic,
-        no_block: no_block
+        no_block: no_block,
+        deterministic: det
     };
     c.funcs.push(f);
     index := c.funcs.len() - 1;
@@ -77568,7 +77718,7 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
         pred := pred_of_text(&mut c, label, rpred);
         c.funcs[index].rpred = pred;
     }
-    if (no_alloc != 0) || (no_panic != 0) || (no_block != 0) {
+    if (no_alloc != 0) || (no_panic != 0) || (no_block != 0) || (det != 0) {
         c.fx_any = 1;
     }
     if (types != 0) && (contract == 0) && (body.len() != 0) {
@@ -78287,6 +78437,7 @@ fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
         pt := iface_rs(&mut p);
         bl := iface_r1(&mut p);
         bt := iface_rs(&mut p);
+        det := iface_r1(&mut p);
         if p.phase == 0 {
             iface_rt_indent(&mut p, "");
             push_bytes(&mut p.rtext, "facts ");
@@ -78307,6 +78458,8 @@ fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
             }
             push_bytes(&mut p.rtext, " block ");
             decimal(&mut p.rtext, bl);
+            push_bytes(&mut p.rtext, " nondeterministic ");
+            decimal(&mut p.rtext, det);
             if bt.len() != 0 {
                 push_bytes(&mut p.rtext, " block-via ");
                 push_bytes(&mut p.rtext, bt);
@@ -78316,6 +78469,7 @@ fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
             k := fx_sym(&mut c, sym) - 1;
             if c.fx_body[k] == 0 {
                 c.fx_row[k] = 1;
+                c.fx_det[k] = det;
                 c.fx_own_alloc[k] = a;
                 c.fx_own_panic[k] = pf;
                 c.fx_entry_panic[k] = e;
@@ -80550,6 +80704,9 @@ pub fn main() -> u64 {
         fx_body: u64[],
         fx_attr_alloc: u64[],
         fx_attr_panic: u64[],
+        fx_attr_det: u64[],
+        fx_det: u64[],
+        fx_det_via: u64[],
         fx_attr_block: u64[],
         fx_own_block: u64[],
         fx_block: u64[],
@@ -80574,6 +80731,7 @@ pub fn main() -> u64 {
         fx_pending_alloc: 0,
         fx_pending_panic: 0,
         fx_pending_block: 0,
+        fx_pending_det: 0,
         fx_bounded: 0,
         fx_trusted: 0,
         fx_calls: 0,

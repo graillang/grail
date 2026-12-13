@@ -1,8 +1,45 @@
-# Checked effects: `@no_alloc`, `@no_panic`, `@no_block`, `@bounded(n)`
+# Checked effects: `@deterministic`, `@no_alloc`, `@no_panic`, `@no_block`, `@bounded(n)`
 
 Status: implemented (gaps round, G26); effects moved from the emitted text to the call graph the
 front end records, per specialisation, with drop glue followed through dispatch (gaps2 round); the
 proof is per run, against per-function summaries carried in interfaces (gaps12, *Summaries*).
+
+## Deterministic boundaries
+
+`@deterministic` checks a conservative subset for replayable state transitions. Annotate the
+boundary, not every helper. For example:
+
+```grl
+struct State { x: u64, v: u64 }
+fn step(x: u64, v: u64) -> u64 { return x + v; }
+
+@deterministic
+fn tick(s: &mut State, input: u64) {
+    s.x = step(s.x, s.v) + input;
+}
+```
+
+The claim concerns returned values and updates to explicit state, **not purity**. Replay with the
+same executable, initial values (including collection state), inputs and floating-point environment,
+and sufficient resources. Pass time and random draws as values, or pass an explicit generator state.
+There is no promise about other targets, execution time, allocation addresses, termination, or the
+text of a trap. Checked failure is allowed; add `@no_panic` if failure must also be ruled out.
+
+The compiler follows direct calls, emitted generic specialisations and recorded drops. A foreign
+or indirect call, a host operation (including printing), an unsafe block or function, static access
+(even immutable), atomic access, or an unverified runtime operation fails the check. The runtime
+allowlist covers checked traps and a small set of value operations, including scalar vector storage,
+indexing and destruction. This can reject otherwise repeatable code. For instance, implicit map
+construction calls `rt_random_seed`; explicit seeds remove that input but do not certify every
+map operation. `--report inputs` is only a debugging aid, not this proof.
+
+The effect solver propagates a refusal through callers, including cycles, and reports a witness.
+An imported function needs a verified summary even if the declaration has an annotation. Format 17
+interfaces carry both the declaration obligation and the inferred effect for unannotated helpers;
+regenerate older interfaces. A cached function unit stores the local cause and replays its edges,
+not a previously solved answer. No runtime checks are added by the annotation.
+
+## Existing claims
 
 `@no_alloc` and `@no_panic` on a function, and `@bounded(n)` on a loop, are claims the compiler
 proves. None of them is trusted.

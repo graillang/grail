@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **`@deterministic`** checks replayable state updates through unannotated helpers and emitted generic specialisations. It rejects host, unsafe, static, atomic and unverified operations. Compiled interfaces move to format 17; regenerate earlier `.iface` files. See [the contract and limits](docs/design/effects.md#deterministic-boundaries).
+
 - **Fixed hidden map entropy:** `grail check --report inputs` now traces implicit hash-map seeding to `host::random_u64`. Explicit `with_seed` calls do not request that entropy.
 
 - **Hidden input report:** `grail check --report inputs` traces reachable host operations from the program entry. Use `--report inputs:FUNCTION` to start at one function or an emitted generic specialisation instead. The opt-in report flags unresolved calls; it is not a determinism guarantee. See [authority](docs/authority.md#finding-hidden-inputs).

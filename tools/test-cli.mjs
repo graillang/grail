@@ -233,6 +233,27 @@ checks += 12;
   assert.match(fs.readFileSync(join(outA, 'index.html'), 'utf8'), /data-name="hashmap Map"/, 'the index carries the search data');
   checks += 7;
 }
+// An implementation-only change in a cached dependency must invalidate the proof.
+{
+  const dir = join(work, 'replay');
+  run(['new', 'replay']);
+  const helper = join(dir, 'src/projection.grl');
+  const entry = join(dir, 'src/main.grl');
+  writeFileSync(entry, 'use projection; @deterministic fn main(){ assert(projection::next(1) == 2); }\n');
+  writeFileSync(helper, 'module projection; pub fn next(x:u64) -> u64 { return x+1; }\n');
+  for (let i = 0; i < 2; i++) assert.equal(run(['check'], dir).status, 0);
+  writeFileSync(helper, 'module projection; use host; pub fn next(x:u64) -> u64 { return x+host::now_ns(); }\n');
+  for (const args of [['check'], ['check', '--no-cache']]) {
+    const result = run(args, dir, false);
+    assert.equal(result.status, 1);
+    assert.match(result.stdout + result.stderr, /`@deterministic` cannot verify `main`: main -> next/);
+  }
+  writeFileSync(entry, 'use hashmap; @deterministic fn main(){ m := [u64:u64](); assert(m.len()==0); }\n');
+  const random = run(['check'], dir, false);
+  assert.equal(random.status, 1);
+  assert.match(random.stdout + random.stderr, /main -> rt_random_seed/);
+  checks += 8;
+}
 // Inferred runtime inputs: follow reachable bodies, not every use in an imported module.
 {
   const file = 'inputs.grl';
