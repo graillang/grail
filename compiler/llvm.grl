@@ -2096,6 +2096,31 @@ fn address<a, b>(l: &a mut L, op: &b [u8]) -> u8[] {
     }
     return p;
 }
+// A drop helper (`.D` and 16 hex digits, native.grl `drop_symbol`) or its in-place form (`.P`): native
+// glue that takes the value in %rdi alone (ir.grl `call_args`). Called with six words, it kept
+// whatever the other five registers last held alive up to the call - a loop's index after the loop.
+fn one_word_glue(name: &[u8]) -> bool {
+    (name.len() == 18) && (starts(name, ".D") || starts(name, ".P"))
+}
+// The byte store native.grl writes in place where the facts prove the index (`v[i] = b` on a u8
+// vector: `movq (%rdi),%rax; movb %dl,(%rax,%rsi,1)`, the header in %rdi): the header's `data` read
+// with the `header` tag and the byte stored with the `element` tag, as the accessors' own lowering
+// does. Untagged, the store may alias the header, and a sieve's inner loop reloaded `data` from it
+// on every iteration.
+fn proved_byte_store(l: &mut L) {
+    h := get_reg(&mut l, "rdi");
+    i := get_reg(&mut l, "rsi");
+    v := get_reg(&mut l, "rdx");
+    hp := def(&mut l, "inttoptr i64 {} to ptr", &u8[][h]);
+    d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &u8[][hp]);
+    ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &u8[][copy(d), i]);
+    b := def(&mut l, "trunc i64 {} to i8", &u8[][v]);
+    emit(&mut l, "store i8 {}, ptr {}, align 1, !tbaa !3", &u8[][b, ep]);
+    w := def(&mut l, "ptrtoint ptr {} to i64", &u8[][d]);
+    set_reg(&mut l, "rax", w);
+    set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+    return;
+}
 // The slot index of a `-N(%rbp)` operand plus one, else 0.
 fn frame_slot_of(op: &[u8]) -> u64 {
     if (op.len() < 8) || (op[0] != 45) || !ends(op, "(%rbp)") {
@@ -5012,6 +5037,8 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
     if callee_sig != 0 {
         nwords = callee_sig / 4;
         rwords = callee_sig % 4;
+    } else if one_word_glue(target) {
+        nwords = 1;
     }
     if typed_ffi {
         // The fact's integer words must cover every argument register loaded for the call.
@@ -9616,9 +9643,14 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
     heads := loop_stable_heads(&facts, f.name);
     regions := stable_regions(&l, &instrs, &heads);
     mut pair := 0;
+    mut skip := false;
     for m in instrs.len() {
         if l.fail != 0 {
             return;
+        }
+        if skip {
+            skip = false;
+            continue;
         }
         line := instrs[m][..];
         name := label_of(line);
@@ -9658,6 +9690,11 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
         l.rline = m;
         if (l.verify != 0) || (l.why.len() != 0) {
             l.curline = copy(line);
+        }
+        if eq(line, "movq (%rdi),%rax") && (m + 1 < instrs.len()) && eq(instrs[m + 1][..], "movb %dl,(%rax,%rsi,1)") {
+            proved_byte_store(&mut l);
+            skip = true;
+            continue;
         }
         instruction(&mut l, line, &facts, (pair != 0) && ((m == pair) || (m == pair + 4)));
     }
@@ -9820,6 +9857,26 @@ fn merge_failures<a>(body: &a [u8]) -> u8[] {
         if d + 6 < call.len() {
             dbg = sub(call, d, call.len());
         }
+        // The words the callee does not read for this kind are passed as 0, so nothing is kept
+        // alive for them (a loop's index in %rsi, held until a later overflow check fails). Both
+        // runtime functions take three words, and kinds whose report has no operands read only
+        // the kind (runtime.grl rt_fail_body).
+        mut kind_at := 2;
+        if which == 1 {
+            kind_at = 0;
+        }
+        mut used := 7;
+        if kind_at < args.len() {
+            kind := decimal_const(args[kind_at]);
+            if (kind == 2) || (kind == 3) || (kind == 4) || (kind == 5) || (kind == 6) || (kind == 8) || (kind == 11) || (kind == 12) || (kind == 13) || (kind == 17) || (kind == 18) {
+                used = 1 << kind_at;
+            }
+        }
+        for w in args.len() {
+            if ((used >> w) & 1) == 0 {
+                args[w] = copy("0");
+            }
+        }
         c_callee.push(which);
         c_store.push(i);
         c_call.push(j);
@@ -9848,21 +9905,42 @@ fn merge_failures<a>(body: &a [u8]) -> u8[] {
             merge[k] = 1;
         }
     }
-    if (merge[0] == 0) && (merge[1] == 0) {
+    if c_callee.len() == 0 {
         return copy(body);
     }
     mut drop := u64[0; n];
     mut jump := u64[0; n];
+    // A failure that is not merged keeps its block, with the unread words zeroed.
+    mut alone := u64[0; n];
     for x in c_callee.len() {
         if merge[c_callee[x]] != 0 {
             drop[c_store[x]] = 1;
             drop[c_call[x]] = 1;
             jump[c_call[x] + 1] = c_callee[x] + 1;
+        } else {
+            alone[c_call[x]] = x + 1;
         }
     }
     mut out := u8[];
     for i in n {
         if drop[i] != 0 {
+            continue;
+        }
+        if alone[i] != 0 {
+            x := alone[i] - 1;
+            put(&mut out, "call {i64, i64} @\"");
+            put(&mut out, callees[c_callee[x]]);
+            put(&mut out, "\"(");
+            for w in c_args[x].len() {
+                if w != 0 {
+                    put(&mut out, ", ");
+                }
+                put(&mut out, "i64 ");
+                put(&mut out, c_args[x][w]);
+            }
+            put(&mut out, ")");
+            put(&mut out, c_dbg[x]);
+            out.push(10);
             continue;
         }
         if jump[i] != 0 {
@@ -14441,6 +14519,8 @@ fn lower_attempt<a, b, c, d>(stream: &a [u8], triple: &b [u8], target: u64, fact
             if dcode != 0 {
                 dn = dcode / 4;
                 dw = dcode % 4;
+            } else if one_word_glue(r) {
+                dn = 1;
             }
             fdecl := set_get(&l.ffis, r);
             if (dcode == 0) && (fdecl > 1) && (target == 0) {

@@ -203,6 +203,43 @@ probe loops to carry no distance counter (`for dist in n`, the distance recomput
 changed nothing measurable, since LLVM already removes those checks in release builds; and
 declaring the failure calls `noreturn cold` leaves the inliner's cost exactly as it was.
 
+### The sieve at clang's speed: typed byte stores and exact call words (release)
+
+`bench/sieve.grl` ran 23% more instructions than its C twin (3,551 M against 2,878 M). Its inner
+loop was `mov (%r15),%rdx; movb $1,(%rax,%rdx); add; add; cmp; jae` against clang's `movb; add;
+add; cmp; jae`, for three reasons:
+
+- **The proved byte store was untyped.** Where the facts prove the index, native.grl writes
+  `v[i] = b` on a `u8` vector as `movq (%rdi),%rax; movb %dl,(%rax,%rsi,1)`, and the lifter lowered
+  both lines as plain memory accesses: a store with no TBAA tag may alias the vector's header, so
+  LLVM reloaded `data` on every iteration. The pair is now lifted as the accessors are, the header's
+  `data` read with the `header` tag and the byte stored with the `element` tag (`proved_byte_store`).
+- **Drop helpers were called with six words.** A call with no signature fact passes all six argument
+  registers, so `drop(composite)` after the loop kept the loop index's last value (in %rsi) alive:
+  LLVM carried it in a register of its own through the loop. Drop helpers (`.D`/`.P`, native glue
+  that reads %rdi alone) are now declared and called with one word.
+- **So were runtime calls.** The same held for `rt_new` before the loop. The front end now records
+  the words it passes to each runtime function it calls (`invoke`, as an imported signature), and the
+  lifter declares and calls it with exactly those.
+
+| release, instructions | before | after | |
+|---|---:|---:|---:|
+| sieve | 3,550.8 M | 2,893.0 M | −18.5% (C: 2,878 M) |
+| iterchain | 3,417.5 M | 3,017.5 M | −11.7% |
+| hashmap (with the failure blocks above) | 505.3 M | 460.0 M | −9.0% |
+| bintrees | 3,302.7 M | 3,137.0 M | −5.0% |
+| dyncall | 669.4 M | 652.8 M | −2.5% |
+| json | 1,713.5 M | 1,701.6 M | −0.7% |
+| Mothership render, `--lto=off`, 3,000 blocks | 2,273.7 M | 2,149.5 M | −5.5% |
+| nbody | 966.6 M | 1,036.6 M | +7.2% (wall +2%) |
+| sort, fnv, matmul, dot_f32/f64, ecs, xform_f32 | | | unchanged |
+
+nbody's only change is `rt_print_f64` before and after its loop being called with two words
+instead of six; with fewer values live across it, LLVM's SLP vectoriser and register allocator
+choose a different, slightly longer schedule for the fully unrolled force loop (four callee-saved
+registers instead of none). It is a heuristic's choice, not lost information, and is left as is.
+The corpus case `proved-byte-stores-and-runtime-calls-in-release` runs the sieve in both backends.
+
 ### What checked arithmetic costs in release builds (backlog 6)
 
 `--overflow=wrap` no longer exists, so the unchecked baseline is a measurement-only compiler (not
