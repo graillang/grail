@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Implementation ownership:** An `impl` belongs to the package that declares the interface or the outer type; type arguments confer no ownership. Overlapping implementations are refused in either declaration order, including generic heads.
 - **Conditional edits:** `grail edit FILE` lists the program root, file versions and stable declaration keys. `grail edit FILE --base ROOT --decl KEY --version V --with NEW` replaces one declaration only if the program still matches. It checks the old and new programs and prints a receipt with contract and trust changes, affected modules, readers and diagnostics. Stale requests are rejected and failed previews do not write. [Edit receipts](docs/design/edit-receipts.md).
 
 - **Release cache:** Moving code without changing it (for example, adding a comment above it) no longer recompiles cached LLVM parts. Bounds failures, stack-fault entries and DWARF lines still report the new location.
@@ -37,6 +38,7 @@
 - **Error contracts:** Use `E!T` or `(E1 | E2)!T` in public, package-only and interface signatures. Inferred `!T` is private to a module.
 
 - **Package exports:** List externally accessible public items by module in `[exports]`. Unused re-exports are checked at their declaration, and same-line imports follow statement boundaries.
+
 - **Vector capacity:** `T[]::with_capacity(n)`, `capacity`, `reserve`, `try_reserve` and `push_within` make growth explicit; clearing drop-free vectors is allocation-free.
 
 - **Allocation failures:** heap exhaustion reports the requested byte count and exits 71. Leak aborts name the count still live at exit.

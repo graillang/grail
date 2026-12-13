@@ -30106,6 +30106,71 @@ fn prepend_impl_params<a>(c: &a mut C) {
     c.type_interfaces = it;
     return;
 }
+// Coherence is symmetric, unlike call-site matching. Distinct nominal heads
+// prove disjointness; parameters from either head can still be instantiated.
+// Bounds are not negative evidence: a future impl may satisfy them.
+fn heads_intersect<a>(c: &a mut C, x: u64, y: u64) -> bool {
+    left := base_type(&mut c, x);
+    right := base_type(&mut c, y);
+    kl := ty_kind(&mut c, left);
+    kr := ty_kind(&mut c, right);
+    if (kl == 9) || (kr == 9) || (same_type(&mut c, left, right) != 0) {
+        return true;
+    }
+    if kl != kr {
+        return false;
+    }
+    if kl == 8 {
+        if ty_arg(&mut c, left) != ty_arg(&mut c, right) {
+            return false;
+        }
+        l := type_args(&mut c, left);
+        r := type_args(&mut c, right);
+        if l.len() != r.len() {
+            return false;
+        }
+        for i in l.len() {
+            if !heads_intersect(&mut c, l[i], r[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (kl == 6) || (kl == 7) || (kl == 27) || (kl == 13) || (kl == 14) || (kl == 16) || (kl == 29) || (kl == 38) {
+        if ty_mode(&mut c, left) != ty_mode(&mut c, right) {
+            return false;
+        }
+        return heads_intersect(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right));
+    }
+    return false;
+}
+fn intersects_impl<a, b>(c: &a mut C, contract: u64, ty: u64, args: &b u64[]) -> bool {
+    impl_index_sync(&mut c);
+    if contract >= c.impl_by_contract.len() {
+        return false;
+    }
+    n := c.impl_by_contract[contract].len();
+    for i in n {
+        k := c.impl_by_contract[contract][i];
+        other := c.implementations[k].ty;
+        arity := c.implementations[k].args.len();
+        if (args.len() != arity) || !heads_intersect(&mut c, ty, other) {
+            continue;
+        }
+        mut possible := true;
+        for j in args.len() {
+            a := c.implementations[k].args[j];
+            if !heads_intersect(&mut c, args[j], a) {
+                possible = false;
+                break;
+            }
+        }
+        if possible {
+            return true;
+        }
+    }
+    return false;
+}
 fn implementation<a>(c: &a mut C, pass: u64) {
     if c.raw != 0 {
         fail(&mut c, "unsafe runtime cannot implement safe interfaces");
@@ -30142,8 +30207,8 @@ fn implementation<a>(c: &a mut C, pass: u64) {
         if (ty_kind(&mut c, ty) == 8) && !written_named(&mut c, ty) {
             decl_owner := ty_arg(&mut c, ty) + 1;
             home := c.decls[decl_owner - 1].module.copy();
-            if !same(home, module) {
-                fail(&mut c, "inherent impl needs a type of the same module");
+            if !same_crate(&c, home, module) {
+                fail(&mut c, "inherent impl needs a type of the same package");
             }
             args := type_args(&mut c, ty);
             mut plain_args := args.len() == c.tnames.len();
@@ -30317,36 +30382,22 @@ fn implementation<a>(c: &a mut C, pass: u64) {
     }
     mut id := find_implementation_args(&mut c, contract, ty, copy_numbers(&impl_args));
     if pass == 2 {
-        if id != 0 {
+        if (id != 0) || intersects_impl(&mut c, contract, ty, &impl_args) {
             fail(&mut c, "overlapping interface implementation");
         }
         owner := module_copy(&mut c);
         item := &c.interfaces[contract - 1];
-        mut permitted := same(item.module, owner).u64();
-        if ty_kind(&mut c, ty) == 8 {
-            decl := ty_arg(&mut c, ty);
-            d := &c.decls[decl];
-            if same(d.module, owner) {
-                permitted = 1;
+        // Only the interface and the outer implementing type confer ownership.
+        // A local type argument to a foreign interface is not an owner.
+        mut permitted := same_crate(&c, item.module, owner).u64();
+        kind := ty_kind(&mut c, ty);
+        if (kind == 8) || (kind == 39) {
+            mut decl := ty_arg(&mut c, ty);
+            if kind == 39 {
+                decl = ty_mode(&mut c, ty);
             }
-        }
-        if ty_kind(&mut c, ty) == 39 {
-            if same(c.decls[ty_mode(&mut c, ty)].module, owner) {
+            if same_crate(&c, c.decls[decl].module, owner) {
                 permitted = 1;
-            }
-        }
-        // `impl ops::Mul<Vec3> for f32` lives with Vec3: a type argument this module declares
-        // owns the implementation as the implementing type would.
-        for k in impl_args.len() {
-            ak := ty_kind(&mut c, impl_args[k]);
-            if (ak == 8) || (ak == 39) {
-                mut adecl := ty_arg(&mut c, impl_args[k]);
-                if ak == 39 {
-                    adecl = ty_mode(&mut c, impl_args[k]);
-                }
-                if same(c.decls[adecl].module, owner) {
-                    permitted = 1;
-                }
             }
         }
         if permitted == 0 {
@@ -30371,7 +30422,7 @@ fn implementation<a>(c: &a mut C, pass: u64) {
             if ty_kind(&mut c, ty) == 8 {
                 push_bytes(&mut msg, "` and the type in `");
                 push_bytes(&mut msg, c.decls[ty_arg(&mut c, ty)].module);
-                push_bytes(&mut msg, "`; move the impl to one of those modules");
+                push_bytes(&mut msg, "`; move the impl to one of their packages");
             } else {
                 push_bytes(&mut msg, "` and the type is declared by no module, so the impl belongs in `");
                 push_bytes(&mut msg, iface_home);

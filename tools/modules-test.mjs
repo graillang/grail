@@ -40,5 +40,11 @@ for (const body of ['pub use dep::v; pub fn v(){}', 'pub fn v(){} pub use dep::v
 }
 put('mid.grl', 'module mid; pub use dep::v;');
 check('use mid; fn main(){value:u64=mid::v();}');
+for (const reverse of [false, true]) {
+  const impls = ['impl<T> Mark for T{}', 'impl Mark for u64{}'];
+  if (reverse) impls.reverse();
+  check(`interface Mark{} ${impls.join(' ')} fn main(){}`, /overlapping interface implementation/);
+}
+check('use ops; struct Local{} impl ops::Mul<Local> for f32{} fn main(){}', /implementation must own/);
 console.log(`modules: ${count} checks passed`);
 

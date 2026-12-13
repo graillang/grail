@@ -111,14 +111,20 @@ impl<T: Show> Show for ^T {
 
 ## Where an implementation may live
 
-An `impl I for T` must be written in the module that declares `I` or in the module that declares
-`T`; a generic type such as `Stack<T>` counts as declared where `Stack` is. A type no module declares -
-`u64`, `u8[]`, a type parameter in `impl<T> I for T` - leaves only the interface's module. This is
-the orphan rule: two modules can never both implement one interface for one type, so which
-implementation a call uses never depends on which modules a program happens to `use`.
+An `impl I for T` must be in the package that declares `I` or the package that declares `T`.
+A generic type such as `Stack<T>` belongs to the package that declares `Stack`. A type argument
+does not make you its owner: `impl ops::Mul<Vec3> for f32` in your package is refused, because
+neither `ops::Mul` nor `f32` is yours. Built-in types, references and bare type parameters belong
+to no package.
 
-When you need an interface from one module on a type from another, wrap the type in a struct your
-module declares and implement the interface for the wrapper:
+Inherent methods (`impl T { ... }`) belong in the package that declares `T`. Within a package, one
+module can implement an interface declared in another.
+
+Implementations may not overlap. `impl<T> Mark for T` and `impl Mark for u64` are refused in either
+order, even if bounds on `T` appear to exclude `u64`: another package could make them overlap later.
+
+To use another package's interface with a third package's type, wrap the type in a struct you
+declare:
 
 ```grl
 use interface_contracts;
@@ -134,10 +140,7 @@ impl interface_contracts::Value for ValuedPoint {
 }
 ```
 
-Writing the impl directly is refused, naming both declaring modules: ``implementation must own the
-interface or nominal type: `impl interface_contracts::Value for orphan_point::Point` is written in module `main`,
-but the interface is declared in `interface_contracts` and the type in `orphan_point`; move the impl
-to one of those modules, or wrap the type ...``.
+For a scalar on the left of an operator, use a type you own, as in `Scale { n: 2.0 } * v`.
 
 ## Operators
 
