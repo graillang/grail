@@ -1432,6 +1432,9 @@ fn build_argv<a, b, d, e, g, k>(
     if verify_facts != 0 {
         command.push(copy("--verify-facts"));
     }
+    if (flags / 67108864) % 2 != 0 {
+        command.push(copy("--show-derives"));
+    }
     if report_inputs.len() != 0 {
         command.push(cat("--report-", report_inputs));
     }
@@ -8171,6 +8174,7 @@ struct Options {
     // build store. `cache_quiet` is set when the store is used because it is the default rather
     // than because `--cache` asked: the build then prints no cache line.
     no_cache: u64,
+    show_derives: u64,
     cache_quiet: u64,
     // `--emit-ir`: the compiler writes the typed IR of the optimized stream beside the assembly.
     emit_ir: u64,
@@ -8219,7 +8223,7 @@ struct Options {
 // 10 strict refinements, 11 write the typed IR beside the assembly, 12 the store is used by default
 // (no cache line is printed), 13 release, 14 report checks, 15-16 cpu level, 17 no debug info,
 // 18-19 contracts (0 check, 1 assume, 2 off), 20 shared, 21 staticlib, 22 `--lto=off`, 23 fast,
-// 24 quiet, 25 verbose. Every field owns its bits: a field that shared another's would read as it
+// 24 quiet, 25 verbose, 26 print derive expansions. Every field owns its bits: a field that shared another's would read as it
 // (`--quiet` once set bit 18 and so built with `--contracts=assume`). Bits 24 and 25 only shape
 // the progress output; `build_argv` never reads them, so they are not in any cache key.
 // The compiler's flag word. `check_only` is the `--check` bit, which is about the caller rather than
@@ -8267,7 +8271,9 @@ fn flag_bits<a>(o: &a Options, check_only: bool = false) -> u64 {
         + (o.lto == 2).u64()
         * 4194304
         + o.fast
-        * 8388608;
+        * 8388608
+        + o.show_derives
+        * 67108864;
 }
 // The first `flags` line of /proc/cpuinfo with a space at each end, or empty.
 fn cpu_flags_line() -> u8[] {
@@ -8389,6 +8395,7 @@ const F_STATICLIB: u64 = 51;
 const F_LTO_THIN: u64 = 52;
 const F_LTO_OFF: u64 = 53;
 const F_FAST: u64 = 54;
+const F_SHOW_DERIVES: u64 = 55;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -8422,6 +8429,7 @@ fn flag_table() -> Flag[] {
         },
         Flag { word: copy("--no-error-sites"), kind: FLAG_SWITCH, field: F_NO_SITES },
         Flag { word: copy("--verify-facts"), kind: FLAG_SWITCH, field: F_VERIFY_FACTS },
+        Flag { word: copy("--show-derives"), kind: FLAG_SWITCH, field: F_SHOW_DERIVES },
         Flag { word: copy("--report"), kind: FLAG_TEXT, field: F_REPORT },
         Flag { word: copy("--strict-refinements"), kind: FLAG_SWITCH, field: F_STRICT },
         Flag { word: copy("--emit-ir"), kind: FLAG_SWITCH, field: F_EMIT_IR },
@@ -8538,6 +8546,10 @@ fn switch_on<a>(o: &a mut Options, field: u64) {
         o.strict = 1;
     } else if field == F_NO_CACHE {
         o.no_cache = 1;
+    } else if field == F_SHOW_DERIVES {
+        // Print every expansion, including for an otherwise cached build or check.
+        o.show_derives = 1;
+        o.no_cache = 1;
     } else if field == F_EMIT_IR {
         o.emit_ir = 1;
     } else if field == F_VERIFY {
@@ -8646,6 +8658,7 @@ fn options<a>(args: &a u8[][]) -> Options {
         release: 0,
         cpu: 0,
         no_cache: 0,
+        show_derives: 0,
         cache_quiet: 0,
         watch: 0,
         interval: 0,

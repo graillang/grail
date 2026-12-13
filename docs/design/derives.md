@@ -35,8 +35,9 @@ only in generated bodies unless the user explicitly imports them. `load_file` ca
 
 That is why the generated code is not a second-class citizen: `impl` headers, `@for`, `where`
 predicates on fields, borrows, moves and drops all behave exactly as they would in a file the user
-wrote. `--show-derives` prints the source each `@derive` produced; the corpus case
-`derives-show-derives` pins it.
+wrote. `grail build --show-derives` and `grail check --show-derives` print the source each `@derive`
+produced and bypass build caches so the expansion is always shown; the corpus case
+`derives-show-derives` and `tools/test-cli.mjs` pin it.
 
 Records and enums differ in one place: a record's fields are reachable as places (`self.@f`), so
 `@for f in fields(Self)` is enough for `Eq`, `Ord` and `Hash`, while `Clone` and `Debug` need the

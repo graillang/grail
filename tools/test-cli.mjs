@@ -734,6 +734,13 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.equal(run(['build', 'main.grl', '--emit-ir'], dir).status, 0);
   const ir = readFileSync(join(dir, 'target/main.s.tir'), 'utf8');
   assert.ok(ir.startsWith('ssair 1\n') && ir.length > 1000, `--emit-ir wrote ${ir.length} bytes of IR`); checks++;
+  // `--show-derives` reaches the compiler for `build` and `check`, even after a warm build.
+  writeFileSync(join(dir, 'derive.grl'), 'use ops;\n@derive(Eq)\nstruct P { x: u64 }\nfn main() {\n    println(P { x: 1 } == P { x: 1 });\n}\n');
+  assert.equal(run(['build', 'derive.grl'], dir).status, 0);
+  for (const command of ['build', 'check']) {
+    const shown = run([command, '--show-derives', 'derive.grl'], dir);
+    assert.match(shown.stdout, /\/\/ @derive on P[\s\S]*impl ops::Eq for P \{/, `${command} --show-derives prints the expansion`); checks++;
+  }
   // After `--` every word is the program's, a `--word` included.
   writeFileSync(join(dir, 'args.grl'), 'fn main() {\n    println(host::argc());\n}\n');
   const passed = run(['run', 'args.grl', '--', '--bogus', 'x'], dir);

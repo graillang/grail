@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Derives:** `grail build --show-derives` and `grail check --show-derives` print generated implementations, bypassing build caches.
+
 - **Derives:** `@derive(Default)` on an enum is now refused instead of choosing the first variant. Write `impl default::Default` and return the intended variant.
 
 - **Fix (wrong method through `dyn`):** Calling an interface method through `&dyn` could run a different method when the interface was declared in one module and implemented or called in another, and its methods were not declared in alphabetical order. This affected per-module, cached and `--release` builds since 0.5; `--whole-program` was correct. Interfaces now carry methods in declaration order, the vtable slot order. Regenerate `.iface` files (format 20). A boxed `dyn` built by native per-module code now links when another module implements the method.
