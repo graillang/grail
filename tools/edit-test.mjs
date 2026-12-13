@@ -65,6 +65,8 @@ try {
   const body = edit('a::f', 'pub fn f(x: u64) -> u64 { x + 2 }');
   assert.equal(body.status, 0, body.out);
   assert.equal(body.state, 'published');
+  assert.deepEqual(body.field('target'), ['x86_64']);
+  assert.match(body.field('toolchain')[0], /^grail \S+ [0-9a-f]{16}$/);
   assert.deepEqual(body.field('contract'), ['unchanged']);
   assert.deepEqual(body.field('affected'), ['a implementation changed']);
   assert.ok(body.field('reads').some(l => l.includes('(main) names a::f')), body.out);

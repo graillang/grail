@@ -41,6 +41,7 @@ replaced by rename, so an edit that raced with another writer is refused instead
 ```
 grail-edit-receipt 1
 base-root, root                       before and after
+target, toolchain                     the target and the compiler (version and file identity)
 file <path> <old> -> <new>
 decl <key> changed|added|removed <module>::<name>
 trust <name> unsafe A -> B host C -> D    `unsafe` and `host` words in the declaration
