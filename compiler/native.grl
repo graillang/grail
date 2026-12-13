@@ -71380,6 +71380,39 @@ fn miss_discharges<a>(c: &a mut C, xty: u64, k: u64) -> bool {
     }
     return true;
 }
+// Whether a `_` arm after the arms that set `hit` reaches only variants holding no obligation: of a
+// result, every failure member is matched already; of another sum, every remaining variant's
+// payload may be dropped.
+// A by-value arm takes the whole value and drops it at once (its parts hold no obligation).
+fn consume_now<a>(c: &a mut C, xt: u64, ty: u64) {
+    move_out(&mut c, val(xt, ty));
+    get(&mut c, xt, "%rdi");
+    drop_call(&mut c, ty);
+    return;
+}
+fn wild_discharges<a, b>(c: &a mut C, xty: u64, hit: &b u64[]) -> bool {
+    t := base_type(&mut c, xty);
+    args := type_args(&mut c, t);
+    if result_value_type(&mut c, t) && (args.len() != 0) {
+        successes := result_success_count(&mut c, t);
+        for i in args.len() {
+            if hit[i] != 0 {
+                continue;
+            }
+            if (successes <= i) || (obligation(&mut c, args[i]) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    d := ty_arg(&mut c, t);
+    for v in c.decls[d].count {
+        if (hit[v] == 0) && (obligation(&mut c, field_type(&mut c, t, v)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
 fn if_let<a>(c: &a mut C, mode: u64, at: u64) {
     mut name := ident(&mut c);
     mut qual := u8[];
@@ -76127,14 +76160,28 @@ fn enum_or_arm<a, b>(
             fail(&mut c, "a guard cannot inspect a payload this arm moves: match by reference (`match &x`), or test the payload in the arm body");
         }
         taken = (byref == 0) && !scalar(&mut c, pty);
+        if taken {
+            move_out(&mut c, val(xt, xty));
+        }
         bind_or_payload(&mut c, binder, xt, xty, pty, byref, refmode);
     }
     if eat(&mut c, "if") {
         before.* = arm_guard(&mut c, next, &before);
     }
+    // The arm consumes the value: dropped now when none of its variants holds an obligation, else
+    // held until the arm ends, where the release check still applies.
     if (byref == 0) && !typed && !taken {
-        get(&mut c, xt, "%rdi");
-        drop_call(&mut c, xty);
+        mut owes := false;
+        for i in alts.len() {
+            if obligation(&mut c, field_type(&mut c, xty, alts[i])) != 0 {
+                owes = true;
+            }
+        }
+        if owes {
+            move_value(&mut c, val(xt, xty));
+        } else {
+            consume_now(&mut c, xt, xty);
+        }
     }
     expect(&mut c, "=>");
     if (byref != 0) || borrowed {
@@ -76208,9 +76255,8 @@ fn match_statement<a>(c: &a mut C) {
     if !typed {
         tag = rec_load(&mut c, xt, 0, 0);
     }
-    if byref == 0 {
-        move_out(&mut c, val(xt, x.ty));
-    }
+    // A by-value match takes nothing up front (patterns rule): a constructor arm consumes the
+    // value once its tests and guard pass, and a `_` arm leaves it with its owner.
     // A by-value scrutinee that holds a loan, such as the optional reference of `match m.get(&k)`, ends
     // its loan in each arm once no payload reference is live, like a `match &s` scrutinee: the
     // `None` arm may then modify `m`.
@@ -76287,6 +76333,20 @@ fn match_statement<a>(c: &a mut C) {
             if default != 0 {
                 fail(&mut c, "duplicate _ arm");
             }
+            // `_` takes nothing, so it cannot discharge what the value must have done with it: it
+            // may stand only for variants that hold no obligation, and then the arm consumes them.
+            mut consume := false;
+            if (byref == 0) && !typed && (c.raw == 0) && (obligation(&mut c, x.ty) != 0) {
+                if !wild_discharges(&mut c, x.ty, &hit) {
+                    if obligation(&mut c, x.ty) == 2 {
+                        diag_help(&mut c, "a `_` arm leaves the value with its owner: match each variant that holds a linear value and consume it");
+                        fail(&mut c, "linear value must be consumed");
+                    }
+                    diag_help(&mut c, "a `_` arm leaves the result with its owner: give each failure member its own arm (`e: Fault => ..`), or call `.ignore()` before the match");
+                    fail(&mut c, "result must be handled");
+                }
+                consume = true;
+            }
             guarded := eat(&mut c, "if");
             mut skip := 0;
             if guarded {
@@ -76297,9 +76357,8 @@ fn match_statement<a>(c: &a mut C) {
             }
             mark := c.locals.len();
             payloads := c.resources.len();
-            if byref == 0 {
-                get(&mut c, xt, "%rdi");
-                drop_call(&mut c, x.ty);
+            if consume {
+                consume_now(&mut c, xt, x.ty);
             }
             expect(&mut c, "=>");
             if byref != 0 || borrowed {
@@ -76424,9 +76483,14 @@ fn match_statement<a>(c: &a mut C) {
             if eat(&mut c, "if") {
                 before = arm_guard(&mut c, next, &before);
             }
+            // The arm consumes the value. Its payload holds no obligation, so it is dropped now;
+            // otherwise it is held until the arm ends, where the release check still applies.
             if byref == 0 {
-                get(&mut c, xt, "%rdi");
-                drop_call(&mut c, x.ty);
+                if obligation(&mut c, pty) == 0 {
+                    consume_now(&mut c, xt, x.ty);
+                } else {
+                    move_value(&mut c, val(xt, x.ty));
+                }
             }
             expect(&mut c, "=>");
             if byref != 0 || borrowed {
@@ -76530,6 +76594,26 @@ fn match_statement<a>(c: &a mut C) {
                 }
             }
         } else {
+            // A by-value constructor arm consumes the value once its guard holds: a copied scalar
+            // binder is bound before the guard, the payload is taken after it, and whatever the
+            // arm does not bind drops as the arm ends.
+            mut b := binder;
+            if eat(&mut c, "(") {
+                if !eat(&mut c, "_") {
+                    b = ident(&mut c);
+                }
+                expect(&mut c, ")");
+            }
+            copied := (b.len() != 0) && scalar(&mut c, pty);
+            if copied {
+                value := rec_load(&mut c, xt, 1, 0);
+                bind(&mut c, b.copy(), pty, value, 0);
+            }
+            if guarded && binds {
+                expect(&mut c, "if");
+                before = arm_guard(&mut c, next, &before);
+            }
+            move_out(&mut c, val(xt, x.ty));
             payload := payload_load(&mut c, xt, x.ty, pty);
             own(&mut c, payload, pty);
             source := place_of(&mut c, xt);
@@ -76538,27 +76622,14 @@ fn match_statement<a>(c: &a mut C) {
                 transfer_bonds(&mut c, source, dest);
             }
             stored_source(&mut c, payload, pty);
-            if !(guarded && binds) {
-                free_enum_shell(&mut c, xt, x.ty);
-            }
-            mut b := binder;
-            if eat(&mut c, "(") {
-                if !eat(&mut c, "_") {
-                    b = ident(&mut c);
-                }
-                expect(&mut c, ")");
-            }
-            if b.len() != 0 {
+            free_enum_shell(&mut c, xt, x.ty);
+            if (b.len() != 0) && !copied {
                 bind(&mut c, b, pty, payload, 0);
             }
         }
-        if guarded && binds {
+        if guarded && binds && (byref != 0) {
             expect(&mut c, "if");
             before = arm_guard(&mut c, next, &before);
-            // A copied scalar payload: the value is taken only once the guard holds.
-            if (byref == 0) && !typed {
-                free_enum_shell(&mut c, xt, x.ty);
-            }
         }
         expect(&mut c, "=>");
         if byref != 0 || borrowed {

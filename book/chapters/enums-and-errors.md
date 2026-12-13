@@ -272,6 +272,27 @@ an `else` is a fine arm body here: `0 => if c { 1 } else { 2 },`.
 
 {{example:match-values}}
 
+## When a match takes its value
+
+A match tests a value without taking it: tags, nested patterns and guards run first, and a failed
+test leaves everything for the next arm. What happens once an arm is chosen depends on its pattern:
+
+- A constructor arm (`Full(p)`, `Full(_)`, `Empty`, `A | B`, `n: u64` on a result) consumes the
+  value when it is taken. A binder takes what it binds and lives until the end of the arm. A scalar
+  binder copies its payload. Unbound parts drop as the arm ends, fields in declaration order.
+- A `_` arm takes nothing. The value stays with its owner and drops when the owner's scope ends.
+  That means `_` cannot handle a value that must be handled. If `_` could reach a result's failure
+  or a linear value, the arm is refused (E6200/E6202). Give each failure member its own arm, or call
+  `.ignore()` first. A `_` that can reach only successes or droppable variants consumes the value.
+- A missed `if let` or `let .. else` leaves the value with its owner as well. When the variants
+  left after the miss hold nothing that must be handled, as `None` after `Some(..)`, the miss
+  discharges the value.
+
+```grl
+match a { Full(_) => println(10), Empty => {} } // prints 10, then drops a's payload
+match b { Empty => {}, _ => println(13) }      // b stays; it drops at the end of the scope
+```
+
 ## Matching through a borrow
 
 `match &value` inspects the enum in place: payloads are bound as references instead of being
