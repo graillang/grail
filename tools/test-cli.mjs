@@ -140,6 +140,18 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks++;
 }
 
+// A long assignment to a dereferenced place breaks its right-hand side: the `*` of `error.*` is not
+// a product to break before (that wrote `error.` and `* = ...`, which no longer parses).
+{
+  const place = join(work, 'deref-place.grl');
+  writeFileSync(place, "fn describe(error: &mut string, name: &string, left: u64) {\n    error.* = \"layer \" + name.text() + \" not fully consumed (\" + left.to_string() + \" bytes left) and then some\";\n}\nfn more(error: &mut string, name: &string) {\n    error.* = name.text().trim().to_upper().replace(\"a\", \"b\").replace(\"c\", \"d\").replace(\"e\", \"f\").text();\n}\nfn main() {\n    mut e := \"\".text();\n    describe(&mut e, &\"x\".text(), 3);\n    more(&mut e, &\"y\".text());\n    println(e);\n}\n");
+  run(['fmt', place]);
+  assert.equal(readFileSync(place, 'utf8'), "fn describe(error: &mut string, name: &string, left: u64) {\n    error.* = \"layer \"\n        + name.text()\n        + \" not fully consumed (\"\n        + left.to_string()\n        + \" bytes left) and then some\";\n}\nfn more(error: &mut string, name: &string) {\n    error.* = name\n        .text()\n        .trim()\n        .to_upper()\n        .replace(\"a\", \"b\")\n        .replace(\"c\", \"d\")\n        .replace(\"e\", \"f\")\n        .text();\n}\nfn main() {\n    mut e := \"\".text();\n    describe(&mut e, &\"x\".text(), 3);\n    more(&mut e, &\"y\".text());\n    println(e);\n}\n", 'fmt never breaks inside a dereferenced place');
+  const checked = run(['check', place], undefined, false);
+  assert.equal(checked.status, 0, `the wrapped assignment does not check:\n${checked.stdout}${checked.stderr}`);
+  checks += 2;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Formatting:** a long assignment to a dereferenced place (`error.* = ...`) breaks its right-hand side instead of splitting `.*`.
+
 - **Checking interpreter:** `grail run --check` and `grail test --check` execute the checked typed IR in an interpreter instead of building it. A use after free or double free stops the run with the access, allocation and free sites (status 99); blocks live at exit are named by allocation site; unmodelled constructs (threads, epoll, foreign calls, SIMD) are reported as unsupported (status 98). `bun tools/test-check.mjs` holds every runnable corpus case to its native output and reports coverage (1018 of 1149 at introduction).
 
 - **Raw pointer alignment:** `p.read()`, `p.write(v)`, `p.*` and `as_ref`/`as_mut` check that the address suits the pointee's alignment and fail naming it otherwise; `lib/bytes` and `lib/xxhash` read words with `read_unaligned`.
