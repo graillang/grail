@@ -199,9 +199,12 @@ dropped, because each instantiation's glue calls that instantiation's `drop`.
 
 Dropping a long chain uses no more stack than dropping one link. The value in a value's last owned
 field, in a `Some`, or in a vector's last element is dropped by a loop rather than a nested call,
-so a million-node list or a list of children nested a million deep ends like a short one. Nesting
-through an earlier field or element, such as the left side of a deep tree, still takes a stack
-frame per level. The order above is the same either way.
+so a million-node list or a list of children nested a million deep ends like a short one. The
+fields of an enum variant's record - every owned field, not only the last, so the left side of a
+deep tree too - are dropped the same way: the node waits on a list kept in its own block while the
+earlier field's value is dropped. Nesting through a vector's earlier elements, or through a record
+that is not an enum payload, still takes a stack frame per level. The order above is the same
+either way.
 
 ## Values that must be consumed: `linear`
 

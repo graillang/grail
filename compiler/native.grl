@@ -38670,13 +38670,14 @@ fn fx_solve<a>(c: &a mut C) {
 }
 // The chain a fact travelled, for a diagnostic: `f -> g -> ...`. At most 8 links, so a cycle in the
 // call graph still terminates.
-// The step of a drop helper (`.S`/`.Q` and 16 hex digits, drop_step_symbol).
+// The step of a drop helper (`.S`/`.Q` and 16 hex digits, drop_step_symbol), or a resumption of one
+// (`.S<hash>.rV.F`, resume_symbol).
 fn fx_step_link<a>(c: &a C, idx: u64) -> bool {
     if c.fx_fn_name[idx].len() != 0 {
         return false;
     }
     sym := &c.fx_syms[idx];
-    return (sym.len() == 18) && (sym[0] == 46) && ((sym[1] == 83) || (sym[1] == 81));
+    return (sym.len() >= 18) && (sym[0] == 46) && ((sym[1] == 83) || (sym[1] == 81));
 }
 fn fx_chain<a>(c: &a mut C, first: u64, spending: u64) -> u8[] {
     mut out := u8[];
@@ -74524,7 +74525,11 @@ fn holder_step<a>(c: &a mut C, t: u64) -> u8[] {
     fx_edge(&mut c, step, 0);
     return step;
 }
-// The drop helper `sym` itself: its step, then each step handed back, until none is.
+// The drop helper `sym` itself: its step, then each step handed back, until none is. A step that
+// must drop an earlier field of a boxed enum's payload before its later ones parks the block on a
+// pending list kept in this frame (`push_pending_payload`): word 0 of the block holds the code that
+// resumes it and the vacated field holds the next pending block. When no step is handed back the
+// most recently parked block is resumed, so the order is exactly that of the recursive walk.
 fn emit_drop_loop<a, b>(c: &a mut C, sym: &b [u8], nullable: bool) {
     fx_end(&mut c);
     step := drop_step_symbol(copy_bytes(sym));
@@ -74539,14 +74544,19 @@ fn emit_drop_loop<a, b>(c: &a mut C, sym: &b [u8], nullable: bool) {
         o(&mut c, "testq %rdi,%rdi\n");
         jump(&mut c, "jz", done);
     }
-    o(&mut c, "pushq %rbp\nmovq %rsp,%rbp\n");
+    o(&mut c, "pushq %rbp\nmovq %rsp,%rbp\nsubq $16,%rsp\nmovq $0,(%rsp)\nmovq %rsp,%rsi\n");
     call_out(&mut c, step);
     head := label(&mut c);
+    run := label(&mut c);
     end := label(&mut c);
     mark(&mut c, head);
     o(&mut c, "testq %rax,%rax\n");
+    jump(&mut c, "jnz", run);
+    o(&mut c, "movq (%rsp),%rdx\ntestq %rdx,%rdx\n");
     jump(&mut c, "jz", end);
-    o(&mut c, "movq %rdx,%rdi\n");
+    o(&mut c, "movq (%rdx),%rax\n");
+    mark(&mut c, run);
+    o(&mut c, "movq %rdx,%rdi\nmovq %rsp,%rsi\n");
     call_dispatch_out(&mut c, "call *%rax\n");
     jump(&mut c, "jmp", head);
     mark(&mut c, end);
@@ -74554,6 +74564,164 @@ fn emit_drop_loop<a, b>(c: &a mut C, sym: &b [u8], nullable: bool) {
     mark(&mut c, done);
     o(&mut c, "ret\n");
     fx_end(&mut c);
+    return;
+}
+// Whether `holder_drop` of a word of `t` reaches a helper (so a step can be handed back).
+fn word_step_exists<a>(c: &a mut C, t: u64) -> bool {
+    if framed(&mut c, t) {
+        return frame_drops(&mut c, t);
+    }
+    return needs_drop(&mut c, t) && concrete_type(&mut c, t);
+}
+// The last field of the record `t` that drops anything, or the field count when none does.
+fn last_dropping_field<a>(c: &a mut C, t: u64) -> u64 {
+    count_decl := ty_arg(&mut c, t);
+    count := c.decls[count_decl].count;
+    mut last := count;
+    for i in count {
+        ft := field_type(&mut c, t, i);
+        if needs_drop(&mut c, ft) || (framed(&mut c, ft) && !inline_field(&mut c, t, i)) {
+            if !inline_field(&mut c, t, i) || frame_drops(&mut c, ft) {
+                last = i;
+            }
+        }
+    }
+    return last;
+}
+// Whether a boxed enum's inline payload record `t` has an owner word, other than its last dropping
+// field, whose drop is a helper: dropping that field first is what used to recurse.
+fn deep_payload<a>(c: &a mut C, ety: u64, t: u64) -> bool {
+    if !boxed_inline(&mut c, ety, t) {
+        return false;
+    }
+    pt := base_type(&mut c, t);
+    if ty_kind(&mut c, pt) != 8 {
+        return false;
+    }
+    pd := ty_arg(&mut c, pt);
+    if (c.decls[pd].is_enum != 0) || (c.decls[pd].c_layout != 0) {
+        return false;
+    }
+    last := last_dropping_field(&mut c, pt);
+    count_decl := ty_arg(&mut c, pt);
+    count := c.decls[count_decl].count;
+    for j in count {
+        ft := field_type(&mut c, pt, j);
+        if (j != last) && !inline_field(&mut c, pt, j) && word_step_exists(&mut c, ft) {
+            return true;
+        }
+    }
+    return false;
+}
+fn resume_symbol<a>(step: &a [u8], variant: u64, field: u64) -> u8[] {
+    mut out := copy_bytes(step);
+    push_bytes(&mut out, ".r");
+    decimal(&mut out, variant);
+    out.push(46);
+    decimal(&mut out, field);
+    return out;
+}
+// The fields `from..` of the payload record `t` (variant `variant`) of the boxed enum block in %r12,
+// in declaration order. An owner word before the last is handed back as the next step after the
+// block is parked on the pending list with the code that resumes it at the following field; the last
+// owner word is handed back after the block is freed. Falls through when the payload is done (the
+// block not yet freed). The step's frame holds the pending list's address at (%rsp): every
+// temporary push around a call is undone before this runs.
+fn payload_fields<a, b>(c: &a mut C, t: u64, variant: u64, from: u64, tail: u64, step: &b [u8]) {
+    pt := base_type(&mut c, t);
+    count_decl := ty_arg(&mut c, pt);
+    count := c.decls[count_decl].count;
+    last := last_dropping_field(&mut c, pt);
+    for j in from..count {
+        ft := field_type(&mut c, pt, j);
+        if !(needs_drop(&mut c, ft) || (framed(&mut c, ft) && !inline_field(&mut c, pt, j))) {
+            continue;
+        }
+        off := 8 + field_offset(&mut c, pt, j);
+        if inline_field(&mut c, pt, j) {
+            if frame_drops(&mut c, ft) {
+                o(&mut c, "leaq ");
+                on(&mut c, off);
+                o(&mut c, "(%r12),%rdi\n");
+                call_out(&mut c, drop_in_place_ref(&mut c, ft));
+            }
+            continue;
+        }
+        if !word_step_exists(&mut c, ft) {
+            o(&mut c, "movq ");
+            on(&mut c, off);
+            o(&mut c, "(%r12),%rdi\n");
+            holder_drop(&mut c, ft);
+            continue;
+        }
+        next := holder_step(&mut c, ft);
+        if j == last {
+            o(&mut c, "movq ");
+            on(&mut c, off);
+            o(&mut c, "(%r12),%r13\nmovq %r12,%rdi\n");
+            call_out(&mut c, "rt_free");
+            o(&mut c, "movq %r13,%rdx\nleaq ");
+            o(&mut c, next);
+            o(&mut c, "(%rip),%rax\n");
+            jump(&mut c, "jmp", tail);
+            return;
+        }
+        resume := resume_symbol(step, variant, j);
+        fx_edge(&mut c, resume, 0);
+        o(&mut c, "movq ");
+        on(&mut c, off);
+        o(&mut c, "(%r12),%rdx\nmovq (%rsp),%rcx\nmovq (%rcx),%rax\nmovq %rax,");
+        on(&mut c, off);
+        o(&mut c, "(%r12)\nleaq ");
+        o(&mut c, resume);
+        o(&mut c, "(%rip),%rax\nmovq %rax,(%r12)\nmovq %r12,(%rcx)\nleaq ");
+        o(&mut c, next);
+        o(&mut c, "(%rip),%rax\n");
+        jump(&mut c, "jmp", tail);
+        return;
+    }
+    return;
+}
+// The resumptions of the boxed enum `ety`'s deep payloads (payload_fields): one per variant and per
+// owner word that is not the last, entered from the loop with the parked block in %rdi.
+fn emit_payload_resumes<a, b>(c: &a mut C, ety: u64, step: &b [u8]) {
+    d := ty_arg(&mut c, ety);
+    count := c.decls[d].count;
+    for i in count {
+        t := field_type(&mut c, ety, i);
+        if !deep_payload(&mut c, ety, t) {
+            continue;
+        }
+        pt := base_type(&mut c, t);
+        last := last_dropping_field(&mut c, pt);
+        fields_decl := ty_arg(&mut c, pt);
+        fields := c.decls[fields_decl].count;
+        for j in fields {
+            ft := field_type(&mut c, pt, j);
+            if (j == last) || inline_field(&mut c, pt, j) || !word_step_exists(&mut c, ft) {
+                continue;
+            }
+            fx_end(&mut c);
+            sym := resume_symbol(step, i, j);
+            fx_helper(&mut c, sym);
+            weak_def(&mut c);
+            o(&mut c, sym);
+            o(&mut c, "\n");
+            o(&mut c, sym);
+            o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\npushq %r12\npushq %r13\nmovq %rdi,%r12\nsubq $16,%rsp\nmovq %rsi,(%rsp)\n");
+            // Unpark: the vacated field holds the next pending block.
+            o(&mut c, "movq ");
+            on(&mut c, 8 + field_offset(&mut c, pt, j));
+            o(&mut c, "(%r12),%rax\nmovq %rax,(%rsi)\n");
+            tail := label(&mut c);
+            payload_fields(&mut c, t, i, j + 1, tail, step);
+            o(&mut c, "movq %r12,%rdi\n");
+            call_out(&mut c, "rt_free");
+            o(&mut c, "xorq %rax,%rax\n");
+            mark(&mut c, tail);
+            o(&mut c, "addq $16,%rsp\npopq %r13\npopq %r12\nleave\nret\n");
+        }
+    }
     return;
 }
 fn emit_drops<a>(c: &a mut C) {
@@ -74639,7 +74807,7 @@ fn emit_drops<a>(c: &a mut C) {
                 tail := label(&mut c);
                 o(
                     &mut c,
-                    "pushq %rbp\nmovq %rsp,%rbp\npushq %r12\npushq %r13\nmovq %rdi,%r12\n"
+                    "pushq %rbp\nmovq %rsp,%rbp\npushq %r12\npushq %r13\nmovq %rdi,%r12\nsubq $16,%rsp\nmovq %rsi,(%rsp)\n"
                 );
                 // The user's `drop` runs first, with the value as its receiver; the field walk below
                 // releases what the fields own, as Rust does after a `Drop` impl has run.
@@ -74866,7 +75034,24 @@ fn emit_drops<a>(c: &a mut C) {
                                 if !inline_held {
                                     next = holder_step(&mut c, t);
                                 }
-                                if inline_held {
+                                if inline_held && deep_payload(&mut c, ty, t) {
+                                    // Field by field, so an earlier owner word is a step too.
+                                    pt := base_type(&mut c, t);
+                                    over := label(&mut c);
+                                    if live_word(&mut c, pt) {
+                                        o(&mut c, "cmpq $0,");
+                                        on(&mut c, 8 + (record_words(&mut c, pt) - 1) * 8);
+                                        o(&mut c, "(%r12)\n");
+                                        jump(&mut c, "je", over);
+                                    }
+                                    phook := drop_hook_symbol(&mut c, pt);
+                                    if phook.len() != 0 {
+                                        o(&mut c, "leaq 8(%r12),%rdi\n");
+                                        call_out(&mut c, phook);
+                                    }
+                                    payload_fields(&mut c, t, i, 0, tail, step_sym);
+                                    mark(&mut c, over);
+                                } else if inline_held {
                                     // The payload is dropped in place, by its step, before the block
                                     // is freed; what the step hands back is handed on.
                                     o(&mut c, "leaq 8(%r12),%rdi\n");
@@ -74900,9 +75085,12 @@ fn emit_drops<a>(c: &a mut C) {
                 }
                 o(&mut c, "xorq %rax,%rax\n");
                 mark(&mut c, tail);
-                o(&mut c, "popq %r13\npopq %r12\nleave\n");
+                o(&mut c, "addq $16,%rsp\npopq %r13\npopq %r12\nleave\n");
                 mark(&mut c, done);
                 o(&mut c, "ret\n");
+                if (kind == 8) && (c.decls[arg].is_enum != 0) {
+                    emit_payload_resumes(&mut c, ty, step_sym);
+                }
                 emit_drop_loop(&mut c, helper_sym, true);
             }
         }

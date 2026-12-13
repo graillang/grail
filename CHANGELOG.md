@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Deep trees:** dropping a tree that is deep through an earlier field of an enum variant's record (a left-deep tree) no longer overflows the stack; the drop order is unchanged.
+
 - **Exposed addresses:** `from_exposed<T>(addr)` turns an address that `p.expose()` published back into a pointer, and `mem::device<T>(addr)` names memory Grail does not own (device registers) with volatile-only `read`/`write`.
 
 - **Inference from the expected type:** a type argument that no argument fixes comes from the type the call is expected to have: `m: [u64: u64] = hashmap::with_seed(5, 6);`, `v: u64[] = empty();`. A call followed by a method call still needs its arguments spelled.

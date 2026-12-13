@@ -665,7 +665,13 @@ instead of two.
 *Drop steps* (V09). Each `.D`/`.P` helper is a loop over step functions `.S`/`.Q` that return
 (rax = the next step, rdx = its argument): the last owned word of a record, an enum's payload, an
 option's value and a vector's last element are handed back instead of dropped by a nested call, so
-an owner chain of any length is destroyed on a constant stack, in the same order.
+an owner chain of any length is destroyed on a constant stack, in the same order. A boxed enum's
+inline record payload is walked field by field (`payload_fields`): before an earlier owner word is
+handed back, the block is parked on a pending list held in the loop's frame - word 0 of the block
+(the tag, no longer needed) holds the code that resumes it at the next field, the vacated field
+holds the next pending block - and the loop resumes the most recently parked block whenever no step
+is handed back. That is the recursive walk's order with the recursion's frames moved into the
+blocks being destroyed: no allocation, no thread-local state.
 
 **Stage 6 - vector and string headers inline.** Every runtime function that returns a vector takes
 a destination instead. Removes the 40 %. Risk: breadth of runtime.grl; literals' static headers.
