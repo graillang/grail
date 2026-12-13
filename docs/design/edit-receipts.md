@@ -118,6 +118,26 @@ Reuse is enabled only because the veto suite above passes. A test that reads som
 trace does not see, other than the host inputs the report finds, would be a false hit. A test that
 does that should not be considered closed: report it and widen the trace.
 
+## Measured: warm checks after a private edit
+
+All runs use the CLI (`grail check`, a fresh process each time), two jobs, and an editor-style atomic
+save (write a temporary file, rename it over the source). The host was shared, with load average
+around 14. The 40 samples alternate between the two compilers being compared.
+
+| Workload, edit | Before (ac1a84b6) p50 / p95 | After (daba347f) p50 / p95 |
+|---|---:|---:|
+| Borg aggregates test, 25 modules, `return 127` changed in `borg_json` | 28.2 / 29.6 ms | 23.3 / 25.3 ms |
+| Two modules, body of the imported function changed | 7.1 / 8.1 ms | 5.7 / 6.9 ms |
+| Borg, nothing changed | about 7 ms | about 5 ms |
+
+The difference is the resolution note: an atomic save no longer starts the compiler to resolve the
+module set. On a quiet host, the Borg private edit splits into 4 ms of driver work before the module
+run, 3 ms of compiler start, 3 ms for names, 4 ms for declarations, 8 ms for template validation, and
+3 ms after the run. The 32 ms p95 target for a warm private-edit check is met for this CLI workload;
+a resident process is not needed for it. Adding a private declaration still re-checks the module's
+bodies (about 70 ms under load), because function keys fall back to the whole declaration surface
+when a module's run reads re-exports or caller-compiled defaults.
+
 ## Limits
 
 Only a named entry file is supported, not a `grail.toml` project. The receipt's declaration scan is
