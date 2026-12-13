@@ -208,6 +208,11 @@ Grail scopes the guard to a callback instead.
 The library also provides `[K: V]` maps (keyed SipHash, user key types via the `Hash` and
 `Equal` interfaces, imported with `use hash::Hash;` and `use hash::Equal;`) and a sharded `concurrent_map::Map` usable from many threads at once.
 
+A task can continue on a different worker after a wait or yield. The compiler rejects a
+thread-affine handle live across suspension (E6139), including through a call to a helper.
+`@no_suspend` checks that a function never suspends. `@no_block` alone does not imply this:
+`host::yield_now()` is a suspension without blocking a worker.
+
 `task_scope(context, body)` starts structured tasks. Inside the body, `scope.spawn(item, f)`
 runs `f(item, context)` and returns a `Task<R>` handle. `handle.join()` waits for the result;
 the scope waits for every task, even after `scope.cancel()`. A child can poll `task::cancelled()`

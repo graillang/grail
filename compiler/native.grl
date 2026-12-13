@@ -249,7 +249,7 @@ struct Func {
     // relies on the definition's own proof.
     no_alloc: u64,
     no_panic: u64,
-    // 1 for `@no_block`: the body and everything it calls makes no blocking call.
+    // Wait claims, bit 0: @no_block, bit 1: @no_suspend. Both propagate to specializations.
     no_block: u64,
     deterministic: u64
 }
@@ -1214,6 +1214,7 @@ struct C {
     // of the first denied leaf and the field path that reached it. `capability_begin` resets both,
     // so a rejection names the offending field instead of repeating the whole type.
     cap_denial: u64,
+    cap_resume: u64,
     cap_segs: u8[][],
     // Checked module interfaces (B1 stage 2, docs/design/separate-compilation.md). `iface_dir` is
     // the directory interfaces are read from, `iface_emit` the one they are written to, and
@@ -1352,8 +1353,12 @@ struct C {
     fx_det: u64[],
     fx_det_via: u64[],
     fx_attr_block: u64[],
+    fx_pin_types: u64[],
+    fx_attr_suspend: u64[],
     fx_own_block: u64[],
+    fx_own_suspend: u64[],
     fx_block: u64[],
+    fx_suspend: u64[],
     fx_block_thru: u64[],
     fx_fail_entry: u64[],
     fx_own_alloc: u64[],
@@ -15638,6 +15643,11 @@ fn transfer_capability<a, b>(
     // An audited foreign handle. Nothing declared means neither: a handle is thread-affine until its
     // own declaration says otherwise, and that default is the whole point of the audit.
     if k == 23 {
+        // A private Ctx token is proof of running on a dedicated thread, where
+        // a wait cannot migrate. It still cannot cross a spawn boundary.
+        if (c.cap_resume != 0) && same(c.decls[arg].module, "thread") && same(c.decls[arg].name, "CtxToken") {
+            return true;
+        }
         tr := c.decls[arg].transfer;
         sh := c.decls[arg].share;
         if shared != 0 {
@@ -25129,7 +25139,7 @@ fn fx_unit_record<a, b>(c: &a mut C, sym: &b [u8], text_mark: u64, at: u64, edge
     iface_ws(&mut out, c.fx_fn_name[kk]);
     iface_w1(&mut out, c.fx_own_alloc[kk]);
     iface_w1(&mut out, c.fx_own_panic[kk]);
-    iface_w1(&mut out, c.fx_own_block[kk]);
+    iface_w1(&mut out, c.fx_own_block[kk] | (c.fx_own_suspend[kk] << 1));
     iface_w1(&mut out, c.fx_det[kk]);
     iface_w1(&mut out, c.fx_entry_panic[kk]);
     iface_wv(&mut out, c.fx_body_calls[last]);
@@ -25171,13 +25181,13 @@ fn fx_unit_replay<a, b>(c: &a mut C, data: &b [u8], text_at: u64, at: u64, claim
     c.fx_panic_thru[k] = 0;
     c.fx_own_alloc[k] = own_a;
     c.fx_own_panic[k] = own_p;
-    c.fx_own_block[k] = own_b;
+    c.fx_own_block[k] = own_b & 1;
+    c.fx_own_suspend[k] = own_b >> 1;
     c.fx_det[k] = det;
     c.fx_block_thru[k] = 0;
     c.fx_entry_panic[k] = entry;
-    if claim_block != 0 {
-        c.fx_attr_block[k] = 1;
-    }
+    c.fx_attr_block[k] = claim_block & 1;
+    c.fx_attr_suspend[k] = (claim_block >> 1) & 1;
     if claim_alloc != 0 {
         c.fx_attr_alloc[k] = 1;
     }
@@ -26362,6 +26372,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         use_from: vec_borrow(&s.use_from),
         use_to: vec_borrow(&s.use_to),
         cap_denial: s.cap_denial,
+        cap_resume: 0,
         cap_segs: u8[][],
         iface_dir: vec_borrow(&s.iface_dir),
         iface_use: vec_borrow(&s.iface_use),
@@ -26437,8 +26448,12 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_det: copy_numbers(&s.fx_det),
         fx_det_via: copy_numbers(&s.fx_det_via),
         fx_attr_block: copy_numbers(&s.fx_attr_block),
+        fx_pin_types: u64[],
+        fx_attr_suspend: copy_numbers(&s.fx_attr_suspend),
         fx_own_block: copy_numbers(&s.fx_own_block),
+        fx_own_suspend: copy_numbers(&s.fx_own_suspend),
         fx_block: copy_numbers(&s.fx_block),
+        fx_suspend: copy_numbers(&s.fx_suspend),
         fx_block_thru: copy_numbers(&s.fx_block_thru),
         fx_fail_entry: copy_numbers(&s.fx_fail_entry),
         fx_own_alloc: copy_numbers(&s.fx_own_alloc),
@@ -30317,7 +30332,7 @@ fn implementation<a>(c: &a mut C, pass: u64) {
             // A method carries effect claims the way a function does: `@no_alloc pub fn find(..)`.
             while kind(&mut c) == 64 {
                 if fx_attr_form(&mut c) == 0 {
-                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block` and `@deterministic` only");
+                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend` and `@deterministic` only");
                 }
             }
             public := parse_visibility(&mut c);
@@ -37320,10 +37335,17 @@ fn fx_attr_form<a>(c: &a mut C) -> u64 {
         c.fx_any = 1;
         return 1;
     }
+    if same(word, "no_suspend") {
+        advance(&mut c);
+        advance(&mut c);
+        c.fx_pending_block = c.fx_pending_block | 2;
+        c.fx_any = 1;
+        return 1;
+    }
     if same(word, "no_block") {
         advance(&mut c);
         advance(&mut c);
-        c.fx_pending_block = 1;
+        c.fx_pending_block = c.fx_pending_block | 1;
         c.fx_any = 1;
         return 1;
     }
@@ -37385,8 +37407,11 @@ fn fx_sym<a, b>(c: &a mut C, sym: &b [u8]) -> u64 {
     c.fx_det.push(0);
     c.fx_det_via.push(0);
     c.fx_attr_block.push(0);
+    c.fx_attr_suspend.push(0);
     c.fx_own_block.push(0);
+    c.fx_own_suspend.push(0);
     c.fx_block.push(0);
+    c.fx_suspend.push(0);
     c.fx_block_thru.push(0);
     c.fx_fail_entry.push(fx_is_fail_name(sym).u64());
     return c.fx_syms.len();
@@ -37415,9 +37440,6 @@ fn fx_begin<a, b, d>(c: &a mut C, sym: &b [u8], name: &d [u8], file: u64, pos: u
     // that writes no interface carries none, so it records only when it has a claim to check; one that
     // writes interfaces (a module of `grail check`) records too, or the runs after it would find no
     // summary - the runtime's least of all - and refuse every claim that calls it.
-    if (c.check_only != 0) && (c.fx_any == 0) && (c.iface_emit.len() == 0) {
-        return;
-    }
     if c.validating != 0 {
         return;
     }
@@ -37431,6 +37453,7 @@ fn fx_begin<a, b, d>(c: &a mut C, sym: &b [u8], name: &d [u8], file: u64, pos: u
     c.fx_own_alloc[k] = 0;
     c.fx_own_panic[k] = 0;
     c.fx_own_block[k] = 0;
+    c.fx_own_suspend[k] = 0;
     c.fx_det[k] = 0;
     c.fx_block_thru[k] = 0;
     mut display := copy_bytes(name);
@@ -37452,7 +37475,7 @@ fn fx_begin<a, b, d>(c: &a mut C, sym: &b [u8], name: &d [u8], file: u64, pos: u
         }
         c.fx_attr_det[k] = c.funcs[template].deterministic;
         if c.funcs[template].no_block != 0 {
-            claim_block = 1;
+            claim_block = claim_block | c.funcs[template].no_block;
         }
     }
     if claim_alloc != 0 {
@@ -37461,9 +37484,8 @@ fn fx_begin<a, b, d>(c: &a mut C, sym: &b [u8], name: &d [u8], file: u64, pos: u
     if claim_panic != 0 {
         c.fx_attr_panic[k] = 1;
     }
-    if claim_block != 0 {
-        c.fx_attr_block[k] = 1;
-    }
+    c.fx_attr_block[k] = claim_block & 1;
+    c.fx_attr_suspend[k] = (claim_block >> 1) & 1;
     c.fx_fn_name[k] = display;
     c.fx_fn_file[k] = file;
     c.fx_fn_pos[k] = pos;
@@ -37501,6 +37523,11 @@ fn fx_root<a, b>(c: &a mut C, k: u64, sym: &b [u8]) {
     }
     if fx_is_block_root(name) {
         c.fx_own_block[k] = 1;
+    }
+    // Only the scheduler switch points can migrate a live frame. A blocking
+    // syscall alone is not a suspension, and a yield is not a blocking call.
+    if same(name, "rt_suspend") || same(name, "rt_yield") {
+        c.fx_own_suspend[k] = 1;
     }
     return;
 }
@@ -37546,6 +37573,46 @@ fn fx_is_fail_name<a>(sym: &a [u8]) -> bool {
     }
     return same(name, "rt_abort") || same(name, "rt_fail") || same(name, "rt_trap") || same(name, "rt_refine") || same(name, "rt_error") || same(name, "rt_abort_park") || same(name, "rt_abort_final");
 }
+// The mark lives on the call edge (including implicit cleanup), not the callee:
+// two callers of the same function can have different live sets. A type's
+// classification is stable within this compiler, unlike a local's last use.
+const FX_AFFINE_LIVE: u64 = 1024;
+fn fx_affine_live<a>(c: &a mut C) -> bool {
+    for i in c.locals.len() {
+        ty := c.locals[i].ty;
+        if (ty < 5) || (ty >= c.types.len()) {
+            continue;
+        }
+        if (ty >= c.fx_pin_types.len()) || (c.fx_pin_types[ty] == 0) {
+            while c.fx_pin_types.len() <= ty {
+                c.fx_pin_types.push(0);
+            }
+            capability_begin(&mut c);
+            mut trail := u64[];
+            c.cap_resume = 1;
+            transferable := transfer_capability(&mut c, ty, 0, &mut trail, 0);
+            c.cap_resume = 0;
+            c.fx_pin_types[ty] = 1;
+            if (transferable == 0) && ((c.cap_denial == 1) || (c.cap_denial == 2)) {
+                c.fx_pin_types[ty] = 2;
+            }
+        }
+        if c.fx_pin_types[ty] != 2 {
+            continue;
+        }
+        drop := needs_drop(&mut c, ty);
+        if (c.locals[i].last < c.pos) && ((c.loop_end == 0) || (c.locals[i].born >= c.loop_start))
+            && !drop {
+            continue;
+        }
+        slot := c.locals[i].id;
+        place := place_of(&mut c, slot);
+        if (place == 0) || (ownership::status(&c.check, place) != 2) {
+            return true;
+        }
+    }
+    return false;
+}
 // One edge of the body being emitted. `name` empty is a call nothing names - an indirect one in user
 // code - and the solver assumes it allocates and fails. `proved` marks a call that entered the
 // callee past its parameter checks.
@@ -37563,6 +37630,9 @@ fn fx_edge<a, b>(c: &a mut C, name: &b [u8], proved: u64) {
     }
     c.fx_edge_to.push(0);
     mut kind := proved;
+    if (c.fx_trusted == 0) && fx_affine_live(&mut c) {
+        kind = kind | FX_AFFINE_LIVE;
+    }
     if c.fx_trusted != 0 {
         kind = kind | 4;
     }
@@ -37829,9 +37899,6 @@ fn fx_vtable_drop<a>(c: &a mut C, iface: u64) {
 // A drop helper's body starts: trusted code, recorded like a function so a caller's claim is followed
 // through it to the user `Drop` it calls.
 fn fx_helper<a, b>(c: &a mut C, sym: &b [u8]) {
-    if (c.check_only != 0) && (c.fx_any == 0) && (c.iface_emit.len() == 0) {
-        return;
-    }
     k := fx_sym(&mut c, sym) - 1;
     c.fx_body[k] = 1;
     c.fx_row[k] = 0;
@@ -37840,6 +37907,7 @@ fn fx_helper<a, b>(c: &a mut C, sym: &b [u8]) {
     c.fx_own_alloc[k] = 0;
     c.fx_own_panic[k] = 0;
     c.fx_own_block[k] = 0;
+    c.fx_own_suspend[k] = 0;
     c.fx_det[k] = 0;
     c.fx_block_thru[k] = 0;
     c.fx_trusted = 1;
@@ -37935,6 +38003,26 @@ fn fx_callee_panic<a>(c: &a C, k: u64) -> u64 {
         return 0;
     }
     return 1;
+}
+// A C call (edge kind 128) cannot move its task: a callback that waits blocks this thread
+// (rt_suspend, thread word 120), and a blocking handoff keeps the task here. An unresolved
+// call is unknown unless it is one of the trusted runtime's assembly stubs.
+fn fx_suspends<a>(c: &a C, edge: u64) -> bool {
+    if (c.fx_edge_kind[edge] & 128) != 0 {
+        return false;
+    }
+    to := c.fx_edge_to[edge];
+    if to == 0 {
+        return (c.fx_edge_kind[edge] & 1) != 0;
+    }
+    k := to - 1;
+    if c.fx_fail_entry[k] != 0 {
+        return false;
+    }
+    if (c.fx_body[k] != 0) || (c.fx_row[k] != 0) {
+        return c.fx_suspend[k] != 0;
+    }
+    return c.fx_attr_suspend[k] == 0;
 }
 fn fx_callee_block<a>(c: &a C, k: u64) -> u64 {
     kk := k - 1;
@@ -38068,7 +38156,8 @@ fn fx_solve<a>(c: &a mut C) {
                         c.fx_attr_panic[k] = 1;
                     }
                     if nb != 0 {
-                        c.fx_attr_block[k] = 1;
+                        c.fx_attr_block[k] = nb & 1;
+                        c.fx_attr_suspend[k] = (nb >> 1) & 1;
                     }
                 }
             }
@@ -38078,6 +38167,7 @@ fn fx_solve<a>(c: &a mut C) {
         c.fx_alloc[i] = c.fx_own_alloc[i];
         c.fx_panic[i] = c.fx_own_panic[i];
         c.fx_block[i] = c.fx_own_block[i];
+        c.fx_suspend[i] = c.fx_own_suspend[i];
     }
     for e in c.fx_edge_name.len() {
         // stays: the name is read twice, by the lookup and by the check below.
@@ -38109,7 +38199,7 @@ fn fx_solve<a>(c: &a mut C) {
     mut db := u64[0; n];
     mut work := u64[];
     for k in n {
-        if (c.fx_alloc[k] != 0) || (c.fx_panic[k] != 0) || (c.fx_block[k] != 0) || (c.fx_det[k] != 0) {
+        if (c.fx_alloc[k] != 0) || (c.fx_panic[k] != 0) || (c.fx_block[k] != 0) || (c.fx_suspend[k] != 0) || (c.fx_det[k] != 0) {
             work.push(k);
         }
     }
@@ -38175,6 +38265,10 @@ fn fx_solve<a>(c: &a mut C) {
             dp[from] = 1;
             set = 1;
         }
+        if ((to == 0) || (c.fx_body[to - 1] == 0)) && (c.fx_suspend[from] == 0) && fx_suspends(&c, e) {
+            c.fx_suspend[from] = 1;
+            set = 1;
+        }
         if (bl != 0) && (c.fx_block[from] == 0) {
             c.fx_block[from] = 1;
             db[from] = 1;
@@ -38215,6 +38309,10 @@ fn fx_solve<a>(c: &a mut C) {
             if (c.fx_panic[k] != 0) && (c.fx_panic[from] == 0) && ((c.fx_edge_kind[e] & 16) == 0) {
                 c.fx_panic[from] = 1;
                 dp[from] = dp[k] + 1;
+                set = 1;
+            }
+            if (c.fx_suspend[k] != 0) && (c.fx_suspend[from] == 0) && (c.fx_fail_entry[k] == 0) {
+                c.fx_suspend[from] = 1;
                 set = 1;
             }
             if (c.fx_block[k] != 0) && (c.fx_block[from] == 0) && (c.fx_fail_entry[k] == 0) {
@@ -38682,6 +38780,19 @@ fn fx_inputs<a, b>(c: &a mut C, selector: &b [u8]) {
     }
 }
 fn fx_report<a>(c: &a mut C) {
+    for e in c.fx_edge_from.len() {
+        k := c.fx_edge_from[e];
+        if ((c.fx_edge_kind[e] & FX_AFFINE_LIVE) != 0) && fx_suspends(&c, e) {
+            file := c.fx_edge_file[e];
+            pos := c.fx_edge_pos[e];
+            fx_fail(&mut c, file, pos, copy_bytes("thread-affine value may be live across suspension"));
+        }
+        if (c.fx_attr_suspend[k] != 0) && fx_suspends(&c, e) {
+            file := c.fx_edge_file[e];
+            pos := c.fx_edge_pos[e];
+            fx_fail(&mut c, file, pos, copy_bytes("`@no_suspend` function may suspend"));
+        }
+    }
     if c.fx_any == 0 {
         return;
     }
@@ -39336,7 +39447,7 @@ fn toplevel_item<a>(c: &a mut C, pass: u64) {
             fail(&mut c, "`@deterministic` applies to a function");
         }
         if c.fx_pending_block != 0 {
-            fail(&mut c, "`@no_block` applies to a function");
+            fail(&mut c, "wait effect claims apply to a function");
         }
         if c.pending_action != 0 {
             fail(&mut c, "`@action` applies to a function");
@@ -73926,7 +74037,8 @@ pub fn source_digest<a>(data: &a [u8]) -> u8[] {
 // carries interface type parameters/defaults, implementation type arguments and projection arguments.
 // Format 17 adds the deterministic obligation and the inferred replay-safety fact.
 // Format 18 separates lexical safety at a call from the privilege of the defining module.
-const IFACE_VERSION: u64 = 18;
+// Format 19 adds a separate suspension claim and its inferred effect.
+const IFACE_VERSION: u64 = 19;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -76273,10 +76385,12 @@ fn iface_facts_bytes<a, b, d>(c: &a mut C, m: &b [u8], listed: &d u64[]) -> u8[]
         mut a := 0;
         mut p := 0;
         mut bl := 0;
+        mut su := 0;
         if c.fx_body[kk] != 0 {
             a = c.fx_alloc[kk];
             p = c.fx_panic[kk];
             bl = c.fx_block[kk];
+            su = c.fx_suspend[kk];
         } else {
             if c.fx_row[kk] == 0 {
                 continue;
@@ -76284,6 +76398,7 @@ fn iface_facts_bytes<a, b, d>(c: &a mut C, m: &b [u8], listed: &d u64[]) -> u8[]
             a = c.fx_own_alloc[kk];
             p = c.fx_own_panic[kk];
             bl = c.fx_own_block[kk];
+            su = c.fx_own_suspend[kk];
         }
         if names_find(&mut seen_slots, &mut seen_keys, &seen, sym) != 0 {
             continue;
@@ -76310,6 +76425,7 @@ fn iface_facts_bytes<a, b, d>(c: &a mut C, m: &b [u8], listed: &d u64[]) -> u8[]
         iface_ws(&mut entries, at);
         iface_ws(&mut entries, pt);
         iface_w1(&mut entries, bl);
+        iface_w1(&mut entries, su);
         mut bt := u8[];
         if (bl != 0) && (c.fx_block_thru[kk] != 0) {
             bt = c.fx_syms[c.fx_block_thru[kk] - 1].copy();
@@ -77163,7 +77279,10 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
         p.rtext.push(32);
         decimal(&mut p.rtext, strict);
         p.rtext.push(32);
-        decimal(&mut p.rtext, no_block);
+        decimal(&mut p.rtext, no_block & 1);
+        if (no_block & 2) != 0 {
+            push_bytes(&mut p.rtext, " no_suspend");
+        }
         if det != 0 {
             push_bytes(&mut p.rtext, " deterministic");
         }
@@ -77933,6 +78052,7 @@ fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
         at := iface_rs(&mut p);
         pt := iface_rs(&mut p);
         bl := iface_r1(&mut p);
+        susp := iface_r1(&mut p);
         bt := iface_rs(&mut p);
         det := iface_r1(&mut p);
         if p.phase == 0 {
@@ -77955,6 +78075,8 @@ fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
             }
             push_bytes(&mut p.rtext, " block ");
             decimal(&mut p.rtext, bl);
+            push_bytes(&mut p.rtext, " suspend ");
+            decimal(&mut p.rtext, susp);
             push_bytes(&mut p.rtext, " nondeterministic ");
             decimal(&mut p.rtext, det);
             if bt.len() != 0 {
@@ -77982,6 +78104,7 @@ fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
                 c.fx_alloc_thru[k] = ta;
                 c.fx_panic_thru[k] = tp;
                 c.fx_own_block[k] = bl;
+                c.fx_own_suspend[k] = susp;
                 mut tb := 0;
                 if bt.len() != 0 {
                     tb = fx_sym(&mut c, bt);
@@ -80125,6 +80248,7 @@ pub fn main() -> u64 {
         use_from: u8[][],
         use_to: u8[][],
         cap_denial: 0,
+        cap_resume: 0,
         cap_segs: u8[][],
         iface_dir: u8[],
         iface_use: u8[],
@@ -80200,8 +80324,12 @@ pub fn main() -> u64 {
         fx_det: u64[],
         fx_det_via: u64[],
         fx_attr_block: u64[],
+        fx_pin_types: u64[],
+        fx_attr_suspend: u64[],
         fx_own_block: u64[],
+        fx_own_suspend: u64[],
         fx_block: u64[],
+        fx_suspend: u64[],
         fx_block_thru: u64[],
         fx_fail_entry: u64[],
         fx_own_alloc: u64[],

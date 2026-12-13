@@ -10,6 +10,8 @@
 
 - **C records:** `@c struct` fields may declare defaults (`reserved: u32 = 0`) for `..` construction. The C layout is unchanged.
 
+- `@no_suspend` checks for suspension through calls and imports. Thread-affine handles must not be live across a possible suspension (E6139). Regenerate interfaces for the new effect summary.
+
 - Deleted `CancelToken`, `scope.token()` and third-argument injection. Children observe their scope with `task::cancelled()` or `task::check()`.
 
 - **Enum nodes (V17):** a recursive enum, or one with its own `Drop`, now stores a record payload in the same heap block as its tag: one allocation per node instead of two (about 15% fewer instructions building, walking and dropping a tree).
