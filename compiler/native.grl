@@ -671,6 +671,12 @@ struct C {
     // 1 while an element of a sequence is borrowed for an access (`v[i] = x`, `&mut v[i]`): the loan
     // is of the element, and nothing written through it can move the sequence's length.
     pv_element: u64,
+    // The element place an index leaves for the projection after it (`data[b]` in
+    // `data[b].gets[j]`), slot + 1, which expr_rest takes at once; 0 otherwise.
+    proj_hold: u64,
+    // Holder places of the shared loans that keep an indexed base while its index evaluates
+    // (index_guard), innermost last: a conflict with one of them says to bind the index first.
+    index_guards: u64[],
     // Every name whose facts were killed (a write, a mutable loan), in order, and every sequence an
     // access asked about: a loop's body is read off these to say which headers it leaves stable.
     pv_kill_log: u8[][],
@@ -2669,7 +2675,7 @@ fn debug_type_of<a>(c: &a mut C, ty: u64, c_layout: u64) -> u64 {
         ed := ty_arg(&mut c, ty);
         enum_value = c.decls[ed].is_enum != 0;
     }
-    if enum_value && (c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE) {
+    if enum_value && (c.decls[type_decl(&c, ty)].repr != NO_TYPE) {
         // A typed enum is its discriminant: the enumeration type itself, at the repr's width.
         return debug_enum_tag(&mut c, ty);
     }
@@ -6575,7 +6581,7 @@ fn type_is_copy<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
     k := ty_kind(&mut c, t);
     // A `distinct` type copies as its underlying type does, unless it was declared `@move`.
     if k == 39 {
-        if c.decls[ty_mode(&mut c, t)].is_move != 0 {
+        if c.decls[distinct_decl(&c, t)].is_move != 0 {
             return false;
         }
         return type_is_copy(&mut c, ty_arg(&mut c, t), depth + 1);
@@ -6702,10 +6708,10 @@ fn needs_drop<a>(c: &a mut C, ty: u64) -> bool {
     // argument is not a declaration index.
     if k == 8 {
         // A typed enum owns nothing: it is its discriminant.
-        if c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE {
+        if c.decls[type_decl(&c, ty)].repr != NO_TYPE {
             return false;
         }
-        if c.decls[ty_arg(&mut c, ty)].drop != 0 {
+        if c.decls[type_decl(&c, ty)].drop != 0 {
             return true;
         }
         if is_copy_record(&mut c, ty) {
@@ -8677,6 +8683,7 @@ fn bind_loan<a>(c: &a mut C, value: u64, source: u64, target: u64, mode: u64) {
             );
         }
         pointer_conflict(&mut c, target, "borrow", (mode == 0).u64());
+        index_guard_help(&mut c, target);
         fail(&mut c, "borrow conflicts with active access");
     }
     holder := place_of(&mut c, value);
@@ -9284,7 +9291,7 @@ fn drop_type<a>(c: &a mut C, ty: u64) -> u64 {
     if ty_kind(&mut c, ty) != 8 {
         return 0;
     }
-    if c.decls[ty_arg(&mut c, ty)].drop != 0 {
+    if c.decls[type_decl(&c, ty)].drop != 0 {
         return 1;
     }
     if c.drop_generic == 0 {
@@ -16036,7 +16043,7 @@ fn plain_storage<a>(c: &a mut C, alias: u64) -> bool {
     }
     if k == 8 {
         if typed_enum(&mut c, ty) != NO_TYPE {
-            return c.decls[ty_arg(&mut c, ty)].drop == 0;
+            return c.decls[type_decl(&c, ty)].drop == 0;
         }
         return direct(&mut c, ty) && plain(&mut c, ty) && !contains_borrow(&mut c, ty, 0);
     }
@@ -17388,6 +17395,16 @@ fn ty_arg<a>(c: &a mut C, ty: u64) -> u64 {
     }
     return c.types[ty].arg;
 }
+// The declaration of a record or enum type `ty` (its `ty_arg`), read through a shared borrow so it
+// can index `c`'s own tables: `c.decls[type_decl(&c, ty)]`. An index that took `&mut c` would
+// conflict with the loan on `c.decls` (A4).
+fn type_decl<a>(c: &a C, ty: u64) -> u64 {
+    return c.types[ty].arg;
+}
+// The declaration of a `distinct` type `ty` (its `ty_mode`), as type_decl.
+fn distinct_decl<a>(c: &a C, ty: u64) -> u64 {
+    return c.types[ty].mode;
+}
 fn ty_mode<a>(c: &a mut C, ty: u64) -> u64 {
     // One comparison covers both the sentinels (NO_TYPE and the others sit at the top of the range)
     // and an id past the table: no call on the way to the field.
@@ -18709,7 +18726,7 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
     if k == 39 {
-        push_bytes(&mut out, c.decls[ty_mode(&mut c, ty)].name);
+        push_bytes(&mut out, c.decls[distinct_decl(&c, ty)].name);
         return out;
     }
     if k == 36 {
@@ -19940,7 +19957,7 @@ fn is_inferred_result<a>(c: &a mut C, ty: u64) -> bool {
     if ty_kind(&mut c, b) != 8 {
         return false;
     }
-    return same(c.decls[ty_arg(&mut c, b)].module, ".infer");
+    return same(c.decls[type_decl(&c, b)].module, ".infer");
 }
 fn inferred_ok_type<a>(c: &a mut C, ty: u64) -> u64 {
     return type_args(&mut c, base_type(&mut c, ty))[0];
@@ -23543,7 +23560,7 @@ fn ffi_param<a, b>(c: &a mut C, ty0: u64, what: &b [u8]) {
     if k == 8 {
         // A record parameter is the C pointer to the struct's fields; Grail keeps
         // ownership of the allocation, so C must not free it.
-        if c.decls[ty_arg(&mut c, ty)].c_layout != 0 {
+        if c.decls[type_decl(&c, ty)].c_layout != 0 {
             return;
         }
     }
@@ -26010,6 +26027,8 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         f1_what: s.f1_what,
         forge_index: s.forge_index,
         pv_element: s.pv_element,
+        proj_hold: 0,
+        index_guards: u64[],
         pv_kill_log: u8[][],
         pv_indexed: u8[][],
         forge_sig: u8[],
@@ -29900,7 +29919,7 @@ fn written_named<a>(c: &a mut C, ty: u64) -> bool {
     if is_option_storage(&mut c, ty) {
         return true;
     }
-    return same(c.decls[ty_arg(&mut c, ty)].module, ".tuple");
+    return same(c.decls[type_decl(&c, ty)].module, ".tuple");
 }
 fn type_has_param<a>(c: &a mut C, ty: u64, idx: u64) -> bool {
     k := ty_kind(&mut c, ty);
@@ -29968,14 +29987,14 @@ fn inherent_type_key<a>(c: &a mut C, ty: u64, pass: u64) -> u64 {
     // extends a built-in type through an interface, whose methods resolve only where it is in scope.
     if (k == 8) && !written_named(&mut c, ty) {
         module := module_copy(&mut c);
-        home := c.decls[ty_arg(&mut c, ty)].module.copy();
+        home := c.decls[type_decl(&c, ty)].module.copy();
         if !same(home, module) {
             fail(&mut c, "inherent impl needs a type of the same module");
         }
     } else if k == 39 {
         // `impl EntityId { .. }`: a distinct type is declared like a record, by its module.
         module := module_copy(&mut c);
-        home := c.decls[ty_mode(&mut c, ty)].module.copy();
+        home := c.decls[distinct_decl(&c, ty)].module.copy();
         if !same(home, module) {
             fail(&mut c, "inherent impl needs a type of the same module");
         }
@@ -30426,7 +30445,7 @@ fn implementation<a>(c: &a mut C, pass: u64) {
             push_bytes(&mut msg, iface_home);
             if ty_kind(&mut c, ty) == 8 {
                 push_bytes(&mut msg, "` and the type in `");
-                push_bytes(&mut msg, c.decls[ty_arg(&mut c, ty)].module);
+                push_bytes(&mut msg, c.decls[type_decl(&c, ty)].module);
                 push_bytes(&mut msg, "`; move the impl to one of their packages");
             } else {
                 push_bytes(&mut msg, "` and the type is declared by no module, so the impl belongs in `");
@@ -30973,7 +30992,7 @@ fn ct_layout<a>(c: &a mut C, align: u64) -> u64 {
         return 1;
     }
     k := ty_kind(&mut c, base);
-    is_rec := (k == 8) && (c.decls[ty_arg(&mut c, base)].is_enum == 0);
+    is_rec := (k == 8) && (c.decls[type_decl(&c, base)].is_enum == 0);
     if is_rec && (c.ct_pass != 0) && (c.ct_pass < 3) && c.ct_in_if {
         // A module-level @if decides which declarations exist, so it is decided in every pass,
         // before record layouts are complete: it can test scalars and target, not a record.
@@ -31004,7 +31023,7 @@ fn ct_layout<a>(c: &a mut C, align: u64) -> u64 {
         if align != 0 {
             return 8;
         }
-        return c.decls[ty_arg(&mut c, base)].count * 8;
+        return c.decls[type_decl(&c, base)].count * 8;
     }
     fail(&mut c, "size_of and align_of take a scalar, fixed array, pointer, handle, `@c struct`, or struct");
     return 0;
@@ -31026,7 +31045,7 @@ fn ct_offset_of<a>(c: &a mut C) -> u64 {
     }
     mut off: u64 = 0;
     while true {
-        if (ty_kind(&mut c, base) != 8) || (c.decls[ty_arg(&mut c, base)].is_enum != 0) {
+        if (ty_kind(&mut c, base) != 8) || (c.decls[type_decl(&c, base)].is_enum != 0) {
             fail(&mut c, "offset_of requires a struct or `@c struct` type");
         }
         field := ident(&mut c);
@@ -32690,7 +32709,7 @@ fn ct_unpack<a, b>(c: &a mut C, ty: u64, bytes: &b [u8], at: &a mut u64) -> CVal
     mut count := 0;
     mut elem := 0;
     if ty_kind(&mut c, ty) == 8 {
-        count = c.decls[ty_arg(&mut c, ty)].count;
+        count = c.decls[type_decl(&c, ty)].count;
     } else {
         count = static_read_num(bytes, &mut at);
         elem = ct_element(&mut c, ty);
@@ -33295,7 +33314,7 @@ fn ct_is_const_aggregate<a>(c: &a mut C, ty: u64) -> bool {
         return false;
     }
     t := base_type(&mut c, ty);
-    return is_array(&mut c, t) || ((ty_kind(&mut c, t) == 8) && (c.decls[ty_arg(&mut c, t)].is_enum == 0));
+    return is_array(&mut c, t) || ((ty_kind(&mut c, t) == 8) && (c.decls[type_decl(&c, t)].is_enum == 0));
 }
 fn ct_write_le<a>(buf: &a mut u8[], off: u64, value: u64, width: u64) {
     for b in width {
@@ -39562,8 +39581,8 @@ fn member_align<a>(c: &a mut C, ft: u64) -> u64 {
 fn narrow_width<a>(c: &a mut C, t0: u64) -> u64 {
     t := repr_ty(&mut c, t0);
     k := ty_kind(&mut c, t);
-    if (k == 8) && (c.decls[ty_arg(&mut c, t)].repr != NO_TYPE) {
-        nrepr := c.decls[ty_arg(&mut c, t)].repr;
+    if (k == 8) && (c.decls[type_decl(&c, t)].repr != NO_TYPE) {
+        nrepr := c.decls[type_decl(&c, t)].repr;
         return narrow_width(&mut c, nrepr);
     }
     if k == 18 {
@@ -39590,7 +39609,7 @@ fn value_bytes<a>(c: &a mut C, ty0: u64) -> u64 {
     // A closure held as its environment record (S6(A)): a word per field.
     ty := closure_record(&mut c, ty);
     if closure_env_record(&mut c, ty) {
-        return c.decls[ty_arg(&mut c, ty)].count * 8;
+        return c.decls[type_decl(&c, ty)].count * 8;
     }
     if is_simd(&mut c, ty) {
         return simd_words(&mut c, ty) * 8;
@@ -39858,7 +39877,7 @@ fn block_inline<a>(c: &a mut C, block: u64, ty: u64) -> u64 {
     o(&mut c, "movq %rax,");
     stack_slot(&mut c, result);
     c.out.push(10);
-    count := c.decls[ty_arg(&mut c, ety)].count;
+    count := c.decls[type_decl(&c, ety)].count;
     done := label(&mut c);
     for j in count {
         pj := field_type(&mut c, ety, j);
@@ -39957,7 +39976,7 @@ fn boxed_inline_any<a>(c: &a mut C, ety: u64) -> bool {
     if ty_kind(&mut c, e) != 8 {
         return false;
     }
-    count := c.decls[ty_arg(&mut c, e)].count;
+    count := c.decls[type_decl(&c, e)].count;
     for j in count {
         if boxed_inline(&mut c, e, field_type(&mut c, e, j)) {
             return true;
@@ -40046,7 +40065,7 @@ fn closure_env_record<a>(c: &a mut C, ty: u64) -> bool {
     if ty_kind(&mut c, ty) != 8 {
         return false;
     }
-    return same(c.decls[ty_arg(&mut c, ty)].module, ".closure");
+    return same(c.decls[type_decl(&c, ty)].module, ".closure");
 }
 // How many layout computations are under way (layout_bits): an answer worked out inside one may
 // rest on a record still being laid out, so only an outermost one is final (framable's memo).
@@ -40156,7 +40175,7 @@ fn layout_bits_now<a>(c: &a mut C, alias: u64) -> u64 {
         }
     }
     c.layout_memo[ty] = bits + 1;
-    if (ty_kind(&mut c, ty) == 8) && (c.decls[ty_arg(&mut c, ty)].count == 0) {
+    if (ty_kind(&mut c, ty) == 8) && (c.decls[type_decl(&c, ty)].count == 0) {
         // Possibly a declaration whose fields are not entered yet: not remembered.
         c.layout_memo[ty] = 0;
     }
@@ -40273,7 +40292,7 @@ fn retag_enum<a>(c: &a mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
             // A payload held inline is copied into the new block: blocks differ in size by variant.
             result := imm(&mut c, 0);
             src := base_type(&mut c, from);
-            count := c.decls[ty_arg(&mut c, src)].count;
+            count := c.decls[type_decl(&c, src)].count;
             done := label(&mut c);
             for j in count {
                 pj := field_type(&mut c, src, j);
@@ -40337,7 +40356,7 @@ fn retag_enum<a>(c: &a mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
     if boxed_inline_any(&mut c, from) {
         // A payload the source holds inline goes straight into the frame words.
         src := base_type(&mut c, from);
-        count := c.decls[ty_arg(&mut c, src)].count;
+        count := c.decls[type_decl(&c, src)].count;
         done := label(&mut c);
         for j in count {
             pj := field_type(&mut c, src, j);
@@ -43287,8 +43306,8 @@ fn array_elem_bytes<a>(c: &a mut C, alias: u64) -> u64 {
     if k == 32 {
         return array_elem_bytes(&mut c, ty_arg(&mut c, ty)) * ty_mode(&mut c, ty);
     }
-    if (k == 8) && (c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE) {
-        arepr := c.decls[ty_arg(&mut c, ty)].repr;
+    if (k == 8) && (c.decls[type_decl(&c, ty)].repr != NO_TYPE) {
+        arepr := c.decls[type_decl(&c, ty)].repr;
         return array_elem_bytes(&mut c, arepr);
     }
     if k == 1 {
@@ -43375,8 +43394,8 @@ fn affine<a>(c: &a mut C, ty: u64) -> bool {
         return true;
     }
     // A `@move` typed enum owns nothing but is still moved, never copied.
-    if (c.raw == 0) && (ty_kind(&mut c, ty) == 8) && (c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE) {
-        return c.decls[ty_arg(&mut c, ty)].is_move != 0;
+    if (c.raw == 0) && (ty_kind(&mut c, ty) == 8) && (c.decls[type_decl(&c, ty)].repr != NO_TYPE) {
+        return c.decls[type_decl(&c, ty)].is_move != 0;
     }
     return needs_drop(&mut c, ty) || affine_nodrop(&mut c, ty);
 }
@@ -43386,7 +43405,7 @@ fn affine_nodrop<a>(c: &a mut C, ty: u64) -> bool {
     }
     // `@move distinct Token = u64`: moved, never copied, though it owns nothing to drop.
     if (ty != 0) && (ty != NO_TYPE) && is_type_id(ty) && (ty_kind(&mut c, ty) == 39) {
-        return c.decls[ty_mode(&mut c, ty)].is_move != 0;
+        return c.decls[distinct_decl(&c, ty)].is_move != 0;
     }
     return (ty_kind(&mut c, ty) == 7) || (array_moves(&mut c, ty) && !needs_drop(&mut c, ty));
 }
@@ -43827,8 +43846,10 @@ fn array_index<a>(c: &a mut C, value: Val, x: Val, access: u64, base_name: u8[])
             fail(&mut c, msg);
         }
     }
+    guard := index_guard(&mut c, xt, false);
     mut bound := expr(&mut c, 0);
     bend := c.pos;
+    index_guard_end(&mut c, guard);
     bound = adopt_value(&mut c, bound, bstart, bend, 0);
     expect(&mut c, "]");
     refuse_span_index(&mut c, bound.ty);
@@ -43877,6 +43898,10 @@ fn array_index<a>(c: &a mut C, value: Val, x: Val, access: u64, base_name: u8[])
         result := array_load_elem(&mut c, slot, elem);
         release_temporary(&mut c, slot);
         return val(result, elem);
+    }
+    if (access == 0) && (c.raw == 0) && projection_ahead(&mut c) {
+        // `cells[i].x`: the element is a place the projection reads through (projection_leaf).
+        c.proj_hold = slot + 1;
     }
     return val(slot, ty);
 }
@@ -44023,6 +44048,7 @@ fn inclusive_slice_end<a>(c: &a mut C, bound: u64) -> u64 {
 }
 // `a[lo..hi]` / `a[lo..=hi]` (either bound optional), after the `[`: a slice of elements checked against N.
 fn array_subslice<a>(c: &a mut C, value: Val, x: Val, access: u64) -> Val {
+    guard := index_guard(&mut c, x.t, false);
     mut lo_slot := 0;
     refuse_slice_colon(&mut c);
     if dotdot_at(&mut c) {
@@ -44055,6 +44081,7 @@ fn array_subslice<a>(c: &a mut C, value: Val, x: Val, access: u64) -> Val {
         }
     }
     expect(&mut c, "]");
+    index_guard_end(&mut c, guard);
     lo := val(lo_slot, 0);
     hi := val(hi_slot, 0);
     mut mode := 0;
@@ -52386,7 +52413,7 @@ fn scalar<a>(c: &a mut C, ty: u64) -> bool {
         return scalar(&mut c, repr_ty(&mut c, ty));
     }
     k := ty_kind(&mut c, ty);
-    if (k == 8) && (c.decls[ty_arg(&mut c, ty)].repr != NO_TYPE) {
+    if (k == 8) && (c.decls[type_decl(&c, ty)].repr != NO_TYPE) {
         return true;
     }
     return (ty == 0) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 34);
@@ -60176,7 +60203,7 @@ fn record_bytes<a>(c: &a mut C, alias: u64) -> u64 {
     }
     ty := base_type(&mut c, closure_record(&mut c, alias));
     // A view or slice held inline is its two words; only a record has a declaration to ask.
-    if (ty_kind(&mut c, ty) == 8) && (c.decls[ty_arg(&mut c, ty)].c_layout != 0) {
+    if (ty_kind(&mut c, ty) == 8) && (c.decls[type_decl(&c, ty)].c_layout != 0) {
         return ffi_record_size(&mut c, ty_arg(&mut c, ty));
     }
     if framable(&mut c, ty) {
@@ -61289,10 +61316,10 @@ fn dot_variant<a>(c: &a mut C, expected: u64) -> Val {
     mut target := NO_TYPE;
     if (expected != NO_TYPE) && is_type_id(expected) {
         et := base_type(&mut c, expected);
-        if (ty_kind(&mut c, et) == 8) && (c.decls[ty_arg(&mut c, et)].is_enum != 0) {
+        if (ty_kind(&mut c, et) == 8) && (c.decls[type_decl(&c, et)].is_enum != 0) {
             if is_option_storage(&mut c, et) && !same(name, "Some") && !same(name, "None") {
                 inner := base_type(&mut c, field_type(&mut c, et, success_variant(&mut c, ty_arg(&mut c, et))));
-                if (ty_kind(&mut c, inner) == 8) && (c.decls[ty_arg(&mut c, inner)].is_enum != 0) {
+                if (ty_kind(&mut c, inner) == 8) && (c.decls[type_decl(&c, inner)].is_enum != 0) {
                     v := variant(&mut c, ty_arg(&mut c, inner), name, inner);
                     return adopt_value(&mut c, v, dot_at, c.pos, expected);
                 }
@@ -61311,7 +61338,7 @@ fn dot_variant<a>(c: &a mut C, expected: u64) -> Val {
         advance(&mut c);
         right := expr(&mut c, prec(k));
         rty := base_type(&mut c, right.ty);
-        if (ty_kind(&mut c, rty) == 8) && (c.decls[ty_arg(&mut c, rty)].is_enum != 0) {
+        if (ty_kind(&mut c, rty) == 8) && (c.decls[type_decl(&c, rty)].is_enum != 0) {
             after := c.pos;
             c.pos = name_at;
             left := variant(&mut c, ty_arg(&mut c, rty), name, rty);
@@ -63594,6 +63621,7 @@ fn vector_slice<a>(c: &a mut C, x: Val, input: u64, access: u64) -> Val {
         }
         require_mutable_binding(&mut c, xt, 0);
     }
+    guard := index_guard(&mut c, xt, ty_kind(&mut c, xty) == 27);
     mut start := 0;
     refuse_slice_colon(&mut c);
     if dotdot_at(&mut c) {
@@ -63626,6 +63654,7 @@ fn vector_slice<a>(c: &a mut C, x: Val, input: u64, access: u64) -> Val {
         }
     }
     expect(&mut c, "]");
+    index_guard_end(&mut c, guard);
     return slice_between(&mut c, xt, elem, start, end, write);
 }
 // The typed slice of `xt`'s elements `start..end`, borrowing them (exclusively when `write`).
@@ -63899,9 +63928,125 @@ fn pv_index_interval<a, b>(c: &a mut C, name: &b [u8], lo: u64, hi: u64) -> bool
 }
 fn index_view<a>(c: &a mut C, value: Val, access: u64) -> Val {
     old := c.pv_element.replace((access != 0).u64());
+    c.proj_hold = 0;
     r := index_view_inner(&mut c, value, access);
     c.pv_element = old;
     return r;
+}
+// At the caret just after an indexed element: whether a projection goes on from it - a field, a
+// method call or another index - so the element is a place on the way to the value read, not that
+// value (A4: `data[b].gets[j]` copies one word, never the record `data[b]`).
+fn projection_ahead<a>(c: &a mut C) -> bool {
+    k := kind(&mut c);
+    return (k == 91) || ((k == 46) && (next_kind(&mut c) != 46));
+}
+// `v[f(&mut v)]`: an index is evaluated while a shared loan holds the base it indexes, so an index
+// that writes, moves or drops that base is a borrow conflict (A4) - never a read of a stale or
+// relocated element. Reads (`v[v.len() - 1]`) share the loan. Returns the holder + 1; 0 when the
+// index cannot touch the base (simple_index_ahead) or the base is an untracked temporary.
+fn index_guard<a>(c: &a mut C, xt: u64, slice: bool) -> u64 {
+    if (c.raw != 0) || simple_index_ahead(&mut c) {
+        return 0;
+    }
+    mut root := place_of(&mut c, xt);
+    if slice {
+        // A typed slice's elements live in what the slice borrows (as for the element's loan).
+        borrowed := slice_source(&mut c, xt);
+        if borrowed != 0 {
+            root = borrowed;
+        }
+    }
+    if root == 0 {
+        return 0;
+    }
+    holder := fresh(&mut c);
+    copy_place(&mut c, holder, 0);
+    bind_loan(&mut c, holder, xt, root, 0);
+    c.index_guards.push(place_of(&mut c, holder));
+    return holder + 1;
+}
+// The index has been evaluated: the base is no longer held for it (the element's own loan, if
+// any, is taken next).
+fn index_guard_end<a>(c: &a mut C, guard: u64) {
+    if guard == 0 {
+        return;
+    }
+    c.index_guards.pop()!;
+    release_temporary(&mut c, guard - 1);
+    return;
+}
+// When a loan an index guard holds conflicts with `place`, says how to write it.
+fn index_guard_help<a>(c: &a mut C, place: u64) {
+    if (c.index_guards.len() == 0) || (place == 0) {
+        return;
+    }
+    for i in c.bonds.len() {
+        holder := c.bonds[i].holder;
+        loan := c.bonds[i].loan;
+        mut guarded := false;
+        for g in c.index_guards.len() {
+            if c.index_guards[g] == holder {
+                guarded = true;
+            }
+        }
+        if guarded && (loan_live(&mut c, loan) != 0) {
+            source := c.check.loans[loan - 1].source;
+            if ownership::ancestor(&c.check, place, source) || ownership::ancestor(&c.check, source, place) {
+                diag_help(&mut c, "an index is evaluated while the value it indexes is borrowed: evaluate it into a binding first (`i := f(&mut v); v[i]`)");
+                return;
+            }
+        }
+    }
+    return;
+}
+// The end of a projection that read through element places (`data[b].gets[j]`, `data[b].pos`). A
+// scalar leaf is loaded already; a Copy aggregate still aliasing the element is copied out here -
+// the only copy the projection makes. Either way the value no longer depends on the bases, so the
+// shared loans that held them (hold1, hold2: slot + 1) end with this read. Any other leaf (a
+// reference, a non-Copy part) keeps them for the rest of the statement.
+fn projection_leaf<a>(c: &a mut C, v: Val, hold1: u64, hold2: u64) -> Val {
+    ty := v.ty;
+    ek := ty_kind(&mut c, ty);
+    mut out := v;
+    if scalar(&mut c, ty) || (ek == 23) || (ek == 24) || (ek == 26) {
+        if resource(&mut c, v.t) != 0 {
+            // A field's word read through the element carries the element's authority; the value
+            // itself is just the word.
+            observe(&mut c, v.t);
+            get(&mut c, v.t, "%rax");
+            out = val(save(&mut c), ty);
+        }
+    } else if (ek != 7) && (is_copy_record(&mut c, ty) || is_array(&mut c, ty)) && !affine(&mut c, ty) {
+        r := resource(&mut c, v.t);
+        if (r != 0) && (c.resources[r - 1].base != 0) {
+            observe(&mut c, v.t);
+            if is_array(&mut c, ty) {
+                // Storage of the reader's own, which a binding takes over (bind_value).
+                copied := array_fresh_copy(&mut c, v.t, ty);
+                c.array_fresh.push(copied);
+                own(&mut c, copied, ty);
+                out = val(copied, ty);
+            } else {
+                copied := frame_copy(&mut c, v.t, ty);
+                c.temps.push(copied);
+                copy_place(&mut c, copied, ty);
+                out = val(copied, ty);
+            }
+        }
+    } else {
+        // A value of its own whose type can hold no loan (`c.funcs[f].name.copy()`) depends on
+        // nothing the projection holds; a part still in the element, a reference or anything that
+        // may carry a loan keeps the bases held.
+        r := resource(&mut c, v.t);
+        if (ek == 7) || ((r != 0) && (c.resources[r - 1].base != 0)) || contains_borrow(&mut c, ty, 0) || may_hide_borrow(&mut c, ty) {
+            return v;
+        }
+    }
+    if hold2 != 0 {
+        release_temporary(&mut c, hold2 - 1);
+    }
+    release_temporary(&mut c, hold1 - 1);
+    return out;
 }
 // Whether `ty` is indexed through `ops::Index` (a record, enum or `distinct` type that implements it).
 fn user_index_type<a>(c: &a mut C, ty: u64) -> bool {
@@ -63945,7 +64090,8 @@ fn user_index_hint<a>(c: &a mut C, contract: u64, ty: u64) -> u64 {
 }
 // `x[i]` through `ops::Index::index` (access 0 reads the element, 1 borrows it) or
 // `ops::IndexMut::index_mut` (access 2): the method returns a reference into `x`.
-fn user_index<a>(c: &a mut C, container: Val, ty: u64, access: u64) -> Val {
+fn user_index<a>(c: &a mut C, container: Val, x: Val, access: u64) -> Val {
+    ty := x.ty;
     b := base_type(&mut c, ty);
     mut iname := "Index";
     mut mname := "index";
@@ -63959,8 +64105,10 @@ fn user_index<a>(c: &a mut C, container: Val, ty: u64, access: u64) -> Val {
     }
     hint := user_index_hint(&mut c, id, b);
     istart := c.pos;
+    guard := index_guard(&mut c, x.t, false);
     mut index := expr_expected(&mut c, 0, hint);
     iend := c.pos;
+    index_guard_end(&mut c, guard);
     if (hint != NO_TYPE) && (index.ty != hint) {
         index = adopt_value(&mut c, index, istart, iend, hint);
     }
@@ -64027,7 +64175,7 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
     // `grid[i]` on a type with `impl ops::Index<Idx>`: `index(&grid, i)`, and `index_mut` where
     // the element is written.
     if (c.raw == 0) && user_index_type(&mut c, x.ty) {
-        return user_index(&mut c, val(input, inty), x.ty, access);
+        return user_index(&mut c, val(input, inty), x, access);
     }
     vk := ty_kind(&mut c, x.ty);
     if is_array(&mut c, x.ty) {
@@ -64051,8 +64199,10 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
         xt := x.t;
         xty := x.ty;
         bstart := c.pos;
+        guard := index_guard(&mut c, xt, vk == 27);
         mut bound := expr(&mut c, 0);
         bend := c.pos;
+        index_guard_end(&mut c, guard);
         if c.raw == 0 {
             bound = adopt_value(&mut c, bound, bstart, bend, 0);
         }
@@ -64157,6 +64307,12 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
             release_temporary(&mut c, slot);
             return val(result, elem);
         }
+        if (access == 0) && (c.raw == 0) && projection_ahead(&mut c) {
+            // `data[b].gets[j]`: the element is the place the projection reads through, held by its
+            // shared loan until the leaf is read (projection_leaf); the record is never copied.
+            c.proj_hold = slot + 1;
+            return val(slot, ty);
+        }
         if (access == 0) && is_copy_record(&mut c, elem) {
             copied := frame_copy(&mut c, slot, elem);
             release_temporary(&mut c, slot);
@@ -64191,7 +64347,9 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
             }
         }
         bstart := c.pos;
+        guard := index_guard(&mut c, x.t, k == 5);
         mut bound := expr(&mut c, 0);
+        index_guard_end(&mut c, guard);
         bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
         require_type(&mut c, bound.ty, 0);
         expect(&mut c, "]");
@@ -64782,6 +64940,10 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
     lcf := c.cf_local;
     mut t := first.t;
     mut ty := first.ty;
+    // The element places a projection reads through (slot + 1, index_view): their loans end when
+    // the leaf value is read (projection_leaf).
+    mut hold1 := 0;
+    mut hold2 := 0;
     while true {
         // `base with { f: v }`: a copy of the record `base` with the fields written replaced.
         if is(&mut c, "with") && is_at(&mut c, c.pos + 1, "{") {
@@ -64842,6 +65004,21 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
                 result := index_view(&mut c, val(t, ty), access);
                 t = result.t;
                 ty = result.ty;
+                held := c.proj_hold.replace(0);
+                if held != 0 {
+                    if hold1 == 0 {
+                        hold1 = held;
+                    } else if hold2 == 0 {
+                        hold2 = held;
+                    }
+                }
+                if (hold1 != 0) && !projection_ahead(&mut c) {
+                    leaf := projection_leaf(&mut c, val(t, ty), hold1, hold2);
+                    t = leaf.t;
+                    ty = leaf.ty;
+                    hold1 = 0;
+                    hold2 = 0;
+                }
                 // A byte read spans from the start of the indexed operand.
                 if c.byte_end == c.pos {
                     c.byte_start = lstart;
@@ -64860,6 +65037,13 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
                         }
                         t = result.t;
                         ty = result.ty;
+                        if (hold1 != 0) && !projection_ahead(&mut c) {
+                            leaf := projection_leaf(&mut c, val(t, ty), hold1, hold2);
+                            t = leaf.t;
+                            ty = leaf.ty;
+                            hold1 = 0;
+                            hold2 = 0;
+                        }
                         // `0.wrap_sub(x) / 8`: after a method or a field the operand is no longer
                         // the literal it started with, so it must not fold as one (`0 / 8`).
                         left_lit = false;
@@ -79598,6 +79782,8 @@ pub fn main() -> u64 {
         f1_what: 0,
         forge_index: 0,
         pv_element: 0,
+        proj_hold: 0,
+        index_guards: u64[],
         pv_kill_log: u8[][],
         pv_indexed: u8[][],
         forge_sig: u8[],

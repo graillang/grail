@@ -43,6 +43,20 @@ exclusively, whatever its size (a byte of `u8[]` or a 4-byte `f32` included). No
 values stay borrowed rather than moving owned elements out of the vector. `slot.*` copies a numeric
 referent. After the reference's last use, growth may reallocate the vector.
 
+An index followed by a field or another index is a *place*, not a copy of the element:
+`data[b].gets[j]` evaluates and checks `b`, then `j`, once each and left to right, and loads only the
+`u64` at the end, however large the record `data[b]` is. The element stays borrowed (shared) until
+that final value is read. A number or another Copy value at the end of the path is copied there and
+the loan ends with the read, so `show(data[0].pos, bump(&mut data))` passes the old `pos`. A part
+that moves - an array of more than four words, a vector - is not taken out of the element: copy it
+(`data[0].gets.copy()`) or borrow it (`&data[0].gets`).
+
+Because the base is held while an index is evaluated, an index that changes what it indexes is a
+borrow conflict, for vectors, slices, arrays, slice bounds, assignment targets and `ops::Index`
+types alike: `v[f(&mut v)]` and `data[0].gets[reset(&mut data)]` are refused. An index that only
+reads its base is fine (`v[v.len() - 1]`). When the old element is what you mean, evaluate the index
+first: `i := f(&mut v); v[i]`.
+
 `values[i] = value` replaces an element (the old one is dropped) and `values[i] += 1` updates a
 numeric one; both work through field paths such as `grid.cells[i] = 0`. The right-hand side is
 evaluated first, so `values[i] = values[i - 1] * 2` is fine. Assignment works on any place built from

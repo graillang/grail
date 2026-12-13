@@ -65,8 +65,13 @@ evaluated, so an argument may still read that place: `bump(&mut c, c.pos)`,
 hoisting it into a temporary reads as if the order mattered, and it does not. `replace` is
 two-phase the same way: `c.pos.replace(c.pos + 1)` reads the position from before the swap,
 and only the place itself as the value, `a.replace(a)`, is refused. Only a plain path is
-deferred (`&mut x`, `&mut x.f`); one shape is not, and there the temporary stays: a read through a
-borrowed vector element (`c.rows[i].field` of a record element) is a loan rather than a copy.
+deferred (`&mut x`, `&mut x.f`). A scalar read through a vector element (`c.rows[i].field`) ends the
+element's loan when it is read, so it may stay in the argument list too - but the bootstrap seed
+predates that rule, so the compiler's own sources keep a temporary there until the seed is updated.
+
+An index expression may not mutate the base it indexes: `c.decls[ty_arg(&mut c, t)]` is a borrow
+conflict (the index takes `&mut c` while `c.decls` is held). Index the compiler's tables with
+`type_decl(&c, t)` and `distinct_decl(&c, t)`, which read through a shared borrow.
 
 The native runner also checks that `compiler/*.grl` and `lib/*.grl` contain no legacy
 borrow calls or byte-view type spellings.

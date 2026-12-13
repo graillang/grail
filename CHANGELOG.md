@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Places:** An index followed by a field or another index reads through the element: `data[b].gets[j]` loads one `u64` instead of copying the whole record first (4 KiB tiles: 81 → 2 ns per read with `--release`, 416 → 6 natively). The element stays borrowed until the final value is read; a Copy leaf is copied there and the loan ends, so a later argument may mutate the vector (`f(&mut g, g.rows[0].ty)` now compiles). **Breaking:** an index or slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`, also for arrays, assignment targets and `ops::Index`); bind the index first. A part of an element that moves, such as an array over four words, needs `.copy()` instead of an implicit copy of the whole element. [Book](book/chapters/records-and-vectors.md).
+
 - **ip:** `Ipv6::format` prints zones of 1000 and above in full (it printed `fe80::1%<34` for `%1234` and stopped the program from `%20800`), and writes the dotted IPv4-mapped form only for `::ffff:0:0/96`: `::1:ffff:102:304` no longer prints as `::ffff:1.2.3.4`.
 
 - **net, concurrent_map:** `TcpStream`, `TcpListener` and `concurrent_map::Map` keep their fields private; `TcpListener::fd()` joins `TcpStream::fd()`.

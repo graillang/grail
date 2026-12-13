@@ -61,9 +61,10 @@ borrow that lives through the call is still a conflict: `take(&mut c, &c.pos)` i
 temporary. The place itself as the value is refused, because the write would discard what the
 argument named: `a.replace(a)` and `a.replace(&mut a)` are errors.
 
-One shape is not covered, and there the value must reach the call in a local: a read through a
-borrowed vector element (`c.rows[i].field`, where `Row` is a record) is a loan of that element
-rather than a copy.
+A read through a vector element works the same way: in `bump(&mut c, c.rows[i].field)` the element
+`c.rows[i]` is borrowed only until its field is read, so the call's `&mut c` starts after that loan
+has ended. A value that keeps borrowing the element - a reference, a slice, a part that moves - is
+still a conflict.
 
 ### Borrowing a temporary
 
