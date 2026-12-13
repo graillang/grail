@@ -2433,7 +2433,7 @@ fn resolved_note<a, b, d, e>(store: &a mut Cache, note: &b [u8], command: &d u8[
 // module root (docs/design/module-resolution.md). The driver asks (`--print-inputs FILE`) rather than
 // scanning for a module set of its own, so a per-module build has a group for every module the program
 // has - including the standard ones - and no unit is compiled twice.
-fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list: &a [u8]) -> ModuleGroup[] {
+fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list: &a [u8], quiet: bool = false) -> ModuleGroup[] {
     mut probe := u8[][];
     for i in at {
         probe.push(item(&command, i));
@@ -2448,7 +2448,18 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
     mut text := resolved_inputs(&mut store, note);
     if text.len() == 0 {
         probe_ms := host::wall_ms();
-        if host::command(probe) != 0 {
+        mut status: u64 = 0;
+        if quiet {
+            // A caller that only asks (a test's reuse key) prints nothing of its own: the build
+            // that follows reports the same error.
+            sink := host::open("/dev/null", 1);
+            pid := host::spawn(probe, host::environment(), sink, sink);
+            host::close(sink);
+            status = host::wait(pid);
+        } else {
+            status = host::command(probe);
+        }
+        if status != 0 {
             // The compiler printed why (an unresolvable `use` names the module and the roots it
             // searched).
             return groups;
@@ -9131,7 +9142,8 @@ fn check_command<a>(given: &a u8[][]) -> u64 {
         if th.runtime.len() == 0 {
             return 1;
         }
-        files := edit_program(&th, &o, o.file);
+        none_modules := u8[][];
+        files := edit_program(&th, &o, o.file, &none_modules);
         if files.len() == 0 {
             return 1;
         }
@@ -9733,6 +9745,8 @@ struct TestOptions {
     filter: u8[],
     list: u64,
     affected: bool,
+    // `--reuse`: a test whose exact program passed before, and is closed, is not run again.
+    reuse: bool,
     json: bool,
     // `--one FILE`: the mode `--jobs` uses to run exactly one test in a child process.
     one: u8[],
@@ -9785,7 +9799,7 @@ fn contains<a, b>(text: &a [u8], part: &b [u8]) -> bool {
     return false;
 }
 fn test_usage() {
-    say("usage: grail test [FILES or DIRS] [--json] [--affected] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("usage: grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("       grail test --corpus forwards to tools/test-native.mjs (--update, --target, --shard, --jobs)");
 }
 fn set_test_shard<a>(o: &a mut TestOptions, text: &a [u8]) {
@@ -9816,6 +9830,7 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         filter: u8[],
         list: 0,
         affected: false,
+        reuse: false,
         json: false,
         one: u8[],
         slot: u8[],
@@ -9845,6 +9860,8 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
             o.list = 1;
         } else if eq(a, "--affected") {
             o.affected = true;
+        } else if eq(a, "--reuse") {
+            o.reuse = true;
         } else if eq(a, "--json") {
             o.json = true;
         } else if eq(a, "--one") && (i + 2 < args.len()) {
@@ -10004,6 +10021,89 @@ fn test_failure<a, b>(file: &a [u8], status: u64, log_path: &b [u8], note: &b [u
 struct TestResult {
     status: u64,
     executed: bool
+}
+// ---- test reuse: `grail test --reuse` ------------------------------------------------------------
+// docs/design/edit-receipts.md, "Test reuse". A passing test leaves a record under the key of its
+// exact program: every definition node's key (`trace_nodes`: tokens, lookups including absent ones,
+// impl sets, recursive groups, and the runtime, standard library and compiler in `env`), the target,
+// the build flags and the package rules. A later run with the same key reports `reused:passed`
+// instead of building and running it. Only a closed test leaves a record: one whose host-input
+// report is empty and that uses no thread, process or clock module. Failures never leave one.
+fn test_program<a, b, d>(o: &a TestOptions, file: &b [u8], rules: &d mut u8[]) -> EditFile[] {
+    mut args := u8[][copy(file), copy("--target"), copy(o.target)];
+    opts := options(&args);
+    h := home();
+    mut modules := u8[][];
+    if host::exists("grail.toml") != 0 {
+        p := pkg::plan(1);
+        if p.name.len() == 0 {
+            return EditFile[];
+        }
+        rules.append(p.rules);
+        for i in p.modules.len() {
+            modules.push(item(&p.modules, i));
+        }
+    }
+    return edit_program(&h, &opts, file, &modules, quiet: true);
+}
+fn test_key<a, b, d>(o: &a TestOptions, file: &b [u8], flags: &d u8[][]) -> u8[] {
+    mut rules := u8[];
+    files := test_program(&o, file, &mut rules);
+    if files.len() == 0 {
+        return u8[];
+    }
+    mut buf := copy("grail-test 1\n");
+    push_bytes(&mut buf, o.target);
+    buf.push(10);
+    for i in flags.len() {
+        push_bytes(&mut buf, item(&flags, i));
+        buf.push(10);
+    }
+    cache_decimal(&mut buf, rules.len());
+    buf.push(58);
+    push_bytes(&mut buf, rules);
+    push_bytes(&mut buf, trace_nodes(&files, trace_env(&files)));
+    return store_hash(buf);
+}
+// A test whose result can stand for the next run of the same program: no host input the compiler
+// can find, and no module whose behaviour depends on scheduling or the clock.
+fn test_closed<a, b, d>(o: &a TestOptions, file: &b [u8], dir: &d [u8]) -> bool {
+    mut rules := u8[];
+    files := test_program(&o, file, &mut rules);
+    for i in files.len() {
+        m := &files[i].module;
+        if eq(m, "thread") || eq(m, "pool") || eq(m, "chan") || eq(m, "process") || eq(m, "time") || eq(m, "sched") || eq(m, "task") || eq(m, "net") {
+            return false;
+        }
+    }
+    report := path_join(dir, "inputs-report");
+    argv := u8[][copy("sh"), copy("-c"), copy("exec \"$0\" check --report inputs \"$1\" > \"$2\" 2>&1"), host::exe_path(), copy(file), report.copy()];
+    status := host::command(argv);
+    text := read_if_present(report);
+    host::remove(report, 0);
+    if status != 0 {
+        return false;
+    }
+    // `main -> host::NAME` lines. Exiting and printing are what a test reports with, not inputs.
+    rows := lines(text);
+    for r in rows.len() {
+        row := item(&rows, r);
+        mut at: u64 = 0;
+        while (at + 8 <= row.len()) && !eq(row[at..at + 8], "-> host:") {
+            at += 1;
+        }
+        if at + 8 > row.len() {
+            continue;
+        }
+        name := tail_from(row, at + 9);
+        if !eq(name, "exit") && !eq(name, "print") && !eq(name, "print_num") {
+            return false;
+        }
+    }
+    return true;
+}
+fn test_record_dir() -> u8[] {
+    return path_join(cache_base(), "tests");
 }
 fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> TestResult {
     // In a project, a test sees the root's modules and every dependency's - its dev-dependencies
@@ -10210,6 +10310,25 @@ fn run_plan<a, b, d>(o: &a TestOptions, selected: &b u8[][], dir: &d [u8]) -> u6
     }
     flags := test_build_flags(&o);
     exe := host::exe_path();
+    // The key of each test's exact program, and whether a pass is already filed under it.
+    mut keys := u8[][];
+    mut reused := u64[];
+    records := test_record_dir();
+    if o.reuse {
+        cache_mkdirs(records);
+    }
+    for j in selected.len() {
+        mut key := u8[];
+        mut hit: u64 = 0;
+        if o.reuse {
+            key = test_key(&o, item(&selected, j), &flags);
+            if (key.len() != 0) && (host::exists(path_join(records, key)) != 0) {
+                hit = 1;
+            }
+        }
+        keys.push(key);
+        reused.push(hit);
+    }
     mut pids := u64[];
     mut passed: u64 = 0;
     mut failed: u64 = 0;
@@ -10219,6 +10338,10 @@ fn run_plan<a, b, d>(o: &a TestOptions, selected: &b u8[][], dir: &d [u8]) -> u6
         // after fail-fast, but always drain every outstanding child in plan order.
         while (pids.len() < selected.len()) && ((failed == 0) || (o.fail_fast == 0)) && (pids.len() - i < o.jobs) {
             j := pids.len();
+            if reused[j] != 0 {
+                pids.push(0);
+                continue;
+            }
             slot := test_slot(dir, j);
             mut args := u8[][copy(exe), copy("test"), copy("--one"), item(&selected, j), copy(slot)];
             for k in flags.len() {
@@ -10244,6 +10367,15 @@ fn run_plan<a, b, d>(o: &a TestOptions, selected: &b u8[][], dir: &d [u8]) -> u6
                 say(" ... skipped (fail-fast)");
             }
             skipped += 1;
+            continue;
+        }
+        if reused[i] != 0 {
+            passed += 1;
+            if o.json {
+                test_event(f, "reused:passed", 0, "");
+            } else {
+                say(" ... ok (reused)");
+            }
             continue;
         }
         slot := test_slot(dir, i);
@@ -10279,6 +10411,9 @@ fn run_plan<a, b, d>(o: &a TestOptions, selected: &b u8[][], dir: &d [u8]) -> u6
             }
         } else {
             passed += 1;
+            if o.reuse && (keys[i].len() != 0) && test_closed(&o, f, dir) {
+                cache_atomic_write(path_join(records, keys[i]), "passed\n");
+            }
             if o.json {
                 test_event(f, "executed:passed", status, log);
             } else {
@@ -11377,7 +11512,7 @@ fn help() {
     say("  grail bindgen HEADER.h -o OUT.grl  import a C header as extern \"C\" declarations [-I DIR] [-l LIB]");
     say("  grail profile [--rate N] [--out FILE] -- PROGRAM [ARGS]   sampling profile");
     say("  grail run [FILE.grl] [-- ARGS...]");
-    say("  grail test [FILES or DIRS] [--json] [--affected] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("  grail test [FILES or DIRS] [--json] [--affected] [--reuse] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("                                    compile and run tests/ (in the Grail tree: the regression corpus)");
     say("  grail fmt [--check] [--json] [FILES or DIRS]    --json previews without writing");
     say("  grail sim FILE.grl [--steps N] [--traces M] [--seed S]   native state-machine simulator");
@@ -11685,11 +11820,10 @@ fn edit_own<a, b>(h: &a Home, path: &b [u8]) -> bool {
     return true;
 }
 // Every file the check reads, as the compiler resolves the module set.
-fn edit_program<a, b, d>(h: &a Home, o: &b Options, entry: &d [u8]) -> EditFile[] {
+fn edit_program<a, b, d>(h: &a Home, o: &b Options, entry: &d [u8], modules: &d u8[][], quiet: bool = false) -> EditFile[] {
     host::mkdir("target");
     asm := path_join("target", cat(basename(entry), ".edit.s"));
-    mut none := u8[][];
-    command := build_argv(h: &h, entry: entry, modules: &none, asm: asm[..], target: o.target[..], flags: flag_bits(&o, check_only: true));
+    command := build_argv(h: &h, entry: entry, modules: &modules, asm: asm[..], target: o.target[..], flags: flag_bits(&o, check_only: true));
     at := source_start(&command, asm);
     mut store := Cache {
         root: u8[],
@@ -11708,7 +11842,7 @@ fn edit_program<a, b, d>(h: &a Home, o: &b Options, entry: &d [u8]) -> EditFile[
         pend_bodies: u8[][],
         pend_waits: u8[][][],
     };
-    groups := resolved_groups(&mut store, &command, at, cat(asm, ".inputs"));
+    groups := resolved_groups(&mut store, &command, at, cat(asm, ".inputs"), quiet: quiet);
     mut files := EditFile[];
     for g in groups.len() {
         for k in groups[g].files.len() {
@@ -12011,7 +12145,8 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
     if h.runtime.len() == 0 {
         return 1;
     }
-    files := edit_program(&h, &o, o.file);
+    none_modules := u8[][];
+    files := edit_program(&h, &o, o.file, &none_modules);
     if files.len() == 0 {
         return 1;
     }
@@ -12273,7 +12408,7 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
         return 0;
     }
     // Compare-and-swap: the base must still be the base, file by file, at the moment of writing.
-    now := edit_program(&h, &o, o.file);
+    now := edit_program(&h, &o, o.file, &none_modules);
     if !eq(edit_root(&now), base) {
         edit_field(&mut r, "status", "rejected");
         edit_field(&mut r, "reason", "changed-during-edit");

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Test reuse:** With `grail test --reuse`, a test whose exact program (definition keys, standard library, compiler, flags and rules) previously passed reports `reused:passed` and is not run again. Only tests without host inputs, threads, clocks or processes are reused. Failures and other tests always run. [Test reuse](docs/design/edit-receipts.md#test-reuse).
+
 - **C records:** `@c struct` fields may declare defaults (`reserved: u32 = 0`) for `..` construction. The C layout is unchanged.
 - **Enum nodes (V17):** a recursive enum, or one with its own `Drop`, now stores a record payload in the same heap block as its tag: one allocation per node instead of two (about 15% fewer instructions building, walking and dropping a tree).
 

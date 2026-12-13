@@ -99,12 +99,28 @@ a value. For each edit it builds before and after with `--no-error-sites --no-de
 compares each function's machine code, without addresses. It also places each new diagnostic in its
 declaration. Every function whose code or diagnostics changed must have a new key. A leading comment
 must change no key and no code, undoing the edit must restore every key, and an edit that changes
-nothing observable fails the suite because it tests nothing. Definition and test reuse stay disabled
-until this suite passes in CI on every change.
+nothing observable fails the suite because it tests nothing. Reuse may only depend on these keys
+while this suite passes in CI on every change.
+
+## Test reuse
+
+`grail test --reuse` files each passing, closed test under the key of its exact program, and on
+later runs reports a matching test as `reused:passed` (JSON evidence) or `... ok (reused)` instead of
+building and running it. The key covers the definition node trace of the test's whole program
+(including `env`: runtime, standard library and compiler), the target, the build flags and the
+package rules. A comment changes no node key and keeps the record. Undoing an edit returns to a key
+that already has a record. A test is closed when `grail check --report inputs` finds no host call
+except `exit` and printing, and its program uses no thread, pool, channel, process, clock, task or
+network module. Other tests, failures and build failures always run and are never filed. Without
+`--reuse`, every test runs. `tools/test-reuse-test.mjs` covers each of these cases.
+
+Reuse is enabled only because the veto suite above passes. A test that reads something the node
+trace does not see, other than the host inputs the report finds, would be a false hit. A test that
+does that should not be considered closed: report it and widen the trace.
 
 ## Limits
 
 Only a named entry file is supported, not a `grail.toml` project. The receipt's declaration scan is
 syntactic and cannot see indirect calls. Receipts do not select or run tests and do not compare
-resolved binding graphs; both build on the definition nodes above. Definition and test reuse remain
-disabled. `tools/edit-test.mjs` exercises each receipt status and field.
+resolved binding graphs. Definition reuse inside the compiler is still off; only tests are reused,
+and only with `--reuse`. `tools/edit-test.mjs` exercises each receipt status and field.
