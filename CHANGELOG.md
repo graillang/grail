@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Extensible enums:** `@non_exhaustive pub enum` makes other packages add a `_` arm. Its own package still matches the enum exhaustively, and the flag travels in interfaces.
+
 - **Breaking:** `if let` and `let .. else` no longer take the value when the pattern misses. The `else` branch can still use or return it, and only a match moves the payload out.
 
 - **Or-patterns bind:** `A(x) | B(x) => ..` binds `x` when every alternative names it and the payload types agree.

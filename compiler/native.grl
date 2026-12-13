@@ -1593,6 +1593,8 @@ struct C {
     // `@c` / `@move` before the next declaration (grail-0.4.0-spec.md, 1.5): 1 each while pending.
     layout_c_pending: u64,
     move_pending: u64,
+    // `@non_exhaustive` before a public enum: clients outside its package need a `_` arm.
+    open_pending: u64,
     // 1 once every declaration and implementation is registered (the bodies pass): from then on a
     // plain struct or enum is implicitly Copy (copy_eligible_decl).
     impls_known: u64,
@@ -22627,6 +22629,11 @@ fn decl<a>(c: &a mut C, pass: u64) {
     if (is_move != 0) && (is_error != 0) {
         fail(&mut c, "`@move` applies to a struct or an enum");
     }
+    // An extensible enum is `is_enum` 2: closed in its own package, open to every other.
+    open := c.open_pending.replace(0);
+    if (open != 0) && ((is_enum == 0) || (is_error != 0) || (repr != NO_TYPE) || (c.decl_public == 0)) {
+        fail(&mut c, "`@non_exhaustive` applies to a public enum");
+    }
     // A linear type moves (is_move 2): never copied, and never dropped implicitly.
     if linear != 0 {
         is_move = 2;
@@ -22849,7 +22856,7 @@ fn decl<a>(c: &a mut C, pass: u64) {
             public: c.decl_public,
             module: m,
             name: name, declared_at: carried,
-            is_enum: is_enum, is_error: is_error,
+            is_enum: is_enum + open, is_error: is_error,
             opaque: 0,
             transfer: transfer,
             share: share,
@@ -27197,6 +27204,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         derive_pending: s.derive_pending,
         layout_c_pending: s.layout_c_pending,
         move_pending: s.move_pending,
+        open_pending: s.open_pending,
         impls_known: s.impls_known,
         dr_pos: s.dr_pos,
         dr_rnames: u8[][],
@@ -36727,6 +36735,11 @@ fn layout_attr_form<a>(c: &a mut C) -> u64 {
             fail(&mut c, "`@move` is written once");
         }
         c.move_pending = 1;
+    } else if same(word, "non_exhaustive") {
+        if c.open_pending != 0 {
+            fail(&mut c, "`@non_exhaustive` is written once");
+        }
+        c.open_pending = 1;
     } else {
         return 0;
     }
@@ -40278,6 +40291,9 @@ fn toplevel_item<a>(c: &a mut C, pass: u64) {
         }
         if c.move_pending != 0 {
             fail(&mut c, "`@move` applies to a struct or an enum");
+        }
+        if c.open_pending != 0 {
+            fail(&mut c, "`@non_exhaustive` applies to a public enum");
         }
         c.strict_next = 0;
         return;
@@ -74971,6 +74987,16 @@ fn sp_sub<a>(p: &a u64[], at: u64) -> u64[] {
     }
     return out;
 }
+// An `@non_exhaustive` enum seen from outside its package: it may gain variants, so only a
+// catch-all covers it there.
+fn enum_open_here<a>(c: &a mut C, d: u64) -> bool {
+    if c.decls[d].is_enum != 2 {
+        return false;
+    }
+    here := module_copy(&mut c);
+    home := c.decls[d].module.copy();
+    return !same_crate(&c, here, home);
+}
 fn sp_enum<a>(c: &a mut C, ty: u64) -> bool {
     if (ty == NO_TYPE) || !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) {
         return false;
@@ -75053,6 +75079,9 @@ fn sp_covered<a, b, d>(c: &a mut C, q: &b u64[], ty: u64, set: &d u64[][]) -> bo
     }
     if sp_enum(&mut c, ty) {
         ed := ty_arg(&mut c, ty);
+        if enum_open_here(&mut c, ed) {
+            return false;
+        }
         count := c.decls[ed].count;
         for v in count {
             one := u64[3, v, 0];
@@ -75754,6 +75783,13 @@ fn match_statement<a>(c: &a mut C) {
             break;
         }
     }
+    open := enum_open_here(&mut c, d);
+    if open && (default == 0) && (seen.len() == count) {
+        mut said := copy_bytes("non-exhaustive match: `");
+        push_bytes(&mut said, c.decls[d].name);
+        push_bytes(&mut said, "` is `@non_exhaustive` and may gain variants outside its package (add a _ arm)");
+        fail_at(&mut c, scrut_at, said);
+    }
     if (seen.len() != count) && (default == 0) {
         // A variant nested patterns cover only in part: name a payload none of them matches.
         for v in count {
@@ -75778,7 +75814,7 @@ fn match_statement<a>(c: &a mut C) {
         msg := uncovered_msg(&mut c, d, x.ty, &seen, count);
         fail_at(&mut c, scrut_at, msg);
     }
-    if default != 0 && seen.len() == count {
+    if (default != 0) && (seen.len() == count) && !open {
         fail(&mut c, "unreachable _ arm (all variants are covered)");
     }
     call_out(&mut c, "rt_abort");
@@ -78609,6 +78645,9 @@ fn iface_enc_decl<a>(c: &a mut C, index: u64, module: &a [u8], deps: &a mut u64[
     if c.decls[index].is_move == 2 {
         dkind = dkind | 64;
     }
+    if is_enum == 2 {
+        dkind = dkind | 32;
+    }
     iface_w1(&mut body, dkind);
     iface_wv(&mut body, c.decls[index].types);
     iface_wv(&mut body, c.decls[index].regions);
@@ -80109,7 +80148,8 @@ fn iface_rec_type<a>(c: &a mut C, p: &a mut IR) {
     name := iface_rs(&mut p);
     public := iface_r1(&mut p);
     raw_kind := iface_r1(&mut p);
-    kind := raw_kind & 63;
+    kind := raw_kind & 31;
+    open := ((raw_kind & 32) != 0).u64();
     is_move := ((raw_kind & 128) != 0).u64() + ((raw_kind & 64) != 0).u64();
     params := iface_rv(&mut p);
     lifetimes := iface_rv(&mut p);
@@ -80150,6 +80190,9 @@ fn iface_rec_type<a>(c: &a mut C, p: &a mut IR) {
             push_bytes(&mut p.rtext, " move=");
             decimal(&mut p.rtext, is_move);
         }
+        if open != 0 {
+            push_bytes(&mut p.rtext, " non_exhaustive");
+        }
     }
     reqs := iface_r_reqs(&mut p, &mut c, params);
     mut count := 0;
@@ -80162,7 +80205,7 @@ fn iface_rec_type<a>(c: &a mut C, p: &a mut IR) {
             module: copy_bytes(module),
             name: copy_bytes(name),
             declared_at: u8[],
-            is_enum: ((kind == 2) || (kind == 5) || (kind == 7)).u64(),
+            is_enum: ((kind == 2) || (kind == 5) || (kind == 7)).u64() + open,
             is_error: ((kind == 4) || (kind == 5)).u64(),
             opaque: (kind == 3).u64(),
             transfer: transfer,
@@ -83266,6 +83309,7 @@ pub fn main() -> u64 {
         derive_pending: 0,
         layout_c_pending: 0,
         move_pending: 0,
+        open_pending: 0,
         impls_known: 0,
         dr_pos: 0,
         dr_rnames: u8[][],

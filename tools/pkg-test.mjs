@@ -419,5 +419,27 @@ const distDir = join(work, 'dist');
   checks++;
 }
 
+// 16. A `@non_exhaustive` public enum is closed in its own package and open to every other: a
+// client needs a `_` arm, while the defining package matches every variant without one.
+{
+  const lib = join(work, 'open-libs', 'modes');
+  mkdirs(join(lib, 'src'));
+  writeFileSync(join(lib, 'grail.toml'), '[package]\nname = "modes"\nversion = "0.1.0"\n\n[exports]\nmodes = ["Mode", "rank"]\n');
+  writeFileSync(join(lib, 'src/modes.grl'), 'module modes;\n@non_exhaustive pub enum Mode { Fast, Slow }\npub fn rank(m: Mode) -> u64 {\n    match m { Fast => 1, Slow => 2 }\n}\n');
+  const project = join(work, 'openclient');
+  mkdirs(join(project, 'src'));
+  writeFileSync(join(project, 'grail.toml'), '[package]\nname = "openclient"\nversion = "0.1.0"\n\n[dependencies]\nmodes = { path = "../open-libs/modes" }\n');
+  const src = join(project, 'src/main.grl');
+  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20 }\n}\nfn main() {\n    println(speed(modes::Mode::Fast));\n}\n');
+  run(['update', '--offline'], project);
+  for (const flags of [[], ['--no-cache']]) {
+    const closed = run(['check', ...flags], project, 1);
+    ok(closed.text.includes('`Mode` is `@non_exhaustive` and may gain variants outside its package'), `a client must handle unknown variants: ${closed.text}`);
+  }
+  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20, _ => 0 }\n}\nfn main() {\n    println(speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow));\n}\n');
+  assert.equal(run(['run'], project).stdout.trim(), '12', 'a client with a `_` arm runs');
+  checks++;
+}
+
 console.log(`pkg: ${checks} package-manager checks passed`);
 console.log('ok');
