@@ -44,6 +44,8 @@ input is a compiler bug, not a refusal, and it prints a compiler source line whe
 
 ## Error codes
 
+JSON reports preserve valid UTF-8 and spell each invalid input byte as `\xHH` in the decoded display text. Source positions still count original bytes.
+
 The diagnostics a program most often hits carry a code, and `grail explain CODE` prints what the
 error means, a small example, and the usual fix:
 

@@ -576,6 +576,18 @@ const fast = ['--interval', '40', '--debounce', '60'];
   checks += 3;
   await stream.stop();
 
+  // Raw bytes, overlong forms, surrogates and out-of-range scalars cannot escape into JSON.
+  for (const invalid of [[0xff], [0xc0, 0x80], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80]]) {
+    const bad = join(dir, 'raw.grl');
+    const report = join(dir, 'raw.jsonl');
+    rmSync(report, { force: true });
+    writeFileSync(bad, Buffer.concat([Buffer.from('fn main(){ bad("😀'), Buffer.from(invalid), Buffer.from('"); }\n')]));
+    const r = run(['check', '--no-cache', '--diagnostics-json', report, bad], dir, false);
+    assert.equal(r.status, 1);
+    const rows = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(report)).trim().split('\n');
+    for (const row of rows) assert.ok(JSON.parse(row).message);
+    checks++;
+  }
   // The channel itself: the compiler writes one record per diagnostic to the file and prints
   // nothing, so a driver never reads the caret form back.
   writeFileSync(file, broken);

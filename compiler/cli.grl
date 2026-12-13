@@ -68,6 +68,24 @@ fn cat<a, b>(x: &a [u8], y: &b [u8]) -> u8[] {
     }
     return o;
 }
+// JSON is text even when the source, filename or child log isn't. Preserve complete
+// Unicode scalars and spell each malformed byte separately rather than losing a run.
+fn scalar_width<a>(text: &a [u8], i: u64) -> u64 {
+    first := text[i];
+    if (first < 194) || (244 < first) { return 0; }
+    width := 2 + (first >= 224).u64() + (first >= 240).u64();
+    if text.len() - i < width { return 0; }
+    for k in width - 1 {
+        ch := text[i + k + 1];
+        if (ch < 128) || (191 < ch) { return 0; }
+    }
+    second := text[i + 1];
+    if ((first == 224) && (second < 160)) || ((first == 237) && (159 < second))
+        || ((first == 240) && (second < 144)) || ((first == 244) && (143 < second)) {
+        return 0;
+    }
+    return width;
+}
 // `text` as the inside of a JSON string: quotes, backslashes and control characters escaped, so a
 // record stays on one line whatever the source or the message holds. Both structured-diagnostic
 // writers use it - the compiler's per-diagnostic record and the driver's per-cycle object.
@@ -75,6 +93,21 @@ pub fn json_text<a>(out: &mut u8[], text: &a [u8]) {
     mut i := 0;
     while i < text.len() {
         ch := text[i];
+        if ch >= 128 {
+            width := scalar_width(text, i);
+            if width == 0 {
+                out.push(92);
+                out.push(92);
+                out.push(120);
+                out.push(hex_digit(ch.u64() / 16));
+                out.push(hex_digit(ch.u64() % 16));
+                i += 1;
+            } else {
+                for k in width { out.push(text[i + k]); }
+                i += width;
+            }
+            continue;
+        }
         if (ch == 34) || (ch == 92) {
             out.push(92);
             out.push(ch);
