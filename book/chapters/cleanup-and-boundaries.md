@@ -35,6 +35,8 @@ fn main() {
 | `p.is_null()` / `p.cast(U)` | the null pointer, and the same address as `*U` |
 | `p.byte_add(n)` / `p.wrapping_add(n)` | step by `n` bytes, or by `n` elements with wrapping address arithmetic; both keep `p`'s loan |
 | `p.expose()` / `p.with_addr(a)` | the address as a `u64`, and a pointer at address `a` that keeps `p`'s provenance and loan |
+| `from_exposed<T>(a)` | a `*mut T` (a `*T` where one is expected) at an address some `p.expose()` published |
+| `mem::device<T>(a)` | a `mem::Device<T>`: memory Grail does not own, such as a device register; `read`/`write` are single volatile accesses, `at(i)` the `i`-th `T` after it |
 | `p.read_unaligned()` / `p.write_unaligned(v)` | an integer, bool, char or f32 at any alignment |
 | `p.read_volatile()` / `p.write_volatile(v)` | one access of the pointee's width that the optimizer keeps and does not merge; not atomic |
 

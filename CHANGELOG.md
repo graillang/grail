@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Exposed addresses:** `from_exposed<T>(addr)` turns an address that `p.expose()` published back into a pointer, and `mem::device<T>(addr)` names memory Grail does not own (device registers) with volatile-only `read`/`write`.
+
 - **Inference from the expected type:** a type argument that no argument fixes comes from the type the call is expected to have: `m: [u64: u64] = hashmap::with_seed(5, 6);`, `v: u64[] = empty();`. A call followed by a method call still needs its arguments spelled.
 
 - **Closures:** A capture list can borrow a field path (`[&v.a] || v.a.len()`, `[&mut v.q.x]`), so the rest of the record stays usable while the closure lives. The body may use the binding only along the listed paths.

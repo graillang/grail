@@ -59086,7 +59086,9 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
     if unaligned || volatile {
         // Exact-width scalar accesses. Volatile goes through an opaque runtime call that the
         // LLVM lowering turns into a `load volatile`/`store volatile`; neither is atomic.
-        if direct(&mut c, pointee) || framed(&mut c, pointee) || needs_drop(&mut c, pointee) || is_float(&mut c, pointee) && !is_f32(&mut c, pointee) {
+        // A type parameter is checked when the generic is instantiated.
+        if concrete_type(&mut c, pointee)
+            && (direct(&mut c, pointee) || framed(&mut c, pointee) || needs_drop(&mut c, pointee) || is_float(&mut c, pointee) && !is_f32(&mut c, pointee)) {
             fail(&mut c, "unaligned and volatile accesses take an integer, bool, char or f32 pointee");
         }
         width := narrow_width(&mut c, base_type(&mut c, pointee));
@@ -59104,6 +59106,7 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
                 slot = sized_load(&mut c, address, width, signed);
             }
             release_temporary(&mut c, word);
+            own(&mut c, slot, pointee);
             return val(slot, pointee);
         }
         pointer_writable(&mut c, mode);
@@ -59115,6 +59118,7 @@ fn pointer_method<a, d>(c: &a mut C, value: Val, pty: u64, name: &d [u8]) -> Val
         } else {
             sized_store(&mut c, address, v.t, width);
         }
+        move_out(&mut c, val(v.t, v.ty));
         release_temporary(&mut c, word);
         return val(imm(&mut c, 0), intern(&mut c, 2, 0));
     }
@@ -59468,6 +59472,28 @@ fn scalar_postfix_name<a>(name: &a [u8]) -> bool {
         return int_name(rest) != 0;
     }
     return false;
+}
+// `from_exposed<T>(addr)`: a `*mut T` at an address that `p.expose()` published. The address carries
+// no authority of its own, so the caller vouches for it: an unsafe operation, like every raw pointer
+// operation. The inverse of `expose`, and the only way from an integer to a pointer.
+// Where a `*T` is expected the pointer is a `*T`.
+fn from_exposed_builtin<a>(c: &a mut C, expected: u64) -> Val {
+    raw_pointer_gate(&mut c, "from_exposed");
+    advance(&mut c);
+    pointee := parse_type(&mut c);
+    expect(&mut c, ">");
+    expect(&mut c, "(");
+    v := expr(&mut c, 0);
+    expect(&mut c, ")");
+    x := deref(&mut c, v);
+    if !integer(&mut c, x.ty) {
+        fail(&mut c, "from_exposed takes an integer address");
+    }
+    mut mode := 1;
+    if (expected != 0) && (expected != NO_TYPE) && is_type_id(expected) && (ty_kind(&mut c, expected) == 34) {
+        mode = ty_mode(&mut c, expected);
+    }
+    return val(x.t, intern_full(&mut c, 34, pointee, mode, u64[]));
 }
 fn scalar_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8], lstart: u64, dot_at: u64, targ: u64) -> Val {
     if same(name, "ptr") || same(name, "mut_ptr") {
@@ -63894,6 +63920,10 @@ fn primary_operand<a>(c: &a mut C, expected: u64) -> Val {
             }
         }
         return call(&mut c, qmod, second);
+    }
+    if is(&mut c, "<") && same(first, "from_exposed") && (find_local(&mut c, first) == 0) && (find_func(&mut c, m, first) == 0)
+        && (resolve_import_full(&mut c, first).found == 0) {
+        return from_exposed_builtin(&mut c, expected);
     }
     if is(&mut c, "<") {
         local := find_local(&mut c, first);
