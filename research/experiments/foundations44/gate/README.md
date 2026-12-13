@@ -14,39 +14,56 @@ python3 research/experiments/foundations44/gate/accept.py -v S03 S04 # all misma
 Python 3.9+ standard library, Linux x86-64. Use the matching checkout: the driver sets
 `GRAIL_HOME` to its root and `GRAIL_JOBS=2`, overrides ambient Grail settings, builds the LSP
 from source and audits `compiler/runtime.grl`. Default compiler:
-`dist/release-v0.6.0-01a26d93/linux-x86_64/grail-0.6.0-linux-x86_64-compiler`.
-Install normal Grail release and cross-link prerequisites, `nm`, and for B11: `cc`, Node,
-DXC (`DXC` or the GPU study's cached 1.9.2609 binary or `dxc`), `spirv-val`, `spirv-dis`.
-Use a writable executable temporary filesystem with long filename support. A missing tool,
-timeout, signal instead of a diagnostic, missing check or failed control is **not** a pass.
+`dist/release-v0.6.0-01a26d93/linux-x86_64/grail-0.6.0-linux-x86_64-compiler`. Install normal
+Grail release and cross-link prerequisites, `objdump` (GNU binutils), GDB with permission to
+trace its own children, and for B11: `cc`, Node, DXC (`DXC` or the GPU study's cached 1.9.2609
+binary or `dxc`), `spirv-val`, `spirv-dis`. Use a writable executable temporary filesystem with
+long filename support. A missing tool, timeout, signal instead of a diagnostic, missing check
+or failed control is **not** a pass.
 
 The runner checks the [live ledger](../synthesis/README.md) for coverage: the original 46
-blockers, S22 (added in `4750abe6`), and T00 (scheduler audit, **not** an observed race).
-One line per ID, plus first mismatches (`-v` for all); exit zero only when every selected ID
-and its controls pass. Only an unfiltered run counts for release. Controls include both
-valid neighbors and established negative checks, not just successful processes. Expect zero
-passing IDs and all controls green on the pinned compiler. New refusals require the proposed
-code **and** message on one line, not just some compiler failure. Keep the oracle independent
-of the implementation; update it and the contract together if a policy changes.
+blockers, S22 (added in `4750abe6`), and T00 (scheduler audit, **not** an observed race). The
+driver requires exactly 47 distinct blocking rows, no ledger T00 and one top-level check
+function per ID including T00. One line per ID, plus first mismatches (`-v` for all); exit zero
+only when every selected ID and its controls pass. Only an unfiltered run counts for release.
+Controls include both valid neighbors and established negative checks, not just successful
+processes. Expect zero passing IDs and all controls green on the pinned compiler. New refusals
+require the proposed exact `error[CODE]: message` as the first primary header (LSP: exact
+`CODE: message` in the error object), not a matching note or secondary error. Source rejections
+require a nonempty attached caret span; command, manifest and tool errors need no source span.
+Keep the oracle independent of the implementation; update it and the contract together if a
+policy changes.
 
 ## What runs
 
 * Every compiler invocation gets a private cache except deliberate warm histories within one
   ID. `history` runs each state whole without cache, empty modular, and through two warm stores
-  (`GRAIL_FN_CACHE=0/1`) including undo, comparing primary errors and source locations. Separate
-  working directories prevent `.work` leakage between these lanes. E01 additionally exercises
-  value-store deletion. Q01 deliberately shares a test project across overlapping clients.
-* `grail check` only for compile-negative inputs, even on unexpected success. The driver imports
-  guarded study modules for source fixtures only. E02 asks the checker to refuse console effects;
-  0.6.0 itself can run native probes during checking. There is no driver execution of such a
-  program. S17, S09, V05 and N01 are refusals, not crash/race demonstrations. H02 requests a
-  link of type-correct source, never runs the image. B02–04 only generate bindings. B11 compiles
-  HLSL and inspects both binary offsets and package verdicts, **never dispatches**.
+  (`GRAIL_FN_CACHE=0/1`) including undo, comparing the primary code, message, project-relative
+  file, line, column and caret width. Separate working directories prevent `.work` leakage
+  between these lanes. E01 additionally exercises value-store deletion. Package histories
+  verify actual lock bytes after every check in each copy, including M03 addition, removal,
+  redirect and undo. Q01 deliberately shares a test project across overlapping clients.
+* `grail check` only for compile-negative inputs, even on unexpected success. The driver
+  imports guarded study modules for source fixtures only. E02 checks the CLI and separately
+  runs the low-level `--check` entry point with GDB fork/vfork/exec catchpoints, stopping at
+  the first such event. E6113 must already be present, or the checker must exit 1 with that
+  diagnostic without launching a process. Low-level checking avoids counting the driver's
+  normal checker launch. E0015 calibrates this path: even ordinary errors may fork **after**
+  the report. The uninstrumented 0.6.0 CLI itself may run a native probe during checking. The
+  driver never launches the rejected program. S17, S09, V05 and N01 are refusals, not
+  crash/race demonstrations. H02 requests a link of type-correct source, never runs the image.
+  B02–04 test ordinary and strict bindgen, including a callback typedef, with no output on
+  error. B11 compiles HLSL and inspects both binary offsets and package verdicts, **never
+  dispatches**.
 * Output oracles run valid programs including intentional checked traps, scalar task startup
-  (T00 tests a forbidden **configuration** of that valid binary), test assertions and simulation
-  failures. S05 first checks for two `f_main_id$` symbols with `nm` on the native non-inlined
-  layout probe; never launch the known single-instance miscompile. If symbol spelling changes,
-  replace that precondition with equivalent evidence, not a version check. N02 uses packed
+  (T00 tests a forbidden **configuration** of that valid binary), test assertions and
+  simulation failures. S05 keeps `id` calls visible with a cold branch and disassembles
+  `f_main_main` with objdump. At depths 16 and 17 require two distinct direct `f_main_id$…`
+  call targets (names **and** addresses) before launching that layout image, then require `1 8`
+  in native and release. If call emission changes, replace this precondition with equivalent
+  evidence. S21 builds valid source with the forbidden global wrap option only to verify
+  refusal and absence of a binary; it never executes that output. Q03 tests zero, malformed and
+  overflowing values for both budgets and requires a positive summary count. N02 uses packed
   **output** only. Q04 checks returned edits without applying an unchecked rename.
 
 ## Required additional evidence

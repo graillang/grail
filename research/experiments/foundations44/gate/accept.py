@@ -2,6 +2,7 @@
 """0.6.1 post-fix oracles. See gate/README.md; deliberately not a run.py study."""
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -73,11 +75,76 @@ def fixture(name):
     return SimpleNamespace(**runpy.run_path(str(F44 / name / "run.py")))
 
 
+# Existing negative controls use the studies' labels as keys, not as substrings.
+MOVED = "use of moved, borrowed or partially initialized value: "
+OLD = {
+    "type mismatch": "E0004: type mismatch",
+    "E0016": "E0016: drop of moved or unavailable value",
+    "E0008": "E0008: borrow conflicts with active access",
+    "not shareable": "cannot transfer closure capture `s`: s is thread-affine (declared transferable, not shareable)",
+    "private field": "cannot set the private field `result` of `thread::Thread` from module `main`",
+    "cannot transfer spawned item": "cannot transfer spawned item: thread-affine (a foreign handle with no audited classification)",
+    "cannot contain borrows or Task handles": "task_scope result cannot contain borrows or Task handles",
+    "use of moved, borrowed": "E0006: " + MOVED + "`v` holds no value yet",
+    "was moved": "E0006: " + MOVED + "`v` was moved, so it cannot be read here",
+    "`t` was moved": "E0006: " + MOVED + "`t` was moved, so it cannot be read here",
+    "performs a heap allocation": "`@no_alloc` function `allocates` performs a heap allocation: it calls allocates -> rt_new -> rt_alloc",
+    "`false` is not covered": "E0011: non-exhaustive match: `false` is not covered (add an arm for it, or a _ arm)",
+    "non-exhaustive": "E0011: non-exhaustive match: an integer needs a _ arm for the values no arm names",
+    "invalid UTF-8": r"\x escape above \x7F would make invalid UTF-8; use \u{...}",
+    "extern C call requires an unsafe block": "E0020: extern C call requires an unsafe block",
+    "@assert failed: asset": "E0019: @assert failed: asset",
+    "@assert failed: arm": "E0019: @assert failed: arm",
+    "literal": "E0015: integer 256 is out of range for u8 (0..=255)",
+    "added": "dependency <extra> is not in grail.lock: run `grail update`",
+}
+OLD["borrow conflicts"] = OLD["E0008"]
+OLD["drop of moved"] = OLD["E0016"]
+
+
+def primary(log, directory=None):
+    # Parse only the first primary, and its own directly attached source block.
+    # Explanations and subsequent diagnostics are never evidence for this one.
+    header = re.search(r"^error(?:\[(E\d+)\])?: ([^\n]+)$", log, re.MULTILINE)
+    if not header:
+        return None
+    code, message = header.groups()
+    span = None
+    site = re.match(
+        r"(?:\n += [^\n]*)*\n +--> (.+):([1-9]\d*):([1-9]\d*)\n +\|\n *(\d+) \| [^\n]*\n +\| +(\^+)",
+        log[header.end() :],
+    )
+    if site and directory:
+        file, line, col, shown, marker = site.groups()
+        path = (directory / file).resolve()
+        if line == shown and path.is_relative_to(directory.resolve()) and path.is_file():
+            span = (str(path.relative_to(directory.resolve())), int(line), int(col), len(marker))
+    return code, message, span
+
+
+def matches(record, expected):
+    if not record:
+        return False
+    code, message, _ = record
+    if expected == "package demo needs grail":
+        return not code and bool(
+            re.fullmatch(r"package demo needs grail >=99\.0\.0, but this is grail \d+\.\d+\.\d+", message)
+        )
+    if expected == "added" and (code, message) == tuple(DIAG["M03"].split(": ", 1)):
+        return True
+    if expected == "unsafe function called outside an `unsafe` block" and code == "E6110":
+        return message == expected
+    if expected.startswith("drop:"):
+        message = re.sub(r"\.P[0-9a-f]+ -> drop", ".P -> drop", message)
+        expected = expected.removeprefix("drop:")
+    wanted = DIAG.get(expected, OLD.get(expected, expected))
+    if re.match(r"^E\d+: ", wanted):
+        return (code, message) == tuple(wanted.split(": ", 1))
+    return not code and message == wanted
+
+
 def diagnostic(log, expected):
-    if expected not in DIAG:
-        return expected in log  # existing negative controls
-    code, text = DIAG[expected].split(": ", 1)
-    return any(code in line and text in line for line in log.splitlines())
+    return matches(primary(log), expected)
 
 
 class Case:
@@ -125,21 +192,25 @@ class Case:
         return ok
 
     def verdict(self, name, p, error=None, control=False):
-        ok = (
-            (p.rc == 1 and diagnostic(p.log, error))
-            if error
-            else (p.rc == 0 and p.out.strip() == "ok" and "error" not in p.err.lower())
-        )
+        record = primary(p.log, self.d)
+        if error:
+            needs_site = error not in {"M03", "M04", "added", "package demo needs grail", "S21"}
+            ok = p.rc == 1 and matches(record, error) and (not needs_site or bool(record and record[2]))
+        else:
+            ok = p.rc == 0 and p.out.strip() == "ok" and not record
         self.want(
             name + (f" expected {DIAG.get(error, error)}" if error else ""), ok, p, control or not error
         )
+        return (p.rc, record) if ok else None
 
-    def check(self, name, src, error=None, *, both=False, flags=(), control=False):
+    def check(self, name, src, error=None, *, both=False, flags=(), control=False, line=None):
         # Negative programs end here. Never dispatch build/run based on a verdict.
         self.put("p.grl", src)
         for mode in [("--no-cache",), ()] if both else [("--no-cache",)]:
             p = self.call("check", "--module-root", ".", *mode, *flags, "p.grl")
-            self.verdict(name + (" whole" if mode else " modular"), p, error, control)
+            result = self.verdict(name + (" whole" if mode else " modular"), p, error, control)
+            if line is not None and result and result[1] and result[1][2]:
+                self.want(name + " primary site", result[1][2][:2] == ("p.grl", line), result)
 
     def build(self, src, flags=()):
         self.put("p.grl", src)
@@ -190,10 +261,11 @@ def S02(c):
     c.check("direct", unsafe + f.DIRECT, f.UNSAFE, control=True)
 
 
-def history(c, label, states, args=("--module-root", ".", "p.grl")):
+def history(c, label, states, args=("--module-root", ".", "p.grl"), *, control=False):
     # Recreate whole/empty stores at every step. Keep two independent warm
     # histories, through a failed edit and undo. Compare primary errors + spans.
     root = c.d
+    initial = (root / "grail.lock").read_bytes() if not args else None
     for i, (files, error) in enumerate([*states, states[0]]):
         for path, src in files.items():
             c.put(path, src)
@@ -212,14 +284,21 @@ def history(c, label, states, args=("--module-root", ".", "p.grl")):
                 for path, src in files.items():
                     c.put(path, src)
             p = c.call("check", *flags, *args, cache=cache, GRAIL_FN_CACHE=replay)
-            c.d = root
             name = f"{label}/{i}/{mode}"
-            c.verdict(name, p, error)
-            result = (p.rc, re.findall(r"^\s*(error[^\n]*|--> [^\n]*|\| +\^+.*)$", p.log, re.MULTILINE))
+            if initial is not None:
+                lock = c.d / "grail.lock"
+                c.want(name + " unchanged lock", lock.is_file() and lock.read_bytes() == initial, lock, True)
+            result = c.verdict(name, p, error, control)
+            c.d = root
             if mode == "whole":
                 reference = result
             else:
-                c.want(name + " parity", result == reference, result, control=not error)
+                c.want(
+                    name + " parity",
+                    result is not None and result == reference,
+                    result,
+                    control=control or not error,
+                )
 
 
 def S03(c):
@@ -254,7 +333,11 @@ def S04(c):
     dep = "module policy; pub struct Token { pub id:u64 }"
     use = "use policy; " + f.PLAIN.splitlines()[1].replace("Token", "policy::Token")
     for name, changed, msg in [
-        ("privacy", dep.replace("pub id", "id"), "private field"),
+        (
+            "privacy",
+            dep.replace("pub id", "id"),
+            "cannot set the private field `id` of `policy::Token` from module `main`",
+        ),
         ("import", dep.replace("struct", "@move struct"), f.MOVED),
     ]:
         history(c, name, [({"p.grl": use, "policy.grl": dep}, None), ({"policy.grl": changed}, msg)])
@@ -266,12 +349,21 @@ def S05(c):
         for flags in PROFILES:
             c.build(g.nest(g.TAGS, depth, "A {}", "B {}"), flags)
             c.output(f"read {depth} {flags}", "11 22", control=depth == 16)
-        c.build(g.nest(g.LAYOUT, depth, "Small { x: 1 }", "Big { x: 5, y: 6, z: 7, w: 8 }"))
-        # Valid source, but do not run the known miscompiled layout collision.
-        p = c.call("bin", exe="nm")
-        symbols = {line.split()[-1] for line in p.out.splitlines() if "f_main_id$" in line}
-        if c.want(f"id {depth} distinct instances", p.rc == 0 and len(symbols) == 2, symbols, depth == 16):
-            c.output(f"id {depth}", "1 8", control=depth == 16)
+            # Keep the identity calls visible even under LLVM inlining. The cold
+            # branch is opaque to the optimizer and unused for this probe.
+            layout = g.nest(g.LAYOUT, depth, "Small { x: 1 }", "Big { x: 5, y: 6, z: 7, w: 8 }")
+            cold = "if host::now_ns()==0 {" + "println(0);" * 32 + "} "
+            c.build("use host;\n" + layout.replace("return x;", cold + "return x;"), flags)
+            p = c.call("--disassemble=f_main_main", "bin", exe="objdump")
+            targets = re.findall(r"\bcallq?\s+([0-9a-f]+) <(f_main_id\$[\w$]+)>", p.out)
+            safe = (
+                p.rc == 0
+                and len(targets) == 2
+                and len({int(a, 16) for a, _ in targets}) == 2
+                and len({s for _, s in targets}) == 2
+            )
+            if c.want(f"id {depth} {flags} distinct call targets", safe, targets, depth == 16):
+                c.output(f"id {depth} {flags}", "1 8", control=depth == 16)
 
 
 def S06(c):
@@ -308,7 +400,13 @@ fn main() -> u64 {{ t:=Token{{x:1}}; return sink(|| t.x); }}"""
         c.check(
             "direct " + claim,
             src.replace("Fn() -> u64", "Token").replace("|| t.x", "t"),
-            "drop ->",
+            "drop:"
+            + {
+                "no_alloc": "`@no_alloc` function `sink` performs a heap allocation: it calls sink -> .P -> drop -> rt_new -> rt_alloc",
+                "no_block": "`@no_block` function `sink` can block: it calls sink -> .P -> drop -> f_host_sleep_ms -> rt_sleep_for",
+                "no_panic": "`@no_panic` function `sink` can fail: it calls sink -> .P -> drop -> rt_abort",
+                "deterministic": "`@deterministic` cannot verify `sink`: sink -> .P -> drop -> rt_print_number",
+            }[claim],
             control=True,
         )
 
@@ -353,6 +451,21 @@ def task(ret, body, main, work=WORK):
 
 def S14(c):
     read = "t:=task_scope(1,body); println(t.cancelled());"
+    c.check(
+        "local token",
+        task("u64", "t:=sc.token(); println(t.cancelled()); return 0;", "task_scope(1,body);"),
+        "S14",
+    )
+    c.check(
+        "injected token",
+        task(
+            "u64",
+            "return sc.spawn(1,observe).join();",
+            "task_scope(1,body);",
+            "fn observe(i:u64,c:u64,t:CancelToken)->u64 {println(t.cancelled()); return i;}",
+        ),
+        "S14",
+    )
     c.check("direct", task("CancelToken", "return sc.token();", read), "S14")
     c.check(
         "aggregate",
@@ -452,8 +565,11 @@ def S21(c):
         z:=arg.len(); x:u64=18446744073709551615;
         if z==1 { println(x+z); return; }
         if z==2 { println((z+254).u8()); return; }
+        if z==3 { println((i32x4::splat(2147483647)+i32x4::splat((z-2).i32())).lane(0)); return; }
+        if z==4 { println(f32x4::splat(1e30+z.f32()).i32().lane(0)); return; }
         println(x.wrap_add(1)); println((z+256).wrap_u8());
     }"""
+    c.check("literal", "fn main(){println(256.u8());}", "literal", control=True)
     for flags in PROFILES + [("--release", "--overflow=checked")]:
         c.build(src, flags)
         for arg, msg in [("x", "arithmetic overflow"), ("xx", "256 does not fit in u8")]:
@@ -464,8 +580,19 @@ def S21(c):
                 p,
                 control=flags != ("--release",),
             )
+        for arg, msg in [("xxx", "arithmetic overflow"), ("xxxx", "does not fit in i32")]:
+            p = c.call(arg, exe="./bin")
+            c.want(f"{flags} SIMD {msg}", p.rc in (-signal.SIGABRT, 134) and not p.out and msg in p.err, p)
         c.output(f"{flags} wrap", "0 0", "", control=True)
-    c.check("global wrap", src, "S21", flags=("--overflow=wrap",))
+    for flags in PROFILES:
+        c.check("global wrap", src, "S21", flags=(*flags, "--overflow=wrap"))
+        p = c.call("build", *flags, "--overflow=wrap", "p.grl", "-o", "wrap-bin")
+        c.want(
+            f"{flags} build global wrap",
+            p.rc == 1 and diagnostic(p.log, "S21") and not (c.d / "wrap-bin").exists(),
+            p,
+        )
+        (c.d / "wrap-bin").unlink(missing_ok=True)
 
 
 def S22(c):
@@ -484,7 +611,11 @@ def S22(c):
 
 def M01(c):
     c.put("dep.grl", "module dep;\n@move pub struct Key {n:u64=5}\npub fn make()->Key {Key{}}")
-    for val, err in [("Key{}", "M01"), ("Key{n:7}", "private field"), ("make()", None)]:
+    for val, err in [
+        ("Key{}", "M01"),
+        ("Key{n:7}", "cannot set the private field `n` of `dep::Key` from module `main`"),
+        ("make()", None),
+    ]:
         c.check(val, "use dep;\nfn main(){k:=dep::" + val + ";}", err, both=True, control=err != "M01")
 
 
@@ -508,7 +639,7 @@ def M02(c):
     for mod, val, err in [
         ("mid", "make()", None),
         ("dep", "Key{..}", "M02"),
-        ("dep", "Key{n:7}", "cannot set the `pub(crate)` field"),
+        ("dep", "Key{n:7}", "cannot set the `pub(crate)` field `n` of `dep::Key` from module `main`"),
     ]:
         c.put("src/main.grl", f"use {mod};\nfn main(){{k:={mod}::{val};}}")
         for flags in [(), ("--no-cache",)]:
@@ -524,7 +655,10 @@ def M03(c):
     other = manifest.replace("one", "two")
     for label, change in [("remove", demo), ("redirect", other)]:
         history(c, label, [({"grail.toml": manifest}, None), ({"grail.toml": change}, "M03")], ())
-        c.want("no implicit update", lock.read_bytes() == initial, lock.read_text(), True)
+    c.put("extra/grail.toml", demo.replace("demo", "extra"))
+    c.put("extra/src/extra.grl", "module extra;\npub fn x(){}")
+    added = manifest + 'extra = { path = "extra" }\n'
+    history(c, "add", [({"grail.toml": manifest}, None), ({"grail.toml": added}, "added")], (), control=True)
     c.put("grail.toml", other)
     p = c.call("update", "dep", "--offline")
     c.want(
@@ -581,7 +715,54 @@ def E01(c):
     history(c, "guard", [({"p.grl": guard, "asset": "a"}, None), ({"asset": "aaa"}, "@assert failed: asset")])
 
 
+def before_spawn(c, src, error, label):
+    # Bypass the CLI's normal compiler subprocess. Stop *at* the first process
+    # creation/exec: the expected diagnostic must already have been emitted.
+    # Even an ordinary rejection can fork afterwards to report the failure.
+    c.put("trace.grl", src)
+    p = c.call(
+        "-q",
+        "-nx",
+        "-batch",
+        "-ex",
+        "catch fork",
+        "-ex",
+        "catch vfork",
+        "-ex",
+        "catch exec",
+        "-ex",
+        "run",
+        "-ex",
+        "p $_exitcode",
+        "--args",
+        G,
+        "--check",
+        "trace.s",
+        "trace.grl",
+        exe="gdb",
+        DEBUGINFOD_URLS="",
+        LC_ALL="C",
+    )
+    record = primary(p.log, c.d)
+    armed = all(
+        f"Catchpoint {i} ({kind})" in p.out.splitlines()
+        for i, kind in enumerate(("fork", "vfork", "exec"), 1)
+    )
+    stopped = bool(re.search(r"Catchpoint \d+ \((?:v?forked process |exec'd )", p.out))
+    ok = (
+        p.rc == 0
+        and armed
+        and (stopped or "$1 = 1" in p.out.splitlines())
+        and matches(record, error)
+        and record
+        and record[2]
+        and record[2][0] == "trace.grl"
+    )
+    c.want(label + " diagnostic before first subprocess", bool(ok), p, error == "literal")
+
+
 def E02(c):
+    before_spawn(c, "fn main(){println(256.u8());}", "literal", "ordinary error")
     fn = "fn n()->u64 {println(5); return 7;}\n"
     for kind, expr in [
         ("global", "N:=n();"),
@@ -590,6 +771,10 @@ def E02(c):
         ("batch", "fn m()->u64 {return 1;} A:=m(); N:=n();"),
     ]:
         src = fn + expr + " fn main(){println(" + ("N" if expr else "@n()") + ");}"
+        # Each trace starts without the project-local probe store.
+        c.d = c.root / kind
+        c.d.mkdir()
+        before_spawn(c, src, "E02", kind)
         c.check(kind, src, "E02")
         c.build(src.replace("println(5);", ""))
         c.output("pure " + kind, "7", control=True)
@@ -603,7 +788,18 @@ N := n(); fn main(){ @if target.arch == .aarch64 { @assert(N == 3,"arm"); }
     for body, err in [(src, None), (src.replace("N == 3", "N == 1"), "@assert failed: arm")]:
         c.put("p.grl", body)
         p = c.call("check", "--no-cache", "--target", "aarch64", "p.grl")
-        c.want("target arm", (p.rc == 1 and err in p.log) if err else p.rc == 0 and p.out.strip() == "ok", p)
+        c.want(
+            "target arm",
+            (
+                p.rc == 1
+                and (record := primary(p.log, c.d)) is not None
+                and matches(record, err)
+                and record[2] is not None
+            )
+            if err
+            else p.rc == 0 and p.out.strip() == "ok",
+            p,
+        )
 
 
 def E04(c):
@@ -615,8 +811,9 @@ def E04(c):
         c.check(
             kind, "use order; @derive(Ord) " + decl + " fn main(){}", None if kind == "integer" else "E04"
         )
+    c.check("nested", "use order; struct F {x:f64}\n@derive(Ord) struct P { f:F } fn main(){}", "E04", line=2)
     c.check(
-        "nested", "use order; @derive(Ord) struct F {x:f64} @derive(Ord) struct P { f:F } fn main(){}", "E04"
+        "nested integer", "use order; @derive(Ord) struct F {x:u64} @derive(Ord) struct P { f:F } fn main(){}"
     )
 
 
@@ -717,18 +914,18 @@ def B01(c):
 
 
 def bind(c, header):
-    for name, decl in [("scalar", "int plus(int x);"), ("bad", header)]:
-        c.put("a.h", decl + "\n")
-        path = c.d / (name + ".grl")
-        p = c.call("bindgen", "--strict", "a.h", "-o", path.name)
-        if name == "scalar":
-            c.want(name, p.rc == 0 and "fn plus(a0: i32) -> i32;" in path.read_text(), p, True)
-        else:
-            c.want(
-                name,
-                p.rc == 1 and diagnostic(p.log, c.key) and not path.exists(),
-                path.read_text() if path.exists() else p,
-            )
+    for flags in [(), ("--strict",)]:
+        for name, decl in [("scalar", "int plus(int x);"), ("bad", header)]:
+            c.put("a.h", decl + "\n")
+            path = c.d / (name + ".grl")
+            path.unlink(missing_ok=True)
+            p = c.call("bindgen", *flags, "a.h", "-o", path.name)
+            if name == "scalar":
+                c.want(
+                    f"scalar {flags}", p.rc == 0 and "fn plus(a0: i32) -> i32;" in path.read_text(), p, True
+                )
+            else:
+                c.want(f"{flags} {header}", p.rc == 1 and diagnostic(p.log, c.key) and not path.exists(), p)
 
 
 def B02(c):
@@ -746,6 +943,7 @@ def B03(c):
 
 def B04(c):
     bind(c, "__attribute__((ms_abi)) int alt(int x);")
+    bind(c, "typedef int (__attribute__((ms_abi)) *Callback)(int); int apply(Callback f);")
 
 
 def H02(c):
@@ -883,17 +1081,26 @@ action bump(s:&mut S) -> bool { s.n += 1; return true; }
 invariant bound(s:&S) -> bool { return s.n < 2; }"""
     c.put("sim.grl", src)
 
-    def sim(n):
-        return c.call("sim", "sim.grl", "--steps", "4", "--traces", n, "--seed", "7")
+    def sim(traces, steps="4"):
+        return c.call("sim", "sim.grl", "--steps", steps, "--traces", traces, "--seed", "7")
 
-    for n in ("0", "typo"):
-        p = sim(n)
-        c.want(n, p.rc == 1 and diagnostic(p.log, "Q03") and "PASS" not in p.log, p)
+    for n in ("0", "typo", str(2**64)):
+        for option, p in [("traces", sim(n)), ("steps", sim("2", n))]:
+            c.want(option + "=" + n, p.rc == 1 and diagnostic(p.log, "Q03") and "PASS" not in p.log, p)
     p = sim("2")
     c.want("counterexample", p.rc == 1 and "FAIL invariant bound" in p.log, p, True)
     c.put("sim.grl", src.replace("< 2", "< 5"))
     p = sim("2")
-    c.want("relaxed", p.rc == 0 and "PASS invariant bound" in p.log and "(0 checks)" not in p.log, p, True)
+    counts = re.findall(r"^summary: 1/1 invariants passed \((\d+) checks\),", p.log, re.MULTILINE)
+    c.want(
+        "relaxed",
+        p.rc == 0
+        and "PASS invariant bound" in p.log.splitlines()
+        and len(counts) == 1
+        and int(counts[0]) > 0,
+        p,
+        True,
+    )
 
 
 def Q04(c):
@@ -951,16 +1158,28 @@ def Q04(c):
         "capture",
         "result" not in replies[2]
         and refusal.get("code") == -32602
-        and diagnostic(refusal.get("message", ""), "Q04"),
+        and refusal.get("message") == DIAG["Q04"],
         replies[2],
     )
 
 
 def main():
     ledger = (F44 / "synthesis/README.md").read_text()
-    ids = re.findall(r"^([A-Z]\d\d) .*?\| ! \|", ledger, re.MULTILINE) + ["T00"]
-    if len(set(ids)) != 48 or not all(callable(globals().get(k)) for k in ids):
-        sys.exit("gate must cover all 47 blocking ledger rows and T00")
+    blockers = re.findall(r"^([A-Z]\d\d) [^\n]*?\| ! \|", ledger, re.MULTILINE)
+    ids = blockers + ["T00"]
+    definitions = Counter(
+        node.name
+        for node in ast.parse(Path(__file__).read_text()).body
+        if isinstance(node, ast.FunctionDef) and re.fullmatch(r"[A-Z]\d\d", node.name)
+    )
+    if (
+        len(blockers) != 47
+        or len(set(blockers)) != 47
+        or "T00" in blockers
+        or definitions != Counter(ids)
+        or not all(callable(globals().get(k)) for k in ids)
+    ):
+        sys.exit("expected exactly one gate per distinct blocker (47) plus T00")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ids", metavar="ID", nargs="*", help="default: all 48 checks")
     parser.add_argument("-v", "--verbose", action="store_true", help="show all mismatches")
