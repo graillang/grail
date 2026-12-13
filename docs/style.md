@@ -11,7 +11,7 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `c72ab181` (2026-12-13). The library (`lib/`), `examples/` and the book are
+Checked against main `cd229db2` (2026-12-13). The library (`lib/`), `examples/` and the book are
 being moved to this guide module by module. The modules the compiler itself links (`lib/core`,
 `lib/iter`, `lib/bytes`, `lib/xxhash`) are compiled by the bootstrap seed, so they adopt a new rule
 only after the next reseed.
@@ -345,7 +345,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
 - **Live.** String and byte literals are static: `s := "x"` is a `&'static str` and allocates
   nothing. A literal becomes an owned `string` only where the declared type asks for one (`string`
   annotation, parameter, return or element type). Write `mut s := "x".to_string()` when you will
-  append to it, and pass `s.bytes()` where a byte view (`&[u8]`) is wanted.
+  append to it; a `&str` passes where a byte view (`&[u8]`) is wanted.
 - **Live.** Graphs and entity tables use `arena::Pool<T>` with its checked `Id<T>`, not raw indices
   or webs of `Rc`. Drop-free scratch data uses `bump::Region`. (`Arena` and `Bump` are gone.)
 - **Live.** Running out of the default heap is fatal and reported by name; running out of a fixed
@@ -498,7 +498,6 @@ match self {
 | Rule | Stream | Ledger / plan |
 |---|---|---|
 | Non-escaping callbacks, explicit boxing | places | [closures](design/foundations-plan.md#closures) |
-| Library text parameters as `&str` | numbers | [text](design/foundations-plan.md#text) |
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |
 | Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
