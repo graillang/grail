@@ -11,7 +11,7 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `c89d360a` (2026-12-13). The library (`lib/`), `examples/` and the book are
+Checked against main `ce494295` (2026-12-13). The library (`lib/`), `examples/` and the book are
 being moved to this guide module by module.
 
 ## Principles
@@ -202,9 +202,9 @@ where dropping the failure is the decision, and say why when it is not obvious.
   the value read is copied, so `data[b].gets[j]` loads one word, not the whole record. An index or
   slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`):
   bind the index first. A part of an element that owns storage moves only with `.copy()`.
-- **Live.** A type whose values must not be dropped silently (a ticket, a transaction) is declared
-  `struct T: linear { .. }`: every normal path passes it on, returns it or takes it apart (E6202).
-  It cannot implement `Drop`, and a generic parameter admits it only as `T: any`.
+- **Live.** A type whose values must not be dropped silently (a ticket, a transaction, `fs::File`)
+  is declared `struct T: linear { .. }`: every normal path passes it on, returns it or takes it
+  apart (E6202). It cannot implement `Drop`, and a generic parameter admits it only as `T: any`.
 - **Live.** Values are destroyed in Rust's order: locals in reverse (interleaved with `defer`s),
   fields and closure captures in declaration order, vectors front to back. A trap runs no cleanup.
 
@@ -242,10 +242,15 @@ fn count_where<F: FnMut(u64) -> bool>(xs: &u64[], pred: F) -> u64 {
 }
 ```
 
-**Pending (places, P03-P05).** Callback parameters are non-escaping by default. Captures borrow by
-default; `copy` and `move` are explicit (`[copy i] || i`). A closure is `Fn`, `FnMut` or `FnOnce` by
-how it uses its environment. A concrete closure can be returned inline; storing different closures
-behind one type boxes them explicitly. When this lands, drop the `mut call := f;` rebinding.
+**Live.** A capture list says how a closure takes each capture, and names every capture:
+`[copy n, move job, &p, &mut q] |x| ...`. Write one when the default would surprise a reader (a
+snapshot of a counter, a moved job); a borrowed capture reads and writes the binding itself. A
+closure's loans end at its last use, and a block body that writes a `mut` capture gets its result
+type inferred.
+
+**Pending (places).** Callback parameters are non-escaping by default; a closure is `Fn`, `FnMut`
+or `FnOnce` by how it uses its environment; storing different closures behind one type boxes them
+explicitly. When the by-value `FnMut` call lands, drop the `mut call := f;` rebinding.
 
 ## Generics and `dyn`
 
@@ -360,7 +365,11 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 ```
 
 - **Live.** Name constants instead of writing magic numbers, and write bytes as byte literals:
-  `out.push(b':')`, not `out.push(58)`.
+  `out.push(b':')`, not `out.push(58)`. The limits are built in: `u64::MAX`, `i64::MIN`, `u32::BITS`;
+  expressions over constants (`NANOS_PER_MS - 1`) fold at compile time. Pick the base that shows
+  the meaning: hex for bit layouts (`0xFFFF`), octal for modes (`0o755`), `_` to group digits.
+- **Live.** Overflow-checked parsing uses `checked_mul`/`checked_add` with `?`:
+  `value = value.checked_mul(10)?.checked_add(digit)?;` is built in and cheaper than a hand guard.
 - **Live.** Float results are strict IEEE and reproducible; there is no fast-math switch.
 - **Live.** Fused multiply-add is the explicit `x.mul_add(y, z)`, rounded once on every target;
   reductions name their tree shape (`math::dot_tree32`, `dot_tree32_fma`); `round_ties_even` rounds
@@ -388,6 +397,8 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   and braces only for statements. Join alternatives (`.A | .B =>`) and use ranges (`0..=9 =>`).
 - **Live.** `if let` for one interesting case, `let ... else` for an unpacking guard, `while let`
   to drain, `match` for two cases or more. `match &x` inspects without moving.
+- **Live.** A name in a pattern binds; it does not compare with a constant of that name. Match a
+  constant's value with a literal or an `if` (`if code == DIR { .. }`).
 
 ```grl
 // Before
@@ -438,7 +449,7 @@ match self {
 | Rule | Stream | Ledger / plan |
 |---|---|---|
 | Match inspects without taking; bindings own only after the guard | outcomes/checker | [patterns](design/foundations-plan.md#patterns) |
-| Closure captures (`copy`/`move`), non-escaping callbacks, `FnOnce`, explicit boxing | places | P03-P05, [closures](design/foundations-plan.md#closures) |
+| Non-escaping callbacks, `FnOnce`, explicit boxing, callable by-value `FnMut` | places | P03, P05, [closures](design/foundations-plan.md#closures) |
 | Library text parameters as `&str` | numbers | [text](design/foundations-plan.md#text) |
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |
