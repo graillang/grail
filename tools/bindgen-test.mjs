@@ -107,6 +107,12 @@ const contractProgram = compileProgram(compiler, [join(contractDirectory, 'contr
 const contractRun = execute(contractProgram, [], hostTarget, { cwd: contractDirectory });
 ok(contractRun.status === 0, `contracts_test exited ${contractRun.status}: ${contractRun.stderr}`);
 ok(contractRun.stdout.toString() === '294\n12\n0\n3\ninterior nul refused\n-7\n0\n123\n', `contracts_test printed ${JSON.stringify(contractRun.stdout.toString())}`);
+// A wrapper's result is a value the program must handle (E6200): discarding it is refused.
+const discard = join(contractDirectory, 'discard.grl');
+writeFileSync(discard, 'use contracts;\nfn main() {\n    contracts::safe_create();\n}\n');
+const discarded = spawnSync(compiler, ['--module-root', join(root, 'lib'), join(contractDirectory, 'discard.s'), discard, contractBinding,
+  join(contractDirectory, 'contracts_callbacks.grl'), join(root, 'compiler/runtime.grl'), join(root, 'compiler/os-linux.grl')], { cwd: contractDirectory, encoding: 'utf8' });
+ok(discarded.status !== 0 && /result must be handled/.test(discarded.stdout + discarded.stderr), `discarding a wrapper result must be refused: ${discarded.stdout}${discarded.stderr}`);
 const badContracts = join(contractDirectory, 'bad.txt');
 for (const [line, why] of [
   ['sum out nonnull call status', 'direction must match const'],
