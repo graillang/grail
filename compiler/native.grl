@@ -23919,6 +23919,88 @@ fn ffi_string<a, b>(c: &a mut C, what: &b [u8]) -> u8[] {
     advance(&mut c);
     return decode_literal(&mut c, p);
 }
+// One C symbol denotes one prototype across aliases, source modules and interfaces.
+// Keep the C variadic tail separate: it is not a cfn parameter. The callback/declaration
+// distinction, unlike the signature, is local to the binding.
+fn ffi_prototype<a>(c: &a mut C, index: u64) {
+    if c.funcs[index].ext == 0 {
+        return;
+    }
+    name := c.funcs[index].symbol.copy();
+    for i in index {
+        if c.funcs[i].ext == 0 || !same(c.funcs[i].symbol, name) {
+            continue;
+        }
+        a := c.funcs[i].first;
+        b := c.funcs[index].first;
+        count := c.funcs[index].count;
+        mut ok := (c.funcs[i].count == count) && ((c.funcs[i].ext == 3) == (c.funcs[index].ext == 3));
+        if ok {
+            for j in count {
+                left := c.params[a + j];
+                right := c.params[b + j];
+                if !ffi_prototype_type(&mut c, left, right, true) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        left := c.funcs[i].ret;
+        right := c.funcs[index].ret;
+        if !ok || !ffi_prototype_type(&mut c, left, right, false) {
+            mut msg := copy_bytes("conflicting C prototypes for symbol `");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, "`: ");
+            push_bytes(&mut msg, c.funcs[i].name);
+            push_bytes(&mut msg, " and ");
+            push_bytes(&mut msg, c.funcs[index].name);
+            fail(&mut c, msg);
+        }
+    }
+}
+fn ffi_prototype_type<a>(c: &a mut C, x: u64, y: u64, parameter: bool) -> bool {
+    if x == y {
+        return true;
+    }
+    enum_x := typed_enum(&mut c, x);
+    enum_y := typed_enum(&mut c, y);
+    if enum_x != NO_TYPE {
+        return ffi_prototype_type(&mut c, enum_x, y, parameter);
+    }
+    if enum_y != NO_TYPE {
+        return ffi_prototype_type(&mut c, x, enum_y, parameter);
+    }
+    // A record parameter is a C pointer. A byval record or a record result is not.
+    if parameter {
+        xp := (is_c_record(&mut c, x) != 0) || (ffi_record_out_param(&mut c, x) != 0);
+        yp := (is_c_record(&mut c, y) != 0) || (ffi_record_out_param(&mut c, y) != 0);
+        if (xp && ty_kind(&mut c, y) == 26) || (yp && ty_kind(&mut c, x) == 26) {
+            return true;
+        }
+        if xp && yp {
+            mut tx := x;
+            mut ty := y;
+            if ty_kind(&mut c, x) == 7 {
+                tx = ty_arg(&mut c, x);
+            }
+            if ty_kind(&mut c, y) == 7 {
+                ty = ty_arg(&mut c, y);
+            }
+            return same_type(&mut c, tx, ty) != 0;
+        }
+    }
+    // Opaque handle declarations can distinguish roles for the same underlying C handle.
+    if ty_kind(&mut c, x) == 23 && ty_kind(&mut c, y) == 23 {
+        return true;
+    }
+    if ty_kind(&mut c, x) == 7 && ty_kind(&mut c, y) == 7 {
+        if ty_mode(&mut c, x) != ty_mode(&mut c, y) {
+            return false;
+        }
+        return ffi_prototype_type(&mut c, ty_arg(&mut c, x), ty_arg(&mut c, y), false);
+    }
+    return same_type(&mut c, x, y) != 0 && same_type(&mut c, y, x) != 0;
+}
 fn ffi_link<a, b>(c: &a mut C, input: &b [u8]) {
     // The link request is program-wide (it is emitted once, at the head of the stream), but an
     // interface has to know which module asked for it so a build that reads the module's
@@ -24209,6 +24291,7 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
                 deterministic: 0,
             }
         );
+    ffi_prototype(&mut c, c.funcs.len() - 1);
     return;
 }
 // ---- the per-function codegen cache (docs/design/incremental-compilation.md) ---------------------
@@ -28041,6 +28124,9 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                 }
             );
         index := c.funcs.len();
+        if export != 0 {
+            ffi_prototype(&mut c, index - 1);
+        }
         if entry {
             c.entry = index;
         }
@@ -29381,7 +29467,7 @@ fn builtin_method_name<a, b>(c: &a mut C, k: u64, name: &b [u8]) -> bool {
         return same(n, "to_bytes") || same(n, "to_vec");
     }
     if k == 26 {
-        return same(n, "to_vec");
+        return same(n, "to_vec") || same(n, "as_cfn") || same(n, "is_null");
     }
     if k == 13 {
         return same(n, "lock_with");
@@ -57811,6 +57897,22 @@ fn universal_late<a, b>(c: &a mut C, input: u64, inty: u64, xt: u64, xty: u64, n
         }
         return cstr_value(&mut c, val(input, inty));
     }
+    if (k == 26) && same(name, "as_cfn") {
+        expect(&mut c, ")");
+        if (c.raw == 0) && (c.unsafe_depth == 0) {
+            fail(&mut c, "p.as_cfn<T>() requires an unsafe block");
+        }
+        if (targ == NO_TYPE) || (ty_kind(&mut c, targ) != 25) {
+            fail(&mut c, "as_cfn requires a cfn signature");
+        }
+        return val(xt, targ);
+    }
+    if (k == 26) && same(name, "is_null") {
+        expect(&mut c, ")");
+        get(&mut c, xt, "%rax");
+        o(&mut c, "testq %rax,%rax\nsete %al\nmovzbq %al,%rax\n");
+        return val(save(&mut c), bool_type(&mut c));
+    }
     if (k == 24) && same(name, "to_bytes") {
         // A copy of the C string, up to its NUL, as Grail bytes. Reading C memory is unsafe: C must
         // have handed out a terminated string.
@@ -57960,8 +58062,8 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         advance(&mut c);
         targ = parse_type(&mut c);
         expect(&mut c, ">");
-        if !(same(name, "ptr") || same(name, "mut_ptr") || same(name, "to_vec")) {
-            fail(&mut c, "only the built-in methods `addr.ptr<T>()`, `addr.mut_ptr<T>()` and `p.to_vec<T>(n)` take a type argument");
+        if !(same(name, "ptr") || same(name, "mut_ptr") || same(name, "as_cfn") || same(name, "to_vec")) {
+            fail(&mut c, "only the built-in methods `addr.ptr<T>()`, `addr.mut_ptr<T>()`, `p.as_cfn<T>()` and `p.to_vec<T>(n)` take a type argument");
         }
     }
     expect(&mut c, "(");
@@ -59875,6 +59977,11 @@ fn borrow_chain_end<a>(c: &a mut C, start: u64) -> u64 {
 // names, paths, `&`, `*`, `^`, `?`, brackets, numbers, and a `,` only inside nested arguments - and
 // `(` follows it. `>>` arrives as two `>` tokens.
 fn method_targs_ahead<a>(c: &a mut C) -> bool {
+    // A cfn signature includes parentheses, arrows and commas. The leading type
+    // keyword distinguishes this built-in from a comparison with a field.
+    if is_at(&mut c, c.pos + 1, "as_cfn") && is_at(&mut c, c.pos + 3, "cfn") {
+        return true;
+    }
     mut at := c.pos + 3;
     mut depth := 1;
     while depth != 0 {
@@ -76364,6 +76471,7 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
     };
     c.funcs.push(f);
     index := c.funcs.len() - 1;
+    ffi_prototype(&mut c, index);
     for i in where_at.len() {
         at := where_at[i];
         text := where_text[i].copy();

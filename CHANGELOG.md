@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **C symbol contracts:** conflicting prototypes are errors, even before a call. Use one `dlsym` declaration and an explicit unsafe `as_cfn` conversion.
+
 - **Float bits:** `f32` travels as raw binary32 through calls, arrays, C records and SIMD lanes. `to_bits` preserves signaling NaNs and their payloads for both float widths and vectors.
 
 - **Packed pools:** `par_map`, `range` and `reduce` use the actual input and result strides, including `f32`, `u32`, `i32` and byte buffers. Deterministic reductions can fold packed scalar results.

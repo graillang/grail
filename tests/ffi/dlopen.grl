@@ -2,20 +2,12 @@ module ffi_dlopen;
 
 // Dynamic-loader hooks: the platform loader is reachable through ordinary C
 // declarations, so dlopen/dlsym/dlclose need no compiler-specific builtin.
-// A loader handle is an opaque C token, and `dlsym` is declared with the signature
-// of the symbol it resolves, which is what turns the returned address into a `cfn`.
+// A loader handle is an opaque C token. Look up the address, then supply its prototype.
 handle Library;
 
 extern "C" lib "dl" fn dlopen(path: CStr, mode: i64) -> Library;
-// A symbol's signature is only known to the program, so each signature gets its
-// own declaration of the same C symbol: `dlsym` returns a code pointer that the
-// declaration types as a `cfn`, and calling it uses the C ABI.
-extern "C" lib "dl" as "dlsym" fn dlsym1(library: Library, symbol: CStr) -> cfn(i64) -> i64;
-extern "C" lib "dl" as "dlsym" fn dlsym2(library: Library, symbol: CStr) -> cfn(i64, i64) -> i64;
-extern "C" lib "dl" as "dlsym" fn dlsym3(
-    library: Library,
-    symbol: CStr
-) -> cfn(cfn(i64) -> i64, i64) -> i64;
+// The caller vouches for the prototype at the conversion, not by redeclaring dlsym.
+extern "C" lib "dl" fn dlsym(library: Library, symbol: CStr) -> CMutPtr;
 extern "C" lib "c" as "strlen" fn c_strlen(s: CStr) -> i64;
 // Called from the loaded library. It runs on Grail's thread pointer and calls
 // libc itself, so the bridge must switch to host TLS for that call and back.
@@ -36,9 +28,13 @@ fn main() -> u64 {
     unsafe {
         // RTLD_NOW = 2. The path is relative to the working directory.
         library := dlopen("./libdlshim.so\0".cstr(), 2);
-        double := dlsym1(library, "c_dl_double\0".cstr());
-        add := dlsym2(library, "c_dl_add\0".cstr());
-        apply := dlsym3(library, "c_dl_apply\0".cstr());
+        address := dlsym(library, "c_dl_double\0".cstr());
+        if address.is_null() {
+            return 1;
+        }
+        double := address.as_cfn<cfn(i64) -> i64>();
+        add := dlsym(library, "c_dl_add\0".cstr()).as_cfn<cfn(i64, i64) -> i64>();
+        apply := dlsym(library, "c_dl_apply\0".cstr()).as_cfn<cfn(cfn(i64) -> i64, i64) -> i64>();
         doubled = double(21);
         added = add(19, 23);
         probed = apply(c_dl_probe, 37);

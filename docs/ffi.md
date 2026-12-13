@@ -27,7 +27,9 @@ extern "C" fn c_identity(v: u64) -> u64;
   them.
 - `as "SYMBOL"` renames the linker symbol without renaming the Grail function. Without it
   the C symbol is the Grail declaration name, unmangled (`call c_add`, not
-  `f_module_c_add`).
+  `f_module_c_add`). Aliases must agree on the C prototype, including variadic tails and
+  results, even when no call is emitted. A typed enum crosses as its representation, and a
+  record passed by address occupies a pointer slot, unlike a `byval` parameter.
 - A declaration has no body and is not a definition. It is callable from any file in the
   same module.
 
@@ -750,11 +752,9 @@ declared width itself and ignores the upper half, so a Grail callback and a Grai
 disagree about a narrow value no matter which ABI carried it.
 
 `tests/ffi/narrow_upper.grl` pins all of it with C twins declared `unsigned long long`, including
-one `connect`-shaped symbol declared twice (narrow and wide), the six widths in result position, and
-the narrow fields of a record passed by value; the corpus cases `ffin-narrow-arguments`,
-`ffin-narrow-arguments-riscv64` (the RISC-V sign extension), `ffin-narrow-results` and
-`ffin-narrow-record-fields` execute on x86-64, AArch64 and RISC-V 64 with no C toolchain, using a
-Grail-defined C-ABI callee that returns the whole 64-bit word.
+separate `connect`-shaped symbols for narrow and wide inputs, the six widths in result position,
+and narrow fields in a by-value record. The corpus also checks that one symbol cannot be
+redeclared at different widths.
 
 ## Call cost against C (the FFI parity audit)
 
@@ -914,13 +914,15 @@ Not implemented yet, and each rejected rather than approximated:
 ## Dynamic loading and the host TLS bridge
 
 The platform loader is reached through ordinary C declarations; no builtin is involved.
-A loader handle is an opaque `handle`, and `dlsym` is declared once per signature with
-`as "dlsym"` so the returned address is typed as the `cfn` it will be called through:
+A loader handle is an opaque `handle`. Declare `dlsym` once. After checking the returned
+address with `.is_null()`, use `unsafe { p.as_cfn<cfn(i64, i64) -> i64>() }` to supply the
+actual signature. The caller must guarantee a live target with that exact ABI, both at the
+conversion and at each indirect call. Do not unload the provider while the pointer is live.
 
 ```grail
 handle Library;
 extern "C" lib "c" fn dlopen(path: CStr, mode: i64) -> Library;
-extern "C" lib "c" as "dlsym" fn dlsym2(library: Library, symbol: CStr) -> cfn(i64, i64) -> i64;
+extern "C" lib "c" fn dlsym(library: Library, symbol: CStr) -> CMutPtr;
 extern "C" lib "c" fn dlclose(library: Library) -> i64;
 ```
 
@@ -1005,7 +1007,7 @@ compiles `tests/ffi/call_scalars.grl` with the FFI build, links the two through 
   arguments with literal and computed values, `byval_records` the by-value record shapes with a
   checksum over every field each C twin received, and `narrow_upper` the narrow integer rules of the
   section above through C twins declared `unsigned long long` (the six widths in argument and result
-  position, one `connect`-shaped symbol declared twice, and the narrow fields of a by-value record).
+  position, separate `connect`-shaped symbols, and the narrow fields of a by-value record).
 - every fixture executes on x86-64 and, through `qemu-<target>-static`, on AArch64 and RISC-V 64 as
   well, so a host with both runners executes each one three times; without a runner the cross
   targets link and are reported as link-only. Two fixtures, `dlopen` and `threads`, need the
