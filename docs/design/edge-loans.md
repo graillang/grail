@@ -26,8 +26,10 @@ start can still use a holder, before its scope ends or a statement-level `holder
 it. A per-body table of what each `{` opens drives the walk: the other arms of an `if` chain or a
 `match` are not successors of the taken arm; a statement `return`, `break` or `continue` ends a
 path (a `return` inside an expression such as `x ?? return e` does not); loop bodies flow back to
-their head and out. Closures, `defer` bodies and literals are scanned only for uses. Each
-query has a fixed budget of 20,000 tokens; an unresolved query keeps the loan live.
+their head and out. Closures, `defer` bodies and literals are scanned only for uses. The walks are
+charged to the body's liveness budget ([analysis budgets](analysis-budgets.md)); a body that
+outruns it is refused with E6210. A walk's first straight stretch is remembered per holder, so the
+query repeated at every statement of straight-line code does not walk again.
 
 At a block's start only this path analysis ends loans, and so does an arm's hidden scrutinee when
 its pattern binds nothing (`None => {`). Holders made by the compiler (`__iterator`) are left to the
@@ -78,6 +80,6 @@ Each edge-sensitive shape is in `tests/loans` beside its sunk or reordered twin.
 analysis does not accept yet can be marked `pending` in `tests/loans/cases.json`, together with the
 diagnostic it gets today. The harness fails if a pending shape is accepted before the marker is
 removed, and an accepted shape must pass all six builds. For `alias_noalias` the LLVM builds
-must also keep `ptr noalias` on the exclusive parameter and plain `ptr` on the shared one. A generated case checks the work limit: an
-else branch longer than the budget keeps the loan live and the refusal says so. The study's seven invalid controls, the field-only loop update and the
+must also keep `ptr noalias` on the exclusive parameter and plain `ptr` on the shared one. A generated case checks that a very long
+else branch is decided, not given up on, and `tools/budget-test.mjs` checks the E6210 refusal. The study's seven invalid controls, the field-only loop update and the
 two optimizer guards above are `loans-control-*` cases in `tests/native-cases.json`.

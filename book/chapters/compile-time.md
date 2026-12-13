@@ -46,7 +46,9 @@ records and vectors. A cycle among module values is an error even when no functi
 
 There is no native execution fallback. Console output is an error (E6113), including in a helper.
 Host calls, unsafe code and unknown calls through function values are outside the checked subset
-(E6191). A computation that exhausts its budget also fails compilation rather than running later.
+(E6191). A computation that exhausts its budget also fails compilation rather than running later (E6210).
+Each constant and each `@f()` has the budget to itself, counted in interpreter steps, so whether it
+fits does not depend on the machine, the cache or what else the build evaluated.
 
 ## Value parameters
 

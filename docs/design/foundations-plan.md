@@ -434,7 +434,7 @@ its 49 rows on `main`; S08 and S09 currently fail on regressions reported to the
 | Decision | Status | Evidence |
 |---|---|---|
 | Per-path borrow checking without lifetime annotations in ordinary code | Implemented | [ec72fa2b](https://github.com/graillang/grail/commit/ec72fa2b), [2ff48695](https://github.com/graillang/grail/commit/2ff48695) (edge-sensitive and loop loans) |
-| A fixed, deterministic analysis budget; over-budget code is rejected | Partial | The liveness analysis has a fixed budget (`LV_BUDGET` in `compiler/native.grl`); a single refusal rule for every analysis is not yet gated |
+| A fixed, deterministic analysis budget; over-budget code is rejected | Implemented | One rule and one diagnostic (E6210) for liveness, exhaustiveness, range proofs, effects, instantiation and compile-time evaluation; the check-removal validator keeps the check instead ([analysis budgets](analysis-budgets.md), `tools/budget-test.mjs`, CI `budgets`) |
 | A destructor counts as a use of what its value borrows | Implemented | [26866a02](https://github.com/graillang/grail/commit/26866a02) (S07) |
 | Lifetimes in a callable type belong to that type | Implemented | [844a90c9](https://github.com/graillang/grail/commit/844a90c9) (S01 gate row) |
 | Generic associated types | Deferred | By decision: lending uses concrete borrowed results, fixed lending interfaces and scoped callbacks |

@@ -66,8 +66,9 @@ for (const test of cases) {
     }
   }
 }
-// The work limit: a path the analysis cannot finish within its budget keeps the loan live and says
-// so. The else branch here is longer than the limit, so the owner write in it is refused.
+// A long branch is no work limit: the walk is linear along straight code, so the owner write in the
+// else branch is accepted (the holder is dead there). A body that does outrun the liveness budget is
+// refused with E6210, which tools/budget-test.mjs checks.
 if (!filter || filter.test('budget')) {
   const source = join(work, 'budget.grl');
   const body = '        t += 1;\n'.repeat(6000);
@@ -75,7 +76,7 @@ if (!filter || filter.test('budget')) {
   const checked = spawnSync(compiler, ['check', '--no-cache', source], { encoding: 'utf8', cwd: work });
   const text = `${checked.stdout}${checked.stderr}`;
   checks += 1;
-  if (checked.status === 0 || !text.includes('the loan analysis reached its work limit here')) fail('budget', `expected a refusal naming the work limit:\n${text}`);
+  if (checked.status !== 0) fail('budget', `expected the long branch to be accepted:\n${text}`);
 }
 if (failed) {
   console.log(`loan facts: ${failed} of ${checks} checks failed`);

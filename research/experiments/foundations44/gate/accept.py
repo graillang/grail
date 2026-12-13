@@ -404,6 +404,11 @@ def S06(c):
         ({"p.grl": a + b + cc.replace("ARG", "x") + main}, None),
         ({"p.grl": a + b + cc.replace("ARG", "Some(x)") + main}, "S06"),
     ])
+    # Instances whose type arguments double at each level are refused by the instantiation budget
+    # before they are spelled out, the same way cold and warm.
+    levels = "\n".join(f"fn f{i}<T>(x: u64) -> u64 {{ return f{i + 1}<(T, T)>(x) + f{i + 1}<T>(x + 1); }}" for i in range(24))
+    history(c, "budget", [({"p.grl": levels + "\nfn f24<T>(x: u64) -> u64 { return x; }\nfn main() { println(f0<u8>(1)); }\n"},
+                           "E6210: work budget exceeded: generic instantiation of `f14<..>` needs more than 65536 steps")])
 
 
 def S07(c):
@@ -697,6 +702,11 @@ def S22(c):
     ]:
         src = "fn f(x:bool,ok:bool)->u64{match x{" + arms + "}} fn main(){}"
         c.check(arms, src, error, control=error != "S22")
+    # Coverage is never assumed on exhaustion: a match past the work budget is refused, identically
+    # whole, modular and through warm stores.
+    arms = ", ".join(f"{2 * i} => {i}" for i in range(4000))
+    history(c, "budget", [({"p.grl": "fn pick(x: u64) -> u64 {\n    match x { " + arms + ", _ => 0 }\n}\nfn main() { println(pick(4)); }\n"},
+                           "E6210: work budget exceeded: match exhaustiveness of `pick` needs more than 16777216 steps")])
 
 
 def S23(c):

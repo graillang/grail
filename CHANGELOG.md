@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Analysis work budgets:** loan liveness, match exhaustiveness, range proofs, effect analysis, generic instantiation and compile-time evaluation each count work in steps against a fixed budget per function. A function over its budget is refused with E6210, which names the analysis and the function and says how to split it. The verdict is the same on every machine, cold or warm, with any number of workers. Compile-time evaluation now has a budget per constant instead of one per compiler process. Straight-line code and runs of branches no longer make liveness quadratic or cubic, and instantiating with doubling type arguments no longer takes exponential time. `GRAIL_ANALYSIS_STEPS=<dir>` reports each analysis's largest spend. See [analysis budgets](docs/design/analysis-budgets.md).
+
 - **Release builds:** a function's check failures share one failure block per runtime callee, so small functions with several checks cost the inliner less (`bench/hashmap.grl` −5% instructions). Failure reports still name the check that failed. [Numbers](docs/design/performance-1.0.md).
 
 - **Faster warm checks:** after a private edit in a 25-module program, `grail check` does about half the work it did before, and a cold check about 16% less. Templates that pass their type parameters to other templates are now cached like other template checks. Adding a private function no longer re-checks every function in its module. Cache keys are hashed with the store's fast hash. `tools/warm-check-perf.mjs` gates these costs by instruction count. [Measurements](docs/design/edit-receipts.md#measured-warm-checks-after-a-private-edit).

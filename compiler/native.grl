@@ -554,6 +554,18 @@ struct IModule {
 // Declared before `C` because the typed-IR fact walker (docs/design/refinements.md) keeps a list of
 // them in the per-compile state: a fact is a comparison, a divisibility or a float class over named
 // terms.
+// One remembered liveness answer (lv_live): for holder `name` (born at `lo`, scoped to `scope`),
+// every query from `from` through `to` answers `r`.
+struct LvMemo {
+    name: u8[],
+    lo: u64,
+    scope: u64,
+    kill: bool,
+    from: u64,
+    to: u64,
+    r: u64,
+    file: u64
+}
 struct Atom {
     // 0 `<`, 1 `<=`, 2 `==`, 3 `%`, 4 `finite`, 5 `nan`.
     rel: u64,
@@ -1434,6 +1446,17 @@ struct C {
     // names its task's entry through them (fx_task_entry).
     fnval_sym: u8[],
     fnval_slot: u64,
+    // ty_tree's memo, by type id: the tree size plus nothing (0 is unknown).
+    ty_tree_memo: u64[],
+    lv_memo: LvMemo[],
+    // Analysis work budgets: this body's spend per analysis, its name and site, and the peaks.
+    ab_spent: u64[],
+    ab_name: u8[],
+    ab_file: u64,
+    ab_pos: u64,
+    ab_spec: u64,
+    ab_peak: u64[],
+    ab_peak_name: u8[][],
     // Nonzero while a compound assignment's synthesized store compiles: its tokens lie past the
     // source, so no local's last use may be judged from them.
     synth_store: u64,
@@ -1644,8 +1667,7 @@ struct C {
     // The expansions this file's declarations asked for in the pass being parsed (dr_parse_tail).
     dr_tail: u8[],
     dr_trace: u64,
-    // Edge-sensitive holder liveness (lv_table): the cached block table of the body being checked,
-    // and the position the last unresolved query gave up at (diagnosed by lv_note).
+    // Edge-sensitive holder liveness (lv_table): the cached block table of the body being checked.
     lv_file: u64,
     lv_toks: u64,
     lv_lo: u64,
@@ -1654,8 +1676,10 @@ struct C {
     lv_next: u64[],
     lv_enc: u64[],
     lv_opens: u64[],
+    // lv_walk's visited marks over the table's range, by query generation.
+    lv_seen: u64[],
+    lv_gen: u64,
     lv_stop: u64,
-    lv_unresolved: u64,
     lv_paths_only: u64,
     // Check removals the optimiser proposed and the validator accepted, by kind (vd_count).
     vd_proposed: u64[],
@@ -8458,14 +8482,13 @@ fn implicit_use<a>(c: &a mut C, ty: u64) -> bool {
 // (the other arm of an `if`, the arms of a `match` after the taken one, the code after a `return`)
 // do not count, which is the difference from the textual last use. Releasing a loan early only
 // costs precision: every later use of a holder is still checked against its loan. The answer is
-// 0 (dead), 1 (live) or 2 (unresolved: the work limit ran out; callers treat it as live).
+// 0 (dead) or 1 (live); a body whose queries outrun the liveness budget is refused (ab_*).
 const LV_PLAIN: u64 = 1;
 const LV_OPAQUE: u64 = 2;
 const LV_BRANCH: u64 = 3;
 const LV_LOOP: u64 = 4;
 const LV_MATCH: u64 = 5;
 const LV_ARM: u64 = 6;
-const LV_BUDGET: u64 = 20000;
 // The token index after an `if` chain whose branch block closes just before `after`.
 fn lv_chain_end<a>(c: &a mut C, after: u64) -> u64 {
     mut k := after;
@@ -8494,6 +8517,7 @@ fn lv_table<a>(c: &a mut C, lo: u64, hi: u64) {
     if (c.lv_file == c.file + 1) && (c.lv_toks == c.toks.len()) && (c.lv_lo <= lo) && (hi <= c.lv_hi) {
         return;
     }
+    ab_charge(&mut c, AB_LIVENESS, hi - lo);
     c.lv_file = c.file + 1;
     c.lv_toks = c.toks.len();
     c.lv_lo = lo;
@@ -8576,6 +8600,7 @@ fn lv_table<a>(c: &a mut C, lo: u64, hi: u64) {
     c.lv_next = next;
     c.lv_enc = enc;
     c.lv_opens = opens;
+    c.lv_seen = u64[0; hi - lo];
     c.lv_defers = defers;
     return;
 }
@@ -8632,7 +8657,47 @@ fn lv_statement_uses<a, b, d>(c: &a mut C, i: u64, name: &b [u8], budget: &d mut
     c.lv_stop = j;
     return false;
 }
+// The walk counts its steps against the body's liveness budget (ab_*): one per token, per block
+// it reconsiders and per table entry it builds. A body whose queries need more is refused.
+// A walk's first stretch, from `from` up to the first token that is not plain (a brace, a
+// `return`, `break` or `continue`, or the use that decided it), is the same walk from any point
+// inside it: a later query from there has the same answer. expire_locals asks again at every
+// statement, so in straight-line code this keeps each holder's queries linear, not quadratic.
 fn lv_live<a, b>(c: &a mut C, name: &b [u8], from: u64, scope_end: u64, lo: u64, kill_ok: bool) -> u64 {
+    file := c.file + 1;
+    ab_charge(&mut c, AB_LIVENESS, c.lv_memo.len() + 1);
+    for m in c.lv_memo.len() {
+        e := &c.lv_memo[m];
+        if (e.file == file) && (e.lo == lo) && (e.scope == scope_end) && (e.kill == kill_ok) && (e.from <= from) && (from <= e.to) && same(e.name, name) {
+            return e.r;
+        }
+    }
+    mut budget := ab_left(&mut c, AB_LIVENESS);
+    start := budget;
+    mut seg := NO_TYPE;
+    r := lv_walk(&mut c, name, from, scope_end, lo, kill_ok, &mut budget, &mut seg);
+    ab_charge(&mut c, AB_LIVENESS, start - budget);
+    if (r == 2) || (budget == 0) {
+        ab_refuse(&mut c, AB_LIVENESS);
+    }
+    if seg != NO_TYPE {
+        entry := LvMemo { name: copy_bytes(name), lo: lo, scope: scope_end, kill: kill_ok, from: from, to: seg, r: r, file: file };
+        mut slot := c.lv_memo.len();
+        for m in c.lv_memo.len() {
+            e := &c.lv_memo[m];
+            if (e.file == file) && (e.lo == lo) && (e.scope == scope_end) && (e.kill == kill_ok) && same(e.name, name) {
+                slot = m;
+            }
+        }
+        if slot == c.lv_memo.len() {
+            c.lv_memo.push(entry);
+        } else {
+            c.lv_memo[slot] = entry;
+        }
+    }
+    return r;
+}
+fn lv_walk<a, b, d, e>(c: &a mut C, name: &b [u8], from: u64, scope_end: u64, lo: u64, kill_ok: bool, budget: &d mut u64, seg: &e mut u64) -> u64 {
     if (lo > from) || (scope_end <= from) || (scope_end > c.toks.len()) || (c.brace_match.len() < c.toks.len()) {
         return 1;
     }
@@ -8642,21 +8707,31 @@ fn lv_live<a, b>(c: &a mut C, name: &b [u8], from: u64, scope_end: u64, lo: u64,
             return 1;
         }
     }
-    mut budget := LV_BUDGET;
+    // Positions this walk has started from, stamped with its generation: one step to test each.
+    c.lv_gen = c.lv_gen + 1;
+    gen := c.lv_gen;
     mut work := u64[from];
-    mut seen := u64[];
+    mut first := true;
     while let Some(start) = work.pop() {
-        mut again := false;
-        for s in seen.len() {
-            if seen[s] == start { again = true; }
+        if budget.* == 0 { return 2; }
+        budget.* -= 1;
+        if (c.lv_lo <= start) && (start < c.lv_hi) {
+            if c.lv_seen[start - c.lv_lo] == gen { continue; }
+            c.lv_seen[start - c.lv_lo] = gen;
         }
-        if again { continue; }
-        seen.push(start);
+        mut straight := first;
+        first = false;
         mut j := start;
         while (j < scope_end) && (kind_at(&mut c, j) != 0) {
-            if budget == 0 { return 2; }
-            budget -= 1;
+            if budget.* == 0 { return 2; }
+            budget.* -= 1;
             k := kind_at(&mut c, j);
+            if straight {
+                seg.* = j;
+                if (k == 123) || (k == 125) {
+                    straight = false;
+                }
+            }
             if k == 125 {
                 if (j < c.lv_lo) || (j >= c.lv_hi) || (c.lv_opens[j - c.lv_lo] == 0) { return 1; }
                 open := c.lv_opens[j - c.lv_lo] - 1;
@@ -8712,8 +8787,8 @@ fn lv_live<a, b>(c: &a mut C, name: &b [u8], from: u64, scope_end: u64, lo: u64,
                 }
                 // A closure, `defer` or literal: what it mentions counts as used here.
                 for t in (j + 1)..close {
-                    if budget == 0 { return 2; }
-                    budget -= 1;
+                    if budget.* == 0 { return 2; }
+                    budget.* -= 1;
                     if lv_use(&mut c, t, name) { return 1; }
                 }
                 j = close + 1;
@@ -8724,7 +8799,11 @@ fn lv_live<a, b>(c: &a mut C, name: &b [u8], from: u64, scope_end: u64, lo: u64,
                 // Only a transfer that is a statement ends the path: `x ?? return e` is conditional.
                 at_start := (pk == 59) || (pk == 123) || (pk == 125) || (pk == 257);
                 if at_start && (is_at(&mut c, j, "return") || is_at(&mut c, j, "break") || is_at(&mut c, j, "continue")) {
-                    if lv_statement_uses(&mut c, j + 1, name, &mut budget) { return 1; }
+                    straight = false;
+                    if lv_statement_uses(&mut c, j + 1, name, &mut budget) {
+                        if budget.* == 0 { return 2; }
+                        return 1;
+                    }
                     if !is_at(&mut c, j, "return") {
                         // Every enclosing loop: its head for `continue`, its exit for `break` (a label
                         // can name an outer one; following all of them only adds paths).
@@ -8749,7 +8828,10 @@ fn lv_live<a, b>(c: &a mut C, name: &b [u8], from: u64, scope_end: u64, lo: u64,
                     starts := (prev == 59) || (prev == 123) || (prev == 125);
                     if kill_ok && starts && (kind_at(&mut c, j + 1) == 61) {
                         // A whole overwrite reads its right side first, then ends the old value.
-                        if lv_statement_uses(&mut c, j + 2, name, &mut budget) { return 1; }
+                        if lv_statement_uses(&mut c, j + 2, name, &mut budget) {
+                            if budget.* == 0 { return 2; }
+                            return 1;
+                        }
                         break;
                     }
                     return 1;
@@ -8761,14 +8843,6 @@ fn lv_live<a, b>(c: &a mut C, name: &b [u8], from: u64, scope_end: u64, lo: u64,
         }
     }
     return 0;
-}
-// A loan the path analysis could not decide within its budget stays live; say so where that
-// refusal is reported.
-fn lv_note<a>(c: &a mut C) {
-    if c.lv_unresolved != 0 {
-        diag_help(&mut c, "the loan analysis reached its work limit here and kept the borrow live");
-    }
-    return;
 }
 // An index assignment compiles its right side before its place (`s.v[i] = if .. { .. }`), so the
 // bindings the place names are used at the store, after the right side's blocks end: textually
@@ -8804,7 +8878,6 @@ fn expire_locals<a>(c: &a mut C) {
     if (c.raw != 0) || (c.synth_store != 0) {
         return;
     }
-    c.lv_unresolved = 0;
     for i in c.locals.len() {
         if pinned_local(&c, c.locals[i].id) {
             continue;
@@ -8846,8 +8919,6 @@ fn expire_locals<a>(c: &a mut C) {
                 live := lv_live(&mut c, name, c.pos, scope, born, !implicit_use(&mut c, ty));
                 if live == 0 {
                     path_dead = true;
-                } else if live == 2 {
-                    c.lv_unresolved = c.pos + 1;
                 }
             }
             if path_dead {
@@ -9448,13 +9519,15 @@ fn lv_write_like<a>(c: &a mut C, t: u64) -> bool {
 // tokens of the loop with lv_live; anything this cannot name (a reborrow, a holder behind a
 // reference, a temporary that survives) keeps the old refusal.
 fn lv_backedge_ok<a, b>(c: &a mut C, entry: &b ownership::State) -> bool {
-    c.lv_unresolved = 0;
     if (c.loop_end == 0) || (c.lv_no_replay != 0) || ((entry.live_ok == 0) && (entry.is_snap != 0)) {
         return false;
     }
     before := lv_ids(&entry);
     now := lv_ids(&c.check);
     bonds_sync(&mut c);
+    // The comparisons below, bounded up front: loans against loans and bonds against bonds.
+    nb := c.bonds.len();
+    ab_charge(&mut c, AB_LIVENESS, (before.len() + now.len()) * (before.len() + now.len() + nb * (nb + 1)));
     for b in before.len() {
         id := before[b];
         mut still := false;
@@ -9523,6 +9596,7 @@ fn lv_backedge_ok<a, b>(c: &a mut C, entry: &b ownership::State) -> bool {
             continue;
         }
         sname := c.locals[src].name.copy();
+        ab_charge(&mut c, AB_LIVENESS, (c.loop_end - c.loop_start) * (holders.len() + 1));
         for t in c.loop_start..c.loop_end {
             if !lv_use(&mut c, t, sname) || (kind_at(&mut c, t) != 1) {
                 continue;
@@ -9541,8 +9615,7 @@ fn lv_backedge_ok<a, b>(c: &a mut C, entry: &b ownership::State) -> bool {
                 }
                 live := lv_live(&mut c, hname, t, scope, born, !implicit_use(&mut c, hty));
                 if live != 0 {
-                    if live == 2 { c.lv_unresolved = t + 1; }
-                                       return false;
+                    return false;
                 }
             }
         }
@@ -9910,7 +9983,6 @@ fn observe<a>(c: &a mut C, slot: u64) {
                     if loan_live(&mut c, loan) != 0 {
                         checked = 1;
                         if ownership::use_loan_read(&c.check, loan) != 0 {
-                            lv_note(&mut c);
                             fail(&mut c, "reference is suspended or expired");
                         }
                     }
@@ -9933,8 +10005,7 @@ fn observe<a>(c: &a mut C, slot: u64) {
                         if loan_live(&mut c, loan) != 0 {
                             checked = 1;
                             if ownership::use_loan_read(&c.check, loan) != 0 {
-                                lv_note(&mut c);
-                            fail(&mut c, "reference is suspended or expired");
+                                fail(&mut c, "reference is suspended or expired");
                             }
                         }
                     }
@@ -13119,7 +13190,7 @@ fn pv_nw<a, b>(c: &a mut C, facts: &a Atom[], t: &b [u8], o: i64) -> bool {
     if o < 0 {
         mut low := u8[];
         decimal(&mut low, (0 - o).u64());
-        return pv_implies(&facts, 1, low, t, 0);
+        return pv_implies_c(&mut c, &facts, 1, low, t, 0);
     }
     for i in facts.len() {
         if 2 < facts[i].rel {
@@ -13142,7 +13213,7 @@ fn pv_nw<a, b>(c: &a mut C, facts: &a Atom[], t: &b [u8], o: i64) -> bool {
             if pv_digits(y) {
                 room = 0;
             }
-            if pv_implies(&facts, 1, t, y, room) {
+            if pv_implies_c(&mut c, &facts, 1, t, y, room) {
                 return true;
             }
         }
@@ -13419,7 +13490,8 @@ fn pv_resolve<a>(facts: &a Atom[], t: &a [u8]) -> u8[] {
 // Whether `a REL b + k` follows from the facts: `%` divisibility, a float class, or the difference
 // graph closed over the comparisons. Atoms are statements over the integers, with any `k`: a
 // constant reached `k` only where its addition was shown not to wrap (pv_settle, pv_oblige_side).
-fn pv_implies<a>(facts: &a Atom[], rel: u64, a: &a [u8], b: &a [u8], k: i64) -> bool {
+fn pv_implies<a, d>(facts: &a Atom[], rel: u64, a: &a [u8], b: &a [u8], k: i64, steps: &d mut u64) -> bool {
+    steps.* += facts.len() + 1;
     if rel == 4 {
         for i in facts.len() {
             if (facts[i].rel == 4) && same(facts[i].a, a) {
@@ -13488,6 +13560,8 @@ fn pv_implies<a>(facts: &a Atom[], rel: u64, a: &a [u8], b: &a [u8], k: i64) -> 
         }
     }
     n := terms.len();
+    // The closure below is cubic in the terms, and finding each fact's terms scans them.
+    steps.* += n * n * n + n * n + facts.len() * (n + 1);
     mut d := i64[];
     for i in n * n {
         d.push(pv_inf());
@@ -13578,12 +13652,26 @@ fn pv_implies<a>(facts: &a Atom[], rel: u64, a: &a [u8], b: &a [u8], k: i64) -> 
 }
 // Whether an obligation's atom follows from the facts, with a side the facts equate with a literal
 // read as that literal.
-fn pv_holds<a>(facts: &a Atom[], rel: u64, a: &a [u8], b: &a [u8], k: i64) -> bool {
+fn pv_holds<a, d>(facts: &a Atom[], rel: u64, a: &a [u8], b: &a [u8], k: i64, steps: &d mut u64) -> bool {
     if (rel == 3) || (rel == 4) {
+        steps.* += facts.len();
         r := pv_resolve(&facts, a);
-        return pv_implies(&facts, rel, r, b, k);
+        return pv_implies(&facts, rel, r, b, k, &mut steps);
     }
-    return pv_implies(&facts, rel, a, b, k);
+    return pv_implies(&facts, rel, a, b, k, &mut steps);
+}
+// The prover's queries, charged to the body's proof budget (ab_*).
+fn pv_implies_c<a, b, d, e>(c: &a mut C, facts: &b Atom[], rel: u64, x: &d [u8], y: &e [u8], k: i64) -> bool {
+    mut steps := 0;
+    r := pv_implies(&facts, rel, x, y, k, &mut steps);
+    ab_charge(&mut c, AB_PROOF, steps);
+    return r;
+}
+fn pv_holds_c<a, b, d, e>(c: &a mut C, facts: &b Atom[], rel: u64, x: &d [u8], y: &e [u8], k: i64) -> bool {
+    mut steps := 0;
+    r := pv_holds(&facts, rel, x, y, k, &mut steps);
+    ab_charge(&mut c, AB_PROOF, steps);
+    return r;
 }
 // The offset the argument bound to parameter `t` carries; a `t.len` or a name that is no parameter
 // carries none.
@@ -14163,10 +14251,10 @@ fn pv_spec_check<a>(c: &a mut C, brace: u64) {
     // compiled again under the others; the dropped list only grows, so this ends.
     mut any := false;
     for i in c.pv_spec_cands.len() {
-        x := &c.pv_spec_cands[i];
-        if !pv_holds(&facts, x.rel, x.a, x.b, x.k) {
+        x := copy_atom_value(&c.pv_spec_cands[i]);
+        if !pv_holds_c(&mut c, &facts, x.rel, x.a, x.b, x.k) {
             c.pv_spec_failed.push(brace);
-            c.pv_spec_dropped.push(copy_atom_value(&x));
+            c.pv_spec_dropped.push(x);
             any = true;
         }
     }
@@ -14270,7 +14358,7 @@ fn pv_loop_kill_spec<a>(c: &a mut C, open: u64, end: u64) {
     mut cands := Atom[];
     for i in before.len() {
         x := &before[i];
-        if (x.rel > 2) || pv_holds(&after, x.rel, x.a, x.b, x.k) {
+        if (x.rel > 2) || pv_holds_c(&mut c, &after, x.rel, x.a, x.b, x.k) {
             continue;
         }
         // A fact this loop's body broke on an earlier attempt is not kept again.
@@ -14475,6 +14563,9 @@ fn pv_ir_statement<a>(c: &a mut C, lo: u64, hi: u64) {
     if lo >= hi {
         return;
     }
+    // Each statement may kill or settle every fact the body holds.
+    facts := c.pv_facts.len();
+    ab_charge(&mut c, AB_PROOF, facts + hi - lo);
     k := kind_at(&mut c, lo);
     if k == 123 {
         return;
@@ -14974,12 +15065,12 @@ fn pv_proved<a, b>(c: &a mut C, pred: Pred, names: &a u8[][], terms: &a u8[][], 
             ok = (x.len() != 0) && (y.len() != 0) && (bad == 0);
         }
         if ok {
-            ok = pv_holds(&facts, rel, x, y, k);
+            ok = pv_holds_c(&mut c, &facts, rel, x, y, k);
         }
         if ok {
             c.vd_at = pos;
             real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
-            vok := (vbad == 0) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, pos, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
+            vok := (vbad == 0) && vd_fits(&mut c) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, pos, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
             ok = vd_count(&mut c, 4, vok);
         }
         if !ok {
@@ -15071,7 +15162,7 @@ fn pv_arith_spans<a>(c: &a mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64
         // The facts must hold where the operation starts, before its own operands (a compound
         // assignment's target is one) are written.
         c.vd_at = llo;
-        vok := validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0);
+        vok := vd_fits(&mut c) && validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0);
         c.pv_arith_ok = vd_count(&mut c, 2, vok).u64();
     }
     return;
@@ -15134,7 +15225,7 @@ fn pv_arith_claim<a>(c: &a mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64
     pv_ir_read(&mut c, &mut facts);
     mut ok := false;
     if k == 45 {
-        ok = pv_holds(&facts, 1, right, left, 0);
+        ok = pv_holds_c(&mut c, &facts, 1, right, left, 0);
     } else {
         if pv_digits(right) && !pv_digits(left) {
             ok = pv_nw(&mut c, &facts, left, pv_number(right));
@@ -15282,12 +15373,12 @@ fn pv_call_proved<a>(c: &a mut C, f: u64, count: u64, spans: &a u64[], at: u64, 
                     // One term on both sides: `t < t + k` is a statement about `k` alone.
                     ok = ((rel == 0) && (k >= 1)) || ((rel == 1) && (k >= 0)) || ((rel == 2) && (k == 0));
                 } else {
-                    ok = pv_holds(&facts, rel, x, y, k);
+                    ok = pv_holds_c(&mut c, &facts, rel, x, y, k);
                 }
                 if ok {
                     c.vd_at = at;
                     real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
-                    vok := (vbad == 0) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, at, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
+                    vok := (vbad == 0) && vd_fits(&mut c) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, at, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
                     ok = vd_count(&mut c, 4, vok);
                 }
             }
@@ -28214,6 +28305,15 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fnval_hint: NO_TYPE,
         fnval_sym: u8[],
         fnval_slot: 0,
+        ty_tree_memo: u64[],
+        lv_memo: LvMemo[],
+        ab_spent: u64[0; 7],
+        ab_name: u8[],
+        ab_file: 0,
+        ab_pos: 0,
+        ab_spec: 0,
+        ab_peak: u64[0; 7],
+        ab_peak_name: u8[][u8[], u8[], u8[], u8[], u8[], u8[], u8[]],
         synth_store: 0,
         fx_pending_panic: s.fx_pending_panic,
         fx_pending_block: s.fx_pending_block,
@@ -28349,8 +28449,9 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         lv_next: u64[],
         lv_enc: u64[],
         lv_opens: u64[],
+        lv_seen: u64[],
+        lv_gen: 0,
         lv_stop: 0,
-        lv_unresolved: 0,
         lv_paths_only: 0,
         vd_proposed: u64[],
         vd_accepted: u64[],
@@ -29100,6 +29201,7 @@ fn par_worker_finish<a>(c: &a mut C) {
     }
     c.par_buf.append(tail);
     fn_note_used(&mut c);
+    ab_report(&mut c);
     host::write_fd(c.par_wfd, c.par_buf);
     host::close(c.par_wfd);
     host::exit(0);
@@ -30508,6 +30610,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     block(&mut c);
     c.pv_spec_ok = 0;
     pv_end(&mut c);
+    ab_end(&mut c);
     if unsafe_fn != 0 {
         c.unsafe_depth = depth;
     }
@@ -33125,9 +33228,9 @@ fn ct_operand<a>(c: &a mut C) -> CVal {
             return ct_distinct_construct(&mut c, dd - 1);
         }
         if ct_call_ahead(&mut c) {
-            c.ct.active += 1;
+            ct_open(&mut c);
             result := ct_call(&mut c);
-            c.ct.active -= 1;
+            ct_close(&mut c);
             if (c.ct.active == 0) && !integer(&mut c, result.ty) && !is_bool(&mut c, result.ty) && !is_float(&mut c, result.ty) {
                 fail(&mut c, "bind a string or a table with NAME := f();");
             }
@@ -33825,7 +33928,13 @@ fn resolve_pending<a>(c: &a mut C, i: u64) {
     c.constants[i].value = 0;
     root := ct_root(&mut c, n);
     c.ct.roots.push(root);
+    // A constant first read inside another evaluation is still its own root: its cost is the same
+    // whether it is evaluated there, alone, or in the module that defines it.
+    outer_fuel := c.ct.fuel;
+    outer_active := c.ct.active.replace(0);
     r := ct_freeze(&mut c, NO_TYPE);
+    c.ct.active = outer_active;
+    c.ct.fuel = outer_fuel;
     c.ct.roots.pop() ?? panic("c.ct.roots is not empty");
     ct_leave(&mut c, saved);
     if static_structured(&mut c, r.ty) {
@@ -33910,11 +34019,41 @@ fn ct_machine() -> CtMachine {
 fn ct_refuse<a>(c: &a mut C) {
     fail(&mut c, "constant cannot be evaluated within the checked subset");
 }
+// Each evaluation root (a constant, a `@f()` in a body) has the compile-time budget to itself, so
+// what it may do does not depend on what else this process evaluated first.
 fn ct_charge<a>(c: &a mut C, n: u64) {
     if c.ct.fuel < n {
-        ct_refuse(&mut c);
+        mut who := ab_body_name(&mut c);
+        if c.ct.roots.len() != 0 {
+            who = copy_bytes("`");
+            push_bytes(&mut who, c.ct.roots[c.ct.roots.len() - 1]);
+            who.push(96);
+        }
+        ab_refuse_named(&mut c, AB_COMPTIME, who);
     }
     c.ct.fuel -= n;
+}
+fn ct_open<a>(c: &a mut C) {
+    if c.ct.active == 0 {
+        c.ct.fuel = ab_limit(AB_COMPTIME);
+    }
+    c.ct.active += 1;
+    return;
+}
+fn ct_close<a>(c: &a mut C) {
+    c.ct.active -= 1;
+    if c.ct.active == 0 {
+        used := ab_limit(AB_COMPTIME) - c.ct.fuel;
+        if c.ab_peak[AB_COMPTIME] < used {
+            c.ab_peak[AB_COMPTIME] = used;
+            mut who := c.ab_name.copy();
+            if c.ct.roots.len() != 0 {
+                who = c.ct.roots[c.ct.roots.len() - 1].copy();
+            }
+            c.ab_peak_name[AB_COMPTIME] = who;
+        }
+    }
+    return;
 }
 fn ct_root<a, b>(c: &a mut C, name: &b [u8]) -> u8[] {
     mut id := module_copy(&mut c);
@@ -34618,9 +34757,9 @@ fn ct_read_data<a>(c: &a mut C, ty: u64, word: u64, bytes: u8[]) -> CVal {
     return ct_object(&mut c, ty, data);
 }
 fn ct_freeze<a>(c: &a mut C, want: u64) -> CTRes {
-    c.ct.active += 1;
+    ct_open(&mut c);
     v := ct_typed(&mut c, ct_expr(&mut c, 0), want);
-    c.ct.active -= 1;
+    ct_close(&mut c);
     ty := v.ty;
     mut word := v.value;
     mut bytes := u8[];
@@ -39348,7 +39487,230 @@ fn fx_instance_name<a, b>(c: &a mut C, name: &b [u8], spec: u64) -> u8[] {
 // A body starts being recorded: one record per *emitted* body, so a generic's instances are judged
 // apart. A specialisation inherits the template's claim - that is the obligation - and its own body
 // is what proves or refuses it.
+// ---- Analysis work budgets (docs/design/analysis-budgets.md) ----
+// Every analysis whose work can grow faster than the code it reads counts its steps against a
+// fixed budget for the body it is checking: never time, never anything a machine, a cache or a
+// worker count can change. A body that needs more is refused with E6210, which names the
+// analysis, the body and how to split it. The validator of check removals only decides whether an
+// optimisation is kept, so it stops at its budget and keeps the check instead.
+const AB_LIVENESS: u64 = 0;
+const AB_COVERAGE: u64 = 1;
+const AB_PROOF: u64 = 2;
+const AB_EFFECTS: u64 = 3;
+const AB_INSTANCES: u64 = 4;
+const AB_COMPTIME: u64 = 5;
+const AB_VALIDATE: u64 = 6;
+const AB_KINDS: u64 = 7;
+fn ab_what(kind: u64) -> u8[] {
+    if kind == AB_LIVENESS { return copy_bytes("loan liveness"); }
+    if kind == AB_COVERAGE { return copy_bytes("match exhaustiveness"); }
+    if kind == AB_PROOF { return copy_bytes("range proof"); }
+    if kind == AB_EFFECTS { return copy_bytes("effect analysis"); }
+    if kind == AB_INSTANCES { return copy_bytes("generic instantiation"); }
+    if kind == AB_COMPTIME { return copy_bytes("compile-time evaluation"); }
+    return copy_bytes("check-removal validation");
+}
+// The fixed budgets, in steps of each analysis (one token, fact, interval, edge, type node or
+// interpreter operation). Chosen with headroom over the largest body in the compiler, the library
+// and the test corpus; tools/budget-test.mjs keeps that headroom and checks the refusals.
+fn ab_limit(kind: u64) -> u64 {
+    if kind == AB_EFFECTS { return 262144; }
+    if kind == AB_INSTANCES { return 65536; }
+    if kind == AB_COMPTIME { return 4194304; }
+    return 16777216;
+}
+fn ab_split(kind: u64) -> u8[] {
+    if kind == AB_LIVENESS {
+        return copy_bytes("move the code between a borrow and its last use, or a long branch, into a function of its own");
+    }
+    if kind == AB_COVERAGE {
+        return copy_bytes("split the match: match the outer shape here and the payloads in helper functions");
+    }
+    if kind == AB_PROOF {
+        return copy_bytes("move loops and their index arithmetic into smaller functions, so each proves fewer facts at once");
+    }
+    if kind == AB_EFFECTS {
+        return copy_bytes("move groups of calls into helper functions");
+    }
+    if kind == AB_INSTANCES {
+        return copy_bytes("instantiate with smaller types, or pass the growing value through `&dyn` or a non-generic core");
+    }
+    if kind == AB_COMPTIME {
+        return copy_bytes("compute less at compile time: split the computation into several constants, or do it at run time");
+    }
+    return copy_bytes("split the function");
+}
+// A new body is checked: its own budgets start full. `name` is how a diagnostic names it.
+fn ab_begin<a, b>(c: &a mut C, name: &b [u8], file: u64, pos: u64) {
+    ab_end(&mut c);
+    c.ab_name = copy_bytes(name);
+    c.lv_memo = LvMemo[];
+    c.ab_file = file;
+    c.ab_pos = pos;
+    c.ab_spec = c.current_spec;
+    return;
+}
+// The body is done: what it spent is remembered for the report, and work outside any body (module
+// constants, declarations) starts from nothing.
+fn ab_end<a>(c: &a mut C) {
+    for k in AB_KINDS {
+        if c.ab_peak[k] < c.ab_spent[k] {
+            c.ab_peak[k] = c.ab_spent[k];
+            c.ab_peak_name[k] = c.ab_name.copy();
+        }
+        c.ab_spent[k] = 0;
+    }
+    c.ab_name = u8[];
+    c.ab_spec = 0;
+    return;
+}
+// What is left of a budget, for an analysis that counts in a local and charges afterwards.
+fn ab_left<a>(c: &a mut C, kind: u64) -> u64 {
+    limit := ab_limit(kind);
+    if limit <= c.ab_spent[kind] {
+        return 0;
+    }
+    return limit - c.ab_spent[kind];
+}
+fn ab_charge<a>(c: &a mut C, kind: u64, n: u64) {
+    spent := c.ab_spent[kind] + n;
+    c.ab_spent[kind] = spent;
+    if ab_limit(kind) < spent {
+        ab_refuse(&mut c, kind);
+    }
+    return;
+}
+// Whether `n` more steps would overrun the budget: an analysis that can fall back soundly (the
+// validator) asks before it starts.
+fn ab_fits<a>(c: &a mut C, kind: u64, n: u64) -> bool {
+    return c.ab_spent[kind] + n <= ab_limit(kind);
+}
+fn ab_body_name<a>(c: &a mut C) -> u8[] {
+    if c.ab_name.len() == 0 {
+        return copy_bytes("module-level code");
+    }
+    mut out := copy_bytes("`");
+    if c.ab_spec != 0 {
+        spec := c.ab_spec - 1;
+        template := c.specs[spec].template;
+        source := c.funcs[template].name.copy();
+        // An instance whose type arguments are large is named by its template: spelling the
+        // arguments out is the very cost the budget refuses.
+        args := copy_numbers(&c.specs[spec].args);
+        mut size := 0;
+        for i in args.len() {
+            size = ab_sat(size + ty_tree(&mut c, args[i]));
+        }
+        if size <= 64 {
+            push_bytes(&mut out, fx_instance_name(&mut c, source, spec));
+        } else {
+            push_bytes(&mut out, source);
+            push_bytes(&mut out, "<..>");
+        }
+    } else {
+        push_bytes(&mut out, c.ab_name);
+    }
+    out.push(96);
+    return out;
+}
+fn ab_refuse<a>(c: &a mut C, kind: u64) {
+    ab_refuse_named(&mut c, kind, ab_body_name(&mut c));
+}
+fn ab_refuse_named<a, b>(c: &a mut C, kind: u64, who: &b [u8]) {
+    ab_refuse_full(&mut c, kind, who, ab_limit(kind), "steps");
+}
+fn ab_refuse_full<a, b, d>(c: &a mut C, kind: u64, who: &b [u8], limit: u64, unit: &d [u8]) {
+    mut msg := copy_bytes("work budget exceeded: ");
+    push_bytes(&mut msg, ab_what(kind));
+    push_bytes(&mut msg, " of ");
+    push_bytes(&mut msg, who);
+    push_bytes(&mut msg, " needs more than ");
+    decimal(&mut msg, limit);
+    push_bytes(&mut msg, " ");
+    push_bytes(&mut msg, unit);
+    mut help := copy_bytes("the budget is fixed per function and the same on every machine; ");
+    push_bytes(&mut help, ab_split(kind));
+    diag_help(&mut c, help);
+    if (c.ab_name.len() != 0) && (c.ab_file == c.file) && (kind != AB_COMPTIME) {
+        c.pos = c.ab_pos;
+    }
+    fail(&mut c, msg);
+}
+// The validator rereads the body around each claim, so a claim costs the body's tokens. Past the
+// budget it is not consulted: the check stays, and the program means what it did.
+fn vd_fits<a>(c: &a mut C) -> bool {
+    mut cost := 1;
+    if c.body_lo < c.body_hi {
+        cost = c.body_hi - c.body_lo + 1;
+    }
+    if !ab_fits(&mut c, AB_VALIDATE, cost) {
+        return false;
+    }
+    c.ab_spent[AB_VALIDATE] = c.ab_spent[AB_VALIDATE] + cost;
+    return true;
+}
+// The size of `ty` written out as a tree: what walking it costs (canonical_type, keys, names).
+// Memoized per interned type and saturating, so measuring a type that doubles at every level
+// costs one step per distinct node.
+fn ty_tree<a>(c: &a mut C, ty: u64) -> u64 {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return 1;
+    }
+    while c.ty_tree_memo.len() <= ty {
+        c.ty_tree_memo.push(0);
+    }
+    if c.ty_tree_memo[ty] != 0 {
+        return c.ty_tree_memo[ty];
+    }
+    k := ty_kind(&mut c, ty);
+    mut n := 1;
+    if (k == 10) || type_payload(k) {
+        n = ab_sat(n + ty_tree(&mut c, ty_arg(&mut c, ty)));
+    }
+    args := type_args(&mut c, ty);
+    for i in args.len() {
+        n = ab_sat(n + ty_tree(&mut c, args[i]));
+    }
+    c.ty_tree_memo[ty] = n;
+    return n;
+}
+fn ab_sat(n: u64) -> u64 {
+    if n > 1099511627776 {
+        return 1099511627776;
+    }
+    return n;
+}
+// GRAIL_ANALYSIS_STEPS=<dir>: each process writes the largest spend of each analysis and the
+// body that spent it, for tools/budget-test.mjs to keep the budgets' headroom.
+fn ab_report<a>(c: &a mut C) {
+    ab_end(&mut c);
+    dir := host::env("GRAIL_ANALYSIS_STEPS");
+    if dir.len() == 0 {
+        return;
+    }
+    mut out := u8[];
+    for k in AB_KINDS {
+        push_bytes(&mut out, ab_what(k));
+        out.push(9);
+        decimal(&mut out, c.ab_peak[k]);
+        out.push(9);
+        decimal(&mut out, ab_limit(k));
+        out.push(9);
+        push_bytes(&mut out, c.ab_peak_name[k]);
+        out.push(10);
+    }
+    mut path := copy_bytes(dir);
+    path.push(47);
+    mut seed := out.copy();
+    decimal(&mut seed, host::now_us());
+    decimal(&mut seed, c.par_me);
+    push_bytes(&mut path, fncache::hash(seed));
+    push_bytes(&mut path, ".steps");
+    host::write_file(path, out);
+    return;
+}
 fn fx_begin<a, b, d>(c: &a mut C, sym: &b [u8], name: &d [u8], file: u64, pos: u64, no_alloc: u64, no_panic: u64, no_block: u64) {
+    ab_begin(&mut c, name, file, pos);
     // Every run records every body: its facts are the summary its interface carries. A check-only run
     // that writes no interface carries none, so it records only when it has a claim to check; one that
     // writes interfaces (a module of `grail check`) records too, or the runs after it would find no
@@ -39646,6 +40008,7 @@ fn fx_edge<a, b>(c: &a mut C, name: &b [u8], proved: u64) {
     if cur == 0 {
         return;
     }
+    ab_charge(&mut c, AB_EFFECTS, 1);
     c.fx_edge_from.push(cur - 1);
     // Effect edges must match the body labels before darwin_line prefixes bare calls.
     if (c.plat == 1) && darwin_bare(name) {
@@ -46339,13 +46702,13 @@ fn array_index_proved<a, b>(c: &a mut C, lo: u64, hi: u64, n: u64, base: &b [u8]
     }
     mut bound := u8[];
     decimal(&mut bound, n);
-    if pv_holds(&facts, 0, term, bound, 0) {
+    if pv_holds_c(&mut c, &facts, 0, term, bound, 0) {
         return true;
     }
     if base.len() != 0 {
         mut len_term := copy_bytes(base);
         push_bytes(&mut len_term, ".len");
-        return pv_holds(&facts, 0, term, len_term, 0);
+        return pv_holds_c(&mut c, &facts, 0, term, len_term, 0);
     }
     return false;
 }
@@ -47620,6 +47983,13 @@ fn specialize<a, b>(c: &a mut C, template: u64, map: &b u64[]) -> u64 {
         asked := copy_numbers(map);
         fn_reg_spec(&mut c, template, &asked);
     }
+    // Canonicalizing the arguments walks them as trees; that walk is the instance's cost, charged
+    // to the body that asks for it before it runs.
+    mut size := 0;
+    for i in map.len() {
+        size = ab_sat(size + ty_tree(&mut c, map[i]));
+    }
+    ab_charge(&mut c, AB_INSTANCES, size);
     f := &c.funcs[template];
     mut next := f.regions;
     first := f.first;
@@ -47651,7 +48021,7 @@ fn specialize<a, b>(c: &a mut C, template: u64, map: &b u64[]) -> u64 {
     }
     // A resource budget for finite expansion, separate from the definition-time cycle rule.
     if 65536 <= c.specs.len() {
-        fail(&mut c, "generic specialization expansion limit");
+        ab_refuse_full(&mut c, AB_INSTANCES, "the program", 65536, "instances");
     }
     start := c.params.len();
     for i in count {
@@ -53296,7 +53666,6 @@ fn fail_backedge<a, b>(c: &a mut C, what: &b [u8]) {
         // the body repeats, and the next iteration's accesses were not checked against it.
         push_bytes(&mut msg, ": a borrow made in the loop is still held when it repeats, and the next iteration would conflict with it");
         help = copy_bytes("end the borrow before the loop repeats, or replace the whole holder (`h = ...`) before writing what it borrowed");
-        lv_note(&mut c);
     } else if name.len() == 0 {
         push_bytes(&mut msg, ": a value the loop enters with is moved in the body, so a second iteration would use a moved value");
         help = copy_bytes("copy it (`x.copy()`), borrow it (`&x`), or move it before the loop");
@@ -59562,6 +59931,7 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
             c.tail_mode = 1;
             block(&mut c);
             pv_end(&mut c);
+            ab_end(&mut c);
             c.cur_ppreds = saved_preds;
             c.body_lo = saved_lo;
             c.body_hi = saved_hi;
@@ -60402,7 +60772,10 @@ fn pv_simd_range<a>(c: &a mut C, src: u64, idx: u64, lanes: u64) -> bool {
         return false;
     }
     push_bytes(&mut len, ".len");
-    return pv_implies(&c.pv_facts, 1, term, len, 0 - lanes.i64());
+    facts := (&mut c.pv_facts).replace(Atom[]);
+    proved := pv_implies_c(&mut c, &facts, 1, term, len, 0 - lanes.i64());
+    c.pv_facts = facts;
+    return proved;
 }
 // Parse (src, i) after the opening parenthesis. Unless the whole range is proved, check the
 // last lane once, saturating to UINT64_MAX on carry so a wrapped index always fails.
@@ -60418,7 +60791,7 @@ fn simd_elements<a>(c: &a mut C, ty: u64, write: bool) -> u64 {
     mut proved := pv_simd_range(&mut c, start, idx, lanes);
     if proved {
         c.vd_at = idx;
-        vok := validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes, c.contracts_mode == 0);
+        vok := vd_fits(&mut c) && validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes, c.contracts_mode == 0);
         proved = vd_count(&mut c, 1, vok);
     }
     // Fixed arrays carry their length in the type, even for a field of a
@@ -68145,7 +68518,7 @@ fn vd_report<a>(c: &a mut C) {
 }
 fn vd_index<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64) -> bool {
     c.vd_at = bracket;
-    vok := validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi, c.contracts_mode == 0);
+    vok := vd_fits(&mut c) && validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi, c.contracts_mode == 0);
     return vd_count(&mut c, 0, vok);
 }
 fn pv_index_ok<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
@@ -68226,7 +68599,7 @@ fn pv_index_ok<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> boo
         off = pv_number(lit);
         if sign == 45 {
             // `t - c` is the integer it looks like only where `c <= t` (NW-); otherwise it wraps.
-            if !pv_implies(&facts, 1, lit, term, 0) {
+            if !pv_implies_c(&mut c, &facts, 1, lit, term, 0) {
                 return false;
             }
             off = 0 - off;
@@ -68234,7 +68607,7 @@ fn pv_index_ok<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> boo
     }
     mut len := name.copy();
     push_bytes(&mut len, ".len");
-    if !pv_implies(&facts, 0, term, len, 0 - off) {
+    if !pv_implies_c(&mut c, &facts, 0, term, len, 0 - off) {
         return false;
     }
     return vd_index(&mut c, bracket, lo, hi);
@@ -68256,7 +68629,7 @@ fn pv_index_interval<a, b>(c: &a mut C, name: &b [u8], lo: u64, hi: u64) -> bool
     push_bytes(&mut len, ".len");
     mut lit := u8[];
     decimal(&mut lit, top.u64());
-    return pv_implies(&facts, 0, lit, len, 0);
+    return pv_implies_c(&mut c, &facts, 0, lit, len, 0);
 }
 fn index_view<a>(c: &a mut C, value: Val, access: u64) -> Val {
     old := c.pv_element.replace((access != 0).u64());
@@ -73862,6 +74235,7 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
                         jump(&mut c, "jb", body);
                     }
                 } else {
+                    ab_charge(&mut c, AB_COVERAGE, seen.len() + 1);
                     for i in seen.len() {
                         if seen[i] == value {
                             fail(&mut c, "duplicate match pattern");
@@ -73872,6 +74246,7 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
                 // A pattern every value of which an earlier unguarded arm, or this arm's earlier
                 // alternative, already matches can never be selected.
                 if !boolean {
+                    ab_charge(&mut c, AB_COVERAGE, (cover.len() + row.len() + 2) * (row.len() / 2 + 2));
                     mut prior := cover.copy();
                     mut r := 0;
                     while r < row.len() {
@@ -73918,6 +74293,7 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
         if !is(&mut c, "if") {
             mut r := 0;
             while r < row.len() {
+                ab_charge(&mut c, AB_COVERAGE, cover.len() + 2);
                 cover = keys_insert(&cover, row[r], row[r + 1]);
                 r += 2;
             }
@@ -75626,7 +76002,7 @@ fn statement_body<a>(c: &a mut C) {
                         if whole {
                             seq := tok_text(&mut c, iter_at);
                             c.vd_at = open;
-                            vok := validate::untouched(&c.toks, &c.src, seq, open, loopend);
+                            vok := vd_fits(&mut c) && validate::untouched(&c.toks, &c.src, seq, open, loopend);
                             whole = vd_count(&mut c, 3, vok) && (c.verify_facts == 0);
                         }
                     }
@@ -77444,6 +77820,7 @@ fn sp_variant<a, b>(c: &a mut C, d: u64, name: &b [u8]) -> u64 {
 }
 // Whether the patterns in `set` together match every value `q` matches.
 fn sp_covered<a, b, d>(c: &a mut C, q: &b u64[], ty: u64, set: &d u64[][]) -> bool {
+    ab_charge(&mut c, AB_COVERAGE, set.len() + q.len() + 1);
     for i in set.len() {
         if set[i][0] == 0 {
             return true;
@@ -77465,6 +77842,7 @@ fn sp_covered<a, b, d>(c: &a mut C, q: &b u64[], ty: u64, set: &d u64[][]) -> bo
         mut cover := u64[];
         for i in set.len() {
             if set[i][0] == 2 {
+                ab_charge(&mut c, AB_COVERAGE, cover.len() + 2);
                 cover = keys_insert(&cover, set[i][1], set[i][2]);
             }
         }
@@ -77499,6 +77877,7 @@ fn sp_covered<a, b, d>(c: &a mut C, q: &b u64[], ty: u64, set: &d u64[][]) -> bo
         }
         for i in set.len() {
             if set[i][0] == 2 {
+                ab_charge(&mut c, AB_COVERAGE, cover.len() + 2);
                 cover = keys_insert(&cover, set[i][1], set[i][2]);
             }
         }
@@ -77522,6 +77901,7 @@ fn sp_covered<a, b, d>(c: &a mut C, q: &b u64[], ty: u64, set: &d u64[][]) -> bo
 }
 // A pattern of `ty` no pattern in `set` matches, as source text, or empty when they cover it.
 fn sp_witness<a, b>(c: &a mut C, ty: u64, set: &b u64[][]) -> u8[] {
+    ab_charge(&mut c, AB_COVERAGE, set.len() + 1);
     any := u64[0];
     if sp_covered(&mut c, &any, ty, &set) {
         return u8[];
@@ -77542,6 +77922,7 @@ fn sp_witness<a, b>(c: &a mut C, ty: u64, set: &b u64[][]) -> u8[] {
         }
         for i in set.len() {
             if set[i][0] == 2 {
+                ab_charge(&mut c, AB_COVERAGE, cover.len() + 2);
                 cover = keys_insert(&cover, set[i][1], set[i][2]);
             }
         }
@@ -77875,6 +78256,7 @@ fn match_statement<a>(c: &a mut C) {
     if is_union(&mut c, x.ty) && (width < type_args(&mut c, x.ty).len()) {
         width = type_args(&mut c, x.ty).len();
     }
+    ab_charge(&mut c, AB_COVERAGE, width + 1);
     mut hit := u64[0; width];
     // Unguarded nested payload patterns, by variant: what each partly covers.
     mut sub_k := u64[];
@@ -85967,8 +86349,9 @@ pub fn main() -> u64 {
         lv_next: u64[],
         lv_enc: u64[],
         lv_opens: u64[],
+        lv_seen: u64[],
+        lv_gen: 0,
         lv_stop: 0,
-        lv_unresolved: 0,
         lv_paths_only: 0,
         vd_proposed: u64[],
         vd_accepted: u64[],
@@ -86417,6 +86800,15 @@ pub fn main() -> u64 {
         fnval_hint: NO_TYPE,
         fnval_sym: u8[],
         fnval_slot: 0,
+        ty_tree_memo: u64[],
+        lv_memo: LvMemo[],
+        ab_spent: u64[0; 7],
+        ab_name: u8[],
+        ab_file: 0,
+        ab_pos: 0,
+        ab_spec: 0,
+        ab_peak: u64[0; 7],
+        ab_peak_name: u8[][u8[], u8[], u8[], u8[], u8[], u8[], u8[]],
         synth_store: 0,
         fx_pending_panic: 0,
         fx_pending_block: 0,
@@ -87333,6 +87725,7 @@ pub fn main() -> u64 {
     fx_cleanup_report(&mut c);
     fx_report(&mut c);
     err_solve(&mut c);
+    ab_report(&mut c);
     if c.skip_bodies.len() != 0 {
         // Standalone `--emit-interface` still publishes the checked declarations (and manifest)
         // before rejecting body errors, so callers can be checked against those interfaces.

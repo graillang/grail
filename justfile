@@ -85,6 +85,11 @@ test-split:
 test-loan-facts:
     bun tools/loan-facts-test.mjs
 
+# Analysis work budgets: huge functions are refused with E6210 the same way cold, warm and with any
+# number of workers, and the compiler's own bodies keep their headroom (docs/design/analysis-budgets.md).
+test-budgets:
+    bun tools/budget-test.mjs
+
 # Check removal: --verify-facts and the validator accept the same removals (docs/design/check-removal.md).
 test-check-removal:
     bun tools/check-removal-test.mjs
