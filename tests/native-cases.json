@@ -10157,14 +10157,14 @@
     "name": "must-handle-generic-sink",
     "source": "error Fault { Bad }\nfn fail(f: bool) -> Fault!u64 { if f { return Fault::Bad; } return 7; }\nfn inferred(f: bool) -> !u64 { if f { return Fault::Bad; } return 8; }\nfn unit(f: bool) -> Fault!() { if f { return Fault::Bad; } return (); }\nstruct Box1 { v: Fault!u64, n: u64 }\nfn sink<T>(x: T) {}\nfn main() { sink(fail(false)); }\n",
     "reject": true,
-    "diagnostic": "a result cannot instantiate a droppable type parameter",
+    "diagnostic": "a value that must be consumed cannot instantiate a droppable type parameter",
     "note": "a generic parameter is droppable unless declared `T: any`, so the refusal is at the call (E6201)"
   },
   {
     "name": "must-handle-any-template-drops",
     "source": "error Fault { Bad }\nfn fail(f: bool) -> Fault!u64 { if f { return Fault::Bad; } return 7; }\nfn inferred(f: bool) -> !u64 { if f { return Fault::Bad; } return 8; }\nfn unit(f: bool) -> Fault!() { if f { return Fault::Bad; } return (); }\nstruct Box1 { v: Fault!u64, n: u64 }\nfn sink<T>(x: T) {}\nfn lose<T: any>(x: T) {}\nfn main() { lose(3); }\n",
     "reject": true,
-    "diagnostic": "result must be handled",
+    "diagnostic": "linear value must be consumed",
     "note": "a `T: any` body is checked as if every `T` must be consumed, whatever it is instantiated with"
   },
   {
@@ -10308,6 +10308,154 @@
     "signal": "SIGABRT",
     "stdout": "0\n1\n2\n",
     "note": "a trap inside one element's drop stops the vector's cleanup there"
+  },
+  {
+    "name": "linear-consumed",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { t := issue(1); println(redeem(t)); }\n",
+    "note": "a linear value passed to a function that takes it apart is consumed",
+    "stdout": "1\n"
+  },
+  {
+    "name": "linear-dropped",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { t := issue(1); }\n",
+    "note": "a linear binding left at the end of its scope is refused",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "linear-discarded",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { issue(1); }\n",
+    "note": "a discarded linear value is refused",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "linear-overwrite",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { mut t := issue(1); t = issue(2); println(redeem(t)); }\n",
+    "note": "assignment would drop the old linear value",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "linear-branch",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { t := issue(1); if true { println(redeem(t)); } }\n",
+    "note": "consumed on one path only",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "linear-both-branches",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn g(f: bool) -> u64 { t := issue(1); if f { return redeem(t); } return redeem(t) + 1; }\nfn main() { println(g(true)); }\n",
+    "note": "consumed on every path, including an early return",
+    "stdout": "1\n"
+  },
+  {
+    "name": "linear-record",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { p := Pair { t: issue(1), n: 2 }; }\n",
+    "note": "a record holding a linear value is linear too",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "linear-record-field-moved",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { p := Pair { t: issue(1), n: 2 }; println(redeem(p.t)); }\n",
+    "note": "moving the linear field out consumes it, and the rest of the record drops normally",
+    "stdout": "1\n"
+  },
+  {
+    "name": "linear-generic-sink",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { sink(issue(1)); }\n",
+    "note": "a droppable type parameter cannot stand for a linear type (E6201)",
+    "reject": true,
+    "diagnostic": "a value that must be consumed cannot instantiate a droppable type parameter"
+  },
+  {
+    "name": "linear-generic-any",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { println(redeem(keep(issue(1)))); }\n",
+    "note": "`T: any` admits a linear argument and checks the body keeps it",
+    "stdout": "1\n"
+  },
+  {
+    "name": "linear-vector-loop",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { v := [issue(1), issue(2)]; for t in v { println(redeem(t)); } }\n",
+    "note": "a consuming loop that runs to the end consumes every element",
+    "stdout": "1\n2\n"
+  },
+  {
+    "name": "linear-ignore",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn mk() -> Fault!Ticket { return issue(1); }\nfn main() { mk().ignore(); }\n",
+    "note": "`ignore()` never discards a linear payload",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "linear-coalesce",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn mk() -> Ticket!u64 { return 3; }\nfn main() { println(mk() ?? 0); }\n",
+    "note": "`??` would drop a linear failure",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "linear-defer",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { t := issue(1); defer println(redeem(t)); println(0); }\n",
+    "note": "a `defer` may consume a linear value at scope exit",
+    "stdout": "0\n1\n"
+  },
+  {
+    "name": "linear-option",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { o := Some(issue(1)); }\n",
+    "note": "an option of a linear value is linear",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "linear-option-match",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn main() { o := Some(issue(1)); match o { Some(t) => println(redeem(t)), None => {} } }\n",
+    "note": "taking the option apart consumes the payload",
+    "stdout": "1\n"
+  },
+  {
+    "name": "linear-question",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nfn f(e: bool) -> Fault!u64 { t := issue(1); if e { return Fault::Bad; } return redeem(t); }\nfn main() { println(f(false) ?? 0); }\n",
+    "note": "a linear value still live at an early return is refused",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "linear-drop-impl",
+    "source": "struct Ticket: linear { id: u64 }\nfn issue(n: u64) -> Ticket { return Ticket { id: n }; }\nfn redeem(t: Ticket) -> u64 { match t { Ticket { id } => { return id; } } }\nstruct Pair { t: Ticket, n: u64 }\nerror Fault { Bad }\nfn sink<T>(x: T) {}\nfn keep<T: any>(x: T) -> T { return x; }\nimpl Drop for Ticket { fn drop(&mut self) {} }\nfn main() { println(redeem(issue(1))); }\n",
+    "note": "a linear type cannot implement Drop: its drop would never run",
+    "reject": true,
+    "diagnostic": "a linear type cannot implement Drop"
+  },
+  {
+    "name": "linear-across-modules",
+    "source": "use ticket;\nfn main() {\n    t := ticket::issue(4);\n    println(ticket::redeem(t));\n}\n",
+    "modules": [
+      "tests/linear/ticket.grl"
+    ],
+    "stdout": "4\n",
+    "note": "linearity travels with the type into another module, which consumes it through the defining module's function"
+  },
+  {
+    "name": "linear-across-modules-dropped",
+    "source": "use ticket;\nfn main() {\n    t := ticket::issue(4);\n}\n",
+    "modules": [
+      "tests/linear/ticket.grl"
+    ],
+    "reject": true,
+    "diagnostic": "linear value must be consumed",
+    "note": "a client cannot drop another module's linear type either"
+  },
+  {
+    "name": "linear-across-modules-private-fields",
+    "source": "use ticket;\nfn main() {\n    t := ticket::issue(4);\n    match t { ticket::Ticket { id } => println(id) }\n}\n",
+    "modules": [
+      "tests/linear/ticket.grl"
+    ],
+    "reject": true,
+    "diagnostic": "private",
+    "note": "with private fields only the defining module can take a linear value apart"
   },
   {
     "name": "tmem-contained-then-joined",

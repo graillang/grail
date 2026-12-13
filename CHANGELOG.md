@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Linear types:** `struct T: linear { .. }` (or `enum`) values must be consumed on every normal path: passed on, returned or taken apart. Implicit drops, overwrites, `ignore()`, `??` fallbacks and droppable generic parameters are refused (E6202, E6201), and a linear type cannot implement `Drop`. [Cleanup](book/chapters/cleanup-and-boundaries.md#values-that-must-be-consumed-linear)
+
 - **Breaking: results must be handled (E6200).** A result (`E!T`, `!T`, `E!()` or a task outcome) can no longer be dropped implicitly. That covers discarded statements, unread or overwritten bindings, values still live at `return`/`?`/`break`, and results inside records, tuples, vectors, options, boxes, closures, unjoined task handles or `dyn` objects. Handle it with `?`, `??`, `match`, `expect(reason)` or a consuming loop, or discard it by name with `.ignore()`, which replaces `ignore_failure()`. A generic parameter admits a result only when declared `T: any` (E6201), and such a body is checked as if every `T` must be consumed. [Errors](book/chapters/enums-and-errors.md)
 
 - **Destruction order:** the corpus now pins Rust's order. Locals drop in reverse, interleaved with `defer`s. Fields and closure captures drop in declaration order, vectors front to back, and parameters in reverse after the body. A `?` mid-construction drops what was finished once, and a trap runs no cleanup. [Cleanup](book/chapters/cleanup-and-boundaries.md)

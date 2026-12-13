@@ -94,7 +94,7 @@ struct Decl {
     // type `emit_drops` walks, so it is a per-declaration bit rather than a scan of the impl table.
     drop: u64,
     // 1 for `@move struct` / `@move enum`: never implicitly Copy, however plain its fields are
-    // (grail-0.4.0-spec.md, 1.5).
+    // (grail-0.4.0-spec.md, 1.5). 2 for `struct T: linear`: moved, and never dropped implicitly.
     is_move: u64,
     // `enum Mode: u8 { ... }`: the integer type a C-compatible typed enum is held as (a scalar
     // holding its discriminant), or NO_TYPE for every other declaration (grail-0.4.0-spec.md, 3).
@@ -1190,7 +1190,7 @@ struct C {
     no_option: u64,
     // Set while `result.ignore()` drops its receiver: the one place a result may be dropped.
     ignoring: u64,
-    // must_handle answers by type id: 0 unknown, 1 no, 2 yes, 3 being walked.
+    // obligation answers by type id: 0 unknown, answer + 1 once known, 4 while being walked.
     must_memo: u64[],
     must_cycle: u64,
     // The first token + 1 of the expression statement whose value is being discarded, or 0.
@@ -9272,6 +9272,10 @@ fn drop_impl_registered<a>(c: &a mut C, ty: u64) {
     mut counted := 0;
     if ty_kind(&mut c, ty) == 8 {
         d := ty_arg(&mut c, ty);
+        if c.decls[d].is_move == 2 {
+            diag_help(&mut c, "consume the value with a function that takes it apart, such as a `close(self)`");
+            fail(&mut c, "a linear type cannot implement Drop: it is never dropped implicitly");
+        }
         params := c.decls[d].types;
         args := type_args(&mut c, ty);
         mut every := (args.len() == params) && (args.len() != 0);
@@ -16070,9 +16074,9 @@ fn require_droppable<a, b, d>(c: &a mut C, arguments: &b u64[], bounds: &d u64[]
         if (i < bounds.len()) && ((bounds[i] & 36) == 0) && must_handle(&mut c, arguments[i]) {
             mut help := copy_bytes("`");
             push_bytes(&mut help, source_type_name(&mut c, arguments[i]));
-            push_bytes(&mut help, "` must be handled, and the function may drop it; declare the parameter `T: any` if its body consumes every value it is given");
+            push_bytes(&mut help, "` holds a result or a linear value, and the function may drop it; declare the parameter `T: any` if its body consumes every value it is given");
             diag_help(&mut c, help);
-            fail(&mut c, "a result cannot instantiate a droppable type parameter");
+            fail(&mut c, "a value that must be consumed cannot instantiate a droppable type parameter");
         }
     }
     return;
@@ -17503,8 +17507,11 @@ fn dyn_box<a>(c: &a mut C, v: Val, expected: u64) -> Val {
     if must_handle(&mut c, concrete) {
         mut help := copy_bytes("`");
         push_bytes(&mut help, source_type_name(&mut c, concrete));
-        push_bytes(&mut help, "` holds a result, which an interface object would drop unseen: handle it before boxing the value");
+        push_bytes(&mut help, "` holds a result or a linear value, which an interface object would drop unseen: handle it before boxing the value");
         diag_help(&mut c, help);
+        if holds_linear(&mut c, concrete) {
+            fail(&mut c, "linear value must be consumed");
+        }
         fail(&mut c, "result must be handled");
     }
     // The type, or - for a value whose type cannot show a borrow it holds (a record with a closure
@@ -22085,10 +22092,21 @@ fn decl<a>(c: &a mut C, pass: u64) {
     unsafe_decl := c.pending_unsafe.replace(0);
     mut transfer := 0;
     mut share := 0;
+    // `struct File: linear { .. }`: a value that is never dropped implicitly, so every normal path
+    // must consume it - pass it on, return it, or take it apart (docs: cleanup-and-boundaries.md).
+    mut linear := 0;
+    if is(&mut c, ":") && is_at(&mut c, c.pos + 1, "linear") {
+        advance(&mut c);
+        advance(&mut c);
+        linear = 1;
+        if is_error != 0 {
+            fail(&mut c, "an error type cannot be linear: a failure may always be dropped once it is handled");
+        }
+    }
     // `enum Mode: u8 { Opaque = 0, Alpha = 1 }`: a C-compatible typed enum, held as a scalar of the
     // named integer type that is its discriminant (grail-0.4.0-spec.md, 3).
     mut repr := NO_TYPE;
-    if (is_enum != 0) && (is_error == 0) && (unsafe_decl == 0) && is(&mut c, ":") {
+    if (is_enum != 0) && (is_error == 0) && (unsafe_decl == 0) && (linear == 0) && is(&mut c, ":") {
         advance(&mut c);
         at_repr := c.pos;
         rname := ident(&mut c);
@@ -22098,7 +22116,7 @@ fn decl<a>(c: &a mut C, pass: u64) {
         }
         repr = int_type_named(&mut c, named);
     }
-    if eat(&mut c, ":") {
+    if eat(&mut c, ":") || ((linear != 0) && eat(&mut c, ",")) {
         if unsafe_decl == 0 {
             fail(&mut c, "a capability classification needs `unsafe struct`: `unsafe struct C<T>: transferable, shareable`");
         }
@@ -22141,9 +22159,13 @@ fn decl<a>(c: &a mut C, pass: u64) {
     // `@derive(...)` before this declaration: the derives belong to it, and the parameters a
     // generated implementation repeats are the ones it just read.
     derive_bits := c.derive_pending.replace(0);
-    is_move := c.move_pending.replace(0);
+    mut is_move := c.move_pending.replace(0);
     if (is_move != 0) && (is_error != 0) {
         fail(&mut c, "`@move` applies to a struct or an enum");
+    }
+    // A linear type moves (is_move 2): never copied, and never dropped implicitly.
+    if linear != 0 {
+        is_move = 2;
     }
     if derive_bits != 0 {
         c.dr_rnames = copy_names(&c.rnames);
@@ -52163,80 +52185,105 @@ fn result_value_type<a>(c: &a mut C, ty: u64) -> bool {
     }
     return same(m, ".outcome") && !same(c.decls[d].name, "Failure");
 }
-// Whether a value of `ty` holds a result: the result itself, or a record, tuple, enum, option,
-// vector, array, box, mutex or closure environment with one inside. Dropping such a value implicitly
-// would lose a failure. Answered once per type.
-fn must_handle<a>(c: &a mut C, ty: u64) -> bool {
+// What dropping a value of `ty` implicitly would lose: 0 nothing, 1 a result (the result itself, or a
+// record, tuple, enum, option, vector, array, box, mutex, task handle or closure environment with one
+// inside), 2 a linear value (with or without a result). Answered once per type.
+fn obligation<a>(c: &a mut C, ty: u64) -> u64 {
     if (c.raw != 0) || !is_type_id(ty) || (ty == 0) {
-        return false;
+        return 0;
     }
     while c.must_memo.len() <= ty {
         c.must_memo.push(0);
     }
     known := c.must_memo[ty];
-    if known == 3 {
-        // A recursive type reached again while it is being walked adds nothing new; a `no` that
-        // depended on it is not remembered, since the outer walk may still find a result.
+    if known == 4 {
+        // A recursive type reached again while it is being walked adds nothing new; an answer
+        // that depended on it is not remembered, since the outer walk may still find more.
         c.must_cycle = 1;
-        return false;
+        return 0;
     }
     if known != 0 {
-        return known == 2;
+        return known - 1;
     }
     outer := c.must_cycle;
     c.must_cycle = 0;
-    c.must_memo[ty] = 3;
-    answer := must_handle_walk(&mut c, ty);
-    if answer {
-        c.must_memo[ty] = 2;
-    } else if c.must_cycle == 0 {
-        c.must_memo[ty] = 1;
+    c.must_memo[ty] = 4;
+    answer := obligation_walk(&mut c, ty);
+    if (answer == 2) || (c.must_cycle == 0) {
+        c.must_memo[ty] = answer + 1;
     } else {
         c.must_memo[ty] = 0;
     }
     c.must_cycle = c.must_cycle | outer;
     return answer;
 }
-fn must_handle_walk<a>(c: &a mut C, ty: u64) -> bool {
+fn must_handle<a>(c: &a mut C, ty: u64) -> bool {
+    return obligation(&mut c, ty) != 0;
+}
+fn holds_linear<a>(c: &a mut C, ty: u64) -> bool {
+    return obligation(&mut c, ty) == 2;
+}
+fn linear_decl<a>(c: &a mut C, ty: u64) -> bool {
+    t := base_type(&mut c, ty);
+    return is_type_id(t) && (ty_kind(&mut c, t) == 8) && (c.decls[ty_arg(&mut c, t)].is_move == 2);
+}
+fn obligation_walk<a>(c: &a mut C, ty: u64) -> u64 {
     t := closure_record(&mut c, base_type(&mut c, ty));
     if result_value_type(&mut c, t) {
-        return true;
+        // A result whose payload is linear is linear too: `ignore` and `??` may not drop it.
+        mut most := 1;
+        args := type_args(&mut c, t);
+        for i in args.len() {
+            if obligation(&mut c, args[i]) == 2 {
+                most = 2;
+            }
+        }
+        return most;
     }
     k := ty_kind(&mut c, t);
-    // A parameter declared `T: any` may stand for a result, so the template keeps every `T`.
+    // A parameter declared `T: any` may stand for a linear value, so the template keeps every `T`.
     if k == 9 {
-        return (ty_mode(&mut c, t) & 36) == 32;
+        if (ty_mode(&mut c, t) & 36) == 32 {
+            return 2;
+        }
+        return 0;
     }
     // A vector, mutex, array or box holds its element; an unjoined task or job handle holds the
     // result the scope would otherwise destroy unseen.
     if (k == 6) || (k == 13) || (k == 16) || (k == 29) || (k == 32) || (k == 38) {
-        return must_handle(&mut c, ty_arg(&mut c, t));
+        return obligation(&mut c, ty_arg(&mut c, t));
     }
     if k != 8 {
-        return false;
+        return 0;
     }
     d := ty_arg(&mut c, t);
     if c.decls[d].repr != NO_TYPE {
-        return false;
+        return 0;
+    }
+    if c.decls[d].is_move == 2 {
+        return 2;
     }
     m := c.decls[d].module.copy();
+    mut most := 0;
     // The built-in sums hold their members as type arguments; a record, a tuple and a closure's
     // environment hold fields.
     if same(m, ".option") || same(m, ".union") {
         args := type_args(&mut c, t);
         for i in args.len() {
-            if must_handle(&mut c, args[i]) {
-                return true;
+            got := obligation(&mut c, args[i]);
+            if most < got {
+                most = got;
             }
         }
-        return false;
+        return most;
     }
     for i in c.decls[d].count {
-        if must_handle(&mut c, field_type(&mut c, t, i)) {
-            return true;
+        got := obligation(&mut c, field_type(&mut c, t, i));
+        if most < got {
+            most = got;
         }
     }
-    return false;
+    return most;
 }
 // Whether the value at `place` (of type `ty`) still holds a result that dropping it would lose: not
 // moved, consumed or handled on every path. A record's fields are followed where some were moved out.
@@ -52251,7 +52298,7 @@ fn obligation_left<a>(c: &a mut C, ty: u64, place: u64) -> bool {
     if (state == 0) || (state == 2) {
         return false;
     }
-    if (state == 3) || result_value_type(&mut c, ty) {
+    if (state == 3) || result_value_type(&mut c, ty) || linear_decl(&mut c, ty) {
         return true;
     }
     t := base_type(&mut c, ty);
@@ -52303,8 +52350,13 @@ fn require_handled<a>(c: &a mut C, ty: u64, place: u64, slot: u64) {
     mut help := copy_bytes("`");
     push_bytes(&mut help, name);
     t := base_type(&mut c, ty);
+    mut msg := "result must be handled";
     if ty_kind(&mut c, t) == 9 {
-        push_bytes(&mut help, "` is declared `any`, so it may hold a result: return it, pass it on or take it apart");
+        push_bytes(&mut help, "` is declared `any`, so it may hold a result or a linear value: return it, pass it on or take it apart");
+        msg = "linear value must be consumed";
+    } else if holds_linear(&mut c, ty) {
+        push_bytes(&mut help, "` holds a linear value: pass it on, return it, or consume it with a function that takes it apart");
+        msg = "linear value must be consumed";
     } else {
         push_bytes(&mut help, "` holds a failure: propagate it with `?`, `match` it, give a fallback with `??`, `expect` it, or discard it with `.ignore()`");
     }
@@ -52312,11 +52364,22 @@ fn require_handled<a>(c: &a mut C, ty: u64, place: u64, slot: u64) {
     if c.discard_at != 0 {
         // A statement that discards its value is reported at the statement.
         here := c.pos.replace(c.discard_at - 1);
-        fail(&mut c, "result must be handled");
+        fail(&mut c, msg);
         c.pos = here;
         return;
     }
-    fail(&mut c, "result must be handled");
+    fail(&mut c, msg);
+    return;
+}
+// `ignore()` and `??` drop a failure by name; neither may drop a linear value with it.
+fn refuse_linear_discard<a, b>(c: &a mut C, ty: u64, what: &b [u8]) {
+    mut help := copy_bytes("`");
+    push_bytes(&mut help, source_type_name(&mut c, ty));
+    push_bytes(&mut help, "` holds a linear value, which ");
+    push_bytes(&mut help, what);
+    push_bytes(&mut help, " would drop: take it apart with `match` and consume the linear part");
+    diag_help(&mut c, help);
+    fail(&mut c, "linear value must be consumed");
     return;
 }
 fn scope_method<a, b>(c: &a mut C, value: u64, name: &b [u8]) -> Val {
@@ -58621,7 +58684,10 @@ fn universal_early<a, b>(c: &a mut C, value: Val, name: &b [u8], lstart: u64, do
     }
     if same(name, "ignore") && must_handle(&mut c, value.ty) {
         // The explicit discard: the result (or what holds results: a vector, an option, a record) is
-        // dropped by the ordinary rules, failures included.
+        // dropped by the ordinary rules, failures included. A linear value is never discarded.
+        if holds_linear(&mut c, value.ty) {
+            refuse_linear_discard(&mut c, value.ty, "`ignore()`");
+        }
         expect(&mut c, ")");
         old := c.ignoring.replace(1);
         if is_local_slot(&mut c, value.t) {
@@ -63558,7 +63624,16 @@ fn coalesce<a>(c: &a mut C, left: Val, at: u64) -> Val {
     mark(&mut c, failure);
     ownership::restore(&mut c.check, &before);
     if !borrowed {
-        // `??` handles the failure: it is dropped here by name, as `ignore()` would.
+        // `??` handles the failure: it is dropped here by name, as `ignore()` would, unless the
+        // failure holds a linear value.
+        if shape == 2 {
+            members := type_args(&mut c, ty);
+            for j in s..members.len() {
+                if holds_linear(&mut c, members[j]) {
+                    refuse_linear_discard(&mut c, members[j], "`??`");
+                }
+            }
+        }
         old := c.ignoring.replace(1);
         discard_value(&mut c, val(xt, ty));
         c.ignoring = old;
@@ -75511,6 +75586,9 @@ fn iface_enc_decl<a>(c: &a mut C, index: u64, module: &a [u8], deps: &a mut u64[
     if c.decls[index].is_move != 0 {
         dkind = dkind | 128;
     }
+    if c.decls[index].is_move == 2 {
+        dkind = dkind | 64;
+    }
     iface_w1(&mut body, dkind);
     iface_wv(&mut body, c.decls[index].types);
     iface_wv(&mut body, c.decls[index].regions);
@@ -76983,7 +77061,7 @@ fn iface_rec_type<a>(c: &a mut C, p: &a mut IR) {
     public := iface_r1(&mut p);
     raw_kind := iface_r1(&mut p);
     kind := raw_kind & 63;
-    is_move := ((raw_kind & 128) != 0).u64();
+    is_move := ((raw_kind & 128) != 0).u64() + ((raw_kind & 64) != 0).u64();
     params := iface_rv(&mut p);
     lifetimes := iface_rv(&mut p);
     transfer := iface_rv(&mut p);
@@ -77020,7 +77098,8 @@ fn iface_rec_type<a>(c: &a mut C, p: &a mut IR) {
         }
         iface_rt_num(&mut p, " public=", public);
         if is_move != 0 {
-            push_bytes(&mut p.rtext, " move=1");
+            push_bytes(&mut p.rtext, " move=");
+            decimal(&mut p.rtext, is_move);
         }
     }
     reqs := iface_r_reqs(&mut p, &mut c, params);

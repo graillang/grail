@@ -201,6 +201,33 @@ so a million-node list or a list of children nested a million deep ends like a s
 through an earlier field or element, such as the left side of a deep tree, still takes a stack
 frame per level. The order above is the same either way.
 
+## Values that must be consumed: `linear`
+
+Most types are affine: a value may be used at most once, and dropping it is fine. A type whose
+values stand for a step the program must not forget - a ticket to redeem, a connection to close
+and check - is declared `linear`, and then no normal path may drop one implicitly:
+
+```grl
+pub struct Ticket: linear {
+    id: u64
+}
+pub fn redeem(t: Ticket) -> u64 {
+    match t {
+        Ticket { id } => { return id; }
+    }
+}
+```
+
+A linear value is passed on, returned, or taken apart, on every path including early `return`,
+`?`, `break` and `continue`; letting one reach the end of its scope, overwriting it, or discarding
+it is refused (E6202). The rule follows the value into records, tuples, vectors, options, boxes,
+results and closures that hold it, and `ignore()` and `??` never drop one. With private fields, only
+the defining module can take the value apart, so its consuming functions are the only way out.
+A generic parameter admits a linear type only when declared `T: any` (E6201), and an interface
+object, `Rc`, `Arc` or a mutex cannot hold one. A linear type cannot implement `Drop` - nothing would
+ever call it. A trap still ends the program without cleanup: linearity is about the paths that
+continue.
+
 ## Cleanup at scope exit: `defer` and `errdefer`
 
 Cleanup that belongs to a scope rather than to a type is `defer`: `defer stmt;` or `defer { ... }`
