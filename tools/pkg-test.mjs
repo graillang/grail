@@ -41,7 +41,9 @@ const write = (path, text) => { mkdirs(join(path, '..')); writeFileSync(path, te
 // A package: a manifest and a module.
 const makePackage = (dir, name, version, source) => {
   mkdirs(join(dir, 'src'));
-  writeFileSync(join(dir, 'grail.toml'), `[package]\nname = "${name}"\nversion = "${version}"\n`);
+  const exported = { mathlib: 'triple', marks: 'tag', logging: 'level', kit: 'answer' }[name];
+  const table = exported ? `\n[exports]\n${name} = ["${exported}"]\n` : '';
+  writeFileSync(join(dir, 'grail.toml'), `[package]\nname = "${name}"\nversion = "${version}"\n${table}`);
   writeFileSync(join(dir, 'src', `${name}.grl`), source);
   return dir;
 };
@@ -75,6 +77,30 @@ const demo = join(work, 'demo');
   checks++;
   const tree = run(['tree'], demo).stdout;
   ok(/^demo 0\.1\.0\n  mathlib 0\.2\.0 \(path \.\.\/libs\/mathlib\)\n$/.test(tree), `grail tree prints the graph: ${JSON.stringify(tree)}`);
+}
+
+// A pub declaration is not an export grant. Check after a warm successful build,
+// then change only the manifest and ensure the old lock no longer grants access.
+{
+  const file = join(libs, 'mathlib/src/mathlib.grl');
+  const manifest = join(libs, 'mathlib/grail.toml');
+  const src = join(demo, 'src/main.grl');
+  const before = [file, manifest, src].map((f) => readFileSync(f, 'utf8'));
+  writeFileSync(file, `${before[0]}pub fn other()->u64{1}\npub static Y:u64=7;\npub const Z:u64=3;\npub struct S{pub x:u64}\n`);
+  for (const expr of ['Y', 'Z', 'S{x:1}', 'other()']) {
+    writeFileSync(src, `use mathlib;\nfn main(){x:=mathlib::${expr};}`);
+    for (const flags of [[], ['--no-cache']]) {
+      const bad = run(['check', ...flags], demo, 1);
+      ok(bad.text.includes('[exports]'), `unlisted ${expr} must be private: ${bad.text}`);
+    }
+  }
+  writeFileSync(manifest, before[1].replace('["triple"]', '["triple", "other"]'));
+  ok(run(['check'], demo, 1).text.includes('E6108'), 'changing exports invalidates the lock');
+  run(['update', '--offline'], demo);
+  run(['check'], demo);
+  [file, manifest, src].forEach((f, i) => writeFileSync(f, before[i]));
+  run(['update', '--offline'], demo);
+  run(['check'], demo);
 }
 
 // Editing the lock alone must not change what gets compiled. Keep the bytes on failure.

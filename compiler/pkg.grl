@@ -1947,6 +1947,7 @@ struct Dep {
     line: u64
 }
 struct Manifest {
+    exports: u8[][],
     name: u8[],
     version: u8[],
     grl_version: u8[],
@@ -2218,6 +2219,59 @@ fn dependency_table<a, b, c>(
     }
     return ();
 }
+fn export_name<a>(name: &a [u8]) -> bool {
+    if (name.len() == 0) || is_digit(name[0].u64()) {
+        return false;
+    }
+    for i in name.len() {
+        if !is_ident(name[i].u64()) || (name[i] == '-') {
+            return false;
+        }
+    }
+    return true;
+}
+// A package explicitly lists which public items cross its boundary. Order is
+// immaterial and duplicate names are diagnosed instead of shadowing.
+fn package_exports<a>(doc: &a TomlDoc) -> Err!u8[][] {
+    mut paths := u8[][];
+    idx := toml_table_index(&doc, "exports");
+    if idx == NO_INDEX {
+        return paths;
+    }
+    t := &doc.tables[idx];
+    for i in t.entries.len() {
+        entry := &t.entries[i];
+        if !export_name(entry.key) {
+            return err(entry.line, copyb("invalid module in [exports]"));
+        }
+        ev := &entry.value;
+        match ev {
+            TArr(items) => {
+                for j in items.len() {
+                    iv := &items[j];
+                    match iv {
+                        TStr(name) => {
+                            if !export_name(name) {
+                                return err(entry.line, copyb("invalid item in [exports]"));
+                            }
+                            path := cat3(entry.key, "::", name);
+                            for k in paths.len() {
+                                if eqb(paths[k], path) {
+                                    return err(entry.line, catb("duplicate package export: ", path));
+                                }
+                            }
+                            paths.push(path);
+                        },
+                        _ => { return err(entry.line, copyb("expected an item name in [exports]")); }
+                    }
+                }
+            },
+            _ => { return err(entry.line, copyb("[exports] lists public items by module")); }
+        }
+    }
+    sort_paths(&mut paths);
+    return paths;
+}
 pub fn manifest_parse<a>(text: &a [u8]) -> Err!Manifest {
     mut doc := toml_parse(text)?;
     // The root table holds no keys: a manifest is tables only.
@@ -2239,6 +2293,7 @@ pub fn manifest_parse<a>(text: &a [u8]) -> Err!Manifest {
             continue;
         }
         if eqb(t.path, "package")
+            || eqb(t.path, "exports")
             || eqb(t.path, "dependencies")
             || eqb(t.path, "dev-dependencies")
             || eqb(t.path, "registry") {
@@ -2404,7 +2459,9 @@ pub fn manifest_parse<a>(text: &a [u8]) -> Err!Manifest {
             }
         }
     }
+    exports := package_exports(&doc)?;
     return Manifest {
+        exports: exports,
         name: name,
         version: version,
         grl_version: grl_version,
@@ -4017,6 +4074,7 @@ pub fn lock_parse<a>(text: &a [u8]) -> Err!Lock {
 // the package's identity. `plan` builds it from the lockfile and refuses anything the lock cannot
 // answer, so a build never resolves and never networks.
 pub struct Plan {
+    pub rules: u8[],
     pub name: u8[],
     pub version: u8[],
     pub entry: u8[],
@@ -4028,7 +4086,7 @@ pub struct Plan {
     pub ignored_overflow: u8[][]
 }
 fn plan_new() -> Plan {
-    return Plan { name: u8[], version: u8[], entry: u8[], modules: u8[][], registry: u8[], overflow: u8[], ignored_overflow: u8[][] };
+    return Plan { rules: u8[], name: u8[], version: u8[], entry: u8[], modules: u8[][], registry: u8[], overflow: u8[], ignored_overflow: u8[][] };
 }
 // The compiler's own version, which `grl-version` requirements are checked against. One literal,
 // used by `grail version` too: a release bumps it here.
@@ -4066,6 +4124,7 @@ fn resolve_path<a, b>(dir: &a [u8], rel: &b [u8]) -> u8[] {
 }
 fn empty_manifest() -> Manifest {
     return Manifest {
+        exports: u8[][],
         name: u8[],
         version: u8[],
         grl_version: u8[],
@@ -4653,6 +4712,27 @@ pub fn plan(dev: u64) -> Plan {
     }
     return p;
 }
+// The driver passes a canonical list of module identities, direct edges and
+// exported paths to every unit. Identifiers contain neither ':' nor newline.
+fn package_rules<a, b, c>(rules: &a mut u8[], m: &b Manifest, dev: u64, owner: &c [u8]) {
+    for i in m.deps.len() {
+        if (m.deps[i].dev == 0) || (dev != 0) {
+            pushb(rules, cat3(owner, ":dep:", m.deps[i].name));
+            rules.push(10);
+        }
+    }
+    for i in m.exports.len() {
+        pushb(rules, cat3(owner, ":export:", m.exports[i]));
+        rules.push(10);
+    }
+}
+fn module_rule<a, b, c>(rules: &a mut u8[], owner: &b [u8], path: &c [u8]) {
+    name := module_decl_of(path);
+    if name.len() != 0 {
+        pushb(rules, cat3(owner, ":module:", name));
+        rules.push(10);
+    }
+}
 pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
     mut out := plan_new();
     m := load_manifest_at(dir, &mut err);
@@ -4710,6 +4790,9 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
     out.name = copyb(m.name);
     out.version = copyb(m.version);
     out.entry = path_join(dir, m.entry);
+    package_rules(&mut out.rules, &m, dev, m.name);
+    pushb(&mut out.rules, catb(m.name, ":root:\n"));
+    module_rule(&mut out.rules, m.name, out.entry);
     out.overflow = copyb(m.overflow);
     // The root's own sources first (minus the entry), then every locked package in lock order.
     root_files := src_files(dir);
@@ -4718,6 +4801,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         if eqb(f, out.entry) {
             continue;
         }
+        module_rule(&mut out.rules, m.name, f);
         out.modules.push(f);
     }
     for i in l.nodes.len() {
@@ -4743,6 +4827,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         if !check_locked_manifest(&l, &dm, registry, &mut err) {
             return plan_new();
         }
+        package_rules(&mut out.rules, &dm, 0, dm.name);
         if dm.overflow.len() != 0 {
             out.ignored_overflow.push(copyb(n.name));
         }
@@ -4754,9 +4839,9 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
             return plan_new();
         }
         for j in files.len() {
-            out
-                .modules
-                .push(path_join(path_join(pkg_dir, "src"), files[j]));
+            path := path_join(path_join(pkg_dir, "src"), files[j]);
+            module_rule(&mut out.rules, dm.name, path);
+            out.modules.push(path);
         }
     }
     if !check_module_names(&out, dir, &mut err) {
@@ -4818,6 +4903,10 @@ fn manifest_key<a>(m: &a Manifest) -> u8[] {
     manifest_part(&mut data, m.registry);
     manifest_part(&mut data, m.entry);
     manifest_part(&mut data, m.overflow);
+    manifest_part(&mut data, dec(m.exports.len()));
+    for i in m.exports.len() {
+        manifest_part(&mut data, m.exports[i]);
+    }
     mut names := u8[][];
     for i in m.deps.len() {
         names.push(copyb(m.deps[i].name));

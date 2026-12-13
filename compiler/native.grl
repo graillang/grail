@@ -760,6 +760,8 @@ struct C {
     imports: Import[],
     reexports: Reexport[],
     mod_crates: ModCrate[],
+    package_root: u8[],
+    package_grants: u8[][],
     fields: Field[],
     // The file whose tokens and text are in `toks`/`src` (index + 1; 0 for none), and the files
     // loaded before it (see load_file).
@@ -16238,6 +16240,7 @@ fn resolve_reexport<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Res
     if first == 0 {
         return ResolvedImport { found: 0, module: u8[], name: u8[] };
     }
+    check_package_path(&mut c, module, name);
     first_pub := c.reexports[first - 1].public;
     if first_pub != 1 {
         require_visible_level(&mut c, module, name, first_pub);
@@ -16282,6 +16285,7 @@ fn resolve_import<a, b>(c: &a mut C, n: &b [u8]) -> u8[] {
 fn resolve_interface_checked<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> u64 {
     direct := find_interface_direct(&c, module, name);
     if direct != 0 {
+        check_package_path(&mut c, module, name);
         return direct;
     }
     re := resolve_reexport(&mut c, module, name);
@@ -19011,6 +19015,9 @@ fn find_alias<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
             check_n = re.name;
         }
     }
+    if found != 0 {
+        check_package_path(&mut c, m, n);
+    }
     if (found != 0) && (c.aliases[found - 1].public != 1) {
         home := c.aliases[found - 1].module.copy();
         level := c.aliases[found - 1].public;
@@ -19474,6 +19481,7 @@ fn find_decl<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
     }
     found := find_decl_internal(&mut c, m, n);
     if found != 0 {
+        check_package_path(&mut c, m, n);
         if c.decls[found - 1].public != 1 {
             home := c.decls[found - 1].module.copy();
             level := c.decls[found - 1].public;
@@ -19520,6 +19528,7 @@ fn find_func_direct<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
 fn find_func<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
     found := find_func_direct(&mut c, m, n);
     if found != 0 {
+        check_package_path(&mut c, m, n);
         if c.funcs[found - 1].public != 1 {
             home := c.funcs[found - 1].home.copy();
             level := c.funcs[found - 1].public;
@@ -19613,13 +19622,71 @@ fn compute_crate_root<a, b>(c: &a C, path: &b [u8], in_std: u64) -> u8[] {
     }
     return copy_bytes(".");
 }
+// Package IDs and grants are inputs from the verified driver plan. They are
+// installed before any source or interface so path spelling cannot grant access.
+fn package_rule<a, b>(c: &a mut C, rule: &b [u8]) {
+    mut i := 0;
+    while (i < rule.len()) && (rule[i] != 58) {
+        i += 1;
+    }
+    if i == rule.len() {
+        fail_option(&mut c, "malformed package rule");
+    }
+    owner := slice_bytes(rule, 0, i);
+    body := slice_bytes(rule, i + 1, rule.len());
+    if starts_with(body, "module:") {
+        module := slice_bytes(body, 7, body.len());
+        c.mod_crates.push(ModCrate { module: module, root: owner });
+    } else if starts_with(body, "root:") {
+        c.package_root = owner;
+    } else {
+        c.package_grants.push(copy_bytes(rule));
+    }
+}
+fn package_granted<a, b, d, e>(c: &a C, owner: &b [u8], role: &d [u8], target: &e [u8]) -> bool {
+    mut rule := copy_bytes(owner);
+    push_bytes(&mut rule, role);
+    push_bytes(&mut rule, target);
+    for i in c.package_grants.len() {
+        if same(c.package_grants[i], rule) {
+            return true;
+        }
+    }
+    return false;
+}
+fn check_package_path<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) {
+    if (c.package_root.len() == 0) || (c.vis_off != 0) || same(c.module, module) {
+        return;
+    }
+    home := find_mod_crate(&c, module);
+    if (home.len() == 0) || same(home, ".std") {
+        return;
+    }
+    here := find_mod_crate(&c, c.module);
+    if same(here, home) || same(here, ".std") {
+        return;
+    }
+    if !package_granted(&c, here, ":dep:", home) {
+        fail(&mut c, "module is not in a direct dependency");
+    }
+    mut path := copy_bytes(module);
+    push_bytes(&mut path, "::");
+    push_bytes(&mut path, name);
+    if !package_granted(&c, home, ":export:", path) {
+        diag_help(&mut c, path);
+        fail(&mut c, "item is not listed in the dependency's [exports] table");
+    }
+}
 fn register_mod_crate<a, b, d>(c: &a mut C, module: &b [u8], path: &d [u8], in_std: u64) {
     for i in c.mod_crates.len() {
         if same(c.mod_crates[i].module, module) {
             return;
         }
     }
-    root := compute_crate_root(&c, path, in_std);
+    mut root := compute_crate_root(&c, path, in_std);
+    if (c.package_root.len() != 0) && !same(root, ".std") {
+        root = c.package_root.copy();
+    }
     c.mod_crates.push(ModCrate { module: copy_bytes(module), root: root });
     return;
 }
@@ -25885,6 +25952,8 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         imports: vec_borrow(&s.imports),
         reexports: vec_borrow(&s.reexports),
         mod_crates: vec_borrow(&s.mod_crates),
+        package_root: s.package_root.copy(),
+        package_grants: vec_borrow(&s.package_grants),
         fields: par_clone_fields(&s.fields),
         file_loaded: 0,
         file_cache_index: vec_borrow(&s.file_cache_index),
@@ -26417,6 +26486,7 @@ fn par_worker_detach<a>(c: &a mut C) {
     vec_unborrow(&mut c.imports);
     vec_unborrow(&mut c.reexports);
     vec_unborrow(&mut c.mod_crates);
+    vec_unborrow(&mut c.package_grants);
     vec_unborrow(&mut c.file_cache_index);
     vec_unborrow(&mut c.file_cache_src);
     vec_unborrow(&mut c.file_cache_toks);
@@ -27856,7 +27926,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     c.output_region = 0;
     c.result = ret;
     if pass == 2 {
-        if find_func(&mut c, m, name) != 0 {
+        if find_func_direct(&mut c, m, name) != 0 {
             // The name token sits right after `fn`, so the caret lands on the declaration itself
             // rather than on whatever the signature ended with.
             mut at_fn := position + 1;
@@ -31056,6 +31126,7 @@ fn ct_operand<a>(c: &a mut C) -> CVal {
                 name = imp.name;
             }
         }
+        check_package_path(&mut c, module, name);
         re_ct := resolve_reexport(&mut c, module, name);
         if re_ct.found != 0 {
             module = re_ct.module;
@@ -33333,6 +33404,7 @@ fn constant_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
             text := k.text.copy();
             kpublic := k.public;
             khome := k.module.copy();
+            check_package_path(&mut c, module, name);
             if kpublic != 1 {
                 require_visible_level(&mut c, khome, name_buf, kpublic);
             }
@@ -33443,6 +33515,7 @@ fn static_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
     if k == 0 {
         return val(0, NO_TYPE);
     }
+    check_package_path(&mut c, module, name);
     fx_det_local(&mut c, DET_STATIC);
     ty := c.statics[k - 1].ty;
     real_mod := c.statics[k - 1].module.copy();
@@ -34525,6 +34598,9 @@ fn header_of<a>(text: &a [u8]) -> Header {
                 depth += 1;
             } else if (ch == 125) && (depth > 0) {
                 depth -= 1;
+            } else if (ch == 59) && (depth == 0) {
+                end = k;
+                break;
             }
             k += 1;
         }
@@ -35246,6 +35322,59 @@ fn add_reexport<a, b, d, e, f>(c: &a mut C, m: &b [u8], name: &d [u8], tm: &e [u
     index_add(&mut c.reexport_slots, &mut c.reexport_keys, key);
     return;
 }
+// 3 means absent. A re-export is an edge, not another local declaration.
+fn local_visibility<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
+    decls := find_decl_internal(&mut c, m, n);
+    if decls != 0 {
+        return c.decls[decls - 1].public;
+    }
+    aliases := find_alias_direct(&mut c, m, n);
+    if aliases != 0 {
+        return c.aliases[aliases - 1].public;
+    }
+    interfaces := find_interface_direct(&c, m, n);
+    if interfaces != 0 {
+        return c.interfaces[interfaces - 1].public;
+    }
+    funcs := find_func_direct(&mut c, m, n);
+    if funcs != 0 {
+        return c.funcs[funcs - 1].public;
+    }
+    constants := find_constant_direct(&mut c, m, n);
+    if constants != 0 {
+        return c.constants[constants - 1].public;
+    }
+    statics := find_static_direct(&mut c, m, n);
+    if statics != 0 {
+        return c.statics[statics - 1].public;
+    }
+    return 3;
+}
+// Pass 3 sees all signatures. Validate each edge in its declaring module, even
+// if the binding has no readers. A public re-export cannot widen pub(crate).
+fn validate_binding<a, b, d, e>(c: &a mut C, local: &b [u8], m: &d [u8], n: &e [u8], vis: u64) {
+    check_package_path(&mut c, m, n);
+    home := module_copy(&mut c);
+    if local_visibility(&mut c, home, local) != 3 {
+        fail(&mut c, "ambiguous binding names distinct declarations");
+    }
+    if vis == 0 {
+        return;
+    }
+    mut level := local_visibility(&mut c, m, n);
+    if level == 3 {
+        id := find_reexport_direct(&c, m, n);
+        if id == 0 {
+            fail(&mut c, "cannot re-export a private or missing declaration");
+        }
+        level = c.reexports[id - 1].public;
+        resolve_reexport(&mut c, m, n);
+    }
+    if (level == 0) || ((level == 2) && (vis == 1)) {
+        fail(&mut c, "cannot re-export a private or narrower declaration");
+    }
+    require_visible_level(&mut c, m, n, level);
+}
 fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
     here := module_copy(&mut c);
     m := ident(&mut c);
@@ -35294,6 +35423,8 @@ fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
                     }
                     if pass != 3 {
                         add_import(&mut c, here, local, m, item);
+                    } else {
+                        validate_binding(&mut c, local, m, item, vis);
                     }
                     if (vis != 0) && (pass == 1) {
                         add_reexport(&mut c, here, local, m, item, vis);
@@ -35317,6 +35448,8 @@ fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
         }
         if pass != 3 {
             add_import(&mut c, here, local, m, n);
+        } else {
+            validate_binding(&mut c, local, m, n, vis);
         }
         if (vis != 0) && (pass == 1) {
             add_reexport(&mut c, here, local, m, n, vis);
@@ -78848,6 +78981,8 @@ pub fn main() -> u64 {
         imports: Import[],
         reexports: Reexport[],
         mod_crates: ModCrate[],
+        package_root: u8[],
+        package_grants: u8[][],
         fields: Field[],
         file_loaded: 0,
         file_cache_index: u64[],
@@ -79590,6 +79725,9 @@ pub fn main() -> u64 {
         } else if same(option, "--use-named") {
             // Only the modules `--use-module` names are read, even when it names none.
             c.iface_only_on = 1;
+            offset += 1;
+        } else if starts_with(option, "--package-rule=") {
+            package_rule(&mut c, slice_bytes(option, 15, option.len()));
             offset += 1;
         } else if same(option, "--module-root") {
             // A directory a `use NAME;` is resolved in: `DIR/NAME.grl`. Repeatable, and tried in the

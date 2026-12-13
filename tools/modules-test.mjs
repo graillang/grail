@@ -28,5 +28,17 @@ for (const vis of ['', 'pub ', '']) {
   put('dep.grl', `module dep; pub fn f(){} ${vis}X := 7;`);
   check(read, vis ? null : /error\[E00(?:17|02)\]: .*`X`/);
 }
+put('dep.grl', 'module dep;\npub fn v()->u64{1}\nfn h(){}\npub(crate) fn w(){}');
+const useMid = 'use mid; fn main(){}';
+for (const name of ['h', 'w', 'absent']) {
+  put('mid.grl', `module mid; pub use dep::${name};`);
+  check(useMid, /cannot re-export a private/);
+}
+for (const body of ['pub use dep::v; pub fn v(){}', 'pub fn v(){} pub use dep::v;']) {
+  put('mid.grl', `module mid; ${body}`);
+  check(useMid, /ambiguous binding names distinct declarations/);
+}
+put('mid.grl', 'module mid; pub use dep::v;');
+check('use mid; fn main(){value:u64=mid::v();}');
 console.log(`modules: ${count} checks passed`);
 

@@ -642,9 +642,9 @@ def M01(c):
         c.check(val, "use dep;\nfn main(){k:=dep::" + val + ";}", err, both=True, control=err != "M01")
 
 
-def package(c):
+def package(c, exports='dep=["v"]'):
     demo = '[package]\nname="demo"\nversion="1.0.0"\n'
-    dep = demo.replace("demo", "dep")
+    dep = demo.replace("demo", "dep") + f"[exports]\n{exports}\n"
     c.put("grail.toml", demo)
     c.put("src/main.grl", "use dep;\nfn main(){v:u64=dep::v();}")
     for folder, result in [("one", "u64 {1}"), ("two", "bool {true}")]:
@@ -656,7 +656,7 @@ def package(c):
 
 
 def M02(c):
-    package(c)
+    package(c, 'dep=["Key"]\nmid=["make"]')
     c.put("one/src/dep.grl", "module dep;\npub struct Key {pub(crate) n:u64}")
     c.put("one/src/mid.grl", "module mid;\nuse dep;\npub fn make()->dep::Key {dep::Key{n:7}}")
     for mod, val, err in [
@@ -696,7 +696,7 @@ def M03(c):
 def M04(c):
     _, dep, manifest = package(c)
     version = 'grl-version=">=99.0.0"\n'
-    history(c, "version", [({"one/grail.toml": dep}, None), ({"one/grail.toml": dep + version}, "M04")], ())
+    history(c, "version", [({"one/grail.toml": dep}, None), ({"one/grail.toml": dep.replace("[exports]", version + "[exports]")}, "M04")], ())
     c.put("grail.toml", manifest.replace("[dependencies]", version + "[dependencies]"))
     c.verdict("root", c.call("check"), "package demo needs grail", True)
 

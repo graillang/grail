@@ -47,6 +47,22 @@ and quoted keys, dotted key paths, basic and literal strings, integers, booleans
 arrays (trailing comma allowed) and inline tables (no trailing comma). Floats, dates, multi-line
 strings and `[[array.of.tables]]` are refused.
 
+### Exports
+
+A dependency publishes paths explicitly. For example, to let another package call
+`shapes::area` and name `shapes::Circle`, declare both `pub` and add this table to the
+package that defines `shapes`:
+
+```toml
+[exports]
+shapes = ["Circle", "area"]
+```
+
+Keys are module names; values are lists of member names. Without a table there are no
+external grants. A listed name still has to be public. Import through a direct dependency,
+not a dependency of a dependency. `pub use` can forward an accessible public item without
+copying it. Changing the export table requires updating the lock.
+
 ### Version requirements
 
 | written | selects |

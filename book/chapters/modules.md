@@ -53,7 +53,9 @@ variants and interfaces all use `::` for qualification; `.` remains field and me
 
 ## Visibility
 
-What a module offers other modules is what it marks `pub`; everything else is its own. That holds
+In a package, mark an item `pub` to share it and list its path in the manifest’s `[exports]`
+table for other packages. `pub(crate)` shares only within the package. Unmarked items are
+private to their module. That holds
 for every kind of item: functions, `extern` declarations, records, enums, handles, constants, type
 aliases, interfaces and methods.
 
@@ -73,7 +75,7 @@ fn square(x: u64) -> u64 {
 }
 ```
 
-Another module can call `shapes::area` and build a `shapes::Circle`, but `shapes::square(2)` is a
+Another module in the same package can call `shapes::area` and build a `shapes::Circle`, but `shapes::square(2)` is a
 compile error at the call:
 
 ```
