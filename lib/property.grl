@@ -1,0 +1,149 @@
+// Bounded generated tests. No registration, process-global RNG or scheduler-dependent stream.
+module property;
+use host;
+
+fn mix(x: u64) -> u64 {
+    a := (x ^ (x >> 30)).wrap_mul(13787848793156543929);
+    b := (a ^ (a >> 27)).wrap_mul(10723151780598845931);
+    b ^ (b >> 31)
+}
+pub fn choice(name: &[u8], seed: u64, trial: u64) -> u64 {
+    mut state := mix(seed);
+    for byte in name {
+        state = mix(state.wrap_add(1 + byte.u64()));
+    }
+    mix(state ^ mix(trial))
+}
+// Include the boundaries often, while retaining samples throughout the u64 range.
+pub fn integer(bits: u64) -> u64 {
+    if bits % 8 == 0 {
+        return 0;
+    }
+    if bits % 8 == 1 {
+        return 1;
+    }
+    if bits % 8 == 2 {
+        return 18446744073709551615;
+    }
+    mix(bits)
+}
+pub fn property<T>(
+    name: &[u8],
+    seed: u64,
+    trials: u64,
+    generate: Fn(u64) -> T,
+    check: Fn(T) -> bool
+) {
+    assert(trials != 0);
+    for i in trials {
+        bits := choice(name, seed, i);
+        if !check(generate(bits)) {
+            host::print(name);
+            print(": FAIL seed ");
+            print(seed);
+            print(" trial ");
+            print(i);
+            print(" choice ");
+            println(bits);
+            assert(false);
+        }
+    }
+    host::print(name);
+    print(": sampled ");
+    println(trials);
+}
+// A stable nonzero reason identifies a failure site. Only shrink within the same reason.
+fn reduce(input: u8[], reason: u64, check: Fn(u8[]) -> u64, reduced: &[u8]) {
+    mut current := input;
+    mut width := current.len();
+    mut budget: u64 = 1024;
+    while (width != 0) && (budget != 0) {
+        mut at: u64 = 0;
+        while (at + width <= current.len()) && (budget != 0) {
+            mut candidate := u8[];
+            for i in current.len() {
+                if (i < at) || (i >= at + width) {
+                    candidate.push(current[i]);
+                }
+            }
+            budget -= 1;
+            if check(candidate.copy()) == reason {
+                current = candidate;
+            } else {
+                at += width;
+            }
+        }
+        width = width / 2;
+    }
+    for i in current.len() {
+        if budget == 0 {
+            break;
+        }
+        byte := current[i];
+        current[i] = 0;
+        budget -= 1;
+        if check(current.copy()) != reason {
+            current[i] = byte;
+        }
+    }
+    assert(host::write_file(reduced, current) == 0);
+    assert(check(host::read_file(reduced)) == reason);
+}
+pub fn replay(path: &[u8], reason: u64, check: Fn(u8[]) -> u64) {
+    assert(reason != 0);
+    assert(host::exists(path) != 0);
+    actual := check(host::read_file(path));
+    if actual != reason {
+        println("fuzz replay diverged");
+    }
+    assert(actual == reason);
+}
+pub fn fuzz(
+    name: &[u8],
+    seed: u64,
+    trials: u64,
+    corpus: &[u8],
+    original: &[u8],
+    reduced: &[u8],
+    check: Fn(u8[]) -> u64
+) {
+    assert(trials != 0);
+    for i in trials {
+        mut bits := choice(name, seed, i);
+        mut bytes := u8[];
+        for b in corpus {
+            bytes.push(b);
+        }
+        // Always exercise the unmodified corpus first, including the empty string.
+        if i != 0 {
+            for j in 1 + bits % 16 {
+                bits = mix(bits.wrap_add(11400714819323198485));
+                at := bits % (bytes.len() + 1);
+                byte := ((bits >> 32) % 256).u8();
+                if at == bytes.len() {
+                    bytes.push(byte);
+                } else {
+                    bytes[at] = byte;
+                }
+            }
+        }
+        reason := check(bytes.copy());
+        if reason != 0 {
+            host::print(name);
+            print(": FAIL seed ");
+            print(seed);
+            print(" trial ");
+            print(i);
+            print(" reason ");
+            println(reason);
+            assert(host::write_file(original, bytes) == 0);
+            assert(check(host::read_file(original)) == reason);
+            reduce(bytes, reason, check, reduced);
+            assert(false);
+            return;
+        }
+    }
+    host::print(name);
+    print(": mutated trials ");
+    println(trials);
+}

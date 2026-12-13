@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Generated tests:** `lib/property` supplies seeded trials, edge-biased integers, byte mutations, bounded reduction and failure-ID replay. [Example](docs/testing.md#generated-properties-and-byte-replay).
+
 - **Test evidence:** `grail test --json` emits versioned case results. The repository runner is now selected explicitly with `--corpus`, never by directory contents.
 
 - **LSP rename:** re-resolve proposed edits and refuse capture, ambiguous names and stale document versions (E6104).

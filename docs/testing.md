@@ -4,6 +4,29 @@ Every suite runs from the repository root with Bun. The compiler is built on dem
 content under `.work/native/<hash>/`; the tools print the compiler path when `GRAIL_COMPILER` is not
 set.
 
+## Generated properties and byte replay
+
+Use `property` from a project program. For example:
+
+```grail
+use property;
+fn identity(n: u64) -> bool { return (n ^ n) == 0; }
+fn main() { property::property("xor", 7, 1000, property::integer, identity); }
+```
+
+`property(name, seed, trials, generate, check)` calls `generate(bits)` with the independent
+`choice(name, seed, trial)` for each zero-based trial. A false predicate reports that seed,
+trial and choice before failing. A zero budget fails. `integer` biases towards 0, 1 and u64 max.
+A passing sample is not a proof.
+
+`property::fuzz(name, seed, trials, corpus, originalPath, reducedPath, check)` first tests the
+corpus bytes unchanged, then makes bounded seeded mutations. Return 0 for success or a stable
+nonzero failure-site ID. Use a deterministic callback and distinct writable output paths per
+case. On failure the adapter writes and verifies the original, tries up to 1,024 deletions and
+byte simplifications preserving that ID, saves and verifies the reduced input, then fails.
+`property::replay(path, expectedId, check)` asserts reproduction; a changed result is divergence.
+A trap inside the callback ends the process; to reduce a failure return its ID instead.
+
 ## Simulation
 
 `grail sim MODEL.grl --steps 50 --traces 500 --seed 1` samples a state machine. Both counts must
