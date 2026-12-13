@@ -11,7 +11,7 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `e3c79639` (2026-12-13). The library (`lib/`), `examples/` and the book are
+Checked against main `b08f1c98` (2026-12-13). The library (`lib/`), `examples/` and the book are
 being moved to this guide module by module.
 
 ## Principles
@@ -286,8 +286,8 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   no borrow).
 - **Live.** Atomics are sequentially consistent by default. A weaker order is spelled and justified
   in a comment.
-- **Pending (numbers, C6).** Checked atomic `fetch_add`/`fetch_sub` return `None` on overflow
-  without storing; modular read-modify-write operations are named explicitly.
+- **Live.** Atomic `fetch_add` and `fetch_sub` are checked: they return `Some(previous)`, or `None`
+  without storing on overflow. A modular counter says so with `fetch_wrap_add`/`fetch_wrap_sub`.
 - **Pending (runtime, S14).** Cancellation lives in task scopes; drop cancellation-token parameters.
   Deadlines belong to scopes, and cancellation is answered at waits.
 - **Pending (checker, S10).** A shared slice crossing threads needs `Share` elements, not just
@@ -329,12 +329,13 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
 
 - **Live.** `u64` counts sizes, indices and bytes. Sized integers are for wire formats, packed
   storage and C. There is no `usize`.
-- **Live.** Arithmetic and narrowing are checked. When wrapping is the meaning (hashes, checksums,
-  random generators), spell it: `wrap_add`, `wrap_mul`, `wrap_u32()`. Never rely on
-  `--overflow=wrap`.
+- **Live.** Integer arithmetic and narrowing are checked in every build profile, release and SIMD
+  included; there is no global wrapping mode. When wrapping is the meaning (hashes, checksums, random
+  generators), spell it: `wrap_add`, `wrap_mul`, `wrap_u32()`, `wrap_sum` on SIMD lanes,
+  `sat_trunc_i32` for saturating float-to-integer lanes.
 
 ```grl
-// Before: correct only in a build that wraps.
+// Before: traps on the first overflow.
 h = (h ^ b.u32()) * 16777619;
 // After
 h = (h ^ b.u32()).wrap_mul(16777619);
@@ -343,10 +344,8 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** Name constants instead of writing magic numbers, and write bytes as byte literals:
   `out.push(b':')`, not `out.push(58)`.
 - **Live.** Float results are strict IEEE and reproducible; there is no fast-math switch.
-- **Pending (numbers).** Fused multiply-add is the explicit `mul_add`, and parallel and SIMD
-  reductions name their tree shape.
-- **Pending (numbers, S21).** Checked arithmetic in every build profile, release and SIMD
-  included; `--overflow=wrap` goes away.
+- **Pending (numbers).** Fused multiply-add is the explicit `x.mul_add(y, z)`, and reductions
+  name their tree shape (`math::dot_tree32`, `dot_tree32_fma`); `round_ties_even` joins `round`.
 
 ## Text and bytes
 
@@ -355,8 +354,12 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** `"..."` is a static `&str`, `b"..."` a static `&[u8]`, `f"..."` an owned `string`.
 - **Live.** Text has byte lengths and byte offsets, never an integer character index; walk
   characters with `chars()` or `char_indices()`.
-- **Pending (numbers, text).** `utf8::Utf8String` is replaced by the sealed `string`; library
-  functions that take text as `&[u8]` move to `&str`.
+- **Pending (numbers, text).** `s[a..b]` on `&str` or `string` is a checked `&str` that traps unless
+  both ends are character boundaries; there is no `s[i]` on text. Index bytes through the byte view:
+  `s.bytes()[i]`, `s.bytes()[a..b]`. Write that today, and it keeps working.
+- **Pending (numbers, text).** `utf8::Utf8String`'s storage is private (`from_bytes`, `from_text`,
+  `as_bytes()`), and library functions that take text as `&[u8]` move to `&str`. Source files must
+  be valid UTF-8 (E6106).
 
 ## Patterns
 
@@ -415,9 +418,8 @@ match self {
 | Linear types; declaration-order destruction | outcomes | [destruction](design/foundations-plan.md#destruction-and-resources) |
 | Places: once-evaluated projections, no whole-record copies | places | A4/V18, [values](design/foundations-plan.md#values-places-and-ownership) |
 | Closure captures (`copy`/`move`), non-escaping callbacks, `FnOnce`, explicit boxing | places | P03-P05, [closures](design/foundations-plan.md#closures) |
-| Checked arithmetic in every profile; explicit wrapping atomics | numbers | S21, C6, [numbers](design/foundations-plan.md#numbers) |
-| Sealed `string`/`&str` replace `Utf8String` | numbers | U01, [text](design/foundations-plan.md#text) |
-| `canonical_bits()` in deterministic code | numbers | [numbers](design/foundations-plan.md#numbers) |
+| Checked text slices, no integer subscript on text; sealed `Utf8String`; UTF-8 sources | numbers | U01, U02, [text](design/foundations-plan.md#text) |
+| `mul_add`, named reduction trees; `canonical_bits()` in deterministic code | numbers | [numbers](design/foundations-plan.md#numbers) |
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |
 | Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
