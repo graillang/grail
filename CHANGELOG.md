@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Callable bounds keep fresh input lifetimes independent of inferred results and context types. Returning a fresh borrow now reports E6120 even when lifetime numbers happen to coincide.
+
 - Unsafe function values retain their caller obligation through inference, specialization and `unsafe fn` / `unsafe Fn` types. Only the call needs an unsafe block; conversion to a safe callable is rejected.
 
 - **Cross-module `str` methods:** a program calling `lib/strings` methods on `str` or `&str` (`"  x ".trim()`, `strip_prefix`) from another module links again. The method's symbol no longer depends on a type number chosen by the compiling run.

@@ -324,8 +324,10 @@ types are inferred from the bound, and a closure that does not fit is refused at
 `vecs` callback methods and the typed iterator adapters (`v.into_iter().map(..).filter(..)`) take
 their callbacks this way.
 
-A reference in the bound's parameters whose lifetime the bound names nowhere else is new on every
-call, as in Rust (`F: FnMut((&mut T), C) -> R` means "for any lifetime of that `&mut T`"). So the
+An elided reference in the bound's parameters is new on every call. Inferring a result
+`R` cannot tie it to that borrow: `F: Fn(&[u8]) -> R` rejects an identity callback. Use a
+named outer lifetime in `F: Fn(&a [u8]) -> &a [u8]` to express an actual tie. Freshness is
+checked before substituting type arguments, as in Rust (`F: FnMut((&mut T), C) -> R` means "for any lifetime of that `&mut T`"). So the
 closure or function given for `F` must not tie that parameter's lifetime to anything else it can
 reach - another parameter, its result, or something it captured:
 
