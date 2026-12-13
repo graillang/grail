@@ -19,13 +19,13 @@ unsafe module runtime;
 // failure path's profile dump makes. They are not the general dispatcher so that the failure path
 // reaches no directory or socket code through them (see rt_syscall_low).
 fn rt_create_file(path: u64, flags: u64, mode: u64) -> u64 {
-    return rt_syscall(2, path, flags, mode);
+    return rt_os_open(path, flags, mode);
 }
 fn rt_close_file(fd: u64) -> u64 {
-    return rt_syscall(3, fd, 0, 0);
+    return rt_os_result(raw_import("close", fd, 0, 0));
 }
 fn rt_syscall_low(n: u64, a: u64, b: u64, c: u64) -> u64 {
-    return rt_syscall(n, a, b, c);
+    return rt_call_low(n, a, b, c);
 }
 fn rt_syscall(n: u64, a: u64, b: u64, c: u64) -> u64 {
     // This module is the Mach-O platform layer: the runtime calls the libSystem bridge directly,
@@ -45,7 +45,7 @@ fn rt_syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
 }
 // Abort's last step: _exit, which runs no atexit handlers, no C++ destructors and no stdio flush.
 fn rt_hard_exit(code: u64) -> u64 {
-    rt_syscall(231, code, 0, 0);
+    rt_call_low(231, code, 0, 0);
     return 0;
 }
 // The running image: _NSGetExecutablePath fills the caller's buffer and reports its size, so the
@@ -193,6 +193,7 @@ fn rt_spawn_wait(paths: u64, argv: u64, envp: u64) -> u64 {
 }
 
 fn rt_os_init() -> u64 {
+    rt_os_stack_guard_install_main();
     return 0;
 }
 fn negative(n: u64) -> u64 {
@@ -481,31 +482,83 @@ fn rt_os_pipe(fds: u64, flags: u64) -> u64 {
     }
     return r;
 }
-pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
-    if n == 0 {
-        return rt_os_result(raw_import("read", a, b, c));
+// open(2) with the runtime's Linux flags: shared by rt_call and the failure path's rt_create_file.
+fn rt_os_open(a: u64, b: u64, c: u64) -> u64 {
+    // open(2) is variadic in C, and Apple arm64 passes variadic arguments on the stack, so the
+    // mode in a register never reaches it: a created file came out mode 0000. Create it, then
+    // give it the mode (less the umask) with fchmod - only when this call created it.
+    fl := rt_os_open_flags(b);
+    mut created := 0;
+    if (fl & 512) != 0 {
+        if raw_import("access", a, 0, 0) != 0 {
+            created = 1;
+        }
     }
+    fd := raw_import("open", a, fl, c);
+    if (created != 0) && (fd != 0.wrap_sub(1)) && (fd != 4294967295) {
+        mask := raw_import("umask", 0, 0, 0);
+        raw_import("umask", mask, 0, 0);
+        raw_import("fchmod", fd, c - (c & mask), 0);
+    }
+    return rt_os_result(fd);
+    
+}
+// The calls the runtime's own machinery makes - writing a report, exiting, parking and waking a
+// thread, yielding, sleeping, the clock, unmapping - in a dispatcher that offers nothing else, so the
+// failure path (rt_syscall_low) reaches none of the socket, file or process arms of rt_call, which
+// allocate (docs/design/effects.md).
+fn rt_call_low(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 1 {
         return rt_os_result(raw_import("write", a, b, c));
     }
-    if n == 2 {
-        // open(2) is variadic in C, and Apple arm64 passes variadic arguments on the stack, so the
-        // mode in a register never reaches it: a created file came out mode 0000. Create it, then
-        // give it the mode (less the umask) with fchmod - only when this call created it.
-        fl := rt_os_open_flags(b);
-        mut created := 0;
-        if (fl & 512) != 0 {
-            if raw_import("access", a, 0, 0) != 0 {
-                created = 1;
+    if n == 11 {
+        return rt_os_result(raw_import("munmap", a, b, 0));
+    }
+    if n == 24 {
+        return rt_os_result(raw_import("sched_yield", 0, 0, 0));
+    }
+    if n == 35 {
+        return rt_os_result(raw_import("nanosleep", a, b, 0));
+    }
+    if n == 39 {
+        return raw_import("getpid", 0, 0, 0);
+    }
+    if (n == 60) + (n == 231) {
+        raw_import("_exit", a, 0, 0);
+        return 0;
+    }
+    if n == 62 {
+        return rt_os_result(raw_import("kill", a, b, 0));
+    }
+    if n == 202 {
+        // The portable scheduler's futex encoding: bit 7 private, bit 0 wake. __ulock_wait compares
+        // the low 32 bits of the word with `value` and sleeps; ULF_WAKE_ALL (0x100) is used unless
+        // the caller asked for exactly one waiter. __ulock_wait/__ulock_wake are libSystem entry
+        // points (the ones pthread_cond uses), and both report failure as -1/errno like the rest of
+        // the libc boundary.
+        if (b & 1) != 0 {
+            mut flags := 1;
+            if c != 1 {
+                flags = 257; // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL
             }
+            return rt_os_result(raw_import("___ulock_wake", flags, a, 0, 0));
         }
-        fd := raw_import("open", a, fl, c);
-        if (created != 0) && (fd != 0.wrap_sub(1)) && (fd != 4294967295) {
-            mask := raw_import("umask", 0, 0, 0);
-            raw_import("umask", mask, 0, 0);
-            raw_import("fchmod", fd, c - (c & mask), 0);
-        }
-        return rt_os_result(fd);
+        return rt_os_result(raw_import("___ulock_wait", 1, a, c, 0));
+    }
+    if n == 228 {
+        return rt_os_result(raw_import("clock_gettime", rt_os_clock(a), b, 0));
+    }
+    return 0.wrap_sub(38);
+}
+pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
+    if (n == 1) || (n == 11) || (n == 24) || (n == 35) || (n == 39) || (n == 60) || (n == 231) || (n == 62) || (n == 202) || (n == 228) {
+        return rt_call_low(n, a, b, c);
+    }
+    if n == 0 {
+        return rt_os_result(raw_import("read", a, b, c));
+    }
+    if n == 2 {
+        return rt_os_open(a, b, c);
     }
     if n == 3 {
         return rt_os_result(raw_import("close", a, 0, 0));
@@ -525,20 +578,8 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 10 {
         return rt_os_result(raw_import("mprotect", a, b, c));
     }
-    if n == 11 {
-        return rt_os_result(raw_import("munmap", a, b, 0));
-    }
-    if n == 24 {
-        return rt_os_result(raw_import("sched_yield", 0, 0, 0));
-    }
     if n == 28 {
         return rt_os_result(raw_import("madvise", a, b, c));
-    }
-    if n == 35 {
-        return rt_os_result(raw_import("nanosleep", a, b, 0));
-    }
-    if n == 39 {
-        return raw_import("getpid", 0, 0, 0);
     }
     if n == 57 {
         return rt_os_result(raw_import("fork", 0, 0, 0));
@@ -564,24 +605,14 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 59 {
         return rt_os_result(raw_import("execve", a, b, c));
     }
-    if (n == 60) + (n == 231) {
-        raw_import("_exit", a, 0, 0);
-        return 0;
-    }
     if n == 61 {
         return rt_os_result(raw_import("wait4", a, b, c, 0));
-    }
-    if n == 62 {
-        return rt_os_result(raw_import("kill", a, b, 0));
     }
     if n == 204 {
         return rt_os_cpus(b, c);
     }
     if n == 217 {
         return rt_os_dirents(a, b, c);
-    }
-    if n == 228 {
-        return rt_os_result(raw_import("clock_gettime", rt_os_clock(a), b, 0));
     }
     if n == 258 {
         return rt_os_result(raw_import("mkdir", b, c, 0));
@@ -594,21 +625,6 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     }
     if n == 271 {
         return rt_os_result(raw_import("poll", a, b, 0.wrap_sub(1)));
-    }
-    if n == 202 {
-        // The portable scheduler's futex encoding: bit 7 private, bit 0 wake. __ulock_wait compares
-        // the low 32 bits of the word with `value` and sleeps; ULF_WAKE_ALL (0x100) is used unless
-        // the caller asked for exactly one waiter. __ulock_wait/__ulock_wake are libSystem entry
-        // points (the ones pthread_cond uses), and both report failure as -1/errno like the rest of
-        // the libc boundary.
-        if (b & 1) != 0 {
-            mut flags := 1;
-            if c != 1 {
-                flags = 257; // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL
-            }
-            return rt_os_result(raw_import("___ulock_wake", flags, a, 0, 0));
-        }
-        return rt_os_result(raw_import("___ulock_wait", 1, a, c, 0));
     }
     return 0.wrap_sub(38);
 }
@@ -1011,8 +1027,47 @@ fn rt_os_stack_handler(sig: u64, info: u64, ctx: u64) -> u64 {
     if rt_os_stack_guard_hit(addr) != 0 {
         rt_stack_overflow();
     }
+    // The main thread running out of stack: the handler is on the alternate stack the main thread
+    // installed at start, and the frames below are intact, so the faulting statement is named.
+    if (ctx != 0) & (rt_current() == 0) {
+        if rt_os_main_stack_hit(addr, rt_os_ctx_sp(ctx)) != 0 {
+            rt_stack_overflow_at(rt_stack_site_for_pc(rt_os_ctx_pc(ctx)));
+        }
+    }
     raw_import("signal", sig, 0, 0);
     return 0;
+}
+// As os-linux.grl: a fault within 64 KiB below the interrupted stack pointer (or a page above it)
+// is the stack running out; any other address is the program's own pointer.
+fn rt_os_main_stack_hit(addr: u64, sp: u64) -> u64 {
+    window := 65536;
+    if sp <= window {
+        return 0;
+    }
+    return (sp - window <= addr) && (addr < sp + 4096);
+}
+// Darwin's ucontext_t points at its mcontext from offset 48. arm64: __es (16 bytes) then __ss
+// {x0..x28, fp, lr, sp, pc}, so sp at 264 and pc at 272; x86-64: __es (16) then __ss {rax, rbx,
+// rcx, rdx, rdi, rsi, rbp, rsp, r8..r15, rip}, so rsp at 72 and rip at 144.
+fn rt_os_ctx_sp(ctx: u64) -> u64 {
+    mc := raw_load(ctx + 48);
+    if mc == 0 {
+        return 0;
+    }
+    if raw_target() == 11 {
+        return raw_load(mc + 264);
+    }
+    return raw_load(mc + 72);
+}
+fn rt_os_ctx_pc(ctx: u64) -> u64 {
+    mc := raw_load(ctx + 48);
+    if mc == 0 {
+        return 0;
+    }
+    if raw_target() == 11 {
+        return raw_load(mc + 272);
+    }
+    return raw_load(mc + 144);
 }
 // Darwin's struct sigaction is {handler, sigset_t mask (4 bytes), int flags}: the flags live in the
 // high half of the second word. SA_ONSTACK | SA_SIGINFO.
@@ -1022,7 +1077,7 @@ fn rt_os_stack_guard_signal(sig: u64, words: u64) -> u64 {
     raw_store(sa + 8, 279172874240);
     return rt_os_result(raw_import("sigaction", sig, sa, 0));
 }
-fn rt_os_stack_guard_install() -> u64 {
+fn rt_os_stack_guard_prepare() -> u64 {
     words := rt_state_stack_guard();
     if raw_atomic_load(words + 8) != 2 {
         if raw_atomic_cas(words + 8, 0, 1) == 0 {
@@ -1038,6 +1093,33 @@ fn rt_os_stack_guard_install() -> u64 {
             }
         }
     }
+    return 0;
+}
+// The main thread's alternate stack and handlers, installed at start: a main-stack overflow reports
+// `error: stack overflow` and the statement it happened in, as on Linux.
+fn rt_os_stack_guard_install_main() -> u64 {
+    words := rt_state_stack_guard();
+    rt_os_stack_guard_prepare();
+    word := rt_state_stack_alt_main();
+    mut base := raw_load(word);
+    if base == 0 {
+        base = raw_map(65536);
+        if rt_error(base) != 0 {
+            return 0;
+        }
+        raw_store(word, base);
+    }
+    // Darwin stack_t: {sp, size, flags}, kept in the mapping's first words.
+    raw_store(base, base + 64);
+    raw_store(base + 8, 65536 - 64);
+    raw_store(base + 16, 0);
+    rt_os_result(raw_import("sigaltstack", base, 0, 0));
+    rt_os_stack_guard_signal(11, words); // SIGSEGV
+    return rt_os_stack_guard_signal(10, words); // SIGBUS on Darwin
+}
+fn rt_os_stack_guard_install() -> u64 {
+    words := rt_state_stack_guard();
+    rt_os_stack_guard_prepare();
     w := rt_worker_self();
     if w != 0 {
         mut base := raw_load(w + 88);

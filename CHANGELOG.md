@@ -163,6 +163,9 @@ decision.
 - **Faster development builds:** a loop whose condition is `a && b` no longer jumps over a dead line on every iteration (the SIMD dot product runs 5% fewer instructions).
 
 - **Fix (Arc data race):** cloning and dropping `rc::Arc` handles on several threads no longer reads and writes the block's count word with plain loads and stores. Each count is now borrowed where it lies and changed with one atomic read-modify-write: `fetch_add_relaxed` to clone, `fetch_sub_release` to drop, and an acquire fence before the last handle drops the value and frees the block. `grail run --check` reported the race in `thread-detached-all-finished-before-exit-leak-check-passes` and `chan-bounded-close-and-mpmc-checksum`; both now run clean.
+- **macOS runtime errors:** a failed check or abort on macOS names its source location (` --> file:line:col`) and frames, and a main-thread stack overflow prints `error: stack overflow` with the statement, as on Linux.
+
+- **macOS runtime errors:** a failed check or stack overflow names its source location (` --> file:line:col`) and a main-thread stack overflow reports `error: stack overflow`, as on Linux. The failure path uses an allocation-free dispatcher, so `@no_alloc` code compiles for macOS again.
 
 - **Checking interpreter: uninitialized reads.** A read of bytes of an `alloc_uninit` block that nothing has written yet is reported with the block's allocation site (natively it reads the allocator's zeroes).
 

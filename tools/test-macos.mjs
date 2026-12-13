@@ -84,7 +84,8 @@ const files = { 'macos-x86_64': 'x86_64', 'macos-aarch64': 'arm64' };
 // Every section a Grail Mach-O object may carry: code, read-only data (constants and the runtime's
 // diagnostic strings), C strings and zero-fill. A section outside this set means an ELF name or a
 // typo reached the assembler.
-const machoSections = new Set(['__text', '__const', '__cstring', '__bss', '__DATA', '__data']);
+// __grail_sites and __grail_funcs: the statement and function tables a runtime error is located with.
+const machoSections = new Set(['__text', '__const', '__cstring', '__bss', '__DATA', '__data', '__grail_sites', '__grail_funcs']);
 let objects = 0, executables = 0;
 
 for (const target of machoTargets) {
