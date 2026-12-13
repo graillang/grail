@@ -15512,6 +15512,8 @@ const CALL_NO_BLOCK: u64 = 67108864;
 const CALL_DET: u64 = 134217728;
 const CALL_BOUNDS: u64 = 251658240;
 const FX_EDGE_INVOKE: u64 = 34359738368;
+// The invocation obligation of a lock_with callback, reported as a lock rule (G4).
+const FX_EDGE_LOCK: u64 = 68719476736;
 // Invocation bits moved to the cleanup positions, so both bounds share one edge encoding.
 fn invoke_as_drop(bits: u64) -> u64 {
     return (bits & CALL_BOUNDS) >> 8;
@@ -40098,6 +40100,13 @@ fn fx_cleanup_report<a>(c: &a mut C) {
         } else if ((kind & DROP_DET) != 0) && (c.fx_det[to - 1] != 0) {
             what = copy_bytes("may observe or change state outside its inputs");
         }
+        if (what.len() != 0) && ((kind & FX_EDGE_LOCK) != 0) {
+            mut help := copy_bytes("it runs while the mutex is held, so it cannot lock, join, park or sleep, and this one ");
+            push_bytes(&mut help, what);
+            push_bytes(&mut help, "; take two locks together with `sync::lock_all`");
+            diag_help(&mut c, help);
+            fx_fail(&mut c, c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("a lock_with callback must not block"));
+        }
         if what.len() != 0 {
             mut help := u8[];
             mut bound := copy_bytes("Fn<");
@@ -47631,7 +47640,24 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                 // `f("hi")` for `fn f(s: &[u8])`: static zero-alloc `&[u8]`.
                 v = static_literal_view(&mut c, c.params[template_first + argi]);
             } else {
-                v = expr_expected(&mut c, 0, context);
+                // A named function given for a parameter whose callable type bounds invocation
+                // (`f: FnMut<no_block>(..)`, or `F` bounded so): parsed with that type as its hint,
+                // so function_value proves the bound against the function it names even while the
+                // call's type arguments are not all fixed yet.
+                mut want := context;
+                if (want == NO_TYPE) && (argi < count) && (c.raw == 0) && (kind(&mut c) == 1)
+                    && ((kind_at(&mut c, c.pos + 1) == 44) || (kind_at(&mut c, c.pos + 1) == 41)) {
+                    formal := c.params[template_first + argi];
+                    mut bounded := callable_formal(&mut c, f - 1, formal);
+                    if bounded == NO_TYPE {
+                        bounded = formal;
+                    }
+                    if is_type_id(bounded) && ((ty_kind(&mut c, bounded) == 20) || (ty_kind(&mut c, bounded) == 12))
+                        && ((ty_mode(&mut c, bounded) & CALL_BOUNDS) != 0) {
+                        want = bounded;
+                    }
+                }
+                v = expr_expected(&mut c, 0, want);
             }
             c.lent_arg_at = 0;
             aend := c.pos;
@@ -58698,13 +58724,28 @@ fn mutex_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
     }
     context := expr(&mut c, 0);
     expect(&mut c, ",");
-    callee := expr(&mut c, 0);
+    // G4: a lock callback cannot block - it cannot lock, join, park or sleep - so no lock is ever
+    // held across a wait. A named function takes the `fn<no_block>` bound here and is proven once
+    // effects are solved (E6150); a function value must carry the bound in its type.
+    bounded := intern_args(&mut c, 12, 0, CALL_NO_BLOCK, u64[], u64[]);
+    edges_before := c.fx_edge_from.len();
+    callee := expr_expected(&mut c, 0, bounded);
+    for e in c.fx_edge_from.len() - edges_before {
+        at := edges_before + e;
+        if (c.fx_edge_kind[at] & FX_EDGE_INVOKE) != 0 {
+            c.fx_edge_kind[at] = c.fx_edge_kind[at] | FX_EDGE_LOCK;
+        }
+    }
     expect(&mut c, ")");
     input := callee.t;
     function := deref(&mut c, callee);
     fty := function.ty;
     if ty_kind(&mut c, fty) != 12 {
         fail(&mut c, "lock_with requires a callable");
+    }
+    if (c.raw == 0) && ((ty_mode(&mut c, fty) & CALL_NO_BLOCK) == 0) {
+        diag_help(&mut c, "name the function, or bound the value's type `fn<no_block>`; to hold two locks use `sync::lock_all`");
+        fail(&mut c, "a lock_with callback must not block");
     }
     signature := type_args(&mut c, fty);
     result := ty_arg(&mut c, fty);

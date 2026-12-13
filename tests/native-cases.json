@@ -14069,21 +14069,6 @@
     ]
   },
   {
-    "name": "sched-join-while-holding-mutex-does-not-deadlock",
-    "note": "A task holds a mutex across parallel passes whose leaves never touch it, while other tasks fork jobs that take the same mutex. A waiter only takes work forked by the job it waits for, so the holder never runs a lock-taking job on its own frames; when locks are tracked per record (gaps12-sync) a waiter that holds one will not help at all.",
-    "files": [
-      "tests/sched/join_holding_mutex.grl"
-    ],
-    "modules": [
-      "lib/pool.grl",
-      "lib/core.grl"
-    ],
-    "stdout": "1\n",
-    "targets": [
-      "x86_64"
-    ]
-  },
-  {
     "name": "sched-job-failure-is-contained",
     "note": "A task forks eight chunks over its own vector and one fails an index check while the others are still writing. The failing stack waits for its outstanding forks, then the failure is re-raised at the join and the task is contained: try_join returns the check's message with the original statement and the line naming the join, a sibling task's result is intact, and the process keeps running. Native only: an LLVM build carries no statement table, so a site cannot be named there (an LLVM backend gap, recorded in concurrency-stages-5-7.md).",
     "files": [
@@ -16392,9 +16377,11 @@
   {
     "name": "mutex-waiters-park-burn-no-cpu",
     "timing": true,
-    "source": "use host;\nstruct Shared { m: Mutex<u64> }\n// Process user + system time in clock ticks (1/100 s), from /proc/self/stat fields 14 and 15.\nfn cpu_ticks() -> u64 {\n    text := host::read_file(\"/proc/self/stat\");\n    mut i := 0;\n    while text[i] != 41 {\n        i += 1;\n    }\n    mut field := 2;\n    mut total := 0;\n    mut n := 0;\n    while i < text.len() {\n        c := text[i];\n        if c == 32 {\n            if (field == 14) || (field == 15) {\n                total += n;\n            }\n            field += 1;\n            n = 0;\n        } else if (c >= 48) && (c <= 57) {\n            n = n * 10 + (c - 48).u64();\n        }\n        i += 1;\n    }\n    return total;\n}\nfn hold<a>(v: &a mut u64, ms: u64) -> u64 {\n    host::sleep_ms(ms);\n    v.* += 1;\n    return v.*;\n}\nfn bump<a>(v: &a mut u64, by: u64) -> u64 {\n    v.* += by;\n    return v.*;\n}\nfn holder(n: u64, s: &Shared) -> u64 {\n    return s.m.lock_with(300, hold);\n}\nfn waiter(n: u64, s: &Shared) -> u64 {\n    host::sleep_ms(30);\n    return s.m.lock_with(1, bump);\n}\nfn body<sc>(scope: &sc Scope<(&Shared)>, s: &Shared) -> u64 {\n    mut many := Task<u64>[];\n    many.push(scope.spawn(0, holder));\n    for i in 8 {\n        many.push(scope.spawn(i, waiter));\n    }\n    mut last := 0;\n    while let Some(t) = many.pop() {\n        r := t.join();\n        if last < r { last = r; }\n    }\n    return last;\n}\nfn main() {\n    s := Shared { m: Mutex::new(0) };\n    before := cpu_ticks();\n    start := host::now_ms();\n    println(task_scope(&s, body));\n    wall := host::now_ms() - start;\n    used := (cpu_ticks() - before) * 10;\n    // Eight waiters through a 300 ms hold: parked, they burn (almost) nothing.\n    println((wall >= 300) && (used < 100));\n}\n",
+    "source": "use host;\nuse sync;\nstruct Shared { m: Mutex<u64> }\n// Process user + system time in clock ticks (1/100 s), from /proc/self/stat fields 14 and 15.\nfn cpu_ticks() -> u64 {\n    text := host::read_file(\"/proc/self/stat\");\n    mut i := 0;\n    while text[i] != 41 {\n        i += 1;\n    }\n    mut field := 2;\n    mut total := 0;\n    mut n := 0;\n    while i < text.len() {\n        c := text[i];\n        if c == 32 {\n            if (field == 14) || (field == 15) {\n                total += n;\n            }\n            field += 1;\n            n = 0;\n        } else if (c >= 48) && (c <= 57) {\n            n = n * 10 + (c - 48).u64();\n        }\n        i += 1;\n    }\n    return total;\n}\nfn hold<a>(v: &a mut u64, ms: u64) -> u64 {\n    host::sleep_ms(ms);\n    v.* += 1;\n    return v.*;\n}\nfn bump<a>(v: &a mut u64, by: u64) -> u64 {\n    v.* += by;\n    return v.*;\n}\n// A lock_with callback cannot sleep (G4); the hold that makes the waiters park takes the lock through\n// the library's audited escape instead.\nfn holder(n: u64, s: &Shared) -> u64 {\n    unsafe {\n        return sync::lock_ordered_with(&s.m, 300, hold);\n    }\n}\nfn waiter(n: u64, s: &Shared) -> u64 {\n    host::sleep_ms(30);\n    return s.m.lock_with(1, bump);\n}\nfn body<sc>(scope: &sc Scope<(&Shared)>, s: &Shared) -> u64 {\n    mut many := Task<u64>[];\n    many.push(scope.spawn(0, holder));\n    for i in 8 {\n        many.push(scope.spawn(i, waiter));\n    }\n    mut last := 0;\n    while let Some(t) = many.pop() {\n        r := t.join();\n        if last < r { last = r; }\n    }\n    return last;\n}\nfn main() {\n    s := Shared { m: Mutex::new(0) };\n    before := cpu_ticks();\n    start := host::now_ms();\n    println(task_scope(&s, body));\n    wall := host::now_ms() - start;\n    used := (cpu_ticks() - before) * 10;\n    // Eight waiters through a 300 ms hold: parked, they burn (almost) nothing.\n    println((wall >= 300) && (used < 100));\n}\n",
     "modules": [
-      "lib/core.grl"
+      "lib/core.grl",
+      "lib/sync.grl",
+      "lib/time.grl"
     ],
     "stdout": "9\ntrue\n",
     "targets": [
@@ -16426,7 +16413,7 @@
   },
   {
     "name": "mutex-waiter-sees-poison-when-holder-fails",
-    "source": "use host;\nstruct Shared { m: Mutex<u64> }\nfn slow_bad<a>(v: &a mut u64, n: u64) -> u64 {\n    host::sleep_ms(100);\n    w := u64[1];\n    return w[n];\n}\nfn peek<a>(v: &a mut u64, n: u64) -> u64 { return v.*; }\nfn fails(n: u64, s: &Shared) -> u64 {\n    return s.m.lock_with(3, slow_bad);\n}\nfn waits(n: u64, s: &Shared) -> u64 {\n    host::sleep_ms(20);\n    return s.m.lock_with(0, peek);\n}\nfn body<sc>(scope: &sc Scope<(&Shared)>, s: &Shared) -> u64 {\n    a := scope.spawn(0, fails);\n    b := scope.spawn(0, waits);\n    // The waiter is parked on the lock when its holder fails: it is woken and sees the poison.\n    match b.try_join() {\n        TaskFailure(e) => { println(\"waiter: {}\", e.kind); },\n        u64(v) => { println(v); }\n    }\n    match a.try_join() {\n        TaskFailure(e) => { println(\"holder: {}\", e.message); },\n        u64(v) => { println(v); }\n    }\n    return 0;\n}\nfn main() {\n    s := Shared { m: Mutex::new(0) };\n    println(task_scope(&s, body));\n}\n",
+    "source": "use host;\nstruct Shared { m: Mutex<u64> }\nfn slow_bad<a>(v: &a mut u64, n: u64) -> u64 {\n    // Holds the lock for 100 ms without waiting: a lock callback cannot sleep.\n    until := host::now_ms() + 100;\n    while host::now_ms() < until {}\n    w := u64[1];\n    return w[n];\n}\nfn peek<a>(v: &a mut u64, n: u64) -> u64 { return v.*; }\nfn fails(n: u64, s: &Shared) -> u64 {\n    return s.m.lock_with(3, slow_bad);\n}\nfn waits(n: u64, s: &Shared) -> u64 {\n    host::sleep_ms(20);\n    return s.m.lock_with(0, peek);\n}\nfn body<sc>(scope: &sc Scope<(&Shared)>, s: &Shared) -> u64 {\n    a := scope.spawn(0, fails);\n    b := scope.spawn(0, waits);\n    // The waiter is parked on the lock when its holder fails: it is woken and sees the poison.\n    match b.try_join() {\n        TaskFailure(e) => { println(\"waiter: {}\", e.kind); },\n        u64(v) => { println(v); }\n    }\n    match a.try_join() {\n        TaskFailure(e) => { println(\"holder: {}\", e.message); },\n        u64(v) => { println(v); }\n    }\n    return 0;\n}\nfn main() {\n    s := Shared { m: Mutex::new(0) };\n    println(task_scope(&s, body));\n}\n",
     "stdout": "waiter: 17\nholder: index 3 out of bounds for length 1\n0\n",
     "targets": [
       "x86_64"
@@ -21278,30 +21265,30 @@
   },
   {
     "name": "closure-owned-through-lock-with-runs",
-    "source": "use sync;\nstruct Spec { body: Fn<Owned, Share>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run(b: &mut Box, i: u64) -> u64 { return (b.jobs[i].body)(10); }\nfn add(m: &Mutex<Box>, f: Fn<Owned, Share>(u64) -> u64) { r := m.lock_with(Spec{body: f}, keep); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    add(m, |x: u64| -> u64 { return x + 1; });\n    q := p.*;\n    add(m, |x: u64| -> u64 { return x + q; });\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock_with(0, run));\n    println(m.lock_with(1, run));\n}\n",
+    "source": "use sync;\nstruct Spec { body: Fn<Owned, Share, no_block, drop(no_block)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run(b: &mut Box, i: u64) -> u64 { return (b.jobs[i].body)(10); }\nfn add(m: &Mutex<Box>, f: Fn<Owned, Share, no_block, drop(no_block)>(u64) -> u64) { r := m.lock_with(Spec{body: f}, keep); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    add(m, |x: u64| -> u64 { return x + 1; });\n    q := p.*;\n    add(m, |x: u64| -> u64 { return x + q; });\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock_with(0, run));\n    println(m.lock_with(1, run));\n}\n",
     "modules": [
       "lib/sync.grl"
     ],
     "stdout": "11\n15\n",
-    "note": "the spelling that keeps a closure passed through an intermediate function: `Fn<Owned, Share>` on the parameter and the field. A non-capturing literal and one capturing a local copy are stored through `lock_with` and called later"
+    "note": "the spelling that keeps a closure passed through an intermediate function: `Fn<Owned, Share>` on the parameter and the field. A non-capturing literal and one capturing a local copy are stored through `lock_with` and called later The closures are bounded `no_block, drop(no_block)`: they are stored and called inside lock_with callbacks, which cannot block (G4)."
   },
   {
     "name": "closure-owned-field-reference-param-through-lock-with",
-    "source": "use sync;\nstruct T { x: u64 }\nunsafe struct Spec: transferable, shareable { body: Fn<Share, Owned>((&T), u64) -> u64, deps: u64[] }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(&T{x: x}, b.jobs[0].deps.len()); }\nfn store(m: &Mutex<Box>, f: Fn<Share, Owned>((&T), u64) -> u64) -> u64 {\n    return m.lock_with(Spec{body: f, deps: u64[1, 2]}, keep);\n}\nfn main() {\n    m := Mutex::new(Box{jobs: Spec[]});\n    println(store(&m, |t: &T, k: u64| -> u64 { return t.x * k; }));\n    println(m.lock_with(7, run0));\n}\n",
+    "source": "use sync;\nstruct T { x: u64 }\nunsafe struct Spec: transferable, shareable { body: Fn<Share, Owned, no_block, drop(no_block)>((&T), u64) -> u64, deps: u64[] }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(&T{x: x}, b.jobs[0].deps.len()); }\nfn store(m: &Mutex<Box>, f: Fn<Share, Owned, no_block, drop(no_block)>((&T), u64) -> u64) -> u64 {\n    return m.lock_with(Spec{body: f, deps: u64[1, 2]}, keep);\n}\nfn main() {\n    m := Mutex::new(Box{jobs: Spec[]});\n    println(store(&m, |t: &T, k: u64| -> u64 { return t.x * k; }));\n    println(m.lock_with(7, run0));\n}\n",
     "modules": [
       "lib/sync.grl"
     ],
     "stdout": "0\n14\n",
-    "note": "a record whose closure field is `Fn<.., Owned>` holds no borrow its type cannot show (the type names what the closure borrows), so it moves into `lock_with`'s context; a reference the closure only takes as a parameter is not a capture. The call-scoped `Fn(..)` shapes stay refused (`closure-hidden-loan-*`)"
+    "note": "a record whose closure field is `Fn<.., Owned>` holds no borrow its type cannot show (the type names what the closure borrows), so it moves into `lock_with`'s context; a reference the closure only takes as a parameter is not a capture. The call-scoped `Fn(..)` shapes stay refused (`closure-hidden-loan-*`) The closures are bounded `no_block, drop(no_block)`: they are stored and called inside lock_with callbacks, which cannot block (G4)."
   },
   {
     "name": "closure-record-built-at-literal-through-lock-with-runs",
-    "source": "use sync;\nstruct Spec { body: Fn<Share>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(x); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    q := p.*;\n    r := m.lock_with(Spec{body: |x: u64| -> u64 { return x + q; }}, keep);\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock_with(1, run0));\n}\n",
+    "source": "use sync;\nstruct Spec { body: Fn<Share, no_block, drop(no_block)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(x); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    q := p.*;\n    r := m.lock_with(Spec{body: |x: u64| -> u64 { return x + q; }}, keep);\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock_with(1, run0));\n}\n",
     "modules": [
       "lib/sync.grl"
     ],
     "stdout": "6\n",
-    "note": "a record built where its closure is written, capturing a local copy, moved into `lock_with` and called after the submitting function returned"
+    "note": "a record built where its closure is written, capturing a local copy, moved into `lock_with` and called after the submitting function returned The closures are bounded `no_block, drop(no_block)`: they are stored and called inside lock_with callbacks, which cannot block (G4)."
   },
   {
     "name": "inline-mulq-slot-not-in-rdx",
@@ -25191,7 +25178,7 @@
   {
     "name": "sync-lock-all-opposite-orders",
     "note": "sync::lock_all takes two mutexes in address order whatever the argument order: eight tasks moving value both ways between two accounts finish and conserve the total; the same mutex twice fails the caller.",
-    "source": "use sync;\nuse host;\n// sync::lock_all takes both locks in one order whatever the argument order, so tasks moving money\n// both ways between two accounts never deadlock, and the total is conserved. The same mutex twice\n// fails the caller.\nstruct Bank { a: Mutex<u64>, b: Mutex<u64> }\nfn move_one<x, y>(from: &x mut u64, to: &y mut u64, n: u64) -> u64 {\n    if from.* >= n {\n        from.* -= n;\n        to.* += n;\n    }\n    return from.* + to.*;\n}\nfn read<a>(v: &a mut u64, k: u64) -> u64 {\n    return v.*;\n}\nfn forth(n: u64, bank: &Bank) -> u64 {\n    for i in 20000 {\n        sync::lock_all(&bank.a, &bank.b, 1, move_one);\n    }\n    return 0;\n}\nfn back(n: u64, bank: &Bank) -> u64 {\n    for i in 20000 {\n        sync::lock_all(&bank.b, &bank.a, 1, move_one);\n    }\n    return 0;\n}\nfn twice(n: u64, bank: &Bank) -> u64 {\n    return sync::lock_all(&bank.a, &bank.a, 1, move_one);\n}\nfn body<s>(sc: &s Scope<(&Bank)>, bank: &Bank) -> u64 {\n    mut all := Task<u64>[];\n    for i in 4 {\n        all.push(sc.spawn(i, forth));\n        all.push(sc.spawn(i, back));\n    }\n    while let Some(t) = all.pop() {\n        t.join();\n    }\n    match sc.spawn(0, twice).try_join() {\n        TaskFailure(e) => { println(e.message); },\n        u64(v) => { println(v); }\n    }\n    return bank.a.lock_with(0, read) + bank.b.lock_with(0, read);\n}\nfn main() {\n    bank := Bank { a: Mutex::new(500), b: Mutex::new(500) };\n    println(task_scope(&bank, body));\n}\n",
+    "source": "use sync;\nuse host;\n// sync::lock_all takes both locks in one order whatever the argument order, so tasks moving money\n// both ways between two accounts never deadlock, and the total is conserved. The same mutex twice\n// fails the caller.\nstruct Bank { a: Mutex<u64>, b: Mutex<u64> }\nfn move_one(from: &mut u64, to: &mut u64, n: u64) -> u64 {\n    if from.* >= n {\n        from.* -= n;\n        to.* += n;\n    }\n    return from.* + to.*;\n}\nfn read<a>(v: &a mut u64, k: u64) -> u64 {\n    return v.*;\n}\nfn forth(n: u64, bank: &Bank) -> u64 {\n    for i in 20000 {\n        sync::lock_all(&bank.a, &bank.b, 1, move_one);\n    }\n    return 0;\n}\nfn back(n: u64, bank: &Bank) -> u64 {\n    for i in 20000 {\n        sync::lock_all(&bank.b, &bank.a, 1, move_one);\n    }\n    return 0;\n}\nfn twice(n: u64, bank: &Bank) -> u64 {\n    return sync::lock_all(&bank.a, &bank.a, 1, move_one);\n}\nfn body<s>(sc: &s Scope<(&Bank)>, bank: &Bank) -> u64 {\n    mut all := Task<u64>[];\n    for i in 4 {\n        all.push(sc.spawn(i, forth));\n        all.push(sc.spawn(i, back));\n    }\n    while let Some(t) = all.pop() {\n        t.join();\n    }\n    match sc.spawn(0, twice).try_join() {\n        TaskFailure(e) => { println(e.message); },\n        u64(v) => { println(v); }\n    }\n    return bank.a.lock_with(0, read) + bank.b.lock_with(0, read);\n}\nfn main() {\n    bank := Bank { a: Mutex::new(500), b: Mutex::new(500) };\n    println(task_scope(&bank, body));\n}\n",
     "modules": [
       "lib/sync.grl",
       "lib/time.grl"
@@ -25291,5 +25278,69 @@
     "flags": [
       "--release"
     ]
+  },
+  {
+    "name": "lock-callback-cannot-join",
+    "note": "G4: a lock_with callback cannot block - here it forks and joins a parallel pass while holding the mutex, which other tasks' jobs also lock. That used to rely on waiters never helping with lock-taking jobs; now the callback is refused.",
+    "files": [
+      "tests/sched/join_holding_mutex.grl"
+    ],
+    "modules": [
+      "lib/pool.grl",
+      "lib/core.grl"
+    ],
+    "reject": true,
+    "diagnostic": "a lock_with callback must not block"
+  },
+  {
+    "name": "lock-callback-cannot-sleep",
+    "note": "G4: a lock_with callback that sleeps is refused, with the chain that blocks.",
+    "source": "use host;\nfn nap(v: &mut u64, n: u64) -> u64 { host::sleep_ms(1); v.* }\nfn main() { m := Mutex::new(1); println(m.lock_with(2, nap)); }\n",
+    "reject": true,
+    "diagnostic": "a lock_with callback must not block"
+  },
+  {
+    "name": "lock-callback-cannot-lock-again",
+    "note": "G4: a lock_with callback that takes another lock is refused; two locks are taken together with sync::lock_all.",
+    "source": "fn inner(v: &mut u64, n: u64) -> u64 { v.* }\nstruct S { a: Mutex<u64>, b: Mutex<u64> }\nfn outer(v: &mut u64, s: &S) -> u64 { return s.b.lock_with(0, inner); }\nfn main() { s := S { a: Mutex::new(1), b: Mutex::new(2) }; println(s.a.lock_with(&s, outer)); }\n",
+    "reject": true,
+    "diagnostic": "a lock_with callback must not block"
+  },
+  {
+    "name": "lock-callback-value-needs-bound",
+    "note": "G4: a function value without the `fn<no_block>` bound cannot be a lock_with callback; the bounded parameter can.",
+    "source": "fn bump(v: &mut u64, n: u64) -> u64 { v.* += n; v.* }\nfn go(m: &Mutex<u64>, f: fn(&mut u64, u64) -> u64) -> u64 { return m.lock_with(1, f); }\nfn main() { m := Mutex::new(1); println(go(&m, bump)); }\n",
+    "reject": true,
+    "diagnostic": "a lock_with callback must not block"
+  },
+  {
+    "name": "lock-callback-bounded-value-runs",
+    "note": "G4: a `fn<no_block>` value is a lock_with callback, proven where the named function is passed.",
+    "source": "fn bump(v: &mut u64, n: u64) -> u64 { v.* += n; v.* }\nfn go(m: &Mutex<u64>, f: fn<no_block>(&mut u64, u64) -> u64) -> u64 { return m.lock_with(1, f); }\nfn main() { m := Mutex::new(1); println(go(&m, bump)); }\n",
+    "stdout": "2\n"
+  },
+  {
+    "name": "lock-all-callback-cannot-block",
+    "note": "G4: sync::lock_all's callback is bounded `no_block`; a named function that sleeps is refused where it is passed to the generic callee.",
+    "source": "use sync;\nuse host;\nfn slow(a: &mut u64, b: &mut u64, n: u64) -> u64 { host::sleep_ms(1); a.* + b.* }\nfn main() { x := Mutex::new(1); y := Mutex::new(2); println(sync::lock_all(&x, &y, 0, slow)); }\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "callable invocation may violate the declared effect bound"
+  },
+  {
+    "name": "bound-generic-named-function-proven-where-passed",
+    "note": "A named function passed to a generic callee's bounded callable parameter (its result type still open when the argument is read) is proven against its own body where it is passed: the allocating one is refused even though a quiet function is named later in the same body.",
+    "source": "fn apply<R>(f: Fn<no_alloc>(u64) -> R) -> R {\n    return f(1);\n}\nfn noisy(x: u64) -> u64 {\n    v := u64[x];\n    return v.len();\n}\nfn quiet(x: u64) -> u64 {\n    return x;\n}\nfn keep(f: fn(u64) -> u64) -> u64 {\n    return f(1);\n}\nfn main() {\n    println(apply(noisy));\n    println(keep(quiet));\n}\n",
+    "reject": true,
+    "diagnostic": "callable invocation may violate the declared effect bound"
+  },
+  {
+    "name": "bound-generic-named-function-quiet-accepted",
+    "note": "The quiet function passed to the same generic bounded parameter is accepted (it used to be refused with 'name the function where the bounded callable is expected').",
+    "source": "fn apply<R>(f: Fn<no_alloc>(u64) -> R) -> R {\n    return f(1);\n}\nfn noisy(x: u64) -> u64 {\n    v := u64[x];\n    return v.len();\n}\nfn quiet(x: u64) -> u64 {\n    return x;\n}\nfn keep(f: fn(u64) -> u64) -> u64 {\n    return f(1);\n}\nfn main() {\n    println(apply(quiet));\n    println(keep(quiet));\n}\n",
+    "stdout": "1\n1\n"
   }
 ]

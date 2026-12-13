@@ -312,6 +312,8 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
 - **Live.** Share through `Mutex<T>` (`lock_with`), `Atomic<T>` and `rc::Arc<T>`. The bounds are
   `Send` (may move to another thread), `Share` (may be used from several at once) and `Owned` (holds
   no borrow).
+- **Live.** A lock callback cannot block: no other lock, join, park or sleep inside `lock_with` or
+  `sync::lock_all`. Take two locks together with `sync::lock_all`.
 - **Live.** Atomics are sequentially consistent by default. A weaker order is spelled and justified
   in a comment.
 - **Live.** Atomic `fetch_add` and `fetch_sub` are checked: they return `Some(previous)`, or `None`

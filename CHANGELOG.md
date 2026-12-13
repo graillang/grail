@@ -56,6 +56,8 @@
 
 - **Checking interpreter:** `grail run --check` and `grail test --check` execute the checked typed IR in an interpreter instead of building it. A use after free or double free stops the run with the access, allocation and free sites (status 99); blocks live at exit are named by allocation site; unmodelled constructs (threads, epoll, foreign calls, SIMD) are reported as unsupported (status 98). `bun tools/test-check.mjs` holds every runnable corpus case to its native output and reports coverage (1018 of 1149 at introduction).
 
+- **Breaking: lock callbacks cannot block (G4).** A `lock_with` callback and `sync::lock_all`'s are proven not to block: no other lock, join, park or sleep while a lock is held. A named function is checked where it is passed; a function value needs the `fn<no_block>` bound. A named function passed to a generic callee's bounded callable parameter is now checked there too, instead of being refused. `sync::lock_ordered_with` (unsafe) is the library's escape for lock-ordered structures. [Concurrency](book/chapters/concurrency.md)
+
 - **Raw pointer alignment:** `p.read()`, `p.write(v)`, `p.*` and `as_ref`/`as_mut` check that the address suits the pointee's alignment and fail naming it otherwise; `lib/bytes` and `lib/xxhash` read words with `read_unaligned`.
 
 - **Formatting:** pointer type arguments such as `mut_ptr<^Selector>()` and `<*mut T>` are no longer spaced as comparisons.

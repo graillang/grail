@@ -143,7 +143,8 @@ What the waiter sees:
 | `Once<T>` | until the first initialiser finishes | back to empty; the next caller initialises | transferable, shareable |
 
 Callbacks borrow for the call only (plain `Fn` / `FnMut` parameters) and results are `R: Owned`, so
-the guarded payload cannot leave a callback. Closure-bounds note 2.10: none of these types stores a
+the guarded payload cannot leave a callback. A `lock_with` or `sync::lock_all` callback cannot block
+(G4): the compiler proves it, so no lock is held across a wait. Closure-bounds note 2.10: none of these types stores a
 closure, behind a raw pointer or otherwise - each callback is called inside the method that
 received it - so neither rule is needed; `Thread<R>` is `Owned` by construction.
 

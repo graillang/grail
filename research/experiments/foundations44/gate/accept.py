@@ -460,8 +460,11 @@ def S09(c):
     for flags in PROFILES:
         c.build(freed, flags)
         c.output(f"before stack release {flags}", "0 13")
-        c.build(poison, flags)
-        c.output(f"before poison recovery {flags}", "13 2", GRAIL_WORKERS="1")
+    # G4: a lock callback cannot block, so the poison path - a borrowing thread scope inside
+    # lock_with that fails - is refused before it can run. What the drain guarded (no lock is
+    # released while a borrower of the failed stack still runs) holds because nothing can borrow
+    # and wait under a lock at all.
+    c.check("poison under a lock", poison, "a lock_with callback must not block")
 
 
 def S10(c):
