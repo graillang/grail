@@ -151,3 +151,11 @@ that need no libc - under QEMU on aarch64 and riscv64):
   but neither is verifiable on this host, so they follow once a runner exists.
 - Turning the recursion into an error the caller can handle: exhaustion is not a recoverable
   condition in this design, and `Option`-wrapping it would push a check into every call.
+
+## Optimized code
+
+The LLVM backend keeps the first statement of each lifted user function in
+`grail_sites`, keyed by the function's entry PC. The linker relocates it together
+with `grail_funcs`, including after parallel splitting and ThinLTO. This identifies
+the overflowing frame, not necessarily the precise instruction or an inlined call.
+The handler uses no DWARF reader, allocator or exhausted-stack walk.

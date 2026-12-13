@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Checked release:** Linux main-stack overflow reports the entering function’s first statement as a source location, without walking the exhausted stack.
+
 - **RV64 release:** ThinLTO now preserves RV64IMAFD and the LP64D hard-float calling convention, including links to C objects.
 
 - **Linux stacks:** guard protection, recycling and overflow detection now use the kernel page size on 4, 16 and 64 KiB systems.
