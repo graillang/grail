@@ -1,6 +1,6 @@
 # Grail foundations plan
 
-Status: **complete for review**. Covers all three research waves (31 studies) and the owner's
+Status: **complete for review**. Covers all three research waves (32 studies) and the owner's
 platform decisions. Evidence for every decision is in
 [research/experiments/foundations44](../../research/experiments/foundations44/README.md); the
 [synthesis](../../research/experiments/foundations44/synthesis/README.md) has the full defect
@@ -73,9 +73,18 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 ### Errors and results
 
 - `?`, `??` and `expect(reason)` work only on `Result<T, E>` and `Option<T>`, and choose the
-  branch by tag, never by declaration order or payload type. Other sums use `match`. Pattern
-  rules (exhaustiveness, guards, binding ownership, partial moves) are being specified by a
-  dedicated study before linear consumption is frozen.
+  branch by tag, never by declaration order or payload type. Other sums use `match`.
+
+### Patterns
+
+- Matches are exhaustive and every arm must be reachable, including nested payloads and integer
+  ranges. Public enums are closed unless declared extensible.
+- A match inspects its value without taking it. A guard runs at most once per arm; bindings take
+  ownership only after the guard succeeds. Patterns use the ordinary rules for borrows, partially
+  moved values, linear values and destruction; there is no separate pattern rule.
+- Guarded arms never count toward exhaustiveness. (0.6 accepts `true if ok => .., false => ..`,
+  which has no arm for `true` when `ok` is false.)
+- A 4,096-variant exhaustive match checked in 138 ms; duplicate detection must become linear.
 - A `Result` must be handled on every normal exit: propagated, matched, returned or explicitly
   discarded, including when it is moved into a tuple, record or vector.
 - Wait operations return `Result<T, WaitError>`, with cancellation and timeout distinct from
@@ -286,8 +295,8 @@ ARM64 isn't built at all yet, and full native release qualification is outstandi
 
 ### 0.6.1: safety containment
 
-Fix the 46 blocking defects in the
-[defect ledger](../../research/experiments/foundations44/synthesis/README.md) (114 entries in
+Fix the 47 blocking defects in the
+[defect ledger](../../research/experiments/foundations44/synthesis/README.md) (115 entries in
 all), or refuse the unsafe path with a clear diagnostic where a full fix needs a language change.
 They include:
 
@@ -312,6 +321,7 @@ They include:
   dependency compiler requirements ignored; import order silently changing which name is bound;
 - compile-time results that ignore edited embedded files or absorb printed output;
 - `grail test` reporting failing tests as passing or skipped, and LSP rename changing behavior;
+- guarded boolean patterns making an incomplete `match` count as exhaustive;
 - macOS builds linking against C symbols that don't exist;
 - the `GRAIL_TASKS=thread` scheduler fallback, which lets two tasks mutate the same memory.
 
@@ -374,7 +384,6 @@ a release, but the affected claims are withheld.
 - The measured cost of checked arithmetic in release builds, and how much the range-proof work
   recovers. Checked arithmetic is required either way; this is about performance work, not the
   default.
-- Pattern-matching rules (study in progress).
 - Packing task stacks to reduce per-task memory, if 100,000-connection servers become a target.
 
 - Whether Intel macOS becomes tier 1 through a self-hosted runner, and for how long after Apple

@@ -41,6 +41,7 @@ S18 · M2 | ! | M/D | N | Raw holders lose promised protection: reject drop befo
 S19 · M3 | ! | M | N | Reject wrong-type `p.write` as for `p.* =`; check moves too. [memory:73-82](../memory/README.md#L73-L82) | Type-check raw stores and moves; refuse mismatches.
 S20 · M4 | – | W (latent) | N | False loop stability; body reloads, no stale read visible. S18 closes trigger; audit raw-write invalidation before widening. [memory:93-98](../memory/README.md#L93-L98) | Keep
 S21 · A10 / FP3 | ! | W/D | Y | `overflow` across Linux targets and `CAST x` narrowing to u8 wrap only in implicit release. Keep literal rejection and `wrap_add`/`wrap_u8`. [overflow:7-21](../overflow/README.md#L7-L21) [targets:59-69](../targets/README.md#L59-L69) [targets:161-164](../targets/README.md#L161-L164) [floats:47](../floats/README.md#L47) | Trap overflow in every profile; reject implicit wrap mode.
+S22 · PAT1 | ! | W | Y | `guard-param`: `match x { true if ok=>1, false=>2 }` checks; `(true,false)` reaches the abort path. Also reject `guard-hole`, `or-hole`; keep `bool-hole`, `guard-name` rejected and `bool-total`, `guard-default` accepted. [patterns:32-45](../patterns/README.md#L32-L45) [patterns:49](../patterns/README.md#L49) | Count only unguarded patterns toward coverage; until fixed, require an unguarded catch-all with guarded boolean literals.
 
 ### Boundaries
 

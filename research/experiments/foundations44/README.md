@@ -2,14 +2,14 @@
 
 A zero-compatibility review of Grail 0.6.0's language and compiler design, in three waves plus a
 check of the Blood languages. **Start with [synthesis/README.md](synthesis/README.md)**: it has
-the consolidated defect ledger (114 entries, 46 blocking 0.6.1), the minimal semantic core every
+the consolidated defect ledger (115 entries, 47 blocking 0.6.1), the minimal semantic core every
 decision reduces to, and the work plan; [the plan](../../../docs/design/foundations-plan.md) is the
 readable summary. This file is the wave-1 record and summaries of waves 2 and 3.
 
 Every claim is backed by a study in this directory that reruns against the released compiler:
 
 ```sh
-python3 research/experiments/foundations44/run_all.py          # all 31 studies, about 6 minutes
+python3 research/experiments/foundations44/run_all.py          # all 32 studies, about 6 minutes
 python3 research/experiments/foundations44/run_all.py escape   # one study
 ```
 
@@ -192,7 +192,7 @@ source is published; its five Linux tool binaries dynamically link glibc.
 
 The synthesis (§6) replaces the earlier list:
 
-1. **0.6.1, containment.** Fix the 46 blocking rows of 114 (A1-A3 and A10 among them), or refuse
+1. **0.6.1, containment.** Fix the 47 blocking rows of 115 (A1-A3 and A10 among them), or refuse
    the unsafe path with a clear diagnostic where a full fix needs new contracts. Gate on uncached, fresh and
    warm checks agreeing.
 2. **0.7, contracts.** Specify the control-flow graph with normal, error and trap exits, places,
@@ -205,7 +205,7 @@ The synthesis (§6) replaces the earlier list:
 
 ## Wave 3 and platforms
 
-Wave 3 (modules, compile-time evaluation, floating point, text, ABI, targets and tooling) and the
+Wave 3 (modules, compile time, floats, text, ABI, targets, tooling and patterns) and the
 owner's platform decisions are summarised after Limits, at the end of this file, so that line
 references to earlier sections stay stable.
 
@@ -226,6 +226,7 @@ this is a proof of Grail's soundness.
 | [text](text/) | One sealed UTF-8 `&str`/`string` pair separate from bytes; validate once at boundaries; checked byte-offset slicing; no integer subscript; static literals; sink-based formatting. | 6.6 ns per prevalidated record vs 538 ns revalidating. `Utf8String` bytes were publicly forgeable. |
 | [abi](abi/) | No stable Grail ABI or plugin ABI in 1.0; versioned C exports; hot reload by moving state into a new worker; reproducible builds as a tested guarantee. | 32 layout variants: frozen offsets accepted 1, resilient metadata or a C adapter all 32. Same-directory rebuilds were bit-identical; moving the directory changed debug and development binaries. |
 | [targets](targets/) | Study recommended Linux x86-64 only for tier 1. **Overridden by the owner** (see below). | 92 executions across native Linux, QEMU and Wine. RV64 ThinLTO can't link `println(42)`; macOS builds "link" a missing C symbol. |
+| [patterns](patterns/) | Exhaustive, useful matches; public enums closed unless extensible; inspect without taking; guards run once and don't count toward coverage; bindings commit after the guard; ordinary loan, linear and destruction rules. | A guarded `true` arm let an incomplete `match` pass. 4,096-variant match checked in 138 ms; duplicate detection is quadratic. |
 | [tooling](tooling/) | One test protocol, property tests and fuzz replay, deterministic scheduler, opt-in checking interpreter as a conformance oracle, one versioned diagnostic and edit protocol. | `grail test` reported a failing test as passing when two test paths flattened to one name. LSP rename changed program output. |
 
 ### Platforms (owner decision)
