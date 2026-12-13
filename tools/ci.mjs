@@ -184,7 +184,9 @@ export function buildTarget(platformId, options = {}) {
     if (!existsSync(stage0)) throw new Blocked(`stage0 not found: ${stage0}`, EXIT.missing);
   } else {
     const bootstrap = bootstrapStatus();
-    if (!process.env.GRAIL_COMPILER && !bootstrap.fresh) {
+    // A seed whose source manifest predates the tree still builds it (the build below is the proof);
+    // only a seed whose bytes do not match its manifest cannot be a stage0.
+    if (!process.env.GRAIL_COMPILER && !bootstrap.targetsMatch) {
       throw new Blocked(`stage0 unavailable: ${bootstrap.detail}\n  set GRAIL_COMPILER=/path/to/tree-built/grail or run: bun tools/bootstrap.mjs update all`);
     }
     try {
@@ -278,7 +280,9 @@ function buildWindowsCompiler(target, options = {}) {
     if (!existsSync(stage0)) throw new Blocked(`stage0 not found: ${stage0}`, EXIT.missing);
   } else {
     const bootstrap = bootstrapStatus();
-    if (!process.env.GRAIL_COMPILER && !bootstrap.fresh) {
+    // A seed whose source manifest predates the tree still builds it (the build below is the proof);
+    // only a seed whose bytes do not match its manifest cannot be a stage0.
+    if (!process.env.GRAIL_COMPILER && !bootstrap.targetsMatch) {
       throw new Blocked(`stage0 unavailable: ${bootstrap.detail}\n  set GRAIL_COMPILER=/path/to/tree-built/grail or run: bun tools/bootstrap.mjs update all`);
     }
     try {
