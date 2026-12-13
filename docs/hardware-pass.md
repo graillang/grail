@@ -20,7 +20,7 @@ support is reported as `not run`, never as a pass.
 | Machine | Install first |
 | --- | --- |
 | Linux x86-64 | git, [bun](https://bun.sh), clang and lld, make, a C compiler, curl, tar, flock, a Vulkan 1.3 driver. Recommended: the Vulkan validation layers. The Abundance and Mothership checkouts beside the Grail clone (`../abundance`, `../mothership`) with their own build prerequisites (SDL3 and so on). |
-| Windows x86-64 | Git for Windows, bun, LLVM on `PATH` (`winget install LLVM.LLVM`), the [GitHub CLI](https://cli.github.com) logged in once (`gh auth login`, an account that may run the repository's workflows), a D3D12 driver (Windows 10 2004 or later, shader model 6.6). |
+| Windows x86-64 | Git for Windows, bun, LLVM on `PATH` (`winget install LLVM.LLVM`), the [GitHub CLI](https://cli.github.com) logged in once (`gh auth login`, an account that may run the repository's workflows), a D3D12 driver (Windows 10 2004 or later, shader model 6.6). For Mothership: SDL3's Windows development release, with `SDL3.lib` on `LIB` and `SDL3.dll` on `PATH`. |
 | macOS (both) | The Xcode command line tools (`xcode-select --install`), git, bun, the GitHub CLI logged in once. For the GPU gate: MoltenVK and the Vulkan loader (`brew install molten-vk vulkan-loader`). For Mothership: SDL3 (`brew install sdl3`). |
 
 Nothing else is set up by hand. The pass downloads DXC 1.9.2609 itself when the probe shaders need
@@ -128,7 +128,22 @@ The report records the SHA-256 of the harness, the probe shader and every readba
 
 A Mothership without `--audio-check` is reported as `not run`.
 
-## The report
+## What has been checked before the owner's first run
+
+On the Linux build host (RX 7900 GRE, RADV): every check ran. The corpus ran as a slice. The GPU
+gate passes with validation on, and so does Mothership (38 ms mean latency, no xruns).
+
+The Windows and macOS paths were checked as far as Linux allows. `owner-pass.yml` was dispatched for
+a commit and its artifacts were downloaded with `fetch`. Then:
+- the CI-built `grail.exe` runs under Wine;
+- the CI-built `test_frame_abi.exe` passes the D3D12 gate with the CI-built signed DXIL under Wine
+  and vkd3d-proton;
+- a `windows-x86_64` corpus slice passes under Wine;
+- the Mach-O compiler objects and harnesses reference only libSystem symbols.
+
+Nothing has run on macOS yet. The first owner run on each Mac is also the first run of MoltenVK
+support in graphics/.
+
 
 `docs/hardware-pass/<date>-<target>.json`, schema 1:
 
