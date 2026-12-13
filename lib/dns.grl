@@ -64,7 +64,9 @@ pub enum Error {
     // The name exists but has no address of the family asked for.
     NoAddress,
     // The socket layer could not open, send or connect.
-    Transport
+    Transport,
+    // The task's scope was cancelled while it waited for a nameserver.
+    Cancelled
 }
 
 impl Error {
@@ -90,6 +92,9 @@ impl Error {
             },
             Transport => {
                 return "socket error".text();
+            },
+            Cancelled => {
+                return "cancelled".text();
             }
         }
     }
@@ -97,6 +102,14 @@ impl Error {
 
 fn malformed() -> Error {
     Error::Malformed
+}
+// A socket wait that answered instead of delivering: Cancelled stays Cancelled, anything else is a
+// nameserver that did not answer in time.
+fn waited(e: io::Error) -> Error {
+    match e {
+        Cancelled => Error::Cancelled,
+        _ => Error::Timeout,
+    }
 }
 
 // 1 for a name that does not exist: nothing is gained by asking another nameserver or another family.
@@ -520,7 +533,17 @@ fn exchange_udp(query: &u8[], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
             socket.close();
             return Error::Timeout;
         }
+        mut received: socket::Packet? = None;
         match socket.recv_packet(&mut buffer, deadline - now) {
+            e: io::Error => {
+                socket.close();
+                return waited(e);
+            },
+            p: socket::Packet? => {
+                received = p;
+            }
+        }
+        match received {
             Some(packet) => {
                 if packet.port == port && same_address(&packet.from, server) {
                     socket.close();
@@ -574,14 +597,33 @@ fn exchange_tcp(query: &u8[], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
     framed.push(query.len() / 256 % 256);
     framed.push(query.len() % 256);
     append_bytes(&mut framed, query);
-    if !stream.write_all(&framed) {
+    mut sent := false;
+    match stream.write_all(&framed) {
+        e: io::Error => {
+            stream.close();
+            return waited(e);
+        },
+        all: bool => {
+            sent = all;
+        }
+    }
+    if !sent {
         stream.close();
         return Error::Transport;
     }
     mut header := u8[0; 2];
     mut have := 0;
     while have < 2 {
-        got := stream.read(&mut header, timeout_ms);
+        mut got := 0;
+        match stream.read(&mut header, timeout_ms) {
+            e: io::Error => {
+                stream.close();
+                return waited(e);
+            },
+            n: u64 => {
+                got = n;
+            }
+        }
         if got == 0 {
             stream.close();
             return Error::Timeout;
@@ -598,7 +640,16 @@ fn exchange_tcp(query: &u8[], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
             window = 4096;
         }
         mut chunk := u8[0; window];
-        got := stream.read(&mut chunk, timeout_ms);
+        mut got := 0;
+        match stream.read(&mut chunk, timeout_ms) {
+            e: io::Error => {
+                stream.close();
+                return waited(e);
+            },
+            n: u64 => {
+                got = n;
+            }
+        }
         if got == 0 {
             stream.close();
             return Error::Timeout;

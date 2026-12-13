@@ -235,6 +235,12 @@ fn ready(fd: u64, events: u64, deadline_ns: u64) -> io::Error!() {
     failure(ECANCELED)
 }
 
+// Whether the task's scopes stopped its last wait (a cancellation, a scope's deadline): the answer
+// to report instead of this module's own "nothing arrived in time".
+fn scope_stop() -> io::Error? {
+    io::from_wait(host::task_status())
+}
+
 // The pending error on a socket (SO_ERROR), which a completed non-blocking connect reports here.
 fn pending_error(fd: u64) -> i64 {
     mut value := u8[0; 4];
@@ -432,9 +438,10 @@ impl Stream {
         self.fd
     }
 
-    // Reads up to `buffer.len()` bytes; 0 means the peer closed the connection, or nothing arrived
-    // within `timeout_ms` (0 waits for good).
-    pub fn read(&mut self, buffer: &mut u8[], timeout_ms: u64) -> u64 {
+    // Reads up to `buffer.len()` bytes; 0 means the peer closed the connection. `TimedOut` when
+    // nothing arrived within `timeout_ms` (0 waits for good) or a scope's deadline passed first,
+    // `Cancelled` when the task's scope was cancelled.
+    pub fn read(&mut self, buffer: &mut u8[], timeout_ms: u64) -> io::Error!u64 {
         deadline := deadline_after(timeout_ms);
         loop {
             mut got: i64 = 0;
@@ -451,16 +458,28 @@ impl Stream {
             if errno != EAGAIN {
                 return 0;
             }
-            ready(self.fd, READABLE, deadline) ?? return 0;
+            ready(self.fd, READABLE, deadline)?;
         }
     }
 
     // Every byte until the peer closes the connection or `timeout_ms` passes with nothing arriving.
-    pub fn read_all(&mut self, timeout_ms: u64) -> u8[] {
+    // A wait the task's scopes stop answers `Cancelled` or `TimedOut` instead of a short result.
+    pub fn read_all(&mut self, timeout_ms: u64) -> io::Error!u8[] {
         mut out := u8[];
         mut chunk := u8[0; 4096];
         loop {
-            count := self.read(&mut chunk, timeout_ms);
+            mut count := 0;
+            match self.read(&mut chunk, timeout_ms) {
+                e: io::Error => {
+                    if let Some(stop) = scope_stop() {
+                        return stop;
+                    }
+                    return out; // this call's own timeout: the end it documents
+                },
+                got: u64 => {
+                    count = got;
+                }
+            }
             if count == 0 {
                 return out;
             }
@@ -469,10 +488,16 @@ impl Stream {
     }
 
     // Writes every byte; false means the connection failed partway and only a prefix was written.
-    pub fn write_all(&self, data: &[u8]) -> bool {
+    pub fn write_all(&self, data: &[u8]) -> io::Error!bool {
         length := data.len();
         written := host::write_fd(self.fd, data);
-        written == length
+        if written != length {
+            if let Some(stop) = scope_stop() {
+                return stop;
+            }
+            return false;
+        }
+        true
     }
 
     // The address at the other end, as the kernel reports it (an IPv4 peer of a dual-stack socket
@@ -583,8 +608,9 @@ impl Datagram {
     }
 
     // One datagram and its sender, or none when nothing arrived within `timeout_ms` (0 waits for
-    // good).
-    pub fn recv_packet(&self, buffer: &mut u8[], timeout_ms: u64) -> Packet? {
+    // good). A wait the task's scopes stop answers `Cancelled` or `TimedOut`.
+    pub fn recv_packet(&self, buffer: &mut u8[], timeout_ms: u64) -> io::Error!Packet? {
+        nothing: Packet? = None;
         deadline := deadline_after(timeout_ms);
         loop {
             mut source := u8[0; 28];
@@ -595,7 +621,7 @@ impl Datagram {
                 got = c_recvfrom(self.fd.i32(), buffer, 0, source.cptr_mut(), length.cptr_mut());
             }
             if got >= 0 {
-                from := decode(&source) ?? return None;
+                from := decode(&source) ?? return nothing;
                 return Some(Packet { count: got.u64(), from, port: decode_port(&source) });
             }
             errno := errno_now();
@@ -603,15 +629,24 @@ impl Datagram {
                 continue;
             }
             if errno != EAGAIN {
-                return None;
+                return nothing;
             }
-            ready(self.fd, READABLE, deadline) ?? return None;
+            match ready(self.fd, READABLE, deadline) {
+                e: io::Error => {
+                    if let Some(stop) = scope_stop() {
+                        return stop;
+                    }
+                    return nothing;
+                },
+                _ => {}
+            }
         }
     }
 
-    // One datagram, or 0 when the wait timed out (or the datagram was empty).
-    pub fn recv_from(&self, buffer: &mut u8[], timeout_ms: u64) -> u64 {
-        match self.recv_packet(buffer, timeout_ms) {
+    // One datagram, or 0 when the wait timed out (or the datagram was empty). A wait the task's
+    // scopes stop answers `Cancelled` or `TimedOut`.
+    pub fn recv_from(&self, buffer: &mut u8[], timeout_ms: u64) -> io::Error!u64 {
+        match self.recv_packet(buffer, timeout_ms)? {
             Some(packet) => packet.count,
             None => 0,
         }

@@ -218,9 +218,30 @@ thread-affine handle live across suspension (E6139), including through a call to
 
 `task_scope(context, body)` starts structured tasks. Inside the body, `scope.spawn(item, f)`
 runs `f(item, context)` and returns a `Task<R>` handle. `handle.join()` waits for the result;
-the scope waits for every task, even after `scope.cancel()`. A child can poll `task::cancelled()`
-or propagate `task::check()?` (`time::WaitError!()`). No token changes hands. Outside a task
-these report `false` and success respectively. `host::read_file`, `host::write_file`
+the scope waits for every task, even after `scope.cancel()`. No token changes hands.
+
+Cancellation is an answer, never a discarded stack. Every wait in a task - `time::sleep_ms`, the
+`sync` waits, a channel's `send` and `recv`, a descriptor read or write - returns a result that
+says `time::WaitError::Cancelled` once a scope the task runs in is cancelled, and every later wait
+answers the same at once. `?` hands the answer up; the task returns normally, so its values are
+dropped and its locks released. A read never reports a cancellation as end of file: `fs`, `net`
+and `socket` answer `io::Error::Cancelled`. Code that computes without waiting polls
+`task::cancelled()` or propagates `task::check()?`. Outside a task nothing is cancelled: these
+report `false` and success, and waits never answer early.
+
+```grl
+fn fetch(n: u64, c: u64) -> u64 {
+    match time::sleep_ms(5000) {
+        time::WaitError(e) => { return 0; }, // cancelled: return what we have
+        () => { return n; }
+    }
+}
+```
+
+Cleanup that must still wait runs in `task::shield(ms, ctx, f)`: inside it, waits ignore the
+cancellation and answer `TimedOut` once `ms` have passed.
+
+`host::read_file`, `host::write_file`
 and `host::command` inside a green task hand the blocking work to a dedicated OS thread and suspend
 the task until it finishes, so other tasks keep running. A foreign (`extern "C"`) call does not get
 that treatment: it occupies the thread that makes it, and foreign calls stay on the main thread.

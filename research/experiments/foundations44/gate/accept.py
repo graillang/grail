@@ -552,19 +552,23 @@ def T00(c):
 
 
 def V05(c):
-    reader = "fn reader(fd:u64,c:u64)->u64 {return host::read_fd(fd,8).len();}"
-    # Lifted: a writer-closed pipe reads as EOF; a cancelled empty read ends its task (kind 16).
+    reader = (
+        "fn reader(fd:u64,c:u64)->u64 {d:=host::read_fd(fd,8); if d.len()==0 { return 100+host::task_status(); } "
+        "return d.len();}"
+    )
+    # Lifted: a writer-closed pipe reads as EOF (nothing read, nothing stopped: 100); a cancelled empty
+    # read says why (task_status 4: 104), and its task returns normally, so try_join sees a value.
     body = (
         "a:=host::pipe(); b:=host::pipe(); host::close(a[1]); "
         "e:=sc.spawn(a[0],reader); h:=sc.spawn(b[0],reader); host::sleep_ms(50); sc.cancel(); "
-        "mut got:=0; match h.try_join() { v: u64 => { got = v; }, f: TaskFailure => { got = 100 + f.kind; }, } "
+        "mut got:=0; match h.try_join() { v: u64 => { got = v; }, f: TaskFailure => { got = 1000 + f.kind; }, } "
         'println("{} {}", e.join(), got); return 0;'
     )
     src = task("u64", body, "task_scope(0,body);", reader)
     for flags in PROFILES:
         c.build(src, flags)
-        c.output(f"EOF vs cancellation {flags}", "0 116")
-        c.output(f"EOF vs cancellation, one worker {flags}", "0 116", GRAIL_WORKERS="1")
+        c.output(f"EOF vs cancellation {flags}", "100 104")
+        c.output(f"EOF vs cancellation, one worker {flags}", "100 104", GRAIL_WORKERS="1")
     c.check("sync", "use host; " + reader + " fn main(){println(reader(0,0));}")
 
 

@@ -512,8 +512,6 @@ fn rt_fail_body(kind: u64, a: u64, b: u64, buf: u64, n: u64) -> u64 {
         at = rt_fail_num(buf, at, a);
         at = rt_fail_put(buf, at, b" does not fit in ");
         at = rt_fail_type(buf, at, b);
-    } else if kind == 16 {
-        at = rt_fail_put(buf, at, b"the wait was cancelled");
     } else if kind == 17 {
         at = rt_fail_put(buf, at, b"mutex poisoned: its holder failed");
     } else if kind == 18 {
@@ -709,6 +707,7 @@ fn rt_borrow_drain(owner: u64) -> u64 {
             scope := node;
             node = raw_load(scope + 40);
             rt_scope_wait(scope);
+            rt_scope_leave(scope);
             mut child := raw_load(scope + 24);
             while child != 0 {
                 next := raw_load(child + 120);
@@ -4065,12 +4064,16 @@ fn rt_park_until(b: u64, q: u64, until: u64, flags: u64) -> u64 {
     if ((flags & 1) != 0) & (owner != 0) {
         cancellable = raw_load(owner + 152) == 0;
     }
-    mut token := 0;
+    // The wait gives up at its own deadline or its scopes' earliest one, whichever comes first.
+    mut until := until;
     if cancellable {
-        token = raw_load(owner + 72);
-        // Set before the token is read: rt_cancel stores the token first and then wakes every task
+        // Set before the chain is read: rt_cancel stores the flag first and then wakes every task
         // that has this word set, so one of the two sees the other.
         raw_atomic_store(owner + 128, 1);
+        scope_until := rt_stop_deadline_ms(owner);
+        if (scope_until != 0) && ((until == 0) || (scope_until < until)) {
+            until = scope_until;
+        }
     }
     mut poll := 0;
     if (until != 0) & (owner != 0) & (rt_os_reactor() == 0) {
@@ -4084,9 +4087,7 @@ fn rt_park_until(b: u64, q: u64, until: u64, flags: u64) -> u64 {
     while raw_atomic_load(b + 8) == 0 {
         mut give_up := 0;
         if cancellable {
-            if raw_atomic_load(token) != 0 {
-                give_up = 4;
-            }
+            give_up = rt_stop(owner);
         }
         if (give_up == 0) & (until != 0) {
             if until <= f_host_now_ms() {
@@ -4151,11 +4152,6 @@ fn rt_park_until(b: u64, q: u64, until: u64, flags: u64) -> u64 {
         return code;
     }
     return raw_load(b + 8);
-}
-// A plain wait that was cancelled ends its task: a failure of kind 16, contained like any other,
-// which try_join reports as a TaskFailure and join re-raises (docs/design/parking.md).
-fn rt_wait_cancelled() -> u64 {
-    return rt_fail_message(16, rt_lit_text("the wait was cancelled"));
 }
 fn rt_lit_text(text: string) -> u64 {
     v := text;
@@ -4595,12 +4591,8 @@ fn f_host_mutex_lock_until(p: u64, until: u64) -> u64 {
     rt_held_push(p);
     return 0;
 }
-// The answer of a wait that has a deadline or a cancellable form: 0 done, 3 timed out, 4 cancelled.
-// `plain` (flags bit 2) turns a cancellation into the task's failure instead.
-fn rt_wait_answer(r: u64, flags: u64) -> u64 {
-    if (r == 4) & ((flags & 2) != 0) {
-        return rt_wait_cancelled();
-    }
+// The answer of a wait: 0 done, 3 timed out, 4 cancelled. No wait ends its task.
+fn rt_wait_answer(r: u64) -> u64 {
     if 2 < r {
         return r;
     }
@@ -4752,7 +4744,7 @@ fn f_host_rw_lock(l: u64, mode: u64, until: u64, flags: u64) -> u64 {
                 // Readers queued behind this writer may go now; bit 1 clears if nobody is left.
                 rt_rw_dispatch(l);
                 rt_q_unlock(l);
-                return rt_wait_answer(r, flags);
+                return rt_wait_answer(r);
             }
         }
     }
@@ -4914,7 +4906,7 @@ fn f_host_sem_acquire(m: u64, n: u64, until: u64, flags: u64) -> u64 {
             rt_q_lock(m);
             rt_sem_dispatch(m);
             rt_q_unlock(m);
-            return rt_wait_answer(r, flags);
+            return rt_wait_answer(r);
         }
     }
     // The permits' node is the answer (an address, never 3 or 4).
@@ -4962,7 +4954,7 @@ fn f_host_cond_wait(c: u64, p: u64, until: u64, flags: u64) -> u64 {
     r := rt_park_until(b, c, until, flags & 1);
     // The mutex comes back whatever happened, so the caller's unlock is always right.
     rt_mutex_lock(p);
-    return rt_wait_answer(r, flags);
+    return rt_wait_answer(r);
 }
 fn f_host_cond_notify(c: u64, all: u64) -> u64 {
     // Nobody waiting: nothing to do, and no queue lock. Sound because a waiter links itself under
@@ -5015,7 +5007,7 @@ fn f_host_latch_wait(l: u64, until: u64, flags: u64) -> u64 {
     raw_atomic_store(b + 8, 0);
     rt_q_push(l, b);
     rt_q_unlock(l);
-    return rt_wait_answer(rt_park_until(b, l, until, flags & 1), flags);
+    return rt_wait_answer(rt_park_until(b, l, until, flags & 1));
 }
 // Barrier block: 0 queue word, 8 still to arrive in this round, 16 parties, 24 round.
 // The answer is 1 for the one arrival that completes a round (the leader), 0 for the others.
@@ -5050,7 +5042,7 @@ fn f_host_barrier_wait(br: u64, until: u64, flags: u64) -> u64 {
         }
         rt_q_unlock(br);
     }
-    return rt_wait_answer(r, flags);
+    return rt_wait_answer(r);
 }
 
 // ---- Once<T> (lib/sync.grl) ---------------------------------------------------------------------
@@ -5078,8 +5070,8 @@ fn f_host_once_begin(o: u64) -> u64 {
         rt_q_push(o, b);
         rt_q_unlock(o);
         r := rt_park_until(b, o, 0, 1);
-        if r == 4 {
-            return rt_wait_cancelled();
+        if 2 < r {
+            return r;
         }
     }
     return 0;
@@ -5106,12 +5098,10 @@ fn f_host_once_done(o: u64) -> u64 {
 }
 
 // ---- cancellable sleep ---------------------------------------------------------------------------
-// time::sleep_ms in a task whose scope is cancelled while it sleeps fails the task with Cancelled;
-// time::try_sleep_ms answers 4 instead. A thread is not cancellable and simply sleeps.
-fn f_host_try_sleep_ms(ms: u64) -> u64 {
-    return rt_sleep_for(ms, 1);
-}
-fn rt_sleep_for(ms: u64, flags: u64) -> u64 {
+// A task's sleep answers 0 when it slept the whole time, 4 when a scope on its chain is cancelled
+// and 3 when a deadline on its chain (or its shield's) comes first. A thread is not cancellable
+// and simply sleeps.
+fn rt_sleep_for(ms: u64) -> u64 {
     t := rt_current();
     if (t == 0) | (rt_os_reactor() == 0) {
         rt_sleep_plain(ms);
@@ -5121,15 +5111,23 @@ fn rt_sleep_for(ms: u64, flags: u64) -> u64 {
         // A job's sleep: not cancellable (rt_park_until), but still parked on the timer.
         return rt_sleep_job(t, ms);
     }
-    token := raw_load(t + 72);
     raw_atomic_store(t + 128, 1);
-    if raw_atomic_load(token) != 0 {
+    stop := rt_stop(t);
+    if stop != 0 {
         raw_atomic_store(t + 128, 0);
-        return rt_wait_answer(4, flags);
+        return stop;
     }
     s := rt_sched();
-    until := f_host_now_ms() + ms;
-    mut left := ms;
+    start := f_host_now_ms();
+    mut until := start + ms;
+    scope_until := rt_stop_deadline_ms(t);
+    if (scope_until != 0) && (scope_until < until) {
+        until = scope_until;
+    }
+    mut left := 0;
+    if start < until {
+        left = until - start;
+    }
     while left != 0 {
         // A timer per pass, for what is left: a wake that came early (another wake, or a clock
         // that reads a millisecond short when the timer fires) re-arms instead of sleeping for
@@ -5137,11 +5135,11 @@ fn rt_sleep_for(ms: u64, flags: u64) -> u64 {
         if rt_timer_arm(s, t, left) != 0 {
             raw_atomic_store(t + 128, 0);
             rt_sleep_plain(left);
-            return 0;
+            return rt_stop(t);
         }
         rt_suspend(t);
         rt_timer_done(s, t);
-        if raw_atomic_load(token) != 0 {
+        if rt_stop(t) != 0 {
             break;
         }
         now := f_host_now_ms();
@@ -5153,10 +5151,7 @@ fn rt_sleep_for(ms: u64, flags: u64) -> u64 {
     }
     raw_atomic_store(t + 128, 0);
     raw_atomic_cas(t + 24, 3, 0);
-    if raw_atomic_load(token) != 0 {
-        return rt_wait_answer(4, flags);
-    }
-    return 0;
+    return rt_stop(t);
 }
 
 // ---- worker threads (structured fork-join only; see docs/design/structured-parallelism.md) ----
@@ -5632,11 +5627,12 @@ fn f_host_sleep_until_ms(deadline_ms: u64) -> u64 {
     if (rt_current() != 0) {
         now := f_host_now_ms();
         if now < deadline_ms {
-            f_host_sleep_ms(deadline_ms - now);
+            return f_host_sleep_ms(deadline_ms - now);
         }
-        return 0;
+        return f_host_task_status();
     }
-    return rt_os_sleep_until(deadline_ms);
+    rt_os_sleep_until(deadline_ms);
+    return 0;
 }
 // Owner identities survive moves and address reuse. Never wrap, even if a failure is contained.
 fn f_host_storage_id() -> u64 {
@@ -7266,8 +7262,8 @@ fn rt_worker_run_detached(t: u64) -> u64 {
 //
 // Jobs block (raw_state()+3200, raw_map): 0 ring lock, 8 ring head, 16 ring tail, 80 ring, 88 ring
 // capacity (the layout rt_inject_pop reads); 24 lock of the lists below, 32 free job records,
-// 40 carve pointer, 48 carve bytes left, 56 free runner records, 64 a word that stays zero (a
-// runner's cancel token), 72 free failure records (rt_job_failure_release); the Frame ring at 128 and the
+// 40 carve pointer, 48 carve bytes left, 56 free runner records, 64 unused, 72 free failure
+// records (rt_job_failure_release); the Frame ring at 128 and the
 // Background ring at 256, laid out like the Normal one at 0; 400 Background jobs running, 408 the
 // cap on them (background_cap), 424 wakes issued (a futex wake each; GRAIL_SCHED_STATS prints it).
 //
@@ -8250,8 +8246,8 @@ fn rt_region_step(by: u64) -> u64 {
 //
 // A runner is a task record (256 bytes from the jobs block, not the allocator: it is
 // infrastructure and must not count as a live allocation at exit): callback rt_runner_main, handle
-// word 104 = 3 marks it, word 152 is its stack list like any task's, and its
-// cancel token is a word that stays zero.
+// word 104 = 3 marks it, word 152 is its stack list like any task's, and it
+// answers to no scope (word 72 is 0).
 fn rt_runner_new() -> u64 {
     j := raw_load(rt_state_jobs());
     rt_spin_lock(j + 24);
@@ -8264,7 +8260,6 @@ fn rt_runner_new() -> u64 {
     }
     raw_store(t + 40, rt_runner_main);
     raw_store(t + 48, t);
-    raw_store(t + 72, j + 64);
     raw_store(t + 104, 3);
     return t;
 }
@@ -8581,38 +8576,202 @@ fn rt_yield() -> u64 {
     return 0;
 }
 // ---- structured task scopes ----
-// Scope words: 0 self (a scope reference points here), 8 cancel flag, 16 context, 24 tasks,
-// 32 1 while the scope holds the external slot (rt_scope_take), 40 previous borrower.
+// Scope words: 0 self (a scope reference points here; 1 marks a shield), 8 cancel flag,
+// 16 context (a shield: the scope it replaced), 24 tasks, 32 1 while the scope holds the external
+// slot (rt_scope_take), 40 previous borrower, 48 the enclosing scope (the creating task's word 72,
+// 0 on a thread), 56 deadline (monotonic ns, 0 none), 64 the task whose word 72 points here while
+// the body runs (0 on a thread), 72 lock of the child list, 80 first child scope, 88 next sibling.
+// A task's word 72 names the innermost scope (or shield) its waits answer to. A wait walks the
+// chain through word 48: a cancelled scope answers Cancelled, a passed deadline TimedOut, and a
+// shield ends the chain (docs/design/parking.md, "What the waiter sees").
 fn rt_scope_begin(context: u64) -> u64 {
-    s := rt_alloc(48);
+    return rt_scope_open(context, 0);
+}
+// task_scope_within: the scope's deadline is `ms` from now.
+fn rt_scope_begin_within(context: u64, ms: u64) -> u64 {
+    return rt_scope_open(context, rt_deadline_after(ms));
+}
+// The monotonic deadline `ms` from now in nanoseconds; 0 (none) when that is past u64.
+fn rt_deadline_after(ms: u64) -> u64 {
+    if 18446744073 < ms {
+        return 0;
+    }
+    return f_host_now_ns() + ms * 1000000;
+}
+fn rt_scope_open(context: u64, deadline: u64) -> u64 {
+    s := rt_alloc(96);
+    mut i := 0;
+    while i < 96 {
+        raw_store(s + i, 0);
+        i += 8;
+    }
     raw_store(s + 40, rt_borrow_push(s));
     raw_store(s, s);
     raw_store(s + 16, context);
+    raw_store(s + 56, deadline);
+    t := rt_current();
+    // A scope opened inside a parallel region (task word 152) belongs to a job, which does not
+    // observe cancellation by waking (rt_park_until): it has no enclosing scope and no owner.
+    if (t != 0) && (raw_load(t + 152) == 0) {
+        rt_scope_enter(s, t);
+    }
     return s;
+}
+// `s` becomes the innermost scope of task `t`, nested in the one it had.
+fn rt_scope_enter(s: u64, t: u64) -> u64 {
+    parent := raw_load(t + 72);
+    raw_store(s + 48, parent);
+    raw_store(s + 64, t);
+    if parent != 0 {
+        rt_spin_lock(parent + 72);
+        raw_store(s + 88, raw_load(parent + 80));
+        raw_atomic_store(parent + 80, s);
+        rt_spin_unlock(parent + 72);
+    }
+    raw_store(t + 72, s);
+    return 0;
+}
+// The body is done and every child has finished: the owner answers to the enclosing scope again,
+// and a cancellation of that scope no longer walks into this one. Before the children are freed.
+fn rt_scope_leave(s: u64) -> u64 {
+    parent := raw_load(s + 48);
+    owner := raw_load(s + 64);
+    if (owner != 0) && (raw_load(owner + 72) == s) {
+        raw_store(owner + 72, parent);
+    }
+    if parent != 0 {
+        rt_spin_lock(parent + 72);
+        mut slot := parent + 80;
+        while raw_load(slot) != s {
+            slot = raw_load(slot) + 88;
+        }
+        raw_store(slot, raw_load(s + 88));
+        rt_spin_unlock(parent + 72);
+    }
+    return 0;
 }
 fn rt_scope_cancelled(s: u64) -> u64 {
     return raw_atomic_load(s + 8);
 }
-// The scope owns the flag and outlives every child. Do not export its address.
+// What a cancellable wait of task `t` answers now: 0 wait, 3 a deadline on its chain has passed,
+// 4 a scope on its chain was cancelled. Both are sticky: every later wait answers at once.
+fn rt_stop(t: u64) -> u64 {
+    mut s := raw_load(t + 72);
+    mut now := 0;
+    while s != 0 {
+        if raw_atomic_load(s + 8) != 0 {
+            return 4;
+        }
+        d := raw_load(s + 56);
+        if d != 0 {
+            if now == 0 {
+                now = f_host_now_ns();
+            }
+            if d <= now {
+                return 3;
+            }
+        }
+        s = raw_load(s + 48);
+    }
+    return 0;
+}
+// The earliest deadline on task `t`'s chain (monotonic ns), 0 for none.
+fn rt_stop_deadline(t: u64) -> u64 {
+    mut s := raw_load(t + 72);
+    mut best := 0;
+    while s != 0 {
+        d := raw_load(s + 56);
+        if (d != 0) && ((best == 0) || (d < best)) {
+            best = d;
+        }
+        s = raw_load(s + 48);
+    }
+    return best;
+}
+// The same deadline on the millisecond clock, rounded up (the timers' scale).
+fn rt_stop_deadline_ms(t: u64) -> u64 {
+    d := rt_stop_deadline(t);
+    if d == 0 {
+        return 0;
+    }
+    return rt_div(d, 1000000) + 1;
+}
+// task::cancelled / task::check: the answer a cancellable wait would give now.
 fn f_host_task_status() -> u64 {
     t := rt_current();
     if t == 0 {
         return 0;
     }
-    if raw_atomic_load(raw_load(t + 72)) != 0 {
-        return 4;
-    }
-    return 0;
+    return rt_stop(t);
 }
 // Cancellation is cooperative and observable; it also wakes tasks in cancellable waits.
 fn rt_cancel(s: u64) -> u64 {
     raw_atomic_store(s + 8, 1);
-    mut t := raw_load(s + 24);
+    return rt_cancel_wake(s);
+}
+// Wake every task that may be in a cancellable wait under `s`: its children, the task running its
+// body, and the same in every scope nested in it (they reach `s` through word 48). A wake is only a
+// prompt to look again (rt_stop); a task that is not waiting ignores it.
+fn rt_cancel_wake(s: u64) -> u64 {
+    mut t := raw_atomic_load(s + 24);
     while t != 0 {
         if raw_atomic_load(t + 128) {
             rt_wake(t);
         }
         t = raw_load(t + 120);
+    }
+    owner := raw_load(s + 64);
+    if owner != 0 {
+        if raw_atomic_load(owner + 128) {
+            rt_wake(owner);
+        }
+    }
+    rt_spin_lock(s + 72);
+    mut child := raw_atomic_load(s + 80);
+    while child != 0 {
+        rt_cancel_wake(child);
+        child = raw_load(child + 88);
+    }
+    rt_spin_unlock(s + 72);
+    return 0;
+}
+// task::shield: cleanup that must still wait. Until the matching end, the task's waits ignore its
+// scopes' cancellation and deadlines and answer TimedOut `ms` after the begin. A shield is a scope
+// record that ends the chain (word 48 stays 0, and nothing cancels it); a scope opened inside it
+// nests in it as usual. Off a task, or in a parallel job, nothing waits cancellably: 0, no shield.
+fn f_host_shield_begin(ms: u64) -> u64 {
+    t := rt_current();
+    if (t == 0) || (raw_load(t + 152) != 0) {
+        return 0;
+    }
+    r := rt_alloc(96);
+    mut i := 0;
+    while i < 96 {
+        raw_store(r + i, 0);
+        i += 8;
+    }
+    raw_store(r, 1);
+    raw_store(r + 16, raw_load(t + 72));
+    raw_store(r + 56, rt_deadline_after(ms));
+    raw_store(r + 64, t);
+    raw_store(t + 72, r);
+    return r;
+}
+// The shields a task did not end - it failed inside them - go with it, before it is published.
+fn rt_shield_unwind(t: u64) -> u64 {
+    mut r := raw_load(t + 72);
+    while (r != 0) && (raw_load(r) == 1) {
+        next := raw_load(r + 16);
+        rt_free(r);
+        r = next;
+    }
+    raw_store(t + 72, r);
+    return 0;
+}
+fn f_host_shield_end(r: u64) -> u64 {
+    if r != 0 {
+        raw_store(raw_load(r + 64) + 72, raw_load(r + 16));
+        rt_free(r);
     }
     return 0;
 }
@@ -8634,11 +8793,13 @@ fn rt_task_spawn(s: u64, f: u64, item: u64, dropper: u64) -> u64 {
     raw_store(t + 40, f);
     raw_store(t + 48, item);
     raw_store(t + 56, raw_load(s + 16));
-    raw_store(t + 72, s + 8);
+    raw_store(t + 72, s);
     raw_store(t + 112, dropper);
     raw_store(t + 120, raw_load(s + 24));
     raw_store(t + 152, 0);
-    raw_store(s + 24, t);
+    // Published with a barrier: a cancellation of an enclosing scope walks this list from another
+    // task (rt_cancel_wake) while the body spawns.
+    raw_atomic_store(s + 24, t);
     // Green: the task's execution context (a stack whose initial frame enters rt_green_main on Linux
     // and macOS, a fiber started in rt_win_fiber_start on Windows) is built the first time a worker
     // runs it (rt_worker_run), not here. A burst of 100k spawns therefore costs records and queue
@@ -8656,6 +8817,7 @@ fn rt_task_spawn(s: u64, f: u64, item: u64, dropper: u64) -> u64 {
 // paid. It was made for every task, waited on or not: a burst of 100k spawns made 100k futex wakes
 // that nobody slept in. 1 marks the word taken: whoever comes after the publish finds the task done.
 fn rt_task_published(t: u64) -> u64 {
+    rt_shield_unwind(t);
     rt_test_finished(t);
     joiner := raw_atomic_swap(t + 88, 1);
     // A registered joiner may be woken by something else. Publish the final
@@ -8853,6 +9015,7 @@ fn rt_scope_wait(s: u64) -> u64 {
 }
 fn rt_scope_end(s: u64) -> u64 {
     rt_scope_wait(s);
+    rt_scope_leave(s);
     // All loans have ended. Pop before dropping results or re-raising: a
     // failure there must not traverse the records already retired here.
     rt_borrow_pop(s, raw_load(s + 40));
@@ -8864,12 +9027,7 @@ fn rt_scope_end(s: u64) -> u64 {
             rt_abort();
         }
         kind := raw_load(t + 160);
-        if (state == 2) & (kind == 16) & (raw_atomic_load(s + 8) != 0) {
-            // A child that ended Cancelled because this scope was cancelled did what was asked:
-            // not re-raised. Its texts go with it.
-            rt_drop_seq(rt_task_message(t));
-            rt_drop_seq(rt_task_site(t));
-        } else if (state == 2) & (kind != 0) {
+        if (state == 2) & (kind != 0) {
             // An abandoned handle whose task failed: the scope's result type has no arm for it, so
             // the failure is reported here - contained by the enclosing task, fatal at the top.
             rt_fail_text(kind, rt_task_message(t), rt_task_site(t));
@@ -9066,9 +9224,18 @@ fn rt_wait_fd_until(fd: u64, events: u64, deadline_ns: u64) -> u64 {
     if (t == 0) {
         return rt_os_poll_fd(fd, events, deadline_ns);
     }
-    token := raw_load(t + 72);
-    if raw_atomic_load(token) != 0 {
-        return 4;
+    // A job's wait does not observe cancellation by waking (rt_park_until).
+    cancellable := raw_load(t + 152) == 0;
+    mut deadline_ns := deadline_ns;
+    if cancellable {
+        stop := rt_stop(t);
+        if stop != 0 {
+            return stop;
+        }
+        scope_deadline := rt_stop_deadline(t);
+        if (scope_deadline != 0) && ((deadline_ns == 0) || (scope_deadline < deadline_ns)) {
+            deadline_ns = scope_deadline;
+        }
     }
     s := rt_sched();
     if (rt_os_ready() == 0) || (raw_load(s + 40) == 0) {
@@ -9086,7 +9253,7 @@ fn rt_wait_fd_until(fd: u64, events: u64, deadline_ns: u64) -> u64 {
     node := rt_alloc(24);
     raw_store(node, t);
     // Set before arming: rt_cancel wakes every task that has word 128 set.
-    raw_atomic_store(t + 128, 1);
+    raw_atomic_store(t + 128, cancellable);
     if rt_fd_arm(s, e, fd, dir, node) != 0 {
         raw_atomic_store(t + 128, 0);
         rt_free(node);
@@ -9097,9 +9264,11 @@ fn rt_wait_fd_until(fd: u64, events: u64, deadline_ns: u64) -> u64 {
         if raw_atomic_load(node + 16) != 0 {
             break; // the reactor took the node: ready
         }
-        if raw_atomic_load(token) != 0 {
-            code = 4;
-            break;
+        if cancellable {
+            code = rt_stop(t);
+            if code != 0 {
+                break;
+            }
         }
         mut timed := false;
         if deadline_ns != 0 {
@@ -9145,7 +9314,7 @@ fn rt_sleep_now(spec: u64, unused: u64) -> u64 {
     return rt_syscall_low(35, spec, 0, 0);
 }
 fn f_host_sleep_ms(ms: u64) -> u64 {
-    return rt_sleep_for(ms, 3);
+    return rt_sleep_for(ms);
 }
 fn rt_sleep_job(t: u64, ms: u64) -> u64 {
     s := rt_sched();
@@ -9285,16 +9454,9 @@ fn f_host_read_fd(fd: u64, asked: u64) -> u64 {
             if now_only {
                 break;
             }
-            why := rt_wait_fd_until(fd, 1, 0);
-            if why == 4 {
-                // Cancelled, not EOF: end the task like any plain long wait (parking.md).
-                if !direct {
-                    rt_free(buf);
-                }
-                rt_drop_seq(out);
-                return rt_wait_cancelled();
-            }
-            if why != 0 {
+            // A wait that answered Cancelled or TimedOut reads nothing; host::task_status tells
+            // that from end of file, and fs, net, socket and tls report it as io::Error (V05).
+            if rt_wait_fd_until(fd, 1, 0) != 0 {
                 break;
             }
         } else {
@@ -9325,14 +9487,9 @@ fn f_host_write_fd(fd: u64, data: u64) -> u64 {
     while done < length {
         n := rt_io(rt_write_now, fd, packed + done, length - done);
         if n == 0.wrap_sub(11) {
-            why := rt_wait_fd_until(fd, 4, 0);
-            if why == 4 {
-                // A short count would read as a closed peer: cancellation ends the task.
-                rt_free(packed);
-                rt_view_free(data);
-                return rt_wait_cancelled();
-            }
-            if why != 0 {
+            // A stopped wait writes no more: the short count, with host::task_status, is how
+            // io::write_fd reports Cancelled or TimedOut.
+            if rt_wait_fd_until(fd, 4, 0) != 0 {
                 break;
             }
         } else {
@@ -9974,12 +10131,20 @@ fn f_host_tcp_port(fd: u64) -> u64 {
     rt_free(buf);
     return (network % 256) * 256 + rt_div(network, 256);
 }
+// A stopped descriptor wait as a negated errno: ETIMEDOUT (110) for 3, ECANCELED (125) for 4.
+fn rt_wait_errno(why: u64) -> u64 {
+    if why == 3 {
+        return 0.wrap_sub(110);
+    }
+    return 0.wrap_sub(125);
+}
 fn f_host_tcp_accept(fd: u64) -> u64 {
     while true {
         c := rt_accept4(fd);
         if c == 0.wrap_sub(11) {
-            if rt_wait_fd_until(fd, 1, 0) != 0 {
-                return 0.wrap_sub(125);
+            why := rt_wait_fd_until(fd, 1, 0);
+            if why != 0 {
+                return rt_wait_errno(why);
             }
         } else {
             if rt_error(c) {
@@ -10022,10 +10187,11 @@ fn f_host_tcp_connect(host: u64, port: u64) -> u64 {
             return fd;
         } // connected / EISCONN
         if (r == 0.wrap_sub(115)) + (r == 0.wrap_sub(114)) {
-            if rt_wait_fd_until(fd, 4, 0) != 0 {
+            why := rt_wait_fd_until(fd, 4, 0);
+            if why != 0 {
                 rt_free(addr);
                 f_host_close(fd);
-                return 0.wrap_sub(125);
+                return rt_wait_errno(why);
             }
         } // EINPROGRESS / EALREADY
         else {

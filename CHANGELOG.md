@@ -117,13 +117,15 @@
 
 - **C records:** `@c struct` fields may declare defaults (`reserved: u32 = 0`) for `..` construction. The C layout is unchanged.
 
+- **Breaking: waits answer cancellation.** A task's waits return `time::WaitError` (`Cancelled`, `TimedOut`) instead of ending the task, so a cancelled task drops its values and releases its locks instead of discarding its stack and poisoning them. `time::sleep_ms`, `thread::sleep_until`, `Latch.wait`, `Barrier.wait`, `Semaphore.acquire_with`, `Condition.wait_with`, `Once.get_or_init` and a channel's `send` and `recv` return `WaitError!R`; once a scope is cancelled every later wait in it answers at once. `time::try_sleep_ms` is removed: `sleep_ms` answers. `task::shield(ms, ctx, f)` runs cleanup whose waits ignore the cancellation and time out after `ms`. [Concurrency](book/chapters/concurrency.md)
+
 - **Fair yields:** `host::yield_now` lets other ready tasks run first. A task spinning on a flag no longer starves the sibling that sets it, even with `GRAIL_WORKERS=1`.
 
 - **Sleep timers:** On Linux, sleeping tasks are entries in one reactor timer heap instead of a `timerfd` each. Thousands of sleepers no longer exhaust `RLIMIT_NOFILE` or force sleeps onto blocking replacement threads.
 
 - **Task stacks:** Linux task stacks opt out of transparent huge pages, so an idle task no longer pins a 2 MiB page.
 
-- **Cancelled descriptor I/O:** `host::read_fd` and `host::write_fd` no longer report a cancelled wait as EOF or a short write. The task ends with kind 16 (`try_join` sees it), so a cancelled download is never mistaken for a complete one.
+- **Cancelled descriptor I/O:** A cancelled read or write is no longer reported as end of file or a short write: `fs`, `net`, `socket`, `tls` and `dns` answer `Cancelled` or `TimedOut` (`io::Error` and `tls::Error` gain both, `dns::Error` gains `Cancelled`), so a cancelled download is never mistaken for a complete one. `net::TcpStream` and `socket::Stream` `read`, `read_all` and `write_all`, and `socket::Datagram` `recv_packet` and `recv_from`, now return results.
 
 - **Deterministic task tests:** `GRAIL_TEST_SCHED_SEED` runs tasks on one seeded worker with virtual time. `GRAIL_TEST_SCHED_STEPS`, `_TRACE` and `_REPLAY` bound, record and replay schedules; a deadlock names every task's wait. [Deterministic schedules](docs/testing.md#deterministic-task-schedules).
 

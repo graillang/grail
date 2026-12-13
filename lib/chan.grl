@@ -32,8 +32,9 @@ use time;
 // hand it to `thread::spawn`. A task that waits spins on its worker for at most a few microseconds,
 // then parks and gives the worker away.
 //
-// Beside the waiting `send`/`recv`: `try_send`/`try_recv` never wait, `send_until`/`recv_until` wait
-// until a deadline (and answer a cancellation of the task's scope), and `select2`/`select_any` wait
+// The waiting `send`/`recv` answer `time::WaitError` when the task's scopes stop the wait (a
+// cancellation or a scope deadline). Beside them: `try_send`/`try_recv` never wait,
+// `send_until`/`recv_until` also stop at a deadline of their own, and `select2`/`select_any` wait
 // for whichever of several channels has a value first. A send that cannot complete hands its value
 // back (`Refused`). A slot holds one word whatever `T` is (`value_at`): a large value sent often is
 // better sent as `^T`, one box the receiver keeps.
@@ -299,25 +300,27 @@ impl<T> Channel<T> {
             self.senders.notify_one();
         }
     }
-    fn park_receiver(&self) {
+    fn park_receiver(&self) -> time::WaitError!() {
         self.cell(WAITING_RECEIVERS).fetch_add(1).expect("fetch_add succeeds");
+        defer self.cell(WAITING_RECEIVERS).fetch_sub(1).expect("fetch_sub succeeds");
         seen := self.gate.lock_with(0, peek);
         if !self.can_recv() {
             self
                 .receivers
-                .wait_with(&self.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle);
+                .wait_with(&self.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
         }
-        self.cell(WAITING_RECEIVERS).fetch_sub(1).expect("fetch_sub succeeds");
+        ()
     }
-    fn park_sender(&self) {
+    fn park_sender(&self) -> time::WaitError!() {
         self.cell(WAITING_SENDERS).fetch_add(1).expect("fetch_add succeeds");
+        defer self.cell(WAITING_SENDERS).fetch_sub(1).expect("fetch_sub succeeds");
         seen := self.gate.lock_with(0, peek);
         if !self.can_send() {
             self
                 .senders
-                .wait_with(&self.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle);
+                .wait_with(&self.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
         }
-        self.cell(WAITING_SENDERS).fetch_sub(1).expect("fetch_sub succeeds");
+        ()
     }
     fn park_receiver_until(&self, deadline: time::Instant) -> time::WaitError!() {
         self.cell(WAITING_RECEIVERS).fetch_add(1).expect("fetch_add succeeds");
@@ -335,6 +338,12 @@ impl<T> Channel<T> {
                 )?;
         }
         return ();
+    }
+    fn park_sender_for(&self, patience: Patience) -> time::WaitError!() {
+        match patience {
+            .Until(deadline) => self.park_sender_until(deadline),
+            _ => self.park_sender(),
+        }
     }
     fn park_sender_until(&self, deadline: time::Instant) -> time::WaitError!() {
         self.cell(WAITING_SENDERS).fetch_add(1).expect("fetch_add succeeds");
@@ -427,7 +436,7 @@ impl<T: Owned> Channel<T> {
                             },
                             .Forever => {
                                 if step > PATIENCE {
-                                    self.park_receiver();
+                                    self.park_receiver()?;
                                     step = 0;
                                 } else {
                                     step = snooze(step);
@@ -494,17 +503,9 @@ impl<T: Owned> Channel<T> {
                             .Never => {
                                 return Refused::Full(value);
                             },
-                            .Forever => {
+                            _ => {
                                 if step > PATIENCE {
-                                    self.park_sender();
-                                    step = 0;
-                                } else {
-                                    step = snooze(step);
-                                }
-                            },
-                            .Until(deadline) => {
-                                if step > PATIENCE {
-                                    match self.park_sender_until(deadline) {
+                                    match self.park_sender_for(patience) {
                                         e: time::WaitError => {
                                             match e {
                                                 .TimedOut => {
@@ -535,11 +536,26 @@ impl<T: Owned> Channel<T> {
         }
     }
 
-    // Wait for room and send `value`; false when the channel is closed (the value is dropped).
-    pub fn send(&self, value: T) -> bool {
+    // Wait for room and send `value`: true when it was sent, false when the channel is closed. A
+    // wait that answers Cancelled or TimedOut (the task's scopes) drops the value; `send_until`
+    // hands it back instead.
+    pub fn send(&self, value: T) -> time::WaitError!bool {
         match self.send_with(value, .Forever) {
             refused: Refused<T> => {
+                mut stopped: time::WaitError? = None;
+                match &refused {
+                    .Cancelled(_) => {
+                        stopped = Some(time::WaitError::Cancelled);
+                    },
+                    .TimedOut(_) => {
+                        stopped = Some(time::WaitError::TimedOut);
+                    },
+                    _ => {}
+                }
                 refused.drop();
+                if let Some(e) = stopped {
+                    return e;
+                }
                 return false;
             },
             _ => {
@@ -556,10 +572,10 @@ impl<T: Owned> Channel<T> {
     pub fn send_until(&self, value: T, deadline: time::Instant) -> Refused<T>!() {
         self.send_with(value, .Until(deadline))
     }
-    // Wait for a value; None once the channel is closed and empty. (Never cancelled, never timed
-    // out, so the error side cannot happen.)
-    pub fn recv(&self) -> T? {
-        self.recv_with(.Forever) ?? None
+    // Wait for a value; None once the channel is closed and empty, or Cancelled / TimedOut when the
+    // task's scopes stop the wait.
+    pub fn recv(&self) -> time::WaitError!T? {
+        self.recv_with(.Forever)
     }
     // A value if one is there now; None when the ring is empty or closed (`is_closed` tells which).
     pub fn try_recv(&self) -> T? {
@@ -629,7 +645,7 @@ pub fn select2<A: Owned, B: Owned>(
                     idle
                 )?;
         } else {
-            sel.wake.wait_with(&sel.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle);
+            sel.wake.wait_with(&sel.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
         }
     }
 }
@@ -686,7 +702,7 @@ pub fn select_any<T: Owned>(
                     idle
                 )?;
         } else {
-            sel.wake.wait_with(&sel.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle);
+            sel.wake.wait_with(&sel.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
         }
     }
 }

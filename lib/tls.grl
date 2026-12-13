@@ -53,7 +53,11 @@ pub enum Error {
     // nothing, so it is refused here.
     NoTrustStore,
     // The stream was already closed, or the peer's connection ended without a close_notify.
-    Closed
+    Closed,
+    // The task's scope was cancelled, or a scope's deadline passed, while the stream waited for its
+    // socket: the conversation stopped, it did not end.
+    Cancelled,
+    TimedOut
 }
 
 impl Error {
@@ -73,6 +77,12 @@ impl Error {
             },
             Closed => {
                 return "tls: connection closed".text();
+            },
+            Cancelled => {
+                return "tls: the wait was cancelled".text();
+            },
+            TimedOut => {
+                return "tls: the wait timed out".text();
             }
         }
     }
@@ -108,6 +118,19 @@ impl Error {
             }
         }
     }
+}
+
+// A socket read that returned nothing or a write that came up short: the end of the connection,
+// unless the task's scopes stopped the wait.
+fn closed_or_stopped() -> Error {
+    status := host::task_status();
+    if status == 3 {
+        return Error::TimedOut;
+    }
+    if status == 4 {
+        return Error::Cancelled;
+    }
+    Error::Closed
 }
 
 // One client policy: trust anchors, the ALPN list, the version floor and an optional client
@@ -690,7 +713,7 @@ struct PlatformState {
             chunk := head(&buf, got.u64());
             written := host::write_fd(fd, chunk);
             if written != chunk.len() {
-                return Error::Closed;
+                return closed_or_stopped();
             }
         }
     }
@@ -700,7 +723,7 @@ struct PlatformState {
     fn fill(rbio: u64, fd: u64) -> Error!() {
         chunk := host::read_fd(fd, 16384);
         if chunk.len() == 0 {
-            return Error::Closed;
+            return closed_or_stopped();
         }
         mut wrote: i32 = 0;
         unsafe {

@@ -1,8 +1,9 @@
 module io;
 
-// Errors returned by fs and other I/O functions: the operating system's, plus the two failures a
-// library layer of its own can detect - text that is not UTF-8, and a write the platform accepted
-// only partly.
+// Errors returned by fs and other I/O functions: the operating system's, plus the failures a
+// library layer of its own can detect - text that is not UTF-8, a write the platform accepted only
+// partly, and a descriptor wait that the task's scopes stopped (`Cancelled`, `TimedOut`), which is
+// never reported as end of file or a short write.
 pub enum Error {
     NotFound,
     PermissionDenied,
@@ -12,6 +13,8 @@ pub enum Error {
     NotEmpty,
     InvalidUtf8(u64),
     ShortWrite(u64),
+    Cancelled,
+    TimedOut,
     Other(u64)
 }
 
@@ -24,7 +27,19 @@ pub fn from_errno(code: u64) -> Error {
         20 => Error::NotADirectory, // ENOTDIR
         21 => Error::IsADirectory, // EISDIR
         39 => Error::NotEmpty, // ENOTEMPTY
+        110 => Error::TimedOut, // ETIMEDOUT
+        125 => Error::Cancelled, // ECANCELED
         _ => Error::Other(code),
+    }
+}
+
+// What `host::task_status()` says after a descriptor read that returned nothing or a write that
+// came up short: None when no scope stopped the wait (end of file, a closed peer), else the answer.
+pub fn from_wait(status: u64) -> Error? {
+    match status {
+        3 => Some(Error::TimedOut),
+        4 => Some(Error::Cancelled),
+        _ => None,
     }
 }
 
@@ -40,6 +55,8 @@ impl Error {
             NotEmpty => "directory not empty".text(),
             InvalidUtf8(at) => format("text is not valid UTF-8 (ill-formed at byte {})", at),
             ShortWrite(written) => format("short write: {} bytes accepted", written),
+            Cancelled => "the wait was cancelled".text(),
+            TimedOut => "the wait timed out".text(),
             Other(code) => format("os error {}", code),
         }
     }

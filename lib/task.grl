@@ -2,11 +2,29 @@ module task;
 use host;
 use time;
 
-// Observe the calling task's scope without acquiring a handle to it. Outside
-// a task there is no cancellation request. Neither operation parks.
+// Observe the calling task's scopes without acquiring a handle to them: `cancelled()` is true once
+// a wait would answer `Cancelled` or `TimedOut` (a scope was cancelled, or a deadline passed), and
+// `check()` says which. Outside a task there is no such request. Neither operation parks.
 pub fn cancelled() -> bool {
     return host::task_status() != 0;
 }
 pub fn check() -> time::WaitError!() {
     return time::wait_answer(host::task_status());
+}
+
+// Cleanup that must still wait. `f(ctx)` runs with its waits shielded from the cancellation and
+// deadlines of the scopes around it: they answer `TimedOut` once `milliseconds` have passed, and
+// only then. A scope opened inside `f` nests in the shield as usual. Off a task, and in a pool
+// job, nothing is cancellable and `f` simply runs.
+pub fn shield<C, R>(milliseconds: u64, ctx: C, f: FnMut(C) -> R) -> R {
+    mut call := f;
+    mut record := 0;
+    unsafe {
+        record = host::shield_begin(milliseconds);
+    }
+    r := call(ctx);
+    unsafe {
+        host::shield_end(record);
+    }
+    r
 }

@@ -184,6 +184,10 @@ fs::remove_file(path).ignore(); // a stale file is harmless here
 Prefer `x?` or `x ?? return ...` to testing `is_none()` and then extracting. Use `.ignore()` only
 where dropping the failure is the decision, and say why when it is not obvious.
 
+**Live.** A task's waits answer `time::WaitError!T` (`Cancelled`, `TimedOut`), distinct from end of
+file, and never end the task: hand the answer up with `?` and let the task return. Cleanup that
+must still wait goes in `task::shield(ms, ctx, f)`.
+
 ## Ownership, borrows and places
 
 - **Live.** Take the weakest access that works: `&T` to read, `&mut T` to change, `T` only to
@@ -310,9 +314,11 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   in a comment.
 - **Live.** Atomic `fetch_add` and `fetch_sub` are checked: they return `Some(previous)`, or `None`
   without storing on overflow. A modular counter says so with `fetch_wrap_add`/`fetch_wrap_sub`.
-- **Live.** Cancellation lives in task scopes: a child asks with `task::cancelled()` or
-  `task::check()`; there are no cancellation-token parameters. A cancelled wait ends the task rather
-  than reporting end-of-file or a short write.
+- **Live.** Cancellation lives in task scopes: `scope.cancel()`, and `task::cancelled()` or
+  `task::check()?` inside; no token parameters. Cancellation is answered at waits.
+- **Live.** A function that must not suspend says `@no_suspend`; a thread-affine handle cannot be
+  live across a suspension (E6139).
+- **Pending (runtime).** Deadlines belong to scopes.
 - **Pending (checker, S10).** A shared slice crossing threads needs `Share` elements, not just
   `Send`.
 
@@ -454,7 +460,7 @@ match self {
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |
 | Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
-| Wait results `Result<T, WaitError>` with cancellation and timeout distinct | runtime | [tasks](design/foundations-plan.md#tasks-and-suspension) |
+| Scope deadlines | runtime | [tasks](design/foundations-plan.md#tasks-and-suspension) |
 | `Bounded<T, N>`; provenance, expose/recover, unaligned and volatile access | memory | [memory model](design/foundations-plan.md#memory-model-for-unsafe-code) |
 | Generated, checked C bindings and contract wrappers | ffi | B01-B09, [C](design/foundations-plan.md#c-and-other-foreign-code) |
 | Implementation ownership by package | modules | [modules](design/foundations-plan.md#modules-and-packages) |

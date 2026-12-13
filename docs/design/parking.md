@@ -86,26 +86,40 @@ every joiner under that queue's lock. No offload helper thread per join any more
 
 ## Deadlines and cancellation (`rt_park_until`)
 
-Every wait has a deadline form (`_until(time::Instant)`) and a cancellable form. `rt_park_until`
-takes a deadline on the monotonic clock and a "cancellable" flag. A task's deadline is the
-scheduler's timer (the one `sleep_ms` parks on); a thread's is the kernel wait's timeout
+Cancellation is an answer, never a discarded stack: every long wait of a task returns
+`time::WaitError` (`Cancelled`, `TimedOut`) through a must-handle result, and no wait ends its task.
+`rt_park_until` takes a deadline on the monotonic clock and a "cancellable" flag. A task's deadline
+is the scheduler's timer (the one `sleep_ms` parks on); a thread's is the kernel wait's timeout
 (`rt_os_wait_ms`: a futex with a timeout on Linux, `WaitOnAddress` with one on Windows). Where no
-timer can be armed for a task (Windows) it yields and looks at the clock. Cancellation reuses the
-existing mechanism: the waiting task sets its "in a cancellable wait" word, which `rt_cancel` wakes;
-on any wake the loop looks at the scope's token. Giving up takes the block off the queue under the
-queue lock - if a waker got to it first the grant stands and the wait succeeds.
+timer can be armed for a task (Windows) it yields and looks at the clock.
+
+A task's word 72 names the innermost scope (or shield) its waits answer to, and every scope names
+the one it nests in (scope word 48): the scope a task was spawned in, and the scopes its own body
+opened since. A cancellable wait walks that chain (`rt_stop`): a cancelled scope answers Cancelled,
+a passed deadline TimedOut, and a shield ends the chain. The wait also gives up at the earliest
+deadline on the chain, so its timer is armed for that. Both answers are sticky: once a scope is
+cancelled, every later wait under it answers at once. The waiting task sets its "in a cancellable
+wait" word; `rt_cancel` sets the scope's flag and then wakes every such task under the scope - its
+children, the task running its body, and the same in every scope nested in it - and on any wake the
+loop walks the chain again. Giving up takes the block off the queue under the queue lock - if a
+waker got to it first the grant stands and the wait succeeds.
 
 What the waiter sees:
 
-- `_until` and `try_` forms answer `R |? time::WaitError` (`Cancelled`, `TimedOut`).
-- A plain LONG wait (`Condition.wait_with`, `Latch.wait`, `Barrier.wait`, `Semaphore.acquire_with`,
-  `Once.get_or_init` while another initialises, `time::sleep_ms`, and `host::read_fd` or
-  `host::write_fd` waiting for its descriptor) that is cancelled ends its task
-  with a failure of kind 16, "the wait was cancelled". `try_join` reports it as a `TaskFailure` with
-  that kind; `join` re-raises it; a scope that was itself cancelled does NOT re-raise an abandoned
-  child that ended Cancelled - that is what was asked for. (Before this change a cancelled task had
-  no outcome of its own: only descriptor waits noticed, and answered -125.) `time::try_sleep_ms`
-  answers instead of failing.
+- A LONG wait (`time::sleep_ms`, `thread::sleep_until`, `Condition.wait_with`, `Latch.wait`,
+  `Barrier.wait`, `Semaphore.acquire_with`, `Once.get_or_init` while another initialises, a
+  channel's `send`, `recv` and `select`) answers `R |? time::WaitError`, and the `_until` forms also
+  stop at a deadline of their own. The task goes on: it returns normally, so the values in its
+  frames are dropped and a mutex it holds is released, not poisoned.
+- A descriptor wait (`host::read_fd`, `host::write_fd`) that is stopped reads nothing or writes a
+  short count, and `host::task_status()` says why (3 timed out, 4 cancelled). The library (`fs`,
+  `net`, `socket`, `tls`, `dns`) reports it as `io::Error::Cancelled` or `TimedOut` - never as end of
+  file, a closed peer or a short write. `host::tcp_accept` and `host::tcp_connect` answer -ETIMEDOUT
+  or -ECANCELED.
+- `task::check()` and `task::cancelled()` read the same chain without waiting.
+- `task::shield(ms, ctx, f)` runs cleanup that must still wait: a shield record ends the chain, so
+  `f`'s waits ignore the scopes' cancellation and deadlines and answer TimedOut `ms` after the shield
+  began. A task that fails inside a shield frees it as it ends.
 - A plain LOCK wait (`lock_with`, `read_with`, `write_with`) is not cancellable: it is bounded by its
   holder's progress, and cancelling a task that holds lock A while it waits for B would leave A
   poisoned. `sync::lock_until`, `read_until`, `write_until` are the cancellable forms.

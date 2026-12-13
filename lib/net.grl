@@ -11,7 +11,8 @@ use io;
 // dropped leaks its descriptor until the process exits.
 //
 // A refused or failed connection is an `io::Error`, whose `show` names the common cases. Reading a
-// closed connection is not an error: `read` returns 0 bytes and `read_all` returns what it got.
+// closed connection is not an error: `read` returns 0 bytes and `read_all` returns what it got. A
+// wait that the task's scopes stop is: `io::Error::Cancelled` or `TimedOut`, never 0 bytes.
 
 // One open TCP connection.
 pub struct TcpStream {
@@ -85,9 +86,14 @@ impl TcpStream {
 
     // Reads up to `buffer.len()` bytes into `buffer` and returns how many were read; 0 means the
     // peer closed the connection.
-    pub fn read(&mut self, buffer: &mut u8[]) -> u64 {
+    pub fn read(&mut self, buffer: &mut u8[]) -> io::Error!u64 {
         data := host::read_fd(self.fd, buffer.len());
         mut count := data.len();
+        if (count == 0) && (buffer.len() != 0) {
+            if let Some(e) = io::from_wait(host::task_status()) {
+                return e;
+            }
+        }
         mut i := 0;
         while i < count {
             buffer[i] = data[i];
@@ -97,12 +103,15 @@ impl TcpStream {
     }
 
     // Every byte until the peer closes the connection (or a reset ends it).
-    pub fn read_all(&mut self) -> u8[] {
+    pub fn read_all(&mut self) -> io::Error!u8[] {
         mut out := u8[];
         loop {
             data := host::read_fd(self.fd, 4096);
             count := data.len();
             if count == 0 {
+                if let Some(e) = io::from_wait(host::task_status()) {
+                    return e;
+                }
                 break;
             }
             for b in data {
@@ -114,10 +123,16 @@ impl TcpStream {
 
     // Writes every byte, waiting while the socket is full; false means the connection failed
     // partway through and only a prefix was written.
-    pub fn write_all(&mut self, data: &[u8]) -> bool {
+    pub fn write_all(&mut self, data: &[u8]) -> io::Error!bool {
         length := data.len();
         written := host::write_fd(self.fd, data);
-        written == length
+        if written != length {
+            if let Some(e) = io::from_wait(host::task_status()) {
+                return e;
+            }
+            return false;
+        }
+        true
     }
 
     // Releases the descriptor. The stream cannot be used afterwards; use it exactly once.

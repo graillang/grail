@@ -44,6 +44,12 @@ impl Error {
 fn failed(path: &[u8], code: u64) -> Error {
     Error { path: path.copy(), kind: io::from_errno(code) }
 }
+// An empty read or a short write in a task whose scopes stopped the wait (a pipe, a FIFO): Cancelled
+// or TimedOut, never end of file or ShortWrite. A regular file never waits.
+fn stopped(path: &[u8]) -> Error? {
+    kind := io::from_wait(host::task_status())?;
+    Some(Error { path: path.copy(), kind })
+}
 fn invalid_utf8(path: &[u8], at: u64) -> Error {
     Error { path: path.copy(), kind: io::Error::InvalidUtf8(at) }
 }
@@ -563,6 +569,10 @@ pub fn read(path: &[u8]) -> Error!u8[] {
     loop {
         chunk := host::read_fd(fd, 65536);
         if chunk.len() == 0 {
+            if let Some(e) = stopped(path) {
+                host::close(fd);
+                return e;
+            }
             break;
         }
         for b in chunk {
@@ -710,16 +720,26 @@ impl File {
     pub fn fd(&self) -> u64 {
         self.fd
     }
-    // Up to `max` bytes. An empty answer is end-of-file; a read failure on an open descriptor has no
-    // separate answer at this layer, which is why `read_all` is what a whole-file read uses.
+    // Up to `max` bytes. An empty answer is end-of-file (a wait the task's scopes stopped answers
+    // Cancelled or TimedOut instead); a read failure on an open descriptor has no separate answer at
+    // this layer, which is why `read_all` is what a whole-file read uses.
     pub fn read(&mut self, max: u64) -> Error!u8[] {
-        host::read_fd(self.fd, max)
+        chunk := host::read_fd(self.fd, max);
+        if (chunk.len() == 0) && (max != 0) {
+            if let Some(e) = stopped(self.path) {
+                return e;
+            }
+        }
+        chunk
     }
     pub fn read_all(&mut self) -> Error!u8[] {
         mut out := u8[];
         loop {
             chunk := host::read_fd(self.fd, 65536);
             if chunk.len() == 0 {
+                if let Some(e) = stopped(self.path) {
+                    return e;
+                }
                 break;
             }
             for b in chunk {
@@ -759,6 +779,9 @@ impl File {
     pub fn write(&mut self, data: &[u8]) -> Error!() {
         written := host::write_fd(self.fd, data);
         if written != data.len() {
+            if let Some(e) = stopped(self.path) {
+                return e;
+            }
             return Error { path: self.path.copy(), kind: io::Error::ShortWrite(written) };
         }
         return ();

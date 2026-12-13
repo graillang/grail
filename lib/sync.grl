@@ -63,17 +63,19 @@ pub fn is_poisoned<T>(m: &Mutex<T>) -> bool {
 
 // ---- the waits with a deadline -------------------------------------------------------------------
 //
-// Every wait has a form that ends at a deadline on the monotonic clock (`time::now().after_ms(n)`)
-// or when the waiting task's scope is cancelled, and answers `R |? time::WaitError` instead. A
-// plain LONG wait (Condition, Latch, Barrier, Semaphore, Once) that is cancelled ends its task with
-// a failure of kind Cancelled - try_join reports it, and a scope that was itself cancelled does not
-// re-raise it. A plain LOCK wait (lock_with, read_with, write_with) is not cancellable: it is
-// bounded by its holder's progress, and cancelling a task that holds lock A while it waits for B
-// would leave A poisoned; `lock_until` / `read_until` / `write_until` are the cancellable forms.
+// A LONG wait (Condition, Latch, Barrier, Semaphore, Once) answers `time::WaitError!R`: Cancelled
+// when a scope the task runs in is cancelled, TimedOut when a deadline passes - a scope's, or the
+// `_until` form's own on the monotonic clock (`time::now().after_ms(n)`). No wait ends its task.
+// A plain LOCK wait (lock_with, read_with, write_with) is not cancellable: it is bounded by its
+// holder's progress, and cancelling a task that holds lock A while it waits for B would leave A
+// poisoned; `lock_until` / `read_until` / `write_until` are the cancellable forms.
 
-// A plain wait: cancellable, and a cancellation fails the task (flags 1 | 2).
-fn plain() -> u64 {
-    3
+// Why a runtime wait gave up: 3 timed out, 4 cancelled.
+fn stopped(code: u64) -> time::WaitError {
+    if code == 3 {
+        return time::WaitError::TimedOut;
+    }
+    time::WaitError::Cancelled
 }
 
 pub fn lock_until<T, C, R: Owned>(
@@ -314,20 +316,32 @@ impl Condition {
         ctx: C,
         ready: Fn((&T), &C) -> bool,
         then: FnMut((&mut T), C) -> R
-    ) -> R {
+    ) -> time::WaitError!R {
         mut call := then;
         at := block<T>(m);
+        mut locked := 0;
         unsafe {
             host::mutex_lock_recover(at);
             if host::mutex_poisoned(at) != 0 {
                 host::mutex_unlock(at);
-                // The ordinary lock reports the poison the ordinary way.
-                host::mutex_lock_until(at, 0);
+                // The ordinary lock reports the poison the ordinary way; a cancelled task answers
+                // before it holds the lock again.
+                locked = host::mutex_lock_until(at, 0);
             }
         }
+        if locked != 0 {
+            return stopped(locked);
+        }
         while !ready(payload_ref<T>(m, at), &ctx) {
+            mut code := 0;
             unsafe {
-                host::cond_wait(address(self.queue), at, 0, plain());
+                code = host::cond_wait(address(self.queue), at, 0, 1);
+            }
+            if code != 0 {
+                unsafe {
+                    host::mutex_unlock(at);
+                }
+                return stopped(code);
             }
         }
         r := call(payload<T>(m, at), ctx);
@@ -407,10 +421,12 @@ impl Latch {
             host::latch_down(address(self.cell));
         }
     }
-    pub fn wait(&self) {
+    pub fn wait(&self) -> time::WaitError!() {
+        mut code := 0;
         unsafe {
-            host::latch_wait(address(self.cell), 0, plain());
+            code = host::latch_wait(address(self.cell), 0, 1);
         }
+        time::wait_answer(code)
     }
     pub fn wait_until(&self, deadline: time::Instant) -> time::WaitError!() {
         code := unsafe { host::latch_wait(address(self.cell), deadline.millis(), 1) };
@@ -443,10 +459,16 @@ impl Barrier {
     }
 
     // True for exactly one arrival per round: the one that completed it.
-    pub fn wait(&self) -> bool {
+    pub fn wait(&self) -> time::WaitError!bool {
+        mut code := 0;
         unsafe {
-            host::barrier_wait(address(self.cell), 0, plain()) == 1
+            code = host::barrier_wait(address(self.cell), 0, 1);
         }
+        if code == 1 {
+            return true;
+        }
+        time::wait_answer(code)?;
+        false
     }
     pub fn wait_until(&self, deadline: time::Instant) -> time::WaitError!bool {
         code := unsafe { host::barrier_wait(address(self.cell), deadline.millis(), 1) };
@@ -501,10 +523,17 @@ impl Drop for Permit {
     }
 }
 impl Semaphore {
-    pub fn acquire_with<C, R: Owned>(&self, permits: u64, ctx: C, f: FnMut(C) -> R) -> R {
+    pub fn acquire_with<C, R: Owned>(&self, permits: u64, ctx: C, f: FnMut(C) -> R) -> time::WaitError!R {
         mut call := f;
         at := address(self.cell);
-        node := unsafe { host::sem_acquire(at, permits, 0, plain()) };
+        mut node := 0;
+        unsafe {
+            code := host::sem_acquire(at, permits, 0, 1);
+            if (code == 3) || (code == 4) {
+                return stopped(code);
+            }
+            node = code;
+        }
         r := call(ctx);
         unsafe {
             host::sem_give(node);
@@ -567,13 +596,18 @@ impl<T> Once<T> {
         }
     }
 
-    pub fn get_or_init(&self, make: Fn() -> T) -> &T {
+    // The value, made by `make` if nobody has made it; a caller that waits for another's `make`
+    // answers Cancelled or TimedOut as any long wait does.
+    pub fn get_or_init(&self, make: Fn() -> T) -> time::WaitError!(&T) {
         at := address(self.cell);
         unsafe {
-            if host::once_begin(at) == 1 {
+            code := host::once_begin(at);
+            if code == 1 {
                 v := make();
                 (at + 16).mut_ptr<T>().slot_write(v);
                 host::once_done(at);
+            } else if code != 2 {
+                return stopped(code);
             }
         }
         self.value()
