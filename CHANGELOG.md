@@ -1,5 +1,7 @@
 ## Unreleased
 
+- `thread::Local` keys are private. `Local::with` requires an exclusive context from `thread::with_current_mut`; nested acquisition returns `None` (E6128 for shared contexts).
+
 - `thread::scope` now keeps its join ledger and `ScopedThread` records private (E6127).
 
 - Tasks always use the green scheduler. `GRAIL_TASKS=thread` now fails at startup (E6137). Use `thread::spawn` for dedicated OS threads.

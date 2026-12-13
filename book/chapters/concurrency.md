@@ -277,9 +277,10 @@ latency is the operating system's and yours, not the scheduler's. It reaches the
   default), and running off its end is the same named `stack overflow` a task reports.
 - **`thread::Ctx`** is lent to the thread's closure, and `thread::with_current` lends the calling
   thread's (the main thread has one; a task or a pool job gets `None`). It can be neither sent nor
-  shared, so no code that might run on another thread can hold one - which is what makes
-  `thread::Local<T>` safe: `local.with(ctx, |value| ...)` reads this thread's own value, made the
-  first time and dropped when the thread ends.
+  shared. To borrow a mutable `thread::Local<T>` value, use `thread::with_current_mut` to get
+  an exclusive `&mut Ctx`, then `local.with(ctx, |value| ...)`. A nested request for an exclusive
+  context gets `None`, even during initialization. Only `thread::local(make)` creates keys;
+  `same()` names the same key. Each thread makes its own value on first use and drops it at exit.
 - **`thread::sleep_until(instant)`** sleeps to a point on the monotonic clock rather than for a
   duration, so a loop that sleeps to the next frame does not drift by the time the frame took.
 

@@ -35,9 +35,8 @@ use time;
 // `thread::Local` safe to read through it. Only this module can make one: `spawn` lends it to the
 // thread's closure and `with_current` lends it for a callback.
 handle CtxToken;
-pub struct Ctx {
-    pub token: CtxToken,
-    pub record: u64
+pub @move struct Ctx {
+    token: CtxToken
 }
 
 // A set of processors, by number.
@@ -116,7 +115,7 @@ pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Send, Owned>((&Ctx)) -> R) -
     rec = thread_spawn_raw(|| {
         me := host::thread_self();
         mut token: CtxToken;
-        ctx := Ctx { token: token, record: me };
+        ctx := Ctx { token: token };
         r := run_body<R>(&mut body, &ctx);
         unsafe {
             // A detached thread has nobody to hand its result to: it is dropped here.
@@ -261,7 +260,7 @@ pub fn with_current<R>(f: FnMut((&Ctx)) -> R) -> R? {
     }
     mut call := f;
     mut token: CtxToken;
-    ctx := Ctx { token: token, record: host::thread_self() };
+    ctx := Ctx { token: token };
     return Some(call(&ctx));
 }
 
@@ -269,6 +268,30 @@ pub fn with_current<R>(f: FnMut((&Ctx)) -> R) -> R? {
 // the next frame does not drift by the time the frame took.
 pub fn sleep_until(deadline: time::Instant) {
     host::sleep_until_ms(deadline.millis());
+}
+
+// Key zero is the per-thread context lease. A nested call (including from a Local
+// initializer) cannot manufacture another exclusive context. Look it up again after
+// the callback: creating a local can relocate the thread's table.
+pub fn with_current_mut<R: Owned>(f: FnMut((&mut Ctx)) -> R) -> R? {
+    if host::thread_plain() == 0 {
+        return None;
+    }
+    unsafe {
+        lease := host::thread_local(0).mut_ptr<u64>();
+        if lease.read() != 0 {
+            return None;
+        }
+        lease.write(1);
+    }
+    mut call := f;
+    mut token: CtxToken;
+    mut ctx := Ctx { token: token };
+    answer := call(&mut ctx);
+    unsafe {
+        host::thread_local(0).mut_ptr<u64>().write(0);
+    }
+    return Some(answer);
 }
 
 // ---- thread-local values --------------------------------------------------------------------------
@@ -284,10 +307,10 @@ pub fn sleep_until(deadline: time::Instant) {
 // carry nothing with it. Grail has no module-level value to declare one in yet (see
 // docs/design/threads.md), so the handle is passed, or captured by copy.
 pub struct Local<T> {
-    pub key: u64,
-    pub make: fn() -> T
+    key: u64,
+    make: fn() -> T
 }
-pub fn local<T>(make: fn() -> T) -> Local<T> {
+pub fn local<T: Owned>(make: fn() -> T) -> Local<T> {
     return Local { key: host::thread_local_key(), make: make };
 }
 fn drop_local<T>(cell: u64, unused: u64) -> u64 {
@@ -304,7 +327,7 @@ impl<T> Local<T> {
     pub fn same(&self) -> Local<T> {
         return Local { key: self.key, make: self.make };
     }
-    pub fn with<a, R>(&self, ctx: &a Ctx, f: FnMut((&mut T)) -> R) -> R {
+    pub fn with<a, R: Owned>(&self, ctx: &a mut Ctx, f: FnMut((&mut T)) -> R) -> R {
         mut call := f;
         unsafe {
             pair := host::thread_local(self.key).mut_ptr<u64>();
@@ -320,7 +343,7 @@ impl<T> Local<T> {
     }
 }
 // The thread's value, borrowed for as long as the `Ctx` that proves which thread this is.
-fn local_value<a, T>(ctx: &a Ctx, cell: *mut T) -> &a mut T {
+fn local_value<a, T>(ctx: &a mut Ctx, cell: *mut T) -> &a mut T {
     unsafe {
         return cell.as_mut();
     }

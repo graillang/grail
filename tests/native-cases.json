@@ -15818,8 +15818,22 @@
     ]
   },
   {
+    "name": "thread-local-context-reentry",
+    "source": "use thread;\nfn enter() -> u64 {\n    inner := thread::with_current_mut<u64>(|ctx: &mut thread::Ctx| -> u64 1);\n    if inner.is_none() { return 42; }\n    return 0;\n}\nfn main() {\n    key := thread::local(enter);\n    for i in 2 {\n        n := thread::with_current_mut<u64>(|ctx: &mut thread::Ctx| -> u64 {\n            alias := key.same();\n            return alias.with(ctx, |x: &mut u64| -> u64 { x.* += enter(); return x.*; });\n        })!;\n        println(n);\n    }\n}\n",
+    "modules": [
+      "lib/thread.grl",
+      "lib/time.grl"
+    ],
+    "stdout": "84\n126\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ]
+  },
+  {
     "name": "thread-local-per-thread-and-dropped-at-exit",
-    "source": "use thread;\nstruct Tally { n: u64, log: u64[] }\nfn fresh() -> Tally {\n    return Tally { n: 100, log: u64[] };\n}\nfn bump(counter: &thread::Local<Tally>, ctx: &thread::Ctx, by: u64) -> u64 {\n    return counter.with(ctx, |t: &mut Tally| -> u64 { t.n += by; t.log.push(by); return t.n + t.log.len(); });\n}\nfn main() {\n    counter := thread::local<Tally>(fresh);\n    mut threads: thread::Thread<u64>[] = [];\n    for i in 4 {\n        mine := counter.same();\n        threads.push(thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {\n            for k in i {\n                bump(&mine, ctx, 10);\n            }\n            return bump(&mine, ctx, 1);\n        })!);\n    }\n    while let Some(t) = threads.pop() {\n        println(t.join());\n    }\n    on_main := thread::with_current<u64>(|ctx: &thread::Ctx| -> u64 bump(&counter, ctx, 5))!;\n    println(on_main);\n}\n",
+    "source": "use thread;\nstruct Tally { n: u64, log: u64[] }\nfn fresh() -> Tally {\n    return Tally { n: 100, log: u64[] };\n}\nfn bump(counter: &thread::Local<Tally>, ctx: &mut thread::Ctx, by: u64) -> u64 {\n    return counter.with(ctx, |t: &mut Tally| -> u64 { t.n += by; t.log.push(by); return t.n + t.log.len(); });\n}\nfn main() {\n    counter := thread::local<Tally>(fresh);\n    mut threads: thread::Thread<u64>[] = [];\n    for i in 4 {\n        mine := counter.same();\n        threads.push(thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 {\n            n := i;\n            local := mine;\n            return thread::with_current_mut<u64>(|exclusive: &mut thread::Ctx| -> u64 {\n                for k in n {\n                    bump(&local, exclusive, 10);\n                }\n                return bump(&local, exclusive, 1);\n            })!;\n        })!);\n    }\n    while let Some(t) = threads.pop() {\n        println(t.join());\n    }\n    on_main := thread::with_current_mut<u64>(|ctx: &mut thread::Ctx| -> u64 bump(&counter, ctx, 5))!;\n    println(on_main);\n}\n",
     "modules": [
       "lib/thread.grl",
       "lib/time.grl"
