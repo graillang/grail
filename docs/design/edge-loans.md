@@ -1,6 +1,6 @@
 # Edge-sensitive loans and the optimizer facts that depend on them
 
-Status: **branches implemented; loop holder replacement in progress** (2026-12-13). The design is the
+Status: **implemented** (2026-12-13): branches, rejoin, `match` get-or-insert, loop holder replacement and reference walks. The design is the
 [loans study](../../research/experiments/foundations44/loans/README.md): a loan's liveness follows
 control-flow edges, not the textual last use of its holder. Before the checker accepts more
 programs, this note records which optimizer facts rely on today's rejections and the tests that
@@ -37,9 +37,25 @@ once, and its backedge state must match its entry. A scope with a `defer` keeps 
 Ending a loan early can only reject more programs later. Every use of a holder is still checked
 against its loan, so a path the walk misses causes a rejection, not an unchecked access.
 
+A loop body is checked once from its entry state, so the backedge state must not hold loans the
+entry did not, unless the next iteration provably agrees with them (`lv_backedge_ok`):
+
+- an entry loan that ended in the body is acceptable when each holder bonded to it, or the whole
+  value containing it, holds a live loan now: the old bond belongs to an overwritten value;
+- a loan made in the body is replayed over the loop's tokens (condition and body). Each access to
+  its source local that conflicts with it, any use for an exclusive loan and a write, `&mut` or
+  method call for a shared one, must find every holder dead (`lv_live`). A shared loan of a binding
+  that is not `mut`, or of storage behind a shared reference, meets no write. A reborrow, a holder
+  reached through a reference or a holder declared in the body keeps the refusal.
+
+The refusal now says what happened: "a borrow made in the loop is still held when it repeats, and
+the next iteration would conflict with it".
+
 Accepted now: the child returned on one path and the parent on another, a reborrow used on one
-branch while the owner is used on the other and after the join, and `match` get-or-insert. Still
-rejected: all seven invalid study shapes and the three optimizer guards.
+branch while the owner is used on the other and after the join, `match` get-or-insert, a loop that
+reads the previous capture before writing the captured local and replacing the holder whole, and
+walking a tree by rebinding a reference (`node = &v[node.next]`). Still rejected: all seven invalid
+study shapes, the field-only loop update, and the three optimizer guards.
 
 ## Tests
 
@@ -52,7 +68,8 @@ parent on one path, map get-or-insert, loop holder replacement, indexing beside 
 drop order across branches, exclusive/shared parameter pairs and writes through a `mut` literal.
 
 Each edge-sensitive shape is in `tests/loans` beside its sunk or reordered twin. A shape the
-analysis does not accept yet (`loop_replace`) is marked `pending` in `tests/loans/cases.json`,
-together with the diagnostic it gets today. The harness fails if a pending shape is accepted before
-the marker is removed, and an accepted shape must pass all six builds. The study's seven invalid controls, the field-only loop update and the
+analysis does not accept yet can be marked `pending` in `tests/loans/cases.json`, together with the
+diagnostic it gets today. The harness fails if a pending shape is accepted before the marker is
+removed, and an accepted shape must pass all six builds. A generated case checks the work limit: an
+else branch longer than the budget keeps the loan live and the refusal says so. The study's seven invalid controls, the field-only loop update and the
 two optimizer guards above are `loans-control-*` cases in `tests/native-cases.json`.

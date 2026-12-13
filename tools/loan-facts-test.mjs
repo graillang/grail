@@ -4,7 +4,7 @@
 // A `pending` case is a shape the edge-sensitive analysis will accept; until it does, the checker
 // must reject it with that diagnostic, so the case cannot pass silently in either state.
 //   bun tools/loan-facts-test.mjs [--filter NAME]
-import { readFileSync, mkdirSync, rmSync } from 'node:fs';
+import { readFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { root, buildCompiler, compileProgram, hostTarget } from './native.mjs';
@@ -59,6 +59,17 @@ for (const test of cases) {
       fail(`${test.name} [${config.name}]`, `status ${ran.status} signal ${ran.signal}\n${ran.stdout}${ran.stderr}`);
     }
   }
+}
+// The work limit: a path the analysis cannot finish within its budget keeps the loan live and says
+// so. The else branch here is longer than the limit, so the owner write in it is refused.
+if (!filter || filter.test('budget')) {
+  const source = join(work, 'budget.grl');
+  const body = '        t += 1;\n'.repeat(6000);
+  writeFileSync(source, `fn p(x: &mut u64, b: bool) -> u64 {\n    mut t := 0;\n    v := &mut x.*;\n    if b {\n        v.* = 7;\n    } else {\n        x.* = 8;\n${body}    }\n    return t;\n}\nfn main() {}\n`);
+  const checked = spawnSync(compiler, ['check', '--no-cache', source], { encoding: 'utf8', cwd: work });
+  const text = `${checked.stdout}${checked.stderr}`;
+  checks += 1;
+  if (checked.status === 0 || !text.includes('the loan analysis reached its work limit here')) fail('budget', `expected a refusal naming the work limit:\n${text}`);
 }
 if (failed) {
   console.log(`loan facts: ${failed} of ${checks} checks failed`);

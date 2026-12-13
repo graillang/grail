@@ -1635,6 +1635,8 @@ struct C {
     lv_stop: u64,
     lv_unresolved: u64,
     lv_paths_only: u64,
+    // Set while a `continue` to an outer loop is checked: its loop range is not the current one.
+    lv_no_replay: u64,
     // Positions of `defer` and `errdefer` in the cached body: a deferred body runs at its scope's
     // exit, out of the token order the analysis follows, so a holder in such a scope stays live.
     lv_defers: u64[]
@@ -8696,6 +8698,14 @@ fn lv_live<a, b>(c: &a mut C, name: &b [u8], from: u64, scope_end: u64, lo: u64,
     }
     return 0;
 }
+// A loan the path analysis could not decide within its budget stays live; say so where that
+// refusal is reported.
+fn lv_note<a>(c: &a mut C) {
+    if c.lv_unresolved != 0 {
+        diag_help(&mut c, "the loan analysis reached its work limit here and kept the borrow live");
+    }
+    return;
+}
 fn expire_path_dead<a>(c: &a mut C) {
     c.lv_paths_only = 1;
     expire_locals(&mut c);
@@ -8706,6 +8716,7 @@ fn expire_locals<a>(c: &a mut C) {
     if c.raw != 0 {
         return;
     }
+    c.lv_unresolved = 0;
     for i in c.locals.len() {
         mut l := &c.locals[i];
         slot := l.id;
@@ -8741,7 +8752,7 @@ fn expire_locals<a>(c: &a mut C) {
             if (scope != 0) && (born < c.pos) && !synthetic && in_iteration && ((c.lv_paths_only != 0) || (last >= c.pos) || (postpone != 0)) {
                 // No path from here reaches a use, though the text after here may mention one.
                 name := c.locals[i].name.copy();
-                live := lv_live(&mut c, name, c.pos, scope, born, !needs_drop(&mut c, ty));
+                live := lv_live(&mut c, name, c.pos, scope, born, !implicit_use(&mut c, ty));
                 if live == 0 {
                     path_dead = true;
                 } else if live == 2 {
@@ -9234,6 +9245,219 @@ fn borrow_reference<a>(
 // storage: a shared borrow of storage outside the function (an origin place, such as what a
 // captured iterator over references lends out on each turn). Such storage is never moved or
 // rewritten here, and shared loans never conflict, so a fresh one per turn is still a fixpoint.
+fn lv_ids<a>(s: &a ownership::State) -> u64[] {
+    if s.live_ok != 0 {
+        return copy_numbers(&s.live_list);
+    }
+    mut out := u64[];
+    for i in s.loans.len() {
+        if s.loans[i].live != 0 {
+            out.push(i + 1);
+        }
+    }
+    return out;
+}
+// The innermost local named `name`, as index + 1, or 0.
+fn lv_local<a, b>(c: &a C, name: &b [u8]) -> u64 {
+    mut i := c.locals.len();
+    while i != 0 {
+        i -= 1;
+        if same(c.locals[i].name, name) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+// The local a place belongs to (`cell` for `cell.r`), as index + 1; 0 for a temporary; and
+// NO_TYPE for a place reached through a reference or a compiler-made local.
+fn lv_place_local<a>(c: &a mut C, place: u64) -> u64 {
+    name := place_name(&mut c, place);
+    if name.len() == 0 {
+        return 0;
+    }
+    mut root := u8[];
+    for i in name.len() {
+        b := name[i];
+        if (b == 46) || (b == 91) {
+            break;
+        }
+        root.push(b);
+    }
+    if (root.len() == 0) || (root[0] == 42) || (root[0] == 46) || ((root.len() > 1) && (root[0] == 95) && (root[1] == 95)) {
+        return NO_TYPE;
+    }
+    l := lv_local(&c, root);
+    if l == 0 {
+        return NO_TYPE;
+    }
+    return l;
+}
+// The place is reached through a shared reference local (`*v[..]` for `v: &N[]`).
+fn lv_behind_shared<a>(c: &a mut C, place: u64) -> bool {
+    name := place_name(&mut c, place);
+    if (name.len() < 2) || (name[0] != 42) {
+        return false;
+    }
+    mut root := u8[];
+    for i in 1..name.len() {
+        b := name[i];
+        if (b == 46) || (b == 91) || (b == 42) {
+            break;
+        }
+        root.push(b);
+    }
+    l := lv_local(&c, root);
+    if l == 0 {
+        return false;
+    }
+    ty := c.locals[l - 1].ty;
+    return (ty_kind(&mut c, ty) == 7) && (ty_mode(&mut c, ty) == 0);
+}
+// Token `t`, a use of a local, writes it or may: an assignment to it or through a field or index
+// of it, `&mut`, or a method call on it (whose receiver may be `&mut self`).
+fn lv_write_like<a>(c: &a mut C, t: u64) -> bool {
+    if is_at(&mut c, t - 1, "mut") {
+        return true;
+    }
+    mut j := t + 1;
+    while true {
+        k := kind_at(&mut c, j);
+        if (k == 61) || ((262 <= k) && (k <= 268)) || (k == 275) || (k == 277) || (k == 278) {
+            return true;
+        }
+        if k == 46 {
+            if kind_at(&mut c, j + 2) == 40 {
+                return true;
+            }
+            j += 2;
+            continue;
+        }
+        if k == 91 {
+            mut depth := 0;
+            while kind_at(&mut c, j) != 0 {
+                kj := kind_at(&mut c, j);
+                if kj == 91 { depth += 1; }
+                if kj == 93 {
+                    depth -= 1;
+                    if depth == 0 { break; }
+                }
+                j += 1;
+            }
+            j += 1;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+// A loop's body was checked once, from its entry state. When the backedge state differs only in
+// loans, the next iteration is still the checked one if (1) every entry loan that ended has no
+// holder left that holds nothing live, and (2) no access in the loop to the source of a new loan
+// conflicts with it while one of its holders can still be used. The second is replayed over the
+// tokens of the loop with lv_live; anything this cannot name (a reborrow, a holder behind a
+// reference, a temporary that survives) keeps the old refusal.
+fn lv_backedge_ok<a, b>(c: &a mut C, entry: &b ownership::State) -> bool {
+    c.lv_unresolved = 0;
+    if (c.loop_end == 0) || (c.lv_no_replay != 0) || ((entry.live_ok == 0) && (entry.is_snap != 0)) {
+        return false;
+    }
+    before := lv_ids(&entry);
+    now := lv_ids(&c.check);
+    bonds_sync(&mut c);
+    for b in before.len() {
+        id := before[b];
+        mut still := false;
+        for n in now.len() {
+            if now[n] == id { still = true; }
+        }
+        if still { continue; }
+        for k in c.bonds.len() {
+            if c.bonds[k].loan != id { continue; }
+            holder := c.bonds[k].holder;
+            l := lv_place_local(&mut c, holder);
+            if l == 0 { continue; }
+            if l == NO_TYPE { return false; }
+            mut holds := false;
+            for q in c.bonds.len() {
+                // The holder, or the whole value it is part of (`cell` after `cell = Cell { .. }`
+                // replaced `cell.r`), holds a live loan now: the old bond is the old value's.
+                if ownership::ancestor(&c.check, c.bonds[q].holder, holder) && (loan_live(&mut c, c.bonds[q].loan) != 0) {
+                    holds = true;
+                }
+            }
+            if !holds {
+                hl := l - 1;
+                name := c.locals[hl].name.copy();
+                scope := c.locals[hl].scope;
+                born := c.locals[hl].born;
+                if (scope == 0) || (lv_live(&mut c, name, c.loop_start, scope, born, false) != 0) {
+                    return false;
+                }
+            }
+        }
+    }
+    for n in now.len() {
+        id := now[n];
+        mut old := false;
+        for b in before.len() {
+            if before[b] == id { old = true; }
+        }
+        if old { continue; }
+        parent := c.check.loans[id - 1].parent;
+        mode := c.check.loans[id - 1].mode;
+        source := c.check.loans[id - 1].source;
+        if (parent != 0) || (source == 0) {
+            return false;
+        }
+        if (mode == 0) && lv_behind_shared(&mut c, source) {
+            // Storage reached through a shared reference cannot be written while the reference
+            // lives, so a shared loan of it meets no write in the loop.
+            continue;
+        }
+        sl := lv_place_local(&mut c, source);
+        if (sl == 0) || (sl == NO_TYPE) {
+            return false;
+        }
+        mut holders := u64[];
+        for k in c.bonds.len() {
+            if c.bonds[k].loan != id { continue; }
+            l := lv_place_local(&mut c, c.bonds[k].holder);
+            if l == 0 { continue; }
+            if l == NO_TYPE { return false; }
+            holders.push(l - 1);
+        }
+        src := sl - 1;
+        // A shared loan of a binding that is not `mut` meets no write; moves are the entry check's.
+        if (mode == 0) && (c.locals[src].mutable == 0) && (ty_kind(&mut c, c.locals[src].ty) != 7) {
+            continue;
+        }
+        sname := c.locals[src].name.copy();
+        for t in c.loop_start..c.loop_end {
+            if !lv_use(&mut c, t, sname) || (kind_at(&mut c, t) != 1) {
+                continue;
+            }
+            if (mode == 0) && !lv_write_like(&mut c, t) {
+                continue;
+            }
+            for h in holders.len() {
+                hl := holders[h];
+                hname := c.locals[hl].name.copy();
+                scope := c.locals[hl].scope;
+                born := c.locals[hl].born;
+                hty := c.locals[hl].ty;
+                if (scope == 0) || (born >= c.loop_start) {
+                    return false;
+                }
+                live := lv_live(&mut c, hname, t, scope, born, !implicit_use(&mut c, hty));
+                if live != 0 {
+                    if live == 2 { c.lv_unresolved = t + 1; }
+                                       return false;
+                }
+            }
+        }
+    }
+    return true;
+}
 fn backedge_ok<a, b>(c: &a mut C, entry: &b ownership::State) -> bool {
     code := ownership::backedge(&c.check, &entry);
     if code == 0 {
@@ -9259,11 +9483,11 @@ fn backedge_ok<a, b>(c: &a mut C, entry: &b ownership::State) -> bool {
         if ownership::backedge_shared(&c.check, &entry, &stable) == 0 { return true; }
     }
     if code != 3 {
-        return false;
+        return (code == 4) && lv_backedge_ok(&mut c, &entry);
     }
     for i in entry.loans.len() {
         if (i < c.check.loans.len()) && (c.check.loans[i].live != entry.loans[i].live) {
-            return false;
+            return lv_backedge_ok(&mut c, &entry);
         }
     }
     mut i := entry.loans.len();
@@ -9291,7 +9515,7 @@ fn backedge_ok<a, b>(c: &a mut C, entry: &b ownership::State) -> bool {
                 }
             }
             if !stable {
-                return false;
+                return lv_backedge_ok(&mut c, &entry);
             }
         }
         i += 1;
@@ -9594,6 +9818,7 @@ fn observe<a>(c: &a mut C, slot: u64) {
                     if loan_live(&mut c, loan) != 0 {
                         checked = 1;
                         if ownership::use_loan_read(&c.check, loan) != 0 {
+                            lv_note(&mut c);
                             fail(&mut c, "reference is suspended or expired");
                         }
                     }
@@ -9616,7 +9841,8 @@ fn observe<a>(c: &a mut C, slot: u64) {
                         if loan_live(&mut c, loan) != 0 {
                             checked = 1;
                             if ownership::use_loan_read(&c.check, loan) != 0 {
-                                fail(&mut c, "reference is suspended or expired");
+                                lv_note(&mut c);
+                            fail(&mut c, "reference is suspended or expired");
                             }
                         }
                     }
@@ -27650,6 +27876,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         lv_stop: 0,
         lv_unresolved: 0,
         lv_paths_only: 0,
+        lv_no_replay: 0,
         lv_defers: u64[],
         par_thr: 1,
         par_thr_ro: 1,
@@ -52290,7 +52517,13 @@ fn fail_backedge<a, b>(c: &a mut C, what: &b [u8]) {
     name := place_name(&mut c, place);
     mut msg := copy_bytes(what);
     mut help := u8[];
-    if name.len() == 0 {
+    if place == 0 {
+        // Nothing the loop entered with was consumed: a borrow made in the body is still held when
+        // the body repeats, and the next iteration's accesses were not checked against it.
+        push_bytes(&mut msg, ": a borrow made in the loop is still held when it repeats, and the next iteration would conflict with it");
+        help = copy_bytes("end the borrow before the loop repeats, or replace the whole holder (`h = ...`) before writing what it borrowed");
+        lv_note(&mut c);
+    } else if name.len() == 0 {
         push_bytes(&mut msg, ": a value the loop enters with is moved in the body, so a second iteration would use a moved value");
         help = copy_bytes("copy it (`x.copy()`), borrow it (`&x`), or move it before the loop");
     } else {
@@ -73341,7 +73574,10 @@ fn break_or_continue<a>(c: &a mut C, need_semi: bool) {
         }
     } else {
         target_entry := ownership::snapshot(&c.loop_frames[idx].loopcheck);
-        if !backedge_ok(&mut c, &target_entry) {
+        c.lv_no_replay = (idx + 1 != c.loop_frames.len()).u64();
+        ok := backedge_ok(&mut c, &target_entry);
+        c.lv_no_replay = 0;
+        if !ok {
             saved_lc := c.loopcheck.replace(target_entry);
             fail_backedge(&mut c, "continue consumes loop-entry storage");
             c.loopcheck = saved_lc;
@@ -84405,6 +84641,7 @@ pub fn main() -> u64 {
         lv_stop: 0,
         lv_unresolved: 0,
         lv_paths_only: 0,
+        lv_no_replay: 0,
         lv_defers: u64[],
         exports: u8[][],
         export_hits: u64[],

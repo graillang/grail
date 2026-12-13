@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Loop loans:** a loop may replace a holder whole after reading the loan its previous iteration stored, then write the borrowed local, and a reference can walk a structure by rebinding (`node = &v[node.next]`). Field-only updates and writes before the read stay rejected, now with "a borrow made in the loop is still held when it repeats". When the loan analysis reaches its work limit, the error says so.
+
 - **Generic calls:** a named function passed for a callable parameter with a fixed type converts before later arguments fix the call's type arguments (`apply(quiet, 1)` with `fn apply<T>(f: Fn(u64) -> u64, x: T)`). A generic template's effect claims bound its specialisations' callable parameters.
 
 - **Byte formatting policies:** formatting into text (`f"..."`, `format`, `write_fmt` on a `string`, task messages) refuses a byte argument under plain `{}`; write `{b:x}` (hex), `{b:?}` (printable ASCII, other bytes as `\xNN`) or `{b.to_text_lossy()}`. `{:x}` and `{:?}` work for bytes in every sink, and byte sinks (`u8[]`, `println` to stdout) still take raw bytes. `append_format` is now `write_fmt`.
