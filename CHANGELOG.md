@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Allocation failures:** heap exhaustion reports the requested byte count and exits 71. Leak aborts name the count still live at exit.
+
 - **Bounds proofs:** raw stores invalidate live and shadowed range facts and prevent hoisting a possibly overwritten loop descriptor.
 
 - **Typed raw writes:** `p.write(v)` checks and consumes `v` using the same assignment rules as `p.* = v`.

@@ -54,6 +54,23 @@ fn rt_abort_signals() -> u64 {
     }
     return raw_load(w + 24) == 0;
 }
+// Allocation can fail while holding the allocator lock. No heap, mapping, stack walk,
+// profiler or user cleanup on this path. The fatal reporter owns the scratch exclusively.
+fn rt_memory_report() -> u64 {
+    return raw_state() + 2736;
+}
+fn rt_oom(requested: u64) -> u64 {
+    if rt_abort_begin() == 0 {
+        rt_abort_park();
+    }
+    buf := rt_memory_report();
+    mut n := rt_fail_put(buf, 0, b"error: out of memory (requested ");
+    n = rt_fail_num(buf, n, requested);
+    n = rt_fail_put(buf, n, b" bytes)\n");
+    rt_write_all_low(2, buf, n);
+    rt_hard_exit(71);
+    return 0;
+}
 fn rt_abort() -> u64 {
     if rt_abort_begin() == 0 {
         rt_abort_park();
@@ -1232,7 +1249,7 @@ fn rt_alloc_shared_from(n: u64, from: u64, clear: u64) -> u64 {
                     raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_add(1));
                     return fresh.wrap_add(16);
                 }
-                rt_cache_refill(slot, bin, size);
+                rt_cache_refill(slot, bin, size, n);
             }
         }
     }
@@ -1396,7 +1413,7 @@ fn rt_free_shared_slow(p: u64) -> u64 {
 fn rt_cache_make(tp: u64) -> u64 {
     c := raw_map(4096);
     if rt_error(c) {
-        rt_abort();
+        rt_oom(4096);
     }
     mut size := 32;
     mut bin := 0;
@@ -1444,7 +1461,7 @@ fn rt_cache_for_free(tp: u64) -> u64 {
 // An empty bin: take a chain another cache gave up, or blocks from the shared list (freed before
 // the process had threads, or by a thread with no cache), or failing both reserve a run of unused
 // ones.
-fn rt_cache_refill(slot: u64, bin: u64, size: u64) -> u64 {
+fn rt_cache_refill(slot: u64, bin: u64, size: u64, requested: u64) -> u64 {
     state := raw_state();
     want := raw_load(slot + 32);
     if want * 2 < raw_load(slot + 40) + 1 {
@@ -1478,7 +1495,9 @@ fn rt_cache_refill(slot: u64, bin: u64, size: u64) -> u64 {
         bump := state + 768 + bin * 8;
         left := state + 1280 + bin * 8;
         if raw_load(left) == 0 {
-            rt_arena_new(bump, left, size);
+            if rt_arena_new(bump, left, size) == 0 {
+                rt_oom(requested);
+            }
         }
         mut take := raw_load(left);
         if want < take {
@@ -1607,14 +1626,14 @@ fn rt_arena_new(bump: u64, left: u64, size: u64) -> u64 {
     }
     arena := raw_map(mapsize);
     if rt_error(arena) {
-        rt_abort();
+        return 0;
     }
     raw_store(arena, raw_load(state + 32));
     raw_store(arena + 8, mapsize);
     raw_store(state + 32, arena);
     raw_store(bump, arena + first);
     raw_store(left, rt_div(mapsize - first, size));
-    return 0;
+    return 1;
 }
 // The size class of a request: classes are 32 * 2^bin bytes, header included. The four smallest
 // (requests up to 240 bytes - most of them) are a compare chain; the rest double up to the request.
@@ -1787,7 +1806,7 @@ fn rt_alloc_slow(n: u64) -> u64 {
 fn rt_alloc_take(n: u64, from: u64) -> u64 {
     state := raw_state();
     if 1152921504606846976 < n {
-        rt_abort();
+        rt_oom(n);
     }
     bin := rt_alloc_bin(n);
     bin8 := bin.wrap_mul(8);
@@ -1825,7 +1844,9 @@ fn rt_alloc_take(n: u64, from: u64) -> u64 {
     bump := state.wrap_add(768).wrap_add(bin8);
     left := state.wrap_add(1280).wrap_add(bin8);
     if raw_load(left) == 0 {
-        rt_arena_new(bump, left, size);
+        if rt_arena_new(bump, left, size) == 0 {
+            rt_oom(n);
+        }
     }
     fresh := raw_load(bump);
     raw_store(bump, fresh.wrap_add(size));
@@ -1944,7 +1965,7 @@ fn rt_grow(ptr: u64, used: u64, need: u64) -> u64 {
         }
         moved := rt_syscall4(25, arena, raw_load(arena + 8), newsize + first, 1);
         if rt_error(moved) {
-            rt_abort();
+            rt_oom(need);
         }
         raw_store(link, moved);
         raw_store(moved + 8, newsize + first);
@@ -2008,7 +2029,7 @@ fn rt_grow_raw(ptr: u64, used: u64, need: u64) -> u64 {
         }
         moved := rt_syscall4(25, arena, raw_load(arena + 8), newsize + first, 1);
         if rt_error(moved) {
-            rt_abort();
+            rt_oom(need);
         }
         raw_store(link, moved);
         raw_store(moved + 8, newsize + first);
@@ -2063,12 +2084,17 @@ fn rt_leak_exit() -> u64 {
         return 0;
     }
     failures := rt_contained();
+    buf := rt_memory_report();
     if failures == 0 {
-        rt_abort();
+        if rt_abort_begin() == 0 {
+            rt_abort_park();
+        }
+        mut at := rt_fail_put(buf, 0, b"error: ");
+        at = rt_fail_num(buf, at, live);
+        at = rt_fail_put(buf, at, b" allocation(s) live at exit; no contained failures\n");
+        rt_write_all_low(2, buf, at);
+        return rt_abort_final();
     }
-    s := rt_new();
-    rt_reserveb(s, 220);
-    buf := raw_load(s);
     mut n := rt_fail_put(buf, 0, b"note: ");
     n = rt_fail_num(buf, n, live);
     n = rt_fail_put(buf, n, b" allocation(s) still live after ");
@@ -2081,8 +2107,7 @@ fn rt_leak_exit() -> u64 {
         n = rt_fail_put(buf, n, b" stacks discarded)");
     }
     n = rt_fail_put(buf, n, b"; the owners of a discarded stack are not released\n");
-    raw_store(s + 8, n);
-    rt_write_text(2, s);
+    rt_write_all_low(2, buf, n);
     return 0;
 }
 fn rt_shutdown() -> u64 {
@@ -5467,6 +5492,7 @@ fn rt_thread_join(handle: u64) -> u64 {
 //   2704         Darwin pthread key           rt_darwin_set              darwin
 //   2712         Linux page size              rt_os_page_init            stack-guard
 //   2720         storage identity counter     f_host_storage_id          pool and region
+//   2736..2992   memory report scratch        rt_memory_report           allocator
 //   3200         jobs block (ring, records)   rt_state_jobs              one-scheduler
 //   3216         glibc thread bridge          rt_state_host_thread       ffi-threads
 //   3392         Windows thread bridge        os-windows: rt_win_bridge  --

@@ -48,6 +48,11 @@ thread-affine, so it cannot cross to another thread.
 The bounds prover discards active and shadowed range facts across a raw store, including
 loop-stability claims for potentially aliased descriptors.
 
+Running out of heap memory ends the process with status 71, even inside a task. The runtime
+reports the requested byte count without allocating. Unreleased allocations at process exit
+are counted and reported before aborting; after a contained task failure, a note reports the
+count and explains why discarded stacks can leave allocations behind.
+
 ### Handing a borrow back out
 
 `p.as_ref()` and `p.as_mut()` turn a pointer into a reference again. They may only be the *returned*
