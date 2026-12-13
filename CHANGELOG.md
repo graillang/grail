@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Binding through references (documented):** `match &x`/`match &mut x` copy plain-value payloads and borrow every other payload with the reference's mode. Pattern binders take no binding keywords.
+
 - **Fix (close):** closing an `fs::File`, a `socket` or `net` handle or a `tls::TlsStream` reports a failed close(2) (for example EBADF) instead of answering success. The runtime's close answers the errno itself, and these modules read it as a negated one. Other host answers go through the new `io::errno_of(answer)`.
 
 - **Float bit names:** the standard library, tests and book use `to_bits()` (exact) and `canonical_bits()` (one NaN) on floats. The older float `bits()`/`exact_bits()` spellings remain only until the next bootstrap reseed.

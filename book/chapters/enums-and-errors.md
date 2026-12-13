@@ -279,6 +279,16 @@ an `else` is a fine arm body here: `0 => if c { 1 } else { 2 },`.
 
 {{example:match-values}}
 
+## Binding through a reference
+
+`match &e` and `match &mut e` inspect the value where it is, and take nothing from it. A payload
+that is a plain value (a number, `bool`, `char`, typed enum or raw pointer) is copied into its
+binder. Any other payload is borrowed from the scrutinee with the reference's mode: a record, a
+tuple, a vector, a string, a reference, even a record that is Copy. Through `&mut`, `B(p) => p.x = 10`
+therefore updates the payload in place, while `A(n) => n + 1` works on a copy. There are no binding
+keywords (`ref`, `copy`, `move`) to learn: by value a match moves, through a reference it copies
+plain values and borrows the rest.
+
 ## When a match takes its value
 
 A match tests a value without taking it: tags, nested patterns and guards run first, and a failed

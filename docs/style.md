@@ -461,14 +461,17 @@ match self {
 }
 ```
 
-- **Pending (checker, S22).** Guarded arms never count toward exhaustiveness; end with an unguarded
-  arm.
+- **Live.** Guarded arms never count toward exhaustiveness; end with an unguarded arm.
 - **Live.** `?`, `??` and `expect` select by tag and refuse plain unions and custom enums, even with
   two variants: take those apart with `match`.
 - **Live.** A match takes nothing up front: the arm that is chosen, after its guard, consumes the
   value, and parts it does not bind drop at the arm's end. `_` leaves the value with its owner, so
   it cannot stand for a failure or a linear value (E6200/E6202): name that arm
   (`e: io::Error => ..`).
+- **Live.** Through a reference there are no binding keywords: `match &x` and `match &mut x` copy a
+  plain-value payload (number, `bool`, `char`) and borrow every other payload with the reference's
+  mode, so `match &mut shape { .Circle(c) => c.r = 2.0, .. }` updates in place. Match by value to
+  move a payload out.
 
 ## Comments and documentation
 
