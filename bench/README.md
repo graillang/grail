@@ -15,6 +15,26 @@
   five rounds, and the same loop without the call, so `ffi_call_only` is the call alone. The C twin
   is built with `-fno-builtin`, so its `labs` is a real call through the PLT as Grail's is. The bar:
   a Grail call costs what the C call costs. `bun tools/bench.mjs ffi_call` times the pair.
+## Streaming CLI workload
+
+`cli/watch_stats.grl` reads `grail check --watch --json` or `grail build --watch --json`
+output from stdin, one JSON object per line. At EOF it prints cycles, failures, total ms and
+slowest cycle in ms. It expects valid watch reports and retains only a chunk and the current
+record, not the whole log. Unlike the in-memory `json` benchmark this includes process startup,
+input, record framing and many small parses.
+
+```sh
+grail build --release bench/cli/watch_stats.grl -o target/watch-stats
+# Use a saved watch log or generate a repeatable one outside the timed region.
+jq -nc 'range(1;100001) | {cycle:., status:(if .%5==0 then "error" else "ok" end),
+  ms:((.-1)%101), diagnostics:[]}' > target/watch.jsonl
+time target/watch-stats < target/watch.jsonl
+# Independent check: both print 100000 20000 4999545 100 for the generated input.
+jq -nr 'reduce inputs as $r ([0,0,0,0]; .[0]+=1 |
+  .[1]+=(if $r.status=="error" then 1 else 0 end) | .[2]+=$r.ms |
+  .[3]=([.[3],$r.ms]|max)) | join(" ")' < target/watch.jsonl
+```
+
 # Benchmarks
 
 Each `NAME.grl` has a C twin `NAME.c` that prints the same numbers. `bun tools/bench.mjs [NAME...]`
