@@ -84,7 +84,9 @@ function parseArguments(argv) {
   if (options.target === null) options.target = hostTarget;
   if (options.target.includes('-') && !options.list) {
     const system = { darwin: 'macos', win32: 'windows' }[process.platform];
-    if (options.target !== `${system}-${hostTarget}`) throw new Error(`expected native runner for ${options.target}, got ${process.platform}/${process.arch}`);
+    // Windows x86-64 also runs under Wine on Linux x86-64 (native.mjs `runner`).
+    const wine = options.target === 'windows-x86_64' && process.platform === 'linux' && hostTarget === 'x86_64';
+    if (options.target !== `${system}-${hostTarget}` && !wine) throw new Error(`expected native runner for ${options.target}, got ${process.platform}/${process.arch}`);
   }
   if (!targetNames.includes(options.target)) throw new Error(`unknown target ${options.target}\n${usage}`);
   options.filter = options.filter ? new RegExp(options.filter) : null;

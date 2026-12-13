@@ -63,6 +63,11 @@
 - **thread:** `thread::Config` fields declare their defaults, so `thread::Config { name: "render".text(), .. }` replaces `config()` plus assignments.
 
 - **Effects across modules:** a per-module build now follows calls to the inherent methods of written types (`f64::clamp`, `f32::signum` and other `impl f64`/`impl f32` methods), so `@no_alloc` and the other effect claims accept them as whole-program builds already did.
+- **Windows and macOS compilers:** `--emit-interface` and the build scheduler no longer read Linux's `/proc`, which aborted interface emission. Module lookup matches file names by case on case-insensitive filesystems (`use bitset::BitSet` loaded `bitset.grl` twice).
+
+- **Windows runtime:** `fs` errors report not-found correctly, `time::unix_seconds` reads the system clock, processes and sockets work on ARM64, and a main-thread stack overflow prints `error: stack overflow` with its statement. Thunks with literal frames get valid unwind records.
+
+- **macOS diagnostics:** `@deterministic` chains name runtime functions without Mach-O's `_` prefix.
 
 - **Formatting:** a `match` used as an initializer or returned value keeps one arm per line when an arm has a block body.
 

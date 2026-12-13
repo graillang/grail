@@ -5322,6 +5322,12 @@ fn win32_arity<a>(name: &a [u8]) -> u64 {
     if same(name, "GetTickCount64") {
         return 0;
     }
+    if same(name, "GetSystemTimePreciseAsFileTime") {
+        return 1;
+    }
+    if same(name, "SetThreadStackGuarantee") {
+        return 1;
+    }
     if same(name, "WriteFile") {
         return 5;
     }
@@ -5518,6 +5524,17 @@ struct WinUnwind {
     frame_at: u64,
     state: u64
 }
+fn starts_line<a, b>(s: &a [u8], a: u64, e: u64, t: &b [u8]) -> bool {
+    if e - a < t.len() {
+        return false;
+    }
+    for i in t.len() {
+        if s[a + i] != t[i] {
+            return false;
+        }
+    }
+    return true;
+}
 fn span_is<a, b>(s: &a [u8], a: u64, e: u64, t: &b [u8]) -> bool {
     if e - a != t.len() {
         return false;
@@ -5603,6 +5620,13 @@ fn win_frames<a>(text: &a [u8]) -> u64[] {
     return frames;
 }
 fn win_unwind_line<a, b>(u: &a mut WinUnwind, text: &b [u8], a: u64, e: u64) {
+    // A function whose body ends without the `.set .F` line (a thunk with a literal frame) is closed
+    // where the next one starts, or where the text section is left: every `.seh_proc` gets its
+    // `.seh_endproc` in the section it opened in.
+    if (u.state == 3) && (span_has(text, a, e, ".def ") || starts_line(text, a, e, ".section") || starts_line(text, a, e, ".data") || starts_line(text, a, e, ".bss")) {
+        put_text(&mut u.out, ".seh_endproc\n");
+        u.state = 0;
+    }
     if span_has(text, a, e, ".def ") {
         u.symbol = span_copy(text, a + 5, e);
         u.state = 1;
@@ -5683,8 +5707,36 @@ fn win_unwind_line<a, b>(u: &a mut WinUnwind, text: &b [u8], a: u64, e: u64) {
             u.state = 3;
             return;
         }
-        // A non-standard prologue keeps no unwind description rather than an inaccurate one.
-        u.state = 0;
+        // `subq $N,%rsp`: a literal frame (thunks), described like the symbolic one.
+        if span_has(text, a, e, "subq $") && span_has(text, a, e, ",%rsp") && !span_has(text, a, e, "subq $.F") {
+            mut frame := 0;
+            mut d := a;
+            while (d < e) && (text[d] != 36) {
+                d += 1;
+            }
+            d += 1;
+            mut digits := 0;
+            while (d < e) && (47 < text[d]) && (text[d] < 58) {
+                frame = frame * 10 + text[d].u64() - 48;
+                digits += 1;
+                d += 1;
+            }
+            if (digits != 0) && (d < e) && (text[d] == 44) && (frame % 8 == 0) {
+                push_line(&mut u.out, text, a, e);
+                if frame != 0 {
+                    put_text(&mut u.out, ".seh_stackalloc ");
+                    put_number(&mut u.out, frame);
+                    put_text(&mut u.out, "\n");
+                }
+                put_text(&mut u.out, ".seh_endprologue\n");
+                u.state = 3;
+                return;
+            }
+        }
+        // Any other prologue: what was pushed so far is described, the prologue ends here, and the
+        // procedure stays open so it is closed like any other.
+        put_text(&mut u.out, ".seh_endprologue\n");
+        u.state = 3;
     }
     if u.state == 3 {
         if span_has(text, a, e, ".set ") {
@@ -5956,6 +6008,9 @@ fn win_unwind<a>(text: &a [u8]) -> u8[] {
     }
     if start < text.len() {
         win_unwind_line(&mut u, text, start, text.len());
+    }
+    if u.state == 3 {
+        put_text(&mut u.out, ".seh_endproc\n");
     }
     return u.out;
 }
@@ -27881,6 +27936,9 @@ fn par_pos<a>(c: &a C, file: u64, off: u64) -> u64 {
 // loaded machine does not inflate the way it does the wall clock - or the monotonic clock where
 // there is no such file.
 fn par_cpu_ms() -> u64 {
+    if host::exists("/proc/self/stat") == 0 {
+        return host::now_ms();
+    }
     stat := host::read_file("/proc/self/stat");
     mut close := stat.len();
     for i in stat.len() {
@@ -36217,11 +36275,41 @@ fn mod_find<a>(c: &a C, name: &a [u8]) -> u8[] {
         mut path := mod_dir(c.mod_roots[i]);
         push_bytes(&mut path, name);
         push_bytes(&mut path, ".grl");
-        if host::exists(path) != 0 {
+        if mod_file_exact(path) {
             return path;
         }
     }
     return u8[];
+}
+// Whether `path` names a file whose name has exactly this spelling. Windows and macOS filesystems
+// ignore case, so `lib/BitSet.grl` opens `lib/bitset.grl`; a module found that way would be
+// compiled twice under two names (`use bitset::BitSet` asks for both).
+fn mod_file_exact<a>(path: &a [u8]) -> bool {
+    if host::exists(path) == 0 {
+        return false;
+    }
+    mut cut := path.len();
+    for k in path.len() {
+        if (path[k] == 47) || (path[k] == 92) {
+            cut = k;
+        }
+    }
+    mut dir := copy_bytes(".");
+    mut base := copy_bytes(path);
+    if cut < path.len() {
+        dir = copy_bytes(path[0.. cut]);
+        if cut == 0 {
+            dir = copy_bytes("/");
+        }
+        base = copy_bytes(path[cut + 1.. path.len()]);
+    }
+    entries := host::list_dir(dir);
+    for e in entries.len() {
+        if same(entries[e], base) {
+            return true;
+        }
+    }
+    return false;
 }
 fn mod_known<a>(c: &a C, name: &a [u8]) -> bool {
     for i in c.mod_names.len() {
@@ -38479,6 +38567,14 @@ fn fx_attr_form<a>(c: &a mut C) -> u64 {
 }
 // The record of one function symbol: index + 1, appending a fresh one when this is its first mention.
 // The record of a symbol already mentioned: index + 1, or 0.
+// A callee's name as a diagnostic shows it: a Mach-O call names C-level symbols with the leading `_`
+// the platform adds (`_rt_print_number`), and the reader knows the function as `rt_print_number`.
+fn fx_name<a, b>(c: &a C, sym: &b [u8]) -> u8[] {
+    if (c.plat == 1) && (sym.len() > 1) && (sym[0] == 95) {
+        return copy_bytes(sym[1.. sym.len()]);
+    }
+    return copy_bytes(sym);
+}
 fn fx_find<a, b>(c: &a mut C, sym: &b [u8]) -> u64 {
     if c.fx_sym_slots.len() == 0 {
         return 0;
@@ -39281,7 +39377,7 @@ fn fx_det_report<a>(c: &a mut C, root: u64) {
             || starts_with(c.fx_edge_name[e], "rt_") || starts_with(c.fx_edge_name[e], "_rt_")
             || starts_with(c.fx_edge_name[e], "f_host_") || starts_with(c.fx_edge_name[e], "_f_host_") {
             if c.fx_edge_name[e].len() != 0 {
-                push_bytes(&mut msg, c.fx_edge_name[e]);
+                push_bytes(&mut msg, fx_name(&c, c.fx_edge_name[e]));
             } else {
                 push_bytes(&mut msg, "indirect call");
             }
@@ -39742,7 +39838,7 @@ fn fx_unknown_why<a>(c: &a mut C, k: u64) -> u8[] {
     for e in c.fx_edge_from.len() {
         if (c.fx_edge_from[e] == k) && (c.fx_edge_name[e].len() != 0) && (c.fx_edge_to[e] == 0) && ((c.fx_edge_kind[e] & 1) != 0) {
             mut out := copy_bytes("`");
-            push_bytes(&mut out, c.fx_edge_name[e]);
+            push_bytes(&mut out, fx_name(&c, c.fx_edge_name[e]));
             if (c.fx_edge_kind[e] & 128) != 0 {
                 if (c.fx_edge_kind[e] & 64) != 0 {
                     push_bytes(&mut out, "`, a C function declared `nonblocking`");
@@ -39938,7 +40034,7 @@ fn fx_inputs<a, b>(c: &a mut C, selector: &b [u8]) {
                 if !unknown && ((c.fx_edge_kind[e] & 1) != 0) {
                     mut why := copy_bytes("unknown: ");
                     if c.fx_edge_name[e].len() != 0 {
-                        push_bytes(&mut why, c.fx_edge_name[e]);
+                        push_bytes(&mut why, fx_name(&c, c.fx_edge_name[e]));
                     } else if c.fx_edge_why[e].len() != 0 {
                         push_bytes(&mut why, c.fx_edge_why[e]);
                     } else {
@@ -83786,8 +83882,14 @@ fn fx_write_runtime_facts<a>(c: &a mut C) {
 // Atomic interface write (same-dir temp + rename) so concurrent downstream modules in a pipelined
 // build never observe a partial .iface, runtime.facts, or manifest.
 fn iface_pid_suffix() -> u8[] {
-    stat := host::read_file("/proc/self/stat");
     mut out := copy_bytes(".tmp.");
+    // Linux names the process in /proc (read_file aborts on a missing file). Windows and macOS
+    // have no /proc: the nanosecond clock tells concurrent writers apart there.
+    if host::exists("/proc/self/stat") == 0 {
+        push_bytes(&mut out, decimal_bytes(host::now_ns()));
+        return out;
+    }
+    stat := host::read_file("/proc/self/stat");
     mut n := 0;
     for i in stat.len() {
         if (stat[i] < 48) || (57 < stat[i]) {

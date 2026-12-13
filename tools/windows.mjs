@@ -2,7 +2,7 @@
 // static inspection. Instruction selection and ABI emission live in the Grail compiler; this file
 // only orchestrates the COFF assembler and LLD, exactly as tools/native.mjs orchestrates ELF.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildCompiler, command, compilerSources, root } from './native.mjs';
@@ -48,6 +48,8 @@ export const imports = {
     'GetModuleFileNameW',
     'GetStdHandle',
     'GetTickCount64',
+    'GetSystemTimePreciseAsFileTime',
+    'SetThreadStackGuarantee',
     'CreateEventW',
     'CancelIoEx',
     'ReadFile',
@@ -365,6 +367,26 @@ export function selfhost({ full = false, target = windowsTarget, existing = null
     throw new Error('windows selfhost: a forward-slash source path produced no grail_entry');
   }
   console.error('windows selfhost: the compiler accepts both path spellings');
+
+  // Interface emission writes each file through a same-directory temporary named for the process.
+  // Windows has no /proc/self/stat to read the id from, and read_file aborts on a missing file.
+  const ifaceDirectory = join(helloDirectory, 'ifaces');
+  rmSync(ifaceDirectory, { recursive: true, force: true });
+  run([built.executable, '--module-root', path(join(root, 'lib')), '--target', target, '--emit-interface', path(ifaceDirectory),
+    path(join(helloDirectory, 'iface.s')), path(join(root, 'tests/interfaces/pair_user.grl')), path(join(root, 'tests/interfaces/pair.grl')),
+    path(runtime), path(join(root, platform))]);
+  if (!existsSync(join(ifaceDirectory, 'pair.iface')) || !existsSync(join(ifaceDirectory, 'interfaces.manifest'))) {
+    throw new Error('windows selfhost: --emit-interface wrote no pair.iface and manifest');
+  }
+  console.error('windows selfhost: the compiler emits module interfaces');
+
+  // Windows (and Wine) open files without regard to case: `use bitset::BitSet` must not also find
+  // lib/bitset.grl as a module named `BitSet` and declare its struct twice.
+  const cased = join(helloDirectory, 'cased.grl');
+  writeFileSync(cased, 'use bitset::BitSet;\nenum Flag { Bold, Italic }\nfn main() {\n    mut s: BitSet<Flag> = BitSet::empty();\n    s.set(Flag::Italic);\n    println(s.count());\n}\n');
+  run([built.executable, '--module-root', path(join(root, 'lib')), '--target', target, path(join(helloDirectory, 'cased.s')), path(cased),
+    path(runtime), path(join(root, platform))]);
+  console.error('windows selfhost: module lookup matches file names by case');
 
   // 2. the compiler compiling itself. The file list is relative to the repository, as a user would
   // write it, so both compilers see the same paths and neither embeds a host-specific absolute one

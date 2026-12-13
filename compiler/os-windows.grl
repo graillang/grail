@@ -826,12 +826,6 @@ fn rt_win_record(entry: u64, dir: u64) -> u64 {
 // (1 stream, 2 datagram) plus the non-blocking and close-on-exec bits, which Winsock has no use for
 // because every operation here is overlapped.
 fn rt_win_socket(domain: u64, kind: u64, protocol: u64) -> u64 {
-    if raw_target() == 4 {
-        // windows-aarch64: the ARM64 import path passes at most seven register arguments, and
-        // WSAIoctl needs nine, so the socket layer reports itself unimplemented instead of issuing a
-        // call with two arguments missing.
-        return 0.wrap_sub(38);
-    }
     if rt_error(rt_win_wsa()) {
         return rt_win_wsa();
     }
@@ -1232,9 +1226,19 @@ fn rt_win_sleep(spec: u64) -> u64 {
     raw_win32(Sleep, ms);
     return 0;
 }
-// Monotonic milliseconds from GetTickCount64, reported as a timespec. Only CLOCK_MONOTONIC is
-// requested by the portable runtime today, so the clock id is not consulted.
-fn rt_win_clock(spec: u64) -> u64 {
+// clock_gettime as a timespec. CLOCK_REALTIME (0) is the system time, from FILETIME ticks since
+// 1601 (host::wall_ms and time::unix_seconds read it); every other clock is the monotonic
+// millisecond count from GetTickCount64.
+fn rt_win_clock(id: u64, spec: u64) -> u64 {
+    if id == 0 {
+        raw_store(spec, 0);
+        raw_store(spec + 8, 0);
+        raw_win32(GetSystemTimePreciseAsFileTime, spec);
+        ticks := rt_win_ticks(spec);
+        raw_store(spec, rt_div(ticks, 10000000).wrap_sub(11644473600));
+        raw_store(spec + 8, (ticks % 10000000) * 100);
+        return 0;
+    }
     ms := raw_win32(GetTickCount64);
     raw_store(spec, rt_div(ms, 1000));
     raw_store(spec + 8, (ms % 1000) * 1000000);
@@ -1311,7 +1315,7 @@ fn rt_syscall_low(n: u64, a: u64, b: u64, c: u64) -> u64 {
         return rt_win_wait(a, c);
     }
     if n == 228 {
-        return rt_win_clock(b);
+        return rt_win_clock(a, b);
     }
     return 0.wrap_sub(38);
 }
@@ -1378,7 +1382,7 @@ fn rt_syscall(n: u64, a: u64, b: u64, c: u64) -> u64 {
         return rt_win_wait(a, c);
     }
     if n == 228 {
-        return rt_win_clock(b);
+        return rt_win_clock(a, b);
     }
     if n == 217 {
         return rt_win_getdents(a, b, c);
@@ -1475,7 +1479,8 @@ fn rt_stat(path: u64, follow: u64, fields: u64) -> u64 {
     }
     data := rt_alloc(64);
     if raw_win32(GetFileAttributesExW, rt_win_wslot(0), 0, data) == 0 {
-        errno := rt_win_errno();
+        // rt_stat answers a positive errno, as os-linux.grl's does; rt_win_errno is negated.
+        errno := 0.wrap_sub(rt_win_errno());
         rt_free(data);
         return errno;
     }
@@ -1562,11 +1567,6 @@ fn rt_wait_pid(pid: u64) -> u64 {
 // rt_spawn_wait builds them. The answer is the process handle, or a wrapped negative errno;
 // rt_wait_pid closes it.
 fn rt_spawn_redirect(paths: u64, argv: u64, envp: u64, out_fd: u64, err_fd: u64) -> u64 {
-    if raw_target() == 4 {
-        // windows-aarch64: the ARM64 Win32 call path passes seven register arguments and
-        // CreateProcessW needs ten, so it is reported as unimplemented instead of mis-called.
-        return 0.wrap_sub(38);
-    }
     mut units := 1;
     mut count := 0;
     while raw_load(argv + count * 8) != 0 {
@@ -2180,11 +2180,6 @@ fn rt_win_env_block(envp: u64) -> u64 {
 // when the first argument has no directory, so `paths` (built for the POSIX exec loop) is unused.
 // Same status convention as os-linux.grl: 0..255 exit code, 256+errno on failure.
 fn rt_spawn_wait(paths: u64, argv: u64, envp: u64) -> u64 {
-    if raw_target() == 4 {
-        // windows-aarch64: the ARM64 Win32 call path passes seven register arguments and
-        // CreateProcessW needs ten, so it is reported as unimplemented instead of mis-called.
-        return 0.wrap_sub(38);
-    }
     mut units := 1;
     mut count := 0;
     while raw_load(argv + count * 8) != 0 {
@@ -2275,6 +2270,16 @@ fn rt_os_init() -> u64 {
     // as mojibake (cp1252 has no mapping for most of it).
     raw_win32(SetConsoleOutputCP, 65001);
     raw_win32(SetConsoleCP, 65001);
+    // The main thread's stack overflow is reported by the vectored handler, which runs on what is
+    // left of that stack: SetThreadStackGuarantee keeps 64 KiB for it (the site lookup and the
+    // report), and the handler is installed before any program code runs.
+    guarantee := rt_win_scratch();
+    raw_store(guarantee, 65536);
+    raw_win32(SetThreadStackGuarantee, guarantee);
+    words := rt_state_stack_guard();
+    if raw_atomic_cas(words + 8, 0, 2) == 0 {
+        AddVectoredExceptionHandler(1, rt_win_vectored);
+    }
     arena := raw_map(131072);
     if rt_error(arena) {
         return 1;
@@ -2458,6 +2463,17 @@ extern "C" fn rt_win_vectored(pointers: u64) -> u64 {
         record := raw_load(pointers);
         if record != 0 {
             if (raw_load(record) & 4294967295) == 3221225725 {
+                // A task's fiber reports its message alone; the main stack's frames are intact, so
+                // the faulting statement is named from CONTEXT's program counter (x64 Rip at 0xF8,
+                // ARM64 Pc at 0x108), exactly as the Linux handler names it from the signal frame.
+                context := raw_load(pointers + 8);
+                if (rt_current() == 0) & (context != 0) {
+                    mut pc := raw_load(context + 248);
+                    if raw_target() == 4 {
+                        pc = raw_load(context + 264);
+                    }
+                    rt_stack_overflow_at(rt_stack_site_for_pc(pc));
+                }
                 rt_stack_overflow();
             }
         }

@@ -297,6 +297,9 @@ export function assembleDylib(source, output, target = hostTarget, { installName
 
 export function runner(target = hostTarget) {
   if (process.platform === 'win32' && target === `windows-${hostTarget}`) return [];
+  // A Windows x86-64 image runs under Wine on a Linux x86-64 host: the corpus can be checked there
+  // before a native runner sees it. Wine's debug channels would add lines to stderr pins.
+  if (process.platform === 'linux' && target === 'windows-x86_64' && hostTarget === 'x86_64') return ['env', 'WINEDEBUG=-all', process.env.GRAIL_WINE || 'wine'];
   if (process.platform === 'darwin' && target === `macos-${hostTarget}`) return [];
   targetName(target);
   if (machoTargets.includes(target)) throw new Error(`${target} executables cannot be executed on ${process.platform}; they need macOS hardware (or a Darwin emulator)`);

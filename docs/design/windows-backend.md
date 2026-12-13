@@ -408,11 +408,11 @@ nonzero entry RVA, a `kernel32.dll` import descriptor and a non-empty exception 
 programs (hello, integer printing, file write/read, full argv list) are compiled and inspected by
 `tools/windows.mjs check`.
 
-ARM64 limits: the runtime gaps (sockets, threads on ARM64, `CreateProcessW` over seven register
-arguments, integer-only import arguments) are the same as x86-64, and the path layer is shared
-because it is the same source file. Execution is not testable on this host:
-Wine on x86-64 cannot run an ARM64 PE image and `qemu-aarch64-static` is a Linux-ELF emulator, so
-ARM64 acceptance requires an ARM64 Windows host, ARM64 Wine, or a Windows-on-ARM machine.
+ARM64 Win32 calls pass words 0..7 in x0..x7 and the rest at [sp] in a 16-byte aligned area, with
+no home space (`win_arm_args` in native.grl), so CreateProcessW (ten arguments), WSAIoctl (nine) and
+ConnectEx through `raw_win_call` reach the same runtime paths as x86-64; import arguments are
+integer words. Wine on x86-64 cannot run an ARM64 PE image, so execution is checked by the
+`windows-11-arm` native CI lane.
 
 ## Verification
 
