@@ -70,7 +70,11 @@ impl<T: Send + Owned> T[] {
     // into their piece, never copied, and no piece can see another. Moving every element into a
     // piece is two passes over the data; `par_chunks_mut` hands out the caller's own elements
     // instead.
-    pub fn into_par_chunks<U: Send + Owned>(self, grain: u64 where grain > 0, f: Fn<Share>(T[]) -> U) -> U[] {
+    pub fn into_par_chunks<U: Send + Owned>(
+        self,
+        grain: u64 where grain > 0,
+        f: Fn<Share>(T[]) -> U
+    ) -> U[] {
         n := self.len();
         if n == 0 {
             return U[];
@@ -121,7 +125,11 @@ impl<T: Send> [T] {
     // data[base + i] - for reading a captured table at the same rows, or writing per-piece results
     // into a vector indexed by base / grain (docs/design/simd-layout-parallel-loops.md 4.2). The
     // pieces are par_chunks_mut's.
-    pub fn par_chunks_mut_at(&mut self, grain: u64 where grain > 0, f: Fn<Share>(u64, &mut [T]) -> ()) {
+    pub fn par_chunks_mut_at(
+        &mut self,
+        grain: u64 where grain > 0,
+        f: Fn<Share>(u64, &mut [T]) -> ()
+    ) {
         self.par_split(grain, f);
     }
 }
@@ -132,17 +140,25 @@ impl<T: Share> [T] {
     // `par_chunks(grain).map(leaf).reduce(..)`, with a fixed fold order). The pieces and the fold
     // depend on (length, grain) alone, so a floating-point sum is the same bits on any number of
     // workers (decision D4).
-    pub fn par_chunks_reduce<R: Send + Owned>(&self, grain: u64 where grain > 0, zero: R, leaf: Fn<Share>((&[T])) -> R, merge: Fn<Share>(R, R) -> R) -> R {
+    pub fn par_chunks_reduce<R: Send + Owned>(
+        &self,
+        grain: u64 where grain > 0,
+        zero: R,
+        leaf: Fn<Share>((&[T])) -> R,
+        merge: Fn<Share>(R, R) -> R
+    ) -> R {
         reduce<R>(self.len(), grain, zero, |lo: u64, hi: u64| -> R leaf(&self[lo..hi]), merge)
     }
 }
 
 // `count` independent jobs, job `i` calling f(i); results in index order, so this is the parallel
 // "map over 0..count" and the shape a chunked loop takes when the caller does its own splits.
-pub fn run<U:Send+Owned>(count:u64,f:Fn<Share>(u64)->U)->U[]{
-    mut index:=u64[];
-    for i in count{index.push(i);}
-    parallel_map(index,0,|i: u64, unused: u64| -> U f(i))
+pub fn run<U: Send + Owned>(count: u64, f: Fn<Share>(u64) -> U) -> U[] {
+    mut index := u64[];
+    for i in count {
+        index.push(i);
+    }
+    parallel_map(index, 0, |i: u64, unused: u64| -> U f(i))
 }
 
 // Several columns in one split (docs/design/simd-layout-parallel-loops.md 4.2): every slice is cut at
@@ -151,31 +167,57 @@ pub fn run<U:Send+Owned>(count:u64,f:Fn<Share>(u64)->U)->U[]{
 // in length (checked once, as the call runs); the pieces depend on (length, grain) alone. Writes go
 // through the `&mut` slices, each an exclusive loan of its whole vector for the call, so the same
 // vector cannot be passed twice and the callback cannot capture any of them.
-pub fn zip2<A:Send, B:Share, F:Fn<Share>((&mut [A]), &[B])->()>(a: &mut [A], b: &[B], grain: u64 where grain > 0, f: F) {
+pub fn zip2<A: Send, B: Share, F: Fn<Share>((&mut [A]), &[B]) -> ()>(
+    a: &mut [A],
+    b: &[B],
+    grain: u64 where grain > 0,
+    f: F
+) {
     a.par_for_zip(b, grain, f);
 }
-pub fn zip3<A:Send, B:Share, C:Send, F:Fn<Share>((&mut [A]), &[B], &mut [C])->()>(a: &mut [A], b: &[B], c: &mut [C], grain: u64 where grain > 0, f: F) {
+pub fn zip3<A: Send, B: Share, C: Send, F: Fn<Share>((&mut [A]), &[B], &mut [C]) -> ()>(
+    a: &mut [A],
+    b: &[B],
+    c: &mut [C],
+    grain: u64 where grain > 0,
+    f: F
+) {
     a.par_for_zip(b, c, grain, f);
 }
-pub fn zip4<A:Send, B:Share, C:Share, D:Send, F:Fn<Share>((&mut [A]), &[B], &[C], &mut [D])->()>(a: &mut [A], b: &[B], c: &[C], d: &mut [D], grain: u64 where grain > 0, f: F) {
+pub fn zip4<A: Send, B: Share, C: Share, D: Send, F: Fn<Share>((&mut [A]), &[B], &[C], &mut [D]) -> ()>(
+    a: &mut [A],
+    b: &[B],
+    c: &[C],
+    d: &mut [D],
+    grain: u64 where grain > 0,
+    f: F
+) {
     a.par_for_zip(b, c, d, grain, f);
 }
 
 // The index ranges [0, n) in pieces of at most `grain`: f(lo, hi) for each piece, results in piece
 // order. For loops whose body reads shared data and builds a result per piece.
-pub fn range<U:Send+Owned, F:Fn<Share>(u64,u64)->U>(n:u64,grain:u64 where grain > 0,f:F)->U[]{
-    mut starts:=u64[];
-    mut lo:=0;
-    while lo<n {
+pub fn range<U: Send + Owned, F: Fn<Share>(u64, u64) -> U>(
+    n: u64,
+    grain: u64 where grain > 0,
+    f: F
+) -> U[] {
+    mut starts := u64[];
+    mut lo := 0;
+    while lo < n {
         starts.push(lo);
         // Clamp before adding: the last full grain may cross u64::MAX.
-        if n-lo<=grain { break; }
-        lo+=grain;
+        if n - lo <= grain {
+            break;
+        }
+        lo += grain;
     }
-    return parallel_map(starts,0,|start: u64, unused: u64| -> U {
-        mut hi:=n;
-        if grain<n-start { hi=start+grain; }
-        f(start,hi)
+    return parallel_map(starts, 0, |start: u64, unused: u64| -> U {
+        mut hi := n;
+        if grain < n - start {
+            hi = start + grain;
+        }
+        f(start, hi)
     });
 }
 
@@ -183,12 +225,20 @@ pub fn range<U:Send+Owned, F:Fn<Share>(u64,u64)->U>(n:u64,grain:u64 where grain 
 // `zero`: merge(...merge(merge(zero, r0), r1)..., rk). The pieces and the order of the fold are
 // fixed by `n` and `grain`, so a floating-point reduction gives the same bits on any number of
 // workers - the property a frame loop's physics and a build's checksums both need.
-pub fn reduce<R:Send+Owned, F:Fn<Share>(u64,u64)->R, M:Fn<Share>(R,R)->R>(n:u64,grain:u64 where grain > 0,zero:R,leaf:F,merge:M)->R{
-    mut parts:=range<R>(n,grain,leaf);
+pub fn reduce<R: Send + Owned, F: Fn<Share>(u64, u64) -> R, M: Fn<Share>(R, R) -> R>(
+    n: u64,
+    grain: u64 where grain > 0,
+    zero: R,
+    leaf: F,
+    merge: M
+) -> R {
+    mut parts := range<R>(n, grain, leaf);
     // Consume from the back in input order without allocating another vector.
     parts.reverse();
-    mut acc:=zero;
-    while let Some(p) = parts.pop() { acc=merge(acc,p); }
+    mut acc := zero;
+    while let Some(p) = parts.pop() {
+        acc = merge(acc, p);
+    }
     acc
 }
 
@@ -199,9 +249,15 @@ pub fn reduce<R:Send+Owned, F:Fn<Share>(u64,u64)->R, M:Fn<Share>(R,R)->R>(n:u64,
 // `first` crosses to a worker, so it is an `Fn` with classified captures like every callback in
 // this module; `second` never leaves the calling thread and is called once, so it is an `FnMut`
 // and may write its own captures.
-pub struct Pair<A,B>{pub first:A,pub second:B}
-pub fn join<A:Send+Owned,B:Owned,F:Fn<Send>()->A>(first:F,second:FnMut()->B)->Pair<A,B>{
-    mut here:=second;
+pub struct Pair<A, B> {
+    pub first: A,
+    pub second: B
+}
+pub fn join<A: Send + Owned, B: Owned, F: Fn<Send>() -> A>(
+    first: F,
+    second: FnMut() -> B
+) -> Pair<A, B> {
+    mut here := second;
     // `first` is forked as a job and joined before this returns (parallel_with): that join is what
     // lets it borrow the caller's frame, and it runs once, on one thread, so its captures need only
     // be transferable, not shareable. It is a structured fork, so if `second` fails, the failing
@@ -213,8 +269,10 @@ pub fn join<A:Send+Owned,B:Owned,F:Fn<Send>()->A>(first:F,second:FnMut()->B)->Pa
     // runtime can return two words (the follow-up named in concurrency-stages-5-7.md).
     mut slot: B? = None;
     out := &mut slot;
-    a := parallel_with(first, || { out.* = Some(here()); }, first_of<A>);
-    Pair{first:a,second:slot.expect("parallel_with ran the second closure")}
+    a := parallel_with(first, || {
+        out.* = Some(here());
+    }, first_of<A>);
+    Pair { first: a, second: slot.expect("parallel_with ran the second closure") }
 }
 fn first_of<A>(first: A, unused: ()) -> A {
     first
@@ -224,19 +282,29 @@ fn first_of<A>(first: A, unused: ()) -> A {
 // work, on every worker; at most a quarter of the workers (at least one) run Background jobs at
 // once, so an asset import cannot occupy the machine when a frame's jobs arrive. Nothing is
 // preempted: a running Background job finishes.
-pub enum Class { Frame, Normal, Background }
+pub enum Class {
+    Frame,
+    Normal,
+    Background
+}
 
 // Run `f` with every job it forks - and every job those fork - in `class`. The class belongs to the
 // stack doing the forking, not to each call, so a whole fork tree has one class and no pool
 // signature mentions it. `f` may run as a job of that class and is joined before this returns, so
 // it may borrow what the caller has and its captures need only be transferable.
 // `host::background_wait_us()` reports how long the oldest queued Background job has waited.
-pub fn with_class<A:Send+Owned>(class: Class, f: Fn<Send>()->A) -> A {
+pub fn with_class<A: Send + Owned>(class: Class, f: Fn<Send>() -> A) -> A {
     mut code := 1;
     match class {
-        Frame => { code = 0; },
-        Normal => { code = 1; },
-        Background => { code = 2; },
+        Frame => {
+            code = 0;
+        },
+        Normal => {
+            code = 1;
+        },
+        Background => {
+            code = 2;
+        },
     }
     parallel_class(code, f)
 }
@@ -247,9 +315,9 @@ pub fn with_class<A:Send+Owned>(class: Class, f: Fn<Send>()->A) -> A {
 // result comes back owned. The compiler refuses a callback that captured a borrow, because the
 // handle's type would not record that lifetime; everything else about the handle is ownership:
 // dropping it instead of waiting on it waits and discards, so a job never outlives its last owner.
-pub fn spawn<R:Send+Owned>(f:FnMut<Send,Owned>()->R)->Job<R>{
+pub fn spawn<R: Send + Owned>(f: FnMut<Send, Owned>() -> R) -> Job<R> {
     parallel_spawn(f)
 }
-pub fn wait<R:Send+Owned>(job:Job<R>)->R{
+pub fn wait<R: Send + Owned>(job: Job<R>) -> R {
     job.join()
 }
