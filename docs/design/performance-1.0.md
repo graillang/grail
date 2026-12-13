@@ -62,8 +62,12 @@ shift is `shrq` for unsigned types and `sarq` (rounding down) for signed ones.
 ### i64 multiplication
 
 `a * b` on `i64` also went through `rt_int`, which detected overflow with a division. It is now
-inline: the product of the magnitudes must fit in 64 bits (`mulq` and its carry) and then in the
-result's sign range; no call and no division.
+`imulq` and a branch on its overflow flag, which is set exactly when the signed product does not fit
+in 64 bits (AArch64 and RV64 compare the high half of the product with the low half's sign; the LLVM
+lifter writes `smul.with.overflow`). An earlier inline form multiplied the magnitudes with `mulq`
+and restored the sign, 20 instructions where this is two: Abundance's stepped-hills planner, whose
+disc scan is `dx * dx + dy * dy > rc * rc` on `i64`, runs 18.58 G → 15.19 G instructions in its
+development build (−18%) and 5.62 G → 5.29 G in release (−6%), parity output unchanged.
 
 ### `checked_add`, `checked_sub`, `checked_mul` (backlog 2)
 
