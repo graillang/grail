@@ -690,13 +690,15 @@ function stage(context) {
 
 // Runs the selection in this process. The report is a value: a --jobs parent merges one per stripe.
 function runSelection(options, context) {
-  const report = { passed: 0, failed: 0, skipped: 0, resumed: 0, failures: [], units: { hits: 0, filed: 0, kept: 0, debug: 0, mutated: 0, programs: 0, why: {} } };
+  const report = { passed: 0, failed: 0, skipped: 0, resumed: 0, failures: [], timings: [], units: { hits: 0, filed: 0, kept: 0, debug: 0, mutated: 0, programs: 0, why: {} } };
   for (const [position, test] of context.cases.entries()) {
     if (!selected(test, position, options)) continue;
     if ((options.failFast && report.failed) || hostOnly(test, options.target)) { report.skipped++; continue; }
     const marker = join(context.markers, test.name);
     if (options.resume && existsSync(marker)) { report.resumed++; continue; }
+    const started = Date.now();
     const result = runCase(test, position, context);
+    report.timings.push([Date.now() - started, test.name]);
     if (result.units) { report.units.programs++; for (const field of ['hits', 'filed', 'kept', 'debug', 'mutated']) report.units[field] += result.units[field] ?? 0; for (const [rule, n] of Object.entries(result.units.why ?? {})) report.units.why[rule] = (report.units.why[rule] ?? 0) + n; }
     if (result.outcome === 'pass') {
       report.passed++;
@@ -716,6 +718,16 @@ function notSelected(options, report) {
   assert.equal(filtered + report.passed + report.failed + report.resumed + report.skipped,
     cases.length, 'the worker totals must partition the corpus exactly once');
   return filtered;
+}
+
+// GRAIL_TEST_SLOWEST=N: the N cases that took longest (compile, link and run), and the total, so a
+// slow runner shows where its time goes. Printed before the summary line, which stays last.
+function printSlowest(timings) {
+  const count = Number(process.env.GRAIL_TEST_SLOWEST ?? 0);
+  if (!(count > 0) || timings.length === 0) return;
+  const total = timings.reduce((sum, [ms]) => sum + ms, 0);
+  console.log(`slowest ${Math.min(count, timings.length)} of ${timings.length} cases (${(total / 1000).toFixed(0)} s in all):`);
+  for (const [ms, name] of [...timings].sort((a, b) => b[0] - a[0]).slice(0, count)) console.log(`  ${(ms / 1000).toFixed(1).padStart(7)} s  ${name}`);
 }
 
 function summaryLine(options, report, updated, filtered) {
@@ -837,7 +849,7 @@ if (!isChild && options.jobs > 1) {
     childArgv.push(argv[i]);
   }
   const stripes = await Promise.all(Array.from({ length: options.jobs }, (_, index) => spawnStripe(options, childArgv, index + 1, compiler)));
-  const merged = { passed: 0, failed: 0, skipped: 0, resumed: 0, failures: [], units: { hits: 0, filed: 0, kept: 0, debug: 0, mutated: 0, programs: 0, why: {} } };
+  const merged = { passed: 0, failed: 0, skipped: 0, resumed: 0, failures: [], timings: [], units: { hits: 0, filed: 0, kept: 0, debug: 0, mutated: 0, programs: 0, why: {} } };
   const updates = [];
   let crashed = 0;
   for (const stripe of stripes) {
@@ -850,6 +862,7 @@ if (!isChild && options.jobs > 1) {
     for (const field of ['hits', 'filed', 'kept', 'debug', 'mutated', 'programs']) merged.units[field] += stripe.report.units?.[field] ?? 0;
     for (const [rule, n] of Object.entries(stripe.report.units?.why ?? {})) merged.units.why[rule] = (merged.units.why[rule] ?? 0) + n;
     merged.failures.push(...stripe.report.failures);
+    merged.timings.push(...(stripe.report.timings ?? []));
     updates.push(...(stripe.report.updates ?? []));
   }
   if (crashed) process.exit(1);
@@ -863,6 +876,7 @@ if (!isChild && options.jobs > 1) {
     updated = updates.filter(update => Object.keys(update.fields).length).length;
     if (updated) console.log(`updated ${updated} cases in ${writeCases(pristine)}`);
   }
+  printSlowest(merged.timings);
   console.log(summaryLine(options, merged, updated, filtered));
   const unresolved = updates.filter(update => update.reason !== '').length;
   process.exit((options.update ? unresolved : merged.failed) ? 1 : 0);
@@ -893,6 +907,7 @@ if (options.update && updates.length) {
   if (updated) console.log(`updated ${updated} cases in ${writeCases(pristine)}`);
 }
 const filtered = notSelected(options, report);
+printSlowest(report.timings);
 console.log(summaryLine(options, report, updated, filtered));
 const unresolved = updates.filter(update => update.reason !== '').length;
 process.exit(options.update ? (unresolved ? 1 : 0) : (report.failed ? 1 : 0));
