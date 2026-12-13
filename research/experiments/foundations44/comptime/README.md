@@ -6,6 +6,9 @@ compile-time probes, including fallback. No user token substitution, compiler pl
 ambient inputs or observation of the compiler process. Ordinary packages can implement new structural
 operations with bounded generics; derives request implementations, not permission to run a tool.
 
+**Outcome:** accepted and implemented on main (2026-12-13). See [the decision record](../../../../docs/design/comptime.md#decision)
+for what ships and what remains deferred.
+
 The reason isn't aesthetics: changing a file leaves a false `@assert` green, a debug print changes
 an integer constant, and the same `target.arch` takes opposite branches within one check. The design
 fits [synthesis §§3–6](../synthesis/README.md); no reversal. It **does** overturn R5 in

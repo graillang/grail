@@ -6,6 +6,47 @@ expressions, `size_of`, `align_of`, `target`. C2: value parameters on functions 
 type. C3: `NAME := f(...);` and `@f(...)` interpret a direct call. C4:
 `@for f in fields(T)` / `variants(E)` with `f.name`, `f.index` and `x.@f`, and `@embed("path")`.
 
+## Decision
+
+Decision: **accepted, implemented** (2026-12-13). This records the outcome of
+[the compile-time study](../../research/experiments/foundations44/comptime/README.md):
+`check` and every build use one bounded interpreter of checked Grail. Native compile-time
+probes, stdout decoding and their fallback are deleted; there is no host-execution path to
+re-enable.
+
+What ships:
+
+- **Effects before evaluation (E02).** A root and every call it can reach are certified before
+  anything runs. That includes each generic specialization separately and only the selected
+  `@if` arm. Console output is E6113. Host calls, unsafe code, FFI, `asm`, `defer`, indirect
+  calls, floating-point operations and work beyond the step, depth or byte budget are E6191.
+- **Inputs (E01).** `@embed` bytes are hashed and frozen once per compiler invocation, and
+  module builds share one snapshot, so the interpreter, the program and every cache key read
+  the same bytes.
+- **Target semantics (E03).** `target`, `size_of` and `align_of` are the requested target's facts
+  in initializers, inline calls and bodies alike; the host is never consulted.
+- **Derives.** `Ord` requires a total-order witness for every field and payload (E6116, E04).
+  Generated code is hygienic: library paths ignore user module aliases. It repeats value
+  parameters, compares enum tags once (linear expansion), refuses an enum `Default` that
+  declaration order would choose, and is printed by `grail build/check --show-derives`.
+- **Reflection.** `fields(T)` and `variants(E)` require visible members. `x.@f` is bound to its
+  concrete owner, interpreted calls share the same descriptors, and unrolling is charged before
+  expansion.
+- **Reuse.** Scalar results are memoized only within one invocation, on exact keys, and a hit pays
+  the original work charge. Nothing evaluated is stored across compilations.
+
+Deliberately deferred, with the current behaviour:
+
+- **Logical asset IDs.** `@embed` still names a path relative to the source file instead of a
+  manifest-declared asset. The snapshot, not the path, is what every consumer reads.
+- **Definition-checked generic `@for`.** A loop over `fields(T)` for an unbound `T` is checked per
+  specialization, as generic bodies are, not once against an abstract field type. Checking it
+  once needs a universal field predicate in the language.
+- **Shape exports.** Another module may reflect over a type whose fields are all visible to it;
+  there is no separate opt-in for exporting a shape.
+- **User derive builders and persistent result reuse.** Both are postponed until a corpus shows
+  that ordinary `@for` implementations and invocation-local reuse are insufficient.
+
 Scalar-call memoization is scoped to a compiler invocation: one immutable source and declaration
 snapshot, target and set of frozen inputs. A bounded direct-mapped table compares the exact
 function, generic bindings, result type, typed arguments and entry depth. Hits pay the original

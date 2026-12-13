@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Compile-time evaluation:** the in-process interpreter is now the recorded decision. [The design note](docs/design/comptime.md#decision) lists what ships and what is deferred: manifest asset IDs, definition-checked generic `@for`, shape exports and user derive builders.
+
 - **Test schedules:** `grail test --schedule SEED` runs each test under the seeded single-worker runtime scheduler, with optional `--schedule-steps`, `--schedule-trace` and `--schedule-replay`. The seed appears in text and JSON reports; inherited scheduler variables are not passed on.
 
 - **Fix:** `grail check` and cached builds no longer abort with an internal arithmetic overflow on a closure nested in a closure whose expression body ends in a postfix dereference (`|v: &u64| -> u64 v.*`).
