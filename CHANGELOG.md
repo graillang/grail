@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Derived ordering:** `@derive(Ord)` rejects floating-point fields and variant payloads without a total order (E6116), including through nested records.
+
 - **Target selection:** Compile-time calls resolve only the selected `@if` arm, including in transitive effect checks.
 
 - **Embedded files:** The compiler snapshots and hashes `@embed` inputs before compiling bodies, so calls and emitted data use identical bytes.
