@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **hash:** `Hasher`'s state is private; start one with `hash::hasher` or `hash::table_hasher`.
+
 - **Style guide:** [docs/style.md](docs/style.md) states idiomatic Grail for 1.0, marking each rule live on main or pending on its implementation stream.
 
 - **Implementation ownership:** An `impl` belongs to the package that declares the interface or the outer type; type arguments confer no ownership. Overlapping implementations are refused in either declaration order, including generic heads.
