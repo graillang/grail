@@ -517,7 +517,7 @@ its 49 rows on `main`; S08 and S09 currently fail on regressions reported to the
 | Native Metal backend | Deferred | Past 1.0 (section 6): macOS runs the GPU gate through Vulkan on MoltenVK |
 | A Grail kernel subset | Deferred | By decision, until layout validation exists on hardware |
 | No stable Grail ABI; explicit versioned C exports | Implemented | [820daae0](https://github.com/graillang/grail/commit/820daae0) |
-| Hot reload by moving state into a fresh worker | Implemented | `grail run --reload` (supervisor, one worker process per build) and `lib/reload.grl` (versioned, typed snapshots checked by the new worker before its code runs; the old worker keeps running on a refusal); `tools/test-reload.mjs` edits a running program and checks its state survives, a version mismatch is refused and a migration is accepted; [book](../../book/chapters/hot-reload.md). Policy: [443c83d0](https://github.com/graillang/grail/commit/443c83d0) |
+| Hot reload by moving state into a fresh worker | Implemented | [6d5a6aff](https://github.com/graillang/grail/commit/6d5a6aff): `grail run --reload` (supervisor, one worker process per build) and `lib/reload.grl` (versioned, typed snapshots checked by the new worker before its code runs; the old worker keeps running on a refusal); `tools/test-reload.mjs` edits a running program and checks its state survives, a version mismatch is refused and a migration is accepted; [book](../../book/chapters/hot-reload.md). Policy: [443c83d0](https://github.com/graillang/grail/commit/443c83d0) |
 | Reproducible builds independent of directory | Implemented | [c9cff3b4](https://github.com/graillang/grail/commit/c9cff3b4) (ABI4) |
 
 ### Platforms
