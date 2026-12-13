@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Packages:** Every selected dependency must support the running compiler (E6107), including when replaying a lock offline.
+
 - **Module bindings:** Conflicting imports and re-exports fail at the second binding (E6109), even when unused. Acyclic re-exports no longer stop after 16 hops.
 - Generic cleanup distinguishes an alias drop helper from the helper it delegates to, including for `Arc` of a callable.
 

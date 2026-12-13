@@ -83,6 +83,10 @@ with the remedy in the message's terms: pin the version you meant (`core = "=1.3
 `grail update NAME` ignores the lock for that one name. `grail update` ignores it for all of them.
 Yanked versions are hidden from new resolutions; a version already in the lock stays.
 
+The compiler checks `grl-version` on the root and each selected dependency, both when
+creating a lock and when using one. Changing a path dependency’s requirement takes effect on
+the next check. E6107 names the package, the required range and the running compiler.
+
 ## `grail.lock`
 
 JSON, format 1, deterministic byte for byte: keys in a fixed order, packages and edges sorted by

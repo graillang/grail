@@ -4460,6 +4460,15 @@ fn project_lock<a, b, c, d, f>(
             mut key := catb("git-", head_from(c.rev, 0, 12));
             node.checksum = file_read(store_done(&store, key));
         }
+        // The index is not a substitute for the selected source manifest.
+        source := node_dir(&mut store, &node, dir, &mut err);
+        if err.len() != 0 {
+            return l;
+        }
+        dep := load_manifest_at(source, &mut err);
+        if (err.len() != 0) || !dependency_version_ok(&dep, &mut err) {
+            return l;
+        }
         for j in c.deps.len() {
             mut d := &c.deps[j];
             mut v := pick_version(&e, d.name);
@@ -4631,8 +4640,7 @@ pub fn plan(dev: u64) -> Plan {
     mut err := u8[];
     p := plan_at(copyb(""), dev, &mut err);
     if err.len() != 0 {
-        mut out := catb("error: ", err);
-        say(out);
+        fail(&mut err);
     }
     return p;
 }
@@ -4703,8 +4711,10 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         if pkg_dir.len() == 0 {
             return plan_new();
         }
-        mut dep_err := u8[];
-        dm := load_manifest_at(pkg_dir, &mut dep_err);
+        dm := load_manifest_at(pkg_dir, &mut err);
+        if (err.len() != 0) || !dependency_version_ok(&dm, &mut err) {
+            return plan_new();
+        }
         if dm.overflow.len() != 0 {
             out.ignored_overflow.push(copyb(n.name));
         }
@@ -4725,6 +4735,14 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         return plan_new();
     }
     return out;
+}
+fn dependency_version_ok<a, b>(m: &a Manifest, err: &b mut u8[]) -> bool {
+    mut reason := u8[];
+    if grl_version_ok(&m, &mut reason) {
+        return true;
+    }
+    set_err(err, catb("[E6107]: dependency requires an incompatible Grail version\n  = ", reason));
+    return false;
 }
 fn grl_version_ok<a, b>(m: &a Manifest, err: &b mut u8[]) -> bool {
     if m.grl_version.len() == 0 {
@@ -4918,8 +4936,11 @@ fn has_flag<a, b>(args: &a u8[][], flag: &b [u8]) -> bool {
     return false;
 }
 fn fail<a>(err: &a mut u8[]) -> u64 {
-    mut out := catb("error: ", err);
-    say(out);
+    if startsb(err, "[E6107]: ") {
+        say(catb("error", err));
+    } else {
+        say(catb("error: ", err));
+    }
     return 1;
 }
 fn parse_lock_at<a, b>(dir: &a [u8], l: &b mut Lock) -> bool {
