@@ -15,8 +15,9 @@ module rc;
 //
 // The plumbing relies on the raw-pointer ownership contract: `p.slot_read()` hands the value out as an
 // owner and `p.write(v)` moves `v` in, so a value can be moved into the block once and read back
-// out once. Reading a word out and writing the same word back is how an `Atomic` count is used
-// without its owner freeing the cell under the other handles.
+// out once. An `Arc` count is used where it lies, through `slot_ref`: reading the cell out and
+// writing it back would be a plain read and write of the block's word on every thread that clones
+// or drops a handle - a data race.
 
 // `Rc<T>`: shared within one thread.
 pub struct Rc<T> {
@@ -146,9 +147,10 @@ impl<T> Weak<T> {
 
 // ---- Arc: the same across threads ----------------------------------------------------------------
 
-// Word 0 and word 1 are the `Atomic` counts, word 2 the value. Every count operation reads the
-// `Atomic` out of the block, uses it and writes it back, so the block owns each cell exactly once
-// and the last handle frees it.
+// Word 0 and word 1 are the `Atomic` counts, word 2 the value. The block owns both cells for its
+// whole life: a count operation borrows its cell where it lies (`slot_ref`) and never writes the
+// word, so handles on several threads only ever read it, and the one that drops the last count
+// takes the cells out and frees them with the block.
 pub unsafe struct Arc<T>: transferable, shareable {
     block: *mut T
 }
@@ -158,25 +160,24 @@ impl<T> Drop for Arc<T> {
         unsafe {
             p := self.block;
             base := p.cast(u64).sub(2);
-            // Each count cell has exactly one owner at a time: the block's word, or the handle
-            // that read it out. Handing the cell back is a `write` (which consumes the handle);
-            // keeping it is a `drop` (which frees the cell).
-            strong := base.cast(Atomic<u64>).read();
-            prev := strong.fetch_sub(1).expect("fetch_sub succeeds");
+            // Release: this handle's uses of the value happen before the drop of the last one,
+            // which acquires them before it drops the value (the order Rust's Arc uses).
+            prev := self.count(0).fetch_sub_release(1).expect("a live handle holds a count");
             if prev != 1 {
-                base.cast(Atomic<u64>).write(strong);
                 return;
             }
+            fence_acquire();
             v := p.slot_read();
             v.drop();
-            weak := base.add(1).cast(Atomic<u64>).read();
-            wprev := weak.fetch_sub(1).expect("fetch_sub succeeds");
+            wprev := self.count(1).fetch_sub_release(1).expect("the strong handles hold a weak count");
             if wprev != 1 {
-                base.cast(Atomic<u64>).write(strong);
-                base.add(1).cast(Atomic<u64>).write(weak);
                 return;
             }
-            // The last handle of any kind: both cells are ours now, and then the block.
+            fence_acquire();
+            // The last count of any kind: no other handle can reach the block, so its cells are
+            // taken out and freed, and then the block.
+            strong := base.cast(Atomic<u64>).read();
+            weak := base.add(1).cast(Atomic<u64>).read();
             strong.drop();
             weak.drop();
             base.free();
@@ -207,22 +208,19 @@ impl<T> Arc<T> {
     }
 
     pub fn clone(&self) -> Arc<T> {
-        unsafe {
-            base := self.block.cast(u64).sub(2);
-            strong := base.cast(Atomic<u64>).read();
-            strong.fetch_add(1).expect("fetch_add succeeds");
-            base.cast(Atomic<u64>).write(strong);
-            return Arc { block: self.block };
-        }
+        // Relaxed: this handle already holds a count, so the block cannot go away under it.
+        self.count(0).fetch_add_relaxed(1).expect("the count fits in a u64");
+        Arc { block: self.block }
     }
 
     pub fn strong_count(&self) -> u64 {
+        self.count(0).load_acquire()
+    }
+
+    // Count cell `at` (0 strong, 1 weak), borrowed where it lies in the block.
+    fn count(&self, at: u64) -> &Atomic<u64> {
         unsafe {
-            base := self.block.cast(u64).sub(2);
-            strong := base.cast(Atomic<u64>).read();
-            n := strong.load();
-            base.cast(Atomic<u64>).write(strong);
-            return n;
+            self.block.cast(u64).sub(2 - at).cast(Atomic<u64>).slot_ref()
         }
     }
 }

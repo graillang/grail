@@ -36,8 +36,6 @@ const own = JSON.parse(readFileSync(join(root, 'tests/check-cases.json'), 'utf8'
 // Corpus cases whose programs have a data race the interpreter reports, each with its cause. A case
 // here must keep reporting a race: once the cause is fixed, the run fails until the entry is gone.
 const knownRaces = new Map([
-  ['thread-detached-all-finished-before-exit-leak-check-passes', 'lib/rc.grl Arc::drop reads and writes the count-cell word non-atomically'],
-  ['chan-bounded-close-and-mpmc-checksum', 'lib/rc.grl Arc::drop reads and writes the count-cell word non-atomically'],
 ]);
 const signals = { SIGABRT: 6, SIGSEGV: 11, SIGFPE: 8, SIGILL: 4, SIGTRAP: 5, SIGBUS: 7, SIGKILL: 9 };
 
