@@ -42,65 +42,62 @@ pub enum Scope {
     Global
 }
 
-fn hex_digit(c: u64) -> u64 {
-    if c >= 48 {
-        if c <= 57 {
-            return c - 48;
-        }
+// The value of one hex digit, or 16 for any other byte.
+fn hex_digit(c: u8) -> u64 {
+    if (c >= b'0') && (c <= b'9') {
+        return (c - b'0').u64();
     }
-    if c >= 97 {
-        if c <= 102 {
-            return c - 87;
-        }
+    if (c >= b'a') && (c <= b'f') {
+        return (c - b'a').u64() + 10;
     }
-    if c >= 65 {
-        if c <= 70 {
-            return c - 55;
-        }
+    if (c >= b'A') && (c <= b'F') {
+        return (c - b'A').u64() + 10;
     }
     16
 }
 
-fn push_text(out: &mut u8[], text: &[u8]) {
-    for b in text {
-        out.push(b);
-    }
-    return;
-}
-
-// 0..255 as decimal, no leading zeros.
+// `value` in decimal, no leading zeros.
 fn push_num(out: &mut u8[], value: u64) {
-    if value >= 100 {
-        out.push(48 + value / 100);
-    }
     if value >= 10 {
-        out.push(48 + value / 10 % 10);
+        push_num(out, value / 10);
     }
-    out.push(48 + value % 10);
-    return;
+    out.push(b'0' + (value % 10).u8());
 }
 
 // One 16-bit group as lowercase hex, no leading zeros.
 fn push_hex(out: &mut u8[], value: u64) {
-    mut started := 0;
-    mut place := 4096;
-    while place > 0 {
-        digit := value / place % 16;
-        if digit != 0 || started == 1 || place == 1 {
-            started = 1;
+    mut started := false;
+    mut shift := 12;
+    loop {
+        digit := (value >> shift) & 0xF;
+        if (digit != 0) || started || (shift == 0) {
+            started = true;
             if digit < 10 {
-                out.push(48 + digit);
+                out.push(b'0' + digit.u8());
             } else {
-                out.push(87 + digit);
+                out.push(b'a' + (digit - 10).u8());
             }
         }
-        place = place / 16;
+        if shift == 0 {
+            return;
+        }
+        shift -= 4;
     }
-    return;
+}
+
+// The dotted quad `a.b.c.d` of 32 bits.
+fn push_quad(out: &mut u8[], bits: u64) {
+    push_num(out, bits >> 24);
+    out.push(b'.');
+    push_num(out, (bits >> 16) & 0xFF);
+    out.push(b'.');
+    push_num(out, (bits >> 8) & 0xFF);
+    out.push(b'.');
+    push_num(out, bits & 0xFF);
 }
 
 // A dotted quad between `start` and `end`, as its 32 bits, or none.
-fn quad_bits<a>(text: &a [u8], start: u64, end: u64) -> u64? {
+fn quad_bits(text: &[u8], start: u64, end: u64) -> u64? {
     if start == end {
         return None;
     }
@@ -111,25 +108,19 @@ fn quad_bits<a>(text: &a [u8], start: u64, end: u64) -> u64? {
     mut i := start;
     while i < end {
         c := text[i];
-        if c == 46 {
-            if digits == 0 {
+        if c == b'.' {
+            if (digits == 0) || (parts == 3) {
                 return None;
             }
-            if parts == 3 {
-                return None;
-            }
-            bits = bits * 256 + value;
+            bits = (bits << 8) | value;
             parts += 1;
             value = 0;
             digits = 0;
         } else {
-            if c < 48 || c > 57 {
+            if (c < b'0') || (c > b'9') || (digits == 3) {
                 return None;
             }
-            if digits == 3 {
-                return None;
-            }
-            value = value * 10 + c.u64() - 48;
+            value = value * 10 + (c - b'0').u64();
             if value > 255 {
                 return None;
             }
@@ -137,26 +128,19 @@ fn quad_bits<a>(text: &a [u8], start: u64, end: u64) -> u64? {
         }
         i += 1;
     }
-    if parts != 3 || digits == 0 {
+    if (parts != 3) || (digits == 0) {
         return None;
     }
-    Some(bits * 256 + value)
+    Some((bits << 8) | value)
 }
 
-pub fn parse_ipv4<a>(text: &a [u8]) -> Ipv4? {
+pub fn parse_ipv4(text: &[u8]) -> Ipv4? {
     Ipv4::parse(text)
 }
 
 impl Ipv4 {
-    pub fn parse<a>(text: &a [u8]) -> Ipv4? {
-        match quad_bits(text, 0, text.len()) {
-            Some(bits) => {
-                return Some(Ipv4 { bits: bits });
-            },
-            None => {
-                return None;
-            }
-        }
+    pub fn parse(text: &[u8]) -> Ipv4? {
+        Some(Ipv4 { bits: quad_bits(text, 0, text.len())? })
     }
 }
 
@@ -167,177 +151,144 @@ pub fn format_ipv4(a: &Ipv4) -> string {
 impl Ipv4 {
     pub fn format(&self) -> string {
         mut out := u8[];
-        bits := self.bits;
-        push_num(&mut out, bits / 16777216);
-        out.push(46);
-        push_num(&mut out, bits / 65536 % 256);
-        out.push(46);
-        push_num(&mut out, bits / 256 % 256);
-        out.push(46);
-        push_num(&mut out, bits % 256);
+        push_quad(&mut out, self.bits);
         out.text()
     }
 
+    // 127.0.0.0/8
     pub fn is_loopback(&self) -> bool {
-        self.bits / 16777216 == 127
+        (self.bits >> 24) == 127
     }
 
     // The four octets, in order.
     pub fn octets(&self) -> u8[] {
-        mut out := u8[];
         bits := self.bits;
-        out.push(bits / 16777216);
-        out.push(bits / 65536 % 256);
-        out.push(bits / 256 % 256);
-        out.push(bits % 256);
-        out
+        u8[
+            (bits >> 24).u8(),
+            ((bits >> 16) & 0xFF).u8(),
+            ((bits >> 8) & 0xFF).u8(),
+            (bits & 0xFF).u8()
+        ]
     }
 }
 
-pub fn parse_ipv6<a>(text: &a [u8]) -> Ipv6? {
+pub fn parse_ipv6(text: &[u8]) -> Ipv6? {
     Ipv6::parse(text)
 }
 
 impl Ipv6 {
-    pub fn parse<a>(text: &a [u8]) -> Ipv6? {
+    pub fn parse(text: &[u8]) -> Ipv6? {
         n := text.len();
         if n == 0 {
             return None;
         }
         // The zone comes last, after a `%`.
-        mut end := n;
-        mut zone := 0;
-        mut i := 0;
-        while i < n {
-            if text[i] == 37 {
-                end = i;
-                i = n;
-            } else {
-                i += 1;
-            }
+        mut end := 0;
+        while (end < n) && (text[end] != b'%') {
+            end += 1;
         }
         if end == 0 {
             return None;
         }
+        mut zone := 0;
         if end < n {
             if end + 1 == n {
                 return None;
             }
-            mut j := end + 1;
-            while j < n {
+            for j in end + 1..n {
                 c := text[j];
-                if c < 48 || c > 57 {
+                if (c < b'0') || (c > b'9') {
                     return None;
                 }
-                zone = zone * 10 + c.u64() - 48;
-                if zone > 4294967295 {
+                zone = zone * 10 + (c - b'0').u64();
+                if zone > 0xFFFFFFFF {
                     return None;
                 }
-                j += 1;
             }
         }
         mut groups := u64[0; 8];
         mut count := 0;
-        // Where `::` stands, in groups; 99 when the address has no gap.
-        mut gap_at := 99;
+        // Where `::` stands, in groups; NO_GAP when the address has none.
+        mut gap_at := NO_GAP;
         mut i := 0;
         while i < end {
-            if text[i] == 58 {
-                mut doubled := 0;
-                if i + 1 < end {
-                    if text[i + 1] == 58 {
-                        doubled = 1;
-                    }
-                }
-                if doubled == 1 {
-                    if gap_at != 99 {
+            if text[i] == b':' {
+                if (i + 1 < end) && (text[i + 1] == b':') {
+                    if gap_at != NO_GAP {
                         return None;
                     }
                     gap_at = count;
                     i += 2;
                 } else {
                     // A single colon separates two groups: it cannot lead or end the address.
-                    if i == 0 || i + 1 == end {
+                    if (i == 0) || (i + 1 == end) {
                         return None;
                     }
                     i += 1;
                 }
-            } else {
-                start := i;
-                mut dotted := 0;
-                while i < end {
-                    d := text[i];
-                    if d == 46 {
-                        dotted = 1;
-                        i += 1;
-                    } else {
-                        if hex_digit(d.u64()) == 16 {
-                            break;
-                        }
-                        i += 1;
-                    }
+                continue;
+            }
+            start := i;
+            mut dotted := false;
+            while i < end {
+                d := text[i];
+                if d == b'.' {
+                    dotted = true;
+                } else if hex_digit(d) == 16 {
+                    break;
                 }
-                span := i - start;
-                if span == 0 {
+                i += 1;
+            }
+            span := i - start;
+            if span == 0 {
+                return None;
+            }
+            if dotted {
+                // An embedded IPv4 address ends the text and fills the last two groups.
+                if (i != end) || (count > 6) {
                     return None;
                 }
-                if dotted == 1 {
-                    // An embedded IPv4 address ends the text and fills the last two groups.
-                    if i != end || count > 6 {
-                        return None;
-                    }
-                    v4 := quad_bits(text, start, i)?;
-                    groups[count] = v4 / 65536;
-                    groups[count + 1] = v4 % 65536;
-                    count += 2;
-                } else {
-                    if span > 4 || count >= 8 {
-                        return None;
-                    }
-                    mut value := 0;
-                    mut k := start;
-                    while k < i {
-                        value = value * 16 + hex_digit(text[k].u64());
-                        k += 1;
-                    }
-                    groups[count] = value;
-                    count += 1;
+                v4 := quad_bits(text, start, i)?;
+                groups[count] = v4 >> 16;
+                groups[count + 1] = v4 & 0xFFFF;
+                count += 2;
+            } else {
+                if (span > 4) || (count >= 8) {
+                    return None;
                 }
-                if i < end {
-                    if text[i] != 58 {
-                        return None;
-                    }
+                mut value := 0;
+                for k in start..i {
+                    value = (value << 4) | hex_digit(text[k]);
                 }
+                groups[count] = value;
+                count += 1;
+            }
+            if (i < end) && (text[i] != b':') {
+                return None;
             }
         }
         mut full := u64[0; 8];
-        if gap_at == 99 {
+        if gap_at == NO_GAP {
             if count != 8 {
                 return None;
             }
-            for k in 8 {
-                full[k] = groups[k];
-            }
+            full = groups;
         } else {
             // `::` stands for one or more zero groups.
             if count > 7 {
                 return None;
             }
             tail := count - gap_at;
-            mut k := 0;
-            while k < gap_at {
+            for k in gap_at {
                 full[k] = groups[k];
-                k += 1;
             }
-            mut m := 0;
-            while m < tail {
+            for m in tail {
                 full[8 - tail + m] = groups[gap_at + m];
-                m += 1;
             }
         }
-        hi := full[0] * 281474976710656 + full[1] * 4294967296 + full[2] * 65536 + full[3];
-        lo := full[4] * 281474976710656 + full[5] * 4294967296 + full[6] * 65536 + full[7];
-        Some(Ipv6 { hi: hi, lo: lo, zone: zone })
+        hi := (full[0] << 48) | (full[1] << 32) | (full[2] << 16) | full[3];
+        lo := (full[4] << 48) | (full[5] << 32) | (full[6] << 16) | full[7];
+        Some(Ipv6 { hi, lo, zone })
     }
 }
 
@@ -347,93 +298,79 @@ pub fn format_ipv6(a: &Ipv6) -> string {
 
 impl Ipv6 {
     pub fn format(&self) -> string {
-        mut g := u64[0; 8];
         hi := self.hi;
         lo := self.lo;
-        g[0] = hi / 281474976710656;
-        g[1] = hi / 4294967296 % 65536;
-        g[2] = hi / 65536 % 65536;
-        g[3] = hi % 65536;
-        g[4] = lo / 281474976710656;
-        g[5] = lo / 4294967296 % 65536;
-        g[6] = lo / 65536 % 65536;
-        g[7] = lo % 65536;
+        g := u64[
+            hi >> 48,
+            (hi >> 32) & 0xFFFF,
+            (hi >> 16) & 0xFFFF,
+            hi & 0xFFFF,
+            lo >> 48,
+            (lo >> 32) & 0xFFFF,
+            (lo >> 16) & 0xFFFF,
+            lo & 0xFFFF
+        ];
         mut out := u8[];
         // RFC 5952 section 5: an IPv4-mapped address keeps the dotted tail.
-        if hi == 0 {
-            if g[5] == 65535 {
-                push_text(&mut out, "::ffff:");
-                v4 := lo % 4294967296;
-                push_num(&mut out, v4 / 16777216);
-                out.push(46);
-                push_num(&mut out, v4 / 65536 % 256);
-                out.push(46);
-                push_num(&mut out, v4 / 256 % 256);
-                out.push(46);
-                push_num(&mut out, v4 % 256);
-                if self.zone != 0 {
-                    out.push(37);
-                    push_num(&mut out, self.zone);
-                }
-                return out.text();
-            }
+        if self.is_ipv4_mapped() {
+            out.append("::ffff:");
+            push_quad(&mut out, lo & 0xFFFFFFFF);
+            push_zone(&mut out, self.zone);
+            return out.text();
         }
         // The longest run of two or more zero groups; the first one on a tie.
         mut best_at := 0;
         mut best_len := 0;
         mut i := 0;
         while i < 8 {
-            if g[i] == 0 {
-                start := i;
-                mut run := 0;
-                while i < 8 {
-                    if g[i] != 0 {
-                        break;
-                    }
-                    i += 1;
-                    run += 1;
-                }
-                if run > best_len {
-                    best_len = run;
-                    best_at = start;
-                }
-            } else {
+            if g[i] != 0 {
                 i += 1;
+                continue;
+            }
+            start := i;
+            while (i < 8) && (g[i] == 0) {
+                i += 1;
+            }
+            if i - start > best_len {
+                best_len = i - start;
+                best_at = start;
             }
         }
         if best_len < 2 {
             best_len = 0;
         }
         mut k := 0;
-        mut need_colon := 0;
+        mut need_colon := false;
         while k < 8 {
-            if best_len > 0 {
-                if k == best_at {
-                    out.push(58);
-                    out.push(58);
-                    k += best_len;
-                    need_colon = 0;
-                    continue;
-                }
+            if (best_len > 0) && (k == best_at) {
+                out.append("::");
+                k += best_len;
+                need_colon = false;
+                continue;
             }
-            if need_colon == 1 {
-                out.push(58);
+            if need_colon {
+                out.push(b':');
             }
             push_hex(&mut out, g[k]);
-            need_colon = 1;
+            need_colon = true;
             k += 1;
         }
-        if self.zone != 0 {
-            out.push(37);
-            push_num(&mut out, self.zone);
-        }
+        push_zone(&mut out, self.zone);
         out.text()
+    }
+}
+
+// `%zone`, unless the zone is 0 (none).
+fn push_zone(out: &mut u8[], zone: u64) {
+    if zone != 0 {
+        out.push(b'%');
+        push_num(out, zone);
     }
 }
 
 // The IPv4-mapped IPv6 form of an IPv4 address: what a dual-stack socket reports for an IPv4 peer.
 pub fn ipv6_from_ipv4(value: &Ipv4) -> Ipv6 {
-    Ipv6 { hi: 0, lo: 4294967296 * 65535 + value.bits, zone: 0 }
+    Ipv6 { hi: 0, lo: (0xFFFF << 32) | value.bits, zone: 0 }
 }
 
 impl Ipv6 {
@@ -454,25 +391,22 @@ impl Ipv6 {
 
     // fe80::/10
     pub fn is_link_local(&self) -> bool {
-        self.hi / 18014398509481984 == 1018
+        (self.hi >> 54) == 0x3FA
     }
 
     // fc00::/7
     pub fn is_unique_local(&self) -> bool {
-        self.hi / 144115188075855872 == 126
+        (self.hi >> 57) == 0x7E
     }
 
     // ff00::/8
     pub fn is_multicast(&self) -> bool {
-        self.hi / 72057594037927936 == 255
+        (self.hi >> 56) == 0xFF
     }
 
     // ::ffff:0:0/96, the IPv4 address an IPv4 socket sees on a dual-stack one.
     pub fn is_ipv4_mapped(&self) -> bool {
-        if self.hi != 0 {
-            return false;
-        }
-        self.lo / 4294967296 == 65535
+        (self.hi == 0) && ((self.lo >> 32) == 0xFFFF)
     }
 
     // The IPv4 address inside an IPv4-mapped one.
@@ -480,7 +414,7 @@ impl Ipv6 {
         if !self.is_ipv4_mapped() {
             return None;
         }
-        Some(Ipv4 { bits: self.lo % 4294967296 })
+        Some(Ipv4 { bits: self.lo & 0xFFFFFFFF })
     }
 
     pub fn scope(&self) -> Scope {
@@ -506,59 +440,29 @@ impl Ipv6 {
 impl Scope {
     pub fn name(&self) -> string {
         match self {
-            Unspecified => {
-                return "unspecified".text();
-            },
-            Loopback => {
-                return "loopback".text();
-            },
-            LinkLocal => {
-                return "link-local".text();
-            },
-            UniqueLocal => {
-                return "unique-local".text();
-            },
-            Multicast => {
-                return "multicast".text();
-            },
-            Global => {
-                return "global".text();
-            }
+            Unspecified => "unspecified".text(),
+            Loopback => "loopback".text(),
+            LinkLocal => "link-local".text(),
+            UniqueLocal => "unique-local".text(),
+            Multicast => "multicast".text(),
+            Global => "global".text(),
         }
     }
 }
 
 // One address of either family, parsed from text: a `:` anywhere means IPv6.
-pub fn parse<a>(text: &a [u8]) -> Ip? {
+pub fn parse(text: &[u8]) -> Ip? {
     Ip::parse(text)
 }
 
 impl Ip {
-    pub fn parse<a>(text: &a [u8]) -> Ip? {
-        mut colon := 0;
+    pub fn parse(text: &[u8]) -> Ip? {
         for b in text {
-            if b == 58 {
-                colon = 1;
+            if b == b':' {
+                return Some(Ip::V6(Ipv6::parse(text)?));
             }
         }
-        if colon == 1 {
-            match parse_ipv6(text) {
-                Some(v6) => {
-                    return Some(Ip::V6(v6));
-                },
-                None => {
-                    return None;
-                }
-            }
-        }
-        match parse_ipv4(text) {
-            Some(v4) => {
-                return Some(Ip::V4(v4));
-            },
-            None => {
-                return None;
-            }
-        }
+        Some(Ip::V4(Ipv4::parse(text)?))
     }
 }
 
@@ -569,35 +473,23 @@ pub fn format(a: &Ip) -> string {
 impl Ip {
     pub fn format(&self) -> string {
         match self {
-            V4(v4) => {
-                return format_ipv4(v4);
-            },
-            V6(v6) => {
-                return format_ipv6(v6);
-            }
+            V4(v4) => v4.format(),
+            V6(v6) => v6.format(),
         }
     }
 
     // 4 or 6: the address family a socket for this address is created with.
     pub fn family(&self) -> u64 {
         match self {
-            V4(v4) => {
-                return 4;
-            },
-            V6(v6) => {
-                return 6;
-            }
+            V4(_) => 4,
+            V6(_) => 6,
         }
     }
 
     pub fn is_loopback(&self) -> bool {
         match self {
-            V4(v4) => {
-                return v4.is_loopback();
-            },
-            V6(v6) => {
-                return v6.is_loopback();
-            }
+            V4(v4) => v4.is_loopback(),
+            V6(v6) => v6.is_loopback(),
         }
     }
 }
@@ -605,25 +497,25 @@ impl Ip {
 // ---- ordering and hashing, so an address can key a map ----------------------------------------
 
 impl order::Ord for Ipv4 {
-    fn less<a, b>(left: &a Self, right: &b Self) -> bool {
+    fn less(left: &Self, right: &Self) -> bool {
         left.bits < right.bits
     }
 }
 
 impl hash::Equal for Ipv4 {
-    fn equal<a, b>(left: &a Self, right: &b Self) -> bool {
+    fn equal(left: &Self, right: &Self) -> bool {
         left.bits == right.bits
     }
 }
 
 impl hash::Hash for Ipv4 {
-    fn hash<a, b>(value: &a Self, state: &b mut hash::Hasher) {
+    fn hash(value: &Self, state: &mut hash::Hasher) {
         state.write_num(value.bits);
     }
 }
 
 impl order::Ord for Ipv6 {
-    fn less<a, b>(left: &a Self, right: &b Self) -> bool {
+    fn less(left: &Self, right: &Self) -> bool {
         if left.hi != right.hi {
             return left.hi < right.hi;
         }
@@ -635,7 +527,7 @@ impl order::Ord for Ipv6 {
 }
 
 impl hash::Equal for Ipv6 {
-    fn equal<a, b>(left: &a Self, right: &b Self) -> bool {
+    fn equal(left: &Self, right: &Self) -> bool {
         if left.hi != right.hi {
             return false;
         }
@@ -647,9 +539,12 @@ impl hash::Equal for Ipv6 {
 }
 
 impl hash::Hash for Ipv6 {
-    fn hash<a, b>(value: &a Self, state: &b mut hash::Hasher) {
+    fn hash(value: &Self, state: &mut hash::Hasher) {
         state.write_num(value.hi);
         state.write_num(value.lo);
         state.write_num(value.zone);
     }
 }
+
+// `Ipv6::parse`'s marker for an address without `::`.
+const NO_GAP: u64 = 99;

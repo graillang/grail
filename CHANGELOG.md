@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **ip:** `Ipv6::format` prints zones of 1000 and above in full (it printed `fe80::1%<34` for `%1234` and stopped the program from `%20800`), and writes the dotted IPv4-mapped form only for `::ffff:0:0/96`: `::1:ffff:102:304` no longer prints as `::ffff:1.2.3.4`.
+
 - **net, concurrent_map:** `TcpStream`, `TcpListener` and `concurrent_map::Map` keep their fields private; `TcpListener::fd()` joins `TcpStream::fd()`.
 
 - **Test reuse:** With `grail test --reuse`, a test whose exact program (definition keys, standard library, compiler, flags and rules) previously passed reports `reused:passed` and is not run again. Only tests without host inputs, threads, clocks or processes are reused. Failures and other tests always run. [Test reuse](docs/design/edit-receipts.md#test-reuse).
