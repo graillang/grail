@@ -118,6 +118,18 @@ fn rt_os_socket(domain: u64, kind: u64, protocol: u64) -> u64 {
     return fd;
 }
 fn rt_os_connect(fd: u64, addr: u64, len: u64) -> u64 {
+    // The runtime retries connect(2) once the socket is writable, which on Linux answers the
+    // asynchronous result. Darwin answers EISCONN or EINVAL there whatever happened, so a pending
+    // failure (ECONNREFUSED, ETIMEDOUT) is read first from SO_ERROR (0x1007 at SOL_SOCKET 0xffff).
+    pending := rt_alloc(16);
+    raw_store(pending, 0);
+    raw_store(pending + 8, 4);
+    got := raw_import("getsockopt", fd, 65535, 4103, pending, pending + 8);
+    err := raw_load(pending) & 4294967295;
+    rt_free(pending);
+    if ((got & 4294967295) == 0) && (err != 0) {
+        return 0.wrap_sub(rt_os_linux_errno(err));
+    }
     bsd := rt_os_sockaddr_bsd(addr, len);
     r := rt_os_result(raw_import("connect", fd, bsd, len));
     rt_free(bsd);

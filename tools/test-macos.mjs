@@ -59,7 +59,7 @@ const libSystem = new Set([
   '_symlink', '_abort', '_pthread_create', '_pthread_join', '_pthread_detach', '_pthread_setname_np',
   '_pthread_key_create', '_pthread_getspecific', '_pthread_setspecific',
   // TCP for lib/net (darwin.grl's BSD sockets behind the runtime's operation numbers).
-  '_socket', '_connect', '_bind', '_listen', '_accept', '_getsockname', '_setsockopt',
+  '_socket', '_connect', '_bind', '_listen', '_accept', '_getsockname', '_setsockopt', '_getsockopt',
 ]);
 // Inspection only. Exports are independent of the object under test.
 const sdk = join(work, 'inspection-only');
@@ -416,7 +416,9 @@ fn main() {
     println(use_it(h));
 }
 `;
-const acrossYield = 'use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn main() { h := make(); host::yield_now(); println(use_it(h)); }\n';
+// A task body holding a thread-affine handle across a yield is refused (E6139); main and thread
+// bodies may hold one, because they never move between threads (425953d7).
+const acrossYield = 'use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn work(x: u64, c: u64) -> u64 { h := make(); host::yield_now(); return use_it(h); }\nfn body<s>(sc: &s Scope<u64>, c: u64) -> u64 { t := sc.spawn(0, work); return t.join(); }\nfn main() { println(task_scope(0, body)); }\n';
 let suspensionChecks = 0;
 for (const target of machoTargets) {
   const directory = join(work, target, 'suspension');
