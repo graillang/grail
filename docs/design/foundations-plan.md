@@ -1,10 +1,11 @@
 # Grail foundations plan
 
-Status: **draft, wave 3 in progress** (modules and packages, compile-time evaluation, floating
-point, strings and Unicode, ABI stability, targets, tooling). Sections marked *pending* are filled
-in when those studies land. Evidence for every decision is in
-[research/experiments/foundations44](../../research/experiments/foundations44/README.md), and
-`python3 research/experiments/foundations44/run_all.py` reruns all of it against Grail 0.6.0.
+Status: **complete for review**. Covers all three research waves (31 studies) and the owner's
+platform decisions. Evidence for every decision is in
+[research/experiments/foundations44](../../research/experiments/foundations44/README.md); the
+[synthesis](../../research/experiments/foundations44/synthesis/README.md) has the full defect
+ledger, the minimal semantic core and the gates. `python3
+research/experiments/foundations44/run_all.py` reruns all of it against Grail 0.6.0.
 
 This document is the plan for the language Grail 1.0 will be. 0.6 is treated as a prototype: no
 source or binary compatibility with it is promised.
@@ -49,7 +50,8 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 - Values move by default. `Copy` is opt-in, only for types without destructors or borrows.
 - A projection such as `a[i].f[j]` is a *place*: indices are evaluated and checked once, left to
   right, and only the value finally read is copied. (0.6 copies a whole 4 KB record to read 8
-  bytes, about 59× slower.)
+  bytes, about 59× slower.) An index expression that modifies the base it indexes is a borrow
+  conflict; code that wants the old value binds it explicitly first.
 - Record literals fill omitted fields only from declared defaults (`..`), never with zero.
 - Some types can be **linear**: they must be consumed explicitly on every normal exit. Results and
   task outcomes use the same rule, so ignoring a failure is a compile error. Most types stay
@@ -71,16 +73,35 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 ### Errors and results
 
 - `?`, `??` and `expect(reason)` work only on `Result<T, E>` and `Option<T>`, and choose the
-  branch by tag, never by declaration order or payload type. Other sums use `match`.
+  branch by tag, never by declaration order or payload type. Other sums use `match`. Pattern
+  rules (exhaustiveness, guards, binding ownership, partial moves) are being specified by a
+  dedicated study before linear consumption is frozen.
 - A `Result` must be handled on every normal exit: propagated, matched, returned or explicitly
   discarded, including when it is moved into a tuple, record or vector.
 - Wait operations return `Result<T, WaitError>`, with cancellation and timeout distinct from
   end-of-file.
 
-### Arithmetic
+### Numbers
 
-- Integer arithmetic is checked in every build profile. Wrapping is always explicit
-  (`wrap_add` and so on), including for atomics. *Floating point: pending.*
+- Integer arithmetic and narrowing casts are checked in every build profile, including release
+  and SIMD. Wrapping is always explicit (`wrap_add`, `wrap_u8` and so on), including for atomics.
+- Floating point is strict IEEE binary32/64. Arithmetic produces canonical NaNs; moving bits
+  (copies, arrays, SIMD lanes) preserves them exactly.
+- No fast-math switch. Fused multiply-add is an explicit `mul_add`. Parallel and SIMD reductions
+  name their tree shape, so results are reproducible. A checked fixed-tree dot product ran 6.2×
+  faster than the serial loop and within noise of Clang's fast-math build.
+- Relaxed operations, where offered, are explicit, bounded and not allowed in deterministic code.
+  GPU arithmetic needs its own evidence.
+
+### Text
+
+- One validated UTF-8 string type pair (`&str` and `string`), separate from bytes. Text is
+  validated once where it enters the program and then borrowed; no revalidation. In the parsing
+  test that was 6.6 ns per record versus 538 ns with repeated validation.
+- Slicing uses byte offsets checked against character boundaries. Text has no integer subscript.
+  Character and grapheme iteration are separate.
+- String literals are static, never heap allocations. Interpolation writes into a typed sink; only
+  the owning form allocates its result.
 
 ### Unsafe
 
@@ -104,10 +125,12 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 
 ### Closures
 
-- Callback parameters are non-escaping by default and cost the same as plain code.
+- Callback parameters are non-escaping by default. In the scoped-callback benchmark they had no
+  measurable overhead over plain code.
 - Captures borrow by default; `copy` and `move` are explicit. Closures are `Fn`, `FnMut` or
   `FnOnce` by how they use their environment.
-- Escaping requires explicit boxing, which allocates.
+- A concrete closure can escape inline, as an opaque value. Owning type erasure (storing
+  different closures behind one type) requires explicit boxing, which allocates.
 
 ### Generics
 
@@ -185,9 +208,52 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 
 - Layout is a container choice (rows, columns, blocks, pools), not a language feature.
 
-### Modules, compile-time evaluation, text, ABI
+### Binary interfaces
 
-*Pending wave 3.*
+- No stable Grail-to-Grail ABI and no standard plugin ABI in 1.0: packages are distributed as
+  source and built with one pinned toolchain, so the compiler stays free to improve layouts and
+  calling conventions.
+- Stable binary boundaries are explicit, versioned C exports, qualified per target.
+- Hot reload for games, audio and agents moves state into a fresh worker running the new code,
+  rather than replacing code under live stack frames.
+- Reproducible builds are a separate, tested guarantee: the same sources and toolchain give the
+  same bytes regardless of directory.
+
+### Platforms
+
+Owner decision: maximise support; a target's cost is verification, not code.
+
+| Tier | Targets | Evidence each release |
+|---|---|---|
+| 1, release-blocking | Linux x86-64, Linux ARM64, Windows x86-64, Windows ARM64, macOS Apple silicon | Hosted native CI runners running the same safety and output gates |
+| 2, tested, not blocking | Linux RV64, macOS Intel | RV64 under QEMU; Intel macOS natively on the owner's Intel MacBook (promotable to tier 1 as a self-hosted runner) |
+
+Hosted runners have no GPU or real-time audio, so each release also gets a hardware pass on the
+owner's machines: Vulkan on Linux, D3D12 on Windows and Metal on both Macs for the GPU layout and
+readback gates, native Windows beyond Wine, and Abundance and Mothership smoke tests including
+audio latency. Native runners for macOS and Windows
+are required work for 0.7: release CI cross-builds Windows x86-64 and macOS objects, Windows
+ARM64 isn't built at all yet, and full native release qualification is outstanding.
+
+### Modules and packages
+
+- Every declaration, import and field is private to its module by default. A package has one
+  explicit export table.
+- Each interface/type implementation pair is owned by the package of the interface or the type,
+  and there is only one.
+- Error sets may be inferred inside a module, but a public function's errors are always declared.
+  (In 0.6, editing a leaf function's body silently changed a public error contract.)
+- Dependencies: one version per compatibility line, resolved by a deterministic bounded search and
+  recorded in a lock file that builds only validate and replay. In 216 modeled dependency
+  diamonds this resolved 212, against 84 for a greedy single-version resolver.
+
+### Compile-time evaluation
+
+- One bounded interpreter of checked Grail, with the target's semantics, runs all compile-time
+  code in both `check` and builds. Native compile-time probes are removed.
+- Kept: static branches, value generics, typed reflection over fields, and opt-in hygienic derives.
+- Rejected: token macros, compiler plugins, code strings, and compile-time access to files,
+  environment or the compiler process except declared, hashed inputs such as embedded files.
 
 ## 4. The compiler and tools
 
@@ -207,15 +273,23 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 - No wider typed intermediate representation for code quality alone: in the dot-product test it
   gave LLVM much less input but the same final code size.
 
-*Tooling and targets: pending wave 3.*
+- **Test tools report their evidence.** A checked edit is not a passed test, a reused result is
+  not an execution, and sampling is not proof. `grail test --affected` reuses a result only when
+  every input to the test is unchanged.
+- **1.0 tooling:** one test protocol; generated property tests and fuzz replay; the deterministic
+  task scheduler; an opt-in checking interpreter of the core (the reference for its portable
+  subset, though the written rules, not the interpreter, define the language); sanitizer and
+  differential jobs; and one versioned diagnostic and edit protocol shared by the CLI, formatter,
+  LSP and review tools.
 
 ## 5. Releases
 
 ### 0.6.1: safety containment
 
-Fix the 26 blocking defects in the
-[defect ledger](../../research/experiments/foundations44/synthesis/README.md), or refuse the unsafe
-path with a clear diagnostic where a full fix needs a language change. They include:
+Fix the 46 blocking defects in the
+[defect ledger](../../research/experiments/foundations44/synthesis/README.md) (114 entries in
+all), or refuse the unsafe path with a clear diagnostic where a full fix needs a language change.
+They include:
 
 - borrows escaping through generic callbacks and through destructors;
 - `unsafe fn` callable as a safe value, including after import;
@@ -224,16 +298,30 @@ path with a clear diagnostic where a full fix needs a language change. They incl
 - release builds wrapping on overflow by default;
 - forgeable handles in `thread`, `Local` and `lib/bump`; scoped threads not joined on failure;
   shared slices crossing threads with only `Send`;
-- cancellation tokens outliving their scope; cancelled reads reporting end-of-file; tasks moving
-  to another thread while holding a thread-bound handle;
+- cancellation tokens outliving their scope; cancelled reads reporting end-of-file; unclassified
+  handles accepted across waits where the task may resume on another thread;
 - raw-pointer defects in unsafe code: tagged addresses, pointers that drop their borrow, and
   wrong-type writes;
 - dropping an uncalled closure bypassing effect checks;
 - bindgen producing wrong C layouts and calling conventions; unchecked calls through C function
-  pointers; GPU layout checking accepting mismatched shader layouts.
+  pointers; GPU layout checking accepting mismatched shader layouts;
+- `pool` operations on `f32`: packed inputs risk reading past the end, and misencoded outputs sum
+  four ones to 3.75; signaling NaNs changing between builds;
+- forgeable validated strings, and malformed source bytes reaching strings unchecked;
+- omitted fields bypassing module-private or package visibility; stale lock files accepted;
+  dependency compiler requirements ignored; import order silently changing which name is bound;
+- compile-time results that ignore edited embedded files or absorb printed output;
+- `grail test` reporting failing tests as passing or skipped, and LSP rename changing behavior;
+- macOS builds linking against C symbols that don't exist;
+- the `GRAIL_TASKS=thread` scheduler fallback, which lets two tasks mutate the same memory.
 
-Release gate: uncached, fresh and warm checks agree on every edit-and-undo case, and scoped
-failures pass under sanitizers.
+The order, owners, refusal diagnostics and an executable acceptance gate are in
+[0.6.1-containment.md](0.6.1-containment.md).
+
+Release gate: every blocker passes the acceptance gate; uncached, fresh and warm checks agree on
+every edit-and-undo case; native and release builds give the same output for valid programs on
+Linux x86-64; scoped failures pass under sanitizers; and modes or targets not qualified for 0.6.1
+are refused rather than shipped silently.
 
 ### 0.7: the new contracts
 
@@ -253,8 +341,10 @@ failures pass under sanitizers.
 
 ### 1.0
 
-When the language contracts above are specified, implemented, and frozen, and the release gates
-hold on every tier-1 target. *Target tiers: pending wave 3.*
+When the language contracts above are specified, implemented and frozen, and the release gates
+hold natively on all five tier-1 targets. The owner's hardware pass gates the claims it covers
+(GPU, native Windows, application behavior); a personal machine being unavailable doesn't block
+a release, but the affected claims are withheld.
 
 ## 6. Considered and rejected or deferred
 
@@ -263,21 +353,39 @@ hold on every tier-1 target. *Target tiers: pending wave 3.*
 | `async`/`await`, futures, `Pin` | Rejected | Function colouring, pinning, and slower builds (a 64-deep async chain built 5× slower in Rust); Grail's stackful tasks avoid them. Memory density is the cost. |
 | General algebraic effect handlers | Rejected as the core | Open dispatch cost more; dedicated features plus shared suspension cover the uses. |
 | Allocator parameters or allocator types | Rejected | Annotation cost (Rust's `allocator_api` version mentioned the allocator 30 times in 158 lines); the global heap was not the bottleneck. |
-| Shared generic code by default | Rejected | Shared bodies ran about 3× slower; specialization cost nothing extra in size or build time at 1,024 instances. |
+| Shared generic code by default | Rejected | Shared bodies ran about 3× slower; at 1,024 instances, generic specialization matched hand-written copies in size and build time (explicit `dyn` code was 10% smaller but built 1.7× slower). |
 | Generic associated types | Deferred | Bought code reuse, not safety, in the lending test. |
 | Swift-style actors and region isolation | Rejected | Can't lend `&mut` to child tasks; actor reentrancy produced an overdraft in the model. |
 | Pony reference capabilities | Rejected | Sound, but accepted the fewest safe programs and has no scoped borrows. |
 | Generational references (Vale, jkindrix Blood) | Rejected as replacement | Runtime checks where loans prove safety statically; kept for pools and the checking mode. |
 | Multiple dispatch | Rejected | Open runtime dispatch conflicts with specialization and visible costs. |
 | Language-level struct-of-arrays layout | Rejected | The best layout changed with the workload; containers already express all three. |
-| Wider typed IR for code quality | Deferred | Same final code in the test; may still simplify proofs. |
+| Wider typed IR for code quality | Deferred | Same final function size in the test; may still simplify proofs. |
 | Unwinding on failure | Rejected | 1.70× code size in Rust for no safety gain; traps end the task. |
+| Token macros, compiler plugins | Rejected | Typed reflection, value generics and derives cover the uses; arbitrary code at compile time defeats caching and determinism. |
+| Native compile-time probes | Removed | Produced stale and wrong constants; one interpreter gives the same answer on every host. |
+| Fast-math switch | Rejected | Reproducibility lost for little gain: named reduction trees matched Clang's fast math. |
+| Integer subscript on text | Rejected | Ambiguous between bytes, characters and graphemes; byte offsets are explicit. |
+| Stable Grail ABI, plugin ABI | Rejected for 1.0 | Freezes layouts and calling conventions; C exports and state-migrating reload cover the needs. |
+| Inferred public error sets | Rejected | A body edit silently changed a public contract. |
 
 ## 7. Open questions
 
-- Whether an index expression that modifies the indexed data is rejected, or keeps today's
-  snapshot behavior.
-- The measured cost of checked arithmetic in release builds, before making it the only default.
+- The measured cost of checked arithmetic in release builds, and how much the range-proof work
+  recovers. Checked arithmetic is required either way; this is about performance work, not the
+  default.
+- Pattern-matching rules (study in progress).
 - Packing task stacks to reduce per-task memory, if 100,000-connection servers become a target.
 
-*Wave 3 will add its open questions here.*
+- Whether Intel macOS becomes tier 1 through a self-hosted runner, and for how long after Apple
+  stops shipping macOS for Intel.
+- Whether Mothership or Abundance need targets beyond these (WebAssembly for Mothership's
+  browser editor, mobile).
+
+## 8. Who did the work
+
+Research waves were run by GPT-6.3 Astra (high) agents, with Claude Opus 5.5 (xhigh) taking over
+eight studies and one review through the configured model fallback. The coordinating session
+wrote three studies (`builds`, `review`, `overflow`). Attribution per study is listed in the
+[research record](../../research/experiments/foundations44/README.md). Adversarial reviewers
+checked the wave records, the synthesis and this plan against the studies.

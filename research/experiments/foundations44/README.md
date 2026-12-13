@@ -1,22 +1,22 @@
 # Grail foundations review (foundations44)
 
-A zero-compatibility review of Grail 0.6.0's language and compiler design, in two waves plus a
+A zero-compatibility review of Grail 0.6.0's language and compiler design, in three waves plus a
 check of the Blood languages. **Start with [synthesis/README.md](synthesis/README.md)**: it has
-the consolidated defect ledger (67 entries, 26 blocking 0.6.1), the minimal semantic core every
-decision reduces to, and the dependency-ordered work plan. This file is the wave-1 record and a
-summary of wave 2.
+the consolidated defect ledger (114 entries, 46 blocking 0.6.1), the minimal semantic core every
+decision reduces to, and the work plan; [the plan](../../../docs/design/foundations-plan.md) is the
+readable summary. This file is the wave-1 record and summaries of waves 2 and 3.
 
 Every claim is backed by a study in this directory that reruns against the released compiler:
 
 ```sh
-python3 research/experiments/foundations44/run_all.py          # all 24 studies, about 4 minutes
+python3 research/experiments/foundations44/run_all.py          # all 31 studies, about 6 minutes
 python3 research/experiments/foundations44/run_all.py escape   # one study
 ```
 
 `GRAIL` defaults to `dist/release-v0.6.0-01a26d93/.../grail-0.6.0-linux-x86_64-compiler` (source
 `2d7da2a1`). A study that stops holding exits nonzero; its README says what that would mean.
 
-Who wrote what: GPT-6.3 Astra (high) wrote the wave-1 studies, `closures`, `core`, `blood` and the
+Who wrote what: GPT-6.3 Astra (high) wrote wave 1, wave 3, `closures`, `core`, `blood` and the
 synthesis. The coordinating session wrote `builds`, `review` and `overflow`. Claude Opus 5.5
 (xhigh) finished `escape`, `concurrency`, `ffi`, `drop`, `async`, `generics`, `memory` and
 `allocation` after the configured model fallback took over from Astra. Adversarial reviewers (Astra,
@@ -192,8 +192,8 @@ source is published; its five Linux tool binaries dynamically link glibc.
 
 The synthesis (§6) replaces the earlier list:
 
-1. **0.6.1, containment.** Fix the 26 blocking rows (A1-A3 and A10 among them), or refuse the
-   unsafe path with a clear diagnostic where a full fix needs new contracts. Gate on uncached, fresh and
+1. **0.6.1, containment.** Fix the 46 blocking rows of 114 (A1-A3 and A10 among them), or refuse
+   the unsafe path with a clear diagnostic where a full fix needs new contracts. Gate on uncached, fresh and
    warm checks agreeing.
 2. **0.7, contracts.** Specify the control-flow graph with normal, error and trap exits, places,
    leases, linear consumption and tagged outcomes; then callable contracts (safety, effects,
@@ -203,11 +203,11 @@ The synthesis (§6) replaces the earlier list:
    and the optimizer-fact audit before widening loans. Then performance work against checked
    baselines, and GPU work behind per-target layout validation.
 
-## Not yet studied
+## Wave 3 and platforms
 
-Modules, visibility and packages; compile-time evaluation; floating-point semantics; strings and
-Unicode; ABI stability across versions; and macOS and Windows targets. Wave 2 settled concurrency,
-FFI, destruction, async, closures, generics, the unsafe memory model and allocation.
+Wave 3 (modules, compile-time evaluation, floating point, text, ABI, targets and tooling) and the
+owner's platform decisions are summarised after Limits, at the end of this file, so that line
+references to earlier sections stay stable.
 
 ## Limits
 
@@ -215,3 +215,23 @@ One machine (Linux x86-64), one compiler build, mostly small programs. Check-onl
 unsafety from accepted types; nothing invalid was executed. Times are wall clock without CPU
 isolation; the decisions rest on counts, outputs and accept/reject results, not timings. None of
 this is a proof of Grail's soundness.
+
+## Wave 3: modules, compile time, numbers, text, binaries, targets, tooling
+
+| Area | Decision | Key evidence |
+|---|---|---|
+| [modules](modules/) | Module-private by default; one export table per package; implementations owned by the interface's or type's package; public error sets declared, never inferred; one version per compatibility line, replayed from the lock. | 216 modeled dependency diamonds: greedy single-version 84, backtracking 134, compatibility lines 212. A leaf body edit changed a public error contract. |
+| [comptime](comptime/) | One bounded, target-semantic interpreter of checked Grail for all compile-time code; keep static branches, value generics, typed reflection and derives; no macros, plugins or native probes. | An edited embedded file left a stale constant even with `--no-cache`; a `println` became a function's result. The cache model kept all 600 verdicts with 301 evaluations. |
+| [floats](floats/) | Strict binary32/64, canonical arithmetic NaNs, lossless bit transport, explicit `mul_add`, named reduction trees; no fast-math switch; checked narrowing in every profile. | Checked fixed-tree dot 20.6 ms vs 127.1 ms serial and 19.8 ms Clang fast math. `pool::reduce<f32>` of four ones returned 3.75. |
+| [text](text/) | One sealed UTF-8 `&str`/`string` pair separate from bytes; validate once at boundaries; checked byte-offset slicing; no integer subscript; static literals; sink-based formatting. | 6.6 ns per prevalidated record vs 538 ns revalidating. `Utf8String` bytes were publicly forgeable. |
+| [abi](abi/) | No stable Grail ABI or plugin ABI in 1.0; versioned C exports; hot reload by moving state into a new worker; reproducible builds as a tested guarantee. | 32 layout variants: frozen offsets accepted 1, resilient metadata or a C adapter all 32. Same-directory rebuilds were bit-identical; moving the directory changed debug and development binaries. |
+| [targets](targets/) | Study recommended Linux x86-64 only for tier 1. **Overridden by the owner** (see below). | 92 executions across native Linux, QEMU and Wine. RV64 ThinLTO can't link `println(42)`; macOS builds "link" a missing C symbol. |
+| [tooling](tooling/) | One test protocol, property tests and fuzz replay, deterministic scheduler, opt-in checking interpreter as a conformance oracle, one versioned diagnostic and edit protocol. | `grail test` reported a failing test as passing when two test paths flattened to one name. LSP rename changed program output. |
+
+### Platforms (owner decision)
+
+Tier 1, release-blocking on hosted native CI: Linux x86-64, Linux ARM64, Windows x86-64, Windows
+ARM64 and macOS Apple silicon. Tier 2, tested every release: Linux RV64 under QEMU, and Intel
+macOS natively on the owner's Intel MacBook (promotable to tier 1 as a self-hosted runner). Each
+release also gets a hardware pass on the owner's machines: Vulkan, D3D12 and Metal readback
+gates, native Windows beyond Wine, and Abundance and Mothership smoke and audio-latency tests.
