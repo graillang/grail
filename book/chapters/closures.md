@@ -140,6 +140,29 @@ fn apply_once<a>(step: &a mut FnMut(u64) -> u64, start: u64) -> u64 {
 }
 ```
 
+## Calling once: `FnOnce`
+
+A closure whose body gives away a value it holds - returns it, stores it, passes it on - can run
+only once, so it is `FnOnce`:
+
+```grl
+job := u64[1, 2, 3];
+take := [move job] || job;   // FnOnce: the call gives the vector back
+v := take();
+// take();                   // refused: `take` was moved by its call
+```
+
+Calling an `FnOnce` closure hands it its environment: what the body gives away is the caller's,
+and what it leaves is dropped as the call returns. The closure is used up, so a second call, a call
+in a loop that may run twice, or a call through a reference or a record field is refused; the
+closure is called from a binding of its own. Its result cannot borrow what it captured, which is
+gone after the call. A closure that is never called drops its captures at the end of its scope.
+
+`FnOnce(T) -> R` is written like `Fn` and `FnMut`, also as a callable bound (`F: FnOnce() -> R`).
+It is the widest of the three: a parameter of that type accepts any closure, since an `Fn` or
+`FnMut` closure can also be called just once. An `FnOnce` closure is refused where `Fn` or `FnMut`
+is asked for, because the callee may call it again.
+
 ## Capturing a borrowed value
 
 A closure may also capture a reference or view — `&T`, `&[T]`, `&[u8]`, `&mut T` — and that is how

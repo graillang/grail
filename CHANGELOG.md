@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Closures:** `FnOnce`. A closure whose body gives away a value it holds (`[move job] || job`) is `FnOnce`: a call hands it its environment, drops what it left, and uses the closure up. `FnOnce(T) -> R` parameters and `F: FnOnce() -> R` bounds accept any closure. A record field or generic argument typed `Fn` now refuses a closure that writes its captures (it used to be accepted and abort at its call). [Book](book/chapters/closures.md#calling-once-fnonce).
+
 - **Static string literals (V12):** a text literal is a `&'static str` everywhere, so binding one or calling a method on it no longer allocates. It is copied into an owned `string` only where the declared type is `string` (annotation, parameter, return, collection element, or an option or error union of `string`). Code that appended to a bound literal writes `mut s := "x".to_string()`, and a `&str` passed to a `&[u8]` parameter writes `.bytes()`. [Details](book/chapters/bytes-and-text.md).
 
 - **Checking interpreter: provenance.** A pointer carries the block it was derived from, so `grail run --check` reports an out-of-bounds access through it even when the address lands in another live block; growth ends a vector's old block even when it grows in place. Programs that stay in bounds run unchanged: no corpus case reports an error.

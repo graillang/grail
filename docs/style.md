@@ -252,9 +252,14 @@ snapshot of a counter, a moved job); a borrowed capture reads and writes the bin
 closure's loans end at its last use, and a block body that writes a `mut` capture gets its result
 type inferred.
 
-**Pending (places).** Callback parameters are non-escaping by default; a closure is `Fn`, `FnMut`
-or `FnOnce` by how it uses its environment; storing different closures behind one type boxes them
-explicitly. When the by-value `FnMut` call lands, drop the `mut call := f;` rebinding.
+**Live.** A closure is `Fn`, `FnMut` or `FnOnce` by how it uses its environment: one that gives a
+captured value away (`[move job] || job`) is `FnOnce` and runs once. Take `F: FnOnce() -> R` for a
+callback called at most once; it accepts every closure. A borrow in a capture list can name a field
+path (`[&v.a]`), leaving the rest of the record usable.
+
+**Pending (places).** Callback parameters are non-escaping by default and captures borrow unless the
+list says otherwise; storing different closures behind one type boxes them explicitly. When the
+by-value `FnMut` call lands, drop the `mut call := f;` rebinding.
 
 ## Generics and `dyn`
 
@@ -458,7 +463,7 @@ match self {
 | Rule | Stream | Ledger / plan |
 |---|---|---|
 | Match inspects without taking; bindings own only after the guard | outcomes/checker | [patterns](design/foundations-plan.md#patterns) |
-| Non-escaping callbacks, `FnOnce`, explicit boxing, callable by-value `FnMut` | places | P03, P05, [closures](design/foundations-plan.md#closures) |
+| Borrowing captures by default, non-escaping callbacks, explicit boxing, callable by-value `FnMut` | places | [closures](design/foundations-plan.md#closures) |
 | Library text parameters as `&str` | numbers | [text](design/foundations-plan.md#text) |
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |

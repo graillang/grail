@@ -681,6 +681,10 @@ struct C {
     // The element place an index leaves for the projection after it (`data[b]` in
     // `data[b].gets[j]`), slot + 1, which expr_rest takes at once; 0 otherwise.
     proj_hold: u64,
+    // In the body of an `FnOnce` closure, the environment record as an owned value (slot + 1) and
+    // its type: what the body gives away is moved out of it (capture_field); 0 elsewhere.
+    once_env: u64,
+    once_env_ty: u64,
     // Holder places of the shared loans that keep an indexed base while its index evaluates
     // (index_guard), innermost last: a conflict with one of them says to bind the index first.
     index_guards: u64[],
@@ -15063,6 +15067,13 @@ const CLOSURE_SEND: u64 = 2;
 const CLOSURE_SHARE: u64 = 4;
 const CLOSURE_OWNED: u64 = 8;
 const CLOSURE_UNBUILT: u64 = 16;
+// `FnOnce`: a call gives the closure its environment to keep, so it is called at most once. An
+// `FnOnce` type carries CLOSURE_FNMUT too: the call has the closure to itself. A closure type's mode
+// word: 1 FnMut, 2 Send, 4 Share, 8 Owned, 16 unbuilt, 32 CALL_UNSAFE, 64 << i FRESH_INPUT for
+// input i < 5, 2048 FnOnce, 0xF0000 DROP_BOUNDS, 0xF000000 CALL_BOUNDS.
+const CLOSURE_ONCE: u64 = 2048;
+// The bits that say how a closure may be called (Fn, FnMut, FnOnce).
+const CLOSURE_CALL: u64 = 2049;
 const CLOSURE_BOUNDS: u64 = 14;
 // Shared by thin functions and closures. Permission is checked at invocation, not
 // acquisition: even an unsafe block cannot discharge a future caller's obligation.
@@ -15416,6 +15427,9 @@ fn closure_converts<a>(c: &a mut C, actual: u64, expected: u64) -> u64 {
     am := ty_mode(&mut c, actual);
     em := ty_mode(&mut c, expected);
     if ((am & CLOSURE_FNMUT) != 0) && ((em & CLOSURE_FNMUT) == 0) {
+        return 0;
+    }
+    if ((am & CLOSURE_ONCE) != 0) && ((em & CLOSURE_ONCE) == 0) {
         return 0;
     }
     if loses_safety(&mut c, actual, expected) || ((em & CLOSURE_UNBUILT) != 0) {
@@ -17368,6 +17382,9 @@ fn require_interfaces<a, b, d>(c: &a mut C, arguments: &b u64[], sets: &d u64[][
                     if (ty_kind(&mut c, given) == 20) && (ty_kind(&mut c, bound) == 20) && (ty_env(&mut c, given) != 0) {
                         gm := ty_mode(&mut c, given);
                         bm := ty_mode(&mut c, bound);
+                        if ((gm & CLOSURE_ONCE) != 0) && ((bm & CLOSURE_ONCE) == 0) {
+                            fail(&mut c, "a closure that gives away what it captured is FnOnce: it can be called once, and this callable bound may call it again");
+                        }
                         if ((gm & CLOSURE_FNMUT) != 0) && ((bm & CLOSURE_FNMUT) == 0) {
                             fail(&mut c, "a closure that mutates a captured value is FnMut, not Fn: this callable bound is `Fn`");
                         }
@@ -17474,7 +17491,7 @@ fn lifetime_parameters<a>(c: &a mut C) {
                 if eat(&mut c, ":") {
                     while true {
                         // `F: FnMut(T) -> U`: a callable bound, the closure type it names.
-                        if is(&mut c, "unsafe") || ((is(&mut c, "Fn") || is(&mut c, "FnMut")) && ((kind_at(&mut c, c.pos + 1) == 40) || (kind_at(&mut c, c.pos + 1) == 60))) {
+                        if is(&mut c, "unsafe") || ((is(&mut c, "Fn") || is(&mut c, "FnMut") || is(&mut c, "FnOnce")) && ((kind_at(&mut c, c.pos + 1) == 40) || (kind_at(&mut c, c.pos + 1) == 60))) {
                             // Read once the whole parameter scope exists (an impl's `T` is added
                             // after a method's own list): only its position is kept here.
                             for q in requirements.len() {
@@ -18693,7 +18710,7 @@ fn callable_contract<a, b>(
         // must state the same ones - a container of `Fn<Send>` is not a container of `Fn`.
         am := ty_mode(&mut c, actual);
         em := ty_mode(&mut c, expected);
-        if (am & CLOSURE_FNMUT) != (em & CLOSURE_FNMUT) {
+        if (am & CLOSURE_CALL) != (em & CLOSURE_CALL) {
             return false;
         }
         // Each closure expression is a type of its own: two of them are the same type only if they
@@ -19310,6 +19327,8 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
         }
         if k == 12 {
             push_bytes(&mut out, "fn");
+        } else if (mode & CLOSURE_ONCE) != 0 {
+            push_bytes(&mut out, "FnOnce");
         } else if (mode & CLOSURE_FNMUT) != 0 {
             push_bytes(&mut out, "FnMut");
         } else {
@@ -19496,6 +19515,9 @@ fn require_store_type<a>(c: &a mut C, actual: u64, expected: u64, raw_write: boo
         if (ty_kind(&mut c, actual) == 20) && (ty_kind(&mut c, want) == 20) {
             am := ty_mode(&mut c, actual);
             em := ty_mode(&mut c, want);
+            if ((am & CLOSURE_ONCE) != 0) && ((em & CLOSURE_ONCE) == 0) {
+                fail(&mut c, "a closure that gives away what it captured is FnOnce: it can be called once, so it cannot be used where it may be called again");
+            }
             if ((am & CLOSURE_FNMUT) != 0) && ((em & CLOSURE_FNMUT) == 0) {
                 shared := closure_as(&mut c, actual, want);
                 if same_type(&mut c, shared, want) != 0 {
@@ -21785,11 +21807,13 @@ fn base_named<a>(c: &a mut C, first: u8[], safety: u64) -> u64 {
         }
         return nominal_type(&mut c, d - 1);
     }
-    if same(first, "Fn") || same(first, "FnMut") {
-        // `Fn` is callable through a shared reference; `FnMut` needs exclusive access to the value.
+    if same(first, "Fn") || same(first, "FnMut") || same(first, "FnOnce") {
+        // `Fn` is callable through a shared reference; `FnMut` needs exclusive access to the value;
+        // `FnOnce` gives the value up to the call.
         mut closure_regions := u64[];
-        fnmut := same(first, "FnMut").u64()
-            + closure_bounds_list(&mut c, same(first, "FnMut"), &mut closure_regions);
+        exclusive := !same(first, "Fn");
+        fnmut := exclusive.u64() + (same(first, "FnOnce").u64() * CLOSURE_ONCE)
+            + closure_bounds_list(&mut c, exclusive, &mut closure_regions);
         expect(&mut c, "(");
         mut params := u64[];
         // A reference a closure's parameter takes is an input of each call: written where no
@@ -26611,6 +26635,8 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         forge_index: s.forge_index,
         pv_element: s.pv_element,
         proj_hold: 0,
+        once_env: 0,
+        once_env_ty: 0,
         index_guards: u64[],
         pv_kill_log: u8[][],
         pv_indexed: u8[][],
@@ -43737,6 +43763,17 @@ fn infer_type<a, b>(c: &a mut C, formal: u64, actual: u64, map: &b mut u64[]) {
         return;
     }
     if (k == 12) || (k == 20) {
+        if (k == 20) && (ty_kind(&mut c, actual) == 20) && (c.raw == 0) {
+            // How the value may be called must cover how the field or parameter will call it.
+            am := ty_mode(&mut c, actual);
+            fm := ty_mode(&mut c, formal);
+            if ((am & CLOSURE_ONCE) != 0) && ((fm & CLOSURE_ONCE) == 0) {
+                fail(&mut c, "a closure that gives away what it captured is FnOnce: it can be called once, so it cannot be used where it may be called again");
+            }
+            if ((am & CLOSURE_FNMUT) != 0) && ((fm & CLOSURE_FNMUT) == 0) {
+                fail(&mut c, "a closure that mutates a captured value is FnMut, not Fn: calling it needs exclusive access to the closure, so it cannot be used where a shared call is required");
+            }
+        }
         result := ty_arg(&mut c, actual);
         infer_type(&mut c, arg, result, &mut map);
         fs := type_args(&mut c, formal);
@@ -47208,6 +47245,9 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                             if (ty_kind(&mut c, v.ty) == 20) && (ty_env(&mut c, v.ty) != 0) {
                                 bm := ty_mode(&mut c, callable);
                                 gm := ty_mode(&mut c, v.ty);
+                                if ((gm & CLOSURE_ONCE) != 0) && ((bm & CLOSURE_ONCE) == 0) {
+                                    fail(&mut c, "a closure that gives away what it captured is FnOnce: it can be called once, and this callable bound may call it again");
+                                }
                                 if ((gm & CLOSURE_FNMUT) != 0) && ((bm & CLOSURE_FNMUT) == 0) {
                                     fail(&mut c, "a closure that mutates a captured value is FnMut, not Fn: this callable bound is `Fn`");
                                 }
@@ -48006,7 +48046,9 @@ fn function_as_closure<a>(c: &a mut C, v: Val, expected: u64) -> Val {
 // `Fn(u64) -> u64` (or `FnMut`) for a closure or function type: its parameters and result.
 fn closure_type_spelling<a>(c: &a mut C, ty: u64) -> u8[] {
     mut spelled := copy_bytes("Fn(");
-    if (ty_kind(&mut c, ty) == 20) && ((ty_mode(&mut c, ty) & CLOSURE_FNMUT) != 0) {
+    if (ty_kind(&mut c, ty) == 20) && ((ty_mode(&mut c, ty) & CLOSURE_ONCE) != 0) {
+        spelled = copy_bytes("FnOnce(");
+    } else if (ty_kind(&mut c, ty) == 20) && ((ty_mode(&mut c, ty) & CLOSURE_FNMUT) != 0) {
         spelled = copy_bytes("FnMut(");
     }
     want := type_args(&mut c, ty);
@@ -48605,7 +48647,16 @@ fn closure_captures_nothing<a>(c: &a mut C, ty: u64) -> bool {
     }
     return false;
 }
-fn indirect_call<a>(c: &a mut C, value: Val, opened: u64) -> Val {
+fn indirect_call<a>(c: &a mut C, given: Val, opened: u64) -> Val {
+    mut value := given;
+    if (c.raw == 0) && (ty_kind(&mut c, given.ty) == 20) && ((ty_mode(&mut c, given.ty) & CLOSURE_ONCE) != 0) {
+        r := resource(&mut c, given.t);
+        if (r != 0) && (c.resources[r - 1].base != 0) && (c.resources[r - 1].via == 0) {
+            // An `FnOnce` in a field of a value owned here (a capture of an `FnOnce` body): the call
+            // moves it out of the field first.
+            value = move_value(&mut c, given);
+        }
+    }
     input := value.t;
     inty := value.ty;
     callee := deref(&mut c, value);
@@ -48627,8 +48678,22 @@ fn indirect_call<a>(c: &a mut C, value: Val, opened: u64) -> Val {
     // exclusively for the whole call. A closure with no written capture stays `Fn`: reading it
     // through a shared reference and calling it repeatedly is still allowed.
     mut call_loan := 0;
+    once := (kind == 20) && ((ty_mode(&mut c, ty) & CLOSURE_ONCE) != 0) && (c.raw == 0);
+    if once {
+        // The call gives the closure its environment: only a closure held by value - a binding or
+        // a temporary, not one reached through a reference or inside another value - can be given.
+        r := resource(&mut c, input);
+        if (ty_kind(&mut c, inty) == 7) || ((r != 0) && (c.resources[r - 1].base != 0)) {
+            fail(&mut c, "an FnOnce closure is given up by its call: call it from a binding or temporary of its own, not through a reference or a field");
+        }
+        if type_caps(&mut c, ty_arg(&mut c, ty), 0).len() != 0 {
+            fail(&mut c, "an FnOnce closure's result cannot borrow what it captured: the call ends the closure");
+        }
+    }
     if (kind == 20) && ((ty_mode(&mut c, ty) & CLOSURE_FNMUT) != 0) {
-        require_exclusive_call(&mut c, pointer);
+        if !once {
+            require_exclusive_call(&mut c, pointer);
+        }
         call_conflict(&mut c, pointer);
         observe(&mut c, pointer);
         call_loan = call_access(&mut c, pointer);
@@ -48858,6 +48923,17 @@ fn indirect_call<a>(c: &a mut C, value: Val, opened: u64) -> Val {
         }
     }
     call_bonds(&mut c, val(slot, resulttype), first, &sources, resulttype);
+    if once {
+        // What the body did not give away is dropped now, and the closure is gone.
+        if call_loan != 0 {
+            ownership::end_loan(&mut c.check, call_loan);
+        }
+        r := resource(&mut c, input);
+        if r != 0 {
+            release(&mut c, r - 1);
+        }
+        return val(slot, resulttype);
+    }
     release_temporary(&mut c, input);
     if call_loan != 0 {
         ownership::end_loan(&mut c.check, call_loan);
@@ -54089,6 +54165,9 @@ fn widen_to_fnmut_formal<a>(c: &a mut C, v: Val, formal: u64) -> Val {
     if ((am & CLOSURE_FNMUT) != 0) && ((fm & CLOSURE_FNMUT) == 0) {
         return v;
     }
+    if ((am & CLOSURE_ONCE) != 0) && ((fm & CLOSURE_ONCE) == 0) {
+        return v;
+    }
     // The formal's bounds are known even while its type variables are not: check them against the
     // closure now, while it still has its environment, and let the value carry them from here.
     want := fm & CLOSURE_BOUNDS;
@@ -54098,13 +54177,13 @@ fn widen_to_fnmut_formal<a>(c: &a mut C, v: Val, formal: u64) -> Val {
     // A framed closure (S6(A)) given for an erased formal is always converted - boxed by move_as -
     // even when the call mode and bounds already agree.
     framed_closure := closure_record(&mut c, v.ty) != v.ty;
-    if ((am & CLOSURE_FNMUT) == (fm & CLOSURE_FNMUT)) && (want == 0) && !framed_closure {
+    if ((am & CLOSURE_CALL) == (fm & CLOSURE_CALL)) && (want == 0) && !framed_closure {
         return v;
     }
     result := ty_arg(&mut c, v.ty);
     regions := type_regions(&mut c, v.ty);
     args := type_args(&mut c, v.ty);
-    widened := intern_args(&mut c, 20, result, fm & (CLOSURE_FNMUT + CLOSURE_BOUNDS + CALL_UNSAFE + DROP_BOUNDS + CALL_BOUNDS), regions, args);
+    widened := intern_args(&mut c, 20, result, fm & (CLOSURE_CALL + CLOSURE_BOUNDS + CALL_UNSAFE + DROP_BOUNDS + CALL_BOUNDS), regions, args);
     return move_as(&mut c, v, widened);
 }
 // `&mut Fn(...)` used where `&mut FnMut(...)` is expected: same referent, same loan, wider call
@@ -56134,6 +56213,53 @@ fn path_reference<a, b>(c: &a mut C, id: u64, ty: u64, fields: &b u8[][], write:
     set_target(&mut c, slot, place_of(&mut c, id), slot + 1);
     return val(slot, out);
 }
+// Whether a closure body (tokens `from..to`) gives away its by-value capture `name` of type `ty`: a
+// use of a value that moves (not Copy) as a whole - returned, bound, passed, stored, iterated - or
+// a call of a captured `FnOnce`. Reaching into it (`job.f`, `job[i]`, `job.len()`), borrowing it,
+// comparing it or matching on it keeps it.
+fn capture_given_away<a>(c: &a mut C, name: &a [u8], from: u64, to: u64, ty: u64) -> bool {
+    once_callee := (ty_kind(&mut c, ty) == 20) && ((ty_mode(&mut c, ty) & CLOSURE_ONCE) != 0);
+    // A reference, view or slice passed on by name is reborrowed, not given away.
+    if (!affine(&mut c, ty) || capture_borrow(&mut c, ty)) && !once_callee {
+        return false;
+    }
+    for i in from..to {
+        if (kind_at(&mut c, i) != 1) || !same(tok_text(&mut c, i), name) {
+            continue;
+        }
+        pk := kind_at(&mut c, i - 1);
+        nk := kind_at(&mut c, i + 1);
+        // A field name, a borrow, a dereference (`r.*` is lexed with its star first), a label.
+        if (pk == 46) || (pk == 260) || (pk == 38) || (pk == 281) || (nk == 58) || (nk == 260) {
+            continue;
+        }
+        if nk == 40 {
+            if once_callee {
+                return true;
+            }
+            continue;
+        }
+        // Reached into, compared, or written (`x = ..`, `x += ..`): kept.
+        if (nk == 46) || (nk == 91) || is_comparison(nk) || is_comparison(pk) || (nk == 61) || ((261 < nk) && (nk < 268)) {
+            continue;
+        }
+        if (pk == 1) && is_at(&mut c, i - 1, "match") {
+            continue;
+        }
+        if (pk == 1) && is_at(&mut c, i - 1, "mut") {
+            continue;
+        }
+        if (pk == 1) && is_at(&mut c, i - 1, "in") {
+            // `for x in v` reads a vector, an array or text in place; it consumes an iterator.
+            k := ty_kind(&mut c, base_type(&mut c, ty));
+            if (k == 3) || (k == 4) || (k == 5) || (k == 6) || (k == 27) || (k == 32) {
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
 // Whether `how` keeps a reference in the environment that the body reads through.
 fn capture_lent(how: u64) -> bool {
     return (how == CAPTURE_SHARED) || (how == CAPTURE_EXCLUSIVE) || (how == CAPTURE_RELENT);
@@ -56672,6 +56798,19 @@ fn closure_literal<a>(c: &a mut C) -> Val {
             mode = 1;
         }
     }
+    // A body that gives away a capture it holds by value (`[move job] || job`) can run once: the
+    // closure is `FnOnce`, and a call hands it its environment.
+    for j in captures.len() {
+        if !capture_lent(how[j]) {
+            local := find_local(&mut c, captures[j]);
+            if local != 0 {
+                ty := local_ty(&mut c, local - 1);
+                if capture_given_away(&mut c, captures[j], start, end, ty) {
+                    mode = CLOSURE_FNMUT + CLOSURE_ONCE;
+                }
+            }
+        }
+    }
     if (mode != 0) && (self_name.len() != 0) {
         // Each call would write the one environment the calls still running are using.
         diag_help(&mut c, "pass what it writes as a parameter instead of capturing it: `fn walk(total: &mut u64, n: u64) -> u64`");
@@ -57169,7 +57308,12 @@ fn capture_field<a, b>(c: &a mut C, name: &b [u8], address: u64, mode: u64) -> V
     writable := capture_writable(&mut c, name);
     env := local_id(&mut c, 0);
     envref := local_ty(&mut c, 0);
-    base := deref(&mut c, val(env, envref));
+    mut base := val(0, 0);
+    if c.once_env != 0 {
+        base = val(c.once_env - 1, c.once_env_ty);
+    } else {
+        base = deref(&mut c, val(env, envref));
+    }
     b := base.t;
     k := index + 2;
     mut fty := field_type(&mut c, base.ty, k);
@@ -57201,7 +57345,16 @@ fn capture_field<a, b>(c: &a mut C, name: &b [u8], address: u64, mode: u64) -> V
         return val(n, ty);
     }
     n := rec_load(&mut c, b, k, 0);
-    alias_field(&mut c, n, fty, b, k, 1);
+    // An `FnOnce` body owns its environment: a value it captured can be given away (the field is
+    // left empty for the drop that follows the call).
+    once := (c.closures[current - 1].mode & CLOSURE_ONCE) != 0;
+    via := !once || capture_indirect(&mut c, name);
+    if !via && framed(&mut c, fty) {
+        // The field is a box holding the value's words (frame_box): a value given away is copied
+        // out of it into the frame and the box freed (materialise), not adopted in place.
+        c.boxed.push(n);
+    }
+    alias_field(&mut c, n, fty, b, k, via.u64());
     observe(&mut c, n);
     if (address == 0) && capture_indirect(&mut c, name) {
         // A borrowed capture: the field is the reference, and the body names the place it borrows.
@@ -57408,8 +57561,9 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
         envty := intern_args(&mut c, 8, decl, 0, u64[], u64[]);
         mut rs := u64[];
         rs.push(1);
-        // `&Env` for `Fn` (the body only reads captures), `&mut Env` for `FnMut` (it writes them).
-        envref := intern_full(&mut c, 7, envty, envmode, rs);
+        // `&Env` for `Fn` (the body only reads captures), `&mut Env` for `FnMut` (it writes them)
+        // and for `FnOnce` (it may also give them away; the call drops the rest).
+        envref := intern_full(&mut c, 7, envty, envmode & CLOSURE_FNMUT, rs);
         id := fresh(&mut c);
         bind(&mut c, copy_bytes(".env"), envref, id, 0);
         // The environment is never named in the body; keep it live until the closure returns.
@@ -57474,6 +57628,8 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
                             fn_pack_keep(&mut c, hit_name, &hit);
                             c.fn_hits = c.fn_hits + 1;
                             c.closure_env = 0;
+        c.once_env = 0;
+                            c.once_env = 0;
                             c.closure_spec = 0;
                             i += 1;
                             continue;
@@ -57545,6 +57701,20 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
             ty := l.ty;
             own(&mut c, slot, ty);
             init_parameter(&mut c, slot, ty);
+        }
+        c.once_env = 0;
+        if (envmode & CLOSURE_ONCE) != 0 {
+            // An `FnOnce` body has its environment to itself: the record is read once into a value
+            // the body owns (a place of its own, no drop - the call drops what is left), so a
+            // capture can be moved out of it.
+            envword := ref_load(&mut c, local_id(&mut c, 0), envty);
+            if c.raw == 0 {
+                place := ownership::root(&mut c.check, 0, 1);
+                c.resources.push(Resource { slot: envword, ty: envty, flag: 0, base: 0, field: 0, via: 0, place: place, target: 0, authority: 0 });
+                init_parameter(&mut c, envword, envty);
+            }
+            c.once_env = envword + 1;
+            c.once_env_ty = envty;
         }
         self_name := c.closures[i].self_name.copy();
         if self_name.len() != 0 {
@@ -82591,6 +82761,8 @@ pub fn main() -> u64 {
         forge_index: 0,
         pv_element: 0,
         proj_hold: 0,
+        once_env: 0,
+        once_env_ty: 0,
         index_guards: u64[],
         pv_kill_log: u8[][],
         pv_indexed: u8[][],

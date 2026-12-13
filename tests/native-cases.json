@@ -11484,6 +11484,115 @@
     "note": "a closure inside one that borrows a path cannot borrow it again (yet): the outer list names the binding whole"
   },
   {
+    "name": "fnonce-gives-capture-away",
+    "source": "fn main() {\n    job := u64[1, 2, 3];\n    take := [move job] || job;\n    v := take();\n    println(v.len());\n}\n",
+    "stdout": "3\n",
+    "note": "`[move job] || job` gives its capture away, so it is FnOnce; the call hands it its environment"
+  },
+  {
+    "name": "fnonce-second-call-rejected",
+    "source": "fn main() {\n    job := u64[1, 2, 3];\n    take := [move job] || job;\n    v := take();\n    w := take();\n    println(v.len() + w.len());\n}\n",
+    "reject": true,
+    "diagnostic": "`take` was moved, so it cannot be read here",
+    "note": "an FnOnce closure is gone after its call"
+  },
+  {
+    "name": "fnonce-parameter-takes-any-closure",
+    "source": "fn run(f: FnOnce() -> u64[]) -> u64 {\n    v := f();\n    return v.len();\n}\nfn twice(f: Fn() -> u64) -> u64 { return f() + f(); }\nfn main() {\n    job := u64[1, 2, 3];\n    println(run([move job] || job));\n    k := 5;\n    println(run([copy k] || u64[k]));\n    println(twice([copy k] || k));\n}\n",
+    "stdout": "3\n1\n10\n",
+    "note": "an `FnOnce` parameter accepts an FnOnce closure and an Fn one; an Fn closure is still callable twice where `Fn` is asked"
+  },
+  {
+    "name": "fnonce-not-where-called-again",
+    "source": "fn twice(f: Fn() -> u64[]) -> u64 { return f().len() + f().len(); }\nfn main() {\n    job := u64[1, 2, 3];\n    println(twice([move job] || job));\n}\n",
+    "reject": true,
+    "diagnostic": "is FnOnce: it can be called once",
+    "note": "an FnOnce closure is refused where an `Fn` may call it again"
+  },
+  {
+    "name": "fnonce-keeps-what-it-does-not-give",
+    "source": "fn main() {\n    name := u8[104, 105];\n    extra := u64[7];\n    mut once := [move name, move extra] || { e := extra; name.len() + e[0] };\n    println(once());\n}\n",
+    "stdout": "9\n",
+    "note": "one capture given away, another only read"
+  },
+  {
+    "name": "fnonce-callable-bound",
+    "source": "fn run<F: FnOnce() -> u64[]>(f: F) -> u64 {\n    v := f();\n    return v.len();\n}\nfn main() {\n    job := u64[4, 5];\n    println(run([move job] || job));\n}\n",
+    "stdout": "2\n",
+    "note": "`F: FnOnce() -> R` takes the closure by its own type"
+  },
+  {
+    "name": "fnonce-through-reference-rejected",
+    "source": "fn main() {\n    job := u64[1];\n    f := [move job] || job;\n    r := &f;\n    v := r();\n    println(v.len());\n}\n",
+    "reject": true,
+    "diagnostic": "an FnOnce closure is given up by its call",
+    "note": "a call through a reference cannot give the closure away"
+  },
+  {
+    "name": "fnonce-captured-fnonce",
+    "source": "fn main() {\n    job := u64[1, 2];\n    inner := [move job] || job;\n    outer := [move inner] || { v := inner(); v.len() };\n    println(outer());\n}\n",
+    "stdout": "2\n",
+    "note": "an FnOnce body that calls a captured FnOnce moves it out of its environment first"
+  },
+  {
+    "name": "fnonce-in-loop-rejected",
+    "source": "fn main() {\n    job := u64[1, 2];\n    f := [move job] || job;\n    for i in 2 {\n        v := f();\n        println(v.len());\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "loop backedge consumes entry storage",
+    "note": "a second iteration would call it again"
+  },
+  {
+    "name": "fnonce-drops-the-rest-after-the-call",
+    "source": "struct Noisy { n: u64 }\nimpl Drop for Noisy { fn drop(&mut self) { println(\"drop {}\", self.n); } }\nfn main() {\n    a := Noisy { n: 1 };\n    b := Noisy { n: 2 };\n    f := [move a, move b] || { x := a; x.n + b.n };\n    println(f());\n    println(\"after\");\n}\n",
+    "stdout": "drop 1\ndrop 2\n3\nafter\n",
+    "note": "the body drops what it took (1); the call drops what it left (2); nothing leaks, nothing drops twice"
+  },
+  {
+    "name": "fnonce-uncalled-drops-captures",
+    "source": "struct Noisy { n: u64 }\nimpl Drop for Noisy { fn drop(&mut self) { println(\"drop {}\", self.n); } }\nfn main() {\n    a := Noisy { n: 1 };\n    f := [move a] || { x := a; x.n };\n    println(\"not called\");\n}\n",
+    "stdout": "not called\ndrop 1\n",
+    "note": "an FnOnce that is never called drops its captures at scope end"
+  },
+  {
+    "name": "fnonce-fresh-per-iteration",
+    "source": "fn main() {\n    mut out := u64[];\n    for i in 3 {\n        v := u64[i, i];\n        f := [move v] || v;\n        w := f();\n        out.push(w.len() + w[0]);\n    }\n    println(out);\n}\n",
+    "stdout": "[2, 3, 4]\n",
+    "note": "a new FnOnce closure per iteration, each called once"
+  },
+  {
+    "name": "fnonce-interface-two-modules",
+    "files": [
+      "tests/closures/fnonce_user.grl"
+    ],
+    "modules": [
+      "tests/closures/fnonce_dep.grl"
+    ],
+    "interfaces": true,
+    "stdout": "3\n5\n",
+    "note": "FnOnce in a public signature read back from the dependency's interface"
+  },
+  {
+    "name": "fnonce-into-fnmut-field-rejected",
+    "source": "struct S { f: FnMut() -> u64[] }\nfn main() {\n    job := u64[1];\n    mut s := S { f: [move job] || job };\n    println((s.f)().len());\n    println((s.f)().len());\n}\n",
+    "reject": true,
+    "diagnostic": "is FnOnce: it can be called once",
+    "note": "a record field typed `FnMut` may be called again, so an FnOnce closure is refused there"
+  },
+  {
+    "name": "closure-fnmut-into-fn-field-rejected",
+    "source": "struct S { f: Fn() -> u64 }\nfn main() {\n    mut n := 0;\n    s := S { f: || { n += 1; n } };\n    println((s.f)());\n}\n",
+    "reject": true,
+    "diagnostic": "a closure that mutates a captured value is FnMut, not Fn",
+    "note": "a record field typed `Fn` is called through shared access; a writing closure stored there used to be accepted and aborted at its call"
+  },
+  {
+    "name": "fnonce-into-erased-binding-rejected",
+    "source": "fn main() {\n    job := u64[1];\n    mut f: FnMut() -> u64[] = [move job] || job;\n    println(f().len());\n}\n",
+    "reject": true,
+    "diagnostic": "is FnOnce: it can be called once",
+    "note": "a binding typed `FnMut` refuses an FnOnce closure"
+  },
+  {
     "name": "rng2-span-within-slice",
     "note": "a range made from its own slice: length, comparison and bytes all come from that slice (docs/design/range-values.md)",
     "source": "use span;\nfn main(){ stored := u8[1,2,3,4]; name := u8[2,3]; r := span::span_of(&stored, 1, 3); println(r.len()); println(r.same_as(&name)); println(r.bytes().len()); println(r.bytes() == &stored[1.. 3]); }\n",
@@ -16919,7 +17028,7 @@
   {
     "name": "iter-hidden-borrow-not-sent-to-job",
     "note": "Q8 (a)/(b): an Iter mapped over an erased `iter::Iter` of references (`refs(&v)`, a closure over `v`) holds v's loan by flow and its `step` field is a bare `FnMut`, so it is not Send and cannot ride into a job (stands in for `thread::spawn`, which takes the same `FnMut<Send, Owned>`)",
-    "source": "use pool;\nuse iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn main() {\n    v := u64[1, 2, 3];\n    it := refs(&v).map(|x: &u64| -> u64 x.* * 2);\n    j := pool::spawn(|| -> u64 { mut s := 0; for x in it { s += x; } return s; });\n    println(pool::wait(j));\n}\n",
+    "source": "use pool;\nuse iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn main() {\n    v := u64[1, 2, 3];\n    it := refs(&v).map(|x: &u64| -> u64 x.* * 2);\n    j := pool::spawn(|| -> u64 { mut s := 0; while let Some(x) = it.next() { s += x; } return s; });\n    println(pool::wait(j));\n}\n",
     "reject": true,
     "diagnostic": "cannot transfer closure capture `it`",
     "modules": [
