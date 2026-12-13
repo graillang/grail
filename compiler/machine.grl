@@ -12,7 +12,13 @@ struct Out {
     next: u64,
     // RISC-V: the SSE registers (bit n for %xmmn) the current function reads only in single
     // precision (xmm_singles), which `xorps` must clear to a NaN-boxed binary32 zero.
-    single: u64
+    single: u64,
+    // x86-64: the SIMD line being expanded keeps these operands in SSE registers (optimize.grl
+    // vec_regs): per address register %rdi, %rsi, %rdx, %rcx, the register + 1, or 0 for memory.
+    vr: u64[],
+    // The operand accesses simd_movups made: bit j for a load through address register j (0 %rdi,
+    // 1 %rsi, 2 %rdx, 3 %rcx), bit 4 + j for a store (simd_x86_access).
+    acc: u64
 }
 fn eq<a, b>(a: &a [u8], b: &b [u8]) -> bool {
     if a.len() != b.len() {
@@ -1211,7 +1217,7 @@ pub fn has_atomics<a>(input: &a [u8]) -> bool {
     return false;
 }
 pub fn atomics_x86<a>(input: &a [u8]) -> u8[] {
-    mut o := Out { text: u8[], target: 0, win: 0, plat: 0, next: 1, single: 0 };
+    mut o := Out { text: u8[], target: 0, win: 0, plat: 0, next: 1, single: 0, vr: u64[], acc: 0 };
     mut start := 0;
     for i in input.len() {
         if input[i] == 10 {
@@ -1377,7 +1383,10 @@ pub struct Simd {
     pub lanes: u64,
     pub k: u64,
     // A shuffle's lane indices into the concatenation of its two operands.
-    pub idx: u64[]
+    pub idx: u64[],
+    // `@D,S1,S2,S3` after the line (x86-64, optimize.grl vec_regs): the SSE register + 1 holding the
+    // operand %rdi, %rsi, %rdx, %rcx would address, 0 for one in memory; empty without it.
+    pub vr: u64[]
 }
 fn simd_ops() -> u8[][] {
     return u8[][
@@ -1403,12 +1412,23 @@ fn simd_number<a>(s: &a [u8]) -> u64 {
     return n;
 }
 pub fn simd_parse<a>(line: &a [u8]) -> Simd {
-    mut s := Simd { op: 0, checked: false, elem: 0, bits: 0, lanes: 0, k: 0, idx: u64[] };
+    mut s := Simd { op: 0, checked: false, elem: 0, bits: 0, lanes: 0, k: 0, idx: u64[], vr: u64[] };
     if !starts(line, "simd.") {
         return s;
     }
     words := split(line, 32);
-    if (words.len() < 2) || (3 < words.len()) {
+    mut n := words.len();
+    if (2 < n) && (1 < words[n - 1].len()) && (words[n - 1][0] == 64) {
+        regs := split(words[n - 1][1..], 44);
+        for i in regs.len() {
+            s.vr.push(simd_number(regs[i]));
+        }
+        if s.vr.len() != 4 {
+            bad(line);
+        }
+        n -= 1;
+    }
+    if (n < 2) || (3 < n) {
         bad(line);
     }
     mut name := words[0][5..].copy();
@@ -1449,7 +1469,7 @@ pub fn simd_parse<a>(line: &a [u8]) -> Simd {
     if (s.elem == 0) || ((s.bits != 8) && (s.bits != 32) && (s.bits != 64)) || ((s.bits * s.lanes != 128) && (s.bits * s.lanes != 256)) {
         bad(line);
     }
-    if words.len() == 3 {
+    if n == 3 {
         s.k = simd_number(words[2]);
         if s.op == 27 {
             parts := split(words[2], 44);
@@ -2287,6 +2307,36 @@ fn simd_jilt<a>(o: &a mut Out, x: u64, y: u64, n: u64, uns: bool) {
 // SSE2 cannot do with the same result - an i32 or i64 multiply, unsigned or 64-bit compares, the
 // saturating to_i32, a shuffle, a lane read - is left to the scalar lanes (false).
 fn simd_movups<a, b>(o: &a mut Out, base: &b [u8], off: u64, reg: &b [u8], load: bool) {
+    bases := u8[][copy_text("%rdi"), copy_text("%rsi"), copy_text("%rdx"), copy_text("%rcx")];
+    mut j := 4;
+    for k in 4 {
+        if eq(base, bases[k]) {
+            j = k;
+        }
+    }
+    if j < 4 {
+        if load {
+            o.acc = o.acc | (1 << j);
+        } else {
+            o.acc = o.acc | (16 << j);
+        }
+        // The operand in an SSE register (vec_regs, 16-byte vectors only, so `off` is 0).
+        if (j < o.vr.len()) && (o.vr[j] != 0) {
+            put(&mut o, "movaps ");
+            if load {
+                put(&mut o, "%xmm");
+                u64(&mut o, o.vr[j] - 1);
+                put(&mut o, ",");
+                put(&mut o, reg);
+            } else {
+                put(&mut o, reg);
+                put(&mut o, ",%xmm");
+                u64(&mut o, o.vr[j] - 1);
+            }
+            put(&mut o, "\n");
+            return;
+        }
+    }
     put(&mut o, "movups ");
     if load {
         u64(&mut o, off);
@@ -2312,6 +2362,48 @@ fn simd_has<a>(list: &a u64[], k: u64) -> bool {
         }
     }
     return false;
+}
+fn simd_xmm(r: u64) -> u8[] {
+    mut out := copy_text("%xmm");
+    if 9 < r {
+        out.push(49);
+        out.push((48 + r - 10).wrap_u8());
+    } else {
+        out.push((48 + r).wrap_u8());
+    }
+    out
+}
+fn simd_xmov<a>(o: &a mut Out, from: u64, to: u64) {
+    put(&mut o, "movaps ");
+    put(&mut o, simd_xmm(from));
+    put(&mut o, ",");
+    put(&mut o, simd_xmm(to));
+    put(&mut o, "\n");
+}
+// The lane-wise binary operation `op` (add sub mul div and or xor) on these lanes.
+fn simd_binop<a>(op: u64, float: bool, bits: u64, ps: &a [u8]) -> u8[] {
+    if float && (op <= 4) {
+        names := u8[][copy_text("add"), copy_text("sub"), copy_text("mul"), copy_text("div")];
+        mut out := names[op - 1].copy();
+        out.append(ps);
+        return out;
+    }
+    if op <= 2 {
+        mut out := copy_text("psub");
+        if op == 1 {
+            out = copy_text("padd");
+        }
+        if bits == 8 {
+            out.push(98);
+        } else if bits == 32 {
+            out.push(100);
+        } else {
+            out.push(113);
+        }
+        return out;
+    }
+    names := u8[][copy_text("andps"), copy_text("orps"), copy_text("xorps")];
+    names[op - 5].copy()
 }
 // %xmm{r} = select(%xmm{m}, %xmm{a}, %xmm{b}) by bits, through %xmm{t}; %xmm{m} is consumed.
 fn simd_xblend<a>(o: &a mut Out, m: u64, a: u64, b: u64, t: u64) -> u64 {
@@ -2342,6 +2434,46 @@ fn simd_x86_packed<a>(o: &a mut Out, s: &Simd) -> bool {
     mut ps := "ps";
     if bits == 64 {
         ps = "pd";
+    }
+    // Operands in SSE registers (optimize.grl vec_regs): a copy is one move, and a lane-wise binary
+    // operation works in the destination's register when it holds the first operand or can take a
+    // copy of it, instead of through %xmm0 and %xmm1.
+    if (o.vr.len() == 4) && (o.vr[0] != 0) && (chunks == 1) {
+        d := o.vr[0] - 1;
+        if (op == 21) || (op == 30) || (op == 31) {
+            if o.vr[1] == 0 {
+                simd_movups(&mut o, "%rsi", 0, simd_xmm(d), true);
+            } else if o.vr[1] - 1 != d {
+                simd_xmov(&mut o, o.vr[1] - 1, d);
+            }
+            return true;
+        }
+        if (op <= 7) && !((op == 3) && !float) && !((op == 4) && !float) && (o.vr[1] != 0) {
+            a := o.vr[1] - 1;
+            commutes := (op == 1) || (op == 3) || (op == 5) || (op == 6) || (op == 7);
+            if (a == d) || (o.vr[2] == 0) || (o.vr[2] - 1 != d) || commutes {
+                mut src := a;
+                mut other := 1;
+                if o.vr[2] != 0 {
+                    other = o.vr[2] - 1;
+                } else {
+                    simd_movups(&mut o, "%rdx", 0, "%xmm1", true);
+                }
+                if (a != d) && (o.vr[2] != 0) && (other == d) {
+                    // d = b OP a, which a commuting operation allows.
+                    other = a;
+                } else if a != d {
+                    simd_xmov(&mut o, a, d);
+                }
+                put(&mut o, simd_binop(op, float, bits, ps.bytes()));
+                put(&mut o, " ");
+                put(&mut o, simd_xmm(other));
+                put(&mut o, ",");
+                put(&mut o, simd_xmm(d));
+                put(&mut o, "\n");
+                return true;
+            }
+        }
     }
     // Lane-wise binary ops: add sub mul div (floats), add sub (integers), and or xor (any lanes).
     if (op <= 7) && !((op == 3) && !float) && !((op == 4) && !float) {
@@ -3061,6 +3193,17 @@ fn simd_status<a>(o: &a mut Out, failures: &u64[]) {
     simd_mark(&mut o, done);
 }
 pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
+    if s.vr.len() != 0 {
+        // Operands in SSE registers: the optimiser asked for them only where simd_x86_access said the
+        // packed form reads and writes each operand whole through simd_movups.
+        o.vr = s.vr.copy();
+        packed := !s.checked && simd_x86(&o) && simd_x86_packed(&mut o, &s);
+        o.vr = u64[];
+        if !packed {
+            bad("simd line with register operands and no packed form");
+        }
+        return;
+    }
     if !s.checked && simd_x86(&o) && simd_x86_packed(&mut o, &s) {
         return;
     }
@@ -3389,6 +3532,30 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
     }
     bad("simd op");
     return;
+}
+// Which operands an x86-64 SIMD line reads and writes through its address registers, when its
+// packed form moves each of them whole with one 16-byte `movups` (simd_movups), so the optimiser may
+// keep them in SSE registers instead (optimize.grl vec_regs): bit j for a load through %rdi, %rsi,
+// %rdx, %rcx (j = 0..3), bit 4 + j for a store, bit 8 when the line reads %rax, bit 9 when it may
+// write it. 0 for a line without such a form (scalar lanes, 32-byte vectors, checked arithmetic, the
+// C argument moves).
+pub fn simd_x86_access<a>(line: &a [u8]) -> u64 {
+    s := simd_parse(line);
+    if (s.op == 0) || s.checked || (s.bits * s.lanes != 128) || (s.op == 33) || (s.op == 34) || (s.vr.len() != 0) {
+        return 0;
+    }
+    mut o := Out { text: u8[], target: 0, win: 0, plat: 0, next: 1, single: 0, vr: u64[], acc: 0 };
+    if !simd_x86_packed(&mut o, &s) {
+        return 0;
+    }
+    mut m := o.acc;
+    if s.op == 18 {
+        m = m | 768;
+    }
+    if (s.op == 20) || (s.op == 22) || (s.op == 23) {
+        m = m | 512;
+    }
+    return m;
 }
 // AArch64 and RV64: a `simd.` line lowered in place (`instruction`).
 fn simd_instruction<a, b>(o: &a mut Out, line: &b [u8]) -> bool {
@@ -4485,7 +4652,7 @@ pub fn lower<a>(input: &a [u8], target: u64, plat: u64) -> u8[] {
         isa = 1;
         win = 1;
     }
-    mut out := Out { text: u8[], target: isa, win: win, plat: plat, next: 1, single: 0 };
+    mut out := Out { text: u8[], target: isa, win: win, plat: plat, next: 1, single: 0, vr: u64[], acc: 0 };
     // Frame constants are known before instruction selection (no unresolved immediate expressions).
     mut start := 0;
     for i in input.len() {

@@ -28,6 +28,7 @@ check.
 | Scratch registers for temporaries, fields addressed from `self` (dev only) | 5 M `compress` calls of a 4-word SipRound state, round as a `&mut self` method | 980 M → 610 M (−38%) | 95 M (unchanged: LLVM) | 231 → 111 ms (median of 15 interleaved runs, loaded host) |
 | (control) the same round written out in one function with locals | `lib/hash`'s hand-inlined style | 535 M → 435 M (−19%) | 95 M | 105 → 84 ms (same) |
 | Division by a constant without `divq` (dev only) | 2 M digit sums (`n % 10`, `n / 10`) plus `i % 1000`, `bench/micro/const_div.grl` | 376 M → 493 M (more, cheaper instructions) | 297 M (unchanged: LLVM) | 74 → 37 ms / 22 ms |
+| Vectors in SSE registers (dev only) | `bench/simd_dot.grl`, `f32x4` dot of two 4,096-element slices, 2,000 rounds | 140.2 M → 44.0 M (−69%) | 14.6 M (unchanged: LLVM) | 1.39 → 0.39 ns per element / 0.16-0.39 |
 
 The idiomatic `checked_*` chain is now *cheaper* than the manual guard it was measured against in
 both profiles: the guard compares against a precomputed limit and then repeats the check `*` and `+`
@@ -127,6 +128,18 @@ the time. Every expansion was checked against Python's integer division on 2,600
 quotient/remainder pairs covering each form, the corpus case `const-divisor-multiply-high` pins the
 four forms and that no `divq` is left, and a divisor of 19 digits or more (rare) still divides.
 
+### Vectors in SSE registers in development builds (backlog 4)
+
+A vector was a frame record, and every `simd.` line loaded its operands from memory and stored its
+result there, with each operand's address parked in a slot and loaded into its fixed register first:
+about 50 instructions per four elements of the dot product, and the accumulator's round trip through
+memory on the loop's critical path. `vec_regs` now keeps a frame vector whose address only reaches
+whole-operand SIMD lines in an SSE register, and deletes the setups no line reads any more
+([simd.md, S5a](simd.md#as-built-s5a-native-vectors-in-sse-registers-x86-64)). The loop is two
+`movups`, `mulps` and `addps` plus the index arithmetic. mat4 goes from 72.8 to 28.4 ns per matrix
+and aos2soa from 11.3 to 6.5 ns per record; both are still well behind release, on their shuffles
+and their loads' bounds checks.
+
 ### What checked arithmetic costs in release builds (backlog 6)
 
 `--overflow=wrap` no longer exists, so the unchecked baseline is a measurement-only compiler (not
@@ -182,6 +195,6 @@ rewrite now runs at `-O0` for ThinLTO parts (no optimisation pass, but the summa
 | 1 | Named constants not folded in dev builds | Done (above) |
 | 2 | `checked_mul(10)?.checked_add(d)?` 2.5× a manual guard in dev, +18% release | Done (above): now below the guard in both |
 | 3 | 4-word record with a `&mut self` helper (SipRound) doubles dev instructions | Partly done (above): 1.83× → 1.40× the hand-inlined form in dev; equal in release |
-| 4 | Native SIMD dot product ~7× slower than release: vectors round-trip through memory | Open. A vector is a frame record and every `simd.*` line loads its operands from addresses parked in slots and stores its result through one (about 50 instructions per four elements in `bench/simd_dot.grl`'s loop); residency needs SIMD values the optimiser can keep in `%xmm` registers |
+| 4 | Native SIMD dot product ~7× slower than release: vectors round-trip through memory | Done (above) for x86-64: 1.39 → 0.39 ns per element against 0.16-0.39 in release; mat4 2.6× and aos2soa 1.7× faster. Next: the index arithmetic around the loads, shuffles in registers, AArch64 |
 | 5 | map/filter/fold chain over 64-element batches ~1.7× a loop | Diagnosed: with the ThinLTO fix 311 M vs 157 M (loop) and 165 M (one fold) in release, 958 M vs 312 M dev. Each pipeline boxes the closures the adapters' `fold`s capture by value (two `rt_flat_box`; `@no_alloc` refuses the chain). Capturing `&mut` references instead reaches 193 M with no allocation; it needs borrow-by-default captures and calls through a captured reference, which the places stream (P03–P05) is landing |
 | 6 | Checked-arithmetic cost in release on `bench/` | Measured (above): 0% on the numeric kernels; json +4.6%, strings +5.3%, hashmap +34.7%. Range facts for the hashmap probe loops next |

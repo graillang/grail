@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Faster SIMD in development builds:** on x86-64 a vector whose address only reaches SIMD operations stays in an SSE register instead of a frame slot, so `acc = acc + f32x4::load(x, i) * f32x4::load(y, i)` is `movups`, `mulps` and `addps` with `acc` in a register. `bench/simd_dot.grl` runs 3.6× faster (1.39 → 0.39 ns per element), the 4×4 matrix product 2.6×. [Details](docs/design/simd.md#as-built-s5a-native-vectors-in-sse-registers-x86-64).
+
 - **Claims and explicit bounds:** an effect claim no longer adds bounds to a callable parameter whose type states its own. `@no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64)` asks callers only for quiet cleanup, and the body is checked against what the type states.
 
 - **Faster development builds:** division and remainder by a constant (`n / 10`, `n % 1000`) compile to a multiply-high and shifts instead of `divq`; a digit-sum loop runs in half the time. [Numbers](docs/design/performance-1.0.md).

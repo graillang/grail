@@ -77,8 +77,9 @@ The lowerings:
 
 Packed SSE2/NEON for the native backend is S3.
 
-A `simd.` line is an unknown instruction to the text optimiser (`ir.grl`), as an `atom.` line is.
-Nothing is forwarded or moved across it.
+A `simd.` line is an unknown instruction to the text optimiser's general passes (`ir.grl`), as an
+`atom.` line is: nothing is forwarded or moved across it. One pass reads it, `vec_regs` (S5a below),
+which knows what each packed line reads and writes.
 
 **What it took to keep vectors in registers** (`tools/test-simd.mjs` pins the result):
 1. Assignment copies lanes into the variable's own storage (`simd.copy`). Rebinding to fresh words
@@ -240,7 +241,7 @@ forms in the test file, including high registers and immediates, are byte-identi
 
 The remaining gap is that every native vector op goes through memory: two `movups` loads and one
 store per operation, and the stream's vectors live in frame slots. Keeping vectors in xmm registers
-across ops is S5. The LLVM backend is unchanged.
+across ops is S5 (S5a below). The LLVM backend is unchanged.
 
 ## As built (S3b: native NEON on AArch64)
 
@@ -356,6 +357,63 @@ scalar `f32` arguments (`c_dot4s`). Both print the same total.
 | by value | 72.5 | 6.4 (14.8) |
 | eight scalars | 143.5 | 11.9 (16.8) |
 
+## As built (S5a: native vectors in SSE registers, x86-64)
+
+A frame vector lives in an SSE register for the whole function when the optimiser can see every use
+of its address (`optimize.grl` `vec_regs`, development builds):
+- **Its address goes only to whole-operand SIMD lines.** The address may be taken by `leaq`, copied
+  between registers and parked in slots that are not themselves address-taken. Every line that uses
+  it has a packed form that moves the operand with one 16-byte `movups` and nothing else
+  (`machine::simd_x86_access`, computed by expanding the line once). A forward analysis over the flow
+  graph tracks which frame addresses each register and slot may hold; any other use (arithmetic on
+  the address, a store into memory, a call argument, a scalar-lane line such as `lane`) lets the
+  vector escape. One that a SIMD line escaped through may reach 32 bytes from its address; one that
+  escaped any other way may be a record or array holding every vector above it, which then stay in
+  memory too.
+- **It is written before it is read** on every path (the frame clearing's zero is never observed),
+  and it is not live across a call that returns, which clobbers every SSE register.
+- **Registers:** %xmm6, %xmm7 and %xmm10..%xmm14, less any the body names (the f32 sequences' %xmm8
+  and %xmm9, %xmm15) and %xmm6/%xmm7 when a vector goes to C in an argument register. Vectors whose
+  live ranges overlap get different registers; a copy's two ends share one when they can, so
+  `acc = acc + x` is one `addps`. More live vectors than registers leaves the lightest in memory.
+  `xmm_choose` and `loop_consts` keep their float registers off the vectors'.
+
+The line then carries its registers, `simd.mul f32x4 @8,8,15,0` (per operand %rdi, %rsi, %rdx,
+%rcx: the register + 1, or 0 for memory), and `simd_x86_packed` moves between registers where it
+loaded and stored; a copy is one `movaps` or nothing, and a binary operation works in the
+destination's register (`mulps %xmm14,%xmm7`). The address setups no line reads any more are deleted
+with the slots they were parked in. The SIMD loop of `bench/simd_dot.grl` becomes
+
+```
+movups (%rsi),%xmm7       # f32x4::load(x, i)
+movups (%rsi),%xmm14      # f32x4::load(y, i)
+mulps %xmm14,%xmm7
+addps %xmm7,%xmm6         # acc, in %xmm6 for the whole loop
+```
+
+plus the index and bound arithmetic. Only x86-64 does this (the flag travels in `optimize::Shared`
+and the optimiser's memo key); AArch64 and RV64 keep their vectors in memory.
+
+**Measured** (x86-64, dev builds, best of 7 runs on a loaded host, instructions from callgrind):
+
+| benchmark | before | S5a | release (LLVM) |
+|---|---|---|---|
+| dot, ns per element | 1.39 | 0.39 | 0.16-0.39 |
+| dot, instructions (2,000 rounds) | 140.2 M | 44.0 M | 14.6 M |
+| mat4, ns per matrix | 72.8 | 28.4 | 4.4 |
+| aos2soa, ns per record | 11.3 | 6.5 | 0.51 |
+
+What is left in dot is the index and bound arithmetic around the loads; in aos2soa, the loads' bounds
+checks the native prover does not remove; in mat4, the shuffles, which still go through %xmm0 and
+%xmm1.
+
+**Tested.** The corpus case `simd-vectors-in-registers` runs loop-carried accumulators, a vector set
+on two branches, ten live vectors, masks, selects, integer, byte and double lanes, shuffles and
+conversions beside scalar floats, and vectors passed to a function, held in a record or array or live
+across a call. Old and new development builds and the release build print the same, and the pins fail
+on the compiler before (a stored vector result in `dot`). The SIMD corpus passes with the internal
+assembler checked against clang (`GRAIL_ASM_ORACLE=1`).
+
 ## Stages
 
 Each stage lands through the landing service.
@@ -367,5 +425,5 @@ Each stage lands through the landing service.
 - **S3 (built):** native packed SSE2 (S3a) and NEON (S3b) for `simd.` lines (the internal assemblers
   learn their encodings); RV64 stays scalar lanes.
 - **S4:** `extern "C"` vector ABI; `--cpu` levels and `target.features`; `mul_add`.
-- **S5:** native vector registers and register passing.
+- **S5:** native vector registers (S5a, x86-64, built) and register passing.
 - **S6:** `@target` with `cpu::has` dispatch.

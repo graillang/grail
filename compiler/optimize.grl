@@ -1,5 +1,6 @@
 module optimize;
 use fncache;
+use machine;
 use ir;
 use jobs;
 use xxhash;
@@ -2359,6 +2360,21 @@ fn emit_line<a, b>(o: &a mut ir::Body, s: &b [u8], i: u64) {
         leaf_expansion(&mut o.out, op, label, n, more, 0);
         return;
     }
+    if (op == 0) && (i < o.vnote.len()) && (o.vnote[i] != 0) {
+        // A SIMD line with operands in SSE registers (vec_regs): `@D,S1,S2,S3`, register + 1 or 0.
+        for x in o.le[i] - o.ls[i] {
+            o.out.push(s[o.ls[i] + x]);
+        }
+        app(&mut o.out, " @");
+        for j in 4 {
+            if j != 0 {
+                o.out.push(44);
+            }
+            out_number(&mut o, (o.vnote[i] >> (8 * j)) & 255);
+        }
+        o.out.push(10);
+        return;
+    }
     if o.chg[i] == 0 {
         for x in o.le[i] - o.ls[i] {
             o.out.push(s[o.ls[i] + x]);
@@ -2486,6 +2502,9 @@ fn body<a, b, c, d, e>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm::Facts, ix
 fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
     first := 0;
     last := o.op.len();
+    // Nothing of the previous body's vectors (vec_regs).
+    o.vxmm = 0;
+    o.vnote = u64[];
     ns := o.maxslot / 8 + 1;
     mut f := new_facts(ns);
     // Both words of a two-word value are opaque to the value passes: not promoted (bad), not
@@ -2612,6 +2631,7 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
         }
     }
     jump_stats(&mut o, last);
+    vec_regs(&mut o, s, &mut f, first, last);
     // Slices whose `data` and `len` can live in registers, and the accessors that read them.
     mut dslot := u64[];
     mut dwline := u64[];
@@ -3126,6 +3146,8 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
     dead_defs(&mut o, s, first, last);
     desc_regs(&mut o, s, last);
     dead_defs(&mut o, s, first, last);
+    // What the passes since left of SIMD lines' setups (an accessor's slice header, a bound's copy).
+    vr_cleanup(&mut o, s, &mut f, first, last, false);
     scratch_temps(&mut o, s, last, &keep);
     if fold_bases(&mut o, s, last) {
         dead_defs(&mut o, s, first, last);
@@ -3840,8 +3862,8 @@ fn xmm_choose<a, b, c>(o: &a ir::Body, s: &b [u8], f: &c mut F, ns: u64, prologu
     last := o.op.len();
     mut ok := u64[1; ns];
     mut fl := u64[0; ns];
-    // The SSE registers (bit per register number) the body already uses by name.
-    mut named := 0;
+    // The SSE registers (bit per register number) the body already uses by name, and its vectors'.
+    mut named := o.vxmm;
     for i in last {
         if (o.del[i] != 0) || (o.op[i] == 101) || (o.op[i] == 100) {
             continue;
@@ -4633,9 +4655,9 @@ fn loop_consts<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64, pre: &mut u64[],
         if !falls {
             continue;
         }
-        // Innermost, no call, entered only at the head; the SSE registers it names.
+        // Innermost, no call, entered only at the head; the SSE registers it names, and the body's vectors.
         mut ok := true;
-        mut named := 0;
+        mut named := o.vxmm;
         for x in end - t + 1 {
             y := t + x;
             if (y > t) && (min_jmp[y] < last) && ((min_jmp[y] < t) || (max_jmp[y] > end)) {
@@ -7968,6 +7990,702 @@ fn udiv_const_expansion<a>(o: &a mut ir::Body, i: u64) {
         app(&mut o.out, ",%rcx\n");
     }
 }
+// ---- Vectors in SSE registers (x86-64) -----------------------------------------------------------
+// A `simd.` line names its operands by address (%rdi the destination, %rsi, %rdx and %rcx the
+// operands; machine.grl "SIMD"), and the front end gives every vector value a 16-byte frame record
+// whose address it parks in a slot, so each line loads its operands from memory and stores its result
+// there: a loop's accumulator goes through memory every iteration. vec_regs keeps a frame vector in
+// an SSE register instead when its address is only taken by `leaq`, copied through registers and
+// slots and handed to lines whose packed form moves the operand whole (machine::simd_x86_access), and
+// when every path writes it before reading it. The lines then carry the registers (`@D,S1,S2,S3`,
+// each register + 1 or 0 for memory; emit_line) and machine.grl moves between registers where it
+// loaded and stored. A call that returns clobbers every SSE register, so a vector live across one
+// stays in memory. Registers: %xmm6, %xmm7 and %xmm10..%xmm14 the body does not name, by
+// interference of live ranges, a copy's two ends sharing one when they can. Last, the address and zero
+// setups no line reads any more are deleted (the slots they were parked in go with dead_stores).
+const VR_OTHER: u64 = 9223372036854775808;
+const VR_CANDS: u64 = 9223372036854775807;
+// %rdi, %rsi, %rdx, %rcx: the address register of a SIMD line's operand j = 0..3.
+fn vr_reg(j: u64) -> u64 {
+    if j == 0 {
+        return 7;
+    }
+    if j == 1 {
+        return 6;
+    }
+    if j == 2 {
+        return 2;
+    }
+    1
+}
+// Whether the frame slot at -v(%rbp) is one whose address is taken (F.bad), by either word key.
+fn vr_bad(f: &F, v: u64) -> bool {
+    a := v / 8;
+    b := (v + 7) / 8;
+    ((a < f.bad.len()) && (f.bad[a] != 0)) || ((b < f.bad.len()) && (f.bad[b] != 0))
+}
+fn vr_single(m: u64) -> bool {
+    (m != 0) && ((m & (m - 1)) == 0)
+}
+fn vr_index(m: u64) -> u64 {
+    mut k := 0;
+    while ((m >> k) & 1) == 0 {
+        k += 1;
+    }
+    k
+}
+// The registers a SIMD line reads (access mask `a`, register operands `note`): the address registers
+// of its operands in memory and %rax when it takes a scalar; all five fixed registers for a line
+// without a packed form.
+fn vr_reads(a: u64, note: u64) -> u64 {
+    m := a & 1023;
+    if m == 0 {
+        return 199;
+    }
+    mut r := 0;
+    for j in 4 {
+        if ((((m >> j) | (m >> (4 + j))) & 1) != 0) && (((note >> (8 * j)) & 255) == 0) {
+            r = r | (1 << vr_reg(j));
+        }
+    }
+    if ((m >> 8) & 1) != 0 {
+        r = r | 1;
+    }
+    r
+}
+// The candidates (bit per frame vector in `offs`) whose 16 bytes the frame slot at -v(%rbp) overlaps.
+fn vr_overlap(offs: &u64[], v: u64) -> u64 {
+    mut m := 0;
+    for c in offs.len() {
+        n := offs[c];
+        if (v + 16 > n) && (v < n + 8) {
+            m = m | (1 << c);
+        }
+    }
+    m
+}
+// The registers line i certainly writes: a move, `leaq` or arithmetic into a register, `mulq`/`divq`,
+// a call's clobbers. Liveness may count only these as ending a register's value.
+fn vr_kills<a, b>(o: &a ir::Body, s: &b [u8], i: u64) -> u64 {
+    op := o.op[i];
+    if (o.k1[i] == 1) && (o.v1[i] < 16) && ((op == 1) || (op == 2) || (op == 3) || (op == 28) || ir::arith(op)) {
+        return 1 << o.v1[i];
+    }
+    if (op == 12) || (op == 13) {
+        return 5;
+    }
+    if (op == 15) && !never_returns(&o, s, i) {
+        return ir::caller_saved();
+    }
+    0
+}
+// The line after i that execution falls through to (`nx`) and a jump's target (`tg`), `last` for
+// none. False when a jump leaves the body or its target is unknown.
+fn vr_flow<a, b>(o: &a ir::Body, s: &b [u8], last: u64, nx: &mut u64[], tg: &mut u64[]) -> bool {
+    mut next := last;
+    mut i := last;
+    while 0 < i {
+        i -= 1;
+        if o.del[i] != 0 {
+            continue;
+        }
+        op := o.op[i];
+        mut fall := next;
+        if ir::is_jump(op) {
+            t := jump_target(&o, i);
+            if t >= last {
+                return false;
+            }
+            tg[i] = t;
+            if op == 16 {
+                fall = last;
+            }
+        }
+        if (op == 30) || ((op == 15) && never_returns(&o, s, i)) {
+            fall = last;
+        }
+        nx[i] = fall;
+        next = i;
+    }
+    true
+}
+fn vec_regs<a, b>(o: &a mut ir::Body, s: &b [u8], f: &mut F, first: u64, last: u64) {
+    if (o.vregs == 0) || (last == 0) {
+        return;
+    }
+    mut acc := u64[0; last];
+    mut any := false;
+    // A call that returns, or a runtime helper that calls, clobbers the SSE registers: no vector live
+    // across one is kept in a register.
+    mut calls := u64[];
+    for i in last {
+        if o.del[i] != 0 {
+            continue;
+        }
+        op := o.op[i];
+        if (op == 0) && ir::at(s, o.ms[i], "simd.") {
+            acc[i] = 32768 | machine::simd_x86_access(s[o.ms[i]..o.le[i]]);
+            any = true;
+        }
+        if ((op == 15) && !never_returns(&o, s, i)) || (op == 45) || (op == 46) || (op == 56) || (op == 57) {
+            calls.push(i);
+        }
+    }
+    if !any {
+        return;
+    }
+    mut nx := u64[last; last];
+    mut tg := u64[last; last];
+    if !vr_flow(&o, s, last, &mut nx, &mut tg) {
+        return;
+    }
+    // The candidates: every frame address a `leaq` takes.
+    mut offs := u64[];
+    mut lc := u64[0; last];
+    for i in last {
+        if (o.del[i] == 0) && (o.op[i] == 3) && (o.k0[i] == 2) && (o.k1[i] == 1) && (o.v1[i] < 16) {
+            mut c := offs.len();
+            for k in offs.len() {
+                if offs[k] == o.v0[i] {
+                    c = k;
+                }
+            }
+            if c == offs.len() {
+                if c == 63 {
+                    return;
+                }
+                offs.push(o.v0[i]);
+            }
+            lc[i] = c + 1;
+        }
+    }
+    if offs.len() == 0 {
+        return;
+    }
+    // Where the candidates' addresses may be, forward over the flow graph: per register at each line's
+    // entry, and per slot (by its word, (v + 7) / 8) anywhere. A use of an address other than a copy,
+    // a parked store or a whole-operand access of a SIMD line lets the vector escape.
+    mut ns := 1;
+    for i in last {
+        if o.k0[i] == 2 {
+            if ns < (o.v0[i] + 7) / 8 + 1 {
+                ns = (o.v0[i] + 7) / 8 + 1;
+            }
+        }
+        if o.k1[i] == 2 {
+            if ns < (o.v1[i] + 7) / 8 + 1 {
+                ns = (o.v1[i] + 7) / 8 + 1;
+            }
+        }
+    }
+    mut slotv := u64[0; ns];
+    mut rin := u64[0; last * 16];
+    mut seen := u64[0; last];
+    mut entry := last;
+    for i in last {
+        if (entry == last) && (o.del[i] == 0) {
+            entry = i;
+        }
+    }
+    if entry == last {
+        return;
+    }
+    seen[entry] = 1;
+    for r in 16 {
+        rin[entry * 16 + r] = VR_OTHER;
+    }
+    // Escapes: through code that may touch any of the frame around the address (`esc`), or through a
+    // SIMD line that moves at most 32 bytes from it (`escs`).
+    mut esc: u64 = 0;
+    mut escs: u64 = 0;
+    mut direct: u64 = 0;
+    mut um := u64[0; last * 4];
+    // Stores of zero into a candidate (the frame clearing): harmless while the vector is not live.
+    mut zline := u64[];
+    mut zcand := u64[];
+    mut st := u64[0; 16];
+    mut sweeps := 0;
+    mut changed := true;
+    while changed {
+        changed = false;
+        sweeps += 1;
+        if sweeps > 64 {
+            return;
+        }
+        for i in last {
+            if (o.del[i] != 0) || (seen[i] == 0) {
+                continue;
+            }
+            for r in 16 {
+                st[r] = rin[i * 16 + r];
+            }
+            op := o.op[i];
+            if acc[i] != 0 {
+                m := acc[i] & 1023;
+                if m == 0 {
+                    escs = escs | ((st[0] | st[1] | st[2] | st[6] | st[7]) & VR_CANDS);
+                } else {
+                    for j in 4 {
+                        if (((m >> j) | (m >> (4 + j))) & 1) != 0 {
+                            um[i * 4 + j] = um[i * 4 + j] | st[vr_reg(j)];
+                        }
+                    }
+                    if ((m >> 8) & 1) != 0 {
+                        esc = esc | (st[0] & VR_CANDS);
+                    }
+                }
+                st[0] = st[0] | VR_OTHER;
+                st[1] = st[1] | VR_OTHER;
+                st[2] = st[2] | VR_OTHER;
+            } else if lc[i] != 0 {
+                st[o.v1[i]] = 1 << (lc[i] - 1);
+                direct = direct | (vr_overlap(&offs, o.v0[i]) & (VR_CANDS ^ (1 << (lc[i] - 1))));
+            } else if (op == 1) && (o.k0[i] == 1) && (o.k1[i] == 1) && (o.v0[i] < 16) && (o.v1[i] < 16) {
+                st[o.v1[i]] = st[o.v0[i]];
+            } else if (op == 1) && (o.k0[i] == 1) && (o.k1[i] == 2) && (o.v0[i] < 16) {
+                v := o.v1[i];
+                n := (v + 7) / 8;
+                val := st[o.v0[i]];
+                over := vr_overlap(&offs, v);
+                direct = direct | over;
+                if ((val & VR_CANDS) != 0) && (vr_bad(&f, v) || (over != 0)) {
+                    esc = esc | (val & VR_CANDS);
+                }
+                if (slotv[n] | val) != slotv[n] {
+                    slotv[n] = slotv[n] | val;
+                    changed = true;
+                }
+            } else if (op == 1) && (o.k0[i] == 2) && (o.k1[i] == 1) && (o.v1[i] < 16) {
+                v := o.v0[i];
+                n := (v + 7) / 8;
+                direct = direct | vr_overlap(&offs, v);
+                mut val := slotv[n];
+                if vr_bad(&f, v) {
+                    val = val | VR_OTHER;
+                }
+                st[o.v1[i]] = val;
+            } else if (op == 1) && (o.k0[i] == 3) && (o.k1[i] == 2) {
+                v := o.v1[i];
+                n := (v + 7) / 8;
+                over := vr_overlap(&offs, v);
+                if over != 0 {
+                    if is_zero_imm(s, o.s0[i], o.e0[i]) {
+                        for c in offs.len() {
+                            if ((over >> c) & 1) != 0 {
+                                zline.push(i);
+                                zcand.push(c);
+                            }
+                        }
+                    } else {
+                        direct = direct | over;
+                    }
+                }
+                if (slotv[n] | VR_OTHER) != slotv[n] {
+                    slotv[n] = slotv[n] | VR_OTHER;
+                    changed = true;
+                }
+            } else if ((op == 1) || (op == 2)) && (o.k0[i] == 3) && (o.k1[i] == 1) && (o.v1[i] < 16) {
+                st[o.v1[i]] = VR_OTHER;
+            } else if (op != 100) && (op != 101) {
+                mut rd := ir::all_regs();
+                if op != 0 {
+                    rd = ir::reads(&o, i);
+                }
+                if !((op == 15) && never_returns(&o, s, i)) {
+                    for r in 16 {
+                        if ((rd >> r) & 1) != 0 {
+                            esc = esc | (st[r] & VR_CANDS);
+                        }
+                    }
+                }
+                for j in 2 {
+                    mut k := o.k0[i];
+                    mut v := o.v0[i];
+                    if j != 0 {
+                        k = o.k1[i];
+                        v = o.v1[i];
+                    }
+                    if k == 2 {
+                        n := (v + 7) / 8;
+                        direct = direct | vr_overlap(&offs, v);
+                        esc = esc | (slotv[n] & VR_CANDS);
+                        if ((j != 0) || (op == 0)) && ((slotv[n] | VR_OTHER) != slotv[n]) {
+                            slotv[n] = slotv[n] | VR_OTHER;
+                            changed = true;
+                        }
+                    }
+                }
+                mut wr := ir::all_regs();
+                if op != 0 {
+                    wr = ir::writes(&o, i);
+                }
+                kills := vr_kills(&o, s, i);
+                for r in 16 {
+                    if ((kills >> r) & 1) != 0 {
+                        st[r] = VR_OTHER;
+                    } else if ((wr >> r) & 1) != 0 {
+                        st[r] = st[r] | VR_OTHER;
+                    }
+                }
+            }
+            for e in 2 {
+                mut t := nx[i];
+                if e != 0 {
+                    t = tg[i];
+                }
+                if t >= last {
+                    continue;
+                }
+                if seen[t] == 0 {
+                    seen[t] = 1;
+                    changed = true;
+                }
+                for r in 16 {
+                    was := rin[t * 16 + r];
+                    if (was | st[r]) != was {
+                        rin[t * 16 + r] = was | st[r];
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    // Each operand of a SIMD line names one candidate or none; an operand that may be one of several,
+    // or a candidate or something else, lets them escape.
+    mut used: u64 = 0;
+    for i in last {
+        if acc[i] == 0 {
+            continue;
+        }
+        for j in 4 {
+            u := um[i * 4 + j];
+            if (u & VR_CANDS) != 0 {
+                if vr_single(u & VR_CANDS) && ((u & VR_OTHER) == 0) {
+                    used = used | u;
+                } else {
+                    escs = escs | (u & VR_CANDS);
+                }
+            }
+        }
+    }
+    // Two candidates closer than a vector apart overlap; one a SIMD line escaped through may reach
+    // 32 bytes up from it, and one that escaped otherwise may be a record or array holding every vector
+    // above it.
+    mut elig := used & (VR_CANDS ^ (esc | escs | direct));
+    for c in offs.len() {
+        for k in offs.len() {
+            if (k != c) && (offs[k] < offs[c] + 16) && (offs[c] < offs[k] + 16) {
+                elig = elig & (VR_CANDS ^ (1 << c));
+            }
+            if (((escs >> k) & 1) != 0) && (k != c) && (offs[k] < offs[c] + 32) && (offs[c] < offs[k] + 16) {
+                elig = elig & (VR_CANDS ^ (1 << c));
+            }
+            if (((esc >> k) & 1) != 0) && (offs[k] > offs[c]) {
+                elig = elig & (VR_CANDS ^ (1 << c));
+            }
+        }
+    }
+    if elig == 0 {
+        vr_cleanup(&mut o, s, &mut f, first, last, true);
+        return;
+    }
+    // Liveness of the eligible vectors, backward: a load operand reads one, a store operand writes it
+    // whole.
+    mut vuse := u64[0; last];
+    mut vdef := u64[0; last];
+    for i in last {
+        if acc[i] == 0 {
+            continue;
+        }
+        m := acc[i] & 1023;
+        for j in 4 {
+            u := um[i * 4 + j] & elig;
+            if u != 0 {
+                if ((m >> j) & 1) != 0 {
+                    vuse[i] = vuse[i] | u;
+                }
+                if ((m >> (4 + j)) & 1) != 0 {
+                    vdef[i] = vdef[i] | u;
+                }
+            }
+        }
+    }
+    mut vin := u64[0; last];
+    mut vout := u64[0; last];
+    changed = true;
+    sweeps = 0;
+    while changed {
+        changed = false;
+        sweeps += 1;
+        if sweeps > 64 {
+            return;
+        }
+        mut i := last;
+        while 0 < i {
+            i -= 1;
+            if o.del[i] != 0 {
+                continue;
+            }
+            mut out := 0;
+            if nx[i] < last {
+                out = out | vin[nx[i]];
+            }
+            if tg[i] < last {
+                out = out | vin[tg[i]];
+            }
+            inn := (out & (VR_CANDS ^ vdef[i])) | vuse[i];
+            if (inn != vin[i]) || (out != vout[i]) {
+                vin[i] = inn;
+                vout[i] = out;
+                changed = true;
+            }
+        }
+    }
+    // Read before written on some path, or cleared while live: kept in memory.
+    elig = elig & (VR_CANDS ^ vin[entry]);
+    for z in zline.len() {
+        if ((vout[zline[z]] >> zcand[z]) & 1) != 0 {
+            elig = elig & (VR_CANDS ^ (1 << zcand[z]));
+        }
+    }
+    for c in calls.len() {
+        elig = elig & (VR_CANDS ^ vout[calls[c]]);
+    }
+    // Interference, weights (16 per enclosing loop, up to four) and copy partners.
+    mut intf := u64[0; offs.len()];
+    mut depth := u64[0; last];
+    for i in last {
+        if (tg[i] < last) && (tg[i] <= i) {
+            for k in i - tg[i] + 1 {
+                depth[tg[i] + k] += 1;
+            }
+        }
+    }
+    mut weight := u64[0; offs.len()];
+    mut partner := u64[0; offs.len()];
+    for i in last {
+        if acc[i] == 0 {
+            continue;
+        }
+        d := vdef[i] & elig;
+        if d != 0 {
+            c := vr_index(d);
+            others := vout[i] & elig & (VR_CANDS ^ d);
+            intf[c] = intf[c] | others;
+            for k in offs.len() {
+                if ((others >> k) & 1) != 0 {
+                    intf[k] = intf[k] | d;
+                }
+            }
+            u := vuse[i] & elig;
+            if vr_single(u) && ir::at(s, o.ms[i], "simd.copy ") {
+                partner[c] = vr_index(u) + 1;
+                partner[vr_index(u)] = c + 1;
+            }
+        }
+        mut w := 1;
+        mut lv := depth[i];
+        if 4 < lv {
+            lv = 4;
+        }
+        while 0 < lv {
+            w = w * 16;
+            lv -= 1;
+        }
+        for k in offs.len() {
+            if ((((vuse[i] | vdef[i]) & elig) >> k) & 1) != 0 {
+                weight[k] += w;
+            }
+        }
+    }
+    // The registers: %xmm6, %xmm7, %xmm14..%xmm10, less the ones the body names, and %xmm6 and %xmm7
+    // when a vector goes to a C function in an argument register (`simd.cvarg`, %xmm0..%xmm7).
+    pool := u64[6, 7, 14, 13, 12, 11, 10];
+    mut named := 0;
+    for i in last {
+        if (o.del[i] == 0) && (o.op[i] != 101) && (o.op[i] != 100) {
+            for r in 16 {
+                if names_xmm(s, o.ls[i], o.le[i], r) {
+                    named = named | (1 << r);
+                }
+            }
+            if (o.op[i] == 0) && ir::at(s, o.ms[i], "simd.cvarg") {
+                named = named | 192;
+            }
+        }
+    }
+    mut colour := u64[0; offs.len()];
+    mut done: u64 = 0;
+    mut resident: u64 = 0;
+    loop {
+        mut best := offs.len();
+        mut bw := 0;
+        for k in offs.len() {
+            if (((elig & (VR_CANDS ^ done)) >> k) & 1) != 0 {
+                if (best == offs.len()) || (weight[k] > bw) {
+                    best = k;
+                    bw = weight[k];
+                }
+            }
+        }
+        if best == offs.len() {
+            break;
+        }
+        done = done | (1 << best);
+        mut forbid := named;
+        for k in offs.len() {
+            if (((intf[best] & resident) >> k) & 1) != 0 {
+                forbid = forbid | (1 << (colour[k] - 1));
+            }
+        }
+        mut pick := 0;
+        if partner[best] != 0 {
+            p := partner[best] - 1;
+            if (((resident >> p) & 1) != 0) && (((forbid >> (colour[p] - 1)) & 1) == 0) {
+                pick = colour[p];
+            }
+        }
+        if pick == 0 {
+            for x in pool.len() {
+                if (pick == 0) && (((forbid >> pool[x]) & 1) == 0) {
+                    pick = pool[x] + 1;
+                }
+            }
+        }
+        if pick != 0 {
+            colour[best] = pick;
+            resident = resident | (1 << best);
+            o.vxmm = o.vxmm | (1 << (pick - 1));
+        }
+    }
+    if resident != 0 {
+        o.vnote = u64[0; last];
+        for i in last {
+            if acc[i] == 0 {
+                continue;
+            }
+            mut note := 0;
+            for j in 4 {
+                u := um[i * 4 + j] & resident;
+                if u != 0 {
+                    note = note | (colour[vr_index(u)] << (8 * j));
+                }
+            }
+            o.vnote[i] = note;
+        }
+        bump(&mut o);
+    }
+    vr_cleanup(&mut o, s, &mut f, first, last, true);
+}
+// The setups of SIMD lines that nothing reads: a register move, constant or `leaq` whose register
+// is dead under the lines' exact reads (vr_reads), until none is left; dead_stores takes the slots an
+// address was parked in once no line loads it back.
+fn vr_cleanup<a, b>(o: &a mut ir::Body, s: &b [u8], f: &mut F, first: u64, last: u64, stores: bool) {
+    if o.vregs == 0 {
+        return;
+    }
+    mut acc := u64[0; last];
+    mut any := false;
+    for i in last {
+        if (o.del[i] == 0) && (o.op[i] == 0) && ir::at(s, o.ms[i], "simd.") {
+            acc[i] = 32768 | machine::simd_x86_access(s[o.ms[i]..o.le[i]]);
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    mut rd := u64[0; last];
+    mut kl := u64[0; last];
+    at_ret := ir::all_regs() ^ (ir::caller_saved() & (ir::all_regs() ^ ir::result_live(&o)));
+    for round in 8 {
+        // The flow between the lines left: a deleted line is no step of it.
+        mut nx := u64[last; last];
+        mut tg := u64[last; last];
+        if !vr_flow(&o, s, last, &mut nx, &mut tg) {
+            return;
+        }
+        for i in last {
+            if o.del[i] != 0 {
+                continue;
+            }
+            op := o.op[i];
+            if acc[i] != 0 {
+                mut note := 0;
+                if i < o.vnote.len() {
+                    note = o.vnote[i];
+                }
+                rd[i] = vr_reads(acc[i], note);
+                kl[i] = 0;
+            } else if (op == 0) {
+                rd[i] = ir::all_regs();
+                kl[i] = 0;
+            } else if op == 30 {
+                rd[i] = at_ret;
+                kl[i] = 0;
+            } else if (op == 100) || (op == 101) {
+                rd[i] = 0;
+                kl[i] = 0;
+            } else {
+                rd[i] = ir::reads(&o, i);
+                kl[i] = vr_kills(&o, s, i);
+            }
+        }
+        mut lin := u64[0; last];
+        mut lout := u64[0; last];
+        mut changed := true;
+        mut sweeps := 0;
+        while changed {
+            changed = false;
+            sweeps += 1;
+            if sweeps > 64 {
+                return;
+            }
+            mut i := last;
+            while 0 < i {
+                i -= 1;
+                if o.del[i] != 0 {
+                    continue;
+                }
+                mut out := 0;
+                if nx[i] < last {
+                    out = out | lin[nx[i]];
+                }
+                if tg[i] < last {
+                    out = out | lin[tg[i]];
+                }
+                inn := (out & (ir::all_regs() ^ kl[i])) | rd[i];
+                if (inn != lin[i]) || (out != lout[i]) {
+                    lin[i] = inn;
+                    lout[i] = out;
+                    changed = true;
+                }
+            }
+        }
+        mut removed := false;
+        for i in last {
+            if (o.del[i] != 0) || (o.tr[i] != 0) || (o.k1[i] != 1) {
+                continue;
+            }
+            op := o.op[i];
+            r := o.v1[i];
+            if (r == 4) || (r == 5) || (15 < r) {
+                continue;
+            }
+            pure := ((op == 1) && ((o.k0[i] == 1) || (o.k0[i] == 2) || (o.k0[i] == 3))) || ((op == 2) && (o.k0[i] == 3)) || ((op == 3) && (o.k0[i] == 2));
+            if pure && (((lout[i] >> r) & 1) == 0) {
+                kill(&mut o, i);
+                removed = true;
+            }
+        }
+        if !removed {
+            return;
+        }
+        if stores {
+            dead_stores(&mut o, &mut f, first, last);
+        }
+    }
+}
 fn all_regs_mask() -> u64 {
     return 65535;
 }
@@ -8923,6 +9641,7 @@ fn targeted_rounds<a, b, c, x, h>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm
                     sub.inl_head = u64[0; 4096];
                     sub.memo_dir = o.memo_dir.copy();
                     sub.memo_id = o.memo_id.copy();
+                    sub.vregs = o.vregs;
                     mut d_ir := u8[];
                     mut d_syms := u8[][];
                     mut d_counts := u64[];
@@ -9068,6 +9787,7 @@ fn targeted_rounds<a, b, c, x, h>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm
                     sub.inl_head = u64[0; 4096];
                     sub.memo_dir = o.memo_dir.copy();
                     sub.memo_id = o.memo_id.copy();
+                    sub.vregs = o.vregs;
                     mut d_ir := u8[];
                     mut d_syms := u8[][];
                     mut d_counts := u64[];
@@ -9132,6 +9852,7 @@ fn targeted_rounds<a, b, c, x, h>(o: &a mut ir::Body, s: &b [u8], facts: &c llvm
             sub.inl_head = u64[0; 4096];
             sub.memo_dir = o.memo_dir.copy();
             sub.memo_id = o.memo_id.copy();
+            sub.vregs = o.vregs;
             mut d_ir := u8[];
             mut d_syms := u8[][];
             mut d_counts := u64[];
@@ -10145,10 +10866,12 @@ pub struct Shared {
     // In: the bodies a run of another module reads. Out: the runtime bodies a run that emitted them
     // exports.
     pub names: u8[][],
-    pub bodies: u8[][]
+    pub bodies: u8[][],
+    // In: 1 when the target is x86-64, whose SIMD lines may keep vectors in SSE registers (vec_regs).
+    pub vregs: u64
 }
 pub fn new_shared() -> Shared {
-    return Shared { names: u8[][], bodies: u8[][] };
+    return Shared { names: u8[][], bodies: u8[][], vregs: 0 };
 }
 fn crossing_unit<a>(unit: &a [u8]) -> bool {
     return ir::same_range(unit, 0, unit.len(), "runtime") && (unit.len() == 7);
@@ -10516,6 +11239,7 @@ pub fn optimize_parts<b, c, d, e, m, q, r, t>(s: &b [u8], split: u64, marks: &mu
     o.memo_dir = memo_dir.copy();
     o.known = known_checked(s, known);
     o.memo_id = memo_id.copy();
+    o.vregs = shared.vregs;
     // A stream of any size is cut where one function ends and the next begins, and the pieces are
     // optimised by forked copies of this process: every body's work depends only on its own lines
     // and on where it stands in its unit (ir::function_begin), so the pieces put back in order are
@@ -10903,6 +11627,7 @@ fn one_body<a, b, c, e, x, y>(o: &a mut ir::Body, s: &b [u8], from: u64, to: u64
         put_word(&mut meta, o.uniq);
         put_word(&mut meta, ir::facts_digest(ix, facts, o.name));
         put_word(&mut meta, want_ir);
+        put_word(&mut meta, o.vregs);
         // A body the front end applied from its unit store is keyed by that unit's key instead of its
         // lines: its text is a function of the key, and hashing 100 MB of text that did not change
         // was most of what a rebuild after an edit spent here. The compiler's own identity is in
@@ -11091,6 +11816,7 @@ fn run_forked<a, b, c, e, x, g, h>(o: &a mut ir::Body, s: &b [u8], cuts: &g Cut[
             w.memo_dir = o.memo_dir.copy();
             w.known = ir::Known { open: o.known.open.copy(), end: o.known.end.copy(), key: copy_texts(&o.known.key) };
             w.memo_id = o.memo_id.copy();
+            w.vregs = o.vregs;
             mut wmarks := u64[];
             mut wnames := u8[][];
             mut wir := u8[];
