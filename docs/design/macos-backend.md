@@ -93,7 +93,7 @@ symbol. It decodes the runtime's stable operation numbers into libSystem calls a
 | mkdirat, unlinkat | `mkdir`, `rmdir`/`unlink` | `AT_REMOVEDIR` selects `rmdir` |
 | ppoll | `poll` | `NULL` timeout maps to `-1` (infinite) |
 | pipe2, getdents64, sched_getaffinity | `pipe`, `getdirentries64`, `sysconf` | directory records and the cpu-set mask are rewritten in the Linux shapes the runtime parses |
-| threads (`clone`) | — | reported as `ENOSYS`; see limits |
+| threads | `pthread_create`, `pthread_join`, `pthread_detach` | pthread-key worker records, guarded dedicated stacks |
 
 ## Linking
 
@@ -170,9 +170,9 @@ not that the binary is trusted, notarized, or runnable on this host.
   needs the ELF/AArch64/RV64 runs plus QEMU) and a real `libSystem`/framework link.
 - Real macOS verification of `_exit`, `poll`, `getdirentries64`, `mremap` emulation and the
   `errno` translation; the code paths mirror the documented Darwin ABI but are unexecuted.
-- Threads, `mutex<T>`, `parallel_map` and the readiness reactor: Darwin needs `pthread_create`
-  with a per-thread self pointer (macOS exposes no writable thread-pointer register) and
-  `kqueue`/`poll` instead of `epoll`/`eventfd`/`timerfd`/`futex`. Those operations currently
-  return `ENOSYS`, so the async runtime and worker pools fail cleanly instead of misbehaving.
+- Verify startup, contention, guard faults, cancellation, TLS and joins on hardware.
+  Scheduler and reactor pthreads are detached. Dedicated threads signal completion,
+  then the joining thread (or detached-thread reaper) waits for `pthread_join` before
+  freeing the record. Pinned affinity and requested priorities are refused on macOS.
 - Sockets are not mapped (Darwin `sockaddr_in` carries `sin_len`, and `SOCK_CLOEXEC` is not a
   socket-type flag), so `host::tcp_*` returns `ENOSYS`.

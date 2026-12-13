@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Darwin threads:** scheduler workers and dedicated threads now use pthreads, with per-thread Grail state and guarded task and thread stacks.
+
 - **macOS links:** `grail build` requires a macOS SDK (`GRAIL_SDK` or `SDKROOT`) and no longer invents providers for unresolved symbols.
 
 ## [0.6.0] (2026-12-13)

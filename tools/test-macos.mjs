@@ -56,7 +56,8 @@ const libSystem = new Set([
   '_sigaltstack',
   '_signal',
   '_stat',
-  '_symlink',
+  '_symlink', '_abort', '_pthread_create', '_pthread_join', '_pthread_detach', '_pthread_setname_np',
+  '_pthread_key_create', '_pthread_getspecific', '_pthread_setspecific',
 ]);
 // Inspection only. Exports are independent of the object under test.
 const sdk = join(work, 'inspection-only');
@@ -131,6 +132,9 @@ for (const target of machoTargets) {
     lacks(symbols, /(^|\s)rt_state$/m, `${label}: unprefixed rt_state symbol`);
     const undefinedSymbols = tool('llvm-nm', ['-u', object]).split('\n').map(line => line.trim()).filter(Boolean);
     check(undefinedSymbols.length > 0, `${label}: expected libSystem imports`);
+    for (const name of ['pthread_create', 'pthread_join', 'pthread_detach', 'pthread_getspecific', 'pthread_setspecific']) {
+      check(undefinedSymbols.includes(`_${name}`), `${label}: missing worker import ${name}`);
+    }
     for (const symbol of undefinedSymbols) {
       check(libSystem.has(symbol), `${label}: unexpected undefined symbol ${symbol}`);
     }

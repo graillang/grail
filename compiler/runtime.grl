@@ -4942,16 +4942,17 @@ fn rt_thread_start(entry: u64, arg: u64, handle: u64) -> u64 {
         // and its first foreign call would run libc on another thread's.
         rt_thread_no_libc_threads();
     }
-    mut size := 8388608;
-    if bridge != 0 {
-        size = 4096;
+    clone_stack := (bridge == 0) && (rt_os_clone_stack() != 0);
+    mut size := 4096;
+    if clone_stack {
+        size = 8388608;
     }
     region := raw_map(size);
     if rt_error(region) {
         rt_abort();
     }
-    if bridge == 0 {
-        if rt_error(rt_syscall(10, region, 4096, 0)) {
+    if clone_stack {
+        if rt_error(rt_syscall(10, region, rt_os_stack_guard(), 0)) {
             rt_abort();
         } // guard page below the stack
     }
@@ -5039,8 +5040,7 @@ fn rt_thread_main(record: u64) -> u64 {
 //   128 affinity words in use (0: unpinned)   136 the joiners' queue (rt_q_*)   144 completed   152 priority (0 normal, 1 background,
 //   2 high, 3 + p realtime p)   160..192 failure   200..239 site scratch
 //   256..383 affinity mask, 16 words   384..399 name, NUL-terminated (15 bytes shown by Linux)
-// A refusal is attribute * 65536 + errno: attribute 1 stack, 2 affinity, 3 priority, 4 no threads
-// on this platform.
+// A refusal is attribute * 65536 + errno: attribute 1 stack, 2 affinity, 3 priority.
 fn rt_uthread_new(f: u64, box: u64) -> u64 {
     rec := rt_alloc(408);
     raw_store(rec + 40, f);
@@ -5059,11 +5059,6 @@ fn rt_uthread_drop_closure(rec: u64) -> u64 {
     return 0;
 }
 fn f_host_thread_start(rec: u64) -> u64 {
-    if rt_os_threads() == 0 {
-        rt_uthread_drop_closure(rec);
-        rt_free(rec);
-        return 4 * 65536 + 38;
-    }
     raw_store(rec + 24, rt_thread_spawn(rt_uthread_main, rec));
     while raw_atomic_load(rec + 112) == 0 {
         rt_syscall_low(202, rec + 112, 128, 0);
@@ -5105,7 +5100,8 @@ fn rt_uthread_main(rec: u64) -> u64 {
         return rt_uthread_refuse(rec, 65536 + 12);
     }
     // Whole pages, and one more below them for the guard.
-    size = (rt_div(size + 4095, 4096) + 1) * 4096;
+    page := rt_os_stack_guard();
+    size = (rt_div(size + page - 1, page) + 1) * page;
     if rt_os_body_new(rec, size) != 0 {
         return rt_uthread_refuse(rec, 65536 + 12);
     }
@@ -5403,6 +5399,7 @@ fn rt_thread_join(handle: u64) -> u64 {
         }
         rt_syscall_low(202, handle, 0, tid);
     }
+    rt_os_thread_join(handle);
     if rt_error(rt_syscall_low(11, raw_load(handle + 8), raw_load(handle + 16), 0)) {
         rt_abort();
     }
@@ -5447,6 +5444,7 @@ fn rt_thread_join(handle: u64) -> u64 {
 //   2048..2672   sampling profiler block      rt_prof_words              --
 //   2688         detached thread handles      rt_reap_word               threads
 //   2696         live OS threads              rt_live_threads_word       threads
+//   2704         Darwin pthread key           rt_darwin_set              darwin
 //   3200         jobs block (ring, records)   rt_state_jobs              one-scheduler
 //   3216         glibc thread bridge          rt_state_host_thread       ffi-threads
 //   3224         compile-time probe mode      os-linux: rt_comptime_on   comptime-c3

@@ -409,9 +409,6 @@ pub fn rt_call(n: u64, a: u64, b: u64, c: u64) -> u64 {
         // the caller asked for exactly one waiter. __ulock_wait/__ulock_wake are libSystem entry
         // points (the ones pthread_cond uses), and both report failure as -1/errno like the rest of
         // the libc boundary.
-        if (b & 128) == 0 {
-            return 0; // only rt_thread_join uses the plain form, and Darwin has no clone threads
-        }
         if (b & 1) != 0 {
             mut flags := 1;
             if c != 1 {
@@ -430,10 +427,66 @@ pub fn rt_call4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     }
     return 0.wrap_sub(38);
 }
-// Mach-O has no clone(2) with a caller-provided stack: creating threads needs pthread_create plus a
-// per-thread self pointer, which macOS does not expose for user code. Reported, not ignored.
+// libSystem owns both the native stack and the machine thread pointer. Use a
+// pthread key for Grail's worker record. The main thread installs it before
+// the first worker can start. A zero pthread_key_t is valid.
+fn rt_darwin_key() -> u64 {
+    return raw_state() + 2704;
+}
+pub fn rt_darwin_get() -> u64 {
+    return raw_import("pthread_getspecific", raw_load(rt_darwin_key()));
+}
+pub fn rt_darwin_set(record: u64) -> u64 {
+    key := rt_darwin_key();
+    if record == raw_state() + 128 {
+        if raw_import("pthread_key_create", key, 0) != 0 {
+            raw_import("abort");
+        }
+    }
+    if raw_import("pthread_setspecific", raw_load(key), record) != 0 {
+        raw_import("abort");
+    }
+    return 0;
+}
+// The record's word 40 points at the completion word for joinable threads.
+// A joiner waits for that word before pthread_join, so detached-handle
+// reclamation can poll without blocking. Only pthread_join permits unmapping.
+fn rt_darwin_start(record: u64) -> u64 {
+    handle := raw_load(record + 40);
+    rt_thread_main(record);
+    if handle != 0 {
+        raw_atomic_store_release(handle, 0);
+        raw_import("___ulock_wake", 257, handle, 0);
+    }
+    return 0;
+}
 pub fn rt_thread(flags: u64, slot: u64, handle: u64) -> u64 {
-    return 0.wrap_sub(38);
+    record := raw_load(slot + 8);
+    // Persistent workers have no join handle; the supplied slot is inside
+    // their record. The start block itself is free for pthread_create's out.
+    if handle != record + 40 {
+        raw_store(record + 40, handle);
+        raw_atomic_store(handle, 1);
+    }
+    err := raw_import("pthread_create", slot, 0, rt_darwin_start, record);
+    if err != 0 {
+        return 0.wrap_sub(err);
+    }
+    if handle == record + 40 {
+        if raw_import("pthread_detach", raw_load(slot)) != 0 {
+            rt_abort();
+        }
+    }
+    return 0;
+}
+fn rt_os_thread_join(handle: u64) -> u64 {
+    // The pthread_t is stored in the start block immediately below the record.
+    record := raw_load(handle + 8) + raw_load(handle + 16) - 128;
+    slot := record - 16;
+    if raw_import("pthread_join", raw_load(slot), 0) != 0 {
+        rt_abort();
+    }
+    return 0;
 }
 
 // ---- green-task execution contexts ----
@@ -743,7 +796,10 @@ fn rt_os_stack_guard_hit(addr: u64) -> u64 {
     if tp == 0 {
         return 0;
     }
-    t := raw_load(tp + 16);
+    mut t := raw_load(tp + 16);
+    if t == 0 {
+        t = raw_load(tp + 80);
+    }
     if t == 0 {
         return 0;
     }
@@ -816,7 +872,9 @@ fn rt_os_stack_guard_install() -> u64 {
 // A task's initial switch frame: x86-64 8 words (resume first), AArch64 22 words (resume first).
 fn rt_os_ctx_new(t: u64) -> u64 {
     size := rt_os_stack_size();
-    stack := rt_os_stack_take();
+    return rt_os_ctx_frame(t, rt_os_stack_take(), size, rt_green_main);
+}
+fn rt_os_ctx_frame(t: u64, stack: u64, size: u64, entry: u64) -> u64 {
     raw_store(t + 8, stack);
     raw_store(t + 16, size);
     mut words := 8;
@@ -824,7 +882,7 @@ fn rt_os_ctx_new(t: u64) -> u64 {
         words = 22;
     }
     frame := stack + size - words * 8;
-    raw_store(frame, rt_green_main);
+    raw_store(frame, entry);
     raw_store(t, frame);
     return frame;
 }
@@ -843,30 +901,64 @@ fn rt_os_ctx_release(t: u64) -> u64 {
 }
 
 // ---- dedicated threads (runtime.grl rt_uthread_main) -------------------------------------------
-// A Mach-O build cannot start a thread (rt_thread above), so thread::spawn answers with an error
-// value before any of the rest is reached.
-fn rt_os_threads() -> u64 {
+fn rt_os_clone_stack() -> u64 {
     return 0;
 }
 fn rt_os_body_new(rec: u64, size: u64) -> u64 {
-    return 1;
+    stack := raw_map(size);
+    if rt_error(stack) {
+        return 1;
+    }
+    if rt_error(rt_syscall(10, stack, rt_os_stack_guard(), 0)) {
+        rt_syscall(11, stack, size, 0);
+        return 1;
+    }
+    rt_os_ctx_frame(rec, stack, size, rt_uthread_enter);
+    return 0;
 }
 fn rt_os_body_free(rec: u64) -> u64 {
-    return 0;
+    return rt_syscall(11, raw_load(rec + 8), raw_load(rec + 16), 0);
 }
 fn rt_os_thread_guard() -> u64 {
-    return 0;
+    base := raw_map(65536);
+    if rt_error(base) {
+        rt_abort();
+    }
+    raw_store(base, base + 64);
+    raw_store(base + 8, 65536 - 64);
+    if raw_import("sigaltstack", base, 0) != 0 {
+        rt_abort();
+    }
+    rt_os_stack_guard_signal(11, rt_state_stack_guard());
+    rt_os_stack_guard_signal(10, rt_state_stack_guard());
+    return base;
 }
 fn rt_os_thread_unguard(base: u64) -> u64 {
-    return 0;
+    raw_store(base + 16, 4); // Darwin SS_DISABLE
+    if raw_import("sigaltstack", base, 0) != 0 {
+        rt_abort();
+    }
+    return rt_syscall(11, base, 65536, 0);
 }
 fn rt_os_thread_attr(rec: u64) -> u64 {
-    return 4 * 65536 + 38;
+    if raw_load(rec + 128) != 0 {
+        return 2 * 65536 + 45;
+    }
+    if raw_load(rec + 152) != 0 {
+        return 3 * 65536 + 45;
+    }
+    if raw_load(rec + 384) != 0 {
+        raw_import("pthread_setname_np", rec + 384);
+    }
+    return 0;
 }
-// No timed wait on a word here (and no second thread to wake one): look again after a millisecond.
 fn rt_os_wait_ms(addr: u64, expected: u64, ms: u64) -> u64 {
-    if (ms != 0) & (raw_atomic_load(addr) == expected) {
-        f_host_sleep_ms(1);
+    if ms != 0 {
+        mut n := ms;
+        if n > 4294967 {
+            n = 4294967;
+        }
+        raw_import("___ulock_wait", 1, addr, expected, n * 1000);
     }
     return 0;
 }
