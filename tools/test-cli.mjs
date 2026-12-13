@@ -267,10 +267,26 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
     assert.equal(refused.status, 1, `grail test ${bad.join(' ')} was accepted`);
     assert.match(refused.stdout, /usage: grail test/);
   }
+  const reused = run(['test', '--reuse', '--schedule', '1', '--schedule-trace', 'trace.txt', 'tests/env.grl'], dir, false);
+  assert.equal(reused.status, 1, 'a reused pass cannot record a schedule');
+  // The runtime scheduler itself: a recorded schedule replays under another seed, and a schedule
+  // that does not match the program fails the case.
+  writeFileSync(join(dir, 'tests/tasks.grl'), 'use host;\nfn work(n: u64, unused: u64) -> u64 {\n    host::yield_now();\n    println(n);\n    host::yield_now();\n    return n;\n}\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    mut many := Task<u64>[];\n    for i in 6 {\n        many.push(sc.spawn(i, work));\n    }\n    mut total := 0;\n    while many.len() != 0 {\n        total += many.pop().expect(\"many is not empty\").join();\n    }\n    return total;\n}\nfn main() {\n    println(task_scope(0, body));\n}\n');
+  const order = r => { const e = JSON.parse(r.stdout.trim().split('\n')[1]); assert.equal(e.evidence, 'executed:passed', e.output); return e.output.split('\n').filter(l => /^\d+$/.test(l)); };
+  const traced = order(run(['test', '--json', '--schedule', '7', '--schedule-trace', 'schedule.trace', 'tests/tasks.grl'], dir));
+  assert.ok(readFileSync(join(dir, 'schedule.trace'), 'utf8').trim().split('\n').length >= 6, 'one trace line per dispatch');
+  assert.notDeepEqual(order(run(['test', '--json', '--schedule', '8', 'tests/tasks.grl'], dir)), traced, 'seed 8 alone picks another order');
+  assert.deepEqual(order(run(['test', '--json', '--schedule', '8', '--schedule-replay', 'schedule.trace', 'tests/tasks.grl'], dir)), traced, 'a replay makes the recorded choices under another seed');
+  writeFileSync(join(dir, 'bad.trace'), '0 0 6 9\n');
+  const diverged = run(['test', '--json', '--schedule', '7', '--schedule-replay', 'bad.trace', 'tests/tasks.grl'], dir, false);
+  assert.equal(diverged.status, 1);
+  const failedCase = JSON.parse(diverged.stdout.trim().split('\n')[1]);
+  assert.equal(failedCase.evidence, 'executed:failed');
+  assert.match(failedCase.output, /schedule diverged from replay/);
   const many = run(['test', '--schedule', '1', '--schedule-trace', 'trace.txt'], dir, false);
   assert.equal(many.status, 1);
   assert.match(many.stdout, /require exactly one case/);
-  checks += 10;
+  checks += 16;
 }
 // Keep slot zero running while corrupting the completed second worker's receipt.
 {

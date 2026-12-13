@@ -83,7 +83,7 @@ did, so `grail test` is a gate in a script.
 | `--fail-fast` | stop at the first failure. With `--jobs N` the tests already running finish, and the ones that never started are reported as `skipped` |
 | `--affected` | project only: rerun every case whose inputs are not closed (see below) |
 | `--update` | corpus only: rewrite the expectations of the selected cases that differ, and nothing else |
-| `--schedule SEED` | project only: run each test under the seeded single-worker scheduler ([deterministic task schedules](#deterministic-task-schedules)). Optional `--schedule-steps N`, and for exactly one selected case either `--schedule-trace PATH` or `--schedule-replay PATH` |
+| `--schedule SEED` | project only: run each test under the seeded single-worker scheduler ([deterministic task schedules](#deterministic-task-schedules)). Optional `--schedule-steps N`, and for exactly one selected case either `--schedule-trace PATH` or `--schedule-replay PATH`, neither with `--reuse` |
 
 `grail test --json` outputs JSON Lines version 1 for execution. The `start` record names the run,
 target, selected count, selection policy and, under `--schedule`, `scheduleSeed`. Each `case` names its path (`id`), combined `output`,
