@@ -442,6 +442,10 @@ def threads(c, *names):
     cases = {n: (s, err) for n, s, err in fixture("concurrency").cases()}
     for name in names:
         src, error = cases[name]
+        if name == "detach":
+            # A closure borrows what it captures unless its list says otherwise (C3): the detached
+            # thread is handed the vector with `[move r]`, as the 0.6.0 study's spelling moved it.
+            src = src.replace("|c: &thread::Ctx|", "[move r] |c: &thread::Ctx|")
         bad = name.startswith("!")
         c.check(name, src, c.key if bad else error or None, control=not bad)
 
