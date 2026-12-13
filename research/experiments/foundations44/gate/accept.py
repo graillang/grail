@@ -82,6 +82,7 @@ OLD = {
     "cannot contain borrows or Task handles": "task_scope result cannot contain borrows or Task handles",
     "use of moved, borrowed": "E0006: " + MOVED + "`v` holds no value yet",
     "was moved": "E0006: " + MOVED + "`v` was moved, so it cannot be read here",
+    "borrowed exclusively": "E0006: " + MOVED + "`v` is borrowed exclusively, so it cannot be read here",
     "`t` was moved": "E0006: " + MOVED + "`t` was moved, so it cannot be read here",
     "performs a heap allocation": "`@no_alloc` function `allocates` performs a heap allocation: it calls allocates -> rt_new -> rt_alloc",
     "`false` is not covered": "E0011: non-exhaustive match: `false` is not covered (add an arm for it, or a _ arm)",
@@ -105,8 +106,11 @@ def primary(log, directory=None):
         return None
     code, message = header.groups()
     span = None
+    # The primary's caret line may follow secondary labels (`- `p` borrows `v` here`) of the same
+    # source block, each a source line and its marker line.
     site = re.match(
-        r"(?:\n += [^\n]*)*\n +--> (.+):([1-9]\d*):([1-9]\d*)\n +\|\n *(\d+) \| [^\n]*\n +\| +(\^+)",
+        r"(?:\n += [^\n]*)*\n +--> (.+):([1-9]\d*):([1-9]\d*)\n +\|\n"
+        r"(?: *\d+ \| [^\n]*\n +\| +[^\n^]*\n)*? *(\d+) \| [^\n]*\n +\| +(\^+)",
         log[header.end() :],
     )
     if site and directory:

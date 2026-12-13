@@ -44,7 +44,7 @@ def cases():
     for body, err in [
         (v + 'p := &v[0]; v.drop(); println(p.*);', 'drop of moved'),
         (v + 'p := (&v[0]).ptr(); v.drop(); println(p.*);', ''),
-        (v + 'p := &mut v[0]; v.push(3); p.* = 8;', 'use of moved, borrowed'),
+        (v + 'p := &mut v[0]; v.push(3); p.* = 8;', 'borrowed exclusively'),
         (v + 'p := (&mut v[0]).mut_ptr(); v.push(3); p.* = 8;', ''),
         ('x := 7; p := (&x).mut_ptr();', '`mut_ptr` needs'),
         ('x := 7; p := (&x).ptr(); p.* = 8;', 'write needs a *mut'),
