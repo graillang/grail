@@ -8,8 +8,11 @@ length. Read an individual byte with `data[index]`.
 {{example:bytes}}
 
 `&data` is a readonly byte view and `&mut data` is an exclusive one. A quoted literal `"hello"` is a
-`&str`: valid UTF-8 stored in the program, borrowed for the whole run (`&'static str`), and never an
-allocation. `b"hello"` is the same bytes as a `&[u8]`. An owned, growable `string` is made on purpose:
+`&str`: valid UTF-8 stored in the program, borrowed for the whole run (`&'static str`). Passing a
+literal where a `&str` is expected, or comparing with one, copies nothing. Binding a literal to a
+name (`s := "abc"`) or calling a method on it directly (`"abc".len()`) still copies its bytes to the
+heap at each evaluation, so a `@no_alloc` function refuses those uses; take a `&str` parameter
+instead. 0.7 makes every literal a static view. `b"hello"` is the same bytes as a `&[u8]`. An owned, growable `string` is made on purpose:
 `"hello".to_string()`, `string::new()`, or a format string `f"id={id}"`, which interpolates the
 expressions in braces (`{{` and `}}` are literal braces). Borrowing a `string` gives a `&str`, and
 `.bytes()` views either as `&[u8]`. A `string` is text, not a byte buffer: `mut s := "x".to_string()`

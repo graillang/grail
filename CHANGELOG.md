@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Book (V12):** the text chapter no longer claims a string literal never allocates: binding one or calling a method on it copies it to the heap, which `@no_alloc` refuses.
+
 - **Raw memory operations:** pointers gain `byte_add`, `wrapping_add`, `expose` and `with_addr` (which keep the source loan), `read_unaligned`/`write_unaligned`, and `read_volatile`/`write_volatile` (`load volatile`/`store volatile` under LLVM). `alloc_uninit(T, n)` allocates without clearing.
 
 - **Fixed capacity:** `mem::Bounded<T, N>` stores up to `N` values inline and hands a value back in `vecs::Full<T>` when full; `mem::Uninit<T>` is storage sized for `T` that never drops one. A generic function or constructor can now pass its own array-length parameter (`[0; N]` where `N` is the caller's value parameter).
