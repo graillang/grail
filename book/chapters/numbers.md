@@ -73,15 +73,29 @@ same value, which is why `0.1 + 0.2` shows its rounding error.
 
 {{example:floats}}
 
-Floats have `sqrt`, `abs`, `floor`, `ceil`, `trunc`, `round` (halves away from zero), `min`, `max`
-(a NaN operand yields the other), `clamp(low, high)`, `signum`, `is_nan`, `is_finite`, `is_infinite`,
-`next_up` and `next_down`,
+Floats have `sqrt`, `abs`, `floor`, `ceil`, `trunc`, `round` (halves away from zero),
+`round_ties_even` (halves to the even neighbour), `x.mul_add(y, z)` (x * y + z rounded once, with or
+without a hardware fused multiply-add), `min`, `max` (a NaN operand yields the other),
+`clamp(low, high)`, `signum`, `is_nan`, `is_finite`, `is_infinite`, `next_up` and `next_down`,
 all bit-identical to the C library, and `to_bits` (with `f64::from_bits(b)` and `f32::from_bits(b)`
 for the way back). `use math;` adds the elementary functions as methods of `f64` and `f32`: `sin`,
 `cos`, `tan`, `asin`, `acos`, `atan`, `y.atan2(x)`, `exp`, `exp2`, `ln`, `log2`, `log10`, `pow`,
 `powi`, `hypot`, `fmod`, `tanh`, and `exp_m1` and `ln_1p` (e^x - 1 and ln(1 + x) without the
 cancellation near zero), with the constants `math::PI`, `math::TAU` and `math::E`. The f32 routines
 are also functions: `x.ln()`, `x.exp()`, `x.pow(y)`.
+
+A sum's order is part of its result. A loop adds in source order and is never regrouped behind your
+back. To pick a faster shape, name it: `math::dot_tree32(x, y)` puts element `i` into partial
+`i % 32` and then halves the 32 partials, and `math::dot_tree32_fma` does the same with fused
+updates. Both give the same bits on every target.
+
+Arithmetic that produces a NaN gives a quiet NaN whose payload is not specified, as in Rust and
+WebAssembly. Moving a float is exact, though: copies, calls, records, collections and vector lanes
+keep every bit, and so do negation and `abs`. Where bits are observed, choose the view:
+`to_bits()` is exact, and `canonical_bits()` reads every NaN as the same positive quiet NaN
+(`x.canonicalize_nan()` gives that float back). A `@deterministic` function, and the helpers it
+calls, must use `canonical_bits()` to hash, serialize or compare float bits; the checker rejects
+`to_bits` there and names the call that reached it.
 
 ```grl
 use math;

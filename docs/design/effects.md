@@ -27,7 +27,9 @@ text of a trap. Checked failure is allowed; add `@no_panic` if failure must also
 
 The compiler follows direct calls, emitted generic specialisations and recorded drops. A foreign
 or indirect call, a host operation (including printing), an unsafe block or function, static access
-(even immutable), atomic access, or an unverified runtime operation fails the check. The runtime
+(even immutable), atomic access, or an unverified runtime operation fails the check, and so does
+reading a float's exact bits (`to_bits` on a scalar or vector): a NaN that arithmetic produced has an
+unspecified payload, so the replayable view is `canonical_bits()`. The runtime
 allowlist covers checked traps and a small set of value operations, including scalar vector storage,
 indexing and destruction. This can reject otherwise repeatable code. For instance, implicit map
 construction calls `rt_random_seed`; explicit seeds remove that input but do not certify every

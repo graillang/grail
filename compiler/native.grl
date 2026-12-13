@@ -29626,6 +29626,7 @@ fn builtin_method_name<a, b>(c: &a mut C, k: u64, name: &b [u8]) -> bool {
             || same(n, "is_nan")
             || same(n, "is_finite")
             || same(n, "is_infinite")
+            || same(n, "round_ties_even") || same(n, "mul_add")
             || same(n, "next_up")
             || same(n, "next_down");
     }
@@ -38169,6 +38170,8 @@ fn fx_det_runtime<a>(s: &a [u8]) -> bool {
         || same(s, "rt_vec_reverse") || same(s, "rt_vec_reverse4")
         || same(s, "rt_vec_reversew") || same(s, "rt_bytes_reverse")
         || same(s, "rt_f64_from_int") || same(s, "rt_f64_op") || same(s, "rt_f32_op")
+        || same(s, "rt_float_bits") || same(s, "rt_f32_canonical") || same(s, "rt_fma32") || same(s, "rt_fma64")
+        || same(s, "rt_f64_round_ties_even")
         || same(s, "rt_f32_from_int") || same(s, "rt_f32_from_bits") || same(s, "rt_f32_round")
         || same(s, "rt_push") || same(s, "rt_pushb") || same(s, "rt_push4")
         || same(s, "rt_alloc") || same(s, "rt_free") || same(s, "rt_view_free");
@@ -38178,6 +38181,19 @@ const DET_UNSAFE: u64 = 1;
 const DET_STATIC: u64 = 2;
 const DET_ATOMIC: u64 = 3;
 const DET_CALL: u64 = 4;
+const DET_FLOAT_BITS: u64 = 5;
+// A float's exact bits read where determinism is claimed: a NaN from arithmetic has an unspecified
+// payload, so only `canonical_bits` is replayable. The standard library's own bit tests (classifying
+// a value inside `math`) do not leak a payload, except through the public `to_bits` itself.
+fn fx_det_float_bits<a>(c: &a mut C) {
+    if c.fx_cur == 0 {
+        return;
+    }
+    if (in_std_dir(site_path(&c, c.file)) != 0) && !ends_with(c.fx_fn_name[c.fx_cur - 1], "to_bits") {
+        return;
+    }
+    fx_det_local(&mut c, DET_FLOAT_BITS);
+}
 fn fx_det_local<a>(c: &a mut C, cause: u64) {
     if c.fx_cur != 0 {
         c.fx_det[c.fx_cur - 1] = cause;
@@ -38204,6 +38220,8 @@ fn fx_det_report<a>(c: &a mut C, root: u64) {
                 push_bytes(&mut msg, "atomic access");
             } else if c.fx_det[k] == DET_UNSAFE {
                 push_bytes(&mut msg, "unsafe code");
+            } else if c.fx_det[k] == DET_FLOAT_BITS {
+                push_bytes(&mut msg, "exact float bits (a NaN payload is unspecified; use `canonical_bits()`)");
             } else {
                 push_bytes(&mut msg, "unverified module effect");
             }
@@ -54397,6 +54415,7 @@ fn builtin_readonly_method<a, b>(c: &a mut C, m: &b [u8], recv: u64) -> bool {
         if same(m, "min") || same(m, "max") || same(m, "sqrt") || same(m, "abs")
             || same(m, "floor") || same(m, "ceil") || same(m, "trunc") || same(m, "round")
             || same(m, "is_nan") || same(m, "is_finite") || same(m, "is_infinite")
+            || same(m, "round_ties_even") || same(m, "mul_add")
             || same(m, "next_up") || same(m, "next_down") {
             return true;
         }
@@ -57064,14 +57083,17 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
         rty := simd_with_elem(&mut c, ty, int_type(&mut c, 32, 1));
         return val(simd_emit(&mut c, op, ty, rty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), rty);
     }
-    if (same(name, "bits") || same(name, "to_bits") || same(name, "exact_bits")) && float {
+    if (same(name, "bits") || same(name, "to_bits") || same(name, "exact_bits") || same(name, "canonical_bits")) && float {
         // The lanes' bit patterns: f32 lanes as u32, f64 lanes as i64.
         expect(&mut c, ")");
         mut rty := simd_with_elem(&mut c, ty, int_type(&mut c, 32, 0));
         if simd_bits(&mut c, ty) == 64 {
             rty = simd_with_elem(&mut c, ty, int_type(&mut c, 64, 1));
         }
-        if !same(name, "bits") { return val(value.t, rty); }
+        if same(name, "to_bits") || same(name, "exact_bits") {
+            fx_det_float_bits(&mut c);
+            return val(value.t, rty);
+        }
         // A NaN lane reads as the one quiet NaN (0x7FC00000, 0x7FF8000000000000), as scalar
         // bits() does: hardware differs in the NaN an operation makes. A lane equals itself unless
         // it is a NaN, so the lanes that fail the compare take a splat of the canonical NaN.
@@ -57171,7 +57193,7 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
     if mask {
         push_bytes(&mut msg, "`; a mask's methods are select, any, all and not");
     } else {
-        push_bytes(&mut msg, "`; its methods are sum, lane, store, store_aligned, shuffle, shuffle2, min, max, eq, ne, lt, le, gt and ge, with wrap_add, wrap_sub, wrap_mul and wrap_sum on integers, bits and mul_add on floats, i32 and sat_trunc_i32 on f32 lanes and f32 on i32 lanes");
+        push_bytes(&mut msg, "`; its methods are sum, lane, store, store_aligned, shuffle, shuffle2, min, max, eq, ne, lt, le, gt and ge, with wrap_add, wrap_sub, wrap_mul and wrap_sum on integers, to_bits, canonical_bits and mul_add on floats, i32 and sat_trunc_i32 on f32 lanes and f32 on i32 lanes");
     }
     fail(&mut c, msg);
     return val(0, 0);
@@ -58464,6 +58486,9 @@ fn scalar_postfix_name<a>(name: &a [u8]) -> bool {
     if same(name, "bits") || same(name, "exact_bits") || same(name, "ptr") || same(name, "mut_ptr") {
         return true;
     }
+    if same(name, "canonical_bits") || same(name, "canonicalize_nan") {
+        return true;
+    }
     if same(name, "wrap_add") || same(name, "wrap_sub") || same(name, "wrap_mul") || same(name, "wrap_pow") {
         return true;
     }
@@ -58490,9 +58515,34 @@ fn scalar_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8], lstart: u6
     if same(name, "wrap_add") || same(name, "wrap_sub") || same(name, "wrap_mul") || same(name, "wrap_pow") {
         return int_wrap_method(&mut c, xt, xty, name, lstart, dot_at);
     }
+    if same(name, "canonical_bits") || same(name, "canonicalize_nan") {
+        // The observation point of the NaN rule: arithmetic may leave any quiet NaN, so a program
+        // that hashes, serializes or compares bits reads every NaN as 0x7FC00000 / 0x7FF8...0.
+        expect(&mut c, ")");
+        if !is_float(&mut c, xty) {
+            fail(&mut c, "`canonical_bits` and `canonicalize_nan` take an f32 or f64");
+        }
+        single := is_f32(&mut c, xty);
+        mut word := 0;
+        if single {
+            word = invoke(&mut c, "rt_f32_canonical", one(xt));
+        } else {
+            word = invoke(&mut c, "rt_float_bits", one(xt));
+        }
+        if same(name, "canonicalize_nan") {
+            return val(word, xty);
+        }
+        if single {
+            return val(word, int_type(&mut c, 32, 0));
+        }
+        return val(word, 0);
+    }
     if same(name, "bits") || same(name, "exact_bits") {
         expect(&mut c, ")");
         exact := same(name, "exact_bits");
+        if exact && is_float(&mut c, xty) {
+            fx_det_float_bits(&mut c);
+        }
         if is_float(&mut c, xty) {
             if is_f32(&mut c, xty) {
                 mut word := xt;
@@ -59512,6 +59562,25 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     }
     if k == 21 {
         single := is_f32(&mut c, xty);
+        if same(name, "mul_add") {
+            // x * y + z with one rounding, on every target and backend (rt_fma32/rt_fma64).
+            observe(&mut c, xt);
+            left := c.pos;
+            y := expr_expected(&mut c, 0, xty);
+            b := adopt_value(&mut c, y, left, c.pos, xty);
+            require_type(&mut c, b.ty, xty);
+            expect(&mut c, ",");
+            right := c.pos;
+            z := expr_expected(&mut c, 0, xty);
+            addend := adopt_value(&mut c, z, right, c.pos, xty);
+            require_type(&mut c, addend.ty, xty);
+            expect(&mut c, ")");
+            mut fused := "rt_fma64";
+            if single { fused = "rt_fma32"; }
+            slot := invoke(&mut c, fused, three(xt, b.t, addend.t));
+            release_temporary(&mut c, input);
+            return val(slot, xty);
+        }
         if same(name, "min") || same(name, "max") {
             // x.min(y) / x.max(y): y of the same float type; a NaN operand yields the other.
             observe(&mut c, xt);
@@ -59552,6 +59621,9 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         if same(name, "round") {
             f = "rt_f64_round";
         }
+        if same(name, "round_ties_even") {
+            f = "rt_f64_round_ties_even";
+        }
         if same(name, "is_nan") {
             f = "rt_f64_is_nan";
             boolean = 1;
@@ -59567,7 +59639,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         is_step := same(name, "next_up") || same(name, "next_down");
         if (f.len() == 0) && !is_step {
             hint_unlinked_method(&mut c, name);
-            fail(&mut c, "unknown float method (sqrt, abs, floor, ceil, trunc, round, min, max, is_nan, is_finite, is_infinite, next_up, next_down)");
+            fail(&mut c, "unknown float method (sqrt, abs, floor, ceil, trunc, round, round_ties_even, mul_add, min, max, is_nan, is_finite, is_infinite, next_up, next_down)");
         }
         expect(&mut c, ")");
         observe(&mut c, xt);
@@ -61855,6 +61927,8 @@ fn postfix_changes_float_type<a>(c: &a mut C, after: u64) -> bool {
                         || same(mname, "char")
                         || same(mname, "bits")
                         || same(mname, "exact_bits")
+                        || same(mname, "canonical_bits")
+                        || same(mname, "canonicalize_nan")
                         || (starts_with(mname, "wrap_") && (int_name(mname[5..]) != 0)) {
                         return true;
                     }

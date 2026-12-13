@@ -1271,3 +1271,36 @@ impl f32 {
     @no_block
     pub fn fmod(self, other: f32) -> f32 { return fmod(self.f64(), other.f64()).f32(); }
 }
+
+// A fixed reduction shape, chosen by name rather than inferred from a loop: element i goes to
+// partial i mod 32 in input order, absent leaves stay +0.0, then the partials halve 32 -> 1.
+// The scalar loop `for i { s += x[i] * y[i] }` is never rewritten into this order.
+pub fn dot_tree32(x: &[f32], y: &[f32]) -> f32 {
+    assert(x.len() == y.len());
+    mut partial: [32]f32 = [0.0f32; 32];
+    for i in x.len() {
+        k := i % 32;
+        partial[k] = partial[k] + x[i] * y[i];
+    }
+    return halve32(&mut partial);
+}
+// The same tree with each update fused: partial = x * y + partial, rounded once.
+pub fn dot_tree32_fma(x: &[f32], y: &[f32]) -> f32 {
+    assert(x.len() == y.len());
+    mut partial: [32]f32 = [0.0f32; 32];
+    for i in x.len() {
+        k := i % 32;
+        partial[k] = x[i].mul_add(y[i], partial[k]);
+    }
+    return halve32(&mut partial);
+}
+fn halve32(partial: &mut [32]f32) -> f32 {
+    mut width := 16;
+    while width != 0 {
+        for k in width {
+            partial[k] = partial[k] + partial[k + width];
+        }
+        width /= 2;
+    }
+    return partial[0];
+}

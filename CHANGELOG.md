@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Float operations:** `x.mul_add(y, z)` rounds once on every target, `round_ties_even` rounds halves to even, and `math::dot_tree32` / `dot_tree32_fma` give a named, fixed 32-way reduction order. Arithmetic NaN payloads are unspecified; moving a float keeps every bit. `canonical_bits()` and `canonicalize_nan()` give one NaN pattern, and `@deterministic` code must use them instead of `to_bits`. [Details](book/chapters/numbers.md#floating-point).
+
 - **Toolchain pins:** an app records its Grail commit in `.grail-toolchain`. `bun tools/toolchain.mjs` (from any checkout) builds that commit's compiler once in a shared, locked `~/.cache/grail/toolchains/<sha>` worktree and prints `GRAIL_HOME` and `GRAIL_BIN`. [Pinning and bumping](docs/toolchains.md).
 
 - **Linear types:** `struct T: linear { .. }` (or `enum`) values must be consumed on every normal path: passed on, returned or taken apart. Implicit drops, overwrites, `ignore()`, `??` fallbacks and droppable generic parameters are refused (E6202, E6201), and a linear type cannot implement `Drop`. [Cleanup](book/chapters/cleanup-and-boundaries.md#values-that-must-be-consumed-linear)
