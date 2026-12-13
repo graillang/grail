@@ -1,10 +1,12 @@
 // `grail fmt` over every Grail source the repository holds - the standard library, the compiler's
 // test programs, the book's examples, the formatter fixtures and every inline program in the native
-// corpus - must be a fixed point after one pass and must not turn a program the compiler accepts
-// into one it refuses. Formatting is layout only, so a file that checks before checks after.
-// Usage: bun tools/fmt-corpus-test.mjs [--jobs N] [--filter TEXT]
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+// corpus - must be a fixed point after one pass, fmt(fmt(x)) == fmt(x), and must not turn a program
+// the compiler accepts into one it refuses. Formatting is layout only, so a file that checks before
+// checks after. `--extra DIR` (repeatable, or GRAIL_FMT_EXTRA=DIR:DIR) adds every .grl file under an
+// outside tree, such as a copy of Abundance's sources; the tree itself is never written.
+// Usage: bun tools/fmt-corpus-test.mjs [--jobs N] [--filter TEXT] [--extra DIR]...
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { buildCompiler, root } from './native.mjs';
 
@@ -24,6 +26,25 @@ for (const dir of ['lib', 'compiler/tests', 'book/examples', 'tests/fmt'])
 const corpus = JSON.parse(readFileSync(join(root, 'tests/native-cases.json'), 'utf8'));
 for (const c of Array.isArray(corpus) ? corpus : corpus.cases)
   if (typeof c.source === 'string') sources.push({ name: `case/${c.name}`, text: c.source, library: false });
+// Outside trees: every .grl file under each, by its path inside the tree. Build output, work
+// directories and dependency checkouts are not sources of the tree.
+const extraDirs = [...args.flatMap((a, i) => args[i - 1] === '--extra' ? [a] : []),
+  ...(process.env.GRAIL_FMT_EXTRA ?? '').split(':').filter(Boolean)].map(d => resolve(d));
+const skip = new Set(['.git', '.work', 'target', 'node_modules', 'deps', 'dist']);
+const walk = (dir, out) => {
+  for (const name of readdirSync(dir).sort()) {
+    if (skip.has(name)) continue;
+    const path = join(dir, name);
+    const st = statSync(path);
+    if (st.isDirectory()) walk(path, out);
+    else if (st.isFile() && name.endsWith('.grl')) out.push(path);
+  }
+  return out;
+};
+for (const dir of extraDirs) {
+  if (!existsSync(dir)) { console.error(`fmt-corpus: --extra ${dir} does not exist`); process.exit(1); }
+  for (const path of walk(dir, [])) sources.push({ name: `extra/${relative(dir, path)}`, text: readFileSync(path, 'utf8'), library: true, outside: true });
+}
 const selected = sources.filter(s => s.name.includes(filter));
 
 // Each source in a directory of its own, so a check's `target/` and a case's sibling modules stay
@@ -53,7 +74,7 @@ pass();
 const once = dirs.map(d => readFileSync(join(d.dir, d.file), 'utf8'));
 pass();
 const failures = [];
-dirs.forEach((d, i) => { if (readFileSync(join(d.dir, d.file), 'utf8') !== once[i]) failures.push(`${d.name}: not a fixed point after one pass`); });
+dirs.forEach((d, i) => { if (readFileSync(join(d.dir, d.file), 'utf8') !== once[i]) failures.push(`${d.name}: fmt(fmt(x)) != fmt(x): a second pass still changes it`); });
 const refused = new Set(refusedNames);
 dirs.forEach((d, i) => { if (refused.has(join(d.dir, d.file)) && once[i] !== d.text) failures.push(`${d.name}: refused, yet rewritten`); });
 

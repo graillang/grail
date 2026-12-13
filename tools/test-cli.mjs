@@ -217,6 +217,23 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks += 3;
 }
 
+// A last record field that fits only without its trailing comma is broken in the first pass, as the
+// second pass (which reads the comma) would break it: one pass of grail fmt is a fixed point. Found
+// on Abundance as a nested record literal, a `string[..]` literal and a map constructor `[K: V]()`,
+// each the last field of a record literal at exactly 100 columns before its comma.
+{
+  const edge = join(work, 'comma-edge.grl');
+  writeFileSync(edge, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: string[]\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point { east_m: -999.5, north_m: 799.5 }\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: string[\"Flight Controller\".text(), \"Medium Drone\".text(), \"Heavy Drone\".text()]\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]()\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n");
+  run(['fmt', edge]);
+  const once = readFileSync(edge, 'utf8');
+  assert.equal(once, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: string[]\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point {\n            east_m: -999.5,\n            north_m: 799.5,\n        },\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: string[\n            \"Flight Controller\".text(),\n            \"Medium Drone\".text(),\n            \"Heavy Drone\".text()\n        ],\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [\n            u64: u64\n        ](),\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n", 'the comma counts toward a last field\'s width');
+  assert.ok(once.split('\n').every(line => line.length <= 100), 'no line over 100 columns after one pass');
+  run(['fmt', edge]);
+  assert.equal(readFileSync(edge, 'utf8'), once, 'fmt(fmt(x)) == fmt(x)');
+  assert.equal(run(['check', edge], undefined, false).status, 0);
+  checks += 4;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])

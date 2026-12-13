@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Formatting:** one pass of `grail fmt` is a fixed point when the last field of a record literal fits only without its trailing comma (a nested record literal, a `string[..]` literal or a map constructor `[K: V]()` at exactly 100 columns): the comma now counts toward the width, so the field is broken in the first pass. `tools/fmt-corpus-test.mjs --extra DIR` checks `fmt(fmt(x)) == fmt(x)` over an outside tree too.
+
 - **Records by value across the C ABI, verified on every ABI:** an `@c struct` passed or returned by value is frame words copied to and from registers, stack slots or the ABI's caller copy and hidden result pointer, with no allocation (`tests/ffi/byval_no_alloc.grl` proves `@no_alloc`). `tools/test-ffi-host.mjs` runs the by-value, HFA and register-exhaustion fixtures against the host's clang on Windows x64, Windows ARM64 and macOS arm64 in CI. The FFI cost table is re-measured: a 16-byte `byval` call costs 27 instructions native and 14.5 on LLVM, down from 293 and 190.
 
 - **`@no_panic` with floats and C fields in every build:** the software float helpers and the sized C-field accessors a backend may call are audited runtime entries, so `@no_panic` over f32/f64 arithmetic and narrow `@c struct` fields holds on the LLVM backend too.

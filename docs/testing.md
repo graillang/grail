@@ -502,9 +502,11 @@ CI runs it as the `differential` job in four shards of at most an hour each (`--
 - `lsp-test.mjs`, `test-profile.mjs`, `test-authority.mjs` — the language server, the sampling
   profiler and the capability model.
 - `fmt-corpus-test.mjs` — `grail fmt` over the standard library, the compiler's test programs, the
-  book's examples, the formatter fixtures and every inline corpus program: one pass is a fixed point,
-  a source the formatter refuses (it does not scan) is left byte for byte, and every reformatted
-  source the compiler accepted as written still checks.
+  book's examples, the formatter fixtures and every inline corpus program: one pass is a fixed point
+  (`fmt(fmt(x)) == fmt(x)`), a source the formatter refuses (it does not scan) is left byte for byte,
+  and every reformatted source the compiler accepted as written still checks. `--extra DIR` (or
+  `GRAIL_FMT_EXTRA=DIR:DIR`) adds every `.grl` file of an outside tree, such as a copy of Abundance's
+  sources, read but never written.
 
 ## The full gate
 
