@@ -340,7 +340,10 @@ extern "C" fn c_mixed_fill(m: Mixed, d: i64) -> i64;
   `R *`. The call borrows the record for its duration: Grail keeps ownership of the
   allocation and frees it at the end of the Grail scope, so C must not free or retain it;
 - record construction allocates the C size rounded up to whole eight-byte words, and the
-  drop path frees exactly that allocation.
+  drop path frees exactly that allocation;
+- a field may declare a default, as in `reserved: u32 = 0`. With `R { tag: 1, .. }`, omitted
+  fields take their declared defaults; `..` never fills a field with zero. Defaults do not
+  change the layout.
 
 Verified by `tests/ffi/extern_records.grl`: the C shim reads fields Grail wrote, writes
 fields Grail reads back, and checks its own `offsetof`/`sizeof` values.
