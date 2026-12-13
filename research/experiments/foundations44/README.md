@@ -69,9 +69,9 @@ representation instead of declared meaning. As proposed principles:
 
 ### Failure, sums and records ([semantics](semantics/))
 
-- **Adopt:** propagation (`?`, `??`, `expect`) works only on designated `Result<T, E>` and
-  `Option<T>` and selects by tag, never by declaration order or payload type. Other sums need
-  `match`. `Result<T, T>` works because constructors, not types, select the branch.
+- **Adopt:** propagation (`?`, `??`, `expect`) works only on results (`E!T`) and optionals
+  (`T?`) and selects by tag, never by declaration order or payload type. Other sums need
+  `match`. A result whose error and value types match works, because tags select the branch.
 - **Adopt:** a `Result` must be handled on every normal exit: propagated, matched, returned or
   explicitly discarded. Track the obligation through moves, aggregates, overwrites and implicit
   destruction; the current `try_join` check looks only at a direct discard.

@@ -72,7 +72,8 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 
 ### Errors and results
 
-- `?`, `??` and `expect(reason)` work only on `Result<T, E>` and `Option<T>`, and choose the
+- `?`, `??` and `expect(reason)` work only on results (`E!T`, inferred `!T`) and optionals (`T?`),
+  the only spellings of those types, and choose the
   branch by tag, never by declaration order or payload type. Other sums use `match`.
 
 ### Patterns
@@ -87,7 +88,7 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 - A 4,096-variant exhaustive match checked in 138 ms; duplicate detection must become linear.
 - A `Result` must be handled on every normal exit: propagated, matched, returned or explicitly
   discarded, including when it is moved into a tuple, record or vector.
-- Wait operations return `Result<T, WaitError>`, with cancellation and timeout distinct from
+- Wait operations return `WaitError!T`, with cancellation and timeout distinct from
   end-of-file.
 
 ### Numbers
