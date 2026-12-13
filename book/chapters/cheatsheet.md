@@ -36,7 +36,7 @@ is checked to agree.
 | `#[repr(C)] struct` | `@c struct` | Also `@packed` and `@align(N)`. |
 | `#[repr(u8)] enum Mode { A = 0 }` | `enum Mode: u8 { A = 0 }` | `mode.u8()` reads the discriminant. |
 | `struct Id(u32);` | `distinct Id = u32;` | `Id(raw)` builds one and `.u32()` unwraps it. |
-| `S { x: 1, ..Default::default() }` | `S { x: 1, .. }` | Omitted fields take their default or zero. |
+| `S { x: 1, ..Default::default() }` | `S { x: 1, .. }` | Omitted fields take their declared defaults. |
 | `x as u32`, `x.wrapping_add(y)` | `x.u32()`, `x.wrap_add(y)` | Casts are checked postfix methods; `x.wrap_u8()` truncates. |
 | `format!("id={id}")` | `f"id={id}"` | An owned `string`; `"text"` is a `&str` and `b"raw"` a `&[u8]`. |
 | `opt.unwrap_or(d)` | `opt ?? d` | The right side may diverge: `?? continue`, `?? return e`. |
