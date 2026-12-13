@@ -570,6 +570,15 @@ function lint() {
     );
   }
   check('install.ps1 exists', existsSync(join(root, 'packaging/install.ps1')));
+  // A job with no limit runs for GitHub's six hours; one hung native corpus held main's concurrency
+  // group for hours (every later main run was cancelled while pending).
+  for (const workflow of ['ci.yml', 'release.yml']) {
+    const text = readFileSync(join(root, '.github/workflows', workflow), 'utf8');
+    const body = text.slice(text.indexOf('\njobs:\n'));
+    const jobs = [...body.matchAll(/^  ([A-Za-z0-9_-]+):\n((?:    .*\n|\s*\n)*)/gm)];
+    const unbounded = jobs.filter(([, , lines]) => !/^    timeout-minutes: \d+$/m.test(lines)).map(([, name]) => name);
+    check(`${workflow}: every job has timeout-minutes`, unbounded.length === 0, unbounded.join(', '));
+  }
   check('windows-x86_64 has a required cross lane', LANES.some(lane => lane.required && lane.target === 'windows-x86_64'));
   check('windows-x86_64 lane is static-only', LANES.filter(lane => lane.target === 'windows-x86_64').every(lane => lane.execution === 'static'));
   for (const id of ['windows-x86_64', 'windows-aarch64', 'macos-aarch64', 'macos-x86_64']) {
