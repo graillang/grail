@@ -25670,5 +25670,31 @@
     ],
     "reject": true,
     "diagnostic": "may block: shrink -> drop glue for `main::Slow` -> drop -> f_host_sleep_ms"
+  },
+  {
+    "name": "lock-callbacks-all-forms-accept-non-blocking",
+    "note": "G4 completed: every callback that runs while a lock is held is bounded no_block - RwLock read/write, try_, _until and recover_with, Mutex try_lock_with, lock_until and recover_with, Condition::wait_with's ready and then. Computing callbacks, named or closures, are accepted.",
+    "source": "use sync;\nuse time;\n// Every callback that runs while a lock is held is bounded `no_block` (G4): RwLock's read, write,\n// try, until and recover forms, Mutex's try_lock_with, lock_until and recover_with, and both\n// callbacks of Condition::wait_with. Callbacks that only compute are accepted, named or closures.\nfn bump(v: &mut u64, n: u64) -> u64 {\n    v.* += n;\n    v.*\n}\nfn look(v: &u64, n: u64) -> u64 {\n    v.* + n\n}\nfn positive(v: &u64, n: &u64) -> bool {\n    v.* > 0\n}\nfn main() {\n    l := sync::RwLock::new(1);\n    println(l.write_with(2, bump));\n    println(l.read_with(10, look));\n    println(l.try_write_with(1, bump) ?? 0);\n    println(l.try_read_with(0, look) ?? 0);\n    soon := time::now().after_ms(1000);\n    println(l.write_until(soon, 1, bump) ?? 0);\n    println(l.read_until(soon, 0, look) ?? 0);\n    println(l.recover_with(1, bump));\n    m := Mutex::new(5);\n    println(sync::try_lock_with(&m, 1, bump) ?? 0);\n    println(sync::lock_until(&m, soon, 1, bump) ?? 0);\n    println(sync::recover_with(&m, 1, |v: &mut u64, n: u64| -> u64 v.* + n));\n    c := sync::Condition::new();\n    println(c.wait_with(&m, 3, positive, bump) ?? 0);\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "stdout": "3\n13\n4\n4\n5\n5\n6\n6\n7\n8\n10\n"
+  },
+  {
+    "name": "lock-callbacks-all-forms-refuse-blocking",
+    "note": "G4 completed: RwLock::write_with, read_with, sync::try_lock_with and Condition::wait_with refuse a callback that can sleep, each where it is passed (they used to accept it, so a lock was held across a wait).",
+    "source": "use sync;\nuse time;\nuse host;\n// The same callbacks refused when they can block: each is reported where it is passed.\nfn nap_w(v: &mut u64, n: u64) -> u64 {\n    host::sleep_ms(n);\n    v.*\n}\nfn nap_r(v: &u64, n: u64) -> u64 {\n    host::sleep_ms(n);\n    v.*\n}\nfn nap_t(v: &mut u64, n: u64) -> u64 {\n    host::sleep_ms(n);\n    v.*\n}\nfn nap_c(v: &mut u64, n: u64) -> u64 {\n    host::sleep_ms(n);\n    v.*\n}\nfn writes(l: &sync::RwLock<u64>) -> u64 {\n    l.write_with(1, nap_w)\n}\nfn reads(l: &sync::RwLock<u64>) -> u64 {\n    l.read_with(1, nap_r)\n}\nfn tries(m: &Mutex<u64>) -> u64 {\n    sync::try_lock_with(m, 1, nap_t) ?? 0\n}\nfn waits(c: &sync::Condition, m: &Mutex<u64>) -> u64 {\n    c.wait_with(m, 1, |v: &u64, n: &u64| -> bool true, nap_c) ?? 0\n}\nfn main() {\n    l := sync::RwLock::new(1);\n    m := Mutex::new(1);\n    c := sync::Condition::new();\n    println(writes(&l) + reads(&l) + tries(&m) + waits(&c, &m));\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": [
+      "calling it may block: nap_w ->",
+      "calling it may block: nap_r ->",
+      "calling it may block: nap_t ->",
+      "calling it may block: nap_c ->"
+    ]
   }
 ]

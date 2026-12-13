@@ -49,11 +49,11 @@ fn payload<T>(m: &Mutex<T>, at: u64) -> &mut T {
     }
 }
 
-pub fn try_lock_with<T, C, R: Owned>(m: &Mutex<T>, ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
+pub fn try_lock_with<T, C, R: Owned>(m: &Mutex<T>, ctx: C, f: FnMut<no_block>((&mut T), C) -> R) -> R? {
     m.try_lock_with(ctx, f)
 }
 
-pub fn recover_with<T, C, R: Owned>(m: &Mutex<T>, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
+pub fn recover_with<T, C, R: Owned>(m: &Mutex<T>, ctx: C, f: FnMut<no_block>((&mut T), C) -> R) -> R {
     m.recover_with(ctx, f)
 }
 
@@ -130,7 +130,7 @@ pub fn lock_until<T, C, R: Owned>(
     m: &Mutex<T>,
     deadline: time::Instant,
     ctx: C,
-    f: FnMut((&mut T), C) -> R
+    f: FnMut<no_block>((&mut T), C) -> R
 ) -> time::WaitError!R {
     m.lock_until(deadline, ctx, f)
 }
@@ -138,7 +138,7 @@ pub fn lock_until<T, C, R: Owned>(
 // The same operations as methods: `m.try_lock_with(ctx, f)`, `m.recover_with(ctx, f)`,
 // `m.is_poisoned()` and `m.lock_until(deadline, ctx, f)`, beside the builtin `m.lock_with(ctx, f)`.
 impl<T> Mutex<T> {
-    pub fn try_lock_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
+    pub fn try_lock_with<C, R: Owned>(&self, ctx: C, f: FnMut<no_block>((&mut T), C) -> R) -> R? {
         at := block<T>(self);
         unsafe {
             if host::mutex_try_lock(at) == 0 {
@@ -152,7 +152,7 @@ impl<T> Mutex<T> {
         Some(r)
     }
 
-    pub fn recover_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
+    pub fn recover_with<C, R: Owned>(&self, ctx: C, f: FnMut<no_block>((&mut T), C) -> R) -> R {
         at := block<T>(self);
         unsafe {
             host::mutex_lock_recover(at);
@@ -175,7 +175,7 @@ impl<T> Mutex<T> {
         &self,
         deadline: time::Instant,
         ctx: C,
-        f: FnMut((&mut T), C) -> R
+        f: FnMut<no_block>((&mut T), C) -> R
     ) -> time::WaitError!R {
         at := block<T>(self);
         time::wait_answer(unsafe { host::mutex_lock_until(at, deadline.millis()) })?;
@@ -228,7 +228,7 @@ impl<T> RwLock<T> {
             from_exposed<T>(address(self.cell) + 32).slot_mut()
         }
     }
-    pub fn read_with<C, R: Owned>(&self, ctx: C, f: Fn((&T), C) -> R) -> R {
+    pub fn read_with<C, R: Owned>(&self, ctx: C, f: Fn<no_block>((&T), C) -> R) -> R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 1, 0, 0) };
         r := f(self.shared(), ctx);
@@ -237,7 +237,7 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn write_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
+    pub fn write_with<C, R: Owned>(&self, ctx: C, f: FnMut<no_block>((&mut T), C) -> R) -> R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 2, 0, 0) };
         r := f(self.exclusive(), ctx);
@@ -246,7 +246,7 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn try_read_with<C, R: Owned>(&self, ctx: C, f: Fn((&T), C) -> R) -> R? {
+    pub fn try_read_with<C, R: Owned>(&self, ctx: C, f: Fn<no_block>((&T), C) -> R) -> R? {
         at := address(self.cell);
         mut node := 0;
         unsafe {
@@ -261,7 +261,7 @@ impl<T> RwLock<T> {
         }
         Some(r)
     }
-    pub fn try_write_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R? {
+    pub fn try_write_with<C, R: Owned>(&self, ctx: C, f: FnMut<no_block>((&mut T), C) -> R) -> R? {
         at := address(self.cell);
         mut node := 0;
         unsafe {
@@ -280,7 +280,7 @@ impl<T> RwLock<T> {
         &self,
         deadline: time::Instant,
         ctx: C,
-        f: Fn((&T), C) -> R
+        f: Fn<no_block>((&T), C) -> R
     ) -> time::WaitError!R {
         at := address(self.cell);
         // A node, or the runtime's timed-out or cancelled answer (never a node address).
@@ -296,7 +296,7 @@ impl<T> RwLock<T> {
         &self,
         deadline: time::Instant,
         ctx: C,
-        f: FnMut((&mut T), C) -> R
+        f: FnMut<no_block>((&mut T), C) -> R
     ) -> time::WaitError!R {
         at := address(self.cell);
         // A node, or the runtime's timed-out or cancelled answer (never a node address).
@@ -309,7 +309,7 @@ impl<T> RwLock<T> {
         r
     }
     // Write access whether or not a failed writer poisoned it; clean again when `f` returns.
-    pub fn recover_with<C, R: Owned>(&self, ctx: C, f: FnMut((&mut T), C) -> R) -> R {
+    pub fn recover_with<C, R: Owned>(&self, ctx: C, f: FnMut<no_block>((&mut T), C) -> R) -> R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 2, 0, 4) };
         r := f(self.exclusive(), ctx);
@@ -355,8 +355,8 @@ impl Condition {
         &self,
         m: &Mutex<T>,
         ctx: C,
-        ready: Fn((&T), &C) -> bool,
-        then: FnMut((&mut T), C) -> R
+        ready: Fn<no_block>((&T), &C) -> bool,
+        then: FnMut<no_block>((&mut T), C) -> R
     ) -> time::WaitError!R {
         at := block<T>(m);
         mut locked := 0;
@@ -395,8 +395,8 @@ impl Condition {
         m: &Mutex<T>,
         deadline: time::Instant,
         ctx: C,
-        ready: Fn((&T), &C) -> bool,
-        then: FnMut((&mut T), C) -> R
+        ready: Fn<no_block>((&T), &C) -> bool,
+        then: FnMut<no_block>((&mut T), C) -> R
     ) -> time::WaitError!R {
         at := block<T>(m);
         time::wait_answer(unsafe { host::mutex_lock_until(at, deadline.millis()) })?;

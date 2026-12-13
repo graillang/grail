@@ -151,8 +151,12 @@ What the waiter sees:
 | `Once<T>` | until the first initialiser finishes | back to empty; the next caller initialises | transferable, shareable |
 
 Callbacks borrow for the call only (plain `Fn` / `FnMut` parameters) and results are `R: Owned`, so
-the guarded payload cannot leave a callback. A `lock_with` or `sync::lock_all` callback cannot block
-(G4): the compiler proves it, so no lock is held across a wait. Closure-bounds note 2.10: none of these types stores a
+the guarded payload cannot leave a callback. No callback that runs while a lock is held can block
+(G4): `lock_with`, `sync::lock_all`, `try_lock_with`, `lock_until` and `recover_with`; `RwLock`'s
+`read_with`, `write_with`, their `try_` and `_until` forms and `recover_with`; and both callbacks of
+`Condition::wait_with` and `wait_until`. Their parameters are `Fn<no_block>` / `FnMut<no_block>`,
+so the compiler proves it where the callback is passed, and no lock is held across a wait. Only
+`sync::lock_ordered_with` (unsafe) is unbounded. Closure-bounds note 2.10: none of these types stores a
 closure, behind a raw pointer or otherwise - each callback is called inside the method that
 received it - so neither rule is needed; `Thread<R>` is `Owned` by construction.
 

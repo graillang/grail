@@ -2,6 +2,8 @@
 
 - **Fixes:** `r.* ^= x`, `|=`, `&=` and the shift assignments now work on dereferenced places, and a reference stays usable after a shift assignment through it. An `if` expression may be the arm of a `match` that returns a function's value. `(a, b) := value` on a non-tuple is reported at the value, with its type.
 
+- **Breaking: no lock callback can block (G4, completed).** `try_lock_with`, `lock_until` and `recover_with` on `Mutex`, every `RwLock` callback (`read_with`, `write_with`, their `try_` and `_until` forms, `recover_with`) and both callbacks of `Condition::wait_with` and `wait_until` are now bounded `no_block`, as `lock_with` and `sync::lock_all` already were. A callback that can lock, join, park or sleep is refused where it is passed (E6150), so no lock is held across a wait. [Concurrency](book/chapters/concurrency.md)
+
 - **Fix:** a body compiled after another could read one of its operands as the other body's last literal when their token positions coincided: `SliceIter.next` replayed after a closure whose last literal sat at `p`'s position computed `self.at = p + 1` as that literal plus one, so a `while let` over the iterator stopped early or never ended. Every function, closure and replayed generic body now starts with no literal, float, byte, constant, `None` or call-hint span.
 
 - **Text APIs:** `split`, `split_owned`, `lines`, `split_whitespace`, `find` and `join` on a `&str` or `string` take and return text (`&str` pieces, a `string` join); the byte forms stay on `[u8]`. `json::Value::get`, `env::var` and the `process` environment take `&str` names. A `&str` now passes for a shared `&[u8]` parameter (text is valid bytes); bytes still need a check to become text.
