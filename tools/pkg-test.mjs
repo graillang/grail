@@ -215,16 +215,20 @@ const distDir = join(work, 'dist');
   ok(existsSync(join(store, 'tar')), 'the archive is cached in the store');
 }
 
-// 6. A version conflict names both requirements and both requirers.
+// 6. Compatibility lines: two lines of one package are two packages, each seen only by the
+// packages that depend on it. A conflict within one line names both requirements and requirers.
 {
   const stage = join(work, 'conflict-stage');
   const conflictIndex = join(work, 'conflict-index');
   const conflictDist = join(work, 'conflict-dist');
   mkdirs(conflictDist);
   const sha = (file) => spawnSync('sha256sum', [file], { encoding: 'utf8' }).stdout.trim().split(' ')[0];
-  const publish = (name, version, deps) => {
+  const publish = (name, version, deps, source, exported) => {
     const dir = join(stage, `${name}-${version}`);
-    makePackage(dir, name, version, `module ${name};\npub fn v() -> u64 {\n    return 1;\n}\n`);
+    mkdirs(join(dir, 'src'));
+    const depLines = deps.map((d) => `${d.name} = "${d.req}"\n`).join('');
+    writeFileSync(join(dir, 'grail.toml'), `[package]\nname = "${name}"\nversion = "${version}"\n\n[exports]\n${name} = [${exported.map((e) => `"${e}"`).join(', ')}]\n${depLines ? `\n[dependencies]\n${depLines}` : ''}`);
+    writeFileSync(join(dir, 'src', `${name}.grl`), source);
     const tar = spawnSync('tar', ['-czf', join(conflictDist, `${name}-${version}.tar.gz`), '-C', stage, `${name}-${version}`], { encoding: 'utf8' });
     assert.equal(tar.status, 0, `tar: ${tar.stderr}`);
     const line = JSON.stringify({ name, vers: version, deps, cksum: sha(join(conflictDist, `${name}-${version}.tar.gz`)) });
@@ -233,25 +237,45 @@ const distDir = join(work, 'dist');
   };
   mkdirs(conflictIndex);
   writeFileSync(join(conflictIndex, 'config.json'), `${JSON.stringify({ dl: `file://${conflictDist}/{name}-{version}.tar.gz` })}\n`);
-  publish('aaa', '1.0.0', [{ name: 'log', req: '^1.0' }]);
-  publish('bbb', '1.0.0', [{ name: 'log', req: '^2.0' }]);
-  publish('log', '1.0.0', []);
-  publish('log', '2.0.0', []);
+  const user = (name, fn) => `module ${name};\nuse log;\npub fn ${fn}() -> u64 {\n    return log::v();\n}\n`;
+  publish('aaa', '1.0.0', [{ name: 'log', req: '^1.0' }], user('aaa', 'a'), ['a']);
+  publish('bbb', '1.0.0', [{ name: 'log', req: '^2.0' }], user('bbb', 'b'), ['b']);
+  publish('ccc', '1.0.0', [{ name: 'log', req: '^1.1' }], user('ccc', 'c'), ['c']);
+  publish('log', '1.0.0', [], 'module log;\npub fn v() -> u64 {\n    return 1;\n}\n', ['v']);
+  publish('log', '2.0.0', [], 'module log;\npub struct Level {\n    pub n: u64\n}\npub fn v() -> u64 {\n    return 2;\n}\n', ['v', 'Level']);
   git(['init', '-q', '.'], conflictIndex);
   git(['add', '-A'], conflictIndex);
   git(['-c', 'user.email=test@example', '-c', 'user.name=test', 'commit', '-qm', 'index'], conflictIndex);
+  const project = (name, deps, main) => {
+    const dir = join(work, name);
+    mkdirs(join(dir, 'src'));
+    writeFileSync(join(dir, 'grail.toml'), `[package]\nname = "${name}"\nversion = "0.1.0"\n\n[registry]\nindex = "file://${conflictIndex}"\n\n[dependencies]\n${deps}`);
+    writeFileSync(join(dir, 'src/main.grl'), main);
+    return dir;
+  };
 
-  const project = join(work, 'conflict');
-  mkdirs(join(project, 'src'));
-  writeFileSync(
-    join(project, 'grail.toml'),
-    `[package]\nname = "conflict"\nversion = "0.1.0"\n\n[registry]\nindex = "file://${conflictIndex}"\n\n[dependencies]\naaa = "1.0"\nbbb = "1.0"\n`,
-  );
-  writeFileSync(join(project, 'src/main.grl'), 'fn main() {\n    println(0);\n}\n');
-  const failed = run(['update'], project, 1);
-  ok(/no version of log satisfies all requirements/.test(failed.text), `the conflict is diagnosed: ${failed.text}`);
-  ok(/\^1\.0 \(from aaa 1\.0\.0\)/.test(failed.text) && /\^2\.0 \(from bbb 1\.0\.0\)/.test(failed.text), 'both requirements and both requirers are named');
-  ok(!existsSync(join(project, 'grail.lock')), 'a failed resolution writes no lockfile');
+  const lines = project('lines', 'aaa = "1.0"\nbbb = "1.0"\n', 'use aaa;\nuse bbb;\nfn main() {\n    println(aaa::a() + bbb::b() * 10);\n}\n');
+  run(['update'], lines);
+  const lock = JSON.parse(lockOf(lines));
+  ok(lock.packages.filter((p) => p.name === 'log').map((p) => p.version).join(' ') === '1.0.0 2.0.0', `both lines are locked: ${lockOf(lines)}`);
+  for (const flags of [[], [], ['--no-cache']]) {
+    assert.equal(run(['run', ...flags], lines).stdout.trim(), '21', `each package calls its own line (${flags})`);
+    checks++;
+  }
+  ok(/aaa 1\.0\.0\n    log 1\.0\.0\n  bbb 1\.0\.0\n    log 2\.0\.0/.test(run(['tree'], lines).stdout), 'grail tree shows both lines');
+  const before = lockOf(lines);
+  run(['update'], lines);
+  ok(lockOf(lines) === before, 'resolving again keeps the same lock');
+  // The root does not depend on log: its name means nothing here, on either line.
+  writeFileSync(join(lines, 'src/main.grl'), 'use log;\nfn main() {\n    println(log::v());\n}\n');
+  const hidden = run(['check'], lines, 1);
+  ok(/log/.test(hidden.text), `a dependency's dependency is not visible: ${hidden.text}`);
+
+  const conflict = project('conflict', 'aaa = "1.0"\nccc = "1.0"\n', 'fn main() {\n    println(0);\n}\n');
+  const failed = run(['update'], conflict, 1);
+  ok(/no version of log in line 1 satisfies all requirements/.test(failed.text), `the conflict is diagnosed: ${failed.text}`);
+  ok(/\^1\.0 \(from aaa 1\.0\.0\)/.test(failed.text) && /\^1\.1 \(from ccc 1\.0\.0\)/.test(failed.text), 'both requirements and both requirers are named');
+  ok(!existsSync(join(conflict, 'grail.lock')), 'a failed resolution writes no lockfile');
 }
 
 // 7. Offline mode: a build never networks, `fetch --offline` reports what it cannot do.

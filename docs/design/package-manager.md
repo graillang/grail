@@ -169,14 +169,17 @@ error whose message says workspaces are not implemented.
 
 ## 3. Resolution
 
-### 3.1 One version per name
+### 3.1 One version per compatibility line
 
-The resolution assigns exactly one version to each package name, and every requirement on that
-name in the graph must be satisfied by it. This is Cargo's model, and for the same reason: a
-module's identity in Grail is its *name* (`use logging;` names one module), so two versions of
-`logging` in one program would be two modules with the same name. Since the compiler refuses two
-modules with one name, the package manager must never produce that graph. The invariant is
-therefore not a convenience — it is what makes the build expressible.
+Superseded by the foundations decision (docs/design/foundations-plan.md, Modules and packages):
+the resolver assigns one version per package name *and compatibility line*. A module's identity
+is no longer only its declared name. When one package is present on two lines, the build plan
+gives each instance's modules the line in their identity (`log.v1`, `log.v2`), and tells the
+compiler and the driver, through `--package-rule` rows, which instance owns each file and what each
+module name means inside each instance. A package sees only the lines it depends on. Requirements
+must lie within one line, so every edge names exactly one family. The resolver is the bounded,
+deterministic backtracking search described in docs/packages.md; the rounds below describe the
+original greedy design.
 
 ### 3.2 Why unification and not a SAT solver
 

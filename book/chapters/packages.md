@@ -31,24 +31,27 @@ grail tree                 # what the lock resolved to
 grail remove logging
 ```
 
-## One version per package name
+## One version per compatibility line
 
-A module's identity in Grail is its name: `use logging;` names one module. Two versions of
-`logging` in one program would be two modules with the same name, which the compiler refuses. So
-the resolver assigns exactly **one version per package name**, and every requirement on that name
-in the whole graph must be satisfied by it. When they cannot all be satisfied at once, that is a
-conflict, and the message names both sides:
+A compatibility line is the major version from 1 on (`1.x`), `0.minor` before 1.0 (`0.3.x`), or an
+exact `0.0.patch`. Within a line, every requirement in the graph must be satisfied by one version.
+Different lines are different packages: if `aaa` needs `log ^1.0` and `bbb` needs `log ^2.0`, the
+build has both. Each package sees only the line it depends on, so `log::v()` in `aaa` calls line 1
+and in `bbb` calls line 2. A package that does not depend on `log` cannot `use log`.
+
+A requirement must stay within one line. `^1.2`, `~1.4` and `>=1.2, <1.7` are accepted; `*` and
+`>=1.0` are refused because they span lines. A conflict within one line names both sides:
 
 ```
-error: no version of log satisfies all requirements:
+error: no version of log in line 1 satisfies all requirements:
   ^1.0 (from aaa 1.0.0)
-  ^2.0 (from bbb 1.0.0)
+  ^1.1 (from ccc 1.0.0)
 available: 1.0.0, 2.0.0
 ```
 
-Nothing is chosen behind your back: the highest version satisfying every requirement wins, and if
-that choice turns out to block a requirement discovered later, the resolver reports it instead of
-searching. You fix it with one line: pin the version you meant.
+The resolver tries locked versions first, then higher versions before lower ones. If a choice
+causes a conflict later, it tries the next version. The same manifest always yields the same lock.
+To choose a version yourself, pin it:
 
 ```toml
 [dependencies]

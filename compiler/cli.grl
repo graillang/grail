@@ -2126,6 +2126,67 @@ struct ModuleGroup {
     uses: u8[][],
     done: u64
 }
+// What a module name means in a package build: the plan's `--package-rule` rows say which
+// instance owns a file (`dir`) and which identity a name has inside it (`map`, only for a
+// package present on two compatibility lines). Elsewhere a name is its own identity.
+struct PackageView {
+    dir_owner: u8[][],
+    dirs: u8[][],
+    map_keys: u8[][],
+    map_idents: u8[][]
+}
+fn package_view<a>(command: &a u8[][]) -> PackageView {
+    mut v := PackageView { dir_owner: u8[][], dirs: u8[][], map_keys: u8[][], map_idents: u8[][] };
+    for i in command.len() {
+        arg := item(command, i);
+        if !starts_with(arg, "--package-rule=") {
+            continue;
+        }
+        mut cut := 15;
+        while (cut < arg.len()) && (arg[cut] != 58) {
+            cut += 1;
+        }
+        if cut + 5 > arg.len() {
+            continue;
+        }
+        owner := arg[15..cut].copy();
+        rest := arg[cut + 1..arg.len()].copy();
+        if starts_with(rest, "dir:") {
+            v.dir_owner.push(owner);
+            v.dirs.push(rest[4..rest.len()].copy());
+        } else if starts_with(rest, "map:") {
+            mut eqat := 4;
+            while (eqat < rest.len()) && (rest[eqat] != 61) {
+                eqat += 1;
+            }
+            if eqat < rest.len() {
+                v.map_keys.push(cat(cat(owner, ":"), rest[4..eqat]));
+                v.map_idents.push(rest[eqat + 1..rest.len()].copy());
+            }
+        }
+    }
+    return v;
+}
+fn view_module<a, b, d>(v: &a PackageView, path: &b [u8], name: &d [u8]) -> u8[] {
+    if v.map_keys.len() == 0 {
+        return copy(name);
+    }
+    mut best := 0;
+    mut owner := u8[];
+    for i in v.dirs.len() {
+        if (v.dirs[i].len() > best) && starts_with(path, v.dirs[i]) {
+            best = v.dirs[i].len();
+            owner = v.dir_owner[i].copy();
+        }
+    }
+    key := cat(cat(owner, ":"), name);
+    for i in v.map_keys.len() {
+        if eq(v.map_keys[i], key) {
+            return v.map_idents[i].copy();
+        }
+    }
+    return copy(name);
+}
 fn ident_byte(c: u8) -> bool {
     return ((c >= 97) && (c <= 122))
         || ((c >= 65) && (c <= 90))
@@ -2187,6 +2248,7 @@ fn source_start<a, b>(command: &a u8[][], asm: &b [u8]) -> u64 {
 // the base every module's code calls into, so that group is built first. Any other file without a
 // `module` line is the entry's, module `main`.
 fn source_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64) -> ModuleGroup[] {
+    view := package_view(command);
     mut groups := ModuleGroup[];
     mut slots := gc_zero_slots(32);
     count := command.len() - at - 1;
@@ -2198,9 +2260,12 @@ fn source_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64) -> Modu
             name = copy("runtime");
         }
         if info.module.len() != 0 {
-            name = info.module.copy();
+            name = view_module(&view, file, info.module);
         }
-        uses := info.uses.replace(u8[][]);
+        mut uses := info.uses.replace(u8[][]);
+        for u in uses.len() {
+            uses[u] = view_module(&view, file, uses[u]);
+        }
         g := group_table_find(&slots, &groups, name);
         if g == 0 {
             if (groups.len() + 1) * 2 >= slots.len() {
@@ -2437,6 +2502,7 @@ fn resolved_note<a, b, d, e>(store: &a mut Cache, note: &b [u8], command: &d u8[
 // scanning for a module set of its own, so a per-module build has a group for every module the program
 // has - including the standard ones - and no unit is compiled twice.
 fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list: &a [u8], quiet: bool = false) -> ModuleGroup[] {
+    view := package_view(command);
     mut probe := u8[][];
     for i in at {
         probe.push(item(&command, i));
@@ -2495,7 +2561,11 @@ fn resolved_groups<a, d>(store: &d mut Cache, command: &a u8[][], at: u64, list:
                 }
                 finfo := cache_file_info(&mut store, path, true);
                 script_file := (finfo.module.len() == 0).u8();
-                uses := finfo.uses;
+                name = view_module(&view, path, name);
+                mut uses := u8[][];
+                for u in finfo.uses.len() {
+                    uses.push(view_module(&view, path, finfo.uses[u]));
+                }
                 g := group_table_find(&slots, &groups, name);
                 if g == 0 {
                     if (groups.len() + 1) * 2 >= slots.len() {

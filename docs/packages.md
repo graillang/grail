@@ -73,24 +73,29 @@ copying it. Changing the export table requires updating the lock.
 | `~1` | `>=1.0.0 <2.0.0` |
 | `=1.2.3` | exactly that version |
 | `>=1.0, <1.5` | the intersection of the comparators |
-| `*` | any release |
+| `*` | refused for registry dependencies: it spans compatibility lines |
 
 A requirement only matches a pre-release when it names one (`=1.3.0-alpha.1`), so `1.2` never
 selects `1.3.0-alpha.1`.
 
 ## Resolution
 
-One version per package name, everywhere in the graph (module identity is the module *name*, so
-two versions of one package would be two modules with the same name). The resolver considers
-package names in sorted order. For each name it tries the locked version first when it still fits,
-then the remaining versions from highest to lowest. If a choice causes a conflict later, it removes
-that choice's requirements and tries the next version. The same inputs always yield the same
-solution. If every combination fails, the error names the requirements that conflict:
+One version per compatibility line: the major version from 1 on, `0.minor` before 1.0, or an
+exact `0.0.patch`. A registry requirement must lie within one line (`>=1.0` and `*` are refused).
+Two lines of one package are two packages, and each package sees the line it depends on. In such a
+graph, the line becomes part of the internal module identity (`log.v1`, `log.v2`); the source
+still writes `use log;`. The lock records both versions.
+
+The resolver considers packages in sorted order. For each one, it tries the locked version first
+when it still fits, then the remaining versions from highest to lowest. If a choice causes a
+conflict later, it removes that choice's requirements and tries the next version. The same inputs
+always yield the same solution. If every combination fails, the error names the requirements that
+conflict:
 
 ```
-error: no version of log satisfies all requirements:
+error: no version of log in line 1 satisfies all requirements:
   ^1.0 (from aaa 1.0.0)
-  ^2.0 (from bbb 1.0.0)
+  ^1.1 (from ccc 1.0.0)
 available: 1.0.0, 2.0.0
 ```
 

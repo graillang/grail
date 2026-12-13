@@ -2533,6 +2533,121 @@ pub fn manifest_report<a>(text: &a [u8]) -> u8[] {
     }
 }
 
+// A compatibility line: the major version from 1 on, `0.minor` for a nonzero minor, else the
+// exact `0.0.patch`. Versions of one package on different lines are separate packages.
+fn version_line<a>(v: &a Ver) -> u8[] {
+    if v.major != 0 {
+        return dec(v.major);
+    }
+    if v.minor != 0 {
+        return catb("0.", dec(v.minor));
+    }
+    return catb("0.0.", dec(v.patch));
+}
+fn line_end<a>(v: &a Ver) -> Ver {
+    if v.major != 0 {
+        return ver_new(v.major + 1, 0, 0, u8[]);
+    }
+    if v.minor != 0 {
+        return ver_new(0, v.minor + 1, 0, u8[]);
+    }
+    return ver_new(0, 0, v.patch + 1, u8[]);
+}
+fn ver_copy<a>(v: &a Ver) -> Ver {
+    return ver_new(v.major, v.minor, v.patch, u8[]);
+}
+// The one line a requirement selects from, or "" when its range is open or spans lines.
+pub fn requirement_line<a>(r: &a Req) -> u8[] {
+    if (r.any != 0) || (r.cmps.len() == 0) {
+        return u8[];
+    }
+    mut lo := ver_new(0, 0, 0, u8[]);
+    mut hi := ver_new(0, 0, 0, u8[]);
+    mut has_hi := false;
+    for i in r.cmps.len() {
+        c := &r.cmps[i];
+        v := &c.ver;
+        mut clo := ver_new(0, 0, 0, u8[]);
+        mut chi := ver_new(0, 0, 0, u8[]);
+        mut bounded := true;
+        if c.op == 0 {
+            clo = ver_copy(v);
+            chi = ver_new(v.major, v.minor, v.patch + 1, u8[]);
+        } else if (c.op == 1) || (c.op == 2) {
+            clo = ver_copy(v);
+            bounded = false;
+        } else if c.op == 3 {
+            chi = ver_new(v.major, v.minor, v.patch + 1, u8[]);
+        } else if c.op == 4 {
+            chi = ver_copy(v);
+        } else if c.op == 5 {
+            clo = ver_copy(v);
+            chi = caret_upper(c);
+        } else {
+            clo = ver_copy(v);
+            chi = tilde_upper(c);
+        }
+        if version_cmp(&clo, &lo) == 1 {
+            lo = clo;
+        }
+        if bounded && (!has_hi || (version_cmp(&chi, &hi) == 2)) {
+            hi = chi;
+            has_hi = true;
+        }
+    }
+    end := line_end(&lo);
+    if !has_hi || (version_cmp(&hi, &end) == 1) {
+        return u8[];
+    }
+    return version_line(&lo);
+}
+// The resolver's unit: a registry package is identified by its name and line, so `log ^1` and
+// `log ^2` select two packages. Path and git sources stay one package per name.
+fn edge_family<a, b>(name: &a [u8], kind: u64, req: &b [u8]) -> u8[] {
+    if kind != KIND_REGISTRY {
+        return copyb(name);
+    }
+    match requirement_parse(req) {
+        r: Req => {
+            line := requirement_line(&r);
+            if line.len() == 0 {
+                return copyb(name);
+            }
+            return cat3(name, "@", line);
+        },
+        bad: Err => {
+            return copyb(name);
+        }
+    }
+}
+fn cand_family<a, b>(name: &a [u8], kind: u64, version: &b [u8]) -> u8[] {
+    if kind != KIND_REGISTRY {
+        return copyb(name);
+    }
+    match version_parse(version) {
+        v: Ver => {
+            return cat3(name, "@", version_line(&v));
+        },
+        bad: Err => {
+            return copyb(name);
+        }
+    }
+}
+fn family_name<a>(family: &a [u8]) -> u8[] {
+    for i in family.len() {
+        if family[i] == '@' {
+            return head_from(family, 0, i);
+        }
+    }
+    return copyb(family);
+}
+fn family_display<a>(family: &a [u8]) -> u8[] {
+    name := family_name(family);
+    if name.len() == family.len() {
+        return name;
+    }
+    return cat3(name, " in line ", tail_from(family, name.len() + 1));
+}
 // ---- the resolver (section 3) ----
 // One version per name, every requirement on that name satisfied by it, found by bounded
 // backtracking. The engine is pure — it never reads a file — and reports what it needs through
@@ -2542,6 +2657,7 @@ const NEED_CANDIDATES: u64 = 1;
 const NEED_ERROR: u64 = 2;
 struct Edge {
     name: u8[],
+    family: u8[],
     req: u8[],
     from: u8[],
     kind: u64,
@@ -2552,6 +2668,7 @@ struct Edge {
 }
 struct Cand {
     name: u8[],
+    family: u8[],
     version: u8[],
     kind: u64,
     text: u8[],
@@ -2594,7 +2711,9 @@ fn edge_new(
     pin: u8[],
     dev: u64
 ) -> Edge {
+    family := edge_family(&name, kind, &req);
     return Edge {
+        family: family,
         name: name,
         req: req,
         from: from,
@@ -2618,7 +2737,9 @@ fn edge_copy<a>(e: &a Edge) -> Edge {
     );
 }
 fn cand_new(name: u8[], version: u8[], kind: u64, text: u8[]) -> Cand {
+    family := cand_family(&name, kind, &version);
     return Cand {
+        family: family,
         name: name,
         version: version,
         kind: kind,
@@ -2648,7 +2769,7 @@ fn engine_lock<a>(e: &a mut Engine, name: u8[], version: u8[]) {
 }
 fn engine_locked_version<a, b>(e: &a Engine, name: &b [u8]) -> u8[] {
     for i in e.locked.len() {
-        if eqb(e.locked[i], name) {
+        if eqb(e.locked[i], name) || eqb(cand_family(e.locked[i], KIND_REGISTRY, e.locked_versions[i]), name) {
             return copyb(e.locked_versions[i]);
         }
     }
@@ -2680,10 +2801,13 @@ fn engine_add_cand<a>(e: &a mut Engine, c: Cand) -> u64 {
     e.cands.push(c);
     return 0;
 }
+// Whether any candidate of the package was loaded, from any line: a line with none is a conflict
+// to report, not more candidates to load.
 fn engine_has_cands<a, b, c>(e: &a Engine, name: &b [u8], kind: u64, text: &c [u8]) -> bool {
+    package := family_name(name);
     for i in e.cands.len() {
         mut c := &e.cands[i];
-        if (c.kind == kind) && eqb(c.name, name) && eqb(c.text, text) {
+        if (c.kind == kind) && eqb(c.name, package) && eqb(c.text, text) {
             return true;
         }
     }
@@ -2694,7 +2818,7 @@ fn engine_edge_count<a, b>(e: &a Engine, name: &b [u8]) -> u64 {
     mut n: u64 = 0;
     for i in e.edges.len() {
         mut d := &e.edges[i];
-        if eqb(d.name, name) {
+        if eqb(d.family, name) {
             n += 1;
         }
     }
@@ -2705,7 +2829,7 @@ fn engine_match_edges<a, b, c>(e: &a Engine, name: &b [u8], version: &c [u8]) ->
         v: Ver => {
             for i in e.edges.len() {
                 mut d := &e.edges[i];
-                if !eqb(d.name, name) {
+                if !eqb(d.family, name) {
                     continue;
                 }
                 match requirement_parse(d.req) {
@@ -2764,7 +2888,7 @@ fn engine_select<a, d>(e: &a Engine, pi: u64, kind: u64, text: &d [u8]) -> u64 {
             if (c.kind != kind) || (c.yanked != 0) {
                 continue;
             }
-            if !eqb(c.name, name) || !eqb(c.text, text) {
+            if !eqb(c.family, name) || !eqb(c.text, text) {
                 continue;
             }
             if eqb(c.version, pref) {
@@ -2780,7 +2904,7 @@ fn engine_select<a, d>(e: &a Engine, pi: u64, kind: u64, text: &d [u8]) -> u64 {
         if (c.kind != kind) || (c.yanked != 0) {
             continue;
         }
-        if !eqb(c.name, name) || !eqb(c.text, text) {
+        if !eqb(c.family, name) || !eqb(c.text, text) {
             continue;
         }
         if !engine_cand_ok_for(e, &name, i) {
@@ -2798,11 +2922,11 @@ fn engine_select<a, d>(e: &a Engine, pi: u64, kind: u64, text: &d [u8]) -> u64 {
     return best;
 }
 fn engine_conflict<a, b, d>(e: &a Engine, name: &b [u8], kind: u64, text: &d [u8]) -> u8[] {
-    mut out := catb("no version of ", name);
+    mut out := catb("no version of ", family_display(name));
     pushb(&mut out, " satisfies all requirements:");
     for i in e.edges.len() {
         mut d := &e.edges[i];
-        if !eqb(d.name, name) {
+        if !eqb(d.family, name) {
             continue;
         }
         pushb(&mut out, "\n  ");
@@ -2811,10 +2935,11 @@ fn engine_conflict<a, b, d>(e: &a Engine, name: &b [u8], kind: u64, text: &d [u8
         pushb(&mut out, d.from);
         out.push(')');
     }
+    package := family_name(name);
     mut seen := u8[][];
     for i in e.cands.len() {
         mut c := &e.cands[i];
-        if (c.kind != kind) || !eqb(c.name, name) || !eqb(c.text, text) {
+        if (c.kind != kind) || !eqb(c.name, package) || !eqb(c.text, text) {
             continue;
         }
         mut dup := false;
@@ -2843,13 +2968,13 @@ fn engine_conflict<a, b, d>(e: &a Engine, name: &b [u8], kind: u64, text: &d [u8
     return out;
 }
 fn engine_source_conflict<a, b>(e: &a Engine, name: &b [u8]) -> u8[] {
-    mut out := catb("package ", name);
+    mut out := catb("package ", family_display(name));
     pushb(&mut out, " is required from two different sources:");
     mut kind: u64 = 99;
     mut text := u8[];
     for i in e.edges.len() {
         mut d := &e.edges[i];
-        if !eqb(d.name, name) {
+        if !eqb(d.family, name) {
             continue;
         }
         mut same := false;
@@ -2892,7 +3017,7 @@ fn cand_label<a>(e: &a Engine, ci: u64) -> u8[] {
 }
 fn engine_edge_name<a>(e: &a Engine, i: u64) -> u8[] {
     mut d := &e.edges[i];
-    return copyb(d.name);
+    return copyb(d.family);
 }
 fn engine_edge_from<a>(e: &a Engine, i: u64) -> u8[] {
     mut d := &e.edges[i];
@@ -2940,7 +3065,7 @@ fn engine_step<a>(e: &a mut Engine, pi: u64) -> u64 {
     mut text := u8[];
     for i in e.edges.len() {
         mut d := &e.edges[i];
-        if !eqb(d.name, name) {
+        if !eqb(d.family, name) {
             continue;
         }
         if kind == 99 {
@@ -2958,7 +3083,7 @@ fn engine_step<a>(e: &a mut Engine, pi: u64) -> u64 {
     mut want_pin := u8[];
     for i in e.edges.len() {
         mut d := &e.edges[i];
-        if eqb(d.name, name) && (d.pin_kind != PIN_NONE) {
+        if eqb(d.family, name) && (d.pin_kind != PIN_NONE) {
             want_pin_kind = d.pin_kind;
             want_pin = copyb(d.pin);
         }
@@ -2978,7 +3103,7 @@ fn engine_step<a>(e: &a mut Engine, pi: u64) -> u64 {
         e
             .wants
             .push(
-                Want { name: name, kind: kind, text: text, pin_kind: want_pin_kind, pin: want_pin }
+                Want { name: family_name(&name), kind: kind, text: text, pin_kind: want_pin_kind, pin: want_pin }
             );
         e.picks[pi].loaded = 1;
         return NEED_CANDIDATES;
@@ -3038,7 +3163,7 @@ fn engine_order<a, b>(e: &a Engine, pi: u64, kind: u64, text: &b [u8]) -> u64[] 
         }
         for i in e.cands.len() {
             c := &e.cands[i];
-            if (c.kind != kind) || (c.yanked != 0) || !eqb(c.name, name) || !eqb(c.text, text) {
+            if (c.kind != kind) || (c.yanked != 0) || !eqb(c.family, name) || !eqb(c.text, text) {
                 continue;
             }
             locked := (pref.len() != 0) && eqb(c.version, pref);
@@ -3095,6 +3220,15 @@ fn engine_search<a>(e: &a mut Engine) -> u64 {
     mut expansions := 0;
     while true {
         apply_choices(e, &choices);
+        for i in e.edges.len() {
+            d := &e.edges[i];
+            if (d.kind == KIND_REGISTRY) && eqb(d.family, d.name) {
+                mut msg := cat3("requirement <", d.req, "> on ");
+                msg = catb(msg, cat3(d.name, " (from ", d.from));
+                e.error = catb(msg, ") spans compatibility lines: use a range within one line, such as ^1.2");
+                return NEED_ERROR;
+            }
+        }
         mut consistent := true;
         for i in e.picks.len() {
             ci := e.picks[i].cand;
@@ -3119,7 +3253,7 @@ fn engine_search<a>(e: &a mut Engine) -> u64 {
             mut kind := 0;
             mut text := u8[];
             for i in e.edges.len() {
-                if eqb(e.edges[i].name, name) {
+                if eqb(e.edges[i].family, name) {
                     kind = e.edges[i].kind;
                     text = copyb(e.edges[i].text);
                     break;
@@ -4011,10 +4145,18 @@ fn lnode_new(name: u8[], version: u8[], source: u8[]) -> LNode {
 fn lock_new(root: u8[]) -> Lock {
     return Lock { root: root, nodes: LNode[] };
 }
-fn lock_find<a, b>(l: &a Lock, name: &b [u8]) -> u64 {
+fn lock_root<a>(l: &a Lock) -> u64 {
     for i in l.nodes.len() {
-        mut n := &l.nodes[i];
-        if eqb(n.name, name) {
+        if eqb(l.nodes[i].source, "root") {
+            return i;
+        }
+    }
+    return NO_INDEX;
+}
+// A package instance: one name can occur once per compatibility line.
+fn lock_find_v<a, b, c>(l: &a Lock, name: &b [u8], version: &c [u8]) -> u64 {
+    for i in l.nodes.len() {
+        if eqb(l.nodes[i].name, name) && eqb(l.nodes[i].version, version) {
             return i;
         }
     }
@@ -4585,7 +4727,7 @@ fn project_lock<a, b, c, d, f>(
     mut root := lnode_new(copyb(m.name), copyb(m.version), copyb("root"));
     for i in e.roots.len() {
         mut d := &e.roots[i];
-        mut v := pick_version(&e, d.name);
+        mut v := pick_version(&e, d.family);
         if v.len() != 0 {
             lock_add_dep(&mut root, copyb(d.name), v);
         }
@@ -4649,7 +4791,7 @@ fn project_lock<a, b, c, d, f>(
         node.manifest = manifest_key(&dep);
         for j in c.deps.len() {
             mut d := &c.deps[j];
-            mut v := pick_version(&e, d.name);
+            mut v := pick_version(&e, d.family);
             if v.len() != 0 {
                 lock_add_dep(&mut node, copyb(d.name), v);
             }
@@ -4662,14 +4804,14 @@ fn project_lock<a, b, c, d, f>(
 // Walk from the one root in parent-before-child order. A second root, a
 // disconnected component or a cycle leaves at least one node unvisited.
 fn lock_roles<a, b, c>(l: &a mut Lock, m: &b Manifest, writing: bool, err: &c mut u8[]) -> bool {
-    root := lock_find(&l, m.name);
-    if (root == NO_INDEX) || !eqb(l.root, m.name) || !eqb(l.nodes[root].source, "root") {
+    root := lock_root(&l);
+    if (root == NO_INDEX) || !eqb(l.root, m.name) || !eqb(l.nodes[root].name, m.name) {
         return stale_lock(err, m.name);
     }
     mut incoming := u64[];
     mut dev := u64[];
     for i in l.nodes.len() {
-        if lock_find(&l, l.nodes[i].name) != i {
+        if lock_find_v(&l, l.nodes[i].name, l.nodes[i].version) != i {
             return stale_lock(err, l.nodes[i].name);
         }
         incoming.push(0);
@@ -4677,7 +4819,7 @@ fn lock_roles<a, b, c>(l: &a mut Lock, m: &b Manifest, writing: bool, err: &c mu
     }
     for i in l.nodes.len() {
         for j in l.nodes[i].dep_names.len() {
-            dest := lock_find(&l, l.nodes[i].dep_names[j]);
+            dest := lock_find_v(&l, l.nodes[i].dep_names[j], l.nodes[i].dep_versions[j]);
             if (dest == NO_INDEX) || (dest == root) {
                 return stale_lock(err, l.nodes[i].dep_names[j]);
             }
@@ -4692,7 +4834,7 @@ fn lock_roles<a, b, c>(l: &a mut Lock, m: &b Manifest, writing: bool, err: &c mu
         at += 1;
         for j in l.nodes[i].dep_names.len() {
             name := copyb(l.nodes[i].dep_names[j]);
-            dest := lock_find(&l, name);
+            dest := lock_find_v(&l, name, l.nodes[i].dep_versions[j]);
             mut role := dev[i];
             if i == root {
                 for k in m.deps.len() {
@@ -4833,24 +4975,127 @@ pub fn plan(dev: u64) -> Plan {
 }
 // The driver passes a canonical list of module identities, direct edges and
 // exported paths to every unit. Identifiers contain neither ':' nor newline.
-fn package_rules<a, b, c>(rules: &a mut u8[], m: &b Manifest, dev: u64, owner: &c [u8]) {
-    for i in m.deps.len() {
-        if (m.deps[i].dev == 0) || (dev != 0) {
-            pushb(rules, cat3(owner, ":dep:", m.deps[i].name));
-            rules.push(10);
+// One package instance in a plan: the module identities it declares and the instances it uses.
+struct Inst {
+    id: u8[],
+    suffix: u8[],
+    node: u64,
+    dir: u8[],
+    files: u8[][],
+    mods: u8[][],
+    deps: u64[],
+    exports: u8[][]
+}
+fn line_of<a>(version: &a [u8]) -> u8[] {
+    match version_parse(version) {
+        v: Ver => {
+            return version_line(&v);
+        },
+        bad: Err => {
+            return copyb(version);
         }
     }
-    for i in m.exports.len() {
-        pushb(rules, cat3(owner, ":export:", m.exports[i]));
-        rules.push(10);
-    }
 }
-fn module_rule<a, b, c>(rules: &a mut u8[], owner: &b [u8], path: &c [u8]) {
-    name := module_decl_of(path);
-    if name.len() != 0 {
-        pushb(rules, cat3(owner, ":module:", name));
-        rules.push(10);
+fn push_rule<a, b, c, d>(rules: &a mut u8[], owner: &b [u8], kind: &c [u8], value: &d [u8]) {
+    pushb(rules, owner);
+    rules.push(':');
+    pushb(rules, kind);
+    rules.push(':');
+    pushb(rules, value);
+    rules.push(10);
+}
+// The rules the compiler and driver apply, the compiler without reading any manifest: which
+// instance owns each file and module identity, the name each identity has inside each instance,
+// the instances each may use, and what it exports. Identifiers contain neither ':' nor newline.
+fn instance_rules<a, b, c>(out: &a mut Plan, insts: &b Inst[], err: &c mut u8[]) -> bool {
+    // Module identities are global: two packages declaring one module is a duplicate definition.
+    mut ids := u8[][];
+    mut id_files := u8[][];
+    for x in insts.len() {
+        inst := &insts[x];
+        for k in inst.files.len() {
+            if inst.mods[k].len() == 0 {
+                continue;
+            }
+            ident := catb(inst.mods[k], inst.suffix);
+            for g in ids.len() {
+                if eqb(ids[g], ident) {
+                    mut msg := cat3("module <", inst.mods[k], "> is defined twice:\n  ");
+                    msg = catb(msg, cat3(id_files[g], "\n  ", inst.files[k]));
+                    set_err(err, msg);
+                    return false;
+                }
+            }
+            ids.push(ident);
+            id_files.push(copyb(inst.files[k]));
+        }
     }
+    pushb(&mut out.rules, catb(insts[0].id, ":root:\n"));
+    for x in insts.len() {
+        inst := &insts[x];
+        push_rule(&mut out.rules, inst.id, "dir", catb(inst.dir, "/"));
+        if x == 0 {
+            push_rule(&mut out.rules, inst.id, "dir", inst.files[0]);
+        }
+        mut names := u8[][];
+        mut idents := u8[][];
+        mut paths := u8[][];
+        for k in inst.files.len() {
+            if (x != 0) || (k != 0) {
+                out.modules.push(copyb(inst.files[k]));
+            }
+            if inst.mods[k].len() == 0 {
+                continue;
+            }
+            ident := catb(inst.mods[k], inst.suffix);
+            push_rule(&mut out.rules, inst.id, "module", ident);
+            names.push(copyb(inst.mods[k]));
+            idents.push(ident);
+            paths.push(copyb(inst.files[k]));
+        }
+        own := names.len();
+        for d in inst.deps.len() {
+            dep := &insts[inst.deps[d]];
+            push_rule(&mut out.rules, inst.id, "dep", dep.id);
+            for k in dep.files.len() {
+                if dep.mods[k].len() != 0 {
+                    names.push(copyb(dep.mods[k]));
+                    idents.push(catb(dep.mods[k], dep.suffix));
+                    paths.push(copyb(dep.files[k]));
+                }
+            }
+        }
+        // Inside one package a module name means one module.
+        for k in names.len() {
+            for g in k {
+                if eqb(names[g], names[k]) {
+                    mut msg := cat3("module <", names[k], "> is visible twice in package ");
+                    msg = catb(msg, cat3(inst.id, ":\n  ", paths[g]));
+                    set_err(err, cat3(msg, "\n  ", paths[k]));
+                    return false;
+                }
+            }
+            if !eqb(names[k], idents[k]) {
+                push_rule(&mut out.rules, inst.id, "map", cat3(names[k], "=", idents[k]));
+            }
+        }
+        for e in inst.exports.len() {
+            path := &inst.exports[e];
+            mut cut := 0;
+            while (cut + 1 < path.len()) && !((path[cut] == ':') && (path[cut + 1] == ':')) {
+                cut += 1;
+            }
+            module := head_from(path, 0, cut);
+            mut ident := copyb(module);
+            for k in own {
+                if eqb(names[k], module) {
+                    ident = copyb(idents[k]);
+                }
+            }
+            push_rule(&mut out.rules, inst.id, "export", catb(ident, tail_from(path, cut)));
+        }
+    }
+    return true;
 }
 pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
     mut out := plan_new();
@@ -4891,7 +5136,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         }
     }
     mut registry := project_registry_of(&m);
-    if !check_locked_manifest(&l, &m, registry, &mut err) || !lock_roles(&mut l, &m, false, &mut err) {
+    if !check_locked_manifest(&l, lock_root(&l), &m, registry, &mut err) || !lock_roles(&mut l, &m, false, &mut err) {
         // Even a stale lock cannot mask the compiler constraint at a new live path.
         for i in m.deps.len() {
             dep := &m.deps[i];
@@ -4909,57 +5154,109 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
     out.name = copyb(m.name);
     out.version = copyb(m.version);
     out.entry = path_join(dir, m.entry);
-    package_rules(&mut out.rules, &m, dev, m.name);
-    pushb(&mut out.rules, catb(m.name, ":root:\n"));
-    module_rule(&mut out.rules, m.name, out.entry);
-    // The root's own sources first (minus the entry), then every locked package in lock order.
-    root_files := src_files(dir);
-    for i in root_files.len() {
-        mut f := path_join(path_join(dir, "src"), root_files[i]);
-        if eqb(f, out.entry) {
-            continue;
-        }
-        module_rule(&mut out.rules, m.name, f);
-        out.modules.push(f);
-    }
+    root := lock_root(&l);
+    // Package instances: the root first, then every locked package in lock order.
+    mut order := u64[root];
     for i in l.nodes.len() {
-        mut n := &l.nodes[i];
-        if eqb(n.source, "root") {
-            continue;
-        }
-        if (n.dev != 0) && (dev == 0) {
-            continue;
-        }
-        pkg_dir := node_dir(&mut store, &n, dir, &mut err);
-        if pkg_dir.len() == 0 {
-            return plan_new();
-        }
-        dm := load_manifest_at(pkg_dir, &mut err);
-        if (err.len() != 0) || !dependency_version_ok(&dm, &mut err) {
-            return plan_new();
-        }
-        if !eqb(dm.name, n.name) {
-            stale_lock(&mut err, n.name);
-            return plan_new();
-        }
-        if !check_locked_manifest(&l, &dm, registry, &mut err) {
-            return plan_new();
-        }
-        package_rules(&mut out.rules, &dm, 0, dm.name);
-        files := src_files(pkg_dir);
-        if files.len() == 0 {
-            mut msg := catb("package ", n.name);
-            msg = catb(msg, " has no .grl files under src/");
-            set_err(err, msg);
-            return plan_new();
-        }
-        for j in files.len() {
-            path := path_join(path_join(pkg_dir, "src"), files[j]);
-            module_rule(&mut out.rules, dm.name, path);
-            out.modules.push(path);
+        if i != root {
+            order.push(i);
         }
     }
-    if !check_module_names(&out, dir, &mut err) {
+    mut insts := Inst[];
+    mut at_node := u64[];
+    for i in l.nodes.len() {
+        at_node.push(0);
+    }
+    for oi in order.len() {
+        i := order[oi];
+        mut n := &l.nodes[i];
+        if (i != root) && (n.dev != 0) && (dev == 0) {
+            continue;
+        }
+        mut files := u8[][];
+        mut src := u8[];
+        mut exports := u8[][];
+        if i == root {
+            src = path_join(dir, "src");
+            files.push(copyb(out.entry));
+            root_files := src_files(dir);
+            for k in root_files.len() {
+                f := path_join(src, root_files[k]);
+                if !eqb(f, out.entry) {
+                    files.push(f);
+                }
+            }
+            for k in m.exports.len() {
+                exports.push(copyb(m.exports[k]));
+            }
+        } else {
+            pkg_dir := node_dir(&mut store, &n, dir, &mut err);
+            if pkg_dir.len() == 0 {
+                return plan_new();
+            }
+            dm := load_manifest_at(pkg_dir, &mut err);
+            if (err.len() != 0) || !dependency_version_ok(&dm, &mut err) {
+                return plan_new();
+            }
+            if !eqb(dm.name, n.name) {
+                stale_lock(&mut err, n.name);
+                return plan_new();
+            }
+            if !check_locked_manifest(&l, i, &dm, registry, &mut err) {
+                return plan_new();
+            }
+            src = path_join(pkg_dir, "src");
+            found := src_files(pkg_dir);
+            if found.len() == 0 {
+                mut msg := catb("package ", n.name);
+                msg = catb(msg, " has no .grl files under src/");
+                set_err(err, msg);
+                return plan_new();
+            }
+            for k in found.len() {
+                files.push(path_join(src, found[k]));
+            }
+            for k in dm.exports.len() {
+                exports.push(copyb(dm.exports[k]));
+            }
+        }
+        // One name on two compatibility lines: both instances' modules get the line in their
+        // identity, so `log` in line 1 and `log` in line 2 are distinct modules.
+        mut same_name := 0;
+        for k in l.nodes.len() {
+            if eqb(l.nodes[k].name, n.name) {
+                same_name += 1;
+            }
+        }
+        mut id := copyb(n.name);
+        mut suffix := u8[];
+        if same_name > 1 {
+            line := line_of(n.version);
+            id = cat3(n.name, "@", line);
+            suffix = catb(".v", line);
+            for k in suffix.len() {
+                if (k > 1) && (suffix[k] == '.') {
+                    suffix[k] = '_';
+                }
+            }
+        }
+        mut mods := u8[][];
+        for k in files.len() {
+            mods.push(module_decl_of(files[k]));
+        }
+        insts.push(Inst { id: id, suffix: suffix, node: i, dir: src, files: files, mods: mods, deps: u64[], exports: exports });
+        at_node[i] = insts.len();
+    }
+    for x in insts.len() {
+        node := &l.nodes[insts[x].node];
+        for j in node.dep_names.len() {
+            t := lock_find_v(&l, node.dep_names[j], node.dep_versions[j]);
+            if (t != NO_INDEX) && (at_node[t] != 0) {
+                insts[x].deps.push(at_node[t] - 1);
+            }
+        }
+    }
+    if !instance_rules(&mut out, &insts, &mut err) {
         return plan_new();
     }
     return out;
@@ -5068,9 +5365,8 @@ fn edge_matches<a, b, c>(d: &a Dep, n: &b LNode, registry: &c [u8]) -> bool {
 }
 // Check both directions: every live dependency has exactly one matching edge, and
 // the edge count agrees. Never use a version from an edge without checking its node.
-fn check_locked_manifest<a, b, c, d>(l: &a Lock, m: &b Manifest, registry: &c [u8], err: &d mut u8[]) -> bool {
-    idx := lock_find(l, m.name);
-    if idx == NO_INDEX {
+fn check_locked_manifest<a, b, c, d>(l: &a Lock, idx: u64, m: &b Manifest, registry: &c [u8], err: &d mut u8[]) -> bool {
+    if (idx == NO_INDEX) || !eqb(l.nodes[idx].name, m.name) {
         return stale_lock(err, m.name);
     }
     n := &l.nodes[idx];
@@ -5081,81 +5377,21 @@ fn check_locked_manifest<a, b, c, d>(l: &a Lock, m: &b Manifest, registry: &c [u
             continue;
         }
         count += 1;
-        target := lock_find(l, dep.name);
-        if (target == NO_INDEX) || !edge_matches(&dep, &l.nodes[target], registry) {
-            return stale_lock(err, dep.name);
-        }
+        // A manifest names each dependency once, so its node has exactly one edge of that name.
+        mut target := NO_INDEX;
         mut hits := 0;
         for j in n.dep_names.len() {
-            if eqb(n.dep_names[j], dep.name) && eqb(n.dep_versions[j], l.nodes[target].version) {
+            if eqb(n.dep_names[j], dep.name) {
                 hits += 1;
+                target = lock_find_v(l, dep.name, n.dep_versions[j]);
             }
         }
-        if hits != 1 {
+        if (hits != 1) || (target == NO_INDEX) || !edge_matches(&dep, &l.nodes[target], registry) {
             return stale_lock(err, dep.name);
         }
     }
     if (count != n.dep_names.len()) || !eqb(n.version, m.version) || !eqb(n.manifest, manifest_key(&m)) {
         return stale_lock(err, m.name);
-    }
-    return true;
-}
-// Two packages shipping one module name would compile into a duplicate definition. Refuse it here,
-// naming the two files, because the compiler's message can only point at the generated paths.
-fn mod_name_slot<a, b, c>(slots: &a u64[], names: &b u8[][], name: &c [u8]) -> u64 {
-    mut h: u64 = 14695981039346656037;
-    for i in name.len() {
-        h = (h ^ name[i].u64()).wrap_mul(1099511628211);
-    }
-    mask := slots.len() - 1;
-    mut at := h & mask;
-    while slots[at] != 0 {
-        if eqb(names[slots[at] - 1], name) {
-            return at;
-        }
-        at = (at + 1) & mask;
-    }
-    return at;
-}
-fn check_module_names<a, b, c>(p: &a Plan, dir: &b [u8], err: &c mut u8[]) -> bool {
-    mut cap: u64 = 16;
-    need := (p.modules.len() + 2) * 2;
-    while cap < need {
-        cap = cap * 2;
-    }
-    mut slots := u64[];
-    for i in cap {
-        slots.push(0);
-    }
-    mut names := u8[][];
-    mut paths := u8[][];
-    entry_mod := module_decl_of(p.entry);
-    if entry_mod.len() != 0 {
-        names.push(entry_mod);
-        paths.push(copyb(p.entry));
-        at := mod_name_slot(&slots, &names, names[0]);
-        slots[at] = 1;
-    }
-    for i in p.modules.len() {
-        mut f := item(&p.modules, i);
-        mod_name := module_decl_of(f);
-        if mod_name.len() == 0 {
-            continue;
-        }
-        at := mod_name_slot(&slots, &names, mod_name);
-        if slots[at] != 0 {
-            j := slots[at] - 1;
-            mut msg := catb("module <", mod_name);
-            msg = catb(msg, "> is defined twice:\n  ");
-            msg = catb(msg, paths[j]);
-            msg = catb(msg, "\n  ");
-            msg = catb(msg, f);
-            set_err(err, msg);
-            return false;
-        }
-        names.push(mod_name);
-        paths.push(copyb(f));
-        slots[at] = names.len();
     }
     return true;
 }
@@ -5452,7 +5688,7 @@ fn tree_command<a>(args: &a u8[][]) -> u64 {
         }
         return fail(&mut err);
     }
-    ri := lock_find(&l, l.root);
+    ri := lock_root(&l);
     if ri == NO_INDEX {
         set_err(&mut err, "grail.lock has no entry for the root package");
         return fail(&mut err);
@@ -5478,7 +5714,7 @@ fn tree_children<a, b, c, d>(
 ) {
     for i in node.dep_names.len() {
         mut name := item(&node.dep_names, i);
-        ni := lock_find(l, name);
+        ni := lock_find_v(l, name, node.dep_versions[i]);
         mut indent := u8[];
         for j in depth {
             pushb(&mut indent, "  ");
@@ -5782,6 +6018,22 @@ fn add_command<a>(args: &a u8[][]) -> u64 {
     if kind == KIND_REGISTRY {
         add_text = copyb(registry);
     }
+    if (kind == KIND_REGISTRY) && eqb(req, "*") {
+        // An unversioned add takes the newest line; the requirement written is a caret on it.
+        if index_ensure(&mut store, registry, &mut err) != 0 {
+            return fail(&mut err);
+        }
+        cands := index_candidates(&store, registry, target, &mut err);
+        if err.len() != 0 {
+            return fail(&mut err);
+        }
+        for i in cands.len() {
+            if (cands[i].yanked == 0) && (eqb(req, "*") || version_gt(cands[i].version, req)) {
+                req = copyb(cands[i].version);
+            }
+        }
+    }
+    added_family := edge_family(&target, kind, &req);
     roots.push(
         edge_new(
             copyb(target),
@@ -5800,7 +6052,7 @@ fn add_command<a>(args: &a u8[][]) -> u64 {
     if err.len() != 0 {
         return fail(&mut err);
     }
-    mut version := pick_version(&e, target);
+    mut version := pick_version(&e, added_family);
     if version.len() == 0 {
         set_err(&mut err, "grail add: the new dependency did not resolve");
         return fail(&mut err);
