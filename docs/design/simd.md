@@ -19,7 +19,7 @@ The director approved these on 2026-11-17. The four marked ⚠ change earlier de
   explicit:
   - `T::load(src, i)` and `v.store(dst, i)` take a slice (`&[T]`, `&mut [T]`) or an array reference
     (`&[T; N]`, `&mut [T; N]`).
-  - There is one bounds check per vector: the last lane's index is checked as `src[i + lanes - 1]`
+  - Unless [proved in range](#proving-a-whole-vector), there is one bounds check per vector: the last lane's index is checked as `src[i + lanes - 1]`
     would be. An `i` so large that the sum wraps fails the same check.
   - A vector of elements (`T[]`) is reached through `&v[:]`.
 - **⚠ Aligned loads** (supersedes §2.1, "no aligned form"). `load_aligned`/`store_aligned` exist
@@ -89,13 +89,41 @@ Nothing is forwarded or moved across it.
    later call as arguments, the cold `rt_trap` of an overflow check included, and the allocas
    escape.
 4. 16-byte results cross as `topair`/`frompair` bitcasts, not i64 stores into the vector's storage.
-5. Slice loads use the typed accessors `rt_slot4`/`rt_slot` with their header fact. The lifter then
-   can use the shorter length to eliminate checks, but this is **not guaranteed**. Rechecking
-   `bench/simd_dot.grl` on Linux x86-64 at `3761884d` found two last-lane comparisons branching
-   to failure inside `f_main_dot` even in `--release` (`objdump -d --disassemble=f_main_dot`).
-   Testing both lengths directly or using `n - i >= 4` kept both checks. Native `--report-checks`
-   also reported both indices. A future optimisation needs to prove the entire access fits each
-   slice without wrapping; keep `simd-load-is-bounds-checked` as a negative control.
+5. Slice loads use the typed accessors with their header fact. The front end can now skip the
+   checked accessor before either backend runs (see below).
+
+### Proving a whole vector
+
+For a bare slice local `x` and `u64` local `i`, the front end asks the existing difference
+prover for `i - x.len() <= -lanes` **over the integers**. This proves both that the last lane
+fits and that adding the lane count cannot wrap. `i < x.len()` alone proves too little.
+`i + 4 <= x.len()` need not bound `i` either: in wrap mode even `u64::MAX` can pass it.
+Instead `bench/simd_dot.grl` checks each length is at least four before comparing `i` with
+both `nx - 4` and `ny - 4`. It processes only complete groups in the common prefix.
+
+Writes and mutable loans invalidate facts. Computed arguments, arrays, unproved bounds and
+`--verify-facts` keep the normal last-lane check, including carry detection. Aligned operations
+still check alignment. `bun tools/test-simd.mjs --bounds-only` checks emitted IR and runs
+exact-fit and out-of-bounds cases on x86-64.
+
+Dot on Linux x86-64 (Ryzen 9 7900X, clang 23.1.5): median ns/element over 11 interleaved runs
+on CPU 5 after one warmup, using the rounds from `tools/bench-simd.mjs`. The control builds
+the revised source with the old compiler.
+
+| Backend / overflow | e98ce851 | Control | New |
+| --- | ---: | ---: | ---: |
+| LLVM / wrap | 0.14635 | 0.14344 | 0.14195 |
+| LLVM / checked | 0.14315 | 0.14254 | 0.14282 |
+| Native / wrap | 1.04698 | 1.05016 | 1.03015 |
+| Native / checked | 1.04017 | 1.05038 | 1.02896 |
+
+In `f_main_dot`, both bounds failures disappear from emitted LLVM IR (two in both old builds).
+In wrap mode `objdump -d` shows two `cmp`/`jae` exits before the packed loads on the original,
+none on the control or new build: clang already optimises the revised guard. Native retains
+both last-lane checks on the control but neither with the proof. The timing differences are
+small; checked LLVM in particular was essentially unchanged.
+
+### Earlier S1 measurements
 
 **Measured** (x86-64, `bun tools/bench-simd.mjs`): the dot product of two 4096-element `f32`
 slices, one accumulator, against `bench/simd_dot.c` with SSE2 intrinsics and the same horizontal

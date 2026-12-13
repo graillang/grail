@@ -57452,23 +57452,51 @@ fn simd_vector_arg<a>(c: &a mut C, ty: u64) -> u64 {
     require_type(&mut c, v.ty, ty);
     return v.t;
 }
-// The address of elements `i .. i + lanes` of `src` - a slice (`&[T]`, `&mut [T]`) or a fixed array
-// behind a reference (`&[N]T`, `&mut [N]T`) of the vector's element type - checked once: the last
-// index is bounds-checked as `src[i + lanes - 1]` would be (an `i` so large that the sum wraps fails the
-// same check), then the first element's address is computed without a second check.
-fn simd_elements<a>(c: &a mut C, src: Val, index: u64, ty: u64, write: bool) -> u64 {
+// Use only bare locals: no subviews, field paths, computed indices or calls between the two
+// reads. The live facts already account for writes, loans and shadowing. Ask about the *integer*
+// difference i - len <= -lanes: this also proves i + lanes cannot wrap. An unproved addition
+// in a guard is an opaque term (pv_side), not a bound on i.
+fn pv_simd_range<a>(c: &a mut C, src: u64, idx: u64, lanes: u64) -> bool {
+    if (c.raw != 0) || (c.verify_facts != 0) || !pv_ir_live(&c) || (idx != src + 2) || (c.pos != idx + 1) {
+        return false;
+    }
+    if (kind_at(&mut c, src) != 1) || (kind_at(&mut c, idx) != 1) {
+        return false;
+    }
+    mut len := tok_text(&mut c, src);
+    term := tok_text(&mut c, idx);
+    base := find_local(&mut c, len);
+    if (base == 0) || (ty_kind(&mut c, local_ty(&mut c, base - 1)) != 27) || !pv_u64_term(&mut c, term) {
+        return false;
+    }
+    push_bytes(&mut len, ".len");
+    return pv_implies(&c.pv_facts, 1, term, len, 0 - lanes.i64());
+}
+// Parse (src, i) after the opening parenthesis. Unless the whole range is proved, check the
+// last lane once, saturating to UINT64_MAX on carry so a wrapped index always fails.
+fn simd_elements<a>(c: &a mut C, ty: u64, write: bool) -> u64 {
+    start := c.pos;
+    src := expr(&mut c, 0);
+    expect(&mut c, ",");
+    idx := c.pos;
+    index := simd_scalar_arg(&mut c, int_type(&mut c, 64, 0));
     elem := simd_elem(&mut c, ty);
     lanes := simd_lanes(&mut c, ty);
     width := simd_bits(&mut c, ty) / 8;
-    get(&mut c, index, "%rax");
-    o(&mut c, "addq $");
-    on(&mut c, lanes - 1);
-    o(&mut c, ",%rax\n");
-    ok := label(&mut c);
-    jump(&mut c, "jnc", ok);
-    o(&mut c, "movq $-1,%rax\n");
-    mark(&mut c, ok);
-    last := save(&mut c);
+    proved := pv_simd_range(&mut c, start, idx, lanes);
+    expect(&mut c, ")");
+    mut last := 0;
+    if !proved {
+        get(&mut c, index, "%rax");
+        o(&mut c, "addq $");
+        on(&mut c, lanes - 1);
+        o(&mut c, ",%rax\n");
+        ok := label(&mut c);
+        jump(&mut c, "jnc", ok);
+        o(&mut c, "movq $-1,%rax\n");
+        mark(&mut c, ok);
+        last = save(&mut c);
+    }
     mut st := src.ty;
     if ty_kind(&mut c, st) == 7 {
         if write && (ty_mode(&mut c, st) == 0) {
@@ -57499,8 +57527,10 @@ fn simd_elements<a>(c: &a mut C, src: Val, index: u64, ty: u64, write: bool) -> 
             checked = "rt_slot4";
             unchecked = "rt_slot4u";
         }
-        apply(&mut c, checked, two(src.t, last));
-        fact_seq_arg(&mut c, checked, src.t, st);
+        if !proved {
+            apply(&mut c, checked, two(src.t, last));
+            fact_seq_arg(&mut c, checked, src.t, st);
+        }
         at := apply(&mut c, unchecked, two(src.t, index));
         fact_seq_arg(&mut c, unchecked, src.t, st);
         return at;
@@ -57552,11 +57582,7 @@ fn simd_static<a, b>(c: &a mut C, ty: u64, name: &b [u8]) -> Val {
         return val(dst, ty);
     }
     if (same(name, "load") || same(name, "load_aligned")) && !mask {
-        src := expr(&mut c, 0);
-        expect(&mut c, ",");
-        index := simd_scalar_arg(&mut c, int_type(&mut c, 64, 0));
-        expect(&mut c, ")");
-        at := simd_elements(&mut c, src, index, ty, false);
+        at := simd_elements(&mut c, ty, false);
         if same(name, "load_aligned") {
             simd_check_aligned(&mut c, at, simd_words(&mut c, ty) * 8);
             dst := frame_alloc(&mut c, simd_words(&mut c, ty));
@@ -57616,12 +57642,7 @@ fn simd_method<a, b>(c: &a mut C, value: Val, name: &b [u8]) -> Val {
         return val(simd_emit(&mut c, "lane", ty, elem, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, k, false), elem);
     }
     if (same(name, "store") || same(name, "store_aligned")) && !mask {
-        dst := expr(&mut c, 0);
-        expect(&mut c, ",");
-        index := simd_scalar_arg(&mut c, int_type(&mut c, 64, 0));
-        expect(&mut c, ")");
-        at := simd_elements(&mut c, dst, index, ty, true);
-        // The copy's destination is the elements.
+        at := simd_elements(&mut c, ty, true);
         if same(name, "store_aligned") {
             simd_check_aligned(&mut c, at, simd_words(&mut c, ty) * 8);
             simd_copy_op(&mut c, "copyd", at, value.t, ty);

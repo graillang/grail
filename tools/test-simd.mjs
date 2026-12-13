@@ -6,8 +6,9 @@
 // `mulps`/`addps` of the source. A frame vector whose storage SROA cannot promote - a pointer phi, a
 // mixed i64/vector access, an address that escapes into a call - shows up here as a store and a load
 // per iteration.
-//   bun tools/test-simd.mjs [--compiler PATH]
+//   bun tools/test-simd.mjs [--compiler PATH] [--bounds-only]
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { root, buildCompiler, compileProgram } from './native.mjs';
 
@@ -26,6 +27,7 @@ const ok = (what, condition, detail = '') => {
 // Builds `program` with the LLVM backend, runs it, and checks its SIMD loop - found by what it is,
 // a backward conditional jump whose body has every instruction in `wanted` - stays in registers.
 function check(program, name, stdout, wanted, longest) {
+  if (process.argv.includes('--bounds-only')) return;
   const exe = compileProgram(compiler, [join(root, program)], work, { target: 'x86_64', backend: 'llvm', name });
   const ran = spawnSync(exe, [], { encoding: 'utf8' });
   ok(`${program} prints ${JSON.stringify(stdout)}`, ran.status === 0 && ran.stdout === stdout, `${ran.status} ${ran.stdout}${ran.stderr}`);
@@ -66,5 +68,33 @@ check('tests/simd/inline_loop.grl', 'p', '177\n', [/^mulps/, /^addps/], 12);
 // Loads straight from a `[f32; 16]` struct field, the structs flat in a vector: the array is the
 // load's source, never copied (docs/design/fixed-arrays.md section 6).
 check('tests/simd/array_field_loop.grl', 'q', '629\n', [/^movups\s+0x30\(/, /^addps/], 40);
+// Check the front end, not clang's ability to rediscover a bound. In verify mode both
+// last-lane failures must still be present in the unoptimised IR.
+for (const verifyFacts of [false, true]) {
+  const name = verifyFacts ? 'verified' : 'plain';
+  for (const [file, fn] of [['bench/simd_dot.grl', 'dot'], ['tests/simd/ranges.grl', 'copy_group']]) {
+    const exe = compileProgram(compiler, [join(root, file)], work, {
+      name: `${fn}-${name}`, target: 'x86_64', backend: 'llvm', overflow: 'wrap', verifyFacts,
+    });
+    const ir = readFileSync(`${exe}.s.ll`, 'utf8');
+    const body = ir.split('\n}').find(s => s.includes(`define internal i64 @"f_main_${fn}"(`));
+    ok(`${fn}: ${name} bounds checks`, body && (body.match(/call .*@"rt_fail"/g) ?? []).length === (verifyFacts ? 2 : 0));
+    const ran = spawnSync(exe, fn === 'dot' ? ['check'] : [''], { encoding: 'utf8' });
+    ok(`${fn}: ${name} result`, ran.status === 0 && ran.stdout === (fn === 'dot' ? '24570.375\n' : '14\n'), ran.stderr);
+  }
+}
+// In wrap mode a first-lane bound, overflowing guard, underflowing guard, loan, rebind or
+// proof for the wrong slice must not license the access. Each argument selects one failure.
+for (const backend of ['llvm', 'native']) {
+  const exe = compileProgram(compiler, [join(root, 'tests/simd/ranges.grl')], work, {
+    name: `ranges-${backend}`, target: 'x86_64', backend, overflow: 'wrap', verifyFacts: false,
+  });
+  const good = spawnSync(exe, [''], { encoding: 'utf8' });
+  ok(`${backend} exact fit`, good.status === 0 && good.stdout === '14\n', good.stderr);
+  for (const [i, last] of [4, '18446744073709551615', 3, 4, 3, 3].entries()) {
+    const ran = spawnSync(exe, ['x'.repeat(i + 1)], { encoding: 'utf8' });
+    ok(`${backend} range negative ${i + 1}`, ran.signal === 'SIGABRT' && ran.stderr.includes(`index ${last} out of bounds`), ran.stderr);
+  }
+}
 if (failed) process.exit(1);
 console.log('test-simd: ok');

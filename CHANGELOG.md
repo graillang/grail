@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **SIMD slice bounds:** Native and LLVM now omit the last-lane check when the prover shows the whole load or store fits without wrapping. `--verify-facts` keeps it. [Dot product and measurements](docs/design/simd.md#proving-a-whole-vector).
+
 - **Bounds-check safety:** The prover no longer assumes a conjunct across a top-level `||` or restores a shadowed bound after a write to its other operand.
 
 - **Parallel reductions:** `@deterministic` now checks both callbacks of `pool::reduce` with concrete closures. The ordered fold uses one fewer buffer, and the final range no longer overflows near `u64::MAX`. [Example and limits](docs/design/effects.md#ordered-parallel-reductions).
