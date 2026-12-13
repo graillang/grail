@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **f-string holes and evaluation order:** a hole reading the binding being assigned or called on (`v[i].file = f"{v[i].want_file}"`, `x.add(f"{x.len()}")`) is read before the target's loan is taken, as `format`'s arguments are. It is no longer refused.
+
 - **CI:** a push to `main` is gated by a run that finishes in about an hour: the tier-1 native corpora run in parallel parts (Windows ARM64 and macOS on a fixed sample), and the qemu suites, Intel macOS and the whole ARM64 and macOS corpora move to a nightly workflow. `GRAIL_TEST_SAMPLE=i/k` selects a fixed sample of the corpus and `GRAIL_TEST_SLOWEST=N` reports the slowest cases.
 
 - **Formatting:** one pass of `grail fmt` is a fixed point when the last field of a record literal fits only without its trailing comma (a nested record literal, a `string[..]` literal or a map constructor `[K: V]()` at exactly 100 columns): the comma now counts toward the width, so the field is broken in the first pass. `tools/fmt-corpus-test.mjs --extra DIR` checks `fmt(fmt(x)) == fmt(x)` over an outside tree too.

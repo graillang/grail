@@ -48925,7 +48925,7 @@ fn receiver_read_by_args<a>(c: &a mut C, dot: u64) -> bool {
     }
     close := ranges[ranges.len() - 1];
     for q in c.pos..close {
-        if (kind_at(&mut c, q) == 1) && same(tok_text(&mut c, q), root) {
+        if token_names(&mut c, q, root) {
             return true;
         }
     }
@@ -49111,12 +49111,12 @@ fn mut_path<a, b>(c: &a mut C, ranges: &b u64[], i: u64) -> u8[][] {
     }
     return path;
 }
-// 1 when argument `i` names `root` as a plain identifier anywhere among its tokens.
+// 1 when argument `i` names `root` anywhere among its tokens (an f-string hole included).
 fn argument_mentions<a, b, d>(c: &a mut C, ranges: &b u64[], i: u64, root: &d [u8]) -> bool {
     start := ranges[2 * i];
     end := ranges[2 * i + 1];
     for q in start..end {
-        if (kind_at(&mut c, q) == 1) && same(tok_text(&mut c, q), root) {
+        if token_names(&mut c, q, root) {
             return true;
         }
     }
@@ -52716,6 +52716,24 @@ fn fstring_spec_colon<a>(text: &a [u8], from: u64, to: u64) -> u64 {
 }
 // The names the holes of the f-string token at `p` read (nested f-strings included): what a
 // closure around it captures, since the holes compile from virtual sources of their own.
+// Whether token `p` reads the binding `name`: the identifier itself, or an f-string whose holes name
+// it. A scan that decides evaluation order from the tokens a right side or an argument holds sees
+// `f"{v.len()}"` read `v` exactly as `format("{}", v.len())` does.
+fn token_names<a, b>(c: &a mut C, p: u64, name: &b [u8]) -> bool {
+    k := kind_at(&mut c, p);
+    if k == 1 {
+        return same(tok_text(&mut c, p), name);
+    }
+    if k == 8 {
+        holes := fstring_names(&mut c, p);
+        for h in holes.len() {
+            if same(holes[h], name) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 fn fstring_names<a>(c: &a mut C, p: u64) -> u8[][] {
     st := c.toks[p].start;
     en := c.toks[p].end;
@@ -73037,9 +73055,9 @@ fn chain_head_mentioned<a>(c: &a mut C, start: u64, op: u64) -> bool {
         if (k == 59) && (depth == 0) {
             return false;
         }
-        // Any mention counts, including one inside a call's arguments (`format("{}", v[i].f)`):
-        // that is a read of the head while the write target's loan would be live.
-        if (k == 1) && same(tok_text(&mut c, p), name) {
+        // Any mention counts, including one inside a call's arguments (`format("{}", v[i].f)`) or
+        // an f-string hole: that is a read of the head while the write target's loan would be live.
+        if token_names(&mut c, p, name) {
             return true;
         }
         if (k == 40) || (k == 91) || (k == 123) {
