@@ -259,8 +259,8 @@ use arena;
 mut a := arena::Pool<Node>::new();
 root := a.insert(Node { weight: 1 });
 child := a.insert(Node { weight: 2 });
-println("{}", a.get(&root)!.weight);
-taken := a.remove(&child)!; // the value comes back, still owned
+println("{}", a.get(&root).expect("root is still in the arena").weight);
+taken := a.remove(&child).expect("child is still in the arena"); // the value comes back, still owned
 ```
 
 `get` and `get_mut` borrow from the pool. An ID from another pool, or one invalidated by

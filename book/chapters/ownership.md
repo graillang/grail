@@ -70,8 +70,8 @@ still a conflict.
 
 `&expression` keeps a temporary alive until the end of the enclosing block, like a hidden
 binding, so the reference can outlive its statement but never its block. For a place followed by
-postfix `!` or `?`, extraction comes first: `take(&value!)` borrows the extracted temporary, like
-`take(&(value!))`. `take(&value?)` returns early on failure before it makes the borrow.
+postfix `?`, extraction comes first: `take(&value?)` returns early on failure before it borrows the
+extracted temporary, like `take(&(value?))`.
 
 {{example:borrow-temporary}}
 

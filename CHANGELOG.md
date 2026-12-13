@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Breaking: `expect(reason)` replaces postfix `!`.** `x.expect("why it must be there")` gives the value of a `T?`, `E!T`, `!T` or task outcome, or fails the task with the reason. The reason is evaluated only on that path. Postfix `!` and `unwrap()` are removed. `?`, `??` and `expect` select by tag and refuse plain unions and custom enums, even with two variants (use `match`). A missing key in `m[k]` now reports "the map has no entry for the key". [Errors](book/chapters/enums-and-errors.md)
+
 - **Formatting:** long lines break at the loosest operators first, keep generic bounds and closure parameters whole, keep hand-broken parameter lists one per line, and accept value parameters such as `Bounded<T, @N: u64>`.
 
 - **Formatting:** a reference written against the `!` of an error type (`u64!&[u8]`, `Error!&a str`) or after a prefix `!` is no longer split by `grail fmt`.

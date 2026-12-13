@@ -31,8 +31,8 @@ returns the normalised root. `authority::Error` has `show()` and carries the OS 
 so a missing file is `not found` while a path outside the grant is `denied by authority`.
 
 ```grl
-a := authority::open_read("/data")!;
-data := authority::read_file(&a, "reports/q3.txt")!;  // reads /data/reports/q3.txt
+a := authority::open_read("/data").expect("open_read succeeds");
+data := authority::read_file(&a, "reports/q3.txt").expect("read_file succeeds");  // reads /data/reports/q3.txt
 match authority::read_file(&a, "../etc/passwd") {
     e: authority::Error => { /* denied by authority */ },
     _ => {}

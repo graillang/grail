@@ -87,7 +87,7 @@ match try_join(t) {           // or inspect both arms
 
 | field | type | meaning |
 | --- | --- | --- |
-| `kind` | `u64` | which failure: 1 index, 2 arithmetic overflow, 3 negative-to-unsigned, 4 no matching variant, 5 division by zero, 6 unwrap of None/Err, 7 range, 8 pop from empty, 9 byte range, 10 C array length, 11 index, 12 assertion, 13 explicit `task_fail` - the numbers `rt_fail` already uses |
+| `kind` | `u64` | which failure: 1 index, 2 arithmetic overflow, 3 negative-to-unsigned, 4 no matching variant, 5 division by zero, 6 missing map key, 7 range, 8 pop from empty, 9 byte range, 10 C array length, 11 index, 12 assertion, 13 explicit `task_fail`, 25 `expect` with a literal reason - the numbers `rt_fail` already uses |
 | `message` | `string` | the human text without its `error: ` prefix and without the location, e.g. `index 7 out of bounds for length 3`, or the text an explicit `task_fail` gave |
 | `site` | `string` | ` --> file:line:col` of the statement that failed, the line the report would print first; empty when the program carries no site table, which is every build but the native one (`native.grl site_table_on`: no table with `--debug`, `--split`, `--no-error-sites`, `--backend=llvm`, or on macOS) |
 

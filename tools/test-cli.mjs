@@ -398,7 +398,7 @@ fn unused() { println(expired(&Live { offset: 0 })); }
   assert.equal(random.match(/host::random_u64/g)?.length, 1);
   assert.match(report('use hashmap; fn main(){ m := [u64: u64]::with_seed(1, 2); println(m.len()); }'), /no host inputs found/);
   checks += 3;
-  const fsInputs = report('use fs; fn main(){ fs::write_atomic("output", "value")!; }');
+  const fsInputs = report('use fs; fn main(){ fs::write_atomic("output", "value").expect("write the output"); }');
   assert.match(fsInputs, /main -> write_atomic -> temporary_name -> host::random_u64/);
   assert.match(report('fn apply(f: Fn(u64) -> u64) -> u64 { return f(1); } fn main(){ println(apply(|x: u64| -> u64 x + 1)); }'), /main -> apply -> unknown:/);
   assert.doesNotMatch(run(['check', file]).stdout, /potential host inputs/);

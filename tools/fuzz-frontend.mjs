@@ -13,7 +13,7 @@
 //   fine  the compiler exits 0, or exits 1 with a diagnostic: `error: ...` / `error[Exxxx]: ...`
 //         followed by a `-->` location. That is the language refusing a program, which is the job.
 //   bug   the compiler died: killed by a signal, a runtime check inside the compiler
-//         ("index N out of bounds", "assertion failed", "unwrap of None or Err", "arithmetic
+//         ("index N out of bounds", "assertion failed", "the map has no entry for the key", "arithmetic
 //         overflow"...), an internal error, or a run that outlived --timeout.
 //   other anything else: a diagnostic without a location, a driver failure, ...
 //
@@ -289,7 +289,7 @@ const INTERNAL_MESSAGES = [
   /^index -?\d+ out of bounds for length -?\d+$/,
   /^index out of bounds$/,
   /^range -?\d+\.\.-?\d+ out of bounds$/,
-  /^unwrap of None or Err$/,
+  /^the map has no entry for the key$/,
   /^arithmetic overflow$/,
   /^division by zero$/,
   /^pop from an empty vector$/,

@@ -30,7 +30,7 @@ FREED = """use thread;
 fn main() {
     t := thread::spawn<u64>(thread::config(), |c: &thread::Ctx| -> u64 { mut x := 0; r := &x;
         return thread::scope(|s| -> u64 {
-            h := s.spawn(|| -> u64 { return r.*; }); task_fail("oops"); return h.join(); }); })!;
+            h := s.spawn(|| -> u64 { return r.*; }); task_fail("oops"); return h.join(); }); }).expect("spawn");
     match t.try_join() { v: u64 => println(v), f: TaskFailure => println(f.kind) }
 }"""
 POISON = """use thread; use sync;
@@ -93,10 +93,10 @@ fn main() { println(task_scope(0, body)); }"""
                     '(FnMut() -> u64)[] }; h.join(); }', ''),
         ('private', 'use thread; fn main() { h := thread::Thread<u64> { result: 1 }; h.join(); }',
          'private field'),
-        ('detach', spawn + '|c: &thread::Ctx| -> u64 { r[0] })!; h.detach(); }', ''),
+        ('detach', spawn + '|c: &thread::Ctx| -> u64 { r[0] }).expect("spawn"); h.detach(); }', ''),
         ('job', 'use pool; fn main() { v := u64[1]; r := v; h := pool::spawn<u64>(|| -> u64 r[0]); }', ''),
         ('affine', 'handle H; ' + spawn.replace('r := v', 'mut f: H') +
-         '|c: &thread::Ctx| -> u64 { if f == f { return 1; } return 0; })!; }', 'thread-affine'),
+         '|c: &thread::Ctx| -> u64 { if f == f { return 1; } return 0; }).expect("spawn"); }', 'thread-affine'),
         ('erase', erased, 'does not say what it captured'),
         ('bound', erased.replace('<Owned>', '<Send, Owned>'), ''),
         ('split', split, ''),

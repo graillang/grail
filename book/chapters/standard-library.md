@@ -25,7 +25,7 @@ fn main() {
     text := "Grail by example".text();
     assert(text.starts_with("Grail"));
     assert(text.ends_with("example"));
-    start := text.find(" by ")!; // Some(index); ! aborts on None
+    start := text.find(" by ").expect("the title names an author"); // Some(index); the task fails on None
     replaced := text.replace("example", "code");
     println(replaced);
     println(start.to_string()); // an integer method
@@ -93,8 +93,8 @@ use ip;
 use socket;
 
 fn main() {
-    everything := ip::Ip::parse("::")!;
-    listener := socket::bind(&everything, 0, false)!; // dual-stack: :: plus mapped IPv4
+    everything := ip::Ip::parse("::").expect("`::` is an address");
+    listener := socket::bind(&everything, 0, false).expect("bind to any port"); // dual-stack: :: plus mapped IPv4
     println(listener.family()); // 6
     println(listener.port() > 0); // the kernel picked a port
     listener.close();
@@ -179,16 +179,16 @@ use net;
 use io;
 
 fn client(port: u64, unused: u64) -> u64 {
-    mut stream := net::connect("127.0.0.1", port)!;
+    mut stream := net::connect("127.0.0.1", port).expect("the server is listening");
     stream.write_all("hello");
     stream.close();
     1
 }
 
 fn serve<s>(scope: &s Scope<u64>, unused: u64) -> u64 {
-    listener := net::bind("127.0.0.1", 0)!;
+    listener := net::bind("127.0.0.1", 0).expect("bind to any port");
     peer := scope.spawn(listener.port(), client);
-    mut stream := listener.accept()!;
+    mut stream := listener.accept().expect("a client connects");
     data := stream.read_all();
     stream.close();
     listener.close();
@@ -229,12 +229,12 @@ fn main() -> u64 {
             mut client := ready;
             // The address is a dotted quad: the runtime has no name lookup. The third argument is
             // the name the certificate must carry, and it is what SNI sends.
-            mut s := client.connect("93.184.216.34", 443, "example.com")!;
+            mut s := client.connect("93.184.216.34", 443, "example.com").expect("TLS handshake");
             println(s.version()); // TLSv1.3
             println(s.alpn()); // h2
             mut request: string = "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n";
-            s.write_all(request)!;
-            body := s.read_all()!;
+            s.write_all(request).expect("send the request");
+            body := s.read_all().expect("read the response");
             println(body.len() > 0);
             s.close();
         },
@@ -277,17 +277,17 @@ stops the program; `!` is still there when a caller decides a failure cannot be 
 use fs;
 
 fn main() {
-    fs::create_dir_all("out/reports")!;
-    fs::write_atomic("out/reports/today.txt", "42 sales")!;
-    text := fs::read_text("out/reports/today.txt")!; // UTF-8 is checked
-    md := fs::metadata("out/reports/today.txt")!;
+    fs::create_dir_all("out/reports").expect("create out/reports");
+    fs::write_atomic("out/reports/today.txt", "42 sales").expect("write the report");
+    text := fs::read_text("out/reports/today.txt").expect("read the report back"); // UTF-8 is checked
+    md := fs::metadata("out/reports/today.txt").expect("the report exists");
     println(text);
     println(md.size());
     println(md.modified.unix_seconds() > 0);
-    for entry in fs::walk("out", fs::walk_options())! {
+    for entry in fs::walk("out", fs::walk_options()).expect("list out") {
         println(entry.path());
     }
-    fs::remove_dir_all("out")!;
+    fs::remove_dir_all("out").expect("remove out");
 }
 ```
 
@@ -320,7 +320,7 @@ fn main() {
     argv.push("/bin/sh".copy());
     argv.push("-c".copy());
     argv.push("echo out; echo err 1>&2; exit 3".copy());
-    captured := process::run(&argv)!; // stdout and stderr, separately, capped
+    captured := process::run(&argv).expect("start the command"); // stdout and stderr, separately, capped
     println(captured.code()); // 3
     println(captured.out()); // out
     println(captured.err()); // err
@@ -328,7 +328,7 @@ fn main() {
     victim.push("/bin/sh".copy());
     victim.push("-c".copy());
     victim.push("kill -9 $$".copy());
-    killed := process::run(&victim)!;
+    killed := process::run(&victim).expect("start the command");
     println(killed.show_status()); // killed by signal 9 (SIGKILL)
 }
 ```
@@ -357,7 +357,7 @@ use tz;
 use time;
 
 fn main() {
-    zone := tz::available("Europe/Berlin")!; // ! aborts when the machine has no tzdata
+    zone := tz::available("Europe/Berlin").expect("tzdata is installed"); // fails the task without tzdata
     println(zone.offset_at(1767222000)); // 3600, CET
     println(zone.abbreviation_at(1780000000)); // CEST
     println(zone.to_local(1780000000).show()); // the wall clock there
@@ -396,9 +396,9 @@ those bytes back as a view with no copy in between.
 use utf8;
 
 fn main() {
-    text := utf8::Utf8String::from_bytes("caf\\u{e9} \\u{4e16}\\u{754c}")!; // or the offset that refused
+    text := utf8::Utf8String::from_bytes("caf\\u{e9} \\u{4e16}\\u{754c}").expect("valid UTF-8"); // or the offset that refused
     println(text.char_count());
-    left := text.slice_chars(0, 4)!; // character boundaries, checked
+    left := text.slice_chars(0, 4).expect("four characters"); // character boundaries, checked
     println(left.concat(&text).show());
     println(text.as_bytes().len()); // the bytes, without a copy
     for c in text.chars() {

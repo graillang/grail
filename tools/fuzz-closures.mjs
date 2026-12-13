@@ -65,7 +65,7 @@ fn call_keep<F: Fn() -> u64>(f: F) -> u64 { k := keep(f); g := &k.f; return g();
 const transforms = [
   // name, needs the value to be a local, produces lines and the new variable's name
   { name: 'field', make: (v, n) => [`h${n} := Hold { f: ${v} };`, `c${n} := h${n}.f;`] },
-  { name: 'vector', make: (v, n) => [`mut vs${n} := (Fn<Owned>() -> u64)[];`, `vs${n}.push(${v});`, `c${n} := vs${n}.pop()!;`] },
+  { name: 'vector', make: (v, n) => [`mut vs${n} := (Fn<Owned>() -> u64)[];`, `vs${n}.push(${v});`, `c${n} := vs${n}.pop().expect("the vector is not empty");`] },
   { name: 'returned', make: (v, n) => [`c${n} := give(${v});`] },
   { name: 'nested', make: (v, n) => [`inner${n} := ${v};`, `c${n} := || -> u64 inner${n}();`] },
   { name: 'alias', make: (v, n) => [`c${n} := ${v};`] },
@@ -122,7 +122,7 @@ function classify(c, r) {
   if (r.signal) return { verdict: 'bug', why: `signal ${r.signal}` };
   if (r.status === 0) return r.out === c.expected ? { verdict: 'fine' } : { verdict: 'bug', why: `printed ${JSON.stringify(r.out)}, expected ${JSON.stringify(c.expected)}` };
   const text = r.err + r.out;
-  if (/internal|assertion failed|out of bounds|unwrap of None/.test(text)) return { verdict: 'bug', why: text.split('\n')[0] };
+  if (/internal|assertion failed|out of bounds|the map has no entry/.test(text)) return { verdict: 'bug', why: text.split('\n')[0] };
   if (/^error(\[E\d+\])?: /m.test(text) && / --> /.test(text)) return { verdict: 'fine', why: `refused: ${text.split('\n')[0]}` };
   return { verdict: 'bug', why: `exit ${r.status}: ${text.split('\n')[0]}` };
 }

@@ -31,8 +31,8 @@ is still indexing: `v[0]`, `f()[0]`. Owned elements (strings, vectors, records
 that own data) cannot be repeated, since each copy would share one owner; build those with `push`.
 `values.push(value)` consumes an element, and `values.pop()` takes the last one off as an option:
 `Some(element)`, or `None` when the vector is empty, so `while let Some(x) = values.pop() { ... }`
-empties it and `if let Some(x) = values.pop()` handles both cases. `values.pop()!` insists there
-is one, and stops the program with `pop from an empty vector` when there is not. A vector's buffer
+empties it and `if let Some(x) = values.pop()` handles both cases. `values.pop().expect("reason")`
+insists there is one, and fails the task with the reason when there is not. A vector's buffer
 of 512 bytes or more starts on a 64-byte boundary (a cache line, and enough for any SIMD load); a
 smaller one starts on a 16-byte boundary.
 
@@ -159,7 +159,7 @@ numbers.
 - **Where arrays live.** In locals, as fields of structs, tuples and generic records (inline, as a
   plain record's fields are), as `T?` options and `enum` / `E!T` variant payloads, and as the
   elements of a vector: `([4]f32)[]` stores its elements back to back, a C `float[n][4]`, with
-  `push`, `insert`, `remove`, `pop`, `pop()!`, indexing and iteration. Elements are numbers, C
+  `push`, `insert`, `remove`, `pop`, `pop().expect(..)`, indexing and iteration. Elements are numbers, C
   handles and pointers, records, owners or arrays.
 - **C structs.** An `@c struct` field `[N]T` is an array: `d.ids[3]` and `d.ids[3] = 7`
   work in place, `&d.name` is a `&[u8]`, `d.ids = [1, 2, 3, 4]` assigns it whole, and reading the

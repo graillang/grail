@@ -898,7 +898,7 @@ def U01(c):
         "x:=utf8::Utf8String {..};",
     ]:
         c.check("forge", "use utf8; fn main(){" + body + "}", "U01")
-    c.check("validated", 'use utf8; fn main(){x:=utf8::from_bytes(b"abc")!; println(x.as_bytes());}')
+    c.check("validated", 'use utf8; fn main(){x:=utf8::from_bytes(b"abc").expect("abc is valid UTF-8"); println(x.as_bytes());}')
 
 
 def U02(c):

@@ -52,21 +52,27 @@ to a binding that is not `mut` and holds an optional of a value that owns nothin
 `if let Some(s) = s`, which moves the value out. A structural union such as `T | U` holds a value of either member type: return a member
 directly and match it by type. Matches must cover every member, or use a final `_` arm.
 
-A result `F!S` separates success alternatives from failure alternatives. Postfix `?` returns a
-failure member to a compatible result return, while postfix `!` extracts success and aborts on
-failure. `?` yields `S`; every `F` must map to a distinct failure alternative in the caller's result,
-and a failure cannot silently become the caller's success.
+A result `F!S` separates success alternatives from failure alternatives. Three operations take it
+apart, and they work only on `T?` and results (`F!S`, `!T` and task outcomes):
 
-`?` requires an explicit success/failure shape:
+| operation | on success | on `None` or a failure |
+| --- | --- | --- |
+| `x?` | the success value | returns the failure (or `None`) from the enclosing function |
+| `x ?? fallback` | the success value | evaluates `fallback`, which may also leave |
+| `x.expect("reason")` | the success value | evaluates the reason and fails the task with it |
+
+`?` yields `S`; every `F` must map to a distinct failure alternative in the caller's result, and a
+failure cannot silently become the caller's success. `None` propagates only into a `T?` return:
+write `x.ok_or(error)?` to turn it into a failure.
 
 | operand | success member |
 | --- | --- |
 | `T?` | `Some(T)` |
 | a result union `F!S` | its declared success members |
 
-Use `match` for a plain union or a custom enum; `?` never assigns meaning based on the order
-of its members or variants. If a plain union is intended as a result, write `F!S` at the
-producer and in the caller's result type. This restriction is on `?`; postfix `!` was not changed.
+The branch is chosen by the value's tag, never by the order of members or variants. A plain union
+or a custom enum has no failure alternative, so it is taken apart with `match`. If a plain union is
+intended as a result, write `F!S` at the producer and in the caller's result type.
 
 A union may contain records, vectors, maps and optional values. Type arguments compose:
 `io::Error!u8[]`, `[K: V]?`, and `(u64 | string)[]` are all ordinary types. Parentheses are
@@ -98,8 +104,8 @@ member twice.
 {{example:errors}}
 
 Propagation is an early return with cleanup, not an exception or a garbage-collector operation.
-`!` is appropriate for an invariant, not routine failure handling. For expected failures, match
-all member types or propagate failures to a caller.
+`expect` is for an invariant, and its reason says why the value must be there; it is not routine
+failure handling. For expected failures, match all member types or propagate failures to a caller.
 
 ## Inferred error unions (`error` and `!T`)
 
@@ -144,9 +150,9 @@ fn load_count(mode: u64) -> !u64 {
 
 ## Optional combinators
 
-`T?` provides methods that transform or unwrap without panicking: `is_some`, `is_none`,
+`T?` provides methods that transform or unwrap without failing: `is_some`, `is_none`,
 `unwrap_or` (or `??`), `map`, and `ok_or` (which turns `None` into the explicit result union `E!T`).
-`unwrap()` and postfix `!` remain explicit aborts for invariant bugs.
+`expect(reason)` is the one extraction that fails the task, for invariant bugs.
 
 ## A standard error value
 

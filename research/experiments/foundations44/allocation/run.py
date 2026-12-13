@@ -72,7 +72,7 @@ def inventory():
 LIT = '''use env;
 use strings;
 fn f(a: u64) -> u64 { s := "abc"; return s.len() + a; }
-fn main() { n := env::args()[2].parse_u64()!; mut t := 0; for i in n { t += f(i); } println(t); }
+fn main() { n := env::args()[2].parse_u64().expect("a count"); mut t := 0; for i in n { t += f(i); } println(t); }
 '''
 OOM = '''fn grow(n: u64, unused: u64) -> u64 { mut v := u64[]; for i in n { v.push(i); } return v.len(); }
 fn run<s>(scope: &s Scope<u64>, unused: u64) {

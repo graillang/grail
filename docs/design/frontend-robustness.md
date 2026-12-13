@@ -32,7 +32,7 @@ is refused before the front end ever reads it.
 **Classification.** `fine` is the language refusing a program: exit 0, or exit 1 with `error: ...` or
 `error[Exxxx]: ...` followed by a `-->` location. `bug` is the compiler dying: killed by a signal, or
 its own runtime reporting `assertion failed`, `index N out of bounds for length M`, `range A..B out
-of bounds`, `unwrap of None or Err`, `arithmetic overflow`, `stack overflow`, `the program aborted`,
+of bounds`, `the map has no entry for the key`, `arithmetic overflow`, `stack overflow`, `the program aborted`,
 `note: this is a compiler bug`, or a run that outlives `--timeout`. Everything else is reported as
 itself under `other`, with the reason, because a classification that cannot say "I do not know"
 hides bugs.

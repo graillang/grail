@@ -138,7 +138,7 @@ struct Node { next: rc::Arc<Mutex<Node>>?, id:u64 }
 fn link(n:&mut Node, other: rc::Arc<Mutex<Node>>)->u64 { n.next = Some(other); 0 }
 fn main(){ a:=rc::Arc::new(Mutex::new(Node{next:None, id:1})); b:=a.clone(); a.get().lock_with(b, link); println(0); }"""
 FD = """use fs;
-fn once(close:bool)->u64 { mut f:=fs::open("a.grl")!; n:=f.fd; if close { f.close()!; } n }
+fn once(close:bool)->u64 { mut f:=fs::open("a.grl").expect("open"); n:=f.fd; if close { f.close().expect("close"); } n }
 fn main(){ for i in 3 { println(once(false)); } for i in 3 { println(once(true)); } }"""
 CACHE = """error Bad { No }
 fn may(f:bool)->!u64 { if f { return Bad::No; } return 1; }

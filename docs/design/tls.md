@@ -297,16 +297,16 @@ second process on the port; the failure is in the transport, not in TLS - the se
 
 ```grl
 // bad: port from bind(0)+close, then a child process listens on it
-probe := net::bind("127.0.0.1", 0)!;
+probe := net::bind("127.0.0.1", 0).expect("bind succeeds");
 port := probe.port();
 probe.close();
 host::command(command_argv("openssl s_server -accept <port> ... &"));   // or any server
-mut s = client.connect("127.0.0.1", port, "127.0.0.1")!;                 // handshake succeeds
-s.write_all(view("abcdefg\n"))!;                                        // returns 8
+mut s = client.connect("127.0.0.1", port, "127.0.0.1").expect("connect succeeds");                 // handshake succeeds
+s.write_all(view("abcdefg\n")).expect("write_all succeeds");                                        // returns 8
 s.read(&mut buf);                                                        // never sees the echo
 
 // good: exactly the same, with a port this process never bound
-mut s = client.connect("127.0.0.1", 24571, "127.0.0.1")!;                // echo is returned
+mut s = client.connect("127.0.0.1", 24571, "127.0.0.1").expect("connect succeeds");                // echo is returned
 ```
 
 Two controls narrow it. A listener in the *same* process on that reused port is fine (a task-based

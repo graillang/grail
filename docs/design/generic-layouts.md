@@ -33,7 +33,7 @@ Constructors can give their complete type:
 let result = core::Result<core::Pair<num, string>, string>::Ok(
     core::Pair<num, string>{first: 7, second: "name"}
 );
-let pair = result!;
+let pair = result.expect("result is present");
 ```
 
 Omitted constructor type arguments can be taken from the written function result when its nominal

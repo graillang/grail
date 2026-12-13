@@ -268,7 +268,7 @@ and `["key": value]` for a map - the colon is what makes it a map. The empty for
 name no element and need an expected type; `T[]` and `[K: V]()` say it themselves. A `[` after an
 expression is indexing. Use postfix `.push(value)`, `.pop()`, `.len()`, `.copy()` and `.text()`;
 strings append with `.append(source)`. `.pop()` answers `T?` - `None` from an empty collection -
-and `.pop()!` insists. Generic user functions and types are checked and specialized
+and `.pop().expect("reason")` insists. Generic user functions and types are checked and specialized
 by the Grail-written compiler.
 
 `true` and `false` are the `bool` literals; `bool` does not mix with integers (`&&`, `||` and `!`

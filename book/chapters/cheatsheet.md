@@ -18,7 +18,7 @@ is checked to agree.
 | `trait Ext { .. }` + `impl Ext for u64` | `interface Ext { .. }` + `impl Ext for u64` | Callable as `x.method()` where `Ext`'s module is `use`d; an inherent `impl u64` is the standard library's alone. |
 | `fn largest<T: Shape>(items: &[T])` | `fn largest<T: Shape>(items: &[T])` | `T[]` is a vector (`Vec<T>`); `&v` passes it where a slice is expected, and `for x in s` borrows each element. |
 | `vec![a, b]` | `[a, b]` or `Rect[a, b]` | The element type may lead the literal; `[]` alone needs an expected type. |
-| `Option<u64>`, `Some(x)`, `None` | `u64?`, `Some(x)`, `None` | `x!` insists, `?` propagates. |
+| `Option<u64>`, `Some(x)`, `None` | `u64?`, `Some(x)`, `None` | `x.expect("reason")` insists, `?` propagates. |
 | `match t { Token::Num(n) => ..., }` | `match t { .Num(n) => ..., }` | `.Variant` wherever the enum type is known; an arm body is an expression or a block. |
 | `(a, b)`, `let (q, r) = ...;` | `(a, b)`, `(q, r) := ...;` | |
 | `\|n\| n > 4` | `\|n\| n > 4` | Types are inferred from the call; comparisons see through references. `\|n\| n > 4` abbreviates `\|n\| { n > 4 }`. |
