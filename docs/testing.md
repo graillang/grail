@@ -450,6 +450,10 @@ gate is 2–3 hours; run it in a watched job that logs to a file rather than hol
 - `windows.mjs check` — PE/COFF cross-builds plus the executed subset under Wine. All tasks use the green scheduler.
 - `lsp-test.mjs`, `test-profile.mjs`, `test-authority.mjs` — the language server, the sampling
   profiler and the capability model.
+- `fmt-corpus-test.mjs` — `grail fmt` over the standard library, the compiler's test programs, the
+  book's examples, the formatter fixtures and every inline corpus program: one pass is a fixed point,
+  a source the formatter refuses (it does not scan) is left byte for byte, and every reformatted
+  source the compiler accepted as written still checks.
 
 ## The full gate
 

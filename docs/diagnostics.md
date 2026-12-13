@@ -46,7 +46,9 @@ input is a compiler bug, not a refusal, and it prints a compiler source line whe
 
 `grail fmt --json FILE` previews layout edits without writing. A version 1 `start` is followed
 by an `edit` per changed file and a `terminal` with `status` and (on success) `changed`.
-Each `edit` replaces `[start,end)` in the original file with `text`. Apply only after a successful
+A file that is not a regular file, is not valid UTF-8 or does not scan gets a `refused`
+event with a `reason` instead, is left unchanged, and makes the terminal `status` `error` with a
+`refused` count. Each `edit` replaces `[start,end)` in the original file with `text`. Apply only after a successful
 terminal, and only to the same unchanged bytes identified by `source` (digest below).
 With `--check`, pending edits also make the exit status nonzero. Neither flag writes.
 

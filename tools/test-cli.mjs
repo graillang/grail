@@ -152,6 +152,33 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks += 2;
 }
 
+// An attribute with arguments (`@derive(Hash)`) ends with its `)`: the item after it is laid out
+// as an item. It once sent the rest of the file into list layout (`@derive(\n    Hash\n) struct`,
+// `} impl`, a `,` after each method), and the output no longer parsed.
+{
+  const derived = join(work, 'derive-attribute.grl');
+  writeFileSync(derived, "use hash;\n\n@derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n");
+  run(['fmt', derived]);
+  assert.equal(readFileSync(derived, 'utf8'), "use hash;\n\n@derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'fmt lays out the item after an attribute');
+  run(['fmt', derived]);
+  assert.equal(readFileSync(derived, 'utf8'), "use hash;\n\n@derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'and the result is a fixed point');
+  const checked = run(['check', derived], undefined, false);
+  assert.equal(checked.status, 0, `the formatted file does not check:\n${checked.stdout}${checked.stderr}`);
+  // A file the scanner cannot finish is refused and left as it is; the other files still format.
+  const unclosed = join(work, 'unclosed.grl');
+  const messyToo = join(work, 'messy-too.grl');
+  writeFileSync(unclosed, 'fn main() { s := "never closed; }\n');
+  writeFileSync(messyToo, 'fn main( ) { println( 1 ) ; }\n');
+  const both = run(['fmt', '--json', unclosed, messyToo], undefined, false);
+  assert.equal(both.status, 1);
+  const events = both.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(events.map(e => e.event), ['start', 'refused', 'edit', 'terminal']);
+  assert.match(events[1].reason, /does not scan/);
+  assert.equal(events[3].refused, 1);
+  assert.equal(readFileSync(unclosed, 'utf8'), 'fn main() { s := "never closed; }\n');
+  checks += 6;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])

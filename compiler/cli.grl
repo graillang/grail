@@ -10703,25 +10703,27 @@ fn fmt_command<a>(args: &a u8[][]) -> u64 {
     if o.json != 0 {
         say("{\"version\":1,\"event\":\"start\",\"command\":\"fmt\"}");
     }
+    // A file the formatter cannot read as Grail tokens is refused and left as it is; the others are
+    // still formatted, and the run fails at the end.
+    mut refused := 0;
     for i in files.len() {
         f := item(&files, i);
         info := host::stat(f, 0);
         if (info.len() < 4) || (info[0] != 0) || (info[1] != 1) {
-            if o.json != 0 {
-                say("{\"version\":1,\"event\":\"terminal\",\"status\":\"error\",\"message\":\"expected a regular file\"}");
-            } else {
-                say2("grail fmt: expected a regular file: ", f);
-            }
-            return 1;
+            fmt_refuse(o.json != 0, f, "expected a regular file");
+            refused += 1;
+            continue;
         }
         data := host::read_file(f);
         if !native::utf8_well_formed(&data) || !native::utf8_well_formed(&f) {
-            if o.json != 0 {
-                say("{\"version\":1,\"event\":\"terminal\",\"status\":\"error\",\"message\":\"invalid UTF-8\"}");
-            } else {
-                say2("grail fmt: invalid UTF-8: ", f);
-            }
-            return 1;
+            fmt_refuse(o.json != 0, f, "invalid UTF-8");
+            refused += 1;
+            continue;
+        }
+        if !fmt_scans(&data) {
+            fmt_refuse(o.json != 0, f, "the source does not scan (an unclosed literal or comment)");
+            refused += 1;
+            continue;
         }
         out := fmt::format(data);
         if eq(data, out) {
@@ -10749,12 +10751,52 @@ fn fmt_command<a>(args: &a u8[][]) -> u64 {
         }
     }
     if o.json != 0 {
-        say2(cat("{\"version\":1,\"event\":\"terminal\",\"status\":\"ok\",\"changed\":", decimal(changed)), "}");
+        mut end := copy("{\"version\":1,\"event\":\"terminal\",\"status\":\"");
+        if refused != 0 {
+            push_bytes(&mut end, "error");
+        } else {
+            push_bytes(&mut end, "ok");
+        }
+        push_bytes(&mut end, "\",\"changed\":");
+        push_bytes(&mut end, decimal(changed));
+        push_bytes(&mut end, ",\"refused\":");
+        push_bytes(&mut end, decimal(refused));
+        say2(end, "}");
+    }
+    if refused != 0 {
+        return 1;
     }
     if o.check != 0 {
         return changed != 0;
     }
     return 0;
+}
+fn fmt_refuse<a, b>(json: bool, file: &a [u8], reason: &b [u8]) {
+    if json {
+        mut row := copy("{\"version\":1,\"event\":\"refused\",\"file\":\"");
+        json_text(&mut row, file);
+        push_bytes(&mut row, "\",\"reason\":\"");
+        json_text(&mut row, reason);
+        say2(row, "\"}");
+    } else {
+        mut line := copy("grail fmt: ");
+        push_bytes(&mut line, reason);
+        push_bytes(&mut line, ": ");
+        say2(line, file);
+    }
+}
+// Whether every token of `data` is one the scanner finished: no unclosed string, character literal,
+// f-string or block comment, no raw control byte in a literal (lexer.grl's error kinds). Layout on
+// such a file is not a fixed point, so it is refused rather than rewritten.
+fn fmt_scans<a>(data: &a [u8]) -> bool {
+    toks := lexer::tokenize(data);
+    for i in toks.len() {
+        k := toks[i].kind;
+        if ((992 <= k) && (k <= 996)) || (k == 998) || (k == 999) {
+            return false;
+        }
+    }
+    return true;
 }
 fn new_command<a>(args: &a u8[][]) -> u64 {
     if args.len() == 0 {

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Formatting:** an item attribute with arguments (`@derive(Hash)`) no longer sends the rest of the file into list layout. `grail fmt` refuses a file it cannot scan (an unclosed literal or comment) and leaves it unchanged, still formats the others, and reports `refused` events in `--json`. `tools/fmt-corpus-test.mjs` checks in CI and the gate that every library, example and corpus program is a fixed point and still checks after formatting.
+
 - **Clone:** `clone::Clone` now covers `T[]` (element by element) and `T?`. `hashmap::clone_map` and `btree::clone_tree` deep-copy maps. `@derive(Clone)` accepts records with vector, string, optional, map and plain fixed-array fields, so `q.clone()` copies them deeply. Fields holding a result union `E!T` are still unsupported.
 
 - **Edge-sensitive loans:** a loan ends on any path that cannot reach its holder again. Uses in another `if` or `match` arm, or after a statement `return`, no longer keep it alive. The owner can now be used on the other branch or after the join. A function can return the parent on one path and a child reborrow on another, and `match map.get_mut(&k) { Some(v) => return v, None => insert }` is accepted. All invalid study shapes are still rejected. [Design](docs/design/edge-loans.md)
