@@ -250,9 +250,8 @@ error: `@no_alloc` function `grow` performs a heap allocation: it calls grow -> 
 
 A refined parameter's check belongs to the caller. A `@no_panic` function that calls `get` with an
 index it has proved in bounds reaches `get`'s proved entry and passes; one that has not is refused,
-because the call goes through the check. Overflow is a failure too, and in every build: a release
-build wraps where a development build traps, but the claim is about the program, so `@no_panic` is
-judged as if the arithmetic could trap and both builds accept exactly the same functions.
+because the call goes through the check. Overflow is a failure too: integer arithmetic traps on
+overflow in every build profile, so both builds accept exactly the same `@no_panic` functions.
 `@no_panic` arithmetic either cannot overflow from the facts the prover has - `hi - lo` with
 `lo <= hi`, `i + 1` with `i < n` - or is written with the wrapping operations (`a.wrap_add(b)`,
 `a.wrap_sub(b)`, `a.wrap_mul(b)`), which never fail.
