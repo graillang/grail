@@ -128,7 +128,9 @@ is rejected. Power policy is implemented in the Grail runtime, not handwritten a
 Generic functions use a specialization worklist and body replay. Unused templates are checked
 with opaque affine type variables; specializing to `u64` does not make `T` copyable or numeric.
 Calls infer type arguments or accept explicit `identity<u64>(...)` forms, including cross-module
-calls and regular recursion. Expanding polymorphic recursion is rejected at definition (E6117). Generic records/enums
+calls and regular recursion. Expanding polymorphic recursion is rejected at definition (E6117).
+  Instance names use complete typed keys. Alias drop helpers preserve the delegation layer in
+  their keys without recording a run-local alias number. Generic records/enums
 support nested/borrowed type arguments, constructor inference and specialized recursive drops.
 Lifetimes precede `T` parameters in declarations.
 

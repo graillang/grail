@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Generic cleanup distinguishes an alias drop helper from the helper it delegates to, including for `Arc` of a callable.
+
 - Template obligations and failed value-parameter assertions point at the requesting call, even when its arguments span several lines.
 
 - **Template bounds:** Check function and record value arguments against the declared integer range or boolean type. Interface errors name the supplied type instead of its internal number.
