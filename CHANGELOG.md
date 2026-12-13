@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **Definition nodes:** `grail check FILE --trace-reads OUT` writes a position-independent key for every declaration. Each key covers its tokens, positive and absent name lookups, applicable `impl` sets and recursive groups. The keys are not used for reuse yet; `tools/node-veto-test.mjs` checks them against compiler output. [Definition nodes](docs/design/edit-receipts.md#definition-nodes).
+
+
 - **span, sched:** `span::Span`'s fields are private, so `span_of` is the only way to make one. `sched::Config` fields declare their defaults: `sched::Config { workers: 2, .. }`.
 
 - **hash:** `Hasher`'s state is private; start one with `hash::hasher` or `hash::table_hasher`.

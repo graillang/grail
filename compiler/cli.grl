@@ -9066,8 +9066,40 @@ fn build_pass_inner<a, b, c>(h: &a Home, o: &b mut Options, diag: &c [u8]) -> u6
         inputs: o.inputs[..]
     );
 }
-fn check_command<a>(args: &a u8[][]) -> u64 {
+fn check_command<a>(given: &a u8[][]) -> u64 {
+    // `--trace-reads FILE`: the shadow read-set trace of the program's definition nodes, written
+    // before the check runs. The check itself is unchanged.
+    mut trace := u8[];
+    mut args := u8[][];
+    mut i: u64 = 0;
+    while i < given.len() {
+        if eq(item(&given, i), "--trace-reads") && (i + 1 < given.len()) {
+            trace = item(&given, i + 1);
+            i += 2;
+            continue;
+        }
+        args.push(item(&given, i));
+        i += 1;
+    }
     mut o := options(&args);
+    if trace.len() != 0 {
+        if o.file.len() == 0 {
+            say("grail: --trace-reads needs an entry FILE.grl");
+            return 2;
+        }
+        mut th := home();
+        for r in o.roots.len() {
+            th.roots.push(item(&o.roots, r).copy());
+        }
+        if th.runtime.len() == 0 {
+            return 1;
+        }
+        files := edit_program(&th, &o, o.file);
+        if files.len() == 0 {
+            return 1;
+        }
+        host::write_file(trace, trace_nodes(&files, trace_env(&files)));
+    }
     if o.report_inputs.len() != 0 {
         // Need entry and all reachable bodies together, including private helpers.
         if (o.cache != 0) || (o.watch != 0) || (o.diag.len() != 0) || (o.iface.len() != 0)
@@ -11380,6 +11412,9 @@ struct EditDecl {
     end: u64,
     line: u64,
     col: u64,
+    // Where an `impl` block's body starts (its methods are declarations of their own); the end for
+    // anything else.
+    head: u64,
     unsafe_words: u64,
     host_words: u64
 }
@@ -11535,6 +11570,10 @@ fn edit_scan<a, b, d, e>(src: &a [u8], toks: &b lexer::Token[], lo: u64, hi: u64
         if end < toks.len() {
             stop = toks[end - 1].end;
         }
+        mut head := stop;
+        if eq(kind, "impl") && (body < end) {
+            head = toks[body].start;
+        }
         out.push(EditDecl {
             key: u8[],
             module: copy(module),
@@ -11545,6 +11584,7 @@ fn edit_scan<a, b, d, e>(src: &a [u8], toks: &b lexer::Token[], lo: u64, hi: u64
             end: stop,
             line: toks[first].line,
             col: toks[first].col,
+            head: head,
             unsafe_words: edit_count(src, toks, first, end, "unsafe"),
             host_words: edit_count(src, toks, first, end, "host")
         });
@@ -12215,6 +12255,431 @@ fn edit_command<a>(args: &a u8[][]) -> u64 {
     edit_field(&mut r, "status", "published");
     host::print(r);
     return 0;
+}
+// ---- the shadow read-set trace: canonical definition nodes -------------------------------------
+// docs/design/edit-receipts.md, "Definition nodes". Every declaration of the program, standard
+// library included, is a node: its anchor, its tokens without positions, and the declarations each
+// name in it can resolve to. A name nothing declares is recorded as absent, so a declaration added
+// later changes the reader's key. A type's reads include every `impl` whose header names it (the
+// applicable impl set), an impl reads its methods and a method reads its impl. Resolution is by name
+// alone, never narrower than the compiler's. Nodes are keyed bottom-up over strongly connected
+// groups: a group's digest encodes its members in anchor order, edges inside it by slot and edges
+// out of it by the target's key, and a member's key is the group digest and its slot. Nothing reads
+// these keys yet: `grail check --trace-reads FILE` writes them beside an ordinary check.
+fn trace_leaf<a>(name: &a [u8]) -> u8[] {
+    mut leaf := u8[];
+    for i in name.len() {
+        if name[i] == 58 {
+            leaf = u8[];
+        } else {
+            leaf.push(name[i]);
+        }
+    }
+    return leaf;
+}
+fn trace_slot<a>(name: &a [u8], size: u64) -> u64 {
+    return xxhash::hash64(name, 0) & (size - 1);
+}
+// Chains of declaration indices by name: `head[slot]` and `next[i]` hold index + 1.
+fn trace_index<a>(names: &a u8[][], size: u64, head: &a mut u64[], next: &a mut u64[]) {
+    for i in size {
+        head.push(0);
+    }
+    for i in names.len() {
+        next.push(0);
+    }
+    for i in names.len() {
+        if names[i].len() == 0 {
+            continue;
+        }
+        s := trace_slot(names[i], size);
+        next[i] = head[s];
+        head[s] = i + 1;
+    }
+    return;
+}
+fn trace_type_kind<a>(kind: &a [u8]) -> bool {
+    return eq(kind, "struct") || eq(kind, "record") || eq(kind, "enum") || eq(kind, "error") || eq(kind, "union")
+        || eq(kind, "handle") || eq(kind, "interface") || eq(kind, "type");
+}
+fn trace_add<a>(list: &a mut u64[], v: u64) {
+    for i in list.len() {
+        if list[i] == v {
+            return;
+        }
+    }
+    list.push(v);
+    return;
+}
+fn trace_identifiers<a, b, d>(text: &a [u8], t: &b lexer::Token, out: &d mut u8[][]) {
+    if t.kind == 1 {
+        out.push(copy(text[t.start..t.end]));
+        return;
+    }
+    if t.kind == 8 {
+        // An f-string's holes are code: every identifier-shaped run in it counts as a read.
+        mut i := t.start;
+        while i < t.end {
+            ch := text[i];
+            if ((ch >= 97) && (ch <= 122)) || ((ch >= 65) && (ch <= 90)) || (ch == 95) {
+                mut j := i;
+                while (j < t.end) && (((text[j] >= 97) && (text[j] <= 122)) || ((text[j] >= 65) && (text[j] <= 90)) || (text[j] == 95) || ((text[j] >= 48) && (text[j] <= 57))) {
+                    j += 1;
+                }
+                out.push(copy(text[i..j]));
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    return;
+}
+// The first token that starts at or after `at`.
+fn trace_first<a>(toks: &a lexer::Token[], at: u64) -> u64 {
+    mut lo: u64 = 0;
+    mut hi := toks.len();
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        if toks[mid].start < at {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+pub fn trace_nodes<a, b>(files: &a EditFile[], env: &b [u8]) -> u8[] {
+    // Every declaration, and each file's tokens.
+    mut decls := EditDecl[];
+    mut ftoks := lexer::Token[][];
+    mut dfile := u64[];
+    for i in files.len() {
+        toks := lexer::tokenize(files[i].text);
+        before := decls.len();
+        edit_scan(files[i].text, &toks, 0, toks.len(), "", files[i].path, files[i].module, &mut decls);
+        for d in decls.len() - before {
+            dfile.push(i);
+        }
+        ftoks.push(toks);
+    }
+    for i in decls.len() {
+        mut ordinal: u64 = 0;
+        for j in i {
+            if eq(decls[j].module, decls[i].module) && eq(decls[j].kind, decls[i].kind) && eq(decls[j].name, decls[i].name) {
+                ordinal += 1;
+            }
+        }
+        decls[i].key = edit_key(&decls[i], ordinal);
+    }
+    n := decls.len();
+    mut size: u64 = 64;
+    while size < 2 * n {
+        size *= 2;
+    }
+    // Readable names: a `use` or `module` line declares nothing another declaration reads.
+    mut leaves := u8[][];
+    for i in n {
+        if eq(decls[i].kind, "use") || eq(decls[i].kind, "module") || eq(decls[i].kind, "impl") {
+            leaves.push(u8[]);
+        } else {
+            leaves.push(trace_leaf(decls[i].name));
+        }
+    }
+    mut head := u64[];
+    mut next := u64[];
+    trace_index(&leaves, size, &mut head, &mut next);
+    // Each impl by every name its header mentions, and each method by the impl that holds it.
+    mut owner := u64[];
+    mut impl_names := u8[][];
+    mut impl_of := u64[];
+    for i in n {
+        owner.push(0);
+    }
+    for i in n {
+        if !eq(decls[i].kind, "impl") {
+            continue;
+        }
+        toks := &ftoks[dfile[i]];
+        text := &files[dfile[i]].text;
+        mut t := trace_first(toks, decls[i].start);
+        while (t < toks.len()) && (toks[t].kind != 0) && (toks[t].end <= decls[i].head) {
+            if (toks[t].kind == 1) && !edit_is(text, toks, t, "impl") && !edit_is(text, toks, t, "for") {
+                impl_names.push(copy(text[toks[t].start..toks[t].end]));
+                impl_of.push(i);
+            }
+            t += 1;
+        }
+        for j in n {
+            if (j != i) && (dfile[j] == dfile[i]) && (decls[j].start >= decls[i].head) && (decls[j].end <= decls[i].end) {
+                owner[j] = i + 1;
+            }
+        }
+    }
+    mut ihead := u64[];
+    mut inext := u64[];
+    trace_index(&impl_names, size, &mut ihead, &mut inext);
+    // Reads: names in order of first use, each with its candidates.
+    mut read_names := u8[][][];
+    mut read_cands := u64[][][];
+    mut edges := u64[][];
+    mut bodies := u8[][];
+    for i in n {
+        toks := &ftoks[dfile[i]];
+        text := &files[dfile[i]].text;
+        mut hi := decls[i].end;
+        if eq(decls[i].kind, "impl") {
+            hi = decls[i].head;
+        }
+        mut names := u8[][];
+        mut cands := u64[][];
+        mut out := u64[];
+        mut canon := copy("grail-tokens 1\n");
+        mut t := trace_first(toks, decls[i].start);
+        while (t < toks.len()) && (toks[t].kind != 0) && (toks[t].end <= hi) {
+            cache_decimal(&mut canon, toks[t].kind);
+            canon.push(58);
+            cache_decimal(&mut canon, toks[t].end - toks[t].start);
+            canon.push(58);
+            push_bytes(&mut canon, text[toks[t].start..toks[t].end]);
+            mut found := u8[][];
+            trace_identifiers(text, &toks[t], &mut found);
+            for f in found.len() {
+                mut seen := false;
+                for k in names.len() {
+                    if eq(names[k], found[f]) {
+                        seen = true;
+                    }
+                }
+                if seen {
+                    continue;
+                }
+                mut list := u64[];
+                s := trace_slot(found[f], size);
+                mut at := head[s];
+                while at != 0 {
+                    if eq(leaves[at - 1], found[f]) {
+                        trace_add(&mut list, at - 1);
+                        if trace_type_kind(decls[at - 1].kind) {
+                            mut im := ihead[s];
+                            while im != 0 {
+                                if eq(impl_names[im - 1], found[f]) {
+                                    trace_add(&mut list, impl_of[im - 1]);
+                                }
+                                im = inext[im - 1];
+                            }
+                        }
+                    }
+                    at = next[at - 1];
+                }
+                for k in list.len() {
+                    trace_add(&mut out, list[k]);
+                }
+                names.push(found[f].copy());
+                cands.push(list);
+            }
+            t += 1;
+        }
+        if owner[i] != 0 {
+            trace_add(&mut out, owner[i] - 1);
+        }
+        if eq(decls[i].kind, "impl") {
+            for j in n {
+                if owner[j] == i + 1 {
+                    trace_add(&mut out, j);
+                }
+            }
+        }
+        read_names.push(names);
+        read_cands.push(cands);
+        edges.push(out);
+        bodies.push(store_hash(canon));
+    }
+    // Strongly connected groups (Tarjan, with an explicit stack), each emitted after every group
+    // it reads, so a group's outside edges always have keys.
+    mut index := u64[];
+    mut low := u64[];
+    mut on := u64[];
+    mut group := u64[];
+    for i in n {
+        index.push(0);
+        low.push(0);
+        on.push(0);
+        group.push(0);
+    }
+    mut stack := u64[];
+    mut call := u64[];
+    mut edge_at := u64[];
+    mut counter: u64 = 0;
+    mut groups := u64[][];
+    for root in n {
+        if index[root] != 0 {
+            continue;
+        }
+        call.push(root);
+        edge_at.push(0);
+        counter += 1;
+        index[root] = counter;
+        low[root] = counter;
+        stack.push(root);
+        on[root] = 1;
+        while call.len() != 0 {
+            v := call[call.len() - 1];
+            e := edge_at[edge_at.len() - 1];
+            if e < edges[v].len() {
+                edge_at[edge_at.len() - 1] = e + 1;
+                w := edges[v][e];
+                if index[w] == 0 {
+                    counter += 1;
+                    index[w] = counter;
+                    low[w] = counter;
+                    stack.push(w);
+                    on[w] = 1;
+                    call.push(w);
+                    edge_at.push(0);
+                } else if (on[w] != 0) && (index[w] < low[v]) {
+                    low[v] = index[w];
+                }
+                continue;
+            }
+            call.pop();
+            edge_at.pop();
+            if call.len() != 0 {
+                parent := call[call.len() - 1];
+                if low[v] < low[parent] {
+                    low[parent] = low[v];
+                }
+            }
+            if low[v] == index[v] {
+                mut members := u64[];
+                mut done := false;
+                while !done {
+                    w := stack.pop()!;
+                    on[w] = 0;
+                    group[w] = groups.len() + 1;
+                    members.push(w);
+                    done = (w == v);
+                }
+                // Anchor order, so the group's encoding does not depend on traversal order.
+                for a in 1..members.len() {
+                    mut b := a;
+                    while (b > 0) && bytes_less(decls[members[b]].key, decls[members[b - 1]].key) {
+                        members.swap(b, b - 1);
+                        b -= 1;
+                    }
+                }
+                groups.push(members);
+            }
+        }
+    }
+    mut keys := u8[][];
+    mut slots := u64[];
+    for i in n {
+        keys.push(u8[]);
+        slots.push(0);
+    }
+    mut out := copy("grail-nodes 1\n");
+    push_bytes(&mut out, "env ");
+    push_bytes(&mut out, env);
+    out.push(10);
+    for g in groups.len() {
+        members := &groups[g];
+        for s in members.len() {
+            slots[members[s]] = s;
+        }
+        mut enc := copy("grail-group 1\n");
+        push_bytes(&mut enc, env);
+        enc.push(10);
+        for s in members.len() {
+            m := members[s];
+            push_bytes(&mut enc, decls[m].key);
+            enc.push(32);
+            push_bytes(&mut enc, bodies[m]);
+            enc.push(10);
+            for r in read_names[m].len() {
+                cache_decimal(&mut enc, read_names[m][r].len());
+                enc.push(58);
+                push_bytes(&mut enc, read_names[m][r]);
+                if read_cands[m][r].len() == 0 {
+                    push_bytes(&mut enc, " absent");
+                }
+                for k in read_cands[m][r].len() {
+                    t := read_cands[m][r][k];
+                    if group[t] == g + 1 {
+                        push_bytes(&mut enc, " slot ");
+                        cache_decimal(&mut enc, slots[t]);
+                    } else {
+                        enc.push(32);
+                        push_bytes(&mut enc, keys[t]);
+                    }
+                }
+                enc.push(10);
+            }
+            if owner[m] != 0 {
+                t := owner[m] - 1;
+                push_bytes(&mut enc, "owner ");
+                if group[t] == g + 1 {
+                    cache_decimal(&mut enc, slots[t]);
+                } else {
+                    push_bytes(&mut enc, keys[t]);
+                }
+                enc.push(10);
+            }
+        }
+        digest := store_hash(enc);
+        for s in members.len() {
+            m := members[s];
+            mut member := digest.copy();
+            cache_decimal(&mut member, s);
+            keys[m] = store_hash(member);
+        }
+        for s in members.len() {
+            m := members[s];
+            push_bytes(&mut out, "node ");
+            push_bytes(&mut out, keys[m]);
+            out.push(32);
+            push_bytes(&mut out, decls[m].key);
+            out.push(32);
+            push_bytes(&mut out, decls[m].kind);
+            out.push(32);
+            push_bytes(&mut out, decls[m].module);
+            push_bytes(&mut out, "::");
+            push_bytes(&mut out, decls[m].name);
+            push_bytes(&mut out, " group ");
+            push_bytes(&mut out, digest);
+            push_bytes(&mut out, " slot ");
+            cache_decimal(&mut out, s);
+            push_bytes(&mut out, " own ");
+            cache_decimal(&mut out, files[dfile[m]].own.u64());
+            out.push(10);
+            for r in read_names[m].len() {
+                if read_cands[m][r].len() == 0 {
+                    push_bytes(&mut out, "absent ");
+                    push_bytes(&mut out, read_names[m][r]);
+                    out.push(10);
+                }
+            }
+        }
+    }
+    return out;
+}
+// The inputs every node shares: the files outside the program's own (runtime, standard library)
+// and the compiler. Implicit reads (a `for` loop's iterator, formatting) land in them.
+fn trace_env<a>(files: &a EditFile[]) -> u8[] {
+    mut buf := copy("grail-env 1\n");
+    for i in files.len() {
+        if !files[i].own {
+            push_bytes(&mut buf, files[i].path);
+            buf.push(32);
+            push_bytes(&mut buf, files[i].version);
+            buf.push(10);
+        }
+    }
+    exe := host::exe_path();
+    push_bytes(&mut buf, exe);
+    buf.push(32);
+    push_bytes(&mut buf, file_stamp(exe));
+    return store_hash(buf);
 }
 pub fn is_command<a>(name: &a [u8]) -> bool {
     return eq(name, "build")

@@ -59,11 +59,52 @@ resolve, so every module that uses the method's module is listed instead. A same
 counts. The list can include unaffected code, but it does not omit a direct reader. Missing evidence
 stays visible: tests are reported as not run rather than passing.
 
+## Definition nodes
+
+`grail check FILE.grl --trace-reads OUT` writes a shadow read-set trace before an ordinary check.
+It does not change the check, and nothing reuses it yet. Every declaration in the program,
+including the standard library, becomes a node:
+
+```
+grail-nodes 1
+env <digest>                          runtime and standard-library versions, compiler stamp
+node <key> <anchor> <kind> <module>::<name> group <digest> slot <n> own 0|1
+absent <name>                         a name in the node that no declaration has
+```
+
+A node's canonical encoding is versioned and length-delimited. It contains the anchor (as above),
+the node's tokens without positions or comments, and, for every name the node uses in order of first
+use, every declaration that name can resolve to. Resolution is by name only, so it is never narrower
+than the compiler's: a method call reads every method of that name, and a local variable reads any
+declaration it shares a name with. A name with no candidate is recorded as absent, so adding a
+declaration of that name later changes the reader's key. Reading a type also reads each `impl` whose
+header names it (the applicable impl set). An `impl` reads its methods, and each method reads its
+`impl`, so an operator or a call through a value's type reaches the method body.
+
+Keys are computed bottom-up over strongly connected groups (Tarjan). A group's members are ordered by
+anchor. An edge within the group is encoded by slot, and an edge out of it by the target's key. A
+member's key is the group digest followed by its slot. Mutual recursion is therefore keyed as one
+group, and a node's key changes exactly when its own tokens change, the candidates of one of its
+names change, or a key it depends on transitively changes. Reads with no name in the source, such as
+a `for` loop's iterator protocol or formatting, use the runtime and standard library, so their
+versions are in `env`.
+
+### The veto suite
+
+`tools/node-veto-test.mjs` compares node keys with the compiler's actual output for one program
+across each kind of edit the synthesis names: a leading comment, a body edit and its undo, a
+constant read by a function, a constant captured by a closure, an edit inside the closure, a
+transitive field default, an `unsafe` bit on a callee, mutual recursion, and a method reached through
+a value. For each edit it builds before and after with `--no-error-sites --no-debug-info` and
+compares each function's machine code, without addresses. It also places each new diagnostic in its
+declaration. Every function whose code or diagnostics changed must have a new key. A leading comment
+must change no key and no code, undoing the edit must restore every key, and an edit that changes
+nothing observable fails the suite because it tests nothing. Definition and test reuse stay disabled
+until this suite passes in CI on every change.
+
 ## Limits
 
-Only a named entry file is supported, not a `grail.toml` project. The scan of declarations is
-syntactic, so it cannot see indirect calls. Receipts include no test selection or execution, and do
-not compare resolved binding graphs. Those depend on the shadow read-set trace over canonical
-definition nodes, which comes next. Definition and test reuse will not be enabled until the veto
-suite (capture edits, unsafe bits, transitive defaults, edit and undo, leading comments) passes.
-`tools/edit-test.mjs` exercises each status and receipt field above.
+Only a named entry file is supported, not a `grail.toml` project. The receipt's declaration scan is
+syntactic and cannot see indirect calls. Receipts do not select or run tests and do not compare
+resolved binding graphs; both build on the definition nodes above. Definition and test reuse remain
+disabled. `tools/edit-test.mjs` exercises each receipt status and field.
