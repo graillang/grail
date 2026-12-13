@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Ranges over every integer type:** `for i in 0..n` with `n: i64` (or any sized integer), `for j in -2..2i32` and `for i in n` with a signed `n` now count in that type. A literal end is checked against the other end's type.
+
+- **`s += t` on `string`:** appends text to an owned `string`, the same as `s.append(t)`. The right side must be text; bytes still go onto a `u8[]`.
+
 - **Checking interpreter: threads and tasks.** `grail run --check` runs programs that spawn threads and tasks, use channels, locks and sleeps: threads, futexes and the scheduler's epoll are emulated on one deterministic schedule with virtual time, and a run where every thread waits forever is reported as a deadlock. The corpus coverage rises to 1115 of 1180 runnable cases.
 
 - **Callable `no_suspend`:** `Fn<no_suspend>` and `drop(no_suspend)` bound invocation and cleanup, and `@no_suspend` bounds a function's callable parameters. A lone `@no_suspend` is no longer misread as a `deterministic` bound on those parameters.

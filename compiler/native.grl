@@ -74165,12 +74165,12 @@ fn statement_body<a>(c: &a mut C) {
                         seq = x.t;
                     }
                     iterable = 1;
-                } else if !((kind(&mut c) == 46) && (next_kind(&mut c) == 46) && (ty_kind(&mut c, v.ty) == 18)) {
+                } else if ty_kind(&mut c, v.ty) != 18 {
                     require_type(&mut c, v.ty, 0);
                 }
             }
         }
-        if (c.raw == 0) && (iterable == 0) && !((kind(&mut c) == 46) && (next_kind(&mut c) == 46) && (ty_kind(&mut c, v.ty) == 18)) {
+        if (c.raw == 0) && (iterable == 0) && (ty_kind(&mut c, v.ty) != 18) {
             require_type(&mut c, v.ty, 0);
         }
         if (c.raw == 0) && (iterable == 0) && (names.len() != 0) {
@@ -74212,7 +74212,27 @@ fn statement_body<a>(c: &a mut C) {
             get(&mut c, v.t, "%rax");
             i = save(&mut c);
             range_at = c.pos;
-            mut limit := expr_expected(&mut c, 0, range_ty);
+            // A literal start takes the bound's integer type (`for i in 0..n` with `n: i64`, or
+            // `-2..2i32`): ranges count over every integer type, checked against that type's range.
+            negative_start := (kind_at(&mut c, iter_at) == 45) && (kind_at(&mut c, iter_at + 1) == 2) && (iter_end == iter_at + 2);
+            literal_start := (c.raw == 0) && (((kind_at(&mut c, iter_at) == 2) && (iter_end == iter_at + 1)) || negative_start);
+            mut limit := val(0, 0);
+            if literal_start {
+                limit = expr_expected(&mut c, 0, NO_TYPE);
+                lt := limit.ty;
+                if (lt != 0) && (lt != NO_TYPE) && (ty_kind(&mut c, lt) == 18) {
+                    stext := tok_text(&mut c, iter_at + negative_start.u64());
+                    svalue := literal_value(&mut c, stext);
+                    if literal_fits(&mut c, lt, svalue, negative_start.u64()) == 0 {
+                        c.pos = iter_at;
+                        fail(&mut c, literal_range_msg_v(&mut c, lt, svalue, negative_start.u64()));
+                    }
+                    range_ty = lt;
+                    range_signed = (ty_mode(&mut c, lt) != 0).u64();
+                }
+            } else {
+                limit = expr_expected(&mut c, 0, range_ty);
+            }
             range_end = c.pos;
             if c.raw == 0 {
                 limit = adopt_value(&mut c, limit, range_at, range_end, range_ty);
@@ -74226,6 +74246,11 @@ fn statement_body<a>(c: &a mut C) {
             } else if iterable != 0 {
                 e = invoke(&mut c, "rt_len", one(seq));
             } else {
+                // `for i in n` counts in n's own integer type (signed counts compare signed).
+                if (c.raw == 0) && (v.ty != 0) && (ty_kind(&mut c, v.ty) == 18) {
+                    range_ty = v.ty;
+                    range_signed = (ty_mode(&mut c, v.ty) != 0).u64();
+                }
                 get(&mut c, v.t, "%rax");
                 e = save(&mut c);
             }
@@ -75017,6 +75042,38 @@ fn same_place_tokens<a>(c: &a mut C, start_a: u64, op: u64, start_b: u64, end_b:
     }
     return true;
 }
+// `s += t` on an owned `string`: `s.append(t)`, text onto text in one reservation and copy. The right
+// side is text (`&str` or `string`); bytes go onto a `u8[]` with `append`.
+fn string_append_assign<a>(c: &a mut C, id: u64, target: u64, through: u64, expected: u64) {
+    mut dst := id;
+    if through != 0 {
+        dst = ref_load(&mut c, target, expected);
+    } else {
+        observe(&mut c, id);
+    }
+    want := str_type(&mut c, 0, u64[]);
+    mut b := expr_expected(&mut c, 0, want);
+    if ty_kind(&mut c, b.ty) == 7 {
+        b = deref(&mut c, b);
+    }
+    bk := ty_kind(&mut c, b.ty);
+    if (bk != 4) && !is_str(&mut c, b.ty) {
+        diag_help(&mut c, "append bytes to a `u8[]` (`buf.append(bytes)`), or check them first: `strings::validate(bytes)?`");
+        fail(&mut c, "`s += t` appends text: `t` must be a `&str` or a `string`");
+    }
+    // A field target is reached through the exclusive reference the assignment took to it, which
+    // already excludes other loans; a binding is checked here as `s.append(t)` would be.
+    if through == 0 {
+        require_write(&mut c, dst);
+    }
+    if bk == 4 {
+        invoke(&mut c, "rt_append", two(dst, b.t));
+    } else {
+        invoke(&mut c, "rt_append_text", two(dst, b.t));
+    }
+    release_temporary(&mut c, b.t);
+    return;
+}
 // The rest of an assignment once its target is known: `target` is the binding slot (through =
 // 0, `l` its local) or a field reference (through = 1, `fieldty` the field type); `path_start` is
 // the token the target's own place path begins at.
@@ -75049,6 +75106,11 @@ fn assignment_tail<a, b>(c: &a mut C, l: u64, id: u64, ty: u64, target: u64, thr
         expected = fieldty;
     }
     if operator != 61 {
+        if (c.raw == 0) && (preparsed == 0) && (compound_operator(operator) == 43) && (ty_kind(&mut c, expected) == 4) {
+            string_append_assign(&mut c, id, target, through, expected);
+            expect(&mut c, ";");
+            return;
+        }
         if c.raw == 0 {
             if !(integer(&mut c, expected) || is_float(&mut c, expected)) {
                 fail(&mut c, "compound assignment needs a numeric variable");

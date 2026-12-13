@@ -23,7 +23,7 @@ read a byte with `s.bytes()[i]` or walk characters with `s.chars()`. A range of 
 `s[a..b]`, is a `&str`, and stops the program if either end falls inside a character;
 `s.get(a..b)` is the same slice as an option, `None` where `s[a..b]` would stop. The bytes of a
 range are `s.bytes()[a..b]`.
-`greeting.append(text)` appends validated text; arbitrary byte sequences and text are deliberately
+`greeting.append(text)`, or `greeting += text`, appends validated text; arbitrary byte sequences and text are deliberately
 different concepts.
 
 {{example:text}}

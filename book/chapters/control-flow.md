@@ -42,8 +42,10 @@ with the help to end it with `;`.
 
 {{example:if-values}}
 
-`for i in n` visits `0` through `n-1`; `for i in a..b` visits `a` up to but not including `b`.
-Both are counted loops, not an iterator protocol. `while` repeats while its condition is `bool`.
+`for i in n` visits `0` through `n-1`; `for i in a..b` visits `a` up to but not including `b`, and
+`a..=b` includes `b`. Both are counted loops, not an iterator protocol, over any integer type: with
+`n: i64`, `for i in 0..n` counts in `i64` (a literal end takes the other end's type), and a negative
+count runs no iterations. `while` repeats while its condition is `bool`.
 `break` and `continue` apply to the innermost loop.
 
 {{example:loops}}
