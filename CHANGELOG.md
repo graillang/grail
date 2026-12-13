@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fix:** a body compiled after another could read one of its operands as the other body's last literal when their token positions coincided: `SliceIter.next` replayed after a closure whose last literal sat at `p`'s position computed `self.at = p + 1` as that literal plus one, so a `while let` over the iterator stopped early or never ended. Every function, closure and replayed generic body now starts with no literal, float, byte, constant, `None` or call-hint span.
+
 - **Text APIs:** `split`, `split_owned`, `lines`, `split_whitespace`, `find` and `join` on a `&str` or `string` take and return text (`&str` pieces, a `string` join); the byte forms stay on `[u8]`. `json::Value::get`, `env::var` and the `process` environment take `&str` names. A `&str` now passes for a shared `&[u8]` parameter (text is valid bytes); bytes still need a check to become text.
 
 - **vecs, task:** `min_by_key` and `max_by_key` work on any vector (they only compare keys, so elements no longer need `order::Ord`), and `task::shield` takes its callback as `FnOnce(C) -> R`, so a closure that gives a capture away fits. The `vecs` methods call their callbacks directly and consume with `for` loops: about 5% fewer instructions on a map/filter/fold/sort mix.
