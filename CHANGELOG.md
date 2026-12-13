@@ -1,5 +1,9 @@
 ## Unreleased
 
+## [0.6.0] (2026-12-13)
+
+**Upgrading from 0.5.x:** Regenerate `.iface` files (format 17). Recheck `@no_block` functions that call host services; previously missed blocking calls now fail the check.
+
 - **SIMD slice and fixed-array bounds:** Native and LLVM now omit the last-lane check when the prover shows the whole load or store fits without wrapping. `--verify-facts` keeps it. [Dot product and measurements](docs/design/simd.md#proving-a-whole-vector).
 
 - **Bounds-check safety:** The prover no longer assumes a conjunct across a top-level `||` or restores a shadowed bound after a write to its other operand.
@@ -8,7 +12,7 @@
 
 - **Release compiler:** LLVM now gets paired unroll hints for small triangular loops. Unchanged `bench/nbody.grl` took 36% less time with 1.1% more text on x86-64. [Limits and measurements](docs/design/llvm-backend.md#small-triangular-loops).
 
-- **`@deterministic`** checks replayable state updates through unannotated helpers and emitted generic specialisations. It rejects host, unsafe, static, atomic and unverified operations. Compiled interfaces move to format 17; regenerate earlier `.iface` files. See [the contract and limits](docs/design/effects.md#deterministic-boundaries).
+- **`@deterministic`** checks replayable state updates through unannotated helpers and emitted generic specialisations. It rejects host, unsafe, static, atomic and unverified operations. See [the contract and limits](docs/design/effects.md#deterministic-boundaries).
 
 - **Fixed hidden map entropy:** `grail check --report inputs` now traces implicit hash-map seeding to `host::random_u64`. Explicit `with_seed` calls do not request that entropy.
 
