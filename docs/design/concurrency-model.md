@@ -301,19 +301,20 @@ green stack keeps a list of what it is in the middle of (the forks it has not jo
 it is running, task word 152), and a failure on a stack with a non-empty list runs on that same
 stack, with no unwinding (`rt_job_fail` in `compiler/runtime.grl`):
 
-0. **Locks first.** Held locks are released and poisoned before anything waits, so a stolen child
-   waiting for one cannot deadlock the drain. That is `rt_held_settle` on gaps12-sync; the call
-   site is in place as a comment. **Until that merge, a job that fails inside `lock_with` while a
-   sibling waits for the same lock hangs** (before F1 it ended the process). The case for it,
-   `tests/sched/fail_holding_mutex.grl` (`sched-job-fails-holding-mutex-while-sibling-waits`), is
-   written and registered by that merge.
+0. **Locks: poisoned now, released last.** Every mutex the stack holds is marked poisoned and its
+   waiters are woken without it (`rt_held_poison`), so a stolen child waiting for one fails as
+   poisoned instead of holding up the drain; the release comes after step 2 (`rt_held_settle`), so
+   nothing reaches the guarded data while a child may still borrow the stack's frames.
+   `sched-fail-holding-mutex-while-borrower-waits` (`tests/sched/fail_holding_mutex.grl`) pins it
+   for a fork and for a task scope's child: both hung while the whole settle came after the drain.
 1. **Drain.** Every fork not yet joined is taken back unrun if it is still pending, or waited for
    if it is running elsewhere: it may be borrowing these frames, so the stack is not discarded
    until it is done. Nothing else runs - no help, no claims - and the wait is not cancellable: it
    never sets the cancellable-wait word and re-tests after any wake.
 2. **Publish.** Every job this stack was running gets the failure (a five-word record: kind, two
    operands, the statement-table entry, an optional text) and is published as done.
-3. **Discard.** A runner ends; a task is contained as any failed task is.
+3. **Release, then discard.** The locks are released, still poisoned (`rt_held_settle`); a runner
+   ends; a task is contained as any failed task is.
 
 A join on a failed job re-raises it in the forker, whose stack does the same: siblings finish
 first, and the first failure to reach a join wins (Q1). Where the failure leaves the parallel

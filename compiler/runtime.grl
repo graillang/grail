@@ -722,16 +722,22 @@ fn rt_borrow_drain(owner: u64) -> u64 {
     return 0;
 }
 fn rt_contain_tail(t: u64) -> u64 {
+    held := rt_waiter_peek();
+    mut site := raw_load(t + 184);
+    if (site & 1) == 1 {
+        site = 0; // a re-raised failure carries a text, not a statement
+    }
+    // Poisoned before the drain, so a borrower waiting for one of these locks fails instead of
+    // waiting for good; released only after it, so no one reaches the payload while a borrower
+    // still runs (rt_held_poison).
+    if held != 0 {
+        rt_held_poison(held, site);
+    }
     rt_borrow_drain(t);
     rt_contained_note();
     raw_store(t + 144, 1);
     // What this stack held is released now, poisoned: no frame of it will run again (rt_held_settle).
-    held := rt_waiter_peek();
     if held != 0 {
-        mut site := raw_load(t + 184);
-        if (site & 1) == 1 {
-            site = 0; // a re-raised failure carries a text, not a statement
-        }
         rt_held_settle(held, site);
     }
     rt_os_ctx_leave(t);
@@ -4232,7 +4238,10 @@ fn rt_mutex_try(p: u64) -> u64 {
 fn rt_mutex_acquire(p: u64) -> u64 {
     return rt_mutex_acquire_until(p, 0, 0);
 }
-// 0 with the lock held, or rt_park_until's 3 (deadline) or 4 (cancelled).
+// 0 with the lock held, or rt_park_until's 3 (deadline) or 4 (cancelled). With flags bit 2, 5 when
+// the lock is poisoned and held: its holder failed and is draining what borrows its frames
+// (rt_held_poison), so waiting for the release could wait for good. recover_with does not ask: it
+// waits for the release, which comes after the drain.
 fn rt_mutex_acquire_until(p: u64, until: u64, flags: u64) -> u64 {
     if rt_mutex_try(p) {
         return 0;
@@ -4264,6 +4273,10 @@ fn rt_mutex_acquire_until(p: u64, until: u64, flags: u64) -> u64 {
             rt_q_unlock(p);
             return 0;
         }
+        if ((flags & 2) != 0) & ((raw_atomic_load(p) & 4) != 0) {
+            rt_q_unlock(p);
+            return 5;
+        }
         raw_atomic_store(b + 8, 0);
         if lost {
             rt_q_flags(p, 0, 8);
@@ -4272,7 +4285,7 @@ fn rt_mutex_acquire_until(p: u64, until: u64, flags: u64) -> u64 {
             rt_q_push(p, b);
         }
         rt_q_unlock(p);
-        r := rt_park_until(b, p, until, flags);
+        r := rt_park_until(b, p, until, flags & 1);
         if r == 2 {
             return 0;
         }
@@ -4448,6 +4461,35 @@ fn rt_holds_any() -> u64 {
     }
     return raw_load(b + 32) != 0;
 }
+// The first half of settling, for a failing stack that is about to drain what borrows its frames: each
+// mutex it holds is marked poisoned now, and every waiter is woken without the lock, so a waiter -
+// perhaps one of the borrowers the drain waits for - fails as poisoned instead of waiting for a
+// release that comes only after the drain. Nothing is released and the list is left as it is: no
+// one gets the payload before the borrowers are done (rt_held_settle releases it). It never
+// allocates and never parks.
+fn rt_held_poison(b: u64, site: u64) -> u64 {
+    mut e := raw_load(b + 32);
+    while e != 0 {
+        if raw_load(e + 32) == 1 {
+            rt_q_lock(e);
+            if (raw_atomic_load(e) & 4) == 0 {
+                raw_store(e + 24, site);
+            }
+            // Poisoned, and nobody is owed the lock any more: every waiter leaves the queue.
+            rt_q_flags(e, 8, 4);
+            while true {
+                w := rt_q_pop(e);
+                if w == 0 {
+                    break;
+                }
+                rt_unpark(w, 1);
+            }
+            rt_q_unlock(e);
+        }
+        e = raw_load(e + 16);
+    }
+    return 0;
+}
 // `site` is the failing statement's site-table entry, or 0. It never allocates and never parks; it
 // frees the nodes it settles, and each release takes a queue lock (a bounded spin) and wakes.
 fn rt_held_settle(b: u64, site: u64) -> u64 {
@@ -4540,7 +4582,9 @@ fn rt_mutex_lock(p: u64) -> u64 {
     return rt_mutex_lock_slow(p);
 }
 fn rt_mutex_lock_slow(p: u64) -> u64 {
-    rt_mutex_acquire(p);
+    if rt_mutex_acquire_until(p, 0, 2) == 5 {
+        return rt_mutex_poisoned(p);
+    }
     if (raw_atomic_load(p) & 4) != 0 {
         rt_mutex_release(p);
         return rt_mutex_poisoned(p);
@@ -4608,7 +4652,10 @@ fn f_host_mutex_poisoned(p: u64) -> u64 {
 
 // sync::lock_until: 0 with the lock held, 3 when the deadline passed, 4 when cancelled.
 fn f_host_mutex_lock_until(p: u64, until: u64) -> u64 {
-    r := rt_mutex_acquire_until(p, until, 1);
+    r := rt_mutex_acquire_until(p, until, 3);
+    if r == 5 {
+        return rt_mutex_poisoned(p);
+    }
     if r != 0 {
         return r;
     }
@@ -7997,7 +8044,9 @@ fn rt_job_failing() -> u64 {
 }
 // The stack `t` failed (kind, a, b; `site` a statement-table entry, or an owned text with bit 0
 // set; `msg` an owned text or 0). Nothing unwinds. In order, on this same stack:
-//   0. Drain scoped borrowers before publishing or releasing anything.
+//   0. Poison the mutexes this stack holds and wake their waiters, who fail without the lock
+//      (rt_held_poison): a fork waiting for one would otherwise hold up step 1 for good. Then drain
+//      scoped borrowers before publishing or releasing anything.
 //   1. Drain: every fork this stack has not joined is either taken back unrun (still pending) or
 //      waited for (running elsewhere: it may be borrowing these frames). Nothing else is run - no
 //      help, no claim of anything else - and the wait is not cancellable (rt_job_settle).
@@ -8017,11 +8066,14 @@ fn rt_job_fail_here(t: u64, kind: u64, a: u64, b: u64, msg: u64) -> u64 {
 fn rt_job_fail(t: u64, kind: u64, a: u64, b: u64, site: u64, msg: u64) -> u64 {
     joined := raw_load(t + 232);
     raw_store(t + 232, 0);
-    rt_borrow_drain(t);
     mut poison_site := site;
     if (poison_site & 1) == 1 {
         poison_site = 0;
     }
+    // A sibling job waiting for a lock this stack holds fails as poisoned now, instead of being
+    // waited for by the drain while it waits for the lock; the release still comes last (step 3).
+    rt_held_poison(t + 240, poison_site);
+    rt_borrow_drain(t);
     // The failure record is not a heap allocation: a failure may be raised where the allocator lock
     // is held, and inside `@no_alloc` code, so nothing on this path touches the allocator. It comes
     // from the jobs block's free list (rt_job_failure_record), and word 40 counts the jobs it is

@@ -59,21 +59,29 @@ The `lock_with` lowering is unchanged (lock, call, unlock); the runtime calls ch
 `lib/sync.grl` adds `try_lock_with`, `recover_with` and `is_poisoned`. (`lock_until` comes with
 deadlines in push B.)
 
-## Failure while holding: release and poison
+## Failure while holding: poison, drain, release
 
 A failed check discards its stack whole, so no unlock in it runs. Each execution keeps a **held
 list** (block word 32; a mutex's link is word 16 of its own block - one holder, no allocation).
-`rt_contain_tail`, the one place a failing task or thread leaves its stack, calls
-`rt_held_settle(block, site)`: every mutex on the list is released and **poisoned** with the failing
-statement's site. The next `lock_with` or `try_lock_with` fails its caller - contained like any
-failure - with `mutex poisoned: its holder failed at FILE:LINE:COL`; a waiter that was parked when the
-holder failed is woken and fails the same way. `sync::recover_with` gives access anyway and clears
-the poison when its callback returns.
+`rt_contain_tail` and `rt_job_fail`, the places a failing task, thread or job leaves its stack, settle
+it in two steps around the drain of scoped threads, task scopes and outstanding job forks:
 
-`rt_held_settle` never allocates and never parks: it unlinks, flags, and releases, and a release
-takes the queue lock (bounded spin) and wakes a waiter. It is therefore safe from a stack that is
-about to park. A failure first drains scoped threads, task scopes and outstanding job forks.
-Only then may `rt_held_settle` expose the borrowed data to recovery or the stack be discarded.
+1. Before the drain, `rt_held_poison(block, site)` marks every mutex on the list **poisoned** with the
+   failing statement's site and wakes every waiter without the lock. The next `lock_with`,
+   `try_lock_with` or `lock_until` fails its caller - contained like any failure - with `mutex
+   poisoned: its holder failed at FILE:LINE:COL`, and so does a woken waiter (it asks for the lock
+   with flag 2, which answers 5 for a poisoned lock that is still held). A borrower the drain waits
+   for may be one of those waiters; it fails instead of waiting for a release that comes after the
+   drain (`sched-fail-holding-mutex-while-borrower-waits`).
+2. After the drain, `rt_held_settle(block, site)` releases everything on the list. Only then may
+   `sync::recover_with`, which waits for the release, expose the guarded data to recovery, or the
+   stack be discarded; it gives access and clears the poison when its callback returns.
+
+Neither step allocates or parks: they unlink, flag, wake and release, and a release takes the queue
+lock (bounded spin) and wakes a waiter. They are therefore safe from a stack that is about to park.
+Only mutexes are poisoned early. A borrower waiting for an `RwLock`, semaphore permits or a `Once`
+the failing stack holds still waits for the release, so it delays the recovery until it gives up
+(a deadline, `_until`) or for good.
 
 `rt_holds_any()` answers whether the current execution holds any lock; the scheduler's help decision
 asks it (an execution that holds a lock parks instead of helping).
