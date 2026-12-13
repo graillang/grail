@@ -23890,7 +23890,10 @@ fn bind<a>(c: &a mut C, name: u8[], ty: u64, id: u64, mutable: u64) {
     if c.raw == 0 {
         if place_of(&mut c, id) == 0 {
             kind := ty_kind(&mut c, ty);
+            // A handle, a C string or a raw pointer is one Copy word as well (kinds 23, 24, 34): its
+            // binding is a place a borrow - a closure's default capture - can name.
             if (kind == 1) || (kind == 2) || (kind == 12) || (kind == 18) || (kind == 19) || (kind == 21) || (kind == 22) || (kind == 26)
+                || (kind == 23) || (kind == 24) || ((kind == 34) && !affine(&mut c, ty))
                 || ((kind == 32) && !array_moves(&mut c, ty))
                 || ((kind == 8) && is_copy_record(&mut c, ty))
                 || ((kind == 39) && !affine(&mut c, ty)) {
@@ -56918,7 +56921,10 @@ fn builtin_readonly_method<a, b>(c: &a mut C, m: &b [u8], recv: u64) -> bool {
     if ((k == 3) || (k == 4) || (k == 5) || (k == 6) || (k == 27) || (k == 32)) && same(m, "copy") {
         return true;
     }
-    if ((k == 24) || (k == 26)) && (same(m, "to_bytes") || same(m, "to_vec")) {
+    if (k == 23) || (k == 24) || (k == 26) || (k == 34) {
+        // A handle, C string or pointer is a Copy word its methods take by value: reading or
+        // writing what it points at (`p.is_null()`, `p.read()`, `p.write(v)`) leaves the word as it
+        // is. `replace`, `cptr_mut` and `mut_ptr` were decided above.
         return true;
     }
     if k == 36 {
@@ -57680,6 +57686,22 @@ fn capture_given_away<a>(c: &a mut C, name: &a [u8], from: u64, to: u64, ty: u64
 fn capture_lent(how: u64) -> bool {
     return (how == CAPTURE_SHARED) || (how == CAPTURE_EXCLUSIVE) || (how == CAPTURE_RELENT);
 }
+// How a closure takes a capture its list does not name (or every capture, with no list): borrowed -
+// exclusively when the body writes it, shared otherwise. A reference, view or slice is itself a loan
+// and is captured as it is; a capture the enclosing closure borrows is borrowed again.
+fn default_capture<a, b, d>(c: &a mut C, name: &b [u8], relent: &d u8[][], written: u64) -> u64 {
+    if capture_index(relent, name) != 0 {
+        return CAPTURE_RELENT;
+    }
+    local := find_local(&mut c, name);
+    if capture_borrow(&mut c, local_ty(&mut c, local - 1)) {
+        return CAPTURE_IMPLIED;
+    }
+    if written != 0 {
+        return CAPTURE_EXCLUSIVE;
+    }
+    return CAPTURE_SHARED;
+}
 // `[copy n, move job, &p, &mut q] |x| body`: from a `[` at `i`, the token of the closure literal
 // after a capture list, or 0 when the brackets are not one (a vector or array literal).
 fn capture_list_end<a>(c: &a mut C, i: u64) -> u64 {
@@ -58101,8 +58123,9 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         }
         i += 1;
     }
-    // How each capture is taken: as its list entry says, or implied (a copy of a plain value, the
-    // value itself otherwise). A list names every capture, in its own order.
+    // How each capture is taken: as its list entry says, or as a closure without a list takes it
+    // (default_capture). The listed captures come first, in the list's order, then the others in the
+    // order the body first names them.
     mut how := u64[];
     for j in captures.len() {
         how.push(CAPTURE_IMPLIED);
@@ -58113,34 +58136,16 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         for l in listed.len() {
             listed_roots.push(key_root(listed[l]));
         }
-        for j in captures.len() {
-            if capture_index(&listed_roots, captures[j]) == 0 {
-                mut at := start;
-                while (at < end) && !((kind_at(&mut c, at) == 1) && same(tok_text(&mut c, at), captures[j])) {
-                    at += 1;
-                }
-                mut msg := copy_bytes("this closure lists its captures, and `");
-                push_bytes(&mut msg, captures[j]);
-                push_bytes(&mut msg, "` is not among them");
-                mut help := copy_bytes("add `&");
-                push_bytes(&mut help, captures[j]);
-                push_bytes(&mut help, "`, `copy ");
-                push_bytes(&mut help, captures[j]);
-                push_bytes(&mut help, "` or `move ");
-                push_bytes(&mut help, captures[j]);
-                push_bytes(&mut help, "` to the list");
-                diag_help(&mut c, help);
-                fail_at(&mut c, at, msg);
-            }
-        }
-        // Which entry each use falls under, and which entries the body writes through.
+        // Which entry each use of a listed binding falls under, and which entries the body writes
+        // through.
         mut ordered_written := u64[];
         for l in listed.len() {
             ordered_written.push(0);
         }
         mut q := start;
         while q < end {
-            if (kind_at(&mut c, q) == 1) && (capture_index(&captures, tok_text(&mut c, q)) != 0) {
+            if (kind_at(&mut c, q) == 1) && (capture_index(&captures, tok_text(&mut c, q)) != 0)
+                && (capture_index(&listed_roots, tok_text(&mut c, q)) != 0) {
                 pk := kind_at(&mut c, q - 1);
                 nk := kind_at(&mut c, q + 1);
                 if (pk != 46) && (pk != 260) && (nk != 58) && (nk != 260) {
@@ -58207,24 +58212,20 @@ fn closure_literal<a>(c: &a mut C) -> Val {
             }
             how.push(entry);
         }
+        // A list names what is not borrowed by default; the captures it leaves out are taken as
+        // without one.
+        for j in captures.len() {
+            if capture_index(&listed_roots, captures[j]) == 0 {
+                ordered.push(captures[j].copy());
+                ordered_written.push(written[j]);
+                how.push(default_capture(&mut c, captures[j], &relent, written[j]));
+            }
+        }
         captures = ordered;
         written = ordered_written;
     } else {
-        // No list: a capture is borrowed - exclusively when the body writes it, shared otherwise. A
-        // reference, view or slice is itself a loan and is captured as it is.
         for j in captures.len() {
-            if capture_index(&relent, captures[j]) != 0 {
-                how[j] = CAPTURE_RELENT;
-            } else {
-                local := find_local(&mut c, captures[j]);
-                if !capture_borrow(&mut c, local_ty(&mut c, local - 1)) {
-                    if written[j] != 0 {
-                        how[j] = CAPTURE_EXCLUSIVE;
-                    } else {
-                        how[j] = CAPTURE_SHARED;
-                    }
-                }
-            }
+            how[j] = default_capture(&mut c, captures[j], &relent, written[j]);
         }
     }
     mut mode := 0;
@@ -58362,9 +58363,9 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         if contains_task(&mut c, ty, 0) {
             fail(&mut c, "closures cannot capture Task handles");
         }
-        if is_array(&mut c, ty) {
-            diag_help(&mut c, "bind a reference first (`r := &a;`) and capture that");
-            array_stage_fail(&mut c, "a closure's capture");
+        if is_array(&mut c, ty) && !capture_lent(how[j]) {
+            diag_help(&mut c, "borrow it instead: leave it out of the capture list, or list it as `&a`");
+            array_stage_fail(&mut c, "a closure's copied or moved capture");
         }
         if capture_lent(how[j]) {
             // `[&p, &mut q]`: the field is a reference to the binding, which the body reads and

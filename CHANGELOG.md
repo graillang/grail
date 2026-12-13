@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Closures:** a capture list names only what it copies or moves (`[copy a] |p| b.push(a + p)`); a capture it leaves out is borrowed as with no list. A handle, C string or raw pointer parameter is a place like a number's, so a closure borrows it by default and `&h` borrows it (both were "borrow target is not tracked"); methods on a C or raw pointer read the captured word, and a closure borrows an array it captures.
+
 - **Faster i64 multiplication:** `a * b` and `checked_mul` on `i64` are one `imulq` and a branch on its overflow flag instead of a magnitude-and-sign sequence (Abundance's stepped-hills planner: −18% instructions in development builds, −6% in release).
 
 - **Owner hardware pass:** run `bun tools/owner-pass.mjs --commit SHA` on each machine. It checks the toolchain, the native corpus, the B11 GPU frame-ABI gate against the CPU oracle (Vulkan, D3D12, and Vulkan through MoltenVK on macOS), and the Abundance and Mothership smokes. Reports go in `docs/hardware-pass/`. `tools/toolchain.mjs --source REV` checks out a commit without building it. [Hardware pass](docs/hardware-pass.md).

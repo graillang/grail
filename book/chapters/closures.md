@@ -227,10 +227,11 @@ A borrow can name a field path: `[&v.a] || v.a.len()` borrows only `v.a`, so `v.
 writable while the closure lives, and `[&mut v.a, &v.b]` borrows the two fields separately. The body
 may use the binding only along the paths its list names.
 
-A list names every capture: a name the body uses that is not in the list is an error, with a help
-line that offers the three entries. `copy` needs a Copy value (it never clones); `&x` of a shared
-reference shares that reference, and an exclusive reference is listed with `move`. Writing a capture
-the list lends shared is refused, and so is `&mut x` of a binding declared without `mut`.
+A list names only the captures it changes: one the body uses that the list leaves out is borrowed,
+as with no list (`[move job] || job.run(n)` moves `job` and borrows `n`). `copy` needs a Copy value
+(it never clones); `&x` of a shared reference shares that reference, and an exclusive reference is
+listed with `move`. Writing a capture the list lends shared is refused, and so is `&mut x` of a
+binding declared without `mut`.
 
 A borrowing closure is held to the borrow like a reference is: it cannot be returned or stored
 past the binding it borrows, and the binding cannot be written (or, for `&mut`, read) while the

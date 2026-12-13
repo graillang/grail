@@ -255,8 +255,9 @@ fn count_where<F: FnMut(u64) -> bool>(xs: &u64[], pred: F) -> u64 {
 
 **Live.** A closure borrows what it captures - shared for reads, exclusive when it writes - and its
 loans end at its last use, so a synchronous callback needs no annotation. A closure that outlives
-its captures (returned, stored, sent to a thread or a job) says so with a capture list, which names
-every capture: `[copy n, move job, &p, &mut q] |x| ...`; the compiler's help line spells the list.
+its captures (returned, stored, sent to a thread or a job) says so with a capture list naming what
+it copies or moves: `[copy n, move job] |x| ...`; what the list leaves out is still borrowed, and the
+compiler's help line spells the list.
 
 **Live.** A closure is `Fn`, `FnMut` or `FnOnce` by how it uses its environment: one that gives a
 captured value away (`[move job] || job`) is `FnOnce` and runs once. Take `F: FnOnce() -> R` for a
