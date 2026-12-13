@@ -11,7 +11,7 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `ce494295` (2026-12-13). The library (`lib/`), `examples/` and the book are
+Checked against main `b0a2eccb` (2026-12-13). The library (`lib/`), `examples/` and the book are
 being moved to this guide module by module.
 
 ## Principles
@@ -209,6 +209,10 @@ must still wait goes in `task::shield(ms, ctx, f)`.
 - **Live.** A type whose values must not be dropped silently (a ticket, a transaction, `fs::File`)
   is declared `struct T: linear { .. }`: every normal path passes it on, returns it or takes it
   apart (E6202). It cannot implement `Drop`, and a generic parameter admits it only as `T: any`.
+- **Live.** OS handles are linear: `process::Child` is reaped with `wait(self)`, and sockets, TCP
+  and TLS streams end with `close(self)`, which consumes the handle and reports. Write
+  `stream.close()?`, or `stream.close().ignore()` on an error path where a failed close changes
+  nothing. Close a vector of handles with a consuming `for` loop.
 - **Live.** Values are destroyed in Rust's order: locals in reverse (interleaved with `defer`s),
   fields and closure captures in declaration order, vectors front to back. A trap runs no cleanup.
 
@@ -411,11 +415,19 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 ## Patterns
 
 - **Live.** Matches are exhaustive. On an enum you own, list the variants rather than `_`, so a new
-  variant is a compile error at every match. `_` is for numbers, text and foreign enums.
+  variant is a compile error at every match. `_` is for numbers, text and `@non_exhaustive` enums
+  from other packages.
+- **Live.** A public enum is closed: other packages match it exhaustively too, so a new variant
+  breaks them. Declare `@non_exhaustive pub enum` when it is meant to grow; other packages then
+  need a `_` arm, even inside nested patterns, and its own package still lists every variant.
+- **Live.** Patterns nest: literals, ranges and variants inside a payload (`Some(0) =>`,
+  `.Parsed(.Int(1..=9)) =>`). An or-pattern binds a name that every alternative binds at one type
+  (`.Add(n) | .Sub(n) => n`).
 - **Live.** Write `.Variant` when the type is known, arm bodies as expressions (`Some(v) => v,`)
   and braces only for statements. Join alternatives (`.A | .B =>`) and use ranges (`0..=9 =>`).
 - **Live.** `if let` for one interesting case, `let ... else` for an unpacking guard, `while let`
-  to drain, `match` for two cases or more. `match &x` inspects without moving.
+  to drain, `match` for two cases or more. `match &x` inspects without moving. A missed `if let` or
+  `let ... else` leaves its value with its owner, so the `else` branch may still use or return it.
 - **Live.** A name in a pattern binds; it does not compare with a constant of that name. Match a
   constant's value with a literal or an `if` (`if code == DIR { .. }`).
 
@@ -437,7 +449,7 @@ match self {
   arm.
 - **Live.** `?`, `??` and `expect` select by tag and refuse plain unions and custom enums, even with
   two variants: take those apart with `match`.
-- **Pending (patterns).** A match inspects its value without taking it; bindings take ownership
+- **Pending (patterns).** A `match` inspects its value without taking it; bindings take ownership
   only after the guard succeeds.
 
 ## Comments and documentation
