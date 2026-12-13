@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Record construction:** All omitted fields must be accessible (E6111, E6112). `..` uses only declared defaults, never zero values or implicit `Default` calls.
+
 - **Lock replay:** Format 2 records parsed manifest inputs. Missing, extra or changed graph entries stop builds (E6108); regenerate locks with `grail update`.
 
 - **Packages:** Every selected dependency must support the running compiler (E6107), including when replaying a lock offline.

@@ -76,13 +76,13 @@ Any vector can be sliced (see [Views and slices](views.html)).
 
 ## Filling the rest of a record
 
-`Foo { x: 1, .. }` writes the fields it names and fills every other field with its declared
-default, or zero (`0`, `0.0`, `false`, `None`, an empty vector) where there is none. The `..` is
-explicit, so a literal that forgets a field is still an error; outside the defining module every
-omitted field must be one you could have written.
+`Foo { x: 1, .. }` fills omitted fields only from their declared defaults. A field without
+a default must be supplied; `..` never invents zero or calls `Default`. A declared default also
+applies without `..`. Either way, the caller must be allowed to set every field. A private
+default does not make a public constructor; expose a factory function instead.
 
 ```grl
-struct Config { width: u32, height: u32, scale: f32, label: string }
+struct Config { width: u32, height: u32 = 0, scale: f32 = 0.0, label: string = "".text() }
 cfg := Config { width: 1920, .. }; // height 0, scale 0.0, label ""
 ```
 

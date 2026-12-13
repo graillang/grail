@@ -81,9 +81,9 @@ error: `square` is private to module `shapes`
 help: declare it `pub` in `shapes` to use it from `main`
 ```
 
-As in Rust, the default is private and `pub` is the export. Two differences: a `pub` record's
-fields are public with it (Grail has no per-field visibility), and the methods of an
-`impl Interface for T` are as visible as the interface they implement. A module's interface file
+A `pub` record does not open its fields. Each field needs `pub` for external access or
+`pub(crate)` for access within the package. That includes initializing it by omission or `..`.
+Methods of an `impl Interface for T` are as visible as the interface they implement. A module's interface file
 carries only its public surface, so changing a private function does not make its importers
 rebuild - unless a public generic function's body calls it, in which case it travels in the
 interface marked private, usable by the generic's code and still not nameable.
