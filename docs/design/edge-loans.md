@@ -70,6 +70,7 @@ drop order across branches, exclusive/shared parameter pairs and writes through 
 Each edge-sensitive shape is in `tests/loans` beside its sunk or reordered twin. A shape the
 analysis does not accept yet can be marked `pending` in `tests/loans/cases.json`, together with the
 diagnostic it gets today. The harness fails if a pending shape is accepted before the marker is
-removed, and an accepted shape must pass all six builds. A generated case checks the work limit: an
+removed, and an accepted shape must pass all six builds. For `alias_noalias` the LLVM builds
+must also keep `ptr noalias` on the exclusive parameter and plain `ptr` on the shared one. A generated case checks the work limit: an
 else branch longer than the budget keeps the loan live and the refusal says so. The study's seven invalid controls, the field-only loop update and the
 two optimizer guards above are `loans-control-*` cases in `tests/native-cases.json`.

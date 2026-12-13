@@ -54,6 +54,12 @@ for (const test of cases) {
       fail(`${test.name} [${config.name}]`, `does not compile: ${error.message}`);
       continue;
     }
+    // The exclusive/shared pair keeps its LLVM parameter attributes: `noalias` on `&mut`, none on `&`.
+    if (test.name === 'alias_noalias' && config.options.backend === 'llvm') {
+      checks += 1;
+      const ir = readFileSync(`${exe}.s.ll`, 'utf8');
+      if (!/^define .*@"f_\d+_main_audit"\(ptr noalias %a0, ptr %a1\)/m.test(ir)) fail(`${test.name} [${config.name}]`, 'audit lost `ptr noalias %a0, ptr %a1`');
+    }
     const ran = spawnSync(exe, [], { encoding: 'utf8', timeout: 60_000 });
     if (ran.status !== 0 || ran.stdout !== test.stdout) {
       fail(`${test.name} [${config.name}]`, `status ${ran.status} signal ${ran.signal}\n${ran.stdout}${ran.stderr}`);
