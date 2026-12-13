@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Places:** A mutating method at the end of a projection through several indexes (`self.nodes[n].values[at].replace(v)`) borrows every element on the way for writing; it was refused as a write through a shared borrow.
+
 - **Closures:** `^Fn(..) -> R` is an erased closure that owns its environment in a box, built with `^closure` (`fn adder(k: u64) -> ^Fn(u64) -> u64 { ^[copy k] |x| x + k }`); `f: keep F` marks a callback parameter the function keeps past the call. Unboxed owning erasure and unmarked retention are refused once the bootstrap seed accepts both forms. [Book](book/chapters/closures.md#boxed-closures-fn).
 
 - **Faster development builds:** the native backend keeps short-lived temporaries in free scratch registers instead of frame slots and addresses a field from its base register (`movq %rax,8(%rbx)`) instead of through a parked address. A SipHash round written as a `&mut self` method runs 38% fewer instructions. [Numbers](docs/design/performance-1.0.md).
