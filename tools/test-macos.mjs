@@ -441,15 +441,25 @@ for (const target of machoTargets) {
   writeFileSync(source, programs[0].source);
   const executable = join(directory, 'hello');
   const env = { ...process.env };
-  const build = sdkPath => spawnSync(compiler, ['build', '--target', target, source, '-o', executable], {
-    cwd: root, encoding: 'utf8', env: { ...env, GRAIL_SDK: sdkPath, SDKROOT: '' }, maxBuffer: 64 * 1024 * 1024,
+  const build = (sdkPath, extra = {}) => spawnSync(compiler, ['build', '--target', target, source, '-o', executable], {
+    cwd: root, encoding: 'utf8', env: { ...env, GRAIL_SDK: sdkPath, SDKROOT: '', ...extra }, maxBuffer: 64 * 1024 * 1024,
   });
+  // Grail's own ld64.lld link refuses to run without an SDK.
   for (const path of ['', directory]) {
-    const refused = build(path);
+    const refused = build(path, { GRAIL_LINKER: '' });
     assert.equal(refused.status, 1);
     has(refused.stdout + refused.stderr, /error\[E6146\]/, `${target}: missing SDK was not diagnosed`);
     assert.ok(!existsSync(executable));
   }
+  // A linker the user supplies owns the SDK link: an object-only step (Borg's desktop codegen
+  // keeps the object for a later link on macOS) runs without GRAIL_SDK and receives the object.
+  const saved = join(directory, 'saved.o');
+  const saver = join(directory, 'save-object.sh');
+  writeFileSync(saver, `#!/bin/sh\nfor input in "$@"; do case "$input" in *.o) cp "$input" "${saved}"; exit 0;; esac; done\nexit 1\n`, { mode: 0o755 });
+  const external = build('', { GRAIL_LINKER: saver });
+  check(external.status === 0, `${target}: external GRAIL_LINKER without an SDK was refused: ${external.stdout}${external.stderr}`);
+  has(tool('file', [saved]), new RegExp(`Mach-O 64-bit ${files[target]} object`), `${target}: the external linker did not receive the Mach-O object`);
+  rmSync(saved, { force: true });
   writeFileSync(source, 'extern "C" fn absent_probe(x:u64)->u64; fn main(){unsafe {println(absent_probe(1));}}');
   const missing = build(sdk);
   assert.equal(missing.status, 1);
