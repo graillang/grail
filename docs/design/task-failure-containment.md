@@ -105,18 +105,18 @@ load of the current-task word inside `rt_fail`, which only a failing program rea
 
 ### Discarding the value is a compile error
 
-A join that can fail must be handled, so the compiler refuses to *drop* an `.outcome` union:
+A join that can fail must be handled, so the compiler refuses to *drop* an outcome, by the rule
+every result follows (E6200, [error handling](../../book/chapters/enums-and-errors.md)):
 
 ```
-try_join(t);                                    // error: the outcome of a joined task must be handled
-o := try_join(t);             // and never consumed    -> error at the binding's scope exit
-ignore_failure(try_join(t));                    // the explicit opt-out
+t.try_join();                                   // error[E6200]: result must be handled
+o := t.try_join();            // and never consumed    -> error, labelled at the binding
+t.try_join().ignore();                          // the explicit discard
 ```
 
-`ignore_failure(e)` evaluates `e` and drops it by the ordinary rules (so the failure record and its
-text are released; nothing leaks), and suppresses the diagnostic. Enforcement is a check in
-`release`: when the compiler is about to drop a value whose type is an `.outcome` union *and the
-value is still owned there* (the ownership checker's `can_cleanup`), it reports the error instead.
+`.ignore()` drops the outcome by the ordinary rules (so the failure record and its text are
+released; nothing leaks). Enforcement is a check in `release`: when the compiler is about to drop a
+value whose type holds a result *and the value is still owned there*, it reports the error instead.
 That is why a moved-out value - `?`, a `match` scrutinee, an argument - is not affected, and why the
 rule is a property of the type rather than of a call site. It is the same style of check as the
 existing "use of moved value": the program cannot get past the front end with a failure it did not

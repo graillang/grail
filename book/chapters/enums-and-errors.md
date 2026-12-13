@@ -103,6 +103,35 @@ member twice.
 
 {{example:errors}}
 
+## Results must be handled
+
+A result carries a possible failure, so it is never dropped implicitly. Every result - `E!T`, `!T`,
+a task outcome, even `E!()` - is propagated with `?`, matched, given a fallback with `??`, insisted
+on with `expect`, returned, moved somewhere that handles it, or discarded by name with `.ignore()`,
+on every path the function can take:
+
+```grl
+fs::remove_file(path);              // error[E6200]: result must be handled
+fs::remove_file(path)?;             // propagate the failure
+fs::remove_file(path).ignore();     // or say that it does not matter
+```
+
+The rule follows the value. A binding that is never consumed, a result overwritten by assignment,
+one still live at an early `return`, `?`, `break` or `continue`, and one inside a record, tuple,
+vector, option or box that is dropped are all refused. Moving a field out of a record discharges
+that field, so `b.result.ignore()` lets the rest of `b` drop normally.
+
+A generic function may drop the values of its type parameters, so a result instantiates only a
+parameter declared `T: any`, and that function's body is checked as if every `T` must be consumed
+(E6201):
+
+```grl
+fn keep<T: any>(x: T) -> T { return x; }    // accepts a result
+fn sink<T>(x: T) {}                         // drops x, so `sink(r)` is refused for a result
+```
+
+`T?` alone is not a failure: an absent value may be dropped.
+
 Propagation is an early return with cleanup, not an exception or a garbage-collector operation.
 `expect` is for an invariant, and its reason says why the value must be there; it is not routine
 failure handling. For expected failures, match all member types or propagate failures to a caller.

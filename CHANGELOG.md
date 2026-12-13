@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Breaking: results must be handled (E6200).** A result (`E!T`, `!T`, `E!()` or a task outcome) can no longer be dropped implicitly. That covers discarded statements, unread or overwritten bindings, values still live at `return`/`?`/`break`, and results inside records, tuples, vectors, options, boxes, closures, unjoined task handles or `dyn` objects. Handle it with `?`, `??`, `match`, `expect(reason)` or a consuming loop, or discard it by name with `.ignore()`, which replaces `ignore_failure()`. A generic parameter admits a result only when declared `T: any` (E6201), and such a body is checked as if every `T` must be consumed. [Errors](book/chapters/enums-and-errors.md)
+
+- **Destruction order:** the corpus now pins Rust's order. Locals drop in reverse, interleaved with `defer`s. Fields and closure captures drop in declaration order, vectors front to back, and parameters in reverse after the body. A `?` mid-construction drops what was finished once, and a trap runs no cleanup. [Cleanup](book/chapters/cleanup-and-boundaries.md)
+
 - **Breaking: `expect(reason)` replaces postfix `!`.** `x.expect("why it must be there")` gives the value of a `T?`, `E!T`, `!T` or task outcome, or fails the task with the reason. The reason is evaluated only on that path. Postfix `!` and `unwrap()` are removed. `?`, `??` and `expect` select by tag and refuse plain unions and custom enums, even with two variants (use `match`). A missing key in `m[k]` now reports "the map has no entry for the key". [Errors](book/chapters/enums-and-errors.md)
 
 - **Formatting:** long lines break at the loosest operators first, keep generic bounds and closure parameters whole, keep hand-broken parameter lists one per line, and accept value parameters such as `Bounded<T, @N: u64>`.

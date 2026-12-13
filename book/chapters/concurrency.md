@@ -250,9 +250,9 @@ language's own result shape rather than a special error type.
 unchanged, and `TaskFailure` carries the check's `kind`, its `message` and the `site` of the
 statement that failed. The failure never unwinds a frame - the task's stack is discarded whole, the
 same rule as an abort, bounded to one task - so what the dead frames owned is not released: that
-leak is the accepted cost, and the exit-time allocation check reports it instead of aborting. Because
-an outcome you never looked at is the failure path no one chose, the compiler refuses to drop one:
-`t.try_join().ignore_failure()` is the explicit opt-out. A failure belongs to the task, not to the
+leak is the accepted cost, and the exit-time allocation check reports it instead of aborting. Like every
+result, an outcome you never looked at is the failure path no one chose, so the compiler refuses to
+drop one (E6200): `t.try_join().ignore()` is the explicit discard. A failure belongs to the task, not to the
 scope - the siblings keep running and their joins return their values, and cancellation is still
 something a program asks for with `scope.cancel()` rather than a side effect of a failure.
 
@@ -341,8 +341,8 @@ Three things, and one of them removed work rather than adding it.
 - **A task's failure became a value.** A green task that fails a check, or calls `task_fail(text)`,
   is contained at its own top frame: the stack is discarded whole, no frame is unwound, and
   `try_join` returns `TaskFailure!R` with the failure's kind, message and site. `join` keeps
-  "must have succeeded", `ignore_failure` is the explicit opt-out from handling, and the compiler
-  refuses to drop an outcome that was never looked at. `docs/design/task-failure-containment.md`,
+  "must have succeeded", `.ignore()` is the explicit discard, and the compiler refuses to drop an
+  outcome that was never looked at. `docs/design/task-failure-containment.md`,
   decision B5a.
 
 A job that waits - sleeps, reads a descriptor, joins a task - does not hold a worker: it parks the

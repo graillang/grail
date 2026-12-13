@@ -1188,9 +1188,13 @@ struct C {
     no_union: u64,
     // Set while `&T?`'s referent is parsed: its trailing `?` is the reference's (`(&T)?`), not `T`'s.
     no_option: u64,
-    // Set while the operand of `ignore_failure(...)` is evaluated: a join outcome may be dropped
-    // there and nowhere else (docs/design/task-failure-containment.md).
-    ignored_failure: u64,
+    // Set while `result.ignore()` drops its receiver: the one place a result may be dropped.
+    ignoring: u64,
+    // must_handle answers by type id: 0 unknown, 1 no, 2 yes, 3 being walked.
+    must_memo: u64[],
+    must_cycle: u64,
+    // The first token + 1 of the expression statement whose value is being discarded, or 0.
+    discard_at: u64,
     parsing_input: u64,
     local_type: u64,
     // Parsing a closure type's parameter list: an elided reference there is an input of each call
@@ -9511,9 +9515,9 @@ fn release<a>(c: &a mut C, index: u64) {
         }
         return;
     }
-    // A join outcome that is still owned here is about to be dropped: that is a discarded failure
-    // unless the program says `ignore_failure` (docs/design/task-failure-containment.md).
-    require_handled(&mut c, ty, place);
+    // A result that is still owned here is about to be dropped: that is a discarded failure unless
+    // the program says `ignore()`.
+    require_handled(&mut c, ty, place, slot);
     if place != 0 {
         if ownership::cleanup(&mut c.check, place) != 0 {
             pointer_conflict(&mut c, place, "", 0);
@@ -16059,6 +16063,20 @@ fn plain_storage<a>(c: &a mut C, alias: u64) -> bool {
     }
     return is_array(&mut c, ty) && !array_owned(&mut c, ty) && !contains_borrow(&mut c, ty, 0);
 }
+// A generic function's type parameter is droppable unless declared `T: any`: its body may drop a
+// `T`, so a type that holds a result may instantiate only an `any` parameter.
+fn require_droppable<a, b, d>(c: &a mut C, arguments: &b u64[], bounds: &d u64[]) {
+    for i in arguments.len() {
+        if (i < bounds.len()) && ((bounds[i] & 36) == 0) && must_handle(&mut c, arguments[i]) {
+            mut help := copy_bytes("`");
+            push_bytes(&mut help, source_type_name(&mut c, arguments[i]));
+            push_bytes(&mut help, "` must be handled, and the function may drop it; declare the parameter `T: any` if its body consumes every value it is given");
+            diag_help(&mut c, help);
+            fail(&mut c, "a result cannot instantiate a droppable type parameter");
+        }
+    }
+    return;
+}
 fn require_constraints<a, b, d>(c: &a mut C, arguments: &b u64[], bounds: &d u64[]) {
     if arguments.len() != bounds.len() {
         fail(&mut c, "generic constraint arity");
@@ -17177,6 +17195,11 @@ fn lifetime_parameters<a>(c: &a mut C) {
                         if same(constraint, "Plain") && !is(&mut c, "::") {
                             bit = 24;
                         }
+                        // `T: any` admits results: the body is checked as if every `T` must be
+                        // consumed, so it never drops one implicitly.
+                        if same(constraint, "any") && !is(&mut c, "::") {
+                            bit = 32;
+                        }
                         if same(constraint, "Ordinal") && !is(&mut c, "::") && (c.ordinal_iface != 0) {
                             here := module_copy(&mut c);
                             if (find_interface(&c, here, "Ordinal") == 0) && (resolve_import_full(&mut c, constraint).found == 0) {
@@ -17475,6 +17498,14 @@ fn dyn_box<a>(c: &a mut C, v: Val, expected: u64) -> Val {
     }
     if find_implementation(&mut c, id, concrete) == 0 {
         fail(&mut c, "this type does not implement the interface the dyn type names");
+    }
+    // An object is dropped through its vtable, where nothing can see that its value held a result.
+    if must_handle(&mut c, concrete) {
+        mut help := copy_bytes("`");
+        push_bytes(&mut help, source_type_name(&mut c, concrete));
+        push_bytes(&mut help, "` holds a result, which an interface object would drop unseen: handle it before boxing the value");
+        diag_help(&mut c, help);
+        fail(&mut c, "result must be handled");
     }
     // The type, or - for a value whose type cannot show a borrow it holds (a record with a closure
     // field) - the value itself: a `dyn` erases both. `dyn<s> I` may hold borrows: the cell keeps
@@ -18732,6 +18763,38 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
             text.push(63);
             return text;
         }
+    }
+    // A specialisation's binding is spelled as the type it stands for.
+    if is_type_id(ty) && (ty_kind(&mut c, ty) == 10) {
+        return source_type_name(&mut c, base_type(&mut c, ty));
+    }
+    // A join outcome and its failure record are spelled as the book writes them.
+    if is_type_id(ty) && (ty_kind(&mut c, ty) == 8) && same(c.decls[ty_arg(&mut c, ty)].module, ".outcome") {
+        push_bytes(&mut out, "TaskFailure");
+        if !same(c.decls[ty_arg(&mut c, ty)].name, "Failure") {
+            out.push(33);
+            push_bytes(&mut out, source_type_name(&mut c, type_args(&mut c, ty)[0]));
+        }
+        return out;
+    }
+    // A result is spelled as written: its failures, `!`, then its successes.
+    if is_type_id(ty) && (ty_kind(&mut c, ty) == 8) && same(c.decls[ty_arg(&mut c, ty)].module, ".result") {
+        members := type_args(&mut c, ty);
+        s := result_success_count(&mut c, ty);
+        for i in s..members.len() {
+            if i != s {
+                push_bytes(&mut out, " | ");
+            }
+            push_bytes(&mut out, source_type_name(&mut c, members[i]));
+        }
+        out.push(33);
+        for i in s {
+            if i != 0 {
+                push_bytes(&mut out, " | ");
+            }
+            push_bytes(&mut out, source_type_name(&mut c, members[i]));
+        }
+        return out;
     }
     // A structural union is spelled as written, `A | B`, not as the `Union2<A, B>` it names.
     if is_ordinary_union(&mut c, ty) {
@@ -26368,7 +26431,10 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         last_semi_ty: s.last_semi_ty,
         no_union: s.no_union,
         no_option: s.no_option,
-        ignored_failure: s.ignored_failure,
+        ignoring: s.ignoring,
+        must_memo: u64[],
+        must_cycle: 0,
+        discard_at: 0,
         parsing_input: s.parsing_input,
         local_type: s.local_type,
         closure_input: s.closure_input,
@@ -46692,6 +46758,7 @@ fn emit_resolved_call<a>(
         }
     }
     after := c.pos.replace(call_at);
+    require_droppable(&mut c, &map, &function_bounds(&c, f - 1));
     instance_call(&mut c, f - 1, &map);
     require_constraints(&mut c, &map, &function_bounds(&c, f - 1));
     require_interfaces(&mut c, &map, &iface_method_constraints(&mut c, f - 1, &map));
@@ -46974,6 +47041,7 @@ fn specialized_function_value<a>(c: &a mut C, index: u64, map: u64[]) -> Val {
             fail(&mut c, "generic function values need explicit type arguments");
         }
     }
+    require_droppable(&mut c, &map, &function_bounds(&c, index));
     instance_call(&mut c, index, &map);
     require_constraints(&mut c, &map, &function_bounds(&c, index));
     require_interfaces(&mut c, &map, &function_constraints(&c, index));
@@ -51982,7 +52050,7 @@ fn join_builtin<a>(c: &a mut C, handle: Val) -> Val {
 }
 // `try_join(t) -> R |? TaskFailure`: the join that contains. It never aborts for a failed task; the
 // failure (or the result) is the value it returns, and the compiler refuses to drop that value
-// unless the program writes `ignore_failure(...)`. See docs/design/task-failure-containment.md.
+// unless the program writes `.ignore()`. See docs/design/task-failure-containment.md.
 fn try_join_builtin<a>(c: &a mut C, handle: Val) -> Val {
     expect(&mut c, ")");
     if ty_kind(&mut c, handle.ty) != 16 {
@@ -52082,34 +52150,173 @@ fn push_failure_field<a, b>(c: &a mut C, index: u64, name: &b [u8]) {
     c.fields.push(Field { name: copy_bytes(name), ty: param, pred: no_pred(), dflt: no_pred(), vis: 0 });
     return;
 }
-// A join outcome may not be dropped where it is still owned: the program must look at it, or say
-// `ignore_failure`. Called from the two places that discard a live temporary or local.
-fn require_handled<a>(c: &a mut C, ty: u64, place: u64) {
-    if c.raw != 0 {
+// A result (`E!T`, `!T`) or a join outcome: the values that carry a failure, and so must be handled.
+fn result_value_type<a>(c: &a mut C, ty: u64) -> bool {
+    t := base_type(&mut c, ty);
+    if !is_type_id(t) || (ty_kind(&mut c, t) != 8) {
+        return false;
+    }
+    d := ty_arg(&mut c, t);
+    m := &c.decls[d].module;
+    if same(m, ".result") || same(m, ".infer") {
+        return true;
+    }
+    return same(m, ".outcome") && !same(c.decls[d].name, "Failure");
+}
+// Whether a value of `ty` holds a result: the result itself, or a record, tuple, enum, option,
+// vector, array, box, mutex or closure environment with one inside. Dropping such a value implicitly
+// would lose a failure. Answered once per type.
+fn must_handle<a>(c: &a mut C, ty: u64) -> bool {
+    if (c.raw != 0) || !is_type_id(ty) || (ty == 0) {
+        return false;
+    }
+    while c.must_memo.len() <= ty {
+        c.must_memo.push(0);
+    }
+    known := c.must_memo[ty];
+    if known == 3 {
+        // A recursive type reached again while it is being walked adds nothing new; a `no` that
+        // depended on it is not remembered, since the outer walk may still find a result.
+        c.must_cycle = 1;
+        return false;
+    }
+    if known != 0 {
+        return known == 2;
+    }
+    outer := c.must_cycle;
+    c.must_cycle = 0;
+    c.must_memo[ty] = 3;
+    answer := must_handle_walk(&mut c, ty);
+    if answer {
+        c.must_memo[ty] = 2;
+    } else if c.must_cycle == 0 {
+        c.must_memo[ty] = 1;
+    } else {
+        c.must_memo[ty] = 0;
+    }
+    c.must_cycle = c.must_cycle | outer;
+    return answer;
+}
+fn must_handle_walk<a>(c: &a mut C, ty: u64) -> bool {
+    t := closure_record(&mut c, base_type(&mut c, ty));
+    if result_value_type(&mut c, t) {
+        return true;
+    }
+    k := ty_kind(&mut c, t);
+    // A parameter declared `T: any` may stand for a result, so the template keeps every `T`.
+    if k == 9 {
+        return (ty_mode(&mut c, t) & 36) == 32;
+    }
+    // A vector, mutex, array or box holds its element; an unjoined task or job handle holds the
+    // result the scope would otherwise destroy unseen.
+    if (k == 6) || (k == 13) || (k == 16) || (k == 29) || (k == 32) || (k == 38) {
+        return must_handle(&mut c, ty_arg(&mut c, t));
+    }
+    if k != 8 {
+        return false;
+    }
+    d := ty_arg(&mut c, t);
+    if c.decls[d].repr != NO_TYPE {
+        return false;
+    }
+    m := c.decls[d].module.copy();
+    // The built-in sums hold their members as type arguments; a record, a tuple and a closure's
+    // environment hold fields.
+    if same(m, ".option") || same(m, ".union") {
+        args := type_args(&mut c, t);
+        for i in args.len() {
+            if must_handle(&mut c, args[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    for i in c.decls[d].count {
+        if must_handle(&mut c, field_type(&mut c, t, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+// Whether the value at `place` (of type `ty`) still holds a result that dropping it would lose: not
+// moved, consumed or handled on every path. A record's fields are followed where some were moved out.
+fn obligation_left<a>(c: &a mut C, ty: u64, place: u64) -> bool {
+    if !must_handle(&mut c, ty) {
+        return false;
+    }
+    if place == 0 {
+        return true;
+    }
+    state := ownership::status(&c.check, place);
+    if (state == 0) || (state == 2) {
+        return false;
+    }
+    if (state == 3) || result_value_type(&mut c, ty) {
+        return true;
+    }
+    t := base_type(&mut c, ty);
+    if ty_kind(&mut c, t) != 8 {
+        return true;
+    }
+    d := ty_arg(&mut c, t);
+    if (c.decls[d].is_enum != 0) || ((c.decls[d].module.len() != 0) && (c.decls[d].module[0] == 46) && !same(c.decls[d].module, ".tuple")) {
+        return true;
+    }
+    for i in c.decls[d].count {
+        fty := field_type(&mut c, t, i);
+        if must_handle(&mut c, fty) {
+            mut member := 0;
+            for j in c.members.len() {
+                if (c.members[j].base == place) && (c.members[j].field == i) {
+                    member = c.members[j].place;
+                }
+            }
+            if (member == 0) || obligation_left(&mut c, fty, member) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+// A value that is about to be dropped implicitly may not hold a result: the failure must be
+// propagated, matched, returned, given a fallback, expected, or discarded by name with `ignore()`.
+// Called where a live temporary or local is released (scope ends, discarded statements, overwrites,
+// early exits).
+fn require_handled<a>(c: &a mut C, ty: u64, place: u64, slot: u64) {
+    if (c.raw != 0) || (c.ignoring != 0) {
         return;
     }
-    if c.ignored_failure != 0 {
+    if !obligation_left(&mut c, ty, place) {
         return;
     }
-    // Only a place that still holds its value is being discarded here: a moved or cleaned value has
-    // already been dealt with (`move_out`, `?` and a consumed `match` all mark it).
-    if ownership::status(&c.check, place) == 2 {
+    // A binding dropped at the end of its scope is named where it was bound.
+    for i in c.locals.len() {
+        at := c.locals[i].at;
+        if (c.locals[i].id == slot) && (at != 0) && !starts_with(c.locals[i].name, "__") {
+            mut label := copy_bytes("`");
+            push_bytes(&mut label, c.locals[i].name);
+            push_bytes(&mut label, "` is never handled");
+            diag_label(&mut c, at, label);
+        }
+    }
+    name := source_type_name(&mut c, ty);
+    mut help := copy_bytes("`");
+    push_bytes(&mut help, name);
+    t := base_type(&mut c, ty);
+    if ty_kind(&mut c, t) == 9 {
+        push_bytes(&mut help, "` is declared `any`, so it may hold a result: return it, pass it on or take it apart");
+    } else {
+        push_bytes(&mut help, "` holds a failure: propagate it with `?`, `match` it, give a fallback with `??`, `expect` it, or discard it with `.ignore()`");
+    }
+    diag_help(&mut c, help);
+    if c.discard_at != 0 {
+        // A statement that discards its value is reported at the statement.
+        here := c.pos.replace(c.discard_at - 1);
+        fail(&mut c, "result must be handled");
+        c.pos = here;
         return;
     }
-    if ty_kind(&mut c, ty) != 8 {
-        return;
-    }
-    d := ty_arg(&mut c, ty);
-    if same(c.decls[d].module, ".outcome") == false {
-        return;
-    }
-    if same(c.decls[d].name, "Failure") {
-        return;
-    }
-    fail(
-        &mut c,
-        "the outcome of a joined task must be handled: the failure is a value (`?` it, `match` it), or write ignore_failure() to discard it"
-    );
+    fail(&mut c, "result must be handled");
     return;
 }
 fn scope_method<a, b>(c: &a mut C, value: u64, name: &b [u8]) -> Val {
@@ -58322,7 +58529,7 @@ fn int_wrap_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8], lstart: 
 }
 // The universal methods universal_early answers, before the receiver is dereferenced.
 fn early_universal_name<a>(name: &a [u8]) -> bool {
-    return same(name, "dbg") || same(name, "drop") || same(name, "ptr") || same(name, "mut_ptr") || same(name, "ignore_failure");
+    return same(name, "dbg") || same(name, "drop") || same(name, "ptr") || same(name, "mut_ptr") || same(name, "ignore");
 }
 // The universal methods a record answers when it defines no method of the name (universal_late).
 fn late_universal_name<a>(name: &a [u8]) -> bool {
@@ -58371,15 +58578,7 @@ fn user_method_of<a, b>(c: &a mut C, ty: u64, name: &b [u8]) -> bool {
     }
     return false;
 }
-// A join outcome (`T |? TaskFailure`), the value `ignore_failure` discards.
-fn outcome_value_type<a>(c: &a mut C, ty: u64) -> bool {
-    if ty_kind(&mut c, ty) != 8 {
-        return false;
-    }
-    d := ty_arg(&mut c, ty);
-    return same(c.decls[d].module, ".outcome") && !same(c.decls[d].name, "Failure");
-}
-// `x.dbg()`, `x.drop()`, `(&x).ptr()`, `(&mut x).mut_ptr()`, `outcome.ignore_failure()`: `value` is the
+// `x.dbg()`, `x.drop()`, `(&x).ptr()`, `(&mut x).mut_ptr()`, `result.ignore()`: `value` is the
 // receiver as written and the cursor is after `(`. A receiver the method does not apply to gives
 // NO_TYPE, with nothing read.
 fn universal_early<a, b>(c: &a mut C, value: Val, name: &b [u8], lstart: u64, dot_at: u64) -> Val {
@@ -58420,17 +58619,17 @@ fn universal_early<a, b>(c: &a mut C, value: Val, name: &b [u8], lstart: u64, do
         release_temporary(&mut c, value.t);
         return val(slot, ty);
     }
-    if same(name, "ignore_failure") && outcome_value_type(&mut c, value.ty) {
-        // The explicit opt-out: the outcome is dropped by the ordinary rules, and the "must handle"
-        // diagnostic is not reported for it.
+    if same(name, "ignore") && must_handle(&mut c, value.ty) {
+        // The explicit discard: the result (or what holds results: a vector, an option, a record) is
+        // dropped by the ordinary rules, failures included.
         expect(&mut c, ")");
-        old := c.ignored_failure.replace(1);
+        old := c.ignoring.replace(1);
         if is_local_slot(&mut c, value.t) {
             drop_slot(&mut c, value.t);
         } else {
-            release_temporary(&mut c, value.t);
+            discard_value(&mut c, value);
         }
-        c.ignored_failure = old;
+        c.ignoring = old;
         return val(imm(&mut c, 0), 1);
     }
     return val(0, NO_TYPE);
@@ -58630,7 +58829,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         }
     }
     // The universal postfix methods that read the receiver as written, before any auto-deref:
-    // `x.dbg()`, `x.drop()`, `(&x).ptr()` / `(&mut x).mut_ptr()` and `outcome.ignore_failure()`. A
+    // `x.dbg()`, `x.drop()`, `(&x).ptr()` / `(&mut x).mut_ptr()` and `result.ignore()`. A
     // method the receiver's own type defines under the same name is called instead.
     if early_universal_name(name) && !user_postfix_method(&mut c, value.ty, name) {
         early := universal_early(&mut c, val(value.t, value.ty), name, lstart, dot_at);
@@ -61385,9 +61584,6 @@ fn removed_builtin<a>(n: &a [u8]) -> string {
     if same(n, "parallel_join") {
         return "`job.join()`";
     }
-    if same(n, "ignore_failure") {
-        return "`outcome.ignore_failure()`";
-    }
     if same(n, "parallel_split") {
         return "`xs.par_split(n, f)`";
     }
@@ -63362,7 +63558,10 @@ fn coalesce<a>(c: &a mut C, left: Val, at: u64) -> Val {
     mark(&mut c, failure);
     ownership::restore(&mut c.check, &before);
     if !borrowed {
+        // `??` handles the failure: it is dropped here by name, as `ignore()` would.
+        old := c.ignoring.replace(1);
         discard_value(&mut c, val(xt, ty));
+        c.ignoring = old;
     }
     rstart := c.pos;
     if eat(&mut c, "return") {
@@ -70268,6 +70467,9 @@ fn statement_body<a>(c: &a mut C) {
         vty := v.ty;
         mut v := bind_value(&mut c, v, vty);
         bind(&mut c, name, v.ty, v.t, mutable);
+        // Where the binding is written: a diagnostic about its value names it there.
+        last_local := c.locals.len() - 1;
+        c.locals[last_local].at = name_at;
         if c.pv_on != 0 {
             nm := tok_text(&mut c, name_at);
             pv_ir_value(&mut c, nm, vstart, vend);
@@ -70327,6 +70529,7 @@ fn statement_body<a>(c: &a mut C) {
         return;
     }
     if eat(&mut c, "for") {
+        for_at := c.pos - 1;
         // `for (a, b) in xs` names the parts of each tuple element: the loop variable holds one
         // element, and `tuple_element_bind` takes it apart once it is bound.
         mut names := u8[][];
@@ -70868,6 +71071,13 @@ fn statement_body<a>(c: &a mut C) {
         if fpopped.hasbreak != 0 {
             ownership::merge(&mut c.check, &fpopped.breaks);
         }
+        // A loop that moves results out of a vector consumes every one of them only when it runs
+        // to the end; a `break` leaves the rest to be dropped (`return` and `?` say so themselves).
+        consumes_results := (consume != 0) && (c.raw == 0) && must_handle(&mut c, elemty);
+        if consumes_results && (fpopped.hasbreak != 0) {
+            diag_help(&mut c, "the loop drops the results it has not reached when it breaks: handle every element, or loop with `while let Some(r) = v.pop()` and `.ignore()` what is left");
+            fail_at(&mut c, for_at, "result must be handled");
+        }
         c.terminated = 0;
         pop_locals(&mut c, mark);
         mark(&mut c, step);
@@ -70882,7 +71092,13 @@ fn statement_body<a>(c: &a mut C) {
         c.out.push(10);
         jump(&mut c, "jmp", head);
         mark(&mut c, end);
+        // Run to the end, a consuming loop has moved every result out of the vector it releases.
+        old_ignoring := c.ignoring;
+        if consumes_results {
+            c.ignoring = 1;
+        }
         cleanup(&mut c, loopbase);
+        c.ignoring = old_ignoring;
         pop_resources(&mut c, loopbase);
         c.brk = oldb;
         c.cont = oldc;
@@ -71246,11 +71462,14 @@ fn statement_body<a>(c: &a mut C) {
         }
         return;
     }
+    stmt_at := c.pos;
     mut v := expr(&mut c, 0);
     expect(&mut c, ";");
     c.last_semi_at = c.pos - 1;
     c.last_semi_ty = v.ty;
+    outer := c.discard_at.replace(stmt_at + 1);
     discard_value(&mut c, v);
+    c.discard_at = outer;
     return;
 }
 // An expression whose value nobody keeps (`expr;`, or a single-expression match arm): release
@@ -80208,7 +80427,10 @@ pub fn main() -> u64 {
         last_semi_ty: NO_TYPE,
         no_union: 0,
         no_option: 0,
-        ignored_failure: 0,
+        ignoring: 0,
+        must_memo: u64[],
+        must_cycle: 0,
+        discard_at: 0,
         parsing_input: 0,
         local_type: 0,
         closure_input: 0,

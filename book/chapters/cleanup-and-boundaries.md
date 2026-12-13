@@ -169,10 +169,20 @@ fn main() {
 }
 ```
 
-- a value's own `drop` first, then its fields in declaration order;
-- a scope's locals in reverse declaration order;
+- a value's own `drop` first, then its fields in declaration order (not the order a literal
+  wrote them), and a closure's captures in the order it captured them;
+- a scope's locals in reverse declaration order, interleaved with its `defer`s, last first; a
+  function's parameters after its body, also in reverse;
+- a temporary at the end of its full expression: a `match` scrutinee outlives the arms, an `if`
+  condition ends before the branch runs;
+- an assignment evaluates the right side, then drops the old value, then stores the new one;
 - vector elements front to back; an interface object's `drop` goes through its vtable to the same
   helper, so a `dyn` carrying the value runs it too.
+
+`return`, `break`, `continue` and `?` clean up exactly once on the way out, and a `?` in the middle
+of building a record, a vector or an argument list drops only what was already built. A failed
+check (a trap) runs no `drop`, `defer` or `errdefer` at all: execution stops without unwinding, and a
+task that fails is discarded whole.
 
 The method is the compiler's to call: a program never calls `Drop::drop` itself. `x.drop()` is how a
 program ends a value's storage early - it consumes `x`, and the glue runs the method once, as it would
@@ -197,7 +207,8 @@ Cleanup that belongs to a scope rather than to a type is `defer`: `defer stmt;` 
 runs when the enclosing block ends - normally, through `return`, `break`, `continue` or `?` - and
 several run last-registered first. `errdefer` is the same, but only on the way out through an error,
 which is how a function that acquires several things in turn undoes the ones it already has when a
-later step fails, and keeps them all when it succeeds.
+later step fails, and keeps them all when it succeeds. On that error exit the `errdefer`s run in the
+same last-first order as `defer`s and locals, before anything registered or bound earlier.
 
 {{example:defer}}
 
