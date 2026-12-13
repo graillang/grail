@@ -58494,6 +58494,30 @@ fn replace_all<a, b, d>(text: &a [u8], from: &b [u8], to: &d [u8]) -> u8[] {
     }
     return out;
 }
+// A constant pool a lifted function reads is exported from its object as `grail.pool.LABEL`
+// (llvm.grl, pool_name). The label is the emitting unit's, and two modules can emit the same unit
+// (a specialisation, a drop helper), so the name also carries the module this object is for: two
+// objects of one program never define the same pool name.
+fn unique_pools<a, b>(text: &a [u8], path: &b [u8]) -> u8[] {
+    mut from: u64 = 0;
+    for i in path.len() {
+        if path[i] == 47 {
+            from = i + 1;
+        }
+    }
+    mut to_dot := path.len();
+    for i in from..path.len() {
+        if path[i] == 46 {
+            to_dot = i;
+            break;
+        }
+    }
+    stem := path[from..to_dot].copy();
+    mut to := copy_bytes("grail.pool.");
+    push_bytes(&mut to, unit_prefix(stem));
+    to.push(46);
+    return replace_all(text, "grail.pool.", to);
+}
 // The lifted IR for an x86-64 CPU level (S4b): every lifted function says `"target-cpu"`, which is
 // what a ThinLTO link's code generation reads (clang's -march does not reach it), so llvm.fma is
 // vfmadd there and not a call to a libm the program does not link.
@@ -85158,11 +85182,11 @@ pub fn main() -> u64 {
             record_lifted_sigs(&mut c, &lowered.sig_names, &lowered.sig_codes);
             mut ir_path := copy_bytes(path);
             push_bytes(&mut ir_path, ".ll");
-            written := host::write_file(ir_path, with_cpu_level(&mut c, lowered.ir));
+            written := host::write_file(ir_path, with_cpu_level(&mut c, unique_pools(lowered.ir, path)));
             if written != 0 {
                 return written;
             }
-            mut native := strip_gsite(lowered.native);
+            mut native := strip_gsite(unique_pools(lowered.native, path));
             if emit_funcs != 0 {
                 push_bytes(&mut native, "\n.text\n.weak __start_grail_sites\n.weak __stop_grail_sites\n.weak __start_grail_funcs\n.weak __stop_grail_funcs\n.weak rt_sites\n");
                 if (c.pic != 0) && (c.plat == 0) {
@@ -85201,11 +85225,11 @@ pub fn main() -> u64 {
         record_lifted_sigs(&mut c, &lowered.sig_names, &lowered.sig_codes);
         mut ir_path := copy_bytes(path);
         push_bytes(&mut ir_path, ".ll");
-        written := host::write_file(ir_path, with_cpu_level(&mut c, lowered.ir));
+        written := host::write_file(ir_path, with_cpu_level(&mut c, unique_pools(lowered.ir, path)));
         if written != 0 {
             return written;
         }
-        mut rest := strip_gsite(lowered.native);
+        mut rest := strip_gsite(unique_pools(lowered.native, path));
         if emit_funcs != 0 {
             push_bytes(&mut rest, "\n.text\n.weak __start_grail_sites\n.weak __stop_grail_sites\n.weak __start_grail_funcs\n.weak __stop_grail_funcs\n.weak rt_sites\n");
             if (c.pic != 0) && (c.plat == 0) {
@@ -85217,7 +85241,7 @@ pub fn main() -> u64 {
             rest = optimize::probe_frames(rest, (target == 4).u64());
         }
         mut image := machine::lower(rest, target, c.plat);
-        push_bytes(&mut image, lowered.thunks);
+        push_bytes(&mut image, unique_pools(lowered.thunks, path));
         if target == 4 {
             // A whole-program PE link has no ELF visibility or weak cross-unit thunks.
             lines := arm_lines(image);
