@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Compile-time calls:** a function body's final expression, including an `if`/`else` in tail position, returns its value at compile time. This fixes the `statics` book example (E6191).
+
 - **Derives:** `grail build --show-derives` and `grail check --show-derives` print generated implementations, bypassing build caches.
 
 - **Derives:** `@derive(Default)` on an enum is now refused instead of choosing the first variant. Write `impl default::Default` and return the intended variant.

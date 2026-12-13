@@ -32535,7 +32535,7 @@ fn ct_call<a>(c: &a mut C) -> CVal {
         name := c.funcs[f].pnames[i].copy();
         ct_bind(&mut c, name, ct_val(args[i].value, args[i].ty));
     }
-    v := ct_block(&mut c);
+    v := ct_block(&mut c, true);
     if v.ty == NO_TYPE {
         ct_refuse(&mut c);
     }
@@ -32553,7 +32553,45 @@ fn ct_condition<a>(c: &a mut C) -> bool {
     v := ct_expr(&mut c, 0);
     return ct_bool(&mut c, v, "a condition needs a bool") != 0;
 }
-fn ct_block<a>(c: &a mut C) -> CVal {
+// True when the statement starting here runs to its block's `}` without a `;`.
+fn ct_tail_ahead<a>(c: &a mut C) -> bool {
+    mut at := c.pos;
+    mut depth := 0;
+    while true {
+        k := kind_at(&mut c, at);
+        if (k == 0) || ((depth == 0) && (k == 59)) { return false; }
+        if (k == 40) || (k == 91) || (k == 123) { depth += 1; }
+        if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 { return k == 125; }
+            depth -= 1;
+        }
+        at += 1;
+    }
+    return false;
+}
+// The token after an `if` chain whose condition starts at `at`.
+fn ct_after_if<a>(c: &a mut C, at: u64) -> u64 {
+    mut k := at;
+    while true {
+        mut depth := 0;
+        while !((kind_at(&mut c, k) == 123) && (depth == 0)) {
+            t := kind_at(&mut c, k);
+            if t == 0 { return k; }
+            if (t == 40) || (t == 91) { depth += 1; }
+            if ((t == 41) || (t == 93)) && (depth != 0) { depth -= 1; }
+            k += 1;
+        }
+        k = block_end(&mut c, k) + 1;
+        if !is_at(&mut c, k, "else") { return k; }
+        k += 1;
+        if !is_at(&mut c, k, "if") { return block_end(&mut c, k) + 1; }
+        k += 1;
+    }
+    return k;
+}
+// A block's value is its `return` or, in tail position, its final expression. A
+// final expression elsewhere would be discarded by the compiled body, so refuse it.
+fn ct_block<a>(c: &a mut C, tail: bool) -> CVal {
     expect(&mut c, "{");
     mark := c.ct.locals.len();
     while !eat(&mut c, "}") {
@@ -32577,16 +32615,17 @@ fn ct_block<a>(c: &a mut C) -> CVal {
             if open != NO_TYPE {
                 after := c.pos;
                 c.pos = open;
-                v := ct_block(&mut c);
+                v := ct_block(&mut c, tail && (kind_at(&mut c, after) == 125));
                 if v.ty != NO_TYPE { return v; }
                 c.pos = after;
             }
             continue;
         }
         if eat(&mut c, "if") {
+            branch_tail := tail && (kind_at(&mut c, ct_after_if(&mut c, c.pos)) == 125);
             take := ct_condition(&mut c);
             if take {
-                v := ct_block(&mut c);
+                v := ct_block(&mut c, branch_tail);
                 if v.ty != NO_TYPE { return v; }
             } else {
                 skip_braces(&mut c);
@@ -32595,7 +32634,7 @@ fn ct_block<a>(c: &a mut C) -> CVal {
                 if take {
                     skip_braces(&mut c);
                 } else {
-                    v := ct_block(&mut c);
+                    v := ct_block(&mut c, branch_tail);
                     if v.ty != NO_TYPE { return v; }
                 }
             }
@@ -32617,7 +32656,7 @@ fn ct_block<a>(c: &a mut C) -> CVal {
                 ct_charge(&mut c, 1);
                 c.pos = start;
                 ct_bind(&mut c, name.copy(), ct_val(lo, 0));
-                v := ct_block(&mut c);
+                v := ct_block(&mut c, false);
                 if v.ty != NO_TYPE { return v; }
                 at := c.ct.locals.len() - 1;
                 ct_pop(&mut c, at);
@@ -32630,12 +32669,18 @@ fn ct_block<a>(c: &a mut C) -> CVal {
             start := c.pos;
             while ct_condition(&mut c) {
                 ct_charge(&mut c, 1);
-                v := ct_block(&mut c);
+                v := ct_block(&mut c, false);
                 if v.ty != NO_TYPE { return v; }
                 c.pos = start;
             }
             skip_braces(&mut c);
             continue;
+        }
+        if ct_tail_ahead(&mut c) {
+            if !tail { ct_refuse(&mut c); }
+            result := ct_expr(&mut c, 0);
+            expect(&mut c, "}");
+            return result;
         }
         eat(&mut c, "mut");
         name := ident(&mut c);
@@ -32990,7 +33035,7 @@ fn ct_for<a>(c: &a mut C, mode: u64) -> CVal {
         if mode == 0 {
             block(&mut c);
         } else if mode == 1 {
-            result = ct_block(&mut c);
+            result = ct_block(&mut c, false);
         } else {
             ct_certify_range(&mut c, close);
         }

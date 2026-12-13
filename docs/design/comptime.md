@@ -12,6 +12,10 @@ function, generic bindings, result type, typed arguments and entry depth. Hits p
 work charge; if the remaining budget is insufficient the interpreter runs to the failing site.
 No evaluated code or arena references are serialized or reused across compilations.
 
+A function returns through `return` or its body's final expression. That includes `if`/`else`
+and `@if` arms when the chain ends the block. A final expression outside tail position, whose
+value a compiled body would discard, is refused with E6191.
+
 Rollout check (x86-64 Linux, 2026-12-13, median of five `grail check --no-cache` runs on a loaded
 host): a module with 100 `C := fold(n);` constants took 0.160 s and one with 100 inline
 `@fold(n)` calls took 0.147 s, against 0.172 s for the same 100 calls made at run time. That is
