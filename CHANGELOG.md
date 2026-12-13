@@ -161,6 +161,8 @@
 
 - **Native CI:** Windows x64 and ARM64 and Apple silicon run the shared safety and output corpus with native compilers. RV64 QEMU also checks mixed-C ThinLTO links.
 
+- **Reproducible builds:** DWARF and runtime source locations use project-relative paths and trim `GRAIL_HOME`, independent of the shell’s `PWD`.
+
 - **Shader packaging:** reject mismatched frame schemas (E6147) in every compiled SPIR-V and DXIL permutation before publishing. DXIL failures now require explicit `--no-dxil` for a SPIR-V-only build.
 
 - **Windows ARM64:** `grail build --target windows-aarch64` builds PE32+ images, including LLVM ThinLTO with `--release`. Releases include an ARM64 compiler ZIP and object bundle.

@@ -187,13 +187,13 @@ export function assemble(source, object, target = windowsTarget) {
     command([buildCompiler(), 'asm', '--target', 'windows-x86_64', source, '-o', object]);
     if (process.env.GRAIL_ASM_ORACLE === '1') {
       const reference = `${object}.clang.o`;
-      command(['clang', `--target=${targets[target].triple}`, '-c', source, '-o', reference]);
+      command(['clang', `--target=${targets[target].triple}`, '-fdebug-compilation-dir=.', '-c', source, '-o', reference]);
       const diff = compareCoff(reference, object);
       if (diff) throw new Error(`internal assembler differs from clang on ${source}: ${diff}`);
     }
     return object;
   }
-  command([process.env.GRAIL_ASSEMBLER ?? 'clang', `--target=${targets[target].triple}`, '-c', source, '-o', object]);
+  command([process.env.GRAIL_ASSEMBLER ?? 'clang', `--target=${targets[target].triple}`, '-fdebug-compilation-dir=.', '-c', source, '-o', object]);
   return object;
 }
 

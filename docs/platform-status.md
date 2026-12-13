@@ -214,6 +214,20 @@ queues return `GR_ERROR_UNSUPPORTED`. No real Windows host has run it.
 Not implemented: Metal (returns `GR_ERROR_UNSUPPORTED`), mesh and ray-tracing pipelines, and a
 complete renderer. The null backend validates contracts only.
 
+## Reproducing Linux compiler output
+
+Build from the project root and set `GRAIL_HOME` to the toolchain root. Runtime site
+records and debug source paths use the actual working directory rather than the
+inherited `PWD`. Sources under the project and toolchain are named relative to those
+roots, e.g. `src/main.grl` and `lib/scalar.grl`; the DWARF compilation directory is `.`.
+Open the debugger from the project and add the toolchain root to its source search path.
+External absolute inputs outside both roots keep their spelling.
+
+`GRAIL=$(bun tools/native.mjs build) python3 tools/test-repro.py` checks complete ELF
+bytes on Linux x86-64 across clean builds and project moves with the same tools,
+output basename and inputs. It checks stale `PWD` separately, runs each image and
+verifies the program's decoded source row and debug variable information.
+
 ## Tooling
 
 Implemented: deterministic native/cross build runner, platform matrix, packaging and checksums,
