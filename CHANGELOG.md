@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Breaking: `process::Child` is linear.** A spawned child must be reaped with `wait(self)`; one left unwaited is a compile error (E6202). Its fields are private; use `id()`. [Processes](book/chapters/standard-library.md#processes)
+
 - **Formatting:** an operator after a postfix dereference (`hash.* ^ x`) stays binary, and generic lists with callable bounds such as `<Cb: FnMut(&u64) -> bool>` are no longer spaced as comparisons.
 
 - **Loan audit:** `bun tools/loan-facts-test.mjs` compares accepted borrow shapes across `-O0`, the native optimizer, `--verify-facts` and LLVM release, and checks that pending edge-sensitive shapes are still rejected. New `loans-control-*` corpus cases cover the study's invalid loan shapes and the aliasing and loop guards the optimizer relies on. See [the note](docs/design/edge-loans.md).

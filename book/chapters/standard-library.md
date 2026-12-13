@@ -339,7 +339,8 @@ and cannot be confused with an exit code; `signal_name` spells the usual ones. `
 a step at a time, so a child that fills one while writing nothing to the other still finishes, and it
 keeps at most one mebibyte of each - `is_truncated` says when a stream was cut off, and a truncated
 child sees its reader go away. `spawn`/`spawn_with` start a child without capturing and
-`Child::wait` reaps it; the value is consumed, so a child cannot be waited for twice.
+`Child::wait` reaps it. A `Child` is linear: `wait` consumes it, so a child cannot be waited for
+twice, and one that is never waited for (a zombie) is a compile error (E6202).
 
 The environment a child starts with is a value too: `process::environment()` captures what this
 process inherits, `set`/`remove`/`get` change the copy (case-insensitively on Windows, as that
