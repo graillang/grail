@@ -240,6 +240,7 @@ struct Snapshot {
     versioned: bool
 }
 struct Diagnostic {
+    code: u8[],
     line: u64,
     start: u64,
     end: u64,
@@ -250,11 +251,12 @@ struct Server {
     docs: Document[],
     state: u64,
     serial: u64,
-    reported: bool
+    reported: bool,
+    document_changes: bool
 }
 
 fn server_new() -> Server {
-    return Server { pending: u8[], docs: Document[], state: 0, serial: 0, reported: false };
+    return Server { pending: u8[], docs: Document[], state: 0, serial: 0, reported: false, document_changes: false };
 }
 fn find_document<a>(docs: &a Document[], uri: &b [u8]) -> u64 {
     for i in docs.len() {
@@ -443,6 +445,9 @@ fn buffer_name(uri: &[u8]) -> u8[] {
 fn diagnostic_record(record: &[u8], name: &[u8], text: &[u8]) -> (Diagnostic)? {
     match json::parse(record) {
         value: json::Value => {
+            if (int_or(&value, "version", 0) != 1) || !eq(text_or(&value, "event"), "diagnostic") {
+                return None;
+            }
             file := text_or(&value, "file");
             if !eq(file, name) {
                 return None;
@@ -478,7 +483,7 @@ fn diagnostic_record(record: &[u8], name: &[u8], text: &[u8]) -> (Diagnostic)? {
                 }
             }
             return Some(
-                Diagnostic { line: number - 1, start: units_start, end: units_stop, message: message }
+                Diagnostic { code: text_or(&value, "code"), line: number - 1, start: units_start, end: units_stop, message: message }
             );
         },
         error: json::Error => {
@@ -547,7 +552,11 @@ fn run_check(uri: &[u8], text: &[u8], serial: u64) -> Check {
     command.push(copy_bytes(out_path));
     command.push(copy_bytes(records_path));
     status := host::command(command);
-    records := host::read_file(records_path);
+    available := host::exists(records_path) != 0;
+    mut records := u8[];
+    if available {
+        records = host::read_file(records_path);
+    }
     diagnostics := parse_records(records, name, text);
     target_dir := path_join(dir, "target");
     host::remove(records_path, 0);
@@ -558,7 +567,7 @@ fn run_check(uri: &[u8], text: &[u8], serial: u64) -> Check {
     problems := diagnostics.len();
     return Check { diagnostics: diagnostics, status: status, // A non-zero status with no diagnostic line is the compiler failing, not the
     // buffer being wrong: that is reported, never turned into an empty diagnostic list.
-    failed: (status != 0) && (problems == 0) };
+    failed: !available || (((status != 0) || (records.len() != 0)) && (problems == 0)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -619,8 +628,10 @@ fn publish(uri: &[u8], version: i64, versioned: bool, diagnostics: Diagnostic[])
         put_num(&mut body, d.end);
         put(
             &mut body,
-            "}},\"severity\":1,\"source\":\"grail\",\"code\":\"compiler\",\"message\":"
+            "}},\"severity\":1,\"source\":\"grail\",\"code\":"
         );
+        put_string(&mut body, d.code);
+        put(&mut body, ",\"message\":");
         put_string(&mut body, d.message);
         put(&mut body, "}");
     }
@@ -1210,7 +1221,11 @@ fn rename_edit(
         }
     }
     mut body := u8[];
-    put(&mut body, "{\"changes\":{");
+    if s.document_changes {
+        put(&mut body, "{\"documentChanges\":[");
+    } else {
+        put(&mut body, "{\"changes\":{");
+    }
     mut files := 0;
     mut proposed := analysis::Source[];
     for i in s.docs.len() {
@@ -1259,8 +1274,17 @@ fn rename_edit(
             }
             files += 1;
             d := &s.docs[i];
-            put_string(&mut body, d.uri);
-            put(&mut body, ":[");
+            if s.document_changes {
+                if !d.versioned { return None; }
+                put(&mut body, "{\"textDocument\":{\"uri\":");
+                put_string(&mut body, d.uri);
+                put(&mut body, ",\"version\":");
+                put_int(&mut body, d.version);
+                put(&mut body, "},\"edits\":[");
+            } else {
+                put_string(&mut body, d.uri);
+                put(&mut body, ":[");
+            }
             for k in spans.len() {
                 if 0 < k {
                     body.push(44);
@@ -1272,9 +1296,14 @@ fn rename_edit(
                 body.push(125);
             }
             body.push(93);
+            if s.document_changes { body.push(125); }
         }
     }
-    put(&mut body, "}}");
+    if s.document_changes {
+        put(&mut body, "]}");
+    } else {
+        put(&mut body, "}}");
+    }
     for i in sources.len() {
         if (target.kind == analysis::R_LOCAL) && (i != request.index) {
             continue;
@@ -1424,6 +1453,18 @@ fn initialize_result() -> u8[] {
     put(&mut out, "\"}}");
     return out;
 }
+fn supports_versions(value: &json::Value, path: &u8[][], i: u64) -> bool {
+    if i == path.len() {
+        match value.as_bool() {
+            Some(enabled) => { return enabled; },
+            None => { return false; }
+        }
+    }
+    match value.get(path[i]) {
+        Some(next) => { return supports_versions(next, path, i + 1); },
+        None => { return false; }
+    }
+}
 fn handle_initialize(s: &mut Server, msg: &json::Value) {
     match id_bytes(msg) {
         Some(id) => {
@@ -1432,6 +1473,13 @@ fn handle_initialize(s: &mut Server, msg: &json::Value) {
                 return;
             }
             s.state = 1;
+            mut keys := u8[][];
+            keys.push(copy_bytes("params"));
+            keys.push(copy_bytes("capabilities"));
+            keys.push(copy_bytes("workspace"));
+            keys.push(copy_bytes("workspaceEdit"));
+            keys.push(copy_bytes("documentChanges"));
+            s.document_changes = supports_versions(msg, &keys, 0);
             result := initialize_result();
             send_result(id, result);
         },

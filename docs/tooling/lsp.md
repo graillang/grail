@@ -127,8 +127,9 @@ The server filters by the exact prefix it is given; an editor's own fuzzy matchi
 ## Rename
 
 `textDocument/prepareRename` answers the identifier's range and its text as the placeholder, and
-`textDocument/rename` answers a `WorkspaceEdit` (`changes`) of `TextEdit`s with the new name. Both
-answer for:
+`textDocument/rename` answers a `WorkspaceEdit` of `TextEdit`s. Clients advertising
+`workspace.workspaceEdit.documentChanges` receive one versioned `TextDocumentEdit` per changed
+buffer; the server refuses if any lacks a version. Other clients receive `changes`. Both answer for:
 
 - a local binding, a `for` binding and a parameter: the declaration plus every use that resolves
   to **that** binding, so a shadowing binding's uses are untouched;
@@ -159,28 +160,16 @@ No diagnostic is invented here. For every change the server:
 
 1. writes the buffer to `$TMPDIR/grail-lsp-<n>/<buffer-name>.grl`, where the name is the
    uri's last segment sanitised to `[A-Za-z0-9._-]`;
-2. runs `grail check <buffer-name>` in that directory and reads the result back from a file
-   in it, then removes every scratch file and directory;
-3. parses the compiler's own diagnostic blocks and publishes them.
+2. runs `grail check --diagnostics-json RECORDS <buffer-name>` in that directory, reads the
+   result, then removes the scratch files;
+3. reads version 1 diagnostic records, using the compiler's reason code and message unchanged.
 
-The compiler prints
-
-```
-error[E0002]: unknown function
- --> session.grl:2:5
-  |
-2 |     missing(1);
-  |     ^^^^^^^
-```
-
-The `-->` line gives a 1-based line and a 1-based **byte** column; the carets under the excerpt
-give the width, which the location alone does not. The server reads both, so the published range
-covers the token the compiler underlined and is expressed in UTF-16 code units. A clean check
-publishes `[]`, which is how a fixed buffer clears its squiggles; `didClose` publishes `[]` as well.
-The message text is the compiler's own, unchanged.
+The server converts one-based byte columns to zero-based UTF-16 ranges. No carets or prose
+are parsed. A clean check publishes `[]`, as does closing the document. A failed check without
+usable diagnostic evidence does not clear prior diagnostics.
 
 The check runs under `sh -c` with both streams redirected to the scratch file: `host::command`
-inherits this process's stdio and the runtime exposes no descriptor redirection, and the
+inherits this process's stdio and the
 server's stdout is the protocol channel. If `grail check` cannot be completed — a missing
 compiler, a dead `sh`, a compiler that stops without a diagnostic — the server sends one
 `window/showMessage` and publishes nothing, rather than reporting an error that the compiler
@@ -266,10 +255,6 @@ assembly grows from 31,214,769 to 31,960,736 bytes (+2.4%, one target of three) 
 that is not part of the language, and the seeds are what gate `bun tools/ci.mjs build`. That
 is not a trade worth making. Keeping the server a program also keeps
 the compiler's source set — and therefore the seed digests — untouched.
-
-If the compiler ever grows a machine-readable diagnostics interface (`grail check --json`,
-described in the plan document), the protocol layer here can move behind a
-`grail lsp` subcommand without dragging the JSON library in.
 
 The plan for the remaining language-server work — a machine-readable compiler surface,
 references, symbols, formatting and pull diagnostics — is in

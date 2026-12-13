@@ -10371,7 +10371,11 @@ fn fail<a, b>(c: &a mut C, msg: &b [u8]) {
         c.out.push(10);
     }
     if c.diag_json.len() != 0 {
-        diag_record(&mut c, path, here, span, code, msg);
+        mut token_width := 0;
+        if p < c.toks.len() {
+            token_width = c.toks[p].end - st;
+        }
+        diag_record(&mut c, path, here, token_width, code, msg, &shown, &helps);
     } else {
         host::print(c.out);
     }
@@ -10398,10 +10402,15 @@ fn fail_in_file<a, b>(c: &a mut C, file: u64, pos: u64, msg: &b [u8]) {
 // knows - not from the text the compiler would have printed; `rendered` carries that text for a driver that shows a human what the compiler had
 // to say. One compile run appends the diagnostics it is the first to report: the re-runs that report
 // the next error carry `--diagnostics-json` along, so a cycle's file holds every one of them.
-fn diag_record<a, b, d, e>(c: &a mut C, path: &b [u8], here: DiagPos, span: u64, code: &d [u8], msg: &e [u8]) {
+fn diag_record<a, b, d, e, f, g>(
+    c: &a mut C, path: &b [u8], here: DiagPos, span: u64, code: &d [u8], msg: &e [u8],
+    labels: &f DiagLabel[], helps: &g u8[][]
+) {
     mut out := u8[];
-    push_bytes(&mut out, "{\"file\":\"");
+    push_bytes(&mut out, "{\"version\":1,\"event\":\"diagnostic\",\"file\":\"");
     cli::json_text(&mut out, path);
+    push_bytes(&mut out, "\",\"source\":\"");
+    push_bytes(&mut out, cli::store_hash(c.src));
     push_bytes(&mut out, "\",\"line\":");
     decimal(&mut out, here.line);
     push_bytes(&mut out, ",\"col\":");
@@ -10414,7 +10423,33 @@ fn diag_record<a, b, d, e>(c: &a mut C, path: &b [u8], here: DiagPos, span: u64,
     cli::json_text(&mut out, code);
     push_bytes(&mut out, "\",\"message\":\"");
     cli::json_text(&mut out, msg);
-    push_bytes(&mut out, "\",\"rendered\":\"");
+    start := here.begin + here.column - 1;
+    push_bytes(&mut out, "\",\"start\":");
+    decimal(&mut out, start);
+    push_bytes(&mut out, ",\"end\":");
+    mut finish := start + span;
+    if finish > c.src.len() { finish = c.src.len(); }
+    decimal(&mut out, finish);
+    push_bytes(&mut out, ",\"related\":[");
+    for i in labels.len() {
+        if i != 0 { out.push(44); }
+        at := labels[i].pos;
+        push_bytes(&mut out, "{\"start\":");
+        decimal(&mut out, c.toks[at].start);
+        push_bytes(&mut out, ",\"end\":");
+        decimal(&mut out, c.toks[at].end);
+        push_bytes(&mut out, ",\"label\":\"");
+        cli::json_text(&mut out, labels[i].text);
+        push_bytes(&mut out, "\"}");
+    }
+    push_bytes(&mut out, "],\"help\":[");
+    for i in helps.len() {
+        if i != 0 { out.push(44); }
+        out.push(34);
+        cli::json_text(&mut out, helps[i]);
+        out.push(34);
+    }
+    push_bytes(&mut out, "],\"rendered\":\"");
     rendered := copy_bytes(c.out);
     cli::json_text(&mut out, rendered);
     push_bytes(&mut out, "\"}\n");

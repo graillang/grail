@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Diagnostic protocol:** test and diagnostic directories are reserved with exclusive creation; `check`, `build` and watch JSON now frame each cycle; compiler records carry source digests, byte ranges, related labels and help. The LSP uses the compiler reason code and guards rename edits with versions when supported.
+
 - **Error contracts:** Use `E!T` or `(E1 | E2)!T` in public, package-only and interface signatures. Inferred `!T` is private to a module.
 
 - **Package exports:** List externally accessible public items by module in `[exports]`. Unused re-exports are checked at their declaration, and same-line imports follow statement boundaries.

@@ -8673,7 +8673,7 @@ fn build<a, b>(args: &a u8[][], o: &b mut Options) -> u64 {
         && (o.iface.len() == 0)
         && (o.iface_emit == 0)
         && (o.emit_ir == 0)
-        && (o.watch == 0)
+        && (o.watch == 0) && (o.json == 0)
         && (o.no_entry == 0)
         && (o.inputs.len() == 0)
         && (o.diag.len() == 0) {
@@ -8702,6 +8702,9 @@ fn build<a, b>(args: &a u8[][], o: &b mut Options) -> u64 {
     if o.watch != 0 {
         // Watch mode: the same build, once per cycle, in this process (`watch`).
         return watch(&h, o, 2);
+    }
+    if (o.json != 0) && eq(host::arg(1), "build") {
+        return watch_cycle(&h, o, 2, 1);
     }
     host::mkdir("target");
     // `--diagnostics-json FILE`: the driver starts the file, the compiler appends to it. Read out
@@ -9074,7 +9077,7 @@ fn check_command<a>(args: &a u8[][]) -> u64 {
         && (o.iface.len() == 0)
         && (o.iface_emit == 0)
         && (o.emit_ir == 0)
-        && (o.watch == 0)
+        && (o.watch == 0) && (o.json == 0)
         && (o.no_entry == 0)
         && (o.inputs.len() == 0)
         && (o.diag.len() == 0) {
@@ -9083,6 +9086,9 @@ fn check_command<a>(args: &a u8[][]) -> u64 {
     }
     if o.watch != 0 {
         return watch(&h, &mut o, 1);
+    }
+    if o.json != 0 {
+        return watch_cycle(&h, &mut o, 1, 1);
     }
     host::mkdir("target");
     // `--diagnostics-json FILE`: the driver starts the file, the compiler appends to it, and nothing
@@ -9159,7 +9165,7 @@ fn check_pass<a, b, c>(h: &a Home, o: &b Options, diag: &c [u8]) -> u64 {
 //   * a burst of writes is collapsed by a quiet period: one cycle per burst, not per write;
 //   * a cycle runs in this process, prints its diagnostics and then exactly one summary line
 //     (`check ok 24 ms`, `error 3 diagnostics 31 ms`, `built target/app 210 ms`), and with `--json`
-//     prints one JSON object and nothing else;
+//     prints only a start and terminal event;
 //   * a failed cycle does not end the process: the next change re-runs it;
 //   * no lock is held between cycles, so a concurrent `grail build` in the same directory runs while
 //     this process waits.
@@ -9167,12 +9173,7 @@ const WATCH_POLL_MS: u64 = 100;
 const WATCH_QUIET_MS: u64 = 120;
 // One diagnostic, as the compiler's structured channel writes it.
 struct Diag {
-    file: u8[],
-    line: u64,
-    col: u64,
-    code: u8[],
-    message: u8[],
-    // The compiler's own rendering, verbatim: what a plain `grail check` would have printed.
+    record: u8[],
     rendered: u8[]
 }
 // The project's files as the package manager resolves them: the entry and every module the lock
@@ -9180,7 +9181,8 @@ struct Diag {
 // per cycle rather than on every poll.
 fn planned_files() -> u8[][] {
     mut files := u8[][];
-    p := pkg::plan(0);
+    mut err := u8[];
+    p := pkg::plan_at(u8[], 0, &mut err);
     if p.name.len() == 0 {
         return files;
     }
@@ -9278,38 +9280,89 @@ fn build_output<a>(o: &a Options) -> u8[] {
     if o.file.len() != 0 {
         return path_join("target", basename(o.file));
     }
-    p := pkg::plan(0);
+    mut err := u8[];
+    p := pkg::plan_at(u8[], 0, &mut err);
     if p.name.len() == 0 {
         return u8[];
     }
     name := copy(p.name);
     return path_join("target", name);
 }
-// One cycle: a fresh structured-diagnostics file, the check or build in this process, then the
+// Run the same pass with its listener attached. Keep package-manager, linker and other
+// driver messages on stderr even on early exit; only this process writes the JSON stream.
+fn json_pass<a>(diag: &a [u8]) -> u64 {
+    mut cmd := u8[][host::exe_path(), host::arg(1), copy("--diagnostics-json"), copy(diag)];
+    table := flag_table();
+    mut i := 2;
+    while i < host::argc() {
+        arg := host::arg(i);
+        if eq(arg, "--") { break; }
+        at := flag_index(&table, arg);
+        i += 1;
+        if at == table.len() {
+            cmd.push(arg);
+            continue;
+        }
+        flag := table[at].field;
+        if (flag != F_JSON) && (flag != F_WATCH) && (flag != F_DIAG) {
+            cmd.push(arg);
+        }
+        if flag_takes_value(table[at].kind) && (i < host::argc()) {
+            if flag != F_DIAG { cmd.push(host::arg(i)); }
+            i += 1;
+        }
+    }
+    pid := host::spawn(cmd, host::environment(), 2, 2);
+    if pid > 9223372036854775807 { return 1; }
+    word := host::wait(pid);
+    if (word > 65535) || (word % 256 != 0) { return 1; }
+    return word / 256;
+}
+// One cycle: a fresh structured-diagnostics file, the check or build, then the
 // report. `mode` is 1 for check, 2 for build.
 fn watch_cycle<a, b>(h: &a Home, o: &b mut Options, mode: u64, cycle: u64) -> u64 {
     host::mkdir("target");
-    // A listener the caller named is theirs: every cycle starts it, the file stays. Otherwise the
-    // cycle gets its own - named after the moment, so two watch processes in one directory never
-    // share it, and removed when the cycle ends.
-    mut diag := copy(o.diag);
-    mut own_listener := 0;
-    if diag.len() == 0 {
-        diag = path_join("target", cat("watch-", decimal(host::wall_ms())));
-        own_listener = 1;
+    if o.json != 0 {
+        mut event := cat("{\"version\":1,\"event\":\"start\",\"cycle\":", decimal(cycle));
+        if mode == 1 {
+            say2(event, ",\"command\":\"check\"}");
+        } else {
+            say2(event, ",\"command\":\"build\"}");
+        }
     }
-    host::write_file(diag, "");
+    // A listener the caller named is theirs. Otherwise reserve an independent namespace
+    // even for two processes that start on the same clock tick.
+    mut diag := copy(o.diag);
+    mut own := u8[];
+    if diag.len() == 0 {
+        own = claim_directory("target/watch-");
+        if own.len() != 0 {
+            diag = path_join(own, "records");
+        }
+    }
     start := host::now_ms();
     mut status := 0;
-    if mode == 1 {
+    if (diag.len() == 0) || (host::write_file(diag, "") != 0) {
+        if own.len() != 0 { host::remove(own, 1); }
+        if o.json != 0 {
+            report_json(mode, cycle, 1, 0, &Diag[], "");
+        } else {
+            say("error: cannot create diagnostic listener");
+        }
+        return 1;
+    }
+    if o.json != 0 {
+        status = json_pass(diag);
+    } else if mode == 1 {
         status = check_pass(h, &o, diag);
     } else {
         status = build_pass(h, o, diag);
     }
     elapsed := host::now_ms() - start;
     records := read_diagnostics(diag);
-    if own_listener != 0 {
+    if own.len() != 0 {
         host::remove(diag, 0);
+        host::remove(own, 1);
     }
     produced := build_output(&o);
     if o.json != 0 {
@@ -9336,11 +9389,7 @@ fn read_diagnostics<a>(path: &a [u8]) -> Diag[] {
 }
 fn parse_diagnostic<a>(row: &a [u8]) -> Diag {
     return Diag {
-        file: json_string(row, "file"),
-        line: json_uint(row, "line"),
-        col: json_uint(row, "col"),
-        code: json_string(row, "code"),
-        message: json_string(row, "message"),
+        record: copy(row),
         rendered: json_string(row, "rendered"),
     };
 }
@@ -9432,20 +9481,6 @@ fn json_hex<a>(row: &a [u8], at: u64) -> u8 {
     }
     return out.u8();
 }
-fn json_uint<a, b>(row: &a [u8], key: &b [u8]) -> u64 {
-    at := json_after(row, key);
-    mut out: u64 = 0;
-    mut i := at;
-    while (i < row.len()) && (row[i] != 44) && (row[i] != 125) {
-        ch := row[i].u64();
-        if (ch < 48) || (57 < ch) {
-            return out;
-        }
-        out = out * 10 + (ch - 48);
-        i += 1;
-    }
-    return out;
-}
 // The cycle's report on a terminal: the diagnostics in the compiler's own rendering, then one
 // summary line.
 fn report_text<a, b>(mode: u64, status: u64, elapsed: u64, diags: &a Diag[], out: &b [u8]) {
@@ -9481,7 +9516,7 @@ fn report_text<a, b>(mode: u64, status: u64, elapsed: u64, diags: &a Diag[], out
 // reader can take every line as an object.
 fn report_json<a, b>(mode: u64, cycle: u64, status: u64, elapsed: u64, diags: &a Diag[], out: &b [u8]) {
     mut line := u8[];
-    push_bytes(&mut line, "{\"cycle\":");
+    push_bytes(&mut line, "{\"version\":1,\"event\":\"terminal\",\"cycle\":");
     push_bytes(&mut line, decimal(cycle));
     if status == 0 {
         push_bytes(&mut line, ",\"status\":\"ok\"");
@@ -9495,23 +9530,15 @@ fn report_json<a, b>(mode: u64, cycle: u64, status: u64, elapsed: u64, diags: &a
         json_text(&mut line, out);
         push_bytes(&mut line, "\"");
     }
+    push_bytes(&mut line, ",\"count\":");
+    push_bytes(&mut line, decimal(diags.len()));
     push_bytes(&mut line, ",\"diagnostics\":[");
     for i in diags.len() {
         d := diags[i];
         if i != 0 {
             line.push(44);
         }
-        push_bytes(&mut line, "{\"file\":\"");
-        json_text(&mut line, d.file);
-        push_bytes(&mut line, "\",\"line\":");
-        push_bytes(&mut line, decimal(d.line));
-        push_bytes(&mut line, ",\"col\":");
-        push_bytes(&mut line, decimal(d.col));
-        push_bytes(&mut line, ",\"code\":\"");
-        json_text(&mut line, d.code);
-        push_bytes(&mut line, "\",\"message\":\"");
-        json_text(&mut line, d.message);
-        push_bytes(&mut line, "\"}");
+        push_bytes(&mut line, d.record);
     }
     push_bytes(&mut line, "]}");
     say(line);
@@ -9827,13 +9854,11 @@ fn test_build_flags<a>(o: &a TestOptions) -> u8[][] {
 }
 // Atomic namespace claim. Within a fresh directory decimal ordinals are injective;
 // reserve each log exclusively before starting any worker, including on case-folding hosts.
-fn test_directory() -> u8[] {
-    host::mkdir("target");
-    host::mkdir("target/tests");
+fn claim_directory<a>(prefix: &a [u8]) -> u8[] {
     base := host::now_us();
     for n in 100 {
-        dir := cat("target/tests/run-", decimal(base + n));
-        if host::mkdir(dir) == 0 {
+        dir := cat(prefix, decimal(base + n));
+        if host::create_dir(dir) == 0 {
             return dir;
         }
     }
@@ -10021,7 +10046,9 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
         say("grail test: no tests found (put programs in tests/)");
         return 1;
     }
-    dir := test_directory();
+    host::mkdir("target");
+    host::mkdir("target/tests");
+    dir := claim_directory("target/tests/run-");
     if dir.len() == 0 {
         say("error[E6101]: test work paths are not unique");
         return 1;
@@ -11193,9 +11220,9 @@ fn help() {
     say("grail - the Grail compiler and project tool\n");
     say("usage:");
     say(
-        "  grail build [FILE.grl] [-o OUT] [--target x86_64|aarch64|riscv64|windows-x86_64|windows-aarch64|macos-x86_64|macos-aarch64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
+        "  grail build [FILE.grl] [--json] [-o OUT] [--target x86_64|aarch64|riscv64|windows-x86_64|windows-aarch64|macos-x86_64|macos-aarch64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
     );
-    say("  grail check [FILE.grl]            type-check without building");
+    say("  grail check [FILE.grl] [--json]     type-check without building");
     say("  grail check --report inputs[:FUNCTION]   trace host inputs from the entry or a named function");
     say("  grail check --watch [--json] [--interval MS] [--debounce MS]   re-check on every change");
     say("  grail build --watch [--json] [--interval MS] [--debounce MS]   re-build on every change");

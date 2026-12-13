@@ -572,12 +572,12 @@ did, and two lines per cycle is the scrolling the one-line rule exists to avoid.
 
 ### `--json`, and where the diagnostics come from
 
-`--json` makes a cycle one JSON object on one line, built from the diagnostic structures rather than
-from printed text:
+`--json` makes a cycle two JSON lines. An interrupted cycle has no terminal record and cannot
+clear diagnostics. The same records are emitted without `--watch` for one cycle:
 
 ```
-{"cycle":2,"status":"error","ms":31,"diagnostics":[{"file":"src/main.grl","line":3,"col":5,"code":"E0005","message":"assignment requires mut"}]}
-{"cycle":3,"status":"ok","ms":28,"diagnostics":[]}
+{"version":1,"event":"start","cycle":3,"command":"check"}
+{"version":1,"event":"terminal","cycle":3,"status":"ok","ms":28,"count":0,"diagnostics":[]}
 ```
 
 A build cycle adds `"output":"target/app"`. `status` is `ok` or `error`, `ms` is a number, and
@@ -603,8 +603,8 @@ produce either the old entry or the new one, never a torn one - so a `grail buil
 or another watching process in the same directory runs while this one waits. That is a case in
 `tools/test-cli.mjs`.
 
-The structured-diagnostics file is named after the moment the cycle started
-(`target/watch-<wall-ms>`), so two watching processes never read each other's records, and it is
+The structured-diagnostics file has an exclusively reserved directory
+(`target/watch-<id>/records`), so two watching processes never read each other's records, and it is
 removed when the cycle ends. A listener the caller named (`--diagnostics-json FILE`) is theirs: each
 cycle starts it and leaves it in place.
 
@@ -641,7 +641,7 @@ reads.
 | `--watch` | stay alive and re-run the cycle on change (`build`, `check` only) |
 | `--interval MS` | poll period, default 100 |
 | `--debounce MS` | quiet period that collapses a burst, default 120 |
-| `--json` | one JSON object per line per cycle, and nothing else |
+| `--json` | start and terminal JSON records for each cycle |
 | `--diagnostics-json FILE` | diagnostics as records in FILE, nothing printed |
 
 `--watch` is refused by name on `run` and `test`, which have no cycle to repeat, and `--cache` is

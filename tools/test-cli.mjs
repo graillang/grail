@@ -427,9 +427,9 @@ checks += 3;
 // assertions about lines. The poll and quiet periods are made short through the flags, and the
 // settle window is a generous multiple of them.
 // A text cycle prints its diagnostics and then one summary line, so a cycle is counted by its
-// summary; a `--json` cycle is one line, and every line of it is a summary.
+// summary; a `--json` cycle is complete only on a terminal event.
 const textSummary = line => /^(check ok|built \S+) \d+ ms$/.test(line) || /^error (\d+ diagnostics? )?\d+ ms$/.test(line);
-const jsonSummary = line => { try { return JSON.parse(line).cycle !== undefined; } catch { return false; } };
+const jsonSummary = line => { try { return JSON.parse(line).event === 'terminal'; } catch { return false; } };
 // Every watcher this file starts, so that none can outlive the case that started it. A `grail
 // check --watch` process only ends on a signal, so a suite that threw before reaching its own
 // `stop()` used to leave one watching a tree with nothing left to read it (one ran for 100 minutes,
@@ -557,7 +557,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.match(await project.at(2, 'the cycle after a project source changed'), /^check ok \d+ ms$/, 'a project cycle watches the project sources'); checks++;
   await project.stop();
 
-  // `--json`: one JSON object per line per cycle, and nothing else on that stream.
+  // JSON cycles now have explicit start and terminal records. Only terminals complete a cycle.
   writeFileSync(file, broken);
   const stream = new Watcher(['check', '--watch', '--json', ...fast, 'main.grl'], dir, jsonSummary);
   const record = JSON.parse(await stream.at(1, 'the first json cycle'));
@@ -597,6 +597,24 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.equal(compiled.stdout.trim(), '', 'a listener means the compiler prints no caret form');
   const records = readFileSync(channel, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   assert.equal(records.length, 1, 'one record per diagnostic');
+  assert.equal(records[0].version, 1);
+  assert.equal(records[0].event, 'diagnostic');
+  assert.equal(records[0].start, Buffer.byteLength(broken.split('\n').slice(0, 2).join('\n')) + 5);
+  assert.equal(records[0].end, records[0].start + 1);
+  assert.match(records[0].source, /^[0-9a-f]{64}$/);
+  assert.ok(Array.isArray(records[0].related) && Array.isArray(records[0].help));
+  const single = run(['check', '--json', file], dir, false);
+  assert.equal(single.status, 1);
+  const json = single.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(json.map(e => e.event), ['start', 'terminal']);
+  assert.deepEqual(json[1].diagnostics, records);
+  assert.equal(json[1].count, 1);
+  assert.ok(json[1].diagnostics[0].related.some(r => r.label.includes('declared here')));
+  const missing = run(['check', '--json', 'missing.grl'], dir, false);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /cannot read input file/);
+  assert.deepEqual(missing.stdout.trim().split('\n').map(s => JSON.parse(s).event), ['start', 'terminal']);
+  checks += 14;
   assert.deepEqual({ file: records[0].file, line: records[0].line, col: records[0].col, code: records[0].code }, { file, line: 3, col: 5, code: 'E0005' });
   assert.match(records[0].message, /assignment requires mut/);
   assert.match(records[0].rendered, /^error\[E0005\][\s\S]*\^/, 'the record carries the caret form for a human');

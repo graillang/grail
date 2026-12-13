@@ -133,8 +133,8 @@ class Client {
     return this.diagnostics(uri);
   }
 
-  async initialize(id = 1) {
-    const response = await this.request(id, 'initialize', { processId: null, rootUri: null, capabilities: {} });
+  async initialize(id = 1, capabilities = {}) {
+    const response = await this.request(id, 'initialize', { processId: null, rootUri: null, capabilities });
     this.notify('initialized', {});
     return response;
   }
@@ -232,7 +232,7 @@ const URI = 'file:///virtual/session.grl';
   equal(first.range.end, { line: 1, character: 11 }, 'the range covers the token the carets underline');
   equal(first.severity, 1, 'severity is Error');
   equal(first.source, 'grail', 'source is grail');
-  equal(first.code, 'compiler', 'code names the compiler');
+  equal(first.code, 'E0002', 'code names the compiler reason');
   ok(first.message.includes('unknown function'), `message is the compiler's: ${first.message}`);
 
   // Fixing the buffer clears the diagnostic, which is what removes the squiggle.
@@ -751,6 +751,21 @@ const URI = 'file:///virtual/session.grl';
   }
   equal(await client.stop(), 0, 'clean exit');
   equal(client.stderr, '', 'no stderr noise');
+}
+
+// A capable client gets an explicit compare-before-apply version on each touched buffer.
+{
+  const client = new Client();
+  await client.initialize(1, { workspace: { workspaceEdit: { documentChanges: true } } });
+  const uri = 'file:///virtual/versioned.grl';
+  const text = 'fn main() { n := 42; println(n); }\n';
+  await client.open(uri, 17, text);
+  const edit = await client.request(2, 'textDocument/rename', {
+    textDocument: { uri }, position: pointIn(text, 'n := 42', 0), newName: 'count',
+  });
+  equal(edit.result.documentChanges.map(d => d.textDocument), [{uri, version: 17}], 'rename guards the target version');
+  equal(edit.result.documentChanges[0].edits.length, 2, 'both uses in one atomic versioned edit');
+  equal(await client.stop(), 0, 'clean exit');
 }
 
 // --- 10. Rename across open documents, and refusals for unopened modules ------------
