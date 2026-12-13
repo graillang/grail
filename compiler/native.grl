@@ -311,6 +311,8 @@ struct Closure {
     thin: u64,
     // The captures the body writes, one flag per entry of `captures`. Only a written capture is
     // mutable in the body, and a closure with any written capture is `FnMut` (mode 1), not `Fn`.
+    // Bit 2 marks a borrowed capture (`[&p, &mut q]`): its field is a reference to the binding,
+    // and the body names the place it borrows (capture_indirect).
     written: u64[],
     // A closure created while a specialisation is replayed belongs to that specialisation: every
     // object that emits the specialisation emits it too, under the same name, weak (B1 stage 4).
@@ -8259,7 +8261,9 @@ fn expire_locals<a>(c: &a mut C) {
         k := ty_kind(&mut c, ty);
         mut carrier := k == 5 || k == 7 || k == 27;
         root := place_of(&mut c, slot);
-        if (k == 6) || (k == 8) || (k == 26) || (k == 34) {
+        // A closure gives up what it borrows after its last call, unless its cleanup could read it.
+        early := (k == 6) || (k == 8) || (k == 26) || (k == 34) || ((k == 20) && closure_cleanup_reads_no_loan(&mut c, ty));
+        if early {
             if bond_under(&mut c, root) {
                 carrier = true;
             }
@@ -8279,7 +8283,7 @@ fn expire_locals<a>(c: &a mut C) {
                         place := info.place;
                         if place != 0 {
                             if ownership::can_cleanup(&c.check, place) {
-                                if (k == 6) || (k == 8) || (k == 26) || (k == 34) {
+                                if early {
                                     ownership::cleanup(&mut c.check, place);
                                     close_loans(&mut c);
                                 } else {
@@ -8293,6 +8297,28 @@ fn expire_locals<a>(c: &a mut C) {
         }
     }
     return;
+}
+// Whether dropping a closure of type `ty` can read nothing it borrows: a concrete closure each of
+// whose captures is a reference, or a value with no cleanup or no borrow. Such a closure's loans end
+// at its last use rather than at the end of its scope.
+fn closure_cleanup_reads_no_loan<a>(c: &a mut C, ty: u64) -> bool {
+    env := ty_env(&mut c, ty);
+    if env == 0 {
+        // A closure built only to check or type a body (template validation, a result-type probe)
+        // has no environment to ask. It lets its loans go: the compile that builds the closure checks
+        // its real environment and refuses what this accepted too early.
+        return (ty_mode(&mut c, ty) & CLOSURE_UNBUILT) != 0;
+    }
+    d := ty_arg(&mut c, env);
+    first := c.decls[d].first;
+    count := c.decls[d].count;
+    for k in 2..count {
+        fty := c.fields[first + k].ty;
+        if needs_drop(&mut c, fty) && (contains_borrow(&mut c, fty, 0) || may_hide_borrow(&mut c, fty)) {
+            return false;
+        }
+    }
+    return true;
 }
 // Bindings authorize writes to owned storage; explicit mutable capabilities authorize
 // writes through their referents, without making the capability binding reassignable.
@@ -8961,6 +8987,19 @@ fn fail_unusable<a>(c: &a mut C, place: u64) {
     }
     fail(&mut c, msg);
 }
+// E0006 for a read of storage that holds a value but is lent exclusively (a live `&mut` or a closure
+// that writes it): which binding, and which borrow is in the way.
+fn fail_borrowed_read<a>(c: &a mut C, place: u64) {
+    name := place_name(&mut c, place);
+    mut msg := copy_bytes("use of moved, borrowed or partially initialized value");
+    if name.len() != 0 {
+        push_bytes(&mut msg, ": `");
+        push_bytes(&mut msg, name);
+        push_bytes(&mut msg, "` is borrowed exclusively, so it cannot be read here");
+    }
+    borrow_context(&mut c, place, "read");
+    fail(&mut c, msg);
+}
 // E0009: a write through a shared borrow. "mutation through readonly frame" named neither the
 // binding nor the way out; this names the binding and says how to get a writable one.
 fn fail_readonly<a, b>(c: &a mut C, place: u64, kind: &b [u8]) {
@@ -9043,8 +9082,12 @@ fn observe<a>(c: &a mut C, slot: u64) {
             fail(&mut c, "reference access conflicts with active borrow");
         }
     } else {
-        if ownership::read(&c.check, place) != 0 {
+        code := ownership::read(&c.check, place);
+        if code != 0 {
             pointer_conflict(&mut c, place, "use", 1);
+            if code == 3 {
+                fail_borrowed_read(&mut c, place);
+            }
             fail_unusable(&mut c, place);
         }
     }
@@ -54774,7 +54817,32 @@ fn capture_writable<a, b>(c: &a mut C, name: &b [u8]) -> u64 {
         return 0;
     }
     cl := &c.closures[c.closure_env - 1];
-    return cl.written[j - 1];
+    return cl.written[j - 1] & 1;
+}
+// The type the body sees for the capture `name` of the closure being compiled, without reading it:
+// a borrowed capture's referent, any other capture's field type.
+fn capture_place_type<a, b>(c: &a mut C, name: &b [u8]) -> u64 {
+    j := capture_of(&mut c, name);
+    if j == 0 {
+        return NO_TYPE;
+    }
+    decl := c.closures[c.closure_env - 1].decl;
+    fty := c.fields[c.decls[decl].first + 1 + j].ty;
+    if capture_indirect(&mut c, name) {
+        return ty_arg(&mut c, fty);
+    }
+    return fty;
+}
+// Whether the capture `name` of the closure whose body is being compiled is borrowed: its
+// environment field holds a reference to the captured place, which the body reads and writes
+// through as if it were the place itself (`[&p, &mut q]`).
+fn capture_indirect<a, b>(c: &a mut C, name: &b [u8]) -> bool {
+    j := capture_of(&mut c, name);
+    if j == 0 {
+        return false;
+    }
+    cl := &c.closures[c.closure_env - 1];
+    return (cl.written[j - 1] & 2) != 0;
 }
 // A reference to a capture's environment field: shared for a read (`&name`), exclusive for a store.
 // The field belongs to the environment, so an exclusive reference needs an `FnMut` closure.
@@ -54783,6 +54851,12 @@ fn capture_place<a, b>(c: &a mut C, name: &b [u8], write: u64) -> Val {
         if capture_writable(&mut c, name) == 0 {
             fail(&mut c, "captured values are read-only inside a closure");
         }
+    }
+    if capture_indirect(&mut c, name) {
+        // `&p` / `&mut q` of a borrowed capture reborrows what the field's reference borrows, as
+        // `&r.*` does through a reference binding.
+        field := capture_field(&mut c, name, 2, 0);
+        return place_slot(&mut c, field.t, field.ty, write);
     }
     v := capture_field(&mut c, name, 1, write);
     if v.ty == NO_TYPE {
@@ -54939,6 +55013,12 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
                     cap_names.push(name);
                     cap_types.push(t);
                     cap_mut.push(c.locals[local - 1].mutable);
+                } else if capture_of(&mut c, name) != 0 {
+                    // A capture of the closure whose body this is: the probe has no environment,
+                    // so it is bound to the type that body sees.
+                    cap_types.push(capture_place_type(&mut c, name));
+                    cap_mut.push(capture_writable(&mut c, name));
+                    cap_names.push(name);
                 }
             }
         }
@@ -54990,6 +55070,8 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
     saved_cf_start := c.cf_start.replace(0);
     saved_cf_end := c.cf_end.replace(0);
     saved_cf_local := c.cf_local.replace(0);
+    // Captures are bound as locals here; nothing reads an environment.
+    saved_closure_env := c.closure_env.replace(0);
     for j in params.len() {
         id := fresh(&mut c);
         bind(&mut c, names[j].copy(), params[j], id, 0);
@@ -55071,6 +55153,7 @@ fn isolated_body_type<a, b, d>(c: &a mut C, start: u64, names: &b u8[][], params
     c.cf_start = saved_cf_start;
     c.cf_end = saved_cf_end;
     c.cf_local = saved_cf_local;
+    c.closure_env = saved_closure_env;
     // An unsuffixed literal body is u64, as a binding of it would be.
     return u64[result, end];
 }
@@ -55220,7 +55303,58 @@ fn paren_array_literal_ahead<a>(c: &a mut C) -> bool {
 // Whether a closure literal starts at token `i`: `|..|` or `||`.
 fn closure_at<a>(c: &a mut C, i: u64) -> bool {
     k := kind_at(&mut c, i);
-    return (k == 124) || (k == 274);
+    return (k == 124) || (k == 274) || ((k == 91) && (capture_list_end(&mut c, i) != 0));
+}
+// How a closure captures a name: what its capture list says (`[copy n, move job, &p, &mut q]`), or
+// CAPTURE_IMPLIED for a name the body uses with no list.
+const CAPTURE_IMPLIED: u64 = 0;
+const CAPTURE_COPY: u64 = 1;
+const CAPTURE_MOVE: u64 = 2;
+const CAPTURE_SHARED: u64 = 3;
+const CAPTURE_EXCLUSIVE: u64 = 4;
+// A borrowed capture of the enclosing closure, borrowed again: a local of its name already holds the
+// reborrow, and the closure keeps that reference and reads through it like a borrowed capture.
+const CAPTURE_RELENT: u64 = 5;
+// Whether `how` keeps a reference in the environment that the body reads through.
+fn capture_lent(how: u64) -> bool {
+    return (how == CAPTURE_SHARED) || (how == CAPTURE_EXCLUSIVE) || (how == CAPTURE_RELENT);
+}
+// `[copy n, move job, &p, &mut q] |x| body`: from a `[` at `i`, the token of the closure literal
+// after a capture list, or 0 when the brackets are not one (a vector or array literal).
+fn capture_list_end<a>(c: &a mut C, i: u64) -> u64 {
+    if kind_at(&mut c, i) != 91 {
+        return 0;
+    }
+    mut q := i + 1;
+    while true {
+        if (kind_at(&mut c, q) == 1) && (is_at(&mut c, q, "copy") || is_at(&mut c, q, "move")) && (kind_at(&mut c, q + 1) == 1) {
+            q += 2;
+        } else if kind_at(&mut c, q) == 38 {
+            q += 1;
+            if is_at(&mut c, q, "mut") && (kind_at(&mut c, q + 1) == 1) {
+                q += 1;
+            }
+            if kind_at(&mut c, q) != 1 {
+                return 0;
+            }
+            q += 1;
+        } else {
+            return 0;
+        }
+        if kind_at(&mut c, q) == 44 {
+            q += 1;
+            continue;
+        }
+        if kind_at(&mut c, q) != 93 {
+            return 0;
+        }
+        break;
+    }
+    k := kind_at(&mut c, q + 1);
+    if (k == 124) || (k == 274) {
+        return q + 1;
+    }
+    return 0;
 }
 // `fn(` in an expression: the removed anonymous `fn(..) { .. }` closure, refused where it is read.
 fn fn_literal_at<a>(c: &a mut C, i: u64) -> bool {
@@ -55236,6 +55370,42 @@ fn closure_literal<a>(c: &a mut C) -> Val {
     hinted := c.hint_set.replace(0) != 0;
     hint_params := c.hint_params.replace(u64[]);
     hint_ret := c.hint_ret.replace(NO_TYPE);
+    // `[copy n, move job, &p, &mut q]`: the captures, spelled out. A list is exhaustive.
+    mut listed := u8[][];
+    mut listed_how := u64[];
+    mut listed_at := u64[];
+    has_list := is(&mut c, "[");
+    if has_list {
+        advance(&mut c);
+        while true {
+            mut how := CAPTURE_COPY;
+            if eat(&mut c, "&") {
+                how = CAPTURE_SHARED;
+                if is(&mut c, "mut") {
+                    advance(&mut c);
+                    how = CAPTURE_EXCLUSIVE;
+                }
+            } else if is(&mut c, "move") {
+                advance(&mut c);
+                how = CAPTURE_MOVE;
+            } else {
+                expect(&mut c, "copy");
+            }
+            at := c.pos;
+            name := ident(&mut c);
+            if capture_index(&listed, name) != 0 {
+                c.pos = at;
+                fail(&mut c, "a name appears twice in a capture list");
+            }
+            listed.push(name);
+            listed_how.push(how);
+            listed_at.push(at);
+            if !eat(&mut c, ",") {
+                break;
+            }
+        }
+        expect(&mut c, "]");
+    }
     mut names := u8[][];
     mut params := u64[];
     mut param_regions := 0;
@@ -55397,6 +55567,7 @@ fn closure_literal<a>(c: &a mut C) -> Val {
     end := c.pos;
     // Captures: enclosing locals named in the body (not parameters, fields, paths or inner bindings).
     mut nested_mark := 18446744073709551615;
+    mut relent := u8[][];
     mut captures := u8[][];
     mut inner := u8[][];
     // A recursive local function's own name is its body's reference to itself, not a capture.
@@ -55462,6 +55633,25 @@ fn closure_literal<a>(c: &a mut C) -> Val {
                     && closure_free_name(&mut c, name, &captures) {
                     if find_local(&mut c, name) != 0 {
                         captures.push(name);
+                    } else if capture_indirect(&mut c, name) {
+                        // A capture the enclosing closure borrows: this one borrows the same place
+                        // again, through a reborrow of the enclosing field's reference bound to a
+                        // local of the same name - exclusive when this body writes it - and reads
+                        // through it (CAPTURE_RELENT). The local is unbound once the closure is built.
+                        if nested_mark == 18446744073709551615 {
+                            nested_mark = c.locals.len();
+                        }
+                        inner_ty := capture_place_type(&mut c, name);
+                        mut writes := false;
+                        for q in i..end {
+                            if (kind_at(&mut c, q) == 1) && same(tok_text(&mut c, q), name) && capture_written_at(&mut c, q, end, inner_ty) {
+                                writes = true;
+                            }
+                        }
+                        lent := capture_place(&mut c, name, writes.u64());
+                        bind(&mut c, name.copy(), lent.ty, lent.t, 0);
+                        relent.push(name.copy());
+                        captures.push(name);
                     } else if nested_shared_capture(&mut c, name) {
                         // A closure inside a closure body naming a capture of the enclosing one: the
                         // captured shared reference is re-borrowed into a local of the same name -
@@ -55521,6 +55711,86 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         }
         i += 1;
     }
+    // How each capture is taken: as its list entry says, or implied (a copy of a plain value, the
+    // value itself otherwise). A list names every capture, in its own order.
+    mut how := u64[];
+    for j in captures.len() {
+        how.push(CAPTURE_IMPLIED);
+    }
+    if has_list {
+        for j in captures.len() {
+            if capture_index(&listed, captures[j]) == 0 {
+                mut at := start;
+                while (at < end) && !((kind_at(&mut c, at) == 1) && same(tok_text(&mut c, at), captures[j])) {
+                    at += 1;
+                }
+                mut msg := copy_bytes("this closure lists its captures, and `");
+                push_bytes(&mut msg, captures[j]);
+                push_bytes(&mut msg, "` is not among them");
+                mut help := copy_bytes("add `&");
+                push_bytes(&mut help, captures[j]);
+                push_bytes(&mut help, "`, `copy ");
+                push_bytes(&mut help, captures[j]);
+                push_bytes(&mut help, "` or `move ");
+                push_bytes(&mut help, captures[j]);
+                push_bytes(&mut help, "` to the list");
+                diag_help(&mut c, help);
+                fail_at(&mut c, at, msg);
+            }
+        }
+        mut ordered := u8[][];
+        mut ordered_written := u64[];
+        how = u64[];
+        for l in listed.len() {
+            j := capture_index(&captures, listed[l]);
+            if j == 0 {
+                if find_local(&mut c, listed[l]) == 0 {
+                    fail_at(&mut c, listed_at[l], "a capture list names a binding of the enclosing body");
+                }
+                ordered_written.push(0);
+            } else {
+                ordered_written.push(written[j - 1]);
+            }
+            ordered.push(listed[l].copy());
+            mut entry := listed_how[l];
+            local := find_local(&mut c, listed[l]);
+            ty := local_ty(&mut c, local - 1);
+            if capture_index(&relent, listed[l]) != 0 {
+                if (entry != CAPTURE_SHARED) && (entry != CAPTURE_EXCLUSIVE) {
+                    fail_at(&mut c, listed_at[l], "a capture the enclosing closure borrows can only be borrowed again: list it with `&` or `&mut`");
+                }
+                if (entry == CAPTURE_SHARED) && (ordered_written[l] != 0) {
+                    fail_at(&mut c, listed_at[l], "the closure writes a capture its list lends shared: list it with `&mut`");
+                }
+                how.push(CAPTURE_RELENT);
+                continue;
+            }
+            if ((entry == CAPTURE_SHARED) || (entry == CAPTURE_EXCLUSIVE)) && capture_borrow(&mut c, ty) {
+                // A shared reference, view or slice is itself a loan: `&r` shares it as `copy r`
+                // does. An exclusive one is handed over whole.
+                if (entry == CAPTURE_EXCLUSIVE) || (ty_mode(&mut c, ty) != 0) {
+                    fail_at(&mut c, listed_at[l], "an exclusive reference is captured whole: list it with `move`");
+                }
+                entry = CAPTURE_COPY;
+            }
+            if (entry == CAPTURE_SHARED) && (ordered_written[l] != 0) {
+                fail_at(&mut c, listed_at[l], "the closure writes a capture its list lends shared: list it with `&mut`");
+            }
+            if (entry == CAPTURE_COPY) && affine(&mut c, ty) && !capture_borrow(&mut c, ty) {
+                diag_help(&mut c, "capture it with `move` to give the closure the value, or borrow it with `&`");
+                fail_at(&mut c, listed_at[l], "`copy` needs a Copy value");
+            }
+            how.push(entry);
+        }
+        captures = ordered;
+        written = ordered_written;
+    } else {
+        for j in captures.len() {
+            if capture_index(&relent, captures[j]) != 0 {
+                how[j] = CAPTURE_RELENT;
+            }
+        }
+    }
     mut mode := 0;
     for j in written.len() {
         if written[j] != 0 {
@@ -55545,11 +55815,24 @@ fn closure_literal<a>(c: &a mut C) -> Val {
     // Template validation checks captures and moves only; specializations build the real object.
     if c.validating != 0 {
         mut caps := u64[];
+        mut lent := u64[];
+        mut lent_types := u64[];
         for j in captures.len() {
             name := &captures[j];
             local := find_local(&mut c, name);
             id := local_id(&mut c, local - 1);
             ty := local_ty(&mut c, local - 1);
+            if capture_lent(how[j]) {
+                mut r := val(id, ty);
+                if how[j] != CAPTURE_RELENT {
+                    commit_flex(&mut c, local - 1);
+                    r = place_slot(&mut c, id, ty, (how[j] == CAPTURE_EXCLUSIVE).u64());
+                }
+                add_region(&mut caps, capture_region(&mut c, r.t));
+                lent.push(r.t);
+                lent_types.push(r.ty);
+                continue;
+            }
             // A capture contributes the lifetime it borrows to the closure's type.
             if capture_borrow(&mut c, ty) {
                 add_region(&mut caps, capture_region(&mut c, id));
@@ -55567,7 +55850,13 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         if nested_mark != 18446744073709551615 {
             pop_locals(&mut c, nested_mark);
         }
-        return own(&mut c, placeholder, vfn);
+        made := own(&mut c, placeholder, vfn);
+        // The placeholder holds the loans of the borrowed captures, as the environment would.
+        for j in lent.len() {
+            transfer_bonds(&mut c, place_of(&mut c, lent[j]), place_of(&mut c, placeholder));
+            release_lent_capture(&mut c, lent[j], lent_types[j]);
+        }
+        return made;
     }
     // Environment record type: {__code, __drop, captures...}.
     index := c.closures.len();
@@ -55613,6 +55902,8 @@ fn closure_literal<a>(c: &a mut C) -> Val {
     mut slots := u64[];
     mut types := u64[];
     mut borrowed := u64[];
+    // The reference a borrowed capture was made from (its own type), 0 for the others.
+    mut lent_refs := u64[];
     mut caps := u64[];
     for j in captures.len() {
         name := &captures[j];
@@ -55626,6 +55917,25 @@ fn closure_literal<a>(c: &a mut C) -> Val {
             diag_help(&mut c, "bind a reference first (`r := &a;`) and capture that");
             array_stage_fail(&mut c, "a closure's capture");
         }
+        if capture_lent(how[j]) {
+            // `[&p, &mut q]`: the field is a reference to the binding, which the body reads and
+            // writes through (capture_indirect); the closure holds the loan.
+            mut r := val(id, ty);
+            if how[j] != CAPTURE_RELENT {
+                // The binding is read and written through the loan from now on, not known to hold
+                // the literal it was declared with (as `&mut x` commits it in `place`).
+                commit_flex(&mut c, local - 1);
+                r = place_slot(&mut c, id, ty, (how[j] == CAPTURE_EXCLUSIVE).u64());
+            }
+            add_region(&mut caps, capture_region(&mut c, r.t));
+            field := capture_field_type(&mut c, r.ty);
+            c.fields.push(Field { name: name.copy(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            slots.push(r.t);
+            types.push(field);
+            borrowed.push(true);
+            lent_refs.push(r.ty);
+            continue;
+        }
         borrow := capture_borrow(&mut c, ty);
         mut field := ty;
         if borrow {
@@ -55638,6 +55948,7 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         slots.push(id);
         types.push(field);
         borrowed.push(borrow);
+        lent_refs.push(0);
     }
     count := 2 + captures.len();
     item_public_12 := c.decl_public;
@@ -55701,6 +56012,15 @@ fn closure_literal<a>(c: &a mut C) -> Val {
     if c.validating == 0 {
         tn := copy_names(&c.tnames);
         bn := copy_numbers(&c.bindings);
+        // `written` and, at 2, whether the field is a reference the body reads through.
+        mut packed := u64[];
+        for j in written.len() {
+            mut w := written[j];
+            if capture_lent(how[j]) {
+                w += 2;
+            }
+            packed.push(w);
+        }
         c
             .closures
             .push(
@@ -55719,7 +56039,7 @@ fn closure_literal<a>(c: &a mut C) -> Val {
                     regions: param_regions,
                     self_name: self_name.copy(),
                     thin: 0,
-                    written: written,
+                    written: packed,
                     weak: weak,
                     unit: owner_unit,
                     mode: mode,
@@ -55769,7 +56089,11 @@ fn closure_literal<a>(c: &a mut C) -> Val {
             sk := ty_kind(&mut c, ty);
             // (A shared slice value owns its header, so it keeps moving: copying the word would
             // free the header twice.)
-            if ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, ty) == 0) && !needs_drop(&mut c, ty) {
+            if capture_lent(how[j]) {
+                // The reference made for a borrowed capture: its loan is the field's alone.
+                transfer_bonds(&mut c, source, field_place);
+                release_lent_capture(&mut c, slot, lent_refs[j]);
+            } else if ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, ty) == 0) && !needs_drop(&mut c, ty) {
                 return_bonds(&mut c, source, field_place, 1);
             } else {
                 transfer_bonds(&mut c, source, field_place);
@@ -55814,6 +56138,23 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         pop_locals(&mut c, nested_mark);
     }
     return val(obj, fnty);
+}
+// The reference a borrowed capture was made from, once the environment holds its loan: an
+// exclusive one is moved in, a shared one's holder ends (a temporary, or the local a nested
+// closure's reborrow was bound to).
+fn release_lent_capture<a>(c: &a mut C, slot: u64, ty: u64) {
+    if c.raw != 0 {
+        return;
+    }
+    if affine(&mut c, ty) {
+        move_out(&mut c, val(slot, ty));
+        return;
+    }
+    r := resource(&mut c, slot);
+    if r != 0 {
+        release(&mut c, r - 1);
+    }
+    return;
 }
 // Whether `name` is a capture of the closure whose body is being compiled, holding a shared
 // reference, view or slice that a nested closure may re-borrow.
@@ -55930,8 +56271,10 @@ fn capture_assignment<a, b>(c: &a mut C, name: &b [u8]) {
     exchange_into(&mut c, ref, v);
     return;
 }
-// A captured name inside a closure body reads the environment field (read-only alias). With
-// `address` set and `mode` exclusive, it instead yields a reference to that field for a store.
+// A captured name inside a closure body reads the environment field (read-only alias); for a
+// borrowed capture (capture_indirect) that is the place its reference borrows. With `address` 1 and
+// `mode` exclusive it instead yields a reference to that field for a store, and with `address` 2 the
+// field's own word - a borrowed capture's reference.
 fn capture_field<a, b>(c: &a mut C, name: &b [u8], address: u64, mode: u64) -> Val {
     current := c.closure_env;
     if current == 0 {
@@ -55958,7 +56301,7 @@ fn capture_field<a, b>(c: &a mut C, name: &b [u8], address: u64, mode: u64) -> V
     if writable == 0 {
         fty = capture_readonly_type(&mut c, fty);
     }
-    if address != 0 {
+    if address == 1 {
         at := rec_load(&mut c, b, k, 1);
         n := word_reference(&mut c, at, fty);
         ty := reference_type(&mut c, fty, mode);
@@ -55985,6 +56328,10 @@ fn capture_field<a, b>(c: &a mut C, name: &b [u8], address: u64, mode: u64) -> V
     n := rec_load(&mut c, b, k, 0);
     alias_field(&mut c, n, fty, b, k, 1);
     observe(&mut c, n);
+    if (address == 0) && capture_indirect(&mut c, name) {
+        // A borrowed capture: the field is the reference, and the body names the place it borrows.
+        return deref(&mut c, val(n, fty));
+    }
     return val(n, fty);
 }
 // The token just past a closure body starting at `start`: a braced block, or one expression ending
@@ -62292,6 +62639,9 @@ fn postfix_changes_float_type<a>(c: &a mut C, after: u64) -> bool {
 }
 fn primary<a>(c: &a mut C, expected: u64) -> Val {
     k := kind(&mut c);
+    if (k == 91) && (c.raw == 0) && (capture_list_end(&mut c, c.pos) != 0) {
+        return closure_literal(&mut c);
+    }
     if (k == 1) && (c.raw == 0) && ((next_kind(&mut c) == 40) || (next_kind(&mut c) == 260)) {
         dd := distinct_call_ahead(&mut c, c.pos);
         if dd != 0 {
@@ -65646,7 +65996,7 @@ fn expr_expected<a>(c: &a mut C, min: u64, expected: u64) -> Val {
     }
     c.kn_end = 0;
     mut first := val(0, 0);
-    if is(&mut c, "[") {
+    if is(&mut c, "[") && ((c.raw != 0) || (capture_list_end(&mut c, c.pos) == 0)) {
         first = map_expression(&mut c, expected);
     } else {
         after_open := c.pos + 1;

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Closures:** Capture lists say how a closure takes each capture: `[copy n, move job, &p, &mut q] |x| ...`. A list names every capture, and a borrowed capture reads and writes the binding itself. A closure's loans now end at its last use, so `f(); println(n)` compiles after a closure that wrote `n` through a borrow, and reading a binding while it is borrowed exclusively names the borrow instead of saying it holds no value. [Book](book/chapters/closures.md#capture-lists).
+
 - **Closures:** A block body that writes a `mut` capture (`|| { n += 1; n }`) gets its result type inferred instead of being refused with "assignment requires mut".
 
 - **Breaking: `fs::File` is linear.** A file must be closed on every path: `close(self) -> Error!()` consumes it, and a `File` left open is a compile error (E6202) instead of a leaked descriptor. `is_open()` and the public `fd`/`path` fields are gone; use `fd()` and `path()`. [Files](book/chapters/standard-library.md)

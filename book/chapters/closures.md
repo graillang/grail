@@ -160,6 +160,42 @@ order.sort_by(|x, y| {
 A struct or enum that merely holds a borrow is not captured (its layout and cleanup are its own):
 bind the reference itself, or reach the value through one.
 
+## Capture lists
+
+A list in brackets before the parameters says how the closure takes each capture:
+
+```grl
+mut n := 1;
+mut own := [copy n] || { n += 1; n };      // its own copy: n is untouched
+mut bump := [&mut n] || { n += 1; n };     // borrows n exclusively: bump() changes n
+total := [&items] || items.len();          // a shared borrow of items
+len := [move bytes] || bytes.len();        // the closure owns bytes
+```
+
+| Entry | The closure holds | The binding meanwhile |
+|---|---|---|
+| `copy x` | its own copy of a Copy value; writing it changes the copy | unchanged |
+| `move x` | the value itself | moved (a Copy value is copied) |
+| `&x` | a shared borrow; the body reads `x` itself | readable, not writable |
+| `&mut x` | an exclusive borrow; the body reads and writes `x` itself | unusable |
+
+A list names every capture: a name the body uses that is not in the list is an error, with a help
+line that offers the three entries. `copy` needs a Copy value (it never clones); `&x` of a shared
+reference shares that reference, and an exclusive reference is listed with `move`. Writing a capture
+the list lends shared is refused, and so is `&mut x` of a binding declared without `mut`.
+
+A borrowing closure is held to the borrow like a reference is: it cannot be returned or stored
+past the binding it borrows, and the binding cannot be written (or, for `&mut`, read) while the
+closure may still be called. The loan ends at the closure's last use, not at the end of its scope:
+
+```grl
+mut n := 1;
+mut bump := [&mut n] || { n += 1; n };
+bump();
+bump();
+println(n); // 3
+```
+
 ## Sorting with a closure
 
 A closure's parameters may be references, borrowed afresh on each call, so a closure works as a
