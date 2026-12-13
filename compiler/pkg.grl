@@ -1947,6 +1947,8 @@ struct Dep {
     line: u64
 }
 struct Manifest {
+    // `unsafe = "forbid"`: no unsafe site in this package's sources (docs/packages.md).
+    unsafe_forbid: u64,
     exports: u8[][],
     name: u8[],
     version: u8[],
@@ -2023,6 +2025,9 @@ fn package_key_ok<a>(key: &a [u8]) -> bool {
         return true;
     }
     if eqb(key, "overflow") {
+        return true;
+    }
+    if eqb(key, "unsafe") {
         return true;
     }
     return false;
@@ -2315,6 +2320,7 @@ pub fn manifest_parse<a>(text: &a [u8]) -> Err!Manifest {
     mut version := u8[];
     mut grl_version := u8[];
     mut entry := u8[];
+    mut unsafe_forbid := 0;
     for i in pkg.entries.len() {
         mut e := &pkg.entries[i];
         if !package_key_ok(e.key) {
@@ -2322,6 +2328,21 @@ pub fn manifest_parse<a>(text: &a [u8]) -> Err!Manifest {
                 e.line,
                 catb("unknown [package] key <", catb(e.key, ">"))
             );
+        }
+        if eqb(e.key, "unsafe") {
+            ev := &e.value;
+            match ev {
+                TStr(s) => {
+                    if eqb(s, "forbid") {
+                        unsafe_forbid = 1;
+                    } else if !eqb(s, "allow") {
+                        return err(e.line, copyb("[package] unsafe must be \"forbid\" or \"allow\""));
+                    }
+                },
+                _ => {
+                    return err(e.line, copyb("[package] unsafe must be \"forbid\" or \"allow\""));
+                }
+            }
         }
         if eqb(e.key, "overflow") {
             ev := &e.value;
@@ -2456,6 +2477,7 @@ pub fn manifest_parse<a>(text: &a [u8]) -> Err!Manifest {
     }
     exports := package_exports(&doc)?;
     return Manifest {
+        unsafe_forbid: unsafe_forbid,
         exports: exports,
         name: name,
         version: version,
@@ -2480,6 +2502,9 @@ pub fn manifest_report<a>(text: &a [u8]) -> u8[] {
             pushb(&mut out, "entry ");
             pushb(&mut out, m.entry);
             out.push('\n');
+            if m.unsafe_forbid != 0 {
+                pushb(&mut out, "unsafe forbid\n");
+            }
             if m.grl_version.len() != 0 {
                 pushb(&mut out, "grl-version ");
                 pushb(&mut out, m.grl_version);
@@ -4386,6 +4411,7 @@ fn resolve_path<a, b>(dir: &a [u8], rel: &b [u8]) -> u8[] {
 }
 fn empty_manifest() -> Manifest {
     return Manifest {
+        unsafe_forbid: 0,
         exports: u8[][],
         name: u8[],
         version: u8[],
@@ -4984,7 +5010,9 @@ struct Inst {
     files: u8[][],
     mods: u8[][],
     deps: u64[],
-    exports: u8[][]
+    exports: u8[][],
+    forbid: u64,
+    tests: u8[]
 }
 fn line_of<a>(version: &a [u8]) -> u8[] {
     match version_parse(version) {
@@ -5036,6 +5064,10 @@ fn instance_rules<a, b, c>(out: &a mut Plan, insts: &b Inst[], err: &c mut u8[])
         push_rule(&mut out.rules, inst.id, "dir", catb(inst.dir, "/"));
         if x == 0 {
             push_rule(&mut out.rules, inst.id, "dir", inst.files[0]);
+            push_rule(&mut out.rules, inst.id, "dir", inst.tests);
+        }
+        if inst.forbid != 0 {
+            push_rule(&mut out.rules, inst.id, "unsafe", "forbid");
         }
         mut names := u8[][];
         mut idents := u8[][];
@@ -5176,6 +5208,8 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         mut files := u8[][];
         mut src := u8[];
         mut exports := u8[][];
+        mut forbid := 0;
+        mut tests := u8[];
         if i == root {
             src = path_join(dir, "src");
             files.push(copyb(out.entry));
@@ -5189,6 +5223,9 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
             for k in m.exports.len() {
                 exports.push(copyb(m.exports[k]));
             }
+            forbid = m.unsafe_forbid;
+            // A project's tests are its own code: they see its dependencies and follow its policy.
+            tests = catb(path_join(dir, "tests"), "/");
         } else {
             pkg_dir := node_dir(&mut store, &n, dir, &mut err);
             if pkg_dir.len() == 0 {
@@ -5219,6 +5256,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
             for k in dm.exports.len() {
                 exports.push(copyb(dm.exports[k]));
             }
+            forbid = dm.unsafe_forbid;
         }
         // One name on two compatibility lines: both instances' modules get the line in their
         // identity, so `log` in line 1 and `log` in line 2 are distinct modules.
@@ -5244,7 +5282,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         for k in files.len() {
             mods.push(module_decl_of(files[k]));
         }
-        insts.push(Inst { id: id, suffix: suffix, node: i, dir: src, files: files, mods: mods, deps: u64[], exports: exports });
+        insts.push(Inst { id: id, suffix: suffix, node: i, dir: src, files: files, mods: mods, deps: u64[], exports: exports, forbid: forbid, tests: tests });
         at_node[i] = insts.len();
     }
     for x in insts.len() {

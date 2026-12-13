@@ -441,5 +441,70 @@ const distDir = join(work, 'dist');
   checks++;
 }
 
+// `unsafe = "forbid"`: every unsafe site in the package is an error of its own, in source and in
+// tests, through every build shape; a dependency keeps its own policy; interfaces record both.
+{
+  const lib = join(work, 'unsafe-libs', 'cbits');
+  mkdirs(join(lib, 'src'));
+  writeFileSync(join(lib, 'grail.toml'), '[package]\nname = "cbits"\nversion = "0.1.0"\n\n[exports]\ncbits = ["magnitude"]\n');
+  writeFileSync(join(lib, 'src/cbits.grl'), 'module cbits;\nextern "C" lib "c" fn abs(x: i32) -> i32;\npub fn magnitude(x: i32) -> u64 {\n    return unsafe { abs(x) }.u64();\n}\n');
+  const project = join(work, 'nounsafe');
+  mkdirs(join(project, 'src'));
+  mkdirs(join(project, 'tests'));
+  const manifest = (policy) => `[package]\nname = "nounsafe"\nversion = "0.1.0"\nunsafe = "${policy}"\n\n[dependencies]\ncbits = { path = "../unsafe-libs/cbits" }\n`;
+  writeFileSync(join(project, 'grail.toml'), manifest('forbid'));
+  const src = join(project, 'src/main.grl');
+  const sites = [
+    'use cbits;',
+    'use util;',
+    'struct Flags {',
+    '    unsafe: u64',
+    '}',
+    'extern "C" fn labs(x: i64) -> i64;',
+    'extern "C" lib "m";',
+    'unsafe fn raw() -> u64 {',
+    '    return 1;',
+    '}',
+    'fn main() {',
+    '    f := Flags { unsafe: 2 };',
+    '    x := unsafe { raw() };',
+    '    println(f.unsafe + x + cbits::magnitude(-3) + util::two());',
+    '}',
+    '',
+  ].join('\n');
+  writeFileSync(src, sites);
+  writeFileSync(join(project, 'src/util.grl'), 'module util;\npub fn two() -> u64 {\n    return 2;\n}\n');
+  run(['update', '--offline'], project);
+  const lines = ['6:1', '7:1', '8:1', '13:10'];
+  for (const args of [['check'], ['check'], ['check', '--no-cache'], ['build', '--whole-program']]) {
+    const refused = run(args, project, 1);
+    const found = [...refused.text.matchAll(/error\[E6134\]: [^\n]*\n *--> src\/main\.grl:(\d+:\d+)/g)].map((m) => m[1]);
+    ok(found.join(' ') === lines.join(' '), `${args.join(' ')} reports each site once, in order: ${refused.text}`);
+  }
+  // A field or a method spelled `unsafe` is not a site, and the dependency's own unsafe code is
+  // its business: with the four sites gone the program builds and runs.
+  writeFileSync(src, sites.split('\n').filter((_, i) => ![5, 6, 7, 8, 9].includes(i)).join('\n').replace('x := unsafe { raw() };', 'x := 1;'));
+  assert.equal(run(['run'], project).stdout.trim(), '8', 'a forbidding package uses a dependency that allows unsafe code');
+  checks++;
+  writeFileSync(join(project, 'tests/smoke.grl'), 'fn main() {\n    unsafe {\n        assert(true);\n    }\n}\n');
+  const tested = run(['test'], project, 1);
+  ok(/error\[E6134\]: an `unsafe` block in package `nounsafe`/.test(tested.text), `a test is package code: ${tested.text}`);
+  rmSync(join(project, 'tests'), { recursive: true, force: true });
+  const dump = (module) => run(['iface', 'dump', join(project, `target/nounsafe.modules/interfaces/${module}.iface`)]).stdout;
+  run(['build'], project);
+  ok(/^unsafe policy forbid$/m.test(dump('util')), `the interface records the policy: ${dump('util')}`);
+  ok(/^unsafe policy allow\nunsafe extern abs\nunsafe block magnitude$/m.test(dump('cbits')), `a dependency's interface records its own policy and surface: ${dump('cbits')}`);
+  // The policy is read live: allowing unsafe code needs no `grail update`, and forbidding it again
+  // does not reuse the allowed build.
+  writeFileSync(src, sites);
+  writeFileSync(join(project, 'grail.toml'), manifest('allow'));
+  assert.equal(run(['run'], project).stdout.trim(), '8', 'with unsafe = "allow" the same sources build');
+  checks++;
+  writeFileSync(join(project, 'grail.toml'), manifest('forbid'));
+  ok(run(['check'], project, 1).text.includes('E6134'), 'forbidding again reports the sites again');
+  writeFileSync(join(project, 'grail.toml'), manifest('never'));
+  ok(run(['check'], project, 1).text.includes('[package] unsafe must be "forbid" or "allow"'), 'an unknown policy is refused');
+}
+
 console.log(`pkg: ${checks} package-manager checks passed`);
 console.log('ok');

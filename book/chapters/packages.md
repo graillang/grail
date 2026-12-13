@@ -123,6 +123,33 @@ Which index a project uses is stated once, in the manifest:
 index = "https://example/grail-index.git"
 ```
 
+## A package without unsafe code
+
+A package can promise that it contains no unsafe code:
+
+```toml
+[package]
+name = "parser"
+version = "1.0.0"
+unsafe = "forbid"
+```
+
+Every build then refuses each `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign
+function declaration and foreign link request in the package's sources and tests. Each site is its
+own error, so you see all of them at once:
+
+```
+error[E6134]: an `unsafe` block in package `parser`, which forbids unsafe code
+  --> src/main.grl:13:10
+   |
+13 |     x := unsafe { raw() };
+   |          ^^^^^^
+```
+
+The promise covers this package only. Its dependencies keep their own policies. A forbidding
+package can call a dependency that wraps C code behind a safe API, and a reviewer can see where
+the unsafe code is: every module's interface records its package's policy and its unsafe sites.
+
 ## What the compiler sees
 
 The package manager's whole contribution to a build is the module list. For each package the

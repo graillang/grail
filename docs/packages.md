@@ -23,6 +23,7 @@ name = "demo"                 # required; [a-z][a-z0-9_-]{0,63}
 version = "0.1.0"             # required; semver
 grl-version = ">=0.1, <0.2"   # optional; the compilers this package supports
 entry = "src/main.grl"        # optional; the default is src/main.grl
+unsafe = "forbid"             # optional; "allow" (the default) or "forbid": see Unsafe code
 description = "..."           # optional metadata (also license, repository)
 
 [dependencies]
@@ -62,6 +63,36 @@ Keys are module names; values are lists of member names. Without a table there a
 external grants. A listed name still has to be public. Import through a direct dependency,
 not a dependency of a dependency. `pub use` can forward an accessible public item without
 copying it. Changing the export table requires updating the lock.
+
+### Unsafe code
+
+`unsafe = "forbid"` declares that the package contains no unsafe code, and every build enforces it.
+The package's `src/` files and its `tests/` files may not contain:
+
+- an `unsafe { ... }` block;
+- an `unsafe fn` declaration, including in an `impl` or an interface;
+- an `unsafe struct` or `unsafe enum` capability claim;
+- a foreign function declaration (`extern "C" fn f(...);` with no body);
+- a foreign link request (`extern "C" lib "m";`).
+
+Each site is a separate error (E6134), so one check lists them all. An `extern "C" fn` with a body
+is Grail code that C can call, so it is allowed. Naming an `unsafe` callable type is also allowed;
+calling it needs an `unsafe` block, which is a site.
+
+Dependencies keep their own policy. A forbidding package can use a dependency that allows unsafe
+code through the dependency's safe API. That dependency's interfaces show its own policy.
+
+The setting is read on every build, so changing it needs no `grail update`. Module interfaces record
+it with the module's unsafe surface, which `grail iface dump` prints as `unsafe` lines: the policy,
+then one line per site with its kind and the function or item that contains it. The lines carry no
+positions, so moving code doesn't change them. Edit receipts (docs/design/edit-receipts.md) show
+those lines in their `contract` comparison.
+
+```
+unsafe policy allow
+unsafe extern abs
+unsafe block magnitude
+```
 
 ### Version requirements
 

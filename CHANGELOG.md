@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Unsafe policy:** `[package] unsafe = "forbid"` makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign function declaration and foreign link request in the package's sources and tests a separate error (E6134). Dependencies keep their own policy. Module interfaces record the policy and each unsafe site, which `grail iface dump` and edit receipts show. [Details](docs/packages.md#unsafe-code).
+
 - **Faster release builds:** a byte store whose index is proved carries the same aliasing tags as the accessors, and drop helpers and runtime functions are called with the words they take instead of six. `bench/sieve.grl` now runs as many instructions as its C twin (−18.5%), iterator chains −12%, the hash map −9%. [Numbers](docs/design/performance-1.0.md).
 
 - **Checking interpreter: NaN bits.** `grail run --check` now leaves NaN results as x86 does: a NaN operand comes back quieted with its sign and payload, and an invalid operation (0/0, the square root of a negative number) gives the default NaN with the sign bit set, so `to_bits()` of an arithmetic NaN prints what native and release builds print. Found by the differential lane.

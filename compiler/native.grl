@@ -798,6 +798,17 @@ struct C {
     mod_crates: ModCrate[],
     package_root: u8[],
     package_grants: u8[][],
+    // The unsafe sites of the files this run read (unsafe_sites_scan), for the policy and interfaces.
+    usite_file: u64[],
+    usite_pos: u64[],
+    usite_kind: u64[],
+    usite_module: u8[][],
+    usite_name: u8[][],
+    diag_keep_going: u64,
+    // `--iface-roundtrip`: the unsafe records read back, by module, which the rewrite writes again.
+    iface_rt: u64,
+    urt_module: u8[][],
+    urt_body: u8[][],
     fields: Field[],
     // The file whose tokens and text are in `toks`/`src` (index + 1; 0 for none), and the files
     // loaded before it (see load_file).
@@ -11215,6 +11226,9 @@ fn fail<a, b>(c: &a mut C, msg: &b [u8]) {
         }
     }
     if !fresh {
+        if c.diag_keep_going != 0 {
+            return;
+        }
         // Already reported by an earlier run: print nothing, count nothing, and still skip the
         // body, so this run goes on to the next error.
         next_error(&mut c, "");
@@ -11330,6 +11344,10 @@ fn fail<a, b>(c: &a mut C, msg: &b [u8]) {
         diag_record(&mut c, path, here, token_width, code, msg, &shown, &helps);
     } else {
         host::print(c.out);
+    }
+    // A scan that reports several sites at once draws each and stops the run itself.
+    if c.diag_keep_going != 0 {
+        return;
     }
     next_error(&mut c, key);
     // A rejected program is an ordinary failure (status 1), not a crash of the compiler.
@@ -21308,6 +21326,9 @@ fn package_granted<a, b, d, e>(c: &a C, owner: &b [u8], role: &d [u8], target: &
 // is present on two compatibility lines; the file's instance is the longest matching `dir` row.
 fn file_owner<a>(c: &a mut C, file: u64) -> u8[] {
     path := input_path(&c, file);
+    return path_owner(&c, path);
+}
+fn path_owner<a, b>(c: &a C, path: &b [u8]) -> u8[] {
     mut best := 0;
     mut owner := u8[];
     for g in c.package_grants.len() {
@@ -21341,6 +21362,168 @@ fn map_module<a, b>(c: &a mut C, name: &b [u8]) -> u8[] {
         }
     }
     return copy_bytes(name);
+}
+// ---- the package unsafe policy (docs/packages.md, "Unsafe code") ----
+// The sites `unsafe = "forbid"` refuses and interfaces record. A site is found in the tokens, before
+// any declaration is checked, so every one is reported, in source order, whatever else is wrong.
+const USITE_BLOCK: u64 = 1;
+const USITE_FN: u64 = 2;
+const USITE_CLAIM: u64 = 3;
+const USITE_EXTERN: u64 = 4;
+const USITE_LINK: u64 = 5;
+const USITE_MODULE: u64 = 6;
+fn usite_word(kind: u64) -> string {
+    if kind == USITE_BLOCK {
+        return "block";
+    }
+    if kind == USITE_FN {
+        return "fn";
+    }
+    if kind == USITE_CLAIM {
+        return "claim";
+    }
+    if kind == USITE_EXTERN {
+        return "extern";
+    }
+    if kind == USITE_LINK {
+        return "link";
+    }
+    return "module";
+}
+fn usite_what(kind: u64) -> string {
+    if kind == USITE_BLOCK {
+        return "an `unsafe` block";
+    }
+    if kind == USITE_FN {
+        return "an `unsafe fn`";
+    }
+    if kind == USITE_CLAIM {
+        return "an `unsafe` capability claim";
+    }
+    if kind == USITE_EXTERN {
+        return "a foreign function declaration";
+    }
+    if kind == USITE_LINK {
+        return "a foreign link request";
+    }
+    return "an `unsafe module`";
+}
+// 1 allow, 2 forbid, 0 when the path belongs to no package of this build.
+fn unsafe_policy_of<a, b>(c: &a C, path: &b [u8]) -> u64 {
+    owner := path_owner(&c, path);
+    if owner.len() == 0 {
+        return 0;
+    }
+    if package_granted(&c, owner, ":unsafe:", "forbid") {
+        return 2;
+    }
+    return 1;
+}
+fn is_tok<a, b>(c: &a mut C, i: u64, text: &b [u8]) -> bool {
+    return (i < c.toks.len()) && (kind_at(&mut c, i) == 1) && is_at(&mut c, i, text);
+}
+// The current file's sites: kind, token and the function or item each is in.
+fn unsafe_sites_scan<a>(c: &a mut C) {
+    mut names := u8[][];
+    names.push(u8[]);
+    mut pending := u8[];
+    mut i := 0;
+    n := c.toks.len();
+    while i < n {
+        k := kind_at(&mut c, i);
+        if k == 123 {
+            if pending.len() != 0 {
+                names.push(pending.replace(u8[]));
+            } else {
+                top := names[names.len() - 1].copy();
+                names.push(top);
+            }
+        } else if k == 125 {
+            if names.len() > 1 {
+                names.pop() ?? panic("names is not empty");
+            }
+        } else if k == 59 {
+            pending = u8[];
+        } else if (k == 1) && is_at(&mut c, i, "fn") && (i + 1 < n) && (kind_at(&mut c, i + 1) == 1) {
+            pending = tok_text(&mut c, i + 1);
+        }
+        mut site := 0;
+        mut name := names[names.len() - 1].copy();
+        mut skip := false;
+        if is_tok(&mut c, i, "unsafe") && !((i > 0) && (kind_at(&mut c, i - 1) == 46)) {
+            if (i + 1 < n) && (kind_at(&mut c, i + 1) == 123) {
+                site = USITE_BLOCK;
+            } else if is_tok(&mut c, i + 1, "fn") && (i + 2 < n) && (kind_at(&mut c, i + 2) == 1) {
+                site = USITE_FN;
+                name = tok_text(&mut c, i + 2);
+            } else if is_tok(&mut c, i + 1, "struct") || is_tok(&mut c, i + 1, "enum") {
+                site = USITE_CLAIM;
+                name = tok_text(&mut c, i + 2);
+            } else if is_tok(&mut c, i + 1, "module") {
+                site = USITE_MODULE;
+                name = tok_text(&mut c, i + 2);
+            }
+        } else if is_tok(&mut c, i, "extern") && (i + 1 < n) && (kind_at(&mut c, i + 1) == 3) {
+            mut j := i + 2;
+            mut lib := u8[];
+            while (j < n) && (kind_at(&mut c, j) != 59) && !is_tok(&mut c, j, "fn") {
+                if (kind_at(&mut c, j) == 3) && (lib.len() == 0) {
+                    lib = tok_text(&mut c, j);
+                }
+                j += 1;
+            }
+            if (j < n) && (kind_at(&mut c, j) == 59) {
+                site = USITE_LINK;
+                name = lib;
+            } else if (j + 1 < n) && (extern_has_body(&mut c, j) == 0) {
+                site = USITE_EXTERN;
+                name = tok_text(&mut c, j + 1);
+            } else {
+                skip = true;
+            }
+        }
+        if (site != 0) && !skip {
+            c.usite_file.push(c.file);
+            c.usite_pos.push(i);
+            c.usite_kind.push(site);
+            c.usite_module.push(module_copy(&mut c));
+            c.usite_name.push(name);
+        }
+        i += 1;
+    }
+    return;
+}
+// Every site of the current file whose package forbids unsafe code, one diagnostic each.
+fn unsafe_policy_check<a>(c: &a mut C) {
+    if c.package_root.len() == 0 {
+        return;
+    }
+    path := input_path(&c, c.file);
+    if unsafe_policy_of(&c, path) != 2 {
+        return;
+    }
+    owner := path_owner(&c, path);
+    mut count := 0;
+    for s in c.usite_file.len() {
+        if c.usite_file[s] != c.file {
+            continue;
+        }
+        c.pos = c.usite_pos[s];
+        mut msg := copy_bytes(usite_what(c.usite_kind[s]));
+        push_bytes(&mut msg, " in package `");
+        push_bytes(&mut msg, owner);
+        push_bytes(&mut msg, "`, which forbids unsafe code");
+        diag_help(&mut c, "the package's grail.toml sets `unsafe = \"forbid\"`: remove it, or move it to a dependency that allows unsafe code");
+        c.diag_keep_going = 1;
+        fail(&mut c, msg);
+        c.diag_keep_going = 0;
+        count += 1;
+    }
+    if count != 0 {
+        error_summary(c.reported.len(), (c.diag_json.len() != 0).u64());
+        host::exit(1);
+    }
+    return;
 }
 fn check_package_path<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) {
     if (c.package_root.len() == 0) || (c.vis_off != 0) || same(c.module, module) {
@@ -27913,6 +28096,15 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         mod_crates: vec_borrow(&s.mod_crates),
         package_root: s.package_root.copy(),
         package_grants: vec_borrow(&s.package_grants),
+        usite_file: u64[],
+        usite_pos: u64[],
+        usite_kind: u64[],
+        usite_module: u8[][],
+        usite_name: u8[][],
+        diag_keep_going: 0,
+        iface_rt: 0,
+        urt_module: u8[][],
+        urt_body: u8[][],
         fields: par_clone_fields(&s.fields),
         file_loaded: 0,
         file_cache_index: vec_borrow(&s.file_cache_index),
@@ -80372,6 +80564,9 @@ const IFACE_TAG_INLINE: u64 = 21;
 // build inlines across modules. Like the facts, it is not surface: it changes with bodies.
 const IFACE_TAG_SIGS: u64 = 22;
 const IFACE_TAG_REEXPORT: u64 = 24;
+// A user module's unsafe surface (unsafe_sites_scan): its package's policy, then each site's kind and
+// the function or item it is in, without positions, so moving code does not move the interface.
+const IFACE_TAG_UNSAFE: u64 = 25;
 
 // The ABI this compiler builds objects for, as the one line every interface carries: the `dyn`
 // layout (docs/design/fat-dyn.md) - a `&dyn I` is an 8-byte pointer to a 16-byte, 8-aligned
@@ -80614,6 +80809,9 @@ fn iface_tag_name(tag: u64) -> string {
     if tag == IFACE_TAG_REEXPORT {
         return "reexport";
     }
+    if tag == IFACE_TAG_UNSAFE {
+        return "unsafe";
+    }
     return "unknown";
 }
 fn iface_known_tag(tag: u64) -> bool {
@@ -80622,7 +80820,7 @@ fn iface_known_tag(tag: u64) -> bool {
         || (tag == IFACE_TAG_FN) || (tag == IFACE_TAG_INHERENT) || (tag == IFACE_TAG_IFACE)
         || (tag == IFACE_TAG_IMPL) || (tag == IFACE_TAG_ENV) || (tag == IFACE_TAG_INHERENT_TYPE)
         || (tag == IFACE_TAG_STATIC) || (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_INLINE)
-        || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_REEXPORT);
+        || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_REEXPORT) || (tag == IFACE_TAG_UNSAFE);
 }
 // Where a refusal happened, so no diagnostic says only "malformed".
 fn iface_where<a>(p: &a IR) -> u8[] {
@@ -82570,6 +82768,32 @@ fn iface_module_bytes<a, b, d>(c: &a mut C, m: &b [u8], path: &d [u8], in_std: u
             iface_wrec(&mut out, IFACE_TAG_LINK, body);
         }
     }
+    if c.iface_rt != 0 {
+        // A rewrite of a file read back writes its unsafe record as it was read.
+        for k in c.urt_module.len() {
+            if same(c.urt_module[k], m) {
+                iface_wrec(&mut out, IFACE_TAG_UNSAFE, c.urt_body[k]);
+            }
+        }
+    } else if (in_std == 0) && (unsafe_flag == 0) {
+        policy := unsafe_policy_of(&c, path);
+        mut sites := u64[];
+        for k in c.usite_kind.len() {
+            if same(c.usite_module[k], m) {
+                sites.push(k);
+            }
+        }
+        if (policy != 0) || (sites.len() != 0) {
+            mut body := u8[];
+            iface_w1(&mut body, policy);
+            iface_wv(&mut body, sites.len());
+            for k in sites.len() {
+                iface_w1(&mut body, c.usite_kind[sites[k]]);
+                iface_ws(&mut body, c.usite_name[sites[k]]);
+            }
+            iface_wrec(&mut out, IFACE_TAG_UNSAFE, body);
+        }
+    }
     for i in items.len() {
         if items[i].parent != 0 {
             continue;
@@ -84382,6 +84606,38 @@ fn iface_walk<a>(c: &a mut C, p: &a mut IR, home: &a [u8], source_index: u64, ra
             if p.phase == 1 {
                 add_reexport(&mut c, home, rname, tmod, tname, rpub);
             }
+        } else if tag == IFACE_TAG_UNSAFE {
+            policy := iface_r1(&mut p);
+            count := iface_rv(&mut p);
+            mut again := u8[];
+            iface_w1(&mut again, policy);
+            iface_wv(&mut again, count);
+            if (p.phase == 0) && (policy != 0) {
+                iface_rt_indent(&mut p, "");
+                push_bytes(&mut p.rtext, "unsafe policy ");
+                if policy == 2 {
+                    push_bytes(&mut p.rtext, "forbid");
+                } else {
+                    push_bytes(&mut p.rtext, "allow");
+                }
+            }
+            for k in count {
+                kind := iface_r1(&mut p);
+                name := iface_rs(&mut p);
+                iface_w1(&mut again, kind);
+                iface_ws(&mut again, name);
+                if p.phase == 0 {
+                    iface_rt_indent(&mut p, "");
+                    push_bytes(&mut p.rtext, "unsafe ");
+                    push_bytes(&mut p.rtext, usite_word(kind));
+                    p.rtext.push(32);
+                    push_bytes(&mut p.rtext, name);
+                }
+            }
+            if (c.iface_rt != 0) && (p.phase == 1) {
+                c.urt_module.push(copy_bytes(home));
+                c.urt_body.push(again);
+            }
         }
         iface_rend(&mut p, start);
         p.stop = saved;
@@ -84754,6 +85010,7 @@ fn iface_dump<a>(c: &a mut C, path: &a [u8]) {
 // interfaces beside it, which are registered (name phase only) first: a declaration it names belongs
 // to another module and is spelled by name in the file.
 fn iface_roundtrip<a>(c: &a mut C, path: &a [u8]) {
+    c.iface_rt = 1;
     mut bytes := u8[];
     if host::exists(path) != 0 {
         bytes = host::read_file(path);
@@ -86400,6 +86657,15 @@ pub fn main() -> u64 {
         mod_crates: ModCrate[],
         package_root: u8[],
         package_grants: u8[][],
+        usite_file: u64[],
+        usite_pos: u64[],
+        usite_kind: u64[],
+        usite_module: u8[][],
+        usite_name: u8[][],
+        diag_keep_going: 0,
+        iface_rt: 0,
+        urt_module: u8[][],
+        urt_body: u8[][],
         fields: Field[],
         file_loaded: 0,
         file_cache_index: u64[],
@@ -87606,6 +87872,10 @@ pub fn main() -> u64 {
             load_file(&mut c, i);
             c.file = i;
             toplevel(&mut c, pass + 1);
+            if pass == 0 {
+                unsafe_sites_scan(&mut c);
+                unsafe_policy_check(&mut c);
+            }
             if (pass == 0) || (pass == 1) {
                 constants_deferred(&mut c);
             }
