@@ -539,6 +539,12 @@ The caller must discharge the original safety obligation even through a renamed 
 `grail iface dump` shows `unsafe fn`, and source verification checks that bit. Regenerate older
 interfaces; format 17 cannot distinguish unsafe functions from safe ones.
 
+Format 20 writes an `interface` record's methods in declaration order. A reader rebuilds the
+method list in file order, and that list, followed by the supers' methods, is the vtable's slot
+order. Every module must agree with the declaring module. Formats up to 19 sorted the methods by
+name, so an importer and the declaring module could choose different slots for the same call
+(`tools/vtable-order-test.mjs`, gate S23).
+
 A function's **parameter names and defaults** are one sparse field after its `where` rows:
 `count, { index, name, default }*`, one row per parameter that has either, so a parameter list with
 neither costs one byte. A name is what a named argument at a call site fills in, and what a proof

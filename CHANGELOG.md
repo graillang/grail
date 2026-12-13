@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fix (wrong method through `dyn`):** Calling an interface method through `&dyn` could run a different method when the interface was declared in one module and implemented or called in another, and its methods were not declared in alphabetical order. This affected per-module, cached and `--release` builds since 0.5; `--whole-program` was correct. Interfaces now carry methods in declaration order, the vtable slot order. Regenerate `.iface` files (format 20). A boxed `dyn` built by native per-module code now links when another module implements the method.
+
 - **Text indexing:** Text has no integer subscript; read a byte with `s.bytes()[i]`. `s[a..b]` on an owned `string` is now a `&str`, like on `&str`, and stops the program if either end splits a character; byte ranges are `s.bytes()[a..b]`. [Details](book/chapters/bytes-and-text.md).
 
 - **UTF-8 text:** Source files must be valid UTF-8, including comments and byte-string literals (escapes can still spell any byte), and decoded text literals are checked again (E6106). `utf8::Utf8String` storage is private (E6131), and its ASCII case methods leave non-ASCII characters byte-for-byte unchanged.

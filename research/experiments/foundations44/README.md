@@ -2,7 +2,7 @@
 
 A zero-compatibility review of Grail 0.6.0's language and compiler design, in three waves plus a
 check of the Blood languages. **Start with [synthesis/README.md](synthesis/README.md)**: it has
-the consolidated defect ledger (115 entries, 47 blocking 0.6.1), the minimal semantic core every
+the consolidated defect ledger (116 entries, 48 blocking 0.6.1), the minimal semantic core every
 decision reduces to, and the work plan; [the plan](../../../docs/design/foundations-plan.md) is the
 readable summary. This file is the wave-1 record and summaries of waves 2 and 3.
 
@@ -192,7 +192,7 @@ source is published; its five Linux tool binaries dynamically link glibc.
 
 The synthesis (§6) replaces the earlier list:
 
-1. **0.6.1, containment.** Fix the 47 blocking rows of 115 (A1-A3 and A10 among them), or refuse
+1. **0.6.1, containment.** Fix the 48 blocking rows of 116 (A1-A3 and A10 among them), or refuse
    the unsafe path with a clear diagnostic where a full fix needs new contracts. Gate on uncached, fresh and
    warm checks agreeing.
 2. **0.7, contracts.** Specify the control-flow graph with normal, error and trap exits, places,

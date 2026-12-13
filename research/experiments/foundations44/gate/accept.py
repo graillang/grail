@@ -650,6 +650,33 @@ def S22(c):
         c.check(arms, src, error, control=error != "S22")
 
 
+def S23(c):
+    # Interface methods out of alphabetical order, with a default method first, declared and
+    # called in `lib` and implemented in the entry (and the shape reversed): the vtable's slots
+    # must be the declaration order in every module, in every build shape.
+    lib = (
+        "module lib;\npub interface Io {\n fn zz(&self)->u64 { return 100 + self.base(); }\n"
+        " fn base(&self)->u64;\n fn c(&self)->u64;\n}\n"
+        "pub fn call_all(io:&dyn Io)->u64 { return io.zz()*10000 + io.base()*100 + io.c(); }\n"
+    )
+    impl = "impl lib::Io for M { fn base(&self)->u64 { return 1; } fn c(&self)->u64 { return 2; } }\n"
+    shapes = {
+        "call in lib": "use lib;\nstruct M { v: u64 }\n" + impl + "fn main(){ m := M{v:0}; println(lib::call_all(&m)); }\n",
+        "call in entry": "use lib;\nstruct M { v: u64 }\n" + impl
+        + "fn main(){ m := M{v:0}; t: &dyn lib::Io = &m; println(t.zz()*10000 + t.base()*100 + t.c()); }\n",
+    }
+    c.put("lib.grl", lib)
+    for shape, entry in shapes.items():
+        for flags in [(), ("--cache",), ("--release",), ("--whole-program",)]:
+            c.put("main.grl", entry)
+            (c.d / "bin").unlink(missing_ok=True)
+            p = c.call("build", *flags, "main.grl", "lib.grl", "-o", "bin")
+            if p.rc:
+                c.want(f"{shape} {flags} builds", False, p, flags == ("--whole-program",))
+                continue
+            c.output(f"{shape} {flags}", "1010102", control=flags == ("--whole-program",))
+
+
 def M01(c):
     c.put("dep.grl", "module dep;\n@move pub struct Key {n:u64=5}\npub fn make()->Key {Key{}}")
     for val, err in [
@@ -1264,15 +1291,15 @@ def main():
         if isinstance(node, ast.FunctionDef) and re.fullmatch(r"[A-Z]\d\d", node.name)
     )
     if (
-        len(blockers) != 47
-        or len(set(blockers)) != 47
+        len(blockers) != 48
+        or len(set(blockers)) != 48
         or "T00" in blockers
         or definitions != Counter(ids)
         or not all(callable(globals().get(k)) for k in ids)
     ):
-        sys.exit("expected exactly one gate per distinct blocker (47) plus T00")
+        sys.exit("expected exactly one gate per distinct blocker (48) plus T00")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("ids", metavar="ID", nargs="*", help="default: all 48 checks")
+    parser.add_argument("ids", metavar="ID", nargs="*", help="default: all 49 checks")
     parser.add_argument("-v", "--verbose", action="store_true", help="show all mismatches")
     args = parser.parse_args()
     selected = args.ids or ids

@@ -22,8 +22,8 @@ long filename support. A missing tool, timeout, signal instead of a diagnostic, 
 or failed control is **not** a pass.
 
 The runner checks the [live ledger](../synthesis/README.md) for coverage: the original 46
-blockers, S22 (added in `4750abe6`), and T00 (scheduler audit, **not** an observed race). The
-driver requires exactly 47 distinct blocking rows, no ledger T00 and one top-level check
+blockers, S22 (added in `4750abe6`), S23 (vtable slot order) and T00 (scheduler audit, **not** an observed race). The
+driver requires exactly 48 distinct blocking rows, no ledger T00 and one top-level check
 function per ID including T00. One line per ID, plus first mismatches (`-v` for all); exit zero
 only when every selected ID and its controls pass. Only an unfiltered run counts for release.
 Controls include both valid neighbors and established negative checks, not just successful
