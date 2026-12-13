@@ -185,6 +185,24 @@ over NaN, infinities, signed zeros and subnormals, `sqrt`, `is_finite` and every
 edges, and agrees between the development, `--lto=off` and ThinLTO builds. What is left in the profile
 is Mothership's own code (`mixer`, `silent`, `lookup`).
 
+### One failure block per function in release builds
+
+Every check the LLVM lifter keeps ends in its own block, `store` of the check's site, a six-word
+`call @rt_trap` or `@rt_fail`, `unreachable`, and LLVM's inliner charges each such call in full:
+`hashmap::locate`, a tight probe loop with four checks, cost 385 against the threshold of 225, 180
+of it in its failure blocks, so it stayed a call from `get`, `insert`, `remove` and `contains`. The
+lifter now joins a function's failures to the same runtime callee (`merge_failures`): each failing
+block branches to one block that takes the site and the arguments as phis, stores the site and calls
+once. The report is unchanged, since the site word names the check that failed
+(`merged-failure-paths-report-their-own-check`). `locate` falls to 320, still not inlined, but
+`bench/hashmap.grl` runs 505.7 M → 480.0 M instructions (−5%) from the smaller failure paths in its
+loops; the other `bench/` programs are within ±0.1%.
+
+Two experiments that did not pay are recorded so they are not repeated: rewriting `hashmap`'s
+probe loops to carry no distance counter (`for dist in n`, the distance recomputed in `place`)
+changed nothing measurable, since LLVM already removes those checks in release builds; and
+declaring the failure calls `noreturn cold` leaves the inliner's cost exactly as it was.
+
 ### What checked arithmetic costs in release builds (backlog 6)
 
 `--overflow=wrap` no longer exists, so the unchecked baseline is a measurement-only compiler (not

@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Release builds:** a function's check failures share one failure block per runtime callee, so small functions with several checks cost the inliner less (`bench/hashmap.grl` −5% instructions). Failure reports still name the check that failed. [Numbers](docs/design/performance-1.0.md).
+
 - **Faster warm checks:** after a private edit in a 25-module program, `grail check` does about half the work it did before, and a cold check about 16% less. Templates that pass their type parameters to other templates are now cached like other template checks. Adding a private function no longer re-checks every function in its module. Cache keys are hashed with the store's fast hash. `tools/warm-check-perf.mjs` gates these costs by instruction count. [Measurements](docs/design/edit-receipts.md#measured-warm-checks-after-a-private-edit).
 
 - **Closures over `&mut` bindings:** a closure that captures an exclusive reference which is used again later (`s` in `t := find(&|x| seen(s, x)); s.c = t;`) reborrows it for the closure's life, shared when it only reads. Before, the reference moved in and the binding lost its write authority. A reference the function never uses again still moves in.

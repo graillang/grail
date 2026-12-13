@@ -9664,6 +9664,7 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
     if l.term == 0 {
         emit(&mut l, "unreachable", &u8[][]);
     }
+    l.body = merge_failures(l.body);
     // Splice only the register/XMM/flag allocas actually needed (plus any late byval buffers)
     // directly after `entry:\n`, so both regular functions and typed siblings get them.
     if (l.r_alloca != 0) || (l.x_alloca != 0) || (l.f_alloca != 0) || (l.entryextra.len() != 0) {
@@ -9708,6 +9709,253 @@ fn lower_function<a, b, c>(l: &a mut L, lines: &b u8[][], f: &b Func, facts: &c 
     return;
 }
 
+// The check failures of one function, joined: each failure block ends `store ptr @site, ...; call
+// @rt_trap(..) or @rt_fail(..); unreachable`, and LLVM's inliner charges every one of them as a call
+// (about 36 each), so a small function with a few checks looked too costly to inline (hashmap's
+// `locate`: 385 against a threshold of 225, of which 180 were its failure calls). With two or more
+// to the same callee, each block branches instead to one block per callee that takes the site and the
+// arguments as phis, stores the site and calls once. The site word still names the failing check
+// (rt_fail_where reads it), so the report is unchanged.
+fn merge_failures<a>(body: &a [u8]) -> u8[] {
+    lines := split_lines(body);
+    n := lines.len();
+    callees := u8[][copy("rt_trap"), copy("rt_fail")];
+    // Per candidate: its callee, the lines of its store, call and unreachable, the block's label, the
+    // site, the arguments and the call's debug suffix.
+    mut c_callee := u64[];
+    mut c_store := u64[];
+    mut c_call := u64[];
+    mut c_label := u8[][];
+    mut c_site := u8[][];
+    mut c_args := u8[][][];
+    mut c_dbg := u8[][];
+    rt_word := ", ptr getelementptr (i8, ptr @\"rt_state\", i64 3440), align 8";
+    for i in n {
+        line := &lines[i];
+        if !starts(line, "store ptr @\"grail.site.") || !has(line, rt_word) {
+            continue;
+        }
+        mut j := i + 1;
+        while (j < n) && starts(lines[j], "%") && has(lines[j], " = load ") {
+            j += 1;
+        }
+        if j + 1 >= n {
+            continue;
+        }
+        mut call := copy(lines[j]);
+        if starts(call, "%") {
+            mut eqat := 0;
+            while (eqat + 2 < call.len()) && !occurs_at(call, eqat, " = ") {
+                eqat += 1;
+            }
+            call = sub(call, eqat + 3, call.len());
+        }
+        mut which := 2;
+        for k in 2 {
+            mut head := copy("call {i64, i64} @\"");
+            put(&mut head, callees[k]);
+            put(&mut head, "\"(");
+            if starts(call, head) {
+                which = k;
+            }
+        }
+        if (which == 2) || !starts(lines[j + 1], "unreachable") {
+            continue;
+        }
+        mut lp := 0;
+        while (lp < call.len()) && (call[lp] != 40) {
+            lp += 1;
+        }
+        mut rp := lp;
+        while (rp < call.len()) && (call[rp] != 41) {
+            rp += 1;
+        }
+        if rp >= call.len() {
+            continue;
+        }
+        inner := sub(call, lp + 1, rp);
+        if has(inner, "(") {
+            continue;
+        }
+        mut args := u8[][];
+        mut ok := true;
+        mut st := 0;
+        for q in inner.len() + 1 {
+            if (q == inner.len()) || ((inner[q] == 44) && (q + 1 < inner.len()) && (inner[q + 1] == 32)) {
+                a := sub(inner, st, q);
+                if !starts(a, "i64 ") {
+                    ok = false;
+                }
+                args.push(sub(a, 4, a.len()));
+                st = q + 2;
+            }
+        }
+        // The block: the nearest label above, with no terminator between it and the store.
+        mut label := u8[];
+        mut p := i;
+        while 0 < p {
+            p -= 1;
+            l := &lines[p];
+            if ends(l, ":") {
+                label = sub(l, 0, l.len() - 1);
+                break;
+            }
+            if starts(l, "br ") || starts(l, "ret") || starts(l, "unreachable") || starts(l, "switch ") {
+                break;
+            }
+        }
+        if !ok || (label.len() == 0) {
+            continue;
+        }
+        sl := &lines[i];
+        mut siteend := 9;
+        while (siteend < sl.len()) && !occurs_at(sl, siteend, rt_word) {
+            siteend += 1;
+        }
+        mut dbg := u8[];
+        mut d := rp;
+        while (d + 6 < call.len()) && !occurs_at(call, d, ", !dbg") {
+            d += 1;
+        }
+        if d + 6 < call.len() {
+            dbg = sub(call, d, call.len());
+        }
+        c_callee.push(which);
+        c_store.push(i);
+        c_call.push(j);
+        c_label.push(label);
+        c_site.push(sub(sl, 10, siteend));
+        c_args.push(args);
+        c_dbg.push(dbg);
+    }
+    // A callee with two or more failures, all with the same number of arguments, is merged.
+    mut merge := u64[0, 0];
+    for k in 2 {
+        mut count := 0;
+        mut words := 99;
+        mut same := true;
+        for x in c_callee.len() {
+            if c_callee[x] == k {
+                count += 1;
+                if words == 99 {
+                    words = c_args[x].len();
+                } else if words != c_args[x].len() {
+                    same = false;
+                }
+            }
+        }
+        if (2 <= count) && same {
+            merge[k] = 1;
+        }
+    }
+    if (merge[0] == 0) && (merge[1] == 0) {
+        return copy(body);
+    }
+    mut drop := u64[0; n];
+    mut jump := u64[0; n];
+    for x in c_callee.len() {
+        if merge[c_callee[x]] != 0 {
+            drop[c_store[x]] = 1;
+            drop[c_call[x]] = 1;
+            jump[c_call[x] + 1] = c_callee[x] + 1;
+        }
+    }
+    mut out := u8[];
+    for i in n {
+        if drop[i] != 0 {
+            continue;
+        }
+        if jump[i] != 0 {
+            put(&mut out, "br label %gf.");
+            put(&mut out, callees[jump[i] - 1]);
+            l := &lines[i];
+            if l.len() > 11 {
+                put(&mut out, sub(l, 11, l.len()));
+            }
+            out.push(10);
+            continue;
+        }
+        put(&mut out, lines[i]);
+        out.push(10);
+    }
+    for k in 2 {
+        if merge[k] == 0 {
+            continue;
+        }
+        mut first := c_callee.len();
+        for x in c_callee.len() {
+            if (c_callee[x] == k) && (first == c_callee.len()) {
+                first = x;
+            }
+        }
+        name := callees[k].copy();
+        put(&mut out, "gf.");
+        put(&mut out, name);
+        put(&mut out, ":\n%gf.");
+        put(&mut out, name);
+        put(&mut out, ".s = phi ptr ");
+        mut sep := false;
+        for x in c_callee.len() {
+            if c_callee[x] == k {
+                if sep {
+                    put(&mut out, ", ");
+                }
+                sep = true;
+                put(&mut out, "[ ");
+                put(&mut out, c_site[x]);
+                put(&mut out, ", %");
+                put(&mut out, c_label[x]);
+                put(&mut out, " ]");
+            }
+        }
+        out.push(10);
+        for w in c_args[first].len() {
+            put(&mut out, "%gf.");
+            put(&mut out, name);
+            put(&mut out, ".");
+            num(&mut out, w);
+            put(&mut out, " = phi i64 ");
+            mut sep2 := false;
+            for x in c_callee.len() {
+                if c_callee[x] == k {
+                    if sep2 {
+                        put(&mut out, ", ");
+                    }
+                    sep2 = true;
+                    put(&mut out, "[ ");
+                    put(&mut out, c_args[x][w]);
+                    put(&mut out, ", %");
+                    put(&mut out, c_label[x]);
+                    put(&mut out, " ]");
+                }
+            }
+            out.push(10);
+        }
+        put(&mut out, "store ptr %gf.");
+        put(&mut out, name);
+        put(&mut out, ".s");
+        put(&mut out, rt_word);
+        put(&mut out, c_dbg[first]);
+        put(&mut out, "\ncall {i64, i64} @\"");
+        put(&mut out, name);
+        put(&mut out, "\"(");
+        for w in c_args[first].len() {
+            if w != 0 {
+                put(&mut out, ", ");
+            }
+            put(&mut out, "i64 %gf.");
+            put(&mut out, name);
+            put(&mut out, ".");
+            num(&mut out, w);
+        }
+        put(&mut out, ")");
+        put(&mut out, c_dbg[first]);
+        put(&mut out, "\nunreachable");
+        put(&mut out, c_dbg[first]);
+        out.push(10);
+    }
+    out
+}
 fn assume_operand<a>(l: &a mut L, val: u64, mode: u64, signed: u64, width: u64, inregs: u64) -> u8[] {
     if mode == 1 {
         mut lit := u8[];
