@@ -77,9 +77,11 @@ are one ill-formed sequence, or `error_len` is 0 when the input stops partway th
 
 Methods that change text return a new value and leave the original alone. The ones that cut it -
 `trim`, `split`, `lines`, `split_whitespace` - copy nothing: they return views of the text (Rust's
-`&str` pieces), so `fields[1]` is the bytes after the `=` where they already are. The text has to
-outlive the views and cannot change while one is live; `split_owned` (or `piece.copy()`) is the
-copying form for a piece that must outlive it. `part[..1]` is the first byte as text, and like Rust's it stops the program if that byte begins a longer character.
+`&str` pieces), so `fields[1]` is the text after the `=` where it already is. On a `&str` or
+`string` the pieces are `&str` and `find`/`join` take and give text; on bytes they are `&[u8]`. The
+text has to outlive the views and cannot change while one is live; `split_owned` (or
+`piece.to_string()`) is the copying form for a piece that must outlive it. A `&str` passes wherever
+a `&[u8]` is taken (text is always valid bytes); bytes become text only through a check. `part[..1]` is the first byte as text, and like Rust's it stops the program if that byte begins a longer character.
 
 A loop over the pieces borrows them, whether it is `for part in name.split(' ')` or a loop over a
 bound `&parts`. `parse_f64` reads a decimal number correctly rounded, as Rust's and Go's parsers do,

@@ -422,7 +422,9 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   `{}`. Bytes never go into text under a plain `{}`: write `{b:?}` (escaped), `{b:x}` (hex) or
   `{b.to_text_lossy()}`. `u8[]` targets and `println` to stdout take raw bytes.
 - **Live.** `s += t` appends text to an owned `string` (the same as `s.append(t)`).
-- **Pending (numbers, text).** Library functions that take text as `&[u8]` move to `&str`.
+- **Live.** Library functions take `&str` where the data is text (split/find/join on text, JSON
+  keys, environment variable names) and `&[u8]` where it is bytes or an OS path; a `&str` passes
+  for a `&[u8]` parameter, never the reverse.
 
 ## Patterns
 
