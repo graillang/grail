@@ -11,7 +11,7 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `cd229db2` (2026-12-13). The library (`lib/`), `examples/` and the book are
+Checked against main `35a734cc` (2026-12-13). The library (`lib/`), `examples/` and the book are
 being moved to this guide module by module. The modules the compiler itself links (`lib/core`,
 `lib/iter`, `lib/bytes`, `lib/xxhash`) are compiled by the bootstrap seed, so they adopt a new rule
 only after the next reseed.
@@ -363,7 +363,8 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   needs the same audit comment.
 - **Live.** Every direct foreign call is `unsafe`. **Pending (ffi):** calls through C function
   pointers too.
-- **Pending (checker).** Unchecked operations need an `unsafe` block even inside an `unsafe fn`.
+- **Live.** Unchecked operations need an `unsafe` block even inside an `unsafe fn`: the declaration
+  only obliges callers.
 - **Live.** A pointer keeps the provenance of the reference it came from. An address becomes a
   pointer only through `from_exposed<T>(addr)` after `p.expose()`, or `p.with_addr(addr)`, which
   keeps `p`'s provenance. `p.*`, `p.read()` and `p.write(v)` need natural alignment; say
@@ -501,8 +502,6 @@ match self {
 | Rule | Stream | Ledger / plan |
 |---|---|---|
 | Non-escaping callbacks, explicit boxing | places | [closures](design/foundations-plan.md#closures) |
-| `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
-| Guards don't count toward exhaustiveness | checker | S22 |
 | Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
 | Generated, checked C bindings and contract wrappers | ffi | B01-B09, [C](design/foundations-plan.md#c-and-other-foreign-code) |
 | Implementation ownership by package | modules | [modules](design/foundations-plan.md#modules-and-packages) |
