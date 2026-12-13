@@ -416,7 +416,7 @@ impl<s> Threads<s> {
                     (me + 80).mut_ptr<U>().slot_write(r);
                 }
             });
-            why := host::thread_start(rec);
+            why := host::thread_start_scoped(rec);
             if why != 0 {
                 // Nothing to borrow-check about a thread that did not start: report it as a failure.
                 task_fail("thread::scope could not start a thread");
@@ -435,16 +435,17 @@ pub fn scope<s, R: Owned>(body: FnMut<s>((&mut Threads<s>)) -> R) -> R {
     r := run(&mut t);
     // Every thread ends before this returns; the first untaken failure is raised after the last.
     mut first := 0;
-    for i in t.records.len() {
-        rec := t.records[i];
+    while let Some(rec) = t.records.pop() {
         unsafe {
             kind := host::thread_wait(rec);
+            host::thread_retire(rec);
             if (kind != 0) && !taken(rec) {
-                if first == 0 {
-                    first = rec;
-                } else {
-                    host::thread_forget_failure(rec);
+                // Reverse traversal: retain the earliest spawn's failure.
+                if first != 0 {
+                    host::thread_forget_failure(first);
+                    host::thread_release(first);
                 }
+                first = rec;
             }
             if rec != first {
                 host::thread_release(rec);

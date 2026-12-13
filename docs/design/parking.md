@@ -72,8 +72,8 @@ the poison when its callback returns.
 
 `rt_held_settle` never allocates and never parks: it unlinks, flags, and releases, and a release
 takes the queue lock (bounded spin) and wakes a waiter. It is therefore safe from a stack that is
-about to park; the scheduler's job-failure drain (F1) calls it first. Until F1 lands a job's failure
-is fatal, so `mutex-job-fails-holding-lock-poisons` is pending on it.
+about to park. A failure first drains scoped threads, task scopes and outstanding job forks.
+Only then may `rt_held_settle` expose the borrowed data to recovery or the stack be discarded.
 
 `rt_holds_any()` answers whether the current execution holds any lock; the scheduler's help decision
 asks it (an execution that holds a lock parks instead of helping).

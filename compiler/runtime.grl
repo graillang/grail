@@ -630,7 +630,84 @@ fn rt_contain_text(t: u64, kind: u64, msg: u64, site: u64) -> u64 {
     raw_store(t + 192, msg);
     return rt_contain_tail(t);
 }
+// An execution owns a LIFO of active borrowers. Word 64 belongs to the
+// execution (a dedicated thread, runner or task), never to the worker. Only
+// the execution mutates it. A tagged record is a borrowing OS thread; an
+// untagged one a task scope. A fatal main-thread failure has no containment.
+fn rt_borrow_owner() -> u64 {
+    t := rt_current();
+    if t != 0 {
+        return t;
+    }
+    return f_host_thread_self();
+}
+fn rt_borrow_push(node: u64) -> u64 {
+    owner := rt_borrow_owner();
+    if owner == 0 {
+        return 0;
+    }
+    previous := raw_load(owner + 64);
+    raw_store(owner + 64, node);
+    return previous;
+}
+fn rt_borrow_pop(node: u64, previous: u64) -> u64 {
+    owner := rt_borrow_owner();
+    if owner != 0 {
+        // Usually LIFO. An inner callback may also launch a thread
+        // through an outer ledger: skip that still-live registration.
+        mut slot := owner + 64;
+        while raw_load(slot) != node {
+            active := raw_load(slot);
+            if active == 0 {
+                rt_abort();
+            }
+            if (active & 1) != 0 {
+                slot = active - 1 + 56;
+            } else {
+                slot = active + 40;
+            }
+        }
+        raw_store(slot, previous);
+    }
+    return 0;
+}
+// No user code or unwinding here. A trap leaks owned frame contents but can
+// never release a loan early. In particular, a child's cancellation request
+// is not evidence of completion. The failure's stack is still live and may
+// park; do not set completed (144) until after this drain.
+fn rt_borrow_drain(owner: u64) -> u64 {
+    mut node := raw_load(owner + 64);
+    while node != 0 {
+        if (node & 1) != 0 {
+            rec := node - 1;
+            node = raw_load(rec + 56);
+            // On a worker, yield rather than pinning the only executor a
+            // child may need. Do not enter the allocating timed-wait path.
+            if rt_current() != 0 {
+                while raw_atomic_load(rec + 96) == 0 {
+                    rt_yield();
+                }
+            }
+            f_host_thread_release(rec);
+        } else {
+            scope := node;
+            node = raw_load(scope + 40);
+            rt_scope_wait(scope);
+            mut child := raw_load(scope + 24);
+            while child != 0 {
+                next := raw_load(child + 120);
+                rt_free(child);
+                child = next;
+            }
+            rt_scope_give(scope);
+            rt_free(scope);
+        }
+        raw_store(owner + 64, node);
+    }
+    return 0;
+}
 fn rt_contain_tail(t: u64) -> u64 {
+    rt_borrow_drain(t);
     rt_contained_note();
     raw_store(t + 144, 1);
     // What this stack held is released now, poisoned: no frame of it will run again (rt_held_settle).
@@ -5213,6 +5290,7 @@ fn rt_thread_main(record: u64) -> u64 {
 // them, so rt_contain_site, rt_task_message and rt_task_site serve both):
 //   0 saved stack pointer / fiber   8 stack base   16 stack bytes (in: the request, 0 = 8 MiB)
 //   24 OS thread handle (rt_thread_spawn)   40 closure code   48 closure box
+//   56 parent's previous borrower, 64 active borrowers of this execution
 //   80 result word (written by the library's wrapper, which knows its type)
 //   96 finished (futex word)
 //   104 ownership: 0 running and joinable, 1 detached, 2 finished, 3 result kept for a joiner
@@ -5237,6 +5315,20 @@ fn rt_uthread_drop_closure(rec: u64) -> u64 {
         raw_store(rec + 48, 0);
     }
     return 0;
+}
+// Register before launch. A refusal has already freed the record, so save
+// its predecessor locally as well. Normal scope exit retires records in LIFO.
+fn f_host_thread_start_scoped(rec: u64) -> u64 {
+    previous := rt_borrow_push(rec + 1);
+    raw_store(rec + 56, previous);
+    why := f_host_thread_start(rec);
+    if why != 0 {
+        rt_borrow_pop(rec + 1, previous);
+    }
+    return why;
+}
+fn f_host_thread_retire(rec: u64) -> u64 {
+    return rt_borrow_pop(rec + 1, raw_load(rec + 56));
 }
 fn f_host_thread_start(rec: u64) -> u64 {
     raw_store(rec + 24, rt_thread_spawn(rt_uthread_main, rec));
@@ -6784,7 +6876,7 @@ fn rt_spawn_enqueue(s: u64, t: u64) -> u64 {
 // Task words: 0 saved sp (Windows: the fiber handle), 8 stack base, 16 stack size,
 // 24 park state (0 running, 1 parking,
 // 2 parked, 3 wake pending), 32 the platform's wait key (Linux: the timerfd of a sleep; 0 when
-// none), 40 callback, 48 item, 56 context,
+// none), 40 callback, 48 item, 56 context, 64 active borrowers (rt_borrow_push),
 // 72 cancel flag address, 80 result, 88 joiner (0 none, 1 finished, else waiting task),
 // 96 finished (futex word for OS-thread joiners), 104 handle (0 live, 1 joined, 2 abandoned),
 // 112 result drop function, 120 scope link, 128 in cancellable wait, 136 yield request,
@@ -6973,7 +7065,6 @@ fn rt_worker_run(s: u64, w: u64, t: u64) -> u64 {
         runner := raw_load(t + 104) == 3;
         // Now off the task's stack: release it, then publish completion (the joiner may free t).
         rt_os_ctx_release(t);
-        raw_atomic_store(t + 96, 1);
         rt_task_published(t);
         if runner {
             if raw_load(w + 224) == t {
@@ -7017,7 +7108,6 @@ fn rt_worker_run_detached(t: u64) -> u64 {
     if raw_load(t + 144) {
         runner := raw_load(t + 104) == 3;
         rt_os_ctx_release(t);
-        raw_atomic_store(t + 96, 1);
         rt_task_published(t);
         if runner {
             rt_runner_free(t);
@@ -7791,14 +7881,13 @@ fn rt_job_failing() -> u64 {
 }
 // The stack `t` failed (kind, a, b; `site` a statement-table entry, or an owned text with bit 0
 // set; `msg` an owned text or 0). Nothing unwinds. In order, on this same stack:
-//   0. Locks: release and poison every lock this stack holds, before it waits for anything - a
-//      stolen child may be waiting for one of them (rt_held_settle; docs/design/parking.md).
+//   0. Drain scoped borrowers before publishing or releasing anything.
 //   1. Drain: every fork this stack has not joined is either taken back unrun (still pending) or
 //      waited for (running elsewhere: it may be borrowing these frames). Nothing else is run - no
 //      help, no claim of anything else - and the wait is not cancellable (rt_job_settle).
 //   2. Every job this stack was running gets the failure and is published as done; their forkers
 //      re-raise it at their joins (rt_job_reraise), and their own stacks then do the same.
-//   3. The stack is discarded: a runner ends; a task is contained as any failed task is.
+//   3. Release and poison held locks, then discard the stack.
 // A stack overflow does not come here: the drain needs stack, so it stays fatal.
 // A failure raised on this stack by the statement that is running: its site is found here (the walk
 // uses the record's scratch words, the last of which then says "no join site known yet").
@@ -7812,13 +7901,11 @@ fn rt_job_fail_here(t: u64, kind: u64, a: u64, b: u64, msg: u64) -> u64 {
 fn rt_job_fail(t: u64, kind: u64, a: u64, b: u64, site: u64, msg: u64) -> u64 {
     joined := raw_load(t + 232);
     raw_store(t + 232, 0);
-    // 0. Locks first (rt_held_settle takes the record's waiter block; a site that is an owned text
-    // names no statement, so the poison records none).
+    rt_borrow_drain(t);
     mut poison_site := site;
     if (poison_site & 1) == 1 {
         poison_site = 0;
     }
-    rt_held_settle(t + 240, poison_site);
     // The failure record is not a heap allocation: a failure may be raised where the allocator lock
     // is held, and inside `@no_alloc` code, so nothing on this path touches the allocator. It comes
     // from the jobs block's free list (rt_job_failure_record), and word 40 counts the jobs it is
@@ -7893,6 +7980,7 @@ fn rt_job_fail(t: u64, kind: u64, a: u64, b: u64, site: u64, msg: u64) -> u64 {
         }
     }
     raw_store(t + 152, 0);
+    rt_held_settle(t + 240, poison_site);
     if users == 0 {
         rt_job_failure_release(f);
     }
@@ -8397,9 +8485,10 @@ fn rt_yield() -> u64 {
 }
 // ---- structured task scopes ----
 // Scope words: 0 self (a scope reference points here), 8 cancel flag, 16 context, 24 tasks,
-// 32 1 while the scope holds the external slot (rt_scope_take).
+// 32 1 while the scope holds the external slot (rt_scope_take), 40 previous borrower.
 fn rt_scope_begin(context: u64) -> u64 {
-    s := rt_alloc(40);
+    s := rt_alloc(48);
+    raw_store(s + 40, rt_borrow_push(s));
     raw_store(s, s);
     raw_store(s + 16, context);
     return s;
@@ -8468,15 +8557,21 @@ fn rt_task_spawn(s: u64, f: u64, item: u64, dropper: u64) -> u64 {
 // that nobody slept in. 1 marks the word taken: whoever comes after the publish finds the task done.
 fn rt_task_published(t: u64) -> u64 {
     joiner := raw_atomic_swap(t + 88, 1);
-    if joiner == 2 {
-        rt_syscall_low(202, t + 96, 129, 2147483647);
-    } else if 1 < joiner {
-        rt_wake(joiner);
+    // A registered joiner may be woken by something else. Publish the final
+    // state only AFTER dispatch: no wake may target an already freed waiter.
+    if joiner != 0 {
+        raw_atomic_store(t + 96, 2);
+        if joiner == 2 {
+            rt_syscall_low(202, t + 96, 129, 2147483647);
+        } else if 2 < joiner {
+            rt_wake(joiner);
+        }
     }
+    raw_atomic_store(t + 96, 1);
     return 0;
 }
 fn rt_task_wait(t: u64) -> u64 {
-    if raw_atomic_load(t + 96) {
+    if raw_atomic_load(t + 96) == 1 {
         return 0;
     }
     me := rt_current();
@@ -8486,24 +8581,22 @@ fn rt_task_wait(t: u64) -> u64 {
                 rt_suspend(me);
             }
         }
-        while raw_atomic_load(t + 96) == 0 {
+        while raw_atomic_load(t + 96) != 1 {
             rt_yield();
         }
         return 0;
     }
     // A thread that runs no task: register as the futex waiter (rt_task_published), then sleep on
-    // word 96. The publisher swaps word 88 after it stores 96, so either it sees the 2 and wakes, or
-    // this compare-and-swap sees its 1 and the task is done.
+    // word 96. If the publisher already swapped 88, wait for its final store without parking.
     seen := raw_atomic_cas(t + 88, 0, 2);
     if (seen == 0) || (seen == 2) {
         while raw_atomic_load(t + 96) == 0 {
             rt_syscall_low(202, t + 96, 128, 0);
         }
-        return 0;
     }
     // A task joins it too (one handle, so only a scope's exit can meet a join here): that joiner gets
     // the wake, and this thread looks without sleeping.
-    while raw_atomic_load(t + 96) == 0 {
+    while raw_atomic_load(t + 96) != 1 {
         rt_syscall_low(24, 0, 0, 0);
     }
     return 0;
@@ -8637,9 +8730,8 @@ fn rt_reactor_fence() -> u64 {
     }
     return 0;
 }
-fn rt_scope_end(s: u64) -> u64 {
-    mut t := raw_load(s + 24);
-    mut first := t;
+fn rt_scope_wait(s: u64) -> u64 {
+    mut first := raw_load(s + 24);
     while first != 0 {
         rt_task_wait(first);
         first = raw_load(first + 120);
@@ -8647,8 +8739,16 @@ fn rt_scope_end(s: u64) -> u64 {
     if raw_load(s + 24) != 0 {
         rt_reactor_fence();
     }
+    return 0;
+}
+fn rt_scope_end(s: u64) -> u64 {
+    rt_scope_wait(s);
+    // All loans have ended. Pop before dropping results or re-raising: a
+    // failure there must not traverse the records already retired here.
+    rt_borrow_pop(s, raw_load(s + 40));
+    rt_scope_give(s);
+    mut t := raw_load(s + 24);
     while t != 0 {
-        rt_task_wait(t);
         state := raw_load(t + 104);
         if state == 0 {
             rt_abort();
@@ -8672,7 +8772,6 @@ fn rt_scope_end(s: u64) -> u64 {
         rt_free(t);
         t = next;
     }
-    rt_scope_give(s);
     rt_free(s);
     return 0;
 }

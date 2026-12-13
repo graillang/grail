@@ -252,6 +252,10 @@ an outcome you never looked at is the failure path no one chose, the compiler re
 scope - the siblings keep running and their joins return their values, and cancellation is still
 something a program asks for with `scope.cancel()` rather than a side effect of a failure.
 
+Before discarding a failed stack, the runtime waits for every child that could still borrow
+its frames, including scoped OS threads. Only then does it release and poison the locks the
+stack held. A borrower that never finishes can therefore delay recovery indefinitely.
+
 **Containment is not cleanup.** For expected failures, return a typed error: a normal return
 runs cleanup. If you need to recover from a worker trap, keep resources that must be released in
 the joining scope. The [file cleanup example](../../examples/task_cleanup.grl) lends the worker a

@@ -10,6 +10,8 @@
 
 - **C records:** `@c struct` fields may declare defaults (`reserved: u32 = 0`) for `..` construction. The C layout is unchanged.
 
+- Containment waits for scoped threads, tasks and pool forks before releasing the failed stack or poisoning its locks.
+
 - `@no_suspend` checks for suspension through calls and imports. Thread-affine handles must not be live across a possible suspension (E6139). Regenerate interfaces for the new effect summary.
 
 - Deleted `CancelToken`, `scope.token()` and third-argument injection. Children observe their scope with `task::cancelled()` or `task::check()`.

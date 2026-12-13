@@ -54,7 +54,6 @@ DIAG = {
     "T00": "E6137: GRAIL_TASKS=thread is unsupported; use the green scheduler",
     "S14": "E6138: CancelToken requires a scope-bound lifetime",
     "S13": "E6139: thread-affine value may be live across suspension",
-    "S09": "E6140: borrowing thread scope has no guaranteed failure drain",
     "V05": "E6141: cancellable read cannot distinguish cancellation from EOF",
     "B01": "E6142: indirect C call requires an unsafe block",
     "B02": "E6143: unverified C record passing mode",
@@ -428,7 +427,21 @@ def threads(c, *names):
 
 
 def S09(c):
-    threads(c, "!freed", "!poison", "scope", "conflict", "detach")
+    threads(c, "scope", "conflict", "detach")
+    f = fixture("concurrency")
+    # Make the child's write observable *at* recovery, not just after another
+    # sleep. Run both contained failure paths, with the borrower delayed.
+    freed = "use host; " + f.FREED.replace(
+        "return r.*;", "host::sleep_ms(10); println(r.*); return r.*;"
+    )
+    poison = "use host; " + f.POISON.replace(
+        "p[0] = 1;", "host::sleep_ms(10); p[0] = 1;"
+    ).replace("p[0] = n;", "assert(p[0] == 1); p[0] = n;")
+    for flags in PROFILES:
+        c.build(freed, flags)
+        c.output(f"before stack release {flags}", "0 13")
+        c.build(poison, flags)
+        c.output(f"before poison recovery {flags}", "13 2", GRAIL_WORKERS="1")
 
 
 def S10(c):
