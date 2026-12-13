@@ -131,8 +131,10 @@ required, with a message that says why, rather than being silently made exclusiv
 writes nothing is `Fn` and is accepted where `FnMut` is expected, because a call that takes the
 closure exclusively is a stricter promise than the shared call an `Fn` makes.
 
-`FnMut` is written in a type position the same way as `Fn`. A function that has to call the
-caller's closure exclusively takes `&mut FnMut(...)` and calls it through that reference:
+`FnMut` is written in a type position the same way as `Fn`. A parameter holds its callback for the
+call, so a function that takes `f: FnMut(u64) -> u64` (or `F: FnMut(u64) -> u64`) calls `f(x)`
+directly; a local binding that holds an `FnMut` closure is declared `mut`. A function that calls a
+closure the caller keeps takes `&mut FnMut(...)` and calls it through that reference:
 
 ```grl
 fn apply_once<a>(step: &a mut FnMut(u64) -> u64, start: u64) -> u64 {
@@ -302,9 +304,6 @@ a bound on a type parameter (`R: Send + Owned`): the type holds no borrow.
 
 These are refusals with a diagnostic, not silent behaviour:
 
-- A function parameter is not mutable storage, so a `FnMut` value taken *by value* cannot be called
-  in the callee directly. Move it into a mutable binding first (`mut call := f;`, as the stdlib does)
-  or take `&mut FnMut(...)` (shown above).
 - Handing a captured `&mut` to another function, or iterating a captured view mutably, is only
   accepted inside a `FnMut` closure; the forms the compiler recognises as writes are the ones
   listed above.

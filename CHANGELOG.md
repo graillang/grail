@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Closures:** A callback parameter is called directly, an `FnMut` one too (`fn apply(f: FnMut(u64) -> u64, x: u64) -> u64 { f(x) }`): the `mut call := f;` rebinding is no longer needed. A local binding holding an `FnMut` closure still needs `mut`.
+
 - **Closures:** `FnOnce`. A closure whose body gives away a value it holds (`[move job] || job`) is `FnOnce`: a call hands it its environment, drops what it left, and uses the closure up. `FnOnce(T) -> R` parameters and `F: FnOnce() -> R` bounds accept any closure. A record field or generic argument typed `Fn` now refuses a closure that writes its captures (it used to be accepted and abort at its call). [Book](book/chapters/closures.md#calling-once-fnonce).
 
 - **Static string literals (V12):** a text literal is a `&'static str` everywhere, so binding one or calling a method on it no longer allocates. It is copied into an owned `string` only where the declared type is `string` (annotation, parameter, return, collection element, or an option or error union of `string`). Code that appended to a bound literal writes `mut s := "x".to_string()`, and a `&str` passed to a `&[u8]` parameter writes `.bytes()`. [Details](book/chapters/bytes-and-text.md).
