@@ -116,7 +116,8 @@ fn forward(flag: u64) -> ParseError!bool | u64 {
 ```
 
 Matching selects members by their types, not by declaration names. Name the payload in a member
-pattern (`data: u8[]`) or match the bare type. There are no tuple patterns.
+pattern (`data: u8[]`) or match the bare type. A tuple payload is taken apart by names: `if let Some((a, b)) = pair { .. }`, as in
+`for (a, b) in pairs`.
 Generic calls and constructors infer a type parameter when exactly one unbound union member fits;
 they reject the call if the choice is ambiguous or the inferred union would contain the same
 member twice.
