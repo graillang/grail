@@ -250,13 +250,13 @@ pub fn derive_modules<a>(text: &a [u8]) -> u8[][] {
                     j += 1;
                 }
                 word := text[start..j];
-                mut module := "";
-                if word == "Eq" { module = "ops"; }
-                if word == "Ord" { module = "order"; }
-                if word == "Hash" { module = "hash"; }
-                if word == "Clone" { module = "clone"; }
-                if word == "Debug" { module = "debug"; }
-                if word == "Default" { module = "default"; }
+                mut module := b"";
+                if word == "Eq" { module = b"ops"; }
+                if word == "Ord" { module = b"order"; }
+                if word == "Hash" { module = b"hash"; }
+                if word == "Clone" { module = b"clone"; }
+                if word == "Debug" { module = b"debug"; }
+                if word == "Default" { module = b"default"; }
                 if module.len() != 0 {
                     mut seen := false;
                     for k in out.len() {
@@ -387,18 +387,8 @@ pub fn calls_any<a, b>(text: &a [u8], names: &b [string]) -> bool {
             if (j > i + 1) && (k < n) && (text[k] == 40) {
                 word := text[i + 1..j];
                 for m in names.len() {
-                    name := names[m][..];
-                    if name.len() == word.len() {
-                        mut same := true;
-                        for q in name.len() {
-                            if name[q] != word[q] {
-                                same = false;
-                                break;
-                            }
-                        }
-                        if same {
-                            return true;
-                        }
+                    if names[m] == word {
+                        return true;
                     }
                 }
             }
@@ -668,9 +658,66 @@ pub fn fstring_quote<a>(text: &a [u8], i: u64) -> bool {
 // literal, 996 an unclosed string, 995 a string holding a raw control byte, 994 a block comment
 // (`/* ... */`, which nests) that is not closed before the end of the file. Nothing in here aborts
 // on user input - an assert on source text is a compiler bug, not a refusal (docs/diagnostics.md).
+// The offset of the first byte that does not start a well-formed UTF-8 sequence, or the length.
+fn utf8_bad_at<a>(s: &a [u8]) -> u64 {
+    n := s.len();
+    mut i := 0;
+    while i < n {
+        b := s[i].u64();
+        if b < 128 {
+            i += 1;
+            continue;
+        }
+        mut count := 0;
+        if (193 < b) && (b < 224) {
+            count = 2;
+        } else if (223 < b) && (b < 240) {
+            count = 3;
+        } else if (239 < b) && (b < 245) {
+            count = 4;
+        }
+        if (count == 0) || (n < i + count) {
+            return i;
+        }
+        second := s[i + 1].u64();
+        if (second < 128) || (191 < second) {
+            return i;
+        }
+        if ((b == 224) && (second < 160)) || ((b == 237) && (159 < second)) || ((b == 240) && (second < 144)) || ((b == 244) && (143 < second)) {
+            return i;
+        }
+        for k in count - 2 {
+            next := s[i + 2 + k].u64();
+            if (next < 128) || (191 < next) {
+                return i;
+            }
+        }
+        i += count;
+    }
+    return n;
+}
 pub fn tokenize<a>(source: &a [u8]) -> Token[] {
     mut tokens := Token[];
     size := source.len();
+    // Source is UTF-8 even inside a comment, a byte literal or a format run: an escape spells a
+    // byte, and the decoded text is checked where it is decoded. A malformed file is one token
+    // (kind 992) at its first bad byte, which the compiler reports.
+    bad := utf8_bad_at(source);
+    if bad < size {
+        mut row := 1;
+        mut column := 1;
+        for j in bad {
+            if source[j] == 10 {
+                row += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        tokens.push(Token { kind: 992, start: bad, end: bad + 1, line: row, col: column });
+        tokens.push(Token { kind: 0, start: size, end: size, line: row, col: column });
+        return tokens;
+    }
     mut i := 0;
     // The line and column of byte `at`, carried forward to each token's start.
     mut at := 0;

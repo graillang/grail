@@ -14807,6 +14807,11 @@ fn load_file<a>(c: &a mut C, index: u64) {
             snapshot_embed(&mut c, rel);
             c.file = saved_file;
         }
+        if k == 992 {
+            c.file = index;
+            c.pos = i;
+            fail(&mut c, "source is not valid UTF-8");
+        }
         if k == 997 {
             // `&'static T` / `&&'static T`: the one tick-written lifetime (parse_reference).
             mut prev := 0;
@@ -34859,7 +34864,7 @@ fn in_std_dir<a>(path: &a [u8]) -> u64 {
             probe.push(path[i]);
         }
     }
-    name := "core.grl";
+    name := b"core.grl";
     for i in name.len() {
         probe.push(name[i]);
     }
@@ -44476,6 +44481,10 @@ fn check_field_access<a, b>(c: &a mut C, d: u64, k: u64, at: u64, what: &b [u8])
     if same(dmod, "bump") {
         fail_at(&mut c, at, "bump allocation metadata is private");
     }
+    if same(dmod, "utf8") && same(c.decls[d].name, "Utf8String") {
+        diag_help(&mut c, "build one with `utf8::from_bytes` or `from_text`, and read it with `as_bytes()`");
+        fail_at(&mut c, at, "validated UTF-8 storage is private");
+    }
     mut msg := copy_bytes("cannot ");
     push_bytes(&mut msg, what);
     if level == 2 {
@@ -44509,6 +44518,10 @@ fn init_fill_access<a>(c: &a mut C, d: u64, k: u64, at: u64) {
     here := module_copy(&mut c);
     if (dmod.len() == 0) || same(dmod, here) || ((level == 2) && same_crate(&c, here, dmod)) {
         return;
+    }
+    if same(dmod, "utf8") && same(c.decls[d].name, "Utf8String") {
+        diag_help(&mut c, "build one with `utf8::from_bytes`, `from_text` or `Utf8String::empty()`");
+        fail_at(&mut c, at, "validated UTF-8 storage is private");
     }
     mut msg := copy_bytes("use a constructor for `");
     push_bytes(&mut msg, dmod);
@@ -50076,6 +50089,9 @@ fn decode_span<a, b>(c: &a mut C, text: &b [u8], from: u64, to: u64, is_bytes: b
             fail(&mut c, "unknown escape in string literal");
         }
         i = i + 1;
+    }
+    if !is_bytes && !utf8_well_formed(&out) {
+        fail(&mut c, "invalid UTF-8 in decoded text");
     }
     return out;
 }
@@ -64747,6 +64763,12 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
             push_bytes(&mut msg, "` cannot be indexed: `[]` takes a byte sequence, a vector or a view");
             fail(&mut c, msg);
         }
+        // A position in text is ambiguous between a byte, a character and a grapheme, so text
+        // takes no integer subscript; a range of byte offsets (`s[a..b]`) is still a slice.
+        if ((k == 4) || is_str(&mut c, x.ty)) && element_index_ahead(&mut c) {
+            diag_help(&mut c, "read a byte with `s.bytes()[i]`, or iterate characters with `s.chars()`");
+            fail(&mut c, "text has no integer subscript");
+        }
     }
     if (access != 0) && (c.raw == 0) && element_index_ahead(&mut c) {
         // `&bytes[i]` / `&mut bytes[i]`: the plain address of the byte.
@@ -64879,10 +64901,11 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
         expect(&mut c, "]");
         mut args := two(slot, start);
         args.push(end);
-        // `s[a..b]` on a `&str` stays a `&str`, and traps when either end splits a character.
+        // `s[a..b]` on text (`&str` or `string`) is a `&str`, and traps when either end splits a
+        // character. A byte range is `s.bytes()[a..b]`.
         mut slicer := "rt_slice_into";
         mut rvty := vty;
-        if (c.raw == 0) && is_str(&mut c, x.ty) {
+        if (c.raw == 0) && (is_str(&mut c, x.ty) || (ty_kind(&mut c, x.ty) == 4)) {
             slicer = "rt_str_slice_into";
             rvty = str_type(&mut c, 0, u64[]);
         }
@@ -74330,7 +74353,7 @@ fn sha256<a>(data: &a [u8]) -> u8[] {
 }
 // Lowercase hexadecimal, two characters per byte.
 fn iface_hex<a>(bytes: &a [u8]) -> u8[] {
-    digits := "0123456789abcdef";
+    digits := b"0123456789abcdef";
     mut out := u8[];
     for i in bytes.len() {
         b := bytes[i].u64();

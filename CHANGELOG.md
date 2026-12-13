@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Text indexing:** Text has no integer subscript; read a byte with `s.bytes()[i]`. `s[a..b]` on an owned `string` is now a `&str`, like on `&str`, and stops the program if either end splits a character; byte ranges are `s.bytes()[a..b]`. [Details](book/chapters/bytes-and-text.md).
+
+- **UTF-8 text:** Source files must be valid UTF-8, including comments and byte-string literals (escapes can still spell any byte), and decoded text literals are checked again (E6106). `utf8::Utf8String` storage is private (E6131), and its ASCII case methods leave non-ASCII characters byte-for-byte unchanged.
+
 - **Float operations:** `x.mul_add(y, z)` rounds once on every target, `round_ties_even` rounds halves to even, and `math::dot_tree32` / `dot_tree32_fma` give a named, fixed 32-way reduction order. Arithmetic NaN payloads are unspecified; moving a float keeps every bit. `canonical_bits()` and `canonicalize_nan()` give one NaN pattern, and `@deterministic` code must use them instead of `to_bits`. [Details](book/chapters/numbers.md#floating-point).
 
 - **Toolchain pins:** an app records its Grail commit in `.grail-toolchain`. `bun tools/toolchain.mjs` (from any checkout) builds that commit's compiler once in a shared, locked `~/.cache/grail/toolchains/<sha>` worktree and prints `GRAIL_HOME` and `GRAIL_BIN`. [Pinning and bumping](docs/toolchains.md).

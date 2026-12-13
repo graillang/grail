@@ -16,9 +16,12 @@ instead. 0.7 makes every literal a static view. `b"hello"` is the same bytes as 
 `"hello".to_string()`, `string::new()`, or a format string `f"id={id}"`, which interpolates the
 expressions in braces (`{{` and `}}` are literal braces). Borrowing a `string` gives a `&str`, and
 `.bytes()` views either as `&[u8]`. A `string` is text, not a byte buffer: `mut s := "x".to_string()`
-makes the binding reassignable and appendable, not the bytes writable (`s[0] = 65` is refused, as in
-Rust). Copy it to edit bytes — `mut b: u8[] = s.copy()` — and write through the vector. `.text()` converts borrowed bytes into owned text.
+makes the binding reassignable and appendable, not the bytes writable, as in Rust. Copy it to edit bytes — `mut b: u8[] = s.copy()` — and write through the vector. `.text()` converts borrowed bytes into owned text.
 Text length is measured in **bytes**, not Unicode characters or grapheme clusters.
+Text has no integer subscript, because a position could mean a byte, a character or a grapheme:
+read a byte with `s.bytes()[i]` or walk characters with `s.chars()`. A range of byte offsets,
+`s[a..b]`, is a `&str`, and stops the program if either end falls inside a character; the bytes
+of a range are `s.bytes()[a..b]`.
 `greeting.append(text)` appends validated text; arbitrary byte sequences and text are deliberately
 different concepts.
 
@@ -69,7 +72,7 @@ Methods that change text return a new value and leave the original alone. The on
 `trim`, `split`, `lines`, `split_whitespace` - copy nothing: they return views of the text (Rust's
 `&str` pieces), so `fields[1]` is the bytes after the `=` where they already are. The text has to
 outlive the views and cannot change while one is live; `split_owned` (or `piece.copy()`) is the
-copying form for a piece that must outlive it. `part[..1]` is a view of the first byte.
+copying form for a piece that must outlive it. `part[..1]` is the first byte as text, and like Rust's it stops the program if that byte begins a longer character.
 
 A loop over the pieces borrows them, whether it is `for part in name.split(' ')` or a loop over a
 bound `&parts`. `parse_f64` reads a decimal number correctly rounded, as Rust's and Go's parsers do,
