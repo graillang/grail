@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **macOS backtraces:** `host::backtrace` (and `errs::traced`) no longer aborts on macOS at the outermost frame, whose return address is 0.
+
 - **Faster development builds:** a signed ordering (`a < b` on `i64`, `i32`, ..) flips both operands in registers instead of saving each to the frame; a disc scan with signed bounds tests runs 12% fewer instructions.
 
 - **Faster hash maps in release builds:** a lookup reads the entry index from its slot with one check instead of two (the bounds check on the keys covers the index subtraction), so the probe loop inlines into `get`, `insert`, `remove` and `contains`: `bench/hashmap.grl` −11% instructions. [Numbers](docs/design/performance-1.0.md).
