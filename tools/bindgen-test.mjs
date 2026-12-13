@@ -45,7 +45,6 @@ const generated = join(fixtureDirectory, 'fixture.grl');
 const built = bindgen(['tests/bindgen/fixture.h', '-o', generated, '-I', 'tests/bindgen']);
 ok(built.status === 0, `fixture.h did not import: ${built.stderr}${built.stdout}`);
 ok(/file-scope variable `fix_build_id`/.test(built.stdout), 'a file-scope variable must be reported as a note');
-ok(/function-like macro/.test(readFileSync(generated, 'utf8')) || true, 'generated header text');
 
 if (update) {
   writeFileSync(golden, readFileSync(generated));
@@ -94,6 +93,7 @@ if (existsSync(zlibHeader)) {
   const zlib = bindgen([zlibHeader, '-o', zlibBinding]);
   ok(zlib.status === 0, `zlib.h did not import: ${zlib.stderr}${zlib.stdout}`);
   const text = readFileSync(zlibBinding, 'utf8');
+  ok(text.includes('inflateBack(a0: CMutPtr, a1: cfn('), 'typed zlib callbacks');
   ok(/module zlib;/.test(text), 'the binding declares the module named by the output file');
   ok(/pub @c struct z_stream \{/.test(text), 'z_stream is a C-layout record');
   ok(/pub extern "C" fn crc32\(a0: u64, a1: CPtr, a2: u32\) -> u64;/.test(text), 'crc32 is typed as zlib declares it');
@@ -137,10 +137,44 @@ const strict = bindgen(['tests/bindgen/fixture.h', '-o', join(work, 'strict.grl'
 ok(strict.status === 1, '--strict must turn a skipped declaration into a refusal');
 ok(/not representable in Grail: file-scope variable/.test(`${strict.stdout}${strict.stderr}`), 'the strict refusal names the construct');
 
-// -M llp64 changes what `long` means, which is the one place a binding is target-specific.
-const llp = bindgen(['tests/bindgen/fixture.h', '-o', join(work, 'llp64.grl'), '-I', 'tests/bindgen', '-M', 'llp64']);
-ok(llp.status === 0, `-M llp64 failed: ${llp.stderr}`);
-ok(/pub extern "C" fn fix_mask\(a0: u32, a1: u32\) -> u32;/.test(readFileSync(join(work, 'llp64.grl'), 'utf8')),
-  '-M llp64 keeps a fixed-width u32 but shrinks long');
+// A data model switch does not change the target compiler. Require real target evidence.
+const llpPath = join(work, 'llp64.grl');
+const llpArgs = ['tests/bindgen/fixture.h', '-o', llpPath, '-I', 'tests/bindgen', '-M', 'llp64'];
+const llp = bindgen(llpArgs);
+ok(llp.status === 1 && !existsSync(llpPath), 'an LP64 compiler must reject an LLP64 claim');
+if (spawnSync('clang', ['--version']).status === 0) {
+  const wrapper = join(work, 'win64-cc');
+  writeFileSync(wrapper, '#!/bin/sh\nexec clang --target=x86_64-w64-windows-gnu "$@"\n', { mode: 0o755 });
+  const win = bindgen([...llpArgs, '--cc', wrapper]);
+  ok(win.status === 0, `target verification failed: ${win.stderr}${win.stdout}`);
+  ok(readFileSync(llpPath, 'utf8').includes('fn fix_mask(a0: u32, a1: u32) -> u32;'), 'fixed-width u32');
+}
+
+const api = join(work, 'api.h');
+const raw = join(work, 'api.grl');
+writeFileSync(api, `typedef struct { double d; int i; } R;
+R edit(R x);
+typedef int (*CB)(int);
+int apply(CB cb, int x);
+int inline_cb(int (*cb)(int));
+enum E { LOW, HIGH = 0xffffffffU };
+struct S { enum E e; int n; };
+`);
+const verified = bindgen([api, '-o', raw, '--strict']);
+ok(verified.status === 0, verified.stderr + verified.stdout);
+const text = readFileSync(raw, 'utf8');
+for (const needle of ['edit(a0: byval R) -> R;', 'apply(a0: cfn(i32) -> i32, a1: i32)',
+  'inline_cb(a0: cfn(i32) -> i32)', 'pub e: u32,', 'S_OFFSET_N: u64 = 4;']) {
+  ok(text.includes(needle), `missing ${needle}`);
+}
+for (const decl of ['int x(int) __attribute__((ms_abi));', 'typedef int (__attribute__((ms_abi)) *CB)(int);',
+  '__attribute__((unknown_abi)) int y(int);', 'union U { double d; }; union U f(void);', 'int unknown();']) {
+  writeFileSync(api, decl + '\n');
+  const refused = bindgen([api, '-o', raw]);
+  ok(refused.status === 1 && readFileSync(raw, 'utf8') === text, `must preserve old output for ${decl}`);
+}
+writeFileSync(api, 'int ok(int);\n');
+const failed = bindgen([api, '--print', '--cc', '/bin/false']);
+ok(failed.status === 1 && !failed.stdout.includes('pub extern'), 'no output if verification fails');
 
 console.log(`bindgen: ${checks} checks passed`);

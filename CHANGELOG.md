@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Bindgen:** verify generated layouts and prototypes with the target C compiler (`--cc`) before publishing. Pass records by value, preserve enum width and signedness, type callback parameters, and reject unsupported attributes.
+
 - **C function pointers:** calls through `cfn` require `unsafe` (E6142). Calling a Grail-defined C callback by name is safe.
 
 - **Native corpus:** count target exclusions only within their selected stripe and check that the merged totals partition the corpus.

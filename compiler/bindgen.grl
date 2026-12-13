@@ -315,6 +315,7 @@ struct Ctx {
     strict: u64,
     // diagnostics
     failed: u64,
+    proof: u8[],
     diag: u8[],
     notes: u8[],
     // preprocessor
@@ -344,7 +345,6 @@ struct Ctx {
     lenient: u64,
     macro_ok: u64,
     variadic: u64,
-    noproto: u64,
     libs: u8[][],
     fns: CFnDecl[],
     // the `module NAME;` the generated file declares
@@ -385,6 +385,7 @@ fn bg_new_ctx() -> Ctx {
         model: 0,
         strict: 0,
         failed: 0,
+        proof: u8[],
         diag: empty_diag,
         notes: empty_notes,
         files: u8[][],
@@ -409,7 +410,6 @@ fn bg_new_ctx() -> Ctx {
         lenient: 0,
         macro_ok: 0,
         variadic: 0,
-        noproto: 0,
         libs: u8[][],
         fns: CFnDecl[],
         module: u8[],
@@ -1218,7 +1218,7 @@ fn bg_expand_range<a>(c: &a mut Ctx, src: u64, dst: u64, from: u64, to: u64, dep
     while i < to {
         tok := bg_tok(&mut c, src, i);
         mut handled := 0;
-        if tok.kind == 0 {
+        if (tok.kind == 0) && !bg_eq(tok.text, "__attribute__") {
             m := bg_macro_index(&mut c, tok.text);
             if m >= 0 {
                 if c.macros[m.u64()].func == 0 {
@@ -2415,9 +2415,8 @@ fn bg_attr_word<a, b>(text: &a [u8], word: &b [u8]) -> bool {
     }
     return bg_eq(bg_lower(text), bg_lower(word));
 }
-// `__attribute__((...))`, `__declspec(...)`, `__asm__("...")`, nullability and restrict
-// qualifiers. `packed`/`aligned` change the layout and are refused; every other attribute is
-// ignored, because it does not change the bytes that cross the boundary.
+// Only qualifiers with no effect on the raw ABI can be skipped. A convention on a
+// typedef is just as significant as one on the outermost function declaration.
 fn bg_skip_attrs<a>(c: &a mut Ctx) {
     mut go := 1;
     while go != 0 {
@@ -2445,12 +2444,11 @@ fn bg_skip_attrs<a>(c: &a mut Ctx) {
             || bg_attr_word(text, "_Nonnull")
             || bg_attr_word(text, "_Nullable")
             || bg_attr_word(text, "_Nullable_result")
-            || bg_attr_word(text, "_Null_unspecified")
-            || bg_attr_word(text, "__malloc__")
-            || bg_attr_word(text, "__wur__")
-            || bg_attr_word(text, "__pure__")
-            || bg_attr_word(text, "__noreturn__")
-            || bg_attr_word(text, "__always_inline__") {
+            || bg_attr_word(text, "_Null_unspecified") {
+            is_attr = 1;
+        }
+        if bg_starts(text, "__stdcall") || bg_eq(text, "__fastcall") || bg_eq(text, "__vectorcall") || bg_eq(text, "__cdecl") {
+            has_body = 1;
             is_attr = 1;
         }
         if is_attr == 0 {
@@ -2458,6 +2456,16 @@ fn bg_skip_attrs<a>(c: &a mut Ctx) {
         }
         c.pos += 1;
         if has_body != 0 {
+            // These two exact attributes only constrain the C optimizer. Grail assumes
+            // neither purity nor divergence. Never skip an attribute list by its first word.
+            if bg_eq(text, "__attribute__") && p_is(&mut c, "(") && p_is_at(&mut c, c.pos + 1, "(")
+                && (p_is_at(&mut c, c.pos + 2, "__noreturn__") || p_is_at(&mut c, c.pos + 2, "__const__"))
+                && p_is_at(&mut c, c.pos + 3, ")") && p_is_at(&mut c, c.pos + 4, ")") {
+                c.pos += 5;
+                continue;
+            }
+            bg_put(&mut c.diag, "error[E6145]: unsupported C calling convention\n");
+            bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), bg_cat("unmodelled C attribute or symbol directive: ", text));
             if p_is(&mut c, "(") {
                 mut nest := 0;
                 mut stop := 0;
@@ -2570,13 +2578,17 @@ fn bg_new_rec<a, b>(c: &a mut Ctx, tag: &b [u8], unioned: u64) -> u64 {
     return c.recs.len() - 1;
 }
 fn bg_declarator<a>(c: &a mut Ctx, allow_abstract: u64) -> u64 {
-    mut stars := 0;
+    mut stars := u64[];
     mut go := 1;
     while go != 0 {
         bg_skip_ptr_quals(&mut c);
         if p_is(&mut c, "*") {
-            stars += 1;
             c.pos += 1;
+            mut qual := 0;
+            if p_is(&mut c, "const") || p_is(&mut c, "__const") || p_is(&mut c, "__const__") {
+                qual = 1;
+            }
+            stars.push(qual);
             bg_skip_ptr_quals(&mut c);
             continue;
         }
@@ -2584,15 +2596,15 @@ fn bg_declarator<a>(c: &a mut Ctx, allow_abstract: u64) -> u64 {
     }
     mut node := bg_direct(&mut c, allow_abstract);
     mut i := 0;
-    while i < stars {
-        node = bg_new_node(&mut c, 1, node, "", u64[], 0, 0);
+    while i < stars.len() {
+        node = bg_new_node(&mut c, 1, node, "", u64[], 0, stars[stars.len() - 1 - i]);
         i += 1;
     }
     return node;
 }
 fn bg_direct<a>(c: &a mut Ctx, allow_abstract: u64) -> u64 {
     mut node := 0;
-    if p_is(&mut c, "(") && (allow_abstract == 0) {
+    if p_is(&mut c, "(") && ((allow_abstract == 0) || p_is_at(&mut c, c.pos + 1, "*")) {
         c.pos += 1;
         node = bg_declarator(&mut c, 0);
         if p_is(&mut c, ")") {
@@ -2880,6 +2892,7 @@ fn bg_declspecs<a>(c: &a mut Ctx) -> u64 {
             signed = 0;
         }
         ty = bg_t_int(&mut c, bits, signed, 0, 0);
+        c.types[ty].count = nlong;
     }
     if kindword == 4 {
         ty = bg_t_float(&mut c, 32);
@@ -3028,7 +3041,7 @@ fn bg_enum_spec<a>(c: &a mut Ctx) -> u64 {
         bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "anonymous enum without a body");
     }
     mut bits := 32;
-    if (widest > 2147483647) || (widest_neg < -2147483648) {
+    if (widest > 4294967295) || (widest_neg < -2147483648) || ((widest_neg < 0) && (widest > 2147483647)) {
         bits = 64;
     }
     mut ti := (-1).i64();
@@ -3039,6 +3052,9 @@ fn bg_enum_spec<a>(c: &a mut Ctx) -> u64 {
         return c.tags[ti.u64()].ty;
     }
     ty := bg_t_enum(&mut c, bits);
+    if widest_neg == 0 {
+        c.types[ty].signed = 0;
+    }
     if tag.len() != 0 {
         c.tags.push(Tag { name: tag.copy(), kind: 1, ty: ty });
     }
@@ -3182,11 +3198,10 @@ fn bg_static_assert<a>(c: &a mut Ctx) {
 fn bg_params<a>(c: &a mut Ctx) -> u64[] {
     mut params := u64[];
     c.variadic = 0;
-    c.noproto = 0;
     c.pos += 1;
     if p_is(&mut c, ")") {
         c.pos += 1;
-        c.noproto = 1;
+        bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "C declaration without a prototype; write (void) for an empty parameter list");
         return params;
     }
     if p_is(&mut c, "void") && p_is_at(&mut c, c.pos + 1, ")") {
@@ -3253,7 +3268,9 @@ fn bg_apply<a>(c: &a mut Ctx, node: u64, base: u64) -> u64 {
         return base;
     }
     if kind == 1 {
-        return bg_apply(&mut c, inner, bg_t_ptr(&mut c, base));
+        pointer := bg_t_ptr(&mut c, base);
+        c.types[pointer].cconst = c.nodes[node].count;
+        return bg_apply(&mut c, inner, pointer);
     }
     if kind == 2 {
         params := c.nodes[node].params.copy();
@@ -3284,7 +3301,7 @@ fn bg_spell<a>(c: &a mut Ctx, ty: u64) -> u8[] {
     if kind == 0 {
         return "()".copy();
     }
-    if kind == 1 {
+    if kind == 1 || kind == 4 {
         bits := c.types[ty].bits;
         signed := c.types[ty].signed;
         if bits == 8 {
@@ -3325,14 +3342,11 @@ fn bg_spell<a>(c: &a mut Ctx, ty: u64) -> u8[] {
         }
         return bg_safe(c.recs[c.types[ty].rec].name);
     }
-    if kind == 4 {
-        if c.types[ty].bits == 64 {
-            return "i64".copy();
-        }
-        return "i32".copy();
-    }
     if kind == 5 {
         elem := c.types[ty].elem;
+        if c.types[elem].kind == 6 {
+            return bg_spell(&mut c, elem);
+        }
         if (c.types[elem].kind == 1) && (c.types[elem].ch != 0) && (c.types[elem].cconst != 0) {
             return "CStr".copy();
         }
@@ -3342,12 +3356,18 @@ fn bg_spell<a>(c: &a mut Ctx, ty: u64) -> u8[] {
         return "CMutPtr".copy();
     }
     if kind == 6 {
+        if c.types[ty].variadic != 0 {
+            bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "variadic C callback has no cfn spelling");
+        }
         mut out := "cfn(".copy();
         for i in c.types[ty].params.len() {
             if 0 < i {
                 out = bg_cat(out, ", ");
             }
             pty := c.types[ty].params[i];
+            if c.types[pty].kind == 3 {
+                out = bg_cat(out, "byval ");
+            }
             one := bg_spell(&mut c, pty);
             out = bg_cat(out, one);
         }
@@ -3361,12 +3381,10 @@ fn bg_spell<a>(c: &a mut Ctx, ty: u64) -> u8[] {
 // A record field: the same spellings, an inline array for a C array member, and a bare pointer for
 // a function-pointer member, which a Grail record field cannot hold as a `cfn`.
 fn bg_spell_field<a>(c: &a mut Ctx, ty: u64, count: u64) -> u8[] {
-    mut elem := ty;
-    // A record field cannot hold a `cfn`; the code address is the same word as a `CPtr`.
-    if c.types[ty].kind == 6 {
-        elem = bg_t_ptr(&mut c, ty);
+    mut inner := bg_spell(&mut c, ty);
+    if bg_starts(inner, "cfn(") {
+        inner = "CMutPtr".copy();
     }
-    inner := bg_spell(&mut c, elem);
     if count > 1 {
         mut out := bg_cat("[", bg_dec(count));
         out = bg_cat(out, "]");
@@ -3496,6 +3514,24 @@ fn bg_emit_records<a>(c: &a mut Ctx) {
     }
     return;
 }
+// The byte array standing in for a union has its alignment but not its ABI register
+// classification. Passing such a record, even indirectly nested, would be a guess.
+fn bg_passable<a>(c: &a mut Ctx, ty: u64) -> bool {
+    if c.types[ty].kind != 3 {
+        return true;
+    }
+    r := c.types[ty].rec;
+    if c.recs[r].complete == 0 || c.recs[r].unioned != 0 || c.recs[r].name.len() == 0 {
+        return false;
+    }
+    for j in c.recs[r].fields.len() {
+        field := c.recs[r].fields[j].ty;
+        if !bg_passable(&mut c, field) {
+            return false;
+        }
+    }
+    return true;
+}
 fn bg_emit_fn<a>(c: &a mut Ctx, index: u64) {
     ty := c.fns[index].ty;
     variadic := c.types[ty].variadic;
@@ -3512,6 +3548,9 @@ fn bg_emit_fn<a>(c: &a mut Ctx, index: u64) {
         bg_put(&mut c.out, bg_dec(i));
         bg_put(&mut c.out, ": ");
         one := c.types[ty].params[i];
+        if c.types[one].kind == 3 {
+            bg_put(&mut c.out, "byval ");
+        }
         pty := bg_spell(&mut c, one);
         bg_put(&mut c.out, pty);
     }
@@ -3618,10 +3657,6 @@ fn bg_parse_all<a>(c: &a mut Ctx) {
                     go = 0;
                     continue;
                 }
-                if c.types[ty].variadic == 0 && c.types[ty].params.len() == 0 && c.types[ty].ret != 0 {
-                    // `int f();` is a K&R declaration with no prototype: the parameter types are
-                    // unknown, and guessing them is the one thing an importer must not do.
-                }
                 if name.len() == 0 {
                     bg_refuse(&mut c, file, line, "function declaration without a name");
                 } else {
@@ -3713,7 +3748,7 @@ fn bg_emit_all<a, b>(c: &a mut Ctx, header: &b [u8]) {
     bg_put(&mut c.out, "// 64-bit LP64 host (-M llp64 for Win64), pointers are CPtr (const pointee) or\n");
     bg_put(&mut c.out, "// CMutPtr, `const char *` is CStr, a struct pointer is CPtr, and a function\n");
     bg_put(&mut c.out, "// pointer is cfn. A struct passed by pointer is a CPtr or the @c struct itself; a\n");
-    bg_put(&mut c.out, "// struct passed by value needs `byval` at the call site.\n");
+    bg_put(&mut c.out, "// struct passed by value has `byval` in its declaration.\n");
     bg_put(&mut c.out, "// Function-like macros and file-scope variables are not bindings (Grail has no\n");
     bg_put(&mut c.out, "// macros and no extern globals); run with --strict to refuse them instead.\n\n");
     for i in c.libs.len() {
@@ -3795,6 +3830,218 @@ fn bg_push_paths<a, b>(list: &a mut u8[][], text: &b [u8]) {
     list.push(text.copy());
     return;
 }
+// A binding is a claim about this C translation unit. Rebuild its expected types from the
+// parsed ABI model, never by copying the prototype or using typeof on the declaration as
+// the expected type. Typedefs keep nested pointers and callbacks unambiguous.
+fn bg_c_record<a>(c: &a mut Ctx, rec: u64) -> u8[] {
+    if c.recs[rec].tag.len() == 0 {
+        return c.recs[rec].name.copy();
+    }
+    if c.recs[rec].unioned != 0 {
+        return bg_cat("union ", c.recs[rec].tag);
+    }
+    return bg_cat("struct ", c.recs[rec].tag);
+}
+fn bg_c_type<a>(c: &a mut Ctx, ty: u64) -> u8[] {
+    kind := c.types[ty].kind;
+    if kind == 0 {
+        return "void".copy();
+    }
+    if kind == 2 {
+        if c.types[ty].bits == 32 {
+            return "float".copy();
+        }
+        return "double".copy();
+    }
+    if kind == 3 {
+        rec := c.types[ty].rec;
+        return bg_c_record(&mut c, rec);
+    }
+    if kind == 1 && c.types[ty].ch != 0 {
+        return "char".copy();
+    }
+    mut text := "unsigned ".copy();
+    if c.types[ty].signed != 0 {
+        text = "signed ".copy();
+    }
+    if c.types[ty].bits == 8 {
+        return bg_cat(text, "char");
+    }
+    if c.types[ty].bits == 16 {
+        return bg_cat(text, "short");
+    }
+    if kind == 1 && c.types[ty].count == 1 {
+        return bg_cat(text, "long");
+    }
+    if c.types[ty].bits == 32 {
+        return bg_cat(text, "int");
+    }
+    if c.model != 0 || c.types[ty].count == 2 {
+        return bg_cat(text, "long long");
+    }
+    return bg_cat(text, "long");
+}
+fn bg_proof_name(ty: u64) -> u8[] {
+    return bg_cat("__grail_type_", bg_dec(ty));
+}
+fn bg_proof_type<a, b>(c: &a mut Ctx, ty: u64, seen: &b mut u64[]) {
+    if seen[ty] != 0 {
+        return;
+    }
+    seen[ty] = 1;
+    kind := c.types[ty].kind;
+    mut text := "typedef ".copy();
+    if kind == 5 && c.types[ty].count == 1 {
+        bg_put(&mut c.proof, "#if !defined(__x86_64__) || defined(_WIN32)\n#error unsupported va_list ABI\n#endif\n");
+        // Array-to-pointer adjustment for SysV va_list is performed by the C compiler.
+        bg_put(&mut text, "__builtin_va_list");
+    } else if kind == 5 || kind == 7 {
+        elem := c.types[ty].elem;
+        bg_proof_type(&mut c, elem, &mut seen);
+        bg_put(&mut text, bg_proof_name(elem));
+        if kind == 5 {
+            bg_put(&mut text, " *");
+        }
+    } else if kind == 6 {
+        ret := c.types[ty].ret;
+        if !bg_passable(&mut c, ret) {
+            bg_put(&mut c.diag, "error[E6143]: unverified C record passing mode\n");
+            c.failed = 1;
+        }
+        bg_proof_type(&mut c, ret, &mut seen);
+        bg_put(&mut text, bg_proof_name(ret));
+    } else {
+        bg_put(&mut text, bg_c_type(&mut c, ty));
+    }
+    if c.types[ty].cconst != 0 {
+        bg_put(&mut text, " const");
+    }
+    bg_put(&mut text, " ");
+    bg_put(&mut text, bg_proof_name(ty));
+    if kind == 6 {
+        bg_put(&mut text, "(");
+        if c.types[ty].params.len() == 0 {
+            bg_put(&mut text, "void");
+        }
+        for i in c.types[ty].params.len() {
+            param := c.types[ty].params[i];
+            if !bg_passable(&mut c, param) {
+                bg_put(&mut c.diag, "error[E6143]: unverified C record passing mode\n");
+                c.failed = 1;
+            }
+            bg_proof_type(&mut c, param, &mut seen);
+            if i != 0 {
+                bg_put(&mut text, ",");
+            }
+            bg_put(&mut text, bg_proof_name(param));
+        }
+        if c.types[ty].variadic != 0 {
+            bg_put(&mut text, ",...");
+        }
+        bg_put(&mut text, ")");
+    } else if kind == 7 {
+        bg_put(&mut text, "[");
+        bg_put(&mut text, bg_dec(c.types[ty].count));
+        bg_put(&mut text, "]");
+    }
+    bg_put(&mut c.proof, text);
+    bg_put(&mut c.proof, ";\n");
+}
+fn bg_assert<a, b>(c: &a mut Ctx, expr: &b [u8], expected: u64) {
+    bg_put(&mut c.proof, "_Static_assert(");
+    bg_put(&mut c.proof, expr);
+    bg_put(&mut c.proof, " == ");
+    bg_put(&mut c.proof, bg_dec(expected));
+    bg_put(&mut c.proof, ", \"");
+    bg_put(&mut c.proof, expr);
+    bg_put(&mut c.proof, "\");\n");
+}
+fn bg_compatible<a, b>(c: &a mut Ctx, expr: &b [u8], ty: u64) {
+    mut text := bg_cat("__builtin_types_compatible_p(__typeof__(", expr);
+    bg_put(&mut text, "), ");
+    bg_put(&mut text, bg_proof_name(ty));
+    bg_put(&mut text, ")");
+    bg_assert(&mut c, text, 1);
+}
+fn bg_checks<a>(c: &a mut Ctx) {
+    mut seen := u64[];
+    for i in c.types.len() {
+        seen.push(0);
+    }
+    bg_assert(&mut c, "sizeof(void *)", 8);
+    bg_assert(&mut c, "sizeof(long)", 8 - 4 * c.model);
+    for i in c.consts.len() {
+        bg_put(&mut c.proof, "_Static_assert((");
+        bg_put(&mut c.proof, c.consts[i].name);
+        bg_put(&mut c.proof, ") == ");
+        bg_put(&mut c.proof, bg_signed(c.consts[i].value));
+        bg_put(&mut c.proof, ", \"enumerator value\");\n");
+    }
+    for i in c.tags.len() {
+        if c.tags[i].kind == 1 {
+            ty := c.tags[i].ty;
+            name := bg_cat("enum ", c.tags[i].name);
+            expected_width := c.types[ty].bits / 8;
+            bg_assert(&mut c, bg_cat("sizeof(", bg_cat(name, ")")), expected_width);
+            expected_sign := c.types[ty].signed;
+            bg_assert(&mut c, bg_cat("((", bg_cat(name, ")-1 < 0)")), expected_sign);
+        }
+    }
+    for r in c.recs.len() {
+        if c.recs[r].complete == 0 || c.recs[r].name.len() == 0 {
+            continue;
+        }
+        name := bg_c_record(&mut c, r);
+        expected_size := c.recs[r].size;
+        bg_assert(&mut c, bg_cat("sizeof(", bg_cat(name, ")")), expected_size);
+        expected_align := c.recs[r].align;
+        bg_assert(&mut c, bg_cat("_Alignof(", bg_cat(name, ")")), expected_align);
+        for i in c.recs[r].fields.len() {
+            field := c.recs[r].fields[i].name.copy();
+            ty := c.recs[r].fields[i].ty;
+            count := c.recs[r].fields[i].count;
+            offset := bg_cat(bg_cat("__builtin_offsetof(", name), bg_cat(",", bg_cat(field, ")")));
+            expected_offset := c.recs[r].fields[i].offset;
+            bg_assert(&mut c, offset, expected_offset);
+            mut expr := bg_cat(bg_cat("((", name), bg_cat(" *)0)->", field));
+            size := bg_size_of(&mut c, ty) * count;
+            bg_assert(&mut c, bg_cat("sizeof(", bg_cat(expr, ")")), size);
+            if count > 1 {
+                bg_put(&mut expr, "[0]");
+            }
+            // Union members are not exposed; the generated storage is an aligned byte array.
+            if c.recs[r].unioned != 0 {
+                continue;
+            }
+            bg_proof_type(&mut c, ty, &mut seen);
+            bg_compatible(&mut c, expr, ty);
+        }
+    }
+    for i in c.fns.len() {
+        ty := c.fns[i].ty;
+        bg_proof_type(&mut c, ty, &mut seen);
+        name := c.fns[i].name.copy();
+        bg_compatible(&mut c, name, ty);
+    }
+}
+// Create a sibling exclusively. No checker or short-write failure touches the destination.
+fn bg_stage<a, b>(path: &a [u8], bytes: &b [u8]) -> u8[] {
+    base := host::now_us();
+    for i in 64 {
+        tmp := bg_cat(path, bg_cat(".tmp.", bg_dec(base + i)));
+        fd := host::open(tmp, 3);
+        if fd <= 9223372036854775807 {
+            written := host::write_fd(fd, bytes);
+            if host::close(fd) == 0 && written == bytes.len() {
+                return tmp;
+            }
+            host::remove(tmp, 0);
+            break;
+        }
+    }
+    return u8[];
+}
+
 fn bg_usage() -> u64 {
     host::print("usage: grail bindgen HEADER.h -o OUT.grl [-I DIR]... [-isystem DIR]... [-l LIB]... [-M lp64|llp64] [--strict] [--print]\n");
     host::print("  writes Grail extern \"C\" declarations, C-layout structs and constants for a C header\n");
@@ -3804,6 +4051,7 @@ fn bg_usage() -> u64 {
     host::print("  -D NAME[=VALUE] define a macro before reading the header\n");
     host::print("  --module NAME   the `module NAME;` the output declares (default: the -o file name)\n");
     host::print("  -M lp64|llp64   `long` is 64 bits (Unix, default) or 32 bits (Win64)\n");
+    host::print("  --cc PATH       verify with this target C compiler (default: cc)\n");
     host::print("  --strict        refuse file-scope variables and function-like macros instead of noting them\n");
     host::print("  --print         write the binding to stdout instead of -o\n");
     host::print("  --dump-tokens   print the preprocessed token stream and stop\n");
@@ -3811,6 +4059,7 @@ fn bg_usage() -> u64 {
 }
 pub fn run<a>(args: &a u8[][]) -> u64 {
     mut c := bg_new_ctx();
+    mut cc := "cc".copy();
     mut header := u8[];
     mut out_path := u8[];
     mut to_stdout := 0;
@@ -3856,6 +4105,9 @@ pub fn run<a>(args: &a u8[][]) -> u64 {
         } else if bg_eq(a, "--module") && (i + 1 < args.len()) {
             i += 1;
             module_name = bg_arg(&args, i);
+        } else if bg_eq(a, "--cc") && (i + 1 < args.len()) {
+            i += 1;
+            cc = bg_arg(&args, i);
         } else if bg_eq(a, "--strict") {
             c.strict = 1;
         } else if bg_eq(a, "--print") {
@@ -3898,6 +4150,23 @@ pub fn run<a>(args: &a u8[][]) -> u64 {
             module_name = "bindings".copy();
         }
     }
+    mut command := u8[][];
+    command.push(cc);
+    command.push("-fsyntax-only".copy());
+    command.push("-x".copy());
+    command.push("c".copy());
+    for j in c.incs.len() {
+        command.push(bg_cat("-I", c.incs[j]));
+    }
+    for j in c.sysincs.len() {
+        command.push("-isystem".copy());
+        command.push(c.sysincs[j].copy());
+    }
+    for j in defines.len() {
+        command.push(bg_cat("-D", defines[j]));
+    }
+    command.push("-include".copy());
+    command.push(header.copy());
     // The default system include directories, searched after -I/-isystem, as a C compiler does.
     bg_push_paths(&mut c.sysincs, "/usr/local/include");
     bg_push_paths(&mut c.sysincs, "/usr/include/x86_64-linux-gnu");
@@ -3962,6 +4231,23 @@ pub fn run<a>(args: &a u8[][]) -> u64 {
     }
     c.module = module_name.copy();
     bg_emit_all(&mut c, header);
+    bg_checks(&mut c);
+    if c.failed != 0 {
+        host::print(c.diag);
+        return 1;
+    }
+    proof := bg_stage(".grail-check", c.proof);
+    if proof.len() == 0 {
+        host::print("bindgen: error: cannot stage C assertions\n");
+        return 1;
+    }
+    command.push(proof.copy());
+    result := host::command(command);
+    host::remove(proof, 0);
+    if result != 0 {
+        host::print("bindgen: error: target C compiler did not verify the binding\n");
+        return 1;
+    }
     if c.notes.len() != 0 {
         host::print(c.notes);
     }
@@ -3969,7 +4255,11 @@ pub fn run<a>(args: &a u8[][]) -> u64 {
         host::print(c.out);
         return 0;
     }
-    if host::write_file(out_path, c.out) != 0 {
+    staged := bg_stage(out_path, c.out);
+    if staged.len() == 0 || host::rename(staged, out_path) != 0 {
+        if staged.len() != 0 {
+            host::remove(staged, 0);
+        }
         host::print("bindgen: error: cannot write ");
         host::print(out_path);
         host::print("\n");
@@ -4127,6 +4417,7 @@ fn bg_va_list<a>(c: &a mut Ctx) {
     rec := bg_new_rec(&mut c, "__va_list_tag", 0);
     ty := bg_t_record(&mut c, rec);
     ptr := bg_t_ptr(&mut c, ty);
+    c.types[ptr].count = 1;
     c.tds.push(TD { name: "__builtin_va_list".copy(), ty: ptr });
     c.tds.push(TD { name: "__gnuc_va_list".copy(), ty: ptr });
     c.tds.push(TD { name: "va_list".copy(), ty: ptr });

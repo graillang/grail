@@ -814,6 +814,7 @@ $ grail bindgen /usr/include/zlib.h -o src/zlib.grl
 | `-o OUT.grl` | output file; `--print` writes to stdout instead |
 | `-I DIR`, `-isystem DIR` | `#include` search path, in that order before the defaults |
 | `-D NAME[=VALUE]` | define a macro before reading the header |
+| `--cc PATH` | target GCC/Clang driver (default `cc`); must match the requested data model |
 | `-l LIB` | emit `pub extern "C" lib "LIB";` for every declaration |
 | `-M lp64\|llp64` | `long` is 64 bits (Unix, the default) or 32 (Win64) |
 | `--module NAME` | the `module NAME;` the output declares (default: the `-o` file's stem) |
@@ -831,6 +832,14 @@ that do not change layout. It does **not** use libclang: linking a C parser into
 make it a build dependency of every Grail install and of the bootstrap seed, and this importer has
 to refuse by name rather than silently mistype.
 
+Before publishing a binding (including `--print`), the importer runs the target C compiler
+with the header, include paths, definitions and a generated C verification unit. Static assertions
+check record sizes, alignments, offsets, fields, enum representations and values. Every function
+prototype is compared with an independently rendered type using `__builtin_types_compatible_p`.
+A missing compiler, a disagreement or an unmodelled attribute (including a calling convention
+on a callback typedef) is an error. Output files are replaced atomically after verification.
+This checks the header, not the linked library or the lifetime requirements of its API.
+
 The mapping is the one in "Supported types":
 
 | C | Grail | Note |
@@ -842,12 +851,13 @@ The mapping is the one in "Supported types":
 | `T *` (not `char`) | `CPtr` / `CMutPtr` | const pointee → `CPtr`; the type is a one-word C pointer |
 | `const char *` | `CStr` | `char *` (non-const) is `CMutPtr`: it may be an output buffer |
 | `R *`, `struct R *` | `CPtr` | `r.cptr()` supplies a record's address, `CPtr::null()` a null |
+| `f(R value)` | `fn f(a0: byval R)` | passes a copy, never a pointer |
 | `R f(...)` | `-> R` | a record result by value, classified per ABI |
 | `R (*)(...)` | `cfn(...) -> ...` | in a parameter or result; a record *field* of that type is `CMutPtr` (a field cannot hold a `cfn`) |
 | `struct { ... }` | `@c struct` | C size, alignment, offsets and padding |
 | a union | `@c struct { bytes: [n]E }` | overlapping members have no Grail spelling, so only the exact size and alignment are exported |
 | an incomplete `struct` | `pub handle` | the type can be named and passed by pointer |
-| `enum` | `i32` (or `i64` when a value needs it) plus `pub const` per enumerator | |
+| `enum` | verified `i32`, `u32`, `i64` or `u64` plus `pub const` per enumerator | |
 | `#define FOO (1u << 3)` | `pub const FOO: i64 = 8;` | any object-like macro whose expansion is a pure number expression |
 
 Refusals, each naming the construct and its `file:line`, and leaving no output file behind: a

@@ -131,7 +131,7 @@ data.
 - A `handle` is an opaque C token and still cannot be constructed: it comes from a declaration's
   out-parameter or from a record field a foreign call filled.
 - A record crosses by pointer unless the declaration spells `v: byval R`, which passes the struct by
-  value per the target ABI on the Linux targets and is refused by name on Windows. A callback cannot
+  value per the target ABI, including Windows. A callback cannot
   write through a pointer it is given (there is no deref-assignment), and there is no pointer
   arithmetic, so an array of dynamic length is a fixed-capacity record with its count checked
   afterwards.

@@ -924,7 +924,7 @@ def B01(c):
     c.check("Grail", "fn cb(x:u64)->u64{x} fn main(){cb(1);}")
 
 
-def bind(c, header):
+def bind(c, header, expected=()):
     for flags in [(), ("--strict",)]:
         for name, decl in [("scalar", "int plus(int x);"), ("bad", header)]:
             c.put("a.h", decl + "\n")
@@ -935,12 +935,15 @@ def bind(c, header):
                 c.want(
                     f"scalar {flags}", p.rc == 0 and "fn plus(a0: i32) -> i32;" in path.read_text(), p, True
                 )
+            elif expected:
+                text = path.read_text() if path.exists() else ""
+                c.want(f"{flags} {header}", p.rc == 0 and all(part in text for part in expected), p)
             else:
                 c.want(f"{flags} {header}", p.rc == 1 and diagnostic(p.log, c.key) and not path.exists(), p)
 
 
 def B02(c):
-    bind(c, "typedef struct { double d; int i; } R; R edit(R v);")
+    bind(c, "typedef struct { double d; int i; } R; R edit(R v);", ("fn edit(a0: byval R) -> R;",))
     c.check(
         "byval",
         '@c struct R { d:f64, i:i32 } extern "C" fn edit(v:byval R)->R; '
@@ -949,7 +952,10 @@ def B02(c):
 
 
 def B03(c):
-    bind(c, "enum E { A=0, B=0xffffffffU }; struct S { enum E e; int n; };")
+    bind(
+        c, "enum E { A=0, B=0xffffffffU }; struct S { enum E e; int n; };",
+        ("pub e: u32,", "S_SIZE: u64 = 8;", "S_ALIGN: u64 = 4;", "S_OFFSET_N: u64 = 4;"),
+    )
 
 
 def B04(c):
