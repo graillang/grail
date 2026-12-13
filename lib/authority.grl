@@ -1,13 +1,14 @@
 module authority;
+
 use host;
 use io;
 use fs;
 
-// Operating-system authority is a value, not an ambient property of the process. An
-// `Authority` holds one explicit grant: read files under a root, write files under a root,
-// spawn processes, or open sockets. The gated functions below refuse work the grant does not
-// cover, and the compiler flag `--deny-ambient-host` turns a direct `host::` OS call into a
-// compile error unless the module opts in with `use host;`. See docs/authority.md.
+// Operating-system authority is a value, not an ambient property of the process. An `Authority`
+// holds one explicit grant: read files under a root, write files under a root, spawn processes, or
+// open sockets. The gated functions below refuse work the grant does not cover, and the compiler
+// flag `--deny-ambient-host` turns a direct `host::` OS call into a compile error unless the module
+// opts in with `use host;`. See docs/authority.md.
 //
 // This module is the one place that opts in: it is the recommended route, so it declares
 // `use host;` once and every program can stay off the ambient interface.
@@ -19,198 +20,186 @@ pub enum Error {
 
 impl Error {
     // A short human-readable description, for diagnostics and logs.
-    pub fn show<a>(&a self) -> string {
+    pub fn show(&self) -> string {
         match self {
-            Denied => {
-                return "denied by authority".text();
-            },
-            EmptyRoot => {
-                return "authority root is empty".text();
-            },
-            Io(e) => {
-                return e.show();
-            }
+            .Denied => "denied by authority",
+            .EmptyRoot => "authority root is empty",
+            .Io(e) => e.show(),
         }
     }
 }
 
-// Capabilities are named bits plus the normalised root they apply to. Fields stay private so a
-// value can only be built by a constructor and only read through its methods.
+// One grant: what it allows and the normalised root its file access applies to. The fields are
+// private, so a grant is only made by a constructor and only read through its methods.
 pub struct Authority {
-    pub root: u8[],
-    pub may_read: u64,
-    pub may_write: u64,
-    pub may_spawn: u64,
-    pub may_socket: u64,
+    root: u8[],
+    may_read: bool = false,
+    may_write: bool = false,
+    may_spawn: bool = false,
+    may_socket: bool = false
 }
 
 // ---- constructors: each one is an explicit grant ----
 
-fn with_root<a>(root: &a [u8], r: u64, w: u64) -> Error!Authority {
-    if root.len() == 0 {
+fn with_root(root: &[u8], may_read: bool, may_write: bool) -> Error!Authority {
+    if root.is_empty() {
         return Error::EmptyRoot;
     }
-    p := normalize(root)?;
-    Authority { root: p, may_read: r, may_write: w, may_spawn: 0, may_socket: 0 }
+    Authority { root: normalize(root)?, may_read, may_write, .. }
 }
+
 // Read files under `root`. The root is normalised when the grant is created, and `resolve`
 // normalises it again idempotently so `contains` also works on a raw root.
-pub fn open_read<a>(root: &a [u8]) -> Error!Authority {
-    return Authority::open_read(root);
+pub fn open_read(root: &[u8]) -> Error!Authority {
+    Authority::open_read(root)
 }
+
 // Write files under `root`. This grants no read access.
-pub fn open_write<a>(root: &a [u8]) -> Error!Authority {
-    return Authority::open_write(root);
+pub fn open_write(root: &[u8]) -> Error!Authority {
+    Authority::open_write(root)
 }
+
 // Read and write files under `root`.
-pub fn open<a>(root: &a [u8]) -> Error!Authority {
-    return Authority::open(root);
+pub fn open(root: &[u8]) -> Error!Authority {
+    Authority::open(root)
 }
+
 // Spawn processes. It grants no file access and no sockets.
 pub fn process() -> Authority {
     Authority::process()
 }
+
 // Open sockets: connect, listen, report a listener's port, and close a descriptor.
 pub fn sockets() -> Authority {
     Authority::sockets()
 }
 
+// A host call that fails answers the negated errno, which as a u64 is above i64::MAX.
+fn host_answer(answer: u64) -> Error!u64 {
+    if answer > i64::MAX.u64() {
+        return Error::Io(io::from_errno(0.wrap_sub(answer)));
+    }
+    answer
+}
+
 impl Authority {
-    pub fn can_read<a>(&a self) -> bool {
-        return self.may_read != 0;
+    pub fn can_read(&self) -> bool {
+        self.may_read
     }
-    pub fn can_write<a>(&a self) -> bool {
-        return self.may_write != 0;
+
+    pub fn can_write(&self) -> bool {
+        self.may_write
     }
-    pub fn can_spawn<a>(&a self) -> bool {
-        return self.may_spawn != 0;
+
+    pub fn can_spawn(&self) -> bool {
+        self.may_spawn
     }
-    pub fn can_connect<a>(&a self) -> bool {
-        return self.may_socket != 0;
+
+    pub fn can_connect(&self) -> bool {
+        self.may_socket
     }
+
     // The normalised root as bytes; empty means the process working directory (a "." grant).
-    pub fn root<a>(&a self) -> u8[] {
-        return self.root.copy();
+    pub fn root(&self) -> u8[] {
+        self.root.copy()
     }
 
     // The grants, as constructors: `Authority::open_read(root)`, `Authority::open_write(root)`,
     // `Authority::open(root)` (read and write), `Authority::process()` and `Authority::sockets()`.
-    pub fn open_read<a>(root: &a [u8]) -> Error!Authority {
-        return with_root(root, 1, 0);
+    pub fn open_read(root: &[u8]) -> Error!Authority {
+        with_root(root, true, false)
     }
-    pub fn open_write<a>(root: &a [u8]) -> Error!Authority {
-        return with_root(root, 0, 1);
+
+    pub fn open_write(root: &[u8]) -> Error!Authority {
+        with_root(root, false, true)
     }
-    pub fn open<a>(root: &a [u8]) -> Error!Authority {
-        return with_root(root, 1, 1);
+
+    pub fn open(root: &[u8]) -> Error!Authority {
+        with_root(root, true, true)
     }
+
     pub fn process() -> Authority {
-        Authority { root: u8[], may_read: 0, may_write: 0, may_spawn: 1, may_socket: 0 }
+        Authority { root: u8[], may_spawn: true, .. }
     }
+
     pub fn sockets() -> Authority {
-        Authority { root: u8[], may_read: 0, may_write: 0, may_spawn: 0, may_socket: 1 }
+        Authority { root: u8[], may_socket: true, .. }
     }
 
-    // The gated operations, as methods: `a.read_file(path)`, `a.spawn(&argv)`, `a.connect(host, port)`...
-    pub fn read_file<a, b>(&a self, path: &b [u8]) -> Error!u8[] {
-        if self.may_read == 0 {
+    // The gated operations, as methods: `a.read_file(path)`, `a.spawn(&argv)`,
+    // `a.connect(host, port)`...
+    pub fn read_file(&self, path: &[u8]) -> Error!u8[] {
+        if !self.may_read {
             return Error::Denied;
         }
-        p := resolve(&self.root, path)?;
-        match fs::read(&p) {
-            data: u8[] => {
-                return data;
-            },
-            e: fs::Error => {
-                return Error::Io(e.kind);
-            }
+        match fs::read(&resolve(&self.root, path)?) {
+            data: u8[] => data,
+            e: fs::Error => Error::Io(e.kind),
         }
     }
 
-    pub fn write_file<a, b, c>(&a self, path: &b [u8], data: &c [u8]) -> Error!() {
-        if self.may_write == 0 {
+    pub fn write_file(&self, path: &[u8], data: &[u8]) -> Error!() {
+        if !self.may_write {
             return Error::Denied;
         }
-        p := resolve(&self.root, path)?;
-        match fs::write(&p, data) {
-            e: fs::Error => {
-                return Error::Io(e.kind);
-            },
-            _ => {
-                return ();
-            }
+        match fs::write(&resolve(&self.root, path)?, data) {
+            e: fs::Error => Error::Io(e.kind),
+            _ => (),
         }
     }
 
-    pub fn spawn<a, b>(&a self, argv: &b u8[][]) -> Error!u64 {
-        if self.may_spawn == 0 {
+    pub fn spawn(&self, argv: &u8[][]) -> Error!u64 {
+        if !self.may_spawn {
             return Error::Denied;
         }
-        mut args := u8[][];
-        for i in argv.len() {
-            args.push(copy_bytes(argv[i]));
-        }
-        host::command(args)
+        host::command(copy_all(argv))
     }
 
-    pub fn spawn_with<a, b, c>(&a self, argv: &b u8[][], env: &c u8[][]) -> Error!u64 {
-        if self.may_spawn == 0 {
+    pub fn spawn_with(&self, argv: &u8[][], env: &u8[][]) -> Error!u64 {
+        if !self.may_spawn {
             return Error::Denied;
         }
-        mut args := u8[][];
-        for i in argv.len() {
-            args.push(copy_bytes(argv[i]));
-        }
-        mut entries := u8[][];
-        for i in env.len() {
-            entries.push(copy_bytes(env[i]));
-        }
-        host::command_with(args, entries)
+        host::command_with(copy_all(argv), copy_all(env))
     }
 
-    pub fn connect<a, b>(&a self, address: &b [u8], port: u64) -> Error!u64 {
-        if self.may_socket == 0 {
+    pub fn connect(&self, address: &[u8], port: u64) -> Error!u64 {
+        if !self.may_socket {
             return Error::Denied;
         }
-        fd := host::tcp_connect(address, port);
-        if 9223372036854775807 < fd {
-            return Error::Io(io::from_errno(0.wrap_sub(fd)));
-        }
-        fd
+        host_answer(host::tcp_connect(address, port))
     }
 
-    pub fn listen<a>(&a self, port: u64) -> Error!u64 {
-        if self.may_socket == 0 {
+    pub fn listen(&self, port: u64) -> Error!u64 {
+        if !self.may_socket {
             return Error::Denied;
         }
-        fd := host::tcp_listen(port);
-        if 9223372036854775807 < fd {
-            return Error::Io(io::from_errno(0.wrap_sub(fd)));
-        }
-        fd
+        host_answer(host::tcp_listen(port))
     }
 
-    pub fn port<a>(&a self, listener: u64) -> Error!u64 {
-        if self.may_socket == 0 {
+    pub fn port(&self, listener: u64) -> Error!u64 {
+        if !self.may_socket {
             return Error::Denied;
         }
-        p := host::tcp_port(listener);
-        if 9223372036854775807 < p {
-            return Error::Io(io::from_errno(0.wrap_sub(p)));
-        }
-        p
+        host_answer(host::tcp_port(listener))
     }
 
-    pub fn close<a>(&a self, fd: u64) -> Error!() {
-        if self.may_socket == 0 {
+    pub fn close(&self, fd: u64) -> Error!() {
+        if !self.may_socket {
             return Error::Denied;
         }
-        error := host::close(fd);
-        if error != 0 {
-            return Error::Io(io::from_errno(error));
+        match host::close(fd) {
+            0 => (),
+            errno => Error::Io(io::from_errno(errno)),
         }
-        return ();
     }
+}
+
+fn copy_all(items: &u8[][]) -> u8[][] {
+    mut out := u8[][]::with_capacity(items.len());
+    for item in items {
+        out.push(item.copy());
+    }
+    out
 }
 
 // ---- path normalisation and containment ----
@@ -218,49 +207,23 @@ impl Authority {
 // Both separators are treated as separators on every platform. A Linux file name may legally
 // contain a backslash; refusing to read it is conservative, never permissive.
 fn separator(b: u8) -> bool {
-    if (b == 47) || (b == 92) {
-        return true;
-    }
-    false
+    (b == b'/') || (b == b'\\')
 }
-fn letter(b: u8) -> bool {
-    if (65 <= b) && (b <= 90) {
-        return true;
-    }
-    if (97 <= b) && (b <= 122) {
-        return true;
-    }
-    false
-}
-// A leading separator, or a Windows drive letter ("C:..."), makes a path absolute.
-fn absolute_path<a>(path: &a [u8]) -> bool {
-    if path.len() == 0 {
+
+// "C:...": a Windows drive letter.
+fn has_drive(path: &[u8]) -> bool {
+    if (path.len() < 2) || (path[1] != b':') {
         return false;
     }
-    if separator(path[0]) {
-        return true;
+    match path[0] {
+        b'a'..=b'z' | b'A'..=b'Z' => true,
+        _ => false,
     }
-    if 1 < path.len() {
-        if (path[1] == 58) && letter(path[0]) {
-            return true;
-        }
-    }
-    false
 }
-fn dot_at<a>(path: &a [u8], start: u64, end: u64) -> bool {
-    if (end - start) != 1 {
-        return false;
-    }
-    path[start] == 46
-}
-fn dotdot_at<a>(path: &a [u8], start: u64, end: u64) -> bool {
-    if (end - start) != 2 {
-        return false;
-    }
-    if path[start] != 46 {
-        return false;
-    }
-    path[start + 1] == 46
+
+// A leading separator or a drive letter makes a path absolute.
+fn absolute_path(path: &[u8]) -> bool {
+    (!path.is_empty() && separator(path[0])) || has_drive(path)
 }
 
 // Normalise `path` into `/`-separated components: `.` components disappear, empty components
@@ -271,72 +234,39 @@ fn dotdot_at<a>(path: &a [u8], start: u64, end: u64) -> bool {
 // A drive letter is kept as the first component and cannot be removed by `..`. Drive-relative
 // Windows paths ("C:name") are treated as absolute ("C:/name"); Grail never changes the
 // process working directory, so the difference is not observable here.
-pub fn normalize<a>(path: &a [u8]) -> Error!u8[] {
-    mut absolute := 0;
-    mut floor := 0;
-    mut start := 0;
-    if path.len() != 0 {
-        if separator(path[0]) {
-            absolute = 1;
-            start = 1;
-        } else {
-            if 1 < path.len() {
-                if (path[1] == 58) && letter(path[0]) {
-                    absolute = 1;
-                    floor = 1;
-                }
-            }
-        }
-    }
+pub fn normalize(path: &[u8]) -> Error!u8[] {
+    rooted := !path.is_empty() && separator(path[0]);
+    // How many leading components `..` may not remove: the drive letter's.
+    floor: u64 = if has_drive(path) { 1 } else { 0 };
     mut out := u8[];
+    // Where each kept component starts in `out`.
     mut starts := u64[];
-    if absolute != 0 {
-        if floor == 0 {
-            out.push(47);
-        }
+    mut i: u64 = 0;
+    if rooted {
+        out.push(b'/');
+        i = 1;
     }
-    mut i := start;
     while i < path.len() {
         mut end := i;
-        while end < path.len() {
-            if separator(path[end]) {
-                break;
-            }
+        while (end < path.len()) && !separator(path[end]) {
             end += 1;
         }
-        if i != end {
-            if dot_at(path, i, end) {
-                // "." contributes nothing.
-            } else {
-                if dotdot_at(path, i, end) {
-                    if starts.len() <= floor {
-                        return Error::Denied;
-                    }
-                    at := starts.pop().expect("starts is not empty");
-                    mut kept := u8[];
-                    for j in at {
-                        kept.push(out[j]);
-                    }
-                    // Drop the separator that introduced the removed component, keeping an
-                    // absolute prefix ("/" or "C:/") intact.
-                    if 1 < kept.len() {
-                        if separator(kept[kept.len() - 1]) {
-                            kept.pop().expect("kept is not empty");
-                        }
-                    }
-                    out = kept;
-                } else {
-                    if 0 < starts.len() {
-                        out.push(47);
-                    }
-                    starts.push(out.len());
-                    mut j := i;
-                    while j < end {
-                        out.push(path[j]);
-                        j += 1;
-                    }
-                }
+        part := path[i..end];
+        if part == b".." {
+            if starts.len() <= floor {
+                return Error::Denied;
             }
+            out.truncate(starts.pop().expect("starts is longer than floor"));
+            // Drop the separator that introduced the removed component, keeping a root "/".
+            if (out.len() > 1) && separator(out[out.len() - 1]) {
+                out.pop();
+            }
+        } else if !part.is_empty() && (part != b".") {
+            if !starts.is_empty() {
+                out.push(b'/');
+            }
+            starts.push(out.len());
+            out.append(part);
         }
         i = end + 1;
     }
@@ -345,72 +275,45 @@ pub fn normalize<a>(path: &a [u8]) -> Error!u8[] {
 
 // True when `path` is `root` or a component-wise descendant of it. A byte prefix is not enough:
 // "/database" is not under "/data".
-fn under<a, b>(root: &a [u8], path: &b [u8]) -> bool {
-    if root.len() == 0 {
+fn under(root: &[u8], path: &[u8]) -> bool {
+    if root.is_empty() || !path.starts_with(root) {
         return false;
     }
-    if path.len() < root.len() {
-        return false;
-    }
-    for i in root.len() {
-        if root[i] != path[i] {
-            return false;
-        }
-    }
-    if path.len() == root.len() {
-        return true;
-    }
-    if separator(root[root.len() - 1]) {
-        return true;
-    }
-    separator(path[root.len()])
+    (path.len() == root.len()) || separator(root[root.len() - 1]) || separator(path[root.len()])
 }
-fn join<a, b>(root: &a [u8], rel: &b [u8]) -> u8[] {
-    if rel.len() == 0 {
-        return root.copy();
+
+fn join(root: &[u8], rel: &[u8]) -> u8[] {
+    mut out := root.copy();
+    if rel.is_empty() {
+        return out;
     }
-    mut out := u8[];
-    for i in root.len() {
-        out.push(root[i]);
+    if !out.is_empty() && !separator(out[out.len() - 1]) {
+        out.push(b'/');
     }
-    if 0 < out.len() {
-        if !separator(out[out.len() - 1]) {
-            out.push(47);
-        }
-    }
-    for i in rel.len() {
-        out.push(rel[i]);
-    }
+    out.append(rel);
     out
 }
 
 // The path a gated operation will actually use, or `Denied`. An absolute path must be inside an
 // absolute root; a relative path is relative to the root and may not climb out of it.
-pub fn resolve<a, b>(root: &a [u8], path: &b [u8]) -> Error!u8[] {
+pub fn resolve(root: &[u8], path: &[u8]) -> Error!u8[] {
     r := normalize(root)?;
     p := normalize(path)?;
-    if absolute_path(path) {
-        if !absolute_path(root) {
-            return Error::Denied;
-        }
-        if !under(&r, &p) {
-            return Error::Denied;
-        }
-        return p;
+    if !absolute_path(path) {
+        return join(&r, &p);
     }
-    join(&r, &p)
+    if !absolute_path(root) || !under(&r, &p) {
+        return Error::Denied;
+    }
+    p
 }
 
 // The capability check on its own: does `root` contain `path`? Exposed so callers and tests can
 // inspect the rule without performing I/O.
-pub fn contains<a, b>(root: &a [u8], path: &b [u8]) -> bool {
+pub fn contains(root: &[u8], path: &[u8]) -> bool {
     match resolve(root, path) {
-        u8[] => {
-            return true;
-        },
-        Error => {
-            return false;
-        }
+        u8[] => true,
+        Error => false,
     }
 }
 
@@ -418,18 +321,21 @@ pub fn contains<a, b>(root: &a [u8], path: &b [u8]) -> bool {
 
 // Read the whole file at `path`. Fails with `Denied` when the grant does not cover it, and with
 // `Io` when the operating system refuses the read.
-pub fn read_file<a, b>(a: &a Authority, path: &b [u8]) -> Error!u8[] {
+pub fn read_file(a: &Authority, path: &[u8]) -> Error!u8[] {
     a.read_file(path)
 }
+
 // Write `data` to `path`, replacing any existing file.
-pub fn write_file<a, b, c>(a: &a Authority, path: &b [u8], data: &c [u8]) -> Error!() {
+pub fn write_file(a: &Authority, path: &[u8], data: &[u8]) -> Error!() {
     a.write_file(path, data)
 }
+
 // Run `argv` without a shell and return its exit status. The argument vector is copied, so the
 // caller keeps ownership of its own vector.
-pub fn spawn<a, b>(a: &a Authority, argv: &b u8[][]) -> Error!u64 {
+pub fn spawn(a: &Authority, argv: &u8[][]) -> Error!u64 {
     a.spawn(argv)
 }
+
 // Run `argv` with `env` as the child's whole environment instead of the inherited one. Every entry
 // is "NAME=VALUE"; an empty vector means the child starts with no environment from us (the
 // platform may still add its own, as Windows does with SystemRoot).
@@ -438,9 +344,10 @@ pub fn spawn<a, b>(a: &a Authority, argv: &b u8[][]) -> Error!u64 {
 // starts with, not whether this process may start a child, so the `may_spawn` grant covers both and
 // neither becomes a way around the other. Compose from what is inherited with
 // `environment()` when the child should keep this process's variables.
-pub fn spawn_with<a, b, c>(a: &a Authority, argv: &b u8[][], env: &c u8[][]) -> Error!u64 {
+pub fn spawn_with(a: &Authority, argv: &u8[][], env: &u8[][]) -> Error!u64 {
     a.spawn_with(argv, env)
 }
+
 // This process's environment as "NAME=VALUE" entries, for `spawn_with` callers that want the
 // inherited variables plus a few. Reading your own environment is not gated: every grant already
 // implies the process can see its own configuration, and `host::env` is available to any module
@@ -448,27 +355,23 @@ pub fn spawn_with<a, b, c>(a: &a Authority, argv: &b u8[][], env: &c u8[][]) -> 
 pub fn environment() -> u8[][] {
     host::environment()
 }
+
 // Connect to `address:port` and return the socket descriptor.
-pub fn connect<a, b>(a: &a Authority, address: &b [u8], port: u64) -> Error!u64 {
+pub fn connect(a: &Authority, address: &[u8], port: u64) -> Error!u64 {
     a.connect(address, port)
 }
+
 // Listen on `port` (0 picks a free port) and return the listener descriptor.
-pub fn listen<a>(a: &a Authority, port: u64) -> Error!u64 {
+pub fn listen(a: &Authority, port: u64) -> Error!u64 {
     a.listen(port)
 }
+
 // The port a listener actually bound, for `listen(&a, 0)`.
-pub fn port<a>(a: &a Authority, listener: u64) -> Error!u64 {
+pub fn port(a: &Authority, listener: u64) -> Error!u64 {
     a.port(listener)
 }
-// Close a socket descriptor.
-pub fn close<a>(a: &a Authority, fd: u64) -> Error!() {
-    a.close(fd)
-}
 
-fn copy_bytes<a>(x: &a [u8]) -> u8[] {
-    mut out := u8[];
-    for i in x.len() {
-        out.push(x[i]);
-    }
-    out
+// Close a socket descriptor.
+pub fn close(a: &Authority, fd: u64) -> Error!() {
+    a.close(fd)
 }

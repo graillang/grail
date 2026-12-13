@@ -66,6 +66,8 @@
 
 - **Checking interpreter: provenance.** A pointer carries the block it was derived from, so `grail run --check` reports an out-of-bounds access through it even when the address lands in another live block; growth ends a vector's old block even when it grows in place. Programs that stay in bounds run unchanged: no corpus case reports an error.
 
+- **authority:** `Authority`'s fields are private, as its documentation already said: a grant is made by a constructor and read through `can_read`, `can_write`, `can_spawn`, `can_connect` and `root()`.
+
 - **btree:** `BTreeMap`, `Cursor` and `Range` keep their fields private (use `len`, `nodes_used`, `iter` and `range`), and `first`/`last` are spelled `(&K, &V)?`. A node's key test takes one comparison instead of two, a rotation swaps the parent's separator in place instead of shifting it out and back, and splits and merges move whole runs, so a mix of 200,000 inserts, lookups, a full walk and 100,000 removals runs in about half the instructions.
 
 - **dns:** A TCP answer whose two-byte length prefix arrives in two segments is read correctly; the resolver used to overwrite the first byte and report a malformed reply or a timeout.
