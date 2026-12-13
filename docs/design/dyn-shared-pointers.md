@@ -28,10 +28,9 @@ An explicit type argument spells the same thing in one line:
 `rc::new<dyn Shape>(Rect { w: 3, h: 4 })`.
 
 Writing `r: rc::Rc<dyn Shape> = rc::new(Rect { ... })` is refused today: the call infers `T` from its
-argument (`Rect`), so the result is `Rc<Rect>`, and generic inference does not seed `T` from the
-expected result type. The two forms above are the supported spellings; a checker change to flow the
-expected type into a call's type arguments is a separate, wider change (it would affect every
-generic call in a typed position) and was deliberately not made here.
+argument (`Rect`), so the result is `Rc<Rect>`. The expected result type fixes only the type
+arguments no argument fixes (`m: [u64: u64] = hashmap::with_seed(5, 6);`), so it does not
+override `Rect` here. The two forms above are the supported spellings.
 
 A *borrowed* object is not the thing to store: `Rc<&dyn I>` is accepted by the checker because
 `&dyn I` carries no region when it is written without one (`parse_reference`'s `dyn_type_ahead`

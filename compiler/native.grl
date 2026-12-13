@@ -893,6 +893,9 @@ struct C {
     vis_off: u64,
     // Set when a compile-time expression read a value parameter that is not bound yet.
     ct_unbound: u64,
+    // The type the expression being parsed is expected to have, for the call that is its first
+    // operand (primary sets it, `call` takes it): a type parameter no argument fixes is read from it.
+    call_expected: u64,
     // The precision a compile-time float expression folds at (53, or 24 inside an `f32` constant):
     // a float literal is rounded from its decimal text to it and every folded operation to it.
     ct_fp: u64,
@@ -26377,6 +26380,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         decl_public: s.decl_public,
         vis_off: s.vis_off,
         ct_unbound: s.ct_unbound,
+        call_expected: NO_TYPE,
         ct_fp: s.ct_fp,
         probes: 0,
         array_big: s.array_big,
@@ -43024,6 +43028,62 @@ fn infer_callable<a, b>(c: &a mut C, bound: u64, actual: u64, map: &b mut u64[])
     infer_callable_type(&mut c, br, ty_arg(&mut c, actual), &mut map);
     return;
 }
+// Whether the token after an operand ends the expression it is in, so the operand's type is the
+// expression's.
+fn expression_ends<a>(c: &a mut C) -> bool {
+    return is(&mut c, ";") || is(&mut c, ",") || is(&mut c, ")") || is(&mut c, "}") || is(&mut c, "]");
+}
+fn numbers_contain<a>(xs: &a u64[], x: u64) -> bool {
+    for i in xs.len() {
+        if xs[i] == x {
+            return true;
+        }
+    }
+    return false;
+}
+// A type parameter unbound in `map` that `formal` names where `actual` has a type: bound to it.
+// Unlike infer_type this decides nothing else: a shape that differs fixes no parameter, and
+// leaves the mismatch to the check of the value against its expected type.
+fn infer_expected<a, b>(c: &a mut C, formal: u64, actual: u64, map: &b mut u64[]) {
+    k := ty_kind(&mut c, formal);
+    if k == 9 {
+        slot := ty_arg(&mut c, formal);
+        if (slot < map.len()) && (map[slot] == NO_TYPE) {
+            map[slot] = actual;
+        }
+        return;
+    }
+    mut a := actual;
+    if (ty_kind(&mut c, a) == 10) && (k != 10) {
+        a = base_type(&mut c, a);
+    }
+    if ty_kind(&mut c, a) != k {
+        return;
+    }
+    if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, formal) != ty_mode(&mut c, a)) {
+        return;
+    }
+    if (k == 6) || (k == 7) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 27)
+        || (k == 29) || (k == 32) || (k == 34) || (k == 38) {
+        infer_expected(&mut c, ty_arg(&mut c, formal), ty_arg(&mut c, a), &mut map);
+    } else if (k == 8) && (ty_arg(&mut c, formal) != ty_arg(&mut c, a)) {
+        return;
+    } else if (k != 8) && (ty_arg(&mut c, formal) != ty_arg(&mut c, a)) {
+        // Any other kind names its referent by number (an interface, a length): equal or unrelated.
+        return;
+    }
+    if k == 32 {
+        return;
+    }
+    fs := type_args(&mut c, formal);
+    as := type_args(&mut c, a);
+    if fs.len() == as.len() {
+        for i in fs.len() {
+            infer_expected(&mut c, fs[i], as[i], &mut map);
+        }
+    }
+    return;
+}
 fn infer_type<a, b>(c: &a mut C, formal: u64, actual: u64, map: &b mut u64[]) {
     k := ty_kind(&mut c, formal);
     arg := ty_arg(&mut c, formal);
@@ -46175,6 +46235,7 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
     // The program point the prover reads: everything up to the callee's name holds when the call is
     // made, and the arguments (which follow) are what it proves about.
     call_at := c.pos;
+    expected := c.call_expected.replace(NO_TYPE);
     if c.raw == 0 {
         if same(m, "runtime") {
             fail(&mut c, "safe code cannot call unsafe runtime functions");
@@ -46885,6 +46946,13 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
             sets.push(copy_numbers(&c.funcs[f - 1].constraints[q]));
         }
         infer_from_callables(&mut c, &sets, &mut map);
+    }
+    // What no argument fixes, the expected type of a call that is a whole expression fixes through
+    // the result: `m: [u64: u64] = hashmap::with_seed(5, 6);`. The bounds are checked as for any
+    // inferred argument, and a result that does not fit is the assignment's error, not this one's.
+    if (expected != NO_TYPE) && (expected != 0) && numbers_contain(&map, NO_TYPE) && expression_ends(&mut c) {
+        result := c.funcs[f - 1].ret;
+        infer_expected(&mut c, result, expected, &mut map);
     }
     for i in map.len() {
         if map[i] == NO_TYPE {
@@ -62876,6 +62944,14 @@ fn postfix_changes_float_type<a>(c: &a mut C, after: u64) -> bool {
     return false;
 }
 fn primary<a>(c: &a mut C, expected: u64) -> Val {
+    // Only a call reached directly reads it: a nested expression sets its own, and whatever follows
+    // the operand (a method call on it) has none.
+    c.call_expected = expected;
+    v := primary_operand(&mut c, expected);
+    c.call_expected = NO_TYPE;
+    return v;
+}
+fn primary_operand<a>(c: &a mut C, expected: u64) -> Val {
     k := kind(&mut c);
     if (k == 91) && (c.raw == 0) && (capture_list_end(&mut c, c.pos) != 0) {
         return closure_literal(&mut c);
@@ -81459,6 +81535,7 @@ pub fn main() -> u64 {
         decl_public: 1,
         vis_off: 0,
         ct_unbound: 0,
+        call_expected: NO_TYPE,
         ct_fp: 53,
         probes: 0,
         array_big: 0,

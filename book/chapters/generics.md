@@ -24,7 +24,8 @@ type. A payload-free variant needs a context or explicit arguments to determine 
 {{example:generic-functions}}
 
 The compiler specializes generic functions and their drops. Calls infer arguments, or spell them
-explicitly as `identity<u64>(42)`. But the body must remain valid for an unknown affine `T`:
+explicitly as `identity<u64>(42)`. A type argument that no argument fixes comes from the type the
+call is expected to have: `m: [u64: u64] = hashmap::with_seed(5, 6);` makes both `u64`. But the body must remain valid for an unknown affine `T`:
 
 {{example:affine-generic}}
 
