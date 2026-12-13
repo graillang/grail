@@ -42,7 +42,26 @@ function symbols(flags, second) {
   check(cwd, join(work, 'symbols-store'), flags, '2\n3', 'entry.grl');
 }
 
+// A nested closure whose expression body ends in postfix `.*`: the lexer moves the dereference in
+// front of its chain, so the body's first token starts after its last ends. The closure's unit key
+// took its text from those two tokens and underflowed (an arithmetic-overflow abort in `check`).
+function closureDeref(flags) {
+  const cwd = join(work, `closure-deref${flags.join('')}`);
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(cwd, 'a.grl'), `fn apply(x: u64, g: Fn(&u64, u64) -> u64) -> u64 { return g(&x, 0); }
+fn run(f: Fn(u64) -> u64) -> u64 { return f(1); }
+fn main() {
+    println(run(|k: u64| -> u64 {
+        return apply(k, |v: &u64, u: u64| -> u64 v.*);
+    }));
+}
+`);
+  for (let i = 0; i < 2; i++) check(cwd, join(cwd, 'store'), flags, '1');
+}
+
 try {
+  for (const flags of [[], ['--release']]) closureDeref(flags);
+  console.log('Closure unit keys cover expression bodies that end in a postfix dereference');
   for (const flags of [[], ['--release'], ['--whole-program']]) {
     symbols(flags, 'c');
     symbols(flags, 'z');

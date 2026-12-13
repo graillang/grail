@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fix:** `grail check` and cached builds no longer abort with an internal arithmetic overflow on a closure nested in a closure whose expression body ends in a postfix dereference (`|v: &u64| -> u64 v.*`).
+
 - **Generic calls on owned objects:** with `o: ^dyn I` and a bound `T: I`, `work(&o)`, `grow(&mut o)` and `take(o)` call `I`'s methods through the object. They failed inside the generic body.
 
 - **Release `dyn` calls with many arguments:** `grail build --release` no longer crashes on an interface method taking more than six argument words (`&self` and six integers, references or floats). The owned-object adapter passes the words past the sixth on to the method.
