@@ -15056,16 +15056,17 @@ const DROP_DET: u64 = 524288;
 const DROP_BOUNDS: u64 = 983040;
 // Effect edges: an unknown edge excluding these effects, and the conversion of a
 // concrete environment into a bounded callable, checked against DROP_* after solving.
-const FX_EDGE_NO_ALLOC: u64 = 1048576;
-const FX_EDGE_NO_PANIC: u64 = 2097152;
-const FX_EDGE_CLEANUP: u64 = 4194304;
+// Edge kinds keep bits 16-23 free for the effects an obligation needs (the DROP_* positions).
+const FX_EDGE_NO_ALLOC: u64 = 4294967296;
+const FX_EDGE_NO_PANIC: u64 = 8589934592;
+const FX_EDGE_CLEANUP: u64 = 17179869184;
 // Invocation bound E of an erased callable: effects calling it is proven not to have.
 const CALL_NO_ALLOC: u64 = 16777216;
 const CALL_NO_PANIC: u64 = 33554432;
 const CALL_NO_BLOCK: u64 = 67108864;
 const CALL_DET: u64 = 134217728;
 const CALL_BOUNDS: u64 = 251658240;
-const FX_EDGE_INVOKE: u64 = 8388608;
+const FX_EDGE_INVOKE: u64 = 34359738368;
 // Invocation bits moved to the cleanup positions, so both bounds share one edge encoding.
 fn invoke_as_drop(bits: u64) -> u64 {
     return (bits & CALL_BOUNDS) >> 8;
@@ -38503,6 +38504,18 @@ fn fx_vtable_drop<a>(c: &a mut C, iface: u64) {
 }
 // A drop helper's body starts: trusted code, recorded like a function so a caller's claim is followed
 // through it to the user `Drop` it calls.
+// A drop helper's body: named for the type it drops, as diagnostics print it.
+fn fx_glue<a, b>(c: &a mut C, sym: &b [u8], ty: u64) {
+    fx_helper(&mut c, sym);
+    if c.fx_cur != 0 {
+        mut name := copy_bytes("drop glue for `");
+        push_bytes(&mut name, source_type_name(&mut c, ty));
+        name.push(96);
+        at := c.fx_cur - 1;
+        c.fx_fn_name[at] = name;
+    }
+    return;
+}
 fn fx_helper<a, b>(c: &a mut C, sym: &b [u8]) {
     k := fx_sym(&mut c, sym) - 1;
     c.fx_body[k] = 1;
@@ -38711,13 +38724,17 @@ fn fx_det_report<a>(c: &a mut C, root: u64) {
     mut k := root;
     mut at_file := c.fx_fn_file[root];
     mut at_pos := c.fx_fn_pos[root];
+    mut last := u8[];
     loop {
-        if c.fx_fn_name[k].len() == 0 {
-            push_bytes(&mut msg, c.fx_syms[k]);
-        } else {
-            push_bytes(&mut msg, c.fx_fn_name[k]);
+        mut link := c.fx_syms[k].copy();
+        if c.fx_fn_name[k].len() != 0 {
+            link = c.fx_fn_name[k].copy();
         }
-        push_bytes(&mut msg, " -> ");
+        if !same(link, last) {
+            push_bytes(&mut msg, link);
+            push_bytes(&mut msg, " -> ");
+        }
+        last = link.copy();
         if c.fx_det_via[k] == 0 {
             if c.fx_det[k] == DET_STATIC {
                 push_bytes(&mut msg, "static state");
@@ -39030,13 +39047,25 @@ fn fx_chain<a>(c: &a mut C, first: u64, spending: u64) -> u8[] {
     mut out := u8[];
     mut k := first + 1;
     mut n := 0;
-    while (k != 0) && (n < spending) {
+    mut last := u8[];
+    mut hops := 0;
+    while (k != 0) && (n < spending) && (hops < 64) {
+        hops = hops + 1;
         idx := k - 1;
         if fx_step_link(&c, idx) {
             // A drop helper's step is the helper's own body: the chain names the helper once.
             k = c.fx_alloc_thru[idx];
             continue;
         }
+        mut link := c.fx_syms[idx].copy();
+        if c.fx_fn_name[idx].len() != 0 {
+            link = c.fx_fn_name[idx].copy();
+        }
+        if same(link, last) {
+            k = c.fx_alloc_thru[idx];
+            continue;
+        }
+        last = link.copy();
         if n != 0 {
             push_bytes(&mut out, " -> ");
         }
@@ -39055,13 +39084,25 @@ fn fx_chain_block<a>(c: &a mut C, first: u64, spending: u64) -> u8[] {
     mut out := u8[];
     mut k := first + 1;
     mut n := 0;
-    while (k != 0) && (n < spending) {
+    mut last := u8[];
+    mut hops := 0;
+    while (k != 0) && (n < spending) && (hops < 64) {
+        hops = hops + 1;
         idx := k - 1;
         if fx_step_link(&c, idx) {
             // A drop helper's step is the helper's own body: the chain names the helper once.
             k = c.fx_block_thru[idx];
             continue;
         }
+        mut link := c.fx_syms[idx].copy();
+        if c.fx_fn_name[idx].len() != 0 {
+            link = c.fx_fn_name[idx].copy();
+        }
+        if same(link, last) {
+            k = c.fx_block_thru[idx];
+            continue;
+        }
+        last = link.copy();
         if n != 0 {
             push_bytes(&mut out, " -> ");
         }
@@ -39079,13 +39120,25 @@ fn fx_chain_panic<a>(c: &a mut C, first: u64, spending: u64) -> u8[] {
     mut out := u8[];
     mut k := first + 1;
     mut n := 0;
-    while (k != 0) && (n < spending) {
+    mut last := u8[];
+    mut hops := 0;
+    while (k != 0) && (n < spending) && (hops < 64) {
+        hops = hops + 1;
         idx := k - 1;
         if fx_step_link(&c, idx) {
             // A drop helper's step is the helper's own body: the chain names the helper once.
             k = c.fx_panic_thru[idx];
             continue;
         }
+        mut link := c.fx_syms[idx].copy();
+        if c.fx_fn_name[idx].len() != 0 {
+            link = c.fx_fn_name[idx].copy();
+        }
+        if same(link, last) {
+            k = c.fx_panic_thru[idx];
+            continue;
+        }
+        last = link.copy();
         if n != 0 {
             push_bytes(&mut out, " -> ");
         }
@@ -75279,10 +75332,10 @@ fn holder_step<a>(c: &a mut C, t: u64) -> u8[] {
 // pending list kept in this frame (`push_pending_payload`): word 0 of the block holds the code that
 // resumes it and the vacated field holds the next pending block. When no step is handed back the
 // most recently parked block is resumed, so the order is exactly that of the recursive walk.
-fn emit_drop_loop<a, b>(c: &a mut C, sym: &b [u8], nullable: bool) {
+fn emit_drop_loop<a, b>(c: &a mut C, sym: &b [u8], nullable: bool, ty: u64) {
     fx_end(&mut c);
     step := drop_step_symbol(copy_bytes(sym));
-    fx_helper(&mut c, sym);
+    fx_glue(&mut c, sym, ty);
     weak_def(&mut c);
     o(&mut c, sym);
     o(&mut c, "\n");
@@ -75524,7 +75577,7 @@ fn emit_drops<a>(c: &a mut C) {
                     emit_drop_in_place(&mut c, ty, hook);
                     helper_sym := drop_symbol(&mut c, ty);
                     step_sym := drop_step_symbol(helper_sym.copy());
-                    fx_helper(&mut c, step_sym);
+                    fx_glue(&mut c, step_sym, ty);
                     weak_def(&mut c);
                     o(&mut c, step_sym);
                     o(&mut c, "\n");
@@ -75540,12 +75593,12 @@ fn emit_drops<a>(c: &a mut C) {
                     o(&mut c, "popq %r13\npopq %r12\nleave\n");
                     mark(&mut c, done);
                     o(&mut c, "ret\n");
-                    emit_drop_loop(&mut c, helper_sym, true);
+                    emit_drop_loop(&mut c, helper_sym, true, ty);
                     continue;
                 }
                 helper_sym := drop_symbol(&mut c, ty);
                 step_sym := drop_step_symbol(helper_sym.copy());
-                fx_helper(&mut c, step_sym);
+                fx_glue(&mut c, step_sym, ty);
                 weak_def(&mut c);
                 o(&mut c, step_sym);
                 o(&mut c, "\n");
@@ -75849,7 +75902,7 @@ fn emit_drops<a>(c: &a mut C) {
                 if (kind == 8) && (c.decls[arg].is_enum != 0) {
                     emit_payload_resumes(&mut c, ty, step_sym);
                 }
-                emit_drop_loop(&mut c, helper_sym, true);
+                emit_drop_loop(&mut c, helper_sym, true, ty);
             }
         }
     }
@@ -75864,7 +75917,7 @@ fn emit_drops<a>(c: &a mut C) {
 fn emit_drop_in_place<a, b>(c: &a mut C, ty: u64, hook: &b [u8]) {
     wrapper := drop_in_place_symbol(&mut c, ty);
     sym := drop_step_symbol(wrapper.copy());
-    fx_helper(&mut c, sym);
+    fx_glue(&mut c, sym, ty);
     weak_def(&mut c);
     o(&mut c, sym);
     o(&mut c, "\n");
@@ -75897,7 +75950,7 @@ fn emit_drop_in_place<a, b>(c: &a mut C, ty: u64, hook: &b [u8]) {
         jump(&mut c, "jmp", head);
         mark(&mut c, end);
         o(&mut c, "xorq %rax,%rax\npopq %r13\npopq %r12\nleave\nret\n");
-        emit_drop_loop(&mut c, wrapper, false);
+        emit_drop_loop(&mut c, wrapper, false, ty);
         return;
     }
     done := label(&mut c);
@@ -75950,7 +76003,7 @@ fn emit_drop_in_place<a, b>(c: &a mut C, ty: u64, hook: &b [u8]) {
         o(&mut c, "xorq %rax,%rax\n");
         mark(&mut c, tail);
         o(&mut c, "popq %r13\npopq %r12\nleave\nret\n");
-        emit_drop_loop(&mut c, wrapper, false);
+        emit_drop_loop(&mut c, wrapper, false, ty);
         return;
     }
     // The last field that drops anything is handed back when it is an owner word.
@@ -76009,7 +76062,7 @@ fn emit_drop_in_place<a, b>(c: &a mut C, ty: u64, hook: &b [u8]) {
     o(&mut c, "xorq %rax,%rax\n");
     mark(&mut c, tail);
     o(&mut c, "popq %r13\npopq %r12\nleave\nret\n");
-    emit_drop_loop(&mut c, wrapper, false);
+    emit_drop_loop(&mut c, wrapper, false, ty);
     return;
 }
 // Names the in-place drop of `ty` and asks for it to be emitted (its boxed helper is emitted with it).

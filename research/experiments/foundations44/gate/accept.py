@@ -129,9 +129,6 @@ def matches(record, expected):
         return True
     if expected == "unsafe function called outside an `unsafe` block" and code == "E6110":
         return message == expected
-    if expected.startswith("drop:"):
-        message = re.sub(r"\.P[0-9a-f]+ -> drop", ".P -> drop", message)
-        expected = expected.removeprefix("drop:")
     wanted = DIAG.get(expected, OLD.get(expected, expected))
     if re.match(r"^E\d+: ", wanted):
         return (code, message) == tuple(wanted.split(": ", 1))
@@ -427,12 +424,11 @@ fn main() -> u64 {{ t:=Token{{x:1}}; return sink(|| t.x); }}"""
         c.check(
             "direct " + claim,
             src.replace("Fn() -> u64", "Token").replace("|| t.x", "t"),
-            "drop:"
-            + {
-                "no_alloc": "`@no_alloc` function `sink` performs a heap allocation: it calls sink -> .P -> drop -> rt_new -> rt_alloc",
-                "no_block": "`@no_block` function `sink` can block: it calls sink -> .P -> drop -> f_host_sleep_ms -> rt_sleep_for",
-                "no_panic": "`@no_panic` function `sink` can fail: it calls sink -> .P -> drop -> rt_abort",
-                "deterministic": "`@deterministic` cannot verify `sink`: sink -> .P -> drop -> rt_print_number",
+            {
+                "no_alloc": "`@no_alloc` function `sink` performs a heap allocation: it calls sink -> drop glue for `main::Token` -> drop -> rt_new -> rt_alloc",
+                "no_block": "`@no_block` function `sink` can block: it calls sink -> drop glue for `main::Token` -> drop -> f_host_sleep_ms -> rt_sleep_for",
+                "no_panic": "`@no_panic` function `sink` can fail: it calls sink -> drop glue for `main::Token` -> drop -> rt_abort",
+                "deterministic": "`@deterministic` cannot verify `sink`: sink -> drop glue for `main::Token` -> drop -> rt_print_number",
             }[claim],
             control=True,
         )
