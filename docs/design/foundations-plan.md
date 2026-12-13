@@ -114,8 +114,11 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
   test that was 6.6 ns per record versus 538 ns with repeated validation.
 - Slicing uses byte offsets checked against character boundaries. Text has no integer subscript.
   Character and grapheme iteration are separate.
-- String literals are static, never heap allocations. Interpolation writes into a typed sink; only
-  the owning form allocates its result.
+- String literals are static `&str` views. **Implemented as** a promotion rule (V12): a literal is
+  copied into an owned `string` only where the expected type is `string` (an annotation, parameter,
+  return or element type); binding a literal or calling a method on it never allocates.
+  Interpolation happens only in f-strings, writes into a typed sink, and only the owning form
+  allocates its result.
 
 ### Unsafe
 

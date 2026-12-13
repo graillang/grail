@@ -10,9 +10,10 @@ readable summary. This file is the wave-1 record and summaries of waves 2 and 3.
 > the original recommendation and the plan's [section 9](../../../docs/design/foundations-plan.md#9-implementation-status)
 > has the status per decision. The changes: there was **no 0.6.1 release** (each blocking row was
 > fixed with its final semantics); arithmetic **NaN payloads are unspecified** and canonicalized only
-> where `@deterministic` code observes bits, not per operation; and the **thread-affinity rule** is
+> where `@deterministic` code observes bits, not per operation; the **thread-affinity rule** is
 > a refusal (E6139) of thread-affine values live across a possible park, with C calls and printing
-> never counted as parks, rather than pinning tasks to a worker.
+> never counted as parks, rather than pinning tasks to a worker; and **string literals** are static
+> `&str` views that are copied into an owned `string` only where the expected type is `string` (V12).
 
 Every claim is backed by a study in this directory that reruns against the released compiler:
 

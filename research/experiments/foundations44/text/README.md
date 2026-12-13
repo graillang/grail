@@ -5,6 +5,8 @@ Remove `utf8::Utf8String`. Use byte offsets, checked scalar-boundary text slices
 subscript on text**, exact byte equality and ordering, and separate scalar and grapheme walks.
 Make literals static views and lower explicit interpolation to a typed writer; the owning form
 pays for its result. Keep [V12 and B07](../synthesis/README.md) as scheduled; no reversal.
+(Implemented: V12 makes every text literal a static `&str`, copied into an owned `string` only
+where the expected type is `string`.)
 **Two new release vetoes proposed**: safe construction of invalid validated values (T1, T2).
 Don't optimize based on validity until both are closed.
 
