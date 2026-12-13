@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Closures:** A closure can call a callable through a captured reference (`r := &mut f; || r(x)`): the call goes straight to the referent's body, and the closure is `FnMut` when the referent is.
+
 - **Places:** A mutating method at the end of a projection through several indexes (`self.nodes[n].values[at].replace(v)`) borrows every element on the way for writing; it was refused as a write through a shared borrow.
 
 - **Closures:** `^Fn(..) -> R` is an erased closure that owns its environment in a box, built with `^closure` (`fn adder(k: u64) -> ^Fn(u64) -> u64 { ^[copy k] |x| x + k }`); `f: keep F` marks a callback parameter the function keeps past the call. Unboxed owning erasure and unmarked retention are refused once the bootstrap seed accepts both forms. [Book](book/chapters/closures.md#boxed-closures-fn).

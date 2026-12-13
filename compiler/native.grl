@@ -55750,8 +55750,12 @@ fn capture_written_at<a>(c: &a mut C, i: u64, end: u64, ty: u64) -> bool {
         // bound by one - changes `f`, so the environment holding it must be exclusive: a closure
         // that calls one is itself `FnMut`.
         mut callee := ty;
+        if ty_kind(&mut c, callee) == 7 {
+            // Called through a captured reference (`r := &mut f; || r(x)`): the referent's mode.
+            callee = spec_closure_alias(&mut c, ty_arg(&mut c, callee));
+        }
         if ty_kind(&mut c, callee) != 20 {
-            callee = param_callable(&mut c, ty);
+            callee = param_callable(&mut c, callee);
         }
         if (callee != NO_TYPE) && (ty_kind(&mut c, callee) == 20) && ((ty_mode(&mut c, callee) & CLOSURE_FNMUT) != 0) {
             return true;
@@ -65448,6 +65452,24 @@ fn primary_operand<a>(c: &a mut C, expected: u64) -> Val {
                 ck := ty_kind(&mut c, captured.ty);
                 if (ck == 12) || (ck == 20) || (ck == 25) {
                     return indirect_call(&mut c, captured, 0);
+                }
+            }
+            // A captured reference to a callable (`r := &mut f; |x| r(x)`) is called like a local
+            // one: through the pointer, so the closure holds one word and no copy of `f`. The
+            // environment names the plain closure type; the specialisation's alias of it is the
+            // closure expression's own, which is called directly.
+            if (captured.ty != NO_TYPE) && (ty_kind(&mut c, captured.ty) == 7) {
+                inner := spec_closure_alias(&mut c, ty_arg(&mut c, captured.ty));
+                rk := ty_kind(&mut c, inner);
+                if (rk == 12) || (rk == 20) || (rk == 25) {
+                    viaref := intern_full(&mut c, 7, inner, ty_mode(&mut c, captured.ty), type_regions(&mut c, captured.ty));
+                    return indirect_call(&mut c, val(captured.t, viaref), 0);
+                }
+                bound := param_callable(&mut c, inner);
+                if bound != NO_TYPE {
+                    calltype := callable_calltype(&mut c, inner, bound);
+                    viaref := intern_full(&mut c, 7, calltype, ty_mode(&mut c, captured.ty), type_regions(&mut c, captured.ty));
+                    return indirect_call(&mut c, val(captured.t, viaref), 0);
                 }
             }
         }
