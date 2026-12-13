@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Check removal:** every bounds, overflow and SIMD-range check that the native front end removes is now confirmed by an independent validator (`compiler/validate.grl`). It rereads the guards, definitions and intervening writes for the exact access, and keeps the check if it cannot confirm the removal. `--verify-facts` now counts the same removals at every site. `GRAIL_REMOVALS=1` reports proposed and accepted removals. Under `@strict`, a refinement that only the prover could discharge (a static's baked length, a `par_for_zip` chunk length) is now reported as unproved. [Design](docs/design/check-removal.md)
+
 - **Faster development builds:** an f32 value stored into a slice element is one `movss` instead of a round trip through a general register (`bench/xform_f32.grl` runs 21% fewer instructions).
 
 - **Iterator chains allocate nothing:** `v.iter().map(..).filter(..).fold(..)` no longer boxes a closure per pipeline. The adapters' `fold`s borrow the callbacks they hand down, so `@no_alloc` accepts the chain, and a release build makes it one loop (bench/micro adapter_chain: 320 M → 259 M instructions; a hand-written loop is 157 M). [Numbers](docs/design/performance-1.0.md).

@@ -1,0 +1,114 @@
+# Check removal: an independent validator for every removed check
+
+Status: **implemented** for the native front end (2026-12-13): bounds checks on indexing, SIMD
+lane ranges, overflow checks on `+`, `-` and `*`, `for x in v` element reads, and refinement
+obligations at calls, assignments and returns. Not yet: the LLVM lifter's range facts
+(`--range-facts`, see below).
+
+The [foundations plan](foundations-plan.md) asks for "untrusted optimizer facts": an optimisation
+that removes a check hands its reasoning to a small validator that recomputes it for the exact
+access, or the check stays. The [witness study](../../research/experiments/foundations44/witness/README.md)
+showed why a "proved" bit is not enough. Swapping two safe functions keeps the check counts and
+still changes results, and a hint is only worth what the consumer can rebuild from the code itself.
+
+## Shape
+
+`compiler/validate.grl` (module `validate`, about 1,300 lines) does not read the prover's facts,
+atoms or IR. At each removal site, `compiler/native.grl` passes the claim: which sequence, which
+index or operand tokens, how many lanes, which relation of which terms, and at which token. The
+validator then rereads the token stream around that exact access:
+
+- **Dominance.** It walks out through the enclosing blocks and collects what holds at the access.
+  That is the conditions of `if`/`while` headers, the negated condition of a plain `else`, `for v in
+  A..E` bounds, `for i, x in v`, `match` arms with literal patterns and guards, early exits
+  (`if C { return; }`), refined parameters (`i: u64 where i < s.len()`), and the left operands of
+  `&&` and `||` in the same expression. It stops at closures, `defer` bodies and function
+  boundaries.
+- **Definitions.** It reads bindings (`n := v.len()`, `m: u64 = 8`), literal vectors and `T[v; N]`
+  lengths, `v.copy()`, clamps (`if b.len() < n { n = b.len(); }`), push loops (`for i in N {
+  v.push(..) }` after `mut v := T[];`), `a - e <= a`, module constants and refined record fields.
+- **No intervening change.** Between where a fact starts to hold and the access, the names it
+  relates must not be written or lent. That rules out assignments and compound assignments, `&mut`,
+  new bindings (patterns, `for` variables, closure parameters), method calls other than `len()`
+  and `copy()`, and passing a sequence as a bare argument. A loop between the two, or the loop a
+  `for` bound comes from, is scanned as a whole: its next iteration runs the code after the access
+  too. Clamping writes keep upper bounds, and a swap of two sequences known to be the same length
+  keeps both lengths.
+- **Arithmetic.** It runs its own difference-bound closure (shortest paths over `x - y <= c`, every
+  term at least 0, every length at most 2^57) and an interval reading for `+`, `-`, `*`, `/`, `%`
+  and `&` with literals. Arithmetic is checked in every build, so a subtraction that ran did not
+  trap: `a - k` in a guard also says `a >= k`.
+
+Anything else fails closed and the check stays. Under `@strict` the obligation is then reported
+as unproved, as for any other refinement the build cannot discharge.
+
+`GRAIL_REMOVALS=1` prints `removals A/P ...` per compiler process: accepted and proposed removals by
+kind (index, SIMD, overflow, `for x in v`, refinement, fixed-array SIMD). `GRAIL_REMOVALS=2` also
+names each site where a proposed removal was kept.
+
+## Agreement with `--verify-facts`
+
+`--verify-facts` now counts the same accepted removals at every site (it used to skip SIMD and
+`for x in v`) and keeps each of their checks. `bun tools/check-removal-test.mjs` compiles the
+bench programs both ways and requires the same accepted counts, kind by kind. Today: 31 programs,
+1,706 of 1,775 proposed removals accepted.
+
+## Negative tests
+
+`tests/native-cases.json`, `check-removal-*`: each uses `--forge-index-facts`, which claims a proof
+for every index and lets only the validator decide. These cases keep the check and trap:
+
+- a forged fact with no guard;
+- a write between guard and access;
+- the index reassigned between guard and access;
+- a mutable loan passed to a call between them;
+- a guard on another sequence (a code swap);
+- a guard whose block does not contain the access (stale source);
+- a guard over wrapping arithmetic (`i.wrap_add(1) <= v.len()` with `i = u64::MAX`);
+- a write later in a `for` body that reaches the next iteration.
+
+A positive control shows that a forged claim backed by a real guard is still removed.
+
+## What stays checked
+
+| Program | Checks kept | Instructions (cachegrind) |
+|---|---|---|
+| 18 bench programs (`bench/*.grl`) | the same residual checks as before in every program (`--report checks`) | matmul 8,423 M, sieve 5,177 M, sort 8,343 M, ecs 44,623 M, fnv 8,188 M, dot_f32 3,472 M: unchanged |
+| bench removals | 444 of 446 proposed accepted; one each kept in `sort` (merge `else` branch) and `sieve` (`count += 1`) | |
+| the compiler's own sources | 5,344 of 6,160 index and 3,035 of 3,525 overflow removals accepted (87% and 86%) | |
+
+The prover has reasoning the validator deliberately does not repeat: lengths of statics evaluated
+at compile time, `par_for_zip` chunk lengths, loop-carried bounds such as `count += 1` in a sieve,
+and merge-sort's `else` branch, where the bound follows from a loop invariant over three counters.
+Those checks stay.
+
+## Cost
+
+Measured on Linux x86-64 against the compiler without the validator (same base commit), on a
+shared, loaded host:
+
+- **Build time.** Compiling the compiler's 26 source files took 19.0 s before and 18.6 s after
+  (median of three interleaved runs). The difference is below the host's noise. Each validator query
+  walks only the enclosing blocks of one access.
+- **Instructions.** Six bench programs run with exactly the same instruction count (table above):
+  the validator accepted every removal on their hot paths.
+- **Kept removals.** About 13% of the compiler's own removals are kept, mostly in long functions
+  with loop invariants. Bench and corpus programs keep about 4% (1,706 of 1,775 in
+  `check-removal-test`).
+
+## Not yet validated
+
+The LLVM backend's `--range-facts` lifter (`compiler/llvm.grl`, release builds) derives its own
+facts from the native assembly stream and removes accessor checks with them. That analysis works
+on registers and frame slots rather than source tokens. A validator for it has to be a stream-level
+translation validator like the witness study's template, so it is the next stage. Until then those
+removals are as trusted as before, and `--verify-facts` re-emits them.
+
+## Interface for new facts
+
+A new prover fact that removes a check calls the validator at its removal site: `validate::index_ok`
+for an index, `validate::lanes_ok` for a SIMD range, `validate::arith_ok` for an operation, and
+`validate::terms_ok` for a relation between named terms. Count the call with `vd_count` and take the
+removal only if it returns true. If the validator does not recognise the new shape, add the rule to
+`compiler/validate.grl`, keep it local and syntactic, and add a forged negative test next to the
+existing ones.

@@ -1,5 +1,6 @@
 module native;
 use fncache;
+use validate;
 use jobs;
 use bytes;
 use lexer;
@@ -1642,6 +1643,10 @@ struct C {
     lv_stop: u64,
     lv_unresolved: u64,
     lv_paths_only: u64,
+    // Check removals the optimiser proposed and the validator accepted, by kind (vd_count).
+    vd_proposed: u64[],
+    vd_accepted: u64[],
+    vd_at: u64,
     // Set while a `continue` to an outer loop is checked: its loop range is not the current one.
     lv_no_replay: u64,
     // Positions of `defer` and `errdefer` in the cached body: a deferred body runs at its scope's
@@ -14902,6 +14907,12 @@ fn pv_proved<a, b>(c: &a mut C, pred: Pred, names: &a u8[][], terms: &a u8[][], 
             y = pv_rename_known(&mut c, atoms[j].b, &names, &terms);
             ok = y.len() != 0;
         }
+        // The validator reads the renamed atom before the prover settles it with its own facts.
+        vx := x.copy();
+        vy := y.copy();
+        mut vk: i64 = 0;
+        mut vbad := 0;
+        vk = pv_k_sum(pv_k_sum(atoms[j].k, atoms[j].bo, &mut vbad), 0 - atoms[j].ao, &mut vbad);
         // A constant in the predicate is arithmetic on the value: settled with the facts here.
         mut k := atoms[j].k;
         if ok && (rel <= 2) {
@@ -14915,6 +14926,12 @@ fn pv_proved<a, b>(c: &a mut C, pred: Pred, names: &a u8[][], terms: &a u8[][], 
         }
         if ok {
             ok = pv_holds(&facts, rel, x, y, k);
+        }
+        if ok {
+            c.vd_at = pos;
+            real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
+            vok := (vbad == 0) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, pos, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real);
+            ok = vd_count(&mut c, 4, vok);
         }
         if !ok {
             if report != 0 {
@@ -14999,6 +15016,18 @@ fn pv_arith_proof<a>(c: &a mut C, k: u64, lstart: u64, rstart: u64, rend: u64) {
 // The same proof over two operand spans that need not be adjacent: `x op= e` names its left
 // operand before the operator and its right after it, with the `=` between.
 fn pv_arith_spans<a>(c: &a mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
+    pv_arith_claim(&mut c, k, llo, lhi, rlo, rhi);
+    if c.pv_arith_ok != 0 {
+        // Only unsigned operands reach a claim (pv_u64_term, the interval reading's u64 terms).
+        // The facts must hold where the operation starts, before its own operands (a compound
+        // assignment's target is one) are written.
+        c.vd_at = llo;
+        vok := validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi);
+        c.pv_arith_ok = vd_count(&mut c, 2, vok).u64();
+    }
+    return;
+}
+fn pv_arith_claim<a>(c: &a mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
     c.pv_arith_ok = 0;
     if !pv_ir_live(&c) || (lhi <= llo) || (rhi <= rlo) {
         return;
@@ -15176,6 +15205,12 @@ fn pv_call_proved<a>(c: &a mut C, f: u64, count: u64, spans: &a u64[], at: u64, 
             // `x REL y + (k + kb - ka)`.
             oa := pv_rename_off(atoms[j].a, &names, &offs);
             ob := pv_rename_off(atoms[j].b, &names, &offs);
+            // The validator reads the renamed atom before the prover settles it with its facts:
+            // `x + oa + ao REL y + ob + bo + k`.
+            vx := x.copy();
+            vy := y.copy();
+            mut vbad := 0;
+            vk := pv_k_sum(pv_k_sum(pv_k_sum(atoms[j].k, atoms[j].bo + ob, &mut vbad), 0 - atoms[j].ao, &mut vbad), 0 - oa, &mut vbad);
             mut k := atoms[j].k;
             if rel > 2 {
                 // Only a comparison carries an offset; divisibility and a float class do not.
@@ -15199,6 +15234,12 @@ fn pv_call_proved<a>(c: &a mut C, f: u64, count: u64, spans: &a u64[], at: u64, 
                     ok = ((rel == 0) && (k >= 1)) || ((rel == 1) && (k >= 0)) || ((rel == 2) && (k == 0));
                 } else {
                     ok = pv_holds(&facts, rel, x, y, k);
+                }
+                if ok {
+                    c.vd_at = at;
+                    real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
+                    vok := (vbad == 0) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, at, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real);
+                    ok = vd_count(&mut c, 4, vok);
                 }
             }
             if !ok && (x.len() != 0) && pv_false_literal(&facts, rel, x, y, k) {
@@ -28085,6 +28126,9 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         lv_stop: 0,
         lv_unresolved: 0,
         lv_paths_only: 0,
+        vd_proposed: u64[],
+        vd_accepted: u64[],
+        vd_at: 0,
         lv_no_replay: 0,
         lv_defers: u64[],
         place_pins: u64[],
@@ -28286,6 +28330,7 @@ fn par_worker_entry<a>(c: &a mut C, files: u64, out_addr: u64) {
     push_bytes(&mut what, "-done-items-");
     decimal(&mut what, c.par_items.len());
     jobs::phase(what);
+    vd_report(&mut c);
     items := c.par_items.replace(ParItem[]);
     used := c.fn_used.replace(u8[][]);
     unsafe {
@@ -59825,7 +59870,7 @@ fn simd_vector_arg<a>(c: &a mut C, ty: u64) -> u64 {
 // difference i - len <= -lanes: this also proves i + lanes cannot wrap. An unproved addition
 // in a guard is an opaque term (pv_side), not a bound on i.
 fn pv_simd_range<a>(c: &a mut C, src: u64, idx: u64, lanes: u64) -> bool {
-    if (c.raw != 0) || (c.verify_facts != 0) || !pv_ir_live(&c) || (idx != src + 2) || (c.pos != idx + 1) {
+    if (c.raw != 0) || !pv_ir_live(&c) || (idx != src + 2) || (c.pos != idx + 1) {
         return false;
     }
     if (kind_at(&mut c, src) != 1) || (kind_at(&mut c, idx) != 1) {
@@ -59852,16 +59897,28 @@ fn simd_elements<a>(c: &a mut C, ty: u64, write: bool) -> u64 {
     lanes := simd_lanes(&mut c, ty);
     width := simd_bits(&mut c, ty) / 8;
     mut proved := pv_simd_range(&mut c, start, idx, lanes);
+    if proved {
+        c.vd_at = idx;
+        vok := validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes);
+        proved = vd_count(&mut c, 1, vok);
+    }
     // Fixed arrays carry their length in the type, even for a field of a
     // computed reference. Only use a literal spanning the entire index.
-    if (c.raw == 0) && (c.verify_facts == 0) && (ty_kind(&mut c, src.ty) == 7)
+    if (c.raw == 0) && (ty_kind(&mut c, src.ty) == 7)
         && (c.pos == idx + 1) && (kind_at(&mut c, idx) == 2)
         && (c.lit_start == idx) && (c.lit_end == c.pos) && (c.lit_negative == 0) {
         arr := base_type(&mut c, ty_arg(&mut c, src.ty));
         if is_array(&mut c, arr) {
             n := array_len(&mut c, arr);
             proved = (lanes <= n) && (c.lit_value <= n - lanes);
+            if proved {
+                proved = vd_count(&mut c, 5, validate::fixed_ok(n, c.lit_value, lanes));
+            }
         }
+    }
+    // `--verify-facts` counts the removal and keeps the check: the same accepted set, re-tested.
+    if c.verify_facts != 0 {
+        proved = false;
     }
     expect(&mut c, ")");
     mut last := 0;
@@ -67521,6 +67578,51 @@ fn pv_loop_facts<a>(c: &a mut C, at: &a u64[], head: u64) {
 // length has already killed them (pv_lent, pv_ir_statement, pv_loop_kill). The index is one term
 // plus a non-negative literal, so the value the machine computes is the value proved: a negative
 // offset could wrap in a release build, and is not read. `--verify-facts` keeps every check.
+// ---- check removal: the validator's verdict (compiler/validate.grl) ------------------------------
+//
+// Kinds: 0 index, 1 SIMD lanes, 2 overflow, 3 whole-sequence iteration, 4 refinement, 5 fixed array.
+// A removal the prover proposes is taken only when the validator, rereading the source, agrees.
+fn vd_count<a>(c: &a mut C, kind: u64, ok: bool) -> bool {
+    if !ok && same(host::env("GRAIL_REMOVALS"), "2") {
+        // Where the validator kept a check the prover would have removed.
+        mut line := copy_bytes("kept ");
+        decimal(&mut line, kind);
+        line.push(32);
+        push_bytes(&mut line, position_text(&mut c, c.vd_at));
+        line.push(10);
+        host::print(line);
+    }
+    while c.vd_proposed.len() <= kind {
+        c.vd_proposed.push(0);
+        c.vd_accepted.push(0);
+    }
+    c.vd_proposed[kind] += 1;
+    if ok {
+        c.vd_accepted[kind] += 1;
+    }
+    return ok;
+}
+// `GRAIL_REMOVALS=1`: one line per compiler process with the proposed and accepted removals by kind.
+fn vd_report<a>(c: &a mut C) {
+    if (c.vd_proposed.len() == 0) || !same(host::env("GRAIL_REMOVALS"), "1") {
+        return;
+    }
+    mut line := copy_bytes("removals");
+    for k in c.vd_proposed.len() {
+        line.push(32);
+        decimal(&mut line, c.vd_accepted[k]);
+        line.push(47);
+        decimal(&mut line, c.vd_proposed[k]);
+    }
+    line.push(10);
+    host::print(line);
+    return;
+}
+fn vd_index<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64) -> bool {
+    c.vd_at = bracket;
+    vok := validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi);
+    return vd_count(&mut c, 0, vok);
+}
 fn pv_index_ok<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
     if c.raw != 0 {
         return false;
@@ -67537,7 +67639,8 @@ fn pv_index_ok<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> boo
         return false;
     }
     if c.forge_index != 0 {
-        return true;
+        // A forged claim: the validator alone decides (the forged-fact tests).
+        return vd_index(&mut c, bracket, lo, hi);
     }
     if !pv_ir_live(&c) || (bracket < 1) || (lo >= hi) {
         return false;
@@ -67575,7 +67678,7 @@ fn pv_index_ok<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> boo
     }
     c.pv_indexed.push(name.copy());
     if pv_index_interval(&mut c, name, lo, hi) {
-        return true;
+        return vd_index(&mut c, bracket, lo, hi);
     }
     mut used := 0;
     term := pv_term(&mut c, lo, &mut used);
@@ -67606,9 +67709,17 @@ fn pv_index_ok<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> boo
     }
     mut len := name.copy();
     push_bytes(&mut len, ".len");
-    return pv_implies(&facts, 0, term, len, 0 - off);
+    if !pv_implies(&facts, 0, term, len, 0 - off) {
+        return false;
+    }
+    return vd_index(&mut c, bracket, lo, hi);
 }
 // The interval reading for a vector: the index's largest value (pv_index_max) below `v.len`.
+// A prover term as the validator spells it: `v.len` stays, a name or a literal stays; anything else
+// (an opaque sum the prover could not settle) becomes a term the validator will not accept.
+fn pv_vd_term<a>(t: &a [u8]) -> u8[] {
+    return t.copy();
+}
 fn pv_index_interval<a, b>(c: &a mut C, name: &b [u8], lo: u64, hi: u64) -> bool {
     mut facts := Atom[];
     pv_ir_read(&mut c, &mut facts);
@@ -74937,8 +75048,14 @@ fn statement_body<a>(c: &a mut C) {
                     // `for x in v` reads element i after `i < n`, n the length when the loop began:
                     // in bounds while nothing in the body can change v's length (pv_len_untouched).
                     mut whole := false;
-                    if (iter_end == iter_at + 1) && (kind_at(&mut c, iter_at) == 1) && (c.raw == 0) && (c.verify_facts == 0) {
+                    if (iter_end == iter_at + 1) && (kind_at(&mut c, iter_at) == 1) && (c.raw == 0) {
                         whole = pv_len_untouched(&mut c, open, loopend, tok_text(&mut c, iter_at));
+                        if whole {
+                            seq := tok_text(&mut c, iter_at);
+                            c.vd_at = open;
+                            vok := validate::untouched(&c.toks, &c.src, seq, open, loopend);
+                            whole = vd_count(&mut c, 3, vok) && (c.verify_facts == 0);
+                        }
                     }
                     mut f := "rt_at";
                     if bytewise != 0 {
@@ -85239,6 +85356,9 @@ pub fn main() -> u64 {
         lv_stop: 0,
         lv_unresolved: 0,
         lv_paths_only: 0,
+        vd_proposed: u64[],
+        vd_accepted: u64[],
+        vd_at: 0,
         lv_no_replay: 0,
         lv_defers: u64[],
         place_pins: u64[],
@@ -86995,6 +87115,7 @@ pub fn main() -> u64 {
     }
     path := host::arg(1 + offset);
     target := c.target;
+    vd_report(&mut c);
     // Stack probes for frames over a page. The LLVM backend probes the functions it lifts itself
     // (`probe-stack`); the native remainder it hands back is probed below. Windows probes after the
     // frame line, which its unwind description ends with.

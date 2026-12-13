@@ -85,6 +85,10 @@ test-split:
 test-loan-facts:
     bun tools/loan-facts-test.mjs
 
+# Check removal: --verify-facts and the validator accept the same removals (docs/design/check-removal.md).
+test-check-removal:
+    bun tools/check-removal-test.mjs
+
 # Build cache (B1 stage 4): reuse what is unchanged, and nothing else.
 test-cache:
     bun tools/cache-test.mjs

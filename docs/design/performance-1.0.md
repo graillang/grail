@@ -239,3 +239,33 @@ rewrite now runs at `-O0` for ThinLTO parts (no optimisation pass, but the summa
 | 4 | Native SIMD dot product ~7× slower than release: vectors round-trip through memory | Done (above) for x86-64: 1.39 → 0.39 ns per element against 0.16-0.39 in release; mat4 2.6× and aos2soa 1.7× faster. Next: the index arithmetic around the loads, shuffles in registers, AArch64 |
 | 5 | map/filter/fold chain over 64-element batches ~1.7× a loop | Allocation gone: with borrow-by-default captures the adapters' `fold`s capture their callbacks by reference, so a pipeline makes no `rt_flat_box` and `@no_alloc` accepts it (`iter-adapter-chain-no-alloc`). Release 320 M → 259 M against 157 M (loop) and 234 M (one fold); dev 958 M → 773 M against 390 M. In release the chain is one loop, every closure inlined, at 18 instructions an element against the loop's 12: the slot of the innermost `f` is stored each turn because the trap path takes its address, and that store keeps the borrowed capture `r` from being hoisted (the lifted IR's `inttoptr` addresses may alias it); about 140 instructions a batch build and copy the three closure records. Dev is one loop too: the native optimiser inlines every closure into the innermost `fold`'s loop, at about 45 instructions an element against the loop's 30 |
 | 6 | Checked-arithmetic cost in release on `bench/` | Measured (above): 0% on the numeric kernels; json +4.6%, strings +5.3%, hashmap +34.7%. Range facts for the hashmap probe loops next |
+
+## Check removal under an independent validator
+
+Every bounds, overflow and SIMD-range check the native front end removes is now confirmed by
+`compiler/validate.grl`, which recomputes the premises for the exact access
+([check-removal.md](check-removal.md)). Six bench programs (matmul, sieve, sort, ecs, fnv, dot_f32)
+execute the same number of instructions as before, and all 18 keep the same residual checks.
+Compiling the compiler is within noise (19.0 s → 18.6 s). The compiler's own sources keep 13% of
+their proposed removals.
+
+### The witness scenario under checked arithmetic
+
+The [witness study](../../research/experiments/foundations44/witness/README.md) ran
+`if (a <= s.len()) && (i <= s.len() - b) { f32x4::load(s, i) }` for `a, b` in `0..16` with global
+wrapping, which no longer exists. `run_checked.py` reruns it under checked arithmetic. A subtraction
+that would wrap now traps before the load, so the load runs only where `i + b <= s.len()` holds
+exactly, and its four lanes are in bounds whenever `b >= 4`, for any `a`:
+
+| | wrap (original) | checked (now) |
+|---|---|---|
+| cases whose last-lane check is safe to remove (oracle, 65,536 states) | 78 / 256 | 192 / 256 |
+| removals the prover proposes | 78 | 78 |
+| removals the validator accepts | 78 (the study's own validator) | 78 |
+| unsafe removals | 0 | 0 |
+| `--verify-facts` at (4, 4) | check kept | check kept |
+
+The prover still reasons as if the subtraction could wrap, so it needs `a >= b` and leaves 114 safe
+removals in place. The validator's rule that a subtraction that ran did not trap (`s.len() - b`
+gives `s.len() >= b`) accepts all 192. Adding that fact to the prover is range-fact work (backlog 6,
+`impl/perf`). It goes through the validator like any other removal.
