@@ -14,9 +14,9 @@ use sync;
 // `remove` hand the old one back out of the shard lock. Moving the shards from Mutex to RwLock made lookups
 // about 1.6x faster under a read-mostly load (bench/shard_read.grl, docs/design/parking.md).
 pub struct Map<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned> {
-    pub shards: sync::RwLock<[K: V]>[],
-    pub seed0: u64,
-    pub seed1: u64
+    shards: sync::RwLock<[K: V]>[],
+    seed0: u64,
+    seed1: u64
 }
 
 struct Insert<K, V> {
@@ -87,33 +87,28 @@ impl<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned> Map<K,
         for i in 16 {
             shards.push(sync::RwLock<[K: V]>::new(hashmap::with_seed<K, V>(seed0, seed1)));
         }
-        Map { shards: shards, seed0: seed0, seed1: seed1 }
+        Map { shards, seed0, seed1 }
     }
-    pub fn insert<a>(&a self, key: K, value: V) -> V? {
+    pub fn insert(&self, key: K, value: V) -> V? {
         index := shard(self, &key);
         target := &self.shards[index];
-        target.write_with(
-            Insert { key: key, value: value },
-            |m: &mut [K: V],
-            job: Insert<K,
-            V>| -> V? m.insert(job.key, job.value)
-        )
+        target.write_with(Insert { key, value }, |m, job| m.insert(job.key, job.value))
     }
-    pub fn remove<a, b>(&a self, key: &b K) -> V? {
+    pub fn remove(&self, key: &K) -> V? {
         index := shard(self, key);
         target := &self.shards[index];
-        target.write_with(0, |m: &mut [K: V], unused: u64| -> V? m.remove(key))
+        target.write_with(0, |m, unused| m.remove(key))
     }
-    pub fn contains<a, b>(&a self, key: &b K) -> bool {
+    pub fn contains(&self, key: &K) -> bool {
         index := shard(self, key);
         target := &self.shards[index];
-        target.read_with(0, |m: &[K: V], unused: u64| -> bool m.contains(key))
+        target.read_with(0, |m, unused| m.contains(key))
     }
-    pub fn len<a>(&a self) -> u64 {
+    pub fn len(&self) -> u64 {
         mut total := 0;
         for i in self.shards.len() {
             target := &self.shards[i];
-            total += target.read_with(0, |m: &[K: V], unused: u64| -> u64 m.len());
+            total += target.read_with(0, |m, unused| m.len());
         }
         total
     }

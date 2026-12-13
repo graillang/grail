@@ -7,29 +7,29 @@ use io;
 // tasks keep running on the same workers.
 //
 // Addresses are IPv4 dotted quads (`"127.0.0.1"`); there is no name lookup. A stream or listener
-// owns one descriptor: `close` releases it, and because Grail has no destructor a value that is
-// simply dropped leaks its descriptor until the process exits.
+// owns one descriptor: `close` releases it. Neither has a destructor, so a value that is simply
+// dropped leaks its descriptor until the process exits.
 //
 // A refused or failed connection is an `io::Error`, whose `show` names the common cases. Reading a
 // closed connection is not an error: `read` returns 0 bytes and `read_all` returns what it got.
 
 // One open TCP connection.
 pub struct TcpStream {
-    pub fd: u64
+    fd: u64
 }
 
 // One listening TCP port.
 pub struct TcpListener {
-    pub fd: u64
+    fd: u64
 }
 
 // True for exactly four dot-separated decimal parts, each 0-255 and each with at least one digit.
-fn is_ipv4<a>(text: &a [u8]) -> bool {
+fn is_ipv4(text: &[u8]) -> bool {
     mut parts := 0;
     mut digits := 0;
     mut value := 0;
     for b in text {
-        if b == 46 {
+        if b == b'.' {
             if digits == 0 || parts == 3 {
                 return false;
             }
@@ -37,10 +37,10 @@ fn is_ipv4<a>(text: &a [u8]) -> bool {
             digits = 0;
             value = 0;
         } else {
-            if b < 48 || b > 57 || digits == 3 {
+            if b < b'0' || b > b'9' || digits == 3 {
                 return false;
             }
-            value = value * 10 + b.u64() - 48;
+            value = value * 10 + (b - b'0').u64();
             if value > 255 {
                 return false;
             }
@@ -60,10 +60,10 @@ pub fn connect(host_ip: string, port: u64) -> io::Error!TcpStream {
         return invalid();
     }
     fd := host::tcp_connect(host_ip, port);
-    if fd > 9223372036854775807 {
+    if fd > MAX_FD {
         return io::from_errno(0.wrap_sub(fd));
     }
-    TcpStream { fd: fd }
+    TcpStream { fd }
 }
 
 // Listens on `port`; port 0 asks the operating system for an unused port, which `port` reports.
@@ -127,6 +127,11 @@ impl TcpStream {
 }
 
 impl TcpListener {
+    // The underlying descriptor, for a host:: call this module does not wrap.
+    pub fn fd(&self) -> u64 {
+        self.fd
+    }
+
     // The port the listener is bound to (the operating system's choice when 0 was requested).
     pub fn port(&self) -> u64 {
         host::tcp_port(self.fd)
@@ -135,10 +140,10 @@ impl TcpListener {
     // Waits for the next connection.
     pub fn accept(&self) -> io::Error!TcpStream {
         fd := host::tcp_accept(self.fd);
-        if fd > 9223372036854775807 {
+        if fd > MAX_FD {
             return io::from_errno(0.wrap_sub(fd));
         }
-        TcpStream { fd: fd }
+        TcpStream { fd }
     }
 
     // Releases the descriptor; the listener cannot accept afterwards.
@@ -146,3 +151,6 @@ impl TcpListener {
         host::close(self.fd);
     }
 }
+
+// The runtime's socket calls answer a descriptor, or a negated errno: anything above this.
+const MAX_FD: u64 = 9223372036854775807;

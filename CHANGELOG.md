@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **net, concurrent_map:** `TcpStream`, `TcpListener` and `concurrent_map::Map` keep their fields private; `TcpListener::fd()` joins `TcpStream::fd()`.
+
 - **Test reuse:** With `grail test --reuse`, a test whose exact program (definition keys, standard library, compiler, flags and rules) previously passed reports `reused:passed` and is not run again. Only tests without host inputs, threads, clocks or processes are reused. Failures and other tests always run. [Test reuse](docs/design/edit-receipts.md#test-reuse).
 
 - **C records:** `@c struct` fields may declare defaults (`reserved: u32 = 0`) for `..` construction. The C layout is unchanged.
