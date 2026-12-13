@@ -974,6 +974,12 @@ struct C {
     lit_start: u64,
     lit_end: u64,
     lit_value: u64,
+    // The operand at token span [kn_start, kn_end) is a known integer constant of its type with the
+    // value kn_value: a named constant, a value parameter or a constant expression folded from them
+    // (expr_rest folds `N - 1`, `K / 1000`). Reset where each operand starts, so a match is fresh.
+    kn_start: u64,
+    kn_end: u64,
+    kn_value: u64,
     hints: u64[],
     tolerant: u64,
     retry: u64,
@@ -26364,6 +26370,9 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         lit_start: s.lit_start,
         lit_end: s.lit_end,
         lit_value: s.lit_value,
+        kn_start: s.kn_start,
+        kn_end: s.kn_end,
+        kn_value: s.kn_value,
         hints: copy_numbers(&s.hints),
         tolerant: s.tolerant,
         retry: s.retry,
@@ -33943,7 +33952,9 @@ fn constant_declaration<a>(c: &a mut C, pass: u64) {
     c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name,  public: constant_public, ty: ty, value: value, text: text });
     return;
 }
-fn constant_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
+// `start` is the token the name begins at (its module prefix, if any): an integer constant marks its
+// span as a known value (kn_start) for expr_rest to fold.
+fn constant_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8], start: u64) -> Val {
     mut mod_buf := copy_bytes(module);
     mut name_buf := copy_bytes(name);
     if find_constant_direct(&mut c, mod_buf, name_buf) == 0 {
@@ -34048,6 +34059,7 @@ fn constant_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
             if is_f32(&mut c, ty) {
                 return val(imm(&mut c, f64_bits_to_f32_bits(value)), ty);
             }
+            known_value(&mut c, start, value, ty);
             return val(imm(&mut c, value), ty);
         }
     }
@@ -54000,6 +54012,104 @@ fn checked_integer_op<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64, ok
     }
     return;
 }
+// An i64 product into %rax, branching to `ok` when it fits; falls through on overflow. The product
+// of the magnitudes must fit in 64 bits and then in the result's sign range.
+fn checked_mul_i64<a>(c: &a mut C, left: u64, right: u64, ok: u64) {
+    over := label(&mut c);
+    get(&mut c, right, "%rcx");
+    get(&mut c, left, "%rax");
+    o(&mut c, "movq %rax,%r10\nxorq %rcx,%r10\nmovq %rax,%rdx\nsarq $63,%rdx\nxorq %rdx,%rax\nsubq %rdx,%rax\n");
+    o(&mut c, "movq %rcx,%rdx\nsarq $63,%rdx\nxorq %rdx,%rcx\nsubq %rdx,%rcx\nmulq %rcx\n");
+    jump(&mut c, "jc", over);
+    o(&mut c, "shrq $63,%r10\nmovabsq $9223372036854775807,%rdx\naddq %r10,%rdx\ncmpq %rax,%rdx\n");
+    jump(&mut c, "jc", over);
+    // The sign back: negated when the operands' signs differ (%r10 is 1).
+    o(&mut c, "movq $0,%rdx\nsubq %r10,%rdx\nxorq %rdx,%rax\naddq %r10,%rax\n");
+    jump(&mut c, "jmp", ok);
+    mark(&mut c, over);
+    return;
+}
+// `x.checked_add(y)`, `x.checked_sub(y)`, `x.checked_mul(y)` on every integer width: `Some` of the
+// result, or `None` exactly where the operator would trap. Inline, with no call and no division.
+fn int_checked_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8], lstart: u64, dot_at: u64) -> Val {
+    // An untyped literal receiver (`5.checked_add(x)`) takes the other operand's type.
+    receiver_literal := (xty == 0) && (c.lit_start == lstart) && (c.lit_end == dot_at);
+    lvalue := c.lit_value;
+    lneg := c.lit_negative;
+    if !integer(&mut c, xty) {
+        mut msg := copy_bytes(name);
+        push_bytes(&mut msg, " takes an integer receiver");
+        fail(&mut c, msg);
+    }
+    mut ty := xty;
+    ystart := c.pos;
+    mut y := expr(&mut c, 0);
+    yend := c.pos;
+    expect(&mut c, ")");
+    y = deref(&mut c, y);
+    if receiver_literal && (ty_kind(&mut c, y.ty) == 18) {
+        if literal_fits(&mut c, y.ty, lvalue, lneg) == 0 {
+            c.pos = lstart;
+            fail(&mut c, literal_range_msg_v(&mut c, y.ty, lvalue, lneg));
+        }
+        ty = y.ty;
+    }
+    y = adopt_value(&mut c, y, ystart, yend, ty);
+    require_type(&mut c, y.ty, ty);
+    observe(&mut c, xt);
+    observe(&mut c, y.t);
+    mut k := 43;
+    if same(name, "checked_sub") {
+        k = 45;
+    } else if same(name, "checked_mul") {
+        k = 42;
+    }
+    fits := label(&mut c);
+    // `x.checked_add(y)?` in a function returning an optional: the overflow branch is the None exit
+    // itself, and no optional is built on either path.
+    fused := (kind(&mut c) == 63) && (c.raw == 0) && (c.in_defer == 0) && is_option_storage(&mut c, c.result);
+    if fused {
+        advance(&mut c);
+    }
+    if (k == 42) && (ty == 0) {
+        get(&mut c, y.t, "%rcx");
+        get(&mut c, xt, "%rax");
+        o(&mut c, "mulq %rcx\n");
+        jump(&mut c, "jnc", fits);
+    } else if (k == 42) && (ty_arg(&mut c, ty) == 64) {
+        checked_mul_i64(&mut c, xt, y.t, fits);
+    } else {
+        checked_integer_op(&mut c, k, xt, y.t, ty, fits);
+    }
+    if fused {
+        before := ownership::snapshot(&c.check);
+        return_none(&mut c);
+        mark(&mut c, fits);
+        ownership::restore(&mut c.check, &before);
+        return val(save(&mut c), ty);
+    }
+    tag := fresh(&mut c);
+    payload := fresh(&mut c);
+    done := label(&mut c);
+    bool_store(&mut c, tag, true);
+    bool_store(&mut c, payload, false);
+    jump(&mut c, "jmp", done);
+    mark(&mut c, fits);
+    o(&mut c, "movq %rax,");
+    stack_slot(&mut c, payload);
+    c.out.push(10);
+    bool_store(&mut c, tag, false);
+    mark(&mut c, done);
+    opt := make_option_type(&mut c, ty);
+    mut slot := 0;
+    if framed(&mut c, opt) {
+        slot = enum_frame(&mut c, tag, payload, opt, ty);
+    } else {
+        slot = invoke(&mut c, "rt_enum", two(tag, payload));
+    }
+    own(&mut c, slot, opt);
+    return val(slot, opt);
+}
 fn int_binary<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
     // Sized integers are canonical (sign-extended) words, so most operations are emitted inline.
     bits := ty_arg(&mut c, ty);
@@ -54103,6 +54213,55 @@ fn int_binary<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
                 mark(&mut c, done);
             }
         }
+        return val(save(&mut c), ty);
+    }
+    if (k == 271) || (k == 272) {
+        // A shift by `n < bits` (anything else traps): a left shift drops the bits past the width
+        // and keeps the word canonical (sign- or zero-extended); a right shift of a canonical word
+        // is logical for an unsigned type and arithmetic (rounding down) for a signed one.
+        limit := imm(&mut c, bits - 1);
+        get(&mut c, right, "%rcx");
+        get(&mut c, limit, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        ok := label(&mut c);
+        jump(&mut c, "jnc", ok);
+        site_kind(&mut c, 2);
+        call_out(&mut c, "rt_abort");
+        mark(&mut c, ok);
+        get(&mut c, right, "%rcx");
+        get(&mut c, left, "%rax");
+        mut op := "shlq";
+        if k == 272 {
+            op = "shrq";
+            if signed != 0 {
+                op = "sarq";
+            }
+        }
+        o(&mut c, op);
+        if (c.target == 0) || (c.target == 3) {
+            o(&mut c, " %cl,%rax\n");
+        } else {
+            o(&mut c, " %rcx,%rax\n");
+        }
+        if (k == 271) && (bits < 64) {
+            o(&mut c, "shlq $");
+            on(&mut c, 64 - bits);
+            if signed != 0 {
+                o(&mut c, ",%rax\nsarq $");
+            } else {
+                o(&mut c, ",%rax\nshrq $");
+            }
+            on(&mut c, 64 - bits);
+            o(&mut c, ",%rax\n");
+        }
+        return val(save(&mut c), ty);
+    }
+    if (k == 42) && (signed != 0) {
+        ok := label(&mut c);
+        checked_mul_i64(&mut c, left, right, ok);
+        site_kind(&mut c, 2);
+        call_out(&mut c, "rt_abort");
+        mark(&mut c, ok);
         return val(save(&mut c), ty);
     }
     code := int_code(&mut c, ty);
@@ -58590,6 +58749,9 @@ fn scalar_postfix_name<a>(name: &a [u8]) -> bool {
     if same(name, "wrap_add") || same(name, "wrap_sub") || same(name, "wrap_mul") || same(name, "wrap_pow") {
         return true;
     }
+    if same(name, "checked_add") || same(name, "checked_sub") || same(name, "checked_mul") {
+        return true;
+    }
     if starts_with(name, "wrap_") {
         rest := name[5..].copy();
         return int_name(rest) != 0;
@@ -58612,6 +58774,9 @@ fn scalar_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8], lstart: u6
     }
     if same(name, "wrap_add") || same(name, "wrap_sub") || same(name, "wrap_mul") || same(name, "wrap_pow") {
         return int_wrap_method(&mut c, xt, xty, name, lstart, dot_at);
+    }
+    if same(name, "checked_add") || same(name, "checked_sub") || same(name, "checked_mul") {
+        return int_checked_method(&mut c, xt, xty, name, lstart, dot_at);
     }
     if same(name, "canonical_bits") || same(name, "canonicalize_nan") {
         // The observation point of the NaN rule: arithmetic may leave any quiet NaN, so a program
@@ -59245,7 +59410,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
         // `mode.u8()`, `mode.i32()`, `mode.wrap_u8()`: a typed enum converts as its repr does.
         if !written && (typed_enum(&mut c, xty) != NO_TYPE) && scalar_postfix_name(name)
             && !same(name, "ptr") && !same(name, "mut_ptr") && !starts_with(name, "wrap_a") && !starts_with(name, "wrap_s")
-            && !starts_with(name, "wrap_m") && !starts_with(name, "wrap_p") {
+            && !starts_with(name, "wrap_m") && !starts_with(name, "wrap_p") && !starts_with(name, "checked_") {
             raw := typed_enum_value(&mut c, xt, xty);
             return scalar_method(&mut c, raw.t, raw.ty, name, lstart, dot_at, targ);
         }
@@ -62171,10 +62336,13 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         name_text := tok_text(&mut c, c.pos);
         vp := value_param(&mut c, name_text);
         if (vp != 0) && (next_kind(&mut c) != 40) {
+            at := c.pos;
             advance(&mut c);
             v := value_param_value(&mut c, vp - 1);
             c.ct_unbound = 0;
-            return val(imm(&mut c, v.value), c.type_bounds[vp - 1] / 8);
+            vty := c.type_bounds[vp - 1] / 8;
+            known_value(&mut c, at, v.value, vty);
+            return val(imm(&mut c, v.value), vty);
         }
     }
     if (k == 1) && (is(&mut c, "size_of") || is(&mut c, "align_of")) && ((next_kind(&mut c) == 40) || (next_kind(&mut c) == 60)) {
@@ -62358,6 +62526,11 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         if (c.fexpr_start == istart) && (c.fexpr_end == iend) {
             c.fexpr_start = pstart;
             c.fexpr_end = c.pos;
+        }
+        // A known constant in parentheses is known: `(K - 1) * 2` folds whole.
+        if (c.kn_start == istart) && (c.kn_end == iend) {
+            c.kn_start = pstart;
+            c.kn_end = c.pos;
         }
         return v;
     }
@@ -62985,7 +63158,7 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
             if function != 0 {
                 return function_value(&mut c, function - 1);
             }
-            constant := constant_value(&mut c, qmod, second);
+            constant := constant_value(&mut c, qmod, second, here_pos - 1);
             if constant.ty != NO_TYPE {
                 return constant;
             }
@@ -63176,7 +63349,7 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         }
         return captured;
     }
-    constant := constant_value(&mut c, m, first);
+    constant := constant_value(&mut c, m, first, here_pos - 1);
     if constant.ty != NO_TYPE {
         return constant;
     }
@@ -63188,7 +63361,8 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
     if vp != 0 {
         v := value_param_value(&mut c, vp - 1);
         c.ct_unbound = 0;
-        mut vty := c.type_bounds[vp - 1] / 8;
+        vty := c.type_bounds[vp - 1] / 8;
+        known_value(&mut c, here_pos - 1, v.value, vty);
         return val(imm(&mut c, v.value), vty);
     }
     function := find_func(&mut c, m, first);
@@ -63201,7 +63375,7 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
     }
     imp_val := resolve_import_full(&mut c, first);
     if imp_val.found != 0 {
-        ic := constant_value(&mut c, imp_val.module, imp_val.name);
+        ic := constant_value(&mut c, imp_val.module, imp_val.name, here_pos - 1);
         if ic.ty != NO_TYPE {
             return ic;
         }
@@ -63632,6 +63806,26 @@ fn refuse_unmarked_propagation<a, b>(c: &a mut C, ty: u64, operator: &b [u8]) {
     fail(&mut c, said);
     return;
 }
+// The exit of `?` on a None in a function returning an optional: None, rebuilt at the declared
+// optional type (it carries no payload and therefore no loan, where returning the operand's own
+// `Option<&T>` would let its conservative source bonds escape), after the exit's cleanup.
+fn return_none<a>(c: &a mut C) {
+    result := c.result;
+    tag := imm(&mut c, 1 - success_variant(&mut c, ty_arg(&mut c, result)));
+    payload := imm(&mut c, 0);
+    mut returned := 0;
+    if framed(&mut c, result) {
+        returned = enum_frame(&mut c, tag, payload, result, 1);
+    } else {
+        returned = invoke(&mut c, "rt_enum", two(tag, payload));
+    }
+    own(&mut c, returned, result);
+    move_out(&mut c, val(returned, result));
+    exit_cleanup(&mut c, 0, 0, 1, 0, 0);
+    return_value(&mut c, returned, result);
+    o(&mut c, "leave\nret\n");
+    return;
+}
 // `?` returns the failure of a `T?`, `E!T` or `!T`; `unwrap` 2 is `x.expect(reason)` and 1 a map
 // lookup by index, which both trap on it instead. The branch is chosen by tag, never by payload type.
 fn propagate<a>(c: &a mut C, v: Val, unwrap: u64) -> Val {
@@ -63667,22 +63861,7 @@ fn propagate<a>(c: &a mut C, v: Val, unwrap: u64) -> Val {
     } else {
         result := c.result;
         if is_option_storage(&mut c, x.ty) && is_option_storage(&mut c, result) {
-            // The failure branch is None: it carries no payload and therefore no loan.
-            // Rebuild it at the declared optional type rather than returning an
-            // Option<&T> object whose conservative source bonds would escape.
-            tag := imm(&mut c, failure);
-            payload := imm(&mut c, 0);
-            mut returned := 0;
-            if framed(&mut c, result) {
-                returned = enum_frame(&mut c, tag, payload, result, 1);
-            } else {
-                returned = invoke(&mut c, "rt_enum", two(tag, payload));
-            }
-            own(&mut c, returned, result);
-            move_out(&mut c, val(returned, result));
-            exit_cleanup(&mut c, 0, 0, 1, 0, 0);
-            return_value(&mut c, returned, result);
-            o(&mut c, "leave\nret\n");
+            return_none(&mut c);
         } else {
             if c.raw == 0 {
                 diag_help(&mut c, "turn the absence into a failure first: `x.ok_or(error)?`");
@@ -65403,6 +65582,7 @@ fn expr_expected<a>(c: &a mut C, min: u64, expected: u64) -> Val {
             immediate_call_hint(&mut c);
         }
     }
+    c.kn_end = 0;
     mut first := val(0, 0);
     if is(&mut c, "[") {
         first = map_expression(&mut c, expected);
@@ -65597,6 +65777,10 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
                                 left_cf = false;
                                 continue;
                             }
+                            // The left operand, [lstart, here), is a known constant (kn_start).
+                            lknown := (c.kn_end == c.pos) && (c.kn_start == lstart);
+                            lkv := c.kn_value;
+                            llit_v := left_lit;
                             advance(&mut c);
                             if (k == 271) || (k == 272) {
                                 advance(&mut c);
@@ -65767,6 +65951,10 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
                             }
                             mut right := expr_expected(&mut c, p + (k != 267).u64(), rexpected);
                             rend := c.pos;
+                            rknown := (c.kn_end == rend) && (c.kn_start == rstart);
+                            rkv := c.kn_value;
+                            rlitv := (c.lit_start == rstart) && (c.lit_end == rend) && (c.lit_negative == 0);
+                            rlv := c.lit_value;
                             // `x == None` / `x != None`: a bare None on the right takes the left
                             // operand's optional type.
                             if (c.none_start == rstart) && (c.none_end == rend) && (ty != 0) && is_option_storage(&mut c, ty) {
@@ -65945,6 +66133,33 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
                                     left_fexpr = true;
                                     c.fexpr_start = lstart;
                                     c.fexpr_end = rend;
+                                }
+                            }
+                            // A constant expression over named constants and literals (`N - 1`,
+                            // `K / 1000`) is folded at its type, as two untyped literals are above;
+                            // one that would trap is left to trap where it is written.
+                            if (c.raw == 0) && (lknown || (llit_v && (lneg == 0))) && (rknown || rlitv) && (lknown || rknown)
+                                && fold_type(&mut c, ty) && ((ty == rty) || (((k == 271) || (k == 272)) && fold_type(&mut c, rty))) {
+                                mut a := lkv;
+                                if !lknown {
+                                    a = lvalue;
+                                }
+                                mut b := rkv;
+                                if !rknown {
+                                    b = rlv;
+                                }
+                                folded := fold_typed(&mut c, k, ty, a, b);
+                                if folded[0] != 0 {
+                                    t = imm(&mut c, folded[1]);
+                                    c.kn_start = lstart;
+                                    c.kn_end = rend;
+                                    c.kn_value = folded[1];
+                                    left_lit = false;
+                                    left_flit = false;
+                                    left_fexpr = false;
+                                    left_cf = false;
+                                    lend = rend;
+                                    continue;
                                 }
                             }
                             // References to text compare and concatenate like the text itself.
@@ -67868,6 +68083,69 @@ fn fold_constant(k: u64, a: u64, b: u64) -> u64[] {
         return u64[1, a ^ b];
     }
     return u64[0, 0];
+}
+// Whether expr_rest folds constant operands of type `ty`: u64 and the sized integers.
+fn fold_type<a>(c: &a mut C, ty: u64) -> bool {
+    return (ty == 0) || (is_type_id(ty) && (ty_kind(&mut c, ty) == 18));
+}
+// Marks the operand at [start, c.pos) as the known constant `value` of type `ty` (see kn_start).
+fn known_value<a>(c: &a mut C, start: u64, value: u64, ty: u64) {
+    if fold_type(&mut c, ty) {
+        c.kn_start = start;
+        c.kn_end = c.pos;
+        c.kn_value = value;
+    }
+    return;
+}
+// [1, value] when `a OP b` on two constants of the integer type `ty` gives the value the operation
+// computes at run time without trapping, else [0, 0]: an operation that would trap is left to trap
+// where it is written. Signed operands and results are folded only when non-negative.
+fn fold_typed<a>(c: &a mut C, k: u64, ty: u64, a: u64, b: u64) -> u64[] {
+    mut bits := 64;
+    mut signed := 0;
+    if ty != 0 {
+        bits = ty_arg(&mut c, ty);
+        signed = ty_mode(&mut c, ty);
+    }
+    mut max := 18446744073709551615;
+    if bits < 64 {
+        max = (1 << bits) - 1;
+    }
+    if signed != 0 {
+        max = max >> 1;
+    }
+    if (max < a) || (((k != 271) && (k != 272)) && (max < b)) {
+        return u64[0, 0];
+    }
+    mut r := 0;
+    if (k == 271) || (k == 272) {
+        if bits <= b {
+            return u64[0, 0];
+        }
+        if k == 272 {
+            return u64[1, a >> b];
+        }
+        // A left shift drops the bits past the width, as it does at run time.
+        r = a.wrap_mul(1 << b);
+        if bits < 64 {
+            r = r & ((1 << bits) - 1);
+        }
+        if max < r {
+            return u64[0, 0];
+        }
+        return u64[1, r];
+    }
+    if (k == 38) || (k == 124) || (k == 94) {
+        return fold_constant(k, a, b);
+    }
+    if (k != 43) && (k != 45) && (k != 42) && (k != 47) && (k != 37) {
+        return u64[0, 0];
+    }
+    folded := fold_constant(k, a, b);
+    if (folded[0] == 0) || (max < folded[1]) {
+        return u64[0, 0];
+    }
+    return folded;
 }
 // A statement builtin (`drop(x)`, `write(...)`, `assert(...)`) only when the name is followed by
 // `(` and is not shadowed by a local; consumes the name on success. A binding named `write` or
@@ -80575,6 +80853,9 @@ pub fn main() -> u64 {
         lit_start: 0,
         lit_end: 0,
         lit_value: 0,
+        kn_start: 0,
+        kn_end: 0,
+        kn_value: 0,
         hints: u64[],
         tolerant: 0,
         retry: 0,

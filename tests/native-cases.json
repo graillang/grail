@@ -21531,6 +21531,103 @@
     "signal": "SIGABRT"
   },
   {
+    "name": "const-expr-folds-named-constants",
+    "source": "N := 1_000_000;\nconst K: u64 = 3000;\nconst S: u32 = 3;\nconst BIG: u8 = 200;\n\nfn scale(x: u64) -> u64 {\n    x * (K / 1000) + (N - 1)\n}\n\nfn ceil_div(x: u64) -> u64 {\n    (x + (N - 1)) / N\n}\n\nfn pair(x: u64) -> u64 {\n    x + (K - 1) * 2\n}\n\nfn shifted(x: u32) -> u32 {\n    x << (S + 1)\n}\n\nfn sum_of<@m: u64>(x: u64) -> u64 {\n    x + (m * 2 - 1)\n}\n\nfn main() {\n    println(scale(5));\n    println(ceil_div(2_500_000));\n    println(pair(2));\n    println(shifted(3));\n    println(sum_of<10>(1));\n    println((BIG - 100).u64() * (K - 2999));\n}\n",
+    "stdout": "1000014\n3\n6000\n48\n20\n100\n",
+    "asmAbsent": [
+      {
+        "in": "f_4_main_scale",
+        "text": "divq"
+      },
+      {
+        "in": "f_4_main_scale",
+        "text": "subq $1"
+      },
+      {
+        "in": "f_4_main_pair",
+        "text": "$3000,"
+      }
+    ],
+    "targets": [
+      "x86_64"
+    ],
+    "note": "an expression over named constants, value parameters and literals is folded at its type: `K / 1000` and `N - 1` cost nothing at run time"
+  },
+  {
+    "name": "const-expr-overflow-still-traps",
+    "source": "const BIG: u8 = 200;\nfn main() {\n    x := BIG + BIG;\n    println(x);\n}\n",
+    "signal": "SIGABRT",
+    "stderr": "error: arithmetic overflow",
+    "note": "a constant expression that would overflow is not folded: it traps where it is written, as at run time"
+  },
+  {
+    "name": "sized-shift-inline",
+    "source": "fn mix(x: u32, a: u64, b: u32) -> u32 {\n    (x << a) ^ (x >> b)\n}\n\nfn signed(x: i16, n: u64) -> i16 {\n    (x << n) + (x >> n)\n}\n\nfn wide(x: i64, n: u64) -> i64 {\n    x >> n\n}\n\nfn main() {\n    println(mix(4294967295, 31, 31));\n    println(mix(2463534242, 13, 17));\n    println(signed(-32768, 1));\n    println(signed(16385, 1));\n    println(signed(-5, 0));\n    println(wide(-9, 2));\n    b: u8 = 200;\n    println(b << 1);\n    println(b >> 7);\n}\n",
+    "stdout": "2147483649\n3516139883\n-16384\n-24574\n-10\n-3\n144\n1\n",
+    "asmAbsent": [
+      {
+        "in": "f_4_main_mix",
+        "text": "rt_int"
+      },
+      {
+        "in": "f_4_main_signed",
+        "text": "rt_int"
+      },
+      {
+        "in": "f_4_main_wide",
+        "text": "rt_int"
+      }
+    ],
+    "targets": [
+      "x86_64"
+    ],
+    "note": "shifts of every integer width are inline: a left shift drops the bits past the width, a right shift is arithmetic for a signed type, and a count of the width or more traps"
+  },
+  {
+    "name": "i64-multiply-inline",
+    "source": "fn mul(a: i64, b: i64) -> i64 {\n    a * b\n}\n\nfn main() {\n    println(mul(-3037000499, 3037000499));\n    println(mul(-4611686018427387904, 2));\n    println(mul(-7, -6));\n    println(mul(0, -9223372036854775807));\n    println(mul(3037000500, 3037000500));\n}\n",
+    "stdout": "-9223372030926249001\n-9223372036854775808\n42\n0\n",
+    "signal": "SIGABRT",
+    "stderr": "error: arithmetic overflow",
+    "asmAbsent": [
+      {
+        "in": "f_4_main_mul",
+        "text": "rt_int"
+      },
+      {
+        "in": "f_4_main_mul",
+        "text": "divq"
+      }
+    ],
+    "targets": [
+      "x86_64"
+    ],
+    "note": "an i64 product is checked inline (the magnitudes' product must fit, then the sign range): no runtime call and no division"
+  },
+  {
+    "name": "checked-ops-inline",
+    "source": "fn parse(text: &[u8]) -> u64? {\n    mut value: u64 = 0;\n    for b in text {\n        value = value.checked_mul(10)?.checked_add((b - b'0').u64())?;\n    }\n    Some(value)\n}\n\nfn narrow(a: i8, b: i8) -> i8? {\n    Some(a.checked_mul(b)?.checked_sub(1)?)\n}\n\nfn wide(a: i64, b: i64) -> i64? {\n    a.checked_mul(b)\n}\n\nfn main() {\n    println(parse(b\"18446744073709551615\") ?? 0);\n    println(parse(b\"18446744073709551616\").is_none());\n    println(parse(b\"99999999999999999999\").is_none());\n    println(narrow(11, 11) ?? 0);\n    println(narrow(-128, 1).is_none());\n    println(wide(-9223372036854775807, 1) ?? 0);\n    println(wide(-4611686018427387904, 2) ?? 0);\n    println(wide(4611686018427387904, 2).is_none());\n    x: u16 = 65535;\n    println(x.checked_add(1).is_none());\n    println(x.checked_sub(65535) ?? 1);\n    println(3.checked_sub(4).is_none());\n}\n",
+    "stdout": "18446744073709551615\ntrue\ntrue\n120\ntrue\n-9223372036854775807\n-9223372036854775808\ntrue\ntrue\n0\ntrue\n",
+    "asmAbsent": [
+      {
+        "in": "f_4_main_parse",
+        "text": "divq"
+      },
+      {
+        "in": "f_4_main_parse",
+        "text": "checked_"
+      },
+      {
+        "in": "f_4_main_wide",
+        "text": "call"
+      }
+    ],
+    "targets": [
+      "x86_64"
+    ],
+    "note": "`checked_add`, `checked_sub` and `checked_mul` are inline on every width, and `x.checked_mul(10)?` in a function returning an optional exits on the overflow branch itself"
+  },
+  {
     "name": "const-integer-conversion-call",
     "note": "An integer conversion (`u8(x)`, `u64(x)`) folds in a constant.",
     "source": "const SMALL: u8 = 200.u8();\nconst WIDE: u64 = SMALL.u64() * 2;\nconst BACK: u16 = (WIDE - 100).u16();\nconst MASK: u32 = SMALL.u32() << 8;\nfn main() {\n    println(SMALL);\n    println(WIDE);\n    println(BACK);\n    println(MASK);\n}\n",

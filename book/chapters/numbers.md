@@ -26,7 +26,9 @@ Every integer type has Rust's everyday methods, with no `use` line: `min`, `max`
 `abs` and `signum` (signed types), `checked_add`, `checked_sub`, `checked_mul` and `checked_div`
 (`None` on overflow or a zero divisor), `saturating_add` and `saturating_sub`, `wrap_add`,
 `wrap_sub`, `wrap_mul` and `wrap_pow` (modulo the type's own width), `count_ones`, `leading_zeros` and
-`trailing_zeros` (a `u32`, counted in the type's width) and `to_string`.
+`trailing_zeros` (a `u32`, counted in the type's width) and `to_string`. `checked_add`, `checked_sub`
+and `checked_mul` compile to the operation and a branch on its overflow, so a parser's
+`value.checked_mul(10)?.checked_add(digit)?` costs no more than the check `*` and `+` make anyway.
 
 ```grl
 fn main() {
