@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Or-patterns bind:** `A(x) | B(x) => ..` binds `x` when every alternative names it and the payload types agree.
+
 - **Nested patterns:** enum arms accept literals, ranges and variants inside a payload (`Some(0)`, `B(Inner(1..=9))`). Partial arms combine for exhaustiveness, a missing payload is named, and nested scalars bind by copy.
 
 - **Closures:** A callback parameter is called directly, an `FnMut` one too (`fn apply(f: FnMut(u64) -> u64, x: u64) -> u64 { f(x) }`): the `mut call := f;` rebinding is no longer needed. A local binding holding an `FnMut` closure still needs `mut`.

@@ -14,8 +14,9 @@ Wherever the enum type is already known - a typed binding, a parameter, a return
 a `match` on it - a variant can be written with a leading dot: `.Square(4)`, `.Empty`. An enum can
 also fix its representation and discriminants, as C and Rust's `#[repr(u8)]` do:
 `enum Blend: u8 { Opaque = 0, Alpha = 1, Additive = 4 }`, and `mode.u8()` reads the discriminant
-back. Arms may join alternatives with `|` (`.Alpha | .Additive => ...`), and `match` works on text
-too (`match cmd { "quit" | "exit" => ..., _ => ... }`).
+back. Arms may join alternatives with `|` (`.Alpha | .Additive => ...`); each alternative may bind
+the same name to payloads of one type (`Left(n) | Right(n) => n`). `match` also works on text
+(`match cmd { "quit" | "exit" => ..., _ => ... }`).
 
 A payload may itself be a pattern: `Some(0) => ...`, `Pressed(true) => ...` or
 `Shape(.Circle(_)) => ...`. A nested pattern is tested in place and takes nothing from the value.

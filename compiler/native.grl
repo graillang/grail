@@ -74859,14 +74859,60 @@ fn enum_pattern_name<a>(c: &a mut C, d: u64) -> u8[] {
     }
     return name;
 }
-// `(_)` after one alternative of an or-pattern: the arm covers several variants, so it can bind no
-// payload (each variant's payload has its own type).
-fn enum_alternative_payload<a>(c: &a mut C) {
+// `(_)` or `(name)` after one alternative of an or-pattern: the binder, or empty. Every
+// alternative of an arm binds the same name to payloads of one type (checked by the caller).
+fn enum_alternative_payload<a>(c: &a mut C) -> u8[] {
     expect(&mut c, "(");
+    mut name := u8[];
     if !eat(&mut c, "_") {
-        fail(&mut c, "an arm with several variants (`A(_) | B(_) =>`) binds no payload: write `_`, or give each variant its own arm");
+        if kind(&mut c) != 1 {
+            fail(&mut c, "an alternative of a `|` arm binds a name or `_`: nested patterns need an arm of their own");
+        }
+        name = ident(&mut c);
     }
     expect(&mut c, ")");
+    return name;
+}
+// A payload bound in place of an or-pattern arm: a scalar is copied; by reference, a reference of the
+// scrutinee's mode; by value, the payload is taken out and the enum's own block freed.
+fn bind_or_payload<a, b>(c: &a mut C, name: &b [u8], xt: u64, xty: u64, pty: u64, byref: u64, refmode: u64) {
+    if scalar(&mut c, pty) {
+        value := rec_load(&mut c, xt, 1, 0);
+        bind(&mut c, name.copy(), pty, value, 0);
+        return;
+    }
+    if byref != 0 {
+        at := payload_ref_word(&mut c, xt, xty, pty);
+        n := payload_reference(&mut c, at, xty, pty);
+        refty := reference_type(&mut c, pty, refmode);
+        root := place_of(&mut c, xt);
+        target := member_place(&mut c, root, 1, pty);
+        authority := authority_of(&mut c, xt);
+        c.resources.push(Resource {
+            slot: n,
+            ty: refty,
+            flag: 0,
+            base: xt + 1,
+            field: 1,
+            via: 1,
+            place: 0,
+            target: target,
+            authority: authority,
+        });
+        r := borrow_reference(&mut c, n, refty, xt, target, refmode);
+        bind(&mut c, name.copy(), r.ty, r.t, 0);
+        return;
+    }
+    payload := payload_load(&mut c, xt, xty, pty);
+    own(&mut c, payload, pty);
+    source := place_of(&mut c, xt);
+    dest := place_of(&mut c, payload);
+    if contains_borrow(&mut c, pty, 0) {
+        transfer_bonds(&mut c, source, dest);
+    }
+    stored_source(&mut c, payload, pty);
+    free_enum_shell(&mut c, xt, xty);
+    bind(&mut c, name.copy(), pty, payload, 0);
     return;
 }
 // Compares the scrutinee's tag with variant `k`'s, leaving the flags for a `je`/`jne`: the index
@@ -75224,7 +75270,9 @@ fn enum_or_arm<a, b>(
     byref: u64,
     borrowed: bool,
     sslot: u64,
-    sty: u64
+    sty: u64,
+    binder: &b [u8],
+    refmode: u64
 ) -> u64 {
     body := label(&mut c);
     next := label(&mut c);
@@ -75242,12 +75290,21 @@ fn enum_or_arm<a, b>(
     }
     jump(&mut c, "jmp", next);
     mark(&mut c, body);
+    mark := c.locals.len();
+    payloads := c.resources.len();
+    mut taken := false;
+    if binder.len() != 0 {
+        pty := field_type(&mut c, xty, alts[0]);
+        if guarded && (byref == 0) && !scalar(&mut c, pty) {
+            fail(&mut c, "a guard cannot inspect a payload this arm moves: match by reference (`match &x`), or test the payload in the arm body");
+        }
+        taken = (byref == 0) && !scalar(&mut c, pty);
+        bind_or_payload(&mut c, binder, xt, xty, pty, byref, refmode);
+    }
     if eat(&mut c, "if") {
         before.* = arm_guard(&mut c, next, &before);
     }
-    mark := c.locals.len();
-    payloads := c.resources.len();
-    if (byref == 0) && !typed {
+    if (byref == 0) && !typed && !taken {
         get(&mut c, xt, "%rdi");
         drop_call(&mut c, xty);
     }
@@ -75356,6 +75413,7 @@ fn match_statement<a>(c: &a mut C) {
         mut pattern := 0;
         mut union_arm := 0;
         mut alts := u64[];
+        mut alt_binders := u8[][];
         if is(&mut c, "_") {
             advance(&mut c);
             name = copy_bytes("_");
@@ -75379,9 +75437,11 @@ fn match_statement<a>(c: &a mut C) {
                 if is_at(&mut c, after, "|") {
                     alts.push(variant_lookup(&mut c, d, &mut vslots, &mut vkeys, &mut vnames, name));
                     while true {
+                        mut named := u8[];
                         if is(&mut c, "(") {
-                            enum_alternative_payload(&mut c);
+                            named = enum_alternative_payload(&mut c);
                         }
+                        alt_binders.push(named);
                         if !eat(&mut c, "|") {
                             break;
                         }
@@ -75446,7 +75506,20 @@ fn match_statement<a>(c: &a mut C) {
             fail(&mut c, "_ arm must be last");
         }
         if alts.len() != 0 {
-            alt_next := enum_or_arm(&mut c, &alts, &mut seen, &mut hit, &mut before, tag, typed, d, xt, x.ty, byref, borrowed, sslot, sty);
+            // `A(v) | B(v)`: every alternative binds the same name to payloads of one type.
+            mut or_binder := u8[];
+            if alt_binders.len() != 0 {
+                or_binder = alt_binders[0].copy();
+            }
+            for i in alt_binders.len() {
+                if !same(alt_binders[i], or_binder) {
+                    fail(&mut c, "every alternative of a `|` arm binds the same names: write the same binder, or `_`, in each");
+                }
+                if (or_binder.len() != 0) && (same_type(&mut c, field_type(&mut c, x.ty, alts[i]), field_type(&mut c, x.ty, alts[0])) == 0) {
+                    fail(&mut c, "a name bound in every alternative of a `|` arm needs payloads of one type");
+                }
+            }
+            alt_next := enum_or_arm(&mut c, &alts, &mut seen, &mut hit, &mut before, tag, typed, d, xt, x.ty, byref, borrowed, sslot, sty, &or_binder, refmode);
             if c.terminated == 0 {
                 edge := ownership::snapshot(&c.check);
                 if have != 0 {
