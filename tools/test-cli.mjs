@@ -98,6 +98,17 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks += 2;
 }
 
+// After a postfix dereference an operator is binary (`hash.* ^ x` once lost its space), and a generic
+// list holding a callable bound with a reference, an optional or an error type stays generic, in a
+// method as at the top level (`pub fn any<Cb: FnMut(&u64) -> bool>` once came out spaced as compares).
+{
+  const bounds = join(work, 'bounds.grl');
+  writeFileSync(bounds, "struct S {\n    v: u64\n}\nimpl S {\n    pub fn any<Cb: FnMut(&u64) -> bool>(&self, test: Cb) -> bool {\n        false\n    }\n}\npub fn top<Cb: FnMut(&u64) -> bool>(s: &S, test: Cb) -> bool {\n    false\n}\nfn f(hash: &mut u64, value: u64, a: u64) -> u64 {\n    hash.* = hash.* ^ ((value >> 8) & 255);\n    b := a ^ (value & 3);\n    b\n}\n");
+  run(['fmt', bounds]);
+  assert.equal(readFileSync(bounds, 'utf8'), "struct S {\n    v: u64\n}\nimpl S {\n    pub fn any<Cb: FnMut(&u64) -> bool>(&self, test: Cb) -> bool {\n        false\n    }\n}\npub fn top<Cb: FnMut(&u64) -> bool>(s: &S, test: Cb) -> bool {\n    false\n}\nfn f(hash: &mut u64, value: u64, a: u64) -> u64 {\n    hash.* = hash.* ^ ((value >> 8) & 255);\n    b := a ^ (value & 3);\n    b\n}\n", 'fmt keeps callable bounds and xor after `.*`');
+  checks++;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])

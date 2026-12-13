@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Formatting:** an operator after a postfix dereference (`hash.* ^ x`) stays binary, and generic lists with callable bounds such as `<Cb: FnMut(&u64) -> bool>` are no longer spaced as comparisons.
+
 - **Loan audit:** `bun tools/loan-facts-test.mjs` compares accepted borrow shapes across `-O0`, the native optimizer, `--verify-facts` and LLVM release, and checks that pending edge-sensitive shapes are still rejected. New `loans-control-*` corpus cases cover the study's invalid loan shapes and the aliasing and loop guards the optimizer relies on. See [the note](docs/design/edge-loans.md).
 
 - **Closures:** Capture lists say how a closure takes each capture: `[copy n, move job, &p, &mut q] |x| ...`. A list names every capture, and a borrowed capture reads and writes the binding itself. A closure's loans now end at its last use, so `f(); println(n)` compiles after a closure that wrote `n` through a borrow, and reading a binding while it is borrowed exclusively names the borrow instead of saying it holds no value. [Book](book/chapters/closures.md#capture-lists).
