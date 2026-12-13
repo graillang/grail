@@ -165,6 +165,23 @@ It is the widest of the three: a parameter of that type accepts any closure, sin
 `FnMut` closure can also be called just once. An `FnOnce` closure is refused where `Fn` or `FnMut`
 is asked for, because the callee may call it again.
 
+## Boxed closures: `^Fn`
+
+`^Fn(T) -> R` is an erased closure that owns its environment in a box of its own: the type to
+return, store in a record field or keep in a vector when different closures share one type. Build
+one with `^`, which is where the allocation happens:
+
+```grl
+fn adder(k: u64) -> ^Fn(u64) -> u64 {
+    ^[copy k] |x| x + k
+}
+struct Job { run: ^FnMut() -> u64 }
+```
+
+A boxed closure is called like any other and lent to an `Fn(..)` parameter as it is. A callback
+parameter the function keeps past the call - returns or stores - is declared `keep`:
+`fn remember<F: Fn() -> u64>(f: keep F) -> F`.
+
 ## Capturing a borrowed value
 
 A closure may also capture a reference or view — `&T`, `&[T]`, `&[u8]`, `&mut T` — and that is how

@@ -417,7 +417,8 @@ struct Local {
     origin: u64,
     at: u64,
     // 1 for a function's or closure's parameter: it holds what the caller gave for the call, so a
-    // callback it holds is called (`f(x)`, an `FnMut` too) without a `mut` rebinding.
+    // callback it holds is called (`f(x)`, an `FnMut` too) without a `mut` rebinding. 2 for a
+    // parameter declared `keep`, whose callback the function may keep past the call.
     param: u64
 }
 struct Val {
@@ -15426,8 +15427,10 @@ const CLOSURE_UNBUILT: u64 = 16;
 // `FnOnce`: a call gives the closure its environment to keep, so it is called at most once. An
 // `FnOnce` type carries CLOSURE_FNMUT too: the call has the closure to itself. A closure type's mode
 // word: 1 FnMut, 2 Send, 4 Share, 8 Owned, 16 unbuilt, 32 CALL_UNSAFE, 64 << i FRESH_INPUT for
-// input i < 5, 2048 FnOnce, 0xF0000 DROP_BOUNDS, 0xF000000 CALL_BOUNDS.
+// input i < 5, 2048 FnOnce, 4096 boxed, 0xF0000 DROP_BOUNDS, 0xF000000 CALL_BOUNDS.
 const CLOSURE_ONCE: u64 = 2048;
+// `^Fn(..) -> R`: an erased closure that owns its environment in a box of its own.
+const CLOSURE_BOXED: u64 = 4096;
 // The bits that say how a closure may be called (Fn, FnMut, FnOnce).
 const CLOSURE_CALL: u64 = 2049;
 const CLOSURE_BOUNDS: u64 = 14;
@@ -19678,6 +19681,9 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
     if (k == 12) || ((k == 20) && (ty_env(&mut c, ty) == 0)) {
         // A closure type as a signature writes it: `Fn<Send>(u64) -> u64`.
         mode := ty_mode(&mut c, ty);
+        if (mode & CLOSURE_BOXED) != 0 {
+            out.push(94);
+        }
         if (mode & CALL_UNSAFE) != 0 {
             push_bytes(&mut out, "unsafe ");
         }
@@ -22033,6 +22039,10 @@ fn parse_type_base<a>(c: &a mut C) -> u64 {
         c.no_option = 1;
         inner := parse_type(&mut c);
         c.no_union = old_union;
+        if (ty_kind(&mut c, inner) == 20) && (ty_env(&mut c, inner) == 0) {
+            // `^Fn(..) -> R`: the erased closure that owns its environment, boxed.
+            return boxed_closure_type(&mut c, inner);
+        }
         return box_type(&mut c, inner);
     }
     if (kind(&mut c) == 42) || (kind(&mut c) == 267) {
@@ -28930,8 +28940,14 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                 duplicate_param_fail(&mut c, fname, p, at_param);
             }
             pspots.push(at_param);
+            // `f: keep F`: the function may keep the callback past the call (return it, store it).
+            mut keep_param := false;
             if shorthand == 0 {
                 expect(&mut c, ":");
+                if is(&mut c, "keep") && (next_kind(&mut c) != 44) && (next_kind(&mut c) != 41) && (next_kind(&mut c) != 61) {
+                    advance(&mut c);
+                    keep_param = true;
+                }
                 if ffi_byval_ahead(&mut c) {
                     fail(
                         &mut c,
@@ -29017,7 +29033,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
             id := fresh(&mut c);
             bind(&mut c, p, ty, id, 0);
             last_local := c.locals.len() - 1;
-            c.locals[last_local].param = 1;
+            c.locals[last_local].param = 1 + keep_param.u64();
             if c.debug != 0 {
                 n := c.debug_vars.len();
                 if n != 0 {
@@ -58342,6 +58358,18 @@ fn copy_names<a>(input: &a u8[][]) -> u8[][] {
 fn box_type<a>(c: &a mut C, payload: u64) -> u64 {
     return intern(&mut c, 38, payload);
 }
+// The boxed erased closure type of the closure type `ty`: its signature, call mode and bounds, no
+// environment, CLOSURE_BOXED.
+fn boxed_closure_type<a>(c: &a mut C, ty: u64) -> u64 {
+    mut mode := ty_mode(&mut c, ty);
+    if (mode & CLOSURE_BOXED) == 0 {
+        mode += CLOSURE_BOXED;
+    }
+    if (mode & CLOSURE_UNBUILT) != 0 {
+        mode -= CLOSURE_UNBUILT;
+    }
+    return intern_args(&mut c, 20, ty_arg(&mut c, ty), mode, type_regions(&mut c, ty), type_args(&mut c, ty));
+}
 // Unwrap one `Box<T>` (or `&Box<T>` / `&mut Box<T>`) into a typed reference `&T` (write 0) or
 // `&mut T` (write 1), carrying loans through the box's owning place (or the reference's loan).
 fn box_borrow<a>(c: &a mut C, value: Val, write: u64) -> Val {
@@ -58385,9 +58413,25 @@ fn box_new_value<a>(c: &a mut C, expected: u64) -> Val {
     if (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) && (ty_kind(&mut c, expected) == 38) {
         inner_exp = ty_arg(&mut c, expected);
     }
+    boxed_closure := (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) && (ty_kind(&mut c, expected) == 20);
+    if boxed_closure {
+        // `^|x| ..` where `^Fn(..)` is expected: the literal takes its parameter types from it.
+        inner_exp = expected;
+    }
     start := c.pos;
     mut a := expr_expected(&mut c, 11, inner_exp);
     end := c.pos;
+    if (c.raw == 0) && (ty_kind(&mut c, a.ty) == 20) {
+        // `^closure`: an erased closure owning its environment in a box (move_as boxes a framed one).
+        mut want := boxed_closure_type(&mut c, closure_as(&mut c, a.ty, a.ty));
+        if boxed_closure {
+            want = boxed_closure_type(&mut c, expected);
+            if (same_type(&mut c, a.ty, want) == 0) && (closure_converts(&mut c, a.ty, want) == 0) {
+                require_type(&mut c, a.ty, want);
+            }
+        }
+        return move_as(&mut c, a, want);
+    }
     if inner_exp != NO_TYPE {
         a = adopt_value(&mut c, a, start, end, inner_exp);
         if c.raw == 0 {
