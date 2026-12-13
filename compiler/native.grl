@@ -77033,6 +77033,123 @@ fn emit_payload_resumes<a, b>(c: &a mut C, ety: u64, step: &b [u8]) {
     }
     return;
 }
+// A vector being dropped parks itself on the pending list (emit_drop_loop) to drop an element before
+// the last: the elements before the one handed back are gone, so the header can hold the resumption -
+// word 0 the code that resumes it, the length word the index in its high half, the capacity word the
+// data pointer - and the element's own first word holds the next pending block. A static header (it
+// is read-only) and a length of 2^32 or more drop that element by a nested call instead.
+fn vector_can_park<a>(c: &a mut C, plain: u64) {
+    o(&mut c, "movq -8(%r12),%rax\ncmpq $2,%rax\n");
+    jump(&mut c, "je", plain);
+    o(&mut c, "movq 8(%r12),%rax\nshrq $32,%rax\ntestq %rax,%rax\n");
+    jump(&mut c, "jnz", plain);
+    return;
+}
+// Parks the vector in %r12 at index %r13, whose element's first word is at %r9; %rax/%rdx (the next
+// step and its argument) are kept.
+fn vector_park<a, b>(c: &a mut C, resume: &b [u8], tail: u64) {
+    o(&mut c, "movq (%rsp),%rcx\nmovq (%rcx),%r10\nmovq %r10,(%r9)\n");
+    o(&mut c, "movq (%r12),%r10\nmovq %r10,16(%r12)\n");
+    o(&mut c, "movq %r13,%r10\nshlq $32,%r10\nmovq 8(%r12),%r11\norq %r10,%r11\nmovq %r11,8(%r12)\n");
+    o(&mut c, "leaq ");
+    o(&mut c, resume);
+    o(&mut c, "(%rip),%r10\nmovq %r10,(%r12)\nmovq %r12,(%rcx)\n");
+    jump(&mut c, "jmp", tail);
+    return;
+}
+// The elements of the vector in %r12 from index %r13 on (`fw` bytes each inline, or a word each when
+// `fw` is 0), each before the last dropped by parking the vector (vector_park), the last handed back
+// after the buffer is freed. Returns through `tail`, or falls through with the vector freed.
+fn vector_elements<a, b, d>(c: &a mut C, arg: u64, fw: u64, last: &b [u8], resume: &d [u8], tail: u64) {
+    head := label(&mut c);
+    end := label(&mut c);
+    empty := label(&mut c);
+    next := label(&mut c);
+    plain := label(&mut c);
+    mark(&mut c, head);
+    o(&mut c, "leaq 1(%r13),%rax\ncmpq 8(%r12),%rax\n");
+    jump(&mut c, "jae", end);
+    vector_can_park(&mut c, plain);
+    if fw == 0 {
+        o(&mut c, "movq (%r12),%rax\nleaq (%rax,%r13,8),%r9\nmovq (%r9),%rdx\nleaq ");
+        o(&mut c, last);
+        o(&mut c, "(%rip),%rax\n");
+        vector_park(&mut c, resume, tail);
+    } else {
+        o(&mut c, "movq %r13,%rdi\nimulq $");
+        on(&mut c, fw);
+        o(&mut c, ",%rdi\naddq (%r12),%rdi\n");
+        call_out(&mut c, drop_step_symbol(drop_in_place_ref(&mut c, arg)));
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jz", next);
+        o(&mut c, "movq %r13,%r9\nimulq $");
+        on(&mut c, fw);
+        o(&mut c, ",%r9\naddq (%r12),%r9\n");
+        vector_park(&mut c, resume, tail);
+    }
+    mark(&mut c, plain);
+    if fw == 0 {
+        o(&mut c, "movq (%r12),%rax\nmovq (%rax,%r13,8),%rdi\n");
+    } else {
+        o(&mut c, "movq %r13,%rdi\nimulq $");
+        on(&mut c, fw);
+        o(&mut c, ",%rdi\naddq (%r12),%rdi\n");
+    }
+    drop_call(&mut c, arg);
+    mark(&mut c, next);
+    o(&mut c, "incq %r13\n");
+    jump(&mut c, "jmp", head);
+    mark(&mut c, end);
+    o(&mut c, "cmpq 8(%r12),%r13\n");
+    jump(&mut c, "jae", empty);
+    if fw == 0 {
+        o(&mut c, "movq (%r12),%rax\nmovq (%rax,%r13,8),%r13\nmovq %r12,%rdi\n");
+        call_out(&mut c, "rt_drop_seq");
+        o(&mut c, "movq %r13,%rdx\nleaq ");
+        o(&mut c, last);
+        o(&mut c, "(%rip),%rax\n");
+    } else {
+        o(&mut c, "movq %r13,%rdi\nimulq $");
+        on(&mut c, fw);
+        o(&mut c, ",%rdi\naddq (%r12),%rdi\n");
+        call_out(&mut c, drop_step_symbol(drop_in_place_ref(&mut c, arg)));
+        o(&mut c, "movq %rax,%r13\nsubq $16,%rsp\nmovq %rdx,(%rsp)\nmovq %r12,%rdi\n");
+        call_out(&mut c, "rt_drop_seq");
+        o(&mut c, "movq (%rsp),%rdx\nmovq %r13,%rax\naddq $16,%rsp\n");
+    }
+    jump(&mut c, "jmp", tail);
+    mark(&mut c, empty);
+    o(&mut c, "movq %r12,%rdi\n");
+    call_out(&mut c, "rt_drop_seq");
+    return;
+}
+// The resumption of a parked vector of `arg` (vector_elements), entered from the loop.
+fn emit_vector_resume<a, b, d>(c: &a mut C, arg: u64, fw: u64, last: &b [u8], sym: &d [u8]) {
+    fx_end(&mut c);
+    fx_helper(&mut c, sym);
+    weak_def(&mut c);
+    o(&mut c, sym);
+    o(&mut c, "\n");
+    o(&mut c, sym);
+    o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\npushq %r12\npushq %r13\nmovq %rdi,%r12\nsubq $16,%rsp\nmovq %rsi,(%rsp)\n");
+    // Unpark: the index from the length word's high half, the length and the data pointer back.
+    o(&mut c, "movq 8(%r12),%rax\nmovq %rax,%r13\nshrq $32,%r13\nshlq $32,%rax\nshrq $32,%rax\nmovq %rax,8(%r12)\n");
+    o(&mut c, "movq 16(%r12),%rax\nmovq %rax,(%r12)\n");
+    if fw == 0 {
+        o(&mut c, "leaq (%rax,%r13,8),%rcx\n");
+    } else {
+        o(&mut c, "movq %r13,%rcx\nimulq $");
+        on(&mut c, fw);
+        o(&mut c, ",%rcx\naddq %rax,%rcx\n");
+    }
+    o(&mut c, "movq (%rcx),%rcx\nmovq (%rsp),%rdx\nmovq %rcx,(%rdx)\nincq %r13\n");
+    tail := label(&mut c);
+    vector_elements(&mut c, arg, fw, last, sym, tail);
+    o(&mut c, "xorq %rax,%rax\n");
+    mark(&mut c, tail);
+    o(&mut c, "addq $16,%rsp\npopq %r13\npopq %r12\nleave\nret\n");
+    return;
+}
 fn emit_drops<a>(c: &a mut C) {
     if (c.check_only != 0) && (c.fx_any == 0) && (c.iface_emit.len() == 0) && (c.drop_generic == 0) {
         return;
@@ -77235,34 +77352,16 @@ fn emit_drops<a>(c: &a mut C) {
                     // Inline elements that own something are dropped in place, each at its address;
                     // plain or C records own nothing. Then the buffer is freed.
                     fw := flat_bytes(&mut c, arg);
+                    mut vresume := copy_bytes(step_sym);
+                    push_bytes(&mut vresume, ".rv");
+                    mut parked := 0;
                     if (fw != 0) && frame_drops(&mut c, arg) && !is_array(&mut c, arg) {
-                        // Every element but the last in place; the last one's step runs before the
-                        // buffer is freed, and what it hands back is handed on.
-                        head := label(&mut c);
-                        end := label(&mut c);
-                        empty := label(&mut c);
+                        // In place, front to back; an element before the last that hands back a step
+                        // parks the vector, and the last one's step is handed on after the free.
+                        fx_edge(&mut c, vresume, 0);
                         o(&mut c, "xorq %r13,%r13\n");
-                        mark(&mut c, head);
-                        o(&mut c, "leaq 1(%r13),%rax\ncmpq 8(%r12),%rax\n");
-                        jump(&mut c, "jae", end);
-                        o(&mut c, "movq %r13,%rdi\nimulq $");
-                        on(&mut c, fw);
-                        o(&mut c, ",%rdi\naddq (%r12),%rdi\n");
-                        drop_call(&mut c, arg);
-                        o(&mut c, "incq %r13\n");
-                        jump(&mut c, "jmp", head);
-                        mark(&mut c, end);
-                        o(&mut c, "cmpq 8(%r12),%r13\n");
-                        jump(&mut c, "jae", empty);
-                        o(&mut c, "movq %r13,%rdi\nimulq $");
-                        on(&mut c, fw);
-                        o(&mut c, ",%rdi\naddq (%r12),%rdi\n");
-                        call_out(&mut c, drop_step_symbol(drop_in_place_ref(&mut c, arg)));
-                        o(&mut c, "movq %rax,%r13\nsubq $16,%rsp\nmovq %rdx,(%rsp)\nmovq %r12,%rdi\n");
-                        call_out(&mut c, "rt_drop_seq");
-                        o(&mut c, "movq (%rsp),%rdx\nmovq %r13,%rax\naddq $16,%rsp\n");
-                        jump(&mut c, "jmp", tail);
-                        mark(&mut c, empty);
+                        vector_elements(&mut c, arg, fw, u8[], vresume, tail);
+                        parked = 1;
                     } else if (fw != 0) && frame_drops(&mut c, arg) {
                         head := label(&mut c);
                         end := label(&mut c);
@@ -77296,32 +77395,17 @@ fn emit_drops<a>(c: &a mut C) {
                         mark(&mut c, end);
                     }
                     if last.len() != 0 {
-                        // Every element but the last, front to back; the last is handed back after
-                        // the buffer is freed, so a chain through last children is a loop.
-                        head := label(&mut c);
-                        end := label(&mut c);
-                        empty := label(&mut c);
+                        // Front to back: an element before the last is handed back after the vector is
+                        // parked, the last after the buffer is freed, so no chain recurses.
+                        fx_edge(&mut c, vresume, 0);
                         o(&mut c, "xorq %r13,%r13\n");
-                        mark(&mut c, head);
-                        o(&mut c, "leaq 1(%r13),%rax\ncmpq 8(%r12),%rax\n");
-                        jump(&mut c, "jae", end);
-                        o(&mut c, "movq (%r12),%rax\nmovq (%rax,%r13,8),%rdi\n");
-                        drop_call(&mut c, arg);
-                        o(&mut c, "incq %r13\n");
-                        jump(&mut c, "jmp", head);
-                        mark(&mut c, end);
-                        o(&mut c, "cmpq 8(%r12),%r13\n");
-                        jump(&mut c, "jae", empty);
-                        o(&mut c, "movq (%r12),%rax\nmovq (%rax,%r13,8),%r13\nmovq %r12,%rdi\n");
-                        call_out(&mut c, "rt_drop_seq");
-                        o(&mut c, "movq %r13,%rdx\nleaq ");
-                        o(&mut c, last);
-                        o(&mut c, "(%rip),%rax\n");
-                        jump(&mut c, "jmp", tail);
-                        mark(&mut c, empty);
+                        vector_elements(&mut c, arg, 0, last, vresume, tail);
+                        parked = 2;
                     }
-                    o(&mut c, "movq %r12,%rdi\n");
-                    call_out(&mut c, "rt_drop_seq");
+                    if parked == 0 {
+                        o(&mut c, "movq %r12,%rdi\n");
+                        call_out(&mut c, "rt_drop_seq");
+                    }
                 }
                 if kind == 8 {
                     d := &c.decls[arg];
@@ -77408,6 +77492,20 @@ fn emit_drops<a>(c: &a mut C) {
                 o(&mut c, "ret\n");
                 if (kind == 8) && (c.decls[arg].is_enum != 0) {
                     emit_payload_resumes(&mut c, ty, step_sym);
+                }
+                if kind == 6 {
+                    // The resumption of a parked vector (vector_elements), when the step parks one.
+                    mut vresume := copy_bytes(step_sym);
+                    push_bytes(&mut vresume, ".rv");
+                    fw := flat_bytes(&mut c, arg);
+                    if (fw != 0) && frame_drops(&mut c, arg) && !is_array(&mut c, arg) {
+                        emit_vector_resume(&mut c, arg, fw, u8[], vresume);
+                    } else if needs_drop(&mut c, arg) && (fw == 0) {
+                        last := holder_step(&mut c, arg);
+                        if last.len() != 0 {
+                            emit_vector_resume(&mut c, arg, 0, last, vresume);
+                        }
+                    }
                 }
                 emit_drop_loop(&mut c, helper_sym, true, ty);
             }

@@ -671,7 +671,10 @@ handed back, the block is parked on a pending list held in the loop's frame - wo
 (the tag, no longer needed) holds the code that resumes it at the next field, the vacated field
 holds the next pending block - and the loop resumes the most recently parked block whenever no step
 is handed back. That is the recursive walk's order with the recursion's frames moved into the
-blocks being destroyed: no allocation, no thread-local state.
+blocks being destroyed: no allocation, no thread-local state. A vector parks the same way (`vector_elements`) to drop an element
+before its last: word 0 of its header holds the resumption, the length word's high half the index,
+the capacity word the data pointer, and the vacated element's first word the next pending block (a
+static header, which is read-only, or a length of 2^32 or more falls back to a nested call).
 
 **Stage 6 - vector and string headers inline.** Every runtime function that returns a vector takes
 a destination instead. Removes the 40 %. Risk: breadth of runtime.grl; literals' static headers.

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Deep vector nesting:** dropping a structure nested a million deep through a vector's first element (`T { kids: T[] }`) no longer overflows the stack; elements still drop front to back.
+
 - **Closures:** A closure can call a callable through a captured reference (`r := &mut f; || r(x)`): the call goes straight to the referent's body, and the closure is `FnMut` when the referent is.
 
 - **Places:** A mutating method at the end of a projection through several indexes (`self.nodes[n].values[at].replace(v)`) borrows every element on the way for writing; it was refused as a write through a shared borrow.
