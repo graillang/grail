@@ -113,18 +113,14 @@ struct Decl {
     bounds: u64[],
     constraints: u64[][]
 }
+// A module alias has an empty member name. All imports share a local namespace.
 struct Import {
+    pos: u64,
     file: u64,
     owner: u8[],
     local: u8[],
     module: u8[],
     name: u8[]
-}
-struct ModAlias {
-    file: u64,
-    owner: u8[],
-    alias: u8[],
-    module: u8[]
 }
 struct Reexport {
     module: u8[],
@@ -762,7 +758,6 @@ struct C {
     decls: Decl[],
     aliases: Alias[],
     imports: Import[],
-    mod_aliases: ModAlias[],
     reexports: Reexport[],
     mod_crates: ModCrate[],
     fields: Field[],
@@ -1747,18 +1742,10 @@ fn u64_pair_key(a: u64, b: u64) -> u64 {
     h = h ^ (h >> 29);
     return h;
 }
-fn import_key<a, b, d>(file: u64, local: &a [u8], m: &b [u8], n: &d [u8]) -> u64 {
+fn import_key<a>(file: u64, local: &a [u8]) -> u64 {
     mut h: u64 = (14695981039346656037 ^ file).wrap_mul(1099511628211);
     for i in local.len() {
         h = (h ^ local[i].u64()).wrap_mul(1099511628211);
-    }
-    h = (h ^ 255).wrap_mul(1099511628211);
-    for i in m.len() {
-        h = (h ^ m[i].u64()).wrap_mul(1099511628211);
-    }
-    h = (h ^ 255).wrap_mul(1099511628211);
-    for i in n.len() {
-        h = (h ^ n[i].u64()).wrap_mul(1099511628211);
     }
     return h;
 }
@@ -16159,7 +16146,7 @@ fn find_interface<a, b, d>(c: &a C, module: &b [u8], name: &d [u8]) -> u64 {
     if first_id != 0 {
         return first_id;
     }
-    for step in 15 {
+    for step in c.reexports.len() {
         hit := find_reexport_direct(&c, cur_m, cur_n);
         if hit == 0 {
             break;
@@ -16173,25 +16160,37 @@ fn find_interface<a, b, d>(c: &a C, module: &b [u8], name: &d [u8]) -> u64 {
     }
     return 0;
 }
-fn resolve_mod_alias<a, b>(c: &a mut C, alias: &b [u8]) -> u8[] {
-    if c.mod_aliases.len() == 0 {
-        return u8[];
-    }
-    mut found := u8[];
+fn import_index<a, b>(c: &a C, local: &b [u8]) -> u64 {
     if c.file >= 1000000 {
-        for i in c.mod_aliases.len() {
-            if same(c.mod_aliases[i].owner, c.module) && same(c.mod_aliases[i].alias, alias) {
-                found = c.mod_aliases[i].module.copy();
+        // Replayed template: use the defining module, not the instantiating file.
+        for i in c.imports.len() {
+            if same(c.imports[i].owner, c.module) && same(c.imports[i].local, local) {
+                return i + 1;
             }
         }
-    } else {
-        for i in c.mod_aliases.len() {
-            if (c.mod_aliases[i].file == c.file) && same(c.mod_aliases[i].alias, alias) {
-                found = c.mod_aliases[i].module.copy();
-            }
-        }
+        return 0;
     }
-    return found;
+    if c.import_slots.len() == 0 {
+        return 0;
+    }
+    key := import_key(c.file, local);
+    mask := c.import_slots.len() - 1;
+    mut h := key & mask;
+    while c.import_slots[h] != 0 {
+        i := c.import_slots[h] - 1;
+        if (c.import_keys[i] == key) && (c.imports[i].file == c.file) && same(c.imports[i].local, local) {
+            return i + 1;
+        }
+        h = (h + 1) & mask;
+    }
+    return 0;
+}
+fn resolve_mod_alias<a, b>(c: &a mut C, alias: &b [u8]) -> u8[] {
+    id := import_index(&c, alias);
+    if (id != 0) && (c.imports[id - 1].name.len() == 0) {
+        return c.imports[id - 1].module.copy();
+    }
+    return u8[];
 }
 fn resolve_mod_name<a, b>(c: &a mut C, name: &b [u8]) -> u8[] {
     mapped := resolve_mod_alias(&mut c, name);
@@ -16224,7 +16223,7 @@ fn resolve_reexport<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Res
             require_visible_level(&mut c, cur_m, cur_n, rpub);
         }
         hops += 1;
-        if hops > 16 {
+        if hops > c.reexports.len() {
             fail(&mut c, "cyclic re-export");
         }
         cur_m = next_m;
@@ -16233,32 +16232,11 @@ fn resolve_reexport<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Res
     return ResolvedImport { found: 1, module: cur_m, name: cur_n };
 }
 fn resolve_import_full<a, b>(c: &a mut C, n: &b [u8]) -> ResolvedImport {
-    here := module_copy(&mut c);
-    mut found: u64 = 0;
-    mut module := u8[];
-    mut orig := u8[];
-    for i in c.imports.len() {
-        matched := if c.file >= 1000000 {
-            same(c.imports[i].owner, here)
-        } else {
-            c.imports[i].file == c.file
-        };
-        if matched && same(c.imports[i].local, n) {
-            im_mod := c.imports[i].module.copy();
-            im_name := c.imports[i].name.copy();
-            if found == 0 {
-                found = 1;
-                module = im_mod;
-                orig = im_name;
-            } else if !(same(module, im_mod) && same(orig, im_name)) {
-                found += 1;
-            }
-        }
+    id := import_index(&c, n);
+    if (id == 0) || (c.imports[id - 1].name.len() == 0) {
+        return ResolvedImport { found: 0, module: u8[], name: u8[] };
     }
-    if found > 1 {
-        fail(&mut c, "ambiguous imported name");
-    }
-    return ResolvedImport { found: found, module: module, name: orig };
+    return ResolvedImport { found: 1, module: c.imports[id - 1].module.copy(), name: c.imports[id - 1].name.copy() };
 }
 fn resolve_import<a, b>(c: &a mut C, n: &b [u8]) -> u8[] {
     r := resolve_import_full(&mut c, n);
@@ -25619,7 +25597,7 @@ fn fn_surface_build<a>(c: &a mut C) {
             }
         }
     }
-    // Base surface: imports, mod_aliases, reexports, interfaces, implementations, external .gi files.
+    // Base surface: imports, reexports, interfaces, implementations, external .gi files.
     mut bdeps := u64[];
     for i in c.imports.len() {
         o := c.imports[i].owner.copy();
@@ -25630,14 +25608,6 @@ fn fn_surface_build<a>(c: &a mut C) {
         iface_ws(&mut base, l);
         iface_ws(&mut base, m);
         iface_ws(&mut base, n);
-    }
-    for i in c.mod_aliases.len() {
-        o := c.mod_aliases[i].owner.copy();
-        a := c.mod_aliases[i].alias.copy();
-        m := c.mod_aliases[i].module.copy();
-        iface_ws(&mut base, o);
-        iface_ws(&mut base, a);
-        iface_ws(&mut base, m);
     }
     for i in c.reexports.len() {
         m := c.reexports[i].module.copy();
@@ -25824,14 +25794,6 @@ fn fn_surface_now<a>(c: &a mut C) -> u8[] {
         iface_ws(&mut out, l);
         iface_ws(&mut out, m);
         iface_ws(&mut out, n);
-    }
-    for i in c.mod_aliases.len() {
-        o := c.mod_aliases[i].owner.copy();
-        a := c.mod_aliases[i].alias.copy();
-        m := c.mod_aliases[i].module.copy();
-        iface_ws(&mut out, o);
-        iface_ws(&mut out, a);
-        iface_ws(&mut out, m);
     }
     for i in c.reexports.len() {
         m := c.reexports[i].module.copy();
@@ -26300,7 +26262,6 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         decls: par_clone_decls(&s.decls),
         aliases: vec_borrow(&s.aliases),
         imports: vec_borrow(&s.imports),
-        mod_aliases: vec_borrow(&s.mod_aliases),
         reexports: vec_borrow(&s.reexports),
         mod_crates: vec_borrow(&s.mod_crates),
         fields: par_clone_fields(&s.fields),
@@ -26835,7 +26796,6 @@ fn par_worker_detach<a>(c: &a mut C) {
     vec_unborrow(&mut c.ffi_nonblocking);
     vec_unborrow(&mut c.aliases);
     vec_unborrow(&mut c.imports);
-    vec_unborrow(&mut c.mod_aliases);
     vec_unborrow(&mut c.reexports);
     vec_unborrow(&mut c.mod_crates);
     vec_unborrow(&mut c.file_cache_index);
@@ -35627,23 +35587,21 @@ fn interface_in_scope<a>(c: &a mut C, iface: u64) -> bool {
     return false;
 }
 fn add_import<a, b, d, e, f>(c: &a mut C, owner: &b [u8], local: &d [u8], m: &e [u8], n: &f [u8]) {
-    key := import_key(c.file, local, m, n);
-    if c.import_slots.len() != 0 {
-        mask := c.import_slots.len() - 1;
-        mut h := key & mask;
-        while c.import_slots[h] != 0 {
-            i := c.import_slots[h] - 1;
-            if c.import_keys[i] == key {
-                imp := &c.imports[i];
-                if (imp.file == c.file) && same(imp.local, local)
-                    && same(imp.module, m) && same(imp.name, n) {
-                    return;
-                }
-            }
-            h = (h + 1) & mask;
+    id := import_index(&c, local);
+    if id != 0 {
+        if !same(c.imports[id - 1].module, m) || !same(c.imports[id - 1].name, n) {
+            first := c.imports[id - 1].pos;
+            mut note := "first binding at ".copy();
+            push_bytes(&mut note, position_text(&mut c, first));
+            diag_help(&mut c, note);
+            at := c.pos - 1;
+            fail_at(&mut c, at, "ambiguous binding names distinct declarations");
         }
+        return;
     }
+    key := import_key(c.file, local);
     c.imports.push(Import {
+        pos: c.pos - 1,
         file: c.file,
         owner: copy_bytes(owner),
         local: copy_bytes(local),
@@ -35651,21 +35609,6 @@ fn add_import<a, b, d, e, f>(c: &a mut C, owner: &b [u8], local: &d [u8], m: &e 
         name: copy_bytes(n)
     });
     index_add(&mut c.import_slots, &mut c.import_keys, key);
-    return;
-}
-fn add_mod_alias<a, b, d, e>(c: &a mut C, owner: &b [u8], alias: &d [u8], m: &e [u8]) {
-    for i in c.mod_aliases.len() {
-        if (c.mod_aliases[i].file == c.file) && same(c.mod_aliases[i].alias, alias)
-            && same(c.mod_aliases[i].module, m) {
-            return;
-        }
-    }
-    c.mod_aliases.push(ModAlias {
-        file: c.file,
-        owner: copy_bytes(owner),
-        alias: copy_bytes(alias),
-        module: copy_bytes(m)
-    });
     return;
 }
 fn add_reexport<a, b, d, e, f>(c: &a mut C, m: &b [u8], name: &d [u8], tm: &e [u8], tn: &f [u8], public: u64) {
@@ -35701,7 +35644,7 @@ fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
             fail(&mut c, "`pub use module as alias;` is not supported; re-export items with `pub use module::{Item, ...};`");
         }
         if pass != 3 {
-            add_mod_alias(&mut c, here, alias, m);
+            add_import(&mut c, here, alias, m, "");
         }
         expect(&mut c, ";");
         return;
@@ -35719,7 +35662,7 @@ fn parse_use_item<a>(c: &a mut C, pass: u64, vis: u64) {
                             fail(&mut c, "`pub use module::{self as alias};` is not supported");
                         }
                         if pass != 3 {
-                            add_mod_alias(&mut c, here, alias, m);
+                            add_import(&mut c, here, alias, m, "");
                         }
                     } else if vis != 0 {
                         fail(&mut c, "`pub use module::{self};` cannot re-export a module");
@@ -79329,7 +79272,6 @@ pub fn main() -> u64 {
         decls: Decl[],
         aliases: Alias[],
         imports: Import[],
-        mod_aliases: ModAlias[],
         reexports: Reexport[],
         mod_crates: ModCrate[],
         fields: Field[],

@@ -689,6 +689,14 @@ def M05(c):
             c.check("export " + a, "use mid;\nfn main(){v:=mid::v();}", err, both=True)
             aliases = "".join(f"use {m} as d;\n" for m in mods)
             c.check("alias " + a, aliases + "fn main(){v:=d::v();}", err, both=True)
+            members = "".join(f"use {m}::{{v as d}};\n" for m in mods)
+            c.check("unused " + a, members + "fn main(){}", err, both=True)
+    c.check("repeat", "use dep::v; use dep::v; fn main(){x:=v();}", None, both=True)
+    target = "dep"
+    for i in range(17):
+        c.put(f"m{i}.grl", f"module m{i};\npub use {target}::v;")
+        target = f"m{i}"
+    c.check("long export", "use m16; fn main(){x:=m16::v();}", None, both=True)
 
 
 def E01(c):

@@ -45,8 +45,10 @@ use hashmap;
 use order::Ord;
 ```
 
-After `use order::Ord;`, write `Ord` unqualified in bounds and implementations. Keep
-`order::Ord` when a name is ambiguous or the qualified form is clearer. Module functions, types,
+After `use order::Ord;`, write `Ord` unqualified in bounds and implementations.
+Module aliases, member imports and `pub use` re-exports share one local namespace. Giving
+one name two different targets is an error (E6109), even if nobody uses it. Use distinct aliases
+(`use a::read as read_a;`) or qualify the calls. Re-export chains may be long but not cyclic. Module functions, types,
 variants and interfaces all use `::` for qualification; `.` remains field and method access.
 
 ## Visibility
