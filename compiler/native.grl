@@ -17354,8 +17354,8 @@ fn substitute<a, b>(c: &a mut C, ty: u64, map: &b u64[]) -> u64 {
     return intern_env(&mut c, k, arg, mode, rs, args, env);
 }
 // ---- interface objects (`dyn I`) ---------------------------------------------------------------------
-// Rust's trait objects, owned: a `dyn I` is one word, a heap cell {value, vtable}. A value of a type
-// implementing I becomes one where a `dyn I` is expected (dyn_box); a method called on it loads its
+// An owned `^dyn I` is one word, a heap cell {value, vtable}. Explicit `^v` constructs the
+// cell where `^dyn I` is expected; a method called on it loads its
 // entry from the vtable (emit_resolved_call); dropping it drops the value through the vtable and
 // frees the cell. `&dyn I` and `&mut dyn I` are ordinary references to such a value.
 fn dyn_box<a>(c: &a mut C, v: Val, expected: u64) -> Val {
@@ -17374,7 +17374,7 @@ fn dyn_box<a>(c: &a mut C, v: Val, expected: u64) -> Val {
     borrowing := type_regions(&mut c, expected).len() != 0;
     if !borrowing && (contains_borrow(&mut c, concrete, 0)
         || (may_hide_borrow(&mut c, concrete) && holds_live_loan(&mut c, place_of(&mut c, v.t)))) {
-        fail(&mut c, "a dyn value cannot hold borrowed data: its lifetime would be lost; write `dyn<s> I` to keep the borrow");
+        fail(&mut c, "a dyn value cannot hold borrowed data: its lifetime would be lost; write `^dyn<s> I` to keep the borrow");
     }
     // The bounds the dyn type states are met by the concrete type, checked here where it is known.
     dyn_bits := ty_mode(&mut c, expected);
@@ -18797,7 +18797,7 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
     }
     if k == 33 {
         // `dyn<Send> Peek`, `dyn Iterator<Item = u64>`.
-        push_bytes(&mut out, "dyn");
+        push_bytes(&mut out, "^dyn");
         drs := type_regions(&mut c, ty);
         mut rname := u8[];
         if (drs.len() == 1) && (drs[0] != 0) && (drs[0] <= c.rnames.len()) {
@@ -18812,7 +18812,7 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
         // The referent of a borrowed interface object prints as the dyn type it names, so
         // `&dyn Shape` reads back as it was written.
         inner := source_type_name(&mut c, arg);
-        push_bytes(&mut out, inner);
+        push_bytes(&mut out, &inner[1..]);
         return out;
     }
     if k == 8 {
@@ -20874,7 +20874,14 @@ fn parse_reference<a>(c: &a mut C) -> u64 {
     // `&T?` is an optional reference, `(&T)?` (Rust's `Option<&T>`): the `?` is left for the type
     // around this reference. A reference to an optional is written `&(T?)`.
     c.no_option = 1;
-    mut e := parse_type(&mut c);
+    mut e := NO_TYPE;
+    if dyn_type_ahead(&mut c) {
+        c.no_option = 0;
+        object := parse_dyn_object(&mut c);
+        e = intern_full(&mut c, 35, object, 0, u64[]);
+    } else {
+        e = parse_type(&mut c);
+    }
     c.no_union = old;
     // `&Self` in an impl whose owner is a slice is the slice reference itself, exactly as `&self`
     // is (receiver_reference): `Self` there names `&[T]`, which is already a reference.
@@ -20883,12 +20890,6 @@ fn parse_reference<a>(c: &a mut C) -> u64 {
         mut srs := u64[];
         srs.push(r);
         return intern_full(&mut c, k, ty_arg(&mut c, e), mode, srs);
-    }
-    if ty_kind(&mut c, e) == 33 {
-        // `&dyn I` / `&mut dyn I`: a borrowed interface object, not a reference to an owned one. Its
-        // referent is the borrowed-object marker (35), which is what the type system prints as `dyn
-        // I` and what dispatch recognizes.
-        e = intern_full(&mut c, 35, e, 0, u64[]);
     }
     mut rs := u64[];
     if r != 0 {
@@ -20915,11 +20916,89 @@ fn parse_raw_pointer<a>(c: &a mut C) -> u64 {
     inner := parse_type(&mut c);
     return intern_full(&mut c, 34, inner, mode, u64[]);
 }
+fn parse_dyn_object<a>(c: &a mut C) -> u64 {
+    advance(&mut c);
+    // `dyn<Send> I`, `dyn<Send, Share> I`, `dyn<s> I` (docs/design/dyn-and-callable-bounds.md):
+    // the bounds an interface object states about the value behind it, read by the same list
+    // as a closure type's. `Owned` is never written: a bare `dyn I` already holds no borrow,
+    // and `dyn<s> I` is the form that may.
+    mut dyn_regions := u64[];
+    mut dyn_bits := 0;
+    if is(&mut c, "<") {
+        dyn_bits = closure_bounds_list(&mut c, false, &mut dyn_regions);
+        if (dyn_bits & CLOSURE_OWNED) != 0 {
+            fail(&mut c, "`Owned` is not written on `dyn`: a `dyn I` holds no borrow already; `dyn<s> I` is the one that may");
+        }
+    }
+    first := ident(&mut c);
+    mut m := module_copy(&mut c);
+    mut n := first.copy();
+    if eat(&mut c, "::") {
+        m = resolve_mod_name(&mut c, first);
+        n = ident(&mut c);
+    } else {
+        imp := resolve_import_full(&mut c, n);
+        if imp.found != 0 {
+            m = imp.module;
+            n = imp.name;
+        }
+    }
+    re_dyn := resolve_reexport(&mut c, m, n);
+    if re_dyn.found != 0 {
+        m = re_dyn.module;
+        n = re_dyn.name;
+    }
+    id := ensure_interface(&mut c, m, n);
+    interface_visible(&mut c, id);
+    // `dyn Iterator<Item = u64>`: an interface with associated types names each of them.
+    assoc := copy_names(&c.interfaces[id - 1].assoc);
+    mut fixed := u64[];
+    for j in assoc.len() {
+        fixed.push(NO_TYPE);
+    }
+    if eat(&mut c, "<") {
+        while true {
+            assoc_name := ident(&mut c);
+            expect(&mut c, "=");
+            ty := parse_type(&mut c);
+            mut found := false;
+            for j in assoc.len() {
+                if same(assoc[j], assoc_name) {
+                    fixed[j] = ty;
+                    found = true;
+                }
+            }
+            if !found && (c.interfaces[id - 1].defined != 0) {
+                fail(&mut c, "the interface has no associated type of that name");
+            }
+            if eat(&mut c, ">") {
+                break;
+            }
+            expect(&mut c, ",");
+        }
+    }
+    for j in fixed.len() {
+        if fixed[j] == NO_TYPE {
+            fail(&mut c, "a dyn type names every associated type of its interface: dyn I<Item = T>");
+        }
+    }
+    mut known := false;
+    for i in c.dyn_ifaces.len() {
+        if c.dyn_ifaces[i] == id {
+            known = true;
+        }
+    }
+    if !known {
+        c.dyn_ifaces.push(id);
+    }
+    return intern_args(&mut c, 33, id, dyn_bits, dyn_regions, fixed);
+}
 fn parse_type_base<a>(c: &a mut C) -> u64 {
     if eat(&mut c, "&") {
         return parse_reference(&mut c);
     }
     if eat(&mut c, "^") {
+        if dyn_type_ahead(&mut c) { return parse_dyn_object(&mut c); }
         // `^T`: the owned heap box `Box<T>` is (grail-0.4.0-spec.md, 1.3). Like `&T`, `^T?` is an
         // optional box and `^T[]` a box holding a vector.
         old_union := c.no_union.replace(1);
@@ -20931,83 +21010,8 @@ fn parse_type_base<a>(c: &a mut C) -> u64 {
     if (kind(&mut c) == 42) || (kind(&mut c) == 267) {
         return parse_raw_pointer(&mut c);
     }
-    // `dyn I` / `dyn module::I`: a value of any type implementing I, chosen at run time.
-    if is(&mut c, "dyn") && ((kind_at(&mut c, c.pos + 1) == 1) || (kind_at(&mut c, c.pos + 1) == 60)) {
-        advance(&mut c);
-        // `dyn<Send> I`, `dyn<Send, Share> I`, `dyn<s> I` (docs/design/dyn-and-callable-bounds.md):
-        // the bounds an interface object states about the value behind it, read by the same list
-        // as a closure type's. `Owned` is never written: a bare `dyn I` already holds no borrow,
-        // and `dyn<s> I` is the form that may.
-        mut dyn_regions := u64[];
-        mut dyn_bits := 0;
-        if is(&mut c, "<") {
-            dyn_bits = closure_bounds_list(&mut c, false, &mut dyn_regions);
-            if (dyn_bits & CLOSURE_OWNED) != 0 {
-                fail(&mut c, "`Owned` is not written on `dyn`: a `dyn I` holds no borrow already; `dyn<s> I` is the one that may");
-            }
-        }
-        first := ident(&mut c);
-        mut m := module_copy(&mut c);
-        mut n := first.copy();
-        if eat(&mut c, "::") {
-            m = resolve_mod_name(&mut c, first);
-            n = ident(&mut c);
-        } else {
-            imp := resolve_import_full(&mut c, n);
-            if imp.found != 0 {
-                m = imp.module;
-                n = imp.name;
-            }
-        }
-        re_dyn := resolve_reexport(&mut c, m, n);
-        if re_dyn.found != 0 {
-            m = re_dyn.module;
-            n = re_dyn.name;
-        }
-        id := ensure_interface(&mut c, m, n);
-        interface_visible(&mut c, id);
-        // `dyn Iterator<Item = u64>`: an interface with associated types names each of them.
-        assoc := copy_names(&c.interfaces[id - 1].assoc);
-        mut fixed := u64[];
-        for j in assoc.len() {
-            fixed.push(NO_TYPE);
-        }
-        if eat(&mut c, "<") {
-            while true {
-                assoc_name := ident(&mut c);
-                expect(&mut c, "=");
-                ty := parse_type(&mut c);
-                mut found := false;
-                for j in assoc.len() {
-                    if same(assoc[j], assoc_name) {
-                        fixed[j] = ty;
-                        found = true;
-                    }
-                }
-                if !found && (c.interfaces[id - 1].defined != 0) {
-                    fail(&mut c, "the interface has no associated type of that name");
-                }
-                if eat(&mut c, ">") {
-                    break;
-                }
-                expect(&mut c, ",");
-            }
-        }
-        for j in fixed.len() {
-            if fixed[j] == NO_TYPE {
-                fail(&mut c, "a dyn type names every associated type of its interface: dyn I<Item = T>");
-            }
-        }
-        mut known := false;
-        for i in c.dyn_ifaces.len() {
-            if c.dyn_ifaces[i] == id {
-                known = true;
-            }
-        }
-        if !known {
-            c.dyn_ifaces.push(id);
-        }
-        return intern_args(&mut c, 33, id, dyn_bits, dyn_regions, fixed);
+    if dyn_type_ahead(&mut c) {
+        fail(&mut c, "an owned interface object is `^dyn I`; borrow with `&dyn I`");
     }
     // `&&T`, which the lexer reads as one `&&` token: a shared reference to `&T`, elided lifetime.
     if eat(&mut c, "&&") {
@@ -45847,7 +45851,7 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                 map.push(intern(&mut c, 31, v.value));
             } else {
                 if dyn_type_ahead(&mut c) {
-                    object := parse_type_base(&mut c);
+                    object := parse_dyn_object(&mut c);
                     map.push(intern_full(&mut c, 35, object, 0, u64[]));
                 } else {
                     map.push(parse_type(&mut c));
@@ -52971,7 +52975,7 @@ fn adopt_value<a>(c: &a mut C, initial: Val, start: u64, end: u64, expected: u64
             }
         }
         if (ty_kind(&mut c, expected) == 33) && (ty_kind(&mut c, v.ty) != 33) {
-            return dyn_box(&mut c, v, expected);
+            fail_at(&mut c, start, "construct an owned interface object explicitly with `^value`");
         }
         if (ty_kind(&mut c, v.ty) == 12) && (ty_kind(&mut c, expected) == 20) {
             return function_as_closure(&mut c, v, expected);
@@ -55788,6 +55792,10 @@ fn box_borrow<a>(c: &a mut C, value: Val, write: u64) -> Val {
 // `^expr` (grail-0.4.0-spec.md, 1.3): heap-allocates a single `T` (inline words for framed `T`,
 // one 8-byte word cell otherwise) and moves the operand, a unary expression, into it.
 fn box_new_value<a>(c: &a mut C, expected: u64) -> Val {
+    if (expected != NO_TYPE) && is_type_id(expected) && (ty_kind(&mut c, expected) == 33) {
+        concrete := expr(&mut c, 11);
+        return dyn_box(&mut c, concrete, expected);
+    }
     mut inner_exp := NO_TYPE;
     if (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) && (ty_kind(&mut c, expected) == 38) {
         inner_exp = ty_arg(&mut c, expected);
@@ -61007,12 +61015,6 @@ fn primary_word<a>(n: &a [u8]) -> u64 {
         return 0;
     }
     f := n[0];
-    if (k == 3) && (f == 100) {
-        if same(n, "dyn") {
-            return 11;
-        }
-        return 0;
-    }
     if (k == 4) && (f == 78) {
         if same(n, "None") {
             return 3;
@@ -61869,12 +61871,6 @@ fn primary<a>(c: &a mut C, expected: u64) -> Val {
         c.none_start = c.pos - 1;
         c.none_end = c.pos;
         return val(imm(&mut c, 0), 0);
-    }
-    // `dyn I[...]`: a sequence literal of interface objects.
-    if (fsp == 11) && (kind(&mut c) == 1) && (find_local(&mut c, first) == 0) {
-        c.pos = c.pos - 1;
-        ty := parse_type_base(&mut c);
-        return finish_type_literal(&mut c, ty);
     }
     // `T::Item[...]` / `Self::Item[...]`: a sequence literal of an associated type.
     here_pos := c.pos;
@@ -64535,8 +64531,8 @@ fn expr_expected<a>(c: &a mut C, min: u64, expected: u64) -> Val {
         first = map_expression(&mut c, expected);
     } else {
         after_open := c.pos + 1;
-        if is(&mut c, "(") && is_at(&mut c, after_open, "dyn") && ((kind_at(&mut c, after_open + 1) == 1) || (kind_at(&mut c, after_open + 1) == 60)) {
-            // `(dyn I)[...]`: the parenthesised spelling of the same literal.
+        if is(&mut c, "(") && is_at(&mut c, after_open, "^") && is_at(&mut c, after_open + 1, "dyn") {
+            // `(^dyn I)[...]`: the parenthesised spelling of the same literal.
             ty := parse_type_base(&mut c);
             first = finish_type_literal(&mut c, ty);
         } else if is(&mut c, "(") && is_at(&mut c, after_open, "[") && paren_array_literal_ahead(&mut c) {

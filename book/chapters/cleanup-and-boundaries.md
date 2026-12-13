@@ -210,15 +210,15 @@ use rc;
 interface Shape {
     fn area(&self) -> u64;
 }
-o: dyn Shape = Rect { w: 3, h: 4 };
-r: rc::Rc<dyn Shape> = rc::Rc::new(o);
+o: ^dyn Shape = ^Rect { w: 3, h: 4 };
+r: rc::Rc<^dyn Shape> = rc::Rc::new(o);
 b := r.clone(); // strong count 2
 println("{}", b.get().area()); // the method through the object
 r.drop(); // the value stays alive in b
 ```
 
 A `dyn` object's concrete type is not known where it would cross a thread, so it is neither
-transferable nor shareable: `Rc<dyn I>` and `Arc<dyn I>` stay local, and passing either to a worker
+transferable nor shareable: `Rc<^dyn I>` and `Arc<^dyn I>` stay local, and passing either to a worker
 is refused by name. `Arc` gives shared *ownership*, not shared *mutation* - that is
 `Arc<Mutex<T>>`, and a `&mut self` method is not reachable through a shared handle.
 

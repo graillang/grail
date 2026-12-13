@@ -181,28 +181,28 @@ with another item type is refused. An interface object names its associated type
 ## Interface objects
 
 A generic function is compiled once per type it is used with. When the type is only known at run
-time - a list of shapes of different kinds, a plugin - use an interface object instead: `dyn Shape`
+time - a list of shapes of different kinds, a plugin - use an interface object instead: `^dyn Shape`
 holds a value of any type that implements `Shape`, and a method called on it runs that type's
-implementation (Rust's `^dyn Trait`; here the box is implicit).
+implementation (Rust's `Box<dyn Trait>`).
 
 ```grl
-mut shapes := (dyn Shape)[];
-shapes.push(Square { side: 2 });
-shapes.push(Circle { r: 1, label: "c" });
+mut shapes := (^dyn Shape)[];
+shapes.push(^Square { side: 2 });
+shapes.push(^Circle { r: 1, label: "c" });
 for s in &shapes {
     total = total + s.area();
 }
 ```
 
-A value becomes a `dyn Shape` wherever one is expected - a typed binding, an argument, a pushed
-element - and is moved into it. `&dyn Shape` and `&mut dyn Shape` borrow one like any value, and
-dropping a `dyn Shape` drops what it holds. An interface can be used this way when every method
+Where `^dyn Shape` is expected, `^value` moves the value into a new heap cell. There is no
+implicit boxing. `&dyn Shape` and `&mut dyn Shape` borrow one like any value, and
+dropping a `^dyn Shape` drops what it holds. An interface can be used this way when every method
 takes `&self` or `&mut self` first and mentions `Self` nowhere else, and it has no
-associated types unless the `dyn` type fixes them (`dyn I<Item = u64>`) (Rust's object safety); a `dyn` value cannot hold borrowed data.
+associated types unless the `dyn` type fixes them (`dyn I<Item = u64>`) (Rust's object safety); a `^dyn I` cannot hold borrowed data unless it declares the borrow as `^dyn<s> I`.
 
 ### Borrowing an object
 
-`dyn Shape` owns what it holds: `shapes.push(Square { side: 2 })` moves the square into storage the
+`^dyn Shape` owns what it holds: `shapes.push(^Square { side: 2 })` moves the square into storage the
 compiler allocates for it. When the value is already somewhere and you only want to run its methods,
 borrow it instead. `&dyn Shape` and `&mut dyn Shape` are *borrowed interface objects*: `&value` (and
 `&mut value`) becomes one wherever a `&dyn Shape` is expected - a typed binding, an argument, a
@@ -243,7 +243,7 @@ second word is the method table (`docs/design/fat-dyn.md`). The table's first wo
 destructor's slot and its later words are the interface's methods in declaration order. A vector stores the pair inline, so a loop such as
 `for i in xs.len() { shapes.push(&xs[i]); }` over an immutable vector keeps each of its borrows
 separately, without allocating per element. The call ABI is unchanged.
-`dyn Shape` on its own is one word too - a pointer to a heap cell holding the value and its table -
+`^dyn Shape` is one word too - a pointer to a heap cell holding the value and its table -
 and dropping it runs the concrete type's destructor through the table's first slot.
 
 Interface files carry the form, so a separately compiled module can take a `&dyn Shape` as

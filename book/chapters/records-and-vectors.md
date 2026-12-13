@@ -16,8 +16,9 @@ buffer). Only what a record owns - its strings, vectors and other heap data - is
 the record itself, whether or not it owns anything or implements `Drop`. When a record ends, its
 fields are dropped in place, in declaration order, after its own `drop` if it has one; a vector
 drops its elements in index order. Moving a field out leaves that field empty, so only the rest is
-dropped. A record held in an enum, a closure, a `Mutex`, a `dyn` value or a task result is boxed
-there, and freed with it.
+dropped. An enum can store a record inline, including in `T?`; recursive payloads can require
+indirection. An owned interface object (`^dyn I`) stores the record in its heap cell. A borrowed
+object (`&dyn I`) only points to the record and does not box it.
 
 `[10, 20, 30]` is a vector: the first element fixes the element type, and every other element is
 checked against it. Where the context already names a vector type - a typed binding, a parameter, a

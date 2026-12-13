@@ -702,8 +702,8 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.equal(first(per), first(whole), 'the per-module refusal names the chain the whole-program one does'); checks++;
   // A `dyn` value of an interface another module declares public: its implementations are not this
   // run's to see, so a claim over its drop is refused with that reason, per module and whole-program.
-  writeFileSync(join(dir, 'speak.grl'), 'module speak;\npub interface Speak {\n    fn speak(&self) -> u64;\n}\npub struct Quiet { pub tag: u64 }\nimpl Speak for Quiet {\n    fn speak(&self) -> u64 {\n        return self.tag;\n    }\n}\npub fn quiet(t: u64) -> dyn Speak {\n    return Quiet { tag: t };\n}\n');
-  writeFileSync(join(dir, 'sink.grl'), 'use speak;\n@no_alloc\nfn sink(s: dyn speak::Speak) -> u64 {\n    return 0;\n}\nfn main() {\n    println(sink(speak::quiet(3)));\n}\n');
+  writeFileSync(join(dir, 'speak.grl'), 'module speak;\npub interface Speak {\n    fn speak(&self) -> u64;\n}\npub struct Quiet { pub tag: u64 }\nimpl Speak for Quiet {\n    fn speak(&self) -> u64 {\n        return self.tag;\n    }\n}\npub fn quiet(t: u64) -> ^dyn Speak {\n    return ^Quiet { tag: t };\n}\n');
+  writeFileSync(join(dir, 'sink.grl'), 'use speak;\n@no_alloc\nfn sink(s: ^dyn speak::Speak) -> u64 {\n    return 0;\n}\nfn main() {\n    println(sink(speak::quiet(3)));\n}\n');
   for (const extra of [[], ['--whole-program']]) {
     const dyn = build('sink.grl', extra);
     assert.equal(dyn.status, 1, `a dyn drop of a public interface refuses the claim (${extra.join(' ') || 'per module'})`);
