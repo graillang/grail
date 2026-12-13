@@ -31098,6 +31098,9 @@ fn ct_operand<a>(c: &a mut C) -> CVal {
                 advance(&mut c);
                 advance(&mut c);
                 what := ident(&mut c);
+                if same(what, "name") && (c.ct.active != 0) {
+                    return ct_bytes(&mut c, 3, ct_loop_field_name(&mut c, b));
+                }
                 if !same(what, "index") {
                     fail(&mut c, "in a compile-time condition a field from @for has .index");
                 }
@@ -31704,7 +31707,7 @@ fn ct_form<a>(c: &a mut C, pass: u64, top: u64) {
         if top != 0 {
             fail(&mut c, "@for is a statement: it unrolls a block inside a function");
         }
-        ct_for(&mut c);
+        ct_for(&mut c, 0);
         c.ct_pass = old_pass;
         return;
     }
@@ -31945,7 +31948,10 @@ struct CtFrame {
     bounds: u64[],
     interfaces: u64[][],
     bindings: u64[],
-    assoc: u64[]
+    assoc: u64[],
+    names: u8[][],
+    owners: u64[],
+    indices: u64[]
 }
 fn ct_enter<a, b>(c: &a mut C, file: u64, pos: u64, home: &b [u8]) -> CtFrame {
     ct_charge(&mut c, 1);
@@ -31954,6 +31960,7 @@ fn ct_enter<a, b>(c: &a mut C, file: u64, pos: u64, home: &b [u8]) -> CtFrame {
     }
     c.ct.depth += 1;
     old := CtFrame { file: c.file, pos: c.pos, module: c.module.replace(copy_bytes(home)), floor: c.ct.floor,
+        names: c.ct_loop_names.replace(u8[][]), owners: c.ct_loop_owners.replace(u64[]), indices: c.ct_loop_index.replace(u64[]),
         tnames: c.tnames.replace(u8[][]), rnames: c.rnames.replace(u8[][]),
         bounds: c.type_bounds.replace(u64[]), interfaces: c.type_interfaces.replace(u64[][]),
         bindings: c.bindings.replace(u64[]), assoc: c.assoc_eqs.replace(u64[]),
@@ -31988,6 +31995,9 @@ fn ct_leave<a>(c: &a mut C, old: CtFrame) {
     c.type_interfaces = old.interfaces;
     c.bindings = old.bindings;
     c.assoc_eqs = old.assoc;
+    c.ct_loop_names = old.names;
+    c.ct_loop_owners = old.owners;
+    c.ct_loop_index = old.indices;
     c.cf_start = old.cf[0];
     c.cf_end = old.cf[1];
     c.cf_local = old.cf[2];
@@ -32056,10 +32066,10 @@ fn ct_body<a, b>(c: &a mut C, f: u64, map: &b u64[]) -> CtFrame {
     file := c.funcs[f].file;
     at := c.funcs[f].pos;
     saved := ct_enter(&mut c, file, at, home);
-    if map.len() != 0 {
+    if c.funcs[f].types != 0 {
         c.pos = at + 2;
         lifetime_parameters(&mut c);
-        if c.tnames.len() != map.len() { ct_refuse(&mut c); }
+        if (map.len() != 0) && (c.tnames.len() != map.len()) { ct_refuse(&mut c); }
         c.bindings = copy_numbers(map);
     }
     body_brace(&mut c, at);
@@ -32090,6 +32100,11 @@ fn ct_certify<a, b>(c: &a mut C, f: u64, map: &b u64[]) {
 fn ct_certify_range<a>(c: &a mut C, end: u64) {
     while c.pos < end {
         ct_charge(&mut c, 1);
+        if is(&mut c, "@") && is_at(&mut c, c.pos + 1, "for") {
+            advance(&mut c);
+            ct_for(&mut c, 2);
+            continue;
+        }
         if is(&mut c, "@") && is_at(&mut c, c.pos + 1, "if") {
             advance(&mut c);
             open := ct_select(&mut c);
@@ -32143,7 +32158,15 @@ fn ct_call<a>(c: &a mut C) -> CVal {
             ct_refuse(&mut c);
         }
         mut ty := c.params[first + args.len()];
+        // A shared record argument is an immutable view of its arena slot. The
+        // frame can project it but cannot write fields or freeze an address.
+        shared := (ty_kind(&mut c, ty) == 7) && (ty_mode(&mut c, ty) == 0);
+        if shared {
+            expect(&mut c, "&");
+            ty = ty_arg(&mut c, ty);
+        }
         v := ct_expr(&mut c, 0);
+        if shared && (ty_kind(&mut c, v.ty) != 8) { ct_refuse(&mut c); }
         if map.len() != 0 {
             infer_type(&mut c, ty, v.ty, &mut map);
             ty = bind_types(&mut c, ty, &map);
@@ -32192,6 +32215,11 @@ fn ct_block<a>(c: &a mut C) -> CVal {
             return result;
         }
         if eat(&mut c, "@") {
+            if is(&mut c, "for") {
+                result := ct_for(&mut c, 1);
+                if result.ty != NO_TYPE { return result; }
+                continue;
+            }
             if is(&mut c, "assert") {
                 ct_assert(&mut c);
                 continue;
@@ -32402,8 +32430,9 @@ fn ct_project<a>(c: &a mut C, initial: CVal) -> CVal {
             expect(&mut c, "]");
         } else if eat(&mut c, ".") {
             at := c.pos;
+            reflected := eat(&mut c, "@");
             name := ident(&mut c);
-            if eat(&mut c, "(") {
+            if !reflected && eat(&mut c, "(") {
                 expect(&mut c, ")");
                 if same(name, "len") && (ty_kind(&mut c, v.ty) != 8) {
                     return ct_val(c.ct.objects[obj].len(), 0);
@@ -32413,9 +32442,15 @@ fn ct_project<a>(c: &a mut C, initial: CVal) -> CVal {
             }
             if ty_kind(&mut c, v.ty) != 8 { ct_refuse(&mut c); }
             d := ty_arg(&mut c, v.ty);
-            idx := field_index(&mut c, d, name);
-            if idx == 0 { fail_unknown_field(&mut c, name); }
-            i = idx - 1;
+            if reflected {
+                descriptor := ct_loop_binding(&mut c, name);
+                if descriptor == 0 { ct_refuse(&mut c); }
+                i = ct_member(&mut c, v.ty, descriptor);
+            } else {
+                idx := field_index(&mut c, d, name);
+                if idx == 0 { fail_unknown_field(&mut c, name); }
+                i = idx - 1;
+            }
             check_field_access(&mut c, d, i, at, "read");
         } else { break; }
         if i >= c.ct.objects[obj].len() { fail(&mut c, "compile-time index out of bounds"); }
@@ -32540,7 +32575,9 @@ fn path_cat<a, b>(x: &a [u8], y: &b [u8]) -> u8[] {
 // string, `f.index` its position, and `x.@f` the field itself. Each copy is type-checked with that
 // field's type, so the body may do what the field's type allows. In a generic function checked
 // before it is instantiated, `T` has no fields yet: the block is checked in each specialisation.
-fn ct_for<a>(c: &a mut C) {
+// Use one sequence of owner-checked descriptors for lowering (0), interpretation
+// (1) and effect certification (2). Never manufacture a field name for lookup.
+fn ct_for<a>(c: &a mut C, mode: u64) -> CVal {
     expect(&mut c, "for");
     name := ident(&mut c);
     expect(&mut c, "in");
@@ -32563,7 +32600,7 @@ fn ct_for<a>(c: &a mut C) {
     }
     if (t == NO_TYPE) || (ty_kind(&mut c, t) == 9) {
         c.pos = close + 1;
-        return;
+        return ct_val(0, NO_TYPE);
     }
     k := ty_kind(&mut c, t);
     if k != 8 {
@@ -32595,20 +32632,28 @@ fn ct_for<a>(c: &a mut C) {
     }
     old_start := c.loop_start.replace(start);
     old_end := c.loop_end.replace(end);
+    mut result := ct_val(0, NO_TYPE);
     for i in count {
         c.ct_loop_names.push(name.copy());
         c.ct_loop_owners.push(t);
         c.ct_loop_index.push(i);
         c.pos = open;
-        block(&mut c);
+        if mode == 0 {
+            block(&mut c);
+        } else if mode == 1 {
+            result = ct_block(&mut c);
+        } else {
+            ct_certify_range(&mut c, close);
+        }
         c.ct_loop_names.pop()!;
         c.ct_loop_owners.pop()!;
         c.ct_loop_index.pop()!;
+        if result.ty != NO_TYPE { break; }
     }
     c.loop_start = old_start;
     c.loop_end = old_end;
     c.pos = close + 1;
-    return;
+    return result;
 }
 // The `@for` binding named `name`, innermost first: index + 1, or 0.
 fn ct_loop_binding<a, b>(c: &a mut C, name: &b [u8]) -> u64 {
