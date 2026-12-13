@@ -81,10 +81,11 @@ selects `1.3.0-alpha.1`.
 ## Resolution
 
 One version per package name, everywhere in the graph (module identity is the module *name*, so
-two versions of one package would be two modules with the same name). The resolver picks the
-highest version that satisfies every requirement on that name, preferring the versions already in
-`grail.lock` when they still fit, and refuses rather than guesses when two requirements cannot be
-met together:
+two versions of one package would be two modules with the same name). The resolver considers
+package names in sorted order. For each name it tries the locked version first when it still fits,
+then the remaining versions from highest to lowest. If a choice causes a conflict later, it removes
+that choice's requirements and tries the next version. The same inputs always yield the same
+solution. If every combination fails, the error names the requirements that conflict:
 
 ```
 error: no version of log satisfies all requirements:
@@ -93,8 +94,8 @@ error: no version of log satisfies all requirements:
 available: 1.0.0, 2.0.0
 ```
 
-It does not backtrack. A conflict that a lower choice would have avoided is reported the same way,
-with the remedy in the message's terms: pin the version you meant (`core = "=1.3.0"`).
+The search stops after 4096 candidate choices with `dependency resolution budget exhausted`, which
+means no solution was found within the limit, not that none exists.
 
 `grail update NAME` ignores the lock for that one name. `grail update` ignores it for all of them.
 Yanked versions are hidden from new resolutions; a version already in the lock stays.

@@ -2534,9 +2534,9 @@ pub fn manifest_report<a>(text: &a [u8]) -> u8[] {
 }
 
 // ---- the resolver (section 3) ----
-// Unification: one version per name, every requirement on that name satisfied by it. The engine
-// here is pure — it never reads a file — and reports what it needs through `wants` (see
-// `engine_advance`), so the same code resolves a real project and a text-specified test graph.
+// One version per name, every requirement on that name satisfied by it, found by bounded
+// backtracking. The engine is pure — it never reads a file — and reports what it needs through
+// `wants` (see `engine_search`), so the same code resolves a real project and a text-specified test graph.
 const NEED_NONE: u64 = 0;
 const NEED_CANDIDATES: u64 = 1;
 const NEED_ERROR: u64 = 2;
@@ -3022,6 +3022,141 @@ fn engine_advance<a>(e: &a mut Engine) -> u64 {
     }
     return NEED_NONE;
 }
+// Complete in-memory resolution. Each frame records a pick and its untried
+// alternatives; rebuilding from those frames undoes the edges of a rejected
+// candidate. The budget bounds candidate expansions and reports exhaustion
+// separately from unsatisfiable requirements.
+const SEARCH_BUDGET: u64 = 4096;
+fn engine_order<a, b>(e: &a Engine, pi: u64, kind: u64, text: &b [u8]) -> u64[] {
+    mut order := u64[];
+    name := copyb(e.picks[pi].name);
+    pref := copyb(e.picks[pi].preferred);
+    mut locked_count := 0;
+    for pass in 2 {
+        if pass == 1 {
+            locked_count = order.len();
+        }
+        for i in e.cands.len() {
+            c := &e.cands[i];
+            if (c.kind != kind) || (c.yanked != 0) || !eqb(c.name, name) || !eqb(c.text, text) {
+                continue;
+            }
+            locked := (pref.len() != 0) && eqb(c.version, pref);
+            if ((pass == 0) != locked) || !engine_cand_ok_for(e, &name, i) {
+                continue;
+            }
+            mut at := order.len();
+            if pass == 1 {
+                at = locked_count;
+                while (at < order.len()) && !version_gt(c.version, e.cands[order[at]].version) {
+                    at += 1;
+                }
+            }
+            order.push(i);
+            mut j := order.len() - 1;
+            while j > at {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[at] = i;
+        }
+    }
+    return order;
+}
+struct Choice {
+    name: u8[],
+    order: u64[],
+    next: u64
+}
+fn first_open_pick<a>(e: &a Engine) -> u64 {
+    mut best := NO_INDEX;
+    for i in e.picks.len() {
+        if (e.picks[i].cand == NO_INDEX) && (engine_edge_count(e, e.picks[i].name) != 0) {
+            if (best == NO_INDEX) || (bytes_cmp(e.picks[i].name, e.picks[best].name) == 2) {
+                best = i;
+            }
+        }
+    }
+    return best;
+}
+fn apply_choices<a, b>(e: &a mut Engine, choices: &b Choice[]) {
+    for i in e.picks.len() {
+        e.picks[i].cand = NO_INDEX;
+    }
+    for i in choices.len() {
+        engine_rebuild(e);
+        pi := engine_pick_index(e, choices[i].name);
+        e.picks[pi].cand = choices[i].order[choices[i].next - 1];
+    }
+    engine_rebuild(e);
+}
+fn engine_search<a>(e: &a mut Engine) -> u64 {
+    mut choices := Choice[];
+    mut expansions := 0;
+    while true {
+        apply_choices(e, &choices);
+        mut consistent := true;
+        for i in e.picks.len() {
+            ci := e.picks[i].cand;
+            pname := copyb(e.picks[i].name);
+            if (ci != NO_INDEX) && !engine_cand_ok_for(e, &pname, ci) {
+                consistent = false;
+            }
+        }
+        if consistent {
+            pi := first_open_pick(e);
+            if pi == NO_INDEX {
+                return NEED_NONE;
+            }
+            status := engine_step(e, pi);
+            if (status == NEED_ERROR) && !startsb(e.error, "no version of ") {
+                return NEED_ERROR;
+            }
+            if e.wants.len() != 0 {
+                return NEED_CANDIDATES;
+            }
+            name := copyb(e.picks[pi].name);
+            mut kind := 0;
+            mut text := u8[];
+            for i in e.edges.len() {
+                if eqb(e.edges[i].name, name) {
+                    kind = e.edges[i].kind;
+                    text = copyb(e.edges[i].text);
+                    break;
+                }
+            }
+            order := engine_order(e, pi, kind, &text);
+            if order.len() != 0 {
+                choices.push(Choice { name: name, order: order, next: 1 });
+                expansions += 1;
+                if expansions > SEARCH_BUDGET {
+                    e.error = copyb("dependency resolution budget exhausted after 4096 candidate expansions");
+                    return NEED_ERROR;
+                }
+                continue;
+            }
+            if choices.len() == 0 {
+                e.error = engine_conflict(e, &name, kind, &text);
+                return NEED_ERROR;
+            }
+            e.error = engine_conflict(e, &name, kind, &text);
+        }
+        while (choices.len() != 0) && (choices[choices.len() - 1].next == choices[choices.len() - 1].order.len()) {
+            choices.pop()!;
+        }
+        if choices.len() == 0 {
+            return NEED_ERROR;
+        }
+        top := choices.len() - 1;
+        choices[top].next += 1;
+        expansions += 1;
+        if expansions > SEARCH_BUDGET {
+            e.error = copyb("dependency resolution budget exhausted after 4096 candidate expansions");
+            return NEED_ERROR;
+        }
+    }
+    return NEED_ERROR;
+}
 // `pkg-resolve-*` regression cases: a graph written as text, resolved by the same engine.
 //
 //   avail NAME VERSION [VERSION...]   versions that exist for NAME
@@ -3173,7 +3308,7 @@ pub fn resolve_report<a>(spec: &a [u8]) -> u8[] {
         if 8 < rounds {
             return copyb("error: resolution did not settle\n");
         }
-        status := engine_advance(&mut e);
+        status := engine_search(&mut e);
         if status == NEED_CANDIDATES {
             if e.wants.len() != 0 {
                 mut msg := copyb("error: no versions are available for ");
@@ -4382,7 +4517,7 @@ fn project_resolve<a, c, d, e, f, g>(
             set_err(err, "dependency resolution did not settle");
             return e;
         }
-        status := engine_advance(&mut e);
+        status := engine_search(&mut e);
         if status == NEED_ERROR {
             set_err(err, e.error);
             return e;
