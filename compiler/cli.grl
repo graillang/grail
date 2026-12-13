@@ -9511,6 +9511,7 @@ struct TestOptions {
     paths: u8[][],
     filter: u8[],
     list: u64,
+    affected: bool,
     // `--one FILE`: the mode `--jobs` uses to run exactly one test in a child process.
     one: u8[],
     fail_fast: u64,
@@ -9562,7 +9563,7 @@ fn contains<a, b>(text: &a [u8], part: &b [u8]) -> bool {
     return false;
 }
 fn test_usage() {
-    say("usage: grail test [FILES or DIRS] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("usage: grail test [FILES or DIRS] [--affected] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("       in the Grail repository this forwards to tools/test-native.mjs (--update, --target, --shard, --jobs)");
 }
 fn set_test_shard<a>(o: &a mut TestOptions, text: &a [u8]) {
@@ -9592,6 +9593,7 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         paths: u8[][],
         filter: u8[],
         list: 0,
+        affected: false,
         one: u8[],
         fail_fast: 0,
         update: 0,
@@ -9618,6 +9620,8 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
             o.filter = tail_from(a, 9);
         } else if eq(a, "--list") {
             o.list = 1;
+        } else if eq(a, "--affected") {
+            o.affected = true;
         } else if eq(a, "--one") && (i + 1 < args.len()) {
             i += 1;
             o.one = item(&args, i);
@@ -9674,7 +9678,9 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
 // The code-generation bits a test binary is built with: the same flags `grail build` takes, so a
 // test can pin debug-info, overflow or authority behaviour.
 fn test_bits<a>(o: &a TestOptions) -> u64 {
-    return o.debug * 2 + o.deny * 4 + o.overflow * 16 + o.no_sites * 256 + o.release * 8192 + o.no_debug * 131072
+    // Use the same quiet build cache as `grail build` for repeated affected runs.
+    cached := o.affected && linux_target(o.target) && (o.debug == 0);
+    return cached.u64() * (64 + 4096) + o.debug * 2 + o.deny * 4 + o.overflow * 16 + o.no_sites * 256 + o.release * 8192 + o.no_debug * 131072
         + (o.lto == 2).u64() * 4194304
         + ((o.release != 0) && (o.overflow == 0)).u64() * 16;
 }
@@ -9683,6 +9689,9 @@ fn test_build_flags<a>(o: &a TestOptions) -> u8[][] {
     mut flags := u8[][];
     flags.push(copy("--target"));
     flags.push(copy(o.target));
+    if o.affected {
+        flags.push(copy("--affected"));
+    }
     if o.debug != 0 {
         flags.push(copy("--debug"));
     }
@@ -9741,17 +9750,6 @@ fn has_shell() -> bool {
     mut probe := u8[][copy("sh"), copy("-c"), copy("exit 0")];
     return host::command(probe) == 0;
 }
-// The test program's output is captured, not interleaved: a passing test says one line, and a
-// failing one says what the program printed, which is where a test's diagnostics are.
-fn run_captured<a, b>(exe: &a [u8], log_path: &b [u8]) -> u64 {
-    mut script := u8[];
-    sh_word(&mut script, exe);
-    push_bytes(&mut script, " > ");
-    sh_word(&mut script, log_path);
-    push_bytes(&mut script, " 2>&1");
-    mut command := u8[][copy("sh"), copy("-c"), script];
-    return host::command(command);
-}
 // `FAIL FILE`, then the source, what was expected, what happened and what the program printed.
 fn test_failure<a, b>(file: &a [u8], status: u64, log_path: &b [u8], note: &b [u8]) {
     say2("FAIL ", file);
@@ -9781,8 +9779,9 @@ fn test_failure<a, b>(file: &a [u8], status: u64, log_path: &b [u8], note: &b [u
     }
     return;
 }
-// Build and run one test program in this process. With `log` non-empty its output is captured.
-fn test_run_here<a, b, d>(h: &a Home, o: &a TestOptions, file: &a [u8], log: &b [u8]) -> u64 {
+// 256 is an internal result, not a process exit status. Compare the actual linked
+// image, not the interface hashes: a private dependency edit can change the answer.
+fn test_run_here<a, b, d>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> u64 {
     // In a project, a test sees the root's modules and every dependency's - its dev-dependencies
     // too, which no other build sees (docs/packages.md): the plan grail.lock already resolved.
     mut modules := u8[][];
@@ -9796,19 +9795,38 @@ fn test_run_here<a, b, d>(h: &a Home, o: &a TestOptions, file: &a [u8], log: &b 
         }
     }
     out := test_binary(file);
+    stamp := cat(out, ".passed");
+    mut previous := u8[];
+    if o.affected && (file_size_follow(stamp) == 64) {
+        previous = read_if_present(stamp);
+    }
+    // A failed (even interrupted) full run must not leave a previous pass live.
+    if host::exists(stamp) != 0 {
+        if host::remove(stamp, 0) != 0 {
+            say2("grail test: cannot invalidate ", stamp);
+            return 1;
+        }
+    }
     status := compile(h: h, entry: file[..], modules: &modules, output: out[..], target: o.target[..], flags: test_bits(&o));
     if status != 0 {
         return status;
     }
-    exe := path_join(".", out);
-    if log.len() != 0 {
-        return run_captured(exe, log);
+    mut key := u8[];
+    if o.affected {
+        key = store_hash(host::read_file(out));
+        if eq(key, previous) {
+            cache_checked_write(stamp, key);
+            return 256;
+        }
     }
-    mut one := u8[][exe];
-    return host::command(one);
+    mut one := u8[][path_join(".", out)];
+    result := host::command(one);
+    if o.affected && (result == 0) {
+        cache_checked_write(stamp, key);
+    }
+    return result;
 }
-// `--test`'s one-program mode: the same build and run, and its exit status is the program's, so a
-// `--jobs` child can hand it back through `$?`.
+// Report a hit through the result file so no test exit code is reserved.
 fn test_one_mode<a>(o: &a TestOptions) -> u64 {
     h := home();
     if h.runtime.len() == 0 {
@@ -9816,7 +9834,14 @@ fn test_one_mode<a>(o: &a TestOptions) -> u64 {
     }
     host::mkdir("target");
     host::mkdir("target/tests");
-    return test_run_here(&h, &o, o.one, "");
+    result := test_run_here(&h, &o, o.one);
+    if (result == 0) || (result == 256) {
+        if host::write_file(test_rc(o.one), decimal(result)) != 0 {
+            return 1;
+        }
+        return 0;
+    }
+    return result;
 }
 fn test_summary(passed: u64, failed: u64, skipped: u64) {
     mut line := copy("passed ");
@@ -9906,12 +9931,16 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
         // going to the terminal instead of a per-test log.
         mut passed: u64 = 0;
         mut failed: u64 = 0;
+        mut skipped: u64 = 0;
         for i in selected.len() {
             f := item(&selected, i);
-            status := test_run_here(&h, &o, f, "");
+            status := test_run_here(&h, &o, f);
             host::print("test ");
             host::print(f);
-            if status == 0 {
+            if status == 256 {
+                say(" ... unchanged");
+                skipped += 1;
+            } else if status == 0 {
                 say(" ... ok");
                 passed += 1;
             } else {
@@ -9919,12 +9948,12 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
                 test_failure(f, status, "", "no shell: the program's output went to the terminal");
                 failed += 1;
                 if o.fail_fast != 0 {
-                    test_summary(passed, failed, selected.len() - i - 1);
+                    test_summary(passed, failed, skipped + selected.len() - i - 1);
                     return 1;
                 }
             }
         }
-        test_summary(passed, failed, 0);
+        test_summary(passed, failed, skipped);
         return failed != 0;
     }
     // One `sh` script, `--jobs N` tests in flight, each a child process running exactly one test
@@ -9967,15 +9996,17 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
             }
             push_bytes(&mut script, " > ");
             sh_word(&mut script, log_path);
-            push_bytes(&mut script, " 2>&1\nprintf '%s' \"$?\" > ");
+            // A successful child recorded 0 or 256. Only failures (including a
+            // killed child) use the shell status and trigger --fail-fast.
+            push_bytes(&mut script, " 2>&1 || { printf '%s' \"$?\" > ");
             sh_word(&mut script, rc_path);
-            push_bytes(&mut script, "\n");
             if o.fail_fast != 0 {
-                push_bytes(&mut script, "if [ 0 != \"$(cat ");
-                sh_word(&mut script, rc_path);
-                push_bytes(&mut script, ")\" ]; then printf 1 > ");
+                push_bytes(&mut script, "; printf 1 > ");
                 sh_word(&mut script, stop);
-                push_bytes(&mut script, "; fi\nfi\n");
+            }
+            push_bytes(&mut script, "; }\n");
+            if o.fail_fast != 0 {
+                push_bytes(&mut script, "fi\n");
             }
             i += jobs;
         }
@@ -10002,7 +10033,10 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
             continue;
         }
         status := number_of(host::read_file(test_rc(f)));
-        if status == 0 {
+        if status == 256 {
+            say(" ... unchanged");
+            skipped += 1;
+        } else if status == 0 {
             say(" ... ok");
             passed += 1;
         } else {
@@ -11040,7 +11074,7 @@ fn help() {
     say("  grail bindgen HEADER.h -o OUT.grl  import a C header as extern \"C\" declarations [-I DIR] [-l LIB]");
     say("  grail profile [--rate N] [--out FILE] -- PROGRAM [ARGS]   sampling profile");
     say("  grail run [FILE.grl] [-- ARGS...]");
-    say("  grail test [FILES or DIRS] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
+    say("  grail test [FILES or DIRS] [--affected] [--filter TEXT] [--list] [--shard i/n] [--jobs N] [--fail-fast]");
     say("                                    compile and run tests/ (in the Grail tree: the regression corpus)");
     say("  grail fmt [--check] [FILES or DIRS]");
     say("  grail sim FILE.grl [--steps N] [--traces M] [--seed S]   native state-machine simulator");

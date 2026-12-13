@@ -28,7 +28,20 @@ did, so `grail test` is a gate in a script.
 | `--shard i/n` | run shard i of n, by position |
 | `--jobs N` | run N in flight: the corpus engine starts N child processes, one stripe of cases each, and a project starts one child per test with a per-test log. The report is still in case order, `--fail-fast` included |
 | `--fail-fast` | stop at the first failure. With `--jobs N` the tests already running finish, and the ones that never started are reported as `skipped` |
+| `--affected` | project only: skip execution of unchanged, previously passing test binaries (see below) |
 | `--update` | corpus only: rewrite the expectations of the selected cases that differ, and nothing else |
+
+For deterministic project tests, repeat `grail test --affected --jobs 4` while editing. The first
+run builds and runs every selected test. Later runs still build (using the quiet build cache for
+non-debug Linux targets), then compare the linked executable's content digest with the last
+successful affected run in `target/tests/*.passed`. This catches implementation-only changes in
+dependencies. A change to a shared module can also change **multiple** executables. An identical
+image prints `unchanged` and counts as skipped, never as a fresh pass. A failed test runs again.
+`--list` lists candidates before building; filters and shards apply before reuse.
+
+This does **not** track files read at runtime, environment variables, time or other external state.
+Run plain `grail test` for those tests and in CI. It always executes the selected tests and clears
+those tests' saved results.
 
 `--update` rewrites a case's `stdout` and `status`, because those are what a run observes exactly. A
 `stderr` pin and a `signal` pin are contracts of their own (a rejection's diagnostic above all), so a

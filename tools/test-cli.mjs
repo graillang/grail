@@ -140,6 +140,32 @@ const listed = run(['test', '--list'], demo).stdout;
 for (const name of ['tests/smoke.grl', 'tests/bad.grl', 'tests/second.grl']) assert.ok(listed.includes(name), `--list names ${name}: ${listed}`);
 assert.match(listed, /3 tests selected/);
 assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0 skipped 0/);
+// Affected runs compare linked images, not source timestamps or exported interfaces.
+{
+  const dir = join(work, 'affected');
+  run(['new', 'affected']);
+  const helper = join(dir, 'src/helper.grl');
+  const setValue = n => writeFileSync(helper, `module helper; pub fn value() -> u64 { return ${n}; }\n`);
+  setValue(1);
+  writeFileSync(join(dir, 'tests/value.grl'), 'use helper; fn main() { assert(helper::value() == 1); }\n');
+  const args = ['test', '--affected', '--jobs', '2'];
+  assert.match(run(args, dir).stdout, /passed 2 failed 0 skipped 0/);
+  assert.match(run([...args, '--fail-fast'], dir).stdout, /passed 0 failed 0 skipped 2/);
+  writeFileSync(join(dir, 'target/tests/tests-value.grl.passed'), 'x'.repeat(64));
+  const repaired = run(args, dir).stdout;
+  assert.match(repaired, /value.grl ... ok/);
+  assert.match(repaired, /smoke.grl ... unchanged/);
+  setValue(2);
+  for (let i = 0; i < 2; i++) {
+    const bad = run(args, dir, false);
+    assert.equal(bad.status, 1);
+    assert.match(bad.stdout, /FAIL tests\/value.grl/);
+  }
+  setValue(1);
+  assert.match(run([...args, '--filter', 'value'], dir).stdout, /passed 1 failed 0 skipped 0/);
+  assert.match(run(['test'], dir).stdout, /passed 2 failed 0 skipped 0/);
+  checks++;
+}
 // The shards partition the three tests between them, in the filesystem's order, so which shard holds
 // the failing tests/bad.grl is not fixed: each shard's exit status follows its own failures.
 {

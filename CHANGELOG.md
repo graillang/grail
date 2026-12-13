@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Project tests:** `grail test --affected` skips executing identical test binaries that passed on the previous affected run. Use plain `grail test` for CI and tests with external inputs. See [testing](docs/testing.md).
+
 - **Fixed-array thread transfer**: records containing fixed arrays can cross thread boundaries when their element types satisfy the requested transfer or sharing capability. The compiler checks the element type just as it does for vectors.
 
 - **Fixed: a nested generic `Drop` left undefined in a per-module build (`compiler/native.grl`)**: when a module dropped a value it had not built, for example a record holding an `rc::Arc` of a record holding another `Arc`, its object could reference `Arc<Inner>`'s `drop` without defining it, and the link failed with `undefined symbol: f_.impl$rc$Drop$..._drop$...`. A drop helper can be the first code to ask for a generic `Drop` specialisation, that body names more helpers, and their fields' `Drop` impls ask for more. The driver emitted helpers and specialisations for a fixed number of rounds, so the last specialisation in a deep enough chain was named but never emitted. Another object's copy could not stand in for it, because the specialisation's name includes its impl's position in that compile's table. Helpers, specialisations and closures are now emitted until nothing new is named (`settle_drops`). Abundance hit this in `tests/engine_ui_world_map_test.grl` (its GRAIL_ISSUES 6.4). The driver case `drv-nested-arc-drops-emitted-to-a-fixpoint` in `tests/native-cases.json` pins it.
