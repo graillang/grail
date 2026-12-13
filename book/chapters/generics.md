@@ -40,6 +40,9 @@ Value parameters such as `@n: u8` are checked at the use of the function or reco
 `take<256>()` fails before specializing `fn take<@n: u8>()`, even if `take` never reads `n`.
 A `bool` parameter requires a boolean expression, not `0` or `1`.
 
+If a template assertion depends on a value parameter, the diagnostic identifies the call that
+supplied the failing argument. The assertion is checked once per distinct specialization.
+
 An object-safe `dyn Shape` satisfies `Shape` behind a reference. For `show<T: Shape>(s: &T)` and
 `d: &dyn Shape`, `show(d)` and `show<dyn Shape>(d)` use one shared specialization. Calls through
 `s` use the object's method table. An unrelated bound is an error at the call.

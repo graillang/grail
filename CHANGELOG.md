@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Template obligations and failed value-parameter assertions point at the requesting call, even when its arguments span several lines.
+
 - **Template bounds:** Check function and record value arguments against the declared integer range or boolean type. Interface errors name the supplied type instead of its internal number.
 
 - **Breaking:** Write `o: ^dyn Shape = ^square` to allocate an owned interface object. Borrowed `&dyn Shape` needs no box. Corrected the book’s enum storage and Rust boxing comparisons.

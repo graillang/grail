@@ -394,7 +394,10 @@ struct Spec {
     first: u64,
     ret: u64,
     // The module whose body instantiated the template: the one that references this symbol.
-    requester: u8[]
+    requester: u8[],
+    // Diagnostic provenance only: never part of instance identity.
+    call_file: u64,
+    call_pos: u64
 }
 // flex: an untyped integer literal binding (`x := 5`) whose uses adopt their context's integer
 // type; lit/neg hold the literal. A mutable one settles at its first assignment.
@@ -26177,7 +26180,7 @@ fn par_clone_specs<a>(src: &a Spec[]) -> Spec[] {
     mut out := Spec[];
     for i in src.len() {
         sp := &src[i];
-        out.push(Spec { template: sp.template, args: copy_numbers(&sp.args), first: sp.first, ret: sp.ret, requester: sp.requester.copy() });
+        out.push(Spec { template: sp.template, args: copy_numbers(&sp.args), first: sp.first, ret: sp.ret, requester: sp.requester.copy(), call_file: sp.call_file, call_pos: sp.call_pos });
     }
     return out;
 }
@@ -31975,6 +31978,17 @@ fn ct_assert<a>(c: &a mut C) {
         mut msg := u8[];
         push_bytes(&mut msg, "@assert failed: ");
         push_bytes(&mut msg, text);
+        if c.current_spec != 0 {
+            spec := &c.specs[c.current_spec - 1];
+            file := spec.call_file;
+            pos := spec.call_pos;
+            // A template assertion that could not be discharged until its
+            // arguments were supplied is a predicate on this request.
+            load_file(&mut c, file);
+            c.file = file;
+            c.pos = pos;
+            c.body_pos = 0;
+        }
         fail(&mut c, msg);
     }
     return;
@@ -45116,7 +45130,7 @@ fn specialize<a, b>(c: &a mut C, template: u64, map: &b u64[]) -> u64 {
     }
     result := bind_types(&mut c, ret, &args);
     index := c.specs.len();
-    c.specs.push(Spec { template: template, args: args, first: start, ret: result, requester: c.body_module.copy() });
+    c.specs.push(Spec { template: template, args: args, first: start, ret: result, requester: c.body_module.copy(), call_file: c.file, call_pos: c.pos });
     return index;
 }
 fn replay_function<a>(c: &a mut C, template: u64) {
@@ -46520,7 +46534,7 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
         strict := ref_strict(&c).u64();
         proved = pv_call_proved(&mut c, f, count, &spans, call_at, strict);
     }
-    return emit_resolved_call(&mut c, f, map, args, argtypes, sources, proved);
+    return emit_resolved_call(&mut c, f, map, args, argtypes, sources, proved, call_at);
 }
 // Checked emission for parsed calls and compiler-prepared collection operations.
 fn emit_resolved_call<a>(
@@ -46530,7 +46544,8 @@ fn emit_resolved_call<a>(
     args: u64[],
     argtypes: u64[],
     sources: u64[],
-    proved: u64
+    proved: u64,
+    call_at: u64
 ) -> Val {
     mut f := index;
     info := &c.funcs[f - 1];
@@ -46554,10 +46569,12 @@ fn emit_resolved_call<a>(
             return val(tag, 0);
         }
     }
+    after := c.pos.replace(call_at);
     instance_call(&mut c, f - 1, &map);
     require_constraints(&mut c, &map, &function_bounds(&c, f - 1));
     require_interfaces(&mut c, &map, &iface_method_constraints(&mut c, f - 1, &map));
     require_assoc_eqs(&mut c, f - 1, &map);
+    c.pos = after;
     // Inference binds types; it does not authorize erasing callable lifetime contracts.
     if c.raw == 0 {
         for i in count {
@@ -46580,7 +46597,9 @@ fn emit_resolved_call<a>(
         ret = bind_types(&mut c, template_ret, &map);
         signature_ret = ret;
         if (c.validating == 0) && (contract == 0) {
+            c.pos = call_at;
             index := specialize(&mut c, f - 1, &map);
+            c.pos = after;
             symbol = special_name(&mut c, index);
             spec := &c.specs[index];
             first = spec.first;
@@ -60623,7 +60642,7 @@ fn map_call<a, b>(c: &a mut C, name: &b [u8], ty: u64, values: Val[]) -> Val {
         actuals.push(held.ty);
         sources.push(held.t);
     }
-    return emit_resolved_call(&mut c, f, types, args, actuals, sources, 0);
+    return emit_resolved_call(&mut c, f, types, args, actuals, sources, 0, c.pos);
 }
 fn map_new<a>(c: &a mut C, ty: u64) -> Val {
     first := invoke(&mut c, "rt_random_seed", u64[]);
@@ -63821,7 +63840,7 @@ fn user_index<a>(c: &a mut C, container: Val, ty: u64, access: u64) -> Val {
     mut map := u64[];
     map.push(ty);
     map.push(index.ty);
-    r := emit_resolved_call(&mut c, method, map, args, types, sources, 0);
+    r := emit_resolved_call(&mut c, method, map, args, types, sources, 0, c.pos);
     if access == 0 {
         return deref_value(&mut c, r);
     }
@@ -64402,7 +64421,7 @@ fn operator_call<a>(c: &a mut C, k: u64, left: Val, right: Val) -> Val {
     if np == 1 {
         map.push(right.ty);
     }
-    mut result := emit_resolved_call(&mut c, method, map, args, types, sources, 0);
+    mut result := emit_resolved_call(&mut c, method, map, args, types, sources, 0, c.pos);
     if negate {
         get(&mut c, result.t, "%rax");
         o(&mut c, "xorq $1,%rax\n");
@@ -64459,7 +64478,7 @@ fn unary_operator_call<a>(c: &a mut C, k: u64, operand: Val) -> Val {
     sources.push(operand.t);
     mut map := u64[];
     map.push(operand.ty);
-    return emit_resolved_call(&mut c, method, map, args, types, sources, 0);
+    return emit_resolved_call(&mut c, method, map, args, types, sources, 0, c.pos);
 }
 fn expr<a>(c: &a mut C, min: u64) -> Val {
     return expr_expected(&mut c, min, NO_TYPE);
@@ -65263,7 +65282,7 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
         rargs.push(hhi.t);
         ractuals.push(hhi.ty);
         rsources.push(hhi.t);
-        return emit_resolved_call(&mut c, rf, u64[], rargs, ractuals, rsources, 0);
+        return emit_resolved_call(&mut c, rf, u64[], rargs, ractuals, rsources, 0, c.pos);
     }
     return val(t, ty);
 }
