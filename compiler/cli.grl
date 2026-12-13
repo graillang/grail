@@ -1456,6 +1456,9 @@ fn build_argv<a, b, d, e, g, k>(
     if verify_facts != 0 {
         command.push(copy("--verify-facts"));
     }
+    if (flags / 67108864) % 2 != 0 {
+        command.push(copy("--report-inputs"));
+    }
     if report_checks != 0 {
         command.push(copy("--report-checks"));
     }
@@ -7983,6 +7986,7 @@ struct Options {
     // `--report checks`: the build prints every check left in the program's own functions, with its
     // location and kind. One uncached run, so a cached module cannot hide its checks.
     report_checks: u64,
+    report_inputs: bool,
     // `--strict-refinements`: an obligation the prover cannot settle is refused, program-wide.
     strict: u64,
     // `--no-cache`: one compiler run over the whole program, nothing read from or filed in the
@@ -8068,6 +8072,7 @@ fn flag_bits<a>(o: &a Options, check_only: bool = false) -> u64 {
         * 4096
         + o.release
         * 8192
+        + o.report_inputs.u64() * 67108864
         + o.report_checks
         * (o.release == 0).u64()
         * 16384
@@ -8415,8 +8420,12 @@ fn take_text<a, b>(o: &a mut Options, field: u64, word: &b [u8]) {
     } else if field == F_CPU {
         o.cpu = cpu_level(word);
     } else if field == F_REPORT {
+        if eq(word, "inputs") {
+            o.report_inputs = true;
+            return;
+        }
         if !eq(word, "checks") {
-            say("grail: `--report` takes `checks`: the runtime checks left in the program's own functions");
+            say("grail: `--report` takes `checks` or `inputs`");
             host::exit(2);
         }
         o.report_checks = 1;
@@ -8464,6 +8473,7 @@ fn options<a>(args: &a u8[][]) -> Options {
         verify: 0,
         verify_facts: 0,
         report_checks: 0,
+        report_inputs: false,
         strict: 0,
         emit_ir: 0,
         release: 0,
@@ -8537,6 +8547,10 @@ fn options<a>(args: &a u8[][]) -> Options {
     return o;
 }
 fn build<a, b>(args: &a u8[][], o: &b mut Options) -> u64 {
+    if o.report_inputs {
+        say("grail: use `grail check --report inputs` for the host input report");
+        return 2;
+    }
     mut h := home();
     for i in o.roots.len() {
         h.roots.push(item(&o.roots, i).copy());
@@ -8956,6 +8970,15 @@ fn project_overflow<a, b>(o: &a mut Options, p: &b pkg::Plan) {
 }
 fn check_command<a>(args: &a u8[][]) -> u64 {
     mut o := options(&args);
+    if o.report_inputs {
+        // Need entry and all reachable bodies together, including private helpers.
+        if (o.cache != 0) || (o.watch != 0) || (o.diag.len() != 0) || (o.iface.len() != 0)
+            || (o.no_entry != 0) || (o.split != 0) || (o.report_checks != 0) {
+            say("grail: --report inputs needs a standalone whole-program check");
+            return 2;
+        }
+        o.whole = 1;
+    }
     mut h := home();
     // `--module-root DIR`, as for a build: a module there is found by `use`.
     for i in o.roots.len() {
@@ -11056,6 +11079,7 @@ fn help() {
         "  grail build [FILE.grl] [-o OUT] [--target x86_64|aarch64|riscv64|macos-x86_64|macos-aarch64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
     );
     say("  grail check [FILE.grl]            type-check without building");
+    say("  grail check --report inputs       trace potential host inputs from the program entry");
     say("  grail check --watch [--json] [--interval MS] [--debounce MS]   re-check on every change");
     say("  grail build --watch [--json] [--interval MS] [--debounce MS]   re-build on every change");
     say("  grail check --diagnostics-json FILE   diagnostics as JSON records, nothing printed");

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Hidden input report:** `grail check --report inputs` traces reachable host operations from the program entry, including through generic specialisations. The opt-in report flags unresolved calls; it is not a determinism guarantee. See [authority](docs/authority.md#finding-hidden-inputs).
+
 - **Fixed `@no_block` false negatives:** process spawn/wait, descriptor polling, file locking and filesystem metadata operations now count as potentially blocking, including through wrappers. `flock` is conservative even when its operation word requests a nonblocking lock.
 
 - **Benchmark:** `bench/cli/watch_stats.grl` summarizes Grail's JSON watch logs and exercises streaming JSON input. [Workload and reference check](bench/README.md#streaming-cli-workload).

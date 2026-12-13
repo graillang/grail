@@ -233,6 +233,34 @@ checks += 12;
   assert.match(fs.readFileSync(join(outA, 'index.html'), 'utf8'), /data-name="hashmap Map"/, 'the index carries the search data');
   checks += 7;
 }
+// Inferred runtime inputs: follow reachable bodies, not every use in an imported module.
+{
+  const file = 'inputs.grl';
+  const report = source => {
+    writeFileSync(join(work, file), source);
+    return run(['check', '--report', 'inputs', file]).stdout;
+  };
+  const clocks = `use time;
+interface Clock { fn now(&self) -> u64; }
+struct Fixed { value: u64 }
+struct Live { offset: u64 }
+impl Clock for Fixed { fn now(&self) -> u64 { return self.value; } }
+impl Clock for Live { fn now(&self) -> u64 { return time::unix_seconds() + self.offset; } }
+fn expired<T: Clock>(clock: &T) -> bool { return clock.now() >= 1700; }
+fn unused() { println(expired(&Live { offset: 0 })); }
+`;
+  assert.match(report(clocks + 'fn main(){ println(expired(&Fixed { value: 1700 })); }'), /no host inputs found/);
+  const live = report(clocks + 'fn main(){ unused(); println(expired(&Live { offset: 0 })); }');
+  assert.match(live, /main -> expired<Live> -> now -> unix_seconds -> host::wall_ms/);
+  assert.equal(live.match(/host::wall_ms/g)?.length, 1);
+  assert.doesNotMatch(live, /host::print/);
+  const fsInputs = report('use fs; fn main(){ fs::write_atomic("output", "value")!; }');
+  assert.match(fsInputs, /main -> write_atomic -> temporary_name -> host::random_u64/);
+  assert.match(report('fn apply(f: Fn(u64) -> u64) -> u64 { return f(1); } fn main(){ println(apply(|x: u64| -> u64 x + 1)); }'), /main -> apply -> unknown:/);
+  assert.doesNotMatch(run(['check', file]).stdout, /potential host inputs/);
+  assert.equal(run(['check', '--report', 'inputs', '--cache', file], work, false).status, 2);
+  checks += 8;
+}
 // `grail build --report checks`: every check left in the program's own functions, with its location
 // and kind; an index the prover settled is not among them.
 {
@@ -253,7 +281,7 @@ checks += 12;
     checks += 3;
   }
   const bad = spawnSync(grail, ['build', 'checks.grl', '--report', 'nope'], { cwd: work, encoding: 'utf8' });
-  assert.notEqual(bad.status, 0, '--report takes only `checks`');
+  assert.notEqual(bad.status, 0, '--report rejects unknown reports');
   checks += 3;
 }
 // 4. Cross targets: the grail tool itself (formatter) and programs it builds.

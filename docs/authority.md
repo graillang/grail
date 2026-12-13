@@ -87,6 +87,31 @@ every module has been read, so the compiler remembers each module's opt-in and c
 against the module that defines it, not the module that calls it. Ambient `host::` remains the
 default when the switch is absent, so existing programs are unaffected.
 
+### Finding hidden inputs
+
+Run `grail check --report inputs [FILE.grl]` on an executable to see where the program might
+consult the host. For example, a call to `fs::write_atomic` can produce these paths among others:
+
+```text
+potential host inputs (not a determinism proof):
+  main -> write_atomic -> temporary_name -> host::random_u64
+  main -> write_atomic -> create_new -> host::open
+```
+
+This is an **advisory** whole-program check. It follows the compiler's resolved calls from the
+entry body, showing one shortest path per reachable `host::` operation (except console prints).
+Writes are included because their status and byte counts can affect control flow. Unused helpers
+don't count. The report distinguishes generic specialisations: passing a fixed clock instead of a
+live clock can remove `host::wall_ms` from the report without changing the generic function.
+It reports the first unresolved call as `unknown` rather than guessing what a callback does.
+
+The report doesn't execute the program or change the result of a successful check. It bypasses
+the build cache to see private bodies together. Run it separately from `--watch`, `--cache`,
+`--split`, interface checks and JSON diagnostics. It doesn't follow runtime internals, program
+startup (including argument setup), or indirect calls. It cannot rule out scheduling effects,
+address dependence, platform differences or other nondeterminism. Don't use an empty report to
+skip tests or enforce capabilities.
+
 ### What the switch enforces
 
 - Every `host::name` reference in a module whose `use` lines do not name `host` is rejected with

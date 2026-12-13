@@ -39659,6 +39659,112 @@ fn fx_chain_tail<a>(c: &a mut C, first: u64, panic: u64) -> u8[] {
     out.push(41);
     return out;
 }
+// Walk the solved graph from the actual entry, not every function in every
+// imported module. BFS gives one shortest witness per host operation, including
+// through specialisations and cycles. Stop at the runtime boundary: allocator,
+// panic reporting and scheduler internals are not application input requests.
+fn fx_input_path<a, b, d>(c: &a C, parent: &b u64[], from: u64, end: &d [u8]) {
+    mut path := u64[];
+    mut k := from;
+    loop {
+        path.push(k);
+        if parent[k] == k + 1 {
+            break;
+        }
+        k = parent[k] - 1;
+    }
+    host::print("  ");
+    for i in path.len() {
+        f := path[path.len() - i - 1];
+        if c.fx_fn_name[f].len() != 0 {
+            host::print(c.fx_fn_name[f]);
+        } else {
+            host::print(c.fx_syms[f]);
+        }
+        host::print(" -> ");
+    }
+    host::print(end);
+    host::print("\n");
+}
+fn fx_inputs<a>(c: &a mut C) {
+    if c.entry == 0 {
+        return;
+    }
+    entry := c.entry - 1;
+    sym := fx_func_symbol(&mut c, entry);
+    root := fx_find(&mut c, sym);
+    if (root == 0) || (c.fx_body[root - 1] == 0) {
+        host::print("inputs: unknown (entry body unavailable)\n");
+        return;
+    }
+    n := c.fx_syms.len();
+    mut first := u64[0; n];
+    mut next := u64[0; c.fx_edge_from.len()];
+    for i in next.len() {
+        e := next.len() - i - 1;
+        k := c.fx_edge_from[e];
+        next[e] = first[k];
+        first[k] = e + 1;
+    }
+    host::print("potential host inputs (not a determinism proof):\n");
+    mut parent := u64[0; n];
+    parent[root - 1] = root;
+    mut queue := u64[root - 1];
+    mut cursor := 0;
+    mut found := false;
+    mut unknown := false;
+    while cursor < queue.len() {
+        k := queue[cursor];
+        cursor += 1;
+        mut link := first[k];
+        while link != 0 {
+            e := link - 1;
+            link = next[e];
+            to := c.fx_edge_to[e];
+            if to == 0 {
+                // Some cross-target runs leave runtime stubs unresolved.
+                if starts_with(c.fx_edge_name[e], "rt_") || starts_with(c.fx_edge_name[e], "_rt_") {
+                    continue;
+                }
+                if !unknown && ((c.fx_edge_kind[e] & 1) != 0) {
+                    mut why := copy_bytes("unknown: ");
+                    if c.fx_edge_name[e].len() != 0 {
+                        push_bytes(&mut why, c.fx_edge_name[e]);
+                    } else if c.fx_edge_why[e].len() != 0 {
+                        push_bytes(&mut why, c.fx_edge_why[e]);
+                    } else {
+                        push_bytes(&mut why, "indirect call");
+                    }
+                    fx_input_path(&c, &parent, k, why);
+                    unknown = true;
+                }
+                continue;
+            }
+            if parent[to - 1] != 0 {
+                continue;
+            }
+            parent[to - 1] = k + 1;
+            name := c.fx_syms[to - 1].copy();
+            if starts_with(name, "f_host_") || starts_with(name, "_f_host_") {
+                // Console output returns no input. Other OS calls, including
+                // writes, can supply observable status or a byte count.
+                op := name[7 + (name[0] == 95).u64()..];
+                if same(op, "print") || same(op, "print_num") || same(op, "newline") {
+                    continue;
+                }
+                mut label := copy_bytes("host::");
+                push_bytes(&mut label, op);
+                fx_input_path(&c, &parent, k, label);
+                found = true;
+            } else if !starts_with(name, "rt_") && !starts_with(name, "_rt_") {
+                queue.push(to - 1);
+            }
+        }
+    }
+    if !found && !unknown {
+        host::print("  no host inputs found\n");
+    }
+}
 fn fx_report<a>(c: &a mut C) {
     if c.fx_any == 0 {
         return;
@@ -80642,6 +80748,7 @@ pub fn main() -> u64 {
     host_fn(&mut c, "sync_dir", 0);
     host_fn(&mut c, "cwd", 2);
     argc := host::argc();
+    mut report_inputs := false;
     mut offset := 0;
     if 1 < argc {
         first := host::arg(1);
@@ -80940,7 +81047,11 @@ pub fn main() -> u64 {
                             c.cpu = level;
                             offset += 1;
                         } else {
-                            if same(option, "--report-checks") {
+                            if same(option, "--report-inputs") {
+                                report_inputs = true;
+                                c.fx_any = 1;
+                                offset += 1;
+                            } else if same(option, "--report-checks") {
                                 c.report_checks = 1;
                                 offset += 1;
                             } else if same(option, "--forge-index-facts") {
@@ -81598,6 +81709,9 @@ pub fn main() -> u64 {
     }
     }
     }
+    }
+    if report_inputs && (c.probe_mode == 0) {
+        fx_inputs(&mut c);
     }
     if (c.fn_dir.len() != 0) && (c.fn_quiet == 0) {
         // What this run did with the store, one line per module run: bodies replayed from cache,
