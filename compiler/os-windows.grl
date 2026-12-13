@@ -266,12 +266,38 @@ fn rt_win_read(handle: u64, buf: u64, len: u64) -> u64 {
         }
         return 0.wrap_sub(9);
     }
+    // An anonymous pipe has no overlapped reads, so a task's ReadFile would hold its thread until
+    // data came, out of reach of cancellation. A task asks first: an empty pipe answers EAGAIN, and
+    // rt_wait_fd_until then waits in rt_os_poll_fd, which sees the scope cancelled.
+    if (rt_current() != 0) && (rt_win_pipe_avail(handle) == 0) {
+        return 0.wrap_sub(11);
+    }
     scratch := rt_win_scratch();
     raw_store(scratch, 0);
     if raw_win32(ReadFile, handle, buf, len, scratch, 0) == 0 {
+        // ERROR_BROKEN_PIPE: the write end is closed, which is end of file.
+        if (raw_win32(GetLastError) & 4294967295) == 109 {
+            return 0;
+        }
         return 0.wrap_sub(5);
     }
     return raw_load(scratch);
+}
+// For a pipe handle (FILE_TYPE_PIPE, 3): 0 when nothing is waiting and the write end is open, 1 when
+// bytes are waiting or the pipe is broken (the read reports end of file). Any other handle: 1.
+fn rt_win_pipe_avail(handle: u64) -> u64 {
+    if (raw_win32(GetFileType, handle) & 4294967295) != 3 {
+        return 1;
+    }
+    avail := rt_win_scratch() + 8;
+    raw_store(avail, 0);
+    if raw_win32(PeekNamedPipe, handle, 0, 0, 0, avail, 0) == 0 {
+        return 1;
+    }
+    if (raw_load(avail) & 4294967295) != 0 {
+        return 1;
+    }
+    return 0;
 }
 fn rt_win_write(handle: u64, buf: u64, len: u64) -> u64 {
     if handle == 0 {
@@ -910,6 +936,21 @@ fn rt_win_sock_await(handle: u64, rec: u64) -> u64 {
     flags := rec + rt_win_flags;
     raw_store(flags, 0);
     raw_store(rec + rt_win_out, 0);
+    // A task waits in slices on the operation's event and looks at its scope between them: a
+    // cancelled scope (or a passed deadline) cancels the operation with CancelIoEx, which completes
+    // it with ERROR_OPERATION_ABORTED, so the record is released by the same completion below.
+    t := rt_current();
+    mut stopped := 0;
+    if (t != 0) && (raw_load(t + 152) == 0) {
+        event := raw_load(rec + rt_win_event);
+        while (raw_win32(WaitForSingleObject, event, 20) & 4294967295) == 258 {
+            stopped = rt_stop(t);
+            if stopped != 0 {
+                raw_win32(CancelIoEx, handle, rec + rt_win_ov);
+                break;
+            }
+        }
+    }
     ok := raw_win32(WSAGetOverlappedResult, handle, rec + rt_win_ov, rec + rt_win_out, 1, flags);
     raw_store(rec + rt_win_bytes, 0);
     raw_store(rec + rt_win_error, 0);
@@ -919,6 +960,14 @@ fn rt_win_sock_await(handle: u64, rec: u64) -> u64 {
         raw_store(rec + rt_win_bytes, raw_load(rec + rt_win_out) & 4294967295);
     }
     rt_win_sock_release(rec);
+    // The operation was cancelled for the scope: ECANCELED (or ETIMEDOUT for a deadline), unless it
+    // completed with data before the cancellation took.
+    if (stopped != 0) && (ok == 0) {
+        if stopped == 3 {
+            return 0.wrap_sub(110);
+        }
+        return 0.wrap_sub(125);
+    }
     return 0;
 }
 // The record's direction (0 read, 1 write) and its socket's entry.
@@ -1017,8 +1066,9 @@ fn rt_win_sock_recv(entry: u64, buf: u64, len: u64) -> u64 {
     if rt_error(submitted) {
         return submitted;
     }
-    if rt_error(rt_win_sock_wait(rec)) {
-        return 0.wrap_sub(125);
+    waited := rt_win_sock_wait(rec);
+    if rt_error(waited) {
+        return waited;
     }
     return rt_win_sock_result(rec);
 }
@@ -1032,8 +1082,9 @@ fn rt_win_sock_send(entry: u64, buf: u64, len: u64) -> u64 {
     if rt_error(submitted) {
         return submitted;
     }
-    if rt_error(rt_win_sock_wait(rec)) {
-        return 0.wrap_sub(125);
+    waited := rt_win_sock_wait(rec);
+    if rt_error(waited) {
+        return waited;
     }
     return rt_win_sock_result(rec);
 }
@@ -2770,6 +2821,9 @@ fn rt_os_fd_unregister(s: u64, fd: u64) -> u64 {
 // waits for one: `net` connects with ConnectEx (overlapped).
 fn rt_os_poll_fd(fd: u64, events: u64, deadline_ns: u64) -> u64 {
     entry := rt_win_entry(fd);
+    if (entry == 0) && ((events & 4) == 0) && (fd > 2) {
+        return rt_win_poll_pipe(fd, deadline_ns);
+    }
     if (entry == 0) || (raw_load(entry + 8) != rt_win_kind_socket) {
         return 0;
     }
@@ -2800,13 +2854,43 @@ fn rt_os_poll_fd(fd: u64, events: u64, deadline_ns: u64) -> u64 {
             code = 0; // ready, or SOCKET_ERROR: the operation reports the error
             break;
         }
-        if (t != 0) && (raw_atomic_load(raw_load(t + 72)) != 0) {
-            code = 4;
-            break;
+        if (t != 0) && (raw_load(t + 152) == 0) {
+            stop := rt_stop(t);
+            if stop != 0 {
+                code = stop;
+                break;
+            }
         }
     }
     rt_free(p);
     return code;
+}
+// A pipe's readiness, polled: anonymous pipes have no wait object for "data arrived". The thread
+// sleeps a millisecond between looks (a few at first, then up to 10), and stops when the task's scope
+// is cancelled (4) or the deadline passes (3), as the socket wait does.
+fn rt_win_poll_pipe(handle: u64, deadline_ns: u64) -> u64 {
+    t := rt_current();
+    mut slice := 1;
+    loop {
+        if rt_win_pipe_avail(handle) != 0 {
+            return 0;
+        }
+        // rt_stop: the scope chain's cancellation (4) or deadline (3); a parallel job does not stop.
+        if (t != 0) && (raw_load(t + 152) == 0) {
+            stop := rt_stop(t);
+            if stop != 0 {
+                return stop;
+            }
+        }
+        if (deadline_ns != 0) && (deadline_ns <= f_host_now_ns()) {
+            return 3;
+        }
+        raw_win32(Sleep, slice);
+        if slice < 10 {
+            slice = slice + 1;
+        }
+    }
+    return 0;
 }
 // No directory handle to fsync: a rename is made durable by MOVEFILE_WRITE_THROUGH (rt_rename).
 fn rt_os_dir_sync() -> u64 {

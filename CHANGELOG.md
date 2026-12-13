@@ -121,6 +121,7 @@ decision.
 - **Thread affinity is checked where a task starts (E6139).** A thread-affine value (a foreign handle such as an SDL window, a `@thread_affine` type) may now stay live across a file read, a sleep, a lock wait or a yield in `main`, in a `thread::spawn` body and in anything they call, since those never move to another thread. Each function's "holds an affine value across a suspension" fact is solved through its calls and published in interfaces; spawning a task or forking a pool job whose entry has it is refused at the spawn, naming the chain (`work -> helper -> host::sleep_ms`). The `thread::Ctx` exemption for thread bodies is gone: no exemption is needed. [Concurrency](book/chapters/concurrency.md)
 
 - **Release check removal:** the LLVM lifter's range facts (`--range-facts`) remove an accessor check only where the check-removal validator also confirms the source access.
+- **Windows cancellation:** a task blocked reading a socket or an anonymous pipe ends its wait when its scope is cancelled or its deadline passes (`io::Error` Cancelled or TimedOut), instead of holding its thread until data arrives.
 
 - **Float bit names, final:** a float reads its pattern with `to_bits()` (exact) or `canonical_bits()` (every NaN alike); `bits()` is for integers and chars, and `exact_bits()` is gone. `to_bits` is now the compiler's own method, so it also works without the standard library prelude.
 
