@@ -1,0 +1,61 @@
+name: probe-winarm-phases
+on:
+  push:
+    branches: ['probe/winarmphase**']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: |
+          sudo apt-get update || true
+          sudo apt-get install -y clang lld llvm
+          mkdir -p native
+          for cpu in x86_64 aarch64; do cp "$(bun tools/windows.mjs compiler --target windows-$cpu)" native/grail-$cpu.exe; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-compilers
+          path: native/
+  phases:
+    needs: build
+    strategy:
+      matrix:
+        runner: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-compilers
+          path: native
+      - name: LLVM
+        run: |
+          command -v clang >/dev/null 2>&1 || { choco install llvm -y --no-progress; echo "C:/Program Files/LLVM/bin" >> "$GITHUB_PATH"; }
+      - name: Phases
+        run: |
+          set +e
+          file "$(command -v clang)" || true
+          powershell -Command "Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled,AntivirusEnabled | Format-List" || true
+          t() { local s=$(date +%s%N); "$@" > /dev/null 2>&1; echo "$(( ($(date +%s%N) - s) / 1000000 )) ms: $*"; }
+          for cpu in aarch64 x86_64; do
+            g=./native/grail-$cpu.exe
+            t $g --version
+            t $g --target windows-aarch64 h-$cpu.s book/examples/hello.grl compiler/runtime.grl compiler/os-windows.grl
+            t $g asm --target windows-aarch64 h-$cpu.s -o h-$cpu.obj
+            t $g build --target windows-aarch64 book/examples/hello.grl -o hb-$cpu.exe
+          done
+          t clang --target=aarch64-pc-windows-msvc -c h-aarch64.s -o hc.obj
+          ls -la h-aarch64.s
+          powershell -Command "Add-MpPreference -ExclusionPath '$GITHUB_WORKSPACE'; Add-MpPreference -ExclusionProcess 'grail-aarch64.exe'" || true
+          t ./native/grail-aarch64.exe build --target windows-aarch64 book/examples/hello.grl -o hb2.exe
+          t ./native/grail-aarch64.exe --target windows-aarch64 h2.s book/examples/hello.grl compiler/runtime.grl compiler/os-windows.grl
