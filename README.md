@@ -69,6 +69,7 @@ fn main() {
 ```
 
 - **Learn:** [Grail by Example](book/README.md), an offline book with runnable Rust comparisons.
+- **Style:** [docs/style.md](docs/style.md), idiomatic Grail and which rules are live on main.
 - **Build / cross-compile:** [compiler/README.md](compiler/README.md).
 - **Semantics:** [compiler/NATIVE.md](compiler/NATIVE.md).
 - **Tests:** `bun tools/test-native.mjs` and `bun tools/book.mjs check`.

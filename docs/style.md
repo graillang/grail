@@ -1,0 +1,429 @@
+# Grail style
+
+How to write Grail that reads well and stays correct on the way to 1.0. The language is defined by
+the [foundations plan](design/foundations-plan.md); where this guide and the plan disagree, the plan
+wins and this guide has a bug.
+
+Every rule carries a status:
+
+- **Live**: main accepts or enforces it today. New code follows it, and code you touch moves to it.
+- **Pending** (stream): decided in the plan and being built on that implementation stream (branch
+  `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
+  end](#pending-rules) lists every pending rule with its stream and ledger row.
+
+Checked against main `e3c79639` (2026-12-13). The library (`lib/`), `examples/` and the book are
+being moved to this guide module by module.
+
+## Principles
+
+1. **Say it once.** No final `return`, no lifetime the compiler infers, no type it can see, no
+   comment that repeats the code.
+2. **Make costs and failures visible.** Allocation (`^v`, `with_capacity`, `f"..."`), boxing
+   (`^dyn`), copies (`.copy()`, `.clone()`), wrapping (`wrap_add`), traps (`expect("why")`) and
+   unchecked code (`unsafe`) are written where they happen.
+3. **Let the checker carry invariants.** Private fields, refinements (`where i < v.len()`), typed
+   errors and effect claims are cheaper than comments that ask the reader to be careful.
+4. **Concise, not cryptic.** Name a constant instead of writing `58`; split a function before it
+   needs a map.
+5. **Layout is the formatter's job.** Run `grail fmt` on what you touch. 100 columns, 4 spaces.
+
+## Naming
+
+| Kind | Style | Example |
+|---|---|---|
+| module and file | short lowercase word | `hashmap`, `utf8`, `fs` |
+| type, interface, variant, error type | `UpperCamel` | `Pool`, `Shape`, `.NotFound`, `ParseError` |
+| function, method, field, local | `snake_case` | `push_within`, `char_count` |
+| constant, static | `SCREAMING_SNAKE` | `MAX_FRAME`, `EMPTY` |
+| type parameter | one capital | `T`, `K`, `V`, `E`, `F` for a callable |
+| lifetime (only when needed) | one lowercase letter | `a`, `b` |
+
+- Don't repeat the module: `hash::fnv1a64`, `arena::Pool`, not `hash::hash_fnv1a64` or
+  `arena::ArenaPool`.
+- Conversions follow Rust: `as_x` borrows for free, `to_x` allocates or computes, `into_x` consumes,
+  `from_x` constructs. Casts are the checked methods `x.u32()`; truncation is `x.wrap_u32()`.
+- A fallible twin of an infallible operation is `try_x` (`reserve`, `try_reserve`). Predicates are
+  questions: `is_empty`, `contains`, `starts_with`.
+
+## Modules, visibility and exports
+
+**Live.** Every item, field, import and `NAME := value` constant is private to its module. Mark
+`pub` only what other modules call, `pub(crate)` what only this package calls. A package lists what
+other packages may use in the manifest's `[exports]` table.
+
+**Live.** A `pub struct` does not open its fields. Keep fields private whenever the type has an
+invariant, and expose constructors and accessors; make a field `pub` only on plain data with none.
+
+```grl
+// Before: any caller can break `bytes.len() <= limit`.
+pub struct Buffer {
+    pub bytes: u8[],
+    pub limit: u64
+}
+
+// After
+pub struct Buffer {
+    bytes: u8[],
+    limit: u64
+}
+
+impl Buffer {
+    pub fn new(limit: u64) -> Buffer {
+        Buffer { bytes: u8[]::with_capacity(limit), limit }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.bytes.len()
+    }
+}
+```
+
+**Live.** A declared module writes its own `use` lines. Qualify (`fs::read`) rather than import
+members, unless a name is used often enough that the prefix is noise (`use order::Ord;`). One name
+has one meaning per file (E6109).
+
+**Live.** A `pub`, `pub(crate)` or interface function declares its errors: `-> ParseError!u64`,
+`-> (IoError | ParseError)!Config`. Inferred `-> !T` is for private functions only.
+
+**Pending (modules).** An implementation of an interface for a type lives in the package of the
+interface or of the type, and there is one.
+
+## Functions and control flow
+
+**Live.** A body's final value is a tail expression. `return` is for early exits; a unit function
+does not end in `return;`. Both spellings compile to the same code.
+
+```grl
+// Before
+pub fn len<a>(&a self) -> u64 {
+    if self.end < self.start {
+        return 0;
+    }
+    return self.end - self.start;
+}
+
+// After
+pub fn len(&self) -> u64 {
+    if self.end < self.start {
+        return 0;
+    }
+    self.end - self.start
+}
+```
+
+Keep guard clauses as early returns: they keep the main path flat, and the prover can use the
+failed condition as a fact for the rest of the block, which removes checks after it.
+
+- **Live.** `if`, `match` and `loop` (with `break value`) are expressions. Bind their result instead
+  of assigning a `mut` in each branch.
+- **Live.** `let Some(x) = opt else { return ...; };` for a guard that unpacks, `x ?? fallback` for a
+  default (the fallback may leave: `?? continue`, `?? return 0`).
+- **Live.** Elide lifetimes when there is one input reference or a `&self`:
+  `fn first(&self) -> &u8?`. Name them only when the result borrows from one of several inputs, or a
+  record holds a borrow.
+- **Live.** Field init shorthand (`Span { start, end }`), compound assignment (`n += 1`),
+  `for i, x in &v` for an index with its element, `for i in n` for `0..n`.
+- **Live.** Named arguments where positional ones would be ambiguous (`rect(1, height: 2, width:
+  5)`), parameter defaults instead of option records.
+- **Live.** A helper used by one function is a local `fn` inside it; it may capture.
+
+## Errors and results
+
+- **Live.** Results are `E!T` or `(E1 | E2)!T`, optionals `T?`. Declare failures as `error` types
+  that own their data. Propagate with `?`, default with `??`, and `match` when each failure needs
+  its own handling.
+- **Live.** `?` and `??` choose by the value's tag, so they work only on `T?` and results. A plain
+  union or a custom enum is taken apart with `match`.
+- **Live.** There is no implicit conversion: map an error where it crosses a layer
+  (`errs::from_os(e, "while opening config")`, `opt.ok_or(MissingKey)?`). Applications that only
+  report errors carry one `errs::Report` and add `context` on the way up.
+- **Live.** Library code returns recoverable failures; it does not trap on input it was handed.
+  Traps are for broken invariants.
+- **Live.** `errdefer` undoes partial work only on an error exit; `defer` runs on every exit.
+
+```grl
+error ParseError {
+    line: u64,
+    message: string
+}
+
+fn digit(b: u8, line: u64) -> ParseError!u64 {
+    if (b < b'0') || (b > b'9') {
+        return ParseError { line, message: f"not a digit: {b}" };
+    }
+    (b - b'0').u64()
+}
+
+fn parse(text: &str, line: u64) -> ParseError!u64 {
+    mut n := 0;
+    for b in text.bytes() {
+        n = n * 10 + digit(b, line)?;
+    }
+    n
+}
+```
+
+**Live for `T?`, pending for results (outcomes, V01).** Extract with `x.expect("reason")`, where the
+reason states the invariant (`"the queue is non-empty after the check above"`), not postfix `x!` or
+`unwrap()`, which are being removed.
+
+**Pending (outcomes, V02/A6).** A result must be handled on every normal exit: propagated, matched,
+returned or explicitly discarded, including inside a tuple, record or vector. Calling a fallible
+function as a statement (`flush(f);`) becomes an error. Task outcomes follow the same rule, and
+waits return `Result<T, WaitError>` with cancellation and timeout distinct from end-of-file.
+
+## Ownership, borrows and places
+
+- **Live.** Take the weakest access that works: `&T` to read, `&mut T` to change, `T` only to
+  consume or store. Take `&[T]` rather than `&T[]` when any contiguous run will do, `&str` for text
+  and `&[u8]` for bytes.
+- **Live.** Copies are spelled: `.copy()` duplicates bytes and vectors, `.clone()` a `Clone` value.
+  Restructure rather than clone to satisfy the borrow checker.
+- **Live.** Bind a reference to a place you use repeatedly (`slot := &self.slots[i];`) instead of
+  indexing again.
+- **Live.** Give record fields declared defaults (`height: u32 = 0`) rather than repeating zeros at
+  every construction site; `Config { width: 1920, .. }` fills only declared defaults.
+- **Live.** `x.replace(v)` and `opt.take()` instead of hand-written swaps. Don't call `.drop()` except
+  to end a borrow or release a resource early.
+- **Live.** `Copy` is for small plain values without destructors or borrows; everything else moves.
+- **Pending (places, A4/V18).** A projection `a[i].f[j]` is a place: indices are evaluated and
+  checked once, and only the value read is copied. An index expression that modifies the base it
+  indexes is a borrow conflict; bind the old value first.
+- **Pending (outcomes).** Linear types must be consumed on every normal exit. Values are destroyed
+  in Rust's order: locals in reverse, fields in declaration order.
+
+## Closures
+
+- **Live.** Write `|x| expr` for one expression and `|x| { ... }` for statements. A closure that
+  needs a name becomes a local `fn`; one that other functions need moves to the top level unchanged
+  except for its captures, which become parameters.
+- **Live.** A callback parameter takes a bound (`F: Fn(u64) -> u64`) on hot paths: each call site is
+  specialized and the call is direct. An erased `Fn(..)` parameter is for cold code where one body is
+  worth more than speed; `fn(..)` is for C callbacks and tables of functions.
+- **Live.** State capture bounds only where they matter: `Fn<Send>` to cross a thread,
+  `Fn<Share>` for concurrent calls, `Fn<Owned>` to store the closure.
+- **Live, until places lands.** A by-value `FnMut` parameter cannot be called directly; rebind it once
+  (`mut call := f;`) or take `&mut FnMut(..)`.
+
+```grl
+fn sum_by<F: Fn(u64) -> u64>(xs: &u64[], f: F) -> u64 {
+    mut total := 0;
+    for x in xs {
+        total += f(x.*);
+    }
+    total
+}
+
+fn count_where<F: FnMut(u64) -> bool>(xs: &u64[], pred: F) -> u64 {
+    mut keep := pred;
+    mut n := 0;
+    for x in xs {
+        if keep(x.*) {
+            n += 1;
+        }
+    }
+    n
+}
+```
+
+**Pending (places, P03-P05).** Callback parameters are non-escaping by default. Captures borrow by
+default; `copy` and `move` are explicit (`[copy i] || i`). A closure is `Fn`, `FnMut` or `FnOnce` by
+how it uses its environment. A concrete closure can be returned inline; storing different closures
+behind one type boxes them explicitly. When this lands, drop the `mut call := f;` rebinding.
+
+## Generics and `dyn`
+
+- **Live.** Default to generics. Every instantiation is specialized; there is no hidden boxing or
+  dictionary. Don't make a function generic for a single type.
+- **Live.** Use an interface object when the set of types is open at run time (plugins, mixed
+  lists) or one shared body matters more than speed. Borrow it (`&dyn Shape`, `&mut dyn Shape`:
+  no allocation) unless you must own it; an owned object is `^dyn Shape`, built with `^value` where
+  the allocation is visible.
+- **Live.** Keep bounds to what the body uses. Derive the field-walking impls:
+  `@derive(Eq, Ord, Hash, Clone, Debug)`.
+
+```grl
+fn total_area<T: Shape>(shapes: &[T]) -> u64 {
+    mut total := 0;
+    for s in shapes {
+        total += s.area();
+    }
+    total
+}
+
+fn area_of(s: &dyn Shape) -> u64 {
+    s.area()
+}
+
+mut boxed := (^dyn Shape)[];
+boxed.push(^Square { side: 4 }); // the one allocation, visible
+```
+
+## Effects
+
+- **Live.** `@no_alloc`, `@no_panic` and `@no_block` state what a function never does, and the
+  compiler proves it through everything it calls; `@bounded(n)` bounds a loop. Claim them where a caller relies on the
+  property: audio and frame callbacks, code under a lock, allocation-free leaves of the library.
+  Each claim is published in the interface, so don't add one nobody needs.
+- **Live.** `@deterministic` goes on the boundary of a replayable state transition, not on every
+  helper. Pass time and randomness in as values.
+- **Live.** `@no_panic` arithmetic either can't overflow from facts the prover has, or wraps
+  explicitly.
+- **Pending (runtime, S13).** Suspension is an inferred effect, and `@no_suspend` is checked.
+- **Pending (checker, S08).** Dropping a callback is charged separately from calling it: a captured
+  value whose destructor allocates violates `@no_alloc` even if the closure is never called.
+- **Pending (numbers).** Inside `@deterministic` code, use `canonical_bits()`, not `to_bits()`, to
+  observe float bits.
+
+## Concurrency
+
+- **Live.** Structured first. `pool::join`, `par_map`, `par_chunks_mut`, `pool::range` and
+  `pool::reduce` join every worker before they return, so workers may borrow from the caller.
+  Splits depend on length and grain only, so results don't depend on the core count.
+- **Live.** `thread::spawn` is for a dedicated OS thread; tasks always run on the green scheduler.
+- **Live.** Share through `Mutex<T>` (`lock_with`), `Atomic<T>` and `rc::Arc<T>`. The bounds are
+  `Send` (may move to another thread), `Share` (may be used from several at once) and `Owned` (holds
+  no borrow).
+- **Live.** Atomics are sequentially consistent by default. A weaker order is spelled and justified
+  in a comment.
+- **Pending (numbers, C6).** Checked atomic `fetch_add`/`fetch_sub` return `None` on overflow
+  without storing; modular read-modify-write operations are named explicitly.
+- **Pending (runtime, S14).** Cancellation lives in task scopes; drop cancellation-token parameters.
+  Deadlines belong to scopes, and cancellation is answered at waits.
+- **Pending (checker, S10).** A shared slice crossing threads needs `Share` elements, not just
+  `Send`.
+
+## Allocation and capacity
+
+- **Live.** Reserve when you know the size: `T[]::with_capacity(n)`, `v.reserve(n)`. Use
+  `v.try_reserve(n)` when running out is a result the caller handles, and `v.push_within(x)` to
+  append only within the current capacity (`use vecs;`).
+- **Live.** Reuse buffers in loops (`clear()` keeps capacity) and write into an existing buffer
+  (`out.append_format("{}:{};", a, b)`) instead of building and appending a temporary string.
+- **Live.** String and byte literals are static. Call `.to_string()` or `.text()` only when you need
+  to own the text.
+- **Live.** Graphs and entity tables use `arena::Pool<T>` with its checked `Id<T>`, not raw indices
+  or webs of `Rc`. Drop-free scratch data uses `bump::Region`. (`Arena` and `Bump` are gone.)
+- **Live.** Running out of the default heap is fatal and reported by name; running out of a fixed
+  capacity is a result.
+- **Pending (memory).** `Bounded<T, N>`: a fixed-capacity inline vector for small known bounds.
+
+## Unsafe and FFI
+
+- **Live.** Keep `unsafe` blocks small, around the unchecked step, with a `//` comment stating why
+  its preconditions hold. Wrap each unsafe operation in a safe function that checks what it can.
+- **Live.** Declare `unsafe fn` when the caller must uphold something the checker can't see, and
+  say what in the comment above it.
+- **Live.** `unsafe struct T: transferable, shareable` claims thread safety for foreign state; it
+  needs the same audit comment.
+- **Live.** Every direct foreign call is `unsafe`. **Pending (ffi):** calls through C function
+  pointers too.
+- **Pending (checker).** Unchecked operations need an `unsafe` block even inside an `unsafe fn`.
+- **Pending (memory).** Pointers keep the provenance of the reference they came from;
+  integer-to-pointer casts go through explicit expose/recover operations, and uninitialized,
+  unaligned and volatile accesses have their own operations (`alloc_uninit`, ...).
+- **Pending (ffi, B01-B09).** Bindings are generated and checked by the target C compiler; safe
+  wrappers are generated from short per-function contracts instead of written by hand.
+
+## Numbers
+
+- **Live.** `u64` counts sizes, indices and bytes. Sized integers are for wire formats, packed
+  storage and C. There is no `usize`.
+- **Live.** Arithmetic and narrowing are checked. When wrapping is the meaning (hashes, checksums,
+  random generators), spell it: `wrap_add`, `wrap_mul`, `wrap_u32()`. Never rely on
+  `--overflow=wrap`.
+
+```grl
+// Before: correct only in a build that wraps.
+h = (h ^ b.u32()) * 16777619;
+// After
+h = (h ^ b.u32()).wrap_mul(16777619);
+```
+
+- **Live.** Name constants instead of writing magic numbers, and write bytes as byte literals:
+  `out.push(b':')`, not `out.push(58)`.
+- **Live.** Float results are strict IEEE and reproducible; there is no fast-math switch.
+- **Pending (numbers).** Fused multiply-add is the explicit `mul_add`, and parallel and SIMD
+  reductions name their tree shape.
+- **Pending (numbers, S21).** Checked arithmetic in every build profile, release and SIMD
+  included; `--overflow=wrap` goes away.
+
+## Text and bytes
+
+- **Live.** Text is `&str` (borrowed) and `string` (owned); bytes are `&[u8]` and `u8[]`. Take
+  `&str` for text and `&[u8]` for bytes. Validate bytes once where they enter the program.
+- **Live.** `"..."` is a static `&str`, `b"..."` a static `&[u8]`, `f"..."` an owned `string`.
+- **Live.** Text has byte lengths and byte offsets, never an integer character index; walk
+  characters with `chars()` or `char_indices()`.
+- **Pending (numbers, text).** `utf8::Utf8String` is replaced by the sealed `string`; library
+  functions that take text as `&[u8]` move to `&str`.
+
+## Patterns
+
+- **Live.** Matches are exhaustive. On an enum you own, list the variants rather than `_`, so a new
+  variant is a compile error at every match. `_` is for numbers, text and foreign enums.
+- **Live.** Write `.Variant` when the type is known, arm bodies as expressions (`Some(v) => v,`)
+  and braces only for statements. Join alternatives (`.A | .B =>`) and use ranges (`0..=9 =>`).
+- **Live.** `if let` for one interesting case, `let ... else` for an unpacking guard, `while let`
+  to drain, `match` for two cases or more. `match &x` inspects without moving.
+
+```grl
+// Before
+match self {
+    Some(v) => { return true; },
+    None => { return false; }
+}
+
+// After
+match self {
+    Some(_) => true,
+    None => false,
+}
+```
+
+- **Pending (checker, S22).** Guarded arms never count toward exhaustiveness; end with an unguarded
+  arm.
+- **Pending (outcomes).** A match inspects its value without taking it; bindings take ownership
+  only after the guard succeeds.
+
+## Comments and documentation
+
+- **Live.** `grail doc` reads the `//` block directly above a declaration. Document every `pub` item
+  in a sentence or two: what it does, what it returns on failure, and any cost a caller would not
+  guess (allocates, blocks, traps).
+- Comments say why, not what. No commented-out code, and no history ("now", "used to", "new"):
+  that belongs in the commit message.
+- Keep comments true: a comment that disagrees with the code is a bug.
+- `// ---- section ----` banners only in long modules.
+
+## Tests
+
+- **Live.** Every bug fix lands with a regression test that fails without the fix: a case in
+  `tests/native-cases.json` (`stdout`, `signal`, an expected diagnostic, or `asmAbsent`), or a program
+  under `tests/`. A rejection test names the diagnostic code.
+- **Live.** Book examples are programs: `bun tools/book.mjs check` builds, runs and compares them.
+- **Live.** `property::property(name, seed, trials, generate, check)` for generated inputs; a
+  passing sample is evidence, not proof.
+- One behavior per case, named for what it checks (`guard-return-fact-drops-check`).
+
+## Pending rules
+
+| Rule | Stream | Ledger / plan |
+|---|---|---|
+| `expect(reason)` on results; remove postfix `!` and `unwrap()` | outcomes | V01, [errors](design/foundations-plan.md#errors-and-results) |
+| Must-handle results and task outcomes; explicit discard | outcomes | V02/A6, [patterns](design/foundations-plan.md#patterns) |
+| Linear types; declaration-order destruction | outcomes | [destruction](design/foundations-plan.md#destruction-and-resources) |
+| Places: once-evaluated projections, no whole-record copies | places | A4/V18, [values](design/foundations-plan.md#values-places-and-ownership) |
+| Closure captures (`copy`/`move`), non-escaping callbacks, `FnOnce`, explicit boxing | places | P03-P05, [closures](design/foundations-plan.md#closures) |
+| Checked arithmetic in every profile; explicit wrapping atomics | numbers | S21, C6, [numbers](design/foundations-plan.md#numbers) |
+| Sealed `string`/`&str` replace `Utf8String` | numbers | U01, [text](design/foundations-plan.md#text) |
+| `canonical_bits()` in deterministic code | numbers | [numbers](design/foundations-plan.md#numbers) |
+| `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
+| Guards don't count toward exhaustiveness | checker | S22 |
+| Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
+| Suspension effect, `@no_suspend`; scope cancellation | runtime | S13, S14, [tasks](design/foundations-plan.md#tasks-and-suspension) |
+| `Bounded<T, N>`; provenance, expose/recover, unaligned and volatile access | memory | [memory model](design/foundations-plan.md#memory-model-for-unsafe-code) |
+| Generated, checked C bindings and contract wrappers | ffi | B01-B09, [C](design/foundations-plan.md#c-and-other-foreign-code) |
+| Implementation ownership by package | modules | [modules](design/foundations-plan.md#modules-and-packages) |
+
+When a row lands, its rule becomes **Live** here, and the library migrates in the same week.
