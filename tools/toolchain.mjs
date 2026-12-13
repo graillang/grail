@@ -117,8 +117,9 @@ function materialize(root, sha) {
     git(['fetch', '--quiet', 'origin']);
     if (hasCommit(sha).status !== 0) fail(`Grail commit ${sha} is neither in ${checkout} nor on its origin`);
   }
-  if (git(['merge-base', '--is-ancestor', sha, 'origin/main']).status === 1) {
-    status('Warning', `${sha.slice(0, 12)} is not on origin/main: other machines cannot fetch it`);
+  // Another machine fetches a commit through a published branch or tag (a hotfix line is tagged).
+  if (git(['for-each-ref', '--count=1', '--contains', sha, 'refs/remotes', 'refs/tags']).stdout.trim() === '') {
+    status('Warning', `${sha.slice(0, 12)} is on no remote branch or tag: other machines cannot fetch it`);
   }
   if (existsSync(home) && !pristine(home, sha)) {
     status('Replacing', `${home}: an interrupted or modified checkout`);

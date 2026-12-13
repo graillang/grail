@@ -13,8 +13,9 @@ to a newer Grail lands together with the app changes it needs.
 git -C ../grail rev-parse e37207af > .grail-toolchain
 ```
 
-Pin commits that are on `origin/main`. A commit that only exists in your clone cannot be fetched on
-another machine, and the tool warns about it. The pin is a separate file rather than a `grail.toml`
+Pin commits on `origin/main`, or a tagged hotfix commit (such as `grail-hotfix-vtable-0.6`) when an
+app needs a fix but can't move to main yet. A commit that exists only in your clone can't be fetched
+on another machine, and the tool warns about it. The pin is a separate file rather than a `grail.toml`
 table, because every compiler before this one rejects an unknown manifest table. The pinned compiler
 itself would refuse `[toolchain]`. The file works at any commit, with or without `grail.toml`, and a
 shell script can read it with `cat`.
