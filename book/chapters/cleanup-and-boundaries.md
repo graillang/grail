@@ -422,7 +422,7 @@ system library.
   Implicit module loading, general async/await syntax and a general trait system are not covered
   here; structured tasks, cancellation and suspending green-task I/O are described in the
   concurrency chapter.
-- Abort paths, including failed assertions and `!` on an error, do not unwind or run normal cleanup.
+- Abort paths, including failed assertions and `expect` on an error, do not unwind or run normal cleanup.
 - Borrow checking intentionally rejects some valid programs. Whole-frame guards, weak updates
   and opaque external invariant boundaries are conservative.
 - The Grail-written unsafe runtime and compiler intrinsics form a trusted boundary. The rejection

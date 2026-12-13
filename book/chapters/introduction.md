@@ -9,11 +9,12 @@ tracing garbage collector or C runtime in the native path. The checker rejects c
 borrows and escaping locals, and generic code treats unknown values as affine.
 
 **This book teaches the Grail compiler as it is today.** Every example is compiled and run by
-`just book-check`, next to an equivalent Rust program that is compiled and run too. Linux x86-64
-runs natively; Linux AArch64 and RISC-V 64 cross-build and run under qemu; Windows x86-64 builds PE32+
-images that run under Wine; Windows AArch64 and macOS build objects but cannot run here.
-`docs/platform-status.md` is the authoritative matrix. The few features still missing are listed
-under *Current boundaries*. Tests are evidence of behavior, not a proof of soundness.
+`just book-check`, next to an equivalent Rust program that is compiled and run too. On the Linux
+x86-64 host that checks the book, x86-64 runs natively, Linux AArch64 and RISC-V 64 cross-build and
+run under qemu, and Windows x86-64 images run under Wine. Windows ARM64 and macOS (with an SDK) build
+there too; their native runs are in CI, on Windows x64 and ARM64 and Apple silicon runners.
+`docs/platform-status.md` is the authoritative matrix. What is not built yet is listed
+per decision in section 9 of `docs/design/foundations-plan.md`. Tests are evidence of behavior, not a proof of soundness.
 
 ## How to use the examples
 
@@ -75,9 +76,9 @@ naming the call chain that broke it.
 - **Compile-time code is Grail.** `@if`, `@for` over a record's fields and compile-time function calls
   replace macros.
 - **A self-hosted compiler.** It generates native code for x86-64, AArch64 and RISC-V Linux, and
-  cross-builds Windows programs, which are run under Wine in the test suite. An LLVM path produces
+  Windows (x86-64 and ARM64) and macOS programs, which run natively in CI. An LLVM path produces
   optimised code. Each Linux target has its own checked-in seed, and the compiler reproduces itself
-  byte for byte. macOS objects are checked, but a macOS build does not link yet.
+  byte for byte.
 
 ### Honest tradeoffs
 
@@ -85,8 +86,8 @@ naming the call chain that broke it.
 system is more expressive: Grail's interfaces have associated types, generic methods and
 inheritance, but no specialisation, no higher-ranked bounds and no procedural macros. Grail's prover
 is deliberately small (a difference graph, divisibility and float classes, not an SMT solver), so
-some true invariants stay runtime checks. Grail's compile times are good but not yet incremental
-below the module level. Choose Rust for production systems today. Choose Grail when you want the
+some true invariants stay runtime checks. Grail's builds reuse work per module and per function body,
+but a warm check of a small edit has not yet reached the latency target set for 1.0. Choose Rust for production systems today. Choose Grail when you want the
 compiler to check your program's domain invariants and you can live with a young language.
 
 **Against Go.** Go compiles faster, has a garbage collector that makes ownership disappear, and has a
@@ -131,8 +132,9 @@ From the repository root:
 just book-run hello
 ```
 
-The runner assembles the checked-in native bootstrap, compiles the example and the Grail runtime,
-then uses GNU `as` and `ld` to create a static executable. Artifacts stay under `.work/book/`.
+The runner builds the compiler from the checked-in native bootstrap, compiles the example and the
+Grail runtime, assembles them with the compiler's own assembler and links a static executable with
+LLD. Artifacts stay under `.work/book/`.
 No global compiler installation is changed. Run `just book-check` to verify every example.
 
 A checked Rust version is shown alongside the Grail version by default. Its code and output

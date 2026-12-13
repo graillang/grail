@@ -645,7 +645,7 @@ operand counts - `raw_load((p + 8) * 2)` checks its arithmetic as usual - and a 
 ## Abort and unwinding across the boundary
 
 **Abort never unwinds, and nothing may unwind across the C boundary.** A checked-arithmetic
-failure, an index bound, a failed `!`, a failed `assert` or an explicit abort ends the process on
+failure, an index bound, a failed `expect`, a failed `assert` or an explicit abort ends the process on
 the spot. That is also true when the abort happens inside a Grail callback that C called: control
 never returns into the foreign frame, no C++ destructor, `atexit` handler or DLL detach runs, and
 the parent sees a SIGABRT (exit status 134 when a signal handler is installed or on Windows). The

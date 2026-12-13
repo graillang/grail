@@ -177,7 +177,8 @@ numbers.
   is inferred from the argument (`sum(&v)` with `v: [3]f32` is `sum<3>`), given explicitly
   (`zeros<4>()`), or a record's own (`struct Mat<@R: u64, @C: u64> { m: [R][C]f32 }`). Each
   length is a specialisation of its own, so `n` is a constant inside the body.
-- **Not yet.** An array cannot be a closure's capture or a spawned task's transfer value yet
+- **Not yet.** A closure can borrow an array (`[&a] || a[3]`) but not copy or move it into its
+  capture list, and an array cannot be a spawned task's transfer value yet
   (docs/design/fixed-arrays.md).
 - **Large arrays** live in the frame, as in C. A frame larger than a page is touched a page at a
   time from the top as the function starts, so running out of stack is always reported as

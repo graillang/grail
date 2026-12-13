@@ -310,7 +310,7 @@ than a write into the neighbouring mapping.
 ### A failed task is a value
 
 `handle.join()` is "this task must have succeeded": a task that fails a check - a bounds index, a
-checked overflow, a division by zero, `!` on a failed `Option`/`Result`, `assert` - or that calls
+checked overflow, a division by zero, `expect` on a missing option or a failed result, `assert` - or that calls
 `task_fail(text)` explicitly reports that failure at the join, and the process ends there as it
 always has. `handle.try_join()` is the containing form: it never aborts, and it returns the
 language's own result shape rather than a special error type.

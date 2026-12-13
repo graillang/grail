@@ -274,7 +274,7 @@ certificate subject are available as `version()`, `alpn()` and `peer_subject()`.
 
 `fs` answers a value or an `fs::Error`, and the error names the path it happened on: a program says
 `cannot read tree/one.txt: not found` because the failure carries both halves. Nothing in the module
-stops the program; `!` is still there when a caller decides a failure cannot be handled.
+stops the program; `expect(reason)` is there when a caller decides a failure cannot be handled.
 
 ```grl
 use fs;
