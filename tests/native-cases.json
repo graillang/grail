@@ -1844,9 +1844,12 @@
   },
   {
     "name": "task-suspend-live",
-    "source": "use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn pause() { host::yield_now(); }\nfn main() { h := make(); pause(); println(use_it(h)); }\n",
+    "source": "use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn pause() { host::yield_now(); }\n// A task may resume on another worker after it suspends: a handle live across that is refused where\n// the task starts, with the chain to the suspension.\nfn work(n: u64, c: u64) -> u64 { h := make(); pause(); return use_it(h); }\nfn body<s>(sc: &s Scope<u64>, c: u64) -> u64 { return sc.spawn(1, work).join(); }\nfn main() { println(task_scope(0, body)); }\n",
     "reject": true,
-    "diagnostic": "thread-affine value may be live across suspension"
+    "diagnostic": [
+      "thread-affine value may be live across suspension",
+      "work -> pause"
+    ]
   },
   {
     "name": "task-suspend-dead",
@@ -1855,7 +1858,7 @@
   },
   {
     "name": "task-suspend-drop",
-    "source": "use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn pause() { host::yield_now(); }\nstruct Owner { h: H }\nimpl Drop for Owner { fn drop(&mut self) { println(use_it(self.h)); } }\nfn main() { owner := Owner { h: make() }; pause(); }\n",
+    "source": "use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn pause() { host::yield_now(); }\nstruct Owner { h: H }\nimpl Drop for Owner { fn drop(&mut self) { println(use_it(self.h)); } }\n// The owner's drop uses the handle after the suspension, so it is live across it.\nfn work(n: u64, c: u64) -> u64 { owner := Owner { h: make() }; pause(); return n; }\nfn body<s>(sc: &s Scope<u64>, c: u64) -> u64 { return sc.spawn(1, work).join(); }\nfn main() { println(task_scope(0, body)); }\n",
     "reject": true,
     "diagnostic": "thread-affine value may be live across suspension"
   },
@@ -26088,8 +26091,8 @@
   },
   {
     "name": "task-suspend-affine-holders-and-waits",
-    "note": "Guarantee 2 coverage (S13): a thread-affine handle held in a record, a vector, an option or a generic instance is refused across a yield, and a bare one across a sleep, a lock wait and a task join - seven bodies, each reported once at its suspension (the next-error rerun skips each refused body in turn).",
-    "source": "use host;\n// Guarantee 2 for thread-affine (foreign handle) values: whatever holds one - a record, a vector, an\n// option, a generic instance - may not be live across any suspension, and a sleep, a lock wait and\n// a task join each suspend. Every body below is refused, each where it suspends.\nhandle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nstruct S { h: H, n: u64 }\nfn in_record() -> u64 {\n    s := S { h: make(), n: 1 };\n    host::yield_now();\n    use_it(s.h)\n}\nfn in_vector() -> u64 {\n    mut v := H[];\n    v.push(make());\n    host::yield_now();\n    use_it(v.pop().expect(\"v holds one\"))\n}\nfn in_option() -> u64 {\n    o: H? = Some(make());\n    host::yield_now();\n    if let Some(h) = o {\n        return use_it(h);\n    }\n    0\n}\nfn hold<T>(x: T) -> T {\n    host::yield_now();\n    x\n}\nfn through_generic() -> u64 {\n    use_it(hold(make()))\n}\nfn across_sleep() -> u64 {\n    h := make();\n    host::sleep_ms(1);\n    use_it(h)\n}\nfn id(v: &mut u64, n: u64) -> u64 {\n    v.*\n}\nfn across_lock_wait(m: &Mutex<u64>) -> u64 {\n    h := make();\n    m.lock_with(0, id);\n    use_it(h)\n}\nfn work(n: u64, c: u64) -> u64 {\n    n\n}\nfn across_join<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    h := make();\n    t := sc.spawn(1, work);\n    t.join() + use_it(h)\n}\nfn main() {\n    m := Mutex::new(0);\n    println(in_record() + in_vector() + in_option() + through_generic() + across_sleep() + across_lock_wait(&m) + task_scope(0, across_join));\n}\n",
+    "note": "Guarantee 2 coverage (S13): in a task, a thread-affine handle held in a record, a vector, an option or a generic instance is refused across a yield, and a bare one across a sleep, a lock wait and a task join - seven tasks, each refused once where it is spawned.",
+    "source": "use host;\n// Guarantee 2 for thread-affine (foreign handle) values: in a task, whatever holds one - a record, a\n// vector, an option, a generic instance - may not be live across any suspension, and a sleep, a lock\n// wait and a task join each suspend. Each body below runs as a task and is refused where it starts.\nhandle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nstruct S { h: H, n: u64 }\nfn in_record(n: u64, c: u64) -> u64 {\n    s := S { h: make(), n: 1 };\n    host::yield_now();\n    use_it(s.h)\n}\nfn in_vector(n: u64, c: u64) -> u64 {\n    mut v := H[];\n    v.push(make());\n    host::yield_now();\n    use_it(v.pop().expect(\"v holds one\"))\n}\nfn in_option(n: u64, c: u64) -> u64 {\n    o: H? = Some(make());\n    host::yield_now();\n    if let Some(h) = o {\n        return use_it(h);\n    }\n    0\n}\nfn hold<T>(x: T) -> T {\n    host::yield_now();\n    x\n}\nfn through_generic(n: u64, c: u64) -> u64 {\n    use_it(hold(make()))\n}\nfn across_sleep(n: u64, c: u64) -> u64 {\n    h := make();\n    host::sleep_ms(1);\n    use_it(h)\n}\nfn id(v: &mut u64, n: u64) -> u64 {\n    v.*\n}\nfn across_lock_wait(n: u64, c: u64) -> u64 {\n    m := Mutex::new(0);\n    h := make();\n    m.lock_with(0, id);\n    use_it(h)\n}\nfn work(n: u64, c: u64) -> u64 {\n    n\n}\nfn joining<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    h := make();\n    t := sc.spawn(1, work);\n    t.join() + use_it(h)\n}\nfn across_join(n: u64, c: u64) -> u64 {\n    task_scope(0, joining)\n}\n// Each task starts in a scope of its own, so each refusal is its own error.\nfn start_in_record<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, in_record).join()\n}\nfn start_in_vector<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, in_vector).join()\n}\nfn start_in_option<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, in_option).join()\n}\nfn start_through_generic<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, through_generic).join()\n}\nfn start_across_sleep<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, across_sleep).join()\n}\nfn start_across_lock_wait<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, across_lock_wait).join()\n}\nfn start_across_join<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, across_join).join()\n}\nfn main() {\n    println(task_scope(0, start_in_record) + task_scope(0, start_in_vector) + task_scope(0, start_in_option) + task_scope(0, start_through_generic) + task_scope(0, start_across_sleep) + task_scope(0, start_across_lock_wait) + task_scope(0, start_across_join));\n}\n",
     "reject": true,
     "diagnostic": "thread-affine value may be live across suspension",
     "diagnosticCount": 7
@@ -26135,8 +26138,8 @@
   },
   {
     "name": "thread-affine-attribute-refused-across-suspension",
-    "note": "Thread affinity: a `@thread_affine` value, a record holding one and an `Rc` of one (its type argument counts) are refused across a suspension in code that may run in a task - three bodies, each reported once.",
-    "source": "use host;\nuse rc;\n// A safe wrapper of thread-bound C state (a GL context, a window, an audio device) says so.\n@thread_affine\nstruct Gl {\n    id: u64\n}\nfn make(id: u64) -> Gl {\n    Gl { id: id }\n}\nfn use_gl(g: &Gl) -> u64 {\n    g.id\n}\nstruct Holder {\n    g: Gl,\n    n: u64\n}\n// A `@thread_affine` value, and anything holding one - a field, a type argument - is refused across\n// a suspension in code that may run in a task: each of the three bodies is reported.\nfn bare() -> u64 {\n    g := make(1);\n    host::yield_now();\n    use_gl(&g)\n}\nfn held() -> u64 {\n    h := Holder { g: make(2), n: 1 };\n    host::yield_now();\n    use_gl(&h.g) + h.n\n}\nfn shared() -> u64 {\n    r := rc::Rc::new(make(3));\n    host::yield_now();\n    use_gl(r.get())\n}\nfn main() {\n    println(bare() + held() + shared());\n}\n",
+    "note": "Thread affinity: in a task, a `@thread_affine` value, a record holding one and an `Rc` of one (its type argument counts) are refused across a suspension - three tasks, each refused once where it starts.",
+    "source": "use host;\nuse rc;\n// A safe wrapper of thread-bound C state (a GL context, a window, an audio device) says so.\n@thread_affine\nstruct Gl {\n    id: u64\n}\nfn make(id: u64) -> Gl {\n    Gl { id: id }\n}\nfn use_gl(g: &Gl) -> u64 {\n    g.id\n}\nstruct Holder {\n    g: Gl,\n    n: u64\n}\n// A `@thread_affine` value, and anything holding one - a field, a type argument - is refused across\n// a suspension in a task: each of the three tasks is reported where it starts.\nfn bare(n: u64, c: u64) -> u64 {\n    g := make(1);\n    host::yield_now();\n    use_gl(&g)\n}\nfn held(n: u64, c: u64) -> u64 {\n    h := Holder { g: make(2), n: 1 };\n    host::yield_now();\n    use_gl(&h.g) + h.n\n}\nfn shared(n: u64, c: u64) -> u64 {\n    r := rc::Rc::new(make(3));\n    host::yield_now();\n    use_gl(r.get())\n}\nfn start_bare<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, bare).join()\n}\nfn start_held<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, held).join()\n}\nfn start_shared<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, shared).join()\n}\nfn main() {\n    println(task_scope(0, start_bare) + task_scope(0, start_held) + task_scope(0, start_shared));\n}\n",
     "modules": [
       "lib/rc.grl",
       "lib/core.grl"
@@ -26181,7 +26184,7 @@
   {
     "name": "thread-affine-closure-capture-and-erasure-refused",
     "note": "Thread affinity: a closure capturing an affine value is affine across a yield (E6139); erasing it into `Fn()`, boxing an affine value as `^dyn I` and narrowing `^dyn<thread_affine> I` to `^dyn I` are refused (E6140).",
-    "source": "use host;\n// A safe wrapper of thread-bound C state (a GL context, a window, an audio device) says so.\n@thread_affine\nstruct Gl {\n    id: u64\n}\nfn make(id: u64) -> Gl {\n    Gl { id: id }\n}\nfn use_gl(g: &Gl) -> u64 {\n    g.id\n}\ninterface Id {\n    fn id(&self) -> u64;\n}\nimpl Id for Gl {\n    fn id(&self) -> u64 {\n        self.id\n    }\n}\nfn call(f: Fn() -> u64) -> u64 {\n    f()\n}\n// A concrete closure is affine when a capture is; an erased callable or `dyn` type is affine only\n// when it says `thread_affine`, so erasing an affine value into one that does not is refused (E6140).\nfn kept() -> u64 {\n    g := make(1);\n    f := [move g] || -> u64 use_gl(&g);\n    host::yield_now();\n    f()\n}\nfn erased() -> u64 {\n    g := make(2);\n    call(|| -> u64 use_gl(&g))\n}\nfn boxed() -> u64 {\n    d: ^dyn Id = ^make(3);\n    d.id()\n}\nfn widened(d: ^dyn<thread_affine> Id) -> u64 {\n    plain: ^dyn Id = d;\n    plain.id()\n}\nfn main() {\n    println(kept() + erased() + boxed() + widened(^make(4)));\n}\n",
+    "source": "use host;\n// A safe wrapper of thread-bound C state (a GL context, a window, an audio device) says so.\n@thread_affine\nstruct Gl {\n    id: u64\n}\nfn make(id: u64) -> Gl {\n    Gl { id: id }\n}\nfn use_gl(g: &Gl) -> u64 {\n    g.id\n}\ninterface Id {\n    fn id(&self) -> u64;\n}\nimpl Id for Gl {\n    fn id(&self) -> u64 {\n        self.id\n    }\n}\nfn call(f: Fn() -> u64) -> u64 {\n    f()\n}\n// A concrete closure is affine when a capture is (`kept` runs as a task); an erased callable or `dyn` type is affine only\n// when it says `thread_affine`, so erasing an affine value into one that does not is refused (E6140).\nfn kept(n: u64, c: u64) -> u64 {\n    g := make(1);\n    f := [move g] || -> u64 use_gl(&g);\n    host::yield_now();\n    f()\n}\nfn erased() -> u64 {\n    g := make(2);\n    call(|| -> u64 use_gl(&g))\n}\nfn boxed() -> u64 {\n    d: ^dyn Id = ^make(3);\n    d.id()\n}\nfn widened(d: ^dyn<thread_affine> Id) -> u64 {\n    plain: ^dyn Id = d;\n    plain.id()\n}\nfn start<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    sc.spawn(0, kept).join()\n}\nfn main() {\n    println(task_scope(0, start) + erased() + boxed() + widened(^make(4)));\n}\n",
     "reject": true,
     "diagnostic": [
       "thread-affine value may be live across suspension",
@@ -26196,5 +26199,42 @@
     "source": "@thread_affine\nunsafe struct Gl: transferable {\n    id: u64\n}\nfn main() {\n}\n",
     "reject": true,
     "diagnostic": "a `@thread_affine` type is never transferable"
+  },
+  {
+    "name": "thread-affine-accepted-in-main",
+    "note": "Thread affinity at task boundaries: `main` never moves, so it and what it calls may keep a foreign handle and a `@thread_affine` value across a file read, a sleep, a yield and a lock wait (an SDL window in a game's main loop; used to be refused with E6139).",
+    "source": "use host;\nuse fs;\n// Thread affinity is checked where a task or a pool job starts. `main` runs on the main thread and\n// never moves, so it - and everything it calls - may keep a thread-affine value (a window) across a\n// call that may suspend: a file read, a sleep, a yield, a lock wait.\nhandle Window;\n@thread_affine\nstruct App {\n    frames: u64\n}\nfn open() -> Window {\n    mut w: Window;\n    w\n}\nfn draw(w: Window, n: u64) -> u64 {\n    n\n}\nfn poll(app: &mut App) {\n    data := fs::read(\"/proc/self/comm\") ?? u8[];\n    app.frames += data.len().min(1);\n    host::sleep_ms(1);\n}\nfn id(v: &mut u64, n: u64) -> u64 {\n    v.* + n\n}\nfn main() {\n    w := open();\n    mut app := App { frames: 0 };\n    m := Mutex::new(1);\n    for i in 3 {\n        poll(&mut app);\n        host::yield_now();\n        app.frames += m.lock_with(0, id);\n    }\n    println(draw(w, app.frames));\n}\n",
+    "modules": [
+      "lib/fs.grl",
+      "lib/io.grl",
+      "lib/time.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "6\n"
+  },
+  {
+    "name": "thread-affine-accepted-in-thread-and-scope-body",
+    "note": "Thread affinity at task boundaries: a thread's body and a task scope's body run on their own thread and may hold a `@thread_affine` value across waits; the scope's spawned task is still checked.",
+    "source": "use host;\nuse thread;\n// A thread's body never moves to another thread either: it may hold thread-affine values (here a\n// `@thread_affine` render context) across its waits, and so may what it calls - while a task that does\n// the same is refused where it starts (task-suspend-live).\n@thread_affine\nstruct Context {\n    frames: u64\n}\nfn frame(ctx: &mut Context) {\n    host::sleep_ms(1);\n    ctx.frames += 1;\n}\nfn render(n: u64) -> u64 {\n    mut ctx := Context { frames: 0 };\n    for i in n {\n        frame(&mut ctx);\n        host::yield_now();\n    }\n    ctx.frames\n}\nfn main() {\n    t := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 render(4)).expect(\"spawned\");\n    println(t.join());\n    // A task scope's body runs where it is called - here on the main thread - so it may too; only the\n    // tasks it spawns are checked.\n    println(task_scope(5, body));\n}\nfn quiet(n: u64, c: u64) -> u64 {\n    n + c\n}\nfn body<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    mut ctx := Context { frames: c };\n    t := sc.spawn(1, quiet);\n    host::yield_now();\n    frame(&mut ctx);\n    t.join() + ctx.frames\n}\n",
+    "modules": [
+      "lib/thread.grl",
+      "lib/time.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "4\n12\n"
+  },
+  {
+    "name": "thread-affine-refused-in-pool-job",
+    "note": "Thread affinity at task boundaries: a pool job may resume on another worker after it waits, so a job holding a `@thread_affine` value across a sleep is refused where it is forked, with the chain.",
+    "source": "use host;\nuse pool;\n// A pool job may resume on another worker after it waits, like a task: a job that holds a\n// thread-affine value across a wait is refused where the job is forked.\n@thread_affine\nstruct Device {\n    id: u64\n}\nfn job(i: u64) -> u64 {\n    d := Device { id: i };\n    host::sleep_ms(1);\n    d.id\n}\nfn main() {\n    println(pool::run<u64>(4, |i: u64| -> u64 job(i)).len());\n}\n",
+    "modules": [
+      "lib/pool.grl",
+      "lib/core.grl"
+    ],
+    "reject": true,
+    "diagnostic": [
+      "thread-affine value may be live across suspension",
+      "-> job -> host::sleep_ms"
+    ]
   }
 ]

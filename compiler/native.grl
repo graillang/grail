@@ -1393,6 +1393,12 @@ struct C {
     fx_attr_suspend: u64[],
     fx_own_block: u64[],
     fx_own_suspend: u64[],
+    // A row's (an imported function's) published affinity fact, and every symbol's solved one: the
+    // function may hold a thread-affine value across a suspension, itself or through what it calls
+    // (fx_affine_solve). fx_affine_via is the edge that explains it, + 1.
+    fx_own_affine: u64[],
+    fx_affine: u64[],
+    fx_affine_via: u64[],
     fx_block: u64[],
     fx_suspend: u64[],
     fx_block_thru: u64[],
@@ -1424,6 +1430,10 @@ struct C {
     // The type an expression is parsed for: a named function value given where a callable type
     // bounds invocation proves the bound against that function where it is named.
     fnval_hint: u64,
+    // The label of the last named function used as a value, and the slot that holds it: a spawn
+    // names its task's entry through them (fx_task_entry).
+    fnval_sym: u8[],
+    fnval_slot: u64,
     // Nonzero while a compound assignment's synthesized store compiles: its tokens lie past the
     // source, so no local's last use may be judged from them.
     synth_store: u64,
@@ -15879,6 +15889,12 @@ const FX_EDGE_NO_SUSPEND: u64 = 137438953472;
 // `clear`): the dropper is this body's own edge, recorded just before, so the runtime call itself
 // charges nothing (fx_drop_dispatch).
 const FX_EDGE_DROPS: u64 = 274877906944;
+// The entry of a task or a pool job this body starts (fx_task_entry): an execution that may resume
+// on another worker after it waits, so the entry must not hold a thread-affine value across one.
+const FX_TASK_ENTRY: u64 = 549755813888;
+// An edge only the affinity solver reads (a body the runtime calls for this one: a task scope's
+// body, `pool::join`'s second branch); every other fact ignores it.
+const FX_AFFINE_ONLY: u64 = 1099511627776;
 // Invocation bits moved to the cleanup positions, so both bounds share one edge encoding.
 fn invoke_as_drop(bits: u64) -> u64 {
     return (bits & CALL_BOUNDS) >> 8;
@@ -28074,6 +28090,9 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_attr_suspend: copy_numbers(&s.fx_attr_suspend),
         fx_own_block: copy_numbers(&s.fx_own_block),
         fx_own_suspend: copy_numbers(&s.fx_own_suspend),
+        fx_own_affine: copy_numbers(&s.fx_own_affine),
+        fx_affine: copy_numbers(&s.fx_affine),
+        fx_affine_via: copy_numbers(&s.fx_affine_via),
         fx_block: copy_numbers(&s.fx_block),
         fx_suspend: copy_numbers(&s.fx_suspend),
         fx_block_thru: copy_numbers(&s.fx_block_thru),
@@ -28098,6 +28117,8 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_edge_why: copy_names(&s.fx_edge_why),
         fx_pending_alloc: s.fx_pending_alloc,
         fnval_hint: NO_TYPE,
+        fnval_sym: u8[],
+        fnval_slot: 0,
         synth_store: 0,
         fx_pending_panic: s.fx_pending_panic,
         fx_pending_block: s.fx_pending_block,
@@ -39204,6 +39225,9 @@ fn fx_sym<a, b>(c: &a mut C, sym: &b [u8]) -> u64 {
     c.fx_attr_suspend.push(0);
     c.fx_own_block.push(0);
     c.fx_own_suspend.push(0);
+    c.fx_own_affine.push(0);
+    c.fx_affine.push(0);
+    c.fx_affine_via.push(0);
     c.fx_block.push(0);
     c.fx_suspend.push(0);
     c.fx_block_thru.push(0);
@@ -39457,24 +39481,10 @@ fn is_thread_affine<a>(c: &a mut C, ty: u64) -> bool {
     mut trail := u64[];
     return thread_affine(&mut c, ty, &mut trail, 0);
 }
-// The thread's context, or a reference to it: only a dedicated thread holds one (it is never `Send`),
-// so a body that has one runs on a thread that a wait never moves.
-fn proves_thread<a>(c: &a mut C, ty: u64) -> bool {
-    mut t := ty;
-    while ty_kind(&mut c, t) == 7 {
-        t = ty_arg(&mut c, t);
-    }
-    if ty_kind(&mut c, t) != 8 {
-        return false;
-    }
-    d := ty_arg(&mut c, t);
-    return same(c.decls[d].module, "thread") && same(c.decls[d].name, "Ctx");
-}
-// Whether a thread-affine value is live at this call. fx_pin_types caches, per type: 1 neither,
-// 2 thread-affine, 3 the thread's context. A body that holds the context runs on a dedicated thread,
-// where a suspension cannot move what it holds, so nothing in it is live across one.
+// Whether a thread-affine value is live at this call: fx_pin_types caches, per type, 1 neither and 2
+// thread-affine. The mark is only a local fact; whether it matters is decided where a task starts
+// (fx_affine_solve).
 fn fx_affine_live<a>(c: &a mut C) -> bool {
-    mut live := false;
     for i in c.locals.len() {
         ty := c.locals[i].ty;
         if (ty < 5) || (ty >= c.types.len()) {
@@ -39484,16 +39494,9 @@ fn fx_affine_live<a>(c: &a mut C) -> bool {
             while c.fx_pin_types.len() <= ty {
                 c.fx_pin_types.push(0);
             }
-            if proves_thread(&mut c, ty) {
-                c.fx_pin_types[ty] = 3;
-            } else {
-                c.fx_pin_types[ty] = 1 + is_thread_affine(&mut c, ty).u64();
-            }
+            c.fx_pin_types[ty] = 1 + is_thread_affine(&mut c, ty).u64();
         }
-        if c.fx_pin_types[ty] == 3 {
-            return false;
-        }
-        if live || (c.fx_pin_types[ty] != 2) {
+        if c.fx_pin_types[ty] != 2 {
             continue;
         }
         drop := needs_drop(&mut c, ty);
@@ -39504,10 +39507,41 @@ fn fx_affine_live<a>(c: &a mut C) -> bool {
         slot := c.locals[i].id;
         place := place_of(&mut c, slot);
         if (place == 0) || (ownership::status(&c.check, place) != 2) {
-            live = true;
+            return true;
         }
     }
-    return live;
+    return false;
+}
+// The entry of a task or a pool job this body starts, when the compiler can name it: a closure
+// expression's body, or a named function used as the value `slot` holds. Every other fact ignores the
+// edge; the affinity solver checks the entry (fx_report).
+fn fx_task_entry<a>(c: &a mut C, fty: u64, slot: u64) {
+    fx_named_entry(&mut c, fty, slot, FX_TASK_ENTRY + FX_AFFINE_ONLY);
+    return;
+}
+// A body the runtime calls in this body's own execution (a task scope's body): its affinity fact is
+// this body's too.
+fn fx_affine_call<a>(c: &a mut C, fty: u64, slot: u64) {
+    fx_named_entry(&mut c, fty, slot, FX_AFFINE_ONLY);
+    return;
+}
+fn fx_named_entry<a>(c: &a mut C, fty: u64, slot: u64, kind: u64) {
+    if (c.validating != 0) || (c.fx_cur == 0) {
+        return;
+    }
+    mut sym := closure_body_symbol(&mut c, fty);
+    if (sym.len() == 0) && (slot != 0) && (slot == c.fnval_slot) {
+        sym = c.fnval_sym.copy();
+    }
+    if sym.len() == 0 {
+        return;
+    }
+    at := c.fx_edge_kind.len();
+    fx_edge(&mut c, sym, 0);
+    if at < c.fx_edge_kind.len() {
+        c.fx_edge_kind[at] = c.fx_edge_kind[at] | kind;
+    }
+    return;
 }
 // One edge of the body being emitted. `name` empty is a call nothing names - an indirect one in user
 // code - and the solver assumes it allocates and fails. `proved` marks a call that entered the
@@ -39928,7 +39962,7 @@ fn fx_callee_panic<a>(c: &a C, k: u64) -> u64 {
 // (rt_suspend, thread word 120), and a blocking handoff keeps the task here. An unresolved
 // call is unknown unless it is one of the trusted runtime's assembly stubs.
 fn fx_suspends<a>(c: &a C, edge: u64) -> bool {
-    if (c.fx_edge_kind[edge] & (128 + FX_EDGE_DROPS)) != 0 {
+    if (c.fx_edge_kind[edge] & (128 + FX_EDGE_DROPS + FX_AFFINE_ONLY)) != 0 {
         return false;
     }
     to := c.fx_edge_to[edge];
@@ -40135,7 +40169,7 @@ fn fx_solve<a>(c: &a mut C) {
                     unknown = 0;
                 }
             }
-            if unknown != 0 {
+            if (unknown != 0) && ((c.fx_edge_kind[e] & FX_AFFINE_ONLY) == 0) {
                 kind := c.fx_edge_kind[e];
                 c.fx_edge_kind[e] = kind | 1;
             }
@@ -40162,6 +40196,9 @@ fn fx_solve<a>(c: &a mut C) {
         from := c.fx_edge_from[e];
         to := c.fx_edge_to[e];
         kind := c.fx_edge_kind[e];
+        if (kind & FX_AFFINE_ONLY) != 0 {
+            continue;
+        }
         if (kind & FX_EDGE_DROPS) != 0 {
             // Its dropper is the edge before it; the runtime loop around it is value storage.
             c.fx_edge_kind[e] = kind | 256;
@@ -40247,7 +40284,7 @@ fn fx_solve<a>(c: &a mut C) {
     mut into := u64[0; start[n] + 1];
     for e in c.fx_edge_from.len() {
         to := c.fx_edge_to[e];
-        if (to != 0) && (c.fx_body[to - 1] != 0) && ((c.fx_edge_kind[e] & FX_EDGE_DROPS) == 0) {
+        if (to != 0) && (c.fx_body[to - 1] != 0) && ((c.fx_edge_kind[e] & (FX_EDGE_DROPS + FX_AFFINE_ONLY)) == 0) {
             into[start[to - 1] + fill[to - 1]] = e;
             fill[to - 1] = fill[to - 1] + 1;
         }
@@ -40299,7 +40336,7 @@ fn fx_solve<a>(c: &a mut C) {
         from := c.fx_edge_from[e];
         to := c.fx_edge_to[e];
         kind := c.fx_edge_kind[e];
-        if (kind & FX_EDGE_DROPS) != 0 {
+        if (kind & (FX_EDGE_DROPS + FX_AFFINE_ONLY)) != 0 {
             continue;
         }
         mut a := 0;
@@ -40845,13 +40882,145 @@ fn fx_cleanup_report<a>(c: &a mut C) {
     }
     return;
 }
+// THREAD AFFINITY AT TASK BOUNDARIES (book: concurrency, thread affinity). A body holds a
+// thread-affine value across a suspension when one is live at a call that may suspend (the call's
+// FX_AFFINE_LIVE mark), or when it calls, in its own execution, a body that does. That is a fact like
+// an effect: solved over the call graph here and published in interfaces with the suspend fact. It
+// is refused only where it can do harm - at the entry of a task or a pool job (FX_TASK_ENTRY), which
+// may resume on another worker after it waits. `main` and a thread's body never move, so they, and
+// everything they call, may hold one. A row (an imported function) brings its published fact.
+fn fx_affine_propagates(kind: u64) -> bool {
+    return (kind & (FX_TASK_ENTRY + FX_EDGE_DROPS)) == 0;
+}
+fn fx_affine_solve<a>(c: &a mut C) {
+    n := c.fx_syms.len();
+    mut work := u64[];
+    for k in n {
+        c.fx_affine[k] = 0;
+        c.fx_affine_via[k] = 0;
+        if (c.fx_body[k] == 0) && (c.fx_row[k] != 0) && (c.fx_own_affine[k] != 0) {
+            c.fx_affine[k] = 1;
+            work.push(k);
+        }
+    }
+    for e in c.fx_edge_from.len() {
+        from := c.fx_edge_from[e];
+        if ((c.fx_edge_kind[e] & FX_AFFINE_LIVE) != 0) && (c.fx_affine[from] == 0) && fx_suspends(&c, e) {
+            c.fx_affine[from] = 1;
+            c.fx_affine_via[from] = e + 1;
+            work.push(from);
+        }
+    }
+    // The edges into each callee that run in the caller's execution, as one array by callee.
+    mut start := u64[0; n + 2];
+    for e in c.fx_edge_from.len() {
+        to := c.fx_edge_to[e];
+        if (to != 0) && fx_affine_propagates(c.fx_edge_kind[e]) {
+            start[to + 1] = start[to + 1] + 1;
+        }
+    }
+    for k in n + 1 {
+        start[k + 1] = start[k + 1] + start[k];
+    }
+    mut fill := u64[0; n + 1];
+    mut into := u64[0; start[n + 1] + 1];
+    for e in c.fx_edge_from.len() {
+        to := c.fx_edge_to[e];
+        if (to != 0) && fx_affine_propagates(c.fx_edge_kind[e]) {
+            into[start[to] + fill[to]] = e;
+            fill[to] = fill[to] + 1;
+        }
+    }
+    mut at := 0;
+    while at < work.len() {
+        k := work[at];
+        at += 1;
+        for j in start[k + 1]..start[k + 2] {
+            e := into[j];
+            from := c.fx_edge_from[e];
+            if c.fx_affine[from] == 0 {
+                c.fx_affine[from] = 1;
+                c.fx_affine_via[from] = e + 1;
+                work.push(from);
+            }
+        }
+    }
+    return;
+}
+// The chain that explains a body's affinity fact: its calls down to the call that may suspend while a
+// thread-affine value is live.
+fn fx_affine_chain<a>(c: &a mut C, root: u64) -> u8[] {
+    mut out := u8[];
+    mut k := root;
+    for unused in 64 {
+        mut link := c.fx_fn_name[k].copy();
+        if link.len() == 0 {
+            link = c.fx_syms[k].copy();
+        }
+        push_bytes(&mut out, link);
+        via := c.fx_affine_via[k];
+        if via == 0 {
+            push_bytes(&mut out, " (as its interface states)");
+            return out;
+        }
+        e := via - 1;
+        push_bytes(&mut out, " -> ");
+        to := c.fx_edge_to[e];
+        if ((c.fx_edge_kind[e] & FX_AFFINE_LIVE) != 0) && fx_suspends(&c, e) {
+            name := c.fx_edge_name[e][..];
+            off := ((name.len() != 0) && (name[0] == 95)).u64();
+            if starts_with(name[off..], "f_host_") {
+                push_bytes(&mut out, "host::");
+                push_bytes(&mut out, name[off + 7..]);
+            } else if (to != 0) && (c.fx_fn_name[to - 1].len() != 0) {
+                push_bytes(&mut out, c.fx_fn_name[to - 1]);
+            } else if name.len() != 0 {
+                push_bytes(&mut out, fx_name(&c, name));
+            } else {
+                push_bytes(&mut out, "an indirect call");
+            }
+            return out;
+        }
+        if to == 0 {
+            return out;
+        }
+        k = to - 1;
+    }
+    return out;
+}
 fn fx_report<a>(c: &a mut C) {
     for e in c.fx_edge_from.len() {
         k := c.fx_edge_from[e];
-        if ((c.fx_edge_kind[e] & FX_AFFINE_LIVE) != 0) && fx_suspends(&c, e) {
-            file := c.fx_edge_file[e];
-            pos := c.fx_edge_pos[e];
-            fx_fail_in(&mut c, k, file, pos, copy_bytes("thread-affine value may be live across suspension"));
+        if (c.fx_edge_kind[e] & FX_TASK_ENTRY) != 0 {
+            to := c.fx_edge_to[e];
+            if (to != 0) && (c.fx_affine[to - 1] != 0) {
+                mut help := copy_bytes("this runs as a task or a pool job, which may resume on another thread after it waits, and it holds a thread-affine value across a wait: ");
+                push_bytes(&mut help, fx_affine_chain(&mut c, to - 1));
+                push_bytes(&mut help, "; keep the value on a thread (`main`, `thread::spawn`), or end its use before the wait");
+                diag_help(&mut c, help);
+                // A fork inside the standard library (`pool::run`'s) is reported where the program
+                // called into the library.
+                mut site := e;
+                for unused in 8 {
+                    if in_std_dir(site_path(&c, c.fx_edge_file[site])) == 0 {
+                        break;
+                    }
+                    body := c.fx_edge_from[site];
+                    mut caller := c.fx_edge_from.len();
+                    for e2 in c.fx_edge_from.len() {
+                        if (caller == c.fx_edge_from.len()) && (c.fx_edge_to[e2] == body + 1) {
+                            caller = e2;
+                        }
+                    }
+                    if caller == c.fx_edge_from.len() {
+                        break;
+                    }
+                    site = caller;
+                }
+                file := c.fx_edge_file[site];
+                pos := c.fx_edge_pos[site];
+                fx_fail_in(&mut c, c.fx_edge_from[site], file, pos, copy_bytes("thread-affine value may be live across suspension"));
+            }
         }
         if (c.fx_attr_suspend[k] != 0) && fx_suspends(&c, e) {
             file := c.fx_edge_file[e];
@@ -49238,10 +49407,14 @@ fn specialized_function_value<a>(c: &a mut C, index: u64, map: u64[]) -> Val {
     }
     spec := specialize(&mut c, index, &map);
     symbol := special_name(&mut c, spec);
+    label := mangle_name(&mut c, m, symbol);
     o(&mut c, "leaq ");
-    mangle(&mut c, m, symbol);
+    push_bytes(&mut c.out, label);
     o(&mut c, "(%rip),%rax\n");
-    return val(save(&mut c), ty);
+    slot := save(&mut c);
+    c.fnval_sym = label;
+    c.fnval_slot = slot;
+    return val(slot, ty);
 }
 fn function_value<a>(c: &a mut C, index: u64) -> Val {
     // A foreign *declaration* is a C symbol, not a Grail callable, so it cannot
@@ -49302,7 +49475,12 @@ fn function_value<a>(c: &a mut C, index: u64) -> Val {
             proven = with_mode(&mut c, ty, wider);
         }
     }
-    return val(save(&mut c), proven);
+    slot := save(&mut c);
+    if foreign == 0 {
+        c.fnval_sym = label_sym;
+        c.fnval_slot = slot;
+    }
+    return val(slot, proven);
 }
 // A function value used where a closure type `Fn(...)` is expected (Rust/Zig let any function be
 // passed as a callable): a capture-free closure object {code, drop, target} whose code is the
@@ -53683,7 +53861,11 @@ fn parallel_map_builtin<a>(c: &a mut C, items: Val) -> Val {
 fn fx_parallel_dispatch<a, b>(c: &a mut C, fty: u64, name: &b [u8], args: u64[]) -> u64 {
     callback := closure_body_symbol(&mut c, fty);
     if callback.len() != 0 {
+        at := c.fx_edge_kind.len();
         fx_edge(&mut c, callback, 0);
+        if at < c.fx_edge_kind.len() {
+            c.fx_edge_kind[at] = c.fx_edge_kind[at] | FX_TASK_ENTRY;
+        }
     } else {
         fx_edge(&mut c, "", 1);
     }
@@ -53929,6 +54111,9 @@ fn parallel_with_builtin<a>(c: &a mut C, callee: Val) -> Val {
     mut pargs := three(target, env, target2);
     pargs.push(env2);
     pargs.push(combine);
+    // `first` may run as a job on another worker; `second` runs here, in this execution.
+    fx_task_entry(&mut c, fty, input);
+    fx_affine_call(&mut c, hty, input2);
     slot := invoke(&mut c, "rt_parallel_with", pargs);
     release_temporary(&mut c, input);
     release_temporary(&mut c, input2);
@@ -53984,6 +54169,7 @@ fn parallel_class_builtin<a>(c: &a mut C, klass: Val) -> Val {
     }
     target := save(&mut c);
     pargs := three(klass.t, target, env);
+    fx_task_entry(&mut c, fty, input);
     slot := invoke(&mut c, "rt_parallel_class", pargs);
     release_temporary(&mut c, input);
     close_loans(&mut c);
@@ -54105,6 +54291,7 @@ fn parallel_spawn_builtin<a>(c: &a mut C, callee: Val) -> Val {
         target = save(&mut c);
     }
     mut pargs := two(target, box);
+    fx_task_entry(&mut c, fty, input);
     slot := invoke(&mut c, "rt_parallel_spawn", pargs);
     ty := intern(&mut c, 29, result);
     job := own(&mut c, slot, ty);
@@ -54296,6 +54483,7 @@ fn task_scope_builtin<a>(c: &a mut C, context: Val) -> Val {
     } else {
         handle = invoke(&mut c, "rt_scope_begin", one(context.t));
     }
+    fx_affine_call(&mut c, body.ty, input);
     get(&mut c, handle, "%rdi");
     get(&mut c, context.t, "%rsi");
     get(&mut c, body.t, "%rax");
@@ -54312,6 +54500,7 @@ fn spawn_builtin<a>(c: &a mut C, scope: Val) -> Val {
     item := expr(&mut c, 0);
     expect(&mut c, ",");
     callee := expr(&mut c, 0);
+    entry_slot := callee.t;
     expect(&mut c, ")");
     input := callee.t;
     if ty_kind(&mut c, scope.ty) != 7 {
@@ -54381,6 +54570,7 @@ fn spawn_builtin<a>(c: &a mut C, scope: Val) -> Val {
     args.push(entry);
     args.push(value);
     args.push(dropper);
+    fx_task_entry(&mut c, f.ty, entry_slot);
     slot := invoke(&mut c, "rt_task_spawn", args);
     ty := intern(&mut c, 16, result);
     release_temporary(&mut c, input);
@@ -81996,7 +82186,7 @@ fn iface_facts_bytes<a, b, d>(c: &a mut C, m: &b [u8], listed: &d u64[]) -> u8[]
             a = c.fx_alloc[kk];
             p = c.fx_panic[kk];
             bl = c.fx_block[kk];
-            su = c.fx_suspend[kk];
+            su = c.fx_suspend[kk] | (c.fx_affine[kk] << 1);
         } else {
             if c.fx_row[kk] == 0 {
                 continue;
@@ -82004,7 +82194,7 @@ fn iface_facts_bytes<a, b, d>(c: &a mut C, m: &b [u8], listed: &d u64[]) -> u8[]
             a = c.fx_own_alloc[kk];
             p = c.fx_own_panic[kk];
             bl = c.fx_own_block[kk];
-            su = c.fx_own_suspend[kk];
+            su = c.fx_own_suspend[kk] | (c.fx_own_affine[kk] << 1);
         }
         if names_find(&mut seen_slots, &mut seen_keys, &seen, sym) != 0 {
             continue;
@@ -83663,9 +83853,12 @@ fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
         at := iface_rs(&mut p);
         pt := iface_rs(&mut p);
         bl := iface_r1(&mut p);
-        susp := iface_r1(&mut p);
+        mut susp := iface_r1(&mut p);
         bt := iface_rs(&mut p);
         det := iface_r1(&mut p);
+        // The suspend byte carries the affinity fact in its second bit (fx_affine_solve).
+        affine := susp >> 1;
+        susp = susp & 1;
         if p.phase == 0 {
             iface_rt_indent(&mut p, "");
             push_bytes(&mut p.rtext, "facts ");
@@ -83694,6 +83887,9 @@ fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
                 push_bytes(&mut p.rtext, " block-via ");
                 push_bytes(&mut p.rtext, bt);
             }
+            if affine != 0 {
+                push_bytes(&mut p.rtext, " holds-affine-across-suspension");
+            }
         }
         if p.phase == 2 {
             k := fx_sym(&mut c, sym) - 1;
@@ -83716,6 +83912,7 @@ fn iface_rec_facts<a>(c: &a mut C, p: &a mut IR) {
                 c.fx_panic_thru[k] = tp;
                 c.fx_own_block[k] = bl;
                 c.fx_own_suspend[k] = susp;
+                c.fx_own_affine[k] = affine;
                 mut tb := 0;
                 if bt.len() != 0 {
                     tb = fx_sym(&mut c, bt);
@@ -86004,6 +86201,9 @@ pub fn main() -> u64 {
         fx_attr_suspend: u64[],
         fx_own_block: u64[],
         fx_own_suspend: u64[],
+        fx_own_affine: u64[],
+        fx_affine: u64[],
+        fx_affine_via: u64[],
         fx_block: u64[],
         fx_suspend: u64[],
         fx_block_thru: u64[],
@@ -86028,6 +86228,8 @@ pub fn main() -> u64 {
         fx_edge_why: u8[][],
         fx_pending_alloc: 0,
         fnval_hint: NO_TYPE,
+        fnval_sym: u8[],
+        fnval_slot: 0,
         synth_store: 0,
         fx_pending_panic: 0,
         fx_pending_block: 0,
@@ -86940,6 +87142,7 @@ pub fn main() -> u64 {
     // Every body is emitted: the effect claims are settled over the whole call graph.
     jobs::phase("drops-vtables");
     fx_solve(&mut c);
+    fx_affine_solve(&mut c);
     fx_cleanup_report(&mut c);
     fx_report(&mut c);
     err_solve(&mut c);

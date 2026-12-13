@@ -235,13 +235,17 @@ These values are thread-affine:
 - anything that holds one: a field, an element, a referent, a closure's capture, a type argument
   (an `Rc<Window>`).
 
-The compiler rejects an affine value live across a possible suspension (E6139), including through a
-call to a helper, inside a record, vector or option, and through a generic function. An affine
-value is never `Send`, so it cannot reach another thread either. Code on a dedicated thread holds
-that thread's `thread::Ctx`, which no task can have, and a wait there never moves the thread: a
-function that has the `Ctx` (or a reference to it) may keep affine values across its waits. The
-same `Ctx` is what reading a `thread::Local` takes, so thread-local storage is reachable only on
-its own thread, and `with` lends its value for the call.
+Only tasks and pool jobs move, so affinity is checked where one starts. Every function has a fact,
+worked out like an effect through everything it calls and published in its module's interface:
+whether it may hold an affine value across a possible suspension - inside a record, vector or
+option, through a generic function, across a file read, a sleep, a lock wait or a join. Spawning a
+task (`scope.spawn`) or forking a pool job (`pool::run`, `par_map`, `pool::join`'s first branch,
+`pool::spawn`) whose entry has that fact is refused (E6139), with the chain of calls down to the
+wait. `main`, a thread's body, a task scope's body run from them, and everything they call never
+move to another thread, so there an affine value - a game's SDL window, an audio device - may stay
+live across any wait. An affine value is never `Send`, so it cannot reach another thread either.
+Reading a `thread::Local` takes the thread's `thread::Ctx`, which no task can have, so thread-local
+storage is reachable only on its own thread, and `with` lends its value for the call.
 
 Some values that are not `Send` are not affine. An `rc::Rc` cannot be sent, so all its clones live
 in one task and move with it when it resumes elsewhere; the hazard is state that belongs to a
@@ -251,8 +255,9 @@ unsafe code's obligation, and a safe wrapper of thread-bound state declares `@th
 An erased callable or interface object hides what it holds, so it is affine only when its type says
 so: `Fn<thread_affine>(..)`, `dyn<thread_affine> I`. Erasing an affine value into one that does
 not say so is refused (E6140). A call through an erased callable or a `dyn` value is a possible
-suspension unless its bounds say otherwise, so an affine one is called through
-`Fn<thread_affine, no_suspend, drop(no_suspend)>(..)` in task code, or on a dedicated thread.
+suspension unless its bounds say otherwise, so in a task an affine one is called through
+`Fn<thread_affine, no_suspend, drop(no_suspend)>(..)`. A task started through a function value the
+compiler cannot name at the spawn (a parameter of type `fn(..)`) is not checked.
 `@no_suspend` checks that a function never suspends. `@no_block` alone does not imply this:
 `host::yield_now()` is a suspension without blocking a worker.
 
