@@ -35,7 +35,8 @@ both owned results - if no worker took `a`, the caller runs it too, so a join co
 there is nobody free to help. All of them state the same rule: everything a job's closure touches it owns, and
 results come back in input order whatever order the jobs finish in. And the pieces depend on the
 length and the grain only, never on the number of cores, so a floating-point `reduce` prints the
-same bits on a laptop and on a 64-core server. See
+same bits on a laptop and on a 64-core server. When several pieces fail, the failure reported is the
+lowest-indexed piece's, whichever failed first. See
 `docs/design/parallelism.md`.
 
 ### Parallel loops
