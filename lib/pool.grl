@@ -163,13 +163,18 @@ pub fn zip4<A:Send, B:Share, C:Share, D:Send, F:Fn<Share>((&mut [A]), &[B], &[C]
 
 // The index ranges [0, n) in pieces of at most `grain`: f(lo, hi) for each piece, results in piece
 // order. For loops whose body reads shared data and builds a result per piece.
-pub fn range<U:Send+Owned>(n:u64,grain:u64 where grain > 0,f:Fn<Share>(u64,u64)->U)->U[]{
+pub fn range<U:Send+Owned, F:Fn<Share>(u64,u64)->U>(n:u64,grain:u64 where grain > 0,f:F)->U[]{
     mut starts:=u64[];
     mut lo:=0;
-    while lo<n{starts.push(lo);lo+=grain;}
+    while lo<n {
+        starts.push(lo);
+        // Clamp before adding: the last full grain may cross u64::MAX.
+        if n-lo<=grain { break; }
+        lo+=grain;
+    }
     return parallel_map(starts,0,|start: u64, unused: u64| -> U {
-        mut hi:=start+grain;
-        if n<hi{hi=n;}
+        mut hi:=n;
+        if grain<n-start { hi=start+grain; }
         return f(start,hi);
     });
 }
@@ -178,12 +183,12 @@ pub fn range<U:Send+Owned>(n:u64,grain:u64 where grain > 0,f:Fn<Share>(u64,u64)-
 // `zero`: merge(...merge(merge(zero, r0), r1)..., rk). The pieces and the order of the fold are
 // fixed by `n` and `grain`, so a floating-point reduction gives the same bits on any number of
 // workers - the property a frame loop's physics and a build's checksums both need.
-pub fn reduce<R:Send+Owned>(n:u64,grain:u64 where grain > 0,zero:R,leaf:Fn<Share>(u64,u64)->R,merge:Fn<Share>(R,R)->R)->R{
+pub fn reduce<R:Send+Owned, F:Fn<Share>(u64,u64)->R, M:Fn<Share>(R,R)->R>(n:u64,grain:u64 where grain > 0,zero:R,leaf:F,merge:M)->R{
     mut parts:=range<R>(n,grain,leaf);
-    mut rev:=R[];
-    while let Some(p) = parts.pop() { rev.push(p); }
+    // Consume from the back in input order without allocating another vector.
+    parts.reverse();
     mut acc:=zero;
-    while let Some(p) = rev.pop() { acc=merge(acc,p); }
+    while let Some(p) = parts.pop() { acc=merge(acc,p); }
     return acc;
 }
 

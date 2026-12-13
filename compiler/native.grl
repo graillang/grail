@@ -39278,11 +39278,17 @@ fn fx_func_symbol<a>(c: &a mut C, i: u64) -> u8[] {
 }
 // A deterministic boundary is an obligation, never an assumption. Only these
 // runtime operations have value semantics: checked failure, sequence storage
-// and access. Unknown runtime operations (including future ones) fail closed.
+// and access, and scalar arithmetic. Unknown operations fail closed.
+// A parallel dispatch also needs a separately recorded callback edge.
+const FX_MAP_CALLBACK: u64 = 512;
 fn fx_det_runtime<a>(s: &a [u8]) -> bool {
     return same(s, "rt_trap") || same(s, "rt_refine") || same(s, "rt_abort")
         || same(s, "rt_fail") || same(s, "rt_error") || fx_index_accessor(s)
         || same(s, "rt_new") || same(s, "rt_drop_seq")
+        || same(s, "rt_pop_quiet") || same(s, "rt_len") || same(s, "rt_flat_box")
+        || same(s, "rt_vec_reverse") || same(s, "rt_vec_reverse4")
+        || same(s, "rt_vec_reversew") || same(s, "rt_bytes_reverse")
+        || same(s, "rt_f64_from_int") || same(s, "rt_f64_op")
         || same(s, "rt_push") || same(s, "rt_pushb") || same(s, "rt_push4")
         || same(s, "rt_alloc") || same(s, "rt_free") || same(s, "rt_view_free");
 }
@@ -39455,7 +39461,8 @@ fn fx_solve<a>(c: &a mut C) {
         off := ((name.len() != 0) && (name[0] == 95)).u64();
         runtime := starts_with(name[off..], "rt_");
         foreign := (kind & 128) != 0;
-        if runtime && !foreign && fx_det_runtime(name[off..]) {
+        mapped := ((kind & FX_MAP_CALLBACK) != 0) && same(name[off..], "rt_parallel_mapw");
+        if runtime && !foreign && (mapped || fx_det_runtime(name[off..])) {
             c.fx_edge_kind[e] = kind | 256;
         } else if (c.fx_det[from] == 0) && (runtime || foreign || (to == 0)
             || starts_with(name[off..], "f_host_")
@@ -52178,7 +52185,19 @@ fn parallel_map_builtin<a>(c: &a mut C, items: Val) -> Val {
     pargs.push(fn_env);
     pargs.push(imm(&mut c, iw));
     pargs.push(imm(&mut c, rw));
+    // The runtime joins every worker and preserves slot order. Its callback
+    // runs outside the caller's machine code; retain the logical call edge.
+    callback := closure_body_symbol(&mut c, fty);
+    if callback.len() != 0 {
+        fx_edge(&mut c, callback, 0);
+    } else {
+        fx_edge(&mut c, "", 1);
+    }
+    dispatch := c.fx_edge_kind.len();
     slot := invoke(&mut c, "rt_parallel_mapw", pargs);
+    if dispatch < c.fx_edge_kind.len() {
+        c.fx_edge_kind[dispatch] = c.fx_edge_kind[dispatch] | FX_MAP_CALLBACK;
+    }
     ty := intern(&mut c, 6, result);
     observe(&mut c, context.t);
     release_temporary(&mut c, input);
@@ -56587,6 +56606,11 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
             c.plan_at.push(c.out.len());
             site_base(&mut c, base_line);
         }
+        // A concrete closure is a callable body in its own right. Record it
+        // just like a function, even when its defining function is cached.
+        cl_fx := mangle_name(&mut c, ".closure", symbol);
+        cl_edges := c.fx_edge_from.len();
+        fx_begin(&mut c, cl_fx, "closure", file, start, 0, 0, 0);
         cl_text_mark := c.out.len();
         // A closure of a specialisation is weak like the specialisation: func_directive states the
         // binding once, so a per-module object never sees `.globl` turn `.weak`.
@@ -56741,6 +56765,7 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
         on(&mut c, (c.next + 1) / 2 * 16);
         c.out.push(10);
         size_directive(&mut c, ".closure", symbol, symbol, 0);
+        fx_end(&mut c);
         if c.closures[i].thin != 0 {
             emit_thin_entry(&mut c, symbol, weak);
         }
@@ -56779,7 +56804,12 @@ fn emit_closures<a>(c: &a mut C, from: u64) -> u64 {
                 }
             }
             if unit_ok != 0 {
-                produced := fn_unit_of(&mut c, cl_key_text, cl_text_mark, cl_fact_mark);
+                mut produced := fn_unit_of(&mut c, cl_key_text, cl_text_mark, cl_fact_mark);
+                effect := fx_unit_record(&mut c, cl_fx, cl_text_mark, start, cl_edges);
+                if effect.len() != 0 {
+                    produced.regs.push(3);
+                    iface_ws(&mut produced.regs, effect);
+                }
                 filed_name := cl_key_name.copy();
                 fn_save_unit(&mut c, filed_name, &produced);
                 c.fn_used.push(filed_name);

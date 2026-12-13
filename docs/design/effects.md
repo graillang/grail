@@ -39,6 +39,27 @@ interfaces carry both the declaration obligation and the inferred effect for una
 regenerate older interfaces. A cached function unit stores the local cause and replays its edges,
 not a previously solved answer. No runtime checks are added by the annotation.
 
+### Ordered parallel reductions
+
+`pool::reduce` can run inside a checked boundary. Give the compiler a concrete closure for
+both callbacks. For example, with `use pool;` and a deterministic `piece(lo, hi)`:
+
+```grl
+@deterministic
+fn sum(n: u64) -> f64 {
+    return pool::reduce<f64>(n, 4093, 0.0,
+        |lo: u64, hi: u64| -> f64 piece(lo, hi),
+        |a: f64, b: f64| -> f64 a + b);
+}
+```
+
+The worker writes a result per range. The caller joins and left-folds those results in index
+order, starting with the initial value (also the result for empty input). Changes to worker
+count or completion order do not regroup additions. **Changing the grain can change the bits.**
+The solver follows the worker callback as well as the merge, including captured closures and
+cached bodies. Passing `piece` as an erased function value instead of wrapping a direct call
+is still allowed outside a checked boundary, but an unresolved call fails the proof.
+
 ## Existing claims
 
 `@no_alloc` and `@no_panic` on a function, and `@bounded(n)` on a loop, are claims the compiler
