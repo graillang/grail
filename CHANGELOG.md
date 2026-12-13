@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Bounds-check safety:** The prover no longer assumes a conjunct across a top-level `||` or restores a shadowed bound after a write to its other operand.
+
 - **Parallel reductions:** `@deterministic` now checks both callbacks of `pool::reduce` with concrete closures. The ordered fold uses one fewer buffer, and the final range no longer overflows near `u64::MAX`. [Example and limits](docs/design/effects.md#ordered-parallel-reductions).
 
 - **Release compiler:** LLVM now gets paired unroll hints for small triangular loops. Unchanged `bench/nbody.grl` took 36% less time with 1.1% more text on x86-64. [Limits and measurements](docs/design/llvm-backend.md#small-triangular-loops).
