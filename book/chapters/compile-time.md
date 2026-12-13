@@ -56,7 +56,8 @@ constant, and each distinct value is its own specialisation, with the value bake
 
 Inside the function the value is an ordinary constant of its declared type, and the `@` forms see
 it - the `@assert` above runs once per instantiation, so `rotl<64>(x)` is a compile error at the
-call. A value parameter cannot be inferred from the arguments, so the call always names it.
+call. `@scale<3>(4)` checks its arguments as `scale<3>(4)` does. A parameter fixed by a record or
+array argument can be inferred; otherwise name it explicitly.
 
 The Rust version spreads the same ideas over `const`, `const _: () = assert!(...)` and
 `#[cfg(...)]`; Grail uses one marker for all of them.

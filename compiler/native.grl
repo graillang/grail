@@ -17278,6 +17278,16 @@ fn lifetime_parameters<a>(c: &a mut C) {
     }
     return;
 }
+// A compile-time call's explicit value argument, checked as an ordinary call checks it.
+fn checked_value_argument<a>(c: &a mut C, expected: u64) -> u64 {
+    at := c.pos;
+    v := ct_expr(&mut c, prec(62));
+    if v.ty == ct_tag_ty() {
+        fail(&mut c, "a value argument is an integer or a bool, not a target tag");
+    }
+    ct_value_fits(&mut c, v, expected, at);
+    return intern(&mut c, 31, v.value);
+}
 // A value argument of a record type (`8` in `Ring<u64, 8>`): a value parameter in scope stands
 // for its binding (or, in a template, for itself), anything else is a compile-time constant.
 fn type_level_value<a>(c: &a mut C, expected: u64) -> u64 {
@@ -31721,15 +31731,37 @@ fn ct_call_ahead<a>(c: &a mut C) -> bool {
     if kind_at(&mut c, at) == 260 {
         at = at + 2;
     }
-    return kind_at(&mut c, at) == 40;
+    return kind_at(&mut c, ct_after_arguments(&mut c, at)) == 40;
+}
+// Stop before the argument list even for `pick<(k > 4)>` or `f<Box<T>>`.
+fn ct_after_arguments<a>(c: &a mut C, start: u64) -> u64 {
+    if kind_at(&mut c, start) != 60 { return start; }
+    mut depth := 1;
+    mut parens := 0;
+    mut at := start + 1;
+    while depth != 0 {
+        k := kind_at(&mut c, at);
+        if (k == 0) || (k == 59) || (k == 123) || (k == 125) { return start; }
+        if k == 40 { parens += 1; }
+        if k == 41 {
+            if parens == 0 { return start; }
+            parens -= 1;
+        }
+        if parens == 0 {
+            if k == 60 { depth += 1; }
+            if k == 62 { depth -= 1; }
+        }
+        at += 1;
+    }
+    return at;
 }
 // The source text of the call starting here, through its closing parenthesis; the tokens are
 // consumed.
 fn ct_take_call_text<a>(c: &a mut C) -> u8[] {
     first := c.pos;
-    while kind(&mut c) != 40 {
-        advance(&mut c);
-    }
+    advance(&mut c);
+    if eat(&mut c, "::") { advance(&mut c); }
+    c.pos = ct_after_arguments(&mut c, c.pos);
     mut depth := 0;
     mut last := c.pos;
     while true {
@@ -31854,11 +31886,12 @@ struct CtMachine {
     locals: CVal[],
     objects: CVal[][],
     checked: u64[],
+    checked_maps: u64[][],
     roots: u8[][],
     active: u64
 }
 fn ct_machine() -> CtMachine {
-    return CtMachine { fuel: 4000000, depth: 0, floor: 0, names: u8[][], locals: CVal[], objects: CVal[][], checked: u64[], roots: u8[][], active: 0 };
+    return CtMachine { fuel: 4000000, depth: 0, floor: 0, names: u8[][], locals: CVal[], objects: CVal[][], checked: u64[], checked_maps: u64[][], roots: u8[][], active: 0 };
 }
 fn ct_refuse<a>(c: &a mut C) {
     fail(&mut c, "constant cannot be evaluated within the checked subset");
@@ -31906,7 +31939,13 @@ struct CtFrame {
     pos: u64,
     module: u8[],
     floor: u64,
-    cf: u64[]
+    cf: u64[],
+    tnames: u8[][],
+    rnames: u8[][],
+    bounds: u64[],
+    interfaces: u64[][],
+    bindings: u64[],
+    assoc: u64[]
 }
 fn ct_enter<a, b>(c: &a mut C, file: u64, pos: u64, home: &b [u8]) -> CtFrame {
     ct_charge(&mut c, 1);
@@ -31915,6 +31954,9 @@ fn ct_enter<a, b>(c: &a mut C, file: u64, pos: u64, home: &b [u8]) -> CtFrame {
     }
     c.ct.depth += 1;
     old := CtFrame { file: c.file, pos: c.pos, module: c.module.replace(copy_bytes(home)), floor: c.ct.floor,
+        tnames: c.tnames.replace(u8[][]), rnames: c.rnames.replace(u8[][]),
+        bounds: c.type_bounds.replace(u64[]), interfaces: c.type_interfaces.replace(u64[][]),
+        bindings: c.bindings.replace(u64[]), assoc: c.assoc_eqs.replace(u64[]),
         cf: u64[c.cf_start, c.cf_end, c.cf_local, c.none_start, c.none_end] };
     c.ct.floor = c.ct.locals.len();
     if file != c.file {
@@ -31940,6 +31982,12 @@ fn ct_leave<a>(c: &a mut C, old: CtFrame) {
     }
     c.pos = old.pos;
     c.module = old.module;
+    c.tnames = old.tnames;
+    c.rnames = old.rnames;
+    c.type_bounds = old.bounds;
+    c.type_interfaces = old.interfaces;
+    c.bindings = old.bindings;
+    c.assoc_eqs = old.assoc;
     c.cf_start = old.cf[0];
     c.cf_end = old.cf[1];
     c.cf_local = old.cf[2];
@@ -31987,24 +32035,51 @@ fn ct_lookup_call<a>(c: &a mut C) -> u64 {
     }
     return f - 1;
 }
-fn ct_body<a>(c: &a mut C, f: u64) -> CtFrame {
+fn ct_arguments<a>(c: &a mut C, f: u64) -> u64[] {
+    mut map := u64[];
+    slots := function_bounds(&c, f);
+    if eat(&mut c, "<") {
+        for i in slots.len() {
+            if i != 0 { expect(&mut c, ","); }
+            if (slots[i] & 4) != 0 {
+                map.push(checked_value_argument(&mut c, slots[i] / 8));
+            } else {
+                map.push(parse_type(&mut c));
+            }
+        }
+        expect(&mut c, ">");
+    }
+    return map;
+}
+fn ct_body<a, b>(c: &a mut C, f: u64, map: &b u64[]) -> CtFrame {
     home := c.funcs[f].home.copy();
     file := c.funcs[f].file;
     at := c.funcs[f].pos;
     saved := ct_enter(&mut c, file, at, home);
+    if map.len() != 0 {
+        c.pos = at + 2;
+        lifetime_parameters(&mut c);
+        if c.tnames.len() != map.len() { ct_refuse(&mut c); }
+        c.bindings = copy_numbers(map);
+    }
     body_brace(&mut c, at);
     return saved;
 }
 // Walk both sides of ordinary control flow before taking any of it. Mark before
 // descending: recursion is legal, bounded dynamically by fuel and frame depth.
-fn ct_certify<a>(c: &a mut C, f: u64) {
+fn ct_certify<a, b>(c: &a mut C, f: u64, map: &b u64[]) {
     for i in c.ct.checked.len() {
-        if c.ct.checked[i] == f {
+        if (c.ct.checked[i] == f) && numbers_equal(&c.ct.checked_maps[i], map) {
             return;
         }
     }
+    if has_pred(&c.funcs[f].rpred) { ct_refuse(&mut c); }
+    for i in c.funcs[f].ppreds.len() {
+        if has_pred(&c.funcs[f].ppreds[i]) { ct_refuse(&mut c); }
+    }
     c.ct.checked.push(f);
-    saved := ct_body(&mut c, f);
+    c.ct.checked_maps.push(copy_numbers(map));
+    saved := ct_body(&mut c, f, map);
     first := c.pos;
     skip_braces(&mut c);
     end := c.pos;
@@ -32032,7 +32107,8 @@ fn ct_certify_range<a>(c: &a mut C, end: u64) {
         }
         if ct_call_ahead(&mut c) && !is_at(&mut c, c.pos - 1, ".") && !is(&mut c, "embed") && !is(&mut c, "assert") && !is(&mut c, "if") && !is(&mut c, "return") && !is(&mut c, "while") {
             callee := ct_lookup_call(&mut c);
-            ct_certify(&mut c, callee);
+            actual := ct_arguments(&mut c, callee);
+            ct_certify(&mut c, callee, &actual);
         } else {
             advance(&mut c);
         }
@@ -32054,11 +32130,12 @@ fn ct_typed<a>(c: &a mut C, v: CVal, ty: u64) -> CVal {
 }
 fn ct_call<a>(c: &a mut C) -> CVal {
     f := ct_lookup_call(&mut c);
-    ct_certify(&mut c, f);
+    mut map := ct_arguments(&mut c, f);
     expect(&mut c, "(");
     mut args := CVal[];
-    mut map := u64[];
-    for i in c.funcs[f].types { map.push(NO_TYPE); }
+    if map.len() == 0 {
+        for i in c.funcs[f].types { map.push(NO_TYPE); }
+    }
     count := c.funcs[f].count;
     first := c.funcs[f].first;
     while !eat(&mut c, ")") {
@@ -32082,9 +32159,12 @@ fn ct_call<a>(c: &a mut C) -> CVal {
     mut ret := c.funcs[f].ret;
     if map.len() != 0 {
         for i in map.len() { if map[i] == NO_TYPE { ct_refuse(&mut c); } }
+        require_constraints(&mut c, &map, &function_bounds(&c, f));
+        require_interfaces(&mut c, &map, &function_constraints(&c, f));
         ret = bind_types(&mut c, ret, &map);
     }
-    saved := ct_body(&mut c, f);
+    ct_certify(&mut c, f, &map);
+    saved := ct_body(&mut c, f, &map);
     for i in count {
         name := c.funcs[f].pnames[i].copy();
         ct_bind(&mut c, name, ct_val(args[i].value, args[i].ty));

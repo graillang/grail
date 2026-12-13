@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Generic calls:** compile-time calls such as `@scale<3>(4)` accept explicit type and value arguments, checked as ordinary calls check them.
+
 - **Derives:** generated implementations now repeat value parameters, including their declared types.
 
 - **Formatting:** `grail fmt` now preserves `return` and `-> ()`. `fmt --json` previews versioned edits without writing. Refuse malformed UTF-8 or non-regular input instead of rewriting it.
