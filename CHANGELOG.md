@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fixed `@no_block` false negatives:** process spawn/wait, descriptor polling, file locking and filesystem metadata operations now count as potentially blocking, including through wrappers. `flock` is conservative even when its operation word requests a nonblocking lock.
+
 - **Benchmark:** `bench/cli/watch_stats.grl` summarizes Grail's JSON watch logs and exercises streaming JSON input. [Workload and reference check](bench/README.md#streaming-cli-workload).
 
 - **Project tests:** `grail test --affected` skips executing identical test binaries that passed on the previous affected run. Use plain `grail test` for CI and tests with external inputs. See [testing](docs/testing.md).
