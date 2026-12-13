@@ -59734,6 +59734,96 @@ fn text_arg<a>(c: &a mut C) -> Val {
     }
     return v;
 }
+// Whether the call arguments that start here are one range, `lo..hi` (either end may be left out).
+fn range_argument_ahead<a>(c: &a mut C) -> bool {
+    mut i := c.pos;
+    mut depth := 0;
+    while true {
+        k := kind_at(&mut c, i);
+        if k == 0 {
+            return false;
+        }
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        }
+        if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        }
+        if (depth == 0) && (k == 44) {
+            return false;
+        }
+        if (depth == 0) && (k == 46) && (kind_at(&mut c, i + 1) == 46) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+// `s.get(lo..hi)` on text: `Some` of the `&str` slice when both ends are in range and on character
+// boundaries, `None` otherwise. The trapping form is `s[lo..hi]`. Either end may be left out.
+fn text_get<a>(c: &a mut C, xt: u64, xty: u64) -> Val {
+    vty := intern_full(&mut c, 5, 0, 0, u64[]);
+    slot := view_of(&mut c, xt);
+    own(&mut c, slot, vty);
+    view_bonds(&mut c, slot, xt, 0, false);
+    mut lo := 0;
+    if dotdot_at(&mut c) {
+        lo = imm(&mut c, 0);
+    } else {
+        old_nr := c.no_range.replace(1);
+        bstart := c.pos;
+        mut bound := expr(&mut c, 0);
+        c.no_range = old_nr;
+        bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
+        require_type(&mut c, bound.ty, 0);
+        get(&mut c, bound.t, "%rax");
+        lo = save(&mut c);
+    }
+    if !eat_dotdot(&mut c) {
+        fail(&mut c, "`get` on text takes a byte range: `s.get(lo..hi)`");
+    }
+    mut hi := 0;
+    if is(&mut c, ")") {
+        hi = apply(&mut c, "rt_len", one(slot));
+    } else {
+        bstart := c.pos;
+        mut bound := expr(&mut c, 0);
+        bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
+        require_type(&mut c, bound.ty, 0);
+        hi = bound.t;
+    }
+    expect(&mut c, ")");
+    rvty := str_type(&mut c, 0, u64[]);
+    dst := frame_alloc_as(&mut c, 2, 1);
+    mut args := two(slot, lo);
+    args.push(hi);
+    args.push(dst);
+    ok := invoke(&mut c, "rt_str_get_into", args);
+    own(&mut c, dst, rvty);
+    view_bonds(&mut c, dst, slot, 0, false);
+    release_temporary(&mut c, slot);
+    opt := make_option_type(&mut c, rvty);
+    some := success_variant(&mut c, ty_arg(&mut c, opt));
+    get(&mut c, ok, "%rax");
+    if some == 0 {
+        o(&mut c, "xorq $1,%rax\n");
+    }
+    tag := save(&mut c);
+    source := place_of(&mut c, dst);
+    mut out := 0;
+    if framed(&mut c, opt) {
+        out = enum_frame(&mut c, tag, dst, opt, rvty);
+    } else {
+        out = boxed_enum(&mut c, tag, dst, opt, rvty);
+    }
+    own(&mut c, out, opt);
+    transfer_bonds(&mut c, source, place_of(&mut c, out));
+    move_out(&mut c, val(dst, rvty));
+    return val(out, opt);
+}
 fn text_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8]) -> Val {
     k := ty_kind(&mut c, xty);
     mut result := 2;
@@ -59742,6 +59832,9 @@ fn text_method<a, b>(c: &a mut C, xt: u64, xty: u64, name: &b [u8]) -> Val {
         result = 3;
     }
     bt := bool_type(&mut c);
+    if same(name, "get") && (c.raw == 0) && (result == 3) && range_argument_ahead(&mut c) {
+        return text_get(&mut c, xt, xty);
+    }
     if same(name, "contains") || same(name, "starts_with") || same(name, "ends_with") {
         arg := text_arg(&mut c);
         expect(&mut c, ")");
@@ -61147,6 +61240,21 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
             fail(&mut c, "`to_str_unchecked()` requires an unsafe block: the caller vouches that the bytes are UTF-8; `.to_str()?` checks them");
         }
         return reborrow_view_as(&mut c, val(xt, xty), str_type(&mut c, ty_mode(&mut c, xty), u64[]));
+    }
+    // `unsafe { bytes.into_text_unchecked() }`: an owned byte vector becomes the `string` with the same
+    // storage, no check and no copy (`strings::decode` after its own check is the use).
+    if (c.raw == 0) && (k == 3) && same(name, "into_text_unchecked") {
+        expect(&mut c, ")");
+        if c.unsafe_depth == 0 {
+            fail(&mut c, "`into_text_unchecked()` requires an unsafe block: the caller vouches that the bytes are UTF-8; `strings::decode(bytes)` checks them");
+        }
+        if ty_kind(&mut c, inty) == 7 {
+            fail(&mut c, "`into_text_unchecked()` consumes the byte vector and cannot be called through a reference");
+        }
+        get(&mut c, xt, "%rax");
+        out := save(&mut c);
+        move_out(&mut c, val(input, inty));
+        return own(&mut c, out, 3);
     }
     if (c.raw == 0) && (is_str(&mut c, xty) || (k == 4)) && (same(name, "bytes") || same(name, "to_string")) {
         expect(&mut c, ")");

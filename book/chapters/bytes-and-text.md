@@ -20,8 +20,9 @@ makes the binding reassignable and appendable, not the bytes writable, as in Rus
 Text length is measured in **bytes**, not Unicode characters or grapheme clusters.
 Text has no integer subscript, because a position could mean a byte, a character or a grapheme:
 read a byte with `s.bytes()[i]` or walk characters with `s.chars()`. A range of byte offsets,
-`s[a..b]`, is a `&str`, and stops the program if either end falls inside a character; the bytes
-of a range are `s.bytes()[a..b]`.
+`s[a..b]`, is a `&str`, and stops the program if either end falls inside a character;
+`s.get(a..b)` is the same slice as an option, `None` where `s[a..b]` would stop. The bytes of a
+range are `s.bytes()[a..b]`.
 `greeting.append(text)` appends validated text; arbitrary byte sequences and text are deliberately
 different concepts.
 
@@ -67,6 +68,12 @@ strings;`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines`, `
 view are all byte text, so `bytes.find(x)`, `text.find(x)` and `bytes[..].find(x)` are one method.
 
 {{example:text-methods}}
+
+Bytes become text at one checked gate. `strings::validate(bytes)` lends them back as a `&str` with
+no copy, and `strings::decode(bytes)` turns an owned `u8[]` into a `string` that keeps the same
+storage. Either reports a `strings::Utf8Error`: `valid_up_to` bytes are text, then `error_len` bytes
+are one ill-formed sequence, or `error_len` is 0 when the input stops partway through a character
+(so a reader can wait for more). `decode` hands the bytes back with the error.
 
 Methods that change text return a new value and leave the original alone. The ones that cut it -
 `trim`, `split`, `lines`, `split_whitespace` - copy nothing: they return views of the text (Rust's

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Text gates:** `s.get(lo..hi)` is the non-trapping form of `s[lo..hi]` on text and returns an option. `strings::validate(bytes)` checks bytes into a `&str` without copying, and `strings::decode(bytes)` turns an owned `u8[]` into a `string` in place. Both report `strings::Utf8Error { valid_up_to, error_len }`, where `error_len` is 0 for a truncated final character. [Details](book/chapters/bytes-and-text.md).
+
 - **Checking interpreter: leases.** A reference made from a pointer (`as_ref`, `as_mut`) leases the pointee's bytes: a second `&mut` to the same place, or a write through the pointer, ends the first, and using it afterwards is reported as an aliasing violation with where the reference was made and what ended it.
 
 - **Fix (release link):** `grail build --release --lto=off` no longer fails with `duplicate symbol: grail.pool...` when two modules emit code under the same unit, such as `Arc` drop glue in modules that do not import `rc`. Constant-pool symbols now carry the module of the object that defines them.
