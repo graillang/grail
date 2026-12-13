@@ -83,12 +83,13 @@ did, so `grail test` is a gate in a script.
 | `--fail-fast` | stop at the first failure. With `--jobs N` the tests already running finish, and the ones that never started are reported as `skipped` |
 | `--affected` | project only: rerun every case whose inputs are not closed (see below) |
 | `--update` | corpus only: rewrite the expectations of the selected cases that differ, and nothing else |
+| `--schedule SEED` | project only: run each test under the seeded single-worker scheduler ([deterministic task schedules](#deterministic-task-schedules)). Optional `--schedule-steps N`, and for exactly one selected case either `--schedule-trace PATH` or `--schedule-replay PATH` |
 
 `grail test --json` outputs JSON Lines version 1 for execution. The `start` record names the run,
-target, selected count and selection policy. Each `case` names its path (`id`), combined `output`,
+target, selected count, selection policy and, under `--schedule`, `scheduleSeed`. Each `case` names its path (`id`), combined `output`,
 process `status` (null if unavailable) and `evidence`: `executed:passed`, `executed:failed`,
 `build-failed`, `infrastructure:E6102` or `skipped:fail-fast`. The `terminal` counts must match
-the plan. Missing records, missing terminal or a nonzero exit never establish a passing run.
+the plan; its `outcome` is `success` only when no case failed or was skipped. Missing records, missing terminal or a nonzero exit never establish a passing run.
 
 Project tests freeze a sorted plan of distinct paths, filter before sharding and reject empty
 runs. Each run claims a fresh directory under `target/tests`, then assigns numeric slots.
@@ -109,7 +110,8 @@ non-ASCII, two-space indent, one trailing newline).
 
 The `GRAIL_TEST_FILTER`, `GRAIL_TEST_SHARD`, `GRAIL_TEST_RESUME=1` and `GRAIL_TEST_JOBS` environment
 knobs still work and mean what they always did; the flags are the same selections spelled on the
-command line.
+command line. The runner removes inherited `GRAIL_TEST_SCHED_*` variables, so a test executable is
+scheduled only when `--schedule` asked for it and the report names the seed.
 
 ## The full gate
 
