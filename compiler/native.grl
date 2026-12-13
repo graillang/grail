@@ -1421,6 +1421,9 @@ struct C {
     // The type an expression is parsed for: a named function value given where a callable type
     // bounds invocation proves the bound against that function where it is named.
     fnval_hint: u64,
+    // Nonzero while a compound assignment's synthesized store compiles: its tokens lie past the
+    // source, so no local's last use may be judged from them.
+    synth_store: u64,
     fx_pending_panic: u64,
     fx_pending_block: u64,
     fx_pending_det: u64,
@@ -8717,7 +8720,7 @@ fn expire_path_dead<a>(c: &a mut C) {
     return;
 }
 fn expire_locals<a>(c: &a mut C) {
-    if c.raw != 0 {
+    if (c.raw != 0) || (c.synth_store != 0) {
         return;
     }
     c.lv_unresolved = 0;
@@ -20592,17 +20595,35 @@ fn tuple_destructure<a>(c: &a mut C) {
         expect(&mut c, ",");
     }
     expect(&mut c, ":=");
+    value_at := c.pos;
     v := expr(&mut c, 0);
+    value_end := c.pos;
     expect(&mut c, ";");
     held := move_value(&mut c, v);
     ty := base_type(&mut c, held.ty);
-    mut ok := ty_kind(&mut c, ty) == 8;
-    if ok {
+    mut tuple := ty_kind(&mut c, ty) == 8;
+    if tuple {
         d := ty_arg(&mut c, ty);
-        ok = same(c.decls[d].module, ".tuple") && (c.decls[d].count == names.len());
+        tuple = same(c.decls[d].module, ".tuple");
     }
-    if !ok {
-        fail(&mut c, "tuple pattern does not match the value's type");
+    // Refused at the value, naming what it is: the statement after it is not at fault.
+    if !tuple {
+        mut msg := copy_bytes("tuple pattern ");
+        push_bytes(&mut msg, pattern_text(&names));
+        push_bytes(&mut msg, " needs a tuple, and this value is a `");
+        push_bytes(&mut msg, source_type_name(&mut c, held.ty));
+        push_bytes(&mut msg, "`");
+        diag_help(&mut c, "bind the value to one name and read its fields");
+        c.pos = value_end;
+        fail_at(&mut c, value_at, msg);
+    }
+    width := c.decls[type_decl(&c, ty)].count;
+    if width != names.len() {
+        mut msg := copy_bytes("the value is a ");
+        decimal(&mut msg, width);
+        push_bytes(&mut msg, "-tuple and the pattern names ");
+        decimal(&mut msg, names.len());
+        fail_at(&mut c, value_at, msg);
     }
     if drop_type(&mut c, ty) != 0 {
         fail(&mut c, "a value that implements Drop cannot be destructured");
@@ -27785,6 +27806,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_edge_why: copy_names(&s.fx_edge_why),
         fx_pending_alloc: s.fx_pending_alloc,
         fnval_hint: NO_TYPE,
+        synth_store: 0,
         fx_pending_panic: s.fx_pending_panic,
         fx_pending_block: s.fx_pending_block,
         fx_pending_det: s.fx_pending_det,
@@ -52951,7 +52973,7 @@ fn pointer_assignment<a>(c: &a mut C, p: Val, op: u64) {
     if op == 61 {
         advance(&mut c);
         v = pointer_operand(&mut c, pointee, false);
-    } else if (261 < op) && (op < 267) {
+    } else if compound_assign_kind(op) {
         advance(&mut c);
         current := pointer_read(&mut c, p.t, pointee);
         start := c.pos;
@@ -56172,6 +56194,10 @@ fn capture_field_type<a>(c: &a mut C, ty: u64) -> u64 {
 // `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `^=`, `&=` or `|=`.
 fn is_assign_kind(k: u64) -> bool {
     return (k == 61) || ((261 < k) && (k < 267)) || (k == 268) || (k == 275) || (k == 277) || (k == 278) || (k == 279) || (k == 280);
+}
+// An operator assignment `compound_value` combines: every place that takes `+=` takes all of them.
+fn compound_assign_kind(k: u64) -> bool {
+    return (k != 61) && is_assign_kind(k) && (compound_operator(k) != 267);
 }
 // Whether a place rooted just past `j` (`.field` and `[index]` steps) is assigned to: the body
 // stores into the capture itself, a field of it, or an element of it.
@@ -69359,7 +69385,7 @@ fn tail_value_item<a>(c: &a mut C, p: u64, limit: u64) -> bool {
         if ((k == 41) || (k == 93) || (k == 125)) && (depth != 0) {
             depth -= 1;
         }
-        if (depth == 0) && ((k == 61) || ((260 < k) && (k < 267))) {
+        if (depth == 0) && ((k == 261) || is_assign_kind(k)) {
             return false;
         }
         i += 1;
@@ -70331,7 +70357,9 @@ fn compound_user_assignment<a>(c: &a mut C, op_pos: u64) {
     c.flit_start = 0;
     c.flit_end = 0;
     c.pos = first;
+    c.synth_store += 1;
     stmt(&mut c);
+    c.synth_store -= 1;
     if (c.pos != c.toks.len() - 1) || (c.pre_ty != NO_TYPE) {
         fail(&mut c, "a compound assignment's store did not compile as one statement");
     }
@@ -70403,7 +70431,9 @@ fn shift_assign_builtin<a>(c: &a mut C, start: u64, op_pos: u64) {
     c.lit_start = 0;
     c.lit_end = 0;
     c.pos = first;
+    c.synth_store += 1;
     stmt(&mut c);
+    c.synth_store -= 1;
     if (c.pos != c.toks.len() - 1) || (c.pre_ty != NO_TYPE) {
         fail(&mut c, "a shift assignment's store did not compile as one statement");
     }
@@ -70498,7 +70528,7 @@ fn assign_chain<a>(c: &a mut C) -> u64[] {
         break;
     }
     k := kind_at(&mut c, e);
-    if (groups != 0) && ((k == 61) || ((261 < k) && (k < 267)) || (k == 268) || (k == 275) || (k == 277) || (k == 278)) {
+    if (groups != 0) && is_assign_kind(k) {
         return u64[e, last, groups, field];
     }
     return none;
@@ -71523,7 +71553,7 @@ fn assignment_ahead<a>(c: &a mut C) -> bool {
         e = e + 2;
     }
     k := kind_at(&mut c, e);
-    return k == 61 || (261 < k && k < 267) || k == 268 || k == 275 || k == 277 || k == 278;
+    return is_assign_kind(k);
 }
 // Evaluates one argument to its dereferenced value.
 fn operand<a>(c: &a mut C) -> Val {
@@ -72025,7 +72055,8 @@ fn arm_statement_word<a>(c: &a mut C) -> bool {
     }
     // An expression `match` takes a value from each arm, and `if`/`match` are expressions: their own
     // forms refuse the statement shapes (an `if` without `else`, an arm with no value).
-    if c.arm_value != 0 {
+    // So does an arm of the `match` that ends a body with a value: the arm is returned.
+    if (c.arm_value != 0) || ((c.arm_tail == 1) && (c.result != 1)) {
         if is(&mut c, "if") || is(&mut c, "match") || is(&mut c, "loop") {
             return false;
         }
@@ -72102,7 +72133,7 @@ fn arm_body<a>(c: &a mut C) {
             "an arm body is one expression, not a statement: write `Pat => { x = 1; }`"
         );
     }
-    if ((261 < kind(&mut c)) && (kind(&mut c) < 267)) || (kind(&mut c) == 275) || (kind(&mut c) == 277) || (kind(&mut c) == 278) {
+    if (kind(&mut c) != 61) && is_assign_kind(kind(&mut c)) {
         fail(
             &mut c,
             "an arm body is one expression, not a statement: write `Pat => { x += 1; }`"
@@ -72386,7 +72417,7 @@ fn if_arm<a>(c: &a mut C, hint: u64, hint_at: u64, slot: u64) -> u64 {
     owners := c.resources.len();
     value_at := c.pos;
     mut v := expr_expected(&mut c, 0, hint);
-    if (kind(&mut c) == 61) || ((261 < kind(&mut c)) && (kind(&mut c) < 267)) || (kind(&mut c) == 275) || (kind(&mut c) == 277) || (kind(&mut c) == 278) {
+    if is_assign_kind(kind(&mut c)) {
         diag_help(&mut c, "write `{ value }` for the arm and the write outside the `if`");
         fail_at(
             &mut c,
@@ -75023,7 +75054,7 @@ fn statement_body<a>(c: &a mut C) {
             advance(&mut c);
             v = expr_expected(&mut c, 0, expected);
         } else {
-            if (261 < op) && (op < 267) {
+            if compound_assign_kind(op) {
                 advance(&mut c);
                 mut current := val(0, 0);
                 if is_box_deref {
@@ -85374,6 +85405,7 @@ pub fn main() -> u64 {
         fx_edge_why: u8[][],
         fx_pending_alloc: 0,
         fnval_hint: NO_TYPE,
+        synth_store: 0,
         fx_pending_panic: 0,
         fx_pending_block: 0,
         fx_pending_det: 0,

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fixes:** `r.* ^= x`, `|=`, `&=` and the shift assignments now work on dereferenced places, and a reference stays usable after a shift assignment through it. An `if` expression may be the arm of a `match` that returns a function's value. `(a, b) := value` on a non-tuple is reported at the value, with its type.
+
 - **Fix:** a body compiled after another could read one of its operands as the other body's last literal when their token positions coincided: `SliceIter.next` replayed after a closure whose last literal sat at `p`'s position computed `self.at = p + 1` as that literal plus one, so a `while let` over the iterator stopped early or never ended. Every function, closure and replayed generic body now starts with no literal, float, byte, constant, `None` or call-hint span.
 
 - **Text APIs:** `split`, `split_owned`, `lines`, `split_whitespace`, `find` and `join` on a `&str` or `string` take and return text (`&str` pieces, a `string` join); the byte forms stay on `[u8]`. `json::Value::get`, `env::var` and the `process` environment take `&str` names. A `&str` now passes for a shared `&[u8]` parameter (text is valid bytes); bytes still need a check to become text.
