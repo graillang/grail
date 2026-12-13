@@ -1,5 +1,7 @@
 # Rust's next-generation checking is part of the baseline
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. The human explicitly requested that comparisons include new Rust checking, not only
 stable-default behavior. [Runner](../../research/experiments/rust_next20/README.md),
 [raw evidence](../../research/evidence/rust-next20-20261030/checks.json).

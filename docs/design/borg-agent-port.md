@@ -1,5 +1,7 @@
 # Porting Borg Agent to Grail
 
+> **Proposal record.** Written as a proposal. Where parts were built, the shipped behaviour is in the [book](../../book/chapters/introduction.md), and the [foundations plan](foundations-plan.md) records each decision's implementation status. The rest is not part of Grail 1.0.
+
 Status: inventory and staged port plan. **Not an approved plan.** Recommendations below are
 proposals for discussion, not decisions, and nothing here has been implemented.
 

@@ -134,8 +134,8 @@ refusals and are marked `pending` on that work. This branch is not merged before
 ## Follow-ups, by name
 
 - **`thread::scope`**: built (below).
-- **`thread::Executor`** (stage 4), **`sched::start`** and the removal of `GRAIL_TASKS=thread`
-  (stage 1/2 of the scheduler work, not this branch).
+- **`thread::Executor`** (stage 4) and **`sched::start`** (stage 1/2 of the scheduler work, not this
+  branch). The removal of `GRAIL_TASKS=thread` has since landed (T00: refused with E6137).
 - Module-level `Local` (the language gap above).
 - A compiler bug found on the way and fixed here: an `extern "C"` call that took its function's
   first stack slot never restored the thread pointer (slot 0 was read as "no slot saved"), so in a

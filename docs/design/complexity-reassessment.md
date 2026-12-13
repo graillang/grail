@@ -1,5 +1,7 @@
 # Grail reassessment: are we spending complexity on the wrong problem?
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. This challenges my own
 [reassessment at 22cfb0f](https://github.com/graillang/grail/blob/22cfb0f/docs/design/architecture-reassessment.md),
 using research on `main` at [c2d1708](https://github.com/graillang/grail/tree/c2d1708/docs/design).

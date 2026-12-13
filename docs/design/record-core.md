@@ -1,5 +1,7 @@
 # First field-sensitive record core
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. Implemented by-value nominal records, **not full bootstrap v0**. The mixed token example
 in `examples/records` executes under clang and TinyCC. A separate Rust control produces the
 same 16 / 11 / 5 outputs. See `research/evidence/records30-20261030` and the broader aggregate gates.

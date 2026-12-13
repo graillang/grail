@@ -1,5 +1,7 @@
 # Grail: first-principles architecture review
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. **Independent research recommendation, not an agreed design.** Drafted from the
 self-contained architecture brief, then cross-checked against this repository's record (§9).
 No compiler, checker extension, benchmark or proof was produced for this document.

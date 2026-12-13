@@ -1,5 +1,7 @@
 # Native dev build against Go: the instruction gap
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Measured with callgrind instruction counts (two problem sizes, so setup cancels; Go under
 `GODEBUG=asyncpreemptoff=1`), dev builds (`--overflow=checked`), x86-64. Every executed
 instruction of ours is classified by `.work/gap/classify.py`-style tooling (callgrind

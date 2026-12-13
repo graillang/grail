@@ -1,5 +1,7 @@
 # Expression match arms
 
+> **Historical record.** `match` is now also an expression and yields a value where one is required (`x := match a { ... };`). See [Enums and errors](../../book/chapters/enums-and-errors.md).
+
 2026-11-13. An ergonomics increment to `match`, not a change to what `match` is: it remains a
 statement that selects one arm, and it still produces no value.
 

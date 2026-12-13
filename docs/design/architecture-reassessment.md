@@ -1,5 +1,7 @@
 # Grail architecture reassessment: stored mutable access and the remaining gate
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. Reviews research on `main` at
 [c2d1708](https://github.com/graillang/grail/tree/c2d1708/docs/design), and the earlier proposal at
 [d7fb6bf](https://github.com/graillang/grail/blob/d7fb6bf/docs/design/first-principles-architecture.md).

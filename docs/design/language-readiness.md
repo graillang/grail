@@ -1,5 +1,7 @@
 # Language readiness before graphics and porting
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Audit date: 2026-11-09, against `main` with the nested-record, float-record and CodeView-locals work.
 Updated 2026-11-10: B1 stage 1, B2, B6 (FnMut) and B7 (`byval`) landed, so the rows below report what
 the compiler does instead of what was decided for it.

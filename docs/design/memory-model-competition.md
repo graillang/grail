@@ -1,5 +1,7 @@
 # Memory-model competition: values, loans, and roots
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 **Measured follow-up:** [experiment results 01](experiment-results-01.md) adds executed reference
 probes and qualifies the earlier Hylo provenance and Goose specialization discussion. Earlier
 “not executed” statements describe their original research tranche, not the current evidence set.

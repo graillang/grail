@@ -1,5 +1,7 @@
 # Quint: useful lessons, with an executed bounded example
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. Source: Quint current commit `825e0dcd477e33d7ab4c733195d4f3d1b5e5ddcc` (0.33.1),
 plus version-matched tag v0.30.0 `0482e47c82a5c540843858f9edfbab3da4d64521`. The installed CLI
 executed here is **0.30.0**, not the current source checkout. Official repository now redirects to

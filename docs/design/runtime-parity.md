@@ -92,7 +92,7 @@ out with a note.
 | column | command |
 | --- | --- |
 | Grail-native | the native backend, `--overflow=checked` (tools/native.mjs `compileProgram`) |
-| Grail-LLVM | `--backend=llvm --overflow=wrap`, then `clang -O2` on the IR: the release build |
+| Grail-LLVM | `--backend=llvm`, then `clang -O2` on the IR: the release build. Tables measured before the S21 change used `--overflow=wrap`; release builds now check arithmetic and global wrapping is refused (E6133) |
 | C -O2 | `clang -O2 -ffp-contract=off` (+ `-fno-builtin` for ffi_call, its `bench-cflags` line) |
 | Rust rel | `rustc --edition 2021 -C opt-level=3`: cargo's release profile for one crate |
 | Go | `go build` with `GOAMD64=v1` (the default). Go has one build; `-gcflags='-N -l'` is a debugger's build that Go users neither ship nor test with, so it is not used, and Go appears in both bars |
@@ -269,7 +269,7 @@ substitute was needed.
 `bun tools/sched-rivals.mjs [--rounds R]` runs Grail's `bench/sched.grl` and `bench/frame.grl` from
 the scheduler branch (`GRAIL_SCHED_TREE`, here `gaps12-sched` a4521aa, read-only) against the twins,
 which print the same `name value unit` lines. Grail is built three ways: `grail build --no-cache`
-(native), the LLVM backend with `--overflow=wrap` (release), and the release build with
+(native), the LLVM backend (release; at the time measured with `--overflow=wrap`, which no longer exists), and the release build with
 `GRAIL_WORKERS` set to the CPU count. That last column is like for like: rayon starts one worker per
 CPU beside the main thread, and oneTBB's default arena has one slot per CPU, the main thread's
 included. Grail's default is also one worker per CPU, which is why that column matches the release
@@ -363,13 +363,12 @@ and each task record move between cores.
   hoisted out of loops whose bound is the loop's own, and absent inside the parallel-loop builtins,
   which state that their slices are equally long. What is left is one predictable branch where the
   index really is unknown. This is the arrangement Rust has.
-- **Integer overflow is checked in development builds and wraps in release builds.**
-  `--overflow=checked|wrap` and a per-package manifest key override either; `wrapping_add`,
-  `wrapping_sub` and `wrapping_mul` always wrap. An overflow bug therefore stops a development build
-  and wraps silently in a release build - the trade Rust makes - so test suites run with the checks
-  on (`--release --overflow=checked` is an optimised build that still traps). The refinement prover
-  must not depend on the mode: it is to be sound under wrapping in both, proving that arithmetic
-  cannot wrap where the facts say so, so both builds accept exactly the same programs.
+- **Integer overflow is checked in every build, release included** (S21, superseding the earlier
+  plan here of wrapping in release). There is no global wrapping mode: `--overflow=wrap` and a
+  manifest override are refused (E6133), and modular arithmetic is spelled with the explicit
+  `wrap_add`, `wrap_sub`, `wrap_mul`, `wrap_pow` and `wrap_u8`..`wrap_isize` operations. The
+  refinement prover removes the checks it can prove, so both profiles accept and run the same
+  programs.
 - **Floating point is strict**: no fast-math, no implicit fused multiply-add, a specified order for
   reductions. That is C at `-O2`, and it is what lets the two backends be each other's test oracle.
   A NaN result is a quiet NaN and its payload bits are not specified.

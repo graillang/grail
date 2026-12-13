@@ -1,5 +1,7 @@
 # Mutexes, maps and structured parallelism (implemented subset)
 
+> **Historical record.** Written for an early compiler (`num`, `cancel_token` parameters). Cancellation tokens were removed (S14): cancellation belongs to scopes, and waits answer `time::WaitError`. Current APIs are in [Concurrency](../../book/chapters/concurrency.md).
+
 Everything here is compiled by the sole Grail compiler and executed on x86-64, ARM64 and RV64
 Linux. It is a real multi-threaded runtime, not a sequential stand-in.
 

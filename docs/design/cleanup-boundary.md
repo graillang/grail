@@ -1,5 +1,7 @@
 # Pending-work ownership and error cleanup
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. Investigation of a missing semantic rule, **not a bug report against an existing Grail
 implementation**. [Finite model](../../research/experiments/cleanup06/README.md),
 [raw reachability/counterexamples](../../research/evidence/cleanup06-20261030/reachability.json).

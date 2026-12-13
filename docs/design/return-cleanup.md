@@ -1,5 +1,7 @@
 # Terminating control flow and ownership cleanup
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 The checked IR has a real `Return(reg)` terminator. Source bodies no longer require a special tail
 return. The low-level typed-IR builder still accepts an optional fallthrough result, used by parser-
 independent checker/backend fixtures; it is not a dummy register or a source-language fallback.

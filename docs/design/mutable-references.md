@@ -1,5 +1,7 @@
 # Mutable captured storage — witness/writeback checkpoint
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Typed mutable references now admit captured values, including references in generic arguments.
 This removes the temporary lifetime-free referent/kind gate, not any v0 requirement. General heap
 collections, changing-state ownership joins, practical diagnostics, the real compiler port and

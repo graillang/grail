@@ -1,5 +1,7 @@
 # Lifetime roots, authority transfer and reborrowing
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. [Experiment 08](../../research/experiments/authority08/README.md),
 [raw results](../../research/evidence/authority08-20261030/checks.json).
 Fifteen Rust probes: nine compile/run, six reject as intended. A bounded ghost model checks 45

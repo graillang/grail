@@ -1,5 +1,7 @@
 # Retained-slot capture joins and loop fixed points
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 This extends [mutable captured storage](mutable-references.md) across ordinary control flow. It
 removes the temporary exact-capture-state loop barrier, not the remaining ownership-join requirements
 of [bootstrap v0](bootstrap-v0.md). The checker still does not implement conditional moves, differing

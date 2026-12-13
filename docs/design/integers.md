@@ -1,5 +1,7 @@
 # Sized integers
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 `num` remains the default 64-bit unsigned integer. Sized types are now available:
 
 | Unsigned | Signed |

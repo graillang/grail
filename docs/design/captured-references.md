@@ -1,5 +1,7 @@
 # Readonly references with captured sources
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 This records the shared-reference / stored-source versus outer-frame checkpoint. It is now extended
 by [mutable lifetime witnesses and opaque writeback](mutable-references.md). General heap containers,
 ownership joins and bootstrap remain required; this is not completion of v0.

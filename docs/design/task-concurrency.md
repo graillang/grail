@@ -1,5 +1,7 @@
 # Task concurrency: green by default, checked when parallel
 
+> **Superseded** by the [concurrency model](concurrency-model.md) and the [M:N scheduler](scheduler.md): tasks run on several workers, sharing is checked with `Send`, `Share` and `Owned`, there is no thread-per-task mode (E6137), `expect(reason)` replaced postfix `!`, and `.ignore()` replaced `ignore_failure`. The containment rule below still holds; see [task-failure-containment.md](task-failure-containment.md).
+
 Decision: **green tasks are the semantics on every platform.** Windows gets a scheduler thread and
 cooperative switching like Linux (see `decisions-b2-b6.md`, B4). A thread-per-task mode may exist as
 an explicit opt-in, and that mode is the one that gets a Send/Sync-style check. This note records why,

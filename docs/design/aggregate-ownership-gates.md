@@ -1,5 +1,7 @@
 # Required gates before aggregate/reference expansion
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. Follow-up implementation criteria; the [first by-value record core](record-core.md) now passes
 mixed-owned/captured-field gates, but the full list is **not implemented functionality**. The complete v0
 goal stays active. See [bootstrap v0](bootstrap-v0.md), [modern Rust baseline](rust-next-baseline.md),

@@ -158,10 +158,10 @@ never touches that word: the process is not aborting.
 become values. They keep their process-wide meaning. In particular a stack overflow is reported by a
 signal handler on the alternate stack, where the task's own stack cannot be left safely.
 
-**The thread-per-task mode does not contain.** With `GRAIL_TASKS=thread` a task owns its OS thread
-and there is no scheduler frame to return to, so the mode keeps the process abort. It is the
-documented "different semantic", not the default, and it exists for CPU fan-out where a trap is a
-bug rather than a value.
+**There is no thread-per-task mode.** The old `GRAIL_TASKS=thread` fallback, which kept the process
+abort because a task owned its OS thread, was removed (T00): the runtime refuses the setting at
+startup with `E6137: GRAIL_TASKS=thread is unsupported; use the green scheduler`. Code that needs an
+OS thread of its own uses `thread::spawn`.
 
 ## The cost: discarded frames leak, and the stack is recycled
 
@@ -249,8 +249,7 @@ because the failing instruction killed the process.
 
 ## Limits
 
-- Green scheduler only; `GRAIL_TASKS=thread` keeps the process abort (a task owns its OS thread
-  there, so there is no scheduler frame to return to).
+- Green scheduler only, which is the only task scheduler (`GRAIL_TASKS=thread` is refused, E6137).
 - The failure is a value, not a backtrace: `site` is the failing statement's location, not the
   caller chain (see above).
 - A check failure that happens while a task is *not* running (the main thread, an offload thread, a

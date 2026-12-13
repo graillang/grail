@@ -1,5 +1,7 @@
 # Built-in `T?`, `F!S`, and `!T`
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Grail originally backed `T?` with a stdlib `result::Option<T>` enum in `lib/result.grl` alongside
 `result::Result<T, E>`:
 

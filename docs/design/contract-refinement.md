@@ -1,5 +1,7 @@
 # May bounds, must guarantees and interface invalidation
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. [Experiment](../../research/experiments/refinement17/README.md),
 [logic](../../research/experiments/instantiation11/Refinement.lean),
 [evidence](../../research/evidence/refinement17-20261030/).

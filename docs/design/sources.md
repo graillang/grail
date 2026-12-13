@@ -1,5 +1,7 @@
 # Research catalogue and evidence boundaries
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Accessed 2026-10-30. All source repository revisions are recorded in
 [`repository-pins.json`](../../research/evidence/repository-pins.json); Zig uses
 [`zig-current-pin.json`](../../research/evidence/zig-current-pin.json).

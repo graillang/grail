@@ -1,5 +1,7 @@
 # Grail-facing OS API design
 
+> **Proposal record.** Written as a proposal. Where parts were built, the shipped behaviour is in the [book](../../book/chapters/introduction.md), and the [foundations plan](foundations-plan.md) records each decision's implementation status. The rest is not part of Grail 1.0.
+
 2026-11-08. Status: **design only**. No `.grl` modules are added by this proposal, because the
 compiler did not yet accept `extern "C"` declarations when this was written and a non-compiling
 module under `lib/`

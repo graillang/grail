@@ -1,5 +1,7 @@
 # `dyn` bounds and callable bounds on generics (proposals)
 
+> **Proposal record.** Written as a proposal. Where parts were built, the shipped behaviour is in the [book](../../book/chapters/introduction.md), and the [foundations plan](foundations-plan.md) records each decision's implementation status. The rest is not part of Grail 1.0.
+
 Status: proposals for the director (gaps12-closures, after ca78eba). Nothing here is built. Probes are
 in `docs/design/dyn-callable-probes/`; **[P dN]** is a probe there, **[V]** read in the code, **[A]**
 assumed.

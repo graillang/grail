@@ -1,5 +1,7 @@
 # Closure bounds: saying `Send`, `Share` and "how long it borrows" in a signature
 
+> **Proposal record.** Written as a proposal. Where parts were built, the shipped behaviour is in the [book](../../book/chapters/introduction.md), and the [foundations plan](foundations-plan.md) records each decision's implementation status. The rest is not part of Grail 1.0.
+
 Status: design proposal (gaps12). The compiler is unchanged by this note. Claims are tagged
 **[V file:line]** (read at 4ec508e; `n:` is `compiler/native.grl`), **[P nn]** (probe `pNN_*.grl` in
 `docs/design/closure-bounds-probes/`, output quoted in section 1.6) or **[A]** (assumed, not

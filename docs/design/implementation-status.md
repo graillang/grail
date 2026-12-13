@@ -1,5 +1,7 @@
 # Original design versus the authoritative implementation
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Audit baseline: the sole Grail-written compiler/runtime, `compiler/NATIVE.md`, the native regression
 corpus and executable book. Rust/C prototypes and research models are not implementation evidence.
 The original [surface sketch](surface-sketch.md) explicitly says it is **not a specification or

@@ -1,5 +1,7 @@
 # Same-T routes after shape substitution
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. [Proof](../../research/experiments/instantiation11/Shapes.lean),
 [runner](../../research/experiments/instantiation11/README.md),
 [evidence](../../research/evidence/shapes13-20261030/).

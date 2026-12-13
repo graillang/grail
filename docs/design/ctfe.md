@@ -1,5 +1,7 @@
 # Compile-time evaluation in the compiler (CTFE)
 
+> **Proposal record.** Written as a proposal. Where parts were built, the shipped behaviour is in the [book](../../book/chapters/introduction.md), and the [foundations plan](foundations-plan.md) records each decision's implementation status. The rest is not part of Grail 1.0.
+
 > Historical proposal, superseded by [the in-process interpreter](comptime.md). Native probes and fallback have been removed.
 
 Status: **design, not built** (2026-11-17). The long-term replacement for run-tier probes where a

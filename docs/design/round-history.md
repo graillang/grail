@@ -1,5 +1,7 @@
 # Round history: the gaps round
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 This is a record of what was attempted and what it cost, not a feature list. The features are in
 CHANGELOG.md and the book; this file exists so the next person does not repeat the mistakes.
 

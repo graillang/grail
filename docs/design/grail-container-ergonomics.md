@@ -1,5 +1,7 @@
 # Container ergonomics in Grail: what still holds
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Status: measured on `gaps3-diagx`, the tree that follows `gaps-int3` (e5b8f6d). The Abundance port
 note that stood here listed nine container shapes that cost iterations. Six of them are fixed; this
 records which still hold and names the case in `tests/native-cases.json` that pins each. Every

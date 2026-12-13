@@ -128,8 +128,6 @@ their neighbour's.
   default action - the window is a diagnostic's, not a promise about how much stack a program gets,
   and this changes how much stack a program gets by nothing;
 - `SIGBUS` on the main stack;
-- thread-per-task tasks (`GRAIL_TASKS=thread`), whose stacks are runtime-made but whose overflow the
-  guard page already owns;
 - Windows and macOS, as below.
 
 **The evidence** (four cases in `tests/native-cases.json`, executed on x86-64 and - for the three

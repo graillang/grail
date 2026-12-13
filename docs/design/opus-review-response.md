@@ -1,5 +1,7 @@
 # Response to the external Opus review
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Read 2026-10-30 from the human-provided Markdown export, with PDF text cross-check.
 Artifact: https://claude.ai/artifact/B8s3h65YwopQ26as3FeXHP#03da335a-d572
 Export SHA-256: `d61ad1962ebef6cf26d64910c13f8d07b1cb0e529820a91c6f1d70b90e4c5735`.

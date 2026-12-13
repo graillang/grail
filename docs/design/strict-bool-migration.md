@@ -1,5 +1,7 @@
 # Strict bool migration
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Grail is a language where `bool` and integers do not mix, and that rule is now enforced: an
 `if`/`while` condition must be a `bool`, and a `bool` operand does not appear beside an integer one.
 This note records what the checker reported before the migration, which helpers had to change type

@@ -463,8 +463,8 @@ as Linux ELF (clone/futex), so the portable test itself is cross-checked. For ev
   `runtime.grl`): a task is a Win32 fiber on one scheduler thread, a suspension is a `SwitchToFiber`
   back to it, and the blocking host operations (`host::read_file`, `host::write_file`,
   `host::command`, `host::read_fd`, `host::write_fd`, `host::sleep_ms`) run on a helper thread while
-  the task parks, because there is no epoll, eventfd or timerfd. `GRAIL_TASKS=thread` restores the
-  old thread-per-task scheduler as an opt-in. `mremap` is emulated by allocate-copy-release;
+  the task parks, because there is no epoll, eventfd or timerfd. The old thread-per-task opt-in
+  (`GRAIL_TASKS=thread`) is gone on every platform (E6137). `mremap` is emulated by allocate-copy-release;
   sockets on the completion port are still missing.
 - **Paths are UTF-8 with a UTF-16 boundary.** Every file and process entry point is the `-W` one and
   a name outside the system code page round-trips; see *Text at the Win32 boundary* above.

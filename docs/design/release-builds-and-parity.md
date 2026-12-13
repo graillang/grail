@@ -1,5 +1,7 @@
 # Release builds and release parity
 
+> **Proposal record.** Written as a proposal. Where parts were built, the shipped behaviour is in the [book](../../book/chapters/introduction.md), and the [foundations plan](foundations-plan.md) records each decision's implementation status. The rest is not part of Grail 1.0.
+
 Status: proposal (items 5 and 6 of the float assignment), nothing implemented. Branch `gaps12-float`.
 **[V]** marks a claim verified in this tree (file:line or a probe), **[A]** an assumption.
 Machine: Ryzen 9 7900X, clang 23.1.4, under heavy shared load; timings ±25%.

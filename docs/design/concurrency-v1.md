@@ -1,5 +1,7 @@
 # V1 concurrency contract (implementation in progress)
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 This is the contract being built, not a claim that these APIs already ship. Grail's compiler and
 runtime remain the only implementation; parallel APIs must not execute sequentially under a
 parallel name. The initial platform set is Linux x86-64, AArch64 and RV64 with atomic instructions.

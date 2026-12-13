@@ -1,5 +1,7 @@
 # V: targeted lessons for Grail
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Inspected 2026-10-30 at `cdfaf29913ae17c06d60ce06591cdb50631b1b33`. This is a bounded documentation/source-tree review,
 not a V safety audit or reproduced build/runtime benchmark. No third-party build script was run.
 

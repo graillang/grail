@@ -1,5 +1,7 @@
 # Lifetime support versus target coverage
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. [Experiment](../../research/experiments/transfer16/README.md),
 [coverage lemmas](../../research/experiments/instantiation11/Coverage.lean),
 [evidence](../../research/evidence/transfer16-20261030/).

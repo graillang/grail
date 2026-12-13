@@ -1,5 +1,7 @@
 # Grail 0.4.0 Language & Standard Library Specification
 
+> **Historical record** of the 0.4.0 release. Several forms here have since changed (postfix `!`, `ignore_failure`, `Arena`/`Bump`, implicit interpolation, wrapping release builds). Grail 1.0 is described by the [book](../../book/chapters/introduction.md).
+
 This document is the single source of truth for the Grail `0.4.0` release: an irreducible, terse,
 postfix-first systems language with zero legacy syntax debt.
 

@@ -18,7 +18,7 @@ as built") and section 1 describes the runtime before it. Claims are tagged **[V
 | D7 | Channel kinds | **Bounded MPMC and wait-free SPSC ring. No unbounded channel** (hidden allocation, no backpressure). `select` deferred (open question Q2). |
 | D8 | Priority classes | **Three: `frame`, `normal`, `background`**, strict between classes, with a cap on workers that may run `background`. No preemption. |
 | D9 | Blocking foreign calls | **Declare at the `extern`: `extern "C" blocking fn`.** The worker hands its queue to a spare thread for the call (Go's syscall handoff) instead of today's "one new OS thread per offloaded call". Undeclared calls keep the B3 contract. |
-| D10 | `GRAIL_TASKS=thread` mode | **Remove once `thread::spawn` ships.** It is a second semantics with no `Send` check [V runtime.grl:3099-3106]; explicit threads replace its one use. |
+| D10 | `GRAIL_TASKS=thread` mode | **Removed (T00):** the runtime refuses the setting with E6137. **Remove once `thread::spawn` ships.** It is a second semantics with no `Send` check [V runtime.grl:3099-3106]; explicit threads replace its one use. |
 | D11 | Worker count and core reservation | **`sched::start(Config)` before first use; default one worker per CPU**; an engine reserves cores for pinned threads by asking for fewer workers. |
 
 ### Decided by the director, 2026-11-16

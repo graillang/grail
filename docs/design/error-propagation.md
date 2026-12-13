@@ -1,5 +1,7 @@
 # Postfix error propagation
 
+> **Historical record.** Postfix `!` and `unwrap()` have been removed: `expect(reason)` gives the value or fails the task, and `?`, `??` and `expect` select by tag on `T?`, `E!T`, `!T` and task outcomes only. See [Enums and errors](../../book/chapters/enums-and-errors.md).
+
 `value := parse(input)?;` consumes a Result/Option-shaped enum. On Ok/Some, execution continues
 with its payload. On Err/None, the enclosing function returns its matching failure alternative,
 dropping remaining owners by the usual reverse-binding / recursive-field rules. `!` still aborts

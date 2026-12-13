@@ -1,5 +1,7 @@
 # SIMD, memory layout and checked parallel loops
 
+> **Proposal record.** Written as a proposal. Where parts were built, the shipped behaviour is in the [book](../../book/chapters/introduction.md), and the [foundations plan](foundations-plan.md) records each decision's implementation status. The rest is not part of Grail 1.0.
+
 Status: design proposal, nothing implemented. Branch `gaps12-simd-design` from `gaps10-all` 78c8c6e.
 Measured on an AMD Ryzen 9 7900X (24 threads), clang 23.1.4, Linux x86-64. A test gate was running on
 the same machine (load average 20-35), so timings are best-of-5 and good to about +-15%; ratios of

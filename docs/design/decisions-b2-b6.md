@@ -1,5 +1,7 @@
 # Owner decisions: language readiness B1-B7
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Decided 2026-11-10 against `main` at `9caae07`, under the project owner's direction to "do
 everything properly" and to settle the seven open items in
 [language readiness](language-readiness.md) section B. The owner delegated the choices; this page

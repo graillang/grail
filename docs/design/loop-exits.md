@@ -1,5 +1,7 @@
 # Loop exits and scope cleanup
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 `break;` and `continue;` are implemented for counted and while loops, including nested blocks,
 conditionals and consuming enum matches. Both target the **innermost enclosing loop body**. They
 are checked IR operations, not fake function returns, parser-only sentinels or runtime exceptions.

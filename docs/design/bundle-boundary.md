@@ -1,5 +1,7 @@
 # Bundle construction, projection and external dependencies
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. [Eighteen isolated Rust probes](../../research/experiments/bundle07/README.md),
 [raw results/source provenance](../../research/evidence/bundle07-20261030/checks.json).
 This refines the [rooted-value review](rooted-values-review.md); no Grail Bundle is implemented or

@@ -1,5 +1,7 @@
 # Numeric types: recommended next step
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 This is a proposal, not an implemented feature list. Today the only primitive number is checked
 unsigned 64-bit `num`; `true` / `false` are numeric truth literals, not a separate boolean type.
 

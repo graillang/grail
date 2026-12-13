@@ -1,5 +1,7 @@
 # Opaque T, destruction and outstanding work
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. [Cases and runner](../../research/experiments/resources15/README.md),
 [evidence](../../research/evidence/resources15-20261030/),
 [pinned standard-library sources](../../research/experiments/resources15/std-provenance.json).

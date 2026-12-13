@@ -1,5 +1,7 @@
 # Inferred Open Error Unions (`error` + `!T` + `anyerror`)
 
+> **Historical record.** Inferred `!T` remains, but only inside a module: public, package-only and interface signatures declare their error sets (`E!T`, `(E1 | E2)!T`). See [Enums and errors](../../book/chapters/enums-and-errors.md) and the [foundations plan](foundations-plan.md).
+
 ## Goal
 
 Provide Zig-clean error ergonomics (`-> !u64`, `return ParseError { ... };`, `x := f()?;`,

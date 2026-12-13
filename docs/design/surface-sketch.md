@@ -1,5 +1,7 @@
 # Illustrative Grail surface language
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 **Not executable, not a specification, not agreed syntax.** These examples test coherence; they
 are not evidence that the proposed ownership, library, proof or device designs have been implemented.
 Source files use `.grl`. Markdown sketches deliberately avoid adding pretend runnable files.

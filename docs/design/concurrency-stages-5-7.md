@@ -1,5 +1,7 @@
 # Concurrency stages 5, 6 and 7: proposals
 
+> **Proposal record.** Written as a proposal. Where parts were built, the shipped behaviour is in the [book](../../book/chapters/introduction.md), and the [foundations plan](foundations-plan.md) records each decision's implementation status. The rest is not part of Grail 1.0.
+
 Status: proposals for the director, written on `gaps12-sched` after stage 1, the help bound and F1.
 Nothing here is implemented. Claims about today's code are tagged **[V file:line]** (read at the
 commit that adds this file) or **[A]** (assumed). Each stage ends with the decisions it needs.

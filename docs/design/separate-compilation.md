@@ -974,7 +974,7 @@ times move with the page cache, the ratio does not):
 | cold store, cached build | ~0.7-1.5 s - 0 hit, 5 miss |
 | unchanged sources, cached build | ~60-120 ms - 5 hit, 0 miss, `program up to date` - 12-13x |
 | one module's constant edited | 3 hit, 2 miss (`main`, `util`) - the edited module and the module that reads it |
-| one flag changed (`--overflow=wrap`) | 0 hit, 5 miss |
+| one flag changed (`--overflow=wrap` then; any flag in the key behaves the same, the wrap mode itself is now refused) | 0 hit, 5 miss |
 | one interface tampered, no source edited | 4 hit, 1 miss (`main`) - the importer, and nothing else |
 | an object entry corrupted | 1 miss (`helper`), rebuilt, entry repaired, output byte-identical |
 | an image entry corrupted | relinked, entry repaired, output byte-identical |

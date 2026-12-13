@@ -1,5 +1,7 @@
 # Language gaps: the work list from the 2026-11-15 audit
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 Everything here was found by running the compiler, not by reading it. Each entry carries the exact
 program or command that shows the gap, what Rust does instead, and how often a person coming from
 Rust would hit it. Ranked by (frequency x annoyance) / effort, which is the only ranking that has

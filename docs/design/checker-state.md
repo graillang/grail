@@ -1,5 +1,7 @@
 # Path state and the monotonic type ledger
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 The first early-return/propagation checkpoints copied every historical scalar Value and register
 Ty map at every branch. Scalar-only functions therefore showed roughly quadratic checking growth:
 1,000 `if` exits took about 0.4 s; 1,000 `?` sites took about 1.7 s. These were real seed measurements,

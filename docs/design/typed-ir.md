@@ -946,6 +946,9 @@ gap meaning the check-free build is slower than the checked one.
 
 ### `--overflow=wrap` does not measure the overflow check
 
+(A measurement mode of its time: global wrapping has since been removed, and release builds check
+arithmetic too - E6133, S21. The numbers below still describe what the checks cost.)
+
 The variant was asked for and it is honest about one thing: what a program that *declares* its
 arithmetic unchecked pays. It is not a clean isolate of the branch, because the front end also stops
 emitting the flag materialization (`store i1 %f.C`/`%f.Z` and the compare that feeds it) that the

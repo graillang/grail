@@ -1,5 +1,7 @@
 # Dependency state-transformer results
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. A bounded extension of the shared-view research IR, **not a Grail compiler or adopted
 memory model**. [Specification and proof obligation](../../research/experiments/transforms05/SPEC.md),
 [runner](../../research/experiments/transforms05/run_experiment.py),

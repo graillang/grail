@@ -1,5 +1,7 @@
 # Borrow-checker and frontend reference review
 
+> **Historical record.** This note records the compiler, evidence or plans at the time it was written. Its syntax, APIs and status claims are not a description of Grail 1.0: current behaviour is in the [book](../../book/chapters/introduction.md), and the decisions are in the [foundations plan](foundations-plan.md).
+
 2026-10-30. Bounded source review requested during bootstrap work. Neither project becomes a
 Grail dependency. Grail's full v0 goal remains active; the aggregate controls below are Rust source,
 **not implemented Grail aggregate functionality**.

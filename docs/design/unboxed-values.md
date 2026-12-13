@@ -1,5 +1,7 @@
 # Unboxed values
 
+> **Proposal record.** Written as a proposal. Where parts were built, the shipped behaviour is in the [book](../../book/chapters/introduction.md), and the [foundations plan](foundations-plan.md) records each decision's implementation status. The rest is not part of Grail 1.0.
+
 2026-11-16. Design note for stage 3 of `docs/design/compile-speed.md`. Nothing here is implemented.
 Every factual claim is marked **[V]** (verified: read at the cited `file:line` of `78c8c6e`, or
 measured here) or **[A]** (assumed: inferred, not checked). Measurements were taken on a shared
