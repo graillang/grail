@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Release builds tuned for x86-64 under ThinLTO:** the link's code generation now targets the same CPU as `--lto=off` (it targeted none), so release loops unroll and vectorise as clang's do (dot products −37% instructions, fnv −17%, matmul −8%). A boxed enum's inline payload is written straight into its box. [Numbers](docs/design/performance-1.0.md).
+
 - **Unsafe policy:** `[package] unsafe = "forbid"` makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign function declaration and foreign link request in the package's sources and tests a separate error (E6134). Dependencies keep their own policy. Module interfaces record the policy and each unsafe site, which `grail iface dump` and edit receipts show. [Details](docs/packages.md#unsafe-code).
 
 - **Faster release builds:** a byte store whose index is proved carries the same aliasing tags as the accessors, and drop helpers and runtime functions are called with the words they take instead of six. `bench/sieve.grl` now runs as many instructions as its C twin (−18.5%), iterator chains −12%, the hash map −9%. [Numbers](docs/design/performance-1.0.md).

@@ -306,7 +306,8 @@ from /proc/cpuinfo.
 - The driver packs the level into the build flags. The compiler receives `--cpu=x86-64-vN`, which is
   in the cache key. A release build's clang gets `-march=x86-64-vN`.
 - Every lifted function says `"target-cpu"="x86-64-vN"`, because a ThinLTO link's code generation
-  does not see `-march`; without it `llvm.fma` became calls to libm's `fma`/`fmaf`.
+  does not see `-march`; without it `llvm.fma` became calls to libm's `fma`/`fmaf`. At the baseline
+  it says `x86-64`, which `--lto=off` gets from clang (performance-1.0.md).
 - `@if target.features.NAME` answers by target and level: x86-64-v2/v3/v4 per the psABI, `neon` and
   `fma` on AArch64, `d` and `fma` on RV64. An unknown name is an error that lists the known ones.
 - At v3 and above, `mul_add` is `vfmadd231ps`/`pd` natively (VEX-encoded by the internal assembler,

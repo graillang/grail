@@ -6768,7 +6768,10 @@ fn invoke<a, b>(c: &a mut C, name: &b [u8], args: u64[]) -> u64 {
     // argument registers, which keeps whatever they last held alive up to the call (a loop's index
     // in %rsi, carried in a register of its own through the loop). The words passed here are the
     // function's parameters (runtime.grl), so the lifter declares and calls it with exactly these.
-    if (c.backend != 0) && wants_facts(&c) && (name.len() > 3) && (name[0] == 114) && (name[1] == 116) && (name[2] == 95) {
+    // The lifter writes calls of its own to a few of them in the six-word form (failures, sized
+    // loads and stores, a push's slow path), so those keep it.
+    if (c.backend != 0) && wants_facts(&c) && (name.len() > 3) && (name[0] == 114) && (name[1] == 116) && (name[2] == 95)
+        && !same(name, "rt_fail") && !same(name, "rt_abort") && !same(name, "rt_load_sized") && !same(name, "rt_store_sized") && !same(name, "rt_pushwk_slow") {
         llvm::fact_imported_signature(&mut c.facts, copy_bytes(name), args.len() * 4 + 2);
     }
     if same(name, "rt_f32_op") {
@@ -60888,19 +60891,27 @@ fn unique_pools<a, b>(text: &a [u8], path: &b [u8]) -> u8[] {
     to.push(46);
     return replace_all(text, "grail.pool.", to);
 }
-// The lifted IR for an x86-64 CPU level (S4b): every lifted function says `"target-cpu"`, which is
-// what a ThinLTO link's code generation reads (clang's -march does not reach it), so llvm.fma is
-// vfmadd there and not a call to a libm the program does not link.
+// The lifted IR's x86-64 CPU (S4b): every lifted function says `"target-cpu"`, which is what a
+// ThinLTO link's code generation reads (clang's -march does not reach it). With a level, llvm.fma is
+// vfmadd there and not a call to a libm the program does not link. At the baseline it is
+// `x86-64`, what clang compiles a `--lto=off` part for: without it the link's backend tuned for
+// no CPU at all, and its unrolling and scheduling cost models differed (matmul ran 9% more
+// instructions under ThinLTO than without it, fnv 20%).
 fn with_cpu_level<a, b>(c: &a mut C, ir: &b [u8]) -> u8[] {
-    if (c.cpu == 0) || ((c.target != 0) && (c.target != 3)) {
+    if (c.target != 0) && (c.target != 3) {
         return ir.copy();
     }
-    mut attr := copy_bytes("\"probe-stack\"=\"inline-asm\" \"target-cpu\"=\"x86-64-v");
-    decimal(&mut attr, c.cpu + 1);
+    mut cpu := copy_bytes("x86-64");
+    if c.cpu != 0 {
+        push_bytes(&mut cpu, "-v");
+        decimal(&mut cpu, c.cpu + 1);
+    }
+    mut attr := copy_bytes("\"probe-stack\"=\"inline-asm\" \"target-cpu\"=\"");
+    push_bytes(&mut attr, cpu);
     attr.push(34);
     step1 := replace_all(ir, "\"probe-stack\"=\"inline-asm\"", attr);
-    mut nb := copy_bytes("\"no-builtins\" \"target-cpu\"=\"x86-64-v");
-    decimal(&mut nb, c.cpu + 1);
+    mut nb := copy_bytes("\"no-builtins\" \"target-cpu\"=\"");
+    push_bytes(&mut nb, cpu);
     nb.push(34);
     return replace_all(step1, "\"no-builtins\"", nb);
 }

@@ -240,6 +240,46 @@ choose a different, slightly longer schedule for the fully unrolled force loop (
 registers instead of none). It is a heuristic's choice, not lost information, and is left as is.
 The corpus case `proved-byte-stores-and-runtime-calls-in-release` runs the sieve in both backends.
 
+### ThinLTO code generated for x86-64, not for no CPU (release)
+
+A release build with ThinLTO (the default) ran more instructions than the same build with
+`--lto=off`: matmul 2,029 M against 1,862 M, fnv 3,960 M against 3,288 M, nbody 1,037 M against
+959 M. With `--lto=off` each part is compiled by clang for its target's default CPU, `x86-64`; under
+ThinLTO the code is generated in the link, and the lifted functions carried no `"target-cpu"`, so
+the link's backend tuned for no CPU at all, with different unrolling, vectorisation and scheduling
+cost models (matmul's dot loop was not unrolled). The lifted IR now says `"target-cpu"="x86-64"` at
+the baseline, as it already said `x86-64-vN` for a `--cpu` level (`with_cpu_level`).
+
+Tuning for x86-64 turned one copy into a stall: a boxed enum with an inline payload
+(`Tree::Node(Branch { .. })`) was filled by the runtime's `rt_enum_inline`, a byte copy from the
+record just built in the frame, which the x86-64 model now lowers to one 16-byte load of two 8-byte
+stores made a few instructions before, a store-forwarding failure (binary-trees 13% slower in wall
+time at 1% fewer instructions). The lifter now writes `rt_enum_inline` with a constant payload of up
+to 64 bytes itself, as the allocation and word stores: the payload goes from the values it was built
+from straight into the box, and the frame record disappears (`boxed-enum-inline-payloads-in-release`).
+
+| release, ThinLTO | instructions before | after | wall before | after |
+|---|---:|---:|---:|---:|
+| dot_f64 | 1,227 M | 777 M (−37%) | 127.5 ms | 125.1 ms |
+| dot_f32 | 1,225 M | 775 M (−37%) | 122.5 ms | 122.4 ms |
+| fnv | 3,960 M | 3,288 M (−17%) | 516.0 ms | 518.3 ms |
+| matmul | 2,029 M | 1,862 M (−8%) | 192.0 ms | 187.3 ms |
+| bintrees | 3,137 M | 3,025 M (−4%) | 232.8 ms | 226.2 ms |
+| hashmap | 460.0 M | 460.1 M | 88.4 ms | 84.1 ms |
+| iterchain | 3,018 M | 3,284 M (+9%) | 125.5 ms | 116.0 ms (−8%) |
+| json | 1,702 M | 1,726 M (+1.4%) | 155.4 ms | 159.9 ms (+3%) |
+| nbody | 1,037 M | 1,049 M (+1%) | 60.4 ms | 59.8 ms |
+| sieve, sort, dyncall, ecs, xform_f32 | | within ±0.1% | | within ±2% |
+
+Wall times are the best of nine runs on a shared host. The instruction counts move more than the
+times: the x86-64 model unrolls and vectorises loops whose bottleneck is a dependency chain
+(dot, fnv), and trades instructions for fewer stalls elsewhere (iterchain).
+
+Two runtime calls the front end makes are also declared now with the words any call site passes:
+the imported signature facts `invoke` records are merged by their maximum, not the last one seen,
+and the runtime functions the lifter itself calls in six-word form (`rt_fail`, `rt_abort`,
+`rt_load_sized`, `rt_store_sized`, `rt_pushwk_slow`) keep that form.
+
 ### What checked arithmetic costs in release builds (backlog 6)
 
 `--overflow=wrap` no longer exists, so the unchecked baseline is a measurement-only compiler (not
