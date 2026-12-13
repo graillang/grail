@@ -11,7 +11,7 @@ Every rule carries a status:
   `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
   end](#pending-rules) lists every pending rule with its stream and ledger row.
 
-Checked against main `b08f1c98` (2026-12-13). The library (`lib/`), `examples/` and the book are
+Checked against main `21b1d99b` (2026-12-13). The library (`lib/`), `examples/` and the book are
 being moved to this guide module by module.
 
 ## Principles
@@ -168,8 +168,9 @@ reason states the invariant (`"the queue is non-empty after the check above"`), 
 `unwrap()`, which are being removed.
 
 **Pending (outcomes, V02/A6).** A result must be handled on every normal exit: propagated, matched,
-returned or explicitly discarded, including inside a tuple, record or vector. Calling a fallible
-function as a statement (`flush(f);`) becomes an error. Task outcomes follow the same rule, and
+returned or explicitly discarded with `.ignore()`, including inside a tuple, record or vector.
+Calling a fallible function as a statement (`flush(f);`) becomes an error (E6200). Prefer `x?` or
+`x ?? return ...` to testing `is_none()` and then extracting. Task outcomes follow the same rule, and
 waits return `Result<T, WaitError>` with cancellation and timeout distinct from end-of-file.
 
 ## Ownership, borrows and places
@@ -186,9 +187,10 @@ waits return `Result<T, WaitError>` with cancellation and timeout distinct from 
 - **Live.** `x.replace(v)` and `opt.take()` instead of hand-written swaps. Don't call `.drop()` except
   to end a borrow or release a resource early.
 - **Live.** `Copy` is for small plain values without destructors or borrows; everything else moves.
-- **Pending (places, A4/V18).** A projection `a[i].f[j]` is a place: indices are evaluated and
-  checked once, and only the value read is copied. An index expression that modifies the base it
-  indexes is a borrow conflict; bind the old value first.
+- **Live.** A projection `a[i].f[j]` reads through the element: indices are checked once and only
+  the value read is copied, so `data[b].gets[j]` loads one word, not the whole record. An index or
+  slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`):
+  bind the index first. A part of an element that owns storage moves only with `.copy()`.
 - **Pending (outcomes).** Linear types must be consumed on every normal exit. Values are destroyed
   in Rust's order: locals in reverse, fields in declaration order.
 
@@ -269,7 +271,8 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   helper. Pass time and randomness in as values.
 - **Live.** `@no_panic` arithmetic either can't overflow from facts the prover has, or wraps
   explicitly.
-- **Pending (runtime, S13).** Suspension is an inferred effect, and `@no_suspend` is checked.
+- **Live.** Suspension is an inferred effect, and `@no_suspend` is checked through calls and imports.
+  A thread-affine handle must not be live across a possible suspension (E6139).
 - **Pending (checker, S08).** Dropping a callback is charged separately from calling it: a captured
   value whose destructor allocates violates `@no_alloc` even if the closure is never called.
 - **Pending (numbers).** Inside `@deterministic` code, use `canonical_bits()`, not `to_bits()`, to
@@ -288,8 +291,9 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   in a comment.
 - **Live.** Atomic `fetch_add` and `fetch_sub` are checked: they return `Some(previous)`, or `None`
   without storing on overflow. A modular counter says so with `fetch_wrap_add`/`fetch_wrap_sub`.
-- **Pending (runtime, S14).** Cancellation lives in task scopes; drop cancellation-token parameters.
-  Deadlines belong to scopes, and cancellation is answered at waits.
+- **Live.** Cancellation lives in task scopes: a child asks with `task::cancelled()` or
+  `task::check()`; there are no cancellation-token parameters. A cancelled wait ends the task rather
+  than reporting end-of-file or a short write.
 - **Pending (checker, S10).** A shared slice crossing threads needs `Share` elements, not just
   `Send`.
 
@@ -407,6 +411,9 @@ match self {
 - **Live.** Book examples are programs: `bun tools/book.mjs check` builds, runs and compares them.
 - **Live.** `property::property(name, seed, trials, generate, check)` for generated inputs; a
   passing sample is evidence, not proof.
+- **Live.** Concurrent task code is tested on the seeded deterministic scheduler with virtual time
+  (`GRAIL_TEST_SCHED_SEED`; `_STEPS`, `_TRACE` and `_REPLAY` bound, record and replay a schedule),
+  not with sleeps and retries ([testing](testing.md#deterministic-task-schedules)).
 - One behavior per case, named for what it checks (`guard-return-fact-drops-check`).
 
 ## Pending rules
@@ -416,14 +423,13 @@ match self {
 | `expect(reason)` on results; remove postfix `!` and `unwrap()` | outcomes | V01, [errors](design/foundations-plan.md#errors-and-results) |
 | Must-handle results and task outcomes; explicit discard | outcomes | V02/A6, [patterns](design/foundations-plan.md#patterns) |
 | Linear types; declaration-order destruction | outcomes | [destruction](design/foundations-plan.md#destruction-and-resources) |
-| Places: once-evaluated projections, no whole-record copies | places | A4/V18, [values](design/foundations-plan.md#values-places-and-ownership) |
 | Closure captures (`copy`/`move`), non-escaping callbacks, `FnOnce`, explicit boxing | places | P03-P05, [closures](design/foundations-plan.md#closures) |
 | Checked text slices, no integer subscript on text; sealed `Utf8String`; UTF-8 sources | numbers | U01, U02, [text](design/foundations-plan.md#text) |
 | `mul_add`, named reduction trees; `canonical_bits()` in deterministic code | numbers | [numbers](design/foundations-plan.md#numbers) |
 | `unsafe` blocks inside `unsafe fn` | checker | [unsafe](design/foundations-plan.md#unsafe) |
 | Guards don't count toward exhaustiveness | checker | S22 |
 | Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
-| Suspension effect, `@no_suspend`; scope cancellation | runtime | S13, S14, [tasks](design/foundations-plan.md#tasks-and-suspension) |
+| Wait results `Result<T, WaitError>` with cancellation and timeout distinct | runtime | [tasks](design/foundations-plan.md#tasks-and-suspension) |
 | `Bounded<T, N>`; provenance, expose/recover, unaligned and volatile access | memory | [memory model](design/foundations-plan.md#memory-model-for-unsafe-code) |
 | Generated, checked C bindings and contract wrappers | ffi | B01-B09, [C](design/foundations-plan.md#c-and-other-foreign-code) |
 | Implementation ownership by package | modules | [modules](design/foundations-plan.md#modules-and-packages) |
