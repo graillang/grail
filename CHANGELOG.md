@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Fixes:** `for k in 1..v.n` through a reference `v` no longer reports "access has no live reference authority": a name after a range's `..` was read as a field name, so the reference's use there was missed. An index assignment through a reference whose right side is a block or an `if` with blocks (`s.v[i] = if x < 1.0 { x } else { 1.0 }`) no longer reports "reference has no access authority". Field init shorthand inside a closure takes its captures (`|| Scales { hs, vs }`).
+
 - **Binding through references (documented):** `match &x`/`match &mut x` copy plain-value payloads and borrow every other payload with the reference's mode. Pattern binders take no binding keywords.
 
 - **Fix (close):** closing an `fs::File`, a `socket` or `net` handle or a `tls::TlsStream` reports a failed close(2) (for example EBADF) instead of answering success. The runtime's close answers the errno itself, and these modules read it as a negated one. Other host answers go through the new `io::errno_of(answer)`.

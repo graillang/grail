@@ -1646,7 +1646,9 @@ struct C {
     lv_no_replay: u64,
     // Positions of `defer` and `errdefer` in the cached body: a deferred body runs at its scope's
     // exit, out of the token order the analysis follows, so a holder in such a scope stays live.
-    lv_defers: u64[]
+    lv_defers: u64[],
+    // The locals an index assignment's place names, while its right side compiles (pin_place_locals).
+    place_pins: u64[]
 }
 
 fn same<a, b>(x: &a [u8], y: &b [u8]) -> bool {
@@ -8012,13 +8014,7 @@ fn ln_build<a>(c: &a mut C, start: u64, end: u64) {
                 wait_d.push(cur_d);
             }
             if en > st {
-                mut is_use := true;
-                if i != 0 {
-                    prev := c.toks[i - 1].kind;
-                    if (prev == 46) || (prev == 260) {
-                        is_use = false;
-                    }
-                }
+                mut is_use := !member_after(&c, i);
                 if is_use && (i + 1 < tok_len) {
                     next := c.toks[i + 1].kind;
                     if (next == 58) || (next == 260) || (next == 261) {
@@ -8172,11 +8168,8 @@ fn last_name_direct<a, b>(c: &a mut C, name: &b [u8], from: u64, to: u64) -> u64
         }
         if kind == 1 && en - st == name.len() && i != skip && hidden == 0 {
             mut use := 1;
-            if i != 0 {
-                prev := c.toks[i - 1].kind;
-                if (prev == 46) || (prev == 260) {
-                    use = 0;
-                }
+            if member_after(&c, i) {
+                use = 0;
             }
             if i + 1 < c.toks.len() {
                 next := c.toks[i + 1].kind;
@@ -8547,12 +8540,26 @@ fn lv_use<a, b>(c: &a mut C, i: u64, name: &b [u8]) -> bool {
     if (k != 1) || !is_at(&mut c, i, name) {
         return false;
     }
-    if i != 0 {
-        prev := kind_at(&mut c, i - 1);
-        if (prev == 46) || (prev == 260) { return false; }
+    if member_after(&c, i) {
+        return false;
     }
     next := kind_at(&mut c, i + 1);
     return (next != 58) && (next != 260) && (next != 261);
+}
+// Whether the name at token `i` is a field or a path segment (`p.x`, `m::x`), not a use of a
+// binding. The second dot of a range is not a field access: `x` in `1..x` is a use.
+fn member_after<a>(c: &a C, i: u64) -> bool {
+    if i == 0 {
+        return false;
+    }
+    prev := c.toks[i - 1].kind;
+    if prev == 260 {
+        return true;
+    }
+    if prev != 46 {
+        return false;
+    }
+    return (i < 2) || (c.toks[i - 2].kind != 46);
 }
 // The tokens from `i` to the end of the statement (`;` or the enclosing `}` at depth 0) mention
 // `name`, and where that end is (in `c.lv_stop`).
@@ -8713,6 +8720,30 @@ fn lv_note<a>(c: &a mut C) {
     }
     return;
 }
+// An index assignment compiles its right side before its place (`s.v[i] = if .. { .. }`), so the
+// bindings the place names are used at the store, after the right side's blocks end: textually
+// their last use is behind those blocks, and expiring them there would end the borrow the store
+// writes through. Pins them until the right side is compiled; returns the pins to restore.
+fn pin_place_locals<a>(c: &a mut C, lo: u64, hi: u64) -> u64[] {
+    old := c.place_pins.copy();
+    for j in lo..hi {
+        if kind_at(&mut c, j) == 1 {
+            l := find_local(&mut c, tok_text(&mut c, j));
+            if l != 0 {
+                c.place_pins.push(c.locals[l - 1].id);
+            }
+        }
+    }
+    return old;
+}
+fn pinned_local<a>(c: &a C, slot: u64) -> bool {
+    for i in c.place_pins.len() {
+        if c.place_pins[i] == slot {
+            return true;
+        }
+    }
+    return false;
+}
 fn expire_path_dead<a>(c: &a mut C) {
     c.lv_paths_only = 1;
     expire_locals(&mut c);
@@ -8725,6 +8756,9 @@ fn expire_locals<a>(c: &a mut C) {
     }
     c.lv_unresolved = 0;
     for i in c.locals.len() {
+        if pinned_local(&c, c.locals[i].id) {
+            continue;
+        }
         mut l := &c.locals[i];
         slot := l.id;
         ty := l.ty;
@@ -28053,6 +28087,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         lv_paths_only: 0,
         lv_no_replay: 0,
         lv_defers: u64[],
+        place_pins: u64[],
         par_thr: 1,
         par_thr_ro: 1,
         par_toks_owned: 0,
@@ -44132,20 +44167,25 @@ fn borrow_place_ahead<a>(c: &a mut C) -> bool {
     // A named place remains a place before commas, semicolons and operators too.
     // Only a following call consumes an expression here (e.g. &make_value()).
     if k != 40 {
-        if find_local(&mut c, name) != 0 {
+        if (find_local(&mut c, name) != 0) || closure_captures_name(&c, name) {
             return true;
-        }
-        if c.closure_env != 0 {
-            closure := &c.closures[c.closure_env - 1];
-            for i in closure.captures.len() {
-                captured := &closure.captures[i];
-                if same(captured, name) {
-                    return true;
-                }
-            }
         }
     }
     return (k == 41) || (k == 91);
+}
+// Whether the closure whose body is being compiled captured a binding named `name`.
+fn closure_captures_name<a, b>(c: &a C, name: &b [u8]) -> bool {
+    if c.closure_env == 0 {
+        return false;
+    }
+    closure := &c.closures[c.closure_env - 1];
+    for i in closure.captures.len() {
+        captured := &closure.captures[i];
+        if same(captured, name) {
+            return true;
+        }
+    }
+    return false;
 }
 // `&f(x)`: the temporary is held by a hidden binding until the end of the enclosing
 // block (like `t := f(x); &t`), so the reference may be used after the statement.
@@ -46339,8 +46379,8 @@ fn record_with<a>(c: &a mut C, d: u64, explicit: u64, update_base: Val, update_a
                     release_temporaries(&mut c, field_mark, v.t);
                 }
             } else {
-                local := find_local(&mut c, f);
-                if local == 0 {
+                // A closure's capture is such a variable too (`|| Scales { hs, vs }`).
+                if (find_local(&mut c, f) == 0) && !closure_captures_name(&c, f) {
                     fail(&mut c, "field shorthand needs a variable with the field's name");
                 }
                 c.pos = c.pos - 1;
@@ -71489,8 +71529,10 @@ fn index_assignment<a>(c: &a mut C) {
     c.pos = oppos + 1;
     vstart := c.pos;
     rhs_mark := c.resources.len();
+    pins := pin_place_locals(&mut c, start, oppos);
     mut v := expr_expected(&mut c, 0, target_array);
     vend := c.pos;
+    c.place_pins = pins;
     if c.raw == 0 && !contains_borrow(&mut c, v.ty, 0) {
         // The place lies before the right side in the source, so locals must not expire here (their
         // last use is the place itself); only the right side's own temporaries end.
@@ -85199,6 +85241,7 @@ pub fn main() -> u64 {
         lv_paths_only: 0,
         lv_no_replay: 0,
         lv_defers: u64[],
+        place_pins: u64[],
         exports: u8[][],
         export_hits: u64[],
         specs: Spec[],
