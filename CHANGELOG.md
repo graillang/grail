@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Closures:** A block body that writes a `mut` capture (`|| { n += 1; n }`) gets its result type inferred instead of being refused with "assignment requires mut".
+
 - **Breaking: `fs::File` is linear.** A file must be closed on every path: `close(self) -> Error!()` consumes it, and a `File` left open is a compile error (E6202) instead of a leaked descriptor. `is_open()` and the public `fd`/`path` fields are gone; use `fd()` and `path()`. [Files](book/chapters/standard-library.md)
 
 - **Integer limits and char constants:** `u8::MAX` … `u64::MAX`, `i8::MIN` … `i64::MAX` and `T::BITS` name every width's limits, including in constant expressions. `const C: char = '\u{FFFD}';` is accepted.
