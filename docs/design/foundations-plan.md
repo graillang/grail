@@ -94,8 +94,13 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 
 - Integer arithmetic and narrowing casts are checked in every build profile, including release
   and SIMD. Wrapping is always explicit (`wrap_add`, `wrap_u8` and so on), including for atomics.
-- Floating point is strict IEEE binary32/64. Arithmetic produces canonical NaNs; moving bits
-  (copies, arrays, SIMD lanes) preserves them exactly.
+- Floating point is strict IEEE binary32/64. Moving bits (copies, arrays, SIMD lanes) preserves
+  them exactly. Arithmetic NaN results are always quiet, but their payload is unspecified, as in
+  Rust and WebAssembly. **Owner decision during implementation:** canonicalizing every operation
+  cost four extra SIMD instructions per operation and stopped hot loops inlining, so determinism
+  is enforced where bits are observed instead: inside `@deterministic` code, `to_bits`, hashing
+  and serialization of floats use the canonical NaN form (`canonical_bits()`), and the checker
+  rejects raw `to_bits` there.
 - No fast-math switch. Fused multiply-add is an explicit `mul_add`. Parallel and SIMD reductions
   name their tree shape, so results are reproducible. A checked fixed-tree dot product ran 6.2×
   faster than the serial loop and within noise of Clang's fast-math build.
