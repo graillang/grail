@@ -69,6 +69,8 @@ struct Ty {
     // captures are different types, and a capability check has to reach the captures.
     env: u64
 }
+// `Decl.transfer` of a `@thread_affine` struct or enum: never transferable, and thread-affine.
+const THREAD_AFFINE: u64 = 2;
 struct Decl {
     module: u8[],
     name: u8[],
@@ -84,7 +86,8 @@ struct Decl {
     // The audited foreign-resource contract of a `handle` (docs/ffi.md): may a value cross to
     // another thread (`transfer`), and may it be used concurrently (`share`)? Both default to 0, so
     // a handle nothing has been declared about is thread-affine - the safe answer for a foreign
-    // resource we have not audited. Ignored for every non-handle declaration.
+    // resource we have not audited. For a struct or an enum: 1 for an audited `unsafe struct ...:
+    // transferable`, THREAD_AFFINE (2) for `@thread_affine`, 0 for what its fields are.
     transfer: u64,
     share: u64,
     // 1 for `extern record`: fields use C layout (natural alignment, padding).
@@ -1248,7 +1251,6 @@ struct C {
     // of the first denied leaf and the field path that reached it. `capability_begin` resets both,
     // so a rejection names the offending field instead of repeating the whole type.
     cap_denial: u64,
-    cap_resume: u64,
     cap_segs: u8[][],
     // Checked module interfaces (B1 stage 2, docs/design/separate-compilation.md). `iface_dir` is
     // the directory interfaces are read from, `iface_emit` the one they are written to, and
@@ -1607,6 +1609,8 @@ struct C {
     // `@c` / `@move` before the next declaration (grail-0.4.0-spec.md, 1.5): 1 each while pending.
     layout_c_pending: u64,
     move_pending: u64,
+    // `@thread_affine` before a struct or enum: its values are bound to the thread that made them.
+    affine_pending: u64,
     // `@non_exhaustive` before a public enum: clients outside its package need a `_` arm.
     open_pending: u64,
     // 1 once every declaration and implementation is registered (the bodies pass): from then on a
@@ -15820,6 +15824,10 @@ const CLOSURE_UNBUILT: u64 = 16;
 const CLOSURE_ONCE: u64 = 2048;
 // `^Fn(..) -> R`: an erased closure that owns its environment in a box of its own.
 const CLOSURE_BOXED: u64 = 4096;
+// `Fn<thread_affine>(..)` / `dyn<thread_affine> I`: the value behind the erased type may be bound to
+// its thread (thread_affine), so it is checked across suspension like a handle. Without it an erased
+// callable or `dyn` is not affine, and erasing an affine value into one is refused (E6140).
+const CLOSURE_AFFINE: u64 = 8192;
 // The bits that say how a closure may be called (Fn, FnMut, FnOnce).
 const CLOSURE_CALL: u64 = 2049;
 const CLOSURE_BOUNDS: u64 = 14;
@@ -15919,6 +15927,9 @@ fn closure_bound_bit<a>(name: &a [u8]) -> u64 {
     if same(name, "Owned") {
         return CLOSURE_OWNED;
     }
+    if same(name, "thread_affine") {
+        return CLOSURE_AFFINE;
+    }
     return 0;
 }
 fn closure_bounds_text<a>(out: &a mut u8[], mode: u64) {
@@ -15935,6 +15946,9 @@ fn closure_bounds_text_named<a, b>(out: &a mut u8[], mode: u64, region: &b [u8])
     }
     if (mode & CLOSURE_OWNED) != 0 {
         words.push(copy_bytes("Owned"));
+    }
+    if (mode & CLOSURE_AFFINE) != 0 {
+        words.push(copy_bytes("thread_affine"));
     }
     if (mode & CALL_BOUNDS) != 0 {
         names := cleanup_bound_names();
@@ -16057,7 +16071,7 @@ fn closure_bounds_list<a, b>(c: &a mut C, fnmut: bool, regions: &b mut u64[]) ->
                 expect(&mut c, ",");
                 continue;
             }
-            fail(&mut c, "a closure type's bounds are `Send`, `Share`, `Owned` and one lifetime: write `Fn<Send>(..)`");
+            fail(&mut c, "a closure type's bounds are `Send`, `Share`, `Owned`, `thread_affine` and one lifetime: write `Fn<Send>(..)`");
         }
         if (bits & bit) != 0 {
             fail(&mut c, "duplicate closure bound");
@@ -16076,6 +16090,9 @@ fn closure_bounds_list<a, b>(c: &a mut C, fnmut: bool, regions: &b mut u64[]) ->
             &mut c,
             "`FnMut<Share>` is not a type: a closure that writes its captures cannot be shared by concurrent callers; use a Mutex, or `Fn<Share>`"
         );
+    }
+    if ((bits & CLOSURE_AFFINE) != 0) && ((bits & (CLOSURE_SEND + CLOSURE_SHARE)) != 0) {
+        fail(&mut c, "`thread_affine` and `Send` or `Share` cannot both bound a type: a value bound to its thread never moves to another");
     }
     return bits;
 }
@@ -16180,6 +16197,11 @@ fn closure_as<a>(c: &a mut C, actual: u64, expected: u64) -> u64 {
 // mismatch. A bound that is not met is reported here, by name, because "type mismatch" would hide
 // the capture that is the reason.
 fn closure_converts<a>(c: &a mut C, actual: u64, expected: u64) -> u64 {
+    return closure_conversion(&mut c, actual, expected, true);
+}
+// `erasing` is false where a closure is only checked against a generic parameter's callable bound:
+// the parameter is bound to the closure's own type, so nothing is erased and its affinity stays.
+fn closure_conversion<a>(c: &a mut C, actual: u64, expected: u64, erasing: bool) -> u64 {
     if (ty_kind(&mut c, actual) != 20) || (ty_kind(&mut c, expected) != 20) {
         return 0;
     }
@@ -16214,10 +16236,38 @@ fn closure_converts<a>(c: &a mut C, actual: u64, expected: u64) -> u64 {
     }
     want := em & CLOSURE_BOUNDS;
     if closure_bounds_hold(&mut c, actual, want) {
+        if erasing && ((em & CLOSURE_AFFINE) == 0) && (ty_env(&mut c, expected) == 0)
+            && ((am & CLOSURE_UNBUILT) == 0) && is_thread_affine(&mut c, actual) {
+            affine_erasure_fail(&mut c, actual, "Fn<thread_affine>(..)");
+        }
         return 1;
     }
     closure_bound_fail(&mut c, actual, want);
     return 0;
+}
+// A closure whose captures are bound to their thread, held as a callable type that does not say
+// `thread_affine` (E6140): the erased type would hide it from the suspension check.
+fn affine_erasure_check<a>(c: &a mut C, actual: u64, expected: u64) {
+    want := base_type(&mut c, expected);
+    // A `Send` or `Share` bound refuses the capture by name already (an affine value is neither).
+    if (ty_kind(&mut c, want) == 20) && (ty_env(&mut c, want) == 0)
+        && ((ty_mode(&mut c, want) & (CLOSURE_AFFINE + CLOSURE_SEND + CLOSURE_SHARE)) == 0)
+        && ((ty_mode(&mut c, actual) & CLOSURE_UNBUILT) == 0) && is_thread_affine(&mut c, actual) {
+        affine_erasure_fail(&mut c, actual, "Fn<thread_affine>(..)");
+    }
+    return;
+}
+// A thread-affine value erased into a callable or `dyn` type that does not say `thread_affine`:
+// the erased type would hide it from the suspension check (E6140).
+fn affine_erasure_fail<a, b>(c: &a mut C, actual: u64, spelling: &b [u8]) {
+    mut help := copy_bytes("`");
+    push_bytes(&mut help, source_type_name(&mut c, actual));
+    push_bytes(&mut help, "` holds a value bound to its thread; write `");
+    push_bytes(&mut help, spelling);
+    push_bytes(&mut help, "` where the erased type is written, so a wait cannot carry it to another thread unseen, or keep the value out of it");
+    diag_help(&mut c, help);
+    fail(&mut c, "thread-affine value cannot be erased into a type that does not say `thread_affine`");
+    return;
 }
 // The help for a closure whose borrowed captures cannot go where it is going: the capture list that
 // gives it the values instead (`[move bytes, copy at]`). Closure `index` + 1, or 0 for none.
@@ -16811,11 +16861,6 @@ fn transfer_capability<a, b>(
     // An audited foreign handle. Nothing declared means neither: a handle is thread-affine until its
     // own declaration says otherwise, and that default is the whole point of the audit.
     if k == 23 {
-        // A private Ctx token is proof of running on a dedicated thread, where
-        // a wait cannot migrate. It still cannot cross a spawn boundary.
-        if (c.cap_resume != 0) && same(c.decls[arg].module, "thread") && same(c.decls[arg].name, "CtxToken") {
-            return true;
-        }
         tr := c.decls[arg].transfer;
         sh := c.decls[arg].share;
         if shared != 0 {
@@ -16902,6 +16947,11 @@ fn transfer_capability<a, b>(
         }
     }
     if k == 8 {
+        // `@thread_affine`: bound to the thread that made it, so it neither moves nor is shared.
+        if c.decls[arg].transfer == THREAD_AFFINE {
+            trail.pop() ?? panic("trail is not empty");
+            return deny(&mut c, 15);
+        }
         // An audited `unsafe struct ... : transferable, shareable` states the contract itself, and
         // the walk below would only deny it again for the pointer that made it unsafe. Every type
         // argument must still classify, as Rust requires of `unsafe impl<T: Send + Sync>`.
@@ -17000,6 +17050,7 @@ fn transfer_capability<a, b>(
 //  12 a closure type from a signature that does not state the bound
 //  13 an FnMut closure, which cannot be shared
 //  14 an interface object whose dyn type states no Send / Share bound
+//  15 a type declared `@thread_affine` (thread-affine)
 //  100 + n: n, reached through the elements of a shared slice moved to another thread
 const SLICE_DENIAL: u64 = 100;
 fn deny<a>(c: &a mut C, code: u64) -> u64 {
@@ -17026,7 +17077,7 @@ fn dotted_path<a, b>(c: &a mut C, out: &b mut u8[]) {
 // Whether the denial text is an adjective that needs a subject (`file is thread-affine`) or a
 // clause that already has one (`a mutable slice or view cannot be shared`).
 fn cap_denial_adjective(code: u64) -> u64 {
-    return ((code % SLICE_DENIAL == 1) || (code % SLICE_DENIAL == 2)).u64();
+    return ((code % SLICE_DENIAL == 1) || (code % SLICE_DENIAL == 2) || (code % SLICE_DENIAL == 15)).u64();
 }
 fn cap_denial_text<a, b>(c: &a mut C, out: &b mut u8[]) {
     if SLICE_DENIAL <= c.cap_denial {
@@ -17072,6 +17123,8 @@ fn cap_denial_text<a, b>(c: &a mut C, out: &b mut u8[]) {
                                             dput(&mut out, "an FnMut closure, which cannot be shared");
                                         } else if code == 14 {
                                             dput(&mut out, "an interface object whose type does not say what the value behind it may do (write `dyn<Send> I` or `dyn<Share> I`)");
+                                        } else if code == 15 {
+                                            dput(&mut out, "thread-affine (declared `@thread_affine`)");
                                         } else {
                                             dput(&mut out, "a type that nests too deeply to classify");
                                         }
@@ -18237,8 +18290,8 @@ fn require_interfaces<a, b, d>(c: &a mut C, arguments: &b u64[], sets: &d u64[][
                     c.diag_primary = msg;
                     fail(&mut c, "callback result may escape a fresh input borrow");
                 }
-                if (same_type(&mut c, given, bound) == 0) && (closure_converts(&mut c, given, bound) == 0)
-                    && (same_type(&mut c, given, aliased) == 0) && (closure_converts(&mut c, given, aliased) == 0) {
+                if (same_type(&mut c, given, bound) == 0) && (closure_conversion(&mut c, given, bound, false) == 0)
+                    && (same_type(&mut c, given, aliased) == 0) && (closure_conversion(&mut c, given, aliased, false) == 0) {
                     // The precise reasons first, as for an erased closure parameter: the call mode,
                     // then the bounds on what it captured.
                     if (ty_kind(&mut c, given) == 20) && (ty_kind(&mut c, bound) == 20) && (ty_env(&mut c, given) != 0) {
@@ -18707,6 +18760,10 @@ fn dyn_box<a>(c: &a mut C, v: Val, expected: u64) -> Val {
     }
     // The bounds the dyn type states are met by the concrete type, checked here where it is known.
     dyn_bits := ty_mode(&mut c, expected);
+    // A `Send` or `Share` bound refuses an affine value by name below.
+    if ((dyn_bits & (CLOSURE_AFFINE + CLOSURE_SEND + CLOSURE_SHARE)) == 0) && is_thread_affine(&mut c, concrete) {
+        affine_erasure_fail(&mut c, concrete, "dyn<thread_affine> I");
+    }
     if (dyn_bits & CLOSURE_SEND) != 0 {
         require_capability_named(&mut c, concrete, 0, "value boxed as `dyn<Send>`");
     }
@@ -18763,11 +18820,17 @@ fn dyn_converts<a>(c: &a mut C, actual: u64, expected: u64) -> u64 {
     }
     have := ty_mode(&mut c, actual);
     want := ty_mode(&mut c, expected);
-    if (want & have) != want {
+    // `thread_affine` says what the value may be, not what it must: a plain `dyn I` fits a
+    // `dyn<thread_affine> I`, and the reverse would hide a value bound to its thread.
+    needed := want & (18446744073709551615 - CLOSURE_AFFINE);
+    if (needed & have) != needed {
         return 0;
     }
     if (type_regions(&mut c, actual).len() != 0) && (type_regions(&mut c, expected).len() == 0) {
         return 0;
+    }
+    if ((have & CLOSURE_AFFINE) != 0) && ((want & CLOSURE_AFFINE) == 0) {
+        affine_erasure_fail(&mut c, actual, "dyn<thread_affine> I");
     }
     plain := intern_args(&mut c, 33, ty_arg(&mut c, actual), want, type_regions(&mut c, expected), type_args(&mut c, actual));
     return same_type(&mut c, plain, expected);
@@ -20329,6 +20392,9 @@ fn require_store_type<a>(c: &a mut C, actual: u64, expected: u64, raw_write: boo
             );
         }
         fail(&mut c, "a handle has no value in this context; pass it back to C or compare it with another handle");
+    }
+    if (ty_kind(&mut c, actual) == 20) && (ty_kind(&mut c, want) == 20) {
+        affine_erasure_check(&mut c, actual, want);
     }
     if same_type(&mut c, actual, want) == 0 {
         // A closure value used as a closure type that says less (or, for a closure expression, as
@@ -23133,6 +23199,9 @@ fn distinct_declaration<a>(c: &a mut C, pass: u64) {
     declared := position_text(&mut c, at_name);
     module := module_copy(&mut c);
     is_move := c.move_pending.replace(0);
+    if c.affine_pending.replace(0) != 0 {
+        fail(&mut c, "`@thread_affine` applies to a struct or an enum");
+    }
     expect(&mut c, "=");
     if pass == 1 {
         refuse_duplicate_type(&mut c, "distinct type", module, name, at_name);
@@ -23328,6 +23397,9 @@ fn handle_declaration<a>(c: &a mut C, pass: u64) {
             more = eat(&mut c, ",").u64();
         }
     }
+    if c.affine_pending.replace(0) != 0 {
+        fail(&mut c, "a handle is thread-affine unless it is declared `transferable`: `@thread_affine` is written on a struct or an enum");
+    }
     if (share != 0) && (transfer == 0) {
         fail(
             &mut c,
@@ -23490,7 +23562,7 @@ fn decl<a>(c: &a mut C, pass: u64) {
                 } else {
                     fail(
                         &mut c,
-                        "a struct is classified `transferable` or `transferable, shareable`; a struct with no classification stays thread-affine"
+                        "a struct is classified `transferable` or `transferable, shareable`; a struct with no classification is what its fields are"
                     );
                 }
             }
@@ -23503,6 +23575,16 @@ fn decl<a>(c: &a mut C, pass: u64) {
             &mut c,
             "`shareable` implies `transferable`: a value that may be used on another thread may also be moved to it"
         );
+    }
+    // `@thread_affine`: never transferable, and checked across suspension (thread_affine).
+    if c.affine_pending.replace(0) != 0 {
+        if transfer != 0 {
+            fail(&mut c, "a `@thread_affine` type is never transferable: drop the classification or the attribute");
+        }
+        if is_error != 0 {
+            fail(&mut c, "`@thread_affine` applies to a struct or an enum");
+        }
+        transfer = THREAD_AFFINE;
     }
     c.parsing_input = 0;
     c.output_region = 0;
@@ -27885,7 +27967,6 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         use_from: vec_borrow(&s.use_from),
         use_to: vec_borrow(&s.use_to),
         cap_denial: s.cap_denial,
-        cap_resume: 0,
         cap_segs: u8[][],
         iface_dir: vec_borrow(&s.iface_dir),
         iface_use: vec_borrow(&s.iface_use),
@@ -28102,6 +28183,7 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         derive_pending: s.derive_pending,
         layout_c_pending: s.layout_c_pending,
         move_pending: s.move_pending,
+        affine_pending: s.affine_pending,
         open_pending: s.open_pending,
         impls_known: s.impls_known,
         dr_pos: s.dr_pos,
@@ -37684,8 +37766,9 @@ fn dr_name(bit: u64) -> string {
     }
     return "Debug";
 }
-// `@c` (C layout: what `extern "C" record` declares) and `@move` (never implicitly Copy) before a
-// `struct` or `enum` (grail-0.4.0-spec.md, 1.5). 1 when one was consumed.
+// `@c` (C layout: what `extern "C" record` declares), `@move` (never implicitly Copy) and
+// `@thread_affine` (bound to the thread that made it) before a `struct` or `enum`
+// (grail-0.4.0-spec.md, 1.5). 1 when one was consumed.
 fn layout_attr_form<a>(c: &a mut C) -> u64 {
     next := c.pos + 1;
     if (kind_at(&mut c, next) != 1) || (kind_at(&mut c, next + 1) == 40) {
@@ -37707,6 +37790,11 @@ fn layout_attr_form<a>(c: &a mut C) -> u64 {
             fail(&mut c, "`@non_exhaustive` is written once");
         }
         c.open_pending = 1;
+    } else if same(word, "thread_affine") {
+        if c.affine_pending != 0 {
+            fail(&mut c, "`@thread_affine` is written once");
+        }
+        c.affine_pending = 1;
     } else {
         return 0;
     }
@@ -39258,7 +39346,107 @@ fn fx_is_fail_name<a>(sym: &a [u8]) -> bool {
 // two callers of the same function can have different live sets. A type's
 // classification is stable within this compiler, unlike a local's last use.
 const FX_AFFINE_LIVE: u64 = 1024;
+// THREAD AFFINITY (book: concurrency, "Thread affinity"): a value bound to the OS thread that made
+// it. It is a capability of its own, apart from `Send`, and these are the values that have it: a
+// foreign handle no declaration makes `transferable`; a struct or enum declared `@thread_affine`;
+// and whatever holds one - a field, an element, a referent, a closure's capture, a type argument
+// (`Rc<Window>`: its pointer is not followed, its argument is). An erased callable or a `dyn` value
+// is affine only when its type says `thread_affine`; erasing an affine value into one that does not
+// is refused (E6140), so the erased type never hides one. Raw and C pointers are not followed: what
+// they point to is the unsafe code's obligation, and a safe wrapper of thread-bound C state says
+// `@thread_affine`. `rc::Rc` is not affine: it is not `Send`, so its clones stay in one task and
+// move with it. The thread context (`thread::Ctx`) is not either: only a dedicated thread holds
+// one, and a wait there never moves the thread - it is still never `Send`.
+fn thread_affine<a, b>(c: &a mut C, ty: u64, trail: &b mut u64[], depth: u64) -> bool {
+    if (64 < depth) || (ty >= c.types.len()) {
+        return false;
+    }
+    k := ty_kind(&mut c, ty);
+    arg := ty_arg(&mut c, ty);
+    if k == 23 {
+        if same(c.decls[arg].module, "thread") && same(c.decls[arg].name, "CtxToken") {
+            return false;
+        }
+        return c.decls[arg].transfer == 0;
+    }
+    if k == 33 {
+        return (ty_mode(&mut c, ty) & CLOSURE_AFFINE) != 0;
+    }
+    // A view of bytes has no element type (arg 0); every other container holds its argument.
+    if (k == 6) || (k == 7) || (k == 10) || (k == 13) || (k == 27) || (k == 28) || (k == 32) || (k == 35)
+        || (k == 38) || (k == 39) {
+        return thread_affine(&mut c, arg, &mut trail, depth + 1);
+    }
+    if (k != 8) && (k != 20) {
+        return false;
+    }
+    for i in trail.len() {
+        if trail[i] == ty {
+            return false;
+        }
+    }
+    trail.push(ty);
+    mut affine := false;
+    if k == 8 {
+        if c.decls[arg].transfer == THREAD_AFFINE {
+            affine = true;
+        }
+        args := type_args(&mut c, ty);
+        for i in args.len() {
+            if !affine && thread_affine(&mut c, args[i], &mut trail, depth + 1) {
+                affine = true;
+            }
+        }
+        // An audited `unsafe struct ...: transferable` states that its values may move: its fields
+        // are what made it unsafe, and only its type arguments still count.
+        if !affine && (c.decls[arg].transfer == 0) {
+            count := c.decls[arg].count;
+            for i in count {
+                if !affine && thread_affine(&mut c, field_type(&mut c, ty, i), &mut trail, depth + 1) {
+                    affine = true;
+                }
+            }
+        }
+    } else {
+        mode := ty_mode(&mut c, ty);
+        env := ty_env(&mut c, ty);
+        if (mode & CLOSURE_AFFINE) != 0 {
+            affine = true;
+        } else if (env != 0) && ((mode & CLOSURE_UNBUILT) == 0) {
+            d := ty_arg(&mut c, env);
+            count := c.decls[d].count;
+            for i in count {
+                if !affine && thread_affine(&mut c, field_type(&mut c, env, i), &mut trail, depth + 1) {
+                    affine = true;
+                }
+            }
+        }
+    }
+    trail.pop() ?? panic("trail is not empty");
+    return affine;
+}
+fn is_thread_affine<a>(c: &a mut C, ty: u64) -> bool {
+    mut trail := u64[];
+    return thread_affine(&mut c, ty, &mut trail, 0);
+}
+// The thread's context, or a reference to it: only a dedicated thread holds one (it is never `Send`),
+// so a body that has one runs on a thread that a wait never moves.
+fn proves_thread<a>(c: &a mut C, ty: u64) -> bool {
+    mut t := ty;
+    while ty_kind(&mut c, t) == 7 {
+        t = ty_arg(&mut c, t);
+    }
+    if ty_kind(&mut c, t) != 8 {
+        return false;
+    }
+    d := ty_arg(&mut c, t);
+    return same(c.decls[d].module, "thread") && same(c.decls[d].name, "Ctx");
+}
+// Whether a thread-affine value is live at this call. fx_pin_types caches, per type: 1 neither,
+// 2 thread-affine, 3 the thread's context. A body that holds the context runs on a dedicated thread,
+// where a suspension cannot move what it holds, so nothing in it is live across one.
 fn fx_affine_live<a>(c: &a mut C) -> bool {
+    mut live := false;
     for i in c.locals.len() {
         ty := c.locals[i].ty;
         if (ty < 5) || (ty >= c.types.len()) {
@@ -39268,17 +39456,16 @@ fn fx_affine_live<a>(c: &a mut C) -> bool {
             while c.fx_pin_types.len() <= ty {
                 c.fx_pin_types.push(0);
             }
-            capability_begin(&mut c);
-            mut trail := u64[];
-            c.cap_resume = 1;
-            transferable := transfer_capability(&mut c, ty, 0, &mut trail, 0);
-            c.cap_resume = 0;
-            c.fx_pin_types[ty] = 1;
-            if (transferable == 0) && ((c.cap_denial == 1) || (c.cap_denial == 2)) {
-                c.fx_pin_types[ty] = 2;
+            if proves_thread(&mut c, ty) {
+                c.fx_pin_types[ty] = 3;
+            } else {
+                c.fx_pin_types[ty] = 1 + is_thread_affine(&mut c, ty).u64();
             }
         }
-        if c.fx_pin_types[ty] != 2 {
+        if c.fx_pin_types[ty] == 3 {
+            return false;
+        }
+        if live || (c.fx_pin_types[ty] != 2) {
             continue;
         }
         drop := needs_drop(&mut c, ty);
@@ -39289,10 +39476,10 @@ fn fx_affine_live<a>(c: &a mut C) -> bool {
         slot := c.locals[i].id;
         place := place_of(&mut c, slot);
         if (place == 0) || (ownership::status(&c.check, place) != 2) {
-            return true;
+            live = true;
         }
     }
-    return false;
+    return live;
 }
 // One edge of the body being emitted. `name` empty is a call nothing names - an indirect one in user
 // code - and the solver assumes it allocates and fails. `proved` marks a call that entered the
@@ -41316,6 +41503,9 @@ fn toplevel_item<a>(c: &a mut C, pass: u64) {
         if c.move_pending != 0 {
             fail(&mut c, "`@move` applies to a struct or an enum");
         }
+        if c.affine_pending != 0 {
+            fail(&mut c, "`@thread_affine` applies to a struct or an enum");
+        }
         if c.open_pending != 0 {
             fail(&mut c, "`@non_exhaustive` applies to a public enum");
         }
@@ -41360,6 +41550,9 @@ fn declaration_item<a>(c: &a mut C, pass: u64, public: u64) {
                             c.layout_c_pending = 0;
                             if c.move_pending != 0 {
                                 fail(&mut c, "a `@c struct` is plain C data: it takes no `@move`");
+                            }
+                            if c.affine_pending != 0 {
+                                fail(&mut c, "a `@c struct` is plain C data: it takes no `@thread_affine`; wrap it in a struct that does");
                             }
                             ffi_record(&mut c, pass);
                         } else if is(&mut c, "struct") || is(&mut c, "enum") || is(&mut c, "error") {
@@ -55570,6 +55763,7 @@ fn adopt_value<a>(c: &a mut C, initial: Val, start: u64, end: u64, expected: u64
             return closure_as_function(&mut c, v, expected);
         }
         if (ty_kind(&mut c, v.ty) == 20) && (ty_kind(&mut c, expected) == 20) {
+            affine_erasure_check(&mut c, v.ty, expected);
             erased := closure_erase(&mut c, val(v.t, v.ty), expected);
             if erased.ty != NO_TYPE {
                 return erased;
@@ -55611,6 +55805,9 @@ fn adopt_value<a>(c: &a mut C, initial: Val, start: u64, end: u64, expected: u64
             // address is the erased reference. The frame outlives the borrow.
             inner := ty_arg(&mut c, v.ty);
             want := ty_arg(&mut c, expected);
+            if (ty_kind(&mut c, inner) == 20) && (ty_kind(&mut c, want) == 20) {
+                affine_erasure_check(&mut c, inner, want);
+            }
             if (ty_kind(&mut c, base_type(&mut c, want)) == 20) && (closure_record(&mut c, want) == want)
                 && (closure_record(&mut c, inner) != inner) && direct(&mut c, inner) {
                 word := fresh(&mut c);
@@ -85334,6 +85531,7 @@ pub fn main() -> u64 {
         derive_pending: 0,
         layout_c_pending: 0,
         move_pending: 0,
+        affine_pending: 0,
         open_pending: 0,
         impls_known: 0,
         dr_pos: 0,
@@ -85697,7 +85895,6 @@ pub fn main() -> u64 {
         use_from: u8[][],
         use_to: u8[][],
         cap_denial: 0,
-        cap_resume: 0,
         cap_segs: u8[][],
         iface_dir: u8[],
         iface_use: u8[],

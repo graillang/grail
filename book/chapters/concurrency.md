@@ -225,13 +225,34 @@ directly; a detached `thread::spawn` or a pool job needs owned captures, listed 
 The library also provides `[K: V]` maps (keyed SipHash, user key types via the `Hash` and
 `Equal` interfaces, imported with `use hash::Hash;` and `use hash::Equal;`) and a sharded `concurrent_map::Map` usable from many threads at once.
 
-A task can continue on a different worker after a wait or yield. The compiler rejects a
-thread-affine handle live across suspension (E6139), including through a call to a helper, inside
-a record, vector or option, and through a generic function. The check covers foreign handles, the
-values that are bound to one OS thread. Other values that are not `Send` - an `rc::Rc`, a raw
-pointer, a `dyn` or closure value whose type states no `Send` - are not checked across a
-suspension: none of them can reach a value another task or thread holds, so they move with their
-task, but a raw pointer to thread-bound C state is yours to keep off a suspension.
+A task can continue on a different worker after a wait or yield, so a value bound to its OS thread
+must not be live across one. That is **thread affinity**, a capability of its own beside `Send`.
+These values are thread-affine:
+
+- a foreign handle that no declaration makes `transferable` (`handle Window;`);
+- a struct or enum declared `@thread_affine` - the way a safe wrapper of thread-bound C state (a
+  GL context, a window, an audio device) says so;
+- anything that holds one: a field, an element, a referent, a closure's capture, a type argument
+  (an `Rc<Window>`).
+
+The compiler rejects an affine value live across a possible suspension (E6139), including through a
+call to a helper, inside a record, vector or option, and through a generic function. An affine
+value is never `Send`, so it cannot reach another thread either. Code on a dedicated thread holds
+that thread's `thread::Ctx`, which no task can have, and a wait there never moves the thread: a
+function that has the `Ctx` (or a reference to it) may keep affine values across its waits. The
+same `Ctx` is what reading a `thread::Local` takes, so thread-local storage is reachable only on
+its own thread, and `with` lends its value for the call.
+
+Some values that are not `Send` are not affine. An `rc::Rc` cannot be sent, so all its clones live
+in one task and move with it when it resumes elsewhere; the hazard is state that belongs to a
+thread, not a task that migrates. Raw and C pointers are not followed: what they point to is the
+unsafe code's obligation, and a safe wrapper of thread-bound state declares `@thread_affine`.
+
+An erased callable or interface object hides what it holds, so it is affine only when its type says
+so: `Fn<thread_affine>(..)`, `dyn<thread_affine> I`. Erasing an affine value into one that does
+not say so is refused (E6140). A call through an erased callable or a `dyn` value is a possible
+suspension unless its bounds say otherwise, so an affine one is called through
+`Fn<thread_affine, no_suspend, drop(no_suspend)>(..)` in task code, or on a dedicated thread.
 `@no_suspend` checks that a function never suspends. `@no_block` alone does not imply this:
 `host::yield_now()` is a suspension without blocking a worker.
 

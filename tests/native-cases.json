@@ -14568,8 +14568,8 @@
   },
   {
     "name": "closure-bounds-p11-fn-field-not-send",
-    "note": "P11: a record with a bare `Fn` field is not Send (was accepted: the field laundered a handle capture into parallel_map)",
-    "source": "// A record with a field typed `Fn()->u64` is \"Send\": the field's type has no environment.\nhandle H;\nfn keep(h: &H, x: u64) -> u64 { return x; }\nstruct Work { run: Fn()->u64 }\nfn go(w: Work, unused: u64) -> u64 { f := &w.run; return f(); }\nfn main() {\n    mut h: H;\n    mut items := Work[];\n    items.push(Work { run: || -> u64 keep(&h, 1) });\n    out := parallel_map(items, 0, go);\n    println(out[0]);\n}\n",
+    "note": "P11: a record with a bare `Fn` field is not Send (was accepted: the field laundered a handle capture into parallel_map). The handle is transferable: an affine capture would be refused earlier, where it is erased into the field (E6140)",
+    "source": "// A record with a field typed `Fn()->u64` is \"Send\": the field's type has no environment.\nhandle H: transferable;\nfn keep(h: &H, x: u64) -> u64 { return x; }\nstruct Work { run: Fn()->u64 }\nfn go(w: Work, unused: u64) -> u64 { f := &w.run; return f(); }\nfn main() {\n    mut h: H;\n    mut items := Work[];\n    items.push(Work { run: || -> u64 keep(&h, 1) });\n    out := parallel_map(items, 0, go);\n    println(out[0]);\n}\n",
     "reject": true,
     "diagnostic": "run is a closure whose type does not say what it captured"
   },
@@ -14697,7 +14697,7 @@
     "note": "the list reads three names",
     "source": "fn each(f: Fn<Sync>(u64) -> ()) { }\nfn main() { }\n",
     "reject": true,
-    "diagnostic": "a closure type's bounds are `Send`, `Share`, `Owned` and one lifetime"
+    "diagnostic": "a closure type's bounds are `Send`, `Share`, `Owned`, `thread_affine` and one lifetime"
   },
   {
     "name": "closure-bounds-container-is-exact",
@@ -26040,5 +26040,69 @@
       "x86_64"
     ],
     "stdout": "9\n"
+  },
+  {
+    "name": "thread-affine-attribute-refused-across-suspension",
+    "note": "Thread affinity: a `@thread_affine` value, a record holding one and an `Rc` of one (its type argument counts) are refused across a suspension in code that may run in a task - three bodies, each reported once.",
+    "source": "use host;\nuse rc;\n// A safe wrapper of thread-bound C state (a GL context, a window, an audio device) says so.\n@thread_affine\nstruct Gl {\n    id: u64\n}\nfn make(id: u64) -> Gl {\n    Gl { id: id }\n}\nfn use_gl(g: &Gl) -> u64 {\n    g.id\n}\nstruct Holder {\n    g: Gl,\n    n: u64\n}\n// A `@thread_affine` value, and anything holding one - a field, a type argument - is refused across\n// a suspension in code that may run in a task: each of the three bodies is reported.\nfn bare() -> u64 {\n    g := make(1);\n    host::yield_now();\n    use_gl(&g)\n}\nfn held() -> u64 {\n    h := Holder { g: make(2), n: 1 };\n    host::yield_now();\n    use_gl(&h.g) + h.n\n}\nfn shared() -> u64 {\n    r := rc::Rc::new(make(3));\n    host::yield_now();\n    use_gl(r.get())\n}\nfn main() {\n    println(bare() + held() + shared());\n}\n",
+    "modules": [
+      "lib/rc.grl",
+      "lib/core.grl"
+    ],
+    "reject": true,
+    "diagnostic": "thread-affine value may be live across suspension",
+    "diagnosticCount": 3
+  },
+  {
+    "name": "thread-affine-attribute-not-transferable",
+    "note": "Thread affinity: a `@thread_affine` value is never `Send`; a thread's closure cannot capture one.",
+    "source": "use thread;\n// A safe wrapper of thread-bound C state (a GL context, a window, an audio device) says so.\n@thread_affine\nstruct Gl {\n    id: u64\n}\nfn make(id: u64) -> Gl {\n    Gl { id: id }\n}\nfn use_gl(g: &Gl) -> u64 {\n    g.id\n}\nfn main() {\n    g := make(1);\n    t := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 { use_gl(&g) }).expect(\"spawned\");\n    println(t.join());\n}\n",
+    "modules": [
+      "lib/thread.grl",
+      "lib/time.grl",
+      "lib/core.grl"
+    ],
+    "reject": true,
+    "diagnostic": "cannot transfer closure capture `g`: g is thread-affine (declared `@thread_affine`)"
+  },
+  {
+    "name": "thread-affine-on-dedicated-thread-and-typed-erasure",
+    "note": "Thread affinity: a body holding the thread's `Ctx` runs on a dedicated thread, so affine values (a `@thread_affine` value, a `dyn<thread_affine>` object) may live across its waits; `Fn<thread_affine, no_suspend, drop(no_suspend)>` holds an affine closure and calls it; a generic callable parameter keeps the closure's own type, so nothing is erased.",
+    "source": "use host;\nuse thread;\n// A safe wrapper of thread-bound C state (a GL context, a window, an audio device) says so.\n@thread_affine\nstruct Gl {\n    id: u64\n}\nfn make(id: u64) -> Gl {\n    Gl { id: id }\n}\nfn use_gl(g: &Gl) -> u64 {\n    g.id\n}\ninterface Id {\n    fn id(&self) -> u64;\n}\nimpl Id for Gl {\n    fn id(&self) -> u64 {\n        self.id\n    }\n}\n// A body that holds the thread's context runs on a dedicated thread, which a wait never moves: an\n// affine value - a `@thread_affine` value, a `dyn<thread_affine>` object - may live across one there.\nfn render(ctx: &thread::Ctx, frames: u64) -> u64 {\n    g := make(40);\n    d: ^dyn<thread_affine> Id = ^make(2);\n    mut total := 0;\n    for i in frames {\n        host::sleep_ms(1);\n        total += use_gl(&g) + d.id();\n    }\n    total\n}\n// An erased callable may hold an affine value when its type says so; neither calling nor dropping\n// it may suspend, or the value would be live across that suspension.\nfn call(f: Fn<thread_affine, no_suspend, drop(no_suspend)>() -> u64) -> u64 {\n    f()\n}\nfn twice<F: Fn() -> u64>(f: F) -> u64 {\n    f() + f()\n}\nfn main() {\n    t := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 render(ctx, 3)).expect(\"spawned\");\n    println(t.join());\n    g := make(5);\n    println(call(|| -> u64 use_gl(&g)));\n    println(twice(|| -> u64 use_gl(&g)));\n}\n",
+    "modules": [
+      "lib/thread.grl",
+      "lib/time.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "126\n5\n10\n"
+  },
+  {
+    "name": "thread-affine-rc-and-raw-pointers-not-tracked",
+    "note": "Thread affinity: `rc::Rc` is not affine (not `Send`, so its clones move with their task) and a raw pointer is not followed; both may live across a suspension.",
+    "source": "use host;\nuse rc;\n// Not thread-affine: an `rc::Rc` is not `Send`, so all its clones live in one task and move with it\n// when it resumes elsewhere; a raw pointer is not followed (what it points to is the unsafe code's\n// obligation; a safe wrapper of thread-bound state is declared `@thread_affine`).\nfn main() {\n    a := rc::Rc::new(5);\n    b := a.clone();\n    host::yield_now();\n    println(a.get().* + b.get().*);\n    mut x := 7;\n    unsafe {\n        p := (&mut x).ptr();\n        host::yield_now();\n        println(p.read());\n    }\n}\n",
+    "modules": [
+      "lib/rc.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "10\n7\n"
+  },
+  {
+    "name": "thread-affine-closure-capture-and-erasure-refused",
+    "note": "Thread affinity: a closure capturing an affine value is affine across a yield (E6139); erasing it into `Fn()`, boxing an affine value as `^dyn I` and narrowing `^dyn<thread_affine> I` to `^dyn I` are refused (E6140).",
+    "source": "use host;\n// A safe wrapper of thread-bound C state (a GL context, a window, an audio device) says so.\n@thread_affine\nstruct Gl {\n    id: u64\n}\nfn make(id: u64) -> Gl {\n    Gl { id: id }\n}\nfn use_gl(g: &Gl) -> u64 {\n    g.id\n}\ninterface Id {\n    fn id(&self) -> u64;\n}\nimpl Id for Gl {\n    fn id(&self) -> u64 {\n        self.id\n    }\n}\nfn call(f: Fn() -> u64) -> u64 {\n    f()\n}\n// A concrete closure is affine when a capture is; an erased callable or `dyn` type is affine only\n// when it says `thread_affine`, so erasing an affine value into one that does not is refused (E6140).\nfn kept() -> u64 {\n    g := make(1);\n    f := [move g] || -> u64 use_gl(&g);\n    host::yield_now();\n    f()\n}\nfn erased() -> u64 {\n    g := make(2);\n    call(|| -> u64 use_gl(&g))\n}\nfn boxed() -> u64 {\n    d: ^dyn Id = ^make(3);\n    d.id()\n}\nfn widened(d: ^dyn<thread_affine> Id) -> u64 {\n    plain: ^dyn Id = d;\n    plain.id()\n}\nfn main() {\n    println(kept() + erased() + boxed() + widened(^make(4)));\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "thread-affine value may be live across suspension",
+      "thread-affine value cannot be erased into a type that does not say `thread_affine`",
+      "write `Fn<thread_affine>(..)`",
+      "write `dyn<thread_affine> I`"
+    ]
+  },
+  {
+    "name": "thread-affine-attribute-is-never-transferable",
+    "note": "Thread affinity: `@thread_affine` and an audited `transferable` classification contradict each other.",
+    "source": "@thread_affine\nunsafe struct Gl: transferable {\n    id: u64\n}\nfn main() {\n}\n",
+    "reject": true,
+    "diagnostic": "a `@thread_affine` type is never transferable"
   }
 ]
