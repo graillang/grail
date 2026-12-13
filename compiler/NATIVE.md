@@ -12,7 +12,7 @@ The Rust seed and unchecked C compiler have been removed, not retained as altern
 
 ## Invocation and entry
 
-Invocation: `native [--target x86_64|aarch64|riscv64|macos-x86_64|macos-aarch64|windows-x86_64] [--overflow=checked|wrap] OUT.s ENTRY.grl [MODULE.grl...]`. All modules are supplied as source files, including `compiler/runtime.grl` and then the target's platform module (`compiler/os-linux.grl` for Linux, `compiler/os-windows.grl` for PE, `compiler/darwin.grl` for Mach-O).
+Invocation: `native [--target x86_64|aarch64|riscv64|macos-x86_64|macos-aarch64|windows-x86_64] [--overflow=checked] OUT.s ENTRY.grl [MODULE.grl...]`. All modules are supplied as source files, including `compiler/runtime.grl` and then the target's platform module (`compiler/os-linux.grl` for Linux, `compiler/os-windows.grl` for PE, `compiler/darwin.grl` for Mach-O).
 One platform module is compiled per target — `compiler/os-linux.grl`, `compiler/os-windows.grl` or
 `compiler/darwin.grl` — each in `unsafe module runtime`, and they define the same ported operations.
 A named `main` in the entry file takes priority and needs no `pub`. Its result defaults to
@@ -73,7 +73,7 @@ numeric harness. This is not the recommended application entry convention.
   cannot call its raw functions or intrinsics. Raw native syscall numbers are architecture-specific;
   portable runtime code calls `rt_syscall` instead. This trusted boundary is not a memory-safety proof.
 - Runtime allocation guards, checked size arithmetic, bounds checks and UTF-8 validation remain
-  enabled under user `--overflow=wrap` mode. Large allocation unmapping is verified with mincore.
+  enabled in every profile. Large allocation unmapping is verified with mincore.
 - `macos-x86_64` and `macos-aarch64` emit Mach-O objects and executables: underscored C symbols,
   `.build_version macos, 11, 0`, `__TEXT,__const` literals, `__DATA,__bss` state, `@PAGE`/`@PAGEOFF`
   addressing and a `_main` entry that takes `argc`/`argv`/`envp` in the Apple C argument registers
@@ -209,8 +209,7 @@ byte-offset views and slices); `T[]` stores eight-byte words. Allocations from f
 memory are not re-zeroed, and blocks of at least 512 KiB grow in place with `mremap`.
 
 Failed assertions and guards abort without unwinding.
-`--overflow=wrap` opts user arithmetic into modulo 2⁶⁴, including powers and compound assignments;
-checked runtime arithmetic, bounds, UTF-8 and ownership checks remain enabled.
+Only explicitly named operations wrap.
 
 ## Verification and artifact regeneration
 

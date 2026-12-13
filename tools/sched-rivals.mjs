@@ -4,7 +4,7 @@
 // rivals are bench/rivals/sched-rayon (cargo build --release, rayon from the offline registry) and
 // bench/rivals/sched_tbb.cpp (g++ -O2 -std=c++20 -ltbb). All print `name value unit` lines of the
 // same meaning. Grail is built two ways: `grail build --no-cache` (the native backend, what
-// tools/bench-sched.mjs runs) and the LLVM backend with --overflow=wrap (the release build).
+// tools/bench-sched.mjs runs) and the LLVM backend with --overflow=checked (the release build).
 // Each program runs R rounds; a figure is the median over rounds, with the range in the JSON. These
 // are wall-clock figures measured inside the programs - a join's cost and a frame's latency are
 // times, not CPU totals - so on a loaded host read the median, never one run. The CPU seconds of
@@ -49,7 +49,7 @@ for (const name of ['sched', 'frame']) {
   const native = join(work, `${name}-native`);
   run([grail, 'build', join(tree, 'bench', `${name}.grl`), '-o', native, '--no-cache'], { cwd: work });
   exe['grail-native'][name] = [native];
-  exe['grail-llvm'][name] = [compileProgram(grail, [join(tree, 'bench', `${name}.grl`)], join(work, `${name}-llvm`), { backend: 'llvm', overflow: 'wrap', runtime: join(tree, 'compiler/runtime.grl'), osRuntime: join(tree, 'compiler/os-linux.grl'), extra: ['--module-root', join(tree, 'lib')] })];
+  exe['grail-llvm'][name] = [compileProgram(grail, [join(tree, 'bench', `${name}.grl`)], join(work, `${name}-llvm`), { backend: 'llvm', overflow: 'checked', runtime: join(tree, 'compiler/runtime.grl'), osRuntime: join(tree, 'compiler/os-linux.grl'), extra: ['--module-root', join(tree, 'lib')] })];
 }
 // rayon comes from cargo's offline registry: a machine that has cargo but never fetched rayon
 // skips it with a note, as one without cargo does.
@@ -149,7 +149,7 @@ if (seenChecksums.size !== 1) {
 }
 if (jsonPath) writeResults(jsonPath, {
   tool: 'sched-rivals', title: 'The scheduler against rayon and oneTBB', commit, versions: v, load,
-  commands: [`bun tools/sched-rivals.mjs --rounds ${rounds}`, 'Grail-native: grail build --no-cache', 'Grail-LLVM: --backend=llvm --overflow=wrap, clang -O2', `LLVM w=${threads}: the same with GRAIL_WORKERS=${threads}`, 'rayon: cargo build --release (bench/rivals/sched-rayon)', `oneTBB: ${tbbCxx} -O2 -std=c++20 sched_tbb.cpp -ltbb`],
+  commands: [`bun tools/sched-rivals.mjs --rounds ${rounds}`, 'Grail-native: grail build --no-cache', 'Grail-LLVM: --backend=llvm --overflow=checked, clang -O2', `LLVM w=${threads}: the same with GRAIL_WORKERS=${threads}`, 'rayon: cargo build --release (bench/rivals/sched-rayon)', `oneTBB: ${tbbCxx} -O2 -std=c++20 sched_tbb.cpp -ltbb`],
   tables: [{
     id: 'scheduler', title: 'The scheduler: join, spawn, nested join and a frame loop', chart: true, threshold: 1, primary: 'grail-llvm', direction: 'lower',
     note: `Wall time measured inside each program, median of ${rounds} rounds. The bar: match or beat rayon and oneTBB.`,

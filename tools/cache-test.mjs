@@ -334,12 +334,12 @@ function provePrecision() {
 
 // ---- (d) a code-generation flag ---------------------------------------------------------------
 function proveFlags() {
-  const wrapped = build(['--whole-program', '--cache', '--overflow=wrap', '-o', program]);
-  assert.equal(wrapped.status, 0, `--overflow=wrap failed\n${wrapped.output}`);
-  assert.equal(wrapped.line.hits, 0, `a different flag vector must miss everything: ${wrapped.output}`);
+  const withoutSites = build(['--whole-program', '--cache', '--no-error-sites', '-o', program]);
+  assert.equal(withoutSites.status, 0, `--no-error-sites failed\n${withoutSites.output}`);
+  assert.equal(withoutSites.line.hits, 0, `a different flag vector must miss everything: ${withoutSites.output}`);
   const back = build(['--whole-program', '--cache', '-o', program]);
   assert.equal(back.line.misses, 0, `the original flags must still be a full hit: ${back.output}`);
-  return { wrapped: wrapped.line, back: back.line };
+  return { withoutSites: withoutSites.line, back: back.line };
 }
 
 // ---- (e) an interface the sources disagree with ------------------------------------------------
@@ -1455,7 +1455,7 @@ console.log(`(b) precision  ${precision.line.hits} hit, ${precision.line.misses}
 console.log(`(g) modules    cold ${ms(modules.cold.ms)} -> warm ${ms(modules.warm.ms)} (${(modules.cold.ms / modules.warm.ms).toFixed(1)}x): ${modules.warm.line.hits} hit, ${modules.warm.line.misses} miss; ${modules.warm.line.what}`);
 console.log(`(g) modules    a body edit reruns ${modules.body.line.names.join(', ')}; a surface edit reruns ${modules.surface.line.hits + modules.surface.line.misses - modules.surface.line.hits} of ${modules.surface.line.hits + modules.surface.line.misses} runs`);
 console.log(`               ${precision.shifted.hits} hit, ${precision.shifted.misses} miss (${precision.shifted.names.join(', ')}) for an edit in main: only its own part's assembly changed (${precision.changed.join(', ')})`);
-console.log(`(c) flags      --overflow=wrap: ${flagProof.wrapped.hits} hit, ${flagProof.wrapped.misses} miss; back: ${flagProof.back.misses} miss`);
+console.log(`(c) flags      --no-error-sites: ${flagProof.withoutSites.hits} hit, ${flagProof.withoutSites.misses} miss; back: ${flagProof.back.misses} miss`);
 console.log(`(d) interface  warm ${interfaceProof.warm.hits} hit; a tampered interface is refused; restored: ${interfaceProof.after.hits} hit, ${interfaceProof.after.misses} miss`);
 console.log(`(e) corruption helper entry: ${corruption.rebuilt.hits} hit, ${corruption.rebuilt.misses} miss (${corruption.rebuilt.names.join(', ')}); healed: ${corruption.healed.misses} miss; image: ${corruption.afterImage.what}`);
 console.log(`(h) edit cost  the edits and what each one redid, each one the clean build's bytes:`);

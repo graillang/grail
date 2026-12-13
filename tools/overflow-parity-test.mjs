@@ -1,6 +1,4 @@
-// Whether a program is accepted must not depend on the overflow mode (docs/design/refinements.md,
-// "Arithmetic in a predicate"): a proof is decided as if arithmetic could wrap and an effect as if
-// it could trap, so `--overflow=checked` and `--overflow=wrap` accept exactly the same programs.
+// Refinements and effect diagnostics must agree between the default and explicit checked builds.
 // This pass takes every corpus case whose source states a refinement (`where`, `ensures`) or an
 // attribute the compiler has to prove (`@strict`, `@no_panic`, `@no_alloc`, `@bounded`), checks it
 // under both modes with `--check`, and requires the same outcome and the same diagnostics.
@@ -47,17 +45,17 @@ for (const test of cases) {
   }
   const flags = (test.flags ?? []).filter(flag => !flag.startsWith('--overflow='));
   const outcome = {};
-  for (const mode of ['checked', 'wrap']) {
-    const run = spawnSync(compiler, [...caseRoots, '--target', hostTarget, ...flags, `--overflow=${mode}`, '--check', join(directory, `${mode}.s`), ...files, runtime, osRuntime], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  for (const mode of ['checked', 'implicit']) {
+    const run = spawnSync(compiler, [...caseRoots, '--target', hostTarget, ...flags, ...(mode === 'implicit' ? [] : ['--overflow=checked']), '--check', join(directory, `${mode}.s`), ...files, runtime, osRuntime], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (run.error) throw run.error;
     outcome[mode] = { status: run.status, signal: run.signal, text: `${run.stdout}${run.stderr}` };
   }
   compared += 1;
   const a = outcome.checked;
-  const b = outcome.wrap;
-  if (a.signal || b.signal) differences.push(`${test.name}: the compiler crashed (checked ${a.signal}, wrap ${b.signal})`);
-  else if (a.status !== b.status) differences.push(`${test.name}: checked exits ${a.status}, wrap exits ${b.status}\n  checked: ${a.text.trim().split('\n')[0] ?? ''}\n  wrap:    ${b.text.trim().split('\n')[0] ?? ''}`);
-  else if (a.text !== b.text) differences.push(`${test.name}: same outcome, different diagnostics\n  checked: ${a.text.trim().split('\n')[0] ?? ''}\n  wrap:    ${b.text.trim().split('\n')[0] ?? ''}`);
+  const b = outcome.implicit;
+  if (a.signal || b.signal) differences.push(`${test.name}: the compiler crashed (checked ${a.signal}, implicit ${b.signal})`);
+  else if (a.status !== b.status) differences.push(`${test.name}: checked exits ${a.status}, implicit exits ${b.status}\n  checked: ${a.text.trim().split('\n')[0] ?? ''}\n  implicit:    ${b.text.trim().split('\n')[0] ?? ''}`);
+  else if (a.text !== b.text) differences.push(`${test.name}: same outcome, different diagnostics\n  checked: ${a.text.trim().split('\n')[0] ?? ''}\n  implicit:    ${b.text.trim().split('\n')[0] ?? ''}`);
 }
 for (const line of differences) console.log(`FAIL ${line}`);
 console.log(`overflow parity: ${compared} cases checked in both modes, ${differences.length} differ`);

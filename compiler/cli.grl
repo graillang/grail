@@ -1399,8 +1399,6 @@ fn build_argv<a, b, d, e, g, k>(
     debug := (flags / 2) % 2;
     deny := (flags / 4) % 2;
     split := (flags / 8) % 2;
-    wrap := (flags / 16) % 2;
-    checked := (flags / 32) % 2;
     no_sites := (flags / 256) % 2;
     verify_facts := (flags / 512) % 2;
     strict := (flags / 1024) % 2;
@@ -1454,12 +1452,6 @@ fn build_argv<a, b, d, e, g, k>(
     }
     if split != 0 {
         command.push(copy("--split"));
-    }
-    if wrap != 0 {
-        command.push(copy("--overflow=wrap"));
-    }
-    if checked != 0 {
-        command.push(copy("--overflow=checked"));
     }
     // B1 stage 2: `grail check --interface DIR` writes the interfaces, `grail build --interface DIR`
     // reads them instead of the modules' sources, and `--verify` compares the two.
@@ -1618,8 +1610,6 @@ fn compile_mode<a, b, d, e, g, k>(
     debug := (flags / 2) % 2;
     deny := (flags / 4) % 2;
     split := (flags / 8) % 2;
-    wrap := (flags / 16) % 2;
-    checked := (flags / 32) % 2;
     mut cache := (flags / 64) % 2;
     whole := (flags / 128) % 2;
     release := (flags / 8192) % 2;
@@ -8044,8 +8034,6 @@ struct Options {
     no_debug: u64,
     deny: u64,
     split: u64,
-    // 0 when the flag is absent, 1 for `--overflow=wrap`, 2 for `--overflow=checked`.
-    overflow: u64,
     // The build cache (B1 stage 4): reuse per-module objects and an unchanged program.
     cache: u64,
     // `--whole-program`: one compiler run for the whole program, instead of the default one per
@@ -8070,8 +8058,7 @@ struct Options {
     cache_quiet: u64,
     // `--emit-ir`: the compiler writes the typed IR of the optimized stream beside the assembly.
     emit_ir: u64,
-    // `--release`: the LLVM backend and `clang -O2` for every unit, and overflow wraps unless
-    // `--overflow=` says otherwise (docs/design/release-builds-and-parity.md).
+    // `--release`: use LLVM and clang -O2 for every unit.
     release: u64,
     // `--cpu=LEVEL` (docs/design/simd.md, S4b): 0 the baseline, 1 x86-64-v2, 2 v3, 3 v4.
     cpu: u64,
@@ -8111,7 +8098,7 @@ struct Options {
     fast: u64
 }
 // The code-generation flag vector, in one place: it is what the compiler is told, and what the build
-// cache keys on. Bit 0 check only, 1 debug, 2 deny ambient host, 3 split, 4/5 overflow, 6 cache,
+// cache keys on. Bit 0 check only, 1 debug, 2 deny ambient host, 3 split, 6 cache,
 // 7 whole program, 8 no runtime-error location table, 9 verify the facts a proof leaned on,
 // 10 strict refinements, 11 write the typed IR beside the assembly, 12 the store is used by default
 // (no cache line is printed), 13 release, 14 report checks, 15-16 cpu level, 17 no debug info,
@@ -8128,8 +8115,6 @@ fn flag_bits<a>(o: &a Options, check_only: bool = false) -> u64 {
         * 4
         + o.split
         * 8
-        + o.overflow
-        * 16
         + o.cache
         * 64
         + o.whole
@@ -8166,10 +8151,7 @@ fn flag_bits<a>(o: &a Options, check_only: bool = false) -> u64 {
         + (o.lto == 2).u64()
         * 4194304
         + o.fast
-        * 8388608
-        // A release build wraps by default; `--overflow=` on the command line still decides.
-        + ((o.release != 0) && (o.overflow == 0)).u64()
-        * 16;
+        * 8388608;
 }
 // The first `flags` line of /proc/cpuinfo with a space at each end, or empty.
 fn cpu_flags_line() -> u8[] {
@@ -8410,10 +8392,6 @@ fn flag_distance<a, b>(x: &a [u8], y: &b [u8]) -> u64 {
 fn flag_takes_value(kind: u64) -> bool {
     return (kind == FLAG_TEXT) || (kind == FLAG_LIST) || (kind == FLAG_NUMBER);
 }
-// `o.field = 1` for the words whose presence is the whole message; the two overflow spellings are two
-// slots because they store two different numbers. A comparison per arm, not a `match` on the slot: an
-// identifier is a binding in a pattern, so `match field { F_CHECK => .. }` would match every slot and
-// the consts in the table above would mean nothing here.
 fn switch_on<a>(o: &a mut Options, field: u64) {
     if field == F_CHECK {
         o.check = 1;
@@ -8428,9 +8406,10 @@ fn switch_on<a>(o: &a mut Options, field: u64) {
     } else if field == F_SPLIT {
         o.split = 1;
     } else if field == F_OVERFLOW_WRAP {
-        o.overflow = 1;
+        say("error[E6133]: global overflow wrapping is unsupported; use explicit wrapping operations");
+        host::exit(1);
     } else if field == F_OVERFLOW_CHECKED {
-        o.overflow = 2;
+        // Already the only arithmetic policy.
     } else if field == F_CACHE {
         o.cache = 1;
     } else if field == F_WHOLE {
@@ -8538,7 +8517,6 @@ fn options<a>(args: &a u8[][]) -> Options {
         no_debug: 0,
         deny: 0,
         split: 0,
-        overflow: 0,
         cache: 0,
         whole: 0,
         no_sites: 0,
@@ -9004,7 +8982,6 @@ fn build_pass_inner<a, b, c>(h: &a Home, o: &b mut Options, diag: &c [u8]) -> u6
         name := copy(p.name);
         o.output = path_join("target", name);
     }
-    project_overflow(&mut o, &p);
     return compile(
         h: &h,
         entry: p.entry[..],
@@ -9020,30 +8997,6 @@ fn build_pass_inner<a, b, c>(h: &a Home, o: &b mut Options, diag: &c [u8]) -> u6
         no_entry: o.no_entry != 0,
         inputs: o.inputs[..]
     );
-}
-// One overflow mode per build, decided by the root (docs/design/release-builds-and-parity.md):
-// `--overflow=` on the command line, else the root package's `overflow` key, else the build mode's
-// default (checked, or wrap for `--release`). A dependency's own key is not used, and the build says
-// so once, naming it.
-fn project_overflow<a, b>(o: &a mut Options, p: &b pkg::Plan) {
-    if (o.overflow == 0) && eq(p.overflow, "wrap") {
-        o.overflow = 1;
-    }
-    if (o.overflow == 0) && eq(p.overflow, "checked") {
-        o.overflow = 2;
-    }
-    if p.ignored_overflow.len() != 0 {
-        mut note := copy("grail: note: the `overflow` key of ");
-        for i in p.ignored_overflow.len() {
-            if i != 0 {
-                push_bytes(&mut note, ", ");
-            }
-            push_bytes(&mut note, item(&p.ignored_overflow, i));
-        }
-        push_bytes(&mut note, " is not used: a build has one overflow mode, the root package's");
-        say(note);
-    }
-    return;
 }
 fn check_command<a>(args: &a u8[][]) -> u64 {
     mut o := options(&args);
@@ -9657,7 +9610,6 @@ struct TestOptions {
     debug: u64,
     no_debug: u64,
     deny: u64,
-    overflow: u64,
     no_sites: u64,
     // `--release`: the tests are built the way `grail build --release` builds.
     release: u64,
@@ -9739,7 +9691,6 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         debug: 0,
         no_debug: 0,
         deny: 0,
-        overflow: 0,
         no_sites: 0,
         release: 0,
         lto: 0,
@@ -9798,9 +9749,10 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         } else if eq(a, "--no-error-sites") {
             o.no_sites = 1;
         } else if eq(a, "--overflow=wrap") {
-            o.overflow = 1;
+            say("error[E6133]: global overflow wrapping is unsupported; use explicit wrapping operations");
+            host::exit(1);
         } else if eq(a, "--overflow=checked") {
-            o.overflow = 2;
+            // Already the only arithmetic policy.
         } else if eq(a, "--lto=thin") {
             o.lto = 1;
         } else if eq(a, "--lto=off") {
@@ -9815,13 +9767,12 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
     return o;
 }
 // The code-generation bits a test binary is built with: the same flags `grail build` takes, so a
-// test can pin debug-info, overflow or authority behaviour.
+// test can pin debug-info or authority behaviour.
 fn test_bits<a>(o: &a TestOptions) -> u64 {
     // Use the same quiet build cache as `grail build` for repeated affected runs.
     cached := o.affected && linux_target(o.target) && (o.debug == 0);
-    return cached.u64() * (64 + 4096) + o.debug * 2 + o.deny * 4 + o.overflow * 16 + o.no_sites * 256 + o.release * 8192 + o.no_debug * 131072
-        + (o.lto == 2).u64() * 4194304
-        + ((o.release != 0) && (o.overflow == 0)).u64() * 16;
+    return cached.u64() * (64 + 4096) + o.debug * 2 + o.deny * 4 + o.no_sites * 256 + o.release * 8192 + o.no_debug * 131072
+        + (o.lto == 2).u64() * 4194304;
 }
 // The flags a `--jobs` child needs to build the same binary its parent would have built.
 fn test_build_flags<a>(o: &a TestOptions) -> u8[][] {
@@ -9845,12 +9796,6 @@ fn test_build_flags<a>(o: &a TestOptions) -> u8[][] {
     }
     if o.no_sites != 0 {
         flags.push(copy("--no-error-sites"));
-    }
-    if o.overflow == 1 {
-        flags.push(copy("--overflow=wrap"));
-    }
-    if o.overflow == 2 {
-        flags.push(copy("--overflow=checked"));
     }
     if o.lto == 1 {
         flags.push(copy("--lto=thin"));
@@ -11317,7 +11262,7 @@ fn help() {
     say("  grail iface dump FILE        render the typed records one interface carries");
     say("  grail iface roundtrip FILE   read it back, write it again, compare byte for byte");
     say(
-        "  grail [--target T] [--overflow=checked|wrap] OUT.s ENTRY.grl MODULE.grl...  (compiler)"
+        "  grail [--target T] [--overflow=checked] OUT.s ENTRY.grl MODULE.grl...  (compiler)"
     );
 }
 // `grail iface dump FILE` and `grail iface roundtrip FILE`: the typed record tree an interface

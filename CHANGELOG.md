@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Integer checks in release:** Arithmetic and narrowing now check in every profile. Global wrapping is rejected; use [explicit wrapping operations](book/chapters/numbers.md) for modular arithmetic.
+
 - **Derives:** generated library names are isolated from module aliases. Enum `Eq` and `Ord` expansions grow linearly with the number of variants.
 
 - **Compile-time calls:** repeated scalar calls reuse results within the same compiler snapshot, without bypassing work or recursion limits.
@@ -921,7 +923,6 @@
   functions. Two Grail traps recorded in the file: `&`/`|` do not short-circuit, so a `u64(weakest)`
   of -1 aborted under checked conversion; the conditions are nested instead.
 
-
 - **Abundance: the mesa coupling and marks are ported and bit-exact.** `src/coherent_mesa.grl` gains
   `mesa_stepped_sites` (the handover to the stepped-hills pass: one Mesa-style site per built region,
   carrying the caprock, the seed and the `masked` bit that says the Mesa mask already holds the
@@ -972,7 +973,6 @@
   samples (the stop time masked it in the mix, so the parity still matched); `gr_audio_bed_inputs`
   and the emitter's loop PCM had the same reading. All three divide by the sample size now, and the
   redundant Grail-side count arguments are gone.
-
 
 - Diagnostics: `[Record{..}; N]` says why it is refused. Both repeat forms (`[x; N]` for an array,
   `T[x; N]` for a vector) now explain that a repeat writes N byte copies of one value, so an element
@@ -1563,7 +1563,6 @@
   abundance_job_scheduler`. Two lines: `frame_loop.grl` leaves the glob and joins its own test's
   modules. Found while landing the platform OS increment (which no longer touches frame_loop, but its
   tests hit the same glob); `frame_loop_test` still matches its 83 lines.
-
 
 - **Abundance's file/OS services land on Grail, matching `content_paths.hpp` 35/35 lines.**
   `abundance/src/platform_os.grl` carries the engine core's content paths (`packaged`, `root` including

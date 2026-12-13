@@ -78,7 +78,7 @@ for (const verifyFacts of [false, true]) {
     ['tests/simd/array_field_loop.grl', 'total', 4, '629\n'],
   ]) {
     const exe = compileProgram(compiler, [join(root, file)], work, {
-      name: `${fn}-${name}`, target: 'x86_64', backend: 'llvm', overflow: 'wrap', verifyFacts,
+      name: `${fn}-${name}`, target: 'x86_64', backend: 'llvm', overflow: 'checked', verifyFacts,
     });
     const ir = readFileSync(`${exe}.s.ll`, 'utf8');
     const definition = new RegExp(`^define internal [^\\n]*@"f_4_main_${fn}"\\(`, 'm');
@@ -88,11 +88,11 @@ for (const verifyFacts of [false, true]) {
     ok(`${fn}: ${name} result`, ran.status === 0 && ran.stdout === expected, ran.stderr);
   }
 }
-// In wrap mode a first-lane bound, overflowing guard, underflowing guard, loan, rebind or
+// A first-lane bound, overflowing guard, underflowing guard, loan, rebind or
 // proof for the wrong slice must not license the access. Each argument selects one failure.
 for (const backend of ['llvm', 'native']) {
   const exe = compileProgram(compiler, [join(root, 'tests/simd/ranges.grl')], work, {
-    name: `ranges-${backend}`, target: 'x86_64', backend, overflow: 'wrap', verifyFacts: false,
+    name: `ranges-${backend}`, target: 'x86_64', backend, overflow: 'checked', verifyFacts: false,
   });
   const good = spawnSync(exe, [''], { encoding: 'utf8' });
   ok(`${backend} exact fit`, good.status === 0 && good.stdout === '14\n', good.stderr);

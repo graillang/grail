@@ -358,7 +358,7 @@ ok('contracts: --contracts=assume run prints exact output',
 // whether LLVM accepts the hints depends on the target and LLVM version.
 const pairDir = join(work, 'pair-loops');
 const nbody = compileProgram(compiler, [join(root, 'bench/nbody.grl')], pairDir,
-  { backend: 'llvm', overflow: 'wrap' });
+  { backend: 'llvm', overflow: 'checked' });
 const pairIR = readFileSync(join(pairDir, 'program.s.ll'), 'utf8');
 const pairMain = defined(pairIR, 'f_4_main_main');
 const latches = [...pairMain.matchAll(/^br label %(\w+), !llvm.loop !(\d+)/gm)];
@@ -371,7 +371,7 @@ ok('pair loops: unchanged energies', run([nbody]).stdout === '-0.169289911970343
 // Generate a large body without a large fixture. Keep the loop shape otherwise
 // identical, including a small positive control without debug locations.
 const pairCases = join(work, 'pair-cases.grl');
-const pairFn = (name, n, body = 's += j;', step = 1) => `
+const pairFn = (name, n, body = 's = s.wrap_add(j);', step = 1) => `
 fn ${name}(limit: u64) -> u64 {
     mut s := limit;
     for i in ${n} {
@@ -381,10 +381,10 @@ fn ${name}(limit: u64) -> u64 {
     return s;
 }`;
 writeFileSync(pairCases, [pairFn('small', 6), pairFn('large', 7), pairFn('dynamic', 'limit'),
-  pairFn('bigbody', 5, 's += j; '.repeat(80)), pairFn('stride', 5, 's += j;', 2),
+  pairFn('bigbody', 5, 's = s.wrap_add(j); '.repeat(80)), pairFn('stride', 5, 's = s.wrap_add(j);', 2),
   'fn main() { println(small(0) + large(0) + dynamic(0) + bigbody(0) + stride(0)); }'].join('\n'));
 const pairAsm = join(work, 'pair-cases.s');
-const pairBuild = run([compiler, '--backend=llvm', '--overflow=wrap', '--no-error-sites', '--pic', pairAsm, pairCases]);
+const pairBuild = run([compiler, '--backend=llvm', '--overflow=checked', '--no-error-sites', '--pic', pairAsm, pairCases]);
 ok('pair loops: build guard cases', pairBuild.status === 0, pairBuild.stderr);
 const casesIR = readFileSync(`${pairAsm}.ll`, 'utf8');
 ok('pair loops: no-site PIC metadata assembles', run(['clang', '-c', `${pairAsm}.ll`, '-o', join(work, 'pair-cases.o')]).status === 0);

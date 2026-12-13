@@ -113,7 +113,7 @@ chart every row.
 ## Release builds
 
 The release build is Grail's LLVM backend: the compiler's own code lifted to LLVM IR and compiled
-with `clang -O2`, with integer overflow wrapping, as Rust's release profile does. `ffi_call` calls
+with `clang -O2`. The historical measurements used wrapping arithmetic; new builds check it. `ffi_call` calls
 a separately compiled C function (`grail_bench_abs` in `bench/ffi_target.c`, archived without LTO)
 so no compiler can recognise a standard-library builtin and inline away the ABI boundary: Grail, C,
 C++, Rust and Zig all measure 0.99 to 1.00 ns per call.

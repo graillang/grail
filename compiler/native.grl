@@ -700,7 +700,6 @@ struct C {
     debug_type_idx: u64[],
     debug_types: DebugType[],
     arg_offset: u64,
-    overflow: u64,
     exports: u8[][],
     export_hits: u64[],
     specs: Spec[],
@@ -3300,8 +3299,8 @@ fn site_resolve<a, b>(c: &a C, text: &b [u8]) -> u8[] {
                     seen_own = true;
                     own_internal = internal;
                 }
-                if internal {
-                    if own_internal {
+                if internal || (w[0] == 0) {
+                    if own_internal || (w[0] == 0) {
                         push_bytes(&mut out, ".gsite\n");
                     }
                 } else {
@@ -11023,6 +11022,14 @@ fn ref_check<a, b, d, e>(c: &a mut C, pred: Pred, names: &b u8[][], slots: &d u6
     if (proved != 0) && (c.verify_facts == 0) {
         return;
     }
+    // Entry checks precede the first body statement. Mark their site too, so
+    // an overflow while evaluating a predicate keeps its trap kind.
+    if (at_entry != 0) && site_table_on(&c) {
+        saved := c.pos;
+        c.pos = at_pos;
+        site_pos(&mut c);
+        c.pos = saved;
+    }
     n := ref_number(&mut c);
     v := pred_value(&mut c, Pred { file: pred.file, lo: pred.lo, hi: pred.hi }, &names, &slots, &tys);
     if c.raw == 0 {
@@ -11032,6 +11039,9 @@ fn ref_check<a, b, d, e>(c: &a mut C, pred: Pred, names: &b u8[][], slots: &d u6
     o(&mut c, "testq %rax,%rax\n");
     ok := label(&mut c);
     jump(&mut c, "jnz", ok);
+    // The expression has finished. The unsatisfied obligation itself belongs
+    // to the caller, not to the predicate that was just evaluated.
+    if (at_entry != 0) && site_table_on(&c) { o(&mut c, ".gpos 0 0 0 0\n"); }
     text := pred_text(&mut c, pred);
     at := src_where(&mut c, at_file, at_pos);
     req := ref_requirement(&mut c, fn_name, at);
@@ -25930,7 +25940,6 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         debug_type_idx: u64[],
         debug_types: DebugType[],
         arg_offset: s.arg_offset,
-        overflow: s.overflow,
         exports: u8[][],
         export_hits: u64[],
         specs: par_clone_specs(&s.specs),
@@ -37471,14 +37480,6 @@ fn call_verified_out<a, b>(c: &a mut C, callee: &b [u8]) {
     o(&mut c, "call ");
     o(&mut c, callee);
     c.out.push(10);
-    return;
-}
-// A check this build does not emit and a trapping build does (integer overflow under
-// `--overflow=wrap`): the edge is recorded without a `call` line, so `@no_panic` is judged as if
-// the operation could trap and both builds accept the same functions (docs/design/refinements.md,
-// "`@no_panic` and the other effects").
-fn fx_would_trap<a, b>(c: &a mut C, callee: &b [u8]) {
-    fx_edge(&mut c, callee, 0);
     return;
 }
 // A direct call whose arguments proved every refinement of the callee's parameters: it calls the
@@ -52266,11 +52267,7 @@ fn int_code<a>(c: &a mut C, ty: u64) -> u64 {
         bits = ty_arg(&mut c, ty);
         signed = ty_mode(&mut c, ty);
     }
-    mut wrap := 0;
-    if c.overflow == 0 {
-        wrap = 512;
-    }
-    return bits + signed * 256 + wrap;
+    return bits + signed * 256;
 }
 // Integer literal text (decimal, 0x hex, 0b binary, 0o octal, with _ separators) -> value.
 // 'a', '\n', '\u{1F600}', 'é' (UTF-8): the Unicode scalar value of a character literal token.
@@ -53090,10 +53087,6 @@ fn int_binary<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
     // Sized integers are canonical (sign-extended) words, so most operations are emitted inline.
     bits := ty_arg(&mut c, ty);
     signed := ty_mode(&mut c, ty);
-    // Raw (`unsafe module`) code follows the build's overflow mode like all other code; code that
-    // must wrap says so with the wrapping_* operations, and code that must check uses explicit
-    // checked ones.
-    checked := c.overflow != 0;
     if is_comparison(k) {
         if signed != 0 {
             msb := imm(&mut c, 9223372036854775808);
@@ -53127,7 +53120,7 @@ fn int_binary<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         }
         return val(save(&mut c), ty);
     }
-    if checked && (k == 43 || k == 45 || k == 42) && bits < 64 {
+    if (k == 43 || k == 45 || k == 42) && bits < 64 {
         // Exact in 64 bits for these widths; then the result must fit the type.
         get(&mut c, right, "%rcx");
         get(&mut c, left, "%rax");
@@ -53160,7 +53153,7 @@ fn int_binary<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         mark(&mut c, ok);
         return val(save(&mut c), ty);
     }
-    if checked && (k == 43 || k == 45) && bits == 64 && signed != 0 {
+    if (k == 43 || k == 45) && bits == 64 && signed != 0 {
         // i64: overflow when the sign of the result disagrees with both (add) / the minuend (sub).
         get(&mut c, right, "%rcx");
         get(&mut c, left, "%rax");
@@ -53184,7 +53177,7 @@ fn int_binary<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         mark(&mut c, ok);
         return val(save(&mut c), ty);
     }
-    if checked && (k == 47 || k == 37) {
+    if (k == 47 || k == 37) {
         // Hardware unsigned division; signed operands divide magnitudes and restore the signs.
         get(&mut c, right, "%rcx");
         get(&mut c, left, "%rax");
@@ -53241,40 +53234,6 @@ fn int_binary<a>(c: &a mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
                 call_out(&mut c, "rt_abort");
                 mark(&mut c, done);
             }
-        }
-        return val(save(&mut c), ty);
-    }
-    // What a trapping build checks inline above is a failure in this build too, recorded the same
-    // way so both report it alike (fx_would_trap).
-    if !checked {
-        if ((k == 43 || k == 45 || k == 42) && bits < 64) || ((k == 43 || k == 45) && bits == 64 && signed != 0) || (k == 47 || k == 37) {
-            fx_would_trap(&mut c, "rt_abort");
-        }
-    }
-    // Wrapping +, - and * are the 64-bit result cut to the type's width - its low bits, zero- or
-    // sign-extended - which is what rt_int returns for them, without a call per operation.
-    if !checked && (k == 43 || k == 45 || k == 42) {
-        get(&mut c, right, "%rcx");
-        get(&mut c, left, "%rax");
-        if k == 43 {
-            o(&mut c, "addq %rcx,%rax\n");
-        }
-        if k == 45 {
-            o(&mut c, "subq %rcx,%rax\n");
-        }
-        if k == 42 {
-            o(&mut c, "imulq %rcx,%rax\n");
-        }
-        if bits < 64 {
-            o(&mut c, "shlq $");
-            on(&mut c, 64 - bits);
-            if signed != 0 {
-                o(&mut c, ",%rax\nsarq $");
-            } else {
-                o(&mut c, ",%rax\nshrq $");
-            }
-            on(&mut c, 64 - bits);
-            o(&mut c, ",%rax\n");
         }
         return val(save(&mut c), ty);
     }
@@ -62926,12 +62885,7 @@ fn coalesce<a>(c: &a mut C, left: Val, at: u64) -> Val {
 }
 fn binary<a>(c: &a mut C, k: u64, left: u64, right: u64) -> u64 {
     if k == 267 {
-        mut f := "rt_pow";
-        if c.overflow == 0 {
-            f = "rt_wrapping_pow";
-            fx_would_trap(&mut c, "rt_pow");
-        }
-        return invoke(&mut c, f, two(left, right));
+        return invoke(&mut c, "rt_pow", two(left, right));
     }
     mut p := 0;
     if is_comparison(k) {
@@ -62948,10 +62902,7 @@ fn binary<a>(c: &a mut C, k: u64, left: u64, right: u64) -> u64 {
     if k == 42 {
         o(&mut c, "mulq %rcx\n");
     }
-    // An overflow is a failure of the function in every build: the check is emitted only where the
-    // build traps, and the effect is recorded either way, unless the facts proved that this
-    // operation cannot overflow (pv_arith_proof). `--verify-facts` checks that proof at run time,
-    // in either mode, without making it a failure the function answers for.
+    // Only a proof can discharge the check. --verify-facts retests discharged checks.
     proved := ((k == 43) || (k == 45) || (k == 42)) && (c.pv_arith_ok != 0);
     c.pv_arith_ok = 0;
     if (k == 43) || (k == 45) || (k == 42) {
@@ -62965,15 +62916,11 @@ fn binary<a>(c: &a mut C, k: u64, left: u64, right: u64) -> u64 {
                 mark(&mut c, ok);
             }
         } else {
-            if c.overflow != 0 {
-                ok := label(&mut c);
-                jump(&mut c, "jnc", ok);
-                site_kind(&mut c, 2);
-                call_out(&mut c, "rt_abort");
-                mark(&mut c, ok);
-            } else {
-                fx_would_trap(&mut c, "rt_abort");
-            }
+            ok := label(&mut c);
+            jump(&mut c, "jnc", ok);
+            site_kind(&mut c, 2);
+            call_out(&mut c, "rt_abort");
+            mark(&mut c, ok);
         }
     }
     if k == 38 {
@@ -62983,21 +62930,17 @@ fn binary<a>(c: &a mut C, k: u64, left: u64, right: u64) -> u64 {
         o(&mut c, "orq %rcx,%rax\n");
     }
     if (k == 271) || (k == 272) {
-        if c.overflow != 0 {
-            limit := imm(&mut c, 63);
-            get(&mut c, right, "%rcx");
-            get(&mut c, limit, "%rax");
-            o(&mut c, "cmpq %rcx,%rax\n");
-            ok := label(&mut c);
-            jump(&mut c, "jnc", ok);
-            site_kind(&mut c, 2);
-            call_out(&mut c, "rt_abort");
-            mark(&mut c, ok);
-            get(&mut c, right, "%rcx");
-            get(&mut c, left, "%rax");
-        } else {
-            fx_would_trap(&mut c, "rt_abort");
-        }
+        limit := imm(&mut c, 63);
+        get(&mut c, right, "%rcx");
+        get(&mut c, limit, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        ok := label(&mut c);
+        jump(&mut c, "jnc", ok);
+        site_kind(&mut c, 2);
+        call_out(&mut c, "rt_abort");
+        mark(&mut c, ok);
+        get(&mut c, right, "%rcx");
+        get(&mut c, left, "%rax");
         mut op := "shlq";
         if k == 272 {
             op = "shrq";
@@ -75319,7 +75262,7 @@ fn iface_module_bytes<a, b, d>(c: &a mut C, m: &b [u8], path: &d [u8], in_std: u
     iface_w1(&mut head, in_std);
     iface_w1(&mut head, unsafe_flag);
     iface_w1(&mut head, host_opt);
-    iface_w1(&mut head, c.overflow);
+    iface_w1(&mut head, 1); // Checked arithmetic.
     iface_w1(&mut head, c.target);
     iface_w1(&mut head, c.plat);
     // Last, so a compiler that predates the field reads its absence as a truncated record rather
@@ -75760,7 +75703,6 @@ struct IHead {
     std: u64,
     unsafe: u64,
     host: u64,
-    overflow: u64,
     target: u64,
     plat: u64,
     dyn_abi: u8[],
@@ -75785,7 +75727,9 @@ fn iface_r_head<a>(path: &a [u8], data: &a [u8], vouched: bool = false) -> IHead
     std := iface_r1(&mut p);
     unsafe_flag := iface_r1(&mut p);
     host := iface_r1(&mut p);
-    overflow := iface_r1(&mut p);
+    if iface_r1(&mut p) != 1 {
+        iface_refuse(path, "does not require checked arithmetic");
+    }
     target := iface_r1(&mut p);
     plat := iface_r1(&mut p);
     // The ABI field is required, so a header that ends before it is not "truncated": it is a file
@@ -75803,7 +75747,6 @@ fn iface_r_head<a>(path: &a [u8], data: &a [u8], vouched: bool = false) -> IHead
         std: std,
         unsafe: unsafe_flag,
         host: host,
-        overflow: overflow,
         target: target,
         plat: plat,
         dyn_abi: dyn_abi,
@@ -77226,12 +77169,7 @@ fn iface_decode<a, b>(c: &a mut C, path: &a [u8], bytes: &a [u8], source_path: &
         push_bytes(&mut p.rtext, head.source);
         push_bytes(&mut p.rtext, "\"");
         p.rtext.push(10);
-        push_bytes(&mut p.rtext, "mode overflow=");
-        if head.overflow == 0 {
-            push_bytes(&mut p.rtext, "wrap");
-        } else {
-            push_bytes(&mut p.rtext, "checked");
-        }
+        push_bytes(&mut p.rtext, "mode overflow=checked");
         push_bytes(&mut p.rtext, " target=");
         push_bytes(&mut p.rtext, iface_target_word(head.target, head.plat));
         p.rtext.push(10);
@@ -77293,10 +77231,6 @@ fn iface_decode<a, b>(c: &a mut C, path: &a [u8], bytes: &a [u8], source_path: &
             push_bytes(&mut msg, "; re-emit it with `grail check --interface DIR`");
             iface_refuse(path, msg);
         }
-        // The header still records the overflow mode it was written under (it is input to a unit's
-        // key), but a reader built under the other mode is not refused: the prover and the effect
-        // analysis no longer depend on the mode, so an interface describes the same surface in both
-        // and the mode only chooses the code a body is emitted with.
         // The sources this interface was built from must be the ones on this command line - when
         // there are any. `--use` reads an interface for a module whose source this build does not
         // have, which is the whole point of stage 3; the file's own digest is what remains. Phase 2
@@ -79014,7 +78948,6 @@ pub fn main() -> u64 {
         dr_pass: 0,
         dr_tail: u8[],
         dr_trace: 0,
-        overflow: 1,
         exports: u8[][],
         export_hits: u64[],
         specs: Spec[],
@@ -79935,11 +79868,10 @@ pub fn main() -> u64 {
             offset += 2;
         } else {
             if same(option, "--overflow=wrap") {
-                c.overflow = 0;
-                offset += 1;
+                host::print("error[E6133]: global overflow wrapping is unsupported; use explicit wrapping operations\n");
+                host::exit(1);
             } else {
                 if same(option, "--overflow=checked") {
-                    c.overflow = 1;
                     offset += 1;
                 } else {
                     if same(option, "--export") {
@@ -80109,7 +80041,7 @@ pub fn main() -> u64 {
     if !(2 < n) {
         fail_option(
             &mut c,
-            "usage: grail [--target ARCH] [--overflow=checked|wrap] [--debug] [--no-debug-info] [--verify-facts] [--emit-ir] [--strict-refinements] [--deny-ambient-host] [--split] OUT.s ENTRY.grl MODULE.grl..."
+            "usage: grail [--target ARCH] [--overflow=checked] [--debug] [--no-debug-info] [--verify-facts] [--emit-ir] [--strict-refinements] [--deny-ambient-host] [--split] OUT.s ENTRY.grl MODULE.grl..."
         );
     }
     // DWARF on Linux x86-64, AArch64 and RISC-V 64; CodeView line tables (a PDB through lld-link

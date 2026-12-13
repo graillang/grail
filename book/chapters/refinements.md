@@ -48,9 +48,8 @@ write - `c.at` and `c.items.len()` where `c` is a record that is not `mut` or a 
 one. A field behind `&mut` or a `mut` binding is not a term: something between the test and the
 call could write it. A comparison may carry a constant on either side (`i + 1 < v.len()`), and so
 may an argument: `get(&v, i + 1)`, `get(&v, i - 1)` and `get(&v, v.len() - 1)` are proved from the
-facts about `i` and `v.len()`. That arithmetic is the program's own, so it is read only in a checked
-build, where a wrap stops the program before the callee is entered; under `--overflow=wrap` an
-offset states nothing. A subtraction whose operands the facts order (`hi - lo` with `lo <= hi`,
+facts about `i` and `v.len()`. Overflow traps before entering the callee.
+A subtraction whose operands the facts order (`hi - lo` with `lo <= hi`,
 `v.len() - 1` with `v.len() > 0`) keeps no underflow check, which is what lets a function that
 computes a width be `@no_panic`.
 
@@ -129,9 +128,8 @@ instead. A `Span` read through a shared reference gives `s.lo <= s.hi` as a fact
 
 ### Arithmetic in a condition
 
-Integer arithmetic traps on overflow in a development build and wraps in a release build, and a
-proof must not depend on which. So a constant added to a name is read in one of two ways, and the
-same way in both builds:
+Integer arithmetic traps on overflow in every profile. The prover treats a constant added to
+a name in one of two ways:
 
 ```grl
 fn walk(v: &u64[]) -> u64 {

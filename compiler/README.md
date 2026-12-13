@@ -130,10 +130,8 @@ is rejected for every target except Linux x86-64.
 
 ## Checks and profiles
 
-Ordinary `+`, `-`, `*`, `**` and their compound assignments check overflow by default, independently
-of target. `--overflow=wrap` explicitly requests wrapping **user arithmetic**; bounds, ownership,
-UTF-8 and runtime allocation/arithmetic guards remain enabled. `--overflow=checked` is explicit
-default mode. Target and overflow options precede the output path. The `.wrap_add(b)`,
+Ordinary `+`, `-`, `*`, `**` and their compound assignments check overflow on every target
+and in every profile, including release. The `.wrap_add(b)`,
 `.wrap_sub(b)`, `.wrap_mul(b)` and `.wrap_pow(b)` methods remain available for local modular
 arithmetic without changing the entire application.
 

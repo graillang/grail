@@ -549,7 +549,7 @@ export async function trainProfile({ log = () => {} } = {}) {
   rmSync(work, { recursive: true, force: true });
   mkdirSync(join(work, 'raw'), { recursive: true });
   const stem = join(work, 'grail');
-  const flags = ['--overflow=wrap'];
+  const flags = ['--overflow=checked'];
   log(`lowering with ${native}`);
   command([native, ...flags, '--backend=llvm', `${stem}.s`, ...compilerSources], { env: compilerEnvironment() });
   log('clang -O2 -fprofile-generate');
@@ -584,8 +584,7 @@ export function buildReleaseCompiler({ log = () => {} } = {}) {
   const executable = join(directory, 'grail-release');
   if (existsSync(executable)) return executable;
   const stem = join(directory, `release.${process.pid}`);
-  // A release build wraps on overflow, as every `grail build --release` does.
-  const flags = ['--overflow=wrap'];
+  const flags = ['--overflow=checked'];
   // The lowering is always the current native compiler's: an older release binary would carry
   // an older LLVM backend, and a miscompile in it into the new compiler.
   log(`lowering with ${native}`);
@@ -662,7 +661,7 @@ export function compileOnly(compiler, inputs, directory, { target = hostTarget, 
 export function compileProgram(compiler, inputs, directory, { target = hostTarget, overflow = 'checked', name = 'program', interfaces = null, runtime = join(root, 'compiler/runtime.grl'), osRuntime = join(root, 'compiler/os-linux.grl'), darwin = join(root, 'compiler/darwin.grl'), frameworks = [], sdk = process.env.GRAIL_SDK ?? process.env.SDKROOT, sign = false, backend = process.env.GRAIL_BACKEND ?? 'native', verifyFacts = process.env.GRAIL_VERIFY_FACTS === '1', rangeFacts = process.env.GRAIL_RANGE_FACTS === '1', extra = [], output = null, progress = false, cacheDir = undefined } = {}) {
   targetName(target);
   const started = Date.now();
-  if (!['checked', 'wrap'].includes(overflow)) throw new Error('overflow must be checked or wrap');
+  if (overflow !== 'checked') throw new Error('global wrapping is unsupported');
   mkdirSync(directory, { recursive: true });
   const assembly = join(directory, `${name}.s`);
   const platform = machoTargets.includes(target) ? [resolve(root, darwin)] : [resolve(root, osRuntime)];

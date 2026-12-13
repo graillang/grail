@@ -2,7 +2,7 @@
 // Every bench/NAME.grl with a C twin also has C++, Rust, Go and Zig twins in bench/rivals/ (same
 // algorithm, same output, idiomatic, not hand-vectorised). Each is built the way its users build:
 //   Grail-native  the native backend, overflow checked            (the development build)
-//   Grail-LLVM    --backend=llvm, clang -O2, --overflow=wrap      (the release build)
+//   Grail-LLVM    --backend=llvm, clang -O2, --overflow=checked      (the release build)
 //   C -O2         clang -O2 -ffp-contract=off [+ the twin's bench-cflags line]
 //   C++ -O2       clang++ -std=c++20 -O2 -ffp-contract=off [+ the twin's bench-cflags line; -pthread
 //                 when it includes <thread>], from bench/rivals/NAME.cpp when there is one: a
@@ -116,7 +116,7 @@ function build(name) {
   const grailOptions = { runtime: join(lib, 'compiler/runtime.grl'), osRuntime: join(lib, 'compiler/os-linux.grl'), extra: ['--module-root', join(lib, 'lib')] };
   const exe = {};
   exe['grail-native'] = compileProgram(compiler, grailInputs, join(dir, 'native'), { ...grailOptions, backend: 'native', overflow: 'checked' });
-  exe['grail-llvm'] = compileProgram(compiler, grailInputs, join(dir, 'llvm'), { ...grailOptions, backend: 'llvm', overflow: 'wrap' });
+  exe['grail-llvm'] = compileProgram(compiler, grailInputs, join(dir, 'llvm'), { ...grailOptions, backend: 'llvm', overflow: 'checked' });
   run(['clang', '-O2', '-ffp-contract=off', ...cflags, join(tree, 'bench', `${name}.c`), ...cLink, '-o', exe.c = join(dir, 'c'), '-lm']);
   run(['clang', '-O2', '-march=native', '-ffp-contract=off', ...cflags, join(tree, 'bench', `${name}.c`), ...cLink, '-o', exe['c-native'] = join(dir, 'c-native'), '-lm']);
   // The C++ twin, when the program has one (bench/rivals/NAME.cpp); its own bench-cflags line, and
@@ -263,7 +263,7 @@ if (jsonPath) {
   const figure = metric === 'wall' ? `Wall time of the whole program, best of ${runs}${workerCounts.length ? `, at ${workerCounts.join(', ')} workers` : ''}; a parallel run is about time, so this is the figure, and the load is beside it` : metric === 'instructions' ? `User-space instructions (perf_event_open, every thread), fewest of ${runs}; chosen over time because the host was loaded` : `CPU time (user + sys), best of ${runs}`;
   writeResults(jsonPath, {
     tool: 'bench-rivals', title: 'Run time against C, C++, Rust, Go and Zig', commit: measuredGrail.commit, versions: v, load,
-    commands: [`bun tools/bench-rivals.mjs --runs ${runs}${chosen.branch ? ` --branch ${chosen.branch}` : ''}`, ...Object.entries({ 'Grail-native': 'native backend, --overflow=checked', 'Grail-LLVM': '--backend=llvm --overflow=wrap, clang -O2', 'C -O2': 'clang -O2 -ffp-contract=off', 'C++ -O2': 'clang++ -std=c++20 -O2 -ffp-contract=off', 'Rust rel': 'rustc --edition 2021 -C opt-level=3', Go: 'go build (GOAMD64=v1)', 'Zig RF': 'zig build-exe -O ReleaseFast -mcpu=baseline', 'Rust dev': 'rustc --edition 2021 -C opt-level=0 -g', 'Zig Debug': 'zig build-exe -O Debug -mcpu=baseline' }).map(([k, c]) => `${k}: ${c}`)],
+    commands: [`bun tools/bench-rivals.mjs --runs ${runs}${chosen.branch ? ` --branch ${chosen.branch}` : ''}`, ...Object.entries({ 'Grail-native': 'native backend, --overflow=checked', 'Grail-LLVM': '--backend=llvm --overflow=checked, clang -O2', 'C -O2': 'clang -O2 -ffp-contract=off', 'C++ -O2': 'clang++ -std=c++20 -O2 -ffp-contract=off', 'Rust rel': 'rustc --edition 2021 -C opt-level=3', Go: 'go build (GOAMD64=v1)', 'Zig RF': 'zig build-exe -O ReleaseFast -mcpu=baseline', 'Rust dev': 'rustc --edition 2021 -C opt-level=0 -g', 'Zig Debug': 'zig build-exe -O Debug -mcpu=baseline' }).map(([k, c]) => `${k}: ${c}`)],
     tables: [
       table('release', metric === 'instructions' ? 'Release builds: instructions executed' : 'Release builds: run time', ['grail-llvm', ...releaseRivals], 'grail-llvm', 1.05, true, 'time', `${figure}. The bar: parity with clang -O2, within noise (5 %).`),
       table('dev', metric === 'instructions' ? 'Development builds: instructions executed' : 'Development builds: run time', ['grail-native', ...devRivals], 'grail-native', 1, true, 'time', `${figure}. The bar: faster than Zig Debug, Rust's dev profile and Go.`),

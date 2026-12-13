@@ -3,6 +3,8 @@
 `u64` is Grail's everyday integer: an unsigned 64-bit value that counts sizes, indices and bytes.
 Arithmetic is checked in every build mode: `+`, `-`, `*` and `**` stop the program on overflow or
 underflow, and `/` and `%` stop it on a zero divisor, instead of continuing with a wrong number.
+This includes `--release`, tests and unsafe modules. `--overflow=checked` makes this explicit.
+There is no global wrapping mode: neither a flag nor a package may opt out of checking.
 Comparisons produce `bool` values, which combine with `&&`, `||` and `!`.
 
 {{example:numbers}}

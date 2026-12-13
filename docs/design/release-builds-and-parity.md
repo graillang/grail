@@ -8,8 +8,8 @@ Machine: Ryzen 9 7900X, clang 23.1.4, under heavy shared load; timings ±25%.
 
 | # | Decision | Recommendation |
 |---|---|---|
-| R1 | What `--release` means | LLVM backend + `clang -O2` per module through the store, overflow wraps by default, no other semantic change. |
-| R2 | Overflow precedence | build-mode default < a package's `overflow` manifest key < `--overflow=` on the command line, except that a package that *pins* `overflow` keeps it for its own modules (see 2.3). |
+| R1 | What `--release` means | LLVM backend + `clang -O2` per module through the store, same checked arithmetic. |
+| R2 | Overflow | Checked everywhere; only named operations wrap. |
 | R3 | Runtime-error locations in release | Messages stay, `--> file:line` is lost in v1 (the site table is a native-stream artefact); restored later from LLVM debug locations. |
 | R4 | Release on macOS / Windows | Refused with a message in v1, no silent fallback to native. |
 | R5 | Release parity mechanism | One front-end fact - *this sequence's descriptor does not change here* - consumed by the LLVM lifter (load once, real pointers) and by the text optimiser (hoist the header loads). Not `--range-facts`. |
@@ -53,7 +53,7 @@ Grail tree it forwards to `test-native.mjs`, which already has `GRAIL_BACKEND=ll
 
 1. every unit is compiled with `--backend=llvm` and its `.s.ll` with `clang -O2 -c` (the same
    triple and `-march` rules `compile_mode` already picks; riscv64 `-march=rv64imafd -mabi=lp64d`);
-2. the default overflow mode is `wrap` (2.3);
+2. integer checks stay enabled (2.3);
 3. nothing else changes in meaning: the same checks (bounds, refinements that were not proved,
    checked conversions) stay, and their failures stop the program the same way.
 
@@ -83,38 +83,10 @@ as today's `--split` is with the LLVM path.
   `tools/native.mjs` uses today. The cost is clang's time on a large `.ll` (no parallelism); the
   fix is the same as for native (per-module effect summaries), not a release concern.
 
-### 2.3 Overflow: default, manifest key, flag, dependencies
+### 2.3 Overflow
 
-- **Default**: development `checked`, release `wrap`.
-- **Manifest**: `[package] overflow = "checked" | "wrap"` (new key in `package_key_ok`, a string
-  with exactly those values, refused otherwise).
-- **Flag**: `--overflow=checked|wrap` on the command line.
-- **Precedence per module**: the module's package pins it if its manifest has the key; else the
-  flag if given; else the build mode's default. Rationale for letting a pin beat the flag: a
-  package that sets `overflow = "wrap"` does so because its arithmetic is modular (a hash, a PRNG,
-  a codec) and is wrong under `checked`; a package that sets `checked` is asking for its
-  invariants to be enforced even in release. The flag is for the program's own code and for
-  packages that expressed no preference. (Owner decision R2: the alternative is "the flag beats
-  everything", simpler but able to break a wrap-pinned dependency.)
-- **How it reaches the compiler**: per module, the driver knows each group's package from the
-  resolver (`pkg.grl` gives each dependency a module root) and writes `--overflow=` on that
-  unit's command. In a single-run build (no store, `@no_alloc` programs, `--no-cache`) the compiler
-  needs a per-module table instead: `--overflow-module NAME=wrap` (repeatable), and `c.overflow`
-  becomes the mode of the module whose function is being emitted.
-- **Generics** (your position, which I share): a body has the mode of the module that *wrote* it.
-  The interface's template row carries `overflow`; an instantiation in module B of a template from
-  module A is emitted with A's mode. Front-end change: `c.overflow` is saved and set around the
-  emission of each specialisation from its template's row, as it is around each module in the
-  single-run case. Inlining across modes cannot happen today (the optimiser inlines within a unit)
-  **[A]**; if it ever does, the inlined body keeps its own checks, which is what the text already is.
-- **Interface header**: keep the field as the module's own mode (it is input to the unit key, and
-  `grail check --interface` should still say what it wrote), drop the refusal in
-  `native.grl:42480`. Must land with it: the prover no longer reading the mode
-  (`gaps12-prover`, as you say) - today offset facts are read only in checked builds, so a mixed
-  build would otherwise prove different things for the same body depending on who compiled it.
-- **Test**: a two-package program where the dependency pins `wrap` and computes a hash that
-  overflows, the root does a checked add that overflows: the dev build aborts at the root's add,
-  the release build too if the root pins `checked`, and the hash is identical in all modes.
+Every unit checks arithmetic, including dependencies. `--overflow=checked` and `overflow = "checked"`
+assert that invariant. Global wrapping is not supported. Use explicit `wrap_*` operations instead.
 
 ### 2.4 Runtime-error locations in release
 
