@@ -23511,6 +23511,38 @@ fn simd_c_line<a, b>(c: &a mut C, op: &b [u8], ty: u64, k: u64) {
     o(&mut c, line);
     return;
 }
+// Windows ARM64 calls (imports and pointers alike): words 0..7 in x0..x7 (the internal %rdi..%r11)
+// and the rest at [sp], [sp+8], ... in a 16-byte aligned area. There is no home space. Returns the
+// area's size for `win_arm_release`.
+fn win_arm_args<a, b>(c: &a mut C, args: &b u64[], first: u64) -> u64 {
+    count := args.len() - first;
+    mut area := 0;
+    if count > 8 {
+        area = 16 * ((count - 8 + 1) / 2);
+        o(&mut c, "cstack ");
+        on(&mut c, area);
+        c.out.push(10);
+        for k in count - 8 {
+            get(&mut c, args[first + 8 + k], "%rax");
+            ffi_store_stack(&mut c, 0, k * 8);
+        }
+    }
+    regs := ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9", "%r10", "%r11"];
+    for i in count {
+        if i < 8 {
+            get(&mut c, args[first + i], regs[i]);
+        }
+    }
+    return area;
+}
+fn win_arm_release<a>(c: &a mut C, area: u64) {
+    if area != 0 {
+        o(&mut c, "cunstack ");
+        on(&mut c, area);
+        c.out.push(10);
+    }
+    return;
+}
 // %rax -> the outgoing stack argument word at `offset` bytes above the stack pointer.
 fn ffi_store_stack<a>(c: &a mut C, x86: u64, offset: u64) {
     if x86 != 0 {
@@ -49383,20 +49415,10 @@ fn raw_builtin<a>(c: &a mut C, id: u64) -> Val {
             on(&mut c, size);
             o(&mut c, ",%rsp\n");
         } else {
-            if 0 < count {
-                get(&mut c, args[1], "%rdi");
-            }
-            if 1 < count {
-                get(&mut c, args[2], "%rsi");
-            }
-            if 2 < count {
-                get(&mut c, args[3], "%rdx");
-            }
-            if 3 < count {
-                get(&mut c, args[4], "%rcx");
-            }
+            area := win_arm_args(&mut c, &args, 1);
             get(&mut c, args[0], "%rax");
             o(&mut c, "wininvoke\n");
+            win_arm_release(&mut c, area);
         }
         return val(save(&mut c), 0);
     }
@@ -49404,31 +49426,11 @@ fn raw_builtin<a>(c: &a mut C, id: u64) -> Val {
         // Win64 ABI: RCX/RDX/R8/R9 plus stack arguments above 32 bytes of caller shadow space.
         count := args.len();
         if c.target == 4 {
-            // The lowered ARM64 sequence passes x0..x7, which is exactly the Win64 order.
-            if 0 < count {
-                get(&mut c, args[0], "%rdi");
-            }
-            if 1 < count {
-                get(&mut c, args[1], "%rsi");
-            }
-            if 2 < count {
-                get(&mut c, args[2], "%rdx");
-            }
-            if 3 < count {
-                get(&mut c, args[3], "%rcx");
-            }
-            if 4 < count {
-                get(&mut c, args[4], "%r8");
-            }
-            if 5 < count {
-                get(&mut c, args[5], "%r9");
-            }
-            if 6 < count {
-                get(&mut c, args[6], "%r10");
-            }
+            area := win_arm_args(&mut c, &args, 0);
             o(&mut c, "winimport ");
             o(&mut c, api);
             c.out.push(10);
+            win_arm_release(&mut c, area);
             return val(save(&mut c), 0);
         }
         // x86-64 Win64 ABI: RCX/RDX/R8/R9 plus stack arguments above 32 bytes of caller shadow space.

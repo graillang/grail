@@ -144,6 +144,7 @@
 - **Build cache:** An editor that saves by writing a temporary file and renaming it changes the directory timestamp. The module set is now resolved again only when a directory's list of names or a file's `module`/`use` lines change. A body edit saved this way no longer starts the compiler just to resolve modules.
 
 - **Definition nodes:** `grail check FILE --trace-reads OUT` writes a position-independent key for every declaration. Each key covers its tokens, positive and absent name lookups, applicable `impl` sets and recursive groups. The keys are not used for reuse yet; `tools/node-veto-test.mjs` checks them against compiler output. [Definition nodes](docs/design/edit-receipts.md#definition-nodes).
+- **Windows ARM64:** Win32 calls pass arguments past the seventh correctly (`x7`, then the stack), so `grail build`, processes and sockets work on ARM64 hardware. Pointer calls such as ConnectEx branch to the function, not through it.
 
 - **span, sched:** `span::Span`'s fields are private, so `span_of` is the only way to make one. `sched::Config` fields declare their defaults: `sched::Config { workers: 2, .. }`.
 

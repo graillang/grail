@@ -235,8 +235,9 @@ export async function check(compiler) {
       assert.match(assembly, /adrp? x9,rt_win_thread_start|rt_win_thread_start@PAGE|:lo12:rt_win_thread_start/, `${name}/${windowsAarch64}: entry does not publish the bridge`);
     }
     if (name === 'ffi-call-abi') {
-      // AAPCS64 for direct extern calls: floats in d/s registers, f32 narrowed, stack arguments.
-      for (const needle of ['fmov d1,x9', 'fcvt s1,d16', 'fmov x9,d0', 'sub sp,sp,#', 'str x9,[sp,#', 'sxtw x9,w9'])
+      // AAPCS64 for direct extern calls: floats in d/s registers, an f32 as its raw binary32 word,
+      // stack arguments.
+      for (const needle of ['fmov d1,x9', 'fmov s1,w9', 'fmov x9,d0', 'sub sp,sp,#', 'str x9,[sp,#', 'sxtw x9,w9'])
         assert.ok(assembly.includes(needle), `${name}/${windowsAarch64}: missing ${needle}`);
     }
 
@@ -254,7 +255,7 @@ export async function check(compiler) {
 
     if (test.com) {
       assert.ok(assembly.includes('bl grail_com_make_object'), `${name}/${windowsAarch64}: shim is not called directly`);
-      assert.ok(assembly.includes('ldr x16,[x9]'), `${name}/${windowsAarch64}: vtable call does not load the slot`);
+      assert.ok(assembly.includes('mov x16,x9\nblr x16'), `${name}/${windowsAarch64}: vtable call does not branch to the loaded pointer`);
       assert.ok(assembly.includes('blr x16'), `${name}/${windowsAarch64}: vtable call is not indirect`);
     }
     const object = inspectObject(built.object);
