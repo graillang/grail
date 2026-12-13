@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Float bit names:** the standard library, tests and book use `to_bits()` (exact) and `canonical_bits()` (one NaN) on floats. The older float `bits()`/`exact_bits()` spellings remain only until the next bootstrap reseed.
+
 - **Breaking: closures borrow what they capture.** A closure reads a captured binding through a shared borrow and writes it through an exclusive one, so `|| { n += 1 }` changes the caller's `n`, and the loans end at the closure's last use. A closure that outlives its captures - returned, stored, sent to a thread or a pool job - lists them: `[copy n, move data] || ..`; the error names the borrow and spells the list (`write [copy n] here`). A local function takes a list too: `[copy k] fn tri(n: u64) -> u64 { .. }`. `thread_spawn_raw` refuses a closure that borrows a local (the compiler's own worker spawn borrowed a loop-reused local). `grail fmt` never breaks a line inside a capture list. [Book](book/chapters/closures.md).
 
 - **Faster release builds without LTO:** float comparisons, `sqrt`, `is_finite` and float/integer conversions are compiled in line instead of calling the runtime, so a `--release --lto=off` build (as Mothership ships) renders audio 1.5× faster, within 5% of ThinLTO. A failed float-to-integer conversion in such a build reports its own line. [Numbers](docs/design/performance-1.0.md).

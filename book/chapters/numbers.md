@@ -64,7 +64,7 @@ Each integer type names its limits: `u8::MAX`, `i64::MIN`, and `u32::BITS` (the 
 A suffix such as `200u8` or `-12i32` fixes a literal's type, and an unsuffixed literal next to a sized
 value takes that value's type, checked to fit. Nothing converts implicitly: `small.u16()` converts and
 stops the program if the value does not fit, `300.wrap_u8()` deliberately keeps the low bits, and
-`x.bits()` gives the raw 64-bit pattern (`x.to_bits()` on a float, and `f64::from_bits(b)` back). `&`, `|`, `^`, `<<` and `>>` work on integers; `>>` keeps a
+`x.bits()` gives an integer's raw 64-bit pattern (a float has `x.to_bits()` and `x.canonical_bits()`, and `f64::from_bits(b)` back). `&`, `|`, `^`, `<<` and `>>` work on integers; `>>` keeps a
 signed value's sign. A shift's amount is a bit count of any unsigned type (`x << n` with `x: u32`
 and `n: u64`); shifting by the width or more stops the program.
 
@@ -118,7 +118,7 @@ fn main() {
 (`ratio: f32 = 0.1`). Every result is rounded to `f32`, and an `f32[]` stores 4 bytes per element.
 The `from_bits` and `to_bits` pair is exact. Passing a float through a function, a record,
 a collection or a vector lane preserves even the sign and payload of a signaling NaN. Use
-`bits()` instead to read any NaN as the same positive quiet NaN.
+`canonical_bits()` instead to read any NaN as the same positive quiet NaN.
 `char` is a Unicode scalar value: `'ï'` is a `char`, while an ASCII literal such as `'g'` is a byte
 unless a `char` context adopts it. Characters compare with `<` and `==`, convert with `c.u32()` and the
 checked `n.char()`, and offer `is_alphabetic`, `is_whitespace`, `to_upper`, `to_lower`, `to_digit(radix)`,
