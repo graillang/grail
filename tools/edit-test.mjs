@@ -1,0 +1,127 @@
+// `grail edit`: conditional declaration edits and their receipts (docs/design/edit-receipts.md).
+// Every case runs the real CLI on a two-module program and reads the receipt it prints.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { buildCompiler, root } from './native.mjs';
+
+const grail = buildCompiler();
+const dir = mkdtempSync(join(root, '.work/edit-test-'));
+const env = { ...process.env, GRAIL_HOME: root };
+const A = `module a;
+// helper
+pub fn f(x: u64) -> u64 { x + 1 }
+fn g() -> u64 { 2 }
+unsafe fn raw() -> u64 { 7 }
+pub struct Foo { v: u64 }
+impl Foo { pub fn m(&self) -> u64 { self.v } }
+`;
+const MAIN = 'use a;\nfn main() { println(a::f(1)); }\n';
+function reset() {
+  writeFileSync(join(dir, 'a.grl'), A);
+  writeFileSync(join(dir, 'main.grl'), MAIN);
+}
+function grailRun(args) {
+  return spawnSync(grail, ['edit', '--module-root', '.', 'main.grl', ...args], { cwd: dir, env, encoding: 'utf8' });
+}
+function list() {
+  const out = grailRun([]);
+  assert.equal(out.status, 0, out.stdout + out.stderr);
+  const lines = out.stdout.trim().split('\n');
+  assert.equal(lines[0], 'grail-edit 1');
+  const rootLine = lines.find(l => l.startsWith('root ')).split(' ')[1];
+  const files = Object.fromEntries(lines.filter(l => l.startsWith('file ')).map(l => l.split(' ').slice(1)));
+  const decls = Object.fromEntries(lines.filter(l => l.startsWith('decl ')).map(l => {
+    const [, key, kind, name, at] = l.split(' ');
+    return [name, { key, kind, file: at.replace(/:\d+:\d+$/, '') }];
+  }));
+  return { root: rootLine, files, decls };
+}
+function edit(name, text, extra = [], state = list()) {
+  const d = state.decls[name];
+  assert.ok(d, `no declaration ${name}: ${Object.keys(state.decls).join(', ')}`);
+  writeFileSync(join(dir, 'new.txt'), text);
+  const out = grailRun(['--base', state.root, '--decl', d.key, '--version', state.files[d.file], '--with', 'new.txt', ...extra]);
+  const lines = out.stdout.trim().split('\n');
+  assert.equal(lines[0], 'grail-edit-receipt 1', out.stdout + out.stderr);
+  const field = key => lines.filter(l => l.startsWith(key + ' ')).map(l => l.slice(key.length + 1));
+  return { status: out.status, out: out.stdout, field, state: field('status')[0] };
+}
+let checks = 0;
+try {
+  reset();
+  // Anchors are nominal: a leading comment and an edit elsewhere leave every key where it was.
+  const first = list();
+  for (const name of ['a::f', 'a::g', 'a::raw', 'a::Foo', 'a::Foo::m', 'main::main']) assert.ok(first.decls[name], name);
+  writeFileSync(join(dir, 'a.grl'), '// leading comment\n' + A);
+  const moved = list();
+  assert.notEqual(moved.root, first.root, 'a moved file is a new root');
+  for (const name of Object.keys(first.decls)) assert.equal(moved.decls[name].key, first.decls[name].key, `${name} kept its key`);
+  checks += 2;
+  reset();
+
+  // A body edit: published, contract unchanged, and the caller is still named as a reader.
+  const body = edit('a::f', 'pub fn f(x: u64) -> u64 { x + 2 }');
+  assert.equal(body.status, 0, body.out);
+  assert.equal(body.state, 'published');
+  assert.deepEqual(body.field('contract'), ['unchanged']);
+  assert.deepEqual(body.field('affected'), ['a implementation changed']);
+  assert.ok(body.field('reads').some(l => l.includes('(main) names a::f')), body.out);
+  assert.match(body.field('tests')[0], /^not-run/);
+  assert.match(readFileSync(join(dir, 'a.grl'), 'utf8'), /x \+ 2/);
+  checks += 6;
+
+  // Undo returns the original root.
+  const undo = edit('a::f', 'pub fn f(x: u64) -> u64 { x + 1 }');
+  assert.equal(undo.state, 'published');
+  assert.equal(list().root, first.root, 'undo restores the base root');
+  checks += 2;
+
+  // A signature edit that breaks the caller: a failed preview, nothing written, the contract delta
+  // and the caller's diagnostic in the receipt.
+  const sig = edit('a::f', 'pub fn f(x: u64, y: u64) -> u64 { x + y }');
+  assert.equal(sig.status, 1, sig.out);
+  assert.equal(sig.state, 'failed-preview');
+  assert.ok(sig.field('contract +').some(l => l.includes('(u64,u64)')), sig.out);
+  assert.ok(sig.field('affected').includes('main uses a: contract changed'), sig.out);
+  assert.ok(sig.field('diagnostic').some(l => l.includes('"file":"main.grl"')), sig.out);
+  assert.equal(readFileSync(join(dir, 'a.grl'), 'utf8'), A, 'a failed preview writes nothing');
+  checks += 6;
+
+  // Stale requests are refused before anything is staged.
+  const stale = list();
+  writeFileSync(join(dir, 'main.grl'), MAIN + '// moved\n');
+  const root2 = edit('a::g', 'fn g() -> u64 { 3 }', [], stale);
+  assert.equal(root2.status, 3);
+  assert.deepEqual(root2.field('reason'), ['stale-root']);
+  reset();
+  const current = list();
+  const version = edit('a::g', 'fn g() -> u64 { 3 }', [], { ...current, files: { ...current.files, './a.grl': '0'.repeat(64) } });
+  assert.deepEqual(version.field('reason'), ['stale-version']);
+  const unknown = edit('a::g', 'fn g() -> u64 { 3 }', [], { ...current, decls: { 'a::g': { ...current.decls['a::g'], key: 'f'.repeat(64) } } });
+  assert.deepEqual(unknown.field('reason'), ['unknown-decl']);
+  assert.equal(readFileSync(join(dir, 'a.grl'), 'utf8'), A);
+  checks += 4;
+
+  // A dry run checks and reports without writing.
+  const dry = edit('a::g', 'fn g() -> u64 { 3 }', ['--dry-run']);
+  assert.equal(dry.state, 'preview');
+  assert.equal(readFileSync(join(dir, 'a.grl'), 'utf8'), A);
+  checks += 2;
+
+  // Trust deltas are visible even when the contract does not move.
+  const trust = edit('a::g', 'fn g() -> u64 { unsafe { raw() } }');
+  assert.equal(trust.state, 'published', trust.out);
+  assert.ok(trust.field('trust').includes('g unsafe 0 -> 1 host 0 -> 0'), trust.out);
+  checks += 2;
+
+  // A method is reached through a type the scan cannot see: every user of its module is a reader.
+  const method = edit('a::Foo::m', 'pub fn m(&self) -> u64 { self.v + 1 }');
+  assert.equal(method.state, 'published', method.out);
+  assert.ok(method.field('reads').includes('main uses a: may call method Foo::m'), method.out);
+  checks += 2;
+  console.log(`edit: ${checks} receipt checks passed`);
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

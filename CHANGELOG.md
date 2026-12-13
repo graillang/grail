@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Conditional edits:** `grail edit FILE` lists the program root, file versions and stable declaration keys. `grail edit FILE --base ROOT --decl KEY --version V --with NEW` replaces one declaration only if the program still matches. It checks the old and new programs and prints a receipt with contract and trust changes, affected modules, readers and diagnostics. Stale requests are rejected and failed previews do not write. [Edit receipts](docs/design/edit-receipts.md).
+
 - **Release cache:** Moving code without changing it (for example, adding a comment above it) no longer recompiles cached LLVM parts. Bounds failures, stack-fault entries and DWARF lines still report the new location.
 
 - **C link inputs:** an unused declaration no longer links its library or object. Standalone `extern "C" lib "...";` remains an explicit module requirement.

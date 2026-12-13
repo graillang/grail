@@ -11296,6 +11296,7 @@ fn help() {
     say(
         "  grail check --interface DIR --verify   refuse an interface that disagrees with its sources"
     );
+    say("  grail edit FILE.grl [--base ROOT --decl KEY --version V --with NEW [--dry-run]]   conditional edit with a receipt");
     say("  grail debug lines|info BINARY     print DWARF line rows or .debug_info");
     say(
         "  grail cache prune [--keep N]       drop cache entries no build used in the last N (10)"
@@ -11355,8 +11356,869 @@ fn iface_command<a>(args: &a u8[][]) -> u64 {
     mut argv := u8[][host::exe_path(), flag, item(&args, 1)];
     return host::command(argv);
 }
+// ---- `grail edit`: conditional declaration edits with receipts ---------------------------------
+// docs/design/edit-receipts.md. `grail edit FILE` lists the program's root, each source version and
+// the declarations of the program's own files. `grail edit FILE --base ROOT --decl KEY --version V
+// --with NEW` replaces that declaration only while all three still match. It checks the staged
+// program beside an unedited copy, then publishes by compare-and-swap or returns a failed preview.
+// Nothing is reused: both checks run in full, so the receipt never rests on a cache hit.
+struct EditFile {
+    path: u8[],
+    module: u8[],
+    uses: u8[][],
+    version: u8[],
+    text: u8[],
+    own: bool
+}
+struct EditDecl {
+    key: u8[],
+    module: u8[],
+    kind: u8[],
+    name: u8[],
+    file: u8[],
+    start: u64,
+    end: u64,
+    line: u64,
+    col: u64,
+    unsafe_words: u64,
+    host_words: u64
+}
+fn edit_is<a, b, d>(src: &a [u8], toks: &b lexer::Token[], i: u64, word: &d [u8]) -> bool {
+    return (i < toks.len()) && (toks[i].kind == 1) && eq(src[toks[i].start..toks[i].end], word);
+}
+// The index of the bracket that closes the one at `open`, or the token count when none does.
+fn edit_close<a>(toks: &a lexer::Token[], open: u64) -> u64 {
+    mut depth: u64 = 0;
+    mut i := open;
+    while (i < toks.len()) && (toks[i].kind != 0) {
+        k := toks[i].kind;
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            if depth > 0 {
+                depth -= 1;
+            }
+            if depth == 0 {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return toks.len();
+}
+// The token after a declaration starting at `i`: the closing brace of a block declaration, else
+// the `;` at bracket depth 0.
+fn edit_item_end<a>(toks: &a lexer::Token[], i: u64, hi: u64, block: bool) -> u64 {
+    mut j := i;
+    while (j < hi) && (toks[j].kind != 0) {
+        k := toks[j].kind;
+        if k == 59 {
+            return j + 1;
+        }
+        if (k == 40) || (k == 91) || (k == 123) {
+            close := edit_close(toks, j);
+            if close >= hi {
+                return hi;
+            }
+            if (k == 123) && block {
+                if (close + 1 < hi) && (toks[close + 1].kind == 59) {
+                    return close + 2;
+                }
+                return close + 1;
+            }
+            j = close + 1;
+            continue;
+        }
+        j += 1;
+    }
+    return j;
+}
+fn edit_keyword<a>(word: &a [u8]) -> bool {
+    return eq(word, "fn")
+        || eq(word, "struct")
+        || eq(word, "record")
+        || eq(word, "enum")
+        || eq(word, "error")
+        || eq(word, "union")
+        || eq(word, "interface")
+        || eq(word, "handle")
+        || eq(word, "test")
+        || eq(word, "invariant")
+        || eq(word, "witness");
+}
+fn edit_count<a, b, d>(src: &a [u8], toks: &b lexer::Token[], lo: u64, hi: u64, word: &d [u8]) -> u64 {
+    mut n: u64 = 0;
+    for i in lo..hi {
+        if edit_is(src, toks, i, word) {
+            n += 1;
+        }
+    }
+    return n;
+}
+// Top-level declarations of one file, and the methods inside its `impl` blocks, named under
+// `owner` (`impl Shape for Square::area`).
+fn edit_scan<a, b, d, e>(src: &a [u8], toks: &b lexer::Token[], lo: u64, hi: u64, owner: &d [u8], file: &d [u8], module: &d [u8], out: &e mut EditDecl[]) {
+    mut i := lo;
+    while (i < hi) && (toks[i].kind != 0) {
+        first := i;
+        mut moving := true;
+        while moving && (i < hi) {
+            moving = false;
+            if (toks[i].kind == 64) && (i + 1 < hi) && (toks[i + 1].kind == 1) {
+                i += 2;
+                if (i < hi) && (toks[i].kind == 40) {
+                    i = edit_close(toks, i) + 1;
+                }
+                moving = true;
+            } else if edit_is(src, toks, i, "pub") || edit_is(src, toks, i, "unsafe") || edit_is(src, toks, i, "extern") || edit_is(src, toks, i, "export") {
+                i += 1;
+                if (i < hi) && (toks[i].kind == 3) {
+                    i += 1;
+                }
+                moving = true;
+            }
+        }
+        if (i >= hi) || (toks[i].kind == 0) {
+            break;
+        }
+        mut kind := u8[];
+        mut name := u8[];
+        mut block := true;
+        mut body: u64 = hi;
+        if toks[i].kind == 1 {
+            word := copy(src[toks[i].start..toks[i].end]);
+            if (i + 1 < hi) && ((toks[i + 1].kind == 261) || (toks[i + 1].kind == 58)) && !edit_keyword(word) {
+                kind = copy("const");
+                name = word;
+                block = false;
+            } else if eq(word, "impl") {
+                kind = word;
+                mut j := i + 1;
+                while (j < hi) && (toks[j].kind != 123) && (toks[j].kind != 59) && (toks[j].kind != 0) {
+                    if name.len() != 0 {
+                        name.push(32);
+                    }
+                    push_bytes(&mut name, src[toks[j].start..toks[j].end]);
+                    j += 1;
+                }
+                body = j;
+            } else if eq(word, "use") || eq(word, "module") || eq(word, "const") || eq(word, "static") || eq(word, "type") {
+                block = false;
+                mut j := i + 1;
+                if eq(word, "use") || eq(word, "module") {
+                    while (j < hi) && (toks[j].kind != 59) && (toks[j].kind != 0) {
+                        push_bytes(&mut name, src[toks[j].start..toks[j].end]);
+                        j += 1;
+                    }
+                } else if (j < hi) && (toks[j].kind == 1) {
+                    name = copy(src[toks[j].start..toks[j].end]);
+                }
+                kind = word;
+            } else if edit_keyword(word) {
+                if (i + 1 < hi) && (toks[i + 1].kind == 1) {
+                    name = copy(src[toks[i + 1].start..toks[i + 1].end]);
+                }
+                kind = word;
+            }
+        }
+        if kind.len() == 0 {
+            i += 1;
+            continue;
+        }
+        end := edit_item_end(toks, i, hi, block);
+        mut qualified := copy(owner);
+        if qualified.len() != 0 {
+            push_bytes(&mut qualified, "::");
+        }
+        push_bytes(&mut qualified, name);
+        mut stop := src.len();
+        if end < toks.len() {
+            stop = toks[end - 1].end;
+        }
+        out.push(EditDecl {
+            key: u8[],
+            module: copy(module),
+            kind: kind.copy(),
+            name: qualified.copy(),
+            file: copy(file),
+            start: toks[first].start,
+            end: stop,
+            line: toks[first].line,
+            col: toks[first].col,
+            unsafe_words: edit_count(src, toks, first, end, "unsafe"),
+            host_words: edit_count(src, toks, first, end, "host")
+        });
+        if eq(kind, "impl") && (body < end) && (toks[body].kind == 123) {
+            close := edit_close(toks, body);
+            edit_scan(src, toks, body + 1, close, qualified, file, module, &mut out);
+        }
+        if end <= i {
+            i += 1;
+        } else {
+            i = end;
+        }
+    }
+    return;
+}
+// The nominal anchor: module, kind, qualified name and the ordinal among equal anchors, each
+// length-delimited under a versioned tag. An edit elsewhere in the file does not move it.
+fn edit_key<a>(d: &a EditDecl, ordinal: u64) -> u8[] {
+    mut buf := copy("grail-decl 1\n");
+    for part in 3 {
+        mut field := d.module.copy();
+        if part == 1 {
+            field = d.kind.copy();
+        } else if part == 2 {
+            field = d.name.copy();
+        }
+        cache_decimal(&mut buf, field.len());
+        buf.push(58);
+        push_bytes(&mut buf, field);
+    }
+    cache_decimal(&mut buf, ordinal);
+    return store_hash(buf);
+}
+fn edit_decls<a>(files: &a EditFile[]) -> EditDecl[] {
+    mut out := EditDecl[];
+    for i in files.len() {
+        if files[i].own {
+            toks := lexer::tokenize(files[i].text);
+            edit_scan(files[i].text, &toks, 0, toks.len(), "", files[i].path, files[i].module, &mut out);
+        }
+    }
+    for i in out.len() {
+        mut ordinal: u64 = 0;
+        for j in i {
+            if eq(out[j].module, out[i].module) && eq(out[j].kind, out[i].kind) && eq(out[j].name, out[i].name) {
+                ordinal += 1;
+            }
+        }
+        out[i].key = edit_key(&out[i], ordinal);
+    }
+    return out;
+}
+// A file the edit may change: the program's own, not the runtime or the standard library.
+fn edit_own<a, b>(h: &a Home, path: &b [u8]) -> bool {
+    if starts(path, h.std) || starts(path, dirname(h.runtime)) {
+        return false;
+    }
+    if (path.len() != 0) && (path[0] == 47) {
+        return starts(path, cat(host::cwd(), "/"));
+    }
+    return true;
+}
+// Every file the check reads, as the compiler resolves the module set.
+fn edit_program<a, b, d>(h: &a Home, o: &b Options, entry: &d [u8]) -> EditFile[] {
+    host::mkdir("target");
+    asm := path_join("target", cat(basename(entry), ".edit.s"));
+    mut none := u8[][];
+    command := build_argv(h: &h, entry: entry, modules: &none, asm: asm[..], target: o.target[..], flags: flag_bits(&o, check_only: true));
+    at := source_start(&command, asm);
+    mut store := Cache {
+        root: u8[],
+        cwd: host::cwd(),
+        hits: 0,
+        misses: 0,
+        names: u8[][],
+        quiet: 1,
+        seen_paths: u8[][],
+        seen_stamps: u8[][],
+        seen: FileInfo[],
+        seen_filed: u64[],
+        seen_scanned: u64[],
+        seen_slots: u64[],
+        pend_notes: u8[][],
+        pend_bodies: u8[][],
+        pend_waits: u8[][][],
+    };
+    groups := resolved_groups(&mut store, &command, at, cat(asm, ".inputs"));
+    mut files := EditFile[];
+    for g in groups.len() {
+        for k in groups[g].files.len() {
+            path := groups[g].files[k].copy();
+            text := read_if_present(path);
+            mut uses := u8[][];
+            for u in groups[g].uses.len() {
+                uses.push(groups[g].uses[u].copy());
+            }
+            files.push(EditFile {
+                path: path.copy(),
+                module: groups[g].name.copy(),
+                uses: uses,
+                version: store_hash(text),
+                text: text,
+                own: edit_own(&h, path)
+            });
+        }
+    }
+    return files;
+}
+fn edit_root<a>(files: &a EditFile[]) -> u8[] {
+    mut buf := copy("grail-root 1\n");
+    for i in files.len() {
+        cache_decimal(&mut buf, files[i].path.len());
+        buf.push(58);
+        push_bytes(&mut buf, files[i].path);
+        push_bytes(&mut buf, files[i].version);
+        buf.push(10);
+    }
+    return store_hash(buf);
+}
+// Where a path of the program lives in a staged copy: relative paths and paths under the working
+// directory move into `dir`; anything else (the standard library) stays where it is.
+fn edit_staged<a, b>(path: &a [u8], dir: &b [u8]) -> u8[] {
+    if (path.len() != 0) && (path[0] == 47) {
+        prefix := cat(host::cwd(), "/");
+        if starts(path, prefix) {
+            return path_join(dir, tail_from(path, prefix.len()));
+        }
+        return copy(path);
+    }
+    return path_join(dir, path);
+}
+fn edit_clear<a>(dir: &a [u8]) {
+    names := host::list_dir(dir);
+    for i in names.len() {
+        name := item(&names, i);
+        if eq(name, ".") || eq(name, "..") {
+            continue;
+        }
+        path := path_join(dir, name);
+        if host::remove(path, 0) != 0 {
+            edit_clear(path);
+        }
+    }
+    host::remove(dir, 1);
+    return;
+}
+// A copy of the program's own files, and the files they embed, with `file` holding `text`.
+fn edit_stage<a, b, d, e>(files: &a EditFile[], dir: &b [u8], file: &d [u8], text: &e [u8]) -> bool {
+    mut store := Cache {
+        root: u8[],
+        cwd: host::cwd(),
+        hits: 0,
+        misses: 0,
+        names: u8[][],
+        quiet: 1,
+        seen_paths: u8[][],
+        seen_stamps: u8[][],
+        seen: FileInfo[],
+        seen_filed: u64[],
+        seen_scanned: u64[],
+        seen_slots: u64[],
+        pend_notes: u8[][],
+        pend_bodies: u8[][],
+        pend_waits: u8[][][],
+    };
+    for i in files.len() {
+        if !files[i].own {
+            continue;
+        }
+        dest := edit_staged(files[i].path, dir);
+        cache_mkdirs(dirname(dest));
+        if eq(files[i].path, file) {
+            host::write_file(dest, text);
+        } else {
+            host::write_file(dest, files[i].text);
+        }
+        info := cache_file_info(&mut store, files[i].path, true);
+        if info.embed_untracked {
+            return false;
+        }
+        for e in info.embeds.len() {
+            asset := resolve_embed_path(files[i].path, info.embeds[e]);
+            if host::exists(asset) != 0 {
+                target := edit_staged(asset, dir);
+                cache_mkdirs(dirname(target));
+                host::write_file(target, host::read_file(asset));
+            }
+        }
+    }
+    return true;
+}
+// One check of a staged copy: interfaces under `dir/interfaces`, diagnostics as JSON records.
+fn edit_check<a, b, d>(h: &a Home, o: &b Options, dir: &d [u8]) -> u64 {
+    mut staged := Home { runtime: h.runtime.copy(), std: h.std.copy(), roots: u8[][] };
+    for r in h.roots.len() {
+        staged.roots.push(edit_staged(item(&h.roots, r), dir));
+    }
+    entry := edit_staged(o.file, dir);
+    host::mkdir(path_join(dir, "target"));
+    out := path_join(dir, cat("target/", basename(o.file)));
+    ifaces := path_join(dir, "interfaces");
+    diag := path_join(dir, "diagnostics.json");
+    host::write_file(diag, "");
+    mut none := u8[][];
+    return compile_mode(
+        h: &staged,
+        entry: entry[..],
+        modules: &none,
+        output: out[..],
+        target: o.target[..],
+        flags: flag_bits(&o, check_only: true),
+        iface: ifaces[..],
+        diag: diag[..],
+        force_emit: true
+    );
+}
+// A module's checked interface as `grail iface dump` renders it, without the lines that name its
+// sources: what the module promises, not where it came from.
+fn edit_contract<a, b>(dir: &a [u8], module: &b [u8]) -> u8[][] {
+    iface := path_join(path_join(dir, "interfaces"), cat(module, ".iface"));
+    mut lines := u8[][];
+    if host::exists(iface) == 0 {
+        return lines;
+    }
+    listing := cat(iface, ".dump");
+    argv := u8[][copy("sh"), copy("-c"), copy("exec \"$0\" --iface-dump \"$1\" > \"$2\""), host::exe_path(), iface.copy(), listing.copy()];
+    if host::command(argv) != 0 {
+        return lines;
+    }
+    text := read_if_present(listing);
+    mut start: u64 = 0;
+    for i in text.len() + 1 {
+        if (i == text.len()) || (text[i] == 10) {
+            line := copy(text[start..i]);
+            start = i + 1;
+            if (line.len() == 0) || starts(line, "grail-interface") || starts(line, "source") || starts(line, "digest") {
+                continue;
+            }
+            lines.push(line);
+        }
+    }
+    return lines;
+}
+fn edit_has<a, b>(lines: &a u8[][], line: &b [u8]) -> bool {
+    for i in lines.len() {
+        if eq(lines[i], line) {
+            return true;
+        }
+    }
+    return false;
+}
+fn edit_replace<a, b>(text: &a [u8], from: &b [u8]) -> u8[] {
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i < text.len() {
+        if (from.len() != 0) && (i + from.len() <= text.len()) && eq(text[i..i + from.len()], from) {
+            i += from.len();
+            continue;
+        }
+        out.push(text[i]);
+        i += 1;
+    }
+    return out;
+}
+fn edit_field<a, b, d>(r: &a mut u8[], key: &b [u8], value: &d [u8]) {
+    push_bytes(&mut r, key);
+    r.push(32);
+    push_bytes(&mut r, value);
+    r.push(10);
+    return;
+}
+// Who reads the edited declaration, as reason edges for the tests that must run again even when
+// its contract did not move: `a::f` from another module, and the declarations of its own module
+// that name `f`. A method is reached through a value's type, which this scan cannot see, so every
+// module that uses its module counts instead. A same-named local is counted too: the list may be
+// wider than the truth, never narrower.
+fn edit_readers<a, b, d, e>(files: &a EditFile[], decls: &b EditDecl[], d: &d EditDecl, r: &e mut u8[]) {
+    mut leaf := u8[];
+    mut method := false;
+    for i in d.name.len() {
+        if d.name[i] == 58 {
+            method = true;
+            leaf = u8[];
+        } else {
+            leaf.push(d.name[i]);
+        }
+    }
+    for f in files.len() {
+        if !files[f].own {
+            continue;
+        }
+        toks := lexer::tokenize(files[f].text);
+        if eq(files[f].module, d.module) {
+            for k in decls.len() {
+                if !eq(decls[k].file, files[f].path) || eq(decls[k].key, d.key) || eq(decls[k].kind, "impl") {
+                    continue;
+                }
+                mut named := false;
+                for i in toks.len() {
+                    if (toks[i].start >= decls[k].start) && (toks[i].end <= decls[k].end) && edit_is(files[f].text, &toks, i, leaf) {
+                        named = true;
+                    }
+                }
+                if named {
+                    mut why := decls[k].module.copy();
+                    push_bytes(&mut why, "::");
+                    push_bytes(&mut why, decls[k].name);
+                    push_bytes(&mut why, " names ");
+                    push_bytes(&mut why, leaf);
+                    edit_field(&mut r, "reads", why);
+                }
+            }
+        } else if method {
+            if edit_has(&files[f].uses, d.module) {
+                mut why := files[f].module.copy();
+                push_bytes(&mut why, " uses ");
+                push_bytes(&mut why, d.module);
+                push_bytes(&mut why, ": may call method ");
+                push_bytes(&mut why, d.name);
+                edit_field(&mut r, "reads", why);
+            }
+        } else {
+            mut named := false;
+            for i in toks.len() {
+                if edit_is(files[f].text, &toks, i, d.module) && (i + 2 < toks.len()) && (toks[i + 1].kind == 260) && edit_is(files[f].text, &toks, i + 2, leaf) {
+                    named = true;
+                }
+            }
+            if named {
+                mut why := files[f].path.copy();
+                push_bytes(&mut why, " (");
+                push_bytes(&mut why, files[f].module);
+                push_bytes(&mut why, ") names ");
+                push_bytes(&mut why, d.module);
+                push_bytes(&mut why, "::");
+                push_bytes(&mut why, leaf);
+                edit_field(&mut r, "reads", why);
+            }
+        }
+    }
+    return;
+}
+fn edit_usage() -> u64 {
+    say("usage: grail edit FILE.grl [--module-root DIR]                      list root, versions and declarations");
+    say("       grail edit FILE.grl --base ROOT --decl KEY --version V --with NEW [--dry-run]");
+    return 2;
+}
+fn edit_command<a>(args: &a u8[][]) -> u64 {
+    mut base := u8[];
+    mut key := u8[];
+    mut version := u8[];
+    mut with := u8[];
+    mut dry := false;
+    mut rest := u8[][];
+    mut i: u64 = 0;
+    while i < args.len() {
+        a := item(&args, i);
+        if (eq(a, "--base") || eq(a, "--decl") || eq(a, "--version") || eq(a, "--with")) && (i + 1 < args.len()) {
+            v := item(&args, i + 1);
+            if eq(a, "--base") {
+                base = v;
+            } else if eq(a, "--decl") {
+                key = v;
+            } else if eq(a, "--version") {
+                version = v;
+            } else {
+                with = v;
+            }
+            i += 2;
+            continue;
+        }
+        if eq(a, "--dry-run") {
+            dry = true;
+        } else {
+            rest.push(a);
+        }
+        i += 1;
+    }
+    o := options(&rest);
+    if o.file.len() == 0 {
+        return edit_usage();
+    }
+    mut h := home();
+    for r in o.roots.len() {
+        h.roots.push(item(&o.roots, r).copy());
+    }
+    if h.runtime.len() == 0 {
+        return 1;
+    }
+    files := edit_program(&h, &o, o.file);
+    if files.len() == 0 {
+        return 1;
+    }
+    root := edit_root(&files);
+    decls := edit_decls(&files);
+    if (base.len() == 0) && (key.len() == 0) && (version.len() == 0) && (with.len() == 0) {
+        mut list := copy("grail-edit 1\n");
+        edit_field(&mut list, "root", root);
+        for f in files.len() {
+            if files[f].own {
+                mut row := files[f].path.copy();
+                row.push(32);
+                push_bytes(&mut row, files[f].version);
+                edit_field(&mut list, "file", row);
+            }
+        }
+        for d in decls.len() {
+            mut row := decls[d].key.copy();
+            row.push(32);
+            push_bytes(&mut row, decls[d].kind);
+            row.push(32);
+            push_bytes(&mut row, decls[d].module);
+            push_bytes(&mut row, "::");
+            push_bytes(&mut row, decls[d].name);
+            row.push(32);
+            push_bytes(&mut row, decls[d].file);
+            row.push(58);
+            push_bytes(&mut row, decimal(decls[d].line));
+            row.push(58);
+            push_bytes(&mut row, decimal(decls[d].col));
+            edit_field(&mut list, "decl", row);
+        }
+        host::print(list);
+        return 0;
+    }
+    if (base.len() == 0) || (key.len() == 0) || (version.len() == 0) || (with.len() == 0) {
+        return edit_usage();
+    }
+    if host::exists(with) == 0 {
+        say(cat("grail edit: cannot read ", with));
+        return 2;
+    }
+    mut r := copy("grail-edit-receipt 1\n");
+    edit_field(&mut r, "base-root", base);
+    if !eq(base, root) {
+        edit_field(&mut r, "status", "rejected");
+        edit_field(&mut r, "reason", "stale-root");
+        edit_field(&mut r, "root", root);
+        host::print(r);
+        return 3;
+    }
+    mut di := decls.len();
+    for d in decls.len() {
+        if eq(decls[d].key, key) {
+            di = d;
+        }
+    }
+    if di == decls.len() {
+        edit_field(&mut r, "status", "rejected");
+        edit_field(&mut r, "reason", "unknown-decl");
+        edit_field(&mut r, "decl", key);
+        host::print(r);
+        return 3;
+    }
+    d := &decls[di];
+    mut fi := files.len();
+    for f in files.len() {
+        if eq(files[f].path, d.file) {
+            fi = f;
+        }
+    }
+    if (fi == files.len()) || !eq(files[fi].version, version) {
+        edit_field(&mut r, "status", "rejected");
+        edit_field(&mut r, "reason", "stale-version");
+        mut row := d.file.copy();
+        row.push(32);
+        if fi < files.len() {
+            push_bytes(&mut row, files[fi].version);
+        }
+        edit_field(&mut r, "file", row);
+        host::print(r);
+        return 3;
+    }
+    old := files[fi].text.copy();
+    mut replacement := host::read_file(with);
+    if (replacement.len() != 0) && (replacement[replacement.len() - 1] == 10) {
+        replacement.pop();
+    }
+    mut text := copy(old[0..d.start]);
+    push_bytes(&mut text, replacement);
+    push_bytes(&mut text, old[d.end..old.len()]);
+    // The staged pair: one unedited, one edited, both outside the sources.
+    mut stage := path_join("target", cat("edit.", own_pid()));
+    mut attempt: u64 = 0;
+    while host::create_dir(stage) != 0 {
+        attempt += 1;
+        stage = path_join("target", cat(cat("edit.", own_pid()), cat(".", decimal(attempt))));
+    }
+    before := path_join(stage, "base");
+    after := path_join(stage, "edit");
+    if !edit_stage(&files, before, d.file, old) || !edit_stage(&files, after, d.file, text) {
+        edit_clear(stage);
+        edit_field(&mut r, "status", "rejected");
+        edit_field(&mut r, "reason", "untracked-embed");
+        host::print(r);
+        return 3;
+    }
+    base_rc := edit_check(&h, &o, before);
+    rc := edit_check(&h, &o, after);
+    // Old and new declarations of the edited file, matched by anchor.
+    mut edited := EditFile[];
+    for f in files.len() {
+        mut t := files[f].text.copy();
+        mut v := files[f].version.copy();
+        if f == fi {
+            t = text.copy();
+            v = store_hash(text);
+        }
+        mut uses := u8[][];
+        for u in files[f].uses.len() {
+            uses.push(files[f].uses[u].copy());
+        }
+        edited.push(EditFile { path: files[f].path.copy(), module: files[f].module.copy(), uses: uses, version: v, text: t, own: files[f].own });
+    }
+    new_root := edit_root(&edited);
+    new_decls := edit_decls(&edited);
+    edit_field(&mut r, "root", new_root);
+    mut row := d.file.copy();
+    row.push(32);
+    push_bytes(&mut row, version);
+    push_bytes(&mut row, " -> ");
+    push_bytes(&mut row, edited[fi].version);
+    edit_field(&mut r, "file", row);
+    for n in decls.len() {
+        if !eq(decls[n].file, d.file) {
+            continue;
+        }
+        mut kept := false;
+        for m in new_decls.len() {
+            if eq(new_decls[m].key, decls[n].key) {
+                kept = true;
+                if (decls[n].end - decls[n].start != new_decls[m].end - new_decls[m].start) || (n == di) {
+                    mut line := decls[n].key.copy();
+                    push_bytes(&mut line, " changed ");
+                    push_bytes(&mut line, decls[n].module);
+                    push_bytes(&mut line, "::");
+                    push_bytes(&mut line, decls[n].name);
+                    edit_field(&mut r, "decl", line);
+                    mut trust := copy(decls[n].name);
+                    push_bytes(&mut trust, " unsafe ");
+                    push_bytes(&mut trust, decimal(decls[n].unsafe_words));
+                    push_bytes(&mut trust, " -> ");
+                    push_bytes(&mut trust, decimal(new_decls[m].unsafe_words));
+                    push_bytes(&mut trust, " host ");
+                    push_bytes(&mut trust, decimal(decls[n].host_words));
+                    push_bytes(&mut trust, " -> ");
+                    push_bytes(&mut trust, decimal(new_decls[m].host_words));
+                    edit_field(&mut r, "trust", trust);
+                }
+            }
+        }
+        if !kept {
+            mut line := decls[n].key.copy();
+            push_bytes(&mut line, " removed ");
+            push_bytes(&mut line, decls[n].name);
+            edit_field(&mut r, "decl", line);
+        }
+    }
+    for m in new_decls.len() {
+        if !eq(new_decls[m].file, d.file) {
+            continue;
+        }
+        mut known := false;
+        for n in decls.len() {
+            if eq(decls[n].key, new_decls[m].key) {
+                known = true;
+            }
+        }
+        if !known {
+            mut line := new_decls[m].key.copy();
+            push_bytes(&mut line, " added ");
+            push_bytes(&mut line, new_decls[m].name);
+            edit_field(&mut r, "decl", line);
+        }
+    }
+    // The checked contract of the edited module, line by line, and who reads it.
+    module := d.module.copy();
+    old_contract := edit_contract(before, module);
+    new_contract := edit_contract(after, module);
+    mut moved := false;
+    for l in old_contract.len() {
+        if !edit_has(&new_contract, old_contract[l]) {
+            moved = true;
+            edit_field(&mut r, "contract -", old_contract[l]);
+        }
+    }
+    for l in new_contract.len() {
+        if !edit_has(&old_contract, new_contract[l]) {
+            moved = true;
+            edit_field(&mut r, "contract +", new_contract[l]);
+        }
+    }
+    if (old_contract.len() == 0) || (new_contract.len() == 0) {
+        edit_field(&mut r, "contract", "unknown: a check wrote no interface for the module");
+    } else if !moved {
+        edit_field(&mut r, "contract", "unchanged");
+    }
+    mut affected := u8[][module.copy()];
+    edit_field(&mut r, "affected", cat(module, " implementation changed"));
+    if moved || (rc != 0) || (base_rc != 0) {
+        mut at: u64 = 0;
+        while at < affected.len() {
+            reached := affected[at].copy();
+            at += 1;
+            for f in files.len() {
+                if edit_has(&affected, files[f].module) || !edit_has(&files[f].uses, reached) {
+                    continue;
+                }
+                affected.push(files[f].module.copy());
+                mut why := files[f].module.copy();
+                push_bytes(&mut why, " uses ");
+                push_bytes(&mut why, reached);
+                if moved {
+                    push_bytes(&mut why, ": contract changed");
+                } else {
+                    push_bytes(&mut why, ": contract unknown");
+                }
+                edit_field(&mut r, "affected", why);
+            }
+        }
+    }
+    edit_readers(&files, &decls, d, &mut r);
+    diag := read_if_present(path_join(after, "diagnostics.json"));
+    prefix := cat(after, "/");
+    mut count: u64 = 0;
+    mut start: u64 = 0;
+    for p in diag.len() + 1 {
+        if (p == diag.len()) || (diag[p] == 10) {
+            if p > start {
+                count += 1;
+                edit_field(&mut r, "diagnostic", edit_replace(diag[start..p], prefix));
+            }
+            start = p + 1;
+        }
+    }
+    edit_field(&mut r, "diagnostics", decimal(count));
+    edit_field(&mut r, "base-check", decimal(base_rc));
+    edit_field(&mut r, "check", decimal(rc));
+    edit_field(&mut r, "tests", "not-run: no test evidence; run `grail test` before promotion");
+    edit_clear(stage);
+    if rc != 0 {
+        edit_field(&mut r, "status", "failed-preview");
+        host::print(r);
+        return 1;
+    }
+    if dry {
+        edit_field(&mut r, "status", "preview");
+        host::print(r);
+        return 0;
+    }
+    // Compare-and-swap: the base must still be the base, file by file, at the moment of writing.
+    now := edit_program(&h, &o, o.file);
+    if !eq(edit_root(&now), base) {
+        edit_field(&mut r, "status", "rejected");
+        edit_field(&mut r, "reason", "changed-during-edit");
+        host::print(r);
+        return 3;
+    }
+    pending := cat(d.file, cat(".edit.", own_pid()));
+    host::write_file(pending, text);
+    if host::rename(pending, d.file) != 0 {
+        host::remove(pending, 0);
+        edit_field(&mut r, "status", "rejected");
+        edit_field(&mut r, "reason", "publish-failed");
+        host::print(r);
+        return 3;
+    }
+    edit_field(&mut r, "status", "published");
+    host::print(r);
+    return 0;
+}
 pub fn is_command<a>(name: &a [u8]) -> bool {
     return eq(name, "build")
+        || eq(name, "edit")
         || eq(name, "iface")
         || eq(name, "check")
         || eq(name, "run")
@@ -11402,6 +12264,9 @@ pub fn run() -> u64 {
     }
     if eq(name, "check") {
         return check_command(&args);
+    }
+    if eq(name, "edit") {
+        return edit_command(&args);
     }
     if eq(name, "run") {
         return run_command(&args);
