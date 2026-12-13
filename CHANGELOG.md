@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Claims and explicit bounds:** an effect claim no longer adds bounds to a callable parameter whose type states its own. `@no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64)` asks callers only for quiet cleanup, and the body is checked against what the type states.
+
 - **Faster development builds:** division and remainder by a constant (`n / 10`, `n % 1000`) compile to a multiply-high and shifts instead of `divq`; a digit-sum loop runs in half the time. [Numbers](docs/design/performance-1.0.md).
 
 - **Ranges over every integer type:** `for i in 0..n` with `n: i64` (or any sized integer), `for j in -2..2i32` and `for i in n` with a signed `n` now count in that type. A literal end is checked against the other end's type.

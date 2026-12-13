@@ -278,6 +278,11 @@ error[E6150]: callable invocation may violate the declared effect bound
 error[E6122]: callable cleanup may violate the declared effect bound
 ```
 
+A parameter that states its own bounds keeps them exactly. The claim adds nothing to it, and the
+body is checked against what the type states. A wrapper that only drops its callback asks for
+less: `@no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64)` accepts a closure that allocates when
+called, as long as its cleanup does not.
+
 Write the bounds yourself when storing a callable or passing one on:
 `Fn<no_panic, drop(no_alloc, no_panic)>() -> u64`. The bounds are `no_alloc`, `no_panic`,
 `no_block`, `no_suspend` and `deterministic`. An erased callable whose type states no bound
