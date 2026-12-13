@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Generic recursion:** E6117 rejects growing specialization cycles at the definition, including unused and mutually recursive templates.
+
 - **Variadic C declarations:** keep variadic foreign symbols distinct from checked Grail callbacks; they cannot be taken as function pointer values.
 
 - **C strings:** reject interior NUL bytes and return optional bytes from `CStr.to_bytes()` so null is distinct from empty.

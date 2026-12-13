@@ -709,6 +709,9 @@ struct C {
     current_spec: u64,
     // Closures created so far by the specialisation being replayed: their names are ordinals within it.
     spec_closures: u64,
+    flow_base: u64[],
+    flow_caller: u64,
+    flows: InstanceFlow[],
     validating: u64,
     // Named-parameter count of the variadic extern call being lowered; 0 otherwise.
     ffi_fixed: u64,
@@ -26304,6 +26307,9 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         bindings: u64[],
         current_spec: 0,
         spec_closures: s.spec_closures,
+        flow_base: u64[],
+        flow_caller: 0,
+        flows: InstanceFlow[],
         validating: 0,
         ffi_fixed: s.ffi_fixed,
         ffi_blocking: vec_borrow(&s.ffi_blocking),
@@ -45053,10 +45059,8 @@ fn specialize<a, b>(c: &a mut C, template: u64, map: &b u64[]) -> u64 {
             h = (h + 1) & mask;
         }
     }
-    // The limit is what stops a generic that instantiates itself at an ever larger type
-    // (`f<T>` calling `f<T[]>`); a real program's instantiations are counted in thousands, and the
-    // lookup above no longer scans them.
-    if 65536 < c.specs.len() {
+    // A resource budget for finite expansion, separate from the definition-time cycle rule.
+    if 65536 <= c.specs.len() {
         fail(&mut c, "generic specialization expansion limit");
     }
     start := c.params.len();
@@ -45114,10 +45118,135 @@ fn replay_function<a>(c: &a mut C, template: u64) {
     }
     return;
 }
+// Nodes are parameter slots, not functions: f<T,U> -> f<W<U>,u64> stabilises.
+struct InstanceFlow {
+    caller: u64,
+    source: u64,
+    target: u64,
+    grows: bool,
+}
+fn instance_edge<a>(c: &a mut C, slot: u64, target: u64, grows: bool) {
+    caller := c.flow_caller - 1;
+    if slot < c.funcs[caller].types {
+        // Template memo units do not carry graph edges. Only cache independent checks.
+        fn_use(&mut c, FN_UNSPELLED);
+        c.flows.push(InstanceFlow { caller: caller, source: c.flow_base[caller] + slot, target: target, grows: grows });
+    }
+    return;
+}
+fn type_payload(k: u64) -> bool {
+    return (k == 6) || (k == 7) || (k == 10) || (k == 11) || (k == 12) || (k == 13) || (k == 14)
+        || (k == 16) || (k == 20) || (k == 25) || (k == 26) || (k == 27) || (k == 28) || (k == 29)
+        || (k == 30) || (k == 32) || (k == 34) || (k == 35) || (k == 36) || (k == 38) || (k == 39);
+}
+fn instance_argument<a>(c: &a mut C, ty: u64, target: u64, grows: bool) {
+    k := ty_kind(&mut c, ty);
+    arg := ty_arg(&mut c, ty);
+    if k == 9 {
+        instance_edge(&mut c, arg, target, grows);
+        return;
+    }
+    if type_payload(k) {
+        instance_argument(&mut c, arg, target, grows || (k != 10));
+    }
+    args := type_args(&mut c, ty);
+    for i in args.len() {
+        instance_argument(&mut c, args[i], target, true);
+    }
+    env := ty_env(&mut c, ty);
+    if env != 0 {
+        instance_argument(&mut c, env, target, true);
+    }
+    if (k == 8) && same(c.decls[arg].module, ".closure") {
+        first := c.decls[arg].first;
+        for i in c.decls[arg].count {
+            field := c.fields[first + i].ty;
+            instance_argument(&mut c, field, target, true);
+        }
+    }
+    return;
+}
+fn instance_call<a, b>(c: &a mut C, callee: u64, args: &b u64[]) {
+    if (c.flow_caller != 0) && (c.funcs[callee].contract == 0) {
+        for i in args.len() {
+            instance_argument(&mut c, args[i], c.flow_base[callee] + i, false);
+        }
+    }
+    return;
+}
+// Iterative Kosaraju: a constructor on an edge within a component gives an
+// unbounded sequence. Neither an acyclic chain nor a permutation does.
+fn check_instance_cycles<a>(c: &a mut C, slots: u64) {
+    mut edges := u64[][];
+    mut reverse := u64[][];
+    mut seen := u64[];
+    for i in slots {
+        edges.push(u64[]);
+        reverse.push(u64[]);
+        seen.push(0);
+    }
+    for i in c.flows.len() {
+        edge := &c.flows[i];
+        edges[edge.source].push(edge.target);
+        reverse[edge.target].push(edge.source);
+    }
+    mut order := u64[];
+    mut stack := u64[];
+    for i in slots {
+        if seen[i] != 0 { continue; }
+        stack.push(i);
+        while stack.len() != 0 {
+            v := stack[stack.len() - 1];
+            if seen[v] < edges[v].len() {
+                w := edges[v][seen[v]];
+                seen[v] += 1;
+                if seen[w] == 0 && w != v { stack.push(w); }
+            } else {
+                stack.truncate(stack.len() - 1);
+                order.push(v);
+                seen[v] = NO_TYPE;
+            }
+        }
+    }
+    for i in slots {
+        root := order[slots - i - 1];
+        if seen[root] != NO_TYPE { continue; }
+        stack.push(root);
+        seen[root] = root;
+        while stack.len() != 0 {
+            v := stack[stack.len() - 1];
+            stack.truncate(stack.len() - 1);
+            for j in reverse[v].len() {
+                w := reverse[v][j];
+                if seen[w] == NO_TYPE {
+                    seen[w] = root;
+                    stack.push(w);
+                }
+            }
+        }
+    }
+    for i in c.flows.len() {
+        edge := &c.flows[i];
+        if edge.grows && (seen[edge.source] == seen[edge.target]) {
+            file := c.funcs[edge.caller].file;
+            pos := c.funcs[edge.caller].pos;
+            load_file(&mut c, file);
+            c.file = file;
+            c.body_pos = 0;
+            fail_at(&mut c, pos, "generic recursion grows an instance argument");
+        }
+    }
+    return;
+}
 fn emit_specializations<a>(c: &a mut C) {
     // Validate even unused templates with affine, opaque type variables. Discard only
     // generated code; failed checking still aborts before publishing any output.
     count := c.funcs.len();
+    mut slots := 0;
+    for i in count {
+        c.flow_base.push(slots);
+        slots += c.funcs[i].types;
+    }
     c.validating = 1;
     // The bodies' account is the bodies': what the checks below replay or file is counted apart.
     hits_before := c.fn_hits;
@@ -45144,7 +45273,9 @@ fn emit_specializations<a>(c: &a mut C) {
             part_lunit := c.lunit;
             part_label := c.label;
             part_ref := c.ref_next;
+            c.flow_caller = i + 1;
             replay_function(&mut c, i);
+            c.flow_caller = 0;
             c.out.truncate(saved);
             llvm::facts_truncate(&mut c.facts, facts_mark);
             c.part = part_mark;
@@ -45158,6 +45289,7 @@ fn emit_specializations<a>(c: &a mut C) {
             }
         }
     }
+    check_instance_cycles(&mut c, slots);
     c.validating = 0;
     c.tm_hits = c.tm_hits + (c.fn_hits - hits_before);
     c.tm_filed = c.tm_filed + (c.fn_filed - filed_before);
@@ -45656,7 +45788,20 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                 // constant so `rotl<13>` and `rotl<14>` are different specialisations. It binds
                 // tighter than a comparison, so the `>` that closes the list is not read as one;
                 // a comparison argument is parenthesised, `f<(N > 4)>`.
+                start := c.pos;
                 v := ct_expr(&mut c, prec(62));
+                // Validation folds unbound values to placeholders. Preserve their dependencies
+                // before interning the constant; only forwarding is known not to expand.
+                if c.flow_caller != 0 {
+                    for j in c.pos - start {
+                        if kind_at(&mut c, start + j) == 1 {
+                            vp := value_param(&mut c, tok_text(&mut c, start + j));
+                            if vp != 0 {
+                                instance_edge(&mut c, vp - 1, c.flow_base[f - 1] + slot, c.pos != start + 1);
+                            }
+                        }
+                    }
+                }
                 if v.ty == ct_tag_ty() {
                     fail(&mut c, "a value argument is an integer or a bool, not a target tag");
                 }
@@ -46357,6 +46502,7 @@ fn emit_resolved_call<a>(
             return val(tag, 0);
         }
     }
+    instance_call(&mut c, f - 1, &map);
     require_constraints(&mut c, &map, &function_bounds(&c, f - 1));
     require_interfaces(&mut c, &map, &iface_method_constraints(&mut c, f - 1, &map));
     require_assoc_eqs(&mut c, f - 1, &map);
@@ -46629,6 +46775,7 @@ fn specialized_function_value<a>(c: &a mut C, index: u64, map: u64[]) -> Val {
             fail(&mut c, "generic function values need explicit type arguments");
         }
     }
+    instance_call(&mut c, index, &map);
     require_constraints(&mut c, &map, &function_bounds(&c, index));
     require_interfaces(&mut c, &map, &function_constraints(&c, index));
     require_assoc_eqs(&mut c, index, &map);
@@ -79084,6 +79231,9 @@ pub fn main() -> u64 {
         bindings: u64[],
         current_spec: 0,
         spec_closures: 0,
+        flow_base: u64[],
+        flow_caller: 0,
+        flows: InstanceFlow[],
         validating: 0,
         ffi_fixed: 0,
         ffi_blocking: u8[][],

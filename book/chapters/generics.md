@@ -32,6 +32,11 @@ Even specializing this function to `u64` does not make duplicating `T` valid. Ge
 are checked even when unused. Unconstrained `T` also does not support arbitrary arithmetic, field
 access or copy-loads; what a bounded `T` can do is what its interfaces declare.
 
+Recursive calls can forward or permute parameters. A cycle that wraps a parameter in a larger
+type, such as `f<T>` calling `f<T[]>`, would require unbounded specialization. It is rejected even
+across functions and even when unused (E6117). Forward value parameters unchanged on a cycle or
+pass a constant independent of the parameter. Acyclic calls can still construct larger arguments.
+
 ## Interfaces and default methods
 
 An interface lists the methods a type must provide. A method written with a body is a *default*:
