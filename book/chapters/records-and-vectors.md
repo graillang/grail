@@ -223,8 +223,9 @@ does not name is an error unless `..` covers the rest, and an unknown field is r
 Matching through a reference leaves the record with its owner: `match &order` binds owned fields as
 shared references and `match &mut order` as exclusive ones, so the arm reads or changes them in
 place. Matching the record itself moves it instead, so owned fields are bound by move and the fields
-`..` leaves out are dropped with the record. Plain scalars (numbers, `bool`, `char`, `f32`) are
-always copied.
+`..` leaves out are dropped with the record. Plain scalars (numbers, `bool`, `char`, `f32`) in a
+record pattern are always copied; to change one in place, write through the record
+(`match &mut order { Order { .. } => order.count += 1 }`) or borrow the field (`&mut order.count`).
 
 {{example:record-patterns}}
 

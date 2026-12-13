@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Breaking: matching through `&mut` borrows every payload.** `match &mut x`, and `if let`, `let ... else` and `while let` on `&mut x`, now bind a plain-value payload (a number, `bool`, `char`) as `&mut T` too. So `if let Some(n) = &mut count { n.* += 1; }` and `bump(n)` update it in place. Code that used the copied value now writes `n.*`. Matching through `&` still copies plain values. A record pattern's plain fields are still copied. [Book](book/chapters/enums-and-errors.md)
+
 - **`if let` through a reference:** `if let`, `let ... else` and `while let` on `&x` or `&mut x` bind payloads in place, as `match` does. A record is borrowed with the reference's mode and a plain value is copied. Previously they tried to move out of the borrowed value (E0007).
 
 - **macOS backtraces:** `host::backtrace` (and `errs::traced`) no longer aborts on macOS at the outermost frame, whose return address is 0.

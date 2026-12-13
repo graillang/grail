@@ -472,10 +472,12 @@ match self {
   value, and parts it does not bind drop at the arm's end. `_` leaves the value with its owner, so
   it cannot stand for a failure or a linear value (E6200/E6202): name that arm
   (`e: io::Error => ..`).
-- **Live.** Through a reference there are no binding keywords: `match &x` and `match &mut x` copy a
-  plain-value payload (number, `bool`, `char`) and borrow every other payload with the reference's
-  mode, so `match &mut shape { .Circle(c) => c.r = 2.0, .. }` updates in place. Match by value to
-  move a payload out.
+- **Live.** Through a reference there are no binding keywords. `match &mut x` (and `if let`, `let
+  .. else`, `while let` on `&mut x`) borrows every payload exclusively, a number too, so
+  `match &mut shape { .Circle(c) => c.r = 2.0, .. }` and `if let Some(n) = &mut count { n.* += 1; }`
+  update in place. `match &x` copies a plain-value payload (number, `bool`, `char`, typed enum, raw
+  pointer) and borrows every other payload shared. A record pattern's plain fields are copied either
+  way. Match by value to move a payload out.
 
 ## Comments and documentation
 

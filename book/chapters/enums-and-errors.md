@@ -31,7 +31,7 @@ variants added later.
 
 An arm may add a guard: `Circle(r) if r > 10 => ...`. The guard runs at most once. If it fails,
 the next arm sees the value untouched, so a guarded arm never covers its variant. A guard can read a
-scalar payload, or any payload under `match &value`. It cannot read a payload the arm moves out of
+copied scalar payload, or any payload under `match &value` or `match &mut value`. It cannot read a payload the arm moves out of
 the value, because a failed guard would leave nothing for the next arm. An arm that an earlier arm
 already covers, or a `_` after every variant, is rejected as unreachable.
 
@@ -281,14 +281,15 @@ an `else` is a fine arm body here: `0 => if c { 1 } else { 2 },`.
 
 ## Binding through a reference
 
-`match &e` and `match &mut e` inspect the value where it is, and take nothing from it. A payload
-that is a plain value (a number, `bool`, `char`, typed enum or raw pointer) is copied into its
-binder. Any other payload is borrowed from the scrutinee with the reference's mode: a record, a
-tuple, a vector, a string, a reference, even a record that is Copy. Through `&mut`, `B(p) => p.x = 10`
-therefore updates the payload in place, while `A(n) => n + 1` works on a copy. There are no binding
-keywords (`ref`, `copy`, `move`) to learn: by value a match moves, through a reference it copies
-plain values and borrows the rest. `if let`, `let .. else` and `while let` bind the same way through a reference
-(`if let Some(p) = &mut slot { p.x = 10; }`).
+`match &e` and `match &mut e` inspect the value where it is, and take nothing from it. Through
+`&mut`, every payload is borrowed exclusively in place, a plain value too: `B(p) => p.x = 10`
+updates a record payload and `A(n) => n.* += 1` a number. Through `&`, a payload that is a plain
+value (a number, `bool`, `char`, typed enum or raw pointer) is copied into its binder, and any
+other payload is borrowed shared: a record, a tuple, a vector, a string, a reference, even a record
+that is Copy. There are no binding keywords (`ref`, `copy`, `move`) to learn: by value a match
+moves, through `&mut` it borrows exclusively, and through `&` it copies plain values and borrows
+the rest. `if let`, `let .. else` and `while let` bind the same way through a reference
+(`if let Some(n) = &mut count { n.* += 1; }`).
 
 ## When a match takes its value
 

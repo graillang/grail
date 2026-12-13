@@ -48,10 +48,10 @@ there). It must be the last arm and is an error when every variant is already li
 ## Matching through references
 
 `match value { ... }` consumes an owned enum. Matching a reference (`match self`, `match borrow(o)`,
-`match borrow_mut(m)`) inspects it in place: scalar payloads are copied, others are bound as
-references of the same mode (shared or mutable), so methods on enums can take `self` by reference
-and the value remains usable afterwards. The owner cannot be moved or dropped while a payload
-reference is live.
+`match borrow_mut(m)`) inspects it in place. Through a shared reference scalar payloads are copied
+and others are bound as shared references; through a mutable one every payload, scalars included, is
+bound as a mutable reference. Methods on enums can therefore take `self` by reference, and the value
+remains usable afterwards. The owner cannot be moved or dropped while a payload reference is live.
 
 ## Parenthesized types
 
