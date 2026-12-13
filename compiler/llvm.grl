@@ -3409,6 +3409,44 @@ fn number_of_text(s: &[u8]) -> u64 {
     }
     return n;
 }
+// A decimal constant's value, or u64::MAX for text that is not one (empty, signed, a symbol).
+fn decimal_const(s: &[u8]) -> u64 {
+    if (s.len() == 0) || (19 < s.len()) {
+        return u64::MAX;
+    }
+    for i in s.len() {
+        if (s[i] < 48) || (57 < s[i]) {
+            return u64::MAX;
+        }
+    }
+    number_of_text(s)
+}
+// The binary64 bounds an integer of `bits` bits converts within, as rt_int_from_f64 checks them: the
+// value must be above the first (or, for i64, at least it) and below the second.
+fn float_int_bounds(bits: u64, signed: bool) -> u8[][] {
+    if signed {
+        if bits == 8 {
+            return u8[][copy("0xC060200000000000"), copy("0x4060000000000000")];
+        }
+        if bits == 16 {
+            return u8[][copy("0xC0E0002000000000"), copy("0x40E0000000000000")];
+        }
+        if bits == 32 {
+            return u8[][copy("0xC1E0000000200000"), copy("0x41E0000000000000")];
+        }
+        return u8[][copy("0xC3E0000000000000"), copy("0x43E0000000000000")];
+    }
+    if bits == 8 {
+        return u8[][copy("0xBFF0000000000000"), copy("0x4070000000000000")];
+    }
+    if bits == 16 {
+        return u8[][copy("0xBFF0000000000000"), copy("0x40F0000000000000")];
+    }
+    if bits == 32 {
+        return u8[][copy("0xBFF0000000000000"), copy("0x41F0000000000000")];
+    }
+    u8[][copy("0xBFF0000000000000"), copy("0x43F0000000000000")]
+}
 fn call_op<a>(l: &a L, ordinal: u64) -> u64 {
     if ordinal < l.fops.len() {
         return l.fops[ordinal];
@@ -4507,6 +4545,123 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
         set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
         clear_args(&mut l);
         return;
+    }
+    // The float helpers that are one or two instructions, inline: a call per comparison was a fifth
+    // of an audio render built with `--lto=off`, where nothing imports the runtime's bodies. Each
+    // computes what its runtime.grl body computes, bit for bit.
+    if eq(target, "rt_f64_cmp") {
+        // The operator token arrives as a constant in %rdi; NaN makes every comparison but `!=` false.
+        op := decimal_const(l.rdiconst);
+        mut pred := u8[];
+        mut swap := false;
+        if op == 60 {
+            pred = copy("olt");
+        } else if op == 62 {
+            pred = copy("olt");
+            swap = true;
+        } else if op == 269 {
+            pred = copy("ole");
+        } else if op == 270 {
+            pred = copy("ole");
+            swap = true;
+        } else if op == 258 {
+            pred = copy("oeq");
+        } else if op == 259 {
+            pred = copy("une");
+        }
+        if pred.len() != 0 {
+            mut a := get_reg(&mut l, "rsi");
+            mut b := get_reg(&mut l, "rdx");
+            if swap {
+                t := a;
+                a = b;
+                b = t;
+            }
+            da := as_double(&mut l, a);
+            db := as_double(&mut l, b);
+            mut tmpl := copy("fcmp ");
+            put(&mut tmpl, pred);
+            put(&mut tmpl, " double {}, {}");
+            c := def(&mut l, tmpl, &u8[][da, db]);
+            r := def(&mut l, "zext i1 {} to i64", &u8[][c]);
+            set_reg(&mut l, "rax", r);
+            set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+            set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+            clear_args(&mut l);
+            return;
+        }
+    }
+    if eq(target, "rt_f64_sqrt") {
+        x := get_reg(&mut l, "rdi");
+        d := as_double(&mut l, x);
+        r := def(&mut l, "call double @llvm.sqrt.f64(double {})", &u8[][d]);
+        w := as_word(&mut l, r);
+        set_reg(&mut l, "rax", w);
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return;
+    }
+    if eq(target, "rt_f64_is_finite") {
+        x := get_reg(&mut l, "rdi");
+        e := def(&mut l, "and i64 {}, 9218868437227405312", &u8[][x]);
+        c := def(&mut l, "icmp ne i64 {}, 9218868437227405312", &u8[][e]);
+        r := def(&mut l, "zext i1 {} to i64", &u8[][c]);
+        set_reg(&mut l, "rax", r);
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return;
+    }
+    if eq(target, "rt_f64_from_int") || eq(target, "rt_int_from_f64") {
+        // The conversion's code (bits 0..7 the integer's width, bit 8 signed) is a constant in %rsi.
+        code := decimal_const(reg_const_text(&l, "rsi"));
+        bits := code & 255;
+        signed := ((code >> 8) & 1) != 0;
+        if (code < 512) && ((bits == 8) || (bits == 16) || (bits == 32) || (bits == 64)) {
+            x := get_reg(&mut l, "rdi");
+            mut word := u8[];
+            if eq(target, "rt_f64_from_int") {
+                mut tmpl := copy("uitofp i64 {} to double");
+                if signed {
+                    tmpl = copy("sitofp i64 {} to double");
+                }
+                d := def(&mut l, tmpl, &u8[][x]);
+                word = as_word(&mut l, d);
+            } else {
+                // Truncating and checked: NaN or a value outside the type stops the program with
+                // the runtime's failure (rt_fail kind 24 and the code).
+                d := as_double(&mut l, x);
+                bounds := float_int_bounds(bits, signed);
+                mut low := def(&mut l, "fcmp olt double {}, {}", &u8[][copy(bounds[0]), copy(d)]);
+                if signed && (bits == 64) {
+                    low = def(&mut l, "fcmp oge double {}, {}", &u8[][copy(d), copy(bounds[0])]);
+                }
+                high := def(&mut l, "fcmp olt double {}, {}", &u8[][copy(d), copy(bounds[1])]);
+                ok := def(&mut l, "and i1 {}, {}", &u8[][low, high]);
+                good := fresh_block(&mut l);
+                wrong := fresh_block(&mut l);
+                emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
+                begin_block(&mut l, wrong);
+                l.calls.push(copy("rt_fail"));
+                site_hint(&mut l);
+                mut codetext := u8[];
+                num(&mut codetext, code);
+                emit(&mut l, "call {i64, i64} @\"rt_fail\"(i64 24, i64 0, i64 {}, i64 0, i64 0, i64 0)", &u8[][codetext]);
+                emit(&mut l, "unreachable", &u8[][]);
+                begin_block(&mut l, good);
+                mut tmpl := copy("fptoui double {} to i64");
+                if signed {
+                    tmpl = copy("fptosi double {} to i64");
+                }
+                word = def(&mut l, tmpl, &u8[][d]);
+            }
+            set_reg(&mut l, "rax", word);
+            set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+            set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+            clear_args(&mut l);
+            return;
+        }
     }
     if eq(target, "rt_f64_min") || eq(target, "rt_f64_max") {
         // Bit-exact with runtime.grl rt_f64_min/rt_f64_max (including NaN and signed-zero order):

@@ -146,6 +146,30 @@ no jump names. `skip_dead_runs` deletes the unreachable lines between a `jmp` an
 jump with them: the dot loop above runs 44.0 M → 41.9 M instructions (2,000 rounds). The `bench/`
 programs, whose hot loops test one condition, are unchanged.
 
+### Float comparisons and conversions in release builds without LTO (Mothership's render)
+
+Mothership ships `--release --lto=off`. A headless render of its default song (eight tracks,
+`studio::render_offline` per 96-frame block, sources from `~/mothership/src`) spent a fifth of its
+time in `rt_f64_cmp`, and 27% in the runtime's float helpers together (`rt_f64_cmp`,
+`rt_int_from_f64`, `rt_f64_is_finite`, `rt_f64_from_int`, `rt_f64_sqrt`): the LLVM lifter kept them
+as calls, and without LTO nothing imports the runtime's bodies, so every `a < b` on floats was a call
+and a switch on the operator. The lifter now writes them in line, each exactly as its runtime body
+computes it: `fcmp olt/ole/oeq/une` on the operator the stream passes as a constant, `llvm.sqrt`, an
+exponent test, `sitofp`/`uitofp`, and for the checked float-to-integer conversion the two ordered
+range compares, the failure block calling `rt_fail` with the same code, then `fptosi`/`fptoui`.
+
+| Mothership render, 3,000 blocks (release) | instructions | µs per block (best of 3, loaded host) |
+|---|---:|---:|
+| `--lto=off`, before | 3,926 M | 125 |
+| `--lto=off`, after | 2,266 M (−42%) | 80 |
+| ThinLTO (default `--release`) | 2,154 M | 78 |
+
+A failed conversion in such a build also reports its own line now: the call's site was the line of the
+conversion before it. The corpus case `float-helpers-agree-in-every-build` runs the six comparisons
+over NaN, infinities, signed zeros and subnormals, `sqrt`, `is_finite` and every width's conversion
+edges, and agrees between the development, `--lto=off` and ThinLTO builds. What is left in the profile
+is Mothership's own code (`mixer`, `silent`, `lookup`).
+
 ### What checked arithmetic costs in release builds (backlog 6)
 
 `--overflow=wrap` no longer exists, so the unchecked baseline is a measurement-only compiler (not

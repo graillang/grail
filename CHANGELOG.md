@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Faster release builds without LTO:** float comparisons, `sqrt`, `is_finite` and float/integer conversions are compiled in line instead of calling the runtime, so a `--release --lto=off` build (as Mothership ships) renders audio 1.5× faster, within 5% of ThinLTO. A failed float-to-integer conversion in such a build reports its own line. [Numbers](docs/design/performance-1.0.md).
+
 - **Lifetime elision:** `&self` on `str` and slice receivers gives an elided output reference its lifetime, as on records. `lib/strings` now uses the elided spellings.
 
 - **Fixes:** `r.* ^= x`, `|=`, `&=` and the shift assignments now work on dereferenced places, and a reference stays usable after a shift assignment through it. An `if` expression may be the arm of a `match` that returns a function's value. `(a, b) := value` on a non-tuple is reported at the value, with its type.
