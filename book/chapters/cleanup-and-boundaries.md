@@ -88,14 +88,17 @@ anywhere else - a binding, an argument, a longer chain - both are refused by nam
 
 ### `unsafe fn`
 
-A function whose contract the checker cannot see is declared `unsafe fn`. Its body sits one level
-down, so it needs no inner `unsafe` block, and every call from safe code must be inside one:
+A function whose contract the checker cannot see is declared `unsafe fn`, and every call from safe
+code must be inside an `unsafe` block. The declaration states the caller's obligation. It does not
+authorize the body, so each unchecked step inside it still needs its own block:
 
 ```grl
 unsafe fn bump(p: *mut u64) -> u64 {
-    q := p.* + 1; // no inner `unsafe` needed
-    p.* = q;
-    q
+    unsafe {
+        q := p.* + 1; // the caller promised `p` is valid
+        p.* = q;
+        q
+    }
 }
 
 fn main() {

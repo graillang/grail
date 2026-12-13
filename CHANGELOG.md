@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Breaking:** An `unsafe fn` body no longer counts as an `unsafe` block. Wrap each unchecked step in its own `unsafe { ... }`; the declaration only obliges callers.
+
 - **Patterns:** Integer and character matches are checked against interval coverage. Ranges can cover a type without `_`, missing values are named, and unreachable patterns or arms are rejected. Enum arms accept guards, which never count toward coverage, and duplicate variant detection is linear.
 
 - Moving a shared slice `&[T]` to another thread requires shareable elements, as for `&T`. Transferable-only elements report E6123.
