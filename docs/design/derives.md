@@ -63,7 +63,10 @@ enum has no `fields` loop; each derive renders one `match` arm per variant, in d
   consistent hash exists.
 - **Clone** (`clone::Clone::clone`, new): a field-wise copy through each field type's `clone`, which
   makes ownership explicit - a borrowed view has nothing of its own to copy into, so it is refused
-  rather than shared, and a vector field is refused rather than bit-copied.
+  rather than shared. `lib/clone.grl` clones vectors element by element (`T[]` for any `T: Clone`),
+  `string`, bytes and `T?`. A map field calls `hashmap::clone_map` or `btree::clone_tree`, which
+  clone keys and values the same way and keep the table's shape. A fixed array of plain values is
+  copied with `copy`.
 - **Debug** (`debug::Debug::debug`, new): `Name { field: value, ... }` for a record,
   `Name(payload)` / `Name` for an enum, text quoted. Every derived `Debug` also writes an inherent
   `show` that forwards to it, so `println("{}", v)` and `format` use it with no new mechanism.
