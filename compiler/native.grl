@@ -38283,12 +38283,25 @@ fn fx_solve<a>(c: &a mut C) {
 }
 // The chain a fact travelled, for a diagnostic: `f -> g -> ...`. At most 8 links, so a cycle in the
 // call graph still terminates.
+// The step of a drop helper (`.S`/`.Q` and 16 hex digits, drop_step_symbol).
+fn fx_step_link<a>(c: &a C, idx: u64) -> bool {
+    if c.fx_fn_name[idx].len() != 0 {
+        return false;
+    }
+    sym := &c.fx_syms[idx];
+    return (sym.len() == 18) && (sym[0] == 46) && ((sym[1] == 83) || (sym[1] == 81));
+}
 fn fx_chain<a>(c: &a mut C, first: u64, spending: u64) -> u8[] {
     mut out := u8[];
     mut k := first + 1;
     mut n := 0;
     while (k != 0) && (n < spending) {
         idx := k - 1;
+        if fx_step_link(&c, idx) {
+            // A drop helper's step is the helper's own body: the chain names the helper once.
+            k = c.fx_alloc_thru[idx];
+            continue;
+        }
         if n != 0 {
             push_bytes(&mut out, " -> ");
         }
@@ -38309,6 +38322,11 @@ fn fx_chain_block<a>(c: &a mut C, first: u64, spending: u64) -> u8[] {
     mut n := 0;
     while (k != 0) && (n < spending) {
         idx := k - 1;
+        if fx_step_link(&c, idx) {
+            // A drop helper's step is the helper's own body: the chain names the helper once.
+            k = c.fx_block_thru[idx];
+            continue;
+        }
         if n != 0 {
             push_bytes(&mut out, " -> ");
         }
@@ -38328,6 +38346,11 @@ fn fx_chain_panic<a>(c: &a mut C, first: u64, spending: u64) -> u8[] {
     mut n := 0;
     while (k != 0) && (n < spending) {
         idx := k - 1;
+        if fx_step_link(&c, idx) {
+            // A drop helper's step is the helper's own body: the chain names the helper once.
+            k = c.fx_panic_thru[idx];
+            continue;
+        }
         if n != 0 {
             push_bytes(&mut out, " -> ");
         }
@@ -72527,6 +72550,71 @@ fn with_link_notes<a, b, d>(libs: &a u8[][], c_exports: &b u8[][], body: &d [u8]
     push_bytes(&mut out, body);
     return out;
 }
+// Destruction never recurses on the machine stack along an owner chain (drop:D3). Every drop helper
+// `.D…`/`.P…` is a loop over step functions `.S…`/`.Q…`: a step drops one value except for its
+// last owned word, which it hands back as (rax = the next step, rdx = its argument) after freeing
+// its own block; rax is 0 when nothing is left. The order of user `drop`s is unchanged.
+fn drop_step_symbol(name: u8[]) -> u8[] {
+    mut out := name;
+    if out[1] == 68 {
+        out[1] = 83;
+    } else {
+        out[1] = 81;
+    }
+    return out;
+}
+// The step that `holder_drop(t)` would reach with a word of `t` in %rdi, or "" when the drop is
+// not a helper call (a plain box is only freed, a value with nothing to drop has no helper).
+fn holder_step<a>(c: &a mut C, t: u64) -> u8[] {
+    mut name := u8[];
+    if framed(&mut c, t) {
+        if !frame_drops(&mut c, t) {
+            return name;
+        }
+        name = drop_ref_name(&mut c, t);
+    } else {
+        if !needs_drop(&mut c, t) || !concrete_type(&mut c, t) {
+            return name;
+        }
+        name = drop_ref_name(&mut c, t);
+    }
+    step := drop_step_symbol(name);
+    // The step is reached as if called: its effects are this helper's.
+    fx_edge(&mut c, step, 0);
+    return step;
+}
+// The drop helper `sym` itself: its step, then each step handed back, until none is.
+fn emit_drop_loop<a, b>(c: &a mut C, sym: &b [u8], nullable: bool) {
+    fx_end(&mut c);
+    step := drop_step_symbol(copy_bytes(sym));
+    fx_helper(&mut c, sym);
+    weak_def(&mut c);
+    o(&mut c, sym);
+    o(&mut c, "\n");
+    o(&mut c, sym);
+    o(&mut c, ":\n");
+    done := label(&mut c);
+    if nullable {
+        o(&mut c, "testq %rdi,%rdi\n");
+        jump(&mut c, "jz", done);
+    }
+    o(&mut c, "pushq %rbp\nmovq %rsp,%rbp\n");
+    call_out(&mut c, step);
+    head := label(&mut c);
+    end := label(&mut c);
+    mark(&mut c, head);
+    o(&mut c, "testq %rax,%rax\n");
+    jump(&mut c, "jz", end);
+    o(&mut c, "movq %rdx,%rdi\n");
+    call_dispatch_out(&mut c, "call *%rax\n");
+    jump(&mut c, "jmp", head);
+    mark(&mut c, end);
+    o(&mut c, "leave\n");
+    mark(&mut c, done);
+    o(&mut c, "ret\n");
+    fx_end(&mut c);
+    return;
+}
 fn emit_drops<a>(c: &a mut C) {
     if (c.check_only != 0) && (c.fx_any == 0) && (c.iface_emit.len() == 0) && (c.drop_generic == 0) {
         return;
@@ -72577,30 +72665,37 @@ fn emit_drops<a>(c: &a mut C) {
                 if in_place_record(&mut c, ty) {
                     emit_drop_in_place(&mut c, ty, hook);
                     helper_sym := drop_symbol(&mut c, ty);
-                    fx_helper(&mut c, helper_sym);
+                    step_sym := drop_step_symbol(helper_sym.copy());
+                    fx_helper(&mut c, step_sym);
                     weak_def(&mut c);
-                    o(&mut c, helper_sym);
+                    o(&mut c, step_sym);
                     o(&mut c, "\n");
-                    o(&mut c, helper_sym);
-                    o(&mut c, ":\ntestq %rdi,%rdi\n");
+                    o(&mut c, step_sym);
+                    o(&mut c, ":\nxorq %rax,%rax\ntestq %rdi,%rdi\n");
                     jump(&mut c, "jz", done);
                     o(&mut c, "pushq %rbp\nmovq %rsp,%rbp\npushq %r12\npushq %r13\nmovq %rdi,%r12\n");
-                    call_out(&mut c, drop_in_place_symbol(&mut c, ty));
-                    o(&mut c, "movq %r12,%rdi\n");
+                    // The in-place step's pending tail survives the free: it is read before.
+                    call_out(&mut c, drop_step_symbol(drop_in_place_symbol(&mut c, ty)));
+                    o(&mut c, "movq %rax,%r13\nsubq $16,%rsp\nmovq %rdx,(%rsp)\nmovq %r12,%rdi\n");
                     call_out(&mut c, "rt_free");
+                    o(&mut c, "movq (%rsp),%rdx\nmovq %r13,%rax\naddq $16,%rsp\n");
                     o(&mut c, "popq %r13\npopq %r12\nleave\n");
                     mark(&mut c, done);
                     o(&mut c, "ret\n");
+                    emit_drop_loop(&mut c, helper_sym, true);
                     continue;
                 }
                 helper_sym := drop_symbol(&mut c, ty);
-                fx_helper(&mut c, helper_sym);
+                step_sym := drop_step_symbol(helper_sym.copy());
+                fx_helper(&mut c, step_sym);
                 weak_def(&mut c);
-                o(&mut c, helper_sym);
+                o(&mut c, step_sym);
                 o(&mut c, "\n");
-                o(&mut c, helper_sym);
-                o(&mut c, ":\ntestq %rdi,%rdi\n");
+                o(&mut c, step_sym);
+                o(&mut c, ":\nxorq %rax,%rax\ntestq %rdi,%rdi\n");
                 jump(&mut c, "jz", done);
+                // A variant's payload is the last thing an enum drops: the step hands it back.
+                tail := label(&mut c);
                 o(
                     &mut c,
                     "pushq %rbp\nmovq %rsp,%rbp\npushq %r12\npushq %r13\nmovq %rdi,%r12\n"
@@ -72653,9 +72748,25 @@ fn emit_drops<a>(c: &a mut C) {
                     call_out(&mut c, "rt_free");
                 }
                 if kind == 38 {
+                    // An option's box: its value is the last thing dropped, so the step hands it back.
+                    next := holder_step(&mut c, arg);
                     if framed(&mut c, arg) {
-                        o(&mut c, "movq %r12,%rdi\n");
-                        holder_drop(&mut c, arg);
+                        if next.len() != 0 {
+                            o(&mut c, "movq %r12,%rdx\nleaq ");
+                            o(&mut c, next);
+                            o(&mut c, "(%rip),%rax\n");
+                            jump(&mut c, "jmp", tail);
+                        } else {
+                            o(&mut c, "movq %r12,%rdi\n");
+                            holder_drop(&mut c, arg);
+                        }
+                    } else if next.len() != 0 {
+                        o(&mut c, "movq (%r12),%r13\nmovq %r12,%rdi\n");
+                        call_out(&mut c, "rt_free");
+                        o(&mut c, "movq %r13,%rdx\nleaq ");
+                        o(&mut c, next);
+                        o(&mut c, "(%rip),%rax\n");
+                        jump(&mut c, "jmp", tail);
                     } else {
                         if needs_drop(&mut c, arg) {
                             o(&mut c, "movq (%r12),%rdi\n");
@@ -72697,7 +72808,35 @@ fn emit_drops<a>(c: &a mut C) {
                     // Inline elements that own something are dropped in place, each at its address;
                     // plain or C records own nothing. Then the buffer is freed.
                     fw := flat_bytes(&mut c, arg);
-                    if (fw != 0) && frame_drops(&mut c, arg) {
+                    if (fw != 0) && frame_drops(&mut c, arg) && !is_array(&mut c, arg) {
+                        // Every element but the last in place; the last one's step runs before the
+                        // buffer is freed, and what it hands back is handed on.
+                        head := label(&mut c);
+                        end := label(&mut c);
+                        empty := label(&mut c);
+                        o(&mut c, "xorq %r13,%r13\n");
+                        mark(&mut c, head);
+                        o(&mut c, "leaq 1(%r13),%rax\ncmpq 8(%r12),%rax\n");
+                        jump(&mut c, "jae", end);
+                        o(&mut c, "movq %r13,%rdi\nimulq $");
+                        on(&mut c, fw);
+                        o(&mut c, ",%rdi\naddq (%r12),%rdi\n");
+                        drop_call(&mut c, arg);
+                        o(&mut c, "incq %r13\n");
+                        jump(&mut c, "jmp", head);
+                        mark(&mut c, end);
+                        o(&mut c, "cmpq 8(%r12),%r13\n");
+                        jump(&mut c, "jae", empty);
+                        o(&mut c, "movq %r13,%rdi\nimulq $");
+                        on(&mut c, fw);
+                        o(&mut c, ",%rdi\naddq (%r12),%rdi\n");
+                        call_out(&mut c, drop_step_symbol(drop_in_place_ref(&mut c, arg)));
+                        o(&mut c, "movq %rax,%r13\nsubq $16,%rsp\nmovq %rdx,(%rsp)\nmovq %r12,%rdi\n");
+                        call_out(&mut c, "rt_drop_seq");
+                        o(&mut c, "movq (%rsp),%rdx\nmovq %r13,%rax\naddq $16,%rsp\n");
+                        jump(&mut c, "jmp", tail);
+                        mark(&mut c, empty);
+                    } else if (fw != 0) && frame_drops(&mut c, arg) {
                         head := label(&mut c);
                         end := label(&mut c);
                         o(&mut c, "xorq %r13,%r13\n");
@@ -72712,7 +72851,11 @@ fn emit_drops<a>(c: &a mut C) {
                         jump(&mut c, "jmp", head);
                         mark(&mut c, end);
                     }
+                    mut last := u8[];
                     if needs_drop(&mut c, arg) && (flat_bytes(&mut c, arg) == 0) {
+                        last = holder_step(&mut c, arg);
+                    }
+                    if needs_drop(&mut c, arg) && (flat_bytes(&mut c, arg) == 0) && (last.len() == 0) {
                         head := label(&mut c);
                         end := label(&mut c);
                         o(&mut c, "xorq %r13,%r13\n");
@@ -72725,8 +72868,33 @@ fn emit_drops<a>(c: &a mut C) {
                         jump(&mut c, "jmp", head);
                         mark(&mut c, end);
                     }
+                    if last.len() != 0 {
+                        // Every element but the last, front to back; the last is handed back after
+                        // the buffer is freed, so a chain through last children is a loop.
+                        head := label(&mut c);
+                        end := label(&mut c);
+                        empty := label(&mut c);
+                        o(&mut c, "xorq %r13,%r13\n");
+                        mark(&mut c, head);
+                        o(&mut c, "leaq 1(%r13),%rax\ncmpq 8(%r12),%rax\n");
+                        jump(&mut c, "jae", end);
+                        o(&mut c, "movq (%r12),%rax\nmovq (%rax,%r13,8),%rdi\n");
+                        drop_call(&mut c, arg);
+                        o(&mut c, "incq %r13\n");
+                        jump(&mut c, "jmp", head);
+                        mark(&mut c, end);
+                        o(&mut c, "cmpq 8(%r12),%r13\n");
+                        jump(&mut c, "jae", empty);
+                        o(&mut c, "movq (%r12),%rax\nmovq (%rax,%r13,8),%r13\nmovq %r12,%rdi\n");
+                        call_out(&mut c, "rt_drop_seq");
+                        o(&mut c, "movq %r13,%rdx\nleaq ");
+                        o(&mut c, last);
+                        o(&mut c, "(%rip),%rax\n");
+                        jump(&mut c, "jmp", tail);
+                        mark(&mut c, empty);
+                    }
                     o(&mut c, "movq %r12,%rdi\n");
-                call_out(&mut c, "rt_drop_seq");
+                    call_out(&mut c, "rt_drop_seq");
                 }
                 if kind == 8 {
                     d := &c.decls[arg];
@@ -72748,8 +72916,18 @@ fn emit_drops<a>(c: &a mut C) {
                                 on(&mut c, i);
                                 o(&mut c, ",(%r12)\n");
                                 jump(&mut c, "jne", skip);
-                                o(&mut c, "movq 8(%r12),%rdi\n");
-                                holder_drop(&mut c, t);
+                                next := holder_step(&mut c, t);
+                                if next.len() != 0 {
+                                    o(&mut c, "movq 8(%r12),%r13\nmovq %r12,%rdi\n");
+                                    call_out(&mut c, "rt_free");
+                                    o(&mut c, "movq %r13,%rdx\nleaq ");
+                                    o(&mut c, next);
+                                    o(&mut c, "(%rip),%rax\n");
+                                    jump(&mut c, "jmp", tail);
+                                } else {
+                                    o(&mut c, "movq 8(%r12),%rdi\n");
+                                    holder_drop(&mut c, t);
+                                }
                                 mark(&mut c, skip);
                             } else if !inline_field(&mut c, ty, i) {
                                 o(&mut c, "movq ");
@@ -72762,9 +72940,12 @@ fn emit_drops<a>(c: &a mut C) {
                     o(&mut c, "movq %r12,%rdi\n");
                     call_out(&mut c, "rt_free");
                 }
+                o(&mut c, "xorq %rax,%rax\n");
+                mark(&mut c, tail);
                 o(&mut c, "popq %r13\npopq %r12\nleave\n");
                 mark(&mut c, done);
                 o(&mut c, "ret\n");
+                emit_drop_loop(&mut c, helper_sym, true);
             }
         }
     }
@@ -72777,7 +72958,8 @@ fn emit_drops<a>(c: &a mut C) {
 // drop at its address. A zero owner word is an owner moved out (a partial move leaves 0 behind), so
 // the word's drop - which starts by testing for 0 - skips it. Nothing is freed.
 fn emit_drop_in_place<a, b>(c: &a mut C, ty: u64, hook: &b [u8]) {
-    sym := drop_in_place_symbol(&mut c, ty);
+    wrapper := drop_in_place_symbol(&mut c, ty);
+    sym := drop_step_symbol(wrapper.copy());
     fx_helper(&mut c, sym);
     weak_def(&mut c);
     o(&mut c, sym);
@@ -72810,10 +72992,12 @@ fn emit_drop_in_place<a, b>(c: &a mut C, ty: u64, hook: &b [u8]) {
         o(&mut c, "incq %r13\n");
         jump(&mut c, "jmp", head);
         mark(&mut c, end);
-        o(&mut c, "popq %r13\npopq %r12\nleave\nret\n");
+        o(&mut c, "xorq %rax,%rax\npopq %r13\npopq %r12\nleave\nret\n");
+        emit_drop_loop(&mut c, wrapper, false);
         return;
     }
     done := label(&mut c);
+    tail := label(&mut c);
     if live_word(&mut c, ty) {
         // Moved out of the place that held it: nothing is here to drop.
         o(&mut c, "cmpq $0,");
@@ -72845,17 +73029,59 @@ fn emit_drop_in_place<a, b>(c: &a mut C, ty: u64, hook: &b [u8]) {
                     call_out(&mut c, drop_in_place_ref(&mut c, t));
                 }
             } else {
-                o(&mut c, "movq 8(%r12),%rdi\n");
-                holder_drop(&mut c, t);
+                step := holder_step(&mut c, t);
+                if step.len() != 0 {
+                    o(&mut c, "movq 8(%r12),%rdx\nleaq ");
+                    o(&mut c, step);
+                    o(&mut c, "(%rip),%rax\n");
+                    jump(&mut c, "jmp", tail);
+                } else {
+                    o(&mut c, "movq 8(%r12),%rdi\n");
+                    holder_drop(&mut c, t);
+                }
             }
             mark(&mut c, next);
         }
         mark(&mut c, done);
+        o(&mut c, "xorq %rax,%rax\n");
+        mark(&mut c, tail);
         o(&mut c, "popq %r13\npopq %r12\nleave\nret\n");
+        emit_drop_loop(&mut c, wrapper, false);
         return;
+    }
+    // The last field that drops anything is handed back when it is an owner word.
+    mut last := count;
+    for i in count {
+        t := field_type(&mut c, ty, i);
+        if needs_drop(&mut c, t) || (framed(&mut c, t) && !inline_field(&mut c, ty, i)) {
+            if !inline_field(&mut c, ty, i) || frame_drops(&mut c, t) {
+                last = i;
+            }
+        }
     }
     for i in count {
         t := field_type(&mut c, ty, i);
+        if (i == last) && inline_field(&mut c, ty, i) && !is_array(&mut c, t) {
+            // An inline last field's step runs in place; what it hands back is handed on.
+            o(&mut c, "leaq ");
+            on(&mut c, field_offset(&mut c, ty, i));
+            o(&mut c, "(%r12),%rdi\n");
+            call_out(&mut c, drop_step_symbol(drop_in_place_ref(&mut c, t)));
+            jump(&mut c, "jmp", tail);
+            continue;
+        }
+        if (i == last) && !inline_field(&mut c, ty, i) {
+            step := holder_step(&mut c, t);
+            if step.len() != 0 {
+                o(&mut c, "movq ");
+                on(&mut c, field_offset(&mut c, ty, i));
+                o(&mut c, "(%r12),%rdx\nleaq ");
+                o(&mut c, step);
+                o(&mut c, "(%rip),%rax\n");
+                jump(&mut c, "jmp", tail);
+                continue;
+            }
+        }
         if needs_drop(&mut c, t) || (framed(&mut c, t) && !inline_field(&mut c, ty, i)) {
             if inline_field(&mut c, ty, i) {
                 // A plain record or array held inline owns nothing; one that owns has its own
@@ -72876,7 +73102,10 @@ fn emit_drop_in_place<a, b>(c: &a mut C, ty: u64, hook: &b [u8]) {
         }
     }
     mark(&mut c, done);
+    o(&mut c, "xorq %rax,%rax\n");
+    mark(&mut c, tail);
     o(&mut c, "popq %r13\npopq %r12\nleave\nret\n");
+    emit_drop_loop(&mut c, wrapper, false);
     return;
 }
 // Names the in-place drop of `ty` and asks for it to be emitted (its boxed helper is emitted with it).

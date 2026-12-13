@@ -185,6 +185,12 @@ fine.
 Generic code inherits the hook: `impl<T> Drop for Holder<T>` runs for every `Holder<U>` that is
 dropped, because each instantiation's glue calls that instantiation's `drop`.
 
+Dropping a long chain uses no more stack than dropping one link. The value in a value's last owned
+field, in a `Some`, or in a vector's last element is dropped by a loop rather than a nested call,
+so a million-node list or a list of children nested a million deep ends like a short one. Nesting
+through an earlier field or element, such as the left side of a deep tree, still takes a stack
+frame per level. The order above is the same either way.
+
 ## Cleanup at scope exit: `defer` and `errdefer`
 
 Cleanup that belongs to a scope rather than to a type is `defer`: `defer stmt;` or `defer { ... }`

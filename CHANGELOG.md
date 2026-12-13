@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Deep destruction (V09):** dropping a chain through a value's last owned field, an option or a vector's last element runs in a loop with constant stack, so a 1,000,000-node list no longer overflows the stack. User `drop` order is unchanged.
+
 - **Book (V12):** the text chapter no longer claims a string literal never allocates: binding one or calling a method on it copies it to the heap, which `@no_alloc` refuses.
 
 - **Raw memory operations:** pointers gain `byte_add`, `wrapping_add`, `expose` and `with_addr` (which keep the source loan), `read_unaligned`/`write_unaligned`, and `read_volatile`/`write_volatile` (`load volatile`/`store volatile` under LLVM). `alloc_uninit(T, n)` allocates without clearing.
