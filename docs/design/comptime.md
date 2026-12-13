@@ -12,6 +12,11 @@ function, generic bindings, result type, typed arguments and entry depth. Hits p
 work charge; if the remaining budget is insufficient the interpreter runs to the failing site.
 No evaluated code or arena references are serialized or reused across compilations.
 
+Rollout check (x86-64 Linux, 2026-12-13, median of five `grail check --no-cache` runs on a loaded
+host): a module with 100 `C := fold(n);` constants took 0.160 s and one with 100 inline
+`@fold(n)` calls took 0.147 s, against 0.172 s for the same 100 calls made at run time. That is
+well inside the one-second budget for each form. No probe executable is linked in either case.
+
 Grail runs code at compile time with one sigil, `@`. Everything Zig's `comptime` does - constants,
 static branches, unrolled loops, value parameters, reflection, compile errors - is spelled with `@`
 in front of the construct it changes, and nothing else is new syntax. The aim is Zig's model (the
