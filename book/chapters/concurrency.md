@@ -226,11 +226,15 @@ deques; there is one worker per CPU on every platform, Windows included. `host::
 the worker a task is running on (from 1, or 0 off a worker) and `host::workers()` the worker count,
 which is how a program can check that its work really spread.
 
-What is guaranteed is that a task runs until it yields or blocks and that a yield re-queues it. The
-*order* is not: with one worker per CPU two tasks can be running at the same time, so two tasks that
-print see whatever interleaving the host produced. A task's stack is an 8 MiB reservation that commits
-only the pages it touches, and recursing past the bottom of it is a named runtime error,
-`error: stack overflow`, with exit status 134 rather than a write into the neighbouring mapping.
+What is guaranteed is that a task runs until it yields or blocks, and that a yield lets another
+ready task run before the yielding one resumes, even with one worker. The *order* is not: with one
+worker per CPU two tasks can be running at the same time, so two tasks that print see whatever
+interleaving the host produced. For a reproducible order in a test, see
+[deterministic task schedules](../../docs/testing.md#deterministic-task-schedules).
+
+A task's stack is an 8 MiB reservation that commits only the pages it touches, and recursing past
+the bottom of it is a named runtime error, `error: stack overflow`, with exit status 134 rather
+than a write into the neighbouring mapping.
 
 ### A failed task is a value
 

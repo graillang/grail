@@ -10,6 +10,8 @@
 
 - **C records:** `@c struct` fields may declare defaults (`reserved: u32 = 0`) for `..` construction. The C layout is unchanged.
 
+- **Fair yields:** `host::yield_now` lets other ready tasks run first. A task spinning on a flag no longer starves the sibling that sets it, even with `GRAIL_WORKERS=1`.
+
 - **Cancelled descriptor I/O:** `host::read_fd` and `host::write_fd` no longer report a cancelled wait as EOF or a short write. The task ends with kind 16 (`try_join` sees it), so a cancelled download is never mistaken for a complete one.
 
 - **Deterministic task tests:** `GRAIL_TEST_SCHED_SEED` runs tasks on one seeded worker with virtual time. `GRAIL_TEST_SCHED_STEPS`, `_TRACE` and `_REPLAY` bound, record and replay schedules; a deadlock names every task's wait. [Deterministic schedules](docs/testing.md#deterministic-task-schedules).

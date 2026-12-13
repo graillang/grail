@@ -15862,7 +15862,7 @@
   },
   {
     "name": "sched-seeded-run-reproduces",
-    "note": "With one worker and a fixed seed (sched::start), tasks that yield print the same order on every run.",
+    "note": "With one worker and a fixed seed (sched::start), tasks that yield print the same order on every run: round robin, since a yield goes behind every ready task.",
     "files": [
       "tests/sched/seeded.grl"
     ],
@@ -15870,7 +15870,7 @@
       "lib/sched.grl",
       "lib/core.grl"
     ],
-    "stdout": "task 1 round 0\ntask 1 round 1\ntask 1 round 2\ntask 2 round 0\ntask 2 round 1\ntask 2 round 2\ntask 3 round 0\ntask 3 round 1\ntask 3 round 2\n6\n",
+    "stdout": "task 1 round 0\ntask 2 round 0\ntask 3 round 0\ntask 1 round 1\ntask 2 round 1\ntask 3 round 1\ntask 1 round 2\ntask 2 round 2\ntask 3 round 2\n6\n",
     "targets": [
       "x86_64"
     ]
@@ -23618,5 +23618,14 @@
     "note": "V05: one reader sees a writer-closed pipe (EOF, 0 bytes); the other waits on an empty pipe and its scope is cancelled. The cancelled read ends its task with kind 16 instead of returning the empty read that means EOF.",
     "source": "use host;\nfn reader(fd: u64, c: u64) -> u64 {\n    return host::read_fd(fd, 8).len();\n}\nfn body<s>(sc: &s Scope<u64>, c: u64) -> u64 {\n    a := host::pipe();\n    b := host::pipe();\n    host::close(a[1]);\n    e := sc.spawn(a[0], reader);\n    h := sc.spawn(b[0], reader);\n    host::sleep_ms(50);\n    sc.cancel();\n    mut got := 0;\n    match h.try_join() {\n        v: u64 => { got = v; },\n        f: TaskFailure => { got = 100 + f.kind; },\n    }\n    println(\"{} {}\", e.join(), got);\n    return 0;\n}\nfn main() {\n    task_scope(0, body);\n}\n",
     "stdout": "0 116\n"
+  },
+  {
+    "name": "task-yield-lets-ready-sibling-run",
+    "note": "V06: with one worker a task spinning on yield_now must let its ready sibling run. The yielder used to be re-queued LIFO on its own deque and popped again forever.",
+    "source": "use host;\n// A yield must let a ready sibling run, even with one worker: `waiter` spins on yield_now until\n// `setter` stores the flag. Re-queued LIFO on its own deque, the yielder ran again forever.\nstruct Ctx { flag: Atomic<u64> }\nfn waiter(n: u64, c: &Ctx) -> u64 {\n    while c.flag.load() == 0 {\n        host::yield_now();\n    }\n    return 1;\n}\nfn setter(n: u64, c: &Ctx) -> u64 {\n    c.flag.store(1);\n    return 1;\n}\nfn body<s>(sc: &s Scope<(&Ctx)>, c: &Ctx) -> u64 {\n    a := sc.spawn(0, waiter);\n    b := sc.spawn(0, setter);\n    return a.join() + b.join();\n}\nfn main() {\n    c := Ctx { flag: Atomic::new(0) };\n    println(task_scope(&c, body));\n}\n",
+    "env": {
+      "GRAIL_WORKERS": "1"
+    },
+    "stdout": "2\n"
   }
 ]

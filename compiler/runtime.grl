@@ -6286,6 +6286,7 @@ fn rt_env_is(name: u64, value: u64) -> u64 {
 //     their own
 // 288 reactor fence payload; 320..440 and 1520..1650 deterministic test scheduling (rt_test_sched)
 // 1024..1112 the task injection ring (rt_task_ring): 0 lock  8 head  16 tail  80 buffer  88 capacity
+// 1152..1240 the yield ring (rt_yield_ring), laid out the same
 // Worker block (raw_map, one page per worker):
 //   0 deque buffer  16 deque tail (atomic)  24 deque mask (word 8 is unused: the head is at 1024)
 //  32 scheduler  40 index  48 thread record  56 free-stack list head  64 free-stack count
@@ -6303,6 +6304,7 @@ fn rt_env_is(name: u64, value: u64) -> u64 {
 // 344 the worker count and 352 the block array, copied from the scheduler block for the steal scans
 // 384 the wake word a parked worker sleeps on (0 not parked, 1 on the idle list, 2 taken by a waker;
 //     rt_idle_wake), on a line of its own
+// 448 steps taken, to look at the yield ring first every 61st (rt_worker_step)
 // 512..592 the Frame job deque, 640..720 the Background job deque (the Normal one is at 128)
 // 896..1024 the CPU mask a pinned worker hands the kernel
 // 1024, 1152, 1536, 1664 the four deques' heads (rt_deque_head: deque + 1024), each on a line of its
@@ -6350,6 +6352,9 @@ fn rt_sched() -> u64 {
         ring := rt_task_ring(made);
         raw_store(ring + 80, raw_map(65536));
         raw_store(ring + 88, 8192);
+        yields := rt_yield_ring(made);
+        raw_store(yields + 80, raw_map(65536));
+        raw_store(yields + 88, 8192);
         // One block more than there are workers: the external slot (rt_external_take), which a
         // thread that is not a worker - main, a render thread - holds while it is inside a
         // parallel call, so its forks go on a deque of their own instead of the locked ring.
@@ -6786,22 +6791,30 @@ fn rt_task_ring(s: u64) -> u64 {
 // and a deque that is full. The lock is the only shared state, and it is held for one slot.
 fn rt_inject_push(s: u64, t: u64) -> u64 {
     ring := rt_task_ring(s);
-    while true {
-        rt_spin_lock(ring);
-        head := raw_load(ring + 8);
-        tail := raw_load(ring + 16);
-        if tail - head < raw_load(ring + 88) {
-            raw_store(raw_load(ring + 80) + (tail % raw_load(ring + 88)) * 8, t);
-            raw_atomic_store_release(ring + 16, tail + 1);
-            rt_spin_unlock(ring);
-            return 0;
-        }
-        rt_spin_unlock(ring);
+    while rt_ring_try_push(ring, t) == 0 {
         // Full: the other workers are draining it, so let them run and try again.
         rt_notify(s);
         rt_syscall_low(24, 0, 0, 0);
     }
     return 0;
+}
+// 1 when `t` went in at the tail of `ring`, 0 when the ring is full.
+fn rt_ring_try_push(ring: u64, t: u64) -> u64 {
+    rt_spin_lock(ring);
+    head := raw_load(ring + 8);
+    tail := raw_load(ring + 16);
+    if tail - head < raw_load(ring + 88) {
+        raw_store(raw_load(ring + 80) + (tail % raw_load(ring + 88)) * 8, t);
+        raw_atomic_store_release(ring + 16, tail + 1);
+        rt_spin_unlock(ring);
+        return 1;
+    }
+    rt_spin_unlock(ring);
+    return 0;
+}
+// Tasks that yielded, laid out as the task ring (rt_worker_step looks here last).
+fn rt_yield_ring(s: u64) -> u64 {
+    return s + 1152;
 }
 fn rt_inject_pop(s: u64) -> u64 {
     // An unlocked look first: idle and helping workers ask often and the ring is usually empty. A
@@ -7020,7 +7033,30 @@ fn rt_worker_search_rounds() -> u64 {
 // class's ring, then a steal pass; rt_job_take), this worker's tasks, a steal pass for tasks
 // starting at a random victim, then Background jobs. A job is not run on the scheduler stack: it is
 // handed to the worker's runner (rt_runner_main).
+// A yielded task waits in the scheduler's yield ring behind every other ready task: re-queued on
+// its own deque it was popped first (LIFO), and a task spinning on `yield_now` starved the sibling
+// it waited for. Every 61st step looks at the ring first, so steady other work cannot starve it.
 fn rt_worker_step(s: u64, w: u64) -> u64 {
+    tick := raw_load(w + 448) + 1;
+    raw_store(w + 448, tick);
+    if (tick % 61) == 0 {
+        early := rt_inject_pop(rt_yield_ring(s));
+        if early != 0 {
+            rt_worker_run(s, w, early);
+            return 1;
+        }
+    }
+    if rt_worker_find(s, w) != 0 {
+        return 1;
+    }
+    yielded := rt_inject_pop(rt_yield_ring(s));
+    if yielded != 0 {
+        rt_worker_run(s, w, yielded);
+        return 1;
+    }
+    return 0;
+}
+fn rt_worker_find(s: u64, w: u64) -> u64 {
     // The task ring first, on every step: it holds the reactor's wakes (a timer that fired, a
     // descriptor that became ready) and spawns from other threads, and its empty look is two loads.
     // Looked at only every 61st step, behind the jobs, a woken I/O task sat in the ring while every
@@ -7114,7 +7150,12 @@ fn rt_worker_run(s: u64, w: u64, t: u64) -> u64 {
         }
         if raw_load(t + 136) {
             raw_store(t + 136, 0);
-            rt_enqueue(t);
+            // Behind the other ready tasks (rt_worker_step); a full ring falls back to the deque.
+            if (raw_load(s + 320) != 0) || (rt_ring_try_push(rt_yield_ring(s), t) == 0) {
+                rt_enqueue(t);
+            } else {
+                rt_notify(s);
+            }
         } else {
             if raw_atomic_cas(t + 24, 1, 2) != 1 {
                 raw_atomic_store(t + 24, 0);
