@@ -1,0 +1,3040 @@
+module interp;
+use host;
+use machine;
+
+// The checking interpreter (docs/design/checking-interpreter.md): `grail run --check` and
+// `grail test --check` execute a program's checked typed IR - the word-machine stream the front
+// end emits, before the optimiser, with the runtime compiled into it - instead of assembling it.
+// The stream is the portable instruction set every native target lowers from (machine.grl), so
+// running it is running the program as every backend is told to run it, with nothing in between.
+//
+// What it adds over the native program is evidence: every heap block the runtime's allocator hands
+// out is an allocation with a generation, a pointer carries the allocation it was derived from, and
+// a load or store outside its allocation, through a freed one, or a block still live at exit is
+// reported with the source position of the statement and the frames above it. A construct the
+// interpreter does not model (a thread, a foreign library, a system call it does not emulate) stops
+// the run as *unsupported*, never as a guess: that outcome is what coverage counts.
+
+const NONE: u64 = 18446744073709551615;
+const CODE: u64 = 16777216;
+const DATA: u64 = 268435456;
+const STACK_TOP: u64 = 140733193388032;
+const STACK_SIZE: u64 = 16777216;
+const MMAP: u64 = 35184372088832;
+
+// Operand kinds.
+const K_NONE: u64 = 0;
+const K_REG: u64 = 1;
+const K_XMM: u64 = 2;
+const K_IMM: u64 = 3;
+const K_MEM: u64 = 4;
+const K_LABEL: u64 = 5;
+// Memory operand flags (in `os` beside the scale).
+const F_FS: u64 = 256;
+const F_IND: u64 = 512;
+
+// Opcodes.
+const O_MOV: u64 = 1;
+const O_MOVZX: u64 = 2;
+const O_MOVSX: u64 = 3;
+const O_LEA: u64 = 4;
+const O_ADD: u64 = 5;
+const O_SUB: u64 = 6;
+const O_AND: u64 = 7;
+const O_OR: u64 = 8;
+const O_XOR: u64 = 9;
+const O_CMP: u64 = 10;
+const O_TEST: u64 = 11;
+const O_ADC: u64 = 12;
+const O_SBB: u64 = 13;
+const O_INC: u64 = 14;
+const O_DEC: u64 = 15;
+const O_NEG: u64 = 16;
+const O_NOT: u64 = 17;
+const O_SHL: u64 = 18;
+const O_SHR: u64 = 19;
+const O_SAR: u64 = 20;
+const O_ROL: u64 = 21;
+const O_ROR: u64 = 22;
+const O_MUL: u64 = 23;
+const O_IMUL: u64 = 24;
+const O_DIV: u64 = 25;
+const O_IDIV: u64 = 26;
+const O_CQTO: u64 = 27;
+const O_CLTQ: u64 = 28;
+const O_PUSH: u64 = 29;
+const O_POP: u64 = 30;
+const O_CALL: u64 = 31;
+const O_RET: u64 = 32;
+const O_LEAVE: u64 = 33;
+const O_JMP: u64 = 34;
+const O_JCC: u64 = 35;
+const O_SETCC: u64 = 36;
+const O_CMOV: u64 = 37;
+const O_XCHG: u64 = 38;
+const O_CMPXCHG: u64 = 39;
+const O_XADD: u64 = 40;
+const O_SYSCALL: u64 = 41;
+const O_NOP: u64 = 42;
+const O_UD2: u64 = 43;
+const O_STOS: u64 = 44;
+const O_MOVS: u64 = 45;
+const O_MOVSD: u64 = 46;
+const O_MOV128: u64 = 47;
+const O_MOVQX: u64 = 48;
+const O_FOP: u64 = 49;
+const O_UCOMI: u64 = 50;
+const O_CVTI2F: u64 = 51;
+const O_CVTF2I: u64 = 52;
+const O_CVTD2S: u64 = 53;
+const O_CVTS2D: u64 = 54;
+const O_PLOGIC: u64 = 55;
+const O_BITS: u64 = 56;
+const O_RDTSC: u64 = 57;
+const O_CLTD: u64 = 58;
+const O_ATOM: u64 = 59;
+
+// The program: instructions in emission order, three operand slots each, and the data image.
+struct Prog {
+    text: u8[],
+    op: u64[],
+    w: u64[],
+    aux: u64[],
+    ok: u64[],
+    orr: u64[],
+    ox: u64[],
+    os: u64[],
+    od: u64[],
+    // Where each instruction's source starts and ends in `text` (decoded in the second pass).
+    ls: u64[],
+    le: u64[],
+    // The statement position of each instruction: file, line, column (0: none), and the function
+    // it belongs to (an index into `fnames`); `raw` is the runtime's own code.
+    lfile: u64[],
+    lline: u64[],
+    lcol: u64[],
+    lfn: u64[],
+    fnames: u8[][],
+    fraw: u64[],
+    files: u8[][],
+    loc_files: u8[][],
+    // Symbols: open addressing over names, each 0 none, 1 code (value = instruction), 2 data
+    // (value = offset), 3 thread-local (offset in the TLS block), 4 `.set` (value = expression span).
+    hkey: u8[][],
+    hkind: u64[],
+    hval: u64[],
+    hend: u64[],
+    hcount: u64,
+    data: u8[],
+    rel_at: u64[],
+    rel_w: u64[],
+    rel_s: u64[],
+    rel_e: u64[],
+    tls_size: u64,
+    error: u8[]
+}
+
+fn hash<a>(s: &a [u8]) -> u64 {
+    mut h: u64 = 14695981039346656037;
+    for i in s.len() {
+        h = (h ^ s[i].u64()).wrap_mul(1099511628211);
+    }
+    return h;
+}
+fn same<a, b>(x: &a [u8], y: &b [u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in x.len() {
+        if x[i] != y[i] {
+            return false;
+        }
+    }
+    return true;
+}
+fn starts<a, b>(x: &a [u8], y: &b [u8]) -> bool {
+    if x.len() < y.len() {
+        return false;
+    }
+    for i in y.len() {
+        if x[i] != y[i] {
+            return false;
+        }
+    }
+    return true;
+}
+fn dec(n: u64) -> u8[] {
+    mut out := u8[];
+    if n == 0 {
+        out.push(48);
+        return out;
+    }
+    mut digits := u8[];
+    mut v := n;
+    while v != 0 {
+        digits.push((48 + v % 10).u8());
+        v = v / 10;
+    }
+    mut i := digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i]);
+    }
+    return out;
+}
+fn hex(n: u64) -> u8[] {
+    mut out := "0x".copy();
+    mut started := false;
+    mut s: u64 = 60;
+    while true {
+        d := (n >> s) & 15;
+        if (d != 0) || started || (s == 0) {
+            started = true;
+            if d < 10 {
+                out.push((48 + d).u8());
+            } else {
+                out.push((87 + d).u8());
+            }
+        }
+        if s == 0 {
+            break;
+        }
+        s -= 4;
+    }
+    return out;
+}
+
+fn sym_slot<a, b>(p: &a Prog, name: &b [u8]) -> u64 {
+    mask := p.hkey.len() - 1;
+    mut i := hash(name) & mask;
+    while true {
+        if p.hkind[i] == 0 {
+            return i;
+        }
+        if same(p.hkey[i], name) {
+            return i;
+        }
+        i = (i + 1) & mask;
+    }
+    return 0;
+}
+fn sym_grow<a>(p: &a mut Prog) {
+    keys := p.hkey.replace(u8[][]);
+    kinds := p.hkind.replace(u64[]);
+    vals := p.hval.replace(u64[]);
+    ends := p.hend.replace(u64[]);
+    n := keys.len() * 2;
+    for i in n {
+        p.hkey.push(u8[]);
+        p.hkind.push(0);
+        p.hval.push(0);
+        p.hend.push(0);
+    }
+    for i in keys.len() {
+        if kinds[i] != 0 {
+            j := sym_slot(&p, keys[i]);
+            p.hkey[j] = keys[i].copy();
+            p.hkind[j] = kinds[i];
+            p.hval[j] = vals[i];
+            p.hend[j] = ends[i];
+        }
+    }
+}
+// The first definition of a name wins, as the assembler's does for the labels that matter here.
+fn sym_def<a, b>(p: &a mut Prog, name: &b [u8], kind: u64, val: u64, end: u64) {
+    if (p.hcount + 1) * 2 > p.hkey.len() {
+        sym_grow(&mut p);
+    }
+    i := sym_slot(&p, name);
+    if p.hkind[i] != 0 {
+        return;
+    }
+    p.hkey[i] = name.copy();
+    p.hkind[i] = kind;
+    p.hval[i] = val;
+    p.hend[i] = end;
+    p.hcount += 1;
+}
+
+// ---- expressions ----------------------------------------------------------------------------
+struct Cur {
+    at: u64,
+    end: u64,
+    bad: u64,
+    weak: u64
+}
+fn is_name_char(ch: u64) -> bool {
+    return ((ch >= 97) && (ch <= 122)) || ((ch >= 65) && (ch <= 90)) || ((ch >= 48) && (ch <= 57)) || (ch == 95) || (ch == 46) || (ch == 36);
+}
+fn skip_ws<a, b>(t: &a [u8], c: &b mut Cur) {
+    while (c.at < c.end) && ((t[c.at] == 32) || (t[c.at] == 9)) {
+        c.at += 1;
+    }
+}
+// The value of a symbol: a code label is its instruction's address, data its address, a
+// thread-local its offset in the block, a `.set` its expression (evaluated on first use).
+fn sym_value<a, b, d, e>(p: &a mut Prog, t: &e [u8], name: &b [u8], c: &d mut Cur) -> u64 {
+    i := sym_slot(&p, name);
+    k := p.hkind[i];
+    if k == 1 {
+        return CODE.wrap_add(p.hval[i].wrap_mul(16));
+    }
+    if k == 2 {
+        return DATA.wrap_add(p.hval[i]);
+    }
+    if k == 3 {
+        return p.hval[i];
+    }
+    if k == 4 {
+        mut inner := Cur { at: p.hval[i], end: p.hend[i], bad: 0, weak: 0 };
+        // Mark it in progress, so a cycle is an error and not a hang.
+        p.hkind[i] = 6;
+        v := expr(&mut p, t, &mut inner);
+        if inner.bad != 0 {
+            c.bad = 1;
+            p.hkind[i] = 4;
+            return 0;
+        }
+        p.hkind[i] = 5;
+        p.hval[i] = v;
+        return v;
+    }
+    if k == 5 {
+        return p.hval[i];
+    }
+    if k == 7 {
+        // A weak symbol nothing defines (pthread_create without libc) is zero.
+        return 0;
+    }
+    c.bad = 1;
+    if p.error.len() == 0 {
+        p.error = "unknown symbol ".copy();
+        p.error.append(name);
+    }
+    return 0;
+}
+fn primary<a, b, d>(p: &a mut Prog, t: &b [u8], c: &d mut Cur) -> u64 {
+    skip_ws(t, &mut c);
+    if c.at >= c.end {
+        c.bad = 1;
+        return 0;
+    }
+    ch := t[c.at].u64();
+    if ch == 45 {
+        c.at += 1;
+        return 0.wrap_sub(primary(&mut p, t, &mut c));
+    }
+    if ch == 126 {
+        c.at += 1;
+        return primary(&mut p, t, &mut c) ^ NONE;
+    }
+    if ch == 40 {
+        c.at += 1;
+        v := expr(&mut p, t, &mut c);
+        skip_ws(t, &mut c);
+        if (c.at < c.end) && (t[c.at] == 41) {
+            c.at += 1;
+        } else {
+            c.bad = 1;
+        }
+        return v;
+    }
+    if (ch >= 48) && (ch <= 57) {
+        mut v: u64 = 0;
+        if (ch == 48) && (c.at + 1 < c.end) && ((t[c.at + 1] == 120) || (t[c.at + 1] == 88)) {
+            c.at += 2;
+            while c.at < c.end {
+                d := t[c.at].u64();
+                if (d >= 48) && (d <= 57) {
+                    v = v.wrap_mul(16).wrap_add(d - 48);
+                } else if (d >= 97) && (d <= 102) {
+                    v = v.wrap_mul(16).wrap_add(d - 87);
+                } else if (d >= 65) && (d <= 70) {
+                    v = v.wrap_mul(16).wrap_add(d - 55);
+                } else {
+                    break;
+                }
+                c.at += 1;
+            }
+            return v;
+        }
+        while (c.at < c.end) && (t[c.at] >= 48) && (t[c.at] <= 57) {
+            v = v.wrap_mul(10).wrap_add(t[c.at].u64() - 48);
+            c.at += 1;
+        }
+        return v;
+    }
+    if is_name_char(ch) {
+        start := c.at;
+        while (c.at < c.end) && is_name_char(t[c.at].u64()) {
+            c.at += 1;
+        }
+        name := t[start..c.at].copy();
+        mut v := sym_value(&mut p, t, name, &mut c);
+        if (c.at + 6 <= c.end) && same(t[c.at..c.at + 6], "@tpoff") {
+            c.at += 6;
+            v = v.wrap_sub(p.tls_size);
+        }
+        return v;
+    }
+    c.bad = 1;
+    return 0;
+}
+fn term<a, b, d>(p: &a mut Prog, t: &b [u8], c: &d mut Cur) -> u64 {
+    mut v := primary(&mut p, t, &mut c);
+    while true {
+        skip_ws(t, &mut c);
+        if c.at >= c.end {
+            return v;
+        }
+        ch := t[c.at];
+        if ch == 42 {
+            c.at += 1;
+            v = v.wrap_mul(primary(&mut p, t, &mut c));
+        } else if ch == 47 {
+            c.at += 1;
+            r := primary(&mut p, t, &mut c);
+            if r == 0 {
+                c.bad = 1;
+                return 0;
+            }
+            // Frame sizes and their halves are the only divisions the stream writes: signed.
+            if (v >> 63) != 0 {
+                v = 0.wrap_sub((0.wrap_sub(v)) / r);
+            } else {
+                v = v / r;
+            }
+        } else {
+            return v;
+        }
+    }
+    return v;
+}
+fn expr<a, b, d>(p: &a mut Prog, t: &b [u8], c: &d mut Cur) -> u64 {
+    mut v := term(&mut p, t, &mut c);
+    while true {
+        skip_ws(t, &mut c);
+        if c.at >= c.end {
+            return v;
+        }
+        ch := t[c.at];
+        if ch == 43 {
+            c.at += 1;
+            v = v.wrap_add(term(&mut p, t, &mut c));
+        } else if ch == 45 {
+            c.at += 1;
+            v = v.wrap_sub(term(&mut p, t, &mut c));
+        } else if ch == 124 {
+            c.at += 1;
+            v = v | term(&mut p, t, &mut c);
+        } else if ch == 38 {
+            c.at += 1;
+            v = v & term(&mut p, t, &mut c);
+        } else {
+            return v;
+        }
+    }
+    return v;
+}
+// An expression over `text[a..e]`, or NONE with `p.error` saying why.
+fn eval_span<a, b>(p: &a mut Prog, a0: u64, e: u64, bad: &b mut u64) -> u64 {
+    text := p.text.replace(u8[]);
+    mut c := Cur { at: a0, end: e, bad: 0, weak: 0 };
+    v := expr(&mut p, &text, &mut c);
+    p.text = text;
+    skip_ws(&p.text, &mut c);
+    if (c.bad != 0) || (c.at != c.end) {
+        bad.* = 1;
+        return 0;
+    }
+    return v;
+}
+
+// ---- the first pass: labels, data, positions ----------------------------------------------
+fn at_word<a, b>(t: &a [u8], at: u64, e: u64, w: &b [u8]) -> bool {
+    if at + w.len() > e {
+        return false;
+    }
+    for i in w.len() {
+        if t[at + i] != w[i] {
+            return false;
+        }
+    }
+    return (at + w.len() == e) || (t[at + w.len()] == 32) || (t[at + w.len()] == 9);
+}
+// The decimal words of a directive's operands (`.gpos 2 0 33 0`).
+fn words_of<a>(t: &a [u8], a0: u64, e: u64) -> u64[] {
+    mut out := u64[];
+    mut i := a0;
+    while i < e {
+        while (i < e) && ((t[i] < 48) || (t[i] > 57)) {
+            i += 1;
+        }
+        if i >= e {
+            break;
+        }
+        mut v: u64 = 0;
+        while (i < e) && (t[i] >= 48) && (t[i] <= 57) {
+            v = v.wrap_mul(10).wrap_add(t[i].u64() - 48);
+            i += 1;
+        }
+        out.push(v);
+    }
+    return out;
+}
+fn align_data<a>(p: &a mut Prog, n: u64) {
+    if n == 0 {
+        return;
+    }
+    while p.data.len() % n != 0 {
+        p.data.push(0);
+    }
+}
+fn put_le<a>(out: &a mut u8[], at: u64, v: u64, w: u64) {
+    for i in w {
+        out[at + i] = ((v >> (8 * i)) & 255).u8();
+    }
+}
+fn string_bytes<a, b>(p: &a mut Prog, t: &b [u8], a0: u64, e: u64, zero: bool) {
+    mut i := a0;
+    while (i < e) && (t[i] != 34) {
+        i += 1;
+    }
+    i += 1;
+    while (i < e) && (t[i] != 34) {
+        ch := t[i];
+        if ch == 92 {
+            i += 1;
+            d := t[i];
+            if (d >= 48) && (d <= 55) {
+                mut v: u64 = 0;
+                mut n := 0;
+                while (n < 3) && (i < e) && (t[i] >= 48) && (t[i] <= 55) {
+                    v = v * 8 + t[i].u64() - 48;
+                    i += 1;
+                    n += 1;
+                }
+                p.data.push((v & 255).u8());
+                continue;
+            }
+            if d == 110 {
+                p.data.push(10);
+            } else if d == 116 {
+                p.data.push(9);
+            } else if d == 114 {
+                p.data.push(13);
+            } else if d == 98 {
+                p.data.push(8);
+            } else if d == 102 {
+                p.data.push(12);
+            } else {
+                p.data.push(d);
+            }
+            i += 1;
+            continue;
+        }
+        p.data.push(ch);
+        i += 1;
+    }
+    if zero {
+        p.data.push(0);
+    }
+}
+// `.quad a, b`: each value a number now, or a relocation the second pass resolves.
+fn data_values<a, b>(p: &a mut Prog, t: &b [u8], a0: u64, e: u64, w: u64) {
+    mut i := a0;
+    while i < e {
+        while (i < e) && ((t[i] == 32) || (t[i] == 9)) {
+            i += 1;
+        }
+        start := i;
+        mut depth := 0;
+        while (i < e) && !((t[i] == 44) && (depth == 0)) {
+            if t[i] == 40 {
+                depth += 1;
+            }
+            if t[i] == 41 {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        mut stop := i;
+        while (stop > start) && ((t[stop - 1] == 32) || (t[stop - 1] == 9)) {
+            stop -= 1;
+        }
+        at := p.data.len();
+        for k in w {
+            p.data.push(0);
+        }
+        p.rel_at.push(at);
+        p.rel_w.push(w);
+        p.rel_s.push(start);
+        p.rel_e.push(stop);
+        i += 1;
+    }
+}
+fn new_prog(text: u8[], files: u8[][]) -> Prog {
+    mut p := Prog { text: text, op: u64[], w: u64[], aux: u64[], ok: u64[], orr: u64[], ox: u64[], os: u64[], od: u64[],
+        ls: u64[], le: u64[], lfile: u64[], lline: u64[], lcol: u64[], lfn: u64[], fnames: u8[][], fraw: u64[], files: files, loc_files: u8[][],
+        hkey: u8[][], hkind: u64[], hval: u64[], hend: u64[], hcount: 0, data: u8[], rel_at: u64[], rel_w: u64[], rel_s: u64[], rel_e: u64[],
+        tls_size: 0, error: u8[] };
+    for i in 4096 {
+        p.hkey.push(u8[]);
+        p.hkind.push(0);
+        p.hval.push(0);
+        p.hend.push(0);
+    }
+    p.fnames.push("?".copy());
+    p.fraw.push(1);
+    return p;
+}
+// Section kinds: 0 text, 1 data, 2 thread-local, 3 skipped (debug info, notes).
+fn section_kind<a>(t: &a [u8], a0: u64, e: u64) -> u64 {
+    mut i := a0;
+    while (i < e) && (t[i] != 32) && (t[i] != 9) {
+        i += 1;
+    }
+    while (i < e) && ((t[i] == 32) || (t[i] == 9)) {
+        i += 1;
+    }
+    start := i;
+    while (i < e) && (t[i] != 44) && (t[i] != 32) {
+        i += 1;
+    }
+    name := t[start..i];
+    if same(name, ".text") || starts(name, ".text.") {
+        return 0;
+    }
+    if same(name, ".tbss") || same(name, ".tdata") {
+        return 2;
+    }
+    if starts(name, ".debug") || starts(name, ".note") || starts(name, ".comment") {
+        return 3;
+    }
+    return 1;
+}
+fn section_name<a>(t: &a [u8], a0: u64, e: u64) -> u8[] {
+    mut i := a0;
+    while (i < e) && (t[i] != 32) && (t[i] != 9) {
+        i += 1;
+    }
+    while (i < e) && ((t[i] == 32) || (t[i] == 9)) {
+        i += 1;
+    }
+    start := i;
+    while (i < e) && (t[i] != 44) && (t[i] != 32) {
+        i += 1;
+    }
+    return t[start..i].copy();
+}
+// The end of a bracketed section (`grail_sites`): its `__stop_` symbol, where its entries end.
+fn close_section<a, b>(p: &a mut Prog, open_name: &b mut u8[]) {
+    if open_name.len() == 0 {
+        return;
+    }
+    mut stop := "__stop_".copy();
+    stop.append(open_name);
+    sym_def(&mut p, stop, 2, p.data.len(), 0);
+    open_name.clear();
+}
+fn scan<a>(p: &a mut Prog) {
+    t := p.text.replace(u8[]);
+    mut sec := 0;
+    mut stack := u64[];
+    mut base: u64 = 0;
+    mut file: u64 = 0;
+    mut line: u64 = 0;
+    mut col: u64 = 0;
+    mut func: u64 = 0;
+    mut func_raw_seen := false;
+    mut open_name := u8[];
+    mut a: u64 = 0;
+    while a < t.len() {
+        mut e := a;
+        while (e < t.len()) && (t[e] != 10) {
+            e += 1;
+        }
+        next := e + 1;
+        mut s := a;
+        while (s < e) && ((t[s] == 32) || (t[s] == 9)) {
+            s += 1;
+        }
+        if (s >= e) || (t[s] == 35) {
+            a = next;
+            continue;
+        }
+        // A label, alone or before a statement on its line.
+        mut k := s;
+        while (k < e) && is_name_char(t[k].u64()) {
+            k += 1;
+        }
+        if (k > s) && (k < e) && (t[k] == 58) {
+            name := t[s..k].copy();
+            if sec == 0 {
+                sym_def(&mut p, name, 1, p.op.len(), 0);
+                if t[s] != 46 {
+                    p.fnames.push(name.copy());
+                    func = p.fnames.len() - 1;
+                    mut raw: u64 = 0;
+                    if starts(name, "rt_") || same(name, "_start") {
+                        raw = 1;
+                    }
+                    p.fraw.push(raw);
+                    func_raw_seen = false;
+                    file = 0;
+                    line = 0;
+                    col = 0;
+                }
+            } else if sec == 2 {
+                sym_def(&mut p, name, 3, p.tls_size, 0);
+            } else if sec == 1 {
+                sym_def(&mut p, name, 2, p.data.len(), 0);
+            }
+            s = k + 1;
+            while (s < e) && ((t[s] == 32) || (t[s] == 9)) {
+                s += 1;
+            }
+            if s >= e {
+                a = next;
+                continue;
+            }
+        }
+        if t[s] == 46 {
+            if at_word(&t, s, e, ".gbase") {
+                w := words_of(&t, s + 6, e);
+                if w.len() == 1 {
+                    base = w[0];
+                }
+            } else if at_word(&t, s, e, ".gpos") || at_word(&t, s, e, ".gposa") {
+                absolute := at_word(&t, s, e, ".gposa");
+                w := words_of(&t, s + 6, e);
+                if w.len() == 4 {
+                    file = w[0];
+                    line = w[1];
+                    if !absolute {
+                        line = base + w[1];
+                    }
+                    col = w[2];
+                    if !func_raw_seen {
+                        func_raw_seen = true;
+                        if w[3] != 0 {
+                            p.fraw[func] = 1;
+                        }
+                    }
+                }
+            } else if at_word(&t, s, e, ".loc") {
+                // After the site table: `.loc FILE LINE COL`, numbered by the `.file` lines.
+                w := words_of(&t, s + 4, e);
+                if w.len() >= 3 {
+                    file = w[0] + 1000000;
+                    line = w[1];
+                    col = w[2];
+                }
+            } else if at_word(&t, s, e, ".file") {
+                w := words_of(&t, s + 5, e);
+                mut q := s + 5;
+                while (q < e) && (t[q] != 34) {
+                    q += 1;
+                }
+                mut qe := q + 1;
+                while (qe < e) && (t[qe] != 34) {
+                    qe += 1;
+                }
+                if (w.len() >= 1) && (q < e) {
+                    while p.loc_files.len() <= w[0] {
+                        p.loc_files.push(u8[]);
+                    }
+                    p.loc_files[w[0]] = t[q + 1..qe].copy();
+                }
+            } else if at_word(&t, s, e, ".text") {
+                close_section(&mut p, &mut open_name);
+                sec = 0;
+            } else if at_word(&t, s, e, ".data") || at_word(&t, s, e, ".bss") {
+                close_section(&mut p, &mut open_name);
+                sec = 1;
+            } else if at_word(&t, s, e, ".section") || at_word(&t, s, e, ".pushsection") {
+                close_section(&mut p, &mut open_name);
+                if at_word(&t, s, e, ".pushsection") {
+                    stack.push(sec);
+                }
+                sec = section_kind(&t, s, e);
+                if sec == 1 {
+                    name := section_name(&t, s, e);
+                    if same(name, "grail_sites") || same(name, "grail_funcs") {
+                        align_data(&mut p, 8);
+                        mut start := "__start_".copy();
+                        start.append(name);
+                        sym_def(&mut p, start, 2, p.data.len(), 0);
+                        open_name = name;
+                    }
+                }
+            } else if at_word(&t, s, e, ".popsection") {
+                close_section(&mut p, &mut open_name);
+                if stack.len() != 0 {
+                    sec = stack[stack.len() - 1];
+                    stack.remove(stack.len() - 1);
+                }
+            } else if at_word(&t, s, e, ".set") {
+                mut i := s + 4;
+                while (i < e) && ((t[i] == 32) || (t[i] == 9)) {
+                    i += 1;
+                }
+                ns := i;
+                while (i < e) && (t[i] != 44) {
+                    i += 1;
+                }
+                mut ne := i;
+                while (ne > ns) && ((t[ne - 1] == 32) || (t[ne - 1] == 9)) {
+                    ne -= 1;
+                }
+                name := t[ns..ne].copy();
+                sym_def(&mut p, name, 4, i + 1, e);
+            } else if at_word(&t, s, e, ".weak") {
+                mut i := s + 5;
+                while (i < e) && ((t[i] == 32) || (t[i] == 9)) {
+                    i += 1;
+                }
+                // Defined later or never: a later label overwrites nothing (first wins), so a weak
+                // name is entered only once the whole text is read (below).
+                p.rel_at.push(NONE);
+                p.rel_w.push(0);
+                p.rel_s.push(i);
+                p.rel_e.push(e);
+            } else if sec == 1 {
+                if at_word(&t, s, e, ".quad") || at_word(&t, s, e, ".8byte") {
+                    data_values(&mut p, &t, s + 6, e, 8);
+                } else if at_word(&t, s, e, ".long") || at_word(&t, s, e, ".4byte") {
+                    data_values(&mut p, &t, s + 6, e, 4);
+                } else if at_word(&t, s, e, ".short") || at_word(&t, s, e, ".2byte") || at_word(&t, s, e, ".word") {
+                    data_values(&mut p, &t, s + 6, e, 2);
+                } else if at_word(&t, s, e, ".byte") {
+                    data_values(&mut p, &t, s + 5, e, 1);
+                } else if at_word(&t, s, e, ".asciz") || at_word(&t, s, e, ".string") {
+                    string_bytes(&mut p, &t, s, e, true);
+                } else if at_word(&t, s, e, ".ascii") {
+                    string_bytes(&mut p, &t, s, e, false);
+                } else if at_word(&t, s, e, ".zero") || at_word(&t, s, e, ".skip") || at_word(&t, s, e, ".space") {
+                    w := words_of(&t, s + 5, e);
+                    if w.len() != 0 {
+                        for i in w[0] {
+                            p.data.push(0);
+                        }
+                    }
+                } else if at_word(&t, s, e, ".p2align") {
+                    w := words_of(&t, s + 8, e);
+                    if w.len() != 0 {
+                        align_data(&mut p, 1 << w[0]);
+                    }
+                } else if at_word(&t, s, e, ".balign") || at_word(&t, s, e, ".align") {
+                    w := words_of(&t, s + 6, e);
+                    if w.len() != 0 {
+                        align_data(&mut p, w[0]);
+                    }
+                }
+            } else if sec == 2 {
+                if at_word(&t, s, e, ".zero") || at_word(&t, s, e, ".skip") || at_word(&t, s, e, ".space") {
+                    w := words_of(&t, s + 5, e);
+                    if w.len() != 0 {
+                        p.tls_size += w[0];
+                    }
+                } else if at_word(&t, s, e, ".quad") {
+                    p.tls_size += 8;
+                } else if at_word(&t, s, e, ".p2align") {
+                    w := words_of(&t, s + 8, e);
+                    if w.len() != 0 {
+                        n := 1 << w[0];
+                        while p.tls_size % n != 0 {
+                            p.tls_size += 1;
+                        }
+                    }
+                }
+            }
+            a = next;
+            continue;
+        }
+        if sec == 0 {
+            p.op.push(0);
+            p.ls.push(s);
+            p.le.push(e);
+            p.lfile.push(file);
+            p.lline.push(line);
+            p.lcol.push(col);
+            p.lfn.push(func);
+        }
+        a = next;
+    }
+    close_section(&mut p, &mut open_name);
+    while p.tls_size % 16 != 0 {
+        p.tls_size += 1;
+    }
+    // Undefined weak names.
+    for i in p.rel_at.len() {
+        if p.rel_at[i] == NONE {
+            mut j := p.rel_s[i];
+            mut je := j;
+            while (je < p.rel_e[i]) && is_name_char(t[je].u64()) {
+                je += 1;
+            }
+            name := t[j..je].copy();
+            sym_def(&mut p, name, 7, 0, 0);
+        }
+    }
+    p.text = t;
+}
+
+// ---- the second pass: instructions -----------------------------------------------------------
+fn cc_code<a>(s: &a [u8]) -> u64 {
+    if same(s, "o") { return 0; }
+    if same(s, "no") { return 1; }
+    if same(s, "b") || same(s, "c") || same(s, "nae") { return 2; }
+    if same(s, "ae") || same(s, "nb") || same(s, "nc") { return 3; }
+    if same(s, "e") || same(s, "z") { return 4; }
+    if same(s, "ne") || same(s, "nz") { return 5; }
+    if same(s, "be") || same(s, "na") { return 6; }
+    if same(s, "a") || same(s, "nbe") { return 7; }
+    if same(s, "s") { return 8; }
+    if same(s, "ns") { return 9; }
+    if same(s, "p") || same(s, "pe") { return 10; }
+    if same(s, "np") || same(s, "po") { return 11; }
+    if same(s, "l") || same(s, "nge") { return 12; }
+    if same(s, "ge") || same(s, "nl") { return 13; }
+    if same(s, "le") || same(s, "ng") { return 14; }
+    if same(s, "g") || same(s, "nle") { return 15; }
+    return NONE;
+}
+fn width_of(ch: u8) -> u64 {
+    if ch == 98 { return 1; }
+    if ch == 119 { return 2; }
+    if ch == 108 { return 4; }
+    if ch == 113 { return 8; }
+    return 0;
+}
+// The register a name denotes: index * 16 + width in bytes, or NONE.
+fn reg_code<a>(s: &a [u8]) -> u64 {
+    n64 := "raxrcxrdxrbxrsprbprsirdi".bytes();
+    n32 := "eaxecxedxebxespebpesiedi".bytes();
+    n16 := "axcxdxbxspbpsidi".bytes();
+    n8a := "alcldlbl".bytes();
+    n8b := "splbplsildil".bytes();
+    for i in 8 {
+        if same(s, n64[i * 3..i * 3 + 3]) { return i * 16 + 8; }
+        if same(s, n32[i * 3..i * 3 + 3]) { return i * 16 + 4; }
+        if same(s, n16[i * 2..i * 2 + 2]) { return i * 16 + 2; }
+        if (i < 4) && same(s, n8a[i * 2..i * 2 + 2]) { return i * 16 + 1; }
+        if (i >= 4) && same(s, n8b[(i - 4) * 3..(i - 4) * 3 + 3]) { return i * 16 + 1; }
+    }
+    if (s.len() >= 2) && (s[0] == 114) && (s[1] >= 48) && (s[1] <= 57) {
+        mut n: u64 = 0;
+        mut i := 1;
+        while (i < s.len()) && (s[i] >= 48) && (s[i] <= 57) {
+            n = n * 10 + s[i].u64() - 48;
+            i += 1;
+        }
+        if (n < 8) || (n > 15) {
+            return NONE;
+        }
+        if i == s.len() { return n * 16 + 8; }
+        if i + 1 == s.len() {
+            if s[i] == 100 { return n * 16 + 4; }
+            if s[i] == 119 { return n * 16 + 2; }
+            if (s[i] == 98) || (s[i] == 108) { return n * 16 + 1; }
+        }
+    }
+    return NONE;
+}
+fn set_operand<a>(p: &a mut Prog, i: u64, slot: u64, k: u64, r: u64, x: u64, s: u64, d: u64) {
+    j := i * 3 + slot;
+    p.ok[j] = k;
+    p.orr[j] = r;
+    p.ox[j] = x;
+    p.os[j] = s;
+    p.od[j] = d;
+}
+// One operand of instruction `i` from `text[a..e]`. `branch` reads a bare name as a code target.
+fn operand<a>(p: &a mut Prog, i: u64, slot: u64, a0: u64, e: u64, branch: bool) -> bool {
+    mut a := a0;
+    mut flags: u64 = 0;
+    if (a < e) && (p.text[a] == 42) {
+        flags = flags | F_IND;
+        a += 1;
+    }
+    if (a + 4 <= e) && same(p.text[a..a + 4], "%fs:") {
+        flags = flags | F_FS;
+        a += 4;
+    }
+    if (a < e) && (p.text[a] == 37) && ((flags & F_FS) == 0) {
+        name := p.text[a + 1..e].copy();
+        if starts(name, "xmm") {
+            mut n: u64 = 0;
+            for q in name.len() - 3 {
+                n = n * 10 + name[3 + q].u64() - 48;
+            }
+            set_operand(&mut p, i, slot, K_XMM, n, 0, flags, 0);
+            return true;
+        }
+        rc := reg_code(name);
+        if rc == NONE {
+            p.error = "unknown register ".copy();
+            p.error.append(name);
+            return false;
+        }
+        set_operand(&mut p, i, slot, K_REG, rc / 16, 0, (rc % 16) | flags, 0);
+        return true;
+    }
+    if (a < e) && (p.text[a] == 36) {
+        mut bad: u64 = 0;
+        v := eval_span(&mut p, a + 1, e, &mut bad);
+        if bad != 0 {
+            return false;
+        }
+        set_operand(&mut p, i, slot, K_IMM, 0, 0, flags, v);
+        return true;
+    }
+    // A memory operand: `disp(base,index,scale)`, `sym(%rip)`, or a bare expression.
+    mut open := a;
+    mut depth := 0;
+    mut found := NONE;
+    while open < e {
+        if p.text[open] == 40 {
+            // A parenthesis inside the displacement (`(N-1)*8(%rbp)`) is not the address part:
+            // the address part is the last parenthesised group, and it begins with `%` or `,`.
+            if (open + 1 < e) && ((p.text[open + 1] == 37) || (p.text[open + 1] == 44)) {
+                found = open;
+            }
+            depth += 1;
+        }
+        open += 1;
+    }
+    mut disp: u64 = 0;
+    dend := if found == NONE { e } else { found };
+    if dend > a {
+        mut bad: u64 = 0;
+        disp = eval_span(&mut p, a, dend, &mut bad);
+        if bad != 0 {
+            return false;
+        }
+    }
+    if found == NONE {
+        if branch && ((flags & F_IND) == 0) {
+            // A direct branch: the target instruction.
+            if (disp >= CODE) && (disp < DATA) && ((disp - CODE) % 16 == 0) {
+                set_operand(&mut p, i, slot, K_LABEL, 0, 0, flags, (disp - CODE) / 16);
+            } else {
+                set_operand(&mut p, i, slot, K_IMM, 0, 0, flags, disp);
+            }
+            return true;
+        }
+        set_operand(&mut p, i, slot, K_MEM, NONE, NONE, 1 | flags, disp);
+        return true;
+    }
+    // (base, index, scale)
+    mut q := found + 1;
+    mut parts := u64[];
+    mut ps := q;
+    while q <= e {
+        if (q == e) || (p.text[q] == 44) || (p.text[q] == 41) {
+            parts.push(ps);
+            parts.push(q);
+            if (q == e) || (p.text[q] == 41) {
+                break;
+            }
+            ps = q + 1;
+        }
+        q += 1;
+    }
+    mut base := NONE;
+    mut index := NONE;
+    mut scale: u64 = 1;
+    if parts.len() >= 2 {
+        b0 := parts[0];
+        b1 := parts[1];
+        if b1 > b0 {
+            name := p.text[b0 + 1..b1].copy();
+            if same(name, "rip") {
+                base = NONE;
+            } else {
+                rc := reg_code(name);
+                if rc == NONE {
+                    p.error = "unknown register ".copy();
+                    p.error.append(name);
+                    return false;
+                }
+                base = rc / 16;
+            }
+        }
+    }
+    if parts.len() >= 4 {
+        x0 := parts[2];
+        x1 := parts[3];
+        if x1 > x0 {
+            name := p.text[x0 + 1..x1].copy();
+            rc := reg_code(name);
+            if rc == NONE {
+                p.error = "unknown register ".copy();
+                p.error.append(name);
+                return false;
+            }
+            index = rc / 16;
+        }
+    }
+    if parts.len() >= 6 {
+        s0 := parts[4];
+        s1 := parts[5];
+        w := words_of(&p.text, s0, s1);
+        if w.len() == 1 {
+            scale = w[0];
+        }
+    }
+    set_operand(&mut p, i, slot, K_MEM, base, index, scale | flags, disp);
+    return true;
+}
+fn op_alu<a>(b: &a [u8]) -> u64 {
+    if same(b, "mov") { return O_MOV; }
+    if same(b, "add") { return O_ADD; }
+    if same(b, "sub") { return O_SUB; }
+    if same(b, "and") { return O_AND; }
+    if same(b, "or") { return O_OR; }
+    if same(b, "xor") { return O_XOR; }
+    if same(b, "cmp") { return O_CMP; }
+    if same(b, "test") { return O_TEST; }
+    if same(b, "adc") { return O_ADC; }
+    if same(b, "sbb") { return O_SBB; }
+    if same(b, "inc") { return O_INC; }
+    if same(b, "dec") { return O_DEC; }
+    if same(b, "neg") { return O_NEG; }
+    if same(b, "not") { return O_NOT; }
+    if same(b, "shl") || same(b, "sal") { return O_SHL; }
+    if same(b, "shr") { return O_SHR; }
+    if same(b, "sar") { return O_SAR; }
+    if same(b, "rol") { return O_ROL; }
+    if same(b, "ror") { return O_ROR; }
+    if same(b, "mul") { return O_MUL; }
+    if same(b, "imul") { return O_IMUL; }
+    if same(b, "div") { return O_DIV; }
+    if same(b, "idiv") { return O_IDIV; }
+    if same(b, "push") { return O_PUSH; }
+    if same(b, "pop") { return O_POP; }
+    if same(b, "lea") { return O_LEA; }
+    if same(b, "xchg") { return O_XCHG; }
+    if same(b, "cmpxchg") { return O_CMPXCHG; }
+    if same(b, "xadd") { return O_XADD; }
+    if same(b, "movabs") { return O_MOV; }
+    if same(b, "bsr") || same(b, "bsf") || same(b, "lzcnt") || same(b, "tzcnt") || same(b, "popcnt") { return O_BITS; }
+    return 0;
+}
+fn bits_kind<a>(b: &a [u8]) -> u64 {
+    if same(b, "bsr") { return 0; }
+    if same(b, "bsf") { return 1; }
+    if same(b, "lzcnt") { return 2; }
+    if same(b, "tzcnt") { return 3; }
+    return 4;
+}
+fn fop_kind<a>(b: &a [u8]) -> u64 {
+    if same(b, "add") { return 1; }
+    if same(b, "sub") { return 2; }
+    if same(b, "mul") { return 3; }
+    if same(b, "div") { return 4; }
+    if same(b, "min") { return 5; }
+    if same(b, "max") { return 6; }
+    if same(b, "sqrt") { return 7; }
+    return 0;
+}
+// The opcode, width and auxiliary word of a mnemonic, or false.
+fn mnemonic<a, b>(p: &a mut Prog, i: u64, m: &b [u8]) -> bool {
+    mut op: u64 = 0;
+    mut w: u64 = 8;
+    mut aux: u64 = 0;
+    n := m.len();
+    if same(m, "call") { op = O_CALL; }
+    else if same(m, "ret") { op = O_RET; }
+    else if same(m, "leave") { op = O_LEAVE; }
+    else if same(m, "jmp") { op = O_JMP; }
+    else if same(m, "syscall") { op = O_SYSCALL; }
+    else if same(m, "ud2") { op = O_UD2; }
+    else if same(m, "cqto") || same(m, "cqo") { op = O_CQTO; }
+    else if same(m, "cltq") { op = O_CLTQ; }
+    else if same(m, "cltd") || same(m, "cdq") { op = O_CLTD; }
+    else if same(m, "mfence") || same(m, "lfence") || same(m, "sfence") || same(m, "pause") || same(m, "nop") { op = O_NOP; }
+    else if same(m, "rdtsc") { op = O_RDTSC; }
+    else if same(m, "rep stosq") || same(m, "rep stosb") || same(m, "rep stosl") {
+        op = O_STOS;
+        w = width_of(m[n - 1]);
+    } else if same(m, "rep movsq") || same(m, "rep movsb") || same(m, "rep movsl") {
+        op = O_MOVS;
+        w = width_of(m[n - 1]);
+    } else if same(m, "movsd") || same(m, "movss") {
+        op = O_MOVSD;
+        w = if m[4] == 100 { 8 } else { 4 };
+    } else if same(m, "movaps") || same(m, "movups") || same(m, "movdqu") || same(m, "movdqa") || same(m, "movapd") || same(m, "movupd") {
+        op = O_MOV128;
+        w = 16;
+    } else if same(m, "ucomisd") || same(m, "comisd") || same(m, "ucomiss") || same(m, "comiss") {
+        op = O_UCOMI;
+        w = if m[n - 1] == 100 { 8 } else { 4 };
+    } else if starts(m, "cvtsi2sd") || starts(m, "cvtsi2ss") {
+        op = O_CVTI2F;
+        aux = (m[7] == 100).u64();
+        w = if (n == 9) && (m[8] == 108) { 4 } else { 8 };
+    } else if starts(m, "cvttsd2si") || starts(m, "cvttss2si") {
+        op = O_CVTF2I;
+        aux = (m[5] == 100).u64();
+        w = if (n == 10) && (m[9] == 108) { 4 } else { 8 };
+    } else if same(m, "cvtsd2ss") {
+        op = O_CVTD2S;
+    } else if same(m, "cvtss2sd") {
+        op = O_CVTS2D;
+    } else if same(m, "xorps") || same(m, "xorpd") || same(m, "pxor") {
+        op = O_PLOGIC;
+        aux = 0;
+    } else if same(m, "andps") || same(m, "andpd") {
+        op = O_PLOGIC;
+        aux = 1;
+    } else if same(m, "orps") || same(m, "orpd") {
+        op = O_PLOGIC;
+        aux = 2;
+    } else if same(m, "andnps") || same(m, "andnpd") {
+        op = O_PLOGIC;
+        aux = 3;
+    } else if (n >= 5) && ((m[n - 2] == 115) && ((m[n - 1] == 100) || (m[n - 1] == 115))) && (fop_kind(m[0..n - 2]) != 0) {
+        op = O_FOP;
+        aux = fop_kind(m[0..n - 2]) * 2 + (m[n - 1] == 100).u64();
+    } else if (same(m, "movq") || same(m, "movd")) {
+        // Decided by the operands below: a general move unless one is an xmm register.
+        op = O_MOV;
+        w = if m[3] == 113 { 8 } else { 4 };
+    } else if (n == 6) && (starts(m, "movz") || starts(m, "movs")) && (width_of(m[4]) != 0) && (width_of(m[5]) != 0) {
+        op = if m[3] == 122 { O_MOVZX } else { O_MOVSX };
+        aux = width_of(m[4]);
+        w = width_of(m[5]);
+    } else if (m[0] == 106) && (cc_code(m[1..n]) != NONE) {
+        op = O_JCC;
+        aux = cc_code(m[1..n]);
+    } else if starts(m, "set") && (cc_code(m[3..n]) != NONE) {
+        op = O_SETCC;
+        aux = cc_code(m[3..n]);
+        w = 1;
+    } else if starts(m, "cmov") {
+        mut cc := cc_code(m[4..n]);
+        w = 8;
+        if cc == NONE {
+            cc = cc_code(m[4..n - 1]);
+            w = width_of(m[n - 1]);
+        }
+        if cc == NONE {
+            return false;
+        }
+        op = O_CMOV;
+        aux = cc;
+    } else {
+        mut body := m.copy();
+        if starts(m, "lock ") {
+            body = m[5..n].copy();
+        }
+        bn := body.len();
+        mut o := op_alu(body);
+        mut base := body.copy();
+        if (o == 0) && (bn > 1) && (width_of(body[bn - 1]) != 0) {
+            base = body[0..bn - 1].copy();
+            o = op_alu(base);
+            w = width_of(body[bn - 1]);
+        }
+        if o == 0 {
+            return false;
+        }
+        op = o;
+        if o == O_BITS {
+            aux = bits_kind(base);
+        }
+    }
+    p.op[i] = op;
+    p.w[i] = w;
+    p.aux[i] = aux;
+    return true;
+}
+fn decode_one<a>(p: &a mut Prog, i: u64) -> bool {
+    a := p.ls[i];
+    e := p.le[i];
+    mut k := a;
+    while (k < e) && (p.text[k] != 32) && (p.text[k] != 9) {
+        k += 1;
+    }
+    mut m := p.text[a..k].copy();
+    if starts(m, "atom.") {
+        line := p.text[a..e].copy();
+        at := machine::atom_parse(line);
+        if at.kind == 0 {
+            p.error = "atomic ".copy();
+            p.error.append(line);
+            return false;
+        }
+        p.op[i] = O_ATOM;
+        p.w[i] = 8;
+        p.aux[i] = at.kind | (at.op << 4) | (at.order << 8) | (at.bits << 12) | (at.signed << 20);
+        return true;
+    }
+    if same(m, "lock") || same(m, "rep") {
+        mut j := k;
+        while (j < e) && ((p.text[j] == 32) || (p.text[j] == 9)) {
+            j += 1;
+        }
+        mut j2 := j;
+        while (j2 < e) && (p.text[j2] != 32) && (p.text[j2] != 9) {
+            j2 += 1;
+        }
+        rest := p.text[j..j2].copy();
+        m.push(32);
+        m.append(rest);
+        k = j2;
+    }
+    if !mnemonic(&mut p, i, m) {
+        line := p.text[a..e].copy();
+        p.error = "instruction ".copy();
+        p.error.append(line);
+        return false;
+    }
+    branch := (p.op[i] == O_CALL) || (p.op[i] == O_JMP) || (p.op[i] == O_JCC);
+    mut slot := 0;
+    mut q := k;
+    while q < e {
+        while (q < e) && ((p.text[q] == 32) || (p.text[q] == 9)) {
+            q += 1;
+        }
+        if q >= e {
+            break;
+        }
+        start := q;
+        mut depth := 0;
+        while (q < e) && !((p.text[q] == 44) && (depth == 0)) {
+            if p.text[q] == 40 { depth += 1; }
+            if p.text[q] == 41 { depth -= 1; }
+            q += 1;
+        }
+        mut stop := q;
+        while (stop > start) && ((p.text[stop - 1] == 32) || (p.text[stop - 1] == 9)) {
+            stop -= 1;
+        }
+        if slot >= 3 {
+            return false;
+        }
+        if !operand(&mut p, i, slot, start, stop, branch) {
+            return false;
+        }
+        slot += 1;
+        q += 1;
+    }
+    // `movq`/`movd` with an xmm operand is the SSE move between the register files.
+    if (p.op[i] == O_MOV) && ((p.ok[i * 3] == K_XMM) || (p.ok[i * 3 + 1] == K_XMM)) {
+        p.op[i] = O_MOVQX;
+    }
+    return true;
+}
+fn decode<a>(p: &a mut Prog) {
+    n := p.op.len();
+    for i in n {
+        p.w.push(8);
+        p.aux.push(0);
+        for s in 3 {
+            p.ok.push(0);
+            p.orr.push(NONE);
+            p.ox.push(NONE);
+            p.os.push(0);
+            p.od.push(0);
+        }
+    }
+    for i in n {
+        if !decode_one(&mut p, i) {
+            // Decided at run time: an instruction never executed costs nothing, and one that is
+            // reports the line as unsupported.
+            p.op[i] = 0;
+        }
+        p.error = u8[];
+    }
+}
+
+// ---- the machine ----------------------------------------------------------------------------
+struct M {
+    r: u64[],
+    xl: u64[],
+    xh: u64[],
+    cf: u64,
+    zf: u64,
+    sf: u64,
+    of: u64,
+    pf: u64,
+    fs: u64,
+    pc: u64,
+    steps: u64,
+    // Memory: regions of bytes at fixed bases; `hit` is the last one an access found.
+    rb: u64[],
+    rm: u8[][],
+    hit: u64,
+    // The region indices in order of base address, for a binary search, and the stack's.
+    sorted: u64[],
+    stack_r: u64,
+    mmap_next: u64,
+    // 0 running, 1 exited (`code`), 2 unsupported, 3 a memory error (`why` says which).
+    stop: u64,
+    code: u64,
+    why: u8[],
+    // The call stack: the instruction of each active call (for reports).
+    calls: u64[],
+    seed: u64,
+    // Virtual time: the host clock at the start plus every sleep the program asked for, so a sleep
+    // costs nothing and the program still sees it pass.
+    slept: u64,
+    // ---- the memory checks ----
+    // Whether the instruction being run is the program's (not the runtime's): only its accesses are
+    // checked, because the runtime is what implements allocation.
+    check: bool,
+    // Every heap block the allocator handed out: base, size, 1 while live, where it was allocated
+    // and freed (the instruction of the call the program made). `rown[r]` names, per 16 bytes of
+    // region `r`, the block that covers them (index + 1), or 0.
+    abase: u64[],
+    asize: u64[],
+    alive: u64[],
+    asite: u64[],
+    afree: u64[],
+    rown: u32[][],
+    // Allocator calls in flight: the call depth each returns to.
+    pend: u64[],
+    // Blocks the program freed, held back from the allocator so their addresses are never reused
+    // while the program runs; handed back (`draining`) when the runtime counts what is left.
+    quarantine: u64[],
+    draining: bool,
+    leak_check: bool,
+    // What the hook table says about each instruction: 1 allocator entry, 2 free, 3 the exit count.
+    hook: u8[],
+    free_fn: u64
+}
+fn new_machine() -> M {
+    mut m := M { r: u64[], xl: u64[], xh: u64[], cf: 0, zf: 0, sf: 0, of: 0, pf: 0, fs: 0, pc: 0, steps: 0,
+        rb: u64[], rm: u8[][], hit: 0, sorted: u64[], stack_r: NONE, mmap_next: MMAP, stop: 0, code: 0, why: u8[], calls: u64[], seed: 88172645463325252, slept: 0,
+        check: false, abase: u64[], asize: u64[], alive: u64[], asite: u64[], afree: u64[], rown: u32[][], pend: u64[],
+        quarantine: u64[], draining: false, leak_check: false, hook: u8[], free_fn: NONE };
+    for i in 16 {
+        m.r.push(0);
+        m.xl.push(0);
+        m.xh.push(0);
+    }
+    return m;
+}
+fn halt<a, b>(m: &a mut M, kind: u64, why: &b [u8]) {
+    if m.stop == 0 {
+        m.stop = kind;
+        m.why = why.copy();
+    }
+}
+fn map_region<a>(m: &a mut M, base: u64, size: u64) {
+    bytes := u8[0; size];
+    index := m.rb.len();
+    m.rb.push(base);
+    m.rm.push(bytes);
+    m.rown.push(u32[]);
+    if base == STACK_TOP - STACK_SIZE {
+        m.stack_r = index;
+    }
+    // Keep `sorted` ordered by base: mappings mostly arrive in address order, so this is an append.
+    mut at := m.sorted.len();
+    while (at > 0) && (m.rb[m.sorted[at - 1]] > base) {
+        at -= 1;
+    }
+    m.sorted.insert(at, index);
+}
+// The block covering `addr` in region `r`, as index + 1, or 0.
+fn owner<a>(m: &a M, r: u64, addr: u64) -> u64 {
+    if m.rown[r].len() == 0 {
+        return 0;
+    }
+    return m.rown[r][(addr - m.rb[r]) >> 4].u64();
+}
+fn mark_block<a>(m: &a mut M, base: u64, size: u64, id: u64) {
+    r := region(&mut m, base, 1);
+    if r == NONE {
+        return;
+    }
+    if m.rown[r].len() == 0 {
+        m.rown[r] = u32[0; (m.rm[r].len() + 15) >> 4];
+    }
+    mut a := (base - m.rb[r]) >> 4;
+    mut end := (base - m.rb[r] + size + 15) >> 4;
+    if size == 0 {
+        end = a + 1;
+    }
+    limit := m.rown[r].len();
+    while (a < end) && (a < limit) {
+        m.rown[r][a] = id.u32();
+        a += 1;
+    }
+}
+// A check on the program's own access to `[addr, addr + w)`: the bytes must not belong to a block
+// the program freed. (Without provenance a pointer cannot tell its block from a neighbour, so an
+// access landing in another live block is not reported here.)
+fn check_access<a>(m: &a mut M, r: u64, addr: u64, w: u64, write: bool) {
+    if (m.rown[r].len() == 0) || (m.stop != 0) {
+        return;
+    }
+    first := owner(&m, r, addr);
+    last := owner(&m, r, addr + w - 1);
+    mut id := first;
+    if id == 0 {
+        id = last;
+    }
+    if id == 0 {
+        return;
+    }
+    k := id - 1;
+    if m.alive[k] == 0 {
+        mut why := "use after free: ".copy();
+        if write {
+            why.append("write of ");
+        } else {
+            why.append("read of ");
+        }
+        why.append(dec(w));
+        why.append(" bytes at offset ");
+        why.append(dec(addr.wrap_sub(m.abase[k])));
+        why.append(" of a ");
+        why.append(dec(m.asize[k]));
+        why.append("-byte block");
+        m.why = why;
+        m.stop = 3;
+        m.code = k + 1;
+    }
+}
+fn region<a>(m: &a mut M, addr: u64, n: u64) -> u64 {
+    st := m.stack_r;
+    if (st != NONE) && (addr >= m.rb[st]) && (addr - m.rb[st] + n <= m.rm[st].len()) {
+        return st;
+    }
+    h := m.hit;
+    if h < m.rb.len() {
+        b := m.rb[h];
+        if (addr >= b) && (addr - b + n <= m.rm[h].len()) {
+            return h;
+        }
+    }
+    // The last region whose base is at or below `addr`.
+    mut lo: u64 = 0;
+    mut hi := m.sorted.len();
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        if m.rb[m.sorted[mid]] <= addr {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return NONE;
+    }
+    i := m.sorted[lo - 1];
+    b := m.rb[i];
+    if addr - b + n <= m.rm[i].len() {
+        m.hit = i;
+        return i;
+    }
+    return NONE;
+}
+// Running off the bottom of the main stack is what the runtime's SIGSEGV handler reports as a
+// stack overflow: the interpreter stops the program the same way (status 134, the same words).
+fn stack_fault<a>(m: &a mut M, addr: u64) -> bool {
+    floor := STACK_TOP - STACK_SIZE;
+    if (addr < floor) && (addr + 8388608 >= floor) {
+        if m.stop == 0 {
+            m.stop = 4;
+            m.code = 134;
+        }
+        return true;
+    }
+    return false;
+}
+fn rd<a>(m: &a mut M, addr: u64, w: u64) -> u64 {
+    r := region(&mut m, addr, w);
+    if r == NONE {
+        if stack_fault(&mut m, addr) {
+            return 0;
+        }
+        mut why := "read of unmapped memory at ".copy();
+        why.append(hex(addr));
+        halt(&mut m, 3, why);
+        return 0;
+    }
+    if m.check {
+        check_access(&mut m, r, addr, w, false);
+    }
+    off := addr - m.rb[r];
+    if w == 8 {
+        b := m.rm[r][off..off + 8];
+        return b[0].u64() | (b[1].u64() << 8) | (b[2].u64() << 16) | (b[3].u64() << 24)
+            | (b[4].u64() << 32) | (b[5].u64() << 40) | (b[6].u64() << 48) | (b[7].u64() << 56);
+    }
+    mut v: u64 = 0;
+    for i in w {
+        v = v | (m.rm[r][off + i].u64() << (8 * i));
+    }
+    return v;
+}
+fn wr<a>(m: &a mut M, addr: u64, w: u64, v: u64) {
+    r := region(&mut m, addr, w);
+    if r == NONE {
+        if stack_fault(&mut m, addr) {
+            return;
+        }
+        mut why := "write of unmapped memory at ".copy();
+        why.append(hex(addr));
+        halt(&mut m, 3, why);
+        return;
+    }
+    if m.check {
+        check_access(&mut m, r, addr, w, true);
+    }
+    off := addr - m.rb[r];
+    if w == 8 {
+        m.rm[r][off] = (v & 255).u8();
+        m.rm[r][off + 1] = ((v >> 8) & 255).u8();
+        m.rm[r][off + 2] = ((v >> 16) & 255).u8();
+        m.rm[r][off + 3] = ((v >> 24) & 255).u8();
+        m.rm[r][off + 4] = ((v >> 32) & 255).u8();
+        m.rm[r][off + 5] = ((v >> 40) & 255).u8();
+        m.rm[r][off + 6] = ((v >> 48) & 255).u8();
+        m.rm[r][off + 7] = (v >> 56).u8();
+        return;
+    }
+    for i in w {
+        m.rm[r][off + i] = ((v >> (8 * i)) & 255).u8();
+    }
+}
+fn mask(w: u64) -> u64 {
+    if w >= 8 {
+        return NONE;
+    }
+    return (1 << (8 * w)) - 1;
+}
+fn ea<a, b>(m: &a M, p: &b Prog, j: u64) -> u64 {
+    mut v := p.od[j];
+    b := p.orr[j];
+    if b != NONE {
+        v = v.wrap_add(m.r[b]);
+    }
+    x := p.ox[j];
+    if x != NONE {
+        v = v.wrap_add(m.r[x].wrap_mul(p.os[j] & 255));
+    }
+    if (p.os[j] & F_FS) != 0 {
+        v = v.wrap_add(m.fs);
+    }
+    return v;
+}
+fn get<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64) -> u64 {
+    k := p.ok[j];
+    if k == K_REG {
+        return m.r[p.orr[j]] & mask(w);
+    }
+    if k == K_IMM {
+        return p.od[j] & mask(w);
+    }
+    if k == K_MEM {
+        a := ea(&m, &p, j);
+        return rd(&mut m, a, w);
+    }
+    if k == K_XMM {
+        return m.xl[p.orr[j]] & mask(w);
+    }
+    halt(&mut m, 2, "operand");
+    return 0;
+}
+fn set_reg<a>(m: &a mut M, r: u64, w: u64, v: u64) {
+    if w >= 4 {
+        m.r[r] = v & mask(w);
+        return;
+    }
+    mk := mask(w);
+    m.r[r] = (m.r[r] & (mk ^ NONE)) | (v & mk);
+}
+fn put<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64, v: u64) {
+    k := p.ok[j];
+    if k == K_REG {
+        set_reg(&mut m, p.orr[j], w, v);
+        return;
+    }
+    if k == K_MEM {
+        a := ea(&m, &p, j);
+        wr(&mut m, a, w, v);
+        return;
+    }
+    if k == K_XMM {
+        m.xl[p.orr[j]] = v & mask(w);
+        m.xh[p.orr[j]] = 0;
+        return;
+    }
+    halt(&mut m, 2, "operand");
+}
+fn parity(v: u64) -> u64 {
+    mut b := v & 255;
+    b = b ^ (b >> 4);
+    b = b ^ (b >> 2);
+    b = b ^ (b >> 1);
+    return (b & 1) ^ 1;
+}
+fn flags_of<a>(m: &a mut M, r: u64, w: u64) {
+    mk := mask(w);
+    v := r & mk;
+    m.zf = (v == 0).u64();
+    m.sf = (v >> (8 * w - 1)) & 1;
+    m.pf = parity(v);
+}
+fn cond<a>(m: &a M, cc: u64) -> bool {
+    if cc == 4 { return m.zf != 0; }
+    if cc == 5 { return m.zf == 0; }
+    if cc == 2 { return m.cf != 0; }
+    if cc == 3 { return m.cf == 0; }
+    if cc == 6 { return (m.cf != 0) || (m.zf != 0); }
+    if cc == 7 { return (m.cf == 0) && (m.zf == 0); }
+    if cc == 12 { return m.sf != m.of; }
+    if cc == 13 { return m.sf == m.of; }
+    if cc == 14 { return (m.zf != 0) || (m.sf != m.of); }
+    if cc == 15 { return (m.zf == 0) && (m.sf == m.of); }
+    if cc == 8 { return m.sf != 0; }
+    if cc == 9 { return m.sf == 0; }
+    if cc == 0 { return m.of != 0; }
+    if cc == 1 { return m.of == 0; }
+    if cc == 10 { return m.pf != 0; }
+    return m.pf == 0;
+}
+fn alu<a>(m: &a mut M, op: u64, w: u64, a: u64, b: u64) -> u64 {
+    mk := mask(w);
+    top: u64 = 1 << (8 * w - 1);
+    mut r: u64 = 0;
+    if (op == O_ADD) || (op == O_ADC) {
+        mut cin: u64 = 0;
+        if op == O_ADC {
+            cin = m.cf;
+        }
+        r = a.wrap_add(b).wrap_add(cin) & mk;
+        if w == 8 {
+            m.cf = ((r < a) || ((cin != 0) && (r == a))).u64();
+        } else {
+            m.cf = ((a + b + cin) > mk).u64();
+        }
+        m.of = (((a ^ r) & (b ^ r) & top) != 0).u64();
+    } else if (op == O_SUB) || (op == O_CMP) || (op == O_SBB) {
+        mut cin: u64 = 0;
+        if op == O_SBB {
+            cin = m.cf;
+        }
+        r = a.wrap_sub(b).wrap_sub(cin) & mk;
+        m.cf = ((a < b) || ((cin != 0) && (a == b))).u64();
+        m.of = (((a ^ b) & (a ^ r) & top) != 0).u64();
+    } else {
+        if (op == O_AND) || (op == O_TEST) {
+            r = a & b;
+        } else if op == O_OR {
+            r = a | b;
+        } else {
+            r = a ^ b;
+        }
+        m.cf = 0;
+        m.of = 0;
+    }
+    flags_of(&mut m, r, w);
+    return r;
+}
+fn push<a>(m: &a mut M, v: u64) {
+    m.r[4] = m.r[4].wrap_sub(8);
+    sp := m.r[4];
+    wr(&mut m, sp, 8, v);
+}
+fn pop<a>(m: &a mut M) -> u64 {
+    sp := m.r[4];
+    v := rd(&mut m, sp, 8);
+    m.r[4] = sp.wrap_add(8);
+    return v;
+}
+// The high word of a 64 x 64 product.
+fn mul_hi(a: u64, b: u64) -> u64 {
+    al := a & 4294967295;
+    ah := a >> 32;
+    bl := b & 4294967295;
+    bh := b >> 32;
+    ll := al * bl;
+    lh := al * bh;
+    hl := ah * bl;
+    hh := ah * bh;
+    mid := (ll >> 32) + (lh & 4294967295) + (hl & 4294967295);
+    return hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+}
+fn sext(v: u64, w: u64) -> u64 {
+    if w >= 8 {
+        return v;
+    }
+    if ((v >> (8 * w - 1)) & 1) != 0 {
+        return v | (mask(w) ^ NONE);
+    }
+    return v & mask(w);
+}
+
+// ---- floating point ------------------------------------------------------------------------
+fn fbits(v: u64, dbl: bool) -> f64 {
+    if dbl {
+        return f64::from_bits(v);
+    }
+    return f32::from_bits((v & 4294967295).u32()).f64();
+}
+fn fword(x: f64, dbl: bool) -> u64 {
+    if dbl {
+        return x.bits();
+    }
+    return x.f32().bits().u64();
+}
+fn signed_f64(v: u64, w: u64) -> f64 {
+    s := sext(v, w);
+    if (s >> 63) != 0 {
+        return 0.0 - (0.wrap_sub(s)).f64();
+    }
+    return s.f64();
+}
+fn trunc_word(f: f64, w: u64) -> u64 {
+    lim := if w == 8 { 9223372036854775808.0 } else { 2147483648.0 };
+    indef: u64 = 1 << (8 * w - 1);
+    if (f != f) || (f >= lim) || (f <= 0.0 - lim - 1.0) {
+        return indef;
+    }
+    if f < 0.0 {
+        return 0.wrap_sub((0.0 - f).u64()) & mask(w);
+    }
+    return f.u64() & mask(w);
+}
+fn xmm_src<a, b>(m: &a mut M, p: &b Prog, j: u64, w: u64) -> u64 {
+    if p.ok[j] == K_XMM {
+        return m.xl[p.orr[j]] & mask(w);
+    }
+    return get(&mut m, &p, j, w);
+}
+
+// ---- system calls ---------------------------------------------------------------------------
+fn sys_ret<a>(m: &a mut M, v: u64) {
+    m.r[0] = v;
+}
+fn syscall<a, b>(m: &a mut M, p: &b Prog) {
+    n := m.r[0];
+    a := m.r[7];
+    b := m.r[6];
+    d := m.r[2];
+    r10 := m.r[10];
+    if n == 1 {
+        if (a != 1) && (a != 2) {
+            halt(&mut m, 2, "write to a file descriptor other than stdout and stderr");
+            return;
+        }
+        mut out := u8[];
+        for i in d {
+            out.push(rd(&mut m, b.wrap_add(i), 1).u8());
+        }
+        host::write_fd(a, out);
+        sys_ret(&mut m, d);
+        return;
+    }
+    if n == 0 {
+        if a != 0 {
+            halt(&mut m, 2, "read from a file descriptor other than stdin");
+            return;
+        }
+        data := host::read_fd(0, d);
+        for i in data.len() {
+            wr(&mut m, b.wrap_add(i), 1, data[i].u64());
+        }
+        sys_ret(&mut m, data.len());
+        return;
+    }
+    if n == 9 {
+        // Anonymous mappings only: the allocator's chunks, stacks and guard pages.
+        if (r10 & 32) == 0 {
+            halt(&mut m, 2, "file-backed mmap");
+            return;
+        }
+        size := (b + 4095) / 4096 * 4096;
+        mut addr := m.mmap_next;
+        if (a != 0) && ((r10 & 16) != 0) {
+            addr = a;
+        } else {
+            m.mmap_next = m.mmap_next.wrap_add(size).wrap_add(4096);
+        }
+        map_region(&mut m, addr, size);
+        sys_ret(&mut m, addr);
+        return;
+    }
+    if (n == 11) || (n == 10) || (n == 28) {
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if n == 158 {
+        if a == 4098 {
+            m.fs = b;
+            sys_ret(&mut m, 0);
+            return;
+        }
+        if a == 4099 {
+            fs := m.fs;
+            wr(&mut m, b, 8, fs);
+            sys_ret(&mut m, 0);
+            return;
+        }
+    }
+    if (n == 35) || (n == 230) {
+        // nanosleep(req, rem) / clock_nanosleep(clock, flags, req, rem): advance virtual time.
+        mut req := a;
+        if n == 230 {
+            req = d;
+        }
+        if req != 0 {
+            secs := rd(&mut m, req, 8);
+            nanos := rd(&mut m, req.wrap_add(8), 8);
+            m.slept = m.slept.wrap_add(secs.wrap_mul(1000000)).wrap_add(nanos / 1000);
+        }
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if (n == 13) || (n == 14) || (n == 131) || (n == 15) || (n == 202) || (n == 24) {
+        // Signal set-up, futex wake on a single thread, yields and sleeps: nothing to do.
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if n == 228 {
+        mut t := host::now_us();
+        if (a == 0) || (a == 5) || (a == 8) || (a == 11) {
+            t = host::wall_ms().wrap_mul(1000);
+        }
+        t = t.wrap_add(m.slept);
+        wr(&mut m, b, 8, t / 1000000);
+        wr(&mut m, b.wrap_add(8), 8, (t % 1000000) * 1000);
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if n == 318 {
+        // Deterministic: a checked run must replay.
+        for i in b {
+            m.seed = m.seed ^ (m.seed << 13);
+            m.seed = m.seed ^ (m.seed >> 7);
+            m.seed = m.seed ^ (m.seed << 17);
+            wr(&mut m, a.wrap_add(i), 1, m.seed & 255);
+        }
+        sys_ret(&mut m, b);
+        return;
+    }
+    if (n == 39) || (n == 186) || (n == 110) {
+        sys_ret(&mut m, 4242);
+        return;
+    }
+    if n == 62 {
+        if b == 6 {
+            m.stop = 1;
+            m.code = 134;
+            return;
+        }
+        sys_ret(&mut m, 0);
+        return;
+    }
+    if (n == 231) || (n == 60) {
+        m.stop = 1;
+        m.code = a & 255;
+        return;
+    }
+    if n == 16 {
+        sys_ret(&mut m, 0.wrap_sub(25));
+        return;
+    }
+    if n == 204 {
+        wr(&mut m, d, 8, 1);
+        sys_ret(&mut m, 8);
+        return;
+    }
+    if n == 302 {
+        if d != 0 {
+            wr(&mut m, d, 8, STACK_SIZE);
+            wr(&mut m, d.wrap_add(8), 8, NONE);
+        }
+        sys_ret(&mut m, 0);
+        return;
+    }
+    mut why := "system call ".copy();
+    why.append(dec(n));
+    halt(&mut m, 2, why);
+}
+
+// The portable atomics (machine.grl `atom_parse`): the cell's address in %rdi, the operand or the
+// expected value in %rax, a compare-exchange's new value in %rcx, the previous value back in %rax -
+// exactly the registers the x86-64 expansion reads and leaves. One thread: no interleaving yet.
+fn atom<a>(m: &a mut M, aux: u64) {
+    kind := aux & 15;
+    op := (aux >> 4) & 15;
+    order := (aux >> 8) & 15;
+    bits := (aux >> 12) & 255;
+    signed := (aux >> 20) & 1;
+    if (kind == 6) || (kind == 7) {
+        return;
+    }
+    cell := m.r[7];
+    old := rd(&mut m, cell, 8);
+    if kind == 1 {
+        m.r[0] = old;
+        return;
+    }
+    if kind == 2 {
+        wr(&mut m, cell, 8, m.r[0]);
+        if order == 4 {
+            m.r[0] = old;
+        }
+        return;
+    }
+    if (kind == 4) || (kind == 5) {
+        expected := m.r[0];
+        if old == expected {
+            wr(&mut m, cell, 8, m.r[1]);
+            m.zf = 1;
+        } else {
+            m.r[0] = old;
+            m.zf = 0;
+        }
+        m.cf = (expected < old).u64();
+        if kind == 5 {
+            m.r[0] = m.zf;
+        }
+        return;
+    }
+    v := m.r[0];
+    mut new: u64 = v;
+    if op == 2 {
+        new = old.wrap_add(v);
+    } else if op == 3 {
+        new = old.wrap_sub(v);
+    } else if op == 4 {
+        new = old & v;
+    } else if op == 5 {
+        new = old | v;
+    } else if op == 6 {
+        new = old ^ v;
+    } else if (op == 7) || (op == 8) {
+        mut less := old < v;
+        if signed != 0 {
+            less = ((old ^ 9223372036854775808) < (v ^ 9223372036854775808));
+        }
+        if op == 7 {
+            new = if less { old } else { v };
+        } else {
+            new = if less { v } else { old };
+        }
+    }
+    if ((op == 2) || (op == 3)) && (bits != 64) {
+        new = new & mask(bits / 8);
+        if signed != 0 {
+            new = sext(new, bits / 8);
+        }
+    }
+    wr(&mut m, cell, 8, new);
+    if (op != 1) && !((bits == 64) && ((op == 2) || (op == 3))) {
+        m.r[6] = v;
+        m.r[1] = new;
+    }
+    m.r[0] = old;
+}
+// ---- execution ------------------------------------------------------------------------------
+fn jump_target<a, b>(m: &a mut M, p: &b Prog, j: u64) -> u64 {
+    if p.ok[j] == K_LABEL {
+        return p.od[j];
+    }
+    mut a: u64 = 0;
+    if (p.ok[j] == K_REG) || (p.ok[j] == K_MEM) {
+        a = get(&mut m, &p, j, 8);
+    } else {
+        a = p.od[j];
+    }
+    if (a < CODE) || ((a - CODE) % 16 != 0) || ((a - CODE) / 16 >= p.op.len()) {
+        mut why := "call or jump to ".copy();
+        why.append(hex(a));
+        why.append(" (a foreign function, or no function)");
+        halt(&mut m, 2, why);
+        return 0;
+    }
+    return (a - CODE) / 16;
+}
+// The innermost call the program itself made: where an allocation or a free is charged.
+fn own_site<a, b>(m: &a M, p: &b Prog, at: u64) -> u64 {
+    if p.fraw[p.lfn[at]] == 0 {
+        return at;
+    }
+    mut k := m.calls.len();
+    while k > 0 {
+        k -= 1;
+        if p.fraw[p.lfn[m.calls[k]]] == 0 {
+            return m.calls[k];
+        }
+    }
+    return at;
+}
+// The allocator returned `ptr` for `n` bytes: a new block, unless an outer allocator call is
+// returning the block an inner one already registered.
+fn allocated<a, b>(m: &a mut M, p: &b Prog, ptr: u64, n: u64) {
+    if ptr == 0 {
+        return;
+    }
+    r := region(&mut m, ptr, 1);
+    if r == NONE {
+        return;
+    }
+    id := owner(&m, r, ptr);
+    if (id != 0) && (m.alive[id - 1] != 0) && (m.abase[id - 1] == ptr) {
+        return;
+    }
+    site := own_site(&m, &p, m.pc);
+    m.abase.push(ptr);
+    m.asize.push(n);
+    m.alive.push(1);
+    m.asite.push(site);
+    m.afree.push(NONE);
+    mark_block(&mut m, ptr, n, m.abase.len());
+}
+// A call to the allocator's free with a block the program was given: held back (the call is not
+// made) so the address is never handed out again while the program runs. Freeing a block twice is
+// reported. Anything else - the runtime's own blocks - goes to the allocator as usual.
+fn free_hook<a, b>(m: &a mut M, p: &b Prog, at: u64) -> bool {
+    ptr := m.r[7];
+    if ptr == 0 {
+        return false;
+    }
+    r := region(&mut m, ptr, 1);
+    if r == NONE {
+        return false;
+    }
+    id := owner(&m, r, ptr);
+    if (id == 0) || (m.abase[id - 1] != ptr) {
+        return false;
+    }
+    k := id - 1;
+    if m.alive[k] == 0 {
+        mut why := "double free of a ".copy();
+        why.append(dec(m.asize[k]));
+        why.append("-byte block");
+        m.why = why;
+        m.stop = 3;
+        m.code = id;
+        return true;
+    }
+    m.alive[k] = 0;
+    m.afree[k] = own_site(&m, &p, at);
+    if m.leak_check {
+        // The runtime is counting what is live (rt_leak_exit and after): a block freed now goes
+        // back to the allocator, so the count it takes is the native program's.
+        return false;
+    }
+    m.quarantine.push(k);
+    m.r[0] = 0;
+    return true;
+}
+fn step<a, b>(m: &a mut M, p: &b Prog) {
+    i := m.pc;
+    m.pc = i + 1;
+    m.check = p.fraw[p.lfn[i]] == 0;
+    op := p.op[i];
+    w := p.w[i];
+    j := i * 3;
+    if op == O_MOV {
+        v := get(&mut m, &p, j, w);
+        put(&mut m, &p, j + 1, w, v);
+        return;
+    }
+    if op == O_CMP || op == O_TEST || op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == O_ADC || op == O_SBB {
+        b := get(&mut m, &p, j, w);
+        a := get(&mut m, &p, j + 1, w);
+        r := alu(&mut m, op, w, a, b);
+        if (op != O_CMP) && (op != O_TEST) {
+            put(&mut m, &p, j + 1, w, r);
+        }
+        return;
+    }
+    if op == O_JCC {
+        if cond(&m, p.aux[i]) {
+            m.pc = jump_target(&mut m, &p, j);
+        }
+        return;
+    }
+    if op == O_JMP {
+        m.pc = jump_target(&mut m, &p, j);
+        return;
+    }
+    if op == O_CALL {
+        t := jump_target(&mut m, &p, j);
+        if m.stop != 0 {
+            return;
+        }
+        h := m.hook[t];
+        if h != 0 {
+            if (h == 2) && !m.draining && free_hook(&mut m, &p, i) {
+                return;
+            }
+            if h == 3 {
+                if m.quarantine.len() != 0 {
+                    // Hand the held-back blocks to the allocator before the runtime counts what is
+                    // live: each `rt_free` returns to this same call, which takes the next.
+                    k := m.quarantine[m.quarantine.len() - 1];
+                    m.quarantine.remove(m.quarantine.len() - 1);
+                    m.draining = true;
+                    m.r[7] = m.abase[k];
+                    push(&mut m, CODE.wrap_add(i.wrap_mul(16)));
+                    m.calls.push(i);
+                    m.pc = m.free_fn;
+                    return;
+                }
+                m.draining = false;
+                m.leak_check = true;
+            }
+            if h == 1 {
+                m.pend.push(m.calls.len() + 1);
+                m.pend.push(m.r[7]);
+            }
+        }
+        push(&mut m, CODE.wrap_add((i + 1).wrap_mul(16)));
+        m.calls.push(i);
+        m.pc = t;
+        return;
+    }
+    if op == O_RET {
+        a := pop(&mut m);
+        if (m.pend.len() != 0) && (m.pend[m.pend.len() - 2] == m.calls.len()) {
+            n := m.pend[m.pend.len() - 1];
+            m.pend.remove(m.pend.len() - 1);
+            m.pend.remove(m.pend.len() - 1);
+            allocated(&mut m, &p, m.r[0], n);
+        }
+        if m.calls.len() != 0 {
+            m.calls.remove(m.calls.len() - 1);
+        }
+        if (a < CODE) || ((a - CODE) % 16 != 0) || ((a - CODE) / 16 >= p.op.len()) {
+            mut why := "return to ".copy();
+            why.append(hex(a));
+            halt(&mut m, 3, why);
+            return;
+        }
+        m.pc = (a - CODE) / 16;
+        return;
+    }
+    if op == O_LEA {
+        put(&mut m, &p, j + 1, w, ea(&m, &p, j));
+        return;
+    }
+    if op == O_PUSH {
+        v := get(&mut m, &p, j, 8);
+        push(&mut m, v);
+        return;
+    }
+    if op == O_POP {
+        v := pop(&mut m);
+        put(&mut m, &p, j, 8, v);
+        return;
+    }
+    if op == O_LEAVE {
+        m.r[4] = m.r[5];
+        m.r[5] = pop(&mut m);
+        return;
+    }
+    if op == O_MOVZX || op == O_MOVSX {
+        mut v := get(&mut m, &p, j, p.aux[i]);
+        if op == O_MOVSX {
+            v = sext(v, p.aux[i]) & mask(w);
+        }
+        put(&mut m, &p, j + 1, w, v);
+        return;
+    }
+    if op == O_SETCC {
+        put(&mut m, &p, j, 1, cond(&m, p.aux[i]).u64());
+        return;
+    }
+    if op == O_CMOV {
+        if cond(&m, p.aux[i]) {
+            v := get(&mut m, &p, j, w);
+            put(&mut m, &p, j + 1, w, v);
+        } else if w == 4 {
+            v := get(&mut m, &p, j + 1, 4);
+            put(&mut m, &p, j + 1, 4, v);
+        }
+        return;
+    }
+    if op == O_INC || op == O_DEC || op == O_NEG || op == O_NOT {
+        a := get(&mut m, &p, j, w);
+        mut r: u64 = 0;
+        if op == O_INC {
+            cf := m.cf;
+            r = alu(&mut m, O_ADD, w, a, 1);
+            m.cf = cf;
+        } else if op == O_DEC {
+            cf := m.cf;
+            r = alu(&mut m, O_SUB, w, a, 1);
+            m.cf = cf;
+        } else if op == O_NEG {
+            r = alu(&mut m, O_SUB, w, 0, a);
+            m.cf = (a != 0).u64();
+        } else {
+            r = (a ^ NONE) & mask(w);
+        }
+        put(&mut m, &p, j, w, r);
+        return;
+    }
+    if op == O_SHL || op == O_SHR || op == O_SAR || op == O_ROL || op == O_ROR {
+        mut cnt: u64 = 1;
+        mut d := j;
+        if p.ok[j + 1] != K_NONE {
+            cnt = get(&mut m, &p, j, 1);
+            d = j + 1;
+        }
+        if w == 8 {
+            cnt = cnt & 63;
+        } else {
+            cnt = cnt & 31;
+        }
+        if cnt == 0 {
+            return;
+        }
+        a := get(&mut m, &p, d, w);
+        bits := 8 * w;
+        mut r: u64 = 0;
+        if op == O_SHL {
+            if cnt < bits {
+                r = (a << cnt) & mask(w);
+                m.cf = (a >> (bits - cnt)) & 1;
+            } else {
+                r = 0;
+                m.cf = 0;
+            }
+        } else if op == O_SHR {
+            r = a >> cnt;
+            m.cf = (a >> (cnt - 1)) & 1;
+        } else if op == O_SAR {
+            s := sext(a, w);
+            if (s >> 63) != 0 {
+                r = ((s >> cnt) | (NONE << (64 - cnt))) & mask(w);
+            } else {
+                r = s >> cnt;
+            }
+            m.cf = (s >> (cnt - 1)) & 1;
+        } else if op == O_ROL {
+            c2 := cnt % bits;
+            if c2 == 0 {
+                r = a;
+            } else {
+                r = ((a << c2) | (a >> (bits - c2))) & mask(w);
+            }
+            m.cf = r & 1;
+            put(&mut m, &p, d, w, r);
+            return;
+        } else {
+            c2 := cnt % bits;
+            if c2 == 0 {
+                r = a;
+            } else {
+                r = ((a >> c2) | (a << (bits - c2))) & mask(w);
+            }
+            m.cf = (r >> (bits - 1)) & 1;
+            put(&mut m, &p, d, w, r);
+            return;
+        }
+        flags_of(&mut m, r, w);
+        put(&mut m, &p, d, w, r);
+        return;
+    }
+    if op == O_MUL {
+        v := get(&mut m, &p, j, w);
+        if w != 8 {
+            halt(&mut m, 2, "narrow mul");
+            return;
+        }
+        a := m.r[0];
+        m.r[0] = a.wrap_mul(v);
+        m.r[2] = mul_hi(a, v);
+        m.cf = (m.r[2] != 0).u64();
+        m.of = m.cf;
+        return;
+    }
+    if op == O_IMUL {
+        if p.ok[j + 1] == K_NONE {
+            halt(&mut m, 2, "one-operand imul");
+            return;
+        }
+        mut a: u64 = 0;
+        mut b: u64 = 0;
+        mut d := j + 1;
+        if p.ok[j + 2] != K_NONE {
+            b = get(&mut m, &p, j, w);
+            a = get(&mut m, &p, j + 1, w);
+            d = j + 2;
+        } else {
+            b = get(&mut m, &p, j, w);
+            a = get(&mut m, &p, j + 1, w);
+        }
+        sa := sext(a, w);
+        sb := sext(b, w);
+        lo := sa.wrap_mul(sb);
+        // Overflow: the signed product does not fit the width.
+        mut hi := mul_hi(sa, sb);
+        if (sa >> 63) != 0 {
+            hi = hi.wrap_sub(sb);
+        }
+        if (sb >> 63) != 0 {
+            hi = hi.wrap_sub(sa);
+        }
+        r := lo & mask(w);
+        mut over := false;
+        if w == 8 {
+            over = !(((hi == 0) && ((lo >> 63) == 0)) || ((hi == NONE) && ((lo >> 63) != 0)));
+        } else {
+            over = sext(r, w) != lo;
+        }
+        m.cf = over.u64();
+        m.of = m.cf;
+        put(&mut m, &p, d, w, r);
+        return;
+    }
+    if op == O_DIV || op == O_IDIV {
+        v := get(&mut m, &p, j, w);
+        if v == 0 {
+            halt(&mut m, 3, "integer division by zero (the native program dies of SIGFPE)");
+            return;
+        }
+        if w != 8 {
+            halt(&mut m, 2, "narrow div");
+            return;
+        }
+        hi := m.r[2];
+        lo := m.r[0];
+        if op == O_DIV {
+            if hi == 0 {
+                m.r[0] = lo / v;
+                m.r[2] = lo % v;
+                return;
+            }
+            if hi >= v {
+                halt(&mut m, 3, "division overflow (SIGFPE)");
+                return;
+            }
+            // 128 / 64 long division.
+            mut q: u64 = 0;
+            mut rem := hi;
+            mut k: u64 = 64;
+            while k > 0 {
+                k -= 1;
+                carry := rem >> 63;
+                rem = (rem << 1) | ((lo >> k) & 1);
+                q = q << 1;
+                if (carry != 0) || (rem >= v) {
+                    rem = rem.wrap_sub(v);
+                    q = q | 1;
+                }
+            }
+            m.r[0] = q;
+            m.r[2] = rem;
+            return;
+        }
+        // Signed: the dividend is RDX:RAX, which the compiler always sign-extends (cqto).
+        neg_n := (lo >> 63) != 0;
+        neg_d := (v >> 63) != 0;
+        an := if neg_n { 0.wrap_sub(lo) } else { lo };
+        ad := if neg_d { 0.wrap_sub(v) } else { v };
+        mut q := an / ad;
+        mut rm := an % ad;
+        if neg_n != neg_d {
+            q = 0.wrap_sub(q);
+        }
+        if neg_n {
+            rm = 0.wrap_sub(rm);
+        }
+        m.r[0] = q;
+        m.r[2] = rm;
+        return;
+    }
+    if op == O_CQTO {
+        m.r[2] = if (m.r[0] >> 63) != 0 { NONE } else { 0 };
+        return;
+    }
+    if op == O_CLTQ {
+        m.r[0] = sext(m.r[0] & 4294967295, 4);
+        return;
+    }
+    if op == O_CLTD {
+        m.r[2] = if ((m.r[0] >> 31) & 1) != 0 { 4294967295 } else { 0 };
+        return;
+    }
+    if op == O_XCHG {
+        a := get(&mut m, &p, j, w);
+        b := get(&mut m, &p, j + 1, w);
+        put(&mut m, &p, j, w, b);
+        put(&mut m, &p, j + 1, w, a);
+        return;
+    }
+    if op == O_CMPXCHG {
+        cur := get(&mut m, &p, j + 1, w);
+        acc := m.r[0] & mask(w);
+        alu(&mut m, O_CMP, w, acc, cur);
+        if acc == cur {
+            v := get(&mut m, &p, j, w);
+            put(&mut m, &p, j + 1, w, v);
+        } else {
+            set_reg(&mut m, 0, w, cur);
+        }
+        return;
+    }
+    if op == O_XADD {
+        a := get(&mut m, &p, j + 1, w);
+        b := get(&mut m, &p, j, w);
+        r := alu(&mut m, O_ADD, w, a, b);
+        put(&mut m, &p, j, w, a);
+        put(&mut m, &p, j + 1, w, r);
+        return;
+    }
+    if op == O_SYSCALL {
+        syscall(&mut m, &p);
+        return;
+    }
+    if op == O_ATOM {
+        atom(&mut m, p.aux[i]);
+        return;
+    }
+    if op == O_NOP {
+        return;
+    }
+    if op == O_STOS {
+        while m.r[1] != 0 {
+            dst := m.r[7];
+            val := m.r[0];
+            wr(&mut m, dst, w, val);
+            m.r[7] = dst.wrap_add(w);
+            m.r[1] -= 1;
+            if m.stop != 0 {
+                return;
+            }
+        }
+        return;
+    }
+    if op == O_MOVS {
+        while m.r[1] != 0 {
+            src := m.r[6];
+            dst := m.r[7];
+            v := rd(&mut m, src, w);
+            wr(&mut m, dst, w, v);
+            m.r[6] = src.wrap_add(w);
+            m.r[7] = dst.wrap_add(w);
+            m.r[1] -= 1;
+            if m.stop != 0 {
+                return;
+            }
+        }
+        return;
+    }
+    if op == O_MOVSD {
+        if p.ok[j + 1] == K_XMM {
+            d := p.orr[j + 1];
+            if p.ok[j] == K_XMM {
+                v := m.xl[p.orr[j]] & mask(w);
+                m.xl[d] = (m.xl[d] & (mask(w) ^ NONE)) | v;
+            } else {
+                m.xl[d] = get(&mut m, &p, j, w);
+                m.xh[d] = 0;
+            }
+        } else {
+            v := m.xl[p.orr[j]] & mask(w);
+            put(&mut m, &p, j + 1, w, v);
+        }
+        return;
+    }
+    if op == O_MOV128 {
+        mut lo: u64 = 0;
+        mut hi: u64 = 0;
+        if p.ok[j] == K_XMM {
+            lo = m.xl[p.orr[j]];
+            hi = m.xh[p.orr[j]];
+        } else {
+            a := ea(&m, &p, j);
+            lo = rd(&mut m, a, 8);
+            hi = rd(&mut m, a.wrap_add(8), 8);
+        }
+        if p.ok[j + 1] == K_XMM {
+            m.xl[p.orr[j + 1]] = lo;
+            m.xh[p.orr[j + 1]] = hi;
+        } else {
+            a := ea(&m, &p, j + 1);
+            wr(&mut m, a, 8, lo);
+            wr(&mut m, a.wrap_add(8), 8, hi);
+        }
+        return;
+    }
+    if op == O_MOVQX {
+        if p.ok[j + 1] == K_XMM {
+            v := xmm_src(&mut m, &p, j, w);
+            m.xl[p.orr[j + 1]] = v;
+            m.xh[p.orr[j + 1]] = 0;
+        } else {
+            v := m.xl[p.orr[j]] & mask(w);
+            if p.ok[j + 1] == K_REG {
+                m.r[p.orr[j + 1]] = v;
+            } else {
+                put(&mut m, &p, j + 1, w, v);
+            }
+        }
+        return;
+    }
+    if op == O_FOP {
+        dbl := (p.aux[i] & 1) != 0;
+        k := p.aux[i] / 2;
+        fw := if dbl { 8 } else { 4 };
+        bv := xmm_src(&mut m, &p, j, fw);
+        d := p.orr[j + 1];
+        b := fbits(bv, dbl);
+        a := fbits(m.xl[d], dbl);
+        mut r := 0.0;
+        if k == 1 {
+            r = a + b;
+        } else if k == 2 {
+            r = a - b;
+        } else if k == 3 {
+            r = a * b;
+        } else if k == 4 {
+            r = a / b;
+        } else if k == 5 {
+            r = if a < b { a } else { b };
+        } else if k == 6 {
+            r = if a > b { a } else { b };
+        } else {
+            r = b.sqrt();
+        }
+        mut rb := fword(r, dbl);
+        // minsd/maxsd keep the destination only when it compares strictly; otherwise (equal,
+        // either a NaN) the result is the source operand's own bits.
+        if k == 5 {
+            rb = if a < b { m.xl[d] & mask(fw) } else { bv };
+        } else if k == 6 {
+            rb = if a > b { m.xl[d] & mask(fw) } else { bv };
+        }
+        m.xl[d] = (m.xl[d] & (mask(fw) ^ NONE)) | rb;
+        return;
+    }
+    if op == O_UCOMI {
+        dbl := w == 8;
+        bv := xmm_src(&mut m, &p, j, w);
+        b := fbits(bv, dbl);
+        a := fbits(m.xl[p.orr[j + 1]], dbl);
+        m.of = 0;
+        m.sf = 0;
+        if (a != a) || (b != b) {
+            m.zf = 1;
+            m.pf = 1;
+            m.cf = 1;
+        } else if a < b {
+            m.zf = 0;
+            m.pf = 0;
+            m.cf = 1;
+        } else if a > b {
+            m.zf = 0;
+            m.pf = 0;
+            m.cf = 0;
+        } else {
+            m.zf = 1;
+            m.pf = 0;
+            m.cf = 0;
+        }
+        return;
+    }
+    if op == O_CVTI2F {
+        dbl := p.aux[i] != 0;
+        v := get(&mut m, &p, j, w);
+        f := signed_f64(v, w);
+        d := p.orr[j + 1];
+        if dbl {
+            m.xl[d] = f.bits();
+        } else {
+            m.xl[d] = (m.xl[d] & (4294967295 ^ NONE)) | fword(f, false);
+        }
+        return;
+    }
+    if op == O_CVTF2I {
+        dbl := p.aux[i] != 0;
+        fw := if dbl { 8 } else { 4 };
+        bv := xmm_src(&mut m, &p, j, fw);
+        r := trunc_word(fbits(bv, dbl), w);
+        put(&mut m, &p, j + 1, w, r);
+        return;
+    }
+    if op == O_CVTD2S {
+        bv := xmm_src(&mut m, &p, j, 8);
+        d := p.orr[j + 1];
+        m.xl[d] = (m.xl[d] & (4294967295 ^ NONE)) | fword(f64::from_bits(bv), false);
+        return;
+    }
+    if op == O_CVTS2D {
+        bv := xmm_src(&mut m, &p, j, 4);
+        d := p.orr[j + 1];
+        m.xl[d] = fbits(bv, false).bits();
+        return;
+    }
+    if op == O_PLOGIC {
+        mut lo: u64 = 0;
+        mut hi: u64 = 0;
+        if p.ok[j] == K_XMM {
+            lo = m.xl[p.orr[j]];
+            hi = m.xh[p.orr[j]];
+        } else {
+            a := ea(&m, &p, j);
+            lo = rd(&mut m, a, 8);
+            hi = rd(&mut m, a.wrap_add(8), 8);
+        }
+        d := p.orr[j + 1];
+        k := p.aux[i];
+        if k == 0 {
+            m.xl[d] = m.xl[d] ^ lo;
+            m.xh[d] = m.xh[d] ^ hi;
+        } else if k == 1 {
+            m.xl[d] = m.xl[d] & lo;
+            m.xh[d] = m.xh[d] & hi;
+        } else if k == 2 {
+            m.xl[d] = m.xl[d] | lo;
+            m.xh[d] = m.xh[d] | hi;
+        } else {
+            m.xl[d] = (m.xl[d] ^ NONE) & lo;
+            m.xh[d] = (m.xh[d] ^ NONE) & hi;
+        }
+        return;
+    }
+    if op == O_BITS {
+        v := get(&mut m, &p, j, w);
+        k := p.aux[i];
+        mut r: u64 = 0;
+        if k == 4 {
+            r = v.count_ones().u64();
+            m.zf = (v == 0).u64();
+        } else if k == 2 {
+            if v == 0 {
+                r = 8 * w;
+            } else {
+                r = v.leading_zeros().u64() - (64 - 8 * w);
+            }
+            m.cf = (v == 0).u64();
+            m.zf = (r == 0).u64();
+        } else if k == 3 {
+            if v == 0 {
+                r = 8 * w;
+            } else {
+                r = v.trailing_zeros().u64();
+            }
+            m.cf = (v == 0).u64();
+            m.zf = (r == 0).u64();
+        } else {
+            m.zf = (v == 0).u64();
+            if v == 0 {
+                return;
+            }
+            if k == 0 {
+                r = 63 - v.leading_zeros().u64();
+            } else {
+                r = v.trailing_zeros().u64();
+            }
+        }
+        put(&mut m, &p, j + 1, w, r);
+        return;
+    }
+    if op == O_RDTSC {
+        m.r[0] = m.steps & 4294967295;
+        m.r[2] = m.steps >> 32;
+        return;
+    }
+    if op == O_UD2 {
+        halt(&mut m, 3, "the program reached an unreachable instruction (ud2)");
+        return;
+    }
+    halt(&mut m, 2, "an instruction the interpreter does not decode");
+    m.pc = i;
+}
+
+// `file:line:col` of an instruction's statement, or nothing.
+fn location<a>(p: &a Prog, i: u64) -> u8[] {
+    f := p.lfile[i];
+    mut name := u8[];
+    if (f >= 1000000) && (f - 1000000 < p.loc_files.len()) {
+        name = p.loc_files[f - 1000000].copy();
+    } else if (f != 0) && (f < p.files.len()) {
+        name = p.files[f].copy();
+    }
+    mut out := u8[];
+    if (name.len() != 0) && (p.lline[i] != 0) {
+        out.append(name);
+        out.push(58);
+        out.append(dec(p.lline[i]));
+        out.push(58);
+        out.append(dec(p.lcol[i]));
+    }
+    return out;
+}
+// ---- reports --------------------------------------------------------------------------------
+fn position<a>(p: &a Prog, i: u64) -> u8[] {
+    mut out := u8[];
+    f := p.lfile[i];
+    mut name := u8[];
+    if (f >= 1000000) && (f - 1000000 < p.loc_files.len()) {
+        name = p.loc_files[f - 1000000].copy();
+    } else if (f != 0) && (f < p.files.len()) {
+        name = p.files[f].copy();
+    }
+    if (name.len() != 0) && (p.lline[i] != 0) {
+        out.append(name);
+        out.push(58);
+        out.append(dec(p.lline[i]));
+        out.push(58);
+        out.append(dec(p.lcol[i]));
+    } else {
+        out.append("<no position>");
+    }
+    out.append(" (");
+    out.append(p.fnames[p.lfn[i]]);
+    out.append(")");
+    return out;
+}
+// The innermost frame of the program's own code: the runtime's frames are where a check was made,
+// not where the program asked for it.
+fn report<a, b, d>(m: &a M, p: &b Prog, head: &d [u8], at: u64) {
+    mut out := "grail --check: ".copy();
+    out.append(head);
+    out.append(m.why);
+    out.push(10);
+    out.append("  --> ");
+    out.append(position(&p, at));
+    out.push(10);
+    mut shown := 0;
+    mut k := m.calls.len();
+    while (k > 0) && (shown < 12) {
+        k -= 1;
+        site := m.calls[k];
+        if p.fraw[p.lfn[site]] != 0 {
+            continue;
+        }
+        out.append("   = called from ");
+        out.append(position(&p, site));
+        out.push(10);
+        shown += 1;
+    }
+    host::write_fd(2, out);
+}
+
+// Runs the program the stream `text` holds, as the process `args` (argv[0] first) with `env`, and
+// returns its exit status: the program's own, 98 when it reached something the interpreter does not
+// model, 99 when a check failed.
+pub fn run(text: u8[], files: u8[][], args: u8[][], env: u8[][]) -> u64 {
+    mut p := new_prog(text, files);
+    scan(&mut p);
+    decode(&mut p);
+    mut m := new_machine();
+    // The data image, its relocations resolved now that every symbol has a value.
+    mut data := p.data.replace(u8[]);
+    for i in p.rel_at.len() {
+        at := p.rel_at[i];
+        if at == NONE {
+            continue;
+        }
+        mut bad: u64 = 0;
+        v := eval_span(&mut p, p.rel_s[i], p.rel_e[i], &mut bad);
+        if bad == 0 {
+            put_le(&mut data, at, v, p.rel_w[i]);
+        }
+    }
+    p.error = u8[];
+    size := (data.len() + 65536 + 4095) / 4096 * 4096;
+    map_region(&mut m, DATA, size);
+    for i in data.len() {
+        m.rm[0][i] = data[i];
+    }
+    // The stack: argc, argv, envp and an auxiliary vector with the page size, as the kernel lays it.
+    map_region(&mut m, STACK_TOP - STACK_SIZE, STACK_SIZE);
+    mut strings := STACK_TOP - 1048576;
+    mut ptrs := u64[];
+    for i in args.len() {
+        ptrs.push(strings);
+        for k in args[i].len() {
+            wr(&mut m, strings, 1, args[i][k].u64());
+            strings += 1;
+        }
+        wr(&mut m, strings, 1, 0);
+        strings += 1;
+    }
+    mut envs := u64[];
+    for i in env.len() {
+        envs.push(strings);
+        for k in env[i].len() {
+            wr(&mut m, strings, 1, env[i][k].u64());
+            strings += 1;
+        }
+        wr(&mut m, strings, 1, 0);
+        strings += 1;
+    }
+    mut sp := STACK_TOP - 2097152;
+    m.r[4] = sp;
+    wr(&mut m, sp, 8, args.len());
+    sp += 8;
+    for i in ptrs.len() {
+        wr(&mut m, sp, 8, ptrs[i]);
+        sp += 8;
+    }
+    wr(&mut m, sp, 8, 0);
+    sp += 8;
+    for i in envs.len() {
+        wr(&mut m, sp, 8, envs[i]);
+        sp += 8;
+    }
+    wr(&mut m, sp, 8, 0);
+    sp += 8;
+    wr(&mut m, sp, 8, 6);
+    wr(&mut m, sp + 8, 8, 4096);
+    wr(&mut m, sp + 16, 8, 0);
+    wr(&mut m, sp + 24, 8, 0);
+    start := sym_slot(&p, "_start");
+    if p.hkind[start] != 1 {
+        host::write_fd(2, "grail --check: unsupported: the program has no entry (_start)\n");
+        return 98;
+    }
+    m.pc = p.hval[start];
+    m.hook = u8[0; p.op.len() + 1];
+    allocs := ["rt_alloc", "rt_alloc_shared", "rt_alloc_shared_slow", "rt_alloc_shared_from", "rt_alloc_unlocked", "rt_alloc_slow", "rt_alloc_take", "rt_alloc_unzeroed", "rt_alloc_unzeroed_slow"];
+    frees := ["rt_free", "rt_free_shared", "rt_free_own", "rt_free_unlocked", "rt_free_slow", "rt_free_shared_slow"];
+    for k in allocs.len() {
+        x := sym_slot(&p, allocs[k]);
+        if p.hkind[x] == 1 {
+            m.hook[p.hval[x]] = 1;
+        }
+    }
+    for k in frees.len() {
+        x := sym_slot(&p, frees[k]);
+        if p.hkind[x] == 1 {
+            m.hook[p.hval[x]] = 2;
+        }
+    }
+    free_at := sym_slot(&p, "rt_free");
+    leak_at := sym_slot(&p, "rt_leak_exit");
+    if (p.hkind[free_at] == 1) && (p.hkind[leak_at] == 1) {
+        m.free_fn = p.hval[free_at];
+        m.hook[p.hval[leak_at]] = 3;
+    }
+    mut at: u64 = 0;
+    started := host::now_us();
+    // GRAIL_CHECK_BUDGET: a bound on the instructions a run may take, so a corpus sweep is decided by
+    // the program and not by the load on the host. Reaching it is unsupported, not a failure.
+    budget_text := host::env("GRAIL_CHECK_BUDGET");
+    mut budget: u64 = NONE;
+    if budget_text.len() != 0 {
+        budget = 0;
+        for k in budget_text.len() {
+            if (budget_text[k] >= 48) && (budget_text[k] <= 57) {
+                budget = budget * 10 + budget_text[k].u64() - 48;
+            }
+        }
+    }
+    while m.stop == 0 {
+        at = m.pc;
+        step(&mut m, &p);
+        m.steps += 1;
+        if m.steps >= budget {
+            mut why := "the instruction budget (GRAIL_CHECK_BUDGET=".copy();
+            why.append(dec(budget));
+            why.append(")");
+            halt(&mut m, 2, why);
+        }
+    }
+    if host::env("GRAIL_INTERP_STATS").len() != 0 {
+        mut line := "grail --check: ".copy();
+        line.append(dec(m.steps));
+        line.append(" instructions in ");
+        line.append(dec((host::now_us() - started) / 1000));
+        line.append(" ms\n");
+        host::write_fd(2, line);
+    }
+    if m.stop == 1 {
+        if m.leak_check && (m.code == 134) {
+            leaks(&m, &p);
+        }
+        return m.code;
+    }
+    if m.stop == 4 {
+        mut out := "error: stack overflow\n".copy();
+        mut site := at;
+        if p.fraw[p.lfn[site]] != 0 {
+            mut k := m.calls.len();
+            while k > 0 {
+                k -= 1;
+                if p.fraw[p.lfn[m.calls[k]]] == 0 {
+                    site = m.calls[k];
+                    break;
+                }
+            }
+        }
+        mut where := location(&p, site);
+        if where.len() == 0 {
+            // A prologue has no statement of its own: the overflowing frame was entering the call
+            // its caller made, which is where the native report points.
+            mut k := m.calls.len();
+            while (k > 0) && (where.len() == 0) {
+                k -= 1;
+                where = location(&p, m.calls[k]);
+            }
+        }
+        if where.len() != 0 {
+            out.append(" --> ");
+            out.append(where);
+            out.push(10);
+        }
+        host::write_fd(2, out);
+        return 134;
+    }
+    if m.stop == 2 {
+        if p.op[at] == 0 {
+            // Re-decode the line for the message.
+            decode_one(&mut p, at);
+            if p.error.len() != 0 {
+                m.why = p.error.copy();
+            }
+        }
+        report(&m, &p, "unsupported: ", at);
+        return 98;
+    }
+    report(&m, &p, "", at);
+    if (m.code != 0) && (m.code <= m.abase.len()) {
+        k := m.code - 1;
+        mut out := "   = the block was allocated at ".copy();
+        out.append(position(&p, m.asite[k]));
+        out.push(10);
+        if m.afree[k] != NONE {
+            out.append("   = and freed at ");
+            out.append(position(&p, m.afree[k]));
+            out.push(10);
+        }
+        host::write_fd(2, out);
+    }
+    return 99;
+}
+// The runtime found blocks live at exit and is failing the program for it: name them.
+fn leaks<a, b>(m: &a M, p: &b Prog) {
+    mut out := u8[];
+    mut shown := 0;
+    mut total := 0;
+    for k in m.abase.len() {
+        if m.alive[k] == 0 {
+            continue;
+        }
+        total += 1;
+        if shown < 10 {
+            out.append("grail --check: leak: a ");
+            out.append(dec(m.asize[k]));
+            out.append("-byte block allocated at ");
+            out.append(position(&p, m.asite[k]));
+            out.append(" is still live\n");
+            shown += 1;
+        }
+    }
+    if total > shown {
+        out.append("grail --check: and ");
+        out.append(dec(total - shown));
+        out.append(" more\n");
+    }
+    host::write_fd(2, out);
+}

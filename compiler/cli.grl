@@ -8802,18 +8802,14 @@ fn options<a>(args: &a u8[][]) -> Options {
     }
     return o;
 }
-fn build<a, b>(args: &a u8[][], o: &b mut Options) -> u64 {
-    if o.report_inputs.len() != 0 {
-        say("grail: use `grail check --report inputs` for the host input report");
-        return 2;
-    }
+// The module roots a program build reads: the named ones, then the entry file's own directory, so
+// `grail build main.grl` finds `shapes.grl` beside it for `use shapes;`, as most languages find a
+// sibling file. It comes before the stdlib, so a file there may shadow a std module by name.
+fn program_home<a>(o: &a Options) -> Home {
     mut h := home();
     for i in o.roots.len() {
         h.roots.push(item(&o.roots, i).copy());
     }
-    // The named file's own directory is a root too, after any named ones: `grail build main.grl`
-    // finds `shapes.grl` beside it for `use shapes;`, as most languages find a sibling file. It comes
-    // before the stdlib, so a file there may shadow a std module by name (the order above).
     if o.file.len() != 0 {
         mut cut := 0;
         for i in o.file.len() {
@@ -8838,6 +8834,38 @@ fn build<a, b>(args: &a u8[][], o: &b mut Options) -> u64 {
             h.roots.push(dir);
         }
     }
+    return h;
+}
+// `grail run --check` / `grail test --check`: one compiler run over the whole program that executes
+// it in the checking interpreter (compiler/interp.grl) instead of writing it, as the process
+// `entry ARGS...`. Its status is the program's, 98 when the program reaches something the
+// interpreter does not model, 99 when a memory check fails.
+fn interpret_program<a, b, d, e, g>(h: &a Home, entry: &b [u8], modules: &d u8[][], rules: &e [u8], target: &g [u8], flags: u64, args: &d u8[][]) -> u64 {
+    if !eq(target, "x86_64") {
+        say("grail: --check runs the x86_64 word stream; use the default target");
+        return 2;
+    }
+    host::mkdir("target");
+    asm := path_join("target", cat(basename(entry), ".check.s"));
+    base := build_argv(&h, entry, &modules, asm[..], target, flags, rules: rules);
+    mut argv := u8[][];
+    argv.push(item(&base, 0));
+    argv.push(copy("--interpret"));
+    for i in args.len() {
+        argv.push(copy("--interpret-arg"));
+        argv.push(item(&args, i));
+    }
+    for i in base.len() - 1 {
+        argv.push(item(&base, i + 1));
+    }
+    return host::command(argv);
+}
+fn build<a, b>(args: &a u8[][], o: &b mut Options) -> u64 {
+    if o.report_inputs.len() != 0 {
+        say("grail: use `grail check --report inputs` for the host input report");
+        return 2;
+    }
+    h := program_home(&o);
     if h.runtime.len() == 0 {
         return 1;
     }
@@ -9812,6 +9840,29 @@ fn run_command<a>(args: &a u8[][]) -> u64 {
         );
         return 1;
     }
+    if o.check != 0 {
+        // `grail run --check`: the same program, executed by the checking interpreter.
+        o.check = 0;
+        h := program_home(&o);
+        if h.runtime.len() == 0 {
+            return 1;
+        }
+        if o.file.len() != 0 {
+            mut extra := u8[][];
+            for i in o.paths.len() {
+                p := item(&o.paths, i);
+                if ends(p, ".grl") && !eq(p, o.file) {
+                    extra.push(p);
+                }
+            }
+            return interpret_program(&h, o.file[..], &extra, "", o.target[..], flag_bits(&o), &o.rest);
+        }
+        p := pkg::plan(0);
+        if p.name.len() == 0 {
+            return 1;
+        }
+        return interpret_program(&h, p.entry[..], &p.modules, p.rules[..], o.target[..], flag_bits(&o), &o.rest);
+    }
     if build(&args, &mut o) != 0 {
         return 1;
     }
@@ -9860,6 +9911,8 @@ struct TestOptions {
     no_sites: u64,
     // `--release`: the tests are built the way `grail build --release` builds.
     release: u64,
+    // `--check`: each test runs in the checking interpreter instead of as a native program.
+    check: u64,
     lto: u64,
     // Set when an argument cannot be understood: `grail test` then prints its usage.
     bad: u64
@@ -9947,6 +10000,7 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
         deny: 0,
         no_sites: 0,
         release: 0,
+        check: 0,
         lto: 0,
         bad: 0
     };
@@ -10030,6 +10084,8 @@ fn test_options<a>(args: &a u8[][]) -> TestOptions {
             o.deny = 1;
         } else if eq(a, "--no-error-sites") {
             o.no_sites = 1;
+        } else if eq(a, "--check") {
+            o.check = 1;
         } else if eq(a, "--overflow=wrap") {
             say("error[E6133]: global overflow wrapping is unsupported; use explicit wrapping operations");
             host::exit(1);
@@ -10092,6 +10148,9 @@ fn test_build_flags<a>(o: &a TestOptions) -> u8[][] {
     }
     if o.release != 0 {
         flags.push(copy("--release"));
+    }
+    if o.check != 0 {
+        flags.push(copy("--check"));
     }
     if o.deny != 0 {
         flags.push(copy("--deny-ambient-host"));
@@ -10276,6 +10335,11 @@ fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> TestResu
             modules.push(item(&p.modules, i));
         }
     }
+    if o.check != 0 {
+        // A checked run is an execution too: the interpreter runs the test's program to its exit.
+        status := interpret_program(&h, file, &modules, rules[..], o.target[..], test_bits(&o), &u8[][]);
+        return TestResult { status: status, executed: status != 98 };
+    }
     out := cat(o.slot, ".bin");
     status := compile(h: h, entry: file[..], rules: rules[..], modules: &modules, output: out[..], target: o.target[..], flags: test_bits(&o));
     if status != 0 {
@@ -10346,6 +10410,10 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
         // A reused pass runs nothing, so it can neither record nor check a schedule.
         || (o.reuse && ((o.trace.len() != 0) || (o.replay.len() != 0))) {
         test_usage();
+        return 1;
+    }
+    if (o.check != 0) && (o.affected || o.reuse || (o.release != 0) || (o.schedule.len() != 0)) {
+        say("grail test: --check runs every selected test in the interpreter; it cannot reuse a native pass (--affected, --reuse), build --release or take a --schedule");
         return 1;
     }
     if o.one.len() != 0 {

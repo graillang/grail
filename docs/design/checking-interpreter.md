@@ -1,0 +1,119 @@
+# The checking interpreter
+
+Status: **stage 1 implemented** (the core, heap checks, `grail run --check`, `grail test --check`,
+the corpus sweep). Stage 2 (provenance, initialized bytes, leases) and stage 3 (tasks) are the next
+steps; see [Stages](#stages).
+
+`grail run --check FILE.grl` and `grail test --check` run a program in an interpreter instead of
+building it. The interpreter executes the program's **checked typed IR**: the word-machine stream
+the front end emits once a program has passed every check, before the optimiser
+([typed-ir.md](typed-ir.md), "A typed IR with SSA values"), with the runtime compiled into it. That
+stream is the closed instruction set every native target is lowered from (`machine.grl`), so a
+checked run executes the program as every backend is told to execute it, and nothing else. It is
+the reference the foundations plan asks for: the unsafe memory model is defined by rules, and the
+interpreter is where those rules are checked against real programs
+([foundations-plan.md](foundations-plan.md), "Memory model for unsafe code";
+[research](../../research/experiments/foundations44/memory/README.md)).
+
+## What a run does
+
+The compiler (`--interpret`, set by the two commands) checks the program as a build does, keeps the
+stream before the optimiser, applies the two lowerings every native stream gets (binary32
+constants, the statement table a failure report reads) and hands it to `compiler/interp.grl`:
+
+1. **Decode.** One pass over the text records labels, data (`.quad`, `.asciz`, `.zero`, ...),
+   thread-local layout, `.set` frame sizes and statement positions (`.loc`/`.file` after the site
+   table, `.gpos`/`.gbase` before it). A second pass decodes every instruction into an opcode, a
+   width and three operands, with symbol expressions resolved. A line the interpreter cannot decode
+   costs nothing unless it is executed.
+2. **Execute.** Sixteen general registers, sixteen SSE registers, the flags, `%fs`, a stack laid out
+   as the kernel lays it (argc, argv, envp, an auxiliary vector) and anonymous mappings for the
+   runtime's own `mmap`s. The portable atomics (`atom.load`, `atom.cas`, ...) execute with the
+   register convention `machine.grl` documents. System calls the runtime makes on one thread are
+   emulated (write, read of stdin, mmap, clocks, `getrandom`, signal set-up, exits); time is the
+   host clock plus every sleep the program asked for, so `sleep` costs nothing and is still seen.
+3. **Check.** Every block the runtime's allocator hands out (`rt_alloc` and its slow paths) is an
+   allocation with a size, a generation (its index) and the program statement that asked for it.
+   A block the program frees is held back from the allocator - its address is never reused while
+   the program runs - and given back before the runtime counts live blocks at exit. A load or store
+   the program's own code makes into a freed block is a **use after free**; freeing a block twice
+   is a **double free**; both name the access, the allocation and the free. When the runtime fails
+   a program for blocks live at exit, the interpreter names each one by its allocation site.
+
+The runtime's own code (functions of `runtime.grl` and `os-linux.grl`) is executed but not checked:
+it is what implements allocation. A failure the program itself reports (a bounds check, an
+assertion, a refinement, a stack overflow) is reported exactly as the native program reports it,
+with the same status.
+
+## Outcomes and status
+
+| status | meaning |
+| --- | --- |
+| the program's own | it ran to its end (or its own failure), with every check passing |
+| 98 | `grail --check: unsupported: ...` - the program reached something the interpreter does not model |
+| 99 | `grail --check: ...` - a memory check failed |
+
+*Unsupported* is never a guess: a thread (`clone`), `epoll`, a foreign function, a file-backed
+`mmap`, a SIMD instruction or a system call outside the emulated set stops the run and says which,
+with the statement that reached it. `GRAIL_CHECK_BUDGET=N` bounds a run to N instructions; reaching
+it is unsupported too, so a sweep is decided by the program and not by the load on the host.
+
+```console
+$ grail run --check uaf.grl
+grail --check: use after free: read of 8 bytes at offset 0 of a 8-byte block
+  --> uaf.grl:6:9 (f_4_main_main)
+   = the block was allocated at uaf.grl:3:9 (f_4_main_main)
+   = and freed at uaf.grl:5:9 (f_4_main_main)
+```
+
+The same program built natively prints the stale value and exits 0.
+
+## Conformance and coverage
+
+`bun tools/test-check.mjs` runs every runnable case of `tests/native-cases.json` (one program on
+x86-64 with a pinned output) through the interpreter and holds its stdout, status and stderr pins to
+the case's - the expectations the native suite holds the native program to - so each case is a
+differential test of the interpreter against the native build. It also runs the interpreter's own
+cases (`tests/check-cases.json`: the memory errors, leak sites, stack overflow and an unsupported
+construct). A mismatch, a memory error in a corpus case, a timeout or a failing own case fails the
+run; an unsupported case is counted. CI runs it on Linux x86-64.
+
+Coverage at the first landing (2026-12-14, x86-64, budget 800M instructions):
+
+| | cases |
+| --- | --- |
+| runnable corpus cases | 1149 |
+| run to the pinned result | 1018 (88.6%) |
+| unsupported: `epoll` (the task scheduler's poller) | 61 |
+| unsupported: threads (`clone`) and processes (`fork`) | 23 |
+| unsupported: other system calls (files, sockets, `statx`) | 18 |
+| unsupported: SIMD lines | 12 |
+| unsupported: foreign functions (libc, sockets, TLS) | 11 |
+| over the instruction budget (exhaustive float sweeps, million-node drops) | 6 |
+| mismatched | 0 |
+
+No corpus case reports a memory error: the interpreter's checks agree with the corpus that its
+programs are clean.
+
+## Speed
+
+About 19 million instructions a second of CPU on the development host (the stream is the
+unoptimised one: every value goes through its frame slot). A corpus case takes well under a second;
+the slowest take minutes, which is what the budget is for.
+
+## Stages
+
+1. **The core (done).** Scalars, records, vectors, slices, strings, calls, closures, generics,
+   `dyn`, refinements, the runtime's failure reports; heap generations, use after free, double free
+   and leak sites; `grail run --check`, `grail test --check`, the corpus sweep.
+2. **Unsafe raw pointers.** A shadow tag beside every word gives a pointer the allocation it was
+   derived from (strict provenance), so an access outside its own block is out of bounds even when
+   it lands in a neighbour, and a pointer that crossed `expose`/`from_exposed` keeps or loses
+   authority as the model says. Initialized-byte maps for `alloc_uninit`. The front end marks
+   `&`/`&mut` creation, reborrows and the call-argument reservation in the stream, and the
+   interpreter keeps a range-scoped lease tree per allocation: `&mut` is exclusive from creation, an
+   access through a pointer requires its lease alive and in range, and ends the overlapping leases
+   the model says it ends.
+3. **Tasks.** Threads and the task scheduler as interpreter threads under a deterministic schedule
+   (the runtime's `GRAIL_TEST_SCHED_SEED` scheduler), with happens-before tracking on every access
+   and the runtime's synchronisation, so a data race between tasks is reported with both accesses.
