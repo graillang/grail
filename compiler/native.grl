@@ -70714,6 +70714,117 @@ fn if_value<a>(c: &a mut C, hint: u64, hint_at: u64, into: u64) -> Val {
     c.if_place = old_if_place;
     return finalize_join_value(&mut c, slot, out_ty, own_place, tgt, tset);
 }
+// Integer and character coverage (patterns study): covered values are kept as sorted, coalesced,
+// inclusive intervals of order keys - the value itself for unsigned types, the value with its sign
+// bit flipped for signed ones, so one unsigned comparison orders both.
+fn keys_insert<a>(a: &a u64[], lo: u64, hi: u64) -> u64[] {
+    mut out := u64[];
+    mut nlo := lo;
+    mut nhi := hi;
+    mut i := 0;
+    while (i < a.len()) && (a[i + 1] != 18446744073709551615) && (a[i + 1] + 1 < nlo) {
+        out.push(a[i]);
+        out.push(a[i + 1]);
+        i += 2;
+    }
+    while (i < a.len()) && ((nhi == 18446744073709551615) || (a[i] <= nhi + 1)) {
+        if a[i] < nlo {
+            nlo = a[i];
+        }
+        if nhi < a[i + 1] {
+            nhi = a[i + 1];
+        }
+        i += 2;
+    }
+    out.push(nlo);
+    out.push(nhi);
+    while i < a.len() {
+        out.push(a[i]);
+        out.push(a[i + 1]);
+        i += 2;
+    }
+    return out;
+}
+fn keys_cover<a>(a: &a u64[], lo: u64, hi: u64) -> bool {
+    mut i := 0;
+    while i < a.len() {
+        if (a[i] <= lo) && (hi <= a[i + 1]) {
+            return true;
+        }
+        i += 2;
+    }
+    return false;
+}
+// The least key of [lo, hi] no interval covers, as 1 + key, or 0 when all are covered.
+fn keys_gap<a>(a: &a u64[], lo: u64, hi: u64) -> u64 {
+    mut at := lo;
+    mut i := 0;
+    while i < a.len() {
+        if at < a[i] {
+            return at + 1;
+        }
+        if at <= a[i + 1] {
+            if hi <= a[i + 1] {
+                return 0;
+            }
+            at = a[i + 1] + 1;
+        }
+        i += 2;
+    }
+    if at <= hi {
+        return at + 1;
+    }
+    return 0;
+}
+// The order keys of the scrutinee type's values, and the bit that turns a value into its key.
+fn scalar_keys<a>(c: &a mut C, ty: u64) -> (u64, u64, u64) {
+    if is_char(&mut c, ty) {
+        return (0, 1114111, 0);
+    }
+    if ty_kind(&mut c, ty) == 18 {
+        bits := ty_arg(&mut c, ty);
+        if ty_mode(&mut c, ty) != 0 {
+            if bits >= 64 {
+                return (0, 18446744073709551615, 9223372036854775808);
+            }
+            half := 1 << (bits - 1);
+            return (9223372036854775808 - half, 9223372036854775807 + half, 9223372036854775808);
+        }
+        if bits < 64 {
+            return (0, (1 << bits) - 1, 0);
+        }
+    }
+    return (0, 18446744073709551615, 0);
+}
+fn key_text<a>(c: &a mut C, ty: u64, key: u64, flip: u64) -> u8[] {
+    v := key ^ flip;
+    mut out := u8[];
+    if is_char(&mut c, ty) {
+        push_bytes(&mut out, "'\\u{");
+        hex := "0123456789abcdef";
+        mut digits := u8[];
+        mut n := v;
+        while true {
+            digits.push(hex[n & 15]);
+            n = n >> 4;
+            if n == 0 {
+                break;
+            }
+        }
+        while digits.len() != 0 {
+            out.push(digits.pop()!);
+        }
+        push_bytes(&mut out, "}'");
+        return out;
+    }
+    if (flip != 0) && (v >= 9223372036854775808) {
+        out.push(45);
+        decimal(&mut out, 0.wrap_sub(v));
+        return out;
+    }
+    decimal(&mut out, v);
+    return out;
+}
 fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
     xt := s.t;
     ty := s.ty;
@@ -70737,6 +70848,16 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
     mut seen := u64[];
     mut guarded_literals := false;
     mut default := 0;
+    // Values the unguarded arms so far cover, and the alternatives of this arm.
+    domain := scalar_keys(&mut c, ty);
+    flip := domain.2;
+    mut cover := u64[];
+    if is_char(&mut c, ty) {
+        // Surrogates are not characters.
+        cover.push(55296);
+        cover.push(57343);
+    }
+    mut row := u64[];
     end := label(&mut c);
     expect(&mut c, "{");
     while !eat(&mut c, "}") {
@@ -70763,15 +70884,22 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
             }
         }
         covered := seen.len();
+        row = u64[];
         // `if` after a pattern adds a guard; a guarded arm never makes the match exhaustive.
         if wildcard != 0 {
             if !is(&mut c, "if") {
                 if default != 0 {
                     fail(&mut c, "duplicate catch-all arm");
                 }
+                if !boolean && (keys_gap(&cover, domain.0, domain.1) == 0) {
+                    fail(&mut c, "unreachable _ arm (all values are covered)");
+                }
                 default = 1;
             }
         } else {
+            if default != 0 {
+                fail(&mut c, "unreachable match arm: the catch-all arm before it matches every value");
+            }
             while true {
                 negative := eat(&mut c, "-").u64();
                 here := c.pos;
@@ -70820,6 +70948,9 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
                     only_hi = value;
                     only_ranged = 0;
                 }
+                mut klo := value ^ flip;
+                mut khi := klo;
+                mut ranged := false;
                 if !boolean && (kind(&mut c) == 46) && (next_kind(&mut c) == 46) {
                     // lo..hi (hi excluded) or lo..=hi (hi included): (x - lo) < / <= (hi - lo) as unsigned words.
                     advance(&mut c);
@@ -70875,6 +71006,11 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
                     if empty {
                         fail(&mut c, "empty range pattern");
                     }
+                    khi = high ^ flip;
+                    if !inclusive {
+                        khi = khi - 1;
+                    }
+                    ranged = true;
                     o(&mut c, "movabsq $");
                     on(&mut c, value);
                     o(&mut c, ",%rcx\n");
@@ -70899,6 +71035,24 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
                         }
                     }
                     seen.push(value);
+                }
+                // A pattern every value of which an earlier unguarded arm, or this arm's earlier
+                // alternative, already matches can never be selected.
+                if !boolean {
+                    mut prior := cover.copy();
+                    mut r := 0;
+                    while r < row.len() {
+                        prior = keys_insert(&prior, row[r], row[r + 1]);
+                        r += 2;
+                    }
+                    if keys_cover(&prior, klo, khi) {
+                        c.pos = here;
+                        fail(&mut c, "unreachable match pattern: earlier patterns already cover every value it matches");
+                    }
+                    row.push(klo);
+                    row.push(khi);
+                }
+                if !ranged {
                     o(&mut c, "movabsq $");
                     on(&mut c, value);
                     o(&mut c, ",%rcx\n");
@@ -70927,6 +71081,13 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
         arm_owners := c.resources.len();
         if binding.len() != 0 {
             bind(&mut c, binding, ty, xt, 0);
+        }
+        if !is(&mut c, "if") {
+            mut r := 0;
+            while r < row.len() {
+                cover = keys_insert(&cover, row[r], row[r + 1]);
+                r += 2;
+            }
         }
         if eat(&mut c, "if") {
             // Alternatives are checked against each other, but a failed guard
@@ -71000,8 +71161,14 @@ fn scalar_match<a>(c: &a mut C, s: Val, term: u8[], scrut_at: u64) {
             } else {
                 fail_at(&mut c, scrut_at, "non-exhaustive match: `false` is not covered (add an arm for it, or a _ arm)");
             }
-        } else {
-            fail_at(&mut c, scrut_at, "non-exhaustive match: an integer needs a _ arm for the values no arm names");
+        } else if !boolean {
+            gap := keys_gap(&cover, domain.0, domain.1);
+            if gap != 0 {
+                mut msg := copy_bytes("non-exhaustive match: `");
+                push_bytes(&mut msg, key_text(&mut c, ty, gap - 1, flip));
+                push_bytes(&mut msg, "` is not covered (add an arm for it, or a _ arm)");
+                fail_at(&mut c, scrut_at, msg);
+            }
         }
     }
     call_out(&mut c, "rt_abort");
@@ -73714,6 +73881,30 @@ fn hint_use<a>(c: &a mut C, v: Val, start: u64, end: u64, expected: u64) -> Val 
 // does with its value (c.arm_slot).
 // "non-exhaustive match: `B` and `C` are not covered (add an arm for each, or a _ arm)", naming the
 // variants (or, for a union, the member types) that no arm matched, at most four of them.
+// One flag per variant: a duplicate is found in constant time, so a match over thousands of
+// variants stays linear.
+fn tag_seen<a, b, d>(c: &a mut C, seen: &b mut u64[], hit: &d mut u64[], k: u64) {
+    if hit[k] != 0 {
+        fail(&mut c, "duplicate match arm");
+    }
+    hit[k] = 1;
+    seen.push(k);
+    return;
+}
+// The variant named `name` of enum `d`, through an index built once per match.
+fn variant_lookup<a, b, d, e>(c: &a mut C, d: u64, slots: &b mut u64[], keys: &d mut u64[], names: &e mut u8[][], name: &e [u8]) -> u64 {
+    if names.len() == 0 {
+        first := c.decls[d].first;
+        for i in c.decls[d].count {
+            names.push(c.fields[first + i].name.copy());
+        }
+    }
+    found := names_find(&mut slots, &mut keys, &names, name);
+    if found != 0 {
+        return found - 1;
+    }
+    return find_field(&mut c, d, name);
+}
 fn uncovered_msg<a>(c: &a mut C, d: u64, ty: u64, seen: &a u64[], count: u64) -> u8[] {
     mut names := u8[][];
     union := is_union(&mut c, ty);
@@ -73721,14 +73912,12 @@ fn uncovered_msg<a>(c: &a mut C, d: u64, ty: u64, seen: &a u64[], count: u64) ->
     if union {
         args = type_args(&mut c, ty);
     }
+    mut covered := u64[0; count];
+    for i in seen.len() {
+        covered[seen[i]] = 1;
+    }
     for k in count {
-        mut hit := false;
-        for i in seen.len() {
-            if seen[i] == k {
-                hit = true;
-            }
-        }
-        if !hit {
+        if covered[k] == 0 {
             if union {
                 names.push(type_name(&mut c, args[k]));
             } else {
@@ -74181,10 +74370,30 @@ fn enum_tag_compare<a>(c: &a mut C, tag: u64, typed: bool, d: u64, k: u64) {
 }
 // An arm for several variants (`A | B =>`): taken when the tag is any of them. Like a `_` arm it
 // binds no payload, and a by-value scrutinee is dropped as it enters.
+// `if guard` after an enum pattern, before anything is taken from the value: false continues at
+// the next arm with the value untouched. Answers the state the next arm starts from.
+fn arm_guard<a, b>(c: &a mut C, next: u64, before: &b ownership::State) -> ownership::State {
+    tests := c.resources.len();
+    g := expr(&mut c, 0);
+    if !(is_bool(&mut c, g.ty) || g.ty == 0) {
+        fail(&mut c, "match guard must be a bool");
+    }
+    cleanup(&mut c, tests);
+    pop_resources(&mut c, tests);
+    get(&mut c, g.t, "%rax");
+    o(&mut c, "testq %rax,%rax\n");
+    jump(&mut c, "jz", next);
+    after := ownership::snapshot(&c.check);
+    mut merged := ownership::snapshot(&before);
+    ownership::merge(&mut merged, &after);
+    return merged;
+}
 fn enum_or_arm<a, b>(
     c: &a mut C,
     alts: &b u64[],
     seen: &b mut u64[],
+    hit: &b mut u64[],
+    before: &b mut ownership::State,
     tag: u64,
     typed: bool,
     d: u64,
@@ -74197,19 +74406,23 @@ fn enum_or_arm<a, b>(
 ) -> u64 {
     body := label(&mut c);
     next := label(&mut c);
+    // A guarded arm covers nothing; its alternatives still have to be reachable.
+    guarded := is(&mut c, "if");
     for i in alts.len() {
         k := alts[i];
-        for j in seen.len() {
-            if seen[j] == k {
-                fail(&mut c, "duplicate match arm");
-            }
+        if !guarded {
+            tag_seen(&mut c, &mut seen, &mut hit, k);
+        } else if hit[k] != 0 {
+            fail(&mut c, "unreachable match arm: an earlier arm already matches this variant");
         }
-        seen.push(k);
         enum_tag_compare(&mut c, tag, typed, d, k);
         jump(&mut c, "je", body);
     }
     jump(&mut c, "jmp", next);
     mark(&mut c, body);
+    if eat(&mut c, "if") {
+        before.* = arm_guard(&mut c, next, &before);
+    }
     mark := c.locals.len();
     payloads := c.resources.len();
     if (byref == 0) && !typed {
@@ -74295,10 +74508,18 @@ fn match_statement<a>(c: &a mut C) {
     // its loan in each arm once no payload reference is live, like a `match &s` scrutinee: the
     // `None` arm may then modify `m`.
     borrowed := byref == 0 && c.raw == 0 && contains_borrow(&mut c, x.ty, 0);
-    before := ownership::snapshot(&c.check);
+    mut before := ownership::snapshot(&c.check);
     mut exits := ownership::new();
     mut have := 0;
     mut seen := u64[];
+    mut width := count;
+    if is_union(&mut c, x.ty) && (width < type_args(&mut c, x.ty).len()) {
+        width = type_args(&mut c, x.ty).len();
+    }
+    mut hit := u64[0; width];
+    mut vslots := u64[];
+    mut vkeys := u64[];
+    mut vnames := u8[][];
     mut default := 0;
     end := label(&mut c);
     expect(&mut c, "{");
@@ -74331,7 +74552,7 @@ fn match_statement<a>(c: &a mut C) {
                     after = matching_paren(&mut c, c.pos) + 1;
                 }
                 if is_at(&mut c, after, "|") {
-                    alts.push(find_field(&mut c, d, name));
+                    alts.push(variant_lookup(&mut c, d, &mut vslots, &mut vkeys, &mut vnames, name));
                     while true {
                         if is(&mut c, "(") {
                             enum_alternative_payload(&mut c);
@@ -74340,7 +74561,7 @@ fn match_statement<a>(c: &a mut C) {
                             break;
                         }
                         alt_name := enum_pattern_name(&mut c, d);
-                        alts.push(find_field(&mut c, d, alt_name));
+                        alts.push(variant_lookup(&mut c, d, &mut vslots, &mut vkeys, &mut vnames, alt_name));
                     }
                 }
                 if is(&mut c, "{") {
@@ -74353,7 +74574,14 @@ fn match_statement<a>(c: &a mut C) {
             if default != 0 {
                 fail(&mut c, "duplicate _ arm");
             }
-            default = 1;
+            guarded := eat(&mut c, "if");
+            mut skip := 0;
+            if guarded {
+                skip = label(&mut c);
+                before = arm_guard(&mut c, skip, &before);
+            } else {
+                default = 1;
+            }
             mark := c.locals.len();
             payloads := c.resources.len();
             if byref == 0 {
@@ -74380,6 +74608,9 @@ fn match_statement<a>(c: &a mut C) {
                 }
             }
             jump(&mut c, "jmp", end);
+            if guarded {
+                mark(&mut c, skip);
+            }
             if !eat(&mut c, ",") && !(block_arm_ended(&mut c) && !is(&mut c, "}")) {
                 expect(&mut c, "}");
                 break;
@@ -74390,7 +74621,7 @@ fn match_statement<a>(c: &a mut C) {
             fail(&mut c, "_ arm must be last");
         }
         if alts.len() != 0 {
-            alt_next := enum_or_arm(&mut c, &alts, &mut seen, tag, typed, d, xt, x.ty, byref, borrowed, sslot, sty);
+            alt_next := enum_or_arm(&mut c, &alts, &mut seen, &mut hit, &mut before, tag, typed, d, xt, x.ty, byref, borrowed, sslot, sty);
             if c.terminated == 0 {
                 edge := ownership::snapshot(&c.check);
                 if have != 0 {
@@ -74425,18 +74656,38 @@ fn match_statement<a>(c: &a mut C) {
                 fail(&mut c, "ambiguous union match");
             }
         } else {
-            k = find_field(&mut c, d, name);
+            k = variant_lookup(&mut c, d, &mut vslots, &mut vkeys, &mut vnames, name);
         }
-        for i in seen.len() {
-            if seen[i] == k {
-                fail(&mut c, "duplicate match arm");
-            }
+        // `V(..) if guard`: the payload parentheses, then the guard. A guarded arm covers nothing.
+        mut after := c.pos;
+        if is(&mut c, "(") {
+            after = matching_paren(&mut c, c.pos) + 1;
         }
-        seen.push(k);
+        guarded := is_at(&mut c, after, "if");
+        binds := (binder.len() != 0) || (is(&mut c, "(") && !is_at(&mut c, c.pos + 1, "_"));
+        if !guarded {
+            tag_seen(&mut c, &mut seen, &mut hit, k);
+        } else if hit[k] != 0 {
+            fail(&mut c, "unreachable match arm: an earlier arm already matches this variant");
+        }
         pty := field_type(&mut c, x.ty, k);
         mut next := label(&mut c);
         enum_tag_compare(&mut c, tag, typed, d, k);
         jump(&mut c, "jne", next);
+        // Without a binder the guard runs before anything is taken from the value. A binder seen by
+        // the guard is a reference (`match &x`) or a copied scalar; a moved payload would already
+        // be gone when the guard fails.
+        if guarded && !binds {
+            if is(&mut c, "(") {
+                advance(&mut c);
+                expect(&mut c, "_");
+                expect(&mut c, ")");
+            }
+            expect(&mut c, "if");
+            before = arm_guard(&mut c, next, &before);
+        } else if guarded && (byref == 0) && !typed && !scalar(&mut c, pty) {
+            fail(&mut c, "a guard cannot inspect a payload this arm moves: match by reference (`match &x`), or test the payload in the arm body");
+        }
         mark := c.locals.len();
         payloads := c.resources.len();
         if typed {
@@ -74490,7 +74741,9 @@ fn match_statement<a>(c: &a mut C) {
                 transfer_bonds(&mut c, source, dest);
             }
             stored_source(&mut c, payload, pty);
-            free_enum_shell(&mut c, xt, x.ty);
+            if !(guarded && binds) {
+                free_enum_shell(&mut c, xt, x.ty);
+            }
             mut b := binder;
             if eat(&mut c, "(") {
                 if !eat(&mut c, "_") {
@@ -74500,6 +74753,14 @@ fn match_statement<a>(c: &a mut C) {
             }
             if b.len() != 0 {
                 bind(&mut c, b, pty, payload, 0);
+            }
+        }
+        if guarded && binds {
+            expect(&mut c, "if");
+            before = arm_guard(&mut c, next, &before);
+            // A copied scalar payload: the value is taken only once the guard holds.
+            if (byref == 0) && !typed {
+                free_enum_shell(&mut c, xt, x.ty);
             }
         }
         expect(&mut c, "=>");

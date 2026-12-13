@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Patterns:** Integer and character matches are checked against interval coverage. Ranges can cover a type without `_`, missing values are named, and unreachable patterns or arms are rejected. Enum arms accept guards, which never count toward coverage, and duplicate variant detection is linear.
+
 - Moving a shared slice `&[T]` to another thread requires shareable elements, as for `&T`. Transferable-only elements report E6123.
 
 - Effect claims now cover cleanup of owned callable values even when they are never called. Claims bound erased callable parameters (`Fn<drop(no_alloc)>`), callers prove captured cleanup (E6122), and unbounded erased disposal is unknown. Heap frees no longer count as failures under `@no_panic`.

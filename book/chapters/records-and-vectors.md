@@ -203,7 +203,10 @@ tuple owns its elements like a record owns its fields; `enumerate` and `zip` yie
 `0..15` matches 0 up to but not including 15, and `_` handles everything else.
 A guard applies to the whole `|` pattern and runs at most once per arm. It can fail, so
 only unguarded arms establish coverage. For example, after `true if ready => 1` you still
-need cases for both `true` and `false`, or a fallback. `{:>4}` right-aligns a
+need cases for both `true` and `false`, or a fallback. Integer and character arms are checked
+value by value. `0..128 => .., 128..=255 => ..` covers a `u8` without `_`, and a hole is reported
+by value (`` `127` is not covered ``). A pattern that earlier unguarded arms already cover is
+rejected. So is any arm after a catch-all, or a `_` after complete coverage. `{:>4}` right-aligns a
 number in four columns and `{:.1}` prints one decimal. `mut total: i32 = 0` declares the type
 explicitly; without it the literal `0` would be a `u64`.
 

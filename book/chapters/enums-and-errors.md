@@ -17,6 +17,12 @@ also fix its representation and discriminants, as C and Rust's `#[repr(u8)]` do:
 back. Arms may join alternatives with `|` (`.Alpha | .Additive => ...`), and `match` works on text
 too (`match cmd { "quit" | "exit" => ..., _ => ... }`).
 
+An arm may add a guard: `Circle(r) if r > 10 => ...`. The guard runs at most once. If it fails,
+the next arm sees the value untouched, so a guarded arm never covers its variant. A guard can read a
+scalar payload, or any payload under `match &value`. It cannot read a payload the arm moves out of
+the value, because a failed guard would leave nothing for the next arm. An arm that an earlier arm
+already covers, or a `_` after every variant, is rejected as unreachable.
+
 `opt ?? fallback` is the value inside an optional (or a result's success value), or `fallback` when
 there is none. The fallback is evaluated only when it is needed, and it may leave instead of
 producing a value: `?? continue`, `?? break`, `?? return 0`, `?? panic("missing")`.
