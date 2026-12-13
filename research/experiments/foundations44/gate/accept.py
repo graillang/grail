@@ -791,6 +791,10 @@ def E03(c):
 N := n(); fn main(){ @if target.arch == .aarch64 { @assert(N == 3,"arm"); }
                      else { @assert(N == 1,"other"); } }"""
     c.check("x86", src, flags=("--target", "x86_64"))
+    for arch, n in [("x86_64", 1), ("aarch64", 3)]:
+        selected = f"""fn n()->u64 {{ @if target.arch == .{arch} {{return {n};}} else {{return absent();}} }}
+static N:u64 = @n(); fn main(){{ @assert(n()=={n},"target"); println(@n()); println(N); }}"""
+        c.check("static and inline " + arch, selected, flags=("--target", arch))
     for body, err in [(src, None), (src.replace("N == 3", "N == 1"), "@assert failed: arm")]:
         c.put("p.grl", body)
         p = c.call("check", "--no-cache", "--target", "aarch64", "p.grl")

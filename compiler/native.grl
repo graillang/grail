@@ -31950,49 +31950,40 @@ fn ct_expr<a>(c: &a mut C, min: u64) -> CVal {
 // compiled; the others are skipped token for token - parsed only far enough to find their braces,
 // never type-checked or emitted - so they may name declarations that exist only on another target.
 // `top` selects declarations (module level) or statements (inside a function).
-fn ct_if<a>(c: &a mut C, pass: u64, top: u64) {
-    expect(&mut c, "if");
-    mut done := 0;
+// Return the chosen block's opening token, leaving the cursor after the whole
+// chain. This is shared by declarations, ordinary bodies, certification and calls.
+fn ct_select<a>(c: &a mut C) -> u64 {
+    mut selected := NO_TYPE;
     while true {
+        expect(&mut c, "if");
         cond := ct_expr(&mut c, 0);
         take := ct_bool(&mut c, cond, "@if needs a bool condition");
-        ct_branch(&mut c, pass, top, ((take != 0) && (done == 0)).u64());
-        if take != 0 {
-            done = 1;
-        }
-        if !eat(&mut c, "else") {
-            return;
-        }
-        if (kind(&mut c) == 64) && is_at(&mut c, c.pos + 1, "if") {
-            advance(&mut c);
-            advance(&mut c);
-            continue;
-        }
-        ct_branch(&mut c, pass, top, (done == 0).u64());
-        return;
+        if !is(&mut c, "{") { fail(&mut c, "expected { after the @if condition"); }
+        if (take != 0) && (selected == NO_TYPE) { selected = c.pos; }
+        skip_braces(&mut c);
+        if !eat(&mut c, "else") { break; }
+        if eat(&mut c, "@") { continue; }
+        if !is(&mut c, "{") { fail(&mut c, "expected { after else"); }
+        if selected == NO_TYPE { selected = c.pos; }
+        skip_braces(&mut c);
+        break;
     }
-    return;
+    return selected;
 }
-fn ct_branch<a>(c: &a mut C, pass: u64, top: u64, take: u64) {
-    open := c.pos;
-    if !is(&mut c, "{") {
-        fail(&mut c, "expected { after the @if condition");
-    }
-    close := block_end(&mut c, open);
-    if take == 0 {
-        c.pos = close + 1;
-        return;
-    }
+fn ct_if<a>(c: &a mut C, pass: u64, top: u64) {
+    open := ct_select(&mut c);
+    if open == NO_TYPE { return; }
+    after := c.pos;
+    c.pos = open;
     if top == 0 {
         block(&mut c);
-        return;
+    } else {
+        close := block_end(&mut c, open);
+        advance(&mut c);
+        while c.pos < close { toplevel_item(&mut c, pass); }
+        expect(&mut c, "}");
     }
-    advance(&mut c);
-    while c.pos < close {
-        toplevel_item(&mut c, pass);
-    }
-    expect(&mut c, "}");
-    return;
+    c.pos = after;
 }
 // `@assert(cond, "message")`: a compile error carrying the message when cond is false.
 fn ct_assert<a>(c: &a mut C) {
@@ -32376,8 +32367,24 @@ fn ct_certify<a>(c: &a mut C, f: u64) {
     skip_braces(&mut c);
     end := c.pos;
     c.pos = first;
+    ct_certify_range(&mut c, end);
+    ct_leave(&mut c, saved);
+}
+fn ct_certify_range<a>(c: &a mut C, end: u64) {
     while c.pos < end {
         ct_charge(&mut c, 1);
+        if is(&mut c, "@") && is_at(&mut c, c.pos + 1, "if") {
+            advance(&mut c);
+            open := ct_select(&mut c);
+            if open != NO_TYPE {
+                after := c.pos;
+                c.pos = open;
+                close := block_end(&mut c, open);
+                ct_certify_range(&mut c, close);
+                c.pos = after;
+            }
+            continue;
+        }
         if is(&mut c, "unsafe") || is(&mut c, "asm") || is(&mut c, "defer") || is(&mut c, "errdefer") {
             ct_refuse(&mut c);
         }
@@ -32388,7 +32395,6 @@ fn ct_certify<a>(c: &a mut C, f: u64) {
             advance(&mut c);
         }
     }
-    ct_leave(&mut c, saved);
 }
 fn ct_typed<a>(c: &a mut C, v: CVal, ty: u64) -> CVal {
     if !is_type_id(v.ty) { ct_refuse(&mut c); }
@@ -32468,9 +32474,15 @@ fn ct_block<a>(c: &a mut C) -> CVal {
                 ct_assert(&mut c);
                 continue;
             }
-            if !is(&mut c, "if") {
-                ct_refuse(&mut c);
+            open := ct_select(&mut c);
+            if open != NO_TYPE {
+                after := c.pos;
+                c.pos = open;
+                v := ct_block(&mut c);
+                if v.ty != NO_TYPE { return v; }
+                c.pos = after;
             }
+            continue;
         }
         if eat(&mut c, "if") {
             take := ct_condition(&mut c);

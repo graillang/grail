@@ -22,7 +22,8 @@ is `@`.
   `@c struct` types, whose C layout is fixed.
 - `@if target.os == .windows { ... } else { ... }` compiles only the branch that holds. The other
   branch is skipped without being type-checked, so it may name functions that exist only on another
-  platform. At module level it chooses declarations; inside a function, statements.
+  platform. The same selection applies inside a compile-time call, before checking reachable effects.
+  At module level it chooses declarations; inside a function, statements.
 - `@expr` folds one operand: `@(PAGE * 2)`.
 - `static TABLE: u64[] = @build();` runs `build` while compiling and keeps its result as one
   read-only object the program borrows (see *Module values* in the modules chapter).
