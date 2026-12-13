@@ -194,6 +194,57 @@ fn strip<a>(t: &a lexer::Token[], braces: &a u64[], lo: &a mut u64, hi: &a mut u
     }
     return;
 }
+// The value of [lo, hi) when it is made of decimal literals with `+`, `-`, `*`, `/` and `%` (checked
+// arithmetic: a result outside [0, 2^62) is not folded); -1 otherwise.
+fn fold<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], lo0: u64, hi0: u64) -> i64 {
+    mut lo := lo0;
+    mut hi := hi0;
+    strip(&t, &braces, &mut lo, &mut hi);
+    if hi == lo + 1 {
+        return literal(&t, &src, lo);
+    }
+    if hi <= lo + 2 {
+        return -1;
+    }
+    mut depth: i64 = 0;
+    mut add_at := 0;
+    mut mul_at := 0;
+    for i in lo..hi {
+        k := kind(&t, i);
+        if (k == 40) || (k == 91) { depth += 1; }
+        if (k == 41) || (k == 93) { depth -= 1; }
+        if (depth == 0) && (i > lo) {
+            if (k == 43) || (k == 45) { add_at = i; }
+            if (k == 42) || (k == 47) || (k == 37) { mul_at = i; }
+        }
+    }
+    mut at := add_at;
+    if at == 0 { at = mul_at; }
+    if at == 0 {
+        return -1;
+    }
+    a := fold(&t, &src, &braces, lo, at);
+    b := fold(&t, &src, &braces, at + 1, hi);
+    if (a < 0) || (b < 0) {
+        return -1;
+    }
+    op := kind(&t, at);
+    if op == 43 {
+        if (a > LIMIT / 2) || (b > LIMIT / 2) { return -1; }
+        return a + b;
+    }
+    if op == 45 {
+        if b > a { return -1; }
+        return a - b;
+    }
+    if op == 42 {
+        if (b != 0) && (a > LIMIT / b) { return -1; }
+        return a * b;
+    }
+    if b == 0 { return -1; }
+    if op == 47 { return a / b; }
+    return a % b;
+}
 // The value of [lo, hi) as `name + off`: a local, a literal, `v.len()`, or one of those plus or
 // minus a literal. A subtraction that was evaluated did not trap, which is a fact too.
 fn form<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], lo0: u64, hi0: u64, name: &a mut u8[], off: &a mut i64, facts: &a mut Fact[], at: u64) -> bool {
@@ -240,6 +291,13 @@ fn form<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], lo0: u64, hi
     if (hi == lo + 7) && (kind(&t, lo) == 1) && (kind(&t, lo + 1) == 46) && (kind(&t, lo + 2) == 1) && (kind(&t, lo + 3) == 46) && is_word(&t, &src, lo + 4, "len") && (kind(&t, lo + 5) == 40) && (kind(&t, lo + 6) == 41) {
         name.* = len_of(path(&t, &src, lo));
         off.* = 0;
+        return true;
+    }
+    // An expression of literals alone (`3 * 3 + 1`): its value.
+    lit := fold(&t, &src, &braces, lo, hi);
+    if lit >= 0 {
+        name.* = u8[];
+        off.* = lit;
         return true;
     }
     // The last top-level `+` or `-` splits `A op k` (or `k + A`).
@@ -543,10 +601,11 @@ fn path_writes<a, b, d, e>(t: &a lexer::Token[], src: &b [u8], root: &d [u8], fi
 }
 // `lowers`: a clamp (`if E < v { v = E; }`) does not count, for a fact that bounds v from above.
 fn writes<a, b, d>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], name: &d [u8], lo: u64, hi: u64, seq: bool, lowers: bool) -> bool {
-    return writes_with(&t, &src, &braces, name, lo, hi, seq, lowers, "");
+    return writes_with(&t, &src, &braces, name, lo, hi, seq, lowers, "", false);
 }
 // `partner`: a sequence the facts give the same length as `name`, so a swap of the two is no write.
-fn writes_with<a, b, d, e>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], name: &d [u8], lo: u64, hi: u64, seq: bool, lowers: bool, partner: &e [u8]) -> bool {
+// `grows`: the fact bounds the sequence's length from below, which `push` only raises.
+fn writes_with<a, b, d, e>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], name: &d [u8], lo: u64, hi: u64, seq: bool, lowers: bool, partner: &e [u8], grows: bool) -> bool {
     mut dot := name.len();
     for i in name.len() {
         if name[i] == 46 { dot = i; }
@@ -613,7 +672,8 @@ fn writes_with<a, b, d, e>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[],
         if n == 46 {
             // `.len()` and `.copy()` read the sequence; any other method may change it.
             reads := (is_word(&t, &src, i + 2, "len") || is_word(&t, &src, i + 2, "copy")) && (kind(&t, i + 3) == 40) && (kind(&t, i + 4) == 41);
-            if !reads && (seq || (kind(&t, i + 3) == 40)) {
+            pushes := grows && seq && is_word(&t, &src, i + 2, "push") && (kind(&t, i + 3) == 40);
+            if !reads && !pushes && (seq || (kind(&t, i + 3) == 40)) {
                 return true;
             }
             i += 1;
@@ -633,7 +693,7 @@ fn writes_with<a, b, d, e>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[],
 }
 // A binding statement at `s` before `pos`: `[mut] n := e;` or `[mut] n: T = e;`. Its facts: n equals
 // a linear `e`; n's length is N for `T[v; N]`, and v's length for `v.copy()`.
-fn binding<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], s0: u64, pos: u64, facts: &a mut Fact[]) -> bool {
+fn binding<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], s0: u64, pos: u64, facts: &a mut Fact[], contracts: bool) -> bool {
     mut s := s0;
     if is_word(&t, &src, s, "mut") {
         s += 1;
@@ -674,6 +734,11 @@ fn binding<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], s0: u64, 
         facts.push(Fact { x: name.copy(), y: nm.copy(), c: off, from: end, whole_lo: 0, whole_hi: 0 });
         facts.push(Fact { x: nm.copy(), y: name.copy(), c: 0 - off, from: end, whole_lo: 0, whole_hi: 0 });
         return true;
+    }
+    // `x := f(args);` with `f` declared in this file: its checked postconditions, about `result` and
+    // its parameters, hold of x and the arguments.
+    if contracts && (kind(&t, e) == 1) && (kind(&t, e + 1) == 40) && (braces.len() != 0) && (kind(&t, end - 1) == 41) {
+        ensures(&t, &src, &braces, text(&t, &src, e), e + 2, end - 1, name, end, &mut facts);
     }
     // `A - e` (e anything): at most A.
     mut minus := 0;
@@ -731,6 +796,127 @@ fn binding<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], s0: u64, 
         facts.push(Fact { x: ln.copy(), y: other.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
         facts.push(Fact { x: other.copy(), y: ln.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
         return true;
+    }
+    return false;
+}
+// The `ensures` of `fn callee(p0, p1, ..)` in this file, with `result` read as `res` and each
+// parameter as the argument in [alo, ahi) (a local, a literal, `v.len()` or one of those plus a
+// literal).
+fn ensures<a, b, d, e>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], callee: &d [u8], alo: u64, ahi: u64, res: &e [u8], at: u64, facts: &a mut Fact[]) {
+    // The arguments.
+    mut anames := u8[][];
+    mut aoffs := i64[];
+    mut start := alo;
+    mut depth: i64 = 0;
+    for i in alo..(ahi + 1) {
+        mut k := 0;
+        if i < ahi { k = kind(&t, i); }
+        if (k == 40) || (k == 91) || (k == 123) { depth += 1; }
+        if (k == 41) || (k == 93) || (k == 125) { depth -= 1; }
+        if (i == ahi) || ((depth == 0) && (k == 44)) {
+            mut nm := u8[];
+            mut off: i64 = 0;
+            mut side := Fact[];
+            if !form(&t, &src, &braces, start, i, &mut nm, &mut off, &mut side, at) {
+                nm = u8[];
+                nm.push(63);
+            }
+            anames.push(nm);
+            aoffs.push(off);
+            start = i + 1;
+        }
+    }
+    // The declaration: `fn callee(` at the top level.
+    mut d: i64 = 0;
+    mut f := 0;
+    while f + 2 < t.len() {
+        k := kind(&t, f);
+        if k == 123 { d += 1; }
+        if k == 125 { d -= 1; }
+        if (d == 0) && is_word(&t, &src, f, "fn") && is_word(&t, &src, f + 1, callee) && (kind(&t, f + 2) == 40) {
+            break;
+        }
+        f += 1;
+    }
+    if f + 2 >= t.len() {
+        return;
+    }
+    // Parameter names, in order: the identifier before each top-level `:` in the list.
+    mut pnames := u8[][];
+    mut i := f + 3;
+    mut pd: i64 = 0;
+    while (i < t.len()) && !((pd == 0) && (kind(&t, i) == 41)) {
+        k := kind(&t, i);
+        if (k == 40) || (k == 91) || (k == 60) { pd += 1; }
+        if ((k == 41) || (k == 93) || (k == 62)) && (pd > 0) { pd -= 1; }
+        if (pd == 0) && (k == 58) && (kind(&t, i - 1) == 1) {
+            pnames.push(text(&t, &src, i - 1));
+        }
+        i += 1;
+    }
+    if pnames.len() != anames.len() {
+        return;
+    }
+    // Each `ensures C` up to the body's `{`.
+    while (i < t.len()) && (kind(&t, i) != 123) && (kind(&t, i) != 59) {
+        if is_word(&t, &src, i, "ensures") {
+            mut e := i + 1;
+            while (e < t.len()) && (kind(&t, e) != 123) && !is_word(&t, &src, e, "requires") && !is_word(&t, &src, e, "ensures") {
+                e += 1;
+            }
+            mut local := Fact[];
+            condition(&t, &src, &braces, i + 1, e, false, &mut local, at);
+            for q in local.len() {
+                mut xn := u8[];
+                mut xo: i64 = 0;
+                mut yn := u8[];
+                mut yo: i64 = 0;
+                if rename(&local[q].x, &pnames, &anames, &aoffs, res, &mut xn, &mut xo) && rename(&local[q].y, &pnames, &anames, &aoffs, res, &mut yn, &mut yo) {
+                    // (xn + xo) - (yn + yo) <= c.
+                    facts.push(Fact { x: xn, y: yn, c: add(add(local[q].c, 0 - xo), yo), from: at, whole_lo: 0, whole_hi: 0 });
+                }
+            }
+            i = e;
+            continue;
+        }
+        i += 1;
+    }
+    return;
+}
+// A callee's term in the caller: `result` is `res`, a parameter is its argument, `#len:p` the
+// argument's length when the argument is a plain local; anything else does not translate.
+fn rename<a, b, d, e, g>(name: &a [u8], params: &b u8[][], args: &d u8[][], offs: &a i64[], res: &e [u8], out: &g mut u8[], off: &a mut i64) -> bool {
+    off.* = 0;
+    if name.len() == 0 {
+        out.* = u8[];
+        return true;
+    }
+    if same(name, "result") {
+        out.* = res.copy();
+        return true;
+    }
+    mut base := name.copy();
+    mut length := false;
+    if (name.len() > 5) && (name[0] == 35) {
+        base = name[5..].copy();
+        length = true;
+    }
+    for p in params.len() {
+        if same(params[p], base) {
+            if (args[p].len() != 0) && (args[p][0] == 63) {
+                return false;
+            }
+            if length {
+                if (offs[p] != 0) || (args[p].len() == 0) || (args[p][0] == 35) {
+                    return false;
+                }
+                out.* = len_of(args[p]);
+                return true;
+            }
+            out.* = args[p].copy();
+            off.* = offs[p];
+            return true;
+        }
     }
     return false;
 }
@@ -985,7 +1171,7 @@ fn arm<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], o: u64, facts
     return;
 }
 // The facts that dominate token `at` in its function, each with where it starts to hold.
-fn gather<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, facts: &a mut Fact[], loops: &a mut u64[]) -> bool {
+fn gather<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, facts: &a mut Fact[], loops: &a mut u64[], contracts: bool) -> bool {
     mut pos := at;
     while true {
         o := enclosing(&t, pos);
@@ -1033,7 +1219,7 @@ fn gather<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, f
                     continue;
                 }
             }
-            if ((s == o + 1) || (kind(&t, s - 1) == 59) || (kind(&t, s - 1) == 125)) && binding(&t, &src, &braces, s, pos, &mut facts) {
+            if ((s == o + 1) || (kind(&t, s - 1) == 59) || (kind(&t, s - 1) == 125)) && binding(&t, &src, &braces, s, pos, &mut facts, contracts) {
                 s += 1;
                 continue;
             }
@@ -1118,6 +1304,16 @@ fn gather<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, f
             if func {
                 mut i := hs;
                 while i < o {
+                    if contracts && is_word(&t, &src, i, "requires") {
+                        // A precondition the caller is checked against (contracts in check mode).
+                        mut e := i + 1;
+                        while (e < o) && !is_word(&t, &src, e, "requires") && !is_word(&t, &src, e, "ensures") {
+                            e += 1;
+                        }
+                        condition(&t, &src, &braces, i + 1, e, false, &mut facts, o);
+                        i = e;
+                        continue;
+                    }
                     if is_word(&t, &src, i, "where") {
                         mut e := i + 1;
                         mut depth: i64 = 0;
@@ -1165,15 +1361,16 @@ fn settle<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, f
             if seq {
                 partner = twin(&facts, name);
             }
-            if writes_with(&t, &src, &braces, name, facts[f].from, at, seq, up, partner) {
+            grows := side == 1;
+            if writes_with(&t, &src, &braces, name, facts[f].from, at, seq, up, partner, grows) {
                 ok = false;
             }
-            if (facts[f].whole_hi != 0) && writes_with(&t, &src, &braces, name, facts[f].whole_lo, facts[f].whole_hi, seq, up, partner) {
+            if (facts[f].whole_hi != 0) && writes_with(&t, &src, &braces, name, facts[f].whole_lo, facts[f].whole_hi, seq, up, partner, grows) {
                 ok = false;
             }
             for l in loops.len() {
                 o := loops[l];
-                if (o > facts[f].from) && (o < at) && writes_with(&t, &src, &braces, name, o, braces[o], seq, up, partner) {
+                if (o > facts[f].from) && (o < at) && writes_with(&t, &src, &braces, name, o, braces[o], seq, up, partner, grows) {
                     ok = false;
                 }
             }
@@ -1284,14 +1481,14 @@ fn bound<a, b, d>(facts: &a Fact[], x: &b [u8], y: &d [u8]) -> i64 {
     }
     return dist[xi];
 }
-fn facts_at<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, extra: &a Fact[], want: &a u8[][]) -> Fact[] {
+fn facts_at<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, extra: &a Fact[], want: &a u8[][], contracts: bool) -> Fact[] {
     mut raw := Fact[];
     for i in extra.len() {
         raw.push(Fact { x: extra[i].x.copy(), y: extra[i].y.copy(), c: extra[i].c, from: at, whole_lo: 0, whole_hi: 0 });
     }
     mut loops := u64[];
     conjuncts(&t, &src, &braces, at, &mut raw);
-    gather(&t, &src, &braces, at, &mut raw, &mut loops);
+    gather(&t, &src, &braces, at, &mut raw, &mut loops, contracts);
     mut out := Fact[];
     settle(&t, &src, &braces, at, &raw, &loops, &mut out);
     // Module constants the facts or the goal name (`const N: u64 = 8;`, `static N: u64 = 8;`).
@@ -1446,7 +1643,7 @@ fn constant<a, b, d>(t: &a lexer::Token[], src: &b [u8], name: &d [u8]) -> i64 {
     return -1;
 }
 // `base[lo..hi]` at the `[` token `at`: the index is below the length of the local `base`.
-pub fn index_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, lo: u64, hi: u64) -> bool {
+pub fn index_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, lo: u64, hi: u64, contracts: bool) -> bool {
     if (at < 2) || (kind(&t, at - 1) != 1) || (kind(&t, at - 2) == 260) {
         return false;
     }
@@ -1464,7 +1661,7 @@ pub fn index_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: 
     if !form(&t, &src, &braces, lo, hi, &mut name, &mut off, &mut side, at) {
         // The interval reading: the index's largest value below the length's least value.
         none := u8[][];
-        facts := facts_at(&t, &src, &braces, at, &side, &none);
+        facts := facts_at(&t, &src, &braces, at, &side, &none, contracts);
         top := top(&t, &src, &braces, &facts, lo, hi);
         if (top < 0) || (top >= LIMIT) {
             return false;
@@ -1473,7 +1670,7 @@ pub fn index_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: 
     }
     mut want := u8[][];
     want.push(name.copy());
-    facts := facts_at(&t, &src, &braces, at, &side, &want);
+    facts := facts_at(&t, &src, &braces, at, &side, &want, contracts);
     goal := add(-1, 0 - off);
     if (goal > 0 - LIMIT) && (bound(&facts, name, len_of(base)) <= goal) {
         return true;
@@ -1525,13 +1722,13 @@ fn least_len<a, b>(facts: &a Fact[], len: &b [u8]) -> i64 {
     return best;
 }
 // `T::load(s, i)` / `store(s, i, ..)` of `lanes` elements: i + lanes <= s.len().
-pub fn lanes_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], seq: u64, idx: u64, lanes: u64) -> bool {
+pub fn lanes_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], seq: u64, idx: u64, lanes: u64, contracts: bool) -> bool {
     if (kind(&t, seq) != 1) || (kind(&t, idx) != 1) || (lanes == 0) {
         return false;
     }
     empty := Fact[];
     none := u8[][];
-    facts := facts_at(&t, &src, &braces, idx, &empty, &none);
+    facts := facts_at(&t, &src, &braces, idx, &empty, &none, contracts);
     if lanes > 1024 {
         return false;
     }
@@ -1620,13 +1817,13 @@ fn top<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], facts: &a Fac
 }
 // An unsigned `+`, `-` or `*` (op is its token kind) of [llo, lhi) and [rlo, rhi) at token `at`
 // cannot overflow.
-pub fn arith_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, op: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) -> bool {
+pub fn arith_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, op: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64, contracts: bool) -> bool {
     if (lhi <= llo) || (rhi <= rlo) {
         return false;
     }
     empty := Fact[];
     none := u8[][];
-    facts := facts_at(&t, &src, &braces, at, &empty, &none);
+    facts := facts_at(&t, &src, &braces, at, &empty, &none, contracts);
     if (op == 43) || (op == 42) {
         a := top(&t, &src, &braces, &facts, llo, lhi);
         b := top(&t, &src, &braces, &facts, rlo, rhi);
@@ -1672,7 +1869,7 @@ pub fn arith_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: 
             if an.len() != 0 {
                 mut want := u8[][];
                 want.push(an.copy());
-                lf := facts_at(&t, &src, &braces, at, &side, &want);
+                lf := facts_at(&t, &src, &braces, at, &side, &want, contracts);
                 least = add(0 - bound(&lf, "", an), ao);
             }
             return (tb >= 0) && (tb <= least);
@@ -1680,7 +1877,7 @@ pub fn arith_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: 
         mut want := u8[][];
         want.push(an.copy());
         want.push(bn.copy());
-        mut all := facts_at(&t, &src, &braces, at, &side, &want);
+        mut all := facts_at(&t, &src, &braces, at, &side, &want, contracts);
         // b + bo <= a + ao: bn - an <= ao - bo.
         goal := add(ao, 0 - bo);
         return (goal < LIMIT) && (goal > 0 - LIMIT) && (bound(&all, bn, an) <= goal);
@@ -1701,7 +1898,7 @@ pub fn untouched<a, b, d>(t: &a lexer::Token[], src: &b [u8], name: &d [u8], ope
 // A relation the caller's arguments must satisfy at the call at `at`: X <= Y + k (strict: X < Y + k)
 // where each side is the argument's tokens, or that argument's length (`len`), or a literal when the
 // span is empty.
-pub fn relation_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, xlo: u64, xhi: u64, xlen: bool, strict: bool, ylo: u64, yhi: u64, ylen: bool, k: i64) -> bool {
+pub fn relation_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, xlo: u64, xhi: u64, xlen: bool, strict: bool, ylo: u64, yhi: u64, ylen: bool, k: i64, contracts: bool) -> bool {
     mut side := Fact[];
     mut xn := u8[];
     mut xo: i64 = 0;
@@ -1726,14 +1923,14 @@ pub fn relation_ok<a, b>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], a
     mut want := u8[][];
     want.push(xn.copy());
     want.push(yn.copy());
-    facts := facts_at(&t, &src, &braces, at, &side, &want);
+    facts := facts_at(&t, &src, &braces, at, &side, &want, contracts);
     mut c := add(add(yo, k), 0 - xo);
     if strict { c = add(c, -1); }
     return (c < LIMIT) && (c > 0 - LIMIT) && (bound(&facts, xn, yn) <= c);
 }
 // The same relation over terms the caller already names: a local, `v.len`, a decimal literal or
 // "" for zero. `rel` is 0 for `<`, 1 for `<=` and 2 for `==`: x REL y + k at token `at`.
-pub fn terms_ok<a, b, d, e>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, x: &d [u8], rel: u64, y: &e [u8], k: i64, real: bool) -> bool {
+pub fn terms_ok<a, b, d, e>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[], at: u64, x: &d [u8], rel: u64, y: &e [u8], k: i64, real: bool, contracts: bool) -> bool {
     mut xn := u8[];
     mut xo: i64 = 0;
     mut yn := u8[];
@@ -1749,7 +1946,7 @@ pub fn terms_ok<a, b, d, e>(t: &a lexer::Token[], src: &b [u8], braces: &a u64[]
     mut want := u8[][];
     want.push(xn.copy());
     want.push(yn.copy());
-    facts := facts_at(&t, &src, &braces, at, &empty, &want);
+    facts := facts_at(&t, &src, &braces, at, &empty, &want, contracts);
     if rel == 4 {
         // x is finite: a dominating `x.is_finite()`.
         for f in facts.len() {

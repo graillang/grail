@@ -203,8 +203,11 @@ pub fn fact_header_slot<a>(facts: &a mut Facts, name: u8[], slot: u64, what: u64
 }
 // F1: argument 0 of the `ordinal`-th call to `callee` in `name` is a sequence header, same `what`
 // and `width` encoding as `fact_header_slot`.
-pub fn fact_header_arg<a>(facts: &a mut Facts, name: u8[], ordinal: u64, callee: u8[], what: u64, width: u64) {
-    facts.items.push(Fact { kind: FACT_CALL, fn: name, a: ordinal, b: 0, callee: callee, what: what, width: width });
+// `valid` is 1 when the front end's check-removal validator (compiler/validate.grl) confirmed, at the
+// source access this call implements, that its index is in bounds: the only accessor checks a range
+// fact may remove (docs/design/check-removal.md).
+pub fn fact_header_arg<a>(facts: &a mut Facts, name: u8[], ordinal: u64, callee: u8[], what: u64, width: u64, valid: u64) {
+    facts.items.push(Fact { kind: FACT_CALL, fn: name, a: ordinal, b: valid, callee: callee, what: what, width: width });
     return;
 }
 // Parameter `index` of the function whose body symbol is `name` is a shared reference (`&T`): the
@@ -2615,10 +2618,11 @@ fn accept_slots<a, b, c, d>(l: &a mut L, instrs: &b u8[][], facts: &c Facts, fna
 // A header fact on a call: `what` 0 when the call has none.
 struct HFact {
     what: u64,
-    width: u64
+    width: u64,
+    valid: u64
 }
 fn no_hfact() -> HFact {
-    return HFact { what: 0, width: 0 };
+    return HFact { what: 0, width: 0, valid: 0 };
 }
 // The registers the word machine passes arguments in, in parameter order.
 fn arg_reg(i: u64) -> u8[] {
@@ -3039,7 +3043,7 @@ fn call_header_at(l: &L, facts: &Facts, callee: &[u8], ordinal: u64) -> HFact {
         return no_hfact();
     }
     f := &facts.items[hit - 1];
-    return HFact { what: f.what, width: f.width };
+    return HFact { what: f.what, width: f.width, valid: f.b };
 }
 // The `ordinal`-th call to `callee` in the function being lowered, counting the calls this lifter
 // has already seen in emission order (the key an F1 call fact carries).
@@ -4920,10 +4924,11 @@ fn lower_call<a, b, c>(l: &a mut L, target: &b [u8], facts: &c Facts) {
     // A range fact proves the index this accessor is handed is below the sequence's length, so the
     // compare and its cold exit cannot fire: the accessor's body is emitted here with the check
     // removed (docs/design/typed-ir.md).
+    // The validator must also have confirmed the source access: a range fact alone removes nothing.
     if l.proof.len() > l.rline {
         if l.proof[l.rline] == 3 {
             which := rg_accessor(target);
-            if which != 0 {
+            if (which != 0) && (call_header_at(&l, &facts, target, ord).valid != 0) {
                 unchecked_access(&mut l, which);
                 return;
             }

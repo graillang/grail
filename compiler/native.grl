@@ -14949,7 +14949,7 @@ fn pv_proved<a, b>(c: &a mut C, pred: Pred, names: &a u8[][], terms: &a u8[][], 
         if ok {
             c.vd_at = pos;
             real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
-            vok := (vbad == 0) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, pos, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real);
+            vok := (vbad == 0) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, pos, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
             ok = vd_count(&mut c, 4, vok);
         }
         if !ok {
@@ -15041,7 +15041,7 @@ fn pv_arith_spans<a>(c: &a mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64
         // The facts must hold where the operation starts, before its own operands (a compound
         // assignment's target is one) are written.
         c.vd_at = llo;
-        vok := validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi);
+        vok := validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0);
         c.pv_arith_ok = vd_count(&mut c, 2, vok).u64();
     }
     return;
@@ -15257,7 +15257,7 @@ fn pv_call_proved<a>(c: &a mut C, f: u64, count: u64, spans: &a u64[], at: u64, 
                 if ok {
                     c.vd_at = at;
                     real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
-                    vok := (vbad == 0) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, at, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real);
+                    vok := (vbad == 0) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, at, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
                     ok = vd_count(&mut c, 4, vok);
                 }
             }
@@ -24026,7 +24026,7 @@ fn header_width<a>(c: &a mut C, ty: u64) -> u64 {
 }
 // F1: argument 0 of the call just emitted is the header of `seq`, whose element type the word
 // stream loses. The lifter types the accessor's parameter with it and reads `data`/`len` once.
-fn fact_seq_arg<a>(c: &a mut C, callee: &[u8], seq: u64, seqty: u64) {
+fn fact_seq_arg<a>(c: &a mut C, callee: &[u8], seq: u64, seqty: u64, valid: u64) {
     if !wants_facts(&c) {
         return;
     }
@@ -24037,8 +24037,18 @@ fn fact_seq_arg<a>(c: &a mut C, callee: &[u8], seq: u64, seqty: u64) {
     name := copy_bytes(c.facts_fn);
     cn := copy_bytes(callee);
     wd := header_width(&mut c, seqty);
-    llvm::fact_header_arg(&mut c.facts, name, c.f1_ord, cn, hw, wd);
+    llvm::fact_header_arg(&mut c.facts, name, c.f1_ord, cn, hw, wd, valid);
     return;
+}
+// Whether the check-removal validator confirms the index of `seq[lo..hi]` at `bracket`, for the
+// LLVM lifter's range facts (only with `--range-facts`; 0 otherwise, which removes nothing).
+fn vd_site<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64) -> u64 {
+    if (c.range_facts == 0) || (c.raw != 0) || (bracket == 0) {
+        return 0;
+    }
+    c.vd_at = bracket;
+    vok := validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi, c.contracts_mode == 0);
+    return vd_count(&mut c, 6, vok).u64();
 }
 // Whether this compile records type facts: always, outside an `unsafe module` and validation. The
 // LLVM lifter reads them, the typed IR does for `--emit-ir`, and the native optimiser keeps a
@@ -60104,7 +60114,7 @@ fn simd_elements<a>(c: &a mut C, ty: u64, write: bool) -> u64 {
     mut proved := pv_simd_range(&mut c, start, idx, lanes);
     if proved {
         c.vd_at = idx;
-        vok := validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes);
+        vok := validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes, c.contracts_mode == 0);
         proved = vd_count(&mut c, 1, vok);
     }
     // Fixed arrays carry their length in the type, even for a field of a
@@ -60172,10 +60182,18 @@ fn simd_elements<a>(c: &a mut C, ty: u64, write: bool) -> u64 {
         }
         if !proved {
             apply(&mut c, checked.bytes(), two(src.t, last));
-            fact_seq_arg(&mut c, checked.bytes(), src.t, st);
+            // The last lane's check: removable by a range fact only where the validator confirms
+            // all lanes at the source access.
+            mut site := 0;
+            if (c.range_facts != 0) && (c.raw == 0) {
+                c.vd_at = idx;
+                vok := validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes, c.contracts_mode == 0);
+                site = vd_count(&mut c, 6, vok).u64();
+            }
+            fact_seq_arg(&mut c, checked.bytes(), src.t, st, site);
         }
         at := apply(&mut c, unchecked.bytes(), two(src.t, index));
-        fact_seq_arg(&mut c, unchecked.bytes(), src.t, st);
+        fact_seq_arg(&mut c, unchecked.bytes(), src.t, st, 0);
         return at;
     }
     fail(&mut c, "a SIMD load or store reads a slice (`&[T]`) or an array reference (`&[N]T`); for a vector `v` write `&v[..]`");
@@ -63215,7 +63233,7 @@ fn collection_method<a>(c: &a mut C, value: Val) -> Val {
     if same(name, "len") {
         expect(&mut c, ")");
         slot := apply(&mut c, "rt_len", one(xt));
-        fact_seq_arg(&mut c, "rt_len", xt, xty);
+        fact_seq_arg(&mut c, "rt_len", xt, xty, 0);
         release_temporary(&mut c, input);
         return val(slot, 0);
     }
@@ -67823,7 +67841,7 @@ fn vd_report<a>(c: &a mut C) {
 }
 fn vd_index<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64) -> bool {
     c.vd_at = bracket;
-    vok := validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi);
+    vok := validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi, c.contracts_mode == 0);
     return vd_count(&mut c, 0, vok);
 }
 fn pv_index_ok<a>(c: &a mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
@@ -68243,13 +68261,15 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
                     bf = "rt_atbu";
                 }
                 result := apply(&mut c, bf.bytes(), two(xt, index));
-                fact_seq_arg(&mut c, bf.bytes(), xt, xty);
+                site := vd_site(&mut c, bracket, bstart, bend);
+                fact_seq_arg(&mut c, bf.bytes(), xt, xty, site);
                 release_temporary(&mut c, input);
                 return val(result, elem);
             }
             ty := reference_type(&mut c, elem, access == 2);
             slot := apply(&mut c, "rt_slotb", two(xt, index));
-            fact_seq_arg(&mut c, "rt_slotb", xt, xty);
+            site := vd_site(&mut c, bracket, bstart, bend);
+            fact_seq_arg(&mut c, "rt_slotb", xt, xty, site);
             mut root := place_of(&mut c, xt);
             if (vk == 27) && (c.raw == 0) {
                 borrowed := slice_source(&mut c, xt);
@@ -68278,7 +68298,8 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
         if (code != 0) && (access == 0) {
             // A narrow element read: a 32-bit load, decoded to the word Grail holds.
             at := apply(&mut c, f.bytes(), two(xt, index));
-            fact_seq_arg(&mut c, f.bytes(), xt, xty);
+            site := vd_site(&mut c, bracket, bstart, bend);
+            fact_seq_arg(&mut c, f.bytes(), xt, xty, site);
             get(&mut c, at, "%rax");
             o(&mut c, "movl (%rax),%eax\n");
             unit := save(&mut c);
@@ -68294,7 +68315,8 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
             slot = flat_element(&mut c, xt, index, width, proved);
         } else {
             at := apply(&mut c, f.bytes(), two(xt, index));
-            fact_seq_arg(&mut c, f.bytes(), xt, xty);
+            site := vd_site(&mut c, bracket, bstart, bend);
+            fact_seq_arg(&mut c, f.bytes(), xt, xty, site);
             slot = word_reference(&mut c, at, elem);
         }
         if code != 0 {
@@ -68372,7 +68394,8 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
         elem := int_type(&mut c, 8, 0);
         ty := reference_type(&mut c, elem, access == 2);
         slot := apply(&mut c, "rt_slotb", two(x.t, bound.t));
-        fact_seq_arg(&mut c, "rt_slotb", x.t, x.ty);
+        site := vd_site(&mut c, bracket, bstart, c.pos - 1);
+        fact_seq_arg(&mut c, "rt_slotb", x.t, x.ty, site);
         mut root := place_of(&mut c, x.t);
         if (k == 5) && (c.raw == 0) {
             borrowed := slice_source(&mut c, x.t);
@@ -68406,7 +68429,8 @@ fn index_view_inner<a>(c: &a mut C, value: Val, access: u64) -> Val {
             f = "rt_atbu";
         }
         result := apply(&mut c, f.bytes(), two(x.t, bound.t));
-        fact_seq_arg(&mut c, f.bytes(), x.t, x.ty);
+        site := vd_site(&mut c, bracket, bstart, bend);
+        fact_seq_arg(&mut c, f.bytes(), x.t, x.ty, site);
         release_temporary(&mut c, input);
         c.byte_end = c.pos;
         mut rty := 0;

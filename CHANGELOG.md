@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Release check removal:** the LLVM lifter's range facts (`--range-facts`) remove an accessor check only where the check-removal validator also confirms the source access.
+
 - **Float bit names, final:** a float reads its pattern with `to_bits()` (exact) or `canonical_bits()` (every NaN alike); `bits()` is for integers and chars, and `exact_bits()` is gone. `to_bits` is now the compiler's own method, so it also works without the standard library prelude.
 
 - **Formatting:** a `match` assigned to an existing binding (`acc = match acc { ... };`) keeps one arm per line when the source broke the line after its `{`.

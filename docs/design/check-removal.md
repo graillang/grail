@@ -1,9 +1,9 @@
 # Check removal: an independent validator for every removed check
 
-Status: **implemented** for the native front end (2026-12-13): bounds checks on indexing, SIMD
-lane ranges, overflow checks on `+`, `-` and `*`, `for x in v` element reads, and refinement
-obligations at calls, assignments and returns. Not yet: the LLVM lifter's range facts
-(`--range-facts`, see below).
+Status: **implemented** (2026-12-13) for every check the compiler removes: bounds checks on
+indexing, SIMD lane ranges, overflow checks on `+`, `-` and `*`, `for x in v` element reads,
+refinement obligations at calls, assignments and returns, and the accessor checks the LLVM
+lifter's range facts remove in release builds.
 
 The [foundations plan](foundations-plan.md) asks for "untrusted optimizer facts": an optimisation
 that removes a check hands its reasoning to a small validator that recomputes it for the exact
@@ -26,14 +26,16 @@ validator then rereads the token stream around that exact access:
   boundaries.
 - **Definitions.** It reads bindings (`n := v.len()`, `m: u64 = 8`), literal vectors and `T[v; N]`
   lengths, `v.copy()`, clamps (`if b.len() < n { n = b.len(); }`), push loops (`for i in N {
-  v.push(..) }` after `mut v := T[];`), `a - e <= a`, module constants and refined record fields.
+  v.push(..) }` after `mut v := T[];`), `a - e <= a`, literal arithmetic, module constants and
+  refined record fields. With contracts checked (the default), it also reads a function's
+  `requires` and, for `x := f(..)` with `f` in the same file, `f`'s `ensures` about `result`.
 - **No intervening change.** Between where a fact starts to hold and the access, the names it
   relates must not be written or lent. That rules out assignments and compound assignments, `&mut`,
   new bindings (patterns, `for` variables, closure parameters), method calls other than `len()`
   and `copy()`, and passing a sequence as a bare argument. A loop between the two, or the loop a
   `for` bound comes from, is scanned as a whole: its next iteration runs the code after the access
-  too. Clamping writes keep upper bounds, and a swap of two sequences known to be the same length
-  keeps both lengths.
+  too. Clamping writes keep upper bounds, `push` keeps lower bounds on a length, and a swap of two
+  sequences known to be the same length keeps both lengths.
 - **Arithmetic.** It runs its own difference-bound closure (shortest paths over `x - y <= c`, every
   term at least 0, every length at most 2^57) and an interval reading for `+`, `-`, `*`, `/`, `%`
   and `&` with literals. Arithmetic is checked in every build, so a subtraction that ran did not
@@ -96,13 +98,15 @@ shared, loaded host:
   with loop invariants. Bench and corpus programs keep about 4% (1,706 of 1,775 in
   `check-removal-test`).
 
-## Not yet validated
+## The LLVM lifter's range facts
 
-The LLVM backend's `--range-facts` lifter (`compiler/llvm.grl`, release builds) derives its own
-facts from the native assembly stream and removes accessor checks with them. That analysis works
-on registers and frame slots rather than source tokens. A validator for it has to be a stream-level
-translation validator like the witness study's template, so it is the next stage. Until then those
-removals are as trusted as before, and `--verify-facts` re-emits them.
+The `--range-facts` lifter (`compiler/llvm.grl`, release builds) derives its own interval facts from
+the native instruction stream. It used to remove an accessor's bounds check whenever its fact
+proved the index. Now each accessor call carries the validator's verdict for the source access it
+implements, in the same per-call header fact the lifter already reads (`fact_header_arg`, keyed by
+the call's ordinal among calls to that accessor). The check goes only when both the lifter's fact
+and the validator agree, so a wrong range fact alone removes nothing. `--verify-facts` re-emits
+the check as before. `tools/test-facts.mjs` covers the lifter's fixtures under both verdicts.
 
 ## Interface for new facts
 
