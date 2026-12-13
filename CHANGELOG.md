@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Incremental checks:** Body replay now checks the same declaration contracts as ordinary function reuse, including move and error types, defaults, named parameters and unsafe callees. [Cache keys](docs/design/incremental-compilation.md#below-the-module-the-function-level-cache).
+
 - `thread::Local` keys are private. `Local::with` requires an exclusive context from `thread::with_current_mut`; nested acquisition returns `None` (E6128 for shared contexts).
 
 - `thread::scope` now keeps its join ledger and `ScopedThread` records private (E6127).

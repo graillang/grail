@@ -98,6 +98,14 @@ be redone, and after an edit to one body every other body of the module is a hit
 A run that is a full module-level hit never reaches this layer: the compiler does not run at all.
 A run that misses replays the unchanged functions and compiles the rest.
 
+The shortcut that skips parsing a saved declaration requires the entire declaration surface.
+It shares its encoder with the ordinary body key: both use the interface records even for private
+functions and types. The ordinary key can narrow free-function candidates to names in the body
+and signature when no default, predicate or renamed import can introduce a hidden reference.
+Types, methods, implementations, foreign contracts and module bindings stay common to every key.
+If a signature cannot be spelled, the run cannot replay units. `gate/accept.py S04` checks edits
+and undo against whole, fresh modular and both warm modes, comparing the primary diagnostic and span.
+
 ### A unit is a value, produced and applied
 
 A `fncache::Unit` is everything one function's compilation hands the run:

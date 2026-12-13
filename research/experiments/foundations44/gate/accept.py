@@ -320,7 +320,18 @@ def S04(c):
     f = fixture("checker")
     required = f.PLAIN.replace("id:1", "")
     alloc = "fn allocates()->u64[] {return u64[1];} fn main(){}"
+    nested = "struct Token { id:u64 } struct Outer { t:Token } " + (
+        "fn main(){t:=Outer{t:Token{id:1}}; a:=t; b:=t;}"
+    )
+    params = "fn f(x:u64=1)->u64 {x} fn main(){f();}"
+    named = "fn f(x:u64)->u64 {x} fn main(){f(x:1);}"
     for label, before, after, msg in [
+        ("transitive", nested, "@move " + nested, f.MOVED),
+        (
+            "parameter-default", params, params.replace("=1", ""),
+            "call to `f` leaves `x` without an argument, and it has no default",
+        ),
+        ("parameter-name", named, named.replace("x", "z", 2), "no parameter named `x` in `f`"),
         ("move", f.PLAIN, f.MOVE, f.MOVED),
         ("unsafe", f.IDENTITY + f.DIRECT, "unsafe " + f.IDENTITY + f.DIRECT, f.UNSAFE),
         ("error", f.PLAIN, f.PLAIN.replace("struct", "error"), f.MOVED),
