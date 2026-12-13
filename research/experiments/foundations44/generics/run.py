@@ -84,7 +84,8 @@ def inventory(tmp):
         status = 'prints 1 8' if (code, got.split()) == (0, ['1', '8']) else f'exit {code}'
         print(f'  G1 id(W^{depth}<Small>), id(W^{depth}<Big>): {symbols(d / "r", "f_main_id$")} '
               f'instance(s), {status} (correct: 2, prints 1 8)')
-        expect((status == 'prints 1 8') == (depth == 16), f'G1 layout at depth {depth}: {status}')
+        # Depth 17 shares one instance between Small and Big and crashes (SIGSEGV).
+        expect(status == ('prints 1 8' if depth == 16 else 'exit -11'), f'G1 layout at depth {depth}: {status}')
     d, rc, out, _ = grail(tmp, POLY)
     got = ' '.join(execute(d)[1].split()) if rc == 0 else 'rejected'
     print(f'  G2 polymorphic recursion rec(7, 5), rec(7, 30): accepted, prints {got} (correct: 5 30)')

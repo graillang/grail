@@ -41,7 +41,10 @@ OTHER = {  # name: (program, expected error or None for accepted)
     'D1-alias': ('use bump;\nfn main() { b := bump::Bump::new(16); s := b.alloc_slice(1, 1); mut t := bump::BumpSlice { owner: &b, first: s.first, count: 1 }; '
                  'a := s.get(0); t.get_mut(0).* = 2; println(a.*); }', None),
     'D2-stale-mark': ('use bump;\nfn main() { mut b := bump::Bump::new(32); b.alloc(0); m := b.mark(); b.reset(); '
-                      's := b.alloc_slice(2, "x".text()); b.rewind(m); b.alloc(5); }', None)}
+                      's := b.alloc_slice(2, "x".text()); b.rewind(m); b.alloc(5); }', None),
+    # Same defect with a fabricated offset instead of a stale mark.
+    'D2-fabricated': ('use bump;\nfn main() { mut b := bump::Bump::new(32); b.alloc(0); b.reset(); '
+                      's := b.alloc_slice(2, "x".text()); b.rewind(8); b.alloc(5); }', None)}
 
 
 def check(item):
