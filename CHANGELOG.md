@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Vector sort:** `sort` on an `order::Ord` vector uses `sort_by`'s index merge instead of a recursive merge that allocated at every level: 2.5× fewer instructions in development builds and a quarter fewer with `--release` on 200,000 integers. The order is the same (stable).
+
 - **Formatting:** block-bodied closures inside record literals keep their lines, `impl<T> [T]` keeps its space, and long signatures break at their parameters rather than inside a callable bound.
 
 - **Edit receipts run tests:** `grail edit ... --test T.grl` runs each named test on the edited copy, reusing a pass for an unchanged program, and lists each test's evidence. A failing test blocks the edit even if the contract is unchanged. `grail test` accepts `--module-root DIR` for tests of programs that are not projects.
