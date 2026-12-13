@@ -531,6 +531,14 @@ trailer   tag 2: source digest, then 32 raw bytes of fast_hash over every byte b
 | 16 | `impl` | the contract, the type, the implementation's parameters, associated types and methods |
 | 17 | `env` | a closure environment's captured fields |
 
+Format 18 stores a required safety byte after `@strict` on every function, including methods
+and generic templates. Only 0 (safe) and 1 (`unsafe fn`) are valid. The byte is independent of
+module privilege. A re-export (tag 24) binds a name to its target module and declaration name;
+lookup follows that chain to the original declaration rather than creating a local signature.
+The caller must discharge the original safety obligation even through a renamed import (E6110).
+`grail iface dump` shows `unsafe fn`, and source verification checks that bit. Regenerate older
+interfaces; format 17 cannot distinguish unsafe functions from safe ones.
+
 A function's **parameter names and defaults** are one sparse field after its `where` rows:
 `count, { index, name, default }*`, one row per parameter that has either, so a parameter list with
 neither costs one byte. A name is what a named argument at a call site fills in, and what a proof

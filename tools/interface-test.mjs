@@ -240,7 +240,7 @@ function fnLayout(bytes, name) {
     const p = payload(bytes, record);
     if (p.str().toString() !== name) continue;
     const at = effectsAt(bytes, p.at);
-    return { record, noAlloc: at.noAlloc, noPanic: at.noPanic, body: at.noPanic + 3 }; // no_block, deterministic, then the body
+    return { record, safety: at.safety, noAlloc: at.noAlloc, noPanic: at.noPanic, body: at.noPanic + 3 }; // no_block, deterministic, then the body
   }
   assert.fail(`no function record named ${name}`);
 }
@@ -252,7 +252,8 @@ function effectsAt(bytes, from) {
   at = skipVar(bytes, at); // lifetimes
   at = skipVar(bytes, at); // extern kind
   at = skipStr(bytes, at); // extern symbol
-  at += 1; // @strict
+  const safety = at + 1;
+  at += 2; // @strict and unsafe fn
   const [params, afterParams] = readVar(bytes, at);
   at = afterParams;
   for (let i = 0; i < params; i += 1) at = skipType(bytes, at);
@@ -290,7 +291,7 @@ function effectsAt(bytes, from) {
     at = skipStr(bytes, at);
   }
   at = skipStr(bytes, at); // ensures
-  return { noAlloc: at, noPanic: at + 1 };
+  return { safety, noAlloc: at, noPanic: at + 1 };
 }
 
 // (0) Every digest an interface records is the real SHA-256 of what it covers, checked with the
@@ -584,6 +585,8 @@ function proveTampering() {
 
 pub handle Stream: transferable;
 
+pub unsafe fn sensitive() -> u64 { 1 }
+
 pub extern "C" lib "c" fn fopen(path: CStr, mode: CStr) -> Stream;
 
 pub struct Point {
@@ -655,24 +658,38 @@ pub fn twice(x: u64) -> u64 {
   // ... and the dump shows the tampered declaration, so the reader really did install it.
   assert.match(dump(util), /type util::Stream handle params=0 lifetimes=0 transfer=0 share=0/, 'the dump must show what the reader read');
 
+  const safety = fnLayout(original, 'sensitive').safety;
+  assert.equal(original[safety], 1);
+  const forged = Buffer.from(original);
+  forged[safety] = 0;
+  repin(seal(forged));
+  const changed = compile(files, join(directory, 'safety'), ['--interface', ifaces, '--verify-interface']);
+  assert.equal(changed.status, 1, 'dropping an unsafe obligation must fail verification');
+  assert.match(changed.output, /unsafe fn util::sensitive/);
+  forged[safety] = 2;
+  repin(seal(forged));
+  const invalid = compile(files, join(directory, 'invalid'), ['--interface', ifaces]);
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.output, /invalid function safety obligation/);
+
   // (c4) an old version is refused by number, before anything else is read.
   const old = Buffer.from(original);
-  old[4] = 3;
+  old[4] = 17;
   repin(old);
   const version = compile(files, join(directory, 'version'), ['--interface', ifaces]);
   assert.equal(version.status, 1, 'an interface written by another compiler must be refused');
-  assert.match(version.output, /was written in interface format 3/, `the version refusal must name the version it found: ${version.output}`);
-  assert.match(version.output, /this compiler reads format 17/, 'the version refusal must name the version this compiler reads');
+  assert.match(version.output, /was written in interface format 17/, `the version refusal must name the version it found: ${version.output}`);
+  assert.match(version.output, /this compiler reads format 18/, 'the version refusal must name the version this compiler reads');
 
   // ... and a file from a *newer* compiler is refused by name as well: a version this compiler
   // does not know is never half-read.
   const future = Buffer.from(original);
-  future[4] = 18;
+  future[4] = 19;
   repin(future);
   const ahead = compile(files, join(directory, 'future'), ['--interface', ifaces]);
   assert.equal(ahead.status, 1, 'an interface written by a newer compiler must be refused');
-  assert.match(ahead.output, /was written in interface format 18 by a newer compiler/, `the future-version refusal must name the version it found: ${ahead.output}`);
-  assert.match(ahead.output, /this one reads format 17/, 'the future-version refusal must name the version this compiler reads');
+  assert.match(ahead.output, /was written in interface format 19 by a newer compiler/, `the future-version refusal must name the version it found: ${ahead.output}`);
+  assert.match(ahead.output, /this one reads format 18/, 'the future-version refusal must name the version this compiler reads');
 
   // ... a truncated file is refused as truncated.
   repin(Buffer.from(original.subarray(0, Math.floor(original.length * 0.6))));
@@ -1048,7 +1065,7 @@ function proveGenericBodies() {
   const ifaces = emit(all, directory);
   const generic = join(ifaces, 'generic.iface');
   const text = dump(generic);
-  assert.match(text, /^grail-interface 17$/m, 'generics: the interface does not carry the current format version');
+  assert.match(text, /^grail-interface 18$/m, 'generics: the interface does not carry the current format version');
   assert.match(text, /^fn generic::twice <1> /m, 'generics: generic.iface does not declare the template');
   assert.match(text, /^\s*body$/m, 'generics: generic.iface carries no body section');
   // The body is the template's own source text, one `|` row per line, readable in a diff.
