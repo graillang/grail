@@ -115,12 +115,15 @@ A `fncache::Unit` is everything one function's compilation hands the run:
 | `key` | the record below; compared, not trusted by name |
 | `text` | the function's emitted assembly, from its `.globl`/`.type` to its last line |
 | `facts` | the typed-IR facts its emission recorded, which the optimiser reads |
-| `regs` | its *registrations*: every drop helper it names and every specialisation it asks for |
+| `regs` | its *registrations*: every drop helper and error descriptor it names and every specialisation it asks for |
 
 The two halves are separate functions with that value between them. **Produce** is `func` compiling
 the body and `fn_unit_of` taking what it left as a `Unit`. **Apply** is `fn_apply`: the function
 takes its ordinal in the part, `.gbase LINE` is written, then the text, the facts, and the
-registrations made again through the calls a fresh emission makes (`drop_ref_name`, `specialize`).
+registrations made again through the calls a fresh emission makes. For a boxed error, every body
+records the declaring module and error name, even if another body already requested that descriptor.
+Replay resolves it again before deduplicating requests and emitting descriptors and their drop glue.
+`bun tools/cache-link-test.mjs` checks both orders of two builds that share only a store.
 A cache hit is a load and an apply. A miss that turns out to be a unit is produced, filed, taken
 back out of the run (output, fact table, drop requests, ordinal) and applied - so a body compiled
 in this run and a body replayed from the store reach the run by one route, and nothing reaches the

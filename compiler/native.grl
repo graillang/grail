@@ -19942,6 +19942,13 @@ fn err_desc_symbol<a>(c: &a C, d: u64) -> u8[] {
     return out;
 }
 fn register_error_desc<a>(c: &a mut C, d: u64) {
+    // Record every consumer, not just the first one in this emission. An earlier consumer
+    // can be edited away while this body is replayed (or compiled in another worker).
+    if c.fn_rec != 0 {
+        c.fn_regs.push(8);
+        iface_ws(&mut c.fn_regs, c.decls[d].module);
+        iface_ws(&mut c.fn_regs, c.decls[d].name);
+    }
     for i in c.err_descs.len() {
         if c.err_descs[i] == d {
             return;
@@ -24314,6 +24321,7 @@ struct FnClosure {
 }
 // One registration, read back: `kind` 1 names the drop helper of `types[0]`, 2 asks for `template`
 // at `types`, 3 is an effect record, 4/5 are adapters, 6 is a closure descriptor, 7 is a DebugFunc.
+// Kind 8 requests an error descriptor; `template` holds its resolved declaration index.
 struct FnReg {
     kind: u64,
     template: u64,
@@ -24458,6 +24466,15 @@ fn fn_regs_decode<a, b, d>(c: &a mut C, data: &b [u8], ok: &d mut u64) -> FnReg[
         if kind == 1 {
             ty := fn_reg_type(&mut p, &mut c);
             out.push(FnReg { kind: 1, template: 0, types: u64[ty], data: u8[], closures: FnClosure[], debug: DebugFunc[] });
+        } else if kind == 8 {
+            m := iface_rs(&mut p);
+            n := iface_rs(&mut p);
+            found := find_decl_internal(&mut c, m, n);
+            if (found == 0) || (c.decls[found - 1].is_error == 0) {
+                ok.* = 0;
+                return out;
+            }
+            out.push(FnReg { kind: kind, template: found - 1, types: u64[], data: u8[], closures: FnClosure[], debug: DebugFunc[] });
         } else if kind == 2 {
             tmod := iface_rs(&mut p);
             tname := iface_rs(&mut p);
@@ -24749,6 +24766,8 @@ fn fn_apply<a, b, d>(c: &a mut C, u: &b fncache::Unit, regs: &d FnReg[], line: u
             // implementation's specialisation, and that request has to come at this point.
             c.drop_refs.push(types[0]);
             drop_symbol_known(&mut c, types[0]);
+        } else if kind == 8 {
+            register_error_desc(&mut c, template);
         } else if kind == 3 {
             fx_unit_replay(&mut c, regs[i].data, text_at, at, claim_alloc, claim_panic, claim_block);
         } else if kind == 4 {
