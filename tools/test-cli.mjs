@@ -74,6 +74,17 @@ run(['fmt', messy]);
 assert.equal(readFileSync(messy, 'utf8'), readFileSync(join(root, 'tests/fmt/messy.expected.grl'), 'utf8'), 'golden formatting');
 assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
 
+// A reference written against the `!` of an error type (and after a prefix `!`) stays a prefix: the
+// formatter once wrote `u64!&[u8]` as `u64!& [u8]` and `Error!&a str` as `Error!& a str`.
+{
+  const bang = join(work, 'bang.grl');
+  const text = 'fn f(v: &[u8]) -> u64!&[u8] {\n    return v;\n}\nfn g<a>(s: &a str) -> Error!&a str {\n    return s;\n}\nfn h(x: u64) -> bool {\n    return !&x == 0;\n}\nfn k(a: u64, b: u64) -> u64 {\n    return a & b;\n}\n';
+  writeFileSync(bang, text);
+  run(['fmt', bang]);
+  assert.equal(readFileSync(bang, 'utf8'), text, 'grail fmt keeps `!&` written together');
+  checks++;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Formatting:** a reference written against the `!` of an error type (`u64!&[u8]`, `Error!&a str`) or after a prefix `!` is no longer split by `grail fmt`.
+
 - **Places:** An index followed by a field or another index reads through the element: `data[b].gets[j]` loads one `u64` instead of copying the whole record first (4 KiB tiles: 81 → 2 ns per read with `--release`, 416 → 6 natively). The element stays borrowed until the final value is read; a Copy leaf is copied there and the loan ends, so a later argument may mutate the vector (`f(&mut g, g.rows[0].ty)` now compiles). **Breaking:** an index or slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`, also for arrays, assignment targets and `ops::Index`); bind the index first. A part of an element that moves, such as an array over four words, needs `.copy()` instead of an implicit copy of the whole element. [Book](book/chapters/records-and-vectors.md).
 
 - **ip:** `Ipv6::format` prints zones of 1000 and above in full (it printed `fe80::1%<34` for `%1234` and stopped the program from `%20800`), and writes the dotted IPv4-mapped form only for `::ffff:0:0/96`: `::1:ffff:102:304` no longer prints as `::ffff:1.2.3.4`.
@@ -45,7 +47,6 @@
 - **Build cache:** An editor that saves by writing a temporary file and renaming it changes the directory timestamp. The module set is now resolved again only when a directory's list of names or a file's `module`/`use` lines change. A body edit saved this way no longer starts the compiler just to resolve modules.
 
 - **Definition nodes:** `grail check FILE --trace-reads OUT` writes a position-independent key for every declaration. Each key covers its tokens, positive and absent name lookups, applicable `impl` sets and recursive groups. The keys are not used for reuse yet; `tools/node-veto-test.mjs` checks them against compiler output. [Definition nodes](docs/design/edit-receipts.md#definition-nodes).
-
 
 - **span, sched:** `span::Span`'s fields are private, so `span_of` is the only way to make one. `sched::Config` fields declare their defaults: `sched::Config { workers: 2, .. }`.
 
