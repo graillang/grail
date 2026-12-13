@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Faster development builds:** the native backend keeps short-lived temporaries in free scratch registers instead of frame slots and addresses a field from its base register (`movq %rax,8(%rbx)`) instead of through a parked address. A SipHash round written as a `&mut self` method runs 38% fewer instructions. [Numbers](docs/design/performance-1.0.md).
+
 - **Release builds:** a release unit's LLVM parts keep their ThinLTO summaries again after their source positions are restored, so the link imports and inlines across parts (`bench/` strings, bintrees and nbody run 20–27% fewer instructions, json 13.5%). Moving code still recompiles no part.
 
 - **Address to pointer:** `addr.ptr<T>()` and `addr.mut_ptr<T>()` are gone; `from_exposed<T>(addr)` is the one way from an integer to a pointer (a `*T` where one is expected), pairing with `p.expose()`. The standard library and the compiler use it.

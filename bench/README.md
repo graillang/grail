@@ -35,6 +35,20 @@ jq -nr 'reduce inputs as $r ([0,0,0,0]; .[0]+=1 |
   .[3]=([.[3],$r.ms]|max)) | join(" ")' < target/watch.jsonl
 ```
 
+## Micro-benchmarks
+
+`micro/` holds the small programs behind [docs/design/performance-1.0.md](../docs/design/performance-1.0.md):
+each scales its work by the argument count (so nothing is evaluated at compile time) and prints a
+checksum that a change must not move. Build one in either profile and count instructions:
+
+```sh
+grail build [--release] bench/micro/sip_method.grl -o /tmp/sip
+valgrind --tool=callgrind --callgrind-out-file=/dev/null /tmp/sip
+```
+
+Each `X` with a control has it beside it: `checked_parse`/`checked_guard`, `sip_method`/`sip_inline`
+and `adapter_chain`/`adapter_fold`/`adapter_loop`.
+
 # Benchmarks
 
 Each `NAME.grl` has a C twin `NAME.c` that prints the same numbers. `bun tools/bench.mjs [NAME...]`

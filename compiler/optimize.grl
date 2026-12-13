@@ -11,8 +11,10 @@ use llvm;
 // benefits. Per function it (1) forwards frame-slot values already held in a register or known
 // constant within a basic block, (2) deletes stores to slots that are never read and register
 // definitions that are never used, (3) promotes the hottest non-escaping slots into callee-saved
-// registers (weighted by loop depth), and (4) fuses set/test/branch sequences and turns division
-// by a power-of-two constant into shift/mask. Unrecognized functions are copied unchanged.
+// registers (weighted by loop depth), (4) fuses set/test/branch sequences and turns division
+// by a power-of-two constant into shift/mask, and (5) late, keeps a slot written once and read once
+// nearby in a free caller-saved register (scratch_temps) and addresses memory from the register an
+// address was computed from (fold_bases). Unrecognized functions are copied unchanged.
 //
 // What a body *is* lives in `compiler/ir.grl`: the instruction record, the parser, the operand
 // algebra and the typed-IR layer. This module is the passes and the printer that run over it.
@@ -3119,6 +3121,10 @@ fn function<a, b>(o: &a mut ir::Body, s: &b [u8], desc: &u64[]) {
     dead_defs(&mut o, s, first, last);
     desc_regs(&mut o, s, last);
     dead_defs(&mut o, s, first, last);
+    scratch_temps(&mut o, s, last, &keep);
+    if fold_bases(&mut o, s, last) {
+        dead_defs(&mut o, s, first, last);
+    }
     fold_addresses(&mut o, s, last);
     newframe := compact(&mut o, s, prologue, ns);
     // Rule 3 (call ABI S4): of the cleared range, only the slots that may be read before written.
@@ -7441,6 +7447,321 @@ fn index_cse<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) {
             set_range(&mut o, u0, 0, start, end);
         }
     }
+}
+// A frame slot written once and read once further down the same straight run - the left operand
+// of a binary operator parked while the right one is computed (`shlq $13,%rax; movq %rax,-24(%rbp);
+// ... ; orq -24(%rbp),%rax`) - lives in a caller-saved register instead: %r11, %r10, %r9 or %r8, one
+// the body names nowhere, so it holds nothing but the ranges this pass gives it. Only simple known
+// instructions may stand between (no label a live jump reaches, no jump or call but a check's
+// transparent `jcc L; call rt_abort; L:`, no expansion), ranges sharing a register do
+// not overlap, and the slot must not be a word of a frame value, have its address taken, be read
+// by text emitted outside the lines (`keep`), or be named by any other line.
+fn scratch_temps<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64, keep: &u64[]) {
+    ns := o.maxslot / 8 + 1;
+    mut count := u64[0; ns + 1];
+    mut store := u64[0; ns + 1];
+    mut load := u64[0; ns + 1];
+    for k in keep.len() {
+        if keep[k] < count.len() {
+            ir::put(&mut count, keep[k], 99);
+        }
+    }
+    for i in last {
+        if (o.del[i] != 0) || (o.op[i] == 101) {
+            continue;
+        }
+        for j in 2 {
+            mut k := o.k0[i];
+            mut v := o.v0[i];
+            if j != 0 {
+                k = o.k1[i];
+                v = o.v1[i];
+            }
+            if (k == 2) && (v / 8 < count.len()) {
+                n := v / 8;
+                ir::put(&mut count, n, count[n] + 1);
+                if (j == 1) && (o.op[i] == 1) && ((o.k0[i] == 1) || (o.k0[i] == 3)) {
+                    ir::put(&mut store, n, i + 1);
+                } else if (j == 0) && (o.k1[i] == 1) && ((o.op[i] == 1) || ir::arith(o.op[i]) || (o.op[i] == 6) || (o.op[i] == 7)) {
+                    ir::put(&mut load, n, i + 1);
+                }
+            }
+        }
+    }
+    // Every register the body names or an instruction other than a call touches (a call clobbers the
+    // candidates but cannot be inside a range, and reads them only as arguments the body would name).
+    // An instruction the optimiser does not know (the frame clearing's `rep stosq`) touches only the
+    // registers it names and the ones x86 gives it implicitly, none of them a candidate; it cannot
+    // stand inside a range.
+    mut body_regs := 0;
+    for i in last {
+        if (o.del[i] == 0) && (o.op[i] != 101) && (o.op[i] != 15) {
+            body_regs = body_regs | o.m0[i] | o.m1[i];
+            if o.op[i] != 0 {
+                body_regs = body_regs | ir::reads(&o, i) | ir::writes(&o, i);
+            }
+        }
+    }
+    // Labels a live jump still reaches; any other label is a point inside a straight run (its jumps
+    // were folded away).
+    mut entered := u64[0; last + 1];
+    for i in last {
+        if (o.del[i] == 0) && (o.tr[i] == 0) && ir::is_jump(o.op[i]) && (o.op[i] != 15) && !jump_to_next(&o, i, last) {
+            t := jump_target(&o, i);
+            if t < last {
+                ir::put(&mut entered, t, 1);
+            } else {
+                return;
+            }
+        }
+    }
+    // Per candidate register (%r11, %r10, %r9, %r8), the line after the last range it holds.
+    mut busy := u64[0, 0, 0, 0];
+    // In line order of the stores, so a register's ranges are taken first to last.
+    for i in last {
+        if (o.del[i] != 0) || (o.op[i] != 1) || (o.k1[i] != 2) || (o.v1[i] / 8 >= count.len()) {
+            continue;
+        }
+        n := o.v1[i] / 8;
+        if (count[n] != 2) || (store[n] != i + 1) || (load[n] == 0) || (load[n] <= store[n]) {
+            continue;
+        }
+        if (n < o.pair.len()) && (o.pair[n] != 0) {
+            continue;
+        }
+        a := store[n] - 1;
+        b := load[n] - 1;
+        // The straight run between them: known simple instructions only.
+        mut plain := true;
+        mut x := a + 1;
+        while x < b {
+            if (o.del[x] == 0) && (o.op[x] != 101) {
+                op := o.op[x];
+                simple := (op == 1) || (op == 2) || (op == 3) || (op == 28) || ir::arith(op) || (op == 6) || (op == 7)
+                    || (op == 11) || (op == 12) || (op == 13) || (op == 25) || (op == 26) || (op == 27)
+                    || ((op == 100) && (entered[x] == 0)) || jump_to_next(&o, x, last) || (o.tr[x] != 0);
+                if !simple {
+                    plain = false;
+                    break;
+                }
+            }
+            x += 1;
+        }
+        if !plain {
+            continue;
+        }
+        // A register nothing else in the body names, whose earlier ranges here do not overlap this
+        // one: then it holds nothing outside the ranges this pass gives it, and is dead after each.
+        mut r := 99;
+        for c in 4 {
+            q := 11 - c;
+            if (((body_regs >> q) & 1) == 0) && (busy[c] <= a) {
+                r = q;
+                ir::put(&mut busy, c, b + 1);
+                break;
+            }
+        }
+        if r == 99 {
+            continue;
+        }
+        set_operand(&mut o, a, 1, 1, r);
+        set_operand(&mut o, b, 0, 1, r);
+        if o.k0[a] == 3 {
+            ir::put(&mut o.op, a, 2);
+        }
+        bump(&mut o);
+    }
+}
+// A `jmp` to the line right after it (what folding a check's branch leaves): falls through.
+fn jump_to_next<a>(o: &a ir::Body, i: u64, last: u64) -> bool {
+    return (o.op[i] == 16) && (jump_target(&o, i) == next_live(&o, i, last));
+}
+// The text of operand j of line i: the source's bytes, or the optimiser's own (kind 5).
+fn operand_bytes<a, b>(o: &a ir::Body, s: &b [u8], i: u64, j: u64) -> u8[] {
+    mut k := o.k0[i];
+    mut a := o.s0[i];
+    mut e := o.e0[i];
+    if j != 0 {
+        k = o.k1[i];
+        a = o.s1[i];
+        e = o.e1[i];
+    }
+    mut out := u8[];
+    if k == 5 {
+        for x in e - a {
+            out.push(o.gen[a + x]);
+        }
+    } else {
+        for x in e - a {
+            out.push(s[a + x]);
+        }
+    }
+    out
+}
+// `D(%rR)` or `(%rR)` with a decimal displacement D and the 64-bit name of register r: [1, D as a
+// two's-complement word], else [0, 0].
+fn base_disp<a>(text: &a [u8], r: u64) -> u64[] {
+    mut name := u8[];
+    name.append("(%");
+    reg_text(&mut name, r);
+    name.push(41);
+    n := text.len();
+    if (n < name.len()) || !ir::same_range(text, n - name.len(), n, name) {
+        return u64[0, 0];
+    }
+    mut p := 0;
+    negative := (n > name.len()) && (text[0] == 45);
+    if negative {
+        p = 1;
+    }
+    end := n - name.len();
+    if (p == end) && negative {
+        return u64[0, 0];
+    }
+    mut d: u64 = 0;
+    while p < end {
+        ch := text[p];
+        if (ch < 48) || (57 < ch) || (d > 100000000) {
+            return u64[0, 0];
+        }
+        d = d * 10 + (ch - 48).u64();
+        p += 1;
+    }
+    if negative {
+        d = 0.wrap_sub(d);
+    }
+    u64[1, d]
+}
+// A memory operand addressed from a register that holds another register plus a constant - a
+// `leaq K(%rB),%rA` or a copy `movq %rB,%rA` earlier in the same straight run, with neither register
+// written since - is addressed from that register directly: `movq %rbx,%rax; movq 8(%rax),%rax` is
+// `movq 8(%rbx),%rax`, and a field address parked in a register, `leaq 8(%rbx),%rax; movq %rax,%r11;
+// ... movq %rdx,(%r11)`, is `movq %rdx,8(%rbx)`. The address is the same; the copies and the `leaq`
+// are left to dead_defs. The frame (`%rbp`, `%rsp`) is never a base here: slot operands keep the
+// form the slot passes read.
+fn fold_bases<a, b>(o: &a mut ir::Body, s: &b [u8], last: u64) -> bool {
+    mut entered := u64[0; last + 1];
+    for i in last {
+        if (o.del[i] == 0) && (o.tr[i] == 0) && ir::is_jump(o.op[i]) && (o.op[i] != 15) && !jump_to_next(&o, i, last) {
+            t := jump_target(&o, i);
+            if t < last {
+                ir::put(&mut entered, t, 1);
+            } else {
+                return false;
+            }
+        }
+    }
+    mut base := u64[99; 16];
+    mut disp := u64[0; 16];
+    mut changed := false;
+    for x in last {
+        if (o.del[x] != 0) || (o.op[x] == 101) {
+            continue;
+        }
+        op := o.op[x];
+        simple := (op == 1) || (op == 2) || (op == 3) || (op == 28) || ir::arith(op) || (op == 6) || (op == 7)
+            || (op == 11) || (op == 12) || (op == 13) || (op == 25) || (op == 26) || (op == 27);
+        // A check's `jcc L; call rt_abort; L:` (marked transparent) and a jump to the next line leave
+        // every register as it was on the path that goes on.
+        if jump_to_next(&o, x, last) || (o.tr[x] != 0) {
+            continue;
+        }
+        if !simple {
+            if (op != 100) || (entered[x] != 0) {
+                for r in 16 {
+                    ir::put(&mut base, r, 99);
+                }
+            }
+            continue;
+        }
+        for j in 2 {
+            mut k := o.k0[x];
+            mut m := o.m0[x];
+            if j != 0 {
+                k = o.k1[x];
+                m = o.m1[x];
+            }
+            if ((k != 4) && (k != 5)) || (m == 0) || ((m & (m - 1)) != 0) {
+                continue;
+            }
+            mut r := 0;
+            while ((m >> r) & 1) == 0 {
+                r += 1;
+            }
+            // A check's trap reads %rdi, %rsi and %rdx (the sequence, the index, the kind) and is
+            // transparent to liveness, so an operand addressed from one of them keeps it alive.
+            if (r >= 16) || (base[r] == 99) || (r == 2) || (r == 6) || (r == 7) {
+                continue;
+            }
+            text := operand_bytes(&o, s, x, j);
+            parsed := base_disp(&text, r);
+            if parsed[0] == 0 {
+                continue;
+            }
+            d := parsed[1].wrap_add(disp[r]);
+            if (d >> 63) != 0 {
+                continue;
+            }
+            start := o.gen.len();
+            if d != 0 {
+                gen_number(&mut o, d);
+            }
+            app_gen(&mut o, "(%");
+            gen_reg(&mut o, base[r]);
+            o.gen.push(41);
+            end := o.gen.len();
+            set_operand(&mut o, x, j, 5, 0);
+            if j == 0 {
+                ir::put(&mut o.m0, x, ir::bit(base[r]));
+            } else {
+                ir::put(&mut o.m1, x, ir::bit(base[r]));
+            }
+            set_range(&mut o, x, j, start, end);
+            changed = true;
+        }
+        w := ir::writes(&o, x);
+        for r in 16 {
+            if ((w >> r) & 1) != 0 {
+                ir::put(&mut base, r, 99);
+                for q in 16 {
+                    if base[q] == r {
+                        ir::put(&mut base, q, 99);
+                    }
+                }
+            }
+        }
+        if (o.k1[x] == 1) && (o.v1[x] != 4) && (o.v1[x] != 5) {
+            a := o.v1[x];
+            if (op == 1) && (o.k0[x] == 1) && (o.v0[x] != 4) && (o.v0[x] != 5) && (o.v0[x] != a) {
+                b := o.v0[x];
+                if base[b] != 99 {
+                    ir::put(&mut base, a, base[b]);
+                    ir::put(&mut disp, a, disp[b]);
+                } else {
+                    ir::put(&mut base, a, b);
+                    ir::put(&mut disp, a, 0);
+                }
+            }
+            if (op == 3) && ((o.k0[x] == 4) || (o.k0[x] == 5)) {
+                m := o.m0[x];
+                if (m != 0) && ((m & (m - 1)) == 0) {
+                    mut b := 0;
+                    while ((m >> b) & 1) == 0 {
+                        b += 1;
+                    }
+                    if (b < 16) && (b != 4) && (b != 5) && (b != a) {
+                        text := operand_bytes(&o, s, x, 0);
+                        parsed := base_disp(&text, b);
+                        if parsed[0] != 0 {
+                            ir::put(&mut base, a, b);
+                            ir::put(&mut disp, a, parsed[1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
 }
 fn all_regs_mask() -> u64 {
     return 65535;
