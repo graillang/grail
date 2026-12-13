@@ -755,7 +755,7 @@ fn rt_write_text(fd: u64, s: u64) -> u64 {
     if n == 0 {
         return 0;
     }
-    return rt_write_all(fd, raw_load(s), n);
+    return rt_write_std(fd, raw_load(s), n);
 }
 // The point every failure-message writer stops at, so the buffer's own length is never a concern.
 fn rt_fail_limit() -> u64 {
@@ -3281,6 +3281,13 @@ fn rt_write_all(fd: u64, ptr: u64, n: u64) -> u64 {
     }
     return 0;
 }
+// The standard streams' writer: printing and the runtime's notes. It blocks its worker as a write
+// does on Linux (a blocking root, so `@no_block` refuses a print) and never parks the task - on
+// Windows the descriptor write can wait on a socket's send - so printing is no suspension on any
+// platform (S13).
+fn rt_write_std(fd: u64, ptr: u64, n: u64) -> u64 {
+    return rt_write_all_low(fd, ptr, n);
+}
 // rt_write_all for the failure path and the profile dump: the same loop through rt_syscall_low, whose
 // write reaches a file or console handle only - never a socket's send, which waits and allocates.
 fn rt_write_all_low(fd: u64, ptr: u64, n: u64) -> u64 {
@@ -3331,7 +3338,7 @@ fn rt_write_file_blocking(path: u64, data: u64) -> u64 {
 }
 fn f_host_print(data: u64) -> u64 {
     packed := rt_pack(data);
-    err := rt_write_all(1, packed, rt_len(data));
+    err := rt_write_std(1, packed, rt_len(data));
     rt_free(packed);
     rt_view_free(data);
     if err != 0 {
@@ -3386,7 +3393,7 @@ fn rt_print_number(n: u64, newline: u64) -> u64 {
         }
         pos = pos - 1;
     }
-    err := rt_write_all(1, buf + pos, 32 - pos);
+    err := rt_write_std(1, buf + pos, 32 - pos);
     rt_free(buf);
     if err != 0 {
         rt_abort();
@@ -3399,7 +3406,7 @@ fn rt_print_num(n: u64) -> u64 {
 fn rt_print_newline() -> u64 {
     buf := rt_alloc(1);
     raw_putbyte(buf, 10);
-    err := rt_write_all(1, buf, 1);
+    err := rt_write_std(1, buf, 1);
     rt_free(buf);
     if err != 0 {
         rt_abort();
@@ -5259,7 +5266,7 @@ fn rt_thread_start(entry: u64, arg: u64, handle: u64) -> u64 {
 fn rt_thread_no_libc_threads() -> u64 {
     text := b"grail: this program loaded libc but does not link pthread_create, so the runtime cannot give a new thread a libc TCB; link libc (extern \"C\" lib \"c\"). See docs/ffi.md, \"Dynamic loading and the host TLS bridge\".\n";
     packed := rt_pack(text);
-    rt_write_all(2, packed, rt_len(text));
+    rt_write_std(2, packed, rt_len(text));
     rt_free(packed);
     rt_abort();
     return 0;
@@ -6530,12 +6537,12 @@ fn rt_foreign_lost(symbol: u64) -> u64 {
         }
         head := b"grail: the foreign call `";
         p := rt_pack(head);
-        rt_write_all(2, p, rt_len(head));
+        rt_write_std(2, p, rt_len(head));
         rt_free(p);
-        rt_write_all(2, symbol, n);
+        rt_write_std(2, symbol, n);
         tail := b"` held a worker for more than 10 ms, so the worker was given to another thread; declare it `extern \"C\" blocking` to hand off at once\n";
         q := rt_pack(tail);
-        rt_write_all(2, q, rt_len(tail));
+        rt_write_std(2, q, rt_len(tail));
         rt_free(q);
     }
     return 0;
@@ -8192,7 +8199,7 @@ fn rt_job_reraise(f: u64) -> u64 {
     if joined != 0 {
         n = rt_fail_line(buf, n, joined, b" = in a job joined at ");
     }
-    rt_write_all(2, buf, n);
+    rt_write_std(2, buf, n);
     return rt_abort_final();
 }
 // A thread that is not running a task counts its parallel regions in thread-record word 24, in
@@ -9411,7 +9418,7 @@ fn rt_block_give(w: u64) -> u64 {
     if 10000 <= raw_atomic_fetch_add(j + 456, 1) {
         text := b"error: 10000 threads are blocked in foreign calls; making more would exhaust the machine (does a blocking call wait for something that cannot run?)\n";
         packed := rt_pack(text);
-        rt_write_all(2, packed, rt_len(text));
+        rt_write_std(2, packed, rt_len(text));
         rt_abort();
     }
     rt_thread_spawn_detached(rt_worker_thread, 0);
@@ -9882,7 +9889,7 @@ fn rt_print_int(v: u64, newline: u64, code: u64) -> u64 {
     if signed & rt_int_neg(v) {
         buf := rt_alloc(1);
         raw_putbyte(buf, 45);
-        err := rt_write_all(1, buf, 1);
+        err := rt_write_std(1, buf, 1);
         rt_free(buf);
         if err != 0 {
             rt_abort();
@@ -9912,7 +9919,7 @@ fn rt_print_bool(v: u64, newline: u64) -> u64 {
         raw_putbyte(buf + n, 10);
         m = n + 1;
     }
-    err := rt_write_all(1, buf, m);
+    err := rt_write_std(1, buf, m);
     rt_free(buf);
     if err != 0 {
         rt_abort();
@@ -10108,7 +10115,7 @@ fn f_host_open(path: u64, write: u64) -> u64 {
 }
 
 fn rt_print_raw(p: u64, n: u64) -> u64 {
-    if rt_write_all(1, p, n) != 0 {
+    if rt_write_std(1, p, n) != 0 {
         rt_abort();
     }
     return 0;
@@ -10869,7 +10876,7 @@ fn rt_print_f64(v: u64, newline: u64) -> u64 {
     }
     n := rt_len(acc);
     packed := rt_pack(acc);
-    if rt_write_all(1, packed, n) != 0 {
+    if rt_write_std(1, packed, n) != 0 {
         rt_abort();
     }
     rt_free(packed);
@@ -10990,7 +10997,7 @@ fn rt_print_f32(v: u64, newline: u64) -> u64 {
     }
     n := rt_len(acc);
     packed := rt_pack(acc);
-    if rt_write_all(1, packed, n) != 0 {
+    if rt_write_std(1, packed, n) != 0 {
         rt_abort();
     }
     rt_free(packed);
@@ -11013,7 +11020,7 @@ fn rt_print_char(v: u64, newline: u64) -> u64 {
     }
     n := rt_len(acc);
     packed := rt_pack(acc);
-    if rt_write_all(1, packed, n) != 0 {
+    if rt_write_std(1, packed, n) != 0 {
         rt_abort();
     }
     rt_free(packed);
@@ -11204,7 +11211,7 @@ fn rt_print_acc(acc: u64, newline: u64) -> u64 {
     }
     n := rt_len(acc);
     packed := rt_pack(acc);
-    if rt_write_all(1, packed, n) != 0 {
+    if rt_write_std(1, packed, n) != 0 {
         rt_abort();
     }
     rt_free(packed);

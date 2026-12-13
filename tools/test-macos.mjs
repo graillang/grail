@@ -392,6 +392,45 @@ for (const target of machoTargets) {
   loaderLinks += 1;
 }
 
+// A C call holds its thread on every target, so a thread-affine handle may stay live across one:
+// a call through a `cfn` value is not inferred to suspend (S13). Only the static half runs here;
+// the Linux case `task-suspend-c-pointer-call` runs it. The control - the same handle across a
+// yield - is still refused on Darwin.
+const cPointerCall = `handle H;
+fn make() -> H { mut h: H; return h; }
+fn use_it(h: H) -> u64 { return 1; }
+extern "C" fn twice(v: i64) -> i64 { return v * 2; }
+@no_suspend fn call(f: cfn(i64) -> i64, v: i64) -> i64 {
+    mut r: i64 = 0;
+    unsafe {
+        r = f(v);
+    }
+    return r;
+}
+fn main() {
+    h := make();
+    println(call(twice, 21));
+    println(use_it(h));
+}
+`;
+const acrossYield = 'use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn main() { h := make(); host::yield_now(); println(use_it(h)); }\n';
+let suspensionChecks = 0;
+for (const target of machoTargets) {
+  const directory = join(work, target, 'suspension');
+  rmSync(directory, { recursive: true, force: true });
+  mkdirSync(directory, { recursive: true });
+  const accepted = join(directory, 'cfn.grl');
+  writeFileSync(accepted, cPointerCall);
+  compileOnly(compiler, [accepted], directory, { target, name: 'cfn' });
+  const refused = join(directory, 'yield.grl');
+  writeFileSync(refused, acrossYield);
+  let error = null;
+  try { compileOnly(compiler, [refused], directory, { target, name: 'yield' }); } catch (caught) { error = caught; }
+  check(error !== null, `${target}: a thread-affine handle live across a yield was accepted`);
+  has(String(error && error.message), /E6139|thread-affine value may be live across suspension/, `${target}: the yield control gave the wrong error`);
+  suspensionChecks += 1;
+}
+
 // Test the CLI without an SDK, then the independent provider fixture.
 let driverBuilds = 0;
 for (const target of machoTargets) {
@@ -429,4 +468,4 @@ for (const target of machoTargets) {
   driverBuilds += 1;
 }
 
-console.log(`macos: ${objects} Mach-O objects and ${executables} executables verified on ${machoTargets.join(', ')}; ${frameworkLinks} framework links, ${frameworkLinks * 2} unknown-framework rejections, ${frameworkLinks * 3} signature checks, ${dylibsBuilt} shared dylibs, ${rpathLinks} @rpath links, ${loaderLinks} dlopen images and ${driverBuilds} driver links`);
+console.log(`macos: ${objects} Mach-O objects and ${executables} executables verified on ${machoTargets.join(', ')}; ${frameworkLinks} framework links, ${frameworkLinks * 2} unknown-framework rejections, ${frameworkLinks * 3} signature checks, ${dylibsBuilt} shared dylibs, ${rpathLinks} @rpath links, ${loaderLinks} dlopen images, ${suspensionChecks} suspension checks and ${driverBuilds} driver links`);
