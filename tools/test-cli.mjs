@@ -98,6 +98,17 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks += 2;
 }
 
+// A capture list opens the closure after it: `[copy k] |x| x + k` keeps its bars tight, as do `^`
+// boxed closures and `keep` callback parameters; a `|` after an index stays a binary operator.
+{
+  const caps = join(work, 'captures.grl');
+  const text = 'fn adder(k: u64) -> ^Fn(u64) -> u64 {\n    ^[copy k] |x| x + k\n}\nfn remember<F: Fn() -> u64>(f: keep F) -> F {\n    f\n}\nfn main() {\n    mut n := 1;\n    v := u64[1, 2];\n    mut f := [&mut n, &v] || {\n        n += v.len();\n        n\n    };\n    g := [move v] |x: u64| -> u64 { x };\n    m := u64[1, 2];\n    x := m[0] | m[1];\n}\n';
+  writeFileSync(caps, text);
+  run(['fmt', caps]);
+  assert.equal(readFileSync(caps, 'utf8'), text, 'grail fmt keeps capture lists, ^ closures and keep parameters');
+  checks++;
+}
+
 // After a postfix dereference an operator is binary (`hash.* ^ x` once lost its space), and a generic
 // list holding a callable bound with a reference, an optional or an error type stays generic, in a
 // method as at the top level (`pub fn any<Cb: FnMut(&u64) -> bool>` once came out spaced as compares).
