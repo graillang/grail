@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **vecs, task:** `min_by_key` and `max_by_key` work on any vector (they only compare keys, so elements no longer need `order::Ord`), and `task::shield` takes its callback as `FnOnce(C) -> R`, so a closure that gives a capture away fits. The `vecs` methods call their callbacks directly and consume with `for` loops: about 5% fewer instructions on a map/filter/fold/sort mix.
+
 - **Faster development builds:** a loop whose condition is `a && b` no longer jumps over a dead line on every iteration (the SIMD dot product runs 5% fewer instructions).
 
 - **Checking interpreter: uninitialized reads.** A read of bytes of an `alloc_uninit` block that nothing has written yet is reported with the block's allocation site (natively it reads the allocator's zeroes).
