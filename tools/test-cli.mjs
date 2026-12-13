@@ -19,8 +19,12 @@ const grail = buildCompiler();
   assert.deepEqual([fs.statSync(grail).mtimeMs, fs.statSync(base).mtimeMs], before, 'a second build rewrote the compiler or its bootstrap');
   assert.ok(Date.now() - started < 5000, `a second build with nothing changed took ${Date.now() - started} ms`);
 }
-const work = join(root, '.work/cli-tests');
-rmSync(work, { recursive: true, force: true }); mkdirSync(work, { recursive: true });
+// One directory per process: concurrent runs in one checkout (a landing retest beside a manual run)
+// must not delete each other's projects or overwrite each other's linker logs. A failed run keeps
+// its directory for inspection.
+mkdirSync(join(root, '.work'), { recursive: true });
+const work = fs.mkdtempSync(join(root, '.work/cli-tests-'));
+process.on('exit', code => { if (code === 0) rmSync(work, { recursive: true, force: true }); });
 const run = (args, cwd = work, ok = true, env = process.env) => {
   const r = spawnSync(grail, args, { cwd, encoding: 'utf8', timeout: 600_000, env });
   if (ok) assert.equal(r.status, 0, `grail ${args.join(' ')}: ${r.stdout}${r.stderr}`);
