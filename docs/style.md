@@ -442,6 +442,9 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** `if let` for one interesting case, `let ... else` for an unpacking guard, `while let`
   to drain, `match` for two cases or more. `match &x` inspects without moving. A missed `if let` or
   `let ... else` leaves its value with its owner, so the `else` branch may still use or return it.
+- **Live.** Chain tests instead of nesting them: `if let Some(v) = map.get(&k) && v.ready && let
+  Some(job) = v.next() { .. }`. Each match commits left to right and its bindings reach the rest of
+  the chain and the body.
 - **Live.** A name in a pattern binds; it does not compare with a constant of that name. Match a
   constant's value with a literal or an `if` (`if code == DIR { .. }`).
 
