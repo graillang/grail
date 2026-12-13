@@ -466,6 +466,9 @@ def S09(c):
 
 def S10(c):
     threads(c, "!slice", "slice.share", "vector.ref")
+    slice = "use thread; handle H: transferable;\nfn main() { mut f: H; a := H[f]; s := &a[0..1]; need(s); }\nfn need<T: Send>(x: T) {}"
+    c.check("generic Send", slice, "S10")
+    c.check("generic shareable", slice.replace("transferable;", "transferable, shareable;"))
 
 
 def S11(c):

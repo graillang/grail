@@ -15807,7 +15807,18 @@ fn transfer_capability<a, b>(
         }
         // A typed slice reaches its elements, so sharing `&[T]` shares `T`: a `&[File]` reaches a
         // file handle even though the slice itself is only a borrowed view (docs/design/parallelism.md).
+        // A shared slice gives every holder read access to the same elements, so even moving one to
+        // another thread needs `Share(T)`; `&mut [T]` is exclusive and needs `Send(T)`.
         if k == 27 {
+            if (shared == 0) && (ty_mode(&mut c, ty) == 0) {
+                if transfer_capability(&mut c, arg, 1, &mut trail, depth + 1) == 0 {
+                    if c.cap_denial < SLICE_DENIAL {
+                        c.cap_denial = c.cap_denial + SLICE_DENIAL;
+                    }
+                    return 0;
+                }
+                return true;
+            }
             return transfer_capability(&mut c, arg, shared, &mut trail, depth + 1);
         }
         return true;
@@ -16039,6 +16050,8 @@ fn transfer_capability<a, b>(
 //  12 a closure type from a signature that does not state the bound
 //  13 an FnMut closure, which cannot be shared
 //  14 an interface object whose dyn type states no Send / Share bound
+//  100 + n: n, reached through the elements of a shared slice moved to another thread
+const SLICE_DENIAL: u64 = 100;
 fn deny<a>(c: &a mut C, code: u64) -> u64 {
     if c.cap_denial == 0 {
         c.cap_denial = code;
@@ -16063,9 +16076,16 @@ fn dotted_path<a, b>(c: &a mut C, out: &b mut u8[]) {
 // Whether the denial text is an adjective that needs a subject (`file is thread-affine`) or a
 // clause that already has one (`a mutable slice or view cannot be shared`).
 fn cap_denial_adjective(code: u64) -> u64 {
-    return ((code == 1) || (code == 2)).u64();
+    return ((code % SLICE_DENIAL == 1) || (code % SLICE_DENIAL == 2)).u64();
 }
 fn cap_denial_text<a, b>(c: &a mut C, out: &b mut u8[]) {
+    if SLICE_DENIAL <= c.cap_denial {
+        c.cap_denial = c.cap_denial - SLICE_DENIAL;
+        cap_denial_text(&mut c, &mut out);
+        c.cap_denial = c.cap_denial + SLICE_DENIAL;
+        dput(&mut out, ", and threads holding a shared slice read its elements at the same time");
+        return;
+    }
     code := c.cap_denial;
     if code == 1 {
         dput(&mut out, "thread-affine (a foreign handle with no audited classification)");
@@ -16152,7 +16172,15 @@ fn capability_fail<a, b, d>(c: &a mut C, shared: u64, subject: &b [u8], name: &d
         }
     }
     cap_denial_text(&mut c, &mut msg);
+    slice_denial(&mut c, msg);
     fail(&mut c, msg);
+}
+fn slice_denial<a, b>(c: &a mut C, said: &b [u8]) {
+    if SLICE_DENIAL <= c.cap_denial {
+        diag_help(&mut c, said);
+        fail(&mut c, "shared slice elements must be shareable");
+    }
+    return;
 }
 // A violated `Send`/`Share` bound names the type that violates it and why: an instantiation of a
 // generic on a handle is where a caller could otherwise launder an unshareable type through it, so
@@ -16166,6 +16194,7 @@ fn bound_fail<a, b>(c: &a mut C, ty: u64, bound: &b [u8]) {
     push_bytes(&mut msg, name);
     push_bytes(&mut msg, " is ");
     cap_denial_text(&mut c, &mut msg);
+    slice_denial(&mut c, msg);
     fail(&mut c, msg);
     return;
 }

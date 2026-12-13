@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Moving a shared slice `&[T]` to another thread requires shareable elements, as for `&T`. Transferable-only elements report E6123.
+
 - Effect claims now cover cleanup of owned callable values even when they are never called. Claims bound erased callable parameters (`Fn<drop(no_alloc)>`), callers prove captured cleanup (E6122), and unbounded erased disposal is unknown. Heap frees no longer count as failures under `@no_panic`.
 
 - Implicit destruction keeps held borrows live through user `Drop` glue, including nested values, vector elements and shared owners. Drop borrowers before changing or consuming their source (E6121).

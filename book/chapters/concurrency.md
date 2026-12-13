@@ -6,7 +6,10 @@ can safely use shared data, here `&shared`. What crosses the boundary is classif
 the item, the result, the context *and* the closure's captured environment each have to be
 transferable (may move to another thread) and, where several workers share them, shareable. A
 foreign handle is neither until its declaration says so, so a handle captured by a closure is
-refused by name, with the capture and the path that reached it in the message. Results must hold no
+refused by name, with the capture and the path that reached it in the message. A shared slice
+`&[T]` lets every holder read the same elements at once, so moving one to another thread needs
+shareable elements (`Share(T)`), as `&T` does. Moving owned data or an exclusive `&mut [T]` needs
+only `Send(T)`. Results must hold no
 borrows. The library's generic bounds are spelled `Send`, `Share` and `Owned`, and a closure
 parameter states the same bounds on its type: `v.par_map(f)` takes `f: Fn<Share>(T) -> U`,
 `pool::spawn` takes `f: FnMut<Send, Owned>() -> R` (see "Saying what a closure may capture" in the
