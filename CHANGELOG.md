@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Derives:** `@derive(Default)` on an enum is now refused instead of choosing the first variant. Write `impl default::Default` and return the intended variant.
+
 - **Fix (wrong method through `dyn`):** Calling an interface method through `&dyn` could run a different method when the interface was declared in one module and implemented or called in another, and its methods were not declared in alphabetical order. This affected per-module, cached and `--release` builds since 0.5; `--whole-program` was correct. Interfaces now carry methods in declaration order, the vtable slot order. Regenerate `.iface` files (format 20). A boxed `dyn` built by native per-module code now links when another module implements the method.
 
 - **Text indexing:** Text has no integer subscript; read a byte with `s.bytes()[i]`. `s[a..b]` on an owned `string` is now a `&str`, like on `&str`, and stops the program if either end splits a character; byte ranges are `s.bytes()[a..b]`. [Details](book/chapters/bytes-and-text.md).

@@ -36815,8 +36815,9 @@ fn dr_default_ok<a>(c: &a mut C, ty: u64, depth: u64) -> bool {
     }
     return false;
 }
-// `@derive(Default)`: emits an inherent `pub fn default() -> Self` (using struct field defaults where
-// given, and type defaults otherwise), plus `impl default::Default` when `default::Default` is loaded.
+// `@derive(Default)` on a record: emits an inherent `pub fn default() -> Self` (using declared field
+// defaults, otherwise the field types' default witnesses), plus `impl default::Default` when
+// `default::Default` is loaded.
 fn dr_default_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8], is_enum: u64, count: u64) {
     has_iface := dr_interface(&mut c, "default", "Default") != 0;
     types := c.dr_tnames.len();
@@ -36927,19 +36928,6 @@ fn dr_default_block<a, b, d>(c: &a mut C, out: &b mut u8[], d: u64, name: &d [u8
             dr_default_expr(&mut c, &mut out, fty, 0);
         }
         push_bytes(&mut out, " };\n");
-    } else if count != 0 {
-        vname := dr_field_name(&mut c, d, 0);
-        pty := dr_field_type(&mut c, d, 0);
-        push_bytes(&mut out, "        return ");
-        push_bytes(&mut out, name);
-        push_bytes(&mut out, "::");
-        push_bytes(&mut out, vname);
-        if pty != 1 {
-            push_bytes(&mut out, "(");
-            dr_default_expr(&mut c, &mut out, pty, 0);
-            push_bytes(&mut out, ")");
-        }
-        push_bytes(&mut out, ";\n");
     }
     push_bytes(&mut out, "    }\n}\n");
     if has_iface {
@@ -37006,12 +36994,8 @@ fn dr_check<a>(c: &a mut C, d: u64, bits: u64) {
     if (bits & dr_debug()) != 0 {
         every = every | dr_debug();
     }
-    if (count == 0) && ((every != 0) || ((is_enum != 0) && ((bits & dr_default()) != 0))) {
-        mut which := every;
-        if which == 0 {
-            which = dr_default();
-        }
-        dr_fail(&mut c, name, which, "", "", "", "the type has no fields or variants to derive from");
+    if (count == 0) && (every != 0) {
+        dr_fail(&mut c, name, every, "", "", "", "the type has no fields or variants to derive from");
         return;
     }
     if (bits & dr_eq()) != 0 {
@@ -37088,10 +37072,6 @@ fn dr_check<a>(c: &a mut C, d: u64, bits: u64) {
                 has_dflt := has_pred(&c.fields[c.decls[d].first + i].dflt);
                 if !has_dflt && !dr_default_ok(&mut c, fty, 0) {
                     dr_fail(&mut c, name, dr_default(), where_, fname, ftype, "it has no default value: add `@derive(Default)` to its type or write `= expr` on the field");
-                }
-            } else if i == 0 {
-                if !dr_default_ok(&mut c, fty, 0) {
-                    dr_fail(&mut c, name, dr_default(), where_, fname, ftype, "the first variant's payload has no default value: add `@derive(Default)` to its type or make a payload-free variant first");
                 }
             }
         }
@@ -37281,6 +37261,11 @@ fn dr_expand<a>(c: &a mut C, d: u64, bits: u64) {
     name := c.decls[d].name.copy();
     count := c.decls[d].count;
     is_enum := c.decls[d].is_enum;
+    if (is_enum != 0) && ((bits & dr_default()) != 0) {
+        // Declaration order is not a default: the author names the variant in an implementation.
+        dr_fail(&mut c, name, dr_default(), "", "", "", "an enum has no declared default variant: write `impl default::Default` and return the variant you mean");
+        return;
+    }
     // Each derive implements a standard-library interface, and the generated `impl` names it: a
     // build without that module cannot have the derive, and says which file to add.
     if (bits & dr_eq()) != 0 {

@@ -1,6 +1,7 @@
 # Derives
 
-Status: **implemented.** `@derive(Eq, Ord, Hash, Clone, Debug)` on a `struct` or an `enum`.
+Status: **implemented.** `@derive(Eq, Ord, Hash, Clone, Debug)` on a `struct` or an `enum`;
+`@derive(Default)` on a `struct`.
 
 Three things had to be true at once: no macro system (the user cannot substitute tokens), the
 expansions must be ordinary Grail that the existing checker, ownership analysis and drop glue accept,
@@ -44,7 +45,7 @@ enum has no `fields` loop; each derive renders one `match` arm per variant, in d
 `Eq` and `Ord` match only the corresponding payload and use a catch-all for unlike variants.
 `Ord` computes the right-hand declaration index once. Both expansions grow linearly.
 
-## The five implementations
+## The six implementations
 
 - **Eq** (`ops::Eq::eq`): records compare field by field (`self.@f == other.@f`), enums compare
   payloads only when both sides are the same variant, otherwise `false`. A nominal payload, reached
@@ -65,6 +66,9 @@ enum has no `fields` loop; each derive renders one `match` arm per variant, in d
 - **Debug** (`debug::Debug::debug`, new): `Name { field: value, ... }` for a record,
   `Name(payload)` / `Name` for an enum, text quoted. Every derived `Debug` also writes an inherent
   `show` that forwards to it, so `println("{}", v)` and `format` use it with no new mechanism.
+- **Default** (`default::Default::default`): records only. Each field takes its declared `= expr`
+  default, otherwise its type's default witness. An enum is refused: declaration order does not
+  choose a default, so write `impl default::Default` and return the intended variant.
 
 ## Generics
 
@@ -75,13 +79,10 @@ ops::Eq for Pair<T>` is what makes `Pair<u64>` and `Pair<string>` both work whil
 refused where the derive needs an owned value. Bodies are checked per specialisation, exactly as a
 hand-written generic `impl` is.
 
-Value parameters (`@N: u64`) are refused: a generated header would have to repeat the parameter and
-its declared type, and there is no implementation yet that writes one.
-
-## Checks
-
 Generated implementations repeat value parameters with their declared types (`impl<@n: u64>`),
 using their names in the receiver type (`Foo<n>`), without adding interface bounds to values.
+
+## Checks
 
 A derive is checked in the last pass, where every implementation in the build is known, so the
 message can name the field and its type:
