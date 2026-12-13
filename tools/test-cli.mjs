@@ -130,6 +130,16 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks++;
 }
 
+// An explicit pointer type argument on a method call stays generic (`mut_ptr<^Selector>()` was
+// spaced as two comparisons), as does a `*mut T` argument; a binary `^` is still spaced.
+{
+  const ptrs = join(work, 'pointer-args.grl');
+  writeFileSync(ptrs, "fn sel(at: u64) -> u64 {\n    p := at.mut_ptr<^Selector>().as_ref();\n    q := Box<*mut u64>::empty();\n    return p + q + (at ^ 3);\n}\n");
+  run(['fmt', ptrs]);
+  assert.equal(readFileSync(ptrs, 'utf8'), "fn sel(at: u64) -> u64 {\n    p := at.mut_ptr<^Selector>().as_ref();\n    q := Box<*mut u64>::empty();\n    return p + q + (at ^ 3);\n}\n", 'fmt keeps pointer type arguments generic');
+  checks++;
+}
+
 // 2. Idempotence on every Grail source, and formatting preserves meaning (identical assembly).
 const sources = [];
 for (const dir of ['compiler', 'lib', 'compiler/tests', 'book/examples', 'tests/fmt'])
