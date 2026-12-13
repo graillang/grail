@@ -479,9 +479,9 @@ its 49 rows on `main`; S08 and S09 currently fail on regressions reported to the
 
 | Decision | Status | Evidence |
 |---|---|---|
-| Non-escaping callback parameters by default; retention marked with `keep` | Implemented | [be140350](https://github.com/graillang/grail/commit/be140350) |
+| Non-escaping callback parameters by default; retention marked with `keep` | Implemented | [be140350](https://github.com/graillang/grail/commit/be140350); unmarked retention refused (E6212), a kept erased closure states what it borrows (E6213) |
 | Captures borrow by default; `copy`/`move` capture lists; `Fn`, `FnMut`, `FnOnce` | Implemented | [6edff074](https://github.com/graillang/grail/commit/6edff074), [89c4dc17](https://github.com/graillang/grail/commit/89c4dc17), [a12bfe77](https://github.com/graillang/grail/commit/a12bfe77) |
-| Owning type erasure is explicit and boxed (`^Fn`, `^dyn`) | Implemented | [be140350](https://github.com/graillang/grail/commit/be140350), [a7f4b8b7](https://github.com/graillang/grail/commit/a7f4b8b7) |
+| Owning type erasure is explicit and boxed (`^Fn`, `^dyn`) | Implemented | [be140350](https://github.com/graillang/grail/commit/be140350), [a7f4b8b7](https://github.com/graillang/grail/commit/a7f4b8b7); unboxed `Fn` fields, results and elements refused (E6211) |
 | Every instantiation specialized; complete instance identity; growing polymorphic recursion rejected | Implemented | [0058e918](https://github.com/graillang/grail/commit/0058e918), [c8f5bd01](https://github.com/graillang/grail/commit/c8f5bd01) (S05, S06) |
 
 ### Effects, concurrency and tasks

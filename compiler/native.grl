@@ -222,6 +222,8 @@ struct Func {
     // 1 for `unsafe fn`: its body is checked one unsafe level down, and a call to it from safe code
     // outside an `unsafe` block is refused.
     unsafe_fn: u64,
+    // Bit i: parameter i is declared `keep` (the function may keep its callback past the call).
+    keeps: u64,
     bounds: u64[],
     constraints: u64[][],
     contract: u64,
@@ -1457,6 +1459,15 @@ struct C {
     // names its task's entry through them (fx_task_entry).
     fnval_sym: u8[],
     fnval_slot: u64,
+    // Set while an argument moves into a call's callable parameter, which lends it for the call.
+    cb_lend: u64,
+    // The token after the start of an argument whose parameter lends a callable (lent_read), and
+    // after the start of any argument of a function call (whose parameter decides).
+    cb_arg_at: u64,
+    cb_call_arg: u64,
+    // Rebindings of a lent callback parameter (`mut call := f`) and the parameter each holds.
+    lent_ids: u64[],
+    lent_names: u8[][],
     // ty_tree's memo, by type id: the tree size plus nothing (0 is unknown).
     ty_tree_memo: u64[],
     lv_memo: LvMemo[],
@@ -10672,8 +10683,177 @@ fn holds_live_loan<a>(c: &a mut C, place: u64) -> bool {
     }
     return false;
 }
+// ---- Owning erasure and retention (docs/design/closures: `^Fn`, `keep`) ----
+// Whether a value of `ty` stored somewhere holds an erased closure that owns its environment
+// without a box: `Fn(..)` itself when `top`, or anywhere inside an option, vector, tuple or record
+// argument. A callable's own parameter types are lent for a call, and a boxed `^Fn` owns its box.
+fn unboxed_erasure<a>(c: &a mut C, ty: u64, top: bool) -> bool {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    k := ty_kind(&mut c, ty);
+    if k == 20 {
+        if (ty_env(&mut c, ty) != 0) || ((ty_mode(&mut c, ty) & CLOSURE_BOXED) != 0) {
+            return false;
+        }
+        return top;
+    }
+    if (k == 12) || (k == 25) || (k == 9) {
+        return false;
+    }
+    if (k == 10) || type_payload(k) {
+        if unboxed_erasure(&mut c, ty_arg(&mut c, ty), true) {
+            return true;
+        }
+    }
+    args := type_args(&mut c, ty);
+    for i in args.len() {
+        if unboxed_erasure(&mut c, args[i], true) {
+            return true;
+        }
+    }
+    return false;
+}
+fn refuse_unboxed_erasure<a, b>(c: &a mut C, ty: u64, top: bool, at: u64, what: &b [u8]) {
+    if (c.raw != 0) || !unboxed_erasure(&mut c, ty, top) {
+        return;
+    }
+    mut msg := copy_bytes(what);
+    push_bytes(&mut msg, " holds an erased closure that owns its environment, which needs a box of its own: write `^Fn(..)`");
+    diag_help(&mut c, "`^Fn(T) -> R` owns its closure in a box; build one with `^|x| ...`. A callback that is only called is a parameter `f: Fn(T) -> R` or `f: F`");
+    fail_at(&mut c, at, msg);
+}
+// A lent callback is read as a value at token `after - 1`: as a whole argument for a callable
+// parameter that lends it (c.cb_arg_at), or to bind it by name (`mut call := f;`), it stays lent.
+// Read anywhere else - returned, stored in a field or a collection, handed to a parameter that may
+// keep it - it is kept past the call.
+fn lent_read<a>(c: &a mut C, slot: u64, after: u64) {
+    nk := kind_at(&mut c, after);
+    whole := (nk == 44) || (nk == 41);
+    if whole && (c.cb_arg_at == after) {
+        return;
+    }
+    // An argument of a function or function value: its parameter decided (c.cb_arg_at above).
+    // One of a built-in method lends it for the call, unless the method stores its argument.
+    if whole && (c.cb_call_arg != after) && builtin_lends(&mut c, after - 1) {
+        return;
+    }
+    if (nk == 59) && (after >= 2) && is_at(&mut c, after - 2, ":=") {
+        return;
+    }
+    refuse_unmarked_retention(&mut c, slot);
+    return;
+}
+// Whether the argument at token `at` is one of a built-in call that does not store it:
+// `xs.sort_by(f)`, `xs.par_split(n, f)`, `parallel_with(f, g, h)`, but not `xs.push(f)`. A job
+// `parallel_spawn(f)` starts holds the closure's loans in its handle, which the borrow checker
+// follows past the call.
+fn builtin_lends<a>(c: &a mut C, at: u64) -> bool {
+    mut i := at;
+    mut depth := 0;
+    while i > 0 {
+        i -= 1;
+        k := kind_at(&mut c, i);
+        if (k == 41) || (k == 93) || (k == 125) {
+            depth += 1;
+        } else if (k == 40) || (k == 91) || (k == 123) {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    if (i == 0) || (kind_at(&mut c, i) != 40) || (kind_at(&mut c, i - 1) != 1) {
+        return false;
+    }
+    name := tok_text(&mut c, i - 1);
+    stores := u8[][copy_bytes("push"), copy_bytes("insert"), copy_bytes("push_front"), copy_bytes("push_back"),
+        copy_bytes("append"), copy_bytes("extend"), copy_bytes("set"), copy_bytes("send"), copy_bytes("replace"),
+        copy_bytes("write"), copy_bytes("store"), copy_bytes("put")];
+    for s in stores.len() {
+        if same(stores[s], name) {
+            return false;
+        }
+    }
+    return true;
+}
+// Whether `vstart..vend` is just the name of a lent callback (a parameter, or a rebinding of one).
+fn lent_rebinding<a>(c: &a mut C, vstart: u64, vend: u64) -> bool {
+    if (c.raw != 0) || (vend != vstart + 1) || (kind_at(&mut c, vstart) != 1) {
+        return false;
+    }
+    l := find_local(&mut c, tok_text(&mut c, vstart));
+    return (l != 0) && (c.locals[l - 1].param == 3);
+}
+// The parameter a lent rebinding of `vstart` holds, recorded for the new binding `slot`.
+fn lent_record<a>(c: &a mut C, vstart: u64, slot: u64) {
+    from := find_local(&mut c, tok_text(&mut c, vstart));
+    mut origin := c.locals[from - 1].name.copy();
+    old := c.locals[from - 1].id;
+    for k in c.lent_ids.len() {
+        if c.lent_ids[k] == old {
+            origin = c.lent_names[k].copy();
+        }
+    }
+    c.lent_ids.push(slot);
+    c.lent_names.push(origin);
+    return;
+}
+// Whether parameter `i` of the function being compiled is a lent callback, by its declared type: an
+// erased closure type, or a type parameter with a callable bound - in a specialisation, the
+// template's (a `T` bound to a closure is not a callback parameter).
+fn declared_lent<a>(c: &a mut C, ty: u64, i: u64) -> bool {
+    if c.current_spec != 0 {
+        template := c.specs[c.current_spec - 1].template;
+        if i < c.funcs[template].count {
+            formal := c.params[c.funcs[template].first + i];
+            fk := ty_kind(&mut c, formal);
+            if fk == 20 {
+                return (ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0;
+            }
+            return (fk == 9) && (callable_formal(&mut c, template, formal) != NO_TYPE);
+        }
+        return false;
+    }
+    k := ty_kind(&mut c, ty);
+    if k == 20 {
+        return (ty_env(&mut c, ty) == 0) && ((ty_mode(&mut c, ty) & CLOSURE_BOXED) == 0);
+    }
+    return (k == 9) && (param_callable(&mut c, ty) != NO_TYPE);
+}
+// A callback parameter of the function being compiled is moved: only into a call's own callable
+// parameter (c.cb_lend), which lends it for that call. Anything else keeps it past the call.
+fn refuse_unmarked_retention<a>(c: &a mut C, slot: u64) {
+    if (c.raw != 0) || (c.cb_lend != 0) {
+        return;
+    }
+    mut i := c.locals.len();
+    while i != 0 {
+        i -= 1;
+        if c.locals[i].id == slot {
+            if c.locals[i].param == 3 {
+                mut name := c.locals[i].name.copy();
+                for k in c.lent_ids.len() {
+                    if c.lent_ids[k] == slot {
+                        name = c.lent_names[k].copy();
+                    }
+                }
+                mut msg := copy_bytes("callback parameter `");
+                push_bytes(&mut msg, name);
+                push_bytes(&mut msg, "` is kept past the call: declare it `");
+                push_bytes(&mut msg, name);
+                push_bytes(&mut msg, ": keep ..`");
+                diag_help(&mut c, "a callback parameter is lent for the call; one the function returns or stores says so with `keep`, and its callers pass a closure that may outlive the call");
+                fail(&mut c, msg);
+            }
+            return;
+        }
+    }
+    return;
+}
 fn move_value<a>(c: &a mut C, v: Val) -> Val {
     materialise(&mut c, v.t, v.ty);
+    refuse_unmarked_retention(&mut c, v.t);
     // Shared references, byte views, and slices (`&T`, `&[u8]`, `&[T]`) are Copy (reborrowed
     // with sibling shared loans), so bindings, struct fields, and field reads stay usable.
     if c.raw == 0 {
@@ -17858,6 +18038,7 @@ fn builtin_drop_interface<a>(c: &a mut C) {
                 pos: 0,
                 raw: 0,
                 unsafe_fn: 0,
+                keeps: 0,
                 bounds: bounds,
                 constraints: requirements,
                 contract: id,
@@ -17920,6 +18101,7 @@ fn builtin_ordinal_interface<a>(c: &a mut C) {
                 pos: 0,
                 raw: 0,
                 unsafe_fn: 0,
+                keeps: 0,
                 bounds: bounds,
                 constraints: requirements,
                 contract: id,
@@ -24038,7 +24220,9 @@ fn decl<a>(c: &a mut C, pass: u64) {
                         fail(&mut c, "a typed enum's variants carry no payload: each is one discriminant of its integer type");
                     }
                     advance(&mut c);
+                    ty_at := c.pos;
                     ty = parse_type(&mut c);
+                    refuse_unboxed_erasure(&mut c, ty, true, ty_at, "a variant's payload");
                     expect(&mut c, ")");
                 }
                 // `Opaque = 0`: the variant's discriminant, kept as its token range and folded below.
@@ -24051,7 +24235,9 @@ fn decl<a>(c: &a mut C, pass: u64) {
                 }
             } else {
                 expect(&mut c, ":");
+                ty_at := c.pos;
                 ty = parse_type(&mut c);
+                refuse_unboxed_erasure(&mut c, ty, true, ty_at, "a field");
                 // `field: T where P`: the field's refinement (docs/design/refinements.md).
                 if is(&mut c, "where") {
                     advance(&mut c);
@@ -26269,6 +26455,7 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
                 pos: position,
                 raw: c.raw,
                 unsafe_fn: 0,
+                keeps: 0,
                 bounds: u64[],
                 constraints: u64[][],
                 contract: 0,
@@ -28507,6 +28694,11 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         fnval_hint: NO_TYPE,
         fnval_sym: u8[],
         fnval_slot: 0,
+        cb_lend: 0,
+        cb_arg_at: 0,
+        cb_call_arg: 0,
+        lent_ids: u64[],
+        lent_names: u8[][],
         ty_tree_memo: u64[],
         lv_memo: LvMemo[],
         ab_spent: u64[0; 7],
@@ -29973,6 +30165,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     c.no_range = 0;
     first := c.params.len();
     mut count := 0;
+    mut keeps := 0;
     mut ppreds := Pred[];
     mut pnames := u8[][];
     mut pdefaults := Pred[];
@@ -30121,7 +30314,23 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
             id := fresh(&mut c);
             bind(&mut c, p, ty, id, 0);
             last_local := c.locals.len() - 1;
-            c.locals[last_local].param = 1 + keep_param.u64();
+            // A callback parameter is lent for the call unless it is declared `keep` (3: lent). A kept
+            // erased closure outlives the call, so its type says what it may borrow: `Fn<Owned>`, a
+            // lifetime `Fn<s>`, or a type parameter whose closure type carries its own loans.
+            if keep_param && (c.raw == 0) && lent_parameter(&mut c, ty) && ((ty_mode(&mut c, ty) & CLOSURE_BOXED) == 0) {
+                diag_help(&mut c, "write `keep Fn<Owned>(..)` for a closure that borrows nothing, `keep Fn<s>(..)` for one that may borrow for lifetime `s`, or take `f: keep F` with `F: Fn(..)`");
+                fail_at(&mut c, at_param, "a kept callback parameter's type must say what its closure may borrow");
+            }
+            if keep_param {
+                c.locals[last_local].param = 2;
+                if count < 64 {
+                    keeps = keeps | (1 << count);
+                }
+            } else if declared_lent(&mut c, ty, count) {
+                c.locals[last_local].param = 3;
+            } else {
+                c.locals[last_local].param = 1;
+            }
             if c.debug != 0 {
                 n := c.debug_vars.len();
                 if n != 0 {
@@ -30150,7 +30359,9 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     }
     mut rpred := no_pred();
     if eat(&mut c, "->") {
+        ret_at := c.pos;
         ret = parse_type(&mut c);
+        refuse_unboxed_erasure(&mut c, ret, true, ret_at, "a function's result");
         if (public != 0) || (export != 0) || (c.current_impl != 0) {
             require_declared_errors(&mut c, ret);
         }
@@ -30292,6 +30503,7 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                     pos: position,
                     raw: raw,
                     unsafe_fn: unsafe_fn,
+                    keeps: keeps,
                     bounds: bounds,
                     constraints: constraints,
                     contract: 0,
@@ -31337,7 +31549,9 @@ fn interface_declaration<a>(c: &a mut C, pass: u64) {
         }
         mut ret := 1;
         if eat(&mut c, "->") {
+            ret_at := c.pos;
             ret = parse_type(&mut c);
+            refuse_unboxed_erasure(&mut c, ret, true, ret_at, "a method's result");
             require_declared_errors(&mut c, ret);
         }
         c.output_region = 0;
@@ -31385,6 +31599,7 @@ fn interface_declaration<a>(c: &a mut C, pass: u64) {
                     pos: 0,
                     raw: 0,
                     unsafe_fn: 0,
+                    keeps: 0,
                     bounds: bounds,
                     constraints: requirements,
                     contract: id,
@@ -36690,7 +36905,9 @@ fn static_declaration<a>(c: &a mut C, pass: u64) {
     if is(&mut c, "&") {
         static_refuse(&mut c, at_name, "a static cannot hold a borrow: a reference refers to storage some frame owns, and a static outlives every frame; store owned data");
     }
+    ty_at := c.pos;
     ty := parse_type(&mut c);
+    refuse_unboxed_erasure(&mut c, ty, true, ty_at, "a static");
     if pass == 2 {
         c.statics[i].ty = ty;
         if !is(&mut c, "=") {
@@ -39747,6 +39964,8 @@ fn ab_begin<a, b>(c: &a mut C, name: &b [u8], file: u64, pos: u64) {
     ab_end(&mut c);
     c.ab_name = copy_bytes(name);
     c.lv_memo = LvMemo[];
+    c.lent_ids = u64[];
+    c.lent_names = u8[][];
     c.ab_file = file;
     c.ab_pos = pos;
     c.ab_spec = c.current_spec;
@@ -49195,6 +49414,18 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
             if (argi < count) && (c.raw == 0) && lent_parameter(&mut c, c.params[template_first + argi]) {
                 c.lent_arg_at = astart + 1;
             }
+            // A callback handed on to a callable parameter not declared `keep` stays lent.
+            old_cb_arg := c.cb_arg_at;
+            old_cb_call := c.cb_call_arg.replace(astart + 1);
+            c.cb_arg_at = 0;
+            if (argi < count) && (c.raw == 0) && (argi >= 64 || (((c.funcs[f - 1].keeps >> argi) & 1) == 0)) {
+                cformal := c.params[template_first + argi];
+                cfk := ty_kind(&mut c, cformal);
+                if ((cfk == 20) && ((ty_mode(&mut c, cformal) & CLOSURE_BOXED) == 0)) || (cfk == 12)
+                    || ((cfk == 9) && (callable_formal(&mut c, f - 1, cformal) != NO_TYPE)) {
+                    c.cb_arg_at = astart + 1;
+                }
+            }
             shared_slice := shared_slice_argument(&mut c);
             if shared_slice != 0 {
                 mut want_shared := false;
@@ -49235,6 +49466,8 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                 v = expr_expected(&mut c, 0, want);
             }
             c.lent_arg_at = 0;
+            c.cb_arg_at = old_cb_arg;
+            c.cb_call_arg = old_cb_call;
             aend := c.pos;
             if argi < count {
                 spans[2 * argi] = astart;
@@ -49447,8 +49680,23 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
                 sources[argi] = v.t;
                 args[argi] = v.t;
             } else {
-                refuse_hidden_loan_argument(&mut c, v.t, v.ty, c.params[template_first + index]);
+                formal_ty := c.params[template_first + index];
+                refuse_hidden_loan_argument(&mut c, v.t, v.ty, formal_ty);
+                // Into a callable parameter not declared `keep`, a callback is lent for this call.
+                mut lend := 0;
+                if (index >= 64) || (((c.funcs[f - 1].keeps >> index) & 1) == 0) {
+                    fk := ty_kind(&mut c, formal_ty);
+                    if fk == 20 {
+                        lend = ((ty_mode(&mut c, formal_ty) & CLOSURE_BOXED) == 0).u64();
+                    } else if fk == 12 {
+                        lend = 1;
+                    } else if fk == 9 {
+                        lend = (callable_formal(&mut c, f - 1, formal_ty) != NO_TYPE).u64();
+                    }
+                }
+                old_lend := c.cb_lend.replace(lend);
                 held := move_value(&mut c, v);
+                c.cb_lend = old_lend;
                 sources[argi] = held.t;
                 args[argi] = held.t;
             }
@@ -50818,8 +51066,10 @@ fn indirect_call<a>(c: &a mut C, given: Val, opened: u64) -> Val {
         r := resource(&mut c, given.t);
         if (r != 0) && (c.resources[r - 1].base != 0) && (c.resources[r - 1].via == 0) {
             // An `FnOnce` in a field of a value owned here (a capture of an `FnOnce` body): the call
-            // moves it out of the field first.
+            // moves it out of the field first. Calling a callback is no retention.
+            old_lend := c.cb_lend.replace(1);
             value = move_value(&mut c, given);
+            c.cb_lend = old_lend;
         }
     }
     input := value.t;
@@ -50943,11 +51193,22 @@ fn indirect_call<a>(c: &a mut C, given: Val, opened: u64) -> Val {
                     reborrow = 0;
                 }
             }
+            // A callback handed on to a callable parameter of a function value stays lent.
+            old_cb_arg := c.cb_arg_at;
+            old_cb_call := c.cb_call_arg.replace(c.pos + 1);
+            sk := ty_kind(&mut c, signature[index]);
+            if (sk == 20) && ((ty_mode(&mut c, signature[index]) & CLOSURE_BOXED) == 0) {
+                c.cb_arg_at = c.pos + 1;
+            } else {
+                c.cb_arg_at = 0;
+            }
             if reborrow != 0 {
                 value = place(&mut c, reborrow - 1, 0);
             } else {
                 value = expr(&mut c, 0);
             }
+            c.cb_arg_at = old_cb_arg;
+            c.cb_call_arg = old_cb_call;
             aend := c.pos;
             expected := signature[index];
             if c.raw == 0 {
@@ -51001,7 +51262,12 @@ fn indirect_call<a>(c: &a mut C, given: Val, opened: u64) -> Val {
             types.push(actual);
             mut held := val(slot, actual);
             if borrowed == 0 {
+                // A callable parameter of a function value lends its argument for the call.
+                ek := ty_kind(&mut c, expected);
+                lend := ((ek == 20) && ((ty_mode(&mut c, expected) & CLOSURE_BOXED) == 0)).u64();
+                old_lend := c.cb_lend.replace(lend);
                 held = move_value(&mut c, value);
+                c.cb_lend = old_lend;
             }
             args.push(held.t);
             if eat(&mut c, ")") {
@@ -58776,7 +59042,9 @@ fn closure_literal<a>(c: &a mut C) -> Val {
         fail(&mut c, "a function literal's body is a block");
     }
     if eat(&mut c, "->") {
+        ret_at := c.pos;
         ret = parse_type(&mut c);
+        refuse_unboxed_erasure(&mut c, ret, true, ret_at, "a closure's result");
         if fn_form && !is(&mut c, "{") {
             diag_help(&mut c, "write it as a named function's: `fn(x: u64) -> u64 { x * 2 }`");
             fail(&mut c, "a function literal's body is a block");
@@ -67455,6 +67723,9 @@ fn primary_operand<a>(c: &a mut C, expected: u64) -> Val {
     if l != 0 {
         id := local_id(&mut c, l - 1);
         ty := local_ty(&mut c, l - 1);
+        if (c.locals[l - 1].param == 3) && (c.raw == 0) && (kind(&mut c) != 46) {
+            lent_read(&mut c, id, here_pos);
+        }
         if kind(&mut c) != 46 {
             observe(&mut c, id);
             // An untyped literal binding reads as its literal, so the use site may adopt a type.
@@ -75605,8 +75876,10 @@ fn statement_body<a>(c: &a mut C) {
             if typed_binding_ahead_at(&mut c, name_at) {
                 advance(&mut c);
                 old_lt := c.local_type.replace(1);
+                ty_at := c.pos;
                 ty := parse_type(&mut c);
                 c.local_type = old_lt;
+                refuse_unboxed_erasure(&mut c, ty, false, ty_at, "a binding's type");
                 // `x: T = v` and `mut x: T = v` declare a typed binding.
                 if is(&mut c, ":=") {
                     fail(&mut c, "`x: T := v` was removed in 0.4.0: a typed binding is `x: T = v` (`:=` is for an inferred type)");
@@ -75627,8 +75900,17 @@ fn statement_body<a>(c: &a mut C) {
                     }
                     require_type(&mut c, v.ty, ty);
                 }
+                lent := lent_rebinding(&mut c, vstart, vend);
+                old_lend := c.cb_lend.replace(lent.u64() | c.cb_lend);
                 held := bind_value(&mut c, v, ty);
+                c.cb_lend = old_lend;
                 bind(&mut c, name, ty, held.t, mutable);
+                if lent {
+                    lent_at := c.locals.len() - 1;
+                    c.locals[lent_at].param = 3;
+                    lent_slot := c.locals[lent_at].id;
+                    lent_record(&mut c, vstart, lent_slot);
+                }
                 // `x := 16` states `x == 16` for the rest of the block: what a refined parameter of
                 // the call below needs is often exactly the binding it is given.
                 if c.pv_on != 0 {
@@ -75730,11 +76012,21 @@ fn statement_body<a>(c: &a mut C) {
             }
         }
         vty := v.ty;
+        // `mut call := f` of a lent callback parameter: the binding holds the lent callback, under
+        // the same rule.
+        lent := lent_rebinding(&mut c, vstart, vend);
+        old_lend := c.cb_lend.replace(lent.u64() | c.cb_lend);
         mut v := bind_value(&mut c, v, vty);
+        c.cb_lend = old_lend;
         bind(&mut c, name, v.ty, v.t, mutable);
         // Where the binding is written: a diagnostic about its value names it there.
         last_local := c.locals.len() - 1;
         c.locals[last_local].at = name_at;
+        if lent {
+            c.locals[last_local].param = 3;
+            lent_slot := c.locals[last_local].id;
+            lent_record(&mut c, vstart, lent_slot);
+        }
         if c.pv_on != 0 {
             nm := tok_text(&mut c, name_at);
             pv_ir_value(&mut c, nm, vstart, vend);
@@ -79130,6 +79422,7 @@ fn host_fn<a, b>(c: &a mut C, name: &b [u8], ret: u64) {
                 pos: 0,
                 raw: 0,
                 unsafe_fn: 0,
+                keeps: 0,
                 bounds: u64[],
                 constraints: u64[][],
                 contract: 0,
@@ -80546,7 +80839,7 @@ pub fn source_digest<a>(data: &a [u8]) -> u8[] {
 // Format 18 separates lexical safety at a call from the privilege of the defining module.
 // Format 19 adds a separate suspension claim and its inferred effect. Format 20 writes an
 // interface's methods in declaration order, the vtable slot order.
-const IFACE_VERSION: u64 = 20;
+const IFACE_VERSION: u64 = 21;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -81970,6 +82263,7 @@ fn iface_enc_fn<a>(c: &a mut C, index: u64, deps: &a mut u64[], text: &a mut u8[
     }
     iface_w1(&mut body_bytes, strict);
     iface_w1(&mut body_bytes, c.funcs[index].unsafe_fn);
+    iface_wv(&mut body_bytes, c.funcs[index].keeps);
     iface_wv(&mut body_bytes, params.len());
     for i in params.len() {
         iface_type(&mut c, &mut body_bytes, &mut deps, params[i]);
@@ -83754,6 +84048,7 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
     if unsafe_fn > 1 {
         iface_bad(&mut p, "invalid function safety obligation");
     }
+    keeps := iface_rv(&mut p);
     if p.phase == 0 {
         iface_rt_indent(&mut p, indent);
         if unsafe_fn != 0 {
@@ -83925,6 +84220,7 @@ fn iface_rec_fn<a>(c: &a mut C, p: &a mut IR, home: &a [u8], module: &a [u8], in
         pos: 0,
         raw: raw_flag,
         unsafe_fn: unsafe_fn,
+        keeps: keeps,
         bounds: bounds,
         constraints: reqs,
         contract: contract,
@@ -87085,6 +87381,11 @@ pub fn main() -> u64 {
         fnval_hint: NO_TYPE,
         fnval_sym: u8[],
         fnval_slot: 0,
+        cb_lend: 0,
+        cb_arg_at: 0,
+        cb_call_arg: 0,
+        lent_ids: u64[],
+        lent_names: u8[][],
         ty_tree_memo: u64[],
         lv_memo: LvMemo[],
         ab_spent: u64[0; 7],

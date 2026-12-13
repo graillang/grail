@@ -100,8 +100,8 @@ error: this closure captures `k`, so it is not a function pointer `fn(..)`: a fu
 So a parameter that only calls what it is given takes `Fn(..)`; take `fn(..)` only when a raw
 function pointer is what you need.
 
-Closures have the type `Fn(params) -> result`, so they can be passed to and returned from
-functions. A closure borrows what it captures: `add_offset` reads `offset` where it lives, and a
+Closures have the type `Fn(params) -> result`, so they can be passed to functions, and returned
+or stored boxed as `^Fn(params) -> result`. A closure borrows what it captures: `add_offset` reads `offset` where it lives, and a
 closure that writes a capture borrows it exclusively, so the caller sees the writes. The borrow
 lasts until the closure's last use, as a reference's does. A closure that must outlive what it
 uses - returned like `make_adder`'s, stored, or handed to a thread - takes the values with a
@@ -180,9 +180,25 @@ fn adder(k: u64) -> ^Fn(u64) -> u64 {
 struct Job { run: ^FnMut() -> u64 }
 ```
 
-A boxed closure is called like any other and lent to an `Fn(..)` parameter as it is. A callback
-parameter the function keeps past the call - returns or stores - is declared `keep`:
-`fn remember<F: Fn() -> u64>(f: keep F) -> F`.
+A boxed closure is called like any other and lent to an `Fn(..)` parameter as it is. An erased
+closure that is stored or returned is always boxed. A field, a result, a static or an element of
+type `Fn(..)` is refused (E6211); write `^Fn(..)`. A closure literal given where a `^Fn` is
+expected is boxed there.
+
+A callback parameter (`f: Fn(..)`, or `f: F` with a callable bound) is lent for the call. The
+function may call it, bind it to a local (`mut call := f;`) and pass it on to another callable
+parameter. A function that keeps it past the call - returns it, stores it in a field or a
+collection, or hands it to a parameter that keeps it - declares it `keep` (E6212):
+
+```grl
+fn remember<F: Fn() -> u64>(f: keep F) -> F { f }
+struct Job { run: ^FnMut() -> u64 }
+fn job(f: keep FnMut<Owned>() -> u64) -> Job { Job { run: f } }
+```
+
+A kept closure outlives the call, so its type says what it may borrow: `Fn<Owned>(..)` (nothing),
+`Fn<s>(..)` (storage of lifetime `s`), or a type parameter, whose closure type carries its loans
+to the caller. `f: keep Fn(..)` alone is refused (E6213).
 
 ## Capturing a borrowed value
 
@@ -298,21 +314,21 @@ lives (this is how `map.keys()` works); one that also captured `&b Other`, or an
 is not. A closure that captures no borrow at all is always `Owned`.
 
 A lifetime may stand in the list too: `Fn<s>() -> u64` borrows only from `s`, and a record labelled
-`s` (`struct Holder<s> { items: (Fn<s>() -> u64)[] }`) may keep it - the record then keeps the
-closure's borrows alive for as long as it lives. A closure parameter without `Owned` or a lifetime
-borrows for the call: the callee may call it and pass it on, but not return or store it.
+`s` (`struct Holder<s> { items: (^Fn<s>() -> u64)[] }`) may keep it - the record then keeps the
+closure's borrows alive for as long as it lives. A closure parameter is lent for the call unless it
+is declared `keep`, and a kept one says `Owned` or a lifetime.
 
 They combine (`FnMut<Send, Owned>() -> R` is what `pool::spawn` takes). They are checked where a
 closure expression meets the type - the captures are known there - and carried by the type from
 then on. A bare `Fn(..)` states none of them: it is not `Send` or `Share`, so a record with a
-`Fn(..)` field cannot cross a thread, and a parameter typed `Fn(..)` cannot be handed to one that
+`^Fn(..)` field cannot cross a thread, and a parameter typed `Fn(..)` cannot be handed to one that
 asks for `Fn<Send>`:
 
 ```grl
 struct Work {
-    run: Fn<Send>() -> u64
+    run: ^Fn<Send>() -> u64
 } // a Work may now be sent to a worker
-fn start<R: Send + Owned>(f: FnMut<Send, Owned>() -> R) -> Job<R> {
+fn start<R: Send + Owned>(f: keep FnMut<Send, Owned>() -> R) -> Job<R> {
     parallel_spawn(f)
 }
 ```

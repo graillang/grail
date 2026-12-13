@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Breaking: owning erasure and retention are explicit.** A field, a result, a static or an element whose type is an erased closure `Fn(..)` is refused (E6211); write `^Fn(..)` (a closure literal converts there). A callback parameter that a function returns, stores or hands to a keeping parameter is declared `keep` (E6212). A kept erased closure's type says what it may borrow (`keep Fn<Owned>(..)`, `keep Fn<s>(..)` or `keep F`; E6213). The library is migrated: `Iter::step` is `^FnMut`, the adapters and `pool::spawn`/`thread::spawn` take `keep` callbacks. Interfaces carry each function's `keep` parameters (format 21). [Book](book/chapters/closures.md#boxed-closures-fn).
+
 - **Release builds tuned for x86-64 under ThinLTO:** the link's code generation now targets the same CPU as `--lto=off` (it targeted none), so release loops unroll and vectorise as clang's do (dot products −37% instructions, fnv −17%, matmul −8%). A boxed enum's inline payload is written straight into its box. [Numbers](docs/design/performance-1.0.md).
 
 - **Unsafe policy:** `[package] unsafe = "forbid"` makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign function declaration and foreign link request in the package's sources and tests a separate error (E6134). Dependencies keep their own policy. Module interfaces record the policy and each unsafe site, which `grail iface dump` and edit receipts show. [Details](docs/packages.md#unsafe-code).
@@ -263,7 +265,7 @@ decision.
 
 - **Places:** A mutating method at the end of a projection through several indexes (`self.nodes[n].values[at].replace(v)`) borrows every element on the way for writing; it was refused as a write through a shared borrow.
 
-- **Closures:** `^Fn(..) -> R` is an erased closure that owns its environment in a box, built with `^closure` (`fn adder(k: u64) -> ^Fn(u64) -> u64 { ^[copy k] |x| x + k }`); `f: keep F` marks a callback parameter the function keeps past the call. Unboxed owning erasure and unmarked retention are refused once the bootstrap seed accepts both forms. [Book](book/chapters/closures.md#boxed-closures-fn).
+- **Closures:** `^Fn(..) -> R` is an erased closure that owns its environment in a box, built with `^closure` (`fn adder(k: u64) -> ^Fn(u64) -> u64 { ^[copy k] |x| x + k }`); `f: keep F` marks a callback parameter the function keeps past the call. Both are enforced (E6211, E6212). [Book](book/chapters/closures.md#boxed-closures-fn).
 
 - **Faster development builds:** the native backend keeps short-lived temporaries in free scratch registers instead of frame slots and addresses a field from its base register (`movq %rax,8(%rbx)`) instead of through a parked address. A SipHash round written as a `&mut self` method runs 38% fewer instructions. [Numbers](docs/design/performance-1.0.md).
 

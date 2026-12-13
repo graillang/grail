@@ -264,8 +264,10 @@ captured value away (`[move job] || job`) is `FnOnce` and runs once. Take `F: Fn
 callback called at most once; it accepts every closure. A borrow in a capture list can name a field
 path (`[&v.a]`), leaving the rest of the record usable.
 
-**Pending (places).** Callback parameters are non-escaping by default; storing different closures
-behind one type boxes them explicitly (`^Fn`).
+**Live.** Callback parameters are lent for the call: call them, bind them, pass them on. A function
+that returns or stores one says `keep` (`f: keep F`, or `f: keep Fn<Owned>(..)`), and an erased
+closure that is stored or returned is boxed explicitly (`^Fn(..)`); a closure literal converts
+where `^Fn` is expected.
 
 ## Generics and `dyn`
 
