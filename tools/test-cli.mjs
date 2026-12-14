@@ -1373,4 +1373,81 @@ if (process.platform === 'linux') {
   assert.equal(ran.stdout, '55\n');
   checks++;
 }
+// Upward grail.toml discovery: project commands invoked from nested subdirectories find the
+// enclosing manifest, write output under <project>/target, and rebase relative `grail add --path`.
+{
+  const root = join(work, 'upward-manifest');
+  const app = join(root, 'app');
+  const dep = join(root, 'dep');
+  const sub = join(app, 'src', 'sub');
+  const testsDir = join(app, 'tests');
+  mkdirSync(sub, { recursive: true });
+  mkdirSync(testsDir, { recursive: true });
+  mkdirSync(join(dep, 'src'), { recursive: true });
+
+  writeFileSync(join(dep, 'grail.toml'), '[package]\nname = "dep"\nversion = "0.1.0"\n\n[exports]\ndep = ["answer"]\n');
+  writeFileSync(join(dep, 'src', 'dep.grl'), 'module dep;\npub fn answer() -> u64 { return 42; }\n');
+
+  writeFileSync(join(app, 'grail.toml'), '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.grl"\n');
+  writeFileSync(join(app, 'src', 'helper.grl'), 'module helper;\npub fn base() -> u64 { return 7; }\n');
+  writeFileSync(join(app, 'src', 'main.grl'), 'use helper;\nfn main() { println(helper::base()); }\n');
+  writeFileSync(join(testsDir, 'smoke.grl'), 'use helper;\nfn main() { assert(helper::base() == 7); }\n');
+
+  const env = { ...process.env, GRAIL_COLOR: 'never' };
+
+  // check / build / run from src/sub
+  const chk = spawnSync(grail, ['check'], { cwd: sub, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(chk.status, 0, chk.stdout + chk.stderr);
+  checks++;
+
+  const bld = spawnSync(grail, ['build'], { cwd: sub, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(bld.status, 0, bld.stdout + bld.stderr);
+  assert.ok(existsSync(join(app, 'target', 'app')), 'expected binary in <root>/target/app');
+  assert.ok(!existsSync(join(sub, 'target')), 'must not create target/ inside src/sub');
+  checks++;
+
+  const ran = spawnSync(grail, ['run'], { cwd: sub, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+  assert.equal(ran.stdout.trim(), '7');
+  checks++;
+
+  // grail test from src/sub (discovers <root>/tests/) and grail test smoke.grl from tests/
+  const tst = spawnSync(grail, ['test'], { cwd: sub, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(tst.status, 0, tst.stdout + tst.stderr);
+  assert.ok(tst.stdout.includes('passed 1 failed 0'), tst.stdout + tst.stderr);
+  assert.ok(!existsSync(join(sub, 'target')), 'grail test must not create target/ in src/sub');
+  checks++;
+
+  const tstOne = spawnSync(grail, ['test', 'smoke.grl'], { cwd: testsDir, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(tstOne.status, 0, tstOne.stdout + tstOne.stderr);
+  assert.ok(tstOne.stdout.includes('passed 1 failed 0'), tstOne.stdout + tstOne.stderr);
+  checks++;
+
+  // grail add --path ../../../dep from app/src/sub -> writes { path = "../dep" } into app/grail.toml
+  const added = spawnSync(grail, ['add', '--path', '../../../dep'], { cwd: sub, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(added.status, 0, added.stdout + added.stderr);
+  const manifestAfterAdd = readFileSync(join(app, 'grail.toml'), 'utf8');
+  assert.ok(manifestAfterAdd.includes('path = "../dep"'), manifestAfterAdd);
+  assert.ok(existsSync(join(app, 'grail.lock')), 'expected grail.lock at project root');
+  checks++;
+
+  // grail tree & grail update from src/sub
+  const tree = spawnSync(grail, ['tree'], { cwd: sub, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(tree.status, 0, tree.stdout + tree.stderr);
+  assert.ok(tree.stdout.includes('dep 0.1.0'), tree.stdout + tree.stderr);
+  checks++;
+
+  // Use the added dependency from src/main.grl and run from src/sub
+  writeFileSync(join(app, 'src', 'main.grl'), 'use helper;\nuse dep;\nfn main() { println(helper::base() + dep::answer()); }\n');
+  const ranDep = spawnSync(grail, ['run'], { cwd: sub, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(ranDep.status, 0, ranDep.stdout + ranDep.stderr);
+  assert.equal(ranDep.stdout.trim(), '49');
+  checks++;
+
+  // grail remove dep from src/sub
+  const removed = spawnSync(grail, ['remove', 'dep'], { cwd: sub, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(removed.status, 0, removed.stdout + removed.stderr);
+  assert.ok(!readFileSync(join(app, 'grail.toml'), 'utf8').includes('dep ='), 'dep should be removed');
+  checks++;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

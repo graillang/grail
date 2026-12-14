@@ -187,6 +187,15 @@ fn drive_letter<a>(path: &a [u8]) -> bool {
     }
     return (65 <= path[0]) && (path[0] <= 90) || (97 <= path[0]) && (path[0] <= 122);
 }
+fn is_abs_path<a>(path: &a [u8]) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    if is_sep(path[0].u64()) {
+        return true;
+    }
+    return drive_letter(path) && (path.len() >= 3) && is_sep(path[2].u64());
+}
 fn is_sep(ch: u64) -> bool {
     return (ch == 47) || (ch == 92);
 }
@@ -8893,8 +8902,9 @@ fn interpret_program<a, b, d, e, g>(h: &a Home, entry: &b [u8], modules: &d u8[]
         say("grail: --check runs the x86_64 word stream; use the default target");
         return 2;
     }
-    host::mkdir("target");
-    asm := path_join("target", cat(basename(entry), ".check.s"));
+    tdir := path_join(pkg::find_root(), "target");
+    host::mkdir(tdir);
+    asm := path_join(tdir, cat(basename(entry), ".check.s"));
     base := build_argv(&h, entry, &modules, asm[..], target, flags, rules: rules);
     mut argv := u8[][];
     argv.push(item(&base, 0));
@@ -8965,7 +8975,11 @@ fn build<a, b>(args: &a u8[][], o: &b mut Options) -> u64 {
     if (o.json != 0) && eq(host::arg(1), "build") {
         return watch_cycle(&h, o, 2, 1);
     }
-    host::mkdir("target");
+    if o.file.len() == 0 {
+        host::mkdir(path_join(pkg::find_root(), "target"));
+    } else {
+        host::mkdir("target");
+    }
     // `--diagnostics-json FILE`: the driver starts the file, the compiler appends to it. Read out
     // of the options once, because the call below holds the options mutably.
     mut listener := copy(o.diag);
@@ -9261,7 +9275,7 @@ fn build_pass_inner<a, b, c>(h: &a Home, o: &b mut Options, diag: &c [u8]) -> u6
     }
     if o.output.len() == 0 {
         name := copy(p.name);
-        o.output = path_join("target", name);
+        o.output = path_join(path_join(pkg::find_root(), "target"), name);
     }
     return compile(
         h: &h,
@@ -9357,7 +9371,11 @@ fn check_command<a>(given: &a u8[][]) -> u64 {
     if o.json != 0 {
         return watch_cycle(&h, &mut o, 1, 1);
     }
-    host::mkdir("target");
+    if o.file.len() == 0 {
+        host::mkdir(path_join(pkg::find_root(), "target"));
+    } else {
+        host::mkdir("target");
+    }
     // `--diagnostics-json FILE`: the driver starts the file, the compiler appends to it, and nothing
     // is printed - the file is the whole report. Read out of the options once, because the call
     // below holds them.
@@ -9399,7 +9417,7 @@ fn check_pass<a, b, c>(h: &a Home, o: &b Options, diag: &c [u8]) -> u64 {
         return 1;
     }
     name := copy(p.name);
-    out := path_join("target", name);
+    out := path_join(path_join(pkg::find_root(), "target"), name);
     return compile_mode(
         h: &h,
         entry: p.entry[..],
@@ -9449,7 +9467,7 @@ struct Diag {
 fn planned_files() -> u8[][] {
     mut files := u8[][];
     mut err := u8[];
-    p := pkg::plan_at(u8[], 0, &mut err);
+    p := pkg::plan_at(pkg::find_root(), 0, &mut err);
     if p.name.len() == 0 {
         return files;
     }
@@ -9508,10 +9526,11 @@ fn watch_inputs<a, b, c>(h: &a Home, o: &b Options, project: &c u8[][]) -> u8[][
     } else {
         // The plan is the set. The manifest, the lock and a listing of `src/` are only how a change
         // to the plan itself - a new dependency, a new module - is noticed: the next cycle re-plans.
-        files.push(copy("grail.toml"));
-        files.push(copy("grail.lock"));
+        root := pkg::find_root();
+        files.push(path_join(root, "grail.toml"));
+        files.push(path_join(root, "grail.lock"));
         mut listed := u8[][];
-        collect("src", &mut listed);
+        collect(path_join(root, "src"), &mut listed);
         for i in listed.len() {
             files.push(item(&listed, i));
         }
@@ -9547,13 +9566,14 @@ fn build_output<a>(o: &a Options) -> u8[] {
     if o.file.len() != 0 {
         return path_join("target", basename(o.file));
     }
+    root := pkg::find_root();
     mut err := u8[];
-    p := pkg::plan_at(u8[], 0, &mut err);
+    p := pkg::plan_at(root.copy(), 0, &mut err);
     if p.name.len() == 0 {
         return u8[];
     }
     name := copy(p.name);
-    return path_join("target", name);
+    return path_join(path_join(root, "target"), name);
 }
 // Run the same pass with its listener attached. Keep package-manager, linker and other
 // driver messages on stderr even on early exit; only this process writes the JSON stream.
@@ -9588,7 +9608,11 @@ fn json_pass<a>(diag: &a [u8]) -> u64 {
 // One cycle: a fresh structured-diagnostics file, the check or build, then the
 // report. `mode` is 1 for check, 2 for build.
 fn watch_cycle<a, b>(h: &a Home, o: &b mut Options, mode: u64, cycle: u64) -> u64 {
-    host::mkdir("target");
+    mut tdir := copy("target");
+    if o.file.len() == 0 {
+        tdir = path_join(pkg::find_root(), "target");
+    }
+    host::mkdir(tdir);
     if o.json != 0 {
         mut event := cat("{\"version\":1,\"event\":\"start\",\"cycle\":", decimal(cycle));
         if mode == 1 {
@@ -9602,7 +9626,7 @@ fn watch_cycle<a, b>(h: &a Home, o: &b mut Options, mode: u64, cycle: u64) -> u6
     mut diag := copy(o.diag);
     mut own := u8[];
     if diag.len() == 0 {
-        own = claim_directory("target/watch-");
+        own = claim_directory(path_join(tdir, "watch-"));
         if own.len() != 0 {
             diag = path_join(own, "records");
         }
@@ -9916,7 +9940,7 @@ fn run_command<a>(args: &a u8[][]) -> u64 {
     }
     mut command := u8[][];
     out := copy(o.output);
-    if starts(out, "/") {
+    if is_abs_path(out) {
         command.push(out);
     } else {
         command.push(path_join(".", out));
@@ -10292,7 +10316,7 @@ fn test_program<a, b, d>(o: &a TestOptions, file: &b [u8], rules: &d mut u8[]) -
         h.roots.push(item(&o.roots, r));
     }
     mut modules := u8[][];
-    if host::exists("grail.toml") != 0 {
+    if pkg::has_manifest() {
         p := pkg::plan(1);
         if p.name.len() == 0 {
             return EditFile[];
@@ -10381,7 +10405,7 @@ fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> TestResu
     // too, which no other build sees (docs/packages.md): the plan grail.lock already resolved.
     mut modules := u8[][];
     mut rules := u8[];
-    if host::exists("grail.toml") != 0 {
+    if pkg::has_manifest() {
         p := pkg::plan(1);
         rules = p.rules.copy();
         if p.name.len() == 0 {
@@ -10401,7 +10425,12 @@ fn test_run_here<a, b>(h: &a Home, o: &a TestOptions, file: &b [u8]) -> TestResu
     if status != 0 {
         return TestResult { status: status, executed: false };
     }
-    mut one := u8[][path_join(".", out)];
+    mut one := u8[][];
+    if is_abs_path(out) {
+        one.push(copy(out));
+    } else {
+        one.push(path_join(".", out));
+    }
     mut environment := u8[][];
     inherited := host::environment();
     for i in inherited.len() {
@@ -10484,10 +10513,15 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
     if h.runtime.len() == 0 {
         return 1;
     }
+    root := pkg::find_root();
     mut files := u8[][];
     if o.paths.len() != 0 {
+        cwd := host::cwd();
         for i in o.paths.len() {
-            x := item(&o.paths, i);
+            mut x := item(&o.paths, i);
+            if (root.len() != 0) && !is_abs_path(x) {
+                x = path_join(cwd, x);
+            }
             if ends(x, ".grl") {
                 files.push(x);
             } else {
@@ -10495,7 +10529,7 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
             }
         }
     } else {
-        collect("tests", &mut files);
+        collect(path_join(root, "tests"), &mut files);
     }
     // Freeze a sorted, deduplicated plan. Keep .. components (which can cross symlinks).
     mut order := u64[];
@@ -10539,14 +10573,16 @@ fn test_command<a>(args: &a u8[][]) -> u64 {
         say("grail test: no tests found (put programs in tests/)");
         return 1;
     }
-    host::mkdir("target");
+    tdir := path_join(root, "target");
+    host::mkdir(tdir);
     if ((o.trace.len() != 0) || (o.replay.len() != 0)) && (selected.len() != 1) {
         say("grail test: schedule trace and replay require exactly one case");
         return 1;
     }
     if !o.json && (o.schedule.len() != 0) { say2("schedule seed ", o.schedule); }
-    host::mkdir("target/tests");
-    dir := claim_directory("target/tests/run-");
+    ttdir := path_join(tdir, "tests");
+    host::mkdir(ttdir);
+    dir := claim_directory(path_join(ttdir, "run-"));
     if dir.len() == 0 {
         say("error[E6101]: test work paths are not unique");
         return 1;

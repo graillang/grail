@@ -4387,6 +4387,135 @@ fn say<a>(a: &a [u8]) {
 fn manifest_path<a>(dir: &a [u8]) -> u8[] {
     return path_join(dir, "grail.toml");
 }
+fn is_abs_pkg<a>(p: &a [u8]) -> bool {
+    if p.len() == 0 {
+        return false;
+    }
+    if is_sep(p[0].u64()) {
+        return true;
+    }
+    if (p.len() >= 3) && (p[1] == ':') && is_sep(p[2].u64()) {
+        return true;
+    }
+    return false;
+}
+fn parent_dir<a>(p: &a [u8]) -> u8[] {
+    mut end := p.len();
+    while (end > 1) && is_sep(p[end - 1].u64()) {
+        if (end == 3) && (p[1] == ':') {
+            break;
+        }
+        end -= 1;
+    }
+    if end == 0 {
+        return u8[];
+    }
+    if (end == 1) && is_sep(p[0].u64()) {
+        return u8[];
+    }
+    if (end == 3) && (p[1] == ':') && is_sep(p[2].u64()) {
+        return u8[];
+    }
+    mut i := end;
+    while i > 0 {
+        i -= 1;
+        if is_sep(p[i].u64()) {
+            if i == 0 {
+                return head_from(p, 0, 1);
+            }
+            if (i == 2) && (p[1] == ':') {
+                return head_from(p, 0, 3);
+            }
+            return head_from(p, 0, i);
+        }
+    }
+    return u8[];
+}
+// Walk up from the current directory looking for a `grail.toml`.
+// Returns "" when `grail.toml` is in `.` or absent from all ancestors,
+// or the enclosing ancestor directory path when invoked from a subdirectory.
+pub fn find_root() -> u8[] {
+    if host::exists("grail.toml") != 0 {
+        return copyb("");
+    }
+    mut cur := host::cwd();
+    if cur.len() == 0 {
+        return copyb("");
+    }
+    for step in 64 {
+        parent := parent_dir(cur);
+        if (parent.len() == 0) || eqb(parent, cur) {
+            return copyb("");
+        }
+        if host::exists(manifest_path(parent)) != 0 {
+            return parent;
+        }
+        cur = parent;
+    }
+    return copyb("");
+}
+pub fn has_manifest() -> bool {
+    return (host::exists("grail.toml") != 0) || (find_root().len() != 0);
+}
+// Rewrite a relative `--path` supplied from a subdirectory so it is relative to `root`.
+fn rel_from_root_path<a, b>(root: &a [u8], rel: &b [u8]) -> u8[] {
+    if (root.len() == 0) || (rel.len() == 0) || is_abs_pkg(rel) {
+        return copyb(rel);
+    }
+    cwd := host::cwd();
+    mut rlen := root.len();
+    while (rlen > 1) && is_sep(root[rlen - 1].u64()) {
+        rlen -= 1;
+    }
+    if (cwd.len() <= rlen) || !is_sep(cwd[rlen].u64()) {
+        return copyb(rel);
+    }
+    for i in rlen {
+        if cwd[i] != root[i] {
+            return copyb(rel);
+        }
+    }
+    sub := tail_from(cwd, rlen + 1);
+    combined := path_join(sub, rel);
+    mut parts := u8[][];
+    mut i: u64 = 0;
+    while i < combined.len() {
+        while (i < combined.len()) && is_sep(combined[i].u64()) {
+            i += 1;
+        }
+        start := i;
+        while (i < combined.len()) && !is_sep(combined[i].u64()) {
+            i += 1;
+        }
+        if i == start {
+            continue;
+        }
+        seg := head_from(combined, start, i);
+        if eqb(seg, ".") {
+            continue;
+        }
+        if eqb(seg, "..") {
+            if (parts.len() != 0) && !eqb(parts[parts.len() - 1], "..") {
+                parts.pop();
+            } else {
+                parts.push(seg);
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.len() == 0 {
+        return copyb(".");
+    }
+    mut out := u8[];
+    for k in parts.len() {
+        if k != 0 {
+            out.push('/');
+        }
+        pushb(&mut out, parts[k]);
+    }
+    return out;
+}
 fn lock_path<a>(dir: &a [u8]) -> u8[] {
     return path_join(dir, "grail.lock");
 }
@@ -4425,11 +4554,12 @@ fn empty_manifest() -> Manifest {
 fn load_manifest_at<a, b>(dir: &a [u8], err: &b mut u8[]) -> Manifest {
     mut text := file_read(manifest_path(dir));
     if text.len() == 0 {
-        mut shown := copyb(".");
+        mut msg := u8[];
         if dir.len() != 0 {
-            shown = copyb(dir);
+            msg = catb("no grail.toml in ", dir);
+        } else {
+            msg = copyb("no grail.toml in . (or any parent directory)");
         }
-        mut msg := catb("no grail.toml in ", shown);
         set_err(err, msg);
         return empty_manifest();
     }
@@ -4993,7 +5123,7 @@ fn module_decl_of<a>(path: &a [u8]) -> u8[] {
 // Load, validate against the manifest, verify the store, and collect the module set.
 pub fn plan(dev: u64) -> Plan {
     mut err := u8[];
-    p := plan_at(copyb(""), dev, &mut err);
+    p := plan_at(find_root(), dev, &mut err);
     if err.len() != 0 {
         fail(&mut err);
     }
@@ -5499,7 +5629,7 @@ fn update_command<a>(args: &a u8[][]) -> u64 {
             names.push(a);
         }
     }
-    dir := copyb("");
+    dir := find_root();
     mut err := u8[];
     m := load_manifest_at(dir, &mut err);
     if m.name.len() == 0 {
@@ -5599,7 +5729,7 @@ fn report_locked<a>(l: &a Lock) {
 fn fetch_command<a>(args: &a u8[][]) -> u64 {
     offline := has_flag(&args, "--offline").u64();
     force := has_flag(&args, "--force");
-    dir := copyb("");
+    dir := find_root();
     mut err := u8[];
     m := load_manifest_at(dir, &mut err);
     if m.name.len() == 0 {
@@ -5717,7 +5847,7 @@ fn checkout_failed<a, b>(n: &a LNode, got: &b [u8]) -> u8[] {
 }
 // `grail tree` — the resolved graph, depth-first, from the lock.
 fn tree_command<a>(args: &a u8[][]) -> u64 {
-    dir := copyb("");
+    dir := find_root();
     mut err := u8[];
     mut l := lock_new(u8[]);
     if !parse_lock_at(dir, &mut l) {
@@ -5947,7 +6077,10 @@ fn add_command<a>(args: &a u8[][]) -> u64 {
         }
         i += 1;
     }
-    dir := copyb("");
+    dir := find_root();
+    if (kind == KIND_PATH) && (dir.len() != 0) {
+        path = rel_from_root_path(dir, path);
+    }
     mut err := u8[];
     m := load_manifest_at(dir, &mut err);
     if m.name.len() == 0 {
@@ -6155,7 +6288,7 @@ fn remove_command<a>(args: &a u8[][]) -> u64 {
         say("usage: grail remove NAME");
         return 1;
     }
-    dir := copyb("");
+    dir := find_root();
     mut err := u8[];
     m := load_manifest_at(dir, &mut err);
     if m.name.len() == 0 {

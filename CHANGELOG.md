@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Project discovery from subdirectories:** `grail build`, `check`, `run`, `test`, `add`, `remove`, `update`, `fetch` and `tree` now walk up parent directories to find the enclosing `grail.toml`, writing build output under `<project>/target/` and rebasing relative `grail add --path` arguments against the project root.
+
 - **Checking interpreter: the whole corpus.** `grail run --check` now runs SIMD vector operations (as the scalar lanes that define them) and reports what a checked run deliberately leaves to the host - a foreign function, the file system, a child process, the network, or more instructions than the budget - as `outside the checked subset: KIND (detail)`. `bun tools/test-check.mjs` fails on anything else, so every runnable corpus case is either checked (1239 of 1283) or outside the subset for a documented reason (docs/testing.md, "The checked subset"); long cases run with a larger budget and CI runs three shards.
 
 - **f-string holes and evaluation order:** a hole reading the binding being assigned or called on (`v[i].file = f"{v[i].want_file}"`, `x.add(f"{x.len()}")`) is read before the target's loan is taken, as `format`'s arguments are. It is no longer refused.

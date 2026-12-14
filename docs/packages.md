@@ -12,8 +12,9 @@ page is the reference.
 | `grail.toml` | you, `grail new`, `grail add`, `grail remove` | everything |
 | `grail.lock` | `grail update`, `grail add`, `grail remove` | `build`, `check`, `run`, `test`, `fetch`, `tree` |
 
-A project is a directory holding `grail.toml`. `grail build` reads the manifest and the lock in
-the working directory; it does not search parent directories.
+A project is a directory holding `grail.toml`. Project commands (`grail build`, `check`, `run`,
+`test`, `add`, `remove`, `update`, `fetch`, `tree`) look for `grail.toml` in the working directory
+and walk up parent directories until they find one, writing build output under `<project>/target/`.
 
 ## `grail.toml`
 
