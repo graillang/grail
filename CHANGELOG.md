@@ -1,10 +1,13 @@
-## 1.0 (not yet released): summary and migration from 0.6
+## Unreleased
 
-Grail 1.0 is the redesign recorded in the [foundations plan](docs/design/foundations-plan.md):
-0.6 was a prototype, and no source or binary compatibility with it is kept. This section is the
-summary by area, with what to change in 0.6 code; every change has its own entry, with details and
-links, under **Unreleased** below. Section 9 of the plan gives the implementation status of each
-decision.
+## [0.7.0] (2026-12-14)
+
+First pre-1.0 stabilization release (see the [0.7 → 1.0 Stability Policy](docs/stability.md)).
+`0.6` was the exploratory prototype, and no source or binary compatibility with `0.6` is kept.
+The summary below lists what to change in `0.6` code; every change has its own detailed entry
+under **Detailed changes** below.
+
+### Summary and migration from 0.6
 
 ### Errors and results
 - `expect(reason)` replaces postfix `!` and `unwrap()`; `?`, `??` and `expect` work by tag on `T?`,
@@ -112,7 +115,7 @@ decision.
   Windows x64/ARM64 and Apple silicon in CI, and builds are reproducible independent of the
   directory.
 
-## Unreleased
+### Detailed changes
 
 - **`grail lsp` subcommand and install:** Added `grail lsp` (spawning `grail-lsp` from `GRAIL_LSP`, beside `grail`, or on `PATH`, automatically setting `GRAIL_LSP_COMPILER` to the invoking compiler) and updated `just install` to build and install `grail-lsp` beside `grail`. Verified end-to-end with real `@deprecated` `W0001` diagnostics arriving as LSP Warnings (`severity: 2`).
 
