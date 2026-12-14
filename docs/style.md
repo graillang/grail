@@ -4,17 +4,10 @@ How to write Grail that reads well and stays correct on the way to 1.0. The lang
 the [foundations plan](design/foundations-plan.md); where this guide and the plan disagree, the plan
 wins and this guide has a bug.
 
-Every rule carries a status:
-
-- **Live**: main accepts or enforces it today. New code follows it, and code you touch moves to it.
-- **Pending** (stream): decided in the plan and being built on that implementation stream (branch
-  `impl/<stream>`). Write the live form until it lands, then migrate. The [table at the
-  end](#pending-rules) lists every pending rule with its stream and ledger row.
-
-Checked against main `35a734cc` (2026-12-13). The library (`lib/`), `examples/` and the book are
-being moved to this guide module by module. The modules the compiler itself links (`lib/core`,
-`lib/iter`, `lib/bytes`, `lib/xxhash`) are compiled by the bootstrap seed, so they adopt a new rule
-only after the next reseed.
+Every rule in this guide is **Live** on `main` (checked against `a6c38509`, 2026-12-14). New code
+follows it, and code you touch moves to it. The modules the compiler itself links (`lib/core`,
+`lib/iter`, `lib/bytes`, `lib/xxhash`) are compiled by the bootstrap seed, so they adopt a new
+syntax rule only after a reseed.
 
 ## Principles
 
@@ -87,7 +80,7 @@ has one meaning per file (E6109).
 **Live.** A `pub`, `pub(crate)` or interface function declares its errors: `-> ParseError!u64`,
 `-> (IoError | ParseError)!Config`. Inferred `-> !T` is for private functions only.
 
-**Pending (modules).** An implementation of an interface for a type lives in the package of the
+**Live.** An implementation of an interface for a type lives in the package of the
 interface or of the type, and there is one.
 
 ## Functions and control flow
@@ -309,7 +302,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   explicitly.
 - **Live.** Suspension is an inferred effect, and `@no_suspend` is checked through calls and imports.
   A thread-affine handle must not be live across a possible suspension (E6139).
-- **Pending (checker, S08).** Dropping a callback is charged separately from calling it: a captured
+- **Live.** Dropping a callback is charged separately from calling it: a captured
   value whose destructor allocates violates `@no_alloc` even if the closure is never called.
 - **Live.** Inside `@deterministic` code, observe float bits with `canonical_bits()` (or
   `canonicalize_nan()` first), not `to_bits()`: arithmetic NaN payloads are unspecified.
@@ -335,7 +328,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   live across a suspension (E6139).
 - **Live.** Deadlines belong to scopes: put a timeout around code with `task_scope(context, body,
   ms)`; a nested scope keeps the earlier deadline.
-- **Pending (checker, S10).** A shared slice crossing threads needs `Share` elements, not just
+- **Live.** A shared slice crossing threads needs `Share` elements, not just
   `Send`.
 
 ## Allocation and capacity
@@ -345,7 +338,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   append only within the current capacity (`use vecs;`).
 - **Live.** Reuse buffers in loops (`clear()` keeps capacity) and write into an existing buffer
   (`out.write_fmt("{}:{};", a, b)`) instead of building and appending a temporary string.
-- **Live.** String and byte literals are static: `s := "x"` is a `&'static str` and allocates
+- **Live.** String and byte literals are static: `s := "x"` is a `&static str` and allocates
   nothing. A literal becomes an owned `string` only where the declared type asks for one (`string`
   annotation, parameter, return or element type). Write `mut s := "x".to_string()` when you will
   append to it; a `&str` passes where a byte view (`&[u8]`) is wanted.
@@ -364,8 +357,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   say what in the comment above it.
 - **Live.** `unsafe struct T: transferable, shareable` claims thread safety for foreign state; it
   needs the same audit comment.
-- **Live.** Every direct foreign call is `unsafe`. **Pending (ffi):** calls through C function
-  pointers too.
+- **Live.** Every raw foreign call is `unsafe`, including calls through C function pointers.
 - **Live.** Unchecked operations need an `unsafe` block even inside an `unsafe fn`: the declaration
   only obliges callers.
 - **Live.** A pointer keeps the provenance of the reference it came from. An address becomes a
@@ -376,7 +368,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
 - **Live.** Run code with `unsafe` under the checking interpreter: `grail run --check` and
   `grail test --check` report use after free, double free, out-of-bounds and aliasing violations
   with the sites involved.
-- **Pending (ffi, B01-B09).** Bindings are generated and checked by the target C compiler; safe
+- **Live.** Bindings are generated and checked by the target C compiler; safe
   wrappers are generated from short per-function contracts instead of written by hand.
 
 ## Numbers
@@ -501,14 +493,3 @@ match self {
   (`GRAIL_TEST_SCHED_SEED`; `_STEPS`, `_TRACE` and `_REPLAY` bound, record and replay a schedule),
   not with sleeps and retries ([testing](testing.md#deterministic-task-schedules)).
 - One behavior per case, named for what it checks (`guard-return-fact-drops-check`).
-
-## Pending rules
-
-| Rule | Stream | Ledger / plan |
-|---|---|---|
-| Non-escaping callbacks, explicit boxing | places | [closures](design/foundations-plan.md#closures) |
-| Callback cleanup effects; `Share` for shared slices | checker | S08, S10 |
-| Generated, checked C bindings and contract wrappers | ffi | B01-B09, [C](design/foundations-plan.md#c-and-other-foreign-code) |
-| Implementation ownership by package | modules | [modules](design/foundations-plan.md#modules-and-packages) |
-
-When a row lands, its rule becomes **Live** here, and the library migrates in the same week.

@@ -22,16 +22,16 @@ are separate evidence, not inferred from static tests.
 | Target | Compiler output | Execution evidence | Status |
 | --- | --- | --- | --- |
 | Linux x86-64 | ELF | native tests, CLI checks, book checks, byte-identical self-host | **Executed (native)** |
-| Linux AArch64 | ELF cross-image | cross-build and ELF machine checks; qemu-static used for self-host and the FFI fixtures | **Cross-build + qemu checks** |
+| Linux AArch64 | ELF native and cross images | native corpus on `ubuntu-24.04-arm` (CI and release); qemu-static used for cross-checks, bootstrap self-host and FFI fixtures | **Tier 1: native corpus on ubuntu-24.04-arm (CI and release)** |
 | Linux RISC-V 64 | ELF cross-image | cross-build and ELF machine checks; qemu-static used for self-host and the FFI fixtures | **Cross-build + qemu checks** |
 | Windows x86-64 | PE32+ console images, COFF objects, kernel32 imports, Win32 OS layer; the **compiler itself** as `grail.exe` | `bun tools/windows.mjs check` (the `tests/windows-cases.json` programs execute under Wine: thread join, wake, FFI out-parameters, seven-word calls, a C callback abort); `bun tools/windows.mjs selfhost` runs the native compiler under Wine: it builds hello end to end, and its stage 2 is byte-identical to the Linux compiler's; `grail build` on this host links a PE image with lld-link that runs under Wine | **Tier 1: native corpus on windows-latest (CI and release)** |
 | Windows AArch64 | PE32+ compiler and programs, COFF objects, Win64 imports | Checked native and LLVM images; the shipped compiler runs the native corpus on `windows-11-arm` | **Tier 1: native corpus on windows-11-arm** |
 | macOS AArch64 | Mach-O objects and executables, libSystem layer, platform-module runtime; the **compiler itself** as a Mach-O binary | `bun tools/test-macos.mjs` statically; the compiler object is linked with Xcode clang on `macos-15`, where the shipped compiler runs the native corpus | **Tier 1: native corpus on macos-15** |
 | macOS x86-64 | the same Mach-O output for Intel | `bun tools/test-macos.mjs` statically; the Intel Mac owner pass below | **Object bundles; not executed** |
 
-Linux x86-64 is the only target with full compiler and runtime execution evidence on this host.
-Linux AArch64 and RISC-V 64 build and pass ELF checks; qemu-static was used for both self-hosting
-and the FFI fixture instances (19 fixtures, 57 instances, executed on all three when both runners are installed). They still lack a full native-runtime test lane. Windows x86-64 has `.pdata`/`.xdata`, a
+Linux x86-64 runs the full compiler and runtime suites locally and in CI; Linux AArch64 runs its
+native corpus on `ubuntu-24.04-arm` in CI and release. Linux RISC-V 64 builds, passes ELF checks,
+and uses `qemu-riscv64-static` for self-hosting, the FFI fixtures and the nightly corpus suite. Windows x86-64 has `.pdata`/`.xdata`, a
 Win32 console/files/argv/time layer, Win32 threads and address waits (`CreateThread`, joins through
 `WaitForSingleObject`, futex operations mapped to `WaitOnAddress`/`WakeByAddress*`), the same
 green `Scope`/`Task` scheduler Linux runs, with Win32 fibers; `spawn`, `task_scope`, `parallel_map`, sleeps and offloaded file I/O execute
