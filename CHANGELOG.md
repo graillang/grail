@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Linux `SIGPIPE` & `net::bind`:** Linux startup now ignores `SIGPIPE` so writing to a
+  peer-closed TCP socket or pipe returns `EPIPE` / `false` instead of killing the process (matching
+  macOS and Windows). `net::bind(ip, port)` now binds the requested IPv4 address via
+  `host::tcp_bind` and returns an `io::Error` (for example `AddrInUse`) instead of aborting when
+  the bind is refused.
+
 ## [0.7.0] (2026-12-14)
 
 First pre-1.0 stabilization release (see the [0.7 → 1.0 Stability Policy](docs/stability.md)).
