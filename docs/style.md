@@ -1,7 +1,9 @@
 # Grail style
 
-How to write Grail that reads well and stays correct on the way to 1.0. The language is defined by
-the [foundations plan](design/foundations-plan.md); where this guide and the plan disagree, the plan
+How to write Grail that reads well and stays correct on the way to 1.0. For exact syntax and
+semantics see the [Language Reference](reference.md), and for compatibility guarantees and standard
+library tiers see [Stability & Compatibility](stability.md). The language is defined by the
+[foundations plan](design/foundations-plan.md); where this guide and the plan disagree, the plan
 wins and this guide has a bug.
 
 Every rule in this guide is **Live** on `main` (checked against `a6c38509`, 2026-12-14). New code

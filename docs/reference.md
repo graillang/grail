@@ -1,0 +1,1122 @@
+# Grail Language Reference
+
+This document is the authoritative reference for the Grail language as implemented on `main`
+(pre-1.0, ahead of `0.7` → `1.0`). Every construct described here is verified against the compiler
+(`compiler/lexer.grl`, `compiler/native.grl`, `compiler/ownership.grl`, `compiler/cli.grl`,
+`compiler/pkg.grl`) and standard library (`lib/`). Features that are not implemented are explicitly
+called out as unimplemented rather than described as live.
+
+Related documentation:
+
+- [Grail by Example](../book/README.md) — tutorial with runnable Grail and Rust comparisons.
+- [Style Guide](style.md) — idiomatic Grail conventions.
+- [Stability & Compatibility Policy](stability.md) — pre-1.0 vs 1.0 guarantees and standard library tiers.
+- [C ABI / FFI](ffi.md), [Packages](packages.md), [Diagnostics](diagnostics.md),
+  [OS Authority](authority.md), [Testing](testing.md), [Platform Status](platform-status.md).
+
+## Contents
+
+1. [Lexical Structure](#1-lexical-structure)
+2. [Types and Memory Layout](#2-types-and-memory-layout)
+3. [Bindings, Mutability, and Places](#3-bindings-mutability-and-places)
+4. [Expressions and Control Flow](#4-expressions-and-control-flow)
+5. [Functions, Methods, Generics, Interfaces, Closures, and `@derive`](#5-functions-methods-generics-interfaces-closures-and-derive)
+6. [Ownership, Borrowing, Lifetimes, Linear Types, and Drop Order](#6-ownership-borrowing-lifetimes-linear-types-and-drop-order)
+7. [Error and Option Handling](#7-error-and-option-handling)
+8. [Refinements and Checked Effects](#8-refinements-and-checked-effects)
+9. [Compile-Time Evaluation](#9-compile-time-evaluation)
+10. [Concurrency and Structured Parallelism](#10-concurrency-and-structured-parallelism)
+11. [`unsafe` and Foreign Function Interface (FFI)](#11-unsafe-and-foreign-function-interface-ffi)
+12. [Modules, Visibility, Packages, and CLI](#12-modules-visibility-packages-and-cli)
+
+---
+
+## 1. Lexical Structure
+
+### Encoding, Whitespace, and Comments
+
+- **Source encoding:** Source files must be valid UTF-8 (E6106), including inside comments and
+  string/byte literals.
+- **Whitespace:** ASCII space (`0x20`), horizontal tab (`\t`), line feed (`\n`), form feed (`\f`),
+  and carriage return (`\r`).
+- **Comments:**
+  - Line comments start with `//` and extend to the end of the line. A contiguous `//` block
+    immediately above a declaration is read by `grail doc`.
+  - Block comments `/* ... */` **nest**: every inner `/*` requires a matching `*/`.
+
+### Identifiers and Keywords
+
+Identifiers match `[A-Za-z_][A-Za-z0-9_]*`.
+
+**Body keywords** cannot name bindings or parameters (checked by `is_keyword` in
+`compiler/native.grl`):
+
+```text
+break    continue  defer    else     errdefer  false    for      if
+in       loop      match    mut      return    true     unsafe   while
+```
+
+**Declaration and contextual keywords** are recognized in declaration, type, pattern, or clause
+positions:
+
+```text
+action     any        anyerror   as         blocking    byval      cfn
+const      crate      distinct   dyn        ensures     enum       error
+extern     fn         Fn         FnMut      FnOnce      handle     impl
+interface  invariant  keep       let        lib         linear     module
+nonblocking None      Owned      pub        requires    self       Self
+Send       Share      shareable  Some       static      struct     transferable
+type       use        where      with       witness
+```
+
+Notes:
+- `print` and `println` are reserved prelude names and cannot be shadowed by top-level functions.
+- `let` is used only in `if let`, `while let`, and `let ... else`; local bindings use `:=` or
+  `name: T = expr`.
+- `var` and `try` are **not** keywords.
+
+### Literals
+
+| Kind | Examples | Type & Rules |
+|---|---|---|
+| Integer | `42`, `1_000_000`, `0xFF`, `0b1010_0101`, `0o755` | Decimal, hex (`0x`/`0X`), binary (`0b`/`0B`), octal (`0o`/`0O`); `_` digit separators allowed. Optional adjacent type suffix with no space: `200u8`, `7i32`, `1_000u64` (`u8..u64`, `i8..i64`, `usize`, `isize`), range-checked at compile time (E0015). Unsuffixed integer literals default to `u64` and adopt a narrower or signed integer context when in range. |
+| Float | `3.14`, `1e9`, `2.5e-3`, `2.5f32`, `1.0f64` | Decimal with fraction and/or exponent (`e`/`E`), `_` separators allowed, optional adjacent `f32`/`f64` suffix. Unsuffixed float literals default to `f64` and adopt `f32` in an `f32` context. Correctly rounded (ties to even). |
+| Character | `'a'`, `'\n'`, `'\u{1F600}'`, `'\u{FF_FD}'` | Escapes: `\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\u{...}` (`_` allowed in hex; surrogates and values `> U+10FFFF` are rejected). Non-ASCII literals are `char`; ASCII literals adopt `char` or integer contexts. |
+| Byte char | `b'a'`, `b'\n'`, `b'\xFF'` | Typed `u8`. Single ASCII character or escape (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\xHH`). |
+| String | `"hello\n"`, `r"a\b"`, `r#"a"b"#` | Typed `&'static str` (read-only validated UTF-8, zero heap allocation). Escapes in `"..."`: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x00`–`\x7F`, `\u{...}`. Raw strings `r"..."` / `r#"..."#` preserve bytes verbatim and must be valid UTF-8. Converts to owned `string` only when expected by type or via `.to_string()`. |
+| Byte string | `b"raw\xFF"`, `br"a\b"`, `br#"a"b"#` | Typed `&'static [u8]` (zero heap allocation). Escapes include `\x00`–`\xFF`; `\u{...}` is rejected. Raw byte strings `br"..."` / `br#"..."#` disable escapes. |
+| f-string | `f"id={id}, hex={n:04x}"` | Always allocates an owned `string`. `{...}` holes evaluate arbitrary expressions with optional format specifiers; `{{` and `}}` escape literal braces. Plain `"..."` strings never interpolate. Bytes in text require an explicit format policy (`{b:?}`, `{b:x}`, or `{b.to_text_lossy()}`). |
+
+```grl
+fn main() {
+    a := 1_000_000;
+    b := 0xFFu8;
+    c := -7i32;
+    f := 2.5f32;
+    ch: char = '\u{03BB}';
+    byte := b'\x7F';
+    raw := r#"path\to\"file""#;
+    bytes := b"AB\x00";
+    msg := f"a={a}, b={b:02x}, c={c}, f={f}, ch={ch}, byte={byte}, raw={raw}, len={bytes.len()}";
+    println(msg);
+}
+```
+
+---
+
+## 2. Types and Memory Layout
+
+### Primitive Types
+
+| Category | Types | Notes |
+|---|---|---|
+| Unsigned integers | `u8`, `u16`, `u32`, `u64` | `u64` is the canonical type for sizes, counts, and indices. `usize` is a built-in alias for `u64` on 64-bit targets (idiomatic code uses `u64`). |
+| Signed integers | `i8`, `i16`, `i32`, `i64` | Two's complement. `isize` is a built-in alias for `i64`. |
+| Floating point | `f32`, `f64` | Strict IEEE 754 binary32 / binary64. No fast-math switch. Moving preserves all bits; arithmetic NaN payloads are unspecified (use `.canonical_bits()` or `.canonicalize_nan()` when deterministic code observes bits). Explicit `x.mul_add(y, z)`, `x.round_ties_even()`, `f32::from_bits`, `f64::from_bits`. |
+| Boolean & char | `bool`, `char` | `bool` is `true` or `false` (no implicit integer conversion). `char` is a Unicode scalar value. |
+| Unit | `()` | Zero-information return type of statements and void functions. |
+| SIMD vectors | `f32x4`, `f32x8`, `f64x2`, `f64x4`, `i32x4`, `i32x8`, `i64x2`, `i64x4`, `u8x16`, `u8x32`, `u32x4`, `u32x8` | Built-in fixed-width lane types; checked integer lane arithmetic and `.wrap_sum()`, `.sat_trunc_i32()`. Masks: `m8x16`, `m8x32`, `m32x4`, `m32x8`, `m64x2`, `m64x4`. |
+
+Every integer type exposes built-in associated constants `T::MIN`, `T::MAX`, and `T::BITS` (for
+example `u64::MAX`, `i32::MIN`, `u8::BITS`).
+
+### Compound, Collection, and Reference Types
+
+- **Fixed-size arrays:** `[N]T` (value-typed; literal `[a, b, c]` or repeat `[0.0; 4]`). The legacy
+  `[T; N]` type syntax is rejected.
+- **Slices:** `&[T]` (shared contiguous view) and `&mut [T]` (exclusive contiguous view). `&v`
+  borrows a vector `T[]` as `&[T]`; `&mut v` borrows it as `&mut [T]`.
+- **Vectors:** `T[]` (owned, heap-allocated growable array). Literals: `u64[1, 2, 3]`, `[1, 2, 3]`
+  when the element type is inferred, empty `T[]` (or `[]` with an expected type; parenthesize
+  complex element types as `([4]f32)[]` or `(^dyn Shape)[]`). Capacity methods:
+  `T[]::with_capacity(n)`, `v.reserve(n)`, `v.try_reserve(n)`, `v.push_within(x)` (`use vecs;`).
+- **Strings:**
+  - `&str` is a borrowed validated UTF-8 text view (`&mut str` does not exist). A `&str` passes
+    where `&[u8]` is expected, never the reverse.
+  - `string` is an owned heap-allocated UTF-8 buffer (`s += t` appends).
+  - Text has byte length (`s.len()`) and no integer subscript (`s[i]` is rejected). Use
+    `s.bytes()[i]`, `s.chars()`, or `s.char_indices()`. Slicing `s[a..b]` traps unless both ends
+    fall on UTF-8 character boundaries; `s.get(a..b)` returns `&str?`.
+  - Validate external bytes once with `strings::validate(bytes)` (`&str`) or `strings::decode(vec)`
+    (`string`), returning `strings::Utf8Error` on failure.
+- **Maps:** `[K: V]` (backed by `hashmap::Map<K, V>`, compact insertion-ordered keyed SipHash map).
+  Construct with `[K: V]()`, `[K: V]::with_seed(k0, k1)`, literal `["a": 1, "b": 2]`, or empty
+  `[:]` when the type is known. Custom keys implement `hash::Hash` and `hash::Equal`.
+- **Tuples:** `(A, B, ...)`, accessed by `.0`, `.1`, and destructured with `(a, b) := pair;`.
+- **Owned heap boxes:** `^T`, allocated with `^expr`. `b.*` copies the inner value when `T` is
+  `Copy`, or moves it out otherwise.
+- **Structs:** Named product types with private fields by default (`pub` exposes a field). Fields
+  may declare default initializers (`height: u32 = 0`); `Config { width: 1920, .. }` fills omitted
+  fields **only** from declared defaults and checks field visibility (E6111, E6112).
+- **Enums:**
+  - **Tagged enums:** `enum Event { Click((i32, i32)), Key(char), Quit }`. Each variant takes zero
+    or one payload type; pass a tuple or struct for multi-field payloads.
+  - **Typed enums:** `enum Mode: u8 { Opaque = 0, Alpha = 1 }`. Stored as the named integer
+    discriminant; `.u8()` reads the value; implicitly `Copy` unless `@move`.
+  - **Extensible enums:** `@non_exhaustive pub enum Kind { ... }`. Callers in other packages must
+    include a `_` arm when matching; the defining package still matches exhaustively.
+- **Error types:** `error ParseError { line: u64, msg: string }` (struct-shaped) or
+  `error IoErr { NotFound, Denied }` (enum-shaped). Error types own their data and cannot be
+  `linear`.
+- **Distinct types and type aliases:**
+  - `[pub] [@move] distinct UserId = u32;` creates a nominal type with the same representation as
+    the underlying scalar/type and none of its operators. Construct with `UserId(raw)` and unwrap
+    with `.inner()` or the target cast (`.u32()`).
+  - `[pub] type Pair = (u64, u64);` defines a transparent type alias.
+- **Function pointers, closures, and `dyn`:**
+  - `fn(T) -> R` (plain function pointer; optional invocation effect bounds `fn<no_alloc>(T) -> R`;
+    `unsafe fn(T) -> R` for unsafe functions).
+  - `cfn(T) -> R` (C ABI function pointer; up to 64 arguments; supports `byval` records).
+  - `Fn(T) -> R`, `FnMut(T) -> R`, `FnOnce(T) -> R` (erased closures, up to 5 parameters; boxed
+    owning closure is `^Fn(...) -> R`).
+  - `&dyn I`, `&mut dyn I`, `^dyn I` (interface objects; bare `dyn I` is rejected).
+- **Raw pointers, FFI, and concurrency primitives:** `*T`, `*mut T`, `CPtr`, `CMutPtr`, `CStr`,
+  `handle H`, `Atomic<T>`, `Mutex<T>`, `Scope<Ctx>`, `Task<R>`, `Job<R>`, `TaskFailure`.
+
+### Copy vs Move and Layout Attributes
+
+A plain `struct`, `enum`, or `distinct` type whose fields are all `Copy` — with no `impl Drop`, no
+borrowed references, no `@move`, and not `linear` — is **implicitly `Copy`** (`@derive(Copy)` was
+removed). All other types move by default.
+
+| Attribute | Applies to | Meaning |
+|---|---|---|
+| `@c` | `struct` | C ABI layout (natural C field alignment and padding). Required for C interop structs and `offset_of`. |
+| `@move` | `struct`, `enum`, `distinct` | Opts a plain type out of implicit `Copy`, making it move-only. |
+| `@thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
+| `@non_exhaustive` | `pub enum` | External packages must include a `_` match arm, allowing new variants without breaking them. |
+
+> **Unimplemented layout attributes:** `@packed` and `@align(N)` are **not implemented** in the
+> compiler and are rejected if written. Layout of non-`@c` structs and enums is compiler-chosen and
+> not part of a stable ABI.
+
+```grl
+@c struct Header {
+    pub magic: u32,
+    pub length: u64,
+}
+
+@move struct Token {
+    value: u64,
+}
+
+enum Mode: u8 {
+    Fast = 0,
+    Safe = 1,
+}
+
+distinct UserId = u32;
+type Point = (f64, f64);
+
+fn main() {
+    arr: [3]u32 = [1, 2, 3];
+    mut vec := u64[10, 20];
+    vec.push(30);
+    m := ["a": 1, "b": 2];
+    b: ^u64 = ^42;
+    id := UserId(7);
+    pt: Point = (1.5, 2.5);
+    mode := Mode::Safe;
+    hdr := Header { magic: 0x47524C31, length: 64 };
+    tok := Token { value: 9 };
+    println(
+        "{} {} {} {} {} {} {} {} {}",
+        arr[0],
+        vec.len(),
+        m.len(),
+        b.*,
+        id.inner(),
+        pt.0,
+        mode.u8(),
+        hdr.magic,
+        tok.value
+    );
+}
+```
+
+---
+
+## 3. Bindings, Mutability, and Places
+
+### Local Bindings and Shadowing
+
+| Form | Meaning |
+|---|---|
+| `x := expr;` | Immutable binding with inferred type. |
+| `mut x := expr;` | Mutable binding with inferred type. |
+| `x: T = expr;` | Immutable binding with explicit type. |
+| `mut x: T = expr;` | Mutable binding with explicit type. |
+| `(a, b) := pair;` | Tuple destructuring (`a, b := ...` without parentheses is rejected). |
+| `{ x, y } := rec;` | Record destructuring into local bindings. |
+| `(l, r) := split_at_mut(s, mid);` | Splits an exclusive slice into two disjoint `&mut [T]` halves. |
+
+- Bare `x = expr;` is always assignment to an existing `mut` binding (E0005 if not `mut`).
+- Parameters are immutable bindings; move a by-value parameter into a `mut` local to mutate it, or
+  accept `&mut T` to mutate the caller's place.
+- **Shadowing:** Rebinding an existing name with `:=` or `name: T = ...` is allowed both in the same
+  block and in inner blocks, and may change type or mutability. Shadowing hides refinement facts
+  about the outer binding for the duration of the inner scope.
+
+### Module-Level Bindings (`const`, `static`, `NAME :=`)
+
+- `NAME := expr;` — module-level inferred compile-time constant (integers, `bool`, `string`, or
+  compile-time calls; float constants require `const NAME: f64 = ...;`). Private by default.
+- `const NAME: T = expr;` — typed compile-time constant (scalars, `bool`, `char`, floats, or
+  plain compile-time aggregates). Order-independent across declarations and modules; value is
+  substituted at each use.
+- `static NAME: T = expr;` — one immutable read-only object at a single address (`static mut` does
+  not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Cannot be generic and cannot
+  hold borrows. Supports integers, `bool`, `string`, `distinct` scalars, vectors (`u64[1, 2, 3]`),
+  structs, and compile-time calls (`static TABLE: u64[] = @build();`). Float statics are not
+  implemented — use `const`.
+
+### Place Expressions and Projections
+
+A **place** is a local binding, field (`r.field`), dereference (`p.*`), or indexed element
+(`v[i]`, `data[b].gets[j]`).
+
+- Dereference is strictly postfix: `r.*` and `r.* = v` (prefix `*r` is rejected). Field access
+  (`.f`), method calls (`.m()`), indexing (`[i]`), and borrows automatically see through references
+  and boxes.
+- Projections read directly through intermediate records: indices are checked once and only the
+  leaf value is loaded.
+- An index or slice expression that mutates, moves, or drops its own base (`v[f(&mut v)]`) is a
+  borrow conflict; bind the index first.
+- Universal place helpers: `x.replace(new_val)` (replaces in place and returns the old value),
+  `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`.
+
+```grl
+PAGE := 4096;
+const SCALE: f64 = 1.5;
+
+fn make_table() -> u64[] {
+    u64[1, 2, 4, 8]
+}
+
+static POWERS: u64[] = @make_table();
+
+struct Pair {
+    pub x: u64,
+    pub y: u64,
+}
+
+fn main() {
+    x := 10;
+    x := x + 5; // shadow in same block
+    mut p := Pair { x: 1, y: 2 };
+    r := &mut p.y;
+    r.* = 20;
+    { x, y } := p;
+    println("{} {} {} {} {}", PAGE, SCALE, POWERS.len(), x, y);
+}
+```
+
+---
+
+## 4. Expressions and Control Flow
+
+### Operator Precedence
+
+From highest precedence to lowest (verified against `fn prec` in `compiler/native.grl`):
+
+| Level | Operators | Associativity / Notes |
+|---|---|---|
+| Postfix | `f(..)`, `x.m(..)`, `x.f`, `x[i]`, `x.*`, `?`, `base with { f: v }` | Left-to-right. `base with { ... }` copies a record with updated fields. |
+| Unary prefix | `!`, `~`, `-`, `&`, `&mut`, `^` | `!` is logical NOT (`bool` only); `~` is bitwise complement (integers / `ops::Not`); `^` allocates a box. |
+| 10 | `**` | **Right-associative** exponentiation (`0 ** 0 == 1`). |
+| 9 | `*`, `/`, `%` | Left-to-right. |
+| 8 | `+`, `-` | Left-to-right. |
+| 7 | `<<`, `>>` | Left-to-right. |
+| 6 | `&` | Bitwise AND. |
+| 5 | `^` | Bitwise XOR. |
+| 4 | `|` | Bitwise OR. |
+| 3 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `??` | Comparisons and coalesce. `??` parses its right side one level tighter, so `a ?? 0 == 1` parses as `(a ?? 0) == 1`. |
+| 2 | `&&` | Short-circuit logical AND (`bool`). |
+| 1 | `||` | Short-circuit logical OR (`bool`). |
+| Range | `a..b`, `a..=b` | Half-open and inclusive integer ranges. |
+| Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `&=`, `|=`, `^=` | Statements only (not value-yielding expressions). |
+
+### Checked, Wrapping, and Saturating Arithmetic
+
+- All integer operators (`+`, `-`, `*`, `/`, `%`, `**`), compound assignments, SIMD integer lanes,
+  and narrowing casts (`x.u8()`, `x.i32()`, etc.) are **checked in every build profile** (dev and
+  release). Overflow, underflow, division/remainder by zero, and out-of-range conversions trap.
+  `--overflow=wrap` is refused (E6133).
+- **Explicit wrapping:** built-in `x.wrap_add(y)`, `x.wrap_sub(y)`, `x.wrap_mul(y)`,
+  `x.wrap_pow(y)`, truncating casts `x.wrap_u8()`..`x.wrap_i64()`, SIMD `.wrap_sum()`, and
+  atomic `fetch_wrap_add` / `fetch_wrap_sub`.
+- **Explicit checked (returns `T?`):** built-in `x.checked_add(y)`, `x.checked_sub(y)`,
+  `x.checked_mul(y)`, and prelude `x.checked_div(y)`.
+- **Explicit saturating and prelude scalar methods** (`lib/scalar`, auto-loaded with no `use`):
+  `x.saturating_add(y)`, `x.saturating_sub(y)`, `x.wrapping_add(y)`, `x.wrapping_sub(y)`,
+  `x.wrapping_mul(y)`, `x.min(y)`, `x.max(y)`, `x.clamp(lo, hi)`, `x.pow(exp)`,
+  `x.count_ones()`, `x.leading_zeros()`, `x.trailing_zeros()`, `x.to_string()`, plus signed
+  `x.abs()`, `x.signum()`, `x.is_negative()`, `x.is_positive()`. SIMD float-to-int saturation uses
+  `.sat_trunc_i32()`.
+
+### Blocks, `if`/`else`, `if let`, and `let ... else`
+
+- **Tail expressions:** The final expression of a block without a trailing `;` is the block's
+  value; a trailing `;` yields `()`. `return` exits the enclosing function early.
+- **`if` / `else`:** Conditions must be `bool`. `if` is an expression when all branches yield a
+  compatible type.
+- **`if let` and `let` chains:** `if let Some(v) = opt { ... } else { ... }`. On a miss, the
+  value stays with its owner. Conditions can chain left-to-right with `&&`:
+  `if let Some(a) = opt1 && a > 0 && let Some(b) = opt2 { ... }`.
+- **`let ... else`:** `let Some(v) = opt else { return 0; };`. The `else` block must diverge
+  (`return`, `break`, `continue`, `panic`, etc.); on a miss, the value remains available in `else`.
+
+### `match`, Exhaustiveness, and Patterns
+
+`match` is an expression and must be **exhaustive** (E0011). Guarded arms (`pat if cond => ...`)
+never count toward exhaustiveness.
+
+Supported pattern forms:
+- Wildcard `_` and variable binding `name` (a name always binds; it does not compare against a
+  constant of the same name).
+- Literals (integers, characters, `bool`, strings) and inclusive integer/char ranges (`0..=9`,
+  `'a'..='z'`).
+- Enum variants `Enum::Var(pat)` or shorthand `.Var(pat)` when the enum type is known, including
+  nested payload patterns (`.Wrap(.N(1..=9))`).
+- Struct patterns `Point { x, y }` (or `{ x, .. }`).
+- Typed union / error arms: `u64(v) => ...`, `e: io::Error => ...`, `anyerror => ...`.
+- Or-patterns: `.Add(n) | .Sub(n) => n` (every alternative must bind the same name at the same
+  type; nested patterns inside `|` require separate arms).
+- Tuple destructuring inside `if let` / `while let` (`while let Some((k, v)) = pairs.pop()`).
+
+**Ownership in `match`:**
+- `match` inspects without taking up front; only the arm selected (after its guard passes) consumes
+  the value, and unbound parts drop at the arm's end. `_` leaves the value with its owner (so `_`
+  cannot discard a must-handle result or linear value, E6200/E6202).
+- Matching through references uses no `ref` keyword:
+  - `match &x` (and `if let`/`while let`/`let ... else` on `&x`) copies plain-value payloads
+    (numbers, `bool`, `char`, typed enums, raw pointers) and borrows other payloads shared.
+  - `match &mut x` (and `if let`/`while let`/`let ... else` on `&mut x`) borrows **every** payload
+    and struct field exclusively (`&mut T`, plain values included), so `n.* += 1` updates in place.
+    Refined fields cannot be bound through `&mut`.
+
+### Loops, Labels, `defer`, and `errdefer`
+
+- `while cond { ... }` and `while let Pattern = expr { ... }`.
+- `loop { ... }` — infinite loop expression; `break value;` exits with `value`.
+- `for` loops:
+  - `for i in n` (iterates `0..n` with `i < n` proved as a refinement fact),
+  - `for i in a..b` / `for i in a..=b`,
+  - `for x in vec` (consumes `vec`, moving elements out),
+  - `for x in &v` / `for x in &mut v` (borrows elements),
+  - `for i, x in &v` / `for i, x in &mut v` (yields in-bounds index `i` and element borrow `x`).
+- **Labeled loops:** Prefix `loop`, `while`, or `for` with `'label:` and target it with
+  `break 'label`, `break 'label value`, or `continue 'label`.
+- **Scope guards:**
+  - `defer stmt;` or `defer { ... }` runs at every normal scope exit in LIFO order, interleaved
+    with local drops.
+  - `errdefer stmt;` or `errdefer { ... }` is allowed in result-returning functions and runs only
+    when leaving with an error.
+
+```grl
+enum Op {
+    Add(u64),
+    Sub(u64),
+    Nop,
+}
+
+fn eval(op: Op, base: u64) -> u64 {
+    match op {
+        .Add(n) | .Sub(n) if n == 0 => base,
+        .Add(n) => base.wrap_add(n),
+        .Sub(n) => base.saturating_sub(n),
+        .Nop => base,
+    }
+}
+
+fn main() {
+    mut acc := 10;
+    if let Some(a) = acc.checked_add(5) && a > 10 {
+        acc = a;
+    }
+    found := 'outer: loop {
+        for i in 1..=5 {
+            if i == 3 {
+                break 'outer eval(Op::Add(i), acc);
+            }
+        }
+    };
+    println(found);
+}
+```
+
+---
+
+## 5. Functions, Methods, Generics, Interfaces, Closures, and `@derive`
+
+### Functions and Methods
+
+```text
+[attributes] [pub | pub(crate)] [unsafe] fn name<lifetimes, types, @values>(
+    param: T [= default] [where pred], ...
+) [-> ReturnType] [requires pred] [ensures pred] { ... }
+```
+
+- Functions returning `()` may omit `-> ()` and the final `return;`.
+- **Named arguments and parameter defaults:** Callers may pass arguments by name
+  (`rect(1, height: 2, width: 5)`) and omit trailing parameters that declare defaults.
+- **Local functions:** A `fn` declared inside a function body is a named closure: it may capture
+  outer bindings and call itself recursively (with an explicit return type).
+- **Inherent methods:** `impl MyType { pub fn method(&self) -> u64 { ... } }`. Receivers are
+  `self`, `&self`, `&mut self`, `&a self`, or `&a mut self`. Only the standard library may write
+  inherent `impl` blocks for built-in types; user code adds methods to built-in types through an
+  interface.
+
+### Generics
+
+- Generic parameter lists place lifetimes (lowercase) before type parameters (`UpperCamel`) and
+  value parameters (`@N: u64` or `@B: bool`): `fn f<a, T: Shape, @N: u64>(...)`.
+- Every generic instantiation is **monomorphized** (specialized); templates are checked with opaque
+  affine type variables before instantiation. Expanding polymorphic recursion is rejected (E6117).
+- Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
+  `scale<4>(10)`.
+- **Bounds:** interface bounds (`T: Shape`, `T: ops::Add<Output = T>`), capability bounds (`Send`,
+  `Share`, `Owned`), callable bounds (`F: Fn(u64) -> u64`), and `T: any` (required to permit
+  must-handle result types or linear types as `T`, E6201). Combine bounds with `+`.
+
+### Interfaces, `impl`, and `dyn`
+
+- Declare with `interface Name<T> { type Output; fn method(&self) -> Self::Output; }` and
+  implement with `impl Interface for Type { ... }` (or `impl<T: Bound> Interface for Wrap<T>`).
+- **Coherence:** An `impl Interface for Type` must live in the package of either the interface or
+  the implementing type; overlapping implementations are rejected.
+- **Operators:** Implement interfaces from `lib/ops` (`ops::Eq`, `ops::Add`, `ops::Sub`,
+  `ops::Mul`, `ops::Div`, `ops::Rem`, `ops::BitAnd`, `ops::BitOr`, `ops::BitXor`, `ops::Shl`,
+  `ops::Shr`, `ops::Neg`, `ops::Not`); compound assignments (`+=`, etc.) follow automatically.
+- **Dynamic dispatch:**
+  - Borrowed interface objects `&dyn Shape` and `&mut dyn Shape` are fat pointers with no heap
+    allocation.
+  - Owned interface objects are explicitly boxed: `^dyn Shape`, constructed with `^value`. Bare
+    `dyn Shape` is rejected.
+  - Erasing a `@thread_affine` type requires `dyn<thread_affine> Shape` (E6140).
+
+### Closures
+
+- Syntax: `|x| expr`, `|x: u64, y: u64| -> u64 { ... }`, `|| expr`.
+- **Capture rules:** Closures borrow captured bindings by default (shared for reads, exclusive for
+  writes) and release loans at last use. Explicit capture lists control ownership and field-level
+  borrows: `[copy n, move buf, &rec.a, &mut rec.b] |x| ...`. Unlisted variables stay borrowed.
+- **Callable kinds:** `Fn` (shared call), `FnMut` (exclusive call; called directly without needing
+  a `mut` rebinding), and `FnOnce` (consumes captured environment; called at most once).
+- **Callable bounds:** `Fn<Send, Share, Owned, thread_affine, s, no_alloc, no_panic, no_block, no_suspend, deterministic, drop(...)>(...) -> R`.
+  At most one lifetime `s` may appear in a closure type.
+- **Retention and boxing:**
+  - Callback parameters are lent for the duration of the call by default. A function that returns,
+    stores, or forwards a callback to a keeping parameter must mark it `keep` (E6212).
+  - A kept erased closure must state its lifetime or ownership (`keep Fn<Owned>(..)` or
+    `keep Fn<s>(..)`, E6213).
+  - Storing or returning an erased closure in a struct field, result, static, or collection element
+    requires explicit boxing `^Fn(..)` (E6211); closure literals convert where `^Fn` is expected.
+
+### `@derive(...)`
+
+Write `@derive(...)` once immediately before a `struct` or `enum`:
+
+| Derive | Generated implementation | Notes |
+|---|---|---|
+| `Eq` | `impl ops::Eq` | Field-wise structural equality. |
+| `Ord` | `impl order::Ord` | Lexicographic ordering; refuses `f32`/`f64` fields (no total order, E6116). |
+| `Hash` | `impl hash::Hash` | Field-wise hashing. |
+| `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps. |
+| `Debug` | `impl debug::Debug` + inherent `show` | Used by `{}` / `println`. |
+| `Default` | `impl default::Default` + inherent `default()` | Structs only (uses field defaults or `Default`); refused on enums. |
+
+```grl
+interface Shape {
+    fn area(&self) -> u64;
+}
+
+@derive(Eq, Clone, Debug, Default)
+struct Square {
+    pub side: u64 = 1,
+}
+
+impl Shape for Square {
+    fn area(&self) -> u64 {
+        self.side * self.side
+    }
+}
+
+fn sum_areas<T: Shape>(xs: &[T]) -> u64 {
+    mut total := 0;
+    for s in xs {
+        total += s.area();
+    }
+    total
+}
+
+fn make_adder(k: u64) -> ^Fn<Owned>(u64) -> u64 {
+    [copy k] |x: u64| -> u64 x + k
+}
+
+fn main() {
+    sq := Square { side: 4 };
+    squares := Square[sq.clone(), Square { .. }];
+    mut objs := (^dyn Shape)[];
+    objs.push(^sq);
+    add5 := make_adder(5);
+    println("{} {} {}", sum_areas(&squares), objs[0].area(), add5(10));
+}
+```
+
+---
+
+## 6. Ownership, Borrowing, Lifetimes, Linear Types, and Drop Order
+
+### Ownership and Borrowing
+
+- Values have a single owner and move by default unless `Copy`. Use-after-move is a compile error
+  (E0006).
+- **Aliasing XOR mutability:** At any point, a place may have either any number of shared borrows
+  (`&T`) or one exclusive borrow (`&mut T`), never both (E0008). Mutation through `&T` is refused
+  (E0009).
+- **Per-path loan lifetimes:** Loans end at their last use and on control-flow paths that cannot
+  reach their holder again. Loops may replace a holder whole between iterations.
+- **Disjoint borrows:** Distinct struct fields may be borrowed independently; `split_at_mut`
+  produces disjoint `&mut [T]` borrows of a slice.
+- A destructor (`Drop`) counts as a use of any borrow stored inside the value being dropped.
+
+### Lifetimes
+
+- **User lifetimes have no tick:** declare them as lowercase identifiers in `<a, b>` and apply them
+  as `&a T`, `&a mut T`, `&a [T]`, or `&a str`. Write `&a mut T`, never `&mut a T`.
+- **Elision:** Lifetimes may be omitted when a function has a single input reference or a `&self` /
+  `&mut self` receiver; the output reference inherits that lifetime. Name lifetimes explicitly when
+  disambiguating multiple input references or when a struct/enum stores a borrow.
+- **Static lifetime:** `&'static T`, `&'static str`, and `&'static [u8]` denote borrows of static
+  read-only storage (such as string/byte literals). `'static` is the **only** lifetime written with
+  a leading tick (writing `&static str` without a tick treats `static` as a user lifetime name).
+  `&'static mut T` does not exist.
+
+### Linear Types
+
+Declare a type that must never be silently dropped with `: linear`:
+
+```grl
+struct Receipt: linear {
+    id: u64,
+}
+
+impl Receipt {
+    fn finish(self) -> u64 {
+        { id } := self;
+        id
+    }
+}
+```
+
+- Every normal control-flow path must consume a linear value by passing it on, returning it, or
+  destructuring it (`{ id } := self;` or `match self { Receipt { id } => id }`); dropping it
+  silently is a compile error (E6202).
+- A linear type cannot implement `Drop`, and an `error` type cannot be linear.
+- Generic parameters accept linear types only when declared `T: any` (E6201).
+- Standard OS handles (`fs::File`, `net::TcpStream`, `socket::Stream`, `tls::TlsStream`,
+  `process::Child`) are linear and are consumed by `.close()` / `.wait()`.
+
+### Drop Order
+
+- Implement custom cleanup via `impl Drop for MyType { fn drop(&mut self) { ... } }` (`Drop` is
+  built in and needs no `use`).
+- **Destruction order** matches Rust:
+  1. Local bindings drop in **reverse declaration order**, interleaved with `defer` / `errdefer`
+     blocks in LIFO order.
+  2. Struct fields and closure captures drop in **declaration order**.
+  3. Vector and array elements drop **front to back**.
+- Deep recursive structures drop on a **constant stack** without stack overflow.
+- **Traps do not unwind:** a trap ends the process (or is contained at the enclosing green task /
+  OS thread boundary without unwinding frames).
+
+```grl
+fn longest<a>(x: &a str, y: &a str) -> &a str {
+    if x.len() >= y.len() {
+        x
+    } else {
+        y
+    }
+}
+
+fn tag() -> &'static str {
+    "grail"
+}
+
+struct Guard {
+    id: u64,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        println(f"drop {self.id}");
+    }
+}
+
+fn main() {
+    a := "alpha".to_string();
+    b := "beta".to_string();
+    println("{} {}", longest(&a, &b), tag());
+    g1 := Guard { id: 1 };
+    g2 := Guard { id: 2 };
+    println("{} {}", g1.id, g2.id); // drops g2, then g1
+}
+```
+
+---
+
+## 7. Error and Option Handling
+
+### Types
+
+- **Optional:** `T?`, with constructors `Some(value)` and `None`. Note precedence in types: `&T?`
+  means `(&T)?` (use `&(T?)` for a reference to an optional); `T??` means `(T?)?`.
+- **Explicit result:** `E!T` or multi-error `(E1 | E2)!T`. Public (`pub`), `pub(crate)`, `extern`,
+  and interface functions must declare their error sets explicitly.
+- **Inferred result (module-private only):** `!T` infers the union of error types returned or
+  propagated by the function body. An open match over `!T` may catch remaining errors with an
+  `anyerror` arm.
+- **Error declarations:** `error Name { field: T }` (struct-shaped) or `error Name { A, B(string) }`
+  (enum-shaped).
+
+### Propagation, Coalescing, and Must-Handle Rules
+
+- `?` propagates `None` (on `T?`) or the error variant (on `E!T`, `!T`, `TaskFailure!T`). It works
+  strictly by tag and refuses plain unions (`A | B`) and custom enums. Double propagation is
+  written `(x?)?`.
+- `??` unwraps `Some(v)` / success `v`, or evaluates the right-hand fallback (`opt ?? 0`). The
+  fallback may diverge (`opt ?? return 0`, `opt ?? continue`).
+- `.expect("reason")` unwraps `Some(v)` / success `v` or traps with `"reason"` (evaluated lazily
+  only on failure). Postfix `!` and `.unwrap()` were removed.
+- **No `try` syntax:** Grail has no `try` keyword or `try { ... }` expression.
+- **Must-handle rule (E6200):** Every result value (`E!T`, `!T`, `TaskFailure!T`) must be handled on
+  every normal exit — propagated (`?`), coalesced (`??`), matched, returned, extracted with
+  `.expect(...)`, or discarded explicitly with `.ignore()`. This applies inside tuples, records,
+  vectors, closures, and unjoined task handles. Generic parameters admit results only when bounded
+  `T: any` (E6201).
+
+```grl
+error ParseError {
+    BadDigit(u8),
+    Empty,
+}
+
+fn parse_digit(b: u8) -> ParseError!u64 {
+    if (b < b'0') || (b > b'9') {
+        return ParseError::BadDigit(b);
+    }
+    (b - b'0').u64()
+}
+
+pub fn parse_u64(s: &str) -> ParseError!u64 {
+    if s.len() == 0 {
+        return ParseError::Empty;
+    }
+    mut n := 0;
+    for b in s.bytes() {
+        n = n * 10 + parse_digit(b)?;
+    }
+    n
+}
+
+fn main() {
+    val := parse_u64("42").expect("literal digits are valid");
+    fallback := parse_u64("x") ?? 0;
+    parse_u64("").ignore();
+    println("{} {}", val, fallback);
+}
+```
+
+---
+
+## 8. Refinements and Checked Effects
+
+### Refinements
+
+- **Parameter predicates:** `fn get(v: &u64[], i: u64 where i < v.len()) -> u64`.
+- **Function contracts:** `requires <bool_expr>` and `ensures <bool_expr>` clauses after the
+  signature (`result` names the return value in `ensures`).
+- **Field predicates:** `struct Span { lo: u64, hi: u64 where lo <= hi }`. Checked on construction
+  and writes; mutable borrows of refined fields are refused so invariants cannot be bypassed.
+- **Proof and fallback:** A small flow-sensitive prover tracks comparisons, `%` divisibility, and
+  float finiteness across blocks, `if`/`while`/`for` guards, `match` arms, and `assert`s. Proved
+  calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep their runtime
+  check. Statically false constant arguments are always a compile error.
+- **Strict mode:** `@strict;` (module-wide), `@strict` (on the next declaration), or CLI
+  `--strict-refinements` turns every unproved refinement obligation into a compile error.
+
+### Checked Effects
+
+Effect attributes on functions and methods are proved transitively over the entire reachable call
+graph (including runtime routines) and published in `.iface` files:
+
+| Attribute | Proved property |
+|---|---|
+| `@no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). |
+| `@no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`). |
+| `@no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not marked `nonblocking`/`@no_block`). Does not imply `@no_alloc` or `@no_suspend`. |
+| `@no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
+| `@deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |
+| `@bounded(N)` | Statement attribute before a loop (`@bounded(64) while ...`); proves at most `N` iterations from the counter. |
+
+### Effect Polymorphism on Callables
+
+- An effect attribute on a function automatically bounds its unbounded callable parameters for both
+  **invocation** and **cleanup** (dropping captured state):
+  - `@no_alloc fn apply(f: Fn(u64) -> u64)` treats `f` as `Fn<no_alloc, drop(no_alloc)>(u64) -> u64`.
+  - `@no_alloc fn call_ptr(f: fn(u64) -> u64)` treats `f` as `fn<no_alloc>(u64) -> u64`.
+- Explicit bounds override the implicit propagation:
+  `Fn<no_panic, drop(no_alloc, no_panic)>(u64) -> u64`.
+- Supported callable effect bounds are `no_alloc`, `no_panic`, `no_block`, `no_suspend`, and
+  `deterministic` (for both invocation and `drop(...)`). Violations report E6150 (invocation) or
+  E6122 (cleanup).
+
+### State-Machine Specification Annotations
+
+`@action` (or keyword `action`), `invariant` (must return `bool`), `witness` (must return `bool`),
+and `@pure` are accepted on functions for native state-machine simulation (`grail sim`) and formal
+export (`grail verify --lean [--veil]`). Unlike `@no_alloc`/`@no_panic`/`@no_block`/`@no_suspend`/
+`@deterministic`, `@pure` is a specification marker and does not run a separate call-graph effect
+proof.
+
+```grl
+@strict @no_alloc @no_panic fn sum_first(v: &u64[], n: u64 where n <= v.len()) -> u64 {
+    mut acc := 0;
+    for i in n {
+        acc = acc.wrap_add(v[i]);
+    }
+    acc
+}
+
+@no_alloc @no_panic fn apply_twice(x: u64, f: Fn(u64) -> u64) -> u64 {
+    f(f(x))
+}
+
+fn main() {
+    xs := u64[10, 20, 30];
+    s := sum_first(&xs, xs.len());
+    r := apply_twice(s, |v| v.wrap_add(1));
+    println(r);
+}
+```
+
+---
+
+## 9. Compile-Time Evaluation
+
+All compile-time evaluation runs in a single bounded in-process interpreter over checked Grail using
+the requested target's facts, identically in `grail check` and `grail build`. Console output is
+refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and each constant or
+`@expr` has a fixed deterministic step budget (E6210).
+
+> **Syntax note:** There is **no `@comptime` keyword** in Grail. The `@` sigil introduces live
+> compile-time forms directly:
+
+| Form | Scope | Meaning |
+|---|---|---|
+| `@expr` | Expression / `static` init | Evaluates an expression or direct call at compile time: `@(PAGE * 2)`, `@scale<3>(4)`, `static T: u64[] = @build();`. |
+| `@if cond { ... } else { ... }` | Top-level or statement | Conditional compilation; the untaken branch is skipped without type-checking. Supports `target.os` (`.linux`, `.windows`, `.macos`), `target.arch` (`.x86_64`, `.aarch64`, `.riscv64`), `target.pointer_bits`, constants, and value parameters. |
+| `@assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
+| `@for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `x.@f` projects the typed field. |
+| `@for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
+| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as `u8[]`. |
+| `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
+| `<@N: u64>`, `<@B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
+
+```grl
+@c struct Packet {
+    pub tag: u32,
+    pub len: u64,
+}
+
+@assert(size_of<u64>() == 8, "u64 must be 8 bytes");
+@assert(offset_of<Packet>(len) == 8, "len must be 8-byte aligned");
+
+fn scale<@K: u64>(x: u64) -> u64 {
+    @assert(K > 0, "K must be positive");
+    x * K
+}
+
+fn dump_fields<T>(v: &T) {
+    @for f in fields(T) {
+        println("{}[{}]={}", f.name, f.index, v.@f);
+    }
+}
+
+fn main() {
+    @if target.pointer_bits == 64 {
+        p := Packet { tag: 1, len: @scale<4>(16) };
+        dump_fields(&p);
+    }
+}
+```
+
+---
+
+## 10. Concurrency and Structured Parallelism
+
+### Capabilities (`Send`, `Share`, `Owned`, and Thread Affinity)
+
+- **`Send`:** Value may move to another thread (`transferable`).
+- **`Share`:** Value may be accessed concurrently from multiple threads through `&T` (`shareable`).
+  Moving a shared slice `&[T]` across threads requires `Share(T)` (E6123); moving `&mut [T]`
+  requires `Send(T)`.
+- **`Owned`:** Value holds no borrows.
+- **Thread affinity:** Unclassified foreign `handle`s and `@thread_affine` structs/enums (and
+  anything containing them) are bound to their OS thread. They are never `Send` and cannot be live
+  across a possible task suspension when spawned into a green task or pool job (E6139). `main` and
+  dedicated `thread::spawn` threads never migrate, so affine values may live across waits there.
+- Capabilities are derived structurally for ordinary structs/enums. Foreign-backed structs opt in
+  explicitly with `unsafe struct C<T>: transferable, shareable { ... }`, and handles with
+  `handle H: transferable;` or `handle H: transferable, shareable;`. (`shareable` implies
+  `transferable`.)
+
+### Structured Tasks (`task_scope`, `Scope`, `Task`, `lib/task`)
+
+Grail uses stackful green tasks on a work-stealing scheduler rather than `async`/`await`:
+
+- `task_scope(ctx, body)` (or `task_scope(ctx, body, deadline_ms)`) runs `body(scope, ctx)` and
+  waits for all spawned tasks before returning. Nested scopes inherit the earlier deadline.
+- Inside `body`: `scope.spawn(item, f) -> Task<R>` spawns `f(item, ctx)`.
+- `t.join() -> R` waits and re-raises any trap; `t.try_join() -> TaskFailure!R` contains traps
+  without unwinding (must-handle, E6200).
+- **Cancellation:** `scope.cancel()` cancels all tasks in the scope. Waits (`time::sleep_ms`,
+  `sync` waits, `chan`, I/O) return `time::WaitError::Cancelled` / `TimedOut` (or
+  `io::Error::Cancelled`) rather than killing the stack. CPU loops poll `task::cancelled()` or
+  `task::check()?`; cleanup waits run inside `task::shield(ms, ctx, f)`.
+
+### Data-Parallelism (`lib/pool`), OS Threads (`lib/thread`), `sync`, and `chan`
+
+- **Work-stealing pool (`lib/pool`):** `items.par_map(f)`, `items.into_par_chunks(grain, f)`,
+  `xs.par_chunks_mut(grain, f)`, `xs.par_chunks_mut_at(grain, f)`, `xs.par_chunks_reduce(...)`,
+  `pool::run`, `pool::range`, `pool::reduce`, `pool::join`, `pool::zip2`..`pool::zip4`, and
+  `pool::spawn` / `Job<R>` (dropping an unjoined `Job<R>` waits). Splits depend only on length and
+  `grain` (never core count) and are verified deterministic inside `@deterministic` functions.
+- **Dedicated OS threads (`lib/thread`):** `thread::spawn(cfg, f) -> thread::Error!Thread<R>`
+  (joins on drop unless `.detach()`), `thread::scope` / `ScopedThread` (may borrow caller state),
+  `thread::Local<T>` accessed via `thread::with_current` / `with_current_mut` (unavailable to
+  migrating tasks), and `thread::sleep_until(instant)`.
+- **Synchronization (`Mutex<T>`, `Atomic<T>`, `lib/sync`, `lib/concurrent_map`):**
+  - `Mutex<T>` guards data through scoped callbacks `m.lock_with(ctx, cb)` whose callbacks are
+    checked `@no_block` (E6150). Holder traps poison the mutex (`is_poisoned()`, `recover_with`).
+    Take multiple locks safely in address order with `sync::lock_all`.
+  - `lib/sync` adds `RwLock`, `Condition`, `Latch`, `Barrier`, `Semaphore`, `Once`, `try_lock_with`,
+    and `lock_until`.
+  - `Atomic<T>` (`u8..u64`, `i8..i64`, `bool`) is sequentially consistent by default (`load`,
+    `store`, `swap`, `compare_exchange`, `compare_exchange_weak`, checked `fetch_add`/`fetch_sub -> T?`,
+    wrapping `fetch_wrap_add`/`fetch_wrap_sub`, `fetch_and`/`or`/`xor`/`min`/`max`), with explicit
+    `_relaxed`, `_acquire`, `_release`, and `_acqrel` variants, plus `fence()`, `fence_acquire()`,
+    `fence_release()`, and `spin_hint()`.
+- **Channels (`lib/chan`):** Bounded MPMC `chan::bounded<T>(capacity)` with `send`, `try_send`,
+  `send_until`, `recv`, `try_recv`, `recv_until`, `close`, `is_closed`, `select2`, and `select_any`.
+
+```grl
+use chan;
+use pool;
+use sync;
+
+struct Shared {
+    total: Mutex<u64>,
+    hits: Atomic<u64>,
+}
+
+fn add(v: &mut u64, n: u64) -> u64 {
+    v.* += n;
+    v.*
+}
+
+fn worker(n: u64, s: &Shared) -> u64 {
+    _ := s.hits.fetch_add(1);
+    s.total.lock_with(n, add)
+}
+
+fn run_scope<sc>(scope: &sc Scope<&Shared>, s: &Shared) -> u64 {
+    t1 := scope.spawn(10, worker);
+    t2 := scope.spawn(20, worker);
+    t1.join() + t2.join()
+}
+
+fn main() {
+    s := Shared { total: Mutex::new(0), hits: Atomic::new(0) };
+    sum := task_scope(&s, run_scope);
+    ch := chan::bounded<u64>(2);
+    _ := ch.send(sum).expect("channel send succeeds");
+    got := ch.recv().expect("channel not cancelled").expect("channel has value");
+    doubled := u64[1, 2, 3].par_map(|x| x * 2);
+    println("{} {}", got, doubled.len());
+}
+```
+
+---
+
+## 11. `unsafe` and Foreign Function Interface (FFI)
+
+### The `unsafe` Boundary
+
+Grail has four explicit `unsafe` markers:
+
+1. **`unsafe { ... }` block:** Required around unchecked operations — raw pointer dereference and
+   reads/writes, `x.cptr()` / `x.cptr_mut()` / `x.cstr()`, calling `unsafe fn`, calling `extern "C"`
+   functions, and calling `cfn` pointers (E0020, E6142). Borrow and move checking still run inside.
+2. **`unsafe fn` declaration:** Obliges callers everywhere, including through function values,
+   generics, and interfaces (E6110, E6119). An `unsafe fn` body is **not** an implicit `unsafe`
+   block; unchecked operations inside it still need `unsafe { ... }`.
+3. **`unsafe struct T: transferable, shareable`:** Audited thread-safety claim for a record holding
+   raw pointers or foreign state.
+4. **`unsafe module`:** Compiler/runtime-internal boundary permitting raw intrinsics.
+
+**Forbidding unsafe per package:** Setting `unsafe = "forbid"` under `[package]` in `grail.toml`
+makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign declaration, foreign
+`lib` request, and foreign effect claim in the package's `src/` and `tests/` a compile error
+(E6134). Dependencies retain their own policy.
+
+### Raw Pointers and Provenance
+
+- Types: `*T` (read-only) and `*mut T` (writable).
+- Construction: `(&x).ptr()` (`*T`), `(&mut x).mut_ptr()` (`*mut T`) — both retain the source
+  reference's borrow/provenance until last use; `alloc(T, n)` / `alloc_uninit(T, n)`;
+  `from_exposed<T>(addr)` after `p.expose()`, or `p.with_addr(addr)` keeping `p`'s provenance.
+- Operations (inside `unsafe`): `p.*`, `p.read()`, `p.write(v)` (naturally aligned),
+  `p.read_unaligned()`, `p.write_unaligned(v)`, `p.read_volatile()`, `p.write_volatile(v)`
+  (scalars; or `mem::device<T>(addr)` for MMIO), `p.add(n)`, `p.sub(n)`, `p.byte_add(n)`,
+  `p.wrapping_add(n)`, `p.cast(U)`, `p.is_null()`, `p.slot_read()`, `p.slot_write(v)`.
+- Run `grail run --check` / `grail test --check` to execute unsafe code under the checking
+  interpreter, which detects use-after-free, double free, leaks, aliasing violations, uninitialized
+  reads, and data races.
+
+### C Interop (`extern "C"`)
+
+- **Foreign declarations:**
+  `[@no_alloc ...] [pub] extern "C" [blocking | nonblocking] [lib "L"] [as "sym"] fn name(...) -> R;`
+  - `blocking` yields the scheduler worker to a spare thread immediately; default `extern "C"`
+    hands off after 10 ms; `nonblocking` emits a bare C call.
+  - Effect claims (`@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@deterministic`) on a
+    foreign declaration are **trusted** (`assumed` in interfaces; refused under `unsafe = "forbid"`);
+    `@no_block` implies `nonblocking`.
+  - Standalone link request: `extern "C" lib "m";`.
+- **Types across C:** integers, `f32`, `f64`, `bool`, `@c struct` (by pointer, by value result, or
+  argument `v: byval R`), opaque `handle H [: transferable [, shareable]];`, out-parameters
+  `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr`, byte views `&[u8]`, and `cfn(...) -> R`
+  function pointers.
+- **Exporting C symbols** (`--shared` / `--staticlib`):
+  `pub extern "C" as "step_v1" fn step(...) -> i32 { ... }`. Exported library names must end in
+  `_vN` (`N >= 1`) and must not begin with `rt_`, `f_`, or `grail_`.
+- **Header import:** `grail bindgen HEADER.h -o OUT.grl` generates bindings verified against the
+  target C compiler. See [docs/ffi.md](ffi.md) for the complete ABI contract and limits.
+
+```grl
+@c struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+handle NativeCtx: transferable;
+
+@no_alloc @no_panic @no_block extern "C" lib "c" fn abs(n: i32) -> i32;
+
+pub extern "C" as "dot_v1" fn dot(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+unsafe fn write_word(p: *mut u64, value: u64) {
+    unsafe {
+        p.write(value);
+    }
+}
+
+fn main() {
+    mut cell: u64 = 0;
+    mut mag: i32 = 0;
+    unsafe {
+        write_word((&mut cell).mut_ptr(), 99);
+        mag = abs(-7i32);
+    }
+    println("{} {}", cell, mag);
+}
+```
+
+---
+
+## 12. Modules, Visibility, Packages, and CLI
+
+### Modules, Visibility, and Imports
+
+- Every non-entry source file starts with `module name;`; the entry file may omit it and defines
+  `fn main()` (returning `()`, or `-> u64` for exit status; optionally taking one `arg: &[u8]`
+  argument view, or calling `env::args()` for the full argument vector).
+- **Private by default:** Every top-level item, struct field, import, and constant is private to
+  its module.
+  - `pub` exposes an item to other modules in the package, and externally if listed in `[exports]`
+    of `grail.toml`.
+  - `pub(crate)` exposes an item to other modules in the same package only.
+- **Imports (`use`):**
+  - `use fs;` — binds module `fs` for qualified access (`fs::read`).
+  - `use fs as files;` — binds module under an alias.
+  - `use order::Ord;` / `use order::Ord as Ordering;` — imports an item.
+  - `use hash::{Hash, Equal, self as h};` — grouped imports.
+  - `pub use mod::Item;` / `pub use mod::{A, B};` — re-exports accessible public items.
+  - Conflicting imports are compile errors at the second binding (E6109).
+- **Ambient host opt-in:** Under `--deny-ambient-host`, any reference to `host::` in a module
+  without `use host;` is rejected; use [lib/authority](authority.md) for capability-gated OS I/O.
+
+### Packages (`grail.toml` and `grail.lock`)
+
+Projects are rooted at `grail.toml` (strict TOML subset; unknown tables/keys are errors;
+`[workspace]` is refused):
+
+```toml
+[package]
+name = "demo"
+version = "0.1.0"
+grl-version = ">=0.7, <0.8"
+entry = "src/main.grl"
+unsafe = "forbid"
+
+[dependencies]
+logging = "1.2"
+colors = { path = "../colors" }
+marks = { git = "https://example.invalid/marks.git", rev = "01234567" }
+
+[dev-dependencies]
+testkit = "0.4"
+
+[exports]
+shapes = ["Circle", "area"]
+```
+
+- `grail.lock` (format 2) is deterministic JSON recording resolved versions, source locations,
+  parsed-manifest SHA-256 digests, and unpacked tree checksums. Resolution picks one version per
+  SemVer compatibility line (`1.x`, `0.minor`, or exact `0.0.patch`) and checks `grl-version`
+  (E6107). Builds validate and replay the lock without network access (stale lock: E6108). See
+  [docs/packages.md](packages.md).
+
+### CLI Commands
+
+| Command | Purpose |
+|---|---|
+| `grail build [FILE] [flags]` | Compile executable or library (`-o OUT`, `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--strict-refinements`, `--deny-ambient-host`). |
+| `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`). |
+| `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs under the memory-checking interpreter; `--reload` runs under the hot-reload supervisor). |
+| `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check`, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
+| `grail fmt [--check] [--json] [PATHS]` | Layout-only formatter (100 columns, 4 spaces); `--json` previews edits without writing. |
+| `grail doc [--out DIR] [PATHS]` | Generate HTML module reference documentation and `index.json`. |
+| `grail explain CODE` | Explain a diagnostic code (for example `grail explain E0006`). |
+| `grail edit FILE [flags]` | Conditional declaration edit with machine-readable change/test receipt. |
+| `grail bindgen HEADER.h -o OUT.grl` | Generate target-verified C bindings (`-I DIR`, `-l LIB`). |
+| `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |
+| `grail profile [--rate N] [--callers] [--out FILE] -- PROG` | Sampling profiler (Linux x86-64). |
+| `grail cache prune\|gc\|clear\|warm` | Manage the compiler build cache. |
+| `grail iface dump\|roundtrip FILE` | Inspect or round-trip a compiled `.iface` file (format 21). |
+| `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for `action`/`invariant`/`witness` models. |
+| `grail verify --lean [--veil] FILE [-o OUT.lean]` | Export state-machine model to Lean 4 / Veil. |
+| `grail new\|add\|remove\|update\|fetch\|tree` | Create projects and manage dependencies (`--offline` forbids network access on `add`, `update`, `fetch`). |
+
+### Diagnostics and Analysis Budgets
+
+- Compiler errors report up to 20 distinct diagnostics per run with source excerpts, secondary
+  labels, and `help:` lines; `grail explain CODE` documents error codes (see
+  [docs/diagnostics.md](diagnostics.md)).
+- Loan liveness, match exhaustiveness, range proofs, effect analysis, generic instantiation, and
+  compile-time evaluation each enforce fixed, deterministic per-function work budgets. Exceeding a
+  budget fails deterministically with `E6210` naming the analysis and function.

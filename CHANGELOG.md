@@ -115,6 +115,12 @@ decision.
 ## Unreleased
 
 - **Project discovery from subdirectories:** `grail build`, `check`, `run`, `test`, `add`, `remove`, `update`, `fetch` and `tree` now walk up parent directories to find the enclosing `grail.toml`, writing build output under `<project>/target/` and rebasing relative `grail add --path` arguments against the project root.
+- **Documentation:** added the authoritative [Grail Language Reference](docs/reference.md)
+  (grounded in the compiler and standard library sources, with every example compile- and
+  run-checked against the built compiler) and the [Stability & Compatibility Policy](docs/stability.md)
+  covering `0.7` → `1.0` SemVer guarantees, all 58 `lib/` modules (Core vs Extra/Unstable vs
+  `lib/sys/*`), manifests/lockfiles, CLI/JSON protocols, deprecations, and the self-hosted
+  runtime/bootstrap policy.
 
 - **Checking interpreter: the whole corpus.** `grail run --check` now runs SIMD vector operations (as the scalar lanes that define them) and reports what a checked run deliberately leaves to the host - a foreign function, the file system, a child process, the network, or more instructions than the budget - as `outside the checked subset: KIND (detail)`. `bun tools/test-check.mjs` fails on anything else, so every runnable corpus case is either checked (1239 of 1283) or outside the subset for a documented reason (docs/testing.md, "The checked subset"); long cases run with a larger budget and CI runs three shards.
 
