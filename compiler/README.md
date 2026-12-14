@@ -104,16 +104,18 @@ needs `-march=rv64imafd -mabi=lp64d` (the Linux hard-float ABI, which C librarie
 MSVC `.def` function records, a `grail_entry` PE entry point, Win64 import calls through
 `raw_win32`, direct/indirect Windows-ABI calls (`raw_win_local`/`raw_win_call`) for COM vtables,
 and COFF short-import libraries written by `tools/windows.mjs`, linked with
-`lld-link`. Console, file, time, exit-code and argv programs run under Wine
+`lld-link`. Both Windows x86-64 and Windows ARM64 run the native corpus in CI and release
+(`windows-latest` and `windows-11-arm`), and x86-64 also runs under Wine
 (`bun tools/windows.mjs check`). The portable runtime is shared and the OS boundary selects
-`compiler/os-linux.grl` or `compiler/os-windows.grl`. x86-64 frames get `.pdata`/`.xdata`
-descriptions from `.seh_*` directives and ARM64 frames get full `.xdata` records from the ARM64
-assembler (the packed form cannot encode a lone `x29/x30` save); neither has an exception
-personality. Windows x86-64 has `CreateThread`/join and address waits; ARM64 threads, sockets,
-directory streams and `mremap` are not implemented. See
+`compiler/os-linux.grl`, `compiler/os-windows.grl` or `compiler/os-darwin.grl`. x86-64 frames get
+`.pdata`/`.xdata` descriptions from `.seh_*` directives and ARM64 frames get full `.xdata` records
+from the ARM64 assembler (the packed form cannot encode a lone `x29/x30` save); neither has an
+exception personality. Both Windows targets implement threads, address waits, sockets, directory
+streams and `mremap` emulation; see
 [docs/design/windows-backend.md](../docs/design/windows-backend.md).
-macOS and other operating systems are not implemented; sharing a CPU does not imply sharing an
-executable format or syscall ABI.
+`--target macos-aarch64` and `--target macos-x86_64` emit Mach-O objects and executables through
+`compiler/os-darwin.grl`; Apple silicon runs the native corpus on `macos-15` (see
+[docs/platform-status.md](../docs/platform-status.md)).
 
 ## Debug line tables
 
