@@ -3982,6 +3982,29 @@ fn active_module_names_timed<a, b, c>(groups: &a ModuleGroup[], state: &b u64[],
     }
     return out;
 }
+// True when a worker's captured output contains a compiler warning line (`warning: ` or
+// `warning[...]: `). Distinct from cache/trace output (`grail: fn-cache: ...`) so `grail check
+// --cache` still files clean check units while modules with warnings are re-checked.
+fn said_has_warning<a>(s: &a [u8]) -> bool {
+    mut i: u64 = 0;
+    while i < s.len() {
+        if (i == 0) || (s[i - 1] == 10) {
+            if (i + 9 <= s.len())
+                && (s[i] == 119)
+                && (s[i + 1] == 97)
+                && (s[i + 2] == 114)
+                && (s[i + 3] == 110)
+                && (s[i + 4] == 105)
+                && (s[i + 5] == 110)
+                && (s[i + 6] == 103)
+                && ((s[i + 7] == 91) || ((s[i + 7] == 58) && (s[i + 8] == 32))) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
 fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev, z>(
     command: &a u8[][],
     at: u64,
@@ -4003,9 +4026,13 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev, z>(
 ) -> u64 {
     compiler := item(&command, 0);
     mut flags := u8[][];
+    mut diag_path := u8[];
     mut i := 1;
     while i < at {
         a := item(&command, i);
+        if eq(a, "--diagnostics-json") && (i + 1 < at) {
+            diag_path = item(&command, i + 1);
+        }
         if eq(a, "--interface") {
             i += 2;
             continue;
@@ -4704,7 +4731,10 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev, z>(
                     continue;
                 }
                 if checking {
-                    if (cache != 0) && (said.len() == 0) {
+                    has_warn := said_has_warning(&said) || (
+                        (diag_path.len() != 0) && (host::read_file(diag_path).len() != 0)
+                    );
+                    if (cache != 0) && !has_warn {
                         store.misses += 1;
                         store.names.push(name.copy());
                         unit_file_check(&mut store, keys[pick], ifaces, name);
