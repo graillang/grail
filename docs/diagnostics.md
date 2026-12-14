@@ -102,3 +102,17 @@ The table and the explanations live in `compiler/explain.grl`, compiled into the
 `grail explain E6101` through `E6104` cover work path reservation, worker status, simulation counts and binding-safe rename respectively. See E6113, E6116 and E6191 for compile-time I/O, floating-point ordering and constant evaluation.
 
 A diagnostic without a code is rarer, and its message says everything there is to say.
+
+## Warnings and `@deprecated`
+
+Non-fatal compiler warnings use the same source-excerpt format as errors (`warning[W...]: ...`)
+and print to stderr without aborting compilation. With `--diagnostics-json FILE`, each JSON record
+carries `"severity": "warning"` (or `"severity": "error"` for hard errors).
+
+Items marked `@deprecated` or `@deprecated("reason")` (functions, methods, structs, enums, errors,
+distinct types, interfaces, constants, statics, and `impl` blocks) emit `warning[W0001]` at every
+use site outside another `@deprecated` declaration, including across separately compiled modules
+(`.iface` files). Run `grail explain W0001` for details.
+
+Pass `--deny-warnings` to `grail build` / `grail check` (or set `GRAIL_DENY_WARNINGS=1`) to turn
+warnings into a non-zero exit in CI.

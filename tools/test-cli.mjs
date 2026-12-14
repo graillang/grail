@@ -1450,4 +1450,121 @@ if (process.platform === 'linux') {
   assert.ok(!readFileSync(join(app, 'grail.toml'), 'utf8').includes('dep ='), 'dep should be removed');
   checks++;
 }
+// Compiler warnings, --deny-warnings, @deprecated (with cross-module .iface propagation), W0001
+// JSON severity, explain, fmt idempotence, and docgen handling.
+{
+  const dir = join(work, 'deprecated-warnings');
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "deptest"\nversion = "0.1.0"\nentry = "src/main.grl"\n');
+  writeFileSync(join(dir, 'src', 'legacy.grl'), [
+    'module legacy;',
+    '',
+    '@deprecated("use fresh() instead")',
+    'pub fn old_fn() -> u64 { return 10; }',
+    '',
+    '@deprecated',
+    'pub fn bare_old<T>(x: T) -> T { return x; }',
+    '',
+    '@deprecated("use Modern")',
+    'pub struct OldBox { pub val: u64 }',
+    '',
+    '@deprecated',
+    'impl OldBox {',
+    '    @deprecated("use value()")',
+    '    pub fn get(&self) -> u64 { return self.val; }',
+    '}',
+    '',
+    '@deprecated("use NewTrait")',
+    'pub interface OldIface { fn tag(&self) -> u64; }',
+    '',
+    '@deprecated("use NEW_LIMIT")',
+    'pub const OLD_LIMIT: u64 = 99;',
+    '',
+    '@deprecated("use NEW_SEED")',
+    'pub static OLD_SEED: u64 = 7;',
+    '',
+    '@deprecated("wrapper")',
+    'pub fn wrapper() -> u64 {',
+    '    b := OldBox { val: old_fn() + OLD_LIMIT + OLD_SEED };',
+    '    return bare_old(b.get());',
+    '}',
+    '',
+    'pub fn fresh() -> u64 { return 1; }',
+    '',
+  ].join('\n'));
+  writeFileSync(join(dir, 'src', 'main.grl'), [
+    'use legacy;',
+    'struct Item { n: u64 }',
+    'impl legacy::OldIface for Item { fn tag(&self) -> u64 { return self.n; } }',
+    'fn main() {',
+    '    a := legacy::old_fn();',
+    '    b := legacy::bare_old(2);',
+    '    c := legacy::OldBox { val: 3 };',
+    '    d := c.get();',
+    '    e := legacy::OLD_LIMIT;',
+    '    f := legacy::OLD_SEED;',
+    '    g := legacy::fresh();',
+    '    it := Item { n: 4 };',
+    '    println(a + b + d + e + f + g + it.tag());',
+    '}',
+    '',
+  ].join('\n'));
+
+  const env = { ...process.env, GRAIL_COLOR: 'never' };
+
+  // Check succeeds with 7 W0001 warnings on stderr (and 0 warnings inside legacy.grl's wrapper).
+  const chk = spawnSync(grail, ['check'], { cwd: dir, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(chk.status, 0, chk.stdout + chk.stderr);
+  assert.equal(chk.stdout.trim(), 'ok');
+  const wmatches = chk.stderr.match(/warning\[W0001\]:/g) ?? [];
+  assert.equal(wmatches.length, 7, chk.stderr);
+  assert.ok(!chk.stderr.includes('legacy.grl'), 'deprecated wrapper must not emit warnings: ' + chk.stderr);
+  assert.ok(chk.stderr.includes('use of deprecated function `old_fn`: use fresh() instead'), chk.stderr);
+  assert.ok(chk.stderr.includes('use of deprecated method `get`: use value()'), chk.stderr);
+  checks++;
+
+  // --deny-warnings turns warnings into exit 1.
+  const denied = spawnSync(grail, ['check', '--deny-warnings'], { cwd: dir, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(denied.status, 1, denied.stdout + denied.stderr);
+  assert.ok((denied.stdout + denied.stderr).includes('--deny-warnings'), denied.stdout + denied.stderr);
+  checks++;
+
+  // GRAIL_DENY_WARNINGS=1 also denies warnings.
+  const envDenied = spawnSync(grail, ['check'], { cwd: dir, encoding: 'utf8', env: { ...env, GRAIL_DENY_WARNINGS: '1' }, timeout: 60_000 });
+  assert.equal(envDenied.status, 1, envDenied.stdout + envDenied.stderr);
+  checks++;
+
+  // grail run keeps stdout clean (warnings go to stderr).
+  const ran = spawnSync(grail, ['run'], { cwd: dir, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+  assert.equal(ran.stdout.trim(), '126');
+  checks++;
+
+  // --diagnostics-json records severity: "warning" and code: "W0001".
+  const diagPath = join(dir, 'diag.jsonl');
+  const jchk = spawnSync(grail, ['check', '--no-cache', '--diagnostics-json', diagPath], { cwd: dir, encoding: 'utf8', env, timeout: 60_000 });
+  assert.equal(jchk.status, 0, jchk.stdout + jchk.stderr);
+  const recs = readFileSync(diagPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(recs.length, 7, JSON.stringify(recs));
+  assert.ok(recs.every(r => r.severity === 'warning' && r.code === 'W0001'), JSON.stringify(recs));
+  checks++;
+
+  // grail explain W0001 works.
+  const exp = spawnSync(grail, ['explain', 'W0001'], { cwd: dir, encoding: 'utf8', env, timeout: 30_000 });
+  assert.equal(exp.status, 0, exp.stdout + exp.stderr);
+  assert.ok(exp.stdout.includes('W0001: use of deprecated item'), exp.stdout);
+  checks++;
+
+  // grail fmt formats @deprecated("...") idempotently and grail doc indexes it.
+  const fmted = spawnSync(grail, ['fmt', join(dir, 'src', 'legacy.grl')], { cwd: dir, encoding: 'utf8', env, timeout: 30_000 });
+  assert.equal(fmted.status, 0, fmted.stdout + fmted.stderr);
+  const fmtChk = spawnSync(grail, ['fmt', '--check', join(dir, 'src', 'legacy.grl')], { cwd: dir, encoding: 'utf8', env, timeout: 30_000 });
+  assert.equal(fmtChk.status, 0, fmtChk.stdout + fmtChk.stderr);
+  const docOut = join(dir, 'doc');
+  const docd = spawnSync(grail, ['doc', '--out', docOut, join(dir, 'src')], { cwd: dir, encoding: 'utf8', env, timeout: 30_000 });
+  assert.equal(docd.status, 0, docd.stdout + docd.stderr);
+  const idx = readFileSync(join(docOut, 'index.json'), 'utf8');
+  assert.ok(idx.includes('old_fn') && idx.includes('OldBox') && idx.includes('OldIface'), idx);
+  checks++;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

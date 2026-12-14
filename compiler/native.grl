@@ -1668,6 +1668,15 @@ struct C {
     affine_pending: u64,
     // `@non_exhaustive` before a public enum: clients outside its package need a `_` arm.
     open_pending: u64,
+    // Compiler warnings & `@deprecated` tracking.
+    deny_warnings: u64,
+    warning_count: u64,
+    reported_warnings: u8[][],
+    dep_pending: u64,
+    dep_pending_note: u8[],
+    in_deprecated: u64,
+    cur_pass: u64,
+    deprecations: Deprecation[],
     // 1 once every declaration and implementation is registered (the bodies pass): from then on a
     // plain struct or enum is implicitly Copy (copy_eligible_decl).
     impls_known: u64,
@@ -11103,6 +11112,15 @@ struct DiagLabel {
     file: u64,
     text: u8[]
 }
+// An item marked `@deprecated` or `@deprecated("reason")`.
+// kind: 1=func/method, 2=type(struct/enum/error/distinct), 3=interface, 4=const, 5=static.
+struct Deprecation {
+    kind: u64,
+    home: u8[],
+    module: u8[],
+    name: u8[],
+    note: u8[]
+}
 fn diag_label<a, b>(c: &a mut C, pos: u64, text: &b [u8]) {
     file := c.file;
     c.diag_labels.push(DiagLabel { pos: pos, file: file, text: text.copy() });
@@ -11537,6 +11555,186 @@ fn fail<a, b>(c: &a mut C, msg: &b [u8]) {
     host::exit(1);
     return;
 }
+fn copy_deprecations<a>(src: &a Deprecation[]) -> Deprecation[] {
+    mut out := Deprecation[];
+    for i in src.len() {
+        d := &src[i];
+        out.push(Deprecation {
+            kind: d.kind,
+            home: copy_bytes(d.home),
+            module: copy_bytes(d.module),
+            name: copy_bytes(d.name),
+            note: copy_bytes(d.note),
+        });
+    }
+    return out;
+}
+fn record_deprecated<a, b, d, e, f>(c: &a mut C, kind: u64, home: &b [u8], module: &d [u8], name: &e [u8], note: &f [u8]) {
+    for i in c.deprecations.len() {
+        x := &c.deprecations[i];
+        if (x.kind == kind) && same(x.module, module) && same(x.name, name) {
+            return;
+        }
+    }
+    c.deprecations.push(Deprecation {
+        kind: kind,
+        home: copy_bytes(home),
+        module: copy_bytes(module),
+        name: copy_bytes(name),
+        note: copy_bytes(note),
+    });
+    return;
+}
+fn find_deprecated<a, b, d>(c: &a C, kind: u64, module: &b [u8], name: &d [u8]) -> u64 {
+    if c.deprecations.len() == 0 {
+        return 0;
+    }
+    for i in c.deprecations.len() {
+        x := &c.deprecations[i];
+        if (x.kind == kind) && same(x.module, module) && same(x.name, name) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+// Emit a non-fatal compiler warning at token `pos`, preserving `c.out` (the emitted code stream).
+fn warn_at<a, b, d, e>(c: &a mut C, pos: u64, code: &b [u8], msg: &d [u8], help: &e [u8]) {
+    mut p := pos;
+    if p >= c.toks.len() {
+        if c.toks.len() != 0 {
+            p = c.toks.len() - 1;
+        } else {
+            p = 0;
+        }
+    }
+    mut span := 1;
+    mut st := c.src.len();
+    if p < c.toks.len() {
+        st = c.toks[p].start;
+        span = c.toks[p].end - st;
+    }
+    if span == 0 {
+        span = 1;
+    }
+    if 60 < span {
+        span = 60;
+    }
+    here := diag_pos(&c.src, st);
+    path := file_path(&mut c, c.file);
+    mut key := copy_bytes(path);
+    key.push(58);
+    push_bytes(&mut key, decimal_bytes(here.line));
+    key.push(58);
+    push_bytes(&mut key, decimal_bytes(here.column));
+    key.push(58);
+    push_bytes(&mut key, msg);
+    for i in c.reported_warnings.len() {
+        if same(c.reported_warnings[i], key) {
+            return;
+        }
+    }
+    c.reported_warnings.push(key);
+    c.warning_count += 1;
+    saved_out := c.out.replace(u8[]);
+    saved_quiet := c.quiet.replace(0);
+    width := diag_digits(here.line);
+    if code.len() == 0 {
+        o(&mut c, "warning: ");
+    } else {
+        o(&mut c, "warning[");
+        o(&mut c, code);
+        o(&mut c, "]: ");
+    }
+    o(&mut c, msg);
+    c.out.push(10);
+    for i in width {
+        c.out.push(32);
+    }
+    o(&mut c, "--> ");
+    o(&mut c, path);
+    c.out.push(58);
+    on(&mut c, here.line);
+    c.out.push(58);
+    on(&mut c, here.column);
+    c.out.push(10);
+    diag_gutter(&mut c, width);
+    c.out.push(10);
+    diag_excerpt(&mut c, width, &here, span, 94, "");
+    mut helps := u8[][];
+    if help.len() != 0 {
+        helps.push(copy_bytes(help));
+        diag_gutter(&mut c, width);
+        c.out.push(10);
+        for j in width {
+            c.out.push(32);
+        }
+        o(&mut c, " = help: ");
+        o(&mut c, help);
+        c.out.push(10);
+    }
+    if c.diag_json.len() != 0 {
+        mut token_width := 0;
+        if p < c.toks.len() {
+            token_width = c.toks[p].end - st;
+        }
+        diag_record_sev(&mut c, "warning", path, here, token_width, code, msg, &DiagLabel[], &helps);
+    } else {
+        host::write_fd(2, c.out);
+    }
+    c.quiet = saved_quiet;
+    c.out = saved_out;
+    return;
+}
+// Stable module/owner key for deprecations on `c.funcs[idx]`: free functions use `f.module`,
+// inherent methods on a declared type use `<decl.module>::<decl.name>` so the key survives
+// across separate compilation units (where `.inherent_<index>` shifts).
+fn func_dep_module<a>(c: &a C, idx: u64) -> u8[] {
+    f := &c.funcs[idx];
+    if (f.owner != 0) && (f.owner <= c.decls.len()) {
+        d := &c.decls[f.owner - 1];
+        mut key := copy_bytes(d.module);
+        push_bytes(&mut key, "::");
+        push_bytes(&mut key, d.name);
+        return key;
+    }
+    return copy_bytes(f.module);
+}
+fn warn_deprecated<a, b, d, e, f>(c: &a mut C, kind: u64, module: &b [u8], name: &d [u8], label: &e [u8], display: &f [u8], pos: u64) {
+    if (c.deprecations.len() == 0) || (c.in_deprecated != 0) || (c.raw != 0) || (c.tolerant != 0) || (c.validating != 0) || (c.cur_pass < 2) {
+        return;
+    }
+    idx := find_deprecated(&c, kind, module, name);
+    if idx == 0 {
+        return;
+    }
+    note := copy_bytes(c.deprecations[idx - 1].note);
+    mut msg := copy_bytes("use of deprecated ");
+    push_bytes(&mut msg, label);
+    push_bytes(&mut msg, " `");
+    push_bytes(&mut msg, display);
+    msg.push(96);
+    if note.len() != 0 {
+        push_bytes(&mut msg, ": ");
+        push_bytes(&mut msg, note);
+    }
+    warn_at(&mut c, pos, "W0001", msg, "");
+    return;
+}
+fn deny_warnings_abort<a>(c: &a mut C) {
+    if (c.deny_warnings == 0) || (c.warning_count == 0) {
+        return;
+    }
+    mut msg := copy_bytes("error: aborting due to ");
+    push_bytes(&mut msg, decimal_bytes(c.warning_count));
+    if c.warning_count == 1 {
+        push_bytes(&mut msg, " warning (--deny-warnings)\n");
+    } else {
+        push_bytes(&mut msg, " warnings (--deny-warnings)\n");
+    }
+    host::write_fd(2, msg);
+    host::exit(1);
+    return;
+}
 // Refuse at a position in a file that may not be the one being read: the token stream an excerpt
 // and a caret are drawn from is the loaded file's, so load it first. A refusal about a declaration
 // has to point at that declaration, not at whatever file the last pass happened to read.
@@ -11559,8 +11757,17 @@ fn diag_record<a, b, d, e, f, g>(
     c: &a mut C, path: &b [u8], here: DiagPos, span: u64, code: &d [u8], msg: &e [u8],
     labels: &f DiagLabel[], helps: &g u8[][]
 ) {
+    diag_record_sev(&mut c, "error", path, here, span, code, msg, labels, helps);
+    return;
+}
+fn diag_record_sev<a, b, d, e, f, g, s>(
+    c: &a mut C, severity: &s [u8], path: &b [u8], here: DiagPos, span: u64, code: &d [u8], msg: &e [u8],
+    labels: &f DiagLabel[], helps: &g u8[][]
+) {
     mut out := u8[];
-    push_bytes(&mut out, "{\"version\":1,\"event\":\"diagnostic\",\"file\":\"");
+    push_bytes(&mut out, "{\"version\":1,\"event\":\"diagnostic\",\"severity\":\"");
+    cli::json_text(&mut out, severity);
+    push_bytes(&mut out, "\",\"file\":\"");
     cli::json_text(&mut out, path);
     push_bytes(&mut out, "\",\"source\":\"");
     push_bytes(&mut out, cli::store_hash(c.src));
@@ -17955,7 +18162,16 @@ fn resolve_interface_checked<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8
 // An interface (a set of methods a type implements) is private to its module unless declared
 // `pub` (or `pub(crate)` within the same crate), like any other item.
 fn interface_visible<a>(c: &a mut C, id: u64) {
-    if (id == 0) || (c.interfaces[id - 1].public == 1) || (c.interfaces[id - 1].defined == 0) {
+    if (id == 0) || (c.interfaces[id - 1].defined == 0) {
+        return;
+    }
+    if c.deprecations.len() != 0 {
+        imod := c.interfaces[id - 1].module.copy();
+        iname := c.interfaces[id - 1].name.copy();
+        ipos := if c.pos > 0 { c.pos - 1 } else { 0 };
+        warn_deprecated(&mut c, 3, imod, iname, "interface", iname, ipos);
+    }
+    if c.interfaces[id - 1].public == 1 {
         return;
     }
     home := c.interfaces[id - 1].module.copy();
@@ -21335,6 +21551,12 @@ fn find_decl<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
     found := find_decl_internal(&mut c, m, n);
     if found != 0 {
         check_package_path(&mut c, m, n);
+        if c.deprecations.len() != 0 {
+            dmod := c.decls[found - 1].module.copy();
+            dname := c.decls[found - 1].name.copy();
+            dpos := if c.pos > 0 { c.pos - 1 } else { 0 };
+            warn_deprecated(&mut c, 2, dmod, dname, "type", dname, dpos);
+        }
         if c.decls[found - 1].public != 1 {
             home := c.decls[found - 1].module.copy();
             level := c.decls[found - 1].public;
@@ -21348,10 +21570,18 @@ fn find_decl<a, b, d>(c: &a mut C, m: &b [u8], n: &d [u8]) -> u64 {
             return 0;
         }
         refound := find_decl_internal(&mut c, re.module, re.name);
-        if (refound != 0) && (c.decls[refound - 1].public != 1) {
-            home := c.decls[refound - 1].module.copy();
-            level := c.decls[refound - 1].public;
-            require_visible_level(&mut c, home, re.name, level);
+        if refound != 0 {
+            if c.deprecations.len() != 0 {
+                dmod := c.decls[refound - 1].module.copy();
+                dname := c.decls[refound - 1].name.copy();
+                dpos := if c.pos > 0 { c.pos - 1 } else { 0 };
+                warn_deprecated(&mut c, 2, dmod, dname, "type", dname, dpos);
+            }
+            if c.decls[refound - 1].public != 1 {
+                home := c.decls[refound - 1].module.copy();
+                level := c.decls[refound - 1].public;
+                require_visible_level(&mut c, home, re.name, level);
+            }
         }
         return refound;
     }
@@ -23751,6 +23981,14 @@ fn distinct_declaration<a>(c: &a mut C, pass: u64) {
     declared := position_text(&mut c, at_name);
     module := module_copy(&mut c);
     is_move := c.move_pending.replace(0);
+    dep := c.dep_pending.replace(0);
+    dep_note := c.dep_pending_note.replace(u8[]);
+    if dep != 0 {
+        c.in_deprecated = 1;
+        if pass == 1 {
+            record_deprecated(&mut c, 2, module, module, name, dep_note);
+        }
+    }
     if c.affine_pending.replace(0) != 0 {
         fail(&mut c, "`@thread_affine` applies to a struct or an enum");
     }
@@ -24156,6 +24394,15 @@ fn decl<a>(c: &a mut C, pass: u64) {
     }
     // An extensible enum is `is_enum` 2: closed in its own package, open to every other.
     open := c.open_pending.replace(0);
+    dep := c.dep_pending.replace(0);
+    dep_note := c.dep_pending_note.replace(u8[]);
+    if dep != 0 {
+        c.in_deprecated = 1;
+        if pass == 1 {
+            m_dep := module_copy(&mut c);
+            record_deprecated(&mut c, 2, m_dep, m_dep, name, dep_note);
+        }
+    }
     if (open != 0) && ((is_enum == 0) || (is_error != 0) || (repr != NO_TYPE) || (c.decl_public == 0)) {
         fail(&mut c, "`@non_exhaustive` applies to a public enum");
     }
@@ -25929,9 +26176,17 @@ fn ffi_record<a>(c: &a mut C, pass: u64) {
     declared := position_text(&mut c, at_name);
     c.parsing_input = 0;
     c.output_region = 0;
+    dep := c.dep_pending.replace(0);
+    dep_note := c.dep_pending_note.replace(u8[]);
+    if dep != 0 {
+        c.in_deprecated = 1;
+    }
     if pass != 2 {
         if pass == 1 {
             m := module_copy(&mut c);
+            if dep != 0 {
+                record_deprecated(&mut c, 2, m, m, name, dep_note);
+            }
             refuse_duplicate_type(&mut c, "extern record", m, name, at_name);
             item_public_5 := c.decl_public;
             c
@@ -26390,6 +26645,11 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
     claimed_panic := c.fx_pending_panic.replace(0);
     claimed_block := c.fx_pending_block.replace(0);
     claimed_det := c.fx_pending_det.replace(0);
+    dep := c.dep_pending.replace(0);
+    dep_note := c.dep_pending_note.replace(u8[]);
+    if dep != 0 {
+        c.in_deprecated = 1;
+    }
     if pass != 2 {
         while !is(&mut c, ";") {
             advance(&mut c);
@@ -26540,6 +26800,13 @@ fn extern_declaration<a>(c: &a mut C, pass: u64, public: u64) {
                 deterministic: claimed_det,
             }
         );
+    if dep != 0 {
+        fdep := &c.funcs[c.funcs.len() - 1];
+        dhome := fdep.home.copy();
+        dmod := fdep.module.copy();
+        dname := fdep.name.copy();
+        record_deprecated(&mut c, 1, dhome, dmod, dname, dep_note);
+    }
     ffi_prototype(&mut c, c.funcs.len() - 1);
     return;
 }
@@ -28888,6 +29155,14 @@ fn par_worker_new<a>(s: &a C, me: u64, start_file: u64, start_off: u64) -> C {
         move_pending: s.move_pending,
         affine_pending: s.affine_pending,
         open_pending: s.open_pending,
+        deny_warnings: s.deny_warnings,
+        warning_count: 0,
+        reported_warnings: u8[][],
+        dep_pending: 0,
+        dep_pending_note: u8[],
+        in_deprecated: 0,
+        cur_pass: s.cur_pass,
+        deprecations: copy_deprecations(&s.deprecations),
         impls_known: s.impls_known,
         dr_pos: s.dr_pos,
         dr_rnames: u8[][],
@@ -29661,6 +29936,10 @@ fn par_worker_finish<a>(c: &a mut C) {
     c.par_buf.append(tail);
     fn_note_used(&mut c);
     ab_report(&mut c);
+    if same(host::env("GRAIL_DENY_WARNINGS"), "1") {
+        c.deny_warnings = 1;
+    }
+    deny_warnings_abort(&mut c);
     host::write_fd(c.par_wfd, c.par_buf);
     host::close(c.par_wfd);
     host::exit(0);
@@ -30093,6 +30372,11 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
     }
     // `unsafe fn`: consumed here, whatever pass this is, so the next item does not inherit it.
     unsafe_fn := c.pending_unsafe.replace(0);
+    dep := c.dep_pending.replace(0);
+    dep_note := c.dep_pending_note.replace(u8[]);
+    if dep != 0 {
+        c.in_deprecated = 1;
+    }
     // `@no_alloc`/`@no_panic`: the claims this body has to prove (docs/design/effects.md).
     claimed_alloc := c.fx_pending_alloc.replace(0);
     claimed_panic := c.fx_pending_panic.replace(0);
@@ -30589,6 +30873,12 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
                 }
             );
         index := c.funcs.len();
+        if dep != 0 {
+            dhome := c.funcs[index - 1].home.copy();
+            dmod := func_dep_module(&c, index - 1);
+            dname := c.funcs[index - 1].name.copy();
+            record_deprecated(&mut c, 1, dhome, dmod, dname, dep_note);
+        }
         if export != 0 {
             ffi_prototype(&mut c, index - 1);
         }
@@ -30617,6 +30907,10 @@ fn func<a>(c: &a mut C, pass: u64, public: u64) {
         return;
     }
     if c.current_spec != 0 {
+        t_idx := c.specs[c.current_spec - 1].template;
+        if (t_idx < c.funcs.len()) && (find_deprecated(&c, 1, func_dep_module(&c, t_idx), c.funcs[t_idx].name) != 0) {
+            c.in_deprecated = 1;
+        }
         name = special_name(&mut c, c.current_spec - 1);
     }
     start := c.pos;
@@ -31359,7 +31653,15 @@ fn interface_declaration<a>(c: &a mut C, pass: u64) {
     if same(name, "Drop") {
         fail(&mut c, "`Drop` is built in: write `impl Drop for T { fn drop(&mut self) { ... } }`");
     }
+    dep := c.dep_pending.replace(0);
+    dep_note := c.dep_pending_note.replace(u8[]);
     module := module_copy(&mut c);
+    if dep != 0 {
+        c.in_deprecated = 1;
+        if pass == 1 {
+            record_deprecated(&mut c, 3, module, module, name, dep_note);
+        }
+    }
     id := ensure_interface(&mut c, module, name);
     interface_public := c.decl_public;
     // `interface Add<Rhs = Self>`: the interface's own type parameters, read on every pass and
@@ -32603,6 +32905,11 @@ fn implementation<a>(c: &a mut C, pass: u64) {
     if c.raw != 0 {
         fail(&mut c, "unsafe runtime cannot implement safe interfaces");
     }
+    dep_impl := c.dep_pending.replace(0);
+    c.dep_pending_note = u8[];
+    if dep_impl != 0 {
+        c.in_deprecated = 1;
+    }
     impl_file := c.file;
     impl_pos := c.pos;
     expect(&mut c, "impl");
@@ -32720,12 +33027,16 @@ fn implementation<a>(c: &a mut C, pass: u64) {
         while !eat(&mut c, "}") {
             // A method carries effect claims the way a function does: `@no_alloc pub fn find(..)`.
             while kind(&mut c) == 64 {
-                if fx_attr_form(&mut c) == 0 {
-                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend` and `@deterministic` only");
+                if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
+                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@deterministic` and `@deprecated` only");
                 }
             }
             public := parse_visibility(&mut c);
+            while (public != 0) && (kind(&mut c) == 64) && (dep_attr_form(&mut c) != 0) {
+            }
+            saved_mdep := c.in_deprecated;
             func(&mut c, pass, public);
+            c.in_deprecated = saved_mdep;
         }
         c.inherent = 0;
         c.self_type = NO_TYPE;
@@ -32922,9 +33233,16 @@ fn implementation<a>(c: &a mut C, pass: u64) {
             }
             continue;
         }
+        while kind(&mut c) == 64 {
+            if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
+                fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@deterministic` and `@deprecated` only");
+            }
+        }
         before := c.funcs.len();
         // func prepends the implementation's own parameters (prepend_impl_params).
+        saved_tdep := c.in_deprecated;
         func(&mut c, pass, 0);
+        c.in_deprecated = saved_tdep;
         if pass == 2 {
             item := &mut c.implementations[id - 1];
             item.methods.push(before);
@@ -35394,8 +35712,14 @@ fn ct_loop_field_name<a>(c: &a mut C, b: u64) -> u8[] {
 // `NAME := expr;` at module level: a compile-time constant with its type inferred - u64 for an
 // integer, bool for a bool, string for a text literal. The typed spelling is `const NAME: T = expr;`.
 fn module_binding<a>(c: &a mut C, pass: u64, constant_public: u64) {
+    dep := c.dep_pending.replace(0);
+    dep_note := c.dep_pending_note.replace(u8[]);
     mut at_name := c.pos;
     name := ident(&mut c);
+    if (pass == 1) && (dep != 0) {
+        m_dep := module_copy(&mut c);
+        record_deprecated(&mut c, 4, m_dep, m_dep, name, dep_note);
+    }
     declared := position_text(&mut c, at_name);
     advance(&mut c);
     if pass != 1 {
@@ -36051,6 +36375,16 @@ fn ct_pack_into<a>(c: &a mut C, ty: u64, buf: &a mut u8[], off: u64, in_array: b
     return;
 }
 fn constant_declaration<a>(c: &a mut C, pass: u64) {
+    dep := c.dep_pending.replace(0);
+    dep_note := c.dep_pending_note.replace(u8[]);
+    if dep != 0 {
+        c.in_deprecated = 1;
+        if (pass == 1) && (kind_at(&mut c, c.pos + 1) == 1) {
+            m_dep := module_copy(&mut c);
+            n_dep := tok_text(&mut c, c.pos + 1);
+            record_deprecated(&mut c, 4, m_dep, m_dep, n_dep, dep_note);
+        }
+    }
     uses_layout := const_uses_layout(&mut c);
     is_agg := const_is_aggregate(&mut c);
     if (pass == 1) && (c.const_replay == 0) {
@@ -36260,6 +36594,10 @@ fn constant_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8], start: u
             kpublic := k.public;
             khome := k.module.copy();
             check_package_path(&mut c, module, name);
+            if c.deprecations.len() != 0 {
+                kpos := if c.pos > 0 { c.pos - 1 } else { 0 };
+                warn_deprecated(&mut c, 4, khome, name_buf, "constant", name_buf, kpos);
+            }
             if kpublic != 1 {
                 require_visible_level(&mut c, khome, name_buf, kpublic);
             }
@@ -36379,6 +36717,10 @@ fn static_value<a, b, d>(c: &a mut C, module: &b [u8], name: &d [u8]) -> Val {
     ty := c.statics[k - 1].ty;
     real_mod := c.statics[k - 1].module.copy();
     real_name := c.statics[k - 1].name.copy();
+    if c.deprecations.len() != 0 {
+        spos := if c.pos > 0 { c.pos - 1 } else { 0 };
+        warn_deprecated(&mut c, 5, real_mod, real_name, "static", real_name, spos);
+    }
     if c.statics[k - 1].public != 1 {
         level := c.statics[k - 1].public;
         require_visible_level(&mut c, real_mod, real_name, level);
@@ -36927,10 +37269,18 @@ fn pv_known_literal<a, b>(c: &a mut C, name: &b [u8], len: bool) -> u8[] {
     return u8[];
 }
 fn static_declaration<a>(c: &a mut C, pass: u64) {
+    dep := c.dep_pending.replace(0);
+    dep_note := c.dep_pending_note.replace(u8[]);
     expect(&mut c, "static");
     at_name := c.pos;
     name := ident(&mut c);
     module := module_copy(&mut c);
+    if dep != 0 {
+        c.in_deprecated = 1;
+        if pass == 1 {
+            record_deprecated(&mut c, 5, module, module, name, dep_note);
+        }
+    }
     if pass == 1 {
         if same(name, "mut") {
             static_refuse(&mut c, at_name, "`static mut` does not exist: a static is immutable, because every thread can read it; put the part that changes in a Mutex or an Atomic");
@@ -38599,6 +38949,31 @@ fn layout_attr_form<a>(c: &a mut C) -> u64 {
     }
     advance(&mut c);
     advance(&mut c);
+    return 1;
+}
+// `@deprecated` or `@deprecated("reason")`: marks the following declaration deprecated.
+// 1 when one was consumed.
+fn dep_attr_form<a>(c: &a mut C) -> u64 {
+    next := c.pos + 1;
+    if kind_at(&mut c, next) != 1 {
+        return 0;
+    }
+    word := tok_text(&mut c, next);
+    if !same(word, "deprecated") {
+        return 0;
+    }
+    if c.dep_pending != 0 {
+        fail(&mut c, "`@deprecated` is written once");
+    }
+    advance(&mut c);
+    advance(&mut c);
+    mut note := u8[];
+    if eat(&mut c, "(") {
+        note = ffi_string(&mut c, "`@deprecated(...)` expects a quoted string reason");
+        expect(&mut c, ")");
+    }
+    c.dep_pending = 1;
+    c.dep_pending_note = note;
     return 1;
 }
 // `@derive(Eq, Ord, Hash, Clone, Debug)`: the derives the next declaration asks for. The shape is
@@ -42675,7 +43050,7 @@ fn toplevel_item<a>(c: &a mut C, pass: u64) {
                     if fx_attr_form(&mut c) != 0 {
                         attrs = 1;
                     } else {
-                        if (dr_attr_form(&mut c) != 0) || (layout_attr_form(&mut c) != 0) {
+                        if (dr_attr_form(&mut c) != 0) || (layout_attr_form(&mut c) != 0) || (dep_attr_form(&mut c) != 0) {
                             attrs = 1;
                         } else {
                             ct_form(&mut c, pass, 1);
@@ -42697,8 +43072,8 @@ fn toplevel_item<a>(c: &a mut C, pass: u64) {
             module_binding(&mut c, pass, public);
             return;
         }
-        // `pub @c struct` / `pub @move enum`: the layout attributes may follow the visibility too.
-        while (public != 0) && (kind(&mut c) == 64) && (layout_attr_form(&mut c) != 0) {
+        // `pub @c struct` / `pub @move enum` / `pub @deprecated fn`: attributes may follow visibility too.
+        while (public != 0) && (kind(&mut c) == 64) && ((layout_attr_form(&mut c) != 0) || (dep_attr_form(&mut c) != 0)) {
         }
         if eat(&mut c, "use") {
             parse_use_item(&mut c, pass, public);
@@ -42710,7 +43085,9 @@ fn toplevel_item<a>(c: &a mut C, pass: u64) {
         // declaration that owns it consumes the flag; anything else that leaves it set is refused.
         item_unsafe := eat(&mut c, "unsafe").u64();
         saved_unsafe := c.pending_unsafe.replace(item_unsafe);
+        saved_dep_scope := c.in_deprecated;
         declaration_item(&mut c, pass, public);
+        c.in_deprecated = saved_dep_scope;
         if c.pending_unsafe != 0 {
             fail(&mut c, "`unsafe` applies to a function or to a struct's capability classification");
         }
@@ -42749,6 +43126,11 @@ fn toplevel_item<a>(c: &a mut C, pass: u64) {
         }
         if c.open_pending != 0 {
             fail(&mut c, "`@non_exhaustive` applies to a public enum");
+        }
+        if c.dep_pending != 0 {
+            c.dep_pending = 0;
+            c.dep_pending_note = u8[];
+            fail(&mut c, "`@deprecated` applies to a function, method, struct, enum, interface, impl, constant or static");
         }
         c.strict_next = 0;
         return;
@@ -49436,11 +49818,18 @@ fn call<a, b, d>(c: &a mut C, m: &b [u8], name: &d [u8]) -> Val {
     }
     method := c.has_receiver;
     c.has_receiver = 0;
+    call_name_pos := if (method != 0) && (c.pos >= 2) { c.pos - 2 } else if c.pos > 0 { c.pos - 1 } else { 0 };
     if method == 0 {
         if !is(&mut c, "(") {
             return specialized_function_value(&mut c, f - 1, map);
         }
         expect(&mut c, "(");
+    }
+    if c.deprecations.len() != 0 {
+        fm := func_dep_module(&c, f - 1);
+        fn_name := c.funcs[f - 1].name.copy();
+        flabel := if method != 0 { "method" } else { "function" };
+        warn_deprecated(&mut c, 1, fm, fn_name, flabel, fn_name, call_name_pos);
     }
     // An `unsafe fn` is called from inside an `unsafe` block, like the foreign calls it stands for.
     if c.funcs[f - 1].unsafe_fn != 0 {
@@ -50468,6 +50857,12 @@ fn specialized_function_value<a>(c: &a mut C, index: u64, map: u64[]) -> Val {
         params.push(bound);
     }
     result := bind_types(&mut c, ret, &map);
+    if c.deprecations.len() != 0 {
+        fm := func_dep_module(&c, index);
+        fn_name := c.funcs[index].name.copy();
+        fpos := if c.pos > 0 { c.pos - 1 } else { 0 };
+        warn_deprecated(&mut c, 1, fm, fn_name, "function", fn_name, fpos);
+    }
     safety := c.funcs[index].unsafe_fn * CALL_UNSAFE;
     ty := intern_args(&mut c, 12, result, safety, u64[], params);
     if c.validating != 0 {
@@ -50537,6 +50932,12 @@ fn function_value<a>(c: &a mut C, index: u64) -> Val {
     mut value_kind := 12;
     if foreign == 2 {
         value_kind = 25;
+    }
+    if c.deprecations.len() != 0 {
+        fm := func_dep_module(&c, index);
+        fn_name := c.funcs[index].name.copy();
+        fpos := if c.pos > 0 { c.pos - 1 } else { 0 };
+        warn_deprecated(&mut c, 1, fm, fn_name, "function", fn_name, fpos);
     }
     safety := c.funcs[index].unsafe_fn * CALL_UNSAFE;
     ty := intern_args(&mut c, value_kind, result, safety, u64[], params);
@@ -81142,6 +81543,7 @@ const IFACE_TAG_REEXPORT: u64 = 24;
 // A user module's unsafe surface (unsafe_sites_scan): its package's policy, then each site's kind and
 // the function or item it is in, without positions, so moving code does not move the interface.
 const IFACE_TAG_UNSAFE: u64 = 25;
+const IFACE_TAG_DEPRECATED: u64 = 26;
 
 // The ABI this compiler builds objects for, as the one line every interface carries: the `dyn`
 // layout (docs/design/fat-dyn.md) - a `&dyn I` is an 8-byte pointer to a 16-byte, 8-aligned
@@ -81387,6 +81789,9 @@ fn iface_tag_name(tag: u64) -> string {
     if tag == IFACE_TAG_UNSAFE {
         return "unsafe";
     }
+    if tag == IFACE_TAG_DEPRECATED {
+        return "deprecated";
+    }
     return "unknown";
 }
 fn iface_known_tag(tag: u64) -> bool {
@@ -81395,7 +81800,7 @@ fn iface_known_tag(tag: u64) -> bool {
         || (tag == IFACE_TAG_FN) || (tag == IFACE_TAG_INHERENT) || (tag == IFACE_TAG_IFACE)
         || (tag == IFACE_TAG_IMPL) || (tag == IFACE_TAG_ENV) || (tag == IFACE_TAG_INHERENT_TYPE)
         || (tag == IFACE_TAG_STATIC) || (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_INLINE)
-        || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_REEXPORT) || (tag == IFACE_TAG_UNSAFE);
+        || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_REEXPORT) || (tag == IFACE_TAG_UNSAFE) || (tag == IFACE_TAG_DEPRECATED);
 }
 // Where a refusal happened, so no diagnostic says only "malformed".
 fn iface_where<a>(p: &a IR) -> u8[] {
@@ -83370,6 +83775,24 @@ fn iface_module_bytes<a, b, d>(c: &a mut C, m: &b [u8], path: &d [u8], in_std: u
             iface_wrec(&mut out, IFACE_TAG_UNSAFE, body);
         }
     }
+    mut dep_idxs := u64[];
+    for k in c.deprecations.len() {
+        if same(c.deprecations[k].home, m) {
+            dep_idxs.push(k);
+        }
+    }
+    if dep_idxs.len() != 0 {
+        mut dbody := u8[];
+        iface_wv(&mut dbody, dep_idxs.len());
+        for k in dep_idxs.len() {
+            d := &c.deprecations[dep_idxs[k]];
+            iface_w1(&mut dbody, d.kind);
+            iface_ws(&mut dbody, d.module);
+            iface_ws(&mut dbody, d.name);
+            iface_ws(&mut dbody, d.note);
+        }
+        iface_wrec(&mut out, IFACE_TAG_DEPRECATED, dbody);
+    }
     for i in items.len() {
         if items[i].parent != 0 {
             continue;
@@ -85219,6 +85642,26 @@ fn iface_walk<a>(c: &a mut C, p: &a mut IR, home: &a [u8], source_index: u64, ra
             if (c.iface_rt != 0) && (p.phase == 1) {
                 c.urt_module.push(copy_bytes(home));
                 c.urt_body.push(again);
+            }
+        } else if tag == IFACE_TAG_DEPRECATED {
+            dcount := iface_rv(&mut p);
+            for k in dcount {
+                dkind := iface_r1(&mut p);
+                dmod := iface_rs(&mut p);
+                dname := iface_rs(&mut p);
+                dnote := iface_rs(&mut p);
+                if p.phase == 0 {
+                    iface_rt_indent(&mut p, "");
+                    push_bytes(&mut p.rtext, "deprecated ");
+                    push_bytes(&mut p.rtext, dname);
+                    if dnote.len() != 0 {
+                        push_bytes(&mut p.rtext, " ");
+                        push_bytes(&mut p.rtext, dnote);
+                    }
+                }
+                if p.phase == 1 {
+                    record_deprecated(&mut c, dkind, home, dmod, dname, dnote);
+                }
             }
         }
         iface_rend(&mut p, start);
@@ -87183,6 +87626,14 @@ pub fn main() -> u64 {
         move_pending: 0,
         affine_pending: 0,
         open_pending: 0,
+        deny_warnings: 0,
+        warning_count: 0,
+        reported_warnings: u8[][],
+        dep_pending: 0,
+        dep_pending_note: u8[],
+        in_deprecated: 0,
+        cur_pass: 0,
+        deprecations: Deprecation[],
         impls_known: 0,
         dr_pos: 0,
         dr_rnames: u8[][],
@@ -88219,6 +88670,9 @@ pub fn main() -> u64 {
                     } else if same(option, "--no-debug-info") {
                         c.no_debug_info = 1;
                         offset += 1;
+                    } else if same(option, "--deny-warnings") {
+                        c.deny_warnings = 1;
+                        offset += 1;
                     } else {
                         if same(option, "--backend=llvm") {
                             c.backend = 1;
@@ -88467,6 +88921,7 @@ pub fn main() -> u64 {
             path := input_path(&c, i);
             load_file(&mut c, i);
             c.file = i;
+            c.cur_pass = pass + 1;
             toplevel(&mut c, pass + 1);
             if pass == 0 {
                 unsafe_sites_scan(&mut c);
@@ -88941,6 +89396,10 @@ pub fn main() -> u64 {
     }
     fn_pack_flush(&mut c);
     jobs::phase("front-end-done");
+    if same(host::env("GRAIL_DENY_WARNINGS"), "1") {
+        c.deny_warnings = 1;
+    }
+    deny_warnings_abort(&mut c);
     if c.check_only != 0 {
         return 0;
     }

@@ -212,6 +212,8 @@ instructions in `CHANGELOG.md`).
 
 ## 6. Deprecation Window Policy
 
+Deprecations are marked in source with `@deprecated` or `@deprecated("reason")`, which emits `warning[W0001]` (explained by `grail explain W0001`) across module boundaries and can be promoted to a hard error in CI with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`.
+
 - **During `0.7.x` → `0.y` (pre-1.0):**
   - Grail prioritizes clean, final `1.0` contracts over carrying compatibility shims.
   - Removed or renamed syntax and APIs are documented in `CHANGELOG.md` migration sections and,

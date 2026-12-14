@@ -114,6 +114,8 @@ decision.
 
 ## Unreleased
 
+- **Compiler warnings and `@deprecated`:** Added a non-fatal warning diagnostic channel (`warning[W...]: ...` on stderr, `"severity": "warning"` in `--diagnostics-json`, enforced with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`) and `@deprecated` / `@deprecated("reason")` on functions, methods, structs, enums, errors, distinct types, interfaces, `impl` blocks, constants, and statics. Uses outside another `@deprecated` item emit `warning[W0001]` (with `grail explain W0001`), propagated across separately compiled modules via `.iface` files (`IFACE_TAG_DEPRECATED`). `grail doc` and `grail fmt` handle `@deprecated("...")` cleanly.
+
 - **Project discovery from subdirectories:** `grail build`, `check`, `run`, `test`, `add`, `remove`, `update`, `fetch` and `tree` now walk up parent directories to find the enclosing `grail.toml`, writing build output under `<project>/target/` and rebasing relative `grail add --path` arguments against the project root.
 - **Documentation:** added the authoritative [Grail Language Reference](docs/reference.md)
   (grounded in the compiler and standard library sources, with every example compile- and

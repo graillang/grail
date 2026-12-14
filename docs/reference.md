@@ -185,6 +185,7 @@ removed). All other types move by default.
 | `@move` | `struct`, `enum`, `distinct` | Opts a plain type out of implicit `Copy`, making it move-only. |
 | `@thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
 | `@non_exhaustive` | `pub enum` | External packages must include a `_` match arm, allowing new variants without breaking them. |
+| `@deprecated` / `@deprecated("reason")` | `fn`, method, `struct`, `enum`, `error`, `distinct`, `interface`, `impl`, `const`, `static` | Emits `warning[W0001]` at non-deprecated use sites (propagated across `.iface` files); enforced as an error with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`. |
 
 > **Unimplemented layout attributes:** `@packed` and `@align(N)` are **not implemented** in the
 > compiler and are rejected if written. Layout of non-`@c` structs and enums is compiler-chosen and

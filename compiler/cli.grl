@@ -1444,6 +1444,9 @@ fn build_argv<a, b, d, e, g, k>(
     if (flags / 67108864) % 2 != 0 {
         command.push(copy("--show-derives"));
     }
+    if (flags / 134217728) % 2 != 0 {
+        command.push(copy("--deny-warnings"));
+    }
     if report_inputs.len() != 0 {
         command.push(cat("--report-", report_inputs));
     }
@@ -4672,7 +4675,11 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev, z>(
                 status := statuses[pick];
                 if said.len() != 0 {
                     progress_bar_clear(&mut prog);
-                    host::print(said);
+                    if status == 0 {
+                        host::write_fd(2, said);
+                    } else {
+                        host::print(said);
+                    }
                     if prog.enabled && prog.tty && (running > 0) && ((status == 0) || checking) {
                         done_now := cached_count + finished_compiles + skipped_count;
                         active := active_module_names(&groups, &state);
@@ -4697,7 +4704,7 @@ fn per_module_build<a, d, e, g, k, m, n, x, y, jb, ev, z>(
                     continue;
                 }
                 if checking {
-                    if cache != 0 {
+                    if (cache != 0) && (said.len() == 0) {
                         store.misses += 1;
                         store.names.push(name.copy());
                         unit_file_check(&mut store, keys[pick], ifaces, name);
@@ -8308,6 +8315,7 @@ struct Options {
     // than because `--cache` asked: the build then prints no cache line.
     no_cache: u64,
     show_derives: u64,
+    deny_warnings: u64,
     cache_quiet: u64,
     // `--emit-ir`: the compiler writes the typed IR of the optimized stream beside the assembly.
     emit_ir: u64,
@@ -8406,7 +8414,9 @@ fn flag_bits<a>(o: &a Options, check_only: bool = false) -> u64 {
         + o.fast
         * 8388608
         + o.show_derives
-        * 67108864;
+        * 67108864
+        + o.deny_warnings
+        * 134217728;
 }
 // The first `flags` line of /proc/cpuinfo with a space at each end, or empty.
 fn cpu_flags_line() -> u8[] {
@@ -8529,6 +8539,7 @@ const F_LTO_THIN: u64 = 52;
 const F_LTO_OFF: u64 = 53;
 const F_FAST: u64 = 54;
 const F_SHOW_DERIVES: u64 = 55;
+const F_DENY_WARNINGS: u64 = 56;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -8563,6 +8574,7 @@ fn flag_table() -> Flag[] {
         Flag { word: copy("--no-error-sites"), kind: FLAG_SWITCH, field: F_NO_SITES },
         Flag { word: copy("--verify-facts"), kind: FLAG_SWITCH, field: F_VERIFY_FACTS },
         Flag { word: copy("--show-derives"), kind: FLAG_SWITCH, field: F_SHOW_DERIVES },
+        Flag { word: copy("--deny-warnings"), kind: FLAG_SWITCH, field: F_DENY_WARNINGS },
         Flag { word: copy("--report"), kind: FLAG_TEXT, field: F_REPORT },
         Flag { word: copy("--strict-refinements"), kind: FLAG_SWITCH, field: F_STRICT },
         Flag { word: copy("--emit-ir"), kind: FLAG_SWITCH, field: F_EMIT_IR },
@@ -8683,6 +8695,8 @@ fn switch_on<a>(o: &a mut Options, field: u64) {
         // Print every expansion, including for an otherwise cached build or check.
         o.show_derives = 1;
         o.no_cache = 1;
+    } else if field == F_DENY_WARNINGS {
+        o.deny_warnings = 1;
     } else if field == F_EMIT_IR {
         o.emit_ir = 1;
     } else if field == F_VERIFY {
@@ -8792,6 +8806,7 @@ fn options<a>(args: &a u8[][]) -> Options {
         cpu: 0,
         no_cache: 0,
         show_derives: 0,
+        deny_warnings: eq(host::env("GRAIL_DENY_WARNINGS"), "1").u64(),
         cache_quiet: 0,
         watch: 0,
         interval: 0,
@@ -11882,7 +11897,7 @@ fn help() {
     say(
         "  grail build [FILE.grl] [--json] [-o OUT] [--target x86_64|aarch64|riscv64|windows-x86_64|windows-aarch64|macos-x86_64|macos-aarch64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
     );
-    say("  grail check [FILE.grl] [--json]     type-check without building");
+    say("  grail check [FILE.grl] [--json] [--deny-warnings]   type-check without building");
     say("  grail check --report inputs[:FUNCTION]   trace host inputs from the entry or a named function");
     say("  grail check --watch [--json] [--interval MS] [--debounce MS]   re-check on every change");
     say("  grail build --watch [--json] [--interval MS] [--debounce MS]   re-build on every change");
