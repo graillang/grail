@@ -56970,6 +56970,9 @@ fn move_as<a>(c: &a mut C, v: Val, ty: u64) -> Val {
         }
         return val(boxed, ty);
     }
+    if c.raw == 0 {
+        materialise(&mut c, v.t, v.ty);
+    }
     get(&mut c, v.t, "%rax");
     slot := save(&mut c);
     old := place_of(&mut c, v.t);
@@ -74332,7 +74335,24 @@ fn store_join_word<a>(c: &a mut C, v_in: Val, slot: u64, dst_place: u64, out_tar
             }
         }
     }
-    get(&mut c, v.t, "%rax");
+    mut out_slot := v.t;
+    if c.raw == 0 {
+        mut was_interior := false;
+        for i in c.interior.len() {
+            if c.interior[i] == v.t {
+                was_interior = true;
+            }
+        }
+        materialise(&mut c, v.t, v.ty);
+        if !was_interior && affine(&mut c, v.ty) && (is_array(&mut c, v.ty) || framed(&mut c, v.ty)) && !take_temp(&mut c, v.t) {
+            if is_array(&mut c, v.ty) {
+                out_slot = array_fresh_copy(&mut c, v.t, v.ty);
+            } else {
+                out_slot = frame_copy(&mut c, v.t, v.ty);
+            }
+        }
+    }
+    get(&mut c, out_slot, "%rax");
     o(&mut c, "movq %rax,");
     stack_slot(&mut c, slot);
     c.out.push(10);
@@ -79611,7 +79631,7 @@ fn host_fn<a, b>(c: &a mut C, name: &b [u8], ret: u64) {
         c.params.push(0);
     }
     // alive(pid): a process id.
-    if same(name, "alive") {
+    if same(name, "alive") || same(name, "random_bytes") {
         c.params.push(0);
     }
     if same(name, "spawn") {
@@ -87895,8 +87915,9 @@ pub fn main() -> u64 {
     // `host::wait_fd_until(fd, events, deadline_ns)`: park until a descriptor is readable (1) or
     // writable (4), or the monotonic deadline passes (runtime.grl, "per-descriptor waiters").
     host_fn(&mut c, "wait_fd_until", 0);
-    // Eight bytes from the operating system's CSPRNG.
+    // Bytes from the operating system's CSPRNG.
     host_fn(&mut c, "random_u64", 0);
+    host_fn(&mut c, "random_bytes", 2);
     // fsync/fdatasync of a descriptor and fsync of a directory: fs::write_atomic's durability.
     host_fn(&mut c, "sync_fd", 0);
     host_fn(&mut c, "sync_dir", 0);

@@ -41,7 +41,7 @@ distinct compatibility promises before and after `1.0.0`:
 | Surface | `0.7.x` (Pre-1.0) | `1.0.x` (Stable) |
 |---|---|---|
 | Language syntax & semantics | Stabilizing; breaking changes allowed on `0.minor` bumps with migration notes | **Frozen** for `1.x` (additive changes on minor; breaking only on `2.0` or soundness fixes) |
-| Core standard library (`lib/`, 48 modules + planned `rand`) | Stabilization track; APIs may tighten on `0.minor` | **Stable** for `1.x`; breaking changes require `2.0` |
+| Core standard library (`lib/`, 49 modules) | Stabilization track; APIs may tighten on `0.minor` | **Stable** for `1.x`; breaking changes require `2.0` |
 | Extra / Unstable `lib/` modules (9 domain-codec & specialized modules) | **Unstable** — extraction candidates to standalone packages before `1.0` | Not part of the `1.0` stdlib guarantee (distributed as standalone packages or explicitly versioned) |
 | Low-level target plumbing (`lib/sys/*`, 1 module) | **Unstable / internal** — tracks `runtime/abi` | **Internal / target-specific** — not part of the portable `1.0` user API |
 | `grail.toml` & `grail.lock` | Strict TOML subset; `grail.lock` format 2 | **Stable**; additive manifest keys on minor; lock schema versioned explicitly (`"lock": N`) |
@@ -111,9 +111,9 @@ The following are **not** compatibility guarantees in `1.0` and may change in an
 
 ## 3. Standard Library Stability Tiers (`lib/`)
 
-All **58 source files** currently under `lib/` are classified into three explicit tiers below.
+All **59 source files** currently under `lib/` are classified into three explicit tiers below.
 
-### Tier A: Core Standard Library — `1.0` Stabilization Track (48 modules + `rand` planned)
+### Tier A: Core Standard Library — `1.0` Stabilization Track (49 modules)
 
 These modules form the Grail standard library targeting `1.0` stability. Their APIs may still be
 refined across `0.7.x` → `0.y` minor releases (with migration notes in `CHANGELOG.md`), and will
@@ -127,16 +127,11 @@ constructors, accessors, and declared defaults with `..`), and extensible enums 
 | **Language protocols & derives** | `clone.grl`, `debug.grl`, `default.grl`, `errs.grl`, `hash.grl`, `iter.grl`, `ops.grl`, `order.grl` | Core interfaces (`Clone`, `Debug`, `Default`, `Error`/`Report`, `Hash`/`Equal`/`Hasher`, `Iter`/`Iterator`, operator traits `ops::*`, `Ord`). |
 | **Memory, allocators & collections** | `arena.grl`, `bitset.grl`, `btree.grl`, `bump.grl`, `concurrent_map.grl`, `hashmap.grl`, `mem.grl`, `pool.grl`, `rc.grl`, `vecs.grl` | `arena::Pool<T>`, `BitSet`, `BTreeMap`, `bump::Region`, `concurrent_map::Map`, `hashmap::Map` (`[K: V]`), `mem::{swap, Uninit, Bounded, Device}`, work-stealing `pool`, `Rc`/`Weak`/`Arc`, vector capacity/allocation errors. |
 | **Text, bytes & formats** | `bytes.grl`, `json.grl`, `span.grl`, `strings.grl`, `utf8.grl` | Byte search/copy, strict RFC 8259 JSON, `Span`, byte/text helpers and UTF-8 validation/decoding, `Utf8String`. |
-| **Math & hashing** | `float.grl`, `math.grl`, `sha256.grl`, `xxhash.grl` | Correctly-rounded decimal float parsing, fdlibm elementary math & reduction trees, FIPS 180-4 SHA-256, XXH64/XXH3. |
+| **Math, hashing & randomness** | `float.grl`, `math.grl`, `rand.grl`, `sha256.grl`, `xxhash.grl` | Correctly-rounded decimal float parsing, fdlibm elementary math & reduction trees, OS CSPRNG & deterministic Xoshiro256** `Rng`, FIPS 180-4 SHA-256, XXH64/XXH3. |
 | **OS, filesystem, time & authority** | `authority.grl`, `env.grl`, `fs.grl`, `io.grl`, `process.grl`, `time.grl`, `tz.grl` | Capability-gated `Authority`, CLI args & env vars, filesystem & linear `File`, `io::Error`, subprocesses & linear `Child`, monotonic/wall clocks & `WaitError`, TZif/POSIX time zones. |
 | **Networking & TLS** | `dns.grl`, `ip.grl`, `net.grl`, `socket.grl`, `tls.grl` | Stub DNS resolver, IPv4/IPv6 parsing & formatting, TCP `TcpStream`/`TcpListener`, raw TCP/UDP `socket`, OS-backed TLS client/streams. |
 | **Concurrency & scheduling** | `chan.grl`, `sched.grl`, `sync.grl`, `task.grl`, `thread.grl` | Bounded MPMC channels & `select`, scheduler configuration, `RwLock`/`Condition`/`Latch`/`Barrier`/`Semaphore`/`Once`/`lock_all`, task cancellation & `shield`, dedicated OS threads, `thread::scope`, and `thread::Local`. |
 | **Testing & hot reload** | `property.grl`, `reload.grl` | Generated property tests with shrinking and replay; versioned hot-reload state schemas and worker sessions. |
-
-**Planned Core addition before `1.0`:**
-- **`rand`:** A dedicated seeded PRNG and randomness module will join the Core standard library
-  track before `1.0` so deterministic simulation, testing, and general-purpose random generation
-  have a standard home without relying on raw `host::random_u64`.
 
 ### Tier B: Extra / Unstable Modules — Extraction Candidates Before `1.0` (9 modules)
 

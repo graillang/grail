@@ -350,6 +350,14 @@ impl Output {
     pub fn err(&self) -> &[u8] {
         self.stderr[..]
     }
+    // Captured standard output decoded as UTF-8, replacing invalid byte sequences with U+FFFD.
+    pub fn stdout_text(&self) -> string {
+        self.stdout.to_text_lossy()
+    }
+    // Captured standard error decoded as UTF-8, replacing invalid byte sequences with U+FFFD.
+    pub fn stderr_text(&self) -> string {
+        self.stderr.to_text_lossy()
+    }
     // Whether a stream reached the limit and was cut off. The child then writes into a pipe with no
     // reader and sees an error, so a run that hit the limit is not a complete record of the output.
     pub fn is_truncated(&self) -> bool {
@@ -440,6 +448,85 @@ pub fn run(argv: &u8[][]) -> Error!Output {
 // The same, into a caller's environment.
 pub fn run_in(argv: &u8[][], env: &Environment) -> Error!Output {
     run_with(argv, env, CAPTURE_LIMIT)
+}
+
+// A builder for configuring and launching a child process without hand-constructing `u8[][]`.
+pub struct Command {
+    argv: u8[][],
+    env: Environment,
+    custom_env: bool,
+    limit: u64
+}
+
+impl Command {
+    // Starts a command that will execute `program`.
+    pub fn new(program: &[u8]) -> Command {
+        mut argv := u8[][];
+        argv.push(program.copy());
+        Command { argv, env: empty(), custom_env: false, limit: CAPTURE_LIMIT }
+    }
+
+    // Appends one argument (accepts `&str` or `&[u8]`).
+    pub fn arg(self, value: &[u8]) -> Command {
+        mut argv := self.argv;
+        argv.push(value.copy());
+        Command { argv, env: self.env, custom_env: self.custom_env, limit: self.limit }
+    }
+
+    // Appends a slice of text arguments.
+    pub fn args(self, values: &[&str]) -> Command {
+        mut argv := self.argv;
+        for v in values {
+            argv.push(v.bytes().copy());
+        }
+        Command { argv, env: self.env, custom_env: self.custom_env, limit: self.limit }
+    }
+
+    // Sets one environment variable in the child (inheriting the rest unless `env_clear` was called).
+    pub fn env(self, name: &str, value: &[u8]) -> Command {
+        mut env := if self.custom_env { self.env } else { environment() };
+        env.set(name, value);
+        Command { argv: self.argv, env, custom_env: true, limit: self.limit }
+    }
+
+    // Removes one environment variable from the child.
+    pub fn env_remove(self, name: &str) -> Command {
+        mut env := if self.custom_env { self.env } else { environment() };
+        env.remove(name);
+        Command { argv: self.argv, env, custom_env: true, limit: self.limit }
+    }
+
+    // Starts the child with an empty environment (only subsequent `.env(...)` entries are passed).
+    pub fn env_clear(self) -> Command {
+        Command { argv: self.argv, env: empty(), custom_env: true, limit: self.limit }
+    }
+
+    // Sets the per-stream capture limit in bytes for `.output()` (default 1 MiB).
+    pub fn capture_limit(self, bytes: u64) -> Command {
+        Command { argv: self.argv, env: self.env, custom_env: self.custom_env, limit: bytes }
+    }
+
+    // Starts the child with inherited standard streams and returns a linear `Child` handle.
+    pub fn spawn(&self) -> Error!Child {
+        if self.custom_env {
+            return spawn_with(&self.argv, &self.env);
+        }
+        spawn(&self.argv)
+    }
+
+    // Runs the child to completion, capturing stdout and stderr up to the configured limit.
+    pub fn output(&self) -> Error!Output {
+        if self.custom_env {
+            return run_with(&self.argv, &self.env, self.limit);
+        }
+        run_with(&self.argv, &environment(), self.limit)
+    }
+
+    // Starts the child with inherited standard streams, waits for it to finish, and returns its status.
+    pub fn status(&self) -> Error!Status {
+        child := self.spawn()?;
+        child.wait()
+    }
 }
 
 // Ends the process at once with `code` (0-255). Pending cleanup does not run.

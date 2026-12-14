@@ -1,0 +1,242 @@
+module rand;
+use host;
+
+// Operating-system cryptographic randomness and a fast deterministic PRNG.
+//
+// Top-level functions (`bytes`, `fill`, `u64`, `u64_below`, `i64_range`, `bool`, `f64`) read
+// directly from the OS CSPRNG (`getrandom(2)` on Linux, `getentropy(3)` on macOS, `RtlGenRandom`
+// on Windows). Use them for tokens, keys, nonces, salts and seeding.
+//
+// `Rng` is a fast, deterministic Xoshiro256** generator seeded via SplitMix64. Use `Rng::from_seed`
+// for reproducible simulations, games and tests, or `Rng::from_os` for non-cryptographic random
+// streams. Do not use `Rng` for secrets or cryptography.
+
+// ---- OS CSPRNG ----------------------------------------------------------------------------------
+
+// `n` cryptographically random bytes from the operating system.
+pub fn bytes(n: u64) -> u8[] {
+    host::random_bytes(n)
+}
+
+// Fills `out` with cryptographically random bytes from the operating system.
+pub fn fill(out: &mut [u8]) {
+    if out.len() == 0 {
+        return;
+    }
+    raw := host::random_bytes(out.len());
+    for i in out.len() {
+        out[i] = raw[i];
+    }
+}
+
+// One cryptographically random 64-bit unsigned integer.
+pub fn u64() -> u64 {
+    host::random_u64()
+}
+
+// One uniform cryptographically random integer in `[0, bound)`, without modulo bias.
+// Stops the program if `bound == 0`.
+pub fn u64_below(bound: u64) -> u64 {
+    assert(bound != 0);
+    if bound == 1 {
+        return 0;
+    }
+    // Reject values in the partial tail below `2^64 mod bound` = `(0 - bound) % bound`.
+    threshold := 0.wrap_sub(bound) % bound;
+    loop {
+        v := host::random_u64();
+        if v >= threshold {
+            return v % bound;
+        }
+    }
+}
+
+// One uniform cryptographically random signed integer in `[lo, hi)`, without modulo bias.
+// Stops the program if `lo >= hi`.
+@no_alloc fn i64_span(lo: i64, hi: i64) -> u64 {
+    if lo >= 0 {
+        return (hi - lo).u64();
+    }
+    if hi <= 0 {
+        return (hi - (lo + 1)).u64() + 1;
+    }
+    (-(lo + 1)).u64() + 1 + hi.u64()
+}
+
+@no_alloc fn i64_add_offset(lo: i64, off: u64) -> i64 {
+    if off == 0 {
+        return lo;
+    }
+    if lo >= 0 {
+        return lo + off.i64();
+    }
+    neg_part := (-(lo + 1)).u64() + 1;
+    if off < neg_part {
+        return (lo + 1) + (off - 1).i64();
+    }
+    (off - neg_part).i64()
+}
+
+// One uniform cryptographically random signed integer in `[lo, hi)`, without modulo bias.
+// Stops the program if `lo >= hi`.
+pub fn i64_range(lo: i64, hi: i64) -> i64 {
+    assert(lo < hi);
+    i64_add_offset(lo, u64_below(i64_span(lo, hi)))
+}
+
+// A fair random boolean.
+pub fn bool() -> bool {
+    (host::random_u64() & 1) != 0
+}
+
+// A uniform double in `[0.0, 1.0)` with 53 bits of precision.
+pub fn f64() -> f64 {
+    (host::random_u64() >> 11).f64() * (1.0 / 9007199254740992.0)
+}
+
+// ---- Deterministic PRNG (Xoshiro256**) ----------------------------------------------------------
+
+@no_alloc fn splitmix64(state: &mut u64) -> u64 {
+    state.* = state.*.wrap_add(0x9E3779B97F4A7C15);
+    mut z := state.*;
+    z = (z ^ (z >> 30)).wrap_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrap_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+@no_alloc fn rotl64(x: u64, k: u64) -> u64 {
+    (x << k) | (x >> (64 - k))
+}
+
+@no_alloc fn read_le_u64(b: &[u8], at: u64) -> u64 {
+    b[at].u64()
+        | (b[at + 1].u64() << 8)
+        | (b[at + 2].u64() << 16)
+        | (b[at + 3].u64() << 24)
+        | (b[at + 4].u64() << 32)
+        | (b[at + 5].u64() << 40)
+        | (b[at + 6].u64() << 48)
+        | (b[at + 7].u64() << 56)
+}
+
+// A fast, deterministic, non-cryptographic pseudo-random number generator (Xoshiro256**).
+pub struct Rng {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64
+}
+
+impl Rng {
+    // Creates a deterministic generator from any 64-bit seed (including 0).
+    @no_alloc pub fn from_seed(seed: u64) -> Rng {
+        mut st := seed;
+        s0 := splitmix64(&mut st);
+        s1 := splitmix64(&mut st);
+        s2 := splitmix64(&mut st);
+        s3 := splitmix64(&mut st);
+        Rng { s0, s1, s2, s3 }
+    }
+
+    // Creates a generator seeded with 256 bits from the operating system's CSPRNG.
+    pub fn from_os() -> Rng {
+        seed := host::random_bytes(32);
+        mut s0 := read_le_u64(&seed, 0);
+        s1 := read_le_u64(&seed, 8);
+        s2 := read_le_u64(&seed, 16);
+        s3 := read_le_u64(&seed, 24);
+        if (s0 | s1 | s2 | s3) == 0 {
+            s0 = 0x9E3779B97F4A7C15;
+        }
+        Rng { s0, s1, s2, s3 }
+    }
+
+    // Next 64-bit pseudo-random unsigned integer.
+    @no_alloc pub fn next_u64(&mut self) -> u64 {
+        result := rotl64(self.s1.wrap_mul(5), 7).wrap_mul(9);
+        t := self.s1 << 17;
+        self.s2 = self.s2 ^ self.s0;
+        self.s3 = self.s3 ^ self.s1;
+        self.s1 = self.s1 ^ self.s2;
+        self.s0 = self.s0 ^ self.s3;
+        self.s2 = self.s2 ^ t;
+        self.s3 = rotl64(self.s3, 45);
+        result
+    }
+
+    // Uniform pseudo-random integer in `[0, bound)`, without modulo bias.
+    // Stops the program if `bound == 0`.
+    @no_alloc pub fn u64_below(&mut self, bound: u64) -> u64 {
+        assert(bound != 0);
+        if bound == 1 {
+            return 0;
+        }
+        threshold := 0.wrap_sub(bound) % bound;
+        loop {
+            v := self.next_u64();
+            if v >= threshold {
+                return v % bound;
+            }
+        }
+    }
+
+    // Uniform pseudo-random signed integer in `[lo, hi)`, without modulo bias.
+    // Stops the program if `lo >= hi`.
+    @no_alloc pub fn i64_range(&mut self, lo: i64, hi: i64) -> i64 {
+        assert(lo < hi);
+        i64_add_offset(lo, self.u64_below(i64_span(lo, hi)))
+    }
+
+    // A fair pseudo-random boolean.
+    @no_alloc pub fn bool(&mut self) -> bool {
+        (self.next_u64() & 1) != 0
+    }
+
+    // A uniform double in `[0.0, 1.0)` with 53 bits of precision.
+    @no_alloc pub fn f64(&mut self) -> f64 {
+        (self.next_u64() >> 11).f64() * (1.0 / 9007199254740992.0)
+    }
+
+    // Fills `out` with pseudo-random bytes.
+    @no_alloc pub fn fill(&mut self, out: &mut [u8]) {
+        mut i := 0;
+        while i + 8 <= out.len() {
+            mut w := self.next_u64();
+            for j in 8 {
+                out[i + j] = (w & 255).u8();
+                w = w >> 8;
+            }
+            i += 8;
+        }
+        if i < out.len() {
+            mut w := self.next_u64();
+            while i < out.len() {
+                out[i] = (w & 255).u8();
+                w = w >> 8;
+                i += 1;
+            }
+        }
+    }
+
+    // Returns `n` pseudo-random bytes.
+    pub fn bytes(&mut self, n: u64) -> u8[] {
+        mut out := u8[0; n];
+        self.fill(&mut out);
+        out
+    }
+
+    // Shuffles `items` uniformly in place (Fisher-Yates).
+    @no_alloc pub fn shuffle<T>(&mut self, items: &mut T[]) {
+        if items.len() < 2 {
+            return;
+        }
+        mut i := items.len() - 1;
+        while i > 0 {
+            j := self.u64_below(i + 1);
+            if j != i {
+                items.swap(i, j);
+            }
+            i -= 1;
+        }
+    }
+}
