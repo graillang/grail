@@ -135,12 +135,14 @@ install prefix="~/.local":
     prefix=$(eval echo "{{prefix}}")
     grail=$(bun tools/native.mjs build)
     mkdir -p "$prefix/bin" "$prefix/lib/grail/std"
+    lsp=$(bun -e 'import { buildServer } from "./tools/lsp.mjs"; console.log(buildServer({ compiler: process.argv[1] }));' "$grail")
     cp "$grail" "$prefix/bin/grail.new" && mv "$prefix/bin/grail.new" "$prefix/bin/grail"
+    cp "$lsp" "$prefix/bin/grail-lsp.new" && mv "$prefix/bin/grail-lsp.new" "$prefix/bin/grail-lsp"
     cp compiler/runtime.grl "$prefix/lib/grail/runtime.grl"
     cp compiler/os-linux.grl "$prefix/lib/grail/os-linux.grl"
     cp compiler/darwin.grl "$prefix/lib/grail/darwin.grl"
     cp lib/*.grl "$prefix/lib/grail/std/"
-    echo "installed $prefix/bin/grail (needs clang and ld.lld for building programs)"
+    echo "installed $prefix/bin/grail and $prefix/bin/grail-lsp (needs clang and ld.lld for building programs)"
 
 # Formatter and grail tool regressions (also checks ARM64/RV64 under qemu).
 test-cli:

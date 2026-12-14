@@ -525,7 +525,7 @@ rows on `main`, with every control.
 
 | Decision | Status | Evidence |
 |---|---|---|
-| Tier 1 natively: Linux x86-64/ARM64, Windows x86-64/ARM64, macOS Apple silicon | Implemented (hosted) | [bf3a782e](https://github.com/graillang/grail/commit/bf3a782e), [8e8427e7](https://github.com/graillang/grail/commit/8e8427e7), [b92f6cd4](https://github.com/graillang/grail/commit/b92f6cd4), [68eefb34](https://github.com/graillang/grail/commit/68eefb34); the first fully green main run had native corpus jobs on all five targets ([run 49178015485](https://github.com/graillang/grail/actions/runs/49178015485), 46/46 jobs). The owner's hardware pass is outstanding and gates only the GPU and application claims |
+| Tier 1 natively: Linux x86-64/ARM64, Windows x86-64/ARM64, macOS Apple silicon | Implemented (hosted) | [bf3a782e](https://github.com/graillang/grail/commit/bf3a782e), [8e8427e7](https://github.com/graillang/grail/commit/8e8427e7), [b92f6cd4](https://github.com/graillang/grail/commit/b92f6cd4), [68eefb34](https://github.com/graillang/grail/commit/68eefb34); the first fully green main run had native corpus jobs on all five targets ([run 49178015485](https://github.com/graillang/grail/actions/runs/49178015485), 46/46 jobs) and the full `release.yml` rehearsal passed across all targets including 16 native `windows-aarch64` shards and the dry-run publish check ([run 49184744335](https://github.com/graillang/grail/actions/runs/49184744335), 43/43 jobs). The owner's hardware pass is outstanding and gates only the GPU and application claims |
 
 ### Modules and packages
 

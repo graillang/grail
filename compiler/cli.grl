@@ -11741,6 +11741,53 @@ fn doc_command<a>(args: &a u8[][]) -> u64 {
     }
     return docgen::write(&files, dir, label);
 }
+// ---- `grail lsp` --------------------------------------------------------------------------------
+// Starts the Grail language server (`grail-lsp`) on stdio, pointing it back at this `grail`
+// executable via `GRAIL_LSP_COMPILER` when unset. Search order: `GRAIL_LSP`, a sibling `grail-lsp`
+// next to this `grail` binary, then `grail-lsp` on `PATH`.
+fn lsp_command<a>(args: &a u8[][]) -> u64 {
+    exe := host::exe_path();
+    bin_name := if ends(exe, ".exe") { copy("grail-lsp.exe") } else { copy("grail-lsp") };
+    mut target := host::env("GRAIL_LSP");
+    mut found_local := false;
+    if target.len() != 0 {
+        if host::exists(target) == 0 {
+            host::write_fd(2, cat("grail lsp: GRAIL_LSP does not exist: ", cat(target, "\n")));
+            return 1;
+        }
+        found_local = true;
+    } else {
+        beside := path_join(dirname(exe), bin_name);
+        if host::exists(beside) != 0 {
+            target = beside;
+            found_local = true;
+        } else {
+            target = copy(bin_name);
+        }
+    }
+    mut command := u8[][target];
+    for i in args.len() {
+        command.push(item(&args, i));
+    }
+    mut environment := u8[][];
+    mut has_compiler := false;
+    inherited := host::environment();
+    for i in inherited.len() {
+        entry := item(&inherited, i);
+        if starts(entry, "GRAIL_LSP_COMPILER=") {
+            has_compiler = true;
+        }
+        environment.push(entry);
+    }
+    if !has_compiler && (exe.len() != 0) {
+        environment.push(cat("GRAIL_LSP_COMPILER=", exe));
+    }
+    status := host::command_with(command, environment);
+    if !found_local && (status != 0) {
+        host::write_fd(2, "grail lsp: could not start `grail-lsp` (install with `just install`, set `GRAIL_LSP`, or run `bun tools/lsp.mjs`)\n");
+    }
+    return status;
+}
 // ---- `grail sim` and `grail verify` -------------------------------------------------------------
 fn sim_command<a>(args: &a u8[][]) -> u64 {
     mut file := u8[];
@@ -11915,6 +11962,7 @@ fn help() {
     say("  grail cache warm [--target T]      check and build the standard library into the cache");
     say("  grail explain CODE                 what an error code means (error[E0004])");
     say("  grail doc [--out DIR] [FILES|DIRS] reference documentation: HTML per module + index.json");
+    say("  grail lsp                         start the Grail language server on stdio");
     say("  grail bindgen HEADER.h -o OUT.grl  import a C header as extern \"C\" declarations [-I DIR] [-l LIB]");
     say("  grail profile [--rate N] [--out FILE] -- PROGRAM [ARGS]   sampling profile");
     say("  grail run [FILE.grl] [-- ARGS...]");
@@ -13616,6 +13664,7 @@ pub fn is_command<a>(name: &a [u8]) -> bool {
         || eq(name, "explain")
         || eq(name, "asm")
         || eq(name, "doc")
+        || eq(name, "lsp")
         || eq(name, "bindgen")
         || eq(name, "install")
         || eq(name, "help")
@@ -13705,6 +13754,9 @@ pub fn run() -> u64 {
     }
     if eq(name, "doc") {
         return doc_command(&args);
+    }
+    if eq(name, "lsp") {
+        return lsp_command(&args);
     }
     if eq(name, "profile") {
         return profile_command(&args);

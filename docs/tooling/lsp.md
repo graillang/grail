@@ -7,8 +7,12 @@ hands it the parent's stdio. `tools/lsp/analysis.grl` is the part that reads a b
 answers questions about it.
 
 ```sh
-bun tools/lsp.mjs            # build (cached by source digest) and serve on stdio
+grail lsp                    # installed binary (`just install` installs `grail` + `grail-lsp`)
+bun tools/lsp.mjs            # from a checkout: build (cached by source digest) and serve on stdio
 ```
+
+`grail lsp` locates `grail-lsp` via `GRAIL_LSP`, beside the `grail` executable, or on `PATH`, and
+passes `GRAIL_LSP_COMPILER` pointing at the invoking `grail` binary automatically.
 
 The launcher builds it the way `tools/native.mjs` builds the compiler and every other Grail program
 the test harness builds: with the language's one set of modes, and no flags to select them.

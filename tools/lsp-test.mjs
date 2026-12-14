@@ -1393,4 +1393,37 @@ const URI = 'file:///virtual/session.grl';
   equal(client.stderr, '', 'no stderr noise');
 }
 
+// End-to-end `grail lsp` subcommand: locates `grail-lsp` (via GRAIL_LSP or beside `grail`),
+// sets GRAIL_LSP_COMPILER to the invoking compiler automatically, and surfaces real compiler
+// `@deprecated` warnings (W0001) as LSP Warning (severity 2) diagnostics!
+{
+  const client = new Client({
+    command: compiler,
+    args: ['lsp'],
+    env: { GRAIL_LSP: server, GRAIL_HOME: root, PATH: process.env.PATH ?? '' },
+  });
+  const init = await client.request(nextId(), 'initialize', { processId: null, rootUri: null, capabilities: {} });
+  ok(init.result && init.result.capabilities && init.result.capabilities.definitionProvider === true, 'grail lsp initialize');
+  client.notify('initialized', {});
+
+  const depUri = 'file:///virtual/deprecated_lsp_demo.grl';
+  const depSrc = [
+    '@deprecated("use fresh instead")',
+    'fn old() -> u64 { return 1; }',
+    'fn main() { println(old()); }',
+    '',
+  ].join('\n');
+  client.notify('textDocument/didOpen', {
+    textDocument: { uri: depUri, languageId: 'grail', version: 1, text: depSrc },
+  });
+  const pub = await client.waitFor(m => m.method === 'textDocument/publishDiagnostics' && m.params?.uri === depUri);
+  equal(pub.params.diagnostics.length, 1, `expected 1 W0001 warning via grail lsp: ${JSON.stringify(pub.params.diagnostics)}`);
+  equal(pub.params.diagnostics[0].severity, 2, 'real @deprecated warning maps to LSP severity 2 (Warning)');
+  equal(pub.params.diagnostics[0].code, 'W0001', 'warning code is W0001');
+  ok(pub.params.diagnostics[0].message.includes('use fresh instead'), pub.params.diagnostics[0].message);
+
+  equal(await client.stop(), 0, 'grail lsp clean exit');
+  equal(client.stderr, '', 'grail lsp no stderr noise');
+}
+
 console.log(`lsp: ${checks} checks passed`);
