@@ -1096,13 +1096,14 @@ shapes = ["Circle", "area"]
 
 | Command | Purpose |
 |---|---|
-| `grail build [FILE] [flags]` | Compile executable or library (`-o OUT`, `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--strict-refinements`, `--deny-ambient-host`). |
-| `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`). |
+| `grail build [FILE] [flags]` | Compile executable or library (`-o OUT`, `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
+| `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
 | `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs under the memory-checking interpreter; `--reload` runs under the hot-reload supervisor). |
 | `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check`, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
 | `grail fmt [--check] [--json] [PATHS]` | Layout-only formatter (100 columns, 4 spaces); `--json` previews edits without writing. |
 | `grail doc [--out DIR] [PATHS]` | Generate HTML module reference documentation and `index.json`. |
-| `grail explain CODE` | Explain a diagnostic code (for example `grail explain E0006`). |
+| `grail lsp` | Start the Grail language server (`grail-lsp`) on stdio. |
+| `grail explain CODE` | Explain an error or warning code (for example `grail explain E0006` or `grail explain W0001`). |
 | `grail edit FILE [flags]` | Conditional declaration edit with machine-readable change/test receipt. |
 | `grail bindgen HEADER.h -o OUT.grl` | Generate target-verified C bindings (`-I DIR`, `-l LIB`). |
 | `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |
