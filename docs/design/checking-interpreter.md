@@ -1,8 +1,9 @@
 # The checking interpreter
 
-Status: **stages 1-3 implemented** (the core, heap checks, pointer provenance, leases for the
-references made from pointers, threads and tasks, data races between threads, `grail run --check`,
-`grail test --check`, the corpus sweep). See [Stages](#stages) for what is not covered yet.
+Status: **implemented** (the core, SIMD, heap checks, pointer provenance, leases for the references
+made from pointers, threads and tasks, data races between threads, `grail run --check`,
+`grail test --check`, the corpus sweep with every runnable case checked or outside the checked
+subset). See [Stages](#stages) for what the checks do not cover yet.
 
 `grail run --check FILE.grl` and `grail test --check` run a program in an interpreter instead of
 building it. The interpreter executes the program's **checked typed IR**: the word-machine stream
@@ -101,13 +102,15 @@ with the same status.
 | status | meaning |
 | --- | --- |
 | the program's own | it ran to its end (or its own failure), with every check passing |
-| 98 | `grail --check: unsupported: ...` - the program reached something the interpreter does not model |
+| 98 | `grail --check: outside the checked subset: KIND (detail)` - the program reached something a checked run deliberately leaves to the host: a foreign function, the file system, a child process, the network, or more instructions than the budget (docs/testing.md, "The checked subset") |
+| 98 | `grail --check: unsupported: ...` - a construct the interpreter does not model yet: a gap, which the corpus sweep fails on |
 | 99 | `grail --check: ...` - a memory check failed |
 
-*Unsupported* is never a guess: a thread (`clone`), `epoll`, a foreign function, a file-backed
-`mmap`, a SIMD instruction or a system call outside the emulated set stops the run and says which,
-with the statement that reached it. `GRAIL_CHECK_BUDGET=N` bounds a run to N instructions; reaching
-it is unsupported too, so a sweep is decided by the program and not by the load on the host.
+Neither is ever a guess: the run stops and says which, with the statement that reached it.
+`GRAIL_CHECK_BUDGET=N` bounds a run to N instructions; reaching it is outside the checked subset, so
+a sweep is decided by the program and not by the load on the host. A vector operation (`simd.`
+line) runs as the scalar x86-64 lanes `machine.grl` defines it by (`simd_x86_scalar`), the same
+lowering the native backend falls back to.
 
 ```console
 $ grail run --check uaf.grl
@@ -133,23 +136,24 @@ run; an unsupported case is counted. A corpus case on the `knownRaces` list of `
 keep reporting its race (the list names the cause); one that stops is a failure until it is removed.
 CI runs it on Linux x86-64.
 
-Coverage (2026-12-14, x86-64, budget 800M instructions; 1018 of 1149 at the first landing, before
-threads):
+Coverage (2026-12-14, x86-64; every runnable case is checked or outside the checked subset, and CI
+gates on that):
 
 | | cases |
 | --- | --- |
-| runnable corpus cases | 1216 |
-| run to the pinned result | 1145 (94.2%) |
-| a data race the interpreter reports (`knownRaces`, `Arc::drop`) | 2 |
-| unsupported: other system calls (files, sockets, `statx`) | 21 |
-| over the instruction budget (exhaustive float sweeps, million-node drops, heavy thread tests) | 15 |
-| unsupported: SIMD lines | 13 |
-| unsupported: foreign functions (libc, sockets, TLS) | 12 |
-| unsupported: processes (`fork`) | 8 |
-| mismatched | 0 |
+| runnable corpus cases | 1283 |
+| checked, to the pinned result | 1239 (96.6%) |
+| outside: a foreign function | 13 |
+| outside: the file system | 18 |
+| outside: a child process | 8 |
+| outside: the network | 4 |
+| outside: longer than the instruction budget | 1 |
+| unsupported, mismatched, memory errors | 0 |
 
-Apart from the two `Arc::drop` races, no corpus case reports an error: the interpreter's checks
-agree with the corpus that its programs are clean.
+Fourteen long cases run with a budget of 20 billion instructions (`tools/test-check.mjs`).
+
+No corpus case reports an error: the interpreter's checks agree with the corpus that its programs
+are clean (the two `Arc::drop` races it found are fixed).
 
 `GRAIL_INTERP_TRACE=1` prints a line every 4M instructions: which thread runs where, the thread
 states, and the sizes of the interpreter's own tables - what to look at when a run is slow.

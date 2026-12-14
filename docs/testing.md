@@ -422,6 +422,34 @@ On a loaded machine the x86-64 native suite is roughly 10–20 minutes, the aarc
 are slower because every case runs under QEMU, and the LLVM legs recompile the whole corpus. A full
 gate is 2–3 hours; run it in a watched job that logs to a file rather than holding a terminal.
 
+## The checked subset
+
+`bun tools/test-check.mjs` runs every runnable corpus case under `grail run --check`
+([checking-interpreter.md](design/checking-interpreter.md)) and holds its output and status to the
+case's pins. Every case ends one of two ways, and CI fails on anything else (a mismatch, a memory
+error, a timeout, or a construct the interpreter reports as `unsupported`, which is a gap to close):
+
+- **checked**: the interpreter ran the program to the pinned result with every memory, aliasing,
+  race and leak check passing. Cases longer than the default budget of 800 million instructions
+  (exhaustive float sweeps, million-node drops, lock stress tests) are on the long-case list in
+  `tools/test-check.mjs` and run with a budget of 20 billion.
+- **outside the checked subset**: the program reaches something a checked run deliberately does not
+  model, and the interpreter stops with `grail --check: outside the checked subset: KIND (detail)`
+  (status 98) at the statement that reached it. The kinds, and why each is outside:
+
+| kind | why it is outside | example cases |
+| --- | --- | --- |
+| a foreign function | a C function's body is machine code outside the program: there is nothing in the typed IR to check, and calling the host's would mix unchecked memory into the run | `ffi-nonblocking-call-is-bare`, `v04-1b-ffi-methods` |
+| a call through a pointer to code outside the program | the same, reached through a `cfn` value or `dlsym` | |
+| the file system | files, directories, permissions and links are the host's state, not the program's memory; a checked run models memory, threads and the standard streams only, so the same run replays anywhere | `fsx-text-handles-and-errors`, `host-chmod-sets-permission-bits` |
+| a child process | `fork`, `exec` and `wait` start and observe other programs, which run unchecked | `command-with-env-carries-its-entries`, `fsx-process-capture-and-status` |
+| the network | sockets talk to other processes and hosts | `net-loopback-connect-accept-read-write`, `stdmap-dns-stub-resolver` |
+| longer than the instruction budget | a case on the too-long list of `tools/test-check.mjs`, with its size: interpreting costs about a thousand times native, so a benchmark-sized program would take hours | `f32-constant-op-is-binary32` |
+
+A descriptor the run never opened (`close(12345)`) is not outside: it fails with `EBADF`, as it would
+natively. The run reports how many cases are outside, by kind; the counts at the time of writing are
+in [checking-interpreter.md](design/checking-interpreter.md).
+
 ## Sanitizer and differential lanes
 
 Two CI lanes look for bugs the corpus pins cannot see: memory errors that happen not to change the
@@ -445,7 +473,8 @@ AddressSanitizer and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined
 Grail code is sanitized by the checking interpreter instead: `bun tools/test-check.mjs`
 ([checking-interpreter.md](design/checking-interpreter.md)) runs every runnable corpus case
 interpreted, which reports use after free, double free, out-of-bounds through a pointer's own block,
-uninitialized reads, aliasing violations, data races and leaks, and holds the output to the pins.
+uninitialized reads, aliasing violations, data races and leaks, and holds the output to the pins
+(see "The checked subset" above for what it covers).
 CI runs the two as the `sanitize-c` and `sanitize-grail` jobs (30 and 60 minutes).
 
 **Differential.** `bun tools/test-differential.mjs [--filter REGEX] [--shard i/n] [--jobs N]` takes

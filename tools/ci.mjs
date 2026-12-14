@@ -676,7 +676,8 @@ function lint() {
   // The sanitizer and differential lanes (docs/testing.md, "Sanitizer and differential lanes").
   const ciText = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
   check('CI runs the C sanitizer lane', ciText.includes('bun tools/test-sanitize.mjs'));
-  check('CI runs the Grail memory sanitizer (checking interpreter corpus)', ciText.includes('bun tools/test-check.mjs'));
+  check('CI runs the Grail memory sanitizer (checking interpreter corpus) on every shard', /test-check\.mjs --jobs 4 --shard \$\{\{ matrix\.shard \}\}\/3/.test(ciText));
+  check('docs/testing.md documents the checked subset', readFileSync(join(root, 'docs/testing.md'), 'utf8').includes('## The checked subset'));
   check('CI runs the differential lane', ciText.includes('bun tools/test-differential.mjs'));
   check('docs/testing.md documents the sanitizer lane', readFileSync(join(root, 'docs/testing.md'), 'utf8').includes('## Sanitizer and differential lanes'));
   check('module interface test exists', existsSync(join(root, 'tools/interface-test.mjs')));

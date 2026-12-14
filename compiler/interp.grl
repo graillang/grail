@@ -1419,7 +1419,10 @@ struct M {
     steps: u64,
     // Memory: regions of bytes at fixed bases; `hit` is the last one an access found.
     rb: u64[],
-    rm: u8[][],
+    // Each region's bytes as little-endian 64-bit words, and its size in bytes: an aligned word access
+    // (most of what a program does) is one element.
+    rm: u64[][],
+    rsz: u64[],
     // The lowest address of each region a program may touch: a guard page made PROT_NONE at the
     // bottom of a stack raises it, and touching below it is that stack's overflow.
     rlo: u64[],
@@ -1525,7 +1528,7 @@ struct M {
 }
 fn new_machine() -> M {
     mut m := M { r: u64[], xl: u64[], xh: u64[], cf: 0, zf: 0, sf: 0, of: 0, pf: 0, fs: 0, pc: 0, steps: 0,
-        rb: u64[], rm: u8[][], rlo: u64[], hit: 0, sorted: u64[], stack_r: NONE, mmap_next: MMAP, stop: 0, code: 0, why: u8[], calls: u64[], seed: 88172645463325252, slept: 0,
+        rb: u64[], rm: u64[][], rsz: u64[], rlo: u64[], hit: 0, sorted: u64[], stack_r: NONE, mmap_next: MMAP, stop: 0, code: 0, why: u8[], calls: u64[], seed: 88172645463325252, slept: 0,
         check: false, abase: u64[], asize: u64[], alive: u64[], asite: u64[], afree: u64[], rown: u32[][], pend: u64[],
         quarantine: u64[], draining: false, leak_check: false, hook: u8[], free_fn: NONE,
         rt: u64[], xtl: u64[], xth: u64[], rtag: u32[][], rpend: u64[], fpend: u64[],
@@ -1551,11 +1554,12 @@ fn halt<a, b>(m: &a mut M, kind: u64, why: &b [u8]) {
     }
 }
 fn map_region<a>(m: &a mut M, base: u64, size: u64) {
-    bytes := u8[0; size];
+    words := u64[0; (size + 7) >> 3];
     index := m.rb.len();
     m.rb.push(base);
     m.rlo.push(base);
-    m.rm.push(bytes);
+    m.rm.push(words);
+    m.rsz.push(size);
     m.rown.push(u32[]);
     m.rtag.push(u32[]);
     m.rwe.push(u64[]);
@@ -1586,7 +1590,7 @@ fn mark_block<a>(m: &a mut M, base: u64, size: u64, id: u64) {
         return;
     }
     if m.rown[r].len() == 0 {
-        m.rown[r] = u32[0; (m.rm[r].len() + 15) >> 4];
+        m.rown[r] = u32[0; (m.rsz[r] + 15) >> 4];
     }
     mut a := (base - m.rb[r]) >> 4;
     mut end := (base - m.rb[r] + size + 15) >> 4;
@@ -1621,7 +1625,7 @@ fn set_mem_tag<a>(m: &a mut M, addr: u64, w: u64, tag: u64) {
         if tag == 0 {
             return;
         }
-        m.rtag[r] = u32[0; (m.rm[r].len() + 7) >> 3];
+        m.rtag[r] = u32[0; (m.rsz[r] + 7) >> 3];
     }
     off := addr - m.rb[r];
     if (w == 8) && ((off & 7) == 0) {
@@ -1798,13 +1802,13 @@ fn check_access<a>(m: &a mut M, r: u64, addr: u64, w: u64, write: bool) {
 }
 fn region<a>(m: &a mut M, addr: u64, n: u64) -> u64 {
     st := m.stack_r;
-    if (st != NONE) && (addr >= m.rb[st]) && (addr - m.rb[st] + n <= m.rm[st].len()) {
+    if (st != NONE) && (addr >= m.rb[st]) && (addr - m.rb[st] + n <= m.rsz[st]) {
         return st;
     }
     h := m.hit;
     if h < m.rb.len() {
         b := m.rb[h];
-        if (addr >= m.rlo[h]) && (addr - b + n <= m.rm[h].len()) {
+        if (addr >= m.rlo[h]) && (addr - b + n <= m.rsz[h]) {
             return h;
         }
     }
@@ -1824,7 +1828,7 @@ fn region<a>(m: &a mut M, addr: u64, n: u64) -> u64 {
     }
     i := m.sorted[lo - 1];
     b := m.rb[i];
-    if (addr >= m.rlo[i]) && (addr - b + n <= m.rm[i].len()) {
+    if (addr >= m.rlo[i]) && (addr - b + n <= m.rsz[i]) {
         m.hit = i;
         return i;
     }
@@ -1870,16 +1874,21 @@ fn rd<a>(m: &a mut M, addr: u64, w: u64) -> u64 {
         }
     }
     off := addr - m.rb[r];
-    if w == 8 {
-        b := m.rm[r][off..off + 8];
-        return b[0].u64() | (b[1].u64() << 8) | (b[2].u64() << 16) | (b[3].u64() << 24)
-            | (b[4].u64() << 32) | (b[5].u64() << 40) | (b[6].u64() << 48) | (b[7].u64() << 56);
+    k := off >> 3;
+    sh := off & 7;
+    if sh == 0 {
+        if w == 8 {
+            return m.rm[r][k];
+        }
+        return m.rm[r][k] & mask(w);
     }
-    mut v: u64 = 0;
-    for i in w {
-        v = v | (m.rm[r][off + i].u64() << (8 * i));
+    if sh + w <= 8 {
+        return (m.rm[r][k] >> (sh * 8)) & mask(w);
     }
-    return v;
+    // Across two words.
+    low := m.rm[r][k] >> (sh * 8);
+    high := m.rm[r][k + 1] << ((8 - sh) * 8);
+    return (low | high) & mask(w);
 }
 fn wr<a>(m: &a mut M, addr: u64, w: u64, v: u64) {
     r := region(&mut m, addr, w);
@@ -1909,20 +1918,23 @@ fn wr<a>(m: &a mut M, addr: u64, w: u64, v: u64) {
             m.rinit[r][off + q] = 1;
         }
     }
-    if w == 8 {
-        m.rm[r][off] = (v & 255).u8();
-        m.rm[r][off + 1] = ((v >> 8) & 255).u8();
-        m.rm[r][off + 2] = ((v >> 16) & 255).u8();
-        m.rm[r][off + 3] = ((v >> 24) & 255).u8();
-        m.rm[r][off + 4] = ((v >> 32) & 255).u8();
-        m.rm[r][off + 5] = ((v >> 40) & 255).u8();
-        m.rm[r][off + 6] = ((v >> 48) & 255).u8();
-        m.rm[r][off + 7] = (v >> 56).u8();
+    k := off >> 3;
+    sh := off & 7;
+    if (sh == 0) && (w == 8) {
+        m.rm[r][k] = v;
         return;
     }
-    for i in w {
-        m.rm[r][off + i] = ((v >> (8 * i)) & 255).u8();
+    if sh + w <= 8 {
+        field := mask(w) << (sh * 8);
+        m.rm[r][k] = (m.rm[r][k] & (field ^ NONE)) | ((v & mask(w)) << (sh * 8));
+        return;
     }
+    // Across two words: the low part ends the first, the rest starts the second.
+    first := 8 - sh;
+    low_field := mask(first) << (sh * 8);
+    m.rm[r][k] = (m.rm[r][k] & (low_field ^ NONE)) | ((v & mask(first)) << (sh * 8));
+    rest := w - first;
+    m.rm[r][k + 1] = (m.rm[r][k + 1] & (mask(rest) ^ NONE)) | ((v >> (first * 8)) & mask(rest));
 }
 fn mask(w: u64) -> u64 {
     if w >= 8 {
@@ -2452,7 +2464,7 @@ fn race_access<a>(m: &a mut M, addr: u64, w: u64, write: bool, site: u64) {
         return;
     }
     if m.rwe[r].len() == 0 {
-        words := (m.rm[r].len() + 7) >> 3;
+        words := (m.rsz[r] + 7) >> 3;
         m.rwe[r] = u64[0; words];
         m.rre[r] = u64[0; words];
         m.rws[r] = u32[0; words];
@@ -2562,6 +2574,11 @@ fn syscall<a, b>(m: &a mut M, p: &b Prog) {
         sys_ret(&mut m, 0);
         return;
     }
+    if (n == 3) && (a > 2) {
+        // A descriptor this run never opened (the run starts with the standard streams only).
+        sys_ret(&mut m, 0.wrap_sub(9));
+        return;
+    }
     if n == 291 {
         sys_ret(&mut m, new_fd(&mut m, 1, 0, false));
         return;
@@ -2632,8 +2649,8 @@ fn syscall<a, b>(m: &a mut M, p: &b Prog) {
     }
     if n == 56 {
         // clone(flags, stack, ptid, ctid, tls): a thread of this process.
-        if (a & 256) == 0 {
-            halt(&mut m, 2, "clone of a process (not a thread)");
+        if (a & 65536) == 0 {
+            halt(&mut m, 5, "a child process (clone without CLONE_THREAD)");
             return;
         }
         tid := m.next_tid + 1;
@@ -2833,8 +2850,9 @@ fn syscall<a, b>(m: &a mut M, p: &b Prog) {
         // munmap of a whole mapping (a finished task's stack): its bytes are released. The address
         // range is never handed out again, so a stale pointer into it still faults.
         r := region(&mut m, a, 1);
-        if (r != NONE) && (m.rb[r] == a) && (m.rm[r].len() <= ((b + 4095) / 4096) * 4096) && (r != m.stack_r) && (m.rb[r] != DATA) {
-            m.rm[r] = u8[];
+        if (r != NONE) && (m.rb[r] == a) && (m.rsz[r] <= ((b + 4095) / 4096) * 4096) && (r != m.stack_r) && (m.rb[r] != DATA) {
+            m.rm[r] = u64[];
+            m.rsz[r] = 0;
             m.rown[r] = u32[];
             m.rtag[r] = u32[];
             m.hit = 0;
@@ -2948,9 +2966,42 @@ fn syscall<a, b>(m: &a mut M, p: &b Prog) {
         sys_ret(&mut m, 0);
         return;
     }
+    // What the checked subset leaves to the host (docs/testing.md, "The checked subset"): the file
+    // system, child processes and the network are the operating system's, not the program's memory,
+    // threads and standard streams, which is what a checked run models.
+    outside := syscall_outside(n);
+    if outside.len() != 0 {
+        mut why := outside.copy();
+        why.append(" (system call ");
+        why.append(dec(n));
+        why.append(")");
+        halt(&mut m, 5, why);
+        return;
+    }
     mut why := "system call ".copy();
     why.append(dec(n));
     halt(&mut m, 2, why);
+}
+// The kind of host service a Linux x86-64 system call is, when the checked subset leaves it out.
+fn syscall_outside(n: u64) -> string {
+    if (n == 2) || (n == 4) || (n == 5) || (n == 6) || (n == 8) || (n == 17) || (n == 18) || (n == 19) || (n == 20)
+        || (n == 21) || (n == 22) || (n == 32) || (n == 33) || (n == 72) || (n == 73) || (n == 74) || (n == 75)
+        || (n == 76) || (n == 77) || (n == 78) || (n == 79) || (n == 80) || (n == 81) || (n == 82) || (n == 83)
+        || (n == 84) || (n == 85) || (n == 86) || (n == 87) || (n == 88) || (n == 89) || (n == 90) || (n == 91)
+        || (n == 92) || (n == 93) || (n == 94) || (n == 95) || (n == 132) || (n == 137) || (n == 138)
+        || (n == 217) || (n == 257) || (n == 258) || (n == 259) || (n == 260) || (n == 261) || (n == 262)
+        || (n == 263) || (n == 264) || (n == 265) || (n == 266) || (n == 267) || (n == 268) || (n == 269)
+        || (n == 280) || (n == 285) || (n == 292) || (n == 293) || (n == 295) || (n == 296) || (n == 316)
+        || (n == 326) || (n == 332) || (n == 437) || (n == 439) {
+        return "the file system";
+    }
+    if (n == 57) || (n == 58) || (n == 59) || (n == 61) || (n == 247) || (n == 322) || (n == 435) {
+        return "a child process";
+    }
+    if ((n >= 41) && (n <= 55)) || (n == 288) || (n == 299) || (n == 307) {
+        return "the network";
+    }
+    return "";
 }
 
 // The portable atomics (machine.grl `atom_parse`): the cell's address in %rdi, the operand or the
@@ -3078,10 +3129,10 @@ fn jump_target<a, b>(m: &a mut M, p: &b Prog, j: u64) -> u64 {
         a = p.od[j];
     }
     if (a < CODE) || ((a - CODE) % 16 != 0) || ((a - CODE) / 16 >= p.op.len()) {
-        mut why := "call or jump to ".copy();
+        mut why := "a call through a pointer to code outside the program (".copy();
         why.append(hex(a));
-        why.append(" (a foreign function, or no function)");
-        halt(&mut m, 2, why);
+        why.append(": a foreign function, or none)");
+        halt(&mut m, 5, why);
         return 0;
     }
     return (a - CODE) / 16;
@@ -3740,7 +3791,7 @@ fn step<a, b>(m: &a mut M, p: &b Prog) {
         r := region(&mut m, ptr, 1);
         if (r != NONE) && (size != 0) {
             if m.rinit[r].len() == 0 {
-                m.rinit[r] = u8[1; m.rm[r].len()];
+                m.rinit[r] = u8[1; m.rsz[r]];
             }
             off := ptr - m.rb[r];
             mut q: u64 = 0;
@@ -4158,6 +4209,16 @@ fn location<a>(p: &a Prog, i: u64) -> u8[] {
     }
     return out;
 }
+fn contains_simd<a>(t: &a [u8]) -> bool {
+    mut i: u64 = 0;
+    while i + 5 <= t.len() {
+        if (t[i] == 115) && (t[i + 1] == 105) && (t[i + 2] == 109) && (t[i + 3] == 100) && (t[i + 4] == 46) && ((i == 0) || (t[i - 1] == 10)) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
 // ---- reports --------------------------------------------------------------------------------
 fn position<a>(p: &a Prog, i: u64) -> u8[] {
     mut out := u8[];
@@ -4212,7 +4273,12 @@ fn report<a, b, d>(m: &a M, p: &b Prog, head: &d [u8], at: u64) {
 // returns its exit status: the program's own, 98 when it reached something the interpreter does not
 // model, 99 when a check failed.
 pub fn run(text: u8[], files: u8[][], args: u8[][], env: u8[][]) -> u64 {
-    mut p := new_prog(text, files);
+    // A vector operation runs as the scalar lanes that define it on every native target.
+    mut source := text;
+    if contains_simd(&source) {
+        source = machine::simd_x86_scalar(source);
+    }
+    mut p := new_prog(source, files);
     scan(&mut p);
     decode(&mut p);
     mut m := new_machine();
@@ -4233,7 +4299,9 @@ pub fn run(text: u8[], files: u8[][], args: u8[][], env: u8[][]) -> u64 {
     size := (data.len() + 65536 + 4095) / 4096 * 4096;
     map_region(&mut m, DATA, size);
     for i in data.len() {
-        m.rm[0][i] = data[i];
+        if data[i] != 0 {
+            m.rm[0][i >> 3] = m.rm[0][i >> 3] | (data[i].u64() << ((i & 7) * 8));
+        }
     }
     // The stack: argc, argv, envp and an auxiliary vector with the page size, as the kernel lays it.
     map_region(&mut m, STACK_TOP - STACK_SIZE, STACK_SIZE);
@@ -4392,10 +4460,10 @@ pub fn run(text: u8[], files: u8[][], args: u8[][], env: u8[][]) -> u64 {
             host::write_fd(2, line);
         }
         if m.steps >= budget {
-            mut why := "the instruction budget (GRAIL_CHECK_BUDGET=".copy();
+            mut why := "longer than the instruction budget (GRAIL_CHECK_BUDGET=".copy();
             why.append(dec(budget));
             why.append(")");
-            halt(&mut m, 2, why);
+            halt(&mut m, 5, why);
         }
     }
     if host::env("GRAIL_INTERP_STATS").len() != 0 {
@@ -4450,8 +4518,22 @@ pub fn run(text: u8[], files: u8[][], args: u8[][], env: u8[][]) -> u64 {
             if p.error.len() != 0 {
                 m.why = p.error.copy();
             }
+            // A call to a symbol the program does not define is a foreign function.
+            line := p.text[p.ls[at]..p.le[at]].copy();
+            if starts(line, "call ") && starts(p.error, "unknown symbol ") {
+                mut why := "a foreign function (`".copy();
+                why.append(p.error[15..]);
+                why.append("`)");
+                m.why = why;
+                report(&m, &p, "outside the checked subset: ", at);
+                return 98;
+            }
         }
         report(&m, &p, "unsupported: ", at);
+        return 98;
+    }
+    if m.stop == 5 {
+        report(&m, &p, "outside the checked subset: ", at);
         return 98;
     }
     report(&m, &p, "", at);

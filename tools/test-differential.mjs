@@ -77,6 +77,9 @@ function runCase(test, index, work) {
   if (checked.status === 98 && checked.stderr.includes('grail --check: unsupported:')) {
     return { name: test.name, outcome: 'unsupported', why: checked.stderr.split('grail --check: unsupported: ')[1].split('\n')[0] };
   }
+  if (checked.status === 98 && checked.stderr.includes('grail --check: outside the checked subset:')) {
+    return { name: test.name, outcome: 'unsupported', why: checked.stderr.split('grail --check: outside the checked subset: ')[1].split('\n')[0] };
+  }
   if (checked.status === 99 && knownRaces.has(test.name)) {
     return { name: test.name, outcome: 'known-race', why: knownRaces.get(test.name) };
   }

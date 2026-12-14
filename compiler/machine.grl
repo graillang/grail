@@ -18,7 +18,9 @@ struct Out {
     vr: u64[],
     // The operand accesses simd_movups made: bit j for a load through address register j (0 %rdi,
     // 1 %rsi, 2 %rdx, 3 %rcx), bit 4 + j for a store (simd_x86_access).
-    acc: u64
+    acc: u64,
+    // 1: expand every `simd.` line to scalar lanes, never a packed form (simd_x86_scalar).
+    scalar: u64
 }
 fn eq<a, b>(a: &a [u8], b: &b [u8]) -> bool {
     if a.len() != b.len() {
@@ -1216,8 +1218,35 @@ pub fn has_atomics<a>(input: &a [u8]) -> bool {
     }
     return false;
 }
+// The stream with every `simd.` line replaced by its scalar x86-64 lanes (the `# simd.` line kept as
+// a comment before them) and every other line unchanged: the checking interpreter runs a vector
+// operation as the lane-by-lane instructions that define it (compiler/interp.grl).
+pub fn simd_x86_scalar<a>(input: &a [u8]) -> u8[] {
+    mut o := Out { text: u8[], target: 0, win: 0, plat: 0, next: 1, single: 0, vr: u64[], acc: 0, scalar: 1 };
+    mut start := 0;
+    for i in input.len() {
+        if input[i] == 10 {
+            line := input[start..i];
+            start = i + 1;
+            sv := simd_parse(line);
+            if sv.op != 0 {
+                put(&mut o, "# ");
+                put(&mut o, line);
+                put(&mut o, "\n");
+                simd_expand(&mut o, &sv);
+            } else {
+                put(&mut o, line);
+                put(&mut o, "\n");
+            }
+        }
+    }
+    if start < input.len() {
+        put(&mut o, input[start..]);
+    }
+    return o.text;
+}
 pub fn atomics_x86<a>(input: &a [u8]) -> u8[] {
-    mut o := Out { text: u8[], target: 0, win: 0, plat: 0, next: 1, single: 0, vr: u64[], acc: 0 };
+    mut o := Out { text: u8[], target: 0, win: 0, plat: 0, next: 1, single: 0, vr: u64[], acc: 0, scalar: 0 };
     mut start := 0;
     for i in input.len() {
         if input[i] == 10 {
@@ -3204,10 +3233,10 @@ pub fn simd_expand<a>(o: &a mut Out, s: &Simd) {
         }
         return;
     }
-    if !s.checked && simd_x86(&o) && simd_x86_packed(&mut o, &s) {
+    if !s.checked && (o.scalar == 0) && simd_x86(&o) && simd_x86_packed(&mut o, &s) {
         return;
     }
-    if !s.checked && (o.target == 1) && simd_a64_packed(&mut o, &s) {
+    if !s.checked && (o.scalar == 0) && (o.target == 1) && simd_a64_packed(&mut o, &s) {
         return;
     }
     eb := s.bits / 8;
@@ -3544,7 +3573,7 @@ pub fn simd_x86_access<a>(line: &a [u8]) -> u64 {
     if (s.op == 0) || s.checked || (s.bits * s.lanes != 128) || (s.op == 33) || (s.op == 34) || (s.vr.len() != 0) {
         return 0;
     }
-    mut o := Out { text: u8[], target: 0, win: 0, plat: 0, next: 1, single: 0, vr: u64[], acc: 0 };
+    mut o := Out { text: u8[], target: 0, win: 0, plat: 0, next: 1, single: 0, vr: u64[], acc: 0, scalar: 0 };
     if !simd_x86_packed(&mut o, &s) {
         return 0;
     }
@@ -4652,7 +4681,7 @@ pub fn lower<a>(input: &a [u8], target: u64, plat: u64) -> u8[] {
         isa = 1;
         win = 1;
     }
-    mut out := Out { text: u8[], target: isa, win: win, plat: plat, next: 1, single: 0, vr: u64[], acc: 0 };
+    mut out := Out { text: u8[], target: isa, win: win, plat: plat, next: 1, single: 0, vr: u64[], acc: 0, scalar: 0 };
     // Frame constants are known before instruction selection (no unresolved immediate expressions).
     mut start := 0;
     for i in input.len() {
