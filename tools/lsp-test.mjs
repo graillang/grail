@@ -6,8 +6,9 @@
 // real server binary over pipes, and every buffer lives in a virtual file:// uri.
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { buildCompiler, root } from './native.mjs';
 import { buildServer } from './lsp.mjs';
 
@@ -202,9 +203,11 @@ const URI = 'file:///virtual/session.grl';
   equal(capabilities.hoverProvider, true, 'hover is advertised');
   equal(capabilities.completionProvider, { triggerCharacters: ['.', ':'], resolveProvider: false },
     'completion is advertised with its trigger characters');
+  equal(capabilities.documentSymbolProvider, true, 'documentSymbol is advertised');
+  equal(capabilities.referencesProvider, true, 'references is advertised');
   equal(capabilities.renameProvider, { prepareProvider: true }, 'rename is advertised with prepareRename');
   // Nothing is claimed that the server does not implement.
-  for (const absent of ['referencesProvider', 'documentSymbolProvider', 'documentFormattingProvider',
+  for (const absent of ['documentFormattingProvider',
     'documentRangeFormattingProvider', 'signatureHelpProvider', 'codeActionProvider',
     'semanticTokensProvider', 'diagnosticProvider', 'workspaceSymbolProvider', 'inlayHintProvider']) {
     ok(!(absent in capabilities), `${absent} is not advertised`);
@@ -948,6 +951,446 @@ const URI = 'file:///virtual/session.grl';
   });
   ok(after.result === null || after.result.contents, 'the session still answers after an unterminated quote');
   equal(await client.stop(), 0, 'clean exit');
+}
+
+// --- 12. Project-aware diagnostics, dirty sibling buffers, cross-file definition ---
+{
+  const projRoot = join(work, 'demo-proj');
+  const projSrc = join(projRoot, 'src');
+  const extraRoot = join(work, 'extra-dep');
+  const extraSrc = join(extraRoot, 'src');
+  mkdirSync(projSrc, { recursive: true });
+  mkdirSync(extraSrc, { recursive: true });
+
+  writeFileSync(join(projRoot, 'grail.toml'), [
+    '[package]',
+    'name = "demo"',
+    'version = "0.1.0"',
+    '',
+    '[dependencies]',
+    'extra = { path = "../extra-dep" }',
+    '',
+  ].join('\n'));
+  writeFileSync(join(extraRoot, 'grail.toml'), [
+    '[package]',
+    'name = "extra"',
+    'version = "0.1.0"',
+    '',
+  ].join('\n'));
+
+  const EXTRA = [
+    'module extra;',
+    '',
+    '/// Doubles a number.',
+    'pub fn twice(n: u64) -> u64 {',
+    '    return n * 2;',
+    '}',
+    '',
+  ].join('\n');
+  const HELPER = [
+    'module helper;',
+    '',
+    '/// Adds one to x.',
+    'pub fn foo(x: u64) -> u64 {',
+    '    return x + 1;',
+    '}',
+    '',
+    'pub struct Boxed {',
+    '    pub val: u64',
+    '}',
+    '',
+  ].join('\n');
+  const MAIN = [
+    'use helper;',
+    'use extra;',
+    '',
+    'fn main() {',
+    '    b := helper::Boxed { val: helper::foo(extra::twice(10)) };',
+    '    println(b.val);',
+    '}',
+    '',
+  ].join('\n');
+
+  const extraPath = join(extraSrc, 'extra.grl');
+  const helperPath = join(projSrc, 'helper.grl');
+  const mainPath = join(projSrc, 'main.grl');
+  writeFileSync(extraPath, EXTRA);
+  writeFileSync(helperPath, HELPER);
+  writeFileSync(mainPath, MAIN);
+
+  const extraUri = pathToFileURL(extraPath).href;
+  const helperUri = pathToFileURL(helperPath).href;
+  const mainUri = pathToFileURL(mainPath).href;
+
+  const client = new Client();
+  await client.initialize(1, { rootUri: pathToFileURL(projRoot).href });
+
+  // Opening src/main.grl alone resolves both sibling `src/helper.grl` and local path dep `../extra-dep/src/extra.grl`.
+  const mainClean = await client.open(mainUri, 1, MAIN);
+  equal(mainClean.params.diagnostics, [], `project main.grl has 0 diagnostics: ${JSON.stringify(mainClean.params.diagnostics)}`);
+
+  // Cross-file go-to-definition works BEFORE helper.grl or extra.grl is open in the editor.
+  {
+    const defFoo = await client.request(nextId(), 'textDocument/definition', {
+      textDocument: { uri: mainUri }, position: pointIn(MAIN, 'foo(extra', 1),
+    });
+    equal(defFoo.result?.uri, helperUri, 'definition on helper::foo jumps to unopened src/helper.grl');
+    equal(defFoo.result?.range, rangeIn(HELPER, 'foo(x: u64)', 3), 'definition range covers `foo` declaration');
+
+    const defBoxed = await client.request(nextId(), 'textDocument/definition', {
+      textDocument: { uri: mainUri }, position: pointIn(MAIN, 'Boxed {', 2),
+    });
+    equal(defBoxed.result?.uri, helperUri, 'definition on helper::Boxed jumps to src/helper.grl');
+    equal(defBoxed.result?.range, rangeIn(HELPER, 'Boxed {', 5), 'definition range covers `Boxed` struct');
+
+    const defField = await client.request(nextId(), 'textDocument/definition', {
+      textDocument: { uri: mainUri }, position: pointIn(MAIN, 'b.val', 2),
+    });
+    equal(defField.result?.uri, helperUri, 'definition on b.val jumps to field in src/helper.grl');
+    equal(defField.result?.range, rangeIn(HELPER, 'val: u64', 3), 'definition range covers `val` field');
+
+    const defTwice = await client.request(nextId(), 'textDocument/definition', {
+      textDocument: { uri: mainUri }, position: pointIn(MAIN, 'twice(10)', 2),
+    });
+    equal(defTwice.result?.uri, extraUri, 'definition on extra::twice jumps to path dependency');
+    equal(defTwice.result?.range, rangeIn(EXTRA, 'twice(n: u64)', 5), 'definition range covers `twice`');
+
+    const defMod = await client.request(nextId(), 'textDocument/definition', {
+      textDocument: { uri: mainUri }, position: pointIn(MAIN, 'use helper;', 5),
+    });
+    equal(defMod.result?.uri, helperUri, 'definition on `use helper;` jumps to src/helper.grl');
+  }
+
+  // Hover and completion also see unopened sibling and path-dependency modules on disk.
+  {
+    const hov = await client.request(nextId(), 'textDocument/hover', {
+      textDocument: { uri: mainUri }, position: pointIn(MAIN, 'foo(extra', 1),
+    });
+    ok(hov.result?.contents.value.includes('fn foo(x: u64) -> u64'), 'hover sees unopened helper::foo signature');
+    ok(hov.result?.contents.value.includes('Adds one to x.'), 'hover sees unopened helper::foo doc comment');
+
+    const hovExtra = await client.request(nextId(), 'textDocument/hover', {
+      textDocument: { uri: mainUri }, position: pointIn(MAIN, 'twice(10)', 1),
+    });
+    ok(hovExtra.result?.contents.value.includes('fn twice(n: u64) -> u64'), 'hover sees unopened path dep signature');
+  }
+
+  // Opening src/helper.grl (a library module with no `main`) checks cleanly without a false "no main" error.
+  const helperOpen = await client.open(helperUri, 1, HELPER);
+  equal(helperOpen.params.diagnostics, [], `library helper.grl has 0 diagnostics: ${JSON.stringify(helperOpen.params.diagnostics)}`);
+  // Drain the dependent re-check notification published for main.grl when helper.grl opened.
+  const mainAfterHelperOpen = await client.diagnostics(mainUri);
+  equal(mainAfterHelperOpen.params.diagnostics, [], 'main.grl remains clean after opening helper.grl');
+
+  // Editing src/helper.grl in-memory updates diagnostics on src/main.grl immediately without touching disk.
+  const HELPER_TWO_ARGS = [
+    'module helper;',
+    '',
+    '',
+    '/// Adds two numbers.',
+    'pub fn foo(x: u64, y: u64) -> u64 {',
+    '    return x + y;',
+    '}',
+    '',
+    'pub struct Boxed {',
+    '    pub val: u64',
+    '}',
+    '',
+  ].join('\n');
+  const helperChanged = await client.change(helperUri, 2, HELPER_TWO_ARGS);
+  equal(helperChanged.params.diagnostics, [], 'edited helper.grl itself is valid');
+  const mainBroken = await client.diagnostics(mainUri);
+  equal(mainBroken.params.diagnostics.length, 1, 'editing helper.grl in-memory updates diagnostics on main.grl');
+  ok(mainBroken.params.diagnostics[0].message.includes('`y`'), `arity error on main.grl: ${mainBroken.params.diagnostics[0].message}`);
+  equal(readFileSync(helperPath, 'utf8'), HELPER, 'disk file src/helper.grl was never modified');
+
+  // Go-to-definition uses the live edited buffer (shifted by 1 line), not stale disk content.
+  const defMoved = await client.request(nextId(), 'textDocument/definition', {
+    textDocument: { uri: mainUri }, position: pointIn(MAIN, 'foo(extra', 1),
+  });
+  equal(defMoved.result?.uri, helperUri, 'definition still points at helper.grl');
+  equal(defMoved.result?.range, rangeIn(HELPER_TWO_ARGS, 'foo(x: u64', 3), 'definition range reflects unsaved line shift');
+
+  // Introducing an error inside helper.grl reports it on helper.grl without failing main.grl's check.
+  const HELPER_BAD = 'module helper;\npub fn foo(x: u64) -> u64 {\n    return nope(x);\n}\npub struct Boxed { pub val: u64 }\n';
+  const helperErr = await client.change(helperUri, 3, HELPER_BAD);
+  equal(helperErr.params.diagnostics.length, 1, 'error inside helper.grl is reported on helper.grl');
+  equal(helperErr.params.diagnostics[0].code, 'E0002', 'helper.grl gets the real compiler error code');
+  const mainWhileHelperBad = await client.diagnostics(mainUri);
+  equal(mainWhileHelperBad.params.diagnostics, [], 'error in imported helper.grl does not attach to main.grl');
+
+  // Closing the dirty helper.grl discards unsaved edits and reverts main.grl diagnostics to disk state!
+  const helperDirtyAgain = await client.change(helperUri, 4, HELPER_TWO_ARGS);
+  equal(helperDirtyAgain.params.diagnostics, [], 'dirty two-arg helper.grl is valid on its own');
+  const mainBrokenAgain = await client.diagnostics(mainUri);
+  equal(mainBrokenAgain.params.diagnostics.length, 1, 'main.grl sees arity error again');
+  client.notify('textDocument/didClose', { textDocument: { uri: helperUri } });
+  const helperClosed = await client.diagnostics(helperUri);
+  equal(helperClosed.params.diagnostics, [], 'closing helper.grl clears its diagnostics');
+  const mainReverted = await client.diagnostics(mainUri);
+  equal(mainReverted.params.diagnostics, [], 'closing dirty helper.grl reverts main.grl diagnostics to disk');
+
+  // A file in `tests/` walks up to `grail.toml` to find `<project_root>/src`, supports bare
+  // `use helper::foo;` definition, and completes `helper::` from disk without opening `helper.grl`.
+  const projTests = join(projRoot, 'tests');
+  mkdirSync(projTests, { recursive: true });
+  const TEST_FILE = [
+    'use helper;',
+    'use helper::foo;',
+    '',
+    'fn main() {',
+    '    x := foo(5);',
+    '    y := helper::',
+    '    println(x);',
+    '}',
+    '',
+  ].join('\n');
+  const testPath = join(projTests, 'check_helper.grl');
+  writeFileSync(testPath, TEST_FILE);
+  const testUri = pathToFileURL(testPath).href;
+  const TEST_CLEAN = [
+    'use helper;',
+    'use helper::foo;',
+    '',
+    'fn main() {',
+    '    x := foo(5);',
+    '    println(x);',
+    '}',
+    '',
+  ].join('\n');
+  const testCleanDiag = await client.open(testUri, 1, TEST_CLEAN);
+  equal(testCleanDiag.params.diagnostics, [], 'tests/ file walks up to grail.toml and resolves src/helper.grl');
+  const bareImportDef = await client.request(nextId(), 'textDocument/definition', {
+    textDocument: { uri: testUri }, position: pointIn(TEST_CLEAN, 'foo(5)', 1),
+  });
+  equal(bareImportDef.result?.uri, helperUri, 'bare use of `use helper::foo;` jumps to src/helper.grl');
+  equal(bareImportDef.result?.range, rangeIn(HELPER, 'foo(x: u64)', 3), 'bare imported fn definition range');
+
+  // Switch to the completion buffer (mid-edit after `helper::`) and check cross-file completions from disk.
+  client.notify('textDocument/didChange', {
+    textDocument: { uri: testUri, version: 2 },
+    contentChanges: [{ text: TEST_FILE }],
+  });
+  const modComp = await client.request(nextId(), 'textDocument/completion', {
+    textDocument: { uri: testUri }, position: pointIn(TEST_FILE, 'helper::\n', 'helper::'.length),
+  });
+  const modLabels = modComp.result.items.map(i => i.label);
+  ok(modLabels.includes('foo') && modLabels.includes('Boxed'), `completion after helper:: sees unopened disk module: ${modLabels}`);
+
+  // Percent-encoded `%20` directory path resolves sibling modules and cross-file definitions cleanly.
+  const spaceDir = join(work, 'my project', 'src');
+  mkdirSync(spaceDir, { recursive: true });
+  const SIB = 'module sib;\npub fn greet() -> u64 {\n    return 7;\n}\n';
+  const SPACE_MAIN = 'use sib;\nfn main() {\n    println(sib::greet());\n}\n';
+  const sibPath = join(spaceDir, 'sib.grl');
+  const spaceMainPath = join(spaceDir, 'main.grl');
+  writeFileSync(sibPath, SIB);
+  writeFileSync(spaceMainPath, SPACE_MAIN);
+  const sibUri = pathToFileURL(sibPath).href;
+  const spaceMainUri = pathToFileURL(spaceMainPath).href;
+  ok(spaceMainUri.includes('%20'), `URI carries %20 escape: ${spaceMainUri}`);
+  const spaceDiag = await client.open(spaceMainUri, 1, SPACE_MAIN);
+  equal(spaceDiag.params.diagnostics, [], `project in path with spaces checks cleanly: ${JSON.stringify(spaceDiag.params.diagnostics)}`);
+  const spaceDef = await client.request(nextId(), 'textDocument/definition', {
+    textDocument: { uri: spaceMainUri }, position: pointIn(SPACE_MAIN, 'greet()', 2),
+  });
+  equal(spaceDef.result?.uri, sibUri, 'cross-file definition encodes spaces as %20 cleanly');
+  equal(spaceDef.result?.range, rangeIn(SIB, 'greet()', 5), 'cross-file definition range in spaced path');
+
+  equal(await client.stop(), 0, 'clean exit');
+  equal(client.stderr, '', 'no stderr noise');
+}
+
+// --- 13. Diagnostic severity mapping (warning -> 2, error/default -> 1) ------------
+{
+  const fakeCompiler = join(work, 'fake-grail-warnings.sh');
+  writeFileSync(fakeCompiler, [
+    '#!/bin/sh',
+    'diag=""',
+    'target=""',
+    'while [ $# -gt 0 ]; do',
+    '  case "$1" in',
+    '    --diagnostics-json) diag="$2"; shift 2 ;;',
+    '    --module-root) shift 2 ;;',
+    '    check|--no-entry) shift ;;',
+    '    *) target="$1"; shift ;;',
+    '  esac',
+    'done',
+    'if [ "$target" = "foreign_only.grl" ]; then',
+    '  printf \'{"version":1,"event":"diagnostic","file":"other.grl","line":1,"col":1,"col_end":4,"severity":"warning","code":"W0001","message":"unused in other"}\\n\' >"$diag"',
+    '  exit 0',
+    'fi',
+    'cat >"$diag" <<EOF',
+    '{"version":1,"event":"diagnostic","file":"$target","line":1,"col":1,"col_end":3,"severity":"warning","code":"W0001","message":"unused binding"}',
+    '{"version":1,"event":"diagnostic","file":"$target","line":2,"col":5,"col_end":12,"severity":"error","code":"E0001","message":"explicit error"}',
+    '{"version":1,"event":"diagnostic","file":"$target","line":2,"col":5,"col_end":12,"code":"E0002","message":"default severity error"}',
+    '{"version":1,"event":"diagnostic","file":"$target","line":1,"col":4,"col_end":8,"severity":"information","code":"I0001","message":"info note"}',
+    '{"version":1,"event":"diagnostic","file":"$target","line":1,"col":4,"col_end":8,"severity":"hint","code":"H0001","message":"hint note"}',
+    'EOF',
+    'exit 0',
+    '',
+  ].join('\n'));
+  chmodSync(fakeCompiler, 0o755);
+
+  const client = new Client({ env: { GRAIL_LSP_COMPILER: fakeCompiler, GRAIL_HOME: root } });
+  await client.initialize();
+  const warnUri = 'file:///virtual/warn_test.grl';
+  const warnPub = await client.open(warnUri, 1, GOOD);
+  equal(warnPub.params.diagnostics.length, 5, 'all 5 structured records are published on exit 0');
+  equal(warnPub.params.diagnostics.map(d => d.severity), [2, 1, 1, 3, 4], 'warning->2, error->1, omitted->1, info->3, hint->4');
+  equal(warnPub.params.diagnostics[0].code, 'W0001', 'warning preserves compiler code');
+  equal(warnPub.params.diagnostics[0].message, 'unused binding', 'warning preserves compiler message');
+
+  const foreignUri = 'file:///virtual/foreign_only.grl';
+  const foreignPub = await client.open(foreignUri, 1, GOOD);
+  equal(foreignPub.params.diagnostics, [], 'a warning in another file publishes [] rather than failing');
+  ok(!client.messages.some(m => m.method === 'window/showMessage'), 'no false environment failure popup');
+
+  equal(await client.stop(), 0, 'clean exit');
+  equal(client.stderr, '', 'no stderr noise');
+}
+
+// --- 14. documentSymbol (outline) and cross-file references ------------------------
+{
+  const symDir = join(work, 'sym-refs-proj');
+  const symSrc = join(symDir, 'src');
+  mkdirSync(symSrc, { recursive: true });
+  writeFileSync(join(symDir, 'grail.toml'), '[package]\nname = "symrefs"\nversion = "0.1.0"\n');
+
+  const MOD_LIB = [
+    'module shapes;',
+    '',
+    'const LIMIT: u64 = 100;',
+    'pub type Scalar = u64;',
+    'pub distinct Meters = u64;',
+    '',
+    'pub struct Rect {',
+    '    pub w: u64,',
+    '    pub h: u64',
+    '}',
+    '',
+    'pub enum Kind {',
+    '    Flat,',
+    '    Solid(u64)',
+    '}',
+    '',
+    'impl Rect {',
+    '    pub fn area(&self) -> u64 {',
+    '        return self.w * self.h;',
+    '    }',
+    '}',
+    '',
+    'pub fn scale(v: u64) -> u64 {',
+    '    mut factor := 2;',
+    '    {',
+    '        factor := 3;',
+    '        println(factor);',
+    '    }',
+    '    return v * factor;',
+    '}',
+    '',
+  ].join('\n');
+  const MOD_APP = [
+    'use shapes;',
+    '',
+    'fn main() {',
+    '    r := shapes::Rect { w: shapes::scale(3), h: 4 };',
+    '    println(r.w + r.area());',
+    '}',
+    '',
+  ].join('\n');
+
+  const libPath = join(symSrc, 'shapes.grl');
+  const appPath = join(symSrc, 'main.grl');
+  writeFileSync(libPath, MOD_LIB);
+  writeFileSync(appPath, MOD_APP);
+  const libUri = pathToFileURL(libPath).href;
+  const appUri = pathToFileURL(appPath).href;
+
+  const client = new Client();
+  await client.initialize();
+  await client.open(libUri, 1, MOD_LIB);
+
+  // documentSymbol lists every top-level declaration plus struct fields and enum variants as children.
+  const symReply = await client.request(nextId(), 'textDocument/documentSymbol', { textDocument: { uri: libUri } });
+  const syms = symReply.result;
+  equal(syms.map(s => s.name), ['LIMIT', 'Scalar', 'Meters', 'Rect', 'Kind', 'area', 'scale'],
+    'documentSymbol reports all declarations in source order');
+  const rectSym = syms.find(s => s.name === 'Rect');
+  equal(rectSym.kind, 23, 'struct has SymbolKind.Struct');
+  equal(rectSym.children.map(c => c.name), ['w', 'h'], 'struct children are its fields');
+  equal(rectSym.children[0].kind, 8, 'field has SymbolKind.Field');
+  const kindSym = syms.find(s => s.name === 'Kind');
+  equal(kindSym.kind, 10, 'enum has SymbolKind.Enum');
+  equal(kindSym.children.map(c => c.name), ['Flat', 'Solid'], 'enum children are its variants');
+  equal(kindSym.children[1].kind, 22, 'variant has SymbolKind.EnumMember');
+  const areaSym = syms.find(s => s.name === 'area');
+  equal(areaSym.kind, 6, 'method has SymbolKind.Method');
+  const scaleSym = syms.find(s => s.name === 'scale');
+  equal(scaleSym.kind, 12, 'fn has SymbolKind.Function');
+  const constSym = syms.find(s => s.name === 'LIMIT');
+  equal(constSym.kind, 14, 'const has SymbolKind.Constant');
+  equal(sliceRange(MOD_LIB, constSym.selectionRange), 'LIMIT', 'const selectionRange covers its name');
+  for (const s of syms) {
+    ok(s.range.start.line <= s.selectionRange.start.line && s.selectionRange.end.line <= s.range.end.line,
+      `range encloses selectionRange for ${s.name}`);
+  }
+
+  // references on `scale` in shapes.grl finds the declaration AND the call in unopened main.grl on disk!
+  const scaleRefsAll = await client.request(nextId(), 'textDocument/references', {
+    textDocument: { uri: libUri },
+    position: pointIn(MOD_LIB, 'scale(v: u64)', 1),
+    context: { includeDeclaration: true },
+  });
+  equal(scaleRefsAll.result.length, 2, 'references finds declaration in shapes.grl and use in unopened main.grl');
+  equal(scaleRefsAll.result.map(l => l.uri).sort(), [appUri, libUri].sort(), 'references span both files');
+
+  const scaleRefsUses = await client.request(nextId(), 'textDocument/references', {
+    textDocument: { uri: libUri },
+    position: pointIn(MOD_LIB, 'scale(v: u64)', 1),
+    context: { includeDeclaration: false },
+  });
+  equal(scaleRefsUses.result.length, 1, 'includeDeclaration: false excludes the declaration');
+  equal(scaleRefsUses.result[0].uri, appUri, 'only the call site in main.grl remains');
+  equal(scaleRefsUses.result[0].range, rangeIn(MOD_APP, 'scale(3)', 5), 'exact range of call site');
+
+  // references on field `w` finds declaration, `self.w`, `Rect { w: ... }` and `r.w` across files.
+  const fieldRefs = await client.request(nextId(), 'textDocument/references', {
+    textDocument: { uri: libUri },
+    position: pointIn(MOD_LIB, 'pub w: u64', 4),
+    context: { includeDeclaration: true },
+  });
+  equal(fieldRefs.result.length, 4, `field references across files: ${JSON.stringify(fieldRefs.result)}`);
+
+  // references on outer local `factor` excludes the shadowed inner `factor`.
+  const localRefs = await client.request(nextId(), 'textDocument/references', {
+    textDocument: { uri: libUri },
+    position: pointIn(MOD_LIB, 'factor := 2', 1),
+    context: { includeDeclaration: true },
+  });
+  equal(localRefs.result.length, 2, 'outer local references exclude shadowed inner binding');
+  equal(localRefs.result.map(l => l.range.start.line), [23, 28], 'outer declaration and return use only');
+
+  const localUsesOnly = await client.request(nextId(), 'textDocument/references', {
+    textDocument: { uri: libUri },
+    position: pointIn(MOD_LIB, 'factor := 2', 1),
+    context: { includeDeclaration: false },
+  });
+  equal(localUsesOnly.result.length, 1, 'local includeDeclaration: false excludes declaration');
+  equal(localUsesOnly.result[0].range.start.line, 28, 'only the return use');
+
+  // Keywords / unresolvable positions return [] for references, and bad params return -32602.
+  const kwRefs = await client.request(nextId(), 'textDocument/references', {
+    textDocument: { uri: libUri },
+    position: pointIn(MOD_LIB, 'pub fn scale', 4),
+    context: { includeDeclaration: true },
+  });
+  equal(kwRefs.result, [], 'references on a keyword answers []');
+  const badSym = await client.request(nextId(), 'textDocument/documentSymbol', {});
+  equal(badSym.error.code, -32602, 'documentSymbol without textDocument answers -32602');
+
+  equal(await client.stop(), 0, 'clean exit');
+  equal(client.stderr, '', 'no stderr noise');
 }
 
 console.log(`lsp: ${checks} checks passed`);

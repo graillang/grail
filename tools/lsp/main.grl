@@ -7,10 +7,11 @@ use analysis;
 //
 // Scope, stated plainly because `initialize` advertises exactly this and nothing else:
 //
-//   * full-text synchronisation (open/change/close) and pushed diagnostics;
-//   * `textDocument/definition` for declarations in the same document;
-//   * `textDocument/hover` for the type, signature and documentation at a position;
-//   * `textDocument/completion` for names in scope, fields, variants and parameters;
+//   * full-text synchronisation (open/change/close) and project-aware pushed diagnostics;
+//   * `textDocument/definition` across the current file, open documents, and project files on disk;
+//   * `textDocument/hover` and `textDocument/completion` across open and on-disk project modules;
+//   * `textDocument/documentSymbol` for declarations, fields and variants;
+//   * `textDocument/references` across open and on-disk project files;
 //   * `textDocument/rename` and `textDocument/prepareRename`, across the open documents.
 //
 // The last four are answered by `analysis.grl`, which reads the open buffers: the
@@ -62,6 +63,17 @@ fn has_suffix<a, b>(x: &a [u8], y: &b [u8]) -> bool {
     }
     return true;
 }
+fn has_prefix<a, b>(x: &a [u8], y: &b [u8]) -> bool {
+    if x.len() < y.len() {
+        return false;
+    }
+    for i in y.len() {
+        if x[i] != y[i] {
+            return false;
+        }
+    }
+    return true;
+}
 fn copy_bytes<a>(text: &a [u8]) -> u8[] {
     mut out := u8[];
     for i in text.len() {
@@ -87,6 +99,25 @@ fn hex_digit(value: u64) -> u64 {
         return 48 + value;
     }
     return 87 + value;
+}
+fn hex_upper(value: u64) -> u64 {
+    if value < 10 {
+        return 48 + value;
+    }
+    return 55 + value;
+}
+fn hex_value(c: u8) -> u64 {
+    v := c.u64();
+    if (47 < v) && (v < 58) {
+        return v - 48;
+    }
+    if (64 < v) && (v < 71) {
+        return v - 55;
+    }
+    if (96 < v) && (v < 103) {
+        return v - 87;
+    }
+    return no_index();
 }
 // A JSON string: quotes, backslashes and the escapes JSON requires.
 fn put_string<a, b>(out: &a mut u8[], text: &b [u8]) {
@@ -244,11 +275,13 @@ struct Diagnostic {
     line: u64,
     start: u64,
     end: u64,
+    severity: u64,
     message: u8[]
 }
 struct Server {
     pending: u8[],
     docs: Document[],
+    workspace_roots: u8[][],
     state: u64,
     serial: u64,
     reported: bool,
@@ -256,7 +289,7 @@ struct Server {
 }
 
 fn server_new() -> Server {
-    return Server { pending: u8[], docs: Document[], state: 0, serial: 0, reported: false, document_changes: false };
+    return Server { pending: u8[], docs: Document[], workspace_roots: u8[][], state: 0, serial: 0, reported: false, document_changes: false };
 }
 fn find_document<a>(docs: &a Document[], uri: &b [u8]) -> u64 {
     for i in docs.len() {
@@ -439,17 +472,514 @@ fn buffer_name(uri: &[u8]) -> u8[] {
     return name;
 }
 
+// ---------------------------------------------------------------------------
+// file:// URIs, paths, and project discovery
+// ---------------------------------------------------------------------------
+
+fn uri_unreserved(c: u8) -> bool {
+    v := c.u64();
+    if (64 < v) && (v < 91) {
+        return true;
+    }
+    if (96 < v) && (v < 123) {
+        return true;
+    }
+    if is_digit(v) {
+        return true;
+    }
+    return (v == 45) || (v == 46) || (v == 95) || (v == 126) || (v == 47);
+}
+// Decode a `file://` URI into an absolute POSIX path, handling `%XX` escapes and
+// `file://localhost/...`. Non-`file://` or relative URIs return an empty byte array.
+fn uri_to_path(uri: &[u8]) -> u8[] {
+    if !has_prefix(uri, "file://") {
+        return u8[];
+    }
+    mut i := 7;
+    if has_prefix(uri[7..uri.len()], "localhost/") {
+        i = 16;
+    }
+    if (uri.len() <= i) || (uri[i] != 47) {
+        return u8[];
+    }
+    mut out := u8[];
+    while i < uri.len() {
+        b := uri[i];
+        if (b == 63) || (b == 35) {
+            break;
+        }
+        if (b == 37) && (i + 2 < uri.len()) {
+            hi := hex_value(uri[i + 1]);
+            lo := hex_value(uri[i + 2]);
+            if (hi != no_index()) && (lo != no_index()) {
+                out.push(((hi * 16) + lo).u8());
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    return out;
+}
+fn path_to_uri(path: &[u8]) -> u8[] {
+    mut out := copy_bytes("file://");
+    for i in path.len() {
+        b := path[i];
+        if uri_unreserved(b) {
+            out.push(b);
+        } else {
+            out.push(37);
+            out.push(hex_upper(b.u64() / 16).u8());
+            out.push(hex_upper(b.u64() % 16).u8());
+        }
+    }
+    return out;
+}
+fn is_dir(path: &[u8]) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    parts := host::stat(path, 1);
+    return (2 <= parts.len()) && (parts[0] == 0) && (parts[1] == 2);
+}
+fn is_file(path: &[u8]) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    parts := host::stat(path, 1);
+    return (2 <= parts.len()) && (parts[0] == 0) && (parts[1] == 1);
+}
+fn file_size_ok(path: &[u8], limit: u64) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    parts := host::stat(path, 1);
+    return (3 <= parts.len()) && (parts[0] == 0) && (parts[1] == 1) && (parts[2] <= limit);
+}
+fn normalize_path(path: &[u8]) -> u8[] {
+    if path.len() == 0 {
+        return u8[];
+    }
+    abs := path[0] == 47;
+    mut parts := u8[][];
+    mut i := 0;
+    while i < path.len() {
+        while (i < path.len()) && (path[i] == 47) {
+            i += 1;
+        }
+        start := i;
+        while (i < path.len()) && (path[i] != 47) {
+            i += 1;
+        }
+        if start < i {
+            seg := path[start..i];
+            if eq(seg, ".") {
+                continue;
+            }
+            if eq(seg, "..") {
+                if 0 < parts.len() {
+                    if !eq(parts[parts.len() - 1], "..") {
+                        parts.truncate(parts.len() - 1);
+                        continue;
+                    }
+                }
+                if abs {
+                    continue;
+                }
+            }
+            parts.push(copy_bytes(seg));
+        }
+    }
+    mut out := u8[];
+    if abs {
+        out.push(47);
+    }
+    for k in parts.len() {
+        if 0 < k {
+            out.push(47);
+        }
+        put(&mut out, parts[k]);
+    }
+    if out.len() == 0 {
+        if abs {
+            out.push(47);
+        } else {
+            out.push(46);
+        }
+    }
+    return out;
+}
+fn path_dirname(path: &[u8]) -> u8[] {
+    mut end := path.len();
+    while (1 < end) && (path[end - 1] == 47) {
+        end -= 1;
+    }
+    mut cut := no_index();
+    for i in end {
+        if path[i] == 47 {
+            cut = i;
+        }
+    }
+    if cut == no_index() {
+        return u8[];
+    }
+    if cut == 0 {
+        return copy_bytes("/");
+    }
+    return copy_bytes(path[0..cut]);
+}
+fn path_basename(path: &[u8]) -> u8[] {
+    mut start := 0;
+    for i in path.len() {
+        if path[i] == 47 {
+            start = i + 1;
+        }
+    }
+    return copy_bytes(path[start..path.len()]);
+}
+fn dir_list_has(dirs: &u8[][], target: &[u8]) -> bool {
+    for i in dirs.len() {
+        if eq(dirs[i], target) {
+            return true;
+        }
+    }
+    return false;
+}
+fn push_unique_dir(dirs: &mut u8[][], dir: &[u8]) {
+    norm := normalize_path(dir);
+    if !is_dir(norm) {
+        return;
+    }
+    if dir_list_has(dirs, norm) {
+        return;
+    }
+    dirs.push(norm);
+}
+fn find_project_root(start_dir: &[u8]) -> u8[] {
+    mut cur := normalize_path(start_dir);
+    mut steps := 0;
+    while (0 < cur.len()) && (steps < 64) {
+        manifest := path_join(cur, "grail.toml");
+        if is_file(manifest) {
+            return cur;
+        }
+        parent := path_dirname(cur);
+        if (parent.len() == 0) || eq(parent, cur) {
+            break;
+        }
+        cur = parent;
+        steps += 1;
+    }
+    return u8[];
+}
+fn is_space(b: u8) -> bool {
+    return (b == 32) || (b == 9);
+}
+fn trim_ascii(text: &[u8]) -> u8[] {
+    mut lo := 0;
+    while (lo < text.len()) && is_space(text[lo]) {
+        lo += 1;
+    }
+    mut hi := text.len();
+    while (lo < hi) && is_space(text[hi - 1]) {
+        hi -= 1;
+    }
+    return copy_bytes(text[lo..hi]);
+}
+fn is_ident_byte(b: u8) -> bool {
+    v := b.u64();
+    return ((64 < v) && (v < 91)) || ((96 < v) && (v < 123)) || is_digit(v) || (v == 95) || (v == 45);
+}
+// Extract a `path = "..."` or `path = '...'` value from a single grail.toml dependency line.
+fn toml_line_path_value(line: &[u8]) -> u8[] {
+    mut i := 0;
+    mut in_quote := 0;
+    while i < line.len() {
+        b := line[i];
+        if in_quote != 0 {
+            if (in_quote == 34) && (b == 92) && (i + 1 < line.len()) {
+                i += 2;
+                continue;
+            }
+            if b.u64() == in_quote {
+                in_quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == 35 {
+            break;
+        }
+        if (b == 34) || (b == 39) {
+            in_quote = b.u64();
+            i += 1;
+            continue;
+        }
+        if (i + 4 <= line.len()) && eq(line[i..i + 4], "path") {
+            mut left_ok := true;
+            if 0 < i {
+                left_ok = !is_ident_byte(line[i - 1]);
+            }
+            mut j := i + 4;
+            mut right_ok := true;
+            if j < line.len() {
+                right_ok = !is_ident_byte(line[j]);
+            }
+            if left_ok && right_ok {
+                while (j < line.len()) && is_space(line[j]) {
+                    j += 1;
+                }
+                if (j < line.len()) && (line[j] == 61) {
+                    j += 1;
+                    while (j < line.len()) && is_space(line[j]) {
+                        j += 1;
+                    }
+                    if (j < line.len()) && ((line[j] == 34) || (line[j] == 39)) {
+                        q := line[j];
+                        j += 1;
+                        mut val := u8[];
+                        while j < line.len() {
+                            ch := line[j];
+                            if (q == 34) && (ch == 92) && (j + 1 < line.len()) {
+                                val.push(line[j + 1]);
+                                j += 2;
+                                continue;
+                            }
+                            if ch == q {
+                                return val;
+                            }
+                            val.push(ch);
+                            j += 1;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return u8[];
+}
+fn add_dep_root(project_root: &[u8], dep_rel: &[u8], out: &mut u8[][]) {
+    if dep_rel.len() == 0 {
+        return;
+    }
+    mut dep_dir := u8[];
+    if dep_rel[0] == 47 {
+        dep_dir = normalize_path(dep_rel);
+    } else {
+        dep_dir = normalize_path(path_join(project_root, dep_rel));
+    }
+    dep_src := path_join(dep_dir, "src");
+    if is_dir(dep_src) {
+        push_unique_dir(out, dep_src);
+    } else {
+        push_unique_dir(out, dep_dir);
+    }
+}
+fn extract_toml_path_deps(project_root: &[u8], out: &mut u8[][]) {
+    manifest := path_join(project_root, "grail.toml");
+    if !is_file(manifest) {
+        return;
+    }
+    data := host::read_file(manifest);
+    mut in_deps := false;
+    mut i := 0;
+    while i < data.len() {
+        start := i;
+        while (i < data.len()) && (data[i] != 10) {
+            i += 1;
+        }
+        mut end := i;
+        if i < data.len() {
+            i += 1;
+        }
+        if (start < end) && (data[end - 1] == 13) {
+            end -= 1;
+        }
+        trimmed := trim_ascii(data[start..end]);
+        if (trimmed.len() == 0) || (trimmed[0] == 35) {
+            continue;
+        }
+        if trimmed[0] == 91 {
+            // Strip any trailing `# comment` on the header line.
+            mut hdr_end := trimmed.len();
+            for k in trimmed.len() {
+                if trimmed[k] == 35 {
+                    hdr_end = k;
+                    break;
+                }
+            }
+            hdr := trim_ascii(trimmed[0..hdr_end]);
+            in_deps = eq(hdr, "[dependencies]") || eq(hdr, "[dev-dependencies]");
+            continue;
+        }
+        if in_deps {
+            dep_rel := toml_line_path_value(trimmed);
+            if 0 < dep_rel.len() {
+                add_dep_root(project_root, dep_rel, out);
+            }
+        }
+    }
+}
+fn extract_lock_path_deps(project_root: &[u8], out: &mut u8[][]) {
+    lock_path := path_join(project_root, "grail.lock");
+    if !is_file(lock_path) {
+        return;
+    }
+    data := host::read_file(lock_path);
+    match json::parse(data) {
+        value: json::Value => {
+            match value.get("packages") {
+                Some(pkgs) => {
+                    n := pkgs.len();
+                    for i in n {
+                        match pkgs.at(i) {
+                            Some(pkg) => {
+                                dep_rel := text_or(pkg, "path");
+                                if 0 < dep_rel.len() {
+                                    add_dep_root(project_root, dep_rel, out);
+                                }
+                            },
+                            None => {}
+                        }
+                    }
+                },
+                None => {}
+            }
+        },
+        error: json::Error => {}
+    }
+}
+fn add_src_subdirs(src_dir: &[u8], out: &mut u8[][]) {
+    if !is_dir(src_dir) {
+        return;
+    }
+    entries := host::list_dir(src_dir);
+    for i in entries.len() {
+        e := &entries[i];
+        if (e.len() < 2) || (e[0] == 46) {
+            continue;
+        }
+        if e[e.len() - 1] == 47 {
+            sub_name := e[0..e.len() - 1];
+            push_unique_dir(out, path_join(src_dir, sub_name));
+        }
+    }
+}
+fn path_within(path: &[u8], root: &[u8]) -> bool {
+    if eq(path, root) {
+        return true;
+    }
+    if !has_prefix(path, root) {
+        return false;
+    }
+    if has_suffix(root, "/") {
+        return true;
+    }
+    return (root.len() < path.len()) && (path[root.len()] == 47);
+}
+// Ordered, deduplicated module roots on disk for `uri`. Returns empty when `uri` is virtual
+// or does not live in an existing directory on disk (keeping single-file behavior).
+fn collect_module_roots(s: &Server, uri: &[u8]) -> u8[][] {
+    mut roots := u8[][];
+    doc_path := uri_to_path(uri);
+    if doc_path.len() == 0 {
+        return roots;
+    }
+    doc_dir := normalize_path(path_dirname(doc_path));
+    if !is_dir(doc_dir) {
+        return roots;
+    }
+    push_unique_dir(&mut roots, doc_dir);
+    proj := find_project_root(doc_dir);
+    if 0 < proj.len() {
+        proj_src := path_join(proj, "src");
+        push_unique_dir(&mut roots, proj_src);
+        add_src_subdirs(proj_src, &mut roots);
+        extract_toml_path_deps(proj, &mut roots);
+        extract_lock_path_deps(proj, &mut roots);
+    }
+    for w in s.workspace_roots.len() {
+        ws := &s.workspace_roots[w];
+        if path_within(doc_dir, ws) {
+            ws_src := path_join(ws, "src");
+            push_unique_dir(&mut roots, ws_src);
+            extract_toml_path_deps(ws, &mut roots);
+            extract_lock_path_deps(ws, &mut roots);
+        }
+    }
+    // Include `src/` directories of other open documents in the same workspace or project.
+    for i in s.docs.len() {
+        opath := uri_to_path(s.docs[i].uri);
+        if opath.len() == 0 {
+            continue;
+        }
+        odir := normalize_path(path_dirname(opath));
+        if !is_dir(odir) {
+            continue;
+        }
+        mut in_same_ws := s.workspace_roots.len() == 0;
+        for w in s.workspace_roots.len() {
+            if path_within(doc_dir, s.workspace_roots[w]) && path_within(odir, s.workspace_roots[w]) {
+                in_same_ws = true;
+            }
+        }
+        oproj := find_project_root(odir);
+        if (0 < proj.len()) && eq(oproj, proj) {
+            in_same_ws = true;
+        }
+        if in_same_ws {
+            if 0 < oproj.len() {
+                push_unique_dir(&mut roots, path_join(oproj, "src"));
+            }
+            if has_suffix(odir, "/src") {
+                push_unique_dir(&mut roots, odir);
+            }
+        }
+    }
+    return roots;
+}
+
+// ---------------------------------------------------------------------------
+// structured diagnostic records
+// ---------------------------------------------------------------------------
+
+struct ParseOutcome {
+    diagnostics: Diagnostic[],
+    seen: u64
+}
+fn parse_severity(value: &json::Value) -> u64 {
+    sev := text_or(value, "severity");
+    if eq(sev, "warning") {
+        return 2;
+    }
+    if eq(sev, "information") || eq(sev, "info") {
+        return 3;
+    }
+    if eq(sev, "hint") {
+        return 4;
+    }
+    return 1;
+}
 // One record of the compiler's structured diagnostics, mapped onto the buffer. The record names the
 // file it is about, so a diagnostic the compiler found somewhere else is not put on this buffer; its
 // `col` and `col_end` are 1-based byte positions, which become the UTF-16 offsets an LSP range wants.
-fn diagnostic_record(record: &[u8], name: &[u8], text: &[u8]) -> (Diagnostic)? {
+fn diagnostic_record(
+    record: &[u8],
+    name: &[u8],
+    scratch_path: &[u8],
+    text: &[u8],
+    seen: &mut u64
+) -> (Diagnostic)? {
     match json::parse(record) {
         value: json::Value => {
             if (int_or(&value, "version", 0) != 1) || !eq(text_or(&value, "event"), "diagnostic") {
                 return None;
             }
+            seen.* += 1;
             file := text_or(&value, "file");
-            if !eq(file, name) {
+            if !eq(file, name) && !eq(file, scratch_path) {
                 return None;
             }
             line := int_or(&value, "line", 0);
@@ -483,7 +1013,14 @@ fn diagnostic_record(record: &[u8], name: &[u8], text: &[u8]) -> (Diagnostic)? {
                 }
             }
             return Some(
-                Diagnostic { code: text_or(&value, "code"), line: number - 1, start: units_start, end: units_stop, message: message }
+                Diagnostic {
+                    code: text_or(&value, "code"),
+                    line: number - 1,
+                    start: units_start,
+                    end: units_stop,
+                    severity: parse_severity(&value),
+                    message: message
+                }
             );
         },
         error: json::Error => {
@@ -492,8 +1029,9 @@ fn diagnostic_record(record: &[u8], name: &[u8], text: &[u8]) -> (Diagnostic)? {
     }
 }
 // One record per line, in the order the compiler reported them.
-fn parse_records(records: &[u8], name: &[u8], text: &[u8]) -> Diagnostic[] {
+fn parse_records(records: &[u8], name: &[u8], scratch_path: &[u8], text: &[u8]) -> ParseOutcome {
     mut found := Diagnostic[];
+    mut seen := 0;
     mut i := 0;
     while i < records.len() {
         start := i;
@@ -509,7 +1047,7 @@ fn parse_records(records: &[u8], name: &[u8], text: &[u8]) -> Diagnostic[] {
         }
         record := records[start..end];
         if 0 < record.len() {
-            match diagnostic_record(record, name, text) {
+            match diagnostic_record(record, name, scratch_path, text, &mut seen) {
                 Some(diagnostic) => {
                     found.push(diagnostic);
                 },
@@ -517,14 +1055,55 @@ fn parse_records(records: &[u8], name: &[u8], text: &[u8]) -> Diagnostic[] {
             }
         }
     }
-    return found;
+    return ParseOutcome { diagnostics: found, seen: seen };
+}
+// A file that declares `module ...;` without a top-level `fn main` is a library module, so
+// `grail check` needs `--no-entry` rather than reporting a false "no `main`" error.
+fn is_library_source(text: &[u8]) -> bool {
+    src := analysis::source_new(text);
+    if src.module.len() == 0 {
+        return false;
+    }
+    for i in src.items.len() {
+        if (src.items[i].kind == 1) && eq(src.items[i].name, "main") {
+            return false;
+        }
+    }
+    return true;
+}
+fn is_grl_uri(uri: &[u8]) -> bool {
+    p := uri_to_path(uri);
+    if 0 < p.len() {
+        return has_suffix(p, ".grl");
+    }
+    return has_suffix(uri, ".grl");
+}
+fn stage_open_buffer(
+    dir: &[u8],
+    target_name: &[u8],
+    doc: &Document,
+    staged_names: &mut u8[][],
+    staged_paths: &mut u8[][]
+) {
+    if !is_grl_uri(doc.uri) {
+        return;
+    }
+    other_name := buffer_name(doc.uri);
+    if eq(other_name, target_name) || dir_list_has(staged_names, other_name) {
+        return;
+    }
+    other_path := path_join(dir, other_name);
+    if host::write_file(other_path, doc.text) == 0 {
+        staged_names.push(other_name);
+        staged_paths.push(other_path);
+    }
 }
 
 // Compile the buffer in a scratch directory and read the records back. `host::command` inherits
 // this process's stdio, and this process's stdout is the JSON-RPC channel, so the check runs under
 // `sh -c` with the child's own output redirected to a log inside its own working directory; the
 // diagnostics arrive in the records file instead. Nothing is written into the user's tree.
-fn run_check(uri: &[u8], text: &[u8], serial: u64) -> Check {
+fn run_check(s: &Server, index: u64, uri: &[u8], text: &[u8], serial: u64) -> Check {
     root := temp_root();
     // Unique per process (start time) and per check (serial), so two servers never share
     // a scratch directory.
@@ -540,34 +1119,80 @@ fn run_check(uri: &[u8], text: &[u8], serial: u64) -> Check {
         host::remove(dir, 1);
         return Check { diagnostics: Diagnostic[], status: 1, failed: true };
     }
+    roots := collect_module_roots(s, uri);
+    mut staged_names := u8[][];
+    mut staged_paths := u8[][];
+    if 0 < roots.len() {
+        doc_dir := &roots[0];
+        // Stage dirty open `.grl` buffers from the same directory first, then any other open `.grl`
+        // buffers, so unsaved edits shadow on-disk files via `--module-root <scratch_dir>`.
+        for j in s.docs.len() {
+            if j == index {
+                continue;
+            }
+            opath := uri_to_path(s.docs[j].uri);
+            if 0 < opath.len() {
+                if eq(normalize_path(path_dirname(opath)), doc_dir) {
+                    stage_open_buffer(dir, name, &s.docs[j], &mut staged_names, &mut staged_paths);
+                }
+            }
+        }
+        for j in s.docs.len() {
+            if j == index {
+                continue;
+            }
+            stage_open_buffer(dir, name, &s.docs[j], &mut staged_names, &mut staged_paths);
+        }
+    }
     exe := compiler_path();
     mut command := u8[][];
     command.push(copy_bytes("sh"));
     command.push(copy_bytes("-c"));
-    command.push(copy_bytes("cd \"$1\" || exit 125; exec \"$2\" check --diagnostics-json \"$5\" \"$3\" >\"$4\" 2>&1"));
+    command.push(
+        copy_bytes(
+            "d=\"$1\"; c=\"$2\"; f=\"$3\"; o=\"$4\"; r=\"$5\"; shift 5; cd \"$d\" || exit 125; exec \"$c\" check --diagnostics-json \"$r\" \"$@\" \"$f\" >\"$o\" 2>&1"
+        )
+    );
     command.push(copy_bytes("grail-lsp"));
     command.push(copy_bytes(dir));
     command.push(exe);
     command.push(copy_bytes(name));
     command.push(copy_bytes(out_path));
     command.push(copy_bytes(records_path));
+    if is_library_source(text) {
+        command.push(copy_bytes("--no-entry"));
+    }
+    if 0 < roots.len() {
+        command.push(copy_bytes("--module-root"));
+        command.push(copy_bytes(dir));
+        for r in roots.len() {
+            command.push(copy_bytes("--module-root"));
+            command.push(copy_bytes(roots[r]));
+        }
+    }
     status := host::command(command);
     available := host::exists(records_path) != 0;
     mut records := u8[];
     if available {
         records = host::read_file(records_path);
     }
-    diagnostics := parse_records(records, name, text);
+    parsed := parse_records(records, name, path, text);
     target_dir := path_join(dir, "target");
+    for k in staged_paths.len() {
+        host::remove(staged_paths[k], 0);
+    }
     host::remove(records_path, 0);
     host::remove(out_path, 0);
     host::remove(target_dir, 1);
     host::remove(path, 0);
     host::remove(dir, 1);
-    problems := diagnostics.len();
-    return Check { diagnostics: diagnostics, status: status, // A non-zero status with no diagnostic line is the compiler failing, not the
-    // buffer being wrong: that is reported, never turned into an empty diagnostic list.
-    failed: !available || (((status != 0) || (records.len() != 0)) && (problems == 0)) };
+    return Check {
+        diagnostics: parsed.diagnostics,
+        status: status,
+        // A non-zero status or unparseable output with zero structured diagnostic records is the
+        // compiler failing, not the buffer being wrong: report that instead of clearing diagnostics.
+        failed: !available || (((status != 0) || (records.len() != 0)) && (parsed.seen == 0))
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -626,10 +1251,9 @@ fn publish(uri: &[u8], version: i64, versioned: bool, diagnostics: Diagnostic[])
         put_num(&mut body, d.line);
         put(&mut body, ",\"character\":");
         put_num(&mut body, d.end);
-        put(
-            &mut body,
-            "}},\"severity\":1,\"source\":\"grail\",\"code\":"
-        );
+        put(&mut body, "}},\"severity\":");
+        put_num(&mut body, d.severity);
+        put(&mut body, ",\"source\":\"grail\",\"code\":");
         put_string(&mut body, d.code);
         put(&mut body, ",\"message\":");
         put_string(&mut body, d.message);
@@ -751,12 +1375,65 @@ fn check_document(s: &mut Server, index: u64) {
     }
     snapshot := snapshot_at(&s.docs, index);
     s.serial += 1;
-    outcome := run_check(snapshot.uri, snapshot.text, s.serial);
+    serial := s.serial;
+    outcome := run_check(s, index, snapshot.uri, snapshot.text, serial);
     if outcome.failed {
         report_environment(s, outcome.status);
         return;
     }
     publish(snapshot.uri, snapshot.version, snapshot.versioned, outcome.diagnostics);
+}
+// When an on-disk module buffer changes (or opens/closes), re-check any other open document in the
+// same directory, project, or dependency graph that has `use` imports so diagnostics update live.
+fn recheck_dependents(s: &mut Server, changed_uri: &[u8], changed_text: &[u8], skip_index: u64) {
+    changed_path := uri_to_path(changed_uri);
+    if changed_path.len() == 0 {
+        return;
+    }
+    changed_dir := normalize_path(path_dirname(changed_path));
+    if !is_dir(changed_dir) {
+        return;
+    }
+    // Skip when the changed buffer is an unnamed script (no `module ...;`) named `main.grl`.
+    changed_src := analysis::source_new(changed_text);
+    base := path_basename(changed_path);
+    if (changed_src.module.len() == 0) && eq(base, "main.grl") {
+        return;
+    }
+    changed_proj := find_project_root(changed_dir);
+    mut targets := u64[];
+    for j in s.docs.len() {
+        if j == skip_index {
+            continue;
+        }
+        opath := uri_to_path(s.docs[j].uri);
+        if opath.len() == 0 {
+            continue;
+        }
+        odir := normalize_path(path_dirname(opath));
+        if !is_dir(odir) {
+            continue;
+        }
+        osrc := analysis::source_new(s.docs[j].text);
+        if osrc.imports.len() == 0 {
+            continue;
+        }
+        mut related := eq(odir, changed_dir);
+        if !related && (0 < changed_proj.len()) {
+            related = eq(find_project_root(odir), changed_proj);
+        }
+        if !related {
+            ouri := s.docs[j].uri.copy();
+            oroots := collect_module_roots(s, ouri);
+            related = dir_list_has(&oroots, changed_dir);
+        }
+        if related {
+            targets.push(j);
+        }
+    }
+    for k in targets.len() {
+        check_document(s, targets[k]);
+    }
 }
 
 fn store_document(s: &mut Server, uri: u8[], text: u8[], version: i64, versioned: bool) -> u64 {
@@ -780,8 +1457,11 @@ fn open_document(s: &mut Server, document: &json::Value) {
     text := text_or(document, "text");
     version := int_or(document, "version", 0);
     versioned := has_member(document, "version");
+    uri_copy := uri.copy();
+    text_copy := text.copy();
     index := store_document(s, uri, text, version, versioned);
     check_document(s, index);
+    recheck_dependents(s, uri_copy, text_copy, index);
 }
 fn handle_open(s: &mut Server, msg: &json::Value) {
     match msg.get("params") {
@@ -842,10 +1522,12 @@ fn handle_change(s: &mut Server, msg: &json::Value) {
                             if versioned && d.versioned && (version <= d.version) {
                                 return;
                             }
+                            text_copy := text.copy();
                             d.text = text;
                             d.version = version;
                             d.versioned = versioned;
                             check_document(s, index);
+                            recheck_dependents(s, uri, text_copy, index);
                         },
                         None => {
                             return;
@@ -889,8 +1571,10 @@ fn handle_close(s: &mut Server, msg: &json::Value) {
                             );
                         }
                     }
+                    closed_text := s.docs[index].text.copy();
                     s.docs = kept;
                     publish(uri, 0, false, Diagnostic[]);
+                    recheck_dependents(s, uri, closed_text, no_index());
                 },
                 None => {
                     return;
@@ -930,6 +1614,75 @@ fn world_of(sources: &analysis::Source[], skip: u64) -> analysis::Item[] {
         }
     }
     return items;
+}
+struct WorkspaceDoc {
+    uri: u8[],
+    text: u8[],
+    norm_path: u8[]
+}
+fn workspace_has_path(docs: &WorkspaceDoc[], path: &[u8]) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    for i in docs.len() {
+        if eq(docs[i].norm_path, path) {
+            return true;
+        }
+    }
+    return false;
+}
+// Open documents (at indices 0..s.docs.len(), preserving `request.index`) followed by unopened
+// sibling and project `.grl` files read on demand from the document's module roots.
+fn workspace_docs_of(s: &Server, index: u64) -> WorkspaceDoc[] {
+    mut docs := WorkspaceDoc[];
+    for i in s.docs.len() {
+        d := &s.docs[i];
+        p := uri_to_path(d.uri);
+        mut norm := u8[];
+        if 0 < p.len() {
+            norm = normalize_path(p);
+        }
+        docs.push(WorkspaceDoc { uri: d.uri.copy(), text: d.text.copy(), norm_path: norm });
+    }
+    if s.docs.len() <= index {
+        return docs;
+    }
+    roots := collect_module_roots(s, s.docs[index].uri);
+    mut loaded := 0;
+    for r in roots.len() {
+        if 128 <= loaded {
+            break;
+        }
+        dir := &roots[r];
+        entries := host::list_dir(dir);
+        for e in entries.len() {
+            if 128 <= loaded {
+                break;
+            }
+            entry := &entries[e];
+            if (entry.len() < 5) || !has_suffix(entry, ".grl") {
+                continue;
+            }
+            full := normalize_path(path_join(dir, entry));
+            if workspace_has_path(&docs, full) {
+                continue;
+            }
+            if !file_size_ok(full, 1048576) {
+                continue;
+            }
+            content := host::read_file(full);
+            docs.push(WorkspaceDoc { uri: path_to_uri(full), text: content, norm_path: full });
+            loaded += 1;
+        }
+    }
+    return docs;
+}
+fn sources_from_workspace(docs: &WorkspaceDoc[]) -> analysis::Source[] {
+    mut sources := analysis::Source[];
+    for i in docs.len() {
+        sources.push(analysis::source_new(docs[i].text));
+    }
+    return sources;
 }
 // The byte offset where document line `line` (0-based) starts, or no_index() past the end.
 fn line_start(text: &[u8], line: u64) -> u64 {
@@ -1079,26 +1832,155 @@ fn prepare(s: &mut Server, msg: &json::Value, method: &[u8]) -> (Request)? {
 
 // --- definition -------------------------------------------------------------
 
+struct LocationHit {
+    found: bool,
+    doc: u64,
+    lo: u64,
+    hi: u64
+}
+fn no_hit() -> LocationHit {
+    return LocationHit { found: false, doc: no_index(), lo: 0, hi: 0 };
+}
+fn doc_stem(doc: &WorkspaceDoc) -> u8[] {
+    mut base := u8[];
+    if 0 < doc.norm_path.len() {
+        base = path_basename(doc.norm_path);
+    } else {
+        base = path_basename(doc.uri);
+    }
+    if (4 < base.len()) && has_suffix(base, ".grl") {
+        return copy_bytes(base[0..base.len() - 4]);
+    }
+    return base;
+}
+fn resolve_def_location(
+    docs: &WorkspaceDoc[],
+    sources: &analysis::Source[],
+    request_index: u64,
+    target: &analysis::DefTarget
+) -> LocationHit {
+    if target.kind == analysis::D_NONE {
+        return no_hit();
+    }
+    if target.local {
+        src := &sources[request_index];
+        if target.token < src.tokens.len() {
+            return LocationHit {
+                found: true,
+                doc: request_index,
+                lo: src.tokens[target.token].start,
+                hi: src.tokens[target.token].end
+            };
+        }
+        return no_hit();
+    }
+    for i in sources.len() {
+        src := &sources[i];
+        mut mod_match := eq(src.module, target.module);
+        if !mod_match && (target.kind == analysis::D_MODULE) && (src.module.len() == 0) {
+            mod_match = eq(doc_stem(&docs[i]), target.module);
+        }
+        if !mod_match {
+            continue;
+        }
+        if target.kind == analysis::D_ITEM {
+            for k in src.items.len() {
+                item := &src.items[k];
+                if eq(item.name, target.name) && (item.token < src.tokens.len()) {
+                    return LocationHit {
+                        found: true,
+                        doc: i,
+                        lo: src.tokens[item.token].start,
+                        hi: src.tokens[item.token].end
+                    };
+                }
+            }
+        } else if target.kind == analysis::D_FIELD {
+            for k in src.items.len() {
+                item := &src.items[k];
+                if (item.kind == 2) && eq(item.name, target.owner) {
+                    for f in item.fields.len() {
+                        fld := &item.fields[f];
+                        if eq(fld.name, target.name) && (fld.token < src.tokens.len()) {
+                            return LocationHit {
+                                found: true,
+                                doc: i,
+                                lo: src.tokens[fld.token].start,
+                                hi: src.tokens[fld.token].end
+                            };
+                        }
+                    }
+                }
+            }
+        } else if target.kind == analysis::D_VARIANT {
+            for k in src.items.len() {
+                item := &src.items[k];
+                if (item.kind == 3) && eq(item.name, target.owner) {
+                    for v in item.variants.len() {
+                        vr := &item.variants[v];
+                        if eq(vr.name, target.name) && (vr.token < src.tokens.len()) {
+                            return LocationHit {
+                                found: true,
+                                doc: i,
+                                lo: src.tokens[vr.token].start,
+                                hi: src.tokens[vr.token].end
+                            };
+                        }
+                    }
+                }
+            }
+        } else if target.kind == analysis::D_METHOD {
+            for k in src.items.len() {
+                item := &src.items[k];
+                if (item.kind == 6) && eq(item.name, target.name) && eq(item.receiver, target.owner)
+                    && (item.token < src.tokens.len()) {
+                    return LocationHit {
+                        found: true,
+                        doc: i,
+                        lo: src.tokens[item.token].start,
+                        hi: src.tokens[item.token].end
+                    };
+                }
+            }
+        } else if target.kind == analysis::D_MODULE {
+            mut tok := analysis::module_name_token(src);
+            if (tok == no_index()) && (0 < src.tokens.len()) {
+                tok = 0;
+            }
+            if tok < src.tokens.len() {
+                return LocationHit {
+                    found: true,
+                    doc: i,
+                    lo: src.tokens[tok].start,
+                    hi: src.tokens[tok].end
+                };
+            }
+            return LocationHit { found: true, doc: i, lo: 0, hi: 0 };
+        }
+    }
+    return no_hit();
+}
+
 fn handle_definition(s: &mut Server, msg: &json::Value) {
     match prepare(s, msg, "textDocument/definition") {
         Some(request) => {
             match id_bytes(msg) {
                 Some(id) => {
-                    sources := sources_of(s);
-                    target := analysis::definition(&sources[request.index], request.offset);
-                    if target == no_index() {
+                    docs := workspace_docs_of(s, request.index);
+                    sources := sources_from_workspace(&docs);
+                    others := world_of(&sources, request.index);
+                    target := analysis::definition_target(&sources[request.index], &others, request.offset);
+                    hit := resolve_def_location(&docs, &sources, request.index, &target);
+                    if !hit.found {
                         send_result(id, "null");
                         return;
                     }
-                    src := &sources[request.index];
-                    lo := src.tokens[target].start;
-                    hi := src.tokens[target].end;
-                    d := &s.docs[request.index];
+                    d := &docs[hit.doc];
                     mut result := u8[];
                     put(&mut result, "{\"uri\":");
                     put_string(&mut result, d.uri);
                     put(&mut result, ",\"range\":");
-                    put_range(&mut result, d.text, lo, hi);
+                    put_range(&mut result, d.text, hit.lo, hit.hi);
                     put(&mut result, "}");
                     send_result(id, result);
                 },
@@ -1118,14 +2000,15 @@ fn handle_hover(s: &mut Server, msg: &json::Value) {
         Some(request) => {
             match id_bytes(msg) {
                 Some(id) => {
-                    sources := sources_of(s);
+                    docs := workspace_docs_of(s, request.index);
+                    sources := sources_from_workspace(&docs);
                     others := world_of(&sources, request.index);
                     hit := analysis::hover(&sources[request.index], &others, request.offset);
                     if hit.text.len() == 0 {
                         send_result(id, "null");
                         return;
                     }
-                    d := &s.docs[request.index];
+                    d := &docs[request.index];
                     mut result := u8[];
                     put(&mut result, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
                     put_string(&mut result, hit.text);
@@ -1150,7 +2033,8 @@ fn handle_completion(s: &mut Server, msg: &json::Value) {
         Some(request) => {
             match id_bytes(msg) {
                 Some(id) => {
-                    sources := sources_of(s);
+                    docs := workspace_docs_of(s, request.index);
+                    sources := sources_from_workspace(&docs);
                     others := world_of(&sources, request.index);
                     items := analysis::completions(&sources[request.index], &others, request.offset);
                     mut result := u8[];
@@ -1172,6 +2056,274 @@ fn handle_completion(s: &mut Server, msg: &json::Value) {
                         put(&mut result, "}");
                     }
                     put(&mut result, "]}");
+                    send_result(id, result);
+                },
+                None => {
+                    return;
+                }
+            }
+        },
+        None => {}
+    }
+}
+
+// --- documentSymbol ---------------------------------------------------------
+
+fn prepare_document(s: &mut Server, msg: &json::Value, method: &[u8]) -> u64 {
+    match msg.get("params") {
+        Some(params) => {
+            match params.get("textDocument") {
+                Some(document) => {
+                    uri := text_or(document, "uri");
+                    if uri.len() == 0 {
+                        invalid(msg, method, "needs a textDocument with a uri");
+                        return no_index();
+                    }
+                    index := find_document(&s.docs, uri);
+                    if index == no_index() {
+                        match id_bytes(msg) {
+                            Some(id) => {
+                                send_result(id, "[]");
+                            },
+                            None => {}
+                        }
+                        return no_index();
+                    }
+                    return index;
+                },
+                None => {
+                    invalid(msg, method, "needs a textDocument");
+                    return no_index();
+                }
+            }
+        },
+        None => {
+            invalid(msg, method, "needs params");
+            return no_index();
+        }
+    }
+}
+fn handle_document_symbol(s: &mut Server, msg: &json::Value) {
+    index := prepare_document(s, msg, "textDocument/documentSymbol");
+    if index == no_index() {
+        return;
+    }
+    match id_bytes(msg) {
+        Some(id) => {
+            d := &s.docs[index];
+            src := analysis::source_new(d.text);
+            syms := analysis::document_symbols(&src);
+            mut result := u8[];
+            result.push(91);
+            for i in syms.len() {
+                sym := &syms[i];
+                if 0 < i {
+                    result.push(44);
+                }
+                put(&mut result, "{\"name\":");
+                put_string(&mut result, sym.name);
+                if 0 < sym.detail.len() {
+                    put(&mut result, ",\"detail\":");
+                    put_string(&mut result, sym.detail);
+                }
+                put(&mut result, ",\"kind\":");
+                put_num(&mut result, sym.kind);
+                put(&mut result, ",\"range\":");
+                put_range(&mut result, d.text, sym.start_lo, sym.start_hi);
+                put(&mut result, ",\"selectionRange\":");
+                put_range(&mut result, d.text, sym.sel_lo, sym.sel_hi);
+                if 0 < sym.children.len() {
+                    put(&mut result, ",\"children\":[");
+                    for c in sym.children.len() {
+                        ch := &sym.children[c];
+                        if 0 < c {
+                            result.push(44);
+                        }
+                        put(&mut result, "{\"name\":");
+                        put_string(&mut result, ch.name);
+                        if 0 < ch.detail.len() {
+                            put(&mut result, ",\"detail\":");
+                            put_string(&mut result, ch.detail);
+                        }
+                        put(&mut result, ",\"kind\":");
+                        put_num(&mut result, ch.kind);
+                        put(&mut result, ",\"range\":");
+                        put_range(&mut result, d.text, ch.start_lo, ch.start_hi);
+                        put(&mut result, ",\"selectionRange\":");
+                        put_range(&mut result, d.text, ch.sel_lo, ch.sel_hi);
+                        put(&mut result, "}");
+                    }
+                    result.push(93);
+                }
+                put(&mut result, "}");
+            }
+            result.push(93);
+            send_result(id, result);
+        },
+        None => {
+            return;
+        }
+    }
+}
+
+// --- references -------------------------------------------------------------
+
+fn include_declaration_param(msg: &json::Value) -> bool {
+    match msg.get("params") {
+        Some(params) => {
+            match params.get("context") {
+                Some(ctx) => {
+                    match ctx.get("includeDeclaration") {
+                        Some(flag) => {
+                            match flag.as_bool() {
+                                Some(val) => {
+                                    return val;
+                                },
+                                None => {
+                                    return true;
+                                }
+                            }
+                        },
+                        None => {
+                            return true;
+                        }
+                    }
+                },
+                None => {
+                    return true;
+                }
+            }
+        },
+        None => {
+            return true;
+        }
+    }
+}
+fn field_decl_token(src: &analysis::Source, record: &[u8], name: &[u8]) -> u64 {
+    for k in src.items.len() {
+        item := &src.items[k];
+        if (item.kind == 2) && eq(item.name, record) {
+            for f in item.fields.len() {
+                if eq(item.fields[f].name, name) {
+                    return item.fields[f].token;
+                }
+            }
+        }
+    }
+    return no_index();
+}
+fn append_ref_locations(
+    out: &mut u8[],
+    count: &mut u64,
+    doc: &WorkspaceDoc,
+    src: &analysis::Source,
+    spans: &analysis::Span[],
+    skip_decl: bool,
+    decl_tok: u64
+) {
+    mut decl_lo := no_index();
+    mut decl_hi := no_index();
+    if skip_decl && (decl_tok < src.tokens.len()) {
+        decl_lo = src.tokens[decl_tok].start;
+        decl_hi = src.tokens[decl_tok].end;
+    }
+    for k in spans.len() {
+        sp := &spans[k];
+        if skip_decl && (sp.lo == decl_lo) && (sp.hi == decl_hi) {
+            continue;
+        }
+        if 0 < count.* {
+            out.push(44);
+        }
+        put(out, "{\"uri\":");
+        put_string(out, doc.uri);
+        put(out, ",\"range\":");
+        put_range(out, doc.text, sp.lo, sp.hi);
+        put(out, "}");
+        count.* += 1;
+    }
+}
+fn handle_references(s: &mut Server, msg: &json::Value) {
+    match prepare(s, msg, "textDocument/references") {
+        Some(request) => {
+            match id_bytes(msg) {
+                Some(id) => {
+                    include_decl := include_declaration_param(msg);
+                    docs := workspace_docs_of(s, request.index);
+                    sources := sources_from_workspace(&docs);
+                    others := world_of(&sources, request.index);
+                    target := analysis::references_target(&sources[request.index], &others, request.offset);
+                    if target.kind == 0 {
+                        send_result(id, "[]");
+                        return;
+                    }
+                    mut result := u8[];
+                    result.push(91);
+                    mut count := 0;
+                    if target.kind == analysis::R_LOCAL {
+                        spans := analysis::local_spans(&sources[request.index], target.decl);
+                        append_ref_locations(
+                            &mut result,
+                            &mut count,
+                            &docs[request.index],
+                            &sources[request.index],
+                            &spans,
+                            !include_decl,
+                            target.decl
+                        );
+                    } else if target.kind == analysis::R_ITEM {
+                        mut home := no_index();
+                        if target.decl != no_index() {
+                            home = request.index;
+                        } else {
+                            home = defining_document(&sources, &target);
+                        }
+                        if home != no_index() {
+                            decl_tok := item_token(&sources[home], target.name);
+                            for i in docs.len() {
+                                if (target.module.len() == 0) && (i != home) {
+                                    continue;
+                                }
+                                defining := i == home;
+                                mut dtok := no_index();
+                                if defining {
+                                    dtok = decl_tok;
+                                }
+                                spans := analysis::item_spans(&sources[i], target.module, target.name, dtok, defining);
+                                append_ref_locations(
+                                    &mut result,
+                                    &mut count,
+                                    &docs[i],
+                                    &sources[i],
+                                    &spans,
+                                    !include_decl && defining,
+                                    decl_tok
+                                );
+                            }
+                        }
+                    } else if target.kind == analysis::R_FIELD {
+                        for i in docs.len() {
+                            if (target.module.len() == 0) && (i != request.index) {
+                                continue;
+                            }
+                            others_i := world_of(&sources, i);
+                            spans := analysis::field_spans(&sources[i], &others_i, target.module, target.record, target.name);
+                            mut dtok := no_index();
+                            if eq(sources[i].module, target.module) {
+                                dtok = field_decl_token(&sources[i], target.record, target.name);
+                            }
+                            append_ref_locations(
+                                &mut result,
+                                &mut count,
+                                &docs[i],
+                                &sources[i],
+                                &spans,
+                                !include_decl && (dtok != no_index()),
+                                dtok
+                            );
+                        }
+                    }
+                    result.push(93);
                     send_result(id, result);
                 },
                 None => {
@@ -1447,7 +2599,7 @@ fn initialize_result() -> u8[] {
     mut out := u8[];
     put(
         &mut out,
-        "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"definitionProvider\":true,\"hoverProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":false},\"renameProvider\":{\"prepareProvider\":true}},\"serverInfo\":{\"name\":\"grail-lsp\",\"version\":\""
+        "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"definitionProvider\":true,\"hoverProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":false},\"documentSymbolProvider\":true,\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true}},\"serverInfo\":{\"name\":\"grail-lsp\",\"version\":\""
     );
     put(&mut out, SERVER_VERSION);
     put(&mut out, "\"}}");
@@ -1482,6 +2634,42 @@ fn supports_versions(msg: &json::Value) -> bool {
         }
     }
 }
+fn collect_initialize_roots(s: &mut Server, msg: &json::Value) {
+    match msg.get("params") {
+        Some(params) => {
+            match params.get("workspaceFolders") {
+                Some(folders) => {
+                    n := folders.len();
+                    for i in n {
+                        match folders.at(i) {
+                            Some(folder) => {
+                                u := text_or(folder, "uri");
+                                p := uri_to_path(u);
+                                if 0 < p.len() {
+                                    push_unique_dir(&mut s.workspace_roots, p);
+                                }
+                            },
+                            None => {}
+                        }
+                    }
+                },
+                None => {}
+            }
+            root_uri := text_or(params, "rootUri");
+            if 0 < root_uri.len() {
+                p := uri_to_path(root_uri);
+                if 0 < p.len() {
+                    push_unique_dir(&mut s.workspace_roots, p);
+                }
+            }
+            root_path := text_or(params, "rootPath");
+            if 0 < root_path.len() {
+                push_unique_dir(&mut s.workspace_roots, root_path);
+            }
+        },
+        None => {}
+    }
+}
 fn handle_initialize(s: &mut Server, msg: &json::Value) {
     match id_bytes(msg) {
         Some(id) => {
@@ -1491,6 +2679,7 @@ fn handle_initialize(s: &mut Server, msg: &json::Value) {
             }
             s.state = 1;
             s.document_changes = supports_versions(msg);
+            collect_initialize_roots(s, msg);
             result := initialize_result();
             send_result(id, result);
         },
@@ -1565,6 +2754,14 @@ fn route_named<a>(s: &mut Server, msg: &json::Value, name: &a string) {
     }
     if name == "textDocument/completion" {
         handle_completion(s, msg);
+        return;
+    }
+    if name == "textDocument/documentSymbol" {
+        handle_document_symbol(s, msg);
+        return;
+    }
+    if name == "textDocument/references" {
+        handle_references(s, msg);
         return;
     }
     if name == "textDocument/prepareRename" {

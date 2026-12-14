@@ -127,6 +127,17 @@ decision.
   - Added `lib/rand.grl` exposing the OS CSPRNG (`rand::bytes`, `rand::fill`, `rand::u64`, `rand::u64_below`, `rand::i64_range`, `rand::bool`, `rand::f64`, backed by `host::random_bytes` with chunking for macOS `getentropy(3)` and Windows `RtlGenRandom`) alongside a fast deterministic `@no_alloc` Xoshiro256** `rand::Rng` (`from_seed`, `from_os`, `next_u64`, `u64_below`, `i64_range`, `bool`, `f64`, `fill`, `bytes`, `shuffle`).
   - Modernized `lib/errs.grl` text APIs (`Error::message`, `Message::new`, `report`, `traced`, `from_os`, `Report::context`, `frame`, `cause`, `trace`, `show`) from `u8[]`/`&[u8]` to `string`/`&str`.
   - Added `process::Command` builder (`new`, `arg`, `args`, `env`, `env_remove`, `env_clear`, `capture_limit`, `spawn`, `output`, `status`) and `Output::{stdout_text, stderr_text}` in `lib/process.grl`.
+- **Project-aware Grail language server (`grail-lsp`):** `tools/lsp/main.grl` now decodes
+  `file://` URIs (including `%XX` escapes) and passes `--module-root` to `grail check` for
+  staged dirty open sibling buffers, the document's directory, `<project_root>/src` (walking
+  up to `grail.toml`), local `path = ...` dependencies from `grail.toml`/`grail.lock`, and
+  open workspace `src/` directories, without ever writing into the source tree; library
+  modules check with `--no-entry`, editing or closing an open sibling module re-checks open
+  dependents live, and JSON diagnostics map `"severity"` (`"warning"` → LSP severity `2`).
+  `textDocument/definition`, `hover`, `completion`, and the newly implemented
+  `textDocument/references` discover sibling and project `.grl` files on disk on demand, and
+  `textDocument/documentSymbol` provides a hierarchical outline of declarations, fields, and
+  variants. [docs/tooling/lsp.md](docs/tooling/lsp.md)
 
 - **Checking interpreter: the whole corpus.** `grail run --check` now runs SIMD vector operations (as the scalar lanes that define them) and reports what a checked run deliberately leaves to the host - a foreign function, the file system, a child process, the network, or more instructions than the budget - as `outside the checked subset: KIND (detail)`. `bun tools/test-check.mjs` fails on anything else, so every runnable corpus case is either checked (1239 of 1283) or outside the subset for a documented reason (docs/testing.md, "The checked subset"); long cases run with a larger budget and CI runs three shards.
 

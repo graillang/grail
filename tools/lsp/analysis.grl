@@ -1212,7 +1212,8 @@ fn scan_items<a>(text: &a [u8], tokens: &Token[], impls: &Impl[], module: &[u8])
                                 if tokens[i + 1].kind == 1 {
                                     mut item := empty_item();
                                     item.kind = K_CONST;
-                                    item.token = i;
+                                    item.start = i;
+                                    item.token = i + 1;
                                     item.depth = depth;
                                     item.module = copy_bytes(module);
                                     item.name = render(text, tokens, i + 1, i + 2);
@@ -1931,12 +1932,16 @@ fn method_of(s: &Source, others: &Item[], ty: &[u8], name: &[u8], budget: u64) -
         }
         i += 1;
     }
+    q := split_qualified(recv);
     i = 0;
     while i < others.len() {
         if others[i].kind == K_METHOD {
             if eq(others[i].name, name) {
                 impl_name := outer_name(others[i].receiver);
                 if eq(impl_name, recv) {
+                    return item_copy(&others[i]);
+                }
+                if (0 < q.module.len()) && eq(others[i].module, q.module) && eq(impl_name, q.name) {
                     return item_copy(&others[i]);
                 }
             }
@@ -2471,6 +2476,13 @@ fn ty_of(s: &Source, others: &Item[], lo: u64, hi: u64, budget: u64) -> u8[] {
                 if found.kind == K_RECORD {
                     return name;
                 }
+            }
+        }
+        if (brace == lo + 3) && (s.tokens[lo].kind == 1) && (s.tokens[lo + 1].kind == 260) && (s.tokens[lo + 2].kind == 1) {
+            name := render(text, tokens, lo, lo + 3);
+            found := resolve_item(s, others, name, 1, 4);
+            if found.kind == K_RECORD {
+                return name;
             }
         }
         return u8[];
@@ -3672,43 +3684,475 @@ pub fn completions(s: &Source, others: &Item[], offset: u64) -> Completion[] {
 // definition and rename
 // ---------------------------------------------------------------------------
 
-// The declaration a position refers to, in this document: a name in a `fn` header, a field
-// or variant where it is declared, a local binding, a parameter. no_index() for anything
-// that resolves elsewhere or not at all.
-pub fn definition(s: &Source, offset: u64) -> u64 {
-    at := ident_at(s, offset);
-    if at == no_index() {
-        return no_index();
-    }
-    if 0 < at {
-        prev := s.tokens[at - 1].kind;
-        if prev == 46 || prev == 260 {
-            return no_index();
+pub const D_NONE: u64 = 0;
+pub const D_LOCAL: u64 = 1;
+pub const D_ITEM: u64 = 2;
+pub const D_FIELD: u64 = 3;
+pub const D_VARIANT: u64 = 4;
+pub const D_METHOD: u64 = 5;
+pub const D_MODULE: u64 = 6;
+
+pub struct DefTarget {
+    pub kind: u64,
+    pub local: bool,
+    pub token: u64,
+    pub module: u8[],
+    pub owner: u8[],
+    pub name: u8[]
+}
+pub fn no_def() -> DefTarget {
+    return DefTarget { kind: D_NONE, local: false, token: no_index(), module: u8[], owner: u8[], name: u8[] };
+}
+fn local_def(token: u64) -> DefTarget {
+    return DefTarget { kind: D_LOCAL, local: true, token: token, module: u8[], owner: u8[], name: u8[] };
+}
+fn own_method_token(s: &Source, receiver: &[u8], name: &[u8]) -> u64 {
+    want_recv := outer_name(receiver);
+    for i in s.items.len() {
+        if s.items[i].kind == K_METHOD {
+            if eq(s.items[i].name, name) {
+                if eq(outer_name(s.items[i].receiver), want_recv) {
+                    return s.items[i].token;
+                }
+            }
         }
     }
+    return no_index();
+}
+fn is_module_import_token(s: &Source, at: u64) -> bool {
+    for i in s.imports.len() {
+        if (s.imports[i].token == at) && (s.imports[i].module.len() == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+fn has_foreign_module(others: &Item[], module: &[u8]) -> bool {
+    if module.len() == 0 {
+        return false;
+    }
+    for i in others.len() {
+        if eq(others[i].module, module) {
+            return true;
+        }
+    }
+    return false;
+}
+// Resolve the declaration at `offset` in `s`, consulting `others` for cross-file items,
+// fields, variants, methods, and imported modules.
+pub fn definition_target(s: &Source, others: &Item[], offset: u64) -> DefTarget {
+    at := ident_at(s, offset);
+    if at == no_index() {
+        return no_def();
+    }
+    text := s.text[..];
+    tokens := &s.tokens;
+    name := render(text, tokens, at, at + 1);
+    mut prev := 0;
+    if 0 < at {
+        prev = s.tokens[at - 1].kind;
+    }
+    // Member access after `.`: Enum.Variant, value.method(), or value.field.
+    if prev == 46 {
+        if (1 < at) && (s.tokens[at - 2].kind == 1) {
+            owner_name := render(text, tokens, at - 2, at - 1);
+            en := resolve_item(s, others, owner_name, 3, 4);
+            if en.kind == K_ENUM {
+                for v in en.variants.len() {
+                    if eq(en.variants[v].name, name) {
+                        if (own_item(s, en.name, 3).kind == K_ENUM) && eq(en.module, s.module) {
+                            return local_def(en.variants[v].token);
+                        }
+                        return DefTarget {
+                            kind: D_VARIANT,
+                            local: false,
+                            token: en.variants[v].token,
+                            module: copy_bytes(en.module),
+                            owner: copy_bytes(en.name),
+                            name: copy_bytes(en.variants[v].name)
+                        };
+                    }
+                }
+            }
+        }
+        dot := at - 1;
+        start := expr_start(s, dot);
+        if start == no_index() {
+            return no_def();
+        }
+        recv := ty_of(s, others, start, dot, 12);
+        if recv.len() == 0 {
+            return no_def();
+        }
+        if is_call_at(s, at) {
+            method := method_of(s, others, recv, name, 8);
+            if method.kind == 0 {
+                return no_def();
+            }
+            if eq(method.module, s.module) {
+                own_tok := own_method_token(s, method.receiver, method.name);
+                if own_tok != no_index() {
+                    return local_def(own_tok);
+                }
+            }
+            return DefTarget {
+                kind: D_METHOD,
+                local: false,
+                token: method.token,
+                module: copy_bytes(method.module),
+                owner: copy_bytes(method.receiver),
+                name: copy_bytes(method.name)
+            };
+        }
+        rec := find_record(s, others, recv, 4);
+        if rec.kind == 0 {
+            return no_def();
+        }
+        for f in rec.fields.len() {
+            if eq(rec.fields[f].name, name) {
+                if (own_record(s, rec.name).kind != 0) && eq(rec.module, s.module) {
+                    return local_def(rec.fields[f].token);
+                }
+                return DefTarget {
+                    kind: D_FIELD,
+                    local: false,
+                    token: rec.fields[f].token,
+                    module: copy_bytes(rec.module),
+                    owner: copy_bytes(rec.name),
+                    name: copy_bytes(rec.fields[f].name)
+                };
+            }
+        }
+        return no_def();
+    }
+    // Path access after `::`: Enum::Variant, Type::assoc, or module::item.
+    if prev == 260 {
+        if (at < 2) || (s.tokens[at - 2].kind != 1) {
+            return no_def();
+        }
+        owner_name := render(text, tokens, at - 2, at - 1);
+        en := resolve_item(s, others, owner_name, 3, 4);
+        if en.kind == K_ENUM {
+            for v in en.variants.len() {
+                if eq(en.variants[v].name, name) {
+                    if (own_item(s, en.name, 3).kind == K_ENUM) && eq(en.module, s.module) {
+                        return local_def(en.variants[v].token);
+                    }
+                    return DefTarget {
+                        kind: D_VARIANT,
+                        local: false,
+                        token: en.variants[v].token,
+                        module: copy_bytes(en.module),
+                        owner: copy_bytes(en.name),
+                        name: copy_bytes(en.variants[v].name)
+                    };
+                }
+            }
+        }
+        method := method_of(s, others, owner_name, name, 8);
+        if method.kind != 0 {
+            if eq(method.module, s.module) {
+                own_tok := own_method_token(s, method.receiver, method.name);
+                if own_tok != no_index() {
+                    return local_def(own_tok);
+                }
+            }
+            return DefTarget {
+                kind: D_METHOD,
+                local: false,
+                token: method.token,
+                module: copy_bytes(method.module),
+                owner: copy_bytes(method.receiver),
+                name: copy_bytes(method.name)
+            };
+        }
+        if eq(owner_name, s.module) && (0 < s.module.len()) {
+            mine := own_item(s, name, 0);
+            if mine.kind != 0 {
+                return local_def(mine.token);
+            }
+        }
+        found := foreign_item(others, owner_name, name, 0);
+        if found.kind != 0 {
+            return DefTarget {
+                kind: D_ITEM,
+                local: false,
+                token: found.token,
+                module: copy_bytes(owner_name),
+                owner: u8[],
+                name: copy_bytes(found.name)
+            };
+        }
+        return no_def();
+    }
+    // Field label in a record literal or pattern (`Point { x: 1 }` or `mod::Point { x: 1 }`).
+    if is_label_position(s, at) {
+        head := literal_head(s, at);
+        if 0 < head.len() {
+            rec := resolve_item(s, others, head, 1, 4);
+            if rec.kind == K_RECORD {
+                for f in rec.fields.len() {
+                    if eq(rec.fields[f].name, name) {
+                        if (own_record(s, rec.name).kind != 0) && eq(rec.module, s.module) {
+                            return local_def(rec.fields[f].token);
+                        }
+                        return DefTarget {
+                            kind: D_FIELD,
+                            local: false,
+                            token: rec.fields[f].token,
+                            module: copy_bytes(rec.module),
+                            owner: copy_bytes(rec.name),
+                            name: copy_bytes(rec.fields[f].name)
+                        };
+                    }
+                }
+            }
+        }
+    }
+    // Current document declarations and local bindings take priority.
     declared := item_with_token(s, at);
     if declared.kind != 0 {
-        return at;
+        return local_def(at);
     }
     hit := field_decl_hit(s, at);
     if hit.record.len() != 0 {
-        return at;
+        return local_def(at);
     }
     vhit := variant_decl_hit(s, at);
     if vhit.record.len() != 0 {
-        return at;
+        return local_def(at);
     }
     binding := resolve_binding(s, at);
     if binding != no_index() {
-        return binding;
+        return local_def(binding);
     }
-    name := s.text[s.tokens[at].start..s.tokens[at].end];
-    for i in s.items.len() {
-        if s.items[i].kind == K_FN {
-            if eq(s.items[i].name, name) {
-                return s.items[i].token;
+    mine := own_item(s, name, 0);
+    if mine.kind != 0 {
+        return local_def(mine.token);
+    }
+    // Imported item used bare (`use helper::foo;` then `foo(...)`).
+    for i in s.imports.len() {
+        if (0 < s.imports[i].module.len()) && eq(s.imports[i].name, name) {
+            other := foreign_item(others, s.imports[i].module, name, 0);
+            if other.kind != 0 {
+                return DefTarget {
+                    kind: D_ITEM,
+                    local: false,
+                    token: other.token,
+                    module: copy_bytes(s.imports[i].module),
+                    owner: u8[],
+                    name: copy_bytes(other.name)
+                };
             }
         }
+    }
+    // Module qualifier (`use helper;` or `helper` in `helper::foo`).
+    mut is_mod_pos := is_module_import_token(s, at);
+    if (at + 1 < s.tokens.len()) && (s.tokens[at + 1].kind == 260) {
+        is_mod_pos = true;
+    }
+    if is_mod_pos && has_foreign_module(others, name) {
+        return DefTarget {
+            kind: D_MODULE,
+            local: false,
+            token: no_index(),
+            module: copy_bytes(name),
+            owner: u8[],
+            name: u8[]
+        };
+    }
+    return no_def();
+}
+
+// ---------------------------------------------------------------------------
+// document symbols
+// ---------------------------------------------------------------------------
+
+pub struct DocSymbolChild {
+    pub name: u8[],
+    pub detail: u8[],
+    pub kind: u64,
+    pub start_lo: u64,
+    pub start_hi: u64,
+    pub sel_lo: u64,
+    pub sel_hi: u64
+}
+pub struct DocSymbol {
+    pub name: u8[],
+    pub detail: u8[],
+    pub kind: u64,
+    pub start_lo: u64,
+    pub start_hi: u64,
+    pub sel_lo: u64,
+    pub sel_hi: u64,
+    pub children: DocSymbolChild[]
+}
+fn item_end_byte(s: &Source, item: &Item) -> u64 {
+    if s.tokens.len() <= item.token {
+        return s.text.len();
+    }
+    mut end_byte := s.tokens[item.token].end;
+    mut k := item.token;
+    if (item.kind == K_FN) || (item.kind == K_METHOD) || (item.kind == K_RECORD) || (item.kind == K_ENUM) {
+        while k < s.tokens.len() {
+            tk := s.tokens[k].kind;
+            if tk == 123 {
+                close := close_index(&s.tokens, k);
+                if close < s.tokens.len() {
+                    end_byte = s.tokens[close].end;
+                }
+                break;
+            }
+            if tk == 59 {
+                end_byte = s.tokens[k].end;
+                break;
+            }
+            if tk == 0 {
+                break;
+            }
+            k += 1;
+        }
+    } else {
+        while k < s.tokens.len() {
+            tk := s.tokens[k].kind;
+            if tk == 59 {
+                end_byte = s.tokens[k].end;
+                break;
+            }
+            if tk == 0 {
+                break;
+            }
+            k += 1;
+        }
+    }
+    return end_byte;
+}
+fn lsp_symbol_kind(item_kind: u64) -> u64 {
+    if item_kind == K_FN {
+        return 12;
+    }
+    if item_kind == K_METHOD {
+        return 6;
+    }
+    if item_kind == K_RECORD {
+        return 23;
+    }
+    if item_kind == K_ENUM {
+        return 10;
+    }
+    if item_kind == K_CONST {
+        return 14;
+    }
+    if item_kind == K_ALIAS {
+        return 26;
+    }
+    if item_kind == K_DISTINCT {
+        return 23;
+    }
+    if item_kind == K_HANDLE {
+        return 23;
+    }
+    return 13;
+}
+pub fn document_symbols(s: &Source) -> DocSymbol[] {
+    mut out := DocSymbol[];
+    for i in s.items.len() {
+        item := &s.items[i];
+        if (item.name.len() == 0) || (s.tokens.len() <= item.token) {
+            continue;
+        }
+        sel_lo := s.tokens[item.token].start;
+        sel_hi := s.tokens[item.token].end;
+        mut start_lo := sel_lo;
+        if item.start < s.tokens.len() {
+            cand := s.tokens[item.start].start;
+            if cand <= sel_lo {
+                start_lo = cand;
+            }
+        }
+        mut start_hi := item_end_byte(s, item);
+        if start_hi < sel_hi {
+            start_hi = sel_hi;
+        }
+        mut detail := u8[];
+        if (item.kind == K_FN) || (item.kind == K_METHOD) {
+            detail = signature(item);
+        } else if (item.kind == K_CONST) || (item.kind == K_ALIAS) || (item.kind == K_DISTINCT) {
+            detail = copy_bytes(item.ty);
+        }
+        mut children := DocSymbolChild[];
+        if item.kind == K_RECORD {
+            for f in item.fields.len() {
+                fld := &item.fields[f];
+                if fld.token < s.tokens.len() {
+                    flo := s.tokens[fld.token].start;
+                    fhi := s.tokens[fld.token].end;
+                    if flo < start_lo {
+                        start_lo = flo;
+                    }
+                    if start_hi < fhi {
+                        start_hi = fhi;
+                    }
+                    children.push(DocSymbolChild {
+                        name: copy_bytes(fld.name),
+                        detail: copy_bytes(fld.ty),
+                        kind: 8,
+                        start_lo: flo,
+                        start_hi: fhi,
+                        sel_lo: flo,
+                        sel_hi: fhi
+                    });
+                }
+            }
+        } else if item.kind == K_ENUM {
+            for v in item.variants.len() {
+                vr := &item.variants[v];
+                if vr.token < s.tokens.len() {
+                    vlo := s.tokens[vr.token].start;
+                    vhi := s.tokens[vr.token].end;
+                    if vlo < start_lo {
+                        start_lo = vlo;
+                    }
+                    if start_hi < vhi {
+                        start_hi = vhi;
+                    }
+                    children.push(DocSymbolChild {
+                        name: copy_bytes(vr.name),
+                        detail: copy_bytes(vr.payload),
+                        kind: 22,
+                        start_lo: vlo,
+                        start_hi: vhi,
+                        sel_lo: vlo,
+                        sel_hi: vhi
+                    });
+                }
+            }
+        }
+        out.push(DocSymbol {
+            name: copy_bytes(item.name),
+            detail: detail,
+            kind: lsp_symbol_kind(item.kind),
+            start_lo: start_lo,
+            start_hi: start_hi,
+            sel_lo: sel_lo,
+            sel_hi: sel_hi,
+            children: children
+        });
+    }
+    return out;
+}
+// The byte token index of `module NAME;`'s NAME token in `s`, or no_index().
+pub fn module_name_token(s: &Source) -> u64 {
+    mut i := 0;
+    while i < s.tokens.len() {
+        if (s.tokens[i].kind == 1) && (s.tokens[i].depth == 0) {
+            if tok_is(s.text, &s.tokens, i, "module") {
+                if (i + 1 < s.tokens.len()) && (s.tokens[i + 1].kind == 1) {
+                    return i + 1;
+                }
+            }
+        }
+        i += 1;
     }
     return no_index();
 }
@@ -3817,6 +4261,9 @@ fn literal_head(s: &Source, at: u64) -> u8[] {
                     if k == 123 {
                         if 0 < i {
                             if s.tokens[i - 1].kind == 1 {
+                                if (2 < i) && (s.tokens[i - 2].kind == 260) && (s.tokens[i - 3].kind == 1) {
+                                    return render(s.text, &s.tokens, i - 3, i);
+                                }
                                 return render(s.text, &s.tokens, i - 1, i);
                             }
                         }
@@ -3869,7 +4316,23 @@ fn own_record(s: &Source, name: &[u8]) -> Item {
 // The declaration a rename at `offset` would change. kind 0 with an empty refusal means
 // there is nothing here to rename; kind 0 with a refusal means it was refused for a reason
 // the editor should show.
-pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
+fn target_item_ref(item: &Item, module: &[u8], decl: u64, for_rename: bool) -> Target {
+    if for_rename {
+        return target_item(item, module, decl);
+    }
+    if item.kind == K_METHOD {
+        return no_rename();
+    }
+    return Target {
+        kind: R_ITEM,
+        name: copy_bytes(item.name),
+        record: u8[],
+        module: copy_bytes(module),
+        decl: decl,
+        refusal: u8[]
+    };
+}
+fn resolve_symbol_target(s: &Source, others: &Item[], offset: u64, for_rename: bool) -> Target {
     at := ident_at(s, offset);
     if at == no_index() {
         return no_rename();
@@ -3878,7 +4341,10 @@ pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
     tokens := &s.tokens;
     name := render(text, tokens, at, at + 1);
     if is_keyword(name) {
-        return refused("this name is a keyword");
+        if for_rename {
+            return refused("this name is a keyword");
+        }
+        return no_rename();
     }
     mut prev := 0;
     if 0 < at {
@@ -3893,11 +4359,11 @@ pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
         }
         recv := ty_of(s, others, start, dot, 12);
         if recv.len() == 0 {
-            return refused("the type of this value is not known here");
+            if for_rename { return refused("the type of this value is not known here"); } return no_rename();
         }
         rec := find_record(s, others, recv, 4);
         if rec.kind == 0 {
-            return refused("this receiver's type is not a record the server can see");
+            if for_rename { return refused("this receiver's type is not a record the server can see"); } return no_rename();
         }
         field := field_of(s, others, recv, name, 4);
         if field.name.len() == 0 {
@@ -3927,7 +4393,7 @@ pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
         owner := render(text, tokens, at - 2, at - 1);
         type_item := resolve_item(s, others, owner, 1, 4);
         if type_item.kind == K_ENUM {
-            return refused("an enum variant is renamed with its enum, which this server does not do");
+            if for_rename { return refused("an enum variant is renamed with its enum, which this server does not do"); } return no_rename();
         }
         mut full := copy_bytes(owner);
         put(&mut full, "::");
@@ -3940,13 +4406,13 @@ pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
             put(&mut note, "` is open, so `");
             put(&mut note, name);
             put(&mut note, "` cannot be renamed soundly");
-            return refused(note);
+            if for_rename { return refused(note); } return no_rename();
         }
         mut decl := no_index();
         if eq(owner, s.module) {
             decl = item.token;
         }
-        return target_item(&item, owner, decl);
+        return target_item_ref(&item, owner, decl, for_rename);
     }
     // A field's label in a record literal or pattern: the field, not a binding.
     if is_label_position(s, at) || is_pun_position(s, at) {
@@ -3975,7 +4441,7 @@ pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
     // A declaration written here.
     declared := item_with_token(s, at);
     if declared.kind != 0 {
-        return target_item(&declared, s.module, at);
+        return target_item_ref(&declared, s.module, at, for_rename);
     }
     hit := field_decl_hit(s, at);
     if hit.record.len() != 0 {
@@ -3990,13 +4456,13 @@ pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
     }
     vhit := variant_decl_hit(s, at);
     if vhit.record.len() != 0 {
-        return refused("an enum variant is renamed with its enum, which this server does not do");
+        if for_rename { return refused("an enum variant is renamed with its enum, which this server does not do"); } return no_rename();
     }
     // A binding: a local, a parameter, a loop variable.
     binding := resolve_binding(s, at);
     if binding != no_index() {
-        if eq(name, "self") {
-            return refused("`self` is part of every method signature");
+        if for_rename && eq(name, "self") {
+            if for_rename { return refused("`self` is part of every method signature"); } return no_rename();
         }
         return Target {
             kind: R_LOCAL,
@@ -4010,17 +4476,23 @@ pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
     // A name this document declares, or one it imports.
     mine := own_item(s, name, 0);
     if mine.kind != 0 {
-        return target_item(&mine, s.module, mine.token);
+        return target_item_ref(&mine, s.module, mine.token, for_rename);
     }
     for i in s.imports.len() {
         if eq(s.imports[i].name, name) {
             other := foreign_item(others, s.imports[i].module, name, 0);
             if other.kind != 0 {
-                return target_item(&other, s.imports[i].module, no_index());
+                return target_item_ref(&other, s.imports[i].module, no_index(), for_rename);
             }
         }
     }
     return no_rename();
+}
+pub fn rename_target(s: &Source, others: &Item[], offset: u64) -> Target {
+    return resolve_symbol_target(s, others, offset, true);
+}
+pub fn references_target(s: &Source, others: &Item[], offset: u64) -> Target {
+    return resolve_symbol_target(s, others, offset, false);
 }
 // Reanalyse the whole proposed overlay. Token ordinals, unlike byte offsets, survive an
 // identifier replacement. Local identities are declaration ordinals; imported declarations

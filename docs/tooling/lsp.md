@@ -35,15 +35,17 @@ Exactly what `initialize` advertises, plus the notifications a client must send:
 | Capability | Behaviour |
 | --- | --- |
 | `textDocumentSync` | `openClose: true`, `change: 1` — full-text synchronisation |
-| `textDocument/publishDiagnostics` | pushed after every `didOpen` and `didChange`, versioned |
-| `textDocument/definition` | a declaration in the same document (`definitionProvider: true`) |
-| `textDocument/hover` | the type or signature at a position (`hoverProvider: true`) |
-| `textDocument/completion` | names, fields, variants and parameters, trigger characters `.` and `:` |
+| `textDocument/publishDiagnostics` | pushed after `didOpen`, `didChange` and dependent module edits, project-aware, versioned |
+| `textDocument/definition` | declarations in the same file, open buffers, and on-disk project modules (`definitionProvider: true`) |
+| `textDocument/hover` | the type or signature at a position, including on-disk project modules (`hoverProvider: true`) |
+| `textDocument/completion` | names, fields, variants, parameters and module members, trigger characters `.` and `:` |
+| `textDocument/documentSymbol` | outline of declarations, methods, record fields and enum variants (`documentSymbolProvider: true`) |
+| `textDocument/references` | declaration and uses of locals, items and record fields across open and on-disk project files (`referencesProvider: true`) |
 | `textDocument/rename`, `textDocument/prepareRename` | a sound rename across the open documents |
 | `initialize`, `initialized`, `shutdown`, `exit` | the JSON-RPC lifecycle, with the states it implies |
 
-Nothing else is claimed. `references`, `documentSymbol`, `formatting`, `signatureHelp`,
-`codeAction`, pull diagnostics and semantic tokens are **not** advertised and answer `-32601`.
+Nothing else is claimed. `formatting`, `signatureHelp`, `codeAction`, `workspace/symbol`,
+`inlayHint`, pull diagnostics and semantic tokens are **not** advertised and answer `-32601`.
 
 ## Positions
 
@@ -59,15 +61,19 @@ or a character past the end of its line, is `-32602`, never a clamp and never a 
 
 `tools/lsp/analysis.grl` is the reader: a lexer, the declarations it can see, the bindings in
 scope, and the type of an expression. It is a source-reading approximation, not a compiler, so it
-answers from what the open files declare and never guesses. Three rules follow from that:
+answers from what the open buffers and discovered project files declare and never guesses. Three
+rules follow from that:
 
 - a name resolves to its declaration, and a local resolves to the nearest preceding binding of
   that name in an enclosing block **of the same function** — so a shadowed binding is never
   confused with the one it hides;
-- a type, a field or a function that is not declared in this file or in another open document has
-  no answer (`null`, or an empty completion list);
-- a module named in full (`shapes::area`) is answered when `shapes` is another open document;
-  when its source is not open, there is no answer and a rename is refused.
+- open buffers take precedence over disk copies; for a real on-disk `file://` URI, definition,
+  hover, completion and references also read sibling `.grl` files from the document's module roots
+  (`<doc_dir>`, `<project_root>/src`, local `path = ...` dependencies from `grail.toml` /
+  `grail.lock`, and `src/` directories of open workspace projects) on demand;
+- a type, field, function or module not declared in those files has no answer (`null`, `[]`, or an
+  empty completion list). Rename remains strictly scoped to versioned open buffers and refuses a
+  module whose source is not open.
 
 The scanner is the one deliberate divergence from `compiler/lexer.grl`. A buffer being typed is
 often not lexable — an unterminated string literal, a half-typed character literal — and the strict
@@ -77,17 +83,22 @@ is punctuation, and the rest of the file is still read.
 
 ## Definition
 
-`textDocument/definition` answers, from the same document:
+`textDocument/definition` resolves declarations in the current document first, then other open
+documents, then sibling and project `.grl` files on disk in the document's module roots:
 
-- a call to a function declared in the file resolves to the name in its `fn` header, whether
-  the declaration is above or below the call;
 - a local use resolves to the nearest preceding declaration of that name in an enclosing
   block: `NAME :=`, `mut NAME =`, `NAME: T =`, a `for NAME` binding, or a parameter of the
-  enclosing function header.
+  enclosing function header;
+- a bare use of a function, record, enum, type alias, distinct type, constant or handle resolves
+  to its declaration in the current file or in an imported module (`use helper::foo;`);
+- a module-qualified reference (`helper::foo`, `helper::Boxed`) jumps to the declaration in the
+  defining file even when that file is not open yet; clicking the module name (`use helper;`,
+  `helper` in `helper::foo`) jumps to that module's `module` declaration;
+- a record field access (`value.field`), record literal label (`Point { x: 1 }` or
+  `helper::Boxed { val: 1 }`), method call (`value.method()`), or enum variant
+  (`Word::Second`, `Word.Second`) resolves to its declaration in the defining document.
 
-A name the file does not declare, a position outside any name, and a member (`x.field`), method
-(`x.method()`) or module-qualified (`module::name`) position answer `null`: definition does not
-cross documents.
+An undeclared name or a position outside any name answers `null`.
 
 ## Hover
 
@@ -124,6 +135,30 @@ what is offered:
 
 The server filters by the exact prefix it is given; an editor's own fuzzy matching may show more.
 
+## Document symbols
+
+`textDocument/documentSymbol` returns a hierarchical `DocumentSymbol[]` outline of the document's
+top-level declarations (`fn`, `struct`, `enum`, `type`, `distinct`, `const`, `handle`) and `impl`
+methods in source order. Record fields are nested as `Field` children under their `struct`, and
+enum variants as `EnumMember` children under their `enum`. Each symbol's `range` covers the full
+declaration and encloses its `selectionRange` (the identifier name).
+
+## References
+
+`textDocument/references` returns a `Location[]` list of references across the current file, other
+open buffers, and discovered project `.grl` files on disk:
+
+- a local binding, `for` binding or parameter: every use in the same function that resolves to
+  **that** binding (shadowed bindings are excluded);
+- a module-level declaration (`fn`, `struct`, `enum`, `type`, `distinct`, `const`, `handle`):
+  every unshadowed use in the defining document plus every qualified (`mod::name`) or imported
+  (`use mod::name;`) use in other open or on-disk project files;
+- a record field: its declaration, every `value.field` access on that record type, and every
+  field label in record literals or patterns across project files.
+
+When `params.context.includeDeclaration` is `false`, the declaration itself is omitted. Keywords
+and unresolvable positions answer `[]`.
+
 ## Rename
 
 `textDocument/prepareRename` answers the identifier's range and its text as the placeholder, and
@@ -159,14 +194,31 @@ version, collision or incomplete evidence (e.g. interpolated strings with hidden
 No diagnostic is invented here. For every change the server:
 
 1. writes the buffer to `$TMPDIR/grail-lsp-<n>/<buffer-name>.grl`, where the name is the
-   uri's last segment sanitised to `[A-Za-z0-9._-]`;
-2. runs `grail check --diagnostics-json RECORDS <buffer-name>` in that directory, reads the
-   result, then removes the scratch files;
-3. reads version 1 diagnostic records, using the compiler's reason code and message unchanged.
+   uri's last segment sanitised to `[A-Za-z0-9._-]`; nothing is ever written into the user's
+   source tree;
+2. decodes the `file://` URI (including `%XX` escapes). Virtual or non-existent URIs are checked
+   as single files; when the document lives in an existing directory on disk, the server also
+   stages any other open `.grl` buffers into the scratch directory and passes `--module-root` in
+   precedence order: `<scratch_dir>` first (so unsaved sibling edits shadow disk), then
+   `<doc_dir>`, then `<project_root>/src` (walking up parent directories for `grail.toml`), any
+   local `path = ...` dependencies from `grail.toml` / `grail.lock`, and `src/` directories of
+   other open workspace projects;
+3. runs `grail check --diagnostics-json RECORDS [--no-entry] [--module-root ...] <buffer-name>`
+   in the scratch directory (passing `--no-entry` for library modules that declare `module ...;`
+   without a top-level `fn main`), reads the records back, then removes the scratch directory;
+4. reads version 1 diagnostic records, using the compiler's reason code and message unchanged and
+   mapping `"severity"` (`"warning"` → `2`, `"information"`/`"info"` → `3`, `"hint"` → `4`,
+   `"error"` or omitted → `1`).
+
+When an on-disk module buffer is opened, edited or closed, other open documents in the same
+directory, project or dependency graph that contain `use` imports are re-checked automatically so
+unsaved edits to a sibling module immediately update diagnostics in its callers.
 
 The server converts one-based byte columns to zero-based UTF-16 ranges. No carets or prose
-are parsed. A clean check publishes `[]`, as does closing the document. A failed check without
-usable diagnostic evidence does not clear prior diagnostics.
+are parsed. A clean check publishes `[]`, as does closing the document; diagnostics emitted for an
+imported file during a check are filtered out of the checked buffer without being treated as a
+compiler failure. A failed check without any valid structured diagnostic record does not clear
+prior diagnostics.
 
 The check runs under `sh -c` with both streams redirected to the scratch file: `host::command`
 inherits this process's stdio and the
@@ -199,21 +251,23 @@ terminates the process before `exit`.
 
 ## Limits, stated plainly
 
-- One file per check, plus the runtime and standard library that `grail check` always
-  includes. Project modules (packages from `grail.toml`, sibling modules under `use`) are not
-  part of the compilation, so a program is checked as if its other modules were absent.
+- Project discovery covers sibling files, `<project_root>/src` (via `grail.toml`), local
+  `path = ...` dependencies (from `grail.toml` and `grail.lock`), and `src/` directories of open
+  workspace projects, plus the runtime and standard library that `grail check` always includes.
+  Remote registry or git dependencies are not fetched or resolved by the server itself.
 - Diagnostics are push-only, computed synchronously per change (no debounce, no background
-  checking, no cancellation), and only the first compiler error is available.
-- Hover, completion and rename read the documents the editor has open. There is no on-disk
-  index, no `workspace/symbol`, and nothing is read from a file that is not open; a rename is
-  refused rather than guessed when the declaration is in a module whose source is not open.
+  checking, no cancellation).
+- Definition, hover, completion and references read open buffers plus `.grl` files in the
+  document's module roots on demand (capped at 128 on-disk files per request). There is no
+  persistent workspace index, no `workspace/symbol`, and rename stays strictly scoped to versioned
+  open buffers (refusing modules whose source is not open).
 - Types are inferred where a binding's initializer (or a loop's iterable) makes the answer
   certain, and not further: generics are only substituted when the receiver's arguments are
-  written out, an ASCII character literal has no type of its own, and a call to a function whose
-  source is not open answers nothing.
-- No configuration, no `workspace/configuration`, no `workspaceFolders`, no watch events.
-- Nothing is cached across buffers: each request re-reads the open documents, and each change
-  writes a scratch tree and runs the compiler.
+  written out, and an ASCII character literal has no type of its own.
+- `rootUri`, `rootPath` and `workspaceFolders` are read at `initialize`; there is no
+  `workspace/configuration` and no dynamic file-watch notifications.
+- Nothing is cached across buffers: each request re-reads the relevant buffers/files, and each
+  change stages a scratch tree and runs the compiler.
 
 ## Tests
 
@@ -240,6 +294,16 @@ tree and drives a real stdio session:
   parameter, a function, a record, a field (declaration, literal label and access, but not the
   same field name in another record), across two open documents, and refuse a keyword, a
   builtin and a module that is not open, with a `-32001` that says why;
+- a multi-file project with `grail.toml`, `src/helper.grl`, `src/main.grl`, `tests/` and a local
+  `path = ...` dependency checks with 0 diagnostics, updates `src/main.grl` diagnostics live when
+  `src/helper.grl` is edited or closed in memory (without touching disk), resolves `%20`-escaped
+  paths with spaces, and answers cross-file `definition`, `hover` and `completion` even before
+  the target module is opened;
+- diagnostic `"severity"` values (`"warning"`, `"error"`, omitted, `"information"`, `"hint"`) map
+  to the corresponding LSP severities, and imported-file diagnostics do not cause false failures;
+- `documentSymbol` reports declarations, methods, record fields and enum variants with enclosing
+  ranges, and `references` finds local, item and field references across open and unopened project
+  files (respecting `includeDeclaration`);
 - a buffer with an unterminated string or character literal still answers requests;
 - `shutdown`/`exit` leave the server with exit status 0 and an empty stderr.
 
