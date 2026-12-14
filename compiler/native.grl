@@ -4967,11 +4967,11 @@ fn callback_pin<a, b>(c: &a mut C, op: &b [u8]) {
 // or a float (none on the stack: the thunk's own return address and saved word sit between C's
 // stack arguments and the body), none is a C record by value or by `&mut`, and the result is not
 // a record.
-fn callback_thunkable<a>(c: &a mut C, count: u64, ret: u64) -> bool {
+fn callback_thunkable_types<a, b>(c: &a mut C, param_types: &b u64[], ret: u64) -> bool {
     mut ints := 0;
     mut floats := 0;
-    for i in count {
-        ty := c.locals[i].ty;
+    for i in param_types.len() {
+        ty := param_types[i];
         if (is_c_record(&mut c, ty) != 0) || (ffi_record_out_param(&mut c, ty) != 0) || ffi_byval(&mut c, ty) {
             return false;
         }
@@ -4991,6 +4991,13 @@ fn callback_thunkable<a>(c: &a mut C, count: u64, ret: u64) -> bool {
         return false;
     }
     return true;
+}
+fn callback_thunkable<a>(c: &a mut C, count: u64, ret: u64) -> bool {
+    mut param_types := u64[];
+    for i in count {
+        param_types.push(c.locals[i].ty);
+    }
+    return callback_thunkable_types(&mut c, &param_types, ret);
 }
 // The frameless entry of a C callback (x86-64): the body is entered with the registers C called
 // with. The fast path is the thread's record found (threaded process) or the thread pointer
@@ -20191,7 +20198,7 @@ fn callable_contract<a, b>(
     if ((ak == 12) || (ak == 20)) && ((ty_mode(&mut c, actual) & CALL_UNSAFE) != (ty_mode(&mut c, expected) & CALL_UNSAFE)) {
         return false;
     }
-    if ak == 12 {
+    if (ak == 12) || (ak == 25) {
         need := ty_mode(&mut c, expected) & CALL_BOUNDS;
         if (ty_mode(&mut c, actual) & need) != need {
             return false;
@@ -23585,7 +23592,17 @@ fn base_named<a>(c: &a mut C, first: u8[], safety: u64) -> u64 {
     }
     if same(first, "cfn") {
         // C function pointer: one word, no environment, called with the C ABI. Only
-        // `extern "C"` definitions have such an address, so a closure cannot sneak in.
+        // `extern "C"` definitions (or `p.as_cfn<...>()` inside `unsafe`) have such an address,
+        // so a closure cannot sneak in. Optional `<no_alloc, no_block, ...>` states invocation
+        // bounds promised by the callee.
+        mut cfn_bounds := 0;
+        if is(&mut c, "<") {
+            mut no_regions := u64[];
+            cfn_bounds = closure_bounds_list(&mut c, false, &mut no_regions);
+            if ((cfn_bounds & CALL_BOUNDS) != cfn_bounds) || (no_regions.len() != 0) {
+                fail(&mut c, "a C function pointer type states only invocation bounds: `cfn<no_alloc>(..)`");
+            }
+        }
         expect(&mut c, "(");
         mut params := u64[];
         if !eat(&mut c, ")") {
@@ -23625,7 +23642,7 @@ fn base_named<a>(c: &a mut C, first: u8[], safety: u64) -> u64 {
         }
         expect(&mut c, "->");
         result := parse_type(&mut c);
-        return intern_args(&mut c, 25, result, 0, u64[], params);
+        return intern_args(&mut c, 25, result, cfn_bounds, u64[], params);
     }
     if same(first, "fn") {
         // `fn<no_alloc>(..)`: what calling the function is proven not to do.
@@ -25406,7 +25423,8 @@ fn ffi_emit_call<a, b, d, e, f>(
     formals: &f u64[],
     ret: u64,
     symbol: &e [u8],
-    target: u64
+    target: u64,
+    cfn_bounds: u64
 ) -> Val {
     // c.ffi_fixed is the number of named parameters of a variadic callee (set by the caller for
     // that one call), or 0 for an ordinary one.
@@ -25417,7 +25435,7 @@ fn ffi_emit_call<a, b, d, e, f>(
     c.ffi_fixed = 0;
     block_mode := c.ffi_block_now.replace(0);
     blocking := block_mode == 1;
-    nonblocking := block_mode == 2;
+    nonblocking := (block_mode == 2) || ((cfn_bounds & CALL_NO_BLOCK) != 0);
     abi := ffi_abi(&mut c);
     x86 := abi < 2;
     nint := ffi_int_regs(abi);
@@ -25786,10 +25804,15 @@ fn ffi_emit_call<a, b, d, e, f>(
             call_slot_out(&mut c, "call *%rax\n", "a call through a C function pointer");
         }
         // Still a C call: it holds its thread and cannot move the task (fx_suspends), on every
-        // target. What it reaches stays unknown for allocation, failure and blocking.
+        // target. Invocation bounds on `cfn<no_alloc, no_block, ...>` discharge the effects the
+        // type promises; anything omitted stays unknown.
         if edges_before < c.fx_edge_from.len() {
             last := c.fx_edge_from.len() - 1;
-            c.fx_edge_kind[last] = c.fx_edge_kind[last] | 128;
+            mut edge_bits := c.fx_edge_kind[last] | 128;
+            if cfn_bounds != 0 {
+                edge_bits = edge_bits | invoke_edge_bits(cfn_bounds);
+            }
+            c.fx_edge_kind[last] = edge_bits;
         }
     } else {
         edges_before := c.fx_edge_from.len();
@@ -50681,7 +50704,7 @@ fn emit_resolved_call<a>(
         for i in count {
             formals.push(c.params[template_first + i]);
         }
-        return ffi_emit_call(&mut c, &args, &argtypes, &formals, ret, ffi_symbol, 0);
+        return ffi_emit_call(&mut c, &args, &argtypes, &formals, ret, ffi_symbol, 0, 0);
     }
     for i in args.len() {
         slot := args[i];
@@ -50940,6 +50963,7 @@ fn function_value<a>(c: &a mut C, index: u64) -> Val {
         warn_deprecated(&mut c, 1, fm, fn_name, "function", fn_name, fpos);
     }
     safety := c.funcs[index].unsafe_fn * CALL_UNSAFE;
+    cb_thunk := (foreign == 2) && ((c.target == 3) || ((c.target == 0) && tls_bridge(&mut c) && callback_thunkable_types(&mut c, &params, result)));
     ty := intern_args(&mut c, value_kind, result, safety, u64[], params);
     mut label_sym := u8[];
     if foreign == 2 {
@@ -50956,10 +50980,14 @@ fn function_value<a>(c: &a mut C, index: u64) -> Val {
     o(&mut c, "(%rip),%rax\n");
     mut proven := ty;
     hint := c.fnval_hint;
-    if (hint != NO_TYPE) && is_type_id(hint) && ((ty_kind(&mut c, hint) == 20) || (ty_kind(&mut c, hint) == 12)) {
+    if (hint != NO_TYPE) && is_type_id(hint) && ((ty_kind(&mut c, hint) == 20) || (ty_kind(&mut c, hint) == 12) || (ty_kind(&mut c, hint) == 25)) {
         need := ty_mode(&mut c, hint) & CALL_BOUNDS;
         if need != 0 {
-            invoke_obligation(&mut c, label_sym, need);
+            mut fx_sym := label_sym.copy();
+            if cb_thunk {
+                push_bytes(&mut fx_sym, "_grail_body");
+            }
+            invoke_obligation(&mut c, fx_sym, need);
             wider := ty_mode(&mut c, ty) | need;
             proven = with_mode(&mut c, ty, wider);
         }
@@ -51870,7 +51898,7 @@ fn indirect_call<a>(c: &a mut C, given: Val, opened: u64) -> Val {
     if kind == 25 {
         // A C function pointer is called with the platform's C convention, exactly like a direct
         // extern call (floats, narrow integers, stack arguments, Win64, the host-TLS bridge).
-        result := ffi_emit_call(&mut c, &args, &signature, &signature, resulttype, "", target);
+        result := ffi_emit_call(&mut c, &args, &signature, &signature, resulttype, "", target, ty_mode(&mut c, ty) & CALL_BOUNDS);
         rslot := result.t;
         call_writebacks(&mut c, first, &sources, &types);
         call_bonds(&mut c, val(rslot, resulttype), first, &sources, resulttype);

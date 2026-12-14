@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Effect bounds on `cfn` & macOS linker search paths:** `cfn<no_alloc, no_block, ...>(...)`
+  now accepts the same invocation effect bounds as `fn<...>`: indirect C calls through a bounded
+  `cfn` satisfy `@no_alloc` / `@no_block` / `@no_panic` / `@deterministic` directly (with
+  `extern "C" fn` conversions checked against the declared bounds, and `p.as_cfn<cfn<...>>()`
+  trusted inside `unsafe`). On macOS, `grail build` now forwards `LIBRARY_PATH` entries plus
+  `/opt/homebrew/lib` and `/usr/local/lib` (when present) as `-L` flags to Apple `ld`.
+
 - **Linux `SIGPIPE` & `net::bind`:** Linux startup now ignores `SIGPIPE` so writing to a
   peer-closed TCP socket or pipe returns `EPIPE` / `false` instead of killing the process (matching
   macOS and Windows). `net::bind(ip, port)` now binds the requested IPv4 address via
