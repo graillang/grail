@@ -1,6 +1,6 @@
 # The Grail compiler
 
-The compiler, ownership checker, machine lowering, and Linux runtime are written in Grail:
+The compiler, ownership checker, machine lowering, and target runtimes are written in Grail:
 
 - `native.grl`: syntax, types, generic checking/specialization, ownership and word-machine emission.
 - `ownership.grl`: loan/place graph and control-flow joins.
@@ -8,7 +8,7 @@ The compiler, ownership checker, machine lowering, and Linux runtime are written
 - `optimize.grl`: per-function slot forwarding, dead-code removal, register promotion and peepholes.
 - `machine.grl`: direct ARM64 / RISC-V instruction selection from the internal word stream.
 - `runtime.grl`: allocation, UTF-8, collections and process I/O; `os-linux.grl` / `os-windows.grl`
-  provide the target's syscall or Win32 boundary.
+  / `darwin.grl` provide the target's syscall, Win32 or Darwin boundary.
 
 There is no Rust seed or unchecked C compiler. Generated assembly bootstraps are the only
 bootstrap inputs; the hash manifest records their source provenance and uncompressed contents.
@@ -107,22 +107,23 @@ and COFF short-import libraries written by `tools/windows.mjs`, linked with
 `lld-link`. Both Windows x86-64 and Windows ARM64 run the native corpus in CI and release
 (`windows-latest` and `windows-11-arm`), and x86-64 also runs under Wine
 (`bun tools/windows.mjs check`). The portable runtime is shared and the OS boundary selects
-`compiler/os-linux.grl`, `compiler/os-windows.grl` or `compiler/os-darwin.grl`. x86-64 frames get
+`compiler/os-linux.grl`, `compiler/os-windows.grl` or `compiler/darwin.grl`. x86-64 frames get
 `.pdata`/`.xdata` descriptions from `.seh_*` directives and ARM64 frames get full `.xdata` records
 from the ARM64 assembler (the packed form cannot encode a lone `x29/x30` save); neither has an
 exception personality. Both Windows targets implement threads, address waits, sockets, directory
 streams and `mremap` emulation; see
 [docs/design/windows-backend.md](../docs/design/windows-backend.md).
 `--target macos-aarch64` and `--target macos-x86_64` emit Mach-O objects and executables through
-`compiler/os-darwin.grl`; Apple silicon runs the native corpus on `macos-15` (see
+`compiler/darwin.grl`; Apple silicon runs the native corpus on `macos-15` (see
 [docs/platform-status.md](../docs/platform-status.md)).
 
-## Debug line tables
+## Debug info
 
-`grail build --debug` (and the raw `grail --debug ...` compiler form) emit
-`.file`/`.loc` directives for Linux x86-64. clang's assembler turns these into
-`.debug_line`; the linked binary reports source rows without a separate debug
-build pipeline:
+Development builds carry line tables and function ranges by default (DWARF on
+Linux x86-64, AArch64 and RISC-V 64; CodeView PDB on Windows x86-64; pass
+`--no-debug-info` to omit them). `grail build --debug` turns optimization off
+and emits typed parameter and local variable info as well, so debuggers can
+inspect records, strings and enums directly:
 
 ```sh
 grail build --debug
@@ -130,10 +131,9 @@ grail debug lines target/hello        # llvm-dwarfdump --debug-line (readelf fal
 ```
 
 `grail debug lines` requires `llvm-dwarfdump` or `readelf` on `PATH`
-(`GRAIL_DWARFDUMP`/`GRAIL_READELF` override them). The line table is
-line/column accurate at statement granularity. `.debug_info` variable DIEs,
-inlining data and breakpoint integration are not implemented, and `--debug`
-is rejected for every target except Linux x86-64.
+(`GRAIL_DWARFDUMP`/`GRAIL_READELF` override them). See
+[docs/tooling/debugging.md](../docs/tooling/debugging.md) and
+[docs/tooling/agent-debugging.md](../docs/tooling/agent-debugging.md).
 
 ## Checks and profiles
 
