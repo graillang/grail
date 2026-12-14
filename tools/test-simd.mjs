@@ -83,7 +83,11 @@ for (const verifyFacts of [false, true]) {
     const ir = readFileSync(`${exe}.s.ll`, 'utf8');
     const definition = new RegExp(`^define internal [^\\n]*@"f_4_main_${fn}"\\(`, 'm');
     const body = ir.split('\n}').find(s => definition.test(s));
-    ok(`${fn}: ${name} bounds checks`, body && (body.match(/call .*@"rt_fail"/g) ?? []).length === (verifyFacts ? count : 0));
+    // Release builds join a function's failures into one `gf.rt_fail` block per runtime callee: each
+    // kept check is a branch into it, or a direct call where nothing was joined.
+    const joined = body ? (body.match(/^\s*br [^\n]*label %gf\.rt_fail\b/gm) ?? []).length : 0;
+    const direct = body ? (body.match(/call .*@"rt_fail"/g) ?? []).length - (/^gf\.rt_fail:/m.test(body) ? 1 : 0) : 0;
+    ok(`${fn}: ${name} bounds checks`, body && joined + direct === (verifyFacts ? count : 0), `${joined} joined, ${direct} direct`);
     const ran = spawnSync(exe, fn === 'dot' ? ['check'] : [''], { encoding: 'utf8' });
     ok(`${fn}: ${name} result`, ran.status === 0 && ran.stdout === expected, ran.stderr);
   }
