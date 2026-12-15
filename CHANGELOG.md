@@ -1,5 +1,9 @@
 ## Unreleased
 
+## [0.7.1] (2026-12-15)
+
+Patch release on the 0.7 stabilization line fixing `cfn` effect bounds, macOS linker search paths, Linux `SIGPIPE`/`net::bind`, Windows Winsock error checks, and `grail fmt` on `extern "C"` declarations.
+
 - **Formatter & Windows Winsock fixes:** `grail fmt` now preserves declaration-header state across
   `extern "C" [lib "..."] [as "..."] [blocking|nonblocking] fn ... { ... }` prefixes so exported C
   callbacks format as blocks and reach a fixed point in one pass. On Windows, `connect`, `bind`,
