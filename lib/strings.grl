@@ -105,6 +105,30 @@ fn utf8_error_at(s: &[u8]) -> Utf8Error {
     Utf8Error { valid_up_to: n, error_len: 0 }
 }
 
+// For a nonempty needle, len is an unambiguous miss. Keep offsets relative to the
+// original view so splitting need not build a new suffix view for each search.
+fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
+    n := text.len();
+    m := needle.len();
+    first := needle[0].u64();
+    mut i := start;
+    while m <= n - i {
+        hit := text.find_byte(i, first);
+        if m > n - hit {
+            return n;
+        }
+        mut j: u64 = 1;
+        while (j < m) && (text[hit + j] == needle[j]) {
+            j += 1;
+        }
+        if j == m {
+            return hit;
+        }
+        i = hit + 1;
+    }
+    n
+}
+
 impl [u8] {
     // The bytes as `&str`, with no copy, when they are valid UTF-8; else where they stop being so.
     pub fn to_str(&self) -> Error!&str {
@@ -117,11 +141,7 @@ impl [u8] {
     }
     // An owned `string` copy of the bytes when they are valid UTF-8 (checked once).
     pub fn to_string(&self) -> Error!string {
-        if let Some(at) = self.utf8_error() {
-            return Error::InvalidUtf8(at);
-        }
-        // Known to be text now, so the copy needs no second check.
-        text := unsafe { self.to_str_unchecked() };
+        text := self.to_str()?;
         text.to_string()
     }
     // Index of the first occurrence of `needle`, or None.
@@ -129,20 +149,9 @@ impl [u8] {
         if needle.len() == 0 {
             return Some(0);
         }
-        if self.len() < needle.len() {
-            return None;
-        }
-        for i in self.len() - needle.len() + 1 {
-            mut same := true;
-            for j in needle.len() {
-                if self[i + j] != needle[j] {
-                    same = false;
-                    break;
-                }
-            }
-            if same {
-                return Some(i);
-            }
+        at := find_from(self, 0, needle);
+        if at < self.len() {
+            return Some(at);
         }
         None
     }
@@ -295,27 +304,13 @@ impl [u8] {
 
     // Whether every byte is part of a well-formed UTF-8 sequence.
     pub fn is_utf8(&self) -> bool {
-        mut at := 0;
-        len := self.len();
-        while at < len {
-            step := decode_at(self, at);
-            if step.2 == 0 {
-                return false;
-            }
-            at = at + step.1;
-        }
-        true
+        utf8_error_at(self).valid_up_to == self.len()
     }
     // The byte offset where the first ill-formed sequence starts, or None for valid UTF-8.
     pub fn utf8_error(&self) -> u64? {
-        mut at := 0;
-        len := self.len();
-        while at < len {
-            step := decode_at(self, at);
-            if step.2 == 0 {
-                return Some(at);
-            }
-            at = at + step.1;
+        at := utf8_error_at(self).valid_up_to;
+        if at < self.len() {
+            return Some(at);
         }
         None
     }
@@ -415,41 +410,14 @@ impl [u8] {
             return out;
         }
         mut start: u64 = 0;
-        m := sep.len();
-        while start <= n {
-            if n - start < m {
-                out.push(self[start..n]);
+        loop {
+            at := find_from(self, start, sep);
+            out.push(self[start..at]);
+            if at == n {
                 return out;
             }
-            mut found := n + 1;
-            mut i := start;
-            while i + m <= n {
-                hit := self.find_byte(i, sep[0].u64());
-                if hit + m > n {
-                    break;
-                }
-                mut same := true;
-                for j in 1..m {
-                    if self[hit + j] != sep[j] {
-                        same = false;
-                        break;
-                    }
-                }
-                if same {
-                    found = hit;
-                    break;
-                }
-                i = hit + 1;
-            }
-            if found > n {
-                out.push(self[start..n]);
-                return out;
-            }
-            out.push(self[start..found]);
-            start = found + m;
+            start = at + sep.len();
         }
-        out.push(self[n..n]);
-        out
     }
     // `split` with each piece copied out.
     pub fn split_owned(&self, sep: &[u8]) -> u8[][] {
@@ -490,15 +458,7 @@ impl [u8] {
     }
     // Without leading and trailing spaces, tabs, newlines and carriage returns.
     pub fn trim(&self) -> &[u8] {
-        mut start: u64 = 0;
-        mut end := self.len();
-        while (start < end) && strings::blank(self[start]) {
-            start += 1;
-        }
-        while (end > start) && strings::blank(self[end - 1]) {
-            end -= 1;
-        }
-        self[start..end]
+        self.trim_start().trim_end()
     }
     pub fn trim_start(&self) -> &[u8] {
         mut start: u64 = 0;
@@ -721,17 +681,16 @@ fn continuation(byte: u8) -> bool {
 // U+FFFD, what an ill-formed sequence decodes to.
 const REPLACEMENT: u64 = 0xFFFD;
 
-// One decoding step from the bytes at hand: (value, bytes consumed, 1 when they were a valid
-// sequence). Invalid input consumes its maximal subpart: 1 byte for a bad lead or a bad first
-// continuation byte, 2 for a bad third byte, 3 for a bad fourth, and the bytes that are there when
-// the input ends early.
-fn step_at(lead: u8, b1: u8, b2: u8, b3: u8, left: u64) -> (char, u64, u64) {
+// One decoding step: (value, bytes consumed). Invalid input consumes its maximal subpart:
+// 1 byte for a bad lead or first continuation, 2 for a bad third byte, 3 for a bad fourth,
+// and the bytes that are there when the input ends early.
+fn step_at(lead: u8, b1: u8, b2: u8, b3: u8, left: u64) -> (char, u64) {
     w := utf8_width(lead);
     if w == 1 {
-        return (lead.u64().char(), 1, 1);
+        return (lead.u64().char(), 1);
     }
     if (w == 0) || (left < 2) {
-        return (REPLACEMENT.char(), 1, 0);
+        return (REPLACEMENT.char(), 1);
     }
     mut low := 0x80;
     mut high := 0xBF;
@@ -748,27 +707,27 @@ fn step_at(lead: u8, b1: u8, b2: u8, b3: u8, left: u64) -> (char, u64, u64) {
         high = 0x8F; // F4 90..BF would be above U+10FFFF
     }
     if (b1 < low) || (b1 > high) {
-        return (REPLACEMENT.char(), 1, 0);
+        return (REPLACEMENT.char(), 1);
     }
     if w == 2 {
-        return (((lead & 0x1F).u64() * 64 + (b1 & 0x3F).u64()).char(), 2, 1);
+        return (((lead & 0x1F).u64() * 64 + (b1 & 0x3F).u64()).char(), 2);
     }
     if (left < 3) || !continuation(b2) {
-        return (REPLACEMENT.char(), 2, 0);
+        return (REPLACEMENT.char(), 2);
     }
     if w == 3 {
         v := ((lead & 0x0F).u64() * 4096) + ((b1 & 0x3F).u64() * 64) + (b2 & 0x3F).u64();
-        return (v.char(), 3, 1);
+        return (v.char(), 3);
     }
     if (left < 4) || !continuation(b3) {
-        return (REPLACEMENT.char(), 3, 0);
+        return (REPLACEMENT.char(), 3);
     }
     high_bits := ((lead & 0x07).u64() * 262144) + ((b1 & 0x3F).u64() * 4096);
     v := high_bits + ((b2 & 0x3F).u64() * 64) + (b3 & 0x3F).u64();
-    (v.char(), 4, 1)
+    (v.char(), 4)
 }
 
-fn decode_at(text: &[u8], at: u64) -> (char, u64, u64) {
+fn decode_at(text: &[u8], at: u64) -> (char, u64) {
     left := text.len() - at;
     mut b1 := 0.u8();
     mut b2 := 0.u8();
@@ -786,7 +745,7 @@ fn decode_at(text: &[u8], at: u64) -> (char, u64, u64) {
 }
 // The same step over bytes an iterator owns (a `&u8[]`); kept apart from `decode_at` so neither
 // path allocates a view per character.
-fn decode_owned(bytes: &u8[], at: u64) -> (char, u64, u64) {
+fn decode_owned(bytes: &u8[], at: u64) -> (char, u64) {
     left := bytes.len() - at;
     mut b1 := 0.u8();
     mut b2 := 0.u8();

@@ -56,7 +56,7 @@ FFI recommended), HTTP, compression and image codecs, arenas and channels.
 
 ### C1. SHA-256 and JSON (done)
 
-`lib/sha256.grl` is FIPS 180-4 SHA-256 over byte views: `sha256::new()`, `s.update(&bytes)` (any
+`lib/sha256.grl` is FIPS 180-4 SHA-256 over byte views: `sha256::Sha256::new()`, `s.update(&bytes)` (any
 split gives the same digest), `s.finish()` (32 bytes), the one-shot `sha256::digest(&bytes)`, and
 `sha256::hex(&bytes)`/`sha256::hex_digest(&bytes)` for lowercase hex. It replaces Abundance's
 PicoSHA2 content identities. The native case `sha256-nist-sha256sum-and-split-updates` checks the

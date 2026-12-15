@@ -1,0 +1,62 @@
+// The simple and diagnostic UTF-8 checks must stop at the same byte, including
+// when a truncated sequence is still a possible prefix of a valid character.
+use core;
+use strings;
+use time;
+use xxhash;
+
+fn bad(data: &[u8], at: u64, width: u64) {
+    assert(!data.is_utf8());
+    assert(data.utf8_error().expect("invalid sequence") == at);
+    match strings::decode(data.copy()) {
+        e: (u8[], strings::Utf8Error) => {
+            assert(e.0 == data);
+            assert(e.1.valid_up_to == at && e.1.error_len == width);
+        },
+        _ => {
+            assert(false);
+        }
+    }
+}
+
+fn main() {
+    valid := b"a\xc2\x80\xe0\xa0\x80\xf4\x8f\xbf\xbf";
+    assert(valid.is_utf8() && valid.utf8_error().is_none());
+    assert(valid.to_string().expect("valid text").bytes() == valid);
+    bad(b"a\xc2\x80\xf0\x90\x80", 3, 0);
+    bad(b"a\xc2\x80\xf0\x90\x80x", 3, 3);
+    bad(b"\xe0\x9f", 0, 1);
+    bad(b"\xf4\x90", 0, 1);
+    bad(b"\xed\xa0", 0, 1);
+    bad(b"\xff", 0, 1);
+
+    // Retry one byte after a failed candidate, but skip a full separator on a hit.
+    text := b"0123456aaabaab";
+    assert(text.find(b"aab").expect("overlapping candidate") == 8);
+    pieces := text.split(b"aab");
+    assert(pieces.len() == 3 && pieces[0] == b"0123456a");
+    assert(pieces[1].len() == 0 && pieces[2].len() == 0);
+    assert(b"aaaaa".split(b"aa")[2] == b"a");
+    assert(text.find(b"baabc").is_none());
+    assert(text.find(b"").expect("empty needle") == 0);
+    assert(b"ab".split(b"").len() == 4);
+    assert(b"  \t\n".trim().len() == 0);
+    assert(b"\t tail \r\n".trim() == b"tail");
+
+    // Reset drops both accumulated stripes and a buffered tail, in either seed mode.
+    block := u8[42; 300];
+    for seed in u64[7, 0] {
+        mut state := xxhash::Xxh3::new(7 - seed);
+        state.update(&block);
+        state.reset(seed);
+        state.update(text);
+        assert(
+            xxhash::canonical128(state.digest()) == xxhash::canonical128(
+                xxhash::xxh3_128(text, seed)
+            )
+        );
+    }
+
+    stamp := time::timestamp(-1, 500000000);
+    assert(stamp.unix_seconds() == -1 && stamp.unix_millis() == -500);
+}

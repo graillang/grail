@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Next minor — standard library:** use `stamp.unix_seconds()` instead of
+  `time::Timestamp.seconds()` (not `tz::Gap.seconds()`), `sha256::Sha256::new()` instead of
+  `sha256::new()`, and `xxhash::Xxh3::new(seed)` instead of `xxhash::xxh3_new(seed)`.
+  [Migration and rationale](docs/design/simplify-library.md). Text and byte operations share UTF-8
+  validation and substring search; the strings benchmark now passes text separators to text split.
+
 ## [0.7.1] (2026-12-15)
 
 Patch release on the 0.7 stabilization line fixing `cfn` effect bounds, macOS linker search paths, Linux `SIGPIPE`/`net::bind`, Windows Winsock error checks, and `grail fmt` on `extern "C"` declarations.
