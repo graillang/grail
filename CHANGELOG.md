@@ -1,16 +1,25 @@
 ## Unreleased
 
-- **Next minor — group optional types:** change `&T?` to `(&T)?`, `^T?` to `(^T)?` and
+## [0.8.0] (2026-12-15)
+
+This minor release changes optional type syntax and removes three library aliases. See the
+[migration guide](docs/design/simplification.md) for examples and the
+[performance report](docs/design/simplify-speed.md) for build and execution measurements.
+
+- **Breaking — group optional types:** change `&T?` to `(&T)?`, `^T?` to `(^T)?` and
   `T??` to `(T?)?`. Run `grail fmt` then `grail check`; manually group any remaining cases in
   complex types. `&(T?)` and `^(T?)` refer to or own an optional, as before. Expression `?`
   and `??` are unchanged. The formatter handles nested declarations such as `^List<&T?>?`
   without rewriting comparisons, named arguments, strings or comments.
 
-- **Next minor — standard library:** use `stamp.unix_seconds()` instead of
+- **Breaking — standard library:** use `stamp.unix_seconds()` instead of
   `time::Timestamp.seconds()` (not `tz::Gap.seconds()`), `sha256::Sha256::new()` instead of
   `sha256::new()`, and `xxhash::Xxh3::new(seed)` instead of `xxhash::xxh3_new(seed)`.
   [Migration and rationale](docs/design/simplify-library.md). Text and byte operations share UTF-8
   validation and substring search; the strings benchmark now passes text separators to text split.
+
+- **Compiler:** removed redundant lifetime annotations from 4,063 function signatures. The
+  simplified compiler sources are faster to check, with identical assembly in isolated tests.
 
 ## [0.7.1] (2026-12-15)
 
