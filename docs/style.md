@@ -6,8 +6,8 @@ library tiers see [Stability & Compatibility](stability.md). The language is def
 [foundations plan](design/foundations-plan.md); where this guide and the plan disagree, the plan
 wins and this guide has a bug.
 
-Every rule in this guide is **Live** on `main` (checked against `a6c38509`, 2026-12-14). New code
-follows it, and code you touch moves to it. The modules the compiler itself links (`lib/core`,
+Rules marked **Live** describe `main`, not necessarily the latest release. New code follows
+them, and code you touch moves to them. The modules the compiler itself links (`lib/core`,
 `lib/iter`, `lib/bytes`, `lib/xxhash`) are compiled by the bootstrap seed, so they adopt a new
 syntax rule only after a reseed.
 
