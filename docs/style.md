@@ -116,7 +116,7 @@ failed condition as a fact for the rest of the block, which removes checks after
 - **Live.** `let Some(x) = opt else { return ...; };` for a guard that unpacks, `x ?? fallback` for a
   default (the fallback may leave: `?? continue`, `?? return 0`).
 - **Live.** Elide lifetimes when there is one input reference or a `&self`:
-  `fn first(&self) -> &u8?`. Name them only when the result borrows from one of several inputs, or a
+  `fn first(&self) -> (&u8)?`. Name them only when the result borrows from one of several inputs, or a
   record holds a borrow.
 - **Live.** Field init shorthand (`Span { start, end }`), compound assignment (`n += 1`),
   `for i, x in &v` for an index with its element, `for i in n` for `0..n`.

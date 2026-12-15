@@ -1244,7 +1244,7 @@ struct C {
     last_semi_at: u64,
     last_semi_ty: u64,
     no_union: u64,
-    // Set while `&T?`'s referent is parsed: its trailing `?` is the reference's (`(&T)?`), not `T`'s.
+    // Stop before a trailing `?` so the enclosing prefix can diagnose ambiguity.
     no_option: u64,
     // Set while `result.ignore()` drops its receiver: the one place a result may be dropped.
     ignoring: u64,
@@ -20580,7 +20580,7 @@ fn borrowed_object_type<a>(c: &a mut C, ty: u64) -> u64 {
     }
     return 0;
 }
-// Whether `r` is a reference to an optional `&(T?)` and `o` the optional reference `&T?` to the same
+// Whether `r` is a reference to an optional `&(T?)` and `o` the optional reference `(&T)?` to the same
 // `T` (either mutability): the one mismatch whose two sides differ only in where the `?` binds.
 fn reference_option_swapped<a>(c: &a mut C, r: u64, o: u64) -> bool {
     if (ty_kind(&mut c, r) != 7) || !is_option_storage(&mut c, o) {
@@ -20597,9 +20597,7 @@ fn reference_option_swapped<a>(c: &a mut C, r: u64, o: u64) -> bool {
     }
     return same_type(&mut c, held_args[0], ty_arg(&mut c, o_args[0])) != 0;
 }
-// The referent of `&T` / `&mut T` / `^T`, as written: `&T?` and `^T?` are optional references and
-// boxes (the `?` applies after the `&` or `^`), so a reference to or box of an optional is spelled
-// `&(T?)` / `^(T?)`. Without the parentheses the two types read the same in a diagnostic.
+// A reference to or box of an optional needs grouping on the inside: `&(T?)` / `^(T?)`.
 fn push_source_pointee<a, b>(out: &a mut u8[], c: &b mut C, ty: u64) {
     wrap := is_option_storage(&mut c, ty);
     if wrap {
@@ -20622,7 +20620,9 @@ fn source_type_name<a>(c: &a mut C, ty: u64) -> u8[] {
         inner := type_args(&mut c, ty);
         if inner.len() == 1 {
             mut text := u8[];
-            wrap := ty_kind(&mut c, inner[0]) == 34;
+            payload := base_type(&mut c, inner[0]);
+            k := ty_kind(&mut c, payload);
+            wrap := (k == 7) || (k == 34) || (k == 38) || is_option_storage(&mut c, payload);
             if wrap {
                 text.push(40);
             }
@@ -21035,7 +21035,7 @@ fn require_store_type<a>(c: &a mut C, actual: u64, expected: u64, raw_write: boo
             }
         }
         if reference_option_swapped(&mut c, want, actual) || reference_option_swapped(&mut c, actual, want) {
-            diag_help(&mut c, "`&T?` is an optional reference, `(&T)?`; a reference to an optional is written `&(T?)`");
+            diag_help(&mut c, "`(&T)?` is an optional reference; `&(T?)` is a reference to an optional");
         }
         mut said := copy_bytes("expected `");
         wanted := source_type_name(&mut c, want);
@@ -22897,6 +22897,7 @@ fn result_union_type<a>(c: &a mut C, successes: u64[], failures: u64[]) -> u64 {
 fn parse_type<a>(c: &a mut C) -> u64 {
     // Only this level stops at `?`; types nested inside (generic arguments, parentheses) take theirs.
     stop_at_option := c.no_option.replace(0);
+    start := c.pos;
     if eat(&mut c, "!") {
         inner := parse_type(&mut c);
         return make_inferred_result(&mut c, inner);
@@ -22923,16 +22924,25 @@ fn parse_type<a>(c: &a mut C) -> u64 {
     }
     while true {
         t = type_suffixes(&mut c, t);
-        // `T??` is lexed as one `??` token (the coalesce operator): in a type it is two `?`.
-        if (stop_at_option == 0) && (kind(&mut c) == 276) {
-            advance(&mut c);
-            t = make_option_type(&mut c, t);
-            t = make_option_type(&mut c, t);
-            continue;
-        }
-        if (stop_at_option != 0) || !eat(&mut c, "?") {
+        if stop_at_option != 0 {
             break;
         }
+        suffix := kind(&mut c);
+        if (suffix != 63) && (suffix != 276) {
+            break;
+        }
+        // Only check the written prefix, never an alias's expansion or an inferred type.
+        prefix := kind_at(&mut c, start);
+        if (prefix == 38) || (prefix == 273) {
+            fail(&mut c, "group the optional reference as `(&T)?` (run `grail fmt`); use `&(T?)` for a reference to an optional");
+        }
+        if prefix == 94 {
+            fail(&mut c, "group the optional box as `(^T)?` (run `grail fmt`); use `^(T?)` for a box of an optional");
+        }
+        if (suffix == 276) || (kind_at(&mut c, c.pos - 1) == 63) {
+            fail(&mut c, "write a nested optional as `(T?)?` (run `grail fmt`); `??` is the fallback operator");
+        }
+        advance(&mut c);
         // `T?` is a compiler-synthesized optional type (`.option::Option<T>`).
         t = make_option_type(&mut c, t);
     }
@@ -23282,8 +23292,7 @@ fn parse_reference<a>(c: &a mut C) -> u64 {
         return parse_slice_reference(&mut c, mode, r);
     }
     old := c.no_union.replace(1);
-    // `&T?` is an optional reference, `(&T)?` (Rust's `Option<&T>`): the `?` is left for the type
-    // around this reference. A reference to an optional is written `&(T?)`.
+    // Leave an ungrouped `?` to the enclosing parse_type. `&(T?)` parses inside the group.
     c.no_option = 1;
     mut e := NO_TYPE;
     if dyn_type_ahead(&mut c) {
@@ -23413,8 +23422,7 @@ fn parse_type_base<a>(c: &a mut C) -> u64 {
     }
     if eat(&mut c, "^") {
         if dyn_type_ahead(&mut c) { return parse_dyn_object(&mut c); }
-        // `^T`: the owned heap box `Box<T>` is (grail-0.4.0-spec.md, 1.3). Like `&T`, `^T?` is an
-        // optional box and `^T[]` a box holding a vector.
+        // `(^T)?` is an optional box and `^T[]` a box holding a vector.
         old_union := c.no_union.replace(1);
         c.no_option = 1;
         inner := parse_type(&mut c);
@@ -71122,7 +71130,7 @@ fn expr_rest<a>(c: &a mut C, min: u64, expected: u64, lstart: u64, first: Val) -
                                 rexpected = ohint;
                             }
                             // `x == None` / `x != None` on an optional reads its tag, as a `match` does: no
-                            // None is built, so an optional reference (`&T?`) needs no source for one.
+                            // None is built, so an optional reference (`(&T)?`) needs no source for one.
                             if (c.raw == 0) && ((k == 258) || (k == 259)) && (ty != 0) && is_option_storage(&mut c, ty)
                                 && is(&mut c, "None") && (next_kind(&mut c) != 40) && (next_kind(&mut c) != 46)
                                 && (next_kind(&mut c) != 260) {

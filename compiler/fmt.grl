@@ -90,23 +90,6 @@ fn pair(c: u64, d: u64) -> u64 {
     }
     return 0;
 }
-// Whether the `??` at `i` ends a type (`u64??`, an optional of an optional) rather than being the
-// coalesce operator: what follows it is where a type ends, not an operand.
-fn type_suffix_at<a>(s: &a [u8], i: u64) -> bool {
-    n := s.len();
-    mut j := i + 2;
-    while (j < n) && ((s[j] == 32) || (s[j] == 9)) {
-        j += 1;
-    }
-    if (j >= n) || (s[j] == 10) || (s[j] == 13) {
-        return true;
-    }
-    d := s[j];
-    if (d == 58) && (j + 1 < n) && (s[j + 1] == 61) {
-        return true;
-    }
-    return (d == 61) || (d == 44) || (d == 41) || (d == 62) || (d == 59) || (d == 123) || (d == 93) || (d == 124);
-}
 fn token<a>(f: &a mut F, kind: u64, start: u64, end: u64, nl: u64, code: u64) {
     f.kind.push(kind);
     f.start.push(start);
@@ -384,10 +367,6 @@ fn scan<a, b>(f: &a mut F, s: &b [u8]) {
                     p = 0;
                 }
             }
-            // `T??` in a type is two `?`, each written against what it follows.
-            if (p == 276) && type_suffix_at(s, i) {
-                p = 0;
-            }
             // `r.*=v` is a postfix dereference and an assignment, not `r.` and `*=`.
             if (c == 42) && (s[i + 1] == 61) && (1 < i) && (s[i - 1] == 46) && (s[i - 2] != 46) {
                 p = 0;
@@ -508,6 +487,7 @@ fn mark_generics<a, b>(f: &a mut F, s: &b [u8]) {
                             // types in a bound or an argument.
                             || c == 38
                             || c == 63
+                            || c == 276
                             || c == 33
                             // `mut_ptr<^Selector>()`, `Vec<*mut T>`: pointer types.
                             || ((c == 94) && (j + 1 < n) && ((f.kind[j + 1] == 1) || punct(&f, j + 1, 40) || punct(&f, j + 1, 91)))
@@ -1967,7 +1947,100 @@ fn render_broken<a, b>(f: &a mut F, s: &b [u8], lo: u64, hi: u64, indent: u64) {
     write_range(&mut f, s, lo, hi, indent);
 }
 
-pub fn format<a>(source: &a [u8]) -> u8[] {
+// Migrate pre-0.8 optional types before laying out the line. Never treat a field initializer,
+// named argument or an expression like `&x?` as a type. If unsure, leave it for the parser.
+fn annotation(f: &F, s: &[u8], colon: u64, after: u64) -> bool {
+    if (after < f.kind.len()) && punct(f, after, 61) {
+        return true; // local declaration
+    }
+    // Look for the enclosing declaration, not an arbitrary colon in a function body.
+    mut i := colon;
+    mut brace := false;
+    while i != 0 {
+        i -= 1;
+        c := f.code[i];
+        if (c == 59) || (c == 125) || (c == 261) || (c == 257) {
+            return false;
+        }
+        if c == 123 {
+            if brace { return false; }
+            brace = true;
+        }
+        if is(f, s, i, "fn") { return !brace; }
+        if is(f, s, i, "struct") || is(f, s, i, "error") || is(f, s, i, "enum") {
+            return brace;
+        }
+    }
+    false
+}
+// Walk over one payload, skipping balanced type arguments, tuples, array lengths and slices.
+// Stop at the nearest type boundary. A raw pointer takes `?` into its pointee, not around it.
+fn option_start(f: &F, s: &[u8], q: u64, after: u64) -> u64 {
+    mut i := q;
+    mut depth := 0;
+    while i != 0 {
+        i -= 1;
+        c := f.code[i];
+        if (c == 41) || (c == 93) || ((c == 62) && (f.generic[i] == 1)) {
+            depth += 1;
+        } else if (c == 40) || (c == 91) || ((c == 60) && (f.generic[i] == 1)) {
+            if depth == 0 {
+                if (c == 60) && (f.generic[i] == 1) { return i + 1; }
+                return q;
+            }
+            depth -= 1;
+        } else if depth == 0 {
+            if (c == 256) || ((c == 58) && annotation(f, s, i, after)) {
+                return i + 1;
+            }
+            if (c == 33) || (c == 42) || (c == 267) || (c == 124) {
+                // Only a type when the surrounding annotation says so.
+                if option_start(f, s, i, after) < i {
+                    if (i + 1 < q) && is(f, s, i + 1, "mut") { return i + 2; }
+                    return i + 1;
+                }
+                return q;
+            }
+            if (f.kind[i] == 4) && (c != 38) && (c != 94) && (c != 273) && (c != 260) {
+                return q;
+            }
+            if keyword(f, s, i) { return q; }
+        }
+    }
+    q
+}
+fn grouped_options(f: &F, s: &[u8]) -> u8[] {
+    mut out := u8[];
+    mut cursor := 0;
+    mut i := 0;
+    while i < f.kind.len() {
+        q := i;
+        i += 1;
+        if !punct(f, q, 63) && !punct(f, q, 276) { continue; }
+        while (i < f.kind.len()) && (punct(f, i, 63) || punct(f, i, 276)) { i += 1; }
+        mut start := option_start(f, s, q, i);
+        while (start < q) && (f.kind[start] >= 5) { start += 1; }
+        if (start == q) || (f.start[start] < cursor) { continue; }
+        prefix := punct(f, start, 38) || punct(f, start, 273) || punct(f, start, 94);
+        mut count := 0;
+        for t in q..i { count += f.end[t] - f.start[t]; }
+        if !prefix && (count == 1) { continue; }
+        put(&mut out, s[cursor..f.start[start]]);
+        for _ in count - 1 + prefix.u64() { out.push(40); }
+        put(&mut out, s[f.start[start]..f.start[q]]);
+        for j in count {
+            if prefix || (j != 0) { out.push(41); }
+            out.push(63);
+        }
+        cursor = f.end[i - 1];
+    }
+    if cursor != 0 { put(&mut out, s[cursor..]); }
+    out
+}
+pub fn format(source: &[u8]) -> u8[] {
+    format_source(source, true)
+}
+fn format_source(source: &[u8], migrate: bool) -> u8[] {
     mut f := F {
         kind: u64[],
         start: u64[],
@@ -1983,6 +2056,10 @@ pub fn format<a>(source: &a [u8]) -> u8[] {
     };
     scan(&mut f, source);
     mark_generics(&mut f, source);
+    if migrate {
+        grouped := grouped_options(&f, source);
+        if grouped.len() != 0 { return format_source(&grouped, false); }
+    }
     mark_pipes(&mut f, source);
     layout(&mut f, source);
     count := f.lfirst.len();

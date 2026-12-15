@@ -136,7 +136,7 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
   - `string` is an owned heap-allocated UTF-8 buffer (`s += t` appends).
   - Text has byte length (`s.len()`) and no integer subscript (`s[i]` is rejected). Use
     `s.bytes()[i]`, `s.chars()`, or `s.char_indices()`. Slicing `s[a..b]` traps unless both ends
-    fall on UTF-8 character boundaries; `s.get(a..b)` returns `&str?`.
+    fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`.
   - Validate external bytes once with `strings::validate(bytes)` (`&str`) or `strings::decode(vec)`
     (`string`), returning `strings::Utf8Error` on failure.
 - **Maps:** `[K: V]` (backed by `hashmap::Map<K, V>`, compact insertion-ordered keyed SipHash map).
@@ -671,8 +671,11 @@ fn main() {
 
 ### Types
 
-- **Optional:** `T?`, with constructors `Some(value)` and `None`. Note precedence in types: `&T?`
-  means `(&T)?` (use `&(T?)` for a reference to an optional); `T??` means `(T?)?`.
+- **Optional:** `T?`, with constructors `Some(value)` and `None`. Group an optional reference
+  `(&T)?` or box `(^T)?` to distinguish it from a reference `&(T?)` or box `^(T?)` holding an
+  optional. Nest optionals as `(T?)?`. Ungrouped `&T?`, `^T?` and `T??` are errors, including
+  mutable and named borrows. This affects types only: `&x?` still propagates before borrowing.
+  A raw pointer takes the suffix into its pointee: `*T?` is `*(T?)`; `(*T)?` is optional.
 - **Explicit result:** `E!T` or multi-error `(E1 | E2)!T`. Public (`pub`), `pub(crate)`, `extern`,
   and interface functions must declare their error sets explicitly.
 - **Inferred result (module-private only):** `!T` infers the union of error types returned or

@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Next minor — group optional types:** change `&T?` to `(&T)?`, `^T?` to `(^T)?` and
+  `T??` to `(T?)?`. Run `grail fmt` then `grail check`; manually group any remaining cases in
+  complex types. `&(T?)` and `^(T?)` refer to or own an optional, as before. Expression `?`
+  and `??` are unchanged.
+
 - **Next minor — standard library:** use `stamp.unix_seconds()` instead of
   `time::Timestamp.seconds()` (not `tz::Gap.seconds()`), `sha256::Sha256::new()` instead of
   `sha256::new()`, and `xxhash::Xxh3::new(seed)` instead of `xxhash::xxh3_new(seed)`.

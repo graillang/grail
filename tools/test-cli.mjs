@@ -283,11 +283,34 @@ for (const name of ['v04_syntax.grl', 'v04_exits.grl', 'v04_strings.grl', 'v04_e
   run(['fmt', tight]);
   assert.equal(readFileSync(tight, 'utf8'), enums, 'tight `.Variant` and `..` are spaced as operands'); checks++;
 }
-// `??`, `&=`, `|=` and `^=` written tight are spaced as operators, and `u64??` stays a type.
+// Rewrite type sites only. In particular `&x?` in an expression borrows *after* propagation.
+{
+  const path = join(work, 'group-options.grl');
+  const legacy = `struct Node { next: ^Node?, deep: u64?? }
+fn get<a>(x: &a u64?, y: &mut u64?, z: &u64??) -> &a u64? {
+    n: [3]f32?? = None;
+    r := &value?;
+    y := Obj { value: &value? };
+    call(label: &value?);
+    println("&T? T??"); // &T? T??
+    value??fallback
+}
+`;
+  writeFileSync(path, legacy);
+  run(['fmt', path]);
+  const grouped = readFileSync(path, 'utf8');
+  for (const token of ['next: (^Node)?', 'deep: (u64?)?', 'x: (&a u64)?', 'y: (&mut u64)?',
+    'z: ((&u64)?)?', '-> (&a u64)?', 'n: ([3]f32?)?', 'r := &value?;', 'value: &value?',
+    'call(label: &value?)', '"&T? T??"', '// &T? T??', 'value ?? fallback']) {
+    assert.ok(grouped.includes(token), `${token} missing after migration:\n${grouped}`); checks++;
+  }
+  run(['fmt', '--check', path]);
+}
+// `??`, `&=`, `|=` and `^=` written tight are spaced as operators.
 {
   const exits = readFileSync(join(root, 'tests/fmt/v04_exits.grl'), 'utf8');
   const tight = join(work, 'v04_exits_tight.grl');
-  writeFileSync(tight, exits.replaceAll(' ?? ', '??').replaceAll(' &= ', '&=').replaceAll(' |= ', '|=').replaceAll(' ^= ', '^='));
+  writeFileSync(tight, exits.replace('(u64?)?', 'u64??').replaceAll(' ?? ', '??').replaceAll(' &= ', '&=').replaceAll(' |= ', '|=').replaceAll(' ^= ', '^='));
   run(['fmt', tight]);
   assert.equal(readFileSync(tight, 'utf8'), exits, 'tight `??` / `&=` / `|=` / `^=` are spaced as operators'); checks++;
   const ops = readFileSync(join(root, 'tests/fmt/v04_ops.grl'), 'utf8');
