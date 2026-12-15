@@ -1239,7 +1239,7 @@ function proveCapabilityAcrossInstantiation() {
 function proveNamingIsTotal() {
   const source = readFileSync(join(root, 'compiler/native.grl'), 'utf8');
   const body = name => {
-    const at = source.indexOf(`fn ${name}<`);
+    const at = source.search(new RegExp(`^fn ${name}(?:<|\\()`, 'm'));
     assert.ok(at >= 0, `compiler/native.grl: no ${name}`);
     let depth = 0;
     let i = source.indexOf('{', at);
