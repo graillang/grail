@@ -23,6 +23,10 @@ syntax rule only after a reseed.
 4. **Concise, not cryptic.** Name a constant instead of writing `58`; split a function before it
    needs a map.
 5. **Layout is the formatter's job.** Run `grail fmt` on what you touch. 100 columns, 4 spaces.
+6. **One default per intent.** Prefer the spelling that shows the contract with the least noise.
+   Similar-looking operations with different ownership, failure or cost are not synonyms.
+7. **Measure both speeds.** Check build time and run time separately; a spelling change should
+   not add work on the hot path. See the [decision record](design/simplification.md).
 
 ## Naming
 
@@ -113,8 +117,11 @@ failed condition as a fact for the rest of the block, which removes checks after
 
 - **Live.** `if`, `match` and `loop` (with `break value`) are expressions. Bind their result instead
   of assigning a `mut` in each branch.
-- **Live.** `let Some(x) = opt else { return ...; };` for a guard that unpacks, `x ?? fallback` for a
-  default (the fallback may leave: `?? continue`, `?? return 0`).
+- **Live.** Propagate with `?`. For one fallback write `x := opt ?? fallback` (including
+  `?? continue` or `?? return 0`). Use `let … else` for a richer pattern or a recovery block.
+- **Live.** Put `?` outside the group for an optional reference `(&T)?`, optional box `(^T)?`
+  or nested optional `(T?)?`. `&(T?)` borrows an optional. `&x?` in an expression borrows
+  the successful value after propagation.
 - **Live.** Elide lifetimes when there is one input reference or a `&self`:
   `fn first(&self) -> (&u8)?`. Name them only when the result borrows from one of several inputs, or a
   record holds a borrow.
@@ -136,7 +143,9 @@ failed condition as a fact for the rest of the block, which removes checks after
   report errors carry one `errs::Report` and add `context` on the way up.
 - **Live.** Library code returns recoverable failures; it does not trap on input it was handed.
   Traps are for broken invariants.
-- **Live.** `errdefer` undoes partial work only on an error exit; `defer` runs on every exit.
+- **Live.** `errdefer` undoes partial work only on an error exit; `defer` runs on ordinary scope exits, including
+  error returns. Neither unwinds a trap. Use `Drop` for routine destruction and `linear` when
+  the caller must explicitly resolve the resource.
 
 ```grl
 error ParseError {

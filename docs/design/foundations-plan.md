@@ -72,6 +72,10 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
 
 ### Errors and results
 
+- The [simplification review](simplification.md) requires one default per intent and separate
+  compile-time and runtime evidence. Group optional references `(&T)?`, boxes `(^T)?` and nested
+  optionals `(T?)?`; `??` never constructs a type.
+
 - `?`, `??` and `expect(reason)` work only on results (`E!T`, inferred `!T`) and optionals (`T?`),
   the only spellings of those types, and choose the
   branch by tag, never by declaration order or payload type. Other sums use `match`.

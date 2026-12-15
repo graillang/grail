@@ -44,7 +44,9 @@ never resolve and never use the network. `docs/design/package-manager.md` is the
 on the header line, spaces around binary operators, struct/enum fields one per line, short struct
 literals on one line, at most one blank line, comments preserved, and lines over 100 columns
 broken at the outermost bracket with one argument per line (long strings/comments are kept).
-Formatting is idempotent and does not change meaning: formatted compiler sources compile to
+Formatting also migrates recognizable legacy optional type declarations to the grouped spelling
+(see the [migration guide](../docs/design/simplification.md)). Formatting is idempotent and
+does not change meaning: formatted compiler sources compile to
 byte-identical assembly. It is a token-level pretty-printer, not yet an expression reflow engine
 (e.g. it does not split long operator chains).
 
