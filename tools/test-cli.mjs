@@ -176,6 +176,15 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   assert.equal(readFileSync(derived, 'utf8'), "use hash;\n\n@derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'and the result is a fixed point');
   const checked = run(['check', derived], undefined, false);
   assert.equal(checked.status, 0, `the formatted file does not check:\n${checked.stdout}${checked.stderr}`);
+  // `extern "C" [as "..."] fn ... { ... }` keeps declaration-header state until `fn` so exported
+  // C callbacks format as blocks and reach a fixed point in one pass.
+  const extCb = join(work, 'extern-callback.grl');
+  writeFileSync(extCb, 'extern "C" fn add1(x: u64) -> u64 { x + 1 }\n@no_alloc @no_block extern "C" as "cb_v1" fn cb(x: u64) -> u64 { x + 2 }\nfn main() {}\n');
+  const extExpected = 'extern "C" fn add1(x: u64) -> u64 {\n    x + 1\n}\n@no_alloc @no_block extern "C" as "cb_v1" fn cb(x: u64) -> u64 {\n    x + 2\n}\nfn main() {}\n';
+  run(['fmt', extCb]);
+  assert.equal(readFileSync(extCb, 'utf8'), extExpected, 'fmt lays out extern "C" fn bodies as blocks');
+  run(['fmt', extCb]);
+  assert.equal(readFileSync(extCb, 'utf8'), extExpected, 'extern "C" fn formatting is a fixed point');
   // A file the scanner cannot finish is refused and left as it is; the other files still format.
   const unclosed = join(work, 'unclosed.grl');
   const messyToo = join(work, 'messy-too.grl');

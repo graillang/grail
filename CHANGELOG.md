@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Formatter & Windows Winsock fixes:** `grail fmt` now preserves declaration-header state across
+  `extern "C" [lib "..."] [as "..."] [blocking|nonblocking] fn ... { ... }` prefixes so exported C
+  callbacks format as blocks and reach a fixed point in one pass. On Windows, `connect`, `bind`,
+  `listen`, `getsockname` and `WSAIoctl` now mask their 32-bit `int` return values against
+  `SOCKET_ERROR` (`0xffffffff`) instead of 64-bit `-1`, fixing missed `WSAEADDRINUSE` and socket
+  bind/listen errors on Windows x86-64 and ARM64.
+
 - **Effect bounds on `cfn` & macOS linker search paths:** `cfn<no_alloc, no_block, ...>(...)`
   now accepts the same invocation effect bounds as `fn<...>`: indirect C calls through a bounded
   `cfn` satisfy `@no_alloc` / `@no_block` / `@no_panic` / `@deterministic` directly (with
