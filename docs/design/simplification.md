@@ -2,7 +2,9 @@
 
 Applies to the next minor after 0.7.1. See the [reference](../reference.md),
 [style guide](../style.md), [contracts](simplify-contracts.md) and
-[library migration](simplify-library.md). This is a decision record, not a second grammar.
+[library migration](simplify-library.md). The [performance report](simplify-speed.md) gives
+paired build, run and check times with reproduction commands. This is a decision record, not a
+second grammar.
 
 ## Review rule
 
