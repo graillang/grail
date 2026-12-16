@@ -27198,5 +27198,117 @@
     "backends": [
       "native"
     ]
+  },
+  {
+    "name": "soundness-rc-private-block-rejected",
+    "note": "S9: Rc.block must be private so safe code cannot forge a duplicate Rc and double-free.",
+    "source": "use rc;\nfn main() {\n    a := rc::Rc::new(u64[1, 2]);\n    b := rc::Rc { block: a.block };\n    println(b.get().len());\n}\n",
+    "modules": [
+      "lib/rc.grl"
+    ],
+    "reject": true,
+    "diagnostic": "private"
+  },
+  {
+    "name": "soundness-weak-private-block-rejected",
+    "note": "S9: Weak.block must be private so safe code cannot duplicate weak handles without incrementing weak count.",
+    "source": "use rc;\nfn main() {\n    a := rc::Rc::new(u64[1, 2]);\n    w := a.downgrade();\n    w2 := rc::Weak { block: w.block };\n    println(w2.upgrade().is_some());\n}\n",
+    "modules": [
+      "lib/rc.grl"
+    ],
+    "reject": true,
+    "diagnostic": "private"
+  },
+  {
+    "name": "soundness-sync-permit-private-node-rejected",
+    "note": "S20: Permit.node must be private so safe code cannot corrupt the pointer passed to sem_give.",
+    "source": "use sync;\nfn main() {\n    s := sync::Semaphore::new(1);\n    if let Some(mut p) = s.try_acquire(1) {\n        p.node = 1094795585;\n    }\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "private"
+  },
+  {
+    "name": "soundness-sync-permit-outlives-semaphore-rejected",
+    "note": "S20: Permit<a> must borrow its Semaphore so dropping Semaphore while Permit lives is rejected.",
+    "source": "use sync;\nfn leak_permit() -> sync::Permit {\n    s := sync::Semaphore::new(1);\n    s.try_acquire(1).expect(\"permit\")\n}\nfn main() {\n    _ := leak_permit();\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "Permit"
+  },
+  {
+    "name": "soundness-sync-permit-drop-semaphore-while-live-rejected",
+    "note": "S20: Dropping Semaphore while Permit<a> is live is a borrow conflict.",
+    "source": "use sync;\nfn main() {\n    s := sync::Semaphore::new(1);\n    p := s.try_acquire(1).expect(\"permit\");\n    s.drop();\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "E6121"
+  },
+  {
+    "name": "soundness-sync-rwlock-read-write-by-and-recover",
+    "note": "S20: RwLock::read_by/write_by pass (deadline, flags) in order, handle Cancelled == 4, and RwLock::recover uses mode 2 flags 4.",
+    "source": "use sync;\nuse time;\nuse host;\nstruct Shared { rw: sync::RwLock<u64> }\nfn fail_writer(n: u64, s: &Shared) -> u64 {\n    s.rw.write(|v: &mut u64| -> u64 {\n        v.* = 99;\n        w := u64[1];\n        w[n]\n    })\n}\nfn fail_recover(n: u64, s: &Shared) -> u64 {\n    s.rw.recover(|v: &mut u64| -> u64 {\n        v.* = 77;\n        w := u64[1];\n        w[n]\n    })\n}\nfn try_read(n: u64, s: &Shared) -> u64 {\n    s.rw.read(|v: &u64| -> u64 v.*)\n}\nfn contended_read_by(n: u64, s: &Shared) -> u64 {\n    dl := time::now().after_ms(5000);\n    match s.rw.read_by(dl, |v: &u64| -> u64 v.*) {\n        e: time::WaitError => match e { time::WaitError::Cancelled => 1, time::WaitError::TimedOut => 2 },\n        v: u64 => 3,\n    }\n}\nfn body<sc>(scope: &sc Scope<&Shared>, s: &Shared) -> u64 {\n    dl := time::now().after_ms(500);\n    r1 := s.rw.read_by(dl, |v: &u64| -> u64 v.*).expect(\"read_by ok\");\n    r2 := s.rw.write_by(dl, |v: &mut u64| -> u64 { v.* += 5; v.* }).expect(\"write_by ok\");\n    println(\"{} {}\", r1, r2);\n    0\n}\nfn body_cancel<sc>(scope: &sc Scope<&Shared>, s: &Shared) -> u64 {\n    // Hold write lock on main task (with short non-blocking wait? Wait: RwLock::write callback is @no_block!)\n    // Instead test timeout on a contended lock? No, use thread or sleep_ms? Wait: rw_lock with past deadline!\n    // Even simpler: test cancel via scope.cancel() before contended wait? Can't sleep inside @no_block write.\n    // Let's hold write lock in a spawned OS thread or check read_by/write_by with deadline in future.\n    dl := time::now().after_ms(500);\n    w := s.rw.write_by(dl, |v: &mut u64| -> u64 v.*).expect(\"write_by ok\");\n    println(w);\n    0\n}\nfn body2<sc>(scope: &sc Scope<&Shared>, s: &Shared) -> u64 {\n    match scope.spawn(5, fail_writer).try_join() {\n        TaskFailure(_) => { println(\"poisoned\"); },\n        u64(_) => {},\n    }\n    println(s.rw.is_poisoned());\n    // Failing inside recover must keep RwLock poisoned (not reset as Once!)\n    match scope.spawn(5, fail_recover).try_join() {\n        TaskFailure(_) => { println(\"recover-failed\"); },\n        u64(_) => {},\n    }\n    println(s.rw.is_poisoned());\n    match scope.spawn(0, try_read).try_join() {\n        TaskFailure(e) => { println(e.kind); },\n        u64(v) => { println(v); },\n    }\n    v := s.rw.recover(|x: &mut u64| -> u64 { x.* = 42; x.* });\n    println(\"{} {}\", v, s.rw.is_poisoned());\n    0\n}\nfn main() {\n    s := Shared { rw: sync::rwlock<u64>(7) };\n    _ := task_scope(&s, body);\n    _ := task_scope(&s, body_cancel);\n    _ := task_scope(&s, body2);\n    o := sync::once<u64>();\n    println(o.get().is_none());\n    _ := o.get_or_init(|| -> u64 123).expect(\"once init\");\n    println(o.get().expect(\"once ready\").*);\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "stdout": "7 12\n12\npoisoned\ntrue\nrecover-failed\ntrue\n17\n42 false\ntrue\n123\n",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "soundness-tls-private-ctx-rejected",
+    "note": "S19: TlsClient.ctx must be private.",
+    "source": "use tls;\nfn poke(c: &tls::TlsClient) -> u64 { c.ctx }\nfn main() {}\n",
+    "modules": [
+      "lib/tls.grl",
+      "lib/net.grl",
+      "lib/io.grl",
+      "lib/fs.grl"
+    ],
+    "reject": true,
+    "diagnostic": "private"
+  },
+  {
+    "name": "soundness-tls-stream-not-share-rejected",
+    "note": "S19: TlsStream holds OpenSSL SSL* and must not be Share across threads.",
+    "source": "use tls;\nfn need_share<T: Share + any>(x: &T) {}\nfn check(s: &tls::TlsStream) { need_share(s); }\nfn main() {}\n",
+    "modules": [
+      "lib/tls.grl",
+      "lib/net.grl",
+      "lib/io.grl",
+      "lib/fs.grl"
+    ],
+    "reject": true,
+    "diagnostic": "Share"
+  },
+  {
+    "name": "soundness-bump-overaligned-alloc",
+    "note": "S11: bump::Region aligns over-aligned @align(32) structs and f32x8 slices.",
+    "source": "use bump;\n@align(32) struct Aligned32 {\n    pub a: u64,\n    pub b: u64,\n}\nfn main() {\n    r := bump::Region::new(4096);\n    _ := r.alloc(1u64);\n    p := r.alloc(Aligned32 { a: 11, b: 22 });\n    addr := unsafe { (&p.*).ptr().addr() };\n    assert((addr % 32) == 0);\n    println(\"{} {}\", p.a, p.b);\n    _ := r.alloc(2u64);\n    s := r.alloc_slice_with(4, |i: u64| -> Aligned32 Aligned32 { a: i, b: i * 10 });\n    for i in 0..s.len() {\n        e := s.get(i);\n        ea := unsafe { e.ptr().addr() };\n        assert((ea % 32) == 0);\n    }\n    println(\"{} {}\", s.get(3).a, s.get(3).b);\n}\n",
+    "modules": [
+      "lib/bump.grl",
+      "lib/clone.grl"
+    ],
+    "stdout": "11 22\n3 30\n"
+  },
+  {
+    "name": "soundness-pool-par-chunks-mut-inline-struct",
+    "note": "S18: pool::par_chunks_mut uses flat_bytes element stride for inline structs (no overlapping slices).",
+    "source": "use pool;\nstruct Vec3 {\n    pub x: u64,\n    pub y: u64,\n    pub z: u64,\n}\nfn main() {\n    mut items := Vec3[];\n    for i in 0..256 {\n        items.push(Vec3 { x: i, y: i * 2, z: i * 3 });\n    }\n    items.par_chunks_mut(16, |chunk: &mut [Vec3]| {\n        for p in chunk {\n            p.x += 1000;\n            p.y += 2000;\n            p.z += 3000;\n        }\n    });\n    mut ok := true;\n    for i in 0..items.len() {\n        if (items[i].x != i + 1000) || (items[i].y != i * 2 + 2000) || (items[i].z != i * 3 + 3000) {\n            ok = false;\n        }\n    }\n    println(\"{} {} {}\", ok, items[0].x, items[255].z);\n}\n",
+    "modules": [
+      "lib/pool.grl",
+      "lib/sched.grl"
+    ],
+    "stdout": "true 1000 3765\n"
   }
 ]

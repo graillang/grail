@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Phase 0A soundness hardening (stdlib & runtime memory safety):**
+  - Made `rc::Rc.block`, `rc::Weak.block`, `sync::Permit.token`/`.node`, and `tls::TlsClient.ctx` private, eliminating safe double-free and raw-pointer corruption; tied `sync::Permit<a>` to `&a Semaphore` so dropping a semaphore while a permit is live is rejected (`E6121`); added a non-`Share` `TlsSessionToken` handle on `tls::TlsStream`.
+  - Fixed `sync::RwLock::read_by`/`write_by` swapped `(deadline, flags)` arguments and `Cancelled == 4` fallthrough, fixed `sync::RwLock::recover` registering as `Once` kind 5 instead of `RwLock` write mode 2 / flags 4, and upgraded `sync::Once<T>::get` + `rt_once_finish` to Release/Acquire atomic synchronization (`host::once_state`).
+  - Fixed `pool::par_chunks_mut` / `par_chunks_mut_at` (`parallel_split_builtin`) to pass `flat_bytes` element stride for inline structs, arrays, and enums instead of hardcoded 8 bytes.
+  - Fixed `bump::Region` over-aligned allocation (`plain_align`, aligned slice stride, and `ptr_check_aligned` in `write_plain`).
+  - Hardened `lib/authority.grl`: fixed `normalize("C:foo")` -> `"C:/foo"`, rejected symlink traversal at or beneath granted roots via `fs::symlink_metadata`, and restricted `Authority` socket operations (`read_fd`, `write_fd`, `close`, `port`, `accept`) to runtime-tracked user TCP sockets (`host::is_socket_fd`).
+
 - **Semantic refinement prover and validator upgrade (`compiler/native.grl`, `compiler/validate.grl`):**
   - Replaced rigid token-shape atom parsing with balanced parenthesized, commutative (`c + x`), and wrap-sound same-sign chained (`x + 1 + 2`, `n - 1 - 1`) linear expression parsing across predicates, guards, indexing, and `for` ranges (including inclusive `a..=b`).
   - Added `!=` comparison atoms (`u != 0` / `!(u == 0)` implies `0 < u` on `u64` / `.len()`, never on signed types; `where x != 0` / `where a != b` discharged from `<`, `>`, or `!=` facts) and De Morgan negation for `!(a || b)` and `else` / early-return guards (`if a || b { return; }`).

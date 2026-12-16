@@ -5187,7 +5187,7 @@ fn f_host_once_begin(o: u64) -> u64 {
 }
 fn rt_once_finish(o: u64, state: u64) -> u64 {
     rt_q_lock(o);
-    raw_store(o + 8, state);
+    raw_atomic_store_release(o + 8, state);
     while true {
         h := rt_q_pop(o);
         if h == 0 {
@@ -5204,6 +5204,9 @@ fn rt_once_reset(o: u64) -> u64 {
 fn f_host_once_done(o: u64) -> u64 {
     rt_held_drop(o, 5);
     return rt_once_finish(o, 2);
+}
+fn f_host_once_state(o: u64) -> u64 {
+    return raw_atomic_load(o + 8);
 }
 
 // ---- cancellable sleep ---------------------------------------------------------------------------
@@ -9616,7 +9619,85 @@ fn f_host_write_fd(fd: u64, data: u64) -> u64 {
     rt_view_free(data);
     return done;
 }
+// Track user-created TCP socket descriptors in infrastructure pages (raw_state() + 3224 lock,
+// + 3232 head of linked 4096-byte pages: word 0 = next page, word 1 = count <= 510, words 2.. = fds)
+// so Authority socket operations cannot forge arbitrary FDs (stdio, files, runtime epoll/eventfd).
+fn rt_sock_fd_add(fd: u64) -> u64 {
+    lock := raw_state() + 3224;
+    head_slot := raw_state() + 3232;
+    rt_spin_lock(lock);
+    mut p := raw_load(head_slot);
+    while p != 0 {
+        n := raw_load(p + 8);
+        mut i := 0;
+        while i < n {
+            if raw_load(p + 16 + i * 8) == fd {
+                rt_spin_unlock(lock);
+                return 0;
+            }
+            i += 1;
+        }
+        if n < 510 {
+            raw_store(p + 16 + n * 8, fd);
+            raw_store(p + 8, n + 1);
+            rt_spin_unlock(lock);
+            return 0;
+        }
+        p = raw_load(p);
+    }
+    page := raw_map(4096);
+    raw_store(page, raw_load(head_slot));
+    raw_store(page + 8, 1);
+    raw_store(page + 16, fd);
+    raw_store(head_slot, page);
+    rt_spin_unlock(lock);
+    return 0;
+}
+fn rt_sock_fd_del(fd: u64) -> u64 {
+    lock := raw_state() + 3224;
+    head_slot := raw_state() + 3232;
+    rt_spin_lock(lock);
+    mut p := raw_load(head_slot);
+    while p != 0 {
+        n := raw_load(p + 8);
+        mut i := 0;
+        while i < n {
+            if raw_load(p + 16 + i * 8) == fd {
+                last := n - 1;
+                raw_store(p + 16 + i * 8, raw_load(p + 16 + last * 8));
+                raw_store(p + 8, last);
+                rt_spin_unlock(lock);
+                return 0;
+            }
+            i += 1;
+        }
+        p = raw_load(p);
+    }
+    rt_spin_unlock(lock);
+    return 0;
+}
+fn f_host_is_socket_fd(fd: u64) -> u64 {
+    lock := raw_state() + 3224;
+    head_slot := raw_state() + 3232;
+    rt_spin_lock(lock);
+    mut p := raw_load(head_slot);
+    while p != 0 {
+        n := raw_load(p + 8);
+        mut i := 0;
+        while i < n {
+            if raw_load(p + 16 + i * 8) == fd {
+                rt_spin_unlock(lock);
+                return 1;
+            }
+            i += 1;
+        }
+        p = raw_load(p);
+    }
+    rt_spin_unlock(lock);
+    return 0;
+}
 fn f_host_close(fd: u64) -> u64 {
+    rt_sock_fd_del(fd);
     rt_fd_forget(fd);
     r := rt_syscall(3, fd, 0, 0);
     if rt_error(r) {
@@ -10231,6 +10312,7 @@ fn f_host_tcp_listen(port: u64) -> u64 {
     if rt_error(rt_syscall(50, fd, 128, 0)) {
         rt_abort();
     }
+    rt_sock_fd_add(fd);
     return fd;
 }
 fn f_host_tcp_bind(host: u64, port: u64) -> u64 {
@@ -10247,6 +10329,7 @@ fn f_host_tcp_bind(host: u64, port: u64) -> u64 {
         f_host_close(fd);
         return l;
     }
+    rt_sock_fd_add(fd);
     return fd;
 }
 fn f_host_tcp_port(fd: u64) -> u64 {
@@ -10279,6 +10362,7 @@ fn f_host_tcp_accept(fd: u64) -> u64 {
             if rt_error(c) {
                 rt_abort();
             }
+            rt_sock_fd_add(c);
             return c;
         }
     }
@@ -10313,6 +10397,7 @@ fn f_host_tcp_connect(host: u64, port: u64) -> u64 {
         r := rt_syscall(42, fd, addr, 16);
         if (r == 0) + (r == 0.wrap_sub(106)) {
             rt_free(addr);
+            rt_sock_fd_add(fd);
             return fd;
         } // connected / EISCONN
         if (r == 0.wrap_sub(115)) + (r == 0.wrap_sub(114)) {

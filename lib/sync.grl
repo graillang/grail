@@ -373,10 +373,8 @@ impl<T> RwLock<T> {
         f: Fn<no_block>(&T) -> R
     ) -> time::WaitError!R {
         at := address(self.cell);
-        node := unsafe { host::rw_lock(at, 1, 1, deadline.millis()) };
-        if node < 4 {
-            time::wait_answer(node)?;
-        }
+        node := unsafe { host::rw_lock(at, 1, deadline.millis(), 1) };
+        time::wait_answer(node)?;
         r := f(self.shared());
         unsafe {
             host::rw_release(node, 1);
@@ -389,10 +387,8 @@ impl<T> RwLock<T> {
         f: FnMut<no_block>(&mut T) -> R
     ) -> time::WaitError!R {
         at := address(self.cell);
-        node := unsafe { host::rw_lock(at, 2, 1, deadline.millis()) };
-        if node < 4 {
-            time::wait_answer(node)?;
-        }
+        node := unsafe { host::rw_lock(at, 2, deadline.millis(), 1) };
+        time::wait_answer(node)?;
         r := f(self.exclusive());
         unsafe {
             host::rw_release(node, 2);
@@ -401,7 +397,7 @@ impl<T> RwLock<T> {
     }
     pub fn recover<R: Owned>(&self, f: FnMut<no_block>(&mut T) -> R) -> R {
         at := address(self.cell);
-        node := unsafe { host::rw_lock(at, 3, 0, 0) };
+        node := unsafe { host::rw_lock(at, 2, 0, 4) };
         r := f(self.exclusive());
         unsafe {
             host::rw_release(node, 3);
@@ -730,11 +726,12 @@ impl Semaphore {
 // transferable nor shareable: the permits stay with the task or thread that took them, whose
 // failure gives them back.
 handle PermitToken;
-pub struct Permit {
-    pub token: PermitToken,
-    pub node: u64
+pub struct Permit<a> {
+    sem: &a Semaphore,
+    token: PermitToken,
+    node: u64
 }
-impl Drop for Permit {
+impl<a> Drop for Permit<a> {
     fn drop(&mut self) {
         unsafe {
             host::sem_give(self.node);
@@ -790,13 +787,13 @@ impl Semaphore {
         }
         r
     }
-    pub fn try_acquire(&self, permits: u64) -> Permit? {
+    pub fn try_acquire<a>(&a self, permits: u64) -> (Permit<a>)? {
         node := unsafe { host::sem_try(address(self.cell), permits) };
         if node == 0 {
             return None;
         }
         mut token: PermitToken;
-        Some(Permit { token: token, node: node })
+        Some(Permit { sem: self, token: token, node: node })
     }
 }
 
@@ -846,7 +843,7 @@ impl<T> Once<T> {
         self.value()
     }
     pub fn get(&self) -> (&T)? {
-        done := unsafe { self.cell.add(1).read() };
+        done := unsafe { host::once_state(address(self.cell)) };
         if done == 2 {
             return Some(self.value());
         }

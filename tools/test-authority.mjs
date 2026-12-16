@@ -1,6 +1,6 @@
 // Authority/capability model: path containment, gated read/write/spawn round trips, and the
 // --deny-ambient-host compiler switch. Run: bun tools/test-authority.mjs [TARGET]
-import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { root, hostTarget, targetName, buildCompiler, assemble, execute } from './native.mjs';
@@ -55,8 +55,8 @@ function ok(label, condition, detail) {
   assert.equal(compiled.result.status, 0, `containment: compilation failed\n${compiled.result.stdout}${compiled.result.stderr}`);
   const result = run(build(compiled, 'containment'), compiled.directory);
   assert.equal(result.status, 0, `containment: ${result.signal}: ${result.stdout}${result.stderr}`);
-  assert.equal(result.stdout.toString(), '57\ncontainment ok\n', 'containment: case count or a verdict changed');
-  checks += 57;
+  assert.equal(result.stdout.toString(), '60\ncontainment ok\n', 'containment: case count or a verdict changed');
+  checks += 60;
 }
 
 // ---- 2. gated read/write/spawn/socket round trip in a scratch directory ----
@@ -164,6 +164,56 @@ function ok(label, condition, detail) {
     'gated io roundtrip: stdout changed',
   );
   ok('gated io escape', !existsSync(join(gio.directory, '../escape_dir')), 'denied mkdir created directory outside root');
+}
+
+// ---- 5. S23: symlink traversal and arbitrary raw-FD forgery are refused ----
+{
+  const symDir = join(work, 'symlink-and-fd');
+  mkdirSync(join(symDir, 'root'), { recursive: true });
+  writeFileSync(join(symDir, 'secret.txt'), 'top-secret\n');
+  symlinkSync(join(symDir, 'secret.txt'), join(symDir, 'root/escape_link'));
+  symlinkSync(symDir, join(symDir, 'root/dir_link'));
+  const probePath = join(symDir, 'probe.grl');
+  writeFileSync(probePath, `use authority;
+fn is_denied_bytes(r: authority::Error!u8[]) -> u64 {
+    match r {
+        e: authority::Error => match e { authority::Error::Denied => 1, _ => 0 },
+        u8[] => 0,
+    }
+}
+fn is_denied_unit(r: authority::Error!()) -> u64 {
+    match r {
+        e: authority::Error => match e { authority::Error::Denied => 1, _ => 0 },
+        () => 0,
+    }
+}
+fn is_denied_u64(r: authority::Error!u64) -> u64 {
+    match r {
+        e: authority::Error => match e { authority::Error::Denied => 1, _ => 0 },
+        u64 => 0,
+    }
+}
+fn main() {
+    a := authority::Authority::open("root").expect("open root");
+    d1 := is_denied_bytes(a.read_file("escape_link"));
+    d2 := is_denied_unit(a.write_file("escape_link", "pwned"));
+    d3 := is_denied_bytes(a.read_file("dir_link/secret.txt"));
+    d4 := is_denied_unit(a.remove_file("escape_link"));
+    s := authority::Authority::sockets();
+    f1 := is_denied_bytes(s.read_fd(0, 1));
+    f2 := is_denied_u64(s.write_fd(1, "x"));
+    f3 := is_denied_unit(s.close(0));
+    f4 := is_denied_unit(s.close(9999));
+    println("{} {} {} {} {} {} {} {}", d1, d2, d3, d4, f1, f2, f3, f4);
+}
+`);
+  const compiled = compile('symlink-and-fd', probePath, { deny: true });
+  assert.equal(compiled.result.status, 0, `symlink-and-fd compile failed\n${compiled.result.stdout}${compiled.result.stderr}`);
+  const res = run(build(compiled, 'symlink-and-fd'), symDir);
+  assert.equal(res.status, 0, `symlink-and-fd run failed: ${res.signal}\n${res.stdout}${res.stderr}`);
+  assert.equal(res.stdout.toString(), '1 1 1 1 1 1 1 1\n', 'symlink/fd refusal verdicts mismatch');
+  assert.equal(readFileSync(join(symDir, 'secret.txt'), 'utf8'), 'top-secret\n', 'secret file was modified through symlink');
+  checks += 8;
 }
 
 console.log(`${target}: ${checks} authority checks passed (containment, gated round trip, --deny-ambient-host)`);

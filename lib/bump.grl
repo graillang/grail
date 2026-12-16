@@ -35,20 +35,30 @@ impl Region {
 
     // Reserve the whole run before any callback (which can itself allocate). Check before
     // multiplying. Empty runs use the end address and can never be dereferenced.
-    fn take(&self, count: u64, stride: u64) -> u64 {
+    fn take(&self, count: u64, stride: u64, align: u64) -> u64 {
+        if MAX_ALIGN < align {
+            return u64::MAX;
+        }
+        a := if align < 8 { 8 } else { align };
         used := self.used();
-        if (self.cap - used) / 8 / stride < count {
+        rem := used & (a - 1);
+        pad := if rem == 0 { 0 } else { a - rem };
+        if (self.cap - used) < pad {
+            return u64::MAX;
+        }
+        aligned := used + pad;
+        if (self.cap - aligned) / 8 / stride < count {
             return u64::MAX;
         }
         unsafe {
-            self.block.write(used + count * stride * 8);
+            self.block.write(aligned + count * stride * 8);
         }
-        return used / 8;
+        return aligned / 8;
     }
 
     pub fn try_alloc<a, T: Plain>(&a self, v: T) -> (&a mut T)? {
         unsafe {
-            at := self.take(1, self.base.cast(T).plain_words());
+            at := self.take(1, self.base.cast(T).plain_words(), self.base.cast(T).plain_align());
             if at == u64::MAX {
                 return None;
             }
@@ -60,7 +70,11 @@ impl Region {
 
     pub fn alloc<a, T: Plain>(&a self, v: T) -> &a mut T {
         unsafe {
-            at := self.take(1, self.base.cast(T).plain_words());
+            align := self.base.cast(T).plain_align();
+            if MAX_ALIGN < align {
+                task_fail("region: type alignment exceeds 64 bytes");
+            }
+            at := self.take(1, self.base.cast(T).plain_words(), align);
             if at == u64::MAX {
                 task_fail("region: out of capacity");
             }
@@ -77,7 +91,8 @@ impl Region {
     ) -> (RegionSlice<a, T>)? {
         unsafe {
             stride := self.base.cast(T).plain_words();
-            at := self.take(count, stride);
+            align := self.base.cast(T).plain_align();
+            at := self.take(count, stride, align);
             if at == u64::MAX {
                 return None;
             }
