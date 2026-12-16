@@ -1,0 +1,1807 @@
+module llvm_mir;
+use types;
+use mir;
+
+// Direct Typed SSA MIR -> LLVM IR Emitter for Grail 1.0 (Phase 1D).
+//
+// Zero assembly lifting, zero `inttoptr`/`ptrtoint` round-trips, zero silent native fallbacks.
+// Emits modern opaque-pointer LLVM IR (compatible with clang 18–23+ at `-O3`) across all 7
+// targets (Linux x86-64/AArch64/RV64, Windows x86-64/AArch64, macOS x86-64/ARM64) with:
+//   - Typed `getelementptr inbounds` on reordered / `@c` / `@packed` / `@align` structs & arrays
+//   - Sound pointer attributes (`nonnull`, `noalias`, `noundef`, `readonly` gated strictly on
+//     `!has_unsafe_cell`, `writeonly` for `&out`, `align N`, `dereferenceable(N)`)
+//   - Full hierarchical TBAA metadata tree (scalars + per-struct/enum/slice descriptors)
+//   - `!range` metadata on `bool` (`0..2`) and `char` (`0..1114112`) loads
+//   - Exact `nuw`/`nsw`, `@llvm.{s,u}{add,sub,mul}.with.overflow`, `!prof` cold trap weights
+//   - Per-thread / cold-argument failure site passing (`@rt_trap_site`, ZERO global `rt_state+3440`)
+//   - Full `--release --debug` DWARF 4 / CodeView DI metadata (`!DICompileUnit`, `!DISubprogram`,
+//     `!DILocation`, `!DILocalVariable`, `#dbg_declare`)
+
+pub struct EmitResult {
+    pub ir: u8[],
+    pub error: u8[]
+}
+
+// ---- Byte-Buffer Helpers --------------------------------------------------------------------
+
+fn copy_s(src: &[u8]) -> u8[] {
+    mut out := u8[];
+    out.reserve(src.len());
+    for i in src.len() {
+        out.push(src[i]);
+    }
+    return out;
+}
+
+fn push_s(out: &mut u8[], src: &[u8]) {
+    for i in src.len() {
+        out.push(src[i]);
+    }
+}
+
+fn push_u64(out: &mut u8[], v0: u64) {
+    mut v := v0;
+    if v == 0 {
+        out.push(48);
+        return;
+    }
+    mut buf := u8[];
+    while v > 0 {
+        buf.push((48 + (v % 10)).u8());
+        v = v / 10;
+    }
+    mut i := buf.len();
+    while i > 0 {
+        i -= 1;
+        out.push(buf[i]);
+    }
+}
+
+fn push_i64(out: &mut u8[], bits: u64) {
+    if (bits >> 63) != 0 {
+        out.push(45);
+        zero_u64: u64 = 0;
+        push_u64(&mut out, zero_u64.wrap_sub(bits));
+    } else {
+        push_u64(&mut out, bits);
+    }
+}
+
+fn push_hex64(out: &mut u8[], v: u64) {
+    push_s(&mut out, "0x");
+    digits := "0123456789ABCDEF".bytes();
+    mut shift: u64 = 60;
+    for _ in 16 {
+        nib := (v >> shift) & 15;
+        out.push(digits[nib]);
+        if shift >= 4 { shift -= 4; }
+    }
+}
+
+fn push_escaped(out: &mut u8[], src: &[u8]) {
+    digits := "0123456789ABCDEF".bytes();
+    for i in src.len() {
+        b := src[i];
+        if (b >= 32) && (b < 127) && (b != 34) && (b != 92) {
+            out.push(b);
+        } else {
+            out.push(92);
+            out.push(digits[(b.u64() >> 4) & 15]);
+            out.push(digits[b.u64() & 15]);
+        }
+    }
+}
+
+fn eq_s(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+// ---- Target Triple & DataLayout -------------------------------------------------------------
+
+pub fn target_triple(target: u64) -> u8[] {
+    if target == mir::TARGET_LINUX_A64 { return copy_s("aarch64-unknown-linux-gnu"); }
+    if target == mir::TARGET_LINUX_RV64 { return copy_s("riscv64-unknown-linux-gnu"); }
+    if target == mir::TARGET_WIN_X64 { return copy_s("x86_64-pc-windows-msvc"); }
+    if target == mir::TARGET_WIN_A64 { return copy_s("aarch64-pc-windows-msvc"); }
+    if target == mir::TARGET_MACOS_X64 { return copy_s("x86_64-apple-darwin"); }
+    if target == mir::TARGET_MACOS_A64 { return copy_s("arm64-apple-darwin"); }
+    return copy_s("x86_64-unknown-linux-gnu");
+}
+
+pub fn target_datalayout(target: u64) -> u8[] {
+    if target == mir::TARGET_LINUX_A64 {
+        return copy_s("e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32");
+    }
+    if target == mir::TARGET_LINUX_RV64 {
+        return copy_s("e-m:e-p:64:64-i64:64-i128:128-n32:64-S128");
+    }
+    if target == mir::TARGET_WIN_X64 {
+        return copy_s("e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128");
+    }
+    if target == mir::TARGET_WIN_A64 {
+        return copy_s("e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32");
+    }
+    if target == mir::TARGET_MACOS_X64 {
+        return copy_s("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128");
+    }
+    if target == mir::TARGET_MACOS_A64 {
+        return copy_s("e-m:o-i64:64-i128:128-n32:64-S128-Fn32");
+    }
+    return copy_s("e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128");
+}
+
+// ---- Emitter State & Metadata Allocator -----------------------------------------------------
+
+struct EmitCtx {
+    out: u8[],
+    body: u8[],
+    // Per-MirType struct logical-field -> LLVM struct element index
+    struct_field_map: u64[][],
+    // Intrinsic declaration set (deduplicated string lines)
+    decls: u8[][],
+    // Metadata nodes (indexed by metadata ID = idx + 1; 0 = none)
+    md_nodes: u8[][],
+    // Fixed metadata IDs
+    md_tbaa_root: u64,
+    md_tbaa_char: u64,
+    // Maps MirType.tbaa_id -> LLVM TBAA access-tag metadata ID
+    tbaa_tags: u64[],
+    // Range & branch-weight metadata IDs
+    md_range_bool: u64,
+    md_range_char: u64,
+    md_prof_likely_true: u64,
+    md_prof_cold_true: u64,
+    // Debug metadata IDs (when m.has_debug)
+    md_cu: u64,
+    md_di_files: u64[],
+    md_di_u64: u64,
+    md_di_i64: u64,
+    md_di_bool: u64,
+    md_di_f64: u64,
+    md_di_ptr: u64,
+    md_di_sub_type: u64,
+    // Per-function debug subprogram ID
+    cur_sp: u64,
+    // Fresh temporary counter inside current function
+    tmp_seq: u64,
+    // Whether `@rt_trap_site` was called
+    used_trap_site: bool,
+    // Whether `@llvm.assume` was called
+    used_assume: bool
+}
+
+fn alloc_md(ctx: &mut EmitCtx, body: &[u8]) -> u64 {
+    id := ctx.md_nodes.len() + 1;
+    ctx.md_nodes.push(copy_s(body));
+    return id;
+}
+
+fn require_decl(ctx: &mut EmitCtx, line: &[u8]) {
+    for i in ctx.decls.len() {
+        if eq_s(ctx.decls[i], line) {
+            return;
+        }
+    }
+    ctx.decls.push(copy_s(line));
+}
+
+fn new_tmp(ctx: &mut EmitCtx) -> u64 {
+    t := ctx.tmp_seq;
+    ctx.tmp_seq += 1;
+    return t;
+}
+
+// ---- LLVM Type Formatting -------------------------------------------------------------------
+
+// Value-form LLVM type (MT_BOOL -> i1 in SSA registers).
+fn push_llvm_val_ty(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64) {
+    if tid >= tt.items.len() {
+        push_s(&mut out, "i64");
+        return;
+    }
+    t := &tt.items[tid];
+    k := t.kind;
+    if (k == mir::MT_VOID) || (k == mir::MT_NEVER) {
+        push_s(&mut out, "void");
+        return;
+    }
+    if k == mir::MT_BOOL {
+        push_s(&mut out, "i1");
+        return;
+    }
+    if k == mir::MT_INT {
+        out.push(105);
+        push_u64(&mut out, t.bits);
+        return;
+    }
+    if k == mir::MT_FLOAT {
+        if t.bits == 16 { push_s(&mut out, "half"); }
+        else if t.bits == 32 { push_s(&mut out, "float"); }
+        else { push_s(&mut out, "double"); }
+        return;
+    }
+    if k == mir::MT_CHAR {
+        push_s(&mut out, "i32");
+        return;
+    }
+    if (k == mir::MT_PTR) || (k == mir::MT_FN) {
+        push_s(&mut out, "ptr");
+        return;
+    }
+    if k == mir::MT_SLICE {
+        push_s(&mut out, "{ ptr, i64 }");
+        return;
+    }
+    if k == mir::MT_ARRAY {
+        push_s(&mut out, "[");
+        push_u64(&mut out, t.len);
+        push_s(&mut out, " x ");
+        push_llvm_mem_ty(&mut out, &tt, t.elem);
+        push_s(&mut out, "]");
+        return;
+    }
+    if k == mir::MT_SIMD {
+        push_s(&mut out, "<");
+        push_u64(&mut out, t.len);
+        push_s(&mut out, " x ");
+        push_llvm_val_ty(&mut out, &tt, t.elem);
+        push_s(&mut out, ">");
+        return;
+    }
+    if k == mir::MT_STRUCT {
+        push_s(&mut out, "%struct.");
+        if t.name.len() > 0 { push_s(&mut out, t.name); } else { push_s(&mut out, "anon"); }
+        push_s(&mut out, ".");
+        push_u64(&mut out, tid);
+        return;
+    }
+    if k == mir::MT_ENUM {
+        push_s(&mut out, "[");
+        push_u64(&mut out, t.size);
+        push_s(&mut out, " x i8]");
+        return;
+    }
+    push_s(&mut out, "i64");
+}
+
+// Memory-form LLVM type (MT_BOOL -> i8 in memory, struct fields, arrays, globals).
+fn push_llvm_mem_ty(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64) {
+    if (tid < tt.items.len()) && (tt.items[tid].kind == mir::MT_BOOL) {
+        push_s(&mut out, "i8");
+        return;
+    }
+    push_llvm_val_ty(&mut out, &tt, tid);
+}
+
+// ---- TBAA, Range, Branch Weights & Debug Initialization -------------------------------------
+
+fn make_tbaa_scalar(ctx: &mut EmitCtx, label: &[u8]) -> u64 {
+    mut desc := copy_s("!{!\"");
+    push_s(&mut desc, label);
+    push_s(&mut desc, "\", !");
+    push_u64(&mut desc, ctx.md_tbaa_char);
+    push_s(&mut desc, ", i64 0}");
+    desc_id := alloc_md(&mut ctx, desc);
+    mut tag := copy_s("!{!");
+    push_u64(&mut tag, desc_id);
+    push_s(&mut tag, ", !");
+    push_u64(&mut tag, desc_id);
+    push_s(&mut tag, ", i64 0}");
+    return alloc_md(&mut ctx, tag);
+}
+
+fn init_metadata(ctx: &mut EmitCtx, m: &mir::MirModule) {
+    // Hierarchical TBAA root and omnipotent char node
+    ctx.md_tbaa_root = alloc_md(&mut ctx, "!{!\"Grail TBAA\"}");
+    mut char_desc := copy_s("!{!\"omnipotent char\", !");
+    push_u64(&mut char_desc, ctx.md_tbaa_root);
+    push_s(&mut char_desc, ", i64 0}");
+    ctx.md_tbaa_char = alloc_md(&mut ctx, char_desc);
+
+    mut char_tag := copy_s("!{!");
+    push_u64(&mut char_tag, ctx.md_tbaa_char);
+    push_s(&mut char_tag, ", !");
+    push_u64(&mut char_tag, ctx.md_tbaa_char);
+    push_s(&mut char_tag, ", i64 0}");
+    char_tag_id := alloc_md(&mut ctx, char_tag);
+
+    // Pre-size tbaa_tags up to m.types.next_tbaa + 4
+    nt := m.types.next_tbaa + 4;
+    for _ in nt { ctx.tbaa_tags.push(0); }
+
+    ctx.tbaa_tags[1] = make_tbaa_scalar(&mut ctx, "bool");
+    ctx.tbaa_tags[2] = char_tag_id; // i8/u8 omnipotent char
+    ctx.tbaa_tags[3] = make_tbaa_scalar(&mut ctx, "i16");
+    ctx.tbaa_tags[4] = make_tbaa_scalar(&mut ctx, "u16");
+    ctx.tbaa_tags[5] = make_tbaa_scalar(&mut ctx, "i32");
+    ctx.tbaa_tags[6] = make_tbaa_scalar(&mut ctx, "u32");
+    ctx.tbaa_tags[7] = make_tbaa_scalar(&mut ctx, "i64");
+    ctx.tbaa_tags[8] = make_tbaa_scalar(&mut ctx, "u64");
+    ctx.tbaa_tags[9] = make_tbaa_scalar(&mut ctx, "f32");
+    ctx.tbaa_tags[10] = make_tbaa_scalar(&mut ctx, "f64");
+    ctx.tbaa_tags[11] = make_tbaa_scalar(&mut ctx, "char");
+    ctx.tbaa_tags[12] = make_tbaa_scalar(&mut ctx, "any pointer");
+
+    // Populate TBAA descriptors for user structs, enums, slices, SIMD vectors
+    for tid in m.types.items.len() {
+        t := &m.types.items[tid];
+        if (t.tbaa_id >= 16) && (t.tbaa_id < ctx.tbaa_tags.len()) && (ctx.tbaa_tags[t.tbaa_id] == 0) {
+            mut lbl := copy_s("ty.");
+            if t.name.len() > 0 { push_s(&mut lbl, t.name); }
+            push_s(&mut lbl, ".");
+            push_u64(&mut lbl, tid);
+            ctx.tbaa_tags[t.tbaa_id] = make_tbaa_scalar(&mut ctx, lbl);
+        }
+    }
+
+    // `!range` metadata
+    ctx.md_range_bool = alloc_md(&mut ctx, "!{i8 0, i8 2}");
+    ctx.md_range_char = alloc_md(&mut ctx, "!{i32 0, i32 1114112}");
+
+    // `!prof` branch weights
+    ctx.md_prof_likely_true = alloc_md(&mut ctx, "!{!\"branch_weights\", i32 100000, i32 1}");
+    ctx.md_prof_cold_true = alloc_md(&mut ctx, "!{!\"branch_weights\", i32 1, i32 100000}");
+
+    // Debug metadata (`--release --debug`)
+    if m.has_debug {
+        if m.files.len() == 0 {
+            fid := alloc_md(&mut ctx, "!DIFile(filename: \"module.grl\", directory: \".\")");
+            ctx.md_di_files.push(fid);
+        } else {
+            for i in m.files.len() {
+                mut df := copy_s("!DIFile(filename: \"");
+                push_escaped(&mut df, m.files[i]);
+                push_s(&mut df, "\", directory: \"");
+                if i < m.dirs.len() { push_escaped(&mut df, m.dirs[i]); } else { push_s(&mut df, "."); }
+                push_s(&mut df, "\")");
+                ctx.md_di_files.push(alloc_md(&mut ctx, df));
+            }
+        }
+        mut cu := copy_s("distinct !DICompileUnit(language: DW_LANG_C99, file: !");
+        push_u64(&mut cu, ctx.md_di_files[0]);
+        push_s(&mut cu, ", producer: \"grail 1.0\", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)");
+        ctx.md_cu = alloc_md(&mut ctx, cu);
+
+        ctx.md_di_u64 = alloc_md(&mut ctx, "!DIBasicType(name: \"u64\", size: 64, encoding: DW_ATE_unsigned)");
+        ctx.md_di_i64 = alloc_md(&mut ctx, "!DIBasicType(name: \"i64\", size: 64, encoding: DW_ATE_signed)");
+        ctx.md_di_bool = alloc_md(&mut ctx, "!DIBasicType(name: \"bool\", size: 8, encoding: DW_ATE_boolean)");
+        ctx.md_di_f64 = alloc_md(&mut ctx, "!DIBasicType(name: \"f64\", size: 64, encoding: DW_ATE_float)");
+        ctx.md_di_ptr = alloc_md(&mut ctx, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: 64)");
+        mut sub_list := copy_s("!{!");
+        push_u64(&mut sub_list, ctx.md_di_u64);
+        push_s(&mut sub_list, "}");
+        sub_list_id := alloc_md(&mut ctx, sub_list);
+        mut sub_ty := copy_s("!DISubroutineType(types: !");
+        push_u64(&mut sub_ty, sub_list_id);
+        push_s(&mut sub_ty, ")");
+        ctx.md_di_sub_type = alloc_md(&mut ctx, sub_ty);
+    }
+}
+
+fn di_type_for(ctx: &EmitCtx, tt: &mir::MirTypeTable, tid: u64) -> u64 {
+    if tid >= tt.items.len() { return ctx.md_di_u64; }
+    k := tt.items[tid].kind;
+    if k == mir::MT_BOOL { return ctx.md_di_bool; }
+    if k == mir::MT_FLOAT { return ctx.md_di_f64; }
+    if k == mir::MT_PTR { return ctx.md_di_ptr; }
+    if (k == mir::MT_INT) && tt.items[tid].signed { return ctx.md_di_i64; }
+    return ctx.md_di_u64;
+}
+
+fn push_dbg_loc(ctx: &mut EmitCtx, m: &mir::MirModule, loc_id: u64) {
+    if !m.has_debug || (ctx.cur_sp == 0) || (loc_id == 0) || (loc_id > m.locs.len()) {
+        return;
+    }
+    loc := &m.locs[loc_id - 1];
+    mut d := copy_s("!DILocation(line: ");
+    push_u64(&mut d, loc.line);
+    push_s(&mut d, ", column: ");
+    push_u64(&mut d, loc.col);
+    push_s(&mut d, ", scope: !");
+    push_u64(&mut d, ctx.cur_sp);
+    push_s(&mut d, ")");
+    mid := alloc_md(&mut ctx, d);
+    push_s(&mut ctx.body, ", !dbg !");
+    push_u64(&mut ctx.body, mid);
+}
+
+fn push_tbaa(ctx: &mut EmitCtx, tbaa_id: u64) {
+    if (tbaa_id > 0) && (tbaa_id < ctx.tbaa_tags.len()) && (ctx.tbaa_tags[tbaa_id] != 0) {
+        tag := ctx.tbaa_tags[tbaa_id];
+        push_s(&mut ctx.body, ", !tbaa !");
+        push_u64(&mut ctx.body, tag);
+    }
+}
+
+// ---- Named Struct Definitions (Exact Memory Layout Match) -----------------------------------
+
+fn emit_struct_types(ctx: &mut EmitCtx, m: &mir::MirModule) {
+    n := m.types.items.len();
+    for _ in n { ctx.struct_field_map.push(u64[]); }
+    for tid in n {
+        t := &m.types.items[tid];
+        if t.kind != mir::MT_STRUCT { continue; }
+        nf := t.fields.len();
+        mut lmap := u64[];
+        for _ in nf { lmap.push(0); }
+
+        push_s(&mut ctx.out, "%struct.");
+        if t.name.len() > 0 { push_s(&mut ctx.out, t.name); } else { push_s(&mut ctx.out, "anon"); }
+        push_s(&mut ctx.out, ".");
+        push_u64(&mut ctx.out, tid);
+        push_s(&mut ctx.out, " = type <{ ");
+
+        // Use packed LLVM struct `<{ ... }>` with explicit `[pad x i8]` spacers so that EVERY
+        // logical field sits at its exact `types::compute_struct_layout` byte offset!
+        mut cursor: u64 = 0;
+        mut llvm_idx: u64 = 0;
+        for mi in nf {
+            logical_idx := t.order[mi];
+            foff := t.offsets[logical_idx];
+            fty := t.fields[logical_idx];
+            fsize := m.types.items[fty].size;
+            if foff > cursor {
+                if llvm_idx > 0 { push_s(&mut ctx.out, ", "); }
+                pad := foff - cursor;
+                push_s(&mut ctx.out, "[");
+                push_u64(&mut ctx.out, pad);
+                push_s(&mut ctx.out, " x i8]");
+                llvm_idx += 1;
+                cursor = foff;
+            }
+            if llvm_idx > 0 { push_s(&mut ctx.out, ", "); }
+            push_llvm_mem_ty(&mut ctx.out, &m.types, fty);
+            lmap[logical_idx] = llvm_idx;
+            llvm_idx += 1;
+            cursor = foff + fsize;
+        }
+        if t.size > cursor {
+            if llvm_idx > 0 { push_s(&mut ctx.out, ", "); }
+            pad := t.size - cursor;
+            push_s(&mut ctx.out, "[");
+            push_u64(&mut ctx.out, pad);
+            push_s(&mut ctx.out, " x i8]");
+        }
+        push_s(&mut ctx.out, " }>\n");
+        ctx.struct_field_map[tid] = lmap;
+    }
+}
+
+// ---- Globals --------------------------------------------------------------------------------
+
+fn emit_globals(ctx: &mut EmitCtx, m: &mir::MirModule) {
+    for gi in m.globals.len() {
+        g := &m.globals[gi];
+        push_s(&mut ctx.out, "@");
+        push_s(&mut ctx.out, g.name);
+        push_s(&mut ctx.out, " = ");
+        if g.is_extern {
+            push_s(&mut ctx.out, "external ");
+        } else if g.is_private {
+            push_s(&mut ctx.out, "private unnamed_addr ");
+        }
+        if g.is_tls {
+            push_s(&mut ctx.out, "thread_local(initialexec) ");
+        }
+        if g.is_const {
+            push_s(&mut ctx.out, "constant ");
+        } else {
+            push_s(&mut ctx.out, "global ");
+        }
+        if !g.is_extern && (g.init_bytes.len() > 0) {
+            push_s(&mut ctx.out, "[");
+            push_u64(&mut ctx.out, g.init_bytes.len());
+            push_s(&mut ctx.out, " x i8] c\"");
+            push_escaped(&mut ctx.out, g.init_bytes);
+            push_s(&mut ctx.out, "\"");
+        } else {
+            push_llvm_mem_ty(&mut ctx.out, &m.types, g.ty);
+            if !g.is_extern {
+                push_s(&mut ctx.out, " zeroinitializer");
+            }
+        }
+        if g.align > 0 {
+            push_s(&mut ctx.out, ", align ");
+            push_u64(&mut ctx.out, g.align);
+        }
+        ctx.out.push(10);
+    }
+}
+
+// ---- Value / Block Formatting ---------------------------------------------------------------
+
+fn push_val(out: &mut u8[], vid: u64) {
+    push_s(&mut out, "%v");
+    push_u64(&mut out, vid);
+}
+
+fn push_block_entry(out: &mut u8[], bb: u64) {
+    push_s(&mut out, "bb");
+    push_u64(&mut out, bb);
+}
+
+fn push_block_exit(out: &mut u8[], bb: u64, splits: u64) {
+    push_s(&mut out, "bb");
+    push_u64(&mut out, bb);
+    if splits > 0 {
+        push_s(&mut out, "_c");
+        push_u64(&mut out, splits);
+    }
+}
+
+fn is_inline_check_op(op: u64) -> bool {
+    return (op == mir::OP_BOUNDS_CHECK) || (op == mir::OP_ZERO_CHECK) || (op == mir::OP_OVERFLOW_CHECK);
+}
+
+fn push_ordering(out: &mut u8[], flags: u64) {
+    ord := flags & 7;
+    if ord == mir::ORD_RELAXED { push_s(&mut out, "monotonic"); }
+    else if ord == mir::ORD_ACQUIRE { push_s(&mut out, "acquire"); }
+    else if ord == mir::ORD_RELEASE { push_s(&mut out, "release"); }
+    else if ord == mir::ORD_ACQ_REL { push_s(&mut out, "acq_rel"); }
+    else { push_s(&mut out, "seq_cst"); }
+}
+
+fn push_icmp_pred(out: &mut u8[], cc: u64, signed: bool) {
+    if cc == mir::CC_EQ { push_s(&mut out, "eq"); return; }
+    if cc == mir::CC_NE { push_s(&mut out, "ne"); return; }
+    if signed {
+        if cc == mir::CC_LT { push_s(&mut out, "slt"); }
+        else if cc == mir::CC_LE { push_s(&mut out, "sle"); }
+        else if cc == mir::CC_GT { push_s(&mut out, "sgt"); }
+        else { push_s(&mut out, "sge"); }
+    } else {
+        if cc == mir::CC_LT { push_s(&mut out, "ult"); }
+        else if cc == mir::CC_LE { push_s(&mut out, "ule"); }
+        else if cc == mir::CC_GT { push_s(&mut out, "ugt"); }
+        else { push_s(&mut out, "uge"); }
+    }
+}
+
+fn push_fcmp_pred(out: &mut u8[], fcc: u64) {
+    if fcc == mir::FCC_OEQ { push_s(&mut out, "oeq"); }
+    else if fcc == mir::FCC_ONE { push_s(&mut out, "one"); }
+    else if fcc == mir::FCC_OLT { push_s(&mut out, "olt"); }
+    else if fcc == mir::FCC_OLE { push_s(&mut out, "ole"); }
+    else if fcc == mir::FCC_OGT { push_s(&mut out, "ogt"); }
+    else if fcc == mir::FCC_OGE { push_s(&mut out, "oge"); }
+    else if fcc == mir::FCC_ORD { push_s(&mut out, "ord"); }
+    else if fcc == mir::FCC_UNO { push_s(&mut out, "uno"); }
+    else if fcc == mir::FCC_UEQ { push_s(&mut out, "ueq"); }
+    else if fcc == mir::FCC_UNE { push_s(&mut out, "une"); }
+    else if fcc == mir::FCC_ULT { push_s(&mut out, "ult"); }
+    else if fcc == mir::FCC_ULE { push_s(&mut out, "ule"); }
+    else if fcc == mir::FCC_UGT { push_s(&mut out, "ugt"); }
+    else { push_s(&mut out, "uge"); }
+}
+
+fn push_param_attrs(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64, attrs: u64) {
+    if (attrs & mir::PATTR_NOUNDEF) != 0 { push_s(&mut out, " noundef"); }
+    if (tid < tt.items.len()) && (tt.items[tid].kind == mir::MT_PTR) {
+        if (attrs & mir::PATTR_NOALIAS) != 0 { push_s(&mut out, " noalias"); }
+        if (attrs & mir::PATTR_NONNULL) != 0 { push_s(&mut out, " nonnull"); }
+        if (attrs & mir::PATTR_READONLY) != 0 { push_s(&mut out, " readonly"); }
+        if (attrs & mir::PATTR_WRITEONLY) != 0 { push_s(&mut out, " writeonly"); }
+        pe := tt.items[tid].elem;
+        if (pe < tt.items.len()) && (tt.items[pe].align > 1) {
+            push_s(&mut out, " align ");
+            push_u64(&mut out, tt.items[pe].align);
+        }
+        if ((attrs & mir::PATTR_NONNULL) != 0) && (pe < tt.items.len()) && (tt.items[pe].size > 0) {
+            push_s(&mut out, " dereferenceable(");
+            push_u64(&mut out, tt.items[pe].size);
+            push_s(&mut out, ")");
+        }
+    }
+}
+
+fn emit_overflow_intrinsic_decl(ctx: &mut EmitCtx, subop: u64, signed: bool, bits: u64) {
+    mut d := copy_s("declare { i");
+    push_u64(&mut d, bits);
+    push_s(&mut d, ", i1 } @llvm.");
+    if signed { d.push(115); } else { d.push(117); }
+    if subop == mir::OP_ADD { push_s(&mut d, "add"); }
+    else if subop == mir::OP_SUB { push_s(&mut d, "sub"); }
+    else { push_s(&mut d, "mul"); }
+    push_s(&mut d, ".with.overflow.i");
+    push_u64(&mut d, bits);
+    push_s(&mut d, "(i");
+    push_u64(&mut d, bits);
+    push_s(&mut d, ", i");
+    push_u64(&mut d, bits);
+    push_s(&mut d, ")");
+    require_decl(&mut ctx, d);
+}
+
+// ---- Function Emission ----------------------------------------------------------------------
+
+fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_group: u64) {
+    ctx.tmp_seq = 0;
+    ctx.cur_sp = 0;
+    tt := &m.types;
+
+    if f.is_extern {
+        push_s(&mut ctx.body, "declare ");
+        push_llvm_val_ty(&mut ctx.body, &tt, f.ret_ty);
+        push_s(&mut ctx.body, " @");
+        push_s(&mut ctx.body, f.name);
+        push_s(&mut ctx.body, "(");
+        for pi in f.param_tys.len() {
+            if pi > 0 { push_s(&mut ctx.body, ", "); }
+            push_llvm_val_ty(&mut ctx.body, &tt, f.param_tys[pi]);
+            push_param_attrs(&mut ctx.body, &tt, f.param_tys[pi], f.param_attrs[pi]);
+        }
+        push_s(&mut ctx.body, ")\n");
+        return;
+    }
+
+    // Create !DISubprogram if debug info is enabled
+    if m.has_debug {
+        mut file_md := ctx.md_di_files[0];
+        mut line_no: u64 = 1;
+        if (f.loc_id > 0) && (f.loc_id <= m.locs.len()) {
+            loc := &m.locs[f.loc_id - 1];
+            line_no = loc.line;
+            if loc.file_id < ctx.md_di_files.len() {
+                file_md = ctx.md_di_files[loc.file_id];
+            }
+        }
+        mut sp := copy_s("distinct !DISubprogram(name: \"");
+        push_escaped(&mut sp, f.name);
+        push_s(&mut sp, "\", scope: !");
+        push_u64(&mut sp, file_md);
+        push_s(&mut sp, ", file: !");
+        push_u64(&mut sp, file_md);
+        push_s(&mut sp, ", line: ");
+        push_u64(&mut sp, line_no);
+        push_s(&mut sp, ", type: !");
+        push_u64(&mut sp, ctx.md_di_sub_type);
+        push_s(&mut sp, ", scopeLine: ");
+        push_u64(&mut sp, line_no);
+        push_s(&mut sp, ", spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !");
+        push_u64(&mut sp, ctx.md_cu);
+        push_s(&mut sp, ")");
+        ctx.cur_sp = alloc_md(&mut ctx, sp);
+    }
+
+    // Precompute check-split counts per block so OP_PHI predecessor labels always match LLVM CFG!
+    nb := f.blocks.len();
+    mut block_splits := u64[];
+    for bi in nb {
+        mut cnt: u64 = 0;
+        for k in f.blocks[bi].insts.len() {
+            vid := f.blocks[bi].insts[k];
+            if !f.insts[vid - 1].dead && is_inline_check_op(f.insts[vid - 1].op) {
+                cnt += 1;
+            }
+        }
+        block_splits.push(cnt);
+    }
+
+    // Function signature header
+    push_s(&mut ctx.body, "\ndefine ");
+    if f.is_private { push_s(&mut ctx.body, "internal "); }
+    if (f.ret_ty < tt.items.len()) && (tt.items[f.ret_ty].kind != mir::MT_VOID) && (tt.items[f.ret_ty].kind != mir::MT_NEVER) {
+        if tt.items[f.ret_ty].kind == mir::MT_PTR {
+            if tt.items[f.ret_ty].noalias { push_s(&mut ctx.body, "noalias "); }
+            if tt.items[f.ret_ty].nonnull { push_s(&mut ctx.body, "nonnull "); }
+        }
+        push_s(&mut ctx.body, "noundef ");
+    }
+    push_llvm_val_ty(&mut ctx.body, &tt, f.ret_ty);
+    push_s(&mut ctx.body, " @");
+    push_s(&mut ctx.body, f.name);
+    push_s(&mut ctx.body, "(");
+    for pi in f.param_tys.len() {
+        if pi > 0 { push_s(&mut ctx.body, ", "); }
+        push_llvm_val_ty(&mut ctx.body, &tt, f.param_tys[pi]);
+        push_param_attrs(&mut ctx.body, &tt, f.param_tys[pi], f.param_attrs[pi]);
+        push_s(&mut ctx.body, " %arg");
+        push_u64(&mut ctx.body, pi);
+    }
+    push_s(&mut ctx.body, ") #");
+    push_u64(&mut ctx.body, func_attr_group);
+    if ctx.cur_sp != 0 {
+        push_s(&mut ctx.body, " !dbg !");
+        push_u64(&mut ctx.body, ctx.cur_sp);
+    }
+    push_s(&mut ctx.body, " {\n");
+
+    // Emit entry block with stack allocas for non-promoted locals!
+    // If entry block has predecessors (e.g. loop on bb0), insert a synthetic `entry_allocas` preheader.
+    has_allocas := f.locals.len() > 0;
+    need_preheader := has_allocas && (nb > 0) && (f.blocks[0].preds.len() > 0);
+    if need_preheader {
+        push_s(&mut ctx.body, "entry_allocas:\n");
+        for li in f.locals.len() {
+            loc := &f.locals[li];
+            if loc.promoted { continue; }
+            push_s(&mut ctx.body, "  %loc");
+            push_u64(&mut ctx.body, li);
+            push_s(&mut ctx.body, " = alloca ");
+            push_llvm_mem_ty(&mut ctx.body, &tt, loc.ty);
+            push_s(&mut ctx.body, ", align ");
+            push_u64(&mut ctx.body, loc.align);
+            ctx.body.push(10);
+        }
+        push_s(&mut ctx.body, "  br label %bb0\n");
+    }
+
+    // Emit each reachable basic block
+    for bi in nb {
+        blk := &f.blocks[bi];
+        if !blk.reachable && (f.rpo.len() > 0) { continue; }
+        push_block_entry(&mut ctx.body, bi);
+        push_s(&mut ctx.body, ":\n");
+
+        // Emit allocas at the top of bb0 when no synthetic preheader was needed
+        if (bi == 0) && !need_preheader {
+            for li in f.locals.len() {
+                loc := &f.locals[li];
+                if loc.promoted { continue; }
+                push_s(&mut ctx.body, "  %loc");
+                push_u64(&mut ctx.body, li);
+                push_s(&mut ctx.body, " = alloca ");
+                push_llvm_mem_ty(&mut ctx.body, &tt, loc.ty);
+                push_s(&mut ctx.body, ", align ");
+                push_u64(&mut ctx.body, loc.align);
+                ctx.body.push(10);
+                if m.has_debug && (ctx.cur_sp != 0) && (loc.name.len() > 0) {
+                    mut lno: u64 = 1;
+                    mut fmd := ctx.md_di_files[0];
+                    if (loc.loc_id > 0) && (loc.loc_id <= m.locs.len()) {
+                        lno = m.locs[loc.loc_id - 1].line;
+                        if m.locs[loc.loc_id - 1].file_id < ctx.md_di_files.len() {
+                            fmd = ctx.md_di_files[m.locs[loc.loc_id - 1].file_id];
+                        }
+                    }
+                    mut lv := copy_s("!DILocalVariable(name: \"");
+                    push_escaped(&mut lv, loc.name);
+                    push_s(&mut lv, "\", scope: !");
+                    push_u64(&mut lv, ctx.cur_sp);
+                    push_s(&mut lv, ", file: !");
+                    push_u64(&mut lv, fmd);
+                    push_s(&mut lv, ", line: ");
+                    push_u64(&mut lv, lno);
+                    push_s(&mut lv, ", type: !");
+                    push_u64(&mut lv, di_type_for(&ctx, &tt, loc.ty));
+                    push_s(&mut lv, ")");
+                    lv_id := alloc_md(&mut ctx, lv);
+                    mut dloc := copy_s("!DILocation(line: ");
+                    push_u64(&mut dloc, lno);
+                    push_s(&mut dloc, ", column: 1, scope: !");
+                    push_u64(&mut dloc, ctx.cur_sp);
+                    push_s(&mut dloc, ")");
+                    dloc_id := alloc_md(&mut ctx, dloc);
+                    push_s(&mut ctx.body, "    #dbg_declare(ptr %loc");
+                    push_u64(&mut ctx.body, li);
+                    push_s(&mut ctx.body, ", !");
+                    push_u64(&mut ctx.body, lv_id);
+                    push_s(&mut ctx.body, ", !DIExpression(), !");
+                    push_u64(&mut ctx.body, dloc_id);
+                    push_s(&mut ctx.body, ")\n");
+                }
+            }
+        }
+
+        mut cur_split: u64 = 0;
+        for k in blk.insts.len() {
+            vid := blk.insts[k];
+            inst := &f.insts[vid - 1];
+            if inst.dead { continue; }
+            op := inst.op;
+            ty := inst.ty;
+
+            if op == mir::OP_PARAM {
+                // Bind SSA value `%v<vid>` cleanly to `%arg<imm>` via zero-cost select/bitcast/add-0
+                t := &tt.items[ty];
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                if t.kind == mir::MT_PTR || t.kind == mir::MT_FN {
+                    push_s(&mut ctx.body, " = getelementptr i8, ptr %arg");
+                    push_u64(&mut ctx.body, inst.imm);
+                    push_s(&mut ctx.body, ", i64 0");
+                } else if t.kind == mir::MT_FLOAT {
+                    push_s(&mut ctx.body, " = fadd ");
+                    push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                    push_s(&mut ctx.body, " %arg");
+                    push_u64(&mut ctx.body, inst.imm);
+                    push_s(&mut ctx.body, ", -0.0");
+                } else if (t.kind == mir::MT_INT) || (t.kind == mir::MT_BOOL) || (t.kind == mir::MT_CHAR) {
+                    push_s(&mut ctx.body, " = or ");
+                    push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                    push_s(&mut ctx.body, " %arg");
+                    push_u64(&mut ctx.body, inst.imm);
+                    push_s(&mut ctx.body, ", 0");
+                } else {
+                    push_s(&mut ctx.body, " = select i1 true, ");
+                    push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                    push_s(&mut ctx.body, " %arg");
+                    push_u64(&mut ctx.body, inst.imm);
+                    push_s(&mut ctx.body, ", ");
+                    push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                    push_s(&mut ctx.body, " %arg");
+                    push_u64(&mut ctx.body, inst.imm);
+                }
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_CONST_INT {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = or ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_BOOL) {
+                    if inst.imm != 0 { push_s(&mut ctx.body, "true"); } else { push_s(&mut ctx.body, "false"); }
+                } else if (ty < tt.items.len()) && tt.items[ty].signed {
+                    push_i64(&mut ctx.body, inst.imm);
+                } else {
+                    push_u64(&mut ctx.body, inst.imm);
+                }
+                push_s(&mut ctx.body, ", 0\n");
+                continue;
+            }
+
+            if op == mir::OP_CONST_FLOAT {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = bitcast i");
+                bits := tt.items[ty].bits;
+                push_u64(&mut ctx.body, bits);
+                push_s(&mut ctx.body, " ");
+                push_u64(&mut ctx.body, inst.imm);
+                push_s(&mut ctx.body, " to ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_CONST_NULL {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = select i1 true, ptr null, ptr null\n");
+                continue;
+            }
+
+            if op == mir::OP_CONST_UNDEF {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = freeze ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " poison\n");
+                continue;
+            }
+
+            if (op == mir::OP_GLOBAL_ADDR) || (op == mir::OP_FUNC_ADDR) {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = getelementptr i8, ptr @");
+                push_s(&mut ctx.body, inst.sym);
+                push_s(&mut ctx.body, ", i64 0\n");
+                continue;
+            }
+
+            if op == mir::OP_PHI {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = phi ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                mut emitted_arm: u64 = 0;
+                for pi in inst.args.len() {
+                    pb := inst.phi_blocks[pi];
+                    if (pb >= nb) || (!f.blocks[pb].reachable && (f.rpo.len() > 0)) { continue; }
+                    if emitted_arm > 0 { push_s(&mut ctx.body, ", "); }
+                    push_s(&mut ctx.body, "[ ");
+                    push_val(&mut ctx.body, inst.args[pi]);
+                    push_s(&mut ctx.body, ", %");
+                    push_block_exit(&mut ctx.body, pb, block_splits[pb]);
+                    push_s(&mut ctx.body, " ]");
+                    emitted_arm += 1;
+                }
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_COPY {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = select i1 true, ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // Integer binary arithmetic & bitwise
+            if (op >= mir::OP_ADD) && (op <= mir::OP_SHR) {
+                signed := (ty < tt.items.len()) && tt.items[ty].signed;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = ");
+                if op == mir::OP_ADD { push_s(&mut ctx.body, "add"); }
+                else if op == mir::OP_SUB { push_s(&mut ctx.body, "sub"); }
+                else if op == mir::OP_MUL { push_s(&mut ctx.body, "mul"); }
+                else if op == mir::OP_DIV { if signed { push_s(&mut ctx.body, "sdiv"); } else { push_s(&mut ctx.body, "udiv"); } }
+                else if op == mir::OP_REM { if signed { push_s(&mut ctx.body, "srem"); } else { push_s(&mut ctx.body, "urem"); } }
+                else if op == mir::OP_AND { push_s(&mut ctx.body, "and"); }
+                else if op == mir::OP_OR { push_s(&mut ctx.body, "or"); }
+                else if op == mir::OP_XOR { push_s(&mut ctx.body, "xor"); }
+                else if op == mir::OP_SHL { push_s(&mut ctx.body, "shl"); }
+                else { if signed { push_s(&mut ctx.body, "ashr"); } else { push_s(&mut ctx.body, "lshr"); } }
+
+                if (op == mir::OP_ADD) || (op == mir::OP_SUB) || (op == mir::OP_MUL) || (op == mir::OP_SHL) {
+                    if (inst.flags & mir::FLAG_NUW) != 0 { push_s(&mut ctx.body, " nuw"); }
+                    if (inst.flags & mir::FLAG_NSW) != 0 { push_s(&mut ctx.body, " nsw"); }
+                }
+                if ((op == mir::OP_DIV) || (op == mir::OP_SHR)) && ((inst.flags & mir::FLAG_EXACT) != 0) {
+                    push_s(&mut ctx.body, " exact");
+                }
+                push_s(&mut ctx.body, " ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_val(&mut ctx.body, inst.b);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if (op == mir::OP_NEG) || (op == mir::OP_BITNOT) {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                if op == mir::OP_NEG {
+                    push_s(&mut ctx.body, " = sub ");
+                    if (inst.flags & mir::FLAG_NSW) != 0 { push_s(&mut ctx.body, "nsw "); }
+                    push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                    push_s(&mut ctx.body, " 0, ");
+                    push_val(&mut ctx.body, inst.a);
+                } else {
+                    push_s(&mut ctx.body, " = xor ");
+                    push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                    push_s(&mut ctx.body, " ");
+                    push_val(&mut ctx.body, inst.a);
+                    push_s(&mut ctx.body, ", -1");
+                }
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // Floating-point arithmetic (IEEE-754 strict unless FLAG_FAST_MATH)
+            if (op >= mir::OP_FADD) && (op <= mir::OP_FNEG) {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = ");
+                if op == mir::OP_FADD { push_s(&mut ctx.body, "fadd"); }
+                else if op == mir::OP_FSUB { push_s(&mut ctx.body, "fsub"); }
+                else if op == mir::OP_FMUL { push_s(&mut ctx.body, "fmul"); }
+                else if op == mir::OP_FDIV { push_s(&mut ctx.body, "fdiv"); }
+                else if op == mir::OP_FREM { push_s(&mut ctx.body, "frem"); }
+                else { push_s(&mut ctx.body, "fneg"); }
+                if (inst.flags & mir::FLAG_FAST_MATH) != 0 { push_s(&mut ctx.body, " fast"); }
+                push_s(&mut ctx.body, " ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                if op != mir::OP_FNEG {
+                    push_s(&mut ctx.body, ", ");
+                    push_val(&mut ctx.body, inst.b);
+                }
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // Comparisons
+            if op == mir::OP_ICMP {
+                oty := f.insts[inst.a - 1].ty;
+                signed := (oty < tt.items.len()) && tt.items[oty].signed;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = icmp ");
+                push_icmp_pred(&mut ctx.body, inst.imm, signed);
+                push_s(&mut ctx.body, " ");
+                push_llvm_val_ty(&mut ctx.body, &tt, oty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_val(&mut ctx.body, inst.b);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_FCMP {
+                oty := f.insts[inst.a - 1].ty;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = fcmp ");
+                push_fcmp_pred(&mut ctx.body, inst.imm);
+                push_s(&mut ctx.body, " ");
+                push_llvm_val_ty(&mut ctx.body, &tt, oty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_val(&mut ctx.body, inst.b);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // Casts & conversions
+            if (op >= mir::OP_ZEXT) && (op <= mir::OP_INT_TO_PTR) {
+                sty := f.insts[inst.a - 1].ty;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = ");
+                if op == mir::OP_ZEXT { push_s(&mut ctx.body, "zext"); }
+                else if op == mir::OP_SEXT { push_s(&mut ctx.body, "sext"); }
+                else if op == mir::OP_TRUNC { push_s(&mut ctx.body, "trunc"); }
+                else if op == mir::OP_FEXT { push_s(&mut ctx.body, "fpext"); }
+                else if op == mir::OP_FTRUNC { push_s(&mut ctx.body, "fptrunc"); }
+                else if op == mir::OP_INT_TO_FLOAT {
+                    if (sty < tt.items.len()) && tt.items[sty].signed { push_s(&mut ctx.body, "sitofp"); }
+                    else { push_s(&mut ctx.body, "uitofp"); }
+                } else if op == mir::OP_FLOAT_TO_INT {
+                    if (ty < tt.items.len()) && tt.items[ty].signed { push_s(&mut ctx.body, "fptosi"); }
+                    else { push_s(&mut ctx.body, "fptoui"); }
+                } else if op == mir::OP_BITCAST { push_s(&mut ctx.body, "bitcast"); }
+                else if op == mir::OP_PTR_TO_INT { push_s(&mut ctx.body, "ptrtoint"); }
+                else { push_s(&mut ctx.body, "inttoptr"); }
+                push_s(&mut ctx.body, " ");
+                push_llvm_val_ty(&mut ctx.body, &tt, sty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, " to ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // Typed Addresses (ZERO `inttoptr`!)
+            if op == mir::OP_LOCAL_ADDR {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = getelementptr inbounds i8, ptr %loc");
+                push_u64(&mut ctx.body, inst.imm);
+                push_s(&mut ctx.body, ", i64 0\n");
+                continue;
+            }
+
+            if op == mir::OP_FIELD_PTR {
+                sty := inst.b;
+                logical_idx := inst.imm;
+                mut llvm_idx := logical_idx;
+                if (sty < ctx.struct_field_map.len()) && (logical_idx < ctx.struct_field_map[sty].len()) {
+                    llvm_idx = ctx.struct_field_map[sty][logical_idx];
+                }
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = getelementptr ");
+                if (inst.flags & mir::FLAG_INBOUNDS) != 0 { push_s(&mut ctx.body, "inbounds "); }
+                push_llvm_mem_ty(&mut ctx.body, &tt, sty);
+                push_s(&mut ctx.body, ", ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", i32 0, i32 ");
+                push_u64(&mut ctx.body, llvm_idx);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_ELEM_PTR {
+                ety := inst.c;
+                ity := f.insts[inst.b - 1].ty;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = getelementptr ");
+                if (inst.flags & mir::FLAG_INBOUNDS) != 0 { push_s(&mut ctx.body, "inbounds "); }
+                push_llvm_mem_ty(&mut ctx.body, &tt, ety);
+                push_s(&mut ctx.body, ", ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ity);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.b);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_BYTE_PTR {
+                ity := f.insts[inst.b - 1].ty;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = getelementptr ");
+                if (inst.flags & mir::FLAG_INBOUNDS) != 0 { push_s(&mut ctx.body, "inbounds "); }
+                push_s(&mut ctx.body, "i8, ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ity);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.b);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // Memory Load / Store with TBAA + `!range` + `bool` i8<->i1 conversion
+            if op == mir::OP_LOAD {
+                is_bool := (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_BOOL);
+                is_char := (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_CHAR);
+                is_vol := (inst.flags & mir::FLAG_VOLATILE) != 0;
+                mut al := inst.align;
+                if (al == 0) && (ty < tt.items.len()) { al = tt.items[ty].align; }
+                if al == 0 { al = 1; }
+                mut raw_tmp: u64 = 0;
+                if is_bool {
+                    raw_tmp = new_tmp(&mut ctx);
+                    push_s(&mut ctx.body, "  %t");
+                    push_u64(&mut ctx.body, raw_tmp);
+                } else {
+                    push_s(&mut ctx.body, "  ");
+                    push_val(&mut ctx.body, vid);
+                }
+                push_s(&mut ctx.body, " = load ");
+                if is_vol { push_s(&mut ctx.body, "volatile "); }
+                push_llvm_mem_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, ", ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", align ");
+                push_u64(&mut ctx.body, al);
+                if !is_vol {
+                    push_tbaa(&mut ctx, inst.tbaa_id);
+                    if is_bool {
+                        push_s(&mut ctx.body, ", !range !");
+                        push_u64(&mut ctx.body, ctx.md_range_bool);
+                    } else if is_char {
+                        push_s(&mut ctx.body, ", !range !");
+                        push_u64(&mut ctx.body, ctx.md_range_char);
+                    }
+                }
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                if is_bool {
+                    push_s(&mut ctx.body, "  ");
+                    push_val(&mut ctx.body, vid);
+                    push_s(&mut ctx.body, " = trunc i8 %t");
+                    push_u64(&mut ctx.body, raw_tmp);
+                    push_s(&mut ctx.body, " to i1\n");
+                }
+                continue;
+            }
+
+            if op == mir::OP_STORE {
+                vty := f.insts[inst.b - 1].ty;
+                is_bool := (vty < tt.items.len()) && (tt.items[vty].kind == mir::MT_BOOL);
+                is_vol := (inst.flags & mir::FLAG_VOLATILE) != 0;
+                mut al := inst.align;
+                if (al == 0) && (vty < tt.items.len()) { al = tt.items[vty].align; }
+                if al == 0 { al = 1; }
+                mut b_tmp: u64 = 0;
+                if is_bool {
+                    b_tmp = new_tmp(&mut ctx);
+                    push_s(&mut ctx.body, "  %t");
+                    push_u64(&mut ctx.body, b_tmp);
+                    push_s(&mut ctx.body, " = zext i1 ");
+                    push_val(&mut ctx.body, inst.b);
+                    push_s(&mut ctx.body, " to i8\n");
+                }
+                push_s(&mut ctx.body, "  store ");
+                if is_vol { push_s(&mut ctx.body, "volatile "); }
+                push_llvm_mem_ty(&mut ctx.body, &tt, vty);
+                push_s(&mut ctx.body, " ");
+                if is_bool {
+                    push_s(&mut ctx.body, "%t");
+                    push_u64(&mut ctx.body, b_tmp);
+                } else {
+                    push_val(&mut ctx.body, inst.b);
+                }
+                push_s(&mut ctx.body, ", ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", align ");
+                push_u64(&mut ctx.body, al);
+                if !is_vol {
+                    push_tbaa(&mut ctx, inst.tbaa_id);
+                }
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if (op == mir::OP_MEMCPY) || (op == mir::OP_MEMMOVE) {
+                if op == mir::OP_MEMCPY {
+                    require_decl(&mut ctx, "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)");
+                    push_s(&mut ctx.body, "  call void @llvm.memcpy.p0.p0.i64(ptr ");
+                } else {
+                    require_decl(&mut ctx, "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)");
+                    push_s(&mut ctx.body, "  call void @llvm.memmove.p0.p0.i64(ptr ");
+                }
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ptr ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, ", i64 ");
+                push_val(&mut ctx.body, inst.c);
+                push_s(&mut ctx.body, ", i1 false)\n");
+                continue;
+            }
+
+            if op == mir::OP_MEMSET {
+                require_decl(&mut ctx, "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)");
+                push_s(&mut ctx.body, "  call void @llvm.memset.p0.i64(ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", i8 ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, ", i64 ");
+                push_val(&mut ctx.body, inst.c);
+                push_s(&mut ctx.body, ", i1 false)\n");
+                continue;
+            }
+
+            // Atomics
+            if op == mir::OP_ATOMIC_LOAD {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = load atomic ");
+                push_llvm_mem_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, ", ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, " ");
+                push_ordering(&mut ctx.body, inst.flags);
+                push_s(&mut ctx.body, ", align ");
+                push_u64(&mut ctx.body, tt.items[ty].align);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_ATOMIC_STORE {
+                vty := f.insts[inst.b - 1].ty;
+                push_s(&mut ctx.body, "  store atomic ");
+                push_llvm_mem_ty(&mut ctx.body, &tt, vty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, ", ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, " ");
+                push_ordering(&mut ctx.body, inst.flags);
+                push_s(&mut ctx.body, ", align ");
+                push_u64(&mut ctx.body, tt.items[vty].align);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_ATOMIC_RMW {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = atomicrmw ");
+                if inst.imm == mir::RMW_XCHG { push_s(&mut ctx.body, "xchg"); }
+                else if inst.imm == mir::RMW_ADD { push_s(&mut ctx.body, "add"); }
+                else if inst.imm == mir::RMW_SUB { push_s(&mut ctx.body, "sub"); }
+                else if inst.imm == mir::RMW_AND { push_s(&mut ctx.body, "and"); }
+                else if inst.imm == mir::RMW_OR { push_s(&mut ctx.body, "or"); }
+                else if inst.imm == mir::RMW_XOR { push_s(&mut ctx.body, "xor"); }
+                else if inst.imm == mir::RMW_MIN { if tt.items[ty].signed { push_s(&mut ctx.body, "min"); } else { push_s(&mut ctx.body, "umin"); } }
+                else { if tt.items[ty].signed { push_s(&mut ctx.body, "max"); } else { push_s(&mut ctx.body, "umax"); } }
+                push_s(&mut ctx.body, " ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, " ");
+                push_ordering(&mut ctx.body, inst.flags);
+                push_s(&mut ctx.body, ", align ");
+                push_u64(&mut ctx.body, tt.items[ty].align);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_FENCE {
+                push_s(&mut ctx.body, "  fence ");
+                push_ordering(&mut ctx.body, inst.flags);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // SIMD Operations
+            if op == mir::OP_SIMD_SPLAT {
+                ety := tt.items[ty].elem;
+                lanes := tt.items[ty].len;
+                t1 := new_tmp(&mut ctx);
+                push_s(&mut ctx.body, "  %t");
+                push_u64(&mut ctx.body, t1);
+                push_s(&mut ctx.body, " = insertelement ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " poison, ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ety);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", i32 0\n  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = shufflevector ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " %t");
+                push_u64(&mut ctx.body, t1);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " poison, <");
+                push_u64(&mut ctx.body, lanes);
+                push_s(&mut ctx.body, " x i32> zeroinitializer\n");
+                continue;
+            }
+
+            if (op >= mir::OP_SIMD_ADD) && (op <= mir::OP_SIMD_DIV) {
+                ety := tt.items[ty].elem;
+                is_fp := tt.items[ety].kind == mir::MT_FLOAT;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = ");
+                if op == mir::OP_SIMD_ADD { if is_fp { push_s(&mut ctx.body, "fadd"); } else { push_s(&mut ctx.body, "add"); } }
+                else if op == mir::OP_SIMD_SUB { if is_fp { push_s(&mut ctx.body, "fsub"); } else { push_s(&mut ctx.body, "sub"); } }
+                else if op == mir::OP_SIMD_MUL { if is_fp { push_s(&mut ctx.body, "fmul"); } else { push_s(&mut ctx.body, "mul"); } }
+                else {
+                    if is_fp { push_s(&mut ctx.body, "fdiv"); }
+                    else if tt.items[ety].signed { push_s(&mut ctx.body, "sdiv"); }
+                    else { push_s(&mut ctx.body, "udiv"); }
+                }
+                push_s(&mut ctx.body, " ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_val(&mut ctx.body, inst.b);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_SIMD_EXTRACT {
+                vty := f.insts[inst.a - 1].ty;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = extractelement ");
+                push_llvm_val_ty(&mut ctx.body, &tt, vty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", i32 ");
+                push_u64(&mut ctx.body, inst.imm);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // Calls & Select & Assume
+            if (op == mir::OP_CALL) || (op == mir::OP_CALL_INDIRECT) {
+                is_void := (ty == tt.t_void) || ((ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_NEVER));
+                push_s(&mut ctx.body, "  ");
+                if !is_void {
+                    push_val(&mut ctx.body, vid);
+                    push_s(&mut ctx.body, " = ");
+                }
+                if (inst.flags & mir::FLAG_TAIL) != 0 { push_s(&mut ctx.body, "tail "); }
+                push_s(&mut ctx.body, "call ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                if op == mir::OP_CALL {
+                    push_s(&mut ctx.body, "@");
+                    push_s(&mut ctx.body, inst.sym);
+                } else {
+                    push_val(&mut ctx.body, inst.a);
+                }
+                push_s(&mut ctx.body, "(");
+                for ai in inst.args.len() {
+                    if ai > 0 { push_s(&mut ctx.body, ", "); }
+                    av := inst.args[ai];
+                    aty := f.insts[av - 1].ty;
+                    push_llvm_val_ty(&mut ctx.body, &tt, aty);
+                    push_s(&mut ctx.body, " noundef ");
+                    push_val(&mut ctx.body, av);
+                }
+                push_s(&mut ctx.body, ")");
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_SELECT {
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = select i1 ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.c);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_ASSUME {
+                ctx.used_assume = true;
+                push_s(&mut ctx.body, "  call void @llvm.assume(i1 ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ")\n");
+                continue;
+            }
+
+            // Explicit Cold Safety Checks (ZERO hot global stores to rt_state+3440!)
+            if op == mir::OP_BOUNDS_CHECK {
+                ctx.used_trap_site = true;
+                cur_split += 1;
+                t_oob := new_tmp(&mut ctx);
+                push_s(&mut ctx.body, "  %t");
+                push_u64(&mut ctx.body, t_oob);
+                push_s(&mut ctx.body, " = icmp uge i64 ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_val(&mut ctx.body, inst.b);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                push_s(&mut ctx.body, "\n  br i1 %t");
+                push_u64(&mut ctx.body, t_oob);
+                push_s(&mut ctx.body, ", label %bb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_trap_");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ", label %bb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_c");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ", !prof !");
+                push_u64(&mut ctx.body, ctx.md_prof_cold_true);
+                push_s(&mut ctx.body, "\nbb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_trap_");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ":\n  call void @rt_trap_site(i64 1, i64 ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", i64 ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, ", i64 ");
+                push_u64(&mut ctx.body, inst.imm);
+                push_s(&mut ctx.body, ") #1\n  unreachable\nbb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_c");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ":\n");
+                continue;
+            }
+
+            if op == mir::OP_ZERO_CHECK {
+                ctx.used_trap_site = true;
+                cur_split += 1;
+                aty := f.insts[inst.a - 1].ty;
+                t_z := new_tmp(&mut ctx);
+                push_s(&mut ctx.body, "  %t");
+                push_u64(&mut ctx.body, t_z);
+                push_s(&mut ctx.body, " = icmp eq ");
+                push_llvm_val_ty(&mut ctx.body, &tt, aty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", 0\n  br i1 %t");
+                push_u64(&mut ctx.body, t_z);
+                push_s(&mut ctx.body, ", label %bb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_trap_");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ", label %bb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_c");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ", !prof !");
+                push_u64(&mut ctx.body, ctx.md_prof_cold_true);
+                push_s(&mut ctx.body, "\nbb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_trap_");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ":\n  call void @rt_trap_site(i64 2, i64 0, i64 0, i64 ");
+                push_u64(&mut ctx.body, inst.imm);
+                push_s(&mut ctx.body, ") #1\n  unreachable\nbb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_c");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ":\n");
+                continue;
+            }
+
+            if op == mir::OP_OVERFLOW_CHECK {
+                ctx.used_trap_site = true;
+                cur_split += 1;
+                signed := tt.items[ty].signed;
+                bits := tt.items[ty].bits;
+                subop := inst.c;
+                emit_overflow_intrinsic_decl(&mut ctx, subop, signed, bits);
+                t_pair := new_tmp(&mut ctx);
+                t_ov := new_tmp(&mut ctx);
+                push_s(&mut ctx.body, "  %t");
+                push_u64(&mut ctx.body, t_pair);
+                push_s(&mut ctx.body, " = call { i");
+                push_u64(&mut ctx.body, bits);
+                push_s(&mut ctx.body, ", i1 } @llvm.");
+                if signed { ctx.body.push(115); } else { ctx.body.push(117); }
+                if subop == mir::OP_ADD { push_s(&mut ctx.body, "add"); }
+                else if subop == mir::OP_SUB { push_s(&mut ctx.body, "sub"); }
+                else { push_s(&mut ctx.body, "mul"); }
+                push_s(&mut ctx.body, ".with.overflow.i");
+                push_u64(&mut ctx.body, bits);
+                push_s(&mut ctx.body, "(i");
+                push_u64(&mut ctx.body, bits);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", i");
+                push_u64(&mut ctx.body, bits);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, ")");
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                push_s(&mut ctx.body, "\n  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = extractvalue { i");
+                push_u64(&mut ctx.body, bits);
+                push_s(&mut ctx.body, ", i1 } %t");
+                push_u64(&mut ctx.body, t_pair);
+                push_s(&mut ctx.body, ", 0\n  %t");
+                push_u64(&mut ctx.body, t_ov);
+                push_s(&mut ctx.body, " = extractvalue { i");
+                push_u64(&mut ctx.body, bits);
+                push_s(&mut ctx.body, ", i1 } %t");
+                push_u64(&mut ctx.body, t_pair);
+                push_s(&mut ctx.body, ", 1\n  br i1 %t");
+                push_u64(&mut ctx.body, t_ov);
+                push_s(&mut ctx.body, ", label %bb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_trap_");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ", label %bb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_c");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ", !prof !");
+                push_u64(&mut ctx.body, ctx.md_prof_cold_true);
+                push_s(&mut ctx.body, "\nbb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_trap_");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ":\n  call void @rt_trap_site(i64 3, i64 0, i64 0, i64 ");
+                push_u64(&mut ctx.body, inst.imm);
+                push_s(&mut ctx.body, ") #1\n  unreachable\nbb");
+                push_u64(&mut ctx.body, bi);
+                push_s(&mut ctx.body, "_c");
+                push_u64(&mut ctx.body, cur_split);
+                push_s(&mut ctx.body, ":\n");
+                continue;
+            }
+
+            if op == mir::OP_TRAP {
+                ctx.used_trap_site = true;
+                push_s(&mut ctx.body, "  call void @rt_trap_site(i64 ");
+                push_u64(&mut ctx.body, inst.imm);
+                push_s(&mut ctx.body, ", i64 0, i64 0, i64 ");
+                push_u64(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ") #1\n");
+                continue;
+            }
+        }
+
+        // Emit block terminator
+        if blk.term_op == mir::TERM_RET {
+            if (blk.term_a == 0) || (f.ret_ty == tt.t_void) {
+                push_s(&mut ctx.body, "  ret void");
+            } else {
+                push_s(&mut ctx.body, "  ret ");
+                push_llvm_val_ty(&mut ctx.body, &tt, f.ret_ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, blk.term_a);
+            }
+            push_dbg_loc(&mut ctx, &m, blk.term_loc);
+            ctx.body.push(10);
+        } else if blk.term_op == mir::TERM_BR {
+            push_s(&mut ctx.body, "  br label %");
+            push_block_entry(&mut ctx.body, blk.term_a);
+            push_dbg_loc(&mut ctx, &m, blk.term_loc);
+            ctx.body.push(10);
+        } else if blk.term_op == mir::TERM_CONDBR {
+            push_s(&mut ctx.body, "  br i1 ");
+            push_val(&mut ctx.body, blk.term_a);
+            push_s(&mut ctx.body, ", label %");
+            push_block_entry(&mut ctx.body, blk.term_b);
+            push_s(&mut ctx.body, ", label %");
+            push_block_entry(&mut ctx.body, blk.term_c);
+            if blk.term_prob == mir::PROB_LIKELY_TRUE {
+                push_s(&mut ctx.body, ", !prof !");
+                push_u64(&mut ctx.body, ctx.md_prof_likely_true);
+            } else if blk.term_prob == mir::PROB_LIKELY_FALSE {
+                push_s(&mut ctx.body, ", !prof !");
+                push_u64(&mut ctx.body, ctx.md_prof_cold_true);
+            }
+            push_dbg_loc(&mut ctx, &m, blk.term_loc);
+            ctx.body.push(10);
+        } else if blk.term_op == mir::TERM_SWITCH {
+            sty := f.insts[blk.term_a - 1].ty;
+            push_s(&mut ctx.body, "  switch ");
+            push_llvm_val_ty(&mut ctx.body, &tt, sty);
+            push_s(&mut ctx.body, " ");
+            push_val(&mut ctx.body, blk.term_a);
+            push_s(&mut ctx.body, ", label %");
+            push_block_entry(&mut ctx.body, blk.term_b);
+            push_s(&mut ctx.body, " [\n");
+            for si in blk.switch_vals.len() {
+                push_s(&mut ctx.body, "    ");
+                push_llvm_val_ty(&mut ctx.body, &tt, sty);
+                push_s(&mut ctx.body, " ");
+                push_u64(&mut ctx.body, blk.switch_vals[si]);
+                push_s(&mut ctx.body, ", label %");
+                push_block_entry(&mut ctx.body, blk.switch_bbs[si]);
+                ctx.body.push(10);
+            }
+            push_s(&mut ctx.body, "  ]\n");
+        } else {
+            push_s(&mut ctx.body, "  unreachable\n");
+        }
+    }
+    push_s(&mut ctx.body, "}\n");
+}
+
+// ---- Module Entrypoint ----------------------------------------------------------------------
+
+pub fn emit_module(m: &mir::MirModule, cpu: &[u8]) -> EmitResult {
+    mut ctx := EmitCtx {
+        out: u8[],
+        body: u8[],
+        struct_field_map: u64[][],
+        decls: u8[][],
+        md_nodes: u8[][],
+        md_tbaa_root: 0,
+        md_tbaa_char: 0,
+        tbaa_tags: u64[],
+        md_range_bool: 0,
+        md_range_char: 0,
+        md_prof_likely_true: 0,
+        md_prof_cold_true: 0,
+        md_cu: 0,
+        md_di_files: u64[],
+        md_di_u64: 0,
+        md_di_i64: 0,
+        md_di_bool: 0,
+        md_di_f64: 0,
+        md_di_ptr: 0,
+        md_di_sub_type: 0,
+        cur_sp: 0,
+        tmp_seq: 0,
+        used_trap_site: false,
+        used_assume: false
+    };
+
+    // Module header: datalayout & triple
+    push_s(&mut ctx.out, "; Grail 1.0 Direct MIR -> LLVM IR (zero-lifter)\nsource_filename = \"");
+    push_escaped(&mut ctx.out, m.name);
+    push_s(&mut ctx.out, "\"\ntarget datalayout = \"");
+    dl := target_datalayout(m.target);
+    push_s(&mut ctx.out, dl);
+    push_s(&mut ctx.out, "\"\ntarget triple = \"");
+    tr := target_triple(m.target);
+    push_s(&mut ctx.out, tr);
+    push_s(&mut ctx.out, "\"\n\n");
+
+    init_metadata(&mut ctx, &m);
+    emit_struct_types(&mut ctx, &m);
+    emit_globals(&mut ctx, &m);
+
+    // Emit functions into `ctx.body` (collecting per-function attribute groups & intrinsic decls)
+    mut extra_attr_groups := u8[][];
+    for fi in m.funcs.len() {
+        f := &m.funcs[fi];
+        mut ag: u64 = 0;
+        if !f.is_extern && (f.is_inline || f.is_noinline || f.is_cold || f.is_noreturn || f.is_pure || (f.target_features.len() > 0)) {
+            ag = 2 + extra_attr_groups.len();
+            mut ga := copy_s("nounwind uwtable");
+            if f.is_inline { push_s(&mut ga, " alwaysinline"); }
+            if f.is_noinline { push_s(&mut ga, " noinline"); }
+            if f.is_cold { push_s(&mut ga, " cold"); }
+            if f.is_noreturn { push_s(&mut ga, " noreturn"); }
+            if f.is_pure { push_s(&mut ga, " memory(read)"); }
+            if cpu.len() > 0 {
+                push_s(&mut ga, " \"target-cpu\"=\"");
+                push_escaped(&mut ga, cpu);
+                push_s(&mut ga, "\"");
+            }
+            if f.target_features.len() > 0 {
+                push_s(&mut ga, " \"target-features\"=\"");
+                push_escaped(&mut ga, f.target_features);
+                push_s(&mut ga, "\"");
+            }
+            extra_attr_groups.push(ga);
+        }
+        emit_func(&mut ctx, &m, &f, ag);
+    }
+
+    // Emit collected intrinsic & runtime trap declarations before function definitions
+    if ctx.used_assume {
+        require_decl(&mut ctx, "declare void @llvm.assume(i1 noundef)");
+    }
+    if ctx.used_trap_site {
+        require_decl(&mut ctx, "declare void @rt_trap_site(i64, i64, i64, i64) #1");
+    }
+    if ctx.decls.len() > 0 {
+        ctx.out.push(10);
+        for di in ctx.decls.len() {
+            dl_item := copy_s(ctx.decls[di]);
+            push_s(&mut ctx.out, dl_item);
+            ctx.out.push(10);
+        }
+    }
+
+    // Append emitted function bodies
+    body_copy := copy_s(ctx.body);
+    push_s(&mut ctx.out, body_copy);
+
+    // Emit attribute groups (#0 default, #1 cold noreturn trap, #2.. per-function)
+    push_s(&mut ctx.out, "\nattributes #0 = { nounwind uwtable");
+    if cpu.len() > 0 {
+        push_s(&mut ctx.out, " \"target-cpu\"=\"");
+        push_escaped(&mut ctx.out, cpu);
+        push_s(&mut ctx.out, "\"");
+    }
+    if (m.target == mir::TARGET_LINUX_X64) || (m.target == mir::TARGET_MACOS_X64) {
+        push_s(&mut ctx.out, " \"probe-stack\"=\"inline-asm\"");
+    }
+    push_s(&mut ctx.out, " }\nattributes #1 = { cold noreturn nounwind }\n");
+    for ai in extra_attr_groups.len() {
+        push_s(&mut ctx.out, "attributes #");
+        push_u64(&mut ctx.out, 2 + ai);
+        push_s(&mut ctx.out, " = { ");
+        push_s(&mut ctx.out, extra_attr_groups[ai]);
+        push_s(&mut ctx.out, " }\n");
+    }
+
+    // Emit debug module flags if `--release --debug` is active
+    if m.has_debug {
+        mut mf_ver: u64 = 0;
+        if (m.target == mir::TARGET_WIN_X64) || (m.target == mir::TARGET_WIN_A64) {
+            mf_ver = alloc_md(&mut ctx, "!{i32 2, !\"CodeView\", i32 1}");
+        } else {
+            mf_ver = alloc_md(&mut ctx, "!{i32 7, !\"Dwarf Version\", i32 4}");
+        }
+        mf_di := alloc_md(&mut ctx, "!{i32 2, !\"Debug Info Version\", i32 3}");
+        push_s(&mut ctx.out, "\n!llvm.dbg.cu = !{!");
+        push_u64(&mut ctx.out, ctx.md_cu);
+        push_s(&mut ctx.out, "}\n!llvm.module.flags = !{!");
+        push_u64(&mut ctx.out, mf_ver);
+        push_s(&mut ctx.out, ", !");
+        push_u64(&mut ctx.out, mf_di);
+        push_s(&mut ctx.out, "}\n");
+    }
+
+    // Emit all metadata nodes
+    if ctx.md_nodes.len() > 0 {
+        ctx.out.push(10);
+        for mi in ctx.md_nodes.len() {
+            push_s(&mut ctx.out, "!");
+            push_u64(&mut ctx.out, mi + 1);
+            push_s(&mut ctx.out, " = ");
+            md_item := copy_s(ctx.md_nodes[mi]);
+            push_s(&mut ctx.out, md_item);
+            ctx.out.push(10);
+        }
+    }
+
+    return EmitResult { ir: ctx.out, error: u8[] };
+}

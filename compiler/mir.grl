@@ -1,0 +1,2793 @@
+module mir;
+use types;
+
+// Typed SSA Middle Intermediate Representation (MIR) for Grail 1.0 (Phase 1D).
+//
+// Pipeline:
+//   Frontend (`native.grl`) -> Typed MIR (`mir.grl`)
+//     -> `compute_cfg` + `compute_domtree` + `mem2reg`
+//     -> `validate_checks` (dominance/interval check elimination) + `verify_bounded`
+//     -> `sccp_and_simplify` + `dce` + `verify_func`
+//     -> Direct `MIR -> LLVM IR` (`llvm_mir.grl`, `-O3`, all targets, `--release --debug`)
+//     -> Direct `MIR -> Native` (`native_mir.grl`, fast dev x86-64/AArch64/RV64)
+//     -> Direct `MIR -> SPIR-V 1.6` (Phase 4 `@shader`)
+
+// ---- MIR Type Kinds -------------------------------------------------------------------------
+
+pub const MT_VOID: u64 = 0;
+pub const MT_BOOL: u64 = 1;
+pub const MT_INT: u64 = 2;
+pub const MT_FLOAT: u64 = 3;
+pub const MT_CHAR: u64 = 4;
+pub const MT_PTR: u64 = 5;
+pub const MT_ARRAY: u64 = 6;
+pub const MT_SLICE: u64 = 7;
+pub const MT_STRUCT: u64 = 8;
+pub const MT_ENUM: u64 = 9;
+pub const MT_SIMD: u64 = 10;
+pub const MT_FN: u64 = 11;
+pub const MT_NEVER: u64 = 12;
+
+// Pointer provenance / aliasing classes for sound LLVM `noalias` / `nonnull` / `readonly` emission.
+pub const PTR_RAW: u64 = 0;
+pub const PTR_SHARED: u64 = 1;
+pub const PTR_MUT: u64 = 2;
+pub const PTR_BOX: u64 = 3;
+pub const PTR_ARENA: u64 = 4;
+pub const PTR_OUT: u64 = 5;
+
+// Parameter attribute bitflags on `MirFunc.param_attrs`.
+pub const PATTR_NONNULL: u64 = 1;
+pub const PATTR_NOALIAS: u64 = 2;
+pub const PATTR_READONLY: u64 = 4;
+pub const PATTR_NOUNDEF: u64 = 8;
+pub const PATTR_WRITEONLY: u64 = 16;
+pub const PATTR_BYVAL: u64 = 32;
+pub const PATTR_SRET: u64 = 64;
+
+// Target IDs matching `native.grl` + explicit platform split for direct LLVM / native codegen.
+pub const TARGET_LINUX_X64: u64 = 0;
+pub const TARGET_LINUX_A64: u64 = 1;
+pub const TARGET_LINUX_RV64: u64 = 2;
+pub const TARGET_WIN_X64: u64 = 3;
+pub const TARGET_WIN_A64: u64 = 4;
+pub const TARGET_MACOS_X64: u64 = 5;
+pub const TARGET_MACOS_A64: u64 = 6;
+
+// ---- MIR Opcodes ----------------------------------------------------------------------------
+
+pub const OP_NOP: u64 = 0;
+pub const OP_PARAM: u64 = 1;
+pub const OP_CONST_INT: u64 = 2;
+pub const OP_CONST_FLOAT: u64 = 3;
+pub const OP_CONST_NULL: u64 = 4;
+pub const OP_CONST_UNDEF: u64 = 5;
+pub const OP_GLOBAL_ADDR: u64 = 6;
+pub const OP_FUNC_ADDR: u64 = 7;
+pub const OP_PHI: u64 = 8;
+pub const OP_COPY: u64 = 9;
+
+// Integer arithmetic & bitwise
+pub const OP_ADD: u64 = 10;
+pub const OP_SUB: u64 = 11;
+pub const OP_MUL: u64 = 12;
+pub const OP_DIV: u64 = 13;
+pub const OP_REM: u64 = 14;
+pub const OP_NEG: u64 = 15;
+pub const OP_AND: u64 = 16;
+pub const OP_OR: u64 = 17;
+pub const OP_XOR: u64 = 18;
+pub const OP_SHL: u64 = 19;
+pub const OP_SHR: u64 = 20;
+pub const OP_BITNOT: u64 = 21;
+pub const OP_CLZ: u64 = 22;
+pub const OP_CTZ: u64 = 23;
+pub const OP_POPCNT: u64 = 24;
+pub const OP_BSWAP: u64 = 25;
+
+// Floating-point arithmetic (IEEE-754 strict by default)
+pub const OP_FADD: u64 = 30;
+pub const OP_FSUB: u64 = 31;
+pub const OP_FMUL: u64 = 32;
+pub const OP_FDIV: u64 = 33;
+pub const OP_FREM: u64 = 34;
+pub const OP_FNEG: u64 = 35;
+pub const OP_FSQRT: u64 = 36;
+pub const OP_FABS: u64 = 37;
+pub const OP_FMIN: u64 = 38;
+pub const OP_FMAX: u64 = 39;
+
+// Comparisons (produce MT_BOOL)
+pub const OP_ICMP: u64 = 40;
+pub const OP_FCMP: u64 = 41;
+
+// Casts & conversions
+pub const OP_ZEXT: u64 = 45;
+pub const OP_SEXT: u64 = 46;
+pub const OP_TRUNC: u64 = 47;
+pub const OP_FEXT: u64 = 48;
+pub const OP_FTRUNC: u64 = 49;
+pub const OP_INT_TO_FLOAT: u64 = 50;
+pub const OP_FLOAT_TO_INT: u64 = 51;
+pub const OP_BITCAST: u64 = 52;
+pub const OP_PTR_TO_INT: u64 = 53;
+pub const OP_INT_TO_PTR: u64 = 54;
+
+// Typed addresses & aggregates (zero inttoptr round-trips!)
+pub const OP_LOCAL_ADDR: u64 = 60;
+pub const OP_FIELD_PTR: u64 = 61;
+pub const OP_ELEM_PTR: u64 = 62;
+pub const OP_BYTE_PTR: u64 = 63;
+pub const OP_EXTRACT_VAL: u64 = 64;
+pub const OP_INSERT_VAL: u64 = 65;
+
+// Memory operations
+pub const OP_LOAD: u64 = 70;
+pub const OP_STORE: u64 = 71;
+pub const OP_MEMCPY: u64 = 72;
+pub const OP_MEMSET: u64 = 73;
+pub const OP_MEMMOVE: u64 = 74;
+
+// Atomics
+pub const OP_ATOMIC_LOAD: u64 = 80;
+pub const OP_ATOMIC_STORE: u64 = 81;
+pub const OP_ATOMIC_RMW: u64 = 82;
+pub const OP_ATOMIC_CAS: u64 = 83;
+pub const OP_FENCE: u64 = 84;
+
+// SIMD vectors
+pub const OP_SIMD_SPLAT: u64 = 90;
+pub const OP_SIMD_EXTRACT: u64 = 91;
+pub const OP_SIMD_INSERT: u64 = 92;
+pub const OP_SIMD_ADD: u64 = 93;
+pub const OP_SIMD_SUB: u64 = 94;
+pub const OP_SIMD_MUL: u64 = 95;
+pub const OP_SIMD_DIV: u64 = 96;
+pub const OP_SIMD_BITMASK: u64 = 97;
+
+// Calls, select, assumptions, and provable safety checks
+pub const OP_CALL: u64 = 100;
+pub const OP_CALL_INDIRECT: u64 = 101;
+pub const OP_SELECT: u64 = 102;
+pub const OP_ASSUME: u64 = 103;
+pub const OP_BOUNDS_CHECK: u64 = 104;
+pub const OP_ZERO_CHECK: u64 = 105;
+pub const OP_OVERFLOW_CHECK: u64 = 106;
+pub const OP_TRAP: u64 = 107;
+
+// Arithmetic & GEP flags (bitmask in `MirInst.flags`)
+pub const FLAG_WRAP: u64 = 0;
+pub const FLAG_NUW: u64 = 1;
+pub const FLAG_NSW: u64 = 2;
+pub const FLAG_EXACT: u64 = 4;
+pub const FLAG_INBOUNDS: u64 = 8;
+pub const FLAG_VOLATILE: u64 = 16;
+pub const FLAG_TAIL: u64 = 32;
+pub const FLAG_COLD: u64 = 64;
+pub const FLAG_NORETURN: u64 = 128;
+pub const FLAG_C_ABI: u64 = 256;
+pub const FLAG_FAST_MATH: u64 = 512;
+
+// Integer comparison predicates (in `MirInst.imm` for OP_ICMP)
+pub const CC_EQ: u64 = 0;
+pub const CC_NE: u64 = 1;
+pub const CC_LT: u64 = 2;
+pub const CC_LE: u64 = 3;
+pub const CC_GT: u64 = 4;
+pub const CC_GE: u64 = 5;
+
+// Floating-point comparison predicates (IEEE-754 ordered/unordered, in `MirInst.imm` for OP_FCMP)
+pub const FCC_OEQ: u64 = 0;
+pub const FCC_ONE: u64 = 1;
+pub const FCC_OLT: u64 = 2;
+pub const FCC_OLE: u64 = 3;
+pub const FCC_OGT: u64 = 4;
+pub const FCC_OGE: u64 = 5;
+pub const FCC_ORD: u64 = 6;
+pub const FCC_UNO: u64 = 7;
+pub const FCC_UEQ: u64 = 8;
+pub const FCC_UNE: u64 = 9;
+pub const FCC_ULT: u64 = 10;
+pub const FCC_ULE: u64 = 11;
+pub const FCC_UGT: u64 = 12;
+pub const FCC_UGE: u64 = 13;
+
+// Atomic orderings (in `MirInst.flags` low 3 bits for atomic ops)
+pub const ORD_RELAXED: u64 = 0;
+pub const ORD_ACQUIRE: u64 = 1;
+pub const ORD_RELEASE: u64 = 2;
+pub const ORD_ACQ_REL: u64 = 3;
+pub const ORD_SEQ_CST: u64 = 4;
+
+// Atomic RMW sub-ops (in `MirInst.imm` for OP_ATOMIC_RMW)
+pub const RMW_XCHG: u64 = 0;
+pub const RMW_ADD: u64 = 1;
+pub const RMW_SUB: u64 = 2;
+pub const RMW_AND: u64 = 3;
+pub const RMW_OR: u64 = 4;
+pub const RMW_XOR: u64 = 5;
+pub const RMW_MIN: u64 = 6;
+pub const RMW_MAX: u64 = 7;
+
+// Trap kinds (in `MirInst.imm` for OP_TRAP)
+pub const TRAP_PANIC: u64 = 0;
+pub const TRAP_BOUNDS: u64 = 1;
+pub const TRAP_DIV_ZERO: u64 = 2;
+pub const TRAP_OVERFLOW: u64 = 3;
+pub const TRAP_UNREACHABLE: u64 = 4;
+pub const TRAP_ASSERT: u64 = 5;
+
+// Terminators
+pub const TERM_NONE: u64 = 0;
+pub const TERM_RET: u64 = 1;
+pub const TERM_BR: u64 = 2;
+pub const TERM_CONDBR: u64 = 3;
+pub const TERM_SWITCH: u64 = 4;
+pub const TERM_UNREACHABLE: u64 = 5;
+
+// Branch probability hints
+pub const PROB_NONE: u64 = 0;
+pub const PROB_LIKELY_TRUE: u64 = 1;
+pub const PROB_LIKELY_FALSE: u64 = 2;
+
+pub const NO_BLOCK: u64 = 18446744073709551615;
+pub const NO_VAL: u64 = 0;
+
+// ---- Core MIR Data Structures ---------------------------------------------------------------
+
+pub struct MirType {
+    pub kind: u64,
+    pub bits: u64,
+    pub signed: bool,
+    pub elem: u64,
+    pub len: u64,
+    pub ptr_kind: u64,
+    pub nonnull: bool,
+    pub noalias: bool,
+    pub has_unsafe_cell: bool,
+    pub is_c: bool,
+    pub is_packed: bool,
+    pub size: u64,
+    pub align: u64,
+    pub niche_kind: u64,
+    pub niche_offset: u64,
+    pub niche_valid_max: u64,
+    pub tag_bits: u64,
+    pub tag_offset: u64,
+    pub tbaa_id: u64,
+    pub name: u8[],
+    pub fields: u64[],
+    pub offsets: u64[],
+    pub order: u64[]
+}
+
+pub struct MirTypeTable {
+    pub items: MirType[],
+    pub next_tbaa: u64,
+    pub t_void: u64,
+    pub t_bool: u64,
+    pub t_i8: u64,
+    pub t_u8: u64,
+    pub t_i16: u64,
+    pub t_u16: u64,
+    pub t_i32: u64,
+    pub t_u32: u64,
+    pub t_i64: u64,
+    pub t_u64: u64,
+    pub t_f32: u64,
+    pub t_f64: u64,
+    pub t_char: u64,
+    pub t_never: u64,
+    pub t_ptr_u8: u64
+}
+
+pub struct MirLoc {
+    pub file_id: u64,
+    pub line: u64,
+    pub col: u64
+}
+
+pub struct MirGlobal {
+    pub name: u8[],
+    pub ty: u64,
+    pub is_const: bool,
+    pub is_extern: bool,
+    pub is_tls: bool,
+    pub is_private: bool,
+    pub align: u64,
+    pub init_bytes: u8[],
+    pub init_sym: u8[]
+}
+
+pub struct MirLocal {
+    pub name: u8[],
+    pub ty: u64,
+    pub align: u64,
+    pub is_param: bool,
+    pub param_idx: u64,
+    pub is_mut: bool,
+    pub addr_taken: bool,
+    pub promoted: bool,
+    pub loc_id: u64
+}
+
+// SSA instruction; ValueId = (index in MirFunc.insts) + 1 (0 = NO_VAL).
+pub struct MirInst {
+    pub id: u64,
+    pub block: u64,
+    pub op: u64,
+    pub ty: u64,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub imm: u64,
+    pub flags: u64,
+    pub align: u64,
+    pub tbaa_id: u64,
+    pub sym: u8[],
+    pub args: u64[],
+    pub phi_blocks: u64[],
+    pub loc_id: u64,
+    pub dead: bool
+}
+
+pub struct MirBlock {
+    pub id: u64,
+    pub name: u8[],
+    pub insts: u64[],
+    pub term_op: u64,
+    pub term_a: u64,
+    pub term_b: u64,
+    pub term_c: u64,
+    pub term_prob: u64,
+    pub switch_vals: u64[],
+    pub switch_bbs: u64[],
+    pub term_loc: u64,
+    pub preds: u64[],
+    pub succs: u64[],
+    pub idom: u64,
+    pub rpo_idx: u64,
+    pub reachable: bool
+}
+
+pub struct MirFunc {
+    pub name: u8[],
+    pub ret_ty: u64,
+    pub param_tys: u64[],
+    pub param_names: u8[][],
+    pub param_attrs: u64[],
+    pub is_extern: bool,
+    pub is_private: bool,
+    pub is_inline: bool,
+    pub is_noinline: bool,
+    pub is_cold: bool,
+    pub is_noreturn: bool,
+    pub is_c_abi: bool,
+    pub is_pure: bool,
+    pub is_shader: bool,
+    pub bounded_max: u64,
+    pub target_features: u8[],
+    pub loc_id: u64,
+    pub locals: MirLocal[],
+    pub blocks: MirBlock[],
+    pub insts: MirInst[],
+    pub rpo: u64[]
+}
+
+pub struct MirModule {
+    pub name: u8[],
+    pub target: u64,
+    pub files: u8[][],
+    pub dirs: u8[][],
+    pub locs: MirLoc[],
+    pub types: MirTypeTable,
+    pub globals: MirGlobal[],
+    pub funcs: MirFunc[],
+    pub has_debug: bool,
+    pub pic: bool
+}
+
+pub struct MirValidateStats {
+    pub bounds_removed: u64,
+    pub bounds_kept: u64,
+    pub zero_removed: u64,
+    pub zero_kept: u64,
+    pub overflow_removed: u64,
+    pub overflow_kept: u64
+}
+
+// ---- Byte-slice Helpers ---------------------------------------------------------------------
+
+fn copy_s(src: &[u8]) -> u8[] {
+    mut out := u8[];
+    out.reserve(src.len());
+    for i in src.len() {
+        out.push(src[i]);
+    }
+    return out;
+}
+
+fn push_s(out: &mut u8[], src: &[u8]) {
+    for i in src.len() {
+        out.push(src[i]);
+    }
+}
+
+fn push_u64(out: &mut u8[], v0: u64) {
+    mut v := v0;
+    if v == 0 {
+        out.push(48);
+        return;
+    }
+    mut buf := u8[];
+    while v > 0 {
+        buf.push((48 + (v % 10)).u8());
+        v = v / 10;
+    }
+    mut i := buf.len();
+    while i > 0 {
+        i -= 1;
+        out.push(buf[i]);
+    }
+}
+
+fn push_i64(out: &mut u8[], bits: u64) {
+    if (bits >> 63) != 0 {
+        out.push(45);
+        zero_u64: u64 = 0;
+        mag := zero_u64.wrap_sub(bits);
+        push_u64(&mut out, mag);
+    } else {
+        push_u64(&mut out, bits);
+    }
+}
+
+fn eq_s(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- Type Table Construction & Queries ------------------------------------------------------
+
+fn blank_type(kind: u64, size: u64, align: u64, tbaa_id: u64) -> MirType {
+    return MirType {
+        kind: kind,
+        bits: size * 8,
+        signed: false,
+        elem: 0,
+        len: 0,
+        ptr_kind: PTR_RAW,
+        nonnull: false,
+        noalias: false,
+        has_unsafe_cell: false,
+        is_c: false,
+        is_packed: false,
+        size: size,
+        align: align,
+        niche_kind: types::NICHE_NONE,
+        niche_offset: 0,
+        niche_valid_max: 0,
+        tag_bits: 0,
+        tag_offset: 0,
+        tbaa_id: tbaa_id,
+        name: u8[],
+        fields: u64[],
+        offsets: u64[],
+        order: u64[]
+    };
+}
+
+pub fn new_types() -> MirTypeTable {
+    mut items := MirType[];
+    // 0: void
+    items.push(blank_type(MT_VOID, 0, 1, 0));
+    // 1: bool (1 byte, niche 0..1)
+    mut t_bool := blank_type(MT_BOOL, 1, 1, 1);
+    t_bool.bits = 1;
+    t_bool.niche_kind = types::NICHE_BOOL;
+    t_bool.niche_valid_max = 1;
+    items.push(t_bool);
+    // 2..9: signed/unsigned ints i8, u8, i16, u16, i32, u32, i64, u64
+    mut t_i8 := blank_type(MT_INT, 1, 1, 2);
+    t_i8.signed = true;
+    items.push(t_i8);
+    items.push(blank_type(MT_INT, 1, 1, 2)); // u8 shares omnipotent char TBAA node 2
+    mut t_i16 := blank_type(MT_INT, 2, 2, 3);
+    t_i16.signed = true;
+    items.push(t_i16);
+    items.push(blank_type(MT_INT, 2, 2, 4));
+    mut t_i32 := blank_type(MT_INT, 4, 4, 5);
+    t_i32.signed = true;
+    items.push(t_i32);
+    items.push(blank_type(MT_INT, 4, 4, 6));
+    mut t_i64 := blank_type(MT_INT, 8, 8, 7);
+    t_i64.signed = true;
+    items.push(t_i64);
+    items.push(blank_type(MT_INT, 8, 8, 8));
+    // 10..11: f32, f64
+    items.push(blank_type(MT_FLOAT, 4, 4, 9));
+    items.push(blank_type(MT_FLOAT, 8, 8, 10));
+    // 12: char (4 bytes, valid 0..=0x10FFFF)
+    mut t_char := blank_type(MT_CHAR, 4, 4, 11);
+    t_char.niche_kind = types::NICHE_CHAR;
+    t_char.niche_valid_max = 1114111;
+    items.push(t_char);
+    // 13: never (!)
+    items.push(blank_type(MT_NEVER, 0, 1, 0));
+    // 14: *u8 raw pointer
+    mut t_ptr_u8 := blank_type(MT_PTR, 8, 8, 12);
+    t_ptr_u8.elem = 3;
+    t_ptr_u8.ptr_kind = PTR_RAW;
+    items.push(t_ptr_u8);
+
+    return MirTypeTable {
+        items: items,
+        next_tbaa: 16,
+        t_void: 0,
+        t_bool: 1,
+        t_i8: 2,
+        t_u8: 3,
+        t_i16: 4,
+        t_u16: 5,
+        t_i32: 6,
+        t_u32: 7,
+        t_i64: 8,
+        t_u64: 9,
+        t_f32: 10,
+        t_f64: 11,
+        t_char: 12,
+        t_never: 13,
+        t_ptr_u8: 14
+    };
+}
+
+pub fn ty_int(tt: &mut MirTypeTable, bits: u64, signed: bool) -> u64 {
+    if bits == 8 {
+        if signed { return tt.t_i8; }
+        return tt.t_u8;
+    }
+    if bits == 16 {
+        if signed { return tt.t_i16; }
+        return tt.t_u16;
+    }
+    if bits == 32 {
+        if signed { return tt.t_i32; }
+        return tt.t_u32;
+    }
+    if bits == 64 {
+        if signed { return tt.t_i64; }
+        return tt.t_u64;
+    }
+    // 128-bit or non-standard width
+    for i in tt.items.len() {
+        t := &tt.items[i];
+        if (t.kind == MT_INT) && (t.bits == bits) && (t.signed == signed) {
+            return i;
+        }
+    }
+    bytes := (bits + 7) / 8;
+    mut al := bytes;
+    if al > 16 { al = 16; }
+    if al == 0 { al = 1; }
+    id := tt.items.len();
+    tbaa := tt.next_tbaa;
+    tt.next_tbaa += 1;
+    mut nt := blank_type(MT_INT, bytes, al, tbaa);
+    nt.bits = bits;
+    nt.signed = signed;
+    tt.items.push(nt);
+    return id;
+}
+
+pub fn ty_float(tt: &mut MirTypeTable, bits: u64) -> u64 {
+    if bits == 32 { return tt.t_f32; }
+    if bits == 64 { return tt.t_f64; }
+    for i in tt.items.len() {
+        t := &tt.items[i];
+        if (t.kind == MT_FLOAT) && (t.bits == bits) {
+            return i;
+        }
+    }
+    bytes := (bits + 7) / 8;
+    id := tt.items.len();
+    tbaa := tt.next_tbaa;
+    tt.next_tbaa += 1;
+    mut nt := blank_type(MT_FLOAT, bytes, bytes, tbaa);
+    nt.bits = bits;
+    tt.items.push(nt);
+    return id;
+}
+
+pub fn ty_ptr(tt: &mut MirTypeTable, pointee: u64, ptr_kind: u64) -> u64 {
+    has_uc := (pointee < tt.items.len()) && tt.items[pointee].has_unsafe_cell;
+    nonnull := (ptr_kind == PTR_SHARED) || (ptr_kind == PTR_MUT) || (ptr_kind == PTR_BOX) || (ptr_kind == PTR_ARENA) || (ptr_kind == PTR_OUT);
+    noalias := (ptr_kind == PTR_MUT) || (ptr_kind == PTR_BOX) || (ptr_kind == PTR_OUT);
+    for i in tt.items.len() {
+        t := &tt.items[i];
+        if (t.kind == MT_PTR) && (t.elem == pointee) && (t.ptr_kind == ptr_kind) && (t.has_unsafe_cell == has_uc) {
+            return i;
+        }
+    }
+    id := tt.items.len();
+    mut nt := blank_type(MT_PTR, 8, 8, 12);
+    nt.elem = pointee;
+    nt.ptr_kind = ptr_kind;
+    nt.nonnull = nonnull;
+    nt.noalias = noalias;
+    nt.has_unsafe_cell = has_uc;
+    if nonnull {
+        nt.niche_kind = types::NICHE_NONNULL;
+        nt.niche_offset = 0;
+    }
+    tt.items.push(nt);
+    return id;
+}
+
+pub fn ty_array(tt: &mut MirTypeTable, elem: u64, len: u64) -> u64 {
+    for i in tt.items.len() {
+        t := &tt.items[i];
+        if (t.kind == MT_ARRAY) && (t.elem == elem) && (t.len == len) {
+            return i;
+        }
+    }
+    esize := tt.items[elem].size;
+    ealign := tt.items[elem].align;
+    estride := types::align_up(esize, ealign);
+    has_uc := tt.items[elem].has_unsafe_cell;
+    id := tt.items.len();
+    mut nt := blank_type(MT_ARRAY, estride * len, ealign, tt.items[elem].tbaa_id);
+    nt.elem = elem;
+    nt.len = len;
+    nt.has_unsafe_cell = has_uc;
+    if (len > 0) && (tt.items[elem].niche_kind != types::NICHE_NONE) {
+        nt.niche_kind = tt.items[elem].niche_kind;
+        nt.niche_offset = tt.items[elem].niche_offset;
+        nt.niche_valid_max = tt.items[elem].niche_valid_max;
+    }
+    tt.items.push(nt);
+    return id;
+}
+
+pub fn ty_slice(tt: &mut MirTypeTable, elem: u64, is_mut: bool) -> u64 {
+    pk := PTR_SHARED + is_mut.u64();
+    for i in tt.items.len() {
+        t := &tt.items[i];
+        if (t.kind == MT_SLICE) && (t.elem == elem) && (t.ptr_kind == pk) {
+            return i;
+        }
+    }
+    id := tt.items.len();
+    tbaa := tt.next_tbaa;
+    tt.next_tbaa += 1;
+    mut nt := blank_type(MT_SLICE, 16, 8, tbaa);
+    nt.elem = elem;
+    nt.ptr_kind = pk;
+    nt.nonnull = true;
+    nt.noalias = is_mut;
+    nt.niche_kind = types::NICHE_NONNULL;
+    nt.niche_offset = 0;
+    tt.items.push(nt);
+    return id;
+}
+
+pub fn ty_simd(tt: &mut MirTypeTable, elem: u64, lanes: u64) -> u64 {
+    for i in tt.items.len() {
+        t := &tt.items[i];
+        if (t.kind == MT_SIMD) && (t.elem == elem) && (t.len == lanes) {
+            return i;
+        }
+    }
+    bytes := tt.items[elem].size * lanes;
+    mut al := bytes;
+    if al < 16 { al = 16; }
+    if al > 64 { al = 64; }
+    id := tt.items.len();
+    tbaa := tt.next_tbaa;
+    tt.next_tbaa += 1;
+    mut nt := blank_type(MT_SIMD, bytes, al, tbaa);
+    nt.elem = elem;
+    nt.len = lanes;
+    tt.items.push(nt);
+    return id;
+}
+
+pub fn ty_struct(
+    tt: &mut MirTypeTable,
+    name: &[u8],
+    field_tys: &u64[],
+    is_c: bool,
+    is_packed: bool,
+    align_override: u64,
+    has_unsafe_cell_flag: bool
+) -> u64 {
+    mut sizes := u64[];
+    mut aligns := u64[];
+    mut nkinds := u64[];
+    mut noffs := u64[];
+    mut nmaxes := u64[];
+    mut ucs := u8[];
+    mut uc := has_unsafe_cell_flag;
+    for i in field_tys.len() {
+        ft := &tt.items[field_tys[i]];
+        if ft.has_unsafe_cell {
+            uc = true;
+        }
+        sizes.push(ft.size);
+        aligns.push(ft.align);
+        nkinds.push(ft.niche_kind);
+        noffs.push(ft.niche_offset);
+        nmaxes.push(ft.niche_valid_max);
+        ucs.push(ft.has_unsafe_cell.u8());
+    }
+    sl := types::compute_struct_layout(&sizes, &aligns, &nkinds, &noffs, &nmaxes, &ucs, is_packed, is_c, align_override);
+    id := tt.items.len();
+    tbaa := tt.next_tbaa;
+    tt.next_tbaa += 1;
+    mut nt := blank_type(MT_STRUCT, sl.layout.size, sl.layout.align, tbaa);
+    nt.is_c = is_c;
+    nt.is_packed = is_packed;
+    nt.has_unsafe_cell = uc;
+    nt.niche_kind = sl.layout.niche_kind;
+    nt.niche_offset = sl.layout.niche_offset;
+    nt.niche_valid_max = sl.layout.niche_valid_max;
+    nt.name = copy_s(name);
+    for i in field_tys.len() {
+        nt.fields.push(field_tys[i]);
+        nt.offsets.push(sl.offsets[i]);
+        nt.order.push(sl.order[i]);
+    }
+    tt.items.push(nt);
+    return id;
+}
+
+pub fn ty_enum(tt: &mut MirTypeTable, name: &[u8], variant_tys: &u64[]) -> u64 {
+    mut psizes := u64[];
+    mut paligns := u64[];
+    mut pnkinds := u64[];
+    mut pnoffs := u64[];
+    mut pnmaxes := u64[];
+    mut uc := false;
+    for i in variant_tys.len() {
+        vt := &tt.items[variant_tys[i]];
+        if vt.has_unsafe_cell {
+            uc = true;
+        }
+        psizes.push(vt.size);
+        paligns.push(vt.align);
+        pnkinds.push(vt.niche_kind);
+        pnoffs.push(vt.niche_offset);
+        pnmaxes.push(vt.niche_valid_max);
+    }
+    el := types::compute_enum_layout(variant_tys.len(), &psizes, &paligns, &pnkinds, &pnoffs, &pnmaxes, uc);
+    id := tt.items.len();
+    tbaa := tt.next_tbaa;
+    tt.next_tbaa += 1;
+    mut nt := blank_type(MT_ENUM, el.size, el.align, tbaa);
+    nt.has_unsafe_cell = uc;
+    nt.niche_kind = el.niche_kind;
+    nt.niche_offset = el.niche_offset;
+    nt.niche_valid_max = el.niche_valid_max;
+    // Compact tag width: 1B if <= 255 variants, 2B if <= 65535, else 4B (0 if niche-optimized).
+    if variant_tys.len() <= 1 {
+        nt.tag_bits = 0;
+    } else if (variant_tys.len() == 2) && ((psizes[0] == 0) || (psizes[1] == 0)) && ((pnkinds[0] != types::NICHE_NONE) || (pnkinds[1] != types::NICHE_NONE)) {
+        nt.tag_bits = 0;
+    } else if variant_tys.len() <= 255 {
+        nt.tag_bits = 8;
+    } else if variant_tys.len() <= 65535 {
+        nt.tag_bits = 16;
+    } else {
+        nt.tag_bits = 32;
+    }
+    nt.name = copy_s(name);
+    for i in variant_tys.len() {
+        nt.fields.push(variant_tys[i]);
+    }
+    tt.items.push(nt);
+    return id;
+}
+
+pub fn ty_fn(tt: &mut MirTypeTable, ret_ty: u64, param_tys: &u64[], is_c_abi: bool) -> u64 {
+    id := tt.items.len();
+    mut nt := blank_type(MT_FN, 8, 8, 12);
+    nt.elem = ret_ty;
+    nt.is_c = is_c_abi;
+    nt.nonnull = true;
+    nt.niche_kind = types::NICHE_NONNULL;
+    for i in param_tys.len() {
+        nt.fields.push(param_tys[i]);
+    }
+    tt.items.push(nt);
+    return id;
+}
+
+pub fn type_is_int(tt: &MirTypeTable, tid: u64) -> bool {
+    return (tid < tt.items.len()) && (tt.items[tid].kind == MT_INT);
+}
+
+pub fn type_is_float(tt: &MirTypeTable, tid: u64) -> bool {
+    return (tid < tt.items.len()) && (tt.items[tid].kind == MT_FLOAT);
+}
+
+pub fn type_is_ptr(tt: &MirTypeTable, tid: u64) -> bool {
+    return (tid < tt.items.len()) && (tt.items[tid].kind == MT_PTR);
+}
+
+pub fn type_is_scalar(tt: &MirTypeTable, tid: u64) -> bool {
+    if tid >= tt.items.len() {
+        return false;
+    }
+    k := tt.items[tid].kind;
+    return (k == MT_BOOL) || (k == MT_INT) || (k == MT_FLOAT) || (k == MT_CHAR) || (k == MT_PTR) || (k == MT_FN) || (k == MT_SIMD);
+}
+
+pub fn ptr_is_readonly(tt: &MirTypeTable, tid: u64) -> bool {
+    if (tid >= tt.items.len()) || (tt.items[tid].kind != MT_PTR) {
+        return false;
+    }
+    return (tt.items[tid].ptr_kind == PTR_SHARED) && !tt.items[tid].has_unsafe_cell;
+}
+
+// ---- Module / Function / Instruction Builder ------------------------------------------------
+
+pub fn new_module(name: &[u8], target: u64) -> MirModule {
+    return MirModule {
+        name: copy_s(name),
+        target: target,
+        files: u8[][],
+        dirs: u8[][],
+        locs: MirLoc[],
+        types: new_types(),
+        globals: MirGlobal[],
+        funcs: MirFunc[],
+        has_debug: false,
+        pic: true
+    };
+}
+
+pub fn add_file(m: &mut MirModule, filename: &[u8], dir: &[u8]) -> u64 {
+    id := m.files.len();
+    m.files.push(copy_s(filename));
+    m.dirs.push(copy_s(dir));
+    return id;
+}
+
+pub fn add_loc(m: &mut MirModule, file_id: u64, line: u64, col: u64) -> u64 {
+    id := m.locs.len() + 1;
+    m.locs.push(MirLoc { file_id: file_id, line: line, col: col });
+    return id;
+}
+
+pub fn add_global(
+    m: &mut MirModule,
+    name: &[u8],
+    ty: u64,
+    is_const: bool,
+    is_extern: bool,
+    is_tls: bool,
+    is_private: bool,
+    align: u64,
+    init_bytes: &[u8]
+) -> u64 {
+    id := m.globals.len();
+    mut al := align;
+    if (al == 0) && (ty < m.types.items.len()) {
+        al = m.types.items[ty].align;
+    }
+    if al == 0 {
+        al = 1;
+    }
+    m.globals.push(MirGlobal {
+        name: copy_s(name),
+        ty: ty,
+        is_const: is_const,
+        is_extern: is_extern,
+        is_tls: is_tls,
+        is_private: is_private,
+        align: al,
+        init_bytes: copy_s(init_bytes),
+        init_sym: u8[]
+    });
+    return id;
+}
+
+pub fn add_func(
+    m: &mut MirModule,
+    name: &[u8],
+    ret_ty: u64,
+    param_tys: &u64[],
+    param_names: &u8[][],
+    is_extern: bool
+) -> u64 {
+    fid := m.funcs.len();
+    mut ptys := u64[];
+    mut pnames := u8[][];
+    mut pattrs := u64[];
+    for i in param_tys.len() {
+        pt := param_tys[i];
+        ptys.push(pt);
+        if i < param_names.len() {
+            pnames.push(copy_s(param_names[i]));
+        } else {
+            mut pn := copy_s("p");
+            push_u64(&mut pn, i);
+            pnames.push(pn);
+        }
+        // Derive canonical sound LLVM parameter attributes straight from MirType!
+        mut attr := PATTR_NOUNDEF;
+        if pt < m.types.items.len() {
+            t := &m.types.items[pt];
+            if t.kind == MT_PTR {
+                if t.nonnull {
+                    attr = attr | PATTR_NONNULL;
+                }
+                if t.noalias {
+                    attr = attr | PATTR_NOALIAS;
+                }
+                if (t.ptr_kind == PTR_SHARED) && !t.has_unsafe_cell {
+                    attr = attr | PATTR_READONLY;
+                }
+                if t.ptr_kind == PTR_OUT {
+                    attr = attr | PATTR_WRITEONLY;
+                }
+            }
+        }
+        pattrs.push(attr);
+    }
+    m.funcs.push(MirFunc {
+        name: copy_s(name),
+        ret_ty: ret_ty,
+        param_tys: ptys,
+        param_names: pnames,
+        param_attrs: pattrs,
+        is_extern: is_extern,
+        is_private: false,
+        is_inline: false,
+        is_noinline: false,
+        is_cold: false,
+        is_noreturn: false,
+        is_c_abi: false,
+        is_pure: false,
+        is_shader: false,
+        bounded_max: 0,
+        target_features: u8[],
+        loc_id: 0,
+        locals: MirLocal[],
+        blocks: MirBlock[],
+        insts: MirInst[],
+        rpo: u64[]
+    });
+    return fid;
+}
+
+pub fn add_local(f: &mut MirFunc, tt: &MirTypeTable, name: &[u8], ty: u64, is_mut: bool, loc_id: u64) -> u64 {
+    lid := f.locals.len();
+    mut al := 8;
+    if ty < tt.items.len() {
+        al = tt.items[ty].align;
+    }
+    if al == 0 {
+        al = 1;
+    }
+    f.locals.push(MirLocal {
+        name: copy_s(name),
+        ty: ty,
+        align: al,
+        is_param: false,
+        param_idx: 0,
+        is_mut: is_mut,
+        addr_taken: false,
+        promoted: false,
+        loc_id: loc_id
+    });
+    return lid;
+}
+
+pub fn add_block(f: &mut MirFunc, name: &[u8]) -> u64 {
+    bid := f.blocks.len();
+    f.blocks.push(MirBlock {
+        id: bid,
+        name: copy_s(name),
+        insts: u64[],
+        term_op: TERM_NONE,
+        term_a: 0,
+        term_b: 0,
+        term_c: 0,
+        term_prob: PROB_NONE,
+        switch_vals: u64[],
+        switch_bbs: u64[],
+        term_loc: 0,
+        preds: u64[],
+        succs: u64[],
+        idom: NO_BLOCK,
+        rpo_idx: 0,
+        reachable: false
+    });
+    return bid;
+}
+
+pub fn emit(
+    f: &mut MirFunc,
+    bb: u64,
+    op: u64,
+    ty: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    imm: u64,
+    flags: u64,
+    loc_id: u64
+) -> u64 {
+    vid := f.insts.len() + 1;
+    f.insts.push(MirInst {
+        id: vid,
+        block: bb,
+        op: op,
+        ty: ty,
+        a: a,
+        b: b,
+        c: c,
+        imm: imm,
+        flags: flags,
+        align: 0,
+        tbaa_id: 0,
+        sym: u8[],
+        args: u64[],
+        phi_blocks: u64[],
+        loc_id: loc_id,
+        dead: false
+    });
+    f.blocks[bb].insts.push(vid);
+    return vid;
+}
+
+pub fn emit_param(f: &mut MirFunc, bb: u64, param_idx: u64, loc_id: u64) -> u64 {
+    ty := f.param_tys[param_idx];
+    return emit(&mut f, bb, OP_PARAM, ty, 0, 0, 0, param_idx, 0, loc_id);
+}
+
+pub fn emit_const_int(f: &mut MirFunc, bb: u64, ty: u64, val: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_CONST_INT, ty, 0, 0, 0, val, 0, loc_id);
+}
+
+pub fn emit_const_float(f: &mut MirFunc, bb: u64, ty: u64, bits: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_CONST_FLOAT, ty, 0, 0, 0, bits, 0, loc_id);
+}
+
+pub fn emit_global_addr(f: &mut MirFunc, bb: u64, ptr_ty: u64, sym: &[u8], loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_GLOBAL_ADDR, ptr_ty, 0, 0, 0, 0, 0, loc_id);
+    f.insts[vid - 1].sym = copy_s(sym);
+    return vid;
+}
+
+pub fn emit_func_addr(f: &mut MirFunc, bb: u64, fn_ty: u64, sym: &[u8], loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_FUNC_ADDR, fn_ty, 0, 0, 0, 0, 0, loc_id);
+    f.insts[vid - 1].sym = copy_s(sym);
+    return vid;
+}
+
+pub fn emit_local_addr(f: &mut MirFunc, bb: u64, ptr_ty: u64, local_id: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_LOCAL_ADDR, ptr_ty, 0, 0, 0, local_id, 0, loc_id);
+}
+
+pub fn emit_field_ptr(f: &mut MirFunc, bb: u64, ptr_ty: u64, base_ptr: u64, struct_ty: u64, field_idx: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_FIELD_PTR, ptr_ty, base_ptr, struct_ty, 0, field_idx, FLAG_INBOUNDS, loc_id);
+}
+
+pub fn emit_elem_ptr(f: &mut MirFunc, bb: u64, ptr_ty: u64, base_ptr: u64, idx: u64, elem_ty: u64, inbounds: bool, loc_id: u64) -> u64 {
+    mut fl := 0;
+    if inbounds { fl = FLAG_INBOUNDS; }
+    return emit(&mut f, bb, OP_ELEM_PTR, ptr_ty, base_ptr, idx, elem_ty, 0, fl, loc_id);
+}
+
+pub fn emit_load(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, ty: u64, ptr: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_LOAD, ty, ptr, 0, 0, 0, 0, loc_id);
+    if ty < tt.items.len() {
+        f.insts[vid - 1].align = tt.items[ty].align;
+        f.insts[vid - 1].tbaa_id = tt.items[ty].tbaa_id;
+    }
+    return vid;
+}
+
+pub fn emit_store(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, ptr: u64, val: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_STORE, tt.t_void, ptr, val, 0, 0, 0, loc_id);
+    vty := f.insts[val - 1].ty;
+    if vty < tt.items.len() {
+        f.insts[vid - 1].align = tt.items[vty].align;
+        f.insts[vid - 1].tbaa_id = tt.items[vty].tbaa_id;
+    }
+    return vid;
+}
+
+pub fn emit_call(f: &mut MirFunc, bb: u64, ret_ty: u64, callee: &[u8], args: &u64[], flags: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_CALL, ret_ty, 0, 0, 0, 0, flags, loc_id);
+    f.insts[vid - 1].sym = copy_s(callee);
+    for i in args.len() {
+        f.insts[vid - 1].args.push(args[i]);
+    }
+    return vid;
+}
+
+pub fn emit_call_indirect(f: &mut MirFunc, bb: u64, ret_ty: u64, fn_ptr: u64, args: &u64[], flags: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_CALL_INDIRECT, ret_ty, fn_ptr, 0, 0, 0, flags, loc_id);
+    for i in args.len() {
+        f.insts[vid - 1].args.push(args[i]);
+    }
+    return vid;
+}
+
+pub fn emit_bounds_check(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, idx: u64, len: u64, site_id: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_BOUNDS_CHECK, tt.t_void, idx, len, 0, site_id, 0, loc_id);
+}
+
+pub fn emit_zero_check(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, divisor: u64, site_id: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_ZERO_CHECK, tt.t_void, divisor, 0, 0, site_id, 0, loc_id);
+}
+
+pub fn emit_overflow_check(f: &mut MirFunc, bb: u64, ty: u64, op_kind: u64, lhs: u64, rhs: u64, site_id: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_OVERFLOW_CHECK, ty, lhs, rhs, op_kind, site_id, 0, loc_id);
+}
+
+pub fn emit_assume(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, cond: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_ASSUME, tt.t_void, cond, 0, 0, 0, 0, loc_id);
+}
+
+pub fn emit_trap(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, kind: u64, site_id: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_TRAP, tt.t_void, site_id, 0, 0, kind, FLAG_COLD | FLAG_NORETURN, loc_id);
+}
+
+pub fn term_ret(f: &mut MirFunc, bb: u64, val: u64, loc_id: u64) {
+    f.blocks[bb].term_op = TERM_RET;
+    f.blocks[bb].term_a = val;
+    f.blocks[bb].term_loc = loc_id;
+}
+
+pub fn term_br(f: &mut MirFunc, bb: u64, target: u64, loc_id: u64) {
+    f.blocks[bb].term_op = TERM_BR;
+    f.blocks[bb].term_a = target;
+    f.blocks[bb].term_loc = loc_id;
+}
+
+pub fn term_condbr(f: &mut MirFunc, bb: u64, cond: u64, then_bb: u64, else_bb: u64, prob: u64, loc_id: u64) {
+    f.blocks[bb].term_op = TERM_CONDBR;
+    f.blocks[bb].term_a = cond;
+    f.blocks[bb].term_b = then_bb;
+    f.blocks[bb].term_c = else_bb;
+    f.blocks[bb].term_prob = prob;
+    f.blocks[bb].term_loc = loc_id;
+}
+
+pub fn term_switch(f: &mut MirFunc, bb: u64, scrutinee: u64, default_bb: u64, vals: &u64[], bbs: &u64[], loc_id: u64) {
+    f.blocks[bb].term_op = TERM_SWITCH;
+    f.blocks[bb].term_a = scrutinee;
+    f.blocks[bb].term_b = default_bb;
+    f.blocks[bb].term_loc = loc_id;
+    f.blocks[bb].switch_vals = u64[];
+    f.blocks[bb].switch_bbs = u64[];
+    for i in vals.len() {
+        f.blocks[bb].switch_vals.push(vals[i]);
+        f.blocks[bb].switch_bbs.push(bbs[i]);
+    }
+}
+
+pub fn term_unreachable(f: &mut MirFunc, bb: u64, loc_id: u64) {
+    f.blocks[bb].term_op = TERM_UNREACHABLE;
+    f.blocks[bb].term_loc = loc_id;
+}
+
+// ---- CFG & Cooper-Harvey-Kennedy Dominator Tree ---------------------------------------------
+
+fn add_unique(list: &mut u64[], v: u64) {
+    for i in list.len() {
+        if list[i] == v {
+            return;
+        }
+    }
+    list.push(v);
+}
+
+fn rpo_dfs(f: &MirFunc, b: u64, visited: &mut u64[], post: &mut u64[]) {
+    visited[b] = 1;
+    succs := &f.blocks[b].succs;
+    for i in succs.len() {
+        s := succs[i];
+        if (s < f.blocks.len()) && (visited[s] == 0) {
+            rpo_dfs(&f, s, &mut visited, &mut post);
+        }
+    }
+    post.push(b);
+}
+
+pub fn compute_cfg(f: &mut MirFunc) {
+    n := f.blocks.len();
+    for i in n {
+        f.blocks[i].preds = u64[];
+        f.blocks[i].succs = u64[];
+        f.blocks[i].idom = NO_BLOCK;
+        f.blocks[i].rpo_idx = NO_BLOCK;
+        f.blocks[i].reachable = false;
+    }
+    f.rpo = u64[];
+    if n == 0 {
+        return;
+    }
+    for i in n {
+        op := f.blocks[i].term_op;
+        if op == TERM_BR {
+            s := f.blocks[i].term_a;
+            if s < n {
+                add_unique(&mut f.blocks[i].succs, s);
+            }
+        } else if op == TERM_CONDBR {
+            s1 := f.blocks[i].term_b;
+            s2 := f.blocks[i].term_c;
+            if s1 < n { add_unique(&mut f.blocks[i].succs, s1); }
+            if s2 < n { add_unique(&mut f.blocks[i].succs, s2); }
+        } else if op == TERM_SWITCH {
+            def_b := f.blocks[i].term_b;
+            if def_b < n { add_unique(&mut f.blocks[i].succs, def_b); }
+            sc := f.blocks[i].switch_bbs.len();
+            for k in sc {
+                sb := f.blocks[i].switch_bbs[k];
+                if sb < n { add_unique(&mut f.blocks[i].succs, sb); }
+            }
+        }
+    }
+    mut visited := u64[];
+    for _ in n { visited.push(0); }
+    mut post := u64[];
+    rpo_dfs(&f, 0, &mut visited, &mut post);
+    mut p := post.len();
+    while p > 0 {
+        p -= 1;
+        b := post[p];
+        ridx := f.rpo.len();
+        f.blocks[b].rpo_idx = ridx;
+        f.blocks[b].reachable = true;
+        f.rpo.push(b);
+    }
+    // Populate predecessors ONLY from reachable blocks so unreachable dead blocks cannot poison domtree/phi.
+    for r in f.rpo.len() {
+        b := f.rpo[r];
+        sc := f.blocks[b].succs.len();
+        for k in sc {
+            s := f.blocks[b].succs[k];
+            add_unique(&mut f.blocks[s].preds, b);
+        }
+    }
+}
+
+fn dom_intersect(f: &MirFunc, b10: u64, b20: u64) -> u64 {
+    mut b1 := b10;
+    mut b2 := b20;
+    while b1 != b2 {
+        while f.blocks[b1].rpo_idx > f.blocks[b2].rpo_idx {
+            b1 = f.blocks[b1].idom;
+        }
+        while f.blocks[b2].rpo_idx > f.blocks[b1].rpo_idx {
+            b2 = f.blocks[b2].idom;
+        }
+    }
+    return b1;
+}
+
+pub fn compute_domtree(f: &mut MirFunc) {
+    compute_cfg(&mut f);
+    if f.rpo.len() == 0 {
+        return;
+    }
+    f.blocks[0].idom = 0;
+    mut changed := true;
+    while changed {
+        changed = false;
+        for ri in f.rpo.len() {
+            if ri == 0 {
+                continue;
+            }
+            b := f.rpo[ri];
+            mut new_idom := NO_BLOCK;
+            plen := f.blocks[b].preds.len();
+            for pi in plen {
+                p := f.blocks[b].preds[pi];
+                if f.blocks[p].idom != NO_BLOCK {
+                    if new_idom == NO_BLOCK {
+                        new_idom = p;
+                    } else {
+                        new_idom = dom_intersect(&f, p, new_idom);
+                    }
+                }
+            }
+            if (new_idom != NO_BLOCK) && (f.blocks[b].idom != new_idom) {
+                f.blocks[b].idom = new_idom;
+                changed = true;
+            }
+        }
+    }
+}
+
+pub fn dominates(f: &MirFunc, a: u64, b0: u64) -> bool {
+    if (a >= f.blocks.len()) || (b0 >= f.blocks.len()) {
+        return false;
+    }
+    if !f.blocks[a].reachable || !f.blocks[b0].reachable {
+        return false;
+    }
+    mut cur := b0;
+    while cur != a {
+        if cur == 0 {
+            return false;
+        }
+        next := f.blocks[cur].idom;
+        if (next == NO_BLOCK) || (next == cur) {
+            return false;
+        }
+        cur = next;
+    }
+    return true;
+}
+
+// ---- SSA Construction (`mem2reg`) -----------------------------------------------------------
+
+fn is_promotable_type(tt: &MirTypeTable, tid: u64) -> bool {
+    return type_is_scalar(&tt, tid);
+}
+
+// Compute which locals are address-taken (used by anything other than direct OP_LOAD / OP_STORE
+// as the pointer operand).
+fn op_has_val_a(op: u64) -> bool {
+    return (op != OP_TRAP) && (op != OP_PARAM) && (op != OP_CONST_INT) && (op != OP_CONST_FLOAT)
+        && (op != OP_CONST_NULL) && (op != OP_CONST_UNDEF) && (op != OP_GLOBAL_ADDR) && (op != OP_FUNC_ADDR)
+        && (op != OP_LOCAL_ADDR) && (op != OP_PHI) && (op != OP_CALL) && (op != OP_FENCE);
+}
+
+fn op_has_val_b(op: u64) -> bool {
+    return (op != OP_FIELD_PTR) && (op != OP_TRAP) && (op != OP_PARAM) && (op != OP_CONST_INT)
+        && (op != OP_CONST_FLOAT) && (op != OP_CONST_NULL) && (op != OP_CONST_UNDEF)
+        && (op != OP_GLOBAL_ADDR) && (op != OP_FUNC_ADDR) && (op != OP_LOCAL_ADDR)
+        && (op != OP_PHI) && (op != OP_CALL) && (op != OP_CALL_INDIRECT) && (op != OP_FENCE);
+}
+
+fn op_has_val_c(op: u64) -> bool {
+    return (op == OP_SELECT) || (op == OP_MEMCPY) || (op == OP_MEMSET) || (op == OP_MEMMOVE)
+        || (op == OP_ATOMIC_CAS) || (op == OP_INSERT_VAL) || (op == OP_SIMD_INSERT);
+}
+
+fn mark_addr_taken(f: &mut MirFunc, tt: &MirTypeTable) {
+    nloc := f.locals.len();
+    for i in nloc {
+        f.locals[i].addr_taken = !is_promotable_type(&tt, f.locals[i].ty);
+        f.locals[i].promoted = false;
+    }
+    // Map ValueId -> local_id + 1 if it is an OP_LOCAL_ADDR.
+    ninst := f.insts.len();
+    mut val_local := u64[];
+    for _ in ninst + 1 { val_local.push(0); }
+    for i in ninst {
+        if !f.insts[i].dead && (f.insts[i].op == OP_LOCAL_ADDR) {
+            val_local[i + 1] = f.insts[i].imm + 1;
+        }
+    }
+    // Scan every live instruction and terminator; any use of a local_addr outside `OP_LOAD.a`
+    // or `OP_STORE.a` marks that local as address-taken.
+    for bi in f.blocks.len() {
+        if !f.blocks[bi].reachable {
+            continue;
+        }
+        blen := f.blocks[bi].insts.len();
+        for k in blen {
+            vid := f.blocks[bi].insts[k];
+            inst := &f.insts[vid - 1];
+            if inst.dead { continue; }
+            op := inst.op;
+            if op_has_val_a(op) && (inst.a != 0) && (inst.a <= ninst) && (val_local[inst.a] != 0) {
+                if (op != OP_LOAD) && (op != OP_STORE) {
+                    f.locals[val_local[inst.a] - 1].addr_taken = true;
+                } else if (inst.flags & FLAG_VOLATILE) != 0 {
+                    f.locals[val_local[inst.a] - 1].addr_taken = true;
+                }
+            }
+            if op_has_val_b(op) && (inst.b != 0) && (inst.b <= ninst) && (val_local[inst.b] != 0) {
+                f.locals[val_local[inst.b] - 1].addr_taken = true;
+            }
+            if op_has_val_c(op) && (inst.c != 0) && (inst.c <= ninst) && (val_local[inst.c] != 0) {
+                f.locals[val_local[inst.c] - 1].addr_taken = true;
+            }
+            for ai in inst.args.len() {
+                av := inst.args[ai];
+                if (av != 0) && (av <= ninst) && (val_local[av] != 0) {
+                    f.locals[val_local[av] - 1].addr_taken = true;
+                }
+            }
+        }
+        ta := f.blocks[bi].term_a;
+        if (ta != 0) && (ta <= ninst) && (val_local[ta] != 0) {
+            f.locals[val_local[ta] - 1].addr_taken = true;
+        }
+    }
+}
+
+fn replace_operand(v: u64, repl: &u64[]) -> u64 {
+    mut cur := v;
+    mut guard := 0;
+    while (cur != 0) && (cur < repl.len()) && (repl[cur] != 0) && (repl[cur] != cur) && (guard < 64) {
+        cur = repl[cur];
+        guard += 1;
+    }
+    return cur;
+}
+
+fn apply_replacements(f: &mut MirFunc, repl: &u64[]) {
+    for i in f.insts.len() {
+        if f.insts[i].dead { continue; }
+        op := f.insts[i].op;
+        if op_has_val_a(op) { f.insts[i].a = replace_operand(f.insts[i].a, &repl); }
+        if op_has_val_b(op) { f.insts[i].b = replace_operand(f.insts[i].b, &repl); }
+        if op_has_val_c(op) { f.insts[i].c = replace_operand(f.insts[i].c, &repl); }
+        alen := f.insts[i].args.len();
+        for k in alen {
+            f.insts[i].args[k] = replace_operand(f.insts[i].args[k], &repl);
+        }
+    }
+    for bi in f.blocks.len() {
+        op := f.blocks[bi].term_op;
+        if (op == TERM_RET) || (op == TERM_CONDBR) || (op == TERM_SWITCH) {
+            f.blocks[bi].term_a = replace_operand(f.blocks[bi].term_a, &repl);
+        }
+    }
+}
+
+fn mem2reg_rename(
+    f: &mut MirFunc,
+    bb: u64,
+    dom_children: &u64[][],
+    val_local: &u64[],
+    phi_local: &u64[],
+    stacks: &mut u64[][],
+    repl: &mut u64[],
+    undefs: &u64[]
+) {
+    mut pushed_locals := u64[];
+    blen := f.blocks[bb].insts.len();
+    for k in blen {
+        vid := f.blocks[bb].insts[k];
+        if f.insts[vid - 1].dead { continue; }
+        op := f.insts[vid - 1].op;
+        if (op == OP_PHI) && (vid < phi_local.len()) && (phi_local[vid] != 0) {
+            lid := phi_local[vid] - 1;
+            stacks[lid].push(vid);
+            pushed_locals.push(lid);
+        } else if op == OP_LOAD {
+            ptr := f.insts[vid - 1].a;
+            if (ptr < val_local.len()) && (val_local[ptr] != 0) {
+                lid := val_local[ptr] - 1;
+                if f.locals[lid].promoted {
+                    mut cur_val := undefs[lid];
+                    if stacks[lid].len() > 0 {
+                        cur_val = stacks[lid][stacks[lid].len() - 1];
+                    }
+                    repl[vid] = cur_val;
+                    f.insts[vid - 1].dead = true;
+                }
+            }
+        } else if op == OP_STORE {
+            ptr := f.insts[vid - 1].a;
+            if (ptr < val_local.len()) && (val_local[ptr] != 0) {
+                lid := val_local[ptr] - 1;
+                if f.locals[lid].promoted {
+                    sv := replace_operand(f.insts[vid - 1].b, &repl);
+                    stacks[lid].push(sv);
+                    pushed_locals.push(lid);
+                    f.insts[vid - 1].dead = true;
+                }
+            }
+        } else if op == OP_LOCAL_ADDR {
+            lid := f.insts[vid - 1].imm;
+            if f.locals[lid].promoted {
+                f.insts[vid - 1].dead = true;
+            }
+        }
+    }
+
+    // Fill outgoing phi incoming edges in each successor block.
+    slen := f.blocks[bb].succs.len();
+    for si in slen {
+        sb := f.blocks[bb].succs[si];
+        silen := f.blocks[sb].insts.len();
+        for k in silen {
+            svid := f.blocks[sb].insts[k];
+            if f.insts[svid - 1].op != OP_PHI {
+                break;
+            }
+            if (svid < phi_local.len()) && (phi_local[svid] != 0) {
+                lid := phi_local[svid] - 1;
+                mut incoming := undefs[lid];
+                if stacks[lid].len() > 0 {
+                    incoming = stacks[lid][stacks[lid].len() - 1];
+                }
+                f.insts[svid - 1].args.push(incoming);
+                f.insts[svid - 1].phi_blocks.push(bb);
+            }
+        }
+    }
+
+    // Recurse into dominator-tree children.
+    clen := dom_children[bb].len();
+    for ci in clen {
+        child := dom_children[bb][ci];
+        mem2reg_rename(&mut f, child, &dom_children, &val_local, &phi_local, &mut stacks, &mut repl, &undefs);
+    }
+
+    // Pop definitions pushed in this block.
+    mut pi := pushed_locals.len();
+    while pi > 0 {
+        pi -= 1;
+        lid := pushed_locals[pi];
+        _ := stacks[lid].pop();
+    }
+}
+
+pub fn mem2reg(f: &mut MirFunc, tt: &MirTypeTable) -> u64 {
+    if f.is_extern || (f.blocks.len() == 0) {
+        return 0;
+    }
+    compute_domtree(&mut f);
+    mark_addr_taken(&mut f, &tt);
+
+    nloc := f.locals.len();
+    mut promo_count := 0;
+    for i in nloc {
+        if !f.locals[i].addr_taken {
+            f.locals[i].promoted = true;
+            promo_count += 1;
+        }
+    }
+    if promo_count == 0 {
+        return 0;
+    }
+
+    nb := f.blocks.len();
+    ninst := f.insts.len();
+    mut val_local := u64[];
+    for _ in ninst + 1 { val_local.push(0); }
+    for i in ninst {
+        if !f.insts[i].dead && (f.insts[i].op == OP_LOCAL_ADDR) {
+            val_local[i + 1] = f.insts[i].imm + 1;
+        }
+    }
+
+    // Compute dominance frontiers for every reachable block.
+    mut df := u64[][];
+    for _ in nb { df.push(u64[]); }
+    for ri in f.rpo.len() {
+        b := f.rpo[ri];
+        if f.blocks[b].preds.len() >= 2 {
+            plen := f.blocks[b].preds.len();
+            for pi in plen {
+                mut runner := f.blocks[b].preds[pi];
+                while (runner != NO_BLOCK) && (runner != f.blocks[b].idom) {
+                    add_unique(&mut df[runner], b);
+                    if runner == 0 { break; }
+                    runner = f.blocks[runner].idom;
+                }
+            }
+        }
+    }
+
+    // Collect definition blocks per promoted local.
+    mut def_blocks := u64[][];
+    for _ in nloc { def_blocks.push(u64[]); }
+    for ri in f.rpo.len() {
+        b := f.rpo[ri];
+        blen := f.blocks[b].insts.len();
+        for k in blen {
+            vid := f.blocks[b].insts[k];
+            if !f.insts[vid - 1].dead && (f.insts[vid - 1].op == OP_STORE) {
+                ptr := f.insts[vid - 1].a;
+                if (ptr < val_local.len()) && (val_local[ptr] != 0) {
+                    lid := val_local[ptr] - 1;
+                    if f.locals[lid].promoted {
+                        add_unique(&mut def_blocks[lid], b);
+                    }
+                }
+            }
+        }
+    }
+
+    // Insert OP_PHI nodes at iterated dominance frontiers of each promoted local.
+    mut phi_local := u64[];
+    for _ in f.insts.len() + 1 { phi_local.push(0); }
+    for lid in nloc {
+        if !f.locals[lid].promoted { continue; }
+        mut has_phi := u64[];
+        for _ in nb { has_phi.push(0); }
+        mut work := u64[];
+        for di in def_blocks[lid].len() {
+            work.push(def_blocks[lid][di]);
+        }
+        mut wi := 0;
+        while wi < work.len() {
+            b := work[wi];
+            wi += 1;
+            dflen := df[b].len();
+            for fi in dflen {
+                y := df[b][fi];
+                if has_phi[y] == 0 {
+                    has_phi[y] = 1;
+                    vid := f.insts.len() + 1;
+                    f.insts.push(MirInst {
+                        id: vid,
+                        block: y,
+                        op: OP_PHI,
+                        ty: f.locals[lid].ty,
+                        a: 0,
+                        b: 0,
+                        c: 0,
+                        imm: 0,
+                        flags: 0,
+                        align: 0,
+                        tbaa_id: 0,
+                        sym: u8[],
+                        args: u64[],
+                        phi_blocks: u64[],
+                        loc_id: f.locals[lid].loc_id,
+                        dead: false
+                    });
+                    // Prepend PHI at the front of block `y`.
+                    mut new_insts := u64[];
+                    new_insts.push(vid);
+                    old_len := f.blocks[y].insts.len();
+                    for oi in old_len {
+                        new_insts.push(f.blocks[y].insts[oi]);
+                    }
+                    f.blocks[y].insts = new_insts;
+                    while phi_local.len() <= vid { phi_local.push(0); }
+                    phi_local[vid] = lid + 1;
+                    work.push(y);
+                }
+            }
+        }
+    }
+
+    // Pre-allocate one `OP_CONST_UNDEF` in entry block for each promoted local (used only if read before write).
+    mut undefs := u64[];
+    for lid in nloc {
+        if f.locals[lid].promoted {
+            uv := f.insts.len() + 1;
+            f.insts.push(MirInst {
+                id: uv,
+                block: 0,
+                op: OP_CONST_UNDEF,
+                ty: f.locals[lid].ty,
+                a: 0,
+                b: 0,
+                c: 0,
+                imm: 0,
+                flags: 0,
+                align: 0,
+                tbaa_id: 0,
+                sym: u8[],
+                args: u64[],
+                phi_blocks: u64[],
+                loc_id: 0,
+                dead: false
+            });
+            // Put undef at start of bb0 (after any existing PHIs — entry has no PHIs).
+            mut new_b0 := u64[];
+            new_b0.push(uv);
+            for oi in f.blocks[0].insts.len() {
+                new_b0.push(f.blocks[0].insts[oi]);
+            }
+            f.blocks[0].insts = new_b0;
+            undefs.push(uv);
+        } else {
+            undefs.push(0);
+        }
+    }
+
+    // Build dominator-tree child lists.
+    mut dom_children := u64[][];
+    for _ in nb { dom_children.push(u64[]); }
+    for ri in f.rpo.len() {
+        if ri == 0 { continue; }
+        b := f.rpo[ri];
+        idom := f.blocks[b].idom;
+        if (idom != NO_BLOCK) && (idom != b) {
+            dom_children[idom].push(b);
+        }
+    }
+
+    mut stacks := u64[][];
+    for _ in nloc { stacks.push(u64[]); }
+    mut repl := u64[];
+    for _ in f.insts.len() + 1 { repl.push(0); }
+
+    mem2reg_rename(&mut f, 0, &dom_children, &val_local, &phi_local, &mut stacks, &mut repl, &undefs);
+    apply_replacements(&mut f, &repl);
+    return promo_count;
+}
+
+// ---- Constant Folding, Simplification & DCE -------------------------------------------------
+
+fn bit_mask(bits: u64) -> u64 {
+    if bits >= 64 { return 18446744073709551615; }
+    one_u64: u64 = 1;
+    return (one_u64 << bits) - 1;
+}
+
+fn sign_ext(v: u64, bits: u64) -> u64 {
+    if bits >= 64 { return v; }
+    m := v & bit_mask(bits);
+    one_u64: u64 = 1;
+    sign_bit := one_u64 << (bits - 1);
+    if (m & sign_bit) != 0 {
+        return m | (18446744073709551615 ^ bit_mask(bits));
+    }
+    return m;
+}
+
+fn eval_icmp(pred: u64, a0: u64, b0: u64, bits: u64, signed: bool) -> bool {
+    a := a0 & bit_mask(bits);
+    b := b0 & bit_mask(bits);
+    if pred == CC_EQ { return a == b; }
+    if pred == CC_NE { return a != b; }
+    if !signed {
+        if pred == CC_LT { return a < b; }
+        if pred == CC_LE { return a <= b; }
+        if pred == CC_GT { return a > b; }
+        return a >= b;
+    }
+    sa := sign_ext(a, bits);
+    sb := sign_ext(b, bits);
+    // Flip sign bit to compare two's-complement signed integers as unsigned.
+    one_u64: u64 = 1;
+    flip := one_u64 << 63;
+    ua := sa ^ flip;
+    ub := sb ^ flip;
+    if pred == CC_LT { return ua < ub; }
+    if pred == CC_LE { return ua <= ub; }
+    if pred == CC_GT { return ua > ub; }
+    return ua >= ub;
+}
+
+pub fn has_side_effect(op: u64) -> bool {
+    return (op == OP_STORE)
+        || (op == OP_MEMCPY)
+        || (op == OP_MEMSET)
+        || (op == OP_MEMMOVE)
+        || (op == OP_ATOMIC_LOAD)
+        || (op == OP_ATOMIC_STORE)
+        || (op == OP_ATOMIC_RMW)
+        || (op == OP_ATOMIC_CAS)
+        || (op == OP_FENCE)
+        || (op == OP_CALL)
+        || (op == OP_CALL_INDIRECT)
+        || (op == OP_ASSUME)
+        || (op == OP_BOUNDS_CHECK)
+        || (op == OP_ZERO_CHECK)
+        || (op == OP_OVERFLOW_CHECK)
+        || (op == OP_TRAP);
+}
+
+pub fn sccp_and_simplify(f: &mut MirFunc, tt: &MirTypeTable) -> u64 {
+    if f.is_extern || (f.blocks.len() == 0) {
+        return 0;
+    }
+    compute_cfg(&mut f);
+    mut total_changes := 0;
+    mut changed := true;
+    mut pass := 0;
+    while changed && (pass < 16) {
+        changed = false;
+        pass += 1;
+        mut repl := u64[];
+        for _ in f.insts.len() + 1 { repl.push(0); }
+
+        for ri in f.rpo.len() {
+            bb := f.rpo[ri];
+            blen := f.blocks[bb].insts.len();
+            for k in blen {
+                vid := f.blocks[bb].insts[k];
+                if f.insts[vid - 1].dead { continue; }
+                op := f.insts[vid - 1].op;
+
+                // Copy propagation
+                if op == OP_COPY {
+                    repl[vid] = f.insts[vid - 1].a;
+                    f.insts[vid - 1].dead = true;
+                    changed = true;
+                    total_changes += 1;
+                    continue;
+                }
+
+                // Trivial PHI elimination: phi(v, v, self) -> v
+                if op == OP_PHI {
+                    alen := f.insts[vid - 1].args.len();
+                    mut unique_val := NO_VAL;
+                    mut multi := false;
+                    for ai in alen {
+                        av := f.insts[vid - 1].args[ai];
+                        if av == vid { continue; }
+                        if unique_val == NO_VAL {
+                            unique_val = av;
+                        } else if unique_val != av {
+                            multi = true;
+                        }
+                    }
+                    if !multi && (unique_val != NO_VAL) {
+                        repl[vid] = unique_val;
+                        f.insts[vid - 1].dead = true;
+                        changed = true;
+                        total_changes += 1;
+                        continue;
+                    }
+                }
+
+                // Constant folding & algebraic identities for integer binary ops
+                a := f.insts[vid - 1].a;
+                b := f.insts[vid - 1].b;
+                ty := f.insts[vid - 1].ty;
+                a_const := (a != 0) && (f.insts[a - 1].op == OP_CONST_INT);
+                b_const := (b != 0) && (f.insts[b - 1].op == OP_CONST_INT);
+
+                if (op >= OP_ADD) && (op <= OP_SHR) && a_const && b_const && (ty < tt.items.len()) && (tt.items[ty].kind == MT_INT) {
+                    av := f.insts[a - 1].imm;
+                    bv := f.insts[b - 1].imm;
+                    bits := tt.items[ty].bits;
+                    mask := bit_mask(bits);
+                    mut can_fold := true;
+                    mut res := 0;
+                    if op == OP_ADD { res = av.wrap_add(bv) & mask; }
+                    else if op == OP_SUB { res = av.wrap_sub(bv) & mask; }
+                    else if op == OP_MUL { res = av.wrap_mul(bv) & mask; }
+                    else if op == OP_AND { res = (av & bv) & mask; }
+                    else if op == OP_OR { res = (av | bv) & mask; }
+                    else if op == OP_XOR { res = (av ^ bv) & mask; }
+                    else if op == OP_SHL {
+                        if bv < bits { res = (av << bv) & mask; } else { can_fold = false; }
+                    } else if op == OP_SHR {
+                        if (bv < bits) && !tt.items[ty].signed { res = (av & mask) >> bv; } else { can_fold = false; }
+                    } else if (op == OP_DIV) && !tt.items[ty].signed && ((bv & mask) != 0) {
+                        res = (av & mask) / (bv & mask);
+                    } else if (op == OP_REM) && !tt.items[ty].signed && ((bv & mask) != 0) {
+                        res = (av & mask) % (bv & mask);
+                    } else {
+                        can_fold = false;
+                    }
+                    if can_fold {
+                        f.insts[vid - 1].op = OP_CONST_INT;
+                        f.insts[vid - 1].a = 0;
+                        f.insts[vid - 1].b = 0;
+                        f.insts[vid - 1].imm = res;
+                        changed = true;
+                        total_changes += 1;
+                        continue;
+                    }
+                }
+
+                // Algebraic identities (integer only — never float, preserving NaN/signed-zero soundness)
+                if (op == OP_ADD) && b_const && (f.insts[b - 1].imm == 0) {
+                    repl[vid] = a;
+                    f.insts[vid - 1].dead = true;
+                    changed = true;
+                    total_changes += 1;
+                    continue;
+                }
+                if (op == OP_SUB) && b_const && (f.insts[b - 1].imm == 0) {
+                    repl[vid] = a;
+                    f.insts[vid - 1].dead = true;
+                    changed = true;
+                    total_changes += 1;
+                    continue;
+                }
+                if (op == OP_MUL) && b_const && (f.insts[b - 1].imm == 1) {
+                    repl[vid] = a;
+                    f.insts[vid - 1].dead = true;
+                    changed = true;
+                    total_changes += 1;
+                    continue;
+                }
+                if (op == OP_XOR) && (a == b) && (a != 0) {
+                    f.insts[vid - 1].op = OP_CONST_INT;
+                    f.insts[vid - 1].a = 0;
+                    f.insts[vid - 1].b = 0;
+                    f.insts[vid - 1].imm = 0;
+                    changed = true;
+                    total_changes += 1;
+                    continue;
+                }
+
+                // Constant fold OP_ICMP
+                if (op == OP_ICMP) && a_const && b_const {
+                    oty := f.insts[a - 1].ty;
+                    mut bits := 64;
+                    mut signed := false;
+                    if oty < tt.items.len() {
+                        bits = tt.items[oty].bits;
+                        if bits == 0 { bits = 64; }
+                        signed = tt.items[oty].signed;
+                    }
+                    r := eval_icmp(f.insts[vid - 1].imm, f.insts[a - 1].imm, f.insts[b - 1].imm, bits, signed);
+                    f.insts[vid - 1].op = OP_CONST_INT;
+                    f.insts[vid - 1].a = 0;
+                    f.insts[vid - 1].b = 0;
+                    f.insts[vid - 1].imm = r.u64();
+                    changed = true;
+                    total_changes += 1;
+                    continue;
+                }
+
+                // Constant fold OP_SELECT
+                if (op == OP_SELECT) && a_const {
+                    if f.insts[a - 1].imm != 0 {
+                        repl[vid] = b;
+                    } else {
+                        repl[vid] = f.insts[vid - 1].c;
+                    }
+                    f.insts[vid - 1].dead = true;
+                    changed = true;
+                    total_changes += 1;
+                    continue;
+                }
+
+                // Constant fold OP_BOUNDS_CHECK / OP_ZERO_CHECK
+                if (op == OP_BOUNDS_CHECK) && a_const && b_const {
+                    if f.insts[a - 1].imm < f.insts[b - 1].imm {
+                        f.insts[vid - 1].dead = true;
+                        changed = true;
+                        total_changes += 1;
+                        continue;
+                    }
+                }
+                if (op == OP_ZERO_CHECK) && a_const {
+                    if f.insts[a - 1].imm != 0 {
+                        f.insts[vid - 1].dead = true;
+                        changed = true;
+                        total_changes += 1;
+                        continue;
+                    }
+                }
+            }
+
+            // Constant branch folding
+            if f.blocks[bb].term_op == TERM_CONDBR {
+                cond := f.blocks[bb].term_a;
+                if (cond != 0) && (f.insts[cond - 1].op == OP_CONST_INT) {
+                    mut target := f.blocks[bb].term_c;
+                    if f.insts[cond - 1].imm != 0 {
+                        target = f.blocks[bb].term_b;
+                    }
+                    f.blocks[bb].term_op = TERM_BR;
+                    f.blocks[bb].term_a = target;
+                    f.blocks[bb].term_b = 0;
+                    f.blocks[bb].term_c = 0;
+                    changed = true;
+                    total_changes += 1;
+                }
+            }
+        }
+
+        if changed {
+            apply_replacements(&mut f, &repl);
+            compute_cfg(&mut f);
+        }
+    }
+    return total_changes;
+}
+
+pub fn dce(f: &mut MirFunc) -> u64 {
+    if f.is_extern || (f.blocks.len() == 0) {
+        return 0;
+    }
+    compute_cfg(&mut f);
+    ninst := f.insts.len();
+    mut live := u64[];
+    for _ in ninst + 1 { live.push(0); }
+    mut work := u64[];
+
+    // Seed roots: side-effecting instructions in reachable blocks + terminator operands.
+    for ri in f.rpo.len() {
+        bb := f.rpo[ri];
+        blen := f.blocks[bb].insts.len();
+        for k in blen {
+            vid := f.blocks[bb].insts[k];
+            if !f.insts[vid - 1].dead && (has_side_effect(f.insts[vid - 1].op) || (f.insts[vid - 1].op == OP_PARAM)) {
+                if live[vid] == 0 {
+                    live[vid] = 1;
+                    work.push(vid);
+                }
+            }
+        }
+        top := f.blocks[bb].term_op;
+        if (top == TERM_RET) || (top == TERM_CONDBR) || (top == TERM_SWITCH) {
+            ta := f.blocks[bb].term_a;
+            if (ta != 0) && (ta <= ninst) && (live[ta] == 0) {
+                live[ta] = 1;
+                work.push(ta);
+            }
+        }
+    }
+
+    // Mark transitive SSA operands live.
+    mut wi := 0;
+    while wi < work.len() {
+        vid := work[wi];
+        wi += 1;
+        inst := &f.insts[vid - 1];
+        op := inst.op;
+        if op_has_val_a(op) && (inst.a != 0) && (inst.a <= ninst) && (live[inst.a] == 0) {
+            live[inst.a] = 1;
+            work.push(inst.a);
+        }
+        if op_has_val_b(op) && (inst.b != 0) && (inst.b <= ninst) && (live[inst.b] == 0) {
+            live[inst.b] = 1;
+            work.push(inst.b);
+        }
+        if op_has_val_c(op) && (inst.c != 0) && (inst.c <= ninst) && (live[inst.c] == 0) {
+            live[inst.c] = 1;
+            work.push(inst.c);
+        }
+        for ai in inst.args.len() {
+            av := inst.args[ai];
+            if (av != 0) && (av <= ninst) && (live[av] == 0) {
+                live[av] = 1;
+                work.push(av);
+            }
+        }
+    }
+
+    mut removed := 0;
+    for ri in f.rpo.len() {
+        bb := f.rpo[ri];
+        mut kept := u64[];
+        blen := f.blocks[bb].insts.len();
+        for k in blen {
+            vid := f.blocks[bb].insts[k];
+            if !f.insts[vid - 1].dead && (live[vid] != 0) {
+                kept.push(vid);
+            } else {
+                if !f.insts[vid - 1].dead {
+                    f.insts[vid - 1].dead = true;
+                    removed += 1;
+                }
+            }
+        }
+        f.blocks[bb].insts = kept;
+    }
+    return removed;
+}
+
+// ---- MIR-Based Check Validator (`validate_checks`) & `@bounded` Verifier --------------------
+//
+// Sound SSA/CFG dominance & relation prover (replaces fragile source-token heuristics):
+// Tracks exact dominating relational facts `lhs < rhs`, `lhs <= rhs`, `lhs != 0` derived from
+// unsigned `OP_ICMP` on dominating `TERM_CONDBR` edges and `OP_ASSUME`, plus constant intervals.
+
+struct RelFact {
+    kind: u64, // 1: a < b (unsigned), 2: a <= b (unsigned), 3: a != 0
+    a: u64,
+    b: u64
+}
+
+fn invert_cc(cc: u64) -> u64 {
+    if cc == CC_EQ { return CC_NE; }
+    if cc == CC_NE { return CC_EQ; }
+    if cc == CC_LT { return CC_GE; }
+    if cc == CC_LE { return CC_GT; }
+    if cc == CC_GT { return CC_LE; }
+    return CC_LT;
+}
+
+fn extract_cmp_fact(f: &MirFunc, tt: &MirTypeTable, cond: u64, taken: bool, facts: &mut RelFact[]) {
+    if (cond == 0) || (cond > f.insts.len()) { return; }
+    inst := &f.insts[cond - 1];
+    if inst.op != OP_ICMP { return; }
+    lhs := inst.a;
+    rhs := inst.b;
+    if (lhs == 0) || (rhs == 0) { return; }
+    oty := f.insts[lhs - 1].ty;
+    if (oty >= tt.items.len()) || (tt.items[oty].kind != MT_INT) { return; }
+    signed := tt.items[oty].signed;
+    mut cc := inst.imm;
+    if !taken { cc = invert_cc(cc); }
+    if !signed {
+        if cc == CC_LT {
+            facts.push(RelFact { kind: 1, a: lhs, b: rhs });
+            facts.push(RelFact { kind: 2, a: lhs, b: rhs });
+        } else if cc == CC_LE {
+            facts.push(RelFact { kind: 2, a: lhs, b: rhs });
+        } else if cc == CC_GT {
+            facts.push(RelFact { kind: 1, a: rhs, b: lhs });
+            facts.push(RelFact { kind: 2, a: rhs, b: lhs });
+            facts.push(RelFact { kind: 3, a: lhs, b: 0 });
+        } else if cc == CC_GE {
+            facts.push(RelFact { kind: 2, a: rhs, b: lhs });
+        }
+    }
+    if (cc == CC_NE) && (f.insts[rhs - 1].op == OP_CONST_INT) && (f.insts[rhs - 1].imm == 0) {
+        facts.push(RelFact { kind: 3, a: lhs, b: 0 });
+    }
+    if (cc == CC_NE) && (f.insts[lhs - 1].op == OP_CONST_INT) && (f.insts[lhs - 1].imm == 0) {
+        facts.push(RelFact { kind: 3, a: rhs, b: 0 });
+    }
+}
+
+fn proves_lt(facts: &RelFact[], idx: u64, len: u64) -> bool {
+    for i in facts.len() {
+        if (facts[i].kind == 1) && (facts[i].a == idx) && (facts[i].b == len) {
+            return true;
+        }
+    }
+    // 1-step transitivity: idx <= m && m < len, or idx < m && m <= len
+    for i in facts.len() {
+        if ((facts[i].kind == 1) || (facts[i].kind == 2)) && (facts[i].a == idx) {
+            mid := facts[i].b;
+            for j in facts.len() {
+                if (facts[j].a == mid) && (facts[j].b == len) {
+                    if (facts[i].kind == 1) || (facts[j].kind == 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn proves_nonzero(facts: &RelFact[], v: u64) -> bool {
+    for i in facts.len() {
+        if (facts[i].kind == 3) && (facts[i].a == v) {
+            return true;
+        }
+        // Any unsigned x < v implies v != 0!
+        if (facts[i].kind == 1) && (facts[i].b == v) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn validate_dom_walk(
+    f: &mut MirFunc,
+    tt: &MirTypeTable,
+    bb: u64,
+    dom_children: &u64[][],
+    facts: &mut RelFact[],
+    stats: &mut MirValidateStats
+) {
+    mark := facts.len();
+    // If `bb` has a single reachable predecessor whose terminator is a CONDBR, refine facts on this edge!
+    if f.blocks[bb].preds.len() == 1 {
+        p := f.blocks[bb].preds[0];
+        if f.blocks[p].term_op == TERM_CONDBR {
+            tb := f.blocks[p].term_b;
+            eb := f.blocks[p].term_c;
+            if (tb == bb) && (eb != bb) {
+                extract_cmp_fact(&f, &tt, f.blocks[p].term_a, true, &mut facts);
+            } else if (eb == bb) && (tb != bb) {
+                extract_cmp_fact(&f, &tt, f.blocks[p].term_a, false, &mut facts);
+            }
+        }
+    }
+
+    blen := f.blocks[bb].insts.len();
+    for k in blen {
+        vid := f.blocks[bb].insts[k];
+        if f.insts[vid - 1].dead { continue; }
+        op := f.insts[vid - 1].op;
+        if op == OP_ASSUME {
+            extract_cmp_fact(&f, &tt, f.insts[vid - 1].a, true, &mut facts);
+        } else if op == OP_BOUNDS_CHECK {
+            idx := f.insts[vid - 1].a;
+            len := f.insts[vid - 1].b;
+            if proves_lt(&facts, idx, len) {
+                f.insts[vid - 1].dead = true;
+                stats.bounds_removed += 1;
+            } else {
+                // After a surviving bounds check, `idx < len` holds for all dominated instructions!
+                facts.push(RelFact { kind: 1, a: idx, b: len });
+                facts.push(RelFact { kind: 2, a: idx, b: len });
+                stats.bounds_kept += 1;
+            }
+        } else if op == OP_ZERO_CHECK {
+            dv := f.insts[vid - 1].a;
+            if proves_nonzero(&facts, dv) {
+                f.insts[vid - 1].dead = true;
+                stats.zero_removed += 1;
+            } else {
+                facts.push(RelFact { kind: 3, a: dv, b: 0 });
+                stats.zero_kept += 1;
+            }
+        } else if op == OP_OVERFLOW_CHECK {
+            // Check constant bounds or known-safe unsigned add/sub on dominated facts.
+            lhs := f.insts[vid - 1].a;
+            rhs := f.insts[vid - 1].b;
+            subop := f.insts[vid - 1].c;
+            oty := f.insts[vid - 1].ty;
+            mut proved := false;
+            if (oty < tt.items.len()) && (tt.items[oty].kind == MT_INT) && !tt.items[oty].signed {
+                if (subop == OP_ADD) && (f.insts[rhs - 1].op == OP_CONST_INT) && (f.insts[rhs - 1].imm == 1) {
+                    // Unsigned `x + 1` cannot overflow if `x < some_val` (so `x <= MAX - 1`).
+                    for fi in facts.len() {
+                        if (facts[fi].kind == 1) && (facts[fi].a == lhs) {
+                            proved = true;
+                            break;
+                        }
+                    }
+                } else if subop == OP_SUB {
+                    // Unsigned `a - b` cannot underflow if `b <= a` (`b < a` or `b <= a`).
+                    for fi in facts.len() {
+                        if ((facts[fi].kind == 1) || (facts[fi].kind == 2)) && (facts[fi].a == rhs) && (facts[fi].b == lhs) {
+                            proved = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if proved {
+                // Lower overflow check directly into pure `OP_ADD`/`OP_SUB` with `FLAG_NUW`!
+                f.insts[vid - 1].op = subop;
+                f.insts[vid - 1].c = 0;
+                f.insts[vid - 1].imm = 0;
+                f.insts[vid - 1].flags = FLAG_NUW;
+                stats.overflow_removed += 1;
+            } else {
+                stats.overflow_kept += 1;
+            }
+        }
+    }
+
+    clen := dom_children[bb].len();
+    for ci in clen {
+        validate_dom_walk(&mut f, &tt, dom_children[bb][ci], &dom_children, &mut facts, &mut stats);
+    }
+
+    while facts.len() > mark {
+        _ := facts.pop();
+    }
+}
+
+pub fn validate_checks(f: &mut MirFunc, tt: &MirTypeTable) -> MirValidateStats {
+    mut stats := MirValidateStats {
+        bounds_removed: 0,
+        bounds_kept: 0,
+        zero_removed: 0,
+        zero_kept: 0,
+        overflow_removed: 0,
+        overflow_kept: 0
+    };
+    if f.is_extern || (f.blocks.len() == 0) {
+        return stats;
+    }
+    compute_domtree(&mut f);
+    nb := f.blocks.len();
+    mut dom_children := u64[][];
+    for _ in nb { dom_children.push(u64[]); }
+    for ri in f.rpo.len() {
+        if ri == 0 { continue; }
+        b := f.rpo[ri];
+        idom := f.blocks[b].idom;
+        if (idom != NO_BLOCK) && (idom != b) {
+            dom_children[idom].push(b);
+        }
+    }
+    mut facts := RelFact[];
+    validate_dom_walk(&mut f, &tt, 0, &dom_children, &mut facts, &mut stats);
+    return stats;
+}
+
+// MIR-based `@bounded(max_iters)` verifier over the real SSA CFG:
+// Every natural loop (backedge `latch -> header` where `header` dominates `latch`) must have an
+// SSA induction `OP_PHI` in `header` with constant initial value `init`, constant positive `step`
+// on the backedge (`OP_ADD` / `OP_OVERFLOW_CHECK(OP_ADD)`), and a `TERM_CONDBR` guard in `header`
+// comparing `phi < bound` or `phi <= bound` with constant `bound` such that trip count <= `bounded_max`.
+pub fn verify_bounded(f: &mut MirFunc, tt: &MirTypeTable) -> u8[] {
+    if f.bounded_max == 0 || f.is_extern || (f.blocks.len() == 0) {
+        return u8[];
+    }
+    compute_domtree(&mut f);
+    for ri in f.rpo.len() {
+        latch := f.rpo[ri];
+        slen := f.blocks[latch].succs.len();
+        for si in slen {
+            hdr := f.blocks[latch].succs[si];
+            if !dominates(&f, hdr, latch) {
+                continue;
+            }
+            // Found a CFG backedge `latch -> hdr`. Verify header has a bounding condition.
+            if f.blocks[hdr].term_op != TERM_CONDBR {
+                return copy_s("@bounded loop header must terminate with a conditional branch");
+            }
+            cond := f.blocks[hdr].term_a;
+            if (cond == 0) || (f.insts[cond - 1].op != OP_ICMP) {
+                return copy_s("@bounded loop condition must be an integer comparison");
+            }
+            lhs := f.insts[cond - 1].a;
+            rhs := f.insts[cond - 1].b;
+            cc := f.insts[cond - 1].imm;
+            if (lhs == 0) || (f.insts[lhs - 1].op != OP_PHI) || (f.insts[lhs - 1].block != hdr) {
+                return copy_s("@bounded loop must induct on an SSA header phi variable");
+            }
+            if (rhs == 0) || (f.insts[rhs - 1].op != OP_CONST_INT) {
+                return copy_s("@bounded loop upper bound must be a compile-time constant");
+            }
+            if (cc != CC_LT) && (cc != CC_LE) {
+                return copy_s("@bounded loop guard must be `<` or `<=`");
+            }
+            oty := f.insts[lhs - 1].ty;
+            if (oty >= tt.items.len()) || (tt.items[oty].kind != MT_INT) || tt.items[oty].signed {
+                return copy_s("@bounded loop counter must be an unsigned integer");
+            }
+            bound := f.insts[rhs - 1].imm;
+            // Inspect phi operands: one from preheader (const init), one from latch (phi + const step).
+            phi := &f.insts[lhs - 1];
+            mut has_init := false;
+            mut init_val := 0;
+            mut has_step := false;
+            mut step_val := 0;
+            for ai in phi.args.len() {
+                pb := phi.phi_blocks[ai];
+                pv := phi.args[ai];
+                if pb == latch {
+                    if pv == 0 { continue; }
+                    si_inst := &f.insts[pv - 1];
+                    is_add := (si_inst.op == OP_ADD) || ((si_inst.op == OP_OVERFLOW_CHECK) && (si_inst.c == OP_ADD));
+                    if is_add && (si_inst.a == lhs) && (si_inst.b != 0) && (f.insts[si_inst.b - 1].op == OP_CONST_INT) {
+                        step_val = f.insts[si_inst.b - 1].imm;
+                        has_step = step_val > 0;
+                    }
+                } else {
+                    if (pv != 0) && (f.insts[pv - 1].op == OP_CONST_INT) {
+                        if !has_init {
+                            init_val = f.insts[pv - 1].imm;
+                            has_init = true;
+                        } else if init_val != f.insts[pv - 1].imm {
+                            return copy_s("@bounded loop has inconsistent initial values");
+                        }
+                    } else {
+                        return copy_s("@bounded loop counter must start from a compile-time constant");
+                    }
+                }
+            }
+            if !has_init || !has_step {
+                return copy_s("@bounded loop counter must have constant init and positive constant step on backedge");
+            }
+            mut iters := 0;
+            if cc == CC_LT {
+                if init_val < bound {
+                    span := bound - init_val;
+                    iters = (span + step_val - 1) / step_val;
+                }
+            } else {
+                if init_val <= bound {
+                    span := (bound - init_val) + 1;
+                    iters = (span + step_val - 1) / step_val;
+                }
+            }
+            if iters > f.bounded_max {
+                return copy_s("@bounded loop trip count exceeds declared bound");
+            }
+        }
+    }
+    return u8[];
+}
+
+// ---- Full Optimization Pipeline Entrypoint --------------------------------------------------
+
+pub fn optimize_func(f: &mut MirFunc, tt: &MirTypeTable) -> MirValidateStats {
+    _ := mem2reg(&mut f, &tt);
+    _ := sccp_and_simplify(&mut f, &tt);
+    stats := validate_checks(&mut f, &tt);
+    _ := sccp_and_simplify(&mut f, &tt);
+    _ := dce(&mut f);
+    return stats;
+}
+
+// ---- MIR Structural & SSA Dominance Verifier ------------------------------------------------
+
+fn verify_use(f: &MirFunc, use_bb: u64, use_pos: u64, val: u64) -> u8[] {
+    if val == 0 {
+        return u8[];
+    }
+    if val > f.insts.len() {
+        return copy_s("MIR verify error: operand ValueId out of range");
+    }
+    def := &f.insts[val - 1];
+    if def.dead {
+        return copy_s("MIR verify error: operand references dead instruction");
+    }
+    def_bb := def.block;
+    if def_bb == use_bb {
+        // Must appear strictly earlier in `use_bb`.
+        mut found := false;
+        for k in use_pos {
+            if f.blocks[use_bb].insts[k] == val {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return copy_s("MIR verify error: same-block SSA use before definition");
+        }
+        return u8[];
+    }
+    if !dominates(&f, def_bb, use_bb) {
+        return copy_s("MIR verify error: SSA definition does not dominate use");
+    }
+    return u8[];
+}
+
+pub fn verify_func(f: &mut MirFunc, tt: &MirTypeTable) -> u8[] {
+    if f.is_extern {
+        return u8[];
+    }
+    if f.blocks.len() == 0 {
+        return copy_s("MIR verify error: non-extern function has zero basic blocks");
+    }
+    compute_domtree(&mut f);
+    nb := f.blocks.len();
+    for ri in f.rpo.len() {
+        bb := f.rpo[ri];
+        blk := &f.blocks[bb];
+        if blk.term_op == TERM_NONE {
+            return copy_s("MIR verify error: reachable block missing terminator");
+        }
+        mut seen_non_phi := false;
+        for k in blk.insts.len() {
+            vid := blk.insts[k];
+            if (vid == 0) || (vid > f.insts.len()) {
+                return copy_s("MIR verify error: invalid instruction id in block");
+            }
+            inst := &f.insts[vid - 1];
+            if inst.dead {
+                return copy_s("MIR verify error: dead instruction still present in block list");
+            }
+            if inst.block != bb {
+                return copy_s("MIR verify error: instruction block mismatch");
+            }
+            if inst.ty >= tt.items.len() {
+                return copy_s("MIR verify error: instruction has invalid type id");
+            }
+            op := inst.op;
+            if op == OP_PHI {
+                if seen_non_phi {
+                    return copy_s("MIR verify error: OP_PHI after non-PHI instruction");
+                }
+                if inst.args.len() != inst.phi_blocks.len() {
+                    return copy_s("MIR verify error: OP_PHI args/blocks length mismatch");
+                }
+                for pi in inst.args.len() {
+                    pb := inst.phi_blocks[pi];
+                    pv := inst.args[pi];
+                    if (pb >= nb) || !f.blocks[pb].reachable {
+                        continue;
+                    }
+                    if pv > f.insts.len() {
+                        return copy_s("MIR verify error: OP_PHI incoming value out of range");
+                    }
+                    if pv != 0 {
+                        def_bb := f.insts[pv - 1].block;
+                        if !dominates(&f, def_bb, pb) {
+                            return copy_s("MIR verify error: OP_PHI incoming value does not dominate predecessor");
+                        }
+                    }
+                }
+                continue;
+            }
+            seen_non_phi = true;
+            if op_has_val_a(op) && (inst.a != 0) {
+                e := verify_use(&f, bb, k, inst.a);
+                if e.len() != 0 { return e; }
+            }
+            if op_has_val_b(op) && (inst.b != 0) {
+                e := verify_use(&f, bb, k, inst.b);
+                if e.len() != 0 { return e; }
+            }
+            if op_has_val_c(op) && (inst.c != 0) {
+                e := verify_use(&f, bb, k, inst.c);
+                if e.len() != 0 { return e; }
+            }
+            for ai in inst.args.len() {
+                e := verify_use(&f, bb, k, inst.args[ai]);
+                if e.len() != 0 { return e; }
+            }
+        }
+        // Verify terminator targets and condition operand.
+        if (blk.term_op == TERM_RET) && (blk.term_a != 0) {
+            e := verify_use(&f, bb, blk.insts.len(), blk.term_a);
+            if e.len() != 0 { return e; }
+        } else if blk.term_op == TERM_BR {
+            if blk.term_a >= nb {
+                return copy_s("MIR verify error: TERM_BR target out of range");
+            }
+        } else if blk.term_op == TERM_CONDBR {
+            e := verify_use(&f, bb, blk.insts.len(), blk.term_a);
+            if e.len() != 0 { return e; }
+            if (blk.term_b >= nb) || (blk.term_c >= nb) {
+                return copy_s("MIR verify error: TERM_CONDBR target out of range");
+            }
+            if (blk.term_a == 0) || (f.insts[blk.term_a - 1].ty != tt.t_bool) {
+                return copy_s("MIR verify error: TERM_CONDBR condition must have type bool");
+            }
+        }
+    }
+    return u8[];
+}
+
+pub fn verify_module(m: &mut MirModule) -> u8[] {
+    for i in m.funcs.len() {
+        e := verify_func(&mut m.funcs[i], &m.types);
+        if e.len() != 0 {
+            return e;
+        }
+    }
+    return u8[];
+}
+
+// ---- Human-Readable MIR Dumper (`--dump-mir`) -----------------------------------------------
+
+fn dump_type(out: &mut u8[], tt: &MirTypeTable, tid: u64) {
+    if tid >= tt.items.len() {
+        push_s(&mut out, "<badty>");
+        return;
+    }
+    t := &tt.items[tid];
+    k := t.kind;
+    if k == MT_VOID { push_s(&mut out, "void"); return; }
+    if k == MT_BOOL { push_s(&mut out, "bool"); return; }
+    if k == MT_CHAR { push_s(&mut out, "char"); return; }
+    if k == MT_NEVER { push_s(&mut out, "!"); return; }
+    if k == MT_INT {
+        if t.signed { out.push(105); } else { out.push(117); }
+        push_u64(&mut out, t.bits);
+        return;
+    }
+    if k == MT_FLOAT {
+        out.push(102);
+        push_u64(&mut out, t.bits);
+        return;
+    }
+    if k == MT_PTR {
+        if t.ptr_kind == PTR_SHARED { push_s(&mut out, "&"); }
+        else if t.ptr_kind == PTR_MUT { push_s(&mut out, "&mut "); }
+        else if t.ptr_kind == PTR_BOX { push_s(&mut out, "^"); }
+        else if t.ptr_kind == PTR_ARENA { push_s(&mut out, "^a "); }
+        else if t.ptr_kind == PTR_OUT { push_s(&mut out, "&out "); }
+        else { push_s(&mut out, "*"); }
+        dump_type(&mut out, &tt, t.elem);
+        return;
+    }
+    if k == MT_ARRAY {
+        push_s(&mut out, "[");
+        push_u64(&mut out, t.len);
+        push_s(&mut out, "]");
+        dump_type(&mut out, &tt, t.elem);
+        return;
+    }
+    if k == MT_SLICE {
+        if t.ptr_kind == PTR_MUT { push_s(&mut out, "&mut ["); } else { push_s(&mut out, "&["); }
+        dump_type(&mut out, &tt, t.elem);
+        push_s(&mut out, "]");
+        return;
+    }
+    if k == MT_SIMD {
+        push_s(&mut out, "simd<");
+        dump_type(&mut out, &tt, t.elem);
+        push_s(&mut out, ", ");
+        push_u64(&mut out, t.len);
+        push_s(&mut out, ">");
+        return;
+    }
+    if (k == MT_STRUCT) || (k == MT_ENUM) {
+        out.push(37);
+        push_s(&mut out, t.name);
+        return;
+    }
+    if k == MT_FN {
+        push_s(&mut out, "fn(");
+        for i in t.fields.len() {
+            if i > 0 { push_s(&mut out, ", "); }
+            dump_type(&mut out, &tt, t.fields[i]);
+        }
+        push_s(&mut out, ") -> ");
+        dump_type(&mut out, &tt, t.elem);
+        return;
+    }
+}
+
+fn dump_op_name(out: &mut u8[], op: u64) {
+    if op == OP_PARAM { push_s(&mut out, "param"); }
+    else if op == OP_CONST_INT { push_s(&mut out, "const.int"); }
+    else if op == OP_CONST_FLOAT { push_s(&mut out, "const.float"); }
+    else if op == OP_CONST_NULL { push_s(&mut out, "const.null"); }
+    else if op == OP_CONST_UNDEF { push_s(&mut out, "undef"); }
+    else if op == OP_GLOBAL_ADDR { push_s(&mut out, "global.addr"); }
+    else if op == OP_FUNC_ADDR { push_s(&mut out, "func.addr"); }
+    else if op == OP_PHI { push_s(&mut out, "phi"); }
+    else if op == OP_COPY { push_s(&mut out, "copy"); }
+    else if op == OP_ADD { push_s(&mut out, "add"); }
+    else if op == OP_SUB { push_s(&mut out, "sub"); }
+    else if op == OP_MUL { push_s(&mut out, "mul"); }
+    else if op == OP_DIV { push_s(&mut out, "div"); }
+    else if op == OP_REM { push_s(&mut out, "rem"); }
+    else if op == OP_NEG { push_s(&mut out, "neg"); }
+    else if op == OP_AND { push_s(&mut out, "and"); }
+    else if op == OP_OR { push_s(&mut out, "or"); }
+    else if op == OP_XOR { push_s(&mut out, "xor"); }
+    else if op == OP_SHL { push_s(&mut out, "shl"); }
+    else if op == OP_SHR { push_s(&mut out, "shr"); }
+    else if op == OP_BITNOT { push_s(&mut out, "bitnot"); }
+    else if op == OP_FADD { push_s(&mut out, "fadd"); }
+    else if op == OP_FSUB { push_s(&mut out, "fsub"); }
+    else if op == OP_FMUL { push_s(&mut out, "fmul"); }
+    else if op == OP_FDIV { push_s(&mut out, "fdiv"); }
+    else if op == OP_ICMP { push_s(&mut out, "icmp"); }
+    else if op == OP_FCMP { push_s(&mut out, "fcmp"); }
+    else if op == OP_ZEXT { push_s(&mut out, "zext"); }
+    else if op == OP_SEXT { push_s(&mut out, "sext"); }
+    else if op == OP_TRUNC { push_s(&mut out, "trunc"); }
+    else if op == OP_LOCAL_ADDR { push_s(&mut out, "local.addr"); }
+    else if op == OP_FIELD_PTR { push_s(&mut out, "field.ptr"); }
+    else if op == OP_ELEM_PTR { push_s(&mut out, "elem.ptr"); }
+    else if op == OP_BYTE_PTR { push_s(&mut out, "byte.ptr"); }
+    else if op == OP_LOAD { push_s(&mut out, "load"); }
+    else if op == OP_STORE { push_s(&mut out, "store"); }
+    else if op == OP_CALL { push_s(&mut out, "call"); }
+    else if op == OP_CALL_INDIRECT { push_s(&mut out, "call.ind"); }
+    else if op == OP_SELECT { push_s(&mut out, "select"); }
+    else if op == OP_ASSUME { push_s(&mut out, "assume"); }
+    else if op == OP_BOUNDS_CHECK { push_s(&mut out, "bounds.check"); }
+    else if op == OP_ZERO_CHECK { push_s(&mut out, "zero.check"); }
+    else if op == OP_OVERFLOW_CHECK { push_s(&mut out, "overflow.check"); }
+    else if op == OP_TRAP { push_s(&mut out, "trap"); }
+    else { push_s(&mut out, "op"); push_u64(&mut out, op); }
+}
+
+pub fn dump_func(out: &mut u8[], f: &MirFunc, tt: &MirTypeTable) {
+    if f.is_extern { push_s(&mut out, "extern "); }
+    push_s(&mut out, "fn @");
+    push_s(&mut out, f.name);
+    push_s(&mut out, "(");
+    for i in f.param_tys.len() {
+        if i > 0 { push_s(&mut out, ", "); }
+        push_s(&mut out, f.param_names[i]);
+        push_s(&mut out, ": ");
+        dump_type(&mut out, &tt, f.param_tys[i]);
+    }
+    push_s(&mut out, ") -> ");
+    dump_type(&mut out, &tt, f.ret_ty);
+    if f.is_extern {
+        push_s(&mut out, "\n");
+        return;
+    }
+    push_s(&mut out, " {\n");
+    for li in f.locals.len() {
+        loc := &f.locals[li];
+        if loc.promoted { continue; }
+        push_s(&mut out, "  local $");
+        push_u64(&mut out, li);
+        push_s(&mut out, " (");
+        push_s(&mut out, loc.name);
+        push_s(&mut out, "): ");
+        dump_type(&mut out, &tt, loc.ty);
+        push_s(&mut out, "\n");
+    }
+    for bi in f.blocks.len() {
+        blk := &f.blocks[bi];
+        if !blk.reachable && (f.rpo.len() > 0) { continue; }
+        push_s(&mut out, "bb");
+        push_u64(&mut out, bi);
+        push_s(&mut out, ":\n");
+        for k in blk.insts.len() {
+            vid := blk.insts[k];
+            inst := &f.insts[vid - 1];
+            if inst.dead { continue; }
+            push_s(&mut out, "  ");
+            if inst.ty != tt.t_void {
+                push_s(&mut out, "%");
+                push_u64(&mut out, vid);
+                push_s(&mut out, ": ");
+                dump_type(&mut out, &tt, inst.ty);
+                push_s(&mut out, " = ");
+            }
+            dump_op_name(&mut out, inst.op);
+            if (inst.flags & FLAG_NUW) != 0 { push_s(&mut out, " nuw"); }
+            if (inst.flags & FLAG_NSW) != 0 { push_s(&mut out, " nsw"); }
+            if (inst.flags & FLAG_INBOUNDS) != 0 { push_s(&mut out, " inbounds"); }
+            if inst.op == OP_CONST_INT {
+                push_s(&mut out, " ");
+                push_u64(&mut out, inst.imm);
+            } else if inst.op == OP_PARAM {
+                push_s(&mut out, " #");
+                push_u64(&mut out, inst.imm);
+            } else if inst.op == OP_LOCAL_ADDR {
+                push_s(&mut out, " $");
+                push_u64(&mut out, inst.imm);
+            } else if inst.op == OP_PHI {
+                for pi in inst.args.len() {
+                    if pi > 0 { push_s(&mut out, ","); }
+                    push_s(&mut out, " [bb");
+                    push_u64(&mut out, inst.phi_blocks[pi]);
+                    push_s(&mut out, ": %");
+                    push_u64(&mut out, inst.args[pi]);
+                    push_s(&mut out, "]");
+                }
+            } else if inst.op == OP_CALL {
+                push_s(&mut out, " @");
+                push_s(&mut out, inst.sym);
+                push_s(&mut out, "(");
+                for ai in inst.args.len() {
+                    if ai > 0 { push_s(&mut out, ", "); }
+                    push_s(&mut out, "%");
+                    push_u64(&mut out, inst.args[ai]);
+                }
+                push_s(&mut out, ")");
+            } else if (inst.op == OP_GLOBAL_ADDR) || (inst.op == OP_FUNC_ADDR) {
+                push_s(&mut out, " @");
+                push_s(&mut out, inst.sym);
+            } else {
+                if inst.a != 0 {
+                    push_s(&mut out, " %");
+                    push_u64(&mut out, inst.a);
+                }
+                if (inst.b != 0) && (inst.op != OP_FIELD_PTR) {
+                    push_s(&mut out, ", %");
+                    push_u64(&mut out, inst.b);
+                }
+                if inst.op == OP_FIELD_PTR {
+                    push_s(&mut out, " .");
+                    push_u64(&mut out, inst.imm);
+                } else if (inst.c != 0) && (inst.op != OP_ELEM_PTR) && (inst.op != OP_OVERFLOW_CHECK) {
+                    push_s(&mut out, ", %");
+                    push_u64(&mut out, inst.c);
+                }
+            }
+            out.push(10);
+        }
+        push_s(&mut out, "  ");
+        if blk.term_op == TERM_RET {
+            push_s(&mut out, "ret");
+            if blk.term_a != 0 {
+                push_s(&mut out, " %");
+                push_u64(&mut out, blk.term_a);
+            }
+        } else if blk.term_op == TERM_BR {
+            push_s(&mut out, "br bb");
+            push_u64(&mut out, blk.term_a);
+        } else if blk.term_op == TERM_CONDBR {
+            push_s(&mut out, "condbr %");
+            push_u64(&mut out, blk.term_a);
+            push_s(&mut out, ", bb");
+            push_u64(&mut out, blk.term_b);
+            push_s(&mut out, ", bb");
+            push_u64(&mut out, blk.term_c);
+        } else if blk.term_op == TERM_SWITCH {
+            push_s(&mut out, "switch %");
+            push_u64(&mut out, blk.term_a);
+            push_s(&mut out, ", default bb");
+            push_u64(&mut out, blk.term_b);
+        } else if blk.term_op == TERM_UNREACHABLE {
+            push_s(&mut out, "unreachable");
+        } else {
+            push_s(&mut out, "<no-term>");
+        }
+        out.push(10);
+    }
+    push_s(&mut out, "}\n");
+}
+
+pub fn dump_module(m: &MirModule) -> u8[] {
+    mut out := copy_s("; grail mir 1.0 module ");
+    push_s(&mut out, m.name);
+    out.push(10);
+    for i in m.funcs.len() {
+        dump_func(&mut out, &m.funcs[i], &m.types);
+    }
+    return out;
+}

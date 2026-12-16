@@ -1,0 +1,287 @@
+module main;
+use types;
+use mir;
+use llvm_mir;
+use host;
+
+fn has_sub(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 { return true; }
+    if needle.len() > hay.len() { return false; }
+    limit := hay.len() - needle.len() + 1;
+    for i in limit {
+        mut ok := true;
+        for j in needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+fn check(cond: bool, msg: &[u8]) {
+    if !cond {
+        host::print("FAIL: ");
+        host::print(msg);
+        host::print("\n");
+        panic("mir_core assertion failed");
+    }
+}
+
+pub fn main() -> u64 {
+    mut m := mir::new_module("mir_core_test", mir::TARGET_LINUX_X64);
+    m.has_debug = true;
+    f0 := mir::add_file(&mut m, "mir_core_test.grl", "/tmp");
+    loc1 := mir::add_loc(&mut m, f0, 10, 5);
+    loc2 := mir::add_loc(&mut m, f0, 20, 5);
+
+    t_u64 := m.types.t_u64;
+    t_u8 := m.types.t_u8;
+    t_bool := m.types.t_bool;
+    t_f32 := m.types.t_f32;
+    t_void := m.types.t_void;
+
+    // 1. Test struct reordering + UnsafeCell readonly gating in MirTypeTable
+    mut s_fields := u64[];
+    s_fields.push(t_u8);
+    s_fields.push(t_u64);
+    s_fields.push(t_bool);
+    t_pair := mir::ty_struct(&mut m.types, "Rec", &s_fields, false, false, 0, false);
+    check(m.types.items[t_pair].size == 16, "reordered Rec must be 16B");
+    check(m.types.items[t_pair].offsets[1] == 0, "u64 field must reorder to offset 0");
+
+    t_cell := mir::ty_struct(&mut m.types, "CellRec", &s_fields, false, false, 0, true);
+    check(m.types.items[t_cell].has_unsafe_cell, "CellRec must carry has_unsafe_cell");
+
+    t_ref_rec := mir::ty_ptr(&mut m.types, t_pair, mir::PTR_SHARED);
+    t_ref_cell := mir::ty_ptr(&mut m.types, t_cell, mir::PTR_SHARED);
+    t_mut_u64 := mir::ty_ptr(&mut m.types, t_u64, mir::PTR_MUT);
+    t_out_u64 := mir::ty_ptr(&mut m.types, t_u64, mir::PTR_OUT);
+    t_ptr_u64 := mir::ty_ptr(&mut m.types, t_u64, mir::PTR_RAW);
+    t_ptr_u8 := mir::ty_ptr(&mut m.types, t_u8, mir::PTR_RAW);
+    t_ptr_bool := mir::ty_ptr(&mut m.types, t_bool, mir::PTR_RAW);
+    t_vec4 := mir::ty_simd(&mut m.types, t_f32, 4);
+
+    check(mir::ptr_is_readonly(&m.types, t_ref_rec), "&Rec must be readonly");
+    check(!mir::ptr_is_readonly(&m.types, t_ref_cell), "&CellRec with UnsafeCell must NOT be readonly");
+
+    // 2. Build `sum_checked(arr: &u64, n: u64) -> u64` using imperative locals + loop + bounds/overflow checks
+    //    Verifies: mem2reg -> PHI SSA, validate_checks eliminates bounds & overflow checks, verify_func passes!
+    mut p_tys := u64[];
+    p_tys.push(t_ptr_u64);
+    p_tys.push(t_u64);
+    mut p_names := u8[][];
+    p_names.push("arr".bytes().copy());
+    p_names.push("n".bytes().copy());
+    fid_sum := mir::add_func(&mut m, "sum_checked", t_u64, &p_tys, &p_names, false);
+    m.funcs[fid_sum].loc_id = loc1;
+
+    bb_entry := mir::add_block(&mut m.funcs[fid_sum], "entry");
+    bb_hdr := mir::add_block(&mut m.funcs[fid_sum], "hdr");
+    bb_body := mir::add_block(&mut m.funcs[fid_sum], "body");
+    bb_exit := mir::add_block(&mut m.funcs[fid_sum], "exit");
+
+    loc_i := mir::add_local(&mut m.funcs[fid_sum], &m.types, "i", t_u64, true, loc1);
+    loc_acc := mir::add_local(&mut m.funcs[fid_sum], &m.types, "acc", t_u64, true, loc1);
+
+    p_arr := mir::emit_param(&mut m.funcs[fid_sum], bb_entry, 0, loc1);
+    p_n := mir::emit_param(&mut m.funcs[fid_sum], bb_entry, 1, loc1);
+    c0 := mir::emit_const_int(&mut m.funcs[fid_sum], bb_entry, t_u64, 0, loc1);
+    c1 := mir::emit_const_int(&mut m.funcs[fid_sum], bb_entry, t_u64, 1, loc1);
+    ai0 := mir::emit_local_addr(&mut m.funcs[fid_sum], bb_entry, t_mut_u64, loc_i, loc1);
+    aa0 := mir::emit_local_addr(&mut m.funcs[fid_sum], bb_entry, t_mut_u64, loc_acc, loc1);
+    _ := mir::emit_store(&mut m.funcs[fid_sum], &m.types, bb_entry, ai0, c0, loc1);
+    _ := mir::emit_store(&mut m.funcs[fid_sum], &m.types, bb_entry, aa0, c0, loc1);
+    mir::term_br(&mut m.funcs[fid_sum], bb_entry, bb_hdr, loc1);
+
+    // hdr: if i < n goto body else exit
+    ai1 := mir::emit_local_addr(&mut m.funcs[fid_sum], bb_hdr, t_mut_u64, loc_i, loc1);
+    vi := mir::emit_load(&mut m.funcs[fid_sum], &m.types, bb_hdr, t_u64, ai1, loc1);
+    cmp := mir::emit(&mut m.funcs[fid_sum], bb_hdr, mir::OP_ICMP, t_bool, vi, p_n, 0, mir::CC_LT, 0, loc1);
+    mir::term_condbr(&mut m.funcs[fid_sum], bb_hdr, cmp, bb_body, bb_exit, mir::PROB_LIKELY_TRUE, loc1);
+
+    // body: bounds_check(i, n); elem = arr[i]; acc += elem; i = checked_add(i, 1); br hdr
+    _ := mir::emit_bounds_check(&mut m.funcs[fid_sum], &m.types, bb_body, vi, p_n, 101, loc2);
+    ep := mir::emit_elem_ptr(&mut m.funcs[fid_sum], bb_body, t_ptr_u64, p_arr, vi, t_u64, true, loc2);
+    ev := mir::emit_load(&mut m.funcs[fid_sum], &m.types, bb_body, t_u64, ep, loc2);
+    aa1 := mir::emit_local_addr(&mut m.funcs[fid_sum], bb_body, t_mut_u64, loc_acc, loc2);
+    vacc := mir::emit_load(&mut m.funcs[fid_sum], &m.types, bb_body, t_u64, aa1, loc2);
+    nacc := mir::emit(&mut m.funcs[fid_sum], bb_body, mir::OP_ADD, t_u64, vacc, ev, 0, 0, mir::FLAG_WRAP, loc2);
+    aa2 := mir::emit_local_addr(&mut m.funcs[fid_sum], bb_body, t_mut_u64, loc_acc, loc2);
+    _ := mir::emit_store(&mut m.funcs[fid_sum], &m.types, bb_body, aa2, nacc, loc2);
+    ni := mir::emit_overflow_check(&mut m.funcs[fid_sum], bb_body, t_u64, mir::OP_ADD, vi, c1, 102, loc2);
+    ai2 := mir::emit_local_addr(&mut m.funcs[fid_sum], bb_body, t_mut_u64, loc_i, loc2);
+    _ := mir::emit_store(&mut m.funcs[fid_sum], &m.types, bb_body, ai2, ni, loc2);
+    mir::term_br(&mut m.funcs[fid_sum], bb_body, bb_hdr, loc2);
+
+    // exit: return acc
+    aa3 := mir::emit_local_addr(&mut m.funcs[fid_sum], bb_exit, t_mut_u64, loc_acc, loc2);
+    rv := mir::emit_load(&mut m.funcs[fid_sum], &m.types, bb_exit, t_u64, aa3, loc2);
+    mir::term_ret(&mut m.funcs[fid_sum], bb_exit, rv, loc2);
+
+    stats := mir::optimize_func(&mut m.funcs[fid_sum], &m.types);
+    check(m.funcs[fid_sum].locals[loc_i].promoted, "loc_i must be promoted to SSA");
+    check(m.funcs[fid_sum].locals[loc_acc].promoted, "loc_acc must be promoted to SSA");
+    check(stats.bounds_removed == 1, "dominated bounds check must be eliminated");
+    check(stats.bounds_kept == 0, "no bounds check should remain");
+    check(stats.overflow_removed == 1, "i + 1 under i < n must lower to nuw add");
+    check(stats.overflow_kept == 0, "no overflow check should remain");
+    verr := mir::verify_func(&mut m.funcs[fid_sum], &m.types);
+    check(verr.len() == 0, "verify_func failed on sum_checked");
+
+    // 3. Test @bounded verifier on a constant-trip loop (pass on 64 <= 100, reject on 64 > 10)
+    mut bp_tys := u64[];
+    mut bp_names := u8[][];
+    fid_bnd := mir::add_func(&mut m, "bounded_sum", t_u64, &bp_tys, &bp_names, false);
+    m.funcs[fid_bnd].bounded_max = 100;
+    m.funcs[fid_bnd].loc_id = loc1;
+    b0 := mir::add_block(&mut m.funcs[fid_bnd], "entry");
+    b1 := mir::add_block(&mut m.funcs[fid_bnd], "hdr");
+    b2 := mir::add_block(&mut m.funcs[fid_bnd], "body");
+    b3 := mir::add_block(&mut m.funcs[fid_bnd], "exit");
+    li := mir::add_local(&mut m.funcs[fid_bnd], &m.types, "i", t_u64, true, loc1);
+    ls := mir::add_local(&mut m.funcs[fid_bnd], &m.types, "s", t_u64, true, loc1);
+    k0 := mir::emit_const_int(&mut m.funcs[fid_bnd], b0, t_u64, 0, loc1);
+    k1 := mir::emit_const_int(&mut m.funcs[fid_bnd], b0, t_u64, 1, loc1);
+    k64 := mir::emit_const_int(&mut m.funcs[fid_bnd], b0, t_u64, 64, loc1);
+    pi0 := mir::emit_local_addr(&mut m.funcs[fid_bnd], b0, t_mut_u64, li, loc1);
+    ps0 := mir::emit_local_addr(&mut m.funcs[fid_bnd], b0, t_mut_u64, ls, loc1);
+    _ := mir::emit_store(&mut m.funcs[fid_bnd], &m.types, b0, pi0, k0, loc1);
+    _ := mir::emit_store(&mut m.funcs[fid_bnd], &m.types, b0, ps0, k0, loc1);
+    mir::term_br(&mut m.funcs[fid_bnd], b0, b1, loc1);
+
+    pi1 := mir::emit_local_addr(&mut m.funcs[fid_bnd], b1, t_mut_u64, li, loc1);
+    vi_b := mir::emit_load(&mut m.funcs[fid_bnd], &m.types, b1, t_u64, pi1, loc1);
+    bcmp := mir::emit(&mut m.funcs[fid_bnd], b1, mir::OP_ICMP, t_bool, vi_b, k64, 0, mir::CC_LT, 0, loc1);
+    mir::term_condbr(&mut m.funcs[fid_bnd], b1, bcmp, b2, b3, mir::PROB_LIKELY_TRUE, loc1);
+
+    ps1 := mir::emit_local_addr(&mut m.funcs[fid_bnd], b2, t_mut_u64, ls, loc1);
+    vs_b := mir::emit_load(&mut m.funcs[fid_bnd], &m.types, b2, t_u64, ps1, loc1);
+    ns_b := mir::emit(&mut m.funcs[fid_bnd], b2, mir::OP_ADD, t_u64, vs_b, vi_b, 0, 0, mir::FLAG_NUW, loc1);
+    ps2 := mir::emit_local_addr(&mut m.funcs[fid_bnd], b2, t_mut_u64, ls, loc1);
+    _ := mir::emit_store(&mut m.funcs[fid_bnd], &m.types, b2, ps2, ns_b, loc1);
+    ni_b := mir::emit(&mut m.funcs[fid_bnd], b2, mir::OP_ADD, t_u64, vi_b, k1, 0, 0, mir::FLAG_NUW, loc1);
+    pi2 := mir::emit_local_addr(&mut m.funcs[fid_bnd], b2, t_mut_u64, li, loc1);
+    _ := mir::emit_store(&mut m.funcs[fid_bnd], &m.types, b2, pi2, ni_b, loc1);
+    mir::term_br(&mut m.funcs[fid_bnd], b2, b1, loc1);
+
+    ps3 := mir::emit_local_addr(&mut m.funcs[fid_bnd], b3, t_mut_u64, ls, loc1);
+    rs_b := mir::emit_load(&mut m.funcs[fid_bnd], &m.types, b3, t_u64, ps3, loc1);
+    mir::term_ret(&mut m.funcs[fid_bnd], b3, rs_b, loc1);
+
+    _ := mir::optimize_func(&mut m.funcs[fid_bnd], &m.types);
+    bnd_ok := mir::verify_bounded(&mut m.funcs[fid_bnd], &m.types);
+    check(bnd_ok.len() == 0, "@bounded(100) must accept 64-iter loop");
+    m.funcs[fid_bnd].bounded_max = 10;
+    bnd_bad := mir::verify_bounded(&mut m.funcs[fid_bnd], &m.types);
+    check(bnd_bad.len() > 0, "@bounded(10) must reject 64-iter loop");
+    m.funcs[fid_bnd].bounded_max = 100;
+
+    // 4. Test reordered struct field access + UnsafeCell non-readonly + &out writeonly + SIMD + bool !range
+    mut sp_tys := u64[];
+    sp_tys.push(t_ref_rec);
+    sp_tys.push(t_ref_cell);
+    sp_tys.push(t_out_u64);
+    mut sp_names := u8[][];
+    sp_names.push("r".bytes().copy());
+    sp_names.push("c".bytes().copy());
+    sp_names.push("out".bytes().copy());
+    fid_rec := mir::add_func(&mut m, "read_reordered", t_u64, &sp_tys, &sp_names, false);
+    m.funcs[fid_rec].loc_id = loc1;
+    rb := mir::add_block(&mut m.funcs[fid_rec], "entry");
+    pr := mir::emit_param(&mut m.funcs[fid_rec], rb, 0, loc1);
+    _pc := mir::emit_param(&mut m.funcs[fid_rec], rb, 1, loc1);
+    po := mir::emit_param(&mut m.funcs[fid_rec], rb, 2, loc1);
+    fp_u8 := mir::emit_field_ptr(&mut m.funcs[fid_rec], rb, t_ptr_u8, pr, t_pair, 0, loc1);
+    fp_u64 := mir::emit_field_ptr(&mut m.funcs[fid_rec], rb, t_ptr_u64, pr, t_pair, 1, loc1);
+    fp_b := mir::emit_field_ptr(&mut m.funcs[fid_rec], rb, t_ptr_bool, pr, t_pair, 2, loc1);
+    v_u8 := mir::emit_load(&mut m.funcs[fid_rec], &m.types, rb, t_u8, fp_u8, loc1);
+    v_u64 := mir::emit_load(&mut m.funcs[fid_rec], &m.types, rb, t_u64, fp_u64, loc1);
+    v_b := mir::emit_load(&mut m.funcs[fid_rec], &m.types, rb, t_bool, fp_b, loc1);
+    z_u8 := mir::emit(&mut m.funcs[fid_rec], rb, mir::OP_ZEXT, t_u64, v_u8, 0, 0, 0, 0, loc1);
+    z_b := mir::emit(&mut m.funcs[fid_rec], rb, mir::OP_ZEXT, t_u64, v_b, 0, 0, 0, 0, loc1);
+    s1 := mir::emit(&mut m.funcs[fid_rec], rb, mir::OP_ADD, t_u64, v_u64, z_u8, 0, 0, mir::FLAG_NUW, loc1);
+    s2 := mir::emit(&mut m.funcs[fid_rec], rb, mir::OP_ADD, t_u64, s1, z_b, 0, 0, mir::FLAG_NUW, loc1);
+    _ := mir::emit_store(&mut m.funcs[fid_rec], &m.types, rb, po, s2, loc1);
+    mir::term_ret(&mut m.funcs[fid_rec], rb, s2, loc1);
+
+    // 5. Test SIMD <4 x f32> splat + add + extract
+    mut simd_tys := u64[];
+    simd_tys.push(t_f32);
+    simd_tys.push(t_f32);
+    mut simd_names := u8[][];
+    simd_names.push("a".bytes().copy());
+    simd_names.push("b".bytes().copy());
+    fid_simd := mir::add_func(&mut m, "simd_add4", t_f32, &simd_tys, &simd_names, false);
+    m.funcs[fid_simd].loc_id = loc1;
+    sb := mir::add_block(&mut m.funcs[fid_simd], "entry");
+    sa := mir::emit_param(&mut m.funcs[fid_simd], sb, 0, loc1);
+    sbv := mir::emit_param(&mut m.funcs[fid_simd], sb, 1, loc1);
+    va := mir::emit(&mut m.funcs[fid_simd], sb, mir::OP_SIMD_SPLAT, t_vec4, sa, 0, 0, 0, 0, loc1);
+    vb := mir::emit(&mut m.funcs[fid_simd], sb, mir::OP_SIMD_SPLAT, t_vec4, sbv, 0, 0, 0, 0, loc1);
+    vs := mir::emit(&mut m.funcs[fid_simd], sb, mir::OP_SIMD_ADD, t_vec4, va, vb, 0, 0, 0, loc1);
+    ve := mir::emit(&mut m.funcs[fid_simd], sb, mir::OP_SIMD_EXTRACT, t_f32, vs, 0, 0, 2, 0, loc1);
+    mir::term_ret(&mut m.funcs[fid_simd], sb, ve, loc1);
+
+    // 6. Test surviving checked-overflow & bounds-check with cold @rt_trap_site (ZERO global rt_state+3440!)
+    mut chk_tys := u64[];
+    chk_tys.push(t_u64);
+    chk_tys.push(t_u64);
+    mut chk_names := u8[][];
+    chk_names.push("x".bytes().copy());
+    chk_names.push("y".bytes().copy());
+    fid_chk := mir::add_func(&mut m, "checked_add_pub", t_u64, &chk_tys, &chk_names, false);
+    m.funcs[fid_chk].loc_id = loc1;
+    cb := mir::add_block(&mut m.funcs[fid_chk], "entry");
+    px := mir::emit_param(&mut m.funcs[fid_chk], cb, 0, loc1);
+    py := mir::emit_param(&mut m.funcs[fid_chk], cb, 1, loc1);
+    ov := mir::emit_overflow_check(&mut m.funcs[fid_chk], cb, t_u64, mir::OP_ADD, px, py, 777, loc2);
+    mir::term_ret(&mut m.funcs[fid_chk], cb, ov, loc2);
+
+    // Verify entire module & dump MIR
+    merr := mir::verify_module(&mut m);
+    check(merr.len() == 0, "verify_module must succeed");
+    dump := mir::dump_module(&m);
+    check(has_sub(dump, "fn @sum_checked("), "MIR dump must include sum_checked");
+    check(has_sub(dump, "phi "), "MIR dump must include SSA phi nodes");
+    check(has_sub(dump, "add nuw "), "MIR dump must include nuw add");
+
+    // Emit LLVM IR for Linux x86-64 and assert SOTA IR properties!
+    em := llvm_mir::emit_module(&m, "");
+    check(em.error.len() == 0, "llvm_mir emit_module must succeed");
+    ir := em.ir;
+    check(has_sub(ir, "getelementptr inbounds %struct.Rec."), "must emit typed GEP inbounds on struct");
+    check(!has_sub(ir, "inttoptr"), "must emit ZERO inttoptr casts");
+    check(!has_sub(ir, "ptrtoint"), "must emit ZERO ptrtoint casts");
+    check(has_sub(ir, "noundef nonnull readonly align 8 dereferenceable(16) %arg0"), "&Rec must have nonnull readonly");
+    check(has_sub(ir, "noundef nonnull align 8 dereferenceable(16) %arg1"), "&CellRec must omit readonly (UnsafeCell)");
+    check(has_sub(ir, "noundef noalias nonnull writeonly align 8 dereferenceable(8) %arg2"), "&out u64 must have noalias nonnull writeonly");
+    check(has_sub(ir, "!tbaa !"), "must emit hierarchical TBAA metadata");
+    check(has_sub(ir, "!{!\"Grail TBAA\"}"), "must emit Grail TBAA root");
+    check(has_sub(ir, "!range !"), "must emit !range on bool load");
+    check(has_sub(ir, "@llvm.uadd.with.overflow.i64"), "must emit overflow intrinsic");
+    check(has_sub(ir, "call void @rt_trap_site(i64 3, i64 0, i64 0, i64 777)"), "must emit cold @rt_trap_site");
+    check(has_sub(ir, "!DICompileUnit("), "must emit DWARF compile unit");
+    check(has_sub(ir, "!DISubprogram("), "must emit DWARF subprogram");
+    check(has_sub(ir, "!DILocation("), "must emit DWARF locations");
+
+    // Write IR out to /tmp/mir_core_test.ll so external clang -O3 harness can compile & execute it!
+    _ := host::write_file("/tmp/mir_core_test.ll", ir);
+
+    // Also verify all 6 other targets emit valid target triples & datalayouts (including macOS & Win64 CodeView)!
+    for tgt in 7 {
+        m.target = tgt;
+        em_t := llvm_mir::emit_module(&m, "");
+        check(em_t.error.len() == 0, "all 7 targets must emit cleanly");
+        if (tgt == mir::TARGET_WIN_X64) || (tgt == mir::TARGET_WIN_A64) {
+            check(has_sub(em_t.ir, "!\"CodeView\""), "Windows targets must emit CodeView debug flag");
+        } else {
+            check(has_sub(em_t.ir, "!\"Dwarf Version\""), "ELF/Mach-O targets must emit Dwarf Version 4");
+        }
+    }
+
+    host::print("mir_core ok\n");
+    return 0;
+}
