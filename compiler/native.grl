@@ -345,7 +345,8 @@ struct Closure {
     // How many parameters, from the first, are slices a builtin hands over with one length
     // (parallel_for_zip): their bodies start knowing `pk.len == p0.len`. Zero for every other
     // closure - only a literal written as the builtin's own argument, which nothing else can call.
-    entry_eq: u64
+    entry_eq: u64,
+    mut_mask: u64
 }
 struct ImplParams {
     decl: u64,
@@ -1124,6 +1125,7 @@ struct C {
     contracts_mode: u64,
     pending_action: u64,
     pending_pure: u64,
+    closure_mut_probe: u64,
     // The mode this body is compiled in: the declaration's `@strict`, or its template's when the
     // body is a specialisation or a replay.
     strict_here: u64,
@@ -16818,7 +16820,7 @@ fn cleanup_bound_bits_list() -> u64[] {
 // A lifetime in the list (`Fn<s>(..)`) is pushed onto `regions`: the closure's borrows come from
 // `s`, which the type now carries like a reference's lifetime, so whatever holds the closure is
 // labelled `s` and the ordinary region checks follow its loans (docs/design/closure-bounds.md, 2.4).
-fn closure_bounds_list(c: &mut C, fnmut: bool, regions: &mut u64[]) -> u64 {
+fn closure_bounds_list(c: &mut C, fnmut: bool, closure_drop: bool, regions: &mut u64[]) -> u64 {
     if !eat(&mut c, "<") {
         return 0;
     }
@@ -16856,6 +16858,14 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, regions: &mut u64[]) -> u64 {
             continue;
         }
         mut bit := closure_bound_bit(name);
+        mut is_pure_bound := false;
+        if (bit == 0) && same(name, "pure") {
+            bit = CALL_DET | CALL_NO_BLOCK | CALL_NO_SUSPEND | CALL_NO_HOST;
+            if closure_drop {
+                bit = bit | DROP_DET | DROP_NO_BLOCK | DROP_NO_SUSPEND | DROP_NO_HOST;
+            }
+            is_pure_bound = true;
+        }
         // `no_alloc`, `no_panic`, `no_block`, `deterministic`: what calling it is proven not to do.
         if bit == 0 {
             names := cleanup_bound_names();
@@ -16889,10 +16899,10 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, regions: &mut u64[]) -> u64 {
             }
             fail(&mut c, "a closure type's bounds are `Send`, `Share`, `Owned`, `thread_affine` and one lifetime: write `Fn<Send>(..)`");
         }
-        if (bits & bit) != 0 {
+        if !is_pure_bound && ((bits & bit) != 0) {
             fail(&mut c, "duplicate closure bound");
         }
-        bits += bit;
+        bits = bits | bit;
         if eat(&mut c, ">") {
             break;
         }
@@ -17275,7 +17285,7 @@ fn callable_tied_param(c: &mut C, actual: u64, bound: u64) -> u64 {
         return 0;
     }
     for i in bp.len() {
-        if (ty_mode(&mut c, bound) & (FRESH_INPUT << i)) == 0 {
+        if (ty_mode(&mut c, bound) & fresh_input_bit(i)) == 0 {
             continue;
         }
         // The argument's lifetime for it must be named nowhere else the argument can reach.
@@ -17411,6 +17421,12 @@ fn skip_callable_bound(c: &mut C) {
 // declaration's region namespace is still intact. Substitution must *not*
 // recalculate this from the result: R's regions belong to a different signature.
 const FRESH_INPUT: u64 = 64;
+fn fresh_input_bit(i: u64) -> u64 {
+    if i < 5 {
+        return FRESH_INPUT << i;
+    }
+    return 4294967296 << (i - 5);
+}
 fn bind_fresh_inputs(c: &mut C, bound: u64, outer: u64) -> u64 {
     params := type_args(&mut c, bound);
     mut mode := ty_mode(&mut c, bound);
@@ -17419,7 +17435,7 @@ fn bind_fresh_inputs(c: &mut C, bound: u64, outer: u64) -> u64 {
         for j in regions.len() {
             r := regions[j];
             if (outer < r) && (r <= c.rnames.len()) && (c.rnames[r - 1][0] == 35) {
-                mode = mode | (FRESH_INPUT << i);
+                mode = mode | fresh_input_bit(i);
             }
         }
     }
@@ -23677,7 +23693,7 @@ fn parse_dyn_object(c: &mut C) -> u64 {
     mut dyn_regions := u64[];
     mut dyn_bits := 0;
     if is(&mut c, "<") {
-        dyn_bits = closure_bounds_list(&mut c, false, &mut dyn_regions);
+        dyn_bits = closure_bounds_list(&mut c, false, false, &mut dyn_regions);
         if (dyn_bits & (DROP_BOUNDS + CALL_BOUNDS)) != 0 {
             fail(&mut c, "effect bounds are written on a callable type, not on `dyn`");
         }
@@ -23901,7 +23917,7 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         mut closure_regions := u64[];
         exclusive := !same(first, "Fn");
         fnmut := exclusive.u64() + (same(first, "FnOnce").u64() * CLOSURE_ONCE)
-            + closure_bounds_list(&mut c, exclusive, &mut closure_regions);
+            + closure_bounds_list(&mut c, exclusive, true, &mut closure_regions);
         expect(&mut c, "(");
         mut params := u64[];
         // A reference a closure's parameter takes is an input of each call: written where no
@@ -23925,8 +23941,8 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         if entered {
             c.closure_input = 0;
         }
-        if 5 < params.len() {
-            fail(&mut c, "closure type exceeds five parameters");
+        if 16 < params.len() {
+            fail(&mut c, "closure type exceeds sixteen parameters");
         }
         expect(&mut c, "->");
         result := parse_type(&mut c);
@@ -23940,7 +23956,7 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         mut cfn_bounds := 0;
         if is(&mut c, "<") {
             mut no_regions := u64[];
-            cfn_bounds = closure_bounds_list(&mut c, false, &mut no_regions);
+            cfn_bounds = closure_bounds_list(&mut c, false, false, &mut no_regions);
             if ((cfn_bounds & CALL_BOUNDS) != cfn_bounds) || (no_regions.len() != 0) {
                 fail(&mut c, "a C function pointer type states only invocation bounds: `cfn<no_alloc>(..)`");
             }
@@ -23991,7 +24007,7 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         mut fn_bounds := 0;
         if is(&mut c, "<") {
             mut no_regions := u64[];
-            fn_bounds = closure_bounds_list(&mut c, false, &mut no_regions);
+            fn_bounds = closure_bounds_list(&mut c, false, false, &mut no_regions);
             if ((fn_bounds & CALL_BOUNDS) != fn_bounds) || (no_regions.len() != 0) {
                 fail(&mut c, "a function pointer type states only invocation bounds: `fn<no_alloc>(..)`");
             }
@@ -27162,6 +27178,9 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
                 expect(&mut c, ")");
                 break;
             }
+            if is(&mut c, "mut") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, ":") {
+                fail(&mut c, "an `extern \"C\"` declaration parameter cannot be marked `mut`");
+            }
             p := ident(&mut c);
             expect(&mut c, ":");
             mut ty := 0;
@@ -27505,7 +27524,8 @@ struct FnClosure {
     written: u64[],
     unit: u8[],
     mode: u64,
-    entry_eq: u64
+    entry_eq: u64,
+    mut_mask: u64
 }
 // One registration, read back: `kind` 1 names the drop helper of `types[0]`, 2 asks for `template`
 // at `types`, 3 is an effect record, 4/5 are adapters, 6 is a closure descriptor, 7 is a DebugFunc.
@@ -27587,6 +27607,7 @@ fn fn_closure_encode(c: &mut C, from: u64, at: u64, ok: &mut u64) -> u8[] {
         cl_thin := cl.thin;
         cl_mode := cl.mode;
         cl_entry_eq := cl.entry_eq;
+        cl_mut_mask := cl.mut_mask;
         cl_ret := cl.ret;
         cl_names := copy_names(&cl.names);
         cl_params := copy_numbers(&cl.params);
@@ -27609,6 +27630,7 @@ fn fn_closure_encode(c: &mut C, from: u64, at: u64, ok: &mut u64) -> u8[] {
         iface_wv(&mut out, cl_thin);
         iface_wv(&mut out, cl_mode);
         iface_wv(&mut out, cl_entry_eq);
+        iface_wv(&mut out, cl_mut_mask);
         if !fn_spell(&mut c, &mut out, cl_ret) {
             ok.* = 0;
             return u8[];
@@ -27708,6 +27730,7 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
             cl_thin := iface_rv(&mut p);
             cl_mode := iface_rv(&mut p);
             cl_entry_eq := iface_rv(&mut p);
+            cl_mut_mask := iface_rv(&mut p);
             cl_ret := fn_reg_type(&mut p, &mut c);
             np := iface_rv(&mut p);
             if p.stop < np {
@@ -27787,7 +27810,8 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
                 written: cl_written,
                 unit: cl_unit,
                 mode: cl_mode,
-                entry_eq: cl_entry_eq
+                entry_eq: cl_entry_eq,
+                mut_mask: cl_mut_mask
             };
             out.push(FnReg { kind: 6, template: 0, types: u64[], data: u8[], closures: FnClosure[fc], debug: DebugFunc[] });
         } else if kind == 7 {
@@ -28013,7 +28037,8 @@ fn fn_apply(c: &mut C, u: &fncache::Unit, regs: &FnReg[], line: u64, at: u64, cl
                         body_file: c.file,
                         body_pos: at + 1,
                         spec: 0,
-                        entry_eq: fc.entry_eq
+                        entry_eq: fc.entry_eq,
+                        mut_mask: fc.mut_mask
                     }
                 );
         } else if kind == 7 {
@@ -28918,6 +28943,7 @@ fn par_clone_closures(src: &Closure[]) -> Closure[] {
                 body_pos: cl.body_pos,
                 spec: cl.spec,
                 entry_eq: cl.entry_eq,
+                mut_mask: cl.mut_mask,
             }
         );
     }
@@ -29287,6 +29313,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         contracts_mode: s.contracts_mode,
         pending_action: s.pending_action,
         pending_pure: s.pending_pure,
+        closure_mut_probe: 0,
         strict_here: s.strict_here,
         cur_name: u8[],
         cur_file: s.cur_file,
@@ -30814,6 +30841,34 @@ fn require_declared_errors(c: &mut C, ret: u64) {
         fail(&mut c, "public and interface signatures require a declared error set");
     }
 }
+fn has_mut_borrow_type(c: &mut C, ty0: u64, depth: u64) -> bool {
+    if (depth > 32) || (ty0 == 0) || (ty0 == NO_TYPE) || !is_type_id(ty0) {
+        return false;
+    }
+    t := base_type(&mut c, ty0);
+    k := ty_kind(&mut c, t);
+    if ((k == 7) || (k == 27)) && (ty_mode(&mut c, t) != 0) {
+        return true;
+    }
+    if (k == 20) && ((ty_mode(&mut c, t) & CLOSURE_FNMUT) != 0) {
+        return true;
+    }
+    if (k == 7) || (k == 27) || (k == 6) || (k == 32) || (k == 38) || (k == 39) {
+        return has_mut_borrow_type(&mut c, ty_arg(&mut c, t), depth + 1);
+    }
+    if k == 8 {
+        dd := ty_arg(&mut c, t);
+        first := c.decls[dd].first;
+        count := c.decls[dd].count;
+        for i in count {
+            ft := field_type(&mut c, t, i);
+            if has_mut_borrow_type(&mut c, ft, depth + 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 fn func(c: &mut C, pass: u64, public: u64) {
     // A body's synthesised declarations (closure environments) are not the function's to hide.
     c.decl_public = 1;
@@ -30854,22 +30909,29 @@ fn func(c: &mut C, pass: u64, public: u64) {
     }
     // Consume `@action` and `@pure` attributes on this declaration.
     attr_action := c.pending_action.replace(0);
-    c.pending_pure = 0;
+    is_pure := c.pending_pure.replace(0);
     if (decl_kind == 0) && (attr_action != 0) {
         decl_kind = 1;
     }
     // `unsafe fn`: consumed here, whatever pass this is, so the next item does not inherit it.
     unsafe_fn := c.pending_unsafe.replace(0);
+    if (is_pure != 0) && (unsafe_fn != 0) {
+        fail(&mut c, "a `@pure` function cannot be `unsafe`");
+    }
     dep := c.dep_pending.replace(0);
     dep_note := c.dep_pending_note.replace(u8[]);
     if dep != 0 {
         c.in_deprecated = 1;
     }
-    // `@no_alloc`/`@no_panic`: the claims this body has to prove (docs/design/effects.md).
+    // `@no_alloc`/`@no_panic`/`@pure`: the claims this body has to prove (docs/design/effects.md).
     claimed_alloc := c.fx_pending_alloc.replace(0);
     claimed_panic := c.fx_pending_panic.replace(0);
-    claimed_block := c.fx_pending_block.replace(0);
-    deterministic := c.fx_pending_det.replace(0);
+    mut claimed_block := c.fx_pending_block.replace(0);
+    mut deterministic := c.fx_pending_det.replace(0);
+    if is_pure != 0 {
+        claimed_block = claimed_block | 7;
+        deterministic = deterministic | 3;
+    }
     if (pass == 3) && (c.dr_on != 0) && (c.current_spec == 0) && (c.validating == 0) && (c.par_on == 0) && (unsafe_fn == 0) {
         if dr_fast(&mut c, position, claimed_alloc, claimed_panic, claimed_block) {
             return;
@@ -31016,6 +31078,22 @@ fn func(c: &mut C, pass: u64, public: u64) {
     if !eat(&mut c, ")") {
         while true {
             mut at_param := c.pos;
+            mut is_mut_param: u64 = 0;
+            if is(&mut c, "mut") {
+                if is_at(&mut c, c.pos + 1, "&") {
+                    fail(&mut c, "write `&mut self` for a mutable reference receiver, or `mut self` for a mutable by-value receiver");
+                }
+                if is_at(&mut c, c.pos + 1, "self") && ((kind_at(&mut c, c.pos + 2) == 41) || (kind_at(&mut c, c.pos + 2) == 44) || (kind_at(&mut c, c.pos + 2) == 59)) {
+                    advance(&mut c);
+                    is_mut_param = 1;
+                } else if (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, ":") {
+                    if export != 0 {
+                        fail(&mut c, "an `extern \"C\"` declaration parameter cannot be marked `mut`");
+                    }
+                    advance(&mut c);
+                    is_mut_param = 1;
+                }
+            }
             // `&self`, `&mut self` and `self` are the receiver shorthand; anything else is a
             // written `name: type` parameter (receiver_shorthand).
             recv := receiver_shorthand(&mut c);
@@ -31059,6 +31137,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
             if is_array(&mut c, ty) && (export != 0) {
                 diag_help(&mut c, "C takes an array parameter as a pointer: declare it `&[N]T` or `&mut [N]T`");
                 fail(&mut c, "C cannot pass an array by value");
+            }
+            if (is_pure != 0) && (pass >= 2) && has_mut_borrow_type(&mut c, ty, 0) {
+                diag_help(&mut c, "take `&T`, `&[T]`, `Fn<pure>`, or a value parameter instead; local `mut` bindings inside a `@pure` function are allowed");
+                fail_at(&mut c, at_param, "a `@pure` function cannot take a mutable reference or `FnMut` parameter");
             }
             // `p: T where P`: the parameter's refinement (docs/design/refinements.md).
             mut pp := no_pred();
@@ -31151,7 +31233,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 c.params.push(ty);
             }
             id := fresh(&mut c);
-            bind(&mut c, p, ty, id, 0);
+            bind(&mut c, p, ty, id, is_mut_param);
             last_local := c.locals.len() - 1;
             // A callback parameter is lent for the call unless it is declared `keep` (3: lent). A kept
             // erased closure outlives the call, so its type says what it may borrow: `Fn<Owned>`, a
@@ -32374,6 +32456,13 @@ fn interface_declaration(c: &mut C, pass: u64) {
         mut keeps := 0;
         if !eat(&mut c, ")") {
             while true {
+                if is(&mut c, "mut") {
+                    if is_at(&mut c, c.pos + 1, "self") && ((kind_at(&mut c, c.pos + 2) == 41) || (kind_at(&mut c, c.pos + 2) == 44) || (kind_at(&mut c, c.pos + 2) == 59)) {
+                        advance(&mut c);
+                    } else if (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, ":") {
+                        advance(&mut c);
+                    }
+                }
                 // The receiver shorthand is collected by receiver_shorthand, the same code the
                 // implementation's methods use, so both spellings mean one signature.
                 recv := receiver_shorthand(&mut c);
@@ -33550,7 +33639,7 @@ fn implementation(c: &mut C, pass: u64) {
             // A method carries effect claims the way a function does: `@no_alloc pub fn find(..)`.
             while kind(&mut c) == 64 {
                 if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
-                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@no_host`, `@deterministic` and `@deprecated` only");
+                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@no_host`, `@deterministic`, `@pure` and `@deprecated` only");
                 }
             }
             public := parse_visibility(&mut c);
@@ -33760,7 +33849,7 @@ fn implementation(c: &mut C, pass: u64) {
         }
         while kind(&mut c) == 64 {
             if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
-                fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@no_host`, `@deterministic` and `@deprecated` only");
+                fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@no_host`, `@deterministic`, `@pure` and `@deprecated` only");
             }
         }
         before := c.funcs.len();
@@ -41007,6 +41096,7 @@ fn fx_attr_form(c: &mut C) -> u64 {
         advance(&mut c);
         advance(&mut c);
         c.pending_pure = 1;
+        c.fx_any = 1;
         return 1;
     }
     return 0;
@@ -42234,6 +42324,9 @@ fn fx_det_local(c: &mut C, cause: u64) {
 }
 fn fx_det_report(c: &mut C, root: u64) {
     mut msg := copy_bytes("`@deterministic` cannot verify `");
+    if c.fx_attr_det[root] >= 2 {
+        msg = copy_bytes("`@pure` cannot verify `");
+    }
     push_bytes(&mut msg, c.fx_fn_name[root]);
     push_bytes(&mut msg, "`: ");
     mut k := root;
@@ -42305,7 +42398,9 @@ fn fx_solve(c: &mut C) {
                 k := fx_sym(&mut c, sym) - 1;
                 if k < c.fx_attr_alloc.len() {
                     if det != 0 {
-                        c.fx_attr_det[k] = 1;
+                        if c.fx_attr_det[k] < det {
+                            c.fx_attr_det[k] = det;
+                        }
                     }
                     if na != 0 {
                         c.fx_attr_alloc[k] = 1;
@@ -52116,6 +52211,7 @@ fn function_value(c: &mut C, index: u64) -> Val {
 // renaming of lifetimes, so `fn less<a, b>(x: (&a T), y: (&b T))` is an `Fn(&T, &T) -> bool`.
 fn function_as_closure(c: &mut C, v: Val, expected: u64) -> Val {
     params := type_args(&mut c, v.ty);
+    nparams := params.len();
     result := ty_arg(&mut c, v.ty);
     mode := ty_mode(&mut c, expected);
     as_closure := intern_args(&mut c, 20, result, mode, u64[], params);
@@ -52133,7 +52229,16 @@ fn function_as_closure(c: &mut C, v: Val, expected: u64) -> Val {
     record := intern_args(&mut c, 8, decl, 0, u64[], u64[]);
     sz := imm(&mut c, 3);
     obj := invoke(&mut c, "rt_rec", one(sz));
-    o(&mut c, "leaq grail_fn_thunk(%rip),%rax\n");
+    arity := nparams + (framed(&mut c, result) && (2 < record_words(&mut c, base_type(&mut c, result)))).u64();
+    if arity <= 5 {
+        o(&mut c, "leaq grail_fn_thunk(%rip),%rax\n");
+        c.fn_thunk_used = c.fn_thunk_used | 1;
+    } else {
+        o(&mut c, "leaq grail_fn_thunk_");
+        on(&mut c, arity);
+        o(&mut c, "(%rip),%rax\n");
+        c.fn_thunk_used = c.fn_thunk_used | (1 << arity);
+    }
     code := save(&mut c);
     rec_store(&mut c, obj, 0, code);
     o(&mut c, "leaq ");
@@ -52142,7 +52247,6 @@ fn function_as_closure(c: &mut C, v: Val, expected: u64) -> Val {
     dropper := save(&mut c);
     rec_store(&mut c, obj, 1, dropper);
     rec_store(&mut c, obj, 2, v.t);
-    c.fn_thunk_used = 1;
     fn_use(&mut c, FN_THUNK);
     own(&mut c, obj, expected);
     return val(obj, expected);
@@ -52250,7 +52354,7 @@ fn closure_as_function(c: &mut C, v: Val, expected: u64) -> Val {
 // body's own code - the environment of a closure that captures nothing, enough for a recursive local
 // function to call itself through. Fn types take at most five arguments, so the sixth register is
 // free.
-fn emit_thin_entry(c: &mut C, symbol: &[u8], weak: u64) {
+fn emit_thin_entry(c: &mut C, symbol: &[u8], weak: u64, arity: u64) {
     mut thin := copy_bytes(symbol);
     push_bytes(&mut thin, "_thin");
     mut mark := 0;
@@ -52261,8 +52365,24 @@ fn emit_thin_entry(c: &mut C, symbol: &[u8], weak: u64) {
     func_directive(&mut c, ".closure", thin, thin, 0);
     c.current_spec = saved_spec;
     mangle(&mut c, ".closure", thin);
-    o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nsubq $16,%rsp\n");
-    o(&mut c, "movq %r8,%r9\nmovq %rcx,%r8\nmovq %rdx,%rcx\nmovq %rsi,%rdx\nmovq %rdi,%rsi\nleaq ");
+    if arity <= 5 {
+        o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nsubq $16,%rsp\n");
+        o(&mut c, "movq %r8,%r9\nmovq %rcx,%r8\nmovq %rdx,%rcx\nmovq %rsi,%rdx\nmovq %rdi,%rsi\nleaq ");
+    } else {
+        extra := arity - 5;
+        sub_bytes := 16 + ((extra + 1) / 2) * 16;
+        o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nsubq $");
+        on(&mut c, sub_bytes);
+        o(&mut c, ",%rsp\nmovq %r9,(%rsp)\n");
+        for j in 1..extra {
+            o(&mut c, "movq ");
+            on(&mut c, 16 + (j - 1) * 8);
+            o(&mut c, "(%rbp),%rax\nmovq %rax,");
+            on(&mut c, j * 8);
+            o(&mut c, "(%rsp)\n");
+        }
+        o(&mut c, "movq %r8,%r9\nmovq %rcx,%r8\nmovq %rdx,%rcx\nmovq %rsi,%rdx\nmovq %rdi,%rsi\nleaq ");
+    }
     mangle(&mut c, ".closure", symbol);
     o(&mut c, "(%rip),%rax\nmovq %rax,-16(%rbp)\nleaq -16(%rbp),%rax\nmovq %rax,-8(%rbp)\nleaq -8(%rbp),%rdi\nmovq -16(%rbp),%rax\ncall *%rax\nleave\nret\n");
     size_directive(&mut c, ".closure", thin, thin, 0);
@@ -52646,21 +52766,64 @@ fn emit_fn_thunk(c: &mut C) {
     part(&mut c, "runtime");
     // Every per-module object that coerces a function emits the adapter, so it is a weak definition
     // like the other shared adapters (zip, result, vtables): the linker keeps one.
-    thunk := sym_name(&c, "grail_fn_thunk");
-    if own_object(&c) {
-        o(&mut c, ".globl ");
-        o(&mut c, thunk);
-        o(&mut c, "\n");
-        weak_def(&mut c);
-        o(&mut c, thunk);
-        o(&mut c, "\n");
-        if (c.pic != 0) && (c.plat == 0) {
-            o(&mut c, ".hidden grail_fn_thunk\n");
+    if (c.fn_thunk_used & 1) != 0 {
+        thunk := sym_name(&c, "grail_fn_thunk");
+        if own_object(&c) {
+            o(&mut c, ".globl ");
+            o(&mut c, thunk);
+            o(&mut c, "\n");
+            weak_def(&mut c);
+            o(&mut c, thunk);
+            o(&mut c, "\n");
+            if (c.pic != 0) && (c.plat == 0) {
+                o(&mut c, ".hidden grail_fn_thunk\n");
+            }
         }
+        o(&mut c, thunk);
+        o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nmovq (%rdi),%rax\nmovq 16(%rax),%rax\n");
+        o(&mut c, "movq %rsi,%rdi\nmovq %rdx,%rsi\nmovq %rcx,%rdx\nmovq %r8,%rcx\nmovq %r9,%r8\ncall *%rax\nleave\nret\n");
     }
-    o(&mut c, thunk);
-    o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nmovq (%rdi),%rax\nmovq 16(%rax),%rax\n");
-    o(&mut c, "movq %rsi,%rdi\nmovq %rdx,%rsi\nmovq %rcx,%rdx\nmovq %r8,%rcx\nmovq %r9,%r8\ncall *%rax\nleave\nret\n");
+    for arity in 6..18 {
+        if (c.fn_thunk_used & (1 << arity)) == 0 {
+            continue;
+        }
+        mut raw_name := copy_bytes("grail_fn_thunk_");
+        decimal(&mut raw_name, arity);
+        tname := sym_name(&c, raw_name);
+        if own_object(&c) {
+            o(&mut c, ".globl ");
+            o(&mut c, tname);
+            o(&mut c, "\n");
+            weak_def(&mut c);
+            o(&mut c, tname);
+            o(&mut c, "\n");
+            if (c.pic != 0) && (c.plat == 0) {
+                o(&mut c, ".hidden ");
+                o(&mut c, raw_name);
+                o(&mut c, "\n");
+            }
+        }
+        o(&mut c, tname);
+        o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\n");
+        extra := arity - 6;
+        if extra != 0 {
+            sub_bytes := ((extra + 1) / 2) * 16;
+            o(&mut c, "subq $");
+            on(&mut c, sub_bytes);
+            o(&mut c, ",%rsp\n");
+            for j in extra {
+                o(&mut c, "movq ");
+                on(&mut c, 24 + j * 8);
+                o(&mut c, "(%rbp),%rax\nmovq %rax,");
+                if j != 0 {
+                    on(&mut c, j * 8);
+                }
+                o(&mut c, "(%rsp)\n");
+            }
+        }
+        o(&mut c, "movq (%rdi),%rax\nmovq 16(%rax),%rax\n");
+        o(&mut c, "movq %rsi,%rdi\nmovq %rdx,%rsi\nmovq %rcx,%rdx\nmovq %r8,%rcx\nmovq %r9,%r8\nmovq 16(%rbp),%r9\ncall *%rax\nleave\nret\n");
+    }
     return;
 }
 // Calling an `FnMut` value needs exclusive access to the closure: its environment is reachable
@@ -60156,7 +60319,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &u8[][], params: &u64[]) -> 
     saved_closure_env := c.closure_env.replace(0);
     for j in params.len() {
         id := fresh(&mut c);
-        bind(&mut c, names[j].copy(), params[j], id, 0);
+        bind(&mut c, names[j].copy(), params[j], id, (c.closure_mut_probe >> j) & 1);
     }
     for j in cap_types.len() {
         id := fresh(&mut c);
@@ -60728,6 +60891,7 @@ fn closure_literal(c: &mut C) -> Val {
         }
         expect(&mut c, "(");
     }
+    mut param_mut_mask: u64 = 0;
     if fn_form || !eat(&mut c, "||") {
         if !fn_form {
             expect(&mut c, "|");
@@ -60742,6 +60906,15 @@ fn closure_literal(c: &mut C) -> Val {
             outer_inputs := c.input_regions.replace(u64[]);
             outer_parsing := c.parsing_input.replace(1);
             while true {
+                if is(&mut c, "mut") && (kind_at(&mut c, c.pos + 1) == 1) {
+                    nk := kind_at(&mut c, c.pos + 2);
+                    if (nk == 58) || (nk == 44) || (nk == 124) || (nk == 41) {
+                        advance(&mut c);
+                        if params.len() < 64 {
+                            param_mut_mask = param_mut_mask | (1 << params.len());
+                        }
+                    }
+                }
                 n := ident(&mut c);
                 mut ty := 0;
                 if eat(&mut c, ":") {
@@ -60844,7 +61017,9 @@ fn closure_literal(c: &mut C) -> Val {
         // A block that ends in a value (`|x: u64| { y := x * 2; y + 1 }`) has that value's type, found
         // as an expression body's is: the block compiled once in isolation, as a block expression.
         if block_has_value(&mut c, c.pos, block_end(&mut c, c.pos)) {
+            saved_mp := c.closure_mut_probe.replace(param_mut_mask);
             ret = closure_body_type(&mut c, &names, &params);
+            c.closure_mut_probe = saved_mp;
         }
     }
     start := c.pos;
@@ -61416,6 +61591,7 @@ fn closure_literal(c: &mut C) -> Val {
                     body_pos: c.body_pos,
                     spec: c.current_spec,
                     entry_eq: 0,
+                    mut_mask: param_mut_mask,
                 }
             );
     }
@@ -61781,6 +61957,7 @@ fn fn_closure_key(c: &mut C, unit: &[u8], symbol: &[u8], decl: u64, from_byte: u
     iface_wv(&mut sig, envmode);
     iface_wv(&mut sig, c.closures[cl_idx].thin);
     iface_wv(&mut sig, c.closures[cl_idx].entry_eq);
+    iface_wv(&mut sig, c.closures[cl_idx].mut_mask);
     iface_wv(&mut sig, c.closures[cl_idx].regions);
     iface_ws(&mut sig, self_name);
     first := c.decls[decl].first;
@@ -61953,10 +62130,11 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         // Parameters live to their last use in the body, so the body's end must be known first.
         body_end := closure_body_end(&mut c, start);
         c.scope_end = body_end;
+        cl_mut_mask := c.closures[i].mut_mask;
         for j in params.len() {
             pid := fresh(&mut c);
             pn := &names[j];
-            bind(&mut c, pn.copy(), params[j], pid, 0);
+            bind(&mut c, pn.copy(), params[j], pid, (cl_mut_mask >> j) & 1);
             last_local := c.locals.len() - 1;
             c.locals[last_local].param = 1;
         }
@@ -62210,7 +62388,8 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         size_directive(&mut c, ".closure", symbol, symbol, 0);
         fx_end(&mut c);
         if c.closures[i].thin != 0 {
-            emit_thin_entry(&mut c, symbol, weak);
+            thin_arity := params.len() + (framed(&mut c, ret) && (2 < record_words(&mut c, base_type(&mut c, ret)))).u64();
+            emit_thin_entry(&mut c, symbol, weak, thin_arity);
         }
         scope_end(&mut c);
         c.fn_rec = 0;
@@ -62511,7 +62690,7 @@ fn mutex_type(c: &mut C, payload: u64) -> u64 {
 // duration. The callback is capture-free; its result and context cannot carry the payload loan.
 fn mutex_method(c: &mut C, value: Val, name: &[u8]) -> Val {
     if !same(name, "lock_with") {
-        fail(&mut c, "unknown Mutex method (expected lock_with)");
+        fail(&mut c, "unknown Mutex method (expected `lock_with`, or `use sync;` for `lock`/`try_lock`/`recover`/`lock_by`)");
     }
     cell := value.t;
     payload := ty_arg(&mut c, value.ty);
@@ -89351,6 +89530,7 @@ pub fn main() -> u64 {
         contracts_mode: 0,
         pending_action: 0,
         pending_pure: 0,
+        closure_mut_probe: 0,
         strict_modules: u8[][],
         strict_next: 0,
         strict_here: 0,

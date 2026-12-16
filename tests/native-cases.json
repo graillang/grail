@@ -26996,5 +26996,89 @@
     "source": "@packed enum E { A, B }\nfn main() {}\n",
     "reject": true,
     "diagnostic": "`@packed` applies to a struct"
+  },
+  {
+    "name": "mut-param-sync-callable-pure-runtime",
+    "source": "\nuse sync;\n\nstruct Point {\n    x: u64,\n    y: u64,\n}\n\nimpl Point {\n    fn shifted(mut self, mut dx: u64, dy: u64) -> Point {\n        dx += 1;\n        self.x += dx;\n        self.y += dy;\n        return self;\n    }\n\n    @pure\n    fn dist2(&self) -> u64 {\n        mut acc := self.x * self.x;\n        acc += self.y * self.y;\n        return acc;\n    }\n}\n\nfn sum_down(mut n: u64) -> u64 {\n    mut acc := 0;\n    while n > 0 {\n        acc += n;\n        n -= 1;\n    }\n    return acc;\n}\n\n@pure\nfn pure_compute(xs: &[u64], k: u64) -> u64 {\n    mut s := 0;\n    for i in xs.len() {\n        s += xs[i] * k;\n    }\n    return s;\n}\n\n@pure\nfn pure_hof(x: u64, f: Fn<pure>(u64) -> u64) -> u64 {\n    return f(x) + 1;\n}\n\nfn sum8(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 {\n    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8;\n}\n\nfn call_fn8(f: Fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64) -> u64 {\n    return f(1, 2, 3, 4, 5, 6, 7, 8);\n}\n\nfn call_thin8(f: fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64) -> u64 {\n    return f(1, 2, 3, 4, 5, 6, 7, 8);\n}\n\nfn call_ref7(x: &u64, f: Fn(u64, u64, u64, u64, u64, u64, &u64) -> u64) -> u64 {\n    return f(1, 2, 3, 4, 5, 6, x);\n}\n\nfn main() -> u64 {\n    // 1. mut params: scalar, by-value Copy struct (caller untouched!), and closure |mut x|\n    if sum_down(5) != 15 { return 1; }\n    p := Point { x: 10, y: 20 };\n    p2 := p.shifted(4, 5);\n    if p.x != 10 || p.y != 20 { return 2; }\n    if p2.x != 15 || p2.y != 25 { return 3; }\n\n    bump := |mut x: u64| {\n        x = x * 3;\n        x += 2;\n        x\n    };\n    if bump(4) != 14 { return 4; }\n\n    // 2. Closure-friendly Mutex & RwLock & Semaphore (with local captures, no dummy ctx!)\n    m := Mutex::new(100u64);\n    delta := 25u64;\n    mut seen := 0u64;\n    r1 := m.lock(|v| {\n        v.* += delta;\n        seen = v.*;\n        v.*\n    });\n    if r1 != 125 || seen != 125 { return 5; }\n\n    r2 := m.try_lock(|v| {\n        v.* += 5;\n        v.*\n    });\n    if (r2 ?? 0) != 130 { return 6; }\n\n    m2 := Mutex::new(7u64);\n    r3 := sync::lock_pair(&m, &m2, |a, b| a.* + b.*);\n    if r3 != 137 { return 7; }\n\n    rw := sync::rwlock(40u64);\n    if rw.read(|v| v.* + 2) != 42 { return 8; }\n    rw.write(|v| { v.* = v.* + delta; });\n    if rw.read(|v| v.*) != 65 { return 9; }\n    if (rw.try_read(|v| v.*) ?? 0) != 65 { return 10; }\n    if (rw.try_write(|v| { v.* += 5; v.* }) ?? 0) != 70 { return 11; }\n\n    sem := sync::semaphore(2);\n    sres := sem.acquire(1, || delta * 2);\n    match sres {\n        u64(v) => { if v != 50 { return 12; } },\n        time::WaitError(_) => { return 13; },\n    }\n\n    // 3. >5 params on Fn / FnMut / thin fn / coerced fn / borrowed 7th arg\n    // 1*1 + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 + 7*7 + 8*8 = 204\n    bias := 1000u64;\n    if call_fn8(|a, b, c, d, e, f, g, h| a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + bias) != 1204 { return 14; }\n    if call_fn8(sum8) != 204 { return 15; }\n    if call_thin8(|a, b, c, d, e, f, g, h| a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8) != 204 { return 16; }\n    v7 := 50u64;\n    if call_ref7(&v7, |a, b, c, d, e, f, r| a + b + c + d + e + f + r.*) != 71 { return 17; }\n\n    // 4. Checked @pure functions, methods, and Fn<pure>\n    xs := u64[1, 2, 3, 4];\n    if pure_compute(&xs, 3) != 30 { return 18; }\n    if p.dist2() != 500 { return 19; }\n    if pure_hof(9, |x| x * 2) != 19 { return 20; }\n\n    return 0;\n}\n",
+    "status": 0,
+    "stdout": ""
+  },
+  {
+    "name": "callable-arity-6-bigret-thunks",
+    "source": "\nstruct Quad { a: u64, b: u64, c: u64, d: u64 }\nfn mk6(x1: u64, x2: u64, x3: u64, x4: u64, x5: u64, x6: u64) -> Quad {\n    return Quad { a: x1 + x2, b: x3 + x4, c: x5, d: x6 };\n}\nfn run_fn(f: Fn(u64, u64, u64, u64, u64, u64) -> Quad) -> Quad {\n    return f(1, 2, 3, 4, 5, 6);\n}\nfn run_thin(f: fn(u64, u64, u64, u64, u64, u64) -> Quad) -> Quad {\n    return f(10, 20, 30, 40, 50, 60);\n}\nfn main() -> u64 {\n    q1 := run_fn(mk6);\n    if q1.a != 3 || q1.b != 7 || q1.c != 5 || q1.d != 6 { return 1; }\n    q2 := run_thin(|a, b, c, d, e, f| Quad { a: a + b, b: c + d, c: e, d: f });\n    if q2.a != 30 || q2.b != 70 || q2.c != 50 || q2.d != 60 { return 2; }\n    return 0;\n}\n",
+    "status": 0,
+    "stdout": ""
+  },
+  {
+    "name": "sync-closure-reject-blocking-lock",
+    "source": "use sync;\nfn main() { m1 := Mutex::new(1u64); m2 := Mutex::new(2u64); x := m1.lock(|a| m2.lock(|b| a.* + b.*)); if x == 0 {} }\n",
+    "reject": true,
+    "diagnostic": "callable invocation may violate the declared effect bound"
+  },
+  {
+    "name": "sync-closure-reject-escape-return",
+    "source": "use sync;\nfn main() { m := Mutex::new(1u64); r := m.lock(|v| v); if r.* == 0 {} }\n",
+    "reject": true,
+    "diagnostic": "does not satisfy Owned"
+  },
+  {
+    "name": "sync-closure-reject-escape-capture",
+    "source": "\nuse sync;\nfn main() {\n    m := Mutex::new(10u64);\n    mut dummy: u64 = 0;\n    mut slot: &mut u64 = &mut dummy;\n    m.lock(|v| { slot = v; });\n    println(slot.*);\n}\n",
+    "reject": true,
+    "diagnostic": "invariant lifetime"
+  },
+  {
+    "name": "pure-checked-reject-mut-ref",
+    "source": "@pure fn bad(x: &mut u64) { x.* = 1; }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a `@pure` function cannot take a mutable reference or `FnMut` parameter"
+  },
+  {
+    "name": "pure-checked-reject-fnmut",
+    "source": "@pure fn bad(f: FnMut() -> u64) -> u64 { return f(); }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a `@pure` function cannot take a mutable reference or `FnMut` parameter"
+  },
+  {
+    "name": "pure-checked-reject-println",
+    "source": "@pure fn bad(x: u64) -> u64 { println(x); return x; }\nfn main() -> u64 { return bad(1); }\n",
+    "reject": true,
+    "diagnostic": "`@pure` cannot verify `bad`"
+  },
+  {
+    "name": "pure-checked-reject-static",
+    "source": "static G: u64 = 1;\n@pure fn bad() -> u64 { return G; }\nfn main() -> u64 { return bad(); }\n",
+    "reject": true,
+    "diagnostic": "static state"
+  },
+  {
+    "name": "pure-checked-reject-unsafe",
+    "source": "@pure fn bad() -> u64 { a := 1u64; return unsafe { (&a).ptr().addr() }; }\nfn main() -> u64 { return bad(); }\n",
+    "reject": true,
+    "diagnostic": "unsafe code"
+  },
+  {
+    "name": "pure-checked-reject-host-io",
+    "source": "use fs;\n@pure fn bad() -> bool { return fs::exists(\"/tmp\"); }\nfn main() { b := bad(); if b {} }\n",
+    "reject": true,
+    "diagnostic": "`@pure` cannot verify `bad`"
+  },
+  {
+    "name": "pure-checked-reject-transitive",
+    "source": "fn noisy(x: u64) -> u64 { println(x); return x; }\n@pure fn bad(x: u64) -> u64 { return noisy(x); }\nfn main() -> u64 { return bad(1); }\n",
+    "reject": true,
+    "diagnostic": "`@pure` cannot verify `bad`"
+  },
+  {
+    "name": "pure-checked-reject-impure-closure",
+    "source": "@pure fn apply(x: u64, f: Fn<pure>(u64) -> u64) -> u64 { return f(x); }\nfn main() -> u64 { return apply(1, |x| { println(x); x }); }\n",
+    "reject": true,
+    "diagnostic": "callable invocation may violate the declared effect bound"
+  },
+  {
+    "name": "mut-param-reject-extern-c",
+    "source": "extern \"C\" fn foo(mut x: u64) -> u64;\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "cannot be marked `mut`"
   }
 ]

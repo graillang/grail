@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Ergonomics & checked `@pure` effect**:
+  - Added `mut` parameters on functions, methods (`mut self`, `mut x: T`), interface default methods, and closures (`|mut x| ...`), making parameter bindings locally mutable without re-shadowing (`mut x := x`).
+  - Added closure-friendly, zero-`ctx` concurrency APIs in `lib/sync.grl`: `Mutex::lock`, `try_lock`, `recover`, `lock_by`, `sync::lock`, `sync::try_lock`, `sync::recover`, `sync::lock_pair`, `RwLock::read`, `write`, `try_read`, `try_write`, `read_by`, `write_by`, `recover`, and `Semaphore::acquire`, while preserving `@no_block`, `Owned` return safety, and invariant-lifetime non-escape guarantees.
+  - Removed legacy double-paren callable reference signatures (`FnMut((&T))` -> `FnMut(&T)`) across `lib/iter.grl`, `lib/sync.grl`, `lib/thread.grl`, and `lib/pool.grl`, and lifted the 5-parameter cap on `Fn`/`FnMut`/`FnOnce` types to 16 parameters (with multi-arity `grail_fn_thunk_<N>` and `_thin` adapters plus widened `FRESH_INPUT` bit tracking).
+  - Made `@pure` a checked call-graph effect on functions and methods (with `Fn<pure>`, `fn<pure>`, and `cfn<pure>` bounds): rejects `unsafe`, `&mut` / `FnMut` parameters, static state, atomics, host I/O, stdout printing, locks, blocking, suspension, non-determinism, and unbounded indirect calls transitively across the call graph.
 - **`@packed` and `@align(N)` struct layout attributes (with runtime alignment & `bindgen` support)**:
   - Added `@packed` and `@align(N)` (power-of-two `1..=65536`) on Grail `struct` and `@c struct` declarations, persisted in `.iface` format 23 and included in content-addressed type hashes.
   - `@packed` sets field and struct alignment to 1 (no inter-field or tail padding), performs exact unaligned byte-offset loads, stores, copies, and drops across native, LLVM, and checking-interpreter backends, forbids `impl Drop` and `@align(N)` fields inside `@packed` structs, and statically rejects taking unaligned `&` / `&mut` references (including nested projections and `&self`/`&mut self` method auto-borrows) to fields with alignment > 1.
