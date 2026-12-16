@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **`@packed` and `@align(N)` struct layout attributes (with runtime alignment & `bindgen` support)**:
+  - Added `@packed` and `@align(N)` (power-of-two `1..=65536`) on Grail `struct` and `@c struct` declarations, persisted in `.iface` format 23 and included in content-addressed type hashes.
+  - `@packed` sets field and struct alignment to 1 (no inter-field or tail padding), performs exact unaligned byte-offset loads, stores, copies, and drops across native, LLVM, and checking-interpreter backends, forbids `impl Drop` and `@align(N)` fields inside `@packed` structs, and statically rejects taking unaligned `&` / `&mut` references (including nested projections and `&self`/`&mut self` method auto-borrows) to fields with alignment > 1.
+  - `@align(N)` raises `align_of<T>()` and rounds `size_of<T>()` to a multiple of `N`, and guarantees actual runtime `addr % N == 0` alignment for stack locals, return values, fixed arrays `[K]T`, `^T` boxes, and flat `T[]` vectors via padded frame aggregates and an over-aligned `rt_alloc_aligned` runtime wrapper.
+  - Upgraded `grail bindgen` (`compiler/bindgen.grl`) to translate C `__attribute__((packed))`, `__attribute__((aligned(N)))`, and `#pragma pack(1)` / `pack(push, 1)` / `pack(pop)` into `@packed @c struct` and `@align(N) @c struct`.
 - **Transitive checked authority effect (`@no_host`, `--deny-ambient-host`, and complete gated `authority`)**:
   - `--deny-ambient-host` is now enforced transitively across the call graph and across `.iface` module boundaries (not just lexically on `host::`): calling `fs::`, `env::`, `process::`, `net::`, untrusted `extern "C"`, closures, or helper functions in opted-in modules from a non-opted-in module fails with the full witness call chain.
   - Added `@no_host` as a checked function/method/foreign-declaration effect attribute and `no_host` callable bound (`Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`, `drop(no_host)`). Audited standard-library `authority::` operations discharge the effect so `@no_host` functions taking `&authority::Authority` are statically restricted to that grant.

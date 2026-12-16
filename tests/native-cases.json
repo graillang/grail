@@ -26930,5 +26930,71 @@
     "source": "use iter::Iterator;\n\nstruct Counter {\n    cur: u64,\n    end: u64,\n}\n\nimpl Iterator for Counter {\n    type Item = u64;\n    fn next(&mut self) -> u64? {\n        if self.cur >= self.end { return None; }\n        v := self.cur;\n        self.cur = self.cur + 1;\n        return Some(v);\n    }\n}\n\nfn main() -> u64 {\n    mut sum := 0;\n    for x in Counter { cur: 1, end: 8 }.filter(|v| (v.* % 2) == 1).map(|v| v * v) {\n        sum = sum + x;\n    }\n    if sum != 84 { return 1; }\n    return 0;\n}\n",
     "status": 0,
     "stdout": ""
+  },
+  {
+    "name": "layout-packed-and-align-runtime",
+    "source": "@packed struct Packed9 {\n    tag: u8,\n    val: u64,\n}\n\n@packed struct Packed16 {\n    a: u8,\n    b: u64,\n    c: u16,\n    d: u32,\n    e: u8,\n}\n\n@packed struct PackedOwned {\n    tag: u8,\n    name: string,\n    nums: u64[],\n}\n\n@packed @c struct WireHdr {\n    ver: u8,\n    id: u64,\n    len: u16,\n    flags: u8,\n}\n\n@align(64)\nstruct CacheLine {\n    x: u64,\n}\n\n@align(128) @c struct DmaDesc {\n    addr: u64,\n    len: u32,\n}\n\nstruct Wrapper {\n    tag: u8,\n    line: CacheLine,\n}\n\n@align(64)\nstruct DropAligned {\n    v: u64,\n}\n\nimpl Drop for DropAligned {\n    fn drop(&mut self) {\n        self.v = 0;\n    }\n}\n\n@assert(size_of<Packed9>() == 9, \"Packed9 size\");\n@assert(align_of<Packed9>() == 1, \"Packed9 align\");\n@assert(offset_of<Packed9>(tag) == 0, \"Packed9.tag\");\n@assert(offset_of<Packed9>(val) == 1, \"Packed9.val\");\n@assert(size_of<[3]Packed9>() == 27, \"[3]Packed9 size\");\n\n@assert(size_of<Packed16>() == 16, \"Packed16 size\");\n@assert(align_of<Packed16>() == 1, \"Packed16 align\");\n@assert(offset_of<Packed16>(b) == 1, \"Packed16.b\");\n@assert(offset_of<Packed16>(c) == 9, \"Packed16.c\");\n@assert(offset_of<Packed16>(d) == 11, \"Packed16.d\");\n@assert(offset_of<Packed16>(e) == 15, \"Packed16.e\");\n\n@assert(size_of<WireHdr>() == 12, \"WireHdr size\");\n@assert(align_of<WireHdr>() == 1, \"WireHdr align\");\n@assert(offset_of<WireHdr>(id) == 1, \"WireHdr.id\");\n@assert(offset_of<WireHdr>(len) == 9, \"WireHdr.len\");\n@assert(offset_of<WireHdr>(flags) == 11, \"WireHdr.flags\");\n\n@assert(size_of<CacheLine>() == 64, \"CacheLine size\");\n@assert(align_of<CacheLine>() == 64, \"CacheLine align\");\n@assert(size_of<[4]CacheLine>() == 256, \"[4]CacheLine size\");\n@assert(align_of<[4]CacheLine>() == 64, \"[4]CacheLine align\");\n\n@assert(size_of<DmaDesc>() == 128, \"DmaDesc size\");\n@assert(align_of<DmaDesc>() == 128, \"DmaDesc align\");\n\n@assert(offset_of<Wrapper>(line) == 64, \"Wrapper.line\");\n@assert(size_of<Wrapper>() == 128, \"Wrapper size\");\n@assert(align_of<Wrapper>() == 64, \"Wrapper align\");\n\n@assert(size_of<DropAligned>() == 64, \"DropAligned size\");\n@assert(align_of<DropAligned>() == 64, \"DropAligned align\");\n\nfn make_packed9(t: u8, v: u64) -> Packed9 {\n    return Packed9 { tag: t, val: v };\n}\n\nfn make_cl(x: u64) -> CacheLine {\n    return CacheLine { x: x };\n}\n\n\nfn main() -> u64 {\n    // 1. Packed9 stack, mutation, return by value, array, Vec, Box, &u8\n    mut p9 := make_packed9(7u8, 0x1122334455667788u64);\n    if p9.tag != 7u8 || p9.val != 0x1122334455667788u64 {\n        return 1;\n    }\n    p9.val = 0xdeadbeefcafebabeu64;\n    if p9.val != 0xdeadbeefcafebabeu64 {\n        return 2;\n    }\n    // align-1 field reference is allowed!\n    rt := &p9.tag;\n    if rt.* != 7u8 {\n        return 3;\n    }\n\n    arr9: [3]Packed9 = [\n        Packed9 { tag: 1u8, val: 100 },\n        Packed9 { tag: 2u8, val: 200 },\n        Packed9 { tag: 3u8, val: 300 },\n    ];\n    if arr9[0].val != 100 || arr9[1].val != 200 || arr9[2].val != 300 {\n        return 4;\n    }\n    a0 := unsafe { (&arr9[0]).ptr().addr() };\n    a1 := unsafe { (&arr9[1]).ptr().addr() };\n    if (a1 - a0) != 9 {\n        return 5;\n    }\n\n    mut vp9: Packed9[] = [];\n    vp9.push(Packed9 { tag: 9u8, val: 900 });\n    vp9.push(Packed9 { tag: 10u8, val: 1000 });\n    if vp9[0].val != 900 || vp9[1].val != 1000 {\n        return 6;\n    }\n\n    // 2. Packed16\n    mut p16 := Packed16 {\n        a: 1u8,\n        b: 0x0102030405060708u64,\n        c: 0x1234u16,\n        d: 0x89abcdefu32,\n        e: 99u8,\n    };\n    if p16.a != 1u8\n        || p16.b != 0x0102030405060708u64\n        || p16.c != 0x1234u16\n        || p16.d != 0x89abcdefu32\n        || p16.e != 99u8 {\n        return 7;\n    }\n    p16.b = 42;\n    p16.c = 77u16;\n    p16.d = 88u32;\n    if p16.b != 42 || p16.c != 77u16 || p16.d != 88u32 || p16.e != 99u8 {\n        return 8;\n    }\n\n    // 3. PackedOwned (unaligned string + Vec, drop cleanly)\n    {\n        mut po := PackedOwned { tag: 5u8, name: \"hello\", nums: u64[1, 2, 3] };\n        if po.tag != 5u8 || po.name != \"hello\" || po.nums.len() != 3 {\n            return 9;\n        }\n        po.name = \"world\";\n        if po.name != \"world\" {\n            return 10;\n        }\n    }\n\n    // 4. @packed @c struct\n    mut w := WireHdr { ver: 3u8, id: 0xfedcba9876543210u64, len: 512u16, flags: 1u8 };\n    if w.ver != 3u8 || w.id != 0xfedcba9876543210u64 || w.len != 512u16 || w.flags != 1u8 {\n        return 11;\n    }\n    w.id = 123456789;\n    w.flags = 0u8;\n    if w.id != 123456789 || w.flags != 0u8 {\n        return 12;\n    }\n\n    // 5. @align(64) runtime alignment: stack, return-by-value, array, Box, Vec, Wrapper, DropAligned\n    pad_byte: u8 = 1u8;\n    cl1 := CacheLine { x: 11 };\n    cl2 := make_cl(22);\n    if (unsafe { (&cl1).ptr().addr() } % 64) != 0 {\n        return 13;\n    }\n    if (unsafe { (&cl2).ptr().addr() } % 64) != 0 {\n        return 14;\n    }\n    if cl1.x != 11 || cl2.x != 22 || pad_byte != 1u8 {\n        return 15;\n    }\n\n    arr64: [4]CacheLine = [\n        CacheLine { x: 1 },\n        CacheLine { x: 2 },\n        CacheLine { x: 3 },\n        CacheLine { x: 4 }\n    ];\n    for i in 4 {\n        if (unsafe { (&arr64[i]).ptr().addr() } % 64) != 0 {\n            return 16;\n        }\n        if arr64[i].x != i + 1 {\n            return 17;\n        }\n    }\n\n    bx := ^CacheLine { x: 77 };\n    if (unsafe { (bx.as_ref()).ptr().addr() } % 64) != 0 {\n        return 18;\n    }\n    if bx.as_ref().x != 77 {\n        return 19;\n    }\n\n    mut vcl := CacheLine[]::with_capacity(4);\n    for i in 12 {\n        vcl.push(CacheLine { x: i * 10 });\n    }\n    vcl.insert(2, CacheLine { x: 999 });\n    for i in vcl.len() {\n        if (unsafe { (&vcl[i]).ptr().addr() } % 64) != 0 {\n            return 20;\n        }\n    }\n    if vcl[2].x != 999 || vcl[3].x != 20 {\n        return 21;\n    }\n    vcl2 := vcl.copy();\n    if (unsafe { (&vcl2[0]).ptr().addr() } % 64) != 0 || vcl2[2].x != 999 {\n        return 22;\n    }\n    popped := vcl.pop() ?? CacheLine { x: 0 };\n    if (unsafe { (&popped).ptr().addr() } % 64) != 0 || popped.x != 110 {\n        return 23;\n    }\n\n    // 6. @align(128) @c struct\n    dma := DmaDesc { addr: 0x1000, len: 256u32 };\n    if (unsafe { (&dma).ptr().addr() } % 128) != 0 {\n        return 24;\n    }\n    mut vdma: DmaDesc[] = [DmaDesc { addr: 1, len: 2u32 }, DmaDesc { addr: 3, len: 4u32 }];\n    if (unsafe { (&vdma[0]).ptr().addr() } % 128) != 0 || (unsafe { (&vdma[1]).ptr().addr() } % 128) != 0 {\n        return 25;\n    }\n\n    // 7. Wrapper & DropAligned\n    wr := Wrapper { tag: 9u8, line: CacheLine { x: 55 } };\n    if (unsafe { (&wr).ptr().addr() } % 64) != 0 || (unsafe { (&wr.line).ptr().addr() } % 64) != 0 || wr.line.x != 55 {\n        return 26;\n    }\n    da := DropAligned { v: 123 };\n    if (unsafe { (&da).ptr().addr() } % 64) != 0 || da.v != 123 {\n        return 27;\n    }\n\n    return 0;\n}\n",
+    "status": 0,
+    "stdout": ""
+  },
+  {
+    "name": "layout-packed-reject-ref",
+    "source": "@packed struct P { a: u8, b: u64 }\nfn main() { p := P { a: 1u8, b: 2 }; r := &p.b; _ = r; }\n",
+    "reject": true,
+    "diagnostic": "cannot take a reference to a field of a `@packed` struct"
+  },
+  {
+    "name": "layout-packed-reject-mutref",
+    "source": "@packed struct P { a: u8, b: u64 }\nfn main() { mut p := P { a: 1u8, b: 2 }; r := &mut p.b; _ = r; }\n",
+    "reject": true,
+    "diagnostic": "cannot take a reference to a field of a `@packed` struct"
+  },
+  {
+    "name": "layout-packed-reject-nested-ref",
+    "source": "struct Inner { x: u64 }\n@packed struct P { a: u8, inner: Inner }\nfn main() { p := P { a: 1u8, inner: Inner { x: 2 } }; r := &p.inner.x; _ = r; }\n",
+    "reject": true,
+    "diagnostic": "cannot take a reference to a field of a `@packed` struct"
+  },
+  {
+    "name": "layout-packed-reject-method-ref",
+    "source": "struct Inner { x: u64 }\nimpl Inner { fn get(&self) -> u64 { return self.x; } }\n@packed struct P { a: u8, inner: Inner }\nfn main() -> u64 { p := P { a: 1u8, inner: Inner { x: 2 } }; return p.inner.get(); }\n",
+    "reject": true,
+    "diagnostic": "cannot take a reference to a field of a `@packed` struct"
+  },
+  {
+    "name": "layout-packed-reject-with-align",
+    "source": "@packed @align(16) struct Bad { a: u8, b: u64 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a struct cannot have both `@packed` and `@align(...)`"
+  },
+  {
+    "name": "layout-packed-reject-aligned-field",
+    "source": "@align(16) struct A { x: u64 }\n@packed struct Bad { a: u8, b: A }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "cannot contain field `b` with explicit `@align(16)`"
+  },
+  {
+    "name": "layout-align-reject-non-pow2",
+    "source": "@align(3) struct Bad { x: u64 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "power of two"
+  },
+  {
+    "name": "layout-align-reject-zero",
+    "source": "@align(0) struct Bad { x: u64 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "power of two"
+  },
+  {
+    "name": "layout-packed-reject-drop",
+    "source": "@packed struct Bad { a: u8, b: u64 }\nimpl Drop for Bad { fn drop(&mut self) {} }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "a `@packed` struct cannot implement Drop"
+  },
+  {
+    "name": "layout-packed-reject-enum",
+    "source": "@packed enum E { A, B }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "`@packed` applies to a struct"
   }
 ]

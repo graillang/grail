@@ -156,11 +156,46 @@ if (existsSync(zlibHeader)) {
 }
 void fixtureShim;
 
+// ---- 2b. packed & aligned structs: __attribute__((packed/aligned)) and #pragma pack(1) ----
+{
+  const layoutOut = join(work, 'layout_attrs.grl');
+  const layoutRes = bindgen(['tests/bindgen/layout_attrs.h', '-o', layoutOut]);
+  ok(layoutRes.status === 0, `layout_attrs.h failed: ${layoutRes.stdout}${layoutRes.stderr}`);
+  const ltext = readFileSync(layoutOut, 'utf8');
+  ok(ltext.includes('pub @packed @c struct packed_pair'), 'bindgen must emit `@packed @c struct` for __attribute__((packed))');
+  ok(ltext.includes('pub const PACKED_PAIR_SIZE: u64 = 5;'), 'packed_pair size must be 5');
+  ok(ltext.includes('pub const PACKED_PAIR_OFFSET_VALUE: u64 = 1;'), 'packed_pair.value offset must be 1');
+  ok(ltext.includes('pub @packed @c struct pragma_pair'), 'bindgen must emit `@packed @c struct` for #pragma pack(push, 1)');
+  ok(ltext.includes('pub const PRAGMA_PAIR_SIZE: u64 = 9;'), 'pragma_pair size must be 9');
+  ok(ltext.includes('pub @align(64) @c struct cache_aligned'), 'bindgen must emit `@align(64) @c struct` for __attribute__((aligned(64)))');
+  ok(ltext.includes('pub const CACHE_ALIGNED_SIZE: u64 = 64;'), 'cache_aligned size must be 64');
+  ok(ltext.includes('pub const CACHE_ALIGNED_ALIGN: u64 = 64;'), 'cache_aligned align must be 64');
+  const layoutCheckPath = join(work, 'layout_check.grl');
+  writeFileSync(layoutCheckPath, `use layout_attrs;
+`
+    + `@assert(size_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_SIZE, "packed size");
+`
+    + `@assert(align_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_ALIGN, "packed align");
+`
+    + `@assert(offset_of<layout_attrs::packed_pair>(value) == layout_attrs::PACKED_PAIR_OFFSET_VALUE, "packed off");
+`
+    + `@assert(size_of<layout_attrs::pragma_pair>() == layout_attrs::PRAGMA_PAIR_SIZE, "pragma size");
+`
+    + `@assert(size_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_SIZE, "aligned size");
+`
+    + `@assert(align_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_ALIGN, "aligned align");
+`
+    + `fn main() -> u64 { return 0; }
+`);
+  const lp = compileProgram(compiler, [layoutCheckPath, layoutOut], work, { target: hostTarget, name: 'layout_check' });
+  const lr = execute(lp, [], hostTarget, { cwd: work });
+  ok(lr.status === 0, `layout_check exited ${lr.status}: ${lr.stderr}`);
+}
+
 // ---- 3. refusals: each construct is named, with its file:line ----
 const refusals = [
   ['bitfield.h', 'bit-field'],
-  ['packed.h', '__attribute__((packed/aligned))'],
-  ['pragmapack.h', '#pragma pack'],
+  ['pragmapack2.h', '#pragma pack(N) with N != 1'],
   ['longdouble.h', '`long double`'],
   ['anonunion.h', 'anonymous struct/union member'],
   ['unknowntype.h', 'no Grail C-ABI equivalent'],

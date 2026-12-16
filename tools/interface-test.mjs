@@ -771,6 +771,7 @@ pub fn twice(x: u64) -> u64 {
   point.var();
   point.var();
   point.var();
+  point.var(); // layout_mod (@packed / @align)
   const fields = point.var();
   assert.equal(fields, 2, 'Point has two fields');
   const nameStart = point.at + 1;

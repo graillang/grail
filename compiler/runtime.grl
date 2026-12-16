@@ -1496,6 +1496,11 @@ fn rt_free_shared_slow(p: u64) -> u64 {
     if st == 2 {
         return 0;
     }
+    if st == 3 {
+        base := raw_load(block);
+        raw_store(block.wrap_add(8), 0);
+        return rt_free_shared(base);
+    }
     // A block on any free list carries a link here (0 or an aligned address), so a second free of
     // it stops the program exactly as it does on the shared path.
     if st != 1 {
@@ -2053,6 +2058,12 @@ fn rt_free_slow(ptr: u64) -> u64 {
     // State 2 marks a static block (a string literal's view descriptor): never freed.
     if st == 2 {
         return 0;
+    }
+    // State 3 marks an over-aligned wrapper block whose word 0 holds the underlying rt_alloc pointer.
+    if st == 3 {
+        base := raw_load(block);
+        raw_store(block.wrap_add(8), 0);
+        return rt_free_unlocked(base);
     }
     if st != 1 {
         rt_abort();
@@ -12503,6 +12514,109 @@ fn rt_flat_box(src: u64, w: u64) -> u64 {
     box := rt_alloc((w + 7) & 18446744073709551608);
     rt_copy_bytes(box, src, w);
     return box;
+}
+// Over-aligned allocation (`@align(N)` with N > 16): allocates `n + align + 16`, aligns up past a
+// 16-byte wrapper header `[raw_base, 3]` that rt_free recognises and forwards to `rt_free(raw_base)`.
+fn rt_alloc_aligned(n: u64, align: u64) -> u64 {
+    if align < 17 {
+        return rt_alloc(n);
+    }
+    raw := rt_alloc(n.wrap_add(align).wrap_add(16));
+    mask := 18446744073709551615.wrap_sub(align.wrap_sub(1));
+    aligned := raw.wrap_add(16).wrap_add(align.wrap_sub(1)) & mask;
+    raw_store(aligned.wrap_sub(16), raw);
+    raw_store(aligned.wrap_sub(8), 3);
+    return aligned;
+}
+fn rt_flat_box_aligned(src: u64, w: u64, align: u64) -> u64 {
+    box := rt_alloc_aligned((w + 7) & 18446744073709551608, align);
+    rt_copy_bytes(box, src, w);
+    return box;
+}
+fn rt_grow_aligned(ptr: u64, used: u64, need: u64, align: u64) -> u64 {
+    fresh := rt_alloc_aligned(need, align);
+    if ptr != 0 {
+        rt_copy_bytes(fresh, ptr, used);
+        rt_free(ptr);
+    }
+    return fresh;
+}
+fn rt_pushwka(s: u64, src: u64, w: u64, align: u64) -> u64 {
+    n := raw_load(s.wrap_add(8));
+    cap := raw_load(s.wrap_add(16));
+    if n == cap {
+        mut want := cap * 2;
+        if want == 0 {
+            want = 8;
+        }
+        if (1099511627776 < want) + (1048576 < w) {
+            rt_abort();
+        }
+        ptr := rt_grow_aligned(raw_load(s), n.wrap_mul(w), want.wrap_mul(w), align);
+        raw_store(s, ptr);
+        raw_store(s.wrap_add(16), want);
+    }
+    dst := raw_load(s).wrap_add(n.wrap_mul(w));
+    rt_copy_bytes(dst, src, w);
+    raw_store(s.wrap_add(8), n.wrap_add(1));
+    return 0;
+}
+fn rt_pushwa(s: u64, src: u64, w: u64, align: u64) -> u64 {
+    rt_pushwka(s, src, w, align);
+    rt_free(src);
+    return 0;
+}
+fn rt_vec_copywa(src: u64, w: u64, align: u64) -> u64 {
+    dst := rt_new();
+    n := raw_load(src.wrap_add(8));
+    if n != 0 {
+        if (1099511627776 < n) + (1048576 < w) {
+            rt_abort();
+        }
+        bytes := n.wrap_mul(w);
+        ptr := rt_alloc_aligned(bytes, align);
+        rt_copy_bytes(ptr, raw_load(src), bytes);
+        raw_store(dst, ptr);
+        raw_store(dst.wrap_add(8), n);
+        raw_store(dst.wrap_add(16), n);
+    }
+    return dst;
+}
+fn rt_vec_insertwka(s: u64, index: u64, src: u64, w: u64, align: u64) -> u64 {
+    n := rt_len(s);
+    if n < index {
+        rt_abort();
+    }
+    rt_pushwka(s, src, w, align);
+    mut i := n;
+    while index < i {
+        rt_copy_bytes(rt_slotw(s, i, w), rt_slotw(s, i - 1, w), w);
+        i -= 1;
+    }
+    rt_copy_bytes(rt_slotw(s, index, w), src, w);
+    return 0;
+}
+fn rt_vec_insertwa(s: u64, index: u64, src: u64, w: u64, align: u64) -> u64 {
+    rt_vec_insertwka(s, index, src, w, align);
+    rt_free(src);
+    return 0;
+}
+fn rt_reserve_aligned(s: u64, additional: u64, stride: u64, align: u64) -> u64 {
+    n := raw_load(s + 8);
+    cap := raw_load(s + 16);
+    if additional <= cap - n {
+        return 1;
+    }
+    limit := 1152921504606846976 / stride;
+    if (limit < additional) || (limit - additional < n) {
+        rt_oom(18446744073709551615);
+    }
+    want := n + additional;
+    old := raw_load(s);
+    ptr := rt_grow_aligned(old, n.wrap_mul(stride), want.wrap_mul(stride), align);
+    raw_store(s, ptr);
+    raw_store(s + 16, want);
+    return 1;
 }
 // The address of element `i` of an array of `n` elements `w` bytes wide at `base`
 // (docs/design/fixed-arrays.md). `n` is the array's constant length: nothing is loaded to check it.

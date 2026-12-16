@@ -287,7 +287,9 @@ struct Rec {
     fields: Field[],
     size: u64,
     align: u64,
-    anonymous: u64
+    anonymous: u64,
+    packed: u64,
+    align_override: u64
 }
 struct Node {
     kind: u64,
@@ -353,7 +355,12 @@ struct Ctx {
     // of expanded forever
     expanding: u8[][],
     // set when a declaration mentions a type this importer does not model and must skip wholly
-    skip_decl: u64
+    skip_decl: u64,
+    pack_cur: u64,
+    pack_stack: u64[],
+    tok_pack: u64[],
+    attr_packed: u64,
+    attr_align: u64
 }
 struct Const {
     name: u8[],
@@ -414,7 +421,12 @@ fn bg_new_ctx() -> Ctx {
         fns: CFnDecl[],
         module: u8[],
         expanding: u8[][],
-        skip_decl: 0
+        skip_decl: 0,
+        pack_cur: 0,
+        pack_stack: u64[],
+        tok_pack: u64[],
+        attr_packed: 0,
+        attr_align: 0
     };
 }
 
@@ -493,6 +505,7 @@ fn bg_tok_push(c: &mut Ctx, dst: u64, tok: &RTok) {
             line: tok.line,
             file: tok.file
         });
+        c.tok_pack.push(c.pack_cur);
         return;
     }
     c.temps[dst - 1].push(RTok {
@@ -1020,13 +1033,62 @@ fn pp_directive(c: &mut Ctx, text: &[u8], from: u64, file: u64, line: u64, depth
         return;
     }
     if bg_eq(name, "pragma") {
-        // `#pragma pack` changes member alignment, which a Grail extern record cannot express.
         mut j := k;
         while (j < text.len()) && bg_space(text[j].u64()) {
             j += 1;
         }
-        if bg_starts(bg_lower(bg_slice(text, j, text.len())), "pack") {
-            bg_refuse(&mut c, file, line, "#pragma pack changes member alignment and a Grail @c struct cannot express a packed layout");
+        rest := bg_lower(bg_slice(text, j, text.len()));
+        if bg_starts(rest, "pack") {
+            mut p := 4;
+            while (p < rest.len()) && bg_space(rest[p].u64()) {
+                p += 1;
+            }
+            if (p >= rest.len()) || (rest[p] != 40) {
+                bg_refuse(&mut c, file, line, "#pragma pack without `(...)` cannot be expressed");
+                return;
+            }
+            p += 1;
+            mut end := p;
+            while (end < rest.len()) && (rest[end] != 41) {
+                end += 1;
+            }
+            // Trim whitespace inside `#pragma pack(...)`.
+            mut s := p;
+            while (s < end) && bg_space(rest[s].u64()) {
+                s += 1;
+            }
+            mut e := end;
+            while (e > s) && bg_space(rest[e - 1].u64()) {
+                e -= 1;
+            }
+            inner := bg_slice(rest, s, e);
+            if (inner.len() == 0) || bg_eq(inner, "0") {
+                c.pack_cur = 0;
+            } else if bg_eq(inner, "1") {
+                c.pack_cur = 1;
+            } else if bg_eq(inner, "push") {
+                c.pack_stack.push(c.pack_cur);
+            } else if bg_eq(inner, "pop") {
+                if c.pack_stack.len() != 0 {
+                    c.pack_cur = c.pack_stack.pop() ?? 0;
+                } else {
+                    c.pack_cur = 0;
+                }
+            } else if bg_starts(inner, "push") {
+                mut q := 4;
+                while (q < inner.len()) && (bg_space(inner[q].u64()) || (inner[q] == 44)) {
+                    q += 1;
+                }
+                arg := bg_slice(inner, q, inner.len());
+                if bg_eq(arg, "1") {
+                    c.pack_stack.push(c.pack_cur);
+                    c.pack_cur = 1;
+                } else {
+                    bg_refuse(&mut c, file, line, "#pragma pack(N) with N != 1 cannot be expressed as a Grail @packed @c struct");
+                }
+            } else {
+                bg_refuse(&mut c, file, line, "#pragma pack(N) with N != 1 cannot be expressed as a Grail @packed @c struct");
+            }
         }
         return;
     }
@@ -2456,13 +2518,43 @@ fn bg_skip_attrs(c: &mut Ctx) {
         }
         c.pos += 1;
         if has_body != 0 {
-            // These two exact attributes only constrain the C optimizer. Grail assumes
-            // neither purity nor divergence. Never skip an attribute list by its first word.
-            if bg_eq(text, "__attribute__") && p_is(&mut c, "(") && p_is_at(&mut c, c.pos + 1, "(")
-                && (p_is_at(&mut c, c.pos + 2, "__noreturn__") || p_is_at(&mut c, c.pos + 2, "__const__"))
-                && p_is_at(&mut c, c.pos + 3, ")") && p_is_at(&mut c, c.pos + 4, ")") {
-                c.pos += 5;
-                continue;
+            // Recognised C attributes: optimizer hints (`__noreturn__`, `__const__`) and struct
+            // layout attributes (`packed`, `aligned(N)` -> `@packed` / `@align(N)`).
+            if (bg_attr_word(text, "__attribute__") || bg_attr_word(text, "__attribute"))
+                && p_is(&mut c, "(") && p_is_at(&mut c, c.pos + 1, "(") {
+                if (p_is_at(&mut c, c.pos + 2, "__noreturn__") || p_is_at(&mut c, c.pos + 2, "__const__"))
+                    && p_is_at(&mut c, c.pos + 3, ")") && p_is_at(&mut c, c.pos + 4, ")") {
+                    c.pos += 5;
+                    continue;
+                }
+                if c.pos + 4 < c.toks.len() {
+                    w2 := c.toks[c.pos + 2].text.copy();
+                    if bg_attr_word(w2, "packed")
+                        && p_is_at(&mut c, c.pos + 3, ")") && p_is_at(&mut c, c.pos + 4, ")") {
+                        c.attr_packed = 1;
+                        c.pos += 5;
+                        continue;
+                    }
+                    if (c.pos + 7 < c.toks.len())
+                        && bg_attr_word(w2, "aligned")
+                        && p_is_at(&mut c, c.pos + 3, "(")
+                        && (c.toks[c.pos + 4].kind == 1)
+                        && p_is_at(&mut c, c.pos + 5, ")")
+                        && p_is_at(&mut c, c.pos + 6, ")") && p_is_at(&mut c, c.pos + 7, ")") {
+                    saved := c.pos;
+                    c.pos = saved + 4;
+                    c.bad = 0;
+                    av := ex_const(&mut c);
+                    if (c.bad == 0) && (av > 0) && (av <= 65536) && ((av.u64() & (av.u64() - 1)) == 0) {
+                        if c.attr_align < av.u64() {
+                            c.attr_align = av.u64();
+                        }
+                        c.pos = saved + 8;
+                        continue;
+                    }
+                    c.pos = saved;
+                    }
+                }
             }
             bg_put(&mut c.diag, "error[E6145]: unsupported C calling convention\n");
             bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), bg_cat("unmodelled C attribute or symbol directive: ", text));
@@ -2573,7 +2665,9 @@ fn bg_new_rec(c: &mut Ctx, tag: &[u8], unioned: u64) -> u64 {
         fields: Field[],
         size: 0,
         align: 1,
-        anonymous: 0
+        anonymous: 0,
+        packed: 0,
+        align_override: 0
     });
     return c.recs.len() - 1;
 }
@@ -2913,8 +3007,19 @@ fn bg_declspecs(c: &mut Ctx) -> u64 {
     return bg_t_with_const(&mut c, ty, nconst);
 }
 fn bg_record_spec(c: &mut Ctx, unioned: u64) -> u64 {
+    kw_pos := c.pos;
+    mut rec_packed := c.attr_packed;
+    mut rec_align := c.attr_align;
+    c.attr_packed = 0;
+    c.attr_align = 0;
+    if (kw_pos < c.tok_pack.len()) && (c.tok_pack[kw_pos] != 0) {
+        rec_packed = 1;
+    }
     c.pos += 1;
     bg_skip_attrs(&mut c);
+    if c.attr_packed != 0 { rec_packed = 1; c.attr_packed = 0; }
+    if c.attr_align > rec_align { rec_align = c.attr_align; }
+    c.attr_align = 0;
     mut tag := u8[];
     mut tagged := 0;
     mut is_ident := 0;
@@ -2933,6 +3038,9 @@ fn bg_record_spec(c: &mut Ctx, unioned: u64) -> u64 {
         c.pos += 1;
     }
     bg_skip_attrs(&mut c);
+    if c.attr_packed != 0 { rec_packed = 1; c.attr_packed = 0; }
+    if c.attr_align > rec_align { rec_align = c.attr_align; }
+    c.attr_align = 0;
     mut rec: u64 = 0;
     mut found := 0;
     if tag.len() != 0 {
@@ -2959,6 +3067,14 @@ fn bg_record_spec(c: &mut Ctx, unioned: u64) -> u64 {
         c.recs[rec].unioned = unioned;
         bg_members(&mut c, rec);
         bg_skip_attrs(&mut c);
+        if c.attr_packed != 0 { rec_packed = 1; c.attr_packed = 0; }
+        if c.attr_align > rec_align { rec_align = c.attr_align; }
+        c.attr_align = 0;
+        if (rec_packed != 0) && (rec_align != 0) {
+            bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "a struct cannot have both packed and aligned attributes in a Grail @c struct");
+        }
+        c.recs[rec].packed = rec_packed;
+        c.recs[rec].align_override = rec_align;
         bg_layout(&mut c, rec);
         c.recs[rec].complete = 1;
         if tag.len() != 0 {
@@ -3143,10 +3259,15 @@ fn bg_layout(c: &mut Ctx, rec: u64) {
     mut align: u64 = 1;
     mut size: u64 = 0;
     mut unioned := c.recs[rec].unioned;
+    packed := c.recs[rec].packed;
+    align_ov := c.recs[rec].align_override;
     for i in c.recs[rec].fields.len() {
         ty := c.recs[rec].fields[i].ty;
         count := c.recs[rec].fields[i].count;
-        a := bg_align_of(&mut c, ty);
+        mut a := bg_align_of(&mut c, ty);
+        if packed != 0 {
+            a = 1;
+        }
         if align < a {
             align = a;
         }
@@ -3162,6 +3283,9 @@ fn bg_layout(c: &mut Ctx, rec: u64) {
             offset = off + s;
             size = offset;
         }
+    }
+    if (packed == 0) && (align_ov != 0) && (align < align_ov) {
+        align = align_ov;
     }
     c.recs[rec].size = bg_align_up(size, align);
     c.recs[rec].align = align;
@@ -3471,7 +3595,15 @@ fn bg_emit_records(c: &mut Ctx) {
             bg_put(&mut c.out, elem);
             bg_put(&mut c.out, " }\n");
         } else {
-            bg_put(&mut c.out, "pub @c struct ");
+            if c.recs[r].packed != 0 {
+                bg_put(&mut c.out, "pub @packed @c struct ");
+            } else if c.recs[r].align_override != 0 {
+                bg_put(&mut c.out, "pub @align(");
+                bg_put(&mut c.out, bg_dec(c.recs[r].align_override));
+                bg_put(&mut c.out, ") @c struct ");
+            } else {
+                bg_put(&mut c.out, "pub @c struct ");
+            }
             bg_put(&mut c.out, name);
             bg_put(&mut c.out, " {");
             if c.recs[r].fields.len() == 0 {

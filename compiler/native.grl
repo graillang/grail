@@ -103,6 +103,10 @@ struct Decl {
     is_move: u64,
     // 1 for `@copy struct` / `@copy enum` / `@copy distinct`: explicit verified Copy contract.
     is_copy: u64,
+    // 1 for `@packed struct` / `@packed @c struct`: field alignment forced to 1 (no inter-field padding).
+    is_packed: u64,
+    // N for `@align(N) struct` / `@align(N) @c struct`: minimum power-of-two byte alignment (0 = natural).
+    align_override: u64,
     // `enum Mode: u8 { ... }`: the integer type a C-compatible typed enum is held as (a scalar
     // holding its discriminant), or NO_TYPE for every other declaration (grail-0.4.0-spec.md, 3).
     repr: u64,
@@ -767,6 +771,7 @@ struct C {
     // Slots holding the address of a narrow (non-8-byte or f32) C-layout record field, paired
     // with the field type: stores and compound loads through them use the field's width.
     caddr: u64[],
+    caddr_w: u64[],
     // Slots holding the address of a plain record stored inline in another (docs/design/
     // unboxed-values.md, stage 1b): the value is that interior address, which no one may own, so
     // a move or an owner of it first copies the words into a box of its own (materialise).
@@ -1676,6 +1681,8 @@ struct C {
     layout_c_pending: u64,
     move_pending: u64,
     copy_pending: u64,
+    packed_pending: u64,
+    align_pending: u64,
     // `@thread_affine` before a struct or enum: its values are bound to the thread that made them.
     affine_pending: u64,
     // `@non_exhaustive` before a public enum: clients outside its package need a `_` arm.
@@ -10364,6 +10371,8 @@ fn type_key_mode(c: &mut C, out: &mut u8[], ty: u64, closure_sym: u64) {
             iface_wv(&mut out, d.c_layout);
             iface_wv(&mut out, d.is_move);
             iface_wv(&mut out, d.is_copy);
+            iface_wv(&mut out, d.is_packed);
+            iface_wv(&mut out, d.align_override);
             iface_wv(&mut out, d.drop);
         }
     } else if (k == 15) || (k == 33) {
@@ -10405,6 +10414,10 @@ fn drop_impl_registered(c: &mut C, ty: u64) {
         if c.decls[d].is_copy != 0 {
             diag_help(&mut c, "remove `@copy` or remove `impl Drop`");
             fail(&mut c, "a `@copy` type cannot implement Drop");
+        }
+        if c.decls[d].is_packed != 0 {
+            diag_help(&mut c, "remove `@packed` or wrap the packed data in a struct that implements Drop");
+            fail(&mut c, "a `@packed` struct cannot implement Drop");
         }
         params := c.decls[d].types;
         args := type_args(&mut c, ty);
@@ -21463,6 +21476,8 @@ fn tuple_decl(c: &mut C, count: u64) -> u64 {
                 drop: 0,
                 is_move: 0,
                 is_copy: 0,
+                is_packed: 0,
+                align_override: 0,
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
@@ -22567,6 +22582,8 @@ fn make_option_type(c: &mut C, inner: u64) -> u64 {
             drop: 0,
             is_move: 0,
             is_copy: 0,
+            is_packed: 0,
+            align_override: 0,
             repr: NO_TYPE,
             discs: u64[],
             dense: 0,
@@ -22654,6 +22671,8 @@ fn make_inferred_result(c: &mut C, ok_ty: u64) -> u64 {
             drop: 0,
             is_move: 0,
             is_copy: 0,
+            is_packed: 0,
+            align_override: 0,
             repr: NO_TYPE,
             discs: u64[],
             dense: 0,
@@ -23178,6 +23197,8 @@ fn make_union(c: &mut C, args: u64[], success: u64, module: u8[], prefix: &[u8])
                     drop: 0,
                     is_move: 0,
                     is_copy: 0,
+                    is_packed: 0,
+                    align_override: 0,
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
@@ -24369,6 +24390,8 @@ fn distinct_declaration(c: &mut C, pass: u64) {
                     drop: 0,
                     is_move: is_move,
                     is_copy: is_copy,
+                    is_packed: 0,
+                    align_override: 0,
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
@@ -24566,6 +24589,8 @@ fn handle_declaration(c: &mut C, pass: u64) {
                 drop: 0,
                 is_move: 0,
                 is_copy: 0,
+                is_packed: 0,
+                align_override: 0,
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
@@ -24737,6 +24762,18 @@ fn decl(c: &mut C, pass: u64) {
     derive_bits := c.derive_pending.replace(0);
     mut is_move := c.move_pending.replace(0);
     is_copy := c.copy_pending.replace(0);
+    is_packed := c.packed_pending.replace(0);
+    align_override := c.align_pending.replace(0);
+    if (is_packed != 0) && ((is_enum != 0) || (is_error != 0)) {
+        fail(&mut c, "`@packed` applies to a struct");
+    }
+    if (align_override != 0) && ((is_enum != 0) || (is_error != 0)) {
+        fail(&mut c, "`@align(...)` applies to a struct");
+    }
+    if (is_packed != 0) && (align_override != 0) {
+        diag_help(&mut c, "wrap the `@packed` struct inside an `@align(...)` struct instead");
+        fail(&mut c, "a struct cannot have both `@packed` and `@align(...)`");
+    }
     if (is_move != 0) && (is_error != 0) {
         fail(&mut c, "`@move` applies to a struct or an enum");
     }
@@ -24791,6 +24828,13 @@ fn decl(c: &mut C, pass: u64) {
                     copy_attr_check(&mut c, found2 - 1);
                 }
             }
+            if is_packed != 0 {
+                here3 := module_copy(&mut c);
+                found3 := find_decl(&mut c, here3, name);
+                if found3 != 0 {
+                    packed_attr_check(&mut c, found3 - 1);
+                }
+            }
         }
         if pass == 1 {
             m := module_copy(&mut c);
@@ -24828,6 +24872,8 @@ fn decl(c: &mut C, pass: u64) {
                         drop: 0,
                         is_move: is_move,
                         is_copy: is_copy,
+                        is_packed: is_packed,
+                        align_override: align_override,
                         repr: repr,
                         discs: u64[],
                         dense: 0,
@@ -25009,6 +25055,8 @@ fn decl(c: &mut C, pass: u64) {
             drop: 0,
             is_move: is_move,
             is_copy: is_copy,
+            is_packed: is_packed,
+            align_override: align_override,
             repr: repr,
             discs: discs,
             dense: dense,
@@ -25807,7 +25855,7 @@ fn ffi_emit_call(
             rsize = ffi_record_size(&mut c, rd);
             nwords := ffi_record_words(&mut c, rd);
             // The result's bytes land in frame words of this call site (aggregate fact).
-            rslot = frame_alloc(&mut c, nwords);
+            rslot = frame_alloc_as_aligned(&mut c, nwords, ffi_record_align(&mut c, rd), 0);
             rmode = 1;
             rdecl = rd;
             if ffi_record_has_float_deep(&mut c, rd) {
@@ -26497,6 +26545,9 @@ fn ffi_field_size(c: &mut C, ty0: u64) -> u64 {
     return 0;
 }
 fn ffi_record_align(c: &mut C, d: u64) -> u64 {
+    if c.decls[d].is_packed != 0 {
+        return 1;
+    }
     count := c.decls[d].count;
     mut a := 1;
     mut i := 0;
@@ -26508,15 +26559,23 @@ fn ffi_record_align(c: &mut C, d: u64) -> u64 {
         }
         i = i + 1;
     }
+    ov := c.decls[d].align_override;
+    if (ov != 0) && (a < ov) {
+        a = ov;
+    }
     return a;
 }
 fn ffi_record_size(c: &mut C, d: u64) -> u64 {
+    packed := c.decls[d].is_packed != 0;
     count := c.decls[d].count;
     mut off := 0;
     mut i := 0;
     while i < count {
         ty := field_ty(&mut c, d, i);
-        al := ffi_field_align(&mut c, ty);
+        mut al := 1;
+        if !packed {
+            al = ffi_field_align(&mut c, ty);
+        }
         off = ffi_align_up(off, al) + ffi_field_size(&mut c, ty);
         i = i + 1;
     }
@@ -26527,13 +26586,20 @@ fn ffi_record_words(c: &mut C, d: u64) -> u64 {
     return ffi_align_up(ffi_record_size(&mut c, d), 8) / 8;
 }
 fn ffi_offset(c: &mut C, d: u64, k: u64) -> u64 {
+    packed := c.decls[d].is_packed != 0;
     mut off := 0;
     mut i := 0;
     while i < k {
         ty := field_ty(&mut c, d, i);
-        al := ffi_field_align(&mut c, ty);
+        mut al := 1;
+        if !packed {
+            al = ffi_field_align(&mut c, ty);
+        }
         off = ffi_align_up(off, al) + ffi_field_size(&mut c, ty);
         i = i + 1;
+    }
+    if packed {
+        return off;
     }
     ty := field_ty(&mut c, d, k);
     return ffi_align_up(off, ffi_field_align(&mut c, ty));
@@ -26550,12 +26616,25 @@ fn ffi_record(c: &mut C, pass: u64) {
     declared := position_text(&mut c, at_name);
     c.parsing_input = 0;
     c.output_region = 0;
+    is_packed := c.packed_pending.replace(0);
+    align_override := c.align_pending.replace(0);
+    if (is_packed != 0) && (align_override != 0) {
+        diag_help(&mut c, "wrap the `@packed` struct inside an `@align(...)` struct instead");
+        fail(&mut c, "a struct cannot have both `@packed` and `@align(...)`");
+    }
     dep := c.dep_pending.replace(0);
     dep_note := c.dep_pending_note.replace(u8[]);
     if dep != 0 {
         c.in_deprecated = 1;
     }
     if pass != 2 {
+        if (pass == 3) && (is_packed != 0) {
+            m3 := module_copy(&mut c);
+            f3 := find_decl(&mut c, m3, name);
+            if f3 != 0 {
+                packed_attr_check(&mut c, f3 - 1);
+            }
+        }
         if pass == 1 {
             m := module_copy(&mut c);
             if dep != 0 {
@@ -26580,6 +26659,8 @@ fn ffi_record(c: &mut C, pass: u64) {
                         drop: 0,
                         is_move: 0,
                         is_copy: 0,
+                        is_packed: is_packed,
+                        align_override: align_override,
                         repr: NO_TYPE,
                         discs: u64[],
                         dense: 0,
@@ -26657,6 +26738,8 @@ fn ffi_record(c: &mut C, pass: u64) {
             drop: 0,
             is_move: 0,
             is_copy: 0,
+            is_packed: is_packed,
+            align_override: align_override,
             repr: NO_TYPE,
             discs: u64[],
             dense: 0,
@@ -27673,6 +27756,8 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
                         drop: 0,
                         is_move: 0,
                         is_copy: 0,
+                        is_packed: 0,
+                        align_override: 0,
                         repr: NO_TYPE,
                         discs: u64[],
                         dense: 0,
@@ -28773,6 +28858,8 @@ fn par_clone_decls(src: &Decl[]) -> Decl[] {
                 drop: d.drop,
                 is_move: d.is_move,
                 is_copy: d.is_copy,
+                is_packed: d.is_packed,
+                align_override: d.align_override,
                 repr: d.repr,
                 discs: copy_numbers(&d.discs),
                 dense: d.dense,
@@ -28988,6 +29075,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         ffi_block_now: s.ffi_block_now,
         ffi_nonblocking: vec_borrow(&s.ffi_nonblocking),
         caddr: u64[],
+        caddr_w: u64[],
         interior: u64[],
         result_dest: s.result_dest,
         temps: u64[],
@@ -29551,6 +29639,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         layout_c_pending: s.layout_c_pending,
         move_pending: s.move_pending,
         copy_pending: s.copy_pending,
+        packed_pending: s.packed_pending,
+        align_pending: s.align_pending,
         affine_pending: s.affine_pending,
         open_pending: s.open_pending,
         deny_warnings: s.deny_warnings,
@@ -31576,6 +31666,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         }
     }
     c.caddr = u64[];
+    c.caddr_w = u64[];
     c.interior = u64[];
     c.boxed = u64[];
     c.temps = u64[];
@@ -39356,10 +39447,38 @@ fn dr_name(bit: u64) -> string {
 // (grail-0.4.0-spec.md, 1.5). 1 when one was consumed.
 fn layout_attr_form(c: &mut C) -> u64 {
     next := c.pos + 1;
-    if (kind_at(&mut c, next) != 1) || (kind_at(&mut c, next + 1) == 40) {
+    if kind_at(&mut c, next) != 1 {
         return 0;
     }
     word := tok_text(&mut c, next);
+    if same(word, "align") {
+        if c.align_pending != 0 {
+            fail(&mut c, "`@align(...)` is written once");
+        }
+        advance(&mut c);
+        advance(&mut c);
+        if !eat(&mut c, "(") {
+            fail(&mut c, "`@align` requires a power-of-two byte alignment: `@align(64)`");
+        }
+        at_arg := c.pos;
+        if kind(&mut c) != 2 {
+            fail_at(&mut c, at_arg, "`@align(...)` requires a positive power-of-two integer literal");
+        }
+        n := literal_value(&mut c, tok_text(&mut c, c.pos));
+        advance(&mut c);
+        expect(&mut c, ")");
+        if (n == 0) || ((n & (n - 1)) != 0) || (65536 < n) {
+            fail_at(&mut c, at_arg, "`@align(...)` alignment must be a power of two between 1 and 65536");
+        }
+        c.align_pending = n;
+        return 1;
+    }
+    if kind_at(&mut c, next + 1) == 40 {
+        if same(word, "packed") {
+            fail(&mut c, "`@packed` takes no arguments");
+        }
+        return 0;
+    }
     if same(word, "c") {
         if c.layout_c_pending != 0 {
             fail(&mut c, "`@c` is written once");
@@ -39375,6 +39494,11 @@ fn layout_attr_form(c: &mut C) -> u64 {
             fail(&mut c, "`@copy` is written once");
         }
         c.copy_pending = 1;
+    } else if same(word, "packed") {
+        if c.packed_pending != 0 {
+            fail(&mut c, "`@packed` is written once");
+        }
+        c.packed_pending = 1;
     } else if same(word, "non_exhaustive") {
         if c.open_pending != 0 {
             fail(&mut c, "`@non_exhaustive` is written once");
@@ -40473,6 +40597,55 @@ fn copy_field_eligible(c: &mut C, ty: u64, depth: u64) -> bool {
     }
     return false;
 }
+fn has_overalign_type(c: &mut C, ty0: u64, depth: u64) -> u64 {
+    if (depth > 32) || (ty0 == 0) || (ty0 == NO_TYPE) || !is_type_id(ty0) {
+        return 0;
+    }
+    t := base_type(&mut c, ty0);
+    k := ty_kind(&mut c, t);
+    if k == 32 {
+        return has_overalign_type(&mut c, ty_arg(&mut c, t), depth + 1);
+    }
+    if k == 39 {
+        return has_overalign_type(&mut c, ty_arg(&mut c, t), depth + 1);
+    }
+    if k == 8 {
+        dd := ty_arg(&mut c, t);
+        if c.decls[dd].align_override > 1 {
+            return c.decls[dd].align_override;
+        }
+        if c.decls[dd].is_enum == 0 {
+            first := c.decls[dd].first;
+            count := c.decls[dd].count;
+            for i in count {
+                ft := c.fields[first + i].ty;
+                ov := has_overalign_type(&mut c, ft, depth + 1);
+                if ov > 1 {
+                    return ov;
+                }
+            }
+        }
+    }
+    return 0;
+}
+fn packed_attr_check(c: &mut C, d: u64) {
+    first := c.decls[d].first;
+    count := c.decls[d].count;
+    for i in count {
+        ft := c.fields[first + i].ty;
+        ov := has_overalign_type(&mut c, ft, 0);
+        if ov > 1 {
+            mut msg := copy_bytes("a `@packed` struct cannot contain field `");
+            push_bytes(&mut msg, c.fields[first + i].name);
+            push_bytes(&mut msg, "` with explicit `@align(");
+            decimal(&mut msg, ov);
+            push_bytes(&mut msg, ")`");
+            diag_help(&mut c, "remove `@packed` or store an unaligned/byte representation instead");
+            fail(&mut c, msg);
+        }
+    }
+    return;
+}
 fn copy_attr_check(c: &mut C, d: u64) {
     name := c.decls[d].name.copy();
     if c.decls[d].drop != 0 {
@@ -41250,7 +41423,7 @@ fn fx_root(c: &mut C, k: u64, sym: &[u8]) {
     for i in sym.len() - at {
         name.push(sym[at + i]);
     }
-    if same(name, "rt_alloc") || same(name, "rt_alloc_unlocked") || same(name, "rt_alloc_unzeroed") || same(name, "rt_alloc_shared_from") || same(name, "rt_grow") || same(name, "rt_grow_raw") {
+    if same(name, "rt_alloc") || same(name, "rt_alloc_unlocked") || same(name, "rt_alloc_unzeroed") || same(name, "rt_alloc_shared_from") || same(name, "rt_grow") || same(name, "rt_grow_raw") || same(name, "rt_alloc_aligned") || same(name, "rt_flat_box_aligned") || same(name, "rt_grow_aligned") || same(name, "rt_pushwka") || same(name, "rt_pushwa") || same(name, "rt_vec_copywa") || same(name, "rt_vec_insertwka") || same(name, "rt_vec_insertwa") || same(name, "rt_reserve_aligned") {
         c.fx_own_alloc[k] = 1;
     }
     if same(name, "rt_abort") || same(name, "rt_fail") || same(name, "rt_trap") || same(name, "rt_refine") || same(name, "rt_error") {
@@ -42010,7 +42183,7 @@ fn fx_det_runtime(s: &[u8]) -> bool {
         || same(s, "rt_new") || same(s, "rt_drop_seq")
         || same(s, "rt_pop") || same(s, "rt_pop4") || same(s, "rt_popb")
         || same(s, "rt_pop_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
-        || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copy4")
+        || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
         || same(s, "rt_slice") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_aslice_into")
         || same(s, "rt_fill") || same(s, "rt_fill4") || same(s, "rt_fillb") || same(s, "rt_fillw")
         || same(s, "rt_slotu") || same(s, "rt_slot4u") || same(s, "rt_slotw") || same(s, "rt_atbu") || same(s, "rt_at4u")
@@ -43901,6 +44074,12 @@ fn toplevel_item(c: &mut C, pass: u64) {
         if c.copy_pending != 0 {
             fail(&mut c, "`@copy` applies to a struct, an enum or a distinct type");
         }
+        if c.packed_pending != 0 {
+            fail(&mut c, "`@packed` applies to a struct");
+        }
+        if c.align_pending != 0 {
+            fail(&mut c, "`@align(...)` applies to a struct");
+        }
         if c.affine_pending != 0 {
             fail(&mut c, "`@thread_affine` applies to a struct or an enum");
         }
@@ -44190,11 +44369,11 @@ fn value_bytes(c: &mut C, ty0: u64) -> u64 {
     at := field_layout(&mut c, ty);
     n := c.layout_offsets[at].len();
     align := c.layout_offsets[at][n - 1];
-    mut bytes := round_up(c.layout_offsets[at][n - 2] / 2, align);
+    mut raw := c.layout_offsets[at][n - 2] / 2;
     if live_word(&mut c, ty) {
-        bytes = round_up(bytes, 8) + 8;
+        raw = round_up(raw, 8) + 8;
     }
-    return bytes;
+    return round_up(raw, align);
 }
 // The offsets table of a record that holds plain records inline, worked out once per type.
 fn uninit_storage(c: &mut C, alias: u64) -> bool {
@@ -44219,16 +44398,21 @@ fn field_layout(c: &mut C, alias: u64) -> u64 {
     }
     // Entries: each field's byte offset * 2 + 1 when it is held inline, then the end of the last
     // field * 2, then the record's alignment.
+    packed := c.decls[d].is_packed != 0;
+    align_ov := c.decls[d].align_override;
     mut table := u64[];
     mut at := 0;
     mut align := 1;
     for i in count {
         ft := field_type(&mut c, ty, i);
-        a := member_align(&mut c, ft);
-        if align < a {
-            align = a;
+        mut a := 1;
+        if !packed {
+            a = member_align(&mut c, ft);
+            if align < a {
+                align = a;
+            }
+            at = round_up(at, a);
         }
-        at = round_up(at, a);
         if framable(&mut c, ft) {
             table.push(at * 2 + 1);
         } else {
@@ -44245,10 +44429,17 @@ fn field_layout(c: &mut C, alias: u64) -> u64 {
             if at < stride {
                 at = round_up(stride, 8);
             }
+            al := member_align(&mut c, args[0]);
+            if align < al {
+                align = al;
+            }
         }
     }
     if live_word(&mut c, ty) && (align < 8) {
         align = 8;
+    }
+    if (!packed) && (align_ov != 0) && (align < align_ov) {
+        align = align_ov;
     }
     table.push(at * 2);
     table.push(align);
@@ -45018,12 +45209,46 @@ fn frame_alloc(c: &mut C, words: u64) -> u64 {
 // its constructor, a copy, a view's pair, a call's result): the frame's zeroing is not needed for
 // them, and the LLVM lifter skips it (the aggregate fact's `what` 1). Zeroing the words of every
 // such temporary at every entry was most of a recursive parser's per-call cost.
+fn type_align(c: &mut C, ty: u64) -> u64 {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) || !concrete_type(&mut c, ty) {
+        return 8;
+    }
+    return member_align(&mut c, base_type(&mut c, ty));
+}
+fn frame_alloc_as_aligned(c: &mut C, words: u64, align: u64, written: u64) -> u64 {
+    if align <= 8 {
+        return frame_alloc_as(&mut c, words, written);
+    }
+    // Over-aligned frame object (`@align(N)` with N > 8): reserve `align` extra padding bytes inside
+    // one aggregate so aligning up stays strictly within the object on every target and under LLVM.
+    total := words + (align / 8);
+    mut first := 0;
+    for j in total {
+        first = fresh(&mut c);
+    }
+    if c.facts_fn.len() != 0 {
+        llvm::fact_aggregate(&mut c.facts, copy_bytes(c.facts_fn), first, total, written);
+    }
+    if c.array_big < total * 8 {
+        c.array_big = total * 8;
+        c.array_big_at = c.pos;
+    }
+    mask := imm(&mut c, 18446744073709551615 - (align - 1));
+    o(&mut c, "leaq ");
+    stack_slot(&mut c, first);
+    o(&mut c, ",%rax\naddq $");
+    on(&mut c, align - 1);
+    o(&mut c, ",%rax\n");
+    get(&mut c, mask, "%rcx");
+    o(&mut c, "andq %rcx,%rax\n");
+    return save(&mut c);
+}
 fn frame_alloc_fresh(c: &mut C, words: u64, ty: u64) -> u64 {
     // An owning value made here is written whole before anything reads it too: its constructor (or
     // copy, or the call that returns it) fills it at once, and its drop runs only under the drop
     // flag set after that. An inline enum writes only its variant's payload, and its drop reads only
     // that payload. So its words need no zeroing either (json's `Value |? Error`, every node).
-    return frame_alloc_as(&mut c, words, 1);
+    return frame_alloc_as_aligned(&mut c, words, type_align(&mut c, ty), 1);
 }
 fn frame_alloc_as(c: &mut C, words: u64, written: u64) -> u64 {
     mut first := 0;
@@ -45049,6 +45274,24 @@ fn take_temp(c: &mut C, slot: u64) -> bool {
 }
 // The words of a framed result just returned in rax (and rdx), stored into fresh frame words.
 fn frame_from_registers(c: &mut C, words: u64, ty: u64) -> u64 {
+    align := type_align(&mut c, ty);
+    if align > 8 {
+        r0 := save(&mut c);
+        mut r1 := 0;
+        if words == 2 {
+            o(&mut c, "movq %rdx,%rax\n");
+            r1 = save(&mut c);
+        }
+        dst := frame_alloc_as_aligned(&mut c, words, align, 1);
+        get(&mut c, dst, "%rcx");
+        get(&mut c, r0, "%rax");
+        o(&mut c, "movq %rax,(%rcx)\n");
+        if words == 2 {
+            get(&mut c, r1, "%rax");
+            o(&mut c, "movq %rax,8(%rcx)\n");
+        }
+        return dst;
+    }
     mut first := 0;
     for j in words {
         first = fresh(&mut c);
@@ -45081,14 +45324,16 @@ fn return_value(c: &mut C, slot: u64, ty: u64) {
 // Returns the framed record at `slot`: up to two words in rax:rdx (the second live at the `ret`, a
 // fact like a returned DynPair's), a larger one as a box until it has a destination pointer.
 fn frame_result(c: &mut C, slot: u64, ty: u64) {
-    words := record_words(&mut c, base_type(&mut c, ty));
+    bty := base_type(&mut c, ty);
+    words := record_words(&mut c, bty);
+    exact := record_bytes(&mut c, bty);
     if words > 2 {
         if c.result_dest == 0 {
             fail(&mut c, "internal: a result of more than two words without a destination");
         }
         // Into the caller's words, whose address is also the returned value.
-        if 8 < words {
-            invoke(&mut c, "rt_copy_bytes", three(c.result_dest - 1, slot, imm(&mut c, words * 8)));
+        if (8 < words) || ((exact % 8) != 0) {
+            invoke(&mut c, "rt_copy_bytes", three(c.result_dest - 1, slot, imm(&mut c, exact)));
             get(&mut c, c.result_dest - 1, "%rax");
             return;
         }
@@ -45118,13 +45363,20 @@ fn frame_result(c: &mut C, slot: u64, ty: u64) {
         o(&mut c, line);
         return;
     }
+    mut src_slot := slot;
+    if (exact % 8) != 0 {
+        // Exact copy into zeroed whole words so returning a sub-word/packed inline value never over-reads.
+        tmp := frame_alloc(&mut c, words);
+        invoke(&mut c, "rt_copy_bytes", three(tmp, slot, imm(&mut c, exact)));
+        src_slot = tmp;
+    }
     if words == 2 {
         dyn_result(&mut c);
-        get(&mut c, slot, "%rcx");
+        get(&mut c, src_slot, "%rcx");
         o(&mut c, "movq 8(%rcx),%rdx\nmovq (%rcx),%rax\n");
         return;
     }
-    get(&mut c, slot, "%rcx");
+    get(&mut c, src_slot, "%rcx");
     o(&mut c, "movq (%rcx),%rax\n");
     return;
 }
@@ -45136,10 +45388,12 @@ fn frame_copy(c: &mut C, src: u64, ty: u64) -> u64 {
     if is_array(&mut c, ty) {
         return array_fresh_copy(&mut c, src, ty);
     }
-    words := record_words(&mut c, base_type(&mut c, ty));
+    bty := base_type(&mut c, ty);
+    words := record_words(&mut c, bty);
+    exact := record_bytes(&mut c, bty);
     dst := frame_alloc_fresh(&mut c, words, ty);
-    if 8 < words {
-        invoke(&mut c, "rt_copy_bytes", three(dst, src, imm(&mut c, words * 8)));
+    if (8 < words) || ((exact % 8) != 0) {
+        invoke(&mut c, "rt_copy_bytes", three(dst, src, imm(&mut c, exact)));
         return dst;
     }
     get(&mut c, src, "%rcx");
@@ -45164,7 +45418,12 @@ fn frame_copy(c: &mut C, src: u64, ty: u64) -> u64 {
 // A box holding a copy of the framed record at `src`: what a holder that outlives the statement
 // stores (an enum payload, a closure capture, a Mutex payload, a dyn cell, a returned value).
 fn frame_box(c: &mut C, src: u64, ty: u64) -> u64 {
-    bytes := imm(&mut c, value_bytes(&mut c, base_type(&mut c, ty)));
+    bty := base_type(&mut c, ty);
+    bytes := imm(&mut c, value_bytes(&mut c, bty));
+    align := type_align(&mut c, bty);
+    if align > 16 {
+        return invoke(&mut c, "rt_flat_box_aligned", three(src, bytes, imm(&mut c, align)));
+    }
     return invoke(&mut c, "rt_flat_box", two(src, bytes));
 }
 // Rewrites `slot`, which holds a framed record's box, to hold a frame copy, and frees the box.
@@ -45273,7 +45532,13 @@ fn materialise(c: &mut C, slot: u64, ty: u64) {
         return;
     }
     bytes := imm(&mut c, size);
-    box := invoke(&mut c, "rt_flat_box", two(slot, bytes));
+    align := type_align(&mut c, ty);
+    mut box := 0;
+    if align > 16 {
+        box = invoke(&mut c, "rt_flat_box_aligned", three(slot, bytes, imm(&mut c, align)));
+    } else {
+        box = invoke(&mut c, "rt_flat_box", two(slot, bytes));
+    }
     get(&mut c, box, "%rax");
     o(&mut c, "movq %rax,");
     stack_slot(&mut c, slot);
@@ -45360,8 +45625,8 @@ fn field_store(c: &mut C, base: u64, ty: u64, k: u64, value: u64) {
     off := field_offset(&mut c, ty, k);
     ft := field_type(&mut c, ty, k);
     width := narrow_width(&mut c, base_type(&mut c, ft));
-    if framable(&mut c, ty) && (width < 8) {
-        // A narrow field is written at its width (stage 7).
+    if framable(&mut c, ty) && ((width < 8) || ((off % 8) != 0)) {
+        // A narrow or unaligned (`@packed`) field is written at its exact byte offset and width.
         get(&mut c, base, "%rax");
         o(&mut c, "leaq ");
         on(&mut c, off);
@@ -45393,17 +45658,16 @@ fn field_load(c: &mut C, base: u64, ty: u64, k: u64, address: u64) -> u64 {
     off := field_offset(&mut c, ty, k);
     ft := field_type(&mut c, ty, k);
     width := narrow_width(&mut c, base_type(&mut c, ft));
-    if framable(&mut c, ty) && (width < 8) {
-        // A narrow field is read at its width; its address is an exact narrow address, which
-        // references read and write as C record fields' are (c.caddr).
+    if framable(&mut c, ty) && ((width < 8) || ((off % 8) != 0)) {
+        // A narrow or unaligned (`@packed`) field is read at its exact byte offset and width; its
+        // address is recorded in `c.caddr` with its exact width for assignment places.
         get(&mut c, base, "%rax");
         o(&mut c, "leaq ");
         on(&mut c, off);
         o(&mut c, "(%rax),%rax\n");
         addr := save(&mut c);
         if address != 0 {
-            c.caddr.push(addr);
-            c.caddr.push(base_type(&mut c, ft));
+            caddr_push(&mut c, addr, base_type(&mut c, ft), width);
             return addr;
         }
         mut signed := 0;
@@ -45495,13 +45759,12 @@ fn cfield_load(c: &mut C, base: u64, d: u64, k: u64, address: u64) -> u64 {
         on(&mut c, off);
         o(&mut c, "(%rax),%rax\n");
         at := save(&mut c);
-        if size != 8 || is_f32(&mut c, ty) {
-            c.caddr.push(at);
-            c.caddr.push(ty);
+        if size != 8 || is_f32(&mut c, ty) || ((off % 8) != 0) {
+            caddr_push(&mut c, at, ty, size);
         }
         return at;
     }
-    if size == 8 {
+    if (size == 8) && ((off % 8) == 0) {
         o(&mut c, "movq ");
         on(&mut c, off);
         o(&mut c, "(%rax),%rax\n");
@@ -45606,7 +45869,7 @@ fn cfield_store(c: &mut C, base: u64, d: u64, k: u64, value: u64) {
         caddr_store(&mut c, at, ty, value);
         return;
     }
-    if size == 8 {
+    if (size == 8) && ((off % 8) == 0) {
         get(&mut c, base, "%rcx");
         get(&mut c, value, "%rax");
         o(&mut c, "movq %rax,");
@@ -45637,11 +45900,28 @@ fn cfield_store(c: &mut C, base: u64, d: u64, k: u64, value: u64) {
 fn c_record_copy(c: &mut C, src: u64, ty: u64) -> u64 {
     d := ty_arg(&mut c, ty);
     words := ffi_record_words(&mut c, d);
-    fresh := frame_alloc(&mut c, words);
+    fresh := frame_alloc_as_aligned(&mut c, words, ffi_record_align(&mut c, d), 0);
     size := ffi_record_size(&mut c, d);
     bytes := imm(&mut c, size);
     invoke(&mut c, "rt_copy_bytes", three(fresh, src, bytes));
     return fresh;
+}
+fn caddr_push(c: &mut C, slot: u64, ty: u64, width: u64) {
+    c.caddr.push(slot);
+    c.caddr.push(ty);
+    c.caddr_w.push(slot);
+    c.caddr_w.push(width);
+    return;
+}
+fn caddr_width(c: &mut C, slot: u64) -> u64 {
+    mut i := c.caddr_w.len();
+    while 1 < i {
+        i = i - 2;
+        if c.caddr_w[i] == slot {
+            return c.caddr_w[i + 1];
+        }
+    }
+    return 0;
 }
 // The C field type behind an address slot made by cfield_load, or 0 for an ordinary word.
 fn caddr_ty(c: &mut C, slot: u64) -> u64 {
@@ -45682,7 +45962,15 @@ fn caddr_load(c: &mut C, slot: u64, ty0: u64) -> u64 {
     if ty_kind(&mut c, ty) == 18 {
         signed = ty_mode(&mut c, ty);
     }
-    size := ffi_field_size(&mut c, ty);
+    mut size := caddr_width(&mut c, slot);
+    if size == 0 {
+        k := ty_kind(&mut c, ty);
+        if (k == 2) || (k == 18) || (k == 21) || (k == 23) || (k == 24) || (k == 26) || (is_c_record(&mut c, ty) != 0) {
+            size = ffi_field_size(&mut c, ty);
+        } else {
+            size = narrow_width(&mut c, ty);
+        }
+    }
     return sized_load(&mut c, slot, size, signed);
 }
 // Stores a Grail word into a narrow C field through its address slot.
@@ -45705,7 +45993,15 @@ fn caddr_store(c: &mut C, slot: u64, ty0: u64, value: u64) {
     if te != NO_TYPE {
         ty = repr_ty(&mut c, base_type(&mut c, te));
     }
-    size := ffi_field_size(&mut c, ty);
+    mut size := caddr_width(&mut c, slot);
+    if size == 0 {
+        k := ty_kind(&mut c, ty);
+        if (k == 2) || (k == 18) || (k == 21) || (k == 23) || (k == 24) || (k == 26) || (is_c_record(&mut c, ty) != 0) {
+            size = ffi_field_size(&mut c, ty);
+        } else {
+            size = narrow_width(&mut c, ty);
+        }
+    }
     sized_store(&mut c, slot, value, size);
     return;
 }
@@ -46507,6 +46803,7 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
     mut t := id;
     mut ty := lty;
     mut via := 0;
+    mut packed_chain := false;
     while is(&mut c, ".") {
         if (after_next_kind(&mut c) == 40) || ((after_next_kind(&mut c) == 60) && method_targs_ahead(&mut c)) {
             break;
@@ -46580,6 +46877,9 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
             fail(&mut c, "field projection requires record");
         }
         d := ty_arg(&mut c, base.ty);
+        if c.decls[d].is_packed != 0 {
+            packed_chain = true;
+        }
         decl := &c.decls[d];
         if decl.is_enum != 0 {
             fail(&mut c, "enum payload requires match or unwrap");
@@ -46601,6 +46901,10 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
         // writes: the address of the field's word, whatever the field holds. A reference to a
         // record field is the record's address - the field's word, loaded.
         place := address == 3;
+        if last && !place && packed_chain && (member_align(&mut c, fty) > 1) {
+            diag_help(&mut c, "copy the field value into a local first (`v := p.field`) or use an `unsafe` unaligned pointer read/write");
+            fail_at(&mut c, field_at, "cannot take a reference to a field of a `@packed` struct because it may be unaligned");
+        }
         mut n := 0;
         if c.decls[d].c_layout != 0 {
             more := kind(&mut c) == 46;
@@ -46737,8 +47041,40 @@ fn place(c: &mut C, write: u64, slot: u64) -> Val {
     }
     return place_slot(&mut c, id, ty, write);
 }
+fn slot_in_packed(c: &mut C, slot0: u64) -> bool {
+    mut cur := slot0;
+    mut steps := 0;
+    while steps < 32 {
+        steps += 1;
+        r := resource(&mut c, cur);
+        if r == 0 {
+            return false;
+        }
+        rty := base_type(&mut c, c.resources[r - 1].ty);
+        mut check := rty;
+        if ty_kind(&mut c, check) == 7 {
+            check = base_type(&mut c, ty_arg(&mut c, check));
+        }
+        if (ty_kind(&mut c, check) == 8) && (c.decls[type_decl(&c, check)].is_packed != 0) {
+            return true;
+        }
+        nxt := c.resources[r - 1].base;
+        if nxt == 0 {
+            return false;
+        }
+        cur = nxt - 1;
+    }
+    return false;
+}
 // Borrow of a whole binding: references reborrow their referent, other values borrow the slot.
 fn place_slot(c: &mut C, id: u64, ty: u64, write: u64) -> Val {
+    if (c.raw == 0) && (member_align(&mut c, ty) > 1) {
+        r0 := resource(&mut c, id);
+        if (r0 != 0) && (c.resources[r0 - 1].base != 0) && slot_in_packed(&mut c, c.resources[r0 - 1].base - 1) {
+            diag_help(&mut c, "copy the field value into a local first (`v := p.field`) or use an `unsafe` unaligned pointer read/write");
+            fail(&mut c, "cannot take a reference to a field of a `@packed` struct because it may be unaligned");
+        }
+    }
     if (c.raw == 0) && (resource(&mut c, id) == 0)
         && (((ty_kind(&mut c, ty) == 8) && is_copy_record(&mut c, ty)) || ((ty_kind(&mut c, ty) == 39) && !affine(&mut c, ty))) {
         // A Copy record an expression made (`a.clone() == a` borrows it for `eq`): no owner tracks
@@ -47972,6 +48308,9 @@ fn array_elem_bytes(c: &mut C, alias: u64) -> u64 {
         return ffi_record_size(&mut c, ty_arg(&mut c, ty));
     }
     if framable(&mut c, ty) {
+        if (ty_kind(&mut c, ty) == 8) && (c.decls[type_decl(&c, ty)].is_packed != 0) {
+            return value_bytes(&mut c, ty);
+        }
         return record_words(&mut c, ty) * 8;
     }
     if (k == 19) || (k == 22) {
@@ -48097,6 +48436,10 @@ fn array_check(c: &mut C, ty: u64) {
 fn array_storage(c: &mut C, ty: u64) -> u64 {
     array_check(&mut c, ty);
     words := (array_bytes(&mut c, ty) + 7) / 8;
+    align := type_align(&mut c, ty);
+    if align > 8 {
+        return frame_alloc_as_aligned(&mut c, words, align, 0);
+    }
     mut first := 0;
     for i in words {
         first = fresh(&mut c);
@@ -51955,6 +52298,8 @@ fn fn_value_decl(c: &mut C) -> u64 {
                 drop: 0,
                 is_move: 0,
                 is_copy: 0,
+                is_packed: 0,
+                align_override: 0,
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
@@ -57003,6 +57348,8 @@ fn task_failure_type(c: &mut C) -> u64 {
                     drop: 0,
                     is_move: 0,
                     is_copy: 0,
+                    is_packed: 0,
+                    align_override: 0,
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
@@ -60988,6 +61335,8 @@ fn closure_literal(c: &mut C) -> Val {
                 drop: 0,
                 is_move: 0,
                 is_copy: 0,
+                is_packed: 0,
+                align_override: 0,
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
@@ -63406,6 +63755,10 @@ fn method_receiver(c: &mut C, input: u64, inty: u64, xty: u64, formal: u64) -> V
                         }
                     }
                 }
+                if slot_in_packed(&mut c, b) && (member_align(&mut c, xty) > 1) {
+                    diag_help(&mut c, "copy the field value into a local first (`v := p.field`) before calling a reference method");
+                    fail(&mut c, "cannot take a reference to a field of a `@packed` struct because it may be unaligned");
+                }
                 holder := held_record(&mut c, b);
                 n := field_reference(&mut c, b, holder, field);
                 root := place_of(&mut c, b);
@@ -64497,6 +64850,10 @@ fn ptr_load(c: &mut C, address: u64, pointee: u64) -> u64 {
         bytes := record_bytes(&mut c, pointee);
         count := imm(&mut c, bytes);
         if !framed(&mut c, pointee) && !is_array(&mut c, pointee) {
+            align := type_align(&mut c, pointee);
+            if align > 16 {
+                return invoke(&mut c, "rt_flat_box_aligned", three(address, count, imm(&mut c, align)));
+            }
             return invoke(&mut c, "rt_flat_box", two(address, count));
         }
         dst := frame_alloc_fresh(&mut c, (bytes + 7) / 8, pointee);
@@ -65874,7 +66231,12 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             } else if narrow_code(&mut c, elem) != 0 {
                 slot = apply(&mut c, "rt_vec_copy4", one(xt));
             } else if width != 0 {
-                slot = apply(&mut c, "rt_vec_copyw", two(xt, imm(&mut c, width)));
+                ea := type_align(&mut c, elem);
+                if ea > 16 {
+                    slot = apply(&mut c, "rt_vec_copywa", three(xt, imm(&mut c, width), imm(&mut c, ea)));
+                } else {
+                    slot = apply(&mut c, "rt_vec_copyw", two(xt, imm(&mut c, width)));
+                }
             } else {
                 slot = apply(&mut c, "rt_vec_copy", one(xt));
             }
@@ -66096,7 +66458,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             mut slot := 0;
             if pop_in_place(&mut c, ty) {
                 // Straight into frame words of this site: no box.
-                dst := frame_alloc(&mut c, record_words(&mut c, base_type(&mut c, ty)));
+                dst := frame_alloc_as_aligned(&mut c, record_words(&mut c, base_type(&mut c, ty)), type_align(&mut c, ty), 0);
                 slot = apply(&mut c, "rt_popw_into", three(xt, imm(&mut c, width), dst));
             } else {
                 slot = apply(&mut c, "rt_popw", two(xt, imm(&mut c, width)));
@@ -66267,7 +66629,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             }
             mut slot := 0;
             if (width != 0) && pop_in_place(&mut c, elem) {
-                dst := frame_alloc(&mut c, record_words(&mut c, base_type(&mut c, elem)));
+                dst := frame_alloc_as_aligned(&mut c, record_words(&mut c, base_type(&mut c, elem)), type_align(&mut c, elem), 0);
                 mut ra := three(xt, i.t, imm(&mut c, width));
                 ra.push(dst);
                 slot = apply(&mut c, "rt_vec_removew_into", ra);
@@ -66313,9 +66675,17 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             return val(imm(&mut c, 0), 1);
         }
         if width != 0 {
+            ea := type_align(&mut c, elem);
             mut args := three(xt, i.t, bt);
             args.push(imm(&mut c, width));
-            if framed(&mut c, elem) || (borrowed_object(&mut c, base_type(&mut c, elem)) != 0) {
+            if ea > 16 {
+                args.push(imm(&mut c, ea));
+                if framed(&mut c, elem) || (borrowed_object(&mut c, base_type(&mut c, elem)) != 0) {
+                    invoke(&mut c, "rt_vec_insertwka", args);
+                } else {
+                    invoke(&mut c, "rt_vec_insertwa", args);
+                }
+            } else if framed(&mut c, elem) || (borrowed_object(&mut c, base_type(&mut c, elem)) != 0) {
                 invoke(&mut c, "rt_vec_insertwk", args);
             } else {
                 invoke(&mut c, "rt_vec_insertw", args);
@@ -66443,7 +66813,18 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             invoke(&mut c, "rt_push_spare", three(xt, unit, imm(&mut c, bytes)));
         }
     } else if (k == 6) && (width != 0) {
-        invoke(&mut c, flat_push(&mut c, b.ty), three(xt, bt, imm(&mut c, width)));
+        ea := type_align(&mut c, b.ty);
+        if ea > 16 {
+            mut pa := three(xt, bt, imm(&mut c, width));
+            pa.push(imm(&mut c, ea));
+            if framed(&mut c, b.ty) || (borrowed_object(&mut c, base_type(&mut c, b.ty)) != 0) {
+                invoke(&mut c, "rt_pushwka", pa);
+            } else {
+                invoke(&mut c, "rt_pushwa", pa);
+            }
+        } else {
+            invoke(&mut c, flat_push(&mut c, b.ty), three(xt, bt, imm(&mut c, width)));
+        }
     } else {
         unit := bt;
         invoke(&mut c, f.bytes(), two(xt, unit));
@@ -66567,7 +66948,18 @@ fn collection_body(
                 width = flat_bytes(&mut c, ty_arg(&mut c, base_type(&mut c, ty)));
             }
             if width != 0 {
-                invoke(&mut c, flat_push(&mut c, v.ty), three(slot, value, imm(&mut c, width)));
+                ea := type_align(&mut c, v.ty);
+                if ea > 16 {
+                    mut pa := three(slot, value, imm(&mut c, width));
+                    pa.push(imm(&mut c, ea));
+                    if framed(&mut c, v.ty) || (borrowed_object(&mut c, base_type(&mut c, v.ty)) != 0) {
+                        invoke(&mut c, "rt_pushwka", pa);
+                    } else {
+                        invoke(&mut c, "rt_pushwa", pa);
+                    }
+                } else {
+                    invoke(&mut c, flat_push(&mut c, v.ty), three(slot, value, imm(&mut c, width)));
+                }
             } else {
                 unit := value;
                 invoke(&mut c, f.bytes(), two(slot, unit));
@@ -67253,6 +67645,14 @@ fn reserve_vector(c: &mut C, slot: u64, ty: u64, count: u64, fallible: bool) -> 
                     stride = 4;
                 }
             }
+        }
+    }
+    if (ty_kind(&mut c, ty) == 6) && !fallible {
+        ea := type_align(&mut c, ty_arg(&mut c, ty));
+        if ea > 16 {
+            mut aargs := three(slot, count, imm(&mut c, stride));
+            aargs.push(imm(&mut c, ea));
+            return apply(&mut c, "rt_reserve_aligned", aargs);
         }
     }
     mut args := three(slot, count, imm(&mut c, stride));
@@ -76869,7 +77269,7 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
 fn zero_record_binding(c: &mut C, name: u8[], ty: u64, mutable: u64) {
     d := ty_arg(&mut c, ty);
     words := ffi_record_words(&mut c, d);
-    rec := frame_alloc(&mut c, words);
+    rec := frame_alloc_as_aligned(&mut c, words, ffi_record_align(&mut c, d), 0);
     zero := imm(&mut c, 0);
     for k in words {
         rec_store(&mut c, rec, k, zero);
@@ -81934,9 +82334,16 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
         if (i == last) && !inline_field(&mut c, ty, i) {
             step := holder_step(&mut c, t);
             if step.len() != 0 {
-                o(&mut c, "movq ");
-                on(&mut c, field_offset(&mut c, ty, i));
-                o(&mut c, "(%r12),%rdx\nleaq ");
+                doff := field_offset(&mut c, ty, i);
+                if (doff % 8) != 0 {
+                    o(&mut c, "leaq ");
+                    on(&mut c, doff);
+                    o(&mut c, "(%r12),%rax\nmovq (%rax),%rdx\nleaq ");
+                } else {
+                    o(&mut c, "movq ");
+                    on(&mut c, doff);
+                    o(&mut c, "(%r12),%rdx\nleaq ");
+                }
                 o(&mut c, step);
                 o(&mut c, "(%rip),%rax\n");
                 jump(&mut c, "jmp", tail);
@@ -81955,9 +82362,16 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
                 o(&mut c, "(%r12),%rdi\n");
                 call_out(&mut c, drop_in_place_ref(&mut c, t));
             } else {
-                o(&mut c, "movq ");
-                on(&mut c, field_offset(&mut c, ty, i));
-                o(&mut c, "(%r12),%rdi\n");
+                doff := field_offset(&mut c, ty, i);
+                if (doff % 8) != 0 {
+                    o(&mut c, "leaq ");
+                    on(&mut c, doff);
+                    o(&mut c, "(%r12),%rax\nmovq (%rax),%rdi\n");
+                } else {
+                    o(&mut c, "movq ");
+                    on(&mut c, doff);
+                    o(&mut c, "(%r12),%rdi\n");
+                }
                 holder_drop(&mut c, t);
             }
         }
@@ -82427,7 +82841,7 @@ pub fn source_digest(data: &[u8]) -> u8[] {
 // Format 18 separates lexical safety at a call from the privilege of the defining module.
 // Format 19 adds a separate suspension claim and its inferred effect. Format 20 writes an
 // interface's methods in declaration order, the vtable slot order.
-const IFACE_VERSION: u64 = 22;
+const IFACE_VERSION: u64 = 23;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -83747,6 +84161,13 @@ fn iface_enc_decl(c: &mut C, index: u64, module: &[u8], deps: &mut u64[], text: 
     iface_wv(&mut body, c.decls[index].regions);
     iface_wv(&mut body, c.decls[index].transfer);
     iface_wv(&mut body, c.decls[index].share);
+    mut layout_mod: u64 = 0;
+    if c.decls[index].is_packed != 0 {
+        layout_mod = 1;
+    } else if c.decls[index].align_override != 0 {
+        layout_mod = c.decls[index].align_override * 2;
+    }
+    iface_wv(&mut body, layout_mod);
     repr := c.decls[index].repr;
     if repr != NO_TYPE {
         iface_type(&mut c, &mut body, &mut deps, repr);
@@ -85313,6 +85734,9 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
     lifetimes := iface_rv(&mut p);
     transfer := iface_rv(&mut p);
     share := iface_rv(&mut p);
+    layout_mod := iface_rv(&mut p);
+    is_packed := (layout_mod == 1).u64();
+    align_override := layout_mod / 2;
     mut repr := NO_TYPE;
     if kind == 7 {
         repr = iface_r_type(&mut p, &mut c);
@@ -85354,6 +85778,13 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
         if open != 0 {
             push_bytes(&mut p.rtext, " non_exhaustive");
         }
+        if is_packed != 0 {
+            push_bytes(&mut p.rtext, " packed");
+        }
+        if align_override != 0 {
+            push_bytes(&mut p.rtext, " align=");
+            decimal(&mut p.rtext, align_override);
+        }
     }
     reqs := iface_r_reqs(&mut p, &mut c, params);
     mut count := 0;
@@ -85377,6 +85808,8 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
             drop: 0,
             is_move: is_move,
             is_copy: is_copy,
+            is_packed: is_packed,
+            align_override: align_override,
             repr: repr,
             discs: u64[],
             dense: 0,
@@ -86500,6 +86933,8 @@ fn iface_rec_env(c: &mut C, p: &mut IR, home: &[u8]) {
                     drop: 0,
                     is_move: 0,
                     is_copy: 0,
+                    is_packed: 0,
+                    align_override: 0,
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
@@ -88649,6 +89084,8 @@ pub fn main() -> u64 {
         layout_c_pending: 0,
         move_pending: 0,
         copy_pending: 0,
+        packed_pending: 0,
+        align_pending: 0,
         affine_pending: 0,
         open_pending: 0,
         deny_warnings: 0,
@@ -88704,6 +89141,7 @@ pub fn main() -> u64 {
         ffi_block_now: 0,
         ffi_nonblocking: u8[][],
         caddr: u64[],
+        caddr_w: u64[],
         interior: u64[],
         box_thunks: u64[],
         zip_adapters: u64[],
