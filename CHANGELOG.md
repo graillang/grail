@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **Phase 1E-2 — `-O3` / `--lto-O3` release optimization pipeline & 6.4x multi-threaded `--release` contention fix (`compiler/cli.grl`, `compiler/llvm.grl`):**
+  - Upgraded `--release` `clang` optimization and `ld.lld` ThinLTO backend from `-O2` to `-O3` / `--lto-O3`.
+  - Removed hot non-cold global `rt_state + 3440` `site_hint` writes on `Vec::push` growth paths (`rt_push_slow` / `rt_pushwk_slow`), lifting `bench/alloc_threads.grl --release` from `114M` to `727.2M pairs/s` (`9.1x` scaling across 16 workers on 12 physical cores) while preserving full `release-positions-test.mjs` DWARF/trap accuracy.
 - **Phase 1E-1 — Direct `MIR -> Native` dev backend (`compiler/native_mir.grl`):**
   - Implemented self-hosted direct `MIR -> Native` instruction selector (`compiler/native_mir.grl`) targeting Grail's zero-dependency internal assembler (`asm_x86.grl`) for x86-64 (Linux ELF / macOS Mach-O / Windows PE/COFF) and AArch64/RV64 via `machine::lower`.
   - Features exact 16B-aligned frame layout, cycle-safe parallel-copy `OP_PHI` edge lowering, typed struct field offsets (`MirType.offsets`), array stride GEP, 1B `bool`, native SSE2 SIMD, System V & Win64 ABIs, and cold `@rt_trap_site` stubs deferred to function tail.
