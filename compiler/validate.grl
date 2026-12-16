@@ -327,8 +327,10 @@ fn form(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, name
             off.* = o + rv;
             return (off.* < LIMIT) && (off.* > 0 - LIMIT);
         }
-        // `A - k` that ran did not trap: A >= k.
-        facts.push(Fact { x: u8[], y: inner.copy(), c: add(o, 0 - rv), from: at, whole_lo: 0, whole_hi: 0 });
+        // `A - k` that ran did not trap: A >= k holds only for unsigned terms.
+        if !is_signed_name(&t, &src, at, inner) {
+            facts.push(Fact { x: u8[], y: inner.copy(), c: add(o, 0 - rv), from: at, whole_lo: 0, whole_hi: 0 });
+        }
         name.* = inner;
         off.* = add(o, 0 - rv);
         return (off.* < LIMIT) && (off.* > 0 - LIMIT);
@@ -346,16 +348,189 @@ fn form(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, name
     }
     return false;
 }
-// Whether `name` is declared with a signed integer or float type in the enclosing function
-// (conservatively returns true for non-length dotted field paths so signed fields never get `!= 0 => > 0`).
+fn is_unsigned_type_tok(t: &lexer::Token[], src: &[u8], tyi: u64) -> bool {
+    return is_word(&t, &src, tyi, "u8") || is_word(&t, &src, tyi, "u16")
+        || is_word(&t, &src, tyi, "u32") || is_word(&t, &src, tyi, "u64");
+}
+fn is_float_type_tok(t: &lexer::Token[], src: &[u8], tyi: u64) -> bool {
+    return is_word(&t, &src, tyi, "f32") || is_word(&t, &src, tyi, "f64");
+}
+// Whether `name` is a float literal or declared/initialized as `f32`/`f64` in the enclosing function.
+fn is_float_name(t: &lexer::Token[], src: &[u8], at: u64, name: &[u8]) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    if name[0] == 126 {
+        return true;
+    }
+    if name[0] == 35 {
+        return false;
+    }
+    mut i := at;
+    mut steps := 0;
+    while i > 0 {
+        if steps > 2048 {
+            return true;
+        }
+        steps += 1;
+        i -= 1;
+        if is_word(&t, &src, i, "fn") {
+            mut p := i + 1;
+            while (p < t.len()) && (kind(&t, p) != 40) && (kind(&t, p) != 123) {
+                p += 1;
+            }
+            if kind(&t, p) == 40 {
+                mut pd: i64 = 1;
+                p += 1;
+                while (p < t.len()) && (pd > 0) {
+                    kp := kind(&t, p);
+                    if kp == 40 { pd += 1; }
+                    if kp == 41 { pd -= 1; }
+                    if (pd == 1) && is_word(&t, &src, p, name) && (kind(&t, p + 1) == 58) {
+                        mut tyi := p + 2;
+                        if kind(&t, tyi) == 38 { tyi += 1; }
+                        if (kind(&t, tyi) == 1) && !is_word(&t, &src, tyi, "mut") && is_word(&t, &src, tyi + 1, "mut") { tyi += 1; }
+                        if is_word(&t, &src, tyi, "mut") { tyi += 1; }
+                        return is_float_type_tok(&t, &src, tyi);
+                    }
+                    p += 1;
+                }
+            }
+            return false;
+        }
+        if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 58) && ((i == 0) || (kind(&t, i - 1) != 46)) {
+            mut tyi := i + 2;
+            if kind(&t, tyi) == 38 { tyi += 1; }
+            if is_word(&t, &src, tyi, "mut") { tyi += 1; }
+            if is_float_type_tok(&t, &src, tyi) {
+                return true;
+            }
+            if is_unsigned_type_tok(&t, &src, tyi) || is_word(&t, &src, tyi, "i8") || is_word(&t, &src, tyi, "i16")
+                || is_word(&t, &src, tyi, "i32") || is_word(&t, &src, tyi, "i64") {
+                return false;
+            }
+        }
+        if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 261) {
+            if (kind(&t, i + 2) == 5) || ((kind(&t, i + 2) == 45) && (kind(&t, i + 3) == 5)) {
+                return true;
+            }
+            // Check `.f64()` / `.f32()` or float literal anywhere in rhs up to `;`
+            mut e := i + 2;
+            while (e < t.len()) && (e < i + 32) && (kind(&t, e) != 59) && (kind(&t, e) != 123) && (kind(&t, e) != 125) {
+                if (kind(&t, e) == 5) || is_word(&t, &src, e, "f64") || is_word(&t, &src, e, "f32") {
+                    return true;
+                }
+                e += 1;
+            }
+        }
+    }
+    return false;
+}
+// Whether `name` is declared as a `&mut` reference parameter or local in the enclosing function.
+fn is_mut_ref_name(t: &lexer::Token[], src: &[u8], at: u64, name: &[u8]) -> bool {
+    mut i := at;
+    mut steps := 0;
+    while i > 0 {
+        if steps > 2048 {
+            return true;
+        }
+        steps += 1;
+        i -= 1;
+        if is_word(&t, &src, i, "fn") {
+            mut p := i + 1;
+            while (p < t.len()) && (kind(&t, p) != 40) && (kind(&t, p) != 123) {
+                p += 1;
+            }
+            if kind(&t, p) == 40 {
+                mut pd: i64 = 1;
+                p += 1;
+                while (p < t.len()) && (pd > 0) {
+                    kp := kind(&t, p);
+                    if kp == 40 { pd += 1; }
+                    if kp == 41 { pd -= 1; }
+                    if (pd == 1) && is_word(&t, &src, p, name) && (kind(&t, p + 1) == 58) && (kind(&t, p + 2) == 38) {
+                        if is_word(&t, &src, p + 3, "mut") || ((kind(&t, p + 3) == 1) && is_word(&t, &src, p + 4, "mut")) {
+                            return true;
+                        }
+                        return false;
+                    }
+                    p += 1;
+                }
+            }
+            return false;
+        }
+        if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 58) && (kind(&t, i + 2) == 38) {
+            if is_word(&t, &src, i + 3, "mut") || ((kind(&t, i + 3) == 1) && is_word(&t, &src, i + 4, "mut")) {
+                return true;
+            }
+            return false;
+        }
+        if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 261) && (kind(&t, i + 2) == 38) && is_word(&t, &src, i + 3, "mut") {
+            return true;
+        }
+    }
+    return false;
+}
+// Whether `name` is shadowed by a parameter or local binding in the enclosing function before `at`.
+fn is_local_in_fn(t: &lexer::Token[], src: &[u8], at: u64, name: &[u8]) -> bool {
+    mut i := at;
+    mut steps := 0;
+    while i > 0 {
+        if steps > 2048 {
+            return true;
+        }
+        steps += 1;
+        i -= 1;
+        if is_word(&t, &src, i, "fn") {
+            mut p := i + 1;
+            while (p < t.len()) && (kind(&t, p) != 40) && (kind(&t, p) != 123) {
+                p += 1;
+            }
+            if kind(&t, p) == 40 {
+                mut pd: i64 = 1;
+                p += 1;
+                while (p < t.len()) && (pd > 0) {
+                    kp := kind(&t, p);
+                    if kp == 40 { pd += 1; }
+                    if kp == 41 { pd -= 1; }
+                    if (pd == 1) && is_word(&t, &src, p, name) && (kind(&t, p + 1) == 58) {
+                        return true;
+                    }
+                    p += 1;
+                }
+            }
+            return false;
+        }
+        if is_word(&t, &src, i, name) && ((kind(&t, i + 1) == 261) || ((kind(&t, i + 1) == 58) && ((i == 0) || (kind(&t, i - 1) != 46))) || ((i > 0) && is_word(&t, &src, i - 1, "for"))) {
+            return true;
+        }
+    }
+    return false;
+}
+// Whether `name` may be signed or float (fails closed: returns true unless `name` is provably
+// unsigned `u8`/`u16`/`u32`/`u64`, `.len()`, a `for`-range counter, or an unsigned literal/local).
 fn is_signed_name(t: &lexer::Token[], src: &[u8], at: u64, name: &[u8]) -> bool {
     if (name.len() == 0) || (name[0] == 35) {
         return false;
+    }
+    if name[0] == 126 {
+        return true;
     }
     for j in name.len() {
         if name[j] == 46 {
             return true;
         }
+    }
+    // Check if `name` is an all-digit non-negative literal.
+    mut all_dig := true;
+    for j in name.len() {
+        if (name[j] < 48) || (name[j] > 57) {
+            all_dig = false;
+            break;
+        }
+    }
+    if all_dig {
+        return false;
     }
     mut i := at;
     mut steps := 0;
@@ -381,35 +556,75 @@ fn is_signed_name(t: &lexer::Token[], src: &[u8], at: u64, name: &[u8]) -> bool 
                     if (pd == 1) && is_word(&t, &src, p, name) && (kind(&t, p + 1) == 58) {
                         mut tyi := p + 2;
                         if kind(&t, tyi) == 38 { tyi += 1; }
+                        if (kind(&t, tyi) == 1) && !is_word(&t, &src, tyi, "mut") && is_word(&t, &src, tyi + 1, "mut") { tyi += 1; }
                         if is_word(&t, &src, tyi, "mut") { tyi += 1; }
-                        if is_word(&t, &src, tyi, "i8") || is_word(&t, &src, tyi, "i16") || is_word(&t, &src, tyi, "i32")
-                            || is_word(&t, &src, tyi, "i64") || is_word(&t, &src, tyi, "f32") || is_word(&t, &src, tyi, "f64") {
-                            return true;
-                        }
-                        return false;
+                        return !is_unsigned_type_tok(&t, &src, tyi);
                     }
                     p += 1;
                 }
             }
+            // If `name` is an uppercase module constant with non-negative literal value, it's unsigned.
+            if (name[0] >= 65) && (name[0] <= 90) && (constant(&t, &src, name) >= 0) {
+                return false;
+            }
+            return true;
+        }
+        if (i > 0) && is_word(&t, &src, i - 1, "for") && is_word(&t, &src, i, name) && is_word(&t, &src, i + 1, "in") {
             return false;
         }
         if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 58) && ((i == 0) || (kind(&t, i - 1) != 46)) {
             mut tyi := i + 2;
             if kind(&t, tyi) == 38 { tyi += 1; }
             if is_word(&t, &src, tyi, "mut") { tyi += 1; }
-            if is_word(&t, &src, tyi, "i8") || is_word(&t, &src, tyi, "i16") || is_word(&t, &src, tyi, "i32")
-                || is_word(&t, &src, tyi, "i64") || is_word(&t, &src, tyi, "f32") || is_word(&t, &src, tyi, "f64") {
-                return true;
-            }
+            return !is_unsigned_type_tok(&t, &src, tyi);
         }
         if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 261) {
-            // `name := -...` or `name := 1.0`
-            if (kind(&t, i + 2) == 45) || (kind(&t, i + 2) == 5) {
+            // `name := rhs`: only unsigned when rhs is an unsigned literal, `.len()`, or a known-unsigned local expression.
+            rhs := i + 2;
+            if (kind(&t, rhs) == 45) || (kind(&t, rhs) == 5) {
                 return true;
             }
+            if (kind(&t, rhs) == 2) && (literal(&t, &src, rhs) >= 0) {
+                // `0`, `1 + x`, etc.: in Grail 0.4 unsuffixed integer literals default to u64 unless
+                // combined with signed/float tokens.
+                mut e := rhs;
+                mut bad := false;
+                while (e < t.len()) && (e < rhs + 32) && (kind(&t, e) != 59) && (kind(&t, e) != 123) && (kind(&t, e) != 125) {
+                    if (kind(&t, e) == 5) || is_word(&t, &src, e, "i8") || is_word(&t, &src, e, "i16")
+                        || is_word(&t, &src, e, "i32") || is_word(&t, &src, e, "i64")
+                        || is_word(&t, &src, e, "f32") || is_word(&t, &src, e, "f64") {
+                        bad = true;
+                        break;
+                    }
+                    e += 1;
+                }
+                return bad;
+            }
+            // `x := v.len();` or `x := v.len() - 1;`
+            if (kind(&t, rhs) == 1) && (kind(&t, rhs + 1) == 46) && is_word(&t, &src, rhs + 2, "len") && (kind(&t, rhs + 3) == 40) {
+                return false;
+            }
+            // `x := y + ...` where `y` is a known-unsigned identifier (not a function call `f(...)`)
+            if (kind(&t, rhs) == 1) && (kind(&t, rhs + 1) != 40) && !same(text(&t, &src, rhs), name) {
+                // Check for `.u64()` or `.i64()` / float casts on the rhs first
+                mut e := rhs;
+                while (e < t.len()) && (e < rhs + 32) && (kind(&t, e) != 59) && (kind(&t, e) != 123) && (kind(&t, e) != 125) {
+                    if (kind(&t, e) == 5) || is_word(&t, &src, e, "i8") || is_word(&t, &src, e, "i16")
+                        || is_word(&t, &src, e, "i32") || is_word(&t, &src, e, "i64")
+                        || is_word(&t, &src, e, "f32") || is_word(&t, &src, e, "f64") {
+                        return true;
+                    }
+                    if is_word(&t, &src, e, "u64") || is_word(&t, &src, e, "u32") || is_word(&t, &src, e, "u16") || is_word(&t, &src, e, "u8") {
+                        return false;
+                    }
+                    e += 1;
+                }
+                return is_signed_name(&t, &src, i, text(&t, &src, rhs));
+            }
+            return true;
         }
     }
-    return false;
+    return true;
 }
 // One comparison `A op B`, or its negation, as facts holding from `from`.
 fn compare(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, negate: bool, facts: &mut Fact[], from: u64) -> bool {
@@ -462,7 +677,23 @@ fn compare(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, n
             }
         }
     }
+    was_ordered := (op == 60) || (op == 62) || (op == 269) || (op == 270);
     if negate {
+        if was_ordered {
+            // IEEE-754 NaN breaks `!(a < b) => b <= a` and `!(a <= b) => b < a`: refuse negating
+            // ordered comparisons on float terms.
+            mut fan := u8[];
+            mut fao: i64 = 0;
+            mut fbn := u8[];
+            mut fbo: i64 = 0;
+            mut fside := Fact[];
+            if form(&t, &src, &braces, lo, at, &mut fan, &mut fao, &mut fside, from)
+                && form(&t, &src, &braces, at + 1, hi, &mut fbn, &mut fbo, &mut fside, from) {
+                if is_float_name(&t, &src, from, fan) || is_float_name(&t, &src, from, fbn) {
+                    return false;
+                }
+            }
+        }
         if op == 60 { op = 270; } else if op == 62 { op = 269; } else if op == 269 { op = 62; } else if op == 270 { op = 60; } else if op == 258 { op = 259; } else { op = 258; }
     }
     if op == 259 {
@@ -586,7 +817,11 @@ fn leaves(t: &lexer::Token[], src: &[u8], braces: &u64[], open: u64) -> bool {
         end -= 1;
     }
     s := header_start(&t, end);
-    return is_word(&t, &src, s, "return") || is_word(&t, &src, s, "break") || is_word(&t, &src, s, "continue") || is_word(&t, &src, s, "panic");
+    if (s <= open) || (s >= end) || ((s > 0) && (kind(&t, s - 1) == 46)) {
+        return false;
+    }
+    return is_word(&t, &src, s, "return") || is_word(&t, &src, s, "break") || is_word(&t, &src, s, "continue")
+        || (is_word(&t, &src, s, "panic") && (kind(&t, s + 1) == 40));
 }
 // Whether token `i` names local `name` as a value (not a field, a path segment or a label).
 fn names(t: &lexer::Token[], src: &[u8], i: u64, name: &[u8]) -> bool {
@@ -603,8 +838,18 @@ fn names(t: &lexer::Token[], src: &[u8], i: u64, name: &[u8]) -> bool {
 // Whether the name at token `i` is a new binding rather than a use: a `for` variable, a closure
 // parameter, or a name in a pattern (`Some(x) =>`, `if let Some(x) =`).
 fn binds(t: &lexer::Token[], src: &[u8], i: u64) -> bool {
-    if ((i > 0) && (is_word(&t, &src, i - 1, "for") || (kind(&t, i - 1) == 124))) || is_word(&t, &src, i + 1, "in") || (kind(&t, i + 1) == 124) {
+    if ((i > 0) && is_word(&t, &src, i - 1, "for")) || is_word(&t, &src, i + 1, "in") {
         return true;
+    }
+    if (i > 0) && (kind(&t, i - 1) == 124) {
+        // `|x|` closure param only if `|` is NOT binary bitwise OR (`expr | x`).
+        if i < 2 {
+            return true;
+        }
+        pp := kind(&t, i - 2);
+        if (pp != 1) && (pp != 2) && (pp != 5) && (pp != 41) && (pp != 93) {
+            return true;
+        }
     }
     mut depth: i64 = 0;
     mut j := i + 1;
@@ -718,10 +963,10 @@ fn writes_with(t: &lexer::Token[], src: &[u8], braces: &u64[], name: &[u8], lo: 
             continue;
         }
         n := kind(&t, i + 1);
-        if binds(&t, &src, i) || (n == 261) {
-            // A new binding: harmless when its scope, a block inside the range, closes before hi.
-            // What the block does with the new name is not about the old one.
-            if braces.len() != 0 {
+        is_shadow := (n == 261) || ((i > 0) && is_word(&t, &src, i - 1, "for"));
+        if is_shadow || binds(&t, &src, i) {
+            // Only skip past a sub-block for an unambiguous local shadowing binding (`name :=` or `for name`).
+            if is_shadow && (braces.len() != 0) {
                 b := enclosing(&t, i);
                 if (b > lo) && (b < braces.len()) && (braces[b] != 0) && (braces[b] <= hi) {
                     i = braces[b];
@@ -759,8 +1004,15 @@ fn writes_with(t: &lexer::Token[], src: &[u8], braces: &u64[], name: &[u8], lo: 
             }
             return true;
         }
-        if (i > 0) && is_word(&t, &src, i - 1, "mut") {
-            return true;
+        // Catch `&mut name` as well as `&mut (name)`.
+        if i > 0 {
+            mut prev := i - 1;
+            while (prev > 0) && (kind(&t, prev) == 40) {
+                prev -= 1;
+            }
+            if is_word(&t, &src, prev, "mut") {
+                return true;
+            }
         }
         if n == 91 {
             // An element write keeps the length: `v[i] = x` changes no bound.
@@ -768,6 +1020,13 @@ fn writes_with(t: &lexer::Token[], src: &[u8], braces: &u64[], name: &[u8], lo: 
             continue;
         }
         if n == 46 {
+            // `name.* = ...` (deref assignment) mutates the referent of a `&mut` scalar or sequence.
+            if kind(&t, i + 2) == 42 {
+                m := kind(&t, i + 3);
+                if (m == 61) || ((262 <= m) && (m <= 268)) || (m == 275) || (m == 277) || (m == 278) || (m == 46) {
+                    return true;
+                }
+            }
             // `.len()` and `.copy()` read the sequence; any other method may change it.
             reads := (is_word(&t, &src, i + 2, "len") || is_word(&t, &src, i + 2, "copy")) && (kind(&t, i + 3) == 40) && (kind(&t, i + 4) == 41);
             pushes := grows && seq && is_word(&t, &src, i + 2, "push") && (kind(&t, i + 3) == 40);
@@ -777,11 +1036,17 @@ fn writes_with(t: &lexer::Token[], src: &[u8], braces: &u64[], name: &[u8], lo: 
             i += 1;
             continue;
         }
-        if seq {
+        if i > 0 {
             p := kind(&t, i - 1);
-            // A SIMD `load(v, i)` / `store(v, i, x)` reads or writes elements, never the length.
-            simd := (i > 1) && (p == 40) && (is_word(&t, &src, i - 2, "load") || is_word(&t, &src, i - 2, "store"));
-            if ((p == 40) || (p == 44)) && ((n == 41) || (n == 44)) && !simd {
+            if seq {
+                // Only qualified `simd::load(v, i)` / `simd::store(v, i, x)` preserve sequence length.
+                simd := (i > 3) && (p == 40) && (kind(&t, i - 3) == 260) && is_word(&t, &src, i - 4, "simd")
+                    && (is_word(&t, &src, i - 2, "load") || is_word(&t, &src, i - 2, "store"));
+                if ((p == 40) || (p == 44)) && ((n == 41) || (n == 44)) && !simd {
+                    return true;
+                }
+            } else if ((p == 40) || (p == 44)) && ((n == 41) || (n == 44)) && is_mut_ref_name(&t, &src, i, name) {
+                // Passing a `&mut` scalar parameter bare to a callee may mutate it.
                 return true;
             }
         }
@@ -939,8 +1204,16 @@ fn binding(t: &lexer::Token[], src: &[u8], braces: &u64[], s0: u64, pos: u64, fa
         if (dd == 0) && (k == 45) && (i > e) && (minus == 0) { minus = i; }
     }
     if (minus != 0) && form(&t, &src, &braces, e, minus, &mut nm, &mut off, &mut side, end) {
-        facts.push(Fact { x: name.copy(), y: nm.copy(), c: off, from: end, whole_lo: 0, whole_hi: 0 });
-        return true;
+        // `A - e <= A` holds only when `e >= 0` (non-negative literal or provably unsigned term).
+        mut rn := u8[];
+        mut ro: i64 = 0;
+        mut rside := Fact[];
+        rhs_nonneg := ((minus + 2 == end) && (literal(&t, &src, minus + 1) >= 0))
+            || (form(&t, &src, &braces, minus + 1, end, &mut rn, &mut ro, &mut rside, end) && (ro >= 0) && !is_signed_name(&t, &src, end, rn));
+        if rhs_nonneg {
+            facts.push(Fact { x: name.copy(), y: nm.copy(), c: off, from: end, whole_lo: 0, whole_hi: 0 });
+            return true;
+        }
     }
     // `T[v; N]`: a vector of N copies.
     if (kind(&t, e) == 1) && (kind(&t, e + 1) == 91) && (kind(&t, end - 1) == 93) {
@@ -992,6 +1265,9 @@ fn binding(t: &lexer::Token[], src: &[u8], braces: &u64[], s0: u64, pos: u64, fa
 // parameter as the argument in [alo, ahi) (a local, a literal, `v.len()` or one of those plus a
 // literal).
 fn ensures(t: &lexer::Token[], src: &[u8], braces: &u64[], callee: &[u8], alo: u64, ahi: u64, res: &[u8], at: u64, facts: &mut Fact[]) {
+    if is_local_in_fn(&t, &src, at, callee) {
+        return;
+    }
     // The arguments.
     mut anames := u8[][];
     mut aoffs := i64[];
@@ -1173,8 +1449,9 @@ fn clamp(t: &lexer::Token[], src: &[u8], braces: &u64[], s: u64, open: u64, fact
     mut en := u8[];
     mut eo: i64 = 0;
     mut side := Fact[];
-    if form(&t, &src, &braces, elo, ehi, &mut en, &mut eo, &mut side, open) {
-        facts.push(Fact { x: text(&t, &src, open + 1), y: en.copy(), c: eo, from: braces[open], whole_lo: 0, whole_hi: 0 });
+    vname := text(&t, &src, open + 1);
+    if !is_float_name(&t, &src, open, vname) && form(&t, &src, &braces, elo, ehi, &mut en, &mut eo, &mut side, open) && !is_float_name(&t, &src, open, en) {
+        facts.push(Fact { x: vname, y: en.copy(), c: eo, from: braces[open], whole_lo: 0, whole_hi: 0 });
     }
     return;
 }
@@ -1243,9 +1520,16 @@ fn push_loop(t: &lexer::Token[], src: &[u8], braces: &u64[], block: u64, s: u64,
 // between it and `s` mentions w.
 fn empty_before(t: &lexer::Token[], src: &[u8], block: u64, s: u64, w: &[u8]) -> bool {
     mut i := s;
+    mut depth: i64 = 0;
     while i > block + 1 {
         i -= 1;
+        k := kind(&t, i);
+        if k == 125 { depth += 1; }
+        if k == 123 { depth -= 1; }
         if names(&t, &src, i, w) {
+            if depth != 0 {
+                return false;
+            }
             return is_word(&t, &src, i - 1, "mut") && (kind(&t, i + 1) == 261) && (kind(&t, i + 2) == 1) && (kind(&t, i + 3) == 91) && (kind(&t, i + 4) == 93) && (kind(&t, i + 5) == 59);
         }
     }
@@ -1885,14 +2169,12 @@ fn bound(facts: &Fact[], x: &[u8], y: &[u8]) -> i64 {
         w.push(facts[f].c);
     }
     for i in 1..nodes.len() {
-        // 0 - term <= 0, and a length is at most MAX_LEN. A float literal is a bare symbol.
-        if nodes[i][0] == 126 {
-            continue;
-        }
-        from.push(i);
-        to.push(0);
-        w.push(0);
+        // Only sequence lengths (`#name`) are unconditionally in `0..=MAX_LEN` here; other
+        // provably unsigned terms receive explicit `0 <= term` facts in `facts_at`.
         if nodes[i][0] == 35 {
+            from.push(i);
+            to.push(0);
+            w.push(0);
             from.push(0);
             to.push(i);
             w.push(MAX_LEN);
@@ -1901,7 +2183,11 @@ fn bound(facts: &Fact[], x: &[u8], y: &[u8]) -> i64 {
     mut dist := i64[];
     for i in nodes.len() { dist.push(LIMIT); }
     dist[yi] = 0;
-    for round in nodes.len() {
+    mut rounds := nodes.len();
+    if rounds > 0 {
+        rounds -= 1;
+    }
+    for round in rounds {
         mut changed := false;
         for e in from.len() {
             if dist[from[e]] < LIMIT {
@@ -1913,6 +2199,16 @@ fn bound(facts: &Fact[], x: &[u8], y: &[u8]) -> i64 {
             }
         }
         if !changed { break; }
+    }
+    // Fail closed if a negative cycle is reachable (inconsistent/contradictory constraints must
+    // never cause Bellman-Ford to bottom out at `-LIMIT` and prove arbitrary obligations).
+    for e in from.len() {
+        if dist[from[e]] < LIMIT {
+            d := add(dist[from[e]], w[e]);
+            if d < dist[to[e]] {
+                return LIMIT;
+            }
+        }
     }
     if dist[xi] < 0 - LIMIT {
         return 0 - LIMIT;
@@ -1939,18 +2235,21 @@ fn facts_at(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, extra: &Fac
     mut seen := u8[][];
     for i in names.len() {
         n := names[i].copy();
-        if (n.len() != 0) && (n[0] != 35) && (n[0] != 37) && (n[0] != 33) && (n[0] != 94) && (n[0] != 63) {
-            field_facts(&t, &src, &braces, at, n, &mut out);
-        }
-        if (n.len() == 0) || (n[0] < 65) || (n[0] > 90) {
-            continue;
-        }
         mut dup := false;
         for j in seen.len() {
             if same(seen[j], n) { dup = true; }
         }
         if dup { continue; }
         seen.push(n.copy());
+        if (n.len() != 0) && (n[0] != 35) && (n[0] != 37) && (n[0] != 33) && (n[0] != 94) && (n[0] != 63) && (n[0] != 126) {
+            field_facts(&t, &src, &braces, at, n, &mut out);
+            if !is_signed_name(&t, &src, at, n) {
+                out.push(Fact { x: u8[], y: n.copy(), c: 0, from: 0, whole_lo: 0, whole_hi: 0 });
+            }
+        }
+        if (n.len() == 0) || (n[0] < 65) || (n[0] > 90) || is_local_in_fn(&t, &src, at, n) {
+            continue;
+        }
         v := constant(&t, &src, n);
         if v >= 0 {
             out.push(Fact { x: n.copy(), y: u8[], c: v, from: 0, whole_lo: 0, whole_hi: 0 });
@@ -2213,7 +2512,15 @@ fn top(t: &lexer::Token[], src: &[u8], braces: &u64[], facts: &Fact[], lo0: u64,
     if add_at != 0 {
         a := top(&t, &src, &braces, &facts, lo, add_at);
         if kind(&t, add_at) == 45 {
-            return a;
+            mut rn := u8[];
+            mut ro: i64 = 0;
+            mut rside := Fact[];
+            rhs_nonneg := ((add_at + 2 == hi) && (literal(&t, &src, add_at + 1) >= 0))
+                || (form(&t, &src, &braces, add_at + 1, hi, &mut rn, &mut ro, &mut rside, add_at) && (ro >= 0) && !is_signed_name(&t, &src, add_at, rn));
+            if rhs_nonneg {
+                return a;
+            }
+            return -1;
         }
         b := top(&t, &src, &braces, &facts, add_at + 1, hi);
         if (a < 0) || (b < 0) || (a > LIMIT / 2) || (b > LIMIT / 2) { return -1; }
@@ -2471,6 +2778,32 @@ pub fn terms_ok(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, x: &[u8
             return true;
         }
         return false;
+    }
+    if ((rel == 1) || (rel == 2)) && same(xn, yn) && (c == 0) && (xn.len() != 0) && (xn[0] != 126)
+        && (real || is_float_name(&t, &src, at, xn)) {
+        // IEEE-754 NaN breaks `x <= x` and `x == x`: require a proof that `x` is finite or already
+        // appeared in a true comparison fact.
+        mut known_non_nan := false;
+        for f in facts.len() {
+            fx := &facts[f].x;
+            fy := &facts[f].y;
+            if (fx.len() > 1) && (fx[0] == 33) {
+                u := fx[1..].copy();
+                if same(u, xn) {
+                    known_non_nan = true;
+                    break;
+                }
+            }
+            if (fx.len() != 0) && (fx[0] != 37) && (fx[0] != 33) && (fx[0] != 94) && (fx[0] != 63) {
+                if same(fx, xn) || same(fy, xn) {
+                    known_non_nan = true;
+                    break;
+                }
+            }
+        }
+        if !known_non_nan {
+            return false;
+        }
     }
     if rel == 0 { c = add(c, -1); }
     if (c >= LIMIT) || (c <= 0 - LIMIT) || (bound(&facts, xn, yn) > c) {

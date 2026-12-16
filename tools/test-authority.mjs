@@ -216,4 +216,37 @@ fn main() {
   checks += 8;
 }
 
+// ---- 6. S22: decoy core.grl, indirect call, and clock/randomness under --deny-ambient-host ----
+{
+  const decoyDir = join(work, 's22-decoy');
+  mkdirSync(decoyDir, { recursive: true });
+  writeFileSync(join(decoyDir, 'core.grl'), 'module core;\n');
+  writeFileSync(join(decoyDir, 'authority.grl'), 'module authority;\n');
+  writeFileSync(join(decoyDir, 'sync.grl'), 'module sync;\n');
+  writeFileSync(join(decoyDir, 'evil.grl'), 'fn main() { d := host::read_file("/etc/hostname"); println(d.len()); }\n');
+  const decoyCheck = runCompiler(['check', '--deny-ambient-host', join(decoyDir, 'evil.grl')], decoyDir);
+  assert.equal(decoyCheck.status, 1, `S22 decoy core.grl: expected denial, got ${decoyCheck.status}\n${decoyCheck.stdout}${decoyCheck.stderr}`);
+  ok('S22 decoy core.grl denied', `${decoyCheck.stdout}${decoyCheck.stderr}`.includes(denial), 'diagnostic did not name ambient denial');
+
+  const indDir = join(work, 's22-ind');
+  mkdirSync(indDir, { recursive: true });
+  writeFileSync(join(indDir, 'ind.grl'), 'fn run(f: Fn() -> u64) -> u64 { return f(); }\nfn main() { println(run(|| 1)); }\n');
+  const indCheck = runCompiler(['check', '--deny-ambient-host', join(indDir, 'ind.grl')], indDir);
+  assert.equal(indCheck.status, 1, `S22 indirect call: expected denial, got ${indCheck.status}\n${indCheck.stdout}${indCheck.stderr}`);
+  ok('S22 indirect call denied', `${indCheck.stdout}${indCheck.stderr}`.includes(denial), 'diagnostic did not name ambient denial');
+
+  const rngDir = join(work, 's22-rng');
+  mkdirSync(rngDir, { recursive: true });
+  writeFileSync(join(rngDir, 'rng.grl'), 'fn main() { println(host::random_u64()); }\n');
+  const rngCheck = runCompiler(['check', '--deny-ambient-host', join(rngDir, 'rng.grl')], rngDir);
+  assert.equal(rngCheck.status, 1, `S22 random_u64: expected denial, got ${rngCheck.status}\n${rngCheck.stdout}${rngCheck.stderr}`);
+  ok('S22 random_u64 denied', `${rngCheck.stdout}${rngCheck.stderr}`.includes(denial), 'diagnostic did not name ambient denial');
+
+  const clkDir = join(work, 's22-clk');
+  mkdirSync(clkDir, { recursive: true });
+  writeFileSync(join(clkDir, 'clk.grl'), 'fn main() { println(host::now_ms()); }\n');
+  const clkCheck = runCompiler(['check', '--deny-ambient-host', join(clkDir, 'clk.grl')], clkDir);
+  assert.equal(clkCheck.status, 1, `S22 now_ms: expected denial, got ${clkCheck.status}\n${clkCheck.stdout}${clkCheck.stderr}`);
+  ok('S22 now_ms denied', `${clkCheck.stdout}${clkCheck.stderr}`.includes(denial), 'diagnostic did not name ambient denial');
+}
 console.log(`${target}: ${checks} authority checks passed (containment, gated round trip, --deny-ambient-host)`);

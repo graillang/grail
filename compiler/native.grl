@@ -4058,7 +4058,7 @@ fn site_table(c: &mut C, text: &[u8]) -> u8[] {
                     files.push(cur_file);
                     // Bit 62 marks a standard-library statement: a report that wants the program's
                     // own place (where a job was joined) looks past those frames.
-                    std = in_std_dir(site_path(&c, cur_file));
+                    std = in_std_dir(&c, site_path(&c, cur_file));
                     files_std.push(std);
                 }
                 site_entry(&mut entries, count, cur_file, cur_line | (cur_col << 32) | (std << 62));
@@ -13675,7 +13675,13 @@ fn pv_strip_parens(c: &mut C, lo: &mut u64, hi: &mut u64) {
     return;
 }
 // Negate a raw (unsettled) comparison atom: `!(a + ao < b + bo)` is `b + bo <= a + ao`, etc.
-fn pv_negate_raw(raw: &Atom, out: &mut Atom[]) -> bool {
+// IEEE-754 NaN breaks negation of ordered float comparisons (`<`, `<=`).
+fn pv_negate_raw(c: &mut C, raw: &Atom, out: &mut Atom[]) -> bool {
+    if (raw.rel == 0) || (raw.rel == 1) {
+        if pv_float_term(&mut c, raw.a) || pv_float_term(&mut c, raw.b) {
+            return false;
+        }
+    }
     if raw.rel == 0 {
         out.push(Atom { rel: 1, a: raw.b.copy(), b: raw.a.copy(), k: 0, ao: raw.bo, bo: raw.ao });
         return true;
@@ -13935,6 +13941,71 @@ fn pv_u64_term(c: &mut C, t: &[u8]) -> bool {
         return false;
     }
     return field_type(&mut c, ty, idx - 1) == 0;
+}
+fn pv_float_term(c: &mut C, t: &[u8]) -> bool {
+    if t.len() == 0 {
+        return false;
+    }
+    if pv_digits(t) {
+        return false;
+    }
+    // Float literal (starts with `~` or has digits followed by `.` and digits, e.g. `0.0`, `-1.5`).
+    if t[0] == 126 {
+        return true;
+    }
+    mut start := 0;
+    if (t[0] == 45) && (t.len() > 1) {
+        start = 1;
+    }
+    if (t[start] >= 48) && (t[start] <= 57) {
+        for i in start..t.len() {
+            if t[i] == 46 {
+                return true;
+            }
+        }
+    }
+    mut n := pv_opaque_at(t);
+    if n == 0 {
+        n = t.len();
+    }
+    if (4 < n) && (t[n - 4] == 46) && (t[n - 3] == 108) && (t[n - 2] == 101) && (t[n - 1] == 110) {
+        return false;
+    }
+    mut root := u8[];
+    mut field := u8[];
+    mut dotted := 0;
+    for i in n {
+        if (t[i] == 46) && (dotted == 0) {
+            dotted = 1;
+        } else {
+            if dotted == 0 {
+                root.push(t[i]);
+            } else {
+                field.push(t[i]);
+            }
+        }
+    }
+    l := find_local(&mut c, root);
+    if l == 0 {
+        return false;
+    }
+    mut ty := local_ty(&mut c, l - 1);
+    if dotted == 0 {
+        return is_float(&mut c, base_type(&mut c, ty));
+    }
+    if ty_kind(&mut c, ty) == 7 {
+        ty = ty_arg(&mut c, ty);
+    }
+    ty = base_type(&mut c, ty);
+    if ty_kind(&mut c, ty) != 8 {
+        return false;
+    }
+    d := ty_arg(&mut c, ty);
+    idx := field_index(&mut c, d, field);
+    if idx == 0 {
+        return false;
+    }
+    return is_float(&mut c, base_type(&mut c, field_type(&mut c, ty, idx - 1)));
 }
 // The no-wrap condition of `t + o`, from the facts. For `o > 0` it is `NW+`: some `u64` term `y` in
 // the facts has `t <= y - o`, and every `u64` is at most `2^64 - 1`, so `t + o` is too; or `t` is at
@@ -14242,7 +14313,7 @@ fn pv_parse_negated(c: &mut C, lo0: u64, hi0: u64, out: &mut Atom[]) -> bool {
     if !pv_atom_span(&mut c, lo, hi, &mut atom) {
         return false;
     }
-    return pv_negate_raw(&atom, &mut out);
+    return pv_negate_raw(&mut c, &atom, &mut out);
 }
 // The atoms a predicate or a condition states: a conjunction of comparisons, `!(...)` negations
 // (including De Morgan `!(A || B)`), `% k == 0` and `.is_finite()` / `.is_nan()`.
@@ -14409,6 +14480,9 @@ fn pv_negation_c(c: &mut C, atoms: &Atom[], out: &mut Atom[]) {
     a := x.a.copy();
     b := x.b.copy();
     k := x.k;
+    if ((rel == 0) || (rel == 1)) && (pv_float_term(&mut c, a) || pv_float_term(&mut c, b)) {
+        return;
+    }
     if rel == 0 {
         // `!(0 < u)` on `u64` is `u == 0`; in general `!(a < b + k)` is `b <= a - k`.
         if (k == 0) && same(a, "0") && pv_u64_term(&mut c, b) {
@@ -14910,13 +14984,34 @@ fn pv_holds(facts: &Atom[], rel: u64, a: &[u8], b: &[u8], k: i64, steps: &mut u6
     return pv_implies(&facts, rel, a, b, k, &mut steps);
 }
 // The prover's queries, charged to the body's proof budget (ab_*).
+fn pv_float_non_nan(facts: &Atom[], x: &[u8]) -> bool {
+    if pv_literal(x) {
+        return true;
+    }
+    for i in facts.len() {
+        r := facts[i].rel;
+        if (r == 4) && same(facts[i].a, x) {
+            return true;
+        }
+        if (r <= 2) && (same(facts[i].a, x) || same(facts[i].b, x)) {
+            return true;
+        }
+    }
+    return false;
+}
 fn pv_implies_c(c: &mut C, facts: &Atom[], rel: u64, x: &[u8], y: &[u8], k: i64) -> bool {
+    if ((rel == 1) || (rel == 2)) && same(x, y) && (k == 0) && pv_float_term(&mut c, x) && !pv_float_non_nan(&facts, x) {
+        return false;
+    }
     mut steps := 0;
     r := pv_implies(&facts, rel, x, y, k, &mut steps);
     ab_charge(&mut c, AB_PROOF, steps);
     return r;
 }
 fn pv_holds_c(c: &mut C, facts: &Atom[], rel: u64, x: &[u8], y: &[u8], k: i64) -> bool {
+    if ((rel == 1) || (rel == 2)) && same(x, y) && (k == 0) && pv_float_term(&mut c, x) && !pv_float_non_nan(&facts, x) {
+        return false;
+    }
     mut steps := 0;
     r := pv_holds(&facts, rel, x, y, k, &mut steps);
     ab_charge(&mut c, AB_PROOF, steps);
@@ -23108,7 +23203,7 @@ fn path_starts_with_dir(path: &[u8], dir: &[u8]) -> bool {
     return (sep == 47) || (sep == 92);
 }
 fn compute_crate_root(c: &C, path: &[u8], in_std: u64) -> u8[] {
-    if (in_std != 0) || (in_std_dir(path) != 0) {
+    if (in_std != 0) || (in_std_dir(&c, path) != 0) {
         return copy_bytes(".std");
     }
     // 1. Walk up parent directories looking for grail.toml (package root).
@@ -29275,7 +29370,7 @@ fn fx_unit_replay(c: &mut C, data: &[u8], text_at: u64, at: u64, claim_alloc: u6
     c.fx_own_block[k] = own_b & 1;
     c.fx_own_suspend[k] = (own_b >> 1) & 1;
     c.fx_own_host[k] = (own_b >> 2) & 1;
-    c.fx_host_boundary[k] = (own_b >> 3) & 1;
+    c.fx_host_boundary[k] = (own_b >> 3) & 3;
     c.fx_det[k] = det;
     c.fx_block_thru[k] = 0;
     c.fx_host_thru[k] = 0;
@@ -29285,7 +29380,7 @@ fn fx_unit_replay(c: &mut C, data: &[u8], text_at: u64, at: u64, claim_alloc: u6
     c.fx_attr_block[k] = claim_block & 1;
     c.fx_attr_suspend[k] = (claim_block >> 1) & 1;
     c.fx_attr_host[k] = (claim_block >> 2) & 1;
-    if (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && (in_std_dir(site_path(&c, c.file)) == 0) {
+    if (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && (in_std_dir(&c, site_path(&c, c.file)) == 0) {
         c.fx_host_denied[k] = 1;
     } else {
         c.fx_host_denied[k] = 0;
@@ -31950,12 +32045,15 @@ fn require_declared_errors(c: &mut C, ret: u64) {
     }
 }
 fn has_mut_borrow_type(c: &mut C, ty0: u64, depth: u64) -> bool {
-    if (depth > 32) || (ty0 == 0) || (ty0 == NO_TYPE) || !is_type_id(ty0) {
+    if depth > 32 {
+        return true;
+    }
+    if (ty0 == 0) || (ty0 == NO_TYPE) || !is_type_id(ty0) {
         return false;
     }
     t := base_type(&mut c, ty0);
     k := ty_kind(&mut c, t);
-    if ((k == 7) || (k == 27)) && (ty_mode(&mut c, t) != 0) {
+    if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, t) != 0) {
         return true;
     }
     if (k == 20) && ((ty_mode(&mut c, t) & CLOSURE_FNMUT) != 0) {
@@ -31965,8 +32063,13 @@ fn has_mut_borrow_type(c: &mut C, ty0: u64, depth: u64) -> bool {
         return has_mut_borrow_type(&mut c, ty_arg(&mut c, t), depth + 1);
     }
     if k == 8 {
+        targs := type_args(&mut c, t);
+        for i in targs.len() {
+            if has_mut_borrow_type(&mut c, targs[i], depth + 1) {
+                return true;
+            }
+        }
         dd := ty_arg(&mut c, t);
-        first := c.decls[dd].first;
         count := c.decls[dd].count;
         for i in count {
             ft := field_type(&mut c, t, i);
@@ -37307,7 +37410,7 @@ fn ct_freeze(c: &mut C, want: u64) -> CTRes {
 
 fn ct_std_file(c: &mut C, file: u64) -> bool {
     path := file_path(&mut c, file);
-    if in_std_dir(path) != 0 {
+    if in_std_dir(&c, path) != 0 {
         return true;
     }
     mut cut := 0;
@@ -39307,26 +39410,45 @@ fn declares_module(text: &[u8]) -> bool {
     }
     return word_at_is(text, i, "module");
 }
-fn in_std_dir(path: &[u8]) -> u64 {
-    mut cut := 0;
-    mut found := 0;
-    for i in path.len() {
-        if (path[i] == 47) || (path[i] == 92) {
-            cut = i + 1;
-            found = 1;
+fn dir_has_std_marker(dir: &[u8]) -> bool {
+    mut p1 := u8[];
+    if dir.len() != 0 {
+        push_bytes(&mut p1, dir);
+        p1.push(47);
+    }
+    mut p2 := p1.copy();
+    mut p3 := p1.copy();
+    push_bytes(&mut p1, "core.grl");
+    push_bytes(&mut p2, "authority.grl");
+    push_bytes(&mut p3, "sync.grl");
+    return (host::exists(p1) != 0) && (host::exists(p2) != 0) && (host::exists(p3) != 0);
+}
+fn in_std_dir(c: &C, path: &[u8]) -> u64 {
+    dir := norm_dir_prefix(mod_dirname(path));
+    // If `--module-root` roots were configured, ONLY a file directly inside a configured stdlib root
+    // counts as stdlib (an attacker placing a decoy `core.grl` next to user code never qualifies).
+    mut has_std_root := false;
+    for i in c.mod_roots.len() {
+        r := norm_dir_prefix(c.mod_roots[i]);
+        if dir_has_std_marker(r) {
+            has_std_root = true;
+            if same(dir, r) {
+                return 1;
+            }
         }
     }
-    mut probe := u8[];
-    if found != 0 {
-        for i in cut {
-            probe.push(path[i]);
-        }
+    if has_std_root {
+        return 0;
     }
-    name := b"core.grl";
-    for i in name.len() {
-        probe.push(name[i]);
+    // Fallback when invoked without `--module-root` (e.g. direct bootstrap/self-host CLI):
+    // require directory name `lib` (or ending in `/lib`) containing core.grl, authority.grl, sync.grl.
+    is_lib_name := same(dir, "lib")
+        || ((dir.len() > 4) && ((dir[dir.len() - 4] == 47) || (dir[dir.len() - 4] == 92))
+            && (dir[dir.len() - 3] == 108) && (dir[dir.len() - 2] == 105) && (dir[dir.len() - 1] == 98));
+    if is_lib_name && dir_has_std_marker(dir) {
+        return 1;
     }
-    return host::exists(probe);
+    return 0;
 }
 // ---- module roots: the compiler resolves `use` (docs/design/module-resolution.md) ---------------
 //
@@ -39869,7 +39991,7 @@ fn resolve_modules(c: &mut C, offset: u64) {
     mut i := 2;
     while i < base {
         path := host::arg(i + offset);
-        if in_std_dir(path) != 0 {
+        if in_std_dir(&c, path) != 0 {
             dir := mod_dirname(path);
             mod_add_root(&mut c, dir);
         }
@@ -40000,7 +40122,7 @@ fn resolve_modules(c: &mut C, offset: u64) {
         // A script's own files only - those without a `module` line and outside std/. A declared
         // module (the standard library, the compiler, a package's modules) names what it uses with
         // `use`, so what it builds against never depends on which method names its text calls.
-        is_script := (in_std_dir(file) == 0) && (h.module.len() == 0);
+        is_script := (in_std_dir(&c, file) == 0) && (h.module.len() == 0);
         // A script also links what it names without a `use` line: a standard-library module written
         // as a path (`hash::fnv1a64`), `math` for a float method of its (`x.tan()`), and the modules
         // its `@derive(...)` needs.
@@ -40020,7 +40142,7 @@ fn resolve_modules(c: &mut C, offset: u64) {
             for w in wanted.len() {
                 if !mod_known(&c, wanted[w]) {
                     found := mod_find(&c, wanted[w]);
-                    if (found.len() != 0) && (in_std_dir(found) != 0) {
+                    if (found.len() != 0) && (in_std_dir(&c, found) != 0) {
                         c.mod_names.push(copy_bytes(wanted[w]));
                         c.mod_file_names.push(copy_bytes(wanted[w]));
                         c.mod_files.push(found.copy());
@@ -42583,8 +42705,34 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
     c.fx_attr_block[k] = claim_block & 1;
     c.fx_attr_suspend[k] = (claim_block >> 1) & 1;
     c.fx_attr_host[k] = (claim_block >> 2) & 1;
-    std_file := in_std_dir(site_path(&c, file)) != 0;
-    c.fx_host_boundary[k] = (same(c.module, "authority") && std_file).u64();
+    mut std_file := in_std_dir(&c, site_path(&c, file)) != 0;
+    if !std_file {
+        for si in c.iface_list.len() {
+            if (c.iface_list[si].std != 0) && same(c.iface_list[si].module, c.module) {
+                std_file = true;
+                break;
+            }
+        }
+    }
+    mut boundary: u64 = 0;
+    if same(c.module, "authority") && std_file {
+        is_root_forge := same(display, "environment") || same(display, "authority::environment")
+            || same(display, "open") || same(display, "open_read") || same(display, "open_write")
+            || same(display, "process") || same(display, "sockets") || same(display, "env")
+            || same(display, "Authority::open") || same(display, "Authority::open_read") || same(display, "Authority::open_write")
+            || same(display, "Authority::process") || same(display, "Authority::sockets") || same(display, "Authority::env")
+            || same(display, "authority::open") || same(display, "authority::open_read") || same(display, "authority::open_write")
+            || same(display, "authority::process") || same(display, "authority::sockets") || same(display, "authority::env")
+            || same(display, "authority::Authority::open") || same(display, "authority::Authority::open_read")
+            || same(display, "authority::Authority::open_write") || same(display, "authority::Authority::process")
+            || same(display, "authority::Authority::sockets") || same(display, "authority::Authority::env");
+        if is_root_forge {
+            boundary = 2;
+        } else {
+            boundary = 1;
+        }
+    }
+    c.fx_host_boundary[k] = boundary;
     if (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && !std_file {
         c.fx_host_denied[k] = 1;
     } else {
@@ -42661,7 +42809,11 @@ fn fx_is_host_root(name: &[u8]) -> bool {
         copy_bytes("f_host_tcp_connect"), copy_bytes("f_host_tcp_listen"), copy_bytes("f_host_tcp_bind"),
         copy_bytes("f_host_tcp_port"), copy_bytes("f_host_tcp_accept"),
         copy_bytes("f_host_pipe"), copy_bytes("f_host_read_fd"), copy_bytes("f_host_write_fd"),
-        copy_bytes("f_host_close"), copy_bytes("f_host_ready"), copy_bytes("f_host_wait_fd_until")
+        copy_bytes("f_host_close"), copy_bytes("f_host_ready"), copy_bytes("f_host_wait_fd_until"),
+        copy_bytes("f_host_now_ms"), copy_bytes("f_host_now_us"), copy_bytes("f_host_now_ns"), copy_bytes("f_host_wall_ms"),
+        copy_bytes("f_host_sleep_ms"), copy_bytes("f_host_sleep_until_ms"),
+        copy_bytes("rt_sleep_for"), copy_bytes("rt_sleep_now"), copy_bytes("rt_sleep_plain"),
+        copy_bytes("f_host_random_u64"), copy_bytes("f_host_random_bytes"), copy_bytes("rt_random_seed")
     ];
     for i in roots.len() {
         if same(name, roots[i]) {
@@ -42725,7 +42877,10 @@ const FX_AFFINE_LIVE: u64 = 1024;
 // move with it. The thread context (`thread::Ctx`) is not either: only a dedicated thread holds
 // one, and a wait there never moves the thread - it is still never `Send`.
 fn thread_affine(c: &mut C, ty: u64, trail: &mut u64[], depth: u64) -> bool {
-    if (64 < depth) || (ty >= c.types.len()) {
+    if 64 < depth {
+        return true;
+    }
+    if ty >= c.types.len() {
         return false;
     }
     k := ty_kind(&mut c, ty);
@@ -42740,8 +42895,8 @@ fn thread_affine(c: &mut C, ty: u64, trail: &mut u64[], depth: u64) -> bool {
         return (ty_mode(&mut c, ty) & CLOSURE_AFFINE) != 0;
     }
     // A view of bytes has no element type (arg 0); every other container holds its argument.
-    if (k == 6) || (k == 7) || (k == 10) || (k == 13) || (k == 27) || (k == 28) || (k == 32) || (k == 35)
-        || (k == 38) || (k == 39) {
+    if (k == 6) || (k == 7) || (k == 10) || (k == 13) || (k == 14) || (k == 16) || (k == 27) || (k == 28)
+        || (k == 29) || (k == 32) || (k == 35) || (k == 38) || (k == 39) {
         return thread_affine(&mut c, arg, &mut trail, depth + 1);
     }
     if (k != 8) && (k != 20) {
@@ -42822,6 +42977,45 @@ fn fx_affine_live(c: &mut C) -> bool {
         slot := c.locals[i].id;
         place := place_of(&mut c, slot);
         if (place == 0) || (ownership::status(&c.check, place) != 2) {
+            return true;
+        }
+    }
+    // Also check live temporary resources (e.g., `use_it(make_affine(), suspending_call())`),
+    // skipping slots already inspected as non-Drop dead locals above.
+    for r in c.resources.len() {
+        rty := c.resources[r].ty;
+        if (rty < 5) || (rty >= c.types.len()) {
+            continue;
+        }
+        place := c.resources[r].place;
+        if place == 0 {
+            continue;
+        }
+        st := ownership::status(&c.check, place);
+        if (st == 0) || (st == 2) {
+            continue;
+        }
+        if (rty >= c.fx_pin_types.len()) || (c.fx_pin_types[rty] == 0) {
+            while c.fx_pin_types.len() <= rty {
+                c.fx_pin_types.push(0);
+            }
+            c.fx_pin_types[rty] = 1 + is_thread_affine(&mut c, rty).u64();
+        }
+        if c.fx_pin_types[rty] != 2 {
+            continue;
+        }
+        rslot := c.resources[r].slot;
+        mut is_dead_local := false;
+        for i in c.locals.len() {
+            if c.locals[i].id == rslot {
+                if (c.locals[i].last < c.pos) && ((c.loop_end == 0) || (c.locals[i].born >= c.loop_start))
+                    && !needs_drop(&mut c, rty) {
+                    is_dead_local = true;
+                }
+                break;
+            }
+        }
+        if !is_dead_local {
             return true;
         }
     }
@@ -43331,10 +43525,21 @@ fn fx_callee_block(c: &C, k: u64) -> u64 {
 }
 fn fx_callee_host(c: &C, k: u64) -> u64 {
     kk := k - 1;
+    if c.fx_fail_entry[kk] != 0 {
+        return 0;
+    }
     if (c.fx_body[kk] != 0) || (c.fx_row[kk] != 0) {
         return c.fx_host[kk];
     }
-    return 0;
+    if c.fx_attr_host[kk] != 0 {
+        return 0;
+    }
+    sym := c.fx_syms[kk][..];
+    off := ((sym.len() != 0) && (sym[0] == 95)).u64();
+    if starts_with(sym[off..], "rt_") || starts_with(sym[off..], "f_host_") {
+        return fx_is_host_root(sym[off..]).u64();
+    }
+    return 1;
 }
 // The name a call to C symbol `symbol` records its edge under (fx_edge).
 fn fx_c_symbol(c: &C, symbol: &[u8]) -> u8[] {
@@ -43414,7 +43619,7 @@ fn fx_det_float_bits(c: &mut C) {
     if c.fx_cur == 0 {
         return;
     }
-    if in_std_dir(site_path(&c, c.file)) != 0 {
+    if in_std_dir(&c, site_path(&c, c.file)) != 0 {
         return;
     }
     fx_det_local(&mut c, DET_FLOAT_BITS);
@@ -43530,7 +43735,9 @@ fn fx_solve(c: &mut C) {
         c.fx_panic[i] = c.fx_own_panic[i];
         c.fx_block[i] = c.fx_own_block[i];
         c.fx_suspend[i] = c.fx_own_suspend[i];
-        if c.fx_host_boundary[i] != 0 {
+        if c.fx_host_boundary[i] == 2 {
+            c.fx_host[i] = 2;
+        } else if c.fx_host_boundary[i] != 0 {
             c.fx_host[i] = 0;
         } else {
             c.fx_host[i] = c.fx_own_host[i];
@@ -43658,7 +43865,15 @@ fn fx_solve(c: &mut C) {
             db[from] = 1;
             set = 1;
         }
-        if c.fx_host_boundary[from] == 0 {
+        if c.fx_host_boundary[from] == 2 {
+            // Root-authority constructors forge an ambient grant: denied in `@no_host` (bit 2),
+            // permitted in `--deny-ambient-host` entrypoints (bit 1 stays clear).
+            if (c.fx_host[from] & 2) == 0 {
+                c.fx_host[from] = c.fx_host[from] | 2;
+                dh[from] = 1;
+                set = 1;
+            }
+        } else if c.fx_host_boundary[from] == 0 {
             mut ho := 0;
             if fx_is_host_root(name[off..]) {
                 ho = 1;
@@ -43666,17 +43881,23 @@ fn fx_solve(c: &mut C) {
             if ((kind & 128) != 0) && !((to != 0) && (c.fx_body[to - 1] == 0) && (c.fx_attr_host[to - 1] != 0)) {
                 ho = 1;
             }
-            if (to != 0) && (c.fx_body[to - 1] == 0) && (fx_callee_host(&c, to) != 0) {
-                ho = 1;
+            if (to != 0) && (c.fx_body[to - 1] == 0) {
+                ch := fx_callee_host(&c, to);
+                if ch != 0 {
+                    ho = ho | ch;
+                }
             }
-            if (ho != 0) && (c.fx_host[from] == 0) {
-                c.fx_host[from] = 1;
-                dh[from] = 1;
+            if (ho != 0) && ((c.fx_host[from] & ho) != ho) {
+                c.fx_host[from] = c.fx_host[from] | ho;
+                if dh[from] == 0 {
+                    dh[from] = 1;
+                }
                 set = 1;
             }
             if (to == 0) && ((kind & 1) != 0) && ((kind & 128) == 0) && ((kind & FX_EDGE_NO_HOST) == 0) && !fx_is_host_root(name[off..]) {
                 if c.fx_host_ind[from] == 0 {
                     c.fx_host_ind[from] = e + 1;
+                    set = 1;
                 }
             }
         }
@@ -43731,9 +43952,11 @@ fn fx_solve(c: &mut C) {
                 c.fx_det_via[from] = e + 1;
                 set = 1;
             }
-            if (c.fx_host[k] != 0) && (c.fx_host[from] == 0) && (c.fx_host_boundary[from] == 0) {
-                c.fx_host[from] = 1;
-                dh[from] = dh[k] + 1;
+            if (c.fx_host[k] != 0) && ((c.fx_host[from] & c.fx_host[k]) != c.fx_host[k]) && (c.fx_host_boundary[from] == 0) {
+                c.fx_host[from] = c.fx_host[from] | c.fx_host[k];
+                if dh[from] == 0 {
+                    dh[from] = dh[k] + 1;
+                }
                 set = 1;
             }
             if (c.fx_host_ind[k] != 0) && (c.fx_host_ind[from] == 0) && (c.fx_host_boundary[from] == 0) {
@@ -44500,7 +44723,7 @@ fn fx_report(c: &mut C) {
                 // called into the library.
                 mut site := e;
                 for unused in 8 {
-                    if in_std_dir(site_path(&c, c.fx_edge_file[site])) == 0 {
+                    if in_std_dir(&c, site_path(&c, c.fx_edge_file[site])) == 0 {
                         break;
                     }
                     body := c.fx_edge_from[site];
@@ -44684,7 +44907,12 @@ fn fx_report(c: &mut C) {
         fx_fail_in(&mut c, k, at_file, at_pos, msg);
     }
     for k in c.fx_syms.len() {
-        if (k >= c.fx_host_denied.len()) || (c.fx_body[k] == 0) || (c.fx_host_denied[k] == 0) || (c.fx_host[k] == 0) {
+        if (k >= c.fx_host_denied.len()) || (c.fx_body[k] == 0) || (c.fx_host_denied[k] == 0) {
+            continue;
+        }
+        has_ambient := (c.fx_host[k] & 1) != 0;
+        has_ind := c.fx_host_ind[k] != 0;
+        if !has_ambient && !has_ind {
             continue;
         }
         mut msg := copy_bytes("ambient host access is denied in `");
@@ -44693,18 +44921,31 @@ fn fx_report(c: &mut C) {
         } else {
             push_bytes(&mut msg, c.fx_syms[k]);
         }
-        push_bytes(&mut msg, "`: calls ");
-        push_bytes(&mut msg, fx_chain_host(&mut c, k, 8));
-        push_bytes(&mut msg, "\n = add `use host;` to this module or call the gated authority:: functions (--deny-ambient-host)");
         mut at_file := c.fx_fn_file[k];
         mut at_pos := c.fx_fn_pos[k];
-        if c.fx_host_edge[k] != 0 {
-            he := c.fx_host_edge[k] - 1;
+        if has_ambient {
+            push_bytes(&mut msg, "`: calls ");
+            push_bytes(&mut msg, fx_chain_host(&mut c, k, 8));
+            push_bytes(&mut msg, "\n = add `use host;` to this module or call the gated authority:: functions (--deny-ambient-host)");
+            if c.fx_host_edge[k] != 0 {
+                he := c.fx_host_edge[k] - 1;
+                at_file = c.fx_edge_file[he];
+                at_pos = c.fx_edge_pos[he];
+            } else if c.fx_host_thru[k] != 0 {
+                at_file = fx_edge_file_of(&mut c, k, c.fx_host_thru[k]);
+                at_pos = fx_edge_pos_of(&mut c, k, c.fx_host_thru[k]);
+            }
+        } else {
+            he := c.fx_host_ind[k] - 1;
+            push_bytes(&mut msg, "`: makes an indirect call that may perform ambient host I/O");
+            if c.fx_edge_why[he].len() != 0 {
+                push_bytes(&mut msg, " (the target is ");
+                push_bytes(&mut msg, c.fx_edge_why[he]);
+                push_bytes(&mut msg, ")");
+            }
+            push_bytes(&mut msg, "\n = bound the callable with `no_host` (`Fn<no_host>(..)`, `fn<no_host>(..)`), or add `use host;` (--deny-ambient-host)");
             at_file = c.fx_edge_file[he];
             at_pos = c.fx_edge_pos[he];
-        } else if c.fx_host_thru[k] != 0 {
-            at_file = fx_edge_file_of(&mut c, k, c.fx_host_thru[k]);
-            at_pos = fx_edge_pos_of(&mut c, k, c.fx_host_thru[k]);
         }
         fx_fail_in(&mut c, k, at_file, at_pos, msg);
     }
@@ -44927,56 +45168,94 @@ fn fx_bounded_loop(c: &mut C, n: u64) {
         fail(&mut c, msg);
         return;
     }
-    // The body: the counter may only be assigned by its own increment, and that increment has to be a
-    // positive constant step.
+    // The body: the counter may only be assigned by its own unconditional top-level positive
+    // constant increment (ending at `;` or `}`), never mutably borrowed (`&mut i`), and never
+    // skipped by a `continue` before the increment runs.
     body_lo := cond_hi;
     body_hi := fx_match_brace(&mut c, body_lo, c.toks.len());
     mut step := 0;
     mut bad := 0;
+    mut bdepth: i64 = 0;
+    mut pdepth: i64 = 0;
+    mut seen_continue := false;
     mut q := body_lo + 1;
     while q < body_hi {
+        qk := kind_at(&mut c, q);
+        if qk == 123 { bdepth += 1; }
+        if qk == 125 { bdepth -= 1; }
+        if (qk == 40) || (qk == 91) { pdepth += 1; }
+        if (qk == 41) || (qk == 93) { pdepth -= 1; }
         t := tok_text(&mut c, q);
-        if same(t, name) {
+        if same(t, "continue") {
+            seen_continue = true;
+        }
+        if same(t, name) && ((q == body_lo + 1) || (kind_at(&mut c, q - 1) != 46)) {
+            // Reject `&mut i` / `&mut (i)` anywhere in the loop body.
+            mut prev := q;
+            while (prev > body_lo + 1) && (kind_at(&mut c, prev - 1) == 40) {
+                prev -= 1;
+            }
+            if (prev > body_lo + 1) && same(tok_text(&mut c, prev - 1), "mut") {
+                if (prev > body_lo + 2) && (kind_at(&mut c, prev - 2) == 38) {
+                    bad = 1;
+                }
+            }
             mut op := u8[];
             if q + 1 < body_hi {
                 op = tok_text(&mut c, q + 1);
             }
             if fx_assign_op(op) != 0 {
                 mut good := 0;
+                mut step_k := 0;
                 if same(op, "+=") {
-                    if q + 2 < body_hi {
+                    if q + 3 <= body_hi {
                         val := tok_text(&mut c, q + 2);
-                        if pv_digits(val) {
+                        endk := kind_at(&mut c, q + 3);
+                        if pv_digits(val) && ((endk == 59) || (endk == 125)) {
                             k := literal_value(&mut c, val);
                             if k != 0 {
-                                if step == 0 {
-                                    step = k;
-                                }
+                                step_k = k;
                                 good = 1;
                             }
                         }
                     }
                 }
                 if same(op, "=") {
-                    if q + 4 < body_hi {
+                    if q + 5 <= body_hi {
                         again := tok_text(&mut c, q + 2);
                         plus := tok_text(&mut c, q + 3);
                         val := tok_text(&mut c, q + 4);
-                        if same(again, name) && same(plus, "+") {
-                            if pv_digits(val) {
-                                k := literal_value(&mut c, val);
-                                if k != 0 {
-                                    if step == 0 {
-                                        step = k;
-                                    }
-                                    good = 1;
-                                }
+                        endk := kind_at(&mut c, q + 5);
+                        if same(again, name) && same(plus, "+") && pv_digits(val) && ((endk == 59) || (endk == 125)) {
+                            k := literal_value(&mut c, val);
+                            if k != 0 {
+                                step_k = k;
+                                good = 1;
                             }
                         }
                     }
                 }
                 if good == 0 {
                     bad = 1;
+                } else if (bdepth == 0) && (pdepth == 0) && !seen_continue && (step == 0) {
+                    // Only count an unconditional top-level increment (before any `continue` and
+                    // outside nested blocks/closures).
+                    mut in_closure := false;
+                    mut scan := q;
+                    while scan > body_lo + 1 {
+                        scan -= 1;
+                        sk := kind_at(&mut c, scan);
+                        if (sk == 59) || (sk == 123) || (sk == 125) {
+                            break;
+                        }
+                        if sk == 124 {
+                            in_closure = true;
+                            break;
+                        }
+                    }
+                    if !in_closure {
+                        step = step_k;
+                    }
                 }
             }
         }
@@ -45099,9 +45378,10 @@ fn fx_bounded_for(c: &mut C, n: u64, start: u64) {
 // The iterations a `while` condition allows: `i < K` and `i <= K` with a constant `K`, or a parameter
 // the enclosing function's `where` bounds (`n: u64 where n <= 16`). 0 when neither holds.
 fn fx_bound_value(c: &mut C, bound: &[u8], rel: u64) -> u64 {
+    inclusive := (rel == 1) || (rel == 3);
     if pv_digits(bound) {
         mut k := literal_value(&mut c, bound);
-        if rel == 1 {
+        if inclusive {
             return k + 1;
         }
         return k;
@@ -45131,7 +45411,13 @@ fn fx_bound_value(c: &mut C, bound: &[u8], rel: u64) -> u64 {
                         if pv_digits(item.b) {
                             mut k := literal_value(&mut c, item.b);
                             if item.rel == 1 {
-                                k = k + 1;
+                                // `bound <= B`: `i < bound` runs at most `B` iterations, `i <= bound` runs `B + 1`.
+                                if inclusive {
+                                    k = k + 1;
+                                }
+                            } else if !inclusive && (k > 0) {
+                                // `bound < B`: `i < bound` runs at most `B - 1`, `i <= bound` runs `B`.
+                                k = k - 1;
                             }
                             if (out == 0) || (k < out) {
                                 out = k;
@@ -88550,8 +88836,8 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
         mut susp := iface_r1(&mut p);
         bt := iface_rs(&mut p);
         det := iface_r1(&mut p);
-        // The suspend byte carries affinity in bit 1 and ambient host access in bit 2.
-        host_fx := (susp >> 2) & 1;
+        // The suspend byte carries affinity in bit 1 and host access flags (ambient=1, root-ctor=2) in bits 2..3.
+        host_fx := (susp >> 2) & 3;
         affine := (susp >> 1) & 1;
         susp = susp & 1;
         if p.phase == 0 {
@@ -88585,8 +88871,11 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
             if affine != 0 {
                 push_bytes(&mut p.rtext, " holds-affine-across-suspension");
             }
-            if host_fx != 0 {
+            if (host_fx & 1) != 0 {
                 push_bytes(&mut p.rtext, " host");
+            }
+            if (host_fx & 2) != 0 {
+                push_bytes(&mut p.rtext, " host-root");
             }
         }
         if p.phase == 2 {
@@ -91823,7 +92112,7 @@ pub fn main() -> u64 {
                         IModule {
                             module: module_copy(&mut c),
                             path: path.copy(),
-                            std: in_std_dir(path),
+                            std: in_std_dir(&c, path),
                             unsafe: c.raw,
                             host: 0
                         }

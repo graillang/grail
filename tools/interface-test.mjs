@@ -31,7 +31,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fastDigest } from './store-hash.mjs';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { assemble, buildCompiler, command, compilerSources, emulations, hostTarget, linkInputs, root, targetName, triples } from './native.mjs';
@@ -1511,17 +1511,30 @@ function proveEffectsTravel() {
 // `impl<T> T[] { ... }`) are part of a module's public surface, so its interface must carry them or
 // an importer compiled against the interface cannot call a method the module publishes - a `pub`
 // method silently lost to separate compilation, which reads as the importer's own mistake.
+function stageStdlibDir(dest) {
+  mkdirSync(dest, { recursive: true });
+  const realLib = join(root, 'lib');
+  for (const name of readdirSync(realLib)) {
+    if (name.endsWith('.grl')) {
+      copyFileSync(join(realLib, name), join(dest, name));
+    }
+  }
+}
+
 function proveWrittenInherent() {
   const directory = join(work, 'written_inherent');
   mkdirSync(directory, { recursive: true });
   const ifaces = join(directory, 'ifaces');
   mkdirSync(ifaces, { recursive: true });
-  const lib = join(root, 'tests/std/arithmetic.grl');
+  // Stage the fixture inside a copy of the configured stdlib `--module-root` so `in_std_dir`
+  // recognizes it as a standard module without trusting arbitrary decoy `core.grl` markers.
+  const stdDir = join(directory, 'std-lib');
+  stageStdlibDir(stdDir);
+  const lib = join(stdDir, 'arithmetic.grl');
+  copyFileSync(join(root, 'tests/std/arithmetic.grl'), lib);
   const user = join(root, 'tests/interfaces/written_inherent_user.grl');
   const libFiles = [lib, runtime, platform];
-  // The fixture is a standard module (beside tests/std/core.grl, a marker), so its directory is a
-  // module root by location; lib/ comes first, so `core` and `scalar` are the real ones.
-  const stdRoot = ['--module-root', join(root, 'lib')];
+  const stdRoot = ['--module-root', stdDir];
   // The emitting run has no entry: a library module has no `main`.
   const emitRun = compile(libFiles, join(directory, 'emit'), [...stdRoot, '--emit-interface', ifaces, '--no-entry']);
   assert.equal(emitRun.status, 0, `written inherent: emitting the library interface failed\n${emitRun.output}`);
@@ -1544,20 +1557,20 @@ function proveWrittenInherent() {
   // question with a legitimately emitted interface instead.)
   const without = join(directory, 'without');
   mkdirSync(without, { recursive: true });
-  const withoutLib = join(without, 'arithmetic.grl');
-  // A standard module, as tests/std/arithmetic.grl is: only the standard library writes inherent
-  // impls on built-in types, and a module beside core.grl is one (in_std_dir).
-  writeFileSync(join(without, 'core.grl'), readFileSync(join(root, 'tests/std/core.grl'), 'utf8'));
+  const withoutStd = join(without, 'std-lib');
+  stageStdlibDir(withoutStd);
+  const withoutLib = join(withoutStd, 'arithmetic.grl');
+  const withoutStdRoot = ['--module-root', withoutStd];
   writeFileSync(withoutLib, readFileSync(lib, 'utf8').replace(/impl u8\[\] \{[\s\S]*?\n\}\n/, ''));
   const withoutIfaces = join(without, 'ifaces');
   mkdirSync(withoutIfaces, { recursive: true });
-  const emitWithout = compile([withoutLib, runtime, platform], join(without, 'emit'), [...stdRoot, '--emit-interface', withoutIfaces, '--no-entry']);
+  const emitWithout = compile([withoutLib, runtime, platform], join(without, 'emit'), [...withoutStdRoot, '--emit-interface', withoutIfaces, '--no-entry']);
   assert.equal(emitWithout.status, 0, `written inherent: emitting the reduced library failed\n${emitWithout.output}`);
   assert.ok(
     !dump(join(withoutIfaces, 'arithmetic.iface')).includes('inherent_type bytes '),
     'written inherent: the reduced library still published an `inherent_type bytes` section',
   );
-  const stripped = compile([user, runtime, platform], join(without, 'build'), [...stdRoot, '--use', withoutIfaces]);
+  const stripped = compile([user, runtime, platform], join(without, 'build'), [...withoutStdRoot, '--use', withoutIfaces]);
   assert.equal(stripped.status, 1, 'written inherent: the consumer built against an interface with no such section');
   assert.match(
     stripped.output,
