@@ -2,19 +2,23 @@ module iter;
 
 use core;
 
-// Lazy iteration. `Iter<T>` is a closure that produces the next item or None; its `next` method
-// makes it iterable by `for x in it` (the iterator protocol: any record with
-// `fn next(&mut self) -> T?`). Adapters wrap one iterator in another, so nothing runs and
-// nothing is allocated until a loop or `collect` pulls items through.
+// Lazy iteration. `Iter<T>` is a type-erased closure iterator (for `from_fn`, `dyn Iterator`, or
+// storing heterogeneous iterators in a field). Typed adapters (`SliceIter`, `Map`, `Filter`,
+// `FilterMap`, `FlatMap`, `Take`, `Skip`, `TakeWhile`, `SkipWhile`, `StepBy`, `Enumerate`, `Zip`,
+// `Chain`) compose with zero heap allocation and full specialization via default methods on
+// `interface Iterator`.
 pub struct Iter<T> {
     pub step: ^FnMut() -> T?
 }
 
 // The iterator interface: anything with a `next` that yields its items (Rust's Iterator). Generic
-// code takes `I: iter::Iterator` and names the item type `I::Item`.
+// code takes `I: iter::Iterator` and names the item type `I::Item`. Every adapter and consumer is
+// defined once here as a zero-cost default method returning a concrete generic struct over `Self`,
+// and `for x in it` / `for x in &mut it` work on any `impl iter::Iterator` directly.
 pub interface Iterator {
     type Item;
     fn next(&mut self) -> Self::Item?;
+
     // Every item combined into one value, starting from `init`. Adapters override it to pass a
     // composed callback down to the iterator they wrap (internal iteration, as Rust's `fold`): the
     // whole chain then runs as the innermost iterator's one loop, which the optimiser can vectorise,
@@ -27,6 +31,143 @@ pub interface Iterator {
             acc = f(acc, x);
         }
         acc
+    }
+
+    fn map<U, F: FnMut(Self::Item) -> U>(self, f: keep F) -> Map<Self, U, F> {
+        Map { it: self, f }
+    }
+
+    fn filter<F: FnMut((&Self::Item)) -> bool>(self, keep: keep F) -> Filter<Self, F> {
+        Filter { it: self, keep }
+    }
+
+    fn filter_map<U, F: FnMut(Self::Item) -> U?>(self, f: keep F) -> FilterMap<Self, U, F> {
+        FilterMap { it: self, f }
+    }
+
+    fn flat_map<U: Iterator, F: FnMut(Self::Item) -> U>(self, f: keep F) -> FlatMap<Self, U, F> {
+        FlatMap { it: self, f, cur: None }
+    }
+
+    fn take(self, n: u64) -> Take<Self> {
+        Take { it: self, left: n }
+    }
+
+    fn skip(self, n: u64) -> Skip<Self> {
+        Skip { it: self, skip: n }
+    }
+
+    fn take_while<F: FnMut((&Self::Item)) -> bool>(self, pred: keep F) -> TakeWhile<Self, F> {
+        TakeWhile { it: self, pred, done: false }
+    }
+
+    fn skip_while<F: FnMut((&Self::Item)) -> bool>(self, pred: keep F) -> SkipWhile<Self, F> {
+        SkipWhile { it: self, pred, skipping: true }
+    }
+
+    fn step_by(self, step: u64) -> StepBy<Self> {
+        if step == 0 { panic("step_by requires step > 0"); }
+        StepBy { it: self, step, first: true }
+    }
+
+    fn enumerate(self) -> Enumerate<Self> {
+        Enumerate { it: self, at: 0 }
+    }
+
+    fn zip<B: Iterator>(self, other: B) -> Zip<Self, B> {
+        Zip { a: self, b: other }
+    }
+
+    fn chain<B: Iterator<Item = Self::Item>>(self, other: B) -> Chain<Self, B> {
+        Chain { a: self, b: other, first_done: false }
+    }
+
+    fn collect(self) -> Self::Item[] {
+        mut src := self;
+        mut out: Self::Item[] = [];
+        while let Some(x) = src.next() {
+            out.push(x);
+        }
+        out
+    }
+
+    fn count(self) -> u64 {
+        self.fold(0, |n: u64, _: Self::Item| -> u64 n + 1)
+    }
+
+    fn reduce<G: FnMut(Self::Item, Self::Item) -> Self::Item>(self, f: G) -> Self::Item? {
+        mut src := self;
+        first := src.next()?;
+        Some(fold_all<Self, Self::Item, G>(src, first, f))
+    }
+
+    fn for_each<G: FnMut(Self::Item) -> ()>(self, f: G) {
+        mut src := self;
+        mut call := f;
+        while let Some(x) = src.next() {
+            call(x);
+        }
+    }
+
+    fn any<G: FnMut(Self::Item) -> bool>(self, test: G) -> bool {
+        mut src := self;
+        mut t := test;
+        while let Some(x) = src.next() {
+            if t(x) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn all<G: FnMut(Self::Item) -> bool>(self, test: G) -> bool {
+        mut src := self;
+        mut t := test;
+        while let Some(x) = src.next() {
+            if !t(x) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn find<G: FnMut((&Self::Item)) -> bool>(self, test: keep G) -> Self::Item? {
+        mut kept := Filter { it: self, keep: test };
+        kept.next()
+    }
+
+    fn position<G: FnMut((&Self::Item)) -> bool>(self, test: G) -> u64? {
+        mut src := self;
+        mut t := test;
+        mut i := 0;
+        while let Some(x) = src.next() {
+            (kept, _) := tested(&mut t, x);
+            if kept {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn nth(&mut self, n: u64) -> Self::Item? {
+        mut rem := n;
+        while rem > 0 {
+            if let None = self.next() {
+                return None;
+            }
+            rem -= 1;
+        }
+        self.next()
+    }
+
+    fn last(self) -> Self::Item? {
+        mut src := self;
+        mut out: Self::Item? = None;
+        while let Some(x) = src.next() {
+            out = Some(x);
+        }
+        out
     }
 }
 
@@ -311,20 +452,14 @@ pub fn upto_inclusive(lo: u64, hi: u64) -> Iter<u64> {
     } }
 }
 
-// ---- Typed adapters (docs/design/dyn-and-callable-bounds.md, 2c) --------------------------------
-// The same chain as `Iter`'s methods, but each adapter is its own type holding its callback by its
-// own closure type (`F: FnMut(..)`), so a chain is one nested type, fully specialised: every `next`
-// and every callback is a direct call, and nothing is allocated per element. `Iter<T>` stays the
-// erased form - for `from_fn`, `dyn Iterator`, or an iterator kept in a field.
-//
-//     total := v.iter().map(|x: &u64| -> u64 x.* * 2).filter(|x: &u64| -> bool *x % 3 == 0)
-//         .fold(0, |s: u64, x: u64| -> u64 s + x);
 
-// The elements of a vector, a view or a slice by reference, in order: `v.iter()`, a method of every
-// `T[]`, `&T[]` and `&[T]` that needs no `use` line. The vector stays borrowed, and usable, while
-// the iterator or any item it handed out is in use. Its `fold` is a counted index loop, so a chain of
-// adapters folded over it (`collect`, `count`, `fold`) is one loop the optimiser can unroll and
-// vectorise.
+// ---- Zero-cost typed adapters ------------------------------------------------------------------
+// Each adapter is a concrete struct holding its upstream iterator and callback by its concrete
+// closure type (`F: FnMut(..)`). All adapter and consumer methods come from `interface Iterator`
+// once, with zero per-adapter boilerplate; `SliceIter`, `Map`, `Filter`, `FilterMap`, `Take`,
+// `Skip`, and `Enumerate` override `fold` (and `collect`/`count` on `SliceIter`) for internal
+// iteration speed.
+
 @move pub struct SliceIter<a, T> {
     pub v: &a [T],
     pub at: u64
@@ -361,30 +496,7 @@ impl<a, T> Iterator for SliceIter<a, T> {
         }
         acc
     }
-}
-impl<a, T> SliceIter<a, T> {
-    pub fn next(&mut self) -> (&a T)? {
-        if self.at < self.v.len() {
-            p := self.at;
-            self.at = p + 1;
-            return Some(&self.v[p]);
-        }
-        None
-    }
-    pub fn map<V, G: FnMut((&a T)) -> V>(self, g: keep G) -> Map<SliceIter<a, T>, V, G> {
-        Map { it: self, f: g }
-    }
-    pub fn filter<G: FnMut((&(&a T))) -> bool>(self, keep: keep G) -> Filter<SliceIter<a, T>, G> {
-        Filter { it: self, keep }
-    }
-    pub fn take(self, n: u64) -> Take<SliceIter<a, T>> {
-        Take { it: self, left: n }
-    }
-    pub fn enumerate(self) -> Enumerate<SliceIter<a, T>> {
-        Enumerate { it: self, at: 0 }
-    }
-    // A counted loop over the slice: no `next` call per item.
-    pub fn collect(self) -> (&a T)[] {
+    fn collect(self) -> (&a T)[] {
         v := self.v;
         mut out: (&a T)[] = [];
         mut i := self.at;
@@ -394,35 +506,11 @@ impl<a, T> SliceIter<a, T> {
         }
         out
     }
-    pub fn count(self) -> u64 {
+    fn count(self) -> u64 {
         self.v.len() - self.at
     }
-    pub fn any<G: FnMut((&a T)) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if t(x) {
-                return true;
-            }
-        }
-        false
-    }
-    pub fn all<G: FnMut((&a T)) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if !t(x) {
-                return false;
-            }
-        }
-        true
-    }
-    pub fn find<G: FnMut((&(&a T))) -> bool>(self, test: keep G) -> (&a T)? {
-        mut kept := self.filter(test);
-        kept.next()
-    }
 }
-// Each adapter names its item type (`U`, `T`), so the next adapter's callback is typed by it.
+
 pub struct Map<I, U, F> {
     pub it: I,
     pub f: F
@@ -446,6 +534,7 @@ impl<I: Iterator, U, F: FnMut(I::Item) -> U> Iterator for Map<I, U, F> {
         self.it.fold(init, |a: A, x: I::Item| -> A h(a, m(x)))
     }
 }
+
 pub struct Filter<I, F> {
     pub it: I,
     pub keep: F
@@ -467,177 +556,56 @@ impl<I: Iterator, F: FnMut((&I::Item)) -> bool> Iterator for Filter<I, F> {
         self.it.fold(init, |a: A, x: I::Item| -> A filter_step(&mut k, &mut h, a, x))
     }
 }
-// A filter's test of one item, from code generic over the item type `T`. The item is a parameter of
-// type `T` here, so `&x` is a `&T` - for `v.iter()`'s items a `&&T`, as the predicate takes - where
-// written on an item the adapter holds as its concrete type it would reborrow the reference to a
-// `&T`. It is handed back with the answer, so an owned item is not consumed.
-fn tested<b, T, K: FnMut((&T)) -> bool>(keep: &b mut K, x: T) -> (bool, T) {
-    kept := keep(&x);
-    (kept, x)
+
+pub struct FilterMap<I, U, F> {
+    pub it: I,
+    pub f: F
 }
-// One step of a filtered fold: the item goes on to `step` when `keep` accepts it.
-fn filter_step<b, d, T, A, K: FnMut((&T)) -> bool, H: FnMut(A, T) -> A>(
-    keep: &b mut K,
-    step: &d mut H,
-    acc: A,
-    x: T
-) -> A {
-    if keep(&x) {
-        return step(acc, x);
-    }
-    acc
-}
-// Each adapter's step is written twice - in its `Iterator` impl and in the inherent `next` a `for`
-// loop calls - so neither path forwards through the other: the native optimiser does not inline a
-// non-leaf call yet. When /root/xinline's early inlining lands, keep one body, make the other
-// forward to it, and check in the asm that the hop is inlined away (docs/design/
-// dyn-and-callable-bounds.md 5.1).
-// The adapters chain as methods on each other, ending in `fold` (the Iterator interface's, which
-// each adapter overrides) or a `while let` loop.
-// (An inherent block over an adapter states the same parameters and bounds as its Iterator impl.)
-impl<I: Iterator, U, F: FnMut(I::Item) -> U> Map<I, U, F> {
-    pub fn next(&mut self) -> U? {
-        match self.it.next() {
-            Some(x) => {
-                g := &mut self.f;
-                return Some(g(x));
-            },
-            None => {
-                return None;
-            }
-        }
-    }
-    pub fn map<V, G: FnMut(U) -> V>(self, g: keep G) -> Map<Map<I, U, F>, V, G> {
-        Map { it: self, f: g }
-    }
-    pub fn filter<G: FnMut((&U)) -> bool>(self, keep: keep G) -> Filter<Map<I, U, F>, G> {
-        Filter { it: self, keep }
-    }
-    pub fn take(self, n: u64) -> Take<Map<I, U, F>> {
-        Take { it: self, left: n }
-    }
-    pub fn enumerate(self) -> Enumerate<Map<I, U, F>> {
-        Enumerate { it: self, at: 0 }
-    }
-    // Through the wrapped iterator's `fold`, so the chain stays its one loop.
-    pub fn collect(self) -> U[] {
-        mut m := self.f;
-        mut out: U[] = [];
-        return self.it.fold(out, |acc: U[], x: I::Item| -> U[] {
-            mut o := acc;
-            o.push(m(x));
-            o
-        });
-    }
-    pub fn count(self) -> u64 {
-        mut m := self.f;
-        return self.it.fold(0, |n: u64, x: I::Item| -> u64 {
-            y := m(x);
-            n + 1
-        });
-    }
-    pub fn any<G: FnMut(U) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if t(x) {
-                return true;
-            }
-        }
-        false
-    }
-    pub fn all<G: FnMut(U) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if !t(x) {
-                return false;
-            }
-        }
-        true
-    }
-    pub fn find<G: FnMut((&U)) -> bool>(self, test: G) -> U? {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            (hit, item) := tested(&mut t, x);
-            if hit {
-                return Some(item);
-            }
-        }
-        None
-    }
-}
-impl<I: Iterator, F: FnMut((&I::Item)) -> bool> Filter<I, F> {
-    pub fn next(&mut self) -> I::Item? {
+impl<I: Iterator, U, F: FnMut(I::Item) -> U?> Iterator for FilterMap<I, U, F> {
+    type Item = U;
+    fn next(&mut self) -> U? {
         while let Some(x) = self.it.next() {
-            (kept, item) := tested(&mut self.keep, x);
-            if kept {
-                return Some(item);
+            g := &mut self.f;
+            if let Some(y) = g(x) {
+                return Some(y);
             }
         }
         None
     }
-    pub fn map<V, G: FnMut(I::Item) -> V>(self, g: keep G) -> Map<Filter<I, F>, V, G> {
-        Map { it: self, f: g }
-    }
-    pub fn filter<G: FnMut((&I::Item)) -> bool>(self, keep: keep G) -> Filter<Filter<I, F>, G> {
-        Filter { it: self, keep }
-    }
-    pub fn take(self, n: u64) -> Take<Filter<I, F>> {
-        Take { it: self, left: n }
-    }
-    pub fn enumerate(self) -> Enumerate<Filter<I, F>> {
-        Enumerate { it: self, at: 0 }
-    }
-    // A `next` loop: the items kept may be references (`v.iter()`'s), which a fold's callback could
-    // not store past the call it is handed each one for.
-    pub fn collect(self) -> I::Item[] {
-        mut src := self;
-        mut out: I::Item[] = [];
-        while let Some(x) = src.next() {
-            out.push(x);
-        }
-        out
-    }
-    pub fn count(self) -> u64 {
-        mut k := self.keep;
-        mut one := |n: u64, x: I::Item| -> u64 n + 1;
-        self.it.fold(0, |n: u64, x: I::Item| -> u64 filter_step(&mut k, &mut one, n, x))
-    }
-    pub fn any<G: FnMut(I::Item) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if t(x) {
-                return true;
+    fn fold<A, G: FnMut(A, U) -> A>(self, init: A, g: G) -> A {
+        mut h := g;
+        mut m := self.f;
+        self.it.fold(init, |a: A, x: I::Item| -> A {
+            if let Some(y) = m(x) {
+                return h(a, y);
             }
-        }
-        false
-    }
-    pub fn all<G: FnMut(I::Item) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if !t(x) {
-                return false;
-            }
-        }
-        true
-    }
-    pub fn find<G: FnMut((&I::Item)) -> bool>(self, test: G) -> I::Item? {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            (hit, item) := tested(&mut t, x);
-            if hit {
-                return Some(item);
-            }
-        }
-        None
+            a
+        })
     }
 }
-// At most the first `n` items of the iterator it wraps.
+
+pub struct FlatMap<I, U, F> {
+    pub it: I,
+    pub f: F,
+    pub cur: U?
+}
+impl<I: Iterator, U: Iterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<I, U, F> {
+    type Item = U::Item;
+    fn next(&mut self) -> U::Item? {
+        loop {
+            if let Some(inner) = &mut self.cur {
+                if let Some(y) = inner.next() {
+                    return Some(y);
+                }
+            }
+            self.cur = None;
+            x := self.it.next()?;
+            g := &mut self.f;
+            self.cur = Some(g(x));
+        }
+    }
+}
+
 pub struct Take<I> {
     pub it: I,
     pub left: u64
@@ -652,75 +620,91 @@ impl<I: Iterator> Iterator for Take<I> {
         self.it.next()
     }
 }
-impl<I: Iterator> Take<I> {
-    pub fn next(&mut self) -> I::Item? {
-        if self.left == 0 {
-            return None;
+
+pub struct Skip<I> {
+    pub it: I,
+    pub skip: u64
+}
+impl<I: Iterator> Iterator for Skip<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> I::Item? {
+        while self.skip > 0 {
+            self.skip -= 1;
+            if let None = self.it.next() {
+                return None;
+            }
         }
-        self.left -= 1;
         self.it.next()
     }
-    pub fn map<V, G: FnMut(I::Item) -> V>(self, g: keep G) -> Map<Take<I>, V, G> {
-        Map { it: self, f: g }
-    }
-    pub fn filter<G: FnMut((&I::Item)) -> bool>(self, keep: keep G) -> Filter<Take<I>, G> {
-        Filter { it: self, keep }
-    }
-    pub fn take(self, n: u64) -> Take<Take<I>> {
-        Take { it: self, left: n }
-    }
-    pub fn enumerate(self) -> Enumerate<Take<I>> {
-        Enumerate { it: self, at: 0 }
-    }
-    pub fn collect(self) -> I::Item[] {
-        mut src := self;
-        mut out: I::Item[] = [];
-        while let Some(x) = src.next() {
-            out.push(x);
+}
+
+pub struct TakeWhile<I, F> {
+    pub it: I,
+    pub pred: F,
+    pub done: bool
+}
+impl<I: Iterator, F: FnMut((&I::Item)) -> bool> Iterator for TakeWhile<I, F> {
+    type Item = I::Item;
+    fn next(&mut self) -> I::Item? {
+        if self.done {
+            return None;
         }
-        out
-    }
-    pub fn count(self) -> u64 {
-        mut src := self;
-        mut n := 0;
-        while let Some(x) = src.next() {
-            n += 1;
+        x := self.it.next()?;
+        (kept, item) := tested(&mut self.pred, x);
+        if kept {
+            return Some(item);
         }
-        n
-    }
-    pub fn any<G: FnMut(I::Item) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if t(x) {
-                return true;
-            }
-        }
-        false
-    }
-    pub fn all<G: FnMut(I::Item) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if !t(x) {
-                return false;
-            }
-        }
-        true
-    }
-    pub fn find<G: FnMut((&I::Item)) -> bool>(self, test: G) -> I::Item? {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            (hit, item) := tested(&mut t, x);
-            if hit {
-                return Some(item);
-            }
-        }
+        self.done = true;
         None
     }
 }
-// Each item with its position, counting from 0.
+
+pub struct SkipWhile<I, F> {
+    pub it: I,
+    pub pred: F,
+    pub skipping: bool
+}
+impl<I: Iterator, F: FnMut((&I::Item)) -> bool> Iterator for SkipWhile<I, F> {
+    type Item = I::Item;
+    fn next(&mut self) -> I::Item? {
+        if !self.skipping {
+            return self.it.next();
+        }
+        while let Some(x) = self.it.next() {
+            (skip_it, item) := tested(&mut self.pred, x);
+            if !skip_it {
+                self.skipping = false;
+                return Some(item);
+            }
+        }
+        self.skipping = false;
+        None
+    }
+}
+
+pub struct StepBy<I> {
+    pub it: I,
+    pub step: u64,
+    pub first: bool
+}
+impl<I: Iterator> Iterator for StepBy<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> I::Item? {
+        if self.first {
+            self.first = false;
+            return self.it.next();
+        }
+        mut skip := self.step - 1;
+        while skip > 0 {
+            if let None = self.it.next() {
+                return None;
+            }
+            skip -= 1;
+        }
+        self.it.next()
+    }
+}
+
 pub struct Enumerate<I> {
     pub it: I,
     pub at: u64
@@ -742,86 +726,66 @@ impl<I: Iterator> Iterator for Enumerate<I> {
     fn fold<A, G: FnMut(A, (u64, I::Item)) -> A>(self, init: A, g: G) -> A {
         mut h := g;
         mut n := self.at;
-        return self.it.fold(init, |a: A, x: I::Item| -> A {
+        self.it.fold(init, |a: A, x: I::Item| -> A {
             i := n;
-            n = i + 1;
-            h(a, (i, x))
-        });
-    }
-}
-impl<I: Iterator> Enumerate<I> {
-    pub fn next(&mut self) -> (u64, I::Item)? {
-        match self.it.next() {
-            Some(x) => {
-                i := self.at;
-                self.at = i + 1;
-                return Some((i, x));
-            },
-            None => {
-                return None;
-            }
-        }
-    }
-    pub fn map<V, G: FnMut((u64, I::Item)) -> V>(self, g: keep G) -> Map<Enumerate<I>, V, G> {
-        Map { it: self, f: g }
-    }
-    pub fn filter<G: FnMut((&(u64, I::Item))) -> bool>(self, keep: keep G) -> Filter<Enumerate<I>, G> {
-        Filter { it: self, keep }
-    }
-    pub fn take(self, n: u64) -> Take<Enumerate<I>> {
-        Take { it: self, left: n }
-    }
-    pub fn enumerate(self) -> Enumerate<Enumerate<I>> {
-        Enumerate { it: self, at: 0 }
-    }
-    pub fn collect(self) -> (u64, I::Item)[] {
-        mut src := self;
-        mut out: (u64, I::Item)[] = [];
-        while let Some(x) = src.next() {
-            out.push(x);
-        }
-        out
-    }
-    pub fn count(self) -> u64 {
-        mut src := self;
-        mut n := 0;
-        while let Some(x) = src.next() {
             n += 1;
-        }
-        n
-    }
-    pub fn any<G: FnMut((u64, I::Item)) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if t(x) {
-                return true;
-            }
-        }
-        false
-    }
-    pub fn all<G: FnMut((u64, I::Item)) -> bool>(self, test: G) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if !t(x) {
-                return false;
-            }
-        }
-        true
-    }
-    pub fn find<G: FnMut((&(u64, I::Item))) -> bool>(self, test: G) -> (u64, I::Item)? {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            (hit, item) := tested(&mut t, x);
-            if hit {
-                return Some(item);
-            }
-        }
-        None
+            h(a, (i, x))
+        })
     }
 }
+
+pub struct Zip<A, B> {
+    pub a: A,
+    pub b: B
+}
+impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
+    type Item = (A::Item, B::Item);
+    fn next(&mut self) -> (A::Item, B::Item)? {
+        x := self.a.next()?;
+        y := self.b.next()?;
+        Some((x, y))
+    }
+}
+
+pub struct Chain<A, B> {
+    pub a: A,
+    pub b: B,
+    pub first_done: bool
+}
+impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
+    type Item = A::Item;
+    fn next(&mut self) -> A::Item? {
+        if !self.first_done {
+            if let Some(x) = self.a.next() {
+                return Some(x);
+            }
+            self.first_done = true;
+        }
+        self.b.next()
+    }
+}
+
+// A filter's test of one item, from code generic over the item type `T`. The item is a parameter of
+// type `T` here, so `&x` is a `&T` - for `v.iter()`'s items a `&&T`, as the predicate takes - where
+// written on an item the adapter holds as its concrete type it would reborrow the reference to a
+// `&T`. It is handed back with the answer, so an owned item is not consumed.
+fn tested<b, T, K: FnMut((&T)) -> bool>(keep: &b mut K, x: T) -> (bool, T) {
+    kept := keep(&x);
+    (kept, x)
+}
+// One step of a filtered fold: the item goes on to `step` when `keep` accepts it.
+fn filter_step<b, d, T, A, K: FnMut((&T)) -> bool, H: FnMut(A, T) -> A>(
+    keep: &b mut K,
+    step: &d mut H,
+    acc: A,
+    x: T
+) -> A {
+    if keep(&x) {
+        return step(acc, x);
+    }
+    acc
+}
+
 // Combine every item of a typed iterator into one value, starting from `init`.
 pub fn fold_all<I: Iterator, A, F: FnMut(A, I::Item) -> A>(it: I, init: A, f: F) -> A {
     it.fold(init, f)
