@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Phase 1F-1 — Universal 1-byte `bool` & optimal non-`@c` struct field reordering (`compiler/native.grl`, `compiler/types.grl`):**
+  - Unified `bool` storage width to **1 byte** across `narrow_width`, `subword`, `array_elem_bytes`, and `ptr_stride` (matching `size_of<bool>() == 1` and `mir.grl`/`llvm_mir.grl`/`native_mir.grl`), making `[N]bool`, `*bool`, and struct `bool` fields 8x denser.
+  - Enabled stable descending-alignment field reordering in `field_layout` (matching `types::compute_struct_layout`) for non-`@c`, non-`@packed`, non-enum, non-closure-env structs while keeping `@c`/`@packed` structs strictly in declaration order, and updated `static_bake_fields` to serialize reordered structs in ascending byte-offset order.
+  - Updated 4 layout tests in `tests/native-cases.json` (`PlainRec` 24B -> 16B, `S` 24B -> 16B, `P` 12B -> 8B, `Wrapper.line` 64 -> 0) and added `phase1f-bool-1b-and-struct-reordering`; verified 3,311/3,311 `test-native`, `interface-test`, `release-positions-test`, `types_core`, `mir_core`, and bit-identical self-hosting (`83,813,938 bytes`).
 - **Phase 1E-3c — Slice 3 frontend MIR lowering (`for` ranges, short-circuit `&&`/`||`, unary `!`/`~`, `f64` math, and signed/narrow integer arithmetic):**
   - Added `emit_inc_slot` and `emit_cmp_branch` to `compiler/mir_bridge.grl` and wired `bool_store`, `float_emit` (`f64` add/sub/mul/div/lt/eq/`sqrt`/int<->float casts), short-circuit `&&`/`||` (`short_jump`), unary `!`/`~`, `int_binary` checked `+`/`-`/`*`/`/`/`%`/`<<`/`>>`, and `for` range/inclusive loops (`0..n`, `1..=n`) in `compiler/native.grl`.
   - Verified 100% live execution parity across BOTH `llvm_mir` (`clang -O3`) and `native_mir` (`grail asm`, zero clang) on `sum_for`, `sum_incl`, `logic_test`, `signed_math`, and `f64_poly` (`sf=45 si=55 l1=250 l2=0 sm=-17 fp=25.0`).

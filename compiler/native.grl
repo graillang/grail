@@ -38903,30 +38903,69 @@ fn static_bake_fields(c: &mut C, ty: u64, text: &[u8], at: &mut u64, words: &mut
     d := ty_arg(&mut c, ty);
     first := c.decls[d].first;
     count := c.decls[d].count;
-    mut pos := 0;
+    mut f_offs := u64[];
+    mut f_sizes := u64[];
+    mut f_words := u64[][];
+    mut f_kinds := u64[][];
+    mut order := u64[];
     for j in count {
         fty := c.fields[first + j].ty;
         off := field_offset(&mut c, ty, j);
-        if pos < off {
-            words.push(0);
-            kinds.push(16 + 32 * (off - pos));
-        }
+        f_offs.push(off);
+        mut fw := u64[];
+        mut fk := u64[];
+        mut fsz := 0;
         if inline_field(&mut c, ty, j) {
-            static_bake_fields(&mut c, base_type(&mut c, fty), text, &mut at, &mut words, &mut kinds);
-            pos = off + value_bytes(&mut c, base_type(&mut c, fty));
+            static_bake_fields(&mut c, base_type(&mut c, fty), text, &mut at, &mut fw, &mut fk);
+            fsz = value_bytes(&mut c, base_type(&mut c, fty));
         } else {
             mut flag := 0;
             w := static_bake(&mut c, fty, text, &mut at, &mut flag);
             width := narrow_width(&mut c, base_type(&mut c, fty));
-            words.push(w);
+            fw.push(w);
             if (width < 8) && (flag == 0) {
-                kinds.push(2 * width);
-                pos = off + width;
+                fk.push(2 * width);
+                fsz = width;
             } else {
-                kinds.push(flag);
-                pos = off + 8;
+                fk.push(flag);
+                fsz = 8;
             }
         }
+        f_sizes.push(fsz);
+        f_words.push(fw);
+        f_kinds.push(fk);
+        order.push(j);
+    }
+    mut oi: u64 = 1;
+    while oi < count {
+        key := order[oi];
+        ko := f_offs[key];
+        mut k := oi;
+        while k > 0 {
+            prev := order[k - 1];
+            if f_offs[prev] > ko {
+                order[k] = prev;
+                k -= 1;
+            } else {
+                break;
+            }
+        }
+        order[k] = key;
+        oi += 1;
+    }
+    mut pos := 0;
+    for idx in count {
+        j := order[idx];
+        off := f_offs[j];
+        if pos < off {
+            words.push(0);
+            kinds.push(16 + 32 * (off - pos));
+        }
+        for wi in f_words[j].len() {
+            words.push(f_words[j][wi]);
+            kinds.push(f_kinds[j][wi]);
+        }
+        pos = off + f_sizes[j];
     }
     total := value_bytes(&mut c, ty);
     if pos < total {
@@ -45958,6 +45997,9 @@ fn narrow_width(c: &mut C, t0: u64) -> u64 {
             return bits / 8;
         }
     }
+    if k == 19 {
+        return 1;
+    }
     if (k == 21) && is_f32(&mut c, t) {
         return 4;
     }
@@ -46023,26 +46065,61 @@ fn field_layout(c: &mut C, alias: u64) -> u64 {
     // Entries: each field's byte offset * 2 + 1 when it is held inline, then the end of the last
     // field * 2, then the record's alignment.
     packed := c.decls[d].is_packed != 0;
+    c_lay := c.decls[d].c_layout != 0;
+    is_en := c.decls[d].is_enum != 0;
     align_ov := c.decls[d].align_override;
-    mut table := u64[];
-    mut at := 0;
-    mut align := 1;
+    mut f_aligns := u64[];
+    mut f_bytes := u64[];
+    mut f_frame := u64[];
+    mut order := u64[];
     for i in count {
         ft := field_type(&mut c, ty, i);
         mut a := 1;
         if !packed {
             a = member_align(&mut c, ft);
+        }
+        f_aligns.push(a);
+        f_bytes.push(member_bytes(&mut c, ft));
+        f_frame.push(framable(&mut c, ft).u64());
+        order.push(i);
+    }
+    can_reorder := !packed && !c_lay && !is_en && !closure_env_record(&mut c, ty) && (count > 1);
+    if can_reorder {
+        mut oi: u64 = 1;
+        while oi < count {
+            key := order[oi];
+            ka := f_aligns[key];
+            mut j := oi;
+            while j > 0 {
+                prev := order[j - 1];
+                if f_aligns[prev] < ka {
+                    order[j] = prev;
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+            order[j] = key;
+            oi += 1;
+        }
+    }
+    mut table := u64[];
+    for _ in count {
+        table.push(0);
+    }
+    mut at := 0;
+    mut align := 1;
+    for oi in count {
+        fi := order[oi];
+        a := f_aligns[fi];
+        if !packed {
             if align < a {
                 align = a;
             }
             at = round_up(at, a);
         }
-        if framable(&mut c, ft) {
-            table.push(at * 2 + 1);
-        } else {
-            table.push(at * 2);
-        }
-        at = at + member_bytes(&mut c, ft);
+        table[fi] = at * 2 + f_frame[fi];
+        at = at + f_bytes[fi];
     }
     // Uninit<T> reserves the space a direct pointer to T needs, rounded to a
     // whole slot. It has no T field: merely owning the storage never drops T.
@@ -49946,7 +50023,10 @@ fn array_elem_bytes(c: &mut C, alias: u64) -> u64 {
         }
         return record_words(&mut c, ty) * 8;
     }
-    if (k == 19) || (k == 22) {
+    if k == 19 {
+        return 1;
+    }
+    if k == 22 {
         return 8;
     }
     // An owner - bytes, a string, a vector, a record that owns data, an enum or an option - is the
@@ -66177,6 +66257,9 @@ fn ptr_stride(c: &mut C, alias: u64) -> u64 {
     }
     ty := repr_ty(&mut c, base_type(&mut c, alias));
     k := ty_kind(&mut c, ty);
+    if k == 19 {
+        return 1;
+    }
     if k == 18 {
         return ty_arg(&mut c, ty) / 8;
     }
@@ -68913,6 +68996,9 @@ fn subword(c: &mut C, alias: u64) -> bool {
     }
     ty := repr_ty(&mut c, base_type(&mut c, alias));
     if is_f32(&mut c, ty) {
+        return true;
+    }
+    if ty_kind(&mut c, ty) == 19 {
         return true;
     }
     if ty_kind(&mut c, ty) == 18 {
