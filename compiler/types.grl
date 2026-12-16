@@ -1,0 +1,517 @@
+module types;
+
+// Canonical type-kind constants, single structural child walker (`TypeVisit`), and layout/niche
+// engine for Grail 1.0 (Phase 1C).
+//
+// Every type-walking analysis in the compiler (borrow/region collection, hidden-borrow checks,
+// `Owned` / `Send` / `Share` / `@thread_affine`, linear/result obligations, pointer/task checks,
+// lifetime substitution, `@pure`, `@derive` parameter usage, `Self` object-safety, MIR lowering,
+// and TBAA/layout emission) consults these canonical classifiers so adding a new type kind can
+// never silently leave a walker behind.
+
+pub const NO_TYPE: u64 = 18446744073709551615;
+pub const STATIC_REGION: u64 = 18446744073709551614;
+pub const CT_TAG: u64 = 18446744073709551614;
+pub const CT_PENDING: u64 = 18446744073709551613;
+
+pub const TY_U64: u64 = 1;
+pub const TY_UNIT: u64 = 2;
+pub const TY_BYTES: u64 = 3;
+pub const TY_STRING: u64 = 4;
+pub const TY_VIEW: u64 = 5;
+pub const TY_VEC: u64 = 6;
+pub const TY_REF: u64 = 7;
+pub const TY_NAMED: u64 = 8;
+pub const TY_TPARAM: u64 = 9;
+pub const TY_SPEC: u64 = 10;
+pub const TY_ATOMIC: u64 = 11;
+pub const TY_FN: u64 = 12;
+pub const TY_MUTEX: u64 = 13;
+pub const TY_SCOPE: u64 = 14;
+pub const TY_PROOF: u64 = 15;
+pub const TY_TASK: u64 = 16;
+pub const TY_INT: u64 = 18;
+pub const TY_BOOL: u64 = 19;
+pub const TY_CLOSURE: u64 = 20;
+pub const TY_FLOAT: u64 = 21;
+pub const TY_CHAR: u64 = 22;
+pub const TY_HANDLE: u64 = 23;
+pub const TY_CSTR: u64 = 24;
+pub const TY_CFN: u64 = 25;
+pub const TY_CPTR: u64 = 26;
+pub const TY_SLICE: u64 = 27;
+pub const TY_BYVAL: u64 = 28;
+pub const TY_JOB: u64 = 29;
+pub const TY_PROJ: u64 = 30;
+pub const TY_CONST_VAL: u64 = 31;
+pub const TY_ARRAY: u64 = 32;
+pub const TY_DYN: u64 = 33;
+pub const TY_PTR: u64 = 34;
+pub const TY_DYN_REF: u64 = 35;
+pub const TY_SIMD: u64 = 36;
+pub const TY_ANYERROR: u64 = 37;
+pub const TY_BOX: u64 = 38;
+pub const TY_DISTINCT: u64 = 39;
+// Reserved Phase 2/3 canonical type kinds:
+pub const TY_UNSAFE_CELL: u64 = 40;
+pub const TY_OUT_REF: u64 = 41;
+pub const TY_ARENA_BOX: u64 = 42;
+pub const TY_NEVER: u64 = 43;
+
+pub fn is_type_id(ty: u64) -> bool {
+    return ty < CT_PENDING;
+}
+
+// ---- Canonical structural classifiers (the single source of truth for all type walkers) --------
+
+// Kinds whose `arg` field holds an inner type ID (excluding declaration/interface/value indices
+// such as TY_NAMED, TY_TPARAM, TY_PROOF, TY_INT, TY_HANDLE, TY_CONST_VAL, TY_DYN).
+pub fn arg_is_type(k: u64) -> bool {
+    return (k == TY_VEC)
+        || (k == TY_REF)
+        || (k == TY_SPEC)
+        || (k == TY_ATOMIC)
+        || (k == TY_FN)
+        || (k == TY_MUTEX)
+        || (k == TY_SCOPE)
+        || (k == TY_TASK)
+        || (k == TY_CLOSURE)
+        || (k == TY_CFN)
+        || (k == TY_SLICE)
+        || (k == TY_BYVAL)
+        || (k == TY_JOB)
+        || (k == TY_PROJ)
+        || (k == TY_ARRAY)
+        || (k == TY_PTR)
+        || (k == TY_DYN_REF)
+        || (k == TY_SIMD)
+        || (k == TY_BOX)
+        || (k == TY_DISTINCT)
+        || (k == TY_UNSAFE_CELL)
+        || (k == TY_OUT_REF)
+        || (k == TY_ARENA_BOX);
+}
+
+// Non-callable wrapper kinds whose `arg` is their single wrapped element/referent type.
+pub fn is_single_wrapper(k: u64) -> bool {
+    return (k == TY_VEC)
+        || (k == TY_REF)
+        || (k == TY_SPEC)
+        || (k == TY_ATOMIC)
+        || (k == TY_MUTEX)
+        || (k == TY_SCOPE)
+        || (k == TY_TASK)
+        || (k == TY_SLICE)
+        || (k == TY_BYVAL)
+        || (k == TY_JOB)
+        || (k == TY_ARRAY)
+        || (k == TY_PTR)
+        || (k == TY_DYN_REF)
+        || (k == TY_SIMD)
+        || (k == TY_BOX)
+        || (k == TY_DISTINCT)
+        || (k == TY_UNSAFE_CELL)
+        || (k == TY_OUT_REF)
+        || (k == TY_ARENA_BOX);
+}
+
+// Owning container/newtype wrappers whose `arg` value is owned inside the wrapper (not merely
+// referenced via `&T`/`&[T]`/`*T`/`&out T`).
+pub fn is_owned_wrapper(k: u64) -> bool {
+    return (k == TY_VEC)
+        || (k == TY_SPEC)
+        || (k == TY_ATOMIC)
+        || (k == TY_MUTEX)
+        || (k == TY_SCOPE)
+        || (k == TY_TASK)
+        || (k == TY_BYVAL)
+        || (k == TY_JOB)
+        || (k == TY_ARRAY)
+        || (k == TY_BOX)
+        || (k == TY_DISTINCT)
+        || (k == TY_UNSAFE_CELL)
+        || (k == TY_ARENA_BOX);
+}
+
+// Wrappers that carry lifetimes/regions in their referent or element (`&T`, `&[T]`, `T[]`, `^T`,
+// `[N]T`, `distinct`, `Mutex`, `Scope`, `Task`, `Job`, `Box`, `UnsafeCell`, `&out T`, `^a T`, etc.).
+pub fn is_region_wrapper(k: u64) -> bool {
+    return is_owned_wrapper(k)
+        || (k == TY_REF)
+        || (k == TY_SLICE)
+        || (k == TY_DYN_REF)
+        || (k == TY_OUT_REF);
+}
+
+// Callable signature kinds (`fn`, `Fn`/`FnMut`, `cfn`): `arg` is return type, `args` are params.
+pub fn is_callable(k: u64) -> bool {
+    return (k == TY_FN) || (k == TY_CLOSURE) || (k == TY_CFN);
+}
+
+// Reference/slice/view borrow kinds.
+pub fn is_borrow_kind(k: u64) -> bool {
+    return (k == TY_VIEW) || (k == TY_REF) || (k == TY_SLICE) || (k == TY_OUT_REF);
+}
+
+// Raw pointer kinds (`CPtr`, `*T` / `*mut T`).
+pub fn is_raw_ptr(k: u64) -> bool {
+    return (k == TY_CPTR) || (k == TY_PTR);
+}
+
+// Plain scalar/primitive `Copy` kinds (independent of user `@copy` declarations).
+pub fn is_scalar_copy(k: u64) -> bool {
+    return (k == TY_U64)
+        || (k == TY_UNIT)
+        || (k == TY_FN)
+        || (k == TY_INT)
+        || (k == TY_BOOL)
+        || (k == TY_FLOAT)
+        || (k == TY_CHAR)
+        || (k == TY_HANDLE)
+        || (k == TY_CSTR)
+        || (k == TY_CFN)
+        || (k == TY_CPTR)
+        || (k == TY_PTR)
+        || (k == TY_SIMD)
+        || (k == TY_NEVER);
+}
+
+// Bitmask flags for `visit_children` — the single canonical TypeVisit child enumerator.
+pub const VISIT_OWNED: u64 = 1;
+pub const VISIT_REFS: u64 = 2;
+pub const VISIT_PTRS: u64 = 4;
+pub const VISIT_CALL_SIG: u64 = 8;
+pub const VISIT_ENV: u64 = 16;
+pub const VISIT_DYN_ARGS: u64 = 32;
+pub const VISIT_PROJ: u64 = 64;
+pub const VISIT_NAMED_ARGS: u64 = 128;
+pub const VISIT_ALL: u64 = 255;
+
+// Single canonical structural child enumerator for any interned `Ty`.
+// Note: for `TY_NAMED` (`k == 8`), instantiated struct/enum fields are expanded by the caller
+// (which owns the declaration table); `VISIT_NAMED_ARGS` includes `ty.args` directly.
+pub fn visit_children(k: u64, arg: u64, env: u64, args: &u64[], flags: u64) -> u64[] {
+    mut out := u64[];
+    if is_owned_wrapper(k) {
+        if ((flags & VISIT_OWNED) != 0) && is_type_id(arg) {
+            out.push(arg);
+        }
+        return out;
+    }
+    if (k == TY_REF) || (k == TY_SLICE) || (k == TY_DYN_REF) || (k == TY_OUT_REF) {
+        if ((flags & VISIT_REFS) != 0) && is_type_id(arg) {
+            out.push(arg);
+        }
+        return out;
+    }
+    if k == TY_PTR {
+        if ((flags & VISIT_PTRS) != 0) && is_type_id(arg) {
+            out.push(arg);
+        }
+        return out;
+    }
+    if is_callable(k) {
+        if (flags & VISIT_CALL_SIG) != 0 {
+            if is_type_id(arg) {
+                out.push(arg);
+            }
+            for i in args.len() {
+                if is_type_id(args[i]) {
+                    out.push(args[i]);
+                }
+            }
+        }
+        if (k == TY_CLOSURE) && ((flags & VISIT_ENV) != 0) && (env != 0) && is_type_id(env) {
+            out.push(env);
+        }
+        return out;
+    }
+    if k == TY_PROJ {
+        if (flags & VISIT_PROJ) != 0 {
+            if is_type_id(arg) {
+                out.push(arg);
+            }
+            for i in args.len() {
+                if is_type_id(args[i]) {
+                    out.push(args[i]);
+                }
+            }
+        }
+        return out;
+    }
+    if k == TY_DYN {
+        if (flags & VISIT_DYN_ARGS) != 0 {
+            for i in args.len() {
+                if is_type_id(args[i]) {
+                    out.push(args[i]);
+                }
+            }
+        }
+        return out;
+    }
+    if k == TY_NAMED {
+        if (flags & VISIT_NAMED_ARGS) != 0 {
+            for i in args.len() {
+                if is_type_id(args[i]) {
+                    out.push(args[i]);
+                }
+            }
+        }
+        return out;
+    }
+    if k == TY_SIMD {
+        if ((flags & VISIT_OWNED) != 0) && is_type_id(arg) {
+            out.push(arg);
+        }
+        return out;
+    }
+    return out;
+}
+
+// ---- Canonical Layout & Niche Engine (used by MIR, Direct LLVM, Direct Native, and Phase 1F) ---
+
+// Niche kinds:
+//   0 = none
+//   1 = non-null pointer (`&T`, `&mut T`, `^T`, `^a T`, `&[T]` ptr, `&str` ptr, `&dyn T` ptr): 0 is niche
+//   2 = bool (valid 0..1; 2..255 are niches)
+//   3 = char (valid 0..=0x10FFFF; 0x110000+ are niches)
+//   4 = enum tag (valid 0..n_variants-1; n_variants..max are niches)
+pub const NICHE_NONE: u64 = 0;
+pub const NICHE_NONNULL: u64 = 1;
+pub const NICHE_BOOL: u64 = 2;
+pub const NICHE_CHAR: u64 = 3;
+pub const NICHE_ENUM: u64 = 4;
+
+pub struct Layout {
+    pub size: u64,
+    pub align: u64,
+    pub stride: u64,
+    pub niche_kind: u64,
+    pub niche_offset: u64,
+    pub niche_valid_max: u64,
+    pub has_unsafe_cell: bool
+}
+
+pub struct StructLayout {
+    pub layout: Layout,
+    // Logical field index `i` sits at byte offset `offsets[i]`.
+    pub offsets: u64[],
+    // Memory-order permutation: `order[k]` is the logical field index placed k-th in memory.
+    pub order: u64[]
+}
+
+pub fn align_up(n: u64, a: u64) -> u64 {
+    if a <= 1 {
+        return n;
+    }
+    rem := n % a;
+    if rem == 0 {
+        return n;
+    }
+    return n + (a - rem);
+}
+
+pub fn niche_of_kind(k: u64) -> u64 {
+    if (k == TY_REF) || (k == TY_BOX) || (k == TY_ARENA_BOX) || (k == TY_DYN) || (k == TY_DYN_REF) || (k == TY_OUT_REF) {
+        return NICHE_NONNULL;
+    }
+    if k == TY_BOOL {
+        return NICHE_BOOL;
+    }
+    if k == TY_CHAR {
+        return NICHE_CHAR;
+    }
+    return NICHE_NONE;
+}
+
+// Compute struct layout:
+// - `@c` or `@packed`: preserves exact declaration field order (with alignment 1 for `@packed`).
+// - Native non-`@c` structs: reorders fields by descending alignment (stable within equal alignment)
+//   to eliminate interior padding while keeping every field naturally aligned.
+pub fn compute_struct_layout(
+    sizes: &u64[],
+    aligns: &u64[],
+    niche_kinds: &u64[],
+    niche_offsets: &u64[],
+    niche_maxes: &u64[],
+    unsafe_cells: &u8[],
+    packed: bool,
+    c_layout: bool,
+    align_override: u64
+) -> StructLayout {
+    n := sizes.len();
+    mut order := u64[];
+    for i in n {
+        order.push(i);
+    }
+    if !c_layout && !packed && (n > 1) {
+        // Stable insertion sort by descending alignment, then descending size.
+        mut i: u64 = 1;
+        while i < n {
+            cur := order[i];
+            mut j := i;
+            while j > 0 {
+                prev := order[j - 1];
+                pa := aligns[prev];
+                ca := aligns[cur];
+                better := (ca > pa) || ((ca == pa) && (sizes[cur] > sizes[prev]));
+                if !better {
+                    break;
+                }
+                order[j] = prev;
+                j -= 1;
+            }
+            order[j] = cur;
+            i += 1;
+        }
+    }
+    mut offsets := u64[0; n];
+    mut off: u64 = 0;
+    mut max_align: u64 = 1;
+    mut best_niche_kind: u64 = NICHE_NONE;
+    mut best_niche_off: u64 = 0;
+    mut best_niche_max: u64 = 0;
+    mut has_uc := false;
+    for k in n {
+        fi := order[k];
+        mut fa := aligns[fi];
+        if packed || (fa == 0) {
+            fa = 1;
+        }
+        off = align_up(off, fa);
+        offsets[fi] = off;
+        if fa > max_align {
+            max_align = fa;
+        }
+        if (fi < unsafe_cells.len()) && (unsafe_cells[fi] != 0) {
+            has_uc = true;
+        }
+        if (best_niche_kind == NICHE_NONE) && (fi < niche_kinds.len()) && (niche_kinds[fi] != NICHE_NONE) {
+            best_niche_kind = niche_kinds[fi];
+            best_niche_off = off + niche_offsets[fi];
+            best_niche_max = niche_maxes[fi];
+        }
+        off += sizes[fi];
+    }
+    if packed {
+        max_align = 1;
+    }
+    if align_override > max_align {
+        max_align = align_override;
+    }
+    total := align_up(off, max_align);
+    return StructLayout {
+        layout: Layout {
+            size: total,
+            align: max_align,
+            stride: total,
+            niche_kind: best_niche_kind,
+            niche_offset: best_niche_off,
+            niche_valid_max: best_niche_max,
+            has_unsafe_cell: has_uc
+        },
+        offsets: offsets,
+        order: order
+    };
+}
+
+// Compute compact enum/Option layout with tag sizing (1/2/4 bytes) and single-payload niche
+// optimization (e.g., `Option<&T>` = 8B, `Option<^T>` = 8B, `Option<bool>` = 1B, `Option<char>` = 4B).
+pub fn compute_enum_layout(
+    n_variants: u64,
+    payload_sizes: &u64[],
+    payload_aligns: &u64[],
+    payload_niche_kinds: &u64[],
+    payload_niche_offsets: &u64[],
+    payload_niche_maxes: &u64[],
+    has_unsafe_cell: bool
+) -> Layout {
+    if n_variants == 0 {
+        return Layout { size: 0, align: 1, stride: 0, niche_kind: NICHE_NONE, niche_offset: 0, niche_valid_max: 0, has_unsafe_cell: false };
+    }
+    mut max_psize: u64 = 0;
+    mut max_palign: u64 = 1;
+    mut non_empty_count: u64 = 0;
+    mut only_payload_idx: u64 = 0;
+    for i in payload_sizes.len() {
+        if payload_sizes[i] > 0 {
+            non_empty_count += 1;
+            only_payload_idx = i;
+            if payload_sizes[i] > max_psize {
+                max_psize = payload_sizes[i];
+            }
+            if payload_aligns[i] > max_palign {
+                max_palign = payload_aligns[i];
+            }
+        }
+    }
+    // Niche optimization: 1 payload-carrying variant + (n_variants - 1) unit variants,
+    // when the payload carries a niche with enough unused representations!
+    if (non_empty_count == 1) && (only_payload_idx < payload_niche_kinds.len()) {
+        nk := payload_niche_kinds[only_payload_idx];
+        unit_count := n_variants - 1;
+        mut fits := false;
+        if (nk == NICHE_NONNULL) && (unit_count == 1) {
+            fits = true;
+        } else if (nk == NICHE_BOOL) && (unit_count <= 254) {
+            fits = true;
+        } else if (nk == NICHE_CHAR) && (unit_count <= 1000000) {
+            fits = true;
+        } else if (nk == NICHE_ENUM) && (payload_niche_maxes[only_payload_idx] + unit_count < 255) {
+            fits = true;
+        }
+        if fits {
+            sz := align_up(max_psize, max_palign);
+            return Layout {
+                size: sz,
+                align: max_palign,
+                stride: sz,
+                niche_kind: NICHE_NONE,
+                niche_offset: payload_niche_offsets[only_payload_idx],
+                niche_valid_max: 0,
+                has_unsafe_cell: has_unsafe_cell
+            };
+        }
+    }
+    // Tag size: 1B for <= 256 variants, 2B for <= 65536, 4B otherwise.
+    mut tag_size: u64 = 1;
+    if n_variants > 65536 {
+        tag_size = 4;
+    } else if n_variants > 256 {
+        tag_size = 2;
+    }
+    if max_psize == 0 {
+        mut nk := NICHE_NONE;
+        if (tag_size == 1) && (n_variants < 255) {
+            nk = NICHE_ENUM;
+        }
+        return Layout {
+            size: tag_size,
+            align: tag_size,
+            stride: tag_size,
+            niche_kind: nk,
+            niche_offset: 0,
+            niche_valid_max: n_variants - 1,
+            has_unsafe_cell: has_unsafe_cell
+        };
+    }
+    mut align := max_palign;
+    if tag_size > align {
+        align = tag_size;
+    }
+    payload_off := align_up(tag_size, max_palign);
+    total := align_up(payload_off + max_psize, align);
+    mut nk := NICHE_NONE;
+    if (tag_size == 1) && (n_variants < 255) {
+        nk = NICHE_ENUM;
+    }
+    return Layout {
+        size: total,
+        align: align,
+        stride: total,
+        niche_kind: nk,
+        niche_offset: 0,
+        niche_valid_max: n_variants - 1,
+        has_unsafe_cell: has_unsafe_cell
+    };
+}
