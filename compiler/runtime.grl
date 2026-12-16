@@ -6920,7 +6920,7 @@ fn rt_env_is(name: u64, value: u64) -> u64 {
 // 144 how many open task scopes of the external slot's holder hold it (rt_scope_take; only the
 //     holder reads or writes it)
 // 160 the fd waiter directory (rt_fd_entry: 4096 chunk pointers, 0 until the first fd wait)
-// 168 the directory's lock
+// 168 the directory's lock  176 Linux io_uring reactor control block (0 when using epoll)
 // 256 the idle word (rt_idle_word), 264 the idle lock, 272 the parked workers' bit mask, on a line of
 //     their own
 // 288 reactor fence payload; 320..440 and 1520..1650 deterministic test scheduling (rt_test_sched)
@@ -9976,7 +9976,49 @@ fn rt_fd_arm(s: u64, e: u64, fd: u64, dir: u64, node: u64) -> u64 {
     raw_store(node + 8, head);
     raw_store(node + 16, 0);
     raw_atomic_store(slot, node);
+    interest := raw_load(e + 16);
+    if (interest & 4294967296) != 0 {
+        // io_uring one-shot per-direction poll: bit 33 = dir 0 armed, bit 34 = dir 1 armed.
+        bit := 8589934592 << dir;
+        if (interest & bit) == 0 {
+            raw_store(e + 16, interest | bit);
+            rt_os_fd_arm(s, fd, dir, e);
+        }
+    }
     rt_spin_unlock(e + 24);
+    return 0;
+}
+// Atomically clear io_uring's armed bit for `dir` and wake waiters under the same lock `e + 24`.
+// Ignores stale CQEs that arrive after rt_fd_forget cleared `e + 16`.
+fn rt_fd_fire_uring(e: u64, dir: u64) -> u64 {
+    slot := e + dir * 8;
+    bit := 8589934592 << dir;
+    rt_spin_lock(e + 24);
+    interest := raw_load(e + 16);
+    if (interest & bit) == 0 {
+        rt_spin_unlock(e + 24);
+        return 0;
+    }
+    raw_store(e + 16, interest & (0.wrap_sub(1) ^ bit));
+    mut node := raw_load(slot);
+    if node <= 1 {
+        raw_store(slot, 1);
+        rt_spin_unlock(e + 24);
+        return 0;
+    }
+    raw_store(slot, 0);
+    mut p := node;
+    while p != 0 {
+        raw_atomic_store(p + 16, 1);
+        p = raw_load(p + 8);
+    }
+    rt_spin_unlock(e + 24);
+    while node != 0 {
+        next := raw_load(node + 8);
+        rt_wake(raw_load(node));
+        raw_atomic_store_release(node + 16, 2);
+        node = next;
+    }
     return 0;
 }
 // Wake every waiter of one direction. `mark` 1 (the reactor) keeps an edge nobody was waiting for as

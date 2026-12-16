@@ -27770,5 +27770,23 @@
     ],
     "exit": 0,
     "stdout": ""
+  },
+  {
+    "name": "phase2b-raw-syscall6-and-uring",
+    "targets": [
+      "x86_64"
+    ],
+    "source": "unsafe module runtime;\nfn main() -> u64 {\n    // Verify 6-argument native syscall intrinsic via SYS_mmap (9) + SYS_munmap (11).\n    p := raw_syscall6(9, 0, 4096, 3, 34, 0.wrap_sub(1), 0);\n    if rt_error(p) {\n        return 1;\n    }\n    raw_store(p, 73317331);\n    v := raw_load(p);\n    rt_syscall(11, p, 4096, 0);\n    if v != 73317331 {\n        return 2;\n    }\n    // Verify reactor initialized cleanly (io_uring if host permits io_uring_setup, else epoll).\n    s := rt_sched();\n    if raw_load(s + 40) == 0 {\n        return 3;\n    }\n    // Probe whether kernel permits io_uring_setup; if permitted and GRAIL_REACTOR != epoll,\n    // s + 176 must hold the active io_uring control block.\n    if rt_env_is(b\"GRAIL_REACTOR\", b\"epoll\") == 0 {\n        probe := raw_map(4096);\n        r := raw_syscall(425, 16, probe, 0);\n        rt_syscall(11, probe, 4096, 0);\n        if !rt_error(r) {\n            rt_syscall(3, r, 0, 0);\n            if raw_load(s + 176) == 0 {\n                return 4;\n            }\n        }\n    }\n    return 0;\n}\n",
+    "exit": 0,
+    "stdout": ""
+  },
+  {
+    "name": "phase2b-io-uring-tcp-and-timers",
+    "targets": [
+      "x86_64"
+    ],
+    "source": "use host;\n\nfn echo_conn(conn: u64, _ctx: u64) -> u64 {\n    data := host::read_fd(conn, 64);\n    if data.len() > 0 {\n        host::write_fd(conn, data);\n    }\n    host::close(conn);\n    return data.len();\n}\n\nfn accept_body<s>(sc: &s Scope<u64>, listener: u64) -> u64 {\n    mut hs := Task<u64>[];\n    for i in 64 {\n        conn := host::tcp_accept(listener);\n        assert(conn <= 9223372036854775807);\n        hs.push(sc.spawn(conn, echo_conn));\n    }\n    mut total := 0;\n    while hs.len() != 0 {\n        total += hs.pop().expect(\"nonempty\").join();\n    }\n    return total;\n}\n\nfn serve_all(listener: u64, _ctx: u64) -> u64 {\n    return task_scope(listener, accept_body);\n}\n\nfn client_task(port: u64, id: u64) -> u64 {\n    host::sleep_ms((id % 4) + 1);\n    fd := host::tcp_connect(\"127.0.0.1\", port);\n    assert(fd <= 9223372036854775807);\n    host::write_fd(fd, \"ping-uring\");\n    reply := host::read_fd(fd, 64);\n    host::close(fd);\n    assert(reply.len() == 10);\n    return reply.len();\n}\n\nfn outer_body<s>(sc: &s Scope<u64>, _u: u64) -> u64 {\n    listener := host::tcp_listen(0);\n    assert(listener <= 9223372036854775807);\n    port := host::tcp_port(listener);\n    srv := sc.spawn(listener, serve_all);\n    mut clients := Task<u64>[];\n    for i in 64 {\n        clients.push(sc.spawn(port, client_task));\n    }\n    mut csum := 0;\n    while clients.len() != 0 {\n        csum += clients.pop().expect(\"nonempty\").join();\n    }\n    ssum := srv.join();\n    host::close(listener);\n    assert(csum == 640);\n    assert(ssum == 640);\n    return csum + ssum;\n}\n\nfn main() {\n    println(task_scope(0, outer_body));\n}\n",
+    "exit": 0,
+    "stdout": "1280\n"
   }
 ]
