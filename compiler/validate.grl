@@ -358,7 +358,12 @@ fn is_signed_name(t: &lexer::Token[], src: &[u8], at: u64, name: &[u8]) -> bool 
         }
     }
     mut i := at;
+    mut steps := 0;
     while i > 0 {
+        if steps > 2048 {
+            return true;
+        }
+        steps += 1;
         i -= 1;
         if is_word(&t, &src, i, "fn") {
             // Check parameters right after `fn name(`.
@@ -826,12 +831,6 @@ fn binding(t: &lexer::Token[], src: &[u8], braces: &u64[], s0: u64, pos: u64, fa
     if form(&t, &src, &braces, e, end, &mut nm, &mut off, &mut side, end) {
         facts.push(Fact { x: name.copy(), y: nm.copy(), c: off, from: end, whole_lo: 0, whole_hi: 0 });
         facts.push(Fact { x: nm.copy(), y: name.copy(), c: 0 - off, from: end, whole_lo: 0, whole_hi: 0 });
-        if (off == 0) && (nm.len() != 0) && (nm[0] != 35) && (nm[0] != 126) && !same(name, nm) {
-            ln := len_of(name);
-            other := len_of(nm);
-            facts.push(Fact { x: ln.copy(), y: other.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
-            facts.push(Fact { x: other.copy(), y: ln.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
-        }
         return true;
     }
     // `s := &v` / `s := &mut v`: same length as `v`.
@@ -1453,7 +1452,7 @@ fn gather(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &mut F
                         inc_end = s + 6;
                     }
                 }
-                if (inc_v > 0) && (inc_end <= pos) {
+                if (inc_v > 0) && (inc_end <= pos) && (pos - s <= 1024) {
                     nm0 := text(&t, &src, s);
                     if !is_signed_name(&t, &src, s, nm0) {
                         facts.push(Fact { x: u8[], y: nm0, c: 0 - inc_v, from: inc_end, whole_lo: 0, whole_hi: 0 });
@@ -1587,7 +1586,7 @@ fn gather(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &mut F
 // write, loan or rebinding touched `name`.
 fn step_offset(t: &lexer::Token[], src: &[u8], braces: &u64[], name: &[u8], lo: u64, at: u64, delta: &mut i64) -> bool {
     delta.* = 0;
-    if (name.len() == 0) || (braces.len() == 0) {
+    if (name.len() == 0) || (braces.len() == 0) || (at < lo) || (at - lo > 1024) {
         return false;
     }
     for j in name.len() {
@@ -1719,36 +1718,38 @@ fn settle(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &Fact[
             out.push(Fact { x: facts[f].x.copy(), y: facts[f].y.copy(), c: facts[f].c, from: facts[f].from, whole_lo: 0, whole_hi: 0 });
             continue;
         }
-        // Straight-line constant step shift for non-special difference facts.
+        // Straight-line constant step shift for nearby non-special difference facts.
         special := (facts[f].x.len() != 0) && ((facts[f].x[0] == 37) || (facts[f].x[0] == 33) || (facts[f].x[0] == 94) || (facts[f].x[0] == 63));
-        if !special && (facts[f].whole_hi == 0) {
+        if !special && (facts[f].whole_hi == 0) && (at >= facts[f].from) && (at - facts[f].from <= 1024) {
             mut ok := true;
             mut dx: i64 = 0;
             mut dy: i64 = 0;
             if kx {
                 nm := facts[f].x.copy();
-                mut loop_hit := false;
-                for l in loops.len() {
-                    o := loops[l];
-                    if (o > facts[f].from) && (o < at) && writes(&t, &src, &braces, nm, o, braces[o], false, false) {
-                        loop_hit = true;
-                    }
-                }
-                if loop_hit || (nm.len() == 0) || (nm[0] == 35) || !step_offset(&t, &src, &braces, nm, facts[f].from, at, &mut dx) {
+                if (nm.len() == 0) || (nm[0] == 35) || !step_offset(&t, &src, &braces, nm, facts[f].from, at, &mut dx) {
                     ok = false;
+                } else {
+                    for l in loops.len() {
+                        o := loops[l];
+                        if (o > facts[f].from) && (o < at) && writes(&t, &src, &braces, nm, o, braces[o], false, false) {
+                            ok = false;
+                            break;
+                        }
+                    }
                 }
             }
             if ok && ky {
                 nm := facts[f].y.copy();
-                mut loop_hit := false;
-                for l in loops.len() {
-                    o := loops[l];
-                    if (o > facts[f].from) && (o < at) && writes(&t, &src, &braces, nm, o, braces[o], false, false) {
-                        loop_hit = true;
-                    }
-                }
-                if loop_hit || (nm.len() == 0) || (nm[0] == 35) || !step_offset(&t, &src, &braces, nm, facts[f].from, at, &mut dy) {
+                if (nm.len() == 0) || (nm[0] == 35) || !step_offset(&t, &src, &braces, nm, facts[f].from, at, &mut dy) {
                     ok = false;
+                } else {
+                    for l in loops.len() {
+                        o := loops[l];
+                        if (o > facts[f].from) && (o < at) && writes(&t, &src, &braces, nm, o, braces[o], false, false) {
+                            ok = false;
+                            break;
+                        }
+                    }
                 }
             }
             if ok {
@@ -1759,57 +1760,60 @@ fn settle(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &Fact[
             }
         }
     }
-    // Fourier-Motzkin elimination over overwritten intermediate `X`:
-    // From `f1: A - X <= c1` (only X killed) and `f2: X - B <= c2` (only X killed), if X is
-    // untouched between `min(t1, t2)` and `max(t1, t2)` (and in any loop entered before `t_join`),
-    // then `A - B <= c1 + c2` held at `t_join = max(t1, t2)`.
-    mut emitted := 0;
-    for i in facts.len() {
-        if emitted >= 32 { break; }
-        if (fail_x[i] != 0) || (fail_y[i] == 0) { continue; }
-        if (facts[i].x.len() != 0) && ((facts[i].x[0] == 37) || (facts[i].x[0] == 33) || (facts[i].x[0] == 94) || (facts[i].x[0] == 63)) { continue; }
-        xmid := facts[i].y.copy();
-        if (xmid.len() == 0) || (xmid[0] == 126) { continue; }
-        for j in facts.len() {
-            if emitted >= 32 { break; }
-            if (fail_x[j] == 0) || (fail_y[j] != 0) { continue; }
-            if !same(facts[j].x, xmid) || same(facts[i].x, facts[j].y) { continue; }
-            mut t_lo := facts[i].from;
-            mut t_hi := facts[j].from;
-            if t_hi < t_lo {
-                tmp := t_lo;
-                t_lo = t_hi;
-                t_hi = tmp;
-            }
-            mut xnm := xmid.copy();
-            mut xseq := false;
-            if (xnm.len() > 5) && (xnm[0] == 35) {
-                xseq = true;
-                xnm = xnm[5..].copy();
-            }
-            if writes(&t, &src, &braces, xnm, t_lo, t_hi, xseq, false) {
-                continue;
-            }
-            mut loop_bad := false;
-            if (facts[i].whole_hi != 0) && writes(&t, &src, &braces, xnm, facts[i].whole_lo, facts[i].whole_hi, xseq, false) {
-                loop_bad = true;
-            }
-            if (facts[j].whole_hi != 0) && writes(&t, &src, &braces, xnm, facts[j].whole_lo, facts[j].whole_hi, xseq, false) {
-                loop_bad = true;
-            }
-            for l in loops.len() {
-                o := loops[l];
-                if (o < at) && ((facts[i].from < o) || (facts[j].from < o)) && writes(&t, &src, &braces, xnm, o, braces[o], xseq, false) {
+    // Fourier-Motzkin elimination over nearby overwritten intermediates `X`:
+    // Bounded to small local fact sets so huge functions never incur quadratic scans.
+    if facts.len() <= 96 {
+        mut emitted := 0;
+        for i in facts.len() {
+            if emitted >= 16 { break; }
+            if (fail_x[i] != 0) || (fail_y[i] == 0) { continue; }
+            if (at < facts[i].from) || (at - facts[i].from > 1024) { continue; }
+            if (facts[i].x.len() != 0) && ((facts[i].x[0] == 37) || (facts[i].x[0] == 33) || (facts[i].x[0] == 94) || (facts[i].x[0] == 63)) { continue; }
+            xmid := facts[i].y.copy();
+            if (xmid.len() == 0) || (xmid[0] == 126) { continue; }
+            for j in facts.len() {
+                if emitted >= 16 { break; }
+                if (fail_x[j] == 0) || (fail_y[j] != 0) { continue; }
+                if (at < facts[j].from) || (at - facts[j].from > 1024) { continue; }
+                if !same(facts[j].x, xmid) || same(facts[i].x, facts[j].y) { continue; }
+                mut t_lo := facts[i].from;
+                mut t_hi := facts[j].from;
+                if t_hi < t_lo {
+                    tmp := t_lo;
+                    t_lo = t_hi;
+                    t_hi = tmp;
+                }
+                mut xnm := xmid.copy();
+                mut xseq := false;
+                if (xnm.len() > 5) && (xnm[0] == 35) {
+                    xseq = true;
+                    xnm = xnm[5..].copy();
+                }
+                if (t_lo < t_hi) && writes(&t, &src, &braces, xnm, t_lo, t_hi, xseq, false) {
+                    continue;
+                }
+                mut loop_bad := false;
+                if (facts[i].whole_hi != 0) && writes(&t, &src, &braces, xnm, facts[i].whole_lo, facts[i].whole_hi, xseq, false) {
                     loop_bad = true;
                 }
-            }
-            if loop_bad { continue; }
-            nc := add(facts[i].c, facts[j].c);
-            if (nc >= LIMIT) || (nc <= 0 - LIMIT) { continue; }
-            cand := Fact { x: facts[i].x.copy(), y: facts[j].y.copy(), c: nc, from: t_hi, whole_lo: 0, whole_hi: 0 };
-            if !side_killed(&t, &src, &braces, at, &cand, 0, &facts, &loops) && !side_killed(&t, &src, &braces, at, &cand, 1, &facts, &loops) {
-                out.push(cand);
-                emitted += 1;
+                if (facts[j].whole_hi != 0) && writes(&t, &src, &braces, xnm, facts[j].whole_lo, facts[j].whole_hi, xseq, false) {
+                    loop_bad = true;
+                }
+                for l in loops.len() {
+                    o := loops[l];
+                    if (o < at) && ((facts[i].from < o) || (facts[j].from < o)) && writes(&t, &src, &braces, xnm, o, braces[o], xseq, false) {
+                        loop_bad = true;
+                        break;
+                    }
+                }
+                if loop_bad { continue; }
+                nc := add(facts[i].c, facts[j].c);
+                if (nc >= LIMIT) || (nc <= 0 - LIMIT) { continue; }
+                cand := Fact { x: facts[i].x.copy(), y: facts[j].y.copy(), c: nc, from: t_hi, whole_lo: 0, whole_hi: 0 };
+                if !side_killed(&t, &src, &braces, at, &cand, 0, &facts, &loops) && !side_killed(&t, &src, &braces, at, &cand, 1, &facts, &loops) {
+                    out.push(cand);
+                    emitted += 1;
+                }
             }
         }
     }
