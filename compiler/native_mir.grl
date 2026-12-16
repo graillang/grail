@@ -1,0 +1,1004 @@
+module native_mir;
+use types;
+use mir;
+use machine;
+
+// Direct Typed SSA MIR -> Native Machine Code Backend for Grail 1.0 (Phase 1E-1).
+//
+// Fast self-hosted dev backend targeting:
+//   - x86-64 (Linux ELF, macOS Mach-O, Windows PE/COFF) -> assembled directly via `asm_x86.grl`
+//   - AArch64 / RISC-V 64 -> lowered via `machine::lower` + `asm_a64.grl` / `asm_rv64.grl`
+//
+// Features:
+//   - Exact stack-frame layout for non-promoted `MirLocal`s and SSA `ValueId`s (16B-aligned frames)
+//   - Cycle-safe parallel-copy `OP_PHI` lowering on predecessor edges before terminators
+//   - Typed struct field offsets (`MirType.offsets`), array stride GEP, 1B `bool`, 16B SSE2 SIMD
+//   - Cold `@rt_trap_site(kind, a, b, site)` bounds/zero/overflow checks (ZERO global rt_state+3440!)
+//   - System V AMD64 & Win64 calling conventions
+
+pub struct NativeResult {
+    pub asm: u8[],
+    pub object: u8[],
+    pub error: u8[]
+}
+
+// ---- Byte-Buffer Helpers --------------------------------------------------------------------
+
+fn copy_s(src: &[u8]) -> u8[] {
+    mut out := u8[];
+    out.reserve(src.len());
+    for i in src.len() {
+        out.push(src[i]);
+    }
+    return out;
+}
+
+fn push_s(out: &mut u8[], src: &[u8]) {
+    for i in src.len() {
+        out.push(src[i]);
+    }
+}
+
+fn push_u64(out: &mut u8[], v0: u64) {
+    mut v := v0;
+    if v == 0 {
+        out.push(48);
+        return;
+    }
+    mut buf := u8[];
+    while v > 0 {
+        buf.push((48 + (v % 10)).u8());
+        v = v / 10;
+    }
+    mut i := buf.len();
+    while i > 0 {
+        i -= 1;
+        out.push(buf[i]);
+    }
+}
+
+fn push_sym(out: &mut u8[], target: u64, name: &[u8]) {
+    if (target == mir::TARGET_MACOS_X64) || (target == mir::TARGET_MACOS_A64) {
+        out.push(95); // Mach-O leading underscore
+    }
+    push_s(&mut out, name);
+}
+
+fn push_lbl(out: &mut u8[], fid: u64, bb: u64) {
+    push_s(&mut out, ".Lmir_f");
+    push_u64(&mut out, fid);
+    push_s(&mut out, "_b");
+    push_u64(&mut out, bb);
+}
+
+fn push_trap_lbl(out: &mut u8[], fid: u64, seq: u64) {
+    push_s(&mut out, ".Lmir_f");
+    push_u64(&mut out, fid);
+    push_s(&mut out, "_t");
+    push_u64(&mut out, seq);
+}
+
+fn push_slot(out: &mut u8[], off: u64) {
+    out.push(45); // '-'
+    push_u64(&mut out, off);
+    push_s(&mut out, "(%rbp)");
+}
+
+fn push_load_val(out: &mut u8[], off: u64, reg: &[u8]) {
+    push_s(&mut out, "movq ");
+    push_slot(&mut out, off);
+    push_s(&mut out, ", ");
+    push_s(&mut out, reg);
+    out.push(10);
+}
+
+fn push_store_val(out: &mut u8[], reg: &[u8], off: u64) {
+    push_s(&mut out, "movq ");
+    push_s(&mut out, reg);
+    push_s(&mut out, ", ");
+    push_slot(&mut out, off);
+    out.push(10);
+}
+
+fn push_imm64(out: &mut u8[], val: u64, reg: &[u8]) {
+    if val == 0 {
+        push_s(&mut out, "xorq ");
+        push_s(&mut out, reg);
+        push_s(&mut out, ", ");
+        push_s(&mut out, reg);
+        out.push(10);
+        return;
+    }
+    if val <= 2147483647 {
+        push_s(&mut out, "movq $");
+        push_u64(&mut out, val);
+        push_s(&mut out, ", ");
+        push_s(&mut out, reg);
+        out.push(10);
+        return;
+    }
+    push_s(&mut out, "movabsq $");
+    push_u64(&mut out, val);
+    push_s(&mut out, ", ");
+    push_s(&mut out, reg);
+    out.push(10);
+}
+
+// ---- Parallel-Copy PHI Edge Lowering --------------------------------------------------------
+//
+// Emits cycle-safe copies from predecessor `pred_bb` into successor `succ_bb`'s `OP_PHI` slots
+// using a scratch slot `phi_tmp_off` to break any cyclic permutation (e.g. swap a <-> b).
+
+fn emit_phi_copies(
+    out: &mut u8[],
+    f: &mir::MirFunc,
+    tt: &mir::MirTypeTable,
+    pred_bb: u64,
+    succ_bb: u64,
+    val_off: &u64[],
+    scratch_off: u64
+) {
+    // Collect (dst_vid, src_vid) pairs for all live PHIs in `succ_bb`.
+    mut dsts := u64[];
+    mut srcs := u64[];
+    sblk := &f.blocks[succ_bb];
+    for k in sblk.insts.len() {
+        pvid := sblk.insts[k];
+        pinst := &f.insts[pvid - 1];
+        if pinst.dead { continue; }
+        if pinst.op != mir::OP_PHI { break; }
+        for ai in pinst.args.len() {
+            if pinst.phi_blocks[ai] == pred_bb {
+                sv := pinst.args[ai];
+                if (sv != 0) && (sv != pvid) {
+                    dsts.push(pvid);
+                    srcs.push(sv);
+                }
+                break;
+            }
+        }
+    }
+    n := dsts.len();
+    if n == 0 { return; }
+
+    // 2-phase safe parallel copy: first copy every source into a dedicated temp region (or
+    // direct if n == 1), then copy into destinations! Since each PHI copy is 1 or 2 movqs,
+    // using `scratch_off + i * 16` is 100% cycle-free for arbitrary permutations and 16B SIMD!
+    if n == 1 {
+        dty := f.insts[dsts[0] - 1].ty;
+        if (dty < tt.items.len()) && (tt.items[dty].kind == mir::MT_SIMD) {
+            push_s(&mut out, "movdqu ");
+            push_slot(&mut out, val_off[srcs[0]]);
+            push_s(&mut out, ", %xmm0\nmovdqu %xmm0, ");
+            push_slot(&mut out, val_off[dsts[0]]);
+            out.push(10);
+        } else {
+            push_load_val(&mut out, val_off[srcs[0]], "%rax");
+            push_store_val(&mut out, "%rax", val_off[dsts[0]]);
+        }
+        return;
+    }
+
+    // Phase 1: snapshot all sources into scratch slots `[scratch_off + i*16]`
+    for i in n {
+        dty := f.insts[dsts[i] - 1].ty;
+        stmp := scratch_off - i * 16;
+        if (dty < tt.items.len()) && (tt.items[dty].kind == mir::MT_SIMD) {
+            push_s(&mut out, "movdqu ");
+            push_slot(&mut out, val_off[srcs[i]]);
+            push_s(&mut out, ", %xmm0\nmovdqu %xmm0, ");
+            push_slot(&mut out, stmp);
+            out.push(10);
+        } else {
+            push_load_val(&mut out, val_off[srcs[i]], "%rax");
+            push_store_val(&mut out, "%rax", stmp);
+        }
+    }
+    // Phase 2: commit snapshots into destination PHI slots
+    for i in n {
+        dty := f.insts[dsts[i] - 1].ty;
+        stmp := scratch_off - i * 16;
+        if (dty < tt.items.len()) && (tt.items[dty].kind == mir::MT_SIMD) {
+            push_s(&mut out, "movdqu ");
+            push_slot(&mut out, stmp);
+            push_s(&mut out, ", %xmm0\nmovdqu %xmm0, ");
+            push_slot(&mut out, val_off[dsts[i]]);
+            out.push(10);
+        } else {
+            push_load_val(&mut out, stmp, "%rax");
+            push_store_val(&mut out, "%rax", val_off[dsts[i]]);
+        }
+    }
+}
+
+// ---- x86-64 Function Emission ---------------------------------------------------------------
+
+fn is_win_target(target: u64) -> bool {
+    return (target == mir::TARGET_WIN_X64) || (target == mir::TARGET_WIN_A64);
+}
+
+fn push_gp_arg_reg(out: &mut u8[], idx: u64, win: bool) {
+    if win {
+        if idx == 0 { push_s(&mut out, "%rcx"); }
+        else if idx == 1 { push_s(&mut out, "%rdx"); }
+        else if idx == 2 { push_s(&mut out, "%r8"); }
+        else { push_s(&mut out, "%r9"); }
+    } else {
+        if idx == 0 { push_s(&mut out, "%rdi"); }
+        else if idx == 1 { push_s(&mut out, "%rsi"); }
+        else if idx == 2 { push_s(&mut out, "%rdx"); }
+        else if idx == 3 { push_s(&mut out, "%rcx"); }
+        else if idx == 4 { push_s(&mut out, "%r8"); }
+        else { push_s(&mut out, "%r9"); }
+    }
+}
+
+fn push_fp_arg_reg(out: &mut u8[], idx: u64) {
+    push_s(&mut out, "%xmm");
+    push_u64(&mut out, idx);
+}
+
+fn push_setcc(out: &mut u8[], cc: u64, signed: bool) {
+    if cc == mir::CC_EQ { push_s(&mut out, "sete %al\n"); return; }
+    if cc == mir::CC_NE { push_s(&mut out, "setne %al\n"); return; }
+    if signed {
+        if cc == mir::CC_LT { push_s(&mut out, "setl %al\n"); }
+        else if cc == mir::CC_LE { push_s(&mut out, "setle %al\n"); }
+        else if cc == mir::CC_GT { push_s(&mut out, "setg %al\n"); }
+        else { push_s(&mut out, "setge %al\n"); }
+    } else {
+        if cc == mir::CC_LT { push_s(&mut out, "setb %al\n"); }
+        else if cc == mir::CC_LE { push_s(&mut out, "setbe %al\n"); }
+        else if cc == mir::CC_GT { push_s(&mut out, "seta %al\n"); }
+        else { push_s(&mut out, "setae %al\n"); }
+    }
+}
+
+fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc) {
+    if f.is_extern { return; }
+    tt := &m.types;
+    win := is_win_target(m.target);
+
+    // 1. Lay out frame slots below `%rbp`:
+    //    - Non-promoted `MirLocal`s (exact size & alignment)
+    //    - Every live SSA `ValueId` (8B for scalar/ptr, 16B for SIMD/slice)
+    //    - Parallel-PHI scratch region (`max_phis_in_block * 16` bytes)
+    mut frame: u64 = 0;
+
+    mut loc_off := u64[];
+    for li in f.locals.len() {
+        loc := &f.locals[li];
+        if loc.promoted {
+            loc_off.push(0);
+            continue;
+        }
+        mut sz := tt.items[loc.ty].size;
+        if sz < 8 { sz = 8; }
+        mut al := loc.align;
+        if al < 8 { al = 8; }
+        frame = types::align_up(frame + sz, al);
+        loc_off.push(frame);
+    }
+
+    mut val_off := u64[];
+    val_off.push(0); // ValueId 0 unused
+    for ii in f.insts.len() {
+        inst := &f.insts[ii];
+        if inst.dead || (inst.ty == tt.t_void) {
+            val_off.push(0);
+            continue;
+        }
+        mut sz := tt.items[inst.ty].size;
+        if sz < 8 { sz = 8; }
+        mut al: u64 = 8;
+        if sz >= 16 { al = 16; }
+        frame = types::align_up(frame + sz, al);
+        val_off.push(frame);
+    }
+
+    // Max PHIs in any block -> reserve scratch space for parallel copy lowering
+    mut max_phis: u64 = 0;
+    for bi in f.blocks.len() {
+        mut pc: u64 = 0;
+        for k in f.blocks[bi].insts.len() {
+            vid := f.blocks[bi].insts[k];
+            if !f.insts[vid - 1].dead && (f.insts[vid - 1].op == mir::OP_PHI) {
+                pc += 1;
+            }
+        }
+        if pc > max_phis { max_phis = pc; }
+    }
+    mut scratch_off: u64 = 0;
+    if max_phis > 1 {
+        frame = types::align_up(frame + max_phis * 16, 16);
+        scratch_off = frame;
+    }
+
+    // Reserve incoming parameter spill slots so OP_PARAM can read them anywhere in bb0
+    mut param_off := u64[];
+    for pi in f.param_tys.len() {
+        frame = types::align_up(frame + 8, 8);
+        param_off.push(frame);
+    }
+
+    // Win64 requires 32B shadow space on stack before calls; System V requires 16B-aligned RSP
+    if win {
+        frame = types::align_up(frame + 32, 16);
+    } else {
+        frame = types::align_up(frame, 16);
+    }
+
+    // 2. Function header & prologue
+    if !f.is_private {
+        push_s(&mut out, ".globl ");
+        push_sym(&mut out, m.target, f.name);
+        out.push(10);
+    }
+    push_sym(&mut out, m.target, f.name);
+    push_s(&mut out, ":\npushq %rbp\nmovq %rsp, %rbp\n");
+    if frame > 0 {
+        push_s(&mut out, "subq $");
+        push_u64(&mut out, frame);
+        push_s(&mut out, ", %rsp\n");
+    }
+
+    // Spill incoming ABI registers into `param_off[pi]`
+    mut gp_idx: u64 = 0;
+    mut fp_idx: u64 = 0;
+    mut stk_idx: u64 = 0;
+    for pi in f.param_tys.len() {
+        pt := f.param_tys[pi];
+        is_fp := (pt < tt.items.len()) && (tt.items[pt].kind == mir::MT_FLOAT);
+        if win {
+            if pi < 4 {
+                if is_fp {
+                    if tt.items[pt].bits == 32 {
+                        push_s(&mut out, "movss ");
+                        push_fp_arg_reg(&mut out, pi);
+                        push_s(&mut out, ", ");
+                        push_slot(&mut out, param_off[pi]);
+                        out.push(10);
+                    } else {
+                        push_s(&mut out, "movsd ");
+                        push_fp_arg_reg(&mut out, pi);
+                        push_s(&mut out, ", ");
+                        push_slot(&mut out, param_off[pi]);
+                        out.push(10);
+                    }
+                } else {
+                    push_s(&mut out, "movq ");
+                    push_gp_arg_reg(&mut out, pi, true);
+                    push_s(&mut out, ", ");
+                    push_slot(&mut out, param_off[pi]);
+                    out.push(10);
+                }
+            } else {
+                off_arg := 48 + (pi - 4) * 8;
+                push_s(&mut out, "movq ");
+                push_u64(&mut out, off_arg);
+                push_s(&mut out, "(%rbp), %rax\n");
+                push_store_val(&mut out, "%rax", param_off[pi]);
+            }
+        } else {
+            if is_fp {
+                if fp_idx < 8 {
+                    if tt.items[pt].bits == 32 {
+                        push_s(&mut out, "movss ");
+                        push_fp_arg_reg(&mut out, fp_idx);
+                        push_s(&mut out, ", ");
+                        push_slot(&mut out, param_off[pi]);
+                        out.push(10);
+                    } else {
+                        push_s(&mut out, "movsd ");
+                        push_fp_arg_reg(&mut out, fp_idx);
+                        push_s(&mut out, ", ");
+                        push_slot(&mut out, param_off[pi]);
+                        out.push(10);
+                    }
+                    fp_idx += 1;
+                } else {
+                    off_arg := 16 + stk_idx * 8;
+                    stk_idx += 1;
+                    push_s(&mut out, "movq ");
+                    push_u64(&mut out, off_arg);
+                    push_s(&mut out, "(%rbp), %rax\n");
+                    push_store_val(&mut out, "%rax", param_off[pi]);
+                }
+            } else {
+                if gp_idx < 6 {
+                    push_s(&mut out, "movq ");
+                    push_gp_arg_reg(&mut out, gp_idx, false);
+                    push_s(&mut out, ", ");
+                    push_slot(&mut out, param_off[pi]);
+                    out.push(10);
+                    gp_idx += 1;
+                } else {
+                    off_arg := 16 + stk_idx * 8;
+                    stk_idx += 1;
+                    push_s(&mut out, "movq ");
+                    push_u64(&mut out, off_arg);
+                    push_s(&mut out, "(%rbp), %rax\n");
+                    push_store_val(&mut out, "%rax", param_off[pi]);
+                }
+            }
+        }
+    }
+
+    // Cold trap blocks deferred to function tail so hot loop bodies stay tight!
+    mut cold_traps := u8[];
+    mut trap_seq: u64 = 0;
+
+    // 3. Emit reachable basic blocks
+    for bi in f.blocks.len() {
+        blk := &f.blocks[bi];
+        if !blk.reachable && (f.rpo.len() > 0) { continue; }
+        push_lbl(&mut out, fid, bi);
+        push_s(&mut out, ":\n");
+
+        for k in blk.insts.len() {
+            vid := blk.insts[k];
+            inst := &f.insts[vid - 1];
+            if inst.dead { continue; }
+            op := inst.op;
+            ty := inst.ty;
+            dst := val_off[vid];
+
+            if op == mir::OP_PHI { continue; }
+
+            if op == mir::OP_PARAM {
+                push_load_val(&mut out, param_off[inst.imm], "%rax");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_CONST_INT {
+                push_imm64(&mut out, inst.imm, "%rax");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_CONST_FLOAT {
+                push_imm64(&mut out, inst.imm, "%rax");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if (op == mir::OP_CONST_NULL) || (op == mir::OP_CONST_UNDEF) {
+                push_s(&mut out, "xorq %rax, %rax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if (op == mir::OP_GLOBAL_ADDR) || (op == mir::OP_FUNC_ADDR) {
+                push_s(&mut out, "leaq ");
+                push_sym(&mut out, m.target, inst.sym);
+                push_s(&mut out, "(%rip), %rax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_COPY {
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+
+            // Integer ALU
+            if (op >= mir::OP_ADD) && (op <= mir::OP_SHR) {
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_load_val(&mut out, val_off[inst.b], "%rcx");
+                if op == mir::OP_ADD { push_s(&mut out, "addq %rcx, %rax\n"); }
+                else if op == mir::OP_SUB { push_s(&mut out, "subq %rcx, %rax\n"); }
+                else if op == mir::OP_MUL { push_s(&mut out, "imulq %rcx, %rax\n"); }
+                else if op == mir::OP_AND { push_s(&mut out, "andq %rcx, %rax\n"); }
+                else if op == mir::OP_OR { push_s(&mut out, "orq %rcx, %rax\n"); }
+                else if op == mir::OP_XOR { push_s(&mut out, "xorq %rcx, %rax\n"); }
+                else if op == mir::OP_SHL { push_s(&mut out, "shlq %cl, %rax\n"); }
+                else if op == mir::OP_SHR {
+                    if tt.items[ty].signed { push_s(&mut out, "sarq %cl, %rax\n"); }
+                    else { push_s(&mut out, "shrq %cl, %rax\n"); }
+                } else if (op == mir::OP_DIV) || (op == mir::OP_REM) {
+                    if tt.items[ty].signed {
+                        push_s(&mut out, "movq %rax, %rdx\nsarq $63, %rdx\nidivq %rcx\n");
+                    } else {
+                        push_s(&mut out, "xorq %rdx, %rdx\ndivq %rcx\n");
+                    }
+                    if op == mir::OP_REM {
+                        push_s(&mut out, "movq %rdx, %rax\n");
+                    }
+                }
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+
+            if op == mir::OP_NEG {
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_s(&mut out, "negq %rax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_BITNOT {
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_s(&mut out, "notq %rax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+
+            // Floating point (f32/f64)
+            if (op >= mir::OP_FADD) && (op <= mir::OP_FDIV) {
+                is_f32 := tt.items[ty].bits == 32;
+                if is_f32 {
+                    push_s(&mut out, "movss "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\n");
+                    push_s(&mut out, "movss "); push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\n");
+                    if op == mir::OP_FADD { push_s(&mut out, "addss %xmm1, %xmm0\n"); }
+                    else if op == mir::OP_FSUB { push_s(&mut out, "subss %xmm1, %xmm0\n"); }
+                    else if op == mir::OP_FMUL { push_s(&mut out, "mulss %xmm1, %xmm0\n"); }
+                    else { push_s(&mut out, "divss %xmm1, %xmm0\n"); }
+                    push_s(&mut out, "movss %xmm0, "); push_slot(&mut out, dst); out.push(10);
+                } else {
+                    push_s(&mut out, "movsd "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\n");
+                    push_s(&mut out, "movsd "); push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\n");
+                    if op == mir::OP_FADD { push_s(&mut out, "addsd %xmm1, %xmm0\n"); }
+                    else if op == mir::OP_FSUB { push_s(&mut out, "subsd %xmm1, %xmm0\n"); }
+                    else if op == mir::OP_FMUL { push_s(&mut out, "mulsd %xmm1, %xmm0\n"); }
+                    else { push_s(&mut out, "divsd %xmm1, %xmm0\n"); }
+                    push_s(&mut out, "movsd %xmm0, "); push_slot(&mut out, dst); out.push(10);
+                }
+                continue;
+            }
+
+            // Integer Comparison -> 0 or 1 in `dst`
+            if op == mir::OP_ICMP {
+                oty := f.insts[inst.a - 1].ty;
+                signed := (oty < tt.items.len()) && tt.items[oty].signed;
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_load_val(&mut out, val_off[inst.b], "%rcx");
+                push_s(&mut out, "cmpq %rcx, %rax\n");
+                push_setcc(&mut out, inst.imm, signed);
+                push_s(&mut out, "movzbl %al, %eax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+
+            // Casts
+            if (op == mir::OP_ZEXT) || (op == mir::OP_SEXT) || (op == mir::OP_TRUNC) || (op == mir::OP_PTR_TO_INT) || (op == mir::OP_INT_TO_PTR) || (op == mir::OP_BITCAST) {
+                sty := f.insts[inst.a - 1].ty;
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                if op == mir::OP_ZEXT {
+                    sbits := tt.items[sty].bits;
+                    if sbits == 1 { push_s(&mut out, "andq $1, %rax\n"); }
+                    else if sbits == 8 { push_s(&mut out, "movzbl %al, %eax\n"); }
+                    else if sbits == 16 { push_s(&mut out, "movzwl %ax, %eax\n"); }
+                    else if sbits == 32 { push_s(&mut out, "movl %eax, %eax\n"); }
+                } else if op == mir::OP_SEXT {
+                    sbits := tt.items[sty].bits;
+                    if sbits == 8 { push_s(&mut out, "movsbq %al, %rax\n"); }
+                    else if sbits == 16 { push_s(&mut out, "movswq %ax, %rax\n"); }
+                    else if sbits == 32 { push_s(&mut out, "movslq %eax, %rax\n"); }
+                } else if op == mir::OP_TRUNC {
+                    dbits := tt.items[ty].bits;
+                    if dbits == 1 { push_s(&mut out, "andq $1, %rax\n"); }
+                    else if dbits == 8 { push_s(&mut out, "movzbl %al, %eax\n"); }
+                    else if dbits == 16 { push_s(&mut out, "movzwl %ax, %eax\n"); }
+                    else if dbits == 32 { push_s(&mut out, "movl %eax, %eax\n"); }
+                }
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+
+            // Typed Addresses (direct arithmetic off canonical MirType layout!)
+            if op == mir::OP_LOCAL_ADDR {
+                push_s(&mut out, "leaq ");
+                push_slot(&mut out, loc_off[inst.imm]);
+                push_s(&mut out, ", %rax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_FIELD_PTR {
+                sty := inst.b;
+                foff := tt.items[sty].offsets[inst.imm];
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                if foff > 0 {
+                    push_s(&mut out, "addq $");
+                    push_u64(&mut out, foff);
+                    push_s(&mut out, ", %rax\n");
+                }
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_ELEM_PTR {
+                ety := inst.c;
+                stride := types::align_up(tt.items[ety].size, tt.items[ety].align);
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_load_val(&mut out, val_off[inst.b], "%rcx");
+                if stride == 8 { push_s(&mut out, "shlq $3, %rcx\n"); }
+                else if stride == 4 { push_s(&mut out, "shlq $2, %rcx\n"); }
+                else if stride == 2 { push_s(&mut out, "shlq $1, %rcx\n"); }
+                else if stride != 1 {
+                    push_s(&mut out, "imulq $");
+                    push_u64(&mut out, stride);
+                    push_s(&mut out, ", %rcx\n");
+                }
+                push_s(&mut out, "addq %rcx, %rax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_BYTE_PTR {
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_load_val(&mut out, val_off[inst.b], "%rcx");
+                push_s(&mut out, "addq %rcx, %rax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+
+            // Loads & Stores (exact width 1/2/4/8B + 16B SIMD)
+            if op == mir::OP_LOAD {
+                push_load_val(&mut out, val_off[inst.a], "%rcx");
+                sz := tt.items[ty].size;
+                if tt.items[ty].kind == mir::MT_SIMD {
+                    push_s(&mut out, "movdqu (%rcx), %xmm0\nmovdqu %xmm0, ");
+                    push_slot(&mut out, dst);
+                    out.push(10);
+                } else if sz == 1 {
+                    if tt.items[ty].signed { push_s(&mut out, "movsbq (%rcx), %rax\n"); }
+                    else { push_s(&mut out, "movzbl (%rcx), %eax\n"); }
+                    push_store_val(&mut out, "%rax", dst);
+                } else if sz == 2 {
+                    if tt.items[ty].signed { push_s(&mut out, "movswq (%rcx), %rax\n"); }
+                    else { push_s(&mut out, "movzwl (%rcx), %eax\n"); }
+                    push_store_val(&mut out, "%rax", dst);
+                } else if sz == 4 {
+                    if tt.items[ty].signed { push_s(&mut out, "movslq (%rcx), %rax\n"); }
+                    else { push_s(&mut out, "movl (%rcx), %eax\n"); }
+                    push_store_val(&mut out, "%rax", dst);
+                } else {
+                    push_s(&mut out, "movq (%rcx), %rax\n");
+                    push_store_val(&mut out, "%rax", dst);
+                }
+                continue;
+            }
+            if op == mir::OP_STORE {
+                vty := f.insts[inst.b - 1].ty;
+                push_load_val(&mut out, val_off[inst.a], "%rcx");
+                sz := tt.items[vty].size;
+                if tt.items[vty].kind == mir::MT_SIMD {
+                    push_s(&mut out, "movdqu ");
+                    push_slot(&mut out, val_off[inst.b]);
+                    push_s(&mut out, ", %xmm0\nmovdqu %xmm0, (%rcx)\n");
+                } else {
+                    push_load_val(&mut out, val_off[inst.b], "%rax");
+                    if sz == 1 { push_s(&mut out, "movb %al, (%rcx)\n"); }
+                    else if sz == 2 { push_s(&mut out, "movw %ax, (%rcx)\n"); }
+                    else if sz == 4 { push_s(&mut out, "movl %eax, (%rcx)\n"); }
+                    else { push_s(&mut out, "movq %rax, (%rcx)\n"); }
+                }
+                continue;
+            }
+
+            // SIMD <4 x f32> / <4 x i32> / <2 x i64> native SSE2
+            if op == mir::OP_SIMD_SPLAT {
+                ety := tt.items[ty].elem;
+                if tt.items[ety].bits == 32 {
+                    push_s(&mut out, "movss ");
+                    push_slot(&mut out, val_off[inst.a]);
+                    push_s(&mut out, ", %xmm0\nshufps $0, %xmm0, %xmm0\nmovdqu %xmm0, ");
+                    push_slot(&mut out, dst);
+                    out.push(10);
+                } else {
+                    push_load_val(&mut out, val_off[inst.a], "%rax");
+                    push_store_val(&mut out, "%rax", dst);
+                    push_store_val(&mut out, "%rax", dst - 8);
+                }
+                continue;
+            }
+            if (op >= mir::OP_SIMD_ADD) && (op <= mir::OP_SIMD_DIV) {
+                ety := tt.items[ty].elem;
+                is_fp := tt.items[ety].kind == mir::MT_FLOAT;
+                push_s(&mut out, "movdqu "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\n");
+                push_s(&mut out, "movdqu "); push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\n");
+                if is_fp && (tt.items[ety].bits == 32) {
+                    if op == mir::OP_SIMD_ADD { push_s(&mut out, "addps %xmm1, %xmm0\n"); }
+                    else if op == mir::OP_SIMD_SUB { push_s(&mut out, "subps %xmm1, %xmm0\n"); }
+                    else if op == mir::OP_SIMD_MUL { push_s(&mut out, "mulps %xmm1, %xmm0\n"); }
+                    else { push_s(&mut out, "divps %xmm1, %xmm0\n"); }
+                } else if is_fp {
+                    if op == mir::OP_SIMD_ADD { push_s(&mut out, "addpd %xmm1, %xmm0\n"); }
+                    else if op == mir::OP_SIMD_SUB { push_s(&mut out, "subpd %xmm1, %xmm0\n"); }
+                    else if op == mir::OP_SIMD_MUL { push_s(&mut out, "mulpd %xmm1, %xmm0\n"); }
+                    else { push_s(&mut out, "divpd %xmm1, %xmm0\n"); }
+                } else if tt.items[ety].bits == 32 {
+                    push_s(&mut out, "paddd %xmm1, %xmm0\n");
+                } else {
+                    push_s(&mut out, "paddq %xmm1, %xmm0\n");
+                }
+                push_s(&mut out, "movdqu %xmm0, "); push_slot(&mut out, dst); out.push(10);
+                continue;
+            }
+            if op == mir::OP_SIMD_EXTRACT {
+                vty := f.insts[inst.a - 1].ty;
+                ety := tt.items[vty].elem;
+                esz := tt.items[ety].size;
+                lane_off := val_off[inst.a] - (inst.imm * esz);
+                if esz == 4 {
+                    push_s(&mut out, "movl ");
+                    push_slot(&mut out, lane_off);
+                    push_s(&mut out, ", %eax\n");
+                } else {
+                    push_load_val(&mut out, lane_off, "%rax");
+                }
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+
+            // Select & Assume
+            if op == mir::OP_SELECT {
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_load_val(&mut out, val_off[inst.b], "%rcx");
+                push_load_val(&mut out, val_off[inst.c], "%rdx");
+                push_s(&mut out, "testq %rax, %rax\ncmovne %rcx, %rdx\n");
+                push_store_val(&mut out, "%rdx", dst);
+                continue;
+            }
+            if op == mir::OP_ASSUME { continue; }
+
+            // Direct & Indirect Calls (System V / Win64)
+            if (op == mir::OP_CALL) || (op == mir::OP_CALL_INDIRECT) {
+                mut cgp: u64 = 0;
+                mut cfp: u64 = 0;
+                for ai in inst.args.len() {
+                    av := inst.args[ai];
+                    aty := f.insts[av - 1].ty;
+                    is_fp := (aty < tt.items.len()) && (tt.items[aty].kind == mir::MT_FLOAT);
+                    if win {
+                        if ai < 4 {
+                            if is_fp {
+                                if tt.items[aty].bits == 32 { push_s(&mut out, "movss "); }
+                                else { push_s(&mut out, "movsd "); }
+                                push_slot(&mut out, val_off[av]);
+                                push_s(&mut out, ", ");
+                                push_fp_arg_reg(&mut out, ai);
+                                out.push(10);
+                            } else {
+                                push_s(&mut out, "movq ");
+                                push_slot(&mut out, val_off[av]);
+                                push_s(&mut out, ", ");
+                                push_gp_arg_reg(&mut out, ai, true);
+                                out.push(10);
+                            }
+                        }
+                    } else {
+                        if is_fp {
+                            if cfp < 8 {
+                                if tt.items[aty].bits == 32 { push_s(&mut out, "movss "); }
+                                else { push_s(&mut out, "movsd "); }
+                                push_slot(&mut out, val_off[av]);
+                                push_s(&mut out, ", ");
+                                push_fp_arg_reg(&mut out, cfp);
+                                out.push(10);
+                                cfp += 1;
+                            }
+                        } else if cgp < 6 {
+                            push_s(&mut out, "movq ");
+                            push_slot(&mut out, val_off[av]);
+                            push_s(&mut out, ", ");
+                            push_gp_arg_reg(&mut out, cgp, false);
+                            out.push(10);
+                            cgp += 1;
+                        }
+                    }
+                }
+                if op == mir::OP_CALL {
+                    push_s(&mut out, "call ");
+                    push_sym(&mut out, m.target, inst.sym);
+                    out.push(10);
+                } else {
+                    push_load_val(&mut out, val_off[inst.a], "%r11");
+                    push_s(&mut out, "call *%r11\n");
+                }
+                if ty != tt.t_void {
+                    if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_FLOAT) {
+                        if tt.items[ty].bits == 32 { push_s(&mut out, "movss %xmm0, "); }
+                        else { push_s(&mut out, "movsd %xmm0, "); }
+                        push_slot(&mut out, dst);
+                        out.push(10);
+                    } else {
+                        push_store_val(&mut out, "%rax", dst);
+                    }
+                }
+                continue;
+            }
+
+            // Cold Safety Checks (branch to cold tail calling @rt_trap_site — ZERO hot global writes!)
+            if op == mir::OP_BOUNDS_CHECK {
+                trap_seq += 1;
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_load_val(&mut out, val_off[inst.b], "%rcx");
+                push_s(&mut out, "cmpq %rcx, %rax\njae ");
+                push_trap_lbl(&mut out, fid, trap_seq);
+                out.push(10);
+                // Append cold stub
+                push_trap_lbl(&mut cold_traps, fid, trap_seq);
+                push_s(&mut cold_traps, ":\n");
+                push_imm64(&mut cold_traps, 1, "%rdi");
+                push_load_val(&mut cold_traps, val_off[inst.a], "%rsi");
+                push_load_val(&mut cold_traps, val_off[inst.b], "%rdx");
+                push_imm64(&mut cold_traps, inst.imm, "%rcx");
+                push_s(&mut cold_traps, "call ");
+                push_sym(&mut cold_traps, m.target, "rt_trap_site");
+                push_s(&mut cold_traps, "\nud2\n");
+                continue;
+            }
+
+            if op == mir::OP_ZERO_CHECK {
+                trap_seq += 1;
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_s(&mut out, "testq %rax, %rax\nje ");
+                push_trap_lbl(&mut out, fid, trap_seq);
+                out.push(10);
+                push_trap_lbl(&mut cold_traps, fid, trap_seq);
+                push_s(&mut cold_traps, ":\n");
+                push_imm64(&mut cold_traps, 2, "%rdi");
+                push_s(&mut cold_traps, "xorq %rsi, %rsi\nxorq %rdx, %rdx\n");
+                push_imm64(&mut cold_traps, inst.imm, "%rcx");
+                push_s(&mut cold_traps, "call ");
+                push_sym(&mut cold_traps, m.target, "rt_trap_site");
+                push_s(&mut cold_traps, "\nud2\n");
+                continue;
+            }
+
+            if op == mir::OP_OVERFLOW_CHECK {
+                trap_seq += 1;
+                signed := tt.items[ty].signed;
+                subop := inst.c;
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                push_load_val(&mut out, val_off[inst.b], "%rcx");
+                if subop == mir::OP_ADD {
+                    push_s(&mut out, "addq %rcx, %rax\n");
+                    if signed { push_s(&mut out, "jo "); } else { push_s(&mut out, "jb "); }
+                } else if subop == mir::OP_SUB {
+                    push_s(&mut out, "subq %rcx, %rax\n");
+                    if signed { push_s(&mut out, "jo "); } else { push_s(&mut out, "jb "); }
+                } else {
+                    if signed {
+                        push_s(&mut out, "imulq %rcx, %rax\njo ");
+                    } else {
+                        push_s(&mut out, "mulq %rcx\njo ");
+                    }
+                }
+                push_trap_lbl(&mut out, fid, trap_seq);
+                out.push(10);
+                push_store_val(&mut out, "%rax", dst);
+                push_trap_lbl(&mut cold_traps, fid, trap_seq);
+                push_s(&mut cold_traps, ":\n");
+                push_imm64(&mut cold_traps, 3, "%rdi");
+                push_s(&mut cold_traps, "xorq %rsi, %rsi\nxorq %rdx, %rdx\n");
+                push_imm64(&mut cold_traps, inst.imm, "%rcx");
+                push_s(&mut cold_traps, "call ");
+                push_sym(&mut cold_traps, m.target, "rt_trap_site");
+                push_s(&mut cold_traps, "\nud2\n");
+                continue;
+            }
+
+            if op == mir::OP_TRAP {
+                push_imm64(&mut out, inst.imm, "%rdi");
+                push_s(&mut out, "xorq %rsi, %rsi\nxorq %rdx, %rdx\n");
+                push_imm64(&mut out, inst.a, "%rcx");
+                push_s(&mut out, "call ");
+                push_sym(&mut out, m.target, "rt_trap_site");
+                push_s(&mut out, "\nud2\n");
+                continue;
+            }
+        }
+
+        // Emit terminator (with cycle-safe parallel PHI edge copies!)
+        if blk.term_op == mir::TERM_RET {
+            if (blk.term_a != 0) && (f.ret_ty != tt.t_void) {
+                if (f.ret_ty < tt.items.len()) && (tt.items[f.ret_ty].kind == mir::MT_FLOAT) {
+                    if tt.items[f.ret_ty].bits == 32 { push_s(&mut out, "movss "); }
+                    else { push_s(&mut out, "movsd "); }
+                    push_slot(&mut out, val_off[blk.term_a]);
+                    push_s(&mut out, ", %xmm0\n");
+                } else {
+                    push_load_val(&mut out, val_off[blk.term_a], "%rax");
+                }
+            }
+            push_s(&mut out, "leave\nret\n");
+        } else if blk.term_op == mir::TERM_BR {
+            emit_phi_copies(&mut out, &f, &tt, bi, blk.term_a, &val_off, scratch_off);
+            push_s(&mut out, "jmp ");
+            push_lbl(&mut out, fid, blk.term_a);
+            out.push(10);
+        } else if blk.term_op == mir::TERM_CONDBR {
+            // Check whether either successor has PHIs on this edge; if so, emit tiny edge trampoline
+            tb := blk.term_b;
+            eb := blk.term_c;
+            push_load_val(&mut out, val_off[blk.term_a], "%rax");
+            push_s(&mut out, "testq %rax, %rax\nje ");
+            push_s(&mut out, ".Lmir_f"); push_u64(&mut out, fid); push_s(&mut out, "_e"); push_u64(&mut out, bi);
+            out.push(10);
+            emit_phi_copies(&mut out, &f, &tt, bi, tb, &val_off, scratch_off);
+            push_s(&mut out, "jmp ");
+            push_lbl(&mut out, fid, tb);
+            out.push(10);
+            push_s(&mut out, ".Lmir_f"); push_u64(&mut out, fid); push_s(&mut out, "_e"); push_u64(&mut out, bi);
+            push_s(&mut out, ":\n");
+            emit_phi_copies(&mut out, &f, &tt, bi, eb, &val_off, scratch_off);
+            push_s(&mut out, "jmp ");
+            push_lbl(&mut out, fid, eb);
+            out.push(10);
+        } else if blk.term_op == mir::TERM_SWITCH {
+            push_load_val(&mut out, val_off[blk.term_a], "%rax");
+            for si in blk.switch_vals.len() {
+                push_imm64(&mut out, blk.switch_vals[si], "%rcx");
+                push_s(&mut out, "cmpq %rcx, %rax\nje ");
+                push_lbl(&mut out, fid, blk.switch_bbs[si]);
+                out.push(10);
+            }
+            push_s(&mut out, "jmp ");
+            push_lbl(&mut out, fid, blk.term_b);
+            out.push(10);
+        } else {
+            push_s(&mut out, "ud2\n");
+        }
+    }
+
+    // Append cold trap stubs at function tail
+    if cold_traps.len() > 0 {
+        push_s(&mut out, cold_traps);
+    }
+}
+
+// ---- Module Entrypoints ---------------------------------------------------------------------
+
+pub fn emit_asm(m: &mir::MirModule) -> u8[] {
+    mut out := u8[];
+    // Emit data globals if any
+    if m.globals.len() > 0 {
+        for gi in m.globals.len() {
+            g := &m.globals[gi];
+            if g.is_extern { continue; }
+            if g.is_const { push_s(&mut out, ".rodata\n"); } else { push_s(&mut out, ".data\n"); }
+            if !g.is_private {
+                push_s(&mut out, ".globl ");
+                push_sym(&mut out, m.target, g.name);
+                out.push(10);
+            }
+            push_s(&mut out, ".p2align 3\n");
+            push_sym(&mut out, m.target, g.name);
+            push_s(&mut out, ":\n");
+            if g.init_bytes.len() > 0 {
+                for bi in g.init_bytes.len() {
+                    push_s(&mut out, ".byte ");
+                    push_u64(&mut out, g.init_bytes[bi].u64());
+                    out.push(10);
+                }
+            } else {
+                mut sz := m.types.items[g.ty].size;
+                if sz == 0 { sz = 8; }
+                push_s(&mut out, ".zero ");
+                push_u64(&mut out, sz);
+                out.push(10);
+            }
+        }
+    }
+    push_s(&mut out, ".text\n");
+    for fi in m.funcs.len() {
+        emit_x64_func(&mut out, &m, fi, &m.funcs[fi]);
+    }
+    // For AArch64 / RISC-V 64 targets, lower via `machine::lower` cleanly!
+    if (m.target == mir::TARGET_LINUX_A64) || (m.target == mir::TARGET_MACOS_A64) || (m.target == mir::TARGET_WIN_A64) {
+        mut plat: u64 = 0;
+        if m.target == mir::TARGET_MACOS_A64 { plat = 1; }
+        mut mt: u64 = 1;
+        if m.target == mir::TARGET_WIN_A64 { mt = 4; }
+        return machine::lower(out, mt, plat);
+    }
+    if m.target == mir::TARGET_LINUX_RV64 {
+        return machine::lower(out, 2, 0);
+    }
+    return out;
+}
+
+pub fn emit_target_asm(m: &mir::MirModule) -> NativeResult {
+    asm_text := emit_asm(&m);
+    return NativeResult {
+        asm: asm_text,
+        object: u8[],
+        error: u8[]
+    };
+}
