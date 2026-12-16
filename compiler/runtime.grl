@@ -1262,18 +1262,60 @@ fn rt_div(n: u64, d: u64) -> u64 {
 // under this lock. A thread's own cache (rt_alloc_shared, docs/design/allocator.md) is not shared
 // and needs none, so the lock is taken to move a batch of blocks, not for each one.
 // This lock uses reserved process-state storage, never allocates or suspends while held.
-// Until the process starts its second thread (rt_thread_start sets word 3416 first) nothing can
-// contend for the lock, so it is not taken: an uncontended atomic exchange and release around every
-// allocation and free were a tenth of the compiler's own run time (docs/design/compile-speed.md).
-// The word is only ever set, and only by a thread that holds no lock, so a lock/unlock pair always
-// sees one value of it.
+// ---- Zero-Header Out-of-Band Page-Metadata Slab Allocator (Phase 1B) ---------------------------
+// Small/medium allocations (<= 16 KiB) live in 64 KiB aligned slabs (slab = ptr & ~65535) with
+// ZERO per-object inline header:
+//   - 25 fine size classes: 16..128 (step 16), 160..256 (step 32), 320..448 (step 64),
+//     512, 640, 768, 1024, 1536, 2048, 3072, 4096, 8192, 16384.
+//   - Alignment promise: every payload is 16-byte aligned; payloads >= 512 bytes (and 64/128/192/
+//     256/320/384/448 classes) are 64-byte aligned (payload starts at slab + 1152 = 18 * 64).
+//   - Out-of-band 2-level radix directory (`state + 1216`): O(1) lock-free lookup distinguishes
+//     slab pointers from static `.rodata` objects, view records, and large mappings without ever
+//     reading before a static pointer.
+//   - Out-of-band `live_bits` (slab + 128..639) and `remote_bits` (slab + 640..1151): exact O(1)
+//     local and cross-thread double-free detection with zero atomics on local alloc/free.
+//   - Lock-free MPSC `remote_free` stack (`slab + 24`) for cross-thread frees; empty slabs return
+//     60 KiB / 64 KiB back to the OS via `madvise(MADV_DONTNEED)`.
+//   - Large allocations (> 16 KiB): 64-byte aligned page mappings (`arena + 64` payload, header
+//     `{usable, state}` at `ptr - 16`) with 2-block reuse cache up to 2 MiB and `mremap` growth
+//     for >= 512 KiB.
+//
+// Global allocator state inside `raw_state() + 256..1919`:
+//   256..455   st_active[25]    single-threaded active slab per class
+//   456..655   st_partial[25]   single-threaded partial slab list per class
+//   656..855   abandoned[25]    abandoned multi-threaded slab list per class
+//   856..1111  large_free[32]   retained large-block mappings (classes >= 32 KiB)
+//   1112       slab_l1          2-level radix L1 table (16384 u64 entries)
+//   1120       empty_slabs      global empty 64 KiB slab pool
+//   1128       empty_count      count of slabs in empty_slabs
+//   1136       fresh_slab_ptr   bump pointer inside current 2 MiB superblock
+//   1144       fresh_slab_left  untouched 64 KiB slabs remaining in current superblock
+//   1160       meta_arenas      radix L1/L2 mappings unmapped at rt_shutdown
+//
+// 3-state futex lock (`0 = unlocked`, `1 = locked`, `2 = contended`): spins briefly then sleeps in
+// the kernel via `rt_syscall_low(202, ...)` (Linux futex / Darwin __ulock / Windows WaitOnAddress).
 fn rt_allocator_lock() -> u64 {
     if raw_load(raw_state() + 3416) == 0 {
         return 0;
     }
     lock := raw_state() + 64;
-    while raw_atomic_cas(lock, 0, 1) != 0 {
-        while raw_atomic_load(lock) != 0 {}
+    if raw_atomic_cas(lock, 0, 1) == 0 {
+        return 0;
+    }
+    return rt_allocator_lock_slow(lock);
+}
+fn rt_allocator_lock_slow(lock: u64) -> u64 {
+    mut spins: u64 = 0;
+    while spins < 64 {
+        if raw_atomic_load(lock) == 0 {
+            if raw_atomic_cas(lock, 0, 1) == 0 {
+                return 0;
+            }
+        }
+        spins = spins.wrap_add(1);
+    }
+    while raw_atomic_swap(lock, 2) != 0 {
+        rt_syscall_low(202, lock, 128, 2);
     }
     return 0;
 }
@@ -1281,317 +1323,477 @@ fn rt_allocator_unlock() -> u64 {
     if raw_load(raw_state() + 3416) == 0 {
         return 0;
     }
-    raw_atomic_store_release(raw_state() + 64, 0);
-    return 0;
-}
-fn rt_alloc(n: u64) -> u64 {
-    if raw_load(raw_state() + 3416) == 0 {
-        return rt_alloc_unlocked(n);
-    }
-    return rt_alloc_shared(n);
-}
-// rt_alloc in a process with more than one thread. It is a function of its own so that the
-// one-thread path above stays as small as it was: the compiler measures it.
-// rt_alloc with more than one thread: the fast path - this thread's cache, a block of the four small
-// classes on its list - is as small as the one-thread one (and is inlined into callers); the rest,
-// a refill, a larger request, the first allocation of a thread, is rt_alloc_shared_slow.
-fn rt_alloc_shared(n: u64) -> u64 {
-    if n < 241 {
-        tp := raw_tp_get();
-        if tp != 0 {
-            c := raw_load(tp.wrap_add(64));
-            if c != 0 {
-                bin := (4294945360 >> (((n + 15) >> 4) << 1)) & 3;
-                slot := c.wrap_add(64.wrap_add(bin.wrap_mul(48)));
-                block := raw_load(slot);
-                if block != 0 {
-                    raw_store(slot, raw_load(block.wrap_add(8)));
-                    raw_store(slot.wrap_add(8), raw_load(slot.wrap_add(8)).wrap_sub(1));
-                    raw_store(block.wrap_add(8), 1);
-                    ptr := block.wrap_add(16);
-                    // As in rt_alloc_unlocked: bin 0 is cleared with two fixed stores.
-                    if n < 17 {
-                        raw_store(ptr, 0);
-                        raw_store(ptr.wrap_add(8), 0);
-                    } else {
-                        mut i := 0;
-                        while i < n {
-                            raw_store(ptr.wrap_add(i), 0);
-                            i = i.wrap_add(8);
-                        }
-                    }
-                    raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_add(1));
-                    return ptr;
-                }
-            }
-        }
-    }
-    return rt_alloc_shared_slow(n, n);
-}
-// The first `clear` bytes of a reused block are cleared (rt_alloc clears them all); a fresh block
-// is all zero anyway. Clearing less is for a record whose tail is set up on first use
-// (rt_task_record_new).
-fn rt_alloc_shared_slow(n: u64, clear: u64) -> u64 {
-    return rt_alloc_shared_from(n, 0, clear);
-}
-// Thread-local allocation clearing only bytes [from & ~7 .. clear) on reused blocks (mirroring
-// rt_alloc_take for multithreaded rt_grow and rt_reserveb so copied head bytes are never zeroed first).
-fn rt_alloc_shared_from(n: u64, from: u64, clear: u64) -> u64 {
-    if n < 262129 {
-        tp := raw_tp_get();
-        if tp != 0 {
-            mut c := raw_load(tp.wrap_add(64));
-            if c == 0 {
-                c = rt_cache_make(tp);
-            }
-            bin := rt_alloc_bin(n);
-            size := 32 << bin;
-            slot := c.wrap_add(64).wrap_add(bin.wrap_mul(48));
-            while true {
-                block := raw_load(slot);
-                if block != 0 {
-                    raw_store(slot, raw_load(block.wrap_add(8)));
-                    raw_store(slot.wrap_add(8), raw_load(slot.wrap_add(8)).wrap_sub(1));
-                    raw_store(block.wrap_add(8), 1);
-                    ptr := block.wrap_add(16);
-                    if from < clear {
-                        if (from == 0) & (bin == 0) {
-                            raw_store(ptr, 0);
-                            raw_store(ptr.wrap_add(8), 0);
-                        } else if (from == 0) & (bin == 1) {
-                            raw_store(ptr, 0);
-                            raw_store(ptr.wrap_add(8), 0);
-                            raw_store(ptr.wrap_add(16), 0);
-                            raw_store(ptr.wrap_add(24), 0);
-                            raw_store(ptr.wrap_add(32), 0);
-                            raw_store(ptr.wrap_add(40), 0);
-                        } else {
-                            mut i := from & 18446744073709551608;
-                            while i < clear {
-                                raw_store(ptr.wrap_add(i), 0);
-                                i = i.wrap_add(8);
-                            }
-                        }
-                    }
-                    raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_add(1));
-                    return ptr;
-                }
-                left := raw_load(slot.wrap_add(24));
-                if left != 0 {
-                    fresh := raw_load(slot.wrap_add(16));
-                    raw_store(slot.wrap_add(16), fresh.wrap_add(size));
-                    raw_store(slot.wrap_add(24), left.wrap_sub(1));
-                    raw_store(fresh, size);
-                    raw_store(fresh.wrap_add(8), 1);
-                    raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_add(1));
-                    return fresh.wrap_add(16);
-                }
-                rt_cache_refill(slot, bin, size, n);
-            }
-        }
-    }
-    rt_allocator_lock();
-    p := rt_alloc_take(n, from);
-    rt_allocator_unlock();
-    return p;
-}
-// Zero `n` bytes at `p`: what `alloc` promises, since the allocator hands back reused storage.
-fn rt_zero(p: u64, n: u64) -> u64 {
-    mut i := 0;
-    while i < n {
-        raw_putbyte(p + i, 0);
-        i = i + 1;
+    lock := raw_state() + 64;
+    if raw_atomic_swap(lock, 0) == 2 {
+        rt_syscall_low(202, lock, 129, 1);
     }
     return 0;
 }
-// The free every drop makes, as small as a free can be so that a release build inlines it at every
-// call site: one thread, a small live block, a push on its class's list. Everything else - a view
-// record, a static or large block, a double free, a process with threads - is rt_free_any_slow,
-// out of line and cold.
-fn rt_free(p: u64) -> u64 {
-    // Freeing nothing is common (an empty vector's buffer): answered before anything is loaded.
-    if p == 0 {
-        return 0;
-    }
-    if ((p & 8) == 0) & (raw_load(raw_state().wrap_add(3416)) == 0) {
-        block := p.wrap_sub(16);
-        st := raw_load(block.wrap_add(8));
-        if st == 2 {
-            // A static object (a literal's, or a payload-less variant's like bintrees' `Leaf`):
-            // never freed. Answered here - inlined, a free of one went through two slow calls.
+
+// ---- Size class tables (25 zero-header slab classes 0..24, 25 = large > 16 KiB) ----------------
+fn rt_alloc_class(n: u64) -> u64 {
+    if n < 129 {
+        if n == 0 {
             return 0;
         }
-        if st == 1 {
-            size := raw_load(block);
-            if size < 257 {
-                // The block sizes here are 32, 64, 128 and 256; (size >> 6) - (size >> 8) is their
-                // class, 0..3, with two constant shifts and no lookup.
-                class := (size >> 6).wrap_sub(size >> 8);
-                head := raw_state().wrap_add(256.wrap_add(class << 3));
-                raw_store(block.wrap_add(8), raw_load(head));
-                raw_store(head, block);
-                live := raw_state().wrap_add(24);
-                raw_store(live, raw_load(live).wrap_sub(1));
-                return 0;
-            }
-        }
+        return n.wrap_sub(1) >> 4;
     }
-    return rt_free_any_slow(p);
+    if n < 257 {
+        return 8 + (n.wrap_sub(129) >> 5);
+    }
+    if n < 449 {
+        return 12 + (n.wrap_sub(257) >> 6);
+    }
+    if n < 513 { return 15; }
+    if n < 641 { return 16; }
+    if n < 769 { return 17; }
+    if n < 1025 { return 18; }
+    if n < 1537 { return 19; }
+    if n < 2049 { return 20; }
+    if n < 3073 { return 21; }
+    if n < 4097 { return 22; }
+    if n < 8193 { return 23; }
+    if n < 16385 { return 24; }
+    return 25;
 }
-fn rt_free_any_slow(at: u64) -> u64 {
-    mut p := at;
-    if (p & 8) != 0 {
-        // A view record (rt_view_record): its block starts one word earlier. The one other thing at
-        // such an address is a static object from a compiler that aligned those to 8 - the seed a
-        // bootstrap starts from - and a static object is never freed.
-        if raw_load(p - 8) == 2 {
-            return 0;
-        }
-        p = p - 8;
+fn rt_class_size(cls: u64) -> u64 {
+    if cls < 8 {
+        return cls.wrap_add(1) << 4;
     }
-    if raw_load(raw_state() + 3416) == 0 {
-        rt_free_unlocked(p);
-        return 0;
+    if cls < 12 {
+        return 160 + (cls.wrap_sub(8) << 5);
     }
-    return rt_free_shared(p);
+    if cls < 15 {
+        return 320 + (cls.wrap_sub(12) << 6);
+    }
+    if cls == 15 { return 512; }
+    if cls == 16 { return 640; }
+    if cls == 17 { return 768; }
+    if cls == 18 { return 1024; }
+    if cls == 19 { return 1536; }
+    if cls == 20 { return 2048; }
+    if cls == 21 { return 3072; }
+    if cls == 22 { return 4096; }
+    if cls == 23 { return 8192; }
+    return 16384;
 }
-// rt_free in a process with more than one thread; `p` is the payload address of a block.
-// rt_free with more than one thread: a small block onto this thread's cache list while the list
-// is under its bound; the rest - a static or bad block, a large one, a full list, a thread with no
-// cache yet - is rt_free_shared_slow.
-fn rt_free_shared(p: u64) -> u64 {
-    if p == 0 {
-        return 0;
+fn rt_class_recip(cls: u64) -> u64 {
+    if cls < 8 {
+        if cls == 0 { return 268435456; }
+        if cls == 1 { return 134217728; }
+        if cls == 2 { return 89478486; }
+        if cls == 3 { return 67108864; }
+        if cls == 4 { return 53687092; }
+        if cls == 5 { return 44739243; }
+        if cls == 6 { return 38347923; }
+        return 33554432;
     }
-    block := p.wrap_sub(16);
-    if raw_load(block.wrap_add(8)) == 1 {
-        size := raw_load(block);
-        if size < 257 {
-            tp := raw_tp_get();
-            if tp != 0 {
-                c := raw_load(tp.wrap_add(64));
-                if c != 0 {
-                    bin := (197136 >> ((size >> 6) << 2)) & 15;
-                    slot := c.wrap_add(64.wrap_add(bin.wrap_mul(48)));
-                    count := raw_load(slot.wrap_add(8)).wrap_add(1);
-                    if (raw_load(slot.wrap_add(40)) < count) == false {
-                        raw_store(block.wrap_add(8), raw_load(slot));
-                        raw_store(slot, block);
-                        raw_store(slot.wrap_add(8), count);
-                        raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_sub(1));
-                        return 0;
-                    }
-                }
-            }
-        }
+    if cls < 16 {
+        if cls == 8 { return 26843546; }
+        if cls == 9 { return 22369622; }
+        if cls == 10 { return 19173962; }
+        if cls == 11 { return 16777216; }
+        if cls == 12 { return 13421773; }
+        if cls == 13 { return 11184811; }
+        if cls == 14 { return 9586981; }
+        return 8388608;
     }
-    return rt_free_shared_slow(p);
+    if cls == 16 { return 6710887; }
+    if cls == 17 { return 5592406; }
+    if cls == 18 { return 4194304; }
+    if cls == 19 { return 2796203; }
+    if cls == 20 { return 2097152; }
+    if cls == 21 { return 1398102; }
+    if cls == 22 { return 1048576; }
+    if cls == 23 { return 524288; }
+    return 262144;
 }
-fn rt_free_shared_slow(p: u64) -> u64 {
-    if p == 0 {
-        return 0;
+fn rt_class_cap(cls: u64) -> u64 {
+    if cls < 8 {
+        if cls == 0 { return 4024; }
+        if cls == 1 { return 2012; }
+        if cls == 2 { return 1341; }
+        if cls == 3 { return 1006; }
+        if cls == 4 { return 804; }
+        if cls == 5 { return 670; }
+        if cls == 6 { return 574; }
+        return 503;
     }
-    block := p.wrap_sub(16);
-    st := raw_load(block.wrap_add(8));
-    if st == 2 {
-        return 0;
+    if cls < 16 {
+        if cls == 8 { return 402; }
+        if cls == 9 { return 335; }
+        if cls == 10 { return 287; }
+        if cls == 11 { return 251; }
+        if cls == 12 { return 201; }
+        if cls == 13 { return 167; }
+        if cls == 14 { return 143; }
+        return 125;
     }
-    if st == 3 {
-        base := raw_load(block);
-        raw_store(block.wrap_add(8), 0);
-        return rt_free_shared(base);
+    if cls == 16 { return 100; }
+    if cls == 17 { return 83; }
+    if cls == 18 { return 62; }
+    if cls == 19 { return 41; }
+    if cls == 20 { return 31; }
+    if cls == 21 { return 20; }
+    if cls == 22 { return 15; }
+    if cls == 23 { return 7; }
+    return 3;
+}
+fn rt_usable_bytes(need: u64) -> u64 {
+    if need < 16385 {
+        return rt_class_size(rt_alloc_class(need));
     }
-    // A block on any free list carries a link here (0 or an aligned address), so a second free of
-    // it stops the program exactly as it does on the shared path.
-    if st != 1 {
+    mut mapsize: u64 = 32768;
+    want := need.wrap_add(64);
+    while mapsize < want {
+        mapsize = mapsize.wrap_add(mapsize);
+    }
+    return mapsize.wrap_sub(64);
+}
+fn rt_large_bin(mapsize: u64) -> u64 {
+    mut s: u64 = 32768;
+    mut bin: u64 = 0;
+    while (s < mapsize) & (bin < 31) {
+        s = s.wrap_add(s);
+        bin = bin.wrap_add(1);
+    }
+    return bin;
+}
+
+// ---- 2-level radix slab directory (L1: 16384 * 8B, L2: 262144 * 1B) ----------------------------
+fn rt_slab_dir_set(slab: u64, tag: u64) -> u64 {
+    if (slab >> 48) != 0 {
         rt_abort();
     }
-    size := raw_load(block);
-    if size < 262145 {
-        tp := raw_tp_get();
-        if tp != 0 {
-            mut c := raw_load(tp.wrap_add(64));
-            if c == 0 {
-                c = rt_cache_for_free(tp);
-            }
-            if c != 0 {
-                // Whichever thread allocated the block, it joins the cache of the thread freeing it.
-                bin := rt_block_bin(size);
-                slot := c.wrap_add(64).wrap_add(bin.wrap_mul(48));
-                raw_store(block.wrap_add(8), raw_load(slot));
-                raw_store(slot, block);
-                count := raw_load(slot.wrap_add(8)).wrap_add(1);
-                raw_store(slot.wrap_add(8), count);
-                raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_sub(1));
-                if raw_load(slot.wrap_add(40)) < count {
-                    rt_cache_spill(slot, bin);
-                }
-                return 0;
-            }
+    state := raw_state();
+    mut l1 := raw_load(state + 1216);
+    if l1 == 0 {
+        raw := raw_map(135168);
+        if rt_error(raw) {
+            rt_oom(135168);
         }
+        raw_store(raw, raw_load(state + 1160));
+        raw_store(raw + 8, 135168);
+        raw_store(state + 1160, raw);
+        l1 = raw + 4096;
+        raw_atomic_store_release(state + 1216, l1);
     }
-    rt_allocator_lock();
-    rt_free_unlocked(p);
-    rt_allocator_unlock();
+    i1 := slab >> 34;
+    mut l2 := raw_load(l1 + (i1 << 3));
+    if l2 == 0 {
+        raw := raw_map(266240);
+        if rt_error(raw) {
+            rt_oom(266240);
+        }
+        raw_store(raw, raw_load(state + 1160));
+        raw_store(raw + 8, 266240);
+        raw_store(state + 1160, raw);
+        l2 = raw + 4096;
+        raw_atomic_store_release(l1 + (i1 << 3), l2);
+    }
+    raw_putbyte(l2 + ((slab >> 16) & 262143), tag);
     return 0;
 }
-// ---- per-thread block caches (docs/design/allocator.md) ---------------------------------------
-// Once the process has a second thread, every OS thread allocates from and frees into a cache of
-// its own for the classes up to 256 KiB, and takes the allocator lock only to move a batch of blocks
-// between the cache and the shared lists. The cache belongs to the OS thread - it hangs off the
-// thread record, which the thread pointer names - and never to a green task, which may resume on
-// another worker; a task leaves its worker only at a park point and the allocator is not one, so
-// nothing else runs on the thread while a cache is being changed. No signal handler allocates.
-//
-// Cache page (raw_map, one per thread, made by the thread's first allocation):
-//   0 next cache in the registry (state word 40)   8 live blocks: allocations minus frees made by
-//   this thread, a wrapping count that is negative on a thread that frees what others allocated
-//   64 + bin * 48, for the bins 0..13:
-//     0 free list head   8 blocks on it   16 next block of the reserved run   24 blocks left in it
-//     32 how many blocks the next refill asks for   40 the most the list may hold
-// The list holds at most 256 blocks and at most 128 KiB, and never less than one block (the 128 KiB
-// and 256 KiB classes); one block over, half of it leaves as a chain. A refill asks for 4 blocks the first time and twice as many each time after, up to
-// half the bound, so a thread that lives for one call does not reserve what it will hand back.
+fn rt_slab_dir_tag(p: u64) -> u64 {
+    if (p >> 48) != 0 {
+        return 0;
+    }
+    l1 := raw_load(raw_state().wrap_add(1216));
+    if l1 == 0 {
+        return 0;
+    }
+    l2 := raw_load(l1.wrap_add((p >> 34) << 3));
+    if l2 == 0 {
+        return 0;
+    }
+    return raw_byte(l2.wrap_add((p >> 16) & 262143));
+}
+
+// ---- Doubly-linked slab list helpers -----------------------------------------------------------
+fn rt_slab_list_push(head_addr: u64, slab: u64) -> u64 {
+    old := raw_load(head_addr);
+    raw_store(slab, old);
+    raw_store(slab + 8, 0);
+    if old != 0 {
+        raw_store(old + 8, slab);
+    }
+    raw_store(head_addr, slab);
+    return 0;
+}
+fn rt_slab_list_unlink(head_addr: u64, slab: u64) -> u64 {
+    nxt := raw_load(slab);
+    prv := raw_load(slab + 8);
+    if prv != 0 {
+        raw_store(prv, nxt);
+    } else {
+        raw_store(head_addr, nxt);
+    }
+    if nxt != 0 {
+        raw_store(nxt + 8, prv);
+    }
+    raw_store(slab, 0);
+    raw_store(slab + 8, 0);
+    return 0;
+}
+
+// ---- 64 KiB slab allocation, initialization, reclamation (`madvise`), and remote drain ---------
+fn rt_slab_take_empty_locked() -> u64 {
+    state := raw_state();
+    empty := raw_load(state + 1120);
+    if empty != 0 {
+        raw_store(state + 1120, raw_load(empty));
+        raw_store(state + 1128, raw_load(state + 1128).wrap_sub(1));
+        raw_store(empty + 96, 0);
+        return empty;
+    }
+    if raw_load(state + 1144) == 0 {
+        arena := raw_map(2097152);
+        if rt_error(arena) {
+            return 0;
+        }
+        raw_store(arena, raw_load(state + 32));
+        raw_store(arena + 8, 2097152);
+        raw_store(state + 32, arena);
+        first := arena.wrap_add(65551) & 18446744073709486080;
+        cnt := arena.wrap_add(2097152).wrap_sub(first) >> 16;
+        raw_store(state + 1136, first);
+        raw_store(state + 1144, cnt);
+    }
+    slab := raw_load(state + 1136);
+    raw_store(state + 1136, slab.wrap_add(65536));
+    raw_store(state + 1144, raw_load(state + 1144).wrap_sub(1));
+    raw_store(slab + 96, 8);
+    return slab;
+}
+fn rt_slab_init_locked(slab: u64, cls: u64, owner: u64) -> u64 {
+    fresh := raw_load(slab + 96) & 8;
+    if fresh == 0 {
+        mut i: u64 = 0;
+        while i < 1152 {
+            raw_store(slab.wrap_add(i), 0);
+            i = i.wrap_add(8);
+        }
+    }
+    stride := rt_class_size(cls);
+    cap := rt_class_cap(cls);
+    raw_store(slab + 32, slab.wrap_add(1152));
+    raw_store(slab + 40, cap);
+    raw_store(slab + 48, owner);
+    raw_store(slab + 64, rt_class_recip(cls));
+    raw_store(slab + 72, stride);
+    raw_store(slab + 80, 0);
+    raw_store(slab + 88, cls);
+    raw_store(slab + 96, fresh);
+    raw_store(slab + 104, cap);
+    rt_slab_dir_set(slab, cls.wrap_add(1));
+    return slab;
+}
+fn rt_slab_give_empty_locked(slab: u64) -> u64 {
+    state := raw_state();
+    rt_slab_dir_set(slab, 0);
+    raw_store(slab + 48, 0);
+    raw_store(slab + 96, 0);
+    ec := raw_load(state + 1128);
+    if 3 < ec {
+        // Return 60 KiB of the 64 KiB slab back to the OS; first 4 KiB page holds the intrusive link.
+        rt_syscall_low(28, slab.wrap_add(4096), 61440, 4);
+    }
+    raw_store(slab, raw_load(state + 1120));
+    raw_store(state + 1120, slab);
+    raw_store(state + 1128, ec.wrap_add(1));
+    return 0;
+}
+fn rt_slab_drain_remote(slab: u64) -> u64 {
+    mut cur := raw_atomic_swap(slab + 24, 0);
+    if cur == 0 {
+        return 0;
+    }
+    mut drained: u64 = 0;
+    recip := raw_load(slab + 64);
+    base := slab.wrap_add(1152);
+    mut head := raw_load(slab + 16);
+    while cur != 0 {
+        nxt := raw_load(cur);
+        idx := (cur.wrap_sub(base).wrap_mul(recip)) >> 32;
+        wi := (idx >> 6) << 3;
+        mask := 1 << (idx & 63);
+        lbw := slab.wrap_add(128).wrap_add(wi);
+        raw_store(lbw, raw_load(lbw) & (18446744073709551615 ^ mask));
+        rbw := slab.wrap_add(640).wrap_add(wi);
+        while true {
+            old := raw_atomic_load(rbw);
+            if raw_atomic_cas(rbw, old, old & (18446744073709551615 ^ mask)) == old {
+                break;
+            }
+        }
+        raw_store(cur, head);
+        head = cur;
+        drained = drained.wrap_add(1);
+        cur = nxt;
+    }
+    raw_store(slab + 16, head);
+    raw_store(slab + 80, raw_load(slab + 80).wrap_sub(drained));
+    return drained;
+}
+
+// Fast word-aligned zeroing of bytes [from..to) inside an already 16-byte-aligned slot.
+fn rt_clear_range(p: u64, from: u64, to: u64) -> u64 {
+    if from >= to {
+        return 0;
+    }
+    if (from == 0) & (to < 17) {
+        raw_store(p, 0);
+        raw_store(p.wrap_add(8), 0);
+        return 0;
+    }
+    if (from == 0) & (to < 33) {
+        raw_store(p, 0);
+        raw_store(p.wrap_add(8), 0);
+        raw_store(p.wrap_add(16), 0);
+        raw_store(p.wrap_add(24), 0);
+        return 0;
+    }
+    if (from == 0) & (to < 49) {
+        raw_store(p, 0);
+        raw_store(p.wrap_add(8), 0);
+        raw_store(p.wrap_add(16), 0);
+        raw_store(p.wrap_add(24), 0);
+        raw_store(p.wrap_add(32), 0);
+        raw_store(p.wrap_add(40), 0);
+        return 0;
+    }
+    mut i := from & 18446744073709551608;
+    while i < to {
+        raw_store(p.wrap_add(i), 0);
+        i = i.wrap_add(8);
+    }
+    return 0;
+}
+fn rt_zero(p: u64, n: u64) -> u64 {
+    mut i: u64 = 0;
+    while i < n {
+        raw_putbyte(p.wrap_add(i), 0);
+        i = i.wrap_add(1);
+    }
+    return 0;
+}
+
+// ---- Large allocations (> 16 KiB): 64-byte aligned arena mappings (`arena + 64` payload) -------
+fn rt_own_arena(ptr: u64) -> u64 {
+    return ptr.wrap_sub(64);
+}
+fn rt_alloc_large_locked(n: u64, from: u64, clear: u64) -> u64 {
+    if 1152921504606846976 < n {
+        return 0;
+    }
+    state := raw_state();
+    mut mapsize: u64 = 32768;
+    want := n.wrap_add(64);
+    while mapsize < want {
+        mapsize = mapsize.wrap_add(mapsize);
+    }
+    lbin := rt_large_bin(mapsize);
+    head := state + 856 + lbin * 8;
+    cached := raw_load(head);
+    if cached != 0 {
+        raw_store(head, raw_load(cached + 56));
+        raw_store(cached + 56, 1);
+        ptr := cached + 64;
+        if from < clear {
+            rt_clear_range(ptr, from, clear);
+        }
+        raw_atomic_fetch_add(state + 24, 1);
+        return ptr;
+    }
+    arena := raw_map(mapsize);
+    if rt_error(arena) {
+        return 0;
+    }
+    raw_store(arena, raw_load(state + 32));
+    raw_store(arena + 8, mapsize);
+    raw_store(state + 32, arena);
+    raw_store(arena + 48, mapsize.wrap_sub(64));
+    raw_store(arena + 56, 1);
+    raw_atomic_fetch_add(state + 24, 1);
+    return arena + 64;
+}
+fn rt_free_large_locked(p: u64) -> u64 {
+    state := raw_state();
+    arena := p.wrap_sub(64);
+    usable := raw_load(p.wrap_sub(16));
+    mapsize := usable.wrap_add(64);
+    if mapsize < 2097153 {
+        lbin := rt_large_bin(mapsize);
+        head := state + 856 + lbin * 8;
+        first := raw_load(head);
+        mut count: u64 = 0;
+        mut cur := first;
+        while cur != 0 {
+            count = count.wrap_add(1);
+            cur = raw_load(cur + 56);
+        }
+        mut limit: u64 = 2;
+        if 262144 < mapsize {
+            limit = 1;
+        }
+        if count < limit {
+            raw_store(arena + 56, first);
+            raw_store(head, arena);
+            raw_atomic_fetch_sub(state + 24, 1);
+            return 0;
+        }
+    }
+    mut link := state + 32;
+    while raw_load(link) != arena {
+        next := raw_load(link);
+        if next == 0 {
+            rt_abort();
+        }
+        link = next;
+    }
+    length := raw_load(arena + 8);
+    raw_store(link, raw_load(arena));
+    raw_atomic_fetch_sub(state + 24, 1);
+    err := rt_syscall_low(11, arena, length, 0);
+    if rt_error(err) {
+        rt_abort();
+    }
+    return 0;
+}
+
+// ---- Per-thread slab caches (active[25], partial[25], full[25]) --------------------------------
 fn rt_cache_make(tp: u64) -> u64 {
     c := raw_map(4096);
     if rt_error(c) {
         rt_oom(4096);
     }
-    mut size := 32;
-    mut bin := 0;
-    while bin < 14 {
-        mut bound := 256;
-        while 131072 < bound * size {
-            bound = bound / 2;
-        }
-        // The two largest cached classes are over the byte bound alone: one block of each is kept.
-        if bound == 0 {
-            bound = 1;
-        }
-        mut batch := 4;
-        if bound < 8 {
-            batch = bound / 2;
-        }
-        if batch == 0 {
-            batch = 1;
-        }
-        raw_store(c + 64 + bin * 48 + 32, batch);
-        raw_store(c + 64 + bin * 48 + 40, bound);
-        size = size * 2;
-        bin = bin + 1;
-    }
     state := raw_state();
     rt_allocator_lock();
     raw_store(c, raw_load(state + 40));
     raw_store(state + 40, c);
+    // Adopt any slabs left over from the pre-thread single-threaded phase into `abandoned`.
+    mut cls: u64 = 0;
+    while cls < 25 {
+        sa := raw_load(state + 256 + cls * 8);
+        if sa != 0 {
+            raw_store(state + 256 + cls * 8, 0);
+            raw_store(sa + 96, raw_load(sa + 96) & 8);
+            rt_slab_list_push(state + 656 + cls * 8, sa);
+        }
+        mut sp := raw_load(state + 456 + cls * 8);
+        raw_store(state + 456 + cls * 8, 0);
+        while sp != 0 {
+            nxt := raw_load(sp);
+            raw_store(sp + 96, raw_load(sp + 96) & 8);
+            rt_slab_list_push(state + 656 + cls * 8, sp);
+            sp = nxt;
+        }
+        cls = cls.wrap_add(1);
+    }
     rt_allocator_unlock();
     raw_store(tp + 64, c);
     return c;
 }
-// A thread that has allocated nothing has no cache, and one stray free does not make it one: the
-// block goes to the shared list under the lock. The eighth such free does, because a thread that
-// only ever frees (the consuming end of a queue) would otherwise take the lock every time. The
-// count is thread-record word 72.
 fn rt_cache_for_free(tp: u64) -> u64 {
     seen := raw_load(tp + 72) + 1;
     raw_store(tp + 72, seen);
@@ -1600,97 +1802,112 @@ fn rt_cache_for_free(tp: u64) -> u64 {
     }
     return rt_cache_make(tp);
 }
-// An empty bin: take a chain another cache gave up, or blocks from the shared list (freed before
-// the process had threads, or by a thread with no cache), or failing both reserve a run of unused
-// ones.
-fn rt_cache_refill(slot: u64, bin: u64, size: u64, requested: u64) -> u64 {
-    state := raw_state();
-    want := raw_load(slot + 32);
-    if want * 2 < raw_load(slot + 40) + 1 {
-        raw_store(slot + 32, want * 2);
-    }
-    head := state + 256 + bin * 8;
-    chains := state + 1792 + bin * 8;
-    rt_allocator_lock();
-    chain := raw_load(chains);
-    if chain != 0 {
-        // What another cache spilled or left behind, taken whole: nothing is walked under the lock.
-        raw_store(chains, raw_load(chain + 16));
-        rt_allocator_unlock();
-        raw_store(slot, chain);
-        raw_store(slot + 8, raw_load(chain + 24));
-        return 0;
-    }
-    first := raw_load(head);
-    if first != 0 {
-        mut last := first;
-        mut taken := 1;
-        while (taken < want) & (raw_load(last + 8) != 0) {
-            last = raw_load(last + 8);
-            taken = taken + 1;
+fn rt_cache_refill_slab(c: u64, cls: u64, requested: u64) -> u64 {
+    act_slot := c + 64 + cls * 8;
+    part_slot := c + 264 + cls * 8;
+    full_slot := c + 464 + cls * 8;
+    cur := raw_load(act_slot);
+    if cur != 0 {
+        if rt_slab_drain_remote(cur) != 0 {
+            return cur;
         }
-        raw_store(head, raw_load(last + 8));
-        raw_store(last + 8, 0);
-        raw_store(slot, first);
-        raw_store(slot + 8, taken);
-    } else {
-        bump := state + 768 + bin * 8;
-        left := state + 1280 + bin * 8;
-        if raw_load(left) == 0 {
-            if rt_arena_new(bump, left, size) == 0 {
-                rt_oom(requested);
+        // Current active slab is truly full: move it to `c.full[cls]`.
+        raw_store(cur + 96, (raw_load(cur + 96) & 8) | 4);
+        rt_slab_list_push(full_slot, cur);
+        raw_store(act_slot, 0);
+    }
+    // 1. Check thread's partial slabs.
+    mut pslab := raw_load(part_slot);
+    while pslab != 0 {
+        nxt := raw_load(pslab);
+        rt_slab_list_unlink(part_slot, pslab);
+        mut ready := (raw_load(pslab + 16) != 0) | (raw_load(pslab + 40) != 0);
+        if ready == 0 {
+            ready = rt_slab_drain_remote(pslab) != 0;
+        }
+        if ready != 0 {
+            raw_store(pslab + 96, (raw_load(pslab + 96) & 8) | 2);
+            raw_store(act_slot, pslab);
+            return pslab;
+        }
+        raw_store(pslab + 96, (raw_load(pslab + 96) & 8) | 4);
+        rt_slab_list_push(full_slot, pslab);
+        pslab = nxt;
+    }
+    // 2. Scan thread's full slabs for any that received cross-thread remote frees.
+    mut fslab := raw_load(full_slot);
+    while fslab != 0 {
+        nxt := raw_load(fslab);
+        if raw_atomic_load(fslab + 24) != 0 {
+            rt_slab_list_unlink(full_slot, fslab);
+            if rt_slab_drain_remote(fslab) != 0 {
+                raw_store(fslab + 96, (raw_load(fslab + 96) & 8) | 2);
+                raw_store(act_slot, fslab);
+                return fslab;
             }
+            rt_slab_list_push(full_slot, fslab);
         }
-        mut take := raw_load(left);
-        if want < take {
-            take = want;
-        }
-        raw_store(slot + 16, raw_load(bump));
-        raw_store(slot + 24, take);
-        raw_store(bump, raw_load(bump) + take * size);
-        raw_store(left, raw_load(left) - take);
+        fslab = nxt;
     }
-    rt_allocator_unlock();
-    return 0;
-}
-// A full bin: the newer half of its list becomes a chain.
-fn rt_cache_spill(slot: u64, bin: u64) -> u64 {
-    // Not rt_div: a free must reach nothing that can fail, or the no-allocation effect cannot be
-    // proved of a drop. (The attribute is not spelled here: the build driver takes its text
-    // anywhere in a source file, this one included, as a claim and compiles the program in one run.)
-    mut moved := raw_load(slot + 8) / 2;
-    if moved == 0 {
-        moved = 1;
-    }
-    first := raw_load(slot);
-    mut last := first;
-    mut i := 1;
-    while i < moved {
-        last = raw_load(last + 8);
-        i = i + 1;
-    }
-    raw_store(slot, raw_load(last + 8));
-    raw_store(slot + 8, raw_load(slot + 8) - moved);
-    raw_store(last + 8, 0);
-    rt_chain_give(first, moved, bin);
-    return 0;
-}
-// Blocks leave a cache as a chain: a list linked through the state words and ending in 0, whose
-// first block also carries, in its two payload words, the next chain of the class (state words
-// 1792 + bin * 8) and the chain's length. A refill takes one whole, so the lock is held for a few
-// stores however many blocks move. The smallest class has exactly those two payload words.
-fn rt_chain_give(first: u64, count: u64, bin: u64) -> u64 {
-    chains := raw_state() + 1792 + bin * 8;
-    raw_store(first + 24, count);
+    // 3. Adopt an abandoned slab from the global pool, or allocate/initialize a fresh slab.
+    state := raw_state();
+    ab_slot := state + 656 + cls * 8;
     rt_allocator_lock();
-    raw_store(first + 16, raw_load(chains));
-    raw_store(chains, first);
+    mut ab := raw_load(ab_slot);
+    while ab != 0 {
+        nxt := raw_load(ab);
+        if (raw_load(ab + 16) != 0) | (raw_load(ab + 40) != 0) | (raw_atomic_load(ab + 24) != 0) {
+            rt_slab_list_unlink(ab_slot, ab);
+            raw_atomic_store_release(ab + 48, c);
+            rt_allocator_unlock();
+            rt_slab_drain_remote(ab);
+            if (raw_load(ab + 16) != 0) | (raw_load(ab + 40) != 0) {
+                raw_store(ab + 96, (raw_load(ab + 96) & 8) | 2);
+                raw_store(act_slot, ab);
+                return ab;
+            }
+            raw_store(ab + 96, (raw_load(ab + 96) & 8) | 4);
+            rt_slab_list_push(full_slot, ab);
+            rt_allocator_lock();
+            ab = raw_load(ab_slot);
+            continue;
+        }
+        ab = nxt;
+    }
+    fresh := rt_slab_take_empty_locked();
+    if fresh == 0 {
+        rt_allocator_unlock();
+        rt_oom(requested);
+    }
+    rt_slab_init_locked(fresh, cls, c);
     rt_allocator_unlock();
+    raw_store(fresh + 96, (raw_load(fresh + 96) & 8) | 2);
+    raw_store(act_slot, fresh);
+    return fresh;
+}
+fn rt_cache_retire_slab_list(head: u64, cls: u64) -> u64 {
+    mut s := head;
+    state := raw_state();
+    ab_slot := state + 656 + cls * 8;
+    while s != 0 {
+        nxt := raw_load(s);
+        raw_store(s, 0);
+        raw_store(s + 8, 0);
+        rt_slab_drain_remote(s);
+        rt_allocator_lock();
+        rt_slab_drain_remote(s);
+        if (raw_load(s + 80) == 0) & (raw_atomic_load(s + 24) == 0) {
+            rt_slab_give_empty_locked(s);
+        } else {
+            raw_store(s + 96, raw_load(s + 96) & 8);
+            raw_atomic_store_release(s + 48, 0);
+            rt_slab_list_push(ab_slot, s);
+        }
+        rt_allocator_unlock();
+        s = nxt;
+    }
     return 0;
 }
-// The thread whose record this is has finished (rt_thread_main, rt_release_record): everything its
-// cache holds goes back to the shared lists, its live count joins the process's, and the page is
-// unmapped. The record is an argument because an adopted record is released on C's thread pointer.
 fn rt_cache_retire(record: u64) -> u64 {
     raw_store(record + 72, 0);
     c := raw_load(record + 64);
@@ -1698,37 +1915,30 @@ fn rt_cache_retire(record: u64) -> u64 {
         return 0;
     }
     raw_store(record + 64, 0);
+    mut cls: u64 = 0;
+    while cls < 25 {
+        act := raw_load(c + 64 + cls * 8);
+        if act != 0 {
+            raw_store(c + 64 + cls * 8, 0);
+            raw_store(act, 0);
+            raw_store(act + 8, 0);
+            rt_cache_retire_slab_list(act, cls);
+        }
+        part := raw_load(c + 264 + cls * 8);
+        if part != 0 {
+            raw_store(c + 264 + cls * 8, 0);
+            rt_cache_retire_slab_list(part, cls);
+        }
+        full := raw_load(c + 464 + cls * 8);
+        if full != 0 {
+            raw_store(c + 464 + cls * 8, 0);
+            rt_cache_retire_slab_list(full, cls);
+        }
+        cls = cls.wrap_add(1);
+    }
     state := raw_state();
-    mut size := 32;
-    mut bin := 0;
-    while bin < 14 {
-        slot := c + 64 + bin * 48;
-        if raw_load(slot) != 0 {
-            rt_chain_give(raw_load(slot), raw_load(slot + 8), bin);
-        }
-        size = size * 2;
-        bin = bin + 1;
-    }
     rt_allocator_lock();
-    size = 32;
-    bin = 0;
-    while bin < 14 {
-        slot := c + 64 + bin * 48;
-        head := state + 256 + bin * 8;
-        // The unused rest of a run becomes ordinary free blocks: each needs its size word.
-        mut block := raw_load(slot + 16);
-        mut left := raw_load(slot + 24);
-        while left != 0 {
-            raw_store(block, size);
-            raw_store(block + 8, raw_load(head));
-            raw_store(head, block);
-            block = block + size;
-            left = left - 1;
-        }
-        size = size * 2;
-        bin = bin + 1;
-    }
-    raw_store(state + 24, raw_load(state + 24).wrap_add(raw_load(c + 8)));
+    raw_atomic_fetch_add(state + 24, raw_load(c + 8));
     mut link := state + 40;
     while raw_load(link) != c {
         link = raw_load(link);
@@ -1741,201 +1951,51 @@ fn rt_cache_retire(record: u64) -> u64 {
     rt_syscall_low(11, c, 4096, 0);
     return 0;
 }
-// Where an arena's first block starts. An arena is a page-aligned mapping whose first two words
-// are {next arena, mapped bytes}, and every block after the first is a multiple of the class size
-// further on, so this one offset decides the alignment of every payload of the class, for good:
-// no list, run or chain computes an address. A class of 1024 bytes or more - where a request of
-// 512 bytes or more lands - starts at 48, which puts each payload (16 past its block) on a 64-byte
-// boundary; that is a promise (docs/design/allocator.md). A smaller class starts right after the
-// arena's words and its payloads are 16-byte aligned.
-fn rt_arena_first(size: u64) -> u64 {
-    if size < 1024 {
-        return 16;
+
+// ---- Public allocation entry points ------------------------------------------------------------
+fn rt_alloc(n: u64) -> u64 {
+    if raw_load(raw_state() + 3416) == 0 {
+        return rt_alloc_unlocked(n);
     }
-    return 48;
+    return rt_alloc_shared(n);
 }
-// The arena of a block that has a mapping to itself (a class of 512 KiB or more), from its payload.
-fn rt_own_arena(ptr: u64) -> u64 {
-    return ptr - 16 - rt_arena_first(raw_load(ptr - 16));
-}
-// A fresh arena for one class: `bump` and `left` are the class's two shared words. Lock held.
-fn rt_arena_new(bump: u64, left: u64, size: u64) -> u64 {
-    state := raw_state();
-    first := rt_arena_first(size);
-    mut mapsize := 1048576;
-    if mapsize < size + first {
-        mapsize = size + first;
-    }
-    arena := raw_map(mapsize);
-    if rt_error(arena) {
-        return 0;
-    }
-    raw_store(arena, raw_load(state + 32));
-    raw_store(arena + 8, mapsize);
-    raw_store(state + 32, arena);
-    raw_store(bump, arena + first);
-    raw_store(left, rt_div(mapsize - first, size));
-    return 1;
-}
-// The size class of a request: classes are 32 * 2^bin bytes, header included. The four smallest
-// (requests up to 240 bytes - most of them) are a compare chain; the rest double up to the request.
-fn rt_alloc_bin(n: u64) -> u64 {
-    if n < 17 {
-        return 0;
-    }
-    if n < 49 {
-        return 1;
-    }
-    if n < 113 {
-        return 2;
-    }
-    if n < 241 {
-        return 3;
-    }
-    if n < 8177 {
-        if n < 2033 {
-            if n < 497 { return 4; }
-            if n < 1009 { return 5; }
-            return 6;
-        }
-        if n < 4081 { return 7; }
-        return 8;
-    }
-    if n < 262129 {
-        if n < 65521 {
-            if n < 16369 { return 9; }
-            if n < 32753 { return 10; }
-            return 11;
-        }
-        if n < 131057 { return 12; }
-        return 13;
-    }
-    mut size := 524288;
-    mut bin := 14;
-    while size < n.wrap_add(16) {
-        size = size.wrap_add(size);
-        bin = bin.wrap_add(1);
-    }
-    return bin;
-}
-// Exact usable payload bytes (`block_size - 16`) of the slab class holding `need` bytes, so growing
-// vectors and strings use the full allocated bin instead of spilling power-of-two requests into the
-// next bin and wasting ~48% of every allocation.
-fn rt_usable_bytes(need: u64) -> u64 {
-    if need < 17 { return 16; }
-    if need < 49 { return 48; }
-    if need < 113 { return 112; }
-    if need < 241 { return 240; }
-    if need < 524273 {
-        return (32 << rt_alloc_bin(need)).wrap_sub(16);
-    }
-    mut size: u64 = 524288;
-    want := need.wrap_add(16);
-    while size < want {
-        size = size.wrap_add(size);
-    }
-    return size.wrap_sub(16);
-}
-// The class of a block that has one: its size word is a power of two from 32.
-fn rt_block_bin(size: u64) -> u64 {
-    // No bool-to-integer cast here: in a checked build it is a runtime call (rt_int_cast).
-    if size < 65 {
-        if size == 64 {
-            return 1;
-        }
-        return 0;
-    }
-    if size == 128 {
-        return 2;
-    }
-    if size == 256 {
-        return 3;
-    }
-    if size < 8193 {
-        if size < 2049 {
-            if size == 512 { return 4; }
-            if size == 1024 { return 5; }
-            return 6;
-        }
-        if size == 4096 { return 7; }
-        return 8;
-    }
-    if size < 262145 {
-        if size < 65537 {
-            if size == 16384 { return 9; }
-            if size == 32768 { return 10; }
-            return 11;
-        }
-        if size == 131072 { return 12; }
-        return 13;
-    }
-    mut n := 524288;
-    mut bin := 14;
-    while n < size {
-        n = n.wrap_add(n);
-        bin = bin.wrap_add(1);
-    }
-    return bin;
-}
-// The one-thread allocator (and the shared lists' code under the lock). Every address below stays
-// inside process state or an arena the allocator mapped, so the arithmetic wraps rather than
-// checks: an overflow check per addition was a third of what an allocation cost.
-// The one-thread allocation of a request up to 240 bytes - nearly all of them - kept small enough
-// for call-site inlining (no callee-saved register, no call on the way): the class is a two-bit
-// field of one constant indexed by (n + 15) / 16 (classes 32, 64, 128, 256 bytes with the header),
-// the block is the head of that class's free list, and it is cleared for the words asked for.
-// Everything else - an empty list, a larger request - is rt_alloc_slow.
 fn rt_alloc_unlocked(n: u64) -> u64 {
-    // The class and the clearing in one test chain, with no variable shift and no checked add (each
-    // would be a range check and a call to rt_abort in the hottest function the compiler runs), and
-    // the two smallest classes - most allocations - cleared with fixed stores. Class k's head is
-    // state word 256 + 8k; its blocks hold 16 << ... bytes of payload: 16, 48, 112, 240.
-    if n < 17 {
-        head := raw_state().wrap_add(256);
-        block := raw_load(head);
-        if block != 0 {
-            raw_store(head, raw_load(block.wrap_add(8)));
-            raw_store(block.wrap_add(8), 1);
-            raw_store(block.wrap_add(16), 0);
-            raw_store(block.wrap_add(24), 0);
-            live := raw_state().wrap_add(24);
-            raw_store(live, raw_load(live).wrap_add(1));
-            return block.wrap_add(16);
+    state := raw_state();
+    if n < 129 {
+        mut cls: u64 = 0;
+        if n != 0 {
+            cls = n.wrap_sub(1) >> 4;
         }
-    } else if n < 49 {
-        head := raw_state().wrap_add(264);
-        block := raw_load(head);
-        if block != 0 {
-            raw_store(head, raw_load(block.wrap_add(8)));
-            raw_store(block.wrap_add(8), 1);
-            raw_store(block.wrap_add(16), 0);
-            raw_store(block.wrap_add(24), 0);
-            raw_store(block.wrap_add(32), 0);
-            raw_store(block.wrap_add(40), 0);
-            raw_store(block.wrap_add(48), 0);
-            raw_store(block.wrap_add(56), 0);
-            live := raw_state().wrap_add(24);
-            raw_store(live, raw_load(live).wrap_add(1));
-            return block.wrap_add(16);
-        }
-    } else if n < 241 {
-        mut head := raw_state().wrap_add(280);
-        if n < 113 {
-            head = raw_state().wrap_add(272);
-        }
-        block := raw_load(head);
-        if block != 0 {
-            raw_store(head, raw_load(block.wrap_add(8)));
-            raw_store(block.wrap_add(8), 1);
-            ptr := block.wrap_add(16);
-            mut i := 0;
-            while i < n {
-                raw_store(ptr.wrap_add(i), 0);
-                i = i.wrap_add(8);
+        slab := raw_load(state.wrap_add(256.wrap_add(cls << 3)));
+        if slab != 0 {
+            p := raw_load(slab.wrap_add(16));
+            if p != 0 {
+                raw_store(slab.wrap_add(16), raw_load(p));
+                idx := (p.wrap_sub(slab.wrap_add(1152)).wrap_mul(raw_load(slab.wrap_add(64)))) >> 32;
+                bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+                raw_store(slab.wrap_add(80), raw_load(slab.wrap_add(80)).wrap_add(1));
+                rt_clear_range(p, 0, n);
+                live := state.wrap_add(24);
+                raw_store(live, raw_load(live).wrap_add(1));
+                return p;
             }
-            live := raw_state().wrap_add(24);
-            raw_store(live, raw_load(live).wrap_add(1));
-            return ptr;
+            left := raw_load(slab.wrap_add(40));
+            if left != 0 {
+                p := raw_load(slab.wrap_add(32));
+                raw_store(slab.wrap_add(32), p.wrap_add(raw_load(slab.wrap_add(72))));
+                raw_store(slab.wrap_add(40), left.wrap_sub(1));
+                idx := raw_load(slab.wrap_add(104)).wrap_sub(left);
+                bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+                raw_store(slab.wrap_add(80), raw_load(slab.wrap_add(80)).wrap_add(1));
+                if (raw_load(slab.wrap_add(96)) & 8) == 0 {
+                    rt_clear_range(p, 0, n);
+                }
+                live := state.wrap_add(24);
+                raw_store(live, raw_load(live).wrap_add(1));
+                return p;
+            }
         }
     }
     return rt_alloc_slow(n);
@@ -1943,8 +2003,6 @@ fn rt_alloc_unlocked(n: u64) -> u64 {
 fn rt_alloc_slow(n: u64) -> u64 {
     return rt_alloc_take(n, 0);
 }
-// An allocation whose reused block is cleared from byte `from` on (a word boundary at or below it):
-// rt_grow copies the old contents over the first `from` bytes, so clearing them first was wasted.
 fn rt_alloc_take(n: u64, from: u64) -> u64 {
     ptr := rt_try_take(n, from);
     if ptr == 0 {
@@ -1957,178 +2015,443 @@ fn rt_try_take(n: u64, from: u64) -> u64 {
     if 1152921504606846976 < n {
         return 0;
     }
-    bin := rt_alloc_bin(n);
-    bin8 := bin.wrap_mul(8);
-    head := state.wrap_add(256).wrap_add(bin8);
-    block := raw_load(head);
-    if block != 0 {
-        raw_store(head, raw_load(block.wrap_add(8)));
-        raw_store(block.wrap_add(8), 1);
-        ptr := block.wrap_add(16);
-        // Reuse is cleared from `from` through `n`; callers that immediately overwrite every byte
-        // pass `from = n` (rt_alloc_unzeroed) to skip clearing completely.
+    cls := rt_alloc_class(n);
+    if cls == 25 {
+        return rt_alloc_large_locked(n, from, n);
+    }
+    act_slot := state + 256 + cls * 8;
+    part_slot := state + 456 + cls * 8;
+    mut slab := raw_load(act_slot);
+    if slab != 0 {
+        if (raw_load(slab + 16) == 0) & (raw_load(slab + 40) == 0) {
+            raw_store(slab + 96, raw_load(slab + 96) & 8);
+            raw_store(act_slot, 0);
+            slab = 0;
+        }
+    }
+    if slab == 0 {
+        slab = raw_load(part_slot);
+        if slab != 0 {
+            rt_slab_list_unlink(part_slot, slab);
+            raw_store(slab + 96, (raw_load(slab + 96) & 8) | 2);
+            raw_store(act_slot, slab);
+        } else {
+            slab = rt_slab_take_empty_locked();
+            if slab == 0 {
+                return 0;
+            }
+            rt_slab_init_locked(slab, cls, 0);
+            raw_store(slab + 96, (raw_load(slab + 96) & 8) | 2);
+            raw_store(act_slot, slab);
+        }
+    }
+    p := raw_load(slab + 16);
+    if p != 0 {
+        raw_store(slab + 16, raw_load(p));
+        idx := (p.wrap_sub(slab.wrap_add(1152)).wrap_mul(raw_load(slab + 64))) >> 32;
+        bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+        raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+        raw_store(slab + 80, raw_load(slab + 80).wrap_add(1));
         if from < n {
-            if (from == 0) & (bin == 0) {
-                raw_store(ptr, 0);
-                raw_store(ptr.wrap_add(8), 0);
-            } else if (from == 0) & (bin == 1) {
-                raw_store(ptr, 0);
-                raw_store(ptr.wrap_add(8), 0);
-                raw_store(ptr.wrap_add(16), 0);
-                raw_store(ptr.wrap_add(24), 0);
-                raw_store(ptr.wrap_add(32), 0);
-                raw_store(ptr.wrap_add(40), 0);
-            } else {
-                mut i := from & 18446744073709551608;
-                while i < n {
-                    raw_store(ptr.wrap_add(i), 0);
-                    i = i.wrap_add(8);
+            rt_clear_range(p, from, n);
+        }
+        raw_store(state + 24, raw_load(state + 24).wrap_add(1));
+        return p;
+    }
+    left := raw_load(slab + 40);
+    fresh := raw_load(slab + 32);
+    raw_store(slab + 32, fresh.wrap_add(raw_load(slab + 72)));
+    raw_store(slab + 40, left.wrap_sub(1));
+    idx := raw_load(slab + 104).wrap_sub(left);
+    bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+    raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+    raw_store(slab + 80, raw_load(slab + 80).wrap_add(1));
+    if ((raw_load(slab + 96) & 8) == 0) & (from < n) {
+        rt_clear_range(fresh, from, n);
+    }
+    raw_store(state + 24, raw_load(state + 24).wrap_add(1));
+    return fresh;
+}
+fn rt_alloc_shared(n: u64) -> u64 {
+    if n < 257 {
+        tp := raw_tp_get();
+        if tp != 0 {
+            c := raw_load(tp.wrap_add(64));
+            if c != 0 {
+                mut cls: u64 = 0;
+                if n < 129 {
+                    if n != 0 {
+                        cls = n.wrap_sub(1) >> 4;
+                    }
+                } else {
+                    cls = 8.wrap_add(n.wrap_sub(129) >> 5);
+                }
+                slab := raw_load(c.wrap_add(64.wrap_add(cls << 3)));
+                if slab != 0 {
+                    p := raw_load(slab.wrap_add(16));
+                    if p != 0 {
+                        raw_store(slab.wrap_add(16), raw_load(p));
+                        idx := (p.wrap_sub(slab.wrap_add(1152)).wrap_mul(raw_load(slab.wrap_add(64)))) >> 32;
+                        bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                        raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+                        raw_store(slab.wrap_add(80), raw_load(slab.wrap_add(80)).wrap_add(1));
+                        rt_clear_range(p, 0, n);
+                        raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_add(1));
+                        return p;
+                    }
+                    left := raw_load(slab.wrap_add(40));
+                    if left != 0 {
+                        p := raw_load(slab.wrap_add(32));
+                        raw_store(slab.wrap_add(32), p.wrap_add(raw_load(slab.wrap_add(72))));
+                        raw_store(slab.wrap_add(40), left.wrap_sub(1));
+                        idx := raw_load(slab.wrap_add(104)).wrap_sub(left);
+                        bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                        raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+                        raw_store(slab.wrap_add(80), raw_load(slab.wrap_add(80)).wrap_add(1));
+                        if (raw_load(slab.wrap_add(96)) & 8) == 0 {
+                            rt_clear_range(p, 0, n);
+                        }
+                        raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_add(1));
+                        return p;
+                    }
                 }
             }
         }
-        raw_store(state.wrap_add(24), raw_load(state.wrap_add(24)).wrap_add(1));
-        return ptr;
     }
-    size := 32 << bin;
-    bump := state.wrap_add(768).wrap_add(bin8);
-    left := state.wrap_add(1280).wrap_add(bin8);
-    if raw_load(left) == 0 {
-        if rt_arena_new(bump, left, size) == 0 {
+    return rt_alloc_shared_slow(n, n);
+}
+fn rt_alloc_shared_slow(n: u64, clear: u64) -> u64 {
+    return rt_alloc_shared_from(n, 0, clear);
+}
+fn rt_alloc_shared_from(n: u64, from: u64, clear: u64) -> u64 {
+    cls := rt_alloc_class(n);
+    if cls < 25 {
+        tp := raw_tp_get();
+        if tp != 0 {
+            mut c := raw_load(tp + 64);
+            if c == 0 {
+                c = rt_cache_make(tp);
+            }
+            mut slab := raw_load(c + 64 + cls * 8);
+            if slab == 0 {
+                slab = rt_cache_refill_slab(c, cls, n);
+            } else if (raw_load(slab + 16) == 0) & (raw_load(slab + 40) == 0) {
+                slab = rt_cache_refill_slab(c, cls, n);
+            }
+            p := raw_load(slab + 16);
+            if p != 0 {
+                raw_store(slab + 16, raw_load(p));
+                idx := (p.wrap_sub(slab.wrap_add(1152)).wrap_mul(raw_load(slab + 64))) >> 32;
+                bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+                raw_store(slab + 80, raw_load(slab + 80).wrap_add(1));
+                if from < clear {
+                    rt_clear_range(p, from, clear);
+                }
+                raw_store(c + 8, raw_load(c + 8).wrap_add(1));
+                return p;
+            }
+            left := raw_load(slab + 40);
+            fresh := raw_load(slab + 32);
+            raw_store(slab + 32, fresh.wrap_add(raw_load(slab + 72)));
+            raw_store(slab + 40, left.wrap_sub(1));
+            idx := raw_load(slab + 104).wrap_sub(left);
+            bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+            raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+            raw_store(slab + 80, raw_load(slab + 80).wrap_add(1));
+            if ((raw_load(slab + 96) & 8) == 0) & (from < clear) {
+                rt_clear_range(fresh, from, clear);
+            }
+            raw_store(c + 8, raw_load(c + 8).wrap_add(1));
+            return fresh;
+        }
+    }
+    rt_allocator_lock();
+    p := rt_alloc_large_locked(n, from, clear);
+    rt_allocator_unlock();
+    if p == 0 {
+        rt_oom(n);
+    }
+    return p;
+}
+
+// ---- Public free entry points ------------------------------------------------------------------
+fn rt_slab_state_change_st(slab: u64, used: u64) -> u64 {
+    state := raw_state();
+    cls := raw_load(slab + 88);
+    flags := raw_load(slab + 96);
+    part_slot := state + 456 + cls * 8;
+    if (flags & 1) != 0 {
+        if used == 0 {
+            rt_slab_list_unlink(part_slot, slab);
+            rt_slab_give_empty_locked(slab);
+        }
+        return 0;
+    }
+    // Slab was full (`flags & 3 == 0`).
+    if (used == 0) & (raw_load(state + 256 + cls * 8) != 0) {
+        rt_slab_give_empty_locked(slab);
+        return 0;
+    }
+    raw_store(slab + 96, (flags & 8) | 1);
+    rt_slab_list_push(part_slot, slab);
+    return 0;
+}
+fn rt_slab_state_change_mt(c: u64, slab: u64, used: u64) -> u64 {
+    cls := raw_load(slab + 88);
+    flags := raw_load(slab + 96);
+    part_slot := c + 264 + cls * 8;
+    full_slot := c + 464 + cls * 8;
+    if (flags & 4) != 0 {
+        rt_slab_list_unlink(full_slot, slab);
+        if (used == 0) & (raw_load(c + 64 + cls * 8) != 0) {
+            rt_allocator_lock();
+            rt_slab_drain_remote(slab);
+            if (raw_load(slab + 80) == 0) & (raw_atomic_load(slab + 24) == 0) {
+                rt_slab_give_empty_locked(slab);
+                rt_allocator_unlock();
+                return 0;
+            }
+            rt_allocator_unlock();
+        }
+        raw_store(slab + 96, (flags & 8) | 1);
+        rt_slab_list_push(part_slot, slab);
+        return 0;
+    }
+    if ((flags & 1) != 0) & (used == 0) {
+        rt_slab_list_unlink(part_slot, slab);
+        rt_allocator_lock();
+        rt_slab_drain_remote(slab);
+        if (raw_load(slab + 80) == 0) & (raw_atomic_load(slab + 24) == 0) {
+            rt_slab_give_empty_locked(slab);
+            rt_allocator_unlock();
             return 0;
         }
-    }
-    fresh := raw_load(bump);
-    raw_store(bump, fresh.wrap_add(size));
-    raw_store(left, raw_load(left).wrap_sub(1));
-    raw_store(fresh, size);
-    raw_store(fresh.wrap_add(8), 1);
-    raw_store(state.wrap_add(24), raw_load(state.wrap_add(24)).wrap_add(1));
-    return fresh.wrap_add(16);
-}
-// A block with a mapping of its own goes back to the OS. Out of line, so the small-block path
-// above needs no saved registers.
-fn rt_free_own(ptr: u64) -> u64 {
-    state := raw_state();
-    arena := rt_own_arena(ptr);
-    mut link := state + 32;
-    while raw_load(link) != arena {
-        next := raw_load(link);
-        if next == 0 {
-            rt_abort();
-        }
-        link = next;
-    }
-    length := raw_load(arena + 8);
-    raw_store(link, raw_load(arena));
-    raw_store(state + 24, raw_load(state + 24).wrap_sub(1));
-    err := rt_syscall_low(11, arena, length, 0);
-    if rt_error(err) {
-        rt_abort();
+        rt_allocator_unlock();
+        raw_store(slab + 96, (flags & 8) | 1);
+        rt_slab_list_push(part_slot, slab);
     }
     return 0;
 }
-// The one-thread free of a block of the four small classes, as small as rt_alloc_unlocked's fast
-// path: the class from the size word by a nibble table (32 -> 0, 64 -> 1, 128 -> 2, 256 -> 3), a
-// push on its free list. A static block, a double free, a larger block: rt_free_slow.
-fn rt_free_unlocked(ptr: u64) -> u64 {
-    if ptr == 0 {
-        return 0;
-    }
-    block := ptr.wrap_sub(16);
-    if raw_load(block.wrap_add(8)) == 1 {
-        size := raw_load(block);
-        if size < 257 {
-            head := raw_state().wrap_add(256.wrap_add(((197136 >> ((size >> 6) << 2)) & 15) << 3));
-            raw_store(block.wrap_add(8), raw_load(head));
-            raw_store(head, block);
-            live := raw_state().wrap_add(24);
-            raw_store(live, raw_load(live).wrap_sub(1));
-            return 0;
-        }
-    }
-    return rt_free_slow(ptr);
-}
-fn rt_free_slow(ptr: u64) -> u64 {
-    if ptr == 0 {
+fn rt_free(p: u64) -> u64 {
+    if p == 0 {
         return 0;
     }
     state := raw_state();
-    block := ptr.wrap_sub(16);
-    st := raw_load(block.wrap_add(8));
-    // State 2 marks a static block (a string literal's view descriptor): never freed.
+    if (p & 15) == 0 {
+        if raw_load(state.wrap_add(3416)) != 0 {
+            return rt_free_shared(p);
+        }
+        l1 := raw_load(state.wrap_add(1216));
+        if (l1 != 0) & ((p >> 48) == 0) {
+            l2 := raw_load(l1.wrap_add((p >> 34) << 3));
+            if l2 != 0 {
+                if raw_byte(l2.wrap_add((p >> 16) & 262143)) != 0 {
+                    slab := p & 18446744073709486080;
+                    base := slab.wrap_add(1152);
+                    off := p.wrap_sub(base);
+                    stride := raw_load(slab.wrap_add(72));
+                    idx := (off.wrap_mul(raw_load(slab.wrap_add(64)))) >> 32;
+                    if (p < base) | (idx.wrap_mul(stride) != off) {
+                        rt_abort();
+                    }
+                    bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                    mask := 1 << (idx & 63);
+                    bits := raw_load(bw);
+                    if (bits & mask) == 0 {
+                        rt_abort();
+                    }
+                    raw_store(bw, bits ^ mask);
+                    raw_store(p, raw_load(slab.wrap_add(16)));
+                    raw_store(slab.wrap_add(16), p);
+                    used := raw_load(slab.wrap_add(80)).wrap_sub(1);
+                    raw_store(slab.wrap_add(80), used);
+                    live := state.wrap_add(24);
+                    raw_store(live, raw_load(live).wrap_sub(1));
+                    flags := raw_load(slab.wrap_add(96));
+                    if ((flags & 2) == 0) & ((used == 0) | ((flags & 1) == 0)) {
+                        return rt_slab_state_change_st(slab, used);
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
+    return rt_free_any_slow(p);
+}
+fn rt_free_any_slow(at: u64) -> u64 {
+    mut p := at;
+    if (p & 8) != 0 {
+        if raw_load(p - 8) == 2 {
+            return 0;
+        }
+        p = p - 8;
+    }
+    if raw_load(raw_state() + 3416) == 0 {
+        return rt_free_unlocked(p);
+    }
+    return rt_free_shared(p);
+}
+fn rt_free_unlocked(p: u64) -> u64 {
+    if p == 0 {
+        return 0;
+    }
+    if ((p & 15) == 0) & (rt_slab_dir_tag(p) != 0) {
+        return rt_free(p);
+    }
+    return rt_free_slow(p);
+}
+fn rt_free_slow(p: u64) -> u64 {
+    if p == 0 {
+        return 0;
+    }
+    st := raw_load(p.wrap_sub(8));
     if st == 2 {
         return 0;
     }
-    // State 3 marks an over-aligned wrapper block whose word 0 holds the underlying rt_alloc pointer.
     if st == 3 {
-        base := raw_load(block);
-        raw_store(block.wrap_add(8), 0);
-        return rt_free_unlocked(base);
+        base := raw_load(p.wrap_sub(16));
+        raw_store(p.wrap_sub(8), 0);
+        return rt_free(base);
     }
     if st != 1 {
         rt_abort();
     }
-    size := raw_load(block);
-    // Classes of at least 512 KiB occupy their own arena. Retain at most one freed block per
-    // power-of-two class up to 2 MiB (bins 14..16) on the existing bin list so repeated large
-    // temporary buffers reuse their mapping without mmap/munmap and page-fault churn; rt_shutdown
-    // still unmaps every retained arena on exit. Larger (>= 4 MiB) or excess blocks unmap immediately.
-    if (size < 524288) == 0 {
-        if size < 2097153 {
-            head := state.wrap_add(256).wrap_add(rt_block_bin(size).wrap_mul(8));
-            if raw_load(head) == 0 {
-                raw_store(block.wrap_add(8), 0);
-                raw_store(head, block);
-                raw_store(state.wrap_add(24), raw_load(state.wrap_add(24)).wrap_sub(1));
-                return 0;
+    return rt_free_large_locked(p);
+}
+fn rt_free_shared(p: u64) -> u64 {
+    if p == 0 {
+        return 0;
+    }
+    if ((p & 15) == 0) & (rt_slab_dir_tag(p) != 0) {
+        slab := p & 18446744073709486080;
+        base := slab.wrap_add(1152);
+        off := p.wrap_sub(base);
+        stride := raw_load(slab.wrap_add(72));
+        idx := (off.wrap_mul(raw_load(slab.wrap_add(64)))) >> 32;
+        if (p < base) | (idx.wrap_mul(stride) != off) {
+            rt_abort();
+        }
+        tp := raw_tp_get();
+        mut c: u64 = 0;
+        if tp != 0 {
+            c = raw_load(tp.wrap_add(64));
+        }
+        if (c != 0) & (raw_atomic_load_acquire(slab.wrap_add(48)) == c) {
+            bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+            mask := 1 << (idx & 63);
+            bits := raw_load(bw);
+            if (bits & mask) == 0 {
+                rt_abort();
+            }
+            raw_store(bw, bits ^ mask);
+            raw_store(p, raw_load(slab.wrap_add(16)));
+            raw_store(slab.wrap_add(16), p);
+            used := raw_load(slab.wrap_add(80)).wrap_sub(1);
+            raw_store(slab.wrap_add(80), used);
+            raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_sub(1));
+            flags := raw_load(slab.wrap_add(96));
+            if ((flags & 2) == 0) & ((used == 0) | ((flags & 1) == 0)) {
+                return rt_slab_state_change_mt(c, slab, used);
+            }
+            return 0;
+        }
+        // Cross-thread or abandoned-slab free: lock-free MPSC push onto `slab.remote_free`.
+        wi := (idx >> 6) << 3;
+        mask := 1 << (idx & 63);
+        if (raw_atomic_load(slab.wrap_add(128).wrap_add(wi)) & mask) == 0 {
+            rt_abort();
+        }
+        rbw := slab.wrap_add(640).wrap_add(wi);
+        while true {
+            old := raw_atomic_load(rbw);
+            if (old & mask) != 0 {
+                rt_abort();
+            }
+            if raw_atomic_cas(rbw, old, old | mask) == old {
+                break;
             }
         }
-        return rt_free_own(ptr);
+        while true {
+            head := raw_atomic_load(slab.wrap_add(24));
+            raw_store(p, head);
+            if raw_atomic_cas(slab.wrap_add(24), head, p) == head {
+                break;
+            }
+        }
+        if c != 0 {
+            raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_sub(1));
+        } else {
+            raw_atomic_fetch_sub(raw_state().wrap_add(24), 1);
+            if tp != 0 {
+                rt_cache_for_free(tp);
+            }
+        }
+        return 0;
     }
-    head := state.wrap_add(256).wrap_add(rt_block_bin(size).wrap_mul(8));
-    raw_store(block.wrap_add(8), raw_load(head));
-    raw_store(head, block);
-    raw_store(state.wrap_add(24), raw_load(state.wrap_add(24)).wrap_sub(1));
+    return rt_free_shared_slow(p);
+}
+fn rt_free_shared_slow(p: u64) -> u64 {
+    if p == 0 {
+        return 0;
+    }
+    st := raw_load(p.wrap_sub(8));
+    if st == 2 {
+        return 0;
+    }
+    if st == 3 {
+        base := raw_load(p.wrap_sub(16));
+        raw_store(p.wrap_sub(8), 0);
+        return rt_free_shared(base);
+    }
+    if st != 1 {
+        rt_abort();
+    }
+    rt_allocator_lock();
+    rt_free_large_locked(p);
+    rt_allocator_unlock();
     return 0;
 }
-// Resizes an allocation to hold at least `need` bytes, keeping the first `used`. A block in its own
-// arena (>= 512 KiB) grows in place with mremap, without copying or touching its pages.
+
+// ---- Query current block's usable bytes and grow/grow_raw --------------------------------------
+fn rt_block_usable(p: u64) -> u64 {
+    tag := rt_slab_dir_tag(p);
+    if tag != 0 {
+        return rt_class_size(tag.wrap_sub(1));
+    }
+    return raw_load(p.wrap_sub(16));
+}
 fn rt_grow(ptr: u64, used: u64, need: u64) -> u64 {
     if ptr == 0 {
         return rt_alloc(need);
     }
-    size := raw_load(ptr - 16);
-    if (size < 524288) == 0 {
-        mut newsize := size;
-        while newsize < need + 16 {
-            newsize = newsize * 2;
-        }
-        if newsize == size {
+    tag := rt_slab_dir_tag(ptr);
+    if tag != 0 {
+        usable := rt_class_size(tag.wrap_sub(1));
+        if need <= usable {
+            mut i := used;
+            while (i < need) & ((i & 7) != 0) {
+                raw_putbyte(ptr.wrap_add(i), 0);
+                i = i.wrap_add(1);
+            }
+            while i < need {
+                raw_store(ptr.wrap_add(i), 0);
+                i = i.wrap_add(8);
+            }
             return ptr;
         }
-        rt_allocator_lock();
-        state := raw_state();
-        first := rt_arena_first(size);
-        arena := rt_own_arena(ptr);
-        mut link := state + 32;
-        while raw_load(link) != arena {
-            next := raw_load(link);
-            if next == 0 {
-                rt_abort();
-            }
-            link = next;
+        mut fresh: u64 = 0;
+        if raw_load(raw_state().wrap_add(3416)) == 0 {
+            fresh = rt_alloc_take(need, used);
+        } else {
+            fresh = rt_alloc_shared_from(need, used, need);
         }
-        moved := rt_syscall4(25, arena, raw_load(arena + 8), newsize + first, 1);
-        if rt_error(moved) {
-            rt_oom(need);
-        }
-        raw_store(link, moved);
-        raw_store(moved + 8, newsize + first);
-        raw_store(moved + first, newsize);
-        rt_allocator_unlock();
-        return moved + first + 16;
+        rt_copy_bytes(fresh, ptr, used);
+        rt_free(ptr);
+        return fresh;
     }
-    if need <= size.wrap_sub(16) {
+    usable := raw_load(ptr.wrap_sub(16));
+    if need <= usable {
         mut i := used;
         while (i < need) & ((i & 7) != 0) {
             raw_putbyte(ptr.wrap_add(i), 0);
@@ -2140,40 +2463,16 @@ fn rt_grow(ptr: u64, used: u64, need: u64) -> u64 {
         }
         return ptr;
     }
-    mut fresh := 0;
-    if raw_load(raw_state().wrap_add(3416)) == 0 {
-        if 48 < need {
-            fresh = rt_alloc_take(need, used);
-        } else {
-            fresh = rt_alloc_unlocked(need);
-        }
-    } else {
-        fresh = rt_alloc_shared_from(need, used, need);
-    }
-    rt_copy_bytes(fresh, ptr, used);
-    rt_free(ptr);
-    return fresh;
-}
-// Unzeroed variant of rt_grow for vector/byte-buffer capacity reservation (rt_push*, rt_reserveb):
-// elements in [used..need) are beyond `len` and are always written before `len` advances, so
-// clearing spare capacity wastes memory bandwidth and instructions.
-fn rt_grow_raw(ptr: u64, used: u64, need: u64) -> u64 {
-    if ptr == 0 {
-        return rt_alloc_unzeroed(need);
-    }
-    size := raw_load(ptr - 16);
-    if (size < 524288) == 0 {
-        mut newsize := size;
-        while newsize < need + 16 {
-            newsize = newsize * 2;
-        }
-        if newsize == size {
-            return ptr;
+    old_map := usable.wrap_add(64);
+    if (old_map < 524288) == 0 {
+        mut new_map := old_map;
+        want := need.wrap_add(64);
+        while new_map < want {
+            new_map = new_map.wrap_add(new_map);
         }
         rt_allocator_lock();
         state := raw_state();
-        first := rt_arena_first(size);
-        arena := rt_own_arena(ptr);
+        arena := ptr.wrap_sub(64);
         mut link := state + 32;
         while raw_load(link) != arena {
             next := raw_load(link);
@@ -2182,18 +2481,73 @@ fn rt_grow_raw(ptr: u64, used: u64, need: u64) -> u64 {
             }
             link = next;
         }
-        moved := rt_syscall4(25, arena, raw_load(arena + 8), newsize + first, 1);
+        moved := rt_syscall4(25, arena, raw_load(arena + 8), new_map, 1);
         if rt_error(moved) {
+            rt_allocator_unlock();
             rt_oom(need);
         }
         raw_store(link, moved);
-        raw_store(moved + 8, newsize + first);
-        raw_store(moved + first, newsize);
+        raw_store(moved + 8, new_map);
+        raw_store(moved + 48, new_map.wrap_sub(64));
         rt_allocator_unlock();
-        return moved + first + 16;
+        return moved + 64;
     }
-    if need <= size.wrap_sub(16) {
+    mut fresh: u64 = 0;
+    if raw_load(raw_state().wrap_add(3416)) == 0 {
+        fresh = rt_alloc_take(need, used);
+    } else {
+        fresh = rt_alloc_shared_from(need, used, need);
+    }
+    rt_copy_bytes(fresh, ptr, used);
+    rt_free(ptr);
+    return fresh;
+}
+fn rt_grow_raw(ptr: u64, used: u64, need: u64) -> u64 {
+    if ptr == 0 {
+        return rt_alloc_unzeroed(need);
+    }
+    tag := rt_slab_dir_tag(ptr);
+    if tag != 0 {
+        if need <= rt_class_size(tag.wrap_sub(1)) {
+            return ptr;
+        }
+        fresh := rt_alloc_unzeroed(need);
+        rt_copy_bytes(fresh, ptr, used);
+        rt_free(ptr);
+        return fresh;
+    }
+    usable := raw_load(ptr.wrap_sub(16));
+    if need <= usable {
         return ptr;
+    }
+    old_map := usable.wrap_add(64);
+    if (old_map < 524288) == 0 {
+        mut new_map := old_map;
+        want := need.wrap_add(64);
+        while new_map < want {
+            new_map = new_map.wrap_add(new_map);
+        }
+        rt_allocator_lock();
+        state := raw_state();
+        arena := ptr.wrap_sub(64);
+        mut link := state + 32;
+        while raw_load(link) != arena {
+            next := raw_load(link);
+            if next == 0 {
+                rt_abort();
+            }
+            link = next;
+        }
+        moved := rt_syscall4(25, arena, raw_load(arena + 8), new_map, 1);
+        if rt_error(moved) {
+            rt_allocator_unlock();
+            rt_oom(need);
+        }
+        raw_store(link, moved);
+        raw_store(moved + 8, new_map);
+        raw_store(moved + 48, new_map.wrap_sub(64));
+        rt_allocator_unlock();
+        return moved + 64;
     }
     fresh := rt_alloc_unzeroed(need);
     rt_copy_bytes(fresh, ptr, used);
@@ -2282,6 +2636,15 @@ fn rt_shutdown() -> u64 {
         arena = next;
     }
     raw_store(state + 32, 0);
+    mut meta := raw_load(state + 1160);
+    while meta != 0 {
+        next := raw_load(meta);
+        size := raw_load(meta + 8);
+        rt_syscall_low(11, meta, size, 0);
+        meta = next;
+    }
+    raw_store(state + 1160, 0);
+    raw_store(state + 1216, 0);
     return 0;
 }
 // Non-growing stores deliberately have no edge to the allocator, even in unoptimized code.
@@ -3029,22 +3392,94 @@ fn rt_cstr_view(s: u64) -> u64 {
     }
     return p;
 }
-// Unzeroed allocation for runtime helpers that immediately overwrite every byte [0..n).
+// Unzeroed allocation for runtime helpers and compiler box/vec codegen that immediately write [0..n).
 fn rt_alloc_unzeroed(n: u64) -> u64 {
     state := raw_state();
-    if (raw_load(state.wrap_add(3416)) == 0) & (n < 241) {
-        bin := (4294945360 >> (((n.wrap_add(15)) >> 4) << 1)) & 3;
-        head := state.wrap_add(256.wrap_add(bin << 3));
-        block := raw_load(head);
-        if block != 0 {
-            raw_store(head, raw_load(block.wrap_add(8)));
-            raw_store(block.wrap_add(8), 1);
-            live := state.wrap_add(24);
-            raw_store(live, raw_load(live).wrap_add(1));
-            return block.wrap_add(16);
+    if raw_load(state.wrap_add(3416)) != 0 {
+        return rt_alloc_unzeroed_shared(n);
+    }
+    if n < 257 {
+        mut cls: u64 = 0;
+        if n < 129 {
+            if n != 0 {
+                cls = n.wrap_sub(1) >> 4;
+            }
+        } else {
+            cls = 8.wrap_add(n.wrap_sub(129) >> 5);
+        }
+        slab := raw_load(state.wrap_add(256.wrap_add(cls << 3)));
+        if slab != 0 {
+            p := raw_load(slab.wrap_add(16));
+            if p != 0 {
+                raw_store(slab.wrap_add(16), raw_load(p));
+                idx := (p.wrap_sub(slab.wrap_add(1152)).wrap_mul(raw_load(slab.wrap_add(64)))) >> 32;
+                bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+                raw_store(slab.wrap_add(80), raw_load(slab.wrap_add(80)).wrap_add(1));
+                live := state.wrap_add(24);
+                raw_store(live, raw_load(live).wrap_add(1));
+                return p;
+            }
+            left := raw_load(slab.wrap_add(40));
+            if left != 0 {
+                p := raw_load(slab.wrap_add(32));
+                raw_store(slab.wrap_add(32), p.wrap_add(raw_load(slab.wrap_add(72))));
+                raw_store(slab.wrap_add(40), left.wrap_sub(1));
+                idx := raw_load(slab.wrap_add(104)).wrap_sub(left);
+                bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+                raw_store(slab.wrap_add(80), raw_load(slab.wrap_add(80)).wrap_add(1));
+                live := state.wrap_add(24);
+                raw_store(live, raw_load(live).wrap_add(1));
+                return p;
+            }
         }
     }
     return rt_alloc_unzeroed_slow(n);
+}
+fn rt_alloc_unzeroed_shared(n: u64) -> u64 {
+    if n < 257 {
+        tp := raw_tp_get();
+        if tp != 0 {
+            c := raw_load(tp.wrap_add(64));
+            if c != 0 {
+                mut cls: u64 = 0;
+                if n < 129 {
+                    if n != 0 {
+                        cls = n.wrap_sub(1) >> 4;
+                    }
+                } else {
+                    cls = 8.wrap_add(n.wrap_sub(129) >> 5);
+                }
+                slab := raw_load(c.wrap_add(64.wrap_add(cls << 3)));
+                if slab != 0 {
+                    p := raw_load(slab.wrap_add(16));
+                    if p != 0 {
+                        raw_store(slab.wrap_add(16), raw_load(p));
+                        idx := (p.wrap_sub(slab.wrap_add(1152)).wrap_mul(raw_load(slab.wrap_add(64)))) >> 32;
+                        bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                        raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+                        raw_store(slab.wrap_add(80), raw_load(slab.wrap_add(80)).wrap_add(1));
+                        raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_add(1));
+                        return p;
+                    }
+                    left := raw_load(slab.wrap_add(40));
+                    if left != 0 {
+                        p := raw_load(slab.wrap_add(32));
+                        raw_store(slab.wrap_add(32), p.wrap_add(raw_load(slab.wrap_add(72))));
+                        raw_store(slab.wrap_add(40), left.wrap_sub(1));
+                        idx := raw_load(slab.wrap_add(104)).wrap_sub(left);
+                        bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+                        raw_store(bw, raw_load(bw) | (1 << (idx & 63)));
+                        raw_store(slab.wrap_add(80), raw_load(slab.wrap_add(80)).wrap_add(1));
+                        raw_store(c.wrap_add(8), raw_load(c.wrap_add(8)).wrap_add(1));
+                        return p;
+                    }
+                }
+            }
+        }
+    }
+    return rt_alloc_shared_from(n, n, 0);
 }
 fn rt_alloc_unzeroed_slow(n: u64) -> u64 {
     if raw_load(raw_state().wrap_add(3416)) == 0 {
@@ -3077,7 +3512,7 @@ fn rt_copy(src: u64) -> u64 {
     }
     need := n.wrap_add(24);
     dst := rt_alloc_unzeroed(need);
-    cap := raw_load(dst.wrap_sub(16)).wrap_sub(40);
+    cap := rt_usable_bytes(need).wrap_sub(24);
     raw_store(dst, dst.wrap_add(24));
     raw_store(dst.wrap_add(8), n);
     raw_store(dst.wrap_add(16), cap);
@@ -3095,7 +3530,7 @@ fn rt_vec_copy(src: u64) -> u64 {
         rt_copy_bytes(ptr, raw_load(src), bytes);
         raw_store(dst, ptr);
         raw_store(dst.wrap_add(8), n);
-        raw_store(dst.wrap_add(16), raw_load(ptr.wrap_sub(16)).wrap_sub(16) >> 3);
+        raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) >> 3);
     }
     return dst;
 }
@@ -3112,7 +3547,7 @@ fn rt_vec_copyw(src: u64, w: u64) -> u64 {
         rt_copy_bytes(ptr, raw_load(src), bytes);
         raw_store(dst, ptr);
         raw_store(dst.wrap_add(8), n);
-        raw_store(dst.wrap_add(16), raw_load(ptr.wrap_sub(16)).wrap_sub(16) / w);
+        raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) / w);
     }
     return dst;
 }
@@ -3122,7 +3557,7 @@ fn rt_lit(ptr: u64, n: u64) -> u64 {
     }
     need := n.wrap_add(24);
     s := rt_alloc_unzeroed(need);
-    cap := raw_load(s.wrap_sub(16)).wrap_sub(40);
+    cap := rt_usable_bytes(need).wrap_sub(24);
     raw_store(s, s.wrap_add(24));
     raw_store(s.wrap_add(8), n);
     raw_store(s.wrap_add(16), cap);
@@ -3193,53 +3628,10 @@ fn rt_drop_seq(s: u64) -> u64 {
     if s == 0 {
         return 0;
     }
-    st := raw_load(s.wrap_sub(8));
-    if st == 2 {
-        return 0;
-    }
-    if (s & 8) == 0 {
-        block := s.wrap_sub(16);
-        state := raw_state();
-        if (raw_load(state.wrap_add(3416)) == 0) & (st == 1) {
-            size := raw_load(block);
-            if size < 257 {
-                data := raw_load(s);
-                if (data == 0) | (data == s.wrap_add(24)) {
-                    class := (size >> 6).wrap_sub(size >> 8);
-                    head := state.wrap_add(256.wrap_add(class << 3));
-                    raw_store(block.wrap_add(8), raw_load(head));
-                    raw_store(head, block);
-                    live := state.wrap_add(24);
-                    raw_store(live, raw_load(live).wrap_sub(1));
-                    return 0;
-                }
-                if (data & 8) == 0 {
-                    db := data.wrap_sub(16);
-                    if raw_load(db.wrap_add(8)) == 1 {
-                        dsize := raw_load(db);
-                        if dsize < 257 {
-                            dclass := (dsize >> 6).wrap_sub(dsize >> 8);
-                            dhead := state.wrap_add(256.wrap_add(dclass << 3));
-                            raw_store(db.wrap_add(8), raw_load(dhead));
-                            raw_store(dhead, db);
-                            class := (size >> 6).wrap_sub(size >> 8);
-                            head := state.wrap_add(256.wrap_add(class << 3));
-                            raw_store(block.wrap_add(8), raw_load(head));
-                            raw_store(head, block);
-                            live := state.wrap_add(24);
-                            raw_store(live, raw_load(live).wrap_sub(2));
-                            return 0;
-                        }
-                    }
-                }
-            }
+    if ((s & 15) != 0) | (rt_slab_dir_tag(s) == 0) {
+        if raw_load(s.wrap_sub(8)) == 2 {
+            return 0;
         }
-    }
-    return rt_drop_seq_slow(s);
-}
-fn rt_drop_seq_slow(s: u64) -> u64 {
-    if raw_load(s.wrap_sub(8)) == 2 {
-        return 0;
     }
     data := raw_load(s);
     if (data != 0) & (data != s.wrap_add(24)) {
@@ -3250,7 +3642,7 @@ fn rt_drop_seq_slow(s: u64) -> u64 {
 }
 fn rt_pack(s: u64) -> u64 {
     n := raw_load(s.wrap_add(8));
-    buf := rt_alloc(n + 1);
+    buf := rt_alloc_unzeroed(n + 1);
     rt_copy_bytes(buf, raw_load(s), n);
     raw_putbyte(buf + n, 0);
     return buf;
@@ -12595,18 +12987,41 @@ fn rt_vec_reverse4(s: u64) -> u64 {
 // another; the header is the same {pointer, length, capacity}, counted in elements. A value taken out
 // of one is a box of its own (rt_flat_box); a value put in is copied from its box, which is freed.
 fn rt_flat_box(src: u64, w: u64) -> u64 {
-    // Rounded up to whole words; rt_div is a software division and this runs per element.
-    box := rt_alloc((w + 7) & 18446744073709551608);
+    box := rt_alloc_unzeroed((w + 7) & 18446744073709551608);
     rt_copy_bytes(box, src, w);
     return box;
 }
-// Over-aligned allocation (`@align(N)` with N > 16): allocates `n + align + 16`, aligns up past a
-// 16-byte wrapper header `[raw_base, 3]` that rt_free recognises and forwards to `rt_free(raw_base)`.
+// Over-aligned allocation (`@align(N)` with N > 16):
+// - N <= 32 or N <= 64 with n <= 16384: satisfied directly by a 32B/64B-aligned zero-header slab!
+// - N > 64: allocates from `rt_alloc_large_locked` (tag == 0 in slab_dir) with `[raw_base, 3]` wrapper.
 fn rt_alloc_aligned(n: u64, align: u64) -> u64 {
     if align < 17 {
         return rt_alloc(n);
     }
-    raw := rt_alloc(n.wrap_add(align).wrap_add(16));
+    if (align < 33) & (n < 16385) {
+        mut want := (n.wrap_add(31)) & 18446744073709551584;
+        if want == 0 {
+            want = 32;
+        }
+        return rt_alloc(want);
+    }
+    if (align < 65) & (n < 16385) {
+        mut want := (n.wrap_add(63)) & 18446744073709551552;
+        if want == 0 {
+            want = 64;
+        }
+        return rt_alloc(want);
+    }
+    mut need := n.wrap_add(align).wrap_add(64);
+    if need < 16385 {
+        need = 16385;
+    }
+    rt_allocator_lock();
+    raw := rt_alloc_large_locked(need, 0, need);
+    rt_allocator_unlock();
+    if raw == 0 {
+        rt_oom(need);
+    }
     mask := 18446744073709551615.wrap_sub(align.wrap_sub(1));
     aligned := raw.wrap_add(16).wrap_add(align.wrap_sub(1)) & mask;
     raw_store(aligned.wrap_sub(16), raw);

@@ -3176,13 +3176,31 @@ fn allocated(m: &mut M, p: &Prog, ptr: u64, n: u64, exact: bool) {
 }
 fn new_block(m: &mut M, p: &Prog, ptr: u64, n: u64) {
     site := own_site(&m, &p, m.pc);
-    // The block's extent is what the allocator made usable (the size word before it, less the
-    // header), not the bytes asked for: a vector's capacity is its block's usable size, and the
-    // runtime fills up to it without growing.
+    // The block's extent is what the zero-header slab allocator made usable (the exact slab class
+    // stride for n <= 16384, or the usable word at ptr - 16 for large > 16 KiB mappings).
     mut size := n;
-    head := rd(&mut m, ptr.wrap_sub(16), 8);
-    if (head > 16) && (head - 16 >= n) && (head < 1099511627776) {
-        size = head - 16;
+    if n <= 16384 {
+        if n <= 128 {
+            if n == 0 { size = 16; } else { size = (((n - 1) >> 4) + 1) << 4; }
+        } else if n <= 256 {
+            size = 160 + (((n - 129) >> 5) << 5);
+        } else if n <= 448 {
+            size = 320 + (((n - 257) >> 6) << 6);
+        } else if n <= 512 { size = 512; }
+        else if n <= 640 { size = 640; }
+        else if n <= 768 { size = 768; }
+        else if n <= 1024 { size = 1024; }
+        else if n <= 1536 { size = 1536; }
+        else if n <= 2048 { size = 2048; }
+        else if n <= 3072 { size = 3072; }
+        else if n <= 4096 { size = 4096; }
+        else if n <= 8192 { size = 8192; }
+        else { size = 16384; }
+    } else {
+        usable := rd(&mut m, ptr.wrap_sub(16), 8);
+        if (usable >= n) && (usable < 1099511627776) {
+            size = usable;
+        }
     }
     m.abase.push(ptr);
     m.asize.push(size);
@@ -4353,7 +4371,7 @@ pub fn run(text: u8[], files: u8[][], args: u8[][], env: u8[][]) -> u64 {
     }
     m.pc = p.hval[start];
     m.hook = u8[0; p.op.len() + 1];
-    allocs := ["rt_alloc", "rt_alloc_shared", "rt_alloc_shared_slow", "rt_alloc_shared_from", "rt_alloc_unlocked", "rt_alloc_slow", "rt_alloc_take", "rt_alloc_unzeroed", "rt_alloc_unzeroed_slow"];
+    allocs := ["rt_alloc", "rt_alloc_shared", "rt_alloc_shared_slow", "rt_alloc_shared_from", "rt_alloc_unlocked", "rt_alloc_slow", "rt_alloc_take", "rt_alloc_unzeroed", "rt_alloc_unzeroed_shared", "rt_alloc_unzeroed_slow"];
     frees := ["rt_free", "rt_free_shared", "rt_free_own", "rt_free_unlocked", "rt_free_slow", "rt_free_shared_slow"];
     for k in allocs.len() {
         x := sym_slot(&p, allocs[k]);
