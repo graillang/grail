@@ -26594,7 +26594,7 @@
   },
   {
     "name": "authority-close-failure-names-its-errno",
-    "source": "use authority;\nuse io;\n\n// Closing a descriptor that is not open fails with EBADF (9); the answer names that errno.\nfn main() {\n    grants := authority::sockets();\n    match authority::close(&grants, 987654) {\n        e: authority::Error => {\n            match e {\n                .Io(.Other(code)) => println(code),\n                _ => println(\"another error\"),\n            }\n        },\n        () => println(\"closed\"),\n    }\n}\n",
+    "source": "use authority;\nuse io;\n\n// Closing a descriptor not opened via socket authority is denied.\nfn main() {\n    grants := authority::sockets();\n    match authority::close(&grants, 987654) {\n        e: authority::Error => {\n            match e {\n                .Denied(_) => println(\"denied\"),\n                _ => println(\"another error\"),\n            }\n        },\n        () => println(\"closed\"),\n    }\n}\n",
     "modules": [
       "lib/authority.grl",
       "lib/io.grl",
@@ -26608,7 +26608,8 @@
     "targets": [
       "x86_64"
     ],
-    "stdout": "9\n"
+    "stdout": "denied\n",
+    "note": "S23: closing an ungranted/untracked fd is denied instead of calling raw OS close(fd)."
   },
   {
     "name": "socket-close-failure-is-reported",
@@ -27222,24 +27223,24 @@
   {
     "name": "soundness-sync-permit-private-node-rejected",
     "note": "S20: Permit.node must be private so safe code cannot corrupt the pointer passed to sem_give.",
-    "source": "use sync;\nfn main() {\n    s := sync::Semaphore::new(1);\n    if let Some(mut p) = s.try_acquire(1) {\n        p.node = 1094795585;\n    }\n}\n",
+    "source": "use sync;\nfn main() {\n    s := sync::Semaphore::new(1);\n    if let Some(p) = s.try_acquire(1) {\n        mut q := p;\n        q.node = 1094795585;\n    }\n}\n",
     "modules": [
       "lib/sync.grl",
       "lib/time.grl"
     ],
     "reject": true,
-    "diagnostic": "private"
+    "diagnostic": "private field"
   },
   {
     "name": "soundness-sync-permit-outlives-semaphore-rejected",
     "note": "S20: Permit<a> must borrow its Semaphore so dropping Semaphore while Permit lives is rejected.",
-    "source": "use sync;\nfn leak_permit() -> sync::Permit {\n    s := sync::Semaphore::new(1);\n    s.try_acquire(1).expect(\"permit\")\n}\nfn main() {\n    _ := leak_permit();\n}\n",
+    "source": "use sync;\nfn leak_permit<a>() -> sync::Permit<a> {\n    s := sync::Semaphore::new(1);\n    return s.try_acquire(1).expect(\"permit\");\n}\nfn main() {\n    _ := leak_permit();\n}\n",
     "modules": [
       "lib/sync.grl",
       "lib/time.grl"
     ],
     "reject": true,
-    "diagnostic": "Permit"
+    "diagnostic": "returned borrow escapes"
   },
   {
     "name": "soundness-sync-permit-drop-semaphore-while-live-rejected",
@@ -27310,5 +27311,280 @@
       "lib/sched.grl"
     ],
     "stdout": "true 1000 3765\n"
+  },
+  {
+    "name": "soundness-borrow-dyn-send-rejected",
+    "note": "S1: borrowing a non-Send value as &dyn<Send> must be rejected.",
+    "source": "use rc;\ninterface Show { fn show(&self) -> u64; }\nstruct Local { r: rc::Rc<u64> }\nimpl Show for Local { fn show(&self) -> u64 { return self.r.get().*; } }\nfn take(x: &dyn<Send> Show) -> u64 { return x.show(); }\nfn main() { v := Local { r: rc::Rc::new(7) }; println(take(&v)); }\n",
+    "modules": [
+      "lib/rc.grl"
+    ],
+    "reject": true,
+    "diagnostic": "Send"
+  },
+  {
+    "name": "soundness-borrow-dyn-share-rejected",
+    "note": "S1: borrowing a non-Share value as &dyn<Share> must be rejected.",
+    "source": "interface Show { fn show(&self) -> u64; }\nhandle OnlySend: transferable;\nstruct S { h: OnlySend }\nimpl Show for S { fn show(&self) -> u64 { return 1; } }\nfn take(x: &dyn<Share> Show) -> u64 { return x.show(); }\nfn check(s: &S) -> u64 { return take(s); }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "Share"
+  },
+  {
+    "name": "soundness-borrow-owned-dyn-wrong-iface-rejected",
+    "note": "S1: borrowing ^dyn A as &dyn B must be rejected.",
+    "source": "interface A { fn a(&self) -> u64; }\ninterface B { fn b(&self) -> u64; }\nstruct X { n: u64 }\nimpl A for X { fn a(&self) -> u64 { return self.n; } }\nfn use_b(v: &dyn B) -> u64 { return v.b(); }\nfn main() { x: ^dyn A = ^X { n: 5 }; println(use_b(&x)); }\n",
+    "reject": true,
+    "diagnostic": "different interface"
+  },
+  {
+    "name": "soundness-borrow-owned-dyn-upgrade-send-rejected",
+    "note": "S1: borrowing ^dyn Show without Send as &dyn<Send> Show must be rejected.",
+    "source": "interface Show { fn show(&self) -> u64; }\nstruct X { n: u64 }\nimpl Show for X { fn show(&self) -> u64 { return self.n; } }\nfn use_s(v: &dyn<Send> Show) -> u64 { return v.show(); }\nfn main() { x: ^dyn Show = ^X { n: 5 }; println(use_s(&x)); }\n",
+    "reject": true,
+    "diagnostic": "Send"
+  },
+  {
+    "name": "soundness-same-type-borrow-dyn-distinct-ifaces-rejected",
+    "note": "S1: &dyn A must not match &dyn B in same_type.",
+    "source": "interface A { fn a(&self) -> u64; }\ninterface B { fn b(&self) -> u64; }\nfn use_b(v: &dyn B) -> u64 { return v.b(); }\nfn bad(v: &dyn A) -> u64 { return use_b(v); }\nfn main() {}\n",
+    "reject": true
+  },
+  {
+    "name": "soundness-generic-writeback-dangling-ref-rejected",
+    "note": "S2: generic put<T>(&mut T, T) storing a shorter-lived &u64 must transfer its loan.",
+    "source": "fn put<T>(dst: &mut T, src: T) { dst.* = src; }\nfn main() {\n    outer_val: u64 = 1;\n    mut r := &outer_val;\n    {\n        local: u64 = 42;\n        put(&mut r, &local);\n    }\n    println(r.*);\n}\n",
+    "reject": true,
+    "diagnostic": "storage ends while borrowed"
+  },
+  {
+    "name": "soundness-generic-writeback-closure-dangling-rejected",
+    "note": "S2: generic put<T>(&mut T, T) storing a borrowing ^Fn() must transfer its hidden loan.",
+    "source": "fn put<T>(dst: &mut T, src: T) { dst.* = src; }\nfn main() {\n    k: u64 = 1;\n    mut f: ^Fn() -> u64 = ^|| k;\n    {\n        local: u64 = 99;\n        g: ^Fn() -> u64 = ^|| local;\n        put(&mut f, g);\n    }\n    println(f());\n}\n",
+    "reject": true,
+    "diagnostic": "storage ends while borrowed"
+  },
+  {
+    "name": "soundness-generic-swap-dangling-ref-rejected",
+    "note": "S2: mem::swap(&mut outer, &mut inner) on &u64 must transfer loans so inner local cannot drop early.",
+    "source": "use mem;\nfn main() {\n    a: u64 = 1;\n    mut outer := &a;\n    {\n        b: u64 = 2;\n        mut inner := &b;\n        mem::swap(&mut outer, &mut inner);\n    }\n    println(outer.*);\n}\n",
+    "reject": true,
+    "diagnostic": "storage ends while borrowed"
+  },
+  {
+    "name": "soundness-fixed-array-dangling-ref-escape-rejected",
+    "note": "S3: [1]&u64 must carry borrow loans in borrow_walk/caps_walk.",
+    "source": "struct RefBox<a> { r: &a u64 }\nfn main() {\n    a: u64 = 1;\n    mut arr := [RefBox { r: &a }];\n    {\n        local: u64 = 99;\n        arr = [RefBox { r: &local }];\n    }\n    println(arr[0].r.*);\n}\n",
+    "reject": true,
+    "diagnostic": "storage ends while borrowed"
+  },
+  {
+    "name": "soundness-fixed-array-hidden-closure-escape-rejected",
+    "note": "S3: [1]^Fn() must be detected by hide_walk and owned_walk.",
+    "source": "struct CbBox { f: ^Fn() -> u64 }\nfn need_owned<T: Owned>(x: T) {}\nfn main() {\n    local: u64 = 7;\n    arr := [CbBox { f: ^|| local }];\n    need_owned(arr);\n}\n",
+    "reject": true,
+    "diagnostic": "Owned"
+  },
+  {
+    "name": "soundness-fixed-array-length-mismatch-rejected",
+    "note": "S3: same_type must distinguish [4]u64 from [8]u64.",
+    "source": "fn take8(a: [8]u64) -> u64 { return a[0]; }\nfn main() {\n    a: [4]u64 = [1, 2, 3, 4];\n    println(take8(a));\n}\n",
+    "reject": true
+  },
+  {
+    "name": "soundness-fixed-array-struct-lifetime-subst-rejected",
+    "note": "S3: substitute must rewrite lifetime parameters inside [N]&a T struct fields.",
+    "source": "struct RefBox<a> { r: &a u64 }\nstruct ArrRef<a> { items: [1]RefBox<a> }\nfn make<a>(x: &a u64) -> ArrRef<a> { return ArrRef { items: [RefBox { r: x }] }; }\nfn main() {\n    a: u64 = 1;\n    mut hold := make(&a);\n    {\n        local: u64 = 77;\n        hold = make(&local);\n    }\n    println(hold.items[0].r.*);\n}\n",
+    "reject": true,
+    "diagnostic": "storage ends while borrowed"
+  },
+  {
+    "name": "soundness-rwlock-write-with-region-tie-rejected",
+    "note": "S4: closure cannot equate fresh lock-guard &mut T lifetime with outer context &mut (&mut T) slot.",
+    "source": "use sync;\nfn main() {\n    rw := sync::RwLock::new(42);\n    mut dummy: u64 = 0;\n    mut slot: &mut u64 = &mut dummy;\n    rw.write_with(&mut slot, |p: &a mut u64, dst: &mut (&a mut u64)| {\n        dst.* = p;\n    });\n    println(slot.*);\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "type mismatch"
+  },
+  {
+    "name": "soundness-mutex-lock-env-region-tie-rejected",
+    "note": "S4: closure cannot equate fresh lock-guard &mut T lifetime with a captured environment region.",
+    "source": "use sync;\nfn leak<a>(m: &Mutex<u64>, slot: &mut (&a mut u64)) {\n    m.lock(|p: &a mut u64| {\n        slot.* = p;\n    });\n}\nfn main() {}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "captured writeback violates invariant lifetime"
+  },
+  {
+    "name": "soundness-destructure-closure-loan-escape-rejected",
+    "note": "S5: destructuring a struct field holding a borrowing closure must transfer hidden loans.",
+    "source": "struct BoxCb { f: ^Fn() -> u64 }\nfn main() {\n    mut x: u64 = 10;\n    b := BoxCb { f: ^|| x };\n    { f } := b;\n    x = 20;\n    println(f());\n}\n",
+    "reject": true
+  },
+  {
+    "name": "soundness-destructure-omit-linear-rejected",
+    "note": "S5: omitting a linear field during record destructuring must be rejected.",
+    "source": "struct Tok: linear { id: u64 }\nstruct Pair { a: u64, t: Tok }\nfn main() {\n    p := Pair { a: 5, t: Tok { id: 1 } };\n    { a } := p;\n    println(a);\n}\n",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "soundness-destructure-omit-drop-runs",
+    "note": "S5: omitting a Drop-implementing field during record destructuring must drop it (not leak).",
+    "source": "struct Loud { v: u64 }\nimpl Drop for Loud { fn drop(&mut self) { println(\"dropped {}\", self.v); } }\nstruct Wrap { a: u64, loud: Loud }\nfn main() {\n    w := Wrap { a: 7, loud: Loud { v: 99 } };\n    { a } := w;\n    println(a);\n}\n",
+    "modules": [],
+    "stdout": "dropped 99\n7\n"
+  },
+  {
+    "name": "soundness-destructure-c-struct-fields",
+    "note": "S5: destructuring a @c struct must read fields via cfield_load at C byte offsets.",
+    "source": "@c struct CRec { a: u8, b: u32, c: u64 }\nfn main() {\n    r := CRec { a: 3u8, b: 40000u32, c: 9000000000 };\n    { a, b, c } := r;\n    println(\"{} {} {}\", a.u64(), b.u64(), c);\n}\n",
+    "stdout": "3 40000 9000000000\n"
+  },
+  {
+    "name": "soundness-coerce-mut-ref-str-to-mut-bytes-rejected",
+    "note": "S6: &mut (&str) must not coerce to &mut [u8].",
+    "source": "fn mutate(b: &mut [u8]) { b[0] = 65u8; }\nfn main() {\n    mut s: &str = \"hello\";\n    mutate(&mut s);\n}\n",
+    "reject": true
+  },
+  {
+    "name": "soundness-coerce-mut-ref-shared-view-to-mut-bytes-rejected",
+    "note": "S6: &mut (&[u8]) must not coerce to &mut [u8].",
+    "source": "fn mutate(b: &mut [u8]) { b[0] = 65u8; }\nfn main() {\n    buf := \"hello\".bytes();\n    mut v: &[u8] = buf;\n    mutate(&mut v);\n}\n",
+    "reject": true
+  },
+  {
+    "name": "soundness-packed-array-elem-ref-rejected",
+    "note": "S8: taking &p.arr[0] on a @packed struct array field must be rejected.",
+    "source": "@packed struct P { pad: u8, arr: [2]u64 }\nfn main() {\n    p := P { pad: 1u8, arr: [10, 20] };\n    r := &p.arr[0];\n    println(*r);\n}\n",
+    "reject": true,
+    "diagnostic": "packed"
+  },
+  {
+    "name": "soundness-packed-array-mut-ref-rejected",
+    "note": "S8: taking &mut p.arr[0] on a @packed struct array field must be rejected.",
+    "source": "@packed struct P { pad: u8, arr: [2]u64 }\nfn main() {\n    mut p := P { pad: 1u8, arr: [10, 20] };\n    r := &mut p.arr[0];\n    *r = 99;\n}\n",
+    "reject": true,
+    "diagnostic": "packed"
+  },
+  {
+    "name": "soundness-packed-array-subslice-rejected",
+    "note": "S8: taking p.arr[0..2] on a @packed struct array field must be rejected.",
+    "source": "@packed struct P { pad: u8, arr: [2]u64 }\nfn main() {\n    p := P { pad: 1u8, arr: [10, 20] };\n    s := p.arr[0..2];\n    println(s.len());\n}\n",
+    "reject": true,
+    "diagnostic": "packed"
+  },
+  {
+    "name": "soundness-packed-array-coerce-slice-rejected",
+    "note": "S8: coercing &p.arr to &[u64] on a @packed struct array field must be rejected.",
+    "source": "@packed struct P { pad: u8, arr: [2]u64 }\nfn sum(s: &[u64]) -> u64 { return s[0] + s[1]; }\nfn main() {\n    p := P { pad: 1u8, arr: [10, 20] };\n    println(sum(&p.arr));\n}\n",
+    "reject": true,
+    "diagnostic": "packed"
+  },
+  {
+    "name": "soundness-packed-array-scalar-read-write-ok",
+    "note": "S8: by-value scalar read/write of @packed array elements remains allowed.",
+    "source": "@packed struct P { pad: u8, arr: [2]u64 }\nfn main() {\n    p := P { pad: 1u8, arr: [10, 55] };\n    println(\"{} {}\", p.arr[0], p.arr[1]);\n}\n",
+    "stdout": "10 55\n"
+  },
+  {
+    "name": "soundness-linear-vec-clear-rejected",
+    "note": "S10: Vec::clear on a vector of linear values must be rejected.",
+    "source": "struct Tok: linear { id: u64 }\nfn main() {\n    mut v := Tok[];\n    v.push(Tok { id: 1 });\n    v.clear();\n    for t in v { { id } := t; _ = id; }\n}\n",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "soundness-linear-vec-truncate-rejected",
+    "note": "S10: Vec::truncate on a vector of linear values must be rejected.",
+    "source": "struct Tok: linear { id: u64 }\nfn main() {\n    mut v := Tok[];\n    v.push(Tok { id: 1 });\n    v.truncate(0);\n    for t in v { { id } := t; _ = id; }\n}\n",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "soundness-linear-field-overwrite-rejected",
+    "note": "S10: overwriting a live linear struct field must be rejected.",
+    "source": "struct Tok: linear { id: u64 }\nstruct Holder { t: Tok }\nfn main() {\n    mut h := Holder { t: Tok { id: 1 } };\n    h.t = Tok { id: 2 };\n    { t } := h;\n    { id } := t;\n    println(id);\n}\n",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "soundness-linear-deref-overwrite-rejected",
+    "note": "S10: overwriting a live linear value through &mut must be rejected.",
+    "source": "struct Tok: linear { id: u64 }\nfn overwrite(r: &mut Tok, n: Tok) { r.* = n; }\nfn main() {\n    mut a := Tok { id: 1 };\n    overwrite(&mut a, Tok { id: 2 });\n    { id } := a;\n    println(id);\n}\n",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "soundness-linear-array-overwrite-rejected",
+    "note": "S10: overwriting an element in a fixed array of linear values must be rejected.",
+    "source": "struct Tok: linear { id: u64 }\nfn main() {\n    mut a: [1]Tok = [Tok { id: 1 }];\n    a[0] = Tok { id: 2 };\n    _ = a;\n}\n",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "soundness-linear-closure-erase-rejected",
+    "note": "S10: erasing a closure capturing a linear value into FnOnce must be rejected.",
+    "source": "struct Tok: linear { id: u64 }\nfn take(f: ^FnOnce() -> u64) {}\nfn main() {\n    t := Tok { id: 1 };\n    take(^[move t] || { { id } := t; id });\n}\n",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "soundness-arc-non-share-send-rejected",
+    "note": "S19: Arc<T> requires T: Send + Share even for Send.",
+    "source": "use rc;\nhandle OnlySend: transferable;\nfn need_send<T: Send>(x: T) {}\nfn check(a: rc::Arc<OnlySend>) { need_send(a); }\nfn main() {}\n",
+    "modules": [
+      "lib/rc.grl"
+    ],
+    "reject": true,
+    "diagnostic": "Send"
+  },
+  {
+    "name": "soundness-rwlock-non-share-share-rejected",
+    "note": "S19: RwLock<T> requires T: Send + Share for Share.",
+    "source": "use sync;\nhandle OnlySend: transferable;\nfn need_share<T: Share>(x: &T) {}\nfn check(r: &sync::RwLock<OnlySend>) { need_share(r); }\nfn main() {}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "Share"
+  },
+  {
+    "name": "soundness-once-non-share-share-rejected",
+    "note": "S19: Once<T> requires T: Send + Share for Share.",
+    "source": "use sync;\nhandle OnlySend: transferable;\nfn need_share<T: Share>(x: &T) {}\nfn check(o: &sync::Once<OnlySend>) { need_share(o); }\nfn main() {}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "Share"
+  },
+  {
+    "name": "soundness-channel-non-send-share-rejected",
+    "note": "S19: Channel<T> requires T: Send for Share (Rc<u64> is !Send).",
+    "source": "use chan;\nuse rc;\nfn need_share<T: Share>(x: &T) {}\nfn check(ch: &chan::Channel<rc::Rc<u64>>) { need_share(ch); }\nfn main() {}\n",
+    "modules": [
+      "lib/chan.grl",
+      "lib/rc.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "Share"
+  },
+  {
+    "name": "soundness-channel-send-non-share-ok",
+    "note": "S19: Channel<T> with T: Send + !Share IS Send + Share (transfers T, never shares &T).",
+    "source": "use chan;\nhandle OnlySend: transferable;\nfn need_share<T: Share>(x: &T) {}\nfn check(ch: &chan::Channel<OnlySend>) { need_share(ch); }\nfn main() { println(\"ok\"); }\n",
+    "modules": [
+      "lib/chan.grl",
+      "lib/time.grl"
+    ],
+    "stdout": "ok\n"
   }
 ]

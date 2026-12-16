@@ -53,9 +53,13 @@ pub struct State {
     pub has_ext: u64,
     // `(place_id << 32) | parent_id` for places created by `field` (parent != 0), sorted by id.
     pub field_links: u64[],
+    // Packed 1-bit `filled` flags (64 places per u64), in sync with `places[i].filled`.
+    pub filled_words: u64[],
+    // Packed 1-bit `Loan.mode` flags (64 loans per u64, 1 = exclusive, 0 = shared).
+    pub loan_modes: u64[],
     // When `compact != 0`, `snapshot` returns a compact snapshot (`is_snap == 1`) holding only
-    // `status_words`, `ext_words`, `field_links`, `live_list`, and place/loan counts instead of
-    // deep-copying every `Place` and `Loan`.
+    // `status_words`, `ext_words`, `field_links`, `filled_words`, `loan_modes`, `live_list`,
+    // and place/loan counts instead of deep-copying every `Place` and `Loan`.
     pub compact: u64,
     pub is_snap: u64,
     pub snap_places: u64,
@@ -98,6 +102,26 @@ fn set_ext(s: &mut State, idx: u64) {
         s.ext_words.push(0);
     }
     s.ext_words[w] = s.ext_words[w] | (1 << (idx & 63));
+    return;
+}
+fn get_bit_word(words: &u64[], idx: u64) -> u64 {
+    w := idx >> 6;
+    if w >= words.len() {
+        return 0;
+    }
+    return (words[w] >> (idx & 63)) & 1;
+}
+fn set_bit_word(words: &mut u64[], idx: u64, val: u64) {
+    w := idx >> 6;
+    while words.len() <= w {
+        words.push(0);
+    }
+    sh := idx & 63;
+    cur := (words[w] >> sh) & 1;
+    want := (val != 0).u64();
+    if cur != want {
+        words[w] = words[w] ^ (1 << sh);
+    }
     return;
 }
 fn field_lower_bound(links: &u64[], min_id: u64) -> u64 {
@@ -157,6 +181,8 @@ pub fn new() -> State {
         ext_words: u64[],
         has_ext: 0,
         field_links: u64[],
+        filled_words: u64[],
+        loan_modes: u64[],
         compact: 0,
         is_snap: 0,
         snap_places: 0,
@@ -175,6 +201,8 @@ pub fn new_compact() -> State {
         ext_words: u64[],
         has_ext: 0,
         field_links: u64[],
+        filled_words: u64[],
+        loan_modes: u64[],
         compact: 1,
         is_snap: 0,
         snap_places: 0,
@@ -185,6 +213,7 @@ pub fn root(s: &mut State, copy: u64, initialized: u64) -> u64 {
     s.places.push(Place { parent: 0, status: initialized, copy: copy, filled: initialized, child: 0, next: 0, external: 0 });
     made := s.places.len();
     set_status_word(&mut s.status_words, made - 1, initialized);
+    set_bit_word(&mut s.filled_words, made - 1, initialized);
     return made;
 }
 // Borrowed storage outside the current function (an abstract origin behind a lifetime or guard
@@ -193,6 +222,7 @@ pub fn external_root(s: &mut State, copy: u64) -> u64 {
     s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 1, child: 0, next: 0, external: 1 });
     made := s.places.len();
     set_status_word(&mut s.status_words, made - 1, 1);
+    set_bit_word(&mut s.filled_words, made - 1, 1);
     set_ext(&mut s, made - 1);
     return made;
 }
@@ -203,6 +233,7 @@ pub fn unfilled_slot(s: &mut State, copy: u64) -> u64 {
     s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 0, child: 0, next: 0, external: 0 });
     made := s.places.len();
     set_status_word(&mut s.status_words, made - 1, 1);
+    set_bit_word(&mut s.filled_words, made - 1, 0);
     return made;
 }
 pub fn field(s: &mut State, parent: u64, copy: u64) -> u64 {
@@ -218,6 +249,7 @@ pub fn field(s: &mut State, parent: u64, copy: u64) -> u64 {
     made := s.places.len();
     s.places[parent - 1].child = made;
     set_status_word(&mut s.status_words, made - 1, status);
+    set_bit_word(&mut s.filled_words, made - 1, filled);
     if ext != 0 {
         set_ext(&mut s, made - 1);
     }
@@ -406,6 +438,7 @@ fn fill_tree(s: &mut State, id: u64) {
         return;
     }
     s.places[id - 1].filled = 1;
+    set_bit_word(&mut s.filled_words, id - 1, 1);
     mut k := s.places[id - 1].child;
     while k != 0 {
         fill_tree(&mut s, k);
@@ -512,6 +545,7 @@ pub fn borrow_place(s: &mut State, id: u64, mode: u64) -> u64 {
         return 0;
     }
     s.loans.push(Loan { source: id, parent: 0, mode: mode, live: 1, group: 0 });
+    set_bit_word(&mut s.loan_modes, s.loans.len() - 1, mode);
     live_made(&mut s);
     return s.loans.len();
 }
@@ -678,6 +712,7 @@ pub fn reborrow(s: &mut State, parent: u64, mode: u64) -> u64 {
         }
     }
     s.loans.push(Loan { source: source, parent: authority, mode: mode, live: 1, group: s.group_now });
+    set_bit_word(&mut s.loan_modes, s.loans.len() - 1, mode);
     live_made(&mut s);
     return s.loans.len();
 }
@@ -752,6 +787,7 @@ pub fn share(s: &mut State, id: u64) -> u64 {
     }
     mut l := &mut s.loans[id - 1];
     l.mode = 0;
+    set_bit_word(&mut s.loan_modes, id - 1, 0);
     return 0;
 }
 // Full deep copy of a live state, used when the caller will run live ownership checks on the copy.
@@ -777,6 +813,8 @@ pub fn clone(s: &State) -> State {
         ext_words: s.ext_words.copy(),
         has_ext: s.has_ext,
         field_links: s.field_links.copy(),
+        filled_words: s.filled_words.copy(),
+        loan_modes: s.loan_modes.copy(),
         compact: s.compact,
         is_snap: 0,
         snap_places: 0,
@@ -796,6 +834,8 @@ pub fn snapshot(s: &State) -> State {
             ext_words: s.ext_words.copy(),
             has_ext: s.has_ext,
             field_links: s.field_links.copy(),
+            filled_words: s.filled_words.copy(),
+            loan_modes: s.loan_modes.copy(),
             compact: 1,
             is_snap: 1,
             snap_places: state_place_count(&s),
@@ -879,6 +919,10 @@ pub fn join(s: &mut State, other: &State) -> u64 {
             a.status = 3;
             set_status_word(&mut s.status_words, i, 3);
         }
+        if (s.places[i].filled != 0) && (other.places[i].filled == 0) {
+            s.places[i].filled = 0;
+            set_bit_word(&mut s.filled_words, i, 0);
+        }
     }
     a_live := copy_live_list(&s);
     b_live := copy_live_list(&other);
@@ -943,6 +987,44 @@ pub fn restore(s: &mut State, saved: &State) {
         }
         i += 1;
     }
+    // Restore `filled` flags across branches so filling in one arm does not leak into another.
+    mut fi: u64 = 0;
+    while fi < common {
+        fl := get_bit_word(&saved.filled_words, fi);
+        if s.places[fi].filled != fl {
+            s.places[fi].filled = fl;
+            set_bit_word(&mut s.filled_words, fi, fl);
+        }
+        fi += 1;
+    }
+    while fi < n_s {
+        mut fl: u64 = 0;
+        ext := s.places[fi].external;
+        parent := s.places[fi].parent;
+        if ext != 0 {
+            fl = 1;
+        } else if parent != 0 {
+            fl = s.places[parent - 1].filled;
+        }
+        if s.places[fi].filled != fl {
+            s.places[fi].filled = fl;
+            set_bit_word(&mut s.filled_words, fi, fl);
+        }
+        fi += 1;
+    }
+    // Restore `Loan.mode` so `share()` demotion in one branch does not leak into another.
+    mut common_loans := s.loans.len();
+    n_saved_loans := state_loan_count(&saved);
+    if n_saved_loans < common_loans {
+        common_loans = n_saved_loans;
+    }
+    for li in common_loans {
+        m := get_bit_word(&saved.loan_modes, li);
+        if s.loans[li].mode != m {
+            s.loans[li].mode = m;
+            set_bit_word(&mut s.loan_modes, li, m);
+        }
+    }
     // Restore live loans in O(live loans) while keeping `s.live_list` sorted and current.
     if s.live_ok != 0 {
         for k in s.live_list.len() {
@@ -1004,6 +1086,32 @@ fn inherited_status_snap(s: &State, saved: &State, n_saved: u64, id: u64) -> u64
     }
     return 2;
 }
+fn inherited_filled_live(s: &State, saved: &State, n_saved: u64, id: u64) -> u64 {
+    mut p := id;
+    while p != 0 {
+        if p <= n_saved {
+            return get_bit_word(&saved.filled_words, p - 1);
+        }
+        if s.places[p - 1].external != 0 {
+            return 1;
+        }
+        p = parent_of(&s, p);
+    }
+    return 0;
+}
+fn inherited_filled_snap(s: &State, saved: &State, n_saved: u64, id: u64) -> u64 {
+    mut p := id;
+    while p != 0 {
+        if p <= n_saved {
+            return get_bit_word(&saved.filled_words, p - 1);
+        }
+        if get_ext(&s, p - 1) {
+            return 1;
+        }
+        p = lookup_field_parent(&s.field_links, p);
+    }
+    return 0;
+}
 pub fn merge(s: &mut State, saved: &State) {
     // Defensive: merging a compact snapshot into an empty default-initialized State.
     if (s.is_snap == 0) && (s.places.len() == 0) && (s.loans.len() == 0) && (saved.is_snap != 0) {
@@ -1028,12 +1136,16 @@ pub fn merge(s: &mut State, saved: &State) {
                     fi += 1;
                 }
                 mut st: u64 = 2;
+                mut fl: u64 = 0;
                 if ext {
                     st = 1;
+                    fl = 1;
                 } else if parent != 0 {
                     st = get_status_word(&s.status_words, parent - 1);
+                    fl = get_bit_word(&s.filled_words, parent - 1);
                 }
                 set_status_word(&mut s.status_words, i, st);
+                set_bit_word(&mut s.filled_words, i, fl);
                 i += 1;
             }
             s.snap_places = n_saved;
@@ -1101,9 +1213,38 @@ pub fn merge(s: &mut State, saved: &State) {
             }
             i += 1;
         }
+        // Intersect `filled` bits: a place is definitely filled only if filled on both paths.
+        mut fi: u64 = 0;
+        while fi < common {
+            if (get_bit_word(&s.filled_words, fi) != 0) && (get_bit_word(&saved.filled_words, fi) == 0) {
+                set_bit_word(&mut s.filled_words, fi, 0);
+            }
+            fi += 1;
+        }
+        while fi < s.snap_places {
+            if (get_bit_word(&s.filled_words, fi) != 0) && (inherited_filled_snap(&s, &saved, n_saved, fi + 1) == 0) {
+                set_bit_word(&mut s.filled_words, fi, 0);
+            }
+            fi += 1;
+        }
         saved_loans := state_loan_count(&saved);
+        old_snap_loans := s.snap_loans;
         if s.snap_loans < saved_loans {
+            mut li := old_snap_loans;
+            while li < saved_loans {
+                set_bit_word(&mut s.loan_modes, li, get_bit_word(&saved.loan_modes, li));
+                li += 1;
+            }
             s.snap_loans = saved_loans;
+        }
+        mut common_loans := old_snap_loans;
+        if saved_loans < common_loans {
+            common_loans = saved_loans;
+        }
+        for li in common_loans {
+            if get_bit_word(&saved.loan_modes, li) != 0 {
+                set_bit_word(&mut s.loan_modes, li, 1);
+            }
         }
         b_live := copy_live_list(&saved);
         merged_live := merge_sorted_live(&s.live_list, &b_live, 0);
@@ -1120,23 +1261,29 @@ pub fn merge(s: &mut State, saved: &State) {
             copy := p.copy;
             ext := p.external;
             mut state: u64 = 2;
+            mut fl: u64 = 0;
             if ext != 0 {
                 state = 1;
+                fl = 1;
             } else if parent != 0 {
                 state = status(&s, parent);
+                fl = s.places[parent - 1].filled;
             }
-            filled := p.filled;
+            if p.filled == 0 {
+                fl = 0;
+            }
             mut sibling := 0;
             if parent != 0 {
                 sibling = s.places[parent - 1].child;
             }
-            s.places.push(Place { parent: parent, status: state, copy: copy, filled: filled, child: 0, next: sibling, external: ext });
+            s.places.push(Place { parent: parent, status: state, copy: copy, filled: fl, child: 0, next: sibling, external: ext });
             made := s.places.len();
             if parent != 0 {
                 s.places[parent - 1].child = made;
                 s.field_links.push((made << 32) | parent);
             }
             set_status_word(&mut s.status_words, made - 1, state);
+            set_bit_word(&mut s.filled_words, made - 1, fl);
             if ext != 0 {
                 set_ext(&mut s, made - 1);
             }
@@ -1205,12 +1352,42 @@ pub fn merge(s: &mut State, saved: &State) {
         }
         i += 1;
     }
+    // Intersect `filled` bits across branches.
+    mut fi: u64 = 0;
+    while fi < common {
+        if (s.places[fi].filled != 0) && (get_bit_word(&saved.filled_words, fi) == 0) {
+            s.places[fi].filled = 0;
+            set_bit_word(&mut s.filled_words, fi, 0);
+        }
+        fi += 1;
+    }
+    while fi < n_s {
+        if (s.places[fi].filled != 0) && (inherited_filled_live(&s, &saved, n_saved, fi + 1) == 0) {
+            s.places[fi].filled = 0;
+            set_bit_word(&mut s.filled_words, fi, 0);
+        }
+        fi += 1;
+    }
+    old_loans := s.loans.len();
     if saved.is_snap == 0 {
         mut j := s.loans.len();
         while j < saved.loans.len() {
             mut l := &saved.loans[j];
             s.loans.push(Loan { source: l.source, parent: l.parent, mode: l.mode, live: 0, group: l.group });
+            set_bit_word(&mut s.loan_modes, s.loans.len() - 1, l.mode);
             j = j + 1;
+        }
+    }
+    // Union `Loan.mode` (exclusive wins): a loan exclusive on either path stays exclusive.
+    mut common_loans := old_loans;
+    saved_loan_n := state_loan_count(&saved);
+    if saved_loan_n < common_loans {
+        common_loans = saved_loan_n;
+    }
+    for li in common_loans {
+        if (s.loans[li].mode == 0) && (get_bit_word(&saved.loan_modes, li) != 0) {
+            s.loans[li].mode = 1;
+            set_bit_word(&mut s.loan_modes, li, 1);
         }
     }
     a_live := copy_live_list(&s);
@@ -1516,6 +1693,7 @@ pub fn reborrow_place(s: &mut State, parent: u64, target: u64, mode: u64) -> u64
         authority = gp;
     }
     s.loans.push(Loan { source: target, parent: authority, mode: mode, live: 1, group: s.group_now });
+    set_bit_word(&mut s.loan_modes, s.loans.len() - 1, mode);
     live_made(&mut s);
     return s.loans.len();
 }

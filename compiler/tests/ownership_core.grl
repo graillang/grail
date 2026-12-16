@@ -78,5 +78,44 @@ pub fn run() -> u64 {
     n := ownership::root(&mut s, 1, 1);
     assert(ownership::take(&mut s, n) == 0);
     assert(ownership::take(&mut s, n) == 0);
+
+    // S7: unfilled_slot `filled` must not leak across restore/merge (compact + full).
+    mut sc := ownership::new_compact();
+    u := ownership::unfilled_slot(&mut sc, 0);
+    assert(ownership::read(&sc, u) == 8);
+    snap_before := ownership::snapshot(&sc);
+    ownership::filled(&mut sc, u);
+    assert(ownership::read(&sc, u) == 0);
+    snap_filled := ownership::snapshot(&sc);
+    // Restore to before-branch: must be unfilled again.
+    ownership::restore(&mut sc, &snap_before);
+    assert(ownership::read(&sc, u) == 8);
+    // Merge filled arm with unfilled arm: intersection must stay unfilled.
+    ownership::merge(&mut sc, &snap_filled);
+    assert(ownership::read(&sc, u) == 8);
+    // Merge filled arm with filled arm: intersection is filled.
+    ownership::restore(&mut sc, &snap_filled);
+    ownership::merge(&mut sc, &snap_filled);
+    assert(ownership::read(&sc, u) == 0);
+
+    // S7: Loan.mode demoted via share() in one branch must not leak across restore/merge.
+    mut sm := ownership::new_compact();
+    p := ownership::root(&mut sm, 1, 1);
+    ex := ownership::borrow_place(&mut sm, p, 1);
+    assert(ex != 0);
+    assert(ownership::read(&sm, p) == 3);
+    snap_ex := ownership::snapshot(&sm);
+    assert(ownership::share(&mut sm, ex) == 0);
+    assert(ownership::read(&sm, p) == 0);
+    snap_sh := ownership::snapshot(&sm);
+    // Restore to before share(): loan must be exclusive again.
+    ownership::restore(&mut sm, &snap_ex);
+    assert(ownership::read(&sm, p) == 3);
+    // Merge exclusive arm into shared arm: exclusive wins.
+    ownership::restore(&mut sm, &snap_sh);
+    assert(ownership::read(&sm, p) == 0);
+    ownership::merge(&mut sm, &snap_ex);
+    assert(ownership::read(&sm, p) == 3);
+
     return 1;
 }

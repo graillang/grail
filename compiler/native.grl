@@ -7713,7 +7713,7 @@ fn caps_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> u64[] {
     mut rs := type_regions(&mut c, ty);
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
-    if (k == 6) || (k == 27) || (k == 7) || (k == 10) || (k == 13) || (k == 14) || (k == 16) || (k == 29) || (k == 38) {
+    if (k == 6) || (k == 27) || (k == 7) || (k == 10) || (k == 13) || (k == 14) || (k == 16) || (k == 29) || (k == 32) || (k == 38) {
         inner := caps_walk(&mut c, arg, &mut trail);
         for i in inner.len() {
             mut r := inner[i];
@@ -8080,12 +8080,15 @@ fn call_writebacks(
         mode := ty_mode(&mut c, formal);
         if k == 7 && mode != 0 {
             inner := ty_arg(&mut c, formal);
-            if contains_borrow(&mut c, inner, 0) {
+            actual := actuals[i];
+            storage := ty_arg(&mut c, actual);
+            inner_hides := may_hide_borrow(&mut c, inner) || may_hide_borrow(&mut c, storage);
+            inner_borrows := contains_borrow(&mut c, inner, 0) || contains_borrow(&mut c, storage, 0);
+            if inner_borrows || inner_hides {
                 mut rs := type_caps(&mut c, inner, 0);
+                unnamed := rs.len() == 0;
                 slot := args[i];
                 destination := target_of(&mut c, slot);
-                actual := actuals[i];
-                storage := ty_arg(&mut c, actual);
                 frame_storage(&mut c, slot, destination);
                 seed_storage(&mut c, destination, storage);
                 for j in args.len() {
@@ -8096,18 +8099,36 @@ fn call_writebacks(
                     if kind == 7 {
                         caps = type_regions(&mut c, ty);
                     }
-                    if intersects(&rs, &caps) {
+                    act_j := actuals[j];
+                    arg_hides := may_hide_borrow(&mut c, ty) || may_hide_borrow(&mut c, act_j);
+                    arg_borrows := contains_borrow(&mut c, ty, 0) || contains_borrow(&mut c, act_j, 0) || arg_hides;
+                    // For a `&U`/`&mut U` parameter (`kind == 7`), the outer reference itself can
+                    // only be written into `destination` if `destination` actually holds borrows
+                    // (`inner_borrows`), not when `destination` is merely a hidden-borrow closure/dyn
+                    // (otherwise `swap(&mut f1, &mut f2)` would treat `&mut f1` as stored inside `f2`).
+                    direct_unnamed := (j != i) && unnamed
+                        && ((inner_borrows && arg_borrows) || ((kind != 7) && inner_hides && arg_hides));
+                    direct_hidden := (j != i) && (kind != 7) && inner_hides && arg_hides;
+                    if intersects(&rs, &caps) || direct_unnamed || direct_hidden {
                         source := place_of(&mut c, argument);
                         writeback_source(&mut c, destination, storage, source);
                     }
                     if kind == 7 {
-                        inner := ty_arg(&mut c, ty);
-                        data := type_caps(&mut c, inner, 0);
-                        if intersects(&rs, &data) {
+                        j_inner := ty_arg(&mut c, ty);
+                        data := type_caps(&mut c, j_inner, 0);
+                        act_inner := ty_arg(&mut c, act_j);
+                        j_inner_has_ref := contains_borrow(&mut c, j_inner, 0) || contains_borrow(&mut c, act_inner, 0);
+                        j_inner_hides := may_hide_borrow(&mut c, j_inner) || may_hide_borrow(&mut c, act_inner);
+                        bs := base_type(&mut c, storage);
+                        bi := base_type(&mut c, act_inner);
+                        distinct_closures := (ty_kind(&mut c, bs) == 20) && (ty_kind(&mut c, bi) == 20)
+                            && (same_type(&mut c, bi, bs) == 0);
+                        indirect_unnamed := (j != i) && unnamed && !distinct_closures
+                            && ((inner_borrows && (j_inner_has_ref || j_inner_hides)) || (inner_hides && j_inner_hides));
+                        indirect_hidden := (j != i) && inner_hides && j_inner_hides && !distinct_closures;
+                        if intersects(&rs, &data) || indirect_unnamed || indirect_hidden {
                             mut source := target_of(&mut c, argument);
-                            actual := actuals[j];
-                            inner := ty_arg(&mut c, actual);
-                            seed_storage(&mut c, source, inner);
+                            seed_storage(&mut c, source, act_inner);
                             if (region_of(&mut c, source) == 18446744073709551615)
                                 && (source != destination) {
                                 source = place_of(&mut c, argument);
@@ -10828,7 +10849,7 @@ fn hide_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
     if k == 29 {
         return true;
     }
-    if (k == 10) || (k == 6) || (k == 13) || (k == 14) || (k == 16) || (k == 38) {
+    if (k == 10) || (k == 6) || (k == 13) || (k == 14) || (k == 16) || (k == 32) || (k == 38) {
         return hide_walk(&mut c, arg, &mut trail);
     }
     if k == 8 {
@@ -17950,6 +17971,15 @@ fn closure_conversion(c: &mut C, actual: u64, expected: u64, erasing: bool) -> u
     }
     want := em & CLOSURE_BOUNDS;
     if closure_bounds_hold(&mut c, actual, want) {
+        if erasing && (ty_env(&mut c, expected) == 0) && (ty_env(&mut c, actual) != 0)
+            && ((am & CLOSURE_UNBUILT) == 0) && must_handle(&mut c, ty_env(&mut c, actual)) {
+            mut help := copy_bytes("this closure captures a result or linear value, which an erased callable type would drop unseen");
+            diag_help(&mut c, help);
+            if holds_linear(&mut c, ty_env(&mut c, actual)) {
+                fail(&mut c, "linear value must be consumed");
+            }
+            fail(&mut c, "result must be handled");
+        }
         if erasing && ((em & CLOSURE_AFFINE) == 0) && (ty_env(&mut c, expected) == 0)
             && ((am & CLOSURE_UNBUILT) == 0) && is_thread_affine(&mut c, actual) {
             affine_erasure_fail(&mut c, actual, "Fn<thread_affine>(..)");
@@ -17962,12 +17992,27 @@ fn closure_conversion(c: &mut C, actual: u64, expected: u64, erasing: bool) -> u
 // A closure whose captures are bound to their thread, held as a callable type that does not say
 // `thread_affine` (E6140): the erased type would hide it from the suspension check.
 fn affine_erasure_check(c: &mut C, actual: u64, expected: u64) {
-    want := base_type(&mut c, expected);
+    mut act := base_type(&mut c, actual);
+    mut want := base_type(&mut c, expected);
+    if (ty_kind(&mut c, act) == 38) && (ty_kind(&mut c, want) == 38) {
+        act = base_type(&mut c, ty_arg(&mut c, act));
+        want = base_type(&mut c, ty_arg(&mut c, want));
+    }
+    if (ty_kind(&mut c, want) == 20) && (ty_env(&mut c, want) == 0)
+        && (ty_kind(&mut c, act) == 20) && (ty_env(&mut c, act) != 0)
+        && ((ty_mode(&mut c, act) & CLOSURE_UNBUILT) == 0)
+        && must_handle(&mut c, ty_env(&mut c, act)) {
+        diag_help(&mut c, "this closure captures a result or linear value, which an erased callable type would drop unseen");
+        if holds_linear(&mut c, ty_env(&mut c, act)) {
+            fail(&mut c, "linear value must be consumed");
+        }
+        fail(&mut c, "result must be handled");
+    }
     // A `Send` or `Share` bound refuses the capture by name already (an affine value is neither).
     if (ty_kind(&mut c, want) == 20) && (ty_env(&mut c, want) == 0)
         && ((ty_mode(&mut c, want) & (CLOSURE_AFFINE + CLOSURE_SEND + CLOSURE_SHARE)) == 0)
-        && ((ty_mode(&mut c, actual) & CLOSURE_UNBUILT) == 0) && is_thread_affine(&mut c, actual) {
-        affine_erasure_fail(&mut c, actual, "Fn<thread_affine>(..)");
+        && ((ty_mode(&mut c, act) & CLOSURE_UNBUILT) == 0) && is_thread_affine(&mut c, act) {
+        affine_erasure_fail(&mut c, act, "Fn<thread_affine>(..)");
     }
     return;
 }
@@ -18701,11 +18746,28 @@ fn transfer_capability(
             audited = c.decls[arg].transfer;
         }
         if audited != 0 {
+            dm := c.decls[arg].module.copy();
+            dn := c.decls[arg].name.copy();
+            is_chan := same(dm, "chan") && same(dn, "Channel");
+            is_arc := same(dm, "rc") && same(dn, "Arc");
             args := type_args(&mut c, ty);
             for i in args.len() {
-                if transfer_capability(&mut c, args[i], shared, &mut trail, depth + 1) == 0 {
-                    trail.pop() ?? panic("trail is not empty");
-                    return 0;
+                if is_chan {
+                    if transfer_capability(&mut c, args[i], 0, &mut trail, depth + 1) == 0 {
+                        trail.pop() ?? panic("trail is not empty");
+                        return 0;
+                    }
+                } else if is_arc || (shared != 0) {
+                    if (transfer_capability(&mut c, args[i], 0, &mut trail, depth + 1) == 0)
+                        || (transfer_capability(&mut c, args[i], 1, &mut trail, depth + 1) == 0) {
+                        trail.pop() ?? panic("trail is not empty");
+                        return 0;
+                    }
+                } else {
+                    if transfer_capability(&mut c, args[i], 0, &mut trail, depth + 1) == 0 {
+                        trail.pop() ?? panic("trail is not empty");
+                        return 0;
+                    }
                 }
             }
             trail.pop() ?? panic("trail is not empty");
@@ -19110,7 +19172,7 @@ fn owned_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
     if (k == 30) || (k == 33) {
         return k == 33;
     }
-    if (k == 10) || (k == 6) || (k == 13) || (k == 16) || (k == 29) || (k == 28) || (k == 38) {
+    if (k == 10) || (k == 6) || (k == 13) || (k == 16) || (k == 29) || (k == 28) || (k == 32) || (k == 38) {
         return owned_walk(&mut c, arg, &mut trail);
     }
     if k == 20 {
@@ -20498,7 +20560,7 @@ fn substitute(c: &mut C, ty: u64, map: &u64[]) -> u64 {
     mode := ty_mode(&mut c, ty);
     mut arg := ty_arg(&mut c, ty);
     mut rs := type_regions(&mut c, ty);
-    if (k == 6) || (k == 27) || (k == 28) || (k == 7) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 29) || (k == 35) || (k == 38) {
+    if (k == 6) || (k == 27) || (k == 28) || (k == 7) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 29) || (k == 32) || (k == 35) || (k == 38) {
         arg = substitute(&mut c, arg, &map);
     }
     for i in rs.len() {
@@ -20694,6 +20756,16 @@ fn borrow_dyn(c: &mut C, v: Val, expected: u64) -> Val {
     if find_implementation(&mut c, id, referent) == 0 {
         fail(&mut c, "this type does not implement the interface the dyn type names");
     }
+    dyn_bits := ty_mode(&mut c, dyn_ty);
+    if ((dyn_bits & (CLOSURE_AFFINE + CLOSURE_SEND + CLOSURE_SHARE)) == 0) && is_thread_affine(&mut c, referent) {
+        affine_erasure_fail(&mut c, referent, "&dyn<thread_affine> I");
+    }
+    if (dyn_bits & CLOSURE_SEND) != 0 {
+        require_capability_named(&mut c, referent, 0, "value borrowed as `&dyn<Send>`");
+    }
+    if (dyn_bits & CLOSURE_SHARE) != 0 {
+        require_capability_named(&mut c, referent, 1, "value borrowed as `&dyn<Share>`");
+    }
     fixed := type_args(&mut c, dyn_ty);
     for j in fixed.len() {
         given := project(&mut c, referent, id * 1024 + j);
@@ -20724,6 +20796,33 @@ fn borrow_owned_dyn(c: &mut C, v: Val, expected: u64) -> Val {
     have := ty_mode(&mut c, v.ty);
     if (want != 0) && (have == 0) {
         fail(&mut c, "a shared reference cannot become a `&mut dyn`");
+    }
+    src_dyn := ty_arg(&mut c, v.ty);
+    marker := ty_arg(&mut c, expected);
+    dst_dyn := ty_arg(&mut c, marker);
+    if ty_arg(&mut c, src_dyn) != ty_arg(&mut c, dst_dyn) {
+        fail(&mut c, "this owned interface object implements a different interface than the expected `&dyn`");
+    }
+    src_fixed := type_args(&mut c, src_dyn);
+    dst_fixed := type_args(&mut c, dst_dyn);
+    if src_fixed.len() != dst_fixed.len() {
+        fail(&mut c, "this interface object's associated types do not match the expected `&dyn`");
+    }
+    for j in dst_fixed.len() {
+        if same_type(&mut c, src_fixed[j], dst_fixed[j]) == 0 {
+            fail(&mut c, "this interface object's associated type is not the one the `&dyn` type fixes");
+        }
+    }
+    src_bits := ty_mode(&mut c, src_dyn);
+    dst_bits := ty_mode(&mut c, dst_dyn);
+    if ((src_bits & CLOSURE_AFFINE) != 0) && ((dst_bits & (CLOSURE_AFFINE + CLOSURE_SEND + CLOSURE_SHARE)) == 0) {
+        affine_erasure_fail(&mut c, src_dyn, "&dyn<thread_affine> I");
+    }
+    if ((dst_bits & CLOSURE_SEND) != 0) && ((src_bits & CLOSURE_SEND) == 0) {
+        fail(&mut c, "owned `dyn` without `Send` cannot be borrowed as `&dyn<Send>`");
+    }
+    if ((dst_bits & CLOSURE_SHARE) != 0) && ((src_bits & CLOSURE_SHARE) == 0) {
+        fail(&mut c, "owned `dyn` without `Share` cannot be borrowed as `&dyn<Share>`");
     }
     // The reference points at the owned object's word, which is its cell: that cell is word 0 of the
     // pair (an `&T`-shaped data pointer - the cell's address is the address of cell[0], the value)
@@ -20999,7 +21098,7 @@ fn mentions_self(c: &mut C, ty: u64, top: u64) -> bool {
     if k == 30 {
         return false;
     }
-    if (k == 6) || (k == 27) || (k == 7) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 29) || (k == 38) {
+    if (k == 6) || (k == 27) || (k == 7) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 29) || (k == 32) || (k == 38) {
         inner := ty_arg(&mut c, ty);
         if mentions_self(&mut c, inner, 0) {
             return true;
@@ -21462,14 +21561,42 @@ fn callable_contract(
             return false;
         }
     }
-    if (ak == 8) || (ak == 9) || (ak == 10) || (ak == 18) {
+    if (ak == 8) || (ak == 9) || (ak == 10) || (ak == 11) || (ak == 18) || (ak == 33) || (ak == 36) {
         if aa != ea {
             return false;
         }
     }
-    if ak == 18 {
+    if (ak == 18) || (ak == 32) || (ak == 33) || (ak == 36) || (ak == 39) {
         if ty_mode(&mut c, actual) != ty_mode(&mut c, expected) {
             return false;
+        }
+    }
+    if ak == 20 {
+        // Regions captured in the closure's environment are fixed outer lifetimes: they must never
+        // be unified with a fresh/unnamed input lifetime from `expected`.
+        mut env_caps := type_regions(&mut c, actual);
+        env_ty := ty_env(&mut c, actual);
+        if env_ty != 0 {
+            ec := type_caps(&mut c, env_ty, 0);
+            for ei in ec.len() {
+                add_region(&mut env_caps, ec[ei]);
+            }
+        }
+        for ei in env_caps.len() {
+            er_id := env_caps[ei];
+            if er_id != 0 {
+                mut seen := 0;
+                for j in map.len() / 2 {
+                    if map[j * 2] == er_id {
+                        seen = 1;
+                        break;
+                    }
+                }
+                if seen == 0 {
+                    map.push(er_id);
+                    map.push(er_id);
+                }
+            }
         }
     }
     ar := type_regions(&mut c, actual);
@@ -21479,31 +21606,22 @@ fn callable_contract(
     // letting the value outlive the borrow is still rejected elsewhere.
     if ak != 20 {
         if ((ak == 5) || (ak == 7) || (ak == 27)) && (ar.len() == 1) && (er.len() == 0) {
-            // A closure's reference carries a region while an instantiated generic bound drops it.
+            // An unnamed region in `expected` is a fresh independent lifetime: bind `ar[0]` to a
+            // unique synthetic ID so `actual` cannot tie two fresh inputs together or to its output/env.
+            if !bind_contract_region(&mut map, ar[0], 1000000 + map.len() + depth + 1) {
+                return false;
+            }
         } else if ar.len() != er.len() {
             return false;
         } else {
         for i in ar.len() {
-            from := ar[i];
-            to := er[i];
-            mut seen := 0;
-            for j in map.len() / 2 {
-                if map[j * 2] == from {
-                    if map[j * 2 + 1] != to {
-                        return false;
-                    }
-                    seen = 1;
-                    break;
-                }
-            }
-            if seen == 0 {
-                map.push(from);
-                map.push(to);
+            if !bind_contract_region(&mut map, ar[i], er[i]) {
+                return false;
             }
         }
         }
     }
-    if (ak == 6) || (ak == 27) || (ak == 28) || (ak == 7) || (ak == 12) || (ak == 13) || (ak == 14) || (ak == 16) || (ak == 20) || (ak == 29) || (ak == 38) {
+    if (ak == 6) || (ak == 27) || (ak == 28) || (ak == 7) || (ak == 12) || (ak == 13) || (ak == 14) || (ak == 16) || (ak == 20) || (ak == 29) || (ak == 32) || (ak == 35) || (ak == 38) {
         if !callable_contract(&mut c, aa, ea, &mut map, depth + 1) {
             return false;
         }
@@ -21524,17 +21642,17 @@ fn callable_contract(
                 return false;
             }
         }
-        // A closure's reference parameter is a fresh input lifetime on every call, so the
-        // reference's own life is not part of the contract: only the referent and the mode are.
-        // Two spellings of one closure type must agree whatever region each was parsed with - a
-        // parameter list names one, a generic substitution may drop it (`C` of `Fn((&T), C)` given
-        // `&a K`), and a field or a local's type carries one of its own - so the region is not
-        // compared here. The referent is: `(&[u64])` and `(&[f64])` are different signatures.
+        // A closure's reference parameter may carry a fresh input lifetime when `expected` names
+        // none, provided `actual` does not equate that fresh lifetime with another input, return,
+        // or captured environment lifetime.
         if ak == 20 {
             lk := ty_kind(&mut c, left);
             if ((lk == 5) || (lk == 7) || (lk == 27)) && (ty_kind(&mut c, right) == lk)
                 && (ty_mode(&mut c, left) == ty_mode(&mut c, right)) {
-                if param_referent_fits(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1) {
+                if !check_param_ref_region(&mut c, left, right, &mut map, 1000000 + (i + 1) * 4096 + map.len() + 1) {
+                    return false;
+                }
+                if (lk == 5) || param_referent_fits(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1, 1000000 + (i + 1) * 4096 + 2048) {
                     continue;
                 }
                 return false;
@@ -21547,6 +21665,9 @@ fn callable_contract(
             if ((lk == 5) || (lk == 7) || (lk == 27)) && (ty_kind(&mut c, right) == lk)
                 && (type_regions(&mut c, right).len() == 0) && (type_regions(&mut c, left).len() == 1)
                 && (ty_mode(&mut c, left) == ty_mode(&mut c, right)) {
+                if !bind_contract_region(&mut map, type_regions(&mut c, left)[0], 1000000 + (i + 1) * 4096 + map.len() + 1) {
+                    return false;
+                }
                 if (lk == 5) || callable_contract(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1) {
                     continue;
                 }
@@ -21559,16 +21680,53 @@ fn callable_contract(
     }
     return true;
 }
-// The referent of a closure's reference parameter, compared as a signature. The regions of the
-// references inside it are not compared: a generic substitution drops or renames them (`FnMut((&T))`
-// with `T` bound to `&a K` is `FnMut(&&K)`, while a closure built for `&&a K` names `a`), and, as for
-// the parameter's own reference, they are the loan pass's business, not the shape's -
-// `filter(|n| **n > 4)` over a vector's `iter()` is one signature either way.
-fn param_referent_fits(c: &mut C, left: u64, right: u64, map: &mut u64[], depth: u64) -> bool {
+fn bind_contract_region(map: &mut u64[], from: u64, to: u64) -> bool {
+    for j in map.len() / 2 {
+        if map[j * 2] == from {
+            return map[j * 2 + 1] == to;
+        }
+    }
+    map.push(from);
+    map.push(to);
+    return true;
+}
+fn check_param_ref_region(c: &mut C, left: u64, right: u64, map: &mut u64[], fresh_id: u64) -> bool {
+    lr := type_regions(&mut c, left);
+    rr := type_regions(&mut c, right);
+    if lr.len() == 0 {
+        return true;
+    }
+    if rr.len() == 0 {
+        if lr.len() != 1 {
+            return false;
+        }
+        return bind_contract_region(&mut map, lr[0], fresh_id);
+    }
+    if lr.len() != rr.len() {
+        return false;
+    }
+    for k in lr.len() {
+        if !bind_contract_region(&mut map, lr[k], rr[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+// The referent of a closure's reference parameter, compared as a signature. Nested references may
+// omit a region on `expected` (when a generic substitution drops it), but every named region on
+// `left` is checked against `map` with a distinct fresh ID so `actual` cannot equate distinct
+// lifetimes (e.g. a lock-guarded `&mut T` with an outer `&mut (&mut T)` slot).
+fn param_referent_fits(c: &mut C, left: u64, right: u64, map: &mut u64[], depth: u64, fresh_base: u64) -> bool {
     lk := ty_kind(&mut c, left);
     if ((lk == 5) || (lk == 7) || (lk == 27)) && (ty_kind(&mut c, right) == lk) && (ty_mode(&mut c, left) == ty_mode(&mut c, right))
         && (depth < 64) {
-        return param_referent_fits(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1);
+        if !check_param_ref_region(&mut c, left, right, &mut map, fresh_base + depth * 16 + map.len() + 1) {
+            return false;
+        }
+        if lk == 5 {
+            return ty_arg(&mut c, left) == ty_arg(&mut c, right);
+        }
+        return param_referent_fits(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1, fresh_base);
     }
     // A specialisation's alias inside the referent is the type it stands for (the bound is built
     // from plain types, a closure written in the specialisation from its aliases).
@@ -21615,8 +21773,27 @@ fn same_type(c: &mut C, x: u64, y: u64) -> u64 {
             return 0;
         }
     }
-    if (a == 6) || (a == 7) || (a == 27) || (a == 28) || (a == 13) || (a == 14) || (a == 16) || (a == 29) || (a == 34) || (a == 38) {
+    if (a == 6) || (a == 7) || (a == 27) || (a == 28) || (a == 13) || (a == 14) || (a == 16) || (a == 29) || (a == 34) || (a == 35) || (a == 38) {
         return same_type(&mut c, aa, bb);
+    }
+    if a == 32 {
+        if ty_mode(&mut c, x) != ty_mode(&mut c, y) {
+            return 0;
+        }
+        if same_type(&mut c, aa, bb) == 0 {
+            return 0;
+        }
+        xa := type_args(&mut c, x);
+        ya := type_args(&mut c, y);
+        if xa.len() != ya.len() {
+            return 0;
+        }
+        for i in xa.len() {
+            if same_type(&mut c, xa[i], ya[i]) == 0 {
+                return 0;
+            }
+        }
+        return 1;
     }
     if a == 8 {
         if aa != bb {
@@ -21747,7 +21924,7 @@ fn borrow_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
         }
         return false;
     }
-    if k == 10 || k == 6 || k == 13 || k == 38 {
+    if k == 10 || k == 6 || k == 13 || k == 32 || k == 38 {
         return borrow_walk(&mut c, arg, &mut trail);
     }
     if k == 29 {
@@ -22758,21 +22935,64 @@ fn record_destructure(c: &mut C) {
         fail(&mut c, "a value that implements Drop cannot be destructured");
     }
     source := place_of(&mut c, held.t);
+    c_lay := c.decls[d].c_layout != 0;
     for i in names.len() {
         fty := field_type(&mut c, ty, slots[i]);
-        part := field_load(&mut c, held.t, ty, slots[i], 0);
+        mut part := 0;
+        if c_lay {
+            c.cfield_more = 0;
+            part = cfield_load(&mut c, held.t, d, slots[i], 0);
+            // If next statement starts with `[` or `.`, cfield_load returned an interior pointer
+            // for a C array field; copy it out so freeing/leaving `held` cannot dangle.
+            if (ty_kind(&mut c, base_type(&mut c, fty)) == 32) && ((kind(&mut c) == 91) || (kind(&mut c) == 46)) {
+                part = array_fresh_copy(&mut c, part, base_type(&mut c, fty));
+                c.array_fresh.push(part);
+            }
+        } else {
+            part = field_load(&mut c, held.t, ty, slots[i], 0);
+        }
         own(&mut c, part, fty);
         dest := place_of(&mut c, part);
-        if contains_borrow(&mut c, fty, 0) {
+        if contains_borrow(&mut c, fty, 0) || may_hide_borrow(&mut c, fty) {
             transfer_bonds(&mut c, source, dest);
         }
         stored_source(&mut c, part, fty);
         bind(&mut c, names[i].copy(), fty, part, 0);
     }
+    // Check and drop any omitted fields so linear/result fields cannot be silently discarded and
+    // owned fields are not leaked.
+    for k in c.decls[d].count {
+        mut bound_k := false;
+        for i in slots.len() {
+            if slots[i] == k {
+                bound_k = true;
+                break;
+            }
+        }
+        if !bound_k {
+            fty := field_type(&mut c, ty, k);
+            require_handled(&mut c, fty, 0, held.t);
+            if !c_lay && needs_drop(&mut c, fty) {
+                if c.check_only != 0 {
+                    if concrete_type(&mut c, fty) {
+                        if c.fx_cur != 0 {
+                            drop_call_out(&mut c, fty);
+                        } else {
+                            drop_call_check(&mut c, fty);
+                        }
+                    }
+                } else {
+                    omitted := field_load(&mut c, held.t, ty, k, 0);
+                    get(&mut c, omitted, "%rdi");
+                    drop_call(&mut c, fty);
+                }
+            }
+        }
+    }
     move_out(&mut c, val(held.t, held.ty));
     if !framed(&mut c, held.ty) {
         // A plain record's words are its frame's: only a boxed record has a shell to free.
-    invoke(&mut c, "rt_free", one(held.t));
+        invoke(&mut c, "rt_free", one(held.t));
     }
     return;
 }
@@ -40590,7 +40810,7 @@ fn dr_uses(c: &mut C, ty: u64, index: u64, depth: u64) -> bool {
     if k == 9 {
         return ty_arg(&mut c, ty) == index;
     }
-    if (k == 10) || (k == 6) || (k == 7) || (k == 27) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 29) || (k == 30) || (k == 33) || (k == 35) || (k == 38) {
+    if (k == 10) || (k == 6) || (k == 7) || (k == 27) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 29) || (k == 30) || (k == 32) || (k == 33) || (k == 35) || (k == 38) {
         inner := ty_arg(&mut c, ty);
         if dr_uses(&mut c, inner, index, depth + 1) {
             return true;
@@ -49084,6 +49304,12 @@ fn coerce_view(c: &mut C, v: Val, formal: u64) -> Val {
                 if write && (ik == 4) {
                     fail(&mut c, "string bytes cannot be mutably viewed");
                 }
+                if write && (ik == 5) && is_str(&mut c, inner) {
+                    fail(&mut c, "string bytes cannot be mutably viewed");
+                }
+                if write && (ik == 5) && (ty_mode(&mut c, inner) == 0) {
+                    fail(&mut c, "a mutable slice cannot be taken from an immutable view");
+                }
                 x := deref(&mut c, v);
                 slot := view_of(&mut c, x.t);
                 own(&mut c, slot, formal);
@@ -49124,6 +49350,9 @@ fn coerce_view(c: &mut C, v: Val, formal: u64) -> Val {
         }
         if !text_formal && (mode != 0) && (ik == 5) && is_str(&mut c, inner) {
             refuse_text_bytes(&mut c, false);
+        }
+        if (mode != 0) && (ik == 5) && (ty_mode(&mut c, inner) == 0) {
+            fail(&mut c, "mutable view cannot be taken from an immutable view");
         }
         x := deref(&mut c, v);
         mut vty := view_like(&mut c, formal, mode);
@@ -49824,11 +50053,17 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: u8[]) -> V
     expect(&mut c, "]");
     refuse_span_index(&mut c, bound.ty);
     require_type(&mut c, bound.ty, 0);
-    if access == 2 {
+    if access >= 2 {
         if (ty_kind(&mut c, value.ty) == 7) && (ty_mode(&mut c, value.ty) == 0) {
             fail(&mut c, "writing an element needs a mutable array reference (&mut [N]T)");
         }
         require_mutable_binding(&mut c, xt, 0);
+    }
+    if (c.raw == 0) && (access != 3) && slot_in_packed(&mut c, xt) && (member_align(&mut c, elem) > 1) {
+        if (access != 0) || !array_read_elem(&mut c, elem) {
+            diag_help(&mut c, "copy the array or element value into a local first before taking a reference");
+            fail(&mut c, "cannot take a reference to an element of an array field in a `@packed` struct because it may be unaligned");
+        }
     }
     mut slot := 0;
     if literal != 0 {
@@ -49842,7 +50077,7 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: u8[]) -> V
     if !array_record_elem(&mut c, elem) && !is_array(&mut c, elem) {
         slot = word_reference(&mut c, slot, elem);
     }
-    ty := reference_type(&mut c, elem, access == 2);
+    ty := reference_type(&mut c, elem, access >= 2);
     mut root := place_of(&mut c, xt);
     if (root == 0) && (c.raw == 0) {
         // A temporary plain array (`o![2]`, `make()[2]`) has no drop flag and therefore no
@@ -49862,7 +50097,7 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: u8[]) -> V
     }
     target := member_place(&mut c, root, 0, elem);
     own(&mut c, slot, ty);
-    bind_loan(&mut c, slot, xt, root, access == 2);
+    bind_loan(&mut c, slot, xt, root, access >= 2);
     set_target(&mut c, slot, target, slot + 1);
     if (access == 0) && array_read_elem(&mut c, elem) {
         result := array_load_elem(&mut c, slot, elem);
@@ -49973,6 +50208,10 @@ fn array_unbox(c: &mut C, boxed: u64, ty: u64) -> u64 {
 // a hot path takes `&[N]T` instead.
 fn array_view(c: &mut C, xt: u64, xty: u64, mode: u64) -> Val {
     elem := array_elem(&mut c, xty);
+    if (c.raw == 0) && slot_in_packed(&mut c, xt) && (member_align(&mut c, elem) > 1) {
+        diag_help(&mut c, "copy the array field into a local first before slicing it");
+        fail(&mut c, "cannot take a slice of an array field in a `@packed` struct because it may be unaligned");
+    }
     mut args := two(xt, imm(&mut c, 0));
     args.push(imm(&mut c, array_len(&mut c, xty)));
     args.push(imm(&mut c, array_elem_bytes(&mut c, elem)));
@@ -50062,6 +50301,10 @@ fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
         mode = 1;
     }
     elem := array_elem(&mut c, x.ty);
+    if (c.raw == 0) && slot_in_packed(&mut c, x.t) && (member_align(&mut c, elem) > 1) {
+        diag_help(&mut c, "copy the array field into a local first before slicing it");
+        fail(&mut c, "cannot take a slice of an array field in a `@packed` struct because it may be unaligned");
+    }
     mut args := two(x.t, lo.t);
     args.push(hi.t);
     args.push(imm(&mut c, array_elem_bytes(&mut c, elem)));
@@ -56706,7 +56949,7 @@ fn pointer_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
     if (k == 26) || (k == 34) || (k == 20) {
         return true;
     }
-    if (k == 10) || (k == 6) || (k == 13) || (k == 29) || (k == 38) {
+    if (k == 10) || (k == 6) || (k == 13) || (k == 29) || (k == 32) || (k == 38) {
         return pointer_walk(&mut c, arg, &mut trail);
     }
     if k == 8 {
@@ -58107,7 +58350,7 @@ fn task_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
     if (k == 16) || (k == 29) {
         return true;
     }
-    if k == 6 || k == 10 || k == 13 || k == 38 {
+    if k == 6 || k == 10 || k == 13 || k == 32 || k == 38 {
         return task_walk(&mut c, arg, &mut trail);
     }
     if k == 8 {
@@ -58508,11 +58751,11 @@ fn obligation_walk(c: &mut C, ty: u64) -> u64 {
         return 0;
     }
     d := ty_arg(&mut c, t);
-    if c.decls[d].repr != NO_TYPE {
-        return 0;
-    }
     if c.decls[d].is_move == 2 {
         return 2;
+    }
+    if c.decls[d].repr != NO_TYPE {
+        return 0;
     }
     m := c.decls[d].module.copy();
     mut most := 0;
@@ -63429,6 +63672,7 @@ fn box_new_value(c: &mut C, expected: u64) -> Val {
                 require_type(&mut c, a.ty, want);
             }
         }
+        affine_erasure_check(&mut c, a.ty, want);
         return move_as(&mut c, a, want);
     }
     if inner_exp != NO_TYPE {
@@ -67655,6 +67899,9 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             }
             expect(&mut c, ")");
             require_write(&mut c, xt);
+            if (c.raw == 0) && must_handle(&mut c, elem) {
+                require_handled(&mut c, elem, 0, xt);
+            }
             if is_byte {
                 invoke(&mut c, "rt_bytes_truncate", two(xt, keep));
                 return val(imm(&mut c, 0), 1);
@@ -76094,7 +76341,7 @@ fn index_assignment(c: &mut C) {
     }
     if is_array(&mut c, x.ty) {
         elem := array_elem(&mut c, x.ty);
-        r := index_view(&mut c, base, 2);
+        r := index_view(&mut c, base, 3);
         c.lit_start = ls;
         c.lit_end = le;
         c.lit_value = lv;
@@ -76113,6 +76360,7 @@ fn index_assignment(c: &mut C) {
         }
         require_type(&mut c, v.ty, elem);
         require_write(&mut c, r.t);
+        require_handled(&mut c, elem, 0, r.t);
         if needs_drop(&mut c, elem) {
             // The new owner goes in and the old one comes out, to be dropped with the statement.
             exchange_into(&mut c, r, v);
@@ -76178,6 +76426,7 @@ fn index_assignment(c: &mut C) {
             get(&mut c, unit, "%rax");
             o(&mut c, "movl %eax,(%rcx)\n");
         } else {
+            require_handled(&mut c, elem, 0, r.t);
             exchange_into(&mut c, r, v);
         }
     } else {
@@ -80555,6 +80804,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
         }
     }
     if through != 0 {
+        require_handled(&mut c, fieldty, destination, target);
         storage_bonds(&mut c, source, destination);
         move_out(&mut c, val(v.t, v.ty));
     }
