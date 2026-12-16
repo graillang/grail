@@ -36,7 +36,8 @@ pub struct Authority {
     may_read: bool = false,
     may_write: bool = false,
     may_spawn: bool = false,
-    may_socket: bool = false
+    may_socket: bool = false,
+    may_env: bool = false
 }
 
 // ---- constructors: each one is an explicit grant ----
@@ -69,9 +70,14 @@ pub fn process() -> Authority {
     Authority::process()
 }
 
-// Open sockets: connect, listen, report a listener's port, and close a descriptor.
+// Open sockets: connect, listen, accept, read/write socket descriptors, report port, and close.
 pub fn sockets() -> Authority {
     Authority::sockets()
+}
+
+// Read environment variables.
+pub fn env() -> Authority {
+    Authority::env()
 }
 
 // What a host call answered, or the failure it carries.
@@ -97,6 +103,10 @@ impl Authority {
 
     pub fn can_connect(&self) -> bool {
         self.may_socket
+    }
+
+    pub fn can_env(&self) -> bool {
+        self.may_env
     }
 
     // The normalised root as bytes; empty means the process working directory (a "." grant).
@@ -126,6 +136,10 @@ impl Authority {
         Authority { root: u8[], may_socket: true, .. }
     }
 
+    pub fn env() -> Authority {
+        Authority { root: u8[], may_env: true, .. }
+    }
+
     // The gated operations, as methods: `a.read_file(path)`, `a.spawn(&argv)`,
     // `a.connect(host, port)`...
     pub fn read_file(&self, path: &[u8]) -> Error!u8[] {
@@ -146,6 +160,51 @@ impl Authority {
             e: fs::Error => Error::Io(e.kind),
             _ => (),
         }
+    }
+
+    pub fn exists(&self, path: &[u8]) -> Error!bool {
+        if !self.may_read {
+            return Error::Denied;
+        }
+        resolved := resolve(&self.root, path)?;
+        host::exists(&resolved) != 0
+    }
+
+    pub fn list_dir(&self, path: &[u8]) -> Error!u8[][] {
+        if !self.may_read {
+            return Error::Denied;
+        }
+        resolved := resolve(&self.root, path)?;
+        host::list_dir(&resolved)
+    }
+
+    pub fn mkdir(&self, path: &[u8]) -> Error!() {
+        if !self.may_write {
+            return Error::Denied;
+        }
+        resolved := resolve(&self.root, path)?;
+        match host::create_dir(&resolved) {
+            0 => (),
+            errno => Error::Io(io::from_errno(errno)),
+        }
+    }
+
+    pub fn remove_file(&self, path: &[u8]) -> Error!() {
+        if !self.may_write {
+            return Error::Denied;
+        }
+        resolved := resolve(&self.root, path)?;
+        match host::remove(&resolved, 0) {
+            0 => (),
+            errno => Error::Io(io::from_errno(errno)),
+        }
+    }
+
+    pub fn env_var(&self, name: &[u8]) -> Error!u8[] {
+        if !self.may_env {
+            return Error::Denied;
+        }
+        host::env(name)
     }
 
     pub fn spawn(&self, argv: &u8[][]) -> Error!u64 {
@@ -181,6 +240,39 @@ impl Authority {
             return Error::Denied;
         }
         host_answer(host::tcp_port(listener))
+    }
+
+    pub fn accept(&self, listener: u64) -> Error!u64 {
+        if !self.may_socket {
+            return Error::Denied;
+        }
+        host_answer(host::tcp_accept(listener))
+    }
+
+    pub fn read_fd(&self, fd: u64, max: u64) -> Error!u8[] {
+        if !self.may_socket {
+            return Error::Denied;
+        }
+        data := host::read_fd(fd, max);
+        if (data.len() == 0) && (max != 0) {
+            if let Some(e) = io::from_wait(host::task_status()) {
+                return Error::Io(e);
+            }
+        }
+        data
+    }
+
+    pub fn write_fd(&self, fd: u64, data: &[u8]) -> Error!u64 {
+        if !self.may_socket {
+            return Error::Denied;
+        }
+        written := host::write_fd(fd, data);
+        if written != data.len() {
+            if let Some(e) = io::from_wait(host::task_status()) {
+                return Error::Io(e);
+            }
+        }
+        written
     }
 
     pub fn close(&self, fd: u64) -> Error!() {
@@ -372,7 +464,47 @@ pub fn port(a: &Authority, listener: u64) -> Error!u64 {
     a.port(listener)
 }
 
+// Accept an incoming connection on a listener descriptor.
+pub fn accept(a: &Authority, listener: u64) -> Error!u64 {
+    a.accept(listener)
+}
+
+// Read up to `max` bytes from a socket descriptor.
+pub fn read_fd(a: &Authority, fd: u64, max: u64) -> Error!u8[] {
+    a.read_fd(fd, max)
+}
+
+// Write bytes to a socket descriptor.
+pub fn write_fd(a: &Authority, fd: u64, data: &[u8]) -> Error!u64 {
+    a.write_fd(fd, data)
+}
+
 // Close a socket descriptor.
 pub fn close(a: &Authority, fd: u64) -> Error!() {
     a.close(fd)
+}
+
+// Check whether a path under the grant root exists.
+pub fn exists(a: &Authority, path: &[u8]) -> Error!bool {
+    a.exists(path)
+}
+
+// List entries of a directory under the grant root.
+pub fn list_dir(a: &Authority, path: &[u8]) -> Error!u8[][] {
+    a.list_dir(path)
+}
+
+// Create a directory under the grant root.
+pub fn mkdir(a: &Authority, path: &[u8]) -> Error!() {
+    a.mkdir(path)
+}
+
+// Remove a file under the grant root.
+pub fn remove_file(a: &Authority, path: &[u8]) -> Error!() {
+    a.remove_file(path)
+}
+
+// Read one environment variable under an `Authority::env()` grant.
+pub fn env_var(a: &Authority, name: &[u8]) -> Error!u8[] {
+    a.env_var(name)
 }

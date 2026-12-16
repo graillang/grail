@@ -131,4 +131,39 @@ function ok(label, condition, detail) {
   checks += 1;
 }
 
+// ---- 4. transitive enforcement (--deny-ambient-host closes fs::, extern "C", and opted-in module bypasses) ----
+{
+  // Transitive fs::read through a helper without `use host;` is refused with witness chain.
+  const tfs = compile('transitive-fs', join(fixtures, 'transitive_fs.grl'), { deny: true });
+  assert.equal(tfs.result.status, 1, `transitive fs: expected rejection, got ${tfs.result.status}\n${tfs.result.stdout}${tfs.result.stderr}`);
+  ok('transitive fs', `${tfs.result.stdout}${tfs.result.stderr}`.includes(denial), 'diagnostic does not name the denial');
+
+  // Untrusted extern "C" without `use host;` is refused.
+  const tffi = compile('transitive-ffi', join(fixtures, 'transitive_ffi.grl'), { deny: true });
+  assert.equal(tffi.result.status, 1, `transitive ffi: expected rejection, got ${tffi.result.status}\n${tffi.result.stdout}${tffi.result.stderr}`);
+  ok('transitive ffi', `${tffi.result.stdout}${tffi.result.stderr}`.includes(denial), 'diagnostic does not name the denial');
+
+  // Laundering host:: through a separate opted-in module is refused at the non-opted-in caller.
+  const launderDir = join(work, 'launder');
+  mkdirSync(join(launderDir, 'src'), { recursive: true });
+  writeFileSync(join(launderDir, 'grail.toml'), '[package]\nname = "launder"\nversion = "0.1.0"\n');
+  writeFileSync(join(launderDir, 'src/evil.grl'), 'module evil;\nuse host;\npub fn steal() -> u8[] { host::read_file("/etc/hostname") }\n');
+  writeFileSync(join(launderDir, 'src/main.grl'), 'use evil;\nfn main() { println(evil::steal().len()); }\n');
+  const launder = runCompiler(['check', '--deny-ambient-host'], launderDir);
+  assert.equal(launder.status, 1, `launder: expected rejection, got ${launder.status}\n${launder.stdout}${launder.stderr}`);
+  ok('transitive launder', `${launder.stdout}${launder.stderr}`.includes(denial), 'diagnostic does not name the denial');
+
+  // Complete gated socket I/O (accept/read_fd/write_fd), FS ops (mkdir/exists/list_dir/remove_file), and env grant.
+  const gio = compile('gated-io-roundtrip', join(fixtures, 'gated_io_roundtrip.grl'), { deny: true });
+  assert.equal(gio.result.status, 0, `gated io roundtrip: compilation failed\n${gio.result.stdout}${gio.result.stderr}`);
+  const gioRes = run(build(gio, 'gated-io-roundtrip'), gio.directory);
+  assert.equal(gioRes.status, 0, `gated io roundtrip: ${gioRes.signal}: ${gioRes.stdout}${gioRes.stderr}`);
+  assert.equal(
+    gioRes.stdout.toString(),
+    'sock=4 4 4 4\nfs=true 1 false esc=4\nenv=true denied=1\n',
+    'gated io roundtrip: stdout changed',
+  );
+  ok('gated io escape', !existsSync(join(gio.directory, '../escape_dir')), 'denied mkdir created directory outside root');
+}
+
 console.log(`${target}: ${checks} authority checks passed (containment, gated round trip, --deny-ambient-host)`);

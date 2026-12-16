@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Transitive checked authority effect (`@no_host`, `--deny-ambient-host`, and complete gated `authority`)**:
+  - `--deny-ambient-host` is now enforced transitively across the call graph and across `.iface` module boundaries (not just lexically on `host::`): calling `fs::`, `env::`, `process::`, `net::`, untrusted `extern "C"`, closures, or helper functions in opted-in modules from a non-opted-in module fails with the full witness call chain.
+  - Added `@no_host` as a checked function/method/foreign-declaration effect attribute and `no_host` callable bound (`Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`, `drop(no_host)`). Audited standard-library `authority::` operations discharge the effect so `@no_host` functions taking `&authority::Authority` are statically restricted to that grant.
+  - Completed `lib/authority.grl` with gated socket data I/O (`accept`, `read_fd`, `write_fd`), path-contained filesystem operations (`exists`, `list_dir`, `mkdir`, `remove_file`), and environment capability (`Authority::env()`, `can_env`, `env_var`), so sandboxed programs no longer need `use host;` for socket I/O or directory operations.
 - **Interface defaults, `for` loops, and generic associated-type bounds**:
   - `for x in it` and `for x in &mut it` now dispatch through `impl iter::Iterator` when the receiver has no inherent `next()` method, so custom iterators no longer need a duplicate inherent `next`.
   - Interface method parameters now accept `keep` (stored in `.iface` and checked on default methods), enabling zero-cost default adapter methods that store local-borrow closures.

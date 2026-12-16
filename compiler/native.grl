@@ -1430,6 +1430,14 @@ struct C {
     fx_block: u64[],
     fx_suspend: u64[],
     fx_block_thru: u64[],
+    fx_attr_host: u64[],
+    fx_own_host: u64[],
+    fx_host: u64[],
+    fx_host_thru: u64[],
+    fx_host_edge: u64[],
+    fx_host_boundary: u64[],
+    fx_host_denied: u64[],
+    fx_host_ind: u64[],
     fx_fail_entry: u64[],
     fx_own_alloc: u64[],
     fx_own_panic: u64[],
@@ -16626,7 +16634,8 @@ const DROP_NO_PANIC: u64 = 131072;
 const DROP_NO_BLOCK: u64 = 262144;
 const DROP_DET: u64 = 524288;
 const DROP_NO_SUSPEND: u64 = 1048576;
-const DROP_BOUNDS: u64 = 2031616;
+const DROP_NO_HOST: u64 = 2097152;
+const DROP_BOUNDS: u64 = 4128768;
 // Effect edges: an unknown edge excluding these effects, and the conversion of a
 // concrete environment into a bounded callable, checked against DROP_* after solving.
 // Edge kinds keep bits 16-23 free for the effects an obligation needs (the DROP_* positions).
@@ -16639,7 +16648,8 @@ const CALL_NO_PANIC: u64 = 33554432;
 const CALL_NO_BLOCK: u64 = 67108864;
 const CALL_DET: u64 = 134217728;
 const CALL_NO_SUSPEND: u64 = 268435456;
-const CALL_BOUNDS: u64 = 520093696;
+const CALL_NO_HOST: u64 = 536870912;
+const CALL_BOUNDS: u64 = 1056964608;
 const FX_EDGE_INVOKE: u64 = 34359738368;
 // The invocation obligation of a lock_with callback, reported as a lock rule (G4).
 const FX_EDGE_LOCK: u64 = 68719476736;
@@ -16655,6 +16665,7 @@ const FX_TASK_ENTRY: u64 = 549755813888;
 // An edge only the affinity solver reads (a body the runtime calls for this one: a task scope's
 // body, `pool::join`'s second branch); every other fact ignores it.
 const FX_AFFINE_ONLY: u64 = 1099511627776;
+const FX_EDGE_NO_HOST: u64 = 2199023255552;
 // Invocation bits moved to the cleanup positions, so both bounds share one edge encoding.
 fn invoke_as_drop(bits: u64) -> u64 {
     return (bits & CALL_BOUNDS) >> 8;
@@ -16684,6 +16695,7 @@ fn cleanup_edge_bits(mode: u64) -> u64 {
     return ((mode & DROP_NO_ALLOC) != 0).u64() * FX_EDGE_NO_ALLOC
         + ((mode & DROP_NO_PANIC) != 0).u64() * FX_EDGE_NO_PANIC
         + ((mode & DROP_NO_SUSPEND) != 0).u64() * FX_EDGE_NO_SUSPEND
+        + ((mode & DROP_NO_HOST) != 0).u64() * FX_EDGE_NO_HOST
         + ((mode & DROP_NO_BLOCK) != 0).u64() * 64
         + ((mode & DROP_DET) != 0).u64() * 256;
 }
@@ -16784,10 +16796,10 @@ fn closure_bounds_text_named(out: &mut u8[], mode: u64, region: &[u8]) {
     return;
 }
 fn cleanup_bound_names() -> u8[][] {
-    return u8[][copy_bytes("no_alloc"), copy_bytes("no_panic"), copy_bytes("no_block"), copy_bytes("deterministic"), copy_bytes("no_suspend")];
+    return u8[][copy_bytes("no_alloc"), copy_bytes("no_panic"), copy_bytes("no_block"), copy_bytes("deterministic"), copy_bytes("no_suspend"), copy_bytes("no_host")];
 }
 fn cleanup_bound_bits_list() -> u64[] {
-    return u64[DROP_NO_ALLOC, DROP_NO_PANIC, DROP_NO_BLOCK, DROP_DET, DROP_NO_SUSPEND];
+    return u64[DROP_NO_ALLOC, DROP_NO_PANIC, DROP_NO_BLOCK, DROP_DET, DROP_NO_SUSPEND, DROP_NO_HOST];
 }
 // `<Send, Owned>` after `Fn` / `FnMut` in a type: the bound bits, 0 when there is no list.
 // A lifetime in the list (`Fn<s>(..)`) is pushed onto `regions`: the closure's borrows come from
@@ -16813,7 +16825,7 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, regions: &mut u64[]) -> u64 {
                     }
                 }
                 if bit == 0 {
-                    fail(&mut c, "a cleanup bound is `no_alloc`, `no_panic`, `no_block` or `deterministic`");
+                    fail(&mut c, "a cleanup bound is `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `no_host` or `deterministic`");
                 }
                 if (bits & bit) != 0 {
                     fail(&mut c, "duplicate closure bound");
@@ -22159,7 +22171,7 @@ fn extern_claims_before(c: &mut C, at: u64) -> bool {
     mut found := false;
     while (j > 1) && (kind_at(&mut c, j - 2) == 64) && (kind_at(&mut c, j - 1) == 1) {
         if is_at(&mut c, j - 1, "no_alloc") || is_at(&mut c, j - 1, "no_panic") || is_at(&mut c, j - 1, "no_block")
-            || is_at(&mut c, j - 1, "no_suspend") || is_at(&mut c, j - 1, "deterministic") {
+            || is_at(&mut c, j - 1, "no_suspend") || is_at(&mut c, j - 1, "no_host") || is_at(&mut c, j - 1, "deterministic") {
             found = true;
         }
         j -= 2;
@@ -28000,7 +28012,7 @@ fn fx_unit_record(c: &mut C, sym: &[u8], text_mark: u64, at: u64, edge_at: u64) 
     iface_ws(&mut out, c.fx_fn_name[kk]);
     iface_w1(&mut out, c.fx_own_alloc[kk]);
     iface_w1(&mut out, c.fx_own_panic[kk]);
-    iface_w1(&mut out, c.fx_own_block[kk] | (c.fx_own_suspend[kk] << 1));
+    iface_w1(&mut out, c.fx_own_block[kk] | (c.fx_own_suspend[kk] << 1) | (c.fx_own_host[kk] << 2) | (c.fx_host_boundary[kk] << 3));
     iface_w1(&mut out, c.fx_det[kk]);
     iface_w1(&mut out, c.fx_entry_panic[kk]);
     iface_wv(&mut out, c.fx_body_calls[last]);
@@ -28043,12 +28055,23 @@ fn fx_unit_replay(c: &mut C, data: &[u8], text_at: u64, at: u64, claim_alloc: u6
     c.fx_own_alloc[k] = own_a;
     c.fx_own_panic[k] = own_p;
     c.fx_own_block[k] = own_b & 1;
-    c.fx_own_suspend[k] = own_b >> 1;
+    c.fx_own_suspend[k] = (own_b >> 1) & 1;
+    c.fx_own_host[k] = (own_b >> 2) & 1;
+    c.fx_host_boundary[k] = (own_b >> 3) & 1;
     c.fx_det[k] = det;
     c.fx_block_thru[k] = 0;
+    c.fx_host_thru[k] = 0;
+    c.fx_host_edge[k] = 0;
+    c.fx_host_ind[k] = 0;
     c.fx_entry_panic[k] = entry;
     c.fx_attr_block[k] = claim_block & 1;
     c.fx_attr_suspend[k] = (claim_block >> 1) & 1;
+    c.fx_attr_host[k] = (claim_block >> 2) & 1;
+    if (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && (in_std_dir(site_path(&c, c.file)) == 0) {
+        c.fx_host_denied[k] = 1;
+    } else {
+        c.fx_host_denied[k] = 0;
+    }
     if claim_alloc != 0 {
         c.fx_attr_alloc[k] = 1;
     }
@@ -29369,6 +29392,14 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_block: copy_numbers(&s.fx_block),
         fx_suspend: copy_numbers(&s.fx_suspend),
         fx_block_thru: copy_numbers(&s.fx_block_thru),
+        fx_attr_host: copy_numbers(&s.fx_attr_host),
+        fx_own_host: copy_numbers(&s.fx_own_host),
+        fx_host: copy_numbers(&s.fx_host),
+        fx_host_thru: copy_numbers(&s.fx_host_thru),
+        fx_host_edge: copy_numbers(&s.fx_host_edge),
+        fx_host_boundary: copy_numbers(&s.fx_host_boundary),
+        fx_host_denied: copy_numbers(&s.fx_host_denied),
+        fx_host_ind: copy_numbers(&s.fx_host_ind),
         fx_fail_entry: copy_numbers(&s.fx_fail_entry),
         fx_own_alloc: copy_numbers(&s.fx_own_alloc),
         fx_own_panic: copy_numbers(&s.fx_own_panic),
@@ -30983,9 +31014,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
             }
             // A claim bounds what calling and disposing an owned erased callback may do; callers
             // prove it. A specialisation's claims are its template's.
-            // `claimed_block` packs @no_block (bit 0) and @no_suspend (bit 1).
+            // `claimed_block` packs @no_block (bit 0), @no_suspend (bit 1) and @no_host (bit 2).
             mut claims := claimed_alloc * DROP_NO_ALLOC + claimed_panic * DROP_NO_PANIC
                 + (claimed_block & 1) * DROP_NO_BLOCK + ((claimed_block >> 1) & 1) * DROP_NO_SUSPEND
+                + ((claimed_block >> 2) & 1) * DROP_NO_HOST
                 + (deterministic != 0).u64() * DROP_DET;
             if c.current_spec != 0 {
                 template := c.specs[c.current_spec - 1].template;
@@ -30993,6 +31025,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                     | (c.funcs[template].no_panic != 0).u64() * DROP_NO_PANIC
                     | (c.funcs[template].no_block & 1) * DROP_NO_BLOCK
                     | ((c.funcs[template].no_block >> 1) & 1) * DROP_NO_SUSPEND
+                    | ((c.funcs[template].no_block >> 2) & 1) * DROP_NO_HOST
                     | (c.funcs[template].deterministic != 0).u64() * DROP_DET;
             }
             // A parameter whose type states its own bounds is the wrapper naming what it uses
@@ -33426,7 +33459,7 @@ fn implementation(c: &mut C, pass: u64) {
             // A method carries effect claims the way a function does: `@no_alloc pub fn find(..)`.
             while kind(&mut c) == 64 {
                 if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
-                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@deterministic` and `@deprecated` only");
+                    fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@no_host`, `@deterministic` and `@deprecated` only");
                 }
             }
             public := parse_visibility(&mut c);
@@ -33636,7 +33669,7 @@ fn implementation(c: &mut C, pass: u64) {
         }
         while kind(&mut c) == 64 {
             if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
-                fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@deterministic` and `@deprecated` only");
+                fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@no_host`, `@deterministic` and `@deprecated` only");
             }
         }
         before := c.funcs.len();
@@ -40784,6 +40817,13 @@ fn fx_attr_form(c: &mut C) -> u64 {
         c.fx_any = 1;
         return 1;
     }
+    if same(word, "no_host") {
+        advance(&mut c);
+        advance(&mut c);
+        c.fx_pending_block = c.fx_pending_block | 4;
+        c.fx_any = 1;
+        return 1;
+    }
     if same(word, "action") {
         advance(&mut c);
         advance(&mut c);
@@ -40861,6 +40901,14 @@ fn fx_sym(c: &mut C, sym: &[u8]) -> u64 {
     c.fx_block.push(0);
     c.fx_suspend.push(0);
     c.fx_block_thru.push(0);
+    c.fx_attr_host.push(0);
+    c.fx_own_host.push(0);
+    c.fx_host.push(0);
+    c.fx_host_thru.push(0);
+    c.fx_host_edge.push(0);
+    c.fx_host_boundary.push(0);
+    c.fx_host_denied.push(0);
+    c.fx_host_ind.push(0);
     c.fx_fail_entry.push(fx_is_fail_name(sym).u64());
     return c.fx_syms.len();
 }
@@ -41127,8 +41175,12 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
     c.fx_own_panic[k] = 0;
     c.fx_own_block[k] = 0;
     c.fx_own_suspend[k] = 0;
+    c.fx_own_host[k] = 0;
     c.fx_det[k] = 0;
     c.fx_block_thru[k] = 0;
+    c.fx_host_thru[k] = 0;
+    c.fx_host_edge[k] = 0;
+    c.fx_host_ind[k] = 0;
     mut display := copy_bytes(name);
     mut claim_alloc := no_alloc;
     mut claim_panic := no_panic;
@@ -41159,6 +41211,14 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
     }
     c.fx_attr_block[k] = claim_block & 1;
     c.fx_attr_suspend[k] = (claim_block >> 1) & 1;
+    c.fx_attr_host[k] = (claim_block >> 2) & 1;
+    std_file := in_std_dir(site_path(&c, file)) != 0;
+    c.fx_host_boundary[k] = (same(c.module, "authority") && std_file).u64();
+    if (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && !std_file {
+        c.fx_host_denied[k] = 1;
+    } else {
+        c.fx_host_denied[k] = 0;
+    }
     c.fx_fn_name[k] = display;
     c.fx_fn_file[k] = file;
     c.fx_fn_pos[k] = pos;
@@ -41199,6 +41259,9 @@ fn fx_root(c: &mut C, k: u64, sym: &[u8]) {
     if fx_is_block_root(name) {
         c.fx_own_block[k] = 1;
     }
+    if fx_is_host_root(name) {
+        c.fx_own_host[k] = 1;
+    }
     // Only the scheduler switch points can migrate a live frame. A blocking
     // syscall alone is not a suspension, and a yield is not a blocking call.
     if same(name, "rt_suspend") || same(name, "rt_yield") {
@@ -41210,6 +41273,32 @@ fn fx_root(c: &mut C, k: u64, sym: &[u8]) {
 // for something outside it - the one park every lock, channel, condition and join funnels into, the
 // sleeps, the waits on another thread or job, and the calls that do file, pipe or socket I/O. Not
 // here: the allocator's lock (a CAS spin), a futex wake, `sched_yield`, the clock, mmap and munmap.
+// Ambient OS authority primitives: filesystem, process, environment, network, raw descriptors and exit.
+// In-process runtime helpers (mutex, rwlock, thread, print, clock, random, backtrace) are excluded.
+fn fx_is_host_root(name: &[u8]) -> bool {
+    roots := u8[][
+        copy_bytes("f_host_read_file"), copy_bytes("f_host_write_file"), copy_bytes("f_host_open"),
+        copy_bytes("f_host_exists"), copy_bytes("f_host_mkdir"), copy_bytes("f_host_create_dir"),
+        copy_bytes("f_host_list_dir"), copy_bytes("f_host_remove"), copy_bytes("f_host_stat"),
+        copy_bytes("f_host_rename"), copy_bytes("f_host_symlink"), copy_bytes("f_host_chmod"),
+        copy_bytes("f_host_flock"), copy_bytes("f_host_sync_fd"), copy_bytes("f_host_sync_dir"),
+        copy_bytes("f_host_cwd"), copy_bytes("f_host_exe_path"),
+        copy_bytes("f_host_command"), copy_bytes("f_host_command_with"), copy_bytes("f_host_spawn"),
+        copy_bytes("f_host_wait"), copy_bytes("f_host_alive"), copy_bytes("f_host_fork"),
+        copy_bytes("f_host_env"), copy_bytes("f_host_environment"),
+        copy_bytes("f_host_argc"), copy_bytes("f_host_arg"), copy_bytes("f_host_exit"),
+        copy_bytes("f_host_tcp_connect"), copy_bytes("f_host_tcp_listen"), copy_bytes("f_host_tcp_bind"),
+        copy_bytes("f_host_tcp_port"), copy_bytes("f_host_tcp_accept"),
+        copy_bytes("f_host_pipe"), copy_bytes("f_host_read_fd"), copy_bytes("f_host_write_fd"),
+        copy_bytes("f_host_close"), copy_bytes("f_host_ready"), copy_bytes("f_host_wait_fd_until")
+    ];
+    for i in roots.len() {
+        if same(name, roots[i]) {
+            return true;
+        }
+    }
+    return false;
+}
 fn fx_is_block_root(name: &[u8]) -> bool {
     roots := u8[][
         copy_bytes("rt_park_until"), copy_bytes("rt_thread_join"), copy_bytes("rt_task_wait"),
@@ -41734,8 +41823,14 @@ fn fx_helper(c: &mut C, sym: &[u8]) {
     c.fx_own_panic[k] = 0;
     c.fx_own_block[k] = 0;
     c.fx_own_suspend[k] = 0;
+    c.fx_own_host[k] = 0;
+    c.fx_host_boundary[k] = 0;
+    c.fx_host_denied[k] = 0;
+    c.fx_host_ind[k] = 0;
     c.fx_det[k] = 0;
     c.fx_block_thru[k] = 0;
+    c.fx_host_thru[k] = 0;
+    c.fx_host_edge[k] = 0;
     c.fx_trusted = 1;
     c.fx_calls = 0;
     c.fx_cur = k + 1;
@@ -41862,6 +41957,13 @@ fn fx_callee_block(c: &C, k: u64) -> u64 {
         return 0;
     }
     return 1;
+}
+fn fx_callee_host(c: &C, k: u64) -> u64 {
+    kk := k - 1;
+    if (c.fx_body[kk] != 0) || (c.fx_row[kk] != 0) {
+        return c.fx_host[kk];
+    }
+    return 0;
 }
 // The name a call to C symbol `symbol` records its edge under (fx_edge).
 fn fx_c_symbol(c: &C, symbol: &[u8]) -> u8[] {
@@ -42041,6 +42143,7 @@ fn fx_solve(c: &mut C) {
                     if nb != 0 {
                         c.fx_attr_block[k] = nb & 1;
                         c.fx_attr_suspend[k] = (nb >> 1) & 1;
+                        c.fx_attr_host[k] = (nb >> 2) & 1;
                     }
                 }
             }
@@ -42051,6 +42154,12 @@ fn fx_solve(c: &mut C) {
         c.fx_panic[i] = c.fx_own_panic[i];
         c.fx_block[i] = c.fx_own_block[i];
         c.fx_suspend[i] = c.fx_own_suspend[i];
+        if c.fx_host_boundary[i] != 0 {
+            c.fx_host[i] = 0;
+        } else {
+            c.fx_host[i] = c.fx_own_host[i];
+        }
+        c.fx_host_ind[i] = 0;
     }
     for e in c.fx_edge_name.len() {
         // stays: the name is read twice, by the lookup and by the check below.
@@ -42080,9 +42189,10 @@ fn fx_solve(c: &mut C) {
     mut da := u64[0; n];
     mut dp := u64[0; n];
     mut db := u64[0; n];
+    mut dh := u64[0; n];
     mut work := u64[];
     for k in n {
-        if (c.fx_alloc[k] != 0) || (c.fx_panic[k] != 0) || (c.fx_block[k] != 0) || (c.fx_suspend[k] != 0) || (c.fx_det[k] != 0) {
+        if (c.fx_alloc[k] != 0) || (c.fx_panic[k] != 0) || (c.fx_block[k] != 0) || (c.fx_suspend[k] != 0) || (c.fx_det[k] != 0) || (c.fx_host[k] != 0) {
             work.push(k);
         }
     }
@@ -42172,6 +42282,28 @@ fn fx_solve(c: &mut C) {
             db[from] = 1;
             set = 1;
         }
+        if c.fx_host_boundary[from] == 0 {
+            mut ho := 0;
+            if fx_is_host_root(name[off..]) {
+                ho = 1;
+            }
+            if ((kind & 128) != 0) && !((to != 0) && (c.fx_body[to - 1] == 0) && (c.fx_attr_host[to - 1] != 0)) {
+                ho = 1;
+            }
+            if (to != 0) && (c.fx_body[to - 1] == 0) && (fx_callee_host(&c, to) != 0) {
+                ho = 1;
+            }
+            if (ho != 0) && (c.fx_host[from] == 0) {
+                c.fx_host[from] = 1;
+                dh[from] = 1;
+                set = 1;
+            }
+            if (to == 0) && ((kind & 1) != 0) && ((kind & 128) == 0) && ((kind & FX_EDGE_NO_HOST) == 0) && !fx_is_host_root(name[off..]) {
+                if c.fx_host_ind[from] == 0 {
+                    c.fx_host_ind[from] = e + 1;
+                }
+            }
+        }
         if set != 0 {
             work.push(from);
         }
@@ -42223,6 +42355,15 @@ fn fx_solve(c: &mut C) {
                 c.fx_det_via[from] = e + 1;
                 set = 1;
             }
+            if (c.fx_host[k] != 0) && (c.fx_host[from] == 0) && (c.fx_host_boundary[from] == 0) {
+                c.fx_host[from] = 1;
+                dh[from] = dh[k] + 1;
+                set = 1;
+            }
+            if (c.fx_host_ind[k] != 0) && (c.fx_host_ind[from] == 0) && (c.fx_host_boundary[from] == 0) {
+                c.fx_host_ind[from] = e + 1;
+                set = 1;
+            }
             if set != 0 {
                 work.push(from);
             }
@@ -42234,6 +42375,7 @@ fn fx_solve(c: &mut C) {
     mut have_a := u64[0; n];
     mut have_p := u64[0; n];
     mut have_b := u64[0; n];
+    mut have_h := u64[0; n];
     for e in c.fx_edge_from.len() {
         from := c.fx_edge_from[e];
         to := c.fx_edge_to[e];
@@ -42295,6 +42437,27 @@ fn fx_solve(c: &mut C) {
         if (bl != 0) && (c.fx_block[from] != 0) && (db[from] != 0) && (have_b[from] == 0) {
             c.fx_block_thru[from] = to;
             have_b[from] = 1;
+        }
+        if (c.fx_host[from] != 0) && (dh[from] != 0) && (have_h[from] == 0) {
+            mut ho := 0;
+            hname := c.fx_edge_name[e][..];
+            hoff := ((hname.len() != 0) && (hname[0] == 95)).u64();
+            if fx_is_host_root(hname[hoff..]) {
+                ho = 1;
+            } else if ((kind & 128) != 0) && !((to != 0) && (c.fx_body[to - 1] == 0) && (c.fx_attr_host[to - 1] != 0)) {
+                ho = 1;
+            } else if to != 0 {
+                if c.fx_body[to - 1] == 0 {
+                    ho = fx_callee_host(&c, to);
+                } else if (c.fx_host[to - 1] != 0) && (dh[to - 1] < dh[from]) {
+                    ho = 1;
+                }
+            }
+            if ho != 0 {
+                c.fx_host_thru[from] = to;
+                c.fx_host_edge[from] = e + 1;
+                have_h[from] = 1;
+            }
         }
     }
     return;
@@ -42380,6 +42543,46 @@ fn fx_chain_block(c: &mut C, first: u64, spending: u64) -> u8[] {
         }
         n = n + 1;
         k = c.fx_block_thru[idx];
+    }
+    return out;
+}
+fn fx_chain_host(c: &mut C, first: u64, spending: u64) -> u8[] {
+    mut out := u8[];
+    mut k := first + 1;
+    mut n := 0;
+    mut last := u8[];
+    mut hops := 0;
+    while (k != 0) && (n < spending) && (hops < 64) {
+        hops = hops + 1;
+        idx := k - 1;
+        if fx_step_link(&c, idx) {
+            k = c.fx_host_thru[idx];
+            continue;
+        }
+        mut link := c.fx_syms[idx].copy();
+        if c.fx_fn_name[idx].len() != 0 {
+            link = c.fx_fn_name[idx].copy();
+        }
+        if same(link, last) {
+            k = c.fx_host_thru[idx];
+            continue;
+        }
+        last = link.copy();
+        if n != 0 {
+            push_bytes(&mut out, " -> ");
+        }
+        push_bytes(&mut out, link);
+        n = n + 1;
+        next := c.fx_host_thru[idx];
+        if (next == 0) && (c.fx_host_edge[idx] != 0) {
+            he := c.fx_host_edge[idx] - 1;
+            ename := c.fx_edge_name[he].copy();
+            if (ename.len() != 0) && !same(ename, last) {
+                push_bytes(&mut out, " -> ");
+                push_bytes(&mut out, fx_name(&c, ename));
+            }
+        }
+        k = next;
     }
     return out;
 }
@@ -42767,6 +42970,9 @@ fn fx_cleanup_report(c: &mut C) {
             what = copy_bytes("may observe or change state outside its inputs");
         } else if ((kind & DROP_NO_SUSPEND) != 0) && (c.fx_suspend[to - 1] != 0) {
             what = copy_bytes("may suspend its task");
+        } else if ((kind & DROP_NO_HOST) != 0) && (c.fx_host[to - 1] != 0) {
+            what = copy_bytes("may perform ambient host I/O: ");
+            push_bytes(&mut what, fx_chain_host(&mut c, to - 1, 8));
         }
         if (what.len() != 0) && ((kind & FX_EDGE_LOCK) != 0) {
             mut help := copy_bytes("it runs while the mutex is held, so it cannot lock, join, park or sleep, and this one ");
@@ -43098,6 +43304,69 @@ fn fx_report(c: &mut C) {
                 at_file = fx_unknown_file_of(&mut c, k);
                 at_pos = fx_unknown_pos_of(&mut c, k);
             }
+        }
+        fx_fail_in(&mut c, k, at_file, at_pos, msg);
+    }
+    for k in c.fx_syms.len() {
+        if (k >= c.fx_host_denied.len()) || (c.fx_body[k] == 0) || (c.fx_host_denied[k] == 0) || (c.fx_host[k] == 0) {
+            continue;
+        }
+        mut msg := copy_bytes("ambient host access is denied in `");
+        if c.fx_fn_name[k].len() != 0 {
+            push_bytes(&mut msg, c.fx_fn_name[k]);
+        } else {
+            push_bytes(&mut msg, c.fx_syms[k]);
+        }
+        push_bytes(&mut msg, "`: calls ");
+        push_bytes(&mut msg, fx_chain_host(&mut c, k, 8));
+        push_bytes(&mut msg, "\n = add `use host;` to this module or call the gated authority:: functions (--deny-ambient-host)");
+        mut at_file := c.fx_fn_file[k];
+        mut at_pos := c.fx_fn_pos[k];
+        if c.fx_host_edge[k] != 0 {
+            he := c.fx_host_edge[k] - 1;
+            at_file = c.fx_edge_file[he];
+            at_pos = c.fx_edge_pos[he];
+        } else if c.fx_host_thru[k] != 0 {
+            at_file = fx_edge_file_of(&mut c, k, c.fx_host_thru[k]);
+            at_pos = fx_edge_pos_of(&mut c, k, c.fx_host_thru[k]);
+        }
+        fx_fail_in(&mut c, k, at_file, at_pos, msg);
+    }
+    for k in c.fx_syms.len() {
+        if (k >= c.fx_attr_host.len()) || (c.fx_body[k] == 0) || (c.fx_attr_host[k] == 0) {
+            continue;
+        }
+        if (c.fx_host[k] == 0) && (c.fx_host_ind[k] == 0) {
+            continue;
+        }
+        name := c.fx_fn_name[k].copy();
+        mut msg := copy_bytes("`@no_host` function `");
+        push_bytes(&mut msg, name);
+        mut at_file := c.fx_fn_file[k];
+        mut at_pos := c.fx_fn_pos[k];
+        if c.fx_host[k] != 0 {
+            push_bytes(&mut msg, "` performs ambient host I/O: it calls ");
+            push_bytes(&mut msg, fx_chain_host(&mut c, k, 8));
+            push_bytes(&mut msg, "\n = pass an `authority::Authority` grant, mark a safe foreign callee `@no_host extern \"C\"`, or remove `@no_host`");
+            if c.fx_host_edge[k] != 0 {
+                he := c.fx_host_edge[k] - 1;
+                at_file = c.fx_edge_file[he];
+                at_pos = c.fx_edge_pos[he];
+            } else if c.fx_host_thru[k] != 0 {
+                at_file = fx_edge_file_of(&mut c, k, c.fx_host_thru[k]);
+                at_pos = fx_edge_pos_of(&mut c, k, c.fx_host_thru[k]);
+            }
+        } else {
+            he := c.fx_host_ind[k] - 1;
+            push_bytes(&mut msg, "` may perform ambient host I/O: it makes an indirect call the compiler cannot follow");
+            if c.fx_edge_why[he].len() != 0 {
+                push_bytes(&mut msg, " (the target is ");
+                push_bytes(&mut msg, c.fx_edge_why[he]);
+                push_bytes(&mut msg, ")");
+            }
+            push_bytes(&mut msg, "\n = bound the callable with `no_host` (`Fn<no_host>(..)`, `fn<no_host>(..)`), or remove `@no_host`");
+            at_file = c.fx_edge_file[he];
+            at_pos = c.fx_edge_pos[he];
         }
         fx_fail_in(&mut c, k, at_file, at_pos, msg);
     }
@@ -43608,6 +43877,9 @@ fn toplevel_item(c: &mut C, pass: u64) {
             fail(&mut c, "`@deterministic` applies to a function");
         }
         if c.fx_pending_block != 0 {
+            if (c.fx_pending_block & 4) != 0 {
+                fail(&mut c, "`@no_host` applies to a function");
+            }
             fail(&mut c, "wait effect claims apply to a function");
         }
         if c.pending_action != 0 {
@@ -61248,6 +61520,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         c.file = file;
         c.raw = 0;
         c.module = module;
+        c.host_optin = host_opted(&c, c.module).u64();
         c.pos = start;
         c.locals = Local[];
         forget_operand_spans(&mut c);
@@ -84634,7 +84907,7 @@ fn iface_facts_bytes(c: &mut C, m: &[u8], listed: &u64[]) -> u8[] {
             a = c.fx_alloc[kk];
             p = c.fx_panic[kk];
             bl = c.fx_block[kk];
-            su = c.fx_suspend[kk] | (c.fx_affine[kk] << 1);
+            su = c.fx_suspend[kk] | (c.fx_affine[kk] << 1) | (c.fx_host[kk] << 2);
         } else {
             if c.fx_row[kk] == 0 {
                 continue;
@@ -84642,7 +84915,7 @@ fn iface_facts_bytes(c: &mut C, m: &[u8], listed: &u64[]) -> u8[] {
             a = c.fx_own_alloc[kk];
             p = c.fx_own_panic[kk];
             bl = c.fx_own_block[kk];
-            su = c.fx_own_suspend[kk] | (c.fx_own_affine[kk] << 1);
+            su = c.fx_own_suspend[kk] | (c.fx_own_affine[kk] << 1) | (c.fx_own_host[kk] << 2);
         }
         if names_find(&mut seen_slots, &mut seen_keys, &seen, sym) != 0 {
             continue;
@@ -85563,6 +85836,9 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         if (no_block & 2) != 0 {
             push_bytes(&mut p.rtext, " no_suspend");
         }
+        if (no_block & 4) != 0 {
+            push_bytes(&mut p.rtext, " no_host");
+        }
         if det != 0 {
             push_bytes(&mut p.rtext, " deterministic");
         }
@@ -86429,8 +86705,9 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
         mut susp := iface_r1(&mut p);
         bt := iface_rs(&mut p);
         det := iface_r1(&mut p);
-        // The suspend byte carries the affinity fact in its second bit (fx_affine_solve).
-        affine := susp >> 1;
+        // The suspend byte carries affinity in bit 1 and ambient host access in bit 2.
+        host_fx := (susp >> 2) & 1;
+        affine := (susp >> 1) & 1;
         susp = susp & 1;
         if p.phase == 0 {
             iface_rt_indent(&mut p, "");
@@ -86463,6 +86740,9 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
             if affine != 0 {
                 push_bytes(&mut p.rtext, " holds-affine-across-suspension");
             }
+            if host_fx != 0 {
+                push_bytes(&mut p.rtext, " host");
+            }
         }
         if p.phase == 2 {
             k := fx_sym(&mut c, sym) - 1;
@@ -86486,6 +86766,7 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
                 c.fx_own_block[k] = bl;
                 c.fx_own_suspend[k] = susp;
                 c.fx_own_affine[k] = affine;
+                c.fx_own_host[k] = host_fx;
                 mut tb := 0;
                 if bt.len() != 0 {
                     tb = fx_sym(&mut c, bt);
@@ -88835,6 +89116,14 @@ pub fn main() -> u64 {
         fx_block: u64[],
         fx_suspend: u64[],
         fx_block_thru: u64[],
+        fx_attr_host: u64[],
+        fx_own_host: u64[],
+        fx_host: u64[],
+        fx_host_thru: u64[],
+        fx_host_edge: u64[],
+        fx_host_boundary: u64[],
+        fx_host_denied: u64[],
+        fx_host_ind: u64[],
         fx_fail_entry: u64[],
         fx_own_alloc: u64[],
         fx_own_panic: u64[],
@@ -89173,6 +89462,7 @@ pub fn main() -> u64 {
                 c.split = 1;
             } else {
                 c.deny_ambient = 1;
+                c.fx_any = 1;
             }
             offset += 1;
         } else if same(option, "--interface") || same(option, "--emit-interface") {
