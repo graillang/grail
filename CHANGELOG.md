@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Phase 1E-3a — Frontend-to-MIR bridge (`compiler/mir_bridge.grl`), `--dump-mir` CLI flag, and Slice 1 live Grail -> Typed SSA MIR -> Direct LLVM `-O3` pipeline:**
+  - Implemented `compiler/mir_bridge.grl` with a speculative-rollback-safe function stack mapping `native.grl` virtual slots, labels, and `types.grl` types into `mir::MirModule` (running `mem2reg`, `sccp`, `validate_checks`, `dce`, and `verify_func` per function).
+  - Wired `--dump-mir` through `compiler/cli.grl` and `compiler/native.grl` plus Slice 1 lowering hooks (`func`, params, integer literals, `imm`, `binary` arithmetic/comparisons/checked-overflow/`nuw`, `if`, `while`/`loop`, `move_value`/assignment copies, `return_exit`, and direct `emit_resolved_call`), emitting `.mir` and direct `.mir.ll`.
+  - Fixed `TERM_BR` target-block ID guard in `mir::mark_addr_taken` so all scalar locals and params promote to 100% alloca-free pruned SSA; verified real Grail programs (`fib`, `sum_to`, `main`) compile straight through `native -> mir_bridge -> mir -> llvm_mir -> clang -O3` and execute with exact results (`fib(10)=55, sum_to(10)=45, main()=100`), plus bit-identical self-hosting (`83,672,046 bytes`).
 - **Phase 1E-2 — `-O3` / `--lto-O3` release optimization pipeline & 6.4x multi-threaded `--release` contention fix (`compiler/cli.grl`, `compiler/llvm.grl`):**
   - Upgraded `--release` `clang` optimization and `ld.lld` ThinLTO backend from `-O2` to `-O3` / `--lto-O3`.
   - Removed hot non-cold global `rt_state + 3440` `site_hint` writes on `Vec::push` growth paths (`rt_push_slow` / `rt_pushwk_slow`), lifting `bench/alloc_threads.grl --release` from `114M` to `727.2M pairs/s` (`9.1x` scaling across 16 workers on 12 physical cores) while preserving full `release-positions-test.mjs` DWARF/trap accuracy.

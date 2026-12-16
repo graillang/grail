@@ -1,0 +1,421 @@
+module mir_bridge;
+use types;
+use mir;
+
+// Frontend -> Typed SSA MIR Bridge (`compiler/native.grl` -> `compiler/mir.grl`).
+//
+// Maintains a stack of active `MirFunc` lowering states so speculative parses, nested closures,
+// and recursive generic specializations never corrupt an enclosing function's MIR.
+// Maps `native.grl` virtual slots (`1..N`) to typed `MirLocal`s (promoted to pruned SSA by
+// `mir::mem2reg`) and `native.grl` labels to `MirBlock`s with automatic fallthrough edges.
+
+pub struct FnState {
+    pub fid: u64,
+    pub cur_bb: u64,
+    pub terminated: bool,
+    pub unsupported: bool,
+    pub unsupported_reason: u8[],
+    // Maps native slot_id -> (MirLocalId + 1), 0 = unallocated
+    pub slot_local: u64[],
+    // Maps native slot_id -> MirTypeId
+    pub slot_ty: u64[],
+    // Maps native label_id -> (MirBlockId + 1), 0 = unallocated
+    pub label_bb: u64[],
+    // Parameter ValueIds in entry block
+    pub param_vals: u64[]
+}
+
+pub struct MirBridge {
+    pub active: bool,
+    pub dump_mir: bool,
+    pub mod_mir: mir::MirModule,
+    pub stack: FnState[],
+    // Memoizes native TypeId -> (MirTypeId + 1), 0 = unmapped
+    pub ty_map: u64[],
+    // Number of functions successfully lowered to clean verified MIR vs skipped
+    pub lowered_funcs: u64,
+    pub skipped_funcs: u64
+}
+
+fn copy_s(src: &[u8]) -> u8[] {
+    mut out := u8[];
+    out.reserve(src.len());
+    for i in src.len() {
+        out.push(src[i]);
+    }
+    return out;
+}
+
+pub fn new_bridge(name: &[u8], target: u64, active: bool, dump_mir: bool, has_debug: bool) -> MirBridge {
+    mut m := mir::new_module(name, target);
+    m.has_debug = has_debug;
+    return MirBridge {
+        active: active,
+        dump_mir: dump_mir,
+        mod_mir: m,
+        stack: FnState[],
+        ty_map: u64[],
+        lowered_funcs: 0,
+        skipped_funcs: 0
+    };
+}
+
+pub fn in_func(b: &MirBridge) -> bool {
+    if !b.active || (b.stack.len() == 0) {
+        return false;
+    }
+    top := b.stack.len() - 1;
+    return !b.stack[top].unsupported;
+}
+
+pub fn mark_unsupported(b: &mut MirBridge, reason: &[u8]) {
+    if !b.active || (b.stack.len() == 0) {
+        return;
+    }
+    top := b.stack.len() - 1;
+    if !b.stack[top].unsupported {
+        b.stack[top].unsupported = true;
+        b.stack[top].unsupported_reason = copy_s(reason);
+    }
+}
+
+pub fn cur_fid(b: &MirBridge) -> u64 {
+    return b.stack[b.stack.len() - 1].fid;
+}
+
+pub fn cur_bb(b: &MirBridge) -> u64 {
+    return b.stack[b.stack.len() - 1].cur_bb;
+}
+
+// Begin lowering a new function (pushes onto stack; safe across nested closures/specializations).
+pub fn begin_func(
+    b: &mut MirBridge,
+    name: &[u8],
+    ret_ty: u64,
+    param_tys: &u64[],
+    param_names: &u8[][],
+    loc_id: u64,
+    bounded_max: u64
+) {
+    if !b.active {
+        return;
+    }
+    fid := mir::add_func(&mut b.mod_mir, name, ret_ty, &param_tys, &param_names, false);
+    b.mod_mir.funcs[fid].loc_id = loc_id;
+    b.mod_mir.funcs[fid].bounded_max = bounded_max;
+    entry := mir::add_block(&mut b.mod_mir.funcs[fid], "entry");
+    mut pvals := u64[];
+    for pi in param_tys.len() {
+        pv := mir::emit_param(&mut b.mod_mir.funcs[fid], entry, pi, loc_id);
+        pvals.push(pv);
+    }
+    b.stack.push(FnState {
+        fid: fid,
+        cur_bb: entry,
+        terminated: false,
+        unsupported: false,
+        unsupported_reason: u8[],
+        slot_local: u64[],
+        slot_ty: u64[],
+        label_bb: u64[],
+        param_vals: pvals
+    });
+}
+
+// Bind parameter `param_idx` into native virtual slot `slot_id`.
+pub fn bind_param_slot(b: &mut MirBridge, param_idx: u64, slot_id: u64, ty: u64, name: &[u8], loc_id: u64) {
+    if !in_func(&b) { return; }
+    top := b.stack.len() - 1;
+    if param_idx >= b.stack[top].param_vals.len() { return; }
+    pv := b.stack[top].param_vals[param_idx];
+    lid := ensure_slot_named(&mut b, slot_id, ty, name, true, loc_id);
+    fid := b.stack[top].fid;
+    bb := b.stack[top].cur_bb;
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, ty, mir::PTR_MUT);
+    la := mir::emit_local_addr(&mut b.mod_mir.funcs[fid], bb, ptr_ty, lid, loc_id);
+    _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, la, pv, loc_id);
+}
+
+// Finish lowering the top function on the stack.
+// If `keep` is false (speculative rollback / cache hit) or `unsupported`, marks function extern/empty.
+pub fn end_func(b: &mut MirBridge, keep: bool) {
+    if !b.active || (b.stack.len() == 0) {
+        return;
+    }
+    st := b.stack.pop() ?? panic("mir_bridge stack empty");
+    fid := st.fid;
+    if !keep || st.unsupported {
+        // Pop discarded top function when it is the last entry so retries never emit duplicate decls.
+        if (fid + 1) == b.mod_mir.funcs.len() {
+            _ := b.mod_mir.funcs.pop();
+        } else {
+            b.mod_mir.funcs[fid].is_extern = true;
+            b.mod_mir.funcs[fid].blocks = mir::MirBlock[];
+            b.mod_mir.funcs[fid].insts = mir::MirInst[];
+            b.mod_mir.funcs[fid].locals = mir::MirLocal[];
+        }
+        if keep && st.unsupported {
+            b.skipped_funcs += 1;
+        }
+        return;
+    }
+    // Ensure every block has a valid terminator (default return void / unreachable on dead tail).
+    ret_ty := b.mod_mir.funcs[fid].ret_ty;
+    t_void := b.mod_mir.types.t_void;
+    nb := b.mod_mir.funcs[fid].blocks.len();
+    for bi in nb {
+        if b.mod_mir.funcs[fid].blocks[bi].term_op == mir::TERM_NONE {
+            if ret_ty == t_void {
+                mir::term_ret(&mut b.mod_mir.funcs[fid], bi, 0, 0);
+            } else {
+                mir::term_unreachable(&mut b.mod_mir.funcs[fid], bi, 0);
+            }
+        }
+    }
+    _ := mir::optimize_func(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
+    verr := mir::verify_func(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
+    if verr.len() != 0 {
+        b.mod_mir.funcs[fid].is_extern = true;
+        b.mod_mir.funcs[fid].blocks = mir::MirBlock[];
+        b.mod_mir.funcs[fid].insts = mir::MirInst[];
+        b.mod_mir.funcs[fid].locals = mir::MirLocal[];
+        b.skipped_funcs += 1;
+        return;
+    }
+    b.lowered_funcs += 1;
+}
+
+// ---- Slot & Label Allocation ----------------------------------------------------------------
+
+pub fn ensure_slot_named(b: &mut MirBridge, slot_id: u64, ty: u64, name: &[u8], is_mut: bool, loc_id: u64) -> u64 {
+    top := b.stack.len() - 1;
+    while b.stack[top].slot_local.len() <= slot_id {
+        b.stack[top].slot_local.push(0);
+        b.stack[top].slot_ty.push(b.mod_mir.types.t_u64);
+    }
+    existing := b.stack[top].slot_local[slot_id];
+    if existing != 0 {
+        return existing - 1;
+    }
+    fid := b.stack[top].fid;
+    lid := mir::add_local(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, name, ty, is_mut, loc_id);
+    b.stack[top].slot_local[slot_id] = lid + 1;
+    b.stack[top].slot_ty[slot_id] = ty;
+    return lid;
+}
+
+pub fn ensure_slot(b: &mut MirBridge, slot_id: u64, ty: u64, loc_id: u64) -> u64 {
+    return ensure_slot_named(&mut b, slot_id, ty, "", true, loc_id);
+}
+
+pub fn slot_ty(b: &MirBridge, slot_id: u64) -> u64 {
+    top := b.stack.len() - 1;
+    if slot_id < b.stack[top].slot_ty.len() {
+        return b.stack[top].slot_ty[slot_id];
+    }
+    return b.mod_mir.types.t_u64;
+}
+
+pub fn ensure_label(b: &mut MirBridge, lbl_id: u64) -> u64 {
+    top := b.stack.len() - 1;
+    while b.stack[top].label_bb.len() <= lbl_id {
+        b.stack[top].label_bb.push(0);
+    }
+    existing := b.stack[top].label_bb[lbl_id];
+    if existing != 0 {
+        return existing - 1;
+    }
+    fid := b.stack[top].fid;
+    bb := mir::add_block(&mut b.mod_mir.funcs[fid], "L");
+    b.stack[top].label_bb[lbl_id] = bb + 1;
+    return bb;
+}
+
+// Ensure current block is open (not terminated); if terminated, open an unreachable continuation block.
+fn open_bb(b: &mut MirBridge) -> u64 {
+    top := b.stack.len() - 1;
+    if !b.stack[top].terminated {
+        return b.stack[top].cur_bb;
+    }
+    fid := b.stack[top].fid;
+    nb := mir::add_block(&mut b.mod_mir.funcs[fid], "dead");
+    b.stack[top].cur_bb = nb;
+    b.stack[top].terminated = false;
+    return nb;
+}
+
+pub fn mark_label(b: &mut MirBridge, lbl_id: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    top := b.stack.len() - 1;
+    target := ensure_label(&mut b, lbl_id);
+    if !b.stack[top].terminated {
+        fid := b.stack[top].fid;
+        cur := b.stack[top].cur_bb;
+        mir::term_br(&mut b.mod_mir.funcs[fid], cur, target, loc_id);
+    }
+    b.stack[top].cur_bb = target;
+    b.stack[top].terminated = false;
+}
+
+pub fn emit_br(b: &mut MirBridge, lbl_id: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    top := b.stack.len() - 1;
+    if b.stack[top].terminated { return; }
+    target := ensure_label(&mut b, lbl_id);
+    fid := b.stack[top].fid;
+    cur := b.stack[top].cur_bb;
+    mir::term_br(&mut b.mod_mir.funcs[fid], cur, target, loc_id);
+    b.stack[top].terminated = true;
+}
+
+pub fn emit_condbr_val(b: &mut MirBridge, cond_val: u64, then_lbl: u64, else_lbl: u64, prob: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    top := b.stack.len() - 1;
+    if b.stack[top].terminated { return; }
+    tb := ensure_label(&mut b, then_lbl);
+    eb := ensure_label(&mut b, else_lbl);
+    fid := b.stack[top].fid;
+    cur := b.stack[top].cur_bb;
+    mir::term_condbr(&mut b.mod_mir.funcs[fid], cur, cond_val, tb, eb, prob, loc_id);
+    b.stack[top].terminated = true;
+}
+
+pub fn emit_branch_if(b: &mut MirBridge, cond_slot: u64, jump_if_nonzero: bool, target_lbl: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    top := b.stack.len() - 1;
+    if b.stack[top].terminated { return; }
+    fid := b.stack[top].fid;
+    cur := b.stack[top].cur_bb;
+    sty := slot_ty(&b, cond_slot);
+    mut cv := load_slot(&mut b, cond_slot, sty, loc_id);
+    if sty != b.mod_mir.types.t_bool {
+        z := mir::emit_const_int(&mut b.mod_mir.funcs[fid], cur, sty, 0, loc_id);
+        cv = mir::emit(&mut b.mod_mir.funcs[fid], cur, mir::OP_ICMP, b.mod_mir.types.t_bool, cv, z, 0, mir::CC_NE, 0, loc_id);
+    }
+    tb := ensure_label(&mut b, target_lbl);
+    fall := mir::add_block(&mut b.mod_mir.funcs[fid], "fall");
+    if jump_if_nonzero {
+        mir::term_condbr(&mut b.mod_mir.funcs[fid], cur, cv, tb, fall, mir::PROB_NONE, loc_id);
+    } else {
+        mir::term_condbr(&mut b.mod_mir.funcs[fid], cur, cv, fall, tb, mir::PROB_NONE, loc_id);
+    }
+    b.stack[top].cur_bb = fall;
+    b.stack[top].terminated = false;
+}
+
+// ---- Typed Load/Store/Emit Helpers on Virtual Slots -----------------------------------------
+
+pub fn load_slot(b: &mut MirBridge, slot_id: u64, ty: u64, loc_id: u64) -> u64 {
+    bb := open_bb(&mut b);
+    lid := ensure_slot(&mut b, slot_id, ty, loc_id);
+    fid := cur_fid(&b);
+    lty := b.mod_mir.funcs[fid].locals[lid].ty;
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, lty, mir::PTR_MUT);
+    la := mir::emit_local_addr(&mut b.mod_mir.funcs[fid], bb, ptr_ty, lid, loc_id);
+    return mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, lty, la, loc_id);
+}
+
+pub fn store_slot_val(b: &mut MirBridge, slot_id: u64, val: u64, ty: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    lid := ensure_slot(&mut b, slot_id, ty, loc_id);
+    fid := cur_fid(&b);
+    lty := b.mod_mir.funcs[fid].locals[lid].ty;
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, lty, mir::PTR_MUT);
+    la := mir::emit_local_addr(&mut b.mod_mir.funcs[fid], bb, ptr_ty, lid, loc_id);
+    _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, la, val, loc_id);
+}
+
+pub fn emit_const_int(b: &mut MirBridge, dst_slot: u64, ty: u64, val: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    fid := cur_fid(&b);
+    v := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, ty, val, loc_id);
+    store_slot_val(&mut b, dst_slot, v, ty, loc_id);
+}
+
+pub fn emit_copy_slot(b: &mut MirBridge, dst_slot: u64, src_slot: u64, ty: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    v := load_slot(&mut b, src_slot, ty, loc_id);
+    store_slot_val(&mut b, dst_slot, v, ty, loc_id);
+}
+
+pub fn emit_binop(b: &mut MirBridge, dst_slot: u64, op: u64, ty: u64, lhs_slot: u64, rhs_slot: u64, flags: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    lv := load_slot(&mut b, lhs_slot, ty, loc_id);
+    rv := load_slot(&mut b, rhs_slot, ty, loc_id);
+    fid := cur_fid(&b);
+    res := mir::emit(&mut b.mod_mir.funcs[fid], bb, op, ty, lv, rv, 0, 0, flags, loc_id);
+    store_slot_val(&mut b, dst_slot, res, ty, loc_id);
+}
+
+pub fn emit_overflow_binop(b: &mut MirBridge, dst_slot: u64, subop: u64, ty: u64, lhs_slot: u64, rhs_slot: u64, site_id: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    lv := load_slot(&mut b, lhs_slot, ty, loc_id);
+    rv := load_slot(&mut b, rhs_slot, ty, loc_id);
+    fid := cur_fid(&b);
+    res := mir::emit_overflow_check(&mut b.mod_mir.funcs[fid], bb, ty, subop, lv, rv, site_id, loc_id);
+    store_slot_val(&mut b, dst_slot, res, ty, loc_id);
+}
+
+pub fn emit_icmp(b: &mut MirBridge, dst_slot: u64, cc: u64, op_ty: u64, lhs_slot: u64, rhs_slot: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    lv := load_slot(&mut b, lhs_slot, op_ty, loc_id);
+    rv := load_slot(&mut b, rhs_slot, op_ty, loc_id);
+    fid := cur_fid(&b);
+    t_bool := b.mod_mir.types.t_bool;
+    res := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ICMP, t_bool, lv, rv, 0, cc, 0, loc_id);
+    store_slot_val(&mut b, dst_slot, res, t_bool, loc_id);
+}
+
+pub fn emit_call(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, callee: &[u8], arg_slots: &u64[], arg_tys: &u64[], flags: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    mut avals := u64[];
+    for i in arg_slots.len() {
+        mut aty := b.mod_mir.types.t_u64;
+        if i < arg_tys.len() { aty = arg_tys[i]; }
+        avals.push(load_slot(&mut b, arg_slots[i], aty, loc_id));
+    }
+    fid := cur_fid(&b);
+    res := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, ret_ty, callee, &avals, flags, loc_id);
+    if (dst_slot != 0) && (ret_ty != b.mod_mir.types.t_void) {
+        store_slot_val(&mut b, dst_slot, res, ret_ty, loc_id);
+    }
+}
+
+pub fn emit_ret_slot(b: &mut MirBridge, val_slot: u64, has_val: bool, loc_id: u64) {
+    if !in_func(&b) { return; }
+    top := b.stack.len() - 1;
+    if b.stack[top].terminated { return; }
+    fid := b.stack[top].fid;
+    ret_ty := b.mod_mir.funcs[fid].ret_ty;
+    mut rv: u64 = 0;
+    if has_val && (ret_ty != b.mod_mir.types.t_void) {
+        rv = load_slot(&mut b, val_slot, ret_ty, loc_id);
+    }
+    cur := b.stack[top].cur_bb;
+    mir::term_ret(&mut b.mod_mir.funcs[fid], cur, rv, loc_id);
+    b.stack[top].terminated = true;
+}
+
+pub fn emit_bounds_check(b: &mut MirBridge, idx_slot: u64, len_slot: u64, site_id: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    t_u64 := b.mod_mir.types.t_u64;
+    iv := load_slot(&mut b, idx_slot, t_u64, loc_id);
+    lv := load_slot(&mut b, len_slot, t_u64, loc_id);
+    fid := cur_fid(&b);
+    _ := mir::emit_bounds_check(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, iv, lv, site_id, loc_id);
+}
+
+pub fn emit_zero_check(b: &mut MirBridge, div_slot: u64, ty: u64, site_id: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    dv := load_slot(&mut b, div_slot, ty, loc_id);
+    fid := cur_fid(&b);
+    _ := mir::emit_zero_check(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, dv, site_id, loc_id);
+}

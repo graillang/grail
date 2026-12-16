@@ -1,5 +1,9 @@
 module native;
 use types;
+use mir;
+use llvm_mir;
+use native_mir;
+use mir_bridge;
 use fncache;
 use validate;
 use jobs;
@@ -689,6 +693,8 @@ struct C {
     // 1 with --emit-ir: write the typed IR of the optimized stream beside the assembly, one text
     // unit per emitted function (docs/design/typed-ir.md, "The serializer").
     emit_ir: u64,
+    dump_mir: u64,
+    mb: mir_bridge::MirBridge,
     // `--interpret`: run the program in the checking interpreter instead of writing it
     // (compiler/interp.grl), with these arguments after its name.
     interp: u64,
@@ -5314,9 +5320,78 @@ fn fname(c: &mut C, n: u64) {
     scoped_number(&mut c, n);
     return;
 }
+// ---- Typed SSA MIR Bridge Helpers (Phase 1E-3) ----
+fn mir_ty(c: &mut C, ty: u64) -> u64 {
+    if ty == 0 {
+        return c.mb.mod_mir.types.t_u64;
+    }
+    if ty == 1 {
+        return c.mb.mod_mir.types.t_void;
+    }
+    if !is_type_id(ty) {
+        return c.mb.mod_mir.types.t_u64;
+    }
+    k := ty_kind(&mut c, ty);
+    if k == types::TY_U64 { return c.mb.mod_mir.types.t_u64; }
+    if k == types::TY_UNIT { return c.mb.mod_mir.types.t_void; }
+    if k == types::TY_BOOL { return c.mb.mod_mir.types.t_bool; }
+    if k == types::TY_CHAR { return c.mb.mod_mir.types.t_char; }
+    if k == types::TY_INT {
+        bits := ty_arg(&mut c, ty);
+        signed := ty_mode(&mut c, ty) != 0;
+        return mir::ty_int(&mut c.mb.mod_mir.types, bits, signed);
+    }
+    if k == types::TY_FLOAT {
+        bits := if ty_arg(&mut c, ty) == 32 { 32 } else { 64 };
+        return mir::ty_float(&mut c.mb.mod_mir.types, bits);
+    }
+    if k == types::TY_REF {
+        inner := mir_ty(&mut c, ty_arg(&mut c, ty));
+        pk := if ty_mode(&mut c, ty) != 0 { mir::PTR_MUT } else { mir::PTR_SHARED };
+        return mir::ty_ptr(&mut c.mb.mod_mir.types, inner, pk);
+    }
+    if (k == types::TY_PTR) || (k == types::TY_CPTR) {
+        inner := if k == types::TY_PTR { mir_ty(&mut c, ty_arg(&mut c, ty)) } else { c.mb.mod_mir.types.t_u8 };
+        return mir::ty_ptr(&mut c.mb.mod_mir.types, inner, mir::PTR_RAW);
+    }
+    if k == types::TY_BOX {
+        inner := mir_ty(&mut c, ty_arg(&mut c, ty));
+        return mir::ty_ptr(&mut c.mb.mod_mir.types, inner, mir::PTR_BOX);
+    }
+    if k == types::TY_DISTINCT {
+        return mir_ty(&mut c, ty_arg(&mut c, ty));
+    }
+    return c.mb.mod_mir.types.t_u64;
+}
+
+fn mir_begin_current_func(c: &mut C, count: u64, ret: u64) -> bool {
+    if !c.mb.active || (c.quiet != 0) || (c.validating != 0) || (c.raw != 0) || (c.facts_fn.len() == 0) {
+        return false;
+    }
+    mret := mir_ty(&mut c, ret);
+    mut ptys := u64[];
+    mut pnames := u8[][];
+    for i in count {
+        ptys.push(mir_ty(&mut c, c.locals[i].ty));
+        pnames.push(c.locals[i].name.copy());
+    }
+    sym := c.facts_fn.copy();
+    mir_bridge::begin_func(&mut c.mb, sym, mret, &ptys, &pnames, 0, 0);
+    for i in count {
+        slot := c.locals[i].id;
+        pty := ptys[i];
+        pname := c.locals[i].name.copy();
+        mir_bridge::bind_param_slot(&mut c.mb, i, slot, pty, pname, 0);
+    }
+    return true;
+}
+
 fn mark(c: &mut C, n: u64) {
     lname(&mut c, n);
     o(&mut c, ":\n");
+    if c.quiet == 0 {
+        mir_bridge::mark_label(&mut c.mb, n, 0);
+    }
     return;
 }
 fn jump(c: &mut C, op: &[u8], n: u64) {
@@ -5324,6 +5399,9 @@ fn jump(c: &mut C, op: &[u8], n: u64) {
     c.out.push(32);
     lname(&mut c, n);
     c.out.push(10);
+    if (c.quiet == 0) && same(op, "jmp") {
+        mir_bridge::emit_br(&mut c.mb, n, 0);
+    }
     return;
 }
 
@@ -6262,7 +6340,12 @@ fn imm(c: &mut C, n: u64) -> u64 {
     o(&mut c, "movabsq $");
     on(&mut c, n);
     o(&mut c, ",%rax\n");
-    return save(&mut c);
+    s := save(&mut c);
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        mir_bridge::emit_const_int(&mut c.mb, s, t_u64, n, 0);
+    }
+    return s;
 }
 // Grail's own calling convention passes six words in registers and the rest on the stack: word
 // 6 + k at 8k(%rsp) when the call is made, in an outgoing area of a multiple of 16 bytes that the
@@ -11187,6 +11270,10 @@ fn move_value(c: &mut C, v: Val) -> Val {
     } else {
         get(&mut c, v.t, "%rax");
         slot = save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, v.ty);
+            mir_bridge::emit_copy_slot(&mut c.mb, slot, v.t, mt, 0);
+        }
     }
     old := place_of(&mut c, v.t);
     target := target_of(&mut c, v.t);
@@ -28514,7 +28601,7 @@ fn fn_on(c: &C) -> bool {
     // fn_facts_encode/restore preserves every LLVM fact and fn_flags_now hashes --backend=llvm).
     // A debug build inspects the whole stream for line tables, and the PE/Mach-O writers rewrite it
     // after selection; the ARM and RISC-V selection is not what this cache was measured on.
-    if (c.plat != 0) || (c.target != 0) || (c.emit_ir != 0) {
+    if (c.plat != 0) || (c.target != 0) || (c.emit_ir != 0) || (c.dump_mir != 0) {
         return false;
     }
     // `--export` counts the definitions that matched it, and a replayed body is one it never sees.
@@ -30280,6 +30367,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         boxed: u64[],
         range_facts: s.range_facts,
         emit_ir: s.emit_ir,
+        dump_mir: s.dump_mir,
+        mb: mir_bridge::new_bridge("worker", 0, false, false, false),
         interp: s.interp,
         interp_args: copy_names(&s.interp_args),
         no_sites: s.no_sites,
@@ -31163,7 +31252,7 @@ fn par_owner(c: &C, file: u64, off: u64, n: u64) -> u64 {
 // process applies itself faster than a worker could send them, so the walk forks only when it has
 // compiled some bodies the store did not have (par_fork) - at once when there is no store.
 fn par_start(c: &mut C, files: u64) {
-    if (c.plat != 0) || (c.target != 0) || (c.emit_ir != 0) {
+    if (c.plat != 0) || (c.target != 0) || (c.emit_ir != 0) || (c.dump_mir != 0) {
         return;
     }
     if (c.fx_any != 0) || (c.exports.len() != 0) || (c.validating != 0) || (c.skip_bodies.len() != 0) {
@@ -33080,6 +33169,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         c.export_fret = 0;
         begin_result_dest(&mut c, ret, count);
         store_params(&mut c, count);
+        _ := mir_begin_current_func(&mut c, count, ret);
         signature_fact(&mut c, count);
         if (export == 0) && (ref_pred_count(&mut c) != 0) {
             emit_assume_facts(&mut c, count);
@@ -33155,6 +33245,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     } else {
         ref_params(&mut c);
     }
+    mut mir_opened := (export != 2) && c.mb.active && (c.quiet == 0) && (c.validating == 0) && (c.raw == 0) && (c.facts_fn.len() != 0);
     mut tls_slot := 0;
     mut adopt_slot := 0;
     mut pin_slot := 0;
@@ -33262,6 +33353,8 @@ fn func(c: &mut C, pass: u64, public: u64) {
         c.fn_closures = fn_closure_count_mark;
         c.retry = 0;
         c.tolerant = 0;
+        if mir_opened { mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
+        if mir_opened { mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
         c.attempts = c.attempts + 1;
         c.pos = position;
         func(&mut c, pass, public);
@@ -33398,6 +33491,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 }
                 c.out.truncate(apply_mark);
                 llvm::facts_truncate(&mut c.facts, fact_mark);
+                if mir_opened { mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
                 return;
             }
             if par_mine != 0 {
@@ -33426,6 +33520,9 @@ fn func(c: &mut C, pass: u64, public: u64) {
         // Not a unit: the parent compiles this body itself.
         none := fncache::none();
         par_record(&mut c, at_off, 0, &none);
+    }
+    if mir_opened {
+        mir_bridge::end_func(&mut c.mb, true);
     }
     return;
 }
@@ -53367,6 +53464,15 @@ fn emit_resolved_call(
     }
     release_call_args(&mut c, area);
     slot := save_result(&mut c, ret);
+    if (c.quiet == 0) && (dyn_entry == 0) && mir_bridge::in_func(&c.mb) {
+        mut m_atys := u64[];
+        for ai in argtypes.len() {
+            m_atys.push(mir_ty(&mut c, argtypes[ai]));
+        }
+        m_ret := mir_ty(&mut c, ret);
+        m_callee := mangle_name(&mut c, destination, symbol);
+        mir_bridge::emit_call(&mut c.mb, slot, m_ret, m_callee, &sent, &m_atys, 0, 0);
+    }
     own(&mut c, slot, ret);
     shape_pair_result(&mut c, slot, ret);
     call_writebacks(&mut c, first, &sources, &argtypes);
@@ -65721,6 +65827,7 @@ fn pattern_loop(
         get(&mut c, v.t, "%rax");
         o(&mut c, "testq %rax,%rax\n");
         jump(&mut c, "jz", end);
+        if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, v.t, false, end, 0); }
     }
     entry := ownership::snapshot(&c.check);
     c.terminated = 0;
@@ -70523,6 +70630,10 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         on(&mut c, value);
         o(&mut c, ",%rax\n");
         slot := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_const_int(&mut c.mb, slot, t_u64, value, 0);
+        }
         // A type suffix written without a space (200u8, 7i32) fixes the literal's type.
         if kind(&mut c) == 1 {
             here := &c.toks[p];
@@ -72052,7 +72163,41 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
             o(&mut c, "xorq $1,%rax\n");
         }
     }
-    return save(&mut c);
+    out_slot := save(&mut c);
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        if (k == 43) || (k == 45) || (k == 42) {
+            subop := if k == 43 { mir::OP_ADD } else if k == 45 { mir::OP_SUB } else { mir::OP_MUL };
+            if proved {
+                mir_bridge::emit_binop(&mut c.mb, out_slot, subop, t_u64, left, right, mir::FLAG_NUW, 0);
+            } else {
+                mir_bridge::emit_overflow_binop(&mut c.mb, out_slot, subop, t_u64, left, right, 0, 0);
+            }
+        } else if k == 38 {
+            mir_bridge::emit_binop(&mut c.mb, out_slot, mir::OP_AND, t_u64, left, right, 0, 0);
+        } else if k == 124 {
+            mir_bridge::emit_binop(&mut c.mb, out_slot, mir::OP_OR, t_u64, left, right, 0, 0);
+        } else if k == 94 {
+            mir_bridge::emit_binop(&mut c.mb, out_slot, mir::OP_XOR, t_u64, left, right, 0, 0);
+        } else if k == 271 {
+            mir_bridge::emit_binop(&mut c.mb, out_slot, mir::OP_SHL, t_u64, left, right, 0, 0);
+        } else if k == 272 {
+            mir_bridge::emit_binop(&mut c.mb, out_slot, mir::OP_SHR, t_u64, left, right, 0, 0);
+        } else if (k == 47) || (k == 37) {
+            mir_bridge::emit_zero_check(&mut c.mb, right, t_u64, 0, 0);
+            op_d := if k == 47 { mir::OP_DIV } else { mir::OP_REM };
+            mir_bridge::emit_binop(&mut c.mb, out_slot, op_d, t_u64, left, right, 0, 0);
+        } else if p == 3 {
+            cc := if k == 258 { mir::CC_EQ }
+                else if k == 259 { mir::CC_NE }
+                else if k == 60 { mir::CC_LT }
+                else if k == 269 { mir::CC_LE }
+                else if k == 62 { mir::CC_GT }
+                else { mir::CC_GE };
+            mir_bridge::emit_icmp(&mut c.mb, out_slot, cc, t_u64, left, right, 0);
+        }
+    }
+    return out_slot;
 }
 fn map_read_place(c: &mut C, reference: Val) -> Val {
     old := reference.t;
@@ -73902,6 +74047,10 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                             }
                             get(&mut c, t, "%rax");
                             mut snap := save(&mut c);
+                            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                                mt := mir_ty(&mut c, ty);
+                                mir_bridge::emit_copy_slot(&mut c.mb, snap, t, mt, 0);
+                            }
                             // `x: f32 = 1.0 / 3.0`: a bare float literal on the left of arithmetic in
                             // an f32 context is rounded from its text to f32, as it would be alone;
                             // the right operand then adopts f32 from it. Without this both
@@ -78378,6 +78527,7 @@ fn scalar_match(c: &mut C, s: Val, term: u8[], scrut_at: u64) {
             get(&mut c, g.t, "%rax");
             o(&mut c, "testq %rax,%rax\n");
             jump(&mut c, "jz", next);
+            if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, g.t, false, next, 0); }
             // The next arm starts from the state before or after the guard, whichever path reached it.
             after := ownership::snapshot(&c.check);
             mut merged := ownership::snapshot(&before);
@@ -79090,6 +79240,9 @@ fn return_exit(c: &mut C, how: u64) {
         }
     }
     o(&mut c, "leave\nret\n");
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_ret_slot(&mut c.mb, v.t, v.ty != 1, 0);
+    }
     c.terminated = 1;
     return;
 }
@@ -80371,6 +80524,7 @@ fn statement_body(c: &mut C) {
         end := label(&mut c);
         o(&mut c, "testq %rax,%rax\n");
         jump(&mut c, "jz", no);
+        if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, v.t, false, no, 0); }
         before := ownership::snapshot(&c.check);
         pv_ir_pending(&mut c, &conds);
         c.tail_mode = mode;
@@ -81164,6 +81318,10 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
         o(&mut c, "movq %rax,");
         stack_slot(&mut c, target);
         c.out.push(10);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, v.ty);
+            mir_bridge::emit_copy_slot(&mut c.mb, target, v.t, mt, 0);
+        }
         old := resource(&mut c, target);
         if old != 0 {
             mut r := &c.resources[old - 1];
@@ -81764,6 +81922,7 @@ fn text_match(c: &mut C, s: Val, scrut_at: u64) {
             get(&mut c, g.t, "%rax");
             o(&mut c, "testq %rax,%rax\n");
             jump(&mut c, "jz", next);
+            if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, g.t, false, next, 0); }
             after := ownership::snapshot(&c.check);
             mut merged := ownership::snapshot(&before);
             ownership::merge(&mut merged, &after);
@@ -90750,6 +90909,8 @@ pub fn main() -> u64 {
         verify_facts: 0,
         boxed: u64[],
         emit_ir: 0,
+        dump_mir: 0,
+        mb: mir_bridge::new_bridge("grail", 0, false, false, false),
         interp: 0,
         interp_args: u8[][],
         range_facts: 0,
@@ -91934,6 +92095,11 @@ pub fn main() -> u64 {
                                 } else if same(option, "--emit-ir") {
                                     c.emit_ir = 1;
                                     offset += 1;
+                                } else if same(option, "--dump-mir") {
+                                    c.dump_mir = 1;
+                                    c.mb.active = true;
+                                    c.mb.dump_mir = true;
+                                    offset += 1;
                                 } else {
                                     if same(option, "--range-facts") {
                                         c.range_facts = 1;
@@ -92610,6 +92776,19 @@ pub fn main() -> u64 {
         // Publish the runtime's summary atomically once the optimiser has collected any
         // cross-module inlinable bodies (only the run that emitted the runtime writes it).
         fx_write_runtime_facts(&mut c);
+    }
+    if c.dump_mir != 0 {
+        mut mir_path := copy_bytes(host::arg(1 + offset));
+        push_bytes(&mut mir_path, ".mir");
+        mir_text := mir::dump_module(&c.mb.mod_mir);
+        mw := host::write_file(mir_path, mir_text);
+        if mw != 0 { return mw; }
+        mut ll_path := copy_bytes(host::arg(1 + offset));
+        push_bytes(&mut ll_path, ".mir.ll");
+        em := llvm_mir::emit_module(&c.mb.mod_mir, "");
+        if em.error.len() == 0 {
+            _ := host::write_file(ll_path, em.ir);
+        }
     }
     if c.emit_ir != 0 {
         mut ir_path := copy_bytes(host::arg(1 + offset));
