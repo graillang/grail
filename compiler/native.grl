@@ -46037,7 +46037,7 @@ fn value_bytes(c: &mut C, ty0: u64) -> u64 {
     align := c.layout_offsets[at][n - 1];
     mut raw := c.layout_offsets[at][n - 2] / 2;
     if live_word(&mut c, ty) {
-        raw = round_up(raw, 8) + 8;
+        raw = raw + 1;
     }
     return round_up(raw, align);
 }
@@ -46135,9 +46135,6 @@ fn field_layout(c: &mut C, alias: u64) -> u64 {
                 align = al;
             }
         }
-    }
-    if live_word(&mut c, ty) && (align < 8) {
-        align = 8;
     }
     if (!packed) && (align_ov != 0) && (align < align_ov) {
         align = align_ov;
@@ -47183,11 +47180,16 @@ fn materialise(c: &mut C, slot: u64, ty: u64) {
         c.interior[found] = 18446744073709551615;
         copy := array_fresh_copy(&mut c, slot, ty);
         if array_owned(&mut c, ty) {
-            get(&mut c, slot, "%rcx");
-            for j in array_bytes(&mut c, ty) / 8 {
-                o(&mut c, "movq $0,");
-                on(&mut c, j * 8);
-                o(&mut c, "(%rcx)\n");
+            ab := array_bytes(&mut c, ty);
+            if (ab % 8) != 0 {
+                invoke(&mut c, "rt_zero", two(slot, imm(&mut c, ab)));
+            } else {
+                get(&mut c, slot, "%rcx");
+                for j in ab / 8 {
+                    o(&mut c, "movq $0,");
+                    on(&mut c, j * 8);
+                    o(&mut c, "(%rcx)\n");
+                }
             }
         }
         get(&mut c, copy, "%rax");
@@ -47216,14 +47218,19 @@ fn materialise(c: &mut C, slot: u64, ty: u64) {
     if framed(&mut c, ty) {
         copy := frame_copy(&mut c, slot, ty);
         if frame_drops(&mut c, ty) {
-            // The words moved: the place they came from (a field held inline, an element) is left
-            // all zero, which its holder's in-place drop reads as nothing to drop (a live word of 0).
-            words := record_words(&mut c, base_type(&mut c, ty));
-            get(&mut c, slot, "%rcx");
-            for j in words {
-                o(&mut c, "movq $0,");
-                on(&mut c, j * 8);
-                o(&mut c, "(%rcx)\n");
+            // The bytes moved: the place they came from (a field held inline, an element) is left
+            // all zero, which its holder's in-place drop reads as nothing to drop (a live byte of 0).
+            exact := record_bytes(&mut c, base_type(&mut c, ty));
+            if (exact % 8) != 0 {
+                invoke(&mut c, "rt_zero", two(slot, imm(&mut c, exact)));
+            } else {
+                words := record_words(&mut c, base_type(&mut c, ty));
+                get(&mut c, slot, "%rcx");
+                for j in words {
+                    o(&mut c, "movq $0,");
+                    on(&mut c, j * 8);
+                    o(&mut c, "(%rcx)\n");
+                }
             }
         }
         get(&mut c, copy, "%rax");
@@ -47312,6 +47319,18 @@ fn live_word(c: &mut C, alias: u64) -> bool {
     index := ty_arg(&mut c, ty);
     d := &c.decls[index];
     return (d.drop != 0) && (d.is_enum == 0) && (d.c_layout == 0);
+}
+// Byte offset of the 1-byte drop-liveness flag: tucked right after the last field (inside tail
+// padding when alignment leaves room) for framed structs, or byte 0 of the trailing word when boxed.
+fn live_byte_offset(c: &mut C, alias: u64) -> u64 {
+    ty := base_type(&mut c, closure_record(&mut c, alias));
+    if !framable(&mut c, ty) {
+        di := ty_arg(&mut c, ty);
+        return c.decls[di].count * 8;
+    }
+    at := field_layout(&mut c, ty);
+    n := c.layout_offsets[at].len();
+    return c.layout_offsets[at][n - 2] / 2;
 }
 fn field_store(c: &mut C, base: u64, ty: u64, k: u64, value: u64) {
     if inline_field(&mut c, ty, k) {
@@ -50018,10 +50037,7 @@ fn array_elem_bytes(c: &mut C, alias: u64) -> u64 {
         return ffi_record_size(&mut c, ty_arg(&mut c, ty));
     }
     if framable(&mut c, ty) {
-        if (ty_kind(&mut c, ty) == 8) && (c.decls[type_decl(&c, ty)].is_packed != 0) {
-            return value_bytes(&mut c, ty);
-        }
-        return record_words(&mut c, ty) * 8;
+        return value_bytes(&mut c, ty);
     }
     if k == 19 {
         return 1;
@@ -51496,10 +51512,13 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base: Val, update_at: u6
         }
     }
     if live_word(&mut c, ty) {
+        loff := live_byte_offset(&mut c, ty);
         get(&mut c, n, "%rax");
-        o(&mut c, "movq $1,");
-        on(&mut c, (record_words(&mut c, ty) - 1) * 8);
-        o(&mut c, "(%rax)\n");
+        o(&mut c, "addq $");
+        on(&mut c, loff);
+        o(&mut c, ",%rax\n");
+        at := save(&mut c);
+        sized_store(&mut c, at, imm(&mut c, 1), 1);
     }
     own(&mut c, n, ty);
     root := place_of(&mut c, n);
@@ -84199,10 +84218,7 @@ fn emit_drops(c: &mut C) {
                                     pt := base_type(&mut c, t);
                                     over := label(&mut c);
                                     if live_word(&mut c, pt) {
-                                        o(&mut c, "cmpq $0,");
-                                        on(&mut c, 8 + (record_words(&mut c, pt) - 1) * 8);
-                                        o(&mut c, "(%r12)\n");
-                                        jump(&mut c, "je", over);
+                                        emit_test_live_r12(&mut c, 8 + live_byte_offset(&mut c, pt), over);
                                     }
                                     phook := drop_hook_symbol(&mut c, pt);
                                     if phook.len() != 0 {
@@ -84277,6 +84293,22 @@ fn emit_drops(c: &mut C) {
 // word that holds an owner by that owner's drop, an inline record or array by its own in-place
 // drop at its address. A zero owner word is an owner moved out (a partial move leaves 0 behind), so
 // the word's drop - which starts by testing for 0 - skips it. Nothing is freed.
+fn emit_test_live_r12(c: &mut C, off: u64, skip: u64) {
+    if sized_inline(&c, 1) {
+        o(&mut c, "leaq ");
+        on(&mut c, off);
+        o(&mut c, "(%r12),%rax\nmovzbq (%rax),%rax\ntestq %rax,%rax\n");
+        jump(&mut c, "jz", skip);
+        return;
+    }
+    o(&mut c, "leaq ");
+    on(&mut c, off);
+    o(&mut c, "(%r12),%rdi\nmovq $1,%rsi\nxorq %rdx,%rdx\n");
+    call_out(&mut c, "rt_load_sized");
+    o(&mut c, "testq %rax,%rax\n");
+    jump(&mut c, "jz", skip);
+    return;
+}
 fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
     wrapper := drop_in_place_symbol(&mut c, ty);
     sym := drop_step_symbol(wrapper.copy());
@@ -84320,10 +84352,7 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
     tail := label(&mut c);
     if live_word(&mut c, ty) {
         // Moved out of the place that held it: nothing is here to drop.
-        o(&mut c, "cmpq $0,");
-        on(&mut c, (record_words(&mut c, ty) - 1) * 8);
-        o(&mut c, "(%r12)\n");
-        jump(&mut c, "je", done);
+        emit_test_live_r12(&mut c, live_byte_offset(&mut c, ty), done);
     }
     if hook.len() != 0 {
         o(&mut c, "movq %r12,%rdi\n");

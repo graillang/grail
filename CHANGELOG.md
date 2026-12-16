@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Phase 1F-2a — Compact 1-byte `impl Drop` `live_byte` in tail padding & exact array element strides (`compiler/native.grl`):**
+  - Replaced the trailing 8-byte `live_word` (and forced 8-byte alignment) on `impl Drop` structs with a 1-byte `live_byte` tucked directly after fields inside tail padding when alignment leaves room (0 bytes overhead on aligned structs like `{ fd: u64, flags: u32 }`; `{ tag: u8 } impl Drop` shrinks from 16B/align-8 to 2B/align-1; empty `impl Drop` shrinks from 8B/align-8 to 1B/align-1).
+  - Switched interior moved-out zeroing in `materialise` to exact byte counts via `rt_zero` when `size % 8 != 0` so partial moves never clobber adjacent fields in compact/packed structs or arrays.
+  - Switched `array_elem_bytes` for framable structs to exact `value_bytes` so `size_of<[N]T>() == N * size_of<T>()` holds universally (e.g., `[4]SmallDrop` shrinks from 64B to 8B).
+  - Added `phase1f-live-byte-and-array-stride` regression test (verified in both dev native and `--release` LLVM), verified 3,312/3,312 `test-native`, `interface-test`, `release-positions-test`, and bit-identical self-hosting.
 - **Phase 1F-1 — Universal 1-byte `bool` & optimal non-`@c` struct field reordering (`compiler/native.grl`, `compiler/types.grl`):**
   - Unified `bool` storage width to **1 byte** across `narrow_width`, `subword`, `array_elem_bytes`, and `ptr_stride` (matching `size_of<bool>() == 1` and `mir.grl`/`llvm_mir.grl`/`native_mir.grl`), making `[N]bool`, `*bool`, and struct `bool` fields 8x denser.
   - Enabled stable descending-alignment field reordering in `field_layout` (matching `types::compute_struct_layout`) for non-`@c`, non-`@packed`, non-enum, non-closure-env structs while keeping `@c`/`@packed` structs strictly in declaration order, and updated `static_bake_fields` to serialize reordered structs in ascending byte-offset order.
