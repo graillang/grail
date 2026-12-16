@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Semantic refinement prover and validator upgrade (`compiler/native.grl`, `compiler/validate.grl`):**
+  - Replaced rigid token-shape atom parsing with balanced parenthesized, commutative (`c + x`), and wrap-sound same-sign chained (`x + 1 + 2`, `n - 1 - 1`) linear expression parsing across predicates, guards, indexing, and `for` ranges (including inclusive `a..=b`).
+  - Added `!=` comparison atoms (`u != 0` / `!(u == 0)` implies `0 < u` on `u64` / `.len()`, never on signed types; `where x != 0` / `where a != b` discharged from `<`, `>`, or `!=` facts) and De Morgan negation for `!(a || b)` and `else` / early-return guards (`if a || b { return; }`).
+  - Fixed an off-by-one bug in `pv_negation` where `!(a < b + k)` emitted `b <= a - k - 1` instead of `b <= a - k`.
+  - Propagated linear-offset bindings (`j := i + 1`, `last := v.len() - 1`), slice/borrow length facts (`&v`, `v[..]`, `v[..k]`, `v[0..k]`, `v[L..]`, `v[L..k]`), `assert(...)` facts in `compiler/validate.grl`, and late no-wrap unification (`pv_resync_opaque`).
+  - Added multi-hop variable-alias and linear-shift closure (`pv_eq_closure` / `pv_resolve`) for `% k == 0`, `.is_finite()`, `.is_nan()`, and static contradiction checks; added Fourier-Motzkin transitive inequality survival across overwrites (`pv_ir_wrote` / `validate::settle`) and wrap-safe constant self-update shifting (`x += c`, `x -= c`).
+  - Replaced cubic all-pairs Floyd-Warshall in `pv_implies` and repeated queries in `pv_nw` with connected-component single-source Bellman-Ford (term cap `20 -> 48`, deduplicated fact cap `64 -> 128`), eliminating silent proof collapse in large functions while cutting compiler peak range-proof steps by ~4x and raising accepted benchmark check removals from 1,786 to 2,161.
 - **Ergonomics & checked `@pure` effect**:
   - Added `mut` parameters on functions, methods (`mut self`, `mut x: T`), interface default methods, and closures (`|mut x| ...`), making parameter bindings locally mutable without re-shadowing (`mut x := x`).
   - Added closure-friendly, zero-`ctx` concurrency APIs in `lib/sync.grl`: `Mutex::lock`, `try_lock`, `recover`, `lock_by`, `sync::lock`, `sync::try_lock`, `sync::recover`, `sync::lock_pair`, `RwLock::read`, `write`, `try_read`, `try_write`, `read_by`, `write_by`, `recover`, and `Semaphore::acquire`, while preserving `@no_block`, `Owned` return safety, and invariant-lifetime non-escape guarantees.

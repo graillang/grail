@@ -346,6 +346,66 @@ fn form(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, name
     }
     return false;
 }
+// Whether `name` is declared with a signed integer or float type in the enclosing function
+// (conservatively returns true for non-length dotted field paths so signed fields never get `!= 0 => > 0`).
+fn is_signed_name(t: &lexer::Token[], src: &[u8], at: u64, name: &[u8]) -> bool {
+    if (name.len() == 0) || (name[0] == 35) {
+        return false;
+    }
+    for j in name.len() {
+        if name[j] == 46 {
+            return true;
+        }
+    }
+    mut i := at;
+    while i > 0 {
+        i -= 1;
+        if is_word(&t, &src, i, "fn") {
+            // Check parameters right after `fn name(`.
+            mut p := i + 1;
+            while (p < t.len()) && (kind(&t, p) != 40) && (kind(&t, p) != 123) {
+                p += 1;
+            }
+            if kind(&t, p) == 40 {
+                mut pd: i64 = 1;
+                p += 1;
+                while (p < t.len()) && (pd > 0) {
+                    kp := kind(&t, p);
+                    if kp == 40 { pd += 1; }
+                    if kp == 41 { pd -= 1; }
+                    if (pd == 1) && is_word(&t, &src, p, name) && (kind(&t, p + 1) == 58) {
+                        mut tyi := p + 2;
+                        if kind(&t, tyi) == 38 { tyi += 1; }
+                        if is_word(&t, &src, tyi, "mut") { tyi += 1; }
+                        if is_word(&t, &src, tyi, "i8") || is_word(&t, &src, tyi, "i16") || is_word(&t, &src, tyi, "i32")
+                            || is_word(&t, &src, tyi, "i64") || is_word(&t, &src, tyi, "f32") || is_word(&t, &src, tyi, "f64") {
+                            return true;
+                        }
+                        return false;
+                    }
+                    p += 1;
+                }
+            }
+            return false;
+        }
+        if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 58) && ((i == 0) || (kind(&t, i - 1) != 46)) {
+            mut tyi := i + 2;
+            if kind(&t, tyi) == 38 { tyi += 1; }
+            if is_word(&t, &src, tyi, "mut") { tyi += 1; }
+            if is_word(&t, &src, tyi, "i8") || is_word(&t, &src, tyi, "i16") || is_word(&t, &src, tyi, "i32")
+                || is_word(&t, &src, tyi, "i64") || is_word(&t, &src, tyi, "f32") || is_word(&t, &src, tyi, "f64") {
+                return true;
+            }
+        }
+        if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 261) {
+            // `name := -...` or `name := 1.0`
+            if (kind(&t, i + 2) == 45) || (kind(&t, i + 2) == 5) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 // One comparison `A op B`, or its negation, as facts holding from `from`.
 fn compare(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, negate: bool, facts: &mut Fact[], from: u64) -> bool {
     mut lo := lo0;
@@ -378,13 +438,16 @@ fn compare(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, n
     }
     mut op := kind(&t, at);
     if !negate && (op == 258) && (literal(&t, &src, hi - 1) == 0) && (at + 2 == hi) {
-        // `a % K == 0`: a divisibility fact, kept apart from the bounds as "%a" / "K".
-        for m in lo..at {
-            if (kind(&t, m) == 37) && (m + 2 == at) && (literal(&t, &src, m + 1) > 0) {
+        // `a % K == 0` / `(a % K) == 0`: a divisibility fact, kept apart as "%a" / "K".
+        mut mlo := lo;
+        mut mhi := at;
+        strip(&t, &braces, &mut mlo, &mut mhi);
+        for m in mlo..mhi {
+            if (kind(&t, m) == 37) && (m + 2 == mhi) && (literal(&t, &src, m + 1) > 0) {
                 mut an := u8[];
                 mut ao: i64 = 0;
                 mut side := Fact[];
-                if form(&t, &src, &braces, lo, m, &mut an, &mut ao, &mut side, from) && (ao == 0) && (an.len() != 0) {
+                if form(&t, &src, &braces, mlo, m, &mut an, &mut ao, &mut side, from) && (ao == 0) && (an.len() != 0) {
                     mut key := u8[];
                     key.push(37);
                     key.append(an);
@@ -398,7 +461,29 @@ fn compare(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, n
         if op == 60 { op = 270; } else if op == 62 { op = 269; } else if op == 269 { op = 62; } else if op == 270 { op = 60; } else if op == 258 { op = 259; } else { op = 258; }
     }
     if op == 259 {
-        return false;
+        mut an := u8[];
+        mut ao: i64 = 0;
+        mut bn := u8[];
+        mut bo: i64 = 0;
+        mut side := Fact[];
+        if !form(&t, &src, &braces, lo, at, &mut an, &mut ao, &mut side, from) || !form(&t, &src, &braces, at + 1, hi, &mut bn, &mut bo, &mut side, from) {
+            return false;
+        }
+        for s in side.len() {
+            facts.push(Fact { x: side[s].x.copy(), y: side[s].y.copy(), c: side[s].c, from: from, whole_lo: 0, whole_hi: 0 });
+        }
+        // `u != 0` / `0 != u` on unsigned terms gives `1 <= u`.
+        if (an.len() != 0) && (ao == 0) && (bn.len() == 0) && (bo == 0) && (an[0] != 126) && !is_signed_name(&t, &src, from, an) {
+            facts.push(Fact { x: u8[], y: an.copy(), c: -1, from: from, whole_lo: 0, whole_hi: 0 });
+        } else if (bn.len() != 0) && (bo == 0) && (an.len() == 0) && (ao == 0) && (bn[0] != 126) && !is_signed_name(&t, &src, from, bn) {
+            facts.push(Fact { x: u8[], y: bn.copy(), c: -1, from: from, whole_lo: 0, whole_hi: 0 });
+        }
+        // Explicit `a != b + k` kept as "^a" / "b" / k for `terms_ok(rel == 6)`.
+        mut ne_k := u8[];
+        ne_k.push(94);
+        ne_k.append(an);
+        facts.push(Fact { x: ne_k, y: bn.copy(), c: add(bo, 0 - ao), from: from, whole_lo: 0, whole_hi: 0 });
+        return true;
     }
     mut an := u8[];
     mut ao: i64 = 0;
@@ -459,15 +544,23 @@ fn condition(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64,
             mut a := start;
             mut b := i;
             strip(&t, &braces, &mut a, &mut b);
-            if (b == a + 5) && !negate && (kind(&t, a) == 1) && (kind(&t, a + 1) == 46) && is_word(&t, &src, a + 2, "is_finite") && (kind(&t, a + 3) == 40) {
-                // `x.is_finite()`: kept as "!x".
-                mut key := u8[];
-                key.push(33);
-                key.append(text(&t, &src, a));
-                facts.push(Fact { x: key, y: u8[], c: 0, from: from, whole_lo: 0, whole_hi: 0 });
+            if (b >= a + 5) && !negate && (kind(&t, b - 4) == 46) && (is_word(&t, &src, b - 3, "is_finite") || is_word(&t, &src, b - 3, "is_nan")) && (kind(&t, b - 2) == 40) && (kind(&t, b - 1) == 41) {
+                mut rlo := a;
+                mut rhi := b - 4;
+                strip(&t, &braces, &mut rlo, &mut rhi);
+                if (rhi == rlo + 1) && (kind(&t, rlo) == 1) {
+                    mut key := u8[];
+                    if is_word(&t, &src, b - 3, "is_nan") {
+                        key.push(63);
+                    } else {
+                        key.push(33);
+                    }
+                    key.append(text(&t, &src, rlo));
+                    facts.push(Fact { x: key, y: u8[], c: 0, from: from, whole_lo: 0, whole_hi: 0 });
+                }
             } else if (b > a) && (kind(&t, a) == 33) {
-                // `!(c)` flips what this conjunct says.
-                compare(&t, &src, &braces, a + 1, b, !negate, &mut facts, from);
+                // `!(c)` flips what this conjunct says (including De Morgan `!(a || b)`).
+                condition(&t, &src, &braces, a + 1, b, !negate, &mut facts, from);
             } else {
                 compare(&t, &src, &braces, start, i, negate, &mut facts, from);
             }
@@ -733,7 +826,104 @@ fn binding(t: &lexer::Token[], src: &[u8], braces: &u64[], s0: u64, pos: u64, fa
     if form(&t, &src, &braces, e, end, &mut nm, &mut off, &mut side, end) {
         facts.push(Fact { x: name.copy(), y: nm.copy(), c: off, from: end, whole_lo: 0, whole_hi: 0 });
         facts.push(Fact { x: nm.copy(), y: name.copy(), c: 0 - off, from: end, whole_lo: 0, whole_hi: 0 });
+        if (off == 0) && (nm.len() != 0) && (nm[0] != 35) && (nm[0] != 126) && !same(name, nm) {
+            ln := len_of(name);
+            other := len_of(nm);
+            facts.push(Fact { x: ln.copy(), y: other.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
+            facts.push(Fact { x: other.copy(), y: ln.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
+        }
         return true;
+    }
+    // `s := &v` / `s := &mut v`: same length as `v`.
+    mut slo := e;
+    mut shi := end;
+    strip(&t, &braces, &mut slo, &mut shi);
+    if (slo < shi) && (kind(&t, slo) == 38) {
+        slo += 1;
+        if (slo < shi) && is_word(&t, &src, slo, "mut") {
+            slo += 1;
+        }
+        strip(&t, &braces, &mut slo, &mut shi);
+    }
+    if (slo > e) && (shi == slo + 1) && (kind(&t, slo) == 1) {
+        other_name := text(&t, &src, slo);
+        if !same(name, other_name) {
+            ln := len_of(name);
+            other := len_of(other_name);
+            facts.push(Fact { x: ln.copy(), y: other.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
+            facts.push(Fact { x: other.copy(), y: ln.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
+            return true;
+        }
+    }
+    // `s := [&[mut]] v[lo..hi]`: slice length and range bounds.
+    if (slo + 3 < shi) && (kind(&t, shi - 1) == 93) {
+        mut br := 0;
+        mut bd: i64 = 0;
+        for bi in slo..(shi - 1) {
+            bk := kind(&t, bi);
+            if (bk == 40) || (bk == 91) || (bk == 123) {
+                if (bk == 91) && (bd == 0) && (br == 0) { br = bi; }
+                bd += 1;
+            } else if (bk == 41) || (bk == 93) || (bk == 125) {
+                bd -= 1;
+            }
+        }
+        if (br > slo) && (bd == 1) {
+            mut bname := u8[];
+            mut boff: i64 = 0;
+            mut bside := Fact[];
+            if form(&t, &src, &braces, slo, br, &mut bname, &mut boff, &mut bside, end) && (boff == 0) && (bname.len() != 0) && (bname[0] != 35) && !same(bname, name) {
+                mut dots := 0;
+                mut d2: i64 = 0;
+                for di in (br + 1)..(shi - 2) {
+                    dk := kind(&t, di);
+                    if (dk == 40) || (dk == 91) || (dk == 123) { d2 += 1; }
+                    else if (dk == 41) || (dk == 93) || (dk == 125) { d2 -= 1; }
+                    else if (d2 == 0) && (dk == 46) && (kind(&t, di + 1) == 46) && (dots == 0) { dots = di; }
+                }
+                if (dots != 0) && (kind(&t, dots + 2) != 61) {
+                    ln := len_of(name);
+                    blen := len_of(bname);
+                    rlo_s := br + 1;
+                    rlo_e := dots;
+                    rhi_s := dots + 2;
+                    rhi_e := shi - 1;
+                    if (rlo_s == rlo_e) && (rhi_s == rhi_e) {
+                        facts.push(Fact { x: ln.copy(), y: blen.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
+                        facts.push(Fact { x: blen.copy(), y: ln.copy(), c: 0, from: end, whole_lo: 0, whole_hi: 0 });
+                        return true;
+                    }
+                    if rhi_s == rhi_e {
+                        lv := fold(&t, &src, &braces, rlo_s, rlo_e);
+                        if lv >= 0 {
+                            facts.push(Fact { x: u8[], y: blen.copy(), c: 0 - lv, from: end, whole_lo: 0, whole_hi: 0 });
+                            facts.push(Fact { x: ln.copy(), y: blen.copy(), c: 0 - lv, from: end, whole_lo: 0, whole_hi: 0 });
+                            facts.push(Fact { x: blen.copy(), y: ln.copy(), c: lv, from: end, whole_lo: 0, whole_hi: 0 });
+                            return true;
+                        }
+                    }
+                    mut hn := u8[];
+                    mut ho: i64 = 0;
+                    mut hside := Fact[];
+                    if form(&t, &src, &braces, rhi_s, rhi_e, &mut hn, &mut ho, &mut hside, end) {
+                        if rlo_s == rlo_e {
+                            facts.push(Fact { x: hn.copy(), y: blen.copy(), c: 0 - ho, from: end, whole_lo: 0, whole_hi: 0 });
+                            facts.push(Fact { x: ln.copy(), y: hn.copy(), c: ho, from: end, whole_lo: 0, whole_hi: 0 });
+                            facts.push(Fact { x: hn.copy(), y: ln.copy(), c: 0 - ho, from: end, whole_lo: 0, whole_hi: 0 });
+                            return true;
+                        }
+                        lv := fold(&t, &src, &braces, rlo_s, rlo_e);
+                        if lv >= 0 {
+                            facts.push(Fact { x: u8[], y: hn.copy(), c: add(ho, 0 - lv), from: end, whole_lo: 0, whole_hi: 0 });
+                            facts.push(Fact { x: hn.copy(), y: blen.copy(), c: 0 - ho, from: end, whole_lo: 0, whole_hi: 0 });
+                            facts.push(Fact { x: ln.copy(), y: hn.copy(), c: add(ho, 0 - lv), from: end, whole_lo: 0, whole_hi: 0 });
+                            facts.push(Fact { x: hn.copy(), y: ln.copy(), c: add(lv, 0 - ho), from: end, whole_lo: 0, whole_hi: 0 });
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
     }
     // `x := f(args);` with `f` declared in this file: its checked postconditions, about `result` and
     // its parameters, hold of x and the arguments.
@@ -1219,6 +1409,57 @@ fn gather(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &mut F
                     continue;
                 }
             }
+            if ((s == o + 1) || (kind(&t, s - 1) == 59) || (kind(&t, s - 1) == 125)) && is_word(&t, &src, s, "assert") && (kind(&t, s + 1) == 40) {
+                mut cp := s + 2;
+                mut pd: i64 = 1;
+                mut has_call := false;
+                while (cp < pos) && (pd > 0) {
+                    kc := kind(&t, cp);
+                    if kc == 40 {
+                        // Allow only `.len()`, `.is_finite()`, `.is_nan()` inside assert.
+                        pure := (cp >= 2) && (kind(&t, cp - 2) == 46)
+                            && (is_word(&t, &src, cp - 1, "len") || is_word(&t, &src, cp - 1, "is_finite") || is_word(&t, &src, cp - 1, "is_nan"));
+                        if !pure && (cp > s + 1) && (kind(&t, cp - 1) == 1) {
+                            has_call = true;
+                        }
+                        pd += 1;
+                    } else if kc == 41 {
+                        pd -= 1;
+                    } else if (kc == 38) && is_word(&t, &src, cp + 1, "mut") {
+                        has_call = true;
+                    }
+                    if pd > 0 { cp += 1; }
+                }
+                if (pd == 0) && (cp + 1 < pos) && (kind(&t, cp + 1) == 59) && !has_call {
+                    condition(&t, &src, &braces, s + 2, cp, false, &mut facts, cp + 2);
+                    s = cp + 2;
+                    continue;
+                }
+            }
+            if ((s == o + 1) || (kind(&t, s - 1) == 59) || (kind(&t, s - 1) == 125)) && (kind(&t, s) == 1) {
+                // Direct constant increment `x += L;` or `x = x + L;` on an unsigned local gives `L <= x`.
+                mut inc_v: i64 = -1;
+                mut inc_end: u64 = 0;
+                if (kind(&t, s + 1) == 262) && (s + 3 < pos) && (kind(&t, s + 3) == 59) {
+                    inc_v = literal(&t, &src, s + 2);
+                    inc_end = s + 4;
+                } else if (kind(&t, s + 1) == 61) && (s + 5 < pos) && (kind(&t, s + 5) == 59) && (kind(&t, s + 3) == 43) {
+                    nm0 := text(&t, &src, s);
+                    if is_word(&t, &src, s + 2, nm0) {
+                        inc_v = literal(&t, &src, s + 4);
+                        inc_end = s + 6;
+                    } else if is_word(&t, &src, s + 4, nm0) {
+                        inc_v = literal(&t, &src, s + 2);
+                        inc_end = s + 6;
+                    }
+                }
+                if (inc_v > 0) && (inc_end <= pos) {
+                    nm0 := text(&t, &src, s);
+                    if !is_signed_name(&t, &src, s, nm0) {
+                        facts.push(Fact { x: u8[], y: nm0, c: 0 - inc_v, from: inc_end, whole_lo: 0, whole_hi: 0 });
+                    }
+                }
+            }
             if ((s == o + 1) || (kind(&t, s - 1) == 59) || (kind(&t, s - 1) == 125)) && binding(&t, &src, &braces, s, pos, &mut facts, contracts) {
                 s += 1;
                 continue;
@@ -1260,24 +1501,29 @@ fn gather(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &mut F
                     }
                 }
                 mut lo := hs + 3;
+                mut inclusive := false;
                 if dots != 0 {
                     lo = dots + 2;
-                    if kind(&t, lo) != 61 {
-                        mut an := u8[];
-                        mut ao: i64 = 0;
-                        mut side := Fact[];
-                        if form(&t, &src, &braces, hs + 3, dots, &mut an, &mut ao, &mut side, o) {
-                            facts.push(Fact { x: an.copy(), y: v.copy(), c: 0 - ao, from: o, whole_lo: o, whole_hi: close });
-                        }
+                    if kind(&t, lo) == 61 {
+                        inclusive = true;
+                        lo += 1;
+                    }
+                    mut an := u8[];
+                    mut ao: i64 = 0;
+                    mut side := Fact[];
+                    if form(&t, &src, &braces, hs + 3, dots, &mut an, &mut ao, &mut side, o) {
+                        facts.push(Fact { x: an.copy(), y: v.copy(), c: 0 - ao, from: o, whole_lo: o, whole_hi: close });
                     }
                 }
-                if (dots == 0) || (kind(&t, lo) != 61) {
+                if true {
                     mut en := u8[];
                     mut eo: i64 = 0;
                     mut side := Fact[];
                     if form(&t, &src, &braces, lo, o, &mut en, &mut eo, &mut side, o) {
-                        facts.push(Fact { x: v.copy(), y: en.copy(), c: eo - 1, from: o, whole_lo: o, whole_hi: close });
-                    } else if (o == lo + 3) && (kind(&t, lo + 1) == 42) && (kind(&t, lo) == 1) && (kind(&t, lo + 2) == 1) {
+                        mut adj := eo - 1;
+                        if inclusive { adj = eo; }
+                        facts.push(Fact { x: v.copy(), y: en.copy(), c: adj, from: o, whole_lo: o, whole_hi: close });
+                    } else if !inclusive && (o == lo + 3) && (kind(&t, lo + 1) == 42) && (kind(&t, lo) == 1) && (kind(&t, lo + 2) == 1) {
                         // `for v in a * b {`: below the product symbol "*a*b" (push_loop's spelling).
                         mut p := u8[];
                         p.push(42);
@@ -1335,48 +1581,236 @@ fn gather(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &mut F
     }
     return true;
 }
-// Keep the facts nothing between where they start and `at` can change: the names they relate, a
-// length's sequence, the loops between them that run again, and a `for` header's own loop body.
-fn settle(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &Fact[], loops: &u64[], out: &mut Fact[]) {
-    for f in facts.len() {
-        mut ok := true;
-        for side in 2 {
-            mut name := facts[f].x.copy();
-            if side == 1 { name = facts[f].y.copy(); }
-            if (name.len() == 0) || (name[0] == 126) { continue; }
-            mut seq := false;
-            if (name[0] == 37) || (name[0] == 33) {
-                name = name[1..].copy();
-            } else if (side == 1) && (facts[f].x.len() != 0) && (facts[f].x[0] == 37) {
-                // The divisor of a "%a" fact is a literal.
+// Whether every write to scalar `name` in `[lo, at)` is a straight-line constant step
+// (`name += L;`, `name -= L;`, `name = name + L;`, `name = name - L;`) in a block that directly
+// encloses `at`. Returns true with the total delta when at least one step occurred and no other
+// write, loan or rebinding touched `name`.
+fn step_offset(t: &lexer::Token[], src: &[u8], braces: &u64[], name: &[u8], lo: u64, at: u64, delta: &mut i64) -> bool {
+    delta.* = 0;
+    if (name.len() == 0) || (braces.len() == 0) {
+        return false;
+    }
+    for j in name.len() {
+        if name[j] == 46 {
+            return false;
+        }
+    }
+    if is_signed_name(&t, &src, at, name) {
+        return false;
+    }
+    mut steps := 0;
+    mut i := lo;
+    while i < at {
+        if !names(&t, &src, i, name) {
+            i += 1;
+            continue;
+        }
+        n := kind(&t, i + 1);
+        if binds(&t, &src, i) || (n == 261) {
+            b := enclosing(&t, i);
+            if (b > lo) && (b < braces.len()) && (braces[b] != 0) && (braces[b] <= at) {
+                i = braces[b];
                 continue;
             }
-            if (name.len() > 5) && (name[0] == 35) {
-                seq = true;
-                name = name[5..].copy();
+            return false;
+        }
+        if (i > 0) && is_word(&t, &src, i - 1, "mut") {
+            return false;
+        }
+        if (n == 61) || ((262 <= n) && (n <= 268)) || (n == 275) || (n == 277) || (n == 278) {
+            // Must be a top-level statement in a block that contains `at` (never inside an `if`/loop before `at`).
+            b := enclosing(&t, i);
+            if (b == 0) || (b >= braces.len()) || (braces[b] == 0) || (braces[b] <= at) {
+                return false;
             }
-            // A fact `v - y <= c` bounds v from above: lowering v keeps it true.
-            up := side == 0;
-            mut partner := u8[];
-            if seq {
-                partner = twin(&facts, name);
+            if !((i == b + 1) || (kind(&t, i - 1) == 59) || (kind(&t, i - 1) == 125)) {
+                return false;
             }
-            grows := side == 1;
-            if writes_with(&t, &src, &braces, name, facts[f].from, at, seq, up, partner, grows) {
-                ok = false;
+            mut step: i64 = 0;
+            mut end_stmt: u64 = 0;
+            if ((n == 262) || (n == 263)) && (i + 3 < at) && (kind(&t, i + 3) == 59) {
+                v := literal(&t, &src, i + 2);
+                if v <= 0 { return false; }
+                step = v;
+                if n == 263 { step = 0 - v; }
+                end_stmt = i + 4;
+            } else if (n == 61) && (i + 5 < at) && (kind(&t, i + 5) == 59) && ((kind(&t, i + 3) == 43) || (kind(&t, i + 3) == 45)) {
+                op := kind(&t, i + 3);
+                if is_word(&t, &src, i + 2, name) {
+                    v := literal(&t, &src, i + 4);
+                    if v <= 0 { return false; }
+                    step = v;
+                    if op == 45 { step = 0 - v; }
+                    end_stmt = i + 6;
+                } else if (op == 43) && is_word(&t, &src, i + 4, name) {
+                    v := literal(&t, &src, i + 2);
+                    if v <= 0 { return false; }
+                    step = v;
+                    end_stmt = i + 6;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
             }
-            if (facts[f].whole_hi != 0) && writes_with(&t, &src, &braces, name, facts[f].whole_lo, facts[f].whole_hi, seq, up, partner, grows) {
-                ok = false;
+            delta.* = add(delta.*, step);
+            if (delta.* >= LIMIT) || (delta.* <= 0 - LIMIT) {
+                return false;
             }
-            for l in loops.len() {
-                o := loops[l];
-                if (o > facts[f].from) && (o < at) && writes_with(&t, &src, &braces, name, o, braces[o], seq, up, partner, grows) {
+            steps += 1;
+            i = end_stmt;
+            continue;
+        }
+        if (n == 46) && (kind(&t, i + 3) == 40) && !is_word(&t, &src, i + 2, "len") && !is_word(&t, &src, i + 2, "copy") {
+            return false;
+        }
+        i += 1;
+    }
+    return steps > 0;
+}
+fn side_killed(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, f: &Fact, side: u64, facts: &Fact[], loops: &u64[]) -> bool {
+    mut name := f.x.copy();
+    if side == 1 { name = f.y.copy(); }
+    if (name.len() == 0) || (name[0] == 126) { return false; }
+    mut seq := false;
+    if (name[0] == 37) || (name[0] == 33) || (name[0] == 94) || (name[0] == 63) {
+        name = name[1..].copy();
+        if name.len() == 0 { return false; }
+    } else if (side == 1) && (f.x.len() != 0) && (f.x[0] == 37) {
+        return false;
+    }
+    if (name.len() > 5) && (name[0] == 35) {
+        seq = true;
+        name = name[5..].copy();
+    }
+    up := side == 0;
+    mut partner := u8[];
+    if seq {
+        partner = twin(&facts, name);
+    }
+    grows := side == 1;
+    if writes_with(&t, &src, &braces, name, f.from, at, seq, up, partner, grows) {
+        return true;
+    }
+    if (f.whole_hi != 0) && writes_with(&t, &src, &braces, name, f.whole_lo, f.whole_hi, seq, up, partner, grows) {
+        return true;
+    }
+    for l in loops.len() {
+        o := loops[l];
+        if (o > f.from) && (o < at) && writes_with(&t, &src, &braces, name, o, braces[o], seq, up, partner, grows) {
+            return true;
+        }
+    }
+    return false;
+}
+// Keep the facts nothing between where they start and `at` can change: the names they relate, a
+// length's sequence, the loops between them that run again, and a `for` header's own loop body.
+// Also shifts straight-line constant steps (`x += c`) and projects transitive inequalities across
+// overwritten intermediates (`A - X <= c1`, `X - B <= c2` -> `A - B <= c1 + c2`).
+fn settle(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &Fact[], loops: &u64[], out: &mut Fact[]) {
+    mut fail_x := u64[];
+    mut fail_y := u64[];
+    for f in facts.len() {
+        kx := side_killed(&t, &src, &braces, at, &facts[f], 0, &facts, &loops);
+        ky := side_killed(&t, &src, &braces, at, &facts[f], 1, &facts, &loops);
+        fail_x.push(kx.u64());
+        fail_y.push(ky.u64());
+        if !kx && !ky {
+            out.push(Fact { x: facts[f].x.copy(), y: facts[f].y.copy(), c: facts[f].c, from: facts[f].from, whole_lo: 0, whole_hi: 0 });
+            continue;
+        }
+        // Straight-line constant step shift for non-special difference facts.
+        special := (facts[f].x.len() != 0) && ((facts[f].x[0] == 37) || (facts[f].x[0] == 33) || (facts[f].x[0] == 94) || (facts[f].x[0] == 63));
+        if !special && (facts[f].whole_hi == 0) {
+            mut ok := true;
+            mut dx: i64 = 0;
+            mut dy: i64 = 0;
+            if kx {
+                nm := facts[f].x.copy();
+                mut loop_hit := false;
+                for l in loops.len() {
+                    o := loops[l];
+                    if (o > facts[f].from) && (o < at) && writes(&t, &src, &braces, nm, o, braces[o], false, false) {
+                        loop_hit = true;
+                    }
+                }
+                if loop_hit || (nm.len() == 0) || (nm[0] == 35) || !step_offset(&t, &src, &braces, nm, facts[f].from, at, &mut dx) {
                     ok = false;
                 }
             }
+            if ok && ky {
+                nm := facts[f].y.copy();
+                mut loop_hit := false;
+                for l in loops.len() {
+                    o := loops[l];
+                    if (o > facts[f].from) && (o < at) && writes(&t, &src, &braces, nm, o, braces[o], false, false) {
+                        loop_hit = true;
+                    }
+                }
+                if loop_hit || (nm.len() == 0) || (nm[0] == 35) || !step_offset(&t, &src, &braces, nm, facts[f].from, at, &mut dy) {
+                    ok = false;
+                }
+            }
+            if ok {
+                nc := add(add(facts[f].c, dx), 0 - dy);
+                if (nc < LIMIT) && (nc > 0 - LIMIT) {
+                    out.push(Fact { x: facts[f].x.copy(), y: facts[f].y.copy(), c: nc, from: facts[f].from, whole_lo: 0, whole_hi: 0 });
+                }
+            }
         }
-        if ok {
-            out.push(Fact { x: facts[f].x.copy(), y: facts[f].y.copy(), c: facts[f].c, from: facts[f].from, whole_lo: 0, whole_hi: 0 });
+    }
+    // Fourier-Motzkin elimination over overwritten intermediate `X`:
+    // From `f1: A - X <= c1` (only X killed) and `f2: X - B <= c2` (only X killed), if X is
+    // untouched between `min(t1, t2)` and `max(t1, t2)` (and in any loop entered before `t_join`),
+    // then `A - B <= c1 + c2` held at `t_join = max(t1, t2)`.
+    mut emitted := 0;
+    for i in facts.len() {
+        if emitted >= 32 { break; }
+        if (fail_x[i] != 0) || (fail_y[i] == 0) { continue; }
+        if (facts[i].x.len() != 0) && ((facts[i].x[0] == 37) || (facts[i].x[0] == 33) || (facts[i].x[0] == 94) || (facts[i].x[0] == 63)) { continue; }
+        xmid := facts[i].y.copy();
+        if (xmid.len() == 0) || (xmid[0] == 126) { continue; }
+        for j in facts.len() {
+            if emitted >= 32 { break; }
+            if (fail_x[j] == 0) || (fail_y[j] != 0) { continue; }
+            if !same(facts[j].x, xmid) || same(facts[i].x, facts[j].y) { continue; }
+            mut t_lo := facts[i].from;
+            mut t_hi := facts[j].from;
+            if t_hi < t_lo {
+                tmp := t_lo;
+                t_lo = t_hi;
+                t_hi = tmp;
+            }
+            mut xnm := xmid.copy();
+            mut xseq := false;
+            if (xnm.len() > 5) && (xnm[0] == 35) {
+                xseq = true;
+                xnm = xnm[5..].copy();
+            }
+            if writes(&t, &src, &braces, xnm, t_lo, t_hi, xseq, false) {
+                continue;
+            }
+            mut loop_bad := false;
+            if (facts[i].whole_hi != 0) && writes(&t, &src, &braces, xnm, facts[i].whole_lo, facts[i].whole_hi, xseq, false) {
+                loop_bad = true;
+            }
+            if (facts[j].whole_hi != 0) && writes(&t, &src, &braces, xnm, facts[j].whole_lo, facts[j].whole_hi, xseq, false) {
+                loop_bad = true;
+            }
+            for l in loops.len() {
+                o := loops[l];
+                if (o < at) && ((facts[i].from < o) || (facts[j].from < o)) && writes(&t, &src, &braces, xnm, o, braces[o], xseq, false) {
+                    loop_bad = true;
+                }
+            }
+            if loop_bad { continue; }
+            nc := add(facts[i].c, facts[j].c);
+            if (nc >= LIMIT) || (nc <= 0 - LIMIT) { continue; }
+            cand := Fact { x: facts[i].x.copy(), y: facts[j].y.copy(), c: nc, from: t_hi, whole_lo: 0, whole_hi: 0 };
+            if !side_killed(&t, &src, &braces, at, &cand, 0, &facts, &loops) && !side_killed(&t, &src, &braces, at, &cand, 1, &facts, &loops) {
+                out.push(cand);
+                emitted += 1;
+            }
         }
     }
     return;
@@ -1431,7 +1865,7 @@ fn bound(facts: &Fact[], x: &[u8], y: &[u8]) -> i64 {
     mut nodes := u8[][];
     node(&mut nodes, "");
     for f in facts.len() {
-        if (facts[f].x.len() != 0) && ((facts[f].x[0] == 37) || (facts[f].x[0] == 33)) { continue; }
+        if (facts[f].x.len() != 0) && ((facts[f].x[0] == 37) || (facts[f].x[0] == 33) || (facts[f].x[0] == 94) || (facts[f].x[0] == 63)) { continue; }
         node(&mut nodes, facts[f].x);
         node(&mut nodes, facts[f].y);
     }
@@ -1441,7 +1875,7 @@ fn bound(facts: &Fact[], x: &[u8], y: &[u8]) -> i64 {
     mut to := u64[];
     mut w := i64[];
     for f in facts.len() {
-        if (facts[f].x.len() != 0) && ((facts[f].x[0] == 37) || (facts[f].x[0] == 33)) { continue; }
+        if (facts[f].x.len() != 0) && ((facts[f].x[0] == 37) || (facts[f].x[0] == 33) || (facts[f].x[0] == 94) || (facts[f].x[0] == 63)) { continue; }
         from.push(node(&mut nodes, facts[f].y));
         to.push(node(&mut nodes, facts[f].x));
         w.push(facts[f].c);
@@ -1501,7 +1935,7 @@ fn facts_at(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, extra: &Fac
     mut seen := u8[][];
     for i in names.len() {
         n := names[i].copy();
-        if (n.len() != 0) && (n[0] != 35) && (n[0] != 37) {
+        if (n.len() != 0) && (n[0] != 35) && (n[0] != 37) && (n[0] != 33) && (n[0] != 94) && (n[0] != 63) {
             field_facts(&t, &src, &braces, at, n, &mut out);
         }
         if (n.len() == 0) || (n[0] < 65) || (n[0] > 90) {
@@ -1935,11 +2369,11 @@ pub fn terms_ok(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, x: &[u8
     mut xo: i64 = 0;
     mut yn := u8[];
     mut yo: i64 = 0;
-    if !term(x, &mut xn, &mut xo) || !term(y, &mut yn, &mut yo) || (rel > 4) {
+    if !term(x, &mut xn, &mut xo) || !term(y, &mut yn, &mut yo) || (rel > 6) {
         return false;
     }
     // Over the reals a strict `<` is not `<= -1`: only k == 0 keeps the closure's answer exact.
-    if real && ((k != 0) || (xo != 0) || (yo != 0)) && (rel <= 2) {
+    if real && ((k != 0) || (xo != 0) || (yo != 0)) && ((rel <= 2) || (rel == 6)) {
         return false;
     }
     empty := Fact[];
@@ -1948,16 +2382,33 @@ pub fn terms_ok(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, x: &[u8
     want.push(yn.copy());
     facts := facts_at(&t, &src, &braces, at, &empty, &want, contracts);
     if rel == 4 {
-        // x is finite: a dominating `x.is_finite()`.
+        // x is finite: a literal, or equal to a term with a dominating `u.is_finite()`.
+        if (xn.len() == 0) || (xn[0] == 126) {
+            return true;
+        }
         for f in facts.len() {
-            if (facts[f].x.len() == xn.len() + 1) && (facts[f].x[0] == 33) && same(facts[f].x[1..], xn) {
-                return true;
+            if (facts[f].x.len() > 1) && (facts[f].x[0] == 33) {
+                u := facts[f].x[1..].copy();
+                if same(u, xn) || ((bound(&facts, xn, u) == 0) && (bound(&facts, u, xn) == 0)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if rel == 5 {
+        for f in facts.len() {
+            if (facts[f].x.len() > 1) && (facts[f].x[0] == 63) {
+                u := facts[f].x[1..].copy();
+                if same(u, xn) || ((bound(&facts, xn, u) == 0) && (bound(&facts, u, xn) == 0)) {
+                    return true;
+                }
             }
         }
         return false;
     }
     if rel == 3 {
-        // x % k == 0: x's exact value, or a divisibility fact with a multiple of k.
+        // x % k == 0: x's exact value, or a divisibility fact on x or an alias/multiple-shifted term.
         if (k <= 0) || (yn.len() != 0) || (yo != 0) {
             return false;
         }
@@ -1969,21 +2420,54 @@ pub fn terms_ok(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, x: &[u8
         if (hi == lo) && (hi >= 0) && (hi < LIMIT) {
             return (hi + xo) % k == 0;
         }
-        if xo % k != 0 {
-            return false;
-        }
         for f in facts.len() {
-            if (facts[f].x.len() == xn.len() + 1) && (facts[f].x[0] == 37) && same(facts[f].x[1..], xn) {
+            if (facts[f].x.len() > 1) && (facts[f].x[0] == 37) {
                 mut d: i64 = 0;
                 mut dn := u8[];
                 if term(facts[f].y, &mut dn, &mut d) && (dn.len() == 0) && (d > 0) && (d % k == 0) {
-                    return true;
+                    u := facts[f].x[1..].copy();
+                    if same(u, xn) {
+                        if xo % k == 0 { return true; }
+                    } else {
+                        d1 := bound(&facts, xn, u);
+                        d2 := bound(&facts, u, xn);
+                        if (d1 < LIMIT) && (d2 < LIMIT) && (d1 == 0 - d2) {
+                            tot := add(d1, xo);
+                            if (tot < LIMIT) && (tot > 0 - LIMIT) && (tot % k == 0) {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
         }
         return false;
     }
     mut c := add(add(yo, k), 0 - xo);
+    if rel == 6 {
+        // `x != y + k`: explicit `!=` fact, or `x < y + k`, or `y + k < x`.
+        if (c >= LIMIT) || (c <= 0 - LIMIT) {
+            return false;
+        }
+        for f in facts.len() {
+            if (facts[f].x.len() > 0) && (facts[f].x[0] == 94) {
+                u := facts[f].x[1..].copy();
+                if same(u, xn) && same(facts[f].y, yn) && (facts[f].c == c) {
+                    return true;
+                }
+                if same(u, yn) && same(facts[f].y, xn) && (facts[f].c == 0 - c) {
+                    return true;
+                }
+            }
+        }
+        if bound(&facts, xn, yn) <= add(c, -1) {
+            return true;
+        }
+        if bound(&facts, yn, xn) <= add(0 - c, -1) {
+            return true;
+        }
+        return false;
+    }
     if rel == 0 { c = add(c, -1); }
     if (c >= LIMIT) || (c <= 0 - LIMIT) || (bound(&facts, xn, yn) > c) {
         return false;

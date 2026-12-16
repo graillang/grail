@@ -577,7 +577,7 @@ struct LvMemo {
     file: u64
 }
 struct Atom {
-    // 0 `<`, 1 `<=`, 2 `==`, 3 `%`, 4 `finite`, 5 `nan`.
+    // 0 `<`, 1 `<=`, 2 `==`, 3 `%`, 4 `finite`, 5 `nan`, 6 `!=`.
     rel: u64,
     a: u8[],
     b: u8[],
@@ -13626,69 +13626,146 @@ fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut Atom[]) {
     }
     return;
 }
-// The atom at `at`, or false when the tokens there are not one this prover models. `>` is turned into
-// its `<` form with the operands swapped, so one shape covers every comparison.
-fn pv_atom(c: &mut C, at: u64, atom: &mut Atom, used: &mut u64) -> bool {
-    used.* = 0;
-    mut u1 := 0;
-    mut t1 := pv_term(&mut c, at, &mut u1);
-    if t1.len() == 0 {
-        return false;
+// Strip balanced outer parentheses from token span `[lo, hi)`.
+fn pv_strip_parens(c: &mut C, lo: &mut u64, hi: &mut u64) {
+    while (hi.* > lo.* + 1) && (kind_at(&mut c, lo.*) == 40) && (kind_at(&mut c, hi.* - 1) == 41) {
+        mut depth: i64 = 0;
+        mut whole := true;
+        mut i := lo.*;
+        while i < hi.* {
+            k := kind_at(&mut c, i);
+            if (k == 40) || (k == 91) || (k == 123) {
+                depth += 1;
+            }
+            if (k == 41) || (k == 93) || (k == 125) {
+                depth -= 1;
+                if (depth == 0) && (i + 1 != hi.*) {
+                    whole = false;
+                }
+            }
+            i += 1;
+        }
+        if !whole {
+            return;
+        }
+        lo.* += 1;
+        hi.* -= 1;
     }
-    mut i := at + u1;
-    // `x.is_finite()` / `x.is_nan()`
-    if (kind_at(&mut c, i) == 46) && (kind_at(&mut c, i + 2) == 40) && (kind_at(&mut c, i + 3) == 41) {
-        m := pv_tok(&mut c, i + 1);
-        mut rel := 4;
-        if same(m, "is_nan") {
-            rel = 5;
-        }
-        if same(m, "is_finite") || same(m, "is_nan") {
-            atom.* = Atom { rel: rel, a: t1, b: u8[], k: 0, ao: 0, bo: 0 };
-            used.* = (i + 4) - at;
-            return true;
-        }
-        return false;
-    }
-    // `a % k == 0`
-    if kind_at(&mut c, i) == 37 {
-        mut u2 := 0;
-        mut t2 := pv_term(&mut c, i + 1, &mut u2);
-        if !pv_digits(t2) {
-            return false;
-        }
-        mut j := i + 1 + u2;
-        if kind_at(&mut c, j) != 258 {
-            return false;
-        }
-        mut u3 := 0;
-        mut t3 := pv_term(&mut c, j + 1, &mut u3);
-        if !same(t3, "0") {
-            return false;
-        }
-        atom.* = Atom { rel: 3, a: t1, b: u8[], k: pv_number(t2), ao: 0, bo: 0 };
-        used.* = (j + 1 + u3) - at;
+    return;
+}
+// Negate a raw (unsettled) comparison atom: `!(a + ao < b + bo)` is `b + bo <= a + ao`, etc.
+fn pv_negate_raw(raw: &Atom, out: &mut Atom[]) -> bool {
+    if raw.rel == 0 {
+        out.push(Atom { rel: 1, a: raw.b.copy(), b: raw.a.copy(), k: 0, ao: raw.bo, bo: raw.ao });
         return true;
     }
-    // A constant added to the left side. It stays beside its term: whether `x + 1 < y` may be read as
-    // `x < y - 1` depends on whether `x + 1` can wrap, and that is settled where the facts are
-    // (pv_settle), not here.
-    mut left_k: i64 = 0;
-    if (kind_at(&mut c, i) == 43) || (kind_at(&mut c, i) == 45) {
-        lsign := kind_at(&mut c, i);
-        mut ul := 0;
-        tl := pv_term(&mut c, i + 1, &mut ul);
-        if !pv_digits(tl) {
-            return false;
-        }
-        left_k = pv_number(tl);
-        if lsign == 45 {
-            left_k = 0 - left_k;
-        }
-        i = i + 1 + ul;
+    if raw.rel == 1 {
+        out.push(Atom { rel: 0, a: raw.b.copy(), b: raw.a.copy(), k: 0, ao: raw.bo, bo: raw.ao });
+        return true;
     }
-    // A comparison. `>` swaps its operands, so `<`, `<=`, `==` and their mirrors share one shape.
-    op := kind_at(&mut c, i);
+    if raw.rel == 2 {
+        out.push(Atom { rel: 6, a: raw.a.copy(), b: raw.b.copy(), k: 0, ao: raw.ao, bo: raw.bo });
+        return true;
+    }
+    if raw.rel == 6 {
+        out.push(Atom { rel: 2, a: raw.a.copy(), b: raw.b.copy(), k: 0, ao: raw.ao, bo: raw.bo });
+        return true;
+    }
+    return false;
+}
+// Parse one comparison, divisibility (`a % k == 0`) or float-class (`x.is_finite()` / `x.is_nan()`)
+// atom spanning `[lo0, hi0)`. Supports parenthesized sides, commutative `c + x`, chained same-sign
+// constants, and `!=`.
+fn pv_atom_span(c: &mut C, lo0: u64, hi0: u64, atom: &mut Atom) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi {
+        return false;
+    }
+    // `x.is_finite()` / `x.is_nan()`
+    if (hi >= lo + 5) && (kind_at(&mut c, hi - 4) == 46) && (kind_at(&mut c, hi - 2) == 40) && (kind_at(&mut c, hi - 1) == 41) {
+        m := pv_tok(&mut c, hi - 3);
+        if same(m, "is_finite") || same(m, "is_nan") {
+            t1 := pv_span_term(&mut c, lo, hi - 4);
+            if t1.len() != 0 {
+                mut rel := 4;
+                if same(m, "is_nan") {
+                    rel = 5;
+                }
+                atom.* = Atom { rel: rel, a: t1, b: u8[], k: 0, ao: 0, bo: 0 };
+                return true;
+            }
+        }
+    }
+    // Locate the single top-level comparison operator in `[lo, hi)`.
+    mut depth: i64 = 0;
+    mut op_at := 0;
+    mut op_count := 0;
+    mut i := lo;
+    while i < hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        } else if depth == 0 {
+            if (k == 60) || (k == 62) {
+                // Touching `<<` or `>>` is a shift, not a comparison.
+                touching := ((i + 1 < hi) && (kind_at(&mut c, i + 1) == k) && (c.toks[i].end == c.toks[i + 1].start))
+                    || ((i > lo) && (kind_at(&mut c, i - 1) == k) && (c.toks[i - 1].end == c.toks[i].start));
+                if touching {
+                    return false;
+                }
+                op_at = i;
+                op_count += 1;
+            } else if (k == 269) || (k == 270) || (k == 258) || (k == 259) {
+                op_at = i;
+                op_count += 1;
+            } else if (k == 273) || (k == 274) || (k == 124) || (k == 61) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    if (op_count != 1) || (op_at <= lo) || (op_at + 1 >= hi) {
+        return false;
+    }
+    op := kind_at(&mut c, op_at);
+    // `a % k == 0` (also `(a % k) == 0`)
+    if op == 258 {
+        rhs := pv_span_term(&mut c, op_at + 1, hi);
+        if same(rhs, "0") {
+            mut llo := lo;
+            mut lhi := op_at;
+            pv_strip_parens(&mut c, &mut llo, &mut lhi);
+            mut d2: i64 = 0;
+            mut mod_at := 0;
+            mut j := llo;
+            while j < lhi {
+                kj := kind_at(&mut c, j);
+                if (kj == 40) || (kj == 91) || (kj == 123) {
+                    d2 += 1;
+                } else if (kj == 41) || (kj == 93) || (kj == 125) {
+                    d2 -= 1;
+                } else if (d2 == 0) && (kj == 37) {
+                    mod_at = j;
+                }
+                j += 1;
+            }
+            if (mod_at > llo) && (mod_at + 1 < lhi) {
+                t1 := pv_span_term(&mut c, llo, mod_at);
+                t2 := pv_span_term(&mut c, mod_at + 1, lhi);
+                if (t1.len() != 0) && pv_digits(t2) && (pv_number(t2) > 0) {
+                    atom.* = Atom { rel: 3, a: t1, b: u8[], k: pv_number(t2), ao: 0, bo: 0 };
+                    return true;
+                }
+            }
+        }
+    }
     mut rel := 99;
     mut flip := 0;
     if op == 60 {
@@ -13699,6 +13776,9 @@ fn pv_atom(c: &mut C, at: u64, atom: &mut Atom, used: &mut u64) -> bool {
     }
     if op == 258 {
         rel = 2;
+    }
+    if op == 259 {
+        rel = 6;
     }
     if op == 62 {
         rel = 0;
@@ -13711,28 +13791,17 @@ fn pv_atom(c: &mut C, at: u64, atom: &mut Atom, used: &mut u64) -> bool {
     if rel == 99 {
         return false;
     }
-    mut u2 := 0;
-    mut t2 := pv_term(&mut c, i + 1, &mut u2);
+    mut left_k: i64 = 0;
+    mut t1 := pv_span_term_off(&mut c, lo, op_at, &mut left_k);
+    if t1.len() == 0 {
+        return false;
+    }
+    mut kk: i64 = 0;
+    mut t2 := pv_span_term_off(&mut c, op_at + 1, hi, &mut kk);
     if t2.len() == 0 {
         return false;
     }
-    mut j := i + 1 + u2;
-    mut kk: i64 = 0;
-    if (kind_at(&mut c, j) == 43) || (kind_at(&mut c, j) == 45) {
-        sign := kind_at(&mut c, j);
-        mut u3 := 0;
-        mut t3 := pv_term(&mut c, j + 1, &mut u3);
-        if !pv_digits(t3) {
-            return false;
-        }
-        kk = pv_number(t3);
-        if sign == 45 {
-            kk = 0 - kk;
-        }
-        j = j + 1 + u3;
-    }
-    // Two literals are folded here, where no fact is needed: `16 - 1` is `15`. A difference below
-    // zero is a wrapped value this prover does not spell, so the atom is not read.
+    // Two literals are folded here, where no fact is needed: `16 - 1` is `15`.
     if (left_k != 0) && pv_literal(t1) {
         t1 = pv_fold(t1, left_k);
         left_k = 0;
@@ -13745,12 +13814,10 @@ fn pv_atom(c: &mut C, at: u64, atom: &mut Atom, used: &mut u64) -> bool {
         return false;
     }
     if flip != 0 {
-        // `x > y` is `y < x`, each side keeping its own constant.
         atom.* = Atom { rel: rel, a: t2, b: t1, k: 0, ao: kk, bo: left_k };
     } else {
         atom.* = Atom { rel: rel, a: t1, b: t2, k: 0, ao: left_k, bo: kk };
     }
-    used.* = j - at;
     return true;
 }
 // ---- arithmetic that may wrap (docs/design/refinements.md, "Arithmetic in a predicate") -----------
@@ -13864,30 +13931,123 @@ fn pv_nw(c: &mut C, facts: &Atom[], t: &[u8], o: i64) -> bool {
         decimal(&mut low, (0 - o).u64());
         return pv_implies_c(&mut c, &facts, 1, low, t, 0);
     }
-    for i in facts.len() {
-        if 2 < facts[i].rel {
+    // Single-source reversed Bellman-Ford from `t`: `dist[u]` is the least upper bound on `t - u`.
+    // If any `u64` term `y != t` in `t`'s component satisfies `t - y <= -o` (or `t - L <= 0` for a
+    // decimal literal `L`), then `t + o` cannot wrap.
+    mut terms := u8[][];
+    terms.push(u8[]);
+    ti := pv_term_index(&mut terms, t);
+    if ti == 999 {
+        return false;
+    }
+    mut qi := 1;
+    while (qi < terms.len()) && (terms.len() < 48) {
+        cur := terms[qi].copy();
+        qi += 1;
+        if pv_digits(cur) {
             continue;
         }
-        for side in 2 {
-            mut y := facts[i].a.copy();
-            if side == 1 {
-                y = facts[i].b.copy();
-            }
-            if (y.len() == 0) || same(y, t) {
+        for i in facts.len() {
+            r := facts[i].rel;
+            if (2 < r) || (facts[i].a.len() == 0) || (facts[i].b.len() == 0) {
                 continue;
             }
-            if !pv_u64_term(&mut c, y) {
-                continue;
+            if same(facts[i].a, cur) {
+                if pv_term_index(&mut terms, facts[i].b) == 999 {
+                    break;
+                }
+            } else if same(facts[i].b, cur) {
+                if pv_term_index(&mut terms, facts[i].a) == 999 {
+                    break;
+                }
             }
-            // A literal bound needs no room below it: the prover's literals and constants have at
-            // most fifteen digits (pv_digits), so `t <= L` already puts `t + o` far below `2^64`.
-            mut room := 0 - o;
-            if pv_digits(y) {
-                room = 0;
+        }
+    }
+    n := terms.len();
+    mut ef := u64[];
+    mut et := u64[];
+    mut ew := i64[];
+    for i in 1..n {
+        if pv_digits(terms[i]) {
+            v := pv_number(terms[i]);
+            // `terms[i] - 0 <= v` (rev: i -> 0 weight v) and `0 - terms[i] <= -v` (rev: 0 -> i weight -v).
+            ef.push(i);
+            et.push(0);
+            ew.push(v);
+            ef.push(0);
+            et.push(i);
+            ew.push(0 - v);
+        }
+    }
+    for i in facts.len() {
+        r := facts[i].rel;
+        if (2 < r) || (facts[i].a.len() == 0) || (facts[i].b.len() == 0) {
+            continue;
+        }
+        xi := pv_find_term(&terms, facts[i].a);
+        yi := pv_find_term(&terms, facts[i].b);
+        if (xi == 999) || (yi == 999) {
+            continue;
+        }
+        mut w := facts[i].k;
+        mut bad := 0;
+        if r == 0 {
+            w = pv_k_sum(w, 0.i64() - 1.i64(), &mut bad);
+        } else {
+            w = pv_k_sum(w, 0, &mut bad);
+        }
+        if bad != 0 {
+            continue;
+        }
+        // `x - y <= w` gives reversed edge `x -> y` of weight `w`.
+        ef.push(xi);
+        et.push(yi);
+        ew.push(w);
+        if r == 2 {
+            ef.push(yi);
+            et.push(xi);
+            ew.push(0 - w);
+        }
+    }
+    mut dist := i64[];
+    for i in n {
+        dist.push(pv_inf());
+    }
+    dist[ti] = 0;
+    mut steps := facts.len() * (n + 1) + n;
+    for round in n {
+        mut changed := false;
+        steps += ef.len();
+        for e in ef.len() {
+            du := dist[ef[e]];
+            if du != pv_inf() {
+                mut bad := 0;
+                nd := pv_k_sum(du, ew[e], &mut bad);
+                if (bad == 0) && (nd < dist[et[e]]) {
+                    dist[et[e]] = nd;
+                    changed = true;
+                }
             }
-            if pv_implies_c(&mut c, &facts, 1, t, y, room) {
-                return true;
-            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ab_charge(&mut c, AB_PROOF, steps);
+    for i in 1..n {
+        if (i == ti) || (dist[i] == pv_inf()) {
+            continue;
+        }
+        y := terms[i].copy();
+        if !pv_u64_term(&mut c, y) {
+            continue;
+        }
+        mut room := 0 - o;
+        if pv_digits(y) {
+            room = 0;
+        }
+        if dist[i] <= room {
+            return true;
         }
     }
     return false;
@@ -13913,23 +14073,39 @@ fn pv_side(c: &mut C, facts: &Atom[], t: &[u8], o: i64, k: &mut i64) -> u8[] {
     return pv_opaque(t, o);
 }
 // An atom as it was read, turned into a fact with the facts in scope: each side through pv_side.
+// On unsigned `u64` terms (including lengths), `x != 0` / `0 != x` settles to `0 < x`.
 fn pv_settle(c: &mut C, facts: &Atom[], raw: &Atom, out: &mut Atom[]) -> bool {
-    if (2 < raw.rel) || ((raw.ao == 0) && (raw.bo == 0)) {
+    if (2 < raw.rel) && (raw.rel != 6) {
         out.push(Atom { rel: raw.rel, a: raw.a.copy(), b: raw.b.copy(), k: raw.k, ao: 0, bo: 0 });
         return true;
     }
-    mut ka: i64 = 0;
-    mut kb: i64 = 0;
-    x := pv_side(&mut c, &facts, raw.a, raw.ao, &mut ka);
-    y := pv_side(&mut c, &facts, raw.b, raw.bo, &mut kb);
-    if (x.len() == 0) || (y.len() == 0) {
-        return false;
+    mut x := raw.a.copy();
+    mut y := raw.b.copy();
+    mut k := raw.k;
+    if (raw.ao != 0) || (raw.bo != 0) {
+        mut ka: i64 = 0;
+        mut kb: i64 = 0;
+        x = pv_side(&mut c, &facts, raw.a, raw.ao, &mut ka);
+        y = pv_side(&mut c, &facts, raw.b, raw.bo, &mut kb);
+        if (x.len() == 0) || (y.len() == 0) {
+            return false;
+        }
+        // `x + ka REL y + kb` is `x REL y + (kb - ka)`.
+        mut bad := 0;
+        k = pv_k_sum(pv_k_sum(raw.k, kb, &mut bad), 0 - ka, &mut bad);
+        if bad != 0 {
+            return false;
+        }
     }
-    // `x + ka REL y + kb` is `x REL y + (kb - ka)`.
-    mut bad := 0;
-    k := pv_k_sum(pv_k_sum(raw.k, kb, &mut bad), 0 - ka, &mut bad);
-    if bad != 0 {
-        return false;
+    if (raw.rel == 6) && (k == 0) && (c.pv_pred_mode == 0) {
+        if same(y, "0") && pv_u64_term(&mut c, x) {
+            out.push(Atom { rel: 0, a: copy_bytes("0"), b: x, k: 0, ao: 0, bo: 0 });
+            return true;
+        }
+        if same(x, "0") && pv_u64_term(&mut c, y) {
+            out.push(Atom { rel: 0, a: copy_bytes("0"), b: y, k: 0, ao: 0, bo: 0 });
+            return true;
+        }
     }
     out.push(Atom { rel: raw.rel, a: x, b: y, k: k, ao: 0, bo: 0 });
     return true;
@@ -13948,7 +14124,7 @@ fn pv_settle_all(c: &mut C, raws: &Atom[], facts: &mut Atom[], out: &mut Atom[])
         }
         for j in one.len() {
             got.push(copy_atom_value(&one[j]));
-            if work.len() < 64 {
+            if work.len() < 128 {
                 work.push(copy_atom_value(&one[j]));
             }
         }
@@ -13981,40 +14157,143 @@ fn pv_oblige_side(c: &mut C, facts: &Atom[], x: &[u8], o: i64, pa: i64, k: &mut 
     }
     return u8[];
 }
-// The atoms a predicate or a condition states, a conjunction only: a `||`, a `!` or an atom the
-// prover cannot read means "nothing proved", which is the safe answer.
-fn pv_atoms(c: &mut C, lo: u64, hi: u64, out: &mut Atom[]) -> bool {
+// Parse a negated span `!(...)`: single negated comparison, double negation, or De Morgan `!(A || B)`.
+fn pv_parse_negated(c: &mut C, lo0: u64, hi0: u64, out: &mut Atom[]) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi {
+        return false;
+    }
+    if kind_at(&mut c, lo) == 33 {
+        return pv_atoms(&mut c, lo + 1, hi, &mut out);
+    }
+    mut depth: i64 = 0;
+    mut has_or := false;
     mut i := lo;
-    mut count := 0;
     while i < hi {
         k := kind_at(&mut c, i);
-        if k == 273 {
-            i += 1;
-            continue;
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        } else if depth == 0 {
+            if (k == 273) || (k == 124) {
+                return false;
+            }
+            if k == 274 {
+                has_or = true;
+            }
         }
-        if (k == 274) || (k == 33) || (k == 124) {
-            return false;
-        }
-        if (k == 40) || (k == 41) {
-            i += 1;
-            continue;
-        }
-        mut atom := Atom { rel: 0, a: u8[], b: u8[], k: 0, ao: 0, bo: 0 };
-        mut used := 0;
-        if !pv_atom(&mut c, i, &mut atom, &mut used) {
-            return false;
-        }
-        if used == 0 {
-            return false;
-        }
-        if 16 <= out.len() {
-            return false;
-        }
-        out.push(atom);
-        count += 1;
-        i += used;
+        i += 1;
     }
-    return count != 0;
+    if has_or {
+        mut start := lo;
+        mut d2: i64 = 0;
+        mut j := lo;
+        while j <= hi {
+            mut kj := 0;
+            if j < hi {
+                kj = kind_at(&mut c, j);
+            }
+            if (kj == 40) || (kj == 91) || (kj == 123) {
+                d2 += 1;
+            } else if (kj == 41) || (kj == 93) || (kj == 125) {
+                d2 -= 1;
+            }
+            if (j == hi) || ((d2 == 0) && (kj == 274)) {
+                if !pv_parse_negated(&mut c, start, j, &mut out) {
+                    return false;
+                }
+                start = j + 1;
+            }
+            j += 1;
+        }
+        return out.len() != 0;
+    }
+    if 32 <= out.len() {
+        return false;
+    }
+    mut atom := Atom { rel: 0, a: u8[], b: u8[], k: 0, ao: 0, bo: 0 };
+    if !pv_atom_span(&mut c, lo, hi, &mut atom) {
+        return false;
+    }
+    return pv_negate_raw(&atom, &mut out);
+}
+// The atoms a predicate or a condition states: a conjunction of comparisons, `!(...)` negations
+// (including De Morgan `!(A || B)`), `% k == 0` and `.is_finite()` / `.is_nan()`.
+fn pv_atoms(c: &mut C, lo0: u64, hi0: u64, out: &mut Atom[]) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi {
+        return false;
+    }
+    mut depth: i64 = 0;
+    mut i := lo;
+    mut has_and := false;
+    while i < hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        } else if depth == 0 {
+            if (k == 274) || (k == 124) {
+                return false;
+            }
+            if k == 273 {
+                has_and = true;
+            }
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return false;
+    }
+    if has_and {
+        mut start := lo;
+        mut d2: i64 = 0;
+        mut j := lo;
+        mut before := out.len();
+        while j <= hi {
+            mut kj := 0;
+            if j < hi {
+                kj = kind_at(&mut c, j);
+            }
+            if (kj == 40) || (kj == 91) || (kj == 123) {
+                d2 += 1;
+            } else if (kj == 41) || (kj == 93) || (kj == 125) {
+                d2 -= 1;
+            }
+            if (j == hi) || ((d2 == 0) && (kj == 273)) {
+                if !pv_atoms(&mut c, start, j, &mut out) {
+                    return false;
+                }
+                start = j + 1;
+            }
+            j += 1;
+        }
+        return out.len() > before;
+    }
+    if kind_at(&mut c, lo) == 33 {
+        return pv_parse_negated(&mut c, lo + 1, hi, &mut out);
+    }
+    if 32 <= out.len() {
+        return false;
+    }
+    mut atom := Atom { rel: 0, a: u8[], b: u8[], k: 0, ao: 0, bo: 0 };
+    if !pv_atom_span(&mut c, lo, hi, &mut atom) {
+        return false;
+    }
+    out.push(atom);
+    return true;
 }
 // Read a predicate's atoms where it is written. A predicate carried by an interface is its own
 // virtual source, so the file is switched for the read and switched back.
@@ -14044,7 +14323,12 @@ fn pv_read_pred(c: &mut C, pred: Pred, out: &mut Atom[]) -> bool {
     return ok;
 }
 fn pv_add(facts: &mut Atom[], rel: u64, a: &[u8], b: &[u8], k: i64) {
-    if 64 <= facts.len() {
+    for i in facts.len() {
+        if (facts[i].rel == rel) && (facts[i].k == k) && same(facts[i].a, a) && same(facts[i].b, b) {
+            return;
+        }
+    }
+    if 128 <= facts.len() {
         return;
     }
     facts.push(Atom { rel: rel, a: copy_bytes(a), b: copy_bytes(b), k: k, ao: 0, bo: 0 });
@@ -14094,9 +14378,8 @@ fn pv_kill(facts: &mut Atom[], name: &[u8]) {
     facts.* = keep;
     return;
 }
-// What an `else` may assume from the condition that failed: only a single comparison has a negation
-// that is itself one comparison, and anything else states nothing.
-fn pv_negation(atoms: &Atom[], out: &mut Atom[]) {
+// What an `else` or post-early-return path may assume from a single settled atom that failed.
+fn pv_negation_c(c: &mut C, atoms: &Atom[], out: &mut Atom[]) {
     if atoms.len() != 1 {
         return;
     }
@@ -14106,9 +14389,13 @@ fn pv_negation(atoms: &Atom[], out: &mut Atom[]) {
     b := x.b.copy();
     k := x.k;
     if rel == 0 {
-        // `!(a < b + k)` is `b <= a - k - 1`.
+        // `!(0 < u)` on `u64` is `u == 0`; in general `!(a < b + k)` is `b <= a - k`.
+        if (k == 0) && same(a, "0") && pv_u64_term(&mut c, b) {
+            pv_add(&mut out, 2, b, "0", 0);
+            return;
+        }
         mut bad := 0;
-        nk := pv_k_sum(0 - k, 0.i64() - 1.i64(), &mut bad);
+        nk := pv_k_sum(0, 0 - k, &mut bad);
         if bad == 0 {
             pv_add(&mut out, 1, b, a, nk);
         }
@@ -14116,80 +14403,265 @@ fn pv_negation(atoms: &Atom[], out: &mut Atom[]) {
     }
     if rel == 1 {
         // `!(a <= b + k)` is `b < a - k`.
-        pv_add(&mut out, 0, b, a, 0 - k);
+        mut bad := 0;
+        nk := pv_k_sum(0, 0 - k, &mut bad);
+        if bad == 0 {
+            pv_add(&mut out, 0, b, a, nk);
+        }
+        return;
+    }
+    if rel == 2 {
+        // `!(u == 0)` / `!(0 == u)` on `u64` is `0 < u`; otherwise `a != b + k`.
+        if (k == 0) && same(b, "0") && pv_u64_term(&mut c, a) {
+            pv_add(&mut out, 0, "0", a, 0);
+            return;
+        }
+        if (k == 0) && same(a, "0") && pv_u64_term(&mut c, b) {
+            pv_add(&mut out, 0, "0", b, 0);
+            return;
+        }
+        pv_add(&mut out, 6, a, b, k);
+        return;
+    }
+    if rel == 6 {
+        // `!(a != b + k)` is `a == b + k`.
+        pv_add(&mut out, 2, a, b, k);
         return;
     }
     return;
 }
+// What the failure of a condition span `[lo, hi)` implies: handles De Morgan `!(A || B || ...)`
+// (extracting every readable negated disjunct) as well as single comparisons and `!(u == 0)`.
+fn pv_ir_negate_span(c: &mut C, lo0: u64, hi0: u64) -> Atom[] {
+    mut out := Atom[];
+    if (lo0 >= hi0) || !pv_ir_live(&c) || pv_span_calls(&mut c, lo0, hi0) {
+        return out;
+    }
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi {
+        return out;
+    }
+    mut depth: i64 = 0;
+    mut has_or := false;
+    mut has_and := false;
+    mut i := lo;
+    while i < hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                return out;
+            }
+            depth -= 1;
+        } else if depth == 0 {
+            if k == 124 {
+                return out;
+            }
+            if k == 274 {
+                has_or = true;
+            }
+            if k == 273 {
+                has_and = true;
+            }
+        }
+        i += 1;
+    }
+    if has_or && !has_and {
+        mut raws := Atom[];
+        mut start := lo;
+        mut d2: i64 = 0;
+        mut j := lo;
+        while j <= hi {
+            mut kj := 0;
+            if j < hi {
+                kj = kind_at(&mut c, j);
+            }
+            if (kj == 40) || (kj == 91) || (kj == 123) {
+                d2 += 1;
+            } else if (kj == 41) || (kj == 93) || (kj == 125) {
+                d2 -= 1;
+            }
+            if (j == hi) || ((d2 == 0) && (kj == 274)) {
+                // `!(A || B)` implies `!A` even if `B` is unreadable (e.g. a bool flag).
+                mut one := Atom[];
+                if pv_parse_negated(&mut c, start, j, &mut one) {
+                    for q in one.len() {
+                        if raws.len() < 32 {
+                            raws.push(copy_atom_value(&one[q]));
+                        }
+                    }
+                }
+                start = j + 1;
+            }
+            j += 1;
+        }
+        if raws.len() != 0 {
+            mut facts := Atom[];
+            pv_ir_read(&mut c, &mut facts);
+            if !pv_settle_all(&mut c, &raws, &mut facts, &mut out) {
+                out = Atom[];
+            }
+        }
+        return out;
+    }
+    conds := pv_ir_atoms(&mut c, lo, hi);
+    pv_negation_c(&mut c, &conds, &mut out);
+    return out;
+}
 // An index into the difference graph's term table, adding the term when it is new. `999` means the
-// table is full, and then nothing that would need it is proved.
+// table is full.
 fn pv_term_index(terms: &mut u8[][], t: &[u8]) -> u64 {
     for i in terms.len() {
         if same(terms[i], t) {
             return i;
         }
     }
-    if 20 <= terms.len() {
+    if 48 <= terms.len() {
         return 999;
     }
     terms.push(copy_bytes(t));
     return terms.len() - 1;
 }
-// The literal a term stands for, when the facts say it equals one: `x := 16` answers `16 % 16`.
-fn pv_resolve(facts: &Atom[], t: &[u8]) -> u8[] {
-    mut cur := copy_bytes(t);
-    mut step := 0;
-    while step < 4 {
-        mut found := u8[];
+fn pv_find_term(terms: &u8[][], t: &[u8]) -> u64 {
+    for i in terms.len() {
+        if same(terms[i], t) {
+            return i;
+        }
+    }
+    return 999;
+}
+// Equality-closure BFS starting from `t`: collects `(node, offset)` pairs with `t == node + offset`
+// across chains of `rel == 2` equalities (up to 16 reachable terms).
+fn pv_eq_closure(facts: &Atom[], t: &[u8], nodes: &mut u8[][], offs: &mut i64[]) {
+    nodes.push(copy_bytes(t));
+    offs.push(0);
+    mut qi := 0;
+    while (qi < nodes.len()) && (nodes.len() < 16) {
+        cur := nodes[qi].copy();
+        co := offs[qi];
         for i in facts.len() {
-            if (facts[i].rel == 2) && (facts[i].k == 0) {
-                if same(facts[i].a, cur) && pv_literal(facts[i].b) {
-                    found = facts[i].b.copy();
+            if (facts[i].rel != 2) || (facts[i].a.len() == 0) || (facts[i].b.len() == 0) {
+                continue;
+            }
+            // `a == b + k`: if `t == a + co`, then `t == b + (co + k)`.
+            // If `t == b + co`, then `t == a + (co - k)`.
+            mut next := u8[];
+            mut no: i64 = 0;
+            mut bad := 0;
+            if same(facts[i].a, cur) {
+                next = facts[i].b.copy();
+                no = pv_k_sum(co, facts[i].k, &mut bad);
+            } else if same(facts[i].b, cur) {
+                next = facts[i].a.copy();
+                no = pv_k_sum(co, 0 - facts[i].k, &mut bad);
+            }
+            if (next.len() != 0) && (bad == 0) {
+                mut seen := false;
+                for j in nodes.len() {
+                    if same(nodes[j], next) {
+                        seen = true;
+                        break;
+                    }
                 }
-                if same(facts[i].b, cur) && pv_literal(facts[i].a) {
-                    found = facts[i].a.copy();
+                if !seen && (nodes.len() < 16) {
+                    nodes.push(next);
+                    offs.push(no);
                 }
             }
         }
-        if found.len() == 0 {
-            return cur;
-        }
-        cur = found;
-        step += 1;
+        qi += 1;
     }
-    return cur;
+    return;
 }
-// Whether `a REL b + k` follows from the facts: `%` divisibility, a float class, or the difference
-// graph closed over the comparisons. Atoms are statements over the integers, with any `k`: a
-// constant reached `k` only where its addition was shown not to wrap (pv_settle, pv_oblige_side).
+// The literal a term stands for, following chains of variable equalities and constant offsets:
+// `x := 16; y := x; z := y + 16` resolves `z` to `"32"`.
+fn pv_resolve(facts: &Atom[], t: &[u8]) -> u8[] {
+    if pv_literal(t) {
+        return copy_bytes(t);
+    }
+    mut nodes := u8[][];
+    mut offs := i64[];
+    pv_eq_closure(&facts, t, &mut nodes, &mut offs);
+    for i in nodes.len() {
+        u := &nodes[i];
+        d := offs[i];
+        if pv_digits(u) {
+            mut bad := 0;
+            v := pv_k_sum(pv_number(u), d, &mut bad);
+            if (bad == 0) && (v >= 0) {
+                mut out := u8[];
+                decimal(&mut out, v.u64());
+                return out;
+            }
+        } else if (d == 0) && pv_literal(u) {
+            return u.copy();
+        }
+    }
+    return copy_bytes(t);
+}
+// Whether `a REL b + k` follows from the facts: `%` divisibility, a float class, `!=`, or the
+// difference graph closed over the connected component of `(a, b)`.
 fn pv_implies(facts: &Atom[], rel: u64, a: &[u8], b: &[u8], k: i64, steps: &mut u64) -> bool {
     steps.* += facts.len() + 1;
-    if rel == 4 {
-        for i in facts.len() {
-            if (facts[i].rel == 4) && same(facts[i].a, a) {
-                return true;
-            }
-        }
-        // A literal with no `nan` or `inf` in its spelling is finite.
-        return pv_literal(a);
-    }
-    if rel == 5 {
-        for i in facts.len() {
-            if (facts[i].rel == 5) && same(facts[i].a, a) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if rel == 3 {
-        if (0 < k) && pv_digits(a) && (pv_number(a) % k == 0) {
-            return true;
-        }
-        for i in facts.len() {
-            if (facts[i].rel == 3) && same(facts[i].a, a) {
-                m := facts[i].k;
-                if (0 < k) && (0 < m) && (m % k == 0) {
+    if (rel == 4) || (rel == 5) || (rel == 3) {
+        mut nodes := u8[][];
+        mut offs := i64[];
+        pv_eq_closure(&facts, a, &mut nodes, &mut offs);
+        steps.* += nodes.len() * (facts.len() + 1);
+        if rel == 4 {
+            for ni in nodes.len() {
+                if offs[ni] != 0 {
+                    continue;
+                }
+                if pv_literal(nodes[ni]) {
                     return true;
+                }
+                for i in facts.len() {
+                    if (facts[i].rel == 4) && same(facts[i].a, nodes[ni]) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if rel == 5 {
+            for ni in nodes.len() {
+                if offs[ni] != 0 {
+                    continue;
+                }
+                for i in facts.len() {
+                    if (facts[i].rel == 5) && same(facts[i].a, nodes[ni]) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        // rel == 3: `a % k == 0`.
+        if k <= 0 {
+            return false;
+        }
+        for ni in nodes.len() {
+            u := &nodes[ni];
+            d := offs[ni];
+            if pv_digits(u) {
+                mut bad := 0;
+                v := pv_k_sum(pv_number(u), d, &mut bad);
+                if (bad == 0) && (v >= 0) && (v % k == 0) {
+                    return true;
+                }
+            }
+            if d % k == 0 {
+                for i in facts.len() {
+                    if (facts[i].rel == 3) && same(facts[i].a, u) {
+                        m := facts[i].k;
+                        if (0 < m) && (m % k == 0) {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -14199,10 +14671,23 @@ fn pv_implies(facts: &Atom[], rel: u64, a: &[u8], b: &[u8], k: i64, steps: &mut 
     if (k > pv_k_limit()) || (k < 0 - pv_k_limit()) {
         return false;
     }
-    // The difference graph: `d[j * n + i]` is the smallest `i - j` the facts allow, closed by
-    // Floyd-Warshall over the terms the facts and the obligation mention. A literal is an exact
-    // vertex, so `16` and `20` order each other.
+    if rel == 6 {
+        for i in facts.len() {
+            if facts[i].rel == 6 {
+                if same(facts[i].a, a) && same(facts[i].b, b) && (facts[i].k == k) {
+                    return true;
+                }
+                if same(facts[i].a, b) && same(facts[i].b, a) && (facts[i].k == 0 - k) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Collect only the connected component reachable from `{a, b}` (index 0 is a virtual zero vertex
+    // linking all decimal literals in O(L) edges). Solve single-source shortest paths with
+    // Bellman-Ford: O(rounds * E) instead of cubic all-pairs Floyd-Warshall.
     mut terms := u8[][];
+    terms.push(u8[]);
     ai := pv_term_index(&mut terms, a);
     if ai == 999 {
         return false;
@@ -14214,53 +14699,57 @@ fn pv_implies(facts: &Atom[], rel: u64, a: &[u8], b: &[u8], k: i64, steps: &mut 
             return false;
         }
     }
-    for i in facts.len() {
-        r := facts[i].rel;
-        if (r == 4) || (r == 5) || (r == 3) {
+    mut qi := 1;
+    while (qi < terms.len()) && (terms.len() < 48) {
+        cur := terms[qi].copy();
+        qi += 1;
+        if pv_digits(cur) {
             continue;
         }
-        if (facts[i].a.len() == 0) || (facts[i].b.len() == 0) {
-            continue;
-        }
-        xi := pv_term_index(&mut terms, facts[i].a);
-        if xi == 999 {
-            return false;
-        }
-        yi := pv_term_index(&mut terms, facts[i].b);
-        if yi == 999 {
-            return false;
-        }
-    }
-    n := terms.len();
-    // The closure below is cubic in the terms, and finding each fact's terms scans them.
-    steps.* += n * n * n + n * n + facts.len() * (n + 1);
-    mut d := i64[];
-    for i in n * n {
-        d.push(pv_inf());
-    }
-    for i in n {
-        d[i * n + i] = 0;
-    }
-    // Literals are exact vertices: their difference is known without any fact.
-    for i in n {
-        for j in n {
-            if pv_digits(terms[i]) && pv_digits(terms[j]) {
-                d[j * n + i] = pv_number(terms[i]) - pv_number(terms[j]);
+        for i in facts.len() {
+            r := facts[i].rel;
+            if 2 < r {
+                continue;
+            }
+            if (facts[i].a.len() == 0) || (facts[i].b.len() == 0) {
+                continue;
+            }
+            if same(facts[i].a, cur) {
+                if pv_term_index(&mut terms, facts[i].b) == 999 {
+                    break;
+                }
+            } else if same(facts[i].b, cur) {
+                if pv_term_index(&mut terms, facts[i].a) == 999 {
+                    break;
+                }
             }
         }
     }
+    n := terms.len();
+    mut ef := u64[];
+    mut et := u64[];
+    mut ew := i64[];
+    // Every decimal literal `L` has exact distance `L` from virtual zero (vertex 0).
+    for i in 1..n {
+        if pv_digits(terms[i]) {
+            v := pv_number(terms[i]);
+            ef.push(0);
+            et.push(i);
+            ew.push(v);
+            ef.push(i);
+            et.push(0);
+            ew.push(0 - v);
+        }
+    }
     for i in facts.len() {
         r := facts[i].rel;
-        if (r == 4) || (r == 5) || (r == 3) {
+        if (2 < r) || (facts[i].a.len() == 0) || (facts[i].b.len() == 0) {
             continue;
         }
-        if (facts[i].a.len() == 0) || (facts[i].b.len() == 0) {
-            continue;
-        }
-        xi := pv_term_index(&mut terms, facts[i].a);
-        yi := pv_term_index(&mut terms, facts[i].b);
+        xi := pv_find_term(&terms, facts[i].a);
+        yi := pv_find_term(&terms, facts[i].b);
         if (xi == 999) || (yi == 999) {
-            return false;
+            continue;
         }
         mut w := facts[i].k;
         mut bad := 0;
@@ -14271,54 +14760,121 @@ fn pv_implies(facts: &Atom[], rel: u64, a: &[u8], b: &[u8], k: i64, steps: &mut 
             w = pv_k_sum(w, 0, &mut bad);
         }
         if bad != 0 {
-            // A fact whose offset cannot be summed exactly is left out: fewer edges, fewer proofs.
             continue;
         }
-        if w < d[yi * n + xi] {
-            d[yi * n + xi] = w;
-        }
+        // `x - y <= w` is edge `y -> x` of weight `w`.
+        ef.push(yi);
+        et.push(xi);
+        ew.push(w);
         if r == 2 {
-            if (0 - w) < d[xi * n + yi] {
-                d[xi * n + yi] = 0 - w;
-            }
+            ef.push(xi);
+            et.push(yi);
+            ew.push(0 - w);
         }
     }
-    mut mid := 0;
-    while mid < n {
-        for u0 in n {
-            A := d[u0 * n + mid];
-            if A != pv_inf() {
-                for w0 in n {
-                    B := d[mid * n + w0];
-                    if B != pv_inf() {
-                        // A path whose length cannot be summed exactly is not a path.
-                        mut bad := 0;
-                        through := pv_k_sum(A, B, &mut bad);
-                        if (bad == 0) && (through < d[u0 * n + w0]) {
-                            d[u0 * n + w0] = through;
-                        }
+    steps.* += facts.len() * (n + 1) + n * ef.len();
+    if b.len() == 0 {
+        if rel != 0 {
+            return false;
+        }
+        // Negative cycle through `ai` (`a - a <= -1`).
+        mut dist := i64[];
+        for i in n { dist.push(pv_inf()); }
+        dist[ai] = 0;
+        for round in n {
+            mut changed := false;
+            for e in ef.len() {
+                du := dist[ef[e]];
+                if du != pv_inf() {
+                    mut bad := 0;
+                    nd := pv_k_sum(du, ew[e], &mut bad);
+                    if (bad == 0) && (nd < dist[et[e]]) {
+                        dist[et[e]] = nd;
+                        changed = true;
                     }
                 }
             }
+            if !changed { break; }
         }
-        mid += 1;
+        return dist[ai] <= 0.i64() - 1.i64();
     }
-    if b.len() == 0 {
-        // A comparison against the zero the atom leaves out: `a < 0` is `a - 0 <= -1`.
-        if rel == 0 {
-            return d[ai * n + ai] <= 0.i64() - 1.i64();
+    // Single-source shortest path from `bi`: `dist[ai]` is the smallest `a - b` allowed.
+    mut dist := i64[];
+    for i in n { dist.push(pv_inf()); }
+    dist[bi] = 0;
+    for round in n {
+        mut changed := false;
+        for e in ef.len() {
+            du := dist[ef[e]];
+            if du != pv_inf() {
+                mut bad := 0;
+                nd := pv_k_sum(du, ew[e], &mut bad);
+                if (bad == 0) && (nd < dist[et[e]]) {
+                    dist[et[e]] = nd;
+                    changed = true;
+                }
+            }
         }
-        return false;
+        if !changed { break; }
+    }
+    if rel == 6 {
+        mut b1 := 0;
+        w1 := pv_k_sum(k, 0.i64() - 1.i64(), &mut b1);
+        if (b1 == 0) && (dist[ai] <= w1) {
+            return true;
+        }
+        mut b2 := 0;
+        w2 := pv_k_sum(0 - k, 0.i64() - 1.i64(), &mut b2);
+        if b2 != 0 {
+            return false;
+        }
+        mut dist2 := i64[];
+        for i in n { dist2.push(pv_inf()); }
+        dist2[ai] = 0;
+        for round in n {
+            mut changed := false;
+            for e in ef.len() {
+                du := dist2[ef[e]];
+                if du != pv_inf() {
+                    mut bad := 0;
+                    nd := pv_k_sum(du, ew[e], &mut bad);
+                    if (bad == 0) && (nd < dist2[et[e]]) {
+                        dist2[et[e]] = nd;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed { break; }
+        }
+        return dist2[bi] <= w2;
     }
     mut want: i64 = k;
     if rel == 0 {
         want = k - 1;
     }
-    if !(d[bi * n + ai] <= want) {
+    if !(dist[ai] <= want) {
         return false;
     }
     if rel == 2 {
-        return d[ai * n + bi] <= 0 - k;
+        mut dist2 := i64[];
+        for i in n { dist2.push(pv_inf()); }
+        dist2[ai] = 0;
+        for round in n {
+            mut changed := false;
+            for e in ef.len() {
+                du := dist2[ef[e]];
+                if du != pv_inf() {
+                    mut bad := 0;
+                    nd := pv_k_sum(du, ew[e], &mut bad);
+                    if (bad == 0) && (nd < dist2[et[e]]) {
+                        dist2[et[e]] = nd;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed { break; }
+        }
+        return dist2[bi] <= 0 - k;
     }
     return true;
 }
@@ -14394,34 +14950,43 @@ fn pv_rename_known(c: &mut C, t: &[u8], from: &u8[][], to: &u8[][]) -> u8[] {
 // The single term a source span names, or empty when it is anything else - arithmetic, a call, a
 // field: an argument the prover cannot name is an obligation it cannot prove. A leading `&` borrows
 // the term it names, whose value is still that term's.
-fn pv_span_term(c: &mut C, lo: u64, hi: u64) -> u8[] {
-    mut i := lo;
-    if (i < hi) && (kind_at(&mut c, i) == 38) {
-        i += 1;
-        if (i < hi) && (kind_at(&mut c, i) == 1) {
-            if is_at(&mut c, i, "mut") {
-                i += 1;
+fn pv_span_term(c: &mut C, lo0: u64, hi0: u64) -> u8[] {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if (lo < hi) && (kind_at(&mut c, lo) == 38) {
+        lo += 1;
+        if (lo < hi) && (kind_at(&mut c, lo) == 1) {
+            if is_at(&mut c, lo, "mut") {
+                lo += 1;
             }
         }
+        pv_strip_parens(&mut c, &mut lo, &mut hi);
     }
-    if i >= hi {
+    if lo >= hi {
         return u8[];
     }
     mut used := 0;
-    t := pv_term(&mut c, i, &mut used);
+    t := pv_term(&mut c, lo, &mut used);
     if t.len() == 0 {
         return u8[];
     }
-    if i + used != hi {
+    if lo + used != hi {
         return u8[];
     }
     return t;
 }
-// An argument's term and the constant added to it: `i`, `i + 1`, `v.len() - 1`. The constant is
-// arithmetic the caller does before the call and it may wrap, so the caller of this settles it with
-// the facts at the call (pv_side). Empty text when the span is anything else.
-fn pv_span_term_off(c: &mut C, lo: u64, hi: u64, off: &mut i64) -> u8[] {
+// A term and the integer constant added to it: `i`, `(i + 1)`, `1 + i`, `v.len() - 1`, `i + 1 + 2`,
+// `n - 1 - 1`. Chained offsets are only combined when they share a sign (or fold literals) so that
+// a no-wrap proof on the combined offset guarantees every intermediate step is wrap-free too.
+fn pv_span_term_off(c: &mut C, lo0: u64, hi0: u64, off: &mut i64) -> u8[] {
     off.* = 0;
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi {
+        return u8[];
+    }
     whole := pv_span_term(&mut c, lo, hi);
     if whole.len() != 0 {
         return whole;
@@ -14429,28 +14994,96 @@ fn pv_span_term_off(c: &mut C, lo: u64, hi: u64, off: &mut i64) -> u8[] {
     if hi < lo + 3 {
         return u8[];
     }
-    sign := kind_at(&mut c, hi - 2);
-    if (sign != 43) && (sign != 45) {
+    // Find the last top-level `+` or `-` in `[lo, hi)`.
+    mut depth: i64 = 0;
+    mut split := 0;
+    mut i := lo;
+    while i < hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                return u8[];
+            }
+            depth -= 1;
+        } else if (depth == 0) && (i > lo) && ((k == 43) || (k == 45)) {
+            split = i;
+        }
+        i += 1;
+    }
+    if (split == 0) || (split + 1 >= hi) {
         return u8[];
     }
-    kd := kind_at(&mut c, hi - 1);
-    if (kd != 2) && (kd != 5) {
-        return u8[];
+    sign := kind_at(&mut c, split);
+    // Right-hand literal: `A + c` or `A - c`.
+    rt := pv_span_term(&mut c, split + 1, hi);
+    if pv_digits(rt) {
+        mut loff: i64 = 0;
+        base := pv_span_term_off(&mut c, lo, split, &mut loff);
+        if base.len() != 0 {
+            mut step := pv_number(rt);
+            if sign == 45 {
+                step = 0 - step;
+            }
+            if pv_digits(base) {
+                mut bad := 0;
+                total := pv_k_sum(loff, step, &mut bad);
+                if bad != 0 {
+                    return u8[];
+                }
+                folded := pv_fold(base, total);
+                if folded.len() == 0 {
+                    return u8[];
+                }
+                off.* = 0;
+                return folded;
+            }
+            if (loff == 0) || ((loff > 0) && (step >= 0)) || ((loff < 0) && (step <= 0)) {
+                mut bad := 0;
+                total := pv_k_sum(loff, step, &mut bad);
+                if bad != 0 {
+                    return u8[];
+                }
+                off.* = total;
+                return base;
+            }
+        }
     }
-    digits := tok_text(&mut c, hi - 1);
-    if !pv_digits(digits) {
-        return u8[];
+    // Commutative left-hand literal: `c + B`.
+    if sign == 43 {
+        lt := pv_span_term(&mut c, lo, split);
+        if pv_digits(lt) {
+            mut roff: i64 = 0;
+            base := pv_span_term_off(&mut c, split + 1, hi, &mut roff);
+            if base.len() != 0 {
+                lv := pv_number(lt);
+                if pv_digits(base) {
+                    mut bad := 0;
+                    total := pv_k_sum(roff, lv, &mut bad);
+                    if bad != 0 {
+                        return u8[];
+                    }
+                    folded := pv_fold(base, total);
+                    if folded.len() == 0 {
+                        return u8[];
+                    }
+                    off.* = 0;
+                    return folded;
+                }
+                if roff >= 0 {
+                    mut bad := 0;
+                    total := pv_k_sum(roff, lv, &mut bad);
+                    if bad != 0 {
+                        return u8[];
+                    }
+                    off.* = total;
+                    return base;
+                }
+            }
+        }
     }
-    base := pv_span_term(&mut c, lo, hi - 2);
-    if base.len() == 0 {
-        return u8[];
-    }
-    mut k := pv_number(digits);
-    if sign == 45 {
-        k = 0 - k;
-    }
-    off.* = k;
-    return base;
+    return u8[];
 }
 // Whether a span could write through a name it mentions: `&mut` takes an exclusive loan, and a call
 // may write what it is given. A call site with such an argument proves nothing, since another
@@ -14542,9 +15175,43 @@ fn copy_atoms(from: &Atom[], to: &mut Atom[]) {
     }
     return;
 }
+// For any opaque term `base+o` / `base-o` appearing in `facts` whose no-wrap condition `pv_nw`
+// now follows from later facts (e.g. `if i + 1 < n { if i < n { ... } }`), equate `base+o == base + o`.
+fn pv_resync_opaque(c: &mut C, facts: &mut Atom[]) {
+    mut orig := facts.len();
+    for i in orig {
+        if facts[i].rel > 2 && facts[i].rel != 6 {
+            continue;
+        }
+        for side in 2 {
+            mut t := facts[i].a.copy();
+            if side == 1 {
+                t = facts[i].b.copy();
+            }
+            at := pv_opaque_at(t);
+            if (at == 0) || (at + 1 >= t.len()) {
+                continue;
+            }
+            base := slice_bytes(t, 0, at);
+            digits := slice_bytes(t, at + 1, t.len());
+            if !pv_digits(digits) {
+                continue;
+            }
+            mut off := pv_number(digits);
+            if t[at] == 45 {
+                off = 0 - off;
+            }
+            if pv_nw(&mut c, &facts, base, off) {
+                pv_add(&mut facts, 2, t, base, off);
+            }
+        }
+    }
+    return;
+}
 // The facts that hold at the current point of the body being compiled.
 fn pv_ir_read(c: &mut C, facts: &mut Atom[]) {
     copy_atoms(&c.pv_facts, &mut facts);
+    pv_resync_opaque(&mut c, &mut facts);
     return;
 }
 fn pv_ir_add_all(c: &mut C, atoms: &Atom[]) {
@@ -14766,30 +15433,74 @@ fn pv_ir_wrote(c: &mut C, name: &[u8]) {
             c.pv_trown[i] = 18446744073709551615;
         }
     }
-    // What the name tied together survives it: from `X == A + p` and `X == B + q`, with X a term of
-    // the name and A, B not, `A == B + (q - p)`. Sorting a pair of vectors by swapping them keeps
-    // `v.len == n` through `tmp.len == v.len` this way.
+    // What the name tied together survives it:
+    // 1. Equalities: `X == A + p` and `X == B + q` -> `A == B + (q - p)`.
+    // 2. Difference inequalities (Fourier-Motzkin elimination on `X`):
+    //    `A - X <= c1` and `X - B <= c2` -> `A <= B + (c1 + c2)`.
     mut ties_t := u8[][];
     mut ties_x := u8[][];
     mut ties_k := i64[];
+    mut in_a := u8[][];
+    mut in_x := u8[][];
+    mut in_c := i64[];
+    mut out_x := u8[][];
+    mut out_b := u8[][];
+    mut out_c := i64[];
     for i in c.pv_facts.len() {
         x := &c.pv_facts[i];
-        if x.rel != 2 {
+        if 2 < x.rel {
+            continue;
+        }
+        if (x.a.len() == 0) || (x.b.len() == 0) {
             continue;
         }
         am := pv_mentions(x.a, name);
         bm := pv_mentions(x.b, name);
-        if am && !bm && (x.b.len() != 0) {
-            // a == b + k: the name's term a is b + k.
-            ties_x.push(x.a.copy());
-            ties_t.push(x.b.copy());
-            ties_k.push(x.k);
+        if am == bm {
+            continue;
         }
-        if bm && !am {
-            // a == b + k: the name's term b is a - k.
-            ties_x.push(x.b.copy());
-            ties_t.push(x.a.copy());
-            ties_k.push(0 - x.k);
+        mut bad := 0;
+        mut w := x.k;
+        if x.rel == 0 {
+            w = pv_k_sum(w, 0.i64() - 1.i64(), &mut bad);
+        } else {
+            w = pv_k_sum(w, 0, &mut bad);
+        }
+        if bad != 0 {
+            continue;
+        }
+        if x.rel == 2 {
+            if am {
+                ties_x.push(x.a.copy());
+                ties_t.push(x.b.copy());
+                ties_k.push(x.k);
+                out_x.push(x.a.copy());
+                out_b.push(x.b.copy());
+                out_c.push(w);
+                in_a.push(x.b.copy());
+                in_x.push(x.a.copy());
+                in_c.push(0 - w);
+            } else {
+                ties_x.push(x.b.copy());
+                ties_t.push(x.a.copy());
+                ties_k.push(0 - x.k);
+                in_a.push(x.a.copy());
+                in_x.push(x.b.copy());
+                in_c.push(w);
+                out_x.push(x.b.copy());
+                out_b.push(x.a.copy());
+                out_c.push(0 - w);
+            }
+        } else if am {
+            // `X - B <= w`
+            out_x.push(x.a.copy());
+            out_b.push(x.b.copy());
+            out_c.push(w);
+        } else {
+            // `A - X <= w`
+            in_a.push(x.a.copy());
+            in_x.push(x.b.copy());
+            in_c.push(w);
         }
     }
     mut keep := u64[];
@@ -14809,6 +15520,29 @@ fn pv_ir_wrote(c: &mut C, name: &[u8]) {
             k := pv_k_sum(ties_k[j], 0 - ties_k[i], &mut bad);
             if bad == 0 {
                 pv_add(&mut c.pv_facts, 2, ties_t[i], ties_t[j], k);
+            }
+        }
+    }
+    mut emitted := 0;
+    for i in in_a.len() {
+        if emitted >= 16 {
+            break;
+        }
+        for j in out_b.len() {
+            if emitted >= 16 {
+                break;
+            }
+            if !same(in_x[i], out_x[j]) || same(in_a[i], out_b[j]) {
+                continue;
+            }
+            if pv_digits(in_a[i]) && pv_digits(out_b[j]) {
+                continue;
+            }
+            mut bad := 0;
+            sum := pv_k_sum(in_c[i], out_c[j], &mut bad);
+            if bad == 0 {
+                pv_add(&mut c.pv_facts, 1, in_a[i], out_b[j], sum);
+                emitted += 1;
             }
         }
     }
@@ -15115,9 +15849,15 @@ fn pv_ir_atoms(c: &mut C, lo: u64, hi: u64) -> Atom[] {
 }
 // The atoms of each `&&` conjunct of a condition at its own depth that the prover can read, the
 // others (an `||`, a `!`, anything unread) left out: every conjunct holds where the whole does.
-fn pv_ir_conjuncts(c: &mut C, lo: u64, hi: u64) -> Atom[] {
+fn pv_ir_conjuncts(c: &mut C, lo0: u64, hi0: u64) -> Atom[] {
     mut out := Atom[];
-    if (lo >= hi) || !pv_ir_live(&c) || pv_span_calls(&mut c, lo, hi) {
+    if (lo0 >= hi0) || !pv_ir_live(&c) || pv_span_calls(&mut c, lo0, hi0) {
+        return out;
+    }
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi {
         return out;
     }
     mut depth := 0;
@@ -15214,11 +15954,10 @@ fn pv_short_facts(c: &mut C, k: u64, lstart: u64, op_at: u64) -> Atom[] {
             return out;
         }
     }
-    left := pv_ir_atoms(&mut c, lstart, op_at);
     if k == 274 {
-        pv_negation(&left, &mut out);
-        return out;
+        return pv_ir_negate_span(&mut c, lstart, op_at);
     }
+    left := pv_ir_atoms(&mut c, lstart, op_at);
     if left.len() != 0 {
         return left;
     }
@@ -15275,22 +16014,145 @@ fn pv_ir_statement(c: &mut C, lo: u64, hi: u64) {
     }
     return;
 }
-// `name == term` for a binding of a simple value: `n := 32` answers `n % 16 == 0`.
-fn pv_ir_value(c: &mut C, name: &[u8], lo: u64, hi: u64) {
+// Whether a local type carries a `.len()` sequence length (vector, slice/view, string, or reference to one).
+fn pv_is_seq_type(c: &mut C, ty0: u64) -> bool {
+    mut ty := ty0;
+    if ty_kind(&mut c, ty) == 7 {
+        ty = ty_arg(&mut c, ty);
+    }
+    k := ty_kind(&mut c, ty);
+    return (k == 6) || (k == 27) || (ty == 2);
+}
+// `name == term + k` for a binding of a linear value, plus sequence/slice length equalities.
+fn pv_ir_value(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
     if !pv_ir_live(&c) {
         return;
     }
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi {
+        return;
+    }
     pv_bind_bounds(&mut c, name, lo, hi);
-    // `x := y` and `x := y.copy()` with `y` a vector local: the two have one length.
-    if (kind_at(&mut c, lo) == 1) && ((hi == lo + 1) || ((hi == lo + 5) && (kind_at(&mut c, lo + 1) == 46) && is_at(&mut c, lo + 2, "copy") && (kind_at(&mut c, lo + 3) == 40))) {
-        src := tok_text(&mut c, lo);
+    // `x := y`, `x := &y`, `x := &mut y`, `x := y.copy()` with `y` a sequence local: same length.
+    mut slo := lo;
+    if (slo < hi) && (kind_at(&mut c, slo) == 38) {
+        slo += 1;
+        if (slo < hi) && (kind_at(&mut c, slo) == 1) && is_at(&mut c, slo, "mut") {
+            slo += 1;
+        }
+    }
+    if (kind_at(&mut c, slo) == 1) && ((hi == slo + 1) || ((hi == slo + 5) && (kind_at(&mut c, slo + 1) == 46) && is_at(&mut c, slo + 2, "copy") && (kind_at(&mut c, slo + 3) == 40))) {
+        src := tok_text(&mut c, slo);
         l := find_local(&mut c, src);
-        if (l != 0) && (ty_kind(&mut c, local_ty(&mut c, l - 1)) == 6) && !same(src, name) {
+        if (l != 0) && pv_is_seq_type(&mut c, local_ty(&mut c, l - 1)) && !same(src, name) {
             mut a := copy_bytes(name);
             push_bytes(&mut a, ".len");
             mut b := src.copy();
             push_bytes(&mut b, ".len");
             pv_add(&mut c.pv_facts, 2, a, b, 0);
+        }
+    }
+    // `s := [&[mut]] v[lo..hi]`: slice length and range bounds (slicing traps if out of range).
+    if (slo + 3 < hi) && (kind_at(&mut c, hi - 1) == 93) && !pv_span_calls(&mut c, slo, hi) {
+        mut br := 0;
+        mut d: i64 = 0;
+        mut k := slo;
+        while k < hi - 1 {
+            tk := kind_at(&mut c, k);
+            if (tk == 40) || (tk == 91) || (tk == 123) {
+                if (tk == 91) && (d == 0) && (br == 0) {
+                    br = k;
+                }
+                d += 1;
+            } else if (tk == 41) || (tk == 93) || (tk == 125) {
+                d -= 1;
+            }
+            k += 1;
+        }
+        if (br > slo) && (d == 1) {
+            base := pv_span_term(&mut c, slo, br);
+            mut base_seq := false;
+            if base.len() != 0 {
+                if !contains_text(base, ".") {
+                    bl := find_local(&mut c, base);
+                    if (bl != 0) && pv_is_seq_type(&mut c, local_ty(&mut c, bl - 1)) {
+                        base_seq = true;
+                    }
+                } else {
+                    base_seq = true;
+                }
+            }
+            if base_seq && !same(base, name) {
+                mut dots := 0;
+                mut d2: i64 = 0;
+                mut j := br + 1;
+                while j + 1 < hi - 1 {
+                    tj := kind_at(&mut c, j);
+                    if (tj == 40) || (tj == 91) || (tj == 123) {
+                        d2 += 1;
+                    } else if (tj == 41) || (tj == 93) || (tj == 125) {
+                        d2 -= 1;
+                    } else if (d2 == 0) && (tj == 46) && (kind_at(&mut c, j + 1) == 46) && (dots == 0) {
+                        dots = j;
+                    }
+                    j += 1;
+                }
+                if (dots != 0) && (kind_at(&mut c, dots + 2) != 61) {
+                    mut slen := copy_bytes(name);
+                    push_bytes(&mut slen, ".len");
+                    mut blen := base.copy();
+                    push_bytes(&mut blen, ".len");
+                    rlo_s := br + 1;
+                    rlo_e := dots;
+                    rhi_s := dots + 2;
+                    rhi_e := hi - 1;
+                    mut facts := Atom[];
+                    pv_ir_read(&mut c, &mut facts);
+                    if (rlo_s == rlo_e) && (rhi_s == rhi_e) {
+                        // `v[..]`
+                        pv_add(&mut c.pv_facts, 2, slen, blen, 0);
+                        return;
+                    }
+                    if rhi_s == rhi_e {
+                        // `v[L..]`
+                        lt := pv_span_term(&mut c, rlo_s, rlo_e);
+                        if pv_digits(lt) {
+                            lv := pv_number(lt);
+                            pv_add(&mut c.pv_facts, 1, lt, blen, 0);
+                            pv_add(&mut c.pv_facts, 2, slen, blen, 0 - lv);
+                            return;
+                        }
+                    }
+                    mut hoff: i64 = 0;
+                    hb := pv_span_term_off(&mut c, rhi_s, rhi_e, &mut hoff);
+                    if hb.len() != 0 {
+                        mut hk: i64 = 0;
+                        hs := pv_side(&mut c, &facts, hb, hoff, &mut hk);
+                        if hs.len() != 0 {
+                            if rlo_s == rlo_e {
+                                // `v[..hi]`
+                                pv_add(&mut c.pv_facts, 1, hs, blen, 0 - hk);
+                                pv_add(&mut c.pv_facts, 2, slen, hs, hk);
+                                return;
+                            }
+                            lt := pv_span_term(&mut c, rlo_s, rlo_e);
+                            if pv_digits(lt) {
+                                lv := pv_number(lt);
+                                mut bad := 0;
+                                nk := pv_k_sum(hk, 0 - lv, &mut bad);
+                                if bad == 0 {
+                                    pv_add(&mut c.pv_facts, 1, lt, hs, hk);
+                                    pv_add(&mut c.pv_facts, 1, hs, blen, 0 - hk);
+                                    pv_add(&mut c.pv_facts, 2, slen, hs, nk);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     // `v := T[]`: an empty vector, whose length a counted push loop then states (pv_push_loop).
@@ -15301,11 +16163,25 @@ fn pv_ir_value(c: &mut C, name: &[u8], lo: u64, hi: u64) {
         return;
     }
     pv_ir_call_ensures(&mut c, name, lo, hi);
-    t := pv_span_term(&mut c, lo, hi);
-    if t.len() == 0 {
+    mut off: i64 = 0;
+    base := pv_span_term_off(&mut c, lo, hi, &mut off);
+    if base.len() == 0 {
         return;
     }
-    pv_add(&mut c.pv_facts, 2, name, t, 0);
+    if off == 0 {
+        if !same(name, base) {
+            pv_add(&mut c.pv_facts, 2, name, base, 0);
+        }
+        return;
+    }
+    mut facts := Atom[];
+    pv_ir_read(&mut c, &mut facts);
+    mut k: i64 = 0;
+    side := pv_side(&mut c, &facts, base, off, &mut k);
+    if (side.len() == 0) || same(name, side) {
+        return;
+    }
+    pv_add(&mut c.pv_facts, 2, name, side, k);
     return;
 }
 // Propagate a direct callee's `ensures` postcondition into the caller's live facts for `name`.
@@ -15417,7 +16293,7 @@ fn pv_ir_call_ensures(c: &mut C, name: &[u8], lo: u64, hi: u64) {
         oa := pv_rename_off(atoms[j].a, &names, &offs);
         ob := pv_rename_off(atoms[j].b, &names, &offs);
         mut k := atoms[j].k;
-        if rel > 2 {
+        if (rel > 2) && (rel != 6) {
             if (oa != 0) || (ob != 0) {
                 continue;
             }
@@ -15430,7 +16306,13 @@ fn pv_ir_call_ensures(c: &mut C, name: &[u8], lo: u64, hi: u64) {
             mut bad := 0;
             k = pv_k_sum(pv_k_sum(k, kb, &mut bad), 0 - ka, &mut bad);
             if (sx.len() != 0) && (sy.len() != 0) && (bad == 0) {
-                pv_add(&mut c.pv_facts, rel, sx, sy, k);
+                if (rel == 6) && (k == 0) && same(sy, "0") && pv_u64_term(&mut c, sx) {
+                    pv_add(&mut c.pv_facts, 0, "0", sx, 0);
+                } else if (rel == 6) && (k == 0) && same(sx, "0") && pv_u64_term(&mut c, sy) {
+                    pv_add(&mut c.pv_facts, 0, "0", sy, 0);
+                } else {
+                    pv_add(&mut c.pv_facts, rel, sx, sy, k);
+                }
             }
         }
     }
@@ -15727,7 +16609,7 @@ fn pv_proved(c: &mut C, pred: Pred, names: &u8[][], terms: &u8[][], pos: u64, re
         vk = pv_k_sum(pv_k_sum(atoms[j].k, atoms[j].bo, &mut vbad), 0 - atoms[j].ao, &mut vbad);
         // A constant in the predicate is arithmetic on the value: settled with the facts here.
         mut k := atoms[j].k;
-        if ok && (rel <= 2) {
+        if ok && ((rel <= 2) || (rel == 6)) {
             mut ka: i64 = 0;
             mut kb: i64 = 0;
             x = pv_oblige_side(&mut c, &facts, x, 0, atoms[j].ao, &mut ka);
@@ -15767,7 +16649,7 @@ fn pv_false_literal(facts: &Atom[], rel: u64, x: &[u8], y: &[u8], k: i64) -> boo
     if rel == 3 {
         return (0 < k) && (av % k != 0);
     }
-    if rel > 2 {
+    if (rel > 2) && (rel != 6) {
         return false;
     }
     mut bv: i64 = 0;
@@ -15788,6 +16670,9 @@ fn pv_false_literal(facts: &Atom[], rel: u64, x: &[u8], y: &[u8], k: i64) -> boo
     }
     if rel == 1 {
         return !(av <= rhs);
+    }
+    if rel == 6 {
+        return av == rhs;
     }
     return av != rhs;
 }
@@ -16024,7 +16909,7 @@ fn pv_call_proved(c: &mut C, f: u64, count: u64, spans: &u64[], at: u64, report:
             mut vbad := 0;
             vk := pv_k_sum(pv_k_sum(pv_k_sum(atoms[j].k, atoms[j].bo + ob, &mut vbad), 0 - atoms[j].ao, &mut vbad), 0 - oa, &mut vbad);
             mut k := atoms[j].k;
-            if rel > 2 {
+            if (rel > 2) && (rel != 6) {
                 // Only a comparison carries an offset; divisibility and a float class do not.
                 if (oa != 0) || (ob != 0) {
                     ok = false;
@@ -16041,9 +16926,9 @@ fn pv_call_proved(c: &mut C, f: u64, count: u64, spans: &u64[], at: u64, report:
                 }
             }
             if ok {
-                if (rel <= 2) && (y.len() != 0) && same(x, y) {
+                if ((rel <= 2) || (rel == 6)) && (y.len() != 0) && same(x, y) {
                     // One term on both sides: `t < t + k` is a statement about `k` alone.
-                    ok = ((rel == 0) && (k >= 1)) || ((rel == 1) && (k >= 0)) || ((rel == 2) && (k == 0));
+                    ok = ((rel == 0) && (k >= 1)) || ((rel == 1) && (k >= 0)) || ((rel == 2) && (k == 0)) || ((rel == 6) && (k != 0));
                 } else {
                     ok = pv_holds_c(&mut c, &facts, rel, x, y, k);
                 }
@@ -16124,6 +17009,9 @@ fn pv_atom_text(x: &Atom) -> u8[] {
     }
     if x.rel == 2 {
         push_bytes(&mut out, " == ");
+    }
+    if x.rel == 6 {
+        push_bytes(&mut out, " != ");
     }
     push_bytes(&mut out, x.b);
     if x.k < 0 {
@@ -71121,31 +72009,24 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
     if pv_index_interval(&mut c, name, lo, hi) {
         return vd_index(&mut c, bracket, lo, hi);
     }
-    mut used := 0;
-    term := pv_term(&mut c, lo, &mut used);
+    mut off: i64 = 0;
+    term := pv_span_term_off(&mut c, lo, hi, &mut off);
     if term.len() == 0 {
         return false;
     }
-    mut off: i64 = 0;
-    at := lo + used;
     mut facts := Atom[];
     pv_ir_read(&mut c, &mut facts);
-    if at != hi {
-        sign := kind_at(&mut c, at);
-        if ((sign != 43) && (sign != 45)) || (at + 2 != hi) {
+    if off != 0 {
+        if !pv_u64_term(&mut c, term) {
             return false;
         }
-        lit := tok_text(&mut c, at + 1);
-        if !pv_digits(lit) {
-            return false;
-        }
-        off = pv_number(lit);
-        if sign == 45 {
+        if off < 0 {
             // `t - c` is the integer it looks like only where `c <= t` (NW-); otherwise it wraps.
-            if !pv_implies_c(&mut c, &facts, 1, lit, term, 0) {
+            mut low := u8[];
+            decimal(&mut low, (0 - off).u64());
+            if !pv_implies_c(&mut c, &facts, 1, low, term, 0) {
                 return false;
             }
-            off = 0 - off;
         }
     }
     mut len := name.copy();
@@ -76440,10 +77321,8 @@ fn if_value(c: &mut C, hint: u64, hint_at: u64, into: u64) -> Val {
     pop_resources(&mut c, tests);
     expire_locals(&mut c);
     mut conds := pv_ir_atoms(&mut c, cond_at, cond_end);
-    mut gains := Atom[];
-    pv_negation(&conds, &mut gains);
-    // A condition the prover cannot read whole (an `||` or a `!` in it) still states each `&&`
-    // conjunct it can read, in the block it guards; the `else` gains nothing from a partial read.
+    mut gains := pv_ir_negate_span(&mut c, cond_at, cond_end);
+    // A condition the prover cannot read whole still states each `&&` conjunct it can read.
     if conds.len() == 0 {
         conds = pv_ir_conjuncts(&mut c, cond_at, cond_end);
     }
@@ -78728,14 +79607,30 @@ fn statement_body(c: &mut C) {
         // body's block owns the fact, and its `}` is what ends it.
         mut guard := Atom[];
         if (range != 0) && (range_signed == 0) {
-            first := pv_span_term(&mut c, iter_at, iter_end);
-            last := pv_span_term(&mut c, range_at, range_end);
-            if (first.len() != 0) && (last.len() != 0) && (loop_name.len() != 0) {
-                pv_add(&mut guard, 1, first, loop_name, 0);
+            mut ffacts := Atom[];
+            pv_ir_read(&mut c, &mut ffacts);
+            mut foff: i64 = 0;
+            mut fbase := pv_span_term_off(&mut c, iter_at, iter_end, &mut foff);
+            mut fk: i64 = 0;
+            mut first := u8[];
+            if fbase.len() != 0 {
+                first = pv_side(&mut c, &ffacts, fbase, foff, &mut fk);
+            }
+            mut loff: i64 = 0;
+            mut lbase := pv_span_term_off(&mut c, range_at, range_end, &mut loff);
+            mut lk: i64 = 0;
+            mut last := u8[];
+            if lbase.len() != 0 {
+                last = pv_side(&mut c, &ffacts, lbase, loff, &mut lk);
+            }
+            if (first.len() != 0) && (loop_name.len() != 0) {
+                pv_add(&mut guard, 1, first, loop_name, 0 - fk);
+            }
+            if (last.len() != 0) && (loop_name.len() != 0) {
                 if inclusive != 0 {
-                    pv_add(&mut guard, 1, loop_name, last, 0);
+                    pv_add(&mut guard, 1, loop_name, last, lk);
                 } else {
-                    pv_add(&mut guard, 0, loop_name, last, 0);
+                    pv_add(&mut guard, 0, loop_name, last, lk);
                 }
             }
         } else if index_name.len() != 0 {
@@ -78761,7 +79656,19 @@ fn statement_body(c: &mut C) {
                 pv_add(&mut guard, 0, index_name, len_term, 0);
             }
         } else {
-            mut last := pv_span_term(&mut c, iter_at, iter_end);
+            mut loff: i64 = 0;
+            mut lbase := pv_span_term_off(&mut c, iter_at, iter_end, &mut loff);
+            mut lk: i64 = 0;
+            mut last := u8[];
+            if lbase.len() != 0 {
+                if loff == 0 {
+                    last = lbase;
+                } else if pv_ir_live(&c) {
+                    mut facts := Atom[];
+                    pv_ir_read(&mut c, &mut facts);
+                    last = pv_side(&mut c, &facts, lbase, loff, &mut lk);
+                }
+            }
             if (last.len() == 0) && pv_ir_live(&c) {
                 // `for i in n * n`: a count the facts make constant is that literal.
                 mut facts := Atom[];
@@ -78772,7 +79679,7 @@ fn statement_body(c: &mut C) {
                 }
             }
             if (last.len() != 0) && (loop_name.len() != 0) {
-                pv_add(&mut guard, 0, loop_name, last, 0);
+                pv_add(&mut guard, 0, loop_name, last, lk);
             }
         }
         loop_at := pv_loop_mark(&c);
@@ -78903,10 +79810,8 @@ fn statement_body(c: &mut C) {
         // The condition is a fact in the block it guards, and the negation of a single comparison is
         // one in the `else`. Both blocks own them: the `}` that closes one drops them.
         mut conds := pv_ir_atoms(&mut c, cond_at, cond_end);
-        mut gains := Atom[];
-        pv_negation(&conds, &mut gains);
-        // A condition the prover cannot read whole (an `||` or a `!` in it) still states each `&&`
-        // conjunct it can read, in the block it guards; the `else` gains nothing from a partial read.
+        mut gains := pv_ir_negate_span(&mut c, cond_at, cond_end);
+        // A condition the prover cannot read whole still states each `&&` conjunct it can read.
         if conds.len() == 0 {
             conds = pv_ir_conjuncts(&mut c, cond_at, cond_end);
         }
@@ -79000,6 +79905,9 @@ fn statement_body(c: &mut C) {
         // An assertion is a fact for the rest of the block, exactly as an `if` condition is for its
         // body - and a call inside it states nothing, since it may write what it names.
         mut claimed := pv_ir_atoms(&mut c, at_at, at_end);
+        if claimed.len() == 0 {
+            claimed = pv_ir_conjuncts(&mut c, at_at, at_end);
+        }
         pv_ir_statement(&mut c, at_at, at_end);
         pv_ir_add_all(&mut c, &claimed);
         return;
@@ -79193,7 +80101,64 @@ fn statement_body(c: &mut C) {
             }
         }
         if through == 0 {
+            // Detect constant self-update `x += c`, `x -= c`, `x = x + c`, `x = x - c` before
+            // killing `written`, so wrap-safe bounds shift semantically (`i < n; i += 1` -> `i <= n`).
+            mut shifted := Atom[];
+            if (c.pv_on != 0) && (op_at + 2 < c.pos) && pv_u64_term(&mut c, written) {
+                opk := kind_at(&mut c, op_at);
+                mut delta: i64 = 0;
+                if (opk == 262) || (opk == 263) {
+                    rt := pv_span_term(&mut c, op_at + 1, c.pos - 1);
+                    if pv_digits(rt) {
+                        delta = pv_number(rt);
+                        if opk == 263 {
+                            delta = 0 - delta;
+                        }
+                    }
+                } else if opk == 61 {
+                    mut roff: i64 = 0;
+                    rb := pv_span_term_off(&mut c, op_at + 1, c.pos - 1, &mut roff);
+                    if same(rb, written) && (roff != 0) {
+                        delta = roff;
+                    }
+                }
+                if delta != 0 {
+                    mut before := Atom[];
+                    pv_ir_read(&mut c, &mut before);
+                    if pv_nw(&mut c, &before, written, delta) {
+                        if delta > 0 {
+                            mut dlit := u8[];
+                            decimal(&mut dlit, delta.u64());
+                            pv_add(&mut shifted, 1, dlit, written, 0);
+                        }
+                        for fi in before.len() {
+                            fx := &before[fi];
+                            if (fx.rel > 2) || (fx.a.len() == 0) || (fx.b.len() == 0) {
+                                continue;
+                            }
+                            sa := same(fx.a, written);
+                            sb := same(fx.b, written);
+                            if sa && !pv_mentions(fx.b, written) {
+                                mut bad := 0;
+                                nk := pv_k_sum(fx.k, delta, &mut bad);
+                                if bad == 0 {
+                                    pv_add(&mut shifted, fx.rel, written, fx.b, nk);
+                                }
+                            } else if sb && !pv_mentions(fx.a, written) {
+                                mut bad := 0;
+                                nk := pv_k_sum(fx.k, 0 - delta, &mut bad);
+                                if bad == 0 {
+                                    pv_add(&mut shifted, fx.rel, fx.a, written, nk);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             pv_ir_wrote(&mut c, written);
+            if shifted.len() != 0 {
+                pv_ir_add_all(&mut c, &shifted);
+            }
             // Then `x = e` states what a binding `x := e` states, when `e` does not read `x` (its
             // old value is gone): `v = tmp` gives `v.len == tmp.len`.
             if (kind_at(&mut c, op_at) == 61) && (c.pv_on != 0) && (op_at + 2 < c.pos) {
