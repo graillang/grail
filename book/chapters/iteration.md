@@ -14,9 +14,9 @@ Rust. Lending works for either kind: `for x in &mut it` twice resumes where the 
 stopped, whether the iterator owns its state, like `Countdown`, or borrows a collection, like
 `Items`.
 
-Grail has no traits, so the protocol is structural: the compiler looks for an inherent `next` with
-that shape. A plain `for` over a vector is unaffected and compiles to the same counted loop as
-before.
+The `for` protocol accepts either an inherent `next(&mut self) -> T?` method or an implementation of
+the `iter::Iterator` interface (`type Item; fn next(&mut self) -> Self::Item?`). A plain `for` over a
+vector is unaffected and compiles to the same counted loop as before.
 
 An element that is a tuple can be opened in the header: `for (i, x) in it.enumerate()` binds
 both halves, and `for (_, value) in indexed` skips one. The pattern has to name exactly as many
@@ -31,10 +31,13 @@ The `iter` module chains work lazily over an `Iter<T>` - a closure that yields t
 
 `upto(lo, hi)` counts, `of(v)` moves the elements out of a vector, and `map`, `filter`, `take`,
 `enumerate` and `zip` wrap one iterator in another; `collect` pulls everything into a vector.
-`Iter<T>` is itself an iterator by the protocol above, so any adapter chain can sit in a `for`. `iter::Iterator` is the interface behind them (`type Item; fn next(&mut self) -> Self::Item?`):
-implement it for your own type and generic code takes `I: iter::Iterator` and names `I::Item`.
-Each adapter is also a method, so a chain reads left to right:
-`v.into_iter().filter(|x| x > 1).map(|x| x * 2).collect()`; `count()` and
+`Iter<T>` is itself an iterator by the protocol above, so any adapter chain can sit in a `for`.
+`iter::Iterator` is the unified interface behind them (`type Item; fn next(&mut self) -> Self::Item?`),
+providing zero-cost default adapters and consumers (`map`, `filter`, `take`, `skip`, `enumerate`,
+`zip`, `chain`, `fold`, `for_each`, `collect`, `count`, `any`, `all`, `find`, `sum`, and more):
+implement `Iterator` once for your own type and you automatically get the full zero-cost adapter
+chain as well as generic `I: iter::Iterator` support. Each adapter is a method, so a chain reads
+left to right: `v.into_iter().filter(|x| x > 1).map(|x| x * 2).collect()`; `count()` and
 `fold(init, f)` consume one.
 The closures passed to adapters are `FnMut`, so they may update what they capture: `|x| { seen += 1; x * 2 }`
 counts into the caller's `seen`.
@@ -57,9 +60,10 @@ for x in v.iter().filter(|x| x.*.* % 2 == 1) {
 doubled := v.iter().filter(|x|x > 4).map(|x| x.* * 2).collect();
 ```
 
-`v.into_iter()` (also `v.into_iter()`) is the consuming form: it moves the elements out, and `v` is
-gone. `refs(&v)` is the same borrowing walk as an erased `Iter<&T>`, for code that keeps an iterator
-in a field or needs `zip`, `skip` or `chain`.
+`v.into_iter()` is the consuming form: it moves the elements out, and `v` is gone. Both `v.iter()`
+and `v.into_iter()` implement `iter::Iterator`, so `map`, `filter`, `take`, `skip`, `zip`, `chain`,
+`enumerate`, `fold`, `collect`, and the rest are all zero-cost direct methods on them; `refs(&v)`
+provides the erased `Iter<&T>` form for code that stores an iterator in a field.
 
 `map` from reference items to owned ones works too: `v.iter().map(|x| x.* * 2)`
 is an `Iter<u64>` that still reads `v`, so `v` stays borrowed until it is done - as in Rust, a

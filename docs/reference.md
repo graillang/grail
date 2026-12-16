@@ -167,7 +167,7 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
   - `fn(T) -> R` (plain function pointer; optional invocation effect bounds `fn<no_alloc>(T) -> R`;
     `unsafe fn(T) -> R` for unsafe functions).
   - `cfn(T) -> R` (C ABI function pointer; up to 64 arguments; supports `byval` records).
-  - `Fn(T) -> R`, `FnMut(T) -> R`, `FnOnce(T) -> R` (erased closures, up to 5 parameters; boxed
+  - `Fn(T) -> R`, `FnMut(T) -> R`, `FnOnce(T) -> R` (erased closures, up to 16 parameters; boxed
     owning closure is `^Fn(...) -> R`).
   - `&dyn I`, `&mut dyn I`, `^dyn I` (interface objects; bare `dyn I` is rejected).
 - **Raw pointers, FFI, and concurrency primitives:** `*T`, `*mut T`, `CPtr`, `CMutPtr`, `CStr`,
@@ -175,21 +175,26 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 
 ### Copy vs Move and Layout Attributes
 
-A plain `struct`, `enum`, or `distinct` type whose fields are all `Copy` — with no `impl Drop`, no
-borrowed references, no `@move`, and not `linear` — is **implicitly `Copy`** (`@derive(Copy)` was
-removed). All other types move by default.
+A plain `struct`, `enum`, tuple, `Option<T>`, or `distinct` type whose fields are all `Copy` —
+including shared borrows (`&T`, `&[T]`, `Option<&T>`, and read-only view structs, whose provenance
+loans are preserved on copy) — with no `impl Drop`, no exclusive borrows (`&mut T`), no fixed array
+larger than 32 bytes, no `@move`, and not `linear` — is **implicitly `Copy`**. All other types move
+by default. Implicit copies of aggregates larger than 64 bytes emit `warning[W0002]` (silence with
+`@copy` or opt out with `@move`).
 
 | Attribute | Applies to | Meaning |
 |---|---|---|
 | `@c` | `struct` | C ABI layout (natural C field alignment and padding). Required for C interop structs and `offset_of`. |
+| `@packed` | `struct`, `@c struct` | 1-byte field alignment with no inter-field or tail padding. Taking references (`&` / `&mut`) to fields or implementing `Drop` on a `@packed` struct is rejected; cannot combine with `@align(N)`. |
+| `@align(N)` | `struct`, `@c struct` | Minimum alignment `N` (power of two in `1..=65536`), honoured on stack frames, arrays, `^T` boxes, and `T[]` vectors. Cannot appear on fields inside `@packed`. |
+| `@copy` | `struct`, `enum`, `distinct` | Explicitly asserts that a type is `Copy` (compile error if any field is non-`Copy` or has `Drop`) and suppresses `W0002` large-copy warnings. |
 | `@move` | `struct`, `enum`, `distinct` | Opts a plain type out of implicit `Copy`, making it move-only. |
 | `@thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
 | `@non_exhaustive` | `pub enum` | External packages must include a `_` match arm, allowing new variants without breaking them. |
 | `@deprecated` / `@deprecated("reason")` | `fn`, method, `struct`, `enum`, `error`, `distinct`, `interface`, `impl`, `const`, `static` | Emits `warning[W0001]` at non-deprecated use sites (propagated across `.iface` files); enforced as an error with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`. |
 
-> **Unimplemented layout attributes:** `@packed` and `@align(N)` are **not implemented** in the
-> compiler and are rejected if written. Layout of non-`@c` structs and enums is compiler-chosen and
-> not part of a stable ABI.
+> **Layout note:** Layout of non-`@c` structs without `@packed`/`@align(N)` and of enums is
+> compiler-chosen and not part of a stable ABI.
 
 ```grl
 @c struct Header {
@@ -252,8 +257,9 @@ fn main() {
 | `(l, r) := split_at_mut(s, mid);` | Splits an exclusive slice into two disjoint `&mut [T]` halves. |
 
 - Bare `x = expr;` is always assignment to an existing `mut` binding (E0005 if not `mut`).
-- Parameters are immutable bindings; move a by-value parameter into a `mut` local to mutate it, or
-  accept `&mut T` to mutate the caller's place.
+- Parameters are immutable by default; prefix a by-value parameter with `mut` (`mut x: T`,
+  `mut self`, or closure `|mut x| ...`) to make its local binding mutable without re-shadowing
+  (rejected on `extern "C"` declarations), or accept `&mut T` to mutate the caller's place.
 - **Shadowing:** Rebinding an existing name with `:=` or `name: T = ...` is allowed both in the same
   block and in inner blocks, and may change type or mutability. Shadowing hides refinement facts
   about the outer binding for the duration of the inner scope.
@@ -504,7 +510,7 @@ fn main() {
   borrows: `[copy n, move buf, &rec.a, &mut rec.b] |x| ...`. Unlisted variables stay borrowed.
 - **Callable kinds:** `Fn` (shared call), `FnMut` (exclusive call; called directly without needing
   a `mut` rebinding), and `FnOnce` (consumes captured environment; called at most once).
-- **Callable bounds:** `Fn<Send, Share, Owned, thread_affine, s, no_alloc, no_panic, no_block, no_suspend, deterministic, drop(...)>(...) -> R`.
+- **Callable bounds:** `Fn<Send, Share, Owned, thread_affine, s, no_alloc, no_panic, no_block, no_suspend, deterministic, no_host, pure, drop(...)>(...) -> R`.
   At most one lifetime `s` may appear in a closure type.
 - **Retention and boxing:**
   - Callback parameters are lent for the duration of the call by default. A function that returns,
@@ -743,10 +749,15 @@ fn main() {
   signature (`result` names the return value in `ensures`).
 - **Field predicates:** `struct Span { lo: u64, hi: u64 where lo <= hi }`. Checked on construction
   and writes; mutable borrows of refined fields are refused so invariants cannot be bypassed.
-- **Proof and fallback:** A small flow-sensitive prover tracks comparisons, `%` divisibility, and
-  float finiteness across blocks, `if`/`while`/`for` guards, `match` arms, and `assert`s. Proved
-  calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep their runtime
-  check. Statically false constant arguments are always a compile error.
+- **Proof and fallback:** A flow-sensitive difference-logic prover (connected-component
+  single-source Bellman-Ford, independently verified by `compiler/validate.grl`) tracks linear
+  comparisons (`<`, `<=`, `==`, `!=`, parenthesized, commutative `c + x`, and wrap-sound same-sign
+  chains), unsigned `!= 0` / De Morgan `!(a || b)` and early-return guards, linear-offset and
+  slice-length bindings (`j := i + 1`, `v[..k]`, `v[1..]`), `%` divisibility and `.is_finite()` /
+  `.is_nan()` across multi-hop variable aliases, transitive inequality survival across overwrites,
+  wrap-safe constant self-updates (`i += 1`), inclusive/linear `for` ranges, `match` arms, and
+  `assert`s. Proved calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep
+  their runtime check. Statically false constant arguments are always a compile error.
 - **Strict mode:** `@strict;` (module-wide), `@strict` (on the next declaration), or CLI
   `--strict-refinements` turns every unproved refinement obligation into a compile error.
 
@@ -762,6 +773,8 @@ graph (including runtime routines) and published in `.iface` files:
 | `@no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not marked `nonblocking`/`@no_block`). Does not imply `@no_alloc` or `@no_suspend`. |
 | `@no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
 | `@deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |
+| `@no_host` | No ambient OS/host calls anywhere in the reachable call graph (transitively rejects `host::*`, `fs::*`, `env::*`, `process::*`, etc. unless gated via `authority::*`). |
+| `@pure` | Referentially transparent and side-effect-free: transitively forbids `&mut` / `FnMut` parameters, `unsafe` blocks/functions, static/global mutation, atomics, locks, blocking/suspension, console I/O, host/non-deterministic calls, and unbounded indirect calls. |
 | `@bounded(N)` | Statement attribute before a loop (`@bounded(64) while ...`); proves at most `N` iterations from the counter. |
 
 ### Effect Polymorphism on Callables
@@ -772,17 +785,16 @@ graph (including runtime routines) and published in `.iface` files:
   - `@no_alloc fn call_ptr(f: fn(u64) -> u64)` treats `f` as `fn<no_alloc>(u64) -> u64`.
 - Explicit bounds override the implicit propagation:
   `Fn<no_panic, drop(no_alloc, no_panic)>(u64) -> u64`.
-- Supported callable effect bounds are `no_alloc`, `no_panic`, `no_block`, `no_suspend`, and
-  `deterministic` (for both invocation and `drop(...)`). Violations report E6150 (invocation) or
-  E6122 (cleanup).
+- Supported callable effect bounds are `no_alloc`, `no_panic`, `no_block`, `no_suspend`,
+  `deterministic`, `no_host`, and `pure` (for both invocation and `drop(...)`). Violations report
+  E6150 (invocation) or E6122 (cleanup).
 
 ### State-Machine Specification Annotations
 
-`@action` (or keyword `action`), `invariant` (must return `bool`), `witness` (must return `bool`),
-and `@pure` are accepted on functions for native state-machine simulation (`grail sim`) and formal
-export (`grail verify --lean [--veil]`). Unlike `@no_alloc`/`@no_panic`/`@no_block`/`@no_suspend`/
-`@deterministic`, `@pure` is a specification marker and does not run a separate call-graph effect
-proof.
+`@action` (or keyword `action`), `invariant` (must return `bool`), and `witness` (must return
+`bool`) are accepted on functions for native state-machine simulation (`grail sim`) and formal
+export (`grail verify --lean [--veil]`). `@pure` is also accepted there and is enforced as a full
+checked transitive call-graph effect (see above).
 
 ```grl
 @strict @no_alloc @no_panic fn sum_first(v: &u64[], n: u64 where n <= v.len()) -> u64 {
@@ -902,11 +914,13 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `thread::Local<T>` accessed via `thread::with_current` / `with_current_mut` (unavailable to
   migrating tasks), and `thread::sleep_until(instant)`.
 - **Synchronization (`Mutex<T>`, `Atomic<T>`, `lib/sync`, `lib/concurrent_map`):**
-  - `Mutex<T>` guards data through scoped callbacks `m.lock_with(ctx, cb)` whose callbacks are
-    checked `@no_block` (E6150). Holder traps poison the mutex (`is_poisoned()`, `recover_with`).
-    Take multiple locks safely in address order with `sync::lock_all`.
-  - `lib/sync` adds `RwLock`, `Condition`, `Latch`, `Barrier`, `Semaphore`, `Once`, `try_lock_with`,
-    and `lock_until`.
+  - `Mutex<T>` guards data through scoped callbacks — either closure-friendly `m.lock(|v| ...)`
+    (`try_lock`, `recover`, `lock_by`, `sync::lock_pair`) or explicit-context `m.lock_with(ctx, cb)`
+    (`try_lock_with`, `recover_with`, `sync::lock_all`) — whose callbacks are checked `@no_block`
+    (E6150) and cannot escape the guarded reference. Holder traps poison the mutex (`is_poisoned()`).
+  - `lib/sync` adds `RwLock` (`read`/`write`/`try_read`/`try_write`/`recover` plus `*_with`),
+    `Condition`, `Latch`, `Barrier`, `Semaphore` (`acquire` and `acquire_with`), `Once`, and
+    `lock_until`.
   - `Atomic<T>` (`u8..u64`, `i8..i64`, `bool`) is sequentially consistent by default (`load`,
     `store`, `swap`, `compare_exchange`, `compare_exchange_weak`, checked `fetch_add`/`fetch_sub -> T?`,
     wrapping `fetch_wrap_add`/`fetch_wrap_sub`, `fetch_and`/`or`/`xor`/`min`/`max`), with explicit
@@ -1061,8 +1075,10 @@ fn main() {
   - `use hash::{Hash, Equal, self as h};` — grouped imports.
   - `pub use mod::Item;` / `pub use mod::{A, B};` — re-exports accessible public items.
   - Conflicting imports are compile errors at the second binding (E6109).
-- **Ambient host opt-in:** Under `--deny-ambient-host`, any reference to `host::` in a module
-  without `use host;` is rejected; use [lib/authority](authority.md) for capability-gated OS I/O.
+- **Ambient host opt-in & `@no_host`:** Under `--deny-ambient-host`, ambient OS access is checked
+  transitively across the call graph — modules without `use host;` cannot reach `host::` directly or
+  indirectly through wrappers like `fs::` or `env::`, and must use [lib/authority](authority.md)
+  instead. Functions can also opt into per-function checking with `@no_host` and `Fn<no_host>`.
 
 ### Packages (`grail.toml` and `grail.lock`)
 

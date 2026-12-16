@@ -145,8 +145,11 @@ numbers.
 - **`a.len()`** is the constant `N`. `for x in &a` and `for x in &mut a` borrow each element, as for a
   vector, and compile to a counted loop with no iterator.
 - **Copying.** An array of plain data of at most four words (32 bytes) copies on binding, as a
-  number does; a larger one moves, and `a.copy()` copies it. Assigning an array, `a = b` or
-  `r.* = b`, copies the elements into `a`'s own storage.
+  number does; a larger one moves (including when embedded inside a struct), and `a.copy()` copies it.
+  Assigning an array, `a = b` or `r.* = b`, copies the elements into `a`'s own storage. Shared
+  borrows (`&T`, `&[T]`), `Option<Copy>`, and read-only view structs are also `Copy` (preserving
+  their loans); annotate explicit `Copy` expectations with `@copy` (`W0002` warns on implicit copies
+  above 64 bytes).
 - **`==`** compares element by element (floats as IEEE, so `-0.0 == 0.0`), and an array prints as
   a vector does: `[1, 2, 3]`.
 - **References and slices.** A function takes an array as `&[N]T` to read it and `&mut [N]T`

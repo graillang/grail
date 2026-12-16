@@ -14,19 +14,24 @@ private fields and methods - not a compiler intrinsic - that carries one explici
 | `authority::open_write(root)` | write files under `root` |
 | `authority::open(root)` | read and write under `root` |
 | `authority::process()` | spawn processes |
-| `authority::sockets()` | open sockets |
+| `authority::sockets()` | open, accept, read, write and close sockets |
+| `authority::env()` | read environment variables |
 
 The gated operations take the value and enforce it:
 
 | Operation | Capability | Failure |
 | --- | --- | --- |
-| `authority::read_file(&a, path)` | read under the root | `Denied` or `Io(io::Error)` |
-| `authority::write_file(&a, path, data)` | write under the root | `Denied` or `Io(io::Error)` |
+| `authority::read_file(&a, path)` / `exists` / `list_dir` | read under the root | `Denied` or `Io(io::Error)` |
+| `authority::write_file(&a, path, data)` / `mkdir` / `remove_file` | write under the root | `Denied` or `Io(io::Error)` |
+| `authority::env_var(&a, name)` | read an environment variable | `Denied` or `Io(io::Error)` |
 | `authority::spawn(&a, argv)` | spawn | `Denied`; returns the exit status |
 | `authority::spawn_with(&a, argv, env)` | spawn | `Denied`; returns the exit status |
-| `authority::connect(&a, host, port)`, `listen`, `port`, `close` | sockets | `Denied` or `Io(io::Error)` |
+| `authority::connect(&a, host, port)`, `listen`, `port`, `accept`, `read_fd`, `write_fd`, `close` | sockets | `Denied` or `Io(io::Error)` |
 
-`can_read`, `can_write`, `can_spawn` and `can_connect` report what a value grants, and `root`
+Every operation is also available as a method on `Authority` (`a.read_file(path)`, `a.list_dir(path)`,
+`a.mkdir(path)`, `a.remove_file(path)`, `a.env_var(name)`, `a.accept(l)`, `a.read_fd(fd, max)`,
+`a.write_fd(fd, data)`, `a.close(fd)`). `can_read`, `can_write`, `can_spawn`, `can_connect` and
+`can_env` report what a value grants, and `root`
 returns the normalised root. `authority::Error` has `show()` and carries the OS error unchanged,
 so a missing file is `not found` while a path outside the grant is `denied by authority`.
 
@@ -73,19 +78,24 @@ authority:: functions (--deny-ambient-host) at byte 123 near '('
 ```
 
 The opt-in is the module-level declaration the language already has: `use host;` (or
-`use host::read_file;`). A caller using `authority::` needs no direct opt-in. Neither does a
-caller using `fs::`, `env::` or `time::` — those modules opt in themselves. The switch checks the
-module spelling `host::`, not the transitive dependencies of its callers:
+`use host::read_file;`). A caller using `authority::` needs no direct opt-in. Under
+`--deny-ambient-host`, the compiler checks **transitively across the call graph**: a module without
+`use host;` cannot reach `host::` directly OR indirectly through ambient wrapper modules such as
+`fs::`, `env::`, or `process::` (the diagnostic names the full call chain).
 
 ```text
 $ grail build --deny-ambient-host     # grail check and grail test forward it too
 ```
 
-The switch covers calls, function values (`f := host::read_file;`) and constants, because it
-sits where a qualified reference is resolved. A generic body is compiled in a replay pass after
-every module has been read, so the compiler remembers each module's opt-in and checks a generic
-against the module that defines it, not the module that calls it. Ambient `host::` remains the
-default when the switch is absent, so existing programs are unaffected.
+The same call-graph effect is also available per function without a global flag via `@no_host` (and
+callable bounds `Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`): a `@no_host` function cannot reach
+ambient `host::` calls directly or through any helper, while explicit `authority::` operations stay
+permitted.
+
+The switch covers calls, function values (`f := host::read_file;`), indirect callbacks, and
+constants. A generic body is checked against the module that defines it, not the module that calls
+it. Ambient `host::` remains the default when the switch is absent, so existing programs are
+unaffected.
 
 ### Finding hidden inputs
 
@@ -130,8 +140,11 @@ skip tests or enforce capabilities.
 
 ### What the switch enforces
 
-- Every `host::name` reference in a module whose `use` lines do not name `host` is rejected with
-  the diagnostic above, in every compilation pass.
+- Every direct `host::name` reference AND every transitive call chain reaching ambient `host::`
+  (for example through `fs::read`, `env::var`, or a helper module that opted in) from a module
+  whose `use` lines do not name `host` is rejected, unless mediated through `authority::*`.
+- Per-function `@no_host` and callable bounds (`Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`) enforce
+  the same transitive call-graph effect even when `--deny-ambient-host` is not passed.
 - The rejection is a normal compile error: exit status 1 and the previous output file is left
   untouched.
 
@@ -161,14 +174,15 @@ skip tests or enforce capabilities.
   that wants to add one variable must start from what it inherits. `authority::environment()`
   returns this process's entries for exactly that; reading your own environment is not gated,
   because every grant already implies the process can see its own configuration.
-- **Sockets are gated at open, not at I/O.** `connect`, `listen`, `port` and `close` are gated;
-  reading and writing the descriptor still uses `host::read_fd`/`host::write_fd`, so a program
-  under `--deny-ambient-host` that needs socket I/O still opts in with `use host;`.
-- **Remaining ambient paths**: `host::env`, `host::environment`, `host::command`,
-  `host::command_with`, `host::arg`, `host::exe_path`, `host::now_ms`, `host::now_us`, `host::now_ns`, `host::wall_ms`, `host::sleep_ms`,
-  `host::exit`, `host::remove`, `host::mkdir`, `host::list_dir`, `host::open`, `host::read_fd`,
-  `host::write_fd`, `host::wait_fd_until`, `host::sync_fd`, `host::sync_dir`, `host::random_u64`, `host::tcp_accept`, and the `fs`, `env`, `process` modules built on them are
-  still reachable with `use host;` (or through `fs::`, which opts in itself).
+- **Socket I/O and filesystem operations are gated.** `connect`, `listen`, `port`, `accept`,
+  `read_fd`, `write_fd`, `close`, `exists`, `list_dir`, `mkdir`, `remove_file`, and `env_var` are
+  all available on `Authority` so a module under `--deny-ambient-host` or `@no_host` does not need
+  `use host;` for normal file, directory, environment, process, or socket work.
+- **Remaining ambient paths**: low-level plumbing such as `host::arg`, `host::exe_path`, clocks
+  (`host::now_*`/`host::wall_ms`), `host::sleep_ms`, `host::exit`, `host::wait_fd_until`,
+  `host::sync_fd`/`host::sync_dir`, and `host::random_u64` remain reachable only in modules that opt
+  in with `use host;` (and are refused transitively from modules without `use host;` under
+  `--deny-ambient-host` or inside `@no_host` functions).
   The `host::thread_*` functions and `host::sleep_until_ms` are the plumbing of `lib/thread.grl`:
   those that take a thread record's address are `unsafe` functions, and programs use `thread::`.
   The model does not remove ambient authority; it gives a checked route and a switch that makes

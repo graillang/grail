@@ -322,7 +322,10 @@ extern "C" fn c_mixed_fill(m: Mixed, d: i64) -> i64;
 
 - fields are laid out with C rules — natural alignment, padding between fields, and tail
   padding up to the record alignment — so `offsetof` agrees with the C compiler
-  (`a: i32, b: i16, c: i8, d: i64` is `0, 4, 6, 8`, size 16, alignment 8);
+  (`a: i32, b: i16, c: i8, d: i64` is `0, 4, 6, 8`, size 16, alignment 8). Add `@packed` for
+  1-byte unpadded layout (taking `&`/`&mut` references to fields of a `@packed` struct is refused)
+  or `@align(N)` (power of two in `1..=65536`) to raise minimum alignment on stack, array, box, and
+  vector storage;
 - a field may be an 8/16/32/64-bit integer, an `f32`/`f64`, a `handle`, a `CStr`, an inline C
   array `[N]T` (see C arrays above) or another `@c struct`, which is embedded by value: its bytes sit at the field's C offset with
   its own alignment and size, exactly like a C struct member. Anything else (an ordinary Grail
@@ -899,13 +902,15 @@ The mapping is the one in "Supported types":
 | `R f(...)` | `-> R` | a record result by value, classified per ABI |
 | `R (*)(...)` | `cfn(...) -> ...` | in a parameter or result; a record *field* of that type is `CMutPtr` (a field cannot hold a `cfn`) |
 | `struct { ... }` | `@c struct` | C size, alignment, offsets and padding |
+| `__attribute__((packed))` / `#pragma pack(1)` struct | `@packed @c struct` | 1-byte alignment, zero padding (`#pragma pack(push, 1)` / `pack(pop)` supported) |
+| `__attribute__((aligned(N)))` struct | `@align(N) @c struct` | explicit power-of-two minimum alignment |
 | a union | `@c struct { bytes: [n]E }` | overlapping members have no Grail spelling, so only the exact size and alignment are exported |
 | an incomplete `struct` | `pub handle` | the type can be named and passed by pointer |
 | `enum` | verified `i32`, `u32`, `i64` or `u64` plus `pub const` per enumerator | |
 | `#define FOO (1u << 3)` | `pub const FOO: i64 = 8;` | any object-like macro whose expansion is a pure number expression |
 
 Refusals, each naming the construct and its `file:line`, and leaving no output file behind: a
-bit-field, `__attribute__((packed))`/`aligned`, `#pragma pack`, `long double`, `_Complex`,
+bit-field, `#pragma pack(N)` with `N != 1`, `long double`, `_Complex`,
 `__int128`, `_Atomic`, `typeof`, an anonymous struct/union member (which would have to be
 flattened), a multi-dimensional array member, `#error`, an `#if` condition the evaluator cannot
 fold, and a type the importer does not model (`__builtin_va_list` is the exception: it is modelled

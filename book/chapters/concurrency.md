@@ -122,18 +122,20 @@ result, so a job is never left running with no owner.
 {{example:pool-job-handle}}
 
 In the `concurrency` example above, four tasks each increment an `Atomic` counter and a
-`Mutex`-protected total 1000 times. The `Atomic` uses `fetch_add`; the `Mutex` is used with
-`lock_with(context, callback)`, which gives the callback
-exclusive access to the payload only while the lock is held. The compiler rejects callbacks that
-try to return or stash a reference to the guarded value, so the lock cannot be bypassed later.
-The callback also cannot block: it cannot take another lock, join, park or sleep, which the
-compiler proves as it proves `@no_block`, so no lock is ever held across a wait.
-Every other callback that runs under a lock is bounded `no_block` the same way: `sync::lock_all`,
-`try_lock_with`, `lock_until`, `recover_with`, `RwLock`'s read and write forms, and both callbacks
-of `Condition::wait_with`.
-Waiting threads sleep in the kernel (futex) instead of spinning. To hold two locks at once, take them together with
-`sync::lock_all(&a, &b, context, callback)`: it locks them in one order (by address) whatever
-order they are named in, so two tasks locking the same pair cannot deadlock each other.
+`Mutex`-protected total 1000 times. The `Atomic` uses `fetch_add`; the `Mutex` can be used with
+closure-friendly `m.lock(|v| { v.* += n; v.* })` (or explicit-context `lock_with(context, callback)`),
+which gives the callback exclusive access to the payload only while the lock is held. The compiler
+rejects callbacks that try to return or stash a reference to the guarded value, so the lock cannot be
+bypassed later. The callback also cannot block: it cannot take another lock, join, park or sleep,
+which the compiler proves as it proves `@no_block`, so no lock is ever held across a wait.
+Every other callback that runs under a lock is bounded `no_block` the same way: `m.try_lock`,
+`m.recover`, `sync::lock_pair`, `sync::lock_all`, `try_lock_with`, `lock_until`, `recover_with`,
+`RwLock`'s `read`/`write` (and `*_with`) forms, `Semaphore::acquire`, and both callbacks of
+`Condition::wait_with`.
+Waiting threads sleep in the kernel (futex) instead of spinning. To hold two locks at once, take them
+together with `sync::lock_pair(&a, &b, |x, y| ...)` or `sync::lock_all(&a, &b, context, callback)`:
+both lock them in one order (by address) whatever order they are named in, so two tasks locking the
+same pair cannot deadlock each other.
 
 ### Atomics and memory orderings
 

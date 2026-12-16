@@ -209,7 +209,7 @@ of `z_stream` is at the offset C puts it at, which is what `Z_STREAM_SIZE`/`Z_ST
 record, and `grail bindgen` compares them with the C compiler's own `sizeof`/`offsetof` in
 `tools/bindgen-test.mjs`.
 
-What it refuses, it refuses by name: a bit-field, a packed struct, `#pragma pack`, `long double`,
+`__attribute__((packed))`, `__attribute__((aligned(N)))`, and `#pragma pack(1)` / `pack(push, 1)` / `pack(pop)` translate directly to `@packed @c struct` and `@align(N) @c struct`. What it refuses, it refuses by name: a bit-field, `#pragma pack(N)` with `N != 1`, `long double`,
 an anonymous union member - each with its `file:line`, because a binding that silently disagrees
 with C is worse than no binding. A file-scope variable or a function-like macro has no Grail
 spelling at all, so it is reported as a note and left out (`--strict` refuses those too).

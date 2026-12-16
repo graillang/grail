@@ -102,8 +102,8 @@ The following are **not** compatibility guarantees in `1.0` and may change in an
   fields are stable; the human-facing `rendered` message text and `help:` wording may improve.
 - **Analysis step-budget limits:** Per-function analysis budgets (E6210) are deterministic for a
   given compiler version, but budget constants may be adjusted across releases.
-- **Unimplemented features:** Constructs not implemented in the compiler (such as `@packed`,
-  `@align(N)`, float `static`s, generic associated types, and `[workspace]` in `grail.toml`) are
+- **Unimplemented features:** Constructs not implemented in the compiler (such as float
+  `static`s, generic associated types, and `[workspace]` in `grail.toml`) are
   explicitly rejected rather than silently approximated; if added later, they enter as additive
   minor-release features.
 

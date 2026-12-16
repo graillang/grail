@@ -156,9 +156,15 @@ is written. That is why `get(v, i - 1)` under `i < v.len()` alone is not proved 
 and in a release build the argument would be 2^64-1 - and why `i + 1 < n + 1` does not prove
 `i < n`. The rule covers `u64`; a sized integer's sum is always the opaque kind.
 
-Anything else - a `||`, arithmetic the prover does not model, an argument that is not a name or a
-constant, a function called through a value - is simply not proved, and its check stays. That is the
-whole safety argument: the prover can only remove a check it has a proof for.
+The prover also reads parenthesized, commutative (`1 + i`), and same-sign chained (`i + 1 + 1`)
+linear expressions; `!= 0` on unsigned values; De Morgan negations `!(a || b)` and `else`/early-return
+guards (`if i >= v.len() || v.len() == 0 { return; }`); linear-offset bindings (`last := v.len() - 1`,
+`j := i + 1`); slice lengths (`v[..]`, `v[0..k]`, `v[1..]`); `assert(...)` statements; inclusive and
+linear `for` ranges (`for i in 0..(v.len() - 1)`, `for i in 0..=last`); multi-hop variable aliases
+for `% k == 0` and `.is_finite()`; transitive inequalities across overwrites; and wrap-safe constant
+steps (`i += 1`). Anything outside what the prover and its independent validator (`validate.grl`)
+jointly discharge is simply not proved, and its check stays. That is the whole safety argument: the
+prover can only remove a check it has a proof for.
 
 A refined parameter also feeds the bounds-check elimination. `i < v.len()` on `v: &u64[]` is exactly
 what `v[i]` needs, so the body indexes without a check - unless the body binds either name again, or
