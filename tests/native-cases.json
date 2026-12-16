@@ -26853,5 +26853,36 @@
     "note": "Track 1: @copy rejects unconstrained generic fields because T may be affine/owned.",
     "reject": true,
     "diagnostic": "which is not Copy"
+  },
+  {
+    "name": "iter-for-custom-iterator",
+    "source": "use iter;\nstruct Stepper { cur: u64, end: u64 }\nimpl iter::Iterator for Stepper {\n    type Item = u64;\n    fn next(&mut self) -> u64? {\n        if self.cur >= self.end { return None; }\n        v := self.cur;\n        self.cur += 1;\n        Some(v)\n    }\n}\nfn main() {\n    mut total := 0;\n    for x in Stepper { cur: 1, end: 6 } {\n        total += x;\n    }\n    mut st := Stepper { cur: 10, end: 13 };\n    for x in &mut st {\n        total += x;\n    }\n    println(\"{}\", total);\n}\n",
+    "stdout": "48\n"
+  },
+  {
+    "name": "iface-keep-param",
+    "source": "struct Mapped<I, U, F> { it: I, f: F }\ninterface Stream {\n    type Item;\n    fn pull(&mut self) -> Self::Item?;\n    fn mapped<U, F: FnMut(Self::Item) -> U>(self, f: keep F) -> Mapped<Self, U, F> {\n        Mapped { it: self, f }\n    }\n}\nimpl<I: Stream, U, F: FnMut(I::Item) -> U> Stream for Mapped<I, U, F> {\n    type Item = U;\n    fn pull(&mut self) -> U? {\n        x := self.it.pull()?;\n        g := &mut self.f;\n        Some(g(x))\n    }\n}\nstruct Once { v: u64? }\nimpl Stream for Once {\n    type Item = u64;\n    fn pull(&mut self) -> u64? {\n        out := self.v;\n        self.v = None;\n        out\n    }\n}\nfn main() {\n    bias := 7;\n    mut m := Once { v: Some(35) }.mapped(|x| x + bias);\n    println(\"{}\", m.pull() ?? 0);\n}\n",
+    "stdout": "42\n"
+  },
+  {
+    "name": "impl-assoc-eq-bound",
+    "source": "interface Source {\n    type Item;\n    fn take(&mut self) -> Self::Item?;\n}\nstruct One { v: u64? }\nimpl Source for One {\n    type Item = u64;\n    fn take(&mut self) -> u64? { x := self.v; self.v = None; x }\n}\nstruct Both<A, B> { a: A, b: B }\nimpl<A: Source, B: Source<Item = A::Item>> Source for Both<A, B> {\n    type Item = A::Item;\n    fn take(&mut self) -> A::Item? {\n        if let Some(x) = self.a.take() { return Some(x); }\n        self.b.take()\n    }\n}\nfn main() {\n    mut p := Both { a: One { v: Some(11) }, b: One { v: Some(31) } };\n    a := p.take() ?? 0;\n    b := p.take() ?? 0;\n    println(\"{}\", a + b);\n}\n",
+    "stdout": "42\n"
+  },
+  {
+    "name": "impl-assoc-eq-mismatch-reject",
+    "source": "interface Source {\n    type Item;\n    fn take(&mut self) -> Self::Item?;\n}\nstruct OneU64 { v: u64? }\nimpl Source for OneU64 {\n    type Item = u64;\n    fn take(&mut self) -> u64? { x := self.v; self.v = None; x }\n}\nstruct OneBool { v: bool? }\nimpl Source for OneBool {\n    type Item = bool;\n    fn take(&mut self) -> bool? { x := self.v; self.v = None; x }\n}\nstruct Both<A, B> { a: A, b: B }\nimpl<A: Source, B: Source<Item = A::Item>> Source for Both<A, B> {\n    type Item = A::Item;\n    fn take(&mut self) -> A::Item? {\n        if let Some(x) = self.a.take() { return Some(x); }\n        self.b.take()\n    }\n}\nfn main() {\n    mut p := Both { a: OneU64 { v: Some(1) }, b: OneBool { v: Some(true) } };\n    _ := p.take();\n}\n",
+    "reject": true,
+    "diagnostic": "no field `take`"
+  },
+  {
+    "name": "dyn-provided-byval-default",
+    "source": "struct Doubled<S> { s: S }\ninterface Gen {\n    type Item;\n    fn next(&mut self) -> Self::Item?;\n    fn doubled(self) -> Doubled<Self> { Doubled { s: self } }\n    fn skip_one(&mut self) -> Self::Item? {\n        _ := self.next();\n        self.next()\n    }\n}\nimpl<S: Gen<Item = u64>> Gen for Doubled<S> {\n    type Item = u64;\n    fn next(&mut self) -> u64? { Some(self.s.next()? * 2) }\n}\nstruct Cnt { n: u64 }\nimpl Gen for Cnt {\n    type Item = u64;\n    fn next(&mut self) -> u64? {\n        if self.n >= 5 { return None; }\n        v := self.n;\n        self.n += 1;\n        Some(v)\n    }\n}\nfn pull(g: &mut dyn Gen<Item = u64>) -> u64 {\n    g.skip_one() ?? 99\n}\nfn main() {\n    mut c := Cnt { n: 1 };\n    println(\"{}\", pull(&mut c));\n    mut d := Cnt { n: 3 }.doubled();\n    println(\"{}\", d.next() ?? 0);\n}\n",
+    "stdout": "2\n6\n"
+  },
+  {
+    "name": "generic-callable-param-method",
+    "source": "struct Applied<I, F> { it: I, f: F }\ninterface Seq {\n    type Item;\n    fn next(&mut self) -> Self::Item?;\n    fn first_match<G: FnMut((&Self::Item)) -> bool>(self, pred: keep G) -> Self::Item? {\n        mut a := Applied { it: self, f: pred };\n        a.next()\n    }\n}\nimpl<I: Seq, F: FnMut((&I::Item)) -> bool> Seq for Applied<I, F> {\n    type Item = I::Item;\n    fn next(&mut self) -> I::Item? {\n        while let Some(x) = self.it.next() {\n            g := &mut self.f;\n            if g(&x) { return Some(x); }\n        }\n        None\n    }\n}\nstruct Up { n: u64 }\nimpl Seq for Up {\n    type Item = u64;\n    fn next(&mut self) -> u64? {\n        if self.n > 10 { return None; }\n        v := self.n;\n        self.n += 1;\n        Some(v)\n    }\n}\nfn main() {\n    hit := 7;\n    println(\"{}\", Up { n: 1 }.first_match(|x| x.* == hit) ?? 0);\n}\n",
+    "stdout": "7\n"
   }
 ]

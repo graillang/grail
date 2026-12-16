@@ -290,6 +290,15 @@ function effectsAt(bytes, from) {
       at = skipStr(bytes, at);
     }
   }
+  const [feqs, afterFeqs] = readVar(bytes, at); // associated-type equalities (format 22)
+  at = afterFeqs;
+  for (let i = 0; i < feqs; i += 1) {
+    at = skipVar(bytes, at);
+    at = skipStr(bytes, at);
+    at = skipStr(bytes, at);
+    at = skipVar(bytes, at);
+    at = skipType(bytes, at);
+  }
   const [wheres, afterWhere] = readVar(bytes, at);
   at = afterWhere;
   for (let i = 0; i < wheres; i += 1) {

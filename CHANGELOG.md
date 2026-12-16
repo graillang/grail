@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Interface defaults, `for` loops, and generic associated-type bounds**:
+  - `for x in it` and `for x in &mut it` now dispatch through `impl iter::Iterator` when the receiver has no inherent `next()` method, so custom iterators no longer need a duplicate inherent `next`.
+  - Interface method parameters now accept `keep` (stored in `.iface` and checked on default methods), enabling zero-cost default adapter methods that store local-borrow closures.
+  - Generic `impl<A: I, B: I<Item = A::Item>>` headers now persist and enforce associated-type equality constraints (`ImplParams.assoc_eqs`), serialized in `.iface` format 22 alongside function `func_eqs`.
+  - Inner method type parameters now shadow outer `impl` type parameters during default-method synthesis; `meets_requirement` unwraps callable bounds on generic type parameters and recursively strips specialization aliases; `dyn` object safety treats provided by-value default methods as non-dispatchable rather than disqualifying the interface; and `captured_bonds` no longer attaches spurious loans to pure scalar/Copy results.
 - **Copy semantics & `@copy`:** Plain `T?` (`u64?`, `Point?`), shared-borrow optionals (`(&T)?`),
   tuples (`(&T, u64)`), and read-only view structs (`Span<a>`) are now `Copy` (duplicating shared
   loans across copies, `if let`, `let ... else`, `while let`, `match` including guards, `?`, and

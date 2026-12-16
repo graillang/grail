@@ -349,6 +349,7 @@ struct ImplParams {
     tnames: u8[][],
     bounds: u64[],
     interfaces: u64[][],
+    assoc_eqs: u64[],
     // The self type this implementation's parameters build, or NO_TYPE until iface_impl_self
     // builds it: the id says whether it exists, so there is no second flag to keep in step.
     self_ty: u64
@@ -17291,9 +17292,15 @@ fn meets_requirement(c: &mut C, ty: u64, id: u64, map: &u64[]) -> bool {
         return true;
     }
     if CALLABLE_BOUND <= id {
-        mut t := ty;
-        if ty_kind(&mut c, t) == 10 {
-            t = ty_arg(&mut c, t);
+        mut t := base_type(&mut c, ty);
+        own := param_callable(&mut c, ty);
+        if (own != NO_TYPE) && (ty_kind(&mut c, t) == 9) {
+            if c.bindings.len() != 0 {
+                cur_b := copy_numbers(&c.bindings);
+                t = bind_types(&mut c, own, &cur_b);
+            } else {
+                t = own;
+            }
         }
         mut known := true;
         for i in map.len() {
@@ -17304,22 +17311,37 @@ fn meets_requirement(c: &mut C, ty: u64, id: u64, map: &u64[]) -> bool {
         if !known {
             return (ty_kind(&mut c, t) == 20) || (ty_kind(&mut c, t) == 12);
         }
-        bound := bind_types(&mut c, id - CALLABLE_BOUND, &map);
+        mut plain_map := u64[];
+        for i in map.len() {
+            plain_map.push(strip_aliases(&mut c, map[i]));
+        }
+        bound := bind_types(&mut c, id - CALLABLE_BOUND, &plain_map);
+        aliased := bind_types(&mut c, id - CALLABLE_BOUND, &map);
         if loses_safety(&mut c, t, bound) || (callable_tied_param(&mut c, t, bound) != 0) {
             return false;
         }
-        if same_type(&mut c, t, bound) != 0 {
+        if (same_type(&mut c, t, bound) != 0) || (same_type(&mut c, t, aliased) != 0) {
             return true;
         }
         if (ty_kind(&mut c, t) == 20) && (closure_bounds_hold(&mut c, t, ty_mode(&mut c, bound) & CLOSURE_BOUNDS)) {
             erased := closure_as(&mut c, t, bound);
             mut m := u64[];
-            return callable_contract(&mut c, erased, bound, &mut m, 0);
+            if callable_contract(&mut c, erased, bound, &mut m, 0) {
+                return true;
+            }
+            erased2 := closure_as(&mut c, t, aliased);
+            mut m2 := u64[];
+            return callable_contract(&mut c, erased2, aliased, &mut m2, 0);
         }
         if ty_kind(&mut c, t) == 12 {
             plain := intern_args(&mut c, 20, ty_arg(&mut c, t), ty_mode(&mut c, bound), u64[], type_args(&mut c, t));
             mut m := u64[];
-            return callable_contract(&mut c, plain, bound, &mut m, 0);
+            if callable_contract(&mut c, plain, bound, &mut m, 0) {
+                return true;
+            }
+            plain2 := intern_args(&mut c, 20, ty_arg(&mut c, t), ty_mode(&mut c, aliased), u64[], type_args(&mut c, t));
+            mut m2 := u64[];
+            return callable_contract(&mut c, plain2, aliased, &mut m2, 0);
         }
         return false;
     }
@@ -18666,6 +18688,33 @@ fn base_type(c: &mut C, ty: u64) -> u64 {
     }
     return out;
 }
+fn strip_aliases(c: &mut C, ty: u64) -> u64 {
+    if (ty == NO_TYPE) || !is_type_id(ty) {
+        return ty;
+    }
+    k := ty_kind(&mut c, ty);
+    if k == 10 {
+        return strip_aliases(&mut c, ty_arg(&mut c, ty));
+    }
+    mut arg := ty_arg(&mut c, ty);
+    if (k == 6) || (k == 27) || (k == 28) || (k == 7) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 29)
+        || (k == 30) || (k == 32) || (k == 34) || (k == 35) || (k == 36) || (k == 38) {
+        arg = strip_aliases(&mut c, arg);
+    }
+    mut args := type_args(&mut c, ty);
+    mut changed := arg != ty_arg(&mut c, ty);
+    for i in args.len() {
+        s := strip_aliases(&mut c, args[i]);
+        if s != args[i] {
+            args[i] = s;
+            changed = true;
+        }
+    }
+    if !changed {
+        return ty;
+    }
+    return intern_env(&mut c, k, arg, ty_mode(&mut c, ty), type_regions(&mut c, ty), args, ty_env(&mut c, ty));
+}
 fn find_implementation(c: &mut C, contract: u64, ty: u64) -> u64 {
     return find_implementation_args(&mut c, contract, ty, u64[]);
 }
@@ -18767,6 +18816,17 @@ fn impl_bindings(c: &mut C, id: u64, actual: u64) -> u64[] {
                 if !meets_requirement(&mut c, bound, sets[i][k], &map) {
                     return u64[];
                 }
+            }
+        }
+    }
+    eqs := copy_numbers(&c.impl_params[r - 1].assoc_eqs);
+    for e in eqs.len() / 3 {
+        ep := eqs[3 * e];
+        if ep < map.len() {
+            given := project(&mut c, map[ep], eqs[3 * e + 1]);
+            wanted := bind_types(&mut c, eqs[3 * e + 2], &map);
+            if same_type(&mut c, given, wanted) == 0 {
+                return u64[];
             }
         }
     }
@@ -18930,6 +18990,7 @@ fn dyn_methods(c: &mut C, id: u64) -> u64[] {
     mut out := u64[];
     for i in all.len() {
         generic := c.funcs[all[i]].types > 1;
+        has_default := c.funcs[all[i]].body.len() != 0;
         count := c.funcs[all[i]].count;
         first := c.funcs[all[i]].first;
         mut by_value := count != 0;
@@ -18937,7 +18998,7 @@ fn dyn_methods(c: &mut C, id: u64) -> u64[] {
             receiver := c.params[first];
             by_value = ty_kind(&mut c, receiver) != 7;
         }
-        if !(generic && by_value) {
+        if !((generic || has_default) && by_value) {
             out.push(all[i]);
         }
     }
@@ -19066,7 +19127,7 @@ fn require_interfaces(c: &mut C, arguments: &u64[], sets: &u64[][]) {
                     if arguments[q] == NO_TYPE {
                         plain_args.push(NO_TYPE);
                     } else {
-                        plain_args.push(base_type(&mut c, arguments[q]));
+                        plain_args.push(strip_aliases(&mut c, arguments[q]));
                     }
                 }
                 bound := bind_types(&mut c, id - CALLABLE_BOUND, &plain_args);
@@ -19075,7 +19136,12 @@ fn require_interfaces(c: &mut C, arguments: &u64[], sets: &u64[][]) {
                 mut given := base_type(&mut c, ty);
                 own := param_callable(&mut c, ty);
                 if (own != NO_TYPE) && (ty_kind(&mut c, base_type(&mut c, ty)) == 9) {
-                    given = own;
+                    if c.bindings.len() != 0 {
+                        cur_b := copy_numbers(&c.bindings);
+                        given = bind_types(&mut c, own, &cur_b);
+                    } else {
+                        given = own;
+                    }
                 }
                 // A closure written inside a specialisation is typed by its aliases, one passed in
                 // from outside by plain types: either form of the bound is met.
@@ -20483,9 +20549,11 @@ fn callable_contract(
     // that borrows is accepted where a plain `Fn(...)` is expected. The loan stays on the value, so
     // letting the value outlive the borrow is still rejected elsewhere.
     if ak != 20 {
-        if ar.len() != er.len() {
+        if ((ak == 5) || (ak == 7) || (ak == 27)) && (ar.len() == 1) && (er.len() == 0) {
+            // A closure's reference carries a region while an instantiated generic bound drops it.
+        } else if ar.len() != er.len() {
             return false;
-        }
+        } else {
         for i in ar.len() {
             from := ar[i];
             to := er[i];
@@ -20503,6 +20571,7 @@ fn callable_contract(
                 map.push(from);
                 map.push(to);
             }
+        }
         }
     }
     if (ak == 6) || (ak == 27) || (ak == 28) || (ak == 7) || (ak == 12) || (ak == 13) || (ak == 14) || (ak == 16) || (ak == 20) || (ak == 29) || (ak == 38) {
@@ -23717,7 +23786,9 @@ fn parse_type_base(c: &mut C) -> u64 {
     return base_named(&mut c, first, safety);
 }
 fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
-    for i in c.tnames.len() {
+    mut i := c.tnames.len();
+    while i != 0 {
+        i -= 1;
         t := &c.tnames[i];
         if same(t, first) {
             if (i < c.type_bounds.len()) && ((c.type_bounds[i] & 4) != 0) {
@@ -32176,6 +32247,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
         c.output_region = 0;
         c.parsing_input = 1;
         mut count := 0;
+        mut keeps := 0;
         if !eat(&mut c, ")") {
             while true {
                 // The receiver shorthand is collected by receiver_shorthand, the same code the
@@ -32188,6 +32260,12 @@ fn interface_declaration(c: &mut C, pass: u64) {
                 } else {
                     p = ident(&mut c);
                     expect(&mut c, ":");
+                    if is(&mut c, "keep") && (next_kind(&mut c) != 44) && (next_kind(&mut c) != 41) && (next_kind(&mut c) != 61) {
+                        advance(&mut c);
+                        if count < 64 {
+                            keeps = keeps | (1 << count);
+                        }
+                    }
                     ty = parse_type(&mut c);
                 }
                 if same(p, "self") && borrowed_receiver(&mut c, ty) {
@@ -32262,7 +32340,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     pos: 0,
                     raw: 0,
                     unsafe_fn: 0,
-                    keeps: 0,
+                    keeps: keeps,
                     bounds: bounds,
                     constraints: requirements,
                     contract: id,
@@ -32349,6 +32427,7 @@ fn default_methods(c: &mut C, pass: u64) {
             c.tnames = u8[][];
             c.type_bounds = u64[];
             c.type_interfaces = u64[][];
+            c.assoc_eqs = u64[];
             c.current_impl = k + 1;
             c.self_type = ty;
             before := c.funcs.len();
@@ -32430,6 +32509,9 @@ fn inherent_same_header(c: &mut C, key: u64, ty: u64) -> bool {
                 return false;
             }
         }
+    }
+    if !numbers_equal(&p.assoc_eqs, &c.assoc_eqs) {
+        return false;
     }
     return true;
 }
@@ -32744,6 +32826,19 @@ fn inherent_bindings(c: &mut C, key: u64, actual: u64) -> (u64, u64[]) {
             }
         }
     }
+    if record != 0 {
+        eqs := copy_numbers(&c.impl_params[record - 1].assoc_eqs);
+        for e in eqs.len() / 3 {
+            ep := eqs[3 * e];
+            if ep < map.len() {
+                given := project(&mut c, map[ep], eqs[3 * e + 1]);
+                wanted := bind_types(&mut c, eqs[3 * e + 2], &map);
+                if same_type(&mut c, given, wanted) == 0 {
+                    return (0, u64[]);
+                }
+            }
+        }
+    }
     return (1, map);
 }
 // The inherent method `name` that a written-type impl gives a receiver of type `ty`, or 0. An impl
@@ -33033,6 +33128,7 @@ fn inherent_type_key(c: &mut C, ty: u64, pass: u64) -> u64 {
                     tnames: copy_names(&c.tnames),
                     bounds: copy_numbers(&c.type_bounds),
                     interfaces: copy_constraints(&c.type_interfaces),
+                    assoc_eqs: copy_numbers(&c.assoc_eqs),
                     self_ty: ty,
                 }
             );
@@ -33112,12 +33208,13 @@ fn prepend_impl_params(c: &mut C) {
     }
     // The function's own parameters now follow the implementation's.
     shift := tn.len() - own_t.len();
+    mut ae := copy_numbers(&p.assoc_eqs);
     for k in c.assoc_eqs.len() / 3 {
-        // stays: the written place is indexed (`&mut c.assoc_eqs[3 * k]`), and two-phase defers
-        // only a plain `&mut path`, so this read is part of taking the place.
-        old := c.assoc_eqs[3 * k];
-        c.assoc_eqs[3 * k] = old + shift;
+        ae.push(c.assoc_eqs[3 * k] + shift);
+        ae.push(c.assoc_eqs[3 * k + 1]);
+        ae.push(c.assoc_eqs[3 * k + 2]);
     }
+    c.assoc_eqs = ae;
     own_b := copy_numbers(&c.type_bounds);
     for i in own_b.len() {
         bd.push(own_b[i]);
@@ -33227,6 +33324,7 @@ fn implementation(c: &mut C, pass: u64) {
         c.tnames = u8[][];
         c.type_bounds = u64[];
         c.type_interfaces = u64[][];
+        c.assoc_eqs = u64[];
         if is(&mut c, "<") {
             lifetime_parameters(&mut c);
             // An impl's own bounds name only its own parameters: read them before its type is.
@@ -33282,6 +33380,9 @@ fn implementation(c: &mut C, pass: u64) {
                             }
                         }
                     }
+                    if same_rec && !numbers_equal(&p.assoc_eqs, &c.assoc_eqs) {
+                        same_rec = false;
+                    }
                 }
                 if !same_rec {
                     plain_args = false;
@@ -33300,6 +33401,7 @@ fn implementation(c: &mut C, pass: u64) {
                                 tnames: copy_names(&c.tnames),
                                 bounds: copy_numbers(&c.type_bounds),
                                 interfaces: copy_constraints(&c.type_interfaces),
+                                assoc_eqs: copy_numbers(&c.assoc_eqs),
                                 self_ty: ty,
                             }
                         );
@@ -33352,6 +33454,7 @@ fn implementation(c: &mut C, pass: u64) {
     c.tnames = u8[][];
     c.type_bounds = u64[];
     c.type_interfaces = u64[][];
+    c.assoc_eqs = u64[];
     // `impl<T: B> I for X<T>`: a generic implementation, its methods templates over T.
     if is(&mut c, "<") {
         lifetime_parameters(&mut c);
@@ -33362,6 +33465,7 @@ fn implementation(c: &mut C, pass: u64) {
     impl_bounds := copy_numbers(&c.type_bounds);
     resolve_callable_bounds(&mut c);
     impl_ifaces := copy_constraints(&c.type_interfaces);
+    impl_assoc_eqs := copy_numbers(&c.assoc_eqs);
     mut module := module_copy(&mut c);
     mut name := ident(&mut c);
     mut qualified := 0;
@@ -33495,6 +33599,7 @@ fn implementation(c: &mut C, pass: u64) {
                         tnames: copy_names(&impl_tnames),
                         bounds: copy_numbers(&impl_bounds),
                         interfaces: copy_constraints(&impl_ifaces),
+                        assoc_eqs: copy_numbers(&impl_assoc_eqs),
                         self_ty: ty,
                     }
                 );
@@ -33827,7 +33932,9 @@ fn ct_val(value: u64, ty: u64) -> CVal {
 fn value_param(c: &mut C, name: &[u8]) -> u64 {
     // type_bounds can be shorter than tnames (closures carry their parent's names), and `&` does
     // not short-circuit, so the bound is read only once the index is known to be in range.
-    for i in c.tnames.len() {
+    mut i := c.tnames.len();
+    while i != 0 {
+        i -= 1;
         if (i < c.type_bounds.len()) && same(c.tnames[i], name) {
             if (c.type_bounds[i] & 4) != 0 {
                 return i + 1;
@@ -51167,6 +51274,12 @@ fn captured_bonds(c: &mut C, result: Val, map: &u64[], sources: &u64[], argtypes
     if (c.raw != 0) || (map.len() == 0) {
         return;
     }
+    rb := base_type(&mut c, result.ty);
+    rk := ty_kind(&mut c, rb);
+    if (rk == 0) || (rk == 1) || (rk == 2) || (rk == 17) || (rk == 18) || (rk == 19) || (rk == 24) || (rk == 37)
+        || is_copy_record(&mut c, rb) {
+        return;
+    }
     // Only when a type argument holds a borrow: otherwise the result can carry none. A closure lent
     // to a callable-bound parameter does not count.
     mut borrowed := false;
@@ -63135,8 +63248,23 @@ fn iterator_loop(c: &mut C, name: u8[], vt: u64, vty: u64, loopbase: u64, names:
     if c.decls[d].is_enum != 0 {
         return false;
     }
-    owner := private_module(".inherent_", d);
-    f := find_func(&mut c, owner, "next");
+    mut owner := private_module(".inherent_", d);
+    mut f := find_func(&mut c, owner, "next");
+    if f == 0 {
+        // Also support any type implementing `iter::Iterator` without a duplicate inherent `next`.
+        iter_iface := find_interface(&c, "iter", "Iterator");
+        if iter_iface != 0 {
+            impl_id := find_implementation(&mut c, iter_iface, xty);
+            if impl_id != 0 {
+                cand := private_module(".impl_", impl_id);
+                mf := find_func(&mut c, cand, "next");
+                if mf != 0 {
+                    owner = cand;
+                    f = mf;
+                }
+            }
+        }
+    }
     if f == 0 {
         return false;
     }
@@ -68514,7 +68642,9 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             }
         }
         // `T::method(...)` on a type parameter bounded by an interface declaring `method` (e.g. `T::default()`).
-        for ti in c.tnames.len() {
+        mut ti := c.tnames.len();
+        while ti != 0 {
+            ti -= 1;
             if same(c.tnames[ti], first) {
                 mut tp_ty := 0;
                 if ti < c.bindings.len() {
@@ -82024,7 +82154,7 @@ pub fn source_digest(data: &[u8]) -> u8[] {
 // Format 18 separates lexical safety at a call from the privilege of the defining module.
 // Format 19 adds a separate suspension claim and its inferred effect. Format 20 writes an
 // interface's methods in declaration order, the vtable slot order.
-const IFACE_VERSION: u64 = 21;
+const IFACE_VERSION: u64 = 22;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -83266,8 +83396,19 @@ fn iface_enc_impl_params(c: &mut C, out: &mut u8[], deps: &mut u64[], owner: u64
         reqs.push(copy_numbers(&p.interfaces[i]));
     }
     mut bounds := copy_numbers(&p.bounds);
+    mut eqs := copy_numbers(&p.assoc_eqs);
     iface_w_bounds(&mut out, &bounds);
     iface_w_reqs(&mut c, &mut out, &reqs);
+    iface_wv(&mut out, eqs.len() / 3);
+    for e in eqs.len() / 3 {
+        iface_wv(&mut out, eqs[3 * e]);
+        mode := eqs[3 * e + 1];
+        iface_w_iface_ref(&mut c, &mut out, mode / 1024);
+        iface_wv(&mut out, mode % 1024);
+        iface_type(&mut c, &mut out, &mut deps, eqs[3 * e + 2]);
+        deps.push(2);
+        deps.push(mode / 1024);
+    }
     for i in reqs.len() {
         for j in reqs[i].len() {
             if reqs[i][j] < CALLABLE_BOUND {
@@ -83463,6 +83604,24 @@ fn iface_enc_fn(c: &mut C, index: u64, deps: &mut u64[], text: &mut u8[]) -> u8[
     iface_type(&mut c, &mut body_bytes, &mut deps, ret);
     iface_w_bounds(&mut body_bytes, &bounds);
     iface_w_reqs(&mut c, &mut body_bytes, &reqs);
+    mut feqs := u64[];
+    for e in c.func_eqs.len() / 4 {
+        if c.func_eqs[4 * e] == index {
+            feqs.push(c.func_eqs[4 * e + 1]);
+            feqs.push(c.func_eqs[4 * e + 2]);
+            feqs.push(c.func_eqs[4 * e + 3]);
+        }
+    }
+    iface_wv(&mut body_bytes, feqs.len() / 3);
+    for e in feqs.len() / 3 {
+        iface_wv(&mut body_bytes, feqs[3 * e]);
+        mode := feqs[3 * e + 1];
+        iface_w_iface_ref(&mut c, &mut body_bytes, mode / 1024);
+        iface_wv(&mut body_bytes, mode % 1024);
+        iface_type(&mut c, &mut body_bytes, &mut deps, feqs[3 * e + 2]);
+        deps.push(2);
+        deps.push(mode / 1024);
+    }
     mut nwhere := 0;
     for i in npreds {
         if c.funcs[index].ppreds[i].hi != 0 {
@@ -85310,6 +85469,31 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
     }
     bounds := iface_r_bounds(&mut p, types);
     reqs := iface_r_reqs(&mut p, &mut c, types);
+    nfeqs := iface_rv(&mut p);
+    mut feqs := u64[];
+    for e in nfeqs {
+        ep := iface_rv(&mut p);
+        imod := iface_rs(&mut p);
+        iname := iface_rs(&mut p);
+        aidx := iface_rv(&mut p);
+        fixed := iface_r_type(&mut p, &mut c);
+        if p.phase == 2 {
+            cid := iface_find_iface(&mut c, &mut p, imod, iname);
+            feqs.push(ep);
+            feqs.push(cid * 1024 + aidx);
+            feqs.push(fixed);
+        }
+        if p.phase == 0 {
+            push_bytes(&mut p.rtext, " assoc_eq=");
+            decimal(&mut p.rtext, ep);
+            push_bytes(&mut p.rtext, ":");
+            push_bytes(&mut p.rtext, imod);
+            push_bytes(&mut p.rtext, "::");
+            push_bytes(&mut p.rtext, iname);
+            push_bytes(&mut p.rtext, "#");
+            decimal(&mut p.rtext, aidx);
+        }
+    }
     nwhere := iface_rv(&mut p);
     mut where_at := u64[];
     mut where_text := u8[][];
@@ -85536,6 +85720,12 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
     if body.len() != 0 {
         c.funcs[index].body = body.copy();
     }
+    for e in feqs.len() / 3 {
+        c.func_eqs.push(index);
+        c.func_eqs.push(feqs[3 * e]);
+        c.func_eqs.push(feqs[3 * e + 1]);
+        c.func_eqs.push(feqs[3 * e + 2]);
+    }
     if section == 3 {
         // An implementation's method list is what dispatch walks.
         mut item := &mut c.implementations[implementation - 1];
@@ -85606,6 +85796,31 @@ fn iface_r_impl_params(c: &mut C, p: &mut IR, key_params: u64, key_plain: u64) -
     }
     bounds := iface_r_bounds(&mut p, ntypes);
     reqs := iface_r_reqs(&mut p, &mut c, ntypes);
+    neqs := iface_rv(&mut p);
+    mut eqs := u64[];
+    for e in neqs {
+        ep := iface_rv(&mut p);
+        imod := iface_rs(&mut p);
+        iname := iface_rs(&mut p);
+        aidx := iface_rv(&mut p);
+        fixed := iface_r_type(&mut p, &mut c);
+        if p.phase == 2 {
+            cid := iface_find_iface(&mut c, &mut p, imod, iname);
+            eqs.push(ep);
+            eqs.push(cid * 1024 + aidx);
+            eqs.push(fixed);
+        }
+        if p.phase == 0 {
+            push_bytes(&mut p.rtext, " assoc_eq=");
+            decimal(&mut p.rtext, ep);
+            push_bytes(&mut p.rtext, ":");
+            push_bytes(&mut p.rtext, imod);
+            push_bytes(&mut p.rtext, "::");
+            push_bytes(&mut p.rtext, iname);
+            push_bytes(&mut p.rtext, "#");
+            decimal(&mut p.rtext, aidx);
+        }
+    }
     mut key := key_params;
     if ntypes == 0 {
         key = key_plain;
@@ -85622,6 +85837,7 @@ fn iface_r_impl_params(c: &mut C, p: &mut IR, key_params: u64, key_plain: u64) -
                 tnames: tnames,
                 bounds: bounds,
                 interfaces: reqs,
+                assoc_eqs: eqs,
                 self_ty: NO_TYPE
             }
         );
@@ -85685,6 +85901,7 @@ fn iface_rec_inherent_type(c: &mut C, p: &mut IR, home: &[u8], source_index: u64
                         tnames: u8[][],
                         bounds: u64[],
                         interfaces: u64[][],
+                        assoc_eqs: u64[],
                         self_ty: owner_ty
                     }
                 );
@@ -85969,6 +86186,9 @@ fn iface_same_header(c: &mut C, key: u64, ty: u64, record: u64) -> bool {
         if !numbers_equal(&a.interfaces[j], &b.interfaces[j]) {
             return false;
         }
+    }
+    if !numbers_equal(&a.assoc_eqs, &b.assoc_eqs) {
+        return false;
     }
     return true;
 }
