@@ -800,6 +800,7 @@ struct C {
     // times two, plus one when the field is itself inline, and then the record's size in words
     // times two. Empty until asked (field_layout). Types are never removed, so it never goes stale.
     layout_offsets: u64[][],
+    enum_layouts: u64[][],
     // An exported callback's float result: 0 none, 1 f64, 2 f32 (returned in xmm0/d0/fa0).
     export_fret: u64,
     // 1 while the callback being emitted is entered through callback_thunk (it pins; the body does
@@ -19833,7 +19834,7 @@ fn ordinal_ok(c: &mut C, ty: u64) -> bool {
 fn emit_ordinal(c: &mut C, oty: u64, arg: u64) -> u64 {
     d := ty_arg(&mut c, oty);
     if c.decls[d].repr == NO_TYPE {
-        return rec_load(&mut c, arg, 0, 0);
+        return enum_tag_load(&mut c, arg, oty);
     }
     if c.decls[d].dense != 0 {
         return arg;
@@ -30448,6 +30449,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         zip_adapters: copy_numbers(&s.zip_adapters),
         layout_memo: copy_numbers(&s.layout_memo),
         layout_offsets: u64[][],
+        enum_layouts: u64[][],
         export_fret: s.export_fret,
         cb_thunked: s.cb_thunked,
         cfield_more: s.cfield_more,
@@ -35669,8 +35671,12 @@ fn ct_layout(c: &mut C, align: u64) -> u64 {
         return 1;
     }
     k := ty_kind(&mut c, base);
+    if k == 22 {
+        return 4;
+    }
     is_rec := (k == 8) && (c.decls[type_decl(&c, base)].is_enum == 0);
-    if is_rec && (c.ct_pass != 0) && (c.ct_pass < 3) && c.ct_in_if {
+    is_en := (k == 8) && (c.decls[type_decl(&c, base)].is_enum != 0);
+    if (is_rec || is_en) && (c.ct_pass != 0) && (c.ct_pass < 3) && c.ct_in_if {
         // A module-level @if decides which declarations exist, so it is decided in every pass,
         // before record layouts are complete: it can test scalars and target, not a record.
         fail(&mut c, "a module-level @if cannot depend on the layout of a record; test it with @assert, or inside a function");
@@ -35701,6 +35707,23 @@ fn ct_layout(c: &mut C, align: u64) -> u64 {
             return 8;
         }
         return c.decls[type_decl(&c, base)].count * 8;
+    }
+    if is_en {
+        ed := type_decl(&c, base);
+        if c.decls[ed].repr != NO_TYPE {
+            er := c.decls[ed].repr;
+            if align != 0 {
+                return ffi_field_align(&mut c, er);
+            }
+            return ffi_field_size(&mut c, er);
+        }
+        if inline_enum(&mut c, base) {
+            if align != 0 {
+                return enum_align(&mut c, base);
+            }
+            return enum_size(&mut c, base);
+        }
+        return 8;
     }
     fail(&mut c, "size_of and align_of take a scalar, fixed array, pointer, handle, `@c struct`, or struct");
     return 0;
@@ -45970,7 +45993,10 @@ fn member_align(c: &mut C, ft: u64) -> u64 {
     if is_array(&mut c, t) {
         return member_align(&mut c, ty_arg(&mut c, t));
     }
-    if inline_enum(&mut c, t) || (ty_kind(&mut c, t) == 5) || (ty_kind(&mut c, t) == 27) {
+    if inline_enum(&mut c, t) {
+        return enum_align(&mut c, t);
+    }
+    if (ty_kind(&mut c, t) == 5) || (ty_kind(&mut c, t) == 27) {
         return 8;
     }
     if is_c_record(&mut c, t) != 0 {
@@ -45999,6 +46025,9 @@ fn narrow_width(c: &mut C, t0: u64) -> u64 {
     }
     if k == 19 {
         return 1;
+    }
+    if k == 22 {
+        return 4;
     }
     if (k == 21) && is_f32(&mut c, t) {
         return 4;
@@ -46030,7 +46059,7 @@ fn value_bytes(c: &mut C, ty0: u64) -> u64 {
         return ffi_record_size(&mut c, ty_arg(&mut c, ty));
     }
     if inline_enum(&mut c, ty) {
-        return enum_words(&mut c, ty) * 8;
+        return enum_size(&mut c, ty);
     }
     at := field_layout(&mut c, ty);
     n := c.layout_offsets[at].len();
@@ -46356,55 +46385,446 @@ fn block_inline(c: &mut C, block: u64, ty: u64) -> u64 {
     mark(&mut c, done);
     return result;
 }
+// Niche descriptor for a type `alias`: returns [niche_kind, niche_offset, niche_width, valid_max].
+//   0 = none
+//   1 = NICHE_NONNULL (8B non-null ptr: &T, &mut T, ^T; 0 is niche)
+//   2 = NICHE_BOOL    (1B bool; 0..=1 valid, 2..=255 niches)
+//   3 = NICHE_CHAR    (4B char; 0..=0x10FFFF valid, 0x110000+ niches)
+//   4 = NICHE_ENUM    (1B compact enum tag; 0..=valid_max valid, valid_max+1..=255 niches)
+fn type_niche(c: &mut C, alias: u64, depth: u64) -> u64[] {
+    mut out := u64[];
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    if (depth > 8) || (alias == 0) || (alias == 1) || (alias == NO_TYPE) || (c.raw != 0) {
+        return out;
+    }
+    ty := repr_ty(&mut c, base_type(&mut c, alias));
+    k := ty_kind(&mut c, ty);
+    if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, ty)) != 35) {
+        out[0] = 1;
+        out[1] = 0;
+        out[2] = 8;
+        out[3] = 0;
+        return out;
+    }
+    if k == 38 {
+        out[0] = 1;
+        out[1] = 0;
+        out[2] = 8;
+        out[3] = 0;
+        return out;
+    }
+    if k == 19 {
+        out[0] = 2;
+        out[1] = 0;
+        out[2] = 1;
+        out[3] = 1;
+        return out;
+    }
+    if k == 22 {
+        out[0] = 3;
+        out[1] = 0;
+        out[2] = 4;
+        out[3] = 1114111;
+        return out;
+    }
+    if k == 8 {
+        d := ty_arg(&mut c, ty);
+        if c.decls[d].is_enum != 0 {
+            if inline_enum(&mut c, ty) {
+                eat := enum_layout(&mut c, ty);
+                etagsz := c.enum_layouts[eat][2];
+                enk := c.enum_layouts[eat][4];
+                enoff := c.enum_layouts[eat][6];
+                enw := c.enum_layouts[eat][7];
+                evmax := c.enum_layouts[eat][8];
+                ecnt := c.decls[d].count;
+                if (enk == 0) && (etagsz == 1) && (ecnt > 0) && (ecnt < 255) {
+                    out[0] = 4;
+                    out[1] = 0;
+                    out[2] = 1;
+                    out[3] = ecnt - 1;
+                    return out;
+                }
+                if ((enk == 2) || (enk == 4)) && (enw == 1) && (evmax + ecnt < 255) {
+                    out[0] = 4;
+                    out[1] = enoff;
+                    out[2] = 1;
+                    out[3] = evmax + (ecnt - 1);
+                    return out;
+                }
+                if (enk == 3) && (enw == 4) && (evmax + ecnt < 4294967290) {
+                    out[0] = 3;
+                    out[1] = enoff;
+                    out[2] = 4;
+                    out[3] = evmax + (ecnt - 1);
+                    return out;
+                }
+            }
+            return out;
+        }
+        // Framable non-@packed, non-@c, non-Uninit struct: propagate first aligned field's niche.
+        if (c.decls[d].is_packed == 0) && (c.decls[d].c_layout == 0) && !uninit_storage(&mut c, ty)
+            && !closure_env_record(&mut c, ty) && framable(&mut c, ty) {
+            cnt := c.decls[d].count;
+            for i in cnt {
+                ft := field_type(&mut c, ty, i);
+                fn_info := type_niche(&mut c, ft, depth + 1);
+                if fn_info[0] != 0 {
+                    foff := field_offset(&mut c, ty, i);
+                    out[0] = fn_info[0];
+                    out[1] = foff + fn_info[1];
+                    out[2] = fn_info[2];
+                    out[3] = fn_info[3];
+                    return out;
+                }
+            }
+        }
+    }
+    return out;
+}
+// Compact enum layout table cached per inline enum type ID in `c.enum_layouts[ty]`:
+//   [0] size, [1] align, [2] tag_size (0 if niche, else 1/2/4), [3] payload_off,
+//   [4] niche_kind (0..4), [5] niche_variant, [6] niche_offset, [7] niche_width, [8] niche_valid_max.
+fn enum_layout(c: &mut C, ty0: u64) -> u64 {
+    ty := base_type(&mut c, ty0);
+    while c.enum_layouts.len() <= ty {
+        c.enum_layouts.push(u64[]);
+    }
+    if c.enum_layouts[ty].len() == 9 {
+        return ty;
+    }
+    d := ty_arg(&mut c, ty);
+    count := c.decls[d].count;
+    mut max_psize: u64 = 0;
+    mut max_palign: u64 = 1;
+    mut non_empty: u64 = 0;
+    mut only_idx: u64 = 0;
+    mut only_ty: u64 = 1;
+    for i in count {
+        ft0 := field_type(&mut c, ty, i);
+        if (ft0 == 1) || (ft0 == NO_TYPE) {
+            continue;
+        }
+        ft := repr_ty(&mut c, base_type(&mut c, ft0));
+        if ty_kind(&mut c, ft) == 2 {
+            continue;
+        }
+        ps := member_bytes(&mut c, ft);
+        pa := member_align(&mut c, ft);
+        if ps > 0 {
+            non_empty += 1;
+            only_idx = i;
+            only_ty = ft0;
+            if ps > max_psize {
+                max_psize = ps;
+            }
+            if pa > max_palign {
+                max_palign = pa;
+            }
+        }
+    }
+    mut table := u64[];
+    for _ in 9 {
+        table.push(0);
+    }
+    // Niche optimization: 1 payload-carrying variant + (count - 1) unit variants.
+    if (c.raw == 0) && (non_empty == 1) && (count >= 2) {
+        ninfo := type_niche(&mut c, only_ty, 0);
+        nk := ninfo[0];
+        units := count - 1;
+        mut fits := false;
+        if (nk == 1) && (units == 1) {
+            fits = true;
+        } else if (nk == 2) && (units <= 254) {
+            fits = true;
+        } else if (nk == 3) && (units <= 1000000) {
+            fits = true;
+        } else if (nk == 4) && (ninfo[3] + units < 255) {
+            fits = true;
+        }
+        if fits {
+            sz := round_up(max_psize, max_palign);
+            table[0] = sz;
+            table[1] = max_palign;
+            table[2] = 0;
+            table[3] = 0;
+            table[4] = nk;
+            table[5] = only_idx;
+            table[6] = ninfo[1];
+            table[7] = ninfo[2];
+            table[8] = ninfo[3];
+            c.enum_layouts[ty] = table;
+            return ty;
+        }
+    }
+    mut tag_size: u64 = 1;
+    if count > 65536 {
+        tag_size = 4;
+    } else if count > 256 {
+        tag_size = 2;
+    }
+    if max_psize == 0 {
+        table[0] = tag_size;
+        table[1] = tag_size;
+        table[2] = tag_size;
+        table[3] = 0;
+        c.enum_layouts[ty] = table;
+        return ty;
+    }
+    mut align := max_palign;
+    if tag_size > align {
+        align = tag_size;
+    }
+    poff := round_up(tag_size, max_palign);
+    total := round_up(poff + max_psize, align);
+    table[0] = total;
+    table[1] = align;
+    table[2] = tag_size;
+    table[3] = poff;
+    c.enum_layouts[ty] = table;
+    return ty;
+}
+fn enum_size(c: &mut C, ty: u64) -> u64 {
+    at := enum_layout(&mut c, ty);
+    return c.enum_layouts[at][0];
+}
+fn enum_align(c: &mut C, ty: u64) -> u64 {
+    at := enum_layout(&mut c, ty);
+    return c.enum_layouts[at][1];
+}
+fn enum_payload_off(c: &mut C, ty: u64) -> u64 {
+    at := enum_layout(&mut c, ty);
+    return c.enum_layouts[at][3];
+}
+// Loads the logical variant index (0..count-1) of enum value `xt` (type `ety0`) into a frame slot.
+fn enum_tag_load(c: &mut C, xt: u64, ety0: u64) -> u64 {
+    ety := base_type(&mut c, ety0);
+    if !inline_enum(&mut c, ety) {
+        return rec_load(&mut c, xt, 0, 0);
+    }
+    at := enum_layout(&mut c, ety);
+    tag_size := c.enum_layouts[at][2];
+    nk := c.enum_layouts[at][4];
+    pv := c.enum_layouts[at][5];
+    noff := c.enum_layouts[at][6];
+    nw := c.enum_layouts[at][7];
+    vmax := c.enum_layouts[at][8];
+    if nk == 0 {
+        return sized_load(&mut c, xt, tag_size, 0);
+    }
+    mut nat := xt;
+    if noff != 0 {
+        get(&mut c, xt, "%rax");
+        o(&mut c, "leaq ");
+        on(&mut c, noff);
+        o(&mut c, "(%rax),%rax\n");
+        nat = save(&mut c);
+    }
+    if nk == 1 {
+        raw := sized_load(&mut c, nat, 8, 0);
+        get(&mut c, raw, "%rax");
+        o(&mut c, "cmpq $0,%rax\n");
+        if pv == 1 {
+            o(&mut c, "setne %al\nmovzbq %al,%rax\n");
+        } else {
+            o(&mut c, "sete %al\nmovzbq %al,%rax\n");
+        }
+        return save(&mut c);
+    }
+    raw := sized_load(&mut c, nat, nw, 0);
+    unit_lbl := label(&mut c);
+    done_lbl := label(&mut c);
+    get(&mut c, raw, "%rax");
+    o(&mut c, "cmpq $");
+    on(&mut c, vmax + 1);
+    o(&mut c, ",%rax\n");
+    jump(&mut c, "jae", unit_lbl);
+    o(&mut c, "movq $");
+    on(&mut c, pv);
+    o(&mut c, ",%rax\n");
+    jump(&mut c, "jmp", done_lbl);
+    mark(&mut c, unit_lbl);
+    o(&mut c, "subq $");
+    on(&mut c, vmax + 1);
+    o(&mut c, ",%rax\n");
+    if pv == 0 {
+        o(&mut c, "addq $1,%rax\n");
+    } else {
+        o(&mut c, "cmpq $");
+        on(&mut c, pv);
+        o(&mut c, ",%rax\n");
+        jump(&mut c, "jb", done_lbl);
+        o(&mut c, "addq $1,%rax\n");
+    }
+    mark(&mut c, done_lbl);
+    return save(&mut c);
+}
+// Stores inline enum value (variant index `tag`, payload slot `payload` of type `pty` or 1 for unit)
+// into already-allocated storage at address `dst`.
+fn enum_store_into(c: &mut C, dst: u64, tag: u64, payload: u64, ety0: u64, pty: u64) {
+    ety := base_type(&mut c, ety0);
+    at := enum_layout(&mut c, ety);
+    esize := c.enum_layouts[at][0];
+    tag_size := c.enum_layouts[at][2];
+    poff := c.enum_layouts[at][3];
+    nk := c.enum_layouts[at][4];
+    pv := c.enum_layouts[at][5];
+    noff := c.enum_layouts[at][6];
+    nw := c.enum_layouts[at][7];
+    vmax := c.enum_layouts[at][8];
+    if nk == 0 {
+        sized_store(&mut c, dst, tag, tag_size);
+        if (pty != 1) && (pty != NO_TYPE) && (poff < esize) {
+            pbase := repr_ty(&mut c, base_type(&mut c, pty));
+            if ty_kind(&mut c, pbase) != 2 {
+                mut pat := dst;
+                if poff != 0 {
+                    get(&mut c, dst, "%rax");
+                    o(&mut c, "leaq ");
+                    on(&mut c, poff);
+                    o(&mut c, "(%rax),%rax\n");
+                    pat = save(&mut c);
+                }
+                if inline_payload(&mut c, ety, pty) {
+                    if is_array(&mut c, pty) {
+                        array_copy(&mut c, pat, payload, array_bytes(&mut c, pty));
+                    } else {
+                        exact := value_bytes(&mut c, base_type(&mut c, pty));
+                        if (exact <= 64) && ((exact % 8) == 0) && ((poff % 8) == 0) {
+                            get(&mut c, payload, "%rdx");
+                            get(&mut c, pat, "%rcx");
+                            for k in exact / 8 {
+                                o(&mut c, "movq ");
+                                on(&mut c, k * 8);
+                                o(&mut c, "(%rdx),%rax\nmovq %rax,");
+                                on(&mut c, k * 8);
+                                o(&mut c, "(%rcx)\n");
+                            }
+                        } else {
+                            invoke(&mut c, "rt_copy_bytes", three(pat, payload, imm(&mut c, exact)));
+                        }
+                    }
+                } else {
+                    pw := member_bytes(&mut c, pty);
+                    if pw > 0 {
+                        sized_store(&mut c, pat, payload, pw);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    unit_lbl := label(&mut c);
+    done_lbl := label(&mut c);
+    mut has_pay := (pty != 1) && (pty != NO_TYPE);
+    if has_pay {
+        pbase := repr_ty(&mut c, base_type(&mut c, pty));
+        if ty_kind(&mut c, pbase) == 2 {
+            has_pay = false;
+        }
+    }
+    if has_pay {
+        get(&mut c, tag, "%rax");
+        o(&mut c, "cmpq $");
+        on(&mut c, pv);
+        o(&mut c, ",%rax\n");
+        jump(&mut c, "jne", unit_lbl);
+        if inline_payload(&mut c, ety, pty) {
+            if is_array(&mut c, pty) {
+                array_copy(&mut c, dst, payload, array_bytes(&mut c, pty));
+            } else {
+                exact := value_bytes(&mut c, base_type(&mut c, pty));
+                if (exact <= 64) && ((exact % 8) == 0) {
+                    get(&mut c, payload, "%rdx");
+                    get(&mut c, dst, "%rcx");
+                    for k in exact / 8 {
+                        o(&mut c, "movq ");
+                        on(&mut c, k * 8);
+                        o(&mut c, "(%rdx),%rax\nmovq %rax,");
+                        on(&mut c, k * 8);
+                        o(&mut c, "(%rcx)\n");
+                    }
+                } else {
+                    invoke(&mut c, "rt_copy_bytes", three(dst, payload, imm(&mut c, exact)));
+                }
+            }
+        } else {
+            pw := member_bytes(&mut c, pty);
+            if pw > 0 {
+                sized_store(&mut c, dst, payload, pw);
+            }
+        }
+        jump(&mut c, "jmp", done_lbl);
+        mark(&mut c, unit_lbl);
+    }
+    if nw < esize {
+        invoke(&mut c, "rt_zero", two(dst, imm(&mut c, esize)));
+    }
+    mut nat := dst;
+    if noff != 0 {
+        get(&mut c, dst, "%rax");
+        o(&mut c, "leaq ");
+        on(&mut c, noff);
+        o(&mut c, "(%rax),%rax\n");
+        nat = save(&mut c);
+    }
+    if nk == 1 {
+        sized_store(&mut c, nat, imm(&mut c, 0), 8);
+    } else {
+        get(&mut c, tag, "%rax");
+        if pv == 0 {
+            o(&mut c, "subq $1,%rax\n");
+        } else {
+            lt_lbl := label(&mut c);
+            o(&mut c, "cmpq $");
+            on(&mut c, pv);
+            o(&mut c, ",%rax\n");
+            jump(&mut c, "jb", lt_lbl);
+            o(&mut c, "subq $1,%rax\n");
+            mark(&mut c, lt_lbl);
+        }
+        o(&mut c, "addq $");
+        on(&mut c, vmax + 1);
+        o(&mut c, ",%rax\n");
+        code := save(&mut c);
+        sized_store(&mut c, nat, code, nw);
+    }
+    mark(&mut c, done_lbl);
+    return;
+}
 // The block {tag, payload word} as the small enum `ety`'s frame words at `n`: a record payload,
 // which the block holds as a box of its own, is copied in and that box freed; the block is freed.
 fn block_into_frame(c: &mut C, block: u64, ety: u64, n: u64) {
-    get(&mut c, block, "%rcx");
-    get(&mut c, n, "%rdx");
-    o(&mut c, "movq (%rcx),%rax\nmovq %rax,(%rdx)\nmovq 8(%rcx),%rax\nmovq %rax,8(%rdx)\n");
     d := ty_arg(&mut c, ety);
     count := c.decls[d].count;
+    btag := word_load(&mut c, block, 0, 0);
+    bpay := word_load(&mut c, block, 1, 0);
     done := label(&mut c);
     for j in count {
         pj := field_type(&mut c, ety, j);
+        next := label(&mut c);
+        get(&mut c, btag, "%rax");
+        o(&mut c, "cmpq $");
+        on(&mut c, j);
+        o(&mut c, ",%rax\n");
+        jump(&mut c, "jne", next);
+        enum_store_into(&mut c, n, imm(&mut c, j), bpay, ety, pj);
         if inline_payload(&mut c, ety, pj) {
-            next := label(&mut c);
-            get(&mut c, block, "%rax");
-            o(&mut c, "cmpq $");
-            on(&mut c, j);
-            o(&mut c, ",(%rax)\n");
-            jump(&mut c, "jne", next);
-            // word 1 of the block is the payload's box: its bytes go to words 1.. of the value.
-            get(&mut c, n, "%rax");
-            o(&mut c, "leaq 8(%rax),%rax\n");
-            at := save(&mut c);
-            boxw := word_load(&mut c, block, 1, 0);
-            bytes := imm(&mut c, value_bytes(&mut c, base_type(&mut c, pj)));
-            invoke(&mut c, "rt_copy_bytes", three(at, boxw, bytes));
-            invoke(&mut c, "rt_free", one(boxw));
-            jump(&mut c, "jmp", done);
-            mark(&mut c, next);
+            invoke(&mut c, "rt_free", one(bpay));
         }
+        jump(&mut c, "jmp", done);
+        mark(&mut c, next);
     }
     mark(&mut c, done);
     invoke(&mut c, "rt_free", one(block));
     return;
 }
-// The words of a small enum: the tag, then the largest payload.
+// The words of an inline enum: rounded up from its exact compact byte size.
 fn enum_words(c: &mut C, ty: u64) -> u64 {
-    d := ty_arg(&mut c, ty);
-    count := c.decls[d].count;
-    mut most := 1;
-    for i in count {
-        ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, ty, i)));
-        if framed(&mut c, ft) {
-            n := record_words(&mut c, ft);
-            if most < n {
-                most = n;
-            }
-        }
-    }
-    return 1 + most;
+    return (enum_size(&mut c, ty) + 7) / 8;
 }
 // One heap block per boxed enum value (V17): a boxed enum (recursive, or with a `Drop` of its own)
 // holds a record or array payload inline after the tag, {tag, payload bytes}, as a small enum does
@@ -46457,18 +46877,62 @@ fn payload_load(c: &mut C, xt: u64, ety: u64, pty: u64) -> u64 {
         at := save(&mut c);
         return frame_copy(&mut c, at, pty);
     }
-    if inline_payload(&mut c, ety, pty) {
-        get(&mut c, xt, "%rax");
-        o(&mut c, "leaq 8(%rax),%rax\n");
-        slot := save(&mut c);
-        c.interior.push(slot);
-        return slot;
+    eb := base_type(&mut c, ety);
+    if inline_enum(&mut c, eb) {
+        poff := enum_payload_off(&mut c, eb);
+        if inline_payload(&mut c, ety, pty) {
+            get(&mut c, xt, "%rax");
+            if poff != 0 {
+                o(&mut c, "leaq ");
+                on(&mut c, poff);
+                o(&mut c, "(%rax),%rax\n");
+            }
+            slot := save(&mut c);
+            c.interior.push(slot);
+            return slot;
+        }
+        pbase := repr_ty(&mut c, base_type(&mut c, pty));
+        if (pty == 1) || (pty == NO_TYPE) || (ty_kind(&mut c, pbase) == 2) {
+            return imm(&mut c, 0);
+        }
+        pw := narrow_width(&mut c, pty);
+        if (pw == 8) && ((poff % 8) == 0) {
+            get(&mut c, xt, "%rax");
+            o(&mut c, "movq ");
+            on(&mut c, poff);
+            o(&mut c, "(%rax),%rax\n");
+            return save(&mut c);
+        }
+        mut pat := xt;
+        if poff != 0 {
+            get(&mut c, xt, "%rax");
+            o(&mut c, "leaq ");
+            on(&mut c, poff);
+            o(&mut c, "(%rax),%rax\n");
+            pat = save(&mut c);
+        }
+        mut signed := 0;
+        if ty_kind(&mut c, pbase) == 18 {
+            signed = ty_mode(&mut c, pbase);
+        }
+        return sized_load(&mut c, pat, pw, signed);
     }
     return rec_load(&mut c, xt, 1, 0);
 }
-// For a reference to a payload: the address of the word (rec_load address form), or for an inline
-// plain payload the address of its words, which is already the reference (payload_reference).
+// For a reference to a payload: the address of the payload bytes (at `enum_payload_off` for inline
+// enums, word 1 for boxed enums), which is already the reference for inline payloads.
 fn payload_ref_word(c: &mut C, xt: u64, ety: u64, pty: u64) -> u64 {
+    eb := base_type(&mut c, ety);
+    if inline_enum(&mut c, eb) {
+        poff := enum_payload_off(&mut c, eb);
+        get(&mut c, xt, "%rax");
+        if poff != 0 {
+            o(&mut c, "leaq ");
+            on(&mut c, poff);
+            o(&mut c, "(%rax),%rax\n");
+        }
+        return save(&mut c);
+    }
     return rec_load(&mut c, xt, 1, 1);
 }
 fn payload_reference(c: &mut C, at: u64, ety: u64, pty: u64) -> u64 {
@@ -46698,9 +47162,8 @@ fn retag_enum(c: &mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
     small := framed(&mut c, from);
     if !framed(&mut c, ty) {
         if small {
-            // Into a boxed enum: a plain payload is copied into the new block (or becomes a box of
-            // its own), chosen by the source's variant at run time; a word payload is the word.
-            payload := word_load(&mut c, xt, 1, 0);
+            // Into a boxed enum: dispatch on source's logical variant tag and convert payload cleanly.
+            ftag := enum_tag_load(&mut c, xt, from);
             result := imm(&mut c, 0);
             src := base_type(&mut c, from);
             d := ty_arg(&mut c, src);
@@ -46708,36 +47171,33 @@ fn retag_enum(c: &mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
             done := label(&mut c);
             for j in count {
                 pj := field_type(&mut c, src, j);
+                next := label(&mut c);
+                get(&mut c, ftag, "%rax");
+                o(&mut c, "cmpq $");
+                on(&mut c, j);
+                o(&mut c, ",%rax\n");
+                jump(&mut c, "jne", next);
+                mut made := 0;
                 if inline_payload(&mut c, src, pj) {
-                    next := label(&mut c);
-                    get(&mut c, xt, "%rax");
-                    o(&mut c, "cmpq $");
-                    on(&mut c, j);
-                    o(&mut c, ",(%rax)\n");
-                    jump(&mut c, "jne", next);
-                    get(&mut c, xt, "%rax");
-                    o(&mut c, "leaq 8(%rax),%rax\n");
-                    at := save(&mut c);
-                    mut made := 0;
+                    at := payload_load(&mut c, xt, src, pj);
+                    c.interior.pop();
                     if boxed_inline(&mut c, ty, pj) {
                         made = boxed_enum(&mut c, tag, at, ty, pj);
                     } else {
                         boxed := frame_box(&mut c, at, pj);
                         made = invoke(&mut c, "rt_enum", two(tag, boxed));
                     }
-                    get(&mut c, made, "%rax");
-                    o(&mut c, "movq %rax,");
-                    stack_slot(&mut c, result);
-                    c.out.push(10);
-                    jump(&mut c, "jmp", done);
-                    mark(&mut c, next);
+                } else {
+                    pv := payload_load(&mut c, xt, src, pj);
+                    made = invoke(&mut c, "rt_enum", two(tag, pv));
                 }
+                get(&mut c, made, "%rax");
+                o(&mut c, "movq %rax,");
+                stack_slot(&mut c, result);
+                c.out.push(10);
+                jump(&mut c, "jmp", done);
+                mark(&mut c, next);
             }
-            plain := invoke(&mut c, "rt_enum", two(tag, payload));
-            get(&mut c, plain, "%rax");
-            o(&mut c, "movq %rax,");
-            stack_slot(&mut c, result);
-            c.out.push(10);
             mark(&mut c, done);
             return result;
         }
@@ -46780,34 +47240,36 @@ fn retag_enum(c: &mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
         return invoke(&mut c, "rt_enum_retag", two(xt, tag));
     }
     if small {
-        // Same payload words, new tag: a copy of the value, as many words as both layouts have.
-        mut words := enum_words(&mut c, base_type(&mut c, from));
-        if enum_words(&mut c, base_type(&mut c, ty)) < words {
-            words = enum_words(&mut c, base_type(&mut c, ty));
-        }
-        n := frame_alloc_fresh(&mut c, enum_words(&mut c, base_type(&mut c, ty)), ty);
-        if 8 < words {
-            invoke(&mut c, "rt_copy_bytes", three(n, xt, imm(&mut c, words * 8)));
-            get(&mut c, n, "%rcx");
-        } else {
-            get(&mut c, xt, "%rdx");
-            get(&mut c, n, "%rcx");
-            for k in words {
-                o(&mut c, "movq ");
-                on(&mut c, k * 8);
-                o(&mut c, "(%rdx),%rax\nmovq %rax,");
-                on(&mut c, k * 8);
-                o(&mut c, "(%rcx)\n");
+        // Inline -> inline retag: source and target may have different tag widths, offsets, or niches.
+        src := base_type(&mut c, from);
+        dst := base_type(&mut c, ty);
+        n := frame_alloc_fresh(&mut c, enum_words(&mut c, dst), ty);
+        ftag := enum_tag_load(&mut c, xt, src);
+        count := c.decls[type_decl(&c, src)].count;
+        done := label(&mut c);
+        for j in count {
+            pj := field_type(&mut c, src, j);
+            next := label(&mut c);
+            get(&mut c, ftag, "%rax");
+            o(&mut c, "cmpq $");
+            on(&mut c, j);
+            o(&mut c, ",%rax\n");
+            jump(&mut c, "jne", next);
+            pv := payload_load(&mut c, xt, src, pj);
+            if inline_payload(&mut c, src, pj) {
+                c.interior.pop();
             }
+            enum_store_into(&mut c, n, tag, pv, dst, pj);
+            jump(&mut c, "jmp", done);
+            mark(&mut c, next);
         }
-        get(&mut c, tag, "%rax");
-        o(&mut c, "movq %rax,(%rcx)\n");
+        mark(&mut c, done);
         return n;
     }
     ety := base_type(&mut c, ty);
     n := frame_alloc(&mut c, enum_words(&mut c, ety));
     if boxed_inline_any(&mut c, from) {
-        // A payload the source holds inline goes straight into the frame words.
+        // A payload the source holds inline goes straight into the compact frame layout.
         src := base_type(&mut c, from);
         count := c.decls[type_decl(&c, src)].count;
         done := label(&mut c);
@@ -46820,16 +47282,10 @@ fn retag_enum(c: &mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
                 on(&mut c, j);
                 o(&mut c, ",(%rax)\n");
                 jump(&mut c, "jne", next);
-                get(&mut c, n, "%rax");
-                o(&mut c, "leaq 8(%rax),%rax\n");
-                at := save(&mut c);
                 get(&mut c, xt, "%rax");
                 o(&mut c, "leaq 8(%rax),%rax\n");
                 from_at := save(&mut c);
-                invoke(&mut c, "rt_copy_bytes", three(at, from_at, imm(&mut c, value_bytes(&mut c, base_type(&mut c, pj)))));
-                get(&mut c, tag, "%rax");
-                get(&mut c, n, "%rcx");
-                o(&mut c, "movq %rax,(%rcx)\n");
+                enum_store_into(&mut c, n, tag, from_at, ety, pj);
                 invoke(&mut c, "rt_free", one(xt));
                 jump(&mut c, "jmp", done);
                 mark(&mut c, next);
@@ -46854,38 +47310,7 @@ fn free_enum_shell(c: &mut C, xt: u64, ty: u64) {
 // `ety` is the enum's type and `pty` the payload's (1 for none): a plain payload is copied in.
 fn enum_frame(c: &mut C, tag: u64, payload: u64, ety: u64, pty: u64) -> u64 {
     n := frame_alloc_fresh(&mut c, enum_words(&mut c, base_type(&mut c, ety)), ety);
-    get(&mut c, n, "%rcx");
-    get(&mut c, tag, "%rax");
-    o(&mut c, "movq %rax,(%rcx)\n");
-    if inline_payload(&mut c, ety, pty) {
-        if is_array(&mut c, pty) {
-            get(&mut c, n, "%rax");
-            o(&mut c, "leaq 8(%rax),%rax\n");
-            at := save(&mut c);
-            array_copy(&mut c, at, payload, array_bytes(&mut c, pty));
-            return n;
-        }
-        words := record_words(&mut c, base_type(&mut c, pty));
-        if 8 < words {
-            get(&mut c, n, "%rax");
-            o(&mut c, "leaq 8(%rax),%rax\n");
-            at := save(&mut c);
-            bytes := imm(&mut c, value_bytes(&mut c, base_type(&mut c, pty)));
-            invoke(&mut c, "rt_copy_bytes", three(at, payload, bytes));
-            return n;
-        }
-        get(&mut c, payload, "%rdx");
-        for k in words {
-            o(&mut c, "movq ");
-            on(&mut c, k * 8);
-            o(&mut c, "(%rdx),%rax\nmovq %rax,");
-            on(&mut c, 8 + k * 8);
-            o(&mut c, "(%rcx)\n");
-        }
-        return n;
-    }
-    get(&mut c, payload, "%rax");
-    o(&mut c, "movq %rax,8(%rcx)\n");
+    enum_store_into(&mut c, n, tag, payload, ety, pty);
     return n;
 }
 // Whether `ty` is a plain record, which lives in the frame (docs/design/unboxed-values.md, stage 3a):
@@ -49735,8 +50160,8 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty: u64, depth: u64) -> u64 {
         // enums: equal tags, then equal payloads of that variant
         result := imm(&mut c, 0);
         done := label(&mut c);
-        ta := rec_load(&mut c, x, 0, 0);
-        tb := rec_load(&mut c, y, 0, 0);
+        ta := enum_tag_load(&mut c, x, ty);
+        tb := enum_tag_load(&mut c, y, ty);
         get(&mut c, tb, "%rcx");
         get(&mut c, ta, "%rax");
         o(&mut c, "cmpq %rcx,%rax\n");
@@ -50043,7 +50468,7 @@ fn array_elem_bytes(c: &mut C, alias: u64) -> u64 {
         return 1;
     }
     if k == 22 {
-        return 8;
+        return 4;
     }
     // An owner - bytes, a string, a vector, a record that owns data, an enum or an option - is the
     // one word that owns it.
@@ -60715,30 +61140,51 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             }
             if valid != 0 {
                 held := move_value(&mut c, v);
+                htag := enum_tag_load(&mut c, held.t, held.ty);
+                mut out := 0;
+                if framed(&mut c, expected) {
+                    out = frame_alloc_fresh(&mut c, enum_words(&mut c, base_type(&mut c, expected)), expected);
+                } else {
+                    out = imm(&mut c, 0);
+                }
                 done := label(&mut c);
                 for i in mapping.len() {
                     next := label(&mut c);
-                    get(&mut c, held.t, "%rax");
+                    get(&mut c, htag, "%rax");
                     o(&mut c, "cmpq $");
                     on(&mut c, i);
-                    o(&mut c, ",(%rax)\n");
+                    o(&mut c, ",%rax\n");
                     jump(&mut c, "jne", next);
-                    o(&mut c, "movq $");
-                    on(&mut c, mapping[i]);
-                    o(&mut c, ",(%rax)\n");
+                    if framed(&mut c, expected) && framed(&mut c, held.ty) {
+                        pi := field_type(&mut c, base_type(&mut c, held.ty), i);
+                        pv := payload_load(&mut c, held.t, held.ty, pi);
+                        if inline_payload(&mut c, held.ty, pi) {
+                            c.interior.pop();
+                        }
+                        enum_store_into(&mut c, out, imm(&mut c, mapping[i]), pv, expected, pi);
+                    } else {
+                        ns := retag_enum(&mut c, held.t, imm(&mut c, mapping[i]), expected, held.ty);
+                        if framed(&mut c, expected) {
+                            invoke(&mut c, "rt_copy_bytes", three(out, ns, imm(&mut c, value_bytes(&mut c, base_type(&mut c, expected)))));
+                        } else {
+                            get(&mut c, ns, "%rax");
+                            o(&mut c, "movq %rax,");
+                            stack_slot(&mut c, out);
+                            c.out.push(10);
+                        }
+                    }
                     jump(&mut c, "jmp", done);
                     mark(&mut c, next);
                 }
                 site_kind(&mut c, 4);
                 call_out(&mut c, "rt_abort");
                 mark(&mut c, done);
-                slot := held.t;
-                source := place_of(&mut c, slot);
+                source := place_of(&mut c, held.t);
                 move_out(&mut c, held);
-                own(&mut c, slot, expected);
-                dest := place_of(&mut c, slot);
+                own(&mut c, out, expected);
+                dest := place_of(&mut c, out);
                 transfer_bonds(&mut c, source, dest);
-                return val(slot, expected);
+                return val(out, expected);
             }
         }
         mut found := 0;
@@ -65934,7 +66380,7 @@ fn pattern_loop(
         }
         k := find_field(&mut c, d, variant);
         pty := field_type(&mut c, xty, k);
-        tag := rec_load(&mut c, xt, 0, 0);
+        tag := enum_tag_load(&mut c, xt, xty);
         keep_wl := (byref == 0) && keep_copy_enum(&mut c, xt, xty);
         if byref == 0 {
             if keep_wl {
@@ -66278,6 +66724,9 @@ fn ptr_stride(c: &mut C, alias: u64) -> u64 {
     k := ty_kind(&mut c, ty);
     if k == 19 {
         return 1;
+    }
+    if k == 22 {
+        return 4;
     }
     if k == 18 {
         return ty_arg(&mut c, ty) / 8;
@@ -69017,7 +69466,7 @@ fn subword(c: &mut C, alias: u64) -> bool {
     if is_f32(&mut c, ty) {
         return true;
     }
-    if ty_kind(&mut c, ty) == 19 {
+    if (ty_kind(&mut c, ty) == 19) || (ty_kind(&mut c, ty) == 22) {
         return true;
     }
     if ty_kind(&mut c, ty) == 18 {
@@ -69632,20 +70081,38 @@ fn inline_option(c: &mut C, ty: u64) -> bool {
 }
 fn option_pop_in_place(c: &mut C, xt: u64, width: u64, ty: u64) -> Val {
     opt := option_of(&mut c, ty);
+    bopt := base_type(&mut c, opt);
     d := ty_arg(&mut c, opt);
     some := success_variant(&mut c, d);
-    slot := frame_alloc(&mut c, enum_words(&mut c, base_type(&mut c, opt)));
-    get(&mut c, slot, "%rax");
-    o(&mut c, "leaq 8(%rax),%rax\n");
-    at := save(&mut c);
-    had := apply(&mut c, "rt_popw_quiet_into", three(xt, imm(&mut c, width), at));
-    // The tag is `some` when there was an element.
-    get(&mut c, had, "%rax");
-    if some == 0 {
-        o(&mut c, "xorq $1,%rax\n");
+    eat := enum_layout(&mut c, bopt);
+    tag_size := c.enum_layouts[eat][2];
+    poff := c.enum_layouts[eat][3];
+    nk := c.enum_layouts[eat][4];
+    slot := frame_alloc(&mut c, enum_words(&mut c, bopt));
+    mut at := slot;
+    if poff != 0 {
+        get(&mut c, slot, "%rax");
+        o(&mut c, "leaq ");
+        on(&mut c, poff);
+        o(&mut c, "(%rax),%rax\n");
+        at = save(&mut c);
     }
-    get(&mut c, slot, "%rcx");
-    o(&mut c, "movq %rax,(%rcx)\n");
+    had := apply(&mut c, "rt_popw_quiet_into", three(xt, imm(&mut c, width), at));
+    if nk == 0 {
+        get(&mut c, had, "%rax");
+        if some == 0 {
+            o(&mut c, "xorq $1,%rax\n");
+        }
+        tag := save(&mut c);
+        sized_store(&mut c, slot, tag, tag_size);
+    } else {
+        done := label(&mut c);
+        get(&mut c, had, "%rax");
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jnz", done);
+        enum_store_into(&mut c, slot, imm(&mut c, 1 - some), imm(&mut c, 0), opt, 1);
+        mark(&mut c, done);
+    }
     own(&mut c, slot, opt);
     return val(slot, opt);
 }
@@ -69654,7 +70121,22 @@ fn pop_option(c: &mut C, had: u64, element: u64, ty: u64) -> Val {
     d := ty_arg(&mut c, opt);
     some := success_variant(&mut c, d);
     if framed(&mut c, opt) {
-        // {tag, element}: the tag is `some` when the collection had an element.
+        if inline_payload(&mut c, opt, ty) {
+            slot := frame_alloc(&mut c, enum_words(&mut c, base_type(&mut c, opt)));
+            is_some := label(&mut c);
+            done := label(&mut c);
+            get(&mut c, had, "%rax");
+            o(&mut c, "testq %rax,%rax\n");
+            jump(&mut c, "jnz", is_some);
+            enum_store_into(&mut c, slot, imm(&mut c, 1 - some), imm(&mut c, 0), opt, 1);
+            jump(&mut c, "jmp", done);
+            mark(&mut c, is_some);
+            enum_store_into(&mut c, slot, imm(&mut c, some), element, opt, ty);
+            invoke(&mut c, "rt_free", one(element));
+            mark(&mut c, done);
+            own(&mut c, slot, opt);
+            return val(slot, opt);
+        }
         tag := imm(&mut c, some);
         empty := label(&mut c);
         get(&mut c, had, "%rax");
@@ -69666,38 +70148,6 @@ fn pop_option(c: &mut C, had: u64, element: u64, ty: u64) -> Val {
         stack_slot(&mut c, tag);
         c.out.push(10);
         mark(&mut c, empty);
-        if inline_payload(&mut c, opt, ty) {
-            // The element came out of an inline vector as a box (or 0 when it was empty): its words
-            // are copied in only when there was one, and the box freed.
-            zero := imm(&mut c, 0);
-            slot := enum_frame(&mut c, tag, zero, opt, 1);
-            skip := label(&mut c);
-            get(&mut c, had, "%rax");
-            o(&mut c, "testq %rax,%rax\n");
-            jump(&mut c, "jz", skip);
-            words := record_words(&mut c, base_type(&mut c, ty));
-            if is_array(&mut c, ty) || (8 < words) {
-                get(&mut c, slot, "%rax");
-                o(&mut c, "leaq 8(%rax),%rax\n");
-                at := save(&mut c);
-                bytes := imm(&mut c, value_bytes(&mut c, base_type(&mut c, ty)));
-                invoke(&mut c, "rt_copy_bytes", three(at, element, bytes));
-            } else {
-                get(&mut c, element, "%rdx");
-                get(&mut c, slot, "%rcx");
-                for k in words {
-                    o(&mut c, "movq ");
-                    on(&mut c, k * 8);
-                    o(&mut c, "(%rdx),%rax\nmovq %rax,");
-                    on(&mut c, 8 + k * 8);
-                    o(&mut c, "(%rcx)\n");
-                }
-            }
-            invoke(&mut c, "rt_free", one(element));
-            mark(&mut c, skip);
-            own(&mut c, slot, opt);
-            return val(slot, opt);
-        }
         slot := enum_frame(&mut c, tag, element, opt, ty);
         own(&mut c, slot, opt);
         return val(slot, opt);
@@ -71734,10 +72184,11 @@ fn propagate_inferred_result(c: &mut C, x: Val, unwrap: u64) -> Val {
             fail(&mut c, "result propagation requires a `!T` or result return type");
         }
     }
+    ptag := enum_tag_load(&mut c, xt, ty);
     success := label(&mut c);
     failure := label(&mut c);
-    get(&mut c, xt, "%rax");
-    o(&mut c, "cmpq $0,(%rax)\n");
+    get(&mut c, ptag, "%rax");
+    o(&mut c, "cmpq $0,%rax\n");
     jump(&mut c, "je", success);
     jump(&mut c, "jmp", failure);
     before := ownership::snapshot(&c.check);
@@ -71746,7 +72197,7 @@ fn propagate_inferred_result(c: &mut C, x: Val, unwrap: u64) -> Val {
         unwrap_failure(&mut c, unwrap);
     } else if is_inferred_result(&mut c, result) {
         err_record_edge(&mut c, src);
-        ae := rec_load(&mut c, xt, 1, 0);
+        ae := payload_load(&mut c, xt, ty, anyerror_ty(&mut c));
         move_out(&mut c, val(xt, ty));
         free_enum_shell(&mut c, xt, ty);
         aety := anyerror_ty(&mut c);
@@ -71780,7 +72231,7 @@ fn propagate_inferred_result(c: &mut C, x: Val, unwrap: u64) -> Val {
             handled: allowed,
             ok_ty: ok_ty,
         });
-        ae := rec_load(&mut c, xt, 1, 0);
+        ae := payload_load(&mut c, xt, ty, anyerror_ty(&mut c));
         move_out(&mut c, val(xt, ty));
         free_enum_shell(&mut c, xt, ty);
         for j in rs..returned.len() {
@@ -71842,12 +72293,13 @@ fn propagate_closed_to_inferred(c: &mut C, x: Val) -> Val {
         }
         err_record_direct(&mut c, ty_arg(&mut c, base_type(&mut c, args[i])));
     }
+    ptag := enum_tag_load(&mut c, xt, ty);
     success := label(&mut c);
     failure := label(&mut c);
-    get(&mut c, xt, "%rax");
+    get(&mut c, ptag, "%rax");
     o(&mut c, "cmpq $");
     on(&mut c, s);
-    o(&mut c, ",(%rax)\n");
+    o(&mut c, ",%rax\n");
     jump(&mut c, "jb", success);
     jump(&mut c, "jmp", failure);
     before := ownership::snapshot(&c.check);
@@ -71855,10 +72307,10 @@ fn propagate_closed_to_inferred(c: &mut C, x: Val) -> Val {
     for i in s..args.len() {
         ownership::restore(&mut c.check, &before);
         next := label(&mut c);
-        get(&mut c, xt, "%rax");
+        get(&mut c, ptag, "%rax");
         o(&mut c, "cmpq $");
         on(&mut c, i);
-        o(&mut c, ",(%rax)\n");
+        o(&mut c, ",%rax\n");
         jump(&mut c, "jne", next);
         fi := args[i];
         ep := payload_load(&mut c, xt, ty, fi);
@@ -71892,7 +72344,7 @@ fn propagate_closed_to_inferred(c: &mut C, x: Val) -> Val {
         stored_source(&mut c, payload, sty);
         return val(payload, sty);
     }
-    tag := rec_load(&mut c, xt, 0, 0);
+    tag := enum_tag_load(&mut c, xt, ty);
     move_out(&mut c, val(xt, ty));
     source := place_of(&mut c, xt);
     ns := retag_enum(&mut c, xt, tag, sty, ty);
@@ -71930,12 +72382,13 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
             failure_targets.push(target);
         }
     }
+    ptag := enum_tag_load(&mut c, xt, ty);
     success := label(&mut c);
     failure := label(&mut c);
-    get(&mut c, xt, "%rax");
+    get(&mut c, ptag, "%rax");
     o(&mut c, "cmpq $");
     on(&mut c, s);
-    o(&mut c, ",(%rax)\n");
+    o(&mut c, ",%rax\n");
     jump(&mut c, "jb", success);
     jump(&mut c, "jmp", failure);
     // Failure path.
@@ -71947,10 +72400,10 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
         for i in s..args.len() {
             ownership::restore(&mut c.check, &before);
             next := label(&mut c);
-            get(&mut c, xt, "%rax");
+            get(&mut c, ptag, "%rax");
             o(&mut c, "cmpq $");
             on(&mut c, i);
-            o(&mut c, ",(%rax)\n");
+            o(&mut c, ",%rax\n");
             jump(&mut c, "jne", next);
             target := imm(&mut c, failure_targets[i - s]);
             move_out(&mut c, val(xt, ty));
@@ -71987,7 +72440,7 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
         stored_source(&mut c, payload, sty);
         return val(payload, sty);
     } else {
-        tag := rec_load(&mut c, xt, 0, 0);
+        tag := enum_tag_load(&mut c, xt, ty);
         move_out(&mut c, val(xt, ty));
         source := place_of(&mut c, xt);
         ns := retag_enum(&mut c, xt, tag, sty, ty);
@@ -72071,10 +72524,11 @@ fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
     d := ty_arg(&mut c, x.ty);
     k := success_variant(&mut c, d);
     failure := 1 - k;
-    get(&mut c, xt, "%rax");
+    ptag := enum_tag_load(&mut c, xt, x.ty);
+    get(&mut c, ptag, "%rax");
     o(&mut c, "cmpq $");
     on(&mut c, k);
-    o(&mut c, ",(%rax)\n");
+    o(&mut c, ",%rax\n");
     ok := label(&mut c);
     jump(&mut c, "je", ok);
     before := ownership::snapshot(&c.check);
@@ -72173,21 +72627,22 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
     }
     mut tgt := 0;
     mut tset := 0;
+    ctag := enum_tag_load(&mut c, xt, ty);
     failure := label(&mut c);
     end := label(&mut c);
-    get(&mut c, xt, "%rax");
+    get(&mut c, ctag, "%rax");
     if shape == 1 {
-        o(&mut c, "cmpq $0,(%rax)\n");
+        o(&mut c, "cmpq $0,%rax\n");
         jump(&mut c, "jne", failure);
     } else if shape == 2 {
         o(&mut c, "cmpq $");
         on(&mut c, s);
-        o(&mut c, ",(%rax)\n");
+        o(&mut c, ",%rax\n");
         jump(&mut c, "jae", failure);
     } else {
         o(&mut c, "cmpq $");
         on(&mut c, k);
-        o(&mut c, ",(%rax)\n");
+        o(&mut c, ",%rax\n");
         jump(&mut c, "jne", failure);
     }
     before := ownership::snapshot(&c.check);
@@ -74312,7 +74767,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 && (next_kind(&mut c) != 260) {
                                 advance(&mut c);
                                 none_index := find_field(&mut c, ty_arg(&mut c, ty), "None");
-                                tag := rec_load(&mut c, t, 0, 0);
+                                tag := enum_tag_load(&mut c, t, ty);
                                 get(&mut c, tag, "%rax");
                                 o(&mut c, "cmpq $");
                                 on(&mut c, none_index);
@@ -75485,14 +75940,15 @@ fn replay_defer(c: &mut C, index: u64) {
 // is a failure. It runs on one path only, so it may not change what the exit drops.
 fn replay_errdefer_tested(c: &mut C, index: u64, slot: u64, ty: u64) {
     skip := label(&mut c);
-    get(&mut c, slot, "%rax");
+    etag := enum_tag_load(&mut c, slot, ty);
+    get(&mut c, etag, "%rax");
     if is_inferred_result(&mut c, ty) {
-        o(&mut c, "cmpq $0,(%rax)\n");
+        o(&mut c, "cmpq $0,%rax\n");
         jump(&mut c, "je", skip);
     } else {
         o(&mut c, "cmpq $");
         on(&mut c, result_success_count(&mut c, ty));
-        o(&mut c, ",(%rax)\n");
+        o(&mut c, ",%rax\n");
         jump(&mut c, "jb", skip);
     }
     mut places := u64[];
@@ -77221,7 +77677,7 @@ fn optional_narrow(c: &mut C, mode: u64, at: u64) {
     d := ty_arg(&mut c, xty);
     k := find_field(&mut c, d, "Some");
     pty := field_type(&mut c, xty, k);
-    tag := rec_load(&mut c, xt, 0, 0);
+    tag := enum_tag_load(&mut c, xt, xty);
     before := ownership::snapshot(&c.check);
     other := label(&mut c);
     end := label(&mut c);
@@ -77460,7 +77916,7 @@ fn chain_miss(c: &mut C, payloads: u64, misses: &mut ownership::State[], to: u64
 // reference").
 fn bind_payload_ref(c: &mut C, b: u8[], xt: u64, xty: u64, pty: u64, refmode: u64, bind_mut: u64) {
     if scalar(&mut c, pty) && (refmode == 0) {
-        value := rec_load(&mut c, xt, 1, 0);
+        value := payload_load(&mut c, xt, xty, pty);
         bind(&mut c, b, pty, value, bind_mut);
         return;
     }
@@ -77565,7 +78021,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
     }
     k := find_field(&mut c, d, name);
     pty := field_type(&mut c, xty, k);
-    tag := rec_load(&mut c, xt, 0, 0);
+    tag := enum_tag_load(&mut c, xt, xty);
     // The representation is settled on both paths before the test (see match_statement).
     if (c.raw == 0) && (byref == 0) {
         materialise(&mut c, xt, xty);
@@ -77663,7 +78119,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             }
             ck := find_field(&mut c, cd, cname);
             cpty := field_type(&mut c, cty, ck);
-            ctag := rec_load(&mut c, cx.t, 0, 0);
+            ctag := enum_tag_load(&mut c, cx.t, cty);
             if c.raw == 0 {
                 materialise(&mut c, cx.t, cty);
             }
@@ -79652,7 +80108,7 @@ fn let_else_stmt(c: &mut C) {
     }
     k := find_field(&mut c, d, name);
     pty := field_type(&mut c, xty, k);
-    tag := rec_load(&mut c, xt, 0, 0);
+    tag := enum_tag_load(&mut c, xt, xty);
     if (byref == 0) && (c.raw == 0) {
         materialise(&mut c, xt, xty);
     }
@@ -81833,7 +82289,7 @@ fn match_inferred_result(c: &mut C, x: Val, scrut_at: u64) {
     xt := x.t;
     ok_ty := inferred_ok_type(&mut c, x.ty);
     src := err_slot_get(&c, xt);
-    tag := rec_load(&mut c, xt, 0, 0);
+    tag := enum_tag_load(&mut c, xt, x.ty);
     move_out(&mut c, val(xt, x.ty));
     before := ownership::snapshot(&c.check);
     mut exits := ownership::new();
@@ -81931,8 +82387,8 @@ fn match_inferred_result(c: &mut C, x: Val, scrut_at: u64) {
             get(&mut c, tag, "%rax");
             o(&mut c, "cmpq $1,%rax\n");
             jump(&mut c, "jne", next);
-            ae := rec_load(&mut c, xt, 1, 0);
             aety := anyerror_ty(&mut c);
+            ae := payload_load(&mut c, xt, x.ty, aety);
             own(&mut c, ae, aety);
             free_enum_shell(&mut c, xt, x.ty);
             res_src := err_new_residual(&mut c, src, copy_numbers(&matched_err_decls));
@@ -81953,7 +82409,7 @@ fn match_inferred_result(c: &mut C, x: Val, scrut_at: u64) {
             get(&mut c, tag, "%rax");
             o(&mut c, "cmpq $1,%rax\n");
             jump(&mut c, "jne", next);
-            ae := rec_load(&mut c, xt, 1, 0);
+            ae := payload_load(&mut c, xt, x.ty, anyerror_ty(&mut c));
             h := err_desc_hash(&c, ed);
             get(&mut c, ae, "%rax");
             o(&mut c, "movq 8(%rax),%rax\nmovq 8(%rax),%rax\nmovabsq $");
@@ -82238,12 +82694,7 @@ fn enum_alternative_payload(c: &mut C) -> u8[] {
 // scrutinee's mode; by value, the payload is taken out and the enum's own block freed.
 fn bind_or_payload(c: &mut C, name: &[u8], xt: u64, xty: u64, pty: u64, byref: u64, refmode: u64) {
     if scalar(&mut c, pty) {
-        mut value := 0;
-        if byref != 0 {
-            value = rec_load(&mut c, xt, 1, 0);
-        } else {
-            value = payload_load(&mut c, xt, xty, pty);
-        }
+        value := payload_load(&mut c, xt, xty, pty);
         bind(&mut c, name.copy(), pty, value, 0);
         return;
     }
@@ -82633,7 +83084,7 @@ fn sub_pattern(c: &mut C, value: u64, ty: u64, next: u64, out: &mut u64[], names
         typed := c.decls[d].repr != NO_TYPE;
         mut tag := value;
         if !typed {
-            tag = rec_load(&mut c, value, 0, 0);
+            tag = enum_tag_load(&mut c, value, ty);
         }
         enum_tag_compare(&mut c, tag, typed, d, k);
         jump(&mut c, "jne", next);
@@ -82804,7 +83255,7 @@ fn match_statement(c: &mut C) {
     typed := c.decls[d].repr != NO_TYPE;
     mut tag := xt;
     if !typed {
-        tag = rec_load(&mut c, xt, 0, 0);
+        tag = enum_tag_load(&mut c, xt, x.ty);
     }
     // A by-value match takes nothing up front (patterns rule): a constructor arm consumes the
     // value once its tests and guard pass, and a `_` arm leaves it with its owner.
@@ -84309,6 +84760,97 @@ fn emit_test_live_r12(c: &mut C, off: u64, skip: u64) {
     jump(&mut c, "jz", skip);
     return;
 }
+fn emit_enum_tag_r12(c: &mut C, ty0: u64) {
+    ty := base_type(&mut c, ty0);
+    at := enum_layout(&mut c, ty);
+    tag_size := c.enum_layouts[at][2];
+    nk := c.enum_layouts[at][4];
+    pv := c.enum_layouts[at][5];
+    noff := c.enum_layouts[at][6];
+    nw := c.enum_layouts[at][7];
+    vmax := c.enum_layouts[at][8];
+    if nk == 0 {
+        if sized_inline(&c, tag_size) {
+            o(&mut c, "movq %r12,%rax\n");
+            if tag_size == 1 {
+                o(&mut c, "movzbq (%rax),%rax\n");
+            } else if tag_size == 2 {
+                o(&mut c, "movzwq (%rax),%rax\n");
+            } else {
+                o(&mut c, "movl (%rax),%eax\n");
+            }
+        } else {
+            o(&mut c, "movq %r12,%rdi\nmovq $");
+            on(&mut c, tag_size);
+            o(&mut c, ",%rsi\nxorq %rdx,%rdx\n");
+            call_out(&mut c, "rt_load_sized");
+        }
+        o(&mut c, "movq %rax,%r13\n");
+        return;
+    }
+    if nk == 1 {
+        if noff == 0 {
+            o(&mut c, "movq (%r12),%rax\n");
+        } else {
+            o(&mut c, "movq ");
+            on(&mut c, noff);
+            o(&mut c, "(%r12),%rax\n");
+        }
+        o(&mut c, "cmpq $0,%rax\n");
+        if pv == 1 {
+            o(&mut c, "setne %al\nmovzbq %al,%rax\n");
+        } else {
+            o(&mut c, "sete %al\nmovzbq %al,%rax\n");
+        }
+        o(&mut c, "movq %rax,%r13\n");
+        return;
+    }
+    if sized_inline(&c, nw) {
+        o(&mut c, "leaq ");
+        on(&mut c, noff);
+        o(&mut c, "(%r12),%rax\n");
+        if nw == 1 {
+            o(&mut c, "movzbq (%rax),%rax\n");
+        } else if nw == 2 {
+            o(&mut c, "movzwq (%rax),%rax\n");
+        } else {
+            o(&mut c, "movl (%rax),%eax\n");
+        }
+    } else {
+        o(&mut c, "leaq ");
+        on(&mut c, noff);
+        o(&mut c, "(%r12),%rdi\nmovq $");
+        on(&mut c, nw);
+        o(&mut c, ",%rsi\nxorq %rdx,%rdx\n");
+        call_out(&mut c, "rt_load_sized");
+    }
+    unit_lbl := label(&mut c);
+    done_lbl := label(&mut c);
+    o(&mut c, "cmpq $");
+    on(&mut c, vmax + 1);
+    o(&mut c, ",%rax\n");
+    jump(&mut c, "jae", unit_lbl);
+    o(&mut c, "movq $");
+    on(&mut c, pv);
+    o(&mut c, ",%rax\n");
+    jump(&mut c, "jmp", done_lbl);
+    mark(&mut c, unit_lbl);
+    o(&mut c, "subq $");
+    on(&mut c, vmax + 1);
+    o(&mut c, ",%rax\n");
+    if pv == 0 {
+        o(&mut c, "addq $1,%rax\n");
+    } else {
+        o(&mut c, "cmpq $");
+        on(&mut c, pv);
+        o(&mut c, ",%rax\n");
+        jump(&mut c, "jb", done_lbl);
+        o(&mut c, "addq $1,%rax\n");
+    }
+    mark(&mut c, done_lbl);
+    o(&mut c, "movq %rax,%r13\n");
+    return;
+}
 fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
     wrapper := drop_in_place_symbol(&mut c, ty);
     sym := drop_step_symbol(wrapper.copy());
@@ -84361,7 +84903,9 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
     index := ty_arg(&mut c, ty);
     count := c.decls[index].count;
     if c.decls[index].is_enum != 0 {
-        // An inline enum: only the active variant's payload, at word 1.
+        // An inline enum: decode compact/niche tag into %r13 and drop active payload at payload_off.
+        poff := enum_payload_off(&mut c, ty);
+        emit_enum_tag_r12(&mut c, ty);
         for i in count {
             t := field_type(&mut c, ty, i);
             if !needs_drop(&mut c, t) && !(framed(&mut c, t) && !inline_payload(&mut c, ty, t)) {
@@ -84370,22 +84914,40 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
             next := label(&mut c);
             o(&mut c, "cmpq $");
             on(&mut c, i);
-            o(&mut c, ",(%r12)\n");
+            o(&mut c, ",%r13\n");
             jump(&mut c, "jne", next);
             if inline_payload(&mut c, ty, t) {
                 if frame_drops(&mut c, t) {
-                    o(&mut c, "leaq 8(%r12),%rdi\n");
+                    if poff == 0 {
+                        o(&mut c, "movq %r12,%rdi\n");
+                    } else {
+                        o(&mut c, "leaq ");
+                        on(&mut c, poff);
+                        o(&mut c, "(%r12),%rdi\n");
+                    }
                     call_out(&mut c, drop_in_place_ref(&mut c, t));
                 }
             } else {
                 step := holder_step(&mut c, t);
                 if step.len() != 0 {
-                    o(&mut c, "movq 8(%r12),%rdx\nleaq ");
+                    if poff == 0 {
+                        o(&mut c, "movq (%r12),%rdx\nleaq ");
+                    } else {
+                        o(&mut c, "movq ");
+                        on(&mut c, poff);
+                        o(&mut c, "(%r12),%rdx\nleaq ");
+                    }
                     o(&mut c, step);
                     o(&mut c, "(%rip),%rax\n");
                     jump(&mut c, "jmp", tail);
                 } else {
-                    o(&mut c, "movq 8(%r12),%rdi\n");
+                    if poff == 0 {
+                        o(&mut c, "movq (%r12),%rdi\n");
+                    } else {
+                        o(&mut c, "movq ");
+                        on(&mut c, poff);
+                        o(&mut c, "(%r12),%rdi\n");
+                    }
                     holder_drop(&mut c, t);
                 }
             }
@@ -91242,6 +91804,7 @@ pub fn main() -> u64 {
         result_dest: 0,
         layout_memo: u64[],
         layout_offsets: u64[][],
+        enum_layouts: u64[][],
         export_fret: 0,
         cb_thunked: 0,
         cfield_more: 0,
