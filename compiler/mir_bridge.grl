@@ -419,3 +419,128 @@ pub fn emit_zero_check(b: &mut MirBridge, div_slot: u64, ty: u64, site_id: u64, 
     fid := cur_fid(&b);
     _ := mir::emit_zero_check(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, dv, site_id, loc_id);
 }
+
+// ---- Slice 2 Helpers: Floats, Unary, Casts, Memory/Refs, Struct/Word Loads & Runtime Invoke --
+
+pub fn emit_const_float(b: &mut MirBridge, dst_slot: u64, ty: u64, bits: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    fid := cur_fid(&b);
+    v := mir::emit_const_float(&mut b.mod_mir.funcs[fid], bb, ty, bits, loc_id);
+    store_slot_val(&mut b, dst_slot, v, ty, loc_id);
+}
+
+pub fn emit_unary(b: &mut MirBridge, dst_slot: u64, op: u64, ty: u64, src_slot: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    sv := load_slot(&mut b, src_slot, ty, loc_id);
+    fid := cur_fid(&b);
+    res := mir::emit(&mut b.mod_mir.funcs[fid], bb, op, ty, sv, 0, 0, 0, 0, loc_id);
+    store_slot_val(&mut b, dst_slot, res, ty, loc_id);
+}
+
+pub fn emit_bool_not(b: &mut MirBridge, dst_slot: u64, src_slot: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    t_bool := b.mod_mir.types.t_bool;
+    sv := load_slot(&mut b, src_slot, t_bool, loc_id);
+    fid := cur_fid(&b);
+    c1 := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_bool, 1, loc_id);
+    res := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_XOR, t_bool, sv, c1, 0, 0, 0, loc_id);
+    store_slot_val(&mut b, dst_slot, res, t_bool, loc_id);
+}
+
+pub fn emit_fcmp(b: &mut MirBridge, dst_slot: u64, fcc: u64, op_ty: u64, lhs_slot: u64, rhs_slot: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    lv := load_slot(&mut b, lhs_slot, op_ty, loc_id);
+    rv := load_slot(&mut b, rhs_slot, op_ty, loc_id);
+    fid := cur_fid(&b);
+    t_bool := b.mod_mir.types.t_bool;
+    res := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_FCMP, t_bool, lv, rv, 0, fcc, 0, loc_id);
+    store_slot_val(&mut b, dst_slot, res, t_bool, loc_id);
+}
+
+pub fn emit_cast(b: &mut MirBridge, dst_slot: u64, op: u64, from_ty: u64, to_ty: u64, src_slot: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    sv := load_slot(&mut b, src_slot, from_ty, loc_id);
+    fid := cur_fid(&b);
+    res := mir::emit(&mut b.mod_mir.funcs[fid], bb, op, to_ty, sv, 0, 0, 0, 0, loc_id);
+    store_slot_val(&mut b, dst_slot, res, to_ty, loc_id);
+}
+
+pub fn emit_addr_of_slot(b: &mut MirBridge, dst_slot: u64, target_slot: u64, target_ty: u64, is_mut: bool, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    lid := ensure_slot(&mut b, target_slot, target_ty, loc_id);
+    fid := cur_fid(&b);
+    pk := if is_mut { mir::PTR_MUT } else { mir::PTR_SHARED };
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, target_ty, pk);
+    la := mir::emit_local_addr(&mut b.mod_mir.funcs[fid], bb, ptr_ty, lid, loc_id);
+    store_slot_val(&mut b, dst_slot, la, ptr_ty, loc_id);
+}
+
+pub fn emit_deref_load(b: &mut MirBridge, dst_slot: u64, ptr_slot: u64, elem_ty: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, elem_ty, mir::PTR_RAW);
+    pv := load_slot(&mut b, ptr_slot, ptr_ty, loc_id);
+    fid := cur_fid(&b);
+    v := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, elem_ty, pv, loc_id);
+    store_slot_val(&mut b, dst_slot, v, elem_ty, loc_id);
+}
+
+pub fn emit_deref_store(b: &mut MirBridge, ptr_slot: u64, val_slot: u64, elem_ty: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, elem_ty, mir::PTR_RAW);
+    pv := load_slot(&mut b, ptr_slot, ptr_ty, loc_id);
+    vv := load_slot(&mut b, val_slot, elem_ty, loc_id);
+    fid := cur_fid(&b);
+    _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, pv, vv, loc_id);
+}
+
+pub fn emit_byte_offset_load(b: &mut MirBridge, dst_slot: u64, base_slot: u64, byte_off: u64, elem_ty: u64, addr_only: bool, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    t_u64 := b.mod_mir.types.t_u64;
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, elem_ty, mir::PTR_RAW);
+    bv := load_slot(&mut b, base_slot, ptr_ty, loc_id);
+    fid := cur_fid(&b);
+    mut p := bv;
+    if byte_off != 0 {
+        ov := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_u64, byte_off, loc_id);
+        p = mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BYTE_PTR, ptr_ty, bv, ov, 0, 0, mir::FLAG_INBOUNDS, loc_id);
+    }
+    if addr_only {
+        store_slot_val(&mut b, dst_slot, p, ptr_ty, loc_id);
+    } else {
+        v := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, elem_ty, p, loc_id);
+        store_slot_val(&mut b, dst_slot, v, elem_ty, loc_id);
+    }
+}
+
+pub fn emit_byte_offset_store(b: &mut MirBridge, base_slot: u64, byte_off: u64, val_slot: u64, elem_ty: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    t_u64 := b.mod_mir.types.t_u64;
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, elem_ty, mir::PTR_RAW);
+    bv := load_slot(&mut b, base_slot, ptr_ty, loc_id);
+    vv := load_slot(&mut b, val_slot, elem_ty, loc_id);
+    fid := cur_fid(&b);
+    mut p := bv;
+    if byte_off != 0 {
+        ov := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_u64, byte_off, loc_id);
+        p = mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BYTE_PTR, ptr_ty, bv, ov, 0, 0, mir::FLAG_INBOUNDS, loc_id);
+    }
+    _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, p, vv, loc_id);
+}
+
+pub fn emit_invoke_words(b: &mut MirBridge, dst_slot: u64, callee: &[u8], arg_slots: &u64[], loc_id: u64) {
+    if !in_func(&b) { return; }
+    t_u64 := b.mod_mir.types.t_u64;
+    mut atys := u64[];
+    for _ in arg_slots.len() { atys.push(t_u64); }
+    emit_call(&mut b, dst_slot, t_u64, callee, &arg_slots, &atys, 0, loc_id);
+}

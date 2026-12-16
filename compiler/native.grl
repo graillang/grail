@@ -6927,7 +6927,11 @@ fn invoke(c: &mut C, name: &[u8], args: u64[]) -> u64 {
         c.f1_names.push(copy_bytes(name));
         c.f1_counts.push(1);
     }
-    return save(&mut c);
+    inv_slot := save(&mut c);
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_invoke_words(&mut c.mb, inv_slot, name, &args, 0);
+    }
+    return inv_slot;
 }
 
 // Whether `ty` is a plain copyable value (scalars, C words, SIMD, copy arrays, and implicitly Copy
@@ -26784,7 +26788,13 @@ fn float_arith(c: &mut C, op: u64, lhs: u64, rhs: u64, single: u64) -> u64 {
     }
     o(&mut c, instr.bytes());
     o(&mut c, " %xmm1,%xmm0\nmovd %xmm0,%eax\n");
-    return save(&mut c);
+    s := save(&mut c);
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mop := if op == 43 { mir::OP_FADD } else if op == 45 { mir::OP_FSUB } else if op == 42 { mir::OP_FMUL } else { mir::OP_FDIV };
+        t_f32 := c.mb.mod_mir.types.t_f32;
+        mir_bridge::emit_binop(&mut c.mb, s, mop, t_f32, lhs, rhs, 0, 0);
+    }
+    return s;
 }
 fn f32_round(c: &mut C, value: u64) -> u64 {
     if !float_inline(&c) {
@@ -45847,7 +45857,12 @@ fn word_load(c: &mut C, base: u64, k: u64, address: u64) -> u64 {
     }
     on(&mut c, k * 8);
     o(&mut c, "(%rax),%rax\n");
-    return save(&mut c);
+    out_slot := save(&mut c);
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        mir_bridge::emit_byte_offset_load(&mut c.mb, out_slot, base, k * 8, t_u64, address != 0, 0);
+    }
+    return out_slot;
 }
 fn rec_store(c: &mut C, base: u64, k: u64, value: u64) {
     get(&mut c, base, "%rcx");
@@ -45855,6 +45870,10 @@ fn rec_store(c: &mut C, base: u64, k: u64, value: u64) {
     o(&mut c, "movq %rax,");
     on(&mut c, k * 8);
     o(&mut c, "(%rcx)\n");
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        mir_bridge::emit_byte_offset_store(&mut c.mb, base, k * 8, value, t_u64, 0);
+    }
     return;
 }
 // The word of a record a field starts at. Every field is one word today, so it is the field's
@@ -60721,7 +60740,12 @@ fn float_literal_slot(c: &mut C, tok: u64, negative: u64) -> u64 {
     o(&mut c, "movabsq $");
     on(&mut c, bits);
     o(&mut c, ",%rax\n");
-    return save(&mut c);
+    s := save(&mut c);
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_f32 := c.mb.mod_mir.types.t_f32;
+        mir_bridge::emit_const_float(&mut c.mb, s, t_f32, bits, 0);
+    }
+    return s;
 }
 fn is_default_i64(c: &mut C, ty: u64) -> bool {
     return (ty_kind(&mut c, ty) == 18)
@@ -60914,6 +60938,11 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
                 o(&mut c, "xorq $1,%rax\n");
             }
             slot := save(&mut c);
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mt := mir_ty(&mut c, ty);
+                cc := if k == 60 { mir::CC_LT } else if k == 269 { mir::CC_LE } else if k == 62 { mir::CC_GT } else { mir::CC_GE };
+                mir_bridge::emit_icmp(&mut c.mb, slot, cc, mt, left, right, 0);
+            }
             ty2 := bool_type(&mut c);
             return val(slot, ty2);
         }
@@ -60933,7 +60962,13 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         if k == 124 {
             o(&mut c, "orq %rcx,%rax\n");
         }
-        return val(save(&mut c), ty);
+        s := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ty);
+            mop := if k == 38 { mir::OP_AND } else if k == 94 { mir::OP_XOR } else { mir::OP_OR };
+            mir_bridge::emit_binop(&mut c.mb, s, mop, mt, left, right, 0, 0);
+        }
+        return val(s, ty);
     }
     if ((((k == 43) || (k == 45)) && ((bits < 64) || (signed != 0))) || ((k == 42) && (bits < 64))) {
         ok := label(&mut c);
@@ -68940,7 +68975,12 @@ fn swap_records(c: &mut C, x: u64, y: u64, ty: u64) {
 fn ref_load(c: &mut C, r: u64, ty: u64) -> u64 {
     if direct(&mut c, ty) {
         get(&mut c, r, "%rax");
-        return save(&mut c);
+        s := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ty);
+            mir_bridge::emit_copy_slot(&mut c.mb, s, r, mt, 0);
+        }
+        return s;
     }
     narrow := caddr_ty(&mut c, r);
     if (narrow != 0) && (is_c_record(&mut c, narrow) == 0) {
@@ -68949,7 +68989,12 @@ fn ref_load(c: &mut C, r: u64, ty: u64) -> u64 {
     if !subword(&mut c, ty) {
         get(&mut c, r, "%rax");
         o(&mut c, "movq (%rax),%rax\n");
-        return save(&mut c);
+        s := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ty);
+            mir_bridge::emit_deref_load(&mut c.mb, s, r, mt, 0);
+        }
+        return s;
     }
     return caddr_load(&mut c, r, ty);
 }
@@ -68986,6 +69031,10 @@ fn ref_store(c: &mut C, r: u64, ty: u64, value: u64) {
         get(&mut c, value, "%rax");
         get(&mut c, r, "%rcx");
         o(&mut c, "movq %rax,(%rcx)\n");
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ty);
+            mir_bridge::emit_deref_store(&mut c.mb, r, value, mt, 0);
+        }
         return;
     }
     caddr_store(&mut c, r, ty, value);
@@ -92788,6 +92837,12 @@ pub fn main() -> u64 {
         em := llvm_mir::emit_module(&c.mb.mod_mir, "");
         if em.error.len() == 0 {
             _ := host::write_file(ll_path, em.ir);
+        }
+        mut s_path := copy_bytes(host::arg(1 + offset));
+        push_bytes(&mut s_path, ".mir.s");
+        nat := native_mir::emit_target_asm(&c.mb.mod_mir);
+        if nat.error.len() == 0 {
+            _ := host::write_file(s_path, nat.asm);
         }
     }
     if c.emit_ir != 0 {

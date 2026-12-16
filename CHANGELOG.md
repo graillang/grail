@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **Phase 1E-3b — Slice 2 frontend MIR lowering (floats, signed integers, refs, struct/word loads & stores, `invoke`, and `.mir.s` native emission):**
+  - Expanded `compiler/mir_bridge.grl` and `compiler/native.grl` with Slice 2 MIR lowering hooks (`invoke`, `word_load`, `rec_store`, `ref_load`, `ref_store`, `float_arith`, `float_literal_slot`, `int_binary` signed comparisons & bitwise ops) and `.mir.s` emission via `native_mir`.
+  - Verified live execution parity across BOTH `llvm_mir` (`clang -O3`) and `native_mir` (`grail asm`, zero clang) on real Grail `gcd` (with MIR `OP_ZERO_CHECK` statically proved & eliminated on `while b != 0`, plus cyclic PHI swap lowering!), `max_i64`, and `fma_f32` (`gcd=6 max(-10,5)=5 max(-3,-7)=-3 fma=11.25`).
 - **Phase 1E-3a — Frontend-to-MIR bridge (`compiler/mir_bridge.grl`), `--dump-mir` CLI flag, and Slice 1 live Grail -> Typed SSA MIR -> Direct LLVM `-O3` pipeline:**
   - Implemented `compiler/mir_bridge.grl` with a speculative-rollback-safe function stack mapping `native.grl` virtual slots, labels, and `types.grl` types into `mir::MirModule` (running `mem2reg`, `sccp`, `validate_checks`, `dce`, and `verify_func` per function).
   - Wired `--dump-mir` through `compiler/cli.grl` and `compiler/native.grl` plus Slice 1 lowering hooks (`func`, params, integer literals, `imm`, `binary` arithmetic/comparisons/checked-overflow/`nuw`, `if`, `while`/`loop`, `move_value`/assignment copies, `return_exit`, and direct `emit_resolved_call`), emitting `.mir` and direct `.mir.ll`.
