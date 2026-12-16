@@ -29466,11 +29466,35 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     push_bytes(&mut key, "\nsurface ");
     push_bytes(&mut key, dep_surface);
     // The declaration and the signature as they are, each after its length: the key is hashed once,
-    // for the file's name, rather than each piece being hashed into it first.
-    push_bytes(&mut key, "\ndecl ");
-    decimal(&mut key, to - from);
-    key.push(32);
-    key.append(c.src[from.. to]);
+    // for the file's name, rather than each piece being hashed into it first. In `--check` mode,
+    // hash the comment/whitespace-normalized token stream and omit column so comments and formatting
+    // never invalidate cached per-function checks.
+    if c.check_only != 0 {
+        push_bytes(&mut key, "\ntokdecl ");
+        mut prev_end: u64 = 0;
+        mut first := true;
+        mut ti := at;
+        while ti <= tok_end {
+            tok := c.toks[ti];
+            if !first && (tok.start == prev_end) {
+                key.push(1);
+            } else {
+                key.push(2);
+            }
+            key.push((tok.kind & 255).u8());
+            key.push(((tok.kind >> 8) & 255).u8());
+            key.append(c.src[tok.start..tok.end]);
+            key.push(0);
+            prev_end = tok.end;
+            first = false;
+            ti += 1;
+        }
+    } else {
+        push_bytes(&mut key, "\ndecl ");
+        decimal(&mut key, to - from);
+        key.push(32);
+        key.append(c.src[from.. to]);
+    }
     push_bytes(&mut key, "\nsig ");
     decimal(&mut key, sig.len());
     key.push(32);
@@ -29481,8 +29505,10 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
         push_bytes(&mut key, "\nline ");
         decimal(&mut key, place.line);
     }
-    push_bytes(&mut key, "\ncolumn ");
-    decimal(&mut key, place.col);
+    if c.check_only == 0 {
+        push_bytes(&mut key, "\ncolumn ");
+        decimal(&mut key, place.col);
+    }
     push_bytes(&mut key, "\nordinal ");
     decimal(&mut key, scope_next(&c));
     push_bytes(&mut key, "\nraw ");

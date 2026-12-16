@@ -1815,6 +1815,26 @@ fn compile_mode(
         );
         host::command(probe);
     }
+    mut fast_check_key := u8[];
+    if (cache != 0)
+        && (check_only != 0)
+        && (verify == 0)
+        && (whole == 0)
+        && (split == 0)
+        && (iface.len() == 0)
+        && (diag.len() == 0)
+        && !force_emit
+        && (inputs.len() == 0)
+        && (report_inputs.len() == 0)
+        && linux_target(target)
+        && (host::env("GRAIL_ANALYSIS_STEPS").len() == 0) {
+        fast_check_key = cache_check_fast_key(&mut store, &command, asm, target);
+        show_chk_prog := !quiet_flag && ((store.quiet == 0) || verbose_flag);
+        if cache_check_fast_hit(&mut store, fast_check_key, show_chk_prog, build_start, verbose_flag) == 1 {
+            cache_seen_flush(&mut store);
+            return 0;
+        }
+    }
     // The shape of the build. A program of more than one module of its own is built one compiler run
     // per module, each reading the interfaces the runs before it wrote (B1 stage 4). `--whole-program`
     // and `--split` ask for the one-run shapes, an `--interface` build checks every module against its
@@ -1935,7 +1955,8 @@ fn compile_mode(
             &env,
             progress_mode,
             lib_kind,
-            lto_off
+            lto_off,
+            fast_check_key
         );
         clear_assets(snapshot);
         jobs::give_all(&mut js);
@@ -2408,8 +2429,7 @@ fn resolved_paths(text: &[u8]) -> u8[][] {
 // dependency set). When a file's mtime changes from a body-only edit without altering its resolution
 // signature (and no directory stamps moved), the settled module list cannot change and `--print-inputs`
 // can be skipped cleanly.
-fn resolved_uses_sig(store: &mut Cache, path: &[u8]) -> u8[] {
-    info := cache_file_info(&mut store, path, true);
+fn info_uses_sig(info: &FileInfo) -> u8[] {
     mut buf := u8[];
     push_bytes(&mut buf, info.module);
     buf.push(10);
@@ -2419,6 +2439,10 @@ fn resolved_uses_sig(store: &mut Cache, path: &[u8]) -> u8[] {
     }
     h := store_hash(buf);
     return h[0..16].copy();
+}
+fn resolved_uses_sig(store: &mut Cache, path: &[u8]) -> u8[] {
+    info := cache_file_info(&mut store, path, true);
+    return info_uses_sig(&info);
 }
 // The names a directory holds, sorted and digested: what resolution can see of it. An editor that
 // saves by writing a temporary file and renaming it over the source moves the directory's time but
@@ -3018,11 +3042,66 @@ fn unit_file_check(store: &mut Cache, key: &[u8], ifaces: &[u8], name: &[u8]) {
 // `needed`: another run of this program reads what this one writes (its interface, or the runtime's
 // effect summary), so a record with neither - a check of a module nothing read, which writes none -
 // is a miss.
-fn unit_restore_check(store: &mut Cache, key: &[u8], ifaces: &[u8], name: &[u8], needed: bool) -> bool {
+fn unit_tok_key(
+    store: &mut Cache,
+    id: &BuildId,
+    target: &[u8],
+    name: &[u8],
+    files: &u8[][],
+    groups: &ModuleGroup[],
+    read_idxs: &u64[],
+    iface_hashes: &u8[][],
+    facts_hashes: &u8[][],
+    assets: &[u8]
+) -> u8[] {
+    mut buf := u8[];
+    push_bytes(&mut buf, "grail-cache-unit-tok 1\ntarget ");
+    push_bytes(&mut buf, target);
+    push_bytes(&mut buf, "\nflags ");
+    push_bytes(&mut buf, id.flags);
+    push_bytes(&mut buf, "\ncompiler ");
+    push_bytes(&mut buf, id.compiler);
+    push_bytes(&mut buf, "\nmodule ");
+    push_bytes(&mut buf, name);
+    buf.push(10);
+    for i in files.len() {
+        f := item(&files, i);
+        push_bytes(&mut buf, "source ");
+        push_bytes(&mut buf, cache_tok_digest_file(&mut store, f));
+        buf.push(32);
+        push_bytes(&mut buf, f);
+        buf.push(10);
+    }
+    for i in read_idxs.len() {
+        ri := read_idxs[i];
+        if facts_hashes[ri].len() != 0 {
+            push_bytes(&mut buf, "facts ");
+            push_bytes(&mut buf, facts_hashes[ri]);
+            buf.push(32);
+            push_bytes(&mut buf, groups[ri].name);
+            push_bytes(&mut buf, ".facts\n");
+        }
+    }
+    for i in read_idxs.len() {
+        ri := read_idxs[i];
+        if iface_hashes[ri].len() != 0 {
+            push_bytes(&mut buf, "interface ");
+            push_bytes(&mut buf, iface_hashes[ri]);
+            buf.push(32);
+            push_bytes(&mut buf, groups[ri].name);
+            push_bytes(&mut buf, ".iface\n");
+        }
+    }
+    push_bytes(&mut buf, assets);
+    return store_hash(buf);
+}
+fn unit_restore_check(store: &mut Cache, raw_key: &[u8], tok_key: &[u8], ifaces: &[u8], name: &[u8], needed: bool) -> bool {
     for kind in 2 {
         mut what := copy("unit");
+        mut key := copy(raw_key);
         if kind == 1 {
             what = copy("check");
+            key = copy(tok_key);
         }
         path := cache_record_path(store.root, what, key);
         if host::exists(path) == 0 {
@@ -4044,7 +4123,8 @@ fn per_module_build(
     env: &u8[][],
     progress_mode: u64 = 0,
     lib_kind: u64 = 0,
-    lto_off: bool = false
+    lto_off: bool = false,
+    fast_check_key: &[u8] = ""
 ) -> u64 {
     compiler := item(&command, 0);
     mut flags := u8[][];
@@ -4085,6 +4165,7 @@ fn per_module_build(
         }
     }
     mut failed := 0;
+    mut any_warn := false;
     // A release unit is compiled by the LLVM backend: the compile command carries the word.
     mut release := 0;
     for f in flags.len() {
@@ -4125,6 +4206,7 @@ fn per_module_build(
     mut pids := u64[];
     mut pipes := u64[];
     mut keys := u8[][];
+    mut tok_keys := u8[][];
     mut outputs := u8[][];
     mut statuses := u64[];
     mut starts := u64[];
@@ -4140,6 +4222,7 @@ fn per_module_build(
         pids.push(0);
         pipes.push(0);
         keys.push(u8[]);
+        tok_keys.push(u8[]);
         outputs.push(u8[]);
         statuses.push(0);
         starts.push(0);
@@ -4437,7 +4520,19 @@ fn per_module_build(
                 );
                 mut hit := false;
                 if checking {
-                    hit = unit_restore_check(&mut store, keys[g], ifaces, name, read_by);
+                    tok_keys[g] = unit_tok_key(
+                        &mut store,
+                        id,
+                        target,
+                        name,
+                        &groups[g].files,
+                        &groups,
+                        &all_read_idxs[g],
+                        &iface_hashes,
+                        &facts_hashes,
+                        unit_assets[g]
+                    );
+                    hit = unit_restore_check(&mut store, keys[g], tok_keys[g], ifaces, name, read_by);
                 } else {
                     hit = unit_restore(&mut store, keys[g], stem, ifaces, name);
                 }
@@ -4756,10 +4851,13 @@ fn per_module_build(
                     has_warn := said_has_warning(&said) || (
                         (diag_path.len() != 0) && (host::read_file(diag_path).len() != 0)
                     );
+                    if has_warn {
+                        any_warn = true;
+                    }
                     if (cache != 0) && !has_warn {
                         store.misses += 1;
                         store.names.push(name.copy());
-                        unit_file_check(&mut store, keys[pick], ifaces, name);
+                        unit_file_check(&mut store, tok_keys[pick], ifaces, name);
                     }
                     groups[pick].done = 1;
                     built += 1;
@@ -5025,6 +5123,9 @@ fn per_module_build(
     }
     progress_bar_clear(&mut prog);
     if checking {
+        if (failed == 0) && !any_warn && (cache != 0) && (fast_check_key.len() != 0) {
+            cache_check_fast_put(&mut store, fast_check_key, command, &groups, assets);
+        }
         if prog.enabled && (failed == 0) {
             mut total_ms: u64 = 0;
             now := host::now_ms();
@@ -5608,6 +5709,7 @@ fn cache_ensure(c: &mut Cache) {
     host::mkdir(path_join(c.root, "blob"));
     host::mkdir(path_join(c.root, "map"));
     host::mkdir(path_join(c.root, "map/prog"));
+    host::mkdir(path_join(c.root, "map/prog-check"));
     host::mkdir(path_join(c.root, "map/lnk"));
     host::mkdir(path_join(c.root, "map/mod"));
     host::mkdir(path_join(c.root, "map/unit"));
@@ -5942,13 +6044,14 @@ pub fn store_hash(data: &[u8]) -> u8[] {
 // whether it embeds a file. Filed under `fp/` by the file's identity (cache_file_info).
 struct FileInfo {
     digest: u8[],
+    tok_digest: u8[],
     module: u8[],
     uses: u8[][],
     embeds: u8[][],
     embed_untracked: bool
 }
 fn empty_file_info() -> FileInfo {
-    return FileInfo { digest: u8[], module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
+    return FileInfo { digest: u8[], tok_digest: u8[], module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
 }
 fn clone_file_info(info: &FileInfo) -> FileInfo {
     mut uses := u8[][];
@@ -5961,6 +6064,7 @@ fn clone_file_info(info: &FileInfo) -> FileInfo {
     }
     return FileInfo {
         digest: info.digest.copy(),
+        tok_digest: info.tok_digest.copy(),
         module: info.module.copy(),
         uses: uses,
         embeds: embeds,
@@ -6633,8 +6737,9 @@ fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
     return;
 }
 fn info_of(text: &[u8], scan: bool) -> FileInfo {
-    mut info := FileInfo { digest: store_hash(text), module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
+    mut info := FileInfo { digest: store_hash(text), tok_digest: u8[], module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
     if scan {
+        info.tok_digest = store_hash(lexer::canonical_tokens(text));
         mut st := Prescan {
             module: u8[],
             uses: u8[][],
@@ -6693,7 +6798,7 @@ fn info_of(text: &[u8], scan: bool) -> FileInfo {
 // module (`-` for none), the untracked-embed flag and `use`d names, the scan's format (fp_scan),
 // and one `embed <path>` line per static `@embed(...)` literal.
 fn fp_scan() -> string {
-    return "scan10";
+    return "scan11";
 }
 fn fp_write(c: &mut Cache, path: &[u8], stamp: &[u8], info: &FileInfo, scan: bool) {
     if (c.root.len() == 0) || (stamp.len() == 0) {
@@ -6723,6 +6828,11 @@ fn fp_write(c: &mut Cache, path: &[u8], stamp: &[u8], info: &FileInfo, scan: boo
         }
         body.push(10);
         push_bytes(&mut body, fp_scan());
+        if info.tok_digest.len() == 64 {
+            body.push(10);
+            push_bytes(&mut body, "tok ");
+            push_bytes(&mut body, info.tok_digest);
+        }
         for e in info.embeds.len() {
             body.push(10);
             push_bytes(&mut body, "embed ");
@@ -6738,7 +6848,7 @@ fn fp_write(c: &mut Cache, path: &[u8], stamp: &[u8], info: &FileInfo, scan: boo
 // Note a digest the driver already knows - a file it has just read whole, or written - so the next
 // question about that file is answered from its stamp.
 fn fp_note(c: &mut Cache, path: &[u8], digest: &[u8]) {
-    info := FileInfo { digest: copy(digest), module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
+    info := FileInfo { digest: copy(digest), tok_digest: u8[], module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
     fp_write(&mut c, path, file_stamp(path), &info, false);
     return;
 }
@@ -6798,14 +6908,14 @@ fn cache_file_info(c: &mut Cache, path: &[u8], scan: bool) -> FileInfo {
         rows := lines(host::read_file(note));
         if (rows.len() >= 4) && eq(rows[0], path) && eq(rows[1], stamp) && (rows[2].len() == 64) {
             if !scan {
-                info := FileInfo { digest: rows[2].copy(), module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
+                info := FileInfo { digest: rows[2].copy(), tok_digest: u8[], module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
                 cache_seen_put(&mut c, path, stamp, &info, 1, 0);
                 return info;
             }
             if (rows.len() >= 6) && eq(rows[5], fp_scan()) {
-                // Line 4: untracked-embed flag then `use`d names; line 5: scan format; line 6+: `embed <path>`.
+                // Line 4: untracked-embed flag then `use`d names; line 5: scan format; line 6+: `tok <hash>`, `embed <path>`.
                 w := words(rows[4]);
-                mut info := FileInfo { digest: rows[2].copy(), module: rows[3].copy(), uses: u8[][], embeds: u8[][], embed_untracked: false };
+                mut info := FileInfo { digest: rows[2].copy(), tok_digest: u8[], module: rows[3].copy(), uses: u8[][], embeds: u8[][], embed_untracked: false };
                 if eq(info.module, "-") {
                     info.module = u8[];
                 }
@@ -6818,7 +6928,9 @@ fn cache_file_info(c: &mut Cache, path: &[u8], scan: bool) -> FileInfo {
                 }
                 mut r := 6;
                 while r < rows.len() {
-                    if starts(rows[r], "embed ") {
+                    if starts(rows[r], "tok ") {
+                        info.tok_digest = tail_from(rows[r], 4);
+                    } else if starts(rows[r], "embed ") {
                         info.embeds.push(tail_from(rows[r], 6));
                     }
                     r += 1;
@@ -6891,6 +7003,14 @@ fn cache_seen_flush(c: &mut Cache) {
 // The digest of a file's bytes (store_hash), empty when it cannot be read.
 fn cache_digest_file(c: &mut Cache, path: &[u8]) -> u8[] {
     return cache_file_info(&mut c, path, false).digest;
+}
+// The comment- and whitespace-insensitive token digest of a Grail source file.
+fn cache_tok_digest_file(c: &mut Cache, path: &[u8]) -> u8[] {
+    info := cache_file_info(&mut c, path, true);
+    if info.tok_digest.len() == 64 {
+        return info.tok_digest;
+    }
+    return info.digest;
 }
 // Write `bytes` to `dest` whole or not at all: into an exclusive temporary file in `dest`'s own
 // directory, fsynced, then renamed over `dest`.
@@ -7169,7 +7289,7 @@ fn cache_gc(root: &[u8], cap: u64) -> u64[] {
             total += size;
         }
     }
-    kinds := u8[][copy("prog"), copy("lnk"), copy("mod"), copy("unit"), copy("check")];
+    kinds := u8[][copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check")];
     for k in kinds.len() {
         dir := path_join(path_join(root, "map"), item(&kinds, k));
         if host::exists(dir) == 0 {
@@ -7454,7 +7574,7 @@ fn cache_command(args: &u8[][]) -> u64 {
         now := cache_generation(root);
         mut live_slots := gc_zero_slots(4096);
         mut live_names := u8[][];
-        kinds := u8[][copy("prog"), copy("lnk"), copy("mod"), copy("unit"), copy("check")];
+        kinds := u8[][copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check")];
         for k in kinds.len() {
             dir := path_join(path_join(root, "map"), item(&kinds, k));
             if host::exists(dir) == 0 {
@@ -8106,6 +8226,225 @@ fn cache_report(c: &mut Cache, relinked: u64, verbose: bool = false) {
         host::print("image linked");
     }
     say("");
+    return;
+}
+// Fast whole-program comment-insensitive check cache (`map/prog-check/`):
+// Keyed by command identity (target, cwd, compiler digest, flags, roots, command sources).
+// The record stores every resolved directory's stamp+sig, every resolved source's stamp+uses_sig+
+// tok_digest, and every @embed asset's stamp+digest. On a warm check, an unchanged tree validates
+// via `stat()` alone, and a comment/whitespace-only edit reads only the edited file once and
+// verifies its `uses_sig` and `tok_digest` match without spawning the compiler or restoring `.iface`s.
+fn cache_check_fast_key(c: &mut Cache, command: &u8[][], asm: &[u8], target: &[u8]) -> u8[] {
+    mut buf := u8[];
+    push_bytes(&mut buf, "grail-cache-prog-check-key 1\ntarget ");
+    push_bytes(&mut buf, target);
+    push_bytes(&mut buf, "\ncwd ");
+    push_bytes(&mut buf, c.cwd);
+    push_bytes(&mut buf, "\ncompiler ");
+    push_bytes(&mut buf, cache_digest_file(&mut c, host::exe_path()));
+    buf.push(10);
+    for i in 1..command.len() {
+        a := item(command, i);
+        if eq(a, asm) {
+            continue;
+        }
+        cache_decimal(&mut buf, a.len());
+        buf.push(58);
+        push_bytes(&mut buf, a);
+        buf.push(10);
+    }
+    return store_hash(buf);
+}
+fn cache_check_fast_hit(
+    c: &mut Cache,
+    key: &[u8],
+    show_progress: bool,
+    started_ms: u64,
+    verbose: bool
+) -> u64 {
+    path := cache_record_path(c.root, "prog-check", key);
+    if host::exists(path) == 0 {
+        return 0;
+    }
+    body := read_if_present(path);
+    if !starts(body, "// grail-cache-prog-check 1\n") {
+        cache_quarantine_record(path);
+        return 0;
+    }
+    mut parts := u8[];
+    mut i: u64 = 0;
+    while i < body.len() {
+        mut end := i;
+        while (end < body.len()) && (body[end] != 10) {
+            end += 1;
+        }
+        row := body[i..end];
+        i = end + 1;
+        if (row.len() == 0) || starts(row, "//") {
+            continue;
+        }
+        if starts(row, "parts ") {
+            parts = tail_from(row, 6);
+            continue;
+        }
+        mut tab: u64 = 0;
+        while (tab < row.len()) && (row[tab] != 9) {
+            tab += 1;
+        }
+        if (row.len() < 4) || (tab >= row.len()) {
+            return 0;
+        }
+        item_path := row[tab + 1..row.len()];
+        if row[0] == 68 {
+            // D <stamp>|<dir_sig>\t<dir>
+            mut bar: u64 = 2;
+            while (bar < tab) && (row[bar] != 124) {
+                bar += 1;
+            }
+            if bar >= tab {
+                return 0;
+            }
+            now := dir_stamp(item_path);
+            if !eq(row[2..bar], now) {
+                if !eq(row[bar + 1..tab], resolved_dir_sig(item_path)) {
+                    return 0;
+                }
+            }
+        } else if row[0] == 70 {
+            // F <stamp>|<uses_sig>|<tok_digest>\t<path>
+            mut b1: u64 = 2;
+            while (b1 < tab) && (row[b1] != 124) {
+                b1 += 1;
+            }
+            mut b2: u64 = b1 + 1;
+            while (b2 < tab) && (row[b2] != 124) {
+                b2 += 1;
+            }
+            if (b1 >= tab) || (b2 >= tab) {
+                return 0;
+            }
+            now := file_stamp(item_path);
+            if now.len() == 0 {
+                return 0;
+            }
+            if !eq(row[2..b1], now) {
+                // Fast comment-only check: if the canonical token digest is identical,
+                // neither the code nor module/use/embed directives can have changed.
+                text := host::read_file(item_path);
+                tok := store_hash(lexer::canonical_tokens(text));
+                if !eq(tok, row[b2 + 1..tab]) {
+                    return 0;
+                }
+            }
+        } else if row[0] == 65 {
+            // A <stamp>|<digest>\t<path>
+            mut bar: u64 = 2;
+            while (bar < tab) && (row[bar] != 124) {
+                bar += 1;
+            }
+            if bar >= tab {
+                return 0;
+            }
+            now := file_stamp(item_path);
+            if now.len() == 0 {
+                return 0;
+            }
+            if !eq(row[2..bar], now) {
+                if !eq(cache_digest_file(&mut c, item_path), row[bar + 1..tab]) {
+                    return 0;
+                }
+            }
+        } else {
+            return 0;
+        }
+    }
+    if parts.len() == 0 {
+        return 0;
+    }
+    cache_touch(c.root, "prog-check", key);
+    if show_progress {
+        mut ms: u64 = 0;
+        now := host::now_ms();
+        if started_ms < now {
+            ms = now - started_ms;
+        }
+        mut prog := progress_init(true, verbose);
+        progress_check_finished(&mut prog, ms, number_of(parts), 0, true);
+    }
+    if (c.quiet == 0) && show_cache_log(verbose) {
+        host::print("grail: cache: ");
+        host::print(parts);
+        say(" hit, 0 miss; checked");
+    }
+    return 1;
+}
+fn cache_check_fast_put(
+    c: &mut Cache,
+    key: &[u8],
+    command: &u8[][],
+    groups: &ModuleGroup[],
+    assets: &Assets
+) {
+    if (key.len() == 0) || (c.root.len() == 0) || assets.untracked {
+        return;
+    }
+    mut settled := u8[][];
+    for g in groups.len() {
+        for f in groups[g].files.len() {
+            settled.push(groups[g].files[f].copy());
+        }
+    }
+    dirs := resolved_dirs(&mut c, command, &settled);
+    mut body := u8[];
+    push_bytes(&mut body, "// grail-cache-prog-check 1\nparts ");
+    cache_decimal(&mut body, groups.len());
+    body.push(10);
+    for i in dirs.len() {
+        push_bytes(&mut body, "D ");
+        push_bytes(&mut body, dir_stamp(dirs[i]));
+        body.push(124);
+        push_bytes(&mut body, resolved_dir_sig(dirs[i]));
+        body.push(9);
+        push_bytes(&mut body, dirs[i]);
+        body.push(10);
+    }
+    for i in settled.len() {
+        p := item(&settled, i);
+        finfo := cache_file_info(&mut c, p, true);
+        if finfo.tok_digest.len() != 64 {
+            return;
+        }
+        mut stamp := copy("-");
+        sidx := cache_seen_find(&c, p);
+        if (sidx != 0) && (c.seen_filed[sidx - 1] != 0) {
+            stamp = c.seen_stamps[sidx - 1].copy();
+        }
+        push_bytes(&mut body, "F ");
+        push_bytes(&mut body, stamp);
+        body.push(124);
+        push_bytes(&mut body, info_uses_sig(&finfo));
+        body.push(124);
+        push_bytes(&mut body, finfo.tok_digest);
+        body.push(9);
+        push_bytes(&mut body, p);
+        body.push(10);
+    }
+    for i in assets.paths.len() {
+        p := item(&assets.paths, i);
+        mut stamp := copy("-");
+        sidx := cache_seen_find(&c, p);
+        if (sidx != 0) && (c.seen_filed[sidx - 1] != 0) {
+            stamp = c.seen_stamps[sidx - 1].copy();
+        }
+        push_bytes(&mut body, "A ");
+        push_bytes(&mut body, stamp);
+        body.push(124);
+        push_bytes(&mut body, assets.digests[i]);
+        body.push(9);
+        push_bytes(&mut body, p);
+        body.push(10);
+    }
+    cache_record_put(&mut c, "prog-check", key, body);
     return;
 }
 // The whole-program key is over every input the build reads, so a hit means nothing has to run: the

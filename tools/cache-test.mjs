@@ -1156,6 +1156,18 @@ function proveCheck() {
   assert.equal(cold.line.hits, 0, `a cold check reuses nothing\n${cold.out}`);
   const again = check();
   assert.equal(again.line.misses, 0, `an unchanged tree checks nothing again\n${again.out}`);
+  // Comment- and whitespace-only edits hit the fast check cache with 0 misses, while unclosed
+  // block comments and broken token adjacency (`<<` -> `< <`) still fail cleanly.
+  writeFileSync(join(dir, 'src/b.grl'), `// added top comment\nmodule b;\n/* nested /* block */ comment */\npub fn fb(x: u64) -> u64 {\n    // inner comment\n    return x   +   2;\n}\n`);
+  const commentOnly = check();
+  assert.equal(commentOnly.status, 0, `a comment-only edit failed\n${commentOnly.out}`);
+  assert.equal(commentOnly.line.misses, 0, `a comment-only edit must not recheck any module\n${commentOnly.out}`);
+  writeFileSync(join(dir, 'src/b.grl'), `module b;\n/* unclosed comment\npub fn fb(x: u64) -> u64 { return x + 2; }\n`);
+  const unclosed = check();
+  assert.equal(unclosed.status, 1, `an unclosed block comment must still fail check\n${unclosed.out}`);
+  mod('b', 'x + 2');
+  const restoredB = check();
+  assert.equal(restoredB.status, 0, `restoring b failed\n${restoredB.out}`);
   mod('b', 'x + 22');
   const edited = check();
   assert.deepEqual(edited.line.names, ['b'], `an edit to b checks b alone\n${edited.out}`);

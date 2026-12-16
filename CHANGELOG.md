@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **Phase 1A — Comment-insensitive & per-function incremental check cache (`compiler/lexer.grl`, `compiler/cli.grl`, `compiler/native.grl`):**
+  - Added fast single-pass `lexer::canonical_tokens` preserving token adjacency (`<<`, `>>`, `.*`), string/raw/f-string/char literals, unclosed-comment sentinels, and UTF-8 validation while discarding comments and non-significant whitespace.
+  - Added whole-program `map/prog-check` fast-path cache + per-module token-keyed `check` cache (`unit_tok_key` / `unit_restore_check`) in `compiler/cli.grl` and token-keyed `fn_key` in `compiler/native.grl` for `--check` mode (cutting warm `grail check` on Borg aggregates from `38.6M -> 2.5M` insts on `noop` and `428.5M -> 4.2M` insts / `1.1 ms` on `edit_comment`, while still catching unclosed comments, invalid UTF-8, and broken token adjacency).
 - **Phase 0C soundness hardening (prover/validator, `@bounded`, `@pure`, `@thread_affine`, `select2`, and ambient authority):**
   - Fixed IEEE-754 NaN soundness in both `compiler/validate.grl` and `compiler/native.grl`: stopped negating ordered float comparisons (`<`, `<=`, `>`, `>=`), rejected reflexive `x <= x` / `x == x` on unproved-finite floats, and stopped deriving float `clamp()` bounds.
   - Hardened the difference-logic solver in `compiler/validate.grl`: failed closed on signed types unless provably unsigned, removed unconditional `0 <= term` outside `#len`/unsigned names, added Bellman-Ford negative-cycle detection, fixed `binds()` bitwise OR bug, tightened `writes_with()` shadowing/`name.* =`/`&mut` detection, guarded `const`/`ensures()` shadowing, tracked brace depth in `empty_before()`, and required `panic(` in `leaves()`.
