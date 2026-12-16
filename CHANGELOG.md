@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Copy semantics & `@copy`:** Plain `T?` (`u64?`, `Point?`), shared-borrow optionals (`(&T)?`),
+  tuples (`(&T, u64)`), and read-only view structs (`Span<a>`) are now `Copy` (duplicating shared
+  loans across copies, `if let`, `let ... else`, `while let`, `match` including guards, `?`, and
+  `??` without moving the source). Stateful `iter::SliceIter` is marked `@move`. Added explicit
+  `@copy` for structs, enums, and `distinct` types (validated in pass 3, persisted in `.iface`),
+  closed the >32-byte fixed-array implicit Copy loophole in structs, and added warning `W0002` for
+  implicit copies of plain types larger than 64 bytes without `@copy`.
+
 ## [0.8.0] (2026-12-15)
 
 This minor release changes optional type syntax and removes three library aliases. See the

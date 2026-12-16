@@ -26786,5 +26786,72 @@
     "targets": [
       "x86_64"
     ]
+  },
+  {
+    "name": "copy-option-plain-and-shared-ref",
+    "source": "struct R { v: u64 }\nfn use_opt(o: u64?) -> u64 { if let Some(v) = o { return v; } 0 }\nfn use_ref(r: (&R)?) -> u64 { if let Some(x) = r { return x.v; } 0 }\nfn main() {\n    x: u64? = Some(42);\n    a := use_opt(x);\n    b := x ?? 0;\n    c := x.unwrap_or(1);\n    rec := R { v: 7 };\n    r: (&R)? = Some(&rec);\n    mut d: u64 = 0;\n    if let Some(p) = r { d = p.v; }\n    e := match r {\n        Some(p) if p.v > 5 => p.v * 2,\n        Some(p) => p.v,\n        None => 99,\n    };\n    f := use_ref(r);\n    n: (&R)? = None;\n    g := use_ref(n) + use_ref(n);\n    println(\"{} {} {} {} {} {} {}\", a, b, c, d, e, f, g);\n}\n",
+    "stdout": "42 42 42 7 14 7 0\n",
+    "note": "Track 1: Option<Copy> and Option<&T> are Copy across bindings, calls, if let, guarded match, ??, and Option methods."
+  },
+  {
+    "name": "copy-shared-borrow-aggregates-and-mut-arm",
+    "source": "struct R { v: u64 }\nstruct Span<a> { s: &a [u8], tag: u64 }\nfn len_of<a>(sp: Span<a>) -> u64 { sp.s.len() + sp.tag }\nfn take_pair(p: (&R, u64)) -> u64 { p.0.v + p.1 }\nfn main() {\n    buf := u8[1, 2, 3];\n    sp := Span { s: &buf, tag: 10 };\n    a := len_of(sp);\n    b := len_of(sp);\n    { s, tag } := sp;\n    r1 := R { v: 11 };\n    r2 := R { v: 22 };\n    p := (&r1, 5);\n    c := take_pair(p) + take_pair(p);\n    mut o: (&R)? = Some(&r1);\n    mut out := 0;\n    if let Some(q) = o {\n        o = Some(&r2);\n        if let Some(w) = o {\n            out = q.v * 100 + w.v;\n        }\n    }\n    println(\"{} {} {} {} {} {}\", a, b, s.len(), tag, c, out);\n}\n",
+    "stdout": "13 13 3 10 32 1122\n",
+    "note": "Track 1: shared-borrow structs and tuples copy without moving; mutating a Copy scrutinee inside an arm does not alias the extracted binding."
+  },
+  {
+    "name": "copy-attr-large-and-generic-ref",
+    "source": "@copy struct Mat4 { m: [16]f32 }\n@copy struct RefWrap<a, T> { r: &a T }\nfn sum0(a: Mat4) -> f32 { a.m[0] }\nfn get<a, T>(w: RefWrap<a, T>) -> &a T { w.r }\nfn main() {\n    m := Mat4 { m: [2.0; 16] };\n    x := sum0(m);\n    y := sum0(m);\n    n := 99u64;\n    w := RefWrap { r: &n };\n    a := get(w);\n    b := get(w);\n    println(\"{} {} {} {}\", x, y, a.*, b.*);\n}\n",
+    "stdout": "2 2 99 99\n",
+    "note": "Track 1: @copy opts large fixed-array structs and generic shared-ref wrappers into verified Copy."
+  },
+  {
+    "name": "copy-shared-borrow-conflict-survives-copy",
+    "source": "struct R { v: u64 }\nfn main() {\n    mut rec := R { v: 7 };\n    r: (&R)? = Some(&rec);\n    r2 := r;\n    rec.v = 9;\n    if let Some(p) = r2 { println(p.v); }\n}\n",
+    "note": "Track 1 soundness: copying (&R)? duplicates the shared loan onto the copy, so mutating the referent while the copy is live is still E0008.",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "copy-shared-borrow-escape-rejected",
+    "source": "struct R { v: u64 }\nfn bad<a>(d: &a R) -> (&a R)? {\n    rec := R { v: 7 };\n    r: (&R)? = Some(&rec);\n    r2 := r;\n    return r2;\n}\nfn main() { x := R { v: 1 }; _ := bad(&x); }\n",
+    "note": "Track 1 soundness: a copied (&R)? still carries its local borrow and cannot escape the frame.",
+    "reject": true,
+    "diagnostic": "escapes"
+  },
+  {
+    "name": "copy-opt-mut-ref-still-moves",
+    "source": "struct R { v: u64 }\nfn take(r: (&mut R)?) -> u64 { if let Some(x) = r { return x.v; } 0 }\nfn main() {\n    mut rec := R { v: 7 };\n    r: (&mut R)? = Some(&mut rec);\n    _ := take(r);\n    _ := take(r);\n}\n",
+    "note": "Track 1 soundness: (&mut R)? holds an exclusive borrow and stays move-only.",
+    "reject": true,
+    "diagnostic": "E0006"
+  },
+  {
+    "name": "copy-big-array-struct-moves-without-attr",
+    "source": "struct Big { a: [64]u64 }\nfn take(b: Big) -> u64 { b.a[0] }\nfn main() {\n    b := Big { a: [1; 64] };\n    _ := take(b);\n    _ := take(b);\n}\n",
+    "note": "Track 1: a struct containing a >32-byte fixed array moves unless explicitly marked @copy.",
+    "reject": true,
+    "diagnostic": "E0006"
+  },
+  {
+    "name": "copy-attr-rejects-non-copy-field",
+    "source": "@copy struct Bad { s: string }\nfn main() {}\n",
+    "note": "Track 1: @copy validates all fields in pass 3 and rejects owned non-Copy fields.",
+    "reject": true,
+    "diagnostic": "which is not Copy"
+  },
+  {
+    "name": "copy-attr-rejects-drop",
+    "source": "@copy struct Bad { x: u64 }\nimpl Drop for Bad { fn drop(&mut self) {} }\nfn main() {}\n",
+    "note": "Track 1: @copy rejects types that implement Drop.",
+    "reject": true,
+    "diagnostic": "cannot implement Drop"
+  },
+  {
+    "name": "copy-attr-rejects-unconstrained-generic",
+    "source": "@copy struct Bad<T> { x: T }\nfn main() {}\n",
+    "note": "Track 1: @copy rejects unconstrained generic fields because T may be affine/owned.",
+    "reject": true,
+    "diagnostic": "which is not Copy"
   }
 ]

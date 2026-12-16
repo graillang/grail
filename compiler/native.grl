@@ -101,6 +101,8 @@ struct Decl {
     // 1 for `@move struct` / `@move enum`: never implicitly Copy, however plain its fields are
     // (grail-0.4.0-spec.md, 1.5). 2 for `struct T: linear`: moved, and never dropped implicitly.
     is_move: u64,
+    // 1 for `@copy struct` / `@copy enum` / `@copy distinct`: explicit verified Copy contract.
+    is_copy: u64,
     // `enum Mode: u8 { ... }`: the integer type a C-compatible typed enum is held as (a scalar
     // holding its discriminant), or NO_TYPE for every other declaration (grail-0.4.0-spec.md, 3).
     repr: u64,
@@ -1664,6 +1666,7 @@ struct C {
     // `@c` / `@move` before the next declaration (grail-0.4.0-spec.md, 1.5): 1 each while pending.
     layout_c_pending: u64,
     move_pending: u64,
+    copy_pending: u64,
     // `@thread_affine` before a struct or enum: its values are bound to the thread that made them.
     affine_pending: u64,
     // `@non_exhaustive` before a public enum: clients outside its package need a `_` arm.
@@ -6828,6 +6831,9 @@ fn invoke(c: &mut C, name: &[u8], args: u64[]) -> u64 {
 // Whether `ty` is a plain copyable value (scalars, C words, SIMD, copy arrays, and implicitly Copy
 // structs/enums without borrows or Drop).
 fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
+    return type_is_copy_inner(&mut c, ty, depth, 0);
+}
+fn type_is_copy_inner(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> bool {
     if depth > 16 {
         return false;
     }
@@ -6838,17 +6844,26 @@ fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     k := ty_kind(&mut c, t);
     // A `distinct` type copies as its underlying type does, unless it was declared `@move`.
     if k == 39 {
-        if c.decls[distinct_decl(&c, t)].is_move != 0 {
+        dd := distinct_decl(&c, t);
+        if c.decls[dd].is_move != 0 {
             return false;
         }
-        return type_is_copy(&mut c, ty_arg(&mut c, t), depth + 1);
+        mut ec := explicit_copy;
+        if c.decls[dd].is_copy != 0 {
+            ec = 1;
+        }
+        return type_is_copy_inner(&mut c, ty_arg(&mut c, t), depth + 1, ec);
     }
     if (k == 1) || (k == 2) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
         || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 34) || (k == 36) {
         return true;
     }
     if k == 32 {
-        return type_is_copy(&mut c, ty_arg(&mut c, t), depth + 1);
+        // Arrays larger than 32 bytes move unless an enclosing `@copy` explicitly opted in.
+        if (explicit_copy == 0) && (32 < array_bytes(&mut c, t)) {
+            return false;
+        }
+        return type_is_copy_inner(&mut c, ty_arg(&mut c, t), depth + 1, explicit_copy);
     }
     if k == 8 {
         d := ty_arg(&mut c, t);
@@ -6871,6 +6886,10 @@ fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
         if !(framed(&mut c, t) && plain(&mut c, t)) {
             return false;
         }
+        mut ec := explicit_copy;
+        if c.decls[d].is_copy != 0 {
+            ec = 1;
+        }
         is_enum := c.decls[d].is_enum;
         count := c.decls[d].count;
         for i in count {
@@ -6878,7 +6897,7 @@ fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
             if (is_enum != 0) && (ft == 1) {
                 continue;
             }
-            if !type_is_copy(&mut c, ft, depth + 1) {
+            if !type_is_copy_inner(&mut c, ft, depth + 1, ec) {
                 return false;
             }
         }
@@ -6886,14 +6905,132 @@ fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     }
     return false;
 }
-// Whether declaration `d` may be Copy at all: a tuple, a `@c struct`, and - the
+// Whether `ty` is copyable when shared borrows (`&T`, `&[T]`, `&str`) are permitted as Copy fields
+// (sibling shared loans are duplicated on copy via `copy_shared_bonds`). Exclusive `&mut` borrows,
+// owned heap values, `Drop`, `@move`, `linear`, errors, closures and `dyn` are never Copy.
+fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if ty == 0 {
+        return true;
+    }
+    t := base_type(&mut c, ty);
+    k := ty_kind(&mut c, t);
+    if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, t) == 0) {
+        if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, t)) == 35) {
+            return false;
+        }
+        return true;
+    }
+    if type_is_copy_inner(&mut c, t, depth, explicit_copy) {
+        return true;
+    }
+    if k == 39 {
+        dd := distinct_decl(&c, t);
+        if c.decls[dd].is_move != 0 {
+            return false;
+        }
+        mut ec := explicit_copy;
+        if c.decls[dd].is_copy != 0 {
+            ec = 1;
+        }
+        return type_is_borrow_copy(&mut c, ty_arg(&mut c, t), depth + 1, ec);
+    }
+    if k == 32 {
+        if (explicit_copy == 0) && (32 < array_bytes(&mut c, t)) {
+            return false;
+        }
+        return type_is_borrow_copy(&mut c, ty_arg(&mut c, t), depth + 1, explicit_copy);
+    }
+    if k == 8 {
+        d := ty_arg(&mut c, t);
+        if (c.decls[d].drop != 0) || (c.decls[d].is_move != 0) || (c.decls[d].is_error != 0)
+            || (c.decls[d].opaque != 0) || (c.decls[d].c_layout != 0) || (c.decls[d].repr != NO_TYPE) {
+            return false;
+        }
+        is_builtin_agg := same(c.decls[d].module, ".tuple") || same(c.decls[d].module, ".option");
+        if !is_builtin_agg {
+            if c.impls_known == 0 {
+                return false;
+            }
+            m := &c.decls[d].module;
+            if (m.len() == 0) || (m[0] == 46) {
+                return false;
+            }
+        }
+        if !concrete_type(&mut c, t) || !framed(&mut c, t) || may_hide_borrow(&mut c, t) {
+            return false;
+        }
+        // A struct declaring lifetime params with no borrowed field (a phantom scope marker) stays
+        // move-only unless explicitly marked `@copy`.
+        if (c.decls[d].regions != 0) && (c.decls[d].is_copy == 0) && !contains_borrow(&mut c, t, 0) {
+            return false;
+        }
+        mut ec := explicit_copy;
+        if c.decls[d].is_copy != 0 {
+            ec = 1;
+        }
+        is_enum := c.decls[d].is_enum;
+        count := c.decls[d].count;
+        for i in count {
+            ft := field_type(&mut c, t, i);
+            if (is_enum != 0) && (ft == 1) {
+                continue;
+            }
+            if !type_is_borrow_copy(&mut c, ft, depth + 1, ec) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+// Whether `ty` is a nominal struct/enum/tuple/option that holds at least one shared borrow and is
+// Copy by duplicating its shared loans (for example `(&T)?`, `(&T, u64)`, `Span<a>`).
+fn is_borrow_copy_record(c: &mut C, ty: u64) -> bool {
+    if (c.raw != 0) || (ty == 0) || !is_type_id(ty) {
+        return false;
+    }
+    t := base_type(&mut c, ty);
+    if ty_kind(&mut c, t) != 8 {
+        return false;
+    }
+    if !contains_borrow(&mut c, t, 0) {
+        return false;
+    }
+    return type_is_borrow_copy(&mut c, t, 0, 0);
+}
+// Plain POD struct/enum with no heap storage (e.g. containing a >32-byte fixed array): needs no
+// drop (so `T[x; N]` repeat is valid), while `affine_nodrop` still makes it move-only unless `@copy`.
+fn is_plain_nodrop_record(c: &mut C, ty: u64) -> bool {
+    if (c.raw != 0) || (ty == 0) || !is_type_id(ty) {
+        return false;
+    }
+    t := base_type(&mut c, ty);
+    if ty_kind(&mut c, t) != 8 {
+        return false;
+    }
+    d := ty_arg(&mut c, t);
+    if (c.decls[d].drop != 0) || (c.decls[d].c_layout != 0) || !copy_eligible_decl(&mut c, d) {
+        return false;
+    }
+    if !concrete_type(&mut c, t) || contains_borrow(&mut c, t, 0) {
+        return false;
+    }
+    if !(framed(&mut c, t) && plain(&mut c, t)) {
+        return false;
+    }
+    return type_is_copy_inner(&mut c, t, 0, 1);
+}
+// Whether declaration `d` may be Copy at all: a tuple, an Option, a `@c struct`, and - the
 // implicit POD rule (grail-0.4.0-spec.md, 1.5) - any program struct or enum that is not `@move`, not
 // an `error` and has no `impl Drop`. type_is_copy then asks that every field is Copy.
 fn copy_eligible_decl(c: &mut C, d: u64) -> bool {
     if c.decls[d].drop != 0 {
         return false;
     }
-    if (c.decls[d].c_layout != 0) || same(c.decls[d].module, ".tuple") {
+    if (c.decls[d].c_layout != 0) || same(c.decls[d].module, ".tuple") || same(c.decls[d].module, ".option") {
         return true;
     }
     // A struct with lifetime parameters stands for a borrow whether or not a field shows one (a
@@ -6971,7 +7108,7 @@ fn needs_drop(c: &mut C, ty: u64) -> bool {
         if c.decls[type_decl(&c, ty)].drop != 0 {
             return true;
         }
-        if is_copy_record(&mut c, ty) {
+        if is_copy_record(&mut c, ty) || is_borrow_copy_record(&mut c, ty) || is_plain_nodrop_record(&mut c, ty) {
             return false;
         }
     }
@@ -10217,6 +10354,7 @@ fn type_key_mode(c: &mut C, out: &mut u8[], ty: u64, closure_sym: u64) {
             iface_wv(&mut out, d.success);
             iface_wv(&mut out, d.c_layout);
             iface_wv(&mut out, d.is_move);
+            iface_wv(&mut out, d.is_copy);
             iface_wv(&mut out, d.drop);
         }
     } else if (k == 15) || (k == 33) {
@@ -10254,6 +10392,10 @@ fn drop_impl_registered(c: &mut C, ty: u64) {
         if c.decls[d].is_move == 2 {
             diag_help(&mut c, "consume the value with a function that takes it apart, such as a `close(self)`");
             fail(&mut c, "a linear type cannot implement Drop: it is never dropped implicitly");
+        }
+        if c.decls[d].is_copy != 0 {
+            diag_help(&mut c, "remove `@copy` or remove `impl Drop`");
+            fail(&mut c, "a `@copy` type cannot implement Drop");
         }
         params := c.decls[d].types;
         args := type_args(&mut c, ty);
@@ -10867,6 +11009,63 @@ fn refuse_unmarked_retention(c: &mut C, slot: u64) {
     }
     return;
 }
+// Duplicates every live shared bond held under `src` onto `dst`, leaving `src`'s bonds intact so
+// `close_loans` keeps each underlying shared loan alive until all copies have ended.
+fn copy_shared_bonds(c: &mut C, src: u64, dst: u64) {
+    transfer_bonds(&mut c, src, dst);
+    return;
+}
+// Whether a scrutinee of enum/record type `xty` in slot `xt` is a live local/field of a Copy or
+// shared-borrow-Copy type and should be copied/observed rather than moved out.
+fn keep_copy_enum(c: &mut C, xt: u64, xty: u64) -> bool {
+    if c.raw != 0 {
+        return false;
+    }
+    if !(is_copy_record(&mut c, xty) || is_borrow_copy_record(&mut c, xty)) {
+        return false;
+    }
+    sres := resource(&mut c, xt);
+    return is_local_slot(&mut c, xt) || ((sres != 0) && (c.resources[sres - 1].base != 0));
+}
+// Loads an enum payload; when the scrutinee stays live (`keep`), copies inline framed payloads so
+// later mutation of the scrutinee cannot alias the extracted binding's frame slots.
+fn payload_load_keep(c: &mut C, xt: u64, ety: u64, pty: u64, keep: bool) -> u64 {
+    p := payload_load(&mut c, xt, ety, pty);
+    if keep && inline_payload(&mut c, ety, pty) {
+        return frame_copy(&mut c, p, pty);
+    }
+    return p;
+}
+// Emits W0002 when a plain struct or enum larger than 64 bytes is copied implicitly without `@copy`.
+fn warn_large_implicit_copy(c: &mut C, ty: u64) {
+    if (c.raw != 0) || (c.validating != 0) || (ty == 0) || !is_type_id(ty) {
+        return;
+    }
+    t := base_type(&mut c, ty);
+    if ty_kind(&mut c, t) != 8 {
+        return;
+    }
+    d := ty_arg(&mut c, t);
+    if (c.decls[d].is_copy != 0) || (c.decls[d].is_move != 0) || (c.decls[d].c_layout != 0) {
+        return;
+    }
+    m := &c.decls[d].module;
+    if (m.len() == 0) || (m[0] == 46) {
+        return;
+    }
+    sz := value_bytes(&mut c, t);
+    if sz <= 64 {
+        return;
+    }
+    mut msg := copy_bytes("implicit copy of large type `");
+    push_bytes(&mut msg, source_type_name(&mut c, t));
+    push_bytes(&mut msg, "` (");
+    decimal(&mut msg, sz);
+    push_bytes(&mut msg, " bytes)");
+    pos := if c.pos > 0 { c.pos - 1 } else { 0 };
+    warn_at(&mut c, pos, "W0002", msg, "mark the type `@copy` to opt in explicitly, `@move` to require `.copy()`, or pass by `&`");
+    return;
+}
 fn move_value(c: &mut C, v: Val) -> Val {
     materialise(&mut c, v.t, v.ty);
     refuse_unmarked_retention(&mut c, v.t);
@@ -10896,6 +11095,33 @@ fn move_value(c: &mut C, v: Val) -> Val {
                     }
                 }
                 return val(cslot, v.ty);
+            }
+        }
+        // Shared-borrow Copy aggregates (`(&T)?`, `(&T, u64)`, `Span<a>`, etc.) copy their frame
+        // words and duplicate their live shared loans onto the copy without moving the source.
+        if is_borrow_copy_record(&mut c, v.ty) {
+            sres := resource(&mut c, v.t);
+            non_temp := is_local_slot(&mut c, v.t) || ((sres != 0) && (c.resources[sres - 1].base != 0));
+            sold := place_of(&mut c, v.t);
+            if non_temp && (sold != 0) {
+                observe(&mut c, v.t);
+                warn_large_implicit_copy(&mut c, v.ty);
+                cslot := frame_copy(&mut c, v.t, v.ty);
+                own(&mut c, cslot, v.ty);
+                dst := place_of(&mut c, cslot);
+                copy_shared_bonds(&mut c, sold, dst);
+                return val(cslot, v.ty);
+            }
+        }
+        // Plain Copy struct/enum (no borrows): verify readability and warn on large implicit copies.
+        if is_copy_record(&mut c, v.ty) {
+            sres := resource(&mut c, v.t);
+            non_temp := is_local_slot(&mut c, v.t) || ((sres != 0) && (c.resources[sres - 1].base != 0));
+            if non_temp {
+                if place_of(&mut c, v.t) != 0 {
+                    observe(&mut c, v.t);
+                }
+                warn_large_implicit_copy(&mut c, v.ty);
             }
         }
     }
@@ -21155,6 +21381,7 @@ fn tuple_decl(c: &mut C, count: u64) -> u64 {
                 count: count,
                 drop: 0,
                 is_move: 0,
+                is_copy: 0,
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
@@ -22258,6 +22485,7 @@ fn make_option_type(c: &mut C, inner: u64) -> u64 {
             count: 2,
             drop: 0,
             is_move: 0,
+            is_copy: 0,
             repr: NO_TYPE,
             discs: u64[],
             dense: 0,
@@ -22344,6 +22572,7 @@ fn make_inferred_result(c: &mut C, ok_ty: u64) -> u64 {
             count: 2,
             drop: 0,
             is_move: 0,
+            is_copy: 0,
             repr: NO_TYPE,
             discs: u64[],
             dense: 0,
@@ -22867,6 +23096,7 @@ fn make_union(c: &mut C, args: u64[], success: u64, module: u8[], prefix: &[u8])
                     count: args.len(),
                     drop: 0,
                     is_move: 0,
+                    is_copy: 0,
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
@@ -24006,6 +24236,10 @@ fn distinct_declaration(c: &mut C, pass: u64) {
     declared := position_text(&mut c, at_name);
     module := module_copy(&mut c);
     is_move := c.move_pending.replace(0);
+    is_copy := c.copy_pending.replace(0);
+    if (is_copy != 0) && (is_move != 0) {
+        fail(&mut c, "`@copy` and `@move` cannot both appear on one declaration");
+    }
     dep := c.dep_pending.replace(0);
     dep_note := c.dep_pending_note.replace(u8[]);
     if dep != 0 {
@@ -24051,6 +24285,7 @@ fn distinct_declaration(c: &mut C, pass: u64) {
                     count: count,
                     drop: 0,
                     is_move: is_move,
+                    is_copy: is_copy,
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
@@ -24066,6 +24301,9 @@ fn distinct_declaration(c: &mut C, pass: u64) {
     }
     found := find_decl_internal(&mut c, module, name);
     if (pass == 3) || (found == 0) {
+        if (pass == 3) && (found != 0) && (c.decls[found - 1].is_copy != 0) {
+            copy_attr_check(&mut c, found - 1);
+        }
         skip_alias_type(&mut c);
         return;
     }
@@ -24244,6 +24482,7 @@ fn handle_declaration(c: &mut C, pass: u64) {
                 count: 0,
                 drop: 0,
                 is_move: 0,
+                is_copy: 0,
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
@@ -24414,8 +24653,15 @@ fn decl(c: &mut C, pass: u64) {
     // generated implementation repeats are the ones it just read.
     derive_bits := c.derive_pending.replace(0);
     mut is_move := c.move_pending.replace(0);
+    is_copy := c.copy_pending.replace(0);
     if (is_move != 0) && (is_error != 0) {
         fail(&mut c, "`@move` applies to a struct or an enum");
+    }
+    if (is_copy != 0) && (is_error != 0) {
+        fail(&mut c, "`@copy` applies to a struct, an enum or a distinct type");
+    }
+    if (is_copy != 0) && (is_move != 0) {
+        fail(&mut c, "`@copy` and `@move` cannot both appear on one declaration");
     }
     // An extensible enum is `is_enum` 2: closed in its own package, open to every other.
     open := c.open_pending.replace(0);
@@ -24433,6 +24679,9 @@ fn decl(c: &mut C, pass: u64) {
     }
     // A linear type moves (is_move 2): never copied, and never dropped implicitly.
     if linear != 0 {
+        if is_copy != 0 {
+            fail(&mut c, "a linear type cannot be `@copy`");
+        }
         is_move = 2;
     }
     if derive_bits != 0 {
@@ -24442,13 +24691,22 @@ fn decl(c: &mut C, pass: u64) {
         c.dr_constraints = copy_constraints(&c.type_interfaces);
     }
     if pass != 2 {
-        if (pass == 3) && (derive_bits != 0) {
-            // Every implementation in the build is known by the last pass, which is where a derive
-            // is checked: a field whose type cannot do what the derive needs names itself.
-            here := module_copy(&mut c);
-            found := find_decl(&mut c, here, name);
-            if found != 0 {
-                dr_check(&mut c, found - 1, derive_bits);
+        if pass == 3 {
+            if derive_bits != 0 {
+                // Every implementation in the build is known by the last pass, which is where a derive
+                // is checked: a field whose type cannot do what the derive needs names itself.
+                here := module_copy(&mut c);
+                found := find_decl(&mut c, here, name);
+                if found != 0 {
+                    dr_check(&mut c, found - 1, derive_bits);
+                }
+            }
+            if is_copy != 0 {
+                here2 := module_copy(&mut c);
+                found2 := find_decl(&mut c, here2, name);
+                if found2 != 0 {
+                    copy_attr_check(&mut c, found2 - 1);
+                }
             }
         }
         if pass == 1 {
@@ -24486,6 +24744,7 @@ fn decl(c: &mut C, pass: u64) {
                         count: 0,
                         drop: 0,
                         is_move: is_move,
+                        is_copy: is_copy,
                         repr: repr,
                         discs: u64[],
                         dense: 0,
@@ -24666,6 +24925,7 @@ fn decl(c: &mut C, pass: u64) {
             count: count,
             drop: 0,
             is_move: is_move,
+            is_copy: is_copy,
             repr: repr,
             discs: discs,
             dense: dense,
@@ -26236,6 +26496,7 @@ fn ffi_record(c: &mut C, pass: u64) {
                         count: 0,
                         drop: 0,
                         is_move: 0,
+                        is_copy: 0,
                         repr: NO_TYPE,
                         discs: u64[],
                         dense: 0,
@@ -26312,6 +26573,7 @@ fn ffi_record(c: &mut C, pass: u64) {
             count: count,
             drop: 0,
             is_move: 0,
+            is_copy: 0,
             repr: NO_TYPE,
             discs: u64[],
             dense: 0,
@@ -27327,6 +27589,7 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
                         count: 2 + nc,
                         drop: 0,
                         is_move: 0,
+                        is_copy: 0,
                         repr: NO_TYPE,
                         discs: u64[],
                         dense: 0,
@@ -28415,6 +28678,7 @@ fn par_clone_decls(src: &Decl[]) -> Decl[] {
                 count: d.count,
                 drop: d.drop,
                 is_move: d.is_move,
+                is_copy: d.is_copy,
                 repr: d.repr,
                 discs: copy_numbers(&d.discs),
                 dense: d.dense,
@@ -29184,6 +29448,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         derive_pending: s.derive_pending,
         layout_c_pending: s.layout_c_pending,
         move_pending: s.move_pending,
+        copy_pending: s.copy_pending,
         affine_pending: s.affine_pending,
         open_pending: s.open_pending,
         deny_warnings: s.deny_warnings,
@@ -38965,6 +39230,11 @@ fn layout_attr_form(c: &mut C) -> u64 {
             fail(&mut c, "`@move` is written once");
         }
         c.move_pending = 1;
+    } else if same(word, "copy") {
+        if c.copy_pending != 0 {
+            fail(&mut c, "`@copy` is written once");
+        }
+        c.copy_pending = 1;
     } else if same(word, "non_exhaustive") {
         if c.open_pending != 0 {
             fail(&mut c, "`@non_exhaustive` is written once");
@@ -39402,7 +39672,7 @@ fn dr_clone_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, 
             push_bytes(&mut out, fname);
             if (ty_kind(&mut c, fty) == 32) && !needs_drop(&mut c, fty) {
                 push_bytes(&mut out, ".copy()");
-            } else if !(is_copy_record(&mut c, fty) && (find_implementation(&mut c, dr_interface(&mut c, "clone", "Clone"), fty) == 0)) {
+            } else if !((is_copy_record(&mut c, fty) || is_borrow_copy_record(&mut c, fty)) && (find_implementation(&mut c, dr_interface(&mut c, "clone", "Clone"), fty) == 0)) {
                 push_bytes(&mut out, ".clone()");
             }
         }
@@ -40000,7 +40270,7 @@ fn dr_clone_ok(c: &mut C, ty: u64) -> bool {
     if (k == 32) && !needs_drop(&mut c, ty) {
         return true;
     }
-    if is_copy_record(&mut c, ty) {
+    if is_copy_record(&mut c, ty) || is_borrow_copy_record(&mut c, ty) {
         return true;
     }
     id := dr_interface(&mut c, "clone", "Clone");
@@ -40008,6 +40278,103 @@ fn dr_clone_ok(c: &mut C, ty: u64) -> bool {
         return true;
     }
     return find_implementation(&mut c, id, ty) != 0;
+}
+// Validates `@copy` on declaration `d` in pass 3 once all field types and `impl Drop`s are known.
+fn copy_field_eligible(c: &mut C, ty: u64, depth: u64) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if ty == 0 {
+        return true;
+    }
+    t := base_type(&mut c, ty);
+    k := ty_kind(&mut c, t);
+    if (k == 1) || (k == 2) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
+        || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 34) || (k == 36) {
+        return true;
+    }
+    if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, t) == 0) {
+        if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, t)) == 35) {
+            return false;
+        }
+        return true;
+    }
+    if k == 32 {
+        return copy_field_eligible(&mut c, ty_arg(&mut c, t), depth + 1);
+    }
+    if k == 39 {
+        dd := distinct_decl(&c, t);
+        if (c.decls[dd].is_move != 0) || (c.decls[dd].drop != 0) {
+            return false;
+        }
+        return copy_field_eligible(&mut c, ty_arg(&mut c, t), depth + 1);
+    }
+    if k == 8 {
+        d := ty_arg(&mut c, t);
+        if c.decls[d].repr != NO_TYPE {
+            return (c.decls[d].is_move == 0) && (c.decls[d].drop == 0);
+        }
+        if (c.decls[d].drop != 0) || (c.decls[d].is_move != 0) || (c.decls[d].is_error != 0)
+            || (c.decls[d].opaque != 0) || (c.decls[d].c_layout != 0) {
+            return false;
+        }
+        is_enum := c.decls[d].is_enum;
+        count := c.decls[d].count;
+        for i in count {
+            ft := field_type(&mut c, t, i);
+            if (is_enum != 0) && (ft == 1) {
+                continue;
+            }
+            if !copy_field_eligible(&mut c, ft, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+fn copy_attr_check(c: &mut C, d: u64) {
+    name := c.decls[d].name.copy();
+    if c.decls[d].drop != 0 {
+        mut msg := copy_bytes("`@copy` on `");
+        push_bytes(&mut msg, name);
+        push_bytes(&mut msg, "`: a `@copy` type cannot implement Drop");
+        fail(&mut c, msg);
+    }
+    if c.decls[d].repr != NO_TYPE {
+        return;
+    }
+    first := c.decls[d].first;
+    count := c.decls[d].count;
+    is_enum := c.decls[d].is_enum;
+    is_distinct := c.decls[d].is_distinct;
+    for i in count {
+        ft := c.fields[first + i].ty;
+        if (is_enum != 0) && (ft == 1) {
+            continue;
+        }
+        if !copy_field_eligible(&mut c, ft, 0) {
+            fname := c.fields[first + i].name.copy();
+            mut msg := copy_bytes("`@copy` on `");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, "`: ");
+            if is_distinct != 0 {
+                push_bytes(&mut msg, "underlying type `");
+            } else if is_enum != 0 {
+                push_bytes(&mut msg, "variant `");
+                push_bytes(&mut msg, fname);
+                push_bytes(&mut msg, "` has payload type `");
+            } else {
+                push_bytes(&mut msg, "field `");
+                push_bytes(&mut msg, fname);
+                push_bytes(&mut msg, "` has type `");
+            }
+            push_bytes(&mut msg, source_type_name(&mut c, ft));
+            push_bytes(&mut msg, "`, which is not Copy");
+            fail(&mut c, msg);
+        }
+    }
+    return;
 }
 // Formatting: the field type's own `debug::Debug` implementation.
 fn dr_debug_ok(c: &mut C, ty: u64) -> bool {
@@ -43152,6 +43519,9 @@ fn toplevel_item(c: &mut C, pass: u64) {
         if c.move_pending != 0 {
             fail(&mut c, "`@move` applies to a struct or an enum");
         }
+        if c.copy_pending != 0 {
+            fail(&mut c, "`@copy` applies to a struct, an enum or a distinct type");
+        }
         if c.affine_pending != 0 {
             fail(&mut c, "`@thread_affine` applies to a struct or an enum");
         }
@@ -43204,6 +43574,9 @@ fn declaration_item(c: &mut C, pass: u64, public: u64) {
                             c.layout_c_pending = 0;
                             if c.move_pending != 0 {
                                 fail(&mut c, "a `@c struct` is plain C data: it takes no `@move`");
+                            }
+                            if c.copy_pending != 0 {
+                                fail(&mut c, "a `@c struct` is plain C data: it takes no `@copy`");
                             }
                             if c.affine_pending != 0 {
                                 fail(&mut c, "a `@c struct` is plain C data: it takes no `@thread_affine`; wrap it in a struct that does");
@@ -44028,7 +44401,7 @@ fn frame_drops(c: &mut C, ty: u64) -> bool {
     if is_array(&mut c, ty) {
         return array_owned(&mut c, ty);
     }
-    return framed(&mut c, ty) && !plain(&mut c, ty);
+    return framed(&mut c, ty) && !plain(&mut c, ty) && needs_drop(&mut c, ty);
 }
 // A plain record field read as a value: the address of its words inside the container.
 fn inline_address(c: &mut C, base: u64, ty: u64, k: u64) -> u64 {
@@ -47297,7 +47670,9 @@ fn affine_nodrop(c: &mut C, ty: u64) -> bool {
     if (ty != 0) && (ty != NO_TYPE) && is_type_id(ty) && (ty_kind(&mut c, ty) == 39) {
         return c.decls[distinct_decl(&c, ty)].is_move != 0;
     }
-    return (ty_kind(&mut c, ty) == 7) || (array_moves(&mut c, ty) && !needs_drop(&mut c, ty));
+    return (ty_kind(&mut c, ty) == 7) || is_borrow_copy_record(&mut c, ty)
+        || (is_plain_nodrop_record(&mut c, ty) && !is_copy_record(&mut c, ty))
+        || (array_moves(&mut c, ty) && !needs_drop(&mut c, ty));
 }
 // The frame of the function just compiled: larger than a page, the output gets stack probes, so the
 // frame is touched a page at a time from the top and can never step over a stack's guard page; larger
@@ -51194,6 +51569,7 @@ fn fn_value_decl(c: &mut C) -> u64 {
                 count: 3,
                 drop: 0,
                 is_move: 0,
+                is_copy: 0,
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
@@ -56241,6 +56617,7 @@ fn task_failure_type(c: &mut C) -> u64 {
                     count: 3,
                     drop: 0,
                     is_move: 0,
+                    is_copy: 0,
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
@@ -60225,6 +60602,7 @@ fn closure_literal(c: &mut C) -> Val {
                 count: count,
                 drop: 0,
                 is_move: 0,
+                is_copy: 0,
                 repr: NO_TYPE,
                 discs: u64[],
                 dense: 0,
@@ -62921,8 +63299,13 @@ fn pattern_loop(
         k := find_field(&mut c, d, variant);
         pty := field_type(&mut c, xty, k);
         tag := rec_load(&mut c, xt, 0, 0);
+        keep_wl := (byref == 0) && keep_copy_enum(&mut c, xt, xty);
         if byref == 0 {
-            move_out(&mut c, val(xt, xty));
+            if keep_wl {
+                observe(&mut c, xt);
+            } else {
+                move_out(&mut c, val(xt, xty));
+            }
         }
         nomatch = label(&mut c);
         get(&mut c, tag, "%rax");
@@ -62944,7 +63327,7 @@ fn pattern_loop(
             }
             arm_scrutinee(&mut c, s.t, s.ty);
         } else {
-            payload := payload_load(&mut c, xt, xty, pty);
+            payload := payload_load_keep(&mut c, xt, xty, pty, keep_wl);
             own(&mut c, payload, pty);
             source := place_of(&mut c, xt);
             dest := place_of(&mut c, payload);
@@ -62952,7 +63335,9 @@ fn pattern_loop(
                 transfer_bonds(&mut c, source, dest);
             }
             stored_source(&mut c, payload, pty);
-            free_enum_shell(&mut c, xt, xty);
+            if !keep_wl {
+                free_enum_shell(&mut c, xt, xty);
+            }
             if has_binding != 0 {
                 bind(&mut c, binding.copy(), pty, payload, 0);
                 if names.len() != 0 {
@@ -68979,10 +69364,15 @@ fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
     }
     mark(&mut c, ok);
     ownership::restore(&mut c.check, &before);
-    n := payload_load(&mut c, xt, x.ty, field_type(&mut c, x.ty, k));
-    move_out(&mut c, val(xt, x.ty));
-    free_enum_shell(&mut c, xt, x.ty);
     ty := field_type(&mut c, x.ty, k);
+    keep_p := keep_copy_enum(&mut c, xt, x.ty);
+    n := payload_load_keep(&mut c, xt, x.ty, ty, keep_p);
+    if keep_p {
+        observe(&mut c, xt);
+    } else {
+        move_out(&mut c, val(xt, x.ty));
+        free_enum_shell(&mut c, xt, x.ty);
+    }
     own(&mut c, n, ty);
     source := place_of(&mut c, xt);
     dest := place_of(&mut c, n);
@@ -69030,7 +69420,15 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
         k = success_variant(&mut c, ty_arg(&mut c, ty));
         ok_ty = field_type(&mut c, ty, k);
     }
-    if borrowed && (c.raw == 0) && affine(&mut c, ok_ty) {
+    mut ok_shared_copy := false;
+    if c.raw == 0 {
+        okk := ty_kind(&mut c, ok_ty);
+        if (((okk == 5) || (okk == 7) || (okk == 27)) && (ty_mode(&mut c, ok_ty) == 0))
+            || is_borrow_copy_record(&mut c, ok_ty) {
+            ok_shared_copy = true;
+        }
+    }
+    if borrowed && (c.raw == 0) && affine(&mut c, ok_ty) && !ok_shared_copy {
         diag_help(&mut c, "use `match &x { Some(v) => .., None => .. }` to borrow the payload");
         fail_at(&mut c, at, "`??` on a borrowed value would move its payload out of the borrow");
     }
@@ -69060,10 +69458,15 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
     }
     before := ownership::snapshot(&c.check);
     // Success: the payload, out of the left value, into the join word.
-    payload := payload_load(&mut c, xt, ty, ok_ty);
+    keep_c := !borrowed && keep_copy_enum(&mut c, xt, ty);
+    payload := payload_load_keep(&mut c, xt, ty, ok_ty, borrowed || keep_c);
     if !borrowed {
-        move_out(&mut c, val(xt, ty));
-        free_enum_shell(&mut c, xt, ty);
+        if keep_c {
+            observe(&mut c, xt);
+        } else {
+            move_out(&mut c, val(xt, ty));
+            free_enum_shell(&mut c, xt, ty);
+        }
     }
     source := place_of(&mut c, xt);
     own(&mut c, payload, ok_ty);
@@ -69079,19 +69482,23 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
     mark(&mut c, failure);
     ownership::restore(&mut c.check, &before);
     if !borrowed {
-        // `??` handles the failure: it is dropped here by name, as `ignore()` would, unless the
-        // failure holds a linear value.
-        if shape == 2 {
-            members := type_args(&mut c, ty);
-            for j in s..members.len() {
-                if holds_linear(&mut c, members[j]) {
-                    refuse_linear_discard(&mut c, members[j], "`??`");
+        if keep_c {
+            observe(&mut c, xt);
+        } else {
+            // `??` handles the failure: it is dropped here by name, as `ignore()` would, unless the
+            // failure holds a linear value.
+            if shape == 2 {
+                members := type_args(&mut c, ty);
+                for j in s..members.len() {
+                    if holds_linear(&mut c, members[j]) {
+                        refuse_linear_discard(&mut c, members[j], "`??`");
+                    }
                 }
             }
+            old := c.ignoring.replace(1);
+            discard_value(&mut c, val(xt, ty));
+            c.ignoring = old;
         }
-        old := c.ignoring.replace(1);
-        discard_value(&mut c, val(xt, ty));
-        c.ignoring = old;
     }
     rstart := c.pos;
     if eat(&mut c, "return") {
@@ -74312,7 +74719,7 @@ fn subject_evaluated(c: &mut C, tests: u64, xt: u64, xty: u64) {
         return;
     }
     r := resource(&mut c, xt);
-    if (r == 0) || (c.resources[r - 1].base != 0) {
+    if (r != 0) && (c.resources[r - 1].base != 0) {
         return;
     }
     end_temporaries(&mut c, tests, xt);
@@ -74418,9 +74825,14 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
         // The subject's reference lives only while a payload reference does, as in `match &x`.
         arm_scrutinee(&mut c, s.t, s.ty);
     } else {
-        move_out(&mut c, val(xt, xty));
+        keep_il := keep_copy_enum(&mut c, xt, xty);
+        if keep_il {
+            observe(&mut c, xt);
+        } else {
+            move_out(&mut c, val(xt, xty));
+        }
         payloads = c.resources.len();
-        payload := payload_load(&mut c, xt, xty, pty);
+        payload := payload_load_keep(&mut c, xt, xty, pty, keep_il);
         own(&mut c, payload, pty);
         source := place_of(&mut c, xt);
         dest := place_of(&mut c, payload);
@@ -74428,7 +74840,9 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             transfer_bonds(&mut c, source, dest);
         }
         stored_source(&mut c, payload, pty);
-        free_enum_shell(&mut c, xt, xty);
+        if !keep_il {
+            free_enum_shell(&mut c, xt, xty);
+        }
         if has_binding != 0 {
             bind(&mut c, binding, pty, payload, 0);
             if names.len() != 0 {
@@ -74489,8 +74903,13 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             jump(&mut c, "je", ok);
             chain_miss(&mut c, payloads, &mut chain_misses, chain_no);
             mark(&mut c, ok);
-            move_out(&mut c, val(cx.t, cty));
-            cp := payload_load(&mut c, cx.t, cty, cpty);
+            keep_ch := keep_copy_enum(&mut c, cx.t, cty);
+            if keep_ch {
+                observe(&mut c, cx.t);
+            } else {
+                move_out(&mut c, val(cx.t, cty));
+            }
+            cp := payload_load_keep(&mut c, cx.t, cty, cpty, keep_ch);
             own(&mut c, cp, cpty);
             csource := place_of(&mut c, cx.t);
             cdest := place_of(&mut c, cp);
@@ -74498,7 +74917,9 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
                 transfer_bonds(&mut c, csource, cdest);
             }
             stored_source(&mut c, cp, cpty);
-            free_enum_shell(&mut c, cx.t, cty);
+            if !keep_ch {
+                free_enum_shell(&mut c, cx.t, cty);
+            }
             if cbind.len() != 0 {
                 bind(&mut c, cbind, cpty, cp, 0);
                 if cnames.len() != 0 {
@@ -75671,8 +76092,13 @@ fn record_match(c: &mut C, sslot: u64, sty: u64, x: Val, byref: u64, refmode: u6
     if (byref == 0) && (drop_type(&mut c, xty) != 0) {
         fail(&mut c, "a value that implements Drop cannot be destructured; match &p binds its fields as references");
     }
+    keep_rec := (byref == 0) && keep_copy_enum(&mut c, xt, xty);
     if byref == 0 {
-        move_out(&mut c, val(xt, xty));
+        if keep_rec {
+            observe(&mut c, xt);
+        } else {
+            move_out(&mut c, val(xt, xty));
+        }
     }
     before := ownership::snapshot(&c.check);
     root := place_of(&mut c, xt);
@@ -75750,14 +76176,17 @@ fn record_match(c: &mut C, sslot: u64, sty: u64, x: Val, byref: u64, refmode: u6
                 bind(&mut c, binder, r.ty, r.t, 0);
             }
         } else {
-            payload := field_load(&mut c, xt, xty, k, 0);
+            mut payload := field_load(&mut c, xt, xty, k, 0);
+            if keep_rec && inline_field(&mut c, xty, k) {
+                payload = frame_copy(&mut c, payload, fty);
+            }
             if scalar(&mut c, fty) {
                 bind(&mut c, binder, fty, payload, 0);
             } else {
                 own(&mut c, payload, fty);
                 if contains_borrow(&mut c, fty, 0) {
-                    // The scrutinee's loans follow a moved field: the record storage holds them at
-                    // its own place, so they move from there to the extracted value.
+                    // The scrutinee's loans follow a moved or copied field: the record storage holds
+                    // them at its own place, so they copy/move from there to the extracted value.
                     dest := place_of(&mut c, payload);
                     transfer_bonds(&mut c, root, dest);
                 }
@@ -76484,15 +76913,20 @@ fn let_else_stmt(c: &mut C) {
     mark(&mut c, ok_lbl);
     ownership::restore(&mut c.check, &after_check);
     c.terminated = 0;
+    keep_le := (byref == 0) && keep_copy_enum(&mut c, xt, xty);
     if byref == 0 {
-        move_out(&mut c, val(xt, xty));
+        if keep_le {
+            observe(&mut c, xt);
+        } else {
+            move_out(&mut c, val(xt, xty));
+        }
     }
     if byref != 0 {
         if has_binding != 0 {
             bind_payload_ref(&mut c, binding, xt, xty, pty, refmode, bind_mut);
         }
     } else {
-        payload := payload_load(&mut c, xt, xty, pty);
+        payload := payload_load_keep(&mut c, xt, xty, pty, keep_le);
         own(&mut c, payload, pty);
         source := place_of(&mut c, xt);
         dest := place_of(&mut c, payload);
@@ -76500,7 +76934,9 @@ fn let_else_stmt(c: &mut C) {
             transfer_bonds(&mut c, source, dest);
         }
         stored_source(&mut c, payload, pty);
-        free_enum_shell(&mut c, xt, xty);
+        if !keep_le {
+            free_enum_shell(&mut c, xt, xty);
+        }
         if has_binding != 0 {
             bind(&mut c, binding, pty, payload, bind_mut);
         } else {
@@ -78954,7 +79390,8 @@ fn bind_or_payload(c: &mut C, name: &[u8], xt: u64, xty: u64, pty: u64, byref: u
         bind(&mut c, name.copy(), r.ty, r.t, 0);
         return;
     }
-    payload := payload_load(&mut c, xt, xty, pty);
+    keep_or := keep_copy_enum(&mut c, xt, xty);
+    payload := payload_load_keep(&mut c, xt, xty, pty, keep_or);
     own(&mut c, payload, pty);
     source := place_of(&mut c, xt);
     dest := place_of(&mut c, payload);
@@ -78962,7 +79399,9 @@ fn bind_or_payload(c: &mut C, name: &[u8], xt: u64, xty: u64, pty: u64, byref: u
         transfer_bonds(&mut c, source, dest);
     }
     stored_source(&mut c, payload, pty);
-    free_enum_shell(&mut c, xt, xty);
+    if !keep_or {
+        free_enum_shell(&mut c, xt, xty);
+    }
     bind(&mut c, name.copy(), pty, payload, 0);
     return;
 }
@@ -78988,6 +79427,9 @@ fn enum_tag_compare(c: &mut C, tag: u64, typed: bool, d: u64, k: u64) {
 // `if guard` after an enum pattern, before anything is taken from the value: false continues at
 // the next arm with the value untouched. Answers the state the next arm starts from.
 fn arm_guard(c: &mut C, next: u64, before: &ownership::State) -> ownership::State {
+    return arm_guard_release(&mut c, next, before, c.resources.len());
+}
+fn arm_guard_release(c: &mut C, next: u64, before: &ownership::State, payloads: u64) -> ownership::State {
     tests := c.resources.len();
     g := expr(&mut c, 0);
     if !(is_bool(&mut c, g.ty) || g.ty == 0) {
@@ -78995,6 +79437,21 @@ fn arm_guard(c: &mut C, next: u64, before: &ownership::State) -> ownership::Stat
     }
     cleanup(&mut c, tests);
     pop_resources(&mut c, tests);
+    if payloads < c.resources.len() {
+        ok := label(&mut c);
+        get(&mut c, g.t, "%rax");
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jnz", ok);
+        pass_state := ownership::snapshot(&c.check);
+        cleanup(&mut c, payloads);
+        fail_state := ownership::snapshot(&c.check);
+        jump(&mut c, "jmp", next);
+        mark(&mut c, ok);
+        ownership::restore(&mut c.check, &pass_state);
+        mut merged := ownership::snapshot(&before);
+        ownership::merge(&mut merged, &fail_state);
+        return merged;
+    }
     get(&mut c, g.t, "%rax");
     o(&mut c, "testq %rax,%rax\n");
     jump(&mut c, "jz", next);
@@ -79363,19 +79820,24 @@ fn enum_or_arm(
     mark := c.locals.len();
     payloads := c.resources.len();
     mut taken := false;
+    keep_oa := (byref == 0) && keep_copy_enum(&mut c, xt, xty);
     if binder.len() != 0 {
         pty := field_type(&mut c, xty, alts[0]);
-        if guarded && (byref == 0) && !scalar(&mut c, pty) {
+        if guarded && (byref == 0) && !scalar(&mut c, pty) && !keep_oa {
             fail(&mut c, "a guard cannot inspect a payload this arm moves: match by reference (`match &x`), or test the payload in the arm body");
         }
         taken = (byref == 0) && !scalar(&mut c, pty);
         if taken {
-            move_out(&mut c, val(xt, xty));
+            if keep_oa {
+                observe(&mut c, xt);
+            } else {
+                move_out(&mut c, val(xt, xty));
+            }
         }
         bind_or_payload(&mut c, binder, xt, xty, pty, byref, refmode);
     }
     if eat(&mut c, "if") {
-        before.* = arm_guard(&mut c, next, &before);
+        before.* = arm_guard_release(&mut c, next, &before, payloads);
     }
     // The arm consumes the value. A temporary scrutinee whose variants hold no obligation drops
     // before the body; a named one is held until the arm ends, where the release check applies.
@@ -79476,7 +79938,7 @@ fn match_statement(c: &mut C) {
     mut temp := false;
     if (byref == 0) && (c.raw == 0) && !is_local_slot(&mut c, xt) {
         sr := resource(&mut c, xt);
-        temp = (sr != 0) && (c.resources[sr - 1].base == 0);
+        temp = (sr == 0) || (c.resources[sr - 1].base == 0);
     }
     // A by-value scrutinee that holds a loan, such as the optional reference of `match m.get(&k)`, ends
     // its loan in each arm once no payload reference is live, like a `match &s` scrutinee: the
@@ -79775,7 +80237,7 @@ fn match_statement(c: &mut C) {
             }
             expect(&mut c, "if");
             before = arm_guard(&mut c, next, &before);
-        } else if guarded && (byref == 0) && !typed && !scalar(&mut c, pty) {
+        } else if guarded && (byref == 0) && !typed && !scalar(&mut c, pty) && !keep_copy_enum(&mut c, xt, x.ty) {
             fail(&mut c, "a guard cannot inspect a payload this arm moves: match by reference (`match &x`), or test the payload in the arm body");
         }
         mark := c.locals.len();
@@ -79806,23 +80268,37 @@ fn match_statement(c: &mut C) {
                 }
                 expect(&mut c, ")");
             }
+            keep_ms := keep_copy_enum(&mut c, xt, x.ty);
             copied := (b.len() != 0) && scalar(&mut c, pty);
             if copied {
                 value := payload_load(&mut c, xt, x.ty, pty);
                 bind(&mut c, b.copy(), pty, value, 0);
+            } else if guarded && binds && keep_ms {
+                observe(&mut c, xt);
+                gpayload := payload_load_keep(&mut c, xt, x.ty, pty, true);
+                own(&mut c, gpayload, pty);
+                if contains_borrow(&mut c, pty, 0) {
+                    transfer_bonds(&mut c, place_of(&mut c, xt), place_of(&mut c, gpayload));
+                }
+                stored_source(&mut c, gpayload, pty);
+                bind(&mut c, b.copy(), pty, gpayload, 0);
             }
             if guarded && binds {
                 expect(&mut c, "if");
-                before = arm_guard(&mut c, next, &before);
+                before = arm_guard_release(&mut c, next, &before, payloads);
             }
             // A temporary with nothing left to bind drops before the body.
             dropped := temp && ((b.len() == 0) || copied) && (obligation(&mut c, pty) == 0);
             if dropped {
                 consume_now(&mut c, xt, x.ty);
             }
-            if !dropped {
-            move_out(&mut c, val(xt, x.ty));
-            payload := payload_load(&mut c, xt, x.ty, pty);
+            if !dropped && !(guarded && binds && keep_ms && !copied) {
+            if keep_ms {
+                observe(&mut c, xt);
+            } else {
+                move_out(&mut c, val(xt, x.ty));
+            }
+            payload := payload_load_keep(&mut c, xt, x.ty, pty, keep_ms);
             own(&mut c, payload, pty);
             source := place_of(&mut c, xt);
             dest := place_of(&mut c, payload);
@@ -79830,7 +80306,9 @@ fn match_statement(c: &mut C) {
                 transfer_bonds(&mut c, source, dest);
             }
             stored_source(&mut c, payload, pty);
-            free_enum_shell(&mut c, xt, x.ty);
+            if !keep_ms {
+                free_enum_shell(&mut c, xt, x.ty);
+            }
             if (b.len() != 0) && !copied {
                 bind(&mut c, b, pty, payload, 0);
             }
@@ -79838,7 +80316,7 @@ fn match_statement(c: &mut C) {
         }
         if guarded && binds && (byref != 0) {
             expect(&mut c, "if");
-            before = arm_guard(&mut c, next, &before);
+            before = arm_guard_release(&mut c, next, &before, payloads);
         }
         expect(&mut c, "=>");
         if byref != 0 || borrowed {
@@ -82847,6 +83325,9 @@ fn iface_enc_decl(c: &mut C, index: u64, module: &[u8], deps: &mut u64[], text: 
     if is_enum == 2 {
         dkind = dkind | 32;
     }
+    if c.decls[index].is_copy != 0 {
+        dkind = dkind | 16;
+    }
     iface_w1(&mut body, dkind);
     iface_wv(&mut body, c.decls[index].types);
     iface_wv(&mut body, c.decls[index].regions);
@@ -84392,7 +84873,8 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
     name := iface_rs(&mut p);
     public := iface_r1(&mut p);
     raw_kind := iface_r1(&mut p);
-    kind := raw_kind & 31;
+    kind := raw_kind & 15;
+    is_copy := ((raw_kind & 16) != 0).u64();
     open := ((raw_kind & 32) != 0).u64();
     is_move := ((raw_kind & 128) != 0).u64() + ((raw_kind & 64) != 0).u64();
     params := iface_rv(&mut p);
@@ -84434,6 +84916,9 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
             push_bytes(&mut p.rtext, " move=");
             decimal(&mut p.rtext, is_move);
         }
+        if is_copy != 0 {
+            push_bytes(&mut p.rtext, " copy");
+        }
         if open != 0 {
             push_bytes(&mut p.rtext, " non_exhaustive");
         }
@@ -84459,6 +84944,7 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
             count: 0,
             drop: 0,
             is_move: is_move,
+            is_copy: is_copy,
             repr: repr,
             discs: u64[],
             dense: 0,
@@ -85517,6 +86003,7 @@ fn iface_rec_env(c: &mut C, p: &mut IR, home: &[u8]) {
                     count: 0,
                     drop: 0,
                     is_move: 0,
+                    is_copy: 0,
                     repr: NO_TYPE,
                     discs: u64[],
                     dense: 0,
@@ -87660,6 +88147,7 @@ pub fn main() -> u64 {
         derive_pending: 0,
         layout_c_pending: 0,
         move_pending: 0,
+        copy_pending: 0,
         affine_pending: 0,
         open_pending: 0,
         deny_warnings: 0,
