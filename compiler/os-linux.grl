@@ -428,9 +428,32 @@ fn rt_os_pin(cpu: u64, mask: u64) -> u64 {
 }
 // Map `count` task stacks for this worker now (sched::Config.warm_stacks), so a frame never maps one.
 fn rt_os_stack_warm(count: u64) -> u64 {
+    size := rt_os_stack_size();
+    w := rt_worker_self();
+    pool := rt_state_stack_pool();
     mut i := 0;
     while i < count {
-        rt_os_stack_give(rt_os_stack_reserve());
+        stack := rt_os_stack_reserve_try();
+        if stack == 0 {
+            break;
+        }
+        if (w != 0) && (raw_load(w + 64) < 64) {
+            raw_store(stack + size - 8, raw_load(w + 56));
+            raw_store(w + 56, stack);
+            raw_store(w + 64, raw_load(w + 64) + 1);
+        } else {
+            rt_spin_lock(pool);
+            if raw_load(pool + 16) < 1024 {
+                raw_store(stack + size - 8, raw_load(pool + 8));
+                raw_store(pool + 8, stack);
+                raw_store(pool + 16, raw_load(pool + 16) + 1);
+                rt_spin_unlock(pool);
+            } else {
+                rt_spin_unlock(pool);
+                rt_syscall(11, stack, size, 0);
+                break;
+            }
+        }
         i += 1;
     }
     return 0;
@@ -743,19 +766,42 @@ fn rt_os_timer_done(s: u64, task: u64) -> u64 {
     return 0;
 }
 // Wake every task whose deadline has passed; answer the next deadline (0: none).
+// Never call rt_wake while holding timer lock (s + 104): waking can touch the task ring while
+// workers are trying to arm new timers, which would AB-BA deadlock. Pop batches under the lock,
+// release, then wake.
 fn rt_os_timers_fire(s: u64, now: u64) -> u64 {
-    rt_spin_lock(s + 104);
-    heap := raw_load(s + 128);
-    while (raw_load(s + 112) != 0) && (raw_load(heap) <= now) {
-        task := raw_load(heap + 8);
-        rt_os_timer_remove(s, 0);
-        rt_wake(task);
-    }
+    mut batch := 0;
     mut next := 0;
-    if raw_load(s + 112) != 0 {
-        next = raw_load(heap);
+    while 1 == 1 {
+        rt_spin_lock(s + 104);
+        heap := raw_load(s + 128);
+        if (raw_load(s + 112) == 0) || (now < raw_load(heap)) {
+            if raw_load(s + 112) != 0 {
+                next = raw_load(heap);
+            }
+            rt_spin_unlock(s + 104);
+            break;
+        }
+        if batch == 0 {
+            // 256-slot wake batch buffer (2 KiB), freed before return.
+            batch = rt_alloc(2048);
+        }
+        mut n := 0;
+        while (n < 256) && (raw_load(s + 112) != 0) && (raw_load(heap) <= now) {
+            raw_store(batch + n * 8, raw_load(heap + 8));
+            rt_os_timer_remove(s, 0);
+            n += 1;
+        }
+        rt_spin_unlock(s + 104);
+        mut i := 0;
+        while i < n {
+            rt_wake(raw_load(batch + i * 8));
+            i += 1;
+        }
     }
-    rt_spin_unlock(s + 104);
+    if batch != 0 {
+        rt_free(batch);
+    }
     return next;
 }
 
@@ -769,51 +815,246 @@ fn rt_os_timers_fire(s: u64, now: u64) -> u64 {
 fn rt_os_stack_size() -> u64 {
     return 8388608;
 }
-fn rt_os_stack_reserve() -> u64 {
+fn rt_os_small_stack_size() -> u64 {
+    return 16384;
+}
+// Global pool layout at rt_state_stack_pool() (raw_state() + 3000):
+//   0 guard_lock  8 guard_head  16 guard_count  24 guard_live
+//  32 small_lock 40 small_head  48 small_count  56 arena_cur  64 arena_end  72 small_mode
+fn rt_os_small_mode() -> u64 {
+    pool := rt_state_stack_pool();
+    m := raw_atomic_load(pool + 72);
+    if m != 0 {
+        return m;
+    }
+    mut v := 1;
+    if rt_env_is(b"GRAIL_SMALL_STACKS", b"1") != 0 {
+        v = 2;
+    }
+    raw_atomic_store_release(pool + 72, v);
+    return v;
+}
+fn rt_os_stack_reserve_try() -> u64 {
     size := rt_os_stack_size();
     stack := raw_map(size);
     if rt_error(stack) {
-        rt_abort();
+        return 0;
     }
     // raw_map returns a lazy writable mapping. Protect just the guard.
     guard := rt_os_stack_guard();
     if rt_error(rt_syscall(10, stack, guard, 0)) {
-        rt_abort();
+        rt_syscall(11, stack, size, 0);
+        return 0;
     }
     // MADV_NOHUGEPAGE (15): under THP `always` an idle task would hold a 2 MiB page for the few
     // KiB it touches. A kernel without THP refuses the advice, which changes nothing.
     rt_syscall(28, stack + guard, size - guard, 15);
     return stack;
 }
+fn rt_os_stack_reserve() -> u64 {
+    stack := rt_os_stack_reserve_try();
+    if stack == 0 {
+        rt_abort();
+    }
+    return stack;
+}
 // The free-list link lives in the top word of the stack, never in the guard page.
 fn rt_os_stack_take() -> u64 {
+    size := rt_os_stack_size();
+    pool := rt_state_stack_pool();
     w := rt_worker_self();
     if w != 0 {
         head := raw_load(w + 56);
         if head != 0 {
-            raw_store(w + 56, raw_load(head + rt_os_stack_size() - 8));
+            raw_store(w + 56, raw_load(head + size - 8));
             raw_store(w + 64, raw_load(w + 64) - 1);
+            raw_atomic_fetch_add(pool + 24, 1);
             return head;
         }
     }
-    return rt_os_stack_reserve();
+    if raw_atomic_load(pool + 16) != 0 {
+        rt_spin_lock(pool);
+        head := raw_load(pool + 8);
+        if head != 0 {
+            mut next := raw_load(head + size - 8);
+            mut cnt := raw_load(pool + 16) - 1;
+            // Refill up to 7 more stacks into this worker's local cache to amortize the lock.
+            if w != 0 {
+                mut got := 0;
+                while (next != 0) && (got < 7) && (raw_load(w + 64) < 64) {
+                    cur := next;
+                    next = raw_load(cur + size - 8);
+                    cnt -= 1;
+                    raw_store(cur + size - 8, raw_load(w + 56));
+                    raw_store(w + 56, cur);
+                    raw_store(w + 64, raw_load(w + 64) + 1);
+                    got += 1;
+                }
+            }
+            raw_store(pool + 8, next);
+            raw_store(pool + 16, cnt);
+            rt_spin_unlock(pool);
+            raw_atomic_fetch_add(pool + 24, 1);
+            return head;
+        }
+        rt_spin_unlock(pool);
+    }
+    made := rt_os_stack_reserve_try();
+    if made != 0 {
+        raw_atomic_fetch_add(pool + 24, 1);
+    }
+    return made;
 }
 fn rt_os_stack_give(stack: u64) -> u64 {
     size := rt_os_stack_size();
+    pool := rt_state_stack_pool();
+    raw_atomic_fetch_sub(pool + 24, 1);
     w := rt_worker_self();
-    if (w != 0) && (raw_load(w + 64) < 32) {
-        // Return lower stack pages to the kernel (MADV_DONTNEED = 4) while leaving the guard page
-        // untouched and the top 64 KiB hot so shallow tasks incur no extra page faults.
-        guard := rt_os_stack_guard();
-        rt_syscall(28, stack + guard, size - guard - 65536, 4);
+    if (w != 0) && (raw_load(w + 64) < 64) {
+        // Fast path: 0 syscalls on 99.6% of task exits. Lazily trim lower pages once every 256
+        // returns so deep recursion bursts are still reclaimed without paying an madvise IPI per task.
+        ticks := raw_load(w + 784) + 1;
+        raw_store(w + 784, ticks);
+        if (ticks & 255) == 0 {
+            guard := rt_os_stack_guard();
+            rt_syscall(28, stack + guard, size - guard - 65536, 4);
+        }
         raw_store(stack + size - 8, raw_load(w + 56));
         raw_store(w + 56, stack);
         raw_store(w + 64, raw_load(w + 64) + 1);
         return 0;
     }
+    // Spill into the shared global pool (up to 1024 cached guarded stacks) before unmapping.
+    guard := rt_os_stack_guard();
+    rt_syscall(28, stack + guard, size - guard - 65536, 4);
+    rt_spin_lock(pool);
+    if raw_load(pool + 16) < 1024 {
+        raw_store(stack + size - 8, raw_load(pool + 8));
+        raw_store(pool + 8, stack);
+        raw_store(pool + 16, raw_load(pool + 16) + 1);
+        rt_spin_unlock(pool);
+        return 0;
+    }
+    rt_spin_unlock(pool);
     if rt_error(rt_syscall(11, stack, size, 0)) {
         rt_abort();
     }
+    return 0;
+}
+// 16 KiB slab-packed small green-task stacks carved from 4 MiB single-VMA MADV_NOHUGEPAGE arenas
+// (256 stacks per VMA, 0 mprotect, 0 madvise on recycle). Supports >200k concurrent tasks cleanly
+// within Linux's default vm.max_map_count.
+fn rt_os_small_stack_take() -> u64 {
+    sz := rt_os_small_stack_size();
+    w := rt_worker_self();
+    if w != 0 {
+        head := raw_load(w + 768);
+        if head != 0 {
+            raw_store(w + 768, raw_load(head + sz - 8));
+            raw_store(w + 776, raw_load(w + 776) - 1);
+            return head;
+        }
+    }
+    pool := rt_state_stack_pool();
+    rt_spin_lock(pool + 32);
+    // 1. Try batch-refilling from the global small-stack free-list first.
+    mut first := raw_load(pool + 40);
+    if first != 0 {
+        mut next := raw_load(first + sz - 8);
+        mut cnt := raw_load(pool + 48) - 1;
+        if w != 0 {
+            mut got := 0;
+            while (next != 0) && (got < 63) && (raw_load(w + 776) < 256) {
+                cur := next;
+                next = raw_load(cur + sz - 8);
+                cnt -= 1;
+                raw_store(cur + sz - 8, raw_load(w + 768));
+                raw_store(w + 768, cur);
+                raw_store(w + 776, raw_load(w + 776) + 1);
+                got += 1;
+            }
+        }
+        raw_store(pool + 40, next);
+        raw_store(pool + 48, cnt);
+        rt_spin_unlock(pool + 32);
+        return first;
+    }
+    // 2. Carve a batch from the current 4 MiB arena, mapping a new single-VMA arena when needed.
+    mut cur := raw_load(pool + 56);
+    mut end := raw_load(pool + 64);
+    if (cur == 0) || (cur + sz > end) {
+        arena_sz := 4194304;
+        arena := raw_map(arena_sz);
+        if rt_error(arena) {
+            rt_spin_unlock(pool + 32);
+            rt_abort();
+        }
+        rt_syscall(28, arena, arena_sz, 15); // MADV_NOHUGEPAGE
+        cur = arena;
+        end = arena + arena_sz;
+    }
+    first = cur;
+    cur += sz;
+    if w != 0 {
+        mut got := 0;
+        while (cur + sz <= end) && (got < 63) && (raw_load(w + 776) < 256) {
+            raw_store(cur + sz - 8, raw_load(w + 768));
+            raw_store(w + 768, cur);
+            raw_store(w + 776, raw_load(w + 776) + 1);
+            cur += sz;
+            got += 1;
+        }
+    }
+    raw_store(pool + 56, cur);
+    raw_store(pool + 64, end);
+    rt_spin_unlock(pool + 32);
+    return first;
+}
+fn rt_os_small_stack_give(stack: u64) -> u64 {
+    sz := rt_os_small_stack_size();
+    w := rt_worker_self();
+    if (w != 0) && (raw_load(w + 776) < 256) {
+        raw_store(stack + sz - 8, raw_load(w + 768));
+        raw_store(w + 768, stack);
+        raw_store(w + 776, raw_load(w + 776) + 1);
+        return 0;
+    }
+    pool := rt_state_stack_pool();
+    if w != 0 {
+        // Spill 128 cached stacks to the global list in one lock acquisition.
+        mut batch_head := 0;
+        mut batch_tail := 0;
+        mut moved := 0;
+        mut wh := raw_load(w + 768);
+        mut wc := raw_load(w + 776);
+        while (wh != 0) && (moved < 128) {
+            cur := wh;
+            wh = raw_load(cur + sz - 8);
+            wc -= 1;
+            if batch_tail == 0 {
+                batch_tail = cur;
+            }
+            raw_store(cur + sz - 8, batch_head);
+            batch_head = cur;
+            moved += 1;
+        }
+        raw_store(stack + sz - 8, wh);
+        raw_store(w + 768, stack);
+        raw_store(w + 776, wc + 1);
+        if batch_head != 0 {
+            rt_spin_lock(pool + 32);
+            raw_store(batch_tail + sz - 8, raw_load(pool + 40));
+            raw_store(pool + 40, batch_head);
+            raw_store(pool + 48, raw_load(pool + 48) + moved);
+            rt_spin_unlock(pool + 32);
+        }
+        return 0;
+    }
+    rt_spin_lock(pool + 32);
+    raw_store(stack + sz - 8, raw_load(pool + 40));
+    raw_store(pool + 40, stack);
+    raw_store(pool + 48, raw_load(pool + 48) + 1);
+    rt_spin_unlock(pool + 32);
     return 0;
 }
 // True when the fault address lies in the guard page at the low end of the task that is running on
@@ -834,7 +1075,7 @@ fn rt_os_stack_guard_hit(addr: u64) -> u64 {
     }
     base := raw_load(t + 8);
     size := raw_load(t + 16);
-    if size <= rt_os_stack_guard() {
+    if (size <= rt_os_stack_guard()) || (size == rt_os_small_stack_size()) {
         return 0;
     }
     return (base <= addr) && (addr < base + rt_os_stack_guard());
@@ -1026,7 +1267,15 @@ fn rt_os_stack_guard_install_main() -> u64 {
 // A task's initial switch frame is what the target's switch saves, and the address it resumes into
 // is rt_green_main.
 fn rt_os_ctx_new(t: u64) -> u64 {
-    return rt_os_ctx_frame(t, rt_os_stack_take(), rt_os_stack_size(), rt_green_main);
+    pool := rt_state_stack_pool();
+    if (rt_os_small_mode() == 2) || (raw_atomic_load(pool + 24) >= 4096) {
+        return rt_os_ctx_frame(t, rt_os_small_stack_take(), rt_os_small_stack_size(), rt_green_main);
+    }
+    stack := rt_os_stack_take();
+    if stack == 0 {
+        return rt_os_ctx_frame(t, rt_os_small_stack_take(), rt_os_small_stack_size(), rt_green_main);
+    }
+    return rt_os_ctx_frame(t, stack, rt_os_stack_size(), rt_green_main);
 }
 // The switch frame at the top of `stack`, resuming into `entry`; the stack's base and size go into
 // the record, where the guard-page test looks for them.
@@ -1182,7 +1431,12 @@ fn rt_os_ctx_leave(t: u64) -> u64 {
     return 0;
 }
 fn rt_os_ctx_release(t: u64) -> u64 {
-    return rt_os_stack_give(raw_load(t + 8));
+    base := raw_load(t + 8);
+    size := raw_load(t + 16);
+    if size == rt_os_small_stack_size() {
+        return rt_os_small_stack_give(base);
+    }
+    return rt_os_stack_give(base);
 }
 
 // ---- file metadata, rename, and a spawn that redirects stdio -----------------------------------

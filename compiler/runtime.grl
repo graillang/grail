@@ -6279,6 +6279,7 @@ fn rt_thread_join(handle: u64) -> u64 {
 //   2712         Linux page size              rt_os_page_init            stack-guard
 //   2720         storage identity counter     f_host_storage_id          pool and region
 //   2736..2992   memory report scratch        rt_memory_report           allocator
+//   3000..3120   global green-stack pool      rt_state_stack_pool        pooled-stacks
 //   3200         jobs block (ring, records)   rt_state_jobs              one-scheduler
 //   3216         glibc thread bridge          rt_state_host_thread       ffi-threads
 //   3392         Windows thread bridge        os-windows: rt_win_bridge  --
@@ -6320,6 +6321,9 @@ fn rt_stack_report_words() -> u64 {
 // block to keep it in, unlike the workers rt_os_stack_guard_install installs for.
 fn rt_state_stack_alt_main() -> u64 {
     return raw_state() + 3592;
+}
+fn rt_state_stack_pool() -> u64 {
+    return raw_state() + 3000;
 }
 fn rt_state_jobs() -> u64 {
     return raw_state() + 3200;
@@ -6837,6 +6841,7 @@ fn rt_env_is(name: u64, value: u64) -> u64 {
 //     rt_idle_wake), on a line of its own
 // 448 steps taken, to look at the yield ring first every 61st (rt_worker_step)
 // 512..592 the Frame job deque, 640..720 the Background job deque (the Normal one is at 128)
+// 768..792 small-stack pool head, count, and guarded-stack lazy-reclaim counter (os-linux/darwin)
 // 896..1024 the CPU mask a pinned worker hands the kernel
 // 1024, 1152, 1536, 1664 the four deques' heads (rt_deque_head: deque + 1024), each on a line of its
 //     own, and 64 bytes after each the head its owner last read (rt_deque_push)
@@ -7321,8 +7326,37 @@ fn rt_task_ring(s: u64) -> u64 {
 // and a deque that is full. The lock is the only shared state, and it is held for one slot.
 fn rt_inject_push(s: u64, t: u64) -> u64 {
     ring := rt_task_ring(s);
-    while rt_ring_try_push(ring, t) == 0 {
-        // Full: the other workers are draining it, so let them run and try again.
+    while 1 == 1 {
+        rt_spin_lock(ring);
+        head := raw_load(ring + 8);
+        tail := raw_load(ring + 16);
+        mut cap := raw_load(ring + 88);
+        if tail - head >= cap {
+            // Dynamically double power-of-2 ring buffer while preserving head & tail unchanged
+            // (so rt_inject_pop's unlocked head == tail check stays strictly race-free).
+            new_cap := cap * 2;
+            bigger := raw_map(new_cap * 8);
+            if !rt_error(bigger) {
+                old := raw_load(ring + 80);
+                mut i := 0;
+                while i < cap {
+                    k := head + i;
+                    raw_store(bigger + (k % new_cap) * 8, raw_load(old + (k % cap) * 8));
+                    i += 1;
+                }
+                raw_store(ring + 80, bigger);
+                raw_store(ring + 88, new_cap);
+                rt_syscall_low(11, old, cap * 8, 0);
+                cap = new_cap;
+            }
+        }
+        if tail - head < cap {
+            raw_store(raw_load(ring + 80) + (tail % cap) * 8, t);
+            raw_atomic_store_release(ring + 16, tail + 1);
+            rt_spin_unlock(ring);
+            return 0;
+        }
+        rt_spin_unlock(ring);
         rt_notify(s);
         rt_syscall_low(24, 0, 0, 0);
     }
@@ -8903,7 +8937,11 @@ fn f_host_stack_left() -> u64 {
     if base == 0 {
         return 0;
     }
+    size := raw_load(t + 16);
     mut probe := base + 4096;
+    if size <= 16384 {
+        probe = base;
+    }
     at := &mut probe;
     if at < raw_load(at) {
         return 0;
