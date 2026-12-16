@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **Phase 1E-3c — Slice 3 frontend MIR lowering (`for` ranges, short-circuit `&&`/`||`, unary `!`/`~`, `f64` math, and signed/narrow integer arithmetic):**
+  - Added `emit_inc_slot` and `emit_cmp_branch` to `compiler/mir_bridge.grl` and wired `bool_store`, `float_emit` (`f64` add/sub/mul/div/lt/eq/`sqrt`/int<->float casts), short-circuit `&&`/`||` (`short_jump`), unary `!`/`~`, `int_binary` checked `+`/`-`/`*`/`/`/`%`/`<<`/`>>`, and `for` range/inclusive loops (`0..n`, `1..=n`) in `compiler/native.grl`.
+  - Verified 100% live execution parity across BOTH `llvm_mir` (`clang -O3`) and `native_mir` (`grail asm`, zero clang) on `sum_for`, `sum_incl`, `logic_test`, `signed_math`, and `f64_poly` (`sf=45 si=55 l1=250 l2=0 sm=-17 fp=25.0`).
 - **Phase 1E-3b — Slice 2 frontend MIR lowering (floats, signed integers, refs, struct/word loads & stores, `invoke`, and `.mir.s` native emission):**
   - Expanded `compiler/mir_bridge.grl` and `compiler/native.grl` with Slice 2 MIR lowering hooks (`invoke`, `word_load`, `rec_store`, `ref_load`, `ref_store`, `float_arith`, `float_literal_slot`, `int_binary` signed comparisons & bitwise ops) and `.mir.s` emission via `native_mir`.
   - Verified live execution parity across BOTH `llvm_mir` (`clang -O3`) and `native_mir` (`grail asm`, zero clang) on real Grail `gcd` (with MIR `OP_ZERO_CHECK` statically proved & eliminated on `while b != 0`, plus cyclic PHI swap lowering!), `max_i64`, and `fma_f32` (`gcd=6 max(-10,5)=5 max(-3,-7)=-3 fma=11.25`).

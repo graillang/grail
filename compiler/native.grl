@@ -26606,6 +26606,10 @@ fn bool_store(c: &mut C, slot: u64, value: bool) {
     }
     stack_slot(&mut c, slot);
     o(&mut c, "\n");
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_bool := c.mb.mod_mir.types.t_bool;
+        mir_bridge::emit_const_int(&mut c.mb, slot, t_bool, value.u64(), 0);
+    }
     return;
 }
 // One IEEE binary64 operation on the words in %rax (left) and %rcx (right), result in %rax: 123 add,
@@ -26698,7 +26702,21 @@ fn float_emit(c: &mut C, id: u64, lhs: u64, rhs: u64) -> u64 {
         get(&mut c, rhs, "%rcx");
     }
     float_text(&mut c, id);
-    return save(&mut c);
+    s := save(&mut c);
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_f64 := c.mb.mod_mir.types.t_f64;
+        t_i64 := c.mb.mod_mir.types.t_i64;
+        if id == 123 { mir_bridge::emit_binop(&mut c.mb, s, mir::OP_FADD, t_f64, lhs, rhs, 0, 0); }
+        else if id == 124 { mir_bridge::emit_binop(&mut c.mb, s, mir::OP_FSUB, t_f64, lhs, rhs, 0, 0); }
+        else if id == 125 { mir_bridge::emit_binop(&mut c.mb, s, mir::OP_FMUL, t_f64, lhs, rhs, 0, 0); }
+        else if id == 126 { mir_bridge::emit_binop(&mut c.mb, s, mir::OP_FDIV, t_f64, lhs, rhs, 0, 0); }
+        else if id == 127 { mir_bridge::emit_fcmp(&mut c.mb, s, mir::FCC_OLT, t_f64, lhs, rhs, 0); }
+        else if id == 128 { mir_bridge::emit_fcmp(&mut c.mb, s, mir::FCC_OEQ, t_f64, lhs, rhs, 0); }
+        else if id == 129 { mir_bridge::emit_unary(&mut c.mb, s, mir::OP_FSQRT, t_f64, lhs, 0); }
+        else if id == 130 { mir_bridge::emit_cast(&mut c.mb, s, mir::OP_INT_TO_FLOAT, t_i64, t_f64, lhs, 0); }
+        else if id == 131 { mir_bridge::emit_cast(&mut c.mb, s, mir::OP_FLOAT_TO_INT, t_f64, t_i64, lhs, 0); }
+    }
+    return s;
 }
 // A float comparison, 0 or 1: `k` is the operator token and `op` the slot already holding it, which
 // the called form passes. NaN compares false under every operator but `!=`.
@@ -60976,7 +60994,13 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         site_kind(&mut c, 2);
         call_out(&mut c, "rt_abort");
         mark(&mut c, ok);
-        return val(save(&mut c), ty);
+        s := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ty);
+            subop := if k == 43 { mir::OP_ADD } else if k == 45 { mir::OP_SUB } else { mir::OP_MUL };
+            mir_bridge::emit_overflow_binop(&mut c.mb, s, subop, mt, left, right, 0, 0);
+        }
+        return val(s, ty);
     }
     if (k == 47 || k == 37) {
         // Hardware unsigned division; signed operands divide magnitudes and restore the signs.
@@ -61036,7 +61060,14 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
                 mark(&mut c, done);
             }
         }
-        return val(save(&mut c), ty);
+        s := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ty);
+            mir_bridge::emit_zero_check(&mut c.mb, right, mt, 0, 0);
+            mop := if k == 47 { mir::OP_DIV } else { mir::OP_REM };
+            mir_bridge::emit_binop(&mut c.mb, s, mop, mt, left, right, 0, 0);
+        }
+        return val(s, ty);
     }
     if (k == 271) || (k == 272) {
         // A shift by `n < bits` (anything else traps): a left shift drops the bits past the width
@@ -61077,7 +61108,13 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
             on(&mut c, 64 - bits);
             o(&mut c, ",%rax\n");
         }
-        return val(save(&mut c), ty);
+        s := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ty);
+            mop := if k == 271 { mir::OP_SHL } else { mir::OP_SHR };
+            mir_bridge::emit_binop(&mut c.mb, s, mop, mt, left, right, 0, 0);
+        }
+        return val(s, ty);
     }
     if (k == 42) && (signed != 0) {
         ok := label(&mut c);
@@ -61085,7 +61122,12 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         site_kind(&mut c, 2);
         call_out(&mut c, "rt_abort");
         mark(&mut c, ok);
-        return val(save(&mut c), ty);
+        s := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ty);
+            mir_bridge::emit_overflow_binop(&mut c.mb, s, mir::OP_MUL, mt, left, right, 0, 0);
+        }
+        return val(s, ty);
     }
     code := int_code(&mut c, ty);
     op := imm(&mut c, k);
@@ -70730,8 +70772,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         get(&mut c, zero, "%rcx");
         get(&mut c, operand.t, "%rax");
         o(&mut c, "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n");
+        s := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_bool_not(&mut c.mb, s, operand.t, 0);
+        }
         ty := bool_type(&mut c);
-        return val(save(&mut c), ty);
+        return val(s, ty);
     }
     if k == 126 {
         advance(&mut c);
@@ -70767,7 +70813,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         o(&mut c, "movabsq $");
         on(&mut c, mask);
         o(&mut c, ",%rcx\nxorq %rcx,%rax\n");
-        return val(save(&mut c), ot);
+        s := save(&mut c);
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mt := mir_ty(&mut c, ot);
+            mir_bridge::emit_unary(&mut c.mb, s, mir::OP_BITNOT, mt, operand.t, 0);
+        }
+        return val(s, ot);
     }
     if (k == 45) && (c.raw == 0) {
         // Unary minus: negative literals (default i64, adopt a signed context) or signed values.
@@ -74036,6 +74087,9 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 if branchy {
                                     o(&mut c, "testq %rax,%rax\n");
                                     short_jump(&mut c, k, short);
+                                    if c.quiet == 0 {
+                                        mir_bridge::emit_branch_if(&mut c.mb, t, k != 273, short, 0);
+                                    }
                                 } else {
                                     get(&mut c, zero, "%rcx");
                                     o(&mut c, "cmpq %rcx,%rax\n");
@@ -74073,6 +74127,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                     get(&mut c, right.t, "%rax");
                                     o(&mut c, "testq %rax,%rax\n");
                                     short_jump(&mut c, k, short);
+                                    if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, right.t, k != 273, short, 0); }
                                     // Both operands ran: true for `&&`, false for `||`; cut short, the
                                     // other.
                                     bool_store(&mut c, result, k == 273);
@@ -80085,6 +80140,9 @@ fn statement_body(c: &mut C) {
         if range != 0 {
             get(&mut c, v.t, "%rax");
             i = save(&mut c);
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_copy_slot(&mut c.mb, i, v.t, mir_ty(&mut c, range_ty), 0);
+            }
             range_at = c.pos;
             // A literal start takes the bound's integer type (`for i in 0..n` with `n: i64`, or
             // `-2..2i32`): ranges count over every integer type, checked against that type's range.
@@ -80114,6 +80172,9 @@ fn statement_body(c: &mut C) {
             }
             get(&mut c, limit.t, "%rax");
             e = save(&mut c);
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_copy_slot(&mut c.mb, e, limit.t, mir_ty(&mut c, range_ty), 0);
+            }
         } else {
             if arrty != 0 {
                 e = imm(&mut c, array_len(&mut c, arrty));
@@ -80127,6 +80188,9 @@ fn statement_body(c: &mut C) {
                 }
                 get(&mut c, v.t, "%rax");
                 e = save(&mut c);
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_copy_slot(&mut c.mb, e, v.t, mir_ty(&mut c, range_ty), 0);
+                }
             }
             i = imm(&mut c, 0);
         }
@@ -80196,6 +80260,7 @@ fn statement_body(c: &mut C) {
                 get(&mut c, e, "%rax");
                 o(&mut c, "cmpq %rcx,%rax\n");
                 jump(&mut c, "jb", end);
+                if c.quiet == 0 { mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_GT, mir_ty(&mut c, range_ty), i, e, end, 0); }
             }
             mark(&mut c, head);
         } else {
@@ -80221,6 +80286,7 @@ fn statement_body(c: &mut C) {
                 get(&mut c, i, "%rax");
                 o(&mut c, "cmpq %rcx,%rax\n");
                 jump(&mut c, "jae", end);
+                if c.quiet == 0 { mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_GE, mir_ty(&mut c, range_ty), i, e, end, 0); }
             }
         }
         mark := c.locals.len();
@@ -80492,10 +80558,12 @@ fn statement_body(c: &mut C) {
             get(&mut c, i, "%rax");
             o(&mut c, "cmpq %rcx,%rax\n");
             jump(&mut c, "je", end);
+            if c.quiet == 0 { mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_EQ, mir_ty(&mut c, range_ty), i, e, end, 0); }
         }
         o(&mut c, "incq ");
         stack_slot(&mut c, i);
         c.out.push(10);
+        if c.quiet == 0 { mir_bridge::emit_inc_slot(&mut c.mb, i, mir_ty(&mut c, range_ty), 0); }
         jump(&mut c, "jmp", head);
         mark(&mut c, end);
         // Run to the end, a consuming loop has moved every result out of the vector it releases.
