@@ -20,14 +20,14 @@ construction is:
 
 ```grl
 o: dyn Shape = Rect { w: 3, h: 4 };   // the cast: the box is built here, its vtable registered
-r: rc::Rc<dyn Shape> = rc::new(o);    // the handle owns the box
-a: rc::Arc<dyn Shape> = rc::arc_new(o2);
+r: rc::Rc<dyn Shape> = rc::Rc::new(o);    // the handle owns the box
+a: rc::Arc<dyn Shape> = rc::Arc::new(o2);
 ```
 
 An explicit type argument spells the same thing in one line:
-`rc::new<dyn Shape>(Rect { w: 3, h: 4 })`.
+`rc::Rc<dyn Shape>::new(Rect { w: 3, h: 4 })`.
 
-Writing `r: rc::Rc<dyn Shape> = rc::new(Rect { ... })` is refused today: the call infers `T` from its
+Writing `r: rc::Rc<dyn Shape> = rc::Rc::new(Rect { ... })` is refused today: the call infers `T` from its
 argument (`Rect`), so the result is `Rc<Rect>`. The expected result type fixes only the type
 arguments no argument fixes (`m: [u64: u64] = hashmap::with_seed(5, 6);`), so it does not
 override `Rect` here. The two forms above are the supported spellings.

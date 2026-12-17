@@ -494,7 +494,7 @@ author, recorded here so the stage 2 review checks it.
 - **C (a fixed set of intrinsics).** It is what exists, and section 1.5 is what composing them in a
   library produces: the checks live on the builtin's own argument and are lost one wrapper up. Any
   fixed set also has to grow for each new shape (`Executor.call`, a channel of closures,
-  `Once.get_or_init`, `Condition.wait_with`), and the director has ruled that such a gap is to be
+  `Once.get_or_init`, `Condition.wait`), and the director has ruled that such a gap is to be
   fixed in the language (concurrency-model.md, Q4).
 
 ## 4. Staged plan

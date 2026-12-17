@@ -199,7 +199,7 @@ exhaustive handling with no erasure cost, keep a typed signature like `(InputErr
 ## Optional combinators
 
 `T?` provides methods that transform or unwrap without failing: `is_some`, `is_none`,
-`unwrap_or` (or `??`), `map`, and `ok_or` (which turns `None` into the explicit result union `E!T`).
+`map`, and `ok_or` (which turns `None` into the explicit result union `E!T`).
 `expect(reason)` is the one extraction that fails the task, for invariant bugs.
 
 ## A standard error interface

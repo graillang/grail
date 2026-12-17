@@ -261,7 +261,7 @@ loaded 24-CPU machine.
 | `fetch_add` | 53.1 | 17.1 | 18.5 | 1.84 |
 | `swap` | 50.1 | 17.1 | 17.7 | 2.01 |
 | `compare_exchange` | 36.1 | 24.1 | 2.41 | 2.09 |
-| Mutex `lock_with` round trip | 213.0 | 176.0 | 42.7 | 11.4 |
+| Mutex `lock` round trip | 213.0 | 176.0 | 42.7 | 11.4 |
 | `fetch_add`, 24 jobs on one cell | - | - | 45.1 | 10.7 |
 
 The SC load was a call and an `mfence`, and `fetch_add`/`swap` were a call and a CAS loop; each is

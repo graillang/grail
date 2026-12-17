@@ -165,7 +165,7 @@ Scalars and words; records and record results are stage 3's (below).
    vector, a task, `pool::spawn`'s `Owned` closures, a return) boxes it at that store, exactly as 3a
    boxes a record captured by a closure. The owner drops the captures in place (stage 4's in-place
    drop helper) and nothing is freed. Non-escaping closures, the ones handed to `join`, `with_class`,
-   `parallel_map`, `read_with`, iterators and so on, therefore allocate nothing.
+   `parallel_map`, `read`, iterators and so on, therefore allocate nothing.
 6. **AArch64/RV64 results**: a machine.grl peephole drops `mov x9,x0` after a call and `mov x0,x9`
    before `ret` when the result goes straight back. A full remap is not possible while rdi and rax
    are both live.

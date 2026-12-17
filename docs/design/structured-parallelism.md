@@ -5,24 +5,21 @@
 Everything here is compiled by the sole Grail compiler and executed on x86-64, ARM64 and RV64
 Linux. It is a real multi-threaded runtime, not a sequential stand-in.
 
-## `mutex<T>`
+## `Mutex<T>`
 
 ```grl
-fn add<a>(total:(&mut a num),amount:num)->num{exchange(total,*total+amount);return 0;}
-fn main(){m:=mutex(0);m.lock_with(42,add);}
+use sync;
+fn main() {
+    m := Mutex::new(0);
+    amount := 42;
+    m.lock(|total| { total.* += amount; });
+}
 ```
 
-`mutex(value)` owns its payload. `m.lock_with(context, callback)` locks, passes the callback an
-exclusive typed reference to the payload plus the moved `context`, unlocks, and returns the result.
-The exclusive reference exists only during the call. The compiler rejects callbacks whose result
-contains borrows or whose context type mentions the payload reference's lifetime, so no loan of
-the guarded data can escape the critical section. Only read access to the mutex itself is needed,
-so `(&a mutex<T>)` may be shared between threads; `mutex<T>` is Send+Share when T is Send.
-
-Locking uses a futex (0 unlocked / 1 locked / 2 contended): waiters sleep in the kernel.
-Limitations: payloads cannot contain borrows yet; there is no try-lock, timeout, poisoning or
-lock ordering check. Locking the same mutex again inside its callback deadlocks (not memory
-unsafety). Panics abort the process, so no lock is left held by an unwinding thread.
+`Mutex::new(value)` owns its payload. `m.lock(callback)` locks, lends the callback an exclusive
+reference, unlocks, and returns its owned result. The compiler forbids leaking the reference or
+blocking under the lock. Use `sync::lock_pair` for two locks and see [parking](parking.md) for
+try-lock, deadlines, poisoning and recovery.
 
 ## `[K: V]` maps (lib/hashmap.grl, lib/hash.grl)
 
@@ -38,7 +35,7 @@ while one is live. Not yet: an entry API and random default seeds.
 
 ## `concurrent_map::Map<K,V>` (DashMap-style)
 
-Sixteen `mutex<[K: V]>` shards selected by an independently keyed hash. All
+Sixteen `RwLock<[K: V]>` shards selected by an independently keyed hash. All
 operations take `(&a Map)`, so many threads can insert/remove/query concurrently; only keys
 on the same shard contend. Values never leave a shard lock as references (insert/remove move
 values; `contains`/`len` return numbers). `len` counts shard by shard and is not a linearizable

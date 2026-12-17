@@ -931,7 +931,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
 - **Cancellation:** `scope.cancel()` cancels all tasks in the scope. Waits (`time::sleep_ms`,
   `sync` waits, `chan`, I/O) return `time::WaitError::Cancelled` / `TimedOut` (or
   `io::Error::Cancelled`) rather than killing the stack. CPU loops poll `task::cancelled()` or
-  `task::check()?`; cleanup waits run inside `task::shield(ms, ctx, f)`.
+  `task::check()?`; cleanup waits run inside `task::shield(ms, f)`.
 
 ### Data-Parallelism (`lib/pool`), OS Threads (`lib/thread`), `sync`, and `chan`
 
@@ -945,13 +945,17 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `thread::Local<T>` accessed via `thread::with_current` / `with_current_mut` (unavailable to
   migrating tasks), and `thread::sleep_until(instant)`.
 - **Synchronization (`Mutex<T>`, `Atomic<T>`, `lib/sync`, `lib/concurrent_map`):**
-  - `Mutex<T>` guards data through scoped callbacks — prefer the closure-friendly `m.lock(|v| ...)`
-    by default (`try_lock`, `recover`, `lock_by`, `sync::lock_pair`); `m.lock_with(ctx, cb)`
-    (`try_lock_with`, `recover_with`, `sync::lock_all`) — whose callbacks are checked `@no_block`
-    (E6150) and cannot escape the guarded reference. Holder traps poison the mutex (`is_poisoned()`).
-  - `lib/sync` adds `RwLock` (`read`/`write`/`try_read`/`try_write`/`recover` plus `*_with`),
-    `Condition`, `Latch`, `Barrier`, `Semaphore` (`acquire` and `acquire_with`), `Once`, and
-    `lock_until`.
+  - `use sync;` supplies `m.lock(|v| ...)`, `try_lock`, `recover`, and `lock_until(deadline, f)`
+    on `Mutex<T>`. Use `sync::lock_pair(&a, &b, |x, y| ...)` for two distinct mutexes in address
+    order. A holder trap poisons the mutex (`is_poisoned()`); successful recovery clears the poison.
+  - `RwLock` provides `read`, `write`, `try_read`, `try_write`, `read_until`, `write_until` and
+    `recover`. `Condition.wait(&m, ready, then)` and `wait_until(&m, deadline, ready, then)`
+    recheck `ready` under the lock after waking, then run `then` under that same lock.
+    All safe lock callbacks are checked `no_block` (E6150) and cannot leak the guarded borrow.
+  - `sync` also provides `Latch`, `Barrier`, `Once` and `Semaphore`. The callback passed to
+    `acquire(n, f)` or `acquire_until(n, deadline, f)` runs with permits and may block.
+  - `concurrent_map::Map<K, V>::new()` or `::with_seed(s0, s1)` creates a sharded map; call
+    `insert`, `remove`, `contains` and `len` on the map itself.
   - `Atomic<T>` (`u8..u64`, `i8..i64`, `bool`) is sequentially consistent by default (`load`,
     `store`, `swap`, `compare_exchange`, `compare_exchange_weak`, checked `fetch_add`/`fetch_sub -> T?`,
     wrapping `fetch_wrap_add`/`fetch_wrap_sub`, `fetch_and`/`or`/`xor`/`min`/`max`), with explicit
@@ -977,7 +981,7 @@ fn add(v: &mut u64, n: u64) -> u64 {
 
 fn worker(n: u64, s: &Shared) -> u64 {
     _ := s.hits.fetch_add(1);
-    s.total.lock_with(n, add)
+    s.total.lock(|v| add(v, n))
 }
 
 fn run_scope<sc>(scope: &sc Scope<&Shared>, s: &Shared) -> u64 {

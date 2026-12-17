@@ -118,7 +118,7 @@ Probed the same way, because a list of gaps that omits what works reads as if th
 worse than it is. **Verified working** (do not "fix" these): or-patterns (`1 | 2 => ...`), struct
 destructuring in a `match` arm (`P { x, y } => ...`), slice and string ranges (`v[1..3]`,
 `s[1..3]`), `format` with width and alignment (`"{:>6}|{:<4}|{:^5}"`), a hashmap literal indexed
-directly (`m["b"] = 2`, with `use hashmap;`), `Option` combinators (`is_some`, `unwrap_or`),
+directly (`m["b"] = 2`, with `use hashmap;`), `Option` combinators (`is_some`, `map`),
 closures capturing their environment, range patterns (`0..5 => ...`), `if let Some(v) = x`, tuples
 returned and read as `t.0`/`t.1`, and `v.sort()` with `use vecs;`.
 

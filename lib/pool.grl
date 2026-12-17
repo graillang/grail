@@ -8,7 +8,7 @@ module pool;
 // two jobs can see is what the language says they may: read-only data classified shareable. On top
 // of that stage 2 adds one primitive whose inputs are *constructed* disjoint - `par_chunks_mut` hands
 // each job an exclusive `&mut [T]` over its own region of the caller's slice - and a job handle,
-// `spawn`/`wait`, for the two-statement form. No reference ever crosses a job boundary.
+// `spawn`/`job.join()`, for the two-statement form. No reference ever crosses a job boundary.
 //
 // What the checker enforces here, and what it still does not:
 //   - checked, structurally, through the compiler's transferable/shareable classification: the item,
@@ -31,7 +31,7 @@ module pool;
 //     anything, so the classification above is exactly as strong as the safe surface over it. And
 //     two jobs writing the same OS descriptor is not a data race any type system can catch; it stays
 //     a documented hazard.
-//   - a job handle (`spawn`/`wait`) *is* a job that outlives the statement that started it, and its
+//   - a job handle (`spawn`/`job.join()`) *is* a job that outlives the statement that started it, and its
 //     shape is what keeps that sound: the closure's captures are moved into the job (heap-owned, so
 //     no frame is reachable), a callback that captured a *borrow* is refused, the result is an owned
 //     value that cannot hold borrows, and the handle is move-only with a drop that waits - one wait
@@ -50,7 +50,7 @@ module pool;
 // `par_split` and `par_for_zip` hand it over as the fork's callback: a callback that synchronizes
 // (atomics, locks, channels) or reads the outside world (clocks, I/O, randomness) is refused, and
 // one that passes makes the call's result, and its failure - the lowest failing piece's - the same
-// on any number of workers. `join`, `spawn` and `wait` make no such promise.
+// on any number of workers. `join`, `spawn` and `job.join()` make no such promise.
 //
 // A named `fn` passed where a `Fn` is expected needs the type arguments written out
 // (`pool::spawn<u64>(work)`, `pool::run<u64>(n, work)`) - a `fn` value and an `Fn` signature
@@ -316,7 +316,7 @@ pub fn with_class<A: Send + Owned>(class: Class, f: Fn<Send>() -> A) -> A {
     parallel_class(code, f)
 }
 
-// A job handle: `spawn` starts a job and returns it, `wait` takes its result. This is spawn-then-wait
+// A job handle: `spawn` starts a job and returns it, `job.join()` takes its result. This is spawn-then-wait
 // outside a structured call, so the caller can do other work (or start a second job) between the
 // two, and the handle may outlive the frame it was made in - its captures were moved into it and its
 // result comes back owned. The compiler refuses a callback that captured a borrow, because the
@@ -324,7 +324,4 @@ pub fn with_class<A: Send + Owned>(class: Class, f: Fn<Send>() -> A) -> A {
 // dropping it instead of waiting on it waits and discards, so a job never outlives its last owner.
 pub fn spawn<R: Send + Owned>(f: keep FnMut<Send, Owned>() -> R) -> Job<R> {
     parallel_spawn(f)
-}
-pub fn wait<R: Send + Owned>(job: Job<R>) -> R {
-    job.join()
 }

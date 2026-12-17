@@ -111,7 +111,7 @@ fn bump(s: &mut [u64], depth: u64) {
 ```
 
 `parallel_spawn(f)` returns a `Job<R>` you can wait on later with `job.join()`, or
-`pool::spawn`/`pool::wait`. A handle may outlive the statement that made it, and even the frame: its
+`pool::spawn`/`job.join()`. A handle may outlive the statement that made it, and even the frame: its
 captures were moved into the job and its result comes back owned, so nothing it holds is frame
 memory. The compiler refuses a callback that captured a *borrow* (the handle's type records no such
 lifetime; the error spells the capture list that moves the values in, such as
@@ -122,19 +122,21 @@ result, so a job is never left running with no owner.
 {{example:pool-job-handle}}
 
 In the `concurrency` example above, four tasks each increment an `Atomic` counter and a
-`Mutex`-protected total 1000 times. The `Atomic` uses `fetch_add`; the `Mutex` can be used with
-closure-friendly `m.lock(|v| { v.* += n; v.* })` (or explicit-context `lock_with(context, callback)`),
-which gives the callback exclusive access to the payload only while the lock is held. The compiler
-rejects callbacks that try to return or stash a reference to the guarded value, so the lock cannot be
-bypassed later. The callback also cannot block: it cannot take another lock, join, park or sleep,
-which the compiler proves as it proves `@no_block`, so no lock is ever held across a wait.
-Every other callback that runs under a lock is bounded `no_block` the same way: `m.try_lock`,
-`m.recover`, `sync::lock_pair`, `sync::lock_all`, `try_lock_with`, `lock_until`, `recover_with`,
-`RwLock`'s `read`/`write` (and `*_with`) forms, `Semaphore::acquire`, and both callbacks of
-`Condition::wait_with`.
+`Mutex`-protected total 1000 times. The `Atomic` uses `fetch_add`. With `use sync;`,
+`shared.total.lock(|v| { v.* += 1; })` gives the callback exclusive access to the payload only
+while the lock is held. A closure can capture the amount to add. It cannot return or stash a
+reference to the guarded value, take another lock, join, park or sleep. The compiler checks
+`no_block` for `lock`, `try_lock`, `recover`, `sync::lock_pair`, the `RwLock` read and write
+operations, and both callbacks of `Condition.wait(&m, ready, then)`. The condition checks `ready`
+under the lock, releases it while waiting, and runs `then` under the lock when ready.
+
+Use `lock_until(deadline, f)`, `read_until`, `write_until` or
+`wait_until(&m, deadline, ready, then)` for a cancellable wait with a deadline. A semaphore's
+`acquire(n, f)` or `acquire_until(n, deadline, f)` holds permits, not a lock: `f` can block.
+
 Waiting threads sleep in the kernel (futex) instead of spinning. To hold two locks at once, take them
-together with `sync::lock_pair(&a, &b, |x, y| ...)` or `sync::lock_all(&a, &b, context, callback)`:
-both lock them in one order (by address) whatever order they are named in, so two tasks locking the
+together with `sync::lock_pair(&a, &b, |x, y| ...)`:
+it locks them in one order (by address) whatever order they are named in, so two tasks locking the
 same pair cannot deadlock each other.
 
 ### Atomics and memory orderings
@@ -286,7 +288,7 @@ fn fetch(n: u64, c: u64) -> u64 {
 }
 ```
 
-Cleanup that must still wait runs in `task::shield(ms, ctx, f)`: inside it, waits ignore the
+Cleanup that must still wait runs in `task::shield(ms, f)`: inside it, waits ignore the
 cancellation and answer `TimedOut` once `ms` have passed.
 
 Deadlines belong to scopes, not to calls. `task_scope(context, body, ms)` gives the scope a deadline
@@ -372,9 +374,9 @@ latency is the operating system's and yours, not the scheduler's. It reaches the
   the process alive (the exit-time allocation check is not made in that case - the thread's
   allocations are still its own).
 - **A failure is contained**, exactly like a task's: the thread's stack is discarded whole, the
-  thread ends, `try_join` returns the `TaskFailure` and `join` re-raises it. What the dead frames
-  held stays held - a `Mutex` locked inside `lock_with` on that stack is never unlocked, for a
-  thread as for a task - so contain failures you expect, do not rely on them. On the main thread a
+  thread ends, `try_join` returns the `TaskFailure` and `join` re-raises it. The runtime poisons a mutex
+  held by the failed thread and releases it after outstanding borrowers finish. Use `m.recover(f)`
+  to repair the payload and clear the poison. On the main thread a
   failure still ends the process.
 - **`Config`** asks the OS for a stack size, a set of processors and a priority, and those are
   contracts: when the OS refuses one, `spawn` returns a `thread::Error` saying which and why, and
@@ -441,4 +443,4 @@ What it still does not do: there are no dependency edges between jobs, and a gra
 work because there is one queue class.
 `docs/design/parallelism.md` states each of those with the reason.
 
-**Try it:** remove `shared.total.lock_with(1, add);` and compare the two totals.
+**Try it:** remove `shared.total.lock(|v| { v.* += 1; });` and compare the two totals.

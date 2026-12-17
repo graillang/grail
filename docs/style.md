@@ -194,7 +194,7 @@ where dropping the failure is the decision, and say why when it is not obvious.
 
 **Live.** A task's waits answer `time::WaitError!T` (`Cancelled`, `TimedOut`), distinct from end of
 file, and never end the task: hand the answer up with `?` and let the task return. Cleanup that
-must still wait goes in `task::shield(ms, ctx, f)`.
+must still wait goes in `task::shield(ms, f)`.
 
 ## Ownership, borrows and places
 
@@ -326,12 +326,11 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   `pool::reduce` join every worker before they return, so workers may borrow from the caller.
   Splits depend on length and grain only, so results don't depend on the core count.
 - **Live.** `thread::spawn` is for a dedicated OS thread; tasks always run on the green scheduler.
-- **Live.** Share through `Mutex<T>` (prefer `lock(|v| ...)` by default; use `lock_with(ctx, cb)` only for explicit-context callbacks), `RwLock<T>` (`read`/`write`),
+- **Live.** Share through `Mutex<T>` (`use sync;`, then `m.lock(|v| ...)`), `RwLock<T>` (`read`/`write`),
   `Atomic<T>` and `rc::Arc<T>`. The bounds are `Send` (may move to another thread), `Share` (may be
   used from several at once) and `Owned` (holds no borrow).
 - **Live.** A lock callback cannot block: no other lock, join, park or sleep inside `lock`,
-  `lock_with`, `sync::lock_pair`, or `sync::lock_all`. Take two locks together with `sync::lock_pair`
-  or `sync::lock_all`.
+  `read`, `write` or `sync::lock_pair`. Take two locks together with `sync::lock_pair`.
 - **Live.** Atomics are sequentially consistent by default. A weaker order is spelled and justified
   in a comment.
 - **Live.** Atomic `fetch_add` and `fetch_sub` are checked: they return `Some(previous)`, or `None`

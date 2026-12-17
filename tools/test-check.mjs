@@ -43,7 +43,7 @@ const longCases = new Set([
   'f32-shortest-printing-matches-rust', 'stdmap-btree-stress-and-shrink', 'f32-round-hardware-matches-reference',
   'mutex-no-lost-wakeup-stress', 'sync-condition-ping-pong-no-lost-wakeup', 'drop-deep-list-loop',
   'drop-deep-option-loop', 'drop-deep-vector-loop', 'drop-left-deep-tree', 'drop-left-deep-both-sides',
-  'sync-lock-all-opposite-orders', 'pool-failure-reports-lowest-piece', 'drop-deep-vector-first-element',
+  'sync-lock-pair-opposite-orders', 'pool-failure-reports-lowest-piece', 'drop-deep-vector-first-element',
   'drop-deep-vector-word-elements',
 ]);
 // Cases longer than even the long budget, with why: outside the checked subset by their size.

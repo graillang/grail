@@ -278,7 +278,7 @@ one. The twins:
 - **join**: `rayon::join` / `tbb::parallel_invoke`, 100k times with trivial halves, from the main
   thread and (rivals only; sched.grl has no such row) from inside the pool.
 - **spawn and wait**: a scope with one spawn (rayon) / `task_group::run` + `wait` (oneTBB), against
-  Grail's `pool::spawn` + `pool::wait`.
+  Grail's `pool::spawn` + `job.join()`.
 - **burst**: 100k spawns into one scope or task group, then all waited for.
 - **fib(32)**: serial, and by nested join with the cutoff at 12 (28,656 joins), from the main
   thread and from inside a task.

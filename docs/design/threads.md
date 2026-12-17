@@ -36,11 +36,11 @@ Three things follow from that one decision:
 
 What a contained failure does *not* do, stated because it is the cost of not unwinding:
 
-- **A `Mutex` held inside `lock_with` is not unlocked by the thread's code.** The unlock was in a
+- **A `Mutex` held inside `lock` is not unlocked by the thread's code.** The unlock was in a
   frame that no longer exists, so the runtime settles it by the rule a failing task follows
   ([parking.md](parking.md), "Failure while holding"): the mutex is poisoned and its waiters fail at
   once, the thread's scoped children are drained, and only then is the lock released. The next
-  `lock_with` fails with "mutex poisoned"; `sync::recover_with` gets in and clears it. The corpus
+  `lock` fails with "mutex poisoned"; `m.recover` gets in and clears it. The corpus
   case `thread-failure-holding-mutex-poisons-it` pins it for a thread.
 - **A failure inside a callback C called is contained too**, and the C frames between the callback
   and the closure are discarded with the stack - never returned into, exactly as an abort never

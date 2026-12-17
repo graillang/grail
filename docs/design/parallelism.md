@@ -409,8 +409,8 @@ Designed but not observable in safe code yet:
 ## Stage 2 as built
 
 Three additions, all of them compiler surface: `parallel_for_chunks` (disjoint `&mut [T]` chunks),
-`parallel_spawn`/`parallel_join` with a `Job<R>` handle, and the `pool::chunks_mut`, `pool::spawn`,
-`pool::wait` wrappers in `lib/pool.grl`. Stage 1's closure-capture classification (above) landed
+`parallel_spawn`/`parallel_join` with a `Job<R>` handle, and the `pool::chunks_mut` and `pool::spawn`
+wrappers in `lib/pool.grl`. Stage 1's closure-capture classification (above) landed
 first and both new primitives call it.
 
 ### `parallel_for_chunks(&mut [T], chunks, f: Fn(&mut [T]))`

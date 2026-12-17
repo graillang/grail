@@ -19,17 +19,6 @@ pub struct Map<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Own
     seed1: u64
 }
 
-struct Insert<K, V> {
-    key: K,
-    value: V
-}
-
-pub fn with_seed<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned>(
-    seed0: u64,
-    seed1: u64
-) -> Map<K, V> {
-    Map<K, V>::with_seed(seed0, seed1)
-}
 // Shard selection uses an independent key so it does not correlate with in-shard buckets.
 fn shard<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned>(
     map: &Map<K, V>,
@@ -38,34 +27,6 @@ fn shard<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned>(
     hash::hash(key, map.seed0 ^ 0x5555555555555555, map.seed1 ^ 0x2AAAAAAAAAAAAAAA)
         % map.shards.len()
 }
-pub fn insert<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned>(
-    map: &Map<K, V>,
-    key: K,
-    value: V
-) -> V? {
-    map.insert(key, value)
-}
-pub fn remove<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned>(
-    map: &Map<K, V>,
-    key: &K
-) -> V? {
-    map.remove(key)
-}
-pub fn contains<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned>(
-    map: &Map<K, V>,
-    key: &K
-) -> bool {
-    map.contains(key)
-}
-// Not a linearizable snapshot while other threads mutate: shards are counted one at a time.
-pub fn len<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned>(
-    map: &Map<K, V>
-) -> u64 {
-    map.len()
-}
-
-// The same map through its type: `Map::new()` (randomly seeded, as a `[K: V]` literal is),
-// `Map::with_seed(s0, s1)`, and `m.insert(k, v)`, `m.remove(&k)`, `m.contains(&k)`, `m.len()`.
 impl<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned> Map<K, V> {
     pub fn new() -> Map<K, V> {
         Map<K, V>::with_seed(hashmap::random_seed(), hashmap::random_seed())
@@ -80,23 +41,24 @@ impl<K: hash::Hash + hash::Equal + Send + Share, V: Send + Share + Owned> Map<K,
     pub fn insert(&self, key: K, value: V) -> V? {
         index := shard(self, &key);
         target := &self.shards[index];
-        target.write_with(Insert { key, value }, |m, job| m.insert(job.key, job.value))
+        target.write([move key, move value] |m| m.insert(key, value))
     }
     pub fn remove(&self, key: &K) -> V? {
         index := shard(self, key);
         target := &self.shards[index];
-        target.write_with(0, |m, unused| m.remove(key))
+        target.write(|m| m.remove(key))
     }
     pub fn contains(&self, key: &K) -> bool {
         index := shard(self, key);
         target := &self.shards[index];
-        target.read_with(0, |m, unused| m.contains(key))
+        target.read(|m| m.contains(key))
     }
+    // Not a linearizable snapshot while other threads mutate: shards are counted one at a time.
     pub fn len(&self) -> u64 {
         mut total := 0;
         for i in self.shards.len() {
             target := &self.shards[i];
-            total += target.read_with(0, |m, unused| m.len());
+            total += target.read(|m| m.len());
         }
         total
     }

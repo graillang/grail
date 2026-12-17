@@ -14,6 +14,17 @@
 
 - **Result conversion (`lib/results.grl`, `lib/core.grl`):** `r.map_err(|e| convert(e))` maps a single failure type while forwarding success unchanged. Chain it with `opt.ok_or(error)` and `?`; both methods preserve linear payloads and return must-handle results.
 
+- **Breaking — use scoped closures throughout `sync` and methods on `concurrent_map::Map`:**
+  - Removed the `Mutex.lock_with` builtin and the `sync` `*_with` and `*_by` forms. Add `use sync;` and pass a closure, e.g. `m.lock(|v| add(v, n))`. Use `lock_until`, `read_until`, `write_until` or `acquire_until` for a deadline. Use `sync::lock_pair` for two locks.
+  - `Condition.wait(&m, ready, then)` and `wait_until(&m, deadline, ready, then)` take two closures. Safe lock callbacks still require `no_block` and owned results. The unsafe ordered-lock helper is now `sync::lock_ordered(&m, f)`.
+  - Replaced `concurrent_map` free functions with `Map::with_seed` and the `insert`, `remove`, `contains` and `len` methods.
+
+- **Breaking — remove redundant stdlib wrappers (`lib/core.grl`, `lib/rc.grl`, `lib/pool.grl`, `lib/task.grl`, `lib/sync.grl`):**
+  - Removed `T?::unwrap_or` and `T?::unwrap_or_else` (use `??`, which is already lazy and supports diverging right-hand sides).
+  - Removed `rc::new`, `rc::arc_new`, and `pool::wait` (use `Rc::new`, `Arc::new`, and `job.join()`).
+  - Simplified `task::shield(ms, ctx, f)` to `task::shield(ms, f)` (closures capture directly).
+  - Removed `lib/sync.grl` free-function mirrors (`sync::lock`, `try_lock`, `recover`, `try_lock_with`, `recover_with`, `is_poisoned`, `lock_until`, `rwlock`, `condition`, `latch`, `barrier`, `semaphore`, `once`) and `sync::lock_all` (use inherent methods, `Type::new`, and `sync::lock_pair`).
+
 - **Breaking — convert spec keywords to attributes and collapse `task_fail` into `panic` (`compiler/`, `lib/`, docs, tests):**
   - Replaced bare `action`, `invariant`, and `witness` declaration keywords with `@action`, `@invariant`, and `@witness` attributes on ordinary `fn` declarations (removing 3 contextual keywords; `grail sim` and `grail verify` are unchanged).
   - Removed the redundant non-diverging `task_fail(msg)` built-in; use `panic(msg)` everywhere (same task failure kind `13`, same containment at `try_join`, and properly diverges).

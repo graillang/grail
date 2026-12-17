@@ -55,9 +55,8 @@ The CPU column of that benchmark (2.7 s for 735 ms at 8 contenders) is the 40-tr
 queue lock under a lock that is held for a few hundred nanoseconds and taken 160000 times; it is a
 pathological row on purpose, and tuning the spin is left for measurements on a frame workload.
 
-The `lock_with` lowering is unchanged (lock, call, unlock); the runtime calls changed meaning.
-`lib/sync.grl` adds `try_lock_with`, `recover_with` and `is_poisoned`. (`lock_until` comes with
-deadlines in push B.)
+`lib/sync.grl` implements `lock` (lock, call, unlock), `try_lock`, `recover`, `is_poisoned`
+and `lock_until` on the built-in `Mutex<T>`.
 
 ## Failure while holding: poison, drain, release
 
@@ -67,14 +66,14 @@ list** (block word 32; a mutex's link is word 16 of its own block - one holder, 
 it in two steps around the drain of scoped threads, task scopes and outstanding job forks:
 
 1. Before the drain, `rt_held_poison(block, site)` marks every mutex on the list **poisoned** with the
-   failing statement's site and wakes every waiter without the lock. The next `lock_with`,
-   `try_lock_with` or `lock_until` fails its caller - contained like any failure - with `mutex
+   failing statement's site and wakes every waiter without the lock. The next `lock`,
+   `try_lock` or `lock_until` fails its caller - contained like any failure - with `mutex
    poisoned: its holder failed at FILE:LINE:COL`, and so does a woken waiter (it asks for the lock
    with flag 2, which answers 5 for a poisoned lock that is still held). A borrower the drain waits
    for may be one of those waiters; it fails instead of waiting for a release that comes after the
    drain (`sched-fail-holding-mutex-while-borrower-waits`).
 2. After the drain, `rt_held_settle(block, site)` releases everything on the list. Only then may
-   `sync::recover_with`, which waits for the release, expose the guarded data to recovery, or the
+   `m.recover`, which waits for the release, expose the guarded data to recovery, or the
    stack be discarded; it gives access and clears the poison when its callback returns.
 
 Neither step allocates or parks: they unlink, flag, wake and release, and a release takes the queue
@@ -114,8 +113,8 @@ waker got to it first the grant stands and the wait succeeds.
 
 What the waiter sees:
 
-- A LONG wait (`time::sleep_ms`, `thread::sleep_until`, `Condition.wait_with`, `Latch.wait`,
-  `Barrier.wait`, `Semaphore.acquire_with`, `Once.get_or_init` while another initialises, a
+- A LONG wait (`time::sleep_ms`, `thread::sleep_until`, `Condition.wait`, `Latch.wait`,
+  `Barrier.wait`, `Semaphore.acquire`, `Once.get_or_init` while another initialises, a
   channel's `send`, `recv` and `select`) answers `R |? time::WaitError`, and the `_until` forms also
   stop at a deadline of their own. The task goes on: it returns normally, so the values in its
   frames are dropped and a mutex it holds is released, not poisoned.
@@ -125,12 +124,12 @@ What the waiter sees:
   file, a closed peer or a short write. `host::tcp_accept` and `host::tcp_connect` answer -ETIMEDOUT
   or -ECANCELED.
 - `task::check()` and `task::cancelled()` read the same chain without waiting.
-- `task::shield(ms, ctx, f)` runs cleanup that must still wait: a shield record ends the chain, so
+- `task::shield(ms, f)` runs cleanup that must still wait: a shield record ends the chain, so
   `f`'s waits ignore the scopes' cancellation and deadlines and answer TimedOut `ms` after the shield
   began. A task that fails inside a shield frees it as it ends.
-- A plain LOCK wait (`lock_with`, `read_with`, `write_with`) is not cancellable: it is bounded by its
+- A plain LOCK wait (`lock`, `read`, `write`) is not cancellable: it is bounded by its
   holder's progress, and cancelling a task that holds lock A while it waits for B would leave A
-  poisoned. `sync::lock_until`, `read_until`, `write_until` are the cancellable forms.
+  poisoned. `m.lock_until`, `read_until`, `write_until` are the cancellable forms.
 - `join` (of a task or a thread) is not cancellable: it is how a scope winds down.
 - A thread has no scope and is never cancelled; it has deadlines.
 - A job (any wait inside a parallel region) does not wake for its scope's cancellation: a job runs
@@ -142,9 +141,9 @@ What the waiter sees:
 | type | blocks on | failure while holding | Send / Share |
 |---|---|---|---|
 | `Mutex<T>` (builtin) | lock | released, poisoned | as before |
-| `sync::lock_all(&a, &b, ctx, f)` | both locks, taken in address order | both released, poisoned | - |
+| `sync::lock_pair(&a, &b, f)` | both locks, taken in address order | both released, poisoned | - |
 | `RwLock<T>` | read / write, writer-preferring | writer: released, poisoned; reader: released | `unsafe struct ...: transferable, shareable` - each type argument must classify too, so Share needs `T: Share` |
-| `Condition` | `wait_with(&m, ctx, ready, then)` | (holds the mutex only inside `then`) | transferable, shareable |
+| `Condition` | `wait(&m, ready, then)` | holds the mutex for `ready` and `then` | transferable, shareable |
 | `Latch`, `Barrier` | until zero / until a round completes (one leader) | - | transferable, shareable |
 | `Semaphore` | FIFO permits | permits returned | transferable, shareable |
 | `Permit` (from `try_acquire`) | - | returned | neither: it holds a private unclassified handle, so the permits stay with the execution whose failure returns them |
@@ -152,11 +151,11 @@ What the waiter sees:
 
 Callbacks borrow for the call only (plain `Fn` / `FnMut` parameters) and results are `R: Owned`, so
 the guarded payload cannot leave a callback. No callback that runs while a lock is held can block
-(G4): `lock_with`, `sync::lock_all`, `try_lock_with`, `lock_until` and `recover_with`; `RwLock`'s
-`read_with`, `write_with`, their `try_` and `_until` forms and `recover_with`; and both callbacks of
-`Condition::wait_with` and `wait_until`. Their parameters are `Fn<no_block>` / `FnMut<no_block>`,
+(G4): `lock`, `sync::lock_pair`, `try_lock`, `lock_until` and `recover`; `RwLock`'s
+`read`, `write`, their `try_` and `_until` forms and `recover`; and both callbacks of
+`Condition::wait` and `wait_until`. Their parameters are `Fn<no_block>` / `FnOnce<no_block>`,
 so the compiler proves it where the callback is passed, and no lock is held across a wait. Only
-`sync::lock_ordered_with` (unsafe) is unbounded. Closure-bounds note 2.10: none of these types stores a
+`sync::lock_ordered` (unsafe) is unbounded. Closure-bounds note 2.10: none of these types stores a
 closure, behind a raw pointer or otherwise - each callback is called inside the method that
 received it - so neither rule is needed; `Thread<R>` is `Owned` by construction.
 

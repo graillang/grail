@@ -178,16 +178,16 @@ fn snooze(step: u64) -> u64 {
     step + 1
 }
 
-fn idle(g: &mut u64, unused: u64) -> u64 {
+fn idle(g: &mut u64) -> u64 {
     0
 }
 // The gate's payload counts wake-ups. A thread about to park reads it, looks at the ring once more,
 // and sleeps only until it changes; a waker bumps it under the gate before notifying. So a wake-up
 // that lands between the look and the sleep is seen either by the look or by the count.
-fn peek(g: &mut u64, unused: u64) -> u64 {
+fn peek(g: &mut u64) -> u64 {
     g.*
 }
-fn bump(g: &mut u64, unused: u64) -> u64 {
+fn bump(g: &mut u64) -> u64 {
     g.* = g.*.wrap_add(1);
     0
 }
@@ -199,7 +199,7 @@ struct Selector {
 }
 impl Selector {
     fn fire(&self) {
-        self.gate.lock_with(0, bump);
+        self.gate.lock(bump);
         self.wake.notify_all();
     }
 }
@@ -227,7 +227,7 @@ fn remove_selector(list: &mut u64[], at: u64) -> u64 {
     }
     0
 }
-fn fire_selectors(list: &mut u64[], unused: u64) -> u64 {
+fn fire_selectors(list: &mut u64[]) -> u64 {
     for i in list.len() {
         selector_at(list[i]).fire();
     }
@@ -290,54 +290,53 @@ impl<T> Channel<T> {
     // uncontended hand-off still locks nothing.
     fn wake_receiver(&self) {
         if self.cell(WAITING_RECEIVERS).load() != 0 {
-            self.gate.lock_with(0, bump);
+            self.gate.lock(bump);
             self.receivers.notify_one();
             // The selectors, then each one's gate: the order this module keeps (selector_at).
             unsafe {
-                sync::lock_ordered_with(&self.selectors, 0, fire_selectors);
+                sync::lock_ordered(&self.selectors, fire_selectors);
             }
         }
     }
     fn wake_sender(&self) {
         if self.cell(WAITING_SENDERS).load() != 0 {
-            self.gate.lock_with(0, bump);
+            self.gate.lock(bump);
             self.senders.notify_one();
         }
     }
     fn park_receiver(&self) -> time::WaitError!() {
         self.cell(WAITING_RECEIVERS).fetch_add(1).expect("fetch_add succeeds");
         defer self.cell(WAITING_RECEIVERS).fetch_sub(1).expect("fetch_sub succeeds");
-        seen := self.gate.lock_with(0, peek);
+        seen := self.gate.lock(peek);
         if !self.can_recv() {
             self
                 .receivers
-                .wait_with(&self.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
+                .wait(&self.gate, |g| g.* != seen, idle)?;
         }
         ()
     }
     fn park_sender(&self) -> time::WaitError!() {
         self.cell(WAITING_SENDERS).fetch_add(1).expect("fetch_add succeeds");
         defer self.cell(WAITING_SENDERS).fetch_sub(1).expect("fetch_sub succeeds");
-        seen := self.gate.lock_with(0, peek);
+        seen := self.gate.lock(peek);
         if !self.can_send() {
             self
                 .senders
-                .wait_with(&self.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
+                .wait(&self.gate, |g| g.* != seen, idle)?;
         }
         ()
     }
     fn park_receiver_until(&self, deadline: time::Instant) -> time::WaitError!() {
         self.cell(WAITING_RECEIVERS).fetch_add(1).expect("fetch_add succeeds");
         defer self.cell(WAITING_RECEIVERS).fetch_sub(1).expect("fetch_sub succeeds");
-        seen := self.gate.lock_with(0, peek);
+        seen := self.gate.lock(peek);
         if !self.can_recv() {
             self
                 .receivers
                 .wait_until(
                     &self.gate,
                     deadline,
-                    seen,
-                    |g: &u64, was: &u64| -> bool g.* != was.*,
+                    |g| g.* != seen,
                     idle
                 )?;
         }
@@ -352,15 +351,14 @@ impl<T> Channel<T> {
     fn park_sender_until(&self, deadline: time::Instant) -> time::WaitError!() {
         self.cell(WAITING_SENDERS).fetch_add(1).expect("fetch_add succeeds");
         defer self.cell(WAITING_SENDERS).fetch_sub(1).expect("fetch_sub succeeds");
-        seen := self.gate.lock_with(0, peek);
+        seen := self.gate.lock(peek);
         if !self.can_send() {
             self
                 .senders
                 .wait_until(
                     &self.gate,
                     deadline,
-                    seen,
-                    |g: &u64, was: &u64| -> bool g.* != was.*,
+                    |g| g.* != seen,
                     idle
                 )?;
         }
@@ -370,12 +368,12 @@ impl<T> Channel<T> {
     pub fn close(&self) {
         was := self.cell(TAIL).fetch_or(self.mark);
         if (was & self.mark) == 0 {
-            self.gate.lock_with(0, bump);
+            self.gate.lock(bump);
             self.receivers.notify_all();
             self.senders.notify_all();
             // The selectors, then each one's gate: the order this module keeps (selector_at).
             unsafe {
-                sync::lock_ordered_with(&self.selectors, 0, fire_selectors);
+                sync::lock_ordered(&self.selectors, fire_selectors);
             }
         }
     }
@@ -385,10 +383,10 @@ impl<T> Channel<T> {
     }
     fn watch_recv(&self, at: u64) {
         self.cell(WAITING_RECEIVERS).fetch_add(1).expect("fetch_add succeeds");
-        self.selectors.lock_with(at, add_selector);
+        self.selectors.lock(|list| add_selector(list, at));
     }
     fn unwatch_recv(&self, at: u64) {
-        self.selectors.lock_with(at, remove_selector);
+        self.selectors.lock(|list| remove_selector(list, at));
         self.cell(WAITING_RECEIVERS).fetch_sub(1).expect("fetch_sub succeeds");
     }
 }
@@ -622,7 +620,7 @@ pub fn select2<A: Owned, B: Owned>(
     loop {
         // Counted (watch_recv) before this read, and tried after it: a hand-off that lands after
         // the tries moves the gate, so the wait below sees it - the park_receiver argument.
-        seen := sel.gate.lock_with(0, peek);
+        seen := sel.gate.lock(peek);
         a_closed := a.is_closed();
         b_closed := b.is_closed();
         for k in 2 {
@@ -647,12 +645,11 @@ pub fn select2<A: Owned, B: Owned>(
                 .wait_until(
                     &sel.gate,
                     time::at_ns(until),
-                    seen,
-                    |g: &u64, was: &u64| -> bool g.* != was.*,
+                    |g| g.* != seen,
                     idle
                 )?;
         } else {
-            sel.wake.wait_with(&sel.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
+            sel.wake.wait(&sel.gate, |g| g.* != seen, idle)?;
         }
     }
 }
@@ -684,7 +681,7 @@ pub fn select_any<T: Owned>(
     }
     mut turn := 0;
     loop {
-        seen := sel.gate.lock_with(0, peek);
+        seen := sel.gate.lock(peek);
         mut closed := 0;
         for k in n {
             i := (k + turn) % n;
@@ -706,12 +703,11 @@ pub fn select_any<T: Owned>(
                 .wait_until(
                     &sel.gate,
                     time::at_ns(until),
-                    seen,
-                    |g: &u64, was: &u64| -> bool g.* != was.*,
+                    |g| g.* != seen,
                     idle
                 )?;
         } else {
-            sel.wake.wait_with(&sel.gate, seen, |g: &u64, was: &u64| -> bool g.* != was.*, idle)?;
+            sel.wake.wait(&sel.gate, |g| g.* != seen, idle)?;
         }
     }
 }

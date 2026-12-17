@@ -171,7 +171,7 @@ P2  pool spawn+wait x200000: 2139 ms = 10695 ns each
     task spawn+join (sequential) x200000: 1544 ms = 7720 ns each
     task spawn burst then join x200000: 403 ms = 2015 ns each
     fib(32) serial 9 ms; nested pool::join cutoff 12 (28656 joins) 271 ms; equal=true
-P3  holder sleeps 300 ms inside lock_with, 8 tasks wait for the lock: wall 301 ms
+P3  holder sleeps 300 ms inside ordered lock, 8 tasks wait for the lock: wall 301 ms
     real 0m0.302s  user 0m3.808s  sys 0m0.628s
 P4  workers=24: a 10 ms ticker task beside 24 tasks that each wait for a 300 ms pool job: worst tick gap 307 ms
     workers=2 (taskset -c 0,1): ... worst tick gap 310 ms
@@ -510,17 +510,17 @@ to know which. Lists are guarded by a word lock held for a few instructions.
 
 | Primitive | API (module `sync` / `chan`) | Task (or job) that must wait | Thread that must wait |
 |---|---|---|---|
-| `Mutex<T>` | `lock_with(ctx, f)` (unchanged), `try_lock_with` | brief spin, then parks; unlock hands off to the first waiter. Replaces spin-yield [P3] | brief spin, futex |
-| `RwLock<T>` | `read_with(ctx, f)`, `write_with(ctx, f)` | parks; writer-preferring so a frame's writer is not starved | futex |
-| `Condition` | `wait_with(&mutex, ctx, ready: Fn((&T), C)->bool, then: Fn((&mut T), C)->R) -> R`; `notify_one`, `notify_all` | parks with the mutex released, re-acquires, re-tests `ready` | futex |
+| `Mutex<T>` | `lock(f)`, `try_lock` | brief spin, then parks; unlock hands off to the first waiter. Replaces spin-yield [P3] | brief spin, futex |
+| `RwLock<T>` | `read(f)`, `write(f)` | parks; writer-preferring so a frame's writer is not starved | futex |
+| `Condition` | `wait(&mutex, ready, then) -> time::WaitError!R`; `notify_one`, `notify_all` | parks with the mutex released, re-acquires, re-tests `ready` | futex |
 | `Once<T>` | `get_or_init(f: Fn()->T) -> (&T)` | parks until the initialiser finishes | futex |
 | `Latch` | `Latch::new(n)`, `count_down()`, `wait()` | parks until zero | futex |
 | `Barrier` | `Barrier::new(n)`, `wait() -> bool` (true for one leader) | parks until `n` arrive | futex |
-| `Semaphore` | `acquire_with(n, ctx, f)`, `try_acquire(n) -> Permit?` | parks FIFO | futex |
+| `Semaphore` | `acquire(n, f)`, `try_acquire(n) -> Permit?` | parks FIFO | futex |
 | `chan::bounded<T>(cap)` | `send(v) -> bool`, `recv() -> T?`, `try_send`, `try_recv`, `recv_until(deadline)`; `Sender<T>` clonable, closes when the last one drops | sender parks when full, receiver when empty | futex |
 | `chan::spsc<T>(cap)` | `try_send(v) -> T?` (gives the value back when full), `try_recv() -> T?`; optional `recv()` | wait-free; `recv()` parks | wait-free; `recv()` futex |
 
-- Guards stay callback-scoped, as `lock_with` is today: a guard value that could be held across
+- Guards stay callback-scoped, as `lock` is today: a guard value that could be held across
   a migration is the worker-affine-guard problem `concurrency-v1.md` leaves open; a callback makes
   it unrepresentable. `Condition` follows the same shape, which also removes the "forgot to re-test
   the predicate" bug.

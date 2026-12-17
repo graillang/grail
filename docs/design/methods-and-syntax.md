@@ -128,7 +128,7 @@ text constant yields a new owned `string`. Computed constant expressions are fut
 
 ## Optional values (`lib/core.grl`)
 
-`T?` supports `is_some()`, `is_none()`, `unwrap_or(fallback)`, `map(f)` and `ok_or(error)`.
+`T?` supports `is_some()`, `is_none()`, `?? fallback`, `map(f)` and `ok_or(error)`.
 The `is_*` methods borrow; the others consume the value. Unions are matched by member type or
 propagated with `?`, rather than using `Result` methods.
 

@@ -151,7 +151,7 @@ pub static LOG: Mutex<Log> = Mutex(Log::new());     // lazy: built on first use,
 static TALLY: thread::Local<Tally> = thread::local(Tally::new);  // lazy; per-thread values via Ctx
 
 fn word(i: u64) -> u64 { return ROUND_K[i]; }      // a borrow of the static: no copy, no allocation
-fn note(s: &[u8]) { LOG.lock_with(|log| log.push(s)); }
+fn note(s: &[u8]) { LOG.lock(|log| log.push(s)); }
 ```
 
 - **Where**: module level, after optional `pub`; `pub` exports it exactly like a function.
@@ -332,7 +332,7 @@ Stage 3 rewrites `lib/thread.grl`'s comment and its tests to declare their `Loca
 
 - **Effects.** A baked read adds no edge. A lazy read adds an edge to `NAME.init` (recorded by
   `call_out` like any call, so `fx_end`'s count stays exact) and to the failure entry (cycle, read
-  after drop). Result: `@no_alloc fn f() { LOG.lock_with(...) }` is refused with
+  after drop). Result: `@no_alloc fn f() { LOG.lock(...) }` is refused with
   `f -> LOG.init -> Log::new -> rt_alloc`; `@no_panic` refuses every lazy read. That is the truth: the
   first read on some path does allocate. A frame loop that wants `@no_alloc` passes the handle in or
   uses a baked static. No exemption for "already warmed", which the compiler cannot prove.
@@ -340,7 +340,7 @@ Stage 3 rewrites `lib/thread.grl`'s comment and its tests to declare their `Loca
   N:7493). It is sound because a static is immutable as a binding: `ROUND_K.len()` cannot change, so
   no kill rule is needed, and a shadowing local hides it like any name. A baked integer static may
   also contribute its value as a fact (`PAGE_MASK == 4095`), the way a literal does; values behind a
-  `Mutex` are never terms (they are only reached inside `lock_with`).
+  `Mutex` are never terms (they are only reached inside `lock`).
 
 ## 8. Alternatives considered
 

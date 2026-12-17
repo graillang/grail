@@ -130,7 +130,7 @@ constructors, accessors, and declared defaults with `..`), and extensible enums 
 | **Math, hashing & randomness** | `float.grl`, `math.grl`, `rand.grl`, `sha256.grl`, `xxhash.grl` | Correctly-rounded decimal float parsing, fdlibm elementary math & reduction trees, OS CSPRNG & deterministic Xoshiro256** `Rng`, FIPS 180-4 SHA-256, XXH64/XXH3. |
 | **OS, filesystem, time & authority** | `authority.grl`, `env.grl`, `fs.grl`, `io.grl`, `process.grl`, `time.grl`, `tz.grl` | Capability-gated `Authority`, CLI args & env vars, filesystem & linear `File`, `io::Error`, subprocesses & linear `Child`, monotonic/wall clocks & `WaitError`, TZif/POSIX time zones. |
 | **Networking & TLS** | `dns.grl`, `ip.grl`, `net.grl`, `socket.grl`, `tls.grl` | Stub DNS resolver, IPv4/IPv6 parsing & formatting, TCP `TcpStream`/`TcpListener`, raw TCP/UDP `socket`, OS-backed TLS client/streams. |
-| **Concurrency & scheduling** | `chan.grl`, `sched.grl`, `sync.grl`, `task.grl`, `thread.grl` | Bounded MPMC channels & `select`, scheduler configuration, `RwLock`/`Condition`/`Latch`/`Barrier`/`Semaphore`/`Once`/`lock_all`, task cancellation & `shield`, dedicated OS threads, `thread::scope`, and `thread::Local`. |
+| **Concurrency & scheduling** | `chan.grl`, `sched.grl`, `sync.grl`, `task.grl`, `thread.grl` | Bounded MPMC channels & `select`, scheduler configuration, `RwLock`/`Condition`/`Latch`/`Barrier`/`Semaphore`/`Once`/`lock_pair`, task cancellation & `shield`, dedicated OS threads, `thread::scope`, and `thread::Local`. |
 | **Testing & hot reload** | `property.grl`, `reload.grl` | Generated property tests with shrinking and replay; versioned hot-reload state schemas and worker sessions. |
 
 ### Tier B: Extra / Unstable Modules — Extraction Candidates Before `1.0` (9 modules)

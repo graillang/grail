@@ -17978,8 +17978,6 @@ const CALL_NO_SUSPEND: u64 = 268435456;
 const CALL_NO_HOST: u64 = 536870912;
 const CALL_BOUNDS: u64 = 1056964608;
 const FX_EDGE_INVOKE: u64 = 34359738368;
-// The invocation obligation of a lock_with callback, reported as a lock rule (G4).
-const FX_EDGE_LOCK: u64 = 68719476736;
 // An unknown edge (a call through a bounded callable) that cannot suspend its task.
 const FX_EDGE_NO_SUSPEND: u64 = 137438953472;
 // A runtime call whose one call it cannot name is the element dropper it is handed (`truncate`,
@@ -20694,7 +20692,7 @@ fn lifetime_parameters(c: &mut C) {
                         }
                         // `T: linear` admits results and linear types: the body is checked as if every `T` must be
                         // consumed, so it never drops one implicitly.
-                        if (same(constraint, "linear") || (same(constraint, "any") && same(c.module, "core"))) && !is(&mut c, "::") {
+                        if same(constraint, "linear") && !is(&mut c, "::") {
                             bit = 32;
                         }
                         if same(constraint, "Ordinal") && !is(&mut c, "::") && (c.ordinal_iface != 0) {
@@ -34046,9 +34044,6 @@ fn builtin_method_name(c: &mut C, k: u64, name: &[u8]) -> bool {
     if k == 26 {
         return same(n, "to_vec") || same(n, "as_cfn") || same(n, "is_null");
     }
-    if k == 13 {
-        return same(n, "lock_with");
-    }
     if k == 38 {
         return same(n, "into_inner") || same(n, "as_ref") || same(n, "as_mut");
     }
@@ -44680,13 +44675,6 @@ fn fx_cleanup_report(c: &mut C) {
             what = copy_bytes("may perform ambient host I/O: ");
             push_bytes(&mut what, fx_chain_host(&mut c, to - 1, 8));
         }
-        if (what.len() != 0) && ((kind & FX_EDGE_LOCK) != 0) {
-            mut help := copy_bytes("it runs while the mutex is held, so it cannot lock, join, park or sleep, and this one ");
-            push_bytes(&mut help, what);
-            push_bytes(&mut help, "; take two locks together with `sync::lock_all`");
-            diag_help(&mut c, help);
-            fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("a lock_with callback must not block"));
-        }
         if what.len() != 0 {
             mut help := u8[];
             mut bound := copy_bytes("Fn<");
@@ -53409,7 +53397,7 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             reborrow := reborrow_argument(&mut c);
             // Whether a parameter is lent depends on its declared closure type alone (no `Owned`, no
             // region), not on the call's bindings: a closure for a generic callee whose type arguments
-            // are not all fixed yet (`wait_with<a, T, C, R>` before `then` fixes R) is lent too.
+            // are not all fixed yet (`Condition.wait<T, R>` before `then` fixes R) is lent too.
             if (argi < count) && (c.raw == 0) && lent_parameter(&mut c, c.params[template_first + argi]) {
                 c.lent_arg_at = astart + 1;
             }
@@ -59033,7 +59021,7 @@ fn fx_parallel_dispatch(c: &mut C, fty: u64, name: &[u8], args: u64[]) -> u64 {
     return slot;
 }
 // A runtime call that drops elements through the dropper it is handed (FX_EDGE_DROPS): the dropper
-// is recorded as this body's own call, so a lock_with callback that shortens a vector of records is
+// is recorded as this body's own call, so a lock callback that shortens a vector of records is
 // judged by what their drops do, not refused for the runtime's call through a value.
 fn fx_drop_dispatch(c: &mut C, dropper: &[u8], name: &[u8], args: u64[]) -> u64 {
     if dropper.len() == 0 {
@@ -65272,121 +65260,6 @@ fn mutex_type(c: &mut C, payload: u64) -> u64 {
     }
     return intern(&mut c, 13, payload);
 }
-// m.lock_with(context, callback): exclusive payload access exists only for the callback's
-// duration. The callback is capture-free; its result and context cannot carry the payload loan.
-fn mutex_method(c: &mut C, value: Val, name: &[u8]) -> Val {
-    if !same(name, "lock_with") {
-        fail(&mut c, "unknown Mutex method (expected `lock_with`, or `use sync;` for `lock`/`try_lock`/`recover`/`lock_by`)");
-    }
-    cell := value.t;
-    payload := ty_arg(&mut c, value.ty);
-    observe(&mut c, cell);
-    mut keeper := 0;
-    if c.raw == 0 {
-        target := place_of(&mut c, cell);
-        ty := reference_type(&mut c, value.ty, 0);
-        o(&mut c, "leaq ");
-        stack_slot(&mut c, cell);
-        o(&mut c, ",%rax\n");
-        keeper = save(&mut c);
-        borrow_reference(&mut c, keeper, ty, cell, target, 0);
-    }
-    context := expr(&mut c, 0);
-    expect(&mut c, ",");
-    // G4: a lock callback cannot block - it cannot lock, join, park or sleep - so no lock is ever
-    // held across a wait. A named function takes the `fn<no_block>` bound here and is proven once
-    // effects are solved (E6150); a function value must carry the bound in its type.
-    bounded := intern_args(&mut c, 12, 0, CALL_NO_BLOCK, u64[], u64[]);
-    edges_before := c.fx_edge_from.len();
-    callee := expr_expected(&mut c, 0, bounded);
-    for e in c.fx_edge_from.len() - edges_before {
-        at := edges_before + e;
-        if (c.fx_edge_kind[at] & FX_EDGE_INVOKE) != 0 {
-            c.fx_edge_kind[at] = c.fx_edge_kind[at] | FX_EDGE_LOCK;
-        }
-    }
-    expect(&mut c, ")");
-    input := callee.t;
-    function := deref(&mut c, callee);
-    fty := function.ty;
-    if ty_kind(&mut c, fty) != 12 {
-        fail(&mut c, "lock_with requires a callable");
-    }
-    if (c.raw == 0) && ((ty_mode(&mut c, fty) & CALL_NO_BLOCK) == 0) {
-        diag_help(&mut c, "name the function, or bound the value's type `fn<no_block>`; to hold two locks use `sync::lock_all`");
-        fail(&mut c, "a lock_with callback must not block");
-    }
-    signature := type_args(&mut c, fty);
-    result := ty_arg(&mut c, fty);
-    if signature.len() != 2 {
-        fail(&mut c, "lock_with callback takes (ref_mut payload, context)");
-    }
-    guard := signature[0];
-    expected := signature[1];
-    if (ty_kind(&mut c, guard) != 7) || (ty_mode(&mut c, guard) == 0) {
-        fail(&mut c, "lock_with callback must take an exclusive payload reference");
-    }
-    inner := ty_arg(&mut c, guard);
-    require_type(&mut c, inner, payload);
-    require_type(&mut c, context.ty, expected);
-    if contains_borrow(&mut c, result, 0) {
-        fail(&mut c, "lock_with result cannot contain borrows");
-    }
-    loan := type_regions(&mut c, guard);
-    carried := type_caps(&mut c, expected, 0);
-    if intersects(&loan, &carried) {
-        fail(&mut c, "lock_with context cannot carry the guarded payload lifetime");
-    }
-    observe(&mut c, function.t);
-    get(&mut c, function.t, "%rax");
-    target := save(&mut c);
-    kind := ty_kind(&mut c, context.ty);
-    if (kind == 5) || (kind == 7) || (kind == 27) {
-        observe(&mut c, context.t);
-    }
-    if kind == 7 {
-        place := target_of(&mut c, context.t);
-        capture_authority(&mut c, place);
-    }
-    // The callback owns the context and may store it in the guarded payload, which outlives this
-    // call: a context hiding a loan is refused as any argument to such a parameter is.
-    refuse_hidden_loan_argument(&mut c, context.t, context.ty, expected);
-    held := move_value(&mut c, context);
-    heldslot := held.t;
-    move_out(&mut c, held);
-    observe(&mut c, cell);
-    invoke(&mut c, "rt_mutex_lock", one(cell));
-    get(&mut c, cell, "%rax");
-    o(&mut c, "leaq 8(%rax),%rax\n");
-    held_at := save(&mut c);
-    pointer := word_reference(&mut c, held_at, payload);
-    get(&mut c, pointer, "%rdi");
-    get(&mut c, heldslot, "%rsi");
-    // A framed result of more than two words is written to a destination passed after the declared
-    // arguments (call_dest, docs/design/unboxed-values.md 3c). The callback's two declared words are
-    // payload and context, so the destination rides in the third argument register. Without it the
-    // callback wrote its result through whatever %rdx already held (an Option<record> result
-    // segfaulted; the u64? and bare-record shapes hid it). Set before the callee, whose load goes
-    // through %rax.
-    dest := call_dest(&mut c, result);
-    if dest != 0 {
-        get(&mut c, dest, "%rdx");
-    }
-    get(&mut c, target, "%rax");
-    call_slot_out(&mut c, "call *%rax\n", "a call through a value the compiler did not name");
-    // The callback's result as any call's is: a framed one in registers or its box (save_result).
-    slot := save_result(&mut c, result);
-    invoke(&mut c, "rt_mutex_unlock", one(cell));
-    own(&mut c, slot, result);
-    if keeper != 0 {
-        index := resource(&mut c, keeper);
-        release(&mut c, index - 1);
-    }
-    release_temporary(&mut c, input);
-    close_loans(&mut c);
-    return val(slot, result);
-}
-// The element types an `Atomic<T>` holds: what fits one aligned word and has no drop.
 // ---- SIMD vector types (docs/design/simd.md) ------------------------------------------------------
 // Kind 36: `f32x4`, `f32x8`, `f64x2`, `f64x4`, `i32x4`, `i32x8` and the masks `m32x4`, `m32x8`,
 // `m64x2`, `m64x4`. The element is the type's argument (f32, f64 or i32; a mask's lanes are i32 or
@@ -68898,9 +68771,6 @@ fn collection_method(c: &mut C, value: Val) -> Val {
     }
     if k == 36 {
         return simd_method(&mut c, val(xt, xty), name);
-    }
-    if k == 13 {
-        return mutex_method(&mut c, val(xt, xty), name);
     }
     if k == 21 {
         single := is_f32(&mut c, xty);
@@ -78364,7 +78234,7 @@ fn narrowed_origin(c: &mut C, l: u64) -> u64 {
 // Whether the narrowed name just read (the token before c.pos) is used as the optional it narrows
 // rather than as its value: where an optional is expected (an argument, a binding or a result of
 // type `T?`), unwrapped again (`a?`, `a ?? b`, `a.expect(..)`), tested against `None`, given an
-// optional's method (`a.is_some()`, `a.unwrap_or(..)`), or taken apart (`match a`, `if let Some(x) = a`). Code
+// optional's method (`a.is_some()`, `a.ok_or(..)`), or taken apart (`match a`, `if let Some(x) = a`). Code
 // written before narrowing uses the name only in these ways, and keeps compiling as it did.
 fn narrowed_as_optional(c: &mut C, expected: u64) -> bool {
     if (expected != NO_TYPE) && (expected != 0) && is_option_storage(&mut c, expected) {
@@ -78379,7 +78249,7 @@ fn narrowed_as_optional(c: &mut C, expected: u64) -> bool {
     }
     if is(&mut c, ".") && is_at(&mut c, p + 2, "(") {
         if is_at(&mut c, p + 1, "is_some") || is_at(&mut c, p + 1, "is_none")
-            || is_at(&mut c, p + 1, "expect") || is_at(&mut c, p + 1, "context") || is_at(&mut c, p + 1, "unwrap_or")
+            || is_at(&mut c, p + 1, "expect") || is_at(&mut c, p + 1, "context")
             || is_at(&mut c, p + 1, "map") || is_at(&mut c, p + 1, "ok_or")
             || is_at(&mut c, p + 1, "to_result") {
             return true;
@@ -92887,7 +92757,7 @@ pub fn main() -> u64 {
     host_fn_unsafe(&mut c, "thread_refail", 0);
     host_fn_unsafe(&mut c, "thread_reraise", 0);
     host_fn_unsafe(&mut c, "thread_forget_failure", 0);
-    // The Mutex operations lib/sync.grl adds beside the builtin lock_with (runtime.grl, "Mutex<T>"):
+    // The Mutex operations in lib/sync.grl (runtime.grl, "Mutex<T>"):
     // each takes the address of a mutex block.
     host_fn_unsafe(&mut c, "mutex_try_lock", 0);
     host_fn_unsafe(&mut c, "mutex_lock", 0);
