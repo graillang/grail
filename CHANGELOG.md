@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Point an unproved `u64` arithmetic operation in `@no_panic` at the operator and suggest
+  guarding it or handling `None` from the corresponding checked method.
+
 - Prove increments on values read from a `&u64` or `&mut u64` without restating the type.
   `examples/locked_ticket.grl` combines a fallible lock callback with ordinary file cleanup.
 
