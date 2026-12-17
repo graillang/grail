@@ -9675,7 +9675,14 @@ fn f_host_shield_end(r: u64) -> u64 {
 //       neither side sizes the area from what it reads. 240 bytes of payload and a 16-byte block
 //       header are exactly one 256-byte size class, so an area one word short would write into the
 //       block that follows - which is the overrun that once landed on the next block's header.
-// A failed task has no result: word 80 is never written and its dropper is never called.
+// A task returning more than two words writes into a destination allocated by its adapter.
+// Remember it before user code runs: if the task fails, its stack will not return the pointer.
+// Word 80 is zero at spawn. On success rt_task_finish publishes this same box as the result.
+fn rt_task_result_alloc(bytes: u64) -> u64 {
+    dest := rt_alloc(bytes);
+    raw_store(rt_current() + 80, dest);
+    return dest;
+}
 fn rt_task_spawn(s: u64, f: u64, object: u64, dropper: u64) -> u64 {
     t := rt_task_record_new();
     raw_store(t + 40, f);
@@ -9705,11 +9712,13 @@ fn rt_task_spawn(s: u64, f: u64, object: u64, dropper: u64) -> u64 {
 // that nobody slept in. 1 marks the word taken: whoever comes after the publish finds the task done.
 fn rt_task_published(t: u64) -> u64 {
     // A failed scoped task never returned through rt_job_boxed. Borrowers are now
-    // drained and its stack is gone. Free only the environment allocation: captures
-    // may already have moved, so running their destructors here would be unsound.
+    // drained and its stack is gone. Free the environment storage, not its captures:
+    // they may already have moved, so running their destructors here would be unsound.
     // A pool runner (kind 3) uses word 48 for a job argument instead.
     if (raw_load(t + 160) != 0) && (raw_load(t + 104) != 3) {
         rt_free(raw_load(t + 48));
+        // A failed task has no initialized result. Free only the pending destination, never drop it.
+        rt_free(raw_load(t + 80));
     }
     rt_shield_unwind(t);
     rt_test_finished(t);

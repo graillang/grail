@@ -54546,7 +54546,8 @@ fn fn_value_decl(c: &mut C) -> u64 {
 // (needs_dest). The adapter calls the function and returns a box holding the result. `kind` 0: the
 // first argument addresses a cell holding the function, and the rest shift down one register; 1: a
 // closure, whose first argument addresses the slot holding the object (word 0 the code), passed
-// unchanged. `args` is how many arguments the function itself receives. One per shape, shared.
+// unchanged; 2: the same closure ABI for a scoped task whose large return needs a destination
+// tracked across a trap. `args` is how many arguments the function itself receives. One per shape.
 fn result_adapter(c: &mut C, kind: u64, args: u64, words: u64) -> u8[] {
     mut name := copy_bytes("grail_result_adapter_");
     decimal(&mut name, kind);
@@ -54825,7 +54826,11 @@ fn emit_box_thunks(c: &mut C) {
         if big {
             o(&mut c, "movq $");
             on(&mut c, words * 8);
-            o(&mut c, ",%rdi\ncall rt_alloc\nmovq %rax,-40(%rbp)\n");
+            if kind == 2 {
+                o(&mut c, ",%rdi\ncall rt_task_result_alloc\nmovq %rax,-40(%rbp)\n");
+            } else {
+                o(&mut c, ",%rdi\ncall rt_alloc\nmovq %rax,-40(%rbp)\n");
+            }
         }
         o(&mut c, "movq -8(%rbp),%rdi\nmovq -16(%rbp),%rsi\nmovq -24(%rbp),%rdx\nmovq -32(%rbp),%rcx\n");
         if kind == 0 {
@@ -59696,7 +59701,8 @@ fn spawn_builtin(c: &mut C, scope: Val) -> Val {
     if (c.raw == 0) && framed(&mut c, result) {
         words := record_words(&mut c, base_type(&mut c, result));
         o(&mut c, "leaq ");
-        push_bytes(&mut c.out, result_adapter(&mut c, 1, 1, words));
+        adapter_kind := if words > 2 { 2 } else { 1 };
+        push_bytes(&mut c.out, result_adapter(&mut c, adapter_kind, 1, words));
         o(&mut c, "(%rip),%rax\n");
         entry = save(&mut c);
     }

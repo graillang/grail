@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Reclaim the destination buffer for large results when a scoped task traps. This does not
+  unwind abandoned stack frames or run cleanup on a partially initialized result.
+
 - Show how to end `errdefer` before a fallible consuming operation, both in the moved-value
   diagnostic and `grail explain E6202`. `fs::write_atomic` uses this pattern to close once,
   preserve the first error and remove the temporary file only before rename succeeds.
