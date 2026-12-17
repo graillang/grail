@@ -625,9 +625,11 @@ own hoist without knowing which block dominates which. Both are fixable and neit
 
 The two things F1 does leave behind are worth keeping: the fact table now carries a *pointer* type
 with its element width, which is the half of the design that outlives this attempt, and
-`--verify-facts` checks it -- including `cap >= len`, the check that makes a
-vector-fact-on-a-descriptor abort rather than corrupt a length, exercised by
-`tools/test-facts.mjs`'s `--f1-what=2` case.
+`--verify-facts` checks it. Reject a null or misaligned address *before* loading the fields:
+otherwise LLVM can optimise the failure path away as undefined behaviour. For vectors also
+check `cap >= len`. This is a consistency check, not proof that the word points to a live vector.
+`tools/test-facts.mjs` forges a header on a scalar zero (`--f1-what=2`) and, separately, a
+stable slice on a vector that changes length (`--f1-what=5`). Both abort at the read.
 
 ### Implemented: the range fact (F3)
 
@@ -1095,8 +1097,8 @@ an `f32`". Four independent nets, cheapest first:
 
 1. **`--verify-facts`**, a compiler flag that makes the lifter emit a checked use of every fact it
    consumes, all cold:
-   - `header(W)`: `and i64 %w, 7 == 0`, `%w != 0`, and for a vector `cap >= len` (a `header(24)`
-     fact wrongly attached to a view would read uninitialised `+16` and fail this);
+   - `header(W)`: `and i64 %w, 7 == 0` and `%w != 0` before the first load, then `cap >= len`
+     for a vector;
    - element pointer `data + i*W`: `%w >= %data` and `%w < %data + len*W` -- this is exactly the
      descriptor-validity check stage 2b deleted from `runtime.grl`, restored where the fact is
      claimed, so it costs nothing in a release build;
@@ -1164,7 +1166,7 @@ construction.
 - *A view is not a vector.* `rt_slice`/`rt_vslice` write `+0` and `+8` only, so `+16` of a descriptor
   is uninitialised. A `header(24)` fact on a view is the one way a fact reads memory that the
   untyped lowering never reads (today nothing reads `+16` of a view because `rt_push` only runs on
-  vectors). `what` distinguishes them and `--verify-facts`' `cap >= len` check catches a mixup.
+  vectors). `what` must distinguish them. A spurious `cap` may happen to pass `cap >= len`.
 - *Reference tagging.* Stage 2a's tagged (narrow) references set bit 63 of an element pointer. A
   *header* pointer is never tagged, so a fact on a slot holding a reference-to-element (`what = 6`)
   must not be confused with a header; element-pointer facts carry `what = 6` and the lifter must test

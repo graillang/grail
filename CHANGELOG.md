@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Check for null or misaligned sequence headers before loading through them
+  under LLVM `--verify-facts`. Report the failing statement without attributing
+  a runtime frame to a neighbouring function.
+
 - Do not read the header of a loop-local vector before the first
   iteration assigns it. This also fixes a false LLVM `--verify-facts` abort
   when iterating over owned vectors.

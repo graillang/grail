@@ -26,7 +26,7 @@ const ok = (name, condition, detail = '') => {
   console.log(`FAIL ${name}${detail ? `: ${detail}` : ''}`);
 };
 const run = (argv) => {
-  const result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 * 1024 });
   if (result.error) throw result.error;
   return result;
 };
@@ -140,21 +140,19 @@ ok('--verify-facts emits the header checks', /icmp ne i64 %t\d+, 0/.test(f1ir) &
 ok('--verify-facts emits the element-range check', /icmp ult i64 %t\d+, %t\d+/.test(f1ir));
 
 // ---- a deliberately wrong fact must abort, not print a plausible number ----
-// `--f1-what=N` is a test aid that records the wrong kind for every binding. Claiming a vector
-// header for a slot that holds something else makes the `cap >= len` check read `+16` of a word
-// that is not a header, which is exactly the failure mode `--verify-facts` exists for.
-const wrong = build('f1-wrong', 'f1_header.grl', { backend: 'llvm', verifyFacts: true, extra: ['--f1-what=2'] });
+// Claim the scalar zero is a vector header. The null check must precede
+// the load: after a null load LLVM can optimize away the failure branch.
+const wrong = build('f1-wrong', 'f1_scalar.grl', { backend: 'llvm', verifyFacts: true, extra: ['--f1-what=2'] });
 const wrongRun = run([wrong.exe]);
-ok('a wrong fact aborts under --verify-facts', wrongRun.status !== 0,
-  `exit ${wrongRun.status}, printed ${JSON.stringify(wrongRun.stdout.trim())}`);
+ok('a wrong fact aborts under --verify-facts', wrongRun.status === null && wrongRun.signal === 'SIGABRT' && /error: runtime abort\n --> .*f1_scalar\.grl:4:5\n/.test(wrongRun.stderr),
+  `exit ${wrongRun.status}, ${wrongRun.stderr}`);
 ok('the right facts do not abort', run([f1checked.exe]).status === 0);
 
 // ---- SEQ-STABLE: a slice's descriptor is read once per function, and a forged claim aborts ----
 // docs/design/release-builds-and-parity.md. A slice (`&[T]`, `&mut [T]`) gets the F1 kind 5, its
 // `data` is loaded as a pointer at the one write of its slot, and every element address in the
-// function is a `getelementptr` on it. `--f1-what=5` claims the same of every binding, including a
-// vector that grows inside the loop that reads it; under --verify-facts each access re-reads the
-// header and the first one after the growth aborts.
+// function is a `getelementptr` on it. The verifier compares the hoisted fields against the
+// current ones at each use. Forge a slice fact for a vector whose length has changed below.
 const stableWant = '198.5\n5175\n781\n';
 const stable = build('seq-stable', 'seq_stable.grl', { backend: 'llvm' });
 const stableRun = run([stable.exe]);
@@ -166,10 +164,17 @@ const stableChecked = build('seq-stable-verify', 'seq_stable.grl', { backend: 'l
 const stableCheckedRun = run([stableChecked.exe]);
 ok('slice facts hold under --verify-facts', stableCheckedRun.status === 0 && stableCheckedRun.stdout === stableWant,
   `exit ${stableCheckedRun.status}, printed ${JSON.stringify(stableCheckedRun.stdout)}`);
-const forged = build('seq-stable-forged', 'seq_stable.grl', { backend: 'llvm', verifyFacts: true, extra: ['--f1-what=5'] });
+// Use no scalar locals here: forging *every* slot in seq_stable.grl can abort
+// on a scalar long before the first vector access. Index zero stays in bounds.
+const current = build('seq-current', 'seq_stale.grl', { backend: 'llvm', verifyFacts: true });
+const currentRun = run([current.exe]);
+ok('the truncated vector is readable', currentRun.status === 0 && currentRun.stdout === '1\n', currentRun.stderr);
+const forged = build('seq-stable-forged', 'seq_stale.grl', { backend: 'llvm', verifyFacts: true, extra: ['--f1-what=5'] });
 const forgedRun = run([forged.exe]);
-ok('a forged SEQ-STABLE fact aborts under --verify-facts', forgedRun.status !== 0,
-  `exit ${forgedRun.status}, printed ${JSON.stringify(forgedRun.stdout.trim())}`);
+ok('a forged slice length aborts at the first read, without a spurious caller',
+  forgedRun.status !== 0 && forgedRun.stdout === '' &&
+  /error: runtime abort\n --> .*seq_stale\.grl:5:5\n/.test(forgedRun.stderr) &&
+  !/called from .*seq_stale\.grl:[45]:|runtime\.grl/.test(forgedRun.stderr), forgedRun.stderr);
 
 // ---- the range fact: a proved index, the check removed, and the check put back ----
 // `u8[0; 10]` gives the analysis a literal length and `while i < 5` bounds the index, so every access

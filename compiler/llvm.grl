@@ -2483,10 +2483,17 @@ fn verify_fact(l: &mut L, w: &[u8], f: &[u8]) {
     }
     back := word_of_float(&mut l, f);
     same := def(&mut l, "icmp eq i64 {}, {}", &u8[][copy(w), back]);
+    verify_or_abort(&mut l, same);
+    return;
+}
+// Keep the source location on the failure path, just as for an ordinary
+// checked operation. A fact can fail well after it was first established.
+fn verify_or_abort(l: &mut L, ok: u8[]) {
     good := fresh_block(&mut l);
     wrong := fresh_block(&mut l);
-    emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][same, copy(good), copy(wrong)]);
+    emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
     begin_block(&mut l, wrong);
+    site_hint(&mut l);
     emit(&mut l, "call void @\"rt_abort.cold\"() #0", &u8[][]);
     emit(&mut l, "unreachable", &u8[][]);
     begin_block(&mut l, good);
@@ -3156,27 +3163,14 @@ fn header_load(l: &mut L, base: &[u8], off: i64) -> u8[] {
     }
     return def(&mut l, "load i64, ptr {}, align 8", &u8[][p]);
 }
-// --verify-facts, F1: the pointer a fact calls a header is non-null and eight-byte aligned, and a
-// header a fact calls a vector has `cap >= len` at `+16`. That last load is the tripwire: it reads
-// the word a descriptor leaves uninitialised, so a `what` that says vector where the word is a
-// descriptor aborts here instead of corrupting a length later.
-fn verify_header(l: &mut L, w: &[u8], h: &[u8], what: u64, ln: &[u8]) {
+// Check the word before loading through it. A null or unaligned load is
+// already undefined behavior in LLVM; a branch after the load is too late.
+fn verify_header_address(l: &mut L, w: &[u8]) {
     nz := def(&mut l, "icmp ne i64 {}, 0", &u8[][copy(w)]);
     m := def(&mut l, "and i64 {}, 7", &u8[][copy(w)]);
     al := def(&mut l, "icmp eq i64 {}, 0", &u8[][m]);
-    mut ok := def(&mut l, "and i1 {}, {}", &u8[][nz, al]);
-    if what != 5 {
-        cp := header_load(&mut l, h, 16);
-        ge := def(&mut l, "icmp uge i64 {}, {}", &u8[][cp, copy(ln)]);
-        ok = def(&mut l, "and i1 {}, {}", &u8[][ok, ge]);
-    }
-    good := fresh_block(&mut l);
-    wrong := fresh_block(&mut l);
-    emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
-    begin_block(&mut l, wrong);
-    emit(&mut l, "call void @\"rt_abort.cold\"() #0", &u8[][]);
-    emit(&mut l, "unreachable", &u8[][]);
-    begin_block(&mut l, good);
+    ok := def(&mut l, "and i1 {}, {}", &u8[][nz, al]);
+    verify_or_abort(&mut l, ok);
     return;
 }
 // Whether a callee returns an element pointer (`rt_slot*`, `rt_at*`) rather than a value, which is
@@ -3199,13 +3193,7 @@ fn verify_element(l: &mut L, res: &[u8], d: &[u8], ln: &[u8], width: u64) {
     lo_ok := def(&mut l, "icmp uge i64 {}, {}", &u8[][copy(res), copy(d)]);
     hi_ok := def(&mut l, "icmp ult i64 {}, {}", &u8[][copy(res), hi]);
     ok := def(&mut l, "and i1 {}, {}", &u8[][lo_ok, hi_ok]);
-    good := fresh_block(&mut l);
-    wrong := fresh_block(&mut l);
-    emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
-    begin_block(&mut l, wrong);
-    emit(&mut l, "call void @\"rt_abort.cold\"() #0", &u8[][]);
-    emit(&mut l, "unreachable", &u8[][]);
-    begin_block(&mut l, good);
+    verify_or_abort(&mut l, ok);
     return;
 }
 fn copy_width(width: u64) -> u8[] {
@@ -3236,7 +3224,9 @@ fn establish(l: &mut L, k: u64, w: &[u8], tagged: bool) {
         l.elo.push(0);
     }
     l.ehi[k] = 0;
-    what := header_slot_kind(&l, k);
+    if l.verify != 0 {
+        verify_header_address(&mut l, w);
+    }
     h := def(&mut l, "inttoptr i64 {} to ptr", &u8[][copy(w)]);
     mut dp := u8[];
     mut ln := u8[];
@@ -3250,8 +3240,11 @@ fn establish(l: &mut L, k: u64, w: &[u8], tagged: bool) {
     }
     d := def(&mut l, "ptrtoint ptr {} to i64", &u8[][copy(dp)]);
     l.edptr[k] = dp;
-    if l.verify != 0 {
-        verify_header(&mut l, w, h, what, ln);
+    // Only vector headers have a capacity word; a slice has just data and length.
+    if (l.verify != 0) && (header_slot_kind(&l, k) != 5) {
+        cp := header_load(&mut l, h, 16);
+        ge := def(&mut l, "icmp uge i64 {}, {}", &u8[][cp, copy(ln)]);
+        verify_or_abort(&mut l, ge);
     }
     l.edata[k] = d;
     l.elen[k] = ln;
@@ -4275,19 +4268,15 @@ fn hex_digit(n: u64) -> u8 {
 // whose staleness was missed, or a loop region whose header the loop rewrote - aborts here, on the
 // first access after the change.
 fn verify_current(l: &mut L, k: u64) {
-    h := def(&mut l, "inttoptr i64 {} to ptr", &u8[][copy(get_reg(&mut l, "rdi"))]);
+    w := get_reg(&mut l, "rdi");
+    verify_header_address(&mut l, w);
+    h := def(&mut l, "inttoptr i64 {} to ptr", &u8[][w]);
     d := header_load(&mut l, h, 0);
     ln := header_load(&mut l, h, 8);
     sd := def(&mut l, "icmp eq i64 {}, {}", &u8[][d, copy(l.edata[k][..])]);
     sl := def(&mut l, "icmp eq i64 {}, {}", &u8[][ln, copy(l.elen[k][..])]);
     same := def(&mut l, "and i1 {}, {}", &u8[][sd, sl]);
-    good := fresh_block(&mut l);
-    wrong := fresh_block(&mut l);
-    emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][same, copy(good), copy(wrong)]);
-    begin_block(&mut l, wrong);
-    emit(&mut l, "call void @\"rt_abort.cold\"() #0", &u8[][]);
-    emit(&mut l, "unreachable", &u8[][]);
-    begin_block(&mut l, good);
+    verify_or_abort(&mut l, same);
     return;
 }
 fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
@@ -4302,17 +4291,13 @@ fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
         emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
         begin_block(&mut l, wrong);
         // All checked widths report the index and the length, as the native backend's inline check does.
-        if eq(target, "rt_slot") || eq(target, "rt_slot4") || eq(target, "rt_slotb") {
-            l.calls.push(copy("rt_fail"));
-            site_hint(&mut l);
-            emit(
-                &mut l,
-                "call {i64, i64} @\"rt_fail\"(i64 1, i64 {}, i64 {}, i64 0, i64 0, i64 0)",
-                &u8[][copy(i), copy(l.elen[k][..])]
-            );
-        } else {
-            emit(&mut l, "call void @\"rt_abort.cold\"() #0", &u8[][]);
-        }
+        l.calls.push(copy("rt_fail"));
+        site_hint(&mut l);
+        emit(
+            &mut l,
+            "call {i64, i64} @\"rt_fail\"(i64 1, i64 {}, i64 {}, i64 0, i64 0, i64 0)",
+            &u8[][copy(i), copy(l.elen[k][..])]
+        );
         emit(&mut l, "unreachable", &u8[][]);
         begin_block(&mut l, good);
     }
@@ -5277,13 +5262,7 @@ fn unchecked_access(l: &mut L, which: u64) {
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &u8[][copy(hp)]);
         ln := def(&mut l, "load i64, ptr {}, align 8", &u8[][lp]);
         ok := def(&mut l, "icmp ult i64 {}, {}", &u8[][copy(i), ln]);
-        good := fresh_block(&mut l);
-        wrong := fresh_block(&mut l);
-        emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
-        begin_block(&mut l, wrong);
-        emit(&mut l, "call void @\"rt_abort.cold\"() #0", &u8[][]);
-        emit(&mut l, "unreachable", &u8[][]);
-        begin_block(&mut l, good);
+        verify_or_abort(&mut l, ok);
     }
     off := def(&mut l, "mul i64 {}, {}", &u8[][copy(i), copy_width(w)]);
     a := def(&mut l, "add i64 {}, {}", &u8[][d, off]);
