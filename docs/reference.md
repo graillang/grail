@@ -597,7 +597,7 @@ fn main() {
   disambiguating multiple input references or when a struct/enum stores a borrow.
 - **Static lifetime:** `&'static T`, `&'static str`, and `&'static [u8]` denote borrows of static
   read-only storage (such as string/byte literals). `'static` is the **only** lifetime written with
-  a leading tick (writing `&static str` without a tick treats `static` as a user lifetime name).
+  a leading tick (writing `&static str` without a tick or declaring `<static>` is rejected).
   `&'static mut T` does not exist.
 
 ### Linear Types
