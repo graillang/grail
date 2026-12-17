@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Remove redundant bounds checks from guarded SIMD loads and stores again.
+  The validator recognizes built-in vector loads, not user calls named `simd::load` or `simd::store`.
+
 - Encode Borg CPU-port events directly into the request buffer. Use
   `borg_events::encode_stream(events)` instead of the `borg_frames::frames` alias.
 

@@ -1064,10 +1064,13 @@ fn writes_with(t: &lexer::Token[], src: &[u8], braces: &u64[], name: &[u8], lo: 
         if i > 0 {
             p := kind(&t, i - 1);
             if seq {
-                // Only qualified `simd::load(v, i)` / `simd::store(v, i, x)` preserve sequence length.
-                simd := (i > 3) && (p == 40) && (kind(&t, i - 3) == 260) && is_word(&t, &src, i - 4, "simd")
-                    && (is_word(&t, &src, i - 2, "load") || is_word(&t, &src, i - 2, "store"));
-                if ((p == 40) || (p == 44)) && ((n == 41) || (n == 44)) && !simd {
+                // A built-in vector load reads the slice, even on a loop's next iteration.
+                // A module called `simd` or an arbitrary method called `store` proves nothing.
+                load := (i >= 4) && (p == 40) && (n == 44) && (kind(&t, i - 3) == 260)
+                    && (is_word(&t, &src, i - 2, "load") || is_word(&t, &src, i - 2, "load_aligned"))
+                    && ((i == 4) || ((kind(&t, i - 5) != 260) && (kind(&t, i - 5) != 46)))
+                    && lexer::is_simd_name(text(&t, &src, i - 4));
+                if ((p == 40) || (p == 44)) && ((n == 41) || (n == 44)) && !load {
                     return true;
                 }
             } else if ((p == 40) || (p == 44)) && ((n == 41) || (n == 44)) && is_mut_ref_name(&t, &src, i, name) {
@@ -2485,15 +2488,15 @@ fn least_len(facts: &Fact[], len: &[u8]) -> i64 {
 }
 // `T::load(s, i)` / `store(s, i, ..)` of `lanes` elements: i + lanes <= s.len().
 pub fn lanes_ok(t: &lexer::Token[], src: &[u8], braces: &u64[], seq: u64, idx: u64, lanes: u64, contracts: bool) -> bool {
-    if (kind(&t, seq) != 1) || (kind(&t, idx) != 1) || (lanes == 0) {
+    // Check at the first operand: both operands must be bare names, so nothing between
+    // them can change either bound. The store being checked is not an earlier call.
+    if (lanes == 0) || (lanes > 1024) || (idx != seq + 2) || (kind(&t, seq + 1) != 44)
+        || (kind(&t, seq) != 1) || (kind(&t, idx) != 1) {
         return false;
     }
     empty := Fact[];
     none := u8[][];
-    facts := facts_at(&t, &src, &braces, idx, &empty, &none, contracts);
-    if lanes > 1024 {
-        return false;
-    }
+    facts := facts_at(&t, &src, &braces, seq, &empty, &none, contracts);
     return bound(&facts, text(&t, &src, idx), len_of(text(&t, &src, seq))) <= 0 - lanes.i64();
 }
 // A literal index into a fixed array of `n` elements: lanes in `[lit, lit + lanes)` are all below n.

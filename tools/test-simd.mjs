@@ -92,6 +92,12 @@ for (const verifyFacts of [false, true]) {
     ok(`${fn}: ${name} result`, ran.status === 0 && ran.stdout === expected, ran.stderr);
   }
 }
+// Include a direct test of the validator's kill rules, independent of optimiser proposals.
+const validator = compileProgram(compiler, [
+  'tests/simd/validator.grl', 'compiler/lexer.grl', 'compiler/validate.grl',
+].map(file => join(root, file)), work, { name: 'validator', target: 'x86_64', backend: 'native' });
+const validation = spawnSync(validator, [], { encoding: 'utf8' });
+ok('vector reads vs arbitrary calls', validation.status === 0, validation.stderr);
 // A first-lane bound, overflowing guard, underflowing guard, loan, rebind or
 // proof for the wrong slice must not license the access. Each argument selects one failure.
 for (const backend of ['llvm', 'native']) {

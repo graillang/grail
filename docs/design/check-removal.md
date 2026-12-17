@@ -32,8 +32,10 @@ validator then rereads the token stream around that exact access:
 - **No intervening change.** Between where a fact starts to hold and the access, the names it
   relates must not be written or lent. That rules out assignments and compound assignments, `&mut`,
   new bindings (patterns, `for` variables, closure parameters), method calls other than `len()`
-  and `copy()`, and passing a sequence as a bare argument. A loop between the two, or the loop a
-  `for` bound comes from, is scanned as a whole: its next iteration runs the code after the access
+  and `copy()`, and passing a sequence as a bare argument except to a built-in vector load.
+  For a SIMD access with two bare operands, check at the first operand: the current store isn't
+  an intervening call. A loop between the two, or the loop a `for` bound comes from, is
+  scanned as a whole: its next iteration runs the code after the access
   too. Clamping writes keep upper bounds, `push` keeps lower bounds on a length, and a swap of two
   sequences known to be the same length keeps both lengths.
 - **Arithmetic.** It runs its own difference-bound closure (shortest paths over `x - y <= c`, every
