@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Encode Borg CPU-port events directly into the request buffer. Use
+  `borg_events::encode_stream(events)` instead of the `borg_frames::frames` alias.
+
 - Borrow package arguments during planning and deduplicate module
   directories as they are discovered, preserving search order.
 

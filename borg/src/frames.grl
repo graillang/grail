@@ -9,10 +9,9 @@ use core;
 //
 // The wire adds no encoding of its own. An event frame is exactly one encoded event — the tag, the
 // little-endian body length and the body that `borg_events::encode_stream` puts in a journal file —
-// so a frame captured off the socket is a journal a file reader can replay, and `frames(events)` is
-// byte-identical to `encode_stream(events)`. What the transport adds is what a stream needs and a
-// file does not: frame boundaries that arrive a few bytes at a time, a handshake, and refusals that
-// name the connection-level failure instead of the file-level one.
+// so a frame captured off the socket is a journal a file reader can replay. The transport adds
+// frame boundaries that arrive a few bytes at a time, a handshake, and refusals that name the
+// connection-level failure instead of the file-level one.
 //
 //   frame    u8 tag | u32 LE length | length bytes body
 //   tag      0 is a control frame; 1..9 are the event tags `borg_events` defines (five transcript
@@ -236,15 +235,9 @@ fn push_uint(out: &mut u8[], value: u64, width: u64) {
     }
 }
 
-fn push_bytes<a>(out: &mut u8[], bytes: &a [u8]) {
-    for byte in bytes {
-        out.push(byte);
-    }
-}
-
 fn push_text<a>(out: &mut u8[], text: &a [u8]) {
     push_uint(out, text.len(), 4);
-    push_bytes(out, text);
+    out.append(text);
 }
 
 fn copy_optional_number<a>(value: &a (u64?)) -> u64? {
@@ -286,28 +279,21 @@ fn frame_of_body(tag: u64, body: &[u8]) -> u8[] {
     mut out := u8[];
     push_uint(&mut out, tag, 1);
     push_uint(&mut out, body.len(), 4);
-    push_bytes(&mut out, body);
+    out.append(body);
     return out;
 }
 
 fn control(op: u64, body: &[u8]) -> u8[] {
     mut framed := u8[];
     push_uint(&mut framed, op, 1);
-    push_bytes(&mut framed, body);
+    framed.append(body);
     return frame_of_body(0, &framed);
 }
 
-// One event's frame: `encode_stream` over a one-event journal, so the bytes are the journal's bytes
-// by construction rather than by a second encoder that has to agree with it.
-pub fn frame_of<a>(event: &a borg_events::Event) -> u8[] {
-    mut one := borg_events::Event[];
-    one.push(borg_events::copy_event(event));
-    return borg_events::encode_stream(&one);
-}
-
-// Every event's frame in order, which is exactly the journal the same events write.
-pub fn frames<a>(events: &a borg_events::Event[]) -> u8[] {
-    return borg_events::encode_stream(events);
+pub fn frame_of(event: &borg_events::Event) -> u8[] {
+    mut out := u8[];
+    borg_events::append_event(&mut out, event);
+    return out;
 }
 
 pub fn hello(version: u64, session: &[u8]) -> u8[] {

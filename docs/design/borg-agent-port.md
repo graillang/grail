@@ -376,9 +376,9 @@ framing. Renaming that module to free the name would have changed one of the twe
 this work had to keep byte-identical, so the framed event transport took the name of what it adds.
 
 **No new event encoding.** An event frame *is* one encoded event: the tag, the little-endian body
-length and the body that `borg_events::encode_stream` writes to a journal file. `frame_of(event)` is
-`encode_stream` over a one-event journal and `frames(events)` is `encode_stream` itself, so the wire
-and the journal are the same bytes by construction rather than by two encoders agreeing. A frame
+length and the body that `borg_events::encode_stream` writes to a journal file. `frame_of(event)`,
+the client request and the journal writer call `borg_events::append_event` on their own output
+buffers, so the wire and the journal use the same bytes without an intermediate stream. A frame
 captured off the socket is a journal prefix; the test proves it by handing the captured bytes to
 `decode_stream` and `replay_stream` and comparing the checksum with the fold the daemon performed.
 

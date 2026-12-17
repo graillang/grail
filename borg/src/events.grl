@@ -1270,15 +1270,9 @@ fn push_uint(out: &mut u8[], value: u64, width: u64) {
     }
 }
 
-fn push_bytes<a>(out: &mut u8[], bytes: &a [u8]) {
-    for byte in bytes {
-        out.push(byte);
-    }
-}
-
 fn push_text<a>(out: &mut u8[], text: &a [u8]) {
     push_uint(out, text.len(), 4);
-    push_bytes(out, text);
+    out.append(text);
 }
 
 fn push_bool(out: &mut u8[], value: bool) {
@@ -1358,69 +1352,75 @@ fn push_work_items<a>(out: &mut u8[], items: &a WorkItem[]) {
     }
 }
 
-fn encode_body<a>(value: &a Event) -> u8[] {
-    mut out := u8[];
-    push_text(&mut out, &value.id);
-    push_text(&mut out, &value.session_id);
-    push_uint(&mut out, value.sequence, 8);
-    push_text(&mut out, &value.created_at);
+fn append_body(out: &mut u8[], value: &Event) {
+    push_text(out, &value.id);
+    push_text(out, &value.session_id);
+    push_uint(out, value.sequence, 8);
+    push_text(out, &value.created_at);
     match &value.kind {
         Started => { },
         Titled(inner) => {
-            push_text(&mut out, &inner.title);
-            push_bool(&mut out, inner.generated);
-            push_optional_number(&mut out, &inner.usage_tokens);
-            push_optional_text(&mut out, &inner.model);
+            push_text(out, &inner.title);
+            push_bool(out, inner.generated);
+            push_optional_number(out, &inner.usage_tokens);
+            push_optional_text(out, &inner.model);
         },
         Status(inner) => {
             name := borg_journal::status_name(&inner.status);
-            push_text(&mut out, &name);
-            push_optional_text(&mut out, &inner.detail);
+            push_text(out, &name);
+            push_optional_text(out, &inner.detail);
         },
         Message(inner) => {
-            push_text(&mut out, &inner.message_id);
-            push_text(&mut out, &inner.actor);
-            push_text(&mut out, &inner.text);
-            push_text_list(&mut out, &inner.attachments);
-            push_text(&mut out, &inner.status);
-            push_optional_text(&mut out, &inner.delivery);
+            push_text(out, &inner.message_id);
+            push_text(out, &inner.actor);
+            push_text(out, &inner.text);
+            push_text_list(out, &inner.attachments);
+            push_text(out, &inner.status);
+            push_optional_text(out, &inner.delivery);
         },
         Delta(inner) => {
-            push_text(&mut out, &inner.message_id);
-            push_text(&mut out, &inner.delta);
+            push_text(out, &inner.message_id);
+            push_text(out, &inner.delta);
         },
         GoalCreated(inner) => {
-            push_text(&mut out, &inner.goal_id);
-            push_text(&mut out, &inner.objective);
-            push_optional_number(&mut out, &inner.token_budget);
+            push_text(out, &inner.goal_id);
+            push_text(out, &inner.objective);
+            push_optional_number(out, &inner.token_budget);
         },
         GoalUpdated(inner) => {
-            push_text(&mut out, &inner.goal_id);
+            push_text(out, &inner.goal_id);
             shown := goal_status_name(&inner.status);
-            push_text(&mut out, &shown);
+            push_text(out, &shown);
         },
         PlanProjected(inner) => {
-            push_text(&mut out, &inner.participant);
-            push_uint(&mut out, inner.revision, 8);
-            push_plan_items(&mut out, &inner.items);
+            push_text(out, &inner.participant);
+            push_uint(out, inner.revision, 8);
+            push_plan_items(out, &inner.items);
         },
         WorkProjected(inner) => {
-            push_uint(&mut out, inner.revision, 8);
-            push_work_items(&mut out, &inner.items);
+            push_uint(out, inner.revision, 8);
+            push_work_items(out, &inner.items);
         }
     }
-    return out;
 }
 
-pub fn encode_stream<a>(events: &a Event[]) -> u8[] {
+// Append one journal record after any existing prefix. Appending the body can move
+// the buffer, so remember the length field's index, not a pointer into the header.
+pub fn append_event(out: &mut u8[], event: &Event) {
+    push_uint(out, tag_code(&event.kind), 1);
+    at := out.len();
+    push_uint(out, 0, 4);
+    append_body(out, event);
+    len := out.len() - at - 4;
+    for i in 4 {
+        out[at + i] = ((len >> (8 * i)) & 255).u8();
+    }
+}
+
+pub fn encode_stream(events: &Event[]) -> u8[] {
     mut out := u8[];
-    mut index := 0;
-    while index < events.len() {
-        body := encode_body(&events[index]);
-        push_uint(&mut out, tag_code(&events[index].kind), 1);
-        push_uint(&mut out, body.len(), 4);
-        push_bytes(&mut out, &body);
-        index = index + 1;
+    for event in events {
+        append_event(&mut out, event);
     }
     return out;
 }
