@@ -196,6 +196,12 @@ To recover from a known cause, match `e: InputError` before `other: error`. The 
 survives context. Handle or forward `other` even if today only one type can fail. To guarantee
 exhaustive handling with no erasure cost, keep a typed signature like `(InputError | IoError)!T`.
 
+Erasing a typed failure allocates, even when the success path does not. A task also cannot
+return an erased `error` across threads. Keep `InputError!u64` through the worker and the
+join; add reporting context after the join. The typed payload must itself be transferable.
+If the worker needs to classify the failure differently, use `map_err` or `match` there
+rather than silently dropping the cause.
+
 ## Optional combinators
 
 `T?` provides methods that transform or unwrap without failing: `is_some`, `is_none`,

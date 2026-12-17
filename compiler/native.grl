@@ -19017,6 +19017,9 @@ fn transfer_capability(
     if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 11) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) {
         return true;
     }
+    if k == 37 {
+        return deny(&mut c, 16);
+    }
     // A Scope is the thread that runs its body: it never leaves that thread.
     if k == 14 {
         return deny(&mut c, 3);
@@ -19213,9 +19216,12 @@ fn transfer_capability(
         first := c.decls[arg].first;
         allowed = 1;
         for i in count {
-            name := c.fields[first + i].name.copy();
             field := field_type(&mut c, ty, i);
-            c.cap_segs.push(name);
+            if is_erased_error(&mut c, field) && is_result_union(&mut c, ty) {
+                c.cap_segs.push(copy_bytes("failure"));
+            } else {
+                c.cap_segs.push(c.fields[first + i].name.copy());
+            }
             if transfer_capability(&mut c, field, shared, &mut trail, depth + 1)
                 == 0 {
                 trail.pop() ?? panic("trail is not empty");
@@ -19290,6 +19296,7 @@ fn transfer_capability(
 //  13 an FnMut closure, which cannot be shared
 //  14 an interface object whose dyn type states no Send / Share bound
 //  15 a type declared `@thread_affine` (thread-affine)
+//  16 an erased error, not classified Send or Share
 //  100 + n: n, reached through the elements of a shared slice moved to another thread
 const SLICE_DENIAL: u64 = 100;
 fn deny(c: &mut C, code: u64) -> u64 {
@@ -19316,7 +19323,7 @@ fn dotted_path(c: &mut C, out: &mut u8[]) {
 // Whether the denial text is an adjective that needs a subject (`file is thread-affine`) or a
 // clause that already has one (`a mutable slice or view cannot be shared`).
 fn cap_denial_adjective(code: u64) -> u64 {
-    return ((code % SLICE_DENIAL == 1) || (code % SLICE_DENIAL == 2) || (code % SLICE_DENIAL == 15)).u64();
+    return ((code % SLICE_DENIAL == 1) || (code % SLICE_DENIAL == 2) || (code % SLICE_DENIAL == 15) || (code % SLICE_DENIAL == 16)).u64();
 }
 fn cap_denial_text(c: &mut C, out: &mut u8[]) {
     if SLICE_DENIAL <= c.cap_denial {
@@ -19327,6 +19334,10 @@ fn cap_denial_text(c: &mut C, out: &mut u8[]) {
         return;
     }
     code := c.cap_denial;
+    if code == 16 {
+        dput(&mut out, "an erased error; use a typed result `E!T` with the required capability or handle the failure before crossing threads");
+        return;
+    }
     if code == 1 {
         dput(&mut out, "thread-affine (a foreign handle with no audited classification)");
     } else {
@@ -19547,7 +19558,7 @@ fn require_droppable(c: &mut C, arguments: &u64[], index: u64) {
                 push_bytes(&mut help, "type parameter #");
                 decimal(&mut help, i + 1);
             }
-            push_bytes(&mut help, "; handle the value before the call");
+            push_bytes(&mut help, "; handle the value before the call or inside the callback that produces it");
             if (f.public == 0) && (f.owner == 0) && (f.contract == 0) && (i < f.tnames.len()) {
                 push_bytes(&mut help, ", or if the function always consumes or returns it, ");
                 if (f.bounds[i] == 0) && (i < f.constraints.len()) && (f.constraints[i].len() == 0) {
@@ -24309,6 +24320,7 @@ fn box_error(c: &mut C, v: Val) -> Val {
     observe(&mut c, v.t);
     msg := error_message(&mut c, val(v.t, concrete));
     fx_edge(&mut c, "rt_alloc", 0);
+    fx_why(&mut c, "erasing a failure into `!T` allocates; keep the error typed as `E!T` here");
     mut value := v.t;
     mut cell := 0;
     if framed(&mut c, concrete) {
@@ -24487,6 +24499,9 @@ fn parse_type(c: &mut C) -> u64 {
             fail(&mut c, "result type `!` is non-associative");
         }
         if is(&mut c, "|") {
+            if c.no_union == 2 {
+                fail(&mut c, "group a result type inside closure bars: write `|x: (!T)|`");
+            }
             fail(&mut c, "group union success types after `!` as `!(A | B)`");
         }
         return result_union_type(&mut c, u64[inner], u64[error_ty(&mut c)]);
@@ -43249,11 +43264,10 @@ fn fx_index_accessor(name: &[u8]) -> bool {
         || same(name, "rt_at") || same(name, "rt_at4") || same(name, "rt_atb") || same(name, "rt_slotw")
         || same(name, "rt_write");
 }
-// Say why the edge just recorded names no callee. Called by the indirect call sites, which are the
-// ones that know what the target is; the solver turns it into the refusal's reason.
+// Keep the operation behind an implicit allocation or the target of an indirect call.
 fn fx_why(c: &mut C, why: &[u8]) {
     last := c.fx_edge_why.len();
-    if last == 0 {
+    if (c.fx_cur == 0) || (last == 0) {
         return;
     }
     c.fx_edge_why[last - 1] = copy_bytes(why);
@@ -44365,24 +44379,20 @@ fn fx_fail_in(c: &mut C, k: u64, file: u64, pos: u64, msg: u8[]) {
     return;
 }
 // The edge of `from` that names `to`: the call site a diagnostic points at.
-fn fx_edge_file_of(c: &mut C, from: u64, to: u64) -> u64 {
+fn fx_edge_of(c: &C, from: u64, to: u64) -> u64 {
     for e in c.fx_edge_from.len() {
-        if c.fx_edge_from[e] == from {
-            if c.fx_edge_to[e] == to {
-                return c.fx_edge_file[e];
-            }
-        }
+        if (c.fx_edge_from[e] == from) && (c.fx_edge_to[e] == to) { return e + 1; }
     }
+    return 0;
+}
+fn fx_edge_file_of(c: &mut C, from: u64, to: u64) -> u64 {
+    edge := fx_edge_of(&c, from, to);
+    if edge != 0 { return c.fx_edge_file[edge - 1]; }
     return c.fx_fn_file[from];
 }
 fn fx_edge_pos_of(c: &mut C, from: u64, to: u64) -> u64 {
-    for e in c.fx_edge_from.len() {
-        if c.fx_edge_from[e] == from {
-            if c.fx_edge_to[e] == to {
-                return c.fx_edge_pos[e];
-            }
-        }
-    }
+    edge := fx_edge_of(&c, from, to);
+    if edge != 0 { return c.fx_edge_pos[edge - 1]; }
     return c.fx_fn_pos[from];
 }
 // The site of the indirect call a fact travelled through, when it has no chain to show.
@@ -44896,9 +44906,15 @@ fn fx_report(c: &mut C) {
             chain := fx_chain(&mut c, k, 8);
             push_bytes(&mut msg, chain);
             push_bytes(&mut msg, fx_chain_tail(&mut c, k, 0));
-            push_bytes(&mut msg, "\n = the call chain above reaches something that allocates");
-            at_file = fx_edge_file_of(&mut c, k, thru);
-            at_pos = fx_edge_pos_of(&mut c, k, thru);
+            edge := fx_edge_of(&c, k, thru);
+            if edge != 0 {
+                at_file = c.fx_edge_file[edge - 1];
+                at_pos = c.fx_edge_pos[edge - 1];
+                if c.fx_edge_why[edge - 1].len() != 0 {
+                    push_bytes(&mut msg, "\n = ");
+                    push_bytes(&mut msg, c.fx_edge_why[edge - 1]);
+                }
+            }
         } else {
             if c.fx_own_alloc[k] != 0 {
                 push_bytes(&mut msg, "` performs a heap allocation");
@@ -63483,7 +63499,7 @@ fn closure_literal(c: &mut C) -> Val {
     if fn_form || !eat(&mut c, "||") {
         if !fn_form {
             expect(&mut c, "|");
-            c.no_union = 1;
+            c.no_union = 2; // A closing bar, not a union separator.
         }
         if !closure_params_close(&mut c, fn_form) {
             // Parameters are typed in the closure's own lifetime namespace (`env` is region 1): each
@@ -63507,6 +63523,9 @@ fn closure_literal(c: &mut C) -> Val {
                 mut ty := 0;
                 if eat(&mut c, ":") {
                     ty = parse_type(&mut c);
+                    if !fn_form && is(&mut c, "!") {
+                        fail(&mut c, "group a result type inside closure bars: write `|x: (E!T)|`");
+                    }
                 } else {
                     // `|x|`: the parameter's type is the expected function type's.
                     index := params.len();

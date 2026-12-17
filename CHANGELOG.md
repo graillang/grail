@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Point to grouping for result parameters in closures, name erased failures
+  in task and allocation diagnostics, and explain where a callback can handle
+  a result rejected by a droppable generic parameter.
+
 - Recognize `u64::MAX - n` for simple unsigned terms in `@no_panic` code.
   Calling the runtime errno predicate no longer counts as a trap.
 

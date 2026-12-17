@@ -1,29 +1,24 @@
 # Closures
 
-A closure is a function written inline that can use values from where it was created. It is
-written the way a named function is, without the name:
+A closure is a function written inline that can use values from where it was created:
 
 ```grl
 add_offset := |x: u64| -> u64 { x + offset };
 ```
 
-takes a `u64`, returns a `u64`, and captures `offset`. `|params| body` is the abbreviation of the
-same thing: `|x: u64| -> u64 x + offset` is exactly `|x: u64| -> u64 { x + offset }`, with the same
-type and the same captures. The bar form also takes an expression for its body, where the `fn` form
-always takes a block. In both, the `-> u64` may be left out when the body's value fixes it -
-`|x: u64| x + offset` has the type of `x + offset` as its result - and must be written when a block
-returns a value with `return`.
+This closure takes a `u64`, returns a `u64` and captures `offset`. For a single expression,
+`|x: u64| x + offset` does the same job. Write the return type when the block uses `return`.
 
 {{example:closures}}
 
-Whatever one form does the other does: either is an argument, a binding or a returned value, and
-both infer parameter types where the call fixes them (see *Inferred parameter types* below), so
-`v.map(|x| { x * 2 })` and `v.map(|x| x * 2)` are the same call. Use whichever reads better; the
-formatter keeps the one you wrote.
+If the caller fixes the parameter type, leave it out: `v.map(|x| x * 2)`. When you write
+a result or a union between the bars, group the type: `|x: (Fault!u64)| x ?? 0`,
+`|x: (!u64)| x ?? 0`, `|x: (A | B)| ...`. A named function's parameter list already
+supplies the outer parentheses: `fn read(x: Fault!u64) -> u64 { x ?? 0 }`.
 
 ## Local functions
 
-`fn name(params) -> R { body }` inside a function body binds `name` to that function literal. It is a
+`fn name(params) -> R { body }` inside a function body declares a local function. It is a
 closure with a name: it captures what it uses from the body around it, by the rules below, and it is
 called, passed and returned like any closure. It may also call itself; nothing else could then say
 what it returns, so a local function that calls itself writes its result type, and leaving it out
@@ -40,8 +35,7 @@ in full, because they are the module's interface (and what the build cache compa
 
 ### Refactoring between them
 
-Because the forms differ only by the name, moving code between them is moving text. A computation
-starts as a literal at the one call that needs it:
+Start with a closure at the one call that needs it:
 
 ```grl
 fn report(prices: &u64[]) -> u64 {
@@ -76,7 +70,7 @@ of `report`'s - becomes a top-level one by making each capture a parameter.
 
 ## Closures and function pointers: `Fn(..)` and `fn(..)`
 
-`Fn(T) -> R` accepts any callable: a closure, a function literal, a local or a named function. `fn(T)
+`Fn(T) -> R` accepts any callable: a closure, a local function or a top-level function. `fn(T)
 -> R` is a plain function pointer with no environment, for C callbacks and tables of functions. A
 closure that captures nothing is a function, so it converts to `fn(..)` where one is expected - an
 argument, a binding, a record field, a result:
@@ -367,8 +361,7 @@ println((|p|p.x)(Point { x: 2, y: 3 }));
 An argument that is itself a closure, and an argument borrowed (`&buf`) whose parameter would then
 be a reference, do not fix the parameter: write it out, `|v: &[u8]|`. Where nothing fixes a
 parameter's type at all (`f := |x| x + 1`), the error names the parameter and suggests its
-annotation: ``write |x: T|`` (``write fn(x: T)`` for the `fn` form). The `fn` form infers exactly
-where the bar form does: `|x| { x + 1 }` passed to a typed parameter, or called at once.
+annotation: ``write |x: T|``.
 
 ## Callable bounds
 
