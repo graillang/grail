@@ -48,7 +48,7 @@ syntax rule only after a reseed.
 
 ## Modules, visibility and exports
 
-**Live.** Every item, field, import and `NAME := value` constant is private to its module. Mark
+**Live.** Every item, field, import and `const` is private to its module. Mark
 `pub` only what other modules call, `pub(crate)` what only this package calls. A package lists what
 other packages may use in the manifest's `[exports]` table.
 

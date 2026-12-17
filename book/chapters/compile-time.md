@@ -7,9 +7,8 @@ is `@`.
 
 {{example:comptime}}
 
-- `const PAGE: u64 = 4 * 1024;` and `MASK := PAGE - 1;` are module-level constants. A module has no
-  run-time initialiser, so every module binding is computed while compiling; `const` gives the type
-  explicitly and `:=` infers it.
+- `const PAGE: u64 = 4 * 1024;` and `const MASK: u64 = PAGE - 1;` are module-level constants. A module
+  has no run-time initialiser, so every constant is computed while compiling with an explicit type.
   A constant may read another module's constant (`const LIMIT: f32 = rules::PITCH;`) whatever
   order the files are given in: the compiler folds a module's constants after the modules it names.
   Within a module the order does not matter either: `const A: u64 = B * 2;` may come before `const B`.
@@ -39,7 +38,7 @@ overflow is a compile error rather than a wrapped value.
 
 ## Function calls
 
-`N := count(10);`, `static T: u64[] = @table();` and `@count(10)` use the same bounded
+`const N: u64 = count(10);`, `static T: u64[] = @table();` and `@count(10)` use the same bounded
 interpreter in `check` and builds. It evaluates direct calls with the requested target's facts.
 It supports checked arithmetic, branches, local variables, loops, recursion, and constructing
 records and vectors. A cycle among module values is an error even when no function reads them.

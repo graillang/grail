@@ -376,6 +376,7 @@ struct Constant {
     // 0 when declared without `pub`: private to `module` (separate-compilation.md, "Visibility").
     public: u64,
     ty: u64,
+    want_ty: u64,
     value: u64,
     text: u8[]
 }
@@ -30588,6 +30589,7 @@ fn par_clone_constants(src: &Constant[]) -> Constant[] {
                 at: k.at,
                 public: k.public,
                 ty: k.ty,
+                want_ty: k.want_ty,
                 value: k.value,
                 text: k.text.copy(),
             }
@@ -36313,7 +36315,7 @@ fn ct_operand(c: &mut C) -> CVal {
             result := ct_call(&mut c);
             ct_close(&mut c);
             if (c.ct.active == 0) && !integer(&mut c, result.ty) && !is_bool(&mut c, result.ty) && !is_float(&mut c, result.ty) {
-                fail(&mut c, "bind a string or a table with NAME := f();");
+                fail(&mut c, "bind a string or a table with `const NAME: T = f();` or `static NAME: T = @f();`");
             }
             return result;
         }
@@ -37013,7 +37015,7 @@ fn resolve_pending(c: &mut C, i: u64) {
     // whether it is evaluated there, alone, or in the module that defines it.
     outer_fuel := c.ct.fuel;
     outer_active := c.ct.active.replace(0);
-    r := ct_freeze(&mut c, NO_TYPE);
+    r := ct_freeze(&mut c, c.constants[i].want_ty);
     c.ct.active = outer_active;
     c.ct.fuel = outer_fuel;
     c.ct.roots.pop() ?? panic("c.ct.roots is not empty");
@@ -37362,7 +37364,7 @@ fn ct_certify_range(c: &mut C, end: u64) {
 }
 fn ct_typed(c: &mut C, v: CVal, ty: u64) -> CVal {
     if !is_type_id(v.ty) { ct_refuse(&mut c); }
-    if (ty == v.ty) || (ty == NO_TYPE) {
+    if (ty == v.ty) || (ty == NO_TYPE) || (same_type(&mut c, ty, v.ty) != 0) {
         return v;
     }
     if integer(&mut c, ty) && integer(&mut c, v.ty) && !is_bool(&mut c, ty) && !is_bool(&mut c, v.ty) {
@@ -37989,59 +37991,6 @@ fn ct_loop_field_name(c: &mut C, b: u64) -> u8[] {
     d := ty_arg(&mut c, owner);
     first := c.decls[d].first;
     return c.fields[first + c.ct_loop_index[b - 1]].name.copy();
-}
-// `NAME := expr;` at module level: a compile-time constant with its type inferred - u64 for an
-// integer, bool for a bool, string for a text literal. The typed spelling is `const NAME: T = expr;`.
-fn module_binding(c: &mut C, pass: u64, constant_public: u64) {
-    dep := c.dep_pending.replace(0);
-    dep_note := c.dep_pending_note.replace(u8[]);
-    mut at_name := c.pos;
-    name := ident(&mut c);
-    if (pass == 1) && (dep != 0) {
-        m_dep := module_copy(&mut c);
-        record_deprecated(&mut c, 4, m_dep, m_dep, name, dep_note);
-    }
-    declared := position_text(&mut c, at_name);
-    advance(&mut c);
-    if pass != 1 {
-        while !is(&mut c, ";") {
-            advance(&mut c);
-        }
-        advance(&mut c);
-        return;
-    }
-    module := module_copy(&mut c);
-    refuse_duplicate_constant(&mut c, module, name, at_name);
-    mut ty := 0;
-    mut value := 0;
-    mut text := u8[];
-    if ct_call_ahead(&mut c) {
-        // Preserve the initializer position until the signatures are known.
-        text = ct_take_call_text(&mut c);
-        expect(&mut c, ";");
-        c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name,  public: constant_public, ty: CT_PENDING, value: at_name + 2, text: text });
-        return;
-    }
-    if kind(&mut c) == 3 {
-        ty = 3;
-        text = decode_literal(&mut c, c.pos);
-        advance(&mut c);
-    } else {
-        if kind(&mut c) == 5 {
-            fail(&mut c, "a float constant needs its type: const NAME: f64 = 1.5;");
-        }
-        v := ct_expr(&mut c, 0);
-        if v.ty == ct_tag_ty() {
-            fail(&mut c, "a target tag is not a value a program can hold; compare it in @if");
-        }
-        value = v.value;
-        if is_bool(&mut c, v.ty) {
-            ty = bool_type(&mut c);
-        }
-    }
-    expect(&mut c, ";");
-    c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name,  public: constant_public, ty: ty, value: value, text: text });
-    return;
 }
 // Whether the constant declared here (at `const`) reads a constant that is not known yet but is
 // declared further down this file: then it waits for the file's other names (constants_deferred).
@@ -38716,6 +38665,21 @@ fn constant_declaration(c: &mut C, pass: u64) {
     expect(&mut c, "=");
     module := module_copy(&mut c);
     refuse_duplicate_constant(&mut c, module, name, at_name);
+    if ct_call_ahead(&mut c) && (distinct_call_ahead(&mut c, c.pos) == 0) {
+        mut fn_tok := c.pos;
+        if kind_at(&mut c, fn_tok + 1) == 260 {
+            fn_tok += 2;
+        }
+        fn_name := tok_text(&mut c, fn_tok);
+        if (fn_name.len() != 0) && (97 <= fn_name[0]) && (fn_name[0] <= 122) {
+            call_at := c.pos;
+            call_text := ct_take_call_text(&mut c);
+            expect(&mut c, ";");
+            constant_public := c.decl_public;
+            c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name, public: constant_public, ty: CT_PENDING, want_ty: ty, value: call_at, text: call_text });
+            return;
+        }
+    }
     if ct_is_const_aggregate(&mut c, ty) {
         if !ct_aggregate_allowed(&mut c, ty, 0) {
             mut msg := copy_bytes("this aggregate type cannot be a `const` (use `static ");
@@ -38733,7 +38697,7 @@ fn constant_declaration(c: &mut C, pass: u64) {
         ct_pack_into(&mut c, ty, &mut packed, 0, false);
         expect(&mut c, ";");
         constant_public := c.decl_public;
-        c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name, public: constant_public, ty: ty, value: words, text: packed });
+        c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name, public: constant_public, ty: ty, want_ty: NO_TYPE, value: words, text: packed });
         return;
     }
     negative := eat(&mut c, "-").u64();
@@ -38850,7 +38814,7 @@ fn constant_declaration(c: &mut C, pass: u64) {
     }
     expect(&mut c, ";");
     constant_public := c.decl_public;
-    c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name,  public: constant_public, ty: ty, value: value, text: text });
+    c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name, public: constant_public, ty: ty, want_ty: NO_TYPE, value: value, text: text });
     return;
 }
 // `start` is the token the name begins at (its module prefix, if any): an integer constant marks its
@@ -46006,8 +45970,7 @@ fn toplevel_item(c: &mut C, pass: u64) {
         }
         public := parse_visibility(&mut c);
         if (kind(&mut c) == 1) && (next_kind(&mut c) == 261) {
-            module_binding(&mut c, pass, public);
-            return;
+            fail(&mut c, "module-level `NAME := expr;` was removed in 0.9.0: write `const NAME: T = expr;` (or `static NAME: T = expr;`)");
         }
         // `pub @c struct` / `pub @move enum` / `pub @deprecated fn`: attributes may follow visibility too.
         while (public != 0) && (kind(&mut c) == 64) && ((layout_attr_form(&mut c) != 0) || (dep_attr_form(&mut c) != 0)) {
@@ -89615,6 +89578,7 @@ fn iface_rec_const(c: &mut C, p: &mut IR) {
                 file: 0,
                 at: 0,
                 ty: ty,
+                want_ty: NO_TYPE,
                 value: value,
                 text: text
             }

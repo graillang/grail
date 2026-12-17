@@ -72,7 +72,7 @@ type       use        where      with       witness
 Notes:
 - `print` and `println` are reserved prelude names and cannot be shadowed by top-level functions.
 - `let` is used only in `if let`, `while let`, and `let ... else`; local bindings use `:=` or
-  `name: T = expr`.
+  `name: T = expr` (module-level constants require `const NAME: T = expr;`).
 - `var` and `try` are **not** keywords.
 
 ### Literals
@@ -264,13 +264,12 @@ fn main() {
   block and in inner blocks, and may change type or mutability. Shadowing hides refinement facts
   about the outer binding for the duration of the inner scope.
 
-### Module-Level Bindings (`const`, `static`, `NAME :=`)
+### Module-Level Bindings (`const`, `static`)
 
-- `NAME := expr;` — module-level inferred compile-time constant (integers, `bool`, `string`, or
-  compile-time calls; float constants require `const NAME: f64 = ...;`). Private by default.
-- `const NAME: T = expr;` — typed compile-time constant (scalars, `bool`, `char`, floats, or
-  plain compile-time aggregates). Order-independent across declarations and modules; value is
-  substituted at each use.
+- `const NAME: T = expr;` — typed compile-time constant (scalars, `bool`, `char`, floats, `string`,
+  plain compile-time aggregates, or compile-time calls such as `const N: u64 = sum_to(10);`).
+  Order-independent across declarations and modules; value is substituted at each use.
+  (Module-level inferred `NAME := expr;` was removed in 0.9.0.)
 - `static NAME: T = expr;` — one immutable read-only object at a single address (`static mut` does
   not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Cannot be generic and cannot
   hold borrows. Supports integers, `bool`, `string`, `distinct` scalars, vectors (`u64[1, 2, 3]`),
@@ -293,7 +292,7 @@ A **place** is a local binding, field (`r.field`), dereference (`p.*`), or index
   `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`.
 
 ```grl
-PAGE := 4096;
+const PAGE: u64 = 4096;
 const SCALE: f64 = 1.5;
 
 fn make_table() -> u64[] {
