@@ -2234,9 +2234,8 @@ struct PackageView {
 }
 fn package_view(command: &u8[][]) -> PackageView {
     mut v := PackageView { dir_owner: u8[][], dirs: u8[][], map_keys: u8[][], map_idents: u8[][] };
-    for i in command.len() {
-        arg := item(command, i);
-        if !starts_with(arg, "--package-rule=") {
+    for arg in command {
+        if !starts(arg, "--package-rule=") {
             continue;
         }
         mut cut := 15;
@@ -2246,19 +2245,19 @@ fn package_view(command: &u8[][]) -> PackageView {
         if cut + 5 > arg.len() {
             continue;
         }
-        owner := arg[15..cut].copy();
-        rest := arg[cut + 1..arg.len()].copy();
-        if starts_with(rest, "dir:") {
-            v.dir_owner.push(owner);
-            v.dirs.push(rest[4..rest.len()].copy());
-        } else if starts_with(rest, "map:") {
+        owner := arg[15..cut];
+        rest := arg[cut + 1..];
+        if starts(rest, "dir:") {
+            v.dir_owner.push(owner.copy());
+            v.dirs.push(rest[4..].copy());
+        } else if starts(rest, "map:") {
             mut eqat := 4;
             while (eqat < rest.len()) && (rest[eqat] != 61) {
                 eqat += 1;
             }
             if eqat < rest.len() {
                 v.map_keys.push(cat(cat(owner, ":"), rest[4..eqat]));
-                v.map_idents.push(rest[eqat + 1..rest.len()].copy());
+                v.map_idents.push(rest[eqat + 1..].copy());
             }
         }
     }
@@ -2271,7 +2270,7 @@ fn view_module(v: &PackageView, path: &[u8], name: &[u8]) -> u8[] {
     mut best := 0;
     mut owner := u8[];
     for i in v.dirs.len() {
-        if (v.dirs[i].len() > best) && starts_with(path, v.dirs[i]) {
+        if (v.dirs[i].len() > best) && starts(path, v.dirs[i]) {
             best = v.dirs[i].len();
             owner = v.dir_owner[i].copy();
         }
@@ -2335,7 +2334,7 @@ fn group_table_build(groups: &ModuleGroup[]) -> u64[] {
 // Where a build command's sources start: the output assembly file comes before them.
 fn source_start(command: &u8[][], asm: &[u8]) -> u64 {
     mut at := 0;
-    while (at < command.len()) && !eq(item(&command, at), asm) {
+    while (at < command.len()) && !eq(command[at], asm) {
         at += 1;
     }
     return at;
@@ -2403,32 +2402,20 @@ fn resolved_key(store: &mut Cache, probe: &u8[][], command: &u8[][]) -> u8[] {
     return path_join(path_join(store.root, "inputs"), store_hash(text)[0..32]);
 }
 // The directories a resolution of `command` reads, beside the files it settled on.
-fn resolved_dirs(store: &mut Cache, command: &u8[][], settled: &u8[][]) -> u8[][] {
+fn resolved_dirs(command: &u8[][], settled: &u8[][]) -> u8[][] {
     mut dirs := u8[][copy("."), copy("src")];
     for i in command.len() {
-        word := item(command, i);
+        word := &command[i];
         if eq(word, "--module-root") && (i + 1 < command.len()) {
-            dirs.push(item(command, i + 1));
+            push_unique(&mut dirs, command[i + 1]);
         } else if ends_with_grl(word) {
-            dirs.push(dirname(word));
+            push_unique(&mut dirs, dirname(word));
         }
     }
-    for i in settled.len() {
-        dirs.push(dirname(item(settled, i)));
+    for path in settled {
+        push_unique(&mut dirs, dirname(path));
     }
-    mut unique := u8[][];
-    for i in dirs.len() {
-        mut seen := false;
-        for k in unique.len() {
-            if eq(unique[k], dirs[i]) {
-                seen = true;
-            }
-        }
-        if !seen {
-            unique.push(dirs[i].copy());
-        }
-    }
-    return unique;
+    return dirs;
 }
 fn resolved_paths(text: &[u8]) -> u8[][] {
     mut paths := u8[][];
@@ -2575,7 +2562,7 @@ fn resolved_note(store: &mut Cache, note: &[u8], command: &u8[][], text: &[u8], 
         push_bytes(&mut body, path);
         body.push(10);
     }
-    dirs := resolved_dirs(&mut store, command, &settled);
+    dirs := resolved_dirs(command, &settled);
     for i in dirs.len() {
         push_bytes(&mut body, "D ");
         push_bytes(&mut body, dir_stamp(dirs[i]));
@@ -6279,7 +6266,7 @@ fn classify_method(word: &[u8]) -> u64 {
     }
     return 0;
 }
-fn prescan_push_unique(list: &mut u8[][], item_bytes: &[u8]) {
+fn push_unique(list: &mut u8[][], item_bytes: &[u8]) {
     if (list.len() != 0) && eq(list[list.len() - 1], item_bytes) {
         return;
     }
@@ -6536,7 +6523,7 @@ fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
                 mut epath := u8[];
                 next := prescan_parse_embed(text, arg + 1, &mut epath);
                 if next != 0 {
-                    prescan_push_unique(&mut st.embeds, epath);
+                    push_unique(&mut st.embeds, epath);
                     i = next;
                 } else {
                     st.embed_untracked = true;
@@ -6566,7 +6553,7 @@ fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
                     st.method_bits = st.method_bits | classify_method(text[i + 1..j]);
                 }
                 if ident_start(text[i + 1]) && (j + 1 < n) && (text[j] == 58) && (text[j + 1] == 58) {
-                    prescan_push_unique(&mut st.qualified, text[i + 1..j]);
+                    push_unique(&mut st.qualified, text[i + 1..j]);
                 }
                 i = j;
                 continue;
@@ -6750,7 +6737,7 @@ fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
                 }
             }
             if ident_start(ch) && ((start == 0) || !ident_byte(text[start - 1])) && (i + 1 < n) && (text[i] == 58) && (text[i + 1] == 58) && ((start == 0) || (text[start - 1] != 58)) {
-                prescan_push_unique(&mut st.qualified, word);
+                push_unique(&mut st.qualified, word);
             }
             continue;
         }
@@ -8421,7 +8408,7 @@ fn cache_check_fast_put(
             settled.push(groups[g].files[f].copy());
         }
     }
-    dirs := resolved_dirs(&mut c, command, &settled);
+    dirs := resolved_dirs(command, &settled);
     mut body := u8[];
     push_bytes(&mut body, "// grail-cache-prog-check 1\nparts ");
     cache_decimal(&mut body, groups.len());
@@ -9535,7 +9522,7 @@ fn mov_imm(line: &[u8], reg32: &[u8], reg64: &[u8]) -> u64 {
     if !any {
         return 0;
     }
-    rest := line[d..line.len()].copy();
+    rest := line[d..];
     mut has := false;
     for j in rest.len() {
         if (j + reg32.len() <= rest.len()) && (eq(rest[j..j + reg32.len()], reg32) || ((j + reg64.len() <= rest.len()) && eq(rest[j..j + reg64.len()], reg64))) {
@@ -11488,17 +11475,6 @@ fn cstring_at(image: &[u8], at: u64) -> u8[] {
     }
     return out;
 }
-fn starts_with(text: &[u8], prefix: &[u8]) -> bool {
-    if text.len() < prefix.len() {
-        return false;
-    }
-    for i in prefix.len() {
-        if text[i] != prefix[i] {
-            return false;
-        }
-    }
-    return true;
-}
 fn decimal(n: u64) -> u8[] {
     mut out := u8[];
     mut v := n;
@@ -11647,10 +11623,10 @@ fn elf_symbols(image: &[u8]) -> Symbol[] {
                 name := cstring_at(image, stroff + le32(image, entry));
                 mut module := u8[];
                 mut function := copy(name);
-                if starts_with(name, "f_host_") {
+                if starts(name, "f_host_") {
                     module = copy("host");
                     function = bytes_between(name, 7, name.len());
-                } else if starts_with(name, "f_") {
+                } else if starts(name, "f_") {
                     // The ELF may also contain unrelated C symbols starting with f_.
                     mut k: u64 = 2;
                     while (k < name.len()) && (name[k] != 95) {
@@ -11664,7 +11640,7 @@ fn elf_symbols(image: &[u8]) -> Symbol[] {
                             function = bytes_between(name, end + 1, name.len());
                         }
                     }
-                } else if starts_with(name, "rt_") {
+                } else if starts(name, "rt_") {
                     module = copy("runtime");
                 }
                 out.push(Symbol { start: address, function: function, module: module });
