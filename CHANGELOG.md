@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Read a whole borrowed string as bytes without a range check or allocation.
+  Prove simple whole-view loops under `@no_panic` even with `--verify-facts`;
+  subranges still check bounds and text boundaries.
+
 - Check destruction of remaining captures as part of `FnOnce` invocation. A nonblocking
   callback may transfer an owner, but cannot leave a blocking destructor under a lock.
   Also check generic function pointers and capture-free closures converted to bounded

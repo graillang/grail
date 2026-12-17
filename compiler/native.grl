@@ -16108,6 +16108,27 @@ fn pv_len_untouched(c: &mut C, open: u64, end: u64, name: &[u8]) -> bool {
     }
     return true;
 }
+// The header tested by `i < n` is the one read at i. The built-in text.bytes()
+// reborrows the entire header, unlike an arbitrary method named bytes.
+fn pv_whole_loop(c: &mut C, at: u64, hi: u64, open: u64, end: u64) -> bool {
+    if (c.raw != 0) || (kind_at(&mut c, at) != 1) {
+        return false;
+    }
+    name := tok_text(&mut c, at);
+    if hi != at + 1 {
+        if (hi != at + 5) || (kind_at(&mut c, at + 1) != 46) || !is_at(&mut c, at + 2, "bytes") || (kind_at(&mut c, at + 3) != 40) || (kind_at(&mut c, at + 4) != 41) {
+            return false;
+        }
+        id := find_local(&mut c, name);
+        if id == 0 { return false; }
+        ty := local_ty(&mut c, id - 1);
+        if !is_str(&mut c, ty) && (ty_kind(&mut c, ty) != 4) { return false; }
+    }
+    if !pv_len_untouched(&mut c, open, end, name) { return false; }
+    c.vd_at = open;
+    vok := vd_fits(&mut c) && validate::untouched(&c.toks, &c.src, at, hi, open, end);
+    return vd_count(&mut c, 3, vok);
+}
 // Whether the tokens of a body hold a `continue`: a second way back to the guard, which the check
 // at the body's end does not see. Such a loop is not compiled under kept facts.
 fn pv_has_continue(c: &mut C, open: u64, end: u64) -> bool {
@@ -43220,7 +43241,7 @@ fn fx_float_runtime(name: &[u8]) -> bool {
 }
 fn fx_index_accessor(name: &[u8]) -> bool {
     return same(name, "rt_slot") || same(name, "rt_slot4") || same(name, "rt_slotb")
-        || same(name, "rt_at") || same(name, "rt_at4") || same(name, "rt_atb")
+        || same(name, "rt_at") || same(name, "rt_at4") || same(name, "rt_atb") || same(name, "rt_slotw")
         || same(name, "rt_write");
 }
 // Say why the edge just recorded names no callee. Called by the indirect call sites, which are the
@@ -43696,7 +43717,7 @@ fn fx_det_runtime(s: &[u8]) -> bool {
         || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
         || same(s, "rt_slice") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_aslice_into")
         || same(s, "rt_fill") || same(s, "rt_fill4") || same(s, "rt_fillb") || same(s, "rt_fillw")
-        || same(s, "rt_slotu") || same(s, "rt_slot4u") || same(s, "rt_slotw") || same(s, "rt_atbu") || same(s, "rt_at4u")
+        || same(s, "rt_slotu") || same(s, "rt_slot4u") || same(s, "rt_atbu") || same(s, "rt_at4u")
         || same(s, "rt_xchg") || same(s, "rt_swap")
         || same(s, "rt_len") || same(s, "rt_flat_box")
         || same(s, "rt_vec_reverse") || same(s, "rt_vec_reverse4")
@@ -50499,7 +50520,7 @@ fn slice_type_of(c: &mut C, vector: u64) -> u64 {
 }
 // A byte view handed to a `&[u8]` method receiver is reborrowed for the call: the same storage and
 // length as a fresh value whose loan is the one the receiver already holds, so the binding is still
-// usable afterwards. `rt_vslice` over the whole view is that reborrow.
+// usable afterwards. Copy the descriptor, not its bytes.
 fn reborrow_view(c: &mut C, v: Val, formal: u64) -> Val {
     mode := ty_mode(&mut c, formal);
     // A `&str` reborrowed for a `&str` stays text; a `&str` handed to `&[u8]` becomes bytes.
@@ -50512,13 +50533,7 @@ fn reborrow_view(c: &mut C, v: Val, formal: u64) -> Val {
 // A new view of the same bytes as `v`, typed `vty`, holding a reborrow of `v`'s loan.
 fn reborrow_view_as(c: &mut C, v: Val, vty: u64) -> Val {
     mode := ty_mode(&mut c, vty);
-    length := apply(&mut c, "rt_len", one(v.t));
-    mut args := u64[];
-    args.push(v.t);
-    args.push(imm(&mut c, 0));
-    args.push(length);
-    args.push(imm(&mut c, 1));
-    slot := view_into(&mut c, "rt_vslice_into", args);
+    slot := view_of(&mut c, v.t);
     own(&mut c, slot, vty);
     view_bonds(&mut c, slot, v.t, mode, false);
     return val(slot, vty);
@@ -64338,18 +64353,7 @@ fn nested_exclusive_capture(c: &mut C, name: &[u8]) -> bool {
 fn whole_slice(c: &mut C, x: Val, write: bool) -> Val {
     xt := x.t;
     elem := ty_arg(&mut c, x.ty);
-    start := imm(&mut c, 0);
-    end := apply(&mut c, "rt_len", one(xt));
-    mut width := 8;
-    if byte_elem(&mut c, elem) {
-        width = 1;
-    } else if narrow_code(&mut c, elem) != 0 {
-        width = 4;
-    }
-    mut args := two(xt, start);
-    args.push(end);
-    args.push(imm(&mut c, width));
-    result := view_into(&mut c, "rt_vslice_into", args);
+    result := view_of(&mut c, xt);
     sty := intern_full(&mut c, 27, elem, write.u64(), u64[]);
     own(&mut c, result, sty);
     view_bonds(&mut c, result, xt, write, false);
@@ -81355,6 +81359,10 @@ fn statement_body(c: &mut C) {
         } else if iterable != 0 {
             observe(&mut c, seq);
             code := narrow_code(&mut c, elemty);
+            proved := (consume == 0) && pv_whole_loop(&mut c, iter_at, iter_end, open, loopend);
+            whole := proved && (c.verify_facts == 0);
+            // A kept check tests the proof; it does not invalidate the effect.
+            c.fx_verified_index = (proved && (!whole || (code != 0) || (byref != 0))).u64();
             if (code != 0) && (byref == 0) {
                 unit := invoke(&mut c, "rt_at4", two(seq, i));
                 element := narrow_decode(&mut c, code, unit);
@@ -81387,18 +81395,6 @@ fn statement_body(c: &mut C) {
                     set_target(&mut c, item, target, item + 1);
                     bind(&mut c, name, rty, item, 0);
                 } else {
-                    // `for x in v` reads element i after `i < n`, n the length when the loop began:
-                    // in bounds while nothing in the body can change v's length (pv_len_untouched).
-                    mut whole := false;
-                    if (iter_end == iter_at + 1) && (kind_at(&mut c, iter_at) == 1) && (c.raw == 0) {
-                        whole = pv_len_untouched(&mut c, open, loopend, tok_text(&mut c, iter_at));
-                        if whole {
-                            seq := tok_text(&mut c, iter_at);
-                            c.vd_at = open;
-                            vok := vd_fits(&mut c) && validate::untouched(&c.toks, &c.src, seq, open, loopend);
-                            whole = vd_count(&mut c, 3, vok) && (c.verify_facts == 0);
-                        }
-                    }
                     mut f := "rt_at";
                     if bytewise != 0 {
                         f = "rt_atb";
