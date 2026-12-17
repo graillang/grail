@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Keep thin function-pointer adapters separate from the next function
+  during optimization, with or without a unit store.
+
 - Keep uncached and warm builds in the same order when the compiler
   retries a body that needs a generic destructor.
 
