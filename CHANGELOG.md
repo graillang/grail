@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Preserve checked function-pointer effects through generic callable
+  bounds and explain how to pass a converter to `map_err` under `@no_alloc`.
+
 - Point to grouping for result parameters in closures, name erased failures
   in task and allocation diagnostics, and explain where a callback can handle
   a result rejected by a droppable generic parameter.

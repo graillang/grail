@@ -373,11 +373,15 @@ fn apply<F: Fn(u64) -> u64>(f: F, x: u64) -> u64 {
 }
 ```
 
-`F` is the type of the closure given at each call, so every call site gets its own copy of `apply`
-and the call `f(x)` is direct - the optimiser can inline it. The closure's parameter and result
-types are inferred from the bound, and a closure that does not fit is refused at the call. The
-`vecs` callback methods and the typed iterator adapters (`v.into_iter().map(..).filter(..)`) take
-their callbacks this way.
+A closure literal gives `F` its own type. The compiler specialises `apply` for that type and
+can inline the direct call `f(x)`. It infers the closure's parameter and result types from the
+bound. `vecs` methods and typed iterator adapters take their callbacks this way.
+
+A function pointer instead gives `F` its signature. Two pointers with the same type can call
+different functions. To preserve an allocation guarantee in `r.map_err(classify)`, either
+write `r.map_err(|e| classify(e))` so the call is direct, or bind
+`f: fn<no_alloc>(Ink) -> Page = classify;` and pass `f`. The compiler checks `classify` at
+the binding. A plain `fn(Ink) -> Page` does not carry the proof.
 
 An elided reference in the bound's parameters is new on every call. Inferring a result
 `R` cannot tie it to that borrow: `F: Fn(&[u8]) -> R` rejects an identity callback. Use a
