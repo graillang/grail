@@ -13,12 +13,12 @@
 # that cap the independent legs overlap - the LLVM corpus runs while the emulated AArch64/RISC-V
 # legs wait on qemu, and the tool suites run three at a time instead of one after another.
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 reseed=0
 if [ "${1:-}" = "--reseed" ]; then reseed=1; shift; fi
 G=${1:-.work/gate}
-mkdir -p "$G"
-rm -f "$G/DONE"
+mkdir -p "$G" || exit 1
+rm -f "$G/DONE" || exit 1
 
 # At most three jobs: wait for a slot before starting one.
 # GATE_JOBS lowers the cap further (a host that overheats): GATE_JOBS=1 runs the legs one by one.
@@ -26,10 +26,23 @@ slot() { while [ "$(jobs -rp | wc -l)" -ge "${GATE_JOBS:-3}" ]; do wait -n; done
 # A leg whose log already ends in exit=0 is skipped, so a gate cut short (a host reset) resumes
 # where it stopped when run again on the same LOGDIR.
 done_ok() { [ -f "$1" ] && tail -1 "$1" | grep -qx 'exit=0'; }
-leg() { local log=$1; shift; done_ok "$G/$log.log" && return 0; slot; ( "$@" > "$G/$log.log.tmp" 2>&1; echo "exit=$?" >> "$G/$log.log.tmp"; mv "$G/$log.log.tmp" "$G/$log.log" ) & }
+legs=()
+leg() {
+  local log=$1
+  shift
+  legs+=("$log")
+  done_ok "$G/$log.log" && return 0
+  slot
+  (
+    "$@" > "$G/$log.log.tmp" 2>&1
+    printf '\nexit=%s\n' "$?" >> "$G/$log.log.tmp" || exit 1
+    mv "$G/$log.log.tmp" "$G/$log.log"
+  ) &
+}
 
 if [ $reseed = 1 ]; then
   # One resumable step per target (each up to an hour under qemu), then one publish.
+  legs+=(reseed_x86_64 reseed_aarch64 reseed_riscv64 reseed)
   for t in x86_64 aarch64 riscv64; do
     if ! done_ok "$G/reseed_$t.log"; then
       GRAIL_COMPILER=${GATE_RESEED_COMPILER:-${GRAIL_COMPILER:-}} bun tools/bootstrap.mjs stage $t > "$G/reseed_$t.log.tmp" 2>&1
@@ -42,14 +55,15 @@ if [ $reseed = 1 ]; then
     GRAIL_COMPILER=${GATE_RESEED_COMPILER:-${GRAIL_COMPILER:-}} bun tools/bootstrap.mjs publish > "$G/reseed.log.tmp" 2>&1
     status=$?
     if [ $status = 0 ]; then
-      git add compiler/bootstrap && git commit -q -m "Reseed the bootstrap" >> "$G/reseed.log.tmp" 2>&1
+      git add compiler/bootstrap && git commit -q -m "Reseed the bootstrap" >> "$G/reseed.log.tmp" 2>&1 || status=$?
     fi
     echo "exit=$status" >> "$G/reseed.log.tmp"
     mv "$G/reseed.log.tmp" "$G/reseed.log"
   fi
 fi
-bun tools/ci.mjs preflight > "$G/preflight.log" 2>&1
-C=$(bun tools/native.mjs build 2>&1 | tail -1)
+bun tools/ci.mjs preflight > "$G/preflight.log" 2>&1 || exit 1
+C=$(bun tools/native.mjs build) || exit 1
+[ -x "$C" ] || { echo "no compiler: $C" >&2; exit 1; }
 case "$C" in /*) ;; *) C=$PWD/$C;; esac
 export GRAIL_COMPILER=$C GRAIL_FFI_COMPILER=$C
 export GRAIL_SYSROOT_AARCH64=/usr/aarch64-linux-gnu GRAIL_SYSROOT_RISCV64=/usr/riscv64-linux-gnu
@@ -91,7 +105,7 @@ for i in 1 2 3; do
 done
 
 # Tool suites: independent of each other (each has its own .work directory).
-for t in test-selfhost test-ffi test-cli interface-test cache-test split-test test-facts test-optimiser-jumps test-optimiser-atomics test-atomics-litmus test-simd test-debug-lines abundance-test borg-test grammar-test lsp-test fmt-corpus-test overflow-parity-test jobs-test pkg-test; do
+for t in test-selfhost test-ffi test-cli interface-test cache-test split-test test-facts test-optimiser-jumps test-optimiser-atomics test-atomics-litmus test-simd test-debug-lines borg-test grammar-test lsp-test fmt-corpus-test overflow-parity-test jobs-test pkg-test; do
   leg $t bun tools/$t.mjs
 done
 leg windows bun tools/windows.mjs check
@@ -123,12 +137,22 @@ wait
 leg compile-rivals bun tools/compile-rivals.mjs --json bench/results/compile.json
 wait
 
-# One line per leg, failures first.
-for f in "$G"/*.log; do
-  if rg -q 'exit=[1-9]' "$f"; then echo "FAIL $(basename "$f" .log): $(rg 'AssertionError|error' "$f" | head -1 | cut -c1-120)"; fi
-done > "$G/summary.txt"
-for f in "$G"/*.log; do
-  if rg -q 'exit=0' "$f"; then echo "ok   $(basename "$f" .log): $(rg 'passed|identical|verified|agree|checks|ffi:|facts:|program|compile-bench:|runtime-bench|-rivals \(|note:' "$f" | tail -1 | cut -c1-100)"; fi
-done >> "$G/summary.txt"
-cat "$G/emulator.txt" >> "$G/summary.txt" 2>/dev/null
-echo done > "$G/DONE"
+# Only the legs requested this time (not driver.log or a retired suite). Use
+# the same final status line as resume, never an exit=... in a test's output.
+status=0
+for log in "${legs[@]}"; do
+  f="$G/$log.log"
+  if ! done_ok "$f"; then
+    status=1
+    echo "FAIL $log: $(rg 'AssertionError|error' "$f" | head -1 | cut -c1-120)"
+  fi
+done > "$G/summary.txt" || exit 1
+for log in "${legs[@]}"; do
+  f="$G/$log.log"
+  if done_ok "$f"; then
+    echo "ok   $log: $(rg 'passed|identical|verified|agree|checks|ffi:|facts:|program|compile-bench:|runtime-bench|-rivals \(|note:' "$f" | tail -1 | cut -c1-100)"
+  fi
+done >> "$G/summary.txt" || exit 1
+cat "$G/emulator.txt" >> "$G/summary.txt" || exit 1
+echo 'done' > "$G/DONE" || exit 1
+exit "$status"

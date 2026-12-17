@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Have `just gate` fail on a missing or failed leg, not just write a report.
+  Check the gate manifests in lint. Run Abundance parity and the `ab-engine*`
+  recipes in the separate Abundance checkout, not in Grail.
+
 - Prevent a Windows hang when threads contend for the allocator. Address waits
   no longer take the allocator lock, and each join closes its own thread handle
   instead of depending on a process-wide table with only 15 slots.

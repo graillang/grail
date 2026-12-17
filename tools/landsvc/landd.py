@@ -24,7 +24,7 @@ TRAIN = int(os.environ.get('GRAIL_LAND_TRAIN', '8'))
 # the landing, on main, in post mode (`landd.py --post`), and failures go to their branch's owner.
 LEG_LIMIT = int(os.environ.get('GRAIL_LAND_LEG_LIMIT', str(150 * 60)))
 FAST = os.environ.get('GRAIL_LAND_FULL', '') == ''
-SUITES = ['test-cli', 'interface-test', 'cache-test', 'split-test', 'test-ffi', 'abundance-test', 'borg-test', 'lsp-test']
+SUITES = ['test-cli', 'interface-test', 'cache-test', 'split-test', 'test-ffi', 'borg-test', 'lsp-test']
 
 def sh(cmd, cwd=Q, env=None, check=False, capture=True, limit=None):
     if limit is None:
@@ -247,7 +247,7 @@ def run_once():
         mins = int((time.time() - t0) / 60)
         with open(f'{out}/summary.txt', 'a') as s:
             for n in notes: s.write('land: ' + n + '\n')
-        if ok:
+        if ok and C:
             r = git('push', '-q', 'origin', 'HEAD:main')
             if r.returncode != 0:
                 for name, br in included: result(br, 'retry', 'main moved during the gate')

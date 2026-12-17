@@ -645,6 +645,16 @@ function lint() {
   }
   check('LSP/debugger/profiler plan exists', existsSync(join(root, 'docs/tooling/lsp-debugger-profiler.md')));
   check('FFI test runner exists', existsSync(join(root, 'tools/test-ffi.mjs')));
+  // The default entries in both manifests expand to `bun tools/NAME.mjs`.
+  // A suite that lives only in an application checkout cannot run on a clean tree.
+  const gateTools = readFileSync(join(root, 'tools/gate.sh'), 'utf8')
+    .match(/^for t in (test-selfhost [^;\n]+); do$/m)?.[1].split(/\s+/) ?? [];
+  const landingTools = readFileSync(join(root, 'tools/landsvc/suites.txt'), 'utf8')
+    .split('\n').map(line => line.split('#')[0].trim()).filter(line => /^\S+$/.test(line));
+  const missingTools = [...new Set([...gateTools, ...landingTools])]
+    .filter(name => !existsSync(join(root, `tools/${name}.mjs`)));
+  check('full and landing gate default suites exist in this checkout',
+    gateTools.length > 0 && landingTools.length > 0 && missingTools.length === 0, missingTools.join(', '));
   check('the gate runs the jobserver test', readFileSync(join(root, 'tools/gate.sh'), 'utf8').includes('jobs-test') && existsSync(join(root, 'tools/jobs-test.mjs')));
   check('the gate compiles the corpus with no unit store, an empty one and a warm one', readFileSync(join(root, 'tools/gate.sh'), 'utf8').includes('tools/test-native.mjs x86_64 --unit-identity') && readFileSync(join(root, 'tools/test-native.mjs'), 'utf8').includes('--unit-identity'));
   check('the compile-speed benchmark exists and the gate runs it', existsSync(join(root, 'tools/compile-bench.mjs')) && readFileSync(join(root, 'tools/gate.sh'), 'utf8').includes('tools/compile-bench.mjs'));

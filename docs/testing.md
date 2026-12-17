@@ -113,6 +113,16 @@ knobs still work and mean what they always did; the flags are the same selection
 command line. The runner removes inherited `GRAIL_TEST_SCHED_*` variables, so a test executable is
 scheduled only when `--schedule` asked for it and the report names the seed.
 
+## Application checks
+
+Abundance owns the engine recipes and C++ parity suite in its **separate** repository.
+They are not part of Grail's standalone gate. In an Abundance checkout with its test assets,
+shims and `abundance/` link set up as in that project's instructions, use
+`SDL_AUDIODRIVER=dummy bun tools/abundance-test.mjs` for parity and `just ab-engine-build`
+for the engine. Use the [application pin](toolchains.md) for the baseline. To test a Grail
+branch, unset `GRAIL_COMPILER` and `GRAIL_BIN` and set `GRAIL_HOME` to the absolute path
+of the Grail checkout. Report the application revision and compiler separately.
+
 ## The full gate
 
 ```sh
@@ -121,7 +131,7 @@ C=$(bun tools/native.mjs build 2>&1 | tail -1)
 export GRAIL_COMPILER=$C GRAIL_FFI_COMPILER=$C
 
 for t in 'test-native.mjs x86_64' test-cli.mjs 'book.mjs check' test-selfhost.mjs \
-         abundance-test.mjs borg-test.mjs test-ffi.mjs 'ci.mjs lint' test-debug-lines.mjs \
+         borg-test.mjs test-ffi.mjs 'ci.mjs lint' test-debug-lines.mjs \
          'windows.mjs check' lsp-test.mjs test-profile.mjs test-authority.mjs test-facts.mjs \
          split-test.mjs 'test-native.mjs aarch64' 'test-native.mjs riscv64'; do
   echo "== $t"; bun tools/$t 2>&1 | tail -2
@@ -506,8 +516,7 @@ CI runs it as the `differential` job in four shards of at most an hour each (`--
   included) makes the same program as `--whole-program` on x86-64, AArch64 and RISC-V.
 - `book.mjs check` — every book example compiles, runs, and matches its expected output next to an
   equivalent Rust program.
-- `abundance-test.mjs`, `borg-test.mjs` — the ports, compared bit-for-bit against their C++ and
-  reference outputs.
+- `borg-test.mjs` — compare the Borg port byte for byte against its committed reference outputs.
 - `test-optimiser-jumps.mjs` — the text optimiser follows its jumps: a loop with a branch keeps its
   state in registers across the back edge, and over the compiler's own sources (`GRAIL_OPT_STATS=1`
   writes `# grail-jumps <known> <unknown>` before each body) at least 99% of the direct jumps have a
@@ -534,12 +543,14 @@ CI runs it as the `differential` job in four shards of at most an hour each (`--
 `tools/gate.sh [--reseed] [LOGDIR]` runs every leg the merge gate needs: the corpus on x86-64,
 AArch64 and RISC-V, the LLVM backend plain and with range facts verified on x86-64 and on the
 emulated targets (below), and every tool suite
-(self-host, FFI, CLI, interface, cache, split, facts, debug lines, Abundance, Borg, grammar,
+(self-host, FFI, CLI, interface, cache, split, facts, debug lines, Borg, grammar,
 Windows under Wine, the book, lint). `--reseed` first republishes the bootstrap; `bootstrap.mjs
 update all` already proves self-hosting and assembly identity on every target, so no separate
 `verify` follows. At most three legs run at once - this machine has crashed under more - and
 independent legs overlap within that cap. Each leg logs to `LOGDIR/<leg>.log` ending in `exit=N`;
-`LOGDIR/summary.txt` lists failures first, and `LOGDIR/DONE` is written last.
+`LOGDIR/summary.txt` lists failures first, and `LOGDIR/DONE` is written last. `DONE` means
+finished, not passed. The script exits nonzero if a requested leg failed or lacks a final
+`exit=0`. Only reuse the log directory for the same source tree and toolchain.
 
 The LLVM backend on AArch64 and RISC-V is two legs per target: `llvm_<arch>_vec`, the `vec` cases
 (about a minute each), and `llvm_<arch>_shard<i>of3`, one third of the corpus (about 25 minutes

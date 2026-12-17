@@ -285,8 +285,7 @@ make -C graphics vk-smoke       # Vulkan device core, shader modules, pipeline c
 make -C graphics vk-probe       # Vulkan device/capability probe (GPU)
 make -C graphics shader-check   # real DXC/SPIR-V artifacts and reflection
 make -C graphics perm-test      # shader permutations
-just abundance-test             # Abundance bit-exact parity (313 values, 9 programs)
-just borg-test                  # Borg reference-line parity (1014 lines, 12 suites)
+just borg-test                  # Borg reference-line parity
 ```
 
 ## Windows ARM64: unwind records and the frame-constant table
