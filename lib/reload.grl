@@ -87,7 +87,7 @@ impl Error {
     }
 }
 
-fn error(kind: ErrorKind, at: u64, message: string) -> Error {
+fn make_error(kind: ErrorKind, at: u64, message: string) -> Error {
     Error { kind, at, message }
 }
 
@@ -215,7 +215,7 @@ impl Reader {
     pub fn bool(&mut self) -> Error!bool {
         self.tag(TAG_BOOL, "bool")?;
         if self.at >= self.bytes.len() {
-            return error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.at}, inside a bool");
+            return make_error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.at}, inside a bool");
         }
         b := self.bytes[self.at];
         self.at += 1;
@@ -230,7 +230,7 @@ impl Reader {
         self.tag(TAG_TEXT, "text")?;
         raw := self.run()?;
         match raw.to_string() {
-            e: strings::Error => error(ErrorKind::BadText, start, f"the text at byte {start} is not UTF-8"),
+            e: strings::Error => make_error(ErrorKind::BadText, start, f"the text at byte {start} is not UTF-8"),
             s: string => s
         }
     }
@@ -240,18 +240,18 @@ impl Reader {
     }
     fn tag(&mut self, want: u8, name: &str) -> Error!() {
         if self.at >= self.bytes.len() {
-            return error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.at}, where a {name} was expected");
+            return make_error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.at}, where a {name} was expected");
         }
         got := self.bytes[self.at];
         if got != want {
-            return error(ErrorKind::WrongType, self.at, f"byte {self.at} holds a {tag_name(got)}, not a {name}");
+            return make_error(ErrorKind::WrongType, self.at, f"byte {self.at} holds a {tag_name(got)}, not a {name}");
         }
         self.at += 1;
         ()
     }
     fn word(&mut self) -> Error!u64 {
         if self.at + 8 > self.bytes.len() {
-            return error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.at}, inside a word");
+            return make_error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.at}, inside a word");
         }
         mut v: u64 = 0;
         for i in 8 {
@@ -263,7 +263,7 @@ impl Reader {
     fn run(&mut self) -> Error!u8[] {
         n := self.word()?;
         if n > self.bytes.len() - self.at {
-            return error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.bytes.len()}, inside {n} bytes at {self.at}");
+            return make_error(ErrorKind::Truncated, self.at, f"snapshot ends at byte {self.bytes.len()}, inside {n} bytes at {self.at}");
         }
         out := self.bytes[self.at..self.at + n].copy();
         self.at += n;
@@ -335,7 +335,7 @@ fn header_word(bytes: &[u8], at: u64) -> u64? {
 // current version must save back to exactly the same payload, so a `load` that reads fields in the
 // wrong order or drops one is refused rather than trusted.
 pub fn decode<S>(schema: &Schema, snapshot: &[u8], load: fn(&mut Reader) -> Error!S, save: fn(&S, &mut Writer) -> ()) -> Error!S {
-    bad := error(ErrorKind::NotSnapshot, 0, "not a reload snapshot".to_string());
+    bad := make_error(ErrorKind::NotSnapshot, 0, "not a reload snapshot".to_string());
     magic := header_word(snapshot, 0) ?? return bad;
     format := header_word(snapshot, 8) ?? return bad;
     if (magic != MAGIC) || (format != FORMAT) {
@@ -352,28 +352,28 @@ pub fn decode<S>(schema: &Schema, snapshot: &[u8], load: fn(&mut Reader) -> Erro
     start := name_end + 24;
     name := &snapshot[24..name_end];
     if !(name == schema.name.bytes()) {
-        return error(ErrorKind::Schema, 0, f"the snapshot holds `{name.to_text_lossy()}` state, and this build reads `{schema.name}`");
+        return make_error(ErrorKind::Schema, 0, f"the snapshot holds `{name.to_text_lossy()}` state, and this build reads `{schema.name}`");
     }
     if (version < schema.oldest) || (version > schema.version) {
-        return error(ErrorKind::Version, 0, version_refusal(schema, version));
+        return make_error(ErrorKind::Version, 0, version_refusal(schema, version));
     }
     if (start > snapshot.len()) || (length != snapshot.len() - start) {
-        return error(ErrorKind::Truncated, 0, f"the snapshot holds {snapshot.len() - start.min(snapshot.len())} payload bytes and says {length}");
+        return make_error(ErrorKind::Truncated, 0, f"the snapshot holds {snapshot.len() - start.min(snapshot.len())} payload bytes and says {length}");
     }
     payload := &snapshot[start..snapshot.len()];
     if xxhash::hash64(payload, 0) != digest {
-        return error(ErrorKind::Damaged, 0, "the snapshot's digest does not match its payload".to_string());
+        return make_error(ErrorKind::Damaged, 0, "the snapshot's digest does not match its payload".to_string());
     }
     mut r := Reader::over(payload, version);
     state := load(&mut r)?;
     if !r.at_end() {
-        return error(ErrorKind::Unread, r.at, f"load stopped at byte {r.at} of {payload.len()}: the state has values it did not read");
+        return make_error(ErrorKind::Unread, r.at, f"load stopped at byte {r.at} of {payload.len()}: the state has values it did not read");
     }
     if version == schema.version {
         mut again := Writer::new();
         save(&state, &mut again);
         if !(again.payload() == payload) {
-            return error(ErrorKind::Mismatch, 0, "saved again, the loaded state differs from the snapshot: load reads values into the wrong places".to_string());
+            return make_error(ErrorKind::Mismatch, 0, "saved again, the loaded state differs from the snapshot: load reads values into the wrong places".to_string());
         }
     }
     state

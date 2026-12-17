@@ -706,6 +706,12 @@ fn main() {
   the payload out and releases its reporting text. `match &result` borrows instead. A wildcard
   cannot silently discard an unhandled failure. `?` cannot narrow `error` to a closed error set.
 
+- **Reporting:** `e.message()` returns an owned string. `e.traced()` attaches a stack trace
+  when available; adding context or tracing again preserves the first capture. A fallible
+  `fn main() -> !()` exits successfully on `()` or prints `error: `, the message chain and any
+  captured trace to standard error and exits with status 1. This also works with an argument
+  view or a `root: authority::Root` parameter.
+
 ### Propagation, Coalescing, and Must-Handle Rules
 
 - `?` propagates `None` (on `T?`) or the error variant (on `E!T`, `!T`, `TaskFailure!T`). It works

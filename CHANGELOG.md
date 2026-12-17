@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Migrated JSON and reload error construction to avoid shadowing `error(...)`; clarified fallible entry points, context and trace reporting in the reference.
+
 - Reclaim the scoped closure allocation when a spawned task panics. Borrowers drain before reclamation and moved captures are never dropped twice.
 
 - Fixed unit parameters in MIR calls: `()` uses an argument word, not LLVM `void`.

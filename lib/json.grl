@@ -104,15 +104,15 @@ impl Error {
     }
 }
 
-fn error(kind: ErrorKind, offset: u64) -> Error {
+fn make_error(kind: ErrorKind, offset: u64) -> Error {
     Error { kind, offset }
 }
 // The error for a missing or wrong byte at `at`: end of input or an unexpected byte.
 fn wrong(text: &[u8], at: u64) -> Error {
     if at >= text.len() {
-        return error(ErrorKind::UnexpectedEnd, text.len());
+        return make_error(ErrorKind::UnexpectedEnd, text.len());
     }
-    error(ErrorKind::UnexpectedByte, at)
+    make_error(ErrorKind::UnexpectedByte, at)
 }
 // Callers test the next byte first (whitespace is <= 32), so a document without spaces costs no
 // call per token.
@@ -144,7 +144,7 @@ fn parse_value(text: &[u8], cur: &mut Cursor) -> Error!Value {
         skip_ws(&text, &mut cur);
     }
     if cur.pos >= text.len() {
-        return error(ErrorKind::UnexpectedEnd, cur.pos);
+        return make_error(ErrorKind::UnexpectedEnd, cur.pos);
     }
     b := text[cur.pos];
     if b == '{' {
@@ -172,11 +172,11 @@ fn parse_value(text: &[u8], cur: &mut Cursor) -> Error!Value {
     if (b == '-') || ((b >= '0') && (b <= '9')) {
         return parse_number(&text, &mut cur);
     }
-    error(ErrorKind::UnexpectedByte, cur.pos)
+    make_error(ErrorKind::UnexpectedByte, cur.pos)
 }
 fn enter(cur: &mut Cursor) -> Error!() {
     if cur.depth >= cur.max_depth {
-        return error(ErrorKind::TooDeep, cur.pos);
+        return make_error(ErrorKind::TooDeep, cur.pos);
     }
     cur.depth += 1;
     cur.pos += 1;
@@ -200,7 +200,7 @@ fn parse_array(text: &[u8], cur: &mut Cursor) -> Error!Value {
             skip_ws(&text, &mut cur);
         }
         if cur.pos >= text.len() {
-            return error(ErrorKind::UnexpectedEnd, cur.pos);
+            return make_error(ErrorKind::UnexpectedEnd, cur.pos);
         }
         c := text[cur.pos];
         cur.pos += 1;
@@ -208,7 +208,7 @@ fn parse_array(text: &[u8], cur: &mut Cursor) -> Error!Value {
             break;
         }
         if c != ',' {
-            return error(ErrorKind::UnexpectedByte, cur.pos - 1);
+            return make_error(ErrorKind::UnexpectedByte, cur.pos - 1);
         }
     }
     cur.depth -= 1;
@@ -239,7 +239,7 @@ fn member_separator(text: &[u8], cur: &mut Cursor) -> Error!bool {
         skip_ws(&text, &mut cur);
     }
     if cur.pos >= text.len() {
-        return error(ErrorKind::UnexpectedEnd, cur.pos);
+        return make_error(ErrorKind::UnexpectedEnd, cur.pos);
     }
     c := text[cur.pos];
     cur.pos += 1;
@@ -247,7 +247,7 @@ fn member_separator(text: &[u8], cur: &mut Cursor) -> Error!bool {
         return false;
     }
     if c != ',' {
-        return error(ErrorKind::UnexpectedByte, cur.pos - 1);
+        return make_error(ErrorKind::UnexpectedByte, cur.pos - 1);
     }
     true
 }
@@ -275,7 +275,7 @@ fn add_member<a, b, d>(
         return ();
     }
     if !cur.allow_duplicate_keys {
-        return error(ErrorKind::DuplicateKey, at);
+        return make_error(ErrorKind::DuplicateKey, at);
     }
     // The last value wins: the replaced value is dropped by the store, and the duplicate's own
     // key (kept only for its position) goes with `member` when this returns.
@@ -357,11 +357,11 @@ fn hex4(text: &[u8], at: u64, escape: u64) -> Error!u64 {
     mut v: u64 = 0;
     for i in 4 {
         if at + i >= text.len() {
-            return error(ErrorKind::UnexpectedEnd, text.len());
+            return make_error(ErrorKind::UnexpectedEnd, text.len());
         }
         d := hex_digit(text[at + i].u64());
         if d == 16 {
-            return error(ErrorKind::InvalidEscape, escape);
+            return make_error(ErrorKind::InvalidEscape, escape);
         }
         v = v * 16 + d;
     }
@@ -480,7 +480,7 @@ fn parse_string(text: &[u8], cur: &mut Cursor) -> Error!string {
     out.append(text[start..i]);
     loop {
         if i >= n {
-            return error(ErrorKind::UnexpectedEnd, n);
+            return make_error(ErrorKind::UnexpectedEnd, n);
         }
         b := text[i];
         if b == '"' {
@@ -488,7 +488,7 @@ fn parse_string(text: &[u8], cur: &mut Cursor) -> Error!string {
             return out.text();
         }
         if b < 32 {
-            return error(ErrorKind::ControlCharacter, i);
+            return make_error(ErrorKind::ControlCharacter, i);
         }
         if b < 128 {
             if b != '\\' {
@@ -498,7 +498,7 @@ fn parse_string(text: &[u8], cur: &mut Cursor) -> Error!string {
             }
             escape := i;
             if i + 1 >= n {
-                return error(ErrorKind::UnexpectedEnd, n);
+                return make_error(ErrorKind::UnexpectedEnd, n);
             }
             e := text[i + 1];
             i += 2;
@@ -508,20 +508,20 @@ fn parse_string(text: &[u8], cur: &mut Cursor) -> Error!string {
                 continue;
             }
             if e != 'u' {
-                return error(ErrorKind::InvalidEscape, escape);
+                return make_error(ErrorKind::InvalidEscape, escape);
             }
             mut code := hex4(&text, i, escape)?;
             i += 4;
             if (code >= 0xDC00) && (code <= 0xDFFF) {
-                return error(ErrorKind::LoneSurrogate, escape);
+                return make_error(ErrorKind::LoneSurrogate, escape);
             }
             if (code >= 0xD800) && (code <= 0xDBFF) {
                 if (i + 1 >= n) || (text[i] != '\\') || (text[i + 1] != 'u') {
-                    return error(ErrorKind::LoneSurrogate, escape);
+                    return make_error(ErrorKind::LoneSurrogate, escape);
                 }
                 low := hex4(&text, i + 2, i)?;
                 if (low < 0xDC00) || (low > 0xDFFF) {
-                    return error(ErrorKind::LoneSurrogate, escape);
+                    return make_error(ErrorKind::LoneSurrogate, escape);
                 }
                 code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00);
                 i += 6;
@@ -531,7 +531,7 @@ fn parse_string(text: &[u8], cur: &mut Cursor) -> Error!string {
         }
         width := utf8_width(&text, i);
         if width == 0 {
-            return error(ErrorKind::InvalidUtf8, i);
+            return make_error(ErrorKind::InvalidUtf8, i);
         }
         for k in width {
             out.push(text[i + k]);
@@ -546,9 +546,9 @@ fn is_digit(text: &[u8], i: u64) -> bool {
 // Error for a required digit at i: end of input or an invalid number.
 fn want_digit(text: &[u8], i: u64) -> Error {
     if i >= text.len() {
-        return error(ErrorKind::UnexpectedEnd, i);
+        return make_error(ErrorKind::UnexpectedEnd, i);
     }
-    error(ErrorKind::InvalidNumber, i)
+    make_error(ErrorKind::InvalidNumber, i)
 }
 fn parse_number(text: &[u8], cur: &mut Cursor) -> Error!Value {
     start := cur.pos;
@@ -564,7 +564,7 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Error!Value {
     if text[i] == '0' {
         i += 1;
         if is_digit(&text, i) {
-            return error(ErrorKind::InvalidNumber, i);
+            return make_error(ErrorKind::InvalidNumber, i);
         }
     } else {
         while is_digit(&text, i) {
@@ -635,7 +635,7 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Error!Value {
     }
     bits := float::digits_to_bits(text[int_start..int_end], text[frac_start..frac_end], exponent);
     if bits == float::INFINITY_BITS {
-        return error(ErrorKind::NumberOutOfRange, start);
+        return make_error(ErrorKind::NumberOutOfRange, start);
     }
     mut sign: u64 = 0;
     if negative {
