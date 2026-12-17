@@ -1,5 +1,7 @@
 # Grail before 1.0: a cross-feature audit
 
+> Historical observations. See [the second wave](../audit46/README.md) for follow-up work and changes.
+
 **First fix what ordinary accepted code can do.** Valid text can split into invalid
 text. A tuple through a pool callback can terminate the process. A destructor can sleep
 under a lock whose callback is checked as nonblocking. Only the third needs a choice
