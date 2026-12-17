@@ -843,11 +843,6 @@ fn rt_win_record(entry: u64, dir: u64) -> u64 {
     }
     return entry + rt_win_wr;
 }
-// Joins the socket to the scheduler's completion port, once. A socket belongs to no port when a
-// program creates it before it makes a task - the reactor does not exist yet - so the association is
-// deferred to the first operation, which is the point where the port is known to exist. Returns 0
-// when the socket is on a port or there is none to join; a socket with no port falls back to its own
-// event, so a program without tasks still works.
 // socket(2): AF_INET only, which is what `lib/net.grl` speaks. `kind` carries the Linux socket type
 // (1 stream, 2 datagram) plus the non-blocking and close-on-exec bits, which Winsock has no use for
 // because every operation here is overlapped.
@@ -915,9 +910,8 @@ fn rt_win_sock_close(entry: u64) -> u64 {
 }
 // Waits for the operation issued on `entry` and records its result. The waiter is the record's own
 // event: `WSAGetOverlappedResult` with fWait waits on it, which is the one completion mechanism
-// Winsock delivers for every operation and every host. A task must not wait on its own worker, so it
-// hands the wait to an offload thread and parks; the reactor wakes it with the offload completion it
-// already delivers.
+// Winsock delivers for every operation and every host. A task hands its worker to a spare
+// before waiting on the current OS thread.
 //
 // The scheduler's completion port is deliberately not used here. Sockets can be joined to it with
 // CreateIoCompletionPort and a completion's lpOverlapped maps back to the record (both were
@@ -1333,7 +1327,6 @@ fn rt_syscall_low(n: u64, a: u64, b: u64, c: u64) -> u64 {
         return rt_win_write_handle(rt_win_handle(a), b, c);
     }
     if n == 11 {
-        rt_win_reap(a);
         return rt_win_unmap(a);
     }
     if n == 24 {
@@ -1356,10 +1349,7 @@ fn rt_syscall_low(n: u64, a: u64, b: u64, c: u64) -> u64 {
         return 0;
     }
     if n == 202 {
-        // Linux futex encoding: FUTEX_WAKE is op bit 0, FUTEX_PRIVATE_FLAG is bit 7.
-        if (b & 128) == 0 {
-            return rt_win_join_wait(a);
-        }
+        // Bit 0 selects wake. Both private waits and joins wait on a word.
         if (b & 1) != 0 {
             return rt_win_wake(a, c);
         }
@@ -1398,7 +1388,6 @@ fn rt_syscall(n: u64, a: u64, b: u64, c: u64) -> u64 {
         return 0;
     }
     if n == 11 {
-        rt_win_reap(a);
         return rt_win_unmap(a);
     }
     if n == 24 {
@@ -1423,10 +1412,7 @@ fn rt_syscall(n: u64, a: u64, b: u64, c: u64) -> u64 {
         return 0;
     }
     if n == 202 {
-        // Linux futex encoding: FUTEX_WAKE is op bit 0, FUTEX_PRIVATE_FLAG is bit 7.
-        if (b & 128) == 0 {
-            return rt_win_join_wait(a);
-        }
+        // Bit 0 selects wake. Both private waits and joins wait on a word.
         if (b & 1) != 0 {
             return rt_win_wake(a, c);
         }
@@ -1463,7 +1449,6 @@ fn rt_syscall(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 263 {
         return rt_win_remove(b, c);
     }
-    // Threads, sockets, epoll, futex and directory streams are not implemented for PE yet.
     return 0.wrap_sub(38);
 }
 // Windows has no mremap(2): a grow moves the payload to a fresh mapping and releases the old one,
@@ -1841,94 +1826,6 @@ fn rt_win_split(buf: u64, table: u64) -> u64 {
     return count;
 }
 // ---- threads and address waits --------------------------------------------------------------
-// Joinable threads are tracked so a join can wait for real thread termination (not just the
-// portable "running" word) before its stack is released. Slots live above the process scratch
-// word: 15 entries of {tid word pointer, thread handle}.
-fn rt_win_slot(i: u64) -> u64 {
-    return raw_state() + 3856 + i * 16;
-}
-fn rt_win_register(tid_word: u64, handle: u64) -> u64 {
-    rt_allocator_lock();
-    mut i := 0;
-    mut done := 0;
-    while i < 15 {
-        slot := rt_win_slot(i);
-        if raw_load(slot) == 0 {
-            raw_store(slot, tid_word);
-            raw_store(slot + 8, handle);
-            done = 1;
-            i = 15;
-        } else {
-            i = i + 1;
-        }
-    }
-    rt_allocator_unlock();
-    return done;
-}
-// Removes and returns the thread handle registered for this tid word, or 0.
-fn rt_win_take(addr: u64) -> u64 {
-    rt_allocator_lock();
-    mut i := 0;
-    mut handle := 0;
-    while i < 15 {
-        slot := rt_win_slot(i);
-        if raw_load(slot) == addr {
-            handle = raw_load(slot + 8);
-            raw_store(slot, 0);
-            raw_store(slot + 8, 0);
-            i = 15;
-        } else {
-            i = i + 1;
-        }
-    }
-    rt_allocator_unlock();
-    return handle;
-}
-// Waits for a joined thread that is still registered for this stack, then its stack is safe to
-// release. Detached threads are never registered, so this is a no-op for them.
-fn rt_win_reap(stack: u64) -> u64 {
-    // This runs on the unmap path, which two callers reach: a thread's own teardown, with no
-    // allocator lock held, and the allocator releasing a block of 512 KiB or more, with the lock
-    // held. Taking the lock before knowing there is a stack to reap deadlocked the second caller,
-    // so the scan below decides first and only a registered stack claims its handle under the lock.
-    mut i := 0;
-    mut found := 0;
-    while i < 15 {
-        slot := rt_win_slot(i);
-        tid := raw_load(slot);
-        if tid != 0 {
-            if raw_load(tid + 8) == stack {
-                found = 1;
-                i = 15;
-            }
-        }
-        i = i + 1;
-    }
-    if found == 0 {
-        return 0;
-    }
-    rt_allocator_lock();
-    mut handle := 0;
-    i = 0;
-    while i < 15 {
-        slot := rt_win_slot(i);
-        tid := raw_load(slot);
-        if tid != 0 {
-            if raw_load(tid + 8) == stack {
-                handle = raw_load(slot + 8);
-                raw_store(slot, 0);
-                raw_store(slot + 8, 0);
-            }
-        }
-        i = i + 1;
-    }
-    rt_allocator_unlock();
-    if handle != 0 {
-        raw_win32(WaitForSingleObject, handle, 4294967295);
-        raw_win32(CloseHandle, handle);
-    }
-    return 0;
-}
 // CreateThread start routine, reached through the compiler's Win64 bridge. The bridge passes the
 // thread record and keeps %rdi/%rsi for the caller; this clears the portable "running" word so a
 // join's loop finishes, then wakes any waiter.
@@ -1936,30 +1833,28 @@ fn rt_win_thread_main(record: u64) -> u64 {
     rt_thread_main(record);
     tid := raw_load(record - 32);
     if tid != 0 {
-        raw_store(tid, 0);
+        raw_atomic_store_release(tid, 0);
         raw_win32(WakeByAddressAll, tid);
     }
     return 0;
 }
-// start_slot is the portable record at the top of the thread stack: [entry][record]. The joinable
-// handle array is stored out of band in the stack slack, so portable code stays unchanged.
+// The two words below the portable start block belong to this platform: the
+// running-word pointer (-32), and the kernel handle of a joinable thread (-24).
 fn rt_win_thread_clone(start_slot: u64, tid_word: u64) -> u64 {
     record := raw_load(start_slot + 8);
-    // Two words under the start block (record - 16, record - 8), in the stack's slack.
     raw_store(record - 32, tid_word);
     raw_store(tid_word, 1);
-    scratch := rt_win_scratch();
-    raw_store(scratch + 8, 0);
     bridge := raw_load(raw_state() + 3392);
-    handle := raw_win32(CreateThread, 0, 0, bridge, record, 0, scratch + 8);
+    handle := raw_win32(CreateThread, 0, 0, bridge, record, 0, 0);
     if handle == 0 {
         return 0.wrap_sub(11);
     }
-    raw_store(record - 24, handle);
-    // Detached spawns pass a word inside the thread's own stack; joinable ones pass the handle
-    // array from rt_alloc. Only the latter needs tracking for a join.
-    if (tid_word < record) + (record + 128 < tid_word) {
-        rt_win_register(tid_word, handle);
+    if tid_word == record + 40 {
+        // Persistent scheduler threads have no joiner. Closing the kernel
+        // handle drops our reference, not the running thread.
+        raw_win32(CloseHandle, handle);
+    } else {
+        raw_store(record - 24, handle);
     }
     return handle;
 }
@@ -1971,35 +1866,17 @@ fn rt_win_wake(addr: u64, count: u64) -> u64 {
     }
     return 0;
 }
-// FUTEX_WAIT: block while the word still holds `expected`. A registered thread's word waits for
-// thread termination; everything else uses WaitOnAddress on the 8-byte word.
+// Also used by rt_allocator_lock_slow. Even looking up a join handle under
+// the allocator lock here would recurse while waiting for that same lock.
 fn rt_win_wait(addr: u64, expected: u64) -> u64 {
-    handle := rt_win_take(addr);
-    if handle != 0 {
-        raw_win32(WaitForSingleObject, handle, 4294967295);
-        raw_win32(CloseHandle, handle);
-        return 0;
-    }
     // WaitOnAddress compares against a word the caller supplies. Two threads waiting on different
     // expected values must not share one word, so the expected value lives in the calling thread's
-    // own record (word 6 of the 64-byte record, unused by the scheduler).
+    // own record (offset 48, reserved on Windows).
     mine := raw_tp_get() + 48;
     raw_store(mine, expected);
     if raw_win32(WaitOnAddress, addr, mine, 8, 4294967295) == 0 {
         return 0.wrap_sub(110);
     }
-    return 0;
-}
-// Join waits only ever target registered threads; if one was already reaped, yield instead of
-// blocking on a word nobody will wake.
-fn rt_win_join_wait(addr: u64) -> u64 {
-    handle := rt_win_take(addr);
-    if handle != 0 {
-        raw_win32(WaitForSingleObject, handle, 4294967295);
-        raw_win32(CloseHandle, handle);
-        return 0;
-    }
-    raw_win32(Sleep, 0);
     return 0;
 }
 
@@ -2452,7 +2329,6 @@ extern "C" lib "kernel32" fn SetThreadDescription(thread: u64, name: u64) -> u64
 fn rt_os_reactor() -> u64 {
     return 1;
 }
-// One scheduler worker per core, with the same floor of two the ELF targets use.
 // Not yet on Windows (SetThreadAffinityMask is the call): pinning reports it is unsupported.
 fn rt_os_pin(cpu: u64, mask: u64) -> u64 {
     return 0.wrap_sub(38);
@@ -2461,6 +2337,7 @@ fn rt_os_pin(cpu: u64, mask: u64) -> u64 {
 fn rt_os_stack_warm(count: u64) -> u64 {
     return 0;
 }
+// One scheduler worker per core, with the same floor of two the ELF targets use.
 fn rt_os_workers() -> u64 {
     mut workers := GetActiveProcessorCount(65535); // ALL_PROCESSOR_GROUPS
     if workers < 2 {
@@ -2559,8 +2436,21 @@ fn rt_os_ctx_release(t: u64) -> u64 {
     return 0;
 }
 // ---- dedicated threads (runtime.grl rt_uthread_main) -------------------------------------------
-// rt_win_unmap waits on the system thread handle before releasing the region.
+// rt_thread_start puts the 128-byte record at the end of the mapped region.
+fn rt_win_thread_handle(handle: u64) -> u64 {
+    record := raw_load(handle + 8) + raw_load(handle + 16) - 128;
+    return raw_load(record - 24);
+}
+// The child has cleared the running word but can still be waking the joiner.
+// Wait for actual termination before releasing either the word or its region.
 fn rt_os_thread_join(handle: u64) -> u64 {
+    thread := rt_win_thread_handle(handle);
+    if (raw_win32(WaitForSingleObject, thread, 4294967295) & 4294967295) != 0 {
+        rt_abort();
+    }
+    if raw_win32(CloseHandle, thread) == 0 {
+        rt_abort();
+    }
     return 0;
 }
 fn rt_os_stack_guard() -> u64 {

@@ -170,8 +170,7 @@ export async function check(compiler) {
         assert.ok(imported.includes(name), `${test.name}: expected ${name} in the import table`);
       }
     }
-    // A task case must link the green switch (fibers) *and* keep the opt-in thread-per-task path:
-    // the mode is a runtime choice, so both are in the same image.
+    // A task case must link the green switch (fibers) and its worker threads.
     if (test.tasks) {
       for (const name of ['CreateFiberEx', 'SwitchToFiber', 'DeleteFiber', 'ConvertThreadToFiber', 'CreateThread']) {
         assert.ok(imported.includes(name), `${test.name}: task case does not link ${name}`);
@@ -208,7 +207,7 @@ export async function check(compiler) {
 
   // windows-aarch64: PE/COFF for ARM64. There is no ARM64 Windows runner on this host, so these
   // cases are validated statically: assembly shape, COFF machine, relocations and the image.
-  const armCases = ['hello', 'integer-print', 'file-write-read', 'argument-list', 'com-interop', 'ffi-call-abi', 'thread-join', 'ffi-call-records', 'command-with-env', 'runtime-error-backtrace', 'win-unicode-paths'];
+  const armCases = ['hello', 'integer-print', 'file-write-read', 'argument-list', 'com-interop', 'ffi-call-abi', 'thread-join', 'thread-join-handles', 'ffi-call-records', 'command-with-env', 'runtime-error-backtrace', 'win-unicode-paths'];
   for (const name of armCases) {
     const test = cases.find(c => c.name === name);
     const directory = join(work, `arm64-${name}`);

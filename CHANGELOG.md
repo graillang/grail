@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Prevent a Windows hang when threads contend for the allocator. Address waits
+  no longer take the allocator lock, and each join closes its own thread handle
+  instead of depending on a process-wide table with only 15 slots.
+
 - Avoid a spurious LLVM `--verify-facts` failure on fused multiply-add. A
   spare ABI register is not evidence that a function returns a second value.
 

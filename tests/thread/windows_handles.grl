@@ -1,0 +1,41 @@
+// Hold more than 15 joinable threads at once. Check the kernel handles, not
+// only the return values: a missed join can look successful but leak a handle.
+unsafe module runtime;
+
+fn wait_gate(gate: u64, unused: u64) -> u64 {
+    while raw_atomic_load(gate) == 0 {
+        rt_syscall(202, gate, 128, 0);
+    }
+    return 0;
+}
+
+fn main() -> u64 {
+    gate := rt_alloc(8);
+    raw_store(gate, 0);
+    threads := rt_alloc(32 * 8);
+    for i in 32 {
+        h := rt_thread_spawn(wait_gate, gate);
+        // The gate is still shut: each handle must name a live thread (WAIT_TIMEOUT).
+        if (raw_win32(WaitForSingleObject, rt_win_thread_handle(h), 0) & 4294967295) != 258 {
+            return 1;
+        }
+        raw_store(threads + i * 8, h);
+    }
+    raw_atomic_store(gate, 1);
+    rt_syscall(202, gate, 129, 32);
+    mut closed := 0;
+    for i in 32 {
+        h := raw_load(threads + i * 8);
+        kernel := rt_win_thread_handle(h);
+        rt_thread_join(h);
+        // Nobody is opening new handles. A closed handle returns WAIT_FAILED;
+        // a leaked handle still names the terminated thread (WAIT_OBJECT_0).
+        if (raw_win32(WaitForSingleObject, kernel, 0) & 4294967295) == 4294967295 {
+            closed += 1;
+        }
+    }
+    rt_free(threads);
+    rt_free(gate);
+    println(closed);
+    return 0;
+}

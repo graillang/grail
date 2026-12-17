@@ -204,19 +204,17 @@ a hundred connections starts the stack once.
 
 A socket descriptor is a record in the same list the directory enumerations use (kind 1), so the
 portable layer still passes one word around and `rt_win_read`, `rt_win_write`, `rt_win_close` and
-`rt_syscall` are the only places that know a descriptor is not a handle. The record carries the
-socket's `OVERLAPPED` at +32 - one operation per descriptor at a time - plus the byte count and error
-of the last completion, the buffer and length handed to `WSARecv`/`WSASend`, the `WSABUF`, the flags
-word, and a manual-reset event that is both the request's `hEvent` and the handle a waiter blocks on.
-The field list at the top of the socket section in `compiler/os-windows.grl` is the authoritative one.
+`rt_syscall` are the only places that know a descriptor is not a handle. The descriptor has two operation records:
+receive or connect at +32, send at +384. Each has its own `OVERLAPPED`, buffer, result and
+manual-reset event. A second operation in the same direction must wait for the record. The
+full-duplex test exercises a reader and a writer on each end of 32 loopback connections.
 
-**Readiness is the operation.** A receive or a send is an overlapped `WSARecv`/`WSASend`; the waiter
-blocks in `WSAGetOverlappedResult` on the request's event, which is the one completion mechanism
-Winsock delivers for every operation, every host and every socket. A task never performs that wait on
-its own worker: it hands the wait to an offload thread and parks, exactly as `host::read_file` does,
-and the reactor wakes it with the offload's completion. `WSA_IO_PENDING` is the ordinary answer for a
-call that completes later and never reaches the task; any other error means the operation was never
-issued, and its errno goes straight back to the caller.
+**Readiness is the operation.** `WSA_IO_PENDING` means an operation was issued, not an
+error for the caller. `WSAGetOverlappedResult` settles it. In a green task a blocking call
+gives the worker to a spare and waits on the task's own OS thread (`rt_offload`). The event
+wait checks cancellation in 20 ms slices for cancellable tasks and can issue `CancelIoEx`;
+the runtime must still collect the completion before releasing the record. An explicit
+readiness wait (`rt_os_poll_fd`) uses `WSAPoll` instead.
 
 **The completion port is not used for sockets.** Sockets can be joined to the scheduler's port with
 `CreateIoCompletionPort`, and a completion's `lpOverlapped` maps back to the record with one
@@ -235,27 +233,15 @@ the connection's properties. ConnectEx is not an import: Windows' `mswsock.dll` 
 `ws2_32` and `mswsock` do not, so the runtime asks Winsock for the extension function pointer with
 `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER)` and caches it in state word 3632. Calling that pointer
 needs seven arguments, which is why `raw_win_call` now takes up to eight word arguments and emits the
-same caller frame `raw_win32` does. If a stack has no ConnectEx, the fallback is a blocking connect on
-an offload thread.
+same caller frame `raw_win32` does. Without ConnectEx the fallback is a blocking connect.
 
-**accept** is a blocking `accept` on an offload thread, and that is a withdrawal rather than a first
-choice. `AcceptEx` was implemented first - accept socket created up front, `SO_UPDATE_ACCEPT_CONTEXT`
-from the listening socket, `getsockname` afterwards - and it completes only while the connection is
-already queued: under Wine it never wakes when the request has to wait for one, so a server built on
-it accepted the first client and then hung. The same is true of a blocking `accept` issued from an
-offload thread while the connection arrives later, which is why an accept loop over concurrently
-connecting clients does not finish under Wine (see *Sockets: what is verified*). A blocking accept on
-a helper thread is what the rest of this platform layer does with a call that blocks, it needs no
-port, and `win-sockets-echo` runs it end to end.
+**accept** also uses a blocking call. `AcceptEx` did not reliably deliver completions under
+Wine for connections arriving after the wait started. The loopback cases connect first;
+they do not qualify all arrival orders on native Windows.
 
-**Limits.** One operation per descriptor at a time (the record holds one `OVERLAPPED`; the portable
-layer never has two tasks reading the same socket). AF_INET only - no IPv6 and no name lookup, as on
-the other targets. Datagram sockets are created but `WSARecvFrom`/`WSASendTo` are not implemented:
-nothing in the portable runtime or `lib/net.grl` reaches them, so they would be dead code. A task
-blocked in a socket operation is not cancellable, because it parks in an offload completion rather
-than a cancellable wait, exactly as `host::read_file` behaves. And the joinable-thread table is still
-15 slots inside the process state block, so a program holding more than 15 blocking host operations
-at once can have a join release a stack it should have waited for; the socket tests stay under it.
+**Limits.** AF_INET only. Socket creation supports datagrams, but `WSARecvFrom` and
+`WSASendTo` are not implemented here. No cancellation guarantee follows for a blocking
+fallback just because overlapped requests can be cancelled.
 
 **Error mapping** turns Winsock's space into the errno space the portable layer reports:
 `WSAEWOULDBLOCK` to `EAGAIN` (which never surfaces to a task, because every operation here
@@ -289,37 +275,36 @@ start routine without an FFI declaration. The thread record carries the portable
 `rt_win_thread_main` runs `rt_thread_main`, then clears the portable "running" word and calls
 `WakeByAddressAll`.
 
-Joining needs a real termination wait, not just the running word: the clone stores `1` in the
-handle's running word before `CreateThread`, stores the thread handle in the stack slack, and
-registers `{running word, thread handle}` in a 15-slot table at `rt_state+3856`. The portable
-join's wait (`rt_syscall(202, handle, 0, tid)`) finds that entry and uses
-`WaitForSingleObject` + `CloseHandle`, so the stack is only unmapped after the thread has fully
-exited. The unmap path also reaps any still-registered thread for that stack, closing the window
-where a join observes the running word already cleared. Detached spawns pass a word inside their
-own stack, are not registered (their stacks are never freed, as on Linux).
+The running word and the kernel handle serve different purposes. A joinable thread's
+mapped region ends in a 128-byte record. The platform keeps the running-word address
+at `record - 32` and the `CreateThread` handle at `record - 24`. Even if the child has
+already cleared the word, it can still be in `WakeByAddressAll`. `rt_os_thread_join`
+therefore waits for **termination** with `WaitForSingleObject`, then closes that handle
+before portable code unmaps the region. Persistent scheduler threads have no joiner;
+their kernel handles are closed at creation. The `thread-join-handles` case checks 32
+simultaneously live handles and verifies that each one was closed, past the former limit of 15.
 
-Futex operations map to the address-wait API: `FUTEX_WAIT|PRIVATE` (128) becomes
-`WaitOnAddress(address, &expected, 8, INFINITE)` with the expected value copied into the process
-scratch word, and `FUTEX_WAKE` (129) becomes `WakeByAddressSingle` for a count of 1 and
-`WakeByAddressAll` otherwise. Mutexes, the task scheduler and the producer/consumer test all use
-these paths. `WaitOnAddress`/`WakeByAddress*` are imported from `kernelbase.dll`: Wine 11 exports
+Private waits and the join's initial wait both use `WaitOnAddress(address, &expected, 8,
+INFINITE)`, with the expected value in the calling thread's own record at offset 48.
+They cannot look anything up under the allocator lock: the allocator itself waits this way.
+A wake uses `WakeByAddressSingle` for a count of 1 and `WakeByAddressAll` otherwise.
+`WaitOnAddress`/`WakeByAddress*` are imported from `kernelbase.dll`: Wine 11 exports
 them there and aborts if they are imported from `kernel32.dll`, which the Wine runs caught.
 
-ARM64 thread creation is still unimplemented (the intrinsic traps); sockets, epoll and directory
-streams remain `-ENOSYS`, and `mremap` is unimplemented, so growing an allocation of 512 KiB or
-more aborts instead of moving the arena.
+ARM64 thread programs are cross-built and inspected here. This does not qualify
+thread scheduling, handle lifetimes or unwinding on ARM64 Windows.
 
-### Blocking I/O and readiness (decided)
+### Blocking I/O and readiness
 
-I/O on Windows is synchronous: `ReadFile`/`WriteFile` with no `OVERLAPPED` structure and no
-completion port, so a blocked call occupies its OS thread. **Thread-per-blocking-call is the v1
-policy**; IOCP is a named future work item with a design sketch
-([B4](decisions-b2-b6.md#b4-windows-thread-per-blocking-call-iocp-deferred)).
+A green task runs on a Win32 fiber. `SwitchToFiber` returns to a scheduler worker
+when the task parks. A different worker can resume it. The reactor uses an I/O
+completion port for wakeups and fences; `GetQueuedCompletionStatus` times out at
+the next timer deadline. No epoll instance is required.
 
-Because there is no epoll, the portable scheduler cannot start: `rt_sched` treats a failed
-`epoll_create` as fatal, so **the first green-task spawn (`spawn`, `task_scope`, `parallel_map`)
-aborts the process on Windows**. A task-scope program that prints `42` and exits 0 on Linux x86-64
-exits 134 with no output under Wine. OS threads are the Windows concurrency facility today.
+Ordinary file reads and writes are synchronous. For a blocking host operation,
+`rt_offload` hands the worker to a spare and **runs the call on the current OS
+thread**. It neither starts a thread per call nor posts a file completion. Winsock
+uses separate per-operation events, not the scheduler's port (see above).
 
 ## windows-aarch64
 
@@ -404,9 +389,8 @@ Coverage and limits:
 Static evidence for the hello image: object `Format: COFF-ARM64`, `IMAGE_FILE_MACHINE_ARM64
 (0xAA64)`, `grail_entry` in `.text`, relocations `IMAGE_REL_ARM64_PAGEBASE_REL21`,
 `PAGEOFFSET_12A/12L` and `BRANCH26`; `.pdata`/`.xdata` sections; image PE32+ console with a
-nonzero entry RVA, a `kernel32.dll` import descriptor and a non-empty exception directory. Four
-programs (hello, integer printing, file write/read, full argv list) are compiled and inspected by
-`tools/windows.mjs check`.
+nonzero entry RVA, a `kernel32.dll` import descriptor and a non-empty exception directory. The ARM64 selection in `tools/test-windows.mjs` also includes thread joins,
+file I/O, process and FFI cases.
 
 ARM64 Win32 calls pass words 0..7 in x0..x7 and the rest at [sp] in a 16-byte aligned area, with
 no home space (`win_arm_args` in native.grl), so CreateProcessW (ten arguments), WSAIoctl (nine) and
@@ -417,10 +401,9 @@ integer words. Wine on x86-64 cannot run an ARM64 PE image, so execution is chec
 ## Verification
 
 `bun tools/windows.mjs check` (with `GRAIL_COMPILER` pointing at a tree-built compiler) checks
-eleven x86-64 programs: hello, u64 exit code, integer printing, float printing, file write/read,
-single-argument entry, struct fields, a full argv list, a thread join, a producer/consumer wake
-and COM interop, plus five windows-aarch64 programs validated statically. The two thread programs also run
-as Linux ELF (clone/futex), so the portable test itself is cross-checked. For every x86-64 case it asserts:
+the x86-64 cases in `tests/windows-cases.json` and a static ARM64 selection.
+Cases requiring a native Windows runner are not counted as Wine executions.
+For every x86-64 case it asserts:
 
 - the `.s` uses COFF directives only (no `@function`, no `.note.GNU-stack`, no `_start`) and exits
   through `call *__imp_ExitProcess(%rip)`;
@@ -458,14 +441,9 @@ as Linux ELF (clone/futex), so the portable test itself is cross-checked. For ev
   handlers) need hand-written thunks that save `%rdi/%rsi/%rbx/%r12-%r15`.
 - **Integer-only import arguments.** `raw_win32` passes pointer/integer words; floating-point
   and aggregate parameters or returns are not implemented, and there is no variadic support.
-- **Runtime services**: x86-64 threads, joins and address waits work, and `Scope`/`Task` runs the
-  same green scheduler as Linux (`rt_os_ctx_*` in `os-windows.grl`, selected by `rt_task_mode()` in
-  `runtime.grl`): a task is a Win32 fiber on one scheduler thread, a suspension is a `SwitchToFiber`
-  back to it, and the blocking host operations (`host::read_file`, `host::write_file`,
-  `host::command`, `host::read_fd`, `host::write_fd`, `host::sleep_ms`) run on a helper thread while
-  the task parks, because there is no epoll, eventfd or timerfd. The old thread-per-task opt-in
-  (`GRAIL_TASKS=thread`) is gone on every platform (E6137). `mremap` is emulated by allocate-copy-release;
-  sockets on the completion port are still missing.
+- **Runtime services:** fibers, the scheduler's completion port, thread joins, address
+  waits and loopback sockets run under Wine. The port is not a socket completion queue.
+  `mremap` is emulated by allocating, copying and releasing the old mapping.
 - **Paths are UTF-8 with a UTF-16 boundary.** Every file and process entry point is the `-W` one and
   a name outside the system code page round-trips; see *Text at the Win32 boundary* above.
 - **Long paths are not enabled.** Conversion refuses a path above 8191 units, and the `\\?\` prefix
@@ -478,33 +456,22 @@ as Linux ELF (clone/futex), so the portable test itself is cross-checked. For ev
 1. Exception personality and panics: `RaiseException` plus a handler, then unwinding through
    drop thunks (their conditional prologue needs reshaping before any description is valid).
 2. Optimizer support for the `.def` function form, including describing promoted registers.
-3. Threads: a `CreateFiberEx`/`SwitchToFiber` bridge for ARM64 (the x86-64 fiber scheduler,
-   `CreateThread`, joins and address waits are done; an IOCP reactor is not implemented and the
-   runtime offloads a blocking host operation to a helper thread instead).
-4. Allocation: `mremap` emulation by allocate-copy-release and a Windows-aware arena policy.
-5. Files: `rename` (the runtime has no portable rename operation, so `MoveFileExW` has no caller
-   yet) and file metadata (`stat` beyond existence).
-6. CLI integration: `grail build --target windows-x86_64` currently points at
-   `tools/windows.mjs`; the import library writer and PE link could move into the Grail tool.
-7. Runtime acceptance: run the native corpus under Wine, including ownership aborts and UTF-8
-   rejection, once unwinding and the error paths exist.
+3. Run the scheduler, thread-handle and failure cases on Windows hardware, including
+   ARM64. Static COFF and PE checks do not exercise those paths.
+4. Extend the Windows runtime corpus beyond the selected cases, including ownership
+   aborts and UTF-8 rejection.
 
 ## Sockets: what is verified, and what is not
 
 `win-sockets-echo` runs under Wine and proves the whole path once: `WSAStartup`, an ephemeral
-`bind`, `listen`, an overlapped `ConnectEx` whose completion the reactor delivers, `accept`, an
+`bind`, `listen`, an overlapped `ConnectEx` settled by the operation event, `accept`, an
 overlapped `WSASend` carrying `ping` plus an emoji, the matching `WSARecv`, the reply, a peer close
 read as 0 bytes, and `closesocket` for all three descriptors. `tools/test-windows.mjs` also checks
 the object's import slots, so the Winsock entry points (`WSASocketW`, `WSARecv`, `WSASend`,
 `WSAIoctl`, `bind`, `listen`, `accept`, `setsockopt`, `closesocket`) have to be in the import table
 of an image that uses them.
 
-Open: a server task that accepts in a loop while other tasks connect does not finish under Wine. The
-evidence is narrow and reproducible - a connection that is already queued is accepted, a connection
-that arrives after the accept call never wakes it, whether the call is `AcceptEx` or a blocking
-`accept` on an offload thread, and the client's own `ConnectEx` does complete (it reports a valid
-descriptor). Every piece of the machinery is therefore exercised, but the "accept then wait" shape is
-not, and on Windows hardware it has to be re-measured before this row is called done. The
-completion-port waiter described above is not in the tree for the same reason, and cancellation of a
-task blocked in a socket operation is not implemented either: the task parks in the offload
-completion, which is not a cancellable wait, exactly as `host::read_file` behaves today.
+`tasks-net-full-duplex` checks concurrent send and receive on each endpoint, not
+accept-before-connect. Late arrivals failed to wake an earlier accept under Wine;
+recheck that order on native Windows before relying on it. Overlapped operations
+check scope cancellation, but a blocking `accept` has no such guarantee.
