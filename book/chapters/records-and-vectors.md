@@ -1,9 +1,10 @@
 # Records, fields and vectors
 
 Records are declared with `struct` and have named, explicitly typed fields. A field is private to
-its module unless it is marked `pub` (`pub struct Point { pub x: f32, secret: u64 }`). A record whose
-fields are all plain data - numbers, `bool`s, arrays and records of them - with no `Drop` and no
-borrows is `Copy` without asking; `@move struct Handle { ... }` opts out. A record literal can use field punning: when a variable
+its module unless it is marked `pub` (`pub struct Point { pub x: f32, secret: u64 }`). Records move
+by default. To let callers reuse a value after passing it by value, write, for example,
+`@copy struct Point { x: f32, y: f32 }`. Every field must be `Copy` and the record cannot
+implement `Drop`. A record literal can use field punning: when a variable
 already has the field's name, write `Message { body, label }` instead of repeating
 `body: body, label: label`. Moving one owned field does not move its siblings; the remaining fields
 are still released when the record ends.
@@ -48,7 +49,7 @@ An index followed by a field or another index is a *place*, not a copy of the el
 `u64` at the end, however large the record `data[b]` is. The element stays borrowed (shared) until
 that final value is read. A number or another Copy value at the end of the path is copied there and
 the loan ends with the read, so `show(data[0].pos, bump(&mut data))` passes the old `pos`. A part
-that moves - an array of more than four words, a vector - is not taken out of the element: copy it
+that moves - an array of move-only records, a vector - is not taken out of the element: copy it
 (`data[0].gets.copy()`) or borrow it (`&data[0].gets`).
 
 Because the base is held while an index is evaluated, an index that changes what it indexes is a
@@ -105,7 +106,7 @@ cfg := Config { width: 1920, .. }; // height 0, scale 0.0, label ""
 `distinct EntityId = u32;` declares a new type with `u32`'s size, layout and ABI but its own
 identity, so an `EntityId` cannot be passed where a `u32` - or another id type - is expected.
 `EntityId(raw)` makes one, `.u32()` gets the number back, and `impl EntityId { ... }` gives it
-methods. It is `Copy` when the type underneath is.
+methods. It moves unless declared `@copy distinct EntityId = u32;`.
 
 {{example:newtypes}}
 
@@ -119,7 +120,7 @@ wide := config with { width: 1920 };
 tall := defaults() with { height: 2000, scale: 2.0 };
 ```
 
-The copied fields must be ones whose copy is the value - numbers, `bool`s and records made of them.
+The copied fields must be ones whose copy is the value - numbers, `bool`s and `@copy` records.
 A field that owns storage (a `string`, a vector) is written in the braces instead
 (`label: base.label.clone()`), so nothing is shared by accident.
 
@@ -145,11 +146,10 @@ numbers.
 - **`a.len()`** is the constant `N`. `for x in &a` and `for x in &mut a` borrow each element, as for a
   vector, and compile to a counted loop with no iterator.
 - **Copying.** A fixed-size array `[N]T` is `Copy` whenever `T` is `Copy`, regardless of length
-  (including when embedded inside a struct); `a.copy()` also makes an explicit copy.
+  (an enclosing struct still needs `@copy`); `a.copy()` also makes an explicit copy.
   Assigning an array, `a = b` or `r.* = b`, copies the elements into `a`'s own storage. Shared
-  borrows (`&T`, `&[T]`), `Option<Copy>`, and read-only view structs are also `Copy` (preserving
-  their loans); annotate explicit `Copy` expectations with `@copy` (`W0002` warns on implicit copies
-  above 64 bytes).
+  borrows (`&T`, `&[T]`), options of `Copy` types and `@copy` read-only views preserve
+  their loans when copied. `W0002` warns on implicit array copies above 64 bytes.
 - **`==`** compares element by element (floats as IEEE, so `-0.0 == 0.0`), and an array prints as
   a vector does: `[1, 2, 3]`.
 - **References and slices.** A function takes an array as `&[N]T` to read it and `&mut [N]T`
@@ -168,8 +168,7 @@ numbers.
   work in place, `&d.name` is a `&[u8]`, `d.ids = [1, 2, 3, 4]` assigns it whole, and reading the
   whole field (`ids := d.ids`) copies it, as reading an embedded C struct does.
 - **By value.** A function can take and return arrays: `fn add(a: [3]f32, b: [3]f32) -> [3]f32`.
-  An argument is a copy the callee owns (or the array itself, moved, when it is large or owns
-  data). Until results travel in registers, a returned array comes back through one short-lived
+  An argument copies if its elements are `Copy`; otherwise the array moves. Until results travel in registers, a returned array comes back through one short-lived
   heap block, so a hot inner function fills a `&mut [N]T` instead. `extern "C"` functions take
   and return arrays only as pointers, as C does.
 - **Owned elements.** `[3]string`, `[4](u64[])`, `[2]T?` and arrays of records that own data

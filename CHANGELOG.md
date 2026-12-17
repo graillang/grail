@@ -33,6 +33,11 @@
   `connect` return linear `Socket` handles with `read`, `write` and consuming `close`. No raw
   descriptors or ambient grant constructors are accepted. See `docs/authority.md`.
 
+- **Breaking — opt in to `Copy`:** Structs, ordinary enums and distinct types now move by default.
+  Remove `@move`; add `@copy` where by-value reuse is intended. The compiler checks nested
+  contracts, including shared-borrow views. Primitive values and numeric enums still copy, as do
+  tuples, options and fixed arrays of `Copy` values. Rebuild `.iface` files (format 24).
+
 - **Breaking — convert spec keywords to attributes and collapse `task_fail` into `panic` (`compiler/`, `lib/`, docs, tests):**
   - Replaced bare `action`, `invariant`, and `witness` declaration keywords with `@action`, `@invariant`, and `@witness` attributes on ordinary `fn` declarations (removing 3 contextual keywords; `grail sim` and `grail verify` are unchanged).
   - Removed the redundant non-diverging `task_fail(msg)` built-in; use `panic(msg)` everywhere (same task failure kind `13`, same containment at `try_join`, and properly diverges).

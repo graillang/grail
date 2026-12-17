@@ -101,9 +101,8 @@ struct Decl {
     // user's `drop` runs at the head of the type's compiler-generated drop helper. Asked about every
     // type `emit_drops` walks, so it is a per-declaration bit rather than a scan of the impl table.
     drop: u64,
-    // 1 for `@move struct` / `@move enum`: never implicitly Copy, however plain its fields are
-    // (grail-0.4.0-spec.md, 1.5). 2 for `struct T: linear`: moved, and never dropped implicitly.
-    is_move: u64,
+    // Linear values move and must be consumed, never dropped implicitly.
+    is_linear: u64,
     // 1 for `@copy struct` / `@copy enum` / `@copy distinct`: explicit verified Copy contract.
     is_copy: u64,
     // 1 for `@packed struct` / `@packed @c struct`: field alignment forced to 1 (no inter-field padding).
@@ -176,7 +175,7 @@ struct Field {
 // A refinement predicate, kept as a token range in the file it was written in (docs/design/
 // refinements.md). The range is never parsed where it is written: the obligation compiles the
 // expression where the value enters, with the names bound to the values there.
-struct Pred {
+@copy struct Pred {
     // The file the tokens are in: a source file, or the virtual source an interface carries.
     file: u64,
     lo: u64,
@@ -192,7 +191,7 @@ fn no_pred() -> Pred {
 // written: the replay drops what came after it first and names only what it could see. `is_err`
 // marks an `errdefer`, replayed only on an error exit; `replays` counts the exits that compiled
 // it, so a body no exit reached (its scope always diverged) is still checked once.
-struct Defer {
+@copy struct Defer {
     file: u64,
     lo: u64,
     hi: u64,
@@ -439,11 +438,11 @@ struct Local {
     // parameter declared `keep`, whose callback the function may keep past the call.
     param: u64
 }
-struct Val {
+@copy struct Val {
     t: u64,
     ty: u64
 }
-struct Resource {
+@copy struct Resource {
     slot: u64,
     ty: u64,
     flag: u64,
@@ -454,12 +453,12 @@ struct Resource {
     target: u64,
     authority: u64
 }
-struct Bond {
+@copy struct Bond {
     holder: u64,
     loan: u64,
     guard: u64
 }
-struct LnEvent {
+@copy struct LnEvent {
     tok: u64,
     kind: u64,
     st: u64,
@@ -467,19 +466,19 @@ struct LnEvent {
     semi: u64,
     next: u64
 }
-struct Origin {
+@copy struct Origin {
     place: u64,
     region: u64
 }
 // A loan held by a C pointer made from Grail storage (`cptr`/`cptr_mut`): `at` is the token of the
 // `cptr` that took it, so a conflict can say which pointer is still live.
-struct Pointer {
+@copy struct Pointer {
     raw: bool,
     loan: u64,
     at: u64,
     writable: u64
 }
-struct Member {
+@copy struct Member {
     base: u64,
     field: u64,
     place: u64
@@ -532,7 +531,7 @@ struct DebugMember {
     ty: u64,
     offset: u64
 }
-struct DebugSite {
+@copy struct DebugSite {
     file: u64,
     line: u64,
     start: u64,
@@ -1672,9 +1671,8 @@ struct C {
     // The derives `@derive(...)` asked of the declaration that follows, as a bit per derive, and
     // where the attribute was written (a diagnostic about the declaration points at it).
     derive_pending: u64,
-    // `@c` / `@move` before the next declaration (grail-0.4.0-spec.md, 1.5): 1 each while pending.
+    // Declaration attributes pending until the next declaration.
     layout_c_pending: u64,
-    move_pending: u64,
     copy_pending: u64,
     packed_pending: u64,
     align_pending: u64,
@@ -1691,8 +1689,7 @@ struct C {
     in_deprecated: u64,
     cur_pass: u64,
     deprecations: Deprecation[],
-    // 1 once every declaration and implementation is registered (the bodies pass): from then on a
-    // plain struct or enum is implicitly Copy (copy_eligible_decl).
+    // Only trust nominal Copy contracts once all implementations (including Drop) are known.
     impls_known: u64,
     dr_pos: u64,
     // The generic parameters of the declaration a pending derive applies to - captured where the
@@ -7136,8 +7133,7 @@ fn invoke(c: &mut C, name: &[u8], args: u64[]) -> u64 {
     return inv_slot;
 }
 
-// Whether `ty` is a plain copyable value (scalars, C words, SIMD, copy arrays, and implicitly Copy
-// structs/enums without borrows or Drop).
+// Scalars, structural aggregates and explicitly copyable nominal values without borrows.
 fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     if depth > 16 {
         return false;
@@ -7147,16 +7143,14 @@ fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     }
     t := base_type(&mut c, ty);
     k := ty_kind(&mut c, t);
-    // A `distinct` type copies as its underlying type does, unless it was declared `@move`.
     if k == 39 {
         dd := distinct_decl(&c, t);
-        if c.decls[dd].is_move != 0 {
+        if c.decls[dd].is_copy == 0 {
             return false;
         }
         return type_is_copy(&mut c, ty_arg(&mut c, t), depth + 1);
     }
-    if (k == 1) || (k == 2) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
-        || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 34) || (k == 36) {
+    if types::is_scalar_copy(k) {
         return true;
     }
     if k == 32 {
@@ -7165,9 +7159,9 @@ fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     }
     if k == 8 {
         d := ty_arg(&mut c, t);
-        // A typed enum is a scalar: Copy unless `@move`.
+        // A numeric-repr enum is a scalar.
         if c.decls[d].repr != NO_TYPE {
-            return (c.decls[d].is_move == 0) && (c.decls[d].drop == 0);
+            return c.decls[d].drop == 0;
         }
         if c.decls[d].drop != 0 {
             return false;
@@ -7201,7 +7195,7 @@ fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
 }
 // Whether `ty` is copyable when shared borrows (`&T`, `&[T]`, `&str`) are permitted as Copy fields
 // (sibling shared loans are duplicated on copy via `copy_shared_bonds`). Exclusive `&mut` borrows,
-// owned heap values, `Drop`, `@move`, `linear`, errors, closures and `dyn` are never Copy.
+// owned heap values, `Drop`, `linear`, errors, closures and `dyn` are never Copy.
 fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     if depth > 16 {
         return false;
@@ -7222,7 +7216,7 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     }
     if k == 39 {
         dd := distinct_decl(&c, t);
-        if c.decls[dd].is_move != 0 {
+        if c.decls[dd].is_copy == 0 {
             return false;
         }
         return type_is_borrow_copy(&mut c, ty_arg(&mut c, t), depth + 1);
@@ -7232,26 +7226,10 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     }
     if k == 8 {
         d := ty_arg(&mut c, t);
-        if (c.decls[d].drop != 0) || (c.decls[d].is_move != 0)
-            || (c.decls[d].opaque != 0) || (c.decls[d].c_layout != 0) || (c.decls[d].repr != NO_TYPE) {
+        if !copy_eligible_decl(&mut c, d) || (c.decls[d].c_layout != 0) || (c.decls[d].repr != NO_TYPE) {
             return false;
-        }
-        is_builtin_agg := same(c.decls[d].module, ".tuple") || same(c.decls[d].module, ".option");
-        if !is_builtin_agg {
-            if c.impls_known == 0 {
-                return false;
-            }
-            m := &c.decls[d].module;
-            if (m.len() == 0) || (m[0] == 46) {
-                return false;
-            }
         }
         if !concrete_type(&mut c, t) || !framed(&mut c, t) || may_hide_borrow(&mut c, t) {
-            return false;
-        }
-        // A struct declaring lifetime params with no borrowed field (a phantom scope marker) stays
-        // move-only unless explicitly marked `@copy`.
-        if (c.decls[d].regions != 0) && (c.decls[d].is_copy == 0) && !contains_borrow(&mut c, t, 0) {
             return false;
         }
         is_enum := c.decls[d].is_enum;
@@ -7284,31 +7262,8 @@ fn is_borrow_copy_record(c: &mut C, ty: u64) -> bool {
     }
     return type_is_borrow_copy(&mut c, t, 0);
 }
-// Plain POD struct/enum with no heap storage (e.g. containing a >32-byte fixed array): needs no
-// drop (so `T[x; N]` repeat is valid), while `affine_nodrop` still makes it move-only unless `@copy`.
-fn is_plain_nodrop_record(c: &mut C, ty: u64) -> bool {
-    if (c.raw != 0) || (ty == 0) || !is_type_id(ty) {
-        return false;
-    }
-    t := base_type(&mut c, ty);
-    if ty_kind(&mut c, t) != 8 {
-        return false;
-    }
-    d := ty_arg(&mut c, t);
-    if (c.decls[d].drop != 0) || (c.decls[d].c_layout != 0) || !copy_eligible_decl(&mut c, d) {
-        return false;
-    }
-    if !concrete_type(&mut c, t) || contains_borrow(&mut c, t, 0) {
-        return false;
-    }
-    if !(framed(&mut c, t) && plain(&mut c, t)) {
-        return false;
-    }
-    return type_is_copy(&mut c, t, 0);
-}
-// Whether declaration `d` may be Copy at all: a tuple, an Option, a `@c struct`, and - the
-// implicit POD rule (grail-0.4.0-spec.md, 1.5) - any program struct or enum that is not `@move`, not
-// an `error` and has no `impl Drop`. type_is_copy then asks that every field is Copy.
+// Only tuples and options copy structurally. C records have separate pointer/out-slot
+// tracking; their layout is plain but is_copy_record never copies them as whole values.
 fn copy_eligible_decl(c: &mut C, d: u64) -> bool {
     if c.decls[d].drop != 0 {
         return false;
@@ -7316,9 +7271,7 @@ fn copy_eligible_decl(c: &mut C, d: u64) -> bool {
     if (c.decls[d].c_layout != 0) || same(c.decls[d].module, ".tuple") || same(c.decls[d].module, ".option") {
         return true;
     }
-    // A struct with lifetime parameters stands for a borrow whether or not a field shows one (a
-    // scope's handle `ScopedThread<s>`): it stays affine, so its region is followed where it moves.
-    if (c.decls[d].is_move != 0) || (c.decls[d].opaque != 0) || (c.decls[d].regions != 0) {
+    if (c.decls[d].is_copy == 0) || (c.decls[d].opaque != 0) {
         return false;
     }
     // Whether a type has an `impl Drop` is known once every module's declarations are read: asked
@@ -7349,7 +7302,7 @@ fn is_copy_record(c: &mut C, ty: u64) -> bool {
     }
     d := ty_arg(&mut c, t);
     if c.decls[d].repr != NO_TYPE {
-        return (c.decls[d].is_move == 0) && (c.decls[d].drop == 0);
+        return c.decls[d].drop == 0;
     }
     if !copy_eligible_decl(&mut c, d) {
         return false;
@@ -7391,7 +7344,7 @@ fn needs_drop(c: &mut C, ty: u64) -> bool {
         if c.decls[type_decl(&c, ty)].drop != 0 {
             return true;
         }
-        if is_copy_record(&mut c, ty) || is_borrow_copy_record(&mut c, ty) || is_plain_nodrop_record(&mut c, ty) {
+        if is_copy_record(&mut c, ty) || is_borrow_copy_record(&mut c, ty) {
             return false;
         }
     }
@@ -10657,7 +10610,7 @@ fn type_key_mode(c: &mut C, out: &mut u8[], ty: u64, closure_sym: u64) {
             iface_wv(&mut out, d.is_enum);
             iface_wv(&mut out, d.success);
             iface_wv(&mut out, d.c_layout);
-            iface_wv(&mut out, d.is_move);
+            iface_wv(&mut out, d.is_linear);
             iface_wv(&mut out, d.is_copy);
             iface_wv(&mut out, d.is_packed);
             iface_wv(&mut out, d.align_override);
@@ -10695,7 +10648,7 @@ fn drop_impl_registered(c: &mut C, ty: u64) {
     mut counted := 0;
     if ty_kind(&mut c, ty) == 8 {
         d := ty_arg(&mut c, ty);
-        if c.decls[d].is_move == 2 {
+        if c.decls[d].is_linear != 0 {
             diag_help(&mut c, "consume the value with a function that takes it apart, such as a `close(self)`");
             fail(&mut c, "a linear type cannot implement Drop: it is never dropped implicitly");
         }
@@ -11371,7 +11324,7 @@ fn payload_load_keep(c: &mut C, xt: u64, ety: u64, pty: u64, keep: bool) -> u64 
     }
     return p;
 }
-// Emits W0002 when a plain struct, enum, or fixed-size array larger than 64 bytes is copied implicitly.
+// Nominal copies are explicit contracts; warn only on large implicit array copies.
 fn warn_large_implicit_copy(c: &mut C, ty: u64) {
     if (c.raw != 0) || (c.validating != 0) || (ty == 0) || !is_type_id(ty) {
         return;
@@ -11389,31 +11342,8 @@ fn warn_large_implicit_copy(c: &mut C, ty: u64) {
         decimal(&mut msg, sz);
         push_bytes(&mut msg, " bytes)");
         pos := if c.pos > 0 { c.pos - 1 } else { 0 };
-        warn_at(&mut c, pos, "W0002", msg, "wrap in a `@copy` or `@move` struct, use `.copy()`, or pass by `&`");
-        return;
+        warn_at(&mut c, pos, "W0002", msg, "use `.copy()` or pass by `&`");
     }
-    if k != 8 {
-        return;
-    }
-    d := ty_arg(&mut c, t);
-    if (c.decls[d].is_copy != 0) || (c.decls[d].is_move != 0) || (c.decls[d].c_layout != 0) {
-        return;
-    }
-    m := &c.decls[d].module;
-    if (m.len() == 0) || (m[0] == 46) {
-        return;
-    }
-    sz := value_bytes(&mut c, t);
-    if sz <= 64 {
-        return;
-    }
-    mut msg := copy_bytes("implicit copy of large type `");
-    push_bytes(&mut msg, source_type_name(&mut c, t));
-    push_bytes(&mut msg, "` (");
-    decimal(&mut msg, sz);
-    push_bytes(&mut msg, " bytes)");
-    pos := if c.pos > 0 { c.pos - 1 } else { 0 };
-    warn_at(&mut c, pos, "W0002", msg, "mark the type `@copy` to opt in explicitly, `@move` to require `.copy()`, or pass by `&`");
     return;
 }
 fn move_value(c: &mut C, v: Val) -> Val {
@@ -11877,7 +11807,7 @@ fn duplicate_field_fail(c: &mut C, owner: &[u8], field: &[u8], is_enum: u64, at:
     fail(&mut c, msg);
 }
 // Line (1-based), column (1-based) and the bounds of the line holding byte `at` of `src`.
-struct DiagPos {
+@copy struct DiagPos {
     line: u64,
     column: u64,
     begin: u64,
@@ -22960,7 +22890,7 @@ fn tuple_decl(c: &mut C, count: u64) -> u64 {
                 first: first,
                 count: count,
                 drop: 0,
-                is_move: 0,
+                is_linear: 0,
                 is_copy: 0,
                 is_packed: 0,
                 align_override: 0,
@@ -24093,7 +24023,7 @@ fn make_option_type(c: &mut C, inner: u64) -> u64 {
             first: first,
             count: 2,
             drop: 0,
-            is_move: 0,
+            is_linear: 0,
             is_copy: 0,
             is_packed: 0,
             align_override: 0,
@@ -24394,7 +24324,7 @@ fn make_union(c: &mut C, args: u64[], success: u64, module: u8[], prefix: &[u8])
                     first: first,
                     count: args.len(),
                     drop: 0,
-                    is_move: 0,
+                    is_linear: 0,
                     is_copy: 0,
                     is_packed: 0,
                     align_override: 0,
@@ -25557,7 +25487,7 @@ fn alias_declaration(c: &mut C, pass: u64) {
     entry.ty = ty;
     return;
 }
-// `[pub] [@move] distinct Name = T;` (grail-0.4.0-spec.md, 3.8): a nominal type with the
+// `[pub] [@copy] distinct Name = T;` (grail-0.4.0-spec.md, 3.8): a nominal type with the
 // representation of the number, bool or char T and none of its operators. `Name(x)` makes one from a
 // T, `.inner()` (or the cast named after T, `.u32()`) gives the T back, and `impl Name { .. }` and
 // `impl I for Name` give it methods and interfaces. The declaration is a one-field record whose
@@ -25569,11 +25499,7 @@ fn distinct_declaration(c: &mut C, pass: u64) {
     name := ident(&mut c);
     declared := position_text(&mut c, at_name);
     module := module_copy(&mut c);
-    is_move := c.move_pending.replace(0);
     is_copy := c.copy_pending.replace(0);
-    if (is_copy != 0) && (is_move != 0) {
-        fail(&mut c, "`@copy` and `@move` cannot both appear on one declaration");
-    }
     dep := c.dep_pending.replace(0);
     dep_note := c.dep_pending_note.replace(u8[]);
     if dep != 0 {
@@ -25617,7 +25543,7 @@ fn distinct_declaration(c: &mut C, pass: u64) {
                     first: first,
                     count: count,
                     drop: 0,
-                    is_move: is_move,
+                    is_linear: 0,
                     is_copy: is_copy,
                     is_packed: 0,
                     align_override: 0,
@@ -25735,7 +25661,7 @@ fn distinct_construct(c: &mut C, d: u64) -> Val {
     expect(&mut c, ")");
     require_type(&mut c, v.ty, under);
     if affine(&mut c, ty) {
-        // `@move distinct`: the new value is owned, so moving it is tracked.
+        // An unannotated distinct: the new value is owned, so moving it is tracked.
         get(&mut c, v.t, "%rax");
         slot := save(&mut c);
         own(&mut c, slot, ty);
@@ -25814,7 +25740,7 @@ fn handle_declaration(c: &mut C, pass: u64) {
                 first: 0,
                 count: 0,
                 drop: 0,
-                is_move: 0,
+                is_linear: 0,
                 is_copy: 0,
                 is_packed: 0,
                 align_override: 0,
@@ -25966,7 +25892,6 @@ fn decl(c: &mut C, pass: u64) {
     // `@derive(...)` before this declaration: the derives belong to it, and the parameters a
     // generated implementation repeats are the ones it just read.
     derive_bits := c.derive_pending.replace(0);
-    mut is_move := c.move_pending.replace(0);
     is_copy := c.copy_pending.replace(0);
     is_packed := c.packed_pending.replace(0);
     align_override := c.align_pending.replace(0);
@@ -25979,9 +25904,6 @@ fn decl(c: &mut C, pass: u64) {
     if (is_packed != 0) && (align_override != 0) {
         diag_help(&mut c, "wrap the `@packed` struct inside an `@align(...)` struct instead");
         fail(&mut c, "a struct cannot have both `@packed` and `@align(...)`");
-    }
-    if (is_copy != 0) && (is_move != 0) {
-        fail(&mut c, "`@copy` and `@move` cannot both appear on one declaration");
     }
     // An extensible enum is `is_enum` 2: closed in its own package, open to every other.
     open := c.open_pending.replace(0);
@@ -25997,12 +25919,8 @@ fn decl(c: &mut C, pass: u64) {
     if (open != 0) && ((is_enum == 0) || (repr != NO_TYPE) || (c.decl_public == 0)) {
         fail(&mut c, "`@non_exhaustive` applies to a public enum");
     }
-    // A linear type moves (is_move 2): never copied, and never dropped implicitly.
-    if linear != 0 {
-        if is_copy != 0 {
-            fail(&mut c, "a linear type cannot be `@copy`");
-        }
-        is_move = 2;
+    if (linear != 0) && (is_copy != 0) {
+        fail(&mut c, "a linear type cannot be `@copy`");
     }
     if derive_bits != 0 {
         c.dr_rnames = copy_names(&c.rnames);
@@ -26059,7 +25977,7 @@ fn decl(c: &mut C, pass: u64) {
                         first: 0,
                         count: 0,
                         drop: 0,
-                        is_move: is_move,
+                        is_linear: linear,
                         is_copy: is_copy,
                         is_packed: is_packed,
                         align_override: align_override,
@@ -26239,7 +26157,7 @@ fn decl(c: &mut C, pass: u64) {
             first: first,
             count: count,
             drop: 0,
-            is_move: is_move,
+            is_linear: linear,
             is_copy: is_copy,
             is_packed: is_packed,
             align_override: align_override,
@@ -27885,7 +27803,7 @@ fn ffi_record(c: &mut C, pass: u64) {
                         first: 0,
                         count: 0,
                         drop: 0,
-                        is_move: 0,
+                        is_linear: 0,
                         is_copy: 0,
                         is_packed: is_packed,
                         align_override: align_override,
@@ -27964,7 +27882,7 @@ fn ffi_record(c: &mut C, pass: u64) {
             first: first,
             count: count,
             drop: 0,
-            is_move: 0,
+            is_linear: 0,
             is_copy: 0,
             is_packed: is_packed,
             align_override: align_override,
@@ -28512,7 +28430,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
 // which bodies are units, and why the rest are not, is written down in
 // docs/design/incremental-compilation.md ("Per-function units"); `tools/cache-test.mjs` measures
 // what it buys and compares every rebuilt image with a clean build's.
-struct FnPlace {
+@copy struct FnPlace {
     line: u64,
     col: u64
 }
@@ -28989,7 +28907,7 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
                         first: first,
                         count: 2 + nc,
                         drop: 0,
-                        is_move: 0,
+                        is_linear: 0,
                         is_copy: 0,
                         is_packed: 0,
                         align_override: 0,
@@ -30118,7 +30036,7 @@ fn par_clone_decls(src: &Decl[]) -> Decl[] {
                 first: d.first,
                 count: d.count,
                 drop: d.drop,
-                is_move: d.is_move,
+                is_linear: d.is_linear,
                 is_copy: d.is_copy,
                 is_packed: d.is_packed,
                 align_override: d.align_override,
@@ -30885,7 +30803,6 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         file_text: vec_borrow(&s.file_text),
         derive_pending: s.derive_pending,
         layout_c_pending: s.layout_c_pending,
-        move_pending: s.move_pending,
         copy_pending: s.copy_pending,
         packed_pending: s.packed_pending,
         align_pending: s.align_pending,
@@ -35309,7 +35226,7 @@ fn interface_call(c: &mut C, contract: u64, name: &[u8]) -> Val {
 // A folded value: an integer (ty 0, unsigned 64-bit arithmetic, overflow is an error), a bool
 // (bool_type), or a target tag such as `.windows` (ct_tag_ty). The folder reads tokens and emits no
 // code; it is what `@if`, `@assert`, `@expr` and the right-hand side of a constant evaluate.
-struct CVal {
+@copy struct CVal {
     value: u64,
     ty: u64
 }
@@ -40797,7 +40714,7 @@ fn dr_name(bit: u64) -> string {
     }
     return "Debug";
 }
-// `@c` (C layout: what `extern "C" record` declares), `@move` (never implicitly Copy) and
+// `@c` (C layout: what `extern "C" record` declares), `@copy` (verified Copy contract) and
 // `@thread_affine` (bound to the thread that made it) before a `struct` or `enum`
 // (grail-0.4.0-spec.md, 1.5). 1 when one was consumed.
 fn layout_attr_form(c: &mut C) -> u64 {
@@ -40839,11 +40756,6 @@ fn layout_attr_form(c: &mut C) -> u64 {
             fail(&mut c, "`@c` is written once");
         }
         c.layout_c_pending = 1;
-    } else if same(word, "move") {
-        if c.move_pending != 0 {
-            fail(&mut c, "`@move` is written once");
-        }
-        c.move_pending = 1;
     } else if same(word, "copy") {
         if c.copy_pending != 0 {
             fail(&mut c, "`@copy` is written once");
@@ -40924,7 +40836,7 @@ fn dr_attr_form(c: &mut C) -> u64 {
         name := tok_text(&mut c, here);
         if same(name, "Copy") {
             c.pos = here;
-            fail(&mut c, "`@derive(Copy)` was removed in 0.4.0: a plain struct or enum (Copy fields, no `impl Drop`, no borrows) is implicitly Copy; write `@move` to opt out");
+            fail(&mut c, "`@derive(Copy)` was removed in 0.4.0: write `@copy` instead");
         }
         bit := dr_bit(name);
         if bit == 0 {
@@ -41929,7 +41841,7 @@ fn dr_clone_ok(c: &mut C, ty: u64) -> bool {
         return true;
     }
     // A fixed array of plain values is cloned by `copy`, which needs no interface implementation.
-    if (k == 32) && !needs_drop(&mut c, ty) {
+    if (k == 32) && !array_moves(&mut c, ty) {
         return true;
     }
     if is_copy_record(&mut c, ty) || is_borrow_copy_record(&mut c, ty) {
@@ -41951,8 +41863,7 @@ fn copy_field_eligible(c: &mut C, ty: u64, depth: u64) -> bool {
     }
     t := base_type(&mut c, ty);
     k := ty_kind(&mut c, t);
-    if (k == 1) || (k == 2) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
-        || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 34) || (k == 36) {
+    if types::is_scalar_copy(k) {
         return true;
     }
     if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, t) == 0) {
@@ -41966,7 +41877,7 @@ fn copy_field_eligible(c: &mut C, ty: u64, depth: u64) -> bool {
     }
     if k == 39 {
         dd := distinct_decl(&c, t);
-        if (c.decls[dd].is_move != 0) || (c.decls[dd].drop != 0) {
+        if (c.decls[dd].is_copy == 0) || (c.decls[dd].drop != 0) {
             return false;
         }
         return copy_field_eligible(&mut c, ty_arg(&mut c, t), depth + 1);
@@ -41974,10 +41885,9 @@ fn copy_field_eligible(c: &mut C, ty: u64, depth: u64) -> bool {
     if k == 8 {
         d := ty_arg(&mut c, t);
         if c.decls[d].repr != NO_TYPE {
-            return (c.decls[d].is_move == 0) && (c.decls[d].drop == 0);
+            return c.decls[d].drop == 0;
         }
-        if (c.decls[d].drop != 0) || (c.decls[d].is_move != 0)
-            || (c.decls[d].opaque != 0) || (c.decls[d].c_layout != 0) {
+        if !copy_eligible_decl(&mut c, d) || (c.decls[d].c_layout != 0) {
             return false;
         }
         is_enum := c.decls[d].is_enum;
@@ -45575,7 +45485,7 @@ fn toplevel_item(c: &mut C, pass: u64) {
         if (kind(&mut c) == 1) && (next_kind(&mut c) == 261) {
             fail(&mut c, "module-level `NAME := expr;` was removed in 0.9.0: write `const NAME: T = expr;` (or `static NAME: T = expr;`)");
         }
-        // `pub @c struct` / `pub @move enum` / `pub @deprecated fn`: attributes may follow visibility too.
+        // `pub @c struct` / `pub @copy enum` / `pub @deprecated fn`: attributes may follow visibility too.
         while (public != 0) && (kind(&mut c) == 64) && ((layout_attr_form(&mut c) != 0) || (dep_attr_form(&mut c) != 0)) {
         }
         if eat(&mut c, "use") {
@@ -45623,9 +45533,6 @@ fn toplevel_item(c: &mut C, pass: u64) {
         }
         if c.layout_c_pending != 0 {
             fail(&mut c, "`@c` applies to a struct");
-        }
-        if c.move_pending != 0 {
-            fail(&mut c, "`@move` applies to a struct or an enum");
         }
         if c.copy_pending != 0 {
             fail(&mut c, "`@copy` applies to a struct, an enum or a distinct type");
@@ -45686,9 +45593,6 @@ fn declaration_item(c: &mut C, pass: u64, public: u64) {
                         if (c.layout_c_pending != 0) && is(&mut c, "struct") {
                             // `@c struct Name { ... }`: the C-layout record `extern "C" record` declares.
                             c.layout_c_pending = 0;
-                            if c.move_pending != 0 {
-                                fail(&mut c, "a `@c struct` is plain C data: it takes no `@move`");
-                            }
                             if c.copy_pending != 0 {
                                 fail(&mut c, "a `@c struct` is plain C data: it takes no `@copy`");
                             }
@@ -48410,7 +48314,7 @@ fn callback_params(c: &mut C, count: u64) {
 // ---- `byval` record arguments (decision B7, docs/ffi.md) ----
 // One scalar leaf of an extern record. An embedded record is flattened, so a leaf's offset is
 // measured from the outermost record's start.
-struct FFILeaf {
+@copy struct FFILeaf {
     off: u64,
     size: u64,
     // 0 integer (handles, CStr and cfn words included), 1 f32, 2 f64.
@@ -48419,7 +48323,7 @@ struct FFILeaf {
 // One destination for a slice of a byval argument: dst 1 an integer argument register, 2 a float
 // argument register, 3 an outgoing stack word, 4 the address of the argument's copy in an integer
 // register, 5 the address of the copy in an outgoing stack word.
-struct FFIMove {
+@copy struct FFIMove {
     off: u64,
     size: u64,
     dst: u64,
@@ -50579,21 +50483,19 @@ fn array_scalar_elem(c: &mut C, elem: u64) -> bool {
 fn array_bytes(c: &mut C, ty: u64) -> u64 {
     return array_elem_bytes(&mut c, array_elem(&mut c, ty)) * array_len(&mut c, ty);
 }
-// Uniform copy rule: `[N]T` is Copy iff its elements need no drop (and `T` is Copy);
-// implicit copies larger than 64 bytes emit `W0002`.
+// Repeats and bulk copies duplicate bytes without tracking loans. No drop is necessary
+// but not sufficient: even a scalar distinct type can require a move.
+fn plain_copy_elem(c: &mut C, ty: u64) -> bool {
+    return !needs_drop(&mut c, ty) && type_is_copy(&mut c, ty, 0);
+}
 fn array_moves(c: &mut C, ty: u64) -> bool {
     if !is_array(&mut c, ty) {
         return false;
     }
-    return needs_drop(&mut c, ty);
+    return !plain_copy_elem(&mut c, ty);
 }
-// A value that is moved rather than copied but owns nothing to drop: an exclusive reference, or an
-// array larger than the copy rule's four words.
-// Whether a value of `ty` moves rather than copies - the checker's question (member_place, own,
-// move_out and every place that decides between a move and a copy). `needs_drop` is the emitters'
-// question: whether there is anything to drop or free. Today the two agree but for exclusive
-// references and arrays over the copy rule's four words, which move and drop nothing; stage 4 of
-// unboxed-values.md keeps records with owned fields inline, and there the two part further.
+// The checker tracks moves even when the emitter needs no drop code (e.g. a distinct
+// scalar, or a fixed array of move-only values stored inline).
 fn affine(c: &mut C, ty: u64) -> bool {
     // A specialisation's binding stays a tracked place (it can be borrowed and moved like the
     // parameter it stands for) whether or not its base type owns anything: needs_drop answers for
@@ -50601,22 +50503,17 @@ fn affine(c: &mut C, ty: u64) -> bool {
     if (c.raw == 0) && (ty_kind(&mut c, ty) == 10) {
         return true;
     }
-    // A `@move` typed enum owns nothing but is still moved, never copied.
-    if (c.raw == 0) && (ty_kind(&mut c, ty) == 8) && (c.decls[type_decl(&c, ty)].repr != NO_TYPE) {
-        return c.decls[type_decl(&c, ty)].is_move != 0;
-    }
     return needs_drop(&mut c, ty) || affine_nodrop(&mut c, ty);
 }
 fn affine_nodrop(c: &mut C, ty: u64) -> bool {
     if c.raw != 0 {
         return false;
     }
-    // `@move distinct Token = u64`: moved, never copied, though it owns nothing to drop.
+    // `distinct Token = u64`: moved, never copied, though it owns nothing to drop.
     if (ty != 0) && (ty != NO_TYPE) && is_type_id(ty) && (ty_kind(&mut c, ty) == 39) {
-        return c.decls[distinct_decl(&c, ty)].is_move != 0;
+        return c.decls[distinct_decl(&c, ty)].is_copy == 0;
     }
     return (ty_kind(&mut c, ty) == 7) || is_borrow_copy_record(&mut c, ty)
-        || (is_plain_nodrop_record(&mut c, ty) && !is_copy_record(&mut c, ty))
         || (array_moves(&mut c, ty) && !needs_drop(&mut c, ty));
 }
 // The frame of the function just compiled: larger than a page, the output gets stack probes, so the
@@ -50853,7 +50750,7 @@ fn array_literal(c: &mut C, ty: u64) -> Val {
         v = adopt_value(&mut c, v, estart, c.pos, elem);
         require_type(&mut c, v.ty, elem);
         if (count == 0) && is(&mut c, ";") {
-            if needs_drop(&mut c, elem) && !uninit_storage(&mut c, elem) {
+            if !plain_copy_elem(&mut c, elem) && !uninit_storage(&mut c, elem) {
                 fail(
                     &mut c,
                     "a repeated element must be a plain value: `[x; N]` writes N byte copies of one value, so an element that holds storage (a record, a string, a vector) would be shared by every element and dropped once per element; give the elements (`[a, b, c]`) or fill the array in a loop"
@@ -51433,7 +51330,7 @@ fn array_method(c: &mut C, xt: u64, xty: u64, input: u64, inty: u64, name: &[u8]
     }
     if same(name, "copy") {
         expect(&mut c, ")");
-        if needs_drop(&mut c, xty) {
+        if array_moves(&mut c, xty) {
             fail(&mut c, "copy requires an array of plain values; copying owners would duplicate ownership");
         }
         copy := array_fresh_copy(&mut c, xt, xty);
@@ -52453,7 +52350,7 @@ fn replay_function(c: &mut C, template: u64) {
     return;
 }
 // Nodes are parameter slots, not functions: f<T,U> -> f<W<U>,u64> stabilises.
-struct InstanceFlow {
+@copy struct InstanceFlow {
     caller: u64,
     source: u64,
     target: u64,
@@ -52992,7 +52889,7 @@ fn two_phase_order(c: &mut C, ranges: &u64[]) -> u64[] {
 }
 // `u8::MAX`, `i32::MIN`, `u64::BITS`: the limits of every integer width, as typed constants (BITS is
 // a u32, as in Rust). `found` is 0 for any other name.
-struct IntLimit {
+@copy struct IntLimit {
     found: u64,
     value: u64,
     ty: u64
@@ -54599,7 +54496,7 @@ fn fn_value_decl(c: &mut C) -> u64 {
                 first: first,
                 count: 3,
                 drop: 0,
-                is_move: 0,
+                is_linear: 0,
                 is_copy: 0,
                 is_packed: 0,
                 align_override: 0,
@@ -57231,7 +57128,7 @@ fn format_arg(c: &mut C, acc: u64, input: Val) -> bool {
     release_temporary(&mut c, original);
     return (kind0 == 1) || (kind0 == 18) || (kind0 == 21);
 }
-struct FormatSpec {
+@copy struct FormatSpec {
     precision: u64,
     width: u64,
     align: u64,
@@ -59946,7 +59843,7 @@ fn task_failure_type(c: &mut C) -> u64 {
                     first: first,
                     count: 3,
                     drop: 0,
-                    is_move: 0,
+                    is_linear: 0,
                     is_copy: 0,
                     is_packed: 0,
                     align_override: 0,
@@ -60023,7 +59920,7 @@ fn holds_linear(c: &mut C, ty: u64) -> bool {
 }
 fn linear_decl(c: &mut C, ty: u64) -> bool {
     t := base_type(&mut c, ty);
-    return is_type_id(t) && (ty_kind(&mut c, t) == 8) && (c.decls[type_decl(&c, t)].is_move == 2);
+    return is_type_id(t) && (ty_kind(&mut c, t) == 8) && (c.decls[type_decl(&c, t)].is_linear != 0);
 }
 fn obligation_walk(c: &mut C, ty: u64) -> u64 {
     t := closure_record(&mut c, base_type(&mut c, ty));
@@ -60055,7 +59952,7 @@ fn obligation_walk(c: &mut C, ty: u64) -> u64 {
         return 0;
     }
     d := ty_arg(&mut c, t);
-    if c.decls[d].is_move == 2 {
+    if c.decls[d].is_linear != 0 {
         return 2;
     }
     if c.decls[d].repr != NO_TYPE {
@@ -60664,7 +60561,7 @@ fn int_type_named(c: &mut C, code: u64) -> u64 {
 }
 // The representation of a typed enum (`enum Mode: u8 { ... }`, grail-0.4.0-spec.md, 3), or NO_TYPE
 // when `ty` is anything else. A typed enum is a scalar holding its discriminant: one word in a
-// register, its repr's width in a record, a vector or a C struct, and Copy unless `@move`.
+// register, its repr's width in a record, a vector or a C struct, and Copy.
 fn typed_enum(c: &mut C, ty: u64) -> u64 {
     if (ty == NO_TYPE) || !is_type_id(ty) {
         return NO_TYPE;
@@ -64066,7 +63963,7 @@ fn closure_literal(c: &mut C) -> Val {
                 first: first,
                 count: count,
                 drop: 0,
-                is_move: 0,
+                is_linear: 0,
                 is_copy: 0,
                 is_packed: 0,
                 align_override: 0,
@@ -68156,7 +68053,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         advance(&mut c);
         if affine(&mut c, xty) {
             if ty_kind(&mut c, value.ty) == 7 {
-                fail(&mut c, "`.inner()` takes a `@move` distinct value: it cannot be moved out of a reference");
+                fail(&mut c, "`.inner()` takes a move-only distinct value: it cannot be moved out of a reference");
             }
             move_out(&mut c, val(xt, xty));
             get(&mut c, xt, "%rax");
@@ -68964,7 +68861,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             // `.copy()` of a vector (or slice) of plain values (no element needs a drop) is an independent
             // vector of the same type; copying owners would duplicate ownership.
             elem := ty_arg(&mut c, xty);
-            if same(name, "text") || needs_drop(&mut c, elem) {
+            if same(name, "text") || !plain_copy_elem(&mut c, elem) {
                 fail(&mut c, "copy requires a byte collection or a vector of plain values");
             }
             width := flat_bytes(&mut c, elem);
@@ -69633,7 +69530,7 @@ fn collection_body(
                 advance(&mut c);
                 if (c.raw == 0) && (bytes == 0) {
                     element := ty_arg(&mut c, ty);
-                    if needs_drop(&mut c, element) {
+                    if !plain_copy_elem(&mut c, element) {
                         fail(
                             &mut c,
                             "a repeated element must be a plain value: `T[x; N]` writes N byte copies of one value, so an element that holds storage (a record, a string, a vector) would be shared by every element and dropped once per element; push each element in a loop"
@@ -78088,7 +77985,7 @@ fn narrowable(c: &mut C) -> bool {
     }
     d := ty_arg(&mut c, ty);
     pty := field_type(&mut c, ty, find_field(&mut c, d, "Some"));
-    return !needs_drop(&mut c, pty) && !array_moves(&mut c, pty);
+    return !needs_drop(&mut c, pty) && type_is_borrow_copy(&mut c, pty, 0);
 }
 // Narrowing an optional by testing it against `None`, without taking it apart: where the test proved
 // it present, its name is its value - a copy, since the value owns nothing (narrowable), carrying the
@@ -85812,14 +85709,15 @@ pub fn source_digest(data: &[u8]) -> u8[] {
 // Format 7 added the effect summary rows of every listed function; format 8 gives an `Atomic<T>`
 // its element type; format 9 carries a `dyn` type's bounds; format 10 adds the SIMD vector types
 // (kind 36: the element, and the lane count in the mode). Format 15 gives every struct field its
-// visibility byte and a declaration its `@move` bit (128 of the kind byte); format 16 marks `&str`
+// visibility byte; format 16 marks `&str`
 // views, encodes typed C-compatible enums (dkind 7) and distinct newtypes (dkind 6, kind 39), and
 // carries interface type parameters/defaults, implementation type arguments and projection arguments.
 // Format 17 adds the deterministic obligation and the inferred replay-safety fact.
 // Format 18 separates lexical safety at a call from the privilege of the defining module.
 // Format 19 adds a separate suspension claim and its inferred effect. Format 20 writes an
 // interface's methods in declaration order, the vtable slot order.
-const IFACE_VERSION: u64 = 23;
+// Format 24 requires explicit Copy contracts and stores linearity in bit 64 alone.
+const IFACE_VERSION: u64 = 24;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -87110,10 +87008,7 @@ fn iface_enc_decl(c: &mut C, index: u64, module: &[u8], deps: &mut u64[], text: 
         // `distinct Name = T;` (v16): one field, `0`, of the underlying type.
         dkind = 6;
     }
-    if c.decls[index].is_move != 0 {
-        dkind = dkind | 128;
-    }
-    if c.decls[index].is_move == 2 {
+    if c.decls[index].is_linear != 0 {
         dkind = dkind | 64;
     }
     if is_enum == 2 {
@@ -88695,7 +88590,7 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
     kind := raw_kind & 15;
     is_copy := ((raw_kind & 16) != 0).u64();
     open := ((raw_kind & 32) != 0).u64();
-    is_move := ((raw_kind & 128) != 0).u64() + ((raw_kind & 64) != 0).u64();
+    is_linear := ((raw_kind & 64) != 0).u64();
     params := iface_rv(&mut p);
     lifetimes := iface_rv(&mut p);
     transfer := iface_rv(&mut p);
@@ -88734,9 +88629,8 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
             iface_rt_num(&mut p, " share=", share);
         }
         iface_rt_num(&mut p, " public=", public);
-        if is_move != 0 {
-            push_bytes(&mut p.rtext, " move=");
-            decimal(&mut p.rtext, is_move);
+        if is_linear != 0 {
+            push_bytes(&mut p.rtext, " linear");
         }
         if is_copy != 0 {
             push_bytes(&mut p.rtext, " copy");
@@ -88771,7 +88665,7 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
             first: 0,
             count: 0,
             drop: 0,
-            is_move: is_move,
+            is_linear: is_linear,
             is_copy: is_copy,
             is_packed: is_packed,
             align_override: align_override,
@@ -89897,7 +89791,7 @@ fn iface_rec_env(c: &mut C, p: &mut IR, home: &[u8]) {
                     first: 0,
                     count: 0,
                     drop: 0,
-                    is_move: 0,
+                    is_linear: 0,
                     is_copy: 0,
                     is_packed: 0,
                     align_override: 0,
@@ -92051,7 +91945,6 @@ pub fn main() -> u64 {
         file_text: u8[][],
         derive_pending: 0,
         layout_c_pending: 0,
-        move_pending: 0,
         copy_pending: 0,
         packed_pending: 0,
         align_pending: 0,

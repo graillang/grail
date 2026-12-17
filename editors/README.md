@@ -32,7 +32,7 @@ Grail-specific forms have their own scopes:
 | Form | Scope |
 | --- | --- |
 | `@if`, `@for`, `@assert`, `@embed`, `@name(...)`, `@expr` and any other `@` form (`<@k: u64>`, `x.@f`) | `meta.attribute.grail` |
-| attribute names (`@c`, `@move`, `@packed`, `@align(16)`, `@derive`, `@inline`, `@cold`, `@test`) | `entity.other.attribute-name.grail` inside `meta.attribute.grail` |
+| attribute names (`@c`, `@copy`, `@packed`, `@align(16)`, `@derive`, `@inline`, `@cold`, `@test`) | `entity.other.attribute-name.grail` inside `meta.attribute.grail` |
 | lifetime parameters and names (`<a>`, `<a, b>`, `&a T`, `&a mut T`, `&a [u8]`, `&'static str`) | `storage.modifier.lifetime.grail` |
 | loop labels (`'outer: loop`, `break 'outer;`) | `entity.name.label.grail` |
 | enum dot-shorthand (`.Alpha`, `.A \| .B =>`) | `variable.other.enummember.grail` |

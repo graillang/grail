@@ -153,13 +153,13 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
   - **Tagged enums:** `enum Event { Click((i32, i32)), Key(char), Quit }`. Each variant takes zero
     or one payload type; pass a tuple or struct for multi-field payloads.
   - **Typed enums:** `enum Mode: u8 { Opaque = 0, Alpha = 1 }`. Stored as the named integer
-    discriminant; `.u8()` reads the value; implicitly `Copy` unless `@move`.
+    discriminant; `.u8()` reads the value; automatically `Copy`.
   - **Extensible enums:** `@non_exhaustive pub enum Kind { ... }`. Callers in other packages must
     include a `_` arm when matching; the defining package still matches exhaustively.
 - **Errors:** an ordinary struct or enum can be a typed failure. `error` is the owned,
   type-erased carrier.
 - **Distinct types and type aliases:**
-  - `[pub] [@move] distinct UserId = u32;` creates a nominal type with the same representation as
+  - `[pub] [@copy] distinct UserId = u32;` creates a nominal type with the same representation as
     the underlying scalar/type and none of its operators. Construct with `UserId(raw)` and unwrap
     with `.inner()` or the target cast (`.u32()`).
   - `[pub] type Pair = (u64, u64);` defines a transparent type alias.
@@ -175,20 +175,22 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 
 ### Copy vs Move and Layout Attributes
 
-A plain `struct`, `enum`, tuple, `T?`, or `distinct` type whose fields are all `Copy` —
-including shared borrows (`&T`, `&[T]`, `(&T)?`, and read-only view structs, whose provenance
-loans are preserved on copy) — with no `impl Drop`, no exclusive borrows (`&mut T`), no `@move`, and not `linear` — is **implicitly `Copy`**
-(including fixed-size arrays `[N]T` whenever `T` is `Copy`). All other types move
-by default. Implicit copies of aggregates larger than 64 bytes emit `warning[W0002]` (silence with
-`@copy` or opt out with `@move`).
+Structs, ordinary enums (even fieldless ones) and distinct types **move by default**.
+Write `@copy` to allow reuse after passing or assigning a value. Every field, payload or
+underlying type must itself be `Copy`. The compiler rejects `Drop`, linear values, exclusive
+borrows and unconstrained type parameters in a `Copy` contract. Copying shared borrows
+(`&T`, `&[T]`, `&str`) preserves their loans.
+
+Primitive values and numeric-representation enums (`enum Mode: u8`) copy automatically.
+Tuples, `T?` and `[N]T` copy when all their elements do. Implicit copies of fixed arrays
+larger than 64 bytes emit `warning[W0002]`; borrow the array or use `a.copy()` instead.
 
 | Attribute | Applies to | Meaning |
 |---|---|---|
 | `@c` | `struct` | C ABI layout (natural C field alignment and padding). Required for C interop structs and `offset_of`. |
 | `@packed` | `struct`, `@c struct` | 1-byte field alignment with no inter-field or tail padding. Taking references (`&` / `&mut`) to fields or implementing `Drop` on a `@packed` struct is rejected; cannot combine with `@align(N)`. |
 | `@align(N)` | `struct`, `@c struct` | Minimum alignment `N` (power of two in `1..=65536`), honoured on stack frames, arrays, `^T` boxes, and `T[]` vectors. Cannot appear on fields inside `@packed`. |
-| `@copy` | `struct`, `enum`, `distinct` | Explicitly asserts that a type is `Copy` (compile error if any field is non-`Copy` or has `Drop`) and suppresses `W0002` large-copy warnings. |
-| `@move` | `struct`, `enum`, `distinct` | Opts a plain type out of implicit `Copy`, making it move-only. |
+| `@copy` | `struct`, `enum`, `distinct` | Opts into a checked `Copy` contract. |
 | `@thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
 | `@non_exhaustive` | `pub enum` | External packages must include a `_` match arm, allowing new variants without breaking them. |
 | `@deprecated` / `@deprecated("reason")` | `fn`, method, `struct`, `enum`, `error`, `distinct`, `interface`, `impl`, `const`, `static` | Emits `warning[W0001]` at non-deprecated use sites (propagated across `.iface` files); enforced as an error with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`. |
@@ -202,7 +204,9 @@ by default. Implicit copies of aggregates larger than 64 bytes emit `warning[W00
     pub length: u64,
 }
 
-@move struct Token {
+@copy distinct UserId = u32;
+
+struct Token {
     value: u64,
 }
 
