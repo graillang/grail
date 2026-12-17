@@ -83,6 +83,10 @@ text has to outlive the views and cannot change while one is live; `split_owned`
 `piece.to_string()`) is the copying form for a piece that must outlive it. A `&str` passes wherever
 a `&[u8]` is taken (text is always valid bytes); bytes become text only through a check. `part[..1]` is the first byte as text, and like Rust's it stops the program if that byte begins a longer character.
 
+An empty separator splits text into Unicode scalar values, with an empty piece at each end:
+`"aé".split("")` gives `""`, `"a"`, `"é"`, `""`. Splitting bytes with `b""` instead gives one
+piece per byte between the empty ends. Both give two empty pieces on empty input.
+
 A loop over the pieces borrows them, whether it is `for part in name.split(' ')` or a loop over a
 bound `&parts`. `parse_f64` reads a decimal number correctly rounded, as Rust's and Go's parsers do,
 and `out.write_fmt("{}:{};", a, b)` writes `format`'s text onto the end of `out` without making a

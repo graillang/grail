@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Split text on an empty separator at Unicode scalar boundaries, not inside a UTF-8
+  sequence. Byte slices still split at every byte.
+
 - Add a short route through typed errors, cleanup, checked arithmetic and lock callbacks to
   Grail by Example, with a runnable ticket writer and an exercise at the integer limit.
 
