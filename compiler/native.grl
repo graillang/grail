@@ -46491,13 +46491,19 @@ fn flat_element(c: &mut C, seq: u64, index: u64, width: u64, unchecked: bool) ->
     if !unchecked {
         return invoke(&mut c, "rt_slotw", three(seq, index, imm(&mut c, width)));
     }
+    c.mir_cov += 1;
     get(&mut c, index, "%rcx");
     o(&mut c, "imulq $");
     on(&mut c, width);
     o(&mut c, ",%rcx\n");
     get(&mut c, seq, "%rax");
     o(&mut c, "movq (%rax),%rax\naddq %rcx,%rax\n");
-    return save(&mut c);
+    s := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_flat_element(&mut c.mb, s, seq, index, width, 0);
+    }
+    return s;
 }
 // Whether field `k` of the record `ty` is a plain record stored inline: only Grail structs and
 // tuples hold them so (an enum's payload, a closure's captures and a C record keep their words).
@@ -48622,9 +48628,17 @@ fn narrow_decode(c: &mut C, code: u64, unit: u64) -> u64 {
     if code != 3 {
         return unit;
     }
+    c.mir_cov += 1;
     get(&mut c, unit, "%rax");
     o(&mut c, "shlq $32,%rax\nsarq $32,%rax\n");
-    return save(&mut c);
+    s := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t32 := mir::ty_int(&mut c.mb.mod_mir.types, 32, true);
+        t64 := c.mb.mod_mir.types.t_u64;
+        mir_bridge::emit_cast(&mut c.mb, s, mir::OP_SEXT, t32, t64, unit, 0);
+    }
+    return s;
 }
 // How many integer argument words this target's callback prologue can read: the Win64 thunk under
 // the C symbol moves four registers plus the fifth and sixth stack words into Grail's registers, and
@@ -49493,10 +49507,15 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
                 // representation ("load the record's address through the reference") valid on
                 // both sides of a call - `&mut o.inner` used to read the first field as an address
                 // and fault in the callee.
+                c.mir_cov += 1;
                 o(&mut c, "leaq ");
                 stack_slot(&mut c, n);
                 o(&mut c, ",%rax\n");
                 ref = save(&mut c);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_addr_of_slot(&mut c.mb, ref, n, c.mb.mod_mir.types.t_ptr_u8, true, 0);
+                }
                 c.embedded.push(ref);
                 c.embedded.push(fty);
             }
@@ -51107,8 +51126,14 @@ fn bind_value(c: &mut C, v: Val, ty: u64) -> Val {
 // `rt_aslotu`, so the LLVM lifter keeps it a `getelementptr` on the array's own storage.
 fn array_offset(c: &mut C, base: u64, off: u64) -> u64 {
     if off == 0 {
+        c.mir_cov += 1;
         get(&mut c, base, "%rax");
-        return save(&mut c);
+        s := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_copy_slot(&mut c.mb, s, base, c.mb.mod_mir.types.t_ptr_u8, 0);
+        }
+        return s;
     }
     return invoke(&mut c, "rt_aslotu", three(base, imm(&mut c, off), imm(&mut c, 1)));
 }
@@ -58151,8 +58176,14 @@ fn exchange_into(c: &mut C, a: Val, b: Val) -> Val {
         // The reference is the record: its words and the new value's change places, and the new
         // value's storage, which now holds the old words, is what comes back.
         swap_records(&mut c, a.t, b.t, ty);
+        c.mir_cov += 1;
         get(&mut c, b.t, "%rax");
         slot = save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+            mir_bridge::emit_copy_slot(&mut c.mb, slot, b.t, t_p8, 0);
+        }
     } else if (c.backend == 0) && (c.emit_ir == 0) {
         // The native backend writes the exchange out, so the optimiser sees a load and a store
         // (and drops the load when the old value is not wanted). The LLVM lifter keys on the call.
@@ -61281,8 +61312,13 @@ fn move_as(c: &mut C, v: Val, ty: u64) -> Val {
     if c.raw == 0 {
         materialise(&mut c, v.t, v.ty);
     }
+    c.mir_cov += 1;
     get(&mut c, v.t, "%rax");
     slot := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_copy_slot(&mut c.mb, slot, v.t, mir_ty(&mut c, v.ty), 0);
+    }
     old := place_of(&mut c, v.t);
     move_out(&mut c, val(v.t, v.ty));
     own(&mut c, slot, ty);
@@ -61973,6 +62009,12 @@ fn int_checked_method(c: &mut C, xt: u64, xty: u64, name: &[u8], lstart: u64, do
     if fused {
         advance(&mut c);
     }
+    mut res_slot := 0;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        res_slot = fresh(&mut c);
+    }
+
+    c.mir_cov += 1;
     if (k == 42) && (ty == 0) {
         get(&mut c, y.t, "%rcx");
         get(&mut c, xt, "%rax");
@@ -61983,23 +62025,39 @@ fn int_checked_method(c: &mut C, xt: u64, xty: u64, name: &[u8], lstart: u64, do
     } else {
         checked_integer_op(&mut c, k, xt, y.t, ty, fits);
     }
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mop := if k == 43 { mir::OP_ADD } else if k == 45 { mir::OP_SUB } else { mir::OP_MUL };
+        mir_bridge::emit_checked_arith_branch(&mut c.mb, res_slot, mop, mir_ty(&mut c, ty), xt, y.t, fits, 0);
+    }
     if fused {
         before := ownership::snapshot(&c.check);
         return_none(&mut c);
         mark(&mut c, fits);
         ownership::restore(&mut c.check, &before);
+        if res_slot != 0 {
+            return val(res_slot, ty);
+        }
         return val(save(&mut c), ty);
     }
     tag := fresh(&mut c);
     payload := fresh(&mut c);
     done := label(&mut c);
     bool_store(&mut c, tag, true);
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_const_int(&mut c.mb, payload, c.mb.mod_mir.types.t_u64, 0, 0);
+    }
     bool_store(&mut c, payload, false);
     jump(&mut c, "jmp", done);
     mark(&mut c, fits);
+    c.mir_cov += 1;
     o(&mut c, "movq %rax,");
     stack_slot(&mut c, payload);
     c.out.push(10);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_copy_slot(&mut c.mb, payload, res_slot, c.mb.mod_mir.types.t_u64, 0);
+    }
     bool_store(&mut c, tag, false);
     mark(&mut c, done);
     opt := make_option_type(&mut c, ty);
@@ -65840,8 +65898,14 @@ fn simd_scalar_arg(c: &mut C, elem: u64) -> u64 {
         v = adopt_value(&mut c, v, astart, aend, elem);
     }
     require_type(&mut c, v.ty, elem);
+    c.mir_cov += 1;
     get(&mut c, v.t, "%rax");
-    return save(&mut c);
+    s := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_copy_slot(&mut c.mb, s, v.t, mir_ty(&mut c, elem), 0);
+    }
+    return s;
 }
 fn simd_vector_arg(c: &mut C, ty: u64) -> u64 {
     v := expr(&mut c, 0);
@@ -66655,8 +66719,13 @@ fn method_receiver(c: &mut C, input: u64, inty: u64, xty: u64, formal: u64) -> V
             }
             refty := reference_type(&mut c, xty, mode);
             source := target_of(&mut c, input);
+            c.mir_cov += 1;
             get(&mut c, input, "%rax");
             slot := save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_copy_slot(&mut c.mb, slot, input, mir_ty(&mut c, inty), 0);
+            }
             r := borrow_reference(&mut c, slot, refty, input, source, mode);
             rv = r.t;
             rty = r.ty;
@@ -67125,8 +67194,13 @@ fn text_get(c: &mut C, xt: u64, xty: u64) -> Val {
         c.no_range = old_nr;
         bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
         require_type(&mut c, bound.ty, 0);
+        c.mir_cov += 1;
         get(&mut c, bound.t, "%rax");
         lo = save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_copy_slot(&mut c.mb, lo, bound.t, mir_ty(&mut c, bound.ty), 0);
+        }
     }
     if !eat_dotdot(&mut c) {
         fail(&mut c, "`get` on text takes a byte range: `s.get(lo..hi)`");
@@ -67153,11 +67227,19 @@ fn text_get(c: &mut C, xt: u64, xty: u64) -> Val {
     release_temporary(&mut c, slot);
     opt := make_option_type(&mut c, rvty);
     some := success_variant(&mut c, ty_arg(&mut c, opt));
+    c.mir_cov += 1;
     get(&mut c, ok, "%rax");
     if some == 0 {
         o(&mut c, "xorq $1,%rax\n");
     }
     tag := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_copy_slot(&mut c.mb, tag, ok, c.mb.mod_mir.types.t_u64, 0);
+        if some == 0 {
+            mir_bridge::emit_xor_imm(&mut c.mb, tag, tag, 1, 0);
+        }
+    }
     source := place_of(&mut c, dst);
     mut out := 0;
     if framed(&mut c, opt) {
@@ -67321,8 +67403,13 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
         elem := parse_type(&mut c);
         expect(&mut c, ")");
         ty := intern_full(&mut c, 34, elem, mode, u64[]);
+        c.mir_cov += 1;
         get(&mut c, address, "%rax");
         slot := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_copy_slot(&mut c.mb, slot, address, mir_ty(&mut c, pty), 0);
+        }
         return derived_pointer(&mut c, word, slot, ty);
     }
     unaligned := same(name, "read_unaligned") || same(name, "write_unaligned");
@@ -67714,12 +67801,17 @@ fn ptr_check_aligned(c: &mut C, at: u64, align: u64) {
     if (align <= 1) || (c.raw != 0) {
         return;
     }
+    ok := label(&mut c);
+    c.mir_cov += 1;
     get(&mut c, at, "%rax");
     o(&mut c, "andq $");
     on(&mut c, align - 1);
     o(&mut c, ",%rax\ncmpq $0,%rax\n");
-    ok := label(&mut c);
     jump(&mut c, "je", ok);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_align_check_branch(&mut c.mb, at, align, ok, 0);
+    }
     invoke(&mut c, "rt_fail", three(imm(&mut c, 26), at, imm(&mut c, align)));
     mark(&mut c, ok);
     return;
@@ -67743,9 +67835,15 @@ fn ptr_load(c: &mut C, address: u64, pointee: u64) -> u64 {
     if subword(&mut c, pointee) {
         return caddr_load(&mut c, address, pointee);
     }
+    c.mir_cov += 1;
     get(&mut c, address, "%rax");
     o(&mut c, "movq (%rax),%rax\n");
-    return save(&mut c);
+    s := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_deref_load(&mut c.mb, s, address, mir_ty(&mut c, pointee), 0);
+    }
+    return s;
 }
 // A write transfers ownership without dropping an old value.
 fn ptr_store(c: &mut C, address: u64, v: u64, pointee: u64) {
@@ -67759,9 +67857,14 @@ fn ptr_store(c: &mut C, address: u64, v: u64, pointee: u64) {
         return;
     }
     value := v;
+    c.mir_cov += 1;
     get(&mut c, address, "%rcx");
     get(&mut c, value, "%rax");
     o(&mut c, "movq %rax,(%rcx)\n");
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_deref_store(&mut c.mb, address, value, mir_ty(&mut c, pointee), 0);
+    }
     return;
 }
 // The names scalar_method answers on an integer, bool, float or char receiver.
@@ -68026,8 +68129,13 @@ fn universal_early(c: &mut C, value: Val, name: &[u8], lstart: u64, dot_at: u64)
             fail(&mut c, "`mut_ptr` needs a `&mut` reference: `(&mut x).mut_ptr()` is `*mut T`, `(&x).ptr()` is `*T`");
         }
         ty := intern_full(&mut c, 34, ty_arg(&mut c, value.ty), writable.u64(), u64[]);
+        c.mir_cov += 1;
         get(&mut c, value.t, "%rax");
         slot := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_copy_slot(&mut c.mb, slot, value.t, mir_ty(&mut c, value.ty), 0);
+        }
         if c.raw == 0 {
             holder := pointer_place(&mut c, slot, ty);
             source := place_of(&mut c, value.t);
@@ -68618,8 +68726,13 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         if ty_kind(&mut c, inty) == 7 {
             fail(&mut c, "`into_text_unchecked()` consumes the byte vector and cannot be called through a reference");
         }
+        c.mir_cov += 1;
         get(&mut c, xt, "%rax");
         out := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_copy_slot(&mut c.mb, out, xt, mir_ty(&mut c, inty), 0);
+        }
         move_out(&mut c, val(input, inty));
         return own(&mut c, out, 3);
     }
@@ -69288,10 +69401,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             advance(&mut c);
             had := apply(&mut c, "rt_len", one(xt));
             present := label(&mut c);
-            get(&mut c, had, "%rax");
-            o(&mut c, "testq %rax,%rax\n");
-            jump(&mut c, "jnz", present);
-            before := ownership::snapshot(&c.check);
+            branch_if_nz(&mut c, had, true, present);
+            before := ownership::snapshot(&mut c.check);
             expect_failure(&mut c);
             mark(&mut c, present);
             ownership::restore(&mut c.check, &before);
@@ -70111,6 +70222,7 @@ fn swap_records(c: &mut C, x: u64, y: u64, ty: u64) {
         invoke(&mut c, "rt_swap", three(x, y, n));
         return;
     }
+    c.mir_cov += 1;
     get(&mut c, x, "%rcx");
     get(&mut c, y, "%rdx");
     for k in bytes / 8 {
@@ -70123,6 +70235,10 @@ fn swap_records(c: &mut C, x: u64, y: u64, ty: u64) {
         o(&mut c, "(%rcx)\nmovq %rax,");
         on(&mut c, k * 8);
         o(&mut c, "(%rdx)\n");
+    }
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_swap_words(&mut c.mb, x, y, bytes, 0);
     }
     return;
 }
@@ -70561,6 +70677,7 @@ fn promoted_literal(c: &mut C, cty: u64) -> Val {
         }
     }
     expect(&mut c, "]");
+    c.mir_cov += 1;
     if c.plat == 1 {
         o(&mut c, ".pushsection __DATA,__const\n");
     } else if c.pic != 0 {
@@ -70573,6 +70690,10 @@ fn promoted_literal(c: &mut C, cty: u64) -> Val {
     lname(&mut c, obj);
     o(&mut c, "(%rip),%rax\n");
     slot := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_promoted_seq(&mut c.mb, slot, &bytes, n, 0);
+    }
     own(&mut c, slot, cty);
     return val(slot, cty);
 }
@@ -74348,9 +74469,15 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             at := apply(&mut c, f.bytes(), two(xt, index));
             site := vd_site(&mut c, bracket, bstart, bend);
             fact_seq_arg(&mut c, f.bytes(), xt, xty, site);
+            c.mir_cov += 1;
             get(&mut c, at, "%rax");
             o(&mut c, "movl (%rax),%eax\n");
             unit := save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mty := mir::ty_int(&mut c.mb.mod_mir.types, 32, code == 3);
+                mir_bridge::emit_deref_load(&mut c.mb, unit, at, mty, 0);
+            }
             release_temporary(&mut c, input);
             element := narrow_decode(&mut c, code, unit);
             return val(element, elem);
@@ -74523,8 +74650,13 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             bound = adopt_value(&mut c, bound, bstart, bend, 0);
             require_type(&mut c, bound.ty, 0);
         }
+        c.mir_cov += 1;
         get(&mut c, bound.t, "%rax");
         start = save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_copy_slot(&mut c.mb, start, bound.t, mir_ty(&mut c, bound.ty), 0);
+        }
     }
     refuse_slice_colon(&mut c);
     if eat_dotdot(&mut c) {
@@ -78105,18 +78237,28 @@ fn index_assignment(c: &mut C) {
             if is_be {
                 old := ref_load(&mut c, r.t, elem);
                 v = compound_value(&mut c, op, old, v, elem);
-            } else {
+            } else if code != 0 {
+                c.mir_cov += 1;
                 get(&mut c, r.t, "%rax");
-                if code != 0 {
-                    o(&mut c, "movl (%rax),%eax\n");
-                    unit := save(&mut c);
-                    old := narrow_decode(&mut c, code, unit);
-                    v = compound_value(&mut c, op, old, v, elem);
-                } else {
-                    o(&mut c, "movq (%rax),%rax\n");
-                    old := save(&mut c);
-                    v = compound_value(&mut c, op, old, v, elem);
+                o(&mut c, "movl (%rax),%eax\n");
+                unit := save(&mut c);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mty := mir::ty_int(&mut c.mb.mod_mir.types, 32, code == 3);
+                    mir_bridge::emit_deref_load(&mut c.mb, unit, r.t, mty, 0);
                 }
+                old := narrow_decode(&mut c, code, unit);
+                v = compound_value(&mut c, op, old, v, elem);
+            } else {
+                c.mir_cov += 1;
+                get(&mut c, r.t, "%rax");
+                o(&mut c, "movq (%rax),%rax\n");
+                old := save(&mut c);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_deref_load(&mut c.mb, old, r.t, mir_ty(&mut c, elem), 0);
+                }
+                v = compound_value(&mut c, op, old, v, elem);
             }
         }
         if is_be {
@@ -78131,9 +78273,15 @@ fn index_assignment(c: &mut C) {
             }
             require_write(&mut c, r.t);
             unit := v.t;
+            c.mir_cov += 1;
             get(&mut c, r.t, "%rcx");
             get(&mut c, unit, "%rax");
             o(&mut c, "movl %eax,(%rcx)\n");
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mty := mir::ty_int(&mut c.mb.mod_mir.types, 32, false);
+                mir_bridge::emit_deref_store(&mut c.mb, r.t, unit, mty, 0);
+            }
         } else {
             require_handled(&mut c, elem, 0, r.t);
             exchange_into(&mut c, r, v);
