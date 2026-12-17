@@ -3,6 +3,44 @@
 // the pool branch nor the green-scheduler branch tested alone; it is also what resolved the task
 // mode before the pool was created, which is how a shared process-state word turned into a crash.
 use pool;
+use rc;
+
+// The ordinary thread and the task job must both transport the full callback result.
+struct Small { n: u64 }
+struct Large { first: u64, data: u64[], last: rc::Arc<u64> }
+fn large(base: u64, token: &rc::Arc<u64>, calls: &Atomic<u64>) -> Large {
+    Large {
+        first: calls.fetch_add(1).expect("first call"),
+        data: u64[base, base + 2],
+        last: token.clone()
+    }
+}
+fn class_results(base: u64) {
+    p := pool::with_class(pool::Class::Normal, || (base, base + 1));
+    assert(p.0 == base && p.1 == base + 1);
+    s := pool::with_class(pool::Class::Frame, || Small { n: base });
+    assert(s.n == base);
+
+    // A live result owns one additional reference; no early drop, leak or double drop.
+    token := rc::Arc<u64>::new(base + 3);
+    calls := Atomic::new(0);
+    {
+        r := pool::with_class(pool::Class::Background, || large(base, &token, &calls));
+        assert(calls.load() == 1 && r.first == 0);
+        assert(r.data[1] == base + 2 && r.last.strong_count() == 2);
+    }
+    assert(token.strong_count() == 1);
+    // An unused result must still run the callback and release its owner.
+    pool::with_class(pool::Class::Normal, || large(base, &token, &calls));
+    assert(calls.load() == 2 && token.strong_count() == 1);
+}
+fn failing_class(n: u64) -> u64 {
+    r := pool::with_class(pool::Class::Normal, || {
+        if n == 0 { panic("class failed"); }
+        (n, n, n)
+    });
+    return r.0;
+}
 
 fn chunk_sum(v: u64[]) -> u64 {
     mut total := 0;
@@ -26,9 +64,16 @@ fn body(sc: &Scope) -> u64 {
     b := sc.spawn(|| work(2, 0));
     // Parallel work from the acting task too, not only from the spawned ones.
     mine := inner(3);
+    class_results(2);
+    failed := sc.spawn(|| failing_class(0));
+    match failed.try_join() {
+        f: TaskFailure => { assert(f.message == "class failed"); },
+        v: u64 => panic("failed callback returned a result"),
+    }
     return mine + a.join() + b.join();
 }
 fn main() {
     // inner(1) = 5050, inner(2) = 5150, inner(3) = 5250.
     println(task_scope(body));
+    class_results(40);
 }

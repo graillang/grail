@@ -54597,7 +54597,8 @@ fn fn_value_decl(c: &mut C) -> u64 {
 // first argument addresses a cell holding the function, and the rest shift down one register; 1: a
 // closure, whose first argument addresses the slot holding the object (word 0 the code), passed
 // unchanged; 2: the same closure ABI for a scoped task whose large return needs a destination
-// tracked across a trap. `args` is how many arguments the function itself receives. One per shape.
+// tracked across a trap. `args` is how many arguments the function itself receives. Kind 3 is a
+// joined class call: the caller lends a destination instead of asking for a box. One per shape.
 fn result_adapter(c: &mut C, kind: u64, args: u64, words: u64) -> u8[] {
     mut name := copy_bytes("grail_result_adapter_");
     decimal(&mut name, kind);
@@ -54870,6 +54871,22 @@ fn emit_box_thunks(c: &mut C) {
         kind := code / 1048576;
         name := result_adapter(&mut c, kind, args, words);
         adapter_def(&mut c, name);
+        if kind == 3 {
+            // parallel_class lends {code, first argument, destination}. A large result takes
+            // the destination after the closure environment (as the first argument for a fn).
+            o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nsubq $16,%rsp\nmovq (%rdi),%rax\nmovq 16(%rdi),%rsi\nmovq 8(%rdi),%rdi\n");
+            if words <= 2 {
+                o(&mut c, "movq %rsi,-8(%rbp)\ncall *%rax\nmovq -8(%rbp),%rcx\nmovq %rax,(%rcx)\n");
+                if words == 2 {
+                    o(&mut c, "movq %rdx,8(%rcx)\n");
+                }
+                o(&mut c, "movq %rcx,%rax\n");
+            } else {
+                o(&mut c, "call *%rax\n");
+            }
+            o(&mut c, "leave\nret\n");
+            continue;
+        }
         // -8..-32 the incoming argument registers, -40 the result box.
         o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nsubq $48,%rsp\nmovq %rdi,-8(%rbp)\nmovq %rsi,-16(%rbp)\nmovq %rdx,-24(%rbp)\nmovq %rcx,-32(%rbp)\n");
         big := words > 2;
@@ -59254,7 +59271,22 @@ fn parallel_class_builtin(c: &mut C, klass: Val) -> Val {
     if closure {
         o(&mut c, "movq (%rax),%rax\n");
     }
-    target := save(&mut c);
+    mut target := save(&mut c);
+    if framed(&mut c, result) {
+        // The runtime transports one word. Join before returning, so the callback can fill the
+        // caller's frame and return its address. A failed join never takes ownership of it.
+        words := record_words(&mut c, base_type(&mut c, result));
+        dst := frame_alloc_fresh(&mut c, if words == 0 { 1 } else { words }, result);
+        ctx := frame_alloc_fresh(&mut c, 3, 0);
+        rec_store(&mut c, ctx, 0, target);
+        rec_store(&mut c, ctx, 1, if closure { env } else { dst });
+        rec_store(&mut c, ctx, 2, dst);
+        env = ctx;
+        o(&mut c, "leaq ");
+        push_bytes(&mut c.out, result_adapter(&mut c, 3, 0, if words > 2 { 3 } else { words }));
+        o(&mut c, "(%rip),%rax\n");
+        target = save(&mut c);
+    }
     pargs := three(klass.t, target, env);
     fx_task_entry(&mut c, fty, input);
     slot := invoke(&mut c, "rt_parallel_class", pargs);

@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Fix a crash when `pool::with_class` returned a tuple or record. Plain threads and
+  tasks now receive the complete result, including any owned fields.
+
 - Let `core::identity`, the accumulator of a vector’s `fold`, and the lazy error of
   `ok_or_else` forward a result or linear value. The caller must still consume it.
 
