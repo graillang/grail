@@ -177,8 +177,8 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 
 A plain `struct`, `enum`, tuple, `Option<T>`, or `distinct` type whose fields are all `Copy` —
 including shared borrows (`&T`, `&[T]`, `Option<&T>`, and read-only view structs, whose provenance
-loans are preserved on copy) — with no `impl Drop`, no exclusive borrows (`&mut T`), no fixed array
-larger than 32 bytes, no `@move`, and not `linear` — is **implicitly `Copy`**. All other types move
+loans are preserved on copy) — with no `impl Drop`, no exclusive borrows (`&mut T`), no `@move`, and not `linear` — is **implicitly `Copy`**
+(including fixed-size arrays `[N]T` whenever `T` is `Copy`). All other types move
 by default. Implicit copies of aggregates larger than 64 bytes emit `warning[W0002]` (silence with
 `@copy` or opt out with `@move`).
 

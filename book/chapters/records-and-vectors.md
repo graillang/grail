@@ -144,8 +144,8 @@ numbers.
   with `index 7 out of bounds for length 4` and where.
 - **`a.len()`** is the constant `N`. `for x in &a` and `for x in &mut a` borrow each element, as for a
   vector, and compile to a counted loop with no iterator.
-- **Copying.** An array of plain data of at most four words (32 bytes) copies on binding, as a
-  number does; a larger one moves (including when embedded inside a struct), and `a.copy()` copies it.
+- **Copying.** A fixed-size array `[N]T` is `Copy` whenever `T` is `Copy`, regardless of length
+  (including when embedded inside a struct); `a.copy()` also makes an explicit copy.
   Assigning an array, `a = b` or `r.* = b`, copies the elements into `a`'s own storage. Shared
   borrows (`&T`, `&[T]`), `Option<Copy>`, and read-only view structs are also `Copy` (preserving
   their loans); annotate explicit `Copy` expectations with `@copy` (`W0002` warns on implicit copies

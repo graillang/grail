@@ -7156,9 +7156,6 @@ fn invoke(c: &mut C, name: &[u8], args: u64[]) -> u64 {
 // Whether `ty` is a plain copyable value (scalars, C words, SIMD, copy arrays, and implicitly Copy
 // structs/enums without borrows or Drop).
 fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
-    return type_is_copy_inner(&mut c, ty, depth, 0);
-}
-fn type_is_copy_inner(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> bool {
     if depth > 16 {
         return false;
     }
@@ -7173,22 +7170,15 @@ fn type_is_copy_inner(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> boo
         if c.decls[dd].is_move != 0 {
             return false;
         }
-        mut ec := explicit_copy;
-        if c.decls[dd].is_copy != 0 {
-            ec = 1;
-        }
-        return type_is_copy_inner(&mut c, ty_arg(&mut c, t), depth + 1, ec);
+        return type_is_copy(&mut c, ty_arg(&mut c, t), depth + 1);
     }
     if (k == 1) || (k == 2) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22)
         || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 34) || (k == 36) {
         return true;
     }
     if k == 32 {
-        // Arrays larger than 32 bytes move unless an enclosing `@copy` explicitly opted in.
-        if (explicit_copy == 0) && (32 < array_bytes(&mut c, t)) {
-            return false;
-        }
-        return type_is_copy_inner(&mut c, ty_arg(&mut c, t), depth + 1, explicit_copy);
+        // Uniform rule: `[N]T` is Copy iff `T` is Copy (W0002 warns on implicit copies > 64 bytes).
+        return type_is_copy(&mut c, ty_arg(&mut c, t), depth + 1);
     }
     if k == 8 {
         d := ty_arg(&mut c, t);
@@ -7211,10 +7201,6 @@ fn type_is_copy_inner(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> boo
         if !(framed(&mut c, t) && plain(&mut c, t)) {
             return false;
         }
-        mut ec := explicit_copy;
-        if c.decls[d].is_copy != 0 {
-            ec = 1;
-        }
         is_enum := c.decls[d].is_enum;
         count := c.decls[d].count;
         for i in count {
@@ -7222,7 +7208,7 @@ fn type_is_copy_inner(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> boo
             if (is_enum != 0) && (ft == 1) {
                 continue;
             }
-            if !type_is_copy_inner(&mut c, ft, depth + 1, ec) {
+            if !type_is_copy(&mut c, ft, depth + 1) {
                 return false;
             }
         }
@@ -7233,7 +7219,7 @@ fn type_is_copy_inner(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> boo
 // Whether `ty` is copyable when shared borrows (`&T`, `&[T]`, `&str`) are permitted as Copy fields
 // (sibling shared loans are duplicated on copy via `copy_shared_bonds`). Exclusive `&mut` borrows,
 // owned heap values, `Drop`, `@move`, `linear`, errors, closures and `dyn` are never Copy.
-fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> bool {
+fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     if depth > 16 {
         return false;
     }
@@ -7248,7 +7234,7 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> bo
         }
         return true;
     }
-    if type_is_copy_inner(&mut c, t, depth, explicit_copy) {
+    if type_is_copy(&mut c, t, depth) {
         return true;
     }
     if k == 39 {
@@ -7256,17 +7242,10 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> bo
         if c.decls[dd].is_move != 0 {
             return false;
         }
-        mut ec := explicit_copy;
-        if c.decls[dd].is_copy != 0 {
-            ec = 1;
-        }
-        return type_is_borrow_copy(&mut c, ty_arg(&mut c, t), depth + 1, ec);
+        return type_is_borrow_copy(&mut c, ty_arg(&mut c, t), depth + 1);
     }
     if k == 32 {
-        if (explicit_copy == 0) && (32 < array_bytes(&mut c, t)) {
-            return false;
-        }
-        return type_is_borrow_copy(&mut c, ty_arg(&mut c, t), depth + 1, explicit_copy);
+        return type_is_borrow_copy(&mut c, ty_arg(&mut c, t), depth + 1);
     }
     if k == 8 {
         d := ty_arg(&mut c, t);
@@ -7292,10 +7271,6 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> bo
         if (c.decls[d].regions != 0) && (c.decls[d].is_copy == 0) && !contains_borrow(&mut c, t, 0) {
             return false;
         }
-        mut ec := explicit_copy;
-        if c.decls[d].is_copy != 0 {
-            ec = 1;
-        }
         is_enum := c.decls[d].is_enum;
         count := c.decls[d].count;
         for i in count {
@@ -7303,7 +7278,7 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64, explicit_copy: u64) -> bo
             if (is_enum != 0) && (ft == 1) {
                 continue;
             }
-            if !type_is_borrow_copy(&mut c, ft, depth + 1, ec) {
+            if !type_is_borrow_copy(&mut c, ft, depth + 1) {
                 return false;
             }
         }
@@ -7324,7 +7299,7 @@ fn is_borrow_copy_record(c: &mut C, ty: u64) -> bool {
     if !contains_borrow(&mut c, t, 0) {
         return false;
     }
-    return type_is_borrow_copy(&mut c, t, 0, 0);
+    return type_is_borrow_copy(&mut c, t, 0);
 }
 // Plain POD struct/enum with no heap storage (e.g. containing a >32-byte fixed array): needs no
 // drop (so `T[x; N]` repeat is valid), while `affine_nodrop` still makes it move-only unless `@copy`.
@@ -7346,7 +7321,7 @@ fn is_plain_nodrop_record(c: &mut C, ty: u64) -> bool {
     if !(framed(&mut c, t) && plain(&mut c, t)) {
         return false;
     }
-    return type_is_copy_inner(&mut c, t, 0, 1);
+    return type_is_copy(&mut c, t, 0);
 }
 // Whether declaration `d` may be Copy at all: a tuple, an Option, a `@c struct`, and - the
 // implicit POD rule (grail-0.4.0-spec.md, 1.5) - any program struct or enum that is not `@move`, not
@@ -11413,13 +11388,28 @@ fn payload_load_keep(c: &mut C, xt: u64, ety: u64, pty: u64, keep: bool) -> u64 
     }
     return p;
 }
-// Emits W0002 when a plain struct or enum larger than 64 bytes is copied implicitly without `@copy`.
+// Emits W0002 when a plain struct, enum, or fixed-size array larger than 64 bytes is copied implicitly.
 fn warn_large_implicit_copy(c: &mut C, ty: u64) {
     if (c.raw != 0) || (c.validating != 0) || (ty == 0) || !is_type_id(ty) {
         return;
     }
     t := base_type(&mut c, ty);
-    if ty_kind(&mut c, t) != 8 {
+    k := ty_kind(&mut c, t);
+    if k == 32 {
+        sz := array_bytes(&mut c, t);
+        if sz <= 64 {
+            return;
+        }
+        mut msg := copy_bytes("implicit copy of large type `");
+        push_bytes(&mut msg, source_type_name(&mut c, t));
+        push_bytes(&mut msg, "` (");
+        decimal(&mut msg, sz);
+        push_bytes(&mut msg, " bytes)");
+        pos := if c.pos > 0 { c.pos - 1 } else { 0 };
+        warn_at(&mut c, pos, "W0002", msg, "wrap in a `@copy` or `@move` struct, use `.copy()`, or pass by `&`");
+        return;
+    }
+    if k != 8 {
         return;
     }
     d := ty_arg(&mut c, t);
@@ -11489,8 +11479,8 @@ fn move_value(c: &mut C, v: Val) -> Val {
                 return val(cslot, v.ty);
             }
         }
-        // Plain Copy struct/enum (no borrows): verify readability and warn on large implicit copies.
-        if is_copy_record(&mut c, v.ty) {
+        // Plain Copy struct/enum/array (no borrows): verify readability and warn on large implicit copies.
+        if is_copy_record(&mut c, v.ty) || (is_array(&mut c, v.ty) && !affine(&mut c, v.ty)) {
             sres := resource(&mut c, v.t);
             non_temp := is_local_slot(&mut c, v.t) || ((sres != 0) && (c.resources[sres - 1].base != 0));
             if non_temp {
@@ -51022,13 +51012,13 @@ fn array_scalar_elem(c: &mut C, elem: u64) -> bool {
 fn array_bytes(c: &mut C, ty: u64) -> u64 {
     return array_elem_bytes(&mut c, array_elem(&mut c, ty)) * array_len(&mut c, ty);
 }
-// The owner's copy rule: an array of plain data copies implicitly when it is at most four words;
-// a larger one moves, and `.copy()` copies it.
+// Uniform copy rule: `[N]T` is Copy iff its elements need no drop (and `T` is Copy);
+// implicit copies larger than 64 bytes emit `W0002`.
 fn array_moves(c: &mut C, ty: u64) -> bool {
     if !is_array(&mut c, ty) {
         return false;
     }
-    return (32 < array_bytes(&mut c, ty)) || needs_drop(&mut c, ty);
+    return needs_drop(&mut c, ty);
 }
 // A value that is moved rather than copied but owns nothing to drop: an exclusive reference, or an
 // array larger than the copy rule's four words.
