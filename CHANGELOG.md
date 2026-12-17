@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Fixed unit parameters in MIR calls: `()` uses an argument word, not LLVM `void`.
 - Fixed a crash in `host::background_wait_us()` when sampling queued background jobs.
 
 - **Breaking — one result model:** `!T` now means `error!T` on all Grail signatures. Replace `error Name` with an ordinary struct or enum and derive or implement `errs::Error` to erase it. Replace `anyerror` arms with `error`. `?` lifts typed failures only on error; narrowing back to a closed set requires an explicit match. Concrete arms check full type identity and may borrow the payload.
