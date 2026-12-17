@@ -2,7 +2,7 @@
 // survives into the new build; a build whose state schema cannot read the running one's is refused
 // and the running worker keeps its state; a declared migration is accepted; a failed build changes
 // nothing; and a program with no reload session is restarted. Run: bun tools/test-reload.mjs
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -183,6 +183,26 @@ fn main() {
   }
 }
 
+// Generation builds keep driver options, not program arguments or the caller's output path.
+function workerArguments() {
+  const directory = join(work, 'arguments');
+  mkdirSync(directory);
+  writeFileSync(join(directory, 'args.grl'), `fn main(arg: &[u8]) -> u64 {
+    if arg == "--watch" { return 23; }
+    return 1;
+}
+`);
+  const invoke = args => spawnSync(compiler, ['run', '--reload', ...args], {
+    cwd: directory, encoding: 'utf8', timeout: 60_000, env: { ...process.env, GRAIL_HOME: root },
+  });
+  const run = invoke(['--deny-warnings', '-o', 'unchanged', 'args.grl', '--', '--watch']);
+  ok('the worker gets arguments after -- and returns its exit code', run.status === 23, run.stdout + run.stderr);
+  ok('the supervisor owns the image path', !existsSync(join(directory, 'unchanged')));
+  const checked = invoke(['--check', 'args.grl']);
+  ok('reload refuses the interpreter', checked.status === 1 && checked.stdout.includes('workers run natively'));
+}
+
+workerArguments();
 await stateSurvives();
 await restartsWithoutSession();
 console.log(`reload: ${checks} checks passed`);

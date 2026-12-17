@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Restore `grail run --reload` and its help entry. A failed rebuild or
+  rejected snapshot keeps the previous generation running.
+
 - Remove redundant bounds checks from guarded SIMD loads and stores again.
   The validator recognizes built-in vector loads, not user calls named `simd::load` or `simd::store`.
 
