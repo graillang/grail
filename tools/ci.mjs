@@ -656,8 +656,9 @@ function lint() {
     const llvmText = readFileSync(join(root, 'compiler/llvm.grl'), 'utf8');
     const numbers = [...llvmText.matchAll(/^pub const FACT_[A-Z0-9_]+: u64 = (\d+);/gm)].map(m => m[1]);
     if (numbers.length === 0 || new Set(numbers).size !== numbers.length) return false;
+    // Match Fact and llvm::Fact, not the MIR's unrelated RelFact.
     for (const file of readdirSync(join(root, 'compiler')).filter(name => name.endsWith('.grl'))) {
-      if (/Fact \{ kind: \d/.test(readFileSync(join(root, 'compiler', file), 'utf8'))) return false;
+      if (/\bFact\s*\{\s*kind\s*:\s*\d/.test(readFileSync(join(root, 'compiler', file), 'utf8'))) return false;
     }
     return true;
   })());
