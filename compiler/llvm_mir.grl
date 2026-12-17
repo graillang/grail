@@ -473,6 +473,78 @@ fn emit_struct_types(ctx: &mut EmitCtx, m: &mir::MirModule) {
 
 // ---- Globals --------------------------------------------------------------------------------
 
+fn emit_reloc_global_init(out: &mut u8[], g: &mir::MirGlobal) {
+    // Emit a packed struct `<{ [K x i8] c"...", ptr @sym, ... }>` covering init_bytes + 8-byte relocs.
+    // Relocations are sorted by ascending offset (8-byte pointer entries).
+    mut total := g.init_bytes.len();
+    for ri in g.relocs.len() {
+        end_r := g.relocs[ri].offset + 8;
+        if end_r > total { total = end_r; }
+    }
+    // Insertion sort relocation indices by offset
+    mut order := u64[];
+    for ri in g.relocs.len() { order.push(ri); }
+    for i in order.len() {
+        mut j := i;
+        while (j > 0) && (g.relocs[order[j]].offset < g.relocs[order[j - 1]].offset) {
+            tmp := order[j];
+            order[j] = order[j - 1];
+            order[j - 1] = tmp;
+            j -= 1;
+        }
+    }
+    mut ty_s := copy_s("<{ ");
+    mut val_s := copy_s("<{ ");
+    mut cur: u64 = 0;
+    mut fields: u64 = 0;
+    for oi in order.len() {
+        r := &g.relocs[order[oi]];
+        if r.offset > cur {
+            if fields > 0 { push_s(&mut ty_s, ", "); push_s(&mut val_s, ", "); }
+            seg_len := r.offset - cur;
+            mut seg := u8[];
+            for k in seg_len {
+                if (cur + k) < g.init_bytes.len() { seg.push(g.init_bytes[cur + k]); } else { seg.push(0); }
+            }
+            push_s(&mut ty_s, "["); push_u64(&mut ty_s, seg_len); push_s(&mut ty_s, " x i8]");
+            push_s(&mut val_s, "["); push_u64(&mut val_s, seg_len); push_s(&mut val_s, " x i8] c\"");
+            push_escaped(&mut val_s, seg);
+            push_s(&mut val_s, "\"");
+            fields += 1;
+        }
+        if fields > 0 { push_s(&mut ty_s, ", "); push_s(&mut val_s, ", "); }
+        push_s(&mut ty_s, "ptr");
+        if r.addend != 0 {
+            push_s(&mut val_s, "ptr getelementptr (i8, ptr @");
+            push_s(&mut val_s, r.sym);
+            push_s(&mut val_s, ", i64 ");
+            push_u64(&mut val_s, r.addend);
+            push_s(&mut val_s, ")");
+        } else {
+            push_s(&mut val_s, "ptr @");
+            push_s(&mut val_s, r.sym);
+        }
+        fields += 1;
+        cur = r.offset + 8;
+    }
+    if cur < total {
+        if fields > 0 { push_s(&mut ty_s, ", "); push_s(&mut val_s, ", "); }
+        seg_len := total - cur;
+        mut seg := u8[];
+        for k in seg_len {
+            if (cur + k) < g.init_bytes.len() { seg.push(g.init_bytes[cur + k]); } else { seg.push(0); }
+        }
+        push_s(&mut ty_s, "["); push_u64(&mut ty_s, seg_len); push_s(&mut ty_s, " x i8]");
+        push_s(&mut val_s, "["); push_u64(&mut val_s, seg_len); push_s(&mut val_s, " x i8] c\"");
+        push_escaped(&mut val_s, seg);
+        push_s(&mut val_s, "\"");
+    }
+    push_s(&mut ty_s, " }> ");
+    push_s(&mut val_s, " }>");
+    push_s(&mut out, ty_s);
+    push_s(&mut out, val_s);
+}
+
 fn emit_globals(ctx: &mut EmitCtx, m: &mir::MirModule) {
     for gi in m.globals.len() {
         g := &m.globals[gi];
@@ -483,6 +555,11 @@ fn emit_globals(ctx: &mut EmitCtx, m: &mir::MirModule) {
             push_s(&mut ctx.out, "external ");
         } else if g.is_private {
             push_s(&mut ctx.out, "private unnamed_addr ");
+        } else if g.is_weak {
+            push_s(&mut ctx.out, "weak ");
+        }
+        if g.is_hidden && !g.is_private {
+            push_s(&mut ctx.out, "hidden ");
         }
         if g.is_tls {
             push_s(&mut ctx.out, "thread_local(initialexec) ");
@@ -492,7 +569,12 @@ fn emit_globals(ctx: &mut EmitCtx, m: &mir::MirModule) {
         } else {
             push_s(&mut ctx.out, "global ");
         }
-        if !g.is_extern && (g.init_bytes.len() > 0) {
+        if !g.is_extern && (g.relocs.len() > 0) {
+            emit_reloc_global_init(&mut ctx.out, &g);
+        } else if !g.is_extern && (g.init_sym.len() > 0) {
+            push_s(&mut ctx.out, "ptr @");
+            push_s(&mut ctx.out, g.init_sym);
+        } else if !g.is_extern && (g.init_bytes.len() > 0) {
             push_s(&mut ctx.out, "[");
             push_u64(&mut ctx.out, g.init_bytes.len());
             push_s(&mut ctx.out, " x i8] c\"");
@@ -504,11 +586,21 @@ fn emit_globals(ctx: &mut EmitCtx, m: &mir::MirModule) {
                 push_s(&mut ctx.out, " zeroinitializer");
             }
         }
+        if g.section.len() > 0 {
+            push_s(&mut ctx.out, ", section \"");
+            push_escaped(&mut ctx.out, g.section);
+            push_s(&mut ctx.out, "\"");
+        }
         if g.align > 0 {
             push_s(&mut ctx.out, ", align ");
             push_u64(&mut ctx.out, g.align);
         }
         ctx.out.push(10);
+    }
+    for ai in m.module_asm.len() {
+        push_s(&mut ctx.out, "module asm \"");
+        push_escaped(&mut ctx.out, m.module_asm[ai]);
+        push_s(&mut ctx.out, "\"\n");
     }
 }
 
@@ -685,6 +777,8 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
     // Function signature header
     push_s(&mut ctx.body, "\ndefine ");
     if f.is_private { push_s(&mut ctx.body, "internal "); }
+    else if f.is_weak { push_s(&mut ctx.body, "weak "); }
+    if f.is_hidden && !f.is_private { push_s(&mut ctx.body, "hidden "); }
     if (f.ret_ty < tt.items.len()) && (tt.items[f.ret_ty].kind != mir::MT_VOID) && (tt.items[f.ret_ty].kind != mir::MT_NEVER) {
         if tt.items[f.ret_ty].kind == mir::MT_PTR {
             if tt.items[f.ret_ty].noalias { push_s(&mut ctx.body, "noalias "); }
@@ -705,6 +799,11 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
     }
     push_s(&mut ctx.body, ") #");
     push_u64(&mut ctx.body, func_attr_group);
+    if f.section.len() > 0 {
+        push_s(&mut ctx.body, " section \"");
+        push_escaped(&mut ctx.body, f.section);
+        push_s(&mut ctx.body, "\"");
+    }
     if ctx.cur_sp != 0 {
         push_s(&mut ctx.body, " !dbg !");
         push_u64(&mut ctx.body, ctx.cur_sp);
@@ -977,6 +1076,120 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
                     push_val(&mut ctx.body, inst.a);
                     push_s(&mut ctx.body, ", -1");
                 }
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_NOP { continue; }
+
+            // Bit intrinsics: clz, ctz, popcnt, bswap
+            if (op >= mir::OP_CLZ) && (op <= mir::OP_BSWAP) {
+                bits := tt.items[ty].bits;
+                mut iname := u8[];
+                mut decl := copy_s("declare i");
+                push_u64(&mut decl, bits);
+                if op == mir::OP_CLZ {
+                    iname = copy_s("@llvm.ctlz.i"); push_u64(&mut iname, bits);
+                    push_s(&mut decl, " "); push_s(&mut decl, iname);
+                    push_s(&mut decl, "(i"); push_u64(&mut decl, bits); push_s(&mut decl, ", i1 immarg)");
+                } else if op == mir::OP_CTZ {
+                    iname = copy_s("@llvm.cttz.i"); push_u64(&mut iname, bits);
+                    push_s(&mut decl, " "); push_s(&mut decl, iname);
+                    push_s(&mut decl, "(i"); push_u64(&mut decl, bits); push_s(&mut decl, ", i1 immarg)");
+                } else if op == mir::OP_POPCNT {
+                    iname = copy_s("@llvm.ctpop.i"); push_u64(&mut iname, bits);
+                    push_s(&mut decl, " "); push_s(&mut decl, iname);
+                    push_s(&mut decl, "(i"); push_u64(&mut decl, bits); push_s(&mut decl, ")");
+                } else {
+                    iname = copy_s("@llvm.bswap.i"); push_u64(&mut iname, bits);
+                    push_s(&mut decl, " "); push_s(&mut decl, iname);
+                    push_s(&mut decl, "(i"); push_u64(&mut decl, bits); push_s(&mut decl, ")");
+                }
+                require_decl(&mut ctx, decl);
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = call i");
+                push_u64(&mut ctx.body, bits);
+                push_s(&mut ctx.body, " ");
+                push_s(&mut ctx.body, iname);
+                push_s(&mut ctx.body, "(i");
+                push_u64(&mut ctx.body, bits);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                if (op == mir::OP_CLZ) || (op == mir::OP_CTZ) {
+                    push_s(&mut ctx.body, ", i1 false)");
+                } else {
+                    push_s(&mut ctx.body, ")");
+                }
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // Floating-point intrinsics: sqrt, fabs, minnum, maxnum
+            if (op >= mir::OP_FSQRT) && (op <= mir::OP_FMAX) {
+                is_f32 := tt.items[ty].bits == 32;
+                ft := if is_f32 { copy_s("float") } else { copy_s("double") };
+                fsuf := if is_f32 { copy_s("f32") } else { copy_s("f64") };
+                mut iname := u8[];
+                mut is_bin := false;
+                if op == mir::OP_FSQRT { iname = copy_s("@llvm.sqrt."); }
+                else if op == mir::OP_FABS { iname = copy_s("@llvm.fabs."); }
+                else if op == mir::OP_FMIN { iname = copy_s("@llvm.minnum."); is_bin = true; }
+                else { iname = copy_s("@llvm.maxnum."); is_bin = true; }
+                push_s(&mut iname, fsuf);
+                mut decl := copy_s("declare ");
+                push_s(&mut decl, ft); push_s(&mut decl, " "); push_s(&mut decl, iname);
+                push_s(&mut decl, "("); push_s(&mut decl, ft);
+                if is_bin { push_s(&mut decl, ", "); push_s(&mut decl, ft); }
+                push_s(&mut decl, ")");
+                require_decl(&mut ctx, decl);
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = call ");
+                push_s(&mut ctx.body, ft); push_s(&mut ctx.body, " "); push_s(&mut ctx.body, iname);
+                push_s(&mut ctx.body, "("); push_s(&mut ctx.body, ft); push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                if is_bin {
+                    push_s(&mut ctx.body, ", "); push_s(&mut ctx.body, ft); push_s(&mut ctx.body, " ");
+                    push_val(&mut ctx.body, inst.b);
+                }
+                push_s(&mut ctx.body, ")");
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            // Aggregate extractvalue / insertvalue
+            if op == mir::OP_EXTRACT_VAL {
+                aty := f.insts[inst.a - 1].ty;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = extractvalue ");
+                push_llvm_val_ty(&mut ctx.body, &tt, aty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_u64(&mut ctx.body, inst.imm);
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+            if op == mir::OP_INSERT_VAL {
+                vty := f.insts[inst.b - 1].ty;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = insertvalue ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, vty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, ", ");
+                push_u64(&mut ctx.body, inst.imm);
                 push_dbg_loc(&mut ctx, &m, inst.loc_id);
                 ctx.body.push(10);
                 continue;
@@ -1312,6 +1525,34 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
                 continue;
             }
 
+            if op == mir::OP_ATOMIC_CAS {
+                t_pair := new_tmp(&mut ctx);
+                push_s(&mut ctx.body, "  %t");
+                push_u64(&mut ctx.body, t_pair);
+                push_s(&mut ctx.body, " = cmpxchg ptr ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.c);
+                push_s(&mut ctx.body, " ");
+                push_ordering(&mut ctx.body, inst.flags);
+                push_s(&mut ctx.body, " monotonic, align ");
+                push_u64(&mut ctx.body, tt.items[ty].align);
+                push_s(&mut ctx.body, "\n  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = extractvalue { ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, ", i1 } %t");
+                push_u64(&mut ctx.body, t_pair);
+                push_s(&mut ctx.body, ", 0\n");
+                continue;
+            }
+
             if op == mir::OP_FENCE {
                 push_s(&mut ctx.body, "  fence ");
                 push_ordering(&mut ctx.body, inst.flags);
@@ -1380,6 +1621,130 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
                 push_val(&mut ctx.body, inst.a);
                 push_s(&mut ctx.body, ", i32 ");
                 push_u64(&mut ctx.body, inst.imm);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_SIMD_INSERT {
+                vty := ty;
+                ety := f.insts[inst.b - 1].ty;
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = insertelement ");
+                push_llvm_val_ty(&mut ctx.body, &tt, vty);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.a);
+                push_s(&mut ctx.body, ", ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ety);
+                push_s(&mut ctx.body, " ");
+                push_val(&mut ctx.body, inst.b);
+                push_s(&mut ctx.body, ", i32 ");
+                push_u64(&mut ctx.body, inst.imm);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_SIMD_BITMASK {
+                vty := f.insts[inst.a - 1].ty;
+                ety := tt.items[vty].elem;
+                lanes := tt.items[vty].len;
+                ebits := tt.items[ety].bits;
+                t_iv := new_tmp(&mut ctx);
+                t_cmp := new_tmp(&mut ctx);
+                t_bc := new_tmp(&mut ctx);
+                mut iv_ty := copy_s("<");
+                push_u64(&mut iv_ty, lanes);
+                push_s(&mut iv_ty, " x i");
+                push_u64(&mut iv_ty, ebits);
+                push_s(&mut iv_ty, ">");
+                if tt.items[ety].kind == mir::MT_FLOAT {
+                    push_s(&mut ctx.body, "  %t"); push_u64(&mut ctx.body, t_iv);
+                    push_s(&mut ctx.body, " = bitcast "); push_llvm_val_ty(&mut ctx.body, &tt, vty);
+                    push_s(&mut ctx.body, " "); push_val(&mut ctx.body, inst.a);
+                    push_s(&mut ctx.body, " to "); push_s(&mut ctx.body, iv_ty);
+                    ctx.body.push(10);
+                } else {
+                    push_s(&mut ctx.body, "  %t"); push_u64(&mut ctx.body, t_iv);
+                    push_s(&mut ctx.body, " = add "); push_s(&mut ctx.body, iv_ty);
+                    push_s(&mut ctx.body, " "); push_val(&mut ctx.body, inst.a);
+                    push_s(&mut ctx.body, ", zeroinitializer\n");
+                }
+                push_s(&mut ctx.body, "  %t"); push_u64(&mut ctx.body, t_cmp);
+                push_s(&mut ctx.body, " = icmp slt "); push_s(&mut ctx.body, iv_ty);
+                push_s(&mut ctx.body, " %t"); push_u64(&mut ctx.body, t_iv);
+                push_s(&mut ctx.body, ", zeroinitializer\n  %t");
+                push_u64(&mut ctx.body, t_bc);
+                push_s(&mut ctx.body, " = bitcast <"); push_u64(&mut ctx.body, lanes);
+                push_s(&mut ctx.body, " x i1> %t"); push_u64(&mut ctx.body, t_cmp);
+                push_s(&mut ctx.body, " to i"); push_u64(&mut ctx.body, lanes);
+                push_s(&mut ctx.body, "\n  "); push_val(&mut ctx.body, vid);
+                push_s(&mut ctx.body, " = zext i"); push_u64(&mut ctx.body, lanes);
+                push_s(&mut ctx.body, " %t"); push_u64(&mut ctx.body, t_bc);
+                push_s(&mut ctx.body, " to i64\n");
+                continue;
+            }
+
+            if op == mir::OP_SYSCALL {
+                // args = [nr, a0, a1, a2, a3, a4, a5] (missing trailing args default to 0)
+                push_s(&mut ctx.body, "  ");
+                push_val(&mut ctx.body, vid);
+                if (m.target == mir::TARGET_LINUX_A64) || (m.target == mir::TARGET_MACOS_A64) {
+                    push_s(&mut ctx.body, " = call i64 asm sideeffect \"svc #0\", \"={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5},~{memory}\"(");
+                } else if m.target == mir::TARGET_LINUX_RV64 {
+                    push_s(&mut ctx.body, " = call i64 asm sideeffect \"ecall\", \"={a0},{a7},{a0},{a1},{a2},{a3},{a4},{a5},~{memory}\"(");
+                } else {
+                    push_s(&mut ctx.body, " = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}\"(");
+                }
+                for ai in 7 {
+                    if ai > 0 { push_s(&mut ctx.body, ", "); }
+                    push_s(&mut ctx.body, "i64 ");
+                    if ai < inst.args.len() {
+                        push_val(&mut ctx.body, inst.args[ai]);
+                    } else {
+                        push_s(&mut ctx.body, "0");
+                    }
+                }
+                push_s(&mut ctx.body, ")");
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
+                ctx.body.push(10);
+                continue;
+            }
+
+            if op == mir::OP_INLINE_ASM {
+                // inst.sym encodes `"asm_str|constraints"` (or plain asm_str with empty constraints)
+                is_void := ty == tt.t_void;
+                push_s(&mut ctx.body, "  ");
+                if !is_void {
+                    push_val(&mut ctx.body, vid);
+                    push_s(&mut ctx.body, " = ");
+                }
+                mut sep: u64 = inst.sym.len();
+                for si in inst.sym.len() {
+                    if inst.sym[si] == 124 { sep = si; break; }
+                }
+                mut asm_s := u8[];
+                mut con_s := u8[];
+                for si in sep { asm_s.push(inst.sym[si]); }
+                if sep < inst.sym.len() {
+                    mut si := sep + 1;
+                    while si < inst.sym.len() { con_s.push(inst.sym[si]); si += 1; }
+                }
+                push_s(&mut ctx.body, "call ");
+                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                push_s(&mut ctx.body, " asm sideeffect \"");
+                push_escaped(&mut ctx.body, asm_s);
+                push_s(&mut ctx.body, "\", \"");
+                push_escaped(&mut ctx.body, con_s);
+                push_s(&mut ctx.body, "\"(");
+                for ai in inst.args.len() {
+                    if ai > 0 { push_s(&mut ctx.body, ", "); }
+                    av := inst.args[ai];
+                    push_llvm_val_ty(&mut ctx.body, &tt, f.insts[av - 1].ty);
+                    push_s(&mut ctx.body, " ");
+                    push_val(&mut ctx.body, av);
+                }
+                push_s(&mut ctx.body, ")");
+                push_dbg_loc(&mut ctx, &m, inst.loc_id);
                 ctx.body.push(10);
                 continue;
             }

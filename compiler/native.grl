@@ -694,6 +694,9 @@ struct C {
     // unit per emitted function (docs/design/typed-ir.md, "The serializer").
     emit_ir: u64,
     dump_mir: u64,
+    mir_cov: u64,
+    mir_stats: u64,
+    mir_strict: u64,
     mb: mir_bridge::MirBridge,
     // `--interpret`: run the program in the checking interpreter instead of writing it
     // (compiler/interp.grl), with these arguments after its name.
@@ -2045,6 +2048,9 @@ fn build_brace_match(c: &mut C) {
 fn o(c: &mut C, s: &[u8]) {
     if c.quiet != 0 {
         return;
+    }
+    if (c.backend >= 2) && (c.mir_cov == 0) && mir_bridge::in_func(&c.mb) && (s.len() > 0) {
+        mir_bridge::mark_unsupported(&mut c.mb, s);
     }
     c.out.append(s);
     return;
@@ -3435,7 +3441,7 @@ fn site_table_on(c: &C) -> bool {
 // them (the lifted code's addresses are clang's), but site_resolve turns them into `.gsite` lines the
 // lifter turns into the location a failure reports.
 fn release_sites(c: &C) -> bool {
-    return (c.target <= 2) && (c.plat == 0) && (c.backend != 0) && (c.debug == 0) && (c.split == 0) && (c.no_sites == 0) && (c.emit_ir == 0);
+    return (c.target <= 2) && (c.plat == 0) && (c.backend == 1) && (c.debug == 0) && (c.split == 0) && (c.no_sites == 0) && (c.emit_ir == 0);
 }
 fn sites_on(c: &C) -> bool {
     return site_table_on(&c) || release_sites(&c);
@@ -3536,9 +3542,11 @@ fn strip_gsite(text: &[u8]) -> u8[] {
 // how far down the file: a body's text is the same wherever in the file it stands.
 fn site_base(c: &mut C, line: u64) {
     c.gbase = line;
+    c.mir_cov += 1;
     o(&mut c, ".gbase ");
     on(&mut c, line);
     c.out.push(10);
+    c.mir_cov -= 1;
     return;
 }
 fn site_pos(c: &mut C) {
@@ -3556,6 +3564,7 @@ fn site_pos(c: &mut C) {
     }
     // The last word says whether this is the unsafe runtime (runtime.grl, os-*.grl), whose sites a
     // failure report skips to find the program's own.
+    c.mir_cov += 1;
     o(&mut c, ".gpos ");
     on(&mut c, c.file);
     c.out.push(32);
@@ -3566,15 +3575,17 @@ fn site_pos(c: &mut C) {
     raw := (c.raw != 0).u64();
     on(&mut c, raw);
     c.out.push(10);
+    c.mir_cov -= 1;
     return;
 }
 // Before an inline `call rt_abort`: what the check was (runtime.grl rt_fail's kinds).
 fn site_kind(c: &mut C, kind: u64) {
+    c.mir_cov += 1;
     if site_table_on(&c) {
         o(&mut c, ".gkind ");
         on(&mut c, kind);
         c.out.push(10);
-    } else if (c.backend != 0) && (c.raw == 0) && (kind != 1) && (kind != 7) && (kind != 9) && (kind != 10) {
+    } else if (c.backend == 1) && (c.raw == 0) && (kind != 1) && (kind != 7) && (kind != 9) && (kind != 10) {
         // No site table will rewrite the abort (the LLVM backend): the kind goes to `rt_trap` here.
         // Only the kinds whose message needs no operands; an index or range check names its
         // operands, which only the site table's pattern finds.
@@ -3583,6 +3594,7 @@ fn site_kind(c: &mut C, kind: u64) {
         o(&mut c, ",%rdx\n");
         c.trap_next = 1;
     }
+    c.mir_cov -= 1;
     return;
 }
 fn site_starts(line: &[u8], prefix: &[u8]) -> bool {
@@ -4406,10 +4418,11 @@ fn emit_loc(c: &mut C) {
     line := c.toks[p].line;
     column := c.toks[p].col;
     file := c.file - 1;
+    if (c.target == 3) && (c.validating != 0) {
+        return;
+    }
+    c.mir_cov += 1;
     if c.target == 3 {
-        if c.validating != 0 {
-            return; // no function id is open while validating
-        }
         fid := c.debug_funcs.len();
         o(&mut c, ".cv_loc ");
         on(&mut c, fid);
@@ -4423,6 +4436,7 @@ fn emit_loc(c: &mut C) {
     c.out.push(32);
     on(&mut c, column);
     c.out.push(10);
+    c.mir_cov -= 1;
     return;
 }
 // 0 is ELF/Linux syscalls, 1 is Mach-O/macOS libSystem. CPU selection stays in `target`.
@@ -5378,6 +5392,10 @@ fn mir_begin_current_func(c: &mut C, count: u64, ret: u64) -> bool {
     }
     sym := c.facts_fn.copy();
     mir_bridge::begin_func(&mut c.mb, sym, mret, &ptys, &pnames, 0, 0);
+    if (c.current_spec != 0) && mir_bridge::in_func(&c.mb) {
+        mfid := mir_bridge::cur_fid(&c.mb);
+        c.mb.mod_mir.funcs[mfid].is_weak = true;
+    }
     for i in count {
         slot := c.locals[i].id;
         pty := ptys[i];
@@ -5388,19 +5406,24 @@ fn mir_begin_current_func(c: &mut C, count: u64, ret: u64) -> bool {
 }
 
 fn mark(c: &mut C, n: u64) {
+    c.mir_cov += 1;
     lname(&mut c, n);
     o(&mut c, ":\n");
+    c.mir_cov -= 1;
     if c.quiet == 0 {
         mir_bridge::mark_label(&mut c.mb, n, 0);
     }
     return;
 }
 fn jump(c: &mut C, op: &[u8], n: u64) {
+    is_jmp := same(op, "jmp");
+    if is_jmp { c.mir_cov += 1; }
     o(&mut c, op);
     c.out.push(32);
     lname(&mut c, n);
     c.out.push(10);
-    if (c.quiet == 0) && same(op, "jmp") {
+    if is_jmp { c.mir_cov -= 1; }
+    if (c.quiet == 0) && is_jmp {
         mir_bridge::emit_br(&mut c.mb, n, 0);
     }
     return;
@@ -6294,7 +6317,7 @@ fn func_directive(c: &mut C, m: &[u8], name: &[u8], symbol: &[u8], export: u64) 
             export_name(&mut c, m, name, symbol, export);
             o(&mut c, "\n");
         }
-    } else if own_object(&c) {
+    } else if own_object(&c) || (c.backend == 2) {
         o(&mut c, ".globl ");
         export_name(&mut c, m, name, symbol, export);
         o(&mut c, "\n");
@@ -6338,10 +6361,12 @@ fn argreg(i: u64) -> string {
     return "%r9";
 }
 fn imm(c: &mut C, n: u64) -> u64 {
+    c.mir_cov += 1;
     o(&mut c, "movabsq $");
     on(&mut c, n);
     o(&mut c, ",%rax\n");
     s := save(&mut c);
+    c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
         t_u64 := c.mb.mod_mir.types.t_u64;
         mir_bridge::emit_const_int(&mut c.mb, s, t_u64, n, 0);
@@ -11273,8 +11298,10 @@ fn move_value(c: &mut C, v: Val) -> Val {
         // shares the words of the place it came from, whose site may run again.
         slot = frame_copy(&mut c, v.t, v.ty);
     } else {
+        c.mir_cov += 1;
         get(&mut c, v.t, "%rax");
         slot = save(&mut c);
+        c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mt := mir_ty(&mut c, v.ty);
             mir_bridge::emit_copy_slot(&mut c.mb, slot, v.t, mt, 0);
@@ -26600,6 +26627,7 @@ fn short_jump(c: &mut C, k: u64, to: u64) {
 }
 // `movq $0|$1,SLOT`.
 fn bool_store(c: &mut C, slot: u64, value: bool) {
+    c.mir_cov += 1;
     if value {
         o(&mut c, "movq $1,");
     } else {
@@ -26607,6 +26635,7 @@ fn bool_store(c: &mut C, slot: u64, value: bool) {
     }
     stack_slot(&mut c, slot);
     o(&mut c, "\n");
+    c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
         t_bool := c.mb.mod_mir.types.t_bool;
         mir_bridge::emit_const_int(&mut c.mb, slot, t_bool, value.u64(), 0);
@@ -30397,6 +30426,9 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         range_facts: s.range_facts,
         emit_ir: s.emit_ir,
         dump_mir: s.dump_mir,
+        mir_cov: 0,
+        mir_stats: s.mir_stats,
+        mir_strict: s.mir_strict,
         mb: mir_bridge::new_bridge("worker", 0, false, false, false),
         interp: s.interp,
         interp_args: copy_names(&s.interp_args),
@@ -32242,6 +32274,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     closure_mark := c.closures.len();
     specs_mark := c.specs.len();
     retry_drop_mark := c.drop_refs.len();
+    mir_dbg_mark := c.debug_funcs.len();
     spec_closure_mark := c.spec_closures;
     fn_closure_count_mark := c.fn_closures;
     mut dstart := 0;
@@ -33199,7 +33232,6 @@ fn func(c: &mut C, pass: u64, public: u64) {
         c.export_fret = 0;
         begin_result_dest(&mut c, ret, count);
         store_params(&mut c, count);
-        _ := mir_begin_current_func(&mut c, count, ret);
         signature_fact(&mut c, count);
         if (export == 0) && (ref_pred_count(&mut c) != 0) {
             emit_assume_facts(&mut c, count);
@@ -33275,7 +33307,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
     } else {
         ref_params(&mut c);
     }
-    mut mir_opened := (export != 2) && c.mb.active && (c.quiet == 0) && (c.validating == 0) && (c.raw == 0) && (c.facts_fn.len() != 0);
+    mut mir_opened := false;
+    if (export == 0) && !wrapped && (c.result_dest == 0) && (c.export_fret == 0) {
+        mir_opened = mir_begin_current_func(&mut c, count, ret);
+    }
     mut tls_slot := 0;
     mut adopt_slot := 0;
     mut pin_slot := 0;
@@ -33339,6 +33374,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         tls_leave_callback(&mut c, tls_slot, adopt_slot, pin_slot);
     }
     frame_limit(&mut c);
+    c.mir_cov += 1;
     o(&mut c, "xorq %rax,%rax\nleave\nret\n.set ");
     fname(&mut c, frame);
     c.out.push(44);
@@ -33349,6 +33385,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         dend = label(&mut c);
         mark(&mut c, dend);
     }
+    c.mir_cov -= 1;
     // A literal binding learned its type from a later use: discard this attempt and recompile.
     if c.retry != 0 {
         scope_undo(&mut c);
@@ -33383,8 +33420,8 @@ fn func(c: &mut C, pass: u64, public: u64) {
         c.fn_closures = fn_closure_count_mark;
         c.retry = 0;
         c.tolerant = 0;
-        if mir_opened { mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
-        if mir_opened { mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
+        if mir_opened { _ := mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
+        if mir_opened { _ := mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
         c.attempts = c.attempts + 1;
         c.pos = position;
         func(&mut c, pass, public);
@@ -33521,7 +33558,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 }
                 c.out.truncate(apply_mark);
                 llvm::facts_truncate(&mut c.facts, fact_mark);
-                if mir_opened { mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
+                if mir_opened { _ := mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
                 return;
             }
             if par_mine != 0 {
@@ -33552,7 +33589,18 @@ fn func(c: &mut C, pass: u64, public: u64) {
         par_record(&mut c, at_off, 0, &none);
     }
     if mir_opened {
-        mir_bridge::end_func(&mut c.mb, true);
+        last_fid := mir_bridge::cur_fid(&c.mb);
+        mir_ok := mir_bridge::end_func(&mut c.mb, true);
+        if mir_ok && (c.backend >= 2) {
+            if !mir_bridge::has_fp_sig(&c.mb, last_fid) || (c.mir_strict != 0) {
+                c.out.truncate(out_mark);
+                while mir_dbg_mark < c.debug_funcs.len() {
+                    _ := c.debug_funcs.pop();
+                }
+            } else {
+                mir_bridge::drop_lowered_func(&mut c.mb, last_fid);
+            }
+        }
     }
     return;
 }
@@ -45929,6 +45977,7 @@ fn rec_load(c: &mut C, base: u64, k: u64, address: u64) -> u64 {
     return slot;
 }
 fn word_load(c: &mut C, base: u64, k: u64, address: u64) -> u64 {
+    c.mir_cov += 1;
     get(&mut c, base, "%rax");
     if address != 0 {
         o(&mut c, "leaq ");
@@ -45938,6 +45987,7 @@ fn word_load(c: &mut C, base: u64, k: u64, address: u64) -> u64 {
     on(&mut c, k * 8);
     o(&mut c, "(%rax),%rax\n");
     out_slot := save(&mut c);
+    c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
         t_u64 := c.mb.mod_mir.types.t_u64;
         mir_bridge::emit_byte_offset_load(&mut c.mb, out_slot, base, k * 8, t_u64, address != 0, 0);
@@ -45945,11 +45995,13 @@ fn word_load(c: &mut C, base: u64, k: u64, address: u64) -> u64 {
     return out_slot;
 }
 fn rec_store(c: &mut C, base: u64, k: u64, value: u64) {
+    c.mir_cov += 1;
     get(&mut c, base, "%rcx");
     get(&mut c, value, "%rax");
     o(&mut c, "movq %rax,");
     on(&mut c, k * 8);
     o(&mut c, "(%rcx)\n");
+    c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
         t_u64 := c.mb.mod_mir.types.t_u64;
         mir_bridge::emit_byte_offset_store(&mut c.mb, base, k * 8, value, t_u64, 0);
@@ -53992,6 +54044,8 @@ fn emit_resolved_call(
     if dest != 0 {
         sent.push(dest);
     }
+    mir_call_ok := (dyn_entry == 0) && (dest == 0) && !framed(&mut c, ret) && (borrowed_object(&mut c, ret) == 0);
+    if mir_call_ok { c.mir_cov += 1; }
     area := load_call_args(&mut c, &sent, 0);
     if dyn_entry != 0 {
         if dyn_pair != 0 {
@@ -54025,7 +54079,8 @@ fn emit_resolved_call(
     }
     release_call_args(&mut c, area);
     slot := save_result(&mut c, ret);
-    if (c.quiet == 0) && (dyn_entry == 0) && mir_bridge::in_func(&c.mb) {
+    if mir_call_ok { c.mir_cov -= 1; }
+    if (c.quiet == 0) && mir_call_ok && mir_bridge::in_func(&c.mb) {
         mut m_atys := u64[];
         for ai in argtypes.len() {
             m_atys.push(mir_ty(&mut c, argtypes[ai]));
@@ -66464,9 +66519,11 @@ fn pattern_loop(
         mut guards := pv_ir_atoms(&mut c, guard_at, guard_end);
         pv_ir_statement(&mut c, guard_at, guard_end);
         pv_ir_pending(&mut c, &guards);
+        c.mir_cov += 1;
         get(&mut c, v.t, "%rax");
         o(&mut c, "testq %rax,%rax\n");
         jump(&mut c, "jz", end);
+        c.mir_cov -= 1;
         if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, v.t, false, end, 0); }
     }
     entry := ownership::snapshot(&c.check);
@@ -71290,10 +71347,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         t := tok_text(&mut c, p);
         advance(&mut c);
         value := literal_value(&mut c, t);
+        c.mir_cov += 1;
         o(&mut c, "movabsq $");
         on(&mut c, value);
         o(&mut c, ",%rax\n");
         slot := save(&mut c);
+        c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             t_u64 := c.mb.mod_mir.types.t_u64;
             mir_bridge::emit_const_int(&mut c.mb, slot, t_u64, value, 0);
@@ -71342,10 +71401,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             }
         }
         zero := imm(&mut c, 0);
+        c.mir_cov += 1;
         get(&mut c, zero, "%rcx");
         get(&mut c, operand.t, "%rax");
         o(&mut c, "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n");
         s := save(&mut c);
+        c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mir_bridge::emit_bool_not(&mut c.mb, s, operand.t, 0);
         }
@@ -72744,6 +72805,7 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
     if is_comparison(k) {
         p = 3;
     }
+    c.mir_cov += 1;
     get(&mut c, right, "%rcx");
     get(&mut c, left, "%rax");
     if k == 43 {
@@ -72842,6 +72904,7 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
         }
     }
     out_slot := save(&mut c);
+    c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
         t_u64 := c.mb.mod_mir.types.t_u64;
         if (k == 43) || (k == 45) || (k == 42) {
@@ -74649,7 +74712,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 // the merge, so each edge into it carries a known value, which the
                                 // optimiser threads through a test of the result (optimize.grl
                                 // `bool_threads`): a condition `a && b` becomes two branches.
-                                branchy := (c.backend == 0) && (c.emit_ir == 0);
+                                branchy := ((c.backend == 0) || (c.backend >= 2)) && (c.emit_ir == 0);
                                 mut result := 0;
                                 mut zero := 0;
                                 mut short := 0;
@@ -74661,10 +74724,12 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                     zero = imm(&mut c, 0);
                                 }
                                 done := label(&mut c);
+                                if branchy { c.mir_cov += 1; }
                                 get(&mut c, t, "%rax");
                                 if branchy {
                                     o(&mut c, "testq %rax,%rax\n");
                                     short_jump(&mut c, k, short);
+                                    c.mir_cov -= 1;
                                     if c.quiet == 0 {
                                         mir_bridge::emit_branch_if(&mut c.mb, t, k != 273, short, 0);
                                     }
@@ -74702,9 +74767,11 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                     }
                                 }
                                 if branchy {
+                                    c.mir_cov += 1;
                                     get(&mut c, right.t, "%rax");
                                     o(&mut c, "testq %rax,%rax\n");
                                     short_jump(&mut c, k, short);
+                                    c.mir_cov -= 1;
                                     if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, right.t, k != 273, short, 0); }
                                     // Both operands ran: true for `&&`, false for `||`; cut short, the
                                     // other.
@@ -79907,7 +79974,9 @@ fn return_exit(c: &mut C, how: u64) {
     } else if framed(&mut c, v.ty) {
         frame_result(&mut c, v.t, v.ty);
     } else {
+        c.mir_cov += 1;
         get(&mut c, v.t, "%rax");
+        c.mir_cov -= 1;
     }
     fret := c.export_fret;
     if fret != 0 {
@@ -79922,7 +79991,9 @@ fn return_exit(c: &mut C, how: u64) {
             }
         }
     }
+    c.mir_cov += 1;
     o(&mut c, "leave\nret\n");
+    c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
         mir_bridge::emit_ret_slot(&mut c.mb, v.t, v.ty != 1, 0);
     }
@@ -80717,8 +80788,10 @@ fn statement_body(c: &mut C) {
         mut range_at := 0;
         mut range_end := 0;
         if range != 0 {
+            c.mir_cov += 1;
             get(&mut c, v.t, "%rax");
             i = save(&mut c);
+            c.mir_cov -= 1;
             if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
                 mir_bridge::emit_copy_slot(&mut c.mb, i, v.t, mir_ty(&mut c, range_ty), 0);
             }
@@ -80749,8 +80822,10 @@ fn statement_body(c: &mut C) {
                 limit = adopt_value(&mut c, limit, range_at, range_end, range_ty);
                 require_type(&mut c, limit.ty, range_ty);
             }
+            c.mir_cov += 1;
             get(&mut c, limit.t, "%rax");
             e = save(&mut c);
+            c.mir_cov -= 1;
             if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
                 mir_bridge::emit_copy_slot(&mut c.mb, e, limit.t, mir_ty(&mut c, range_ty), 0);
             }
@@ -80765,8 +80840,10 @@ fn statement_body(c: &mut C) {
                     range_ty = v.ty;
                     range_signed = (ty_mode(&mut c, v.ty) != 0).u64();
                 }
+                c.mir_cov += 1;
                 get(&mut c, v.t, "%rax");
                 e = save(&mut c);
+                c.mir_cov -= 1;
                 if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
                     mir_bridge::emit_copy_slot(&mut c.mb, e, v.t, mir_ty(&mut c, range_ty), 0);
                 }
@@ -80835,10 +80912,12 @@ fn statement_body(c: &mut C) {
                 o(&mut c, "cmpq %rcx,%rax\n");
                 jump(&mut c, "jb", end);
             } else {
+                c.mir_cov += 1;
                 get(&mut c, i, "%rcx");
                 get(&mut c, e, "%rax");
                 o(&mut c, "cmpq %rcx,%rax\n");
                 jump(&mut c, "jb", end);
+                c.mir_cov -= 1;
                 if c.quiet == 0 { mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_GT, mir_ty(&mut c, range_ty), i, e, end, 0); }
             }
             mark(&mut c, head);
@@ -80861,10 +80940,12 @@ fn statement_body(c: &mut C) {
                 o(&mut c, "cmpq %rcx,%rax\n");
                 jump(&mut c, "jae", end);
             } else {
+                c.mir_cov += 1;
                 get(&mut c, e, "%rcx");
                 get(&mut c, i, "%rax");
                 o(&mut c, "cmpq %rcx,%rax\n");
                 jump(&mut c, "jae", end);
+                c.mir_cov -= 1;
                 if c.quiet == 0 { mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_GE, mir_ty(&mut c, range_ty), i, e, end, 0); }
             }
         }
@@ -81133,15 +81214,19 @@ fn statement_body(c: &mut C) {
         pop_locals(&mut c, mark);
         mark(&mut c, step);
         if inclusive != 0 {
+            c.mir_cov += 1;
             get(&mut c, e, "%rcx");
             get(&mut c, i, "%rax");
             o(&mut c, "cmpq %rcx,%rax\n");
             jump(&mut c, "je", end);
+            c.mir_cov -= 1;
             if c.quiet == 0 { mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_EQ, mir_ty(&mut c, range_ty), i, e, end, 0); }
         }
+        c.mir_cov += 1;
         o(&mut c, "incq ");
         stack_slot(&mut c, i);
         c.out.push(10);
+        c.mir_cov -= 1;
         if c.quiet == 0 { mir_bridge::emit_inc_slot(&mut c.mb, i, mir_ty(&mut c, range_ty), 0); }
         jump(&mut c, "jmp", head);
         mark(&mut c, end);
@@ -81215,11 +81300,13 @@ fn statement_body(c: &mut C) {
             conds = pv_ir_conjuncts(&mut c, cond_at, cond_end);
         }
         pv_ir_statement(&mut c, cond_at, cond_end);
+        c.mir_cov += 1;
         get(&mut c, v.t, "%rax");
         no := label(&mut c);
         end := label(&mut c);
         o(&mut c, "testq %rax,%rax\n");
         jump(&mut c, "jz", no);
+        c.mir_cov -= 1;
         if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, v.t, false, no, 0); }
         before := ownership::snapshot(&c.check);
         pv_ir_pending(&mut c, &conds);
@@ -82010,10 +82097,12 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
             stack_slot(&mut c, v.t);
             c.out.push(10);
         }
+        c.mir_cov += 1;
         get(&mut c, v.t, "%rax");
         o(&mut c, "movq %rax,");
         stack_slot(&mut c, target);
         c.out.push(10);
+        c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mt := mir_ty(&mut c, v.ty);
             mir_bridge::emit_copy_slot(&mut c.mb, target, v.t, mt, 0);
@@ -91722,6 +91811,9 @@ pub fn main() -> u64 {
         boxed: u64[],
         emit_ir: 0,
         dump_mir: 0,
+        mir_cov: 0,
+        mir_stats: 0,
+        mir_strict: 0,
         mb: mir_bridge::new_bridge("grail", 0, false, false, false),
         interp: 0,
         interp_args: u8[][],
@@ -92827,6 +92919,20 @@ pub fn main() -> u64 {
                         if same(option, "--backend=llvm") {
                             c.backend = 1;
                             offset += 1;
+                        } else if same(option, "--backend=mir-llvm") {
+                            c.backend = 2;
+                            c.mb.active = true;
+                            offset += 1;
+                        } else if same(option, "--backend=mir-native") {
+                            c.backend = 3;
+                            c.mb.active = true;
+                            offset += 1;
+                        } else if same(option, "--mir-stats") {
+                            c.mir_stats = 1;
+                            offset += 1;
+                        } else if same(option, "--mir-strict") {
+                            c.mir_strict = 1;
+                            offset += 1;
                         } else if same(option, "--cpu=x86-64-v2") || same(option, "--cpu=x86-64-v3") || same(option, "--cpu=x86-64-v4") {
                             // `--cpu=x86-64-v2|v3|v4` (the driver's `--cpu`, docs/design/simd.md S4b).
                             level := (option[14] - 49).u64();
@@ -92996,8 +93102,25 @@ pub fn main() -> u64 {
     if (c.no_debug_info == 0) && site_table_on(&c) && (c.target != 4) && (c.plat == 0) {
         c.lines = 1;
     }
-    if (c.backend != 0) && ((c.target == 3) || (c.plat != 0) || (c.debug != 0)) {
+    if (c.backend == 1) && ((c.target == 3) || (c.plat != 0) || (c.debug != 0)) {
         fail_option(&mut c, "--backend=llvm is implemented for Linux x86_64, aarch64, riscv64 and Windows ARM64 without --debug");
+    }
+    if c.mb.active {
+        mut mtgt := mir::TARGET_LINUX_X64;
+        if c.plat == 1 {
+            mtgt = if c.target == 1 { mir::TARGET_MACOS_A64 } else { mir::TARGET_MACOS_X64 };
+        } else if c.target == 1 {
+            mtgt = mir::TARGET_LINUX_A64;
+        } else if c.target == 2 {
+            mtgt = mir::TARGET_LINUX_RV64;
+        } else if c.target == 3 {
+            mtgt = mir::TARGET_WIN_X64;
+        } else if c.target == 4 {
+            mtgt = mir::TARGET_WIN_A64;
+        }
+        c.mb.mod_mir.target = mtgt;
+        c.mb.mod_mir.has_debug = c.debug != 0;
+        c.mb.mod_mir.pic = c.pic != 0;
     }
     if (c.verify_facts != 0) && (c.backend == 0) {
         // On the native backend the flag checks the refinements the prover discharged: every one of
@@ -93225,7 +93348,7 @@ pub fn main() -> u64 {
     // Publish finalized .iface files atomically immediately after front-end-done (before backend
     // optimisation or assembly) so downstream modules can start right away. In --backend=llvm
     // (non-check), publication waits until record_lifted_sigs adds cross-module LLVM signatures.
-    if (c.backend == 0) || (c.check_only != 0) {
+    if (c.backend == 0) || (c.backend >= 2) || (c.check_only != 0) {
         emit_rt := (c.check_only != 0) || (c.debug != 0) || (c.fast != 0);
         iface_emit_facts(&mut c, emit_rt);
     }
@@ -93590,6 +93713,38 @@ pub fn main() -> u64 {
         // cross-module inlinable bodies (only the run that emitted the runtime writes it).
         fx_write_runtime_facts(&mut c);
     }
+    if c.mb.active {
+        mir_bridge::declare_missing_callees(&mut c.mb);
+        if c.mir_stats != 0 {
+            mut st := copy_bytes("mir-stats: lowered=");
+            decimal(&mut st, c.mb.lowered_funcs);
+            push_bytes(&mut st, " skipped=");
+            decimal(&mut st, c.mb.skipped_funcs);
+            st.push(10);
+            for si in c.mb.skipped_names.len() {
+                push_bytes(&mut st, "  skip ");
+                push_bytes(&mut st, c.mb.skipped_names[si]);
+                push_bytes(&mut st, ": ");
+                push_bytes(&mut st, c.mb.skipped_reasons[si]);
+                st.push(10);
+            }
+            host::print(st);
+        }
+        if (c.mir_strict != 0) && (c.mb.skipped_funcs > 0) {
+            mut err := copy_bytes("error: --mir-strict: ");
+            decimal(&mut err, c.mb.skipped_funcs);
+            push_bytes(&mut err, " function(s) were not lowered to MIR\n");
+            for si in c.mb.skipped_names.len() {
+                push_bytes(&mut err, "  ");
+                push_bytes(&mut err, c.mb.skipped_names[si]);
+                push_bytes(&mut err, ": ");
+                push_bytes(&mut err, c.mb.skipped_reasons[si]);
+                err.push(10);
+            }
+            host::print(err);
+            return 1;
+        }
+    }
     if c.dump_mir != 0 {
         mut mir_path := copy_bytes(host::arg(1 + offset));
         push_bytes(&mut mir_path, ".mir");
@@ -93680,6 +93835,19 @@ pub fn main() -> u64 {
                 push_bytes(&mut image, ".cv_filechecksums\n.cv_stringtable\n");
                 push_bytes(&mut image, types);
             }
+            if c.backend == 2 {
+                em := llvm_mir::emit_module(&c.mb.mod_mir, "");
+                if em.error.len() != 0 { host::print(em.error); return 1; }
+                mut ir_path := copy_bytes(path);
+                push_bytes(&mut ir_path, ".ll");
+                written := host::write_file(ir_path, em.ir);
+                if written != 0 { return written; }
+            } else if c.backend == 3 {
+                nat := native_mir::emit_target_asm(&c.mb.mod_mir);
+                if nat.error.len() != 0 { host::print(nat.error); return 1; }
+                image.push(10);
+                push_bytes(&mut image, nat.asm);
+            }
             return write_image(&mut c, path, image);
         }
         if c.debug != 0 {
@@ -93691,7 +93859,45 @@ pub fn main() -> u64 {
             out.append(sections);
             jobs::phase("debug-sections");
         }
-        if c.backend != 0 {
+        if c.backend == 2 {
+            // Direct Typed SSA MIR -> LLVM IR (`PATH.ll`) + native remainder (`PATH`).
+            mut cpu_name := u8[];
+            if c.cpu == 1 { cpu_name = copy_bytes("x86-64-v2"); }
+            else if c.cpu == 2 { cpu_name = copy_bytes("x86-64-v3"); }
+            else if c.cpu == 3 { cpu_name = copy_bytes("x86-64-v4"); }
+            em := llvm_mir::emit_module(&c.mb.mod_mir, cpu_name);
+            if em.error.len() != 0 {
+                host::print(em.error);
+                return 1;
+            }
+            mut ir_path := copy_bytes(path);
+            push_bytes(&mut ir_path, ".ll");
+            written := host::write_file(ir_path, em.ir);
+            if written != 0 {
+                return written;
+            }
+            mut native := strip_gsite(out);
+            if c.probes != 0 {
+                native = optimize::probe_frames(native, (target == 3).u64());
+            }
+            return write_image(&mut c, path, native);
+        }
+        if c.backend == 3 {
+            // Direct Typed SSA MIR -> Native x86-64 assembly appended to remainder.
+            nat := native_mir::emit_target_asm(&c.mb.mod_mir);
+            if nat.error.len() != 0 {
+                host::print(nat.error);
+                return 1;
+            }
+            mut combined := strip_gsite(out);
+            combined.push(10);
+            push_bytes(&mut combined, nat.asm);
+            if c.probes != 0 {
+                combined = optimize::probe_frames(combined, (target == 3).u64());
+            }
+            return write_image(&mut c, path, combined);
+        }
+        if c.backend == 1 {
             // LLVM IR for the lifted functions beside the native remainder: PATH.ll and PATH.
             if release_sites(&c) {
                 out = site_resolve(&c, out);
@@ -93733,7 +93939,29 @@ pub fn main() -> u64 {
         // sections refer only to labels, so they are appended after lowering.
         out = debug_locs(out);
     }
-    if c.backend != 0 {
+    if c.backend == 2 {
+        em := llvm_mir::emit_module(&c.mb.mod_mir, "");
+        if em.error.len() != 0 { host::print(em.error); return 1; }
+        mut ir_path := copy_bytes(path);
+        push_bytes(&mut ir_path, ".ll");
+        written := host::write_file(ir_path, em.ir);
+        if written != 0 { return written; }
+        mut rest := strip_gsite(out);
+        if c.probes != 0 { rest = optimize::probe_frames(rest, (target == 4).u64()); }
+        mut image := machine::lower(rest, target, c.plat);
+        return write_image(&mut c, path, image);
+    }
+    if c.backend == 3 {
+        nat := native_mir::emit_target_asm(&c.mb.mod_mir);
+        if nat.error.len() != 0 { host::print(nat.error); return 1; }
+        mut rest := strip_gsite(out);
+        if c.probes != 0 { rest = optimize::probe_frames(rest, (target == 4).u64()); }
+        mut image := machine::lower(rest, target, c.plat);
+        image.push(10);
+        push_bytes(&mut image, nat.asm);
+        return write_image(&mut c, path, image);
+    }
+    if c.backend == 1 {
         // LLVM IR (PATH.ll) for the lifted functions; the remainder goes through the usual
         // instruction selection, followed by the calling-convention thunks.
         if release_sites(&c) {

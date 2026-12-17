@@ -154,6 +154,8 @@ pub const OP_BOUNDS_CHECK: u64 = 104;
 pub const OP_ZERO_CHECK: u64 = 105;
 pub const OP_OVERFLOW_CHECK: u64 = 106;
 pub const OP_TRAP: u64 = 107;
+pub const OP_SYSCALL: u64 = 108;
+pub const OP_INLINE_ASM: u64 = 109;
 
 // Arithmetic & GEP flags (bitmask in `MirInst.flags`)
 pub const FLAG_WRAP: u64 = 0;
@@ -287,6 +289,12 @@ pub struct MirLoc {
     pub col: u64
 }
 
+pub struct MirGlobalReloc {
+    pub offset: u64,
+    pub sym: u8[],
+    pub addend: u64
+}
+
 pub struct MirGlobal {
     pub name: u8[],
     pub ty: u64,
@@ -294,9 +302,13 @@ pub struct MirGlobal {
     pub is_extern: bool,
     pub is_tls: bool,
     pub is_private: bool,
+    pub is_weak: bool,
+    pub is_hidden: bool,
     pub align: u64,
+    pub section: u8[],
     pub init_bytes: u8[],
-    pub init_sym: u8[]
+    pub init_sym: u8[],
+    pub relocs: MirGlobalReloc[]
 }
 
 pub struct MirLocal {
@@ -358,6 +370,9 @@ pub struct MirFunc {
     pub param_attrs: u64[],
     pub is_extern: bool,
     pub is_private: bool,
+    pub is_weak: bool,
+    pub is_hidden: bool,
+    pub section: u8[],
     pub is_inline: bool,
     pub is_noinline: bool,
     pub is_cold: bool,
@@ -384,7 +399,8 @@ pub struct MirModule {
     pub globals: MirGlobal[],
     pub funcs: MirFunc[],
     pub has_debug: bool,
-    pub pic: bool
+    pub pic: bool,
+    pub module_asm: u8[][]
 }
 
 pub struct MirValidateStats {
@@ -848,7 +864,8 @@ pub fn new_module(name: &[u8], target: u64) -> MirModule {
         globals: MirGlobal[],
         funcs: MirFunc[],
         has_debug: false,
-        pic: true
+        pic: true,
+        module_asm: u8[][]
     };
 }
 
@@ -891,11 +908,27 @@ pub fn add_global(
         is_extern: is_extern,
         is_tls: is_tls,
         is_private: is_private,
+        is_weak: false,
+        is_hidden: false,
         align: al,
+        section: u8[],
         init_bytes: copy_s(init_bytes),
-        init_sym: u8[]
+        init_sym: u8[],
+        relocs: MirGlobalReloc[]
     });
     return id;
+}
+
+pub fn add_global_reloc(m: &mut MirModule, gid: u64, offset: u64, sym: &[u8], addend: u64) {
+    m.globals[gid].relocs.push(MirGlobalReloc {
+        offset: offset,
+        sym: copy_s(sym),
+        addend: addend
+    });
+}
+
+pub fn add_module_asm(m: &mut MirModule, line: &[u8]) {
+    m.module_asm.push(copy_s(line));
 }
 
 pub fn add_func(
@@ -949,6 +982,9 @@ pub fn add_func(
         param_attrs: pattrs,
         is_extern: is_extern,
         is_private: false,
+        is_weak: false,
+        is_hidden: false,
+        section: u8[],
         is_inline: false,
         is_noinline: false,
         is_cold: false,
@@ -1141,6 +1177,86 @@ pub fn emit_assume(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, cond: u64, loc_i
 
 pub fn emit_trap(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, kind: u64, site_id: u64, loc_id: u64) -> u64 {
     return emit(&mut f, bb, OP_TRAP, tt.t_void, site_id, 0, 0, kind, FLAG_COLD | FLAG_NORETURN, loc_id);
+}
+
+pub fn emit_memcpy(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, dst: u64, src: u64, len: u64, align: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_MEMCPY, tt.t_void, dst, src, len, 0, 0, loc_id);
+    f.insts[vid - 1].align = align;
+    return vid;
+}
+
+pub fn emit_memmove(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, dst: u64, src: u64, len: u64, align: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_MEMMOVE, tt.t_void, dst, src, len, 0, 0, loc_id);
+    f.insts[vid - 1].align = align;
+    return vid;
+}
+
+pub fn emit_memset(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, dst: u64, byte_val: u64, len: u64, align: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_MEMSET, tt.t_void, dst, byte_val, len, 0, 0, loc_id);
+    f.insts[vid - 1].align = align;
+    return vid;
+}
+
+pub fn emit_atomic_load(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, ty: u64, ptr: u64, ord: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_ATOMIC_LOAD, ty, ptr, 0, 0, 0, ord, loc_id);
+    if ty < tt.items.len() { f.insts[vid - 1].align = tt.items[ty].align; }
+    return vid;
+}
+
+pub fn emit_atomic_store(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, ptr: u64, val: u64, ord: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_ATOMIC_STORE, tt.t_void, ptr, val, 0, 0, ord, loc_id);
+    vty := f.insts[val - 1].ty;
+    if vty < tt.items.len() { f.insts[vid - 1].align = tt.items[vty].align; }
+    return vid;
+}
+
+pub fn emit_atomic_rmw(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, ty: u64, rmw_op: u64, ptr: u64, val: u64, ord: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_ATOMIC_RMW, ty, ptr, val, 0, rmw_op, ord, loc_id);
+    if ty < tt.items.len() { f.insts[vid - 1].align = tt.items[ty].align; }
+    return vid;
+}
+
+pub fn emit_atomic_cas(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, ty: u64, ptr: u64, expected: u64, desired: u64, ord: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_ATOMIC_CAS, ty, ptr, expected, desired, 0, ord, loc_id);
+    if ty < tt.items.len() { f.insts[vid - 1].align = tt.items[ty].align; }
+    return vid;
+}
+
+pub fn emit_fence(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, ord: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_FENCE, tt.t_void, 0, 0, 0, 0, ord, loc_id);
+}
+
+pub fn emit_simd_insert(f: &mut MirFunc, bb: u64, vec_ty: u64, vec: u64, elem: u64, lane: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_SIMD_INSERT, vec_ty, vec, elem, 0, lane, 0, loc_id);
+}
+
+pub fn emit_simd_bitmask(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, vec: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_SIMD_BITMASK, tt.t_u64, vec, 0, 0, 0, 0, loc_id);
+}
+
+pub fn emit_extract_val(f: &mut MirFunc, bb: u64, elem_ty: u64, agg: u64, field_idx: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_EXTRACT_VAL, elem_ty, agg, 0, 0, field_idx, 0, loc_id);
+}
+
+pub fn emit_insert_val(f: &mut MirFunc, bb: u64, agg_ty: u64, agg: u64, elem: u64, field_idx: u64, loc_id: u64) -> u64 {
+    return emit(&mut f, bb, OP_INSERT_VAL, agg_ty, agg, elem, 0, field_idx, 0, loc_id);
+}
+
+pub fn emit_syscall(f: &mut MirFunc, tt: &MirTypeTable, bb: u64, args: &u64[], loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_SYSCALL, tt.t_u64, 0, 0, 0, 0, 0, loc_id);
+    for i in args.len() {
+        f.insts[vid - 1].args.push(args[i]);
+    }
+    return vid;
+}
+
+pub fn emit_inline_asm(f: &mut MirFunc, bb: u64, ret_ty: u64, asm_text: &[u8], args: &u64[], flags: u64, loc_id: u64) -> u64 {
+    vid := emit(&mut f, bb, OP_INLINE_ASM, ret_ty, 0, 0, 0, 0, flags, loc_id);
+    f.insts[vid - 1].sym = copy_s(asm_text);
+    for i in args.len() {
+        f.insts[vid - 1].args.push(args[i]);
+    }
+    return vid;
 }
 
 pub fn term_ret(f: &mut MirFunc, bb: u64, val: u64, loc_id: u64) {
@@ -1342,16 +1458,18 @@ fn is_promotable_type(tt: &MirTypeTable, tid: u64) -> bool {
 // Compute which locals are address-taken (used by anything other than direct OP_LOAD / OP_STORE
 // as the pointer operand).
 fn op_has_val_a(op: u64) -> bool {
-    return (op != OP_TRAP) && (op != OP_PARAM) && (op != OP_CONST_INT) && (op != OP_CONST_FLOAT)
+    return (op != OP_NOP) && (op != OP_TRAP) && (op != OP_PARAM) && (op != OP_CONST_INT) && (op != OP_CONST_FLOAT)
         && (op != OP_CONST_NULL) && (op != OP_CONST_UNDEF) && (op != OP_GLOBAL_ADDR) && (op != OP_FUNC_ADDR)
-        && (op != OP_LOCAL_ADDR) && (op != OP_PHI) && (op != OP_CALL) && (op != OP_FENCE);
+        && (op != OP_LOCAL_ADDR) && (op != OP_PHI) && (op != OP_CALL) && (op != OP_FENCE)
+        && (op != OP_SYSCALL) && (op != OP_INLINE_ASM);
 }
 
 fn op_has_val_b(op: u64) -> bool {
-    return (op != OP_FIELD_PTR) && (op != OP_TRAP) && (op != OP_PARAM) && (op != OP_CONST_INT)
+    return (op != OP_NOP) && (op != OP_FIELD_PTR) && (op != OP_TRAP) && (op != OP_PARAM) && (op != OP_CONST_INT)
         && (op != OP_CONST_FLOAT) && (op != OP_CONST_NULL) && (op != OP_CONST_UNDEF)
         && (op != OP_GLOBAL_ADDR) && (op != OP_FUNC_ADDR) && (op != OP_LOCAL_ADDR)
-        && (op != OP_PHI) && (op != OP_CALL) && (op != OP_CALL_INDIRECT) && (op != OP_FENCE);
+        && (op != OP_PHI) && (op != OP_CALL) && (op != OP_CALL_INDIRECT) && (op != OP_FENCE)
+        && (op != OP_SYSCALL) && (op != OP_INLINE_ASM);
 }
 
 fn op_has_val_c(op: u64) -> bool {
@@ -1775,7 +1893,9 @@ pub fn has_side_effect(op: u64) -> bool {
         || (op == OP_BOUNDS_CHECK)
         || (op == OP_ZERO_CHECK)
         || (op == OP_OVERFLOW_CHECK)
-        || (op == OP_TRAP);
+        || (op == OP_TRAP)
+        || (op == OP_SYSCALL)
+        || (op == OP_INLINE_ASM);
 }
 
 pub fn sccp_and_simplify(f: &mut MirFunc, tt: &MirTypeTable) -> u64 {
@@ -2479,6 +2599,9 @@ pub fn verify_func(f: &mut MirFunc, tt: &MirTypeTable) -> u8[] {
                         if !dominates(&f, def_bb, pb) {
                             return copy_s("MIR verify error: OP_PHI incoming value does not dominate predecessor");
                         }
+                        if f.insts[pv - 1].ty != inst.ty {
+                            return copy_s("MIR verify error: OP_PHI incoming value type mismatch");
+                        }
                     }
                 }
                 continue;
@@ -2649,6 +2772,30 @@ fn dump_op_name(out: &mut u8[], op: u64) {
     else if op == OP_ZERO_CHECK { push_s(&mut out, "zero.check"); }
     else if op == OP_OVERFLOW_CHECK { push_s(&mut out, "overflow.check"); }
     else if op == OP_TRAP { push_s(&mut out, "trap"); }
+    else if op == OP_SYSCALL { push_s(&mut out, "syscall"); }
+    else if op == OP_INLINE_ASM { push_s(&mut out, "inline.asm"); }
+    else if op == OP_CLZ { push_s(&mut out, "clz"); }
+    else if op == OP_CTZ { push_s(&mut out, "ctz"); }
+    else if op == OP_POPCNT { push_s(&mut out, "popcnt"); }
+    else if op == OP_BSWAP { push_s(&mut out, "bswap"); }
+    else if op == OP_FSQRT { push_s(&mut out, "fsqrt"); }
+    else if op == OP_FABS { push_s(&mut out, "fabs"); }
+    else if op == OP_FMIN { push_s(&mut out, "fmin"); }
+    else if op == OP_FMAX { push_s(&mut out, "fmax"); }
+    else if op == OP_ATOMIC_LOAD { push_s(&mut out, "atomic.load"); }
+    else if op == OP_ATOMIC_STORE { push_s(&mut out, "atomic.store"); }
+    else if op == OP_ATOMIC_RMW { push_s(&mut out, "atomic.rmw"); }
+    else if op == OP_ATOMIC_CAS { push_s(&mut out, "atomic.cas"); }
+    else if op == OP_FENCE { push_s(&mut out, "fence"); }
+    else if op == OP_MEMCPY { push_s(&mut out, "memcpy"); }
+    else if op == OP_MEMMOVE { push_s(&mut out, "memmove"); }
+    else if op == OP_MEMSET { push_s(&mut out, "memset"); }
+    else if op == OP_EXTRACT_VAL { push_s(&mut out, "extract.val"); }
+    else if op == OP_INSERT_VAL { push_s(&mut out, "insert.val"); }
+    else if op == OP_SIMD_SPLAT { push_s(&mut out, "simd.splat"); }
+    else if op == OP_SIMD_EXTRACT { push_s(&mut out, "simd.extract"); }
+    else if op == OP_SIMD_INSERT { push_s(&mut out, "simd.insert"); }
+    else if op == OP_SIMD_BITMASK { push_s(&mut out, "simd.bitmask"); }
     else { push_s(&mut out, "op"); push_u64(&mut out, op); }
 }
 

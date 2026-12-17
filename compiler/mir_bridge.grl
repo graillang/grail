@@ -34,7 +34,10 @@ pub struct MirBridge {
     pub ty_map: u64[],
     // Number of functions successfully lowered to clean verified MIR vs skipped
     pub lowered_funcs: u64,
-    pub skipped_funcs: u64
+    pub skipped_funcs: u64,
+    pub lowered_names: u8[][],
+    pub skipped_names: u8[][],
+    pub skipped_reasons: u8[][]
 }
 
 fn copy_s(src: &[u8]) -> u8[] {
@@ -56,7 +59,10 @@ pub fn new_bridge(name: &[u8], target: u64, active: bool, dump_mir: bool, has_de
         stack: FnState[],
         ty_map: u64[],
         lowered_funcs: 0,
-        skipped_funcs: 0
+        skipped_funcs: 0,
+        lowered_names: u8[][],
+        skipped_names: u8[][],
+        skipped_reasons: u8[][]
     };
 }
 
@@ -136,16 +142,40 @@ pub fn bind_param_slot(b: &mut MirBridge, param_idx: u64, slot_id: u64, ty: u64,
     _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, la, pv, loc_id);
 }
 
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+pub fn has_fp_sig(b: &MirBridge, fid: u64) -> bool {
+    if fid >= b.mod_mir.funcs.len() { return false; }
+    f := &b.mod_mir.funcs[fid];
+    tt := &b.mod_mir.types;
+    if (f.ret_ty < tt.items.len()) && (tt.items[f.ret_ty].kind == mir::MT_FLOAT) {
+        return true;
+    }
+    for i in f.param_tys.len() {
+        pt := f.param_tys[i];
+        if (pt < tt.items.len()) && (tt.items[pt].kind == mir::MT_FLOAT) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Finish lowering the top function on the stack.
-// If `keep` is false (speculative rollback / cache hit) or `unsupported`, marks function extern/empty.
-pub fn end_func(b: &mut MirBridge, keep: bool) {
+// Returns true iff the function was cleanly lowered, optimized, and verified (zero fallback).
+pub fn end_func(b: &mut MirBridge, keep: bool) -> bool {
     if !b.active || (b.stack.len() == 0) {
-        return;
+        return false;
     }
     st := b.stack.pop() ?? panic("mir_bridge stack empty");
     fid := st.fid;
+    fname := copy_s(b.mod_mir.funcs[fid].name);
     if !keep || st.unsupported {
-        // Pop discarded top function when it is the last entry so retries never emit duplicate decls.
         if (fid + 1) == b.mod_mir.funcs.len() {
             _ := b.mod_mir.funcs.pop();
         } else {
@@ -156,10 +186,11 @@ pub fn end_func(b: &mut MirBridge, keep: bool) {
         }
         if keep && st.unsupported {
             b.skipped_funcs += 1;
+            b.skipped_names.push(fname);
+            b.skipped_reasons.push(st.unsupported_reason);
         }
-        return;
+        return false;
     }
-    // Ensure every block has a valid terminator (default return void / unreachable on dead tail).
     ret_ty := b.mod_mir.funcs[fid].ret_ty;
     t_void := b.mod_mir.types.t_void;
     nb := b.mod_mir.funcs[fid].blocks.len();
@@ -175,14 +206,66 @@ pub fn end_func(b: &mut MirBridge, keep: bool) {
     _ := mir::optimize_func(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
     verr := mir::verify_func(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
     if verr.len() != 0 {
-        b.mod_mir.funcs[fid].is_extern = true;
-        b.mod_mir.funcs[fid].blocks = mir::MirBlock[];
-        b.mod_mir.funcs[fid].insts = mir::MirInst[];
-        b.mod_mir.funcs[fid].locals = mir::MirLocal[];
+        if (fid + 1) == b.mod_mir.funcs.len() {
+            _ := b.mod_mir.funcs.pop();
+        } else {
+            b.mod_mir.funcs[fid].is_extern = true;
+            b.mod_mir.funcs[fid].blocks = mir::MirBlock[];
+            b.mod_mir.funcs[fid].insts = mir::MirInst[];
+            b.mod_mir.funcs[fid].locals = mir::MirLocal[];
+        }
         b.skipped_funcs += 1;
-        return;
+        b.skipped_names.push(fname);
+        b.skipped_reasons.push(verr);
+        return false;
     }
     b.lowered_funcs += 1;
+    b.lowered_names.push(fname);
+    return true;
+}
+
+// Auto-add extern declarations for any callee or symbol referenced by MIR functions/globals
+// that is not defined in `b.mod_mir.funcs` (e.g. runtime functions or imported modules).
+pub fn declare_missing_callees(b: &mut MirBridge) {
+    mut needed_names := u8[][];
+    mut needed_rets := u64[];
+    mut needed_params := u64[][];
+    nfuncs := b.mod_mir.funcs.len();
+    for fi in nfuncs {
+        if b.mod_mir.funcs[fi].is_extern { continue; }
+        ninst := b.mod_mir.funcs[fi].insts.len();
+        for ii in ninst {
+            inst := &b.mod_mir.funcs[fi].insts[ii];
+            if inst.dead || (inst.op != mir::OP_CALL) || (inst.sym.len() == 0) { continue; }
+            mut found := false;
+            for dfi in b.mod_mir.funcs.len() {
+                if bytes_eq(b.mod_mir.funcs[dfi].name, inst.sym) { found = true; break; }
+            }
+            if !found {
+                for ni in needed_names.len() {
+                    if bytes_eq(needed_names[ni], inst.sym) { found = true; break; }
+                }
+            }
+            if !found {
+                needed_names.push(copy_s(inst.sym));
+                needed_rets.push(inst.ty);
+                mut ptys := u64[];
+                for ai in inst.args.len() {
+                    av := inst.args[ai];
+                    if (av > 0) && (av <= b.mod_mir.funcs[fi].insts.len()) {
+                        ptys.push(b.mod_mir.funcs[fi].insts[av - 1].ty);
+                    } else {
+                        ptys.push(b.mod_mir.types.t_u64);
+                    }
+                }
+                needed_params.push(ptys);
+            }
+        }
+    }
+    mut empty_names := u8[][];
+    for ni in needed_names.len() {
+        _ := mir::add_func(&mut b.mod_mir, needed_names[ni], needed_rets[ni], &needed_params[ni], &empty_names, true);
+    }
 }
 
 // ---- Slot & Label Allocation ----------------------------------------------------------------
@@ -305,6 +388,58 @@ pub fn emit_branch_if(b: &mut MirBridge, cond_slot: u64, jump_if_nonzero: bool, 
 
 // ---- Typed Load/Store/Emit Helpers on Virtual Slots -----------------------------------------
 
+pub fn coerce_val(b: &mut MirBridge, val: u64, dst_ty: u64, loc_id: u64) -> u64 {
+    if !in_func(&b) || (val == 0) { return val; }
+    fid := cur_fid(&b);
+    if val > b.mod_mir.funcs[fid].insts.len() { return val; }
+    src_ty := b.mod_mir.funcs[fid].insts[val - 1].ty;
+    if src_ty == dst_ty { return val; }
+    bb := open_bb(&mut b);
+    sk := b.mod_mir.types.items[src_ty].kind;
+    dk := b.mod_mir.types.items[dst_ty].kind;
+    sbits := b.mod_mir.types.items[src_ty].bits;
+    dbits := b.mod_mir.types.items[dst_ty].bits;
+    if (sk == mir::MT_PTR) && (dk == mir::MT_INT) {
+        return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_PTR_TO_INT, dst_ty, val, 0, 0, 0, 0, loc_id);
+    }
+    if (sk == mir::MT_INT) && (dk == mir::MT_PTR) {
+        return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_INT_TO_PTR, dst_ty, val, 0, 0, 0, 0, loc_id);
+    }
+    if (sk == mir::MT_PTR) && (dk == mir::MT_PTR) {
+        return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BITCAST, dst_ty, val, 0, 0, 0, 0, loc_id);
+    }
+    s_intlike := (sk == mir::MT_INT) || (sk == mir::MT_BOOL) || (sk == mir::MT_CHAR);
+    d_intlike := (dk == mir::MT_INT) || (dk == mir::MT_BOOL) || (dk == mir::MT_CHAR);
+    if s_intlike && d_intlike {
+        if dbits < sbits {
+            return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_TRUNC, dst_ty, val, 0, 0, 0, 0, loc_id);
+        }
+        if dbits > sbits {
+            op := if b.mod_mir.types.items[src_ty].signed { mir::OP_SEXT } else { mir::OP_ZEXT };
+            return mir::emit(&mut b.mod_mir.funcs[fid], bb, op, dst_ty, val, 0, 0, 0, 0, loc_id);
+        }
+        return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BITCAST, dst_ty, val, 0, 0, 0, 0, loc_id);
+    }
+    if (sbits == dbits) && ((sk == mir::MT_FLOAT) || (dk == mir::MT_FLOAT)) {
+        return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BITCAST, dst_ty, val, 0, 0, 0, 0, loc_id);
+    }
+    return val;
+}
+
+pub fn drop_lowered_func(b: &mut MirBridge, fid: u64) {
+    if fid >= b.mod_mir.funcs.len() { return; }
+    if (fid + 1) == b.mod_mir.funcs.len() {
+        _ := b.mod_mir.funcs.pop();
+    } else {
+        b.mod_mir.funcs[fid].is_extern = true;
+        b.mod_mir.funcs[fid].blocks = mir::MirBlock[];
+        b.mod_mir.funcs[fid].insts = mir::MirInst[];
+        b.mod_mir.funcs[fid].locals = mir::MirLocal[];
+    }
+    if b.lowered_funcs > 0 { b.lowered_funcs -= 1; }
+    b.skipped_funcs += 1;
+}
+
 pub fn load_slot(b: &mut MirBridge, slot_id: u64, ty: u64, loc_id: u64) -> u64 {
     bb := open_bb(&mut b);
     lid := ensure_slot(&mut b, slot_id, ty, loc_id);
@@ -312,18 +447,20 @@ pub fn load_slot(b: &mut MirBridge, slot_id: u64, ty: u64, loc_id: u64) -> u64 {
     lty := b.mod_mir.funcs[fid].locals[lid].ty;
     ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, lty, mir::PTR_MUT);
     la := mir::emit_local_addr(&mut b.mod_mir.funcs[fid], bb, ptr_ty, lid, loc_id);
-    return mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, lty, la, loc_id);
+    lv := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, lty, la, loc_id);
+    return coerce_val(&mut b, lv, ty, loc_id);
 }
 
 pub fn store_slot_val(b: &mut MirBridge, slot_id: u64, val: u64, ty: u64, loc_id: u64) {
-    if !in_func(&b) { return; }
+    if !in_func(&b) || (val == 0) { return; }
     bb := open_bb(&mut b);
     lid := ensure_slot(&mut b, slot_id, ty, loc_id);
     fid := cur_fid(&b);
     lty := b.mod_mir.funcs[fid].locals[lid].ty;
+    cval := coerce_val(&mut b, val, lty, loc_id);
     ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, lty, mir::PTR_MUT);
     la := mir::emit_local_addr(&mut b.mod_mir.funcs[fid], bb, ptr_ty, lid, loc_id);
-    _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, la, val, loc_id);
+    _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, la, cval, loc_id);
 }
 
 pub fn emit_const_int(b: &mut MirBridge, dst_slot: u64, ty: u64, val: u64, loc_id: u64) {

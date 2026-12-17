@@ -254,6 +254,40 @@ fn push_setcc(out: &mut u8[], cc: u64, signed: bool) {
     }
 }
 
+fn push_atom_order(out: &mut u8[], flags: u64) {
+    ord := flags & 7;
+    if ord == mir::ORD_RELAXED { push_s(&mut out, "relaxed"); }
+    else if ord == mir::ORD_ACQUIRE { push_s(&mut out, "acquire"); }
+    else if ord == mir::ORD_RELEASE { push_s(&mut out, "release"); }
+    else if ord == mir::ORD_ACQ_REL { push_s(&mut out, "acqrel"); }
+    else { push_s(&mut out, "seqcst"); }
+}
+
+fn push_atom_width(out: &mut u8[], tt: &mir::MirTypeTable, ty: u64) {
+    if ty >= tt.items.len() { push_s(&mut out, "u64"); return; }
+    t := &tt.items[ty];
+    if t.kind == mir::MT_BOOL { push_s(&mut out, "bool"); return; }
+    if t.signed { push_s(&mut out, "i"); } else { push_s(&mut out, "u"); }
+    if (t.bits == 8) || (t.bits == 16) || (t.bits == 32) { push_u64(&mut out, t.bits); }
+    else { push_s(&mut out, "64"); }
+}
+
+fn push_aux_lbl(out: &mut u8[], fid: u64, seq: u64, suf: &[u8]) {
+    push_s(&mut out, ".Lm_aux_");
+    push_u64(&mut out, fid);
+    push_s(&mut out, "_");
+    push_u64(&mut out, seq);
+    push_s(&mut out, suf);
+}
+
+fn emit_byte_copy_loop(out: &mut u8[], fid: u64, seq: u64) {
+    push_aux_lbl(&mut out, fid, seq, "_cp"); push_s(&mut out, ":\ntestq %rcx, %rcx\nje ");
+    push_aux_lbl(&mut out, fid, seq, "_cpe"); out.push(10);
+    push_s(&mut out, "movzbl (%rsi), %eax\nmovb %al, (%rdi)\naddq $1, %rsi\naddq $1, %rdi\nsubq $1, %rcx\njmp ");
+    push_aux_lbl(&mut out, fid, seq, "_cp"); out.push(10);
+    push_aux_lbl(&mut out, fid, seq, "_cpe"); push_s(&mut out, ":\n");
+}
+
 fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc) {
     if f.is_extern { return; }
     tt := &m.types;
@@ -329,10 +363,20 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
     }
 
     // 2. Function header & prologue
+    if f.section.len() > 0 {
+        push_s(&mut out, ".section ");
+        push_s(&mut out, f.section);
+        out.push(10);
+    }
     if !f.is_private {
-        push_s(&mut out, ".globl ");
+        if f.is_weak { push_s(&mut out, ".weak "); } else { push_s(&mut out, ".globl "); }
         push_sym(&mut out, m.target, f.name);
         out.push(10);
+        if f.is_hidden && (m.target <= 2) {
+            push_s(&mut out, ".hidden ");
+            push_sym(&mut out, m.target, f.name);
+            out.push(10);
+        }
     }
     push_sym(&mut out, m.target, f.name);
     push_s(&mut out, ":\npushq %rbp\nmovq %rsp, %rbp\n");
@@ -519,6 +563,64 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                 continue;
             }
 
+            if op == mir::OP_NOP { continue; }
+
+            // Bit intrinsics (portable shift loops: works on x86-64/AArch64/RV64 via asm_x86 + machine::lower)
+            if (op >= mir::OP_CLZ) && (op <= mir::OP_BSWAP) {
+                trap_seq += 1;
+                seq := trap_seq;
+                bits := if (ty < tt.items.len()) && (tt.items[ty].bits > 0) { tt.items[ty].bits } else { 64 };
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                if bits == 8 { push_s(&mut out, "movzbl %al, %eax\n"); }
+                else if bits == 16 { push_s(&mut out, "movzwl %ax, %eax\n"); }
+                else if bits == 32 { push_s(&mut out, "movl %eax, %eax\n"); }
+                if op == mir::OP_CLZ {
+                    push_imm64(&mut out, bits, "%rcx");
+                    push_s(&mut out, "testq %rax, %rax\nje ");
+                    push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                    push_s(&mut out, "xorq %rcx, %rcx\n");
+                    push_imm64(&mut out, 1 << (bits - 1), "%rdx");
+                    push_aux_lbl(&mut out, fid, seq, "_lp"); push_s(&mut out, ":\ntestq %rdx, %rax\njne ");
+                    push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                    push_s(&mut out, "addq $1, %rcx\nshrq $1, %rdx\njmp ");
+                    push_aux_lbl(&mut out, fid, seq, "_lp"); out.push(10);
+                    push_aux_lbl(&mut out, fid, seq, "_done"); push_s(&mut out, ":\n");
+                    push_store_val(&mut out, "%rcx", dst);
+                } else if op == mir::OP_CTZ {
+                    push_imm64(&mut out, bits, "%rcx");
+                    push_s(&mut out, "testq %rax, %rax\nje ");
+                    push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                    push_s(&mut out, "xorq %rcx, %rcx\n");
+                    push_s(&mut out, "movq $1, %rdx\n");
+                    push_aux_lbl(&mut out, fid, seq, "_lp"); push_s(&mut out, ":\ntestq %rdx, %rax\njne ");
+                    push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                    push_s(&mut out, "addq $1, %rcx\nshrq $1, %rax\njmp ");
+                    push_aux_lbl(&mut out, fid, seq, "_lp"); out.push(10);
+                    push_aux_lbl(&mut out, fid, seq, "_done"); push_s(&mut out, ":\n");
+                    push_store_val(&mut out, "%rcx", dst);
+                } else if op == mir::OP_POPCNT {
+                    push_s(&mut out, "xorq %rcx, %rcx\n");
+                    push_aux_lbl(&mut out, fid, seq, "_lp"); push_s(&mut out, ":\ntestq %rax, %rax\nje ");
+                    push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                    push_s(&mut out, "movq %rax, %rdx\nandq $1, %rdx\naddq %rdx, %rcx\nshrq $1, %rax\njmp ");
+                    push_aux_lbl(&mut out, fid, seq, "_lp"); out.push(10);
+                    push_aux_lbl(&mut out, fid, seq, "_done"); push_s(&mut out, ":\n");
+                    push_store_val(&mut out, "%rcx", dst);
+                } else {
+                    // OP_BSWAP
+                    nbytes := bits / 8;
+                    push_s(&mut out, "xorq %rcx, %rcx\n");
+                    push_imm64(&mut out, nbytes, "%r8");
+                    push_aux_lbl(&mut out, fid, seq, "_lp"); push_s(&mut out, ":\ntestq %r8, %r8\nje ");
+                    push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                    push_s(&mut out, "shlq $8, %rcx\nmovq %rax, %rdx\nandq $255, %rdx\norq %rdx, %rcx\nshrq $8, %rax\nsubq $1, %r8\njmp ");
+                    push_aux_lbl(&mut out, fid, seq, "_lp"); out.push(10);
+                    push_aux_lbl(&mut out, fid, seq, "_done"); push_s(&mut out, ":\n");
+                    push_store_val(&mut out, "%rcx", dst);
+                }
+                continue;
+            }
+
             // Floating point (f32/f64)
             if (op >= mir::OP_FADD) && (op <= mir::OP_FDIV) {
                 is_f32 := tt.items[ty].bits == 32;
@@ -539,6 +641,128 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                     else { push_s(&mut out, "divsd %xmm1, %xmm0\n"); }
                     push_s(&mut out, "movsd %xmm0, "); push_slot(&mut out, dst); out.push(10);
                 }
+                continue;
+            }
+
+            if op == mir::OP_FNEG {
+                is_f32 := tt.items[ty].bits == 32;
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                if is_f32 { push_imm64(&mut out, 2147483648, "%rcx"); }
+                else { push_imm64(&mut out, 9223372036854775808, "%rcx"); }
+                push_s(&mut out, "xorq %rcx, %rax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_FABS {
+                is_f32 := tt.items[ty].bits == 32;
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                if is_f32 { push_imm64(&mut out, 2147483647, "%rcx"); }
+                else { push_imm64(&mut out, 9223372036854775807, "%rcx"); }
+                push_s(&mut out, "andq %rcx, %rax\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_FSQRT {
+                is_f32 := tt.items[ty].bits == 32;
+                if is_f32 {
+                    push_s(&mut out, "movss "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\nsqrtss %xmm0, %xmm0\nmovss %xmm0, ");
+                } else {
+                    push_s(&mut out, "movsd "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\nsqrtsd %xmm0, %xmm0\nmovsd %xmm0, ");
+                }
+                push_slot(&mut out, dst); out.push(10);
+                continue;
+            }
+            if (op == mir::OP_FMIN) || (op == mir::OP_FMAX) {
+                trap_seq += 1;
+                seq := trap_seq;
+                is_f32 := tt.items[ty].bits == 32;
+                if is_f32 {
+                    push_s(&mut out, "movss "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\nmovss ");
+                    push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\nucomiss %xmm1, %xmm0\n");
+                } else {
+                    push_s(&mut out, "movsd "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\nmovsd ");
+                    push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\nucomisd %xmm1, %xmm0\n");
+                }
+                // If b is NaN -> take a; if a is NaN -> take b; else compare!
+                // Simple ordered compare: if a < b (for min) or a > b (for max) keep a, else check if b is NaN
+                push_s(&mut out, "jp "); push_aux_lbl(&mut out, fid, seq, "_nan"); out.push(10);
+                if op == mir::OP_FMIN { push_s(&mut out, "jbe "); } else { push_s(&mut out, "jae "); }
+                push_aux_lbl(&mut out, fid, seq, "_take_a"); out.push(10);
+                push_s(&mut out, "jmp "); push_aux_lbl(&mut out, fid, seq, "_take_b"); out.push(10);
+                push_aux_lbl(&mut out, fid, seq, "_nan"); push_s(&mut out, ":\n");
+                if is_f32 { push_s(&mut out, "ucomiss %xmm0, %xmm0\njp "); } else { push_s(&mut out, "ucomisd %xmm0, %xmm0\njp "); }
+                push_aux_lbl(&mut out, fid, seq, "_take_b"); out.push(10);
+                push_aux_lbl(&mut out, fid, seq, "_take_a"); push_s(&mut out, ":\n");
+                if is_f32 { push_s(&mut out, "movss %xmm0, "); } else { push_s(&mut out, "movsd %xmm0, "); }
+                push_slot(&mut out, dst); push_s(&mut out, "\njmp "); push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                push_aux_lbl(&mut out, fid, seq, "_take_b"); push_s(&mut out, ":\n");
+                if is_f32 { push_s(&mut out, "movss %xmm1, "); } else { push_s(&mut out, "movsd %xmm1, "); }
+                push_slot(&mut out, dst); out.push(10);
+                push_aux_lbl(&mut out, fid, seq, "_done"); push_s(&mut out, ":\n");
+                continue;
+            }
+            if op == mir::OP_FREM {
+                // a - trunc(a / b) * b (or call fmod/fmodf)
+                is_f32 := tt.items[ty].bits == 32;
+                if is_f32 {
+                    push_s(&mut out, "movss "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\nmovss ");
+                    push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\ncall ");
+                    push_sym(&mut out, m.target, "fmodf");
+                    push_s(&mut out, "\nmovss %xmm0, ");
+                } else {
+                    push_s(&mut out, "movsd "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\nmovsd ");
+                    push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\ncall ");
+                    push_sym(&mut out, m.target, "fmod");
+                    push_s(&mut out, "\nmovsd %xmm0, ");
+                }
+                push_slot(&mut out, dst); out.push(10);
+                continue;
+            }
+            if op == mir::OP_FCMP {
+                trap_seq += 1;
+                seq := trap_seq;
+                oty := f.insts[inst.a - 1].ty;
+                is_f32 := tt.items[oty].bits == 32;
+                push_s(&mut out, "xorq %rax, %rax\n");
+                if is_f32 {
+                    push_s(&mut out, "movss "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\nmovss ");
+                    push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\nucomiss %xmm1, %xmm0\n");
+                } else {
+                    push_s(&mut out, "movsd "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\nmovsd ");
+                    push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\nucomisd %xmm1, %xmm0\n");
+                }
+                fcc := inst.imm;
+                if fcc == mir::FCC_ORD {
+                    push_s(&mut out, "jp "); push_aux_lbl(&mut out, fid, seq, "_f"); out.push(10);
+                    push_s(&mut out, "movq $1, %rax\n");
+                } else if fcc == mir::FCC_UNO {
+                    push_s(&mut out, "jnp "); push_aux_lbl(&mut out, fid, seq, "_f"); out.push(10);
+                    push_s(&mut out, "movq $1, %rax\n");
+                } else if (fcc == mir::FCC_OEQ) || (fcc == mir::FCC_OLT) || (fcc == mir::FCC_OLE) || (fcc == mir::FCC_OGT) || (fcc == mir::FCC_OGE) || (fcc == mir::FCC_ONE) {
+                    push_s(&mut out, "jp "); push_aux_lbl(&mut out, fid, seq, "_f"); out.push(10);
+                    if fcc == mir::FCC_OEQ { push_s(&mut out, "jne "); }
+                    else if fcc == mir::FCC_ONE { push_s(&mut out, "je "); }
+                    else if fcc == mir::FCC_OLT { push_s(&mut out, "jae "); }
+                    else if fcc == mir::FCC_OLE { push_s(&mut out, "ja "); }
+                    else if fcc == mir::FCC_OGT { push_s(&mut out, "jbe "); }
+                    else { push_s(&mut out, "jb "); }
+                    push_aux_lbl(&mut out, fid, seq, "_f"); out.push(10);
+                    push_s(&mut out, "movq $1, %rax\n");
+                } else {
+                    // Unordered comparisons: true if NaN (jp) OR condition holds
+                    push_s(&mut out, "jp "); push_aux_lbl(&mut out, fid, seq, "_t"); out.push(10);
+                    if fcc == mir::FCC_UEQ { push_s(&mut out, "je "); }
+                    else if fcc == mir::FCC_UNE { push_s(&mut out, "jne "); }
+                    else if fcc == mir::FCC_ULT { push_s(&mut out, "jb "); }
+                    else if fcc == mir::FCC_ULE { push_s(&mut out, "jbe "); }
+                    else if fcc == mir::FCC_UGT { push_s(&mut out, "ja "); }
+                    else { push_s(&mut out, "jae "); }
+                    push_aux_lbl(&mut out, fid, seq, "_t"); out.push(10);
+                    push_s(&mut out, "jmp "); push_aux_lbl(&mut out, fid, seq, "_f"); out.push(10);
+                    push_aux_lbl(&mut out, fid, seq, "_t"); push_s(&mut out, ":\nmovq $1, %rax\n");
+                }
+                push_aux_lbl(&mut out, fid, seq, "_f"); push_s(&mut out, ":\n");
+                push_store_val(&mut out, "%rax", dst);
                 continue;
             }
 
@@ -576,6 +800,41 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                     else if dbits == 8 { push_s(&mut out, "movzbl %al, %eax\n"); }
                     else if dbits == 16 { push_s(&mut out, "movzwl %ax, %eax\n"); }
                     else if dbits == 32 { push_s(&mut out, "movl %eax, %eax\n"); }
+                }
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+
+            if op == mir::OP_FEXT {
+                push_s(&mut out, "movss "); push_slot(&mut out, val_off[inst.a]);
+                push_s(&mut out, ", %xmm0\ncvtss2sd %xmm0, %xmm0\nmovsd %xmm0, ");
+                push_slot(&mut out, dst); out.push(10);
+                continue;
+            }
+            if op == mir::OP_FTRUNC {
+                push_s(&mut out, "movsd "); push_slot(&mut out, val_off[inst.a]);
+                push_s(&mut out, ", %xmm0\ncvtsd2ss %xmm0, %xmm0\nmovss %xmm0, ");
+                push_slot(&mut out, dst); out.push(10);
+                continue;
+            }
+            if op == mir::OP_INT_TO_FLOAT {
+                push_load_val(&mut out, val_off[inst.a], "%rax");
+                if tt.items[ty].bits == 32 {
+                    push_s(&mut out, "cvtsi2ssq %rax, %xmm0\nmovss %xmm0, ");
+                } else {
+                    push_s(&mut out, "cvtsi2sdq %rax, %xmm0\nmovsd %xmm0, ");
+                }
+                push_slot(&mut out, dst); out.push(10);
+                continue;
+            }
+            if op == mir::OP_FLOAT_TO_INT {
+                sty := f.insts[inst.a - 1].ty;
+                if tt.items[sty].bits == 32 {
+                    push_s(&mut out, "movss "); push_slot(&mut out, val_off[inst.a]);
+                    push_s(&mut out, ", %xmm0\ncvttss2si %xmm0, %rax\n");
+                } else {
+                    push_s(&mut out, "movsd "); push_slot(&mut out, val_off[inst.a]);
+                    push_s(&mut out, ", %xmm0\ncvttsd2si %xmm0, %rax\n");
                 }
                 push_store_val(&mut out, "%rax", dst);
                 continue;
@@ -646,6 +905,13 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                     if tt.items[ty].signed { push_s(&mut out, "movslq (%rcx), %rax\n"); }
                     else { push_s(&mut out, "movl (%rcx), %eax\n"); }
                     push_store_val(&mut out, "%rax", dst);
+                } else if sz > 8 {
+                    push_s(&mut out, "movq %rcx, %rsi\nleaq ");
+                    push_slot(&mut out, dst);
+                    push_s(&mut out, ", %rdi\n");
+                    push_imm64(&mut out, sz, "%rcx");
+                    trap_seq += 1;
+                    emit_byte_copy_loop(&mut out, fid, trap_seq);
                 } else {
                     push_s(&mut out, "movq (%rcx), %rax\n");
                     push_store_val(&mut out, "%rax", dst);
@@ -660,6 +926,13 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                     push_s(&mut out, "movdqu ");
                     push_slot(&mut out, val_off[inst.b]);
                     push_s(&mut out, ", %xmm0\nmovdqu %xmm0, (%rcx)\n");
+                } else if sz > 8 {
+                    push_s(&mut out, "movq %rcx, %rdi\nleaq ");
+                    push_slot(&mut out, val_off[inst.b]);
+                    push_s(&mut out, ", %rsi\n");
+                    push_imm64(&mut out, sz, "%rcx");
+                    trap_seq += 1;
+                    emit_byte_copy_loop(&mut out, fid, trap_seq);
                 } else {
                     push_load_val(&mut out, val_off[inst.b], "%rax");
                     if sz == 1 { push_s(&mut out, "movb %al, (%rcx)\n"); }
@@ -667,6 +940,138 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                     else if sz == 4 { push_s(&mut out, "movl %eax, (%rcx)\n"); }
                     else { push_s(&mut out, "movq %rax, (%rcx)\n"); }
                 }
+                continue;
+            }
+
+            if op == mir::OP_EXTRACT_VAL {
+                aty := f.insts[inst.a - 1].ty;
+                foff := if inst.imm < tt.items[aty].offsets.len() { tt.items[aty].offsets[inst.imm] } else { inst.imm * 8 };
+                sz := tt.items[ty].size;
+                push_s(&mut out, "leaq "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %rcx\n");
+                if foff > 0 { push_s(&mut out, "addq $"); push_u64(&mut out, foff); push_s(&mut out, ", %rcx\n"); }
+                if sz == 1 { push_s(&mut out, "movzbl (%rcx), %eax\n"); push_store_val(&mut out, "%rax", dst); }
+                else if sz == 2 { push_s(&mut out, "movzwl (%rcx), %eax\n"); push_store_val(&mut out, "%rax", dst); }
+                else if sz == 4 { push_s(&mut out, "movl (%rcx), %eax\n"); push_store_val(&mut out, "%rax", dst); }
+                else if sz > 8 {
+                    push_s(&mut out, "movq %rcx, %rsi\nleaq "); push_slot(&mut out, dst); push_s(&mut out, ", %rdi\n");
+                    push_imm64(&mut out, sz, "%rcx");
+                    trap_seq += 1;
+                    emit_byte_copy_loop(&mut out, fid, trap_seq);
+                } else { push_s(&mut out, "movq (%rcx), %rax\n"); push_store_val(&mut out, "%rax", dst); }
+                continue;
+            }
+            if op == mir::OP_INSERT_VAL {
+                asz := tt.items[ty].size;
+                foff := if inst.imm < tt.items[ty].offsets.len() { tt.items[ty].offsets[inst.imm] } else { inst.imm * 8 };
+                vty := f.insts[inst.b - 1].ty;
+                vsz := tt.items[vty].size;
+                push_s(&mut out, "leaq "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %rsi\nleaq ");
+                push_slot(&mut out, dst); push_s(&mut out, ", %rdi\n");
+                push_imm64(&mut out, asz, "%rcx");
+                trap_seq += 1;
+                emit_byte_copy_loop(&mut out, fid, trap_seq);
+                push_s(&mut out, "leaq "); push_slot(&mut out, dst); push_s(&mut out, ", %rcx\n");
+                if foff > 0 { push_s(&mut out, "addq $"); push_u64(&mut out, foff); push_s(&mut out, ", %rcx\n"); }
+                if vsz > 8 {
+                    push_s(&mut out, "movq %rcx, %rdi\nleaq "); push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %rsi\n");
+                    push_imm64(&mut out, vsz, "%rcx");
+                    trap_seq += 1;
+                    emit_byte_copy_loop(&mut out, fid, trap_seq);
+                } else {
+                    push_load_val(&mut out, val_off[inst.b], "%rax");
+                    if vsz == 1 { push_s(&mut out, "movb %al, (%rcx)\n"); }
+                    else if vsz == 2 { push_s(&mut out, "movw %ax, (%rcx)\n"); }
+                    else if vsz == 4 { push_s(&mut out, "movl %eax, (%rcx)\n"); }
+                    else { push_s(&mut out, "movq %rax, (%rcx)\n"); }
+                }
+                continue;
+            }
+
+            if op == mir::OP_MEMCPY {
+                push_load_val(&mut out, val_off[inst.a], "%rdi");
+                push_load_val(&mut out, val_off[inst.b], "%rsi");
+                push_load_val(&mut out, val_off[inst.c], "%rcx");
+                trap_seq += 1;
+                emit_byte_copy_loop(&mut out, fid, trap_seq);
+                continue;
+            }
+            if op == mir::OP_MEMMOVE {
+                trap_seq += 1;
+                seq := trap_seq;
+                push_load_val(&mut out, val_off[inst.a], "%rdi");
+                push_load_val(&mut out, val_off[inst.b], "%rsi");
+                push_load_val(&mut out, val_off[inst.c], "%rcx");
+                push_s(&mut out, "cmpq %rsi, %rdi\nja ");
+                push_aux_lbl(&mut out, fid, seq, "_bwd"); out.push(10);
+                emit_byte_copy_loop(&mut out, fid, seq);
+                push_s(&mut out, "jmp ");
+                push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                push_aux_lbl(&mut out, fid, seq, "_bwd"); push_s(&mut out, ":\ntestq %rcx, %rcx\nje ");
+                push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                push_s(&mut out, "addq %rcx, %rdi\naddq %rcx, %rsi\n");
+                push_aux_lbl(&mut out, fid, seq, "_blp"); push_s(&mut out, ":\nsubq $1, %rdi\nsubq $1, %rsi\nmovzbl (%rsi), %eax\nmovb %al, (%rdi)\nsubq $1, %rcx\njne ");
+                push_aux_lbl(&mut out, fid, seq, "_blp"); out.push(10);
+                push_aux_lbl(&mut out, fid, seq, "_done"); push_s(&mut out, ":\n");
+                continue;
+            }
+            if op == mir::OP_MEMSET {
+                trap_seq += 1;
+                seq := trap_seq;
+                push_load_val(&mut out, val_off[inst.a], "%rdi");
+                push_load_val(&mut out, val_off[inst.b], "%rax");
+                push_load_val(&mut out, val_off[inst.c], "%rcx");
+                push_aux_lbl(&mut out, fid, seq, "_lp"); push_s(&mut out, ":\ntestq %rcx, %rcx\nje ");
+                push_aux_lbl(&mut out, fid, seq, "_done"); out.push(10);
+                push_s(&mut out, "movb %al, (%rdi)\naddq $1, %rdi\nsubq $1, %rcx\njmp ");
+                push_aux_lbl(&mut out, fid, seq, "_lp"); out.push(10);
+                push_aux_lbl(&mut out, fid, seq, "_done"); push_s(&mut out, ":\n");
+                continue;
+            }
+
+            // Atomics (portable `atom.*` lines lowered by machine::atomics_x86 / machine::lower)
+            if op == mir::OP_ATOMIC_LOAD {
+                push_load_val(&mut out, val_off[inst.a], "%rdi");
+                push_s(&mut out, "atom.load "); push_atom_order(&mut out, inst.flags);
+                push_s(&mut out, " "); push_atom_width(&mut out, &tt, ty); out.push(10);
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_ATOMIC_STORE {
+                vty := f.insts[inst.b - 1].ty;
+                push_load_val(&mut out, val_off[inst.a], "%rdi");
+                push_load_val(&mut out, val_off[inst.b], "%rax");
+                push_s(&mut out, "atom.store "); push_atom_order(&mut out, inst.flags);
+                push_s(&mut out, " "); push_atom_width(&mut out, &tt, vty); out.push(10);
+                continue;
+            }
+            if op == mir::OP_ATOMIC_RMW {
+                push_load_val(&mut out, val_off[inst.a], "%rdi");
+                push_load_val(&mut out, val_off[inst.b], "%rax");
+                push_s(&mut out, "atom.rmw ");
+                if inst.imm == mir::RMW_XCHG { push_s(&mut out, "xchg "); }
+                else if inst.imm == mir::RMW_ADD { push_s(&mut out, "add "); }
+                else if inst.imm == mir::RMW_SUB { push_s(&mut out, "sub "); }
+                else if inst.imm == mir::RMW_AND { push_s(&mut out, "and "); }
+                else if inst.imm == mir::RMW_OR { push_s(&mut out, "or "); }
+                else if inst.imm == mir::RMW_XOR { push_s(&mut out, "xor "); }
+                else if inst.imm == mir::RMW_MIN { push_s(&mut out, "min "); }
+                else { push_s(&mut out, "max "); }
+                push_atom_order(&mut out, inst.flags);
+                push_s(&mut out, " "); push_atom_width(&mut out, &tt, ty); out.push(10);
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_ATOMIC_CAS {
+                push_load_val(&mut out, val_off[inst.a], "%rdi");
+                push_load_val(&mut out, val_off[inst.b], "%rax");
+                push_load_val(&mut out, val_off[inst.c], "%rcx");
+                push_s(&mut out, "atom.cas "); push_atom_order(&mut out, inst.flags);
+                push_s(&mut out, " "); push_atom_width(&mut out, &tt, ty); out.push(10);
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_FENCE {
+                push_s(&mut out, "atom.fence "); push_atom_order(&mut out, inst.flags); out.push(10);
                 continue;
             }
 
@@ -725,6 +1130,59 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                 continue;
             }
 
+            if op == mir::OP_SIMD_INSERT {
+                ety := tt.items[ty].elem;
+                esz := tt.items[ety].size;
+                push_s(&mut out, "movdqu "); push_slot(&mut out, val_off[inst.a]);
+                push_s(&mut out, ", %xmm0\nmovdqu %xmm0, "); push_slot(&mut out, dst); out.push(10);
+                lane_off := dst - (inst.imm * esz);
+                push_load_val(&mut out, val_off[inst.b], "%rax");
+                if esz == 1 { push_s(&mut out, "movb %al, "); push_slot(&mut out, lane_off); out.push(10); }
+                else if esz == 2 { push_s(&mut out, "movw %ax, "); push_slot(&mut out, lane_off); out.push(10); }
+                else if esz == 4 { push_s(&mut out, "movl %eax, "); push_slot(&mut out, lane_off); out.push(10); }
+                else { push_store_val(&mut out, "%rax", lane_off); }
+                continue;
+            }
+            if op == mir::OP_SIMD_BITMASK {
+                vty := f.insts[inst.a - 1].ty;
+                ety := tt.items[vty].elem;
+                lanes := tt.items[vty].len;
+                ebits := tt.items[ety].bits;
+                push_s(&mut out, "movdqu "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\n");
+                if (lanes == 4) && (ebits == 32) { push_s(&mut out, "movmskps %xmm0, %eax\n"); }
+                else if (lanes == 2) && (ebits == 64) { push_s(&mut out, "movmskpd %xmm0, %eax\n"); }
+                else { push_s(&mut out, "pmovmskb %xmm0, %eax\n"); }
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_SYSCALL {
+                // args = [nr, a0, a1, a2, a3, a4, a5]
+                mut sc_regs := u8[][copy_s("%rax"), copy_s("%rdi"), copy_s("%rsi"), copy_s("%rdx"), copy_s("%r10"), copy_s("%r8"), copy_s("%r9")];
+                for ai in 7 {
+                    if ai < inst.args.len() {
+                        push_load_val(&mut out, val_off[inst.args[ai]], sc_regs[ai]);
+                    } else {
+                        push_s(&mut out, "xorq "); push_s(&mut out, sc_regs[ai]); push_s(&mut out, ", "); push_s(&mut out, sc_regs[ai]); out.push(10);
+                    }
+                }
+                push_s(&mut out, "syscall\n");
+                push_store_val(&mut out, "%rax", dst);
+                continue;
+            }
+            if op == mir::OP_INLINE_ASM {
+                // Emit asm text before '|' verbatim
+                mut sep: u64 = inst.sym.len();
+                for si in inst.sym.len() {
+                    if inst.sym[si] == 124 { sep = si; break; }
+                }
+                for si in sep { out.push(inst.sym[si]); }
+                out.push(10);
+                if ty != tt.t_void {
+                    push_store_val(&mut out, "%rax", dst);
+                }
+                continue;
+            }
+
             // Select & Assume
             if op == mir::OP_SELECT {
                 push_load_val(&mut out, val_off[inst.a], "%rax");
@@ -736,8 +1194,37 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
             }
             if op == mir::OP_ASSUME { continue; }
 
-            // Direct & Indirect Calls (System V / Win64)
+            // Direct & Indirect Calls (System V / Win64, including stack arguments >6 GP / >4 Win64)
             if (op == mir::OP_CALL) || (op == mir::OP_CALL_INDIRECT) {
+                mut stk_args := u64[];
+                mut cgp_cnt: u64 = 0;
+                mut cfp_cnt: u64 = 0;
+                for ai in inst.args.len() {
+                    av := inst.args[ai];
+                    aty := f.insts[av - 1].ty;
+                    is_fp := (aty < tt.items.len()) && (tt.items[aty].kind == mir::MT_FLOAT);
+                    if win {
+                        if ai >= 4 { stk_args.push(av); }
+                    } else if is_fp {
+                        if cfp_cnt < 8 { cfp_cnt += 1; } else { stk_args.push(av); }
+                    } else {
+                        if cgp_cnt < 6 { cgp_cnt += 1; } else { stk_args.push(av); }
+                    }
+                }
+                mut stk_bytes: u64 = 0;
+                if stk_args.len() > 0 {
+                    mut extra := stk_args.len() * 8;
+                    if win { extra += 32; }
+                    stk_bytes = types::align_up(extra, 16);
+                    push_s(&mut out, "subq $"); push_u64(&mut out, stk_bytes); push_s(&mut out, ", %rsp\n");
+                    base_off := if win { 32 } else { 0 };
+                    for si in stk_args.len() {
+                        push_load_val(&mut out, val_off[stk_args[si]], "%rax");
+                        push_s(&mut out, "movq %rax, ");
+                        push_u64(&mut out, base_off + si * 8);
+                        push_s(&mut out, "(%rsp)\n");
+                    }
+                }
                 mut cgp: u64 = 0;
                 mut cfp: u64 = 0;
                 for ai in inst.args.len() {
@@ -789,6 +1276,9 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                 } else {
                     push_load_val(&mut out, val_off[inst.a], "%r11");
                     push_s(&mut out, "call *%r11\n");
+                }
+                if stk_bytes > 0 {
+                    push_s(&mut out, "addq $"); push_u64(&mut out, stk_bytes); push_s(&mut out, ", %rsp\n");
                 }
                 if ty != tt.t_void {
                     if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_FLOAT) {
@@ -844,24 +1334,59 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
             if op == mir::OP_OVERFLOW_CHECK {
                 trap_seq += 1;
                 signed := tt.items[ty].signed;
+                bits := if (ty < tt.items.len()) && (tt.items[ty].bits > 0) { tt.items[ty].bits } else { 64 };
                 subop := inst.c;
                 push_load_val(&mut out, val_off[inst.a], "%rax");
                 push_load_val(&mut out, val_off[inst.b], "%rcx");
-                if subop == mir::OP_ADD {
-                    push_s(&mut out, "addq %rcx, %rax\n");
-                    if signed { push_s(&mut out, "jo "); } else { push_s(&mut out, "jb "); }
-                } else if subop == mir::OP_SUB {
-                    push_s(&mut out, "subq %rcx, %rax\n");
-                    if signed { push_s(&mut out, "jo "); } else { push_s(&mut out, "jb "); }
-                } else {
+                if bits < 64 {
+                    // Widen both operands to 64 bits, compute in 64 bits (cannot overflow 64 bits for <=32-bit operands!),
+                    // then check result fits in exact `bits`-wide signed or unsigned range.
                     if signed {
-                        push_s(&mut out, "imulq %rcx, %rax\njo ");
+                        if bits == 8 { push_s(&mut out, "movsbq %al, %rax\nmovsbq %cl, %rcx\n"); }
+                        else if bits == 16 { push_s(&mut out, "movswq %ax, %rax\nmovswq %cx, %rcx\n"); }
+                        else { push_s(&mut out, "movslq %eax, %rax\nmovslq %ecx, %rcx\n"); }
                     } else {
-                        push_s(&mut out, "mulq %rcx\njo ");
+                        if bits == 8 { push_s(&mut out, "movzbl %al, %eax\nmovzbl %cl, %ecx\n"); }
+                        else if bits == 16 { push_s(&mut out, "movzwl %ax, %eax\nmovzwl %cx, %ecx\n"); }
+                        else { push_s(&mut out, "movl %eax, %eax\nmovl %ecx, %ecx\n"); }
                     }
+                    if subop == mir::OP_ADD { push_s(&mut out, "addq %rcx, %rax\n"); }
+                    else if subop == mir::OP_SUB { push_s(&mut out, "subq %rcx, %rax\n"); }
+                    else { push_s(&mut out, "imulq %rcx, %rax\n"); }
+                    if signed {
+                        // Result fits in signed N-bit iff sign-extending low N bits equals %rax!
+                        push_s(&mut out, "movq %rax, %rdx\n");
+                        if bits == 8 { push_s(&mut out, "movsbq %dl, %rdx\n"); }
+                        else if bits == 16 { push_s(&mut out, "movswq %dx, %rdx\n"); }
+                        else { push_s(&mut out, "movslq %edx, %rdx\n"); }
+                        push_s(&mut out, "cmpq %rdx, %rax\njne ");
+                        push_trap_lbl(&mut out, fid, trap_seq);
+                        out.push(10);
+                    } else {
+                        // Result fits in unsigned N-bit iff (rax >> bits) == 0 (catches both wrap-high and underflow-neg!)
+                        push_s(&mut out, "movq %rax, %rdx\nshrq $");
+                        push_u64(&mut out, bits);
+                        push_s(&mut out, ", %rdx\ntestq %rdx, %rdx\njne ");
+                        push_trap_lbl(&mut out, fid, trap_seq);
+                        out.push(10);
+                    }
+                } else {
+                    if subop == mir::OP_ADD {
+                        push_s(&mut out, "addq %rcx, %rax\n");
+                        if signed { push_s(&mut out, "jo "); } else { push_s(&mut out, "jb "); }
+                    } else if subop == mir::OP_SUB {
+                        push_s(&mut out, "subq %rcx, %rax\n");
+                        if signed { push_s(&mut out, "jo "); } else { push_s(&mut out, "jb "); }
+                    } else {
+                        if signed {
+                            push_s(&mut out, "imulq %rcx, %rax\njo ");
+                        } else {
+                            push_s(&mut out, "mulq %rcx\njo ");
+                        }
+                    }
+                    push_trap_lbl(&mut out, fid, trap_seq);
+                    out.push(10);
                 }
-                push_trap_lbl(&mut out, fid, trap_seq);
-                out.push(10);
                 push_store_val(&mut out, "%rax", dst);
                 push_trap_lbl(&mut cold_traps, fid, trap_seq);
                 push_s(&mut cold_traps, ":\n");
@@ -947,21 +1472,66 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
 
 pub fn emit_asm(m: &mir::MirModule) -> u8[] {
     mut out := u8[];
-    // Emit data globals if any
+    // Emit data globals if any (supporting raw bytes, symbol relocations, weak/hidden/section)
     if m.globals.len() > 0 {
         for gi in m.globals.len() {
             g := &m.globals[gi];
             if g.is_extern { continue; }
-            if g.is_const { push_s(&mut out, ".rodata\n"); } else { push_s(&mut out, ".data\n"); }
+            if g.section.len() > 0 {
+                push_s(&mut out, ".section "); push_s(&mut out, g.section); out.push(10);
+            } else if g.is_const && (g.relocs.len() == 0) && (g.init_sym.len() == 0) {
+                push_s(&mut out, ".section .rodata\n");
+            } else {
+                push_s(&mut out, ".data\n");
+            }
             if !g.is_private {
-                push_s(&mut out, ".globl ");
+                if g.is_weak { push_s(&mut out, ".weak "); } else { push_s(&mut out, ".globl "); }
                 push_sym(&mut out, m.target, g.name);
                 out.push(10);
+                if g.is_hidden && (m.target <= 2) {
+                    push_s(&mut out, ".hidden "); push_sym(&mut out, m.target, g.name); out.push(10);
+                }
             }
             push_s(&mut out, ".p2align 3\n");
             push_sym(&mut out, m.target, g.name);
             push_s(&mut out, ":\n");
-            if g.init_bytes.len() > 0 {
+            if g.relocs.len() > 0 {
+                mut total := g.init_bytes.len();
+                for ri in g.relocs.len() {
+                    if g.relocs[ri].offset + 8 > total { total = g.relocs[ri].offset + 8; }
+                }
+                mut order := u64[];
+                for ri in g.relocs.len() { order.push(ri); }
+                for i in order.len() {
+                    mut j := i;
+                    while (j > 0) && (g.relocs[order[j]].offset < g.relocs[order[j - 1]].offset) {
+                        tmp := order[j]; order[j] = order[j - 1]; order[j - 1] = tmp; j -= 1;
+                    }
+                }
+                mut cur: u64 = 0;
+                for oi in order.len() {
+                    r := &g.relocs[order[oi]];
+                    while cur < r.offset {
+                        b := if cur < g.init_bytes.len() { g.init_bytes[cur].u64() } else { 0 };
+                        push_s(&mut out, ".byte "); push_u64(&mut out, b); out.push(10);
+                        cur += 1;
+                    }
+                    push_s(&mut out, ".quad ");
+                    push_sym(&mut out, m.target, r.sym);
+                    if r.addend != 0 { push_s(&mut out, "+"); push_u64(&mut out, r.addend); }
+                    out.push(10);
+                    cur = r.offset + 8;
+                }
+                while cur < total {
+                    b := if cur < g.init_bytes.len() { g.init_bytes[cur].u64() } else { 0 };
+                    push_s(&mut out, ".byte "); push_u64(&mut out, b); out.push(10);
+                    cur += 1;
+                }
+            } else if g.init_sym.len() > 0 {
+                push_s(&mut out, ".quad ");
+                push_sym(&mut out, m.target, g.init_sym);
+                out.push(10);
+            } else if g.init_bytes.len() > 0 {
                 for bi in g.init_bytes.len() {
                     push_s(&mut out, ".byte ");
                     push_u64(&mut out, g.init_bytes[bi].u64());
@@ -980,6 +1550,10 @@ pub fn emit_asm(m: &mir::MirModule) -> u8[] {
     for fi in m.funcs.len() {
         emit_x64_func(&mut out, &m, fi, &m.funcs[fi]);
     }
+    for ai in m.module_asm.len() {
+        push_s(&mut out, m.module_asm[ai]);
+        out.push(10);
+    }
     // For AArch64 / RISC-V 64 targets, lower via `machine::lower` cleanly!
     if (m.target == mir::TARGET_LINUX_A64) || (m.target == mir::TARGET_MACOS_A64) || (m.target == mir::TARGET_WIN_A64) {
         mut plat: u64 = 0;
@@ -990,6 +1564,9 @@ pub fn emit_asm(m: &mir::MirModule) -> u8[] {
     }
     if m.target == mir::TARGET_LINUX_RV64 {
         return machine::lower(out, 2, 0);
+    }
+    if machine::has_atomics(out) {
+        return machine::atomics_x86(out);
     }
     return out;
 }
