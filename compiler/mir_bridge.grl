@@ -708,3 +708,101 @@ pub fn emit_cmp_branch(b: &mut MirBridge, cc: u64, ty: u64, lhs_slot: u64, rhs_s
     b.stack[top].cur_bb = fall;
     b.stack[top].terminated = false;
 }
+
+pub fn emit_checked_int_cast(b: &mut MirBridge, dst_slot: u64, src_slot: u64, from_code: u64, to_code: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    fb := from_code & 255;
+    fs := ((from_code / 256) & 1) != 0;
+    tb := to_code & 255;
+    ts := ((to_code / 256) & 1) != 0;
+    wrap := ((to_code / 512) & 1) != 0;
+    from_ty := mir::ty_int(&mut b.mod_mir.types, fb, fs);
+    to_ty := mir::ty_int(&mut b.mod_mir.types, tb, ts);
+    v := load_slot(&mut b, src_slot, from_ty, loc_id);
+    if wrap {
+        cv := coerce_val(&mut b, v, to_ty, loc_id);
+        store_slot_val(&mut b, dst_slot, cv, to_ty, loc_id);
+        return;
+    }
+    // Checked conversion: extend source to 64-bit word (signed if fs, unsigned if !fs) and range-check.
+    t_u64 := b.mod_mir.types.t_u64;
+    t_i64 := b.mod_mir.types.t_i64;
+    t_bool := b.mod_mir.types.t_bool;
+    w_ty := if fs { t_i64 } else { t_u64 };
+    v64 := coerce_val(&mut b, v, w_ty, loc_id);
+    v64u := coerce_val(&mut b, v64, t_u64, loc_id);
+    top := b.stack.len() - 1;
+    fid := b.stack[top].fid;
+    bb := open_bb(&mut b);
+    mut ok_cond: u64 = 0;
+    if fs && ts {
+        // Signed -> narrower signed: fits iff trunc-then-sext equals original!
+        tr := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_TRUNC, to_ty, v64, 0, 0, 0, 0, loc_id);
+        sx := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_SEXT, t_i64, tr, 0, 0, 0, 0, loc_id);
+        ok_cond = mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ICMP, t_bool, sx, v64, 0, mir::CC_EQ, 0, loc_id);
+    } else {
+        mut limit: u64 = 9223372036854775808;
+        if !ts && (tb < 64) {
+            limit = 1 << tb;
+        } else if ts {
+            limit = 1 << (tb - 1);
+        }
+        clim := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_u64, limit, loc_id);
+        ok_cond = mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ICMP, t_bool, v64u, clim, 0, mir::CC_LT, 0, loc_id);
+    }
+    ok_bb := mir::add_block(&mut b.mod_mir.funcs[fid], "cast_ok");
+    fail_bb := mir::add_block(&mut b.mod_mir.funcs[fid], "cast_fail");
+    mir::term_condbr(&mut b.mod_mir.funcs[fid], bb, ok_cond, ok_bb, fail_bb, mir::PROB_LIKELY_TRUE, loc_id);
+    // Cold fail block calls rt_int_cast(v64u, from_code, to_code) to print exact error and abort!
+    cfrom := mir::emit_const_int(&mut b.mod_mir.funcs[fid], fail_bb, t_u64, from_code, loc_id);
+    cto := mir::emit_const_int(&mut b.mod_mir.funcs[fid], fail_bb, t_u64, to_code, loc_id);
+    mut fargs := u64[v64u, cfrom, cto];
+    _ := mir::emit_call(&mut b.mod_mir.funcs[fid], fail_bb, t_u64, "rt_int_cast", &fargs, mir::FLAG_COLD | mir::FLAG_NORETURN, loc_id);
+    mir::term_unreachable(&mut b.mod_mir.funcs[fid], fail_bb, loc_id);
+    b.stack[top].cur_bb = ok_bb;
+    b.stack[top].terminated = false;
+    cv := coerce_val(&mut b, v64, to_ty, loc_id);
+    store_slot_val(&mut b, dst_slot, cv, to_ty, loc_id);
+}
+
+pub fn emit_checked_nonneg_i64(b: &mut MirBridge, slot: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    t_i64 := b.mod_mir.types.t_i64;
+    t_bool := b.mod_mir.types.t_bool;
+    v := load_slot(&mut b, slot, t_i64, loc_id);
+    top := b.stack.len() - 1;
+    fid := b.stack[top].fid;
+    bb := open_bb(&mut b);
+    cz := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_i64, 0, loc_id);
+    ok_cond := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ICMP, t_bool, v, cz, 0, mir::CC_GE, 0, loc_id);
+    ok_bb := mir::add_block(&mut b.mod_mir.funcs[fid], "nn_ok");
+    fail_bb := mir::add_block(&mut b.mod_mir.funcs[fid], "nn_fail");
+    mir::term_condbr(&mut b.mod_mir.funcs[fid], bb, ok_cond, ok_bb, fail_bb, mir::PROB_LIKELY_TRUE, loc_id);
+    _ := mir::emit_trap(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, fail_bb, mir::TRAP_OVERFLOW, 0, loc_id);
+    mir::term_unreachable(&mut b.mod_mir.funcs[fid], fail_bb, loc_id);
+    b.stack[top].cur_bb = ok_bb;
+    b.stack[top].terminated = false;
+}
+
+pub fn emit_checked_shift(b: &mut MirBridge, dst_slot: u64, op: u64, ty: u64, lhs_slot: u64, rhs_slot: u64, bits: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    t_u64 := b.mod_mir.types.t_u64;
+    t_bool := b.mod_mir.types.t_bool;
+    lv := load_slot(&mut b, lhs_slot, ty, loc_id);
+    rv_u64 := load_slot(&mut b, rhs_slot, t_u64, loc_id);
+    top := b.stack.len() - 1;
+    fid := b.stack[top].fid;
+    bb := open_bb(&mut b);
+    cb := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_u64, bits, loc_id);
+    ok_cond := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ICMP, t_bool, rv_u64, cb, 0, mir::CC_LT, 0, loc_id);
+    ok_bb := mir::add_block(&mut b.mod_mir.funcs[fid], "sh_ok");
+    fail_bb := mir::add_block(&mut b.mod_mir.funcs[fid], "sh_fail");
+    mir::term_condbr(&mut b.mod_mir.funcs[fid], bb, ok_cond, ok_bb, fail_bb, mir::PROB_LIKELY_TRUE, loc_id);
+    _ := mir::emit_trap(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, fail_bb, mir::TRAP_OVERFLOW, 0, loc_id);
+    mir::term_unreachable(&mut b.mod_mir.funcs[fid], fail_bb, loc_id);
+    b.stack[top].cur_bb = ok_bb;
+    b.stack[top].terminated = false;
+    rv := coerce_val(&mut b, rv_u64, ty, loc_id);
+    res := mir::emit(&mut b.mod_mir.funcs[fid], ok_bb, op, ty, lv, rv, 0, 0, 0, loc_id);
+    store_slot_val(&mut b, dst_slot, res, ty, loc_id);
+}
