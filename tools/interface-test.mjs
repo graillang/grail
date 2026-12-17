@@ -1453,12 +1453,11 @@ report(
   `${naming.symbols} content-addressed symbols, identical across runs`,
 );
 
-// ---- (h) checked effects travel, and only when they were claimed -----------------
-// An `effects` row is the definition module's own proof of an `@no_alloc`/`@no_panic` claim: an
-// importer trusts it instead of re-deriving it. Three claims, on real compiles:
+// ---- (h) declared effects and inferred facts travel separately -----------------
+// Three checks on real compiles:
 //   1. a claimed function publishes `effects 1 0 0`, and building the importer against the
 //      interface accepts the claim;
-//   2. a function that claims nothing publishes no row, so no importer can trust it;
+//   2. an unclaimed function publishes zero claim bits and still publishes facts;
 //   3. a row edited out is refused by the manifest rather than silently honoured as "proved".
 function proveEffectsTravel() {
   const directory = join(work, 'effects');
@@ -1481,11 +1480,10 @@ function proveEffectsTravel() {
   mkdirSync(plainIfaces, { recursive: true });
   const plainEmit = compile([plain, runtime, platform], join(directory, 'plain_emit'), ['--emit-interface', plainIfaces, '--no-entry']);
   assert.equal(plainEmit.status, 0, `effects: the unclaimed module does not compile\n${plainEmit.output}`);
-  assert.ok(
-    !/^\s*effects [^0]|^\s*effects 0 [^0]/m.test(dump(join(plainIfaces, 'fx_eff_plain.iface'))),
-    'effects: an unclaimed function published an `effects` row',
-  );
-  assert.match(dump(join(plainIfaces, 'fx_eff_plain.iface')), /^\s*facts /m, 'effects: an unclaimed function has no summary');
+  const unclaimed = dump(join(plainIfaces, 'fx_eff_plain.iface'));
+  assert.equal(unclaimed.match(/^\s*effects 0 0 0 0$/gm)?.length, 2, 'effects: both unclaimed functions publish zero bits');
+  assert.match(unclaimed, /^\s*facts grow 1 /m, 'effects: inferred allocation travels without a claim');
+  assert.match(unclaimed, /^\s*facts size 0 /m, 'effects: absence of allocation travels without a claim');
   // (c) A claimed effect is a byte in the record stream, so a false claim is one changed byte -
   // re-sealed and re-pinned, `--verify` is what has to refuse it, and it names the declaration.
   const original = readFileSync(claimedPath);

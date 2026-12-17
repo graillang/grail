@@ -814,6 +814,11 @@ graph (including runtime routines) and published in `.iface` files:
 | `@pure` | Referentially transparent and side-effect-free: transitively forbids `&mut` / `FnMut` parameters, `unsafe` blocks/functions, static/global mutation, atomics, locks, blocking/suspension, console I/O, host/non-deterministic calls, and unbounded indirect calls. |
 | `@bounded(N)` | Statement attribute before a loop (`@bounded(64) while ...`); proves at most `N` iterations from the counter. |
 
+A proof may rely on **inferred facts** about unannotated callees in another module. Those
+facts can change when a private helper or a destructor changes. To **promise** the property
+to callers, annotate the exported function itself. A generic promise is checked on each
+emitted instance. See [declarations versus facts](design/effects.md#interface-files).
+
 ### Effect Polymorphism on Callables
 
 - An effect attribute on a function automatically bounds its unbounded callable parameters for both

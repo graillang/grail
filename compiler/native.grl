@@ -44211,78 +44211,60 @@ fn fx_step_link(c: &C, idx: u64) -> bool {
     sym := &c.fx_syms[idx];
     return (sym.len() >= 18) && (sym[0] == 46) && ((sym[1] == 83) || (sym[1] == 81));
 }
-fn fx_chain(c: &mut C, first: u64, spending: u64) -> u8[] {
+fn fx_chain(c: &C, via: &u64[], first: u64, spending: u64) -> u8[] {
     mut out := u8[];
     mut k := first + 1;
     mut n := 0;
     mut last := u8[];
-    mut hops := 0;
-    while (k != 0) && (n < spending) && (hops < 64) {
-        hops = hops + 1;
+    for hop in 64 {
+        if (k == 0) || (spending <= n) { break; }
         idx := k - 1;
-        if fx_step_link(&c, idx) {
-            // A drop helper's step is the helper's own body: the chain names the helper once.
-            k = c.fx_alloc_thru[idx];
-            continue;
-        }
-        mut link := c.fx_syms[idx].copy();
-        if c.fx_fn_name[idx].len() != 0 {
-            link = c.fx_fn_name[idx].copy();
-        }
-        if same(link, last) {
-            k = c.fx_alloc_thru[idx];
-            continue;
-        }
-        last = link.copy();
-        if n != 0 {
-            push_bytes(&mut out, " -> ");
-        }
-        // The source name where a body was recorded, else the symbol (a declaration only).
-        if c.fx_fn_name[idx].len() != 0 {
-            push_bytes(&mut out, c.fx_fn_name[idx]);
-        } else {
-            push_bytes(&mut out, c.fx_syms[idx]);
-        }
-        n = n + 1;
-        k = c.fx_alloc_thru[idx];
+        k = via[idx];
+        // A drop helper's step is part of its own body. Name the helper only once.
+        if fx_step_link(&c, idx) { continue; }
+        link := if c.fx_fn_name[idx].len() != 0 { c.fx_fn_name[idx].copy() } else { c.fx_syms[idx].copy() };
+        if same(link, last) { continue; }
+        if n != 0 { push_bytes(&mut out, " -> "); }
+        push_bytes(&mut out, link);
+        last = link;
+        n += 1;
     }
     return out;
 }
-fn fx_chain_block(c: &mut C, first: u64, spending: u64) -> u8[] {
-    mut out := u8[];
-    mut k := first + 1;
-    mut n := 0;
-    mut last := u8[];
-    mut hops := 0;
-    while (k != 0) && (n < spending) && (hops < 64) {
-        hops = hops + 1;
-        idx := k - 1;
-        if fx_step_link(&c, idx) {
-            // A drop helper's step is the helper's own body: the chain names the helper once.
-            k = c.fx_block_thru[idx];
-            continue;
+// Follow the solved witness, not every call in the client's body. An inferred
+// dependency can invalidate the client, but only another broken promise can
+// move the diagnostic to a producer. Summary-only records have no source here.
+fn fx_claim_site(c: &C, root: u64, via: &u64[], promised: &u64[], fails: &u64[], effect: &[u8]) -> (u64, u8[]) {
+    mut producer := root;
+    mut at := root;
+    for hop in 64 {
+        if via[at] == 0 { break; }
+        at = via[at] - 1;
+        if (c.fx_body[at] != 0) && (promised[at] != 0) && (fails[at] != 0) {
+            producer = at;
         }
-        mut link := c.fx_syms[idx].copy();
-        if c.fx_fn_name[idx].len() != 0 {
-            link = c.fx_fn_name[idx].copy();
-        }
-        if same(link, last) {
-            k = c.fx_block_thru[idx];
-            continue;
-        }
-        last = link.copy();
-        if n != 0 {
-            push_bytes(&mut out, " -> ");
-        }
-        if c.fx_fn_name[idx].len() != 0 {
-            push_bytes(&mut out, c.fx_fn_name[idx]);
-        } else {
-            push_bytes(&mut out, c.fx_syms[idx]);
-        }
-        n = n + 1;
-        k = c.fx_block_thru[idx];
     }
-    return out;
+    mut note := u8[];
+    if producer != root {
+        push_bytes(&mut note, "also required by `");
+        push_bytes(&mut note, effect);
+        push_bytes(&mut note, "` in ");
+        push_bytes(&mut note, site_path(&c, c.fx_fn_file[root]));
+        push_bytes(&mut note, ": ");
+        push_bytes(&mut note, fx_chain(&c, via, root, 8));
+    } else if via[root] != 0 {
+        target := via[root] - 1;
+        if (promised[target] == 0) && (c.fx_fn_name[target].len() != 0)
+            && !starts_with(c.fx_syms[target], "rt_") && !starts_with(c.fx_syms[target], "_rt_")
+            && ((c.fx_row[target] != 0) || (c.fx_fn_body_pos[target] != 0)) {
+            push_bytes(&mut note, "the effect of `");
+            push_bytes(&mut note, c.fx_fn_name[target]);
+            push_bytes(&mut note, "` is inferred; it does not declare `");
+            push_bytes(&mut note, effect);
+            push_bytes(&mut note, "`");
+        }
+    }
+    return (producer, note);
 }
 fn fx_chain_host(c: &mut C, first: u64, spending: u64) -> u8[] {
     mut out := u8[];
@@ -44324,43 +44306,6 @@ fn fx_chain_host(c: &mut C, first: u64, spending: u64) -> u8[] {
     }
     return out;
 }
-fn fx_chain_panic(c: &mut C, first: u64, spending: u64) -> u8[] {
-    mut out := u8[];
-    mut k := first + 1;
-    mut n := 0;
-    mut last := u8[];
-    mut hops := 0;
-    while (k != 0) && (n < spending) && (hops < 64) {
-        hops = hops + 1;
-        idx := k - 1;
-        if fx_step_link(&c, idx) {
-            // A drop helper's step is the helper's own body: the chain names the helper once.
-            k = c.fx_panic_thru[idx];
-            continue;
-        }
-        mut link := c.fx_syms[idx].copy();
-        if c.fx_fn_name[idx].len() != 0 {
-            link = c.fx_fn_name[idx].copy();
-        }
-        if same(link, last) {
-            k = c.fx_panic_thru[idx];
-            continue;
-        }
-        last = link.copy();
-        if n != 0 {
-            push_bytes(&mut out, " -> ");
-        }
-        // The source name where a body was recorded, else the symbol (a declaration only).
-        if c.fx_fn_name[idx].len() != 0 {
-            push_bytes(&mut out, c.fx_fn_name[idx]);
-        } else {
-            push_bytes(&mut out, c.fx_syms[idx]);
-        }
-        n = n + 1;
-        k = c.fx_panic_thru[idx];
-    }
-    return out;
-}
 // One diagnostic, at the position of the offending site (which may be in another file than the one
 // the compile stopped in).
 fn fx_fail(c: &mut C, file: u64, pos: u64, msg: u8[]) {
@@ -44370,10 +44315,9 @@ fn fx_fail(c: &mut C, file: u64, pos: u64, msg: u8[]) {
     fail(&mut c, msg);
     return;
 }
-// A refused claim of body record `k`. The claims are settled after every body is emitted, so the
-// error is blamed on the body `k` came from: the run after it (next_error) skips that body, not
-// whichever one happened to be emitted last, whose absence would only echo this error under a
-// symbol name.
+// Retry without the original failing root. The displayed site may instead be a
+// generic producer: skipping that instance would leave the client calling an
+// unresolved symbol and manufacture a second error.
 fn fx_fail_in(c: &mut C, k: u64, file: u64, pos: u64, msg: u8[]) {
     c.body_file = c.fx_fn_body_file[k];
     c.body_pos = c.fx_fn_body_pos[k];
@@ -44696,17 +44640,17 @@ fn fx_cleanup_report(c: &mut C) {
             what = copy_bytes("cannot be followed by this check");
         } else if ((kind & DROP_NO_ALLOC) != 0) && (c.fx_alloc[to - 1] != 0) {
             what = copy_bytes("may allocate: ");
-            push_bytes(&mut what, fx_chain(&mut c, to - 1, 8));
+            push_bytes(&mut what, fx_chain(&c, &c.fx_alloc_thru, to - 1, 8));
         } else if invoking && ((kind & DROP_NO_PANIC) != 0) && (c.fx_entry_panic[to - 1] != 0) {
             // The callable promises to accept its whole domain. Unlike a direct call, a
             // conversion has no arguments that could prove the checked entry unnecessary.
             what = copy_bytes("may fail a parameter refinement at entry");
         } else if ((kind & DROP_NO_PANIC) != 0) && (c.fx_panic[to - 1] != 0) {
             what = copy_bytes("may fail: ");
-            push_bytes(&mut what, fx_chain_panic(&mut c, to - 1, 8));
+            push_bytes(&mut what, fx_chain(&c, &c.fx_panic_thru, to - 1, 8));
         } else if ((kind & DROP_NO_BLOCK) != 0) && (c.fx_block[to - 1] != 0) {
             what = copy_bytes("may block: ");
-            push_bytes(&mut what, fx_chain_block(&mut c, to - 1, 8));
+            push_bytes(&mut what, fx_chain(&c, &c.fx_block_thru, to - 1, 8));
         } else if ((kind & DROP_DET) != 0) && (c.fx_det[to - 1] != 0) {
             what = copy_bytes("may observe or change state outside its inputs");
         } else if ((kind & DROP_NO_SUSPEND) != 0) && (c.fx_suspend[to - 1] != 0) {
@@ -44887,19 +44831,21 @@ fn fx_report(c: &mut C) {
     if c.fx_any == 0 {
         return;
     }
-    for k in c.fx_syms.len() {
-        if (c.fx_body[k] != 0) && (c.fx_attr_det[k] != 0) && (c.fx_det[k] != 0) {
-            fx_det_report(&mut c, k);
+    for root in c.fx_syms.len() {
+        if (c.fx_body[root] != 0) && (c.fx_attr_det[root] != 0) && (c.fx_det[root] != 0) {
+            fx_det_report(&mut c, root);
         }
-        if k >= c.fx_attr_alloc.len() {
+        if root >= c.fx_attr_alloc.len() {
             continue;
         }
-        if (c.fx_body[k] == 0) || (c.fx_attr_alloc[k] == 0) {
+        if (c.fx_body[root] == 0) || (c.fx_attr_alloc[root] == 0) {
             continue;
         }
-        if c.fx_alloc[k] == 0 {
+        if c.fx_alloc[root] == 0 {
             continue;
         }
+        (k, note) := fx_claim_site(&c, root, &c.fx_alloc_thru, &c.fx_attr_alloc, &c.fx_alloc, "@no_alloc");
+        if note.len() != 0 { diag_help(&mut c, note); }
         name := c.fx_fn_name[k].copy();
         mut msg := copy_bytes("`@no_alloc` function `");
         push_bytes(&mut msg, name);
@@ -44908,7 +44854,7 @@ fn fx_report(c: &mut C) {
         mut at_pos := c.fx_fn_pos[k];
         if thru != 0 {
             push_bytes(&mut msg, "` performs a heap allocation: it calls ");
-            chain := fx_chain(&mut c, k, 8);
+            chain := fx_chain(&c, &c.fx_alloc_thru, k, 8);
             push_bytes(&mut msg, chain);
             push_bytes(&mut msg, fx_chain_tail(&mut c, k, 0));
             edge := fx_edge_of(&c, k, thru);
@@ -44949,18 +44895,20 @@ fn fx_report(c: &mut C) {
                 at_pos = fx_unknown_pos_of(&mut c, k);
             }
         }
-        fx_fail_in(&mut c, k, at_file, at_pos, msg);
+        fx_fail_in(&mut c, root, at_file, at_pos, msg);
     }
-    for k in c.fx_syms.len() {
-        if k >= c.fx_attr_panic.len() {
+    for root in c.fx_syms.len() {
+        if root >= c.fx_attr_panic.len() {
             continue;
         }
-        if (c.fx_body[k] == 0) || (c.fx_attr_panic[k] == 0) {
+        if (c.fx_body[root] == 0) || (c.fx_attr_panic[root] == 0) {
             continue;
         }
-        if c.fx_panic[k] == 0 {
+        if c.fx_panic[root] == 0 {
             continue;
         }
+        (k, note) := fx_claim_site(&c, root, &c.fx_panic_thru, &c.fx_attr_panic, &c.fx_panic, "@no_panic");
+        if note.len() != 0 { diag_help(&mut c, note); }
         name := c.fx_fn_name[k].copy();
         mut msg := copy_bytes("`@no_panic` function `");
         push_bytes(&mut msg, name);
@@ -44969,7 +44917,7 @@ fn fx_report(c: &mut C) {
         mut at_pos := c.fx_fn_pos[k];
         if thru != 0 {
             push_bytes(&mut msg, "` can fail: it calls ");
-            chain := fx_chain_panic(&mut c, k, 8);
+            chain := fx_chain(&c, &c.fx_panic_thru, k, 8);
             push_bytes(&mut msg, chain);
             push_bytes(&mut msg, fx_chain_tail(&mut c, k, 1));
             at_file = fx_edge_file_of(&mut c, k, thru);
@@ -45018,12 +44966,14 @@ fn fx_report(c: &mut C) {
                 at_pos = fx_unknown_pos_of(&mut c, k);
             }
         }
-        fx_fail_in(&mut c, k, at_file, at_pos, msg);
+        fx_fail_in(&mut c, root, at_file, at_pos, msg);
     }
-    for k in c.fx_syms.len() {
-        if (k >= c.fx_attr_block.len()) || (c.fx_body[k] == 0) || (c.fx_attr_block[k] == 0) || (c.fx_block[k] == 0) {
+    for root in c.fx_syms.len() {
+        if (root >= c.fx_attr_block.len()) || (c.fx_body[root] == 0) || (c.fx_attr_block[root] == 0) || (c.fx_block[root] == 0) {
             continue;
         }
+        (k, note) := fx_claim_site(&c, root, &c.fx_block_thru, &c.fx_attr_block, &c.fx_block, "@no_block");
+        if note.len() != 0 { diag_help(&mut c, note); }
         name := c.fx_fn_name[k].copy();
         mut msg := copy_bytes("`@no_block` function `");
         push_bytes(&mut msg, name);
@@ -45032,7 +44982,7 @@ fn fx_report(c: &mut C) {
         mut at_pos := c.fx_fn_pos[k];
         if thru != 0 {
             push_bytes(&mut msg, "` can block: it calls ");
-            chain := fx_chain_block(&mut c, k, 8);
+            chain := fx_chain(&c, &c.fx_block_thru, k, 8);
             push_bytes(&mut msg, chain);
             push_bytes(&mut msg, fx_chain_tail(&mut c, k, 2));
             push_bytes(&mut msg, "\n = the call chain above reaches a wait, a sleep, I/O or a C call not declared `nonblocking` or claimed `@no_block`");
@@ -45059,7 +45009,7 @@ fn fx_report(c: &mut C) {
                 at_pos = fx_unknown_pos_of(&mut c, k);
             }
         }
-        fx_fail_in(&mut c, k, at_file, at_pos, msg);
+        fx_fail_in(&mut c, root, at_file, at_pos, msg);
     }
     for k in c.fx_syms.len() {
         if (k >= c.fx_host_denied.len()) || (c.fx_body[k] == 0) || (c.fx_host_denied[k] == 0) {

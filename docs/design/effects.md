@@ -198,12 +198,12 @@ claimed ones - and solves the fixpoint over them; the solved facts of each funct
 
 The summary travels three ways:
 
-- **Interfaces.** A `facts` record (format 7) lists the summary of every function the interface lists,
+- **Interfaces.** A `facts` record lists the summary of every function the interface lists,
   claimed or not, in symbol order, inside the surface - so a changed fact is a changed surface and
   every run that read it runs again. The record is added once the bodies are solved: the interface is
-  written in pass 1, before any body, and rewritten with the record (`iface_emit_facts`). A run that
-  emits no code (a check) writes none, and a function with no summary is unknown to its callers -
-  assumed to allocate and to fail, so a missing summary refuses a claim and never accepts one.
+  written in pass 1, before any body, and rewritten with the record (`iface_emit_facts`). A module check
+  that emits interfaces also computes summaries. Without a body, summary or applicable
+  declaration claim, a callee is unknown: assume it may allocate and fail.
   `--verify` compares declarations and leaves the record out: it is a function of the bodies, which
   the source digest pins.
 - **`runtime.facts`.** The runtime has no interface (every run knows its declarations), so the run that
@@ -313,19 +313,27 @@ Declarations of one symbol must claim alike (`ffi_prototype`).
 
 ## Interface files
 
-Interface files carry `effects <no_alloc> <no_panic> <strict> <no_block>` rows after a function, written from the
-declaration's claim - and now also from a generic template's claim, which is what an importer's
-instantiation inherits. An `--interface` build keeps the rows on the imported declarations, and
-`fx_solve` seeds the attributes from exactly those declarations: a callee whose body is not in this
-build is trusted through its recorded claim, which is the definition module's own proof. An absent row
-leaves the attribute clear, so the callee is unknown and a claiming caller is refused.
+An `effects` row records declarations, not an inference result. For instance a plain
+`pub fn size() -> u64 { 1 }` and a function that grows a vector can both have
+`effects 0 0 0 0` in `grail iface dump`. Their `facts` rows differ: the first allocation
+bit is clear for `size` and set for the grower. A caller claiming `@no_alloc` can use
+`size` without demanding an annotation. If `size` or a destructor it runs starts to
+allocate, the caller's proof must be checked again. There is no promise to preserve.
 
-The rows are facts, not text the importer re-derives: `tools/interface-test.mjs` asserts that a
-claimed function publishes `effects 1 0 0`, that an unclaimed one publishes no row at all, that an
-importing module builds against the row, and that a row edited out of an interface is refused by the
-manifest rather than honoured. Stage 2 still requires every module's source on the command line
-(`--interface` changes what the checker sees, not what it is given), so a build that omits a module's
-source is stage 4's problem, not this one.
+Write the attribute on an exported definition to make it a compatibility obligation.
+A generic declaration carries it to each emitted instance. If both the client and the
+instantiated provider promise `@no_alloc`, `@no_panic` or `@no_block`, the compiler
+follows the failure witness to a broken promise, points at the producer and includes
+the client chain in the diagnostic. A cached instance can point into the named template
+in `provider.iface`; an explicit interface build can point into the source. A separate
+compilation that fails in the producer alone has no client chain to show. Summary-only
+records do not manufacture source locations.
+
+`tools/interface-test.mjs` checks zero and nonzero claim bits independently of facts and
+refuses a changed claim on verification. `tools/test-cli.mjs` edits a private destructor
+under a generic wrapper and checks the client before and after reverting the edit.
+`--interface` still requires sources; a saved interface with a mismatched source digest
+is stale even if the edit leaves all effects unchanged.
 
 ## `@bounded(n)`
 

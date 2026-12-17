@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Point to a broken allocation, panic or blocking promise in a generic
+  callee and show the dependent caller. Distinguish an inferred effect from a
+  declared guarantee.
+
 - Allow `pool::with_class` callbacks to return owned, transferable
   must-consume results. A droppable job handle still requires a droppable result.
 
