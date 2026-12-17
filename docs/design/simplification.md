@@ -33,7 +33,7 @@ pays for a regression in the other dimension.
 | Errors | `fs::read_text` propagates `read(path)?` and matches decoding to add path information. | `??` deliberately loses the failure, so it cannot replace that match. Use `expect(reason)` for an invariant and `.ignore()` for intentional disposal, not interchangeable unwrap methods. |
 | Resources | `lib/chan.grl` defers a counter decrement; `fs::File` requires consumption. | `Drop` destroys ordinary owned data; `linear` enforces resolution, `defer` schedules scope work, `errdefer` rolls back on error. Merging them would hide failure or run rollback on success. Traps do not unwind. |
 | Generics | `identity(17)` in `compiler/tests/generic_functions.grl` needs no explicit argument. | Keep explicit arguments when they select a type, e.g. `none<u8[]>()`. A `T: linear` forwarder can carry obligations that a plain `T` may discard. Neither inference nor erasing a bound is universally correct. |
-| Effects | An `@no_alloc` function taking `Fn(u64) -> u64` already constrains calling **and dropping** the callback. | Do not repeat matching bounds. `lib/sync.grl` bounds a `read` callback with `no_block`; the lock operation itself has a different contract. Keep independent bounds for these cases. |
+| Effects | An `@no_alloc` function taking `Fn(u64) -> u64` already constrains calling **and dropping** the callback. | Do not repeat matching bounds. `lib/sync.grl` requires `no_block` on a `read` callback, not on acquiring the lock. A voluntary yield keeps the lock held; require `no_suspend` separately to forbid the yield. |
 | Control flow | `lib/reload.grl` uses `header_word(snapshot, 0) ?? return bad`. | Use `??` for one fallback, including a single early exit; `let … else` for patterns or a recovery block; `match` for distinct branches. Don't add a family of lazy/eager fallback methods. |
 | Library | `Xxh3::new(seed)` constructs a streaming state. `sha256::digest(data)` hashes a complete input. | Remove exact constructor forwarders and the duplicate timestamp accessor. Keep one-shot operations: they eliminate a state-management protocol, not just a name. See the library audit for remaining live call sites. |
 | Keywords and operators | `??` is always fallback, `(T?)?` nests types, `(x?)?` propagates twice. | Keep postfix `?` for one layer in types and expressions. Remove the second meaning of `??` from the type parser rather than introducing `try`, another keyword or a new operator. |
@@ -44,5 +44,8 @@ Run `grail fmt` on a clean checkout and review the diff. It migrates recognizabl
 including parameters, returns and fields. Run `grail check` and group remaining complex or
 generated types at their source. Old `&mut T?` becomes `(&mut T)?`, `&a T?` becomes `(&a T)?`,
 `^T?` becomes `(^T)?`, and `T??` becomes `(T?)?`. Never globally replace `&x?`: in an
-expression that still propagates before borrowing. Migrate the three [library aliases](simplify-library.md)
-by receiver type, not with a global rename. Rebuild any generated interfaces from source.
+expression that still propagates before borrowing. Migrate [library aliases](simplify-library.md) by
+receiver type. With `use bytes;`, change `bytes::find_byte(s, from, b)` to
+`s.find_byte(from, b)`, `bytes::load_u64(s, at)` to `s.load_u64(at)`, and
+`bytes::copy_back(&mut v, d, n)` to `v.copy_back(d, n)`. Rebuild generated interfaces
+from source.

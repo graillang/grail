@@ -40,7 +40,7 @@ attributes to shorten in the reviewed headers.
   with a destructor. Keep that distinction rather than guessing a destructor from a name.
 - **Generics.** `compiler/tests/generic_functions.grl` exercises both `identity(17)` and
   `identity<u64>(18)`. Prefer inference when an argument fixes the type. Keep `none<u8[]>()`
-  where neither arguments nor context identify the payload. Keep `T: any` when a forwarding
+  where neither arguments nor context identify the payload. Keep `T: linear` when a forwarding
   helper must accept linear values: plain `T` allows dropping and is not interchangeable.
 - **Effects.** In `@no_alloc fn apply(f: Fn(u64) -> u64, n: u64) -> u64`, the unbounded
   callable already inherits `no_alloc` for invocation **and** cleanup. Repeating
@@ -70,5 +70,6 @@ generated-code cost appeared in either build. Single wall-clock pairs on a share
 
 `compiler/tests/lifetime_elision.grl` ran and printed `7` twice. Focused checks rejected an
 ambiguous result and a return from the wrong input (E0010), a leaked linear value (E6202), a
-linear argument to plain `T` (E6201) and an allocating callback to `apply` (E6150). The `T: any`
-forwarder with explicit consumption and both spellings of `apply` with an identity callback ran.
+linear argument to plain `T` (E6201) and an allocating callback to `apply` (E6150). The forwarder with
+explicit consumption (then `T: any`, now `T: linear`) and both spellings of `apply` with an
+identity callback ran.
