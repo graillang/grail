@@ -1455,10 +1455,10 @@ report(
 
 // ---- (h) declared effects and inferred facts travel separately -----------------
 // Three checks on real compiles:
-//   1. a claimed function publishes `effects 1 0 0`, and building the importer against the
+//   1. a claimed function publishes `effects 1 0 0 0`, and building the importer against the
 //      interface accepts the claim;
 //   2. an unclaimed function publishes zero claim bits and still publishes facts;
-//   3. a row edited out is refused by the manifest rather than silently honoured as "proved".
+//   3. verification refuses a changed bit even in a re-sealed, re-pinned interface.
 function proveEffectsTravel() {
   const directory = join(work, 'effects');
   mkdirSync(directory, { recursive: true });
@@ -1502,7 +1502,7 @@ function proveEffectsTravel() {
   assert.match(tampered.output, /effects 1 0 0/, 'effects: the refusal must show what the sources give');
   writeFileSync(claimedPath, original);
   writeFileSync(manifest, pinned);
-  return 'claims recorded when claimed, absent when not, refused once edited; summaries for every listed function';
+  return 'zero claim bits without a promise; changed bits refused; facts for every listed function';
 }
 
 // Inherent methods on a type no module declares (`impl u8[] { ... }`, `impl [u64] { ... }`,
@@ -1585,7 +1585,7 @@ const writtenInherent = proveWrittenInherent();
 report('inherent methods on a written type travel in an interface', writtenInherent);
 
 const effects = proveEffectsTravel();
-report('checked effects travel in an interface, and only when claimed', effects);
+report('interfaces distinguish declared effects from inferred facts', effects);
 
 const corpus = await finishCorpus(corpusWorkers);
 report('corpus agrees with source builds', `${corpus} programs (interface build, verify build and source build agree)` + (full ? ' - full corpus' : ''));
