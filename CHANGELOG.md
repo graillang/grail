@@ -1,5 +1,9 @@
 ## Unreleased
 
+## [0.9.0] (2026-12-17)
+
+Language-surface cleanup and ergonomic updates ahead of `1.0` (plus the typed SSA MIR, layout/niche, slab-allocator, and scheduler phases landed since `0.8.0` below).
+
 - **Closure-taking `task_scope` (`compiler/native.grl`, `docs/reference.md`):** `task_scope` now accepts `Fn`/`FnMut`/`FnOnce` closures with inferred parameter types in addition to plain functions, in both `task_scope(ctx, |sc, c| ... [, ms])` and context-free `task_scope(|sc| ... [, ms])` (implicit `()` context) forms. Also assigned fresh per-call input regions in `closure_literal` for elided hinted reference parameters, preventing scope-handle escape via captured writebacks.
 - **`T?` combinators accept `FnOnce` and non-dropping methods admit `T: any` (`lib/core.grl`):** Updated `unwrap_or_else`, `map`, `map_or`, `map_or_else`, `and_then`, `filter`, and `ok_or_else` from `FnMut` to `FnOnce` (removing redundant `mut call := f;` rebindings), and split `impl<T> T?` so non-dropping combinators (`is_some`, `is_none`, `unwrap_or_else`, `map`, `map_or`, `map_or_else`, `and_then`, `ok_or`, `ok_or_else`, `as_ref`, `as_mut`, `take`) live in `impl<T: any> T?` (preserving `U: any` and `E6201`/`E6202`), while `unwrap_or` and `filter` stay in `impl<T> T?`.
 - **Breaking — remove module-level inferred `NAME := expr;` constants (`compiler/native.grl`, docs/book):** Write `const NAME: T = expr;` (or `static NAME: T = expr;`) instead. `const NAME: T = f();` now supports deferred compile-time calls (`CT_PENDING` with declared `want_ty`) previously restricted to `NAME := f();`. Local `:=` bindings are unchanged.
