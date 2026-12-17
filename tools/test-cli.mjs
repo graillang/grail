@@ -322,18 +322,16 @@ fn get<a>(x: &a u64?, y: &mut u64?, z: &u64??) -> &a u64? {
   assert.equal(readFileSync(tightOps, 'utf8'), ops, 'tight `<<=` / `>>=` / `<Rhs=Self>` are spaced as written'); checks++;
 }
 const original = join(work, 'original.s'), reformatted = join(work, 'reformatted.s');
-// Both builds are given the same module root: `lib/xxhash.grl` is one of the compiler's own sources,
-// which makes `lib/` a module root by location, and the formatted copies live somewhere else - so
-// without naming it here the two runs would compile two different programs (`use` resolution,
-// docs/design/module-resolution.md).
+// Give each build its own lib root: implicit core + inherent impls must resolve to the same
+// standard library as the xxhash module in the compiler's source list.
 // Without debug information: its line table records source lines and file names, which formatting
 // and the copies' paths change by design, as the runtime-error call-site table below does.
 command([grail, '--no-debug-info', '--module-root', join(root, 'lib'), original, ...compilerSources]);
-command([grail, '--no-debug-info', '--module-root', join(root, 'lib'), reformatted, ...compilerSources.map(f => formatted.get(f))]);
-// The runtime-error call-site table records source lines and file names, which formatting and the
-// copies' paths change by design; everything else must be byte-identical.
+command([grail, '--no-debug-info', '--module-root', join(formattedDir, 'lib'), reformatted, ...compilerSources.map(f => formatted.get(f))]);
+// Runtime sites carry locations, and contract diagnostics include the path of the library.
+// Normalize only those copy paths; everything else must be byte-identical.
 const withoutSites = (text) => text.replace(/\n\.section grail_sites,"a"\n[\s\S]*?\n\.text\n/g, '\n');
-assert.equal(withoutSites(readFileSync(original, 'utf8')), withoutSites(readFileSync(reformatted, 'utf8')), 'formatted compiler compiles to different assembly'); checks++;
+assert.equal(withoutSites(readFileSync(original, 'utf8')), withoutSites(readFileSync(reformatted, 'utf8').replaceAll(formattedDir + '/', root + '/')), 'formatted compiler compiles to different assembly'); checks++;
 
 // 3. Project workflow: new / run / test / fmt / add / fetch / build.
 run(['new', 'demo']); const demo = join(work, 'demo');
