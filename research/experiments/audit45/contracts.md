@@ -10,7 +10,7 @@ wrapper is usable by a claiming client. Changing only its private callee or its 
 From the Grail root, initial design audit `1538d1266`, Linux x86-64:
 
 ```sh
-GRAIL_COMPILER="$PWD/.work/native/4d8ec64bc1449ad21d59aea7/grail" GRAIL_HOME="$PWD" \
+GRAIL_COMPILER="$(bun tools/native.mjs build)" GRAIL_HOME="$PWD" \
   python3 research/experiments/audit45/contracts.py
 ```
 
@@ -21,7 +21,7 @@ an always-present `Guard`, calls private `work()` and returns its argument. The 
 `downstream()` calls `wrap(7)` (`T = u64`). The allocating edit inserts `mut v := u64[];
 v.push(1);` in one body. No package downloads or execution of built programs.
 
-## Results by [test ID](contracts.py#L27-L40)
+## Results by [test ID](contracts.py#L28-L41)
 
 C = client source, P = provider source, I = imported `provider.iface:provider::wrap`.
 Claims are `@no_alloc` on `downstream` (C) and/or `wrap` (P). A site in a result column
