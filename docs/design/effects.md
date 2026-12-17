@@ -292,7 +292,8 @@ not a failure of the caller, and it is a deterministic value operation.
 
 An edge to an audited runtime entry does not pass the callee's failure on (edge kind 16): its own
 checks cannot fail for any call the compiler emits. The list (`fx_free_runtime`): `rt_free`,
-`rt_drop_seq` and `rt_view_free` (only heap corruption stops them), `rt_foreign_return` (the
+`rt_drop_seq` and `rt_view_free` (only heap corruption stops them), `rt_seq_static` (classifies a
+non-null sequence header without reading a slab neighbour), `rt_foreign_return` (the
 foreign-call marker's return, bookkeeping on the runtime's own words), `rt_load_sized` and
 `rt_store_sized` (a C field's bytes at widths 1, 2, 4 and 8), and the software float helpers
 (`fx_float_runtime`: `rt_f64_op`, `rt_f64_cmp`, `rt_f32_op`, `rt_f32_from_bits`, `rt_f32_round`,

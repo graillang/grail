@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Stop vector cleanup from reading the previous slab allocation when deciding
+  whether a vector header is a read-only literal.
+
 - Link the Linux FFI fixtures against the configured cross sysroot's glibc and
   loader, including when there is no development `libc.so` linker script.
 

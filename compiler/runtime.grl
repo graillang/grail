@@ -3673,17 +3673,21 @@ fn rt_xchg(p: u64, v: u64) -> u64 {
     raw_store(p, v);
     return old;
 }
-// Releases a sequence header and its data buffer. The fast path stays a leaf (no callee-saved
-// spills) for static literals, empty/inline-buffer headers, and small single-threaded buffers;
-// large, shared, or unusual blocks fall through to rt_drop_seq_slow.
+// Slab objects have no prefix: the word before a slab header can belong to a
+// different allocation. Only inspect the state word for a non-slab sequence.
+fn rt_seq_static(s: u64) -> u64 {
+    if ((s & 15) == 0) & (rt_slab_dir_tag(s) != 0) {
+        return 0;
+    }
+    return raw_load(s.wrap_sub(8)) == 2;
+}
+// Releases a sequence header and its data buffer, excluding inline data and literals.
 fn rt_drop_seq(s: u64) -> u64 {
     if s == 0 {
         return 0;
     }
-    if ((s & 15) != 0) | (rt_slab_dir_tag(s) == 0) {
-        if raw_load(s.wrap_sub(8)) == 2 {
-            return 0;
-        }
+    if rt_seq_static(s) != 0 {
+        return 0;
     }
     data := raw_load(s);
     if (data != 0) & (data != s.wrap_add(24)) {
