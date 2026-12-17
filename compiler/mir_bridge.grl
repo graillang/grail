@@ -289,6 +289,53 @@ pub fn declare_missing_callees(b: &mut MirBridge) {
     for ni in needed_names.len() {
         _ := mir::add_func(&mut b.mod_mir, needed_names[ni], needed_rets[ni], &needed_params[ni], &empty_names, true);
     }
+    mut needed_globals := u8[][];
+    for fi in nfuncs {
+        if b.mod_mir.funcs[fi].is_extern { continue; }
+        ninst := b.mod_mir.funcs[fi].insts.len();
+        for ii in ninst {
+            inst := &b.mod_mir.funcs[fi].insts[ii];
+            if inst.dead || (inst.op != mir::OP_GLOBAL_ADDR) || (inst.sym.len() == 0) { continue; }
+            mut found := false;
+            for dgi in b.mod_mir.globals.len() {
+                if bytes_eq(b.mod_mir.globals[dgi].name, inst.sym) { found = true; break; }
+            }
+            if !found {
+                for ni in needed_globals.len() {
+                    if bytes_eq(needed_globals[ni], inst.sym) { found = true; break; }
+                }
+            }
+            if !found {
+                needed_globals.push(copy_s(inst.sym));
+            }
+        }
+    }
+    t_u8 := b.mod_mir.types.t_u8;
+    empty_bytes := u8[];
+    for ni in needed_globals.len() {
+        _ := mir::add_global(&mut b.mod_mir, needed_globals[ni], t_u8, false, true, false, false, 8, &empty_bytes);
+    }
+}
+
+pub fn emit_global_addr(b: &mut MirBridge, dst_slot: u64, sym: &[u8], loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    fid := cur_fid(&b);
+    t_p8 := b.mod_mir.types.t_ptr_u8;
+    ga := mir::emit_global_addr(&mut b.mod_mir.funcs[fid], bb, t_p8, sym, loc_id);
+    store_slot_val(&mut b, dst_slot, ga, t_p8, loc_id);
+}
+
+pub fn emit_global_load(b: &mut MirBridge, dst_slot: u64, sym: &[u8], load_ty: u64, slot_ty: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    fid := cur_fid(&b);
+    t_p8 := b.mod_mir.types.t_ptr_u8;
+    ga := mir::emit_global_addr(&mut b.mod_mir.funcs[fid], bb, t_p8, sym, loc_id);
+    al := b.mod_mir.types.items[load_ty].align;
+    lv := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_LOAD, load_ty, ga, 0, 0, al, 0, loc_id);
+    _ := ensure_slot(&mut b, dst_slot, slot_ty, loc_id);
+    store_slot_val(&mut b, dst_slot, lv, load_ty, loc_id);
 }
 
 // ---- Slot & Label Allocation ----------------------------------------------------------------
@@ -443,8 +490,31 @@ pub fn coerce_val(b: &mut MirBridge, val: u64, dst_ty: u64, loc_id: u64) -> u64 
         }
         return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BITCAST, dst_ty, val, 0, 0, 0, 0, loc_id);
     }
-    if (sbits == dbits) && ((sk == mir::MT_FLOAT) || (dk == mir::MT_FLOAT)) {
-        return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BITCAST, dst_ty, val, 0, 0, 0, 0, loc_id);
+    if (sk == mir::MT_FLOAT) || (dk == mir::MT_FLOAT) {
+        if sbits == dbits {
+            return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BITCAST, dst_ty, val, 0, 0, 0, 0, loc_id);
+        }
+        if s_intlike && (dk == mir::MT_FLOAT) {
+            it := mir::ty_int(&mut b.mod_mir.types, dbits, false);
+            iv := if sbits > dbits {
+                mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_TRUNC, it, val, 0, 0, 0, 0, loc_id)
+            } else {
+                mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ZEXT, it, val, 0, 0, 0, 0, loc_id)
+            };
+            return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BITCAST, dst_ty, iv, 0, 0, 0, 0, loc_id);
+        }
+        if (sk == mir::MT_FLOAT) && d_intlike {
+            it := mir::ty_int(&mut b.mod_mir.types, sbits, false);
+            iv := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BITCAST, it, val, 0, 0, 0, 0, loc_id);
+            if dbits > sbits {
+                return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ZEXT, dst_ty, iv, 0, 0, 0, 0, loc_id);
+            }
+            return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_TRUNC, dst_ty, iv, 0, 0, 0, 0, loc_id);
+        }
+        if (sk == mir::MT_FLOAT) && (dk == mir::MT_FLOAT) {
+            op := if dbits > sbits { mir::OP_FEXT } else { mir::OP_FTRUNC };
+            return mir::emit(&mut b.mod_mir.funcs[fid], bb, op, dst_ty, val, 0, 0, 0, 0, loc_id);
+        }
     }
     return val;
 }
@@ -711,7 +781,7 @@ pub fn emit_inc_slot(b: &mut MirBridge, slot_id: u64, ty: u64, loc_id: u64) {
     v := load_slot(&mut b, slot_id, ty, loc_id);
     fid := cur_fid(&b);
     c1 := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, ty, 1, loc_id);
-    nv := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ADD, ty, v, c1, 0, 0, mir::FLAG_NUW, loc_id);
+    nv := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ADD, ty, v, c1, 0, 0, 0, loc_id);
     store_slot_val(&mut b, slot_id, nv, ty, loc_id);
 }
 

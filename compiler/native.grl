@@ -38967,16 +38967,25 @@ fn static_value(c: &mut C, module: &[u8], name: &[u8]) -> Val {
         fail(&mut c, "internal: a static is read before its type is known");
     }
     sym := static_symbol(&mut c, real_mod, real_name);
+    c.mir_cov += 1;
     o(&mut c, "leaq ");
     o(&mut c, sym);
     o(&mut c, "(%rip),%rax\n");
     if integer(&mut c, ty) || is_bool(&mut c, ty) || static_distinct_word(&mut c, ty) {
         o(&mut c, "movq (%rax),%rax\n");
         word := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_global_load(&mut c.mb, word, sym, mir_abi_ty(&mut c, ty), mir_ty(&mut c, ty), 0);
+        }
         return val(word, ty);
     }
     // The word's address; a record's reference is the record's own address (word_reference).
     mut slot := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_global_addr(&mut c.mb, slot, sym, 0);
+    }
     slot = word_reference(&mut c, slot, ty);
     rty := reference_type(&mut c, ty, 0);
     own(&mut c, slot, rty);
@@ -46105,8 +46114,14 @@ fn deref(c: &mut C, v: Val) -> Val {
         if ty_kind(&mut c, base_type(&mut c, ty)) == 35 {
             // A `&dyn I` value is the handle to its pair, so dereferencing it is the identity: the
             // same word is the pair dispatch reads.
+            c.mir_cov += 1;
             get(&mut c, old, "%rax");
             t = save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+                mir_bridge::emit_copy_slot(&mut c.mb, t, old, t_p8, 0);
+            }
         } else {
             t = ref_load(&mut c, old, ty);
         }
@@ -49619,8 +49634,13 @@ fn place_slot(c: &mut C, id: u64, ty: u64, write: u64) -> Val {
     if ty_kind(&mut c, ty) == 7 {
         source = target_of(&mut c, id);
         referent = ty_arg(&mut c, ty);
+        c.mir_cov += 1;
         get(&mut c, id, "%rax");
         slot = save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_copy_slot(&mut c.mb, slot, id, mir_ty(&mut c, ty), 0);
+        }
     } else {
         slot = slot_reference(&mut c, id, ty);
     }
@@ -49636,10 +49656,15 @@ fn reference_slot(c: &mut C, id: u64, ty: u64) -> Val {
         fail(&mut c, "owned storage mutation requires mut");
     }
     target := place_of(&mut c, id);
+    c.mir_cov += 1;
     o(&mut c, "leaq ");
     stack_slot(&mut c, id);
     o(&mut c, ",%rax\n");
     slot := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_addr_of_slot(&mut c.mb, slot, id, mir_ty(&mut c, ty), true, 0);
+    }
     out := reference_type(&mut c, ty, 1);
     own(&mut c, slot, out);
     loan := lend(&mut c, target, 1);
@@ -51012,10 +51037,16 @@ fn array_storage(c: &mut C, ty: u64) -> u64 {
         c.array_big = words * 8;
         c.array_big_at = c.pos;
     }
+    c.mir_cov += 1;
     o(&mut c, "leaq ");
     stack_slot(&mut c, first);
     o(&mut c, ",%rax\n");
-    return save(&mut c);
+    slot := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_frame_alloc(&mut c.mb, slot, words * 8, 8, 0);
+    }
+    return slot;
 }
 // Copies `bytes` bytes from the address in `src` to the address in `dst`: in line up to 64 bytes
 // of whole 4-byte units, otherwise the runtime's loop.
@@ -51132,9 +51163,14 @@ fn array_store_elem(c: &mut C, addr: u64, elem: u64, value: Val) {
         // The element's owner moves into the array.
         move_out(&mut c, val(value.t, value.ty));
     }
+    c.mir_cov += 1;
     get(&mut c, value.t, "%rax");
     get(&mut c, addr, "%rcx");
     o(&mut c, "movq %rax,(%rcx)\n");
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_deref_store(&mut c.mb, addr, value.t, mir_ty(&mut c, elem), 0);
+    }
     return;
 }
 // The value of the element at the address in `addr`, for a scalar element.
@@ -51142,9 +51178,15 @@ fn array_load_elem(c: &mut C, addr: u64, elem: u64) -> u64 {
     if subword(&mut c, elem) {
         return caddr_load(&mut c, addr, base_type(&mut c, elem));
     }
+    c.mir_cov += 1;
     get(&mut c, addr, "%rax");
     o(&mut c, "movq (%rax),%rax\n");
-    return save(&mut c);
+    slot := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_deref_load(&mut c.mb, slot, addr, mir_ty(&mut c, elem), 0);
+    }
+    return slot;
 }
 // `[a, b, c]` or `[x; N]` where an array `ty` is expected: every element is given, so an array is
 // full from the moment it exists. The count is checked here, while compiling.
@@ -56121,10 +56163,18 @@ fn view_of(c: &mut C, source: u64) -> u64 {
     // (`.replace(v)`, `r.* = v`) must not write into the vector's header. Save the descriptor's address
     // after both words are written so SEQ-STABLE reads populated data/len at the slot definition.
     dst := frame_alloc_as(&mut c, 2, 1);
+    c.mir_cov += 1;
     get(&mut c, source, "%rcx");
     get(&mut c, dst, "%rdx");
     o(&mut c, "movq (%rcx),%rax\nmovq %rax,(%rdx)\nmovq 8(%rcx),%rax\nmovq %rax,8(%rdx)\nmovq %rdx,%rax\n");
-    return save(&mut c);
+    out := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_memcpy_const(&mut c.mb, dst, source, 16, 8, 0);
+        t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+        mir_bridge::emit_copy_slot(&mut c.mb, out, dst, t_p8, 0);
+    }
+    return out;
 }
 fn apply(c: &mut C, f: &[u8], args: u64[]) -> u64 {
     return invoke(&mut c, f, args);
@@ -57241,6 +57291,7 @@ fn format_raw(c: &mut C, acc: u64, piece: &[u8]) {
         return;
     }
     l := label(&mut c);
+    c.mir_cov += 1;
     rodata(&mut c);
     mark(&mut c, l);
     for i in piece.len() {
@@ -57252,6 +57303,10 @@ fn format_raw(c: &mut C, acc: u64, piece: &[u8]) {
     lname(&mut c, l);
     o(&mut c, "(%rip),%rax\n");
     ptr := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, false, 0);
+    }
     n := imm(&mut c, piece.len());
     invoke(&mut c, "rt_fmt_raw", three(acc, ptr, n));
     return;
@@ -57838,6 +57893,7 @@ fn print_raw(c: &mut C, piece: &[u8]) {
         return;
     }
     l := label(&mut c);
+    c.mir_cov += 1;
     rodata(&mut c);
     mark(&mut c, l);
     for i in piece.len() {
@@ -57849,6 +57905,10 @@ fn print_raw(c: &mut C, piece: &[u8]) {
     lname(&mut c, l);
     o(&mut c, "(%rip),%rax\n");
     ptr := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, false, 0);
+    }
     n := imm(&mut c, piece.len());
     invoke(&mut c, "rt_print_raw", two(ptr, n));
     return;
@@ -66866,11 +66926,7 @@ fn pattern_loop(
             }
         }
         nomatch = label(&mut c);
-        get(&mut c, tag, "%rax");
-        o(&mut c, "cmpq $");
-        on(&mut c, k);
-        o(&mut c, ",%rax\n");
-        jump(&mut c, "jne", nomatch);
+        cmp_imm_branch(&mut c, tag, k, "jne", mir::CC_NE, nomatch);
         nomatch_entry = ownership::snapshot(&c.check);
         patmark = c.locals.len();
         payloads = c.resources.len();
@@ -70112,9 +70168,15 @@ fn ref_store(c: &mut C, r: u64, ty: u64, value: u64) {
     if framed(&mut c, ty) && embedded_place(&mut c, r) {
         // An inline record's place: the new value's words replace the old ones (an owning one was
         // dropped in place first, by the assignment).
+        c.mir_cov += 1;
         get(&mut c, r, "%rax");
         o(&mut c, "movq (%rax),%rax\n");
         dst := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+            mir_bridge::emit_deref_load(&mut c.mb, dst, r, t_p8, 0);
+        }
         copy_into(&mut c, dst, value, ty);
         return;
     }
@@ -70123,9 +70185,15 @@ fn ref_store(c: &mut C, r: u64, ty: u64, value: u64) {
         // the address the reference loads - a binding's own record, or an embedded field's interior
         // address - so the value's bytes are copied there and its buffer is released. Storing the
         // pointer would leave the fields untouched and leak the value.
+        c.mir_cov += 1;
         get(&mut c, r, "%rax");
         o(&mut c, "movq (%rax),%rax\n");
         dst := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+            mir_bridge::emit_deref_load(&mut c.mb, dst, r, t_p8, 0);
+        }
         caddr_store(&mut c, dst, ty, value);
         return;
     }
@@ -71753,6 +71821,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             c.fexpr_start = p;
             c.fexpr_end = c.pos;
         }
+        c.mir_cov += 1;
         rodata(&mut c);
         o(&mut c, ".balign 8\n");
         mark(&mut c, l);
@@ -71765,7 +71834,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         if precision == 24 {
             ty = f32_type(&mut c);
         }
-        return val(save(&mut c), ty);
+        slot := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_const_float(&mut c.mb, slot, mir_ty(&mut c, ty), bits, 0);
+        }
+        return val(slot, ty);
     }
     if k == 6 {
         p := c.pos;
@@ -75412,10 +75486,16 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                     folded := fold_constant(k, lvalue, rvalue);
                                     if folded[0] != 0 {
                                         value := folded[1];
+                                        c.mir_cov += 1;
                                         o(&mut c, "movabsq $");
                                         on(&mut c, value);
                                         o(&mut c, ",%rax\n");
                                         t = save(&mut c);
+                                        c.mir_cov -= 1;
+                                        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                                            t_u64 := c.mb.mod_mir.types.t_u64;
+                                            mir_bridge::emit_const_int(&mut c.mb, t, t_u64, value, 0);
+                                        }
                                         ty = 0;
                                         c.lit_start = lstart;
                                         c.lit_end = rend;
