@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Return `GRAIL_E_UNSUPPORTED` consistently when the Windows C ABI is
+  asked to switch a disk file to or from nonblocking mode.
+
 - Restore `grail run --reload` and its help entry. A failed rebuild or
   rejected snapshot keeps the previous generation running.
 

@@ -2677,6 +2677,9 @@ grail_status grail_os_file_set_nonblocking(grail_file handle, uint64_t enabled) 
     grail_win32_file *file = NULL;
     const grail_status status = grail_windows_file_lookup(handle, &file);
     if (status != GRAIL_OK) return status;
+    // Disk files cannot switch pipe wait modes. Some hosts accept the pipe call
+    // on a disk handle or report an unrelated error instead of INVALID_FUNCTION.
+    if (GetFileType(file->handle) == GRAIL_FILE_TYPE_DISK) return GRAIL_E_UNSUPPORTED;
     DWORD mode = enabled != 0 ? GRAIL_PIPE_NOWAIT : GRAIL_PIPE_WAIT;
     if (!SetNamedPipeHandleState(file->handle, &mode, NULL, NULL)) {
         const DWORD error = GetLastError();

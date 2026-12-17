@@ -106,6 +106,7 @@ int main(void) {
     CHECK(metadata.kind == GRAIL_FILE_KIND_FILE);
     CHECK(metadata.size == 5);
     CHECK(grail_os_file_set_nonblocking(file, 1) == GRAIL_E_UNSUPPORTED);
+    CHECK(grail_os_file_set_nonblocking(file, 0) == GRAIL_E_UNSUPPORTED);
     CHECK(grail_os_file_close(file) == GRAIL_OK);
 
     SetFileAttributesA(file_path, FILE_ATTRIBUTE_HIDDEN);

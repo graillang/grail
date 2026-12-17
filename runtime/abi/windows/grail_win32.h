@@ -300,6 +300,7 @@ typedef struct grail_condition_variable {
 #define GRAIL_FSCTL_GET_REPARSE_POINT 0x000900A8u
 #define GRAIL_IO_REPARSE_TAG_SYMLINK 0xA000000Cu
 #define GRAIL_IO_REPARSE_TAG_MOUNT_POINT 0xA0000003u
+#define GRAIL_FILE_TYPE_DISK 1u
 #define GRAIL_PIPE_WAIT 0u
 #define GRAIL_PIPE_NOWAIT 1u
 #define GRAIL_CTRL_BREAK_EVENT 1u
@@ -326,6 +327,7 @@ GRAIL_WINIMPORT BOOL GRAIL_WINAPI GetFileInformationByHandle(HANDLE file,
 GRAIL_WINIMPORT BOOL GRAIL_WINAPI GetFileAttributesExW(LPCWSTR name,
                                                        GRAIL_GET_FILEEX_INFO_LEVELS level,
                                                        LPVOID info);
+GRAIL_WINIMPORT DWORD GRAIL_WINAPI GetFileType(HANDLE file);
 GRAIL_WINIMPORT DWORD GRAIL_WINAPI GetFileAttributesW(LPCWSTR name);
 GRAIL_WINIMPORT DWORD GRAIL_WINAPI GetCurrentDirectoryW(DWORD length, LPWSTR buffer);
 GRAIL_WINIMPORT BOOL GRAIL_WINAPI SetCurrentDirectoryW(LPCWSTR path);
