@@ -54,7 +54,7 @@ pieces on any machine - and hands each worker exclusive slices of its own piece,
 borrow rules do the rest: nothing else in the program can reach the data while the loop runs, and
 an index past a piece is a bounds check, never a write into a neighbour's.
 
-`(&mut data[a:b]).par_split(grain, f)` is the in-place form of the owned one: the compiler
+`(&mut data[a..b]).par_split(grain, f)` is the in-place form of the owned one: the compiler
 splits an exclusive slice into disjoint exclusive pieces of at most `grain` elements and hands each
 job `&mut [T]` over its own elements, so nothing is moved or copied - the same 3M-element pass that
 costs ~100 ms through `into_par_chunks` costs ~44 ms here, as one job. Piece `k` is
@@ -263,8 +263,9 @@ compiler cannot name at the spawn (a parameter of type `fn(..)`) is not checked.
 `@no_suspend` checks that a function never suspends. `@no_block` alone does not imply this:
 `host::yield_now()` is a suspension without blocking a worker.
 
-`task_scope(context, body)` starts structured tasks. Inside the body, `scope.spawn(item, f)`
-runs `f(item, context)` and returns a `Task<R>` handle. `handle.join()` waits for the result;
+`task_scope(context, body)` (or `task_scope(|sc| ...)` when no shared context is needed) starts
+structured tasks; `body` may be a plain function or a closure (`task_scope(context, |sc, c| ...)`).
+Inside the body, `scope.spawn(item, f)` runs `f(item, context)` and returns a `Task<R>` handle. `handle.join()` waits for the result;
 the scope waits for every task, even after `scope.cancel()`. No token changes hands.
 
 Cancellation is an answer, never a discarded stack. Every wait in a task - `time::sleep_ms`, the
@@ -297,8 +298,9 @@ tasks it spawns are bounded.
 
 `host::read_file`, `host::write_file`
 and `host::command` inside a green task hand the blocking work to a dedicated OS thread and suspend
-the task until it finishes, so other tasks keep running. A foreign (`extern "C"`) call does not get
-that treatment: it occupies the thread that makes it, and foreign calls stay on the main thread.
+the task until it finishes, so other tasks keep running. Foreign (`extern "C"`) calls are governed by their declaration: `blocking` yields the scheduler
+worker to a spare thread immediately, plain `extern "C"` hands off after 10 ms, and `nonblocking`
+(or `@no_block`) emits a bare C call (see [docs/reference.md](../../docs/reference.md#c-interop-extern-c)).
 Each `spawn` puts the task on the current worker's deque, and idle workers steal from each other's
 deques; there is one worker per CPU on every platform, Windows included. `host::worker_id()` returns
 the worker a task is running on (from 1, or 0 off a worker) and `host::workers()` the worker count,
@@ -310,9 +312,10 @@ worker per CPU two tasks can be running at the same time, so two tasks that prin
 interleaving the host produced. For a reproducible order in a test, see
 [deterministic task schedules](../../docs/testing.md#deterministic-task-schedules).
 
-A task's stack is an 8 MiB reservation that commits only the pages it touches, and recursing past
-the bottom of it is a named runtime error, `error: stack overflow`, with exit status 134 rather
-than a write into the neighbouring mapping.
+By default a task's stack is a guarded 8 MiB reservation that commits only the pages it touches,
+and recursing past the bottom of it reports `error: stack overflow` (exit status 134). Above 4,096
+concurrent guarded stacks (or on `ENOMEM` / `GRAIL_SMALL_STACKS=1`), the scheduler automatically
+tiers new tasks onto 16 KiB slab-packed stacks to scale to hundreds of thousands of tasks.
 
 ### A failed task is a value
 

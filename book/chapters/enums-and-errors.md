@@ -270,12 +270,12 @@ record literal needs no parentheses in an arm: `_ => Point { x: 1, y: 2 }` is th
 n := match flag { 0 => 1, 1 => 2, _ => 3 };
 ```
 
-Every arm that reaches the end then produces a value, the arms agree in type, and the diagnostic
-names both when they do not. An arm may still be a block, as long as that block always leaves the
-branch (`return`, `break`): it needs no value, so the other arms decide the type. The shapes that
-cannot be one value are refused by name - a block arm that falls through, and an arm whose value
-borrows (`match n { 0 => &a, _ => &b }`), since one result word cannot name both loans. An `if` with
-an `else` is a fine arm body here: `0 => if c { 1 } else { 2 },`.
+Every arm that reaches the end produces a value (either a single expression or a block ending in a
+tail expression), the arms unify to a compatible type (including shared/mutable borrows via borrow
+unification, such as `match n { 0 => &a, _ => &b }`), and the diagnostic names both when they do
+not. A diverging block arm (`return`, `break`) needs no value, so the other arms decide the type;
+a block arm that falls through without a value is refused. An `if` with an `else` is also a valid
+arm body: `0 => if c { 1 } else { 2 },`.
 
 {{example:match-values}}
 

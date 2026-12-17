@@ -1,7 +1,7 @@
 # Grail Language Reference
 
 This document is the authoritative reference for the Grail language as implemented on `main`
-(pre-1.0, ahead of `0.7` → `1.0`). Every construct described here is verified against the compiler
+(Grail `0.9`, pre-1.0 stabilization line toward `1.0`). Every construct described here is verified against the compiler
 (`compiler/lexer.grl`, `compiler/native.grl`, `compiler/ownership.grl`, `compiler/cli.grl`,
 `compiler/pkg.grl`) and standard library (`lib/`). Features that are not implemented are explicitly
 called out as unimplemented rather than described as live.
@@ -125,7 +125,8 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 - **Fixed-size arrays:** `[N]T` (value-typed; literal `[a, b, c]` or repeat `[0.0; 4]`). The legacy
   `[T; N]` type syntax is rejected.
 - **Slices:** `&[T]` (shared contiguous view) and `&mut [T]` (exclusive contiguous view). `&v`
-  borrows a vector `T[]` as `&[T]`; `&mut v` borrows it as `&mut [T]`.
+  borrows a vector `T[]` as `&[T]`; `&mut v` borrows it as `&mut [T]`. Prefer `&[T]` / `&mut [T]`
+  over `&T[]` / `&mut T[]` in function signatures unless capacity or resizing is needed.
 - **Vectors:** `T[]` (owned, heap-allocated growable array). Literals: `u64[1, 2, 3]`, `[1, 2, 3]`
   when the element type is inferred, empty `T[]` (or `[]` with an expected type; parenthesize
   complex element types as `([4]f32)[]` or `(^dyn Shape)[]`). Capacity methods:
@@ -384,7 +385,9 @@ Supported pattern forms:
 - Enum variants `Enum::Var(pat)` or shorthand `.Var(pat)` when the enum type is known, including
   nested payload patterns (`.Wrap(.N(1..=9))`).
 - Struct patterns `Point { x, y }` (or `{ x, .. }`).
-- Typed union / error arms: `u64(v) => ...`, `e: io::Error => ...`, `anyerror => ...`.
+- Typed union / error arms: write `name: Type => ...` as the canonical form (for example
+  `e: io::Error => ...`, `n: u64 => ...`, `other: anyerror => ...`); the union-constructor form
+  `Type(name) => ...` (for example `u64(v) => ...`) and bare `anyerror => ...` are also accepted.
 - Or-patterns: `.Add(n) | .Sub(n) => n` (every alternative must bind the same name at the same
   type; nested patterns inside `|` require separate arms).
 - Tuple destructuring inside `if let` / `while let` (`while let Some((k, v)) = pairs.pop()`).
@@ -742,7 +745,7 @@ fn main() {
 
 ### Refinements
 
-- **Parameter predicates:** `fn get(v: &u64[], i: u64 where i < v.len()) -> u64`.
+- **Parameter predicates:** `fn get(v: &[u64], i: u64 where i < v.len()) -> u64`.
 - **Function contracts:** `requires <bool_expr>` and `ensures <bool_expr>` clauses after the
   signature (`result` names the return value in `ensures`).
 - **Field predicates:** `struct Span { lo: u64, hi: u64 where lo <= hi }`. Checked on construction
@@ -795,7 +798,7 @@ export (`grail verify --lean [--veil]`). `@pure` is also accepted there and is e
 checked transitive call-graph effect (see above).
 
 ```grl
-@strict @no_alloc @no_panic fn sum_first(v: &u64[], n: u64 where n <= v.len()) -> u64 {
+@strict @no_alloc @no_panic fn sum_first(v: &[u64], n: u64 where n <= v.len()) -> u64 {
     mut acc := 0;
     for i in n {
         acc = acc.wrap_add(v[i]);
@@ -872,8 +875,10 @@ fn main() {
 
 ### Capabilities (`Send`, `Share`, `Owned`, and Thread Affinity)
 
-- **`Send`:** Value may move to another thread (`transferable`).
-- **`Share`:** Value may be accessed concurrently from multiple threads through `&T` (`shareable`).
+- **`Send`:** Bound spelling (in generics and `Fn<...>`) for a value that may move to another thread.
+  The corresponding declaration-site clause on `unsafe struct` and `handle` is `transferable`.
+- **`Share`:** Bound spelling for a value that may be accessed concurrently from multiple threads
+  through `&T`. The corresponding declaration-site clause is `shareable`.
   Moving a shared slice `&[T]` across threads requires `Share(T)` (E6123); moving `&mut [T]`
   requires `Send(T)`.
 - **`Owned`:** Value holds no borrows.
@@ -915,8 +920,8 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `thread::Local<T>` accessed via `thread::with_current` / `with_current_mut` (unavailable to
   migrating tasks), and `thread::sleep_until(instant)`.
 - **Synchronization (`Mutex<T>`, `Atomic<T>`, `lib/sync`, `lib/concurrent_map`):**
-  - `Mutex<T>` guards data through scoped callbacks — either closure-friendly `m.lock(|v| ...)`
-    (`try_lock`, `recover`, `lock_by`, `sync::lock_pair`) or explicit-context `m.lock_with(ctx, cb)`
+  - `Mutex<T>` guards data through scoped callbacks — prefer the closure-friendly `m.lock(|v| ...)`
+    by default (`try_lock`, `recover`, `lock_by`, `sync::lock_pair`); `m.lock_with(ctx, cb)`
     (`try_lock_with`, `recover_with`, `sync::lock_all`) — whose callbacks are checked `@no_block`
     (E6150) and cannot escape the guarded reference. Holder traps poison the mutex (`is_poisoned()`).
   - `lib/sync` adds `RwLock` (`read`/`write`/`try_read`/`try_write`/`recover` plus `*_with`),
@@ -1090,7 +1095,7 @@ Projects are rooted at `grail.toml` (strict TOML subset; unknown tables/keys are
 [package]
 name = "demo"
 version = "0.1.0"
-grl-version = ">=0.7, <0.8"
+grl-version = ">=0.9, <0.10"
 entry = "src/main.grl"
 unsafe = "forbid"
 

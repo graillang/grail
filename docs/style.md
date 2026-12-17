@@ -210,7 +210,7 @@ must still wait goes in `task::shield(ms, ctx, f)`.
   every construction site; `Config { width: 1920, .. }` fills only declared defaults.
 - **Live.** `x.replace(v)`, `opt.take()` and `mem::swap(&mut a, &mut b)` instead of hand-written
   swaps. Don't call `.drop()` except to end a borrow or release a resource early.
-- **Live.** `Copy` covers plain values, shared borrows (`&T`, `&[T]`), `Option<Copy>`, and read-only view structs (keeping their provenance loans) and fixed-size arrays `[N]T` whenever `T` is `Copy` (without `Drop` or `&mut`); mark explicit `Copy` expectations with `@copy` and opt out with `@move` (`W0002` warns on implicit copies > 64 bytes).
+- **Live.** `Copy` covers plain values, shared borrows (`&T`, `&[T]`), `Option<Copy>`, read-only view structs (keeping their provenance loans), and fixed-size arrays `[N]T` whenever `T` is `Copy` (without `Drop` or `&mut`); mark explicit `Copy` expectations with `@copy` and opt out with `@move` (`W0002` warns on implicit copies > 64 bytes).
 - **Live.** A projection `a[i].f[j]` reads through the element: indices are checked once and only
   the value read is copied, so `data[b].gets[j]` loads one word, not the whole record. An index or
   slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`):
@@ -324,7 +324,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   `pool::reduce` join every worker before they return, so workers may borrow from the caller.
   Splits depend on length and grain only, so results don't depend on the core count.
 - **Live.** `thread::spawn` is for a dedicated OS thread; tasks always run on the green scheduler.
-- **Live.** Share through `Mutex<T>` (`lock` or `lock_with`), `RwLock<T>` (`read`/`write`),
+- **Live.** Share through `Mutex<T>` (prefer `lock(|v| ...)` by default; use `lock_with(ctx, cb)` only for explicit-context callbacks), `RwLock<T>` (`read`/`write`),
   `Atomic<T>` and `rc::Arc<T>`. The bounds are `Send` (may move to another thread), `Share` (may be
   used from several at once) and `Owned` (holds no borrow).
 - **Live.** A lock callback cannot block: no other lock, join, park or sleep inside `lock`,
@@ -454,6 +454,8 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   the chain and the body.
 - **Live.** A name in a pattern binds; it does not compare with a constant of that name. Match a
   constant's value with a literal or an `if` (`if code == DIR { .. }`).
+- **Live.** For typed union and error match arms, prefer `name: Type => ...` (for example
+  `e: io::Error => ...`, `n: u64 => ...`) as the canonical spelling over `Type(name) => ...`.
 
 ```grl
 // Before
