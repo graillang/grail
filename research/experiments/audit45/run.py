@@ -236,6 +236,27 @@ fn main() {
     )
 
 
+def cleanup():
+    # Reproduce the witness in comparisons/nim-mojo.md, including a positive transfer control.
+    probe = fixture("capture")
+    strict = probe.replace("<no_block>", "<no_block, drop(no_block)>")
+    yield Case("capture.residual", probe, "false\n5\ntrue")
+    yield Case("capture.strict", strict, reject="E6122")
+    yield Case("capture.borrow", strict.replace("[move p]", "[&p]"), "5\ntrue\ntrue")
+    yield Case(
+        "capture.local",
+        probe.replace("v.* += p.n;", "x := p; v.* += x.n;"),
+        reject="E6150",
+    )
+    returned = fixture("transfer")
+    yield Case("capture.transfer", returned, "3\ndrop")
+    yield Case(
+        "capture.transfer_strict",
+        returned.replace("<no_block>", "<no_block, drop(no_block)>"),
+        reject="E6122",
+    )
+
+
 def replay(case: Case, command: list[str]) -> str:
     # No shared paths between examples: the lock probe must not touch an existing file.
     with tempfile.TemporaryDirectory(prefix="audit45-") as tmp:
@@ -284,7 +305,7 @@ def main():
     args = cli.parse_args()
     cases = [
         case
-        for section in (forwarding, syntax_and_cost, boundaries)
+        for section in (forwarding, syntax_and_cost, boundaries, cleanup)
         for case in section()
         if case.name.startswith(args.prefix)
     ]
