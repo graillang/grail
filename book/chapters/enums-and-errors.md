@@ -109,7 +109,7 @@ fn parse(flag: u64) -> ParseError!u64 {
     }
     42
 }
-fn forward(flag: u64) -> ParseError!bool | u64 {
+fn forward(flag: u64) -> ParseError!(bool | u64) {
     value := parse(flag)?; // Returns ParseError early; success continues as u64.
     value
 }

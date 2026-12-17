@@ -964,14 +964,14 @@ shapes and every other lifetime are refused, so those functions remain raw and `
 
 ## Exporting C functions from a library
 
-`--shared` and `--staticlib` export only an explicit, versioned C name:
+`--shared` and `--staticlib` export only an explicit C name:
 
 ```grail
 pub extern "C" as "step_v1" fn step(state: &mut State) -> i32 { ... }
 ```
 
-The name must end in `_vN` (N starts at 1) and cannot use the reserved `rt_`, `f_` or `grail_`
-prefixes. A `pub extern "C" fn` without `as`, a non-public callback and ordinary Grail functions stay
+The name must be a valid C identifier and cannot use the reserved `rt_`, `f_` or `grail_`
+prefixes (version suffixes such as `_v1` are recommended by convention for versioned APIs, not forced). A `pub extern "C" fn` without `as`, a non-public callback and ordinary Grail functions stay
 local, although a private callback still has an address that can be passed to C. Two definitions of one
 C symbol are an error. The export list governs both the shared object's version script and the
 static archive's global symbols; `tools/test-lib-export.mjs` checks the actual sets with `nm`.

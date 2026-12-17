@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Breaking — surface consistency cleanup (`compiler/native.grl`, docs, tests):**
+  - Renamed raw-pointer `p.wrapping_add(n)` to `p.wrap_add(n)` to match integers.
+  - Required parentheses for optional raw pointers (`(*T)?` / `*(T?)`, rejecting `*T?` like `&T?` and `^T?`) and for unions beside `!` (`(E1 | E2)!T` / `E!(A | B)`).
+  - Relaxed exported C symbol names (`pub extern "C" as "name"`) to accept any valid non-reserved C identifier (still rejecting `rt_`, `f_`, `grail_` prefixes; `_vN` remains a style convention).
+  - Removed the silent fallback that picked the first public function as the executable entry when `main` was absent; executables must define `main`.
+  - Replaced stale `Option<T>` / `Option<&T>` mentions in `docs/reference.md` and `docs/style.md` with `T?` / `(&T)?`.
+
 ## [0.9.0] (2026-12-17)
 
 Language-surface cleanup and ergonomic updates ahead of `1.0` (plus the typed SSA MIR, layout/niche, slab-allocator, and scheduler phases landed since `0.8.0` below).

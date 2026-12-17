@@ -176,8 +176,8 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 
 ### Copy vs Move and Layout Attributes
 
-A plain `struct`, `enum`, tuple, `Option<T>`, or `distinct` type whose fields are all `Copy` —
-including shared borrows (`&T`, `&[T]`, `Option<&T>`, and read-only view structs, whose provenance
+A plain `struct`, `enum`, tuple, `T?`, or `distinct` type whose fields are all `Copy` —
+including shared borrows (`&T`, `&[T]`, `(&T)?`, and read-only view structs, whose provenance
 loans are preserved on copy) — with no `impl Drop`, no exclusive borrows (`&mut T`), no `@move`, and not `linear` — is **implicitly `Copy`**
 (including fixed-size arrays `[N]T` whenever `T` is `Copy`). All other types move
 by default. Implicit copies of aggregates larger than 64 bytes emit `warning[W0002]` (silence with
@@ -680,10 +680,11 @@ fn main() {
 
 - **Optional:** `T?`, with constructors `Some(value)` and `None`. Group an optional reference
   `(&T)?` or box `(^T)?` to distinguish it from a reference `&(T?)` or box `^(T?)` holding an
-  optional. Nest optionals as `(T?)?`. Ungrouped `&T?`, `^T?` and `T??` are errors, including
-  mutable and named borrows. This affects types only: `&x?` still propagates before borrowing.
-  A raw pointer takes the suffix into its pointee: `*T?` is `*(T?)`; `(*T)?` is optional.
-- **Explicit result:** `E!T` or multi-error `(E1 | E2)!T`. Public (`pub`), `pub(crate)`, `extern`,
+  optional. Nest optionals as `(T?)?`. Ungrouped `&T?`, `^T?`, `*T?`, and `T??` are errors,
+  including mutable and named borrows (`(*T)?` is an optional raw pointer; `*(T?)` is a pointer
+  to an optional). This affects types only: `&x?` still propagates before borrowing.
+- **Explicit result:** `E!T` or multi-error `(E1 | E2)!T` (and `E!(A | B)` when the success side
+  is a union — `|` next to `!` must be parenthesized). Public (`pub`), `pub(crate)`, `extern`,
   and interface functions must declare their error sets explicitly.
 - **Inferred result (module-private only):** `!T` infers the union of error types returned or
   propagated by the function body. An open match over `!T` may catch remaining errors with an
@@ -1004,7 +1005,7 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
 - Operations (inside `unsafe`): `p.*`, `p.read()`, `p.write(v)` (naturally aligned),
   `p.read_unaligned()`, `p.write_unaligned(v)`, `p.read_volatile()`, `p.write_volatile(v)`
   (scalars; or `mem::device<T>(addr)` for MMIO), `p.add(n)`, `p.sub(n)`, `p.byte_add(n)`,
-  `p.wrapping_add(n)`, `p.cast(U)`, `p.is_null()`, `p.slot_read()`, `p.slot_write(v)`.
+  `p.wrap_add(n)`, `p.cast(U)`, `p.is_null()`, `p.slot_read()`, `p.slot_write(v)`.
 - Run `grail run --check` / `grail test --check` to execute unsafe code under the checking
   interpreter, which detects use-after-free, double free, leaks, aliasing violations, uninitialized
   reads, and data races.
@@ -1024,8 +1025,8 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
   `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr`, byte views `&[u8]`, and `cfn(...) -> R`
   function pointers.
 - **Exporting C symbols** (`--shared` / `--staticlib`):
-  `pub extern "C" as "step_v1" fn step(...) -> i32 { ... }`. Exported library names must end in
-  `_vN` (`N >= 1`) and must not begin with `rt_`, `f_`, or `grail_`.
+  `pub extern "C" as "step_v1" fn step(...) -> i32 { ... }`. Exported library names must be valid C identifiers and must not begin with `rt_`, `f_`, or
+  `grail_` (suffixing with `_vN` such as `step_v1` is recommended by convention, not forced).
 - **Header import:** `grail bindgen HEADER.h -o OUT.grl` generates bindings verified against the
   target C compiler. See [docs/ffi.md](ffi.md) for the complete ABI contract and limits.
 

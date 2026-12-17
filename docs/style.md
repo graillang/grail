@@ -210,7 +210,7 @@ must still wait goes in `task::shield(ms, ctx, f)`.
   every construction site; `Config { width: 1920, .. }` fills only declared defaults.
 - **Live.** `x.replace(v)`, `opt.take()` and `mem::swap(&mut a, &mut b)` instead of hand-written
   swaps. Don't call `.drop()` except to end a borrow or release a resource early.
-- **Live.** `Copy` covers plain values, shared borrows (`&T`, `&[T]`), `Option<Copy>`, read-only view structs (keeping their provenance loans), and fixed-size arrays `[N]T` whenever `T` is `Copy` (without `Drop` or `&mut`); mark explicit `Copy` expectations with `@copy` and opt out with `@move` (`W0002` warns on implicit copies > 64 bytes).
+- **Live.** `Copy` covers plain values, shared borrows (`&T`, `&[T]`), `Copy?`, read-only view structs (keeping their provenance loans), and fixed-size arrays `[N]T` whenever `T` is `Copy` (without `Drop` or `&mut`); mark explicit `Copy` expectations with `@copy` and opt out with `@move` (`W0002` warns on implicit copies > 64 bytes).
 - **Live.** A projection `a[i].f[j]` reads through the element: indices are checked once and only
   the value read is copied, so `data[b].gets[j]` loads one word, not the whole record. An index or
   slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`):

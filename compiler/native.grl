@@ -22455,8 +22455,8 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
         push_bytes(&mut out, "u64");
         return out;
     }
-    // `T?` is spelled the way it is written, not as the `result::Option<T>` it names. A raw pointer
-    // takes the `?` into its pointee (`*T?` is `*(T?)`), so an optional raw pointer is `(*T)?`.
+    // `T?` is spelled the way it is written, not as `.option::Option<T>`. Optional references,
+    // boxes, and raw pointers must be parenthesized (`(&T)?`, `(^T)?`, `(*T)?`).
     if is_option_storage(&mut c, ty) {
         inner := type_args(&mut c, ty);
         if inner.len() == 1 {
@@ -22618,7 +22618,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
         if ty_mode(&mut c, ty) != 0 {
             push_bytes(&mut out, "mut ");
         }
-        push_bytes(&mut out, source_type_name(&mut c, arg));
+        push_source_pointee(&mut out, &mut c, arg);
         return out;
     }
     if k == 13 {
@@ -24834,6 +24834,9 @@ fn parse_type(c: &mut C) -> u64 {
         if prefix == 94 {
             fail(&mut c, "group the optional box as `(^T)?` (run `grail fmt`); use `^(T?)` for a box of an optional");
         }
+        if (prefix == 42) || (prefix == 267) {
+            fail(&mut c, "group the optional raw pointer as `(*T)?`; use `*(T?)` for a pointer to an optional");
+        }
         if (suffix == 276) || (kind_at(&mut c, c.pos - 1) == 63) {
             fail(&mut c, "write a nested optional as `(T?)?` (run `grail fmt`); `??` is the fallback operator");
         }
@@ -24844,18 +24847,26 @@ fn parse_type(c: &mut C) -> u64 {
     if c.no_union == 0 {
         mut members := u64[];
         append_ordinary(&mut c, t, &mut members);
+        mut had_pipe := false;
         while is(&mut c, "|") {
             if is_at(&mut c, c.pos + 1, "?") {
                 fail(&mut c, "`|?` was replaced by `E!T` (e.g. `Error!u64`)");
             }
+            had_pipe = true;
             advance(&mut c);
             m := parse_union_member(&mut c);
             append_ordinary(&mut c, m, &mut members);
         }
         if eat(&mut c, "!") {
-            s := parse_type(&mut c);
-            if is_result_union(&mut c, s) || is_inferred_result(&mut c, s) {
+            if had_pipe {
+                fail(&mut c, "group union errors before `!` as `(E1 | E2)!T`");
+            }
+            s := parse_union_member(&mut c);
+            if is(&mut c, "!") || is_result_union(&mut c, s) || is_inferred_result(&mut c, s) {
                 fail(&mut c, "result type `!` is non-associative");
+            }
+            if is(&mut c, "|") {
+                fail(&mut c, "group union success types after `!` as `E!(A | B)`");
             }
             mut successes := u64[];
             append_ordinary(&mut c, s, &mut successes);
@@ -25234,13 +25245,19 @@ fn dyn_type_ahead(c: &mut C) -> bool {
 fn parse_raw_pointer(c: &mut C) -> u64 {
     if kind(&mut c) == 267 {
         advance(&mut c);
+        old_union := c.no_union.replace(1);
+        c.no_option = 1;
         inner := parse_type(&mut c);
+        c.no_union = old_union;
         once := intern_full(&mut c, 34, inner, 0, u64[]);
         return intern_full(&mut c, 34, once, 0, u64[]);
     }
     expect(&mut c, "*");
     mode := eat(&mut c, "mut").u64();
+    old_union := c.no_union.replace(1);
+    c.no_option = 1;
     inner := parse_type(&mut c);
+    c.no_union = old_union;
     return intern_full(&mut c, 34, inner, mode, u64[]);
 }
 fn parse_dyn_object(c: &mut C) -> u64 {
@@ -28697,8 +28714,8 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
         // call: it is emitted with the stated (unmangled) symbol and its signature
         // must sit inside the C ABI slice. The normal function parser emits the body.
         c.pending_publish = public != 0 && symbol.len() != 0;
-        if c.lib_mode != 0 && c.pending_publish && !versioned_c_name(symbol) {
-            fail_at(&mut c, position, "C library exports need a non-reserved explicit name ending in _vN, for example `step_v1`");
+        if c.lib_mode != 0 && c.pending_publish && !valid_c_export_name(symbol) {
+            fail_at(&mut c, position, "C library exports need a valid non-reserved C identifier (not starting with `rt_`, `f_`, or `grail_`)");
         }
         mut exported := symbol;
         if exported.len() == 0 {
@@ -33026,17 +33043,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 );
             }
         }
-        entry := main
-            || (
-                c.current_impl == 0
-                    && c.inherent == 0
-                    && c.entry == 0
-                    && c.file == 2
-                    && public != 0
-                    && count < 2
-                    && typecount == 0
-                    && entry_shaped(&mut c, count, first)
-            );
+        entry := main;
         file := c.file;
         raw := c.raw;
         bounds := copy_numbers(&c.type_bounds);
@@ -33867,16 +33874,6 @@ fn func(c: &mut C, pass: u64, public: u64) {
 // A library's first public function is usually neither, and picking it made the build fail at the
 // entry check - located wherever the compiler had last read, often an imported interface - instead
 // of saying the program has no `main`.
-fn entry_shaped(c: &mut C, count: u64, first: u64) -> bool {
-    if count == 0 {
-        return true;
-    }
-    if first >= c.params.len() {
-        return false;
-    }
-    param := c.params[first];
-    return (ty_kind(&mut c, param) == 5) && (ty_mode(&mut c, param) == 0);
-}
 fn interface_declaration(c: &mut C, pass: u64) {
     if c.raw != 0 {
         fail(&mut c, "unsafe runtime cannot publish safe interfaces");
@@ -67701,15 +67698,15 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
         release_temporary(&mut c, word);
         return val(imm(&mut c, 0), intern(&mut c, 2, 0));
     }
-    if same(name, "byte_add") || same(name, "wrapping_add") {
+    if same(name, "byte_add") || same(name, "wrap_add") {
         nv := expr(&mut c, 0);
         expect(&mut c, ")");
         nx := deref(&mut c, nv);
         if !integer(&mut c, nx.ty) {
-            fail(&mut c, "byte_add and wrapping_add take a step count");
+            fail(&mut c, "byte_add and wrap_add take a step count");
         }
         mut step := nx.t;
-        if same(name, "wrapping_add") {
+        if same(name, "wrap_add") {
             get(&mut c, nx.t, "%rax");
             o(&mut c, "movq $");
             on(&mut c, ptr_stride(&mut c, pointee));
@@ -85061,25 +85058,21 @@ fn push_bytes(out: &mut u8[], s: &[u8]) {
     out.append(s);
     return;
 }
-// The list is written in source: only `pub extern "C" as "api_v1" fn ... { ... }`.
+// The list is written in source: only `pub extern "C" as "name" fn ... { ... }`.
 // A private callback still has a linkable address. It never enters the library export list.
-fn versioned_c_name(name: &[u8]) -> bool {
-    if name.len() < 4 || starts_with(name, "rt_") || starts_with(name, "f_") || starts_with(name, "grail_") {
+fn valid_c_export_name(name: &[u8]) -> bool {
+    if name.len() == 0 || starts_with(name, "rt_") || starts_with(name, "f_") || starts_with(name, "grail_") {
         return false;
     }
-    mut suffix := 0;
     for i in name.len() {
         ch := name[i];
-        if 48 <= ch && ch <= 57 && i != 0 {
-            continue;
-        }
-        if !((65 <= ch && ch <= 90) || (97 <= ch && ch <= 122) || (ch == 95 && i != 0)) {
+        is_alpha := (65 <= ch && ch <= 90) || (97 <= ch && ch <= 122) || ch == 95;
+        is_digit := 48 <= ch && ch <= 57;
+        if !(is_alpha || (is_digit && i != 0)) {
             return false;
         }
-        suffix = i;
     }
-    return 1 < suffix && name[suffix - 1] == 95 && name[suffix] == 118
-        && suffix + 1 < name.len() && name[suffix + 1] != 48;
+    return true;
 }
 fn record_c_export(c: &mut C, sym: &[u8]) {
     fn_use(&mut c, FN_LINK);
@@ -94404,7 +94397,7 @@ pub fn main() -> u64 {
         }
         mut said := copy_bytes("no `main` in ");
         push_bytes(&mut said, input_path(&c, at));
-        push_bytes(&mut said, ": a program needs `pub fn main()` (or a public function taking nothing or the argument view); a module without one is a library, used from a program");
+        push_bytes(&mut said, ": a program needs `fn main()`; a module without one is a library, used from a program");
         fail(&mut c, said);
     }
     f := &c.funcs[e - 1];
@@ -94420,28 +94413,11 @@ pub fn main() -> u64 {
     }
     entry_file := f.file;
     entry_pos := f.pos;
-    named_main := same(name, "main");
-    if named_main {
-        if (result != 0) && (result != 1) {
-            mut said := copy_bytes("`main` must return () or u64; this one returns `");
-            push_bytes(&mut said, source_type_name(&mut c, result));
-            push_bytes(&mut said, "`");
-            fail_in_file(&mut c, entry_file, entry_pos, said);
-        }
-    } else {
-        if result != 0 {
-            // The entry was picked, not written: a module with no `main` makes its first public
-            // function with at most one parameter the entry. Name it, so the user is not told about
-            // a rule they never invoked.
-            mut said := copy_bytes("the entry `");
-            push_bytes(&mut said, m);
-            push_bytes(&mut said, "::");
-            push_bytes(&mut said, name);
-            push_bytes(&mut said, "` was picked because this module has no `main`, and an entry must return `u64`; it returns `");
-            push_bytes(&mut said, source_type_name(&mut c, result));
-            push_bytes(&mut said, "`. Give the program a `pub fn main()`");
-            fail_in_file(&mut c, entry_file, entry_pos, said);
-        }
+    if (result != 0) && (result != 1) {
+        mut said := copy_bytes("`main` must return () or u64; this one returns `");
+        push_bytes(&mut said, source_type_name(&mut c, result));
+        push_bytes(&mut said, "`");
+        fail_in_file(&mut c, entry_file, entry_pos, said);
     }
     if count == 1 {
         param := c.params[first];
@@ -94544,14 +94520,10 @@ pub fn main() -> u64 {
     if count == 1 {
         o(&mut c, "\nmovq %rax,%r13\nmovq %r12,%rdi\ncall rt_drop_seq\nmovq %r13,%rax");
     }
-    if named_main {
-        if result == 0 {
-            o(&mut c, "\nmovq %rax,%r14\n");
-        } else {
-            o(&mut c, "\nxorq %r14,%r14\n");
-        }
+    if result == 0 {
+        o(&mut c, "\nmovq %rax,%r14\n");
     } else {
-        o(&mut c, "\nmovq %rax,%rdi\ncall rt_print_num\nxorq %r14,%r14\n");
+        o(&mut c, "\nxorq %r14,%r14\n");
     }
     // The leak check: balanced -> return, a leak -> abort, a leak after a contained task failure ->
     // a note on fd 2 and a normal exit (rt_leak_exit; see task-failure-containment.md).

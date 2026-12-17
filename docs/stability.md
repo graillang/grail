@@ -47,8 +47,8 @@ distinct compatibility promises before and after `1.0.0`:
 | `grail.toml` & `grail.lock` | Strict TOML subset; `grail.lock` format 2 | **Stable**; additive manifest keys on minor; lock schema versioned explicitly (`"lock": N`) |
 | CLI subcommands & primary flags | Stabilizing | **Stable** for documented user-facing subcommands and flags |
 | `--json` / `--diagnostics-json` | Protocol version 1 | **Versioned**; additive fields backwards-compatible within a protocol version |
-| Grail-to-Grail ABI, `.iface` (format 21), build caches | **Unstable** (toolchain-version-scoped) | **Unstable in `1.0`** by design — packages ship as source; C exports are versioned (`_vN`) |
-| Exported C library symbols (`pub extern "C" as "name_vN"`) | Versioned per symbol suffix (`_v1`, `_v2`) | Versioned per symbol suffix; C ABI contract in `docs/ffi.md` |
+| Grail-to-Grail ABI, `.iface` (format 21), build caches | **Unstable** (toolchain-version-scoped) | **Unstable in `1.0`** by design — packages ship as source; C exports use explicit `extern "C" as "..."` names (versioned `_vN` by convention) |
+| Exported C library symbols (`pub extern "C" as "name"`) | Explicit C identifier (`_vN` recommended) | Explicit C identifier; C ABI contract in `docs/ffi.md` |
 
 ---
 
