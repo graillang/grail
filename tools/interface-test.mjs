@@ -894,6 +894,9 @@ function proveCorpus() {
       // failure, so a new store kind cannot land without an interface spelling.
       proveEquivalent(test.name, files, directory, { stdout: test.stdout, args: test.args ?? [], env: test.env ?? {} });
     }
+    // A full run otherwise keeps two assemblies and binaries per case (many GiB).
+    // Leave failures and targeted reproductions available for inspection.
+    if (!filter) rmSync(directory, { recursive: true, force: true });
     passed += 1;
   }
   return passed;
@@ -923,7 +926,8 @@ async function finishCorpus(workers) {
     const text = readFileSync(w.log, 'utf8');
     const m = text.match(/^corpus-stripe: (\d+) passed$/m);
     if (status !== 0 || !m) {
-      console.error(text);
+      console.error(`${w.log}: ${status === null ? 'worker terminated' : `exit ${status}`}, missing or invalid corpus result`);
+      if (text) console.error(text);
       failed = true;
     } else passed += Number(m[1]);
   }

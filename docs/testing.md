@@ -371,39 +371,31 @@ the same thing):
     bun tools/test-native.mjs x86_64 --list --filter 'doc-'           # what a filter selects
     GRAIL_TEST_RESUME=1 bun tools/test-native.mjs x86_64             # skip cases that already passed
 
-`--jobs N` splits the selection into N stripes, one child process each, with their own case
-directories, snapshots and resume markers; the parent merges the reports and prints them in case
-order. It is a different axis from `--shard`: shards partition a selection for *separate* gates,
-stripes partition it inside *one* run.
+`--jobs N` splits a selection into N stripes, one child process each, with separate case
+folders and snapshots. Resume markers are shared. The parent merges reports in case order.
+`--shard` first partitions the corpus for *separate* gates; jobs then take turns within a
+shard. For example, `--shard 2/4 --jobs 4` uses all four children for that quarter.
 
-One thing `--jobs` changes: a case runs in a **deeper** directory, `.work/native-tests/<target>/stripe-<i>-<n>/<case>`
-rather than `.work/native-tests/<target>/<case>`. A case whose `args` are relative paths into the
-tree — the seven `lib-zlib`, `lib-png`, `lib-jpeg`, `lib-png-write`, `lib-zstd`, `lib-earcut` and
-`lib-clipper2` corpus cases pass `../../../../tests/lib/<name>` — therefore look one level too
-shallow under `--jobs` and report `cannot read a corpus file` with `0 cases, 0 failures`. They are
-not broken: run them without `--jobs` (they pass), or run the corpus in jobs mode and read those
-seven as a known artifact. A green full run in jobs mode is `passed X failed 7` with exactly those
-names.
+A case with `--jobs` runs one level deeper in `.work/native-tests/<target>/stripe-<i>-<n>/<case>`.
+Corpus paths in `args` that refer back to the repository are made absolute before execution.
+Expect **zero failures**, including the compression and image fixtures. Native and interface
+corpus runs remove each successful case directory as they go. To inspect generated files,
+rerun an individual case with `--filter` (or a name fragment for `test-native`).
 
-Shards are safe to run **in parallel with each other** in one worktree: each case owns
-`.work/native-tests/<target>/<case>`, and a shard's case set is disjoint from every other shard's. Native and LLVM runs of one target use separate directories (`x86_64`, `x86_64-llvm`, `x86_64-llvm+facts`), so they may overlap too. What
-is *not* safe is a shard or a filtered run started while a **full** run of the same target and backend is still
-alive — they select overlapping cases and then collide on the same directory (`unable to rename
-temporary … .o.tmp`). Kill the full run first; a killed shell does not kill it. Resume markers are keyed by the compiler's content-addressed
-path and the backend, so a rebuilt compiler or a different `--backend` never reuses another run's passes.
+Different shards of the **same partition** can run in parallel. Each gets a separate
+input snapshot and owns disjoint case directories. Native, LLVM and verification runs
+use separate directories too (`x86_64`, `x86_64-llvm`, `x86_64-llvm+facts`). Do not overlap
+selections of the same cases in one directory, for example a filtered run with a full
+run of the same target and backend. Resume markers are keyed by the compiler's
+content-addressed directory and backend, not by the shard or job count.
 
-**Long suites outlive their shells.** `timeout 9000 bun tools/test-native.mjs …` keeps running when the
-wrapper process is killed (a backgrounded exec that is reaped, an OOM kill of the shell), so a retry
-silently doubles the load: two or more suites then share `.work/native-tests/<target>/` and both crawl,
-which looks exactly like a hang. Before retrying, check and kill the *inner* command:
+**Long suites can outlive their shells.** After an interruption, check the inner
+processes before retrying. Inspect the process tree and working directory to distinguish
+your run from other people's jobs. Stop only the PIDs you own and confirm that the
+children have exited; a broad name match can also kill unrelated builds.
 
-    ps -eo pid,etime,args | rg 'tools/test-nativ[e]\.mjs'   # note the bracket: it stops the pattern matching itself
-    pkill -f 'tools/test-nativ[e]\.mjs'
-
-**A `pkill -f` pattern that matches your own command line kills the run you just started.** A command
-like `pkill -f 'test-native.mjs x86_64'; … bun tools/test-native.mjs x86_64` matches its own wrapper
-and dies before the suite starts, producing no log and no output — which reads identically to a suite
-that failed silently. Use the bracketed pattern above, or kill by pid.
+    ps -eo pid,ppid,etime,args | rg 'tools/test-nativ[e]\.mjs'
+    readlink /proc/PID/cwd   # Linux; substitute the PID above
 
 **Check memory before a long run.** The LLVM and `--verify-facts` passes compile and link every case;
 on a machine that is also building something large, the kernel's OOM killer ends them as

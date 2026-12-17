@@ -164,7 +164,12 @@ function selected(test, position, options) {
   if (options.filter && !options.filter.test(test.name)) return false;
   if (options.sample && nameBucket(test.name, options.sample.count) !== options.sample.index) return false;
   if (options.shard && position % options.shard.count !== options.shard.index) return false;
-  if (options.stripe && position % options.stripe.count !== options.stripe.index) return false;
+  // Stripe the positions *within* the shard. Using position twice leaves all
+  // but one child idle for e.g. --shard 1/4 --jobs 4.
+  if (options.stripe) {
+    const index = Math.floor(position / (options.shard?.count ?? 1));
+    if (index % options.stripe.count !== options.stripe.index) return false;
+  }
   return true;
 }
 function hostOnly(test, target) {
@@ -646,7 +651,9 @@ function applyUpdates(failures) {
 // revisions; the report still names the case's own path, captured here before staging.
 function stage(context) {
   mkdirSync(context.work, { recursive: true });
-  const snapshot = join(context.work, 'inputs');
+  // Concurrent shards own disjoint cases, but each stages the whole library.
+  const shard = options.shard;
+  const snapshot = join(context.work, shard ? `inputs-${shard.index + 1}-${shard.count}` : 'inputs');
   mkdirSync(snapshot, { recursive: true });
   const runtime = join(snapshot, 'runtime.grl');
   writeFileSync(runtime, readFileSync(join(root, 'compiler/runtime.grl')));
@@ -719,6 +726,9 @@ function runSelection(options, context) {
     if (result.units) { report.units.programs++; for (const field of ['hits', 'filed', 'kept', 'debug', 'mutated']) report.units[field] += result.units[field] ?? 0; for (const [rule, n] of Object.entries(result.units.why ?? {})) report.units.why[rule] = (report.units.why[rule] ?? 0) + n; }
     if (result.outcome === 'pass') {
       report.passed++;
+      // A corpus run can otherwise retain tens of GiB of assemblies and unit
+      // stores. Keep failures and explicit reproductions for inspection.
+      if (!options.filter && !options.paths.length) rmSync(join(context.work, test.name), { recursive: true, force: true });
       if (options.resume) writeFileSync(marker, '');
     } else {
       report.failed++;
@@ -908,6 +918,7 @@ const markers = join(baseWork, 'pass', `${basename(dirname(compiler))}-${backend
 mkdirSync(markers, { recursive: true });
 const context = { ...stage({ cases, compiler, target: options.target, work, markers, sources }), unitIdentity: options.unitIdentity };
 const report = runSelection(options, context);
+if (!report.failed && !options.filter && !options.paths.length) rmSync(context.snapshot, { recursive: true, force: true });
 const updates = options.update ? applyUpdates(report.failures) : [];
 const changes = updates.filter(update => Object.keys(update.fields).length).map(update => ({ position: update.position, fields: update.fields }));
 if (isChild) {

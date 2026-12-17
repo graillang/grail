@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Distribute native tests evenly within shards, give concurrent shards separate
+  input snapshots, and reclaim successful corpus outputs as tests finish.
+  Filtered runs and failures keep their generated files for inspection.
+
 - **Breaking — byte helpers:** with `use bytes;`, replace `bytes::find_byte(s, from, b)`
   and `bytes::load_u64(s, at)` with `s.find_byte(from, b)` and `s.load_u64(at)`.
   Replace `bytes::copy_back(&mut v, d, n)` with `v.copy_back(d, n)`. Only the
