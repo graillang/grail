@@ -890,8 +890,11 @@ fn main() {
 
 Grail uses stackful green tasks on a work-stealing scheduler rather than `async`/`await`:
 
-- `task_scope(ctx, body)` (or `task_scope(ctx, body, deadline_ms)`) runs `body(scope, ctx)` and
-  waits for all spawned tasks before returning. Nested scopes inherit the earlier deadline.
+- `task_scope(ctx, body)` (or `task_scope(ctx, body, deadline_ms)`) runs `body(scope, ctx)` —
+  either a plain function or an `Fn`/`FnMut`/`FnOnce` closure with inferred parameter types
+  (`task_scope(ctx, |sc, c| ...)`) — and waits for all spawned tasks before returning. When no
+  shared context is needed, omit it: `task_scope(|sc| ...)` (or `task_scope(|sc| ..., deadline_ms)`)
+  uses an implicit `()` context (`&Scope<()>`). Nested scopes inherit the earlier deadline.
 - Inside `body`: `scope.spawn(item, f) -> Task<R>` spawns `f(item, ctx)`.
 - `t.join() -> R` waits and re-raises any trap; `t.try_join() -> TaskFailure!R` contains traps
   without unwinding (must-handle, E6200).

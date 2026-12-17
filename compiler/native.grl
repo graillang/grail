@@ -59039,6 +59039,9 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
         }
         return val(pslot, intern_full(&mut c, 34, elem, 1, u64[]));
     }
+    if id == 33 {
+        return task_scope_builtin(&mut c);
+    }
     a := expr(&mut c, 0);
     if id == 32 {
         return parallel_map_builtin(&mut c, a);
@@ -59054,9 +59057,6 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
     }
     if id == 60 {
         return parallel_class_builtin(&mut c, a);
-    }
-    if id == 33 {
-        return task_scope_builtin(&mut c, a);
     }
     if id == 56 {
         return task_fail_builtin(&mut c, a);
@@ -59968,34 +59968,127 @@ fn require_sendable_owned(c: &mut C, ty: u64, subject: &[u8]) {
     }
     return;
 }
-// task_scope(context, body): body(ref scope, context) may spawn tasks; every task is joined
-// before task_scope returns (also unjoined/abandoned ones), so tasks never outlive the scope.
-// task_scope(context, body, ms) also gives the scope a deadline `ms` milliseconds from now: its
-// waits, its children's and those of the scopes nested in it answer TimedOut once it passes, and a
-// nested scope keeps the earlier of its own deadline and its parents' (runtime.grl, rt_stop).
-fn task_scope_builtin(c: &mut C, context: Val) -> Val {
-    expect(&mut c, ",");
-    callee := expr(&mut c, 0);
+// task_scope(context, body [, ms]) and task_scope(body [, ms]):
+// runs `body` (a function or Fn/FnMut/FnOnce closure) synchronously with a shared Scope handle,
+// joining every spawned task before returning. The 1-body form uses an implicit `()` context
+// (`body(&Scope<()>)`); the 2-arg form takes `body(&Scope<C>, C)`. Optional trailing `ms` sets
+// a scope deadline inherited (min) by nested scopes (runtime.grl, rt_stop).
+fn task_scope_builtin(c: &mut C) -> Val {
+    unit_ty := intern(&mut c, 2, 0);
+    mut implicit_ctx := false;
+    mut context := val(0, unit_ty);
+    mut callee := val(0, unit_ty);
     mut limit := 0;
     mut timed := false;
-    if eat(&mut c, ",") {
-        within := expr(&mut c, 0);
-        require_type(&mut c, within.ty, 0);
-        limit = within.t;
-        timed = true;
+    if closure_at(&mut c, c.pos) {
+        implicit_ctx = true;
+        context = val(imm(&mut c, 0), unit_ty);
+        scope_ty := intern(&mut c, 14, unit_ty);
+        old_hp := c.hint_params.replace(u64[reference_type(&mut c, scope_ty, 0)]);
+        old_hr := c.hint_ret.replace(NO_TYPE);
+        old_hs := c.hint_set.replace(1);
+        old_lent := c.lent_arg_at.replace(c.pos + 1);
+        callee = expr(&mut c, 0);
+        c.hint_params = old_hp;
+        c.hint_ret = old_hr;
+        c.hint_set = old_hs;
+        c.lent_arg_at = old_lent;
+        if eat(&mut c, ",") {
+            within := expr(&mut c, 0);
+            require_type(&mut c, within.ty, 0);
+            limit = within.t;
+            timed = true;
+        }
+        expect(&mut c, ")");
+    } else {
+        first := expr(&mut c, 0);
+        if eat(&mut c, ")") {
+            implicit_ctx = true;
+            context = val(imm(&mut c, 0), unit_ty);
+            callee = first;
+        } else {
+            expect(&mut c, ",");
+            mut ft := first.ty;
+            if ty_kind(&mut c, ft) == 7 {
+                ft = ty_arg(&mut c, ft);
+            }
+            ft = callable_or_self(&mut c, ft);
+            mut is_unit_body := false;
+            if (ty_kind(&mut c, ft) == 12) || (ty_kind(&mut c, ft) == 20) {
+                fsig := type_args(&mut c, ft);
+                if (fsig.len() == 1) && (ty_kind(&mut c, fsig[0]) == 7)
+                    && (ty_kind(&mut c, ty_arg(&mut c, fsig[0])) == 14)
+                    && (same_type(&mut c, ty_arg(&mut c, ty_arg(&mut c, fsig[0])), unit_ty) != 0) {
+                    is_unit_body = true;
+                }
+            }
+            if is_unit_body {
+                implicit_ctx = true;
+                context = val(imm(&mut c, 0), unit_ty);
+                callee = first;
+                within := expr(&mut c, 0);
+                require_type(&mut c, within.ty, 0);
+                limit = within.t;
+                timed = true;
+                expect(&mut c, ")");
+            } else {
+                context = first;
+                ct_hint := context.ty;
+                scope_ty := intern(&mut c, 14, ct_hint);
+                ctx_param_hint := if ty_kind(&mut c, ct_hint) == 7 {
+                    reference_type(&mut c, ty_arg(&mut c, ct_hint), 0)
+                } else {
+                    ct_hint
+                };
+                old_hp := c.hint_params.replace(u64[reference_type(&mut c, scope_ty, 0), ctx_param_hint]);
+                old_hr := c.hint_ret.replace(NO_TYPE);
+                old_hs := c.hint_set.replace(1);
+                old_lent := c.lent_arg_at.replace(c.pos + 1);
+                callee = expr(&mut c, 0);
+                c.hint_params = old_hp;
+                c.hint_ret = old_hr;
+                c.hint_set = old_hs;
+                c.lent_arg_at = old_lent;
+                if eat(&mut c, ",") {
+                    within := expr(&mut c, 0);
+                    require_type(&mut c, within.ty, 0);
+                    limit = within.t;
+                    timed = true;
+                }
+                expect(&mut c, ")");
+            }
+        }
     }
-    expect(&mut c, ")");
     input := callee.t;
+    inty := callee.ty;
     ct := context.ty;
     ck := ty_kind(&mut c, ct);
-    if needs_drop(&mut c, ct) || ((ck == 7) && (ty_mode(&mut c, ct) != 0)) {
-        fail(&mut c, "task_scope context must be a plain value or shared reference");
+    if !implicit_ctx {
+        if needs_drop(&mut c, ct) || ((ck == 7) && (ty_mode(&mut c, ct) != 0)) {
+            fail(&mut c, "task_scope context must be a plain value or shared reference");
+        }
+        require_capability_named(&mut c, ct, 1, "task_scope context");
     }
-    require_capability_named(&mut c, ct, 1, "task_scope context");
-    body := callee_signature(&mut c, callee);
-    signature := type_args(&mut c, body.ty);
-    result := ty_arg(&mut c, body.ty);
-    if signature.len() != 2 {
+    fn_val := deref(&mut c, callee);
+    pointer := fn_val.t;
+    fty := callable_or_self(&mut c, fn_val.ty);
+    fk := ty_kind(&mut c, fty);
+    if (fk != 12) && (fk != 20) {
+        fail(&mut c, "task_scope body must be a function or closure");
+    }
+    if ((ty_mode(&mut c, fty) & CALL_UNSAFE) != 0) && (c.raw == 0) && (c.unsafe_depth == 0) {
+        fail(&mut c, "unsafe function called outside an `unsafe` block");
+    }
+    if (ty_mode(&mut c, fty) & CALL_UNSAFE) != 0 {
+        unsafe_used(&mut c);
+    }
+    signature := type_args(&mut c, fty);
+    result := ty_arg(&mut c, fty);
+    if implicit_ctx {
+        if signature.len() != 1 {
+            fail(&mut c, "task_scope body takes (&Scope<()>) when no context is passed");
+        }
+    } else if signature.len() != 2 {
         fail(&mut c, "task_scope body takes (ref Scope<C>, C)");
     }
     sref := signature[0];
@@ -60008,15 +60101,55 @@ fn task_scope_builtin(c: &mut C, context: Val) -> Val {
     }
     inner := ty_arg(&mut c, sty);
     require_type(&mut c, ct, inner);
-    second := signature[1];
-    require_type(&mut c, ct, second);
+    if !implicit_ctx {
+        require_type(&mut c, ct, signature[1]);
+    }
     if contains_borrow(&mut c, result, 0) || contains_task(&mut c, result, 0) {
         fail(&mut c, "task_scope result cannot contain borrows or Task handles");
     }
-    observe(&mut c, context.t);
-    if ck == 7 {
-        place := target_of(&mut c, context.t);
-        capture_authority(&mut c, place);
+    mut call_loan := 0;
+    once := (fk == 20) && ((ty_mode(&mut c, fty) & CLOSURE_ONCE) != 0) && (c.raw == 0);
+    if once {
+        r := resource(&mut c, input);
+        if (ty_kind(&mut c, inty) == 7) || ((r != 0) && (c.resources[r - 1].base != 0)) {
+            fail(&mut c, "an FnOnce closure is given up by its call: call it from a binding or temporary of its own, not through a reference or a field");
+        }
+    }
+    if (fk == 20) && ((ty_mode(&mut c, fty) & CLOSURE_FNMUT) != 0) {
+        if !once {
+            require_exclusive_call(&mut c, pointer);
+        }
+        call_conflict(&mut c, pointer);
+        observe(&mut c, pointer);
+        call_loan = call_access(&mut c, pointer);
+    } else {
+        observe(&mut c, pointer);
+    }
+    mut envp := 0;
+    mut shift := 0;
+    get(&mut c, pointer, "%rax");
+    if fk == 20 {
+        shift = 1;
+        if (c.raw == 0) && (closure_body_symbol(&mut c, fty).len() != 0) && closure_captures_nothing(&mut c, fty) {
+            o(&mut c, "xorq %rax,%rax\n");
+        } else if (ty_kind(&mut c, inty) == 7) && !direct(&mut c, fty) {
+            get(&mut c, input, "%rax");
+        } else {
+            o(&mut c, "leaq ");
+            stack_slot(&mut c, pointer);
+            o(&mut c, ",%rax\n");
+        }
+        envp = save(&mut c);
+        get(&mut c, pointer, "%rax");
+        o(&mut c, "movq (%rax),%rax\n");
+    }
+    target := save(&mut c);
+    if !implicit_ctx {
+        observe(&mut c, context.t);
+        if ck == 7 {
+            place := target_of(&mut c, context.t);
+            capture_authority(&mut c, place);
+        }
     }
     mut handle := 0;
     if timed {
@@ -60024,15 +60157,47 @@ fn task_scope_builtin(c: &mut C, context: Val) -> Val {
     } else {
         handle = invoke(&mut c, "rt_scope_begin", one(context.t));
     }
-    fx_affine_call(&mut c, body.ty, input);
-    get(&mut c, handle, "%rdi");
-    get(&mut c, context.t, "%rsi");
-    get(&mut c, body.t, "%rax");
-    call_slot_out(&mut c, "call *%rax\n", "a call through a value the compiler did not name");
+    fx_affine_call(&mut c, fty, input);
+    mut args := u64[];
+    args.push(handle);
+    if !implicit_ctx {
+        args.push(context.t);
+    }
+    dest := call_dest(&mut c, result);
+    if dest != 0 {
+        args.push(dest);
+    }
+    area := load_call_args(&mut c, &args, shift);
+    if shift != 0 {
+        get(&mut c, envp, "%rdi");
+    }
+    body_sym := closure_body_symbol(&mut c, fty);
+    if (fk == 20) && (body_sym.len() != 0) && (c.raw == 0) {
+        call_out(&mut c, body_sym);
+    } else {
+        get(&mut c, target, "%rax");
+        call_slot_out(&mut c, "call *%rax\n", "a call through a value the compiler did not name");
+    }
+    release_call_args(&mut c, area);
     slot := save_result(&mut c, result);
     invoke(&mut c, "rt_scope_end", one(handle));
-    observe(&mut c, context.t);
-    release_temporary(&mut c, input);
+    if !implicit_ctx {
+        observe(&mut c, context.t);
+    }
+    if once {
+        if call_loan != 0 {
+            ownership::end_loan(&mut c.check, call_loan);
+        }
+        r := resource(&mut c, input);
+        if r != 0 {
+            release(&mut c, r - 1);
+        }
+    } else {
+        release_temporary(&mut c, input);
+        if call_loan != 0 {
+            ownership::end_loan(&mut c.check, call_loan);
+        }
+    }
     close_loans(&mut c);
     return own(&mut c, slot, result);
 }
@@ -63770,6 +63935,14 @@ fn closure_literal(c: &mut C) -> Val {
                         fail(&mut c, text);
                     }
                     ty = hint_params[index];
+                    hk := ty_kind(&mut c, ty);
+                    if ((hk == 5) || (hk == 7) || (hk == 27)) && (type_regions(&mut c, ty).len() == 0) {
+                        hr := fresh_lifetime(&mut c);
+                        mut hrs := u64[];
+                        hrs.push(hr);
+                        ty = intern_full(&mut c, hk, ty_arg(&mut c, ty), ty_mode(&mut c, ty), hrs);
+                        note_input_region(&mut c, hr);
+                    }
                 }
                 names.push(n);
                 params.push(ty);
