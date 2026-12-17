@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Do not read the header of a loop-local vector before the first
+  iteration assigns it. This also fixes a false LLVM `--verify-facts` abort
+  when iterating over owned vectors.
+
 - Keep thin function-pointer adapters separate from the next function
   during optimization, with or without a unit store.
 

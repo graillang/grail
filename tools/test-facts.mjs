@@ -110,6 +110,9 @@ ok('--verify-facts does not change an F1 value', f1checkedOut === f1out, `${f1ch
 
 const f1ir = readFileSync(f1checked.ll, 'utf8');
 const f1table = f1ir.split('\n').filter(line => line.startsWith('; fact'));
+const rowFacts = f1table.filter(line => line.startsWith('; fact f_4_main_row_total loop-stable '));
+ok('only the vector live before the row loop has a stable header', rowFacts.length === 1, rowFacts.join(' | '));
+ok('the owned rows are read after binding, even under verification', f1checkedOut.endsWith('\n54'), f1checkedOut);
 const headerSlots = f1table.filter(line => /slot \d+ what (2|3|4|5) /.test(line));
 const headerArgs = f1table.filter(line => /call rt_slot\d?w?/.test(line) || /call rt_len/.test(line));
 ok('the table names the header slots', headerSlots.length >= 2, `${headerSlots.length} entries`);

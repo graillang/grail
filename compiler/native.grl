@@ -722,10 +722,10 @@ struct C {
     // Holder places of the shared loans that keep an indexed base while its index evaluates
     // (index_guard), innermost last: a conflict with one of them says to bind the index first.
     index_guards: u64[],
-    // Every name whose facts were killed (a write, a mutable loan), in order, and every sequence an
-    // access asked about: a loop's body is read off these to say which headers it leaves stable.
+    // Killed names (writes and mutable loans) and indexed locals (1-based,
+    // as returned by find_local), in order. See pv_loop_facts.
     pv_kill_log: u8[][],
-    pv_indexed: u8[][],
+    pv_indexed: u64[],
     // --forge-signature=SYMBOL:WORDS: a test aid that records SYMBOL's signature fact with WORDS
     // argument words, so the lifter's signature checks can be shown to fire. Empty by default.
     forge_sig: u8[],
@@ -16964,7 +16964,7 @@ fn pv_begin(c: &mut C) {
     c.pv_spec_ok = 0;
     c.pv_on = 0;
     c.pv_kill_log = u8[][];
-    c.pv_indexed = u8[][];
+    c.pv_indexed = u64[];
     c.pv_facts = Atom[];
     c.pv_marks = u64[];
     c.pv_trmarks = u64[];
@@ -30350,7 +30350,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         once_env_ty: 0,
         index_guards: u64[],
         pv_kill_log: u8[][],
-        pv_indexed: u8[][],
+        pv_indexed: u64[],
         forge_sig: u8[],
         forge_words: s.forge_words,
         forge_result: s.forge_result,
@@ -64850,7 +64850,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
             saved_hi := c.body_hi.replace(end);
             saved_on := c.pv_on;
             saved_kill := c.pv_kill_log.replace(u8[][]);
-            saved_indexed := c.pv_indexed.replace(u8[][]);
+            saved_indexed := c.pv_indexed.replace(u64[]);
             saved_facts := c.pv_facts.replace(Atom[]);
             saved_marks := c.pv_marks.replace(u64[]);
             saved_trmarks := c.pv_trmarks.replace(u64[]);
@@ -73576,42 +73576,43 @@ fn refuse_span_index(c: &mut C, ty: u64) {
     );
     return;
 }
-// Where a loop starts in the kill log and the indexed list.
+// Where a loop starts in the kill log, indexed bindings and local stack.
 fn pv_loop_mark(c: &C) -> u64[] {
-    return u64[c.pv_kill_log.len(), c.pv_indexed.len()];
+    return u64[c.pv_kill_log.len(), c.pv_indexed.len(), c.locals.len()];
 }
-// After a loop's body: one fact per sequence the body indexed and nothing in it killed - no write, no
-// mutable loan, no call that could reach it - so its header's data and length are what they were at
-// the loop head on every iteration (kind 8, docs/design/native-range-facts.md). The optimiser's
-// descriptor hoisting reads it; the unchecked accessor carries the per-access proof itself.
+// Only hoist a header already live at the head. The element of `for row in rows`
+// is bound after the exit test, so even a read-only `row[i]` cannot justify a
+// load there. Use the binding at the access, not a same-named outer local that
+// becomes visible again when the body closes.
 fn pv_loop_facts(c: &mut C, at: &u64[], head: u64) {
     if !pv_ir_live(&c) || (c.facts_fn.len() == 0) {
         return;
     }
-    mut done := u8[][];
+    mut done := u64[];
     for i in at[1]..c.pv_indexed.len() {
-        n := c.pv_indexed[i].copy();
+        l := c.pv_indexed[i];
+        if l > at[2] {
+            continue;
+        }
         mut seen := false;
         for j in done.len() {
-            if same(done[j], n) {
+            if done[j] == l {
                 seen = true;
+                break;
             }
         }
         if seen {
             continue;
         }
-        done.push(n.copy());
+        done.push(l);
         mut killed := false;
         for j in at[0]..c.pv_kill_log.len() {
-            if (c.pv_kill_log[j].len() == 0) || same(c.pv_kill_log[j], n) {
+            if (c.pv_kill_log[j].len() == 0) || same(c.pv_kill_log[j], c.locals[l - 1].name) {
                 killed = true;
+                break;
             }
         }
         if killed {
-            continue;
-        }
-        l := find_local(&mut c, n);
-        if l == 0 {
             continue;
         }
         ty := local_ty(&mut c, l - 1);
@@ -73726,10 +73727,13 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
         }
     }
     // The base, as bound here, is what is indexed: a local, or a field path of one.
-    if !contains_text(name, ".") && (find_local(&mut c, name) == 0) {
-        return false;
+    if !contains_text(name, ".") {
+        l := find_local(&mut c, name);
+        if l == 0 {
+            return false;
+        }
+        c.pv_indexed.push(l);
     }
-    c.pv_indexed.push(name.copy());
     if pv_index_interval(&mut c, name, lo, hi) {
         return vd_index(&mut c, bracket, lo, hi);
     }
@@ -81278,6 +81282,7 @@ fn statement_body(c: &mut C) {
                 if c.quiet == 0 { mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_GE, mir_ty(&mut c, range_ty), i, e, end, 0); }
             }
         }
+        loop_at := pv_loop_mark(&c);
         mark := c.locals.len();
         mut entry := ownership::snapshot(&c.check);
         if arrty != 0 {
@@ -81487,7 +81492,6 @@ fn statement_body(c: &mut C) {
                 pv_add(&mut guard, 0, loop_name, last, lk);
             }
         }
-        loop_at := pv_loop_mark(&c);
         mut grown := u8[][];
         mut grown_to := u8[];
         if range == 0 {
@@ -92016,7 +92020,7 @@ pub fn main() -> u64 {
         once_env_ty: 0,
         index_guards: u64[],
         pv_kill_log: u8[][],
-        pv_indexed: u8[][],
+        pv_indexed: u64[],
         forge_sig: u8[],
         forge_words: 0,
         forge_result: 0,
