@@ -5379,16 +5379,56 @@ fn mir_ty(c: &mut C, ty: u64) -> u64 {
     return c.mb.mod_mir.types.t_u64;
 }
 
+fn mir_abi_ty(c: &mut C, ty: u64) -> u64 {
+    mt := mir_ty(&mut c, ty);
+    if mt < c.mb.mod_mir.types.items.len() {
+        k := c.mb.mod_mir.types.items[mt].kind;
+        if (k == mir::MT_INT) || (k == mir::MT_BOOL) || (k == mir::MT_CHAR) {
+            if c.mb.mod_mir.types.items[mt].bits < 64 {
+                if c.mb.mod_mir.types.items[mt].signed {
+                    return c.mb.mod_mir.types.t_i64;
+                }
+                return c.mb.mod_mir.types.t_u64;
+            }
+        }
+    }
+    return mt;
+}
+
+fn mir_ret_ty(c: &mut C, ret: u64) -> u64 {
+    if framed(&mut c, ret) && !is_simd(&mut c, ret) {
+        words := record_words(&mut c, base_type(&mut c, ret));
+        if words > 2 {
+            return c.mb.mod_mir.types.t_ptr_u8;
+        }
+        if words == 2 {
+            return mir_bridge::pair_u64_ty(&mut c.mb);
+        }
+        return c.mb.mod_mir.types.t_u64;
+    }
+    return mir_abi_ty(&mut c, ret);
+}
+
 fn mir_begin_current_func(c: &mut C, count: u64, ret: u64) -> bool {
     if !c.mb.active || (c.quiet != 0) || (c.validating != 0) || (c.raw != 0) || (c.facts_fn.len() == 0) {
         return false;
     }
-    mret := mir_ty(&mut c, ret);
+    if borrowed_object(&mut c, ret) != 0 {
+        return false;
+    }
+    if framed(&mut c, ret) && is_simd(&mut c, ret) && (record_words(&mut c, base_type(&mut c, ret)) == 2) {
+        return false;
+    }
+    mret := mir_ret_ty(&mut c, ret);
     mut ptys := u64[];
     mut pnames := u8[][];
     for i in count {
-        ptys.push(mir_ty(&mut c, c.locals[i].ty));
+        ptys.push(mir_abi_ty(&mut c, c.locals[i].ty));
         pnames.push(c.locals[i].name.copy());
+    }
+    if c.result_dest != 0 {
+        ptys.push(c.mb.mod_mir.types.t_ptr_u8);
+        pnames.push(copy_bytes("__sret"));
     }
     sym := c.facts_fn.copy();
     mir_bridge::begin_func(&mut c.mb, sym, mret, &ptys, &pnames, 0, 0);
@@ -5398,11 +5438,126 @@ fn mir_begin_current_func(c: &mut C, count: u64, ret: u64) -> bool {
     }
     for i in count {
         slot := c.locals[i].id;
-        pty := ptys[i];
+        pty := mir_ty(&mut c, c.locals[i].ty);
         pname := c.locals[i].name.copy();
         mir_bridge::bind_param_slot(&mut c.mb, i, slot, pty, pname, 0);
     }
+    if c.result_dest != 0 {
+        mir_bridge::bind_param_slot(&mut c.mb, count, c.result_dest - 1, c.mb.mod_mir.types.t_ptr_u8, "__sret", 0);
+    }
     return true;
+}
+
+fn cmp_imm_branch(c: &mut C, slot: u64, imm_val: u64, jmp_op: &[u8], cc: u64, target: u64) {
+    c.mir_cov += 1;
+    get(&mut c, slot, "%rax");
+    o(&mut c, "cmpq $");
+    on(&mut c, imm_val);
+    o(&mut c, ",%rax\n");
+    jump(&mut c, jmp_op, target);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_cmp_imm_branch(&mut c.mb, cc, slot, imm_val, target, 0);
+    }
+}
+
+fn enum_tag_branch(c: &mut C, tag: u64, typed: bool, d: u64, k: u64, jmp_op: &[u8], cc: u64, target: u64) {
+    c.mir_cov += 1;
+    enum_tag_compare(&mut c, tag, typed, d, k);
+    jump(&mut c, jmp_op, target);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        imm_val := if typed { typed_enum_word(&mut c, d, k) } else { k };
+        mir_bridge::emit_cmp_imm_branch(&mut c.mb, cc, tag, imm_val, target, 0);
+    }
+}
+
+fn branch_if_nz(c: &mut C, slot: u64, jump_nz: bool, target: u64) {
+    c.mir_cov += 1;
+    get(&mut c, slot, "%rax");
+    o(&mut c, "testq %rax,%rax\n");
+    jump(&mut c, if jump_nz { "jnz" } else { "jz" }, target);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_branch_if(&mut c.mb, slot, jump_nz, target, 0);
+    }
+}
+
+fn abort_out(c: &mut C) {
+    c.mir_cov += 1;
+    call_out(&mut c, "rt_abort");
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_abort(&mut c.mb, 0);
+    }
+}
+
+fn copy_slot_raw(c: &mut C, dst: u64, src: u64) {
+    c.mir_cov += 1;
+    get(&mut c, src, "%rax");
+    o(&mut c, "movq %rax,");
+    stack_slot(&mut c, dst);
+    c.out.push(10);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        mir_bridge::emit_copy_slot(&mut c.mb, dst, src, t_u64, 0);
+    }
+}
+
+fn set_flag_one(c: &mut C, flag: u64) {
+    c.mir_cov += 1;
+    o(&mut c, "movq $1,");
+    stack_slot(&mut c, flag - 1);
+    c.out.push(10);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        mir_bridge::emit_const_int(&mut c.mb, flag - 1, t_u64, 1, 0);
+    }
+}
+
+fn ptr_add_const(c: &mut C, base: u64, off: u64) -> u64 {
+    c.mir_cov += 1;
+    get(&mut c, base, "%rax");
+    o(&mut c, "leaq ");
+    on(&mut c, off);
+    o(&mut c, "(%rax),%rax\n");
+    out := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+        mir_bridge::emit_byte_offset_load(&mut c.mb, out, base, off, t_p8, true, 0);
+    }
+    return out;
+}
+
+fn drop_slot_typed(c: &mut C, slot: u64, ty: u64) {
+    c.mir_cov += 1;
+    get(&mut c, slot, "%rdi");
+    drop_call(&mut c, ty);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) && needs_drop(&mut c, ty) && concrete_type(&mut c, ty) {
+        if framed(&mut c, ty) {
+            if frame_drops(&mut c, ty) {
+                dsym := drop_in_place_ref(&mut c, ty);
+                mir_bridge::emit_drop_call(&mut c.mb, slot, dsym, 0);
+            }
+        } else {
+            dsym := drop_ref_name(&mut c, ty);
+            mir_bridge::emit_drop_call(&mut c.mb, slot, dsym, 0);
+        }
+    }
+}
+
+fn return_and_leave(c: &mut C, slot: u64, ty: u64) {
+    return_value(&mut c, slot, ty);
+    c.mir_cov += 1;
+    o(&mut c, "leave\nret\n");
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_ret_slot(&mut c.mb, slot, ty != 1, 0);
+    }
 }
 
 fn mark(c: &mut C, n: u64) {
@@ -5410,7 +5565,7 @@ fn mark(c: &mut C, n: u64) {
     lname(&mut c, n);
     o(&mut c, ":\n");
     c.mir_cov -= 1;
-    if c.quiet == 0 {
+    if (c.quiet == 0) && (c.mir_cov == 0) {
         mir_bridge::mark_label(&mut c.mb, n, 0);
     }
     return;
@@ -5423,7 +5578,7 @@ fn jump(c: &mut C, op: &[u8], n: u64) {
     lname(&mut c, n);
     c.out.push(10);
     if is_jmp { c.mir_cov -= 1; }
-    if (c.quiet == 0) && is_jmp {
+    if (c.quiet == 0) && (c.mir_cov == 0) && is_jmp {
         mir_bridge::emit_br(&mut c.mb, n, 0);
     }
     return;
@@ -19907,19 +20062,24 @@ fn emit_ordinal(c: &mut C, oty: u64, arg: u64) -> u64 {
     count := c.decls[d].count;
     for k in count {
         next := label(&mut c);
-        enum_tag_compare(&mut c, arg, true, d, k);
-        jump(&mut c, "jne", next);
+        enum_tag_branch(&mut c, arg, true, d, k, "jne", mir::CC_NE, next);
         if c.quiet == 0 {
+            c.mir_cov += 1;
             o(&mut c, "movabsq $");
             on(&mut c, k);
             o(&mut c, ",%rax\nmovq %rax,");
             stack_slot(&mut c, res);
             c.out.push(10);
+            c.mir_cov -= 1;
+            if mir_bridge::in_func(&c.mb) {
+                t_u64 := c.mb.mod_mir.types.t_u64;
+                mir_bridge::emit_const_int(&mut c.mb, res, t_u64, k, 0);
+            }
         }
         jump(&mut c, "jmp", done);
         mark(&mut c, next);
     }
-    call_out(&mut c, "rt_abort");
+    abort_out(&mut c);
     mark(&mut c, done);
     return res;
 }
@@ -23226,8 +23386,7 @@ fn record_destructure(c: &mut C) {
                     }
                 } else {
                     omitted := field_load(&mut c, held.t, ty, k, 0);
-                    get(&mut c, omitted, "%rdi");
-                    drop_call(&mut c, fty);
+                    drop_slot_typed(&mut c, omitted, fty);
                 }
             }
         }
@@ -33302,6 +33461,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
     if export != 2 {
         stack_params(&mut c, count);
     }
+    mut mir_opened := false;
+    if (export == 0) && !wrapped && (c.export_fret == 0) {
+        mir_opened = mir_begin_current_func(&mut c, count, ret);
+    }
     for i in count {
         mut l := &c.locals[i];
         slot := l.id;
@@ -33359,10 +33522,6 @@ fn func(c: &mut C, pass: u64, public: u64) {
     } else {
         ref_params(&mut c);
     }
-    mut mir_opened := false;
-    if (export == 0) && !wrapped && (c.result_dest == 0) && (c.export_fret == 0) {
-        mir_opened = mir_begin_current_func(&mut c, count, ret);
-    }
     mut tls_slot := 0;
     mut adopt_slot := 0;
     mut pin_slot := 0;
@@ -33410,8 +33569,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         ok_t := ok_u.t;
         move_out(&mut c, val(ok_t, ret));
         cleanup(&mut c, 0);
-        return_value(&mut c, ok_t, ret);
-        o(&mut c, "leave\nret\n");
+        return_and_leave(&mut c, ok_t, ret);
         c.terminated = 1;
     }
     if c.raw == 0 {
@@ -46724,14 +46882,11 @@ fn enum_tag_load(c: &mut C, xt: u64, ety0: u64) -> u64 {
     }
     mut nat := xt;
     if noff != 0 {
-        get(&mut c, xt, "%rax");
-        o(&mut c, "leaq ");
-        on(&mut c, noff);
-        o(&mut c, "(%rax),%rax\n");
-        nat = save(&mut c);
+        nat = ptr_add_const(&mut c, xt, noff);
     }
     if nk == 1 {
         raw := sized_load(&mut c, nat, 8, 0);
+        c.mir_cov += 1;
         get(&mut c, raw, "%rax");
         o(&mut c, "cmpq $0,%rax\n");
         if pv == 1 {
@@ -46739,11 +46894,17 @@ fn enum_tag_load(c: &mut C, xt: u64, ety0: u64) -> u64 {
         } else {
             o(&mut c, "sete %al\nmovzbq %al,%rax\n");
         }
-        return save(&mut c);
+        res := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_icmp_imm(&mut c.mb, res, if pv == 1 { mir::CC_NE } else { mir::CC_EQ }, raw, 0, 0);
+        }
+        return res;
     }
     raw := sized_load(&mut c, nat, nw, 0);
     unit_lbl := label(&mut c);
     done_lbl := label(&mut c);
+    c.mir_cov += 1;
     get(&mut c, raw, "%rax");
     o(&mut c, "cmpq $");
     on(&mut c, vmax + 1);
@@ -46767,7 +46928,12 @@ fn enum_tag_load(c: &mut C, xt: u64, ety0: u64) -> u64 {
         o(&mut c, "addq $1,%rax\n");
     }
     mark(&mut c, done_lbl);
-    return save(&mut c);
+    res := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_niche_tag_decode(&mut c.mb, res, raw, pv, vmax, 0);
+    }
+    return res;
 }
 // Stores inline enum value (variant index `tag`, payload slot `payload` of type `pty` or 1 for unit)
 // into already-allocated storage at address `dst`.
@@ -46789,11 +46955,7 @@ fn enum_store_into(c: &mut C, dst: u64, tag: u64, payload: u64, ety0: u64, pty: 
             if ty_kind(&mut c, pbase) != 2 {
                 mut pat := dst;
                 if poff != 0 {
-                    get(&mut c, dst, "%rax");
-                    o(&mut c, "leaq ");
-                    on(&mut c, poff);
-                    o(&mut c, "(%rax),%rax\n");
-                    pat = save(&mut c);
+                    pat = ptr_add_const(&mut c, dst, poff);
                 }
                 if inline_payload(&mut c, ety, pty) {
                     if is_array(&mut c, pty) {
@@ -46801,6 +46963,7 @@ fn enum_store_into(c: &mut C, dst: u64, tag: u64, payload: u64, ety0: u64, pty: 
                     } else {
                         exact := value_bytes(&mut c, base_type(&mut c, pty));
                         if (exact <= 64) && ((exact % 8) == 0) && ((poff % 8) == 0) {
+                            c.mir_cov += 1;
                             get(&mut c, payload, "%rdx");
                             get(&mut c, pat, "%rcx");
                             for k in exact / 8 {
@@ -46809,6 +46972,10 @@ fn enum_store_into(c: &mut C, dst: u64, tag: u64, payload: u64, ety0: u64, pty: 
                                 o(&mut c, "(%rdx),%rax\nmovq %rax,");
                                 on(&mut c, k * 8);
                                 o(&mut c, "(%rcx)\n");
+                            }
+                            c.mir_cov -= 1;
+                            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                                mir_bridge::emit_memcpy_const(&mut c.mb, pat, payload, exact, 8, 0);
                             }
                         } else {
                             invoke(&mut c, "rt_copy_bytes", three(pat, payload, imm(&mut c, exact)));
@@ -46834,17 +47001,14 @@ fn enum_store_into(c: &mut C, dst: u64, tag: u64, payload: u64, ety0: u64, pty: 
         }
     }
     if has_pay {
-        get(&mut c, tag, "%rax");
-        o(&mut c, "cmpq $");
-        on(&mut c, pv);
-        o(&mut c, ",%rax\n");
-        jump(&mut c, "jne", unit_lbl);
+        cmp_imm_branch(&mut c, tag, pv, "jne", mir::CC_NE, unit_lbl);
         if inline_payload(&mut c, ety, pty) {
             if is_array(&mut c, pty) {
                 array_copy(&mut c, dst, payload, array_bytes(&mut c, pty));
             } else {
                 exact := value_bytes(&mut c, base_type(&mut c, pty));
                 if (exact <= 64) && ((exact % 8) == 0) {
+                    c.mir_cov += 1;
                     get(&mut c, payload, "%rdx");
                     get(&mut c, dst, "%rcx");
                     for k in exact / 8 {
@@ -46853,6 +47017,10 @@ fn enum_store_into(c: &mut C, dst: u64, tag: u64, payload: u64, ety0: u64, pty: 
                         o(&mut c, "(%rdx),%rax\nmovq %rax,");
                         on(&mut c, k * 8);
                         o(&mut c, "(%rcx)\n");
+                    }
+                    c.mir_cov -= 1;
+                    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                        mir_bridge::emit_memcpy_const(&mut c.mb, dst, payload, exact, 8, 0);
                     }
                 } else {
                     invoke(&mut c, "rt_copy_bytes", three(dst, payload, imm(&mut c, exact)));
@@ -46872,15 +47040,12 @@ fn enum_store_into(c: &mut C, dst: u64, tag: u64, payload: u64, ety0: u64, pty: 
     }
     mut nat := dst;
     if noff != 0 {
-        get(&mut c, dst, "%rax");
-        o(&mut c, "leaq ");
-        on(&mut c, noff);
-        o(&mut c, "(%rax),%rax\n");
-        nat = save(&mut c);
+        nat = ptr_add_const(&mut c, dst, noff);
     }
     if nk == 1 {
         sized_store(&mut c, nat, imm(&mut c, 0), 8);
     } else {
+        c.mir_cov += 1;
         get(&mut c, tag, "%rax");
         if pv == 0 {
             o(&mut c, "subq $1,%rax\n");
@@ -46897,6 +47062,10 @@ fn enum_store_into(c: &mut C, dst: u64, tag: u64, payload: u64, ety0: u64, pty: 
         on(&mut c, vmax + 1);
         o(&mut c, ",%rax\n");
         code := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_niche_unit_encode(&mut c.mb, code, tag, pv, vmax, 0);
+        }
         sized_store(&mut c, nat, code, nw);
     }
     mark(&mut c, done_lbl);
@@ -46913,11 +47082,7 @@ fn block_into_frame(c: &mut C, block: u64, ety: u64, n: u64) {
     for j in count {
         pj := field_type(&mut c, ety, j);
         next := label(&mut c);
-        get(&mut c, btag, "%rax");
-        o(&mut c, "cmpq $");
-        on(&mut c, j);
-        o(&mut c, ",%rax\n");
-        jump(&mut c, "jne", next);
+        cmp_imm_branch(&mut c, btag, j, "jne", mir::CC_NE, next);
         enum_store_into(&mut c, n, imm(&mut c, j), bpay, ety, pj);
         if inline_payload(&mut c, ety, pj) {
             invoke(&mut c, "rt_free", one(bpay));
@@ -46979,15 +47144,14 @@ fn boxed_enum(c: &mut C, tag: u64, payload: u64, ety: u64, pty: u64) -> u64 {
 fn payload_load(c: &mut C, xt: u64, ety: u64, pty: u64) -> u64 {
     if boxed_inline(&mut c, ety, pty) {
         // The block is freed once the payload is taken: the words are copied to the frame first.
-        get(&mut c, xt, "%rax");
-        o(&mut c, "leaq 8(%rax),%rax\n");
-        at := save(&mut c);
+        at := ptr_add_const(&mut c, xt, 8);
         return frame_copy(&mut c, at, pty);
     }
     eb := base_type(&mut c, ety);
     if inline_enum(&mut c, eb) {
         poff := enum_payload_off(&mut c, eb);
         if inline_payload(&mut c, ety, pty) {
+            c.mir_cov += 1;
             get(&mut c, xt, "%rax");
             if poff != 0 {
                 o(&mut c, "leaq ");
@@ -46995,6 +47159,11 @@ fn payload_load(c: &mut C, xt: u64, ety: u64, pty: u64) -> u64 {
                 o(&mut c, "(%rax),%rax\n");
             }
             slot := save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+                mir_bridge::emit_byte_offset_load(&mut c.mb, slot, xt, poff, t_p8, true, 0);
+            }
             c.interior.push(slot);
             return slot;
         }
@@ -47004,19 +47173,22 @@ fn payload_load(c: &mut C, xt: u64, ety: u64, pty: u64) -> u64 {
         }
         pw := narrow_width(&mut c, pty);
         if (pw == 8) && ((poff % 8) == 0) {
+            c.mir_cov += 1;
             get(&mut c, xt, "%rax");
             o(&mut c, "movq ");
             on(&mut c, poff);
             o(&mut c, "(%rax),%rax\n");
-            return save(&mut c);
+            slot := save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                t_u64 := c.mb.mod_mir.types.t_u64;
+                mir_bridge::emit_byte_offset_load(&mut c.mb, slot, xt, poff, t_u64, false, 0);
+            }
+            return slot;
         }
         mut pat := xt;
         if poff != 0 {
-            get(&mut c, xt, "%rax");
-            o(&mut c, "leaq ");
-            on(&mut c, poff);
-            o(&mut c, "(%rax),%rax\n");
-            pat = save(&mut c);
+            pat = ptr_add_const(&mut c, xt, poff);
         }
         mut signed := 0;
         if ty_kind(&mut c, pbase) == 18 {
@@ -47286,11 +47458,7 @@ fn retag_enum(c: &mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
             for j in count {
                 pj := field_type(&mut c, src, j);
                 next := label(&mut c);
-                get(&mut c, ftag, "%rax");
-                o(&mut c, "cmpq $");
-                on(&mut c, j);
-                o(&mut c, ",%rax\n");
-                jump(&mut c, "jne", next);
+                cmp_imm_branch(&mut c, ftag, j, "jne", mir::CC_NE, next);
                 mut made := 0;
                 if inline_payload(&mut c, src, pj) {
                     at := payload_load(&mut c, xt, src, pj);
@@ -47305,10 +47473,7 @@ fn retag_enum(c: &mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
                     pv := payload_load(&mut c, xt, src, pj);
                     made = invoke(&mut c, "rt_enum", two(tag, pv));
                 }
-                get(&mut c, made, "%rax");
-                o(&mut c, "movq %rax,");
-                stack_slot(&mut c, result);
-                c.out.push(10);
+                copy_slot_raw(&mut c, result, made);
                 jump(&mut c, "jmp", done);
                 mark(&mut c, next);
             }
@@ -47325,29 +47490,26 @@ fn retag_enum(c: &mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
                 pj := field_type(&mut c, src, j);
                 if boxed_inline(&mut c, src, pj) {
                     next := label(&mut c);
+                    c.mir_cov += 1;
                     get(&mut c, xt, "%rax");
                     o(&mut c, "cmpq $");
                     on(&mut c, j);
                     o(&mut c, ",(%rax)\n");
                     jump(&mut c, "jne", next);
-                    get(&mut c, xt, "%rax");
-                    o(&mut c, "leaq 8(%rax),%rax\n");
-                    at := save(&mut c);
+                    c.mir_cov -= 1;
+                    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                        mir_bridge::emit_mem_cmp_imm_branch(&mut c.mb, mir::CC_NE, xt, j, next, 0);
+                    }
+                    at := ptr_add_const(&mut c, xt, 8);
                     made := boxed_enum(&mut c, tag, at, ty, pj);
                     invoke(&mut c, "rt_free", one(xt));
-                    get(&mut c, made, "%rax");
-                    o(&mut c, "movq %rax,");
-                    stack_slot(&mut c, result);
-                    c.out.push(10);
+                    copy_slot_raw(&mut c, result, made);
                     jump(&mut c, "jmp", done);
                     mark(&mut c, next);
                 }
             }
             plain := invoke(&mut c, "rt_enum_retag", two(xt, tag));
-            get(&mut c, plain, "%rax");
-            o(&mut c, "movq %rax,");
-            stack_slot(&mut c, result);
-            c.out.push(10);
+            copy_slot_raw(&mut c, result, plain);
             mark(&mut c, done);
             return result;
         }
@@ -47364,11 +47526,7 @@ fn retag_enum(c: &mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
         for j in count {
             pj := field_type(&mut c, src, j);
             next := label(&mut c);
-            get(&mut c, ftag, "%rax");
-            o(&mut c, "cmpq $");
-            on(&mut c, j);
-            o(&mut c, ",%rax\n");
-            jump(&mut c, "jne", next);
+            cmp_imm_branch(&mut c, ftag, j, "jne", mir::CC_NE, next);
             pv := payload_load(&mut c, xt, src, pj);
             if inline_payload(&mut c, src, pj) {
                 c.interior.pop();
@@ -47391,14 +47549,17 @@ fn retag_enum(c: &mut C, xt: u64, tag: u64, ty: u64, from: u64) -> u64 {
             pj := field_type(&mut c, src, j);
             if boxed_inline(&mut c, src, pj) {
                 next := label(&mut c);
+                c.mir_cov += 1;
                 get(&mut c, xt, "%rax");
                 o(&mut c, "cmpq $");
                 on(&mut c, j);
                 o(&mut c, ",(%rax)\n");
                 jump(&mut c, "jne", next);
-                get(&mut c, xt, "%rax");
-                o(&mut c, "leaq 8(%rax),%rax\n");
-                from_at := save(&mut c);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_mem_cmp_imm_branch(&mut c.mb, mir::CC_NE, xt, j, next, 0);
+                }
+                from_at := ptr_add_const(&mut c, xt, 8);
                 enum_store_into(&mut c, n, tag, from_at, ety, pj);
                 invoke(&mut c, "rt_free", one(xt));
                 jump(&mut c, "jmp", done);
@@ -47572,7 +47733,9 @@ fn return_value(c: &mut C, slot: u64, ty: u64) {
     if framed(&mut c, ty) {
         frame_result(&mut c, slot, ty);
     } else {
+        c.mir_cov += 1;
         get(&mut c, slot, "%rax");
+        c.mir_cov -= 1;
     }
     return;
 }
@@ -47589,9 +47752,15 @@ fn frame_result(c: &mut C, slot: u64, ty: u64) {
         // Into the caller's words, whose address is also the returned value.
         if (8 < words) || ((exact % 8) != 0) {
             invoke(&mut c, "rt_copy_bytes", three(c.result_dest - 1, slot, imm(&mut c, exact)));
+            c.mir_cov += 1;
             get(&mut c, c.result_dest - 1, "%rax");
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_ret_slot(&mut c.mb, c.result_dest - 1, true, 0);
+            }
             return;
         }
+        c.mir_cov += 1;
         get(&mut c, slot, "%rcx");
         get(&mut c, c.result_dest - 1, "%rdx");
         for k in words {
@@ -47602,6 +47771,10 @@ fn frame_result(c: &mut C, slot: u64, ty: u64) {
             o(&mut c, "(%rdx)\n");
         }
         o(&mut c, "movq %rdx,%rax\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_ret_sret(&mut c.mb, c.result_dest - 1, slot, exact, 0);
+        }
         return;
     }
     if (words == 2) && is_simd(&mut c, ty) {
@@ -47627,12 +47800,22 @@ fn frame_result(c: &mut C, slot: u64, ty: u64) {
     }
     if words == 2 {
         dyn_result(&mut c);
+        c.mir_cov += 1;
         get(&mut c, src_slot, "%rcx");
         o(&mut c, "movq 8(%rcx),%rdx\nmovq (%rcx),%rax\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_ret_framed_words(&mut c.mb, src_slot, 2, 16, 0);
+        }
         return;
     }
+    c.mir_cov += 1;
     get(&mut c, src_slot, "%rcx");
     o(&mut c, "movq (%rcx),%rax\n");
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_ret_framed_words(&mut c.mb, src_slot, 1, 8, 0);
+    }
     return;
 }
 // A copy of the framed record at the address in `src`, in fresh frame slots of this site.
@@ -50842,6 +51025,7 @@ fn array_copy(c: &mut C, dst: u64, src: u64, bytes: u64) {
         invoke(&mut c, "rt_copy_bytes", three(dst, src, n));
         return;
     }
+    c.mir_cov += 1;
     get(&mut c, src, "%rcx");
     get(&mut c, dst, "%rdx");
     mut k := 0;
@@ -50859,6 +51043,10 @@ fn array_copy(c: &mut C, dst: u64, src: u64, bytes: u64) {
         o(&mut c, "(%rcx),%eax\nmovl %eax,");
         on(&mut c, k);
         o(&mut c, "(%rdx)\n");
+    }
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_memcpy_const(&mut c.mb, dst, src, bytes, 4, 0);
     }
     return;
 }
@@ -51905,8 +52093,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base: Val, update_at: u6
                     fty := field_type(&mut c, base_ty, k);
                     if needs_drop(&mut c, fty) {
                         old_v := field_load(&mut c, update_base.t, base_ty, k, 0);
-                        get(&mut c, old_v, "%rdi");
-                        drop_call(&mut c, fty);
+                        drop_slot_typed(&mut c, old_v, fty);
                     }
                 }
             }
@@ -52279,6 +52466,7 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
 // nothing writes into an enum's box in place (a retag allocates a new one).
 fn static_unit_variant(c: &mut C, k: u64) -> u64 {
     at := label(&mut c);
+    c.mir_cov += 1;
     if c.plat == 1 {
         o(&mut c, ".pushsection __DATA,__const\n");
     } else {
@@ -52291,7 +52479,12 @@ fn static_unit_variant(c: &mut C, k: u64) -> u64 {
     o(&mut c, "\n.quad 0\n.popsection\nleaq ");
     lname(&mut c, at);
     o(&mut c, "(%rip),%rax\n");
-    return save(&mut c);
+    slot := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_static_unit_variant(&mut c.mb, slot, k, 0);
+    }
+    return slot;
 }
 // Canonical specialization keys erase opaque body aliases and lift captured lifetimes
 // into fresh signature slots, disjoint from explicitly named function lifetimes.
@@ -54216,7 +54409,8 @@ fn emit_resolved_call(
     if dest != 0 {
         sent.push(dest);
     }
-    mir_call_ok := (dyn_entry == 0) && (dest == 0) && !framed(&mut c, ret) && (borrowed_object(&mut c, ret) == 0);
+    mir_call_framed := framed(&mut c, ret);
+    mir_call_ok := (dyn_entry == 0) && (borrowed_object(&mut c, ret) == 0) && !(mir_call_framed && (is_simd(&mut c, ret) || (record_words(&mut c, base_type(&mut c, ret)) == 0)));
     if mir_call_ok { c.mir_cov += 1; }
     area := load_call_args(&mut c, &sent, 0);
     if dyn_entry != 0 {
@@ -54255,11 +54449,24 @@ fn emit_resolved_call(
     if (c.quiet == 0) && mir_call_ok && mir_bridge::in_func(&c.mb) {
         mut m_atys := u64[];
         for ai in argtypes.len() {
-            m_atys.push(mir_ty(&mut c, argtypes[ai]));
+            m_atys.push(mir_abi_ty(&mut c, argtypes[ai]));
         }
-        m_ret := mir_ty(&mut c, ret);
+        if dest != 0 {
+            m_atys.push(c.mb.mod_mir.types.t_ptr_u8);
+        }
+        m_ret := mir_ret_ty(&mut c, ret);
         m_callee := mangle_name(&mut c, destination, symbol);
-        mir_bridge::emit_call(&mut c.mb, slot, m_ret, m_callee, &sent, &m_atys, 0, 0);
+        if mir_call_framed && (dest == 0) {
+            m_words := record_words(&mut c, base_type(&mut c, ret));
+            m_align := type_align(&mut c, ret);
+            mir_bridge::emit_call_to_frame(&mut c.mb, slot, m_words, m_align, m_ret, m_callee, &sent, &m_atys, 0, 0);
+        } else {
+            m_slot_ty := if dest != 0 { c.mb.mod_mir.types.t_ptr_u8 } else { mir_ty(&mut c, ret) };
+            if m_slot_ty != c.mb.mod_mir.types.t_void {
+                _ := mir_bridge::ensure_slot(&mut c.mb, slot, m_slot_ty, 0);
+            }
+            mir_bridge::emit_call(&mut c.mb, slot, m_ret, m_callee, &sent, &m_atys, 0, 0);
+        }
     }
     own(&mut c, slot, ret);
     shape_pair_result(&mut c, slot, ret);
@@ -61200,6 +61407,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             if (ty_kind(&mut c, base_type(&mut c, want)) == 20) && (closure_record(&mut c, want) == want)
                 && (closure_record(&mut c, inner) != inner) && direct(&mut c, inner) {
                 word := fresh(&mut c);
+                c.mir_cov += 1;
                 get(&mut c, v.t, "%rax");
                 o(&mut c, "movq %rax,");
                 stack_slot(&mut c, word);
@@ -61210,6 +61418,12 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
                 // checked source and its loans.
                 stack_slot(&mut c, v.t);
                 c.out.push(10);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    t_u64 := c.mb.mod_mir.types.t_u64;
+                    mir_bridge::emit_copy_slot(&mut c.mb, word, v.t, t_u64, 0);
+                    mir_bridge::emit_addr_of_slot(&mut c.mb, v.t, word, t_u64, false, 0);
+                }
                 return val(v.t, expected);
             }
             if (ty_kind(&mut c, inner) == 38)
@@ -61229,16 +61443,22 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
                     hops += 1;
                 }
                 if depth_ok {
+                    extra_hop := (!framed(&mut c, want) && direct(&mut c, want)).u64();
+                    c.mir_cov += 1;
                     get(&mut c, v.t, "%rax");
                     for hi in hops {
                         o(&mut c, "movq (%rax),%rax\n");
                     }
-                    if !framed(&mut c, want) && direct(&mut c, want) {
+                    if extra_hop != 0 {
                         o(&mut c, "movq (%rax),%rax\n");
                     }
                     o(&mut c, "movq %rax,");
                     stack_slot(&mut c, v.t);
                     c.out.push(10);
+                    c.mir_cov -= 1;
+                    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                        mir_bridge::emit_ptr_deref_chain(&mut c.mb, v.t, v.t, hops + extra_hop, 0);
+                    }
                     return val(v.t, expected);
                 }
             }
@@ -64760,8 +64980,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
                 ok_t := ok_u.t;
                 move_out(&mut c, val(ok_t, ret));
                 cleanup(&mut c, 0);
-                return_value(&mut c, ok_t, ret);
-                o(&mut c, "leave\nret\n");
+                return_and_leave(&mut c, ok_t, ret);
                 c.terminated = 1;
             }
             if (c.terminated == 0) && (ret != 1) {
@@ -64775,12 +64994,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
             validate_return(&mut c, val(v.t, v.ty));
             move_out(&mut c, val(v.t, v.ty));
             cleanup(&mut c, 0);
-            if framed(&mut c, v.ty) {
-                frame_result(&mut c, v.t, v.ty);
-            } else {
-                get(&mut c, v.t, "%rax");
-            }
-            o(&mut c, "leave\nret\n");
+            return_and_leave(&mut c, v.t, v.ty);
             c.terminated = 1;
         }
         if c.terminated == 0 {
@@ -66752,8 +66966,7 @@ fn pattern_loop(
         ownership::restore(&mut c.check, &nomatch_entry);
         // A subject reached through a reference belongs to its owner.
         if scrut_byref == 0 {
-            get(&mut c, scrutinee, "%rdi");
-            drop_call(&mut c, scrutty);
+            drop_slot_typed(&mut c, scrutinee, scrutty);
         }
         cleanup(&mut c, loopmark);
         pop_resources(&mut c, loopmark);
@@ -70386,25 +70599,29 @@ fn option_pop_in_place(c: &mut C, xt: u64, width: u64, ty: u64) -> Val {
     slot := frame_alloc(&mut c, enum_words(&mut c, bopt));
     mut at := slot;
     if poff != 0 {
-        get(&mut c, slot, "%rax");
-        o(&mut c, "leaq ");
-        on(&mut c, poff);
-        o(&mut c, "(%rax),%rax\n");
-        at = save(&mut c);
+        at = ptr_add_const(&mut c, slot, poff);
     }
     had := apply(&mut c, "rt_popw_quiet_into", three(xt, imm(&mut c, width), at));
     if nk == 0 {
+        c.mir_cov += 1;
         get(&mut c, had, "%rax");
         if some == 0 {
             o(&mut c, "xorq $1,%rax\n");
         }
         tag := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            if some == 0 {
+                mir_bridge::emit_xor_imm(&mut c.mb, tag, had, 1, 0);
+            } else {
+                t_u64 := c.mb.mod_mir.types.t_u64;
+                mir_bridge::emit_copy_slot(&mut c.mb, tag, had, t_u64, 0);
+            }
+        }
         sized_store(&mut c, slot, tag, tag_size);
     } else {
         done := label(&mut c);
-        get(&mut c, had, "%rax");
-        o(&mut c, "testq %rax,%rax\n");
-        jump(&mut c, "jnz", done);
+        branch_if_nz(&mut c, had, true, done);
         enum_store_into(&mut c, slot, imm(&mut c, 1 - some), imm(&mut c, 0), opt, 1);
         mark(&mut c, done);
     }
@@ -70420,9 +70637,7 @@ fn pop_option(c: &mut C, had: u64, element: u64, ty: u64) -> Val {
             slot := frame_alloc(&mut c, enum_words(&mut c, base_type(&mut c, opt)));
             is_some := label(&mut c);
             done := label(&mut c);
-            get(&mut c, had, "%rax");
-            o(&mut c, "testq %rax,%rax\n");
-            jump(&mut c, "jnz", is_some);
+            branch_if_nz(&mut c, had, true, is_some);
             enum_store_into(&mut c, slot, imm(&mut c, 1 - some), imm(&mut c, 0), opt, 1);
             jump(&mut c, "jmp", done);
             mark(&mut c, is_some);
@@ -70434,14 +70649,18 @@ fn pop_option(c: &mut C, had: u64, element: u64, ty: u64) -> Val {
         }
         tag := imm(&mut c, some);
         empty := label(&mut c);
-        get(&mut c, had, "%rax");
-        o(&mut c, "testq %rax,%rax\n");
-        jump(&mut c, "jnz", empty);
+        branch_if_nz(&mut c, had, true, empty);
+        c.mir_cov += 1;
         o(&mut c, "movq $");
         on(&mut c, 1 - some);
         o(&mut c, ",");
         stack_slot(&mut c, tag);
         c.out.push(10);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_const_int(&mut c.mb, tag, t_u64, 1 - some, 0);
+        }
         mark(&mut c, empty);
         slot := enum_frame(&mut c, tag, element, opt, ty);
         own(&mut c, slot, opt);
@@ -71024,6 +71243,7 @@ fn enum_equality(c: &mut C, k: u64, left: Val, right: Val) -> Val {
     }
     mut t := 0;
     if typed_enum(&mut c, lty) != NO_TYPE {
+        c.mir_cov += 1;
         get(&mut c, right.t, "%rcx");
         get(&mut c, left.t, "%rax");
         if k == 258 {
@@ -71032,15 +71252,25 @@ fn enum_equality(c: &mut C, k: u64, left: Val, right: Val) -> Val {
             o(&mut c, "cmpq %rcx,%rax\nsetne %al\nmovzbq %al,%rax\n");
         }
         t = save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_icmp(&mut c.mb, t, if k == 258 { mir::CC_EQ } else { mir::CC_NE }, t_u64, left.t, right.t, 0);
+        }
     } else {
         eqv := structural_eq(&mut c, left.t, right.t, lty, 0);
         t = eqv;
         if k == 259 {
             zero := imm(&mut c, 0);
+            c.mir_cov += 1;
             get(&mut c, zero, "%rcx");
             get(&mut c, eqv, "%rax");
             o(&mut c, "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n");
             t = save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_icmp_imm(&mut c.mb, t, mir::CC_EQ, eqv, 0, 0);
+            }
         }
     }
     return val(t, bool_type(&mut c));
@@ -72488,7 +72718,7 @@ fn unwrap_failure(c: &mut C, unwrap: u64) {
         expect_failure(&mut c);
     } else {
         site_kind(&mut c, 6);
-        call_out(&mut c, "rt_abort");
+        abort_out(&mut c);
     }
 }
 fn propagate_inferred_result(c: &mut C, x: Val, unwrap: u64) -> Val {
@@ -72506,9 +72736,7 @@ fn propagate_inferred_result(c: &mut C, x: Val, unwrap: u64) -> Val {
     ptag := enum_tag_load(&mut c, xt, ty);
     success := label(&mut c);
     failure := label(&mut c);
-    get(&mut c, ptag, "%rax");
-    o(&mut c, "cmpq $0,%rax\n");
-    jump(&mut c, "je", success);
+    cmp_imm_branch(&mut c, ptag, 0, "je", mir::CC_EQ, success);
     jump(&mut c, "jmp", failure);
     before := ownership::snapshot(&c.check);
     mark(&mut c, failure);
@@ -72526,8 +72754,7 @@ fn propagate_inferred_result(c: &mut C, x: Val, unwrap: u64) -> Val {
         validate_return(&mut c, val(wt, result));
         move_out(&mut c, val(wt, result));
         exit_cleanup(&mut c, 0, 0, 1, 0, 0);
-        return_value(&mut c, wt, result);
-        o(&mut c, "leave\nret\n");
+        return_and_leave(&mut c, wt, result);
     } else {
         // Propagating `!U` into a closed `T |? F1 | F2 | ...`: switch on err_desc->type_id
         // and verify statically in err_solve that every possible error is in `{F1, F2, ...}`.
@@ -72558,11 +72785,16 @@ fn propagate_inferred_result(c: &mut C, x: Val, unwrap: u64) -> Val {
             fj := returned[j];
             d := ty_arg(&mut c, base_type(&mut c, fj));
             h := err_desc_hash(&c, d);
+            c.mir_cov += 1;
             get(&mut c, ae, "%rax");
             o(&mut c, "movq 8(%rax),%rax\nmovq 8(%rax),%rax\nmovabsq $");
             on(&mut c, h);
             o(&mut c, ",%rcx\ncmpq %rcx,%rax\n");
             jump(&mut c, "jne", next);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_err_desc_hash_branch(&mut c.mb, ae, h, next, 0);
+            }
             unpacked := unbox_error(&mut c, ae, fj);
             tag := imm(&mut c, j);
             mut payload := unpacked.t;
@@ -72580,11 +72812,10 @@ fn propagate_inferred_result(c: &mut C, x: Val, unwrap: u64) -> Val {
             validate_return(&mut c, val(out, result));
             move_out(&mut c, val(out, result));
             exit_cleanup(&mut c, 0, 0, 1, 0, 0);
-            return_value(&mut c, out, result);
-            o(&mut c, "leave\nret\n");
+            return_and_leave(&mut c, out, result);
             mark(&mut c, next);
         }
-        call_out(&mut c, "rt_abort");
+        abort_out(&mut c);
     }
     ownership::restore(&mut c.check, &before);
     mark(&mut c, success);
@@ -72615,22 +72846,14 @@ fn propagate_closed_to_inferred(c: &mut C, x: Val) -> Val {
     ptag := enum_tag_load(&mut c, xt, ty);
     success := label(&mut c);
     failure := label(&mut c);
-    get(&mut c, ptag, "%rax");
-    o(&mut c, "cmpq $");
-    on(&mut c, s);
-    o(&mut c, ",%rax\n");
-    jump(&mut c, "jb", success);
+    cmp_imm_branch(&mut c, ptag, s, "jb", mir::CC_LT, success);
     jump(&mut c, "jmp", failure);
     before := ownership::snapshot(&c.check);
     mark(&mut c, failure);
     for i in s..args.len() {
         ownership::restore(&mut c.check, &before);
         next := label(&mut c);
-        get(&mut c, ptag, "%rax");
-        o(&mut c, "cmpq $");
-        on(&mut c, i);
-        o(&mut c, ",%rax\n");
-        jump(&mut c, "jne", next);
+        cmp_imm_branch(&mut c, ptag, i, "jne", mir::CC_NE, next);
         fi := args[i];
         ep := payload_load(&mut c, xt, ty, fi);
         move_out(&mut c, val(xt, ty));
@@ -72642,11 +72865,10 @@ fn propagate_closed_to_inferred(c: &mut C, x: Val) -> Val {
         validate_return(&mut c, val(wt, result));
         move_out(&mut c, val(wt, result));
         exit_cleanup(&mut c, 0, 0, 1, 0, 0);
-        return_value(&mut c, wt, result);
-        o(&mut c, "leave\nret\n");
+        return_and_leave(&mut c, wt, result);
         mark(&mut c, next);
     }
-    call_out(&mut c, "rt_abort");
+    abort_out(&mut c);
     ownership::restore(&mut c.check, &before);
     mark(&mut c, success);
     sty := success_members(&mut c, ty);
@@ -72704,11 +72926,7 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
     ptag := enum_tag_load(&mut c, xt, ty);
     success := label(&mut c);
     failure := label(&mut c);
-    get(&mut c, ptag, "%rax");
-    o(&mut c, "cmpq $");
-    on(&mut c, s);
-    o(&mut c, ",%rax\n");
-    jump(&mut c, "jb", success);
+    cmp_imm_branch(&mut c, ptag, s, "jb", mir::CC_LT, success);
     jump(&mut c, "jmp", failure);
     // Failure path.
     before := ownership::snapshot(&c.check);
@@ -72719,11 +72937,7 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
         for i in s..args.len() {
             ownership::restore(&mut c.check, &before);
             next := label(&mut c);
-            get(&mut c, ptag, "%rax");
-            o(&mut c, "cmpq $");
-            on(&mut c, i);
-            o(&mut c, ",%rax\n");
-            jump(&mut c, "jne", next);
+            cmp_imm_branch(&mut c, ptag, i, "jne", mir::CC_NE, next);
             target := imm(&mut c, failure_targets[i - s]);
             move_out(&mut c, val(xt, ty));
             source := place_of(&mut c, xt);
@@ -72738,11 +72952,10 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
             validate_return(&mut c, val(ns, result));
             move_out(&mut c, val(ns, result));
             exit_cleanup(&mut c, 0, 0, 1, 0, 0);
-            return_value(&mut c, ns, result);
-            o(&mut c, "leave\nret\n");
+            return_and_leave(&mut c, ns, result);
             mark(&mut c, next);
         }
-        call_out(&mut c, "rt_abort");
+        abort_out(&mut c);
     }
     ownership::restore(&mut c.check, &before);
     // Success path.
@@ -72816,8 +73029,7 @@ fn return_none(c: &mut C) {
     own(&mut c, returned, result);
     move_out(&mut c, val(returned, result));
     exit_cleanup(&mut c, 0, 0, 1, 0, 0);
-    return_value(&mut c, returned, result);
-    o(&mut c, "leave\nret\n");
+    return_and_leave(&mut c, returned, result);
     return;
 }
 // `?` returns the failure of a `T?`, `E!T` or `!T`; `unwrap` 2 is `x.expect(reason)` and 1 a map
@@ -72844,12 +73056,8 @@ fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
     k := success_variant(&mut c, d);
     failure := 1 - k;
     ptag := enum_tag_load(&mut c, xt, x.ty);
-    get(&mut c, ptag, "%rax");
-    o(&mut c, "cmpq $");
-    on(&mut c, k);
-    o(&mut c, ",%rax\n");
     ok := label(&mut c);
-    jump(&mut c, "je", ok);
+    cmp_imm_branch(&mut c, ptag, k, "je", mir::CC_EQ, ok);
     before := ownership::snapshot(&c.check);
     if unwrap != 0 {
         unwrap_failure(&mut c, unwrap);
@@ -72865,8 +73073,7 @@ fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
             validate_return(&mut c, val(xt, x.ty));
             move_out(&mut c, val(xt, x.ty));
             exit_cleanup(&mut c, 0, 0, 1, 0, 0);
-            return_value(&mut c, xt, x.ty);
-            o(&mut c, "leave\nret\n");
+            return_and_leave(&mut c, xt, x.ty);
         }
     }
     mark(&mut c, ok);
@@ -72949,20 +73156,12 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
     ctag := enum_tag_load(&mut c, xt, ty);
     failure := label(&mut c);
     end := label(&mut c);
-    get(&mut c, ctag, "%rax");
     if shape == 1 {
-        o(&mut c, "cmpq $0,%rax\n");
-        jump(&mut c, "jne", failure);
+        cmp_imm_branch(&mut c, ctag, 0, "jne", mir::CC_NE, failure);
     } else if shape == 2 {
-        o(&mut c, "cmpq $");
-        on(&mut c, s);
-        o(&mut c, ",%rax\n");
-        jump(&mut c, "jae", failure);
+        cmp_imm_branch(&mut c, ctag, s, "jae", mir::CC_GE, failure);
     } else {
-        o(&mut c, "cmpq $");
-        on(&mut c, k);
-        o(&mut c, ",%rax\n");
-        jump(&mut c, "jne", failure);
+        cmp_imm_branch(&mut c, ctag, k, "jne", mir::CC_NE, failure);
     }
     before := ownership::snapshot(&c.check);
     // Success: the payload, out of the left value, into the join word.
@@ -78198,8 +78397,7 @@ fn miss_discharges(c: &mut C, xty: u64, k: u64) -> bool {
 // A by-value arm takes the whole value and drops it at once (its parts hold no obligation).
 fn consume_now(c: &mut C, xt: u64, ty: u64) {
     move_out(&mut c, val(xt, ty));
-    get(&mut c, xt, "%rdi");
-    drop_call(&mut c, ty);
+    drop_slot_typed(&mut c, xt, ty);
     return;
 }
 fn wild_discharges(c: &mut C, xty: u64, hit: &u64[]) -> bool {
@@ -78361,11 +78559,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
     before := ownership::snapshot(&c.check);
     no := label(&mut c);
     end := label(&mut c);
-    get(&mut c, tag, "%rax");
-    o(&mut c, "cmpq $");
-    on(&mut c, k);
-    o(&mut c, ",%rax\n");
-    jump(&mut c, "jne", no);
+    cmp_imm_branch(&mut c, tag, k, "jne", mir::CC_NE, no);
     mark := c.locals.len();
     mut payloads := c.resources.len();
     // The bindings' scope is the body, not the block around the `if let`: a later binding of the same
@@ -78452,11 +78646,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             if c.raw == 0 {
                 materialise(&mut c, cx.t, cty);
             }
-            get(&mut c, ctag, "%rax");
-            o(&mut c, "cmpq $");
-            on(&mut c, ck);
-            o(&mut c, ",%rax\n");
-            jump(&mut c, "je", ok);
+            cmp_imm_branch(&mut c, ctag, ck, "je", mir::CC_EQ, ok);
             chain_miss(&mut c, payloads, &mut chain_misses, chain_no);
             mark(&mut c, ok);
             keep_ch := keep_copy_enum(&mut c, cx.t, cty);
@@ -78491,9 +78681,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             }
             cleanup(&mut c, ctests);
             pop_resources(&mut c, ctests);
-            get(&mut c, g.t, "%rax");
-            o(&mut c, "testq %rax,%rax\n");
-            jump(&mut c, "jnz", ok);
+            branch_if_nz(&mut c, g.t, true, ok);
             chain_miss(&mut c, payloads, &mut chain_misses, chain_no);
             mark(&mut c, ok);
         }
@@ -78514,8 +78702,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
     c.terminated = 0;
     if (byref == 0) && miss_discharges(&mut c, xty, k) {
         move_out(&mut c, val(xt, xty));
-        get(&mut c, xt, "%rdi");
-        drop_call(&mut c, xty);
+        drop_slot_typed(&mut c, xt, xty);
     }
     subject_missed(&mut c, tests, xt, xty);
     // The chain's later misses join here, with what they bound already dropped.
@@ -79429,12 +79616,13 @@ fn scalar_match(c: &mut C, s: Val, term: u8[], scrut_at: u64) {
                         khi = khi - 1;
                     }
                     ranged = true;
+                    width := high.wrap_sub(value);
+                    c.mir_cov += 1;
                     o(&mut c, "movabsq $");
                     on(&mut c, value);
                     o(&mut c, ",%rcx\n");
                     get(&mut c, xt, "%rax");
                     o(&mut c, "subq %rcx,%rax\n");
-                    width := high.wrap_sub(value);
                     if inclusive {
                         o(&mut c, "movq %rax,%rcx\nmovabsq $");
                         on(&mut c, width);
@@ -79445,6 +79633,10 @@ fn scalar_match(c: &mut C, s: Val, term: u8[], scrut_at: u64) {
                         on(&mut c, width);
                         o(&mut c, ",%rcx\ncmpq %rcx,%rax\n");
                         jump(&mut c, "jb", body);
+                    }
+                    c.mir_cov -= 1;
+                    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                        mir_bridge::emit_range_branch(&mut c.mb, xt, value, width, inclusive, true, body, 0);
                     }
                 } else {
                     ab_charge(&mut c, AB_COVERAGE, seen.len() + 1);
@@ -79473,12 +79665,17 @@ fn scalar_match(c: &mut C, s: Val, term: u8[], scrut_at: u64) {
                     row.push(khi);
                 }
                 if !ranged {
+                    c.mir_cov += 1;
                     o(&mut c, "movabsq $");
                     on(&mut c, value);
                     o(&mut c, ",%rcx\n");
                     get(&mut c, xt, "%rax");
                     o(&mut c, "cmpq %rcx,%rax\n");
                     jump(&mut c, "je", body);
+                    c.mir_cov -= 1;
+                    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                        mir_bridge::emit_cmp_imm_branch(&mut c.mb, mir::CC_EQ, xt, value, body, 0);
+                    }
                 }
                 alternatives += 1;
                 if !eat(&mut c, "|") {
@@ -79526,10 +79723,7 @@ fn scalar_match(c: &mut C, s: Val, term: u8[], scrut_at: u64) {
             }
             cleanup(&mut c, tests);
             pop_resources(&mut c, tests);
-            get(&mut c, g.t, "%rax");
-            o(&mut c, "testq %rax,%rax\n");
-            jump(&mut c, "jz", next);
-            if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, g.t, false, next, 0); }
+            branch_if_nz(&mut c, g.t, false, next);
             // The next arm starts from the state before or after the guard, whichever path reached it.
             after := ownership::snapshot(&c.check);
             mut merged := ownership::snapshot(&before);
@@ -79593,7 +79787,7 @@ fn scalar_match(c: &mut C, s: Val, term: u8[], scrut_at: u64) {
             }
         }
     }
-    call_out(&mut c, "rt_abort");
+    abort_out(&mut c);
     mark(&mut c, end);
     if have != 0 {
         ownership::restore(&mut c.check, &exits);
@@ -79797,8 +79991,7 @@ fn record_match(c: &mut C, sslot: u64, sty: u64, x: Val, byref: u64, refmode: u6
                 fty := field_type(&mut c, xty, k);
                 if needs_drop(&mut c, fty) {
                     value := field_load(&mut c, xt, xty, k, 0);
-                    get(&mut c, value, "%rdi");
-                    drop_call(&mut c, fty);
+                    drop_slot_typed(&mut c, value, fty);
                 }
             }
         }
@@ -79837,8 +80030,7 @@ fn record_match(c: &mut C, sslot: u64, sty: u64, x: Val, byref: u64, refmode: u6
         if byref != 0 {
             arm_scrutinee(&mut c, sslot, sty);
         } else {
-            get(&mut c, xt, "%rdi");
-            drop_call(&mut c, x.ty);
+            drop_slot_typed(&mut c, xt, x.ty);
         }
         arm_body(&mut c);
         eat(&mut c, ",");
@@ -80459,15 +80651,10 @@ fn let_else_stmt(c: &mut C) {
     // A miss leaves the value with its owner: the diverging `else` may return or inspect it.
     after_check := ownership::snapshot(&c.check);
     ok_lbl := label(&mut c);
-    get(&mut c, tag, "%rax");
-    o(&mut c, "cmpq $");
-    on(&mut c, k);
-    o(&mut c, ",%rax\n");
-    jump(&mut c, "je", ok_lbl);
+    cmp_imm_branch(&mut c, tag, k, "je", mir::CC_EQ, ok_lbl);
     if (byref == 0) && miss_discharges(&mut c, xty, k) {
         move_out(&mut c, val(xt, xty));
-        get(&mut c, xt, "%rdi");
-        drop_call(&mut c, xty);
+        drop_slot_typed(&mut c, xt, xty);
     }
     if byref == 0 {
         subject_missed(&mut c, tests, xt, xty);
@@ -81300,9 +81487,15 @@ fn statement_body(c: &mut C) {
                         if whole && (bytewise == 0) && (consume == 0) {
                             // The element's word, through the unchecked address.
                             at := invoke(&mut c, "rt_slotu", two(seq, i));
+                            c.mir_cov += 1;
                             get(&mut c, at, "%rax");
                             o(&mut c, "movq (%rax),%rax\n");
                             element = save(&mut c);
+                            c.mir_cov -= 1;
+                            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                                t_u64 := c.mb.mod_mir.types.t_u64;
+                                mir_bridge::emit_deref_load(&mut c.mb, element, at, t_u64, 0);
+                            }
                         } else {
                             element = invoke(&mut c, f.bytes(), two(seq, i));
                         }
@@ -81642,12 +81835,10 @@ fn statement_body(c: &mut C) {
         }
         expect(&mut c, ")");
         expect(&mut c, ";");
-        get(&mut c, v.t, "%rax");
-        o(&mut c, "testq %rax,%rax\n");
         ok := label(&mut c);
-        jump(&mut c, "jnz", ok);
+        branch_if_nz(&mut c, v.t, true, ok);
         site_kind(&mut c, 12);
-        call_out(&mut c, "rt_abort");
+        abort_out(&mut c);
         mark(&mut c, ok);
         // An assertion is a fact for the rest of the block, exactly as an `if` condition is for its
         // body - and a call inside it states nothing, since it may write what it names.
@@ -82316,9 +82507,16 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
     // An inline record that owns something is dropped in place before its words are replaced.
     if through != 0 && (!embedded || frame_drops(&mut c, fieldty)) {
         if needs_drop(&mut c, fieldty) {
+            c.mir_cov += 1;
             get(&mut c, target, "%rax");
-            o(&mut c, "movq (%rax),%rdi\n");
-            drop_call(&mut c, fieldty);
+            o(&mut c, "movq (%rax),%rax\n");
+            old_fv := save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                t_u64 := c.mb.mod_mir.types.t_u64;
+                mir_bridge::emit_deref_load(&mut c.mb, old_fv, target, t_u64, 0);
+            }
+            drop_slot_typed(&mut c, old_fv, fieldty);
         }
     }
     narrow_store := caddr_ty(&mut c, target) * through;
@@ -82351,9 +82549,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
                 ownership::initialize(&mut c.check, place);
             }
             if flag != 0 {
-                o(&mut c, "movq $1,");
-                stack_slot(&mut c, flag - 1);
-                c.out.push(10);
+                set_flag_one(&mut c, flag);
             }
         }
     } else {
@@ -82362,10 +82558,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
             // again while the binding still holds it (`prev = cur; cur = f(cur)`).
             materialise(&mut c, v.t, v.ty);
             copy := frame_copy(&mut c, v.t, v.ty);
-            get(&mut c, copy, "%rax");
-            o(&mut c, "movq %rax,");
-            stack_slot(&mut c, v.t);
-            c.out.push(10);
+            copy_slot_raw(&mut c, v.t, copy);
         }
         c.mir_cov += 1;
         get(&mut c, v.t, "%rax");
@@ -82386,9 +82579,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
                 ownership::initialize(&mut c.check, place);
             }
             if flag != 0 {
-                o(&mut c, "movq $1,");
-                stack_slot(&mut c, flag - 1);
-                c.out.push(10);
+                set_flag_one(&mut c, flag);
             }
         }
     }
@@ -82502,17 +82693,28 @@ fn settle_flex(c: &mut C, i: u64, value_ty: u64) -> u64 {
         narrow = f64_bits_to_f32_bits(narrow);
         if wide != narrow {
             done := label(&mut c);
+            c.mir_cov += 1;
             o(&mut c, "movabsq $");
             on(&mut c, wide);
             o(&mut c, ",%rcx\n");
             get(&mut c, id, "%rax");
             o(&mut c, "cmpq %rcx,%rax\n");
             jump(&mut c, "jne", done);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_cmp_imm_branch(&mut c.mb, mir::CC_NE, id, wide, done, 0);
+            }
+            c.mir_cov += 1;
             o(&mut c, "movabsq $");
             on(&mut c, narrow);
             o(&mut c, ",%rax\nmovq %rax,");
             stack_slot(&mut c, id);
             c.out.push(10);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                t_u64 := c.mb.mod_mir.types.t_u64;
+                mir_bridge::emit_const_int(&mut c.mb, id, t_u64, narrow, 0);
+            }
             mark(&mut c, done);
         }
     }
@@ -82688,8 +82890,7 @@ fn match_inferred_result(c: &mut C, x: Val, scrut_at: u64) {
             default = 1;
             mark := c.locals.len();
             payloads := c.resources.len();
-            get(&mut c, xt, "%rdi");
-            drop_call(&mut c, x.ty);
+            drop_slot_typed(&mut c, xt, x.ty);
             expect(&mut c, "=>");
             arm_body(&mut c);
             if c.terminated == 0 {
@@ -82741,9 +82942,7 @@ fn match_inferred_result(c: &mut C, x: Val, scrut_at: u64) {
                 fail(&mut c, "duplicate match arm");
             }
             matched_ok = 1;
-            get(&mut c, tag, "%rax");
-            o(&mut c, "cmpq $0,%rax\n");
-            jump(&mut c, "jne", next);
+            cmp_imm_branch(&mut c, tag, 0, "jne", mir::CC_NE, next);
             payload := payload_load(&mut c, xt, x.ty, ok_ty);
             own(&mut c, payload, ok_ty);
             source := place_of(&mut c, xt);
@@ -82761,9 +82960,7 @@ fn match_inferred_result(c: &mut C, x: Val, scrut_at: u64) {
                 fail(&mut c, "duplicate `anyerror` arm");
             }
             has_anyerror = 1;
-            get(&mut c, tag, "%rax");
-            o(&mut c, "cmpq $1,%rax\n");
-            jump(&mut c, "jne", next);
+            cmp_imm_branch(&mut c, tag, 1, "jne", mir::CC_NE, next);
             aety := anyerror_ty(&mut c);
             ae := payload_load(&mut c, xt, x.ty, aety);
             own(&mut c, ae, aety);
@@ -82783,16 +82980,19 @@ fn match_inferred_result(c: &mut C, x: Val, scrut_at: u64) {
             }
             matched_err_decls.push(ed);
             register_error_desc(&mut c, ed);
-            get(&mut c, tag, "%rax");
-            o(&mut c, "cmpq $1,%rax\n");
-            jump(&mut c, "jne", next);
+            cmp_imm_branch(&mut c, tag, 1, "jne", mir::CC_NE, next);
             ae := payload_load(&mut c, xt, x.ty, anyerror_ty(&mut c));
             h := err_desc_hash(&c, ed);
+            c.mir_cov += 1;
             get(&mut c, ae, "%rax");
             o(&mut c, "movq 8(%rax),%rax\nmovq 8(%rax),%rax\nmovabsq $");
             on(&mut c, h);
             o(&mut c, ",%rcx\ncmpq %rcx,%rax\n");
             jump(&mut c, "jne", next);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_err_desc_hash_branch(&mut c.mb, ae, h, next, 0);
+            }
             unpacked := unbox_error(&mut c, ae, pattern);
             free_enum_shell(&mut c, xt, x.ty);
             if binder.len() != 0 {
@@ -82841,7 +83041,7 @@ fn match_inferred_result(c: &mut C, x: Val, scrut_at: u64) {
                 ok_ty: ok_ty,
             });
         }
-        call_out(&mut c, "rt_abort");
+        abort_out(&mut c);
     }
     mark(&mut c, end);
     if have != 0 {
@@ -82939,9 +83139,7 @@ fn text_match(c: &mut C, s: Val, scrut_at: u64) {
                 lit := static_literal_view(&mut c, lit_want);
                 op := imm(&mut c, 258);
                 eq := invoke(&mut c, "rt_seq_cmp", three(op, xt, lit.t));
-                get(&mut c, eq, "%rax");
-                o(&mut c, "testq %rax,%rax\n");
-                jump(&mut c, "jnz", body);
+                branch_if_nz(&mut c, eq, true, body);
                 if !eat(&mut c, "|") {
                     break;
                 }
@@ -82974,10 +83172,7 @@ fn text_match(c: &mut C, s: Val, scrut_at: u64) {
             }
             cleanup(&mut c, tests);
             pop_resources(&mut c, tests);
-            get(&mut c, g.t, "%rax");
-            o(&mut c, "testq %rax,%rax\n");
-            jump(&mut c, "jz", next);
-            if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, g.t, false, next, 0); }
+            branch_if_nz(&mut c, g.t, false, next);
             after := ownership::snapshot(&c.check);
             mut merged := ownership::snapshot(&before);
             ownership::merge(&mut merged, &after);
@@ -83012,7 +83207,7 @@ fn text_match(c: &mut C, s: Val, scrut_at: u64) {
         }
         fail_at(&mut c, scrut_at, "non-exhaustive match: text needs a `_` arm (or a name) for the values no literal names");
     }
-    call_out(&mut c, "rt_abort");
+    abort_out(&mut c);
     mark(&mut c, end);
     if have != 0 {
         ownership::restore(&mut c.check, &exits);
@@ -83146,9 +83341,7 @@ fn arm_guard_release(c: &mut C, next: u64, before: &ownership::State, payloads: 
     pop_resources(&mut c, tests);
     if payloads < c.resources.len() {
         ok := label(&mut c);
-        get(&mut c, g.t, "%rax");
-        o(&mut c, "testq %rax,%rax\n");
-        jump(&mut c, "jnz", ok);
+        branch_if_nz(&mut c, g.t, true, ok);
         pass_state := ownership::snapshot(&c.check);
         cleanup(&mut c, payloads);
         fail_state := ownership::snapshot(&c.check);
@@ -83159,9 +83352,7 @@ fn arm_guard_release(c: &mut C, next: u64, before: &ownership::State, payloads: 
         ownership::merge(&mut merged, &fail_state);
         return merged;
     }
-    get(&mut c, g.t, "%rax");
-    o(&mut c, "testq %rax,%rax\n");
-    jump(&mut c, "jz", next);
+    branch_if_nz(&mut c, g.t, false, next);
     after := ownership::snapshot(&c.check);
     mut merged := ownership::snapshot(&before);
     ownership::merge(&mut merged, &after);
@@ -83412,12 +83603,17 @@ fn sub_pattern(c: &mut C, value: u64, ty: u64, next: u64, out: &mut u64[], names
     if is_bool(&mut c, ty) && (is(&mut c, "true") || is(&mut c, "false")) {
         v := is(&mut c, "true").u64();
         advance(&mut c);
+        c.mir_cov += 1;
         o(&mut c, "movabsq $");
         on(&mut c, v);
         o(&mut c, ",%rcx\n");
         get(&mut c, value, "%rax");
         o(&mut c, "cmpq %rcx,%rax\n");
         jump(&mut c, "jne", next);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_cmp_imm_branch(&mut c.mb, mir::CC_NE, value, v, next, 0);
+        }
         out.push(1);
         out.push(v);
         return;
@@ -83440,6 +83636,7 @@ fn sub_pattern(c: &mut C, value: u64, ty: u64, next: u64, out: &mut u64[], names
                 khi = khi - 1;
             }
         }
+        c.mir_cov += 1;
         o(&mut c, "movabsq $");
         on(&mut c, lo);
         o(&mut c, ",%rcx\n");
@@ -83448,6 +83645,10 @@ fn sub_pattern(c: &mut C, value: u64, ty: u64, next: u64, out: &mut u64[], names
         on(&mut c, khi - klo);
         o(&mut c, ",%rax\ncmpq %rcx,%rax\n");
         jump(&mut c, "jb", next);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_range_branch(&mut c.mb, value, lo, khi - klo, true, false, next, 0);
+        }
         out.push(2);
         out.push(klo);
         out.push(khi);
@@ -83463,8 +83664,7 @@ fn sub_pattern(c: &mut C, value: u64, ty: u64, next: u64, out: &mut u64[], names
         if !typed {
             tag = enum_tag_load(&mut c, value, ty);
         }
-        enum_tag_compare(&mut c, tag, typed, d, k);
-        jump(&mut c, "jne", next);
+        enum_tag_branch(&mut c, tag, typed, d, k, "jne", mir::CC_NE, next);
         out.push(3);
         out.push(k);
         if eat(&mut c, "(") {
@@ -83519,8 +83719,7 @@ fn enum_or_arm(
         } else if hit[k] != 0 {
             fail(&mut c, "unreachable match arm: an earlier arm already matches this variant");
         }
-        enum_tag_compare(&mut c, tag, typed, d, k);
-        jump(&mut c, "je", body);
+        enum_tag_branch(&mut c, tag, typed, d, k, "je", mir::CC_EQ, body);
     }
     jump(&mut c, "jmp", next);
     mark(&mut c, body);
@@ -83845,8 +84044,7 @@ fn match_statement(c: &mut C) {
             // `V(pattern)`: the payload is tested in place; nothing is taken from the value.
             pty := field_type(&mut c, x.ty, k);
             mut next := label(&mut c);
-            enum_tag_compare(&mut c, tag, typed, d, k);
-            jump(&mut c, "jne", next);
+            enum_tag_branch(&mut c, tag, typed, d, k, "jne", mir::CC_NE, next);
             payload := payload_load(&mut c, xt, x.ty, pty);
             expect(&mut c, "(");
             mut child := u64[];
@@ -83931,8 +84129,7 @@ fn match_statement(c: &mut C) {
         }
         pty := field_type(&mut c, x.ty, k);
         mut next := label(&mut c);
-        enum_tag_compare(&mut c, tag, typed, d, k);
-        jump(&mut c, "jne", next);
+        enum_tag_branch(&mut c, tag, typed, d, k, "jne", mir::CC_NE, next);
         // Without a binder the guard runs before anything is taken from the value. A binder seen by
         // the guard is a reference (`match &x`) or a copied scalar; a moved payload would already
         // be gone when the guard fails.
@@ -84086,7 +84283,7 @@ fn match_statement(c: &mut C) {
     if (default != 0) && (seen.len() == count) && !open {
         fail(&mut c, "unreachable _ arm (all variants are covered)");
     }
-    call_out(&mut c, "rt_abort");
+    abort_out(&mut c);
     mark(&mut c, end);
     if have != 0 {
         ownership::restore(&mut c.check, &exits);
@@ -93619,7 +93816,7 @@ pub fn main() -> u64 {
     // optimisation or assembly) so downstream modules can start right away. In --backend=llvm
     // (non-check), publication waits until record_lifted_sigs adds cross-module LLVM signatures.
     if (c.backend == 0) || (c.backend >= 2) || (c.check_only != 0) {
-        emit_rt := (c.check_only != 0) || (c.debug != 0) || (c.fast != 0);
+        emit_rt := (c.check_only != 0) || (c.debug != 0) || (c.fast != 0) || (c.backend >= 2);
         iface_emit_facts(&mut c, emit_rt);
     }
     if c.no_entry != 0 {

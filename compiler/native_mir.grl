@@ -172,6 +172,11 @@ fn emit_phi_copies(
             push_s(&mut out, ", %xmm0\nmovdqu %xmm0, ");
             push_slot(&mut out, val_off[dsts[0]]);
             out.push(10);
+        } else if (dty < tt.items.len()) && (tt.items[dty].kind == mir::MT_STRUCT) && (tt.items[dty].size == 16) {
+            push_load_val(&mut out, val_off[srcs[0]], "%rax");
+            push_store_val(&mut out, "%rax", val_off[dsts[0]]);
+            push_load_val(&mut out, val_off[srcs[0]] - 8, "%rax");
+            push_store_val(&mut out, "%rax", val_off[dsts[0]] - 8);
         } else {
             push_load_val(&mut out, val_off[srcs[0]], "%rax");
             push_store_val(&mut out, "%rax", val_off[dsts[0]]);
@@ -179,7 +184,7 @@ fn emit_phi_copies(
         return;
     }
 
-    // Phase 1: snapshot all sources into scratch slots `[scratch_off + i*16]`
+    // Phase 1: snapshot all sources into scratch slots `[scratch_off - i*16]`
     for i in n {
         dty := f.insts[dsts[i] - 1].ty;
         stmp := scratch_off - i * 16;
@@ -189,6 +194,11 @@ fn emit_phi_copies(
             push_s(&mut out, ", %xmm0\nmovdqu %xmm0, ");
             push_slot(&mut out, stmp);
             out.push(10);
+        } else if (dty < tt.items.len()) && (tt.items[dty].kind == mir::MT_STRUCT) && (tt.items[dty].size == 16) {
+            push_load_val(&mut out, val_off[srcs[i]], "%rax");
+            push_store_val(&mut out, "%rax", stmp);
+            push_load_val(&mut out, val_off[srcs[i]] - 8, "%rax");
+            push_store_val(&mut out, "%rax", stmp - 8);
         } else {
             push_load_val(&mut out, val_off[srcs[i]], "%rax");
             push_store_val(&mut out, "%rax", stmp);
@@ -204,6 +214,11 @@ fn emit_phi_copies(
             push_s(&mut out, ", %xmm0\nmovdqu %xmm0, ");
             push_slot(&mut out, val_off[dsts[i]]);
             out.push(10);
+        } else if (dty < tt.items.len()) && (tt.items[dty].kind == mir::MT_STRUCT) && (tt.items[dty].size == 16) {
+            push_load_val(&mut out, stmp, "%rax");
+            push_store_val(&mut out, "%rax", val_off[dsts[i]]);
+            push_load_val(&mut out, stmp - 8, "%rax");
+            push_store_val(&mut out, "%rax", val_off[dsts[i]] - 8);
         } else {
             push_load_val(&mut out, stmp, "%rax");
             push_store_val(&mut out, "%rax", val_off[dsts[i]]);
@@ -507,6 +522,9 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
             if (op == mir::OP_CONST_NULL) || (op == mir::OP_CONST_UNDEF) {
                 push_s(&mut out, "xorq %rax, %rax\n");
                 push_store_val(&mut out, "%rax", dst);
+                if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_STRUCT) && (tt.items[ty].size == 16) {
+                    push_store_val(&mut out, "%rax", dst - 8);
+                }
                 continue;
             }
             if (op == mir::OP_GLOBAL_ADDR) || (op == mir::OP_FUNC_ADDR) {
@@ -519,6 +537,10 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
             if op == mir::OP_COPY {
                 push_load_val(&mut out, val_off[inst.a], "%rax");
                 push_store_val(&mut out, "%rax", dst);
+                if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_STRUCT) && (tt.items[ty].size == 16) {
+                    push_load_val(&mut out, val_off[inst.a] - 8, "%rax");
+                    push_store_val(&mut out, "%rax", dst - 8);
+                }
                 continue;
             }
 
@@ -770,8 +792,21 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
             if op == mir::OP_ICMP {
                 oty := f.insts[inst.a - 1].ty;
                 signed := (oty < tt.items.len()) && tt.items[oty].signed;
+                obits := if (oty < tt.items.len()) && ((tt.items[oty].kind == mir::MT_INT) || (tt.items[oty].kind == mir::MT_BOOL) || (tt.items[oty].kind == mir::MT_CHAR)) { tt.items[oty].bits } else { 64 };
                 push_load_val(&mut out, val_off[inst.a], "%rax");
                 push_load_val(&mut out, val_off[inst.b], "%rcx");
+                if obits < 64 {
+                    if signed {
+                        if obits == 8 { push_s(&mut out, "movsbq %al, %rax\nmovsbq %cl, %rcx\n"); }
+                        else if obits == 16 { push_s(&mut out, "movswq %ax, %rax\nmovswq %cx, %rcx\n"); }
+                        else if obits == 32 { push_s(&mut out, "movslq %eax, %rax\nmovslq %ecx, %rcx\n"); }
+                    } else {
+                        if obits == 1 { push_s(&mut out, "andq $1, %rax\nandq $1, %rcx\n"); }
+                        else if obits == 8 { push_s(&mut out, "movzbl %al, %eax\nmovzbl %cl, %ecx\n"); }
+                        else if obits == 16 { push_s(&mut out, "movzwl %ax, %eax\nmovzwl %cx, %ecx\n"); }
+                        else if obits == 32 { push_s(&mut out, "movl %eax, %eax\nmovl %ecx, %ecx\n"); }
+                    }
+                }
                 push_s(&mut out, "cmpq %rcx, %rax\n");
                 push_setcc(&mut out, inst.imm, signed);
                 push_s(&mut out, "movzbl %al, %eax\n");
@@ -796,10 +831,16 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                     else if sbits == 32 { push_s(&mut out, "movslq %eax, %rax\n"); }
                 } else if op == mir::OP_TRUNC {
                     dbits := tt.items[ty].bits;
-                    if dbits == 1 { push_s(&mut out, "andq $1, %rax\n"); }
-                    else if dbits == 8 { push_s(&mut out, "movzbl %al, %eax\n"); }
-                    else if dbits == 16 { push_s(&mut out, "movzwl %ax, %eax\n"); }
-                    else if dbits == 32 { push_s(&mut out, "movl %eax, %eax\n"); }
+                    if tt.items[ty].signed {
+                        if dbits == 8 { push_s(&mut out, "movsbq %al, %rax\n"); }
+                        else if dbits == 16 { push_s(&mut out, "movswq %ax, %rax\n"); }
+                        else if dbits == 32 { push_s(&mut out, "movslq %eax, %rax\n"); }
+                    } else {
+                        if dbits == 1 { push_s(&mut out, "andq $1, %rax\n"); }
+                        else if dbits == 8 { push_s(&mut out, "movzbl %al, %eax\n"); }
+                        else if dbits == 16 { push_s(&mut out, "movzwl %ax, %eax\n"); }
+                        else if dbits == 32 { push_s(&mut out, "movl %eax, %eax\n"); }
+                    }
                 }
                 push_store_val(&mut out, "%rax", dst);
                 continue;
@@ -1188,7 +1229,7 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                 push_load_val(&mut out, val_off[inst.a], "%rax");
                 push_load_val(&mut out, val_off[inst.b], "%rcx");
                 push_load_val(&mut out, val_off[inst.c], "%rdx");
-                push_s(&mut out, "testq %rax, %rax\ncmovne %rcx, %rdx\n");
+                push_s(&mut out, "testq %rax, %rax\ncmovneq %rcx, %rdx\n");
                 push_store_val(&mut out, "%rdx", dst);
                 continue;
             }
@@ -1286,6 +1327,9 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                         else { push_s(&mut out, "movsd %xmm0, "); }
                         push_slot(&mut out, dst);
                         out.push(10);
+                    } else if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_STRUCT) && (tt.items[ty].size == 16) {
+                        push_store_val(&mut out, "%rax", dst);
+                        push_store_val(&mut out, "%rdx", dst - 8);
                     } else {
                         push_store_val(&mut out, "%rax", dst);
                     }
@@ -1418,6 +1462,9 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                     else { push_s(&mut out, "movsd "); }
                     push_slot(&mut out, val_off[blk.term_a]);
                     push_s(&mut out, ", %xmm0\n");
+                } else if (f.ret_ty < tt.items.len()) && (tt.items[f.ret_ty].kind == mir::MT_STRUCT) && (tt.items[f.ret_ty].size == 16) {
+                    push_load_val(&mut out, val_off[blk.term_a], "%rax");
+                    push_load_val(&mut out, val_off[blk.term_a] - 8, "%rdx");
                 } else {
                     push_load_val(&mut out, val_off[blk.term_a], "%rax");
                 }
