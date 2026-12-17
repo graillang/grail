@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Clarify `fs::write_atomic` failures: directory sync can report an error
+  after publication. Preserve the first error and leave a reused temporary name alone.
+
 - Add `Thread.is_finished()` for nonblocking polling after normal return
   or contained failure. `try_join` still consumes the handle and reports the outcome.
 

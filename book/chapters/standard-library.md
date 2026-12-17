@@ -288,8 +288,13 @@ fn main() {
 ```
 
 `write_atomic` writes beside the destination, syncs the data to disk, renames over the destination
-and syncs the directory, so a reader sees the old file or the new one and never a half-written one -
-even after a crash. `walk` is depth first with each directory's entries in byte
+and syncs the directory where supported. A reader sees the old file or the new one, never a
+half-written file. An error **does not mean the old file is still there**. If the last sync fails,
+the rename has already happened but might not survive a crash. Before retrying an update such
+as appending a record, check which version is present. Reading it back checks visibility, not
+durability.
+
+`walk` is depth first with each directory's entries in byte
 order; a symbolic link is an entry of its own and is not followed unless
 `fs::WalkOptions::new().follow_links(true)` says so, and a directory that repeats one already on the
 path is not entered, so a link back to its own directory cannot run away. `metadata` reports the type,

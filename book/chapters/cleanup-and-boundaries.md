@@ -280,7 +280,9 @@ file.close()?;
 
 `close` consumes the file even when it fails. Moving the last line inside the block would
 leave the earlier `errdefer` armed, asking it to close an already consumed file (E0006).
-See `fs::write_atomic` for the same pattern around a rename.
+`fs::write_atomic` uses a second, outer block to remove its temporary file on error.
+That block ends at rename, **before** syncing the directory. After a successful rename the
+temporary name can already belong to someone else, even if the directory sync later fails.
 
 ### Which stack owns cleanup?
 
