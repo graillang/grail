@@ -71,6 +71,9 @@ GRAIL_BACKEND=llvm bun tools/test-native.mjs --jobs 3 --filter "$small"
   qualification. The next acceptance test is a clean **check → build → check** comparison
   on the 61 sync cases plus the capture probes, not a change to the historical baseline.
 
+**Follow-up:** [consuming callback implementation and verification](../audit47/README.md)
+records the cold-check comparison, transfer controls and the new expected delta.
+
 ## Original work order
 
 1. Fix text splitting and pool result transport independently. Test the properties callers
