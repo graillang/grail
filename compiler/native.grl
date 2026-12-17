@@ -20,8 +20,8 @@ use asm_x86;
 use interp;
 
 // Direct Linux native compiler: one checked word stream, target instruction selection in machine.grl.
-// Usage: native OUT.s ENTRY.grl [MODULE.grl...]. The first public function of the
-// first file is the entry; it takes nothing or argv[1] as a byte view. Move/initialization
+// Usage: native OUT.s ENTRY.grl [MODULE.grl...]. The first file's main takes
+// nothing, argv[1] as a byte view, or the process authority::Root. Move/initialization
 // checks, loans/lifetimes, captured-storage writeback and deterministic drops are active.
 // Generic types/functions use typed specialization. Include runtime.grl as source.
 // Type ids: 0 u64, 1 unit, 2 bytes, 3 string, 4 view; others are interned below. Id 0 is a real
@@ -32589,7 +32589,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
             if (1 < count) || (typecount != 0) {
                 fail(
                     &mut c,
-                    "main needs zero arguments or one readonly byte view and no type parameters"
+                    "main needs no type parameters and at most one argument (readonly byte view or authority::Root)"
                 );
             }
         }
@@ -33417,11 +33417,6 @@ fn func(c: &mut C, pass: u64, public: u64) {
     }
     return;
 }
-// Whether a function with `count` parameters starting at `first` can be the program's entry when it
-// was picked rather than written as `main`: no parameter, or the one readonly byte view argv is.
-// A library's first public function is usually neither, and picking it made the build fail at the
-// entry check - located wherever the compiler had last read, often an imported interface - instead
-// of saying the program has no `main`.
 fn interface_declaration(c: &mut C, pass: u64) {
     if c.raw != 0 {
         fail(&mut c, "unsafe runtime cannot publish safe interfaces");
@@ -40651,6 +40646,11 @@ fn toplevel(c: &mut C, pass: u64) {
             fail(&mut c, "the darwin module requires a macos-x86_64 or macos-aarch64 target");
         }
     }
+    // Module identity also grants access to private fields. Never let another source
+    // join the trusted authority module and manufacture a Root, grant or socket.
+    if (pass == 1) && same(m, "authority") && (in_std_dir(&c, input_path(&c, c.file)) == 0) {
+        fail(&mut c, "module `authority` is reserved for the standard library");
+    }
     c.module = m;
     c.host_optin = 0;
     if pass != 3 {
@@ -42817,25 +42817,8 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
             }
         }
     }
-    mut boundary: u64 = 0;
-    if same(c.module, "authority") && std_file {
-        is_root_forge := same(display, "environment") || same(display, "authority::environment")
-            || same(display, "open") || same(display, "open_read") || same(display, "open_write")
-            || same(display, "process") || same(display, "sockets") || same(display, "env")
-            || same(display, "Authority::open") || same(display, "Authority::open_read") || same(display, "Authority::open_write")
-            || same(display, "Authority::process") || same(display, "Authority::sockets") || same(display, "Authority::env")
-            || same(display, "authority::open") || same(display, "authority::open_read") || same(display, "authority::open_write")
-            || same(display, "authority::process") || same(display, "authority::sockets") || same(display, "authority::env")
-            || same(display, "authority::Authority::open") || same(display, "authority::Authority::open_read")
-            || same(display, "authority::Authority::open_write") || same(display, "authority::Authority::process")
-            || same(display, "authority::Authority::sockets") || same(display, "authority::Authority::env");
-        if is_root_forge {
-            boundary = 2;
-        } else {
-            boundary = 1;
-        }
-    }
-    c.fx_host_boundary[k] = boundary;
+    // All public OS operations here require an explicit Root, grant or handle.
+    c.fx_host_boundary[k] = (same(c.module, "authority") && std_file).u64();
     if (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && !std_file {
         c.fx_host_denied[k] = 1;
     } else {
@@ -43837,9 +43820,7 @@ fn fx_solve(c: &mut C) {
         c.fx_panic[i] = c.fx_own_panic[i];
         c.fx_block[i] = c.fx_own_block[i];
         c.fx_suspend[i] = c.fx_own_suspend[i];
-        if c.fx_host_boundary[i] == 2 {
-            c.fx_host[i] = 2;
-        } else if c.fx_host_boundary[i] != 0 {
+        if c.fx_host_boundary[i] != 0 {
             c.fx_host[i] = 0;
         } else {
             c.fx_host[i] = c.fx_own_host[i];
@@ -43967,15 +43948,7 @@ fn fx_solve(c: &mut C) {
             db[from] = 1;
             set = 1;
         }
-        if c.fx_host_boundary[from] == 2 {
-            // Root-authority constructors forge an ambient grant: denied in `@no_host` (bit 2),
-            // permitted in `--deny-ambient-host` entrypoints (bit 1 stays clear).
-            if (c.fx_host[from] & 2) == 0 {
-                c.fx_host[from] = c.fx_host[from] | 2;
-                dh[from] = 1;
-                set = 1;
-            }
-        } else if c.fx_host_boundary[from] == 0 {
+        if c.fx_host_boundary[from] == 0 {
             mut ho := 0;
             if fx_is_host_root(name[off..]) {
                 ho = 1;
@@ -45005,7 +44978,7 @@ fn fx_report(c: &mut C) {
         if (k >= c.fx_host_denied.len()) || (c.fx_body[k] == 0) || (c.fx_host_denied[k] == 0) {
             continue;
         }
-        has_ambient := (c.fx_host[k] & 1) != 0;
+        has_ambient := c.fx_host[k] != 0;
         has_ind := c.fx_host_ind[k] != 0;
         if !has_ambient && !has_ind {
             continue;
@@ -90168,11 +90141,8 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
             if affine != 0 {
                 push_bytes(&mut p.rtext, " holds-affine-across-suspension");
             }
-            if (host_fx & 1) != 0 {
+            if host_fx != 0 {
                 push_bytes(&mut p.rtext, " host");
-            }
-            if (host_fx & 2) != 0 {
-                push_bytes(&mut p.rtext, " host-root");
             }
         }
         if p.phase == 2 {
@@ -93692,11 +93662,17 @@ pub fn main() -> u64 {
         push_bytes(&mut said, "`");
         fail_in_file(&mut c, entry_file, entry_pos, said);
     }
+    mut root_entry := false;
     if count == 1 {
         param := c.params[first];
-        mode := ty_mode(&mut c, param);
-        if ty_kind(&mut c, param) != 5 || mode != 0 {
-            fail(&mut c, "executable entry requires readonly argv view");
+        if ty_kind(&mut c, param) == 8 {
+            d := type_decl(&c, param);
+            if same(c.decls[d].module, "authority") && same(c.decls[d].name, "Root") {
+                root_entry = framable(&mut c, param) && (record_bytes(&mut c, param) == 8);
+            }
+        }
+        if !root_entry && ((ty_kind(&mut c, param) != 5) || (ty_mode(&mut c, param) != 0)) {
+            fail_in_file(&mut c, entry_file, entry_pos, "executable entry requires readonly argv view or authority::Root");
         }
     }
     // The entry stub and the process state (rt_state, the TLS bases, .note.GNU-stack) exist once per
@@ -93751,7 +93727,11 @@ pub fn main() -> u64 {
             o(&mut c, "call rt_thread_init\nmovq rt_state(%rip),%rdi\n");
         }
     }
-    if count == 1 {
+    if root_entry {
+        // Root is a one-word frame record passed by address. Only process startup
+        // creates one; an ordinary call to main still needs an owned Root.
+        o(&mut c, "subq $16,%rsp\nxorl %eax,%eax\nmovq %rax,(%rsp)\nmovq %rsp,%rdi\n");
+    } else if count == 1 {
         ok := label(&mut c);
         o(&mut c, "cmpq $2,%rdi\n");
         jump(&mut c, "je", ok);
@@ -93800,7 +93780,9 @@ pub fn main() -> u64 {
         o(&mut c, "\nmovq $1,%rax\n");
         mark(&mut c, ok);
     }
-    if count == 1 {
+    if root_entry {
+        o(&mut c, "\naddq $16,%rsp");
+    } else if count == 1 {
         o(&mut c, "\nmovq %rax,%r13\nmovq %r12,%rdi\ncall rt_drop_seq\nmovq %r13,%rax");
     }
     if (result == 0) || (entry_error_drop.len() != 0) {

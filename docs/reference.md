@@ -1097,7 +1097,9 @@ fn main() {
 
 - Every non-entry source file starts with `module name;`; the entry file may omit it and defines
   `fn main()` (returning `()`, or `-> u64` for exit status; optionally taking one `arg: &[u8]`
-  argument view, or calling `env::args()` for the full argument vector).
+  argument view, or one owned `root: authority::Root` for [explicit OS grants](authority.md)).
+  The Root form does not restrict the command-line argument count. `env::args()` provides the
+  full argument vector through the ambient interface.
 - **Private by default:** Every top-level item, struct field, import, and constant is private to
   its module.
   - `pub` exposes an item to other modules in the package, and externally if listed in `[exports]`

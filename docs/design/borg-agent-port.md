@@ -459,18 +459,13 @@ The transport's ceiling is the journal's: `max_frame_bytes()` is `borg_events::M
 number to keep in step. A declared length is checked *at the header*, before the body is waited for,
 so a peer cannot make the reader hold a frame it never sends.
 
-**Authority.** Opening the daemon's listening socket is an explicit grant:
-`borg_daemon::listen` takes an `authority::Authority` and hands the call straight to
-`authority::listen`, so a daemon cannot be started without `authority::sockets()`, and `port` — how a
-client learns where to connect — is gated the same way. The client's side is the same shape:
-`borg_client::connect` takes the grant and calls `authority::connect`, so a program that was not
-granted sockets cannot reach a listener either. That is what the grant covers: **who may listen and
-who may connect** — the test holds a process grant and checks that it opens neither.
+**Authority.** `main` obtains `root.sockets()` and uses the grant's `listen` or `connect`.
+A process grant can do neither. The daemon borrows a `Listener` to accept each connection;
+client and daemon exchange frames over borrowed `Socket` handles. Each owner closes its own
+handle. These operations do not expose a raw descriptor.
 
-What it cannot cover is everything after the connection exists. `accept`, `read_fd`, `write_fd` and
-`close` are ambient host operations, not gated calls: the grant decides that a socket exists, not
-what the bytes on it mean, not who the peer is, and not how long the conversation lasts. A daemon
-whose listener was granted serves whoever the kernel hands it; the transport therefore refuses
+The grant does not decide what the bytes mean, who the peer is or how long the conversation
+lasts. A daemon serves whoever the kernel hands it; the transport therefore refuses
 *messages* it cannot read (a bad frame, a foreign session, a version it cannot speak) and does not
 pretend to refuse *peers*. Anything stronger — peer credentials, a token, TLS — is a layer above
 this one, and the port has none of it yet.

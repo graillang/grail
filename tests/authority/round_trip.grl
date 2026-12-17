@@ -3,8 +3,19 @@
 // under --deny-ambient-host without an opt-in.
 use authority;
 
-fn main() {
-    a := authority::Authority::open(".").expect("open succeeds");
+@no_host fn narrow(parent: &authority::Authority) -> authority::Error!authority::Authority {
+    parent.attenuate("scratch", true, false)
+}
+
+fn must_deny(result: authority::Error!authority::Authority) {
+    match result {
+        e: authority::Error => { assert(e.show() == "denied by authority"); },
+        authority::Authority => { assert(false); }
+    }
+}
+
+fn main(root: authority::Root) {
+    a := root.open(".").expect("open succeeds");
     assert(a.can_read());
     assert(a.can_write());
     assert(!a.can_spawn());
@@ -27,7 +38,7 @@ fn main() {
     println(denied);
 
     // A read-only grant cannot write.
-    ro := authority::Authority::open_read(".").expect("open_read succeeds");
+    ro := a.read_only().expect("narrow read");
     match ro.write_file("scratch/other.txt", "x") {
         e: authority::Error => { denied += 1; },
         _ => {}
@@ -35,7 +46,21 @@ fn main() {
     println(denied);
 
     // A narrower root sees its own tree and refuses a sibling.
-    inner := authority::Authority::open_read("scratch").expect("open_read succeeds");
+    inner := narrow(&a).expect("narrow root and rights");
+    assert(inner.can_read() && !inner.can_write());
+    must_deny(inner.attenuate(".", true, true));
+    must_deny(inner.write_only());
+    must_deny(inner.subdir(".."));
+    must_deny(inner.subdir("/"));
+    must_deny(root.process().read_only());
+    writer := a.subdir("scratch").expect("subdir").write_only().expect("write only");
+    assert(writer.can_write() && !writer.can_read());
+    must_deny(writer.read_only());
+    assert(a.can_read() && a.can_write());
+    match inner.environment() {
+        e: authority::Error => { assert(e.show() == "denied by authority"); },
+        u8[][] => { assert(false); }
+    }
     note := inner.read_file("note.txt").expect("read_file succeeds");
     println(note.len());
     match inner.read_file("../round_trip.grl") {
@@ -51,7 +76,7 @@ fn main() {
     }
 
     // Process authority spawns without a shell; a file grant cannot.
-    p := authority::Authority::process();
+    p := root.process();
     assert(p.can_spawn());
     assert(!p.can_read());
     mut argv := u8[][];
@@ -82,16 +107,16 @@ fn main() {
 
     // Composing additions needs this process's own environment, which the gated module offers so a
     // program compiled with --deny-ambient-host can still build one.
-    println(authority::environment().len() > 0);
+    println(root.env().environment().expect("environment").len() > 0);
 
     // Socket authority listens, reports the bound port, connects and closes.
-    s := authority::Authority::sockets();
+    s := root.sockets();
     assert(s.can_connect());
     listener := s.listen(0).expect("listen succeeds");
-    port := s.port(listener).expect("port succeeds");
+    port := listener.port().expect("port succeeds");
     client := s.connect("127.0.0.1", port).expect("connect succeeds");
-    s.close(client).expect("close succeeds");
-    s.close(listener).expect("close succeeds");
+    client.close().expect("close succeeds");
+    listener.close().expect("close succeeds");
     assert(port != 0);
     println("round trip ok");
 }

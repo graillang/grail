@@ -121,7 +121,7 @@ profile itself needs neither a debug section nor a symbol server.
 - **One process, not its children.** The request is an environment variable, so a program that
   spawns Grail programs *with the inherited environment* arms them too, and all of them write to
   the same sample path: the report is whichever process wrote last (normally the target). A child
-  started with an explicit environment - `host::command_with`, or `authority::spawn_with` - is not
+  started with an explicit environment - `host::command_with`, or a process grant’s `spawn_with` - is not
   armed unless the request is copied into that environment. Nested and concurrent profiles are no
   longer tied to a working directory, but a target that spawns Grail children still shares one
   sample file with them.

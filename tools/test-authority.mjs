@@ -49,7 +49,7 @@ function ok(label, condition, detail) {
   checks += 1;
 }
 
-// ---- 1. path containment and normalisation (57 lexical cases) ----
+// ---- 1. path containment and normalisation (60 lexical cases) ----
 {
   const compiled = compile('containment', join(fixtures, 'containment.grl'));
   assert.equal(compiled.result.status, 0, `containment: compilation failed\n${compiled.result.stdout}${compiled.result.stderr}`);
@@ -166,9 +166,9 @@ function ok(label, condition, detail) {
   ok('gated io escape', !existsSync(join(gio.directory, '../escape_dir')), 'denied mkdir created directory outside root');
 }
 
-// ---- 5. S23: symlink traversal and arbitrary raw-FD forgery are refused ----
+// ---- 5. Symlink traversal is refused even when narrowing the root ----
 {
-  const symDir = join(work, 'symlink-and-fd');
+  const symDir = join(work, 'symlink');
   mkdirSync(join(symDir, 'root'), { recursive: true });
   writeFileSync(join(symDir, 'secret.txt'), 'top-secret\n');
   symlinkSync(join(symDir, 'secret.txt'), join(symDir, 'root/escape_link'));
@@ -187,33 +187,28 @@ fn is_denied_unit(r: authority::Error!()) -> u64 {
         () => 0,
     }
 }
-fn is_denied_u64(r: authority::Error!u64) -> u64 {
-    match r {
-        e: authority::Error => match e { authority::Error::Denied => 1, _ => 0 },
-        u64 => 0,
-    }
-}
-fn main() {
-    a := authority::Authority::open("root").expect("open root");
+fn main(root: authority::Root) {
+    a := root.open("root").expect("open root");
     d1 := is_denied_bytes(a.read_file("escape_link"));
     d2 := is_denied_unit(a.write_file("escape_link", "pwned"));
     d3 := is_denied_bytes(a.read_file("dir_link/secret.txt"));
     d4 := is_denied_unit(a.remove_file("escape_link"));
-    s := authority::Authority::sockets();
-    f1 := is_denied_bytes(s.read_fd(0, 1));
-    f2 := is_denied_u64(s.write_fd(1, "x"));
-    f3 := is_denied_unit(s.close(0));
-    f4 := is_denied_unit(s.close(9999));
-    println("{} {} {} {} {} {} {} {}", d1, d2, d3, d4, f1, f2, f3, f4);
+    match a.subdir("dir_link") {
+        authority::Error => {},
+        authority::Authority => { assert(false); }
+    }
+    linked := root.open_read("root/dir_link").expect("grant");
+    d5 := is_denied_bytes(linked.read_file("secret.txt"));
+    println("{} {} {} {} {}", d1, d2, d3, d4, d5);
 }
 `);
-  const compiled = compile('symlink-and-fd', probePath, { deny: true });
-  assert.equal(compiled.result.status, 0, `symlink-and-fd compile failed\n${compiled.result.stdout}${compiled.result.stderr}`);
-  const res = run(build(compiled, 'symlink-and-fd'), symDir);
-  assert.equal(res.status, 0, `symlink-and-fd run failed: ${res.signal}\n${res.stdout}${res.stderr}`);
-  assert.equal(res.stdout.toString(), '1 1 1 1 1 1 1 1\n', 'symlink/fd refusal verdicts mismatch');
+  const compiled = compile('symlink', probePath, { deny: true });
+  assert.equal(compiled.result.status, 0, `symlink compile failed\n${compiled.result.stdout}${compiled.result.stderr}`);
+  const res = run(build(compiled, 'symlink'), symDir);
+  assert.equal(res.status, 0, `symlink run failed: ${res.signal}\n${res.stdout}${res.stderr}`);
+  assert.equal(res.stdout.toString(), '1 1 1 1 1\n', 'symlink refusal verdicts mismatch');
   assert.equal(readFileSync(join(symDir, 'secret.txt'), 'utf8'), 'top-secret\n', 'secret file was modified through symlink');
-  checks += 8;
+  checks += 6;
 }
 
 // ---- 6. S22: decoy core.grl, indirect call, and clock/randomness under --deny-ambient-host ----
@@ -248,5 +243,24 @@ fn main() {
   const clkCheck = runCompiler(['check', '--deny-ambient-host', join(clkDir, 'clk.grl')], clkDir);
   assert.equal(clkCheck.status, 1, `S22 now_ms: expected denial, got ${clkCheck.status}\n${clkCheck.stdout}${clkCheck.stderr}`);
   ok('S22 now_ms denied', `${clkCheck.stdout}${clkCheck.stderr}`.includes(denial), 'diagnostic did not name ambient denial');
+}
+// ---- 7. Only startup can create Root, and handles are nominal and consumed. ----
+for (const [name, source, diagnostic] of [
+  ['forge-root', 'fn main() { r := authority::Root { seal: 0 }; }', 'private field'],
+  ['forge-grant', 'fn main() { a := authority::Authority { root: u8[], may_spawn: true, .. }; }', 'private field'],
+  ['forge-socket', 'fn main() { s := authority::Socket { fd: 1 }; s.close().expect("close"); }', 'private field'],
+  ['forge-listener', 'fn main() { l := authority::Listener { fd: 1 }; l.close().expect("close"); }', 'private field'],
+  ['forge-module', 'module authority; fn main() {}', 'reserved for the standard library'],
+  ['fake-root', 'struct Root { seal: u64 } fn main(root: Root) {}', 'authority::Root'],
+  ['borrowed-root', 'fn main(root: &authority::Root) {}', 'authority::Root'],
+  ['old-static', 'fn main() { a := authority::Authority::sockets(); }', 'variant constructor requires enum'],
+  ['reuse', 'fn main(root: authority::Root) { l := root.sockets().listen(0).expect("listen"); l.close().expect("close"); l.close().expect("again"); }', 'moved'],
+]) {
+  const file = join(work, `${name}.grl`);
+  writeFileSync(file, (name === 'forge-module' ? '' : 'use authority;\n') + source + '\n');
+  const { result } = compile(name, file, { deny: true });
+  const output = `${result.stdout}${result.stderr}`;
+  assert.equal(result.status, 1, `${name}: expected refusal, got ${result.status}\n${output}`);
+  ok(name, output.includes(diagnostic), output);
 }
 console.log(`${target}: ${checks} authority checks passed (containment, gated round trip, --deny-ambient-host)`);

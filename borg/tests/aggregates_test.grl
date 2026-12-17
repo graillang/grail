@@ -49,7 +49,6 @@ use borg_replay;
 use core;
 use env;
 use fs;
-use host;
 
 fn append<a, b>(out: &a mut u8[], text: &b [u8]) {
     for byte in text {
@@ -512,7 +511,7 @@ fn echo_args<x>(args: &x string[]) -> string {
 // One command: prepare it, send it, let the daemon fold it, then print what came back. The daemon's
 // account of the reply is compared with the client's, so a line printed from local state instead of
 // the socket is a mismatch rather than a plausible transcript.
-fn cli_case<x>(grants: &x authority::Authority, listener: u64, held: &borg_replay::State, args: &x string[], work_only: bool) -> borg_replay::State {
+fn cli_case<x>(grants: &x authority::Authority, listener: &authority::Listener, held: &borg_replay::State, args: &x string[], work_only: bool) -> borg_replay::State {
     println(format("cli {}", echo_args(args)));
     prepared := borg_cli::prepare(args);
     refusal := borg_cli::prepared_refusal(&prepared);
@@ -520,16 +519,16 @@ fn cli_case<x>(grants: &x authority::Authority, listener: u64, held: &borg_repla
         borg_cli::show_refusal_line(&refusal);
         return borg_replay::copy_of(held);
     }
-    port := borg_daemon::port(grants, listener).expect("port succeeds");
-    client := borg_client::connect(grants, "127.0.0.1", port).expect("connect succeeds");
+    port := listener.port().expect("port succeeds");
+    client := grants.connect("127.0.0.1", port).expect("connect succeeds");
     session := borg_cli::prepared_session(&prepared);
     events := borg_cli::prepared_events(&prepared);
     request := borg_client::request(&session, &events);
-    sent := borg_client::send(client, &request);
+    sent := borg_client::send(&client, &request);
     assert(sent == request.len());
     served := borg_daemon::serve_stateful(listener, held);
     mut folded := borg_daemon::served_state(&served);
-    match borg_client::resume_answered(client, &session) {
+    match borg_client::resume_answered(&client, &session) {
         answered: borg_client::Answered => {
             said := borg_client::reply_line(&borg_client::answered_reply(&answered));
             daemon := borg_client::reply_line(&borg_daemon::served_reply(&served));
@@ -540,12 +539,12 @@ fn cli_case<x>(grants: &x authority::Authority, listener: u64, held: &borg_repla
             borg_cli::show_failure(&borg_cli::prepared_command(&prepared), &failure);
         }
     }
-    host::close(client);
+    client.close().expect("close");
     return folded;
 }
 
 fn cli_session(grants: &authority::Authority) {
-    listener := borg_daemon::listen(grants, 0).expect("listen succeeds");
+    listener := grants.listen(0).expect("listen succeeds");
     mut bus := borg_replay::empty();
     // create-goal: one event, and the daemon's answer already carries the goal.
     mut create := command_args("create-goal");
@@ -553,21 +552,21 @@ fn cli_session(grants: &authority::Authority) {
     with_flag(&mut create, "--goal", "g1");
     with_flag(&mut create, "--objective", "fix-the-build");
     with_flag(&mut create, "--budget", "1000");
-    bus = cli_case(grants, listener, &bus, &create, false);
+    bus = cli_case(grants, &listener, &bus, &create, false);
     // update-goal to complete, then the same update again: the second is refused by the fold, and the
     // daemon's state still says complete.
     mut done := command_args("update-goal");
     with_flag(&mut done, "--session", "s1");
     with_flag(&mut done, "--goal", "g1");
     with_flag(&mut done, "--status", "complete");
-    bus = cli_case(grants, listener, &bus, &done, false);
-    bus = cli_case(grants, listener, &bus, &done, false);
+    bus = cli_case(grants, &listener, &bus, &done, false);
+    bus = cli_case(grants, &listener, &bus, &done, false);
     // A status outside the enum never leaves the process: refused by the model's own mapping.
     mut wrong := command_args("update-goal");
     with_flag(&mut wrong, "--session", "s1");
     with_flag(&mut wrong, "--goal", "g1");
     with_flag(&mut wrong, "--status", "done");
-    bus = cli_case(grants, listener, &bus, &wrong, false);
+    bus = cli_case(grants, &listener, &bus, &wrong, false);
     // set-plan: a work projection, then a plan that points at it.
     mut plan := command_args("set-plan");
     with_flag(&mut plan, "--session", "s1");
@@ -575,38 +574,38 @@ fn cli_session(grants: &authority::Authority) {
     with_flag(&mut plan, "--revision", "2");
     with_flag(&mut plan, "--work", "w1|write-the-fold|alice|in_progress");
     with_flag(&mut plan, "--item", "i1|in_progress|write-the-fold|w1");
-    bus = cli_case(grants, listener, &bus, &plan, false);
+    bus = cli_case(grants, &listener, &bus, &plan, false);
     // A plan item that names work nobody declared: refused by the fold, with the item and the work id.
     mut dangling := command_args("set-plan");
     with_flag(&mut dangling, "--session", "s1");
     with_flag(&mut dangling, "--participant", "p1");
     with_flag(&mut dangling, "--revision", "3");
     with_flag(&mut dangling, "--item", "i2|pending|review|w9");
-    bus = cli_case(grants, listener, &bus, &dangling, false);
+    bus = cli_case(grants, &listener, &bus, &dangling, false);
     // An item status outside the enum, refused before it is sent.
     mut item_status := command_args("set-plan");
     with_flag(&mut item_status, "--session", "s1");
     with_flag(&mut item_status, "--participant", "p1");
     with_flag(&mut item_status, "--revision", "3");
     with_flag(&mut item_status, "--item", "i2|done|review|");
-    bus = cli_case(grants, listener, &bus, &item_status, false);
+    bus = cli_case(grants, &listener, &bus, &item_status, false);
     // list-work asks for the work list alone; attach asks for everything.
     mut list := command_args("list-work");
     with_flag(&mut list, "--session", "s1");
-    bus = cli_case(grants, listener, &bus, &list, true);
+    bus = cli_case(grants, &listener, &bus, &list, true);
     mut attach := command_args("attach");
     with_flag(&mut attach, "--session", "s1");
-    bus = cli_case(grants, listener, &bus, &attach, false);
+    bus = cli_case(grants, &listener, &bus, &attach, false);
     // A command naming another session cannot be folded into this one.
     mut foreign := command_args("create-goal");
     with_flag(&mut foreign, "--session", "s2");
     with_flag(&mut foreign, "--goal", "g2");
     with_flag(&mut foreign, "--objective", "other");
-    bus = cli_case(grants, listener, &bus, &foreign, false);
+    bus = cli_case(grants, &listener, &bus, &foreign, false);
     // A command with no session is a usage error and never reaches the daemon.
     mut anonymous := command_args("attach");
-    bus = cli_case(grants, listener, &bus, &anonymous, false);
-    host::close(listener);
+    bus = cli_case(grants, &listener, &bus, &anonymous, false);
+    listener.close().expect("close");
 }
 
 fn basename<a>(path: &a [u8]) -> string {
@@ -623,7 +622,7 @@ fn basename<a>(path: &a [u8]) -> string {
     return out.text();
 }
 
-fn main() -> u64 {
+fn main(root: authority::Root) -> u64 {
     args := env::args();
     mut index := 1;
     while index < args.len() {
@@ -636,7 +635,7 @@ fn main() -> u64 {
         }
         index += 1;
     }
-    grants := authority::Authority::sockets();
+    grants := root.sockets();
     cli_session(&grants);
     return 0;
 }

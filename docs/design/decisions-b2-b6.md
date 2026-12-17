@@ -95,15 +95,15 @@ What actually exists today (verified against the compiler):
 **What landed since, and what it does not change.** Two increments give a program a way out of the
 deviation without changing the default:
 
-- `lib/authority.grl` is an ordinary Grail module (not a builtin) whose `Authority` value carries one
-  grant - read or write under a root, processes, sockets - and whose gated functions refuse a path
+- Startup can supply `main` with an `authority::Root`. Its methods issue an `Authority` carrying
+  one grant - file access under a root, processes, sockets or environment. File methods refuse a path
   outside it before the operating system sees it. Containment is lexical and component-wise after
   normalising `.`, `..` and duplicate separators, so `/database` is not under `/data`; a denial is a
   distinct `authority::Error` value, not an OS error. `docs/authority.md` states the rule and the
   paths it does not cover.
 - `--deny-ambient-host` turns every `host::` reference in a module that has not written `use host;`
   into a compile error. `lib/authority.grl` opts in, as do other modules such as `fs`, `env` and
-  `time`. The caller need not opt in to **either** the gated or the ungated route.
+  `time`. Only the gated route discharges the ambient effect for callers.
 
 **Service-declaration evaluation.** Under `grail check --deny-ambient-host`, a bare
 `host::now_ms()` without an opt-in is rejected. A function marked `@no_block` can still call

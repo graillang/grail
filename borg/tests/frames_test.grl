@@ -33,7 +33,6 @@ use borg_replay;
 use core;
 use env;
 use fs;
-use host;
 
 // ---- text building ----
 
@@ -617,9 +616,9 @@ fn show_refusals<a>(events: &a borg_events::Event[]) {
 fn loopback<a, b>(grants: &a authority::Authority, name: &b [u8], scenario: &a borg_json::Json, events: &a borg_events::Event[]) {
     session := text_or(scenario, "session");
     version := number_or(scenario, "client_version", borg_frames::PROTOCOL_VERSION);
-    listener := borg_daemon::listen(grants, 0).expect("listen succeeds");
-    port := borg_daemon::port(grants, listener).expect("port succeeds");
-    client := borg_client::connect(grants, "127.0.0.1", port).expect("connect succeeds");
+    listener := grants.listen(0).expect("listen succeeds");
+    port := listener.port().expect("port succeeds");
+    client := grants.connect("127.0.0.1", port).expect("connect succeeds");
     mut outbound := u8[];
     if version == borg_frames::PROTOCOL_VERSION {
         outbound = borg_client::request(&session, events);
@@ -644,57 +643,57 @@ fn loopback<a, b>(grants: &a authority::Authority, name: &b [u8], scenario: &a b
         // closed with unread bytes answers with a reset instead of the refusal.
         outbound = borg_frames::hello(version, &session);
     }
-    sent := borg_client::send(client, &outbound);
+    sent := borg_client::send(&client, &outbound);
     assert(sent == outbound.len());
-    answer := borg_daemon::serve_one(listener);
+    answer := borg_daemon::serve_one(&listener);
     said := borg_client::reply_line(&answer);
     mut heard := "-".text();
-    match borg_client::resume(client, &session) {
+    match borg_client::resume(&client, &session) {
         reply: borg_frames::Reply => { heard = borg_client::reply_line(&reply); },
         refusal: borg_frames::Refusal => { heard = borg_client::refusal_line(&refusal); }
     }
     loopback_line(name, &heard);
     assert(same(&heard, &said));
-    host::close(client);
-    host::close(listener);
+    client.close().expect("close");
+    listener.close().expect("close");
 }
 
 // A peer that stops inside a reply frame: the client's read is short, not empty, and the refusal is
 // the one the file reader names for a cut stream.
 fn socket_short_read<a>(grants: &a authority::Authority) {
-    listener := borg_daemon::listen(grants, 0).expect("listen succeeds");
-    port := borg_daemon::port(grants, listener).expect("port succeeds");
-    client := borg_client::connect(grants, "127.0.0.1", port).expect("connect succeeds");
-    peer := host::tcp_accept(listener);
+    listener := grants.listen(0).expect("listen succeeds");
+    port := listener.port().expect("port succeeds");
+    client := grants.connect("127.0.0.1", port).expect("connect succeeds");
+    peer := listener.accept().expect("accept");
     half := borg_frames::reply_frame(&borg_frames::empty_reply());
     cut := prefix(&half, half.len() / 2);
-    host::write_fd(peer, cut);
-    host::close(peer);
-    match borg_client::resume(client, "s1") {
+    peer.write(&cut).expect("write");
+    peer.close().expect("close");
+    match borg_client::resume(&client, "s1") {
         reply: borg_frames::Reply => { note_line("socket"); },
         refusal: borg_frames::Refusal => {
             line := borg_client::refusal_line(&refusal);
             loopback_line("socket", &line);
         }
     }
-    host::close(client);
-    host::close(listener);
+    client.close().expect("close");
+    listener.close().expect("close");
 }
 
 // Opening the listener is the grant, and a grant that is not a socket grant cannot open one: the
-// daemon's and the client's only doors are `authority::listen` and `authority::connect`, so a
+// daemon's and the client's only doors are `listen` and `connect`, so a
 // program holding process authority reaches neither. Nothing is printed — a failure here aborts the
 // program, which the suite reports — because the reference models the protocol, not this boundary.
-fn grant_checks() {
-    process := authority::Authority::process();
+fn grant_checks(root: &authority::Root) {
+    process := root.process();
     mut denied := 0;
-    match borg_daemon::listen(&process, 0) {
+    match process.listen(0) {
         e: authority::Error => { denied = denied + 1; },
-        _ => { }
+        l: authority::Listener => { l.close().expect("close"); }
     }
-    match borg_client::connect(&process, "127.0.0.1", 1) {
+    match process.connect("127.0.0.1", 1) {
         e: authority::Error => { denied = denied + 1; },
-        _ => { }
+        s: authority::Socket => { s.close().expect("close"); }
     }
     assert(denied == 2);
 }
@@ -713,8 +712,8 @@ fn run_case<a, b>(grants: &a authority::Authority, scenario: &a borg_json::Json,
     loopback(grants, &name, scenario, &events);
 }
 
-fn main() -> u64 {
-    grants := authority::Authority::sockets();
+fn main(root: authority::Root) -> u64 {
+    grants := root.sockets();
     args := env::args();
     mut index := 1;
     while index < args.len() {
@@ -733,7 +732,7 @@ fn main() -> u64 {
         }
         index = index + 1;
     }
-    grant_checks();
+    grant_checks(&root);
     socket_short_read(&grants);
     return 0;
 }

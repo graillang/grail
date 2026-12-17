@@ -4,14 +4,12 @@ use host;
 use io;
 use fs;
 
-// Operating-system authority is a value, not an ambient property of the process. An `Authority`
-// holds one explicit grant: read files under a root, write files under a root, spawn processes, or
-// open sockets. The gated functions below refuse work the grant does not cover, and the compiler
-// flag `--deny-ambient-host` turns a direct `host::` OS call into a compile error unless the module
-// opts in with `use host;`. See docs/authority.md.
-//
-// This module is the one place that opts in: it is the recommended route, so it declares
-// `use host;` once and every program can stay off the ambient interface.
+// Process startup supplies the only Root to `fn main(root: authority::Root)`.
+// Keep this a single private word (the entry stub in compiler/native.grl owns its layout).
+pub @move struct Root {
+    seal: u64
+}
+
 @derive(Error)
 pub enum Error {
     Denied,
@@ -50,43 +48,38 @@ fn with_root(root: &[u8], may_read: bool, may_write: bool) -> Error!Authority {
     Authority { root: normalize(root)?, may_read, may_write, .. }
 }
 
-// Read files under `root`. The root is normalised when the grant is created, and `resolve`
-// normalises it again idempotently so `contains` also works on a raw root.
-pub fn open_read(root: &[u8]) -> Error!Authority {
-    Authority::open_read(root)
-}
-
-// Write files under `root`. This grants no read access.
-pub fn open_write(root: &[u8]) -> Error!Authority {
-    Authority::open_write(root)
-}
-
-// Read and write files under `root`.
-pub fn open(root: &[u8]) -> Error!Authority {
-    Authority::open(root)
-}
-
-// Spawn processes. It grants no file access and no sockets.
-pub fn process() -> Authority {
-    Authority::process()
-}
-
-// Open sockets: connect, listen, accept, read/write socket descriptors, report port, and close.
-pub fn sockets() -> Authority {
-    Authority::sockets()
-}
-
-// Read environment variables.
-pub fn env() -> Authority {
-    Authority::env()
-}
-
 // What a host call answered, or the failure it carries.
 fn host_answer(answer: u64) -> Error!u64 {
     if let Some(code) = io::errno_of(answer) {
         return Error::Io(io::from_errno(code));
     }
     answer
+}
+
+impl Root {
+    pub fn open_read(&self, root: &[u8]) -> Error!Authority {
+        with_root(root, true, false)
+    }
+
+    pub fn open_write(&self, root: &[u8]) -> Error!Authority {
+        with_root(root, false, true)
+    }
+
+    pub fn open(&self, root: &[u8]) -> Error!Authority {
+        with_root(root, true, true)
+    }
+
+    pub fn process(&self) -> Authority {
+        Authority { root: u8[], may_spawn: true, .. }
+    }
+
+    pub fn sockets(&self) -> Authority {
+        Authority { root: u8[], may_socket: true, .. }
+    }
+
+    pub fn env(&self) -> Authority {
+        Authority { root: u8[], may_env: true, .. }
+    }
 }
 
 impl Authority {
@@ -115,30 +108,26 @@ impl Authority {
         self.root.copy()
     }
 
-    // The grants, as constructors: `Authority::open_read(root)`, `Authority::open_write(root)`,
-    // `Authority::open(root)` (read and write), `Authority::process()` and `Authority::sockets()`.
-    pub fn open_read(root: &[u8]) -> Error!Authority {
-        with_root(root, true, false)
+    // Request a subset of a file grant. Resolve before storing the new root so
+    // even a symlink in an intermediate directory cannot become a trusted prefix.
+    pub fn attenuate(&self, path: &[u8], read: bool, write: bool) -> Error!Authority {
+        if (!read && !write) || (read && !self.may_read) || (write && !self.may_write) {
+            return Error::Denied;
+        }
+        child := resolve_checked(&self.root, path)?;
+        Authority { root: child, may_read: read, may_write: write, .. }
     }
 
-    pub fn open_write(root: &[u8]) -> Error!Authority {
-        with_root(root, false, true)
+    pub fn subdir(&self, path: &[u8]) -> Error!Authority {
+        self.attenuate(path, self.may_read, self.may_write)
     }
 
-    pub fn open(root: &[u8]) -> Error!Authority {
-        with_root(root, true, true)
+    pub fn read_only(&self) -> Error!Authority {
+        self.attenuate(".", true, false)
     }
 
-    pub fn process() -> Authority {
-        Authority { root: u8[], may_spawn: true, .. }
-    }
-
-    pub fn sockets() -> Authority {
-        Authority { root: u8[], may_socket: true, .. }
-    }
-
-    pub fn env() -> Authority {
-        Authority { root: u8[], may_env: true, .. }
+    pub fn write_only(&self) -> Error!Authority {
+        self.attenuate(".", false, true)
     }
 
     // The gated operations, as methods: `a.read_file(path)`, `a.spawn(&argv)`,
@@ -210,6 +199,14 @@ impl Authority {
         host::env(name)
     }
 
+    // Complete NAME=VALUE entries, for composing a child's environment.
+    pub fn environment(&self) -> Error!u8[][] {
+        if !self.may_env {
+            return Error::Denied;
+        }
+        host::environment()
+    }
+
     pub fn spawn(&self, argv: &u8[][]) -> Error!u64 {
         if !self.may_spawn {
             return Error::Denied;
@@ -224,39 +221,59 @@ impl Authority {
         host::command_with(copy_all(argv), copy_all(env))
     }
 
-    pub fn connect(&self, address: &[u8], port: u64) -> Error!u64 {
+    pub fn connect(&self, address: &[u8], port: u64) -> Error!Socket {
         if !self.may_socket {
             return Error::Denied;
         }
-        host_answer(host::tcp_connect(address, port))
+        Socket { fd: host_answer(host::tcp_connect(address, port))? }
     }
 
-    pub fn listen(&self, port: u64) -> Error!u64 {
+    pub fn listen(&self, port: u64) -> Error!Listener {
         if !self.may_socket {
             return Error::Denied;
         }
-        host_answer(host::tcp_listen(port))
+        Listener { fd: host_answer(host::tcp_listen(port))? }
     }
+}
 
-    pub fn port(&self, listener: u64) -> Error!u64 {
-        if !self.may_socket || (host::is_socket_fd(listener) == 0) {
+// A handle conveys just this listener or connection, not permission to open others.
+// Closing consumes it so descriptor reuse cannot revive an old capability.
+pub struct Listener: linear {
+    fd: u64
+}
+
+pub struct Socket: linear {
+    fd: u64
+}
+
+impl Listener {
+    pub fn port(&self) -> Error!u64 {
+        if host::is_socket_fd(self.fd) == 0 {
             return Error::Denied;
         }
-        host_answer(host::tcp_port(listener))
+        host_answer(host::tcp_port(self.fd))
     }
 
-    pub fn accept(&self, listener: u64) -> Error!u64 {
-        if !self.may_socket || (host::is_socket_fd(listener) == 0) {
+    pub fn accept(&self) -> Error!Socket {
+        if host::is_socket_fd(self.fd) == 0 {
             return Error::Denied;
         }
-        host_answer(host::tcp_accept(listener))
+        Socket { fd: host_answer(host::tcp_accept(self.fd))? }
     }
 
-    pub fn read_fd(&self, fd: u64, max: u64) -> Error!u8[] {
-        if !self.may_socket || (host::is_socket_fd(fd) == 0) {
+    pub fn close(self) -> Error!() {
+        match self {
+            Listener { fd } => close_socket(fd),
+        }
+    }
+}
+
+impl Socket {
+    pub fn read(&self, max: u64) -> Error!u8[] {
+        if host::is_socket_fd(self.fd) == 0 {
             return Error::Denied;
         }
-        data := host::read_fd(fd, max);
+        data := host::read_fd(self.fd, max);
         if (data.len() == 0) && (max != 0) {
             if let Some(e) = io::from_wait(host::task_status()) {
                 return Error::Io(e);
@@ -265,11 +282,11 @@ impl Authority {
         data
     }
 
-    pub fn write_fd(&self, fd: u64, data: &[u8]) -> Error!u64 {
-        if !self.may_socket || (host::is_socket_fd(fd) == 0) {
+    pub fn write(&self, data: &[u8]) -> Error!u64 {
+        if host::is_socket_fd(self.fd) == 0 {
             return Error::Denied;
         }
-        written := host::write_fd(fd, data);
+        written := host::write_fd(self.fd, data);
         if written != data.len() {
             if let Some(e) = io::from_wait(host::task_status()) {
                 return Error::Io(e);
@@ -278,15 +295,20 @@ impl Authority {
         written
     }
 
-    pub fn close(&self, fd: u64) -> Error!() {
-        if !self.may_socket || (host::is_socket_fd(fd) == 0) {
-            return Error::Denied;
+    pub fn close(self) -> Error!() {
+        match self {
+            Socket { fd } => close_socket(fd),
         }
-        // close answers the errno itself, 0 when it succeeded.
-        match host::close(fd) {
-            0 => (),
-            errno => Error::Io(io::from_errno(errno)),
-        }
+    }
+}
+
+fn close_socket(fd: u64) -> Error!() {
+    if host::is_socket_fd(fd) == 0 {
+        return Error::Denied;
+    }
+    match host::close(fd) {
+        0 => (),
+        errno => Error::Io(io::from_errno(errno)),
     }
 }
 
@@ -354,6 +376,9 @@ pub fn normalize(path: &[u8]) -> Error!u8[] {
     while i < path.len() {
         mut end := i;
         while (end < path.len()) && !separator(path[end]) {
+            if path[end] == 0 {
+                return Error::Denied;
+            }
             end += 1;
         }
         part := path[i..end];
@@ -405,6 +430,9 @@ pub fn resolve(root: &[u8], path: &[u8]) -> Error!u8[] {
     r := normalize(root)?;
     p := normalize(path)?;
     if !absolute_path(path) {
+        if absolute_path(&p) {
+            return Error::Denied;
+        }
         return join(&r, &p);
     }
     if !absolute_path(root) || !under(&r, &p) {
@@ -413,17 +441,11 @@ pub fn resolve(root: &[u8], path: &[u8]) -> Error!u8[] {
     p
 }
 
-// Refuse any symbolic link at or beneath `root` along `resolved`, preventing symlink traversal
-// outside the granted directory tree.
-fn reject_symlinks(root: &[u8], resolved: &[u8]) -> Error!() {
-    r_owned := normalize(root)?;
-    r: &[u8] = &r_owned;
+// Recheck every prefix on use, including the root of an attenuated grant.
+fn reject_symlinks(resolved: &[u8]) -> Error!() {
     mut pos: u64 = 0;
-    if !r.is_empty() && resolved.starts_with(r) {
-        pos = r.len();
-        while (pos < resolved.len()) && separator(resolved[pos]) {
-            pos += 1;
-        }
+    if !resolved.is_empty() && separator(resolved[0]) {
+        pos = 1;
     }
     while pos < resolved.len() {
         mut end := pos;
@@ -446,7 +468,7 @@ fn reject_symlinks(root: &[u8], resolved: &[u8]) -> Error!() {
 
 fn resolve_checked(root: &[u8], path: &[u8]) -> Error!u8[] {
     resolved := resolve(root, path)?;
-    reject_symlinks(root, &resolved)?;
+    reject_symlinks(&resolved)?;
     resolved
 }
 
@@ -457,103 +479,4 @@ pub fn contains(root: &[u8], path: &[u8]) -> bool {
         u8[] => true,
         Error => false,
     }
-}
-
-// ---- gated operations ----
-
-// Read the whole file at `path`. Fails with `Denied` when the grant does not cover it, and with
-// `Io` when the operating system refuses the read.
-pub fn read_file(a: &Authority, path: &[u8]) -> Error!u8[] {
-    a.read_file(path)
-}
-
-// Write `data` to `path`, replacing any existing file.
-pub fn write_file(a: &Authority, path: &[u8], data: &[u8]) -> Error!() {
-    a.write_file(path, data)
-}
-
-// Run `argv` without a shell and return its exit status. The argument vector is copied, so the
-// caller keeps ownership of its own vector.
-pub fn spawn(a: &Authority, argv: &u8[][]) -> Error!u64 {
-    a.spawn(argv)
-}
-
-// Run `argv` with `env` as the child's whole environment instead of the inherited one. Every entry
-// is "NAME=VALUE"; an empty vector means the child starts with no environment from us (the
-// platform may still add its own, as Windows does with SystemRoot).
-//
-// This is the same capability as `spawn`: asking for an explicit environment changes what the child
-// starts with, not whether this process may start a child, so the `may_spawn` grant covers both and
-// neither becomes a way around the other. Compose from what is inherited with
-// `environment()` when the child should keep this process's variables.
-pub fn spawn_with(a: &Authority, argv: &u8[][], env: &u8[][]) -> Error!u64 {
-    a.spawn_with(argv, env)
-}
-
-// This process's environment as "NAME=VALUE" entries, for `spawn_with` callers that want the
-// inherited variables plus a few. Reading your own environment is not gated: every grant already
-// implies the process can see its own configuration, and `host::env` is available to any module
-// that opts into `use host;`.
-pub fn environment() -> u8[][] {
-    host::environment()
-}
-
-// Connect to `address:port` and return the socket descriptor.
-pub fn connect(a: &Authority, address: &[u8], port: u64) -> Error!u64 {
-    a.connect(address, port)
-}
-
-// Listen on `port` (0 picks a free port) and return the listener descriptor.
-pub fn listen(a: &Authority, port: u64) -> Error!u64 {
-    a.listen(port)
-}
-
-// The port a listener actually bound, for `listen(&a, 0)`.
-pub fn port(a: &Authority, listener: u64) -> Error!u64 {
-    a.port(listener)
-}
-
-// Accept an incoming connection on a listener descriptor.
-pub fn accept(a: &Authority, listener: u64) -> Error!u64 {
-    a.accept(listener)
-}
-
-// Read up to `max` bytes from a socket descriptor.
-pub fn read_fd(a: &Authority, fd: u64, max: u64) -> Error!u8[] {
-    a.read_fd(fd, max)
-}
-
-// Write bytes to a socket descriptor.
-pub fn write_fd(a: &Authority, fd: u64, data: &[u8]) -> Error!u64 {
-    a.write_fd(fd, data)
-}
-
-// Close a socket descriptor.
-pub fn close(a: &Authority, fd: u64) -> Error!() {
-    a.close(fd)
-}
-
-// Check whether a path under the grant root exists.
-pub fn exists(a: &Authority, path: &[u8]) -> Error!bool {
-    a.exists(path)
-}
-
-// List entries of a directory under the grant root.
-pub fn list_dir(a: &Authority, path: &[u8]) -> Error!u8[][] {
-    a.list_dir(path)
-}
-
-// Create a directory under the grant root.
-pub fn mkdir(a: &Authority, path: &[u8]) -> Error!() {
-    a.mkdir(path)
-}
-
-// Remove a file under the grant root.
-pub fn remove_file(a: &Authority, path: &[u8]) -> Error!() {
-    a.remove_file(path)
-}
-
-// Read one environment variable under an `Authority::env()` grant.
-pub fn env_var(a: &Authority, name: &[u8]) -> Error!u8[] {
-    a.env_var(name)
 }

@@ -3,7 +3,6 @@ use authority;
 use borg_events;
 use borg_frames;
 use core;
-use host;
 
 // The client half of the transport: one request, one answer, and no way to lose a refusal.
 //
@@ -14,10 +13,7 @@ use host;
 // ended before an answer are all returned as a refusal. Nothing here reports a session as fine when
 // no answer arrived.
 //
-// Connecting is a grant: `connect` takes an `authority::Authority`, so a client that was not given
-// `authority::sockets()` cannot reach a daemon at all. What the grant does *not* decide is anything
-// after the connection is up — the bytes are read and written with ambient host operations, and a
-// client that connects can say whatever it likes.
+// An open connection authorizes traffic on that socket alone.
 
 fn same<a, b>(left: &a [u8], right: &b [u8]) -> bool {
     if left.len() != right.len() {
@@ -29,10 +25,6 @@ fn same<a, b>(left: &a [u8], right: &b [u8]) -> bool {
         }
     }
     return true;
-}
-
-pub fn connect<a>(grants: &a authority::Authority, address: &[u8], port: u64) -> authority::Error!u64 {
-    return grants.connect(address, port)?;
 }
 
 // The bytes a client sends for one batch: hello, the events, the end marker.
@@ -50,14 +42,14 @@ pub fn request<a, b>(session: &a [u8], events: &b borg_events::Event[]) -> u8[] 
 }
 
 // Write a request to an open connection in one call, so a client cannot send half a batch.
-pub fn send(fd: u64, bytes: &[u8]) -> u64 {
-    return host::write_fd(fd, bytes);
+pub fn send(fd: &authority::Socket, bytes: &[u8]) -> u64 {
+    return match fd.write(bytes) { n: u64 => n, authority::Error => 0 };
 }
 
 // One answer from an open connection. A handshake acknowledgement is checked against the session
 // that was asked for rather than skipped, so a daemon that acknowledges the wrong session is a
 // refusal and not a success.
-pub fn resume<a>(fd: u64, session: &a [u8]) -> borg_frames::Refusal!borg_frames::Reply {
+pub fn resume<a>(fd: &authority::Socket, session: &a [u8]) -> borg_frames::Refusal!borg_frames::Reply {
     mut state := borg_frames::transport();
     while true {
         match borg_frames::next(&mut state) {
@@ -97,7 +89,7 @@ pub fn resume<a>(fd: u64, session: &a [u8]) -> borg_frames::Refusal!borg_frames:
                 }
             },
             Pending => {
-                incoming := host::read_fd(fd, 65536);
+                incoming := match fd.read(65536) { data: u8[] => data, authority::Error => u8[] };
                 if incoming.len() == 0 {
                     match borg_frames::close(&mut state) {
                         Some(answer) => { return borg_frames::copy_refusal(&answer); },
@@ -138,7 +130,7 @@ pub fn answered_state<a>(value: &a Answered) -> borg_frames::Snapshot {
     return borg_frames::copy_snapshot(&value.snapshot);
 }
 
-pub fn resume_answered<a>(fd: u64, session: &a [u8]) -> borg_frames::Refusal!Answered {
+pub fn resume_answered<a>(fd: &authority::Socket, session: &a [u8]) -> borg_frames::Refusal!Answered {
     mut state := borg_frames::transport();
     mut reply := borg_frames::empty_reply();
     while true {
@@ -186,7 +178,7 @@ pub fn resume_answered<a>(fd: u64, session: &a [u8]) -> borg_frames::Refusal!Ans
                 }
             },
             Pending => {
-                incoming := host::read_fd(fd, 65536);
+                incoming := match fd.read(65536) { data: u8[] => data, authority::Error => u8[] };
                 if incoming.len() == 0 {
                     match borg_frames::close(&mut state) {
                         Some(answer) => { return borg_frames::copy_refusal(&answer); },

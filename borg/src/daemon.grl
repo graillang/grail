@@ -9,22 +9,9 @@ use host;
 // The smallest useful daemon: a listener the authority granted, one connection at a time, and the
 // fold behind it.
 //
-// Opening the listening socket is the point where authority is asked for. `listen` below takes an
-// `authority::Authority` and hands the call straight to `authority::listen`, so a daemon cannot be
-// started at all without `authority::sockets()`: the grant is the only way to a listener, and every
-// connection this module accepts comes from a listener somebody was granted.
-//
-// What the grant covers and what it does not is the whole story of this file:
-//
-//   covered      who may listen. `listen` refuses a value that is not a socket grant, and `port`
-//                (needed to tell a client where to connect) is gated the same way.
-//   covered      who may connect. This module never connects; the client side does, through its
-//                own call to `authority::connect`, so a program that was not granted sockets
-//                cannot reach a listener either.
-//   not covered  what the peer does once connected. `accept`, `read_fd` and `write_fd` are ambient
-//                host operations: the grant decides that a socket exists, not what the bytes on it
-//                mean, not who the peer is, and not how long the conversation lasts. A daemon whose
-//                listener was granted will serve whoever the kernel hands it.
+// Only a socket grant can produce the listener. The listener authorizes accept,
+// not who the peer is or what protocol its bytes obey. Each session borrows
+// just its own connection and has no permission to open another one.
 //
 // The daemon decodes each frame with `borg_frames`, admits it against the session the handshake
 // named, and folds it with `borg_replay::apply` as it arrives, so a stream that cannot apply is
@@ -48,35 +35,30 @@ use host;
 // writing the cursor in two places. The fold's sequence rule is unchanged - every event that reaches
 // it carries exactly the next sequence, because the daemon just assigned it.
 
-// Opening the listener is the grant. There is no path to a listening descriptor in this module that
-// does not go through `authority`.
-pub fn listen<a>(grants: &a authority::Authority, port: u64) -> authority::Error!u64 {
-    return grants.listen(port)?;
-}
-
-// The port a listener actually bound, for `listen(&grants, 0)`. Gated like `listen`, because a
-// caller that could not open a socket has nothing to ask about.
-pub fn port<a>(grants: &a authority::Authority, listener: u64) -> authority::Error!u64 {
-    return grants.port(listener)?;
-}
-
 // The byte count is dropped on purpose: a reply that cannot be written has no reader left to tell,
 // and the client's own read is what turns a lost answer into a refusal it can see.
-fn write_reply(fd: u64, reply: &borg_frames::Reply) {
+fn write_frame(fd: &authority::Socket, bytes: &[u8]) {
+    match fd.write(bytes) {
+        u64 => {},
+        authority::Error => {},
+    }
+}
+
+fn write_reply(fd: &authority::Socket, reply: &borg_frames::Reply) {
     framed := borg_frames::reply_frame(reply);
-    host::write_fd(fd, framed);
+    write_frame(fd, framed);
 }
 
 // A refusal is answered, not withheld: the client learns the code, the index and the reason. The
 // reply is returned as well so a caller that also runs the client half can check what crossed the
 // socket.
-fn answered(fd: u64, value: &borg_frames::Refusal) -> borg_frames::Reply {
+fn answered(fd: &authority::Socket, value: &borg_frames::Refusal) -> borg_frames::Reply {
     reply := borg_frames::reply_of_refusal(value);
     write_reply(fd, &reply);
     return reply;
 }
 
-fn finished(fd: u64, state: &borg_replay::State) -> borg_frames::Reply {
+fn finished(fd: &authority::Socket, state: &borg_replay::State) -> borg_frames::Reply {
     reply := borg_frames::reply_of_state(state);
     write_reply(fd, &reply);
     return reply;
@@ -86,7 +68,7 @@ fn finished(fd: u64, state: &borg_replay::State) -> borg_frames::Reply {
 // writes exactly one frame — the handshake's acknowledgement, its refusal, or the reply that
 // carries the fold or the refusal that stopped it — so a client is never left with two answers or
 // none.
-fn session(fd: u64) -> borg_frames::Reply {
+fn session(fd: &authority::Socket) -> borg_frames::Reply {
     mut state := borg_frames::transport();
     mut folded := borg_replay::empty();
     mut index := 0.u64();
@@ -109,7 +91,7 @@ fn session(fd: u64) -> borg_frames::Reply {
                                             borg_frames::hello_version(&parsed),
                                             &said
                                         );
-                                        host::write_fd(fd, framed);
+                                        write_frame(fd, framed);
                                         return borg_frames::reply_of_refusal(&answer);
                                     },
                                     None => {
@@ -118,7 +100,7 @@ fn session(fd: u64) -> borg_frames::Reply {
                                             borg_frames::accepted_version(&state),
                                             &agreed
                                         );
-                                        host::write_fd(fd, framed);
+                                        write_frame(fd, framed);
                                     }
                                 }
                             },
@@ -168,7 +150,7 @@ fn session(fd: u64) -> borg_frames::Reply {
                 }
             },
             Pending => {
-                incoming := host::read_fd(fd, 65536);
+                incoming := match fd.read(65536) { data: u8[] => data, authority::Error => u8[] };
                 if incoming.len() == 0 {
                     match borg_frames::close(&mut state) {
                         Some(answer) => { return answered(fd, &answer); },
@@ -185,10 +167,10 @@ fn session(fd: u64) -> borg_frames::Reply {
 
 // Serve one connection: accept, fold what it sends, answer, close. The answer is returned as well
 // as written, so a caller can check what crossed the socket.
-pub fn serve_one(listener: u64) -> borg_frames::Reply {
-    connection := host::tcp_accept(listener);
-    answer := session(connection);
-    host::close(connection);
+pub fn serve_one(listener: &authority::Listener) -> borg_frames::Reply {
+    connection := listener.accept().expect("accept");
+    answer := session(&connection);
+    connection.close().expect("close");
     return answer;
 }
 
@@ -211,23 +193,23 @@ pub fn served_state<a>(value: &a Served) -> borg_replay::State {
 
 // The reply, then the state: two frames, in that order, so a client that only wants the batch outcome
 // can stop reading after the first and a client that wants the session keeps reading.
-fn finished_stateful(fd: u64, folded: &borg_replay::State) -> Served {
+fn finished_stateful(fd: &authority::Socket, folded: &borg_replay::State) -> Served {
     reply := borg_frames::reply_of_state(folded);
-    host::write_fd(fd, borg_frames::reply_frame(&reply));
+    write_frame(fd, borg_frames::reply_frame(&reply));
     held := borg_replay::aggregates_of(folded);
-    host::write_fd(fd, borg_frames::state_frame(&held));
+    write_frame(fd, borg_frames::state_frame(&held));
     return Served { reply: reply, state: borg_replay::copy_of(folded) };
 }
 
-fn answered_stateful(fd: u64, value: &borg_frames::Refusal, folded: &borg_replay::State) -> Served {
+fn answered_stateful(fd: &authority::Socket, value: &borg_frames::Refusal, folded: &borg_replay::State) -> Served {
     reply := borg_frames::reply_of_refusal(value);
-    host::write_fd(fd, borg_frames::reply_frame(&reply));
+    write_frame(fd, borg_frames::reply_frame(&reply));
     held := borg_replay::aggregates_of(folded);
-    host::write_fd(fd, borg_frames::state_frame(&held));
+    write_frame(fd, borg_frames::state_frame(&held));
     return Served { reply: reply, state: borg_replay::copy_of(folded) };
 }
 
-fn stateful_session(fd: u64, held: &borg_replay::State) -> Served {
+fn stateful_session(fd: &authority::Socket, held: &borg_replay::State) -> Served {
     mut state := borg_frames::transport();
     mut folded := borg_replay::copy_of(held);
     // The cursor this batch starts from. Taking it once is what makes `batch + index` the sequence:
@@ -250,7 +232,7 @@ fn stateful_session(fd: u64, held: &borg_replay::State) -> Served {
                                             borg_frames::hello_version(&parsed),
                                             &said
                                         );
-                                        host::write_fd(fd, framed);
+                                        write_frame(fd, framed);
                                         // The handshake was refused before any event arrived, so the
                                         // session is untouched and the state frame still describes it.
                                         return answered_stateful(fd, &answer, &folded);
@@ -261,7 +243,7 @@ fn stateful_session(fd: u64, held: &borg_replay::State) -> Served {
                                             borg_frames::accepted_version(&state),
                                             &agreed
                                         );
-                                        host::write_fd(fd, framed);
+                                        write_frame(fd, framed);
                                     }
                                 }
                             },
@@ -314,7 +296,7 @@ fn stateful_session(fd: u64, held: &borg_replay::State) -> Served {
                 }
             },
             Pending => {
-                incoming := host::read_fd(fd, 65536);
+                incoming := match fd.read(65536) { data: u8[] => data, authority::Error => u8[] };
                 if incoming.len() == 0 {
                     match borg_frames::close(&mut state) {
                         Some(answer) => { return answered_stateful(fd, &answer, &folded); },
@@ -331,9 +313,9 @@ fn stateful_session(fd: u64, held: &borg_replay::State) -> Served {
 
 // Serve one command against a session the caller keeps: accept, fold what arrived into `held`, answer
 // with the reply and the state, close. The session as it now stands is returned as well as written.
-pub fn serve_stateful(listener: u64, held: &borg_replay::State) -> Served {
-    connection := host::tcp_accept(listener);
-    answer := stateful_session(connection, held);
-    host::close(connection);
+pub fn serve_stateful(listener: &authority::Listener, held: &borg_replay::State) -> Served {
+    connection := listener.accept().expect("accept");
+    answer := stateful_session(&connection, held);
+    connection.close().expect("close");
     return answer;
 }

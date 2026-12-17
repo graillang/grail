@@ -25,6 +25,14 @@
   - Simplified `task::shield(ms, ctx, f)` to `task::shield(ms, f)` (closures capture directly).
   - Removed `lib/sync.grl` free-function mirrors (`sync::lock`, `try_lock`, `recover`, `try_lock_with`, `recover_with`, `is_poisoned`, `lock_until`, `rwlock`, `condition`, `latch`, `barrier`, `semaphore`, `once`) and `sync::lock_all` (use inherent methods, `Type::new`, and `sync::lock_pair`).
 
+- **Breaking — explicit OS grants and opaque sockets:** Request `fn main(root: authority::Root)`
+  and use `root.open_read(path)`, `root.open_write(path)`, `root.open(path)`, `root.process()`,
+  `root.env()` or `root.sockets()` instead of static constructors or free forwarders. Use grant
+  methods (including `environment()` on an environment grant). File grants support `attenuate`,
+  `subdir`, `read_only` and `write_only`. `listen` returns a linear `Listener`; `accept` and
+  `connect` return linear `Socket` handles with `read`, `write` and consuming `close`. No raw
+  descriptors or ambient grant constructors are accepted. See `docs/authority.md`.
+
 - **Breaking — convert spec keywords to attributes and collapse `task_fail` into `panic` (`compiler/`, `lib/`, docs, tests):**
   - Replaced bare `action`, `invariant`, and `witness` declaration keywords with `@action`, `@invariant`, and `@witness` attributes on ordinary `fn` declarations (removing 3 contextual keywords; `grail sim` and `grail verify` are unchanged).
   - Removed the redundant non-diverging `task_fail(msg)` built-in; use `panic(msg)` everywhere (same task failure kind `13`, same containment at `try_join`, and properly diverges).
