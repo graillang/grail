@@ -355,8 +355,7 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
 - **Explicit checked (returns `T?`):** built-in `x.checked_add(y)`, `x.checked_sub(y)`,
   `x.checked_mul(y)`, and prelude `x.checked_div(y)`.
 - **Explicit saturating and prelude scalar methods** (`lib/scalar`, auto-loaded with no `use`):
-  `x.saturating_add(y)`, `x.saturating_sub(y)`, `x.wrapping_add(y)`, `x.wrapping_sub(y)`,
-  `x.wrapping_mul(y)`, `x.min(y)`, `x.max(y)`, `x.clamp(lo, hi)`, `x.pow(exp)`,
+  `x.saturating_add(y)`, `x.saturating_sub(y)`, `x.min(y)`, `x.max(y)`, `x.clamp(lo, hi)`, `x.pow(exp)`,
   `x.count_ones()`, `x.leading_zeros()`, `x.trailing_zeros()`, `x.to_string()`, plus signed
   `x.abs()`, `x.signum()`, `x.is_negative()`, `x.is_positive()`. SIMD float-to-int saturation uses
   `.sat_trunc_i32()`.
