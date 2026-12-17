@@ -47315,6 +47315,11 @@ fn take_temp(c: &mut C, slot: u64) -> bool {
 }
 // The words of a framed result just returned in rax (and rdx), stored into fresh frame words.
 fn frame_from_registers(c: &mut C, words: u64, ty: u64) -> u64 {
+    if words == 0 {
+        // An empty value still needs a frame address, but no register is payload.
+        // The loop below would reserve nothing and overwrite the caller's slot 0.
+        return frame_alloc_fresh(&mut c, 1, ty);
+    }
     align := type_align(&mut c, ty);
     if align > 8 {
         r0 := save(&mut c);
@@ -47369,6 +47374,17 @@ fn return_value(c: &mut C, slot: u64, ty: u64) {
 fn frame_result(c: &mut C, slot: u64, ty: u64) {
     bty := base_type(&mut c, ty);
     words := record_words(&mut c, bty);
+    if words == 0 {
+        // No word to load at the address of an empty record. Return a dummy scalar.
+        zero := imm(&mut c, 0);
+        c.mir_cov += 1;
+        get(&mut c, zero, "%rax");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_ret_slot(&mut c.mb, zero, true, 0);
+        }
+        return;
+    }
     exact := record_bytes(&mut c, bty);
     if words > 2 {
         if c.result_dest == 0 {

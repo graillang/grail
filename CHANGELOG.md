@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Preserve live caller arguments when a function returns an empty record, including
+  through `pool::with_class`.
+
 - Correct the book’s typed binding syntax and distinguish a mutable by-value
   parameter from mutable access to the caller’s value.
 
