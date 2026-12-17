@@ -836,7 +836,7 @@ refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and 
 | `@assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
 | `@for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `x.@f` projects the typed field. |
 | `@for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
-| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as `u8[]`. |
+| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&'static [u8]` (call `.copy()` for an owned `u8[]`). |
 | `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
 | `<@N: u64>`, `<@B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
 
