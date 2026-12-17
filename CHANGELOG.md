@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Check destruction of remaining captures as part of `FnOnce` invocation. A nonblocking
+  callback may transfer an owner, but cannot leave a blocking destructor under a lock.
+  Also check generic function pointers and capture-free closures converted to bounded
+  function pointers. Rebuild compiled interfaces (format 25).
+
 - Make `grail check` follow drop helpers for bounded callbacks even in files without
   effect annotations. A clean check no longer needs a prior build to verify a quiet capture.
 

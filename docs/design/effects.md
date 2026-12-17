@@ -341,11 +341,20 @@ Anything else is refused, and the refusal names what is missing.
   callable type's invocation bound (`Fn<no_alloc, ..>`, `fn<no_alloc>(..)`) excludes. Claims add
   that bound to the function's callable parameters. A concrete closure or a function named where a
   bounded type is expected records an edge to its body, checked after solving (`E6150`).
+- **Calling `FnOnce` consumes it.** The invocation bound covers both the body and destruction
+  of captures that can remain when it returns. `FnOnce<no_block>() -> Slow` can return its
+  captured `Slow` even if `Slow.drop` blocks: the caller owns it now. Reading `s.n` and leaving
+  `s` in the environment instead is not a nonblocking invocation. A move on only one path is
+  not enough. A reusable `Fn` or `FnMut` converted to `FnOnce` leaves all captures behind;
+  once erased, it needs an explicit cleanup proof for the requested invocation effects.
+  Invoking a reusable callback *as reusable* does not consume it.
 - **A closure's environment drop** is followed to the environment's helper when the closure's type
   is concrete. An erased owned callable is an unknown edge except for what its type's cleanup bound
   `drop(no_alloc, no_panic, no_block, deterministic)` excludes. A function's claims add that bound
   to its erased callable parameters. Converting a concrete closure to a bounded type records an edge
-  to its environment's helper, checked after solving (`E6122`).
+  to its environment's helper, checked after solving (`E6122`). This is a separate obligation:
+  disposing of an uncalled `FnOnce` drops the whole environment. A caller that may skip
+  invocation cannot use an invocation bound as evidence about that path.
 - **A `drop` of a `dyn` value is an over-approximation** over the interface's recorded vtables, so a
   `@no_alloc` function that drops a `dyn I` is refused when *any* implementation's `Drop` allocates,
   even if the value that flows there is one that does not.
