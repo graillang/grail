@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Make `grail check` follow drop helpers for bounded callbacks even in files without
+  effect annotations. A clean check no longer needs a prior build to verify a quiet capture.
+
 - Preserve live caller arguments when a function returns an empty record, including
   through `pool::with_class`.
 

@@ -515,6 +515,27 @@ writeFileSync(join(work, 'bad.grl'), 'fn main() {\n    x := 1;\n    x = 2;\n}\n'
 const badCheck = run(['check', 'bad.grl'], work, false);
 assert.equal(badCheck.status, 1, 'grail check must fail on an error'); assert.match(badCheck.stdout, /assignment requires mut/); assert.match(badCheck.stdout, /\|\s+\^/);
 assert.match(run(['check', 'args.grl']).stdout, /^ok/m);
+// Without a local @-claim the checker used to skip drop helpers, so even a capture-free
+// callback failed a cleanup bound until a build had populated the cache.
+{
+  const file = 'callback-check.grl';
+  const apply = 'fn apply(f: FnOnce<drop(no_block)>() -> u64) -> u64 { f() }\n';
+  writeFileSync(join(work, file), apply + 'fn main() { println(apply(|| 2)); }\n');
+  assert.match(run(['check', file]).stdout, /^ok/m);
+  run(['build', file]);
+  assert.match(run(['check', file]).stdout, /^ok/m);
+  writeFileSync(join(work, file), `use host;
+struct Slow { n: u64 }
+impl Drop for Slow { fn drop(&mut self) { host::sleep_ms(1); } }
+${apply}fn main() { s := Slow { n: 2 }; println(apply([move s] || s.n)); }
+`);
+  for (const cmd of ['check', 'build']) {
+    const r = run([cmd, file], work, false);
+    assert.equal(r.status, 1);
+    assert.match(r.stdout + r.stderr, /E6122[\s\S]*may block/);
+  }
+  checks += 6;
+}
 // `grail check` reads `--module-root` as `grail build` does, every one of them.
 mkdirSync(join(work, 'roots/a'), { recursive: true }); mkdirSync(join(work, 'roots/b'), { recursive: true });
 writeFileSync(join(work, 'roots/a/alpha.grl'), 'module alpha;\npub fn one() -> u64 {\n    return 1;\n}\n');
