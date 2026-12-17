@@ -339,7 +339,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   `task::check()?` inside; no token parameters. Cancellation is answered at waits.
 - **Live.** A function that must not suspend says `@no_suspend`; a thread-affine handle cannot be
   live across a suspension (E6139).
-- **Live.** Deadlines belong to scopes: put a timeout around code with `task_scope(context, body,
+- **Live.** Deadlines belong to scopes: put a timeout around code with `task_scope(body,
   ms)`; a nested scope keeps the earlier deadline.
 - **Live.** A shared slice crossing threads needs `Share` elements, not just
   `Send`.

@@ -15,15 +15,16 @@ fn writer(fds: u64[], c: u64) -> u64 {
     }
     return total;
 }
-fn readers<s>(sc: &s Scope<u64>, count: u64) -> u64 {
+fn readers(sc: &Scope, count: u64) -> u64 {
     mut handles := Task<u64>[];
     mut ends := u64[];
     for i in count {
         p := host::pipe();
-        handles.push(sc.spawn(p[0], reader));
+        fd := p[0];
+        handles.push(sc.spawn([copy fd, copy count] || reader(fd, count)));
         ends.push(p[1]);
     }
-    w := sc.spawn(ends, writer);
+    w := sc.spawn([move ends, copy count] || writer(ends, count));
     mut got := 0;
     while handles.len() != 0 {
         got += handles.pop().expect("handles is not empty").join();
@@ -37,9 +38,10 @@ fn forever(fd: u64, c: u64) -> u64 {
     data := host::read_fd(fd, 8);
     return data.len() + 10 * host::task_status();
 }
-fn cancelling<s>(sc: &s Scope<u64>, unused: u64) -> u64 {
+fn cancelling(sc: &Scope) -> u64 {
     p := host::pipe();
-    t := sc.spawn(p[0], forever);
+    fd := p[0];
+    t := sc.spawn([copy fd] || forever(fd, 0));
     host::sleep_ms(30);
     sc.cancel();
     mut r := 0;
@@ -55,10 +57,10 @@ fn nap(ms: u64, c: u64) -> u64 {
     host::sleep_ms(ms);
     return 1;
 }
-fn napping<s>(sc: &s Scope<u64>, count: u64) -> u64 {
+fn napping(sc: &Scope, count: u64) -> u64 {
     mut handles := Task<u64>[];
     for i in count {
-        handles.push(sc.spawn(100, nap));
+        handles.push(sc.spawn([copy count] || nap(100, count)));
     }
     mut n := 0;
     while handles.len() != 0 {
@@ -85,12 +87,12 @@ fn feed(count: u64, c: u64) -> u64 {
     }
     return failures;
 }
-fn blocking<s>(sc: &s Scope<u64>, count: u64) -> u64 {
+fn blocking(sc: &Scope, count: u64) -> u64 {
     mut handles := Task<u64>[];
     for i in count {
-        handles.push(sc.spawn(i, slurp));
+        handles.push(sc.spawn([copy i, copy count] || slurp(i, count)));
     }
-    w := sc.spawn(count, feed);
+    w := sc.spawn([copy count] || feed(count, count));
     mut total := 0;
     while handles.len() != 0 {
         total += handles.pop().expect("handles is not empty").join();
@@ -101,10 +103,10 @@ fn blocking<s>(sc: &s Scope<u64>, count: u64) -> u64 {
 fn run(n: u64, c: u64) -> u64 {
     return host::command(u8[]["true".copy()]);
 }
-fn commands<s>(sc: &s Scope<u64>, count: u64) -> u64 {
+fn commands(sc: &Scope, count: u64) -> u64 {
     mut handles := Task<u64>[];
     for i in count {
-        handles.push(sc.spawn(i, run));
+        handles.push(sc.spawn([copy i, copy count] || run(i, count)));
     }
     mut failures := 0;
     while handles.len() != 0 {
@@ -113,10 +115,10 @@ fn commands<s>(sc: &s Scope<u64>, count: u64) -> u64 {
     return failures;
 }
 fn main() {
-    assert(task_scope(100, readers) == 400);
-    assert(task_scope(0, cancelling) == 40);
+    assert(task_scope(|sc| readers(sc, 100)) == 400);
+    assert(task_scope(cancelling) == 40);
     start := host::now_ms();
-    assert(task_scope(300, napping) == 300);
+    assert(task_scope(|sc| napping(sc, 300)) == 300);
     elapsed := host::now_ms() - start;
     assert(!(elapsed < 100));
     mut make := u8[]["mkfifo".copy()];
@@ -124,7 +126,7 @@ fn main() {
         make.push(fifo(i));
     }
     assert(host::command(make) == 0);
-    assert(task_scope(100, blocking) == 400);
-    assert(task_scope(8, commands) == 0);
+    assert(task_scope(|sc| blocking(sc, 100)) == 400);
+    assert(task_scope(|sc| commands(sc, 8)) == 0);
     println(42);
 }

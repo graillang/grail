@@ -4,30 +4,28 @@
 // Whether the writer ran during the read or after it is not fixed (the read may finish first), so the
 // reader waits for the word rather than racing it; the joined sum (5 * 100 + 10 bytes + 1) proves the
 // read returned the file and the writer was not starved.
-unsafe module runtime;
 use host;
-fn reader(n: u64, word: u64) -> u64 {
-    text := host::read_file(b"offload-probe.txt");
+fn reader(n: u64, word: &Atomic<u64>) -> u64 {
+    text := host::read_file("offload-probe.txt");
     bytes := text.len();
-    rt_drop_seq(text);
-    while raw_atomic_load(word) == 0 {
+    while word.load() == 0 {
         host::sleep_ms(1);
     }
-    return raw_atomic_load(word) * 100 + bytes + n;
+    return word.load() * 100 + bytes + n;
 }
-fn writer(n: u64, word: u64) -> u64 {
-    raw_atomic_store(word, 5);
+fn writer(n: u64, word: &Atomic<u64>) -> u64 {
+    word.store(5);
     return n;
 }
-fn body<s>(sc: &s Scope<u64>, word: u64) -> u64 {
-    slow := sc.spawn(1, reader);
-    fast := sc.spawn(1, writer);
-    return slow.join() + fast.join();
+fn body(word: &Atomic<u64>) -> u64 {
+    task_scope(|sc| -> u64 {
+        slow := sc.spawn(|| reader(1, word));
+        fast := sc.spawn(|| writer(1, word));
+        slow.join() + fast.join()
+    })
 }
 fn main() {
-    assert(host::write_file(b"offload-probe.txt", b"0123456789") == 0);
-    word := rt_alloc(8);
-    raw_store(word, 0);
-    println(task_scope(word, body));
-    rt_free(word);
+    assert(host::write_file("offload-probe.txt", "0123456789") == 0);
+    word := Atomic::new(0);
+    println(body(&word));
 }

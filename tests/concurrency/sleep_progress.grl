@@ -4,24 +4,23 @@
 // woke and the sleeper would read 0; the joined sum proves it read the written value instead.
 // Same expected output on Linux (timerfd) and on Windows (the sleep runs on a helper thread and the
 // task parks): 7 * 100 + 1 from the sleeper plus 1 from the writer = 702.
-unsafe module runtime;
 use host;
-fn sleeper(n: u64, word: u64) -> u64 {
+fn sleeper(n: u64, word: &Atomic<u64>) -> u64 {
     host::sleep_ms(80);
-    return raw_atomic_load(word) * 100 + n;
+    return word.load() * 100 + n;
 }
-fn writer(n: u64, word: u64) -> u64 {
-    raw_atomic_store(word, 7);
+fn writer(n: u64, word: &Atomic<u64>) -> u64 {
+    word.store(7);
     return n;
 }
-fn body<s>(sc: &s Scope<u64>, word: u64) -> u64 {
-    slow := sc.spawn(1, sleeper);
-    fast := sc.spawn(1, writer);
-    return slow.join() + fast.join();
+fn body(word: &Atomic<u64>) -> u64 {
+    task_scope(|sc| -> u64 {
+        slow := sc.spawn(|| sleeper(1, word));
+        fast := sc.spawn(|| writer(1, word));
+        slow.join() + fast.join()
+    })
 }
 fn main() {
-    word := rt_alloc(8);
-    raw_store(word, 0);
-    println(task_scope(word, body));
-    rt_free(word);
+    word := Atomic::new(0);
+    println(body(&word));
 }

@@ -71,27 +71,26 @@ mutation of the shared context while it is in use.
 ## Task scopes, handles and cancellation
 
 ```grl
-fn work(n:num,base:num)->num{return n+base;}
-fn wait(n:num,base:num,token:cancel_token)->num{while token.cancelled()==0{host::sleep_ms(1);}return n;}
-fn body<s>(sc:(&s scope<num>),base:num)->num{
-    a:=spawn(sc,1,work);b:=spawn(sc,2,wait);
-    sc.cancel();return join(a)+join(b);
+fn main() {
+    base := 40;
+    total := task_scope(|sc| -> u64 {
+        t := sc.spawn(|| base + 2);
+        t.join()
+    });
+    println(total);
 }
-fn main(){total:=task_scope(40,body);}
 ```
 
-`task_scope(context, body)` runs `body(ref scope, context)` on the calling thread. Inside, `spawn(scope,
-item, f)` starts `f(item, context)` (or `f(item, context, cancel_token)`) as a task and returns an
-affine `task<R>`; `join(handle)` consumes it and returns R exactly once. `task_scope` returns only
-after **every** task has finished, including tasks whose handle was dropped: dropping a handle
-never blocks, the scope exit joins it and destroys its result. Checked rules: the context is a
-plain value or shared reference that satisfies Share; items/results are owned Send values with no
-borrows and no task handles; the body result and mutex payloads cannot contain handles, so a
-handle cannot outlive its scope; scope references are neither Send nor Share.
+`task_scope(body)` runs `body` with an `&Scope` on the calling thread. `scope.spawn(f)`
+runs `f()` once as a task and returns an affine `Task<R>`. `handle.join()` consumes it and
+returns R exactly once. Dropping a handle never blocks: scope exit waits for **every** task
+and destroys abandoned results. Captures must be Send. A shared borrow from outside the inline
+body lives through that wait; a body-local borrow does not. Results are owned Send values;
+the body result and mutex payloads cannot contain handles, and `Scope` is neither Send nor Share.
 
 A task that fails - a failed check inside it, or an explicit `task_fail(text)` - is contained at its
-own top frame and delivered to the join as a value: `try_join(handle)` returns `R |? TaskFailure`
-instead of ending the process, while `join(handle)` keeps "must have succeeded" and reports the
+own top frame and delivered to the join as a value: `handle.try_join()` returns `TaskFailure!R`
+instead of ending the process, while `handle.join()` keeps "must have succeeded" and reports the
 failure at the join. The value cannot be dropped unhandled. Nothing is unwound and nothing is
 allocated on the failure path; the discarded stack's owners are the accepted leak. See
 [task-failure-containment.md](task-failure-containment.md).
@@ -126,7 +125,7 @@ barrier, cancellation of a busy task and of a pipe read that would otherwise wai
 abandoned results, nested scopes, 100 suspended pipe readers (more than the maximum worker
 count) fed by one writer task, 300 concurrent sleeps, and 100 tasks blocked in FIFO opens through
 the offload boundary while another task releases them. Negative cases reject handle escape,
-double join, borrowed items/results, exclusive or owned contexts, handles in mutexes, sharing a
+double join, body-local and exclusive borrows, borrowed results, handles in mutexes, sharing a
 scope with other threads and malformed callbacks.
 
 ## TCP

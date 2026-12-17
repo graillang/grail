@@ -71,7 +71,7 @@ nothing knows about is denied.
 | `Mutex<T>` (13) | transferable(T) | transferable(T) |
 | `Task<R>` (16) | transferable(R) | no |
 | `Job<R>` (29) | transferable(R) | no |
-| `Scope<C>` (14) | no | no |
+| `Scope` (14) | no | no |
 | `byval(R)` (28) | R | R |
 | closure (20) | every capture | every capture |
 | handle (23) | declared `transferable` | declared `shareable` |

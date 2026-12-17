@@ -23,48 +23,52 @@ fn meet<a>(n: u64, c: &a Ctx) -> u64 {
     while c.arrived.load() < 2 {}
     return n;
 }
-fn body<s, a>(sc: &s Scope < (&a Ctx) >, ctx: &a Ctx) -> u64 {
-    product := sc.spawn(6, mul7);
-    length := sc.spawn(u8[1, 2, 3], count);
-    waiter := sc.spawn(5, wait_cancel);
-    left := sc.spawn(1, meet);
-    right := sc.spawn(2, meet);
-    abandoned := sc.spawn(9, make);
-    abandoned.drop();
-    mut many := Task<u64>[];
-    for i in 8 {
-        many.push(sc.spawn(i, mul7));
-    }
-    assert(sc.cancelled() == 0);
-    sc.cancel();
-    assert(sc.cancelled());
-    mut total := product.join() + length.join() + waiter.join() + left.join() + right.join();
-    while many.len() != 0 {
-        total += many.pop().expect("many is not empty").join();
-    }
-    return total;
+fn body<a>(ctx: &a Ctx) -> u64 {
+    task_scope(|sc| -> u64 {
+        product := sc.spawn([copy ctx] || mul7(6, ctx));
+        length := sc.spawn([copy ctx] || count(u8[1, 2, 3], ctx));
+        waiter := sc.spawn([copy ctx] || wait_cancel(5, ctx));
+        left := sc.spawn([copy ctx] || meet(1, ctx));
+        right := sc.spawn([copy ctx] || meet(2, ctx));
+        abandoned := sc.spawn([copy ctx] || make(9, ctx));
+        abandoned.drop();
+        mut many := Task<u64>[];
+        for i in 8 {
+            many.push(sc.spawn([copy i, copy ctx] || mul7(i, ctx)));
+        }
+        assert(sc.cancelled() == 0);
+        sc.cancel();
+        assert(sc.cancelled());
+        mut total := product.join() + length.join() + waiter.join() + left.join() + right.join();
+        while many.len() != 0 {
+            total += many.pop().expect("many is not empty").join();
+        }
+        return total;
+    })
 }
-fn nested<s, a>(sc: &s Scope<u64>, base: u64) -> u64 {
-    t := sc.spawn(base, plus);
+fn nested(sc: &Scope, base: u64) -> u64 {
+    t := sc.spawn([copy base] || plus(base, base));
     return t.join();
 }
 fn plus(n: u64, base: u64) -> u64 {
     return n + base;
 }
 fn inner_scope<a>(n: u64, c: &a Ctx) -> u64 {
-    return task_scope(n, nested);
+    return task_scope(|sc| nested(sc, n));
 }
-fn outer<s, a>(sc: &s Scope < (&a Ctx) >, ctx: &a Ctx) -> u64 {
-    t := sc.spawn(20, inner_scope);
-    return t.join();
+fn outer<a>(ctx: &a Ctx) -> u64 {
+    task_scope(|sc| -> u64 {
+        t := sc.spawn([copy ctx] || inner_scope(20, ctx));
+        return t.join();
+    })
 }
 fn main() {
     assert(!task::cancelled());
     task::check().expect("check succeeds");
     ctx := Ctx { hits: Atomic::new(0), arrived: Atomic::new(0) };
-    total := task_scope(&ctx, body);
+    total := body(&ctx);
     assert(total == 42 + 3 + 5 + 1 + 2 + 7 * 28);
     assert(ctx.hits.load() == 9);
-    assert(task_scope(&ctx, outer) == 40);
+    assert(outer(&ctx) == 40);
     println(42);
 }

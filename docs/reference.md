@@ -171,7 +171,7 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
     owning closure is `^Fn(...) -> R`).
   - `&dyn I`, `&mut dyn I`, `^dyn I` (interface objects; bare `dyn I` is rejected).
 - **Raw pointers, FFI, and concurrency primitives:** `*T`, `*mut T`, `CPtr`, `CMutPtr`, `CStr`,
-  `handle H`, `Atomic<T>`, `Mutex<T>`, `Scope<Ctx>`, `Task<R>`, `Job<R>`, `TaskFailure`.
+  `handle H`, `Atomic<T>`, `Mutex<T>`, `Scope`, `Task<R>`, `Job<R>`, `TaskFailure`.
 
 ### Copy vs Move and Layout Attributes
 
@@ -924,12 +924,16 @@ fn main() {
 
 Grail uses stackful green tasks on a work-stealing scheduler rather than `async`/`await`:
 
-- `task_scope(ctx, body)` (or `task_scope(ctx, body, deadline_ms)`) runs `body(scope, ctx)` —
-  either a plain function or an `Fn`/`FnMut`/`FnOnce` closure with inferred parameter types
-  (`task_scope(ctx, |sc, c| ...)`) — and waits for all spawned tasks before returning. When no
-  shared context is needed, omit it: `task_scope(|sc| ...)` (or `task_scope(|sc| ..., deadline_ms)`)
-  uses an implicit `()` context (`&Scope<()>`). Nested scopes inherit the earlier deadline.
-- Inside `body`: `scope.spawn(item, f) -> Task<R>` spawns `f(item, ctx)`.
+- `task_scope(body)` or `task_scope(body, deadline_ms)` calls `body` with one `&Scope` on the
+  calling thread. A named function or an `Fn`, `FnMut` or `FnOnce` closure can be the body.
+  Nested scopes inherit the earlier deadline. The scope waits for every task, even if its handle
+  was dropped. The body cannot return borrows or task handles.
+- `scope.spawn(f) -> Task<R>` takes a zero-argument closure by value or a zero-argument function.
+  One worker calls `f()` once. Captures must be `Send`; results must be owned, `Send` and free of
+  task and job handles. A task in an inline scope body can borrow shared `Share` data captured
+  from outside the scope. It cannot borrow a body-local value, even if you plan to join it:
+  the body returns before the scope finishes waiting. Use `[copy i] || work(i)` for a loop index
+  or `[move data] || process(data)` to transfer ownership.
 - `t.join() -> R` waits and re-raises any trap; `t.try_join() -> TaskFailure!R` contains traps
   without unwinding (must-handle, E6200).
 - **Cancellation:** `scope.cancel()` cancels all tasks in the scope. Waits (`time::sleep_ms`,
@@ -988,15 +992,13 @@ fn worker(n: u64, s: &Shared) -> u64 {
     s.total.lock(|v| add(v, n))
 }
 
-fn run_scope<sc>(scope: &sc Scope<&Shared>, s: &Shared) -> u64 {
-    t1 := scope.spawn(10, worker);
-    t2 := scope.spawn(20, worker);
-    t1.join() + t2.join()
-}
-
 fn main() {
     s := Shared { total: Mutex::new(0), hits: Atomic::new(0) };
-    sum := task_scope(&s, run_scope);
+    sum := task_scope(|scope| -> u64 {
+        t1 := scope.spawn(|| worker(10, &s));
+        t2 := scope.spawn(|| worker(20, &s));
+        t1.join() + t2.join()
+    });
     ch := chan::bounded<u64>(2);
     _ := ch.send(sum).expect("channel send succeeds");
     got := ch.recv().expect("channel not cancelled").expect("channel has value");

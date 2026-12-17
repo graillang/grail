@@ -381,7 +381,7 @@
   },
   {
     "name": "tasks-many-spawn-join",
-    "source": "use host;\n// 2000 tasks spawned before the first join: the deques and the injection ring must not lose one, and\n// the checksum must be the same one the x86-64 native case computes from the same recurrence.\nfn unit(n: u64, unused: u64) -> u64 {\n    return (n * 2654435761) % 1000003;\n}\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    mut many := Task<u64>[];\n    for i in 2000 {\n        many.push(sc.spawn(i, unit));\n    }\n    mut total := 0;\n    while many.len() != 0 {\n        total += many.pop().expect(\"many is not empty\").join();\n    }\n    return total;\n}\nfn main() {\n    println(task_scope(0, body));\n}\n",
+    "source": "use host;\n// 2000 tasks spawned before the first join: the deques and the injection ring must not lose one, and\n// the checksum must be the same one the x86-64 native case computes from the same recurrence.\nfn unit(n: u64, unused: u64) -> u64 {\n    return (n * 2654435761) % 1000003;\n}\nfn body(sc: &Scope) -> u64 {\n    mut many := Task<u64>[];\n    for i in 2000 {\n        many.push(sc.spawn([copy i] || unit(i, 0)));\n    }\n    mut total := 0;\n    while many.len() != 0 {\n        total += many.pop().expect(\"many is not empty\").join();\n    }\n    return total;\n}\nfn main() {\n    println(task_scope(body));\n}\n",
     "stdout": "1002638505\n",
     "status": 0,
     "tasks": true,
@@ -389,7 +389,7 @@
   },
   {
     "name": "tasks-workers-share-work",
-    "source": "use host;\n// A start barrier makes the spread a fact: a spinning task occupies its worker, so a second task\n// can only pass the barrier on another worker. With one worker per core there must be at least two\n// workers, so more than one worker id is seen; on a single-worker build the assertion degrades.\nstruct Ctx {\n    started: Atomic<u64>\n}\nfn work(n: u64, c: &Ctx) -> u64 {\n    c.started.fetch_add(1).expect(\"fetch_add succeeds\");\n    while c.started.load() < 2 {}\n    mut total := 0;\n    for i in n {\n        total += i % 7;\n    }\n    return total * 64 + (host::worker_id() & 63);\n}\nfn body<s>(sc: &s Scope<(&Ctx)>, c: &Ctx) -> u64 {\n    mut many := Task<u64>[];\n    for i in 8 {\n        many.push(sc.spawn(4000, work));\n    }\n    mut total := 0;\n    mut ids := 0;\n    while many.len() != 0 {\n        r := many.pop().expect(\"many is not empty\").join();\n        total += r / 64;\n        ids = ids | (r % 64);\n    }\n    mut distinct := 0;\n    mut m := ids;\n    for i in 64 {\n        distinct += m & 1;\n        m = m / 2;\n    }\n    assert(0 < distinct);\n    if 1 < host::workers() {\n        assert(1 < distinct);\n    }\n    return total;\n}\nfn main() {\n    println(task_scope(&Ctx { started: Atomic::new(0) }, body));\n}\n",
+    "source": "use host;\n// A start barrier makes the spread a fact: a spinning task occupies its worker, so a second task\n// can only pass the barrier on another worker. With one worker per core there must be at least two\n// workers, so more than one worker id is seen; on a single-worker build the assertion degrades.\nstruct Ctx {\n    started: Atomic<u64>\n}\nfn work(n: u64, c: &Ctx) -> u64 {\n    c.started.fetch_add(1).expect(\"fetch_add succeeds\");\n    while c.started.load() < 2 {}\n    mut total := 0;\n    for i in n {\n        total += i % 7;\n    }\n    return total * 64 + (host::worker_id() & 63);\n}\nfn body(c: &Ctx) -> u64 {\n    task_scope(|sc| -> u64 {\n        mut many := Task<u64>[];\n        for i in 8 {\n            many.push(sc.spawn([copy c] || work(4000, c)));\n        }\n        mut total := 0;\n        mut ids := 0;\n        while many.len() != 0 {\n            r := many.pop().expect(\"many is not empty\").join();\n            total += r / 64;\n            ids = ids | (r % 64);\n        }\n        mut distinct := 0;\n        mut m := ids;\n        for i in 64 {\n            distinct += m & 1;\n            m = m / 2;\n        }\n        assert(0 < distinct);\n        if 1 < host::workers() {\n            assert(1 < distinct);\n        }\n        return total;\n    })\n}\nfn main() {\n    println(body(&Ctx { started: Atomic::new(0) }));\n}\n",
     "stdout": "95952\n",
     "status": 0,
     "tasks": true,
@@ -397,7 +397,7 @@
   },
   {
     "name": "tasks-stack-overflow",
-    "source": "// Deep recursion in a task exhausts its fiber stack: the vectored exception handler names the\n// overflow and exits 134 instead of dying with an unexplained status.\nfn deep(n: u64, unused: u64) -> u64 {\n    if n == 0 {\n        return 0;\n    }\n    return deep(n - 1, 0) + 1;\n}\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    t := sc.spawn(1000000, deep);\n    return t.join();\n}\nfn main() {\n    println(\"before\");\n    println(task_scope(0, body));\n}\n",
+    "source": "// Deep recursion in a task exhausts its fiber stack: the vectored exception handler names the\n// overflow and exits 134 instead of dying with an unexplained status.\nfn deep(n: u64, unused: u64) -> u64 {\n    if n == 0 {\n        return 0;\n    }\n    return deep(n - 1, 0) + 1;\n}\nfn body(sc: &Scope) -> u64 {\n    t := sc.spawn(|| deep(1000000, 0));\n    return t.join();\n}\nfn main() {\n    println(\"before\");\n    println(task_scope(body));\n}\n",
     "stdout": "before\n",
     "status": 134,
     "stderr": "error: stack overflow\n",
@@ -446,7 +446,7 @@
   {
     "name": "array-frame-probe-task",
     "tasks": true,
-    "source": "fn work(seed: u64, unused: u64) -> u64 {\n    mut buf: [8192]u64 = [seed; 8192];\n    for i in 8192 {\n        buf[i] = buf[i] + i;\n    }\n    return buf[8191] + buf[0];\n}\nfn body<s>(sc: &s Scope<u64>, base: u64) -> u64 {\n    t := sc.spawn(5, work);\n    return t.join();\n}\nfn main() {\n    println(task_scope(0, body));\n}\n",
+    "source": "fn work(seed: u64, unused: u64) -> u64 {\n    mut buf: [8192]u64 = [seed; 8192];\n    for i in 8192 {\n        buf[i] = buf[i] + i;\n    }\n    return buf[8191] + buf[0];\n}\nfn body(sc: &Scope) -> u64 {\n    t := sc.spawn(|| work(5, 0));\n    return t.join();\n}\nfn main() {\n    println(task_scope(body));\n}\n",
     "stdout": "8201\n",
     "status": 0,
     "note": "a task (a fiber's stack) with a 64 KiB array in its frame runs"

@@ -1207,7 +1207,7 @@ function proveCheck() {
 }
 
 // ---- (n) a replayed body's result adapter ----------------------------------------------------
-// A task spawned with a record item runs through an adapter the run emits once, after the bodies,
+// A task returning a plain record runs through an adapter the run emits once, after the bodies,
 // for every shape its bodies named. A body replayed from its unit has to name its adapter again, or the
 // rebuilt module links with an undefined `grail_result_adapter_*`.
 function proveAdapter() {
@@ -1215,7 +1215,7 @@ function proveAdapter() {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, 'src'), { recursive: true });
   writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "adapt"\nversion = "0.1.0"\n');
-  const lib = other => `module adapt;\n\nstruct Pair {\n    a: u64,\n    b: u64\n}\nfn body(p: Pair, unused: u64) -> u64 {\n    return p.a + p.b;\n}\n// A task whose item is a record: the runtime runs it through an adapter that unboxes the item.\nfn work<s>(scope: &s Scope<u64>, unused: u64) -> u64 {\n    handle := scope.spawn(Pair { a: 15, b: 25 }, body);\n    return handle.join();\n}\npub fn run() -> u64 {\n    return task_scope(2, work);\n}\npub fn other() -> u64 {\n    return ${other};\n}\n`;
+  const lib = other => `module adapt;\n\nstruct Pair {\n    a: u64,\n    b: u64\n}\nfn work(scope: &Scope) -> u64 {\n    handle := scope.spawn(|| -> Pair Pair { a: 15, b: 25 });\n    p := handle.join();\n    return p.a + p.b;\n}\npub fn run() -> u64 {\n    return task_scope(work);\n}\npub fn other() -> u64 {\n    return ${other};\n}\n`;
   writeFileSync(join(dir, 'src/adapt.grl'), lib('1'));
   writeFileSync(join(dir, 'src/main.grl'), 'use adapt;\n\nfn main() {\n    println(adapt::run() + adapt::other());\n}\n');
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };

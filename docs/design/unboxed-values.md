@@ -723,10 +723,9 @@ stage that must handle it.
   `&mut T` in today's meaning (the slot that holds the pointer). *Stage 1a:* for a record `T` the
   body's `&mut T` must be the record's words, so `lock` loads the word instead of taking its
   address. *Stage 3:* the cell holds the words inline.
-- **Tasks**: `rt_task_spawn(scope, f, item, arity, dropper)` moves one item word in, and the result
-  is one word with a dropper (N:27295-27315; R:3655). Boxed records keep working unchanged through
-  stage 1; at stage 3 an aggregate item or result is boxed at the spawn (it crosses a thread and
-  outlives the frame).
+- **Tasks**: `rt_task_spawn(scope, f, object, dropper)` transfers the closure object to the
+  worker. An aggregate capture lives in that object. A multiword result uses the same result
+  adapter as a pool closure, leaving the runtime a single result word and a dropper.
 - **`parallel_map` / `parallel_for_chunks`**: over a vector of words; `rt_parallel_for_chunks`
   already takes an element width (R:2900, R:2992). *Stage 1b:* a flat `T[]` passes its element size
   there; `parallel_map` over a flat vector hands each call an element address.

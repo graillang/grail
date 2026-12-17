@@ -1,4 +1,5 @@
 ## Unreleased
+
 - Fixed a crash in `host::background_wait_us()` when sampling queued background jobs.
 
 - **Breaking — one result model:** `!T` now means `error!T` on all Grail signatures. Replace `error Name` with an ordinary struct or enum and derive or implement `errs::Error` to erase it. Replace `anyerror` arms with `error`. `?` lifts typed failures only on error; narrowing back to a closed set requires an explicit match. Concrete arms check full type identity and may borrow the payload.
@@ -38,6 +39,8 @@
   Remove `@move`; add `@copy` where by-value reuse is intended. The compiler checks nested
   contracts, including shared-borrow views. Primitive values and numeric enums still copy, as do
   tuples, options and fixed arrays of `Copy` values. Rebuild `.iface` files (format 24).
+
+- **Breaking — spawn scoped tasks with closures:** `task_scope(body[, deadline_ms])` now passes only `&Scope`. Replace `Scope<Ctx>` and `scope.spawn(item, worker)` with a capture, e.g. `scope.spawn([move item] || worker(item))`. Tasks may share outer data borrowed by the inline scope body, but must copy or move body-local data. The compiler interface format is now 24; rebuild cached interfaces.
 
 - **Breaking — convert spec keywords to attributes and collapse `task_fail` into `panic` (`compiler/`, `lib/`, docs, tests):**
   - Replaced bare `action`, `invariant`, and `witness` declaration keywords with `@action`, `@invariant`, and `@witness` attributes on ordinary `fn` declarations (removing 3 contextual keywords; `grail sim` and `grail verify` are unchanged).

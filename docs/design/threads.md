@@ -75,7 +75,7 @@ allocations are its own and it is still using them.
 `handle CtxToken;` is private to the module, and `pub struct Ctx { token: CtxToken, record: u64 }`.
 A foreign handle nothing has classified is thread-affine, and a struct is classified through its
 fields, so `Ctx` is neither transferable nor shareable by the rules that already exist - the same
-structural denial that keeps a `Scope<C>` on its thread - and no other module can name the token to
+structural denial that keeps a `Scope` on its thread - and no other module can name the token to
 build one. `spawn` lends a `Ctx` to the closure; `with_current` lends the caller's and answers
 `None` when the caller is a task or a runtime worker.
 

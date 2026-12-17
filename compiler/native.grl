@@ -29,7 +29,7 @@ use interp;
 // type is known asks it directly instead of keeping a second flag beside the id (NO_TYPE below).
 // Type kinds: 1 u64, 2 unit, 3 bytes, 4 string, 5 view, 6 vec(arg), 7 ref(arg),
 // 8 named(decl, args), 9 opaque template parameter, 10 opaque bound parameter (arg, identity),
-// 11 Atomic<u64>, 12 capture-free typed function pointer, 13 Mutex<T>, 14 Scope<C>, 15 interface proof,
+// 11 Atomic<u64>, 12 capture-free typed function pointer, 13 Mutex<T>, 14 Scope, 15 interface proof,
 // 16 Task<R>, 18 sized integer (arg bits, mode signed), 19 bool, 20 closure Fn(..)->R, 21 f64,
 // 22 char, 23 opaque foreign handle (arg = decl), 24 CStr, 25 cfn pointer, 26 bare C pointer,
 // 27 slice (arg = element, mode 1 writable), 28 byval(extern record),
@@ -348,6 +348,8 @@ struct Closure {
     // (parallel_for_zip): their bodies start knowing `pk.len == p0.len`. Zero for every other
     // closure - only a literal written as the builtin's own argument, which nothing else can call.
     entry_eq: u64,
+    // An inline task_scope body: the scope holds its shared captures until all tasks end.
+    task_body: u64,
     mut_mask: u64
 }
 struct ImplParams {
@@ -8877,7 +8879,7 @@ fn release_temporary(c: &mut C, slot: u64) {
 // may inspect it. Follow owned children only: dropping &Watch never runs Watch.drop.
 fn drop_reads_loans(c: &mut C, ty: u64, path: &mut u64[]) -> bool {
     k := ty_kind(&mut c, ty);
-    if types::is_owned_wrapper(k) && (k != types::TY_ATOMIC) && (k != types::TY_SCOPE) && (k != types::TY_BYVAL) {
+    if types::is_owned_wrapper(k) && (k != types::TY_ATOMIC) && (k != types::TY_BYVAL) {
         return drop_reads_loans(&mut c, ty_arg(&mut c, ty), &mut path);
     }
     if k == 20 {
@@ -10629,7 +10631,7 @@ fn type_key_mode(c: &mut C, out: &mut u8[], ty: u64, closure_sym: u64) {
         }
     } else if (k == 9) || (k == 18) || (k == 21) || (k == 31) {
         iface_wv(&mut out, arg);
-    } else if !((k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 19)
+    } else if !((k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 14) || (k == 19)
         || (k == 22) || (k == 24) || (k == 37)) {
         fail(&mut c, "cannot uniquely identify generic instance");
     }
@@ -19495,7 +19497,7 @@ fn owned_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
     if (k == 30) || (k == 33) {
         return k == 33;
     }
-    if types::is_owned_wrapper(k) && (k != types::TY_SCOPE) {
+    if types::is_owned_wrapper(k) {
         return owned_walk(&mut c, arg, &mut trail);
     }
     if k == 20 {
@@ -20173,7 +20175,7 @@ fn type_matches(c: &mut C, pattern: u64, actual: u64, map: &mut u64[]) -> bool {
     if pk != ty_kind(&mut c, a) {
         return false;
     }
-    if (pk == 6) || (pk == 7) || (pk == 27) || (pk == 13) || (pk == 14) || (pk == 16) || (pk == 29) || (pk == 38) {
+    if (pk == 6) || (pk == 7) || (pk == 27) || (pk == 13) || (pk == 16) || (pk == 29) || (pk == 38) {
         if ty_mode(&mut c, pattern) != ty_mode(&mut c, a) {
             return false;
         }
@@ -21964,7 +21966,7 @@ fn callable_contract(
         }
         }
     }
-    if (ak == 6) || (ak == 27) || (ak == 28) || (ak == 7) || (ak == 12) || (ak == 13) || (ak == 14) || (ak == 16) || (ak == 20) || (ak == 29) || (ak == 32) || (ak == 35) || (ak == 38) {
+    if (ak == 6) || (ak == 27) || (ak == 28) || (ak == 7) || (ak == 12) || (ak == 13) || (ak == 16) || (ak == 20) || (ak == 29) || (ak == 32) || (ak == 35) || (ak == 38) {
         if !callable_contract(&mut c, aa, ea, &mut map, depth + 1) {
             return false;
         }
@@ -22267,7 +22269,7 @@ fn borrow_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
         }
         return false;
     }
-    if types::is_owned_wrapper(k) && (k != types::TY_SCOPE) && (k != types::TY_TASK) {
+    if types::is_owned_wrapper(k) && (k != types::TY_TASK) {
         return borrow_walk(&mut c, arg, &mut trail);
     }
     if k == 8 {
@@ -25227,10 +25229,7 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         return intern(&mut c, 11, e);
     }
     if (shadowed == false) && same(first, "Scope") {
-        expect(&mut c, "<");
-        e := parse_type(&mut c);
-        expect(&mut c, ">");
-        return intern(&mut c, 14, e);
+        return intern(&mut c, 14, 0);
     }
     if (shadowed == false) && same(first, "Task") {
         expect(&mut c, "<");
@@ -28661,6 +28660,7 @@ struct FnClosure {
     unit: u8[],
     mode: u64,
     entry_eq: u64,
+    task_body: u64,
     mut_mask: u64
 }
 // One registration, read back: `kind` 1 names the drop helper of `types[0]`, 2 asks for `template`
@@ -28743,6 +28743,7 @@ fn fn_closure_encode(c: &mut C, from: u64, at: u64, ok: &mut u64) -> u8[] {
         cl_thin := cl.thin;
         cl_mode := cl.mode;
         cl_entry_eq := cl.entry_eq;
+        cl_task_body := cl.task_body;
         cl_mut_mask := cl.mut_mask;
         cl_ret := cl.ret;
         cl_names := copy_names(&cl.names);
@@ -28766,6 +28767,7 @@ fn fn_closure_encode(c: &mut C, from: u64, at: u64, ok: &mut u64) -> u8[] {
         iface_wv(&mut out, cl_thin);
         iface_wv(&mut out, cl_mode);
         iface_wv(&mut out, cl_entry_eq);
+        iface_wv(&mut out, cl_task_body);
         iface_wv(&mut out, cl_mut_mask);
         if !fn_spell(&mut c, &mut out, cl_ret) {
             ok.* = 0;
@@ -28860,6 +28862,7 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
             cl_thin := iface_rv(&mut p);
             cl_mode := iface_rv(&mut p);
             cl_entry_eq := iface_rv(&mut p);
+            cl_task_body := iface_rv(&mut p);
             cl_mut_mask := iface_rv(&mut p);
             cl_ret := fn_reg_type(&mut p, &mut c);
             np := iface_rv(&mut p);
@@ -28941,6 +28944,7 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
                 unit: cl_unit,
                 mode: cl_mode,
                 entry_eq: cl_entry_eq,
+                task_body: cl_task_body,
                 mut_mask: cl_mut_mask
             };
             out.push(FnReg { kind: 6, template: 0, types: u64[], data: u8[], closures: FnClosure[fc], debug: DebugFunc[] });
@@ -29168,6 +29172,7 @@ fn fn_apply(c: &mut C, u: &fncache::Unit, regs: &FnReg[], line: u64, at: u64, cl
                         body_pos: at + 1,
                         spec: 0,
                         entry_eq: fc.entry_eq,
+                        task_body: fc.task_body,
                         mut_mask: fc.mut_mask
                     }
                 );
@@ -29376,7 +29381,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey 8\nunit ");
+    push_bytes(&mut key, "grail-fnkey 9\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -30098,6 +30103,7 @@ fn par_clone_closures(src: &Closure[]) -> Closure[] {
                 body_pos: cl.body_pos,
                 spec: cl.spec,
                 entry_eq: cl.entry_eq,
+                task_body: cl.task_body,
                 mut_mask: cl.mut_mask,
             }
         );
@@ -49631,7 +49637,7 @@ fn infer_callable_type(c: &mut C, formal: u64, actual: u64, map: &mut u64[]) {
     if k != ak {
         return;
     }
-    if (k == 6) || (k == 27) || (k == 7) || (k == 13) || (k == 14) || (k == 16) || (k == 29) || (k == 32) || (k == 34) || (k == 38) {
+    if (k == 6) || (k == 27) || (k == 7) || (k == 13) || (k == 16) || (k == 29) || (k == 32) || (k == 34) || (k == 38) {
         infer_callable_type(&mut c, arg, ty_arg(&mut c, actual), &mut map);
         return;
     }
@@ -49705,7 +49711,7 @@ fn infer_expected(c: &mut C, formal: u64, actual: u64, map: &mut u64[]) {
     if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, formal) != ty_mode(&mut c, a)) {
         return;
     }
-    if (k == 6) || (k == 7) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 20) || (k == 27)
+    if (k == 6) || (k == 7) || (k == 12) || (k == 13) || (k == 16) || (k == 20) || (k == 27)
         || (k == 29) || (k == 32) || (k == 34) || (k == 38) {
         infer_expected(&mut c, ty_arg(&mut c, formal), ty_arg(&mut c, a), &mut map);
     } else if (k == 8) && (ty_arg(&mut c, formal) != ty_arg(&mut c, a)) {
@@ -49836,7 +49842,7 @@ fn infer_type(c: &mut C, formal: u64, actual: u64, map: &mut u64[]) {
             fail(&mut c, "generic reference mode mismatch");
         }
     }
-    if (k == 6) || (k == 27) || (k == 7) || (k == 13) || (k == 14) || (k == 16) || (k == 29) || (k == 34) || (k == 38) {
+    if (k == 6) || (k == 27) || (k == 7) || (k == 13) || (k == 16) || (k == 29) || (k == 34) || (k == 38) {
         aa := ty_arg(&mut c, actual);
         infer_type(&mut c, arg, aa, &mut map);
         return;
@@ -52367,7 +52373,7 @@ fn instance_edge(c: &mut C, slot: u64, callee: u64, index: u64, grows: bool) {
     return;
 }
 fn type_payload(k: u64) -> bool {
-    return (k == 6) || (k == 7) || (k == 10) || (k == 11) || (k == 12) || (k == 13) || (k == 14)
+    return (k == 6) || (k == 7) || (k == 10) || (k == 11) || (k == 12) || (k == 13)
         || (k == 16) || (k == 20) || (k == 25) || (k == 26) || (k == 27) || (k == 28) || (k == 29)
         || (k == 30) || (k == 32) || (k == 34) || (k == 35) || (k == 36) || (k == 38) || (k == 39);
 }
@@ -54521,8 +54527,7 @@ fn fn_value_decl(c: &mut C) -> u64 {
 // (needs_dest). The adapter calls the function and returns a box holding the result. `kind` 0: the
 // first argument addresses a cell holding the function, and the rest shift down one register; 1: a
 // closure, whose first argument addresses the slot holding the object (word 0 the code), passed
-// unchanged; 2: a task, whose first argument is a cell {function, item} replaced by the item and then
-// freed. `args` is how many arguments the function itself receives. One per shape, shared.
+// unchanged. `args` is how many arguments the function itself receives. One per shape, shared.
 fn result_adapter(c: &mut C, kind: u64, args: u64, words: u64) -> u8[] {
     mut name := copy_bytes("grail_result_adapter_");
     decimal(&mut name, kind);
@@ -54795,7 +54800,7 @@ fn emit_box_thunks(c: &mut C) {
         kind := code / 1048576;
         name := result_adapter(&mut c, kind, args, words);
         adapter_def(&mut c, name);
-        // -8..-32 the incoming argument registers, -40 the result box, -48 the task cell.
+        // -8..-32 the incoming argument registers, -40 the result box.
         o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nsubq $48,%rsp\nmovq %rdi,-8(%rbp)\nmovq %rsi,-16(%rbp)\nmovq %rdx,-24(%rbp)\nmovq %rcx,-32(%rbp)\n");
         big := words > 2;
         if big {
@@ -54806,13 +54811,9 @@ fn emit_box_thunks(c: &mut C) {
         o(&mut c, "movq -8(%rbp),%rdi\nmovq -16(%rbp),%rsi\nmovq -24(%rbp),%rdx\nmovq -32(%rbp),%rcx\n");
         if kind == 0 {
             o(&mut c, "movq (%rdi),%rax\nmovq %rsi,%rdi\nmovq %rdx,%rsi\nmovq %rcx,%rdx\n");
-        } else if kind == 1 {
-            o(&mut c, "movq (%rdi),%rax\nmovq (%rax),%rax\n");
         } else {
-            o(&mut c, "movq %rdi,-48(%rbp)\nmovq (%rdi),%rax\nmovq 8(%rdi),%rdi\n");
+            o(&mut c, "movq (%rdi),%rax\nmovq (%rax),%rax\n");
         }
-        // A result the runtime can keep as it is (words 0) passes through in rax.
-        pass := words == 0;
         if big {
             o(&mut c, "movq -40(%rbp),");
             o(&mut c, argreg(args));
@@ -54822,13 +54823,7 @@ fn emit_box_thunks(c: &mut C) {
         if !big {
             o(&mut c, "movq %rax,-40(%rbp)\nmovq %rdx,-32(%rbp)\n");
         }
-        if kind == 3 {
-            o(&mut c, "movq -48(%rbp),%rax\nmovq 8(%rax),%rdi\ncall rt_free\n");
-        }
-        if kind >= 2 {
-            o(&mut c, "movq -48(%rbp),%rdi\ncall rt_free\n");
-        }
-        if big || pass {
+        if big {
             o(&mut c, "movq -40(%rbp),%rax\n");
         } else {
             o(&mut c, "leaq -40(%rbp),%rdi\nmovq $");
@@ -58004,7 +57999,7 @@ fn pointer_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
     if (k == 26) || (k == 34) || (k == 20) {
         return true;
     }
-    if types::is_owned_wrapper(k) && (k != types::TY_SCOPE) {
+    if types::is_owned_wrapper(k) {
         return pointer_walk(&mut c, arg, &mut trail);
     }
     if k == 8 {
@@ -59400,10 +59395,10 @@ fn contains_task(c: &mut C, ty: u64, depth: u64) -> bool {
 fn task_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
-    if (k == 16) || (k == 29) {
+    if (k == 14) || (k == 16) || (k == 29) {
         return true;
     }
-    if types::is_owned_wrapper(k) && (k != types::TY_SCOPE) {
+    if types::is_owned_wrapper(k) {
         return task_walk(&mut c, arg, &mut trail);
     }
     if k == 8 {
@@ -59426,16 +59421,6 @@ fn task_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
     }
     return false;
 }
-fn callee_signature(c: &mut C, callee: Val) -> Val {
-    function := deref(&mut c, callee);
-    if ty_kind(&mut c, function.ty) != 12 {
-        fail(&mut c, "expected a callable");
-    }
-    observe(&mut c, function.t);
-    get(&mut c, function.t, "%rax");
-    target := save(&mut c);
-    return val(target, function.ty);
-}
 fn require_sendable_owned(c: &mut C, ty: u64, subject: &[u8]) {
     require_capability_named(&mut c, ty, 0, subject);
     if contains_borrow(&mut c, ty, 0) {
@@ -59446,22 +59431,13 @@ fn require_sendable_owned(c: &mut C, ty: u64, subject: &[u8]) {
     }
     return;
 }
-// task_scope(context, body [, ms]) and task_scope(body [, ms]):
-// runs `body` (a function or Fn/FnMut/FnOnce closure) synchronously with a shared Scope handle,
-// joining every spawned task before returning. The 1-body form uses an implicit `()` context
-// (`body(&Scope<()>)`); the 2-arg form takes `body(&Scope<C>, C)`. Optional trailing `ms` sets
-// a scope deadline inherited (min) by nested scopes (runtime.grl, rt_stop).
+// task_scope(body [, ms]) keeps the body environment alive through the last join.
 fn task_scope_builtin(c: &mut C) -> Val {
-    unit_ty := intern(&mut c, 2, 0);
-    mut implicit_ctx := false;
-    mut context := val(0, unit_ty);
-    mut callee := val(0, unit_ty);
-    mut limit := 0;
-    mut timed := false;
-    if closure_at(&mut c, c.pos) {
-        implicit_ctx = true;
-        context = val(imm(&mut c, 0), unit_ty);
-        scope_ty := intern(&mut c, 14, unit_ty);
+    first := c.closures.len();
+    literal := closure_at(&mut c, c.pos);
+    mut callee := val(0, 0);
+    if literal {
+        scope_ty := intern(&mut c, 14, 0);
         old_hp := c.hint_params.replace(u64[reference_type(&mut c, scope_ty, 0)]);
         old_hr := c.hint_ret.replace(NO_TYPE);
         old_hs := c.hint_set.replace(1);
@@ -59471,82 +59447,19 @@ fn task_scope_builtin(c: &mut C) -> Val {
         c.hint_ret = old_hr;
         c.hint_set = old_hs;
         c.lent_arg_at = old_lent;
-        if eat(&mut c, ",") {
-            within := expr(&mut c, 0);
-            require_type(&mut c, within.ty, 0);
-            limit = within.t;
-            timed = true;
-        }
-        expect(&mut c, ")");
     } else {
-        first := expr(&mut c, 0);
-        if eat(&mut c, ")") {
-            implicit_ctx = true;
-            context = val(imm(&mut c, 0), unit_ty);
-            callee = first;
-        } else {
-            expect(&mut c, ",");
-            mut ft := first.ty;
-            if ty_kind(&mut c, ft) == 7 {
-                ft = ty_arg(&mut c, ft);
-            }
-            ft = callable_or_self(&mut c, ft);
-            mut is_unit_body := false;
-            if (ty_kind(&mut c, ft) == 12) || (ty_kind(&mut c, ft) == 20) {
-                fsig := type_args(&mut c, ft);
-                if (fsig.len() == 1) && (ty_kind(&mut c, fsig[0]) == 7)
-                    && (ty_kind(&mut c, ty_arg(&mut c, fsig[0])) == 14)
-                    && (same_type(&mut c, ty_arg(&mut c, ty_arg(&mut c, fsig[0])), unit_ty) != 0) {
-                    is_unit_body = true;
-                }
-            }
-            if is_unit_body {
-                implicit_ctx = true;
-                context = val(imm(&mut c, 0), unit_ty);
-                callee = first;
-                within := expr(&mut c, 0);
-                require_type(&mut c, within.ty, 0);
-                limit = within.t;
-                timed = true;
-                expect(&mut c, ")");
-            } else {
-                context = first;
-                ct_hint := context.ty;
-                scope_ty := intern(&mut c, 14, ct_hint);
-                ctx_param_hint := if ty_kind(&mut c, ct_hint) == 7 {
-                    reference_type(&mut c, ty_arg(&mut c, ct_hint), 0)
-                } else {
-                    ct_hint
-                };
-                old_hp := c.hint_params.replace(u64[reference_type(&mut c, scope_ty, 0), ctx_param_hint]);
-                old_hr := c.hint_ret.replace(NO_TYPE);
-                old_hs := c.hint_set.replace(1);
-                old_lent := c.lent_arg_at.replace(c.pos + 1);
-                callee = expr(&mut c, 0);
-                c.hint_params = old_hp;
-                c.hint_ret = old_hr;
-                c.hint_set = old_hs;
-                c.lent_arg_at = old_lent;
-                if eat(&mut c, ",") {
-                    within := expr(&mut c, 0);
-                    require_type(&mut c, within.ty, 0);
-                    limit = within.t;
-                    timed = true;
-                }
-                expect(&mut c, ")");
-            }
-        }
+        callee = expr(&mut c, 0);
     }
+    mut limit := 0;
+    timed := eat(&mut c, ",");
+    if timed {
+        within := expr(&mut c, 0);
+        require_type(&mut c, within.ty, 0);
+        limit = within.t;
+    }
+    expect(&mut c, ")");
     input := callee.t;
     inty := callee.ty;
-    ct := context.ty;
-    ck := ty_kind(&mut c, ct);
-    if !implicit_ctx {
-        if needs_drop(&mut c, ct) || ((ck == 7) && (ty_mode(&mut c, ct) != 0)) {
-            fail(&mut c, "task_scope context must be a plain value or shared reference");
-        }
-        require_capability_named(&mut c, ct, 1, "task_scope context");
-    }
     fn_val := deref(&mut c, callee);
     pointer := fn_val.t;
     fty := callable_or_self(&mut c, fn_val.ty);
@@ -59562,12 +59475,14 @@ fn task_scope_builtin(c: &mut C) -> Val {
     }
     signature := type_args(&mut c, fty);
     result := ty_arg(&mut c, fty);
-    if implicit_ctx {
-        if signature.len() != 1 {
-            fail(&mut c, "task_scope body takes (&Scope<()>) when no context is passed");
+    if signature.len() != 1 {
+        fail(&mut c, "task_scope body takes one &Scope parameter");
+    }
+    if literal && (fk == 20) {
+        body := closure_of_env(&mut c, ty_env(&mut c, fty));
+        if first < body {
+            c.closures[body - 1].task_body = 1;
         }
-    } else if signature.len() != 2 {
-        fail(&mut c, "task_scope body takes (ref Scope<C>, C)");
     }
     sref := signature[0];
     if (ty_kind(&mut c, sref) != 7) || (ty_mode(&mut c, sref) != 0) {
@@ -59575,12 +59490,7 @@ fn task_scope_builtin(c: &mut C) -> Val {
     }
     sty := ty_arg(&mut c, sref);
     if ty_kind(&mut c, sty) != 14 {
-        fail(&mut c, "task_scope body must take &s Scope<C>");
-    }
-    inner := ty_arg(&mut c, sty);
-    require_type(&mut c, ct, inner);
-    if !implicit_ctx {
-        require_type(&mut c, ct, signature[1]);
+        fail(&mut c, "task_scope body must take &Scope");
     }
     if contains_borrow(&mut c, result, 0) || contains_task(&mut c, result, 0) {
         fail(&mut c, "task_scope result cannot contain borrows or Task handles");
@@ -59622,25 +59532,14 @@ fn task_scope_builtin(c: &mut C) -> Val {
         o(&mut c, "movq (%rax),%rax\n");
     }
     target := save(&mut c);
-    if !implicit_ctx {
-        observe(&mut c, context.t);
-        if ck == 7 {
-            place := target_of(&mut c, context.t);
-            capture_authority(&mut c, place);
-        }
-    }
     mut handle := 0;
     if timed {
-        handle = invoke(&mut c, "rt_scope_begin_within", two(context.t, limit));
+        handle = invoke(&mut c, "rt_scope_begin_within", one(limit));
     } else {
-        handle = invoke(&mut c, "rt_scope_begin", one(context.t));
+        handle = invoke(&mut c, "rt_scope_begin", u64[]);
     }
     fx_affine_call(&mut c, fty, input);
-    mut args := u64[];
-    args.push(handle);
-    if !implicit_ctx {
-        args.push(context.t);
-    }
+    mut args := one(handle);
     dest := call_dest(&mut c, result);
     if dest != 0 {
         args.push(dest);
@@ -59659,9 +59558,6 @@ fn task_scope_builtin(c: &mut C) -> Val {
     release_call_args(&mut c, area);
     slot := save_result(&mut c, result);
     invoke(&mut c, "rt_scope_end", one(handle));
-    if !implicit_ctx {
-        observe(&mut c, context.t);
-    }
     if once {
         if call_loan != 0 {
             ownership::end_loan(&mut c.check, call_loan);
@@ -59679,66 +59575,109 @@ fn task_scope_builtin(c: &mut C) -> Val {
     close_loans(&mut c);
     return own(&mut c, slot, result);
 }
-// `scope.spawn(item, f)`: f(item, context) on the scheduler.
+// The body returns *before* rt_scope_end joins the tasks. A shared reference captured
+// by the inline body is held until after that join. Only its referent may be lent on:
+// neither a body local nor a loan from an arbitrary helper taking &Scope lasts that long.
+fn task_capture_source(c: &mut C, scope: u64, source: u64) -> bool {
+    if (c.closure_env == 0) || (c.closures[c.closure_env - 1].task_body == 0) {
+        return false;
+    }
+    if (scope != local_id(&mut c, 1)) || (c.once_env != 0) {
+        return false;
+    }
+    env := target_of(&mut c, local_id(&mut c, 0));
+    decl := c.closures[c.closure_env - 1].decl;
+    first := c.decls[decl].first;
+    count := c.decls[decl].count;
+    for j in 2..count {
+        ty := c.fields[first + j].ty;
+        if capture_borrow(&mut c, ty) && (ty_mode(&mut c, ty) == 0) {
+            field := member_place(&mut c, env, j, ty);
+            for i in c.bonds.len() {
+                id := c.bonds[i].loan;
+                if (c.bonds[i].holder == field) && (loan_live(&mut c, id) != 0) {
+                    root := c.check.loans[id - 1].source;
+                    if ownership::ancestor(&c.check, root, source) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+fn task_capture_check(c: &mut C, scope: u64, slot: u64, ty: u64) {
+    if (c.raw != 0) || (c.validating != 0) {
+        return;
+    }
+    place := place_of(&mut c, slot);
+    mut found := false;
+    for i in c.bonds.len() {
+        holder := c.bonds[i].holder;
+        id := c.bonds[i].loan;
+        if (loan_live(&mut c, id) != 0) && ownership::ancestor(&c.check, place, holder) {
+            source := c.check.loans[id - 1].source;
+            if (c.check.loans[id - 1].mode != 0) || !task_capture_source(&mut c, scope, source) {
+                closure_capture_help(&mut c, closure_of_env(&mut c, ty_env(&mut c, ty)));
+                fail(&mut c, "a task may only borrow shared captures of the enclosing task_scope body: copy or move body-local values instead");
+            }
+            found = true;
+        }
+    }
+    if !found && contains_borrow(&mut c, ty, 0) {
+        fail(&mut c, "a task capture must live through the end of its scope");
+    }
+}
+// `scope.spawn(f)`: one worker takes the environment and calls it once.
 fn spawn_builtin(c: &mut C, scope: Val) -> Val {
-    item := expr(&mut c, 0);
-    expect(&mut c, ",");
     callee := expr(&mut c, 0);
-    entry_slot := callee.t;
     expect(&mut c, ")");
     input := callee.t;
-    if ty_kind(&mut c, scope.ty) != 7 {
-        fail(&mut c, "spawn requires a Scope reference");
-    }
     sref := scope.t;
     sv := deref(&mut c, scope);
-    if ty_kind(&mut c, sv.ty) != 14 {
-        fail(&mut c, "spawn requires a Scope reference");
-    }
     observe(&mut c, sv.t);
-    context := ty_arg(&mut c, sv.ty);
-    f := callee_signature(&mut c, callee);
-    signature := type_args(&mut c, f.ty);
-    result := ty_arg(&mut c, f.ty);
-    if signature.len() != 2 {
-        fail(&mut c, "spawned callback takes (item, context)");
+    mut function := deref(&mut c, callee);
+    fty := callable_or_self(&mut c, function.ty);
+    closure := ty_kind(&mut c, fty) == 20;
+    if !closure && (ty_kind(&mut c, fty) != 12) {
+        fail(&mut c, "scope.spawn requires a callable");
     }
-    first := signature[0];
-    second := signature[1];
-    require_type(&mut c, item.ty, first);
-    require_type(&mut c, context, second);
-    require_sendable_owned(&mut c, item.ty, "spawned item");
+    if (ty_mode(&mut c, fty) & CALL_UNSAFE) != 0 {
+        fail(&mut c, "scope.spawn requires a safe callable");
+    }
+    if closure && (ty_kind(&mut c, callee.ty) == 7) {
+        fail(&mut c, "scope.spawn takes its closure by value");
+    }
+    if type_args(&mut c, fty).len() != 0 {
+        fail(&mut c, "spawned callback takes no arguments: capture what it needs");
+    }
+    result := ty_arg(&mut c, fty);
+    require_parallel_closure(&mut c, fty, 0, "task capture");
     require_sendable_owned(&mut c, result, "spawned result");
-    mut value := item.t;
-    itemty := item.ty;
-    if c.raw == 0 {
-        move_out(&mut c, item);
+    if closure {
+        task_capture_check(&mut c, sref, function.t, fty);
     }
-    mut entry := f.t;
-    boxed_item := (c.raw == 0) && framed(&mut c, itemty);
-    if boxed_item {
-        // The task runs after this statement, and its item's words are a frame site that may run
-        // again (a spawn in a loop): the item travels in a box of its own, freed by the adapter.
-        value = frame_box(&mut c, value, itemty);
+    if !closure && framed(&mut c, result) && (c.raw == 0) {
+        expected := intern_args(&mut c, 20, result, 0, u64[], u64[]);
+        function = function_as_closure(&mut c, function, expected);
     }
-    if (c.raw == 0) && (framed(&mut c, result) || boxed_item) {
-        mut words := 0;
-        if framed(&mut c, result) {
-            words = record_words(&mut c, base_type(&mut c, result));
+    function = closure_object(&mut c, function);
+    observe(&mut c, function.t);
+    mut value := imm(&mut c, 0);
+    mut entry := function.t;
+    if ty_kind(&mut c, function.ty) == 20 {
+        get(&mut c, function.t, "%rax");
+        o(&mut c, "movq (%rax),%rax\n");
+        entry = save(&mut c);
+        value = function.t;
+        if c.raw == 0 {
+            move_out(&mut c, function);
         }
-        // The runtime keeps one word of a task's result: the task runs an adapter, whose item is a
-        // cell {function, item} it unpacks, and which returns the result boxed.
-        sz := imm(&mut c, 2);
-        cell := invoke(&mut c, "rt_rec", one(sz));
-        rec_store(&mut c, cell, 0, f.t);
-        rec_store(&mut c, cell, 1, value);
-        value = cell;
-        mut kind := 2;
-        if boxed_item {
-            kind = 3;
-        }
+    }
+    if (c.raw == 0) && framed(&mut c, result) {
+        words := record_words(&mut c, base_type(&mut c, result));
         o(&mut c, "leaq ");
-        push_bytes(&mut c.out, result_adapter(&mut c, kind, 2, words));
+        push_bytes(&mut c.out, result_adapter(&mut c, 1, 1, words));
         o(&mut c, "(%rip),%rax\n");
         entry = save(&mut c);
     }
@@ -59754,7 +59693,7 @@ fn spawn_builtin(c: &mut C, scope: Val) -> Val {
     args.push(entry);
     args.push(value);
     args.push(dropper);
-    fx_task_entry(&mut c, f.ty, entry_slot);
+    fx_task_entry(&mut c, fty, input);
     slot := invoke(&mut c, "rt_task_spawn", args);
     ty := intern(&mut c, 16, result);
     release_temporary(&mut c, input);
@@ -59945,7 +59884,7 @@ fn obligation_walk(c: &mut C, ty: u64) -> u64 {
     }
     // A vector, mutex, array or box holds its element; an unjoined task or job handle holds the
     // result the scope would otherwise destroy unseen.
-    if types::is_owned_wrapper(k) && (k != types::TY_SCOPE) {
+    if types::is_owned_wrapper(k) {
         return obligation(&mut c, ty_arg(&mut c, t));
     }
     if k != 8 {
@@ -64044,6 +63983,7 @@ fn closure_literal(c: &mut C) -> Val {
                     body_pos: c.body_pos,
                     spec: c.current_spec,
                     entry_eq: 0,
+                    task_body: 0,
                     mut_mask: param_mut_mask,
                 }
             );
@@ -64406,6 +64346,7 @@ fn fn_closure_key(c: &mut C, unit: &[u8], symbol: &[u8], decl: u64, from_byte: u
     iface_wv(&mut sig, envmode);
     iface_wv(&mut sig, c.closures[cl_idx].thin);
     iface_wv(&mut sig, c.closures[cl_idx].entry_eq);
+    iface_wv(&mut sig, c.closures[cl_idx].task_body);
     iface_wv(&mut sig, c.closures[cl_idx].mut_mask);
     iface_wv(&mut sig, c.closures[cl_idx].regions);
     iface_ws(&mut sig, self_name);
@@ -64436,7 +64377,7 @@ fn fn_closure_key(c: &mut C, unit: &[u8], symbol: &[u8], decl: u64, from_byte: u
     dep_surface := fn_dep_surface(&mut c, start_tok, end_tok);
     place := fn_place(&mut c, start_tok);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey-cl 2\nunit ");
+    push_bytes(&mut key, "grail-fnkey-cl 3\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -67768,7 +67709,7 @@ fn universal_early(c: &mut C, value: Val, name: &[u8], lstart: u64, dot_at: u64)
 }
 // `x.replace(v)`, `x.cptr()`, `x.cptr_mut()`, `x.cstr()`, and the methods of the built-in C pointer,
 // task, job, scope and slice types: `p.to_bytes()`, `p.to_vec<T>(n)`, `task.join()`,
-// `task.try_join()`, `job.join()`, `scope.spawn(item, f)`, `xs.par_split(n, f)`,
+// `task.try_join()`, `job.join()`, `scope.spawn(f)`, `xs.par_split(n, f)`,
 // `a.par_for_zip(b, .., grain, f)`. NO_TYPE, with nothing read, when none of them applies.
 fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u8], targ: u64) -> Val {
     k := ty_kind(&mut c, xty);
@@ -70928,7 +70869,7 @@ fn removed_builtin(n: &[u8]) -> string {
         return "`from_exposed<T>(addr)`";
     }
     if same(n, "spawn") {
-        return "`scope.spawn(item, f)`";
+        return "`scope.spawn(f)`";
     }
     if same(n, "join") || same(n, "try_join") {
         mut text := "`task.".to_string();
@@ -85717,6 +85658,7 @@ pub fn source_digest(data: &[u8]) -> u8[] {
 // Format 19 adds a separate suspension claim and its inferred effect. Format 20 writes an
 // interface's methods in declaration order, the vtable slot order.
 // Format 24 requires explicit Copy contracts and stores linearity in bit 64 alone.
+// Scope is a plain kind without a nested context type.
 const IFACE_VERSION: u64 = 24;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
@@ -86226,7 +86168,7 @@ fn iface_w_type_now(c: &mut C, out: &mut u8[], deps: &mut u64[], ty: u64) {
     }
     iface_wv(&mut body, written_mode);
     iface_w_num_list(&mut body, &rs);
-    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 19)
+    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 14) || (k == 19)
         || (k == 22) || (k == 24) || (k == 37) {
         // A plain kind: its mode, its slots and nothing else.
     } else if k == 21 {
@@ -86249,7 +86191,7 @@ fn iface_w_type_now(c: &mut C, out: &mut u8[], deps: &mut u64[], ty: u64) {
         for i in args.len() {
             iface_w_type(&mut c, &mut body, &mut deps, args[i]);
         }
-    } else if (k == 6) || (k == 7) || (k == 10) || (k == 11) || (k == 13) || (k == 14) || (k == 16) || (k == 26)
+    } else if (k == 6) || (k == 7) || (k == 10) || (k == 11) || (k == 13) || (k == 16) || (k == 26)
         || (k == 27) || (k == 29) || (k == 34) || (k == 35) || (k == 36) || (k == 38) {
         // One nested type in the payload (an `Atomic<T>` carries its element since format 8, a SIMD
         // vector its element and lane count, in the mode, since format 9).
@@ -86502,7 +86444,7 @@ fn iface_r_type(p: &mut IR, c: &mut C) -> u64 {
     mode := iface_rv(&mut p);
     rs := iface_r_num_list(&mut p);
     mut id := 0;
-    if tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 17 || tag == 19
+    if tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 14 || tag == 17 || tag == 19
         || tag == 22 || tag == 24 || tag == 37 {
         if p.phase == 0 {
             push_bytes(&mut p.rtext, iface_plain_word(tag));
@@ -86583,7 +86525,7 @@ fn iface_r_type(p: &mut IR, c: &mut C) -> u64 {
         } else {
             id = iface_intern_args(&mut p, &mut c, tag, inner, mode, rs, largs);
         }
-    } else if (tag == 6) || (tag == 7) || (tag == 11) || (tag == 13) || (tag == 14) || (tag == 16) || (tag == 36)
+    } else if (tag == 6) || (tag == 7) || (tag == 11) || (tag == 13) || (tag == 16) || (tag == 36)
         || (tag == 26) || (tag == 27) || (tag == 29) || (tag == 34) || (tag == 35) || (tag == 38) {
         if (p.phase == 0) && (tag != 35) {
             p.rtext.push(40);
@@ -90673,7 +90615,7 @@ fn iface_type_raw(out: &mut u8[], c: &mut C, ty: u64) {
         push_bytes(&mut out, ")");
         return;
     }
-    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 19) || (k == 22) || (k == 24) || (k == 37) {
+    if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 14) || (k == 19) || (k == 22) || (k == 24) || (k == 37) {
         push_bytes(&mut out, iface_plain_word(k));
         return;
     }
@@ -90697,7 +90639,7 @@ fn iface_type_raw(out: &mut u8[], c: &mut C, ty: u64) {
         }
         return;
     }
-    if (k == 6) || (k == 11) || (k == 13) || (k == 14) || (k == 16) || (k == 26) || (k == 27) || (k == 29) || (k == 32) || (k == 34) || (k == 36) || (k == 38) {
+    if (k == 6) || (k == 11) || (k == 13) || (k == 16) || (k == 26) || (k == 27) || (k == 29) || (k == 32) || (k == 34) || (k == 36) || (k == 38) {
         push_bytes(&mut out, "(");
         push_bytes(&mut out, iface_plain_word(k));
         iface_extra(&mut out, mode, &rs);

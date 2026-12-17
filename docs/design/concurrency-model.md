@@ -14,7 +14,7 @@ as built") and section 1 describes the runtime before it. Claims are tagged **[V
 | D3 | Do dedicated OS threads exist as a public API? | **Yes, `thread::spawn` with name, stack, affinity, priority; joined by default.** Main, render and audio are threads, not workers; they reach the scheduler through scopes, channels and an executor mailbox. |
 | D4 | Expose memory orderings? | **Yes, as method suffixes** (`load_relaxed`, `store_release`, ...), not an `Ordering` argument: only valid combinations exist, unsuffixed is sequentially consistent. Half of this is already in the compiler. |
 | D5 | Thread-locals? | **Yes, but readable only through a `thread::Ctx` token that is neither `Send` nor `Share`**, so no task or job can hold one. Per-worker scratch is a separate `worker_local` with a callback-scoped borrow. |
-| D6 | Ambient task-locals? | **No.** A scope already carries an explicit context; keep that. Revisit only for tracing ids. |
+| D6 | Ambient task-locals? | **No.** Use explicit task captures. Revisit only for tracing ids. |
 | D7 | Channel kinds | **Bounded MPMC and wait-free SPSC ring. No unbounded channel** (hidden allocation, no backpressure). `select` deferred (open question Q2). |
 | D8 | Priority classes | **Three: `frame`, `normal`, `background`**, strict between classes, with a cap on workers that may run `background`. No preemption. |
 | D9 | Blocking foreign calls | **Declare at the `extern`: `extern "C" blocking fn`.** The worker hands its queue to a spare thread for the call (Go's syscall handoff) instead of today's "one new OS thread per offloaded call". Undeclared calls keep the B3 contract. |
@@ -148,7 +148,7 @@ Scope exit joins every task, fences the reactor, and frees records [V runtime.gr
 
 ### 1.8 Sharing rules, atomics, fork
 
-`Send`/`Share` are derived structurally and default-denied for foreign handles; `Scope<C>` is
+`Send`/`Share` are derived structurally and default-denied for foreign handles; `Scope` is
 neither, `Mutex<T>` is `Share` when `T` is `Send` [V docs/design/parallelism.md:53-80,
 native.grl:9296]. `Atomic<u64>` is the only atomic; it is a heap word, not an inline field
 [V runtime.grl:2220-2224]. The compiler already accepts `load_relaxed`, `load_acquire`,
@@ -563,7 +563,7 @@ to know which. Lists are guarded by a word lock held for a few instructions.
   inside the callback is `error: wait inside worker_local` (a per-worker depth counter, run time)
   and is provable absent with `@no_wait`. Stated plainly: this half of the rule is a run-time
   check unless the callback carries the proof.
-- **Task-local**: none (D6). The scope context is the explicit form
+- **Task-local**: none (D6). Closure captures are the explicit form
   [V runtime.grl:3615-3620, book/chapters/concurrency.md].
 
 ### 2.8 `Send`, `Share`, scopes and borrows
@@ -572,12 +572,12 @@ to know which. Lists are guarded by a word lock held for a few instructions.
 |---|---|---|---|---|
 | `join`, loops, `pool::scope` jobs | `Send`; shared context `Share`; `first` is `Fn`, the inline branch `FnMut` | yes - the call does not return first | `Send`, owned | none |
 | `pool::spawn` -> `Job<R>` | `Send`, no borrows | no | `Send`, owned | move-only, drop waits |
-| task in `task_scope` | `Send`; context `Share` or moved | only what outlives the scope (`&s`) | `Send` | `Task<R>`, scope exit joins |
+| task in `task_scope` | `Send` captures; shared referents `Share` | only what outlives the scope (`&s`) | `Send` | `Task<R>`, scope exit joins |
 | `thread::spawn` -> `Thread<R>` | `Send`, no borrows | no | `Send` | move-only, drop joins |
 | thread in `thread::scope` | `Send` | what outlives the scope | `Send` | scope exit joins |
 | `Sender<T>`/`Receiver<T>` | `T: Send`; endpoints `Send`; `Sender` also `Share` | - | - | close on last drop |
 | `Mutex<T>`, `RwLock<T>` | `Share` when `T: Send` (`RwLock` readers need `T: Share`) | - | - | - |
-| `thread::Ctx`, `Jobs<C>`, `Scope<C>` | neither `Send` nor `Share` | - | - | - |
+| `thread::Ctx`, `Jobs<C>`, `Scope` | neither `Send` nor `Share` | - | - | - |
 
 Structured is the default everywhere: every spawn form either cannot return before its work ends
 or yields a handle whose drop waits. The only detach is `thread::detach`, and it is spelled.
@@ -642,7 +642,7 @@ or yields a handle whose drop waits. The only detach is `thread::detach`, and it
 | An `Ordering` enum argument on atomics | Admits invalid combinations and a run-time or compile-time check for them; suffixes make them unspellable and are half built. |
 | Unbounded channels by default | Allocation on send under the global allocator and no backpressure; a slow consumer becomes a memory leak mid-frame. |
 | `MutexGuard` values (Rust style) | A guard held across a park migrates between workers; the callback form already prevents it and is what `lib/` uses. |
-| Ambient task-locals inherited at spawn | Hidden data flow and a per-spawn copy; the scope context is explicit and already there. |
+| Ambient task-locals inherited at spawn | Hidden data flow and a per-spawn copy; task captures are explicit. |
 | Preempting compute tasks with signals | Unsafe points everywhere in a runtime with no stack maps; breaks foreign code; jobs are meant to be short. |
 | Growable or segmented stacks | Need relocation of frames or hot-split checks; 8 MiB lazy reservations cost only address space. |
 

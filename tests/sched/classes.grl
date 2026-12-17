@@ -53,33 +53,35 @@ fn worst_of(rounds: u64) -> u64 {
     }
     return worst;
 }
-fn body<s>(sc: &s Scope<&Shared>, sh: &Shared) -> u64 {
-    solo := worst_of(20);
-    bg := sc.spawn(0, background);
-    host::sleep_ms(50);
-    loaded := worst_of(40);
-    // With 32 Background jobs of ~30 ms queued and two taken at a time, the oldest has waited.
-    mut waited := 0;
-    for i in 40 {
-        w := host::background_wait_us();
-        if w > waited { waited = w; }
-        host::sleep_ms(5);
-    }
-    sh.done.store(1);
-    bg.join();
-    if loaded > solo * 3 + 10000 {
-        host::write_fd(2, format("frame worst {} us loaded against {} us alone\n", loaded, solo).text());
-        return 0;
-    }
-    if waited < 1000 {
-        host::write_fd(2, format("oldest background wait {} us\n", waited).text());
-        return 2;
-    }
-    return 1;
+fn body(sh: &Shared) -> u64 {
+    task_scope(|sc| -> u64 {
+        solo := worst_of(20);
+        bg := sc.spawn([copy sh] || background(0, sh));
+        host::sleep_ms(50);
+        loaded := worst_of(40);
+        // With 32 Background jobs of ~30 ms queued and two taken at a time, the oldest has waited.
+        mut waited := 0;
+        for i in 40 {
+            w := host::background_wait_us();
+            if w > waited { waited = w; }
+            host::sleep_ms(5);
+        }
+        sh.done.store(1);
+        bg.join();
+        if loaded > solo * 3 + 10000 {
+            host::write_fd(2, format("frame worst {} us loaded against {} us alone\n", loaded, solo).text());
+            return 0;
+        }
+        if waited < 1000 {
+            host::write_fd(2, format("oldest background wait {} us\n", waited).text());
+            return 2;
+        }
+        return 1;
+    })
 }
 fn main() {
     sh := Shared { running: Atomic::new(0), high: Atomic::new(0), done: Atomic::new(0) };
-    println(task_scope(&sh, body));
+    println(body(&sh));
     // The cap bounds the workers that *take* Background jobs from the queues (2 here). The stack that
     // forked the Background work - the background task - runs some of its own leaves while it waits
     // at its join, so one more can be running.

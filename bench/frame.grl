@@ -117,60 +117,62 @@ fn blocker(n: u64, sh: &Shared) -> u64 {
     }
     return calls;
 }
-fn body<s>(sc: &s Scope<&Shared>, sh: &Shared) -> u64 {
-    io := sc.spawn(0, io_task);
-    mut blockers := Task<u64>[];
-    if host::argc() > 2 {
-        for i in 4 { blockers.push(sc.spawn(i, blocker)); }
-    }
-    bg := sc.spawn(0, bg_task);
-    frames := 600;
-    n := 1000000;
-    mut data := u64[];
-    for i in n { data.push(i * 2654435761); }
-    mut times := u64[];
-    mut check := 0;
-    start := host::now_us();
-    for f in frames {
-        t0 := host::now_us();
-        sys := pool::with_class<u64[]>(pool::Class::Frame, || -> u64[] {
-            mut index := u64[];
-            for i in 32 { index.push(i); }
-            return parallel_map(index, f, system);
-        });
-        for i in sys.len() { check = check ^ sys[i]; }
-        data.par_chunks_mut(4096, leaf);
-        check = check ^ work(f, 20000); // "render" on this thread
-        times.push(host::now_us() - t0);
-    }
-    total := host::now_us() - start;
-    sh.stop.store(1);
-    io.join();
-    while blockers.len() != 0 { blockers.pop().expect("blockers is not empty").join(); }
-    bg.join();
-    for i in 16 { check = check ^ data[i * 1000]; }
-    // Insertion sort: 600 values, once, after the measurement.
-    mut a := 1;
-    while a < frames {
-        mut b := a;
-        while b > 0 && times[b - 1] > times[b] {
-            t := times[b]; times[b] = times[b - 1]; times[b - 1] = t;
-            b -= 1;
+fn body(sh: &Shared) -> u64 {
+    task_scope(|sc| -> u64 {
+        io := sc.spawn([copy sh] || io_task(0, sh));
+        mut blockers := Task<u64>[];
+        if host::argc() > 2 {
+            for i in 4 { blockers.push(sc.spawn([copy i, copy sh] || blocker(i, sh))); }
         }
-        a += 1;
-    }
-    println("frame_median {} us", times[frames / 2]);
-    println("frame_p99 {} us", times[frames * 99 / 100]);
-    println("frame_max {} us", times[frames - 1]);
-    println("frames_total {} ms", total / 1000);
-    println("io_rounds {} n", sh.io_rounds.load());
-    println("io_worst_late {} us", sh.io_worst_us.load());
-    println("bg_rounds {} n", sh.bg_rounds.load());
-    println("threads {} n", threads());
-    return check;
+        bg := sc.spawn([copy sh] || bg_task(0, sh));
+        frames := 600;
+        n := 1000000;
+        mut data := u64[];
+        for i in n { data.push(i * 2654435761); }
+        mut times := u64[];
+        mut check := 0;
+        start := host::now_us();
+        for f in frames {
+            t0 := host::now_us();
+            sys := pool::with_class<u64[]>(pool::Class::Frame, || -> u64[] {
+                mut index := u64[];
+                for i in 32 { index.push(i); }
+                return parallel_map(index, f, system);
+            });
+            for i in sys.len() { check = check ^ sys[i]; }
+            data.par_chunks_mut(4096, leaf);
+            check = check ^ work(f, 20000); // "render" on this thread
+            times.push(host::now_us() - t0);
+        }
+        total := host::now_us() - start;
+        sh.stop.store(1);
+        io.join();
+        while blockers.len() != 0 { blockers.pop().expect("blockers is not empty").join(); }
+        bg.join();
+        for i in 16 { check = check ^ data[i * 1000]; }
+        // Insertion sort: 600 values, once, after the measurement.
+        mut a := 1;
+        while a < frames {
+            mut b := a;
+            while b > 0 && times[b - 1] > times[b] {
+                t := times[b]; times[b] = times[b - 1]; times[b - 1] = t;
+                b -= 1;
+            }
+            a += 1;
+        }
+        println("frame_median {} us", times[frames / 2]);
+        println("frame_p99 {} us", times[frames * 99 / 100]);
+        println("frame_max {} us", times[frames - 1]);
+        println("frames_total {} ms", total / 1000);
+        println("io_rounds {} n", sh.io_rounds.load());
+        println("io_worst_late {} us", sh.io_worst_us.load());
+        println("bg_rounds {} n", sh.bg_rounds.load());
+        println("threads {} n", threads());
+        return check;
+    })
 }
 fn main() {
     sh := Shared { stop: Atomic::new(0), io_rounds: Atomic::new(0), io_worst_us: Atomic::new(0), bg_rounds: Atomic::new(0) };
-    check := task_scope(&sh, body);
+    check := body(&sh);
     println("checksum {} -", check);
 }

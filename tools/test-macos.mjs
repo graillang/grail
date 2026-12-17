@@ -418,7 +418,7 @@ fn main() {
 `;
 // A task body holding a thread-affine handle across a yield is refused (E6139); main and thread
 // bodies may hold one, because they never move between threads (425953d7).
-const acrossYield = 'use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn work(x: u64, c: u64) -> u64 { h := make(); host::yield_now(); return use_it(h); }\nfn body<s>(sc: &s Scope<u64>, c: u64) -> u64 { t := sc.spawn(0, work); return t.join(); }\nfn main() { println(task_scope(0, body)); }\n';
+const acrossYield = 'use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn work(x: u64, c: u64) -> u64 { h := make(); host::yield_now(); return use_it(h); }\nfn body(sc: &Scope) -> u64 { t := sc.spawn(|| work(0, 0)); return t.join(); }\nfn main() { println(task_scope(body)); }\n';
 let suspensionChecks = 0;
 for (const target of machoTargets) {
   const directory = join(work, target, 'suspension');

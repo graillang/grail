@@ -5,17 +5,17 @@ use host;
 use pool;
 
 fn one(n: u64, c: u64) -> u64 { return n + 1; }
-fn seq<s>(sc: &s Scope<u64>, count: u64) -> u64 {
+fn seq(sc: &Scope, count: u64) -> u64 {
     mut total := 0;
     for i in count {
-        t := sc.spawn(i, one);
+        t := sc.spawn([copy i, copy count] || one(i, count));
         total += t.join();
     }
     return total;
 }
-fn burst<s>(sc: &s Scope<u64>, count: u64) -> u64 {
+fn burst(sc: &Scope, count: u64) -> u64 {
     mut hs := Task<u64>[];
-    for i in count { hs.push(sc.spawn(i, one)); }
+    for i in count { hs.push(sc.spawn([copy i, copy count] || one(i, count))); }
     mut total := 0;
     while let Some(h) = hs.pop() { total += h.join(); }
     return total;
@@ -32,8 +32,8 @@ fn pfib(n: u64) -> u64 {
 }
 // The same recursion started from inside a task, which is where an engine's systems fork.
 fn pfib_task(n: u64, c: u64) -> u64 { return pfib(n); }
-fn in_task<s>(sc: &s Scope<u64>, n: u64) -> u64 {
-    t := sc.spawn(n, pfib_task);
+fn in_task(sc: &Scope, n: u64) -> u64 {
+    t := sc.spawn([copy n] || pfib_task(n, n));
     return t.join();
 }
 // Joins made by a stack that is itself a worker's: the number nested parallelism pays per level.
@@ -46,8 +46,8 @@ fn joins_here(n: u64, c: u64) -> u64 {
     }
     return (host::now_us() - t0) * 1000 / n + acc - n;
 }
-fn join_on_worker<s>(sc: &s Scope<u64>, n: u64) -> u64 {
-    t := sc.spawn(n, joins_here);
+fn join_on_worker(sc: &Scope, n: u64) -> u64 {
+    t := sc.spawn([copy n] || joins_here(n, n));
     return t.join();
 }
 fn blocker(n: u64, c: u64) -> u64 {
@@ -65,18 +65,18 @@ fn ticker(n: u64, c: u64) -> u64 {
     }
     return worst;
 }
-fn stall<s>(sc: &s Scope<u64>, c: u64) -> u64 {
-    t := sc.spawn(0, ticker);
+fn stall(sc: &Scope) -> u64 {
+    t := sc.spawn(|| ticker(0, 0));
     host::sleep_ms(30);
     mut hs := Task<u64>[];
-    for i in host::workers() { hs.push(sc.spawn(i, blocker)); }
+    for i in host::workers() { hs.push(sc.spawn([copy i] || blocker(i, 0))); }
     while let Some(h) = hs.pop() { h.join(); }
     return t.join();
 }
 fn main() {
     n := 100000;
     pool::run<u64>(4, |i: u64| -> u64 i);
-    task_scope(1, seq);
+    task_scope(|sc| seq(sc, 1));
     mut acc := 0;
     t0 := host::now_us();
     for i in n { acc += pool::spawn<u64>(|| -> u64 1).join(); }
@@ -85,11 +85,11 @@ fn main() {
     for i in n { p := pool::join<u64,u64>(|| -> u64 1, || -> u64 2); acc += p.first; }
     t2 := host::now_us();
     println("join {} ns", (t2 - t1) * 1000 / n);
-    println("join_on_worker {} ns", task_scope(n, join_on_worker));
-    acc += task_scope(n, seq);
+    println("join_on_worker {} ns", task_scope(|sc| join_on_worker(sc, n)));
+    acc += task_scope(|sc| seq(sc, n));
     t3 := host::now_us();
     println("task_spawn_join {} ns", (t3 - t2) * 1000 / n);
-    acc += task_scope(n, burst);
+    acc += task_scope(|sc| burst(sc, n));
     t4 := host::now_us();
     println("task_burst {} ns", (t4 - t3) * 1000 / n);
     s := fib(32);
@@ -98,10 +98,10 @@ fn main() {
     q := pfib(32);
     t6 := host::now_us();
     println("fib32_join_main {} us", t6 - t5);
-    r := task_scope(32, in_task);
+    r := task_scope(|sc| in_task(sc, 32));
     t7 := host::now_us();
     println("fib32_join_task {} us", t7 - t6);
     assert(s == q);
     assert(s == r);
-    println("ticker_stall {} us", task_scope(0, stall));
+    println("ticker_stall {} us", task_scope(stall));
 }

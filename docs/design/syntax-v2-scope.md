@@ -50,7 +50,7 @@ devices and FFI remain v3 semantic work. They are deferred, not rejected.
 - Syntax: `:=`, `mut`, `fn`, explicit `<T>`; record literals and patterns use field punning
   (`Point { x, y }`); no tail-expression returns, so a non-unit function returns with `return`; no
   tuples. Uppercase nominal/library types and
-  interfaces (`Atomic<T>`, `Mutex<T>`, `Scope<C>`, `Task<R>`, `CancelToken`, `Fn`, `Self`);
+  interfaces (`Atomic<T>`, `Mutex<T>`, `Scope`, `Task<R>`, `CancelToken`, `Fn`, `Self`);
   lowercase primitives, functions, fields and lifetimes; uppercase type parameters. `use
   module::Name` imports members; `::` paths; `.` fields and methods.
 - Type aliases are intended for readable aggregates such as `type LoadError = IoError | ParseError`.

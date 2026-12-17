@@ -171,16 +171,17 @@ Port `0` asks the operating system for an unused port, which `port()` reports:
 use net;
 use io;
 
-fn client(port: u64, unused: u64) -> u64 {
+fn client(port: u64) -> u64 {
     mut stream := net::connect("127.0.0.1", port).expect("the server is listening");
     stream.write_all("hello").expect("send the greeting");
     stream.close().expect("close the connection");
     1
 }
 
-fn serve<s>(scope: &s Scope<u64>, unused: u64) -> u64 {
+fn serve(scope: &Scope) -> u64 {
     listener := net::bind("127.0.0.1", 0).expect("bind to any port");
-    peer := scope.spawn(listener.port(), client);
+    port := listener.port();
+    peer := scope.spawn([copy port] || client(port));
     mut stream := listener.accept().expect("a client connects");
     data := stream.read_all().expect("read the greeting");
     stream.close().expect("close the connection");
@@ -191,7 +192,7 @@ fn serve<s>(scope: &s Scope<u64>, unused: u64) -> u64 {
 }
 
 fn main() {
-    assert(task_scope(2, serve) == 0);
+    assert(task_scope(serve) == 0);
 }
 ```
 

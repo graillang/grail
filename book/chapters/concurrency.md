@@ -265,10 +265,27 @@ compiler cannot name at the spawn (a parameter of type `fn(..)`) is not checked.
 `@no_suspend` checks that a function never suspends. `@no_block` alone does not imply this:
 `host::yield_now()` is a suspension without blocking a worker.
 
-`task_scope(context, body)` (or `task_scope(|sc| ...)` when no shared context is needed) starts
-structured tasks; `body` may be a plain function or a closure (`task_scope(context, |sc, c| ...)`).
-Inside the body, `scope.spawn(item, f)` runs `f(item, context)` and returns a `Task<R>` handle. `handle.join()` waits for the result;
-the scope waits for every task, even after `scope.cancel()`. No token changes hands.
+`task_scope(body)` calls a function or closure with one `&Scope`. Inside the body,
+`scope.spawn(|| work())` starts a task and returns a `Task<R>`. `handle.join()` waits for its
+result. Dropping the handle does not wait, but the scope waits for every task, even after
+`scope.cancel()`.
+
+A task may still be running after the body returns. In an inline body, borrow shared data from
+outside the scope, and copy or move values created inside it. For example, each task below owns
+its index and reads the same vector:
+
+```grl
+values := u64[20, 22];
+total := task_scope(|sc| -> u64 {
+    mut jobs := Task<u64>[];
+    for i in 2 {
+        jobs.push(sc.spawn([copy i, &values] || values[i]));
+    }
+    mut sum := 0;
+    while let Some(job) = jobs.pop() { sum += job.join(); }
+    sum
+});
+```
 
 Cancellation is an answer, never a discarded stack. Every wait in a task - `time::sleep_ms`, the
 `sync` waits, a channel's `send` and `recv`, a descriptor read or write - returns a result that
@@ -280,7 +297,7 @@ and `socket` answer `io::Error::Cancelled`. Code that computes without waiting p
 report `false` and success, and waits never answer early.
 
 ```grl
-fn fetch(n: u64, c: u64) -> u64 {
+fn fetch(n: u64) -> u64 {
     match time::sleep_ms(5000) {
         e: time::WaitError => { return 0; }, // cancelled: return what we have
         () => { return n; }
@@ -291,7 +308,7 @@ fn fetch(n: u64, c: u64) -> u64 {
 Cleanup that must still wait runs in `task::shield(ms, f)`: inside it, waits ignore the
 cancellation and answer `TimedOut` once `ms` have passed.
 
-Deadlines belong to scopes, not to calls. `task_scope(context, body, ms)` gives the scope a deadline
+Deadlines belong to scopes, not to calls. `task_scope(body, ms)` gives the scope a deadline
 `ms` milliseconds from now: once it passes, every wait of its tasks answers
 `time::WaitError::TimedOut`. A scope opened inside another keeps the earlier of the two deadlines,
 so a timeout around any piece of code is a nested scope, and no callee can extend its caller's
