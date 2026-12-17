@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Clarify that yielding in a nonblocking lock callback does not release
+  the lock; cover contention, poisoning and recovery across task switches.
+
 - Preserve checked function-pointer effects through generic callable
   bounds and explain how to pass a converter to `map_err` under `@no_alloc`.
 

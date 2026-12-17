@@ -973,6 +973,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     `recover`. `Condition.wait(&m, ready, then)` and `wait_until(&m, deadline, ready, then)`
     recheck `ready` under the lock after waking, then run `then` under that same lock.
     All safe lock callbacks are checked `no_block` (E6150) and cannot leak the guarded borrow.
+    They are not implicitly `no_suspend`: a task that yields keeps the lock across the switch.
     A callback can return a result or a linear value. `lock` forwards it after unlocking;
     `try_lock` wraps it in an option and `lock_until` in a wait result. Neither wrapper
     discharges the obligation to handle the inner value.

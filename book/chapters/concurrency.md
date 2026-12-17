@@ -130,6 +130,11 @@ reference to the guarded value, take another lock, join, park or sleep. The comp
 operations, and both callbacks of `Condition.wait(&m, ready, then)`. The condition checks `ready`
 under the lock, releases it while waiting, and runs `then` under the lock when ready.
 
+`no_block` is not `no_suspend`. A task may call `host::yield_now()` under the lock; it
+keeps the lock even if it resumes on another worker. Keep callbacks short. Yielding does
+not let another task take that lock, so do not spin waiting for it to do so. For work
+that must stay on one worker, check `@no_suspend` on the callback itself.
+
 In `examples/locked_ticket.grl`, `reserve` returns `Limit!u64`. The line
 `ticket := last.lock(reserve)?;` releases the lock before `?` propagates an error or the
 caller writes to disk. If the write fails, the counter stays advanced: tickets stay unique,
