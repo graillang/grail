@@ -176,7 +176,7 @@ task outcomes; the reason states the invariant and is evaluated only on failure.
 **Live.** A result must be handled on every normal exit (E6200): propagated, matched, returned,
 extracted with `expect`, or discarded by name with `.ignore()`, including inside a tuple, record,
 vector, closure or unjoined task handle. A generic parameter admits a result only when declared
-`T: any` (E6201).
+`T: linear` (E6201).
 
 ```grl
 // Before
@@ -217,7 +217,7 @@ must still wait goes in `task::shield(ms, ctx, f)`.
   bind the index first. A part of an element that owns storage moves only with `.copy()`.
 - **Live.** A type whose values must not be dropped silently (a ticket, a transaction, `fs::File`)
   is declared `struct T: linear { .. }`: every normal path passes it on, returns it or takes it
-  apart (E6202). It cannot implement `Drop`, and a generic parameter admits it only as `T: any`.
+  apart (E6202). It cannot implement `Drop`, and a generic parameter admits it only as `T: linear`.
 - **Live.** OS handles are linear: `process::Child` is reaped with `wait(self)`, and sockets, TCP
   and TLS streams end with `close(self)`, which consumes the handle and reports. Write
   `stream.close()?`, or `stream.close().ignore()` on an error path where a failed close changes

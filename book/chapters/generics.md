@@ -31,7 +31,7 @@ call is expected to have: `m: [u64: u64] = hashmap::with_seed(5, 6);` makes both
 
 Even specializing this function to `u64` does not make duplicating `T` valid. A body may also drop
 a `T`, so a plain parameter admits only types that may be dropped: a result (E6200) or a linear
-value (E6202) instantiates only a parameter declared `T: any` (E6201), and such a body is checked as
+value (E6202) instantiates only a parameter declared `T: linear` (E6201), and such a body is checked as
 if every `T` must be consumed - returned, passed on or taken apart. Generic definitions
 are checked even when unused. Unconstrained `T` also does not support arbitrary arithmetic, field
 access or copy-loads; what a bounded `T` can do is what its interfaces declare.

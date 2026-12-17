@@ -149,11 +149,11 @@ vector, option or box that is dropped are all refused. Moving a field out of a r
 that field, so `b.result.ignore()` lets the rest of `b` drop normally.
 
 A generic function may drop the values of its type parameters, so a result instantiates only a
-parameter declared `T: any`, and that function's body is checked as if every `T` must be consumed
+parameter declared `T: linear`, and that function's body is checked as if every `T` must be consumed
 (E6201):
 
 ```grl
-fn keep<T: any>(x: T) -> T { return x; }    // accepts a result
+fn keep<T: linear>(x: T) -> T { return x; }    // accepts a result
 fn sink<T>(x: T) {}                         // drops x, so `sink(r)` is refused for a result
 ```
 

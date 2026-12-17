@@ -250,7 +250,7 @@ A linear value is passed on, returned, or taken apart, on every path including e
 it is refused (E6202). The rule follows the value into records, tuples, vectors, options, boxes,
 results and closures that hold it, and `ignore()` and `??` never drop one. With private fields, only
 the defining module can take the value apart, so its consuming functions are the only way out.
-A generic parameter admits a linear type only when declared `T: any` (E6201), and an interface
+A generic parameter admits a linear type only when declared `T: linear` (E6201), and an interface
 object, `Rc`, `Arc` or a mutex cannot hold one. A linear type cannot implement `Drop` - nothing would
 ever call it. A trap still ends the program without cleanup: linearity is about the paths that
 continue.

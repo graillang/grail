@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Breaking — rename generic bound `T: any` to `T: linear` (`compiler/`, docs, tests):**
+  - Replaced `T: any` with `T: linear` (reusing `linear`: the body promises never to silently drop `T`, admitting both ordinary affine types and linear/must-handle result types).
+  - Documented the built-in `Plain` and `Ordinal` generic bounds in `docs/reference.md`.
+  - Kept `errdefer` and added native regression tests covering `errdefer` consuming `: linear` values on `?` exits.
+
 - **Breaking — unify static lifetime and thread-safety capability names (`compiler/`, `lib/`, docs, tests):**
   - Dropped the tick on the built-in static lifetime: write `&static T`, `&static str`, and `&static [u8]` instead of `&'static` (so no lifetime carries a tick; `<static>` and `&static mut T` remain rejected).
   - Replaced declaration-site `transferable` and `shareable` on `unsafe struct` and `handle` with `Send` and `Share` (matching generic and callable bounds), removing both keywords.

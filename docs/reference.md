@@ -60,7 +60,7 @@ in       loop      match    mut      return    true     unsafe   while
 positions:
 
 ```text
-action     any        anyerror   as         blocking    byval      cfn
+action     anyerror   as         blocking    byval      cfn
 const      crate      distinct   dyn        ensures     enum       error
 extern     fn         Fn         FnMut      FnOnce      handle     impl
 interface  invariant  keep       let        lib         linear     module
@@ -484,8 +484,11 @@ fn main() {
 - Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
   `scale<4>(10)`.
 - **Bounds:** interface bounds (`T: Shape`, `T: ops::Add<Output = T>`), capability bounds (`Send`,
-  `Share`, `Owned`), callable bounds (`F: Fn(u64) -> u64`), and `T: any` (required to permit
-  must-handle result types or linear types as `T`, E6201). Combine bounds with `+`.
+  `Share`, `Owned`, `Plain` for owned drop-free inline data such as `bump::Region` elements),
+  `Ordinal` (built-in interface for fieldless enums with at most 64 variants, exposing
+  `.ordinal()`), callable bounds (`F: Fn(u64) -> u64`), and `T: linear` (promises the body
+  treats `T` linearly and never silently drops it, so callers may pass either ordinary affine
+  types or linear/must-handle result types, E6201). Combine bounds with `+`.
 
 ### Interfaces, `impl`, and `dyn`
 
@@ -622,7 +625,7 @@ impl Receipt {
   destructuring it (`{ id } := self;` or `match self { Receipt { id } => id }`); dropping it
   silently is a compile error (E6202).
 - A linear type cannot implement `Drop`, and an `error` type cannot be linear.
-- Generic parameters accept linear types only when declared `T: any` (E6201).
+- Generic parameters accept linear types only when declared `T: linear` (E6201).
 - Standard OS handles (`fs::File`, `net::TcpStream`, `socket::Stream`, `tls::TlsStream`,
   `process::Child`) are linear and are consumed by `.close()` / `.wait()`.
 
@@ -706,7 +709,7 @@ fn main() {
   every normal exit — propagated (`?`), coalesced (`??`), matched, returned, extracted with
   `.expect(...)`, or discarded explicitly with `.ignore()`. This applies inside tuples, records,
   vectors, closures, and unjoined task handles. Generic parameters admit results only when bounded
-  `T: any` (E6201).
+  `T: linear` (E6201).
 
 ```grl
 error ParseError {
