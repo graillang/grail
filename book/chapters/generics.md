@@ -37,8 +37,10 @@ if every `T` must be consumed - returned, passed on or taken apart.
 For a helper that simply forwards its input, write `fn keep<T: linear>(x: T) -> T { x }`.
 It accepts **both** an ordinary `u64` and a `ParseError!u64`. The bound restricts what the
 helper can do, not what the caller must pass. The caller still has to handle the returned
-result. Leave `T` unbounded when the helper may discard a value, such as a fallback it did
-not need. Generic definitions are checked even when unused. Unconstrained `T` also does not support arbitrary arithmetic, field
+result. For example, `core::identity` passes its input on, and a vector's `fold` passes the
+accumulator to the next step or returns it. Both accept a result. `ok_or_else` constructs its
+error only on `None`, so it can forward a linear error too. Leave `T` unbounded when the helper
+may discard a value, such as a fallback `ok_or` did not need. Generic definitions are checked even when unused. Unconstrained `T` also does not support arbitrary arithmetic, field
 access or copy-loads; what a bounded `T` can do is what its interfaces declare.
 
 Each specialization is identified by the complete type and value arguments, including nested

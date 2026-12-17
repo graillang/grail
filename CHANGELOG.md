@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Let `core::identity`, the accumulator of a vector’s `fold`, and the lazy error of
+  `ok_or_else` forward a result or linear value. The caller must still consume it.
+
 - Split text on an empty separator at Unicode scalar boundaries, not inside a UTF-8
   sequence. Byte slices still split at every byte.
 
