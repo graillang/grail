@@ -1146,7 +1146,8 @@ fn init() -> Escrow {
     };
 }
 
-action deposit(s: &mut Escrow, amount: u64) -> bool
+@action
+fn deposit(s: &mut Escrow, amount: u64) -> bool
     requires amount <= 50
 {
     if s.alice < amount || amount == 0 {
@@ -1157,7 +1158,8 @@ action deposit(s: &mut Escrow, amount: u64) -> bool
     return true;
 }
 
-action release(s: &mut Escrow) -> bool {
+@action
+fn release(s: &mut Escrow) -> bool {
     if s.escrow == 0 {
         return false;
     }
@@ -1167,7 +1169,8 @@ action release(s: &mut Escrow) -> bool {
     return true;
 }
 
-action refund(s: &mut Escrow) -> bool {
+@action
+fn refund(s: &mut Escrow) -> bool {
     if s.escrow == 0 {
         return false;
     }
@@ -1176,11 +1179,13 @@ action refund(s: &mut Escrow) -> bool {
     return true;
 }
 
-invariant credit_conserved(s: &Escrow) -> bool {
+@invariant
+fn credit_conserved(s: &Escrow) -> bool {
     return s.alice + s.bob + s.escrow == s.total_supply;
 }
 
-witness settlement_reachable(s: &Escrow) -> bool {
+@witness
+fn settlement_reachable(s: &Escrow) -> bool {
     return s.settled && s.bob >= 60;
 }
 `;
@@ -1195,8 +1200,8 @@ witness settlement_reachable(s: &Escrow) -> bool {
   const formattedText = readFileSync(escrowFile, 'utf8');
   assert.ok(formattedText.includes('requires lo <= hi'), 'fmt preserved requires');
   assert.ok(formattedText.includes('ensures lo <= result && result <= hi'), 'fmt preserved ensures');
-  assert.ok(formattedText.includes('invariant credit_conserved'), 'fmt preserved invariant');
-  assert.ok(formattedText.includes('witness settlement_reachable'), 'fmt preserved witness');
+  assert.ok(formattedText.includes('@invariant') && formattedText.includes('fn credit_conserved'), 'fmt preserved invariant');
+  assert.ok(formattedText.includes('@witness') && formattedText.includes('fn settlement_reachable'), 'fmt preserved witness');
   checks++;
 
   for (const option of ['--steps', '--traces']) {

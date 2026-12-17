@@ -321,7 +321,7 @@ tiers new tasks onto 16 KiB slab-packed stacks to scale to hundreds of thousands
 
 `handle.join()` is "this task must have succeeded": a task that fails a check - a bounds index, a
 checked overflow, a division by zero, `expect` on a missing option or a failed result, `assert` - or that calls
-`task_fail(text)` explicitly reports that failure at the join, and the process ends there as it
+`panic(text)` explicitly reports that failure at the join, and the process ends there as it
 always has. `handle.try_join()` is the containing form: it never aborts, and it returns the
 language's own result shape rather than a special error type.
 
@@ -422,7 +422,7 @@ Three things, and one of them removed work rather than adding it.
   cannot ride into a job inside what looks like plain data, and the diagnostic names the capture that
   denied it.
 
-- **A task's failure became a value.** A green task that fails a check, or calls `task_fail(text)`,
+- **A task's failure became a value.** A green task that fails a check, or calls `panic(text)`,
   is contained at its own top frame: the stack is discarded whole, no frame is unwound, and
   `try_join` returns `TaskFailure!R` with the failure's kind, message and site. `join` keeps
   "must have succeeded", `.ignore()` is the explicit discard, and the compiler refuses to drop an

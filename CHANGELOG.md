@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Breaking — convert spec keywords to attributes and collapse `task_fail` into `panic` (`compiler/`, `lib/`, docs, tests):**
+  - Replaced bare `action`, `invariant`, and `witness` declaration keywords with `@action`, `@invariant`, and `@witness` attributes on ordinary `fn` declarations (removing 3 contextual keywords; `grail sim` and `grail verify` are unchanged).
+  - Removed the redundant non-diverging `task_fail(msg)` built-in; use `panic(msg)` everywhere (same task failure kind `13`, same containment at `try_join`, and properly diverges).
+
 - **Breaking — rename generic bound `T: any` to `T: linear` (`compiler/`, docs, tests):**
   - Replaced `T: any` with `T: linear` (reusing `linear`: the body promises never to silently drop `T`, admitting both ordinary affine types and linear/must-handle result types).
   - Documented the built-in `Plain` and `Ordinal` generic bounds in `docs/reference.md`.

@@ -60,13 +60,13 @@ in       loop      match    mut      return    true     unsafe   while
 positions:
 
 ```text
-action     anyerror   as         blocking    byval      cfn
+anyerror   as         blocking    byval      cfn
 const      crate      distinct   dyn        ensures     enum       error
 extern     fn         Fn         FnMut      FnOnce      handle     impl
-interface  invariant  keep       let        lib         linear     module
+interface  keep       let        lib         linear     module
 nonblocking None      Owned      pub        requires    self       Self
 Send       Share      Some       static      struct
-type       use        where      with       witness
+type       use        where      with
 ```
 
 Notes:
@@ -796,8 +796,8 @@ graph (including runtime routines) and published in `.iface` files:
 
 ### State-Machine Specification Annotations
 
-`@action` (or keyword `action`), `invariant` (must return `bool`), and `witness` (must return
-`bool`) are accepted on functions for native state-machine simulation (`grail sim`) and formal
+`@action`, `@invariant` (must return `bool`), and `@witness` (must return `bool`) attributes
+are accepted on `fn` declarations for native state-machine simulation (`grail sim`) and formal
 export (`grail verify --lean [--veil]`). `@pure` is also accepted there and is enforced as a full
 checked transitive call-graph effect (see above).
 
