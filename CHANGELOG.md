@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Prove increments on values read from a `&u64` or `&mut u64` without restating the type.
+  `examples/locked_ticket.grl` combines a fallible lock callback with ordinary file cleanup.
+
 - Reclaim the destination buffer for large results when a scoped task traps. This does not
   unwind abandoned stack frames or run cleanup on a partially initialized result.
 

@@ -1,0 +1,58 @@
+use fs;
+use sync;
+
+@derive(Error)
+enum Limit {
+    Full
+}
+
+@no_alloc @no_panic fn reserve(last: &mut u64) -> Limit!u64 {
+    n := last.*;
+    if n == u64::MAX {
+        return Limit::Full;
+    }
+    next := n + 1;
+    last.* = next;
+    next
+}
+
+// The reservation is permanent even if the write fails: tickets are unique, not gapless.
+fn record(last: &Mutex<u64>, file: fs::File) -> (Limit | fs::Error)!u64 {
+    mut out := file;
+    id := {
+        errdefer out.close().ignore();
+        ticket := last.lock(reserve)?;
+        // The lock is already released. A failed write still closes the file.
+        out.write(f"ticket {ticket}".bytes())?;
+        ticket
+    };
+    out.close()?; // No cleanup is armed here: close itself can fail.
+    id
+}
+
+fn main() -> !() {
+    dir := b"grail-ticket-example";
+    fs::create_dir(dir)?;
+    defer fs::remove_dir(dir).ignore();
+    path := b"grail-ticket-example/ticket.txt";
+    file := fs::create(path)?;
+    defer fs::remove_file(path).ignore();
+    last := Mutex::new(0);
+    println(record(&last, file)?);
+    println(fs::read(path)?);
+
+    full := Mutex::new(u64::MAX);
+    match record(&full, fs::create(path)?) {
+        _: Limit => {
+            println("full");
+        },
+        e: fs::Error => {
+            return e;
+        },
+        _: u64 => {
+            panic("ticket wrapped");
+        },
+    }
+    assert(full.lock(|v| v.*) == u64::MAX);
+    ()
+}
