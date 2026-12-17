@@ -1,0 +1,66 @@
+use fs;
+use task;
+
+enum Stop {
+    Ordinary,
+    Cancelled
+}
+
+// Each case runs in a new process and a new directory. Never unlink a user's file.
+fn work(mode: u64, n: u64) -> (Stop | fs::Error)!() {
+    {
+        mut file := fs::create(b"probe")?;
+        defer file.close().ignore();
+        assert(file.lock(true, true)?);
+        println("locked");
+        if mode == 0 {
+            return Stop::Ordinary;
+        }
+        if mode == 1 {
+            panic("worker");
+        }
+        if mode == 2 {
+            println(n + 1);
+        }
+        if mode == 3 && task::cancelled() {
+            return Stop::Cancelled;
+        }
+    }
+    panic("after close");
+}
+
+fn main() -> !() {
+    mode := 0; // selected by runner
+    outcome := task_scope(|scope| {
+        if mode == 3 {
+            scope.cancel();
+        }
+        scope.spawn(|| work(mode, u64::MAX)).try_join()
+    });
+    match outcome {
+        result: (Stop | fs::Error)!() => {
+            match result {
+                s: Stop => {
+                    match s {
+                        .Ordinary => println("ordinary"),
+                        .Cancelled => println("cancelled"),
+                    }
+                },
+                e: fs::Error => panic("unexpected file error"),
+                _: () => panic("missing failure"),
+            }
+        },
+        failure: TaskFailure => println("trap {}", failure.kind),
+    }
+    mut next := fs::open(b"probe")?;
+    locked := next.lock(true, true);
+    match next.close() {
+        _: () => {},
+        e: fs::Error => {
+            locked.ignore();
+            return e;
+        },
+    }
+    println("reacquired {}", locked?);
+    ()
+}
