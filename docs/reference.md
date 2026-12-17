@@ -940,12 +940,19 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   from outside the scope. It cannot borrow a body-local value, even if you plan to join it:
   the body returns before the scope finishes waiting. Use `[copy i] || work(i)` for a loop index
   or `[move data] || process(data)` to transfer ownership.
-- `t.join() -> R` waits and re-raises any trap; `t.try_join() -> TaskFailure!R` contains traps
-  without unwinding (must-handle, E6200).
+- `t.join() -> R` waits and re-raises a task failure, as does scope exit for an unjoined failed
+  task. `t.try_join() -> TaskFailure!R` returns the failure instead (must-handle, E6200).
+  If `R` is `E!T`, returning `E` is a successful join carrying that error, not a `TaskFailure`.
+- **Traps do not unwind.** A failed check or `panic` skips `Drop`, `defer` and `errdefer` on
+  the discarded stack. Even linear resources owned there can leak. Keep the owner outside
+  `task_scope`, lend shared access and clean up in the parent after all borrowers finish, on
+  both `try_join` outcomes ([file example](../examples/task_cleanup.grl)). Containment does
+  not roll back effects or catch process aborts such as out-of-memory termination.
 - **Cancellation:** `scope.cancel()` cancels all tasks in the scope. Waits (`time::sleep_ms`,
   `sync` waits, `chan`, I/O) return `time::WaitError::Cancelled` / `TimedOut` (or
   `io::Error::Cancelled`) rather than killing the stack. CPU loops poll `task::cancelled()` or
-  `task::check()?`; cleanup waits run inside `task::shield(ms, f)`.
+  `task::check()?`. Propagating cancellation runs normal error cleanup. Use `task::shield(ms, f)`
+  for cleanup waits that need their own deadline; it does not protect against traps.
 
 ### Data-Parallelism (`lib/pool`), OS Threads (`lib/thread`), `sync`, and `chan`
 

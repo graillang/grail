@@ -10791,7 +10791,28 @@
       "x86_64"
     ],
     "stdout": "13\nwritten before failure\n",
-    "note": "The worker uses a descriptor but never owns its File. After try_join catches its failure, the surviving owner closes the descriptor (flock sees EBADF), reads the output, and reports the result without leaking allocations."
+    "stderrAbsent": "allocation(s) still live",
+    "note": "The task borrows the parent's File. After try_join contains its panic, the parent closes the file, reacquires its exclusive lock on a new open and reads the original bytes."
+  },
+  {
+    "name": "tfail-reject-owner-skips-close-on-failure",
+    "source": "use fs;\nfn inspect(file: &fs::File) -> u64 { return file.path().len(); }\nfn main() {\n    file := fs::open(\"input\").expect(\"open\");\n    outcome := task_scope(|sc| { sc.spawn(|| inspect(&file)).try_join() });\n    match outcome {\n        _: u64 => { file.close().ignore(); },\n        _: TaskFailure => { return; },\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "error[E6202]: linear value must be consumed",
+    "note": "A task failure is a normal path in the parent. Closing only on success leaves the linear File unconsumed."
+  },
+  {
+    "name": "tfail-error-and-cancellation-clean-up",
+    "source": "use task;\nuse time;\n\nstruct Guard { id: u64 }\nimpl Drop for Guard {\n    fn drop(&mut self) { println(\"drop {}\", self.id); }\n}\n\nenum Fault { Bad }\nfn bad() -> Fault!u64 {\n    g := Guard { id: 1 };\n    defer println(\"defer\");\n    errdefer println(\"error\");\n    return Fault::Bad;\n}\nfn cancelled() -> time::WaitError!u64 {\n    g := Guard { id: 2 };\n    defer println(\"defer\");\n    errdefer println(\"error\");\n    task::check()?;\n    return 0;\n}\nfn main() {\n    task_scope(|sc| {\n        match sc.spawn(bad).try_join().expect(\"ordinary return\") {\n            _: Fault => { println(\"bad\"); },\n            _: u64 => { assert(false); },\n        }\n        sc.cancel();\n        match sc.spawn(cancelled).try_join().expect(\"ordinary return\") {\n            e: time::WaitError => { assert(e == time::WaitError::Cancelled); println(\"cancelled\"); },\n            _: u64 => { assert(false); },\n        }\n    });\n}\n",
+    "stdout": "error\ndefer\ndrop 1\nbad\nerror\ndefer\ndrop 2\ncancelled\n",
+    "note": "A typed error and cancellation propagated by task::check()? both run errdefer, defer and Drop exactly once. The outer try_join succeeds in both cases."
+  },
+  {
+    "name": "tfail-trap-skips-child-not-parent-cleanup",
+    "source": "struct Guard { id: u64 }\nimpl Drop for Guard {\n    fn drop(&mut self) { println(\"drop {}\", self.id); }\n}\nenum Fault { Bad }\nfn victim() -> Fault!u64 {\n    g := Guard { id: 1 };\n    defer println(\"child defer\");\n    errdefer println(\"child errdefer\");\n    assert(false);\n    return 0;\n}\nfn main() {\n    g := Guard { id: 2 };\n    defer println(\"parent defer\");\n    task_scope(|sc| {\n        match sc.spawn(victim).try_join() {\n            _: TaskFailure => { println(\"caught\"); },\n            value: Fault!u64 => { value.ignore(); assert(false); },\n        }\n    });\n}\n",
+    "stdout": "caught\nparent defer\ndrop 2\n",
+    "stderrAbsent": "allocation(s) still live",
+    "note": "A failed assertion bypasses child errdefer, defer and Drop. The surviving parent handles TaskFailure and runs its own cleanup."
   },
   {
     "name": "tfail-trap-contained-at-join",

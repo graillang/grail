@@ -370,10 +370,10 @@ waits for something else that never comes can still delay recovery indefinitely.
 
 **Containment is not cleanup.** For expected failures, return a typed error: a normal return
 runs cleanup. If you need to recover from a worker trap, keep resources that must be released in
-the joining scope. The [file cleanup example](../../examples/task_cleanup.grl) lends the worker a
-file descriptor and closes it after `try_join`, on the surviving stack. A failed task does not
-roll back its writes or release resources it owned. Keep any potentially blocking join and
-cleanup off a deadline-sensitive thread.
+the joining scope. The [file cleanup example](../../examples/task_cleanup.grl) lends the worker
+`&fs::File` and closes the file on the surviving stack after `try_join` and scope exit. A failed
+task does not roll back its writes or release resources it owned. Keep any potentially blocking
+join and cleanup off a deadline-sensitive thread.
 
 General `async`/`await` syntax is not provided; the scope and task APIs are the current surface.
 

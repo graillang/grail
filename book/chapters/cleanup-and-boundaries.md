@@ -252,8 +252,7 @@ results and closures that hold it, and `ignore()` and `??` never drop one. With 
 the defining module can take the value apart, so its consuming functions are the only way out.
 A generic parameter admits a linear type only when declared `T: linear` (E6201), and an interface
 object, `Rc`, `Arc` or a mutex cannot hold one. A linear type cannot implement `Drop` - nothing would
-ever call it. A trap still ends the program without cleanup: linearity is about the paths that
-continue.
+ever call it. Linearity covers normal control flow, not a stack discarded by a trap.
 
 ## Cleanup at scope exit: `defer` and `errdefer`
 
@@ -265,6 +264,21 @@ later step fails, and keeps them all when it succeeds. On that error exit the `e
 same last-first order as `defer`s and locals, before anything registered or bound earlier.
 
 {{example:defer}}
+
+### Which stack owns cleanup?
+
+A worker returning an error runs its `errdefer`, `defer` and `Drop` code. So does a worker
+that propagates cancellation with `task::check()?`. Both **return** to the scheduler: the
+outer `try_join()` succeeds and its value is the worker's result. Turning the error into a
+panic with `expect` instead skips cleanup on the failed stack.
+
+When a task traps, `try_join()` gives the parent a `TaskFailure` without unwinding the child.
+Keep anything that must be released on a stack that will survive. In the
+[file example](../../examples/task_cleanup.grl), the parent opens and locks a linear `fs::File`
+**before** `task_scope`, lends the worker `&fs::File`, then closes the file after the scope
+finishes. Even the `TaskFailure` arm is normal control flow for the parent: omitting the
+close there would be a compile error. A fresh open can take the lock, but the bytes written
+before the trap are still there. Containment does not undo side effects.
 
 ## Shared ownership: `rc` and `arena`
 

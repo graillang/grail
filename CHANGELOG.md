@@ -23,6 +23,8 @@
 
 - Migrated JSON and reload error construction to avoid shadowing `error(...)`; clarified fallible entry points, context and trace reporting in the reference.
 
+- Updated the task cleanup example to lend `&fs::File` instead of a raw descriptor. Documented and tested which cleanup runs on returned errors, cancellation and contained traps.
+
 - Reclaim the scoped closure allocation when a spawned task panics. Borrowers drain before reclamation and moved captures are never dropped twice.
 
 - Fixed unit parameters in MIR calls: `()` uses an argument word, not LLVM `void`.

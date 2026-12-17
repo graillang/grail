@@ -187,17 +187,18 @@ Two consequences are stated rather than hidden:
 
 ## Cleanup from the surviving scope
 
-Containment is not cleanup or rollback. Use typed returns (`T |? E`) for expected failures;
+Containment is not cleanup or rollback. Use typed returns (`E!T`) for expected failures;
 normal returns, including `?`, run the usual cleanup. If a background task can fail a check and
 its caller can safely continue, acquire external resources in the joining scope and pass the
 worker only the access it needs. Do not move the only owner into a task you intend to recover
-from, and do not assume `try_join` releases a mutex held by a discarded frame.
+from. The runtime poisons held Grail mutexes and releases them after draining borrowers;
+that does not run arbitrary cleanup or repair protected state.
 
-[The file cleanup example](../../examples/task_cleanup.grl) gives a worker a descriptor while the
-joining scope keeps the `fs::File`. The worker writes to it and fails. The joiner waits until the
-task is finished, closes the file before handling the outcome, and verifies the descriptor is
-closed. If several tasks share the resource, wait for **all** its users before closing it. A task
-need not unwind for this cleanup to run: the responsible code never ran on the abandoned stack.
+In [the file cleanup example](../../examples/task_cleanup.grl) the parent locks and writes the
+file before entering `task_scope`. The worker borrows `&fs::File` to check metadata by path,
+then panics. The parent takes the `try_join` outcome out of the scope, closes the linear file
+and verifies that a fresh open can take the lock. Wait for **all** users before closing a shared
+resource. No child unwinding is needed: the owner never ran on the abandoned stack.
 
 For a deadline-sensitive caller, do the join and any potentially blocking cleanup off the frame
 or audio thread. Existing side effects are not rolled back; the example can still read the bytes

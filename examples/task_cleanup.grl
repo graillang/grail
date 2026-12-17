@@ -1,34 +1,59 @@
 use fs;
-use host;
 
-// The joining scope owns the File. A failing task only gets a descriptor to use,
-// never the obligation to close it. Worker code must not close a borrowed descriptor.
-fn write_then_fail(fd: u64, unused: u64) -> u64 {
-    assert(host::write_fd(fd, "written before failure") == 22);
-    panic("worker abandoned its stack")
+const CONTENT: string = "written before failure";
+
+@derive(Error)
+enum CheckError { MetadataUnavailable }
+
+// Borrow the File to inspect its path. Writing and closing stay with the parent.
+fn check_then_fail(file: &fs::File) -> CheckError!() {
+    match fs::metadata(file.path()) {
+        _: fs::Error => { return CheckError::MetadataUnavailable; },
+        info: fs::Metadata => { assert(info.size() == CONTENT.len()); },
+    }
+    panic("worker abandoned its stack");
 }
 
-fn run(scope: &Scope) -> () {
+fn prepare(file: &mut fs::File) -> !() {
+    if !file.lock(true, true)? { return error("output locked"); }
+    file.write(CONTENT.bytes())?;
+    ()
+}
+
+fn main() -> !() {
     // Claim a fresh directory. Never truncate a user's pre-existing file.
     dir := b"grail-task-cleanup-example";
-    assert(host::create_dir(dir) == 0);
+    fs::create_dir(dir)?;
+    defer fs::remove_dir(dir).ignore();
     path := b"grail-task-cleanup-example/output.txt";
-    file := fs::create(path).expect("create the output file");
-    fd := file.fd();
-    outcome := scope.spawn([copy fd] || write_then_fail(fd, 0)).try_join();
+    mut file := fs::create(path)?;
+    defer fs::remove_file(path).ignore();
+    match prepare(&mut file) {
+        _: () => {},
+        e: error => { file.close().ignore(); return e; },
+    }
 
-    // Both branches own this file, which is linear: close it before inspecting or propagating the
-    // outcome. Forgetting to is a compile error.
-    file.close().expect("close the output file");
-    assert(host::flock(fd, 6) == 9); // LOCK_EX | LOCK_NB, EBADF after close (Linux).
+    outcome := task_scope(|scope| {
+        scope.spawn(|| check_then_fail(&file)).try_join()
+    });
+    // All borrowers have finished. Close before handling either outcome.
+    match file.close() {
+        _: () => {},
+        e: fs::Error => { outcome.ignore(); return e; },
+    }
     match outcome {
-        value: u64 => { assert(false); },
+        result: CheckError!() => { result?; },
         failure: TaskFailure => { println(failure.kind); },
     }
-    data := fs::read(path).expect("read succeeds");
-    println(data);
-    fs::remove_file(path).expect("remove_file succeeds");
-    fs::remove_dir(dir).expect("remove_dir succeeds");
-}
 
-fn main() { task_scope(run); }
+    // A new open can take the exclusive lock only after the first file closed.
+    mut other := fs::open(path)?;
+    locked := other.lock(true, true);
+    match other.close() {
+        _: () => {},
+        e: fs::Error => { locked.ignore(); return e; },
+    }
+    assert(locked?);
+    println(fs::read(path)?);
+    ()
+}
