@@ -137,7 +137,8 @@ Two details the move had to get right, both of which produced a false refusal be
   the count includes those opcodes; counting only opcode 15 refused `effects-accepted` by three calls.
 
 The roots are the runtime's allocator (`rt_alloc`, `rt_alloc_unlocked`, `rt_grow`) and its failure
-entries (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`, `rt_error`). A fixpoint marks every body that
+entries (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`). `rt_error` only compares a syscall
+result against the errno range. A fixpoint marks every body that
 reaches one, and each claim is checked after the whole program - the runtime, the drop helpers, the
 vtables' drop slots and every specialisation - has been emitted. A refusal prints the chain that
 reached the root, with the position of the call that continued it.
@@ -267,7 +268,7 @@ Not roots: the allocator's lock, a CAS spin that never parks - so `@no_block` do
 mmap/munmap.
 
 **The failure path does not propagate `block`.** A call into a failure entry (`rt_fail`, `rt_abort`,
-`rt_trap`, `rt_refine`, `rt_error`, `rt_abort_park`, `rt_abort_final`) carries `panic` but never
+`rt_trap`, `rt_refine`, `rt_abort_park`, `rt_abort_final`) carries `panic` but never
 `block`. A failure ends the frame the claim is about: the report written and the thread parked after
 it are past the guarantee, so there is no later stall to protect. `@no_alloc` decides the other way
 because an allocation on the failure path happens while the program can still observe it (the

@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Recognize `u64::MAX - n` for simple unsigned terms in `@no_panic` code.
+  Calling the runtime errno predicate no longer counts as a trap.
+
 - Read a whole borrowed string as bytes without a range check or allocation.
   Prove simple whole-view loops under `@no_panic` even with `--verify-facts`;
   subranges still check bounds and text boundaries.

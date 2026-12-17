@@ -17218,7 +17218,8 @@ fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
     pv_ir_read(&mut c, &mut facts);
     mut ok := false;
     if k == 45 {
-        ok = pv_holds_c(&mut c, &facts, 1, right, left, 0);
+        // MAX is symbolic, not an i64 graph weight. Every u64 fits below it.
+        ok = same(left, "u64::MAX") || pv_holds_c(&mut c, &facts, 1, right, left, 0);
     } else {
         if pv_digits(right) && !pv_digits(left) {
             ok = pv_nw(&mut c, &facts, left, pv_number(right));
@@ -42367,7 +42368,7 @@ fn dr_recorded(c: &mut C, d: u64) -> u64 {
 // and settle by a fixpoint over the call graph. Allocation is anything that reaches `rt_alloc` - a
 // `push`, a string built by `format`, a record or vector literal, an `alloc` block, a boxed closure,
 // an `Rc` - because the runtime's `rt_alloc` is the one place the heap is asked for. The runtime's
-// failure path (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`, `rt_error`) is a root of the second
+// failure path (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`) is a root of the second
 // graph: reaching one is what `@no_panic` refuses.
 //
 // The edges come from the statement the emitter is writing, not from the assembly it wrote.
@@ -42897,7 +42898,7 @@ fn fx_root(c: &mut C, k: u64, sym: &[u8]) {
     if same(name, "rt_alloc") || same(name, "rt_alloc_unlocked") || same(name, "rt_alloc_unzeroed") || same(name, "rt_alloc_shared_from") || same(name, "rt_grow") || same(name, "rt_grow_raw") || same(name, "rt_alloc_aligned") || same(name, "rt_flat_box_aligned") || same(name, "rt_grow_aligned") || same(name, "rt_pushwka") || same(name, "rt_pushwa") || same(name, "rt_vec_copywa") || same(name, "rt_vec_insertwka") || same(name, "rt_vec_insertwa") || same(name, "rt_reserve_aligned") {
         c.fx_own_alloc[k] = 1;
     }
-    if same(name, "rt_abort") || same(name, "rt_fail") || same(name, "rt_trap") || same(name, "rt_refine") || same(name, "rt_error") {
+    if fx_panic_root(name) {
         c.fx_own_panic[k] = 1;
     }
     if fx_is_block_root(name) {
@@ -42972,6 +42973,10 @@ fn fx_is_block_root(name: &[u8]) -> bool {
     }
     return false;
 }
+// rt_error is only the negative-errno predicate, not a failure entry.
+fn fx_panic_root(name: &[u8]) -> bool {
+    return same(name, "rt_abort") || same(name, "rt_fail") || same(name, "rt_trap") || same(name, "rt_refine");
+}
 // Whether a symbol is one of the runtime's failure entries: a call into one carries `panic` but not
 // `block`, because the failure ends the frame the claim is about (the report written and the thread
 // parked after it are past the guarantee). The leading `_` of a platform prefix is ignored.
@@ -42984,7 +42989,7 @@ fn fx_is_fail_name(sym: &[u8]) -> bool {
     for i in sym.len() - at {
         name.push(sym[at + i]);
     }
-    return same(name, "rt_abort") || same(name, "rt_fail") || same(name, "rt_trap") || same(name, "rt_refine") || same(name, "rt_error") || same(name, "rt_abort_park") || same(name, "rt_abort_final");
+    return fx_panic_root(name) || same(name, "rt_abort_park") || same(name, "rt_abort_final");
 }
 // The mark lives on the call edge (including implicit cleanup), not the callee:
 // two callers of the same function can have different live sets. A type's
