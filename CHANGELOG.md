@@ -19,6 +19,8 @@
 
 - E6201 now identifies the generic function and droppable parameter. For private functions that consume or return every value, the help shows how to add `linear` without losing other bounds.
 
+- The native compiler now proves `x + 1` safe for `u64` when a guard such as `x < u64::MAX` or `x != u64::MAX` rules out overflow, including after an early return. This works in `@no_panic` functions.
+
 - Fixed `grail doc` names for declarations with multiple lines of attributes such as `@derive(Error)` and `@copy`.
 
 - Migrated JSON and reload error construction to avoid shadowing `error(...)`; clarified fallible entry points, context and trace reporting in the reference.

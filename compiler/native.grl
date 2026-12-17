@@ -13618,6 +13618,12 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> u8[] {
     if pv_keyword(t) {
         return u8[];
     }
+    // MAX is a u64 vertex, not a decimal weight (it cannot fit in i64). A module alias
+    // of the same spelling can supply an unrelated constant.
+    if (kind_at(&mut c, at + 1) == 260) && same(t, "u64") && is_at(&mut c, at + 2, "MAX") && same(resolve_mod_name(&mut c, t), "u64") {
+        used.* = 3;
+        return copy_bytes("u64::MAX");
+    }
     // `NAME.len()` is the length of the thing NAME names.
     if (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) == 40) && (kind_at(&mut c, at + 4) == 41) {
         if is_at(&mut c, at + 2, "len") {
@@ -14156,7 +14162,7 @@ fn pv_opaque(t: &[u8], o: i64) -> u8[] {
 // a `u64` field of a record local, or an opaque term over one of those. The no-wrap conditions are
 // stated for `u64`; a sized or signed term wraps at another boundary and is never normalised.
 fn pv_u64_term(c: &mut C, t: &[u8]) -> bool {
-    if pv_digits(t) {
+    if pv_digits(t) || same(t, "u64::MAX") {
         return true;
     }
     mut n := pv_opaque_at(t);
@@ -14404,6 +14410,19 @@ fn pv_nw(c: &mut C, facts: &Atom[], t: &[u8], o: i64) -> bool {
     }
     return false;
 }
+// Both a direct inequality and the failure of an equality exclude an endpoint. Only
+// zero-offset comparisons qualify: x != MAX - 1 does not give x < MAX.
+fn pv_endpoint_ne(c: &mut C, a: &[u8], b: &[u8], out: &mut Atom[]) -> bool {
+    if (same(a, "0") && pv_u64_term(&mut c, b)) || (same(b, "u64::MAX") && pv_u64_term(&mut c, a)) {
+        pv_add(&mut out, 0, a, b, 0);
+        return true;
+    }
+    if (same(b, "0") && pv_u64_term(&mut c, a)) || (same(a, "u64::MAX") && pv_u64_term(&mut c, b)) {
+        pv_add(&mut out, 0, b, a, 0);
+        return true;
+    }
+    return false;
+}
 // One side `t + o` as a term and an integer offset (`k`): the term with its constant where the
 // no-wrap condition follows from the facts, the opaque term with none where it does not. Empty when
 // the side cannot be spelled: a constant on a term that is already opaque, or on a float literal.
@@ -14449,15 +14468,8 @@ fn pv_settle(c: &mut C, facts: &Atom[], raw: &Atom, out: &mut Atom[]) -> bool {
             return false;
         }
     }
-    if (raw.rel == 6) && (k == 0) && (c.pv_pred_mode == 0) {
-        if same(y, "0") && pv_u64_term(&mut c, x) {
-            out.push(Atom { rel: 0, a: copy_bytes("0"), b: x, k: 0, ao: 0, bo: 0 });
-            return true;
-        }
-        if same(x, "0") && pv_u64_term(&mut c, y) {
-            out.push(Atom { rel: 0, a: copy_bytes("0"), b: y, k: 0, ao: 0, bo: 0 });
-            return true;
-        }
+    if (raw.rel == 6) && (k == 0) && (c.pv_pred_mode == 0) && pv_endpoint_ne(&mut c, x, y, &mut out) {
+        return true;
     }
     out.push(Atom { rel: raw.rel, a: x, b: y, k: k, ao: 0, bo: 0 });
     return true;
@@ -14766,13 +14778,7 @@ fn pv_negation_c(c: &mut C, atoms: &Atom[], out: &mut Atom[]) {
         return;
     }
     if rel == 2 {
-        // `!(u == 0)` / `!(0 == u)` on `u64` is `0 < u`; otherwise `a != b + k`.
-        if (k == 0) && same(b, "0") && pv_u64_term(&mut c, a) {
-            pv_add(&mut out, 0, "0", a, 0);
-            return;
-        }
-        if (k == 0) && same(a, "0") && pv_u64_term(&mut c, b) {
-            pv_add(&mut out, 0, "0", b, 0);
+        if (k == 0) && pv_endpoint_ne(&mut c, a, b, &mut out) {
             return;
         }
         pv_add(&mut out, 6, a, b, k);

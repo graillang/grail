@@ -277,6 +277,18 @@ fn form(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, name
         }
         return false;
     }
+    // Keep the word maximum symbolic: its distance from zero is outside LIMIT.
+    if (hi == lo + 3) && is_word(&t, &src, lo, "u64") && (kind(&t, lo + 1) == 260) && is_word(&t, &src, lo + 2, "MAX") {
+        // A module imported as `u64` can define MAX with a different value.
+        for i in t.len() {
+            if is_word(&t, &src, i, "as") && is_word(&t, &src, i + 1, "u64") { return false; }
+        }
+        mut sym := u8[];
+        sym.append("u64::MAX");
+        name.* = sym;
+        off.* = 0;
+        return true;
+    }
     if (hi == lo + 5) && (kind(&t, lo) == 1) && (kind(&t, lo + 1) == 46) && is_word(&t, &src, lo + 2, "len") && (kind(&t, lo + 3) == 40) && (kind(&t, lo + 4) == 41) {
         name.* = len_of(text(&t, &src, lo));
         off.* = 0;
@@ -713,6 +725,14 @@ fn compare(t: &lexer::Token[], src: &[u8], braces: &u64[], lo0: u64, hi0: u64, n
             facts.push(Fact { x: u8[], y: an.copy(), c: -1, from: from, whole_lo: 0, whole_hi: 0 });
         } else if (bn.len() != 0) && (bo == 0) && (an.len() == 0) && (ao == 0) && (bn[0] != 126) && !is_signed_name(&t, &src, from, bn) {
             facts.push(Fact { x: u8[], y: bn.copy(), c: -1, from: from, whole_lo: 0, whole_hi: 0 });
+        }
+        // Excluding the exact upper endpoint leaves at least one unit of headroom.
+        if (ao == 0) && (bo == 0) {
+            if same(bn, "u64::MAX") && !is_signed_name(&t, &src, from, an) {
+                facts.push(Fact { x: an.copy(), y: bn.copy(), c: -1, from: from, whole_lo: 0, whole_hi: 0 });
+            } else if same(an, "u64::MAX") && !is_signed_name(&t, &src, from, bn) {
+                facts.push(Fact { x: bn.copy(), y: an.copy(), c: -1, from: from, whole_lo: 0, whole_hi: 0 });
+            }
         }
         // Explicit `a != b + k` kept as "^a" / "b" / k for `terms_ok(rel == 6)`.
         mut ne_k := u8[];
@@ -2574,11 +2594,18 @@ pub fn arith_ok(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, op: u64
         b := top(&t, &src, &braces, &facts, rlo, rhi);
         if (op == 43) && ((a < 0) || (b < 0)) {
             // `t + k` where t + k <= u for some u64 term u: no wider than u, so no overflow.
-            k := literal(&t, &src, rlo);
+            // The unknown side is the term; the other must be a single literal.
+            mut tlo := llo;
+            mut thi := lhi;
+            mut klo := rlo;
+            mut khi := rhi;
+            if b < 0 { tlo = rlo; thi = rhi; klo = llo; khi = lhi; }
+            strip(&t, &braces, &mut klo, &mut khi);
+            k := literal(&t, &src, klo);
             mut tn := u8[];
             mut to: i64 = 0;
             mut side := Fact[];
-            if (rhi == rlo + 1) && (k > 0) && form(&t, &src, &braces, llo, lhi, &mut tn, &mut to, &mut side, at) && (tn.len() != 0) {
+            if (khi == klo + 1) && (k > 0) && form(&t, &src, &braces, tlo, thi, &mut tn, &mut to, &mut side, at) && (tn.len() != 0) {
                 for f in facts.len() {
                     for s in 2 {
                         mut u := facts[f].x.copy();
