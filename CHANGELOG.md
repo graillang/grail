@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Show how to end `errdefer` before a fallible consuming operation, both in the moved-value
+  diagnostic and `grail explain E6202`. `fs::write_atomic` uses this pattern to close once,
+  preserve the first error and remove the temporary file only before rename succeeds.
+
 - Scoped callbacks in `sync`, `task::shield`, and thread context and scope helpers can now
   return typed failures and linear values. The caller must handle them; lock callbacks still
   cannot block or return guarded references.

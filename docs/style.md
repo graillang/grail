@@ -224,6 +224,21 @@ must still wait goes in `task::shield(ms, f)`.
   and TLS streams end with `close(self)`, which consumes the handle and reports. Write
   `stream.close()?`, or `stream.close().ignore()` on an error path where a failed close changes
   nothing. Close a vector of handles with a consuming `for` loop.
+- **Live.** When the final operation consumes a resource and can fail, end the `errdefer`
+  scope before it. In the following example, a write failure is the primary error. Once the
+  write succeeds, closing the file is the only remaining operation that can fail.
+
+```grl
+fn write_once(file: fs::File, data: &[u8]) -> fs::Error!() {
+    mut f := file;
+    {
+        errdefer f.close().ignore();
+        f.write(data)?;
+    }
+    f.close()
+}
+```
+
 - **Live.** Values are destroyed in Rust's order: locals in reverse (interleaved with `defer`s),
   fields and closure captures in declaration order, vectors front to back. A trap runs no cleanup.
 
