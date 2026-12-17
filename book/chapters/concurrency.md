@@ -406,6 +406,10 @@ latency is the operating system's and yours, not the scheduler's. It reaches the
   thread outlive its handle, and a detached thread still running when `main` returns does not keep
   the process alive (the exit-time allocation check is not made in that case - the thread's
   allocations are still its own).
+- **Polling.** Check `t.is_finished()` once per update instead of setting a flag at the end
+  of the closure: a trapped worker never reaches that assignment. A true answer covers both
+  return and contained failure. Take the handle and call `t.try_join()` once to distinguish
+  them. Polling does not wait; joining can still involve OS teardown.
 - **A failure is contained**, exactly like a task's: the thread's stack is discarded whole, the
   thread ends, `try_join` returns the `TaskFailure` and `join` re-raises it. The runtime poisons a mutex
   held by the failed thread and releases it after outstanding borrowers finish. Use `m.recover(f)`

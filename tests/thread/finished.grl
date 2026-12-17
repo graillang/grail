@@ -1,0 +1,35 @@
+use thread;
+use host;
+use rc;
+
+struct Gate { open: Atomic<bool> }
+enum Outcome { Saved(u64), Refused }
+fn work(mode: u64) -> Outcome {
+    if mode == 1 { return Outcome::Refused; }
+    if mode == 2 { panic("worker"); }
+    Outcome::Saved(42)
+}
+fn main() {
+    for mode in 3 {
+        gate := rc::Arc::new(Gate { open: Atomic::new(false) });
+        child := gate.clone();
+        t := thread::spawn<Outcome>(thread::config(), [move child, copy mode] |ctx: &thread::Ctx| -> Outcome {
+            while !child.get().open.load_acquire() { host::yield_now(); }
+            work(mode)
+        }).expect("spawn");
+        assert(!t.is_finished());
+        gate.get().open.store_release(true);
+        while !t.is_finished() { host::yield_now(); }
+        assert(t.is_finished());
+        match t.try_join() {
+            r: Outcome => {
+                match r {
+                    Saved(n) => { assert(mode == 0 && n == 42); },
+                    Refused => { assert(mode == 1); },
+                }
+            },
+            failure: TaskFailure => { assert(mode == 2); },
+        }
+    }
+    println("ok");
+}

@@ -969,7 +969,9 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `pool::with_class(class, f)` joins before returning and forwards even a must-consume result
   (`Send + Owned + linear`). A `Job<R>` instead needs a droppable `R`: its drop discards it.
 - **Dedicated OS threads (`lib/thread`):** `thread::spawn(cfg, f) -> thread::Error!Thread<R>`
-  (joins on drop unless `.detach()`), `thread::scope` / `ScopedThread` (may borrow caller state),
+  (joins on drop unless `.detach()`). `t.is_finished()` checks for return **or** contained
+  failure without waiting or consuming the handle. `t.try_join()` waits and takes `TaskFailure!R`.
+  Also available: `thread::scope` / `ScopedThread` (may borrow caller state),
   `thread::Local<T>` accessed via `thread::with_current` / `with_current_mut` (unavailable to
   migrating tasks), and `thread::sleep_until(instant)`.
 - **Synchronization (`Mutex<T>`, `Atomic<T>`, `lib/sync`, `lib/concurrent_map`):**

@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Add `Thread.is_finished()` for nonblocking polling after normal return
+  or contained failure. `try_join` still consumes the handle and reports the outcome.
+
 - Point to a broken allocation, panic or blocking promise in a generic
   callee and show the dependent caller. Distinguish an inferred effect from a
   declared guarantee.

@@ -50,13 +50,20 @@ What a contained failure does *not* do, stated because it is the cost of not unw
 
 ## `Thread<R>`
 
-A library type, no compiler kind: `pub unsafe struct Thread<R>: transferable { result: *mut R }`,
+A library type, no compiler kind: `pub unsafe struct Thread<R>: Send { result: *mut R }`,
 a pointer to the result word of the thread's record (the record is `rt_alloc`ed; its layout is the
 comment above `rt_uthread_new`). `impl Drop` joins: wait for the finished word, drop the result or
 the failure, reap the OS thread, free the record - the rule `Job<R>` has. `join` and `try_join`
-empty the handle first. A wait made by a green task goes through `rt_blocking_call`, so the task
-parks and its worker keeps running other tasks (`thread-join-from-task-keeps-worker-running`);
-any other caller blocks in the kernel.
+empty the handle first. A waiting green task parks on the record's queue, so its worker keeps
+running other tasks (`thread-join-from-task-keeps-worker-running`); other callers block in the kernel.
+
+`is_finished()` borrows the handle and tests the published completion word and the OS
+handle's cleared wait word. Both records live until the owning handle is consumed. This
+query neither parks nor allocates. Testing only the wrapper's normal return would miss
+contained failures; testing only the result slot would race the end of the closure.
+A positive answer is stable, not an outcome. `try_join` still takes the result or failure
+and reaps the thread. The platform may have final teardown work (for example `pthread_join`
+on macOS); joining and destroying the result are not hard real-time operations.
 
 The result is written by library code, which knows its type: `spawn` wraps the program's closure in
 one that calls it and stores what it returned into the record. That wrapper is also what makes
