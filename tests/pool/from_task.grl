@@ -15,6 +15,24 @@ fn large(base: u64, token: &rc::Arc<u64>, calls: &Atomic<u64>) -> Large {
         last: token.clone()
     }
 }
+struct Fault { n: u64, keep: rc::Arc<u64> }
+fn attempt(n: u64, token: &rc::Arc<u64>, calls: &Atomic<u64>) -> Fault!Large {
+    if n == 0 { return Fault { n: calls.fetch_add(1).expect("failure"), keep: token.clone() }; }
+    large(n, token, calls)
+}
+fn typed_results(base: u64, token: &rc::Arc<u64>) {
+    calls := Atomic::new(0);
+    match pool::with_class(pool::Class::Normal, || attempt(base, token, &calls)) {
+        v: Large => { assert(v.first == 0 && v.data[1] == base + 2 && v.last.strong_count() == 2); },
+        e: Fault => panic("unexpected failure"),
+    }
+    assert(token.strong_count() == 1);
+    match pool::with_class(pool::Class::Frame, || attempt(0, token, &calls)) {
+        v: Large => panic("unexpected success"),
+        e: Fault => { assert(e.n == 1 && e.keep.strong_count() == 2); },
+    }
+    assert(calls.load() == 2 && token.strong_count() == 1);
+}
 fn class_results(base: u64) {
     p := pool::with_class(pool::Class::Normal, || (base, base + 1));
     assert(p.0 == base && p.1 == base + 1);
@@ -30,6 +48,7 @@ fn class_results(base: u64) {
         assert(r.data[1] == base + 2 && r.last.strong_count() == 2);
     }
     assert(token.strong_count() == 1);
+    typed_results(base, &token);
     // An unused result must still run the callback and release its owner.
     pool::with_class(pool::Class::Normal, || large(base, &token, &calls));
     assert(calls.load() == 2 && token.strong_count() == 1);

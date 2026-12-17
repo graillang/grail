@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Allow `pool::with_class` callbacks to return owned, transferable
+  must-consume results. A droppable job handle still requires a droppable result.
+
 - Clarify that yielding in a nonblocking lock callback does not release
   the lock; cover contention, poisoning and recovery across task switches.
 

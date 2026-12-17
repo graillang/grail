@@ -117,7 +117,12 @@ memory. The compiler refuses a callback that captured a *borrow* (the handle's t
 lifetime; the error spells the capture list that moves the values in, such as
 `[move data, copy n]`), a job that would return another handle (two waits on one record), and
 sharing a handle between threads. Dropping a handle without waiting on it waits and discards the
-result, so a job is never left running with no owner.
+result, so a job is never left running with no owner. Its result must therefore be droppable.
+
+To run a callback at a chosen priority and handle its result here, use
+`pool::with_class(pool::Class::Normal, || parse(input))`. The call joins before returning,
+so the closure may borrow input and return an owned, transferable `Fault!T`. The caller
+must still handle that result. `with_class` does not turn a trap into `Fault`.
 
 {{example:pool-job-handle}}
 

@@ -961,6 +961,8 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `pool::run`, `pool::range`, `pool::reduce`, `pool::join`, `pool::zip2`..`pool::zip4`, and
   `pool::spawn` / `Job<R>` (dropping an unjoined `Job<R>` waits). Splits depend only on length and
   `grain` (never core count) and are verified deterministic inside `@deterministic` functions.
+  `pool::with_class(class, f)` joins before returning and forwards even a must-consume result
+  (`Send + Owned + linear`). A `Job<R>` instead needs a droppable `R`: its drop discards it.
 - **Dedicated OS threads (`lib/thread`):** `thread::spawn(cfg, f) -> thread::Error!Thread<R>`
   (joins on drop unless `.detach()`), `thread::scope` / `ScopedThread` (may borrow caller state),
   `thread::Local<T>` accessed via `thread::with_current` / `with_current_mut` (unavailable to
