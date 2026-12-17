@@ -248,9 +248,20 @@ fn push_gp_arg_reg(out: &mut u8[], idx: u64, win: bool) {
     }
 }
 
-fn push_fp_arg_reg(out: &mut u8[], idx: u64) {
-    push_s(&mut out, "%xmm");
-    push_u64(&mut out, idx);
+fn push_gp_arg_reg32(out: &mut u8[], idx: u64, win: bool) {
+    if win {
+        if idx == 0 { push_s(&mut out, "%ecx"); }
+        else if idx == 1 { push_s(&mut out, "%edx"); }
+        else if idx == 2 { push_s(&mut out, "%r8d"); }
+        else { push_s(&mut out, "%r9d"); }
+    } else {
+        if idx == 0 { push_s(&mut out, "%edi"); }
+        else if idx == 1 { push_s(&mut out, "%esi"); }
+        else if idx == 2 { push_s(&mut out, "%edx"); }
+        else if idx == 3 { push_s(&mut out, "%ecx"); }
+        else if idx == 4 { push_s(&mut out, "%r8d"); }
+        else { push_s(&mut out, "%r9d"); }
+    }
 }
 
 fn push_setcc(out: &mut u8[], cc: u64, signed: bool) {
@@ -401,29 +412,21 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
         push_s(&mut out, ", %rsp\n");
     }
 
-    // Spill incoming ABI registers into `param_off[pi]`
-    mut gp_idx: u64 = 0;
-    mut fp_idx: u64 = 0;
-    mut stk_idx: u64 = 0;
+    // Spill incoming ABI registers into `param_off[pi]`.
+    // Grail's internal calling convention passes every argument as one word in a GPR (floats travel
+    // as their bit patterns, f32 zero-extended in the low 32 bits): the first six words are in
+    // registers and the rest on the stack (Win64 internal layout keeps four registers + shadow space).
     for pi in f.param_tys.len() {
         pt := f.param_tys[pi];
-        is_fp := (pt < tt.items.len()) && (tt.items[pt].kind == mir::MT_FLOAT);
+        is_f32 := (pt < tt.items.len()) && (tt.items[pt].kind == mir::MT_FLOAT) && (tt.items[pt].bits == 32);
         if win {
             if pi < 4 {
-                if is_fp {
-                    if tt.items[pt].bits == 32 {
-                        push_s(&mut out, "movss ");
-                        push_fp_arg_reg(&mut out, pi);
-                        push_s(&mut out, ", ");
-                        push_slot(&mut out, param_off[pi]);
-                        out.push(10);
-                    } else {
-                        push_s(&mut out, "movsd ");
-                        push_fp_arg_reg(&mut out, pi);
-                        push_s(&mut out, ", ");
-                        push_slot(&mut out, param_off[pi]);
-                        out.push(10);
-                    }
+                if is_f32 {
+                    push_s(&mut out, "movl ");
+                    push_gp_arg_reg32(&mut out, pi, true);
+                    push_s(&mut out, ", %eax\nmovq %rax, ");
+                    push_slot(&mut out, param_off[pi]);
+                    out.push(10);
                 } else {
                     push_s(&mut out, "movq ");
                     push_gp_arg_reg(&mut out, pi, true);
@@ -433,47 +436,43 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                 }
             } else {
                 off_arg := 48 + (pi - 4) * 8;
-                push_s(&mut out, "movq ");
-                push_u64(&mut out, off_arg);
-                push_s(&mut out, "(%rbp), %rax\n");
-                push_store_val(&mut out, "%rax", param_off[pi]);
-            }
-        } else {
-            if is_fp {
-                if fp_idx < 8 {
-                    if tt.items[pt].bits == 32 {
-                        push_s(&mut out, "movss ");
-                        push_fp_arg_reg(&mut out, fp_idx);
-                        push_s(&mut out, ", ");
-                        push_slot(&mut out, param_off[pi]);
-                        out.push(10);
-                    } else {
-                        push_s(&mut out, "movsd ");
-                        push_fp_arg_reg(&mut out, fp_idx);
-                        push_s(&mut out, ", ");
-                        push_slot(&mut out, param_off[pi]);
-                        out.push(10);
-                    }
-                    fp_idx += 1;
+                if is_f32 {
+                    push_s(&mut out, "movl ");
+                    push_u64(&mut out, off_arg);
+                    push_s(&mut out, "(%rbp), %eax\nmovq %rax, ");
+                    push_slot(&mut out, param_off[pi]);
+                    out.push(10);
                 } else {
-                    off_arg := 16 + stk_idx * 8;
-                    stk_idx += 1;
                     push_s(&mut out, "movq ");
                     push_u64(&mut out, off_arg);
                     push_s(&mut out, "(%rbp), %rax\n");
                     push_store_val(&mut out, "%rax", param_off[pi]);
                 }
-            } else {
-                if gp_idx < 6 {
+            }
+        } else {
+            if pi < 6 {
+                if is_f32 {
+                    push_s(&mut out, "movl ");
+                    push_gp_arg_reg32(&mut out, pi, false);
+                    push_s(&mut out, ", %eax\nmovq %rax, ");
+                    push_slot(&mut out, param_off[pi]);
+                    out.push(10);
+                } else {
                     push_s(&mut out, "movq ");
-                    push_gp_arg_reg(&mut out, gp_idx, false);
+                    push_gp_arg_reg(&mut out, pi, false);
                     push_s(&mut out, ", ");
                     push_slot(&mut out, param_off[pi]);
                     out.push(10);
-                    gp_idx += 1;
+                }
+            } else {
+                off_arg := 16 + (pi - 6) * 8;
+                if is_f32 {
+                    push_s(&mut out, "movl ");
+                    push_u64(&mut out, off_arg);
+                    push_s(&mut out, "(%rbp), %eax\nmovq %rax, ");
+                    push_slot(&mut out, param_off[pi]);
+                    out.push(10);
                 } else {
-                    off_arg := 16 + stk_idx * 8;
-                    stk_idx += 1;
                     push_s(&mut out, "movq ");
                     push_u64(&mut out, off_arg);
                     push_s(&mut out, "(%rbp), %rax\n");
@@ -1235,21 +1234,17 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
             }
             if op == mir::OP_ASSUME { continue; }
 
-            // Direct & Indirect Calls (System V / Win64, including stack arguments >6 GP / >4 Win64)
+            // Direct & Indirect Calls (Grail internal convention: every argument is one GPR word,
+            // floats included (f32 zero-extended), first six in registers and the rest on the stack;
+            // Win64 internal layout keeps four registers + shadow space).
             if (op == mir::OP_CALL) || (op == mir::OP_CALL_INDIRECT) {
                 mut stk_args := u64[];
-                mut cgp_cnt: u64 = 0;
-                mut cfp_cnt: u64 = 0;
                 for ai in inst.args.len() {
                     av := inst.args[ai];
-                    aty := f.insts[av - 1].ty;
-                    is_fp := (aty < tt.items.len()) && (tt.items[aty].kind == mir::MT_FLOAT);
                     if win {
                         if ai >= 4 { stk_args.push(av); }
-                    } else if is_fp {
-                        if cfp_cnt < 8 { cfp_cnt += 1; } else { stk_args.push(av); }
-                    } else {
-                        if cgp_cnt < 6 { cgp_cnt += 1; } else { stk_args.push(av); }
+                    } else if ai >= 6 {
+                        stk_args.push(av);
                     }
                 }
                 mut stk_bytes: u64 = 0;
@@ -1260,26 +1255,33 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                     push_s(&mut out, "subq $"); push_u64(&mut out, stk_bytes); push_s(&mut out, ", %rsp\n");
                     base_off := if win { 32 } else { 0 };
                     for si in stk_args.len() {
-                        push_load_val(&mut out, val_off[stk_args[si]], "%rax");
-                        push_s(&mut out, "movq %rax, ");
+                        sav := stk_args[si];
+                        sty := f.insts[sav - 1].ty;
+                        s_f32 := (sty < tt.items.len()) && (tt.items[sty].kind == mir::MT_FLOAT) && (tt.items[sty].bits == 32);
+                        if s_f32 {
+                            push_s(&mut out, "movl ");
+                            push_slot(&mut out, val_off[sav]);
+                            push_s(&mut out, ", %eax\nmovq %rax, ");
+                        } else {
+                            push_load_val(&mut out, val_off[sav], "%rax");
+                            push_s(&mut out, "movq %rax, ");
+                        }
                         push_u64(&mut out, base_off + si * 8);
                         push_s(&mut out, "(%rsp)\n");
                     }
                 }
                 mut cgp: u64 = 0;
-                mut cfp: u64 = 0;
                 for ai in inst.args.len() {
                     av := inst.args[ai];
                     aty := f.insts[av - 1].ty;
-                    is_fp := (aty < tt.items.len()) && (tt.items[aty].kind == mir::MT_FLOAT);
+                    is_f32 := (aty < tt.items.len()) && (tt.items[aty].kind == mir::MT_FLOAT) && (tt.items[aty].bits == 32);
                     if win {
                         if ai < 4 {
-                            if is_fp {
-                                if tt.items[aty].bits == 32 { push_s(&mut out, "movss "); }
-                                else { push_s(&mut out, "movsd "); }
+                            if is_f32 {
+                                push_s(&mut out, "movl ");
                                 push_slot(&mut out, val_off[av]);
                                 push_s(&mut out, ", ");
-                                push_fp_arg_reg(&mut out, ai);
+                                push_gp_arg_reg32(&mut out, ai, true);
                                 out.push(10);
                             } else {
                                 push_s(&mut out, "movq ");
@@ -1290,22 +1292,20 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                             }
                         }
                     } else {
-                        if is_fp {
-                            if cfp < 8 {
-                                if tt.items[aty].bits == 32 { push_s(&mut out, "movss "); }
-                                else { push_s(&mut out, "movsd "); }
+                        if cgp < 6 {
+                            if is_f32 {
+                                push_s(&mut out, "movl ");
                                 push_slot(&mut out, val_off[av]);
                                 push_s(&mut out, ", ");
-                                push_fp_arg_reg(&mut out, cfp);
+                                push_gp_arg_reg32(&mut out, cgp, false);
                                 out.push(10);
-                                cfp += 1;
+                            } else {
+                                push_s(&mut out, "movq ");
+                                push_slot(&mut out, val_off[av]);
+                                push_s(&mut out, ", ");
+                                push_gp_arg_reg(&mut out, cgp, false);
+                                out.push(10);
                             }
-                        } else if cgp < 6 {
-                            push_s(&mut out, "movq ");
-                            push_slot(&mut out, val_off[av]);
-                            push_s(&mut out, ", ");
-                            push_gp_arg_reg(&mut out, cgp, false);
-                            out.push(10);
                             cgp += 1;
                         }
                     }
@@ -1322,14 +1322,12 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                     push_s(&mut out, "addq $"); push_u64(&mut out, stk_bytes); push_s(&mut out, ", %rsp\n");
                 }
                 if ty != tt.t_void {
-                    if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_FLOAT) {
-                        if tt.items[ty].bits == 32 { push_s(&mut out, "movss %xmm0, "); }
-                        else { push_s(&mut out, "movsd %xmm0, "); }
-                        push_slot(&mut out, dst);
-                        out.push(10);
-                    } else if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_STRUCT) && (tt.items[ty].size == 16) {
+                    if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_STRUCT) && (tt.items[ty].size == 16) {
                         push_store_val(&mut out, "%rax", dst);
                         push_store_val(&mut out, "%rdx", dst - 8);
+                    } else if (ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_FLOAT) && (tt.items[ty].bits == 32) {
+                        push_s(&mut out, "movl %eax, %eax\n");
+                        push_store_val(&mut out, "%rax", dst);
                     } else {
                         push_store_val(&mut out, "%rax", dst);
                     }
@@ -1457,11 +1455,10 @@ fn emit_x64_func(out: &mut u8[], m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
         // Emit terminator (with cycle-safe parallel PHI edge copies!)
         if blk.term_op == mir::TERM_RET {
             if (blk.term_a != 0) && (f.ret_ty != tt.t_void) {
-                if (f.ret_ty < tt.items.len()) && (tt.items[f.ret_ty].kind == mir::MT_FLOAT) {
-                    if tt.items[f.ret_ty].bits == 32 { push_s(&mut out, "movss "); }
-                    else { push_s(&mut out, "movsd "); }
+                if (f.ret_ty < tt.items.len()) && (tt.items[f.ret_ty].kind == mir::MT_FLOAT) && (tt.items[f.ret_ty].bits == 32) {
+                    push_s(&mut out, "movl ");
                     push_slot(&mut out, val_off[blk.term_a]);
-                    push_s(&mut out, ", %xmm0\n");
+                    push_s(&mut out, ", %eax\n");
                 } else if (f.ret_ty < tt.items.len()) && (tt.items[f.ret_ty].kind == mir::MT_STRUCT) && (tt.items[f.ret_ty].size == 16) {
                     push_load_val(&mut out, val_off[blk.term_a], "%rax");
                     push_load_val(&mut out, val_off[blk.term_a] - 8, "%rdx");

@@ -277,6 +277,80 @@ fn push_llvm_mem_ty(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64) {
     push_llvm_val_ty(&mut out, &tt, tid);
 }
 
+// Grail's internal calling convention passes every argument and result as a GPR word, floats
+// included (their bit patterns, f32 zero-extended in the low 32 bits). At function boundaries a
+// float-typed MIR value crosses as an i64 word; inside a function it stays an LLVM float/double.
+fn is_float_word_abi(tt: &mir::MirTypeTable, tid: u64) -> bool {
+    return (tid < tt.items.len()) && (tt.items[tid].kind == mir::MT_FLOAT);
+}
+
+fn push_llvm_abi_ty(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64) {
+    if is_float_word_abi(&tt, tid) {
+        push_s(out, "i64");
+    } else {
+        push_llvm_val_ty(out, &tt, tid);
+    }
+}
+
+// Convert the ABI word named by `src` into float-typed MIR value `%v<vid>`.
+fn emit_word_to_float(ctx: &mut EmitCtx, tt: &mir::MirTypeTable, ty: u64, vid: u64, src: &[u8]) {
+    bits := tt.items[ty].bits;
+    if bits == 64 {
+        push_s(&mut ctx.body, "  ");
+        push_val(&mut ctx.body, vid);
+        push_s(&mut ctx.body, " = bitcast i64 ");
+        push_s(&mut ctx.body, src);
+        push_s(&mut ctx.body, " to ");
+        push_llvm_val_ty(&mut ctx.body, &tt, ty);
+        ctx.body.push(10);
+        return;
+    }
+    t := new_tmp(&mut ctx);
+    push_s(&mut ctx.body, "  %t");
+    push_u64(&mut ctx.body, t);
+    push_s(&mut ctx.body, " = trunc i64 ");
+    push_s(&mut ctx.body, src);
+    push_s(&mut ctx.body, " to i");
+    push_u64(&mut ctx.body, bits);
+    ctx.body.push(10);
+    push_s(&mut ctx.body, "  ");
+    push_val(&mut ctx.body, vid);
+    push_s(&mut ctx.body, " = bitcast i");
+    push_u64(&mut ctx.body, bits);
+    push_s(&mut ctx.body, " %t");
+    push_u64(&mut ctx.body, t);
+    push_s(&mut ctx.body, " to ");
+    push_llvm_val_ty(&mut ctx.body, &tt, ty);
+    ctx.body.push(10);
+}
+
+// Convert float-typed MIR value `%v<vid>` into an ABI i64 word (zero-extending f32) and return the
+// numeric id of the temp holding it (`%t<id>`).
+fn emit_float_to_word(ctx: &mut EmitCtx, tt: &mir::MirTypeTable, ty: u64, vid: u64) -> u64 {
+    bits := tt.items[ty].bits;
+    t1 := new_tmp(&mut ctx);
+    push_s(&mut ctx.body, "  %t");
+    push_u64(&mut ctx.body, t1);
+    push_s(&mut ctx.body, " = bitcast ");
+    push_llvm_val_ty(&mut ctx.body, &tt, ty);
+    push_s(&mut ctx.body, " ");
+    push_val(&mut ctx.body, vid);
+    push_s(&mut ctx.body, " to i");
+    push_u64(&mut ctx.body, bits);
+    ctx.body.push(10);
+    if bits == 64 { return t1; }
+    t2 := new_tmp(&mut ctx);
+    push_s(&mut ctx.body, "  %t");
+    push_u64(&mut ctx.body, t2);
+    push_s(&mut ctx.body, " = zext i");
+    push_u64(&mut ctx.body, bits);
+    push_s(&mut ctx.body, " %t");
+    push_u64(&mut ctx.body, t1);
+    push_s(&mut ctx.body, " to i64");
+    ctx.body.push(10);
+    return t2;
+}
+
 // ---- TBAA, Range, Branch Weights & Debug Initialization -------------------------------------
 
 fn make_tbaa_scalar(ctx: &mut EmitCtx, label: &[u8]) -> u64 {
@@ -718,13 +792,13 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
 
     if f.is_extern {
         push_s(&mut ctx.body, "declare ");
-        push_llvm_val_ty(&mut ctx.body, &tt, f.ret_ty);
+        push_llvm_abi_ty(&mut ctx.body, &tt, f.ret_ty);
         push_s(&mut ctx.body, " @");
         push_s(&mut ctx.body, f.name);
         push_s(&mut ctx.body, "(");
         for pi in f.param_tys.len() {
             if pi > 0 { push_s(&mut ctx.body, ", "); }
-            push_llvm_val_ty(&mut ctx.body, &tt, f.param_tys[pi]);
+            push_llvm_abi_ty(&mut ctx.body, &tt, f.param_tys[pi]);
             push_param_attrs(&mut ctx.body, &tt, f.param_tys[pi], f.param_attrs[pi]);
         }
         push_s(&mut ctx.body, ")\n");
@@ -786,13 +860,13 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
         }
         push_s(&mut ctx.body, "noundef ");
     }
-    push_llvm_val_ty(&mut ctx.body, &tt, f.ret_ty);
+    push_llvm_abi_ty(&mut ctx.body, &tt, f.ret_ty);
     push_s(&mut ctx.body, " @");
     push_s(&mut ctx.body, f.name);
     push_s(&mut ctx.body, "(");
     for pi in f.param_tys.len() {
         if pi > 0 { push_s(&mut ctx.body, ", "); }
-        push_llvm_val_ty(&mut ctx.body, &tt, f.param_tys[pi]);
+        push_llvm_abi_ty(&mut ctx.body, &tt, f.param_tys[pi]);
         push_param_attrs(&mut ctx.body, &tt, f.param_tys[pi], f.param_attrs[pi]);
         push_s(&mut ctx.body, " %arg");
         push_u64(&mut ctx.body, pi);
@@ -898,18 +972,19 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
             if op == mir::OP_PARAM {
                 // Bind SSA value `%v<vid>` cleanly to `%arg<imm>` via zero-cost select/bitcast/add-0
                 t := &tt.items[ty];
+                if t.kind == mir::MT_FLOAT {
+                    // The entry `%arg` is an i64 ABI word (Grail GPR convention), not an XMM float.
+                    mut src := copy_s("%arg");
+                    push_u64(&mut src, inst.imm);
+                    emit_word_to_float(&mut ctx, &tt, ty, vid, &src);
+                    continue;
+                }
                 push_s(&mut ctx.body, "  ");
                 push_val(&mut ctx.body, vid);
                 if t.kind == mir::MT_PTR || t.kind == mir::MT_FN {
                     push_s(&mut ctx.body, " = getelementptr i8, ptr %arg");
                     push_u64(&mut ctx.body, inst.imm);
                     push_s(&mut ctx.body, ", i64 0");
-                } else if t.kind == mir::MT_FLOAT {
-                    push_s(&mut ctx.body, " = fadd ");
-                    push_llvm_val_ty(&mut ctx.body, &tt, ty);
-                    push_s(&mut ctx.body, " %arg");
-                    push_u64(&mut ctx.body, inst.imm);
-                    push_s(&mut ctx.body, ", -0.0");
                 } else if (t.kind == mir::MT_INT) || (t.kind == mir::MT_BOOL) || (t.kind == mir::MT_CHAR) {
                     push_s(&mut ctx.body, " = or ");
                     push_llvm_val_ty(&mut ctx.body, &tt, ty);
@@ -1752,14 +1827,38 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
             // Calls & Select & Assume
             if (op == mir::OP_CALL) || (op == mir::OP_CALL_INDIRECT) {
                 is_void := (ty == tt.t_void) || ((ty < tt.items.len()) && (tt.items[ty].kind == mir::MT_NEVER));
+                res_float := is_float_word_abi(&tt, ty);
+                // Grail's internal convention passes floats as GPR words too: convert each float
+                // argument to an i64 word (f32 zero-extended) before the call.
+                mut arg_conv := u64[];
+                for ai in inst.args.len() {
+                    av := inst.args[ai];
+                    aty := f.insts[av - 1].ty;
+                    if is_float_word_abi(&tt, aty) {
+                        arg_conv.push(emit_float_to_word(&mut ctx, &tt, aty, av));
+                    } else {
+                        arg_conv.push(18446744073709551615);
+                    }
+                }
+                mut res_tmp: u64 = 0;
+                if res_float { res_tmp = new_tmp(&mut ctx); }
                 push_s(&mut ctx.body, "  ");
                 if !is_void {
-                    push_val(&mut ctx.body, vid);
+                    if res_float {
+                        push_s(&mut ctx.body, "%t");
+                        push_u64(&mut ctx.body, res_tmp);
+                    } else {
+                        push_val(&mut ctx.body, vid);
+                    }
                     push_s(&mut ctx.body, " = ");
                 }
                 if (inst.flags & mir::FLAG_TAIL) != 0 { push_s(&mut ctx.body, "tail "); }
                 push_s(&mut ctx.body, "call ");
-                push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                if is_void {
+                    push_llvm_val_ty(&mut ctx.body, &tt, ty);
+                } else {
+                    push_llvm_abi_ty(&mut ctx.body, &tt, ty);
+                }
                 push_s(&mut ctx.body, " ");
                 if op == mir::OP_CALL {
                     push_s(&mut ctx.body, "@");
@@ -1772,13 +1871,23 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
                     if ai > 0 { push_s(&mut ctx.body, ", "); }
                     av := inst.args[ai];
                     aty := f.insts[av - 1].ty;
-                    push_llvm_val_ty(&mut ctx.body, &tt, aty);
+                    push_llvm_abi_ty(&mut ctx.body, &tt, aty);
                     push_s(&mut ctx.body, " noundef ");
-                    push_val(&mut ctx.body, av);
+                    if arg_conv[ai] != 18446744073709551615 {
+                        push_s(&mut ctx.body, "%t");
+                        push_u64(&mut ctx.body, arg_conv[ai]);
+                    } else {
+                        push_val(&mut ctx.body, av);
+                    }
                 }
                 push_s(&mut ctx.body, ")");
                 push_dbg_loc(&mut ctx, &m, inst.loc_id);
                 ctx.body.push(10);
+                if res_float {
+                    mut src := copy_s("%t");
+                    push_u64(&mut src, res_tmp);
+                    emit_word_to_float(&mut ctx, &tt, ty, vid, &src);
+                }
                 continue;
             }
 
@@ -1970,6 +2079,10 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
         if blk.term_op == mir::TERM_RET {
             if (blk.term_a == 0) || (f.ret_ty == tt.t_void) {
                 push_s(&mut ctx.body, "  ret void");
+            } else if is_float_word_abi(&tt, f.ret_ty) {
+                wt := emit_float_to_word(&mut ctx, &tt, f.ret_ty, blk.term_a);
+                push_s(&mut ctx.body, "  ret i64 %t");
+                push_u64(&mut ctx.body, wt);
             } else {
                 push_s(&mut ctx.body, "  ret ");
                 push_llvm_val_ty(&mut ctx.body, &tt, f.ret_ty);
