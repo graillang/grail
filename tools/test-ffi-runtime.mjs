@@ -119,7 +119,7 @@ const cases = [
 function compileAssembly(testCase, target, name) {
   const assembly = join(work, `${name}.s`);
   run(compiler, ['--target', target, '--overflow=checked',
-    assembly, testCase.entry, wrapper, runtime, osRuntime]);
+    assembly, testCase.entry, wrapper, 'lib/errs.grl', runtime, osRuntime]);
   const text = readFileSync(assembly, 'utf8');
   const notes = text.split('\n').filter(line => line.startsWith('// grail-link: '));
   if (notes.length !== 1 || notes[0] !== linkNote) {

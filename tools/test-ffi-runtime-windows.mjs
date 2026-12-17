@@ -35,7 +35,7 @@ const cases = [
 ];
 for (const testCase of cases) {
   const directory = join(work, testCase.name);
-  const built = compileProgram(compiler, [testCase.entry, 'lib/sys/grail_ffi.grl'], directory);
+  const built = compileProgram(compiler, [testCase.entry, 'lib/sys/grail_ffi.grl', 'lib/errs.grl'], directory);
   copyFileSync(dll, join(directory, 'grail_ffi.dll'));
   const executed = spawnSync('wine', [built.executable], {
     cwd: directory, encoding: 'utf8', timeout: 120_000, env: { ...process.env, WINEDEBUG: '-all' },
