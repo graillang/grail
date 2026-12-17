@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Link the Linux FFI fixtures against the configured cross sysroot's glibc and
+  loader, including when there is no development `libc.so` linker script.
+
 - Return `GRAIL_E_UNSUPPORTED` consistently when the Windows C ABI is
   asked to switch a disk file to or from nonblocking mode.
 

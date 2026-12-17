@@ -183,22 +183,32 @@ export function crossSysroot(target) {
   const value = process.env[`GRAIL_SYSROOT_${target.toUpperCase()}`];
   return value && existsSync(value) ? value : null;
 }
-export function dynamicLinkFlags(target, linkArgs) {
+function elfLinkInputs(target, linkArgs) {
   // A shared library named by path (`lib "../third_party/x/liby.so"`) makes the image dynamic exactly
   // as a `-lNAME` does: without the interpreter and libc the call would land on an unrelocated PLT
   // slot. platform/audio found this: its shim is a path, and the program crashed on the first call.
-  if (!linkArgs.some(input => input.startsWith('-l') || input.endsWith('.so'))) return [];
-  // A cross layout's libc.so is a GROUP() script of ABSOLUTE paths that a linker does not rewrite:
-  // lld applies --sysroot to command-line paths and `-l` but opens a script's own absolute members
-  // literally, and this layout names both /usr/<triple>/lib/libc.so.6 and /lib/ld-linux-<triple>.so.1.
-  // No sysroot satisfies both, so a cross case that links a C library needs a link-time environment
-  // this host does not have; those cases are marked `cross: false` and run natively instead.
-  if (target !== hostTarget) return [];
+  if (!linkArgs.some(input => input.startsWith('-l') || input.endsWith('.so'))) return linkArgs;
+  if (target !== hostTarget) {
+    const sysroot = crossSysroot(target);
+    if (!sysroot) return linkArgs;
+    // Keep the interpreter name relative to the guest root (qemu -L), not the host.
+    const dirs = ['/lib', '/lib64', `/lib/${target}-linux-gnu`, `/usr/lib/${target}-linux-gnu`, '/usr/lib64', '/usr/lib'];
+    const loader = dynamicLoaders[target].flatMap(path => dirs.map(dir => join(dir, basename(path))))
+      .find(path => existsSync(join(sysroot, path)));
+    if (!loader) throw new Error(`no ${target} glibc loader in ${sysroot}`);
+    // Debian's libc.so is a linker script containing absolute build-machine paths;
+    // a runtime-only sysroot may not even have that script. Use the target DSOs.
+    const inputs = linkArgs.map(arg => arg === '-lc' ? '-l:libc.so.6' : arg === '-ldl' ? '-l:libdl.so.2' : arg);
+    // Mirror libc.so's AS_NEEDED(loader): on AArch64 and RISC-V the loader
+    // itself provides __stack_chk_guard for stack-protected C objects.
+    return [...inputs, `--sysroot=${sysroot}`, '--dynamic-linker', loader,
+      ...dirs.map(dir => `-L=${dir}`), '-l:libc.so.6', '--as-needed', join(sysroot, loader)];
+  }
   const loader = (dynamicLoaders[target] ?? []).find(candidate => existsSync(candidate));
   // libc always: the runtime creates its threads through a weak pthread_create (docs/ffi.md).
   // lld has no default search path, so name Debian/Ubuntu's multiarch directories too, where libc lives there.
   const dirs = ['/usr/lib', '/usr/lib64', `/usr/lib/${target}-linux-gnu`, `/lib/${target}-linux-gnu`].filter(existsSync);
-  return [...(loader ? ['--dynamic-linker', loader] : []), ...dirs.map(d => `-L${d}`), '-lc'];
+  return [...linkArgs, ...(loader ? ['--dynamic-linker', loader] : []), ...dirs.map(d => `-L${d}`), '-lc'];
 }
 // What clang needs to compile an LLVM module for a target, besides the triple. RISC-V: the ISA and
 // ABI the assembly is written for. AArch64: atomics inline - clang's default for Linux calls
@@ -260,7 +270,7 @@ export function assemble(source, executable, target = hostTarget, linkArgs = [],
   }
   command([
     process.env.GRAIL_LINKER ?? 'ld.lld', '-m', emulations[target], object,
-    ...linkArgs, ...dynamicLinkFlags(target, linkArgs), '-o', executable,
+    ...elfLinkInputs(target, linkArgs), '-o', executable,
   ]);
   renameSync(object, stable);
   return executable;

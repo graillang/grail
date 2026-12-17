@@ -1074,7 +1074,7 @@ code, so neither is supported in a Grail process.
 functions, passes a Grail callback that itself calls `strlen`, and closes the library
 (42, 42, 42, 0) with the runtime initialized. On AArch64 and RISC-V 64 it and `threads` run under
 qemu when a glibc sysroot is supplied: `GRAIL_SYSROOT_AARCH64` / `GRAIL_SYSROOT_RISCV64` point at a tree
-with the target's `ld-linux-*.so.1`, `libc.so` and `libdl` (a Fedora-style `lib64` tree or a
+with the target's `ld-linux-*.so.1`, `libc.so.6` and `libdl.so.2` (a Fedora-style `lib64` tree or a
 Debian multiarch tree, e.g. the extracted `libc6` and `libc6-dev` packages); the cross link
 then uses `--sysroot` and the target loader, and qemu runs with `-L sysroot`. Without one the
 two fixtures are cross-compiled only. The loader functions are declared from `lib "dl"`: glibc before
