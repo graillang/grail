@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Correct the book’s typed binding syntax and distinguish a mutable by-value
+  parameter from mutable access to the caller’s value.
+
 - Reject a `no_panic` callback conversion when checking the function’s refined
   parameters can fail at entry. A direct call with proved arguments is still valid.
 

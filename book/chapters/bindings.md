@@ -12,16 +12,15 @@ and compound operators. `assert` aborts when its condition is zero; it accepts a
 
 ## Typed bindings
 
-Add a type before the initializer. The immutable form uses `=` and the mutable form does too; `:=`
-is accepted as well, so an older `limit: u8 = 200;` keeps working:
+Write `=` after an explicit type, with or without `mut`. Reserve `:=` for a declaration
+that leaves the type to inference:
 
 ```grl
 limit: u8 = 200;
 mut total: i32 = 0;
-legacy: u8 = 200;
 ```
 
-Either spelling fixes the type of the binding, and the initializer is checked against it, so
+The compiler checks the initializer against the declared type, so
 `small: u8 = 256;` and `x: u64 = true;` are errors rather than bindings whose type a later use has to
 discover.
 
@@ -59,8 +58,8 @@ itself would. Mutable access is always explicit, so a read-only borrow never qui
 writable. Use `&mut owner` uniformly for records, vectors, maps, scalars and byte buffers.
 
 Bindings are lexically scoped. A new declaration - `:=`, or a typed `name: T = value` - may shadow
-a name; `=` on an existing name means reassignment. Function parameters are fixed bindings too: to
-mutate a by-value owner, move it into a `mut` local, or accept an explicit mutable reference from the
-caller.
+a name; `=` on an existing name means reassignment. Parameters are fixed by default. Write `mut data: u8[]`
+to change an owned vector inside the function. Write `data: &mut u8[]` to borrow and change the
+caller's vector instead.
 
 **Try it:** change `mut answer := base` into `answer := base`. The compound assignment should fail.
