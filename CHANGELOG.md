@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Refreshed the x86-64, AArch64 and RV64 bootstrap seeds after the language and library migration. All three reproduce their own compiler assembly byte for byte.
+
 - Updated the pool and parallelism examples to use `Send`, `Share` and `panic` for explicit task failures.
 
 - **Breaking — remove IP, DNS, B-tree and directory walk forwarders:** Use `Ipv4::parse`, `Ipv6::parse`, `Ip::parse` and `.format()`, `dns::Resolver` constructors and methods, `response.addresses()`, `btree::BTreeMap<K, V>::new()` and `fs::WalkOptions::new().follow_links(...).max_depth(...)`.
