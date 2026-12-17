@@ -258,9 +258,22 @@ A refined parameter's check belongs to the caller. A `@no_panic` function that c
 index it has proved in bounds reaches `get`'s proved entry and passes; one that has not is refused,
 because the call goes through the check. Overflow is a failure too: integer arithmetic traps on
 overflow in every build profile, so both builds accept exactly the same `@no_panic` functions.
-`@no_panic` arithmetic either cannot overflow from the facts the prover has - `hi - lo` with
-`lo <= hi`, `i + 1` with `i < n` - or is written with the wrapping operations (`a.wrap_add(b)`,
-`a.wrap_sub(b)`, `a.wrap_mul(b)`), which never fail.
+When overflow is expected, decide what the caller should see. For example, the counter in
+`examples/locked_ticket.grl` reports exhaustion instead of wrapping to zero:
+
+```grl
+@no_alloc @no_panic fn reserve(last: &mut u64) -> Limit!u64 {
+    n := last.*;
+    if n == u64::MAX { return Limit::Full; }
+    next := n + 1;
+    last.* = next;
+    next
+}
+```
+
+The early return leaves `n < u64::MAX`. That proves `n + 1` safe, **not** `n + 2`.
+A write to `n` would also invalidate the proof. With a variable step, `n.checked_add(step)`
+returns `None` on overflow. Use `wrap_add` only for a counter that should roll over.
 
 An effect claim crosses a module boundary through the interface file: each claimed function has an
 `effects` row, so a caller is checked against the row and not against the body. The facts are

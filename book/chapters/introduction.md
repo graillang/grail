@@ -39,6 +39,20 @@ tables a debugger reads; `--fast` / `-O0` for the quickest unoptimised build, `-
 `grail fmt` applies the canonical layout used in this book, and `grail add NAME` adds a
 dependency (`--path` and `--git` for a directory or a repository) resolved into `grail.lock`.
 
+## A short route through failure and cleanup
+
+1. **Enums and errors:** use `T?` when absence is enough. Use `E!T` when the caller needs
+   a reason. Start with `?` to pass the failure back; use `match` where you can recover.
+2. **Cleanup and boundaries:** use `defer` for work every normal exit needs. Use `errdefer`
+   to undo a step only if a later step fails. Handle a fallible final close explicitly.
+3. **Refinements:** a returned error is not a panic. Guard checked arithmetic before making
+   a `@no_panic` promise, or use a checked method and handle its optional result.
+4. **Concurrency:** return the result from a lock callback. Keep file I/O outside the lock,
+   and keep ownership outside any task whose panic you intend to survive.
+
+Run `grail run examples/locked_ticket.grl` from the checkout to see these choices together.
+Change the initial counter from `0` to `u64::MAX - 1` to issue the last available ticket.
+
 ## Why Grail
 
 Grail is a systems language in Rust's family. It has ownership, borrowing and lifetimes, no garbage

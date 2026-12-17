@@ -130,9 +130,10 @@ reference to the guarded value, take another lock, join, park or sleep. The comp
 operations, and both callbacks of `Condition.wait(&m, ready, then)`. The condition checks `ready`
 under the lock, releases it while waiting, and runs `then` under the lock when ready.
 
-If `reserve` returns `StockError!Ticket`, write `ticket := stock.lock(|s| reserve(s))?;`.
-The lock is released before `?` propagates the error. The ticket still belongs to the caller on
-success. Use `try_lock` only if a busy lock is a separate outcome: `None` means the callback
+In `examples/locked_ticket.grl`, `reserve` returns `Limit!u64`. The line
+`ticket := last.lock(reserve)?;` releases the lock before `?` propagates an error or the
+caller writes to disk. If the write fails, the counter stays advanced: tickets stay unique,
+but there can be gaps. Use `try_lock` only if a busy lock is a separate outcome: `None` means the callback
 never ran, not that `reserve` failed.
 
 Use `lock_until(deadline, f)`, `read_until`, `write_until` or

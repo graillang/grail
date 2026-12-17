@@ -265,6 +265,23 @@ same last-first order as `defer`s and locals, before anything registered or boun
 
 {{example:defer}}
 
+### When close can fail
+
+If writing fails, close the file and return the write error. If writing succeeds, report a
+possible close error. The inner block makes those paths exclusive:
+
+```grl
+{
+    errdefer file.close().ignore();
+    file.write(data)?;
+}
+file.close()?;
+```
+
+`close` consumes the file even when it fails. Moving the last line inside the block would
+leave the earlier `errdefer` armed, asking it to close an already consumed file (E0006).
+See `fs::write_atomic` for the same pattern around a rename.
+
 ### Which stack owns cleanup?
 
 A worker returning an error runs its `errdefer`, `defer` and `Drop` code. So does a worker

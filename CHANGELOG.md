@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Add a short route through typed errors, cleanup, checked arithmetic and lock callbacks to
+  Grail by Example, with a runnable ticket writer and an exercise at the integer limit.
+
 - Point an unproved `u64` arithmetic operation in `@no_panic` at the operator and suggest
   guarding it or handling `None` from the corresponding checked method.
 
