@@ -28,14 +28,21 @@ Use `btree::BTreeMap<K, V>::new()` and `fs::WalkOptions::new()` directly. Call `
 on `Ipv4`, `Ipv6` or `Ip`, then `.format()` on the address. DNS configuration and lookups
 belong to `dns::Resolver`; use `.addresses()` on the response.
 
-| Existing free call | Preferred call | Evidence for keeping the free form for now |
-| --- | --- | --- |
-| `bytes::find_byte(s, from, b)` | `s.find_byte(from, b)` | `compiler/optimize.grl` still calls the free function in its scanners. |
-| `chan::bounded<T>(n)` | `chan::Channel<T>::bounded(n)` | `bench/chan.grl` and `tests/concurrency/chan_deadlines.grl` use it. |
+Keep `use bytes;`, but move the buffer to the left of the call:
 
-These are actual forwarders, not independent algorithms. Changing those call sites can be
-mechanical, but deleting the names would also break callers outside the library. Don't add a
-third spelling. Conversely, `sha256::digest(data)` is a useful one-shot operation, not another
+| Removed | Replacement | Boundary to preserve |
+| --- | --- | --- |
+| `bytes::find_byte(s, from, b)` | `s.find_byte(from, b)` | Start **at** `from`; a miss is `s.len()`. |
+| `bytes::load_u64(s, at)` | `s.load_u64(at)` | A little-endian word; all eight bytes must be present. |
+| `bytes::copy_back(&mut v, d, n)` | `v.copy_back(d, n)` | Copy from `d` bytes back; the copy may overlap. An invalid distance appends nothing and returns `false`. |
+
+These were exact forwarders. The compiler's 24 scanner calls now use the same method as the
+library. Two other free calls still have live users outside this repository:
+`bytes::data_addr(s)` in Abundance's motion tests, `chan::bounded<T>(n)` in Agent, Mothership
+and Abundance. Prefer `s.data_addr()` and `chan::Channel<T>::bounded(n)` for new calls. No
+extra borrow or allocation is needed.
+
+Conversely, `sha256::digest(data)` is a useful one-shot operation, not another
 constructor. `Xxh3.reset(seed)` needs to replace an existing state: assign the result of
 `Xxh3::new(seed)` once rather than repeating the field list and initial counters. Both paths
 construct fresh buffers; this is not a buffer-reuse optimization. The old state is dropped.
