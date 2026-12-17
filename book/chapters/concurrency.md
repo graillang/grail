@@ -130,6 +130,11 @@ reference to the guarded value, take another lock, join, park or sleep. The comp
 operations, and both callbacks of `Condition.wait(&m, ready, then)`. The condition checks `ready`
 under the lock, releases it while waiting, and runs `then` under the lock when ready.
 
+If `reserve` returns `StockError!Ticket`, write `ticket := stock.lock(|s| reserve(s))?;`.
+The lock is released before `?` propagates the error. The ticket still belongs to the caller on
+success. Use `try_lock` only if a busy lock is a separate outcome: `None` means the callback
+never ran, not that `reserve` failed.
+
 Use `lock_until(deadline, f)`, `read_until`, `write_until` or
 `wait_until(&m, deadline, ready, then)` for a cancellable wait with a deadline. A semaphore's
 `acquire(n, f)` or `acquire_until(n, deadline, f)` holds permits, not a lock: `f` can block.

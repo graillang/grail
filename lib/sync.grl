@@ -14,7 +14,8 @@ use time;
 // so: it is given the payload whatever its state and the mutex is clean again when `f` returns.
 //
 // Callbacks borrow the payload for the call only. `no_block` rules out waiting while holding
-// the lock, and `R: Owned` rules out returning the borrow.
+// the lock, `Owned` rules out returning the borrow, and `linear` lets the caller handle a
+// result after the lock has been released.
 
 // The address a block pointer holds.
 fn address(p: *mut u64) -> u64 {
@@ -43,7 +44,7 @@ fn payload<T>(m: &Mutex<T>, at: u64) -> &mut T {
 
 // Take both locks in address order regardless of argument order. Passing the same mutex twice
 // fails before acquiring either lock. As with `lock`, poison fails the caller.
-pub fn lock_pair<A, B, R: Owned>(
+pub fn lock_pair<A, B, R: Owned + linear>(
     first: &Mutex<A>,
     second: &Mutex<B>,
     f: FnOnce<no_block>(&mut A, &mut B) -> R
@@ -73,7 +74,7 @@ pub fn lock_pair<A, B, R: Owned>(
 // lock for the library's own lock-ordered structures (lib/chan.grl's selectors): the callback
 // may take further locks, so it is not held to lock's rule that a lock callback cannot block
 // (G4). The caller vouches that every path takes those locks in one documented order.
-pub unsafe fn lock_ordered<T, R: Owned>(m: &Mutex<T>, f: FnMut(&mut T) -> R) -> R {
+pub unsafe fn lock_ordered<T, R: Owned + linear>(m: &Mutex<T>, f: FnMut(&mut T) -> R) -> R {
     mut call := f;
     at := block<T>(m);
     unsafe {
@@ -104,7 +105,7 @@ fn stopped(code: u64) -> time::WaitError {
 }
 
 impl<T> Mutex<T> {
-    pub fn lock<R: Owned>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
+    pub fn lock<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
         at := block<T>(self);
         unsafe {
             host::mutex_lock(at);
@@ -116,7 +117,7 @@ impl<T> Mutex<T> {
         r
     }
 
-    pub fn try_lock<R: Owned>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R? {
+    pub fn try_lock<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R? {
         at := block<T>(self);
         unsafe {
             if host::mutex_try_lock(at) == 0 {
@@ -130,7 +131,7 @@ impl<T> Mutex<T> {
         Some(r)
     }
 
-    pub fn recover<R: Owned>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
+    pub fn recover<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
         at := block<T>(self);
         unsafe {
             host::mutex_lock_recover(at);
@@ -142,7 +143,7 @@ impl<T> Mutex<T> {
         r
     }
 
-    pub fn lock_until<R: Owned>(
+    pub fn lock_until<R: Owned + linear>(
         &self,
         deadline: time::Instant,
         f: FnOnce<no_block>(&mut T) -> R
@@ -202,7 +203,7 @@ impl<T> RwLock<T> {
             from_exposed<T>(address(self.cell) + 32).slot_mut()
         }
     }
-    pub fn read<R: Owned>(&self, f: Fn<no_block>(&T) -> R) -> R {
+    pub fn read<R: Owned + linear>(&self, f: Fn<no_block>(&T) -> R) -> R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 1, 0, 0) };
         r := f(self.shared());
@@ -211,7 +212,7 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn write<R: Owned>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
+    pub fn write<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 2, 0, 0) };
         r := f(self.exclusive());
@@ -220,7 +221,7 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn try_read<R: Owned>(&self, f: Fn<no_block>(&T) -> R) -> R? {
+    pub fn try_read<R: Owned + linear>(&self, f: Fn<no_block>(&T) -> R) -> R? {
         at := address(self.cell);
         mut node := 0;
         unsafe {
@@ -235,7 +236,7 @@ impl<T> RwLock<T> {
         }
         Some(r)
     }
-    pub fn try_write<R: Owned>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R? {
+    pub fn try_write<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R? {
         at := address(self.cell);
         mut node := 0;
         unsafe {
@@ -250,7 +251,7 @@ impl<T> RwLock<T> {
         }
         Some(r)
     }
-    pub fn read_until<R: Owned>(
+    pub fn read_until<R: Owned + linear>(
         &self,
         deadline: time::Instant,
         f: Fn<no_block>(&T) -> R
@@ -264,7 +265,7 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn write_until<R: Owned>(
+    pub fn write_until<R: Owned + linear>(
         &self,
         deadline: time::Instant,
         f: FnOnce<no_block>(&mut T) -> R
@@ -278,7 +279,7 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn recover<R: Owned>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
+    pub fn recover<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 2, 0, 4) };
         r := f(self.exclusive());
@@ -316,7 +317,7 @@ impl Condition {
         }
     }
 
-    pub fn wait<T, R: Owned>(
+    pub fn wait<T, R: Owned + linear>(
         &self,
         m: &Mutex<T>,
         ready: Fn<no_block>(&T) -> bool,
@@ -354,7 +355,7 @@ impl Condition {
         }
         r
     }
-    pub fn wait_until<T, R: Owned>(
+    pub fn wait_until<T, R: Owned + linear>(
         &self,
         m: &Mutex<T>,
         deadline: time::Instant,
@@ -511,7 +512,7 @@ impl<a> Drop for Permit<a> {
     }
 }
 impl Semaphore {
-    pub fn acquire<R: Owned>(&self, permits: u64, f: FnMut() -> R) -> time::WaitError!R {
+    pub fn acquire<R: Owned + linear>(&self, permits: u64, f: FnMut() -> R) -> time::WaitError!R {
         at := address(self.cell);
         mut node := 0;
         unsafe {
@@ -527,7 +528,7 @@ impl Semaphore {
         }
         r
     }
-    pub fn acquire_until<R: Owned>(
+    pub fn acquire_until<R: Owned + linear>(
         &self,
         permits: u64,
         deadline: time::Instant,

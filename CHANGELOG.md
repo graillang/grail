@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Scoped callbacks in `sync`, `task::shield`, and thread context and scope helpers can now
+  return typed failures and linear values. The caller must handle them; lock callbacks still
+  cannot block or return guarded references.
+
 - Refreshed the x86-64, AArch64 and RV64 bootstrap seeds after the language and library migration. All three reproduce their own compiler assembly byte for byte.
 
 - Updated the pool and parallelism examples to use `Send`, `Share` and `panic` for explicit task failures.
