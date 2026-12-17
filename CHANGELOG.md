@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Breaking — remove IP, DNS, B-tree and directory walk forwarders:** Use `Ipv4::parse`, `Ipv6::parse`, `Ip::parse` and `.format()`, `dns::Resolver` constructors and methods, `response.addresses()`, `btree::BTreeMap<K, V>::new()` and `fs::WalkOptions::new().follow_links(...).max_depth(...)`.
+
 - Fixed `grail doc` names for declarations with multiple lines of attributes such as `@derive(Error)` and `@copy`.
 
 - Migrated JSON and reload error construction to avoid shadowing `error(...)`; clarified fallible entry points, context and trace reporting in the reference.

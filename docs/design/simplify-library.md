@@ -24,12 +24,14 @@ only a forwarding call disappears. The one-shot functions stay.
 
 ## Constructors and receiver methods
 
+Use `btree::BTreeMap<K, V>::new()` and `fs::WalkOptions::new()` directly. Call `parse`
+on `Ipv4`, `Ipv6` or `Ip`, then `.format()` on the address. DNS configuration and lookups
+belong to `dns::Resolver`; use `.addresses()` on the response.
+
 | Existing free call | Preferred call | Evidence for keeping the free form for now |
 | --- | --- | --- |
 | `bytes::find_byte(s, from, b)` | `s.find_byte(from, b)` | `compiler/optimize.grl` still calls the free function in its scanners. |
 | `chan::bounded<T>(n)` | `chan::Channel<T>::bounded(n)` | `bench/chan.grl` and `tests/concurrency/chan_deadlines.grl` use it. |
-| `btree::new<K, V>()` | `btree::BTreeMap<K, V>::new()` | `compiler/tests/unboxed_layout_guards.grl` constructs a map this way. |
-| `fs::walk_options()` | `fs::WalkOptions::new()` | The tree-walk corpus exercises the free constructor. |
 
 These are actual forwarders, not independent algorithms. Changing those call sites can be
 mechanical, but deleting the names would also break callers outside the library. Don't add a

@@ -66,7 +66,7 @@ that supplies the message. Otherwise the message names the type and, for an enum
 
 `ip` is the address module. `ip::Ipv6::parse("::ffff:192.168.0.1")` answers an `Ipv6?` from the
 text `inet_pton` accepts - `::` compression, an embedded dotted quad, a `%N` zone - and
-`ip::format_ipv6` writes RFC 5952's canonical text: lowercase hex, no leading zeros, the longest run
+`Ipv6.format()` writes RFC 5952's canonical text: lowercase hex, no leading zeros, the longest run
 of two or more zero groups as `::`, and an IPv4-mapped address as `::ffff:a.b.c.d`. `Ipv4` is the
 other family, `Ip` is one address of either (`parse` picks the family by the presence of a `:`), and
 `Ipv6::scope`, `Scope::name`, `is_ipv4_mapped` and `ipv4_mapped` classify and unwrap it.
@@ -106,7 +106,7 @@ fn main() {
 `dns` resolves a name the way the system does: it reads the `nameserver` lines of
 `/etc/resolv.conf`, asks for the A records over UDP and then the AAAA ones, moves on to the next
 nameserver when one times out, and repeats a truncated answer over TCP. `dns::Resolver::configured()` is that
-resolver with a one-second timeout; `dns::with_servers` takes explicit ones, which is how a program
+resolver with a one-second timeout; `dns::Resolver::with_servers` takes explicit ones, which is how a program
 points at a local stub. `resolve_all` answers the addresses in the order a default `getaddrinfo`
 returns them - A first, then AAAA - and `resolve4`/`resolve6` answer one family; a name that does not
 exist is `dns::Error::NxDomain`, a silent server is `Error::Timeout`, and a mangled reply is
@@ -280,7 +280,7 @@ fn main() {
     println(text);
     println(md.size());
     println(md.modified.unix_seconds() > 0);
-    for entry in fs::walk("out", fs::walk_options()).expect("list out") {
+    for entry in fs::walk("out", fs::WalkOptions::new()).expect("list out") {
         println(entry.path());
     }
     fs::remove_dir_all("out").expect("remove out");
@@ -291,7 +291,7 @@ fn main() {
 and syncs the directory, so a reader sees the old file or the new one and never a half-written one -
 even after a crash. `walk` is depth first with each directory's entries in byte
 order; a symbolic link is an entry of its own and is not followed unless
-`fs::walk_options().follow_links(true)` says so, and a directory that repeats one already on the
+`fs::WalkOptions::new().follow_links(true)` says so, and a directory that repeats one already on the
 path is not entered, so a link back to its own directory cannot run away. `metadata` reports the type,
 the size, the permission bits, the owner and the times as `time::Timestamp` values; `symlink_metadata`
 reports the link itself instead of what it points at.
