@@ -256,7 +256,12 @@ error: `@no_alloc` function `grow` performs a heap allocation: it calls grow -> 
 
 A refined parameter's check belongs to the caller. A `@no_panic` function that calls `get` with an
 index it has proved in bounds reaches `get`'s proved entry and passes; one that has not is refused,
-because the call goes through the check. Overflow is a failure too: integer arithmetic traps on
+because the call goes through the check. The same rule applies to callbacks. A plain
+`fn<no_panic>(u64) -> u64` promises to handle **every** `u64`. A function requiring `n < 256`
+cannot fill that slot directly, even if its body cannot fail. Pass a wrapper that handles
+`n >= 256` and calls the refined function only in the proved branch.
+
+Overflow is a failure too: integer arithmetic traps on
 overflow in every build profile, so both builds accept exactly the same `@no_panic` functions.
 When overflow is expected, decide what the caller should see. For example, the counter in
 `examples/locked_ticket.grl` reports exhaustion instead of wrapping to zero:

@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Reject a `no_panic` callback conversion when checking the function’s refined
+  parameters can fail at entry. A direct call with proved arguments is still valid.
+
 - Fix a crash when `pool::with_class` returned a tuple or record. Plain threads and
   tasks now receive the complete result, including any owned fields.
 
