@@ -244,6 +244,8 @@ struct Func {
     // The source text of a generic template's declaration, captured at the declaration pass so the
     // interface can carry it (B1 stage 3). Empty for everything else: only a template is replayed.
     body: u8[],
+    // Type parameter names for diagnostics only, in bounds order. Not part of the interface.
+    tnames: u8[][],
     // `p: T where P`, one per parameter in order, and `-> T ensures P` for the result.
     ppreds: Pred[],
     rpred: Pred,
@@ -19445,14 +19447,37 @@ fn plain_storage(c: &mut C, alias: u64) -> bool {
     }
     return is_array(&mut c, ty) && !array_owned(&mut c, ty) && !contains_borrow(&mut c, ty, 0);
 }
-// A generic function's type parameter is droppable unless declared `T: linear`: its body may drop a
-// `T`, so a type that holds a result may instantiate only an `any` parameter.
-fn require_droppable(c: &mut C, arguments: &u64[], bounds: &u64[]) {
+// A generic body may drop a parameter unless it was checked with `linear`.
+fn require_droppable(c: &mut C, arguments: &u64[], index: u64) {
     for i in arguments.len() {
-        if (i < bounds.len()) && ((bounds[i] & 36) == 0) && must_handle(&mut c, arguments[i]) {
+        if (i < c.funcs[index].bounds.len()) && ((c.funcs[index].bounds[i] & 36) == 0) && must_handle(&mut c, arguments[i]) {
             mut help := copy_bytes("`");
             push_bytes(&mut help, source_type_name(&mut c, arguments[i]));
-            push_bytes(&mut help, "` holds a result or a linear value, and the function may drop it; declare the parameter `T: linear` if its body consumes every value it is given");
+            push_bytes(&mut help, "` must be consumed, but `");
+            f := &c.funcs[index];
+            push_bytes(&mut help, f.name);
+            push_bytes(&mut help, "` may drop ");
+            if i < f.tnames.len() {
+                push_bytes(&mut help, "`");
+                push_bytes(&mut help, f.tnames[i]);
+                push_bytes(&mut help, "`");
+            } else {
+                push_bytes(&mut help, "type parameter #");
+                decimal(&mut help, i + 1);
+            }
+            push_bytes(&mut help, "; handle the value before the call");
+            if (f.public == 0) && (f.owner == 0) && (f.contract == 0) && (i < f.tnames.len()) {
+                push_bytes(&mut help, ", or if the function always consumes or returns it, ");
+                if (f.bounds[i] == 0) && (i < f.constraints.len()) && (f.constraints[i].len() == 0) {
+                    push_bytes(&mut help, "declare `");
+                    push_bytes(&mut help, f.tnames[i]);
+                    push_bytes(&mut help, ": linear`");
+                } else {
+                    push_bytes(&mut help, "add `+ linear` to the bounds on `");
+                    push_bytes(&mut help, f.tnames[i]);
+                    push_bytes(&mut help, "`");
+                }
+            }
             diag_help(&mut c, help);
             fail(&mut c, "a value that must be consumed cannot instantiate a droppable type parameter");
         }
@@ -19853,6 +19878,7 @@ fn builtin_drop_interface(c: &mut C) {
                 links: u8[][],
                 symbol: u8[],
                 body: u8[],
+                tnames: u8[][],
                 ppreds: Pred[],
                 rpred: no_pred(),
                 pnames: u8[][],
@@ -19916,6 +19942,7 @@ fn builtin_ordinal_interface(c: &mut C) {
                 links: u8[][],
                 symbol: u8[],
                 body: u8[],
+                tnames: u8[][],
                 ppreds: Pred[],
                 rpred: no_pred(),
                 pnames: u8[][],
@@ -28418,6 +28445,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
                 links: inputs,
                 symbol: symbol,
                 body: u8[],
+                tnames: u8[][],
                 ppreds: Pred[],
                 rpred: no_pred(),
                 pnames: copy_names(&pnames),
@@ -32575,6 +32603,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                     links: u8[][],
                     symbol: export_symbol,
                     body: u8[],
+                    tnames: copy_names(&c.tnames),
                     ppreds: copy_preds(&ppreds),
                     rpred: Pred { file: rpred.file, lo: rpred.lo, hi: rpred.hi },
                     pnames: copy_names(&pnames),
@@ -33674,7 +33703,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
             requirements = copy_constraints(&c.type_interfaces);
             method_types = c.tnames.len();
         }
-        c.tnames = u8[][];
+        method_names := c.tnames.replace(u8[][]);
         c.type_bounds = u64[];
         c.type_interfaces = u64[][];
         regions := c.rnames.len();
@@ -33706,6 +33735,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     links: u8[][],
                     symbol: u8[],
                     body: default_text,
+                    tnames: method_names,
                     ppreds: Pred[],
                     rpred: no_pred(),
                     pnames: u8[][],
@@ -53885,7 +53915,7 @@ fn emit_resolved_call(
         }
     }
     after := c.pos.replace(call_at);
-    require_droppable(&mut c, &map, &function_bounds(&c, f - 1));
+    require_droppable(&mut c, &map, f - 1);
     instance_call(&mut c, f - 1, &map);
     require_constraints(&mut c, &map, &function_bounds(&c, f - 1));
     require_interfaces(&mut c, &map, &iface_method_constraints(&mut c, f - 1, &map));
@@ -54196,7 +54226,7 @@ fn specialized_function_value(c: &mut C, index: u64, map: u64[]) -> Val {
             fail(&mut c, "generic function values need explicit type arguments");
         }
     }
-    require_droppable(&mut c, &map, &function_bounds(&c, index));
+    require_droppable(&mut c, &map, index);
     instance_call(&mut c, index, &map);
     require_constraints(&mut c, &map, &function_bounds(&c, index));
     require_interfaces(&mut c, &map, &function_constraints(&c, index));
@@ -84142,6 +84172,7 @@ fn host_fn(c: &mut C, name: &[u8], ret: u64) {
                 links: u8[][],
                 symbol: u8[],
                 body: u8[],
+                tnames: u8[][],
                 ppreds: Pred[],
                 rpred: no_pred(),
                 pnames: u8[][],
@@ -89168,6 +89199,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         links: links,
         symbol: symbol,
         body: u8[],
+        tnames: u8[][],
         ppreds: Pred[],
         rpred: no_pred(),
         pnames: u8[][],
