@@ -88,7 +88,7 @@ and destroys abandoned results. Captures must be Send. A shared borrow from outs
 body lives through that wait; a body-local borrow does not. Results are owned Send values;
 the body result and mutex payloads cannot contain handles, and `Scope` is neither Send nor Share.
 
-A task that fails - a failed check inside it, or an explicit `task_fail(text)` - is contained at its
+A task that fails - a failed check inside it, or an explicit `panic(text)` - is contained at its
 own top frame and delivered to the join as a value: `handle.try_join()` returns `TaskFailure!R`
 instead of ending the process, while `handle.join()` keeps "must have succeeded" and reports the
 failure at the join. The value cannot be dropped unhandled. Nothing is unwound and nothing is

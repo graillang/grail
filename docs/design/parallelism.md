@@ -74,7 +74,7 @@ nothing knows about is denied.
 | `Scope` (14) | no | no |
 | `byval(R)` (28) | R | R |
 | closure (20) | every capture | every capture |
-| handle (23) | declared `transferable` | declared `shareable` |
+| handle (23) | declared `Send` | declared `Share` |
 | CStr (24), CPtr/CMutPtr (26), cfn (25) | no | no |
 | capability proof (9) | its transferable bit | its shareable bit |
 
@@ -118,7 +118,7 @@ callback that writes a capture would have its workers race on the environment.
 
 ```
 cannot share closure capture `a`: a.file is thread-affine (a foreign handle with no audited classification)
-cannot share closure capture `f`: f is thread-affine (declared transferable, not shareable)
+cannot share closure capture `f`: f is not Share (declared Send, not Share)
 cannot share parallel_map context: file is thread-affine (a foreign handle with no audited classification)
 cannot share parallel_map context: an exclusive borrow cannot be shared
 cannot transfer spawned result: thread-affine (a foreign handle with no audited classification)
@@ -126,9 +126,9 @@ cannot transfer spawned result: thread-affine (a foreign handle with no audited 
 
 ### The audit
 
-A handle states its contract where it is declared - `handle File: transferable;`,
-`handle PhysicalDevice: transferable, shareable;`, `handle Window;` - and nothing declared is
-neither. `shareable` alone is an error, because a value usable on another thread may also be moved
+A handle states its contract where it is declared - `handle File: Send;`,
+`handle PhysicalDevice: Send, Share;`, `handle Window;` - and nothing declared is
+neither. `Share` alone is an error, because a value usable on another thread may also be moved
 to it. Default-deny is the point: adding a foreign type to the compiler can never widen what a
 worker may reach.
 

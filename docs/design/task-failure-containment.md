@@ -15,7 +15,7 @@ goes wrong:
   other result. This path already works, because a task result is an ordinary value.
 - **A runtime check inside it fails.** An out-of-bounds index, a checked-overflow trap, a division
   by zero, `!` on a failed `Option`/`Result`, a failed refinement or `assert`, or an explicit
-  `task_fail(msg)`. Every one of those sites calls `rt_fail`, which reports **once per process** and
+  `panic(msg)`. Every one of those sites calls `rt_fail`, which reports **once per process** and
   ends the process (status 134; SIGABRT from the main thread). One failing task therefore kills
   every other task in the program, plus the work they had already finished. That is the containment
   hole this note closes.
@@ -55,7 +55,7 @@ optimization: a check can fail inside a runtime function, and a path that reache
 turn a contained failure into a deadlock if the failing thread already held the allocator lock. The
 kind, the operands and the site entry are numbers, the site walk uses the task record's own scratch
 words, and the human-readable text is built later, by the joiner that asked for it. The one exception
-is an explicit `task_fail(text)`: it copies the caller's bytes into an owned text *before* leaving
+is an explicit `panic(text)`: it copies the caller's bytes into an owned text *before* leaving
 the stack, in ordinary compiled code where no runtime lock is held.
 
 ## The join result
@@ -87,8 +87,8 @@ match try_join(t) {           // or inspect both arms
 
 | field | type | meaning |
 | --- | --- | --- |
-| `kind` | `u64` | which failure: 1 index, 2 arithmetic overflow, 3 negative-to-unsigned, 4 no matching variant, 5 division by zero, 6 missing map key, 7 range, 8 pop from empty, 9 byte range, 10 C array length, 11 index, 12 assertion, 13 explicit `task_fail`, 25 `expect` with a literal reason - the numbers `rt_fail` already uses |
-| `message` | `string` | the human text without its `error: ` prefix and without the location, e.g. `index 7 out of bounds for length 3`, or the text an explicit `task_fail` gave |
+| `kind` | `u64` | which failure: 1 index, 2 arithmetic overflow, 3 negative-to-unsigned, 4 no matching variant, 5 division by zero, 6 missing map key, 7 range, 8 pop from empty, 9 byte range, 10 C array length, 11 index, 12 assertion, 13 explicit `panic`, 25 `expect` with a literal reason - the numbers `rt_fail` already uses |
+| `message` | `string` | the human text without its `error: ` prefix and without the location, e.g. `index 7 out of bounds for length 3`, or the text an explicit `panic` gave |
 | `site` | `string` | ` --> file:line:col` of the statement that failed, the line the report would print first; empty when the program carries no site table, which is every build but the native one (`native.grl site_table_on`: no table with `--debug`, `--split`, `--no-error-sites`, `--backend=llvm`, or on macOS) |
 
 The site is the innermost program location only, not the whole ` = called from` chain: walking the
