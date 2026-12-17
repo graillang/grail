@@ -5409,6 +5409,33 @@ fn mir_ret_ty(c: &mut C, ret: u64) -> u64 {
     return mir_abi_ty(&mut c, ret);
 }
 
+// The address of a symbol (a closure body, a drop helper, a runtime entry point) in a fresh slot:
+// raw `leaq` for the asm stream, and a MIR `OP_FUNC_ADDR` value for the lowered function.
+fn mir_func_addr(c: &mut C, sym: &[u8]) -> u64 {
+    c.mir_cov += 1;
+    o(&mut c, "leaq ");
+    push_bytes(&mut c.out, sym);
+    o(&mut c, "(%rip),%rax\n");
+    s := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_func_addr(&mut c.mb, s, sym, 0);
+    }
+    return s;
+}
+// Copy a word-typed slot through %rax into a fresh slot, mirrored into MIR with the type `ty`'s
+// MIR type (function values and raw closure words map to a 64-bit word).
+fn mir_word_copy(c: &mut C, src: u64, ty: u64) -> u64 {
+    c.mir_cov += 1;
+    get(&mut c, src, "%rax");
+    s := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mt := mir_ty(&mut c, ty);
+        mir_bridge::emit_copy_slot(&mut c.mb, s, src, mt, 0);
+    }
+    return s;
+}
 fn mir_begin_current_func(c: &mut C, count: u64, ret: u64) -> bool {
     if !c.mb.active || (c.quiet != 0) || (c.validating != 0) || (c.raw != 0) || (c.facts_fn.len() == 0) {
         return false;
@@ -11431,8 +11458,7 @@ fn move_value(c: &mut C, v: Val) -> Val {
                 observe(&mut c, v.t);
                 mut cslot := 0;
                 if sk == 7 {
-                    get(&mut c, v.t, "%rax");
-                    cslot = save(&mut c);
+                    cslot = mir_word_copy(&mut c, v.t, v.ty);
                 } else {
                     cslot = view_of(&mut c, v.t);
                 }
@@ -47225,13 +47251,25 @@ fn payload_ref_word(c: &mut C, xt: u64, ety: u64, pty: u64) -> u64 {
     eb := base_type(&mut c, ety);
     if inline_enum(&mut c, eb) {
         poff := enum_payload_off(&mut c, eb);
+        c.mir_cov += 1;
         get(&mut c, xt, "%rax");
         if poff != 0 {
             o(&mut c, "leaq ");
             on(&mut c, poff);
             o(&mut c, "(%rax),%rax\n");
         }
-        return save(&mut c);
+        s := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u8 := c.mb.mod_mir.types.t_u8;
+            t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+            if poff == 0 {
+                mir_bridge::emit_copy_slot(&mut c.mb, s, xt, t_p8, 0);
+            } else {
+                mir_bridge::emit_byte_offset_load(&mut c.mb, s, xt, poff, t_u8, true, 0);
+            }
+        }
+        return s;
     }
     return rec_load(&mut c, xt, 1, 1);
 }
@@ -54698,18 +54736,14 @@ fn specialized_function_value(c: &mut C, index: u64, map: u64[]) -> Val {
         actual := resolve_interface_method_args(&mut c, contract, self, iargs, name);
         module := c.funcs[actual].module.copy();
         symbol := interface_symbol(&mut c, contract, self, actual, &own);
-        o(&mut c, "leaq ");
-        mangle(&mut c, module, symbol);
-        o(&mut c, "(%rip),%rax\n");
-        return val(save(&mut c), ty);
+        label := mangle_name(&mut c, module, symbol);
+        slot := mir_func_addr(&mut c, label);
+        return val(slot, ty);
     }
     spec := specialize(&mut c, index, &map);
     symbol := special_name(&mut c, spec);
     label := mangle_name(&mut c, m, symbol);
-    o(&mut c, "leaq ");
-    push_bytes(&mut c.out, label);
-    o(&mut c, "(%rip),%rax\n");
-    slot := save(&mut c);
+    slot := mir_func_addr(&mut c, label);
     c.fnval_sym = label;
     c.fnval_slot = slot;
     return val(slot, ty);
@@ -54763,13 +54797,7 @@ fn function_value(c: &mut C, index: u64) -> Val {
     } else {
         label_sym = mangle_name(&mut c, m, name);
     }
-    o(&mut c, "leaq ");
-    if foreign == 2 {
-        o(&mut c, symbol);
-    } else {
-        mangle(&mut c, m, name);
-    }
-    o(&mut c, "(%rip),%rax\n");
+    slot := mir_func_addr(&mut c, label_sym);
     mut proven := ty;
     hint := c.fnval_hint;
     if (hint != NO_TYPE) && is_type_id(hint) && ((ty_kind(&mut c, hint) == 20) || (ty_kind(&mut c, hint) == 12) || (ty_kind(&mut c, hint) == 25)) {
@@ -54784,7 +54812,6 @@ fn function_value(c: &mut C, index: u64) -> Val {
             proven = with_mode(&mut c, ty, wider);
         }
     }
-    slot := save(&mut c);
     if foreign == 0 {
         c.fnval_sym = label_sym;
         c.fnval_slot = slot;
@@ -54816,21 +54843,18 @@ fn function_as_closure(c: &mut C, v: Val, expected: u64) -> Val {
     sz := imm(&mut c, 3);
     obj := invoke(&mut c, "rt_rec", one(sz));
     arity := nparams + (framed(&mut c, result) && (2 < record_words(&mut c, base_type(&mut c, result)))).u64();
+    mut thunk_sym := copy_bytes("grail_fn_thunk");
     if arity <= 5 {
-        o(&mut c, "leaq grail_fn_thunk(%rip),%rax\n");
         c.fn_thunk_used = c.fn_thunk_used | 1;
     } else {
-        o(&mut c, "leaq grail_fn_thunk_");
-        on(&mut c, arity);
-        o(&mut c, "(%rip),%rax\n");
+        thunk_sym.push(95);
+        decimal(&mut thunk_sym, arity);
         c.fn_thunk_used = c.fn_thunk_used | (1 << arity);
     }
-    code := save(&mut c);
+    code := mir_func_addr(&mut c, thunk_sym);
     rec_store(&mut c, obj, 0, code);
-    o(&mut c, "leaq ");
-    drop_name(&mut c, record);
-    o(&mut c, "(%rip),%rax\n");
-    dropper := save(&mut c);
+    drop_sym := dropper_symbol(&mut c, record);
+    dropper := mir_func_addr(&mut c, drop_sym);
     rec_store(&mut c, obj, 1, dropper);
     rec_store(&mut c, obj, 2, v.t);
     fn_use(&mut c, FN_THUNK);
@@ -54929,10 +54953,8 @@ fn closure_as_function(c: &mut C, v: Val, expected: u64) -> Val {
         moved := move_value(&mut c, v);
         discard_value(&mut c, moved);
     }
-    o(&mut c, "leaq ");
-    mangle(&mut c, ".closure", thin);
-    o(&mut c, "(%rip),%rax\n");
-    return val(save(&mut c), expected);
+    thin_sym := mangle_name(&mut c, ".closure", thin);
+    return val(mir_func_addr(&mut c, thin_sym), expected);
 }
 // A closure converted to a function pointer (closure_as_function) is called without the hidden
 // environment argument: the entry shifts the arguments up one register, as grail_fn_thunk shifts
@@ -55354,7 +55376,7 @@ fn emit_fn_thunk(c: &mut C) {
     // like the other shared adapters (zip, result, vtables): the linker keeps one.
     if (c.fn_thunk_used & 1) != 0 {
         thunk := sym_name(&c, "grail_fn_thunk");
-        if own_object(&c) {
+        if own_object(&c) || (c.backend == 2) {
             o(&mut c, ".globl ");
             o(&mut c, thunk);
             o(&mut c, "\n");
@@ -55376,7 +55398,7 @@ fn emit_fn_thunk(c: &mut C) {
         mut raw_name := copy_bytes("grail_fn_thunk_");
         decimal(&mut raw_name, arity);
         tname := sym_name(&c, raw_name);
-        if own_object(&c) {
+        if own_object(&c) || (c.backend == 2) {
             o(&mut c, ".globl ");
             o(&mut c, tname);
             o(&mut c, "\n");
@@ -55581,10 +55603,12 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     } else {
         observe(&mut c, pointer);
     }
+    c.mir_cov += 1;
     get(&mut c, pointer, "%rax");
     // Closures: code is word 0 of the object; the hidden first argument points at the slot holding it.
     mut envp := 0;
     mut shift := 0;
+    mut envp_kind := 0;
     if kind == 20 {
         o(&mut c, "movq (%rax),%rax\n");
         shift = 1;
@@ -55594,18 +55618,40 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
             // can copy into its own callers). `xorq`, the spelling the optimiser reads as a write
             // of the register that reads nothing, so the loads that computed the closure die.
             o(&mut c, "xorq %rax,%rax\n");
+            envp_kind = 1;
         } else if (ty_kind(&mut c, inty) == 7) && !direct(&mut c, ty) {
             get(&mut c, input, "%rax");
+            envp_kind = 2;
         } else {
             o(&mut c, "leaq ");
             stack_slot(&mut c, pointer);
             o(&mut c, ",%rax\n");
+            envp_kind = 3;
         }
         envp = save(&mut c);
         get(&mut c, pointer, "%rax");
         o(&mut c, "movq (%rax),%rax\n");
     }
     target := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+        if kind == 20 {
+            // Code is word 0 of the closure object.
+            mir_bridge::emit_byte_offset_load(&mut c.mb, target, pointer, 0, t_u64, false, 0);
+            if envp_kind == 1 {
+                mir_bridge::emit_const_int(&mut c.mb, envp, t_u64, 0, 0);
+            } else if envp_kind == 2 {
+                mir_bridge::emit_copy_slot(&mut c.mb, envp, input, t_p8, 0);
+            } else {
+                mir_bridge::emit_addr_of_slot(&mut c.mb, envp, pointer, t_p8, true, 0);
+            }
+        } else {
+            // A function value (or C pointer): the word is the target itself.
+            mir_bridge::emit_copy_slot(&mut c.mb, target, pointer, t_u64, 0);
+        }
+    }
     resulttype := ty_arg(&mut c, ty);
     signature := type_args(&mut c, ty);
     first := c.params.len();
@@ -55772,6 +55818,11 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     if dest != 0 {
         args.push(dest);
     }
+    // The result shapes the MIR ABI cannot carry (a `&dyn` pair, a 2-word SIMD vector, an empty
+    // record) keep the function on the native path, exactly like a direct call.
+    mir_close_ok := (borrowed_object(&mut c, resulttype) == 0)
+        && !(framed(&mut c, resulttype) && (is_simd(&mut c, resulttype) || (record_words(&mut c, base_type(&mut c, resulttype)) == 0)));
+    if mir_close_ok { c.mir_cov += 1; }
     area := load_call_args(&mut c, &args, shift);
     if shift != 0 {
         get(&mut c, envp, "%rdi");
@@ -55780,8 +55831,10 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     // closure, or a generic `F` bound to one) is called directly, so the optimiser can inline it:
     // the code word would only ever hold this body (docs/design/dyn-and-callable-bounds.md, 2b).
     body := closure_body_symbol(&mut c, ty);
+    mut call_direct := false;
     if (kind == 20) && (body.len() != 0) && (c.raw == 0) {
         call_out(&mut c, body);
+        call_direct = true;
     } else {
         get(&mut c, target, "%rax");
         call_slot_out(&mut c, "call *%rax\n", "a function value");
@@ -55793,6 +55846,51 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     }
     release_call_args(&mut c, area);
     slot := save_result(&mut c, resulttype);
+    if mir_close_ok { c.mir_cov -= 1; }
+    if (c.quiet == 0) && mir_close_ok && mir_bridge::in_func(&c.mb) {
+        mut sent := u64[];
+        mut m_atys := u64[];
+        if shift != 0 {
+            sent.push(envp);
+            m_atys.push(c.mb.mod_mir.types.t_ptr_u8);
+        }
+        for i in args.len() {
+            sent.push(args[i]);
+        }
+        for i in types.len() {
+            m_atys.push(mir_abi_ty(&mut c, types[i]));
+        }
+        if dest != 0 {
+            m_atys.push(c.mb.mod_mir.types.t_ptr_u8);
+        }
+        mir_close_framed := framed(&mut c, resulttype);
+        m_ret := mir_ret_ty(&mut c, resulttype);
+        if call_direct {
+            if mir_close_framed && (dest == 0) {
+                m_words := record_words(&mut c, base_type(&mut c, resulttype));
+                m_align := type_align(&mut c, resulttype);
+                mir_bridge::emit_call_to_frame(&mut c.mb, slot, m_words, m_align, m_ret, body, &sent, &m_atys, 0, 0);
+            } else {
+                m_slot_ty := if dest != 0 { c.mb.mod_mir.types.t_ptr_u8 } else { mir_ty(&mut c, resulttype) };
+                if m_slot_ty != c.mb.mod_mir.types.t_void {
+                    _ := mir_bridge::ensure_slot(&mut c.mb, slot, m_slot_ty, 0);
+                }
+                mir_bridge::emit_call(&mut c.mb, slot, m_ret, body, &sent, &m_atys, 0, 0);
+            }
+        } else {
+            if mir_close_framed && (dest == 0) {
+                m_words := record_words(&mut c, base_type(&mut c, resulttype));
+                m_align := type_align(&mut c, resulttype);
+                mir_bridge::emit_call_indirect_to_frame(&mut c.mb, slot, m_words, m_align, m_ret, target, &sent, &m_atys, 0, 0);
+            } else {
+                m_slot_ty := if dest != 0 { c.mb.mod_mir.types.t_ptr_u8 } else { mir_ty(&mut c, resulttype) };
+                if m_slot_ty != c.mb.mod_mir.types.t_void {
+                    _ := mir_bridge::ensure_slot(&mut c.mb, slot, m_slot_ty, 0);
+                }
+                mir_bridge::emit_call_indirect(&mut c.mb, slot, m_ret, target, &sent, &m_atys, 0, 0);
+            }
+        }
+    }
     own(&mut c, slot, resulttype);
     shape_pair_result(&mut c, slot, resulttype);
     call_writebacks(&mut c, first, &sources, &types);
@@ -59063,8 +59161,7 @@ fn deref_value(c: &mut C, a: Val) -> Val {
             }
             mut slot := 0;
             if k == 7 {
-                get(&mut c, n, "%rax");
-                slot = save(&mut c);
+                slot = mir_word_copy(&mut c, n, ty);
                 own(&mut c, slot, ty);
             } else {
                 slot = view_of(&mut c, n);
@@ -63016,6 +63113,8 @@ fn isolated_body_type(c: &mut C, start: u64, names: &u8[][], params: &u64[]) -> 
             }
         }
     }
+    // Nothing the probe emits may enter the enclosing function's MIR.
+    mir_bridge::suspend(&mut c.mb);
     out_mark := c.out.len();
     facts_mark := llvm::facts_len(&c.facts);
     saved_facts_fn := c.facts_fn.replace(u8[]);
@@ -63096,6 +63195,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &u8[][], params: &u64[]) -> 
     result := v.ty;
     c.pos = enter;
     c.out.truncate(out_mark);
+    mir_bridge::resume(&mut c.mb);
     llvm::facts_truncate(&mut c.facts, facts_mark);
     c.facts_fn = saved_facts_fn;
     fx_edges_truncate(&mut c, fx_edge_trial);
@@ -64292,10 +64392,8 @@ fn closure_literal(c: &mut C) -> Val {
     // The environment's place exists before the captures are stored, so a borrowed capture can
     // record its loan against the field it lands in.
     own(&mut c, obj, fnty);
-    o(&mut c, "leaq ");
-    mangle(&mut c, ".closure", symbol);
-    o(&mut c, "(%rip),%rax\n");
-    code := save(&mut c);
+    code_sym := mangle_name(&mut c, ".closure", symbol);
+    code := mir_func_addr(&mut c, code_sym);
     rec_store(&mut c, obj, 0, code);
     // Register the closure before `drop_name(envty)` so `type_key(envty)` sees it identically
     // during fresh compilation and during fn-cache replay.
@@ -64343,16 +64441,14 @@ fn closure_literal(c: &mut C) -> Val {
                 }
             );
     }
-    o(&mut c, "leaq ");
+    mut dropper_sym := u8[];
     if frame_env {
         // The environment is frame words: its drop drops the captures in place and frees nothing.
-        inplace := drop_in_place_ref(&mut c, envty);
-        push_bytes(&mut c.out, inplace);
+        dropper_sym = drop_in_place_ref(&mut c, envty);
     } else {
-        drop_name(&mut c, envty);
+        dropper_sym = dropper_symbol(&mut c, envty);
     }
-    o(&mut c, "(%rip),%rax\n");
-    dropper := save(&mut c);
+    dropper := mir_func_addr(&mut c, dropper_sym);
     rec_store(&mut c, obj, 1, dropper);
     for j in slots.len() {
         slot := slots[j];
@@ -64372,8 +64468,7 @@ fn closure_literal(c: &mut C) -> Val {
                 // drop frees (holder_drop).
                 pointer = frame_box(&mut c, slot, ty);
             } else {
-                get(&mut c, slot, "%rax");
-                pointer = save(&mut c);
+                pointer = mir_word_copy(&mut c, slot, ty);
             }
             rec_store(&mut c, obj, 2 + j, pointer);
             // A shared reference is copied, as Rust's `&T` is: the field holds the same shared
@@ -64414,8 +64509,7 @@ fn closure_literal(c: &mut C) -> Val {
             // frame they came from; the environment's drop frees the box (holder_drop).
             rec_store(&mut c, obj, 2 + j, frame_box(&mut c, slot, ty));
         } else {
-            get(&mut c, slot, "%rax");
-            copy := save(&mut c);
+            copy := mir_word_copy(&mut c, slot, ty);
             rec_store(&mut c, obj, 2 + j, copy);
             // A C pointer captured by copy keeps its loans in the environment, so the closure is
             // what must not outlive the storage it points at.
