@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **Breaking — one result model:** `!T` now means `error!T` on all Grail signatures. Replace `error Name` with an ordinary struct or enum and derive or implement `errs::Error` to erase it. Replace `anyerror` arms with `error`. `?` lifts typed failures only on error; narrowing back to a closed set requires an explicit match. Concrete arms check full type identity and may borrow the payload.
+
+- **Breaking — simplify stdlib errors:** `errs` now exports only the `Error` interface. Removed `Report`, `Origin`, `Message` and their helpers. Standard library failures implement `Error` directly; `vecs::AllocError` is an ordinary empty struct instead of a `Capacity` variant.
+
+- **Derive `errs::Error` on structs and enums:** `@derive(Error)` needs no import. Its owned `message()` uses `show()` when available, otherwise the struct name or `Enum::Variant`.
+
+- **Error messages and fallible entry points:** `error(text)` owns a `string` or copies a `&str`; `error(typedErr)` preserves the typed payload. `.message()` returns an owned string and `.traced()` captures the stack when available. `main() -> !()` exits successfully on `()` or prints the error chain and optional trace to stderr and exits with status 1.
+
+- **Lazy `.context(msg)` on `T?` and `E!T`:** Returns `error!T` (`!T`) without evaluating the message on success. `None` becomes a message error; typed errors, error unions and existing `error` failures gain an outer context without losing the cause.
+
+- **Breaking — union and result patterns:** Bind a member with `name: Type =>` instead of `Type(name) =>`. Use `_: Type =>` to match without binding. Enum and optional patterns such as `Some(v)` are unchanged.
+
+- **Result conversion (`lib/results.grl`, `lib/core.grl`):** `r.map_err(|e| convert(e))` maps a single failure type while forwarding success unchanged. Chain it with `opt.ok_or(error)` and `?`; both methods preserve linear payloads and return must-handle results.
+
 - **Breaking — convert spec keywords to attributes and collapse `task_fail` into `panic` (`compiler/`, `lib/`, docs, tests):**
   - Replaced bare `action`, `invariant`, and `witness` declaration keywords with `@action`, `@invariant`, and `@witness` attributes on ordinary `fn` declarations (removing 3 contextual keywords; `grail sim` and `grail verify` are unchanged).
   - Removed the redundant non-diverging `task_fail(msg)` built-in; use `panic(msg)` everywhere (same task failure kind `13`, same containment at `try_join`, and properly diverges).

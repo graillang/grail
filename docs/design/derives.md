@@ -1,6 +1,6 @@
 # Derives
 
-Status: **implemented.** `@derive(Eq, Ord, Hash, Clone, Debug)` on a `struct` or an `enum`;
+Status: **implemented.** `@derive(Eq, Ord, Hash, Clone, Debug, Error)` on a `struct` or an `enum`;
 `@derive(Default)` on a `struct`.
 
 Three things had to be true at once: no macro system (the user cannot substitute tokens), the
@@ -16,6 +16,7 @@ makes the bodies field-wise.
 |---|---|
 | the attribute, the renderer, the checks | `compiler/native.grl`, "derives" section |
 | `Eq`, `Ord`, `Hash` | `lib/ops.grl`, `lib/order.grl`, `lib/hash.grl` (they already existed) |
+| `Error` | `lib/errs.grl` |
 | `Clone`, `Debug` | `lib/clone.grl`, `lib/debug.grl` (new) |
 
 `@derive(...)` is parsed as one more declaration attribute, next to `@strict`, `@no_alloc` and
@@ -46,7 +47,7 @@ enum has no `fields` loop; each derive renders one `match` arm per variant, in d
 `Eq` and `Ord` match only the corresponding payload and use a catch-all for unlike variants.
 `Ord` computes the right-hand declaration index once. Both expansions grow linearly.
 
-## The six implementations
+## The seven implementations
 
 - **Eq** (`ops::Eq::eq`): records compare field by field (`self.@f == other.@f`), enums compare
   payloads only when both sides are the same variant, otherwise `false`. A nominal payload, reached
@@ -70,6 +71,10 @@ enum has no `fields` loop; each derive renders one `match` arm per variant, in d
 - **Debug** (`debug::Debug::debug`, new): `Name { field: value, ... }` for a record,
   `Name(payload)` / `Name` for an enum, text quoted. Every derived `Debug` also writes an inherent
   `show` that forwards to it, so `println("{}", v)` and `format` use it with no new mechanism.
+- **Error** (`errs::Error::message`): the header preserves the type's original bounds. Once the
+  file's method signatures are known, the body calls `show(&self) -> string` if present (including
+  a co-derived `Debug`), otherwise returns owned text naming the struct or `Type::Variant`. The
+  fallback ignores payloads, so it needs no formatting or error bounds on them.
 - **Default** (`default::Default::default`): records only. Each field takes its declared `= expr`
   default, otherwise its type's default witness. An enum is refused: declaration order does not
   choose a default, so write `impl default::Default` and return the intended variant.

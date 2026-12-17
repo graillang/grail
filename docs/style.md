@@ -83,8 +83,9 @@ impl Buffer {
 members, unless a name is used often enough that the prefix is noise (`use order::Ord;`). One name
 has one meaning per file (E6109).
 
-**Live.** A `pub`, `pub(crate)` or interface function declares its errors: `-> ParseError!u64`,
-`-> (IoError | ParseError)!Config`. Inferred `-> !T` is for private functions only.
+**Live.** Return `ParseError!u64` or `(IoError | ParseError)!Config` when callers decide
+what to do for each failure. Use `!Config` when callers only need to report or propagate it.
+Both signatures are stable contracts, whether private or public.
 
 **Live.** An implementation of an interface for a type lives in the package of the
 interface or of the type, and there is one.
@@ -133,14 +134,15 @@ failed condition as a fact for the rest of the block, which removes checks after
 
 ## Errors and results
 
-- **Live.** Results are `E!T` or `(E1 | E2)!T`, optionals `T?`. Declare failures as `error` types
-  that own their data. Propagate with `?`, default with `??`, and `match` when each failure needs
-  its own handling.
+- **Live.** Failures are ordinary values. Propagate with `?`, default with `??`, and `match`
+  when each failure needs its own handling.
 - **Live.** `?` and `??` choose by the value's tag, so they work only on `T?` and results. A plain
   union or a custom enum is taken apart with `match`.
-- **Live.** There is no implicit conversion: map an error where it crosses a layer
-  (`errs::from_os(e, "while opening config")`, `opt.ok_or(MissingKey)?`). Applications that only
-  report errors carry one `errs::Report` and add `context` on the way up.
+- **Live.** Keep typed failures while callers can recover. Add `.context("reading config")?`
+  at the reporting boundary. Use `opt.ok_or(MissingKey)?` to keep absence typed.
+- **Live.** Derive `Error` for a printable failure. Provide `show(&self) -> string` or implement
+  `errs::Error` by hand when a type or variant name is not enough. Keep any context the caller
+  needs on the concrete error.
 - **Live.** Library code returns recoverable failures; it does not trap on input it was handed.
   Traps are for broken invariants.
 - **Live.** `errdefer` undoes partial work only on an error exit; `defer` runs on ordinary scope exits, including
@@ -148,7 +150,7 @@ failed condition as a fact for the rest of the block, which removes checks after
   the caller must explicitly resolve the resource.
 
 ```grl
-error ParseError {
+struct ParseError {
     line: u64,
     message: string
 }
@@ -454,8 +456,8 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   the chain and the body.
 - **Live.** A name in a pattern binds; it does not compare with a constant of that name. Match a
   constant's value with a literal or an `if` (`if code == DIR { .. }`).
-- **Live.** For typed union and error match arms, prefer `name: Type => ...` (for example
-  `e: io::Error => ...`, `n: u64 => ...`) as the canonical spelling over `Type(name) => ...`.
+- **Live.** Bind union and result members with `name: Type => ...` (for example
+  `e: io::Error => ...`, `n: u64 => ...`). Parentheses bind enum payloads, as in `Some(v)`.
 
 ```grl
 // Before

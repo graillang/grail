@@ -53,7 +53,7 @@ The language itself is described by the [book](../../book/chapters/introduction.
 - [The M:N scheduler: tasks and jobs on one set of workers](scheduler.md)
 - [Separate compilation and checked module interfaces (B1)](separate-compilation.md)
 - [SIMD types: the decision record](simd.md)
-- [A standard error interface, context chains and returned-error backtraces](standard-errors.md)
+- [The standard error interface and optional backtraces](standard-errors.md)
 - [Files, processes, time zones and validated text](stdlib-utilities.md)
 - [Tail expressions (implicit returns)](tail-expressions.md)
 - [Task failure containment: a failure is a value at the join](task-failure-containment.md)

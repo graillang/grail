@@ -280,7 +280,7 @@ report `false` and success, and waits never answer early.
 ```grl
 fn fetch(n: u64, c: u64) -> u64 {
     match time::sleep_ms(5000) {
-        time::WaitError(e) => { return 0; }, // cancelled: return what we have
+        e: time::WaitError => { return 0; }, // cancelled: return what we have
         () => { return n; }
     }
 }

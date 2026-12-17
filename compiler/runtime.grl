@@ -1246,6 +1246,50 @@ fn rt_backtrace() -> u64 {
 fn f_host_backtrace() -> u64 {
     return rt_backtrace();
 }
+// A message-only error has no typed payload. Keep a zero descriptor (no drop, no
+// type hash) in its spare inline space so every cell supports the same drop and match.
+fn rt_message_error(message: u64) -> u64 {
+    cell := rt_rec(6);
+    raw_store(cell + 8, cell + 32);
+    raw_store(cell + 16, message);
+    return cell;
+}
+// Take ownership of the prefix, reusing its buffer when there is room.
+fn rt_push_error_context(cell: u64, prefix: u64) -> u64 {
+    old := raw_load(cell + 16);
+    rt_append(prefix, b": ");
+    rt_append(prefix, old);
+    raw_store(cell + 16, prefix);
+    return rt_drop_seq(old);
+}
+// Keep the first capture through propagation and repeated calls to .traced().
+fn rt_trace_error(cell: u64) -> u64 {
+    if raw_load(cell + 24) == 0 {
+        trace := rt_backtrace();
+        if rt_len(trace) == 0 {
+            rt_drop_seq(trace);
+        } else {
+            raw_store(cell + 24, trace);
+        }
+    }
+    return cell;
+}
+// Reporting a returned error is a normal exit, not a panic. The caller still
+// drops the cell (including its typed payload) before leak checking and shutdown.
+fn rt_report_error(cell: u64) -> u64 {
+    rt_write_text(2, b"error: ");
+    rt_write_text(2, raw_load(cell + 16));
+    rt_write_text(2, b"\n");
+    trace := raw_load(cell + 24);
+    if trace != 0 {
+        rt_write_text(2, trace);
+    }
+    return 0;
+}
+fn rt_free_error_text(cell: u64) -> u64 {
+    rt_drop_seq(raw_load(cell + 16));
+    return rt_drop_seq(raw_load(cell + 24));
+}
 fn rt_error(n: u64) -> u64 {
     return 18446744073709547520 < n;
 }

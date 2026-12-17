@@ -83,7 +83,9 @@ apart, and they work only on `T?` and results (`F!S`, `!T` and task outcomes):
 
 `?` yields `S`; every `F` must map to a distinct failure alternative in the caller's result, and a
 failure cannot silently become the caller's success. `None` propagates only into a `T?` return:
-write `x.ok_or(error)?` to turn it into a failure.
+write `x.ok_or(error)?` to turn it into a failure. To translate a failure before propagating
+it, write `read().map_err(|e| Fault { code: e.code })?`. A success passes through without
+calling the closure.
 
 | operand | success member |
 | --- | --- |
@@ -163,46 +165,36 @@ Propagation is an early return with cleanup, not an exception or a garbage-colle
 `expect` is for an invariant, and its reason says why the value must be there; it is not routine
 failure handling. For expected failures, match all member types or propagate failures to a caller.
 
-## Inferred error unions (`error` and `!T`)
+## Reporting errors without naming every cause
 
-When several layers propagate different error types, writing out every error in every signature
-becomes noisy. Declare nominal error types with `error` (struct-shaped or enum-shaped; errors must
-own their data) and write `-> !T` on fallible functions:
+Use `!T` when a caller wants to report a failure, not recover differently for every possible
+cause. It means exactly `error!T`. A public function, a private helper and an interface method
+all make the same promise. The compiler does not infer a set of failures from the body.
 
 ```grl
-pub error ParseError {
-    line: u64,
-    message: string
+@derive(Error)
+enum InputError { Empty }
+
+fn parse(text: &str) -> InputError!u64 {
+    if text.len() == 0 { return InputError::Empty; }
+    text.len()
 }
 
-pub error IoError {
-    NotFound,
-    Denied(u64)
-}
-
-fn load_count(mode: u64) -> !u64 {
-    if mode == 1 {
-        return ParseError { line: 4, message: "bad digit".text() };
-    }
-    if mode == 2 {
-        return IoError::NotFound;
-    }
-    return 42;
+fn main() -> !() {
+    n := parse("").context("reading input")?;
+    println(n);
 }
 ```
 
-- **Zero typo traps:** only `T` or an `error` type may be returned from `-> !T`; returning an
-  ordinary `struct` is a type error on that line.
-- **Exhaustive `match`:** inside a module, the compiler tracks errors returned or propagated by
-  `?` and checks that `match` covers `T` and every reachable error type.
-- **Public contracts:** use `!T` only for a private function. `pub`, `pub(crate)` and interface
-  methods must declare their errors, for example `-> (ParseError | IoError)!u64`. Callers,
-  including callers through `dyn`, handle that whole set even if one arm is never taken today.
-- **Partial catching:** matching a specific error and forwarding `other: anyerror => { return other; }`
-  subtracts the caught error from the enclosing function's inferred error set.
-- **Uniform ABI:** `!T` has a fixed framed layout on the stack (zero heap allocation on success,
-  zero retagging on `?`), so adding a new error to a leaf does not change intermediate `?` callers'
-  emitted assembly.
+`parse` returns a typed failure. On failure alone, `context` saves the cause and adds a
+message. The `?` returns that error from `main`, which reports it to stderr and exits with
+nonzero status. With no extra message, `parse(text)?` also works: `?` erases the typed error
+when the enclosing function returns `!T`. An existing `error` passes through unchanged.
+Use `return error("missing input");` when no caller needs a typed payload.
+
+To recover from a known cause, match `e: InputError` before `other: error`. The original type
+survives context. Handle or forward `other` even if today only one type can fail. To guarantee
+exhaustive handling with no erasure cost, keep a typed signature like `(InputError | IoError)!T`.
 
 ## Optional combinators
 
@@ -210,36 +202,19 @@ fn load_count(mode: u64) -> !u64 {
 `unwrap_or` (or `??`), `map`, and `ok_or` (which turns `None` into the explicit result union `E!T`).
 `expect(reason)` is the one extraction that fails the task, for invariant bugs.
 
-## A standard error value
+## A standard error interface
 
-Matching every failure by hand does not scale past two layers: each caller would have to know every
-error type beneath it. `errs` is the standard library's answer - a `Report` that owns a root message,
-the context frames each layer added, a typed standard-library origin and, when the caller asks, the
-stack where it was created.
+A caller that only prints a failure needs its message, not its concrete type. A generic function
+can take `&T` with the bound `T: errs::Error` and ask for an owned `string`.
 
 {{example:errs}}
 
-A fallible function returns that one payload, `fn load(path: &[u8]) -> errs::Report!u8[]`. `?`
-carries the same type up through any number of layers - the failure type must match, as everywhere
-else - so a layer that wants to add framing writes
-it on the failure path,
-`return err.context("while opening /x")`. There is no implicit `From`: `errs::from_os` is the
-conversion a boundary writes, and `origin()` hands the `io::Error` back.
+`@derive(Error)` works without an import. The example imports `errs` to name the interface in
+`report`. The generated message uses `show()` if the type provides it, as `io::Error` does.
+Otherwise it names the struct or the enum and variant, without printing the payload. To include
+the line number in `Config`'s message, define `show(&self) -> string` or implement the interface
+by hand instead of deriving it. Reporting borrows the error, so the caller can still inspect it.
 
-`context` consumes the report and returns it, so a chain is built by reassignment and every frame it
-holds is owned by the value; nothing is borrowed from the frame that phrased the message. `depth()`,
-`frame(i)`, `cause()` and `origin()` walk the chain, `show()` is its one-line text, and `to_stderr()`
-prints that line followed by the captured stack.
-
-Capturing that stack is a call-site choice, because it allocates: `errs::report` records no stack and
-`errs::traced` records the stack where the error was created. A build that carries no call-site
-tables (macOS, the LLVM backend, `--debug`) captures nothing and prints the message alone rather than
-a stack it would have had to guess; `docs/design/standard-errors.md` states the frame-walk
-assumptions.
-
-`errs::Error` is the interface underneath: one method, `message`, implemented by `errs::Report`,
-`errs::Message` (a message-carrying record) and `io::Error`, for code that reports whatever error it
-was handed without knowing which one it was.
 ## Arm bodies
 
 An arm body is one expression, or a block of statements in braces:

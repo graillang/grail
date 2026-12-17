@@ -1,6 +1,6 @@
 # Inferred Open Error Unions (`error` + `!T` + `anyerror`)
 
-> **Historical record.** Inferred `!T` remains, but only inside a module: public, package-only and interface signatures declare their error sets (`E!T`, `(E1 | E2)!T`). See [Enums and errors](../../book/chapters/enums-and-errors.md) and the [foundations plan](foundations-plan.md).
+> **Historical record.** Superseded by `!T` as shorthand for `error!T`. Grail no longer infers a failure set. See the [language reference](../reference.md).
 
 ## Goal
 

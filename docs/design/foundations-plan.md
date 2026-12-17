@@ -76,7 +76,7 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
   compile-time and runtime evidence. Group optional references `(&T)?`, boxes `(^T)?` and nested
   optionals `(T?)?`; `??` never constructs a type.
 
-- `?`, `??` and `expect(reason)` work only on results (`E!T`, inferred `!T`) and optionals (`T?`),
+- `?`, `??` and `expect(reason)` work only on results (`E!T`, erased `!T`) and optionals (`T?`),
   the only spellings of those types, and choose the
   branch by tag, never by declaration order or payload type. Other sums use `match`.
 
@@ -537,7 +537,7 @@ rows on `main`, with every control.
 |---|---|---|
 | Private by default; one explicit export table | Implemented | [402ccab6](https://github.com/graillang/grail/commit/402ccab6) |
 | Each implementation owned by the package of the interface or type | Implemented | See CHANGELOG, *Implementation ownership* |
-| Public error sets are declared; inferred `!T` stays private | Implemented | [23d82091](https://github.com/graillang/grail/commit/23d82091) |
+| Typed results declare their failure set; `!T` is `error!T` at every boundary | Implemented | [23d82091](https://github.com/graillang/grail/commit/23d82091) |
 | One version per compatibility line; bounded deterministic resolution; validated lock files | Implemented | [7e3ef326](https://github.com/graillang/grail/commit/7e3ef326), [3ffc7c11](https://github.com/graillang/grail/commit/3ffc7c11), [84c70353](https://github.com/graillang/grail/commit/84c70353), [dc3fe0af](https://github.com/graillang/grail/commit/dc3fe0af), [d3310f06](https://github.com/graillang/grail/commit/d3310f06) (M03-M05) |
 
 ### Compile-time evaluation

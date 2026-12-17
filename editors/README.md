@@ -18,7 +18,7 @@ Declarations and their names (`fn`, `struct`, `enum`, `error`, `interface`, `imp
 `mut`, the control keywords (`if`, `else`, `while`, `loop`, `for`, `in`, `match`, `return`,
 `break`, `continue`, `unsafe`, `let`, `defer`, `errdefer`), the contract keywords (`requires`,
 `ensures`, `where`), `self` and `Self`, `true` and `false`, the built-in types (`u8`..`u64`,
-`usize`, `i8`..`i64`, `isize`, `f32`, `f64`, `bool`, `char`, `str`, `string`, `anyerror`, `CStr`,
+`usize`, `i8`..`i64`, `isize`, `f32`, `f64`, `bool`, `char`, `str`, `string`, `error`, `CStr`,
 `CPtr`, `CMutPtr`, `Fn`, `FnMut`, …), string and character literals with their escapes — byte
 strings `b"…"`, raw strings `r"…"`, `r#"…"#`, `br"…"`, `br#"…"#`, and interpolated strings
 `f"id={id}"` with each `{…}` and the `{{`/`}}` escapes marked — numeric literals in every form the

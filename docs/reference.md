@@ -60,7 +60,7 @@ in       loop      match    mut      return    true     unsafe   while
 positions:
 
 ```text
-anyerror   as         blocking    byval      cfn
+as         blocking    byval      cfn
 const      crate      distinct   dyn        ensures     enum       error
 extern     fn         Fn         FnMut      FnOnce      handle     impl
 interface  keep       let        lib         linear     module
@@ -156,9 +156,8 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
     discriminant; `.u8()` reads the value; implicitly `Copy` unless `@move`.
   - **Extensible enums:** `@non_exhaustive pub enum Kind { ... }`. Callers in other packages must
     include a `_` arm when matching; the defining package still matches exhaustively.
-- **Error types:** `error ParseError { line: u64, msg: string }` (struct-shaped) or
-  `error IoErr { NotFound, Denied }` (enum-shaped). Error types own their data and cannot be
-  `linear`.
+- **Errors:** an ordinary struct or enum can be a typed failure. `error` is the owned,
+  type-erased carrier.
 - **Distinct types and type aliases:**
   - `[pub] [@move] distinct UserId = u32;` creates a nominal type with the same representation as
     the underlying scalar/type and none of its operators. Construct with `UserId(raw)` and unwrap
@@ -385,9 +384,8 @@ Supported pattern forms:
 - Enum variants `Enum::Var(pat)` or shorthand `.Var(pat)` when the enum type is known, including
   nested payload patterns (`.Wrap(.N(1..=9))`).
 - Struct patterns `Point { x, y }` (or `{ x, .. }`).
-- Typed union / error arms: write `name: Type => ...` as the canonical form (for example
-  `e: io::Error => ...`, `n: u64 => ...`, `other: anyerror => ...`); the union-constructor form
-  `Type(name) => ...` (for example `u64(v) => ...`) and bare `anyerror => ...` are also accepted.
+- Typed union / error arms: `e: io::Error => ...`, `n: u64 => ...`, `other: error => ...`.
+  Use `_: Type` to handle a particular type without binding its value.
 - Or-patterns: `.Add(n) | .Sub(n) => n` (every alternative must bind the same name at the same
   type; nested patterns inside `|` require separate arms).
 - Tuple destructuring inside `if let` / `while let` (`while let Some((k, v)) = pairs.pop()`).
@@ -535,6 +533,7 @@ Write `@derive(...)` once immediately before a `struct` or `enum`:
 | `Hash` | `impl hash::Hash` | Field-wise hashing. |
 | `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps. |
 | `Debug` | `impl debug::Debug` + inherent `show` | Used by `{}` / `println`. |
+| `Error` | `impl errs::Error` | No import needed. `message()` returns an owned string from `show()` if present, otherwise the type name or `Type::Variant`. |
 | `Default` | `impl default::Default` + inherent `default()` | Structs only (uses field defaults or `Default`); refused on enums. |
 
 ```grl
@@ -686,14 +685,22 @@ fn main() {
   optional. Nest optionals as `(T?)?`. Ungrouped `&T?`, `^T?`, `*T?`, and `T??` are errors,
   including mutable and named borrows (`(*T)?` is an optional raw pointer; `*(T?)` is a pointer
   to an optional). This affects types only: `&x?` still propagates before borrowing.
-- **Explicit result:** `E!T` or multi-error `(E1 | E2)!T` (and `E!(A | B)` when the success side
-  is a union — `|` next to `!` must be parenthesized). Public (`pub`), `pub(crate)`, `extern`,
-  and interface functions must declare their error sets explicitly.
-- **Inferred result (module-private only):** `!T` infers the union of error types returned or
-  propagated by the function body. An open match over `!T` may catch remaining errors with an
-  `anyerror` arm.
-- **Error declarations:** `error Name { field: T }` (struct-shaped) or `error Name { A, B(string) }`
-  (enum-shaped).
+- **Typed result:** `E!T`, `(E1 | E2)!T`, or `E!(A | B)`. Parenthesize a union next to
+  `!`. A caller can propagate into a larger declared failure set without a wrapper enum.
+- **Erased result:** `!T` means `error!T`, including in public signatures, interface methods,
+  and calls through `dyn`. It never names an inferred set. Erasure needs no allocation on
+  success. On failure, `?` or a direct return stores the typed value and its message in an
+  owned cell. Forwarding an existing `error` does not box it again. In `@no_alloc` code use
+  typed propagation instead of erasing a failure.
+- **Conversion:** use `@derive(Error)` or implement `errs::Error` (`fn message(&self) -> string`).
+  The erased value must be `Owned`, `Send`, `Share` and implicitly droppable. These restrictions
+  apply at erasure, not to typed results. Use `error("reason")` for a message without a typed
+  payload. When the success type itself implements the interface, returning it succeeds;
+  `return error(value);` explicitly fails.
+- **Catching:** match specific types before `other: error`. A concrete arm checks the full type,
+  including generic arguments, and does not cover the open remainder. By-value extraction moves
+  the payload out and releases its reporting text. `match &result` borrows instead. A wildcard
+  cannot silently discard an unhandled failure. `?` cannot narrow `error` to a closed error set.
 
 ### Propagation, Coalescing, and Must-Handle Rules
 
@@ -702,8 +709,23 @@ fn main() {
   written `(x?)?`.
 - `??` unwraps `Some(v)` / success `v`, or evaluates the right-hand fallback (`opt ?? 0`). The
   fallback may diverge (`opt ?? return 0`, `opt ?? continue`).
+- `.context(msg)` turns a `T?` or `E!T` into `error!T` (also written `!T`). `Some(v)` and
+  successes pass through without evaluating `msg`. `None` becomes a new error with that message.
+  For an existing failure, including a member of an error union, the message is prepended to the
+  original error. Chaining `read().context("read file").context("load config")?` puts “load config”
+  first. The result still needs handling.
+  - `msg` is a `string` or `&str` expression, not a callback. Its effects are checked even though
+    it runs only on failure. Passing an owned `string` may move it, so it cannot be reused after
+    the call.
 - `.expect("reason")` unwraps `Some(v)` / success `v` or traps with `"reason"` (evaluated lazily
   only on failure). Postfix `!` and `.unwrap()` were removed.
+- `opt.ok_or(error)` turns `T?` into `E!T`: `Some(v)` passes through, and `None` becomes
+  `error`. The argument is evaluated eagerly and must be droppable on success. Use
+  `opt.ok_or_else(|| make_error())` to construct it only on absence.
+- `result.map_err(|e| convert(e))` consumes `E!T` and returns `U!T`. The `FnOnce(E) -> U`
+  callback runs exactly once on failure and never on success. Both methods can forward a linear
+  success value. The mapped result still needs handling, for example with `?`. For results with
+  several distinct failure or success members, use `match` to handle the individual types.
 - **No `try` syntax:** Grail has no `try` keyword or `try { ... }` expression.
 - **Must-handle rule (E6200):** Every result value (`E!T`, `!T`, `TaskFailure!T`) must be handled on
   every normal exit — propagated (`?`), coalesced (`??`), matched, returned, extracted with
@@ -712,7 +734,7 @@ fn main() {
   `T: linear` (E6201).
 
 ```grl
-error ParseError {
+enum ParseError {
     BadDigit(u8),
     Empty,
 }

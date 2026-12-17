@@ -124,7 +124,7 @@ constructors, accessors, and declared defaults with `..`), and extensible enums 
 | Area | Modules in `lib/` | Role |
 |---|---|---|
 | **Auto-loaded prelude** | `core.grl`, `scalar.grl` | Automatically linked without `use`: `T?` combinators, `core::identity`, and inherent methods on integers, `char`, `f32`, and `f64`. |
-| **Language protocols & derives** | `clone.grl`, `debug.grl`, `default.grl`, `errs.grl`, `hash.grl`, `iter.grl`, `ops.grl`, `order.grl` | Core interfaces (`Clone`, `Debug`, `Default`, `Error`/`Report`, `Hash`/`Equal`/`Hasher`, `Iter`/`Iterator`, operator traits `ops::*`, `Ord`). |
+| **Language protocols & derives** | `clone.grl`, `debug.grl`, `default.grl`, `errs.grl`, `hash.grl`, `iter.grl`, `ops.grl`, `order.grl` | Core interfaces (`Clone`, `Debug`, `Default`, `Error`, `Hash`/`Equal`/`Hasher`, `Iter`/`Iterator`, operator traits `ops::*`, `Ord`). |
 | **Memory, allocators & collections** | `arena.grl`, `bitset.grl`, `btree.grl`, `bump.grl`, `concurrent_map.grl`, `hashmap.grl`, `mem.grl`, `pool.grl`, `rc.grl`, `vecs.grl` | `arena::Pool<T>`, `BitSet`, `BTreeMap`, `bump::Region`, `concurrent_map::Map`, `hashmap::Map` (`[K: V]`), `mem::{swap, Uninit, Bounded, Device}`, work-stealing `pool`, `Rc`/`Weak`/`Arc`, vector capacity/allocation errors. |
 | **Text, bytes & formats** | `bytes.grl`, `json.grl`, `span.grl`, `strings.grl`, `utf8.grl` | Byte search/copy, strict RFC 8259 JSON, `Span`, byte/text helpers and UTF-8 validation/decoding, `Utf8String`. |
 | **Math, hashing & randomness** | `float.grl`, `math.grl`, `rand.grl`, `sha256.grl`, `xxhash.grl` | Correctly-rounded decimal float parsing, fdlibm elementary math & reduction trees, OS CSPRNG & deterministic Xoshiro256** `Rng`, FIPS 180-4 SHA-256, XXH64/XXH3. |
