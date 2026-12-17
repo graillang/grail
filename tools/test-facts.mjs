@@ -41,6 +41,7 @@ const bits = [
   '0.1428571492433548',            // f32(1.0) / f32(7.0)
   '4.5',                           // the dot-product chain
   '16777216',                      // rounds to even at the binary32 precision boundary
+  '1',                             // rt_fma32 returns one word despite its conservative pair ABI
   '15',                            // f32[] narrow element stores and loads, summed
   '-2.5',                          // negation of a literal
   '9007199254740992',              // i64 -> f32 -> f64

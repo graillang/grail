@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Avoid a spurious LLVM `--verify-facts` failure on fused multiply-add. A
+  spare ABI register is not evidence that a function returns a second value.
+
 - Distribute native tests evenly within shards, give concurrent shards separate
   input snapshots, and reclaim successful corpus outputs as tests finish.
   Filtered runs and failures keep their generated files for inspection.
