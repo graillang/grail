@@ -1,0 +1,99 @@
+@derive(Error)
+struct Bad {
+    at: u64
+}
+
+fn body(out: &mut u8[], row: &[u8]) -> Bad!() {
+    for i in row.len() {
+        if i == 258 || row[i] == 255 {
+            return Bad { at: i };
+        }
+        out.push(row[i]);
+        if row[i] == 0 {
+            out.push(0);
+        }
+    }
+    return ();
+}
+
+fn stream(rows: &[u8[]]) -> Bad!u8[] {
+    mut frames := u8[];
+    for row in rows {
+        mut tmp := u8[];
+        body(&mut tmp, row)?;
+        frames.push(9);
+        for i in 4 {
+            frames.push(((tmp.len() >> (8 * i)) & 255).u8());
+        }
+        for b in &tmp {
+            frames.push(b);
+        }
+    }
+    return frames;
+}
+
+fn into(out: &mut u8[], rows: &[u8[]]) -> Bad!() {
+    mark := out.len();
+    errdefer out.truncate(mark);
+    for row in rows {
+        out.push(9);
+        at := out.len();
+        for i in 4 {
+            out.push(0);
+        }
+        body(out, row)?;
+        n := out.len() - at - 4;
+        for i in 4 {
+            out[at + i] = ((n >> (8 * i)) & 255).u8();
+        }
+    }
+    return ();
+}
+
+fn request(direct: bool, rows: &[u8[]], sent: &mut u8[][]) -> Bad!() {
+    mut out := u8[72];
+    errdefer assert(out.len() == 1 && out[0] == 72);
+    if direct {
+        into(&mut out, rows)?;
+    } else {
+        frames := stream(rows)?;
+        for b in &frames {
+            out.push(b);
+        }
+    }
+    out.push(69);
+    sent.push(out);
+    return ();
+}
+
+fn trial(direct: bool) {
+    mut sent := (u8[])[];
+    request(direct, &(u8[])[], &mut sent).expect("empty");
+    assert(sent.len() == 1);
+    request(direct, &(u8[])[u8[], u8[0, 128], u8[7; 258]], &mut sent).expect("mixed");
+    assert(sent.len() == 2);
+    match request(direct, &(u8[])[u8[2; 64], u8[8, 255]], &mut sent) {
+        err: Bad => {
+            assert(err.at == 1);
+        },
+        ok: () => {
+            panic("accepted invalid row");
+        }
+    }
+    assert(sent.len() == 2);
+    assert(sent[0].len() == 2 && sent[0][0] == 72 && sent[0][1] == 69);
+    head := u8[72, 9, 0, 0, 0, 0, 9, 3, 0, 0, 0, 0, 0, 128, 9, 2, 1, 0, 0];
+    assert(sent[1].len() == 278 && sent[1][277] == 69);
+    for i in head.len() {
+        assert(sent[1][i] == head[i]);
+    }
+    for i in 258 {
+        assert(sent[1][19 + i] == 7);
+    }
+}
+
+fn main() {
+    trial(false);
+    trial(true);
+    println("matched");
+}
