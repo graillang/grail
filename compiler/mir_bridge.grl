@@ -37,7 +37,8 @@ pub struct MirBridge {
     pub skipped_funcs: u64,
     pub lowered_names: u8[][],
     pub skipped_names: u8[][],
-    pub skipped_reasons: u8[][]
+    pub skipped_reasons: u8[][],
+    pub ro_seq: u64
 }
 
 fn copy_s(src: &[u8]) -> u8[] {
@@ -62,7 +63,8 @@ pub fn new_bridge(name: &[u8], target: u64, active: bool, dump_mir: bool, has_de
         skipped_funcs: 0,
         lowered_names: u8[][],
         skipped_names: u8[][],
-        skipped_reasons: u8[][]
+        skipped_reasons: u8[][],
+        ro_seq: 0
     };
 }
 
@@ -519,7 +521,7 @@ pub fn emit_call(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, callee: &[u8], a
     }
     fid := cur_fid(&b);
     res := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, ret_ty, callee, &avals, flags, loc_id);
-    if (dst_slot != 0) && (ret_ty != b.mod_mir.types.t_void) {
+    if ret_ty != b.mod_mir.types.t_void {
         store_slot_val(&mut b, dst_slot, res, ret_ty, loc_id);
     }
 }
@@ -805,4 +807,156 @@ pub fn emit_checked_shift(b: &mut MirBridge, dst_slot: u64, op: u64, ty: u64, lh
     rv := coerce_val(&mut b, rv_u64, ty, loc_id);
     res := mir::emit(&mut b.mod_mir.funcs[fid], ok_bb, op, ty, lv, rv, 0, 0, 0, loc_id);
     store_slot_val(&mut b, dst_slot, res, ty, loc_id);
+}
+
+fn push_u64_le(out: &mut u8[], v: u64) {
+    mut x := v;
+    for _ in 8 {
+        out.push((x & 255).u8());
+        x = x >> 8;
+    }
+}
+
+fn push_u64_dec(out: &mut u8[], n: u64) {
+    if n >= 10 { push_u64_dec(&mut out, n / 10); }
+    out.push((48 + (n % 10)).u8());
+}
+
+fn next_ro_sym(b: &mut MirBridge, prefix: &[u8]) -> u8[] {
+    b.ro_seq += 1;
+    mut s := copy_s(prefix);
+    push_u64_dec(&mut s, b.ro_seq);
+    return s;
+}
+
+pub fn emit_frame_alloc(b: &mut MirBridge, ptr_slot: u64, byte_size: u64, align: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    mut sz := byte_size;
+    if sz == 0 { sz = 8; }
+    mut al := align;
+    if al < 8 { al = 8; }
+    t_u8 := b.mod_mir.types.t_u8;
+    arr_ty := mir::ty_array(&mut b.mod_mir.types, t_u8, sz);
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, t_u8, mir::PTR_MUT);
+    top := b.stack.len() - 1;
+    fid := b.stack[top].fid;
+    lid := mir::add_local(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, "agg", arr_ty, true, loc_id);
+    b.mod_mir.funcs[fid].locals[lid].align = al;
+    b.mod_mir.funcs[fid].locals[lid].addr_taken = true;
+    bb := open_bb(&mut b);
+    la := mir::emit_local_addr(&mut b.mod_mir.funcs[fid], bb, ptr_ty, lid, loc_id);
+    store_slot_val(&mut b, ptr_slot, la, ptr_ty, loc_id);
+}
+
+pub fn emit_memcpy_const(b: &mut MirBridge, dst_slot: u64, src_slot: u64, nbytes: u64, align: u64, loc_id: u64) {
+    if !in_func(&b) || (nbytes == 0) { return; }
+    t_p8 := b.mod_mir.types.t_ptr_u8;
+    t_u64 := b.mod_mir.types.t_u64;
+    dv := load_slot(&mut b, dst_slot, t_p8, loc_id);
+    sv := load_slot(&mut b, src_slot, t_p8, loc_id);
+    fid := cur_fid(&b);
+    bb := open_bb(&mut b);
+    lv := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_u64, nbytes, loc_id);
+    _ := mir::emit_memcpy(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, dv, sv, lv, align, loc_id);
+}
+
+pub fn emit_memset_zero(b: &mut MirBridge, dst_slot: u64, nbytes: u64, align: u64, loc_id: u64) {
+    if !in_func(&b) || (nbytes == 0) { return; }
+    t_p8 := b.mod_mir.types.t_ptr_u8;
+    t_u8 := b.mod_mir.types.t_u8;
+    t_u64 := b.mod_mir.types.t_u64;
+    dv := load_slot(&mut b, dst_slot, t_p8, loc_id);
+    fid := cur_fid(&b);
+    bb := open_bb(&mut b);
+    zv := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_u8, 0, loc_id);
+    lv := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_u64, nbytes, loc_id);
+    _ := mir::emit_memset(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, dv, zv, lv, align, loc_id);
+}
+
+pub fn emit_rodata_bytes(b: &mut MirBridge, dst_slot: u64, bytes: &[u8], nul_term: bool, loc_id: u64) {
+    if !in_func(&b) { return; }
+    sym := next_ro_sym(&mut b, ".Lmir_ro_");
+    mut data := copy_s(bytes);
+    if nul_term { data.push(0); }
+    t_u8 := b.mod_mir.types.t_u8;
+    t_p8 := b.mod_mir.types.t_ptr_u8;
+    _ := mir::add_global(&mut b.mod_mir, sym, t_u8, true, false, false, true, 1, &data);
+    fid := cur_fid(&b);
+    bb := open_bb(&mut b);
+    ga := mir::emit_global_addr(&mut b.mod_mir.funcs[fid], bb, t_p8, sym, loc_id);
+    store_slot_val(&mut b, dst_slot, ga, t_p8, loc_id);
+}
+
+pub fn emit_static_view(b: &mut MirBridge, dst_slot: u64, bytes: &[u8], loc_id: u64) {
+    if !in_func(&b) { return; }
+    dsym := next_ro_sym(&mut b, ".Lmir_vd_");
+    hsym := next_ro_sym(&mut b, ".Lmir_vh_");
+    // Data global: [0u64, 2u64, bytes..., 0], align 16
+    mut db := u8[];
+    push_u64_le(&mut db, 0);
+    push_u64_le(&mut db, 2);
+    for i in bytes.len() { db.push(bytes[i]); }
+    db.push(0);
+    t_u8 := b.mod_mir.types.t_u8;
+    t_p8 := b.mod_mir.types.t_ptr_u8;
+    t_u64 := b.mod_mir.types.t_u64;
+    _ := mir::add_global(&mut b.mod_mir, dsym, t_u8, true, false, false, true, 16, &db);
+    // Descriptor global: [0u64, 2u64, ptr @dsym + 16, len], align 16
+    mut hb := u8[];
+    push_u64_le(&mut hb, 0);
+    push_u64_le(&mut hb, 2);
+    push_u64_le(&mut hb, 0);
+    push_u64_le(&mut hb, bytes.len());
+    hgid := mir::add_global(&mut b.mod_mir, hsym, t_u8, true, false, false, true, 16, &hb);
+    mir::add_global_reloc(&mut b.mod_mir, hgid, 16, dsym, 16);
+    fid := cur_fid(&b);
+    bb := open_bb(&mut b);
+    ga := mir::emit_global_addr(&mut b.mod_mir.funcs[fid], bb, t_p8, hsym, loc_id);
+    c16 := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_u64, 16, loc_id);
+    vp := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BYTE_PTR, t_p8, ga, c16, 0, 0, 0, loc_id);
+    store_slot_val(&mut b, dst_slot, vp, t_p8, loc_id);
+}
+
+pub fn emit_static_string_ref(b: &mut MirBridge, dst_slot: u64, bytes: &[u8], loc_id: u64) {
+    if !in_func(&b) { return; }
+    dsym := next_ro_sym(&mut b, ".Lmir_sd_");
+    tsym := next_ro_sym(&mut b, ".Lmir_st_");
+    csym := next_ro_sym(&mut b, ".Lmir_sc_");
+    mut db := u8[];
+    push_u64_le(&mut db, 0);
+    push_u64_le(&mut db, 2);
+    for i in bytes.len() { db.push(bytes[i]); }
+    db.push(0);
+    t_u8 := b.mod_mir.types.t_u8;
+    t_p8 := b.mod_mir.types.t_ptr_u8;
+    _ := mir::add_global(&mut b.mod_mir, dsym, t_u8, true, false, false, true, 16, &db);
+    // Text object: [0u64, 2u64, ptr @dsym + 16, len, len], align 16
+    mut tb := u8[];
+    push_u64_le(&mut tb, 0);
+    push_u64_le(&mut tb, 2);
+    push_u64_le(&mut tb, 0);
+    push_u64_le(&mut tb, bytes.len());
+    push_u64_le(&mut tb, bytes.len());
+    tgid := mir::add_global(&mut b.mod_mir, tsym, t_u8, true, false, false, true, 16, &tb);
+    mir::add_global_reloc(&mut b.mod_mir, tgid, 16, dsym, 16);
+    // Cell: [ptr @tsym + 16], align 8
+    mut cb := u8[];
+    push_u64_le(&mut cb, 0);
+    cgid := mir::add_global(&mut b.mod_mir, csym, t_u8, true, false, false, true, 8, &cb);
+    mir::add_global_reloc(&mut b.mod_mir, cgid, 0, tsym, 16);
+    fid := cur_fid(&b);
+    bb := open_bb(&mut b);
+    ga := mir::emit_global_addr(&mut b.mod_mir.funcs[fid], bb, t_p8, csym, loc_id);
+    store_slot_val(&mut b, dst_slot, ga, t_p8, loc_id);
+}
+
+pub fn emit_drop_call(b: &mut MirBridge, val_slot: u64, callee: &[u8], loc_id: u64) {
+    if !in_func(&b) || (callee.len() == 0) { return; }
+    t_u64 := b.mod_mir.types.t_u64;
+    t_void := b.mod_mir.types.t_void;
+    av := load_slot(&mut b, val_slot, t_u64, loc_id);
+    fid := cur_fid(&b);
+    bb := open_bb(&mut b);
+    mut args := u64[av];
+    _ := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, t_void, callee, &args, 0, loc_id);
 }
