@@ -266,7 +266,7 @@ checks += sources.length;
   assert.equal(reparsed.status, 0, `formatted tests/fmt/wide.grl does not check:\n${reparsed.stdout ?? ''}${reparsed.stderr ?? ''}`); checks++;
 }
 // The 0.4.0 forms (`r.*`, `^T`, `[N]T`, `pub @c struct`, `defer`, `??`, `&=`, `for i, x`, `&str`,
-// `&'static str`, `f"..."`, `.Variant`, `enum E: u8`, `Foo { x: 1, .. }`, `distinct`,
+// `&static str`, `f"..."`, `.Variant`, `enum E: u8`, `Foo { x: 1, .. }`, `distinct`,
 // `interface Add<Rhs = Self>`, `impl ops::Mul<f32> for T`, `<<=`) come out of the formatter as written.
 for (const name of ['v04_syntax.grl', 'v04_exits.grl', 'v04_strings.grl', 'v04_enums.grl', 'v04_ops.grl']) {
   const v04 = join(root, 'tests/fmt', name);

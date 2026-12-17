@@ -8,7 +8,7 @@ length. Read an individual byte with `data[index]`.
 {{example:bytes}}
 
 `&data` is a readonly byte view and `&mut data` is an exclusive one. A quoted literal `"hello"` is a
-`&str`: valid UTF-8 stored in the program, borrowed for the whole run (`&'static str`), and never an
+`&str`: valid UTF-8 stored in the program, borrowed for the whole run (`&static str`), and never an
 allocation: binding it (`s := "abc"`), calling a method on it (`"abc".len()`) or passing it as a
 `&str` copies nothing. Where the declared type asks for an owned `string` — `name: string = "x"`, a
 `string` parameter, a `-> string` return or a `string[...]` element — the literal is copied into one,

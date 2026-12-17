@@ -65,7 +65,7 @@ const      crate      distinct   dyn        ensures     enum       error
 extern     fn         Fn         FnMut      FnOnce      handle     impl
 interface  invariant  keep       let        lib         linear     module
 nonblocking None      Owned      pub        requires    self       Self
-Send       Share      shareable  Some       static      struct     transferable
+Send       Share      Some       static      struct
 type       use        where      with       witness
 ```
 
@@ -83,8 +83,8 @@ Notes:
 | Float | `3.14`, `1e9`, `2.5e-3`, `2.5f32`, `1.0f64` | Decimal with fraction and/or exponent (`e`/`E`), `_` separators allowed, optional adjacent `f32`/`f64` suffix. Unsuffixed float literals default to `f64` and adopt `f32` in an `f32` context. Correctly rounded (ties to even). |
 | Character | `'a'`, `'\n'`, `'\u{1F600}'`, `'\u{FF_FD}'` | Escapes: `\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\u{...}` (`_` allowed in hex; surrogates and values `> U+10FFFF` are rejected). Non-ASCII literals are `char`; ASCII literals adopt `char` or integer contexts. |
 | Byte char | `b'a'`, `b'\n'`, `b'\xFF'` | Typed `u8`. Single ASCII character or escape (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\xHH`). |
-| String | `"hello\n"`, `r"a\b"`, `r#"a"b"#` | Typed `&'static str` (read-only validated UTF-8, zero heap allocation). Escapes in `"..."`: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x00`–`\x7F`, `\u{...}`. Raw strings `r"..."` / `r#"..."#` preserve bytes verbatim and must be valid UTF-8. Converts to owned `string` only when expected by type or via `.to_string()`. |
-| Byte string | `b"raw\xFF"`, `br"a\b"`, `br#"a"b"#` | Typed `&'static [u8]` (zero heap allocation). Escapes include `\x00`–`\xFF`; `\u{...}` is rejected. Raw byte strings `br"..."` / `br#"..."#` disable escapes. |
+| String | `"hello\n"`, `r"a\b"`, `r#"a"b"#` | Typed `&static str` (read-only validated UTF-8, zero heap allocation). Escapes in `"..."`: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x00`–`\x7F`, `\u{...}`. Raw strings `r"..."` / `r#"..."#` preserve bytes verbatim and must be valid UTF-8. Converts to owned `string` only when expected by type or via `.to_string()`. |
+| Byte string | `b"raw\xFF"`, `br"a\b"`, `br#"a"b"#` | Typed `&static [u8]` (zero heap allocation). Escapes include `\x00`–`\xFF`; `\u{...}` is rejected. Raw byte strings `br"..."` / `br#"..."#` disable escapes. |
 | f-string | `f"id={id}, hex={n:04x}"` | Always allocates an owned `string`. `{...}` holes evaluate arbitrary expressions with optional format specifiers; `{{` and `}}` escape literal braces. Plain `"..."` strings never interpolate. Bytes in text require an explicit format policy (`{b:?}`, `{b:x}`, or `{b.to_text_lossy()}`). |
 
 ```grl
@@ -596,10 +596,10 @@ fn main() {
 - **Elision:** Lifetimes may be omitted when a function has a single input reference or a `&self` /
   `&mut self` receiver; the output reference inherits that lifetime. Name lifetimes explicitly when
   disambiguating multiple input references or when a struct/enum stores a borrow.
-- **Static lifetime:** `&'static T`, `&'static str`, and `&'static [u8]` denote borrows of static
-  read-only storage (such as string/byte literals). `'static` is the **only** lifetime written with
-  a leading tick (writing `&static str` without a tick or declaring `<static>` is rejected).
-  `&'static mut T` does not exist.
+- **Static lifetime:** `&static T`, `&static str`, and `&static [u8]` denote borrows of static
+  read-only storage (such as string/byte literals). Like user lifetimes, `static` has **no** leading tick (declaring `<static>` or writing
+  `&'static` is rejected).
+  `&static mut T` does not exist.
 
 ### Linear Types
 
@@ -648,7 +648,7 @@ fn longest<a>(x: &a str, y: &a str) -> &a str {
     }
 }
 
-fn tag() -> &'static str {
+fn tag() -> &static str {
     "grail"
 }
 
@@ -838,7 +838,7 @@ refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and 
 | `@assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
 | `@for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `x.@f` projects the typed field. |
 | `@for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
-| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&'static [u8]` (call `.copy()` for an owned `u8[]`). |
+| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.copy()` for an owned `u8[]`). |
 | `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
 | `<@N: u64>`, `<@B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
 
@@ -877,9 +877,9 @@ fn main() {
 ### Capabilities (`Send`, `Share`, `Owned`, and Thread Affinity)
 
 - **`Send`:** Bound spelling (in generics and `Fn<...>`) for a value that may move to another thread.
-  The corresponding declaration-site clause on `unsafe struct` and `handle` is `transferable`.
+  Declared on `unsafe struct` and `handle` with the same name (`: Send`).
 - **`Share`:** Bound spelling for a value that may be accessed concurrently from multiple threads
-  through `&T`. The corresponding declaration-site clause is `shareable`.
+  through `&T`. Declared on `unsafe struct` and `handle` with the same name (`: Send, Share`).
   Moving a shared slice `&[T]` across threads requires `Share(T)` (E6123); moving `&mut [T]`
   requires `Send(T)`.
 - **`Owned`:** Value holds no borrows.
@@ -888,9 +888,8 @@ fn main() {
   across a possible task suspension when spawned into a green task or pool job (E6139). `main` and
   dedicated `thread::spawn` threads never migrate, so affine values may live across waits there.
 - Capabilities are derived structurally for ordinary structs/enums. Foreign-backed structs opt in
-  explicitly with `unsafe struct C<T>: transferable, shareable { ... }`, and handles with
-  `handle H: transferable;` or `handle H: transferable, shareable;`. (`shareable` implies
-  `transferable`.)
+  explicitly with `unsafe struct C<T>: Send, Share { ... }`, and handles with
+  `handle H: Send;` or `handle H: Send, Share;`. (`Share` implies `Send`.)
 
 ### Structured Tasks (`task_scope`, `Scope`, `Task`, `lib/task`)
 
@@ -987,7 +986,7 @@ Grail has four explicit `unsafe` markers:
 2. **`unsafe fn` declaration:** Obliges callers everywhere, including through function values,
    generics, and interfaces (E6110, E6119). An `unsafe fn` body is **not** an implicit `unsafe`
    block; unchecked operations inside it still need `unsafe { ... }`.
-3. **`unsafe struct T: transferable, shareable`:** Audited thread-safety claim for a record holding
+3. **`unsafe struct T: Send, Share`:** Audited thread-safety claim for a record holding
    raw pointers or foreign state.
 4. **`unsafe module`:** Compiler/runtime-internal boundary permitting raw intrinsics.
 
@@ -1021,7 +1020,7 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
     `@no_block` implies `nonblocking`.
   - Standalone link request: `extern "C" lib "m";`.
 - **Types across C:** integers, `f32`, `f64`, `bool`, `@c struct` (by pointer, by value result, or
-  argument `v: byval R`), opaque `handle H [: transferable [, shareable]];`, out-parameters
+  argument `v: byval R`), opaque `handle H [: Send [, Share]];`, out-parameters
   `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr`, byte views `&[u8]`, and `cfn(...) -> R`
   function pointers.
 - **Exporting C symbols** (`--shared` / `--staticlib`):
@@ -1036,7 +1035,7 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
     pub y: f32,
 }
 
-handle NativeCtx: transferable;
+handle NativeCtx: Send;
 
 @no_alloc @no_panic @no_block extern "C" lib "c" fn abs(n: i32) -> i32;
 

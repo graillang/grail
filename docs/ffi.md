@@ -453,8 +453,8 @@ A handle declaration also carries the audited foreign-resource contract that the
 reads (`docs/design/parallelism.md`):
 
 ```grail
-handle File: transferable;                    // may move to a worker, not be used concurrently
-handle PhysicalDevice: transferable, shareable;
+handle File: Send;                    // may move to a worker, not be used concurrently
+handle PhysicalDevice: Send, Share;
 handle Window;                                // thread-affine: neither, and this is the default
 ```
 
@@ -465,7 +465,7 @@ every field is, a slice when its element is. For a handle they are read from its
 
 **Nothing declared means neither.** A handle no one has audited is thread-affine, so it cannot reach
 a worker by accident, and adding a foreign type to the compiler never widens what a worker may
-reach. `shareable` implies `transferable` - a value usable on another thread may also be moved to
+reach. `Share` implies `Send` - a value usable on another thread may also be moved to
 it - and writing `shareable` alone is an error.
 
 The audit is a claim about the C library, not about Grail's wrapper, and the module that declares

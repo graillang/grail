@@ -607,7 +607,7 @@ function proveTampering() {
   writeFileSync(join(project, 'grail.toml'), '[package]\nname = "tamper"\nversion = "0.1.0"\n');
   writeFileSync(join(project, 'src/util.grl'), `module util;
 
-pub handle Stream: transferable;
+pub handle Stream: Send;
 
 pub unsafe fn sensitive() -> u64 { 1 }
 
@@ -1202,7 +1202,7 @@ function proveCapabilityAcrossInstantiation() {
   const fixtures = name => join(root, 'tests/interfaces', name);
   const ok = [fixtures('handle_ok.grl'), fixtures('handles.grl'), runtime, platform];
   const bad = [fixtures('handle_bad.grl'), fixtures('handles.grl'), runtime, platform];
-  const expected = /type does not satisfy Share: handles::Lock is thread-affine \(declared transferable, not shareable\)/;
+  const expected = /type does not satisfy Share: handles::Lock is not Share \(declared Send, not Share\)/;
 
   // From source: the audited classification refuses the instantiation, naming the type.
   const sourceBad = compile(bad, join(directory, 'source-bad'));
@@ -1479,7 +1479,7 @@ function proveEffectsTravel() {
   assert.equal(viaInterface.status, 0, `effects: an interface build refused the claim its own interface records\n${viaInterface.output}`);
   const plainIfaces = join(directory, 'plain');
   mkdirSync(plainIfaces, { recursive: true });
-  const plainEmit = compile([plain, runtime, platform], join(directory, 'plain_emit'), ['--emit-interface', plainIfaces]);
+  const plainEmit = compile([plain, runtime, platform], join(directory, 'plain_emit'), ['--emit-interface', plainIfaces, '--no-entry']);
   assert.equal(plainEmit.status, 0, `effects: the unclaimed module does not compile\n${plainEmit.output}`);
   assert.ok(
     !/^\s*effects [^0]|^\s*effects 0 [^0]/m.test(dump(join(plainIfaces, 'fx_eff_plain.iface'))),

@@ -60,7 +60,7 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
 
 - Lexical rules (UTF-8 source, nested `/* */`, integer/float/char/byte/raw/f-string literals and
   type suffixes).
-- Ownership, per-path borrow checking, lifetimes (`<a>`, `&a T`, `&a mut T`, `&'static`), linear
+- Ownership, per-path borrow checking, lifetimes (`<a>`, `&a T`, `&a mut T`, `&static`), linear
   types (`: linear`), Rust-order destruction on constant stack, and trap-without-unwind semantics.
 - Checked integer arithmetic and narrowing in every build profile (with explicit `wrap_*`,
   `checked_*`, `saturating_*`; no global wrapping mode).
@@ -80,7 +80,7 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
 - Single bounded compile-time interpreter (`@expr`, `@if`, `@for`, `@assert`, `@embed`, `size_of`,
   `align_of`, `offset_of`).
 - Structured stackful concurrency (`task_scope`, `Scope`, `Task`, `TaskFailure`, `Mutex`, `Atomic`,
-  `Send`/`Share`/`Owned`, `@thread_affine`, `transferable`/`shareable`).
+  `Send`/`Share`/`Owned`, `@thread_affine`, `Send`/`Share`).
 - Explicit `unsafe` boundaries (`unsafe { ... }`, `unsafe fn`, `unsafe struct`, `unsafe = "forbid"`),
   pointer provenance (`expose`/`from_exposed`/`with_addr`), and `extern "C"` FFI.
 

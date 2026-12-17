@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Breaking — unify static lifetime and thread-safety capability names (`compiler/`, `lib/`, docs, tests):**
+  - Dropped the tick on the built-in static lifetime: write `&static T`, `&static str`, and `&static [u8]` instead of `&'static` (so no lifetime carries a tick; `<static>` and `&static mut T` remain rejected).
+  - Replaced declaration-site `transferable` and `shareable` on `unsafe struct` and `handle` with `Send` and `Share` (matching generic and callable bounds), removing both keywords.
+
 - **Breaking — surface consistency cleanup (`compiler/native.grl`, docs, tests):**
   - Renamed raw-pointer `p.wrapping_add(n)` to `p.wrap_add(n)` to match integers.
   - Required parentheses for optional raw pointers (`(*T)?` / `*(T?)`, rejecting `*T?` like `&T?` and `^T?`) and for unions beside `!` (`(E1 | E2)!T` / `E!(A | B)`).

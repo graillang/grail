@@ -549,7 +549,7 @@ const fixtures = [
   },
   {
     where: 'compiler/fmt.grl: loop labels, a lifetime and a character literal (synthetic)',
-    line: "    'outer: loop { if c == 'a' { break 'outer; } } s: &'static str = \"x\";",
+    line: "    'outer: loop { if c == 'a' { break 'outer; } } s: &static str = \"x\";",
     expect: [
       ['outer', 'entity.name.label.grail'],
       ['outer;', 'entity.name.label.grail'],

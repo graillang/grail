@@ -17812,13 +17812,14 @@ fn load_file(c: &mut C, index: u64) {
             fail(&mut c, "source is not valid UTF-8");
         }
         if k == 997 {
-            // `&'static T` / `&&'static T`: the one tick-written lifetime (parse_reference).
             mut prev := 0;
             if i > 0 {
                 prev = c.toks[i - 1].kind;
             }
             if ((prev == 38) || (prev == 273)) && is_at(&mut c, i, "'static") {
-                continue;
+                c.file = index;
+                c.pos = i;
+                fail(&mut c, "lifetimes have no tick: write `&static T`, not `&'static T`");
             }
             next_colon := (i + 2 < c.toks.len()) && (c.toks[i + 1].kind == 58);
             is_def := next_colon
@@ -19318,7 +19319,7 @@ fn cap_denial_text(c: &mut C, out: &mut u8[]) {
         dput(&mut out, "thread-affine (a foreign handle with no audited classification)");
     } else {
         if code == 2 {
-            dput(&mut out, "thread-affine (declared transferable, not shareable)");
+            dput(&mut out, "not Share (declared Send, not Share)");
         } else {
             if code == 3 {
                 dput(&mut out, "the scope is bound to the thread running its body");
@@ -19407,7 +19408,7 @@ fn capability_fail(c: &mut C, shared: u64, subject: &[u8], name: &[u8]) {
 fn slice_denial(c: &mut C, said: &[u8]) {
     if SLICE_DENIAL <= c.cap_denial {
         diag_help(&mut c, said);
-        fail(&mut c, "shared slice elements must be shareable");
+        fail(&mut c, "shared slice elements must be Share");
     }
     return;
 }
@@ -20835,7 +20836,7 @@ fn lifetime_parameters(c: &mut C) {
                     fail(&mut c, "lifetimes must precede type parameters");
                 }
                 if same(n, "static") {
-                    fail(&mut c, "`static` cannot be declared as a lifetime parameter; `'static` is built in");
+                    fail(&mut c, "`static` cannot be declared as a lifetime parameter; `static` is built in");
                 }
                 for i in c.rnames.len() {
                     mut r := &c.rnames[i];
@@ -25037,7 +25038,7 @@ fn is_at(c: &mut C, p: u64, text: &[u8]) -> bool {
 }
 fn lifetime_region(c: &mut C, name: &[u8]) -> u64 {
     if same(name, "static") {
-        fail(&mut c, "`static` is reserved for the static lifetime; write `'static` with a leading tick");
+        return STATIC_REGION;
     }
     for i in c.rnames.len() {
         r := &c.rnames[i];
@@ -25134,20 +25135,14 @@ fn parse_reference(c: &mut C) -> u64 {
     mut r := 0;
     mut p := c.pos;
     if (kind(&mut c) == 997) && is(&mut c, "'static") {
-        // `&'static T` / `&'static str` / `&'static [u8]`: a borrow of static storage (a literal's
-        // read-only bytes), which outlives every region; the one lifetime written with a tick.
-        advance(&mut c);
-        r = STATIC_REGION;
-        if is(&mut c, "mut") {
-            fail(&mut c, "`&'static mut T` is not a type: static storage is only borrowed shared");
-        }
+        fail(&mut c, "lifetimes have no tick: write `&static T`, not `&'static T`");
     } else if is(&mut c, "mut") {
         advance(&mut c);
         mode = 1;
         p = c.pos;
         if lifetime_candidate(&mut c, p) {
             if is(&mut c, "static") {
-                fail(&mut c, "`&mut static T` is not a type: write `&'static T` for shared static storage (`&'static mut T` does not exist)");
+                fail(&mut c, "`&mut static T` is not a type: write `&static T` for shared static storage (`&static mut T` does not exist)");
             }
             fail(&mut c, "write &a mut T, not &mut a T");
         }
@@ -25156,14 +25151,16 @@ fn parse_reference(c: &mut C) -> u64 {
             n := tok_text(&mut c, p);
             if same(n, "static") {
                 if is_at(&mut c, p + 1, "mut") {
-                    fail(&mut c, "`&static mut T` is not a type: write `&'static T` for shared static storage (`&'static mut T` does not exist)");
+                    fail(&mut c, "`&static mut T` is not a type: static storage is only borrowed shared");
                 }
-                fail(&mut c, "write `&'static T`, not `&static T`: `'static` is written with a leading tick");
-            }
-            r = lifetime_region(&mut c, n);
-            advance(&mut c);
-            if eat(&mut c, "mut") {
-                mode = 1;
+                r = STATIC_REGION;
+                advance(&mut c);
+            } else {
+                r = lifetime_region(&mut c, n);
+                advance(&mut c);
+                if eat(&mut c, "mut") {
+                    mode = 1;
+                }
             }
         }
     }
@@ -26132,29 +26129,27 @@ fn handle_declaration(c: &mut C, pass: u64) {
     if eat(&mut c, ":") {
         mut more := 1;
         while more != 0 {
-            if is(&mut c, "transferable") {
+            if is(&mut c, "Send") {
                 transfer = 1;
+            } else if is(&mut c, "Share") {
+                share = 1;
             } else {
-                if is(&mut c, "shareable") {
-                    share = 1;
-                } else {
-                    fail(
-                        &mut c,
-                        "a handle is classified `transferable` or `transferable, shareable`; a handle with no classification is thread-affine (neither)"
-                    );
-                }
+                fail(
+                    &mut c,
+                    "a handle is classified `Send` or `Send, Share`; a handle with no classification is thread-affine (neither)"
+                );
             }
             advance(&mut c);
             more = eat(&mut c, ",").u64();
         }
     }
     if c.affine_pending.replace(0) != 0 {
-        fail(&mut c, "a handle is thread-affine unless it is declared `transferable`: `@thread_affine` is written on a struct or an enum");
+        fail(&mut c, "a handle is thread-affine unless it is declared `Send`: `@thread_affine` is written on a struct or an enum");
     }
     if (share != 0) && (transfer == 0) {
         fail(
             &mut c,
-            "`shareable` implies `transferable`: a value that may be used on another thread may also be moved to it"
+            "`Share` implies `Send`: a value that may be used on another thread may also be moved to it"
         );
     }
     expect(&mut c, ";");
@@ -26301,24 +26296,22 @@ fn decl(c: &mut C, pass: u64) {
     }
     if eat(&mut c, ":") || ((linear != 0) && eat(&mut c, ",")) {
         if unsafe_decl == 0 {
-            fail(&mut c, "a capability classification needs `unsafe struct`: `unsafe struct C<T>: transferable, shareable`");
+            fail(&mut c, "a capability classification needs `unsafe struct`: `unsafe struct C<T>: Send, Share`");
         }
         if is_enum != 0 {
             fail(&mut c, "a capability classification is for a struct, not an enum");
         }
         mut more := 1;
         while more != 0 {
-            if is(&mut c, "transferable") {
+            if is(&mut c, "Send") {
                 transfer = 1;
+            } else if is(&mut c, "Share") {
+                share = 1;
             } else {
-                if is(&mut c, "shareable") {
-                    share = 1;
-                } else {
-                    fail(
-                        &mut c,
-                        "a struct is classified `transferable` or `transferable, shareable`; a struct with no classification is what its fields are"
-                    );
-                }
+                fail(
+                    &mut c,
+                    "a struct is classified `Send` or `Send, Share`; a struct with no classification is what its fields are"
+                );
             }
             advance(&mut c);
             more = eat(&mut c, ",").u64();
@@ -26327,13 +26320,13 @@ fn decl(c: &mut C, pass: u64) {
     if (share != 0) && (transfer == 0) {
         fail(
             &mut c,
-            "`shareable` implies `transferable`: a value that may be used on another thread may also be moved to it"
+            "`Share` implies `Send`: a value that may be used on another thread may also be moved to it"
         );
     }
-    // `@thread_affine`: never transferable, and checked across suspension (thread_affine).
+    // `@thread_affine`: never Send, and checked across suspension (thread_affine).
     if c.affine_pending.replace(0) != 0 {
         if transfer != 0 {
-            fail(&mut c, "a `@thread_affine` type is never transferable: drop the classification or the attribute");
+            fail(&mut c, "a `@thread_affine` type is never Send: drop the classification or the attribute");
         }
         if is_error != 0 {
             fail(&mut c, "`@thread_affine` applies to a struct or an enum");
@@ -28643,6 +28636,9 @@ fn receiver_shorthand(c: &mut C) -> (u64, u64) {
     }
     mut mode := 0;
     if eat(&mut c, "mut") {
+        if named == STATIC_REGION {
+            fail(&mut c, "`&static mut self` is not allowed: static storage is only borrowed shared");
+        }
         mode = 1;
     }
     word := ident(&mut c);

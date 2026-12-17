@@ -128,14 +128,14 @@ default but wrong for a type that is *designed* to be shared. `unsafe struct` st
 contract where the type is declared:
 
 ```grl
-unsafe struct Arcish<T>: transferable, shareable {
+unsafe struct Arcish<T>: Send, Share {
     p: *mut T,
     n: u64
 }
 ```
 
 The classification takes `unsafe` on purpose - a plain `struct` cannot claim one - and only a struct
-can take it (`shareable` implies `transferable`). The type arguments must still classify, as Rust
+can take it (`Share` implies `Send`). The type arguments must still classify, as Rust
 requires of `unsafe impl<T: Send + Sync>`: `Arcish<Handle>` is accepted only for handles that are
 safe to move and to share. What the declaration buys is the walk of the fields skipped; what it does
 not buy is anything the foreign code itself does behind that pointer.
