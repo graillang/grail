@@ -21214,6 +21214,7 @@ fn borrow_dyn(c: &mut C, v: Val, expected: u64) -> Val {
     // anything else is computed, so the value the caller just produced is not reloaded; word 1 is
     // the vtable of the (interface, concrete) pair, a static symbol.
     pair := dyn_pair_slots(&mut c);
+    c.mir_cov += 1;
     get(&mut c, v.t, "%rax");
     dyn_pair_word(&mut c, pair, 0, "%rax");
     vt := vtable_symbol(&mut c, id, referent);
@@ -21223,6 +21224,12 @@ fn borrow_dyn(c: &mut C, v: Val, expected: u64) -> Val {
     dyn_pair_word(&mut c, pair, 1, "%rax");
     dyn_pair_handle(&mut c, pair);
     handle := borrow_dyn_handle(&mut c, v, expected);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mut vtslot := fresh(&mut c);
+        mir_bridge::emit_global_addr(&mut c.mb, vtslot, vt.copy(), 0);
+        mir_bridge::emit_dyn_pair(&mut c.mb, handle, v.t, vtslot, 0);
+    }
     return val(handle, expected);
 }
 // `&d`: an owned object's cell is the data word itself and word 1 is its vtable, so the pair is made
@@ -21263,11 +21270,21 @@ fn borrow_owned_dyn(c: &mut C, v: Val, expected: u64) -> Val {
     // The reference points at the owned object's word, which is its cell: that cell is word 0 of the
     // pair (an `&T`-shaped data pointer - the cell's address is the address of cell[0], the value)
     // and its vtable is cell[1], at `+8`.
+    c.mir_cov += 1;
     get(&mut c, v.t, "%rax");
     o(&mut c, "movq (%rax),%r10\nmovq 8(%r10),%rax\n");
     pair := dyn_pair_of_words(&mut c, "%r10", "%rax");
     dyn_pair_handle(&mut c, pair);
     handle := borrow_dyn_handle(&mut c, v, expected);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+        mut cellslot := fresh(&mut c);
+        mut vtslot := fresh(&mut c);
+        mir_bridge::emit_deref_load(&mut c.mb, cellslot, v.t, t_p8, 0);
+        mir_bridge::emit_byte_offset_load(&mut c.mb, vtslot, cellslot, 8, t_p8, false, 0);
+        mir_bridge::emit_dyn_pair(&mut c.mb, handle, cellslot, vtslot, 0);
+    }
     return val(handle, expected);
 }
 // A borrowed interface object is a `DynPair` (docs/design/fat-dyn.md): 16 bytes, 8-aligned, word 0 the
