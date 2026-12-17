@@ -24,12 +24,14 @@ function descriptors(flags, order) {
   for (const which of order) {
     const cwd = join(base, which);
     mkdirSync(cwd, { recursive: true });
-    writeFileSync(join(cwd, 'a.grl'), `error Bad { No }
-fn may(f:bool)->!u64 { if f { return Bad::No; } return 1; }
+    writeFileSync(join(cwd, 'a.grl'), `@derive(Error)
+enum Bad { No }
+fn may(f: bool) -> Bad!u64 { if f { return Bad::No; } return 1; }
 fn main(){ ${which === 'b' ? 'println(0);' : ''} println(may(false) ?? 0); }
 `);
     const log = check(cwd, join(base, 'store'), flags, which === 'b' ? '0\n1' : '1');
-    if (which === order[1]) assert.match(log, /body record: 1 bodies applied from it, 2 noted/, log);
+    // may and the derived Error.message are unchanged; main alone must be rebuilt.
+    if (which === order[1]) assert.match(log, /body record: 2 bodies applied from it, 3 noted/, log);
   }
 }
 

@@ -1434,7 +1434,7 @@ function proveCheckNeedsNoCc() {
   assert.equal(checked.status, 0, `grail check with no working cc: ${checked.stdout}${checked.stderr}`);
   assert.ok(!`${checked.stdout}${checked.stderr}`.includes('cc was called'), 'grail check called cc');
   const bad = join(dir, 'bad.grl');
-  writeFileSync(bad, 'LIMIT := boom();\nfn boom() -> u64 {\n    mut x: u8 = 250;\n    x += 10;\n    return x.u64();\n}\nfn main() -> u64 {\n    return LIMIT;\n}\n');
+  writeFileSync(bad, 'static LIMIT: u64 = @boom();\nfn boom() -> u64 {\n    mut x: u8 = 250;\n    x += 10;\n    return x.u64();\n}\nfn main() -> u64 {\n    return LIMIT;\n}\n');
   const verdicts = ['check', 'build'].map(command => {
     rmSync(join(dir, '.work'), { recursive: true, force: true });
     const run = spawnSync(compiler, [command, bad], { cwd: dir, encoding: 'utf8', env, timeout: 600_000 });

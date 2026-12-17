@@ -25,7 +25,7 @@ function check(source, error = null) {
 
 const read = 'use dep; fn main(){x:=dep::X;}';
 for (const vis of ['', 'pub ', '']) {
-  put('dep.grl', `module dep; pub fn f(){} ${vis}X := 7;`);
+  put('dep.grl', `module dep; pub fn f(){} ${vis}const X: u64 = 7;`);
   check(read, vis ? null : /error\[E00(?:17|02)\]: .*`X`/);
 }
 put('dep.grl', 'module dep;\npub fn v()->u64{1}\nfn h(){}\npub(crate) fn w(){}');
