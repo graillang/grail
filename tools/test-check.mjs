@@ -44,7 +44,7 @@ const longCases = new Set([
   'mutex-no-lost-wakeup-stress', 'sync-condition-ping-pong-no-lost-wakeup', 'drop-deep-list-loop',
   'drop-deep-option-loop', 'drop-deep-vector-loop', 'drop-left-deep-tree', 'drop-left-deep-both-sides',
   'sync-lock-pair-opposite-orders', 'pool-failure-reports-lowest-piece', 'drop-deep-vector-first-element',
-  'drop-deep-vector-word-elements',
+  'drop-deep-vector-word-elements', 'task-100k-spawn-join-checksum',
 ]);
 // Cases longer than even the long budget, with why: outside the checked subset by their size.
 const tooLong = new Map([
