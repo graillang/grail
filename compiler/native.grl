@@ -1328,8 +1328,6 @@ struct C {
     drop_names: u8[][],
     // By interned type: 1 once the drop walk has emitted its helper or found it emitted (emit_drops).
     drop_walked: u64[],
-    // A drop helper's symbol by interned type (drop_ref_name).
-    drop_names_by_ty: u8[][],
     // framable's answer by type (0 not asked, 1 no, 2 yes), and layout_bits' nesting depth.
     framable_memo: u64[],
     // Per type: 1 when no type parameter occurs in it (bind_types returns it as it is), 2 when one
@@ -10866,18 +10864,9 @@ fn drop_ref_name(c: &mut C, ty: u64) -> u8[] {
     ty := closure_record(&mut c, ty);
     fn_reg_drop(&mut c, ty);
     c.drop_refs.push(ty);
-    // The helper's name is a function of the type alone (a hash of its key), asked at every drop:
-    // spelled once per type and remembered.
-    if (ty < c.drop_names_by_ty.len()) && (c.drop_names_by_ty[ty].len() != 0) {
-        return c.drop_names_by_ty[ty].copy();
-    }
     rec := c.fn_rec.replace(0);
     name := drop_symbol(&mut c, ty);
     c.fn_rec = rec;
-    while c.drop_names_by_ty.len() <= ty {
-        c.drop_names_by_ty.push(u8[]);
-    }
-    c.drop_names_by_ty[ty] = name.copy();
     return name;
 }
 // A call to a type's drop helper: the `Drop` reached through the compiler's glue is a real edge.
@@ -30731,7 +30720,6 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         drop_refs: copy_numbers(&s.drop_refs),
         drop_names: u8[][],
         drop_walked: u64[],
-        drop_names_by_ty: u8[][],
         framable_memo: copy_numbers(&s.framable_memo),
         ty_closed: s.ty_closed.copy(),
         wty_bytes: u8[][],
@@ -33287,19 +33275,13 @@ fn func(c: &mut C, pass: u64, public: u64) {
             c.closures.pop() ?? panic("c.closures is not empty");
         }
         closure_index_sync(&mut c);
-        while specs_mark < c.specs.len() {
-            discard_spec(&mut c);
-        }
-        while retry_drop_mark < c.drop_refs.len() {
-            c.drop_refs.pop() ?? panic("c.drop_refs is not empty");
-        }
+        discard_requests(&mut c, specs_mark, retry_drop_mark);
         // The retried body creates its closures again, so their ordinals start where they did.
         c.spec_closures = spec_closure_mark;
         c.fn_closures = fn_closure_count_mark;
         c.retry = 0;
         c.tolerant = 0;
-        if mir_opened { _ := mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
-        if mir_opened { _ := mir_bridge::end_func(&mut c.mb, false); mir_opened = false; }
+        if mir_opened { _ := mir_bridge::end_func(&mut c.mb, false); }
         c.attempts = c.attempts + 1;
         c.pos = position;
         func(&mut c, pass, public);
@@ -52358,16 +52340,27 @@ fn special_key(c: &mut C, index: u64) -> u8[] {
     iface_ws(&mut out, layout);
     return out;
 }
-// Symbols are an index only. Retain the bytes to compare on every symbol hit,
-// including replays that interned equivalent environments under different IDs.
-fn discard_spec(c: &mut C) {
-    c.specs.pop() ?? panic("c.specs is not empty");
-    if c.specs.len() < c.instance_keys.len() {
-        c.instance_keys.pop() ?? panic("c.instance_keys is not empty");
-        c.instance_names.pop() ?? panic("c.instance_names is not empty");
+// Naming a drop helper may have queued a generic Drop implementation. A retry
+// or expression probe discards that request, so a cached name must not suppress
+// the next request. Only revisit types named by the discarded part of the body.
+fn discard_requests(c: &mut C, specs: u64, drops: u64) {
+    while specs < c.specs.len() {
+        c.specs.pop() ?? panic("c.specs is not empty");
+        if c.specs.len() < c.instance_keys.len() {
+            c.instance_keys.pop() ?? panic("c.instance_keys is not empty");
+            c.instance_names.pop() ?? panic("c.instance_names is not empty");
+        }
+    }
+    while drops < c.drop_refs.len() {
+        ty := c.drop_refs.pop() ?? panic("c.drop_refs is not empty");
+        if ty < c.drop_names.len() {
+            c.drop_names[ty] = u8[];
+        }
     }
     return;
 }
+// Symbols are an index only. Retain the bytes to compare on every symbol hit,
+// including replays that interned equivalent environments under different IDs.
 fn special_name(c: &mut C, index: u64) -> u8[] {
     while c.instance_names.len() <= index {
         c.instance_names.push(u8[]);
@@ -62915,12 +62908,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &u8[][], params: &u64[]) -> 
         c.closures.pop() ?? panic("c.closures is not empty");
     }
     closure_index_sync(&mut c);
-    while specs_mark < c.specs.len() {
-        discard_spec(&mut c);
-    }
-    while drop_refs_mark < c.drop_refs.len() {
-        c.drop_refs.pop() ?? panic("c.drop_refs is not empty");
-    }
+    discard_requests(&mut c, specs_mark, drop_refs_mark);
     c.fn_rec = saved_fn_rec;
     c.fn_uses = saved_fn_uses;
     c.fn_closures = saved_fn_closures;
@@ -92446,7 +92434,6 @@ pub fn main() -> u64 {
         drop_refs: u64[],
         drop_names: u8[][],
         drop_walked: u64[],
-        drop_names_by_ty: u8[][],
         framable_memo: u64[],
         ty_closed: u8[],
         wty_bytes: u8[][],

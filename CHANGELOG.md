@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Keep uncached and warm builds in the same order when the compiler
+  retries a body that needs a generic destructor.
+
 - Have `just gate` fail on a missing or failed leg, not just write a report.
   Check the gate manifests in lint. Run Abundance parity and the `ab-engine*`
   recipes in the separate Abundance checkout, not in Grail.
