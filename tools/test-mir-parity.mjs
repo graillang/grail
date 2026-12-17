@@ -49,6 +49,16 @@ for (const c of cases) {
 const backends = backend === "both" ? ["mir-llvm", "mir-native"] : [backend];
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "grail-mir-parity-"));
 
+// Like test-native, put standard-library fixtures inside the trusted module root.
+const std = path.join(tmpRoot, "lib");
+fs.mkdirSync(std);
+for (const source of ["lib", "tests/std"]) {
+  for (const file of fs.readdirSync(path.join(ROOT, source))) {
+    if (!file.endsWith(".grl") || (source === "tests/std" && file === "core.grl")) continue;
+    fs.copyFileSync(path.join(ROOT, source, file), path.join(std, file));
+  }
+}
+
 async function runPool(items, concurrency, fn) {
   let idx = 0;
   const out = new Array(items.length);
@@ -73,20 +83,32 @@ for (const bk of backends) {
   const skipHist = new Map();
   const failures = [];
 
-  await runPool(selected, jobs, async (c, idx) => {
+  const applicable = selected.filter(c => !c.backends || c.backends.includes(bk));
+  await runPool(applicable, jobs, async (c, idx) => {
     const dir = path.join(tmpRoot, `${bk}_${idx}`);
     fs.mkdirSync(dir, { recursive: true });
     const srcPaths = [];
     if (c.source) {
-      const p = path.join(dir, "main.grl");
+      const p = path.join(dir, "input.grl");
       fs.writeFileSync(p, c.source);
       srcPaths.push(p);
-    } else {
-      for (const f of c.files) srcPaths.push(path.join(ROOT, f));
+    }
+    for (const f of c.files ?? []) {
+      const parent = path.dirname(f);
+      if (parent === "lib" || parent === "tests/std") srcPaths.push(path.join(std, path.basename(f)));
+      else {
+        const staged = path.join(dir, `${srcPaths.length}-${path.basename(f)}`);
+        fs.copyFileSync(path.join(ROOT, f), staged);
+        srcPaths.push(staged);
+      }
+    }
+    for (const file of [...(c.data ?? []), ...(c.roots ?? []), ...(c.project ?? [])]) {
+      fs.copyFileSync(path.join(ROOT, file), path.join(dir, path.basename(file)));
     }
     const binPath = path.join(dir, "out_bin");
     const cmd = [grailBin, "build", `--backend=${bk}`, "--mir-stats", "--no-cache"];
-    if (srcPaths.some((p) => p.includes("/compiler/"))) cmd.push("--module-root", path.join(ROOT, "compiler"));
+    cmd.push("--module-root", std, `--overflow=${c.overflow ?? "checked"}`);
+    if (c.roots || c.project) cmd.push("--module-root", dir);
     if (strict) cmd.push("--mir-strict");
     cmd.push("-o", binPath, ...srcPaths);
 
@@ -116,6 +138,7 @@ for (const bk of backends) {
       return;
     }
 
+    if (c.compileOnly) { passed++; return; }
     const rproc = Bun.spawn([binPath], { cwd: dir, stdout: "pipe", stderr: "pipe", env: { ...process.env, SDL_AUDIODRIVER: "dummy" } });
     const [rout, rerr] = await Promise.all([
       new Response(rproc.stdout).text(),
@@ -125,7 +148,7 @@ for (const bk of backends) {
 
     const wantAbort = Boolean(c.abort || c.trap || c.signal);
     const wantExit = c.exit !== undefined ? c.exit : (c.status !== undefined ? c.status : 0);
-    const okExit = wantAbort ? (rcode !== 0) : (rcode === wantExit);
+    const okExit = c.signal ? rproc.signalCode === c.signal : wantAbort ? rcode !== 0 : rcode === wantExit;
     const okOut = c.stdout !== undefined ? rout === c.stdout : true;
     if (okExit && okOut) {
       passed++;
@@ -134,7 +157,7 @@ for (const bk of backends) {
       failures.push({
         name: c.name,
         stage: "run",
-        detail: `exit=${rcode} (want ${wantExit}) out=${JSON.stringify(rout.slice(0, 120))} (want ${JSON.stringify((c.stdout || "").slice(0, 120))}) err=${rerr.slice(0, 160)}`,
+        detail: `exit=${rproc.signalCode ?? rcode} (want ${c.signal ?? wantExit}) out=${JSON.stringify(rout.slice(0, 120))} (want ${JSON.stringify((c.stdout || "").slice(0, 120))}) err=${rerr.slice(0, 160)}`,
       });
     }
   });
@@ -143,10 +166,10 @@ for (const bk of backends) {
   const pct = (totalLowered + totalSkipped) > 0
     ? ((100 * totalLowered) / (totalLowered + totalSkipped)).toFixed(1)
     : "0.0";
-  console.log(`[${bk}] passed=${passed} failed=${failed} / ${selected.length} (${elapsed}s) | MIR funcs: lowered=${totalLowered} skipped=${totalSkipped} (${pct}%)`);
+  console.log(`[${bk}] passed=${passed} failed=${failed} / ${applicable.length} (${elapsed}s) | MIR funcs: lowered=${totalLowered} skipped=${totalSkipped} (${pct}%)`);
   if (failures.length > 0) {
     anyFailed = true;
-    for (const f of failures.slice(0, 15)) {
+    for (const f of failures) {
       console.log(`  FAIL [${f.stage}] ${f.name}: ${f.detail.replace(/\n/g, " | ")}`);
     }
   }
