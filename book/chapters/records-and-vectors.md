@@ -140,7 +140,7 @@ numbers.
   a value is refused, and `N` is a positive constant.
 - **Indexing.** `a[i]`, `a[i] = x`, `a[i] += x`, `&a[i]`, `&mut a[i]` and `m[i][j]` work as on a
   vector. An index the compiler can prove is below `N` - a `for i in N` loop, `for i in a.len()`, a
-  refined `i: u64 where i < N`, a literal - has no check; a literal past the end is a compile
+  refined `i: u64 requires i < N`, a literal - has no check; a literal past the end is a compile
   error. Any other index is one compare against the constant `N`, and a failure stops the program
   with `index 7 out of bounds for length 4` and where.
 - **`a.len()`** is the constant `N`. `for x in &a` and `for x in &mut a` borrow each element, as for a

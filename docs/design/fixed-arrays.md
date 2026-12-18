@@ -122,7 +122,7 @@ a separator). One spelling for both Grail and C arrays.
 ## 4. Checks
 
 - **No check** when the prover has `i < N`: `for i in N` / `for i in a.len()`, a refined index
-  `i: u64 where i < N`, a constant index (checked against `N` at compile time; an out-of-range
+  `i: u64 requires i < N`, a constant index (checked against `N` at compile time; an out-of-range
   constant is a compile error), a dominating `if i < N` / `assert`.
 - **Otherwise one compare against the constant, no length load**: a new leaf pseudo-op beside
   rt_slot4/rt_slotw (O:1126-1160, I:893-935), `rt_aslot` (checked) / `rt_aslotu` (proved), arguments

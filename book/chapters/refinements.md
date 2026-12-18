@@ -1,14 +1,14 @@
 # Refinements: invariants the compiler checks
 
 A refinement is a predicate a value must satisfy, written where the value enters. On a parameter and
-on a record field it is `where`; on a result it is `ensures`, with `result` naming the value on its
-way out:
+on a record field it is `requires`; on a result it is `ensures`, with `result` naming the value on
+its way out:
 
 ```grl
-fn sample(v: &f32[], i: u64 where i < v.len()) -> f32 { ... }      // i is in bounds
-fn upload(buf: &u8[], align: u64 where align % 16 == 0) { ... }     // GPU alignment
-struct Ray { t_max: f32 where t_max.is_finite() && t_max > 0.0 }    // no unbounded rays
-fn normalize(x: f32 where x.is_finite()) -> f32 ensures result.is_finite() { ... }
+fn sample(v: &f32[], i: u64 requires i < v.len()) -> f32 { ... }      // i is in bounds
+fn upload(buf: &u8[], align: u64 requires align % 16 == 0) { ... }     // GPU alignment
+struct Ray { t_max: f32 requires t_max.is_finite() && t_max > 0.0 }    // no unbounded rays
+fn normalize(x: f32 requires x.is_finite()) -> f32 ensures result.is_finite() { ... }
 ```
 
 Each one is an obligation. A call owes every parameter's predicate, with the arguments substituted; a
@@ -54,11 +54,11 @@ A subtraction whose operands the facts order (`hi - lo` with `lo <= hi`,
 computes a width be `@no_panic`.
 
 ```grl
-fn get(v: &u64[], i: u64 where i < v.len()) -> u64 {
+fn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {
     v[i] // no bounds check: the entry said i < v.len()
 }
 
-fn second(v: &u64[], j: u64 where j < v.len()) -> u64 {
+fn second(v: &u64[], j: u64 requires j < v.len()) -> u64 {
     k := j; // k == j
     get(v, k) // and j < v.len(), so k < v.len()
 }
@@ -100,8 +100,8 @@ mutable borrow of a refined field is refused, because a write through it would s
 
 ```grl
 struct Batch {
-    size: u64 where size > 0,
-    items: u64[] where items.len() <= 64
+    size: u64 requires size > 0,
+    items: u64[] requires items.len() <= 64
 }
 
 fn grow(b: &mut Batch) {
@@ -117,7 +117,7 @@ A predicate may relate fields of the same record:
 ```grl
 struct Span {
     lo: u64,
-    hi: u64 where lo <= hi
+    hi: u64 requires lo <= hi
 }
 ```
 
@@ -236,7 +236,7 @@ does, and the compiler proves it over everything the function can reach:
 fn sum(v: &u64[]) -> u64 { ... }        // no heap allocation, in it or in anything it calls
 
 @no_panic
-fn get(v: &u64[], i: u64 where i < v.len()) -> u64 {
+fn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {
     return v[i];                          // no runtime check is left that could fail
 }
 

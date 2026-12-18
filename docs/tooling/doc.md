@@ -29,7 +29,7 @@ declaration documents the module, not that first declaration.
 ## What it documents
 
 - **Functions**: the signature as written (type parameters, parameters, result), the refinement
-  clauses it carries (`where` on a parameter, `ensures` on the result), and the claims it makes
+  clauses it carries (`requires` on a parameter, `ensures` on the result), and the claims it makes
   (`@no_alloc`, `@no_panic`, `@strict`).
 - **Records, enums and interfaces**: the fields or variants with their types and their own doc
   comments, and - for an interface - each method's signature.

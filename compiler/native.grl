@@ -167,7 +167,7 @@ struct Field {
     // `pub field:` 1, `pub(crate) field:` 2, 0 when written without either (grail-0.4.0-spec.md,
     // 1.5). Carried through interfaces for both named and omitted fields.
     vis: u64,
-    // `field: T where P`: the field's predicate, or no_pred() when it has none.
+    // `field: T requires P`: the field's predicate, or no_pred() when it has none.
     pred: Pred,
     // `field: T = expr`: the field's default value expression, or no_pred() when it has none.
     dflt: Pred
@@ -246,7 +246,7 @@ struct Func {
     body: u8[],
     // Type parameter names for diagnostics only, in bounds order. Not part of the interface.
     tnames: u8[][],
-    // `p: T where P`, one per parameter in order, and `-> T ensures P` for the result.
+    // `p: T requires P`, one per parameter in order, and `-> T ensures P` for the result.
     ppreds: Pred[],
     rpred: Pred,
     // The parameters' source names, parallel to `ppreds`: a call site needs them to put the
@@ -12494,8 +12494,8 @@ fn expect(c: &mut C, s: &[u8]) {
     return;
 }
 // ---- refinement predicates (docs/design/refinements.md) ------------------------------------------
-// `p: T where P` and `-> T ensures P` keep P as a token range in the file it was written in - a
-// source file, or the virtual source an interface carries. Nothing is parsed at the declaration: the
+// `p: T requires P` (and a field's `f: T requires P`) and `-> T ensures P` keep P as a token range
+// in the file it was written in - a source file, or the virtual source an interface carries. Nothing is parsed at the declaration: the
 // obligation compiles the expression where the value enters (a call site, a record literal, a
 // `return`), with the names bound to the values there.
 //
@@ -13392,7 +13392,7 @@ fn slot_record_decl(c: &mut C, ty: u64) -> u64 {
     }
     return ty_arg(&mut c, t);
 }
-// `field: T where P` at the value's entry into a record: a literal must establish every refined
+// `field: T requires P` at the value's entry into a record: a literal must establish every refined
 // field it fills, so `Ray { t_max: x }` is where the ray's invariant is owed.
 fn ref_field(c: &mut C, d: u64, k: u64, slot: u64, term: &[u8], pos: u64) {
     f := c.decls[d].first + k;
@@ -26216,11 +26216,14 @@ fn decl(c: &mut C, pass: u64) {
                 ty_at := c.pos;
                 ty = parse_type(&mut c);
                 refuse_unboxed_erasure(&mut c, ty, true, ty_at, "a field");
-                // `field: T where P`: the field's refinement (docs/design/refinements.md).
-                if is(&mut c, "where") {
+                // `field: T requires P`: the field's refinement (docs/design/refinements.md).
+                if is(&mut c, "requires") {
                     advance(&mut c);
                     fp = field_pred_scan(&mut c);
                     ref_field_pred_rules(&mut c, f, ty, fp.lo, fp.hi, at_field);
+                } else if is(&mut c, "where") {
+                    diag_help(&mut c, "write `field: T requires P`, as in `hi: u64 requires lo <= hi`");
+                    fail(&mut c, "`where` is only for type bounds; a field predicate needs `requires`");
                 }
                 if eat(&mut c, "=") {
                     fd = field_default_scan(&mut c);
@@ -32468,11 +32471,14 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 diag_help(&mut c, "take `&T`, `&[T]`, `Fn<pure>`, or a value parameter instead; local `mut` bindings inside a `@pure` function are allowed");
                 fail_at(&mut c, at_param, "a `@pure` function cannot take a mutable reference or `FnMut` parameter");
             }
-            // `p: T where P`: the parameter's refinement (docs/design/refinements.md).
+            // `p: T requires P`: the parameter's refinement (docs/design/refinements.md).
             mut pp := no_pred();
-            if (shorthand == 0) && is(&mut c, "where") {
+            if (shorthand == 0) && is(&mut c, "requires") {
                 advance(&mut c);
                 pp = pred_scan(&mut c, ",", ")");
+            } else if (shorthand == 0) && is(&mut c, "where") {
+                diag_help(&mut c, "write `p: T requires P`, as in `i: u64 requires i < n`");
+                fail(&mut c, "`where` is only for type bounds; a parameter predicate needs `requires`");
             }
             // `p: T = value`: what the parameter takes when a call leaves it out. Kept as its own
             // token range and compiled at the call site, exactly as a predicate is compiled where
@@ -32618,10 +32624,13 @@ fn func(c: &mut C, pass: u64, public: u64) {
         }
     }
     // Function-signature contracts: zero or more `requires <bool_expr>` / `ensures <bool_expr>` clauses.
-    while is(&mut c, "requires") || is(&mut c, "ensures") {
+    while is(&mut c, "requires") || is(&mut c, "ensures") || is(&mut c, "where") {
         if eat(&mut c, "requires") {
             rp := contract_pred_scan(&mut c);
             ppreds.push(rp);
+        } else if is(&mut c, "where") {
+            diag_help(&mut c, "write `requires <predicate>` before the body for a precondition, or `ensures <predicate>` after the result type for a result predicate");
+            fail(&mut c, "`where` is only for type bounds; a function contract predicate needs `requires` or `ensures`");
         } else {
             advance(&mut c);
             ep := contract_pred_scan(&mut c);
@@ -45800,7 +45809,7 @@ fn fx_bounded_loop(c: &mut C, n: u64) {
         mut msg := copy_bytes("the bound `");
         push_bytes(&mut msg, bound);
         push_bytes(&mut msg, "` is neither a constant nor bounded by a refinement of this function");
-        mut hint := copy_bytes("add `where ");
+        mut hint := copy_bytes("add `requires ");
         push_bytes(&mut hint, bound);
         push_bytes(&mut hint, " <= ");
         push_bytes(&mut hint, decimal_bytes(n));
@@ -46027,7 +46036,7 @@ fn fx_bounded_for(c: &mut C, n: u64, start: u64) {
     return;
 }
 // The iterations a `while` condition allows: `i < K` and `i <= K` with a constant `K`, or a parameter
-// the enclosing function's `where` bounds (`n: u64 where n <= 16`). 0 when neither holds.
+// the enclosing function's refinement bounds (`n: u64 requires n <= 16`). 0 when neither holds.
 fn fx_bound_value(c: &mut C, bound: &[u8], rel: u64) -> u64 {
     inclusive := (rel == 1) || (rel == 3);
     if pv_digits(bound) {
@@ -64060,6 +64069,10 @@ fn closure_literal(c: &mut C) -> Val {
                 mut ty := 0;
                 if eat(&mut c, ":") {
                     ty = parse_type(&mut c);
+                    if is(&mut c, "where") {
+                        diag_help(&mut c, "write `p: T requires P`, as in `i: u64 requires i < n`");
+                        fail(&mut c, "`where` is only for type bounds; a parameter predicate needs `requires`");
+                    }
                     if !fn_form && is(&mut c, "!") {
                         fail(&mut c, "group a result type inside closure bars: write `|x: (E!T)|`");
                     }

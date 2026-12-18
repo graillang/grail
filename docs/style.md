@@ -18,7 +18,7 @@ syntax rule only after a reseed.
 2. **Make costs and failures visible.** Allocation (`^v`, `with_capacity`, `f"..."`), boxing
    (`^dyn`), copies (`.copy()`, `.clone()`), wrapping (`wrap_add`), traps (`expect("why")`) and
    unchecked code (`unsafe`) are written where they happen.
-3. **Let the checker carry invariants.** Private fields, refinements (`where i < v.len()`), typed
+3. **Let the checker carry invariants.** Private fields, refinements (`requires i < v.len()`), typed
    errors and effect claims are cheaper than comments that ask the reader to be careful.
 4. **Concise, not cryptic.** Name a constant instead of writing `58`; split a function before it
    needs a map.

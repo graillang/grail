@@ -210,7 +210,7 @@ Rules:
 
 ```grl
 // lib/simd.grl - written in Grail, no new builtin
-pub fn zip_apply8(xs: (&mut [f32]), ys: (&[f32]) where ys.len() == xs.len(),
+pub fn zip_apply8(xs: (&mut [f32]), ys: (&[f32]) requires ys.len() == xs.len(),
                   wide: Fn(f32x8, f32x8) -> f32x8, narrow: Fn(f32, f32) -> f32) -> unit {
     n := xs.len();
     mut i = 0;
@@ -220,7 +220,7 @@ pub fn zip_apply8(xs: (&mut [f32]), ys: (&[f32]) where ys.len() == xs.len(),
     }
     while i < n { xs[i] = narrow(xs[i], ys[i]); i += 1; }
 }
-pub fn dot(xs: (&[f32]), ys: (&[f32]) where ys.len() == xs.len()) -> f32 {
+pub fn dot(xs: (&[f32]), ys: (&[f32]) requires ys.len() == xs.len()) -> f32 {
     n := xs.len();
     mut acc = f32x8::splat(0.0);
     mut i = 0;
@@ -331,7 +331,7 @@ AoS is what flat arrays give: `Particle[]` with inline elements. SoA is a record
 ```grl
 pub struct Particles {
     x: f32[], y: f32[], z: f32[],
-    vx: f32[] where vx.len() == x.len(),
+    vx: f32[] requires vx.len() == x.len(),
     life: u32[],
 }
 ```
