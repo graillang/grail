@@ -28,6 +28,28 @@ syntax rule only after a reseed.
 7. **Measure both speeds.** Check build time and run time separately; a spelling change should
    not add work on the hot path. See the [decision record](design/simplification.md).
 
+When a postfix chain does not fit in 100 columns, `grail fmt` keeps the head on the first line and
+puts one `.step` per indented line. A `??` fallback moves to its own line too, and a comment between
+steps stays with its step while the rest of the chain keeps that continuation indent. A chain that
+fits stays on one line.
+
+```grl
+// Before
+trimmed := request.headers().get("content-type").unwrap_or("text/plain").split(';').first().trim();
+port := config.primary_endpoint().port_number().checked_u16() ?? default_connection_port_when_missing;
+
+// After
+trimmed := request
+    .headers()
+    .get("content-type")
+    .unwrap_or("text/plain")
+    .split(';')
+    .first()
+    .trim();
+port := config.primary_endpoint().port_number().checked_u16()
+    ?? default_connection_port_when_missing;
+```
+
 ## Naming
 
 | Kind | Style | Example |
