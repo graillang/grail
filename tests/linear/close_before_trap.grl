@@ -1,0 +1,36 @@
+// A worker may acquire a lock, release it, then fail. The surviving parent can immediately
+// take the lock again. Merely deferring the close until after the panic cannot do this.
+use fs;
+
+fn worker() -> u64 {
+    mut file := fs::create(b"grail-close-first/lock").expect("create in fresh directory");
+    locked := file.lock(true, true);
+    file.close().expect("close before failing");
+    if !(locked ?? false) {
+        return 0;
+    }
+    panic("after close");
+}
+
+fn main() -> !() {
+    dir := b"grail-close-first";
+    fs::create_dir(dir)?;
+    defer fs::remove_dir(dir).ignore();
+    path := b"grail-close-first/lock";
+    defer fs::remove_file(path).ignore();
+    outcome := task_scope(|scope| scope.spawn(worker).try_join());
+    match outcome {
+        _: u64 => {
+            panic("worker did not take the lock");
+        },
+        failure: TaskFailure => {
+            assert(failure.message == "after close");
+        },
+    }
+    mut next := fs::open(path)?;
+    locked := next.lock(true, true);
+    next.close().expect("release lock");
+    assert(locked?);
+    println("relocked");
+    ()
+}

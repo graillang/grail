@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Clarify that `fs::File` must be closed on normal exits, not on an abandoned
+  stack. Build the advisory lock flags without a spurious overflow check.
+
 - Record the pre-1.0 audit closure ledger with reproducible compiler and application checks,
   explicit compatibility notes and remaining platform, hardware and release limits. Update
   the documented current interface format to 25.

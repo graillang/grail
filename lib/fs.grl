@@ -664,8 +664,9 @@ pub fn write_atomic(path: &[u8], data: &[u8]) -> Error!() {
 
 // ---- open files --------------------------------------------------------------------------------
 
-// An open file, from `open` or `create`. It is linear: the descriptor is released exactly once, by
-// `close`, and a `File` that would be dropped without it is a compile error (E6202), never a leak.
+// An open file, from `open` or `create`. Every normal path must pass it on or consume it with
+// `close` (E6202). A trap skips cleanup, even `defer`. To recover from a worker trap, keep the
+// file in the parent and lend it to the worker, or close it before the work that can trap.
 pub struct File: linear {
     fd: u64,
     path: u8[]
@@ -722,14 +723,9 @@ impl File {
     // `nonblock` the call waits for a held lock. The answer is true when this call took the lock and
     // false when a non-blocking request met one already held (EWOULDBLOCK).
     pub fn lock(&mut self, exclusive: bool, nonblock: bool) -> Error!bool {
-        mut operation := 1;
-        if exclusive {
-            operation = 2;
-        }
-        if nonblock {
-            operation = operation + 4;
-        }
-        code := host::flock(self.fd, operation);
+        mode := if exclusive { 2 } else { 1 };
+        flags := if nonblock { mode | 4 } else { mode };
+        code := host::flock(self.fd, flags);
         if code == 0 {
             return true;
         }
