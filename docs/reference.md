@@ -642,8 +642,11 @@ impl Receipt {
   silently is a compile error (E6202).
 - A linear type cannot implement `Drop`, and an `error` type cannot be linear.
 - Generic parameters accept linear types only when declared `T: linear` (E6201).
-- Standard OS handles (`fs::File`, `net::TcpStream`, `socket::Stream`, `tls::TlsStream`,
-  `process::Child`) are linear and are consumed by `.close()` / `.wait()`.
+- Standard OS handles (`fs::File`, `socket::Stream`, `socket::Listener`, `socket::Datagram`,
+  `tls::TlsStream`, `process::Child`) are linear and are consumed by `.close()` / `.wait()`.
+  `socket` is the public TCP/UDP API over IPv4 and IPv6; `net` is a runtime-internal/advanced
+  IPv4-only transport kept for static-link builds (its `TcpStream`/`TcpListener` follow the same
+  linear ownership rules).
 
 ### Drop Order
 

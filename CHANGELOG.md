@@ -15,6 +15,13 @@
   Its module header, the reference, stability table and numbers chapter say so; no functions were
   removed.
 
+- **Breaking — TLS now uses the public `socket` API:** `tls::TlsClient::connect` accepts an IPv4 or
+  IPv6 literal and connects through `socket::connect`; `connect_over` now consumes a
+  `socket::Stream` instead of `net::TcpStream`. `socket` is documented as the public TCP/UDP API
+  over IPv4 and IPv6, while `net` is marked runtime-internal/advanced (kept for its host-backed,
+  no-libc static-link transport). Module headers, the reference, stability table and standard
+  library chapter follow; in-tree `net` tests still exercise that transport.
+
 - `grail fmt` lays out a long postfix chain with the head on the first line and one indented
   `.step` per line, a `??` fallback on its own line, and a chain that fits stays on one line.
   Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps
