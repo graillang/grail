@@ -362,6 +362,9 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
   `x.count_ones()`, `x.leading_zeros()`, `x.trailing_zeros()`, `x.to_string()`, plus signed
   `x.abs()`, `x.signum()`, `x.is_negative()`, `x.is_positive()`. SIMD float-to-int saturation uses
   `.sat_trunc_i32()`.
+- Integer `min` and `max`, integer and floating-point `clamp`, and the `f32` / `f64`
+  methods provided by `use math;` (such as `sin` and `pow`) declare `@no_alloc @no_block`.
+  These are not `@no_panic` promises: `clamp` still checks `lo <= hi`.
 
 ### Blocks, `if`/`else`, `if let`, and `let ... else`
 

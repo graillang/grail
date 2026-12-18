@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Declare `@no_alloc @no_block` on integer `min` / `max`, numeric `clamp`
+  and the floating-point methods in `math`. Clients can now rely on those
+  properties across upgrades rather than inferring them from today's bodies.
+  Bounds checks and floating-point behavior are unchanged.
+
 - Add `grail check --report effects[:FUNCTION]` to find checked promises
   that rely on another package's inferred behavior. The optional report
   names paths through local helpers, generic instances and destructors.

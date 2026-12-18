@@ -744,9 +744,13 @@ pub fn wrap<T>(x: T) -> T { x }
 `);
   writeFileSync(join(dir, 'api.grl'), `module api;
 use remote;
+use math;
 @no_block pub fn consume(v: remote::Handle) -> u64 { v.v }
 @no_block pub fn consume_again(v: remote::Handle) -> u64 { v.v }
-@no_alloc pub fn clamped(v: u64) -> u64 { v.clamp(0, 255) }
+@no_alloc @no_block pub fn clamped(v: u64) -> u64 { v.max(1).min(300).clamp(0, 255) }
+@no_alloc @no_block pub fn signal(v: f64) -> f64 { v.clamp(-1.0, 1.0).sin().pow(2.0) }
+@no_alloc @no_block pub fn channel(v: f32) -> f32 { v.clamp(-1.0, 1.0).cos().exp() }
+@no_alloc pub fn signed(v: f64) -> f64 { v.signum() }
 @no_alloc @no_panic @no_block @no_suspend @no_host @deterministic pub fn cross() -> u64 { remote::wrap(3) }
 `);
   const check = name => ['check', '--no-entry', '--module-root', '.', 'api.grl', '--report', name];
@@ -755,7 +759,8 @@ use remote;
   assert.match(text, /@no_block: api::consume -> remote::Handle\.drop .*\[2 callers\]/);
   assert.match(run(check('effects:api::consume_again'), dir).stdout, /@no_block: api::consume_again -> remote::Handle\.drop/);
   assert.doesNotMatch(text, /drop glue/);
-  assert.match(text, /@no_alloc: api::clamped -> u64::clamp/);
+  assert.match(text, /@no_alloc: api::signed -> f64::signum/);
+  assert.doesNotMatch(text, /api::(?:clamped|signal|channel) ->/);
   assert.equal(text.match(/api::cross -> remote::wrap<u64>/g)?.length, 6);
   for (const name of ['effects:', 'effects:missing', 'effects:remote::wrap', 'effects:remote::wrap<u8>']) {
     assert.notEqual(run(check(name), dir, false).status, 0);
@@ -763,7 +768,7 @@ use remote;
   for (const flag of ['--cache', '--watch', '--json']) {
     assert.equal(run([...check('effects'), flag], dir, false).status, 2);
   }
-  checks += 13;
+  checks += 14;
 }
 // `grail build --report checks`: every check left in the program's own functions, with its location
 // and kind; an index the prover settled is not among them.
