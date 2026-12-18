@@ -39,9 +39,9 @@ same bits on a laptop and on a 64-core server. When several pieces fail, the fai
 lowest-indexed piece's, whichever failed first.
 
 Determinism is opt-in. Inside a `@deterministic` function the compiler follows the callbacks of
-`pool::run`, `range`, `reduce`, `par_map`, `into_par_chunks`, `par_chunks_reduce`, `par_chunks_mut`,
-`par_chunks_mut_at` and `zip2`..`zip4` into their pieces and refuses any that synchronizes (atomics,
-locks, channels) or reads the outside world (clocks, I/O, randomness). Such a call's result, and its
+`pool::run`, `range`, `reduce`, `par_map`, `into_par_chunks`, `par_chunks_reduce`, `par_chunks_mut`
+and `zip2`..`zip4` into their pieces and refuses any that synchronizes (atomics, locks, channels) or
+reads the outside world (clocks, I/O, randomness). Such a call's result, and its
 failure, do not depend on the worker count or the schedule; an in-place form that fails leaves its
 slice partly written. `join`, `spawn`, tasks and threads make no determinism promise. See
 `docs/design/parallelism.md` and `docs/design/effects.md`.
@@ -61,8 +61,9 @@ costs ~100 ms through `into_par_chunks` costs ~44 ms here, as one job. Piece `k`
 `[k*grain, min(n, (k+1)*grain))`, so disjointness and coverage are arithmetic rather than a checked
 property. The `&mut` slice is the whole vector's loan, so no capture in the callback can
 reach that data, and the slice a callback holds has its own length, so an index past the chunk is a
-bounds check rather than a write into a neighbour. `data.par_chunks_mut(grain, f)` wraps it;
-`grain` is a `u64 where grain > 0`, so a zero grain is refused where it is written.
+bounds check rather than a write into a neighbour. `data.par_chunks_mut(grain, f)` wraps it,
+passing each piece's first index too: `f(base, piece)` has `piece[i] == data[base + i]`; `grain` is
+a `u64 where grain > 0`, so a zero grain is refused where it is written.
 
 {{example:pool-split-mut}}
 
@@ -85,8 +86,7 @@ pool::zip3(&mut pos[0..n], &vel[0..n], &mut life[0..n], 4096, |p: &mut [f32], v:
 });
 ```
 
-`xs.par_chunks_mut_at(grain, |base: u64, s: &mut [T]| { .. })` is `par_chunks_mut`
-with each piece's first index, so `s[i]` is `xs[base + i]`. `xs.par_chunks_reduce(grain, zero, leaf, merge)` is the read-only reduction: `leaf` per piece, the results folded in index order,
+`xs.par_chunks_reduce(grain, zero, leaf, merge)` is the read-only reduction: `leaf` per piece, the results folded in index order,
 so a floating-point sum has the same bits on one worker and on sixteen.
 
 `(left, right) := split_at_mut(s, mid)` cuts one exclusive slice into its two halves, `s[0..mid]` and
@@ -334,8 +334,8 @@ tasks it spawns are bounded.
 `host::read_file`, `host::write_file`
 and `host::command` inside a green task hand the blocking work to a dedicated OS thread and suspend
 the task until it finishes, so other tasks keep running. Foreign (`extern "C"`) calls are governed by their declaration: `blocking` yields the scheduler
-worker to a spare thread immediately, plain `extern "C"` hands off after 10 ms, and `nonblocking`
-(or `@no_block`) emits a bare C call (see [docs/reference.md](../../docs/reference.md#c-interop-extern-c)).
+worker to a spare thread immediately, plain `extern "C"` hands off after 10 ms, and `@no_block`
+on the declaration emits a bare C call (see [docs/reference.md](../../docs/reference.md#c-interop-extern-c)).
 Each `spawn` puts the task on the current worker's deque, and idle workers steal from each other's
 deques; there is one worker per CPU on every platform, Windows included. `host::worker_id()` returns
 the worker a task is running on (from 1, or 0 off a worker) and `host::workers()` the worker count,

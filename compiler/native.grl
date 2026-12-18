@@ -765,12 +765,10 @@ struct C {
     validating: u64,
     // Named-parameter count of the variadic extern call being lowered; 0 otherwise.
     ffi_fixed: u64,
-    // C symbols declared `extern "C" blocking`, and whether the call being emitted is one of them.
+    // C symbols declared `extern "C" blocking`, and the call being emitted's blocking mode:
+    // 0 plain, 1 `blocking`, 2 bare (the declaration claims `@no_block`).
     ffi_blocking: u8[][],
-    ffi_block_now: u64,
-    // C symbols declared `extern "C" nonblocking`: promised never to block, so their calls carry no
-    // foreign-call marker (a bare call, C-to-C cost) and the monitor never hands them off.
-    ffi_nonblocking: u8[][],
+    ffi_call_mode: u64,
     // Slots holding the address of a narrow (non-8-byte or f32) C-layout record field, paired
     // with the field type: stores and compound loads through them use the field's width.
     caddr: u64[],
@@ -27153,9 +27151,9 @@ fn ffi_emit_call(
         fixed = c.ffi_fixed;
     }
     c.ffi_fixed = 0;
-    block_mode := c.ffi_block_now.replace(0);
+    block_mode := c.ffi_call_mode.replace(0);
     blocking := block_mode == 1;
-    nonblocking := (block_mode == 2) || ((cfn_bounds & CALL_NO_BLOCK) != 0);
+    bare := (block_mode == 2) || ((cfn_bounds & CALL_NO_BLOCK) != 0);
     abi := ffi_abi(&mut c);
     x86 := abi < 2;
     nint := ffi_int_regs(abi);
@@ -27317,7 +27315,7 @@ fn ffi_emit_call(
     // block word 320 names), so the scheduler's monitor can give the worker away if the call holds
     // it for more than 10 ms (rt_sysmon). The word's address is kept in a slot of its own for the
     // exit; 0 there means "not on a worker".
-    marked := (!blocking) && (!nonblocking) && sched_hooks;
+    marked := (!blocking) && (!bare) && sched_hooks;
     mut mk := 0;
     if marked {
         mk = fresh(&mut c);
@@ -27537,12 +27535,12 @@ fn ffi_emit_call(
     } else {
         edges_before := c.fx_edge_from.len();
         call_out(&mut c, symbol);
-        // A C function: its edge says so (128), and one declared `nonblocking` says that too (64),
-        // which `@no_block` accepts.
+        // A C function: its edge says so (128), and one declared `@no_block` says that too (64),
+        // which `@no_block` callers accept.
         if edges_before < c.fx_edge_from.len() {
             last := c.fx_edge_from.len() - 1;
             c.fx_edge_kind[last] = c.fx_edge_kind[last] | 128;
-            if nonblocking {
+            if bare {
                 c.fx_edge_kind[last] = c.fx_edge_kind[last] | 64;
             }
         }
@@ -28356,13 +28354,9 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
     mut inputs := u8[][];
     mut symbol := u8[];
     mut blocking := 0;
-    mut nonblocking := 0;
     while true {
-        if eat(&mut c, "nonblocking") {
-            // `extern "C" nonblocking fn ...`: the call never blocks (math, an engine API that only
-            // records commands). It is a bare call; if it does block after all, the cost is latency -
-            // its worker is held - never safety.
-            nonblocking = 1;
+        if is(&mut c, "nonblocking") {
+            fail(&mut c, "the `nonblocking` modifier on `extern \"C\"` was removed: write `@no_block` on the declaration");
         } else if eat(&mut c, "blocking") {
             // `extern "C" blocking fn ...`: the call may block for long (a read, a wait, a
             // vkQueuePresentKHR): on a worker it gives the worker to a spare thread for its duration.
@@ -28443,22 +28437,13 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
     if symbol.len() == 0 {
         symbol = name.copy();
     }
-    if (blocking != 0) && (nonblocking != 0) {
-        fail(&mut c, "a foreign function is `blocking` or `nonblocking`, not both");
+    // `@no_block` on a foreign declaration is the whole promise: it makes the call a bare call
+    // with no foreign-call marker, and its callers' proofs rely on it. It contradicts `blocking`.
+    if ((claimed_block & 1) != 0) && (blocking != 0) {
+        fail(&mut c, "a foreign function claimed `@no_block` cannot be declared `blocking`");
     }
     if blocking != 0 {
         c.ffi_blocking.push(symbol.copy());
-    }
-    // `@no_block` on a foreign declaration promises what `nonblocking` does, and more (its callers'
-    // proofs rely on it): the call is a bare call with no foreign-call marker.
-    if (claimed_block & 1) != 0 {
-        if blocking != 0 {
-            fail(&mut c, "a foreign function claimed `@no_block` cannot be declared `blocking`");
-        }
-        nonblocking = 1;
-    }
-    if nonblocking != 0 {
-        c.ffi_nonblocking.push(symbol.copy());
     }
     // Byte-view parameters need an input lifetime context, exactly like a Grail
     // function signature; the region is irrelevant to the C ABI.
@@ -29835,7 +29820,6 @@ fn fn_surface_now(c: &mut C) -> u8[] {
         c.fn_sym_idx.push(0);
     }
     iface_w_str_list(&mut out, &c.ffi_blocking);
-    iface_w_str_list(&mut out, &c.ffi_nonblocking);
     for i in c.funcs.len() {
         mut record := u8[];
         iface_ws(&mut record, c.funcs[i].module);
@@ -30435,8 +30419,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         validating: 0,
         ffi_fixed: s.ffi_fixed,
         ffi_blocking: vec_borrow(&s.ffi_blocking),
-        ffi_block_now: s.ffi_block_now,
-        ffi_nonblocking: vec_borrow(&s.ffi_nonblocking),
+        ffi_call_mode: s.ffi_call_mode,
         caddr: u64[],
         caddr_w: u64[],
         interior: u64[],
@@ -31068,7 +31051,6 @@ fn par_worker_detach(c: &mut C) {
         c.par_toks_owned = 0;
     }
     vec_unborrow(&mut c.ffi_blocking);
-    vec_unborrow(&mut c.ffi_nonblocking);
     vec_unborrow(&mut c.aliases);
     vec_unborrow(&mut c.imports);
     vec_unborrow(&mut c.reexports);
@@ -44047,7 +44029,7 @@ fn fx_solve(c: &mut C) {
                 a = fx_callee_alloc(&c, to);
                 p = fx_callee_panic(&c, to);
                 bl = fx_callee_block(&c, to);
-                // A C function declared `nonblocking` keeps that promise when its declaration also
+                // A C function declared `@no_block` keeps that promise when its declaration also
                 // claims other effects (so its symbol has a record of its own).
                 if (kind & 64) != 0 {
                     bl = 0;
@@ -44067,7 +44049,7 @@ fn fx_solve(c: &mut C) {
             if (kind & 1) != 0 {
                 a = ((kind & FX_EDGE_NO_ALLOC) == 0).u64();
                 p = ((kind & FX_EDGE_NO_PANIC) == 0).u64();
-                // A C function declared `nonblocking` is promised not to block; anything else
+                // A C function declared `@no_block` is promised not to block; anything else
                 // unknown may.
                 if (kind & 64) == 0 {
                     bl = 1;
@@ -44231,7 +44213,7 @@ fn fx_solve(c: &mut C) {
                 a = fx_callee_alloc(&c, to);
                 p = fx_callee_panic(&c, to);
                 bl = fx_callee_block(&c, to);
-                // A C function declared `nonblocking` keeps that promise when its declaration also
+                // A C function declared `@no_block` keeps that promise when its declaration also
                 // claims other effects (so its symbol has a record of its own).
                 if (kind & 64) != 0 {
                     bl = 0;
@@ -44259,7 +44241,7 @@ fn fx_solve(c: &mut C) {
             if (kind & 1) != 0 {
                 a = ((kind & FX_EDGE_NO_ALLOC) == 0).u64();
                 p = ((kind & FX_EDGE_NO_PANIC) == 0).u64();
-                // A C function declared `nonblocking` is promised not to block; anything else
+                // A C function declared `@no_block` is promised not to block; anything else
                 // unknown may.
                 if (kind & 64) == 0 {
                     bl = 1;
@@ -44483,9 +44465,9 @@ fn fx_unknown_why(c: &mut C, k: u64) -> u8[] {
             push_bytes(&mut out, fx_name(&c, c.fx_edge_name[e]));
             if (c.fx_edge_kind[e] & 128) != 0 {
                 if (c.fx_edge_kind[e] & 64) != 0 {
-                    push_bytes(&mut out, "`, a C function declared `nonblocking`");
+                    push_bytes(&mut out, "`, a C function declared `@no_block`");
                 } else {
-                    push_bytes(&mut out, "`, a C function not declared `nonblocking`");
+                    push_bytes(&mut out, "`, a C function not declared `@no_block`");
                 }
                 return out;
             }
@@ -45530,7 +45512,7 @@ fn fx_report(c: &mut C) {
             chain := fx_chain(&c, &c.fx_block_thru, k, 8);
             push_bytes(&mut msg, chain);
             push_bytes(&mut msg, fx_chain_tail(&mut c, k, 2));
-            push_bytes(&mut msg, "\n = the call chain above reaches a wait, a sleep, I/O or a C call not declared `nonblocking` or claimed `@no_block`");
+            push_bytes(&mut msg, "\n = the call chain above reaches a wait, a sleep, I/O or a C call not claimed `@no_block`");
             at_file = fx_edge_file_of(&mut c, k, thru);
             at_pos = fx_edge_pos_of(&mut c, k, thru);
         } else {
@@ -45549,7 +45531,7 @@ fn fx_report(c: &mut C) {
                     push_bytes(&mut msg, why);
                     push_bytes(&mut msg, ")");
                 }
-                push_bytes(&mut msg, "\n = a C function has to be declared `extern \"C\" nonblocking` to be called here; a call through a function value or a vtable may block");
+                push_bytes(&mut msg, "\n = a C function has to be claimed `@no_block` (`@no_block extern \"C\" fn ...`) to be called here; a call through a function value or a vtable may block");
                 at_file = fx_unknown_file_of(&mut c, k);
                 at_pos = fx_unknown_pos_of(&mut c, k);
             }
@@ -54669,13 +54651,14 @@ fn emit_resolved_call(
         }
         for bi in c.ffi_blocking.len() {
             if same(c.ffi_blocking[bi], ffi_symbol) {
-                c.ffi_block_now = 1;
+                c.ffi_call_mode = 1;
             }
         }
-        for bi in c.ffi_nonblocking.len() {
-            if same(c.ffi_nonblocking[bi], ffi_symbol) {
-                c.ffi_block_now = 2;
-            }
+        // A declaration claimed `@no_block` is called bare: no foreign-call marker, and its call
+        // edge says so (bit 64). The claim lives on the declaration record, so an imported
+        // interface carries it without a symbol list.
+        if (c.ffi_call_mode == 0) && ((c.funcs[f - 1].no_block & 1) != 0) {
+            c.ffi_call_mode = 2;
         }
         // The declared parameter types decide which arguments cross by value (`byval`); the values
         // were checked against them above.
@@ -59698,7 +59681,7 @@ fn parallel_split_builtin(c: &mut C, data: Val) -> Val {
         fail(&mut c, "par_split requires a callable");
     }
     signature := type_args(&mut c, fty);
-    // (&mut [T]), or (u64, &mut [T]) for each piece's first index too (`par_chunks_mut_at` in lib/pool.grl).
+    // (&mut [T]), or (u64, &mut [T]) for each piece's first index too (`par_chunks_mut` in lib/pool.grl).
     with_at := signature.len() == 2;
     if (signature.len() != 1) && !with_at {
         fail(&mut c, "par_split callback takes (&mut [T]) or (u64, &mut [T])");
@@ -87867,11 +87850,10 @@ fn iface_enc_fn(c: &mut C, index: u64, deps: &mut u64[], text: &mut u8[]) -> u8[
                 ext_word = ext | 256;
             }
         }
-        // Bit 9: `nonblocking`.
-        for bi in c.ffi_nonblocking.len() {
-            if same(c.ffi_nonblocking[bi], symbol) {
-                ext_word = ext | 512;
-            }
+        // Bit 9: calls to this C symbol are bare. It mirrors the declaration's `@no_block` claim,
+        // kept so a reader that predates removing the old modifier still emits a bare call.
+        if (no_block & 1) != 0 {
+            ext_word = ext | 512;
         }
     }
     if ext != 0 {
@@ -89704,9 +89686,6 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
             links.push(link);
         }
     }
-    if (ext_word & 512) != 0 {
-        c.ffi_nonblocking.push(symbol.copy());
-    }
     // `extern "C" blocking` in the module that declared it (bit 8): calls from here hand off too.
     if (ext_word & 256) != 0 {
         mut known := false;
@@ -89761,9 +89740,6 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
             iface_rt_num(&mut p, " extern=", ext);
             if (ext_word & 256) != 0 {
                 push_bytes(&mut p.rtext, " blocking");
-            }
-            if (ext_word & 512) != 0 {
-                push_bytes(&mut p.rtext, " nonblocking");
             }
             push_bytes(&mut p.rtext, " symbol=");
             push_bytes(&mut p.rtext, symbol);
@@ -92747,8 +92723,7 @@ pub fn main() -> u64 {
         validating: 0,
         ffi_fixed: 0,
         ffi_blocking: u8[][],
-        ffi_block_now: 0,
-        ffi_nonblocking: u8[][],
+        ffi_call_mode: 0,
         caddr: u64[],
         caddr_w: u64[],
         interior: u64[],

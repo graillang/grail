@@ -4,6 +4,12 @@
   `.wrap_usize()` and `.wrap_isize()` casts; use `u64`/`i64` and `.u64()`/`.i64()`.
   Editor grammar, LSP built-in names and the reference follow.
 
+- **Breaking — remove two duplicate spellings:** the `nonblocking` modifier on `extern "C"`
+  declarations is gone; claim `@no_block` on the declaration instead (it already makes the call
+  bare and contradicts `blocking`). `par_chunks_mut` always passes each piece's first index and
+  slice as `f(base, piece)`; `par_chunks_mut_at` is removed, so migrate its callers to
+  `par_chunks_mut` with the indexed callback.
+
 - Try the [prediction exercise](research/experiments/audit49/README.md) for
   consuming callbacks and worker failure. The optional check verifies the key
   against the compiler without running the sample programs.

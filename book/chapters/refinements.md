@@ -315,8 +315,8 @@ become bounded later; name the function where the bounded type is expected. Free
 the heap is already corrupt.
 
 `@no_block` claims that a function never waits: no lock that can park, no sleep, no channel receive,
-no file or socket I/O, no join on unfinished work, and no C function that is not declared
-`extern "C" nonblocking`. Non-parking operations - `try_lock`, `try_acquire`, atomics - are fine, and
+no file or socket I/O, no join on unfinished work, and no C function that is not claimed
+`@no_block`. Non-parking operations - `try_lock`, `try_acquire`, atomics - are fine, and
 so is a check that can fail: a failure ends the frame, so what the runtime does after it is past the
 promise. Allocation is not blocking (`@no_block` does not imply `@no_alloc`):
 

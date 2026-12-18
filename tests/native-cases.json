@@ -18552,7 +18552,7 @@
   {
     "name": "pool-split-mut-zero-grain-refused",
     "note": "The grain of `par_chunks_mut` is a `u64 where grain > 0`. A zero written at the call is checked where it is passed (a literal is not refused at compile time today), so the failure names the caller's line and the refinement, before any job runs.",
-    "source": "use pool;\nfn main() {\n    mut v := u64[1, 2];\n    v.par_chunks_mut(0, |s: &mut [u64]| { });\n}\n",
+    "source": "use pool;\nfn main() {\n    mut v := u64[1, 2];\n    v.par_chunks_mut(0, |unused: u64, s: &mut [u64]| { });\n}\n",
     "modules": [
       "lib/pool.grl",
       "lib/core.grl"
@@ -21081,20 +21081,36 @@
     "stdout": "[1, 0, 0, 0, 0, 0, 0, 0]\n"
   },
   {
-    "name": "ffi-nonblocking-call-is-bare",
-    "note": "A foreign function declared `extern \"C\" nonblocking` is called with no foreign-call marker (a bare call): the call works as any foreign call does.",
-    "source": "extern \"C\" nonblocking lib \"c\" fn labs(x: i64) -> i64;\nfn main() {\n    mut r: i64 = 0;\n    unsafe {\n        r = labs(0.i64() - 42);\n    }\n    println(r);\n}\n",
+    "name": "ffi-no-block-call-is-bare",
+    "note": "A foreign function declared `@no_block` is called with no foreign-call marker (a bare call): the call works as any foreign call does, and the emitted code has no marker (no `rt_foreign_return`), where a plain `extern \"C\"` call keeps it.",
+    "source": "@no_block\nextern \"C\" lib \"c\" fn labs(x: i64) -> i64;\nfn main() {\n    mut r: i64 = 0;\n    unsafe {\n        r = labs(0.i64() - 42);\n    }\n    println(r);\n}\n",
     "stdout": "42\n",
+    "asmAbsent": [
+      {
+        "in": "f_4_main_main",
+        "text": "rt_foreign_return"
+      }
+    ],
     "targets": [
       "x86_64"
     ]
   },
   {
-    "name": "ffi-blocking-and-nonblocking-refused",
-    "note": "A foreign function cannot be both.",
-    "source": "extern \"C\" blocking nonblocking lib \"c\" fn labs(x: i64) -> i64;\nfn main() {}\n",
+    "name": "ffi-blocking-and-no-block-refused",
+    "note": "A foreign function claimed `@no_block` cannot also be declared `blocking`.",
+    "source": "@no_block\nextern \"C\" blocking lib \"c\" fn labs(x: i64) -> i64;\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "`blocking` or `nonblocking`, not both",
+    "diagnostic": "a foreign function claimed `@no_block` cannot be declared `blocking`",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "ffi-nonblocking-modifier-refused",
+    "note": "The `nonblocking` modifier on `extern \"C\"` was removed: `@no_block` is the declaration's promise and makes the call bare.",
+    "source": "extern \"C\" nonblocking lib \"c\" fn labs(x: i64) -> i64;\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "the `nonblocking` modifier on `extern \"C\"` was removed: write `@no_block` on the declaration",
     "targets": [
       "x86_64"
     ]
@@ -21107,7 +21123,7 @@
   },
   {
     "name": "ffi-effect-claims-prove-callers",
-    "note": "Effect claims on a foreign declaration are trusted (docs/design/effects.md, \"Foreign declarations\"): a caller's `@no_alloc @no_panic @no_block` and `@deterministic` proofs take them as the C function's facts. `@no_block` implies `nonblocking`, so that call is bare; the `@deterministic`-only call keeps its foreign-call marker, whose return path allocates nothing.",
+    "note": "Effect claims on a foreign declaration are trusted (docs/design/effects.md, \"Foreign declarations\"): a caller's `@no_alloc @no_panic @no_block` and `@deterministic` proofs take them as the C function's facts. `@no_block` makes that call bare; the `@deterministic`-only call keeps its foreign-call marker, whose return path allocates nothing.",
     "source": "extern \"C\" lib \"c\";\n@no_alloc @no_panic @no_block extern \"C\" fn labs(x: i64) -> i64;\n@deterministic @no_alloc @no_panic extern \"C\" fn llabs(x: i64) -> i64;\n@no_alloc @no_panic @no_block\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\n@deterministic @no_alloc @no_panic\nfn step(x: i64) -> i64 {\n    unsafe {\n        return llabs(x);\n    }\n}\nfn main() {\n    println(draw(-5) + step(-2));\n}\n",
     "stdout": "7\n",
     "targets": [
@@ -21135,11 +21151,11 @@
     ]
   },
   {
-    "name": "ffi-nonblocking-is-only-a-blocking-claim",
-    "note": "`nonblocking` alone promises only that the call does not block: a `@no_alloc` caller is still refused.",
-    "source": "extern \"C\" nonblocking lib \"c\" fn labs(x: i64) -> i64;\n@no_alloc\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(draw(-5));\n}\n",
+    "name": "ffi-no-block-is-only-a-blocking-claim",
+    "note": "`@no_block` alone promises only that the call does not block: a `@no_alloc` caller is still refused.",
+    "source": "@no_block\nextern \"C\" lib \"c\" fn labs(x: i64) -> i64;\n@no_alloc\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(draw(-5));\n}\n",
     "reject": true,
-    "diagnostic": "the target is `labs`, a C function declared `nonblocking`",
+    "diagnostic": "`@no_alloc` function `draw` performs a heap allocation: it calls draw -> labs",
     "targets": [
       "x86_64"
     ]
@@ -21713,22 +21729,22 @@
     "diagnostic": "cannot transfer closure capture `r`: r.h is thread-affine"
   },
   {
-    "name": "pool-chunks-mut-at-and-reduce-chunks",
-    "note": "`par_chunks_mut_at` hands each exclusive piece its first index; `par_chunks_reduce` folds per-piece results in index order (simd-layout-parallel-loops.md 4.2, D4)",
-    "source": "use pool;\nfn main() {\n    n := 1000;\n    mut xs := u64[0; n];\n    xs.par_chunks_mut_at(64, |base: u64, s: &mut [u64]| {\n        for i in s.len() {\n            s[i] = base + i;\n        }\n    });\n    ok := xs.par_chunks_reduce(100, true, |s: &[u64]| -> bool {\n        mut good := true;\n        for i in s.len() - 1 {\n            if s[i + 1] != s[i] + 1 {\n                good = false;\n            }\n        }\n        return good;\n    }, |a: bool, b: bool| -> bool a && b);\n    total := xs.par_chunks_reduce(128, 0, |s: &[u64]| -> u64 {\n        mut t := 0;\n        for i in s.len() {\n            t += s[i];\n        }\n        return t;\n    }, |a: u64, b: u64| -> u64 a + b);\n    mut fs := f64[0.1; 10000];\n    s1 := fs.par_chunks_reduce(333, 0.0, |s: &[f64]| -> f64 {\n        mut t := 0.0;\n        for i in s.len() {\n            t = t + s[i];\n        }\n        return t;\n    }, |a: f64, b: f64| -> f64 a + b);\n    println(\"{} {} {}\", ok, total, s1);\n}\n",
+    "name": "pool-chunks-mut-index-and-reduce-chunks",
+    "note": "`par_chunks_mut` hands each exclusive piece its first index; `par_chunks_reduce` folds per-piece results in index order (simd-layout-parallel-loops.md 4.2, D4)",
+    "source": "use pool;\nfn main() {\n    n := 1000;\n    mut xs := u64[0; n];\n    xs.par_chunks_mut(64, |base: u64, s: &mut [u64]| {\n        for i in s.len() {\n            s[i] = base + i;\n        }\n    });\n    ok := xs.par_chunks_reduce(100, true, |s: &[u64]| -> bool {\n        mut good := true;\n        for i in s.len() - 1 {\n            if s[i + 1] != s[i] + 1 {\n                good = false;\n            }\n        }\n        return good;\n    }, |a: bool, b: bool| -> bool a && b);\n    total := xs.par_chunks_reduce(128, 0, |s: &[u64]| -> u64 {\n        mut t := 0;\n        for i in s.len() {\n            t += s[i];\n        }\n        return t;\n    }, |a: u64, b: u64| -> u64 a + b);\n    mut fs := f64[0.1; 10000];\n    s1 := fs.par_chunks_reduce(333, 0.0, |s: &[f64]| -> f64 {\n        mut t := 0.0;\n        for i in s.len() {\n            t = t + s[i];\n        }\n        return t;\n    }, |a: f64, b: f64| -> f64 a + b);\n    println(\"{} {} {}\", ok, total, s1);\n}\n",
     "stdout": "true 499500 1000.0000000000057\n"
   },
   {
     "name": "pool-reduce-chunks-same-bits-on-two-workers",
     "note": "the float sum's bits depend on (length, grain) only, not on the worker count",
-    "source": "use pool;\nfn main() {\n    n := 1000;\n    mut xs := u64[0; n];\n    xs.par_chunks_mut_at(64, |base: u64, s: &mut [u64]| {\n        for i in s.len() {\n            s[i] = base + i;\n        }\n    });\n    ok := xs.par_chunks_reduce(100, true, |s: &[u64]| -> bool {\n        mut good := true;\n        for i in s.len() - 1 {\n            if s[i + 1] != s[i] + 1 {\n                good = false;\n            }\n        }\n        return good;\n    }, |a: bool, b: bool| -> bool a && b);\n    total := xs.par_chunks_reduce(128, 0, |s: &[u64]| -> u64 {\n        mut t := 0;\n        for i in s.len() {\n            t += s[i];\n        }\n        return t;\n    }, |a: u64, b: u64| -> u64 a + b);\n    mut fs := f64[0.1; 10000];\n    s1 := fs.par_chunks_reduce(333, 0.0, |s: &[f64]| -> f64 {\n        mut t := 0.0;\n        for i in s.len() {\n            t = t + s[i];\n        }\n        return t;\n    }, |a: f64, b: f64| -> f64 a + b);\n    println(\"{} {} {}\", ok, total, s1);\n}\n",
+    "source": "use pool;\nfn main() {\n    n := 1000;\n    mut xs := u64[0; n];\n    xs.par_chunks_mut(64, |base: u64, s: &mut [u64]| {\n        for i in s.len() {\n            s[i] = base + i;\n        }\n    });\n    ok := xs.par_chunks_reduce(100, true, |s: &[u64]| -> bool {\n        mut good := true;\n        for i in s.len() - 1 {\n            if s[i + 1] != s[i] + 1 {\n                good = false;\n            }\n        }\n        return good;\n    }, |a: bool, b: bool| -> bool a && b);\n    total := xs.par_chunks_reduce(128, 0, |s: &[u64]| -> u64 {\n        mut t := 0;\n        for i in s.len() {\n            t += s[i];\n        }\n        return t;\n    }, |a: u64, b: u64| -> u64 a + b);\n    mut fs := f64[0.1; 10000];\n    s1 := fs.par_chunks_reduce(333, 0.0, |s: &[f64]| -> f64 {\n        mut t := 0.0;\n        for i in s.len() {\n            t = t + s[i];\n        }\n        return t;\n    }, |a: f64, b: f64| -> f64 a + b);\n    println(\"{} {} {}\", ok, total, s1);\n}\n",
     "env": {
       "GRAIL_WORKERS": "2"
     },
     "stdout": "true 499500 1000.0000000000057\n"
   },
   {
-    "name": "reject-chunks-mut-at-shape",
+    "name": "reject-par-split-callback-shape",
     "reject": true,
     "source": "fn main() {\n    mut xs := u64[0; 8];\n    (&mut xs[0.. 8]).par_split(2, |a: u64, b: u64, s: &mut [u64]| { s[0] = a + b; });\n}\n",
     "diagnostic": "par_split callback takes (&mut [T]) or (u64, &mut [T])"
@@ -21995,8 +22011,8 @@
   },
   {
     "name": "fx-no-block-accepted",
-    "note": "`@no_block` accepts indexing (a failure ends the frame, so the failure path's report and park are past the guarantee) and a C function declared `nonblocking` (docs/design/effects.md, \"Blocking\").",
-    "source": "extern \"C\" nonblocking lib \"c\" fn labs(x: i64) -> i64;\n@no_block\nfn pick(v: &u64[], i: u64) -> u64 {\n    return v[i] + v.len();\n}\n@no_block\nfn mag(x: i64) -> i64 {\n    mut r: i64 = 0;\n    unsafe {\n        r = labs(x);\n    }\n    return r;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(pick(&v, 1));\n    println(mag(0.i64() - 4));\n}\n",
+    "note": "`@no_block` accepts indexing (a failure ends the frame, so the failure path's report and park are past the guarantee) and a C function declared `@no_block` (docs/design/effects.md, \"Blocking\").",
+    "source": "@no_block\nextern \"C\" lib \"c\" fn labs(x: i64) -> i64;\n@no_block\nfn pick(v: &u64[], i: u64) -> u64 {\n    return v[i] + v.len();\n}\n@no_block\nfn mag(x: i64) -> i64 {\n    mut r: i64 = 0;\n    unsafe {\n        r = labs(x);\n    }\n    return r;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(pick(&v, 1));\n    println(mag(0.i64() - 4));\n}\n",
     "stdout": "5\n4\n",
     "cross": false
   },
@@ -22201,10 +22217,10 @@
   },
   {
     "name": "fx-no-block-c-call-refused",
-    "note": "A C function not declared `nonblocking` may block.",
+    "note": "A C function not declared `@no_block` may block.",
     "source": "extern \"C\" lib \"c\" fn labs(x: i64) -> i64;\n@no_block\nfn mag(x: i64) -> i64 {\n    mut r: i64 = 0;\n    unsafe {\n        r = labs(x);\n    }\n    return r;\n}\nfn main() {\n    println(mag(0.i64() - 4));\n}\n",
     "reject": true,
-    "diagnostic": "the target is `labs`, a C function not declared `nonblocking`"
+    "diagnostic": "the target is `labs`, a C function not declared `@no_block`"
   },
   {
     "name": "fx-no-block-stdlib-claims",
@@ -23386,9 +23402,9 @@
   },
   {
     "name": "postfix-lib-par-methods",
-    "source": "use pool;\nfn twice(x: u64) -> u64 {\n    return x * 2;\n}\nfn total(v: u64[]) -> u64 {\n    mut s := 0;\n    for x in v {\n        s += x;\n    }\n    return s;\n}\nfn main() {\n    a := u64[1, 2, 3].par_map(twice);\n    println(\"{} {}\", a[0], a[2]);\n    b := u64[1, 2, 3, 4, 5].into_par_chunks(2, total);\n    println(\"{} {} {}\", b[0], b[1], b[2]);\n    mut d := u64[0; 10];\n    d.par_chunks_mut(4, |s: &mut [u64]| {\n        for i in s.len() {\n            s[i] = 1;\n        }\n    });\n    (&mut d[2.. 6]).par_chunks_mut_at(3, |base: u64, s: &mut [u64]| {\n        for i in s.len() {\n            s[i] = base + i;\n        }\n    });\n    r := d.par_chunks_reduce(3, 0, |s: &[u64]| -> u64 {\n        mut t := 0;\n        for i in s.len() {\n            t += s[i];\n        }\n        return t;\n    }, |x: u64, y: u64| -> u64 x + y);\n    println(\"{} {} {}\", d[2], d[5], r);\n}\n",
+    "source": "use pool;\nfn twice(x: u64) -> u64 {\n    return x * 2;\n}\nfn total(v: u64[]) -> u64 {\n    mut s := 0;\n    for x in v {\n        s += x;\n    }\n    return s;\n}\nfn main() {\n    a := u64[1, 2, 3].par_map(twice);\n    println(\"{} {}\", a[0], a[2]);\n    b := u64[1, 2, 3, 4, 5].into_par_chunks(2, total);\n    println(\"{} {} {}\", b[0], b[1], b[2]);\n    mut d := u64[0; 10];\n    d.par_chunks_mut(4, |unused: u64, s: &mut [u64]| {\n        for i in s.len() {\n            s[i] = 1;\n        }\n    });\n    (&mut d[2.. 6]).par_chunks_mut(3, |base: u64, s: &mut [u64]| {\n        for i in s.len() {\n            s[i] = base + i;\n        }\n    });\n    r := d.par_chunks_reduce(3, 0, |s: &[u64]| -> u64 {\n        mut t := 0;\n        for i in s.len() {\n            t += s[i];\n        }\n        return t;\n    }, |x: u64, y: u64| -> u64 x + y);\n    println(\"{} {} {}\", d[2], d[5], r);\n}\n",
     "stdout": "2 6\n3 7 5\n0 3 12\n",
-    "note": "pool's data-parallel forms are rayon-named methods: `v.par_map(f)`, `v.into_par_chunks(grain, f)` (owned pieces), and on a slice - or a whole vector, which reaches `[T]` impls as its full slice - `par_chunks_mut`, `par_chunks_mut_at` and `par_chunks_reduce`."
+    "note": "pool's data-parallel forms are rayon-named methods: `v.par_map(f)`, `v.into_par_chunks(grain, f)` (owned pieces), and on a slice - or a whole vector, which reaches `[T]` impls as its full slice - `par_chunks_mut` (each piece with its first index) and `par_chunks_reduce`."
   },
   {
     "name": "postfix-lib-vector-receiver-reaches-slice-impl",
@@ -27611,8 +27627,8 @@
   },
   {
     "name": "pool-deterministic-opt-in",
-    "note": "G5: inside a @deterministic function the callbacks of run, par_map, into_par_chunks, range, reduce, par_chunks_reduce, par_chunks_mut, par_chunks_mut_at and zip2 are followed through the fork and proven; a vector copy and a pop are value operations. Both backends must accept it: the LLVM path exchanges a slot through rt_xchg where the native backend writes the load and store out, and both are value operations.",
-    "source": "use pool;\nfn sq(i: u64) -> u64 {\n    i * i\n}\nfn halves(part: u64[]) -> u64 {\n    part.len()\n}\n// Opted in: the callback of every structured pool operation is followed and proven to touch nothing\n// outside its inputs, so neither a result nor a failure can depend on the worker count or the\n// schedule.\n@deterministic\nfn all(n: u64, v: u64[]) -> u64[] {\n    a := pool::run<u64>(n, |i: u64| -> u64 sq(i));\n    b := v.copy().par_map(|i: u64| -> u64 sq(i));\n    c := v.copy().into_par_chunks(2, |p: u64[]| -> u64 halves(p));\n    d := pool::range<u64>(n, 3, |lo: u64, hi: u64| -> u64 hi - lo);\n    e := pool::reduce<u64>(n, 3, 0, |lo: u64, hi: u64| -> u64 hi - lo, |x: u64, y: u64| -> u64 x * 10 + y);\n    f := v.par_chunks_reduce(2, 0, |p: &[u64]| -> u64 p.len(), |x: u64, y: u64| -> u64 x * 10 + y);\n    mut w := v.copy();\n    w.par_chunks_mut(2, |p: &mut [u64]| {\n        for i in p.len() {\n            p[i] = p[i] * 2;\n        }\n    });\n    w.par_chunks_mut_at(2, |at: u64, p: &mut [u64]| {\n        for i in p.len() {\n            p[i] = p[i] + at;\n        }\n    });\n    mut z := u64[0; w.len()];\n    pool::zip2(&mut z[0..w.len()], &w[0..w.len()], 2, |out: &mut [u64], from: &[u64]| {\n        for i in out.len() {\n            out[i] = from[i] + 1;\n        }\n    });\n    u64[a.len(), b[2], c.len(), d.len(), e, f, z[4]]\n}\nfn main() {\n    r := all(10, u64[1, 2, 3, 4, 5]);\n    println(f\"{r[0]} {r[1]} {r[2]} {r[3]} {r[4]} {r[5]} {r[6]}\");\n}\n",
+    "note": "G5: inside a @deterministic function the callbacks of run, par_map, into_par_chunks, range, reduce, par_chunks_reduce, par_chunks_mut and zip2 are followed through the fork and proven; a vector copy and a pop are value operations. Both backends must accept it: the LLVM path exchanges a slot through rt_xchg where the native backend writes the load and store out, and both are value operations.",
+    "source": "use pool;\nfn sq(i: u64) -> u64 {\n    i * i\n}\nfn halves(part: u64[]) -> u64 {\n    part.len()\n}\n// Opted in: the callback of every structured pool operation is followed and proven to touch nothing\n// outside its inputs, so neither a result nor a failure can depend on the worker count or the\n// schedule.\n@deterministic\nfn all(n: u64, v: u64[]) -> u64[] {\n    a := pool::run<u64>(n, |i: u64| -> u64 sq(i));\n    b := v.copy().par_map(|i: u64| -> u64 sq(i));\n    c := v.copy().into_par_chunks(2, |p: u64[]| -> u64 halves(p));\n    d := pool::range<u64>(n, 3, |lo: u64, hi: u64| -> u64 hi - lo);\n    e := pool::reduce<u64>(n, 3, 0, |lo: u64, hi: u64| -> u64 hi - lo, |x: u64, y: u64| -> u64 x * 10 + y);\n    f := v.par_chunks_reduce(2, 0, |p: &[u64]| -> u64 p.len(), |x: u64, y: u64| -> u64 x * 10 + y);\n    mut w := v.copy();\n    w.par_chunks_mut(2, |unused: u64, p: &mut [u64]| {\n        for i in p.len() {\n            p[i] = p[i] * 2;\n        }\n    });\n    w.par_chunks_mut(2, |at: u64, p: &mut [u64]| {\n        for i in p.len() {\n            p[i] = p[i] + at;\n        }\n    });\n    mut z := u64[0; w.len()];\n    pool::zip2(&mut z[0..w.len()], &w[0..w.len()], 2, |out: &mut [u64], from: &[u64]| {\n        for i in out.len() {\n            out[i] = from[i] + 1;\n        }\n    });\n    u64[a.len(), b[2], c.len(), d.len(), e, f, z[4]]\n}\nfn main() {\n    r := all(10, u64[1, 2, 3, 4, 5]);\n    println(f\"{r[0]} {r[1]} {r[2]} {r[3]} {r[4]} {r[5]} {r[6]}\");\n}\n",
     "modules": [
       "lib/pool.grl",
       "lib/core.grl"
@@ -27634,7 +27650,7 @@
   {
     "name": "pool-deterministic-refuses-atomic-in-place",
     "note": "G5: an in-place par_chunks_mut callback that reads an atomic fails the @deterministic proof, with the chain through the instance and the closure to the atomic access: the fork hands the proof to its callback (it used to stop at the dispatch, an unaudited runtime call).",
-    "source": "use pool;\n// An in-place piece that reads an atomic: the result could depend on the schedule, so the proof\n// refuses it.\n@deterministic\nfn stamp(v: &mut [u64], seen: &Atomic<u64>) {\n    v.par_chunks_mut(2, |p: &mut [u64]| {\n        p[0] = seen.load();\n    });\n}\nfn main() {\n    mut v := u64[0; 4];\n    seen: Atomic<u64> = Atomic::new(7);\n    stamp(&mut v[0..4], &seen);\n    println(v[2]);\n}\n",
+    "source": "use pool;\n// An in-place piece that reads an atomic: the result could depend on the schedule, so the proof\n// refuses it.\n@deterministic\nfn stamp(v: &mut [u64], seen: &Atomic<u64>) {\n    v.par_chunks_mut(2, |unused: u64, p: &mut [u64]| {\n        p[0] = seen.load();\n    });\n}\nfn main() {\n    mut v := u64[0; 4];\n    seen: Atomic<u64> = Atomic::new(7);\n    stamp(&mut v[0..4], &seen);\n    println(v[2]);\n}\n",
     "modules": [
       "lib/pool.grl",
       "lib/core.grl"
@@ -27647,8 +27663,8 @@
   },
   {
     "name": "pool-in-place-failure-reports-lowest-piece",
-    "note": "G5: the in-place forms report the lowest failing piece too, whatever the worker count and whichever fails first in time (piece 3 is slow; 7 and 9 fail long before it) - for par_chunks_mut_at and zip2.",
-    "source": "use pool;\n// Several pieces of an in-place pool operation fail; the lowest-indexed piece's failure is the one\n// reported, whatever the worker count and whichever piece fails first in time: piece 3 is made slow,\n// so 7 and 9 fail long before it.\nfn slow_fail(i: u64) {\n    if i == 3 {\n        mut x := 0;\n        for k in 20000000 {\n            x = x.wrap_add(k);\n        }\n        if x != 7 {\n            panic(\"piece 3\");\n        }\n    }\n    if i == 7 {\n        panic(\"piece 7\");\n    }\n    if i == 9 {\n        panic(\"piece 9\");\n    }\n}\nfn chunks(n: u64, c: u64) -> u64 {\n    mut v := u64[0; 10];\n    v.par_chunks_mut_at(1, |at: u64, p: &mut [u64]| {\n        slow_fail(at);\n        p[0] = at;\n    });\n    return v[9];\n}\nfn zipped(n: u64, c: u64) -> u64 {\n    mut v := u64[0; 10];\n    w := u64[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];\n    pool::zip2(&mut v[0..10], &w[0..10], 1, |out: &mut [u64], from: &[u64]| {\n        slow_fail(from[0]);\n        out[0] = from[0];\n    });\n    return v[9];\n}\nfn report(t: Task<u64>) {\n    match t.try_join() {\n        e: TaskFailure => { println(e.message); },\n        v: u64 => { println(v); }\n    }\n}\nfn body(sc: &Scope) -> u64 {\n    report(sc.spawn(|| chunks(0, 0)));\n    report(sc.spawn(|| zipped(0, 0)));\n    return 0;\n}\nfn main() {\n    task_scope(body);\n}\n",
+    "note": "G5: the in-place forms report the lowest failing piece too, whatever the worker count and whichever fails first in time (piece 3 is slow; 7 and 9 fail long before it) - for par_chunks_mut and zip2.",
+    "source": "use pool;\n// Several pieces of an in-place pool operation fail; the lowest-indexed piece's failure is the one\n// reported, whatever the worker count and whichever piece fails first in time: piece 3 is made slow,\n// so 7 and 9 fail long before it.\nfn slow_fail(i: u64) {\n    if i == 3 {\n        mut x := 0;\n        for k in 20000000 {\n            x = x.wrap_add(k);\n        }\n        if x != 7 {\n            panic(\"piece 3\");\n        }\n    }\n    if i == 7 {\n        panic(\"piece 7\");\n    }\n    if i == 9 {\n        panic(\"piece 9\");\n    }\n}\nfn chunks(n: u64, c: u64) -> u64 {\n    mut v := u64[0; 10];\n    v.par_chunks_mut(1, |at: u64, p: &mut [u64]| {\n        slow_fail(at);\n        p[0] = at;\n    });\n    return v[9];\n}\nfn zipped(n: u64, c: u64) -> u64 {\n    mut v := u64[0; 10];\n    w := u64[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];\n    pool::zip2(&mut v[0..10], &w[0..10], 1, |out: &mut [u64], from: &[u64]| {\n        slow_fail(from[0]);\n        out[0] = from[0];\n    });\n    return v[9];\n}\nfn report(t: Task<u64>) {\n    match t.try_join() {\n        e: TaskFailure => { println(e.message); },\n        v: u64 => { println(v); }\n    }\n}\nfn body(sc: &Scope) -> u64 {\n    report(sc.spawn(|| chunks(0, 0)));\n    report(sc.spawn(|| zipped(0, 0)));\n    return 0;\n}\nfn main() {\n    task_scope(body);\n}\n",
     "env": {
       "GRAIL_WORKERS": "8"
     },
@@ -28457,7 +28473,7 @@
   {
     "name": "soundness-pool-par-chunks-mut-inline-struct",
     "note": "S18: pool::par_chunks_mut uses flat_bytes element stride for inline structs (no overlapping slices).",
-    "source": "use pool;\nstruct Vec3 {\n    pub x: u64,\n    pub y: u64,\n    pub z: u64,\n}\nfn main() {\n    mut items := Vec3[];\n    for i in 0..256 {\n        items.push(Vec3 { x: i, y: i * 2, z: i * 3 });\n    }\n    items.par_chunks_mut(16, |chunk: &mut [Vec3]| {\n        for p in chunk {\n            p.x += 1000;\n            p.y += 2000;\n            p.z += 3000;\n        }\n    });\n    mut ok := true;\n    for i in 0..items.len() {\n        if (items[i].x != i + 1000) || (items[i].y != i * 2 + 2000) || (items[i].z != i * 3 + 3000) {\n            ok = false;\n        }\n    }\n    println(\"{} {} {}\", ok, items[0].x, items[255].z);\n}\n",
+    "source": "use pool;\nstruct Vec3 {\n    pub x: u64,\n    pub y: u64,\n    pub z: u64,\n}\nfn main() {\n    mut items := Vec3[];\n    for i in 0..256 {\n        items.push(Vec3 { x: i, y: i * 2, z: i * 3 });\n    }\n    items.par_chunks_mut(16, |unused: u64, chunk: &mut [Vec3]| {\n        for p in chunk {\n            p.x += 1000;\n            p.y += 2000;\n            p.z += 3000;\n        }\n    });\n    mut ok := true;\n    for i in 0..items.len() {\n        if (items[i].x != i + 1000) || (items[i].y != i * 2 + 2000) || (items[i].z != i * 3 + 3000) {\n            ok = false;\n        }\n    }\n    println(\"{} {} {}\", ok, items[0].x, items[255].z);\n}\n",
     "modules": [
       "lib/pool.grl",
       "lib/sched.grl"
