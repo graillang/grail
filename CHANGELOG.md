@@ -26,6 +26,30 @@
   type, literal or method no longer needs `use hashmap;`. Existing `use hashmap;` lines stay
   valid.
 
+- **Postfix coherence:** subject-first library operations are methods and the old free functions
+  stay as `@deprecated` aliases: `s.data_addr()`, `s.sha256_digest()`, `s.sha256_hex_digest()`,
+  `data.hash64(seed)` and `vec.decode_utf8()`. `strings::validate` stays a free validator;
+  `hash::hash(value, seed0, seed1)` stays free because `value.hash(&mut hasher)` is the `Hash`
+  interface method. Ranges (`a..b`, `a..=b`) are documented in `docs/style.md` as the
+  postfix/composable spelling, with `iter::upto`/`iter::upto_inclusive` kept as legacy aliases.
+
+- **One handle protocol (D9):** `Task<R>`, `pool::Job<R>`, `thread::Thread<R>` and
+  `thread::ScopedThread<s, U>` now expose the same handle surface where meaningful: `join`,
+  `try_join` and non-consuming, non-blocking `is_finished` (`Task::is_finished`,
+  `Job::try_join`/`Job::is_finished`, `ScopedThread::try_join`/`ScopedThread::is_finished` are
+  new); `detach` remains only on the un-scoped owning `Thread`. A job's `try_join` reuses the
+  task outcome type and builds the failure's message and join site. The reference records the
+  protocol and the deadline convention: absolute waits use `_until(deadline)`, socket/network
+  timeouts use relative `timeout_ms`.
+
+- **Breaking — one owned text type (D11):** remove `utf8::Utf8String`; `string` (with borrowed
+  `&str`) is the single owned validated UTF-8 type. `utf8` keeps `Error` (`InvalidUtf8`,
+  `NotCharBoundary`, `UnmappableCase`) with its messages and the checked gates
+  `utf8::from_bytes(bytes) -> Error!string`, `utf8::valid_view(bytes) -> Error!(&str)`,
+  `utf8::slice_chars(text, lo, hi) -> Error!string` and ASCII-only `utf8::to_upper`/`to_lower`;
+  `str::to_ascii_upper()`/`to_ascii_lower()` join the text methods. The `Utf8String` private
+  storage rule and E6131 are removed: a `string`'s bytes are ordinary text.
+
 - `grail fmt` lays out a long postfix chain with the head on the first line and one indented
   `.step` per line, a `??` fallback on its own line, and a chain that fits stays on one line.
   Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps

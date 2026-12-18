@@ -52126,10 +52126,6 @@ fn check_field_access(c: &mut C, d: u64, k: u64, at: u64, what: &[u8]) {
     if same(dmod, "bump") {
         fail_at(&mut c, at, "bump allocation metadata is private");
     }
-    if same(dmod, "utf8") && same(c.decls[d].name, "Utf8String") {
-        diag_help(&mut c, "build one with `utf8::from_bytes` or `from_text`, and read it with `as_bytes()`");
-        fail_at(&mut c, at, "validated UTF-8 storage is private");
-    }
     mut msg := copy_bytes("cannot ");
     push_bytes(&mut msg, what);
     if level == 2 {
@@ -52163,10 +52159,6 @@ fn init_fill_access(c: &mut C, d: u64, k: u64, at: u64) {
     here := module_copy(&mut c);
     if (dmod.len() == 0) || same(dmod, here) || ((level == 2) && same_crate(&c, here, dmod)) {
         return;
-    }
-    if same(dmod, "utf8") && same(c.decls[d].name, "Utf8String") {
-        diag_help(&mut c, "build one with `utf8::from_bytes`, `from_text` or `Utf8String::empty()`");
-        fail_at(&mut c, at, "validated UTF-8 storage is private");
     }
     mut msg := copy_bytes("use a constructor for `");
     push_bytes(&mut msg, dmod);
@@ -60178,6 +60170,23 @@ fn parallel_join_builtin(c: &mut C, handle: Val) -> Val {
         c.boxed.push(slot);
     }
     return own(&mut c, slot, result);
+}
+// `try_join(job) -> R |? TaskFailure`: the join that contains. The runtime returns the same
+// `{tag, payload}` outcome block a task's try_join does, with the failure's kind, message and site.
+fn parallel_try_join_builtin(c: &mut C, handle: Val) -> Val {
+    expect(&mut c, ")");
+    if ty_kind(&mut c, handle.ty) != 29 {
+        fail(&mut c, "try_join requires an owned Job handle");
+    }
+    result := ty_arg(&mut c, handle.ty);
+    value := handle.t;
+    if c.raw == 0 {
+        move_out(&mut c, handle);
+    }
+    boxed := invoke(&mut c, "rt_job_outcome", one(value));
+    ty := task_outcome_type(&mut c, result);
+    slot := enum_from_block(&mut c, boxed, ty);
+    return own(&mut c, slot, ty);
 }
 fn contains_task(c: &mut C, ty: u64, depth: u64) -> bool {
     mut trail := u64[];
@@ -68539,6 +68548,11 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
         }
         return foreign_to_vec(&mut c, xt, elem);
     }
+    if (k == 16) && same(name, "is_finished") {
+        expect(&mut c, ")");
+        r := apply(&mut c, "rt_task_finished", one(xt));
+        return val(r, bool_type(&mut c));
+    }
     if (k == 16) && (same(name, "join") || same(name, "try_join")) {
         if ty_kind(&mut c, inty) == 7 {
             fail(&mut c, "joining consumes the task: call `join` on the Task itself, not a reference to it");
@@ -68548,11 +68562,19 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
         }
         return try_join_builtin(&mut c, val(input, inty));
     }
-    if (k == 29) && same(name, "join") {
+    if (k == 29) && same(name, "is_finished") {
+        expect(&mut c, ")");
+        r := apply(&mut c, "rt_job_finished", one(xt));
+        return val(r, bool_type(&mut c));
+    }
+    if (k == 29) && (same(name, "join") || same(name, "try_join")) {
         if ty_kind(&mut c, inty) == 7 {
             fail(&mut c, "joining consumes the job: call `join` on the Job itself, not a reference to it");
         }
-        return parallel_join_builtin(&mut c, val(input, inty));
+        if same(name, "join") {
+            return parallel_join_builtin(&mut c, val(input, inty));
+        }
+        return parallel_try_join_builtin(&mut c, val(input, inty));
     }
     if (k == 14) && same(name, "spawn") {
         mut scope := val(input, inty);
@@ -69066,11 +69088,11 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         return reborrow_view_as(&mut c, val(xt, xty), str_type(&mut c, ty_mode(&mut c, xty), u64[]));
     }
     // `unsafe { bytes.into_text_unchecked() }`: an owned byte vector becomes the `string` with the same
-    // storage, no check and no copy (`strings::decode` after its own check is the use).
+    // storage, no check and no copy (`bytes.decode_utf8()` after its own check is the use).
     if (c.raw == 0) && (k == 3) && same(name, "into_text_unchecked") {
         expect(&mut c, ")");
         if c.unsafe_depth == 0 {
-            fail(&mut c, "`into_text_unchecked()` requires an unsafe block: the caller vouches that the bytes are UTF-8; `strings::decode(bytes)` checks them");
+            fail(&mut c, "`into_text_unchecked()` requires an unsafe block: the caller vouches that the bytes are UTF-8; `bytes.decode_utf8()` checks them");
         }
         unsafe_used(&mut c);
         if ty_kind(&mut c, inty) == 7 {
