@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Try the [prediction exercise](research/experiments/audit49/README.md) for
+  consuming callbacks and worker failure. The optional check verifies the key
+  against the compiler without running the sample programs.
+
 - Fix reference methods on fields of temporary `@copy` records, including
   `make().option.is_none()`. Escape and packed-layout checks still apply.
 
