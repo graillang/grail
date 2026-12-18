@@ -91,11 +91,12 @@ the sign, and `{:.2}` (alone or as `{:8.2}`) gives an `f64` exactly 2 decimals.
 
 ## Vector helpers (`lib/vecs.grl`)
 
-Methods on `T[]`: `v.map(f)` (moves each item into a closure `FnMut(T) -> U`), `filter`,
-`filter_map`, `flat_map`, `fold`, `reduce`, `for_each`, `any`, `all`, `count`, `find`, `position`,
-`get`, `first`, `last`, `dedup` (for `hash::Equal` elements) and `sum` (on `u64[]`). The free
-`vecs::contains(&v, &x)` compares any `hash::Equal` element type; the built-in `v.contains(x)` takes
-integer and bool elements.
+Methods on `T[]`: `get`, `first`, `last`, `dedup` (for `hash::Equal` elements) and `sum` (on
+`u64[]`), plus `into_iter` (moves each item out). The lazy chain and consumer names (`map`, `fold`,
+`filter`, `filter_map`, `flat_map`, `for_each`, `reduce`, `any`, `all`, `count`, `find`, `position`)
+are `iter::Iterator` methods reached through `v.iter()` (borrows, yields `&T`) or `v.into_iter()`.
+The free `vecs::contains(&v, &x)` compares any `hash::Equal` element type; the built-in
+`v.contains(x)` takes integer and bool elements.
 
 `v.sort()` sorts any vector whose element type implements `order::Ord`
 (`less(left, right) -> bool`; provided for integers, `f64` with NaN last, `u8[]` and `string`). It is

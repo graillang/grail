@@ -54,22 +54,24 @@ slot is a `mem::Uninit<T>`: storage the size of `T` that never drops a `T` itsel
 
 A vector's operations are its own methods, with no `use` line: `vecs`, where the generic ones live,
 is linked by a program file that calls one (text's `split`, `trim`, `lines` and `join` come from
-`strings` the same way). A file that declares `module name;` writes `use vecs;` itself. They are `map`,
-`filter`, `filter_map`, `flat_map`, `fold`, `reduce`, `for_each`, `any`, `all`, `count`, `find`,
-`position`, `get`, `first`, `last`, `into_iter`, `sort`, `sort_by`, `sort_by_key`,
-`is_sorted`, `min`, `max`, `min_by_key`, `max_by_key`, `binary_search`, `insert_sorted`, `dedup`
-and, on a `u64[]`, `sum` - plus the built-in `push`, `pop`, `len`, `insert`, `remove`, `swap`,
-`reverse`, `truncate`, `clear`, `contains` and `is_empty`. Nothing aborts where `None` can answer:
-`get`, `first`, `last`, `min`, `max`, `min_by_key`, `max_by_key`, `find`, `position`, `reduce` and
-`binary_search` all answer `None` on an empty vector or a miss. `iter` is the vector's own too, like
-`len`, and needs no `use` line: `v.iter()` borrows `v` and yields `&T` (see Iteration).
+`strings` the same way). A file that declares `module name;` writes `use vecs;` itself. The lazy
+chain and consumer names are the `Iterator` family instead: `v.iter()` borrows `v` and yields `&T`,
+`v.into_iter()` moves each element out as `T`, and `map`, `filter`, `filter_map`, `flat_map`, `fold`,
+`reduce`, `for_each`, `any`, `all`, `count`, `find` and `position` come from `iter::Iterator`
+(see Iteration). The bulk operations `vecs` keeps are `get`, `first`, `last`, `into_iter`, `sort`,
+`sort_by`, `sort_by_key`, `is_sorted`, `min`, `max`, `min_by_key`, `max_by_key`, `binary_search`,
+`insert_sorted`, `dedup` and, on a `u64[]`, `sum` - plus the built-in `push`, `pop`, `len`, `insert`,
+`remove`, `swap`, `reverse`, `truncate`, `clear`, `contains` and `is_empty`. Nothing aborts where
+`None` can answer: `get`, `first`, `last`, `min`, `max`, `min_by_key`, `max_by_key` and
+`binary_search` all answer `None` on an empty vector or a miss, as do the iterator consumers
+`find`, `position` and `reduce`. `iter` is the vector's own too, like `len`, and needs no `use` line.
 
 Three asymmetries are deliberate rather than gaps, because the language's element rules are what
 they are:
 
-- `u8[]` is byte text, a type of its own, and *not* a `T[]`: `words.map(...)` works on a vector of
-  numbers or records, `bytes.map(...)` is not a method at all. `bytes` has the byte operations
-  instead (`push_char`, `chunks`, `windows`, the text methods, `copy`).
+- `u8[]` is byte text, a type of its own, and *not* a `T[]`: `bytes` has the byte operations
+  (`push_char`, `chunks`, `windows`, the text methods, `copy`), and sequences borrow through
+  `iter()` like any other vector.
 - `windows` and `chunks` are therefore byte-vector methods; a vector of records cannot hand out
   borrowed runs, because a `&[T]` of them would be a second borrow of the vector per window.
 - there is no generic `clone`: duplicating a vector needs a way to duplicate an element, and this
