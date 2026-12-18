@@ -10,6 +10,12 @@
   slice as `f(base, piece)`; `par_chunks_mut_at` is removed, so migrate its callers to
   `par_chunks_mut` with the indexed callback.
 
+- Move runtime refinement predicates from `where` to `requires`: parameter predicates
+  (`fn get(v: &[u64], i: u64 requires i < v.len())`) and record-field predicates
+  (`hi: u64 requires lo <= hi`) now use the existing `requires` keyword; `where` stays for type
+  bounds only. A predicate still written with `where` is a migration error naming `requires`,
+  and the standard library, tests, book and reference use the new spelling.
+
 - Try the [prediction exercise](research/experiments/audit49/README.md) for
   consuming callbacks and worker failure. The optional check verifies the key
   against the compiler without running the sample programs.

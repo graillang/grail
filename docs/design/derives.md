@@ -34,7 +34,7 @@ qualified generated paths ignore user module aliases, and the derive libraries a
 only in generated bodies unless the user explicitly imports them. `load_file` caches the extended text by file index, so a later pass
 - and a generic body replayed after the passes are over - reads the same bytes at the same offsets.
 
-That is why the generated code is not a second-class citizen: `impl` headers, `@for`, `where`
+That is why the generated code is not a second-class citizen: `impl` headers, `@for`, `requires`
 predicates on fields, borrows, moves and drops all behave exactly as they would in a file the user
 wrote. `grail build --show-derives` and `grail check --show-derives` print the source each `@derive`
 produced and bypass build caches so the expansion is always shown; the corpus case

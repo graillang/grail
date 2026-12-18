@@ -21,7 +21,7 @@ validator then rereads the token stream around that exact access:
 - **Dominance.** It walks out through the enclosing blocks and collects what holds at the access.
   That is the conditions of `if`/`while` headers, the negated condition of a plain `else`, `for v in
   A..E` bounds, `for i, x in v`, `match` arms with literal patterns and guards, early exits
-  (`if C { return; }`), refined parameters (`i: u64 where i < s.len()`), and the left operands of
+  (`if C { return; }`), refined parameters (`i: u64 requires i < s.len()`), and the left operands of
   `&&` and `||` in the same expression. It stops at closures, `defer` bodies and function
   boundaries.
 - **Definitions.** It reads bindings (`n := v.len()`, `m: u64 = 8`), literal vectors and `T[v; N]`

@@ -70,7 +70,7 @@ and each of them is the reason a simpler rule was rejected:
 - **Defaults are evaluated after the written arguments**, in parameter order, so a default can call a
   function that borrows the caller's state without fighting the two-phase rule; a default may not
   name another parameter (parameters are not bindings at the call site).
-- **A defaulted argument cannot discharge a `where` predicate at the call site.** The prover
+- **A defaulted argument cannot discharge a `requires` predicate at the call site.** The prover
   substitutes a parameter's name with the *argument's own term*; a value nobody wrote has no term, so
   the call takes the callee's checked entry instead of the proved one. Under `@strict`, where the
   proof is required rather than attempted, such a parameter must be passed explicitly — the

@@ -13,10 +13,10 @@ A refinement is a predicate a value must satisfy, written where the value enters
 record field or a result:
 
 ```grl
-fn sample(v: &f32[], i: u64 where i < v.len()) -> f32 { ... }      // i is in bounds
-fn upload(buf: &u8[], align: u64 where align % 16 == 0) { ... }     // GPU alignment
-struct Ray { t_max: f32 where t_max.is_finite() && t_max > 0.0 }    // no unbounded rays
-fn normalize(x: f32 where x.is_finite()) -> f32 ensures result.is_finite() { ... }
+fn sample(v: &f32[], i: u64 requires i < v.len()) -> f32 { ... }      // i is in bounds
+fn upload(buf: &u8[], align: u64 requires align % 16 == 0) { ... }     // GPU alignment
+struct Ray { t_max: f32 requires t_max.is_finite() && t_max > 0.0 }    // no unbounded rays
+fn normalize(x: f32 requires x.is_finite()) -> f32 ensures result.is_finite() { ... }
 ```
 
 The compiler proves each predicate where it can and checks it at run time where it cannot, so a
@@ -29,7 +29,7 @@ unbounded ray and the NaN spreading through a pipeline are all refinement violat
 
 ## Semantics
 
-- **Where predicates go.** After a parameter's type (`p: T where P`), after a field's type, and
+- **Where predicates go.** After a parameter's type (`p: T requires P`), after a field's type, and
   after a result type (`-> T ensures P`, with `result` naming the value). `P` is a boolean
   expression over the refined value, other parameters declared before it, `len()` of views and
   vectors, integer and float arithmetic and comparisons, `%`, `&&`, `||`, `!`, and the pure float
@@ -163,7 +163,7 @@ So `while i + 1 < v.len() { get(&v, i + 1); }` is proved in both builds without 
 
 The parameter stands for the wrapped value of the argument. If the argument's no-wrap condition
 holds, it is the term with an integer offset (today's mechanism); otherwise it is the opaque term.
-A predicate offset applied on top (`where p + 1 < n` called with `i - 1`) is the integer
+A predicate offset applied on top (`requires p + 1 < n` called with `i - 1`) is the integer
 `i - 1 + 1` only if each step is known not to wrap: the argument's own condition, then the
 condition for the combined offset (`NW+` if the total is positive, `NW-` if negative, nothing if
 zero).
@@ -190,12 +190,12 @@ development build does.
   decides nothing. `pv_settle` turns that into a fact with the facts in scope (`pv_side` per side:
   `pv_nw` is `NW+`/`NW-`), left to right through a conjunction so `i > 0 && i - 1 < n` normalises.
   The function's own parameter predicates are settled the same way at the body's entry, with the
-  predicates before them as the facts: `where p + 1 < n` is a fact about the opaque `p+1` inside
+  predicates before them as the facts: `requires p + 1 < n` is a fact about the opaque `p+1` inside
   the callee.
 - A callee's predicate is read once, in its own names, constants still beside their terms. At the
   call each argument is settled first (`pv_side`), then each side of each atom adds the
   predicate's constant on top (`pv_oblige_side`): zero in total needs nothing more, an argument
-  without an offset is settled like any side (so `where p + 1 < n` called with `i` is the opaque
+  without an offset is settled like any side (so `requires p + 1 < n` called with `i` is the opaque
   `i+1`), and an argument with a proved offset needs the no-wrap condition of the total.
 - `NW+` also accepts a literal upper bound (`t <= L` for a literal `L` the facts name): the
   prover's literals and constants have at most fifteen digits, so the sum is far below `2^64`.
@@ -258,7 +258,7 @@ The `--verify-facts` mode keeps every check and must still find no fired proof.
 
 ## Field predicates (2026-11-16)
 
-A field predicate (`n: u64 where n > 5`) is a property of every record of its type, for as long as
+A field predicate (`n: u64 requires n > 5`) is a property of every record of its type, for as long as
 the record exists. Before this section it was compiled in the scope of whoever built or wrote the
 record: a predicate naming another field was an undefined name, or - when a local had that name -
 a proof about the wrong value; and three writes skipped it (`&mut r.n` handed to a writer,
@@ -304,7 +304,7 @@ to the path (`pv_field_facts`). A `mut` or `&mut` root gets nothing.
 
 ### Predicates across fields (2026-11-17)
 
-`struct P { lo: u64, hi: u64 where lo <= hi }`. A predicate may read any field of its record (an
+`struct P { lo: u64, hi: u64 requires lo <= hi }`. A predicate may read any field of its record (an
 integer, a float or a vector's `len()`), and nothing else; a name that is not a field, or a field
 of another type, is refused at the struct (`ref_field_pred_names`).
 
@@ -365,7 +365,7 @@ corpus runs at the same speed.
 
 ## Not in this version
 
-Refinements on generic `T`, on vector elements (`u64[] where all < 10`), quantifiers, and
+Refinements on generic `T`, on vector elements (`u64[] requires all < 10`), quantifiers, and
 user-defined predicate functions. Each fits the design later.
 
 ## Bounds-check facts: working state (prover_wrap, 2026-11-17)

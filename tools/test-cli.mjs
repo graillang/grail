@@ -1088,7 +1088,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
 // into the input list, where `grail build` ignored it, so a misspelt flag compiled without the flag.
 {
   const dir = join(work, 'flags'); mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'main.grl'), 'fn take(n: u64 where n % 2 == 0) -> u64 {\n    return n;\n}\nfn main() {\n    println(take(host::argc()));\n}\n');
+  writeFileSync(join(dir, 'main.grl'), 'fn take(n: u64 requires n % 2 == 0) -> u64 {\n    return n;\n}\nfn main() {\n    println(take(host::argc()));\n}\n');
   const typo = run(['build', 'main.grl', '--strict-refinments'], dir, false);
   assert.equal(typo.status, 1, 'a misspelt flag is refused');
   assert.match(typo.stdout + typo.stderr, /unknown option `--strict-refinments`\n\s+did you mean `--strict-refinements`\?/); checks++;

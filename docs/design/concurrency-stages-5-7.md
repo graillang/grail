@@ -438,7 +438,7 @@ Stage 5 comes after the closure-bounds work re-typed `lib/pool.grl` (merged: `ma
 and `reduce` as what it does to the data. `chunks_mut` is removed in the same change, every caller
 above is migrated, and there is no alias. The builtin becomes `parallel_split(data, grain, f)`;
 `parallel_for_chunks` is removed with its count meaning. `grain == 0` is refused at run time with
-a named failure rather than treated as 1 [A: or a refinement `grain: u64 where grain > 0`, which
+a named failure rather than treated as 1 [A: or a refinement `grain: u64 requires grain > 0`, which
 the language has; recommended].
 
 `pool::for_chunks` (owned chunks of a moved vector) takes the same treatment: it becomes
@@ -520,7 +520,7 @@ call, or a call after anything started it, returns an error value; it does not a
 
 1. Names: `split_mut` / `split` (for today's `chunks_mut` / `for_chunks`), plus `range` and `reduce`.
    **Recommend.**
-2. `grain` as `u64 where grain > 0` (a refinement the caller must show) rather than a run-time
+2. `grain` as `u64 requires grain > 0` (a refinement the caller must show) rather than a run-time
    failure. **Recommend.**
 3. Where tasks sit against job classes: between `Normal` and `Background` jobs until stage 2 gives
    tasks a class. **Recommend.**
@@ -556,7 +556,7 @@ the next allocation aborts with status 134 and no message. It is independent of 
 generics, and it reproduces with the compiler of c0ae8ba (before stage 5):
 
 ```grail
-fn take(data: u64[], k: u64 where k > 0) -> u64 {
+fn take(data: u64[], k: u64 requires k > 0) -> u64 {
     mut source = data;
     mut n = 0;
     while let Some(x) = source.pop() { n += 1; }
@@ -572,11 +572,11 @@ fn main() {
 }
 ```
 
-Without `where k > 0` it prints 14 and 3. The cause was the refined function's second, "proved"
+Without `requires k > 0` it prints 14 and 3. The cause was the refined function's second, "proved"
 entry: a copy of the prologue as it was before optimisation, jumping into the optimised body, so the
 shared epilogue restored callee-saved registers the copy had never saved. That entry is gone (a
 proved call is a plain call, docs/design/refinements.md), the `refinement-owned-param-*` cases pin
-it, and `pool::split` states `where grain > 0` like its siblings.
+it, and `pool::split` states `requires grain > 0` like its siblings.
 
 ## Follow-up (recorded, not scheduled): a vDSO clock
 

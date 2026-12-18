@@ -1851,7 +1851,7 @@ fn gather(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &mut F
             // A deferred body runs at its scope's exit, after code the token order puts later.
             return true;
         } else {
-            // A function's body: its refined parameters (`i: u64 where i < s.len()`) hold on entry.
+            // A function's body: its refined parameters (`i: u64 requires i < s.len()`) hold on entry.
             // A closure or any other boundary ends the search.
             mut func := false;
             for i in hs..o {
@@ -1860,28 +1860,41 @@ fn gather(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, facts: &mut F
             }
             if func {
                 mut i := hs;
+                // Depth inside the parameter list: a `requires` there is a parameter predicate ending
+                // at `,` or `)`; one after the result type is a function precondition.
+                mut pdepth: i64 = 0;
                 while i < o {
-                    if contracts && is_word(&t, &src, i, "requires") {
-                        // A precondition the caller is checked against (contracts in check mode).
-                        mut e := i + 1;
-                        while (e < o) && !is_word(&t, &src, e, "requires") && !is_word(&t, &src, e, "ensures") {
-                            e += 1;
+                    k := kind(&t, i);
+                    if k == 40 { pdepth += 1; }
+                    if (k == 41) && (pdepth > 0) { pdepth -= 1; }
+                    if is_word(&t, &src, i, "requires") {
+                        if pdepth > 0 {
+                            mut e := i + 1;
+                            mut depth: i64 = 0;
+                            while e < o {
+                                ke := kind(&t, e);
+                                if (depth == 0) && ((ke == 44) || (ke == 41)) { break; }
+                                if (ke == 40) || (ke == 91) || (ke == 123) { depth += 1; }
+                                if (ke == 41) || (ke == 93) || (ke == 125) {
+                                    if depth == 0 { break; }
+                                    depth -= 1;
+                                }
+                                e += 1;
+                            }
+                            condition(&t, &src, &braces, i + 1, e, false, &mut facts, o);
+                            i = e;
+                            continue;
                         }
-                        condition(&t, &src, &braces, i + 1, e, false, &mut facts, o);
-                        i = e;
-                        continue;
-                    }
-                    if is_word(&t, &src, i, "where") {
-                        mut e := i + 1;
-                        mut depth: i64 = 0;
-                        while (e < o) && !((depth == 0) && ((kind(&t, e) == 44) || (kind(&t, e) == 41) || (kind(&t, e) == 123))) {
-                            ke := kind(&t, e);
-                            if (ke == 40) || (ke == 91) { depth += 1; }
-                            if (ke == 41) || (ke == 93) { depth -= 1; }
-                            e += 1;
+                        if contracts {
+                            // A precondition the caller is checked against (contracts in check mode).
+                            mut e := i + 1;
+                            while (e < o) && !is_word(&t, &src, e, "requires") && !is_word(&t, &src, e, "ensures") {
+                                e += 1;
+                            }
+                            condition(&t, &src, &braces, i + 1, e, false, &mut facts, o);
+                            i = e;
+                            continue;
                         }
-                        condition(&t, &src, &braces, i + 1, e, false, &mut facts, o);
-                        i = e;
                     }
                     i += 1;
                 }
@@ -2286,7 +2299,7 @@ fn facts_at(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, extra: &Fac
     }
     return out;
 }
-// A refined field `struct R { .. f: T where C, .. }` read as `r.f`, with r a parameter or binding of
+// A refined field `struct R { .. f: T requires C, .. }` read as `r.f`, with r a parameter or binding of
 // type R (`r: R`, `r: &R`, `r: &mut R`) in this file: C holds of every R value, its field names read
 // as r's fields.
 fn field_facts(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, n: &[u8], out: &mut Fact[]) {
@@ -2346,7 +2359,7 @@ fn field_facts(t: &lexer::Token[], src: &[u8], braces: &u64[], at: u64, n: &[u8]
     close := braces[s + 2] - 1;
     mut f := s + 3;
     while f < close {
-        if is_word(&t, &src, f, "where") {
+        if is_word(&t, &src, f, "requires") {
             mut e := f + 1;
             mut d: i64 = 0;
             while (e < close) && !((d == 0) && (kind(&t, e) == 44)) {

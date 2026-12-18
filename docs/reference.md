@@ -466,7 +466,7 @@ fn main() {
 
 ```text
 [attributes] [pub | pub(crate)] [unsafe] fn name<lifetimes, types, @values>(
-    param: T [= default] [where pred], ...
+    param: T [= default] [requires pred], ...
 ) [-> ReturnType] [requires pred] [ensures pred] { ... }
 ```
 
@@ -784,10 +784,10 @@ fn main() {
 
 ### Refinements
 
-- **Parameter predicates:** `fn get(v: &[u64], i: u64 where i < v.len()) -> u64`.
+- **Parameter predicates:** `fn get(v: &[u64], i: u64 requires i < v.len()) -> u64`.
 - **Function contracts:** `requires <bool_expr>` and `ensures <bool_expr>` clauses after the
-  signature (`result` names the return value in `ensures`).
-- **Field predicates:** `struct Span { lo: u64, hi: u64 where lo <= hi }`. Checked on construction
+  parameter list and result type (`result` names the return value in `ensures`).
+- **Field predicates:** `struct Span { lo: u64, hi: u64 requires lo <= hi }`. Checked on construction
   and writes; mutable borrows of refined fields are refused so invariants cannot be bypassed.
 - **Proof and fallback:** A flow-sensitive difference-logic prover (connected-component
   single-source Bellman-Ford, independently verified by `compiler/validate.grl`) tracks linear
@@ -852,7 +852,7 @@ export (`grail verify --lean [--veil]`). `@pure` is also accepted there and is e
 checked transitive call-graph effect (see above).
 
 ```grl
-@strict @no_alloc @no_panic fn sum_first(v: &[u64], n: u64 where n <= v.len()) -> u64 {
+@strict @no_alloc @no_panic fn sum_first(v: &[u64], n: u64 requires n <= v.len()) -> u64 {
     mut acc := 0;
     for i in n {
         acc = acc.wrap_add(v[i]);
