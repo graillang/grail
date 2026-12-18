@@ -1537,6 +1537,59 @@ if (process.platform === 'linux') {
   assert.ok(!readFileSync(join(app, 'grail.toml'), 'utf8').includes('dep ='), 'dep should be removed');
   checks++;
 }
+// A provider can compile before anyone starts its function on another stack.
+// A body-only edit must invalidate the launcher's decision, in both directions.
+{
+  const dir = join(work, 'contained-trap');
+  const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'cache') };
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "traptest"\nversion = "0.1.0"\nentry = "src/main.grl"\n');
+  writeFileSync(join(dir, 'src', 'main.grl'), `use helper;
+fn main() {
+    outcome := task_scope(|s| s.spawn(helper::worker).try_join());
+    match outcome { _: u64 => {}, _: TaskFailure => {}, }
+}
+`);
+  const provider = tail => writeFileSync(join(dir, 'src', 'helper.grl'), `module helper;
+struct Lease: linear { id: u64 }
+fn finish(x: Lease) { { id } := x; println(id); }
+fn fail() -> u64 { panic("indirect"); }
+pub fn worker() -> u64 {
+    lease := Lease { id: 1 };
+    defer finish(lease);
+    ${tail}
+}
+`);
+  const build = (...flags) => run(['build', '--cache', ...flags], dir, false, env);
+  provider('1');
+  assert.equal(build().status, 0);
+  provider('panic("abandon");');
+  for (let retry = 0; retry < 2; retry++) {
+    const rejected = build();
+    assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+    assert.match(rejected.stdout + rejected.stderr, /error\[E6203\].*linear value/);
+  }
+  const diag = () => JSON.parse(run(['check', '--json'], dir, false, env).stdout.trim().split('\n').at(-1)).diagnostics[0];
+  const hard = diag();
+  assert.equal(hard.code, 'E6203');
+  assert.match(hard.file, /helper\.grl$/);
+  assert.ok(hard.related.some(r => r.label.includes('linear owner')));
+  provider('fail()');
+  const warned = build();
+  assert.equal(warned.status, 0, warned.stdout + warned.stderr);
+  assert.match(warned.stdout + warned.stderr, /warning\[W0003\]/);
+  const denied = build('--deny-warnings');
+  assert.equal(denied.status, 1, denied.stdout + denied.stderr);
+  assert.match(denied.stdout + denied.stderr, /warning\[W0003\]/);
+  const soft = diag();
+  assert.equal(soft.code, 'W0003');
+  assert.equal(soft.severity, 'warning');
+  provider('1');
+  assert.equal(build('--deny-warnings').status, 0);
+  for (const code of ['E6203', 'W0003']) assert.ok(run(['explain', code]).stdout.startsWith(`${code}: `));
+  checks++;
+}
+
 // Compiler warnings, --deny-warnings, @deprecated (with cross-module .iface propagation), W0001
 // JSON severity, explain, fmt idempotence, and docgen handling.
 {

@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Flag linear resources abandoned on a worker stack. E6203 rejects an explicit
+  panic with an outstanding owner in the same frame; W0003 reports possible
+  traps through checks and calls (`--deny-warnings` to enforce). `defer` is
+  not unwinding. Close before failing, return an error or borrow from a
+  surviving parent. Rebuild generated interfaces (format 26) and unit caches.
+
 - Clarify that `fs::File` must be closed on normal exits, not on an abandoned
   stack. Build the advisory lock flags without a spurious overflow check.
 

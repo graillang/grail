@@ -10997,6 +10997,143 @@
     "note": "A worker closes its own locked file before a contained panic. A second open can immediately take the same lock."
   },
   {
+    "name": "tfail-linear-deferred-lock",
+    "source": "use fs;\nfn worker() -> u64 {\n    mut file := fs::create(b\"lock\").expect(\"create\");\n    if !(file.lock(true, true) ?? false) {\n        file.close().ignore();\n        return 0;\n    }\n    defer file.close().ignore();\n    panic(\"would leave the lock held\");\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "panic(\"would leave",
+      "`file` is still owned",
+      "linear owner acquired here",
+      "worker starts here",
+      "return a typed error"
+    ],
+    "note": "A child that panics with an open file bypasses even an explicit deferred close. The parent cannot release the lock."
+  },
+  {
+    "name": "tfail-linear-partial",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nstruct Two { a: Lease, b: Lease }\nfn worker() -> u64 {\n    pair := Two { a: Lease { id: 1 }, b: Lease { id: 2 } };\n    finish(pair.a);\n    defer finish(pair.b);\n    panic(\"stop\");\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "`pair` is still owned"
+    ],
+    "note": "Moving one linear field does not discharge the second."
+  },
+  {
+    "name": "tfail-linear-consumed-fields",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nstruct Two { a: Lease, b: Lease }\nfn worker() -> u64 {\n    pair := Two { a: Lease { id: 1 }, b: Lease { id: 2 } };\n    finish(pair.a);\n    finish(pair.b);\n    panic(\"after consumption\");\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "flags": [
+      "--deny-warnings"
+    ],
+    "stdout": "1\n2\ncaught\n",
+    "note": "After moving both fields the record has no remaining resource."
+  },
+  {
+    "name": "tfail-linear-collection",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn drain(items: Lease[]) { for x in items { finish(x); } }\nfn worker() -> u64 {\n    items := Lease[Lease { id: 2 }];\n    defer drain(items);\n    panic(\"stop\");\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "`items` is still owned"
+    ],
+    "note": "A vector owns its elements until consumed."
+  },
+  {
+    "name": "tfail-linear-ordinary-result",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nenum Failure { Bad }\nfn value() -> Failure!u64 { Failure::Bad }\nfn worker() -> u64 {\n    pending := value();\n    defer pending.ignore();\n    panic(\"result, not a resource\");\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "flags": [
+      "--deny-warnings"
+    ],
+    "stdout": "caught\n",
+    "note": "An ordinary result is a handling obligation, not a linear resource."
+  },
+  {
+    "name": "tfail-linear-temporary",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn take(lease: Lease, v: u64) { finish(lease); }\nfn fail() -> u64 { panic(\"in second argument\"); }\nfn worker() -> u64 {\n    take(Lease { id: 1 }, fail());\n    0\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "flags": [
+      "--deny-warnings"
+    ],
+    "reject": true,
+    "diagnostic": [
+      "warning[W0003]: linear value may be abandoned by a contained trap",
+      "worker -> fail"
+    ],
+    "note": "The first argument is still owned by the caller while it evaluates the second."
+  },
+  {
+    "name": "tfail-linear-indirect-check",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn leaf(n: u64) -> u64 { u64[10][n] }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    leaf(10)\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "flags": [
+      "--deny-warnings"
+    ],
+    "reject": true,
+    "diagnostic": [
+      "warning[W0003]: linear value may be abandoned by a contained trap",
+      "worker -> leaf",
+      "`lease` is still owned"
+    ],
+    "note": "Unchecked indexing downstream of an owner warrants a warning, promoted by --deny-warnings."
+  },
+  {
+    "name": "tfail-linear-thread",
+    "source": "use thread;\nstruct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    panic(\"stop\");\n}\nfn main() { t := thread::spawn<u64>(thread::config(), |ctx: &thread::Ctx| -> u64 { worker() }).expect(\"spawn\"); t.try_join().ignore(); }\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "`lease` is still owned"
+    ],
+    "note": "A separately started dedicated thread also discards its stack."
+  },
+  {
+    "name": "tfail-linear-job",
+    "source": "use pool;\nstruct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    panic(\"stop\");\n}\nfn main() { j := pool::spawn<u64>(|| worker()); println(j.join()); }\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "`lease` is still owned"
+    ],
+    "note": "Spawned jobs retain a concrete callback witness even across erasure."
+  },
+  {
+    "name": "tfail-linear-not-a-worker",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn run(f: keep FnMut<Send, Owned>() -> u64) -> u64 { mut body := f; body() }\nfn test(stop: bool) {\n    println(run([copy stop] || {\n        lease := Lease { id: 7 };\n        defer finish(lease);\n        if stop { panic(\"not contained\"); }\n        42\n    }));\n}\nfn main() { test(false); }\n",
+    "flags": [
+      "--deny-warnings"
+    ],
+    "stdout": "7\n42\n",
+    "note": "A Send callback may run synchronously. Its type alone does not establish a containment boundary."
+  },
+  {
+    "name": "tfail-linear-scoped-thread",
+    "source": "use thread;\nstruct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    panic(\"stop\");\n}\nfn main() { println(thread::scope(|threads| { t := threads.spawn(|| worker()); t.join() })); }\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "`lease` is still owned"
+    ],
+    "note": "The scoped thread method passes its final argument to a dedicated thread too."
+  },
+  {
+    "name": "tfail-linear-classified-job",
+    "source": "use pool;\nstruct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    panic(\"stop\");\n}\nfn main() { println(pool::with_class<u64>(pool::Class::Normal, || worker())); }\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "`lease` is still owned"
+    ],
+    "note": "A classed job consumed by the caller may run on another worker."
+  },
+  {
+    "name": "tfail-linear-unrelated",
+    "source": "use pool;\nstruct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn run(f: keep FnMut<Send, Owned>() -> u64) -> u64 { j := pool::spawn<u64>(|| 9); println(j.join()); mut body := f; body() }\nfn test(stop: bool) {\n    println(run([copy stop] || {\n        lease := Lease { id: 7 };\n        defer finish(lease);\n        if stop { panic(\"not contained\"); }\n        42\n    }));\n}\nfn main() { test(false); }\n",
+    "flags": [
+      "--deny-warnings"
+    ],
+    "stdout": "9\n7\n42\n",
+    "note": "Launching another job does not make a synchronously invoked Send argument a worker."
+  },
+  {
     "name": "tfail-reject-owner-skips-close-on-failure",
     "source": "use fs;\nfn inspect(file: &fs::File) -> u64 { return file.path().len(); }\nfn main() {\n    file := fs::open(\"input\").expect(\"open\");\n    outcome := task_scope(|sc| { sc.spawn(|| inspect(&file)).try_join() });\n    match outcome {\n        _: u64 => { file.close().ignore(); },\n        _: TaskFailure => { return; },\n    }\n}\n",
     "reject": true,

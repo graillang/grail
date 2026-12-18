@@ -1429,12 +1429,13 @@ struct C {
     fx_attr_suspend: u64[],
     fx_own_block: u64[],
     fx_own_suspend: u64[],
-    // A row's (an imported function's) published affinity fact, and every symbol's solved one: the
-    // function may hold a thread-affine value across a suspension, itself or through what it calls
-    // (fx_affine_solve). fx_affine_via is the edge that explains it, + 1.
-    fx_own_affine: u64[],
-    fx_affine: u64[],
+    // Imported and solved same-stack hazards (fx_execution_solve). Each via
+    // is the edge explaining an inferred fact + 1, or 0 at a root or import.
+    fx_own_execution: u64[],
+    fx_execution: u64[],
     fx_affine_via: u64[],
+    fx_trap_via: u64[],
+    fx_abandon_via: u64[],
     fx_block: u64[],
     fx_suspend: u64[],
     fx_block_thru: u64[],
@@ -1466,6 +1467,7 @@ struct C {
     fx_edge_kind: u64[],
     fx_edge_file: u64[],
     fx_edge_pos: u64[],
+    fx_edge_origin: u64[],
     // Why an edge names no callee - `interface `Shape``, `a closure`, `a function value`. Empty for
     // an edge that names its callee; an unknown edge's reason is what the refusal prints, so a
     // `@no_alloc` function that reaches one is told which one (docs/design/effects.md).
@@ -5495,9 +5497,19 @@ fn branch_if_nz(c: &mut C, slot: u64, jump_nz: bool, target: u64) {
     }
 }
 
-fn abort_out(c: &mut C) {
+// A checked failure may be contained. An unconditional abort after the last
+// exhaustive arm is unreachable; the runtime's internal aborts are fatal.
+fn checked_abort(c: &mut C) {
+    fx_edge(&mut c, "rt_abort", FX_PROGRAM_CHECK);
+    call_accounted_out(&mut c, "rt_abort");
+}
+fn abort_out(c: &mut C, checked: bool) {
     c.mir_cov += 1;
-    call_out(&mut c, "rt_abort");
+    if checked {
+        checked_abort(&mut c);
+    } else {
+        call_out(&mut c, "rt_abort");
+    }
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
         mir_bridge::emit_abort(&mut c.mb, 0);
@@ -17992,8 +18004,13 @@ const FX_EDGE_DROPS: u64 = 274877906944;
 const FX_TASK_ENTRY: u64 = 549755813888;
 // An edge only the affinity solver reads (a body the runtime calls for this one: a task scope's
 // body, `pool::join`'s second branch); every other fact ignores it.
-const FX_AFFINE_ONLY: u64 = 1099511627776;
+const FX_EXECUTION_ONLY: u64 = 1099511627776;
 const FX_EDGE_NO_HOST: u64 = 2199023255552;
+const FX_LINEAR_LIVE: u64 = 4398046511104;
+const FX_PROGRAM_CHECK: u64 = 8796093022208;
+const FX_THREAD_ENTRY: u64 = 17592186044416;
+const FX_INTERNAL_CHECK: u64 = 35184372088832;
+const FX_PANIC_EXIT: u64 = 70368744177664;
 // Invocation bits moved to the cleanup positions, so both bounds share one edge encoding.
 fn invoke_as_drop(bits: u64) -> u64 {
     return (bits & CALL_BOUNDS) >> 8;
@@ -20128,7 +20145,7 @@ fn emit_ordinal(c: &mut C, oty: u64, arg: u64) -> u64 {
         jump(&mut c, "jmp", done);
         mark(&mut c, next);
     }
-    abort_out(&mut c);
+    abort_out(&mut c, false);
     mark(&mut c, done);
     return res;
 }
@@ -29402,6 +29419,12 @@ fn fx_unit_record(c: &mut C, sym: &[u8], text_mark: u64, at: u64, edge_at: u64) 
             delta = c.fx_edge_pos[e] - at;
         }
         iface_wv(&mut edges, delta);
+        origin := c.fx_edge_origin[e];
+        if origin > at {
+            iface_wv(&mut edges, origin - at);
+        } else {
+            iface_wv(&mut edges, 0);
+        }
         n += 1;
     }
     iface_wv(&mut out, n);
@@ -29467,6 +29490,8 @@ fn fx_unit_replay(c: &mut C, data: &[u8], text_at: u64, at: u64, claim_alloc: u6
         c.fx_edge_kind.push(kind);
         c.fx_edge_file.push(c.file);
         c.fx_edge_pos.push(at + delta);
+        origin := iface_rv(&mut p);
+        c.fx_edge_origin.push(if origin != 0 { at + origin } else { 0 });
         c.fx_edge_why.push(why);
     }
     c.fx_body_sym.push(sym.copy());
@@ -29508,7 +29533,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey 9\nunit ");
+    push_bytes(&mut key, "grail-fnkey 10\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -30780,9 +30805,11 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_attr_suspend: copy_numbers(&s.fx_attr_suspend),
         fx_own_block: copy_numbers(&s.fx_own_block),
         fx_own_suspend: copy_numbers(&s.fx_own_suspend),
-        fx_own_affine: copy_numbers(&s.fx_own_affine),
-        fx_affine: copy_numbers(&s.fx_affine),
+        fx_own_execution: copy_numbers(&s.fx_own_execution),
+        fx_execution: copy_numbers(&s.fx_execution),
         fx_affine_via: copy_numbers(&s.fx_affine_via),
+        fx_trap_via: copy_numbers(&s.fx_trap_via),
+        fx_abandon_via: copy_numbers(&s.fx_abandon_via),
         fx_block: copy_numbers(&s.fx_block),
         fx_suspend: copy_numbers(&s.fx_suspend),
         fx_block_thru: copy_numbers(&s.fx_block_thru),
@@ -30812,6 +30839,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_edge_kind: copy_numbers(&s.fx_edge_kind),
         fx_edge_file: copy_numbers(&s.fx_edge_file),
         fx_edge_pos: copy_numbers(&s.fx_edge_pos),
+        fx_edge_origin: copy_numbers(&s.fx_edge_origin),
         fx_edge_why: copy_names(&s.fx_edge_why),
         fx_pending_alloc: s.fx_pending_alloc,
         fnval_hint: NO_TYPE,
@@ -42530,9 +42558,11 @@ fn fx_sym(c: &mut C, sym: &[u8]) -> u64 {
     c.fx_attr_suspend.push(0);
     c.fx_own_block.push(0);
     c.fx_own_suspend.push(0);
-    c.fx_own_affine.push(0);
-    c.fx_affine.push(0);
+    c.fx_own_execution.push(0);
+    c.fx_execution.push(0);
     c.fx_affine_via.push(0);
+    c.fx_trap_via.push(0);
+    c.fx_abandon_via.push(0);
     c.fx_block.push(0);
     c.fx_suspend.push(0);
     c.fx_block_thru.push(0);
@@ -42869,6 +42899,7 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
     c.fx_fn_body_file[k] = c.body_file;
     c.fx_fn_body_pos[k] = c.body_pos;
     c.fx_entry_panic[k] = 0;
+    c.fx_own_execution[k] = 0;
     trusted := c.raw;
     c.fx_trusted = trusted;
     if trusted != 0 {
@@ -42899,6 +42930,12 @@ fn fx_root(c: &mut C, k: u64, sym: &[u8]) {
     }
     if fx_panic_root(name) {
         c.fx_own_panic[k] = 1;
+    }
+    // These abandon the current stack in a continuing process. Internal
+    // `rt_abort` and fatal refinement diagnostics are not containment.
+    if same(name, "rt_fail") || same(name, "rt_fail_message") || same(name, "rt_fail_text")
+        || same(name, "rt_task_fail") || same(name, "rt_job_reraise") {
+        c.fx_own_execution[k] = EXEC_TRAP;
     }
     if fx_is_block_root(name) {
         c.fx_own_block[k] = 1;
@@ -43079,10 +43116,14 @@ fn is_thread_affine(c: &mut C, ty: u64) -> bool {
     mut trail := u64[];
     return thread_affine(&mut c, ty, &mut trail, 0);
 }
-// Whether a thread-affine value is live at this call: fx_pin_types caches, per type, 1 neither and 2
-// thread-affine. The mark is only a local fact; whether it matters is decided where a task starts
-// (fx_affine_solve).
-fn fx_affine_live(c: &mut C) -> bool {
+// Pinning and linear obligations use the same walk of the live places, but
+// different end points. Cache the two independent type properties together.
+fn fx_type_flags(c: &mut C, ty: u64) -> u64 {
+    return 1 | (is_thread_affine(&mut c, ty).u64() << 1) | (holds_linear(&mut c, ty).u64() << 2);
+}
+fn fx_live(c: &mut C) -> (u64, u64) {
+    mut live := 0;
+    mut origin := 0;
     for i in c.locals.len() {
         ty := c.locals[i].ty;
         if (ty < 5) || (ty >= c.types.len()) {
@@ -43092,9 +43133,9 @@ fn fx_affine_live(c: &mut C) -> bool {
             while c.fx_pin_types.len() <= ty {
                 c.fx_pin_types.push(0);
             }
-            c.fx_pin_types[ty] = 1 + is_thread_affine(&mut c, ty).u64();
+            c.fx_pin_types[ty] = fx_type_flags(&mut c, ty);
         }
-        if c.fx_pin_types[ty] != 2 {
+        if (c.fx_pin_types[ty] & 2) == 0 {
             continue;
         }
         drop := needs_drop(&mut c, ty);
@@ -43105,7 +43146,8 @@ fn fx_affine_live(c: &mut C) -> bool {
         slot := c.locals[i].id;
         place := place_of(&mut c, slot);
         if (place == 0) || (ownership::status(&c.check, place) != 2) {
-            return true;
+            live = FX_AFFINE_LIVE;
+            break;
         }
     }
     // Also check live temporary resources (e.g., `use_it(make_affine(), suspending_call())`),
@@ -43127,9 +43169,23 @@ fn fx_affine_live(c: &mut C) -> bool {
             while c.fx_pin_types.len() <= rty {
                 c.fx_pin_types.push(0);
             }
-            c.fx_pin_types[rty] = 1 + is_thread_affine(&mut c, rty).u64();
+            c.fx_pin_types[rty] = fx_type_flags(&mut c, rty);
         }
-        if c.fx_pin_types[rty] != 2 {
+        // The obligation ends at consumption, not lexical last use. Count the
+        // root (including an FnOnce environment), not borrowed projections.
+        flags := c.fx_pin_types[rty];
+        if ((flags & 4) != 0) && ((live & FX_LINEAR_LIVE) == 0) && (c.resources[r].base == 0)
+            && (c.resources[r].via == 0) && obligation_remains(&mut c, closure_record(&mut c, rty), place, 2) {
+            live = live | FX_LINEAR_LIVE;
+            slot := c.resources[r].slot;
+            for i in c.locals.len() {
+                if (c.locals[i].id == slot) && (c.locals[i].at != 0) && !starts_with(c.locals[i].name, "__") {
+                    origin = c.locals[i].at + 1;
+                    break;
+                }
+            }
+        }
+        if ((flags & 2) == 0) || ((live & FX_AFFINE_LIVE) != 0) {
             continue;
         }
         rslot := c.resources[r].slot;
@@ -43144,23 +43200,40 @@ fn fx_affine_live(c: &mut C) -> bool {
             }
         }
         if !is_dead_local {
-            return true;
+            live = live | FX_AFFINE_LIVE;
         }
     }
-    return false;
+    return (live, origin);
 }
 // The entry of a task or a pool job this body starts, when the compiler can name it: a closure
 // expression's body, or a named function used as the value `slot` holds. Every other fact ignores the
-// edge; the affinity solver checks the entry (fx_report).
+// edge; fx_report checks the execution facts at this boundary.
 fn fx_task_entry(c: &mut C, fty: u64, slot: u64) {
-    fx_named_entry(&mut c, fty, slot, FX_TASK_ENTRY + FX_AFFINE_ONLY);
+    fx_named_entry(&mut c, fty, slot, FX_TASK_ENTRY + FX_EXECUTION_ONLY);
     return;
 }
-// A body the runtime calls in this body's own execution (a task scope's body): its affinity fact is
-// this body's too.
-fn fx_affine_call(c: &mut C, fty: u64, slot: u64) {
-    fx_named_entry(&mut c, fty, slot, FX_AFFINE_ONLY);
+// The runtime calls this body in the caller's execution (e.g. a scope body).
+fn fx_same_stack_call(c: &mut C, fty: u64, slot: u64) {
+    fx_named_entry(&mut c, fty, slot, FX_EXECUTION_ONLY);
     return;
+}
+// These library operations pass their final argument to a worker after
+// erasing its concrete closure type. Record that specific boundary before
+// conversion. Neither Send nor starting unrelated work implies a transfer.
+fn fx_library_entry(c: &mut C, f: u64, v: Val, at: u64) {
+    module := func_dep_module(&c, f);
+    thread := same(module, "thread") || same(module, "thread::Threads");
+    pool := same(module, "pool");
+    if !(thread || pool) || !(same(c.funcs[f].name, "spawn") || (pool && same(c.funcs[f].name, "with_class"))) {
+        return;
+    }
+    if in_std_dir(&c, site_path(&c, c.funcs[f].file)) == 0 {
+        return;
+    }
+    kind := if thread { FX_THREAD_ENTRY } else { FX_TASK_ENTRY };
+    saved := c.pos.replace(at);
+    fx_named_entry(&mut c, v.ty, v.t, kind + FX_EXECUTION_ONLY);
+    c.pos = saved;
 }
 fn fx_named_entry(c: &mut C, fty: u64, slot: u64, kind: u64) {
     if (c.validating != 0) || (c.fx_cur == 0) {
@@ -43198,11 +43271,20 @@ fn fx_edge(c: &mut C, name: &[u8], proved: u64) {
     }
     c.fx_edge_to.push(0);
     mut kind := proved;
-    if (c.fx_trusted == 0) && fx_affine_live(&mut c) {
-        kind = kind | FX_AFFINE_LIVE;
+    if (c.fx_trusted == 0) && (c.validating == 0) {
+        (live, origin) := fx_live(&mut c);
+        kind = kind | live;
+        c.fx_edge_origin.push(origin);
+    } else {
+        c.fx_edge_origin.push(0);
     }
     if c.fx_trusted != 0 {
         kind = kind | 4;
+        // The runtime's own division and indexing have trusted preconditions
+        // (e.g. timer ticks / 1000000). Its explicit failures still propagate.
+        if (c.raw != 0) && (same(name, "rt_div") || same(name, "rt_slice") || fx_index_accessor(name)) {
+            kind = kind | FX_INTERNAL_CHECK;
+        }
     }
     // Audited: a free stops only on heap corruption, which safe code cannot cause; its
     // internal checks are not a checked failure of the caller (as for a proved index).
@@ -43267,6 +43349,7 @@ fn fx_edges_truncate(c: &mut C, mark: u64) {
         c.fx_edge_kind.pop() ?? panic("c.fx_edge_kind is not empty");
         c.fx_edge_file.pop() ?? panic("c.fx_edge_file is not empty");
         c.fx_edge_pos.pop() ?? panic("c.fx_edge_pos is not empty");
+        c.fx_edge_origin.pop() ?? panic("c.fx_edge_origin is not empty");
         c.fx_edge_why.pop() ?? panic("c.fx_edge_why is not empty");
     }
     return;
@@ -43625,7 +43708,7 @@ fn fx_callee_panic(c: &C, k: u64) -> u64 {
 // (rt_suspend, thread word 120), and a blocking handoff keeps the task here. An unresolved
 // call is unknown unless it is one of the trusted runtime's assembly stubs.
 fn fx_suspends(c: &C, edge: u64) -> bool {
-    if (c.fx_edge_kind[edge] & (128 + FX_EDGE_DROPS + FX_AFFINE_ONLY)) != 0 {
+    if (c.fx_edge_kind[edge] & (128 + FX_EDGE_DROPS + FX_EXECUTION_ONLY)) != 0 {
         return false;
     }
     to := c.fx_edge_to[edge];
@@ -43885,7 +43968,7 @@ fn fx_solve(c: &mut C) {
                     unknown = 0;
                 }
             }
-            if (unknown != 0) && ((c.fx_edge_kind[e] & FX_AFFINE_ONLY) == 0) {
+            if (unknown != 0) && ((c.fx_edge_kind[e] & FX_EXECUTION_ONLY) == 0) {
                 kind := c.fx_edge_kind[e];
                 c.fx_edge_kind[e] = kind | 1;
             }
@@ -43913,7 +43996,7 @@ fn fx_solve(c: &mut C) {
         from := c.fx_edge_from[e];
         to := c.fx_edge_to[e];
         kind := c.fx_edge_kind[e];
-        if (kind & FX_AFFINE_ONLY) != 0 {
+        if (kind & FX_EXECUTION_ONLY) != 0 {
             continue;
         }
         if (kind & FX_EDGE_DROPS) != 0 {
@@ -44036,7 +44119,7 @@ fn fx_solve(c: &mut C) {
     mut into := u64[0; start[n] + 1];
     for e in c.fx_edge_from.len() {
         to := c.fx_edge_to[e];
-        if (to != 0) && (c.fx_body[to - 1] != 0) && ((c.fx_edge_kind[e] & (FX_EDGE_DROPS + FX_AFFINE_ONLY)) == 0) {
+        if (to != 0) && (c.fx_body[to - 1] != 0) && ((c.fx_edge_kind[e] & (FX_EDGE_DROPS + FX_EXECUTION_ONLY)) == 0) {
             into[start[to - 1] + fill[to - 1]] = e;
             fill[to - 1] = fill[to - 1] + 1;
         }
@@ -44100,7 +44183,7 @@ fn fx_solve(c: &mut C) {
         from := c.fx_edge_from[e];
         to := c.fx_edge_to[e];
         kind := c.fx_edge_kind[e];
-        if (kind & (FX_EDGE_DROPS + FX_AFFINE_ONLY)) != 0 {
+        if (kind & (FX_EDGE_DROPS + FX_EXECUTION_ONLY)) != 0 {
             continue;
         }
         mut a := 0;
@@ -44664,40 +44747,74 @@ fn fx_cleanup_report(c: &mut C) {
     }
     return;
 }
-// THREAD AFFINITY AT TASK BOUNDARIES (book: concurrency, thread affinity). A body holds a
-// thread-affine value across a suspension when one is live at a call that may suspend (the call's
-// FX_AFFINE_LIVE mark), or when it calls, in its own execution, a body that does. That is a fact like
-// an effect: solved over the call graph here and published in interfaces with the suspend fact. It
-// is refused only where it can do harm - at the entry of a task or a pool job (FX_TASK_ENTRY), which
-// may resume on another worker after it waits. `main` and a thread's body never move, so they, and
-// everything they call, may hold one. A row (an imported function) brings its published fact.
-fn fx_affine_propagates(kind: u64) -> bool {
-    return (kind & (FX_TASK_ENTRY + FX_EDGE_DROPS)) == 0;
+// Same-stack hazards share a reverse call graph. Only a task or pool job can
+// migrate; a trap can also abandon the stack of a dedicated thread. The bits
+// occupy unused positions of the suspension byte in the interface facts.
+const EXEC_AFFINE: u64 = 2;
+const EXEC_TRAP: u64 = 16;
+const EXEC_ABANDON: u64 = 32;
+// An explicit panic in the frame holding the owner is an abrupt exit, not
+// merely a possible failing check in some other function.
+const EXEC_PANIC_EXIT: u64 = 64;
+fn fx_same_stack(kind: u64) -> bool {
+    return (kind & (FX_TASK_ENTRY + FX_THREAD_ENTRY + FX_EDGE_DROPS)) == 0;
 }
-fn fx_affine_solve(c: &mut C) {
+fn fx_reach(c: &mut C, work: &mut u64[], e: u64, bits: u64) {
+    from := c.fx_edge_from[e];
+    kind := c.fx_edge_kind[e];
+    mut reached := bits;
+    // Index proofs and audited frees discharge the check; conversion obligations
+    // are not calls. A trap below this call abandons every owner still here.
+    if (kind & (16 + FX_INTERNAL_CHECK + FX_EDGE_INVOKE + FX_EDGE_CLEANUP)) != 0 {
+        reached = bits & EXEC_AFFINE;
+    } else if ((bits & EXEC_TRAP) != 0) && ((kind & FX_LINEAR_LIVE) != 0) {
+        reached = bits | EXEC_ABANDON;
+    }
+    old := c.fx_execution[from];
+    if (old | reached) == old {
+        return;
+    }
+    gained := (old | reached) ^ old;
+    if (gained & EXEC_AFFINE) != 0 {
+        c.fx_affine_via[from] = e + 1;
+    }
+    if (gained & EXEC_TRAP) != 0 {
+        c.fx_trap_via[from] = e + 1;
+    }
+    if (gained & (EXEC_ABANDON + EXEC_PANIC_EXIT)) != 0 {
+        c.fx_abandon_via[from] = e + 1;
+    }
+    c.fx_execution[from] = old | reached;
+    work.push(from);
+}
+fn fx_execution_solve(c: &mut C) {
     n := c.fx_syms.len();
     mut work := u64[];
     for k in n {
-        c.fx_affine[k] = 0;
         c.fx_affine_via[k] = 0;
-        if (c.fx_body[k] == 0) && (c.fx_row[k] != 0) && (c.fx_own_affine[k] != 0) {
-            c.fx_affine[k] = 1;
+        c.fx_trap_via[k] = 0;
+        c.fx_abandon_via[k] = 0;
+        c.fx_execution[k] = c.fx_own_execution[k];
+        if c.fx_execution[k] != 0 {
             work.push(k);
         }
     }
     for e in c.fx_edge_from.len() {
-        from := c.fx_edge_from[e];
-        if ((c.fx_edge_kind[e] & FX_AFFINE_LIVE) != 0) && (c.fx_affine[from] == 0) && fx_suspends(&c, e) {
-            c.fx_affine[from] = 1;
-            c.fx_affine_via[from] = e + 1;
-            work.push(from);
+        kind := c.fx_edge_kind[e];
+        if ((kind & FX_AFFINE_LIVE) != 0) && fx_suspends(&c, e) {
+            fx_reach(&mut c, &mut work, e, EXEC_AFFINE);
+        }
+        if (kind & (FX_PANIC_EXIT + FX_LINEAR_LIVE)) == (FX_PANIC_EXIT + FX_LINEAR_LIVE) {
+            fx_reach(&mut c, &mut work, e, EXEC_TRAP + EXEC_ABANDON + EXEC_PANIC_EXIT);
+        } else if (kind & (FX_PROGRAM_CHECK + 4)) == FX_PROGRAM_CHECK {
+            fx_reach(&mut c, &mut work, e, EXEC_TRAP);
         }
     }
     // The edges into each callee that run in the caller's execution, as one array by callee.
     mut start := u64[0; n + 2];
     for e in c.fx_edge_from.len() {
         to := c.fx_edge_to[e];
-        if (to != 0) && fx_affine_propagates(c.fx_edge_kind[e]) {
+        if (to != 0) && fx_same_stack(c.fx_edge_kind[e]) {
             start[to + 1] = start[to + 1] + 1;
         }
     }
@@ -44708,7 +44825,7 @@ fn fx_affine_solve(c: &mut C) {
     mut into := u64[0; start[n + 1] + 1];
     for e in c.fx_edge_from.len() {
         to := c.fx_edge_to[e];
-        if (to != 0) && fx_affine_propagates(c.fx_edge_kind[e]) {
+        if (to != 0) && fx_same_stack(c.fx_edge_kind[e]) {
             into[start[to] + fill[to]] = e;
             fill[to] = fill[to] + 1;
         }
@@ -44719,15 +44836,10 @@ fn fx_affine_solve(c: &mut C) {
         at += 1;
         for j in start[k + 1]..start[k + 2] {
             e := into[j];
-            from := c.fx_edge_from[e];
-            if c.fx_affine[from] == 0 {
-                c.fx_affine[from] = 1;
-                c.fx_affine_via[from] = e + 1;
-                work.push(from);
-            }
+            bits := c.fx_execution[k];
+            fx_reach(&mut c, &mut work, e, bits);
         }
     }
-    return;
 }
 // The chain that explains a body's affinity fact: its calls down to the call that may suspend while a
 // thread-affine value is live.
@@ -44770,12 +44882,88 @@ fn fx_affine_chain(c: &mut C, root: u64) -> u8[] {
     }
     return out;
 }
+fn fx_abandon_report(c: &mut C, entry: u64) {
+    to := c.fx_edge_to[entry];
+    if (to == 0) || ((c.fx_execution[to - 1] & EXEC_ABANDON) == 0) {
+        return;
+    }
+    definite := (c.fx_execution[to - 1] & EXEC_PANIC_EXIT) != 0;
+    mut help := copy_bytes("a contained trap skips even deferred cleanup: ");
+    mut k := to - 1;
+    mut site := entry;
+    mut owner := false;
+    for link in 32 {
+        if link != 0 {
+            push_bytes(&mut help, " -> ");
+        }
+        if c.fx_fn_name[k].len() != 0 {
+            push_bytes(&mut help, c.fx_fn_name[k]);
+        } else {
+            push_bytes(&mut help, c.fx_syms[k]);
+        }
+        mut via := c.fx_abandon_via[k];
+        if owner {
+            via = c.fx_trap_via[k];
+        }
+        if via == 0 {
+            break;
+        }
+        e := via - 1;
+        kind := c.fx_edge_kind[e];
+        if !owner && ((kind & FX_LINEAR_LIVE) != 0) && (!definite || ((kind & FX_PANIC_EXIT) != 0)) {
+            site = e;
+            owner = true;
+        }
+        next := c.fx_edge_to[e];
+        if ((kind & FX_PANIC_EXIT) != 0) || ((kind & FX_PROGRAM_CHECK) != 0) || (next == 0) {
+            break;
+        }
+        k = next - 1;
+    }
+    file := c.fx_edge_file[site];
+    pos := c.fx_edge_pos[site];
+    previous := c.file;
+    saved_pos := c.pos;
+    load_file(&mut c, file);
+    c.file = file;
+    // An imported summary has no local proof. The launch expression may
+    // have live owners of its own; they do not belong to the worker.
+    origin := if owner { c.fx_edge_origin[site] } else { 0 };
+    if !owner {
+        push_bytes(&mut help, ". Check the worker body and the functions it calls");
+    }
+    if (origin != 0) && (origin <= c.toks.len()) {
+        name := tok_text(&mut c, origin - 1);
+        push_bytes(&mut help, "; `");
+        push_bytes(&mut help, name);
+        push_bytes(&mut help, "` is still owned here");
+    }
+    push_bytes(&mut help, ". Consume it first, return a typed error, or borrow from a surviving parent");
+    if definite {
+        if origin != 0 {
+            diag_label(&mut c, origin - 1, "linear owner acquired here");
+        }
+        if (entry != site) && (c.fx_edge_file[entry] == file) {
+            diag_label(&mut c, c.fx_edge_pos[entry], "worker starts here");
+        }
+        diag_help(&mut c, help);
+        fx_fail_in(&mut c, c.fx_edge_from[entry], file, pos, copy_bytes("explicit panic abandons a linear value in a worker"));
+    } else {
+        warn_at(&mut c, pos, "W0003", "linear value may be abandoned by a contained trap", help);
+        load_file(&mut c, previous);
+        c.file = previous;
+        c.pos = saved_pos;
+    }
+}
 fn fx_report(c: &mut C) {
     for e in c.fx_edge_from.len() {
         k := c.fx_edge_from[e];
+        if (c.fx_edge_kind[e] & (FX_TASK_ENTRY + FX_THREAD_ENTRY)) != 0 {
+            fx_abandon_report(&mut c, e);
+        }
         if (c.fx_edge_kind[e] & FX_TASK_ENTRY) != 0 {
             to := c.fx_edge_to[e];
-            if (to != 0) && (c.fx_affine[to - 1] != 0) {
+            if (to != 0) && ((c.fx_execution[to - 1] & EXEC_AFFINE) != 0) {
                 mut help := copy_bytes("this runs as a task or a pool job, which may resume on another thread after it waits, and it holds a thread-affine value across a wait: ");
                 push_bytes(&mut help, fx_affine_chain(&mut c, to - 1));
                 push_bytes(&mut help, "; keep the value on a thread (`main`, `thread::spawn`), or end its use before the wait");
@@ -51309,7 +51497,7 @@ fn inclusive_slice_end(c: &mut C, bound: u64) -> u64 {
     get(&mut c, bound, "%rax");
     o(&mut c, "cmpq $-1,%rax\n");
     jump(&mut c, "jne", ok);
-    call_out(&mut c, "rt_abort");
+    checked_abort(&mut c);
     mark(&mut c, ok);
     o(&mut c, "addq $1,%rax\n");
     return save(&mut c);
@@ -53486,6 +53674,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             }
             if (c.raw == 0) && (argi < count) {
                 formal := c.params[template_first + argi];
+                if (argi + 1 == count) && (ty_kind(&mut c, formal) == 20) && ((ty_mode(&mut c, formal) & CLOSURE_SEND) != 0) {
+                    fx_library_entry(&mut c, f - 1, v, astart);
+                }
                 if (types == 0) && is_f32(&mut c, formal) {
                     v = adopt_float(&mut c, v, astart, aend, formal);
                 }
@@ -54145,6 +54336,7 @@ fn emit_resolved_call(
         }
     } else {
         callee := mangle_name(&mut c, destination, symbol);
+        edge := c.fx_edge_pos.len();
         // A direct call whose refined parameters were all proved enters past the checks. Anything
         // indirect (a vtable's entry, a function value) proved nothing, and a call through an
         // interface may reach an implementation with predicates of its own.
@@ -54155,6 +54347,9 @@ fn emit_resolved_call(
             call_verified_out(&mut c, callee);
         } else {
             call_out(&mut c, callee);
+        }
+        if (edge < c.fx_edge_pos.len()) && ((c.fx_edge_kind[edge] & FX_LINEAR_LIVE) != 0) {
+            c.fx_edge_pos[edge] = if (call_at > 0) && (kind_at(&mut c, call_at - 1) == 1) { call_at - 1 } else { call_at };
         }
     }
     release_call_args(&mut c, area);
@@ -57811,6 +58006,7 @@ fn expect_failure(c: &mut C) {
 }
 // `(message)` of panic/todo/unreachable/expect, with the cursor after `(`: fails the task with it.
 fn task_fail_message(c: &mut C, id: u64) {
+    at := c.pos;
     mut msg_slot := 0;
     mut msg_temp := 0;
     if (kind(&mut c) == 3) && (next_kind(&mut c) == 41) {
@@ -57847,7 +58043,14 @@ fn task_fail_message(c: &mut C, id: u64) {
         msg_temp = v.t;
     }
     site_kind(&mut c, 13);
+    site := c.fx_edge_from.len();
     invoke(&mut c, "rt_task_fail", one(msg_slot));
+    if (id != 0) && (site < c.fx_edge_from.len()) {
+        c.fx_edge_kind[site] = c.fx_edge_kind[site] | FX_PANIC_EXIT;
+        if at >= 2 {
+            c.fx_edge_pos[site] = at - 2;
+        }
+    }
     if msg_temp != 0 {
         release_temporary(&mut c, msg_temp);
     }
@@ -59279,7 +59482,7 @@ fn parallel_with_builtin(c: &mut C, callee: Val) -> Val {
     pargs.push(sj);
     // `first` may run as a job on another worker; `second` runs here, in this execution.
     fx_task_entry(&mut c, fty, input);
-    fx_affine_call(&mut c, hty, input2);
+    fx_same_stack_call(&mut c, hty, input2);
     slot := invoke(&mut c, "rt_parallel_with", pargs);
     release_temporary(&mut c, input);
     release_temporary(&mut c, input2);
@@ -59506,6 +59709,7 @@ fn thread_spawn_raw_builtin(c: &mut C, callee: Val) -> Val {
     if (ty_kind(&mut c, fty) != 12) && !closure {
         fail(&mut c, "thread_spawn_raw requires a callable");
     }
+    fx_named_entry(&mut c, fty, function.t, FX_THREAD_ENTRY + FX_EXECUTION_ONLY);
     if closure && (c.raw == 0) {
         // The thread outlives this frame: the closure may not borrow a local of it.
         rs := type_regions(&mut c, fty);
@@ -59706,7 +59910,7 @@ fn task_scope_builtin(c: &mut C) -> Val {
     } else {
         handle = invoke(&mut c, "rt_scope_begin", u64[]);
     }
-    fx_affine_call(&mut c, fty, input);
+    fx_same_stack_call(&mut c, fty, input);
     mut args := one(handle);
     dest := call_dest(&mut c, result);
     if dest != 0 {
@@ -59798,6 +60002,7 @@ fn task_capture_check(c: &mut C, scope: u64, slot: u64, ty: u64) {
 }
 // `scope.spawn(f)`: one worker takes the environment and calls it once.
 fn spawn_builtin(c: &mut C, scope: Val) -> Val {
+    entry_at := c.pos;
     callee := expr(&mut c, 0);
     expect(&mut c, ")");
     input := callee.t;
@@ -59862,7 +60067,9 @@ fn spawn_builtin(c: &mut C, scope: Val) -> Val {
     args.push(entry);
     args.push(value);
     args.push(dropper);
+    after := c.pos.replace(entry_at);
     fx_task_entry(&mut c, fty, input);
+    c.pos = after;
     slot := invoke(&mut c, "rt_task_spawn", args);
     ty := intern(&mut c, 16, result);
     release_temporary(&mut c, input);
@@ -60091,7 +60298,12 @@ fn obligation_walk(c: &mut C, ty: u64) -> u64 {
 // Whether the value at `place` (of type `ty`) still holds a result that dropping it would lose: not
 // moved, consumed or handled on every path. A record's fields are followed where some were moved out.
 fn obligation_left(c: &mut C, ty: u64, place: u64) -> bool {
-    if !must_handle(&mut c, ty) {
+    return obligation_remains(&mut c, ty, place, 1);
+}
+// A normal exit must discharge both results (1) and linear resources (2). A trap
+// need not handle a result, but its remaining payload may still own a resource.
+fn obligation_remains(c: &mut C, ty: u64, place: u64, minimum: u64) -> bool {
+    if obligation(&mut c, ty) < minimum {
         return false;
     }
     if place == 0 {
@@ -60109,19 +60321,19 @@ fn obligation_left(c: &mut C, ty: u64, place: u64) -> bool {
         return true;
     }
     d := ty_arg(&mut c, t);
-    if (c.decls[d].is_enum != 0) || ((c.decls[d].module.len() != 0) && (c.decls[d].module[0] == 46) && !same(c.decls[d].module, ".tuple")) {
+    if (c.decls[d].is_enum != 0) || ((c.decls[d].module.len() != 0) && (c.decls[d].module[0] == 46) && !same(c.decls[d].module, ".tuple") && ((minimum == 1) || !same(c.decls[d].module, ".closure"))) {
         return true;
     }
     for i in c.decls[d].count {
         fty := field_type(&mut c, t, i);
-        if must_handle(&mut c, fty) {
+        if obligation(&mut c, fty) >= minimum {
             mut member := 0;
             for j in c.members.len() {
                 if (c.members[j].base == place) && (c.members[j].field == i) {
                     member = c.members[j].place;
                 }
             }
-            if (member == 0) || obligation_left(&mut c, fty, member) {
+            if (member == 0) || obligation_remains(&mut c, fty, member, minimum) {
                 return true;
             }
         }
@@ -61536,7 +61748,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
                     mark(&mut c, next);
                 }
                 site_kind(&mut c, 4);
-                call_out(&mut c, "rt_abort");
+                checked_abort(&mut c);
                 mark(&mut c, done);
                 source := place_of(&mut c, held.t);
                 move_out(&mut c, held);
@@ -61688,7 +61900,7 @@ fn widen_to_u64(c: &mut C, v: Val) -> Val {
     ok := label(&mut c);
     jump(&mut c, "jz", ok);
     site_kind(&mut c, 3);
-    call_out(&mut c, "rt_abort");
+    checked_abort(&mut c);
     lname(&mut c, ok);
     o(&mut c, ":\n");
     c.mir_cov -= 1;
@@ -61930,7 +62142,7 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         ok := label(&mut c);
         checked_integer_op(&mut c, k, left, right, ty, ok);
         site_kind(&mut c, 2);
-        call_out(&mut c, "rt_abort");
+        checked_abort(&mut c);
         mark(&mut c, ok);
         s := save(&mut c);
         c.mir_cov -= 1;
@@ -61949,7 +62161,7 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         nz := label(&mut c);
         jump(&mut c, "jnz", nz);
         site_kind(&mut c, 5);
-        call_out(&mut c, "rt_abort");
+        checked_abort(&mut c);
         lname(&mut c, nz); o(&mut c, ":\n");
         if signed != 0 {
             o(&mut c, "movq %rax,%r10\nshrq $63,%r10\ntestq %r10,%r10\n");
@@ -61994,7 +62206,7 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
                 o(&mut c, ",%rcx\ncmpq %rcx,%rax\n");
                 jump(&mut c, "jb", done);
                 site_kind(&mut c, 2);
-                call_out(&mut c, "rt_abort");
+                checked_abort(&mut c);
                 lname(&mut c, done); o(&mut c, ":\n");
             }
         }
@@ -62020,7 +62232,7 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         ok := label(&mut c);
         jump(&mut c, "jnc", ok);
         site_kind(&mut c, 2);
-        call_out(&mut c, "rt_abort");
+        checked_abort(&mut c);
         lname(&mut c, ok); o(&mut c, ":\n");
         get(&mut c, right, "%rcx");
         get(&mut c, left, "%rax");
@@ -62062,7 +62274,7 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         ok := label(&mut c);
         checked_mul_i64(&mut c, left, right, ok);
         site_kind(&mut c, 2);
-        call_out(&mut c, "rt_abort");
+        checked_abort(&mut c);
         mark(&mut c, ok);
         s := save(&mut c);
         c.mir_cov -= 1;
@@ -64530,7 +64742,7 @@ fn fn_closure_key(c: &mut C, unit: &[u8], symbol: &[u8], decl: u64, from_byte: u
     dep_surface := fn_dep_surface(&mut c, start_tok, end_tok);
     place := fn_place(&mut c, start_tok);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey-cl 3\nunit ");
+    push_bytes(&mut key, "grail-fnkey-cl 4\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -72626,12 +72838,19 @@ fn success_members(c: &mut C, ty: u64) -> u64 {
 }
 // The failing branch when a value must hold its success: `x.expect(reason)` (`unwrap` 2) fails the
 // task with the reason; a map lookup by index (`unwrap` 1) traps because the key is absent.
+// Only refine the snapshot for the failing path. This emits no move or drop.
+fn absent_success(c: &mut C, slot: u64) {
+    place := place_of(&mut c, slot);
+    if place != 0 {
+        ownership::take(&mut c.check, place);
+    }
+}
 fn unwrap_failure(c: &mut C, unwrap: u64) {
     if unwrap == 2 {
         expect_failure(&mut c);
     } else {
         site_kind(&mut c, 6);
-        abort_out(&mut c);
+        abort_out(&mut c, true);
     }
 }
 fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
@@ -72673,6 +72892,17 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
     before := ownership::snapshot(&c.check);
     mark(&mut c, failure);
     if unwrap != 0 {
+        // On the failing branch of `open(...).expect(...)` no file was acquired.
+        // The snapshot restores the whole result for the success branch.
+        mut linear_error := false;
+        for i in s..args.len() {
+            if holds_linear(&mut c, args[i]) {
+                linear_error = true;
+            }
+        }
+        if !linear_error && holds_linear(&mut c, ty) {
+            absent_success(&mut c, xt);
+        }
         unwrap_failure(&mut c, unwrap);
     } else {
         for i in s..args.len() {
@@ -72706,7 +72936,7 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
             return_and_leave(&mut c, ns, result);
             mark(&mut c, next);
         }
-        abort_out(&mut c);
+        abort_out(&mut c, false);
     }
     ownership::restore(&mut c.check, &before);
     // Success path.
@@ -72805,6 +73035,9 @@ fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
     cmp_imm_branch(&mut c, ptag, k, "je", mir::CC_EQ, ok);
     before := ownership::snapshot(&c.check);
     if unwrap != 0 {
+        if holds_linear(&mut c, x.ty) {
+            absent_success(&mut c, xt);
+        }
         unwrap_failure(&mut c, unwrap);
     } else {
         result := c.result;
@@ -73124,7 +73357,7 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
             ok := label(&mut c);
             jump(&mut c, "jnc", ok);
             site_kind(&mut c, 2);
-            call_out(&mut c, "rt_abort");
+            checked_abort(&mut c);
             mark(&mut c, ok);
         }
     }
@@ -73142,7 +73375,7 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
         ok := label(&mut c);
         jump(&mut c, "jnc", ok);
         site_kind(&mut c, 2);
-        call_out(&mut c, "rt_abort");
+        checked_abort(&mut c);
         mark(&mut c, ok);
         get(&mut c, right, "%rcx");
         get(&mut c, left, "%rax");
@@ -73165,7 +73398,7 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
         ok := label(&mut c);
         jump(&mut c, "jnz", ok);
         site_kind(&mut c, 5);
-        call_out(&mut c, "rt_abort");
+        checked_abort(&mut c);
         mark(&mut c, ok);
         o(&mut c, "xorq %rdx,%rdx\ndivq %rcx\n");
         if k == 37 {
@@ -78006,7 +78239,7 @@ fn index_assignment(c: &mut C) {
             ok := label(&mut c);
             jump(&mut c, "jb", ok);
             site_kind(&mut c, 11);
-            call_out(&mut c, "rt_abort");
+            checked_abort(&mut c);
             mark(&mut c, ok);
         }
         if byte_proved && (operator == 61) {
@@ -79677,7 +79910,7 @@ fn scalar_match(c: &mut C, s: Val, term: u8[], scrut_at: u64) {
             }
         }
     }
-    abort_out(&mut c);
+    abort_out(&mut c, false);
     mark(&mut c, end);
     if have != 0 {
         ownership::restore(&mut c.check, &exits);
@@ -81716,7 +81949,7 @@ fn statement_body(c: &mut C) {
         ok := label(&mut c);
         branch_if_nz(&mut c, v.t, true, ok);
         site_kind(&mut c, 12);
-        abort_out(&mut c);
+        abort_out(&mut c, true);
         mark(&mut c, ok);
         // An assertion is a fact for the rest of the block, exactly as an `if` condition is for its
         // body - and a call inside it states nothing, since it may write what it names.
@@ -82897,7 +83130,7 @@ fn text_match(c: &mut C, s: Val, scrut_at: u64) {
         }
         fail_at(&mut c, scrut_at, "non-exhaustive match: text needs a `_` arm (or a name) for the values no literal names");
     }
-    abort_out(&mut c);
+    abort_out(&mut c, false);
     mark(&mut c, end);
     if have != 0 {
         ownership::restore(&mut c.check, &exits);
@@ -84011,7 +84244,7 @@ fn match_statement(c: &mut C) {
     if (default != 0) && (seen.len() == count) && !open {
         fail(&mut c, "unreachable _ arm (all variants are covered)");
     }
-    abort_out(&mut c);
+    abort_out(&mut c, false);
     mark(&mut c, end);
     if have != 0 {
         ownership::restore(&mut c.check, &exits);
@@ -84687,7 +84920,7 @@ fn emit_drops(c: &mut C) {
         // Inspect the recorded edges so replayed obligations count as well.
         mut needed := false;
         for kind in &c.fx_edge_kind {
-            if (kind.* & (FX_EDGE_CLEANUP + FX_EDGE_INVOKE)) != 0 {
+            if (kind.* & (FX_EDGE_CLEANUP + FX_EDGE_INVOKE + FX_TASK_ENTRY + FX_THREAD_ENTRY)) != 0 {
                 needed = true;
                 break;
             }
@@ -85809,7 +86042,8 @@ pub fn source_digest(data: &[u8]) -> u8[] {
 // Format 24 requires explicit Copy contracts and stores linearity in bit 64 alone.
 // Scope is a plain kind without a nested context type.
 // Version 25: a consuming callback's invocation proof includes residual destruction.
-const IFACE_VERSION: u64 = 25;
+// Version 26: same-stack trap and linear-owner facts.
+const IFACE_VERSION: u64 = 26;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -88281,7 +88515,7 @@ fn iface_facts_bytes(c: &mut C, m: &[u8], listed: &u64[]) -> u8[] {
             a = c.fx_alloc[kk];
             p = c.fx_panic[kk];
             bl = c.fx_block[kk];
-            su = c.fx_suspend[kk] | (c.fx_affine[kk] << 1) | (c.fx_host[kk] << 2);
+            su = c.fx_suspend[kk] | c.fx_execution[kk] | (c.fx_host[kk] << 2);
         } else {
             if c.fx_row[kk] == 0 {
                 continue;
@@ -88289,7 +88523,7 @@ fn iface_facts_bytes(c: &mut C, m: &[u8], listed: &u64[]) -> u8[] {
             a = c.fx_own_alloc[kk];
             p = c.fx_own_panic[kk];
             bl = c.fx_own_block[kk];
-            su = c.fx_own_suspend[kk] | (c.fx_own_affine[kk] << 1) | (c.fx_own_host[kk] << 2);
+            su = c.fx_own_suspend[kk] | c.fx_own_execution[kk] | (c.fx_own_host[kk] << 2);
         }
         if names_find(&mut seen_slots, &mut seen_keys, &seen, sym) != 0 {
             continue;
@@ -90095,7 +90329,7 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
         det := iface_r1(&mut p);
         // The suspend byte carries affinity in bit 1 and host access flags (ambient=1, root-ctor=2) in bits 2..3.
         host_fx := (susp >> 2) & 3;
-        affine := (susp >> 1) & 1;
+        execution := susp & (EXEC_AFFINE + EXEC_TRAP + EXEC_ABANDON + EXEC_PANIC_EXIT);
         susp = susp & 1;
         if p.phase == 0 {
             iface_rt_indent(&mut p, "");
@@ -90125,7 +90359,16 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
                 push_bytes(&mut p.rtext, " block-via ");
                 push_bytes(&mut p.rtext, bt);
             }
-            if affine != 0 {
+            if (execution & EXEC_TRAP) != 0 {
+                push_bytes(&mut p.rtext, " may-trap");
+            }
+            if (execution & EXEC_ABANDON) != 0 {
+                push_bytes(&mut p.rtext, " linear-across-trap");
+            }
+            if (execution & EXEC_PANIC_EXIT) != 0 {
+                push_bytes(&mut p.rtext, " linear-at-panic");
+            }
+            if (execution & EXEC_AFFINE) != 0 {
                 push_bytes(&mut p.rtext, " holds-affine-across-suspension");
             }
             if host_fx != 0 {
@@ -90153,7 +90396,7 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
                 c.fx_panic_thru[k] = tp;
                 c.fx_own_block[k] = bl;
                 c.fx_own_suspend[k] = susp;
-                c.fx_own_affine[k] = affine;
+                c.fx_own_execution[k] = execution;
                 c.fx_own_host[k] = host_fx;
                 mut tb := 0;
                 if bt.len() != 0 {
@@ -92498,9 +92741,11 @@ pub fn main() -> u64 {
         fx_attr_suspend: u64[],
         fx_own_block: u64[],
         fx_own_suspend: u64[],
-        fx_own_affine: u64[],
-        fx_affine: u64[],
+        fx_own_execution: u64[],
+        fx_execution: u64[],
         fx_affine_via: u64[],
+        fx_trap_via: u64[],
+        fx_abandon_via: u64[],
         fx_block: u64[],
         fx_suspend: u64[],
         fx_block_thru: u64[],
@@ -92530,6 +92775,7 @@ pub fn main() -> u64 {
         fx_edge_kind: u64[],
         fx_edge_file: u64[],
         fx_edge_pos: u64[],
+        fx_edge_origin: u64[],
         fx_edge_why: u8[][],
         fx_pending_alloc: 0,
         fnval_hint: NO_TYPE,
@@ -93520,7 +93766,7 @@ pub fn main() -> u64 {
     // Every body is emitted: the effect claims are settled over the whole call graph.
     jobs::phase("drops-vtables");
     fx_solve(&mut c);
-    fx_affine_solve(&mut c);
+    fx_execution_solve(&mut c);
     fx_cleanup_report(&mut c);
     fx_report(&mut c);
     ab_report(&mut c);
