@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Consolidate the text method forwarders in `strings`: the `str` methods keep delegating to the
+  `[u8]` bodies and share one valid-text narrowing helper, with no public signature or allocation
+  changes.
+
 - `grail fmt` lays out a long postfix chain with the head on the first line and one indented
   `.step` per line, a `??` fallback on its own line, and a chain that fits stays on one line.
   Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps
