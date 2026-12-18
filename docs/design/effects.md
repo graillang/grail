@@ -48,8 +48,8 @@ not a previously solved answer. No runtime checks are added by the annotation.
 ### Deterministic pool operations (G5)
 
 Determinism is opt-in, per boundary: the structured `pool` operations - `run`, `range`, `reduce`,
-`par_map`, `into_par_chunks`, `par_chunks_reduce`, `par_chunks_mut`, `par_chunks_mut_at` and
-`zip2`..`zip4` - can run inside a checked boundary. Each takes its callbacks as type parameters, so
+`par_map`, `into_par_chunks`, `par_chunks_reduce`, `par_chunks_mut` and `zip2`..`zip4` - can run
+inside a checked boundary. Each takes its callbacks as type parameters, so
 the specialisation calls the closure the caller wrote, and each fork (`rt_parallel_mapw`,
 `rt_parallel_split_at`, `rt_parallel_zip`) is recorded with its callback as a call edge: the proof
 passes through the fork into the callback, and a callback that synchronizes (atomics, locks,

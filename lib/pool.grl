@@ -59,9 +59,10 @@ module pool;
 // accept either form directly.
 
 // The data-parallel forms are methods on the data, named after rayon's: `v.par_map(f)`,
-// `v.into_par_chunks(grain, f)`, `data.par_chunks_mut(grain, f)`, `data.par_chunks_mut_at(grain, f)`
-// and `data.par_chunks_reduce(grain, zero, leaf, merge)`. The index-range forms (`run`, `range`,
-// `reduce`), the multi-column `zip2`..`zip4` and the job handle stay functions of this module.
+// `v.into_par_chunks(grain, f)`, `data.par_chunks_mut(grain, f)` (whose callback gets each piece's
+// first index and the piece) and `data.par_chunks_reduce(grain, zero, leaf, merge)`. The index-range
+// forms (`run`, `range`, `reduce`), the multi-column `zip2`..`zip4` and the job handle stay
+// functions of this module.
 
 impl<T: Send> T[] {
     // One job per element, results in input order (rayon's `v.into_par_iter().map(f).collect()`).
@@ -119,20 +120,17 @@ impl<T: Send> [T] {
     // can belong to two jobs, no job can address another's region, and the pieces are the same on
     // any machine.
     //
+    // The callback gets the piece's first index and its exclusive slice: f(base, piece), where
+    // piece[i] is data[base + i] - for reading a captured table at the same rows, or writing
+    // per-piece results into a vector indexed by base / grain
+    // (docs/design/simd-layout-parallel-loops.md 4.2).
+    //
     // Inside the callback ordinary Grail rules apply, which is what makes the writes safe: the slice
     // it holds has its own length, so an index past it is a bounds abort, and there is no way to
     // name the caller's data again - the receiver is an exclusive loan of the whole thing, so any
     // capture that could reach it (a move, a shared slice, an exclusive slice) is a borrow error at
     // the call site.
-    pub fn par_chunks_mut<F: Fn<Share>(&mut [T]) -> ()>(&mut self, grain: u64 where grain > 0, f: F) {
-        self.par_split(grain, f);
-    }
-
-    // par_chunks_mut with each piece's first index: f(base, piece), where piece[i] is
-    // data[base + i] - for reading a captured table at the same rows, or writing per-piece results
-    // into a vector indexed by base / grain (docs/design/simd-layout-parallel-loops.md 4.2). The
-    // pieces are par_chunks_mut's.
-    pub fn par_chunks_mut_at<F: Fn<Share>(u64, &mut [T]) -> ()>(
+    pub fn par_chunks_mut<F: Fn<Share>(u64, &mut [T]) -> ()>(
         &mut self,
         grain: u64 where grain > 0,
         f: F

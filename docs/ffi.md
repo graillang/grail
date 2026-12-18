@@ -695,9 +695,9 @@ fn draw_frame(r: Renderer) {
 - A claim is **trusted, not proved**: the callers' proofs take it as the C function's own facts, and
   nothing checks C against it. A wrong claim makes the callers' proofs wrong, as a wrong `unsafe`
   block does. It covers only the effects it names.
-- `@no_block` is the stronger `nonblocking`: the call is bare (no foreign-call marker), and the
-  declaration cannot also say `blocking`. `nonblocking` alone is still only a promise about
-  blocking: a `@no_alloc` caller is refused through it.
+- `@no_block` on the declaration is both the promise and the call shape: the call is bare (no
+  foreign-call marker), and the declaration cannot also say `blocking`. It is still only a promise
+  about blocking: a `@no_alloc` caller is refused through it.
 - `@deterministic` on the declaration lets a `@deterministic` caller call it. Inside a
   deterministic boundary an `unsafe` block is no longer refused for being one: each unsafe
   operation in it is (a raw pointer access, a `cptr`, an unclaimed foreign or `cfn` call, an
@@ -708,8 +708,8 @@ fn draw_frame(r: Renderer) {
   marked `assumed`, and each claiming declaration is an `unsafe assumed <name>` site of the module's
   unsafe surface, which a package with `unsafe = "forbid"` refuses (docs/packages.md). An edit
   receipt's review record lists them as `assumed ... effects no_alloc+no_panic`.
-- A C call that is not `nonblocking` or `@no_block` keeps its foreign-call marker. The marker's
-  return path neither allocates nor fails, so it does not undo a claim.
+- A C call whose declaration is not claimed `@no_block` keeps its foreign-call marker. The
+  marker's return path neither allocates nor fails, so it does not undo a claim.
 
 ## Blocking foreign calls
 
@@ -721,10 +721,11 @@ call that occupies its worker for the call):
 | --- | --- | --- |
 | `extern "C" blocking fn` | gives the worker to another thread for the call, at once: other tasks and jobs keep running; the caller keeps its task (C's frames and thread-locals stay put) and afterwards becomes a spare thread | a runtime call before and after |
 | `extern "C" fn` (default) | counts itself in and out on its worker; if the call is still running after 10 ms while work is queued, the scheduler's monitor gives the worker away as for `blocking`, and says once on stderr which function it was | about 1.2 ns (10M calls of `labs`) |
-| `extern "C" nonblocking fn` | a bare call, as from C: the promise is that it never blocks (math, an engine API that only records commands). If it blocks anyway, its worker is held for the call - latency, never a safety problem | none: the call is `call sym@plt` |
+| `@no_block extern "C" fn` | a bare call, as from C: the promise is that it never blocks (math, an engine API that only records commands). If it blocks anyway, its worker is held for the call - latency, never a safety problem | none: the call is `call sym@plt` |
 
 The attributes travel in interface files, so a call from another module behaves as declared.
-`@no_block` on the declaration (below) implies `nonblocking`, and contradicts `blocking`.
+`@no_block` on the declaration (below) is the attribute form of the bare call, and contradicts
+`blocking`.
 Off a worker - `main`, a `thread::spawn` thread, a callback from C - every form is a plain call: the
 thread is its own. Threads for blocked calls are made on demand and reused; an idle one retires
 after a second once more than the worker count are waiting. At most 10,000 threads may be blocked
@@ -832,8 +833,8 @@ blocking (the default), so its foreign-call marker is included. x86-64, 2026-11-
 | (e) C calling a Grail callback, once per call | 9 | 54 | 22 | the callback thunk (pin) and the body's checked add |
 | (f) a Grail callback called 10 M times inside one C loop (qsort's shape) | 11 | 26 | 22 | the thunk's pin (~6) and the body's checked add |
 
-Scalars and floats are within the marker's cost of C (about 5 instructions on LLVM; the
-`nonblocking` attribute removes it). Since the marker has no locked instruction (the scheduler's
+Scalars and floats are within the marker's cost of C (about 5 instructions on LLVM; an
+`@no_block` claim on the declaration removes it). Since the marker has no locked instruction (the scheduler's
 monitor pays with `membarrier` instead; docs/design/concurrency-model.md, 2.4.1), its time cost is
 small: user cycles per call on LLVM, before -> after, against C: three `i64` 8.6 -> 8.7 (C 6.5),
 `f64` 14.5 -> 8.8 (C 6.4), `f32` 8.2 -> 6.8 (C 6.6). What is left is the marker's entry, which finds

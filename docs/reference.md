@@ -60,12 +60,12 @@ in       loop      match    mut      return    true     unsafe   while
 positions:
 
 ```text
-as         blocking    byval      cfn
-const      crate      distinct   dyn        ensures     enum       error
-extern     fn         Fn         FnMut      FnOnce      handle     impl
-interface  keep       let        lib         linear     module
-nonblocking None      Owned      pub        requires    self       Self
-Send       Share      Some       static      struct
+as         blocking   byval      cfn
+const      crate      distinct   dyn        ensures    enum       error
+extern     fn         Fn         FnMut      FnOnce     handle     impl
+interface  keep       let        lib        linear     module
+None       Owned      pub        requires   self       Self
+Send       Share      Some       static     struct
 type       use        where      with
 ```
 
@@ -810,7 +810,7 @@ graph (including runtime routines) and published in `.iface` files:
 |---|---|
 | `@no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). |
 | `@no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`). |
-| `@no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not marked `nonblocking`/`@no_block`). Does not imply `@no_alloc` or `@no_suspend`. |
+| `@no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not claimed `@no_block`). Does not imply `@no_alloc` or `@no_suspend`. |
 | `@no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
 | `@deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |
 | `@no_host` | No ambient OS/host calls anywhere in the reachable call graph (transitively rejects `host::*`, `fs::*`, `env::*`, `process::*`, etc. unless gated via `authority::*`). |
@@ -986,7 +986,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
 ### Data-Parallelism (`lib/pool`), OS Threads (`lib/thread`), `sync`, and `chan`
 
 - **Work-stealing pool (`lib/pool`):** `items.par_map(f)`, `items.into_par_chunks(grain, f)`,
-  `xs.par_chunks_mut(grain, f)`, `xs.par_chunks_mut_at(grain, f)`, `xs.par_chunks_reduce(...)`,
+  `xs.par_chunks_mut(grain, f)` (whose callback is `f(base, piece)`), `xs.par_chunks_reduce(...)`,
   `pool::run`, `pool::range`, `pool::reduce`, `pool::join`, `pool::zip2`..`pool::zip4`, and
   `pool::spawn` / `Job<R>` (dropping an unjoined `Job<R>` waits). Splits depend only on length and
   `grain` (never core count) and are verified deterministic inside `@deterministic` functions.
@@ -1097,12 +1097,13 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
 ### C Interop (`extern "C"`)
 
 - **Foreign declarations:**
-  `[@no_alloc ...] [pub] extern "C" [blocking | nonblocking] [lib "L"] [as "sym"] fn name(...) -> R;`
+  `[@no_alloc ...] [pub] extern "C" [blocking] [lib "L"] [as "sym"] fn name(...) -> R;`
   - `blocking` yields the scheduler worker to a spare thread immediately; default `extern "C"`
-    hands off after 10 ms; `nonblocking` emits a bare C call.
+    hands off after 10 ms; `@no_block` on the declaration emits a bare C call and contradicts
+    `blocking`.
   - Effect claims (`@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@deterministic`) on a
     foreign declaration are **trusted** (`assumed` in interfaces; refused under `unsafe = "forbid"`);
-    `@no_block` implies `nonblocking`.
+    `@no_block` also makes every call through the declaration bare.
   - Standalone link request: `extern "C" lib "m";`.
 - **Types across C:** integers, `f32`, `f64`, `bool`, `@c struct` (by pointer, by value result, or
   argument `v: byval R`), opaque `handle H [: Send [, Share]];`, out-parameters
