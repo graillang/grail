@@ -10,6 +10,11 @@
   record update, not defaulting. Compiler behavior already matched this rule; the reference now
   states it explicitly.
 
+- Document `math` as the only public math API: `math_glibc` remains a public Extra/Unstable
+  reference implementation kept for the glibc-exact parity tests, not a second API to depend on.
+  Its module header, the reference, stability table and numbers chapter say so; no functions were
+  removed.
+
 - `grail fmt` lays out a long postfix chain with the head on the first line and one indented
   `.step` per line, a `??` fallback on its own line, and a chain that fits stays on one line.
   Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps

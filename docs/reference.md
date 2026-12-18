@@ -120,6 +120,10 @@ fn main() {
 Every integer type exposes built-in associated constants `T::MIN`, `T::MAX`, and `T::BITS` (for
 example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 
+`use math;` (`lib/math.grl`) is the public math module: it adds the elementary functions and
+constants to `f32`/`f64`. `math_glibc` is a public Extra/Unstable reference implementation kept
+for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
+
 ### Compound, Collection, and Reference Types
 
 - **Fixed-size arrays:** `[N]T` (value-typed; literal `[a, b, c]` or repeat `[0.0; 4]`). The legacy
