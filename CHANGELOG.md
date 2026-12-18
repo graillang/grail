@@ -1,5 +1,10 @@
 ## Unreleased
 
+- `grail fmt` lays out a long postfix chain with the head on the first line and one indented
+  `.step` per line, a `??` fallback on its own line, and a chain that fits stays on one line.
+  Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps
+  keep their continuation indent and wrap without overflowing 100 columns.
+
 - Remove the unused `usize`/`isize` type aliases and their `.usize()`, `.isize()`,
   `.wrap_usize()` and `.wrap_isize()` casts; use `u64`/`i64` and `.u64()`/`.i64()`.
   Editor grammar, LSP built-in names and the reference follow.

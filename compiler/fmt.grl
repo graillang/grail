@@ -1121,6 +1121,15 @@ fn layout(f: &mut F, s: &[u8]) {
             pending = 1;
             continue;
         }
+        // A chain comment written on its own line stays there, at the continuation indent.
+        if (k == 5) && (pending == 0) && (f.nl[i] != 0) && (start == 0) && (0 < i)
+            && (i + 1 < n) && (f.kind[i + 1] == 4) && (f.code[i + 1] == 46) {
+            new_line(&mut f, indent + 1);
+            lines += 1;
+            emit(&mut f, i, 0);
+            pending = 1;
+            continue;
+        }
         // A block comment on the line of the token before it stays there; the line breaks after it
         // only where the source broke it.
         if (k == 6) && (f.nl[i] == 0) && (pending != 0) && (0 < i) {
@@ -1137,7 +1146,17 @@ fn layout(f: &mut F, s: &[u8]) {
                     new_line(&mut f, 0);
                 }
             }
-            new_line(&mut f, indent);
+            // A comment that ends a line inside a statement leaves the expression open: a chain
+            // segment after it indents one level, like any other continuation line.
+            mut ind := indent;
+            if (start == 0) && (0 < i)
+                && ((f.kind[i - 1] == 5) || ((f.kind[i - 1] == 6) && (f.nl[i] != 0))) {
+                if ((k == 4) && (c == 46))
+                    || ((k == 5) && (i + 1 < n) && (f.kind[i + 1] == 4) && (f.code[i + 1] == 46)) {
+                    ind = indent + 1;
+                }
+            }
+            new_line(&mut f, ind);
             lines += 1;
             emit(&mut f, i, 0);
             pending = 0;
@@ -1646,9 +1665,9 @@ fn chain_dot(f: &F, j: u64, lo: u64, hi: u64) -> bool {
 }
 // Long postfix chain: the head stays on the line, then one `.segment` per line.
 fn chain_break(f: &mut F, s: &[u8], lo: u64, hi: u64, indent: u64) -> bool {
-    if chain_dot(&f, lo, lo, hi) {
-        return false;
-    }
+    // A line comment can leave the continuation of a chain on its own line, starting with `.`.
+    // That range has no head to keep: every segment of it starts at the same continuation indent.
+    leading := chain_dot(&f, lo, lo, hi);
     mut d := 0;
     mut j := lo;
     mut dots := 0;
@@ -1684,16 +1703,22 @@ fn chain_break(f: &mut F, s: &[u8], lo: u64, hi: u64, indent: u64) -> bool {
             }
         }
         if (d == 0) && chain_dot(&f, j, lo, hi) {
-            mut ind := indent;
-            if seg != lo {
-                ind = indent + 1;
+            if !(leading && (j == lo)) {
+                mut ind := indent;
+                if !leading && (seg != lo) {
+                    ind = indent + 1;
+                }
+                render(&mut f, s, seg, j, ind);
+                seg = j;
             }
-            render(&mut f, s, seg, j, ind);
-            seg = j;
         }
         j += 1;
     }
-    render(&mut f, s, seg, hi, indent + 1);
+    mut last := indent;
+    if !leading {
+        last = indent + 1;
+    }
+    render(&mut f, s, seg, hi, last);
     return true;
 }
 // Bracket list that does not fit: head, one item per line, tail. A `{` record body also takes a

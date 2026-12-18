@@ -258,12 +258,14 @@ for (const file of sources) {
 checks += sources.length;
 // Wrapped output parses again: tests/fmt/wide.grl has expressions the formatter must break at a
 // binary operator, comparisons included, and a continuation line that opens with `<` reads as
-// generic brackets (asm_x86.grl once came out of `grail fmt` refused that way).
-{
-  const wide = formatted.get(join(root, 'tests/fmt/wide.grl'));
-  assert.ok(readFileSync(wide, 'utf8') !== readFileSync(join(root, 'tests/fmt/wide.grl'), 'utf8'), 'tests/fmt/wide.grl was expected to need wrapping');
-  const reparsed = run(['check', wide], undefined, false);
-  assert.equal(reparsed.status, 0, `formatted tests/fmt/wide.grl does not check:\n${reparsed.stdout ?? ''}${reparsed.stderr ?? ''}`); checks++;
+// generic brackets (asm_x86.grl once came out of `grail fmt` refused that way). tests/fmt/chains.grl
+// has long postfix chains that break one `.step` per line, `?` steps, a nested chain in an argument,
+// a `??` fallback and a comment between segments.
+for (const name of ['wide.grl', 'chains.grl']) {
+  const file = formatted.get(join(root, 'tests/fmt', name));
+  assert.ok(readFileSync(file, 'utf8') !== readFileSync(join(root, 'tests/fmt', name), 'utf8'), `tests/fmt/${name} was expected to need wrapping`);
+  const reparsed = run(['check', file], undefined, false);
+  assert.equal(reparsed.status, 0, `formatted tests/fmt/${name} does not check:\n${reparsed.stdout ?? ''}${reparsed.stderr ?? ''}`); checks++;
 }
 // The 0.4.0 forms (`r.*`, `^T`, `[N]T`, `pub @c struct`, `defer`, `??`, `&=`, `for i, x`, `&str`,
 // `&static str`, `f"..."`, `.Variant`, `enum E: u8`, `Foo { x: 1, .. }`, `distinct`,
