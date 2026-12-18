@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Breaking — one owned text type (D11):** remove `utf8::Utf8String`; `string` (with borrowed
+  `&str`) is the single owned validated UTF-8 type. `utf8` keeps `Error` (`InvalidUtf8`,
+  `NotCharBoundary`, `UnmappableCase`) with its messages and the checked gates
+  `utf8::from_bytes(bytes) -> Error!string`, `utf8::valid_view(bytes) -> Error!(&str)`,
+  `utf8::slice_chars(text, lo, hi) -> Error!string` and ASCII-only `utf8::to_upper`/`to_lower`;
+  `str::to_ascii_upper()`/`to_ascii_lower()` join the text methods. The `Utf8String` private
+  storage rule and E6131 are removed: a `string`'s bytes are ordinary text.
+
 - `grail fmt` lays out a long postfix chain with the head on the first line and one indented
   `.step` per line, a `??` fallback on its own line, and a chain that fits stays on one line.
   Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps

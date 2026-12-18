@@ -140,6 +140,13 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
     fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`.
   - Validate external bytes once with `strings::validate(bytes)` (`&str`) or `strings::decode(vec)`
     (`string`), returning `strings::Utf8Error` on failure.
+  - `string` is the one owned UTF-8 text type (`&str` its borrowed view); there is no second
+    wrapper type. `utf8` keeps checked byte-to-text gates and refusing character operations:
+    `utf8::from_bytes(bytes) -> Error!string`, `utf8::valid_view(bytes) -> Error!(&str)`,
+    `utf8::slice_chars(text, lo, hi) -> Error!string`, and ASCII-only `utf8::to_upper`/`to_lower`
+    (its `Error` names the first ill-formed byte offset, a non-boundary offset, or the unmappable
+    code point). `str::to_ascii_upper()`/`to_ascii_lower()` map ASCII letters only, leaving other
+    bytes unchanged; `to_upper()`/`to_lower()` apply the built-in Unicode mapping.
 - **Maps:** `[K: V]` (backed by `hashmap::Map<K, V>`, compact insertion-ordered keyed SipHash map).
   Construct with `[K: V]()`, `[K: V]::with_seed(k0, k1)`, literal `["a": 1, "b": 2]`, or empty
   `[:]` when the type is known. Custom keys implement `hash::Hash` and `hash::Equal`.

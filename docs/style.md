@@ -458,8 +458,11 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** `s[a..b]` on `&str` or `string` is a `&str` that stops the program unless both ends are
   character boundaries; there is no `s[i]` on text. Bytes go through the byte view:
   `s.bytes()[i]`, `s.bytes()[a..b]`, and `s.bytes() == other` compares them whole.
-- **Live.** Source files are valid UTF-8 (E6106); escapes still spell any byte. `utf8::Utf8String`
-  keeps its storage private (`from_bytes`, `from_text`, `as_bytes()`, E6131).
+- **Live.** Source files are valid UTF-8 (E6106); escapes still spell any byte. `string` is the
+  single owned text type (`&str` its borrowed view); external bytes cross into text through the
+  checked gates `utf8::from_bytes` (`Error!string`), `utf8::valid_view` (`Error!(&str)`),
+  `strings::validate` or `strings::decode`. `utf8::slice_chars` checks character boundaries with
+  an error instead of trapping.
 - **Live.** `s.get(a..b)` is the non-trapping slice (an option). Bytes become text once, at
   `strings::validate(bytes)` (a `&str`, no copy) or `strings::decode(owned)` (a `string`, same
   storage); both report `Utf8Error { valid_up_to, error_len }`.

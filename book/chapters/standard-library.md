@@ -390,20 +390,23 @@ disagree.
 
 ## Validated text
 
-`utf8::Utf8String` is text whose bytes are known to be valid UTF-8, and the byte-slice `string` is
-still what the language, the runtime and every allocation-free interface speak. The two are not
-rivals: a `Utf8String` is a *promise about* bytes, made once at construction, and `as_bytes` hands
-those bytes back as a view with no copy in between.
+`string` is the one owned text type and `&str` its borrowed view: the language checks UTF-8 at
+every boundary, so text values never need a second validated wrapper type. `utf8` keeps the checked
+gates from arbitrary bytes (`utf8::from_bytes` returns owned `string`, `utf8::valid_view` a
+borrowed `&str`, both with `utf8::Error` reporting the first ill-formed byte offset) and the
+character-level helpers that refuse instead of trapping or substituting (`utf8::slice_chars`,
+`utf8::to_upper`/`to_lower` for exact ASCII case mapping).
 
 ```grl
 use utf8;
+use strings;
 
 fn main() {
-    text := utf8::Utf8String::from_bytes("caf\\u{e9} \\u{4e16}\\u{754c}").expect("valid UTF-8"); // or the offset that refused
+    text := utf8::from_bytes("caf\u{e9} \u{4e16}\u{754c}").expect("valid UTF-8"); // or the offset that refused
     println(text.char_count());
-    left := text.slice_chars(0, 4).expect("four characters"); // character boundaries, checked
-    println(left.concat(&text).show());
-    println(text.as_bytes().len()); // the bytes, without a copy
+    left := utf8::slice_chars(&text, 0, 4).expect("four characters"); // character boundaries, checked
+    println(left + text);
+    println(text.bytes().len()); // the bytes, without a copy
     for c in text.chars() {
         println(c); // every sequence decodes: no U+FFFD
     }

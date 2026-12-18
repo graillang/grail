@@ -1,23 +1,14 @@
 module utf8;
 use core;
-use io;
 use strings;
 use iter;
 
-// A string whose bytes are valid UTF-8, and nothing else.
-//
-// Grail text is bytes: a `string` is owned UTF-8 that the language validates at its boundaries, but
-// a `&[u8]` view, a file, a socket or a slice of text can hold anything. `Utf8String` is the value
-// that says "these bytes were checked" - it can only be built by a constructor that validates, or
-// by the `unsafe` escape hatch, so a function that takes one never has to validate again. Every
-// operation below preserves the invariant by construction: concatenation of valid text is valid,
-// a slice at character boundaries is valid, and a replacement whose parts are valid text cannot
-// break a sequence (a valid sequence never appears at a non-boundary offset of valid text).
-//
-// Interop is free: `as_bytes` hands out a view of the bytes without copying, and `from_bytes`
-// validates one. The byte-slice string stays: it is what the language, the runtime and every
-// allocation-free interface speak, and a validated value is a promise about it, not a replacement
-// for it.
+// `string` is the single owned UTF-8 text type and `&str` its borrowed view: the language checks
+// text at every boundary, so a validated string needs no wrapper type. This module keeps the
+// checked byte-to-text gates that report `utf8::Error` - the offset of the first ill-formed
+// sequence, a slice offset that is not a character boundary, or a code point outside ASCII when
+// exact ASCII case mapping was asked for - and the character-level operations that refuse instead
+// of trapping or substituting.
 
 // Why construction, slicing or a case mapping was refused.
 @derive(Error)
@@ -49,167 +40,59 @@ impl Error {
     }
 }
 
-// Validated UTF-8 text.
-pub struct Utf8String {
-    bytes: u8[]
-}
-
-// `data` as text, or the offset of the first ill-formed sequence. This is the only checked
-// constructor, and it accepts any byte view: a slice of a file, a socket's bytes, a `&[u8]`.
-pub fn from_bytes(data: &[u8]) -> Error!Utf8String {
-    Utf8String::from_bytes(data)
-}
-
-impl Utf8String {
-    pub fn from_bytes(data: &[u8]) -> Error!Utf8String {
-        if let Some(at) = data.utf8_error() {
-            return Error::InvalidUtf8(at);
-        }
-        Utf8String { bytes: data.copy() }
+// `data` as owned text, or the offset of the first ill-formed sequence. This is the checked
+// gate for any byte view: a slice of a file, a socket's bytes, a `&[u8]`. The bytes are copied.
+pub fn from_bytes(data: &[u8]) -> Error!string {
+    if let Some(at) = data.utf8_error() {
+        return Error::InvalidUtf8(at);
+    }
+    unsafe {
+        data.copy().into_text_unchecked()
     }
 }
 
-// The empty text.
-pub fn empty() -> Utf8String {
-    Utf8String::empty()
-}
-
-impl Utf8String {
-    pub fn empty() -> Utf8String {
-        Utf8String { bytes: u8[] }
+// `data` as a borrowed `&str` view, checked once with no copy, or the offset of the first
+// ill-formed sequence.
+pub fn valid_view<a>(data: &a [u8]) -> Error!(&a str) {
+    if let Some(at) = data.utf8_error() {
+        return Error::InvalidUtf8(at);
+    }
+    unsafe {
+        data.to_str_unchecked()
     }
 }
 
-// `text` as a validated value. A `string` is UTF-8 by the language's own rule, so nothing is
-// checked here: the bytes are copied and the invariant is the language's.
-pub fn from_text(text: string) -> Utf8String {
-    Utf8String::from_text(text)
+// The characters at byte offsets `[lo, hi)` of `text`, copied as owned text. Both offsets must be
+// character boundaries, and a refusal says which one was not.
+pub fn slice_chars(text: &str, lo: u64, hi: u64) -> Error!string {
+    b := text.bytes();
+    if !b.is_char_boundary(lo) {
+        return Error::NotCharBoundary(lo);
+    }
+    if !b.is_char_boundary(hi) {
+        return Error::NotCharBoundary(hi);
+    }
+    if hi < lo {
+        return Error::NotCharBoundary(hi);
+    }
+    text[lo..hi].to_string()
 }
 
-impl Utf8String {
-    pub fn from_text(text: string) -> Utf8String {
-        Utf8String { bytes: text.copy() }
+// Upper case for text that is ASCII, refusing text with any code point above U+007F rather than
+// half-mapping it. `str::to_upper()` applies the language's built-in mapping; this is the checked
+// ASCII-only form. An ASCII bytewise map preserves every multibyte sequence because all of its
+// bytes have the top bit set.
+pub fn to_upper(text: &str) -> Error!string {
+    if let Some(code) = first_non_ascii(text.bytes()) {
+        return Error::UnmappableCase(code);
     }
+    text.to_ascii_upper()
 }
-
-// Text from bytes that were validated somewhere the compiler cannot see, such as a checked file
-// whose contents a test pins. Getting this wrong makes every later operation's promise false, which
-// is why it is `unsafe` and needs an `unsafe` block at the call site.
-pub unsafe fn from_unchecked(data: &[u8]) -> Utf8String {
-    Utf8String { bytes: data.copy() }
-}
-
-impl Utf8String {
-    // The bytes, without copying them: the interop direction that matters for I/O.
-    pub fn as_bytes(&self) -> &[u8] {
-        self.bytes[..]
+pub fn to_lower(text: &str) -> Error!string {
+    if let Some(code) = first_non_ascii(text.bytes()) {
+        return Error::UnmappableCase(code);
     }
-    // The bytes as owned text, for a call that wants a `string`.
-    pub fn to_text(&self) -> string {
-        self.bytes.text()
-    }
-    // Bytes, not characters: see `char_count` for the other count.
-    pub fn len(&self) -> u64 {
-        self.bytes.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.bytes.len() == 0
-    }
-    pub fn char_count(&self) -> u64 {
-        self.bytes.char_count()
-    }
-    // The text itself, so `println` and `format` show it.
-    pub fn show(&self) -> string {
-        self.bytes.text()
-    }
-    // Whether two values hold the same bytes. There is no implicit `==` for this type.
-    pub fn same(&self, other: &Utf8String) -> bool {
-        self.bytes == other.bytes
-    }
-    // `self` followed by `other`: a concatenation of valid text is valid.
-    pub fn concat(&self, other: &Utf8String) -> Utf8String {
-        mut out := u8[]::with_capacity(self.len() + other.len());
-        out.append(&self.bytes);
-        out.append(&other.bytes);
-        Utf8String { bytes: out }
-    }
-    // A copy of this value's bytes, as a new value.
-    pub fn copy(&self) -> Utf8String {
-        Utf8String { bytes: self.bytes.copy() }
-    }
-    // The characters at `[lo, hi)`. Both offsets must be character boundaries, and a refusal says
-    // which one was not.
-    pub fn slice_chars(&self, lo: u64, hi: u64) -> Error!Utf8String {
-        if !self.bytes.is_char_boundary(lo) {
-            return Error::NotCharBoundary(lo);
-        }
-        if !self.bytes.is_char_boundary(hi) {
-            return Error::NotCharBoundary(hi);
-        }
-        if hi < lo {
-            return Error::NotCharBoundary(hi);
-        }
-        Utf8String { bytes: self.bytes[lo..hi].copy() }
-    }
-    // Every occurrence of `from` replaced by `to`. Both are valid text, so the result is too: a
-    // valid sequence never matches at a non-boundary offset of valid text.
-    pub fn replace(&self, from: &Utf8String, to: &Utf8String) -> Utf8String {
-        replaced := self.bytes.replace(from.bytes, to.bytes);
-        Utf8String { bytes: replaced }
-    }
-    // ASCII case mapping, which is total: `to_upper`/`to_lower` are the calls that refuse what this
-    // module does not implement.
-    pub fn to_ascii_upper(&self) -> Utf8String {
-        self.ascii_case(true)
-    }
-    pub fn to_ascii_lower(&self) -> Utf8String {
-        self.ascii_case(false)
-    }
-    // Every byte of a multibyte UTF-8 sequence has its top bit set, so a
-    // bytewise ASCII map preserves the original encoding of every other scalar.
-    fn ascii_case(&self, upper: bool) -> Utf8String {
-        mut out := self.bytes.copy();
-        for i in out.len() {
-            b := out[i];
-            if upper && (b'a' <= b) && (b <= b'z') {
-                out[i] = b - 32;
-            }
-            if !upper && (b'A' <= b) && (b <= b'Z') {
-                out[i] = b + 32;
-            }
-        }
-        Utf8String { bytes: out }
-    }
-    // Upper case for text that is ASCII. Text with a code point above U+007F is refused rather than
-    // half-mapped: Unicode case mapping needs tables this module does not carry, and leaving a
-    // character unchanged would make the answer wrong in a way a caller could not see.
-    pub fn to_upper(&self) -> Error!Utf8String {
-        if let Some(code) = first_non_ascii(self.bytes) {
-            return Error::UnmappableCase(code);
-        }
-        Utf8String { bytes: self.bytes.to_upper() }
-    }
-    pub fn to_lower(&self) -> Error!Utf8String {
-        if let Some(code) = first_non_ascii(self.bytes) {
-            return Error::UnmappableCase(code);
-        }
-        Utf8String { bytes: self.bytes.to_lower() }
-    }
-    // Every code point in order. The value is valid UTF-8 by construction, so this never has to
-    // substitute U+FFFD: every sequence decodes.
-    pub fn chars(&self) -> iter::Iter<char> {
-        self.bytes.chars()
-    }
-    pub fn char_indices(&self) -> iter::Iter<(u64, char)> {
-        self.bytes.char_indices()
-    }
-    // Whether the text starts with `prefix` (a byte comparison: both are valid UTF-8).
-    pub fn starts_with(&self, prefix: &Utf8String) -> bool {
-        self.bytes.starts_with(prefix.bytes)
-    }
-    pub fn contains(&self, needle: &Utf8String) -> bool {
-        self.bytes.contains(needle.bytes)
-    }
+    text.to_ascii_lower()
 }
 
 // The first code point above U+007F, for the case-mapping refusal.
