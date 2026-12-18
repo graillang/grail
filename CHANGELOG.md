@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Postfix coherence:** subject-first library operations are methods and the old free functions
+  stay as `@deprecated` aliases: `s.data_addr()`, `s.sha256_digest()`, `s.sha256_hex_digest()`,
+  `data.hash64(seed)` and `vec.decode_utf8()`. `strings::validate` stays a free validator;
+  `hash::hash(value, seed0, seed1)` stays free because `value.hash(&mut hasher)` is the `Hash`
+  interface method. Ranges (`a..b`, `a..=b`) are documented in `docs/style.md` as the
+  postfix/composable spelling, with `iter::upto`/`iter::upto_inclusive` kept as legacy aliases.
+
 - **One handle protocol (D9):** `Task<R>`, `pool::Job<R>`, `thread::Thread<R>` and
   `thread::ScopedThread<s, U>` now expose the same handle surface where meaningful: `join`,
   `try_join` and non-consuming, non-blocking `is_finished` (`Task::is_finished`,

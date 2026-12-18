@@ -70,7 +70,7 @@ view are all byte text, so `bytes.find(x)`, `text.find(x)` and `bytes[..].find(x
 {{example:text-methods}}
 
 Bytes become text at one checked gate. `strings::validate(bytes)` lends them back as a `&str` with
-no copy, and `strings::decode(bytes)` turns an owned `u8[]` into a `string` that keeps the same
+no copy, and `bytes.decode_utf8()` turns an owned `u8[]` into a `string` that keeps the same
 storage. Either reports a `strings::Utf8Error`: `valid_up_to` bytes are text, then `error_len` bytes
 are one ill-formed sequence, or `error_len` is 0 when the input stops partway through a character
 (so a reader can wait for more). `decode` hands the bytes back with the error.

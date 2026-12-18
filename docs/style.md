@@ -153,6 +153,15 @@ failed condition as a fact for the rest of the block, which removes checks after
 - **Live.** Named arguments where positional ones would be ambiguous (`rect(1, height: 2, width:
   5)`), parameter defaults instead of option records.
 - **Live.** A helper used by one function is a local `fn` inside it; it may capture.
+- **Live.** An operation whose first argument is the subject is a method on the subject so it
+  chains: `data.data_addr()`, `data.sha256_digest()`, `data.sha256_hex_digest()`,
+  `data.hash64(seed)`, `vec.decode_utf8()`. Constructors and validators stay free
+  (`strings::validate`, `utf8::from_bytes`, `sha256::hex` for formatting bytes), and
+  `hash::hash(value, seed0, seed1)` stays free because `value.hash(&mut hasher)` is the `Hash`
+  interface method already.
+- **Live.** Ranges are the postfix/composable spelling of counted sequences: `for i in a..b`,
+  `(a..b).map(...)`, `a..=b` inclusive, and range patterns (`0..=9`). `iter::upto` and
+  `iter::upto_inclusive` are legacy aliases kept for code that passes the iterator by name.
 
 ## Errors and results
 
@@ -461,10 +470,10 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** Source files are valid UTF-8 (E6106); escapes still spell any byte. `string` is the
   single owned text type (`&str` its borrowed view); external bytes cross into text through the
   checked gates `utf8::from_bytes` (`Error!string`), `utf8::valid_view` (`Error!(&str)`),
-  `strings::validate` or `strings::decode`. `utf8::slice_chars` checks character boundaries with
-  an error instead of trapping.
+  `strings::validate` or `bytes.decode_utf8()`. `utf8::slice_chars` checks character boundaries
+  with an error instead of trapping.
 - **Live.** `s.get(a..b)` is the non-trapping slice (an option). Bytes become text once, at
-  `strings::validate(bytes)` (a `&str`, no copy) or `strings::decode(owned)` (a `string`, same
+  `strings::validate(bytes)` (a `&str`, no copy) or `vec.decode_utf8()` (a `string`, same
   storage); both report `Utf8Error { valid_up_to, error_len }`.
 - **Live.** Only `f"..."` reads bindings; in `format`, `println` and `write_fmt`, pass values to
   `{}`. Bytes never go into text under a plain `{}`: write `{b:?}` (escaped), `{b:x}` (hex) or

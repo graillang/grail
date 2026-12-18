@@ -138,7 +138,7 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
   - Text has byte length (`s.len()`) and no integer subscript (`s[i]` is rejected). Use
     `s.bytes()[i]`, `s.chars()`, or `s.char_indices()`. Slicing `s[a..b]` traps unless both ends
     fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`.
-  - Validate external bytes once with `strings::validate(bytes)` (`&str`) or `strings::decode(vec)`
+  - Validate external bytes once with `strings::validate(bytes)` (`&str`) or `vec.decode_utf8()`
     (`string`), returning `strings::Utf8Error` on failure.
   - `string` is the one owned UTF-8 text type (`&str` its borrowed view); there is no second
     wrapper type. `utf8` keeps checked byte-to-text gates and refusing character operations:
