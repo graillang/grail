@@ -42,7 +42,7 @@ make, where `checked_mul(10)?` is one multiply and one branch on its carry.
 
 `const K: u64 = 3000;` used as `x * (K / 1000) + (N - 1)` emitted a `divq` and a `subq` at run time:
 only two *untyped literals* were folded. Now an operand that is a named integer constant, a value
-parameter (`fn f<@m: u64>`) or a constant expression already folded from them marks its token
+parameter (`fn f<const m: u64>`) or a constant expression already folded from them marks its token
 span as a known value, and `expr_rest` folds an operator whose two operands are known at the
 operands' type. An operation that would trap at run time (`BIG + BIG` with `BIG: u8 = 200`, a zero
 divisor, a shift by the width) is not folded: it still traps where it is written. Signed operands are

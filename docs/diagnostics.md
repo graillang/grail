@@ -95,7 +95,7 @@ E0006: use of a moved value
 | E0016 | drop of a moved value |
 | E0017 | private item |
 | E0018 | wrong number of arguments |
-| E0019 | `@assert` failed |
+| E0019 | `comptime assert` failed |
 | E0020 | requires an `unsafe` block |
 
 The table and the explanations live in `compiler/explain.grl`, compiled into the `grail` binary.

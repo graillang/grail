@@ -16,7 +16,7 @@ editor that reads TextMate grammars):
 Declarations and their names (`fn`, `struct`, `enum`, `error`, `interface`, `impl`, `handle`,
 `distinct`, `type`, `module`, `use … as …`, `const`, `static`, `extern`), `pub`, `pub(crate)` and
 `mut`, the control keywords (`if`, `else`, `while`, `loop`, `for`, `in`, `match`, `return`,
-`break`, `continue`, `unsafe`, `let`, `defer`, `errdefer`), the contract keywords (`requires`,
+`break`, `continue`, `unsafe`, `let`, `defer`, `errdefer`, `comptime`), the contract keywords (`requires`,
 `ensures`, `where`), `self` and `Self`, `true` and `false`, the built-in types (`u8`..`u64`,
 `i8`..`i64`, `f32`, `f64`, `bool`, `char`, `str`, `string`, `error`, `CStr`,
 `CPtr`, `CMutPtr`, `Fn`, `FnMut`, …), string and character literals with their escapes — byte
@@ -31,8 +31,10 @@ Grail-specific forms have their own scopes:
 
 | Form | Scope |
 | --- | --- |
-| `@if`, `@for`, `@assert`, `@embed`, `@name(...)`, `@expr` and any other `@` form (`<@k: u64>`, `x.@f`) | `meta.attribute.grail` |
-| attribute names (`@c`, `@copy`, `@packed`, `@align(16)`, `@derive`, `@inline`, `@cold`, `@test`) | `entity.other.attribute-name.grail` inside `meta.attribute.grail` |
+| declaration attributes only (`@c`, `@copy`, `@packed`, `@align(16)`, `@derive`, `@deprecated("...")`, `@no_alloc`, `@thread_affine`, `@action`, …) | `meta.attribute.grail`; the name `entity.other.attribute-name.grail` |
+| compile-time forms (`comptime if`, `comptime for`, `comptime assert`, `comptime embed(...)`, `comptime <expr>`) | `comptime` is `keyword.control.grail`; `embed` and calls highlight like any function/builtin |
+| value generic parameters (`<const N: u64>`, `<const B: bool>`) | `const` is `storage.type.grail`, the parameter `variable.other.constant.grail` |
+| field projection (`f.get(x)`) | ordinary method-call highlighting; `f` is the descriptor binding and `get` an `entity.name.function.grail` |
 | lifetime parameters and names (`<a>`, `<a, b>`, `&a T`, `&a mut T`, `&a [u8]`, `&'static str`) | `storage.modifier.lifetime.grail` |
 | loop labels (`'outer: loop`, `break 'outer;`) | `entity.name.label.grail` |
 | enum dot-shorthand (`.Alpha`, `.A \| .B =>`) | `variable.other.enummember.grail` |

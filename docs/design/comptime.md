@@ -1,3 +1,8 @@
+> **Historical design record.** The spelling used below (`@if`, `@for`, `@assert`, `@embed`,
+> `<@N: T>`, `x.@f`) is the original design. The current grammar uses `comptime if`,
+> `comptime for`, `comptime assert`, `comptime embed`, `<const N: T>` and `f.get(x)`; the old
+> spellings remain accepted during the migration (D5).
+
 # Compile-time evaluation
 
 Status: **C1-C4 implemented.** C1: constants, `@if`, `@assert`, `@expr` over constant

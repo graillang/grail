@@ -13,7 +13,7 @@ changes until the decisions below are taken. Line numbers are for this branch's
 | S1 | Surface | **`[pub] static NAME: T = expr;` at module level only**: type always written, no generic statics, no function-local statics. |
 | S2 | `static mut`? | **No, in any module.** Mutation goes through a `Share` type (`Mutex<T>`, `Atomic<T>`); the runtime keeps its process-state words (R:2466-2510) and needs nothing new. |
 | S3 | What a static may hold | **`T` must be `shareable` and hold no borrow** (no reference types, no lifetime parameters). Reading `X` is a shared borrow of a place that never ends; moving out is refused. |
-| S4 | Baked or lazy: who decides | **The initialiser's spelling, with no silent fallback**: a constant expression or `@f(...)` is baked at compile time; anything else runs once, lazily, on first use. A `@` initialiser that cannot bake is an error, not a quiet switch to lazy. |
+| S4 | Baked or lazy: who decides | **The initialiser's spelling, with no silent fallback**: a constant expression or `comptime f(...)` is baked at compile time; anything else runs once, lazily, on first use. A `@` initialiser that cannot bake is an error, not a quiet switch to lazy. |
 | S5 | Cycles | **Refused at compile time** where the initialiser call graph is visible; a re-entrant first use at run time (through a closure or `dyn`) **aborts** with the static's name. |
 | S6 | A failing lazy initialiser | **Aborts the process, never contained**: there is no unwinding to reset the once-guard, and a guard left "running" would hang every later reader. |
 | S7 | Drop at exit | **Lazy statics are dropped at the end of `main`, in reverse order of initialisation, after the main thread's locals and before `rt_leak_exit`**, so the leak check stays exact. Skipped (with the leak check) while a detached thread runs. Reading a static after its drop aborts. |
@@ -36,7 +36,7 @@ changes until the decisions below are taken. Line numbers are for this branch's
   (probes 2, 3, 8) is a **named follow-up and a performance defect**, not only a design question:
   `const-read-copies` in §9.
 - **S11:** yes, a separate small fix; it may go first.
-- **Go:** stage 1 (the baked tier: constant expressions and `@f()` baked into the image, the
+- **Go:** stage 1 (the baked tier: constant expressions and `comptime f()` baked into the image, the
   interface record, the per-function cache surface, refusals, book section) and S11, on branch
   `gaps12-statics-impl`.
 
@@ -48,7 +48,7 @@ changes until the decisions below are taken. Line numbers are for this branch's
   goes to `constant_declaration` (N:20144 → N:18233). A bare `NAME := ...;` at module level is
   `module_binding` (N:20102 → N:18185). `static` is not a keyword: `static COUNT: u64 = 1;` is
   `error: expected \`fn\`, found \`static\`` (probe 1).
-- **Registration happens in pass 1** so `@if` and later declarations can fold against it
+- **Registration happens in pass 1** so `comptime if` and later declarations can fold against it
   (N:18237-18245); a duplicate is refused through `refuse_duplicate_constant` (N:6337).
 - **Storage in the compiler.** One table, `c.constants: Constant[]` (N:611). A `Constant` is
   `{module, name, declared_at, public, ty, value, text}` (N:262-272): a 64-bit `value`, plus `text`
@@ -145,7 +145,7 @@ it through every signature.
 ## 2. The surface
 
 ```grail
-static ROUND_K: u64[] = @sha_round_constants();   // baked: computed at compile time, in the image
+static ROUND_K: u64[] = comptime sha_round_constants();   // baked: computed at compile time, in the image
 static PAGE_MASK: u64 = PAGE - 1;                   // baked: constant tier
 pub static LOG: Mutex<Log> = Mutex(Log::new());     // lazy: built on first use, dropped at exit
 static TALLY: thread::Local<Tally> = thread::local(Tally::new);  // lazy; per-thread values via Ctx
@@ -199,12 +199,12 @@ case appears that `Atomic<T>` or `Mutex<T>` cannot serve, it should arrive with 
 | initialiser | tier | at run time |
 |---|---|---|
 | constant expression (`ct_expr`: literals, constants, `size_of`, `target`, arithmetic) | baked | data |
-| `@f(...)` (the run tier) | baked | data |
+| `comptime f(...)` (the run tier) | baked | data |
 | anything else (`Mutex(...)`, `thread::local(...)`, a plain `f()`) | lazy | once, on first use |
 
 A plain call is lazy even when it would bake: the author did not ask for compile-time evaluation,
 and the compile-time tier refuses effects a run-time initialiser may need (reading the environment,
-a config file). `@f()` that cannot bake is an error that says so (`@sha_round_constants() reads the
+a config file). `comptime f()` that cannot bake is an error that says so (`comptime sha_round_constants() reads the
 clock; drop the @ to compute it on first use`). The tier is therefore stable under edits to the
 initialiser's body, which matters for the cache and for `@no_alloc` in other modules (§5, §6).
 
@@ -405,7 +405,7 @@ Run with this branch's compiler (`grail run FILE --no-cache`):
   another static already has. Pass 2 parses the declared type, so a read in any module's body (pass
   3) knows it. Pass 3 checks the type rules (no borrow; shareable through `transfer_capability`;
   a baked type: integer, `bool`, `string`, vector of integers or bytes), computes the value - the
-  constant tier (`ct_expr`, with a negative literal for a signed type) or `@f(...)` through
+  constant tier (`ct_expr`, with a negative literal for a signed type) or `comptime f(...)` through
   `run_tier` - and emits it. A plain call is refused as the lazy tier; a float static is refused
   (use `const`).
 - **Storage.** In the declaring module's part (`part(unit_module(module))`), in `.rodata`
@@ -424,7 +424,7 @@ Run with this branch's compiler (`grail run FILE --no-cache`):
 - **Cache.** `fn_surface_now` adds each static's module, name, public bit and type; not its value or
   initialiser.
 - **Probes.** In a compile-time probe computing static `X`, `X`'s storage is a placeholder and a read
-  of it calls `rt_comptime_cycle`, so `static T: u64 = @f();` with `f` reading `T` is refused as a
+  of it calls `rt_comptime_cycle`, so `static T: u64 = comptime f();` with `f` reading `T` is refused as a
   cycle, the way a module constant's is.
 
 Found while building, not changed here:
@@ -459,7 +459,7 @@ Found while building, not changed here:
   and a record as one word per field (`rt_rec`'s layout: field k at 8k), each behind a state-2
   header. The static's word points at the outermost object.
 - **Refusals.** A record with a thread-affine handle fails the shareable rule; a module binding or
-  an `@f()` expression whose result is structured is refused (a constant is pasted into each use, so
+  an `comptime f()` expression whose result is structured is refused (a constant is pasted into each use, so
   it cannot be one object) with a message naming `static`.
 - **The compiler's own tables are not migrated.** `cli.grl`'s `flag_table` and `pkg.grl`'s SHA
   constants would be statics, but the bootstrap seed compiles the compiler's sources and does not
@@ -473,7 +473,7 @@ closure-bounds work (`docs/design/closure-bounds.md`, branch `gaps12-closures`) 
 **The probe.**
 
 ```grail
-static SQ: u64[] = @t();
+static SQ: u64[] = comptime t();
 fn t() -> u64[] { return u64[1, 2]; }
 fn table() -> &u64[] { return SQ; }      // error: elided output reference needs one input lifetime
 pub fn main() { println("{}", table().len()); }

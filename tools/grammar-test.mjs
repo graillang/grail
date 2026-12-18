@@ -12,7 +12,8 @@
 //     text compiles in both and an editor that uses the JS engine highlights what VS Code does.
 //  3. fixture lines - nearly all of them verbatim lines from this tree - tokenize to the scopes
 //     the grammar claims: keywords, types, a function name, a numeric literal with a suffix, a
-//     string and the escape inside it, a line comment, `@`-forms, lifetimes, closures, operators,
+//     string and the escape inside it, a line comment, attributes and `comptime` forms, lifetimes,
+//     closures, operators,
 //     and the 0.4.0 forms of docs/design/grail-0.4.0-spec.md (raw/byte/`f"..."` strings, labels,
 //     `defer`, `distinct`, `pub(crate)`, `.*`, `??`, `..=`, `.Variant`).
 //
@@ -350,28 +351,30 @@ const fixtures = [
   },
   {
     where: 'book/examples/comptime.grl:18',
-    line: '@if target.os == .windows {',
+    line: 'comptime if target.os == .windows {',
     expect: [
-      ['@if', 'meta.attribute.grail'],
-      ['@', 'punctuation.definition.attribute.grail'],
+      ['comptime', 'keyword.control.grail'],
+      ['if', 'keyword.control.grail'],
       ['==', 'keyword.operator.grail'],
       ['{', 'punctuation.section.block.begin.grail'],
     ],
   },
   {
     where: 'book/examples/value-generics.grl:3',
-    line: 'fn rotl<@k: u64>(x: u64) -> u64 {',
+    line: 'fn rotl<const k: u64>(x: u64) -> u64 {',
     expect: [
-      ['@k', 'meta.attribute.grail'],
+      ['const', 'storage.type.grail'],
+      ['k', 'variable.other.constant.grail'],
       ['u64', 'support.type.grail', 1],
       ['fn', 'storage.type.function.grail'],
     ],
   },
   {
     where: 'tests/comptime/embed.grl:2',
-    line: '    bytes := @embed("greeting.txt");',
+    line: '    bytes := comptime embed("greeting.txt");',
     expect: [
-      ['@embed', 'meta.attribute.grail'],
+      ['comptime', 'keyword.control.grail'],
+      ['embed', 'entity.name.function.grail', 1],
       ['greeting.txt', 'string.quoted.double.grail'],
       [':=', 'keyword.operator.grail'],
     ],

@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **Compile-time syntax moves to `comptime`; `@` is for declarations only:** write
+  `comptime if`, `comptime for f in fields(T)` / `variants(E)`, `comptime assert(cond, "msg");`,
+  `comptime <expr>` (including `comptime embed("rel/path")` and `static T: E = comptime f();`),
+  value generics `<const N: u64>` / `<const B: bool>`, and the field projection `f.get(x)`
+  inside `comptime for` (a place for `&f.get(x)`, `&mut f.get(x)` and `f.get(x) = v`).
+  `@derive`, `@c`, `@packed`, `@align(N)`, `@copy`, `@thread_affine`, `@non_exhaustive`,
+  `@deprecated`, `@strict`, `@bounded(N)`, the effect attributes and `@action`/`@invariant`/
+  `@witness` keep their `@` spelling. The legacy `@if`, `@for`, `@assert`, `@embed`, `@build`,
+  `@scale`, `@expr`, `<@N: T>`, `x.@f` and static `@f()` forms remain accepted as dual syntax
+  during the migration. `@derive` emits the new spelling, `grail fmt` lays out `comptime`
+  blocks and `<const N: T>`, the editor grammar and LSP follow, and the cache fingerprint
+  string moves to `scan12`. The standard library, tests, book, reference and design docs use
+  the new spelling.
 - `grail fmt` lays out a long postfix chain with the head on the first line and one indented
   `.step` per line, a `??` fallback on its own line, and a chain that fits stays on one line.
   Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps

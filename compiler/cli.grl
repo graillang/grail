@@ -1562,7 +1562,7 @@ fn build_argv(
     command.push(path_join(dirname(h.runtime), platform_module(target)));
     return command;
 }
-// True when a source uses `@embed(...)`.
+// True when a source uses `comptime embed(...)` (or the legacy `@embed(...)`).
 fn info_has_embed(info: &FileInfo) -> bool {
     return info.embed_untracked || (info.embeds.len() != 0);
 }
@@ -1718,7 +1718,7 @@ fn compile_mode(
     if (cache != 0) && (split != 0) && sources_embed(&mut store, entry, &modules) {
         // Legacy `--split --cache` keys only on source files, not embedded assets.
         say(
-            "grail: --cache is skipped: a source uses @embed, whose file the cache does not track"
+            "grail: --cache is skipped: a source uses comptime embed, whose file the cache does not track"
         );
         cache = 0;
         store.root = u8[];
@@ -6079,7 +6079,7 @@ fn clone_file_info(info: &FileInfo) -> FileInfo {
         embed_untracked: info.embed_untracked
     };
 }
-// Resolve `@embed(rel)` relative to `src_path`, matching native.grl's embed_file exactly.
+// Resolve `comptime embed(rel)` relative to `src_path`, matching native.grl's embed_file exactly.
 fn resolve_embed_path(src_path: &[u8], rel: &[u8]) -> u8[] {
     if (rel.len() != 0) && (rel[0] == 47) {
         return copy(rel);
@@ -6153,7 +6153,7 @@ fn fp_path(c: &mut Cache, path: &[u8]) -> u8[] {
     return path_join(path_join(c.root, "fp"), h[0..32]);
 }
 // Single-pass source prescan: collects module declaration, `use` lines, qualified paths,
-// `@derive(...)` modules, `@embed(...)` asset paths, implicit method calls (`iter`, `vecs`,
+// `@derive(...)` modules, `comptime embed(...)` asset paths, implicit method calls (`iter`, `vecs`,
 // `strings`, `math`, `pool`), map syntax (`[K: V]`), and parenthesised ranges `(a..b)` in one pass.
 struct Prescan {
     module: u8[],
@@ -6278,7 +6278,7 @@ fn push_unique(list: &mut u8[][], item_bytes: &[u8]) {
     list.push(copy(item_bytes));
     return;
 }
-// Parse the argument of `@embed(...)` starting just after `(`. Returns index after `)` if valid,
+// Parse the argument of `comptime embed(...)` starting just after `(`. Returns index after `)` if valid,
 // or 0 if dynamic / malformed (caller marks embed_untracked).
 fn prescan_parse_embed(text: &[u8], pos: u64, out_path: &mut u8[]) -> u64 {
     n := text.len();
@@ -6473,7 +6473,7 @@ fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
             i += 1;
             continue;
         }
-        // `@derive(...)` and `@embed(...)`
+        // `@derive(...)`, legacy `@embed(...)` and `comptime embed(...)`
         if ch == 64 {
             at_line_start = false;
             if (i + 8 <= n) && eq(text[i..i + 8], "@derive(") {
@@ -6736,6 +6736,69 @@ fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
                     continue;
                 }
             }
+            if eq(word, "comptime") {
+                mut k := i;
+                mut saw_comment := false;
+                while k < n {
+                    if (text[k] == 32) || (text[k] == 9) || (text[k] == 10) || (text[k] == 13) {
+                        k += 1;
+                        continue;
+                    }
+                    if (text[k] == 47) && (k + 1 < n) && (text[k + 1] == 47) {
+                        saw_comment = true;
+                        k += 2;
+                        while (k < n) && (text[k] != 10) { k += 1; }
+                        continue;
+                    }
+                    if (text[k] == 47) && (k + 1 < n) && (text[k + 1] == 42) {
+                        saw_comment = true;
+                        mut cd: u64 = 1;
+                        k += 2;
+                        while (k < n) && (cd != 0) {
+                            if (text[k] == 47) && (k + 1 < n) && (text[k + 1] == 42) {
+                                cd += 1;
+                                k += 2;
+                            } else if (text[k] == 42) && (k + 1 < n) && (text[k + 1] == 47) {
+                                cd -= 1;
+                                k += 2;
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if (k + 5 <= n) && eq(text[k..k + 5], "embed") {
+                    if saw_comment {
+                        st.embed_untracked = true;
+                        i = k;
+                        continue;
+                    }
+                    mut arg := k + 5;
+                    while (arg < n) && (text[arg] <= 32) { arg += 1; }
+                    if (arg < n) && (text[arg] == 47) {
+                        st.embed_untracked = true;
+                        i = arg;
+                        continue;
+                    }
+                    if (arg == n) || (text[arg] != 40) {
+                        st.embed_untracked = true;
+                        i = arg;
+                        continue;
+                    }
+                    mut epath := u8[];
+                    next := prescan_parse_embed(text, arg + 1, &mut epath);
+                    if next != 0 {
+                        push_unique(&mut st.embeds, epath);
+                        i = next;
+                    } else {
+                        st.embed_untracked = true;
+                        i = arg + 1;
+                    }
+                    continue;
+                }
+            }
             if ident_start(ch) && ((start == 0) || !ident_byte(text[start - 1])) && (i + 1 < n) && (text[i] == 58) && (text[i + 1] == 58) && ((start == 0) || (text[start - 1] != 58)) {
                 push_unique(&mut st.qualified, word);
             }
@@ -6812,7 +6875,7 @@ fn info_of(text: &[u8], scan: bool) -> FileInfo {
 // module (`-` for none), the untracked-embed flag and `use`d names, the scan's format (fp_scan),
 // and one `embed <path>` line per static `@embed(...)` literal.
 fn fp_scan() -> string {
-    return "scan11";
+    return "scan12";
 }
 fn fp_write(c: &mut Cache, path: &[u8], stamp: &[u8], info: &FileInfo, scan: bool) {
     if (c.root.len() == 0) || (stamp.len() == 0) {
@@ -8245,7 +8308,7 @@ fn cache_report(c: &mut Cache, relinked: u64, verbose: bool = false) {
 // Fast whole-program comment-insensitive check cache (`map/prog-check/`):
 // Keyed by command identity (target, cwd, compiler digest, flags, roots, command sources).
 // The record stores every resolved directory's stamp+sig, every resolved source's stamp+uses_sig+
-// tok_digest, and every @embed asset's stamp+digest. On a warm check, an unchanged tree validates
+// tok_digest, and every comptime embed asset's stamp+digest. On a warm check, an unchanged tree validates
 // via `stat()` alone, and a comment/whitespace-only edit reads only the edited file once and
 // verifies its `uses_sig` and `tok_digest` match without spawning the compiler or restoring `.iface`s.
 fn cache_check_fast_key(c: &mut Cache, command: &u8[][], asm: &[u8], target: &[u8]) -> u8[] {

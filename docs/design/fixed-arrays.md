@@ -20,7 +20,7 @@
   interface writer ("cannot write a type of that kind", N:42709) - kind 32 has no interface spelling.
 - `[1, 2, 3]` and `[0; 4]` are already **untyped vector literals** (corpus `literal-untyped-vector`);
   `T[x; n]` is the vector repeat literal (`collection_body` N:34430; owned elements refused N:34480).
-- Value generics exist: `fn f<@n: u64>`, `struct Ring<T, @N: u64>`, a value is a type-level
+- Value generics exist: `fn f<const n: u64>`, `struct Ring<T, const N: u64>`, a value is a type-level
   constant (kind 31) or, in a template, a parameter placeholder (kind 9), inferred from argument
   types (N:11261, `type_level_value` N:11399, `value_param_value` N:18892, inference N:25468).
 - The prover is difference logic (`a < b + k`, `pv_holds` N:8619); `for i in n` states `i < n`
@@ -35,7 +35,7 @@ already the language's spelling for C arrays, is Rust's, and sits beside `[K: V]
 a separator). One spelling for both Grail and C arrays.
 
 - `N`: an integer literal, a module constant (`N := 4;`), an integer static, `size_of(..)`-style
-  constant expressions, or (stage A4) a value parameter `@n`. `N >= 1` in v1 (`[T; 0]` refused, as
+  constant expressions, or (stage A4) a value parameter `<const n: u64>`. `N >= 1` in v1 (`[T; 0]` refused, as
   today; it can be allowed later without breaking anything).
 - **Literals are chosen by the expected type.** Where the expected type is `[T; N]` (annotation,
   parameter, field, return, element of an outer array), a bracket literal builds an array:
@@ -100,7 +100,7 @@ a separator). One spelling for both Grail and C arrays.
   array is plain (`plain` / `layout_bits` N:22424, N:22473 gain kind 32).
 - **In vectors**: `[f32; 4][]` is flat - the stage 1b width runtime (`rt_pushw`, `rt_slotw`,
   pseudo-op 52, I:895) with width 16. A vector of `[f32; 4]` is a C `float[n][4]`.
-- **Statics**: `static TABLE: [u32; 256] = @crc_table();` is read-only data; `TABLE[i]` is
+- **Statics**: `static TABLE: [u32; 256] = comptime crc_table();` is read-only data; `TABLE[i]` is
   `leaq TABLE(%rip)` plus the scaled index, which LLVM sees as a constant global. Needs the statics
   work (`gaps12-statics-impl`, not yet in this base).
 - **C interop**: an `extern "C" record` field `[T; N]` *becomes this type* (stage A2): `d.ids[3]` and
@@ -147,9 +147,9 @@ a separator). One spelling for both Grail and C arrays.
 ## 5. Generics
 
 First step (A1-A3): concrete `N` only - literal, constant, static, or a value parameter already
-bound in a specialisation (inside `fn f<@n: u64>` the body is compiled per value, so `[f32; n]` in
+bound in a specialisation (inside `fn f<const n: u64>` the body is compiled per value, so `[f32; n]` in
 the *body* is concrete). Step A4: `N` as a generic parameter in signatures, inferred from the
-argument type: `fn sum<@n: u64>(a: &[f32; n]) -> f32`, `struct Mat<@R: u64, @C: u64> { m: [[f32; C]; R] }`.
+argument type: `fn sum<const n: u64>(a: &[f32; n]) -> f32`, `struct Mat<const R: u64, const C: u64> { m: [[f32; C]; R] }`.
 To make A4 small, A1 already stores the length as a type-level value (kind 31, or kind 9 in a
 template) in kind 32's `args` rather than in `mode`, so substitution, the type key and inference
 (N:25468) are the existing machinery for value parameters of records. No new generic syntax.
@@ -212,7 +212,7 @@ user-visible change. Corpus names `array-*` / `reject-array-*`.
 - **A3 - owned elements, by value.** Arrays of `string` / vectors / boxed records: element-wise
   drop, no move out by index, `exchange`/`swap`; arrays as by-value arguments and results (with
   3b/3c), consuming iteration. Allocator-balance cases.
-- **A4 - generic length** `@n` in signatures and records, inferred from arguments.
+- **A4 - generic length** `const n: u64` in generic parameter lists of signatures and records, inferred from arguments.
 - **A5 - native optimiser**: constant-index accesses of non-escaping frame arrays as slot
   operands (register promotion); optionally a prover rule for `i * k + j < N` from `i < a`, `j < k`,
   `a * k <= N` so the native build drops nbody's checks too.

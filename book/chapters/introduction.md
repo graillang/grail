@@ -87,7 +87,7 @@ naming the call chain that broke it.
 - **Capabilities, not marker traits.** Whether a value may cross threads (`transferable`) or be
   shared (`shareable`) is derived structurally. A foreign handle has to be classified by an audited
   declaration, and anything unclassified is refused.
-- **Compile-time code is Grail.** `@if`, `@for` over a record's fields and compile-time function calls
+- **Compile-time code is Grail.** `comptime if`, `comptime for` over a record's fields and compile-time function calls
   replace macros.
 - **A self-hosted compiler.** It generates native code for x86-64, AArch64 and RISC-V Linux, and
   Windows (x86-64 and ARM64) and macOS programs, which run natively in CI. An LLVM path produces

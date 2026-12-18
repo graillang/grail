@@ -84,7 +84,7 @@ grammar of a header, and it costs one read per file (the parse reads the file ag
 
 A file's index stays the command-line argument index it always was. `mod_base` is how many arguments
 the command line gave and `mod_files` holds what resolution added, so `input_path(index)` answers the
-path for every consumer - diagnostics, `.file` directives, `@embed` bases, interface bookkeeping - and
+path for every consumer - diagnostics, `.file` directives, `comptime embed` bases, interface bookkeeping - and
 the three passes iterate `mod_base + mod_files.len()`. A compile-time probe re-compiles the program:
 it passes the `--module-root` options through and adds the resolved files to its key, so a change to a
 resolved module changes the value the probe computes.

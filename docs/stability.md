@@ -72,12 +72,12 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
   must-handle enforcement (E6200/E6201).
 - Exhaustive pattern matching, `@non_exhaustive` public enums, `if let` / `while let` /
   `let ... else` / `let` chains, and reference-mode payload binding.
-- Generics, value generics (`<@N: u64>`), interfaces, coherence/orphan rules, explicit owning
+- Generics, value generics (`<const N: u64>`), interfaces, coherence/orphan rules, explicit owning
   erasure (`^dyn I`, `^Fn`), `keep` callback retention, and `@derive(Eq, Ord, Hash, Clone, Debug, Default)`.
 - Refinements (`where`, `requires`, `ensures`, `@strict`) and checked effects (`@no_alloc`,
   `@no_panic`, `@no_block`, `@no_suspend`, `@deterministic`, `@bounded(N)`) with callable effect
   polymorphism.
-- Single bounded compile-time interpreter (`@expr`, `@if`, `@for`, `@assert`, `@embed`, `size_of`,
+- Single bounded compile-time interpreter (`comptime <expr>`, `comptime if`, `comptime for`, `comptime assert`, `comptime embed`, `size_of`,
   `align_of`, `offset_of`).
 - Structured stackful concurrency (`task_scope`, `Scope`, `Task`, `TaskFailure`, `Mutex`, `Atomic`,
   `Send`/`Share`/`Owned`, `@thread_affine`, `Send`/`Share`).

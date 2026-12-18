@@ -233,9 +233,9 @@ One program is built for one target, but a module is compiled for every target t
 built for, so a binding that names a platform library needs a static branch:
 
 ```grl
-@if target.os == .linux {
+comptime if target.os == .linux {
     extern "C" lib "ssl" fn SSL_CTX_new(method: u64) -> u64;
-} else @if target.os == .windows {
+} else comptime if target.os == .windows {
     extern "C" lib "secur32" fn AcquireCredentialsHandleA(/* ... */) -> i32;
 }
 ```

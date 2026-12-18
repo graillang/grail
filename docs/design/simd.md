@@ -53,7 +53,7 @@ The director approved these on 2026-11-17. The four marked ⚠ change earlier de
   - Arguments are passed by hidden pointer.
   - Lifted LLVM functions see SSA `<N x T>` values. Native register passing comes in S5;
     `extern "C"` vector types (`__m128` and friends, `float32x4_t`) in S4.
-- **⚠ Runtime dispatch** (S6). A `@target(avx2) fn` is reachable only from another such function or
+- **⚠ Runtime dispatch** (S6). A `comptime target(avx2) fn` is reachable only from another such function or
   under `if cpu::has(.avx2)`, a compiler-checked guard. Before that, S4 has build-wide `--cpu`
   levels exposed as `target.features`.
 
@@ -308,7 +308,7 @@ from /proc/cpuinfo.
 - Every lifted function says `"target-cpu"="x86-64-vN"`, because a ThinLTO link's code generation
   does not see `-march`; without it `llvm.fma` became calls to libm's `fma`/`fmaf`. At the baseline
   it says `x86-64`, which `--lto=off` gets from clang (performance-1.0.md).
-- `@if target.features.NAME` answers by target and level: x86-64-v2/v3/v4 per the psABI, `neon` and
+- `comptime if target.features.NAME` answers by target and level: x86-64-v2/v3/v4 per the psABI, `neon` and
   `fma` on AArch64, `d` and `fma` on RV64. An unknown name is an error that lists the known ones.
 - At v3 and above, `mul_add` is `vfmadd231ps`/`pd` natively (VEX-encoded by the internal assembler,
   in `tests/asm/simd-x86_64.s`) and `llvm.fma` under LLVM. `tests/simd/fma.grl` still matches C on

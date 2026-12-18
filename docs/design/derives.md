@@ -7,7 +7,7 @@ Three things had to be true at once: no macro system (the user cannot substitute
 expansions must be ordinary Grail that the existing checker, ownership analysis and drop glue accept,
 and a field the derive cannot handle must be named rather than silently skipped. The answer is that
 the compiler *renders source* and lets its own parser read it - the same parser, the same passes, the
-same diagnostics - with a comptime `@for` over the declaration's fields as the only mechanism that
+same diagnostics - with a comptime `comptime for` over the declaration's fields as the only mechanism that
 makes the bodies field-wise.
 
 ## Where the pieces are
@@ -34,14 +34,14 @@ qualified generated paths ignore user module aliases, and the derive libraries a
 only in generated bodies unless the user explicitly imports them. `load_file` caches the extended text by file index, so a later pass
 - and a generic body replayed after the passes are over - reads the same bytes at the same offsets.
 
-That is why the generated code is not a second-class citizen: `impl` headers, `@for`, `requires`
+That is why the generated code is not a second-class citizen: `impl` headers, `comptime for`, `requires`
 predicates on fields, borrows, moves and drops all behave exactly as they would in a file the user
 wrote. `grail build --show-derives` and `grail check --show-derives` print the source each `@derive`
 produced and bypass build caches so the expansion is always shown; the corpus case
 `derives-show-derives` and `tools/test-cli.mjs` pin it.
 
-Records and enums differ in one place: a record's fields are reachable as places (`self.@f`), so
-`@for f in fields(Self)` is enough for `Eq`, `Ord` and `Hash`, while `Clone` and `Debug` need the
+Records and enums differ in one place: a record's fields are reachable as places (`f.get(self)`), so
+`comptime for f in fields(Self)` is enough for `Eq`, `Ord` and `Hash`, while `Clone` and `Debug` need the
 field *names* to build a literal and a format string, so those two are rendered field by field. An
 enum has no `fields` loop; each derive renders one `match` arm per variant, in declaration order.
 `Eq` and `Ord` match only the corresponding payload and use a catch-all for unlike variants.
@@ -49,7 +49,7 @@ enum has no `fields` loop; each derive renders one `match` arm per variant, in d
 
 ## The seven implementations
 
-- **Eq** (`ops::Eq::eq`): records compare field by field (`self.@f == other.@f`), enums compare
+- **Eq** (`ops::Eq::eq`): records compare field by field (`f.get(self) == f.get(other)`), enums compare
   payloads only when both sides are the same variant, otherwise `false`. A nominal payload, reached
   through a reference, compares through its own `ops::Eq`; a scalar, text or bytes payload uses the
   operator the language gives it.
@@ -88,7 +88,7 @@ ops::Eq for Pair<T>` is what makes `Pair<u64>` and `Pair<string>` both work whil
 refused where the derive needs an owned value. Bodies are checked per specialisation, exactly as a
 hand-written generic `impl` is.
 
-Generated implementations repeat value parameters with their declared types (`impl<@n: u64>`),
+Generated implementations repeat value parameters with their declared types (`impl<const n: u64>`),
 using their names in the receiver type (`Foo<n>`), without adding interface bounds to values.
 
 ## Checks

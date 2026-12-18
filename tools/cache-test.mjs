@@ -1380,8 +1380,8 @@ function proveComptimeValues() {
   const wrapper = join(dir, 'cc.sh');
   // A probe is linked with the build's linker: count the links of probe objects only.
   writeFileSync(wrapper, `#!/bin/sh\ncase "$*" in *.probe.o*) echo link >> ${log};; esac\nexec ld.lld "$@"\n`, { mode: 0o755 });
-  const source = (step, extra) => `static A: u64 = @fa();
-static B: u64 = @fb();
+  const source = (step, extra) => `static A: u64 = comptime fa();
+static B: u64 = comptime fb();
 fn fa() -> u64 {
     mut t := 0;
     for i in 10 {
@@ -1429,12 +1429,12 @@ function proveCheckNeedsNoCc() {
   writeFileSync(join(dir, 'bin', 'cc'), '#!/bin/sh\necho "cc was called" >&2\nexit 1\n', { mode: 0o755 });
   const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` };
   const good = join(dir, 'good.grl');
-  writeFileSync(good, 'static T: u64[] = @t();\nfn t() -> u64[] {\n    return u64[1, 2, 3];\n}\nfn main() -> u64 {\n    println(T.len());\n    return 0;\n}\n');
+  writeFileSync(good, 'static T: u64[] = comptime t();\nfn t() -> u64[] {\n    return u64[1, 2, 3];\n}\nfn main() -> u64 {\n    println(T.len());\n    return 0;\n}\n');
   const checked = spawnSync(compiler, ['check', good], { cwd: dir, encoding: 'utf8', env, timeout: 600_000 });
   assert.equal(checked.status, 0, `grail check with no working cc: ${checked.stdout}${checked.stderr}`);
   assert.ok(!`${checked.stdout}${checked.stderr}`.includes('cc was called'), 'grail check called cc');
   const bad = join(dir, 'bad.grl');
-  writeFileSync(bad, 'static LIMIT: u64 = @boom();\nfn boom() -> u64 {\n    mut x: u8 = 250;\n    x += 10;\n    return x.u64();\n}\nfn main() -> u64 {\n    return LIMIT;\n}\n');
+  writeFileSync(bad, 'static LIMIT: u64 = comptime boom();\nfn boom() -> u64 {\n    mut x: u8 = 250;\n    x += 10;\n    return x.u64();\n}\nfn main() -> u64 {\n    return LIMIT;\n}\n');
   const verdicts = ['check', 'build'].map(command => {
     rmSync(join(dir, '.work'), { recursive: true, force: true });
     const run = spawnSync(compiler, [command, bad], { cwd: dir, encoding: 'utf8', env, timeout: 600_000 });
