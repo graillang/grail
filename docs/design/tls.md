@@ -142,7 +142,7 @@ of the API, not an implementation detail:
 ## Where the platform code lives, and why it is not `compiler/os-*.grl`
 
 The task was to put the Windows and macOS halves into `compiler/os-windows.grl` and
-`compiler/darwin.grl` as platform services. **They are in `lib/tls.grl` instead**, one `@if target.os`
+`compiler/darwin.grl` as platform services. **They are in `lib/tls.grl` instead**, one `comptime if target.os`
 static branch each, and this is the measured reason:
 
 1. `compiler/os-linux.grl` is compiled into **every** Linux program - the driver passes it beside
@@ -170,7 +170,7 @@ program that does must emit exactly `// grail-link: ssl` and `// grail-link: cry
 
 The same file also has to be the one place where the three libraries are described, because Grail
 has no conditional *import*: a module is compiled for every target its program is built for, so
-per-target code has to sit behind `@if target.os`, whose untaken branch is parsed but neither
+per-target code has to sit behind `comptime if target.os`, whose untaken branch is parsed but neither
 type-checked nor emitted (and, for a declaration, emits no link input). The Windows branch is
 therefore a real compile-checked SChannel binding rather than a comment, and it costs a Linux build
 nothing.
@@ -200,7 +200,7 @@ read back with `SSL_get0_alpn_selected`.
 
 ### Windows: SChannel - not in this increment
 
-`@if target.os == .windows { @assert(false, ...) }` in `lib/tls.grl`: a program that imports `tls`
+`comptime if target.os == .windows { comptime assert(false, ...) }` in `lib/tls.grl`: a program that imports `tls`
 for Windows stops at a compile-time message instead of linking a layer nobody could run here. That
 is deliberate. SChannel is not a library with a client-context API; it is a message-layer protocol
 driver, and a binding is roughly: `AcquireCredentialsHandleA` with a `SCHANNEL_CRED` (no

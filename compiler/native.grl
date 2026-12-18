@@ -383,7 +383,7 @@ struct Constant {
 }
 // A module static (docs/design/module-values.md): one object at one address, in the declaring
 // module's object. Stage 1 is the baked tier only - the value is computed while compiling (a
-// constant expression or `@f(...)`) and emitted as read-only data, so a read is an address and
+// constant expression or `comptime f(...)`) and emitted as read-only data, so a read is an address and
 // nothing runs, allocates or is freed.
 struct Static {
     module: u8[],
@@ -961,7 +961,7 @@ struct C {
     // Slots holding the address of array storage nothing is bound to yet (a literal's, a copy's).
     array_fresh: u64[],
     // site_pos's position cache (file, byte offset, line, column).
-    // `@for f in fields(T)` bindings in scope, innermost last: name, decl, field index.
+    // `comptime for f in fields(T)` bindings in scope, innermost last: name, decl, field index.
     ct_loop_names: u8[][],
     ct_loop_owners: u64[],
     ct_loop_index: u64[],
@@ -17799,7 +17799,7 @@ fn load_file(c: &mut C, index: u64) {
             open := bstack.pop() ?? panic("bstack is not empty");
             bmatch[open] = i + 1;
         }
-        if (k == 64) && is_at(&mut c, i + 1, "embed") && is_at(&mut c, i + 2, "(") && (kind_at(&mut c, i + 3) == 3) && is_at(&mut c, i + 4, ")") {
+        if ((k == 64) || ((k == 1) && is_at(&mut c, i, "comptime"))) && is_at(&mut c, i + 1, "embed") && is_at(&mut c, i + 2, "(") && (kind_at(&mut c, i + 3) == 3) && is_at(&mut c, i + 4, ")") {
             saved_file := c.file.replace(index);
             rel := decode_literal(&mut c, i + 3);
             snapshot_embed(&mut c, rel);
@@ -17835,7 +17835,7 @@ fn load_file(c: &mut C, index: u64) {
                 fail_literal(&mut c, i, k);
             }
             if c.src[c.toks[i].start] == 35 {
-                fail(&mut c, "`#` is not Grail syntax: comments start with //, and compile-time forms with @");
+                fail(&mut c, "`#` is not Grail syntax: comments start with //, and compile-time forms with comptime");
             }
             fail(&mut c, "unexpected character");
         }
@@ -20729,11 +20729,17 @@ fn lifetime_parameters(c: &mut C) {
     c.type_interfaces = u64[][];
     if eat(&mut c, "<") {
         while true {
-            if eat(&mut c, "@") {
-                // A value parameter (docs/design/comptime.md, C2): `@k: u64` in the generic list. It
-                // is a type parameter whose binding is a type-level constant, so specialisation,
-                // naming and interfaces handle it with no second mechanism; bounds bit 4 marks it
-                // and the bits above carry its declared type.
+            // A value parameter (docs/design/comptime.md, C2): `<const k: u64>` in the generic list;
+            // the old `@k: u64` spelling is still accepted during the migration. It is a type
+            // parameter whose binding is a type-level constant, so specialisation, naming and
+            // interfaces handle it with no second mechanism; bounds bit 4 marks it and the bits above
+            // carry its declared type.
+            mut value_param := eat(&mut c, "@");
+            if !value_param && is(&mut c, "const") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, ":") {
+                advance(&mut c);
+                value_param = true;
+            }
+            if value_param {
                 n := ident(&mut c);
                 for i in c.tnames.len() {
                     if same(c.tnames[i], n) {
@@ -24652,7 +24658,7 @@ fn bracket_separator(c: &mut C, p: u64) -> u64 {
     return 0;
 }
 // `[N]T`: N elements of T back to back, in C layout (grail-0.4.0-spec.md, 1.3) - the array the
-// legacy `[T; N]` spells. `N` is a positive integer constant or a value parameter (`fn f<@n: u64>(a:
+// legacy `[T; N]` spells. `N` is a positive integer constant or a value parameter (`fn f<const n: u64>(a:
 // &[n]f32)`). The element is one type without a `[]` suffix: `[4]f32[]` is refused rather than read
 // one way, and `([4]f32)[]` / `[4](f32[])` say which is meant.
 fn fixed_array_type(c: &mut C) -> u64 {
@@ -26375,7 +26381,7 @@ fn is_keyword(name: &[u8]) -> bool {
         return same(name, "return") || same(name, "unsafe");
     }
     if n == 8 {
-        return same(name, "continue") || same(name, "errdefer");
+        return same(name, "continue") || same(name, "errdefer") || same(name, "comptime");
     }
     return false;
 }
@@ -35407,7 +35413,7 @@ fn interface_call(c: &mut C, contract: u64, name: &[u8]) -> Val {
 // ---- compile-time constant expressions (docs/design/comptime.md, stage C1) ----
 // A folded value: an integer (ty 0, unsigned 64-bit arithmetic, overflow is an error), a bool
 // (bool_type), or a target tag such as `.windows` (ct_tag_ty). The folder reads tokens and emits no
-// code; it is what `@if`, `@assert`, `@expr` and the right-hand side of a constant evaluate.
+// code; it is what `comptime if`, `comptime assert`, `comptime expr` and the right-hand side of a constant evaluate.
 @copy struct CVal {
     value: u64,
     ty: u64
@@ -35442,7 +35448,7 @@ fn value_param(c: &mut C, name: &[u8]) -> u64 {
 }
 // A value parameter's value in the specialisation being compiled, and its declared type. Unbound
 // (a template checked before any instantiation) it reads as 0 and sets ct_unbound, which makes an
-// @assert that depends on it wait for the instantiation instead of judging a placeholder.
+// comptime assert that depends on it wait for the instantiation instead of judging a placeholder.
 fn value_param_value(c: &mut C, i: u64) -> CVal {
     vty := c.type_bounds[i] / 8;
     mut value := 0;
@@ -35621,9 +35627,9 @@ fn ct_layout(c: &mut C, align: u64) -> u64 {
     is_rec := (k == 8) && (c.decls[type_decl(&c, base)].is_enum == 0);
     is_en := (k == 8) && (c.decls[type_decl(&c, base)].is_enum != 0);
     if (is_rec || is_en) && (c.ct_pass != 0) && (c.ct_pass < 3) && c.ct_in_if {
-        // A module-level @if decides which declarations exist, so it is decided in every pass,
+        // A module-level comptime if decides which declarations exist, so it is decided in every pass,
         // before record layouts are complete: it can test scalars and target, not a record.
-        fail(&mut c, "a module-level @if cannot depend on the layout of a record; test it with @assert, or inside a function");
+        fail(&mut c, "a module-level comptime if cannot depend on the layout of a record; test it with comptime assert, or inside a function");
     }
     if (base == 0) || (k == 18) || (k == 21) || (k == 23) || (k == 24) || (k == 26) || (is_c_record(&mut c, base) != 0) {
         if align != 0 {
@@ -35685,7 +35691,7 @@ fn ct_offset_of(c: &mut C) -> u64 {
     expect(&mut c, "(");
     mut base := base_type(&mut c, ty);
     if (c.ct_pass != 0) && (c.ct_pass < 3) && c.ct_in_if {
-        fail(&mut c, "a module-level @if cannot depend on the layout of a record; test it with @assert, or inside a function");
+        fail(&mut c, "a module-level comptime if cannot depend on the layout of a record; test it with comptime assert, or inside a function");
     }
     mut off: u64 = 0;
     while true {
@@ -35744,9 +35750,20 @@ fn ct_operand(c: &mut C) -> CVal {
         advance(&mut c);
         return ct_bytes(&mut c, 3, bytes);
     }
-    if (k == 64) && is_at(&mut c, here + 1, "embed") {
+    if ((k == 64) || ((k == 1) && is_at(&mut c, here, "comptime"))) && is_at(&mut c, here + 1, "embed") {
         bytes := embed_bytes(&mut c);
         return ct_bytes(&mut c, 2, bytes);
+    }
+    if (k == 1) && is_at(&mut c, here, "comptime") {
+        advance(&mut c);
+        return ct_primary(&mut c);
+    }
+    if (k == 1) && (c.ct_loop_names.len() != 0) && is_at(&mut c, here + 1, ".") && is_at(&mut c, here + 2, "get")
+        && is_at(&mut c, here + 3, "(") && (find_local(&mut c, tok_text(&mut c, here)) == 0) {
+        cb := ct_loop_binding(&mut c, tok_text(&mut c, here));
+        if cb != 0 {
+            return ct_descriptor_get(&mut c, cb);
+        }
     }
     if (k == 1) && (c.ct.active != 0) {
         name := tok_text(&mut c, here);
@@ -35931,7 +35948,7 @@ fn ct_operand(c: &mut C) -> CVal {
                     return ct_bytes(&mut c, 3, ct_loop_field_name(&mut c, b));
                 }
                 if !same(what, "index") {
-                    fail(&mut c, "in a compile-time condition a field from @for has .index");
+                    fail(&mut c, "in a compile-time condition a field from comptime for has .index");
                 }
                 return ct_val(c.ct_loop_index[b - 1], 0);
             }
@@ -35953,7 +35970,7 @@ fn ct_operand(c: &mut C) -> CVal {
             result := ct_call(&mut c);
             ct_close(&mut c);
             if (c.ct.active == 0) && !integer(&mut c, result.ty) && !is_bool(&mut c, result.ty) && !is_float(&mut c, result.ty) {
-                fail(&mut c, "bind a string or a table with `const NAME: T = f();` or `static NAME: T = @f();`");
+                fail(&mut c, "bind a string or a table with `const NAME: T = f();` or `static NAME: T = comptime f();`");
             }
             return result;
         }
@@ -36424,7 +36441,7 @@ fn ct_expr(c: &mut C, min: u64) -> CVal {
     }
     return left;
 }
-// `@if cond { ... } else @if cond { ... } else { ... }`: the branch whose condition holds is
+// `comptime if cond { ... } else comptime if cond { ... } else { ... }`: the branch whose condition holds is
 // compiled; the others are skipped token for token - parsed only far enough to find their braces,
 // never type-checked or emitted - so they may name declarations that exist only on another target.
 // `top` selects declarations (module level) or statements (inside a function).
@@ -36435,12 +36452,16 @@ fn ct_select(c: &mut C) -> u64 {
     while true {
         expect(&mut c, "if");
         cond := ct_expr(&mut c, 0);
-        take := ct_bool(&mut c, cond, "@if needs a bool condition");
-        if !is(&mut c, "{") { fail(&mut c, "expected { after the @if condition"); }
+        take := ct_bool(&mut c, cond, "comptime if needs a bool condition");
+        if !is(&mut c, "{") { fail(&mut c, "expected { after the comptime if condition"); }
         if (take != 0) && (selected == NO_TYPE) { selected = c.pos; }
         skip_braces(&mut c);
         if !eat(&mut c, "else") { break; }
         if eat(&mut c, "@") { continue; }
+        if is(&mut c, "comptime") && is_at(&mut c, c.pos + 1, "if") {
+            advance(&mut c);
+            continue;
+        }
         if !is(&mut c, "{") { fail(&mut c, "expected { after else"); }
         if selected == NO_TYPE { selected = c.pos; }
         skip_braces(&mut c);
@@ -36463,17 +36484,17 @@ fn ct_if(c: &mut C, pass: u64, top: u64) {
     }
     c.pos = after;
 }
-// `@assert(cond, "message")`: a compile error carrying the message when cond is false.
+// `comptime assert(cond, "message")`: a compile error carrying the message when cond is false.
 fn ct_assert(c: &mut C) {
     at := c.pos;
     c.ct_unbound = 0;
     expect(&mut c, "assert");
     expect(&mut c, "(");
     cond := ct_expr(&mut c, 0);
-    holds := ct_bool(&mut c, cond, "@assert needs a bool condition");
+    holds := ct_bool(&mut c, cond, "comptime assert needs a bool condition");
     expect(&mut c, ",");
     if kind(&mut c) != 3 {
-        fail(&mut c, "@assert needs a message: @assert(condition, \"why it must hold\")");
+        fail(&mut c, "comptime assert needs a message: comptime assert(condition, \"why it must hold\")");
     }
     text := decode_literal(&mut c, c.pos);
     advance(&mut c);
@@ -36483,7 +36504,7 @@ fn ct_assert(c: &mut C) {
     if (holds == 0) && (unbound == 0) {
         c.pos = at - 1;
         mut msg := u8[];
-        push_bytes(&mut msg, "@assert failed: ");
+        push_bytes(&mut msg, "comptime assert failed: ");
         push_bytes(&mut msg, text);
         if c.current_spec != 0 {
             spec := &c.specs[c.current_spec - 1];
@@ -36500,7 +36521,7 @@ fn ct_assert(c: &mut C) {
     }
     return;
 }
-// `@` at the start of a statement or a module item.
+// `comptime` (or the legacy `@` spelling) at the start of a statement or a module item.
 fn ct_form(c: &mut C, pass: u64, top: u64) {
     advance(&mut c);
     mut level := 0;
@@ -36539,13 +36560,13 @@ fn ct_form(c: &mut C, pass: u64, top: u64) {
     }
     if is(&mut c, "for") {
         if top != 0 {
-            fail(&mut c, "@for is a statement: it unrolls a block inside a function");
+            fail(&mut c, "comptime for is a statement: it unrolls a block inside a function");
         }
         ct_for(&mut c, 0);
         c.ct_pass = old_pass;
         return;
     }
-    fail(&mut c, "unknown compile-time form: expected @if, @assert or @for here");
+    fail(&mut c, "unknown compile-time form: expected comptime if, comptime assert or comptime for here");
     return;
 }
 struct CTRes {
@@ -36663,7 +36684,7 @@ fn resolve_pending(c: &mut C, i: u64) {
         push_bytes(&mut msg, n);
         push_bytes(&mut msg, "` would be a record or a table of them, which a constant cannot hold: a constant is pasted into every use, a static is one object - write `static ");
         push_bytes(&mut msg, n);
-        push_bytes(&mut msg, ": T = @");
+        push_bytes(&mut msg, ": T = comptime ");
         push_bytes(&mut msg, text);
         push_bytes(&mut msg, ";`");
         fail(&mut c, msg);
@@ -36740,7 +36761,7 @@ fn ct_machine() -> CtMachine {
 fn ct_refuse(c: &mut C) {
     fail(&mut c, "constant cannot be evaluated within the checked subset");
 }
-// Each evaluation root (a constant, a `@f()` in a body) has the compile-time budget to itself, so
+// Each evaluation root (a constant, a `comptime f()` in a body) has the compile-time budget to itself, so
 // what it may do does not depend on what else this process evaluated first.
 fn ct_charge(c: &mut C, n: u64) {
     if c.ct.fuel < n {
@@ -36971,12 +36992,12 @@ fn ct_certify(c: &mut C, f: u64, map: &u64[]) {
 fn ct_certify_range(c: &mut C, end: u64) {
     while c.pos < end {
         ct_charge(&mut c, 1);
-        if is(&mut c, "@") && is_at(&mut c, c.pos + 1, "for") {
+        if (is(&mut c, "@") || is(&mut c, "comptime")) && is_at(&mut c, c.pos + 1, "for") {
             advance(&mut c);
             ct_for(&mut c, 2);
             continue;
         }
-        if is(&mut c, "@") && is_at(&mut c, c.pos + 1, "if") {
+        if (is(&mut c, "@") || is(&mut c, "comptime")) && is_at(&mut c, c.pos + 1, "if") {
             advance(&mut c);
             open := ct_select(&mut c);
             if open != NO_TYPE {
@@ -36991,7 +37012,7 @@ fn ct_certify_range(c: &mut C, end: u64) {
         if is(&mut c, "unsafe") || is(&mut c, "asm") || is(&mut c, "defer") || is(&mut c, "errdefer") {
             ct_refuse(&mut c);
         }
-        if ct_call_ahead(&mut c) && !is_at(&mut c, c.pos - 1, ".") && !is(&mut c, "embed") && !is(&mut c, "assert") && !is(&mut c, "if") && !is(&mut c, "return") && !is(&mut c, "while") {
+        if ct_call_ahead(&mut c) && !is_at(&mut c, c.pos - 1, ".") && !is(&mut c, "embed") && !is(&mut c, "assert") && !is(&mut c, "if") && !is(&mut c, "comptime") && !is(&mut c, "return") && !is(&mut c, "while") {
             callee := ct_lookup_call(&mut c);
             actual := ct_arguments(&mut c, callee);
             ct_certify(&mut c, callee, &actual);
@@ -37165,7 +37186,15 @@ fn ct_block(c: &mut C, tail: bool) -> CVal {
             expect(&mut c, ";");
             return result;
         }
+        mut ct_prefix := false;
         if eat(&mut c, "@") {
+            ct_prefix = true;
+        } else if is(&mut c, "comptime")
+            && (is_at(&mut c, c.pos + 1, "for") || is_at(&mut c, c.pos + 1, "assert") || is_at(&mut c, c.pos + 1, "if")) {
+            advance(&mut c);
+            ct_prefix = true;
+        }
+        if ct_prefix {
             if is(&mut c, "for") {
                 result := ct_for(&mut c, 1);
                 if result.ty != NO_TYPE { return result; }
@@ -37377,6 +37406,27 @@ fn ct_construct(c: &mut C) -> CVal {
     if drop_type(&mut c, ty) != 0 { ct_refuse(&mut c); }
     return ct_object(&mut c, ty, data);
 }
+// `f.get(x)` in compile-time evaluation: the field `f` names, read out of the record value `x`.
+fn ct_descriptor_get(c: &mut C, b: u64) -> CVal {
+    at := c.pos;
+    advance(&mut c);
+    advance(&mut c);
+    expect(&mut c, "get");
+    expect(&mut c, "(");
+    v := ct_expr(&mut c, 0);
+    expect(&mut c, ")");
+    if ty_kind(&mut c, v.ty) != 8 {
+        ct_refuse(&mut c);
+    }
+    obj := v.value;
+    d := ty_arg(&mut c, v.ty);
+    i := ct_member(&mut c, v.ty, b);
+    check_field_access(&mut c, d, i, at, "read");
+    if i >= c.ct.objects[obj].len() {
+        fail(&mut c, "compile-time index out of bounds");
+    }
+    return ct_val(c.ct.objects[obj][i].value, c.ct.objects[obj][i].ty);
+}
 fn ct_project(c: &mut C, initial: CVal) -> CVal {
     mut v := initial;
     while (v.ty == 2) || (v.ty == 3) || (ty_kind(&mut c, v.ty) == 6) || (ty_kind(&mut c, v.ty) == 8) {
@@ -37528,9 +37578,10 @@ fn path_cat(x: &[u8], y: &[u8]) -> u8[] {
     push_bytes(&mut out, y);
     return out;
 }
-// `@for f in fields(T) { ... }` / `@for v in variants(E) { ... }`: the block is compiled once per
-// field (or variant), in declaration order, with `f` a compile-time value: `f.name` is its name as a
-// string, `f.index` its position, and `x.@f` the field itself. Each copy is type-checked with that
+// `comptime for f in fields(T) { ... }` / `comptime for v in variants(E) { ... }`: the block is
+// compiled once per field (or variant), in declaration order, with `f` a compile-time value:
+// `f.name` is its name as a string, `f.index` its position, and `f.get(x)` the field itself (the
+// legacy `x.@f` spelling is still accepted). Each copy is type-checked with that
 // field's type, so the body may do what the field's type allows. In a generic function checked
 // before it is instantiated, `T` has no fields yet: the block is checked in each specialisation.
 // Use one sequence of owner-checked descriptors for lowering (0), interpretation
@@ -37542,14 +37593,14 @@ fn ct_for(c: &mut C, mode: u64) -> CVal {
     which := ident(&mut c);
     want_enum := same(which, "variants");
     if !want_enum && !same(which, "fields") {
-        fail(&mut c, "@for iterates fields(T) or variants(E)");
+        fail(&mut c, "comptime for iterates fields(T) or variants(E)");
     }
     expect(&mut c, "(");
     ty := parse_type(&mut c);
     expect(&mut c, ")");
     open := c.pos;
     if !is(&mut c, "{") {
-        fail(&mut c, "expected { after the @for list");
+        fail(&mut c, "expected { after the comptime for list");
     }
     close := block_end(&mut c, open);
     mut t := ty;
@@ -37613,7 +37664,7 @@ fn ct_for(c: &mut C, mode: u64) -> CVal {
     c.pos = close + 1;
     return result;
 }
-// The `@for` binding named `name`, innermost first: index + 1, or 0.
+// The `comptime for` binding named `name`, innermost first: index + 1, or 0.
 fn ct_loop_binding(c: &mut C, name: &[u8]) -> u64 {
     mut i := c.ct_loop_names.len();
     while i > 0 {
@@ -39301,10 +39352,25 @@ fn static_resolve(c: &mut C, i: u64) {
     mut value := 0;
     mut text := u8[];
     k := kind(&mut c);
-    if k == 64 {
+    if is(&mut c, "comptime") {
+        advance(&mut c);
+        r := ct_freeze(&mut c, NO_TYPE);
+        if r.ty != ty {
+            mut msg := copy_bytes("static `");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, "` is declared `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "`, and `comptime` gives `");
+            push_bytes(&mut msg, source_type_name(&mut c, r.ty));
+            push_bytes(&mut msg, "`");
+            static_refuse(&mut c, init, msg);
+        }
+        value = r.value;
+        text = r.text;
+    } else if k == 64 {
         advance(&mut c);
         if !ct_call_ahead(&mut c) {
-            fail(&mut c, "`@` on a static's initialiser takes a call: `static TABLE: u64[] = @build();`");
+            fail(&mut c, "`@` on a static's initialiser takes a call: `static TABLE: u64[] = comptime build();` (the legacy `@` spelling is accepted, but `comptime` is the current form)");
         }
         start := c.pos;
         call := ct_take_call_text(&mut c);
@@ -39345,7 +39411,7 @@ fn static_resolve(c: &mut C, i: u64) {
         ct_value_fits(&mut c, v, ty, init);
         value = v.value;
     } else if ct_call_ahead(&mut c) {
-        fail(&mut c, "this call would run when the program runs: a static with a run-time initialiser is the lazy tier, which is not built yet; write `@f(...)` to compute it while compiling");
+        fail(&mut c, "this call would run when the program runs: a static with a run-time initialiser is the lazy tier, which is not built yet; write `comptime f(...)` to compute it while compiling");
     } else if (ct_seq_elem(&mut c, ty) != NO_TYPE) && static_vector_literal_ahead(&mut c) {
         // `u64[1, 2, -3]`: a table of constant expressions, laid out as the run tier lays a table
         // out (the element's C width), with no probe - the form the compiler's own sources use.
@@ -39395,7 +39461,7 @@ fn static_resolve(c: &mut C, i: u64) {
         if !(integer(&mut c, ty) || is_bool(&mut c, ty)) {
             mut msg := copy_bytes("a `");
             push_bytes(&mut msg, source_type_name(&mut c, ty));
-            push_bytes(&mut msg, "` static is computed by a call: `static NAME: T = @build();`");
+            push_bytes(&mut msg, "` static is computed by a call: `static NAME: T = comptime build();`");
             fail(&mut c, msg);
         }
         if eat(&mut c, "-") {
@@ -39412,7 +39478,7 @@ fn static_resolve(c: &mut C, i: u64) {
         } else {
             v := ct_expr(&mut c, 0);
             if v.ty == ct_tag_ty() {
-                static_refuse(&mut c, init, "a target tag is not a value a program can hold; compare it in @if");
+                static_refuse(&mut c, init, "a target tag is not a value a program can hold; compare it in comptime if");
             }
             if is_bool(&mut c, ty) != is_bool(&mut c, v.ty) {
                 mut msg := copy_bytes("static `");
@@ -40868,7 +40934,7 @@ fn ref_strict_form(c: &mut C) -> u64 {
 // the type would otherwise spell by hand. There is no macro system: the compiler renders fixed Grail
 // source for the derives that were asked for, appends it to the file's own text and lets the
 // ordinary parser read it, so the generated methods are checked, borrowed and dropped exactly like
-// hand-written ones. What makes them field-wise is the comptime `@for` over the type's fields, which
+// hand-written ones. What makes them field-wise is the `comptime for` over the type's fields, which
 // the generated source carries.
 //
 // The implementations are the standard library's own interfaces - `ops::Eq`, `order::Ord`,
@@ -41343,8 +41409,8 @@ fn dr_eq_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, cou
     push_bytes(&mut out, "    fn eq(&self, other: &Self) -> bool {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        mut equal := true;\n");
-        push_bytes(&mut out, "        @for f in fields(Self) {\n");
-        push_bytes(&mut out, "            if !(self.@f == other.@f) { equal = false; }\n");
+        push_bytes(&mut out, "        comptime for f in fields(Self) {\n");
+        push_bytes(&mut out, "            if !(f.get(self) == f.get(other)) { equal = false; }\n");
         push_bytes(&mut out, "        }\n");
         push_bytes(&mut out, "        return equal;\n");
     } else {
@@ -41358,9 +41424,9 @@ fn dr_ord_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, co
     dr_head(&mut c, &mut out, name, "order::Ord", dr_ord());
     push_bytes(&mut out, "    fn less<a, b>(left: (&a Self), right: (&b Self)) -> bool {\n");
     if is_enum == 0 {
-        push_bytes(&mut out, "        @for f in fields(Self) {\n");
-        push_bytes(&mut out, "            if left.@f < right.@f { return true; }\n");
-        push_bytes(&mut out, "            if right.@f < left.@f { return false; }\n");
+        push_bytes(&mut out, "        comptime for f in fields(Self) {\n");
+        push_bytes(&mut out, "            if f.get(left) < f.get(right) { return true; }\n");
+        push_bytes(&mut out, "            if f.get(right) < f.get(left) { return false; }\n");
         push_bytes(&mut out, "        }\n");
         push_bytes(&mut out, "        return false;\n");
     } else {
@@ -41376,8 +41442,8 @@ fn dr_hash_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, c
     dr_head(&mut c, &mut out, name, "hash::Hash", dr_hash());
     push_bytes(&mut out, "    fn hash<a, b>(&a self, state: &b mut hash::Hasher) {\n");
     if is_enum == 0 {
-        push_bytes(&mut out, "        @for f in fields(Self) {\n");
-        push_bytes(&mut out, "            hash::Hash::hash(&self.@f, state);\n");
+        push_bytes(&mut out, "        comptime for f in fields(Self) {\n");
+        push_bytes(&mut out, "            hash::Hash::hash(&f.get(self), state);\n");
         push_bytes(&mut out, "        }\n");
     } else {
         push_bytes(&mut out, "        match self {\n");
@@ -46155,6 +46221,11 @@ fn fx_bounded_refuse(c: &mut C, n: u64, why: &[u8], hint: &[u8]) {
 }
 fn toplevel_item(c: &mut C, pass: u64) {
     if true {
+        if (kind(&mut c) == 1) && is(&mut c, "comptime")
+            && (is_at(&mut c, c.pos + 1, "if") || is_at(&mut c, c.pos + 1, "assert") || is_at(&mut c, c.pos + 1, "for")) {
+            ct_form(&mut c, pass, 1);
+            return;
+        }
         if kind(&mut c) == 64 {
             // Attributes a declaration carries: `@strict` (refinements), `@no_alloc` and `@no_panic`
             // (effects). They chain, and `@strict;` alone is the module-wide form.
@@ -49609,11 +49680,199 @@ fn assign_field_path(c: &mut C, id: u64, lty: u64) -> Val {
     c.ref_assign_target = 0;
     return a;
 }
+struct FieldStep {
+    t: u64,
+    ty: u64,
+    via: u64,
+    packed: u64,
+    done: u64
+}
+// One projection step (`x.f` or a descriptor `f.get(x)`): the shared lowering for reads,
+// references (`address` 1/2) and assignment places (`address` 3). `next_dot` is whether the
+// projection is followed by another `.` accessor.
+fn field_step(c: &mut C, base_in: Val, ty_in: u64, via_in: u64, packed_in: u64, descriptor: u64, f: &[u8], field_at: u64, address: u64, next_dot: bool) -> FieldStep {
+    mut via := via_in;
+    if ty_kind(&mut c, ty_in) == 7 {
+        via = 1;
+    }
+    mut base := deref(&mut c, val(base_in.t, ty_in));
+    while ty_kind(&mut c, base.ty) == 38 {
+        if address >= 2 {
+            if (via != 0) && (ty_kind(&mut c, ty_in) == 7) && (ty_mode(&mut c, ty_in) == 0) {
+                fail(&mut c, "cannot mutate field through &^T");
+            }
+            if via == 0 {
+                require_mutable_binding(&mut c, base.t, 0);
+            }
+        }
+        via = 1;
+        inner := ty_arg(&mut c, base.ty);
+        mut inner_slot := 0;
+        if framed(&mut c, inner) {
+            get(&mut c, base.t, "%rax");
+            inner_slot = save(&mut c);
+        } else {
+            inner_slot = ref_load(&mut c, base.t, inner);
+        }
+        if c.raw == 0 {
+            bplace := place_of(&mut c, base.t);
+            bauth := authority_of(&mut c, base.t);
+            c.resources.push(Resource {
+                slot: inner_slot,
+                ty: inner,
+                flag: 0,
+                base: base.t + 1,
+                field: 0,
+                via: 1,
+                place: member_place(&mut c, bplace, 0, inner),
+                target: 0,
+                authority: bauth,
+            });
+        }
+        base = val(inner_slot, inner);
+    }
+    mut b := base.t;
+    // A record reached through a bound type parameter (`f.get(v)` in a generic, unrolled per
+    // specialisation) arrives behind an indirection.
+    while ty_kind(&mut c, base.ty) == 10 {
+        inner := ty_arg(&mut c, base.ty);
+        base = val(base.t, inner);
+    }
+    if ty_kind(&mut c, base.ty) != 8 {
+        fail(&mut c, "field projection requires record");
+    }
+    d := ty_arg(&mut c, base.ty);
+    mut packed := packed_in;
+    if c.decls[d].is_packed != 0 {
+        packed = 1;
+    }
+    decl := &c.decls[d];
+    if decl.is_enum != 0 {
+        fail(&mut c, "enum payload requires match or unwrap");
+    }
+    mut k := 0;
+    if descriptor != 0 {
+        k = ct_member(&mut c, base.ty, descriptor);
+    } else {
+        k = find_field(&mut c, d, f);
+    }
+    if address >= 2 {
+        check_field_access(&mut c, d, k, field_at, "write");
+    } else {
+        check_field_access(&mut c, d, k, field_at, "read");
+    }
+    fty := field_type(&mut c, base.ty, k);
+    last := !next_dot && (address != 0);
+    // `address` 1 and 2 ask for a reference to the field, 3 for the place an assignment writes:
+    // the address of the field's word, whatever the field holds. A reference to a record field
+    // is the record's address - the field's word, loaded.
+    place := address == 3;
+    if last && !place && (packed != 0) && (member_align(&mut c, fty) > 1) {
+        diag_help(&mut c, "copy the field value into a local first (`v := p.field`) or use an `unsafe` unaligned pointer read/write");
+        fail_at(&mut c, field_at, "cannot take a reference to a field of a `@packed` struct because it may be unaligned");
+    }
+    mut n := 0;
+    if c.decls[d].c_layout != 0 {
+        c.cfield_more = next_dot;
+        n = cfield_load(&mut c, b, d, k, last);
+    } else {
+        if last && !place {
+            n = field_reference(&mut c, b, base.ty, k);
+        } else {
+            n = field_load(&mut c, b, base.ty, k, last);
+        }
+    }
+    if last {
+        // 2 is a `&mut` of the field, 3 the place an assignment writes (assign_field_path).
+        if address >= 2 {
+            if c.ref_assign_target != 0 {
+                c.ref_assign_d = d + 1;
+                c.ref_assign_k = k;
+                c.ref_assign_base = b;
+                c.ref_assign_rty = base.ty;
+            } else {
+                if ref_field_refined(&mut c, d, k) {
+                    ref_field_loan_fail(&mut c, d, k);
+                }
+            }
+        }
+        rty := reference_type(&mut c, fty, address >= 2);
+        mut ref := n;
+        // Only a C-layout container embeds the record's bytes. A plain record's field is a
+        // word holding the record's own address, so `n` (that word's address) already is the
+        // reference; a proxy over it would add a level and write into the container's words.
+        outer := c.decls[d].c_layout;
+        holder := base.ty;
+        embeds := ((is_c_record(&mut c, fty) != 0) && (outer != 0)) || inline_field(&mut c, holder, k);
+        if place && embeds {
+            // An embedded record has no slot of its own: its bytes are interior to the
+            // containing struct, and `n` holds their address. A reference is a pointer to a
+            // slot that holds the record's address, so the place is a proxy slot holding the
+            // interior address, and the reference points at it. That keeps `ref_load`'s one
+            // representation ("load the record's address through the reference") valid on
+            // both sides of a call - `&mut o.inner` used to read the first field as an address
+            // and fault in the callee.
+            c.mir_cov += 1;
+            o(&mut c, "leaq ");
+            stack_slot(&mut c, n);
+            o(&mut c, ",%rax\n");
+            ref = save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_addr_of_slot(&mut c.mb, ref, n, c.mb.mod_mir.types.t_ptr_u8, true, 0);
+            }
+            c.embedded.push(ref);
+            c.embedded.push(fty);
+        }
+        root := place_of(&mut c, b);
+        target := member_place(&mut c, root, k, fty);
+        authority := authority_of(&mut c, b);
+        if c.raw == 0 {
+            c.resources.push(Resource {
+                slot: ref,
+                ty: rty,
+                flag: 0,
+                base: b + 1,
+                field: k,
+                via: via,
+                place: 0,
+                target: target,
+                authority: authority,
+            });
+        }
+        return FieldStep { t: ref, ty: rty, via: via, packed: packed, done: 1 };
+    }
+    outer_c := c.decls[d].c_layout;
+    inner_c := is_c_record(&mut c, fty);
+    raw_fty := field_ty(&mut c, d, k);
+    if (outer_c != 0) && (address == 0) && (ty_kind(&mut c, raw_fty) == 32) && !next_dot && (kind(&mut c) != 91) {
+        // A C array field read whole is a copy (cfield_load): reading it reads the container, and
+        // the reader owns the copy.
+        observe(&mut c, b);
+        own(&mut c, n, fty);
+        return FieldStep { t: n, ty: fty, via: via, packed: packed, done: 1 };
+    }
+    if outer_c != 0 && address == 0 && !next_dot && inner_c {
+        // A copied-out embedded C record is a fresh value, independent of the field's place:
+        // reading it is a read of the containing record, and the copy is owned by the reader.
+        observe(&mut c, b);
+        own(&mut c, n, fty);
+        return FieldStep { t: n, ty: fty, via: via, packed: packed, done: 1 };
+    }
+    // A Copy record returned by an expression has no owning resource.
+    // Give it a place before projecting, so a method on its field can
+    // borrow the actual holder (including its layout and alignment).
+    if (address == 0) && next_dot && (c.raw == 0) && (resource(&mut c, b) == 0) && is_copy_record(&mut c, base.ty) {
+        copy_place(&mut c, b, base.ty);
+    }
+    alias_field(&mut c, n, fty, b, k, via);
+    return FieldStep { t: n, ty: fty, via: via, packed: packed, done: 0 };
+}
 fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
     mut t := id;
     mut ty := lty;
-    mut via := 0;
-    mut packed_chain := false;
+    mut via: u64 = 0;
+    mut packed_chain: u64 = 0;
     while is(&mut c, ".") {
         if (after_next_kind(&mut c) == 40) || ((after_next_kind(&mut c) == 60) && method_targs_ahead(&mut c)) {
             break;
@@ -49623,13 +49882,13 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
         }
         advance(&mut c);
         field_at := c.pos;
-        mut descriptor := 0;
+        mut descriptor: u64 = 0;
         mut f := u8[];
         if eat(&mut c, "@") {
             n := ident(&mut c);
             descriptor = ct_loop_binding(&mut c, n);
             if descriptor == 0 {
-                fail(&mut c, "x.@f needs a field from an enclosing @for f in fields(T)");
+                fail(&mut c, "x.@f needs a field from an enclosing comptime for f in fields(T); write f.get(x)");
             }
         } else if kind(&mut c) == 2 {
             f = tok_text(&mut c, c.pos);
@@ -49637,191 +49896,92 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
         } else {
             f = ident(&mut c);
         }
-        if ty_kind(&mut c, ty) == 7 {
-            via = 1;
-        }
-        mut base := deref(&mut c, val(t, ty));
-        while ty_kind(&mut c, base.ty) == 38 {
-            if address >= 2 {
-                if (via != 0) && (ty_kind(&mut c, ty) == 7) && (ty_mode(&mut c, ty) == 0) {
-                    fail(&mut c, "cannot mutate field through &^T");
-                }
-                if via == 0 {
-                    require_mutable_binding(&mut c, base.t, 0);
-                }
-            }
-            via = 1;
-            inner := ty_arg(&mut c, base.ty);
-            mut inner_slot := 0;
-            if framed(&mut c, inner) {
-                get(&mut c, base.t, "%rax");
-                inner_slot = save(&mut c);
-            } else {
-                inner_slot = ref_load(&mut c, base.t, inner);
-            }
-            if c.raw == 0 {
-                bplace := place_of(&mut c, base.t);
-                bauth := authority_of(&mut c, base.t);
-                c.resources.push(Resource {
-                    slot: inner_slot,
-                    ty: inner,
-                    flag: 0,
-                    base: base.t + 1,
-                    field: 0,
-                    via: 1,
-                    place: member_place(&mut c, bplace, 0, inner),
-                    target: 0,
-                    authority: bauth,
-                });
-            }
-            base = val(inner_slot, inner);
-        }
-        mut b := base.t;
-        // A record reached through a bound type parameter (`v.@f` in a generic, unrolled per
-        // specialisation) arrives behind an indirection.
-        while ty_kind(&mut c, base.ty) == 10 {
-            inner := ty_arg(&mut c, base.ty);
-            base = val(base.t, inner);
-        }
-        if ty_kind(&mut c, base.ty) != 8 {
-            fail(&mut c, "field projection requires record");
-        }
-        d := ty_arg(&mut c, base.ty);
-        if c.decls[d].is_packed != 0 {
-            packed_chain = true;
-        }
-        decl := &c.decls[d];
-        if decl.is_enum != 0 {
-            fail(&mut c, "enum payload requires match or unwrap");
-        }
-        mut k := 0;
-        if descriptor != 0 {
-            k = ct_member(&mut c, base.ty, descriptor);
-        } else {
-            k = find_field(&mut c, d, f);
-        }
-        if address >= 2 {
-            check_field_access(&mut c, d, k, field_at, "write");
-        } else {
-            check_field_access(&mut c, d, k, field_at, "read");
-        }
-        fty := field_type(&mut c, base.ty, k);
-        last := (kind(&mut c) != 46) && (address != 0);
-        // `address` 1 and 2 ask for a reference to the field, 3 for the place an assignment
-        // writes: the address of the field's word, whatever the field holds. A reference to a
-        // record field is the record's address - the field's word, loaded.
-        place := address == 3;
-        if last && !place && packed_chain && (member_align(&mut c, fty) > 1) {
-            diag_help(&mut c, "copy the field value into a local first (`v := p.field`) or use an `unsafe` unaligned pointer read/write");
-            fail_at(&mut c, field_at, "cannot take a reference to a field of a `@packed` struct because it may be unaligned");
-        }
-        mut n := 0;
-        if c.decls[d].c_layout != 0 {
-            more := kind(&mut c) == 46;
-            c.cfield_more = more;
-            n = cfield_load(&mut c, b, d, k, last);
-        } else {
-            if last && !place {
-                n = field_reference(&mut c, b, base.ty, k);
-            } else {
-                n = field_load(&mut c, b, base.ty, k, last);
-            }
-        }
-        if last {
-            // 2 is a `&mut` of the field, 3 the place an assignment writes (assign_field_path).
-            if address >= 2 {
-                if c.ref_assign_target != 0 {
-                    c.ref_assign_d = d + 1;
-                    c.ref_assign_k = k;
-                    c.ref_assign_base = b;
-                    c.ref_assign_rty = base.ty;
-                } else {
-                    if ref_field_refined(&mut c, d, k) {
-                        ref_field_loan_fail(&mut c, d, k);
-                    }
-                }
-            }
-            ty := reference_type(&mut c, fty, address >= 2);
-            mut ref := n;
-            // Only a C-layout container embeds the record's bytes. A plain record's field is a
-            // word holding the record's own address, so `n` (that word's address) already is the
-            // reference; a proxy over it would add a level and write into the container's words.
-            outer := c.decls[d].c_layout;
-            holder := base.ty;
-            embeds := ((is_c_record(&mut c, fty) != 0) && (outer != 0)) || inline_field(&mut c, holder, k);
-            if place && embeds {
-                // An embedded record has no slot of its own: its bytes are interior to the
-                // containing struct, and `n` holds their address. A reference is a pointer to a
-                // slot that holds the record's address, so the place is a proxy slot holding the
-                // interior address, and the reference points at it. That keeps `ref_load`'s one
-                // representation ("load the record's address through the reference") valid on
-                // both sides of a call - `&mut o.inner` used to read the first field as an address
-                // and fault in the callee.
-                c.mir_cov += 1;
-                o(&mut c, "leaq ");
-                stack_slot(&mut c, n);
-                o(&mut c, ",%rax\n");
-                ref = save(&mut c);
-                c.mir_cov -= 1;
-                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-                    mir_bridge::emit_addr_of_slot(&mut c.mb, ref, n, c.mb.mod_mir.types.t_ptr_u8, true, 0);
-                }
-                c.embedded.push(ref);
-                c.embedded.push(fty);
-            }
-            root := place_of(&mut c, b);
-            target := member_place(&mut c, root, k, fty);
-            authority := authority_of(&mut c, b);
-            if c.raw == 0 {
-                c
-                    .resources
-                    .push(
-                        Resource {
-                            slot: ref,
-                            ty: ty,
-                            flag: 0,
-                            base: b + 1,
-                            field: k,
-                            via: via,
-                            place: 0,
-                            target: target,
-                            authority: authority,
-                        }
-                    );
-            }
-            return val(ref, ty);
-        }
-        outer_c := c.decls[d].c_layout;
         next_dot := kind(&mut c) == 46;
-        inner_c := is_c_record(&mut c, fty);
-        raw_fty := field_ty(&mut c, d, k);
-        if (outer_c != 0) && (address == 0) && (ty_kind(&mut c, raw_fty) == 32) && !next_dot && (kind(&mut c) != 91) {
-            // A C array field read whole is a copy (cfield_load): reading it reads the container, and
-            // the reader owns the copy.
-            observe(&mut c, b);
-            own(&mut c, n, fty);
-            return val(n, fty);
+        step := field_step(&mut c, val(t, ty), ty, via, packed_chain, descriptor, f, field_at, address, next_dot);
+        t = step.t;
+        ty = step.ty;
+        via = step.via;
+        packed_chain = step.packed;
+        if step.done != 0 {
+            return val(t, ty);
         }
-        if outer_c != 0 && address == 0 && !next_dot && inner_c {
-            // A copied-out embedded C record is a fresh value, independent of the field's place:
-            // reading it is a read of the containing record, and the copy is owned by the reader.
-            observe(&mut c, b);
-            own(&mut c, n, fty);
-            return val(n, fty);
-        }
-        // A Copy record returned by an expression has no owning resource.
-        // Give it a place before projecting, so a method on its field can
-        // borrow the actual holder (including its layout and alignment).
-        if (address == 0) && next_dot && (c.raw == 0) && (resource(&mut c, b) == 0) && is_copy_record(&mut c, base.ty) {
-            copy_place(&mut c, b, base.ty);
-        }
-        alias_field(&mut c, n, fty, b, k, via);
-        t = n;
-        ty = fty;
     }
     observe(&mut c, t);
     return val(t, ty);
 }
+// `f . get (` where `f` is a descriptor bound by an enclosing `comptime for`.
+fn descriptor_get_ahead(c: &mut C) -> bool {
+    if (kind(&mut c) != 1) || (c.ct_loop_names.len() == 0) {
+        return false;
+    }
+    if !is_at(&mut c, c.pos + 1, ".") || !is_at(&mut c, c.pos + 2, "get") || !is_at(&mut c, c.pos + 3, "(") {
+        return false;
+    }
+    name := tok_text(&mut c, c.pos);
+    if find_local(&mut c, name) != 0 {
+        return false;
+    }
+    return ct_loop_binding(&mut c, name) != 0;
+}
+// The base value `x` of `f.get(x)`: a simple binding keeps its place (with the mutability
+// rule a `&mut` or assignment owes); anything else is an expression evaluated to a value.
+fn descriptor_get_base(c: &mut C, address: u64) -> Val {
+    if kind(&mut c) == 1 && is_at(&mut c, c.pos + 1, ")") {
+        name := ident(&mut c);
+        l := find_local(&mut c, name);
+        if l != 0 {
+            id := local_id(&mut c, l - 1);
+            ty := local_ty(&mut c, l - 1);
+            commit_flex(&mut c, l - 1);
+            if address >= 2 {
+                if ty_kind(&mut c, ty) != 7 {
+                    require_mutable_binding(&mut c, id, 1);
+                }
+            }
+            return val(id, ty);
+        }
+        fail(&mut c, "f.get(x) needs a binding or value x");
+    }
+    if address >= 2 {
+        fail(&mut c, "f.get(x) takes a binding x when borrowed or assigned");
+    }
+    return expr(&mut c, 0);
+}
+// `f.get(x)`: the field descriptor `f` names, projected from `x`. `address` matches field_path:
+// 0 reads the value, 1/2 form `&f.get(x)` / `&mut f.get(x)`, 3 is the place an assignment writes.
+fn descriptor_get(c: &mut C, address: u64) -> Val {
+    at := c.pos;
+    name := tok_text(&mut c, c.pos);
+    b := ct_loop_binding(&mut c, name);
+    if b == 0 {
+        fail(&mut c, "f.get(x) needs a field from an enclosing comptime for f in fields(T)");
+    }
+    advance(&mut c);
+    advance(&mut c);
+    expect(&mut c, "get");
+    expect(&mut c, "(");
+    base := descriptor_get_base(&mut c, address);
+    expect(&mut c, ")");
+    next_dot := kind(&mut c) == 46;
+    step := field_step(&mut c, base, base.ty, 0, 0, b, "", at, address, next_dot && (address == 0));
+    mut v := val(step.t, step.ty);
+    if step.done == 0 {
+        if next_dot {
+            v = field_path(&mut c, step.t, step.ty, address);
+        } else {
+            observe(&mut c, step.t);
+        }
+    }
+    if address == 1 || address == 2 {
+        target := target_of(&mut c, v.t);
+        r := resource(&mut c, v.t);
+        info := &c.resources[r - 1];
+        source := info.base - 1;
+        return borrow_reference(&mut c, v.t, v.ty, source, target, address - 1);
+    }
+    return v;
+}
+
 fn place(c: &mut C, write: u64, slot: u64) -> Val {
     name := ident(&mut c);
     mut l := find_local(&mut c, name);
@@ -50236,7 +50396,7 @@ fn snapshot_embed(c: &mut C, rel: &[u8]) -> u64 {
         c.embed_hashes.push(digest);
         c.embed_data.push(bytes);
     } else {
-        // Missing is diagnosed only if selected by @if.
+        // Missing is diagnosed only if selected by comptime if.
         c.embed_hashes.push(u8[]);
         c.embed_data.push(u8[]);
     }
@@ -50245,15 +50405,15 @@ fn snapshot_embed(c: &mut C, rel: &[u8]) -> u64 {
 }
 fn embed_bytes(c: &mut C) -> u8[] {
     advance(&mut c);
-    advance(&mut c);
+    expect(&mut c, "embed");
     expect(&mut c, "(");
     if kind(&mut c) != 3 {
-        fail(&mut c, "@embed takes a path string");
+        fail(&mut c, "comptime embed takes a path string");
     }
     rel := decode_literal(&mut c, c.pos);
     idx := snapshot_embed(&mut c, rel);
     if c.embed_hashes[idx].len() == 0 {
-        mut msg := copy_bytes("@embed cannot read ");
+        mut msg := copy_bytes("comptime embed cannot read ");
         push_bytes(&mut msg, c.embed_paths[idx]);
         fail(&mut c, msg);
     }
@@ -70437,6 +70597,9 @@ fn reference_borrow(c: &mut C, write: u64, expected: u64) -> Val {
             return static_literal_string_ref(&mut c);
         }
     }
+    if descriptor_get_ahead(&mut c) {
+        return descriptor_get(&mut c, 1 + write);
+    }
     if !borrow_place_ahead(&mut c) {
         return borrow_temporary(&mut c, write, expected);
     }
@@ -72011,10 +72174,17 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     if (k == 46) && (next_kind(&mut c) == 1) && (c.raw == 0) {
         return dot_variant(&mut c, expected);
     }
-    // `@expr`: the next operand, folded at compile time (stage C1: literals, constants, size_of,
-    // align_of and target; a call in it is the run tier, C3).
-    if (k == 64) && is_at(&mut c, c.pos + 1, "embed") {
+    // `comptime expr` (or the legacy `@expr`): the next operand, folded at compile time (stage C1:
+    // literals, constants, size_of, align_of and target; a call in it is the run tier, C3).
+    if ((k == 64) || ((k == 1) && is(&mut c, "comptime"))) && is_at(&mut c, c.pos + 1, "embed") {
         return embed_file(&mut c);
+    }
+    if (k == 1) && (c.ct_loop_names.len() != 0) && is_at(&mut c, c.pos + 1, ".") && is_at(&mut c, c.pos + 2, "get")
+        && is_at(&mut c, c.pos + 3, "(") && (find_local(&mut c, tok_text(&mut c, c.pos)) == 0) {
+        cb := ct_loop_binding(&mut c, tok_text(&mut c, c.pos));
+        if cb != 0 {
+            return descriptor_get(&mut c, 0);
+        }
     }
     if (k == 1) && (c.ct_loop_names.len() != 0) && (next_kind(&mut c) == 46) {
         loop_name := tok_text(&mut c, c.pos);
@@ -72030,19 +72200,19 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             if same(what, "index") {
                 return val(imm(&mut c, c.ct_loop_index[b - 1]), int_type(&mut c, 64, 0));
             }
-            fail(&mut c, "a field from @for has .name and .index (and x.@f for the value)");
+            fail(&mut c, "a field from comptime for has .name, .index and .get(x)");
         }
     }
-    if k == 64 {
+    if (k == 64) || ((k == 1) && is(&mut c, "comptime")) {
         advance(&mut c);
         v := ct_primary(&mut c);
         if v.ty == ct_tag_ty() {
-            fail(&mut c, "a target tag is not a value a program can hold; compare it in @if");
+            fail(&mut c, "a target tag is not a value a program can hold; compare it in comptime if");
         }
         return val(imm(&mut c, v.value), v.ty);
     }
     if (k == 1) && (c.tnames.len() != 0) {
-        // A value parameter (`n` in `fn f<@n: u64>`) reads as its constant. Checked before every
+        // A value parameter (`n` in `fn f<const n: u64>`) reads as its constant. Checked before every
         // other name, because the parameter also lives in the type-parameter table, where other
         // paths would take it for a type.
         name_text := tok_text(&mut c, c.pos);
@@ -76405,8 +76575,9 @@ fn tail_open_brace(c: &mut C, p: u64) -> u64 {
     }
     return 0;
 }
-// The construct an item at `p` starts: 1 `if`, 2 `match`, 3 `{ }`, 4 `unsafe { }`, 5 a loop, 6 an
-// `@if`/`@for`/`@bounded` form, or 0 for an item that is not one.
+// The construct an item at `p` starts: 1 `if`, 2 `match`, 3 `{ }`, 4 `unsafe { }`, 5 a loop, 6 a
+// `comptime if`/`comptime for` form or the legacy `@if`/`@for`/`@bounded` spelling, or 0 for an item
+// that is not one.
 fn tail_construct(c: &mut C, p: u64) -> u64 {
     k := kind_at(&mut c, p);
     if k == 123 {
@@ -76417,6 +76588,9 @@ fn tail_construct(c: &mut C, p: u64) -> u64 {
             return 6;
         }
         return 0;
+    }
+    if (k == 1) && is_at(&mut c, p, "comptime") && (is_at(&mut c, p + 1, "if") || is_at(&mut c, p + 1, "for")) {
+        return 6;
     }
     if (k == 997) && (kind_at(&mut c, p + 1) == 58)
         && (is_at(&mut c, p + 2, "while") || is_at(&mut c, p + 2, "for") || is_at(&mut c, p + 2, "loop")) {
@@ -78698,6 +78872,49 @@ fn index_assignment(c: &mut C) {
     }
     c.pos = after;
     c.pv_element = old_element;
+    return;
+}
+fn descriptor_get_assign_ahead(c: &mut C) -> bool {
+    if !descriptor_get_ahead(&mut c) {
+        return false;
+    }
+    mut q := c.pos + 3;
+    mut depth: u64 = 0;
+    while kind_at(&mut c, q) != 0 {
+        kk := kind_at(&mut c, q);
+        if (kk == 40) || (kk == 91) || (kk == 123) {
+            depth += 1;
+        }
+        if (kk == 41) || (kk == 93) || (kk == 125) {
+            depth -= 1;
+            if depth == 0 {
+                q += 1;
+                break;
+            }
+        }
+        q += 1;
+    }
+    return is_assign_kind(kind_at(&mut c, q));
+}
+// `f.get(x) = v` / `f.get(x) op= v`: the same store `x.field = v` lowers to, through the
+// descriptor projection's place.
+fn descriptor_get_assignment(c: &mut C) {
+    start := c.pos;
+    c.ref_assign_d = 0;
+    c.ref_assign_k = 0;
+    c.ref_assign_target = 1;
+    a := descriptor_get(&mut c, 3);
+    c.ref_assign_target = 0;
+    target := a.t;
+    fieldty := ty_arg(&mut c, a.ty);
+    d := c.ref_assign_d;
+    k := c.ref_assign_k;
+    base_ty := c.ref_assign_rty;
+    mut fname := u8[];
+    if d != 0 {
+        fname = c.fields[c.decls[d - 1].first + k].name.copy();
+    }
+    assignment_tail(&mut c, 0, 0, base_ty, target, u64[1, fieldty, d, k, c.ref_assign_base, base_ty], fname, base_ty, 0, 0, 0, 0, 0, start);
     return;
 }
 fn assignment_ahead(c: &mut C) -> bool {
@@ -81311,6 +81528,11 @@ fn statement_body(c: &mut C) {
         ct_form(&mut c, 0, 0);
         return;
     }
+    if (kind(&mut c) == 1) && is(&mut c, "comptime")
+        && (is_at(&mut c, after, "if") || is_at(&mut c, after, "assert") || is_at(&mut c, after, "for")) {
+        ct_form(&mut c, 0, 0);
+        return;
+    }
     // An `unsafe { ... }` block is the explicit boundary for foreign calls. It is
     // lexical and checked: move/drop/borrow rules still apply inside the body.
     if is(&mut c, "unsafe") {
@@ -82497,6 +82719,10 @@ fn statement_body(c: &mut C) {
         if is_box_deref {
             release_temporary(&mut c, rt);
         }
+        return;
+    }
+    if descriptor_get_assign_ahead(&mut c) {
+        descriptor_get_assignment(&mut c);
         return;
     }
     if assignment_ahead(&mut c) {

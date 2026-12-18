@@ -145,7 +145,7 @@ native-convention entry.
 
 ### Signatures, linkage and indirect calls (call ABI S1-S2, docs/design/call-abi.md)
 
-Lifted bodies used to be `define {i64, i64} @f(i64 x 6)`, and every call passed whatever the six
+Lifted bodies used to be `define {i64, i64} comptime f(i64 x 6)`, and every call passed whatever the six
 argument registers held. A register a body never wrote was passed through to its callees, so LLVM
 kept those words alive across every call (fib: rsi, r8 and r9 in three callee-saved registers, five
 pushes per frame), and the second result word made the high half of a `mul` and the callee's

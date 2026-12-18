@@ -173,17 +173,17 @@ void fixtureShim;
   const layoutCheckPath = join(work, 'layout_check.grl');
   writeFileSync(layoutCheckPath, `use layout_attrs;
 `
-    + `@assert(size_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_SIZE, "packed size");
+    + `comptime assert(size_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_SIZE, "packed size");
 `
-    + `@assert(align_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_ALIGN, "packed align");
+    + `comptime assert(align_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_ALIGN, "packed align");
 `
-    + `@assert(offset_of<layout_attrs::packed_pair>(value) == layout_attrs::PACKED_PAIR_OFFSET_VALUE, "packed off");
+    + `comptime assert(offset_of<layout_attrs::packed_pair>(value) == layout_attrs::PACKED_PAIR_OFFSET_VALUE, "packed off");
 `
-    + `@assert(size_of<layout_attrs::pragma_pair>() == layout_attrs::PRAGMA_PAIR_SIZE, "pragma size");
+    + `comptime assert(size_of<layout_attrs::pragma_pair>() == layout_attrs::PRAGMA_PAIR_SIZE, "pragma size");
 `
-    + `@assert(size_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_SIZE, "aligned size");
+    + `comptime assert(size_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_SIZE, "aligned size");
 `
-    + `@assert(align_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_ALIGN, "aligned align");
+    + `comptime assert(align_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_ALIGN, "aligned align");
 `
     + `fn main() -> u64 { return 0; }
 `);

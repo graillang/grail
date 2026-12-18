@@ -175,9 +175,9 @@ numbers.
   hold one owner per element. Such an array always moves, drops its elements when it ends,
   replaces an element by dropping the old one, and reading `a[i]` borrows the element. A literal
   gives every element; a repeat `[x; N]` of an owner is refused, as for vectors.
-- **Generic length.** A value parameter can be the length: `fn sum<@n: u64>(a: &[n]f32) -> f32`
+- **Generic length.** A value parameter can be the length: `fn sum<const n: u64>(a: &[n]f32) -> f32`
   is inferred from the argument (`sum(&v)` with `v: [3]f32` is `sum<3>`), given explicitly
-  (`zeros<4>()`), or a record's own (`struct Mat<@R: u64, @C: u64> { m: [R][C]f32 }`). Each
+  (`zeros<4>()`), or a record's own (`struct Mat<const R: u64, const C: u64> { m: [R][C]f32 }`). Each
   length is a specialisation of its own, so `n` is a constant inside the body.
 - **Not yet.** A closure can borrow an array (`[&a] || a[3]`) but not copy or move it into its
   capture list, and an array cannot be a spawned task's transfer value yet

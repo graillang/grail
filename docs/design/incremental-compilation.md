@@ -52,7 +52,7 @@ The store is `.work/cache/<target>/`, and it is keyed, not timestamped:
 
 ```
 blob/<digest>      artifact bytes; the file name is the digest of the bytes inside
-fp/<id>            one file at one stamp: its digest, and a source's module, `use`s and `@embed`
+fp/<id>            one file at one stamp: its digest, and a source's module, `use`s and `comptime embed`
 inputs/<key>       a command's resolved module set, and per file and directory the stamp and
                    what resolution reads (`module`/`use` lines, directory names) it holds under
 map/prog/<key>     the linked image, plus the output path and the link inputs
@@ -61,7 +61,7 @@ map/mod/<key>      one module run: its object, its interface, its link inputs
 fn/<key>           one function-level unit (below): its bytes, its key record, its label counts
 ```
 
-Before a module build can accept a program hit, the driver reads each resolved `@embed` path
+Before a module build can accept a program hit, the driver reads each resolved `comptime embed` path
 once. The program key includes the current contents (or absence); a file stamp is not sufficient.
 Workers read a private copy, so code and keys describe the same bytes. Each unit and its function
 cache include assets reachable through the interfaces it reads, since those can provide templates.

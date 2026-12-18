@@ -88,7 +88,7 @@ mistaken for a word.
 There is no macro system: the compiler renders fixed Grail source for the derives you asked for,
 appends it to the file's own text and parses it as ordinary items - so a derived method is checked,
 borrowed and dropped exactly like one you wrote. The bodies are the comptime loop over the type's
-fields (`@for f in fields(Self)`), which is what makes them field-wise; `--show-derives` prints the
+fields (`comptime for f in fields(Self)`), which is what makes them field-wise; `--show-derives` prints the
 source each `@derive` generated:
 
 ```
@@ -97,8 +97,8 @@ $ grail build --show-derives program.grl
 impl ops::Eq for Point {
     fn eq(&self, other: &Self) -> bool {
         mut equal := true;
-        @for f in fields(Self) {
-            if !(self.@f == other.@f) { equal = false; }
+        comptime for f in fields(Self) {
+            if !(f.get(self) == f.get(other)) { equal = false; }
         }
         return equal;
     }

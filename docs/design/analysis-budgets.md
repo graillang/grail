@@ -32,7 +32,7 @@ budget; the help line says how to split the work. The caret is at the function's
 | effect analysis | the body | call edges the body records (the solve over them is linear: each fact is set once) | 2^18 |
 | generic instantiation | the body that asks | the tree size of each instance's type arguments, measured with a memo | 2^16 |
 | generic instantiation | the program | instances | 65,536 |
-| compile-time evaluation | each evaluation root (a constant, a `@f()`) | interpreter operations, memoized calls replayed at their recorded cost | 2^22 |
+| compile-time evaluation | each evaluation root (a constant, a `comptime f()`) | interpreter operations, memoized calls replayed at their recorded cost | 2^22 |
 | check-removal validation | the body | the body's tokens per claim validated | 2^24 |
 
 The check-removal validator only decides whether an optimisation is kept. When its budget is spent

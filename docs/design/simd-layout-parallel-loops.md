@@ -18,7 +18,7 @@ Every claim is marked **[V]** verified (file:line in this tree, or a probe whose
 | D2 | SIMD surface: fixed-width types, a portable-width type, or auto-vectorisation only? | Fixed-width value types (`f32x4`, `f32x8`, `f64x2`, `f64x4`, `i32x4`, `i32x8`, `u32x4`, `u32x8`) plus masks. No width-agnostic type in v1. |
 | D3 | Which backend gets real vector code first? | LLVM first. Native gets a correct scalar-lane lowering in the same stage, real SSE2/NEON later, riscv64 stays scalar. |
 | D4 | Are SIMD results bit-identical across backends and targets? | Yes: no fast-math, reductions have a specified lane order, no implicit FMA. This is what makes a scalar fallback legal. |
-| D5 | Per-CPU specialisation? | One build-wide `--cpu=` level plus `target.features` in `@if`. No runtime dispatch in v1. |
+| D5 | Per-CPU specialisation? | One build-wide `--cpu=` level plus `target.features` in `comptime if`. No runtime dispatch in v1. |
 | D6 | Alignment and packing: where is it allowed? | `align(N)` on `extern "C"` records, on flat records and on fields; `packed` on `extern "C"` records only. Plain Grail records keep "no promised layout". |
 | D7 | Should vector buffers be cache-line aligned by default? | Yes: the allocator guarantees 64-byte alignment for payloads of 64 bytes or more. |
 | D8 | SoA: language feature or library? | Library pattern (a record of columns). No `soa` keyword. |
@@ -187,7 +187,7 @@ r := m.select(v, w);                // lane-wise choice; m.any(), m.all(), m.bit
 x := v[3];                          // lane read; constant index checked at compile time
 v2 := v.with(3, 1.5);               // lane write returns a new value
 s := v.sum();                       // reductions: sum, min, max - fixed order, see below
-z := v.shuffle<@7, @6, @5, @4, @3, @2, @1, @0>();   // constant lane indices (value generics)
+z := v.shuffle<7, 6, 5, 4, 3, 2, 1, 0>();   // constant lane indices (value generics)
 i := v.to_i32();  f := i.to_f32();  b := v.bits();   // convert, reinterpret
 q := v.sqrt();  n := v.abs();  lo := v.min(w);
 ```
@@ -274,12 +274,12 @@ vload/vstore <type> <slot>,<address-register>
 
 - Baseline: x86-64 = SSE2, aarch64 = NEON, riscv64 = scalar. A baseline build runs everywhere.
 - `grail build --cpu=x86-64-v3` (or `native`) is build-wide: passed to clang as `-march`, and exposed
-  as `target.features` for `@if` (`@if target.features.avx2 { ... } else { ... }`), next to the
+  as `target.features` for `comptime if` (`comptime if target.features.avx2 { ... } else { ... }`), next to the
   existing `target.os`/`target.arch` (`book/chapters/compile-time.md`). The native backend ignores
   levels above baseline.
 - No per-function attribute and no runtime dispatch in v1. Evidence that it can wait: `-march=native`
   changed the transform from 77 to 78 us and the fast-math dot from 84 to 61 us (1.3). A game ships a
-  v2 and a v3 binary, or picks a code path with `@if`. Runtime dispatch is a library over function
+  v2 and a v3 binary, or picks a code path with `comptime if`. Runtime dispatch is a library over function
   values once `--cpu` per module exists (Q4).
 
 ## 3. Layout
@@ -525,7 +525,7 @@ From the **thread / job model**:
 - **Raw intrinsics per ISA** (C++ `_mm256_*`). Three vocabularies, no fallback, and useless on the
   native backend. They can be added later as `extern` functions for the LLVM backend without changing
   this design.
-- **Zig's `@Vector(N, T)` for any N.** Attractive and close to this design; rejected only in the "any
+- **Zig's `comptime Vector(N, T)` for any N.** Attractive and close to this design; rejected only in the "any
   N" part, because the native scalar/SSE2 lowering and the mask types want a closed list. The named
   types can become aliases of a generic form later.
 - **Fast-math flags or a `reassoc` block.** Breaks bit-identical output between backends, which the
@@ -554,7 +554,7 @@ today's numbers from 1.3. To be added to `bench/` in stage 0.
 | 0 | Native `f32` rounding in hardware: replace `call rt_f32_round` with `cvtsd2ss; cvtss2sd` on x86 and a `cf32round` pseudo-op elsewhere | `native.grl` (sites at 31209, 32894, 34703, 35065, 37989 and the float-op path), `machine.grl` (next to `cf32bits`, :964), keep `rt_f32_round` for the seed | differential test: 1M random and edge binary64 words, hardware against `rt_f32_round`; existing float corpus on three targets | native transform 259 437 -> under 10 000 (the `f64[]` figure) **[A]** | NaN payloads: the software path returns a NaN word unchanged, `cvtsd2ss` quiets and truncates it - decide which is the definition (Q1). Subnormal and tie cases are the differential test's job. |
 | 0b | Native float operations inline, not `call rt_f64_op` (comparisons and conversions too) | decided on `gaps12-float` | bit-identical output against the call form on three targets | native `f32` and `f64` transform within 5x of scalar C (230 us) | must keep what the LLVM lifter keys on (`typed-ir.md` F1/F2) |
 | 1 | `parallel_for_zip`, `pool::zip2/3/4`, `chunks_mut_at`, `reduce_chunks`, `split_at_mut`; waits for the job model's stage 1 | `native.grl` (beside `parallel_for_chunks_builtin`, :26985), `runtime.grl` (:2992), `ownership.grl` (sibling flag), `lib/pool.grl`, `book/chapters/concurrency.md` | content-comparing tests like `tests/pool/chunks_mut.grl`; reject cases: same vector twice, unequal lengths (abort text), captured argument, `FnMut` | parallel transform over two arrays: not expressible today; single array 493 us at 1 chunk, 115 us at 4 -> zip2 within 10% of that | Loan bookkeeping for N arguments; the sibling flag is the only soundness-relevant line and needs its own negative tests. |
-| 2 | `align(N)` on `extern "C"` records and fields, `packed`, allocator alignment guarantee, `offset_of` | `native.grl` (:14123-14261, :17227), `runtime.grl` (`rt_alloc_unlocked`), `bindgen.grl`, `docs/ffi.md` | `@assert(size_of/align_of/offset_of)` against a C shim, as `tests/ffi/c_arrays.grl` does; address-modulo test for buffers | false-sharing benchmark (N workers incrementing adjacent against `align(64)` counters): **not measured, to be written in this stage** | Allocator change touches every program: run the whole corpus; the seed compiler's 8-aligned statics (`runtime.grl:977-981`). |
+| 2 | `align(N)` on `extern "C"` records and fields, `packed`, allocator alignment guarantee, `offset_of` | `native.grl` (:14123-14261, :17227), `runtime.grl` (`rt_alloc_unlocked`), `bindgen.grl`, `docs/ffi.md` | `comptime assert(size_of/align_of/offset_of)` against a C shim, as `tests/ffi/c_arrays.grl` does; address-modulo test for buffers | false-sharing benchmark (N workers incrementing adjacent against `align(64)` counters): **not measured, to be written in this stage** | Allocator change touches every program: run the whole corpus; the seed compiler's 8-aligned statics (`runtime.grl:977-981`). |
 | 3 | SIMD types on the LLVM backend, scalar-lane lowering on native, `lib/simd.grl` | `native.grl` (types, operators, `vop` emission), `llvm.grl` (lift `vop`), `machine.grl` + x86 path (lane expansion), `optimize.grl`/`ir.grl` (pass-through), `lib/simd.grl`, book chapter | every operation against a scalar reference on random lanes; identical output native against LLVM on three targets (the bit-identical oracle); edge lanes NaN, +-0, subnormal | LLVM transform 700 -> 100 or less (C: 77); LLVM dot 604 -> 100 or less (C fast-math: 84; strict C: 611) | Multi-word values in a one-word-per-value front end: argument passing and returns of 16/32-byte values need an ABI decision (Q2). The text optimiser misreading a `vop` slot as dead. |
 | 4 | Real SSE2 and NEON for `vop` on native; `--cpu=` and `target.features` | `machine.grl`, `native.grl`, `cli.grl`, `tools/native.mjs` | same tests as stage 3, now exercising the new encodings; qemu for aarch64 | native transform -> within 3x of C -O2 **[A]** | Assembler coverage on all supported hosts, Windows and macOS object paths. |
 | 5 | Scalar loops clang can vectorise: hoisted bounds checks, `noalias` from the borrow checker | typed-IR work, owned by `docs/design/typed-ir.md` | - | LLVM transform without SIMD types 700 -> 230 (scalar C) or better | Outside this note; listed so nobody expects stage 3 to deliver it. |

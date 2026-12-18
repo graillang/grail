@@ -69,7 +69,7 @@ owned `Fn` drops it on return (drop helper -> `rt_free`).
 narrow integers, stack arguments, Win64 home area: N:15010-15400, N:23469, `callback_params`),
 independent of the internal rule.
 
-**LLVM backend.** Each lifted function is `define {i64,i64} @f(i64 %a0, ..., i64 %a5)`, and **every
+**LLVM backend.** Each lifted function is `define {i64,i64} comptime f(i64 %a0, ..., i64 %a5)`, and **every
 call passes the current contents of all six argument registers** (`call_args`, L:1904-1916). So in
 fib %a1, %a4 and %a5 (rsi, r8, r9, which fib never writes) are passed through to both recursive
 calls; LLVM keeps them alive in r14, r15 and r12 across the first call, and that is the five pushes.
@@ -140,7 +140,7 @@ Scalars and words; records and record results are stage 3's (below).
    stack limit stays a guard page. The check protocol's %rcx operand is loaded on the cold path
    only.
 2. **Exact signatures on LLVM.** The front end writes a per-body signature fact (argument words,
-   result words 0/1/2, which words are floats later); the lifter defines `iN @f(i64 x n)` and passes
+   result words 0/1/2, which words are floats later); the lifter defines `iN comptime f(i64 x n)` and passes
    exactly the callee's argument count. Every call target's signature is known: direct calls from
    the fact table and the interfaces, indirect calls from the Fn/vtable type at the site. Lifted
    functions native text does not *call* are internal (the `.type` line no longer counts). This is

@@ -22,7 +22,7 @@ and a warm rebuild that runs no probe.
 ## 1. What it costs today (measured)
 
 Machine: this host, x86-64 Linux; the natively built compiler of this branch (`tools/native.mjs
-build`, the one the tests use); programs of N statics `static Vk: u64 = @fk();`, each `fk` a 10-20
+build`, the one the tests use); programs of N statics `static Vk: u64 = comptime fk();`, each `fk` a 10-20
 iteration loop; fresh `.work` (the probe cache) per cold run; a logging `GRAIL_CC` counts probes
 (one link each); `GRAIL_COMPTIME_DEPTH` names the depth.
 
@@ -101,7 +101,7 @@ depth, no 8-deep limit and no nested compile.
 
 **R2 - one probe per build.** At the end of the second pass every run-tier initialiser is known
 (constants record their call text in the first pass, statics their position in the second;
-`@f(...)` in a body is found by scanning bodies' tokens for `@ident(`). The compiler asks the cache
+`comptime f(...)` in a body is found by scanning bodies' tokens for `comptime ident(`). The compiler asks the cache
 for each (R3); the misses go into one probe whose `main` computes and prints each in a framed form
 (`static_dump_src` already prints any baked type; the frame adds the value's key), in declaration
 order. The third pass then reads values from the table instead of resolving them one by one.
@@ -170,8 +170,8 @@ So 100 values cost one probe: +2.3 s on a first build, +0.9 s once the probes' f
 warm, and no probe on a warm rebuild or after an edit no value reached. `tools/cache-test.mjs` (m)
 pins the probe counts: cold 1, unchanged 0, an edit elsewhere 0, an edit to a reached body 1.
 
-Not done: `@f()` inside an expression still runs its own probe (it is not collected into the batch:
-a body may sit in an untaken `@if`); R4 (a probe that compiles only what it reaches) is measured
+Not done: `comptime f()` inside an expression still runs its own probe (it is not collected into the batch:
+a body may sit in an untaken `comptime if`); R4 (a probe that compiles only what it reaches) is measured
 against the remaining +0.9 s when it is taken up.
 
 ## The fixed cost (2026-11-17)

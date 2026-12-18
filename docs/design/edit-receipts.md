@@ -31,7 +31,7 @@ grail edit FILE.grl --base ROOT --decl KEY --version V --with NEW [--test TEST.g
 
 The edit is refused (`status rejected`, exit 3) unless the current root is `ROOT`, `KEY` still names
 a declaration, and that declaration's file is at version `V`. Otherwise the declaration's text is
-replaced by `NEW`, and two copies of the program's own files and their `@embed` assets are written
+replaced by `NEW`, and two copies of the program's own files and their `comptime embed` assets are written
 under `target/edit.<pid>`, one unedited and one edited. Both are checked, and each writes its module
 interfaces. If the edited check fails, the receipt is a failed preview (exit 1) and nothing is
 written. A dry run stops after the preview. Otherwise the root is compared again and the file is

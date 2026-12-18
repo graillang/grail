@@ -957,7 +957,7 @@ when its stamp (size, nanosecond modification time, inode, device) differs from 
 record holds, as cargo and go decide. A file written in the last tenth of a second is not recorded
 by its stamp, because a rewrite within the kernel's timestamp granularity could keep it. The same
 record holds what the driver reads sources for: the module a file declares, the modules it `use`s
-and whether it has an `@embed`. A no-op build therefore reads no source; it stats each input and
+and whether it has an `comptime embed`. A no-op build therefore reads no source; it stats each input and
 reads a handful of records. The compiler's `--print-inputs` answer is remembered the same way,
 under the stamps of the files it named and of the directories resolution looked in. A tool's
 `--version` is asked once per binary stamp. A module run of a store build is told `--use-vouched`: every interface in its
@@ -1294,7 +1294,7 @@ copies to pay, and a second inliner is not worth carrying for 1%: the post-optim
 ### Cross-module calls are declared with the callee's own signature
 
 The LLVM lifter types a body by its signature fact (its argument words, and two result words when
-it returns a pair), so `bytes::load_u64` is `define i64 @f_bytes_load_u64(i64, i64)`. A run that
+it returns a pair), so `bytes::load_u64` is `define i64 comptime f_bytes_load_u64(i64, i64)`. A run that
 calls it from another module had no fact for it and declared the uniform six-words-in,
 two-words-out form: the call links (the registers are the same) but LLVM, ThinLTO included, never
 inlines a call whose type differs from the definition's, so no cross-module call was ever inlined

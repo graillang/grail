@@ -297,7 +297,7 @@ fn main() {
 - `static NAME: T = expr;` — one immutable read-only object at a single address (`static mut` does
   not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Cannot be generic and cannot
   hold borrows. Supports integers, `bool`, `string`, `distinct` scalars, vectors (`u64[1, 2, 3]`),
-  structs, and compile-time calls (`static TABLE: u64[] = @build();`). Float statics are not
+  structs, and compile-time calls (`static TABLE: u64[] = comptime build();`). Float statics are not
   implemented — use `const`.
 
 ### Place Expressions and Projections
@@ -323,7 +323,7 @@ fn make_table() -> u64[] {
     u64[1, 2, 4, 8]
 }
 
-static POWERS: u64[] = @make_table();
+static POWERS: u64[] = comptime make_table();
 
 struct Pair {
     pub x: u64,
@@ -485,7 +485,7 @@ fn main() {
 ### Functions and Methods
 
 ```text
-[attributes] [pub | pub(crate)] [unsafe] fn name<lifetimes, types, @values>(
+[attributes] [pub | pub(crate)] [unsafe] fn name<lifetimes, types, const values>(
     param: T [= default] [requires pred], ...
 ) [-> ReturnType] [requires pred] [ensures pred] { ... }
 ```
@@ -503,7 +503,7 @@ fn main() {
 ### Generics
 
 - Generic parameter lists place lifetimes (lowercase) before type parameters (`UpperCamel`) and
-  value parameters (`@N: u64` or `@B: bool`): `fn f<a, T: Shape, @N: u64>(...)`.
+  value parameters (`const N: u64` or `const B: bool`): `fn f<a, T: Shape, const N: u64>(...)`.
 - Every generic instantiation is **monomorphized** (specialized); templates are checked with opaque
   affine type variables before instantiation. Expanding polymorphic recursion is rejected (E6117).
 - Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
@@ -902,21 +902,30 @@ fn main() {
 All compile-time evaluation runs in a single bounded in-process interpreter over checked Grail using
 the requested target's facts, identically in `grail check` and `grail build`. Console output is
 refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and each constant or
-`@expr` has a fixed deterministic step budget (E6210).
+`comptime` expression has a fixed deterministic step budget (E6210).
 
-> **Syntax note:** There is **no `@comptime` keyword** in Grail. The `@` sigil introduces live
-> compile-time forms directly:
+> **Syntax note:** `comptime` is a keyword introducing compile-time forms. `@` is reserved for
+> declaration, effect and simulation attributes (`@c`, `@packed`, `@derive(...)`, `@align(N)`,
+> `@no_alloc`, `@bounded(N)`, `@action`, ...). The old `@if` / `@for` / `@assert` / `@embed` /
+> `@expr` / `<@N>` / `x.@f` spellings are still accepted during the migration, but the spellings
+> below are the current grammar.
 
 | Form | Scope | Meaning |
 |---|---|---|
-| `@expr` | Expression / `static` init | Evaluates an expression or direct call at compile time: `@(PAGE * 2)`, `@scale<3>(4)`, `static T: u64[] = @build();`. |
-| `@if cond { ... } else { ... }` | Top-level or statement | Conditional compilation; the untaken branch is skipped without type-checking. Supports `target.os` (`.linux`, `.windows`, `.macos`), `target.arch` (`.x86_64`, `.aarch64`, `.riscv64`), `target.pointer_bits`, constants, and value parameters. |
-| `@assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
-| `@for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `x.@f` projects the typed field. |
-| `@for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
-| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.copy()` for an owned `u8[]`). |
+| `comptime <expr>` | Expression / `static` init | Evaluates an expression or direct call at compile time: `comptime (PAGE * 2)`, `comptime scale<3>(4)`, `static T: u64[] = comptime build();`. |
+| `comptime if cond { ... } else { ... }` | Top-level or statement | Conditional compilation; the untaken branch is skipped without type-checking. Supports `target.os` (`.linux`, `.windows`, `.macos`), `target.arch` (`.x86_64`, `.aarch64`, `.riscv64`), `target.pointer_bits`, constants, and value parameters. |
+| `comptime assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
+| `comptime for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `f.get(x)` projects the typed field. |
+| `comptime for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
+| `comptime embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.copy()` for an owned `u8[]`). |
 | `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
-| `<@N: u64>`, `<@B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
+| `<const N: u64>`, `<const B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
+
+`f.get(x)` is a compiler-recognised projection, not a library method: `f` must be the descriptor
+binding of an enclosing `comptime for`. For a read, `x` may be any value expression; for
+`&f.get(x)`, `&mut f.get(x)`, `f.get(x) = v` and `f.get(x) op= v`, `x` must be a binding, and the
+projection lowers to the same field place as `x.f` (with the same mutability and `@packed`
+checks). `f.name` and `f.index` remain descriptor properties.
 
 ```grl
 @c struct Packet {
@@ -924,23 +933,23 @@ refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and 
     pub len: u64,
 }
 
-@assert(size_of<u64>() == 8, "u64 must be 8 bytes");
-@assert(offset_of<Packet>(len) == 8, "len must be 8-byte aligned");
+comptime assert(size_of<u64>() == 8, "u64 must be 8 bytes");
+comptime assert(offset_of<Packet>(len) == 8, "len must be 8-byte aligned");
 
-fn scale<@K: u64>(x: u64) -> u64 {
-    @assert(K > 0, "K must be positive");
+fn scale<const K: u64>(x: u64) -> u64 {
+    comptime assert(K > 0, "K must be positive");
     x * K
 }
 
 fn dump_fields<T>(v: &T) {
-    @for f in fields(T) {
-        println("{}[{}]={}", f.name, f.index, v.@f);
+    comptime for f in fields(T) {
+        println("{}[{}]={}", f.name, f.index, f.get(v));
     }
 }
 
 fn main() {
-    @if target.pointer_bits == 64 {
-        p := Packet { tag: 1, len: @scale<4>(16) };
+    comptime if target.pointer_bits == 64 {
+        p := Packet { tag: 1, len: comptime scale<4>(16) };
         dump_fields(&p);
     }
 }
