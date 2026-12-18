@@ -71,9 +71,10 @@ of two or more zero groups as `::`, and an IPv4-mapped address as `::ffff:a.b.c.
 other family, `Ip` is one address of either (`parse` picks the family by the presence of a `:`), and
 `Ipv6::scope`, `Scope::name`, `is_ipv4_mapped` and `ipv4_mapped` classify and unwrap it.
 
-`socket` is TCP and UDP over both families, which is what `net` cannot do: it takes an `ip::Ip`, and
-`bind`'s third argument is the dual-stack switch (`IPV6_V6ONLY`), so a listener on `::` that refuses
-it accepts an IPv4 peer as `::ffff:127.0.0.1`. `accept`, `connect`, `read`, `read_all`, `write_all`,
+`socket` is the public TCP/UDP API over both families and takes an `ip::Ip`; `net` is only the
+runtime's internal/advanced IPv4 transport below. `bind`'s third argument is the dual-stack switch
+(`IPV6_V6ONLY`), so a listener on `::` that refuses it accepts an IPv4 peer as `::ffff:127.0.0.1`.
+`accept`, `connect`, `read`, `read_all`, `write_all`,
 `peer` and `local` are the stream side; `bound_datagram`, `send_to` and `recv_packet` (a datagram and
 its sender) are the UDP side. Every socket is non-blocking and every wait is a poll in one-millisecond
 slices, so a waiting task suspends and the other tasks on the worker keep running. This module calls
@@ -157,12 +158,13 @@ fn main() {
 `elapsed_ns` reports the same difference in nanoseconds, `nanos_from_ms` and `millis_from_nanos`
 convert a duration, and `unix_seconds` is seconds since the Unix epoch from the wall clock.
 
-## Networking
+## Advanced transport (`net`)
 
-`net` is TCP over the runtime's socket layer. `connect` opens a stream and `read`, `read_all`,
-`write_all` and `close` use it; a listener is made with `bind` and hands out one stream per
-`accept`. A refused or failed connection is an `io::Error`, so `?` propagates it and `show()` names
-the usual cases. Addresses are IPv4 dotted quads: there is no name lookup.
+`net` is the runtime-internal/advanced IPv4-only TCP transport; new TCP/UDP code uses `socket`
+above. `connect` opens a stream and `read`, `read_all`, `write_all` and `close` use it; a listener
+is made with `bind` and hands out one stream per `accept`. A refused or failed connection is an
+`io::Error`, so `?` propagates it and `show()` names the usual cases. Addresses are IPv4 dotted
+quads: there is no name lookup.
 
 Reads and writes wait by suspending the task, so a program can be a client and a server at once.
 Port `0` asks the operating system for an unused port, which `port()` reports:
@@ -210,8 +212,8 @@ port instead.
 
 `tls` puts a client TLS connection over the operating system's own implementation - OpenSSL or
 LibreSSL on Linux; a macOS or Windows build of a program that uses it is refused with a message - behind the same
-ownership rules as `net`. The whole foreign surface is inside the module, so a program never names a
-C type and never writes `unsafe` to use TLS.
+ownership rules as `socket`. The whole foreign surface is inside the module, so a program never
+names a C type and never writes `unsafe` to use TLS.
 
 ```grl
 use tls;
@@ -223,8 +225,8 @@ fn main() -> u64 {
     match tls::client(&cfg) {
         ready: tls::TlsClient => {
             mut client := ready;
-            // The address is a dotted quad: the runtime has no name lookup. The third argument is
-            // the name the certificate must carry, and it is what SNI sends.
+            // The address is an IP literal (IPv4 or IPv6): the runtime has no name lookup. The
+            // third argument is the name the certificate must carry, and it is what SNI sends.
             mut s := client.connect("93.184.216.34", 443, "example.com").expect("TLS handshake");
             println(s.version()); // TLSv1.3
             println(s.alpn()); // h2
@@ -256,10 +258,10 @@ peer's connection ended without a `close_notify`: `read` returns `0` **only** fo
 One `TlsClient` holds one TLS context, and that is where the library's session cache lives: create
 one per process (per policy) and connections through it can resume, while a client per connection
 resumes nothing. A `TlsStream` owns the socket it was given - `connect_over` consumes a
-`net::TcpStream`, so the same descriptor cannot be closed twice - and is linear itself: `close` sends
+`socket::Stream`, so the same descriptor cannot be closed twice - and is linear itself: `close` sends
 `close_notify`, releases both and reports the socket's close. `shutdown` sends `close_notify` and leaves the socket open for reading.
 
-A TLS stream suspends its task exactly like `net::TcpStream`: the socket is never handed to the C
+A TLS stream suspends its task exactly like `socket::Stream`: the socket is never handed to the C
 library, which drives a memory BIO on Linux while the module waits with the runtime's own
 `host::read_fd`/`host::write_fd`. The negotiated version, the ALPN protocol and the peer's
 certificate subject are available as `version()`, `alpn()` and `peer_subject()`.

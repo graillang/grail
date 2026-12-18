@@ -29,7 +29,7 @@ pub fn with_client_cert(self, cert: string, key: string) -> TlsConfig
 pub struct TlsClient { ctx: u64 }                // one client context: session cache lives here
 pub fn TlsClient::new(config: &TlsConfig) -> TlsClient |? Error
 pub fn TlsClient::connect(self: (&TlsClient), host: string, port: u64) -> TlsStream |? Error
-pub fn TlsClient::connect_over(self: (&TlsClient), stream: &mut net::TcpStream, server_name: string) -> TlsStream |? Error
+pub fn TlsClient::connect_over(self: (&TlsClient), stream: socket::Stream, server_name: string) -> TlsStream |? Error
 
 pub struct TlsStream { ... }                     // owns the socket it was handed
 pub fn read(self: (&mut TlsStream), buffer: (&mut u8[])) -> u64 |? Error
@@ -118,7 +118,7 @@ TLS state machine with memory BIOs (OpenSSL `BIO_s_mem`), so:
   flushing the output BIO to the socket (`host::write_fd`) and waiting for input (`host::read_fd`);
 - those two are the runtime's own blocking operations, which on Linux/BSD suspend the *task* on the
   readiness reactor (epoll/kqueue) and on Windows hand the wait to an offload thread. A TLS stream
-  therefore behaves like `net::TcpStream`: other tasks keep running while it waits, and the
+  therefore behaves like `socket::Stream`: other tasks keep running while it waits, and the
   scheduler thread is never held by a foreign call.
 
 This is also why the module does not use `SSL_set_fd`: that path makes the C library do the
@@ -315,8 +315,9 @@ not "a server started by `host::command`". What is left is the port coming from 
 server being another process. A plausible mechanism, which the owner can confirm: the runtime's
 listener sets `SO_REUSEADDR`, and the ephemeral port just released is then handed to this process's
 own outgoing connection as its local port while that port is also the destination - a self-connection
-or a 4-tuple collision, in which case the write goes where the server never looks. `net::TcpStream`
-has no local-port accessor, so this note cannot show that directly.
+or a 4-tuple collision, in which case the write goes where the server never looks. At the time
+`net::TcpStream` had no local-port accessor, so this note could not show that directly; the
+migrated `socket::Stream` now has `local()`.
 
 The fixture is `tls-local-server-verification-pair`'s port handling in `tests/native-cases.json`:
 that case deliberately starts at 24131 and moves up rather than probing, with the reason in a

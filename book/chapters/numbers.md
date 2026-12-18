@@ -85,7 +85,9 @@ for the way back). `use math;` adds the elementary functions as methods of `f64`
 `cos`, `tan`, `asin`, `acos`, `atan`, `y.atan2(x)`, `exp`, `exp2`, `ln`, `log2`, `log10`, `pow`,
 `powi`, `hypot`, `fmod`, `tanh`, and `exp_m1` and `ln_1p` (e^x - 1 and ln(1 + x) without the
 cancellation near zero), with the constants `math::PI`, `math::TAU` and `math::E`. The f32 routines
-are also functions: `x.ln()`, `x.exp()`, `x.pow(y)`.
+are also functions: `x.ln()`, `x.exp()`, `x.pow(y)`. `math` is the only public math API; the
+`math_glibc` reference module (Extra/Unstable in [stability](../../docs/stability.md)) is kept
+for glibc-exact parity checks, not as a second set of functions to call.
 
 A sum's order is part of its result. A loop adds in source order and is never regrouped behind your
 back. To pick a faster shape, name it: `math::dot_tree32(x, y)` puts element `i` into partial

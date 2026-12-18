@@ -1,6 +1,8 @@
 module tls;
 use host;
-use net;
+use io;
+use ip;
+use socket;
 
 // TLS over the operating system's own implementation: OpenSSL (LibreSSL included) on Linux. A macOS
 // or Windows build is refused with a message until those layers are run (SecureTransport, SChannel).
@@ -19,7 +21,7 @@ use net;
 // The binding is the first half of this module and every `unsafe` block is in it: a caller sees
 // `TlsConfig`, `TlsClient`, `TlsStream` and `Error`, and no foreign value leaves the module. The
 // second half is the pump that turns `WANT_READ`/`WANT_WRITE` into the runtime's readiness wait, so a
-// TLS stream suspends its task exactly like `net::TcpStream` and never holds a scheduler thread
+// TLS stream suspends its task exactly like `socket::Stream` and never holds a scheduler thread
 // inside a foreign call.
 //
 // Peer verification is not optional: a client refuses to exist while its trust store is empty
@@ -821,20 +823,25 @@ pub struct TlsStream: linear {
 }
 
 impl TlsClient {
-    // Connects to `address` (an IPv4 dotted quad; the runtime has no name lookup), starting TLS for
-    // `server_name`, which is what the certificate must name and what SNI carries. A DNS
-    // `server_name` is compared against the certificate's names; a dotted quad against its IP
-    // entries.
+    // Connects to `address` (an IPv4 or IPv6 literal; the runtime has no name lookup), starting TLS
+    // for `server_name`, which is what the certificate must name and what SNI carries. A DNS
+    // `server_name` is compared against the certificate's names; an address against its IP entries.
     pub fn connect(&self, address: string, port: u64, server_name: string) -> Error!TlsStream {
-        match net::connect(address, port) {
-            stream: net::TcpStream => self.connect_over(stream, server_name),
+        addr := match ip::Ip::parse(address.bytes()) {
+            Some(found) => found,
+            None => {
+                return Error::Io(22);
+            },
+        };
+        match socket::connect(&addr, port, 0) {
+            stream: socket::Stream => self.connect_over(stream, server_name),
             error: io::Error => transport_error(error),
         }
     }
 
     // The same handshake over a socket the caller already has. The stream takes ownership of it:
-    // the `TcpStream` value is consumed here, so it cannot be closed twice.
-    pub fn connect_over(&self, stream: net::TcpStream, server_name: string) -> Error!TlsStream {
+    // the `socket::Stream` value is consumed here, so it cannot be closed twice.
+    pub fn connect_over(&self, stream: socket::Stream, server_name: string) -> Error!TlsStream {
         fd := stream.into_raw_fd();
         mut state := match session_new(self.ctx, server_name, fd) {
             made: PlatformState => made,

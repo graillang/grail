@@ -120,6 +120,10 @@ fn main() {
 Every integer type exposes built-in associated constants `T::MIN`, `T::MAX`, and `T::BITS` (for
 example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 
+`use math;` (`lib/math.grl`) is the public math module: it adds the elementary functions and
+constants to `f32`/`f64`. `math_glibc` is a public Extra/Unstable reference implementation kept
+for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
+
 ### Compound, Collection, and Reference Types
 
 - **Fixed-size arrays:** `[N]T` (value-typed; literal `[a, b, c]` or repeat `[0.0; 4]`). The legacy
@@ -147,8 +151,14 @@ example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 - **Owned heap boxes:** `^T`, allocated with `^expr`. `b.*` copies the inner value when `T` is
   `Copy`, or moves it out otherwise.
 - **Structs:** Named product types with private fields by default (`pub` exposes a field). Fields
-  may declare default initializers (`height: u32 = 0`); `Config { width: 1920, .. }` fills omitted
-  fields **only** from declared defaults and checks field visibility (E6111, E6112).
+  may declare default initializers (`height: u32 = 0`); these declared defaults are the single
+  source of default values for a struct. `Config { width: 1920, .. }` fills omitted fields **only**
+  from declared defaults and checks field visibility (E6111, E6112); it never consults `Default`.
+  `@derive(Default)` generates `T::default()` from the same declarations: fields with a declared
+  default keep it, and fields without one use their field type's `Default`. Thus for every field
+  with a declared default, `T::default()` and `T { .. }` agree; a field without one can be filled
+  by `T::default()` but `T { .. }` refuses it. `base with { f: v }` is record update, not a
+  defaulting mechanism (§4).
 - **Enums:**
   - **Tagged enums:** `enum Event { Click((i32, i32)), Key(char), Quit }`. Each variant takes zero
     or one payload type; pass a tuple or struct for multi-field payloads.
@@ -331,7 +341,7 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
 
 | Level | Operators | Associativity / Notes |
 |---|---|---|
-| Postfix | `f(..)`, `x.m(..)`, `x.f`, `x[i]`, `x.*`, `?`, `base with { f: v }` | Left-to-right. `base with { ... }` copies a record with updated fields. |
+| Postfix | `f(..)`, `x.m(..)`, `x.f`, `x[i]`, `x.*`, `?`, `base with { f: v }` | Left-to-right. `base with { ... }` copies a record with updated fields (it copies the unmodified fields; it does not apply field defaults). |
 | Unary prefix | `!`, `~`, `-`, `&`, `&mut`, `^` | `!` is logical NOT (`bool` only); `~` is bitwise complement (integers / `ops::Not`); `^` allocates a box. |
 | 10 | `**` | **Right-associative** exponentiation (`0 ** 0 == 1`). |
 | 9 | `*`, `/`, `%` | Left-to-right. |
@@ -541,7 +551,7 @@ Write `@derive(...)` once immediately before a `struct` or `enum`:
 | `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps. |
 | `Debug` | `impl debug::Debug` + inherent `show` | Used by `{}` / `println`. |
 | `Error` | `impl errs::Error` | No import needed. `message()` returns an owned string from `show()` if present, otherwise the type name or `Type::Variant`. |
-| `Default` | `impl default::Default` + inherent `default()` | Structs only (uses field defaults or `Default`); refused on enums. |
+| `Default` | `impl default::Default` + inherent `default()` | Structs only. Uses declared field defaults, then each field type's `Default` for fields without one (§2); refused on enums. |
 
 ```grl
 interface Shape {
@@ -632,8 +642,11 @@ impl Receipt {
   silently is a compile error (E6202).
 - A linear type cannot implement `Drop`, and an `error` type cannot be linear.
 - Generic parameters accept linear types only when declared `T: linear` (E6201).
-- Standard OS handles (`fs::File`, `net::TcpStream`, `socket::Stream`, `tls::TlsStream`,
-  `process::Child`) are linear and are consumed by `.close()` / `.wait()`.
+- Standard OS handles (`fs::File`, `socket::Stream`, `socket::Listener`, `socket::Datagram`,
+  `tls::TlsStream`, `process::Child`) are linear and are consumed by `.close()` / `.wait()`.
+  `socket` is the public TCP/UDP API over IPv4 and IPv6; `net` is a runtime-internal/advanced
+  IPv4-only transport kept for static-link builds (its `TcpStream`/`TcpListener` follow the same
+  linear ownership rules).
 
 ### Drop Order
 
