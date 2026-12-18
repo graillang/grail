@@ -539,15 +539,37 @@ fn main() {
   borrows: `[copy n, move buf, &rec.a, &mut rec.b] |x| ...`. Unlisted variables stay borrowed.
 - **Callable kinds:** `Fn` (shared call), `FnMut` (exclusive call; called directly without needing
   a `mut` rebinding), and `FnOnce` (consumes captured environment; called at most once).
-- **Callable bounds:** `Fn<Send, Share, Owned, thread_affine, s, no_alloc, no_panic, no_block, no_suspend, deterministic, no_host, pure, drop(...)>(...) -> R`.
-  At most one lifetime `s` may appear in a closure type.
+- **Callable properties:** every callable type spelling (`Fn`, `FnMut`, `FnOnce`, `fn`, `cfn`, `^Fn`,
+  `dyn`) takes one property list `<...>`, accepted in any order and printed in one canonical order:
+  1. **retention:** `keep` (the callee may retain this callback past the call), then `Owned`
+     (closure captures no borrows); `keep` and `Owned` are independent;
+  2. **capabilities:** `Send`, `Share`, `thread_affine`;
+  3. **lifetime:** at most one lifetime `s` (lowercase, after the capabilities); `Owned` and a
+     lifetime are mutually exclusive;
+  4. **invocation effects:** `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic`,
+     `no_host` (`pure` is an input shorthand for `deterministic`, `no_block`, `no_suspend`,
+     `no_host`, printed expanded);
+  5. **cleanup:** `drop(...)` at the end, in that same effect order.
+
+  So `FnMut<keep, Send, s, no_alloc, drop(no_block)>(&Ctx) -> R`, `^Fn<Owned>(u64) -> u64`,
+  `fn<no_alloc, no_host>(i64, i64) -> i64`. A `fn`/`cfn` raw pointer states invocation effects only
+  (a raw pointer has no captures); `dyn` states capabilities and one lifetime. `grail fmt` rewrites a
+  property list into canonical order, and the compiler prints types that way. Duplicates and
+  contradictions are refused (`FnMut<Share>`, `thread_affine` with `Send`/`Share`, `Owned` with a
+  lifetime, `keep` on `^Fn`).
+- **Generic callable parameters:** the property lives on the bound: `fn remember<F: Fn<keep>() -> u64>(f: F) -> F { f }`
+  (the older prefix spelling `f: keep F` / `f: keep Fn(..)` is still accepted as an alias).
 - **Retention and boxing:**
   - Callback parameters are lent for the duration of the call by default. A function that returns,
-    stores, or forwards a callback to a keeping parameter must mark it `keep` (E6212).
-  - A kept erased closure must state its lifetime or ownership (`keep Fn<Owned>(..)` or
-    `keep Fn<s>(..)`, E6213).
+    stores, or forwards a callback to a keeping parameter must say so with the `keep` property
+    (`f: FnMut<keep, Owned>(..)`, or `F: Fn<keep>(..)` for a type parameter).
+  - A kept erased closure must state its lifetime or ownership (`Fn<keep, Owned>(..)` or
+    `Fn<keep, s>(..)`).
   - Storing or returning an erased closure in a struct field, result, static, or collection element
-    requires explicit boxing `^Fn(..)` (E6211); closure literals convert where `^Fn` is expected.
+    requires explicit boxing `^Fn(..)`; closure literals convert where `^Fn` is expected.
+  - One diagnostic family covers all of these: `error[E6220]` names the failed property
+    (`retention`, `lifetime`, `capability`, `effect`, `cleanup` or `boxing`) and the value or effect
+    it was asked of; `grail explain E6220` covers the family.
 
 ### `@derive(...)`
 
@@ -856,16 +878,17 @@ See [declarations versus facts](design/effects.md#interface-files).
 - Explicit bounds override the implicit propagation:
   `Fn<no_panic, drop(no_alloc, no_panic)>(u64) -> u64`.
 - Supported callable effect bounds are `no_alloc`, `no_panic`, `no_block`, `no_suspend`,
-  `deterministic`, `no_host`, and `pure` (for both invocation and `drop(...)`). Violations report
-  E6150 (invocation) or E6122 (cleanup).
+  `deterministic`, `no_host`, and `pure` (for both invocation and `drop(...)`). A violated bound
+  reports `error[E6220]` with the failed property in the message: `effect` when calling the callable
+  may exceed its invocation bound, `cleanup` when discarding it may exceed its `drop(...)` bound.
 - **`FnOnce` has two ways to finish.** Calling it includes cleanup of the captures it
   still owns at each exit (including `return` and `?`). Discarding it without calling
   it cleans up **all** its captures. For example, a lock callback with `no_block`
   may return a captured value with a blocking destructor to the caller to drop after
   unlocking. Reading a field and leaving the value behind instead can block inside
-  the lock (E6150). A separate `drop(no_block)` bound would still reject the capture
-  even if every call returns it (E6122). Borrow instead when the owner can outlive
-  the callback.
+  the lock (an `effect` property diagnostic, E6220). A separate `drop(no_block)` bound would
+  still reject the capture even if every call returns it (a `cleanup` property diagnostic,
+  E6220). Borrow instead when the owner can outlive the callback.
 
 ### State-Machine Specification Annotations
 
@@ -1048,7 +1071,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   - `RwLock` provides `read`, `write`, `try_read`, `try_write`, `read_until`, `write_until` and
     `recover`. `Condition.wait(&m, ready, then)` and `wait_until(&m, deadline, ready, then)`
     recheck `ready` under the lock after waking, then run `then` under that same lock.
-    All safe lock callbacks are checked `no_block` (E6150) and cannot leak the guarded borrow.
+    All safe lock callbacks are checked `no_block` (E6220) and cannot leak the guarded borrow.
     They are not implicitly `no_suspend`: a task that yields keeps the lock across the switch.
     A callback can return a result or a linear value. `lock` forwards it after unlocking;
     `try_lock` wraps it in an option and `lock_until` in a wait result. Neither wrapper
@@ -1265,7 +1288,7 @@ shapes = ["Circle", "area"]
 | `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |
 | `grail profile [--rate N] [--callers] [--out FILE] -- PROG` | Sampling profiler (Linux x86-64). |
 | `grail cache prune\|gc\|clear\|warm` | Manage the compiler build cache. |
-| `grail iface dump\|roundtrip FILE` | Inspect or round-trip a compiled `.iface` file (format 26). |
+| `grail iface dump\|roundtrip FILE` | Inspect or round-trip a compiled `.iface` file (format 27). |
 | `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for `action`/`invariant`/`witness` models. |
 | `grail verify --lean [--veil] FILE [-o OUT.lean]` | Export state-machine model to Lean 4 / Veil. |
 | `grail new\|add\|remove\|update\|fetch\|tree` | Create projects and manage dependencies (`--offline` forbids network access on `add`, `update`, `fetch`). |

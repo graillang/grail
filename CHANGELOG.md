@@ -63,6 +63,25 @@
   blocks and `<const N: T>`, the editor grammar and LSP follow, and the cache fingerprint
   string moves to `scan12`. The standard library, tests, book, reference and design docs use
   the new spelling.
+
+- **One callable property grammar and one printer (D6):** every callable type (`Fn`, `FnMut`,
+  `FnOnce`, `fn`, `cfn`, `^Fn`, `dyn`) states its properties in one `<...>` list, accepted in any
+  order and printed in one canonical order: retention (`keep`, `Owned`), capabilities (`Send`,
+  `Share`, `thread_affine`), at most one lifetime, invocation effects (`no_alloc`, `no_panic`,
+  `no_block`, `no_suspend`, `deterministic`, `no_host`; `pure` is an input shorthand, printed
+  expanded), then `drop(...)` in that same order. `grail fmt` rewrites any other order (and
+  expands `pure`; a list holding a comment is left as written) and the compiler prints canonical
+  order in every diagnostic and interface. **Breaking spelling:** `keep` is now a property in the
+  list - `FnMut<keep, Send, Owned>(..)`, `Fn<keep>(..)`, `^Fn<keep, Owned>(..)` - and for a
+  generic callback it goes on the bound (`F: Fn<keep>(..)` instead of `f: keep F`); the old
+  `keep Fn...` / `keep F` prefix is still accepted as an alias in this release and the standard
+  library, tests, book, examples and reference use the canonical form. The five retention
+  diagnostics `E6122`, `E6150`, `E6211`, `E6212` and `E6213` fold into one family code `E6220`
+  whose message names the failed property (`retention`, `lifetime`, `capability`, `effect`,
+  `cleanup` or `boxing`) and the value or effect it was asked of; `grail explain E6220` covers
+  them all. Properties a head cannot take are refused by name: `fn`/`cfn` accept invocation
+  effects only, `keep` is rejected on `^Fn` and `dyn`, duplicates and contradictions
+  (`FnMut<Share>`, `thread_affine` with `Send`/`Share`, `Owned` with a lifetime) name the family.
 - `grail fmt` lays out a long postfix chain with the head on the first line and one indented
   `.step` per line, a `??` fallback on its own line, and a chain that fits stays on one line.
   Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps

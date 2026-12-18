@@ -1054,7 +1054,7 @@ fn layout(f: &mut F, s: &[u8]) {
     mut header := 0;
     mut start := 1;
     mut lines := 0;
-    // Open generic brackets: a comma inside `Pair<u64, u64>` or `Fn<Send, Owned>()` separates type
+    // Open generic brackets: a comma inside `Pair<u64, u64>` or `Fn<Owned, Send>()` separates type
     // arguments, not the fields of the declaration it is written in.
     mut angle := 0;
     // An item attribute with arguments (`@derive(Hash)` before `struct`): 1 after its `@`, 2 after
@@ -2081,6 +2081,348 @@ fn grouped_options(f: &F, s: &[u8]) -> u8[] {
     }
     out
 }
+// ---- callable property lists (docs/design/consolidation-plans.md, D6) ---------------------------
+// Every callable type states its properties in one list, and this pass rewrites any list the source
+// wrote in another order into the canonical order the compiler's printer uses: retention (`keep`,
+// `Owned`), capabilities (`Send`, `Share`, `thread_affine`), one lifetime, invocation effects
+// (`no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic`, `no_host`), then `drop(...)` in
+// that same order. `pure` is expanded to the four effect names it stands for. The word order table
+// mirrors `closure_bounds_text_named` in compiler/native.grl, which this module cannot import
+// (both are compiled into the driver); the two are kept in step by the tests that format a
+// property list and check the compiler's own diagnostic prints the same order. A list holding a
+// comment is left exactly as written (never move a comment silently).
+struct PropItem {
+    key: u64,
+    text: u8[],
+    inner_keys: u64[],
+    inner_texts: u8[][],
+    is_drop: u64
+}
+fn dup_text(a: &[u8]) -> u8[] {
+    mut out := u8[];
+    put(&mut out, a);
+    return out;
+}
+fn is_callable_head(f: &F, s: &[u8], i: u64) -> bool {
+    return is(&f, s, i, "Fn") || is(&f, s, i, "FnMut") || is(&f, s, i, "FnOnce") || is(&f, s, i, "fn") || is(&f, s, i, "cfn");
+}
+// The canonical key of one property word: 1-2 retention, 3-5 capabilities, 6 a lifetime, 7-12 the
+// effects in order, 20 `drop(...)`. 0 for a word this table does not know.
+fn prop_key(f: &F, s: &[u8], t: u64) -> u64 {
+    if is(&f, s, t, "keep") { return 1; }
+    if is(&f, s, t, "Owned") { return 2; }
+    if is(&f, s, t, "Send") { return 3; }
+    if is(&f, s, t, "Share") { return 4; }
+    if is(&f, s, t, "thread_affine") { return 5; }
+    if is(&f, s, t, "no_alloc") { return 7; }
+    if is(&f, s, t, "no_panic") { return 8; }
+    if is(&f, s, t, "no_block") { return 9; }
+    if is(&f, s, t, "no_suspend") { return 10; }
+    if is(&f, s, t, "deterministic") { return 11; }
+    if is(&f, s, t, "no_host") { return 12; }
+    return 0;
+}
+fn lower_word(w: &[u8]) -> bool {
+    if (w.len() == 0) || !(96 < w[0]) || !(w[0] < 123) {
+        return false;
+    }
+    for i in w.len() {
+        c := w[i];
+        if !(((96 < c) && (c < 123)) || ((47 < c) && (c < 58)) || (c == 95)) {
+            return false;
+        }
+    }
+    return true;
+}
+// The stable order of `keys` sorted ascending: `order[r]` is the index of the item that goes at
+// position r. Equal keys keep their source order.
+fn stable_order(keys: &u64[]) -> u64[] {
+    mut order := u64[];
+    mut used := u64[0; keys.len()];
+    for n in keys.len() {
+        mut best := 0;
+        for i in keys.len() {
+            if used[i] != 0 {
+                continue;
+            }
+            if (best == 0) || (keys[i] < keys[best - 1]) {
+                best = i + 1;
+            }
+        }
+        used[best - 1] = 1;
+        order.push(best - 1);
+    }
+    return order;
+}
+fn has_key(keys: &u64[], key: u64) -> bool {
+    for i in keys.len() {
+        if keys[i] == key {
+            return true;
+        }
+    }
+    return false;
+}
+// Read one item `[a, b)` of a property list, or return false when it is not a shape this pass
+// rewrites (an unknown word, a nested generic, punctuation this grammar does not have).
+fn read_prop_item(f: &F, s: &[u8], a: u64, b: u64, item: &mut PropItem) -> bool {
+    item.key = 0;
+    item.text = u8[];
+    item.inner_keys = u64[];
+    item.inner_texts = u8[][];
+    item.is_drop = 0;
+    if (b == a + 1) && (f.kind[a] == 1) {
+        if is(&f, s, a, "pure") {
+            // `pure` is an input shorthand; the caller expands it into its four effect names.
+            item.key = 99;
+            return true;
+        }
+        mut key := prop_key(&f, s, a);
+        word := s[f.start[a]..f.end[a]];
+        if key == 0 {
+            if !lower_word(word) {
+                return false;
+            }
+            key = 6;
+        }
+        item.key = key;
+        item.text = word.copy();
+        return true;
+    }
+    // `drop(no_alloc, ...)`: every name is one known cleanup effect.
+    if is(&f, s, a, "drop") && (a + 2 < b) && punct(&f, a + 1, 40) && punct(&f, b - 1, 41) && (f.kind[a + 1] == 4) {
+        mut lo := a + 2;
+        mut u := a + 2;
+        while u <= b - 1 {
+            if (u == b - 1) || punct(&f, u, 44) {
+                if u != lo + 1 {
+                    return false;
+                }
+                if f.kind[lo] != 1 {
+                    return false;
+                }
+                key := prop_key(&f, s, lo);
+                if (key < 7) || (12 < key) {
+                    return false;
+                }
+                item.inner_keys.push(key);
+                item.inner_texts.push(s[f.start[lo]..f.end[lo]].copy());
+                lo = u + 1;
+            } else if (f.kind[u] != 1) || punct(&f, u, 40) || punct(&f, u, 41) {
+                return false;
+            }
+            u += 1;
+        }
+        if item.inner_keys.len() == 0 {
+            return false;
+        }
+        item.key = 20;
+        item.is_drop = 1;
+        return true;
+    }
+    return false;
+}
+// A property list whose order (or `pure` spelling) is canonical: the rebuilt bytes are written on
+// the same source and appended as rewrites in `starts`/`ends`/`reps`. Several `drop(...)` groups
+// merge into the one canonical `drop(...)`, as the printer writes it.
+fn canonical_list(
+    f: &F,
+    s: &[u8],
+    j: u64,
+    close: u64,
+    head: u64,
+    starts: &mut u64[],
+    ends: &mut u64[],
+    reps: &mut u8[][]
+) {
+    mut item_keys := u64[];
+    mut item_texts := u8[][];
+    mut drop_keys := u64[];
+    mut drop_texts := u8[][];
+    mut have_drop := false;
+    mut has_pure := false;
+    mut drop_changed := false;
+    mut t := j + 1;
+    mut paren := 0;
+    mut seg_start := j + 1;
+    while t <= close {
+        is_end := t == close;
+        is_comma := (t < close) && punct(&f, t, 44);
+        if !is_end && !is_comma {
+            if (f.kind[t] == 5) || (f.kind[t] == 6) {
+                // A comment in the list: leave the whole list exactly as written.
+                return;
+            }
+            if f.kind[t] == 4 {
+                c := f.code[t];
+                if c == 40 {
+                    paren += 1;
+                } else if c == 41 {
+                    if paren == 0 {
+                        return;
+                    }
+                    paren -= 1;
+                } else {
+                    return;
+                }
+            } else if f.kind[t] != 1 {
+                return;
+            }
+            t += 1;
+            continue;
+        }
+        if is_end && (paren != 0) {
+            return;
+        }
+        if (paren != 0) && is_comma {
+            t += 1;
+            continue;
+        }
+        if is_comma && (seg_start == t) {
+            return;
+        }
+        if seg_start != t {
+            mut item := PropItem { key: 0, text: u8[], inner_keys: u64[], inner_texts: u8[][], is_drop: 0 };
+            if !read_prop_item(&f, s, seg_start, t, &mut item) {
+                return;
+            }
+            if item.key == 99 {
+                has_pure = true;
+            } else if item.is_drop != 0 {
+                ord := stable_order(&item.inner_keys);
+                for q in ord.len() {
+                    if ord[q] != q {
+                        drop_changed = true;
+                    }
+                }
+                if have_drop {
+                    drop_changed = true;
+                }
+                have_drop = true;
+                for q in ord.len() {
+                    drop_keys.push(item.inner_keys[ord[q]]);
+                    drop_texts.push(item.inner_texts[ord[q]].copy());
+                }
+            } else {
+                item_keys.push(item.key);
+                item_texts.push(item.text);
+            }
+        }
+        seg_start = t + 1;
+        t += 1;
+    }
+    if has_pure {
+        pure_keys := u64[9, 10, 11, 12];
+        pure_texts := u8[][dup_text("no_block"), dup_text("no_suspend"), dup_text("deterministic"), dup_text("no_host")];
+        for q in pure_keys.len() {
+            if !has_key(&item_keys, pure_keys[q]) {
+                item_keys.push(pure_keys[q]);
+                item_texts.push(pure_texts[q].copy());
+            }
+        }
+        if head == 0 {
+            // On a closure type `pure` also bounds cleanup: fold its effects into `drop(...)`.
+            for q in pure_keys.len() {
+                if !has_key(&drop_keys, pure_keys[q]) {
+                    drop_keys.push(pure_keys[q]);
+                    drop_texts.push(pure_texts[q].copy());
+                }
+            }
+            have_drop = true;
+        }
+    }
+    if have_drop {
+        dord := stable_order(&drop_keys);
+        mut text := dup_text("drop(");
+        for q in dord.len() {
+            if q != 0 {
+                put(&mut text, ", ");
+            }
+            put(&mut text, drop_texts[dord[q]]);
+        }
+        put(&mut text, ")");
+        item_keys.push(20);
+        item_texts.push(text);
+    }
+    order := stable_order(&item_keys);
+    mut changed := has_pure || drop_changed;
+    for q in order.len() {
+        if order[q] != q {
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    mut rep := dup_text("<");
+    for q in order.len() {
+        if q != 0 {
+            put(&mut rep, ", ");
+        }
+        put(&mut rep, item_texts[order[q]]);
+    }
+    put(&mut rep, ">");
+    starts.push(f.start[j]);
+    ends.push(f.end[close]);
+    reps.push(rep);
+    return;
+}
+fn canonical_callable_properties(f: &F, s: &[u8]) -> u8[] {
+    n := f.kind.len();
+    mut starts := u64[];
+    mut ends := u64[];
+    mut reps := u8[][];
+    mut i := 0;
+    while i < n {
+        if !is_callable_head(&f, s, i) || (i + 1 >= n) || !punct(&f, i + 1, 60) {
+            i += 1;
+            continue;
+        }
+        j := i + 1;
+        mut depth := 0;
+        mut close := n;
+        mut found := false;
+        mut k := j;
+        while k < n {
+            if punct(&f, k, 60) {
+                depth += 1;
+            }
+            if punct(&f, k, 62) {
+                depth -= 1;
+                if depth == 0 {
+                    close = k;
+                    found = true;
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if !found {
+            break;
+        }
+        mut head := 1;
+        if is(&f, s, i, "Fn") || is(&f, s, i, "FnMut") || is(&f, s, i, "FnOnce") {
+            head = 0;
+        }
+        canonical_list(&f, s, j, close, head, &mut starts, &mut ends, &mut reps);
+        i = close + 1;
+    }
+    if starts.len() == 0 {
+        return u8[];
+    }
+    mut out := u8[];
+    mut at := 0;
+    for r in starts.len() {
+        for b in at..starts[r] {
+            out.push(s[b]);
+        }
+        put(&mut out, reps[r]);
+        at = ends[r];
+    }
+    for b in at..s.len() {
+        out.push(s[b]);
+    }
+    return out;
+}
 pub fn format(source: &[u8]) -> u8[] {
     format_source(source, true)
 }
@@ -2101,6 +2443,8 @@ fn format_source(source: &[u8], migrate: bool) -> u8[] {
     scan(&mut f, source);
     mark_generics(&mut f, source);
     if migrate {
+        canonical := canonical_callable_properties(&f, source);
+        if canonical.len() != 0 { return format_source(&canonical, migrate); }
         grouped := grouped_options(&f, source);
         if grouped.len() != 0 { return format_source(&grouped, false); }
     }

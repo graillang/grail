@@ -40,7 +40,7 @@ copyFileSync(join(root, 'tests/fmt/messy.grl'), messy);
   const known = run(['explain', 'E0004']);
   assert.equal(known.status, 0, `grail explain E0004 failed: ${known.stderr ?? ''}`);
   assert.match(known.stdout, /^E0004: type mismatch/, 'grail explain prints the code and its title first'); checks++;
-  for (const code of ['E6101', 'E6102', 'E6103', 'E6104', 'E6113', 'E6116', 'E6191']) {
+  for (const code of ['E6101', 'E6102', 'E6103', 'E6104', 'E6113', 'E6116', 'E6191', 'E6220']) {
     assert.ok(run(['explain', code]).stdout.startsWith(`${code}: `));
     checks++;
   }
@@ -119,6 +119,22 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   run(['fmt', bounds]);
   assert.equal(readFileSync(bounds, 'utf8'), "struct S {\n    v: u64\n}\nimpl S {\n    pub fn any<Cb: FnMut(&u64) -> bool>(&self, test: Cb) -> bool {\n        false\n    }\n}\npub fn top<Cb: FnMut(&u64) -> bool>(s: &S, test: Cb) -> bool {\n    false\n}\nfn f(hash: &mut u64, value: u64, a: u64) -> u64 {\n    hash.* = hash.* ^ ((value >> 8) & 255);\n    b := a ^ (value & 3);\n    b\n}\n", 'fmt keeps callable bounds and xor after `.*`');
   checks++;
+}
+
+// A callable property list is rewritten into the one canonical order the compiler prints
+// (docs/design/consolidation-plans.md, D6): retention (`keep`, `Owned`), capabilities (`Send`,
+// `Share`, `thread_affine`), the lifetime, invocation effects in effect order, then `drop(...)` in
+// that order; `pure` is expanded to the four effect properties it stands for. A list holding a
+// comment is left exactly as written, and a second pass changes nothing.
+{
+  const props = join(work, 'props.grl');
+  writeFileSync(props, 'fn f<s>(g: FnMut<drop(no_block, no_alloc), s, keep, Send>() -> u64) -> u64 {\n    0\n}\nfn h<F: Fn<pure>(u64) -> u64>(x: F) -> u64 {\n    0\n}\nfn k(p: fn<no_host, no_alloc>(u64) -> u64) -> u64 {\n    0\n}\nfn m(g: Fn<Send, /* why */ Share>() -> u64) -> u64 {\n    0\n}\nfn main() {}\n');
+  run(['fmt', props]);
+  const once = readFileSync(props, 'utf8');
+  assert.equal(once, 'fn f<s>(g: FnMut<keep, Send, s, drop(no_alloc, no_block)>() -> u64) -> u64 {\n    0\n}\nfn h<F: Fn<no_block, no_suspend, deterministic, no_host, drop(no_block, no_suspend, deterministic, no_host)>(u64) -> u64>(\n    x: F\n) -> u64 {\n    0\n}\nfn k(p: fn<no_alloc, no_host>(u64) -> u64) -> u64 {\n    0\n}\nfn m(g: Fn < Send, /* why */ Share > () -> u64) -> u64 {\n    0\n}\nfn main() {}\n', 'fmt canonicalises callable property lists and expands pure');
+  run(['fmt', props]);
+  assert.equal(readFileSync(props, 'utf8'), once, 'canonical callable properties are a fixed point');
+  checks += 2;
 }
 
 // A closure with a block body inside a record literal keeps its lines (it was flattened, arms and
@@ -534,7 +550,7 @@ ${apply}fn main() { s := Slow { n: 2 }; println(apply([move s] || s.n)); }
   for (const cmd of ['check', 'build']) {
     const r = run([cmd, file], work, false);
     assert.equal(r.status, 1);
-    assert.match(r.stdout + r.stderr, /E6122[\s\S]*may block: capture `s` is dropped when the callback is discarded/);
+    assert.match(r.stdout + r.stderr, /E6220\]: callable property `cleanup` is not satisfied:[\s\S]*may block: capture `s` is dropped when the callback is discarded/);
   }
   checks += 6;
 }
@@ -567,8 +583,9 @@ impl Drop for Slow { fn drop(&mut self) { ${slow ? 'host::sleep_ms(1);' : ''} } 
       assert.equal(r.status, Number(slow), r.stdout + r.stderr);
       if (slow) {
         const d = JSON.parse(r.stdout.trim().split('\n').at(-1)).diagnostics.find(d => d.severity === 'error');
-        assert.equal(d.code, 'E6150');
-        assert.match(d.help.join(' '), /capture `held` is still owned on the `\?` exit; `provider::Slow\.drop`/);
+        assert.equal(d.code, 'E6220');
+        assert.match(d.message, /callable property `effect` is not satisfied: calling it may block: capture `held` is still owned on the `\?` exit; `provider::Slow\.drop`/);
+        assert.match(d.help.join(' '), /^the callable type it becomes requires `Fn<no_block>`/);
         assert.deepEqual(d.related.map(l => text.slice(l.start, l.end)), ['held', '?']);
         assert.equal(d.related[0].start, text.indexOf('held]'));
         assert.equal(d.related[1].start, text.indexOf('n?;') + 1);

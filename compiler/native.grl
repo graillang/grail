@@ -11138,7 +11138,7 @@ fn hide_walk(c: &mut C, ty: u64, trail: &mut u64[]) -> bool {
     // An `Owned` closure type names what it borrows - its signature's regions - so it holds no
     // borrow the type cannot show, and a record whose closure field says so holds none either
     // (the rule `owned_walk` and `capture_hides_loan` already apply). A reference the closure only
-    // takes as a parameter is the parameter, not a capture: `Fn<Share, Owned>((&T), u64) -> u64` in
+    // takes as a parameter is the parameter, not a capture: `Fn<Owned, Share>((&T), u64) -> u64` in
     // a field is exactly the shape a job table stores. A call-scoped closure type states nothing
     // and may have captured a reference, so it is still refused.
     if k == 20 {
@@ -11226,10 +11226,10 @@ fn refuse_unboxed_erasure(c: &mut C, ty: u64, top: bool, at: u64, what: &[u8]) {
     if (c.raw != 0) || !unboxed_erasure(&mut c, ty, top) {
         return;
     }
-    mut msg := copy_bytes(what);
-    push_bytes(&mut msg, " holds an erased closure that owns its environment, which needs a box of its own: write `^Fn(..)`");
+    mut detail := copy_bytes(what);
+    push_bytes(&mut detail, " holds an erased closure that owns its environment, which needs a box of its own: write `^Fn(..)`");
     diag_help(&mut c, "`^Fn(T) -> R` owns its closure in a box; build one with `^|x| ...`. A callback that is only called is a parameter `f: Fn(T) -> R` or `f: F`");
-    fail_at(&mut c, at, msg);
+    property_fail_at(&mut c, at, "boxing", detail);
 }
 // A lent callback is read as a value at token `after - 1`: as a whole argument for a callable
 // parameter that lends it (c.cb_arg_at), or to bind it by name (`mut call := f;`), it stays lent.
@@ -11311,6 +11311,11 @@ fn lent_record(c: &mut C, vstart: u64, slot: u64) {
 // erased closure type, or a type parameter with a callable bound - in a specialisation, the
 // template's (a `T` bound to a closure is not a callback parameter).
 fn declared_lent(c: &mut C, ty: u64, i: u64) -> bool {
+    // A parameter whose type carries the `keep` property is kept, never lent; whether it states what
+    // its closure may borrow is checked at its declaration.
+    if formal_kept_property(&mut c, ty, i) {
+        return false;
+    }
     if c.current_spec != 0 {
         template := c.specs[c.current_spec - 1].template;
         if i < c.funcs[template].count {
@@ -11346,13 +11351,13 @@ fn refuse_unmarked_retention(c: &mut C, slot: u64) {
                         name = c.lent_names[k].copy();
                     }
                 }
-                mut msg := copy_bytes("callback parameter `");
-                push_bytes(&mut msg, name);
-                push_bytes(&mut msg, "` is kept past the call: declare it `");
-                push_bytes(&mut msg, name);
-                push_bytes(&mut msg, ": keep ..`");
-                diag_help(&mut c, "a callback parameter is lent for the call; one the function returns or stores says so with `keep`, and its callers pass a closure that may outlive the call");
-                fail(&mut c, msg);
+                mut detail := copy_bytes("callback parameter `");
+                push_bytes(&mut detail, name);
+                push_bytes(&mut detail, "` is kept past the call: write `");
+                push_bytes(&mut detail, name);
+                push_bytes(&mut detail, ": FnMut<keep, ...>(..)` or its type parameter's bound `F: Fn<keep>(..)`");
+                diag_help(&mut c, "a callback parameter is lent for the call; one the function returns or stores says so with the `keep` property in its callable type, and its callers pass a closure that may outlive the call");
+                fail(&mut c, property_msg("retention", detail));
             }
             return;
         }
@@ -17949,8 +17954,9 @@ fn intern_args(c: &mut C, k: u64, arg: u64, mode: u64, regions: u64[], args: u64
 // the closure captured - 2 `Send`, 4 `Share`, 8 `Owned` (no capture holds a borrow). 16 marks the type
 // of a closure expression seen while a generic template is validated: its environment is only built
 // by a specialisation, so nothing is known of it yet and nothing is refused on its account.
-// The spelling `Fn<Send, Share, Owned>(..)` lives in two functions: `closure_bound_bit` reads a
-// name, `closure_bounds_text` writes the list.
+// The spelling `Fn<Owned, Send, Share>(..)` lives in two functions: `closure_bounds_list` reads the
+// list in any order and checks it, `closure_bounds_text_named` prints it in canonical order
+// (docs/design/consolidation-plans.md, D6). Both heads and `dyn` share them.
 const CLOSURE_FNMUT: u64 = 1;
 const CLOSURE_SEND: u64 = 2;
 const CLOSURE_SHARE: u64 = 4;
@@ -17959,8 +17965,8 @@ const CLOSURE_UNBUILT: u64 = 16;
 // `FnOnce`: a call gives the closure its environment to keep, so it is called at most once. An
 // `FnOnce` type carries CLOSURE_FNMUT too: the call has the closure to itself. A closure type's mode
 // word: 1 FnMut, 2 Send, 4 Share, 8 Owned, 16 unbuilt, 32 CALL_UNSAFE, 64 << i FRESH_INPUT for
-// input i < 5 (a closure type has at most five), 2048 FnOnce, 4096 boxed, 0x1F0000 DROP_BOUNDS,
-// 0x1F000000 CALL_BOUNDS.
+// input i < 5 (a closure type has at most five), 2048 FnOnce, 4096 boxed, 8192 thread_affine,
+// 16384 keep, 0x1F0000 DROP_BOUNDS, 0x1F000000 CALL_BOUNDS.
 const CLOSURE_ONCE: u64 = 2048;
 // `^Fn(..) -> R`: an erased closure that owns its environment in a box of its own.
 const CLOSURE_BOXED: u64 = 4096;
@@ -17968,6 +17974,11 @@ const CLOSURE_BOXED: u64 = 4096;
 // its thread (thread_affine), so it is checked across suspension like a handle. Without it an erased
 // callable or `dyn` is not affine, and erasing an affine value into one is refused (E6140).
 const CLOSURE_AFFINE: u64 = 8192;
+// `Fn<keep>(..)` / `FnMut<keep, Send, Owned>(..)`: the callee may retain this callback past the call.
+// A retention contract on the signature, not a capture capability: it travels in the type so one
+// parser and one printer cover every callable property, and stays out of CLOSURE_BOUNDS so it never
+// changes what a closure must capture (docs/design/consolidation-plans.md, D6).
+const CLOSURE_KEEP: u64 = 16384;
 // The bits that say how a closure may be called (Fn, FnMut, FnOnce).
 const CLOSURE_CALL: u64 = 2049;
 const CLOSURE_BOUNDS: u64 = 14;
@@ -18040,7 +18051,7 @@ fn invoke_obligation(c: &mut C, body: &[u8], need: u64) {
         return;
     }
     if body.len() == 0 {
-        fail(&mut c, "callable invocation may violate the declared effect bound");
+        property_fail(&mut c, "effect", "callable invocation may violate the declared effect bound");
     }
     fx_edge(&mut c, body, FX_EDGE_INVOKE + invoke_as_drop(need));
     return;
@@ -18081,6 +18092,9 @@ fn check_callable_safety(c: &mut C, actual: u64, expected: u64) {
     return;
 }
 fn closure_bound_bit(name: &[u8]) -> u64 {
+    if same(name, "keep") {
+        return CLOSURE_KEEP;
+    }
     if same(name, "Send") {
         return CLOSURE_SEND;
     }
@@ -18099,23 +18113,33 @@ fn closure_bounds_text(out: &mut u8[], mode: u64) {
     closure_bounds_text_named(&mut out, mode, "");
     return;
 }
+// The one printer of a callable property list, in the canonical order (docs/design/consolidation-plans.md,
+// D6): retention (`keep`, `Owned`), capabilities (`Send`, `Share`, `thread_affine`), the lifetime,
+// the invocation effects in effect order, then `drop(...)` in that same order. `source_type_name` and
+// every diagnostic print a callable type through here, so no two spellings of one type can disagree.
 fn closure_bounds_text_named(out: &mut u8[], mode: u64, region: &[u8]) {
     mut words := u8[][];
+    if (mode & CLOSURE_KEEP) != 0 {
+        words.push(copy_bytes("keep"));
+    }
+    if (mode & CLOSURE_OWNED) != 0 {
+        words.push(copy_bytes("Owned"));
+    }
     if (mode & CLOSURE_SEND) != 0 {
         words.push(copy_bytes("Send"));
     }
     if (mode & CLOSURE_SHARE) != 0 {
         words.push(copy_bytes("Share"));
     }
-    if (mode & CLOSURE_OWNED) != 0 {
-        words.push(copy_bytes("Owned"));
-    }
     if (mode & CLOSURE_AFFINE) != 0 {
         words.push(copy_bytes("thread_affine"));
     }
+    if region.len() != 0 {
+        words.push(copy_bytes(region));
+    }
+    names := cleanup_bound_names();
+    bits := cleanup_bound_bits_list();
     if (mode & CALL_BOUNDS) != 0 {
-        names := cleanup_bound_names();
-        bits := cleanup_bound_bits_list();
         for i in names.len() {
             if (mode & (bits[i] << 8)) != 0 {
                 words.push(names[i].copy());
@@ -18124,8 +18148,6 @@ fn closure_bounds_text_named(out: &mut u8[], mode: u64, region: &[u8]) {
     }
     if (mode & DROP_BOUNDS) != 0 {
         mut d := copy_bytes("drop(");
-        names := cleanup_bound_names();
-        bits := cleanup_bound_bits_list();
         mut first := true;
         for i in names.len() {
             if (mode & bits[i]) != 0 {
@@ -18138,9 +18160,6 @@ fn closure_bounds_text_named(out: &mut u8[], mode: u64, region: &[u8]) {
         }
         d.push(41);
         words.push(d);
-    }
-    if region.len() != 0 {
-        words.push(copy_bytes(region));
     }
     if words.len() == 0 {
         return;
@@ -18156,16 +18175,63 @@ fn closure_bounds_text_named(out: &mut u8[], mode: u64, region: &[u8]) {
     return;
 }
 fn cleanup_bound_names() -> u8[][] {
-    return u8[][copy_bytes("no_alloc"), copy_bytes("no_panic"), copy_bytes("no_block"), copy_bytes("deterministic"), copy_bytes("no_suspend"), copy_bytes("no_host")];
+    // Canonical effect order: the invocation effects print in this order and `drop(...)` repeats it.
+    return u8[][copy_bytes("no_alloc"), copy_bytes("no_panic"), copy_bytes("no_block"), copy_bytes("no_suspend"), copy_bytes("deterministic"), copy_bytes("no_host")];
 }
 fn cleanup_bound_bits_list() -> u64[] {
-    return u64[DROP_NO_ALLOC, DROP_NO_PANIC, DROP_NO_BLOCK, DROP_DET, DROP_NO_SUSPEND, DROP_NO_HOST];
+    return u64[DROP_NO_ALLOC, DROP_NO_PANIC, DROP_NO_BLOCK, DROP_NO_SUSPEND, DROP_DET, DROP_NO_HOST];
 }
-// `<Send, Owned>` after `Fn` / `FnMut` in a type: the bound bits, 0 when there is no list.
-// A lifetime in the list (`Fn<s>(..)`) is pushed onto `regions`: the closure's borrows come from
-// `s`, which the type now carries like a reference's lifetime, so whatever holds the closure is
+// `<keep, Send, Owned>` after `Fn` / `FnMut` / `FnOnce` / `fn` / `cfn` / `dyn`: the property bits, 0
+// when there is no list. Any order is accepted; duplicates and contradictions are refused here and
+// `closure_bounds_text_named` prints the canonical order (docs/design/consolidation-plans.md, D6).
+// `head` says which callable the list belongs to: a closure type takes every property, `fn`/`cfn`
+// take invocation effects only, `dyn` takes capabilities and one lifetime. `pure` is an input
+// shorthand that expands to `deterministic`, `no_block`, `no_suspend`, `no_host` (and the matching
+// cleanup effect bits on a closure type); the printer prints the expanded names, so output has one
+// spelling. A lifetime in the list (`Fn<s>(..)`) is pushed onto `regions`: the closure's borrows come
+// from `s`, which the type now carries like a reference's lifetime, so whatever holds the closure is
 // labelled `s` and the ordinary region checks follow its loans (docs/design/closure-bounds.md, 2.4).
-fn closure_bounds_list(c: &mut C, fnmut: bool, closure_drop: bool, regions: &mut u64[]) -> u64 {
+const HEAD_CLOSURE: u64 = 0;
+const HEAD_FN: u64 = 1;
+const HEAD_CFN: u64 = 2;
+const HEAD_DYN: u64 = 3;
+// The one diagnostic family for a callable property (docs/design/consolidation-plans.md, D6,
+// `E6220`): it names the failed property - `retention`, `lifetime`, `capability`, `effect`, `cleanup`
+// or `boxing` - and the value or effect it was asked of.
+fn property_msg(kind: &[u8], detail: &[u8]) -> u8[] {
+    mut msg := copy_bytes("callable property `");
+    push_bytes(&mut msg, kind);
+    push_bytes(&mut msg, "` is not satisfied: ");
+    push_bytes(&mut msg, detail);
+    return msg;
+}
+fn property_fail(c: &mut C, kind: &[u8], detail: &[u8]) {
+    msg := property_msg(kind, detail);
+    fail(&mut c, msg);
+    return;
+}
+fn property_fail_at(c: &mut C, at: u64, kind: &[u8], detail: &[u8]) {
+    msg := property_msg(kind, detail);
+    fail_at(&mut c, at, msg);
+    return;
+}
+fn closure_property_kind(name: &[u8]) -> u8[] {
+    if same(name, "keep") || same(name, "Owned") {
+        return copy_bytes("retention");
+    }
+    if same(name, "Send") || same(name, "Share") || same(name, "thread_affine") {
+        return copy_bytes("capability");
+    }
+    if same(name, "no_alloc") || same(name, "no_panic") || same(name, "no_block") || same(name, "no_suspend")
+        || same(name, "deterministic") || same(name, "no_host") || same(name, "pure") {
+        return copy_bytes("effect");
+    }
+    if (name.len() != 0) && (96 < name[0]) && (name[0] < 123) {
+        return copy_bytes("lifetime");
+    }
+    return copy_bytes("effect");
+}
+fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut u64[]) -> u64 {
     if !eat(&mut c, "<") {
         return 0;
     }
@@ -18185,10 +18251,10 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, closure_drop: bool, regions: &mut
                     }
                 }
                 if bit == 0 {
-                    fail(&mut c, "a cleanup bound is `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `no_host` or `deterministic`");
+                    property_fail(&mut c, "cleanup", "a cleanup bound is `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic` or `no_host`");
                 }
                 if (bits & bit) != 0 {
-                    fail(&mut c, "duplicate closure bound");
+                    property_fail(&mut c, "cleanup", "duplicate closure bound");
                 }
                 bits += bit;
                 if eat(&mut c, ")") {
@@ -18203,15 +18269,14 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, closure_drop: bool, regions: &mut
             continue;
         }
         mut bit := closure_bound_bit(name);
-        mut is_pure_bound := false;
         if (bit == 0) && same(name, "pure") {
             bit = CALL_DET | CALL_NO_BLOCK | CALL_NO_SUSPEND | CALL_NO_HOST;
-            if closure_drop {
+            if head == HEAD_CLOSURE {
                 bit = bit | DROP_DET | DROP_NO_BLOCK | DROP_NO_SUSPEND | DROP_NO_HOST;
             }
-            is_pure_bound = true;
         }
-        // `no_alloc`, `no_panic`, `no_block`, `deterministic`: what calling it is proven not to do.
+        // `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic`, `no_host`: what calling it
+        // is proven not to do.
         if bit == 0 {
             names := cleanup_bound_names();
             values := cleanup_bound_bits_list();
@@ -18233,7 +18298,7 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, closure_drop: bool, regions: &mut
                     fail(&mut c, "undeclared lifetime");
                 }
                 if regions.len() != 0 {
-                    fail(&mut c, "a closure type names at most one lifetime: `Fn<s>(..)`");
+                    property_fail(&mut c, "lifetime", "a closure type names at most one lifetime: `Fn<s>(..)`");
                 }
                 regions.push(found);
                 if eat(&mut c, ">") {
@@ -18242,10 +18307,10 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, closure_drop: bool, regions: &mut
                 expect(&mut c, ",");
                 continue;
             }
-            fail(&mut c, "a closure type's bounds are `Send`, `Share`, `Owned`, `thread_affine` and one lifetime: write `Fn<Send>(..)`");
+            property_fail(&mut c, "capability", "a closure type's properties are `keep`, `Owned`, `Send`, `Share`, `thread_affine`, one lifetime, invocation effects and `drop(...)`: write `Fn<Send>(..)`");
         }
-        if !is_pure_bound && ((bits & bit) != 0) {
-            fail(&mut c, "duplicate closure bound");
+        if (bits & bit) != 0 {
+            property_fail(&mut c, closure_property_kind(name), "duplicate closure bound");
         }
         bits = bits | bit;
         if eat(&mut c, ">") {
@@ -18254,18 +18319,90 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, closure_drop: bool, regions: &mut
         expect(&mut c, ",");
     }
     if ((bits & CLOSURE_OWNED) != 0) && (regions.len() != 0) {
-        fail(&mut c, "`Owned` and a lifetime cannot both bound a closure: `Owned` names no borrow beyond its signature, a lifetime names the one it may hold");
+        property_fail(&mut c, "retention", "`Owned` and a lifetime cannot both bound a closure: `Owned` names no borrow beyond its signature, a lifetime names the one it may hold");
     }
     if fnmut && ((bits & CLOSURE_SHARE) != 0) {
-        fail(
+        property_fail(
             &mut c,
+            "capability",
             "`FnMut<Share>` is not a type: a closure that writes its captures cannot be shared by concurrent callers; use a Mutex, or `Fn<Share>`"
         );
     }
     if ((bits & CLOSURE_AFFINE) != 0) && ((bits & (CLOSURE_SEND + CLOSURE_SHARE)) != 0) {
-        fail(&mut c, "`thread_affine` and `Send` or `Share` cannot both bound a type: a value bound to its thread never moves to another");
+        property_fail(&mut c, "capability", "`thread_affine` and `Send` or `Share` cannot both bound a type: a value bound to its thread never moves to another");
+    }
+    if (head == HEAD_FN) || (head == HEAD_CFN) {
+        mut kind := copy_bytes("");
+        if (bits & (CLOSURE_KEEP + CLOSURE_OWNED)) != 0 {
+            kind = copy_bytes("retention");
+        } else if (bits & (CLOSURE_SEND + CLOSURE_SHARE + CLOSURE_AFFINE)) != 0 {
+            kind = copy_bytes("capability");
+        } else if regions.len() != 0 {
+            kind = copy_bytes("lifetime");
+        } else if (bits & DROP_BOUNDS) != 0 {
+            kind = copy_bytes("cleanup");
+        }
+        if kind.len() != 0 {
+            if head == HEAD_CFN {
+                property_fail(&mut c, kind, "a C function pointer type states only invocation effects: `cfn<no_alloc>(..)`");
+            }
+            property_fail(&mut c, kind, "a function pointer type states only invocation effects: `fn<no_alloc>(..)`");
+        }
+    }
+    if head == HEAD_DYN {
+        if (bits & (DROP_BOUNDS + CALL_BOUNDS)) != 0 {
+            property_fail(&mut c, "effect", "effect bounds are written on a callable type, not on `dyn`");
+        }
+        if (bits & CLOSURE_KEEP) != 0 {
+            property_fail(&mut c, "retention", "`keep` is a property of a callback parameter, not of `dyn`");
+        }
+        if (bits & CLOSURE_OWNED) != 0 {
+            property_fail(&mut c, "retention", "`Owned` is not written on `dyn`: a `dyn I` holds no borrow already; `dyn<s> I` is the one that may");
+        }
     }
     return bits;
+}
+// A callable type with the `keep` property set: what the legacy `keep` prefix is translated to.
+fn with_keep_property(c: &mut C, ty: u64) -> u64 {
+    if (ty_mode(&mut c, ty) & CLOSURE_KEEP) != 0 {
+        return ty;
+    }
+    mode := ty_mode(&mut c, ty) | CLOSURE_KEEP;
+    return with_mode(&mut c, ty, mode);
+}
+// Whether a parameter type states that the callee may keep the callback: the `keep` property on the
+// erased type itself (`Fn<keep, Owned>(..)`) or on a type parameter's callable bound (`F: Fn<keep>(..)`).
+fn type_kept_property(c: &mut C, ty: u64) -> bool {
+    if !is_type_id(ty) {
+        return false;
+    }
+    if (ty_mode(&mut c, ty) & CLOSURE_KEEP) != 0 {
+        return true;
+    }
+    if ty_kind(&mut c, ty) == 9 {
+        bound := param_callable(&mut c, ty);
+        if (bound != NO_TYPE) && ((ty_mode(&mut c, bound) & CLOSURE_KEEP) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+// The same question for parameter `i` of the function being compiled. A specialisation's concrete
+// type argument does not carry the template's bound, so the template's formal answers for it.
+fn formal_kept_property(c: &mut C, ty: u64, i: u64) -> bool {
+    if type_kept_property(&mut c, ty) {
+        return true;
+    }
+    if c.current_spec != 0 {
+        template := c.specs[c.current_spec - 1].template;
+        if (template < c.funcs.len()) && (i < c.funcs[template].count) {
+            at := c.funcs[template].first + i;
+            if at < c.params.len() {
+                return type_kept_property(&mut c, c.params[at]);
+            }
+        }
+    }
+    return false;
 }
 // Whether a closure value of type `actual` meets the bounds `want` (bits) states. A closure
 // expression's type carries its environment, so its captures answer; a type from a signature has
@@ -22917,11 +23054,21 @@ fn require_store_type(c: &mut C, actual: u64, expected: u64, raw_write: bool) {
             bounded := with_mode(&mut c, actual, wider);
             if (same_type(&mut c, bounded, want) != 0) && ((ty_mode(&mut c, actual) & need & DROP_BOUNDS) == (need & DROP_BOUNDS)) {
                 diag_help(&mut c, "this callable's type does not bound its invocation as the target requires; pass a closure literal or a named function, or state the bound in the parameter type");
-                fail(&mut c, "callable invocation may violate the declared effect bound");
+                mut detail := copy_bytes("calling `");
+                push_bytes(&mut detail, source_type_name(&mut c, actual));
+                push_bytes(&mut detail, "` may exceed the invocation effects of `");
+                push_bytes(&mut detail, source_type_name(&mut c, want));
+                push_bytes(&mut detail, "`");
+                property_fail(&mut c, "effect", detail);
             }
             if same_type(&mut c, bounded, want) != 0 {
                 diag_help(&mut c, "this callable's type does not bound its cleanup as the target requires; pass a closure literal whose captures have quiet cleanup, or state `drop(..)` in the parameter type");
-                fail(&mut c, "callable cleanup may violate the declared effect bound");
+                mut detail := copy_bytes("disposing `");
+                push_bytes(&mut detail, source_type_name(&mut c, actual));
+                push_bytes(&mut detail, "` may exceed the cleanup effects of `");
+                push_bytes(&mut detail, source_type_name(&mut c, want));
+                push_bytes(&mut detail, "`");
+                property_fail(&mut c, "cleanup", detail);
             }
         }
         if ((k == 12) || (k == 20)) && (ty_kind(&mut c, actual) == k) && loses_safety(&mut c, actual, want) {
@@ -25019,13 +25166,7 @@ fn parse_dyn_object(c: &mut C) -> u64 {
     mut dyn_regions := u64[];
     mut dyn_bits := 0;
     if is(&mut c, "<") {
-        dyn_bits = closure_bounds_list(&mut c, false, false, &mut dyn_regions);
-        if (dyn_bits & (DROP_BOUNDS + CALL_BOUNDS)) != 0 {
-            fail(&mut c, "effect bounds are written on a callable type, not on `dyn`");
-        }
-        if (dyn_bits & CLOSURE_OWNED) != 0 {
-            fail(&mut c, "`Owned` is not written on `dyn`: a `dyn I` holds no borrow already; `dyn<s> I` is the one that may");
-        }
+        dyn_bits = closure_bounds_list(&mut c, false, HEAD_DYN, &mut dyn_regions);
     }
     first := ident(&mut c);
     mut m := module_copy(&mut c);
@@ -25103,6 +25244,9 @@ fn parse_type_base(c: &mut C) -> u64 {
         c.no_union = old_union;
         if (ty_kind(&mut c, inner) == 20) && (ty_env(&mut c, inner) == 0) {
             // `^Fn(..) -> R`: the erased closure that owns its environment, boxed.
+            if (ty_mode(&mut c, inner) & CLOSURE_KEEP) != 0 {
+                property_fail(&mut c, "retention", "`keep` is a property of a callback parameter, not of a boxed closure: a `^Fn` owns its environment, so nothing retains it past a call");
+            }
             return boxed_closure_type(&mut c, inner);
         }
         return box_type(&mut c, inner);
@@ -25243,7 +25387,7 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         mut closure_regions := u64[];
         exclusive := !same(first, "Fn");
         fnmut := exclusive.u64() + (same(first, "FnOnce").u64() * CLOSURE_ONCE)
-            + closure_bounds_list(&mut c, exclusive, true, &mut closure_regions);
+            + closure_bounds_list(&mut c, exclusive, HEAD_CLOSURE, &mut closure_regions);
         expect(&mut c, "(");
         mut params := u64[];
         // A reference a closure's parameter takes is an input of each call: written where no
@@ -25282,10 +25426,7 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         mut cfn_bounds := 0;
         if is(&mut c, "<") {
             mut no_regions := u64[];
-            cfn_bounds = closure_bounds_list(&mut c, false, false, &mut no_regions);
-            if ((cfn_bounds & CALL_BOUNDS) != cfn_bounds) || (no_regions.len() != 0) {
-                fail(&mut c, "a C function pointer type states only invocation bounds: `cfn<no_alloc>(..)`");
-            }
+            cfn_bounds = closure_bounds_list(&mut c, false, HEAD_CFN, &mut no_regions);
         }
         expect(&mut c, "(");
         mut params := u64[];
@@ -25333,10 +25474,7 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         mut fn_bounds := 0;
         if is(&mut c, "<") {
             mut no_regions := u64[];
-            fn_bounds = closure_bounds_list(&mut c, false, false, &mut no_regions);
-            if ((fn_bounds & CALL_BOUNDS) != fn_bounds) || (no_regions.len() != 0) {
-                fail(&mut c, "a function pointer type states only invocation bounds: `fn<no_alloc>(..)`");
-            }
+            fn_bounds = closure_bounds_list(&mut c, false, HEAD_FN, &mut no_regions);
         }
         expect(&mut c, "(");
         mut params := u64[];
@@ -32434,7 +32572,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 duplicate_param_fail(&mut c, fname, p, at_param);
             }
             pspots.push(at_param);
-            // `f: keep F`: the function may keep the callback past the call (return it, store it).
+            // `f: FnMut<keep, Send, Owned>(..)`: the callee may keep the callback past the call (return it,
+            // store it). Canonical is the `keep` property inside the list, or on a callable bound
+            // (`F: Fn<keep>(..)`); the old `keep` prefix is accepted as an alias and translated to the same
+            // property bit, so both spellings intern to one type.
             mut keep_param := false;
             if shorthand == 0 {
                 expect(&mut c, ":");
@@ -32449,6 +32590,9 @@ fn func(c: &mut C, pass: u64, public: u64) {
                     );
                 }
                 ty = parse_type(&mut c);
+            }
+            if keep_param && (c.raw == 0) && (ty_kind(&mut c, ty) == 20) {
+                ty = with_keep_property(&mut c, ty);
             }
             if is_array(&mut c, ty) && (export != 0) {
                 diag_help(&mut c, "C takes an array parameter as a pointer: declare it `&[N]T` or `&mut [N]T`");
@@ -32554,14 +32698,17 @@ fn func(c: &mut C, pass: u64, public: u64) {
             id := fresh(&mut c);
             bind(&mut c, p, ty, id, is_mut_param);
             last_local := c.locals.len() - 1;
-            // A callback parameter is lent for the call unless it is declared `keep` (3: lent). A kept
-            // erased closure outlives the call, so its type says what it may borrow: `Fn<Owned>`, a
-            // lifetime `Fn<s>`, or a type parameter whose closure type carries its own loans.
-            if keep_param && (c.raw == 0) && lent_parameter(&mut c, ty) && ((ty_mode(&mut c, ty) & CLOSURE_BOXED) == 0) {
-                diag_help(&mut c, "write `keep Fn<Owned>(..)` for a closure that borrows nothing, `keep Fn<s>(..)` for one that may borrow for lifetime `s`, or take `f: keep F` with `F: Fn(..)`");
-                fail_at(&mut c, at_param, "a kept callback parameter's type must say what its closure may borrow");
+            // A callback parameter is lent for the call unless its type says the callee may keep it: the
+            // `keep` property in the list (`f: FnMut<keep, Send, Owned>(..)`), a callable bound that states
+            // it (`F: Fn<keep>(..)`), or the legacy `keep` prefix. A kept erased closure outlives the call,
+            // so its type says what it may borrow: `Fn<keep, Owned>`, a lifetime `Fn<keep, s>`, or a type
+            // parameter whose closure type carries its own loans.
+            kept := keep_param || formal_kept_property(&mut c, ty, count);
+            if kept && (c.raw == 0) && lent_parameter(&mut c, ty) && ((ty_mode(&mut c, ty) & CLOSURE_BOXED) == 0) {
+                diag_help(&mut c, "write `Fn<keep, Owned>(..)` for a closure that borrows nothing, `Fn<keep, s>(..)` for one that may borrow for lifetime `s`, or take `f: F` with `F: Fn<keep>(..)`");
+                property_fail_at(&mut c, at_param, "lifetime", "a kept callback parameter's type must say what its closure may borrow");
             }
-            if keep_param {
+            if kept {
                 c.locals[last_local].param = 2;
                 if count < 64 {
                     keeps = keeps | (1 << count);
@@ -33780,13 +33927,18 @@ fn interface_declaration(c: &mut C, pass: u64) {
                 } else {
                     p = ident(&mut c);
                     expect(&mut c, ":");
+                    mut keep_prefix := false;
                     if is(&mut c, "keep") && (next_kind(&mut c) != 44) && (next_kind(&mut c) != 41) && (next_kind(&mut c) != 61) {
                         advance(&mut c);
-                        if count < 64 {
-                            keeps = keeps | (1 << count);
-                        }
+                        keep_prefix = true;
                     }
                     ty = parse_type(&mut c);
+                    if keep_prefix && (ty_kind(&mut c, ty) == 20) {
+                        ty = with_keep_property(&mut c, ty);
+                    }
+                    if (keep_prefix || type_kept_property(&mut c, ty)) && (count < 64) {
+                        keeps = keeps | (1 << count);
+                    }
                 }
                 if same(p, "self") && borrowed_receiver(&mut c, ty) {
                     rr := outer_region(&mut c, ty);
@@ -45187,40 +45339,44 @@ fn fx_cleanup_report(c: &mut C) {
             what = copy_bytes("may perform ambient host I/O");
         }
         if what.len() != 0 {
-            mut help := u8[];
-            mut bound := copy_bytes("Fn<");
+            // One diagnostic family for a callable property (E6220): the message names the property
+            // (`effect` for calling it, `cleanup` for dropping its captures), the effect it may have
+            // and the capture or chain that breaks the bound; the help names the canonical type.
+            mut bound := copy_bytes("Fn");
+            mut detail := u8[];
             if invoking {
-                push_bytes(&mut help, "calling it ");
+                push_bytes(&mut detail, "calling it ");
                 closure_bounds_text_named(&mut bound, (kind & DROP_BOUNDS) << 8, "");
             } else {
-                push_bytes(&mut help, "cleanup of the captured values ");
+                push_bytes(&mut detail, "cleanup of the captured values ");
                 closure_bounds_text_named(&mut bound, kind & DROP_BOUNDS, "");
             }
-            push_bytes(&mut help, what);
-            mut detail := fx_capture_help(&mut c, e, effect);
-            named := detail.len() != 0;
+            push_bytes(&mut detail, what);
+            mut witness := fx_capture_help(&mut c, e, effect);
+            named := witness.len() != 0;
             if !named {
-                if effect == DROP_NO_ALLOC { detail = fx_chain(&c, &c.fx_alloc_thru, to - 1, 8); }
-                if effect == DROP_NO_PANIC { detail = fx_chain(&c, &c.fx_panic_thru, to - 1, 8); }
-                if effect == DROP_NO_BLOCK { detail = fx_chain(&c, &c.fx_block_thru, to - 1, 8); }
-                if effect == DROP_NO_HOST { detail = fx_chain_host(&mut c, to - 1, 8); }
+                if effect == DROP_NO_ALLOC { witness = fx_chain(&c, &c.fx_alloc_thru, to - 1, 8); }
+                if effect == DROP_NO_PANIC { witness = fx_chain(&c, &c.fx_panic_thru, to - 1, 8); }
+                if effect == DROP_NO_BLOCK { witness = fx_chain(&c, &c.fx_block_thru, to - 1, 8); }
+                if effect == DROP_NO_HOST { witness = fx_chain_host(&mut c, to - 1, 8); }
             }
-            if detail.len() != 0 {
-                push_bytes(&mut help, ": ");
-                push_bytes(&mut help, detail);
+            if witness.len() != 0 {
+                push_bytes(&mut detail, ": ");
+                push_bytes(&mut detail, witness);
             }
-            push_bytes(&mut help, "; the callable type it becomes requires `");
-            push_bytes(&mut help, bound[3..]);
+            mut help := copy_bytes("the callable type it becomes requires `");
+            push_bytes(&mut help, bound);
             if named {
                 push_bytes(&mut help, "`. Borrow instead, or keep cleanup outside this bound.");
             } else {
                 push_bytes(&mut help, "` (an effect claim on a function bounds its callable parameters)");
             }
             diag_help(&mut c, help);
+            mut msg := property_msg(if invoking { "effect" } else { "cleanup" }, detail);
             if invoking {
-                fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("callable invocation may violate the declared effect bound"));
+                fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], msg.copy());
             }
-            fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("callable cleanup may violate the declared effect bound"));
+            fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], msg);
         }
     }
     return;
@@ -55190,7 +55346,10 @@ fn require_function_effects(c: &mut C, given: u64, expected: u64) {
     need := ty_mode(&mut c, expected) & CALL_BOUNDS;
     if (ty_mode(&mut c, given) & need) != need {
         diag_help(&mut c, "name the function where the bounded callable is expected, so its body can be checked against the bound");
-        fail(&mut c, "callable invocation may violate the declared effect bound");
+        mut detail := copy_bytes("this function value's type does not state the invocation effects of `");
+        push_bytes(&mut detail, source_type_name(&mut c, expected));
+        push_bytes(&mut detail, "`");
+        property_fail(&mut c, "effect", detail);
     }
 }
 // A function value used where a closure type `Fn(...)` is expected (Rust/Zig let any function be
@@ -61858,7 +62017,7 @@ fn widen_to_fnmut_formal(c: &mut C, v: Val, formal: u64) -> Val {
     result := ty_arg(&mut c, v.ty);
     regions := type_regions(&mut c, v.ty);
     args := type_args(&mut c, v.ty);
-    widened := intern_args(&mut c, 20, result, fm & (CLOSURE_CALL + CLOSURE_BOUNDS + CALL_UNSAFE + DROP_BOUNDS + CALL_BOUNDS), regions, args);
+    widened := intern_args(&mut c, 20, result, fm & (CLOSURE_CALL + CLOSURE_BOUNDS + CLOSURE_KEEP + CALL_UNSAFE + DROP_BOUNDS + CALL_BOUNDS), regions, args);
     return move_as(&mut c, v, widened);
 }
 // `&mut Fn(...)` used where `&mut FnMut(...)` is expected: same referent, same loan, wider call
@@ -86743,7 +86902,7 @@ pub fn source_digest(data: &[u8]) -> u8[] {
 // Scope is a plain kind without a nested context type.
 // Version 25: a consuming callback's invocation proof includes residual destruction.
 // Version 26: same-stack trap and linear-owner facts.
-const IFACE_VERSION: u64 = 26;
+const IFACE_VERSION: u64 = 27;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;

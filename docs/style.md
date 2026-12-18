@@ -317,9 +317,12 @@ callback called at most once; it accepts every closure. A borrow in a capture li
 path (`[&v.a]`), leaving the rest of the record usable.
 
 **Live.** Callback parameters are lent for the call: call them, bind them, pass them on. A function
-that returns or stores one says `keep` (`f: keep F`, or `f: keep Fn<Owned>(..)`), and an erased
-closure that is stored or returned is boxed explicitly (`^Fn(..)`); a closure literal converts
-where `^Fn` is expected.
+that returns or stores one says `keep` (`F: Fn<keep>(..)` on the bound, or `f: Fn<keep, Owned>(..)`
+on an erased callback type), and an erased closure that is stored or returned is boxed explicitly
+(`^Fn(..)`); a closure literal converts where `^Fn` is expected. Callable property lists are written
+in canonical order -- retention (`keep`, `Owned`), capabilities (`Send`, `Share`, `thread_affine`),
+the lifetime, invocation effects in effect order, then `drop(...)` -- and `grail fmt` normalises any
+other order.
 
 ## Generics and `dyn`
 
