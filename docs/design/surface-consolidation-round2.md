@@ -256,9 +256,14 @@ substituted per use, `static` is one address — identity differs
 ([simplification.md](simplification.md) types row). Zero float-`static` uses exist in any
 tree (§6 scopes), so implementing baked float statics (literal → bit pattern, the same
 word path `static_bake` already walks for ints/vectors) is a small, contained change with
-no migration. If it is not implemented in this minor, the reference must state "`static` is
-integers, vectors and labels only" as a designed restriction, not leave a refusal string as
-the spec. Either outcome closes the trap; silence does not.
+no migration. Implementation scoping (final-dialectic refinement, decision unchanged):
+slice 1 is scalar `f32`/`f64` statics with literal or foldable init — flipping `is_float` in
+`static_baked_type_at` (`compiler/native.grl:39011`) would also admit float fields inside
+baked records/vectors via the `k==8`/`k==6` recursion, and float-expression initialisers
+need correctly-rounded comptime folding, so float-in-record is gated separately. Statics
+emit read-only at one address (`:38925–38931`), so `-0.0`/NaN payloads are safe provided
+emission stays raw-bit-pattern. (Had the decision gone the other way, the reference would
+have had to state the restriction explicitly; silence was never an option.)
 
 ### 4.2 `Atomic<T>` inline storage: design in this minor, implement after the glyph move
 
@@ -412,6 +417,24 @@ objection, adopted; `$` attributes have no such adjacency.
    packets + skill, cache versioning/distrust, the byte-identical rebuild gate, and
    trait-law tests (promoted from adopt-next — cheap and mechanical); defer twin
    differential testing, leveled locks, and the adoption-ladder doc (appendix).
+
+**Final dialectic outcome:** the D1–D17 session ratified every item above. Capture-keep:
+the bracket form has dedicated parser machinery (`capture_list_end`/`capture_list_close`,
+`compiler/native.grl:64760ff`; lookahead `:64545`), 102 in-tree uses and zero migration —
+against 2,888 ordinary `copy(`/`move(` calls that make a word form call-shaped exactly
+where mode semantics matter most; neither side has misgeneration telemetry, so the
+burden-of-proof call stands, with diagnostics-triggered revisit as the right bar. Float
+statics: implement ratified, with the §4.1 slicing refinement (scalar slice first,
+float-in-record gated separately). Pool/pow stay: ratified. Rattle subset: ratified,
+trait-law promotion correct; the session reports two first-hand cache-poisoning incidents
+this train, corroborating cache versioning as top-tier, and leveled locks the closest
+deferral (reopen on the first lock-ordering incident). `$` attributes and `^`-keep actively
+supported; the P1 dissent stands exactly as recorded in item 1. **No blocking objection to
+phase 0** once the 0.9.0 train settles (D5 dual-accept machinery retained at
+`compiler/native.grl:37883` ff., `$` free in the lexer); its two design requirements are
+adopted here: pre-commit the hard-removal version when dual-accept lands, so the window
+cannot harden into the permanent two-path end-state, and keep the codemod token/parser-based,
+never text substitution (§6.2 phase 0). Dialectic closed.
 
 ## 8. Evidence index (sources at `99b4678aa`; HEAD `d56540739` is the reseed of those sources)
 
